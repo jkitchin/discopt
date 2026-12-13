@@ -160,9 +160,16 @@ pub(crate) fn fixed_rows_enabled() -> bool {
 /// way. HiGHS meets a singular basis by replacing each unpivoted basic column with
 /// the logical of a row left without a pivot (`HFactor::buildMarkSingC`); this does
 /// the same with the port of that factor, and parks each column it removes at a
-/// finite bound. `None` when the basis already factors (nothing to repair) or the
-/// repair does not leave a full basis. The dual simplex still checks the result,
-/// and refuses it as before when it is not dual feasible enough to use.
+/// finite bound. Only a rank deficiency of ONE is repaired: one pair of rows that
+/// became copies of each other, the case a fixed factor makes. A larger deficiency
+/// means the child's basis is far from the parent's, and the repaired start cost
+/// about a cold solve at a higher price per pivot (chp_shorttermplan1a: repaired
+/// starts with deficiency >= 2 took a median ~1,800 pivots, deficiency 1 took 60;
+/// repairing every deficiency halved its nodes in 30 s, 61 -> 28, and loosened its
+/// bound in 3/3 runs; gastrans582's repairs are all deficiency 1). `None` when the
+/// basis already factors, the deficiency is not 1, or the repair does not leave a
+/// full basis. The dual simplex still checks the result, and refuses it as before
+/// when it is not dual feasible enough to use.
 fn repair_singular_warm_basis(
     lp: &AssembledLp,
     warm: &crate::lp::basis::Basis,
@@ -199,7 +206,8 @@ fn repair_singular_warm_basis(
         DEFAULT_PIVOT_THRESHOLD,
         DEFAULT_PIVOT_TOLERANCE,
     );
-    if f.build(&a, &mut basic) == 0 {
+    let rank_deficiency = f.build(&a, &mut basic);
+    if rank_deficiency != 1 {
         return None;
     }
     let mut status = warm.col_status.clone();
@@ -1552,6 +1560,7 @@ fn solve_spatial_node_shaped(
     } else {
         None
     };
+    let unrepaired = warm;
     let warm = repaired.as_ref().or(warm);
     let warm_started = warm.is_some();
     let cold_start;
@@ -1564,6 +1573,7 @@ fn solve_spatial_node_shaped(
         None => None,
     };
     let started_cold_dual = warm.is_none() && start.is_some();
+    let slack_retry_on = slack_retry;
     let t_lp = std::time::Instant::now();
     let (sol, n_lp_solves, n_pivots, slack_retry) = solve_node_lp(
         &lp.sp,
@@ -1578,6 +1588,34 @@ fn solve_spatial_node_shaped(
         opts,
         slack_retry,
     );
+    // A repaired start that leaves the node undecided (measured on chp_shorttermplan1a:
+    // 10 of 64 repaired starts stopped at the iteration limit after 0 pivots) is
+    // re-solved from the caller's basis as it was, the route the node takes without
+    // the repair, so the repair can cost time but never a verdict.
+    let (sol, n_lp_solves, n_pivots, slack_retry) =
+        if repaired.is_some() && !matches!(sol.status, LpStatus::Optimal | LpStatus::Infeasible) {
+            let (again, solves, pivots, retry) = solve_node_lp(
+                &lp.sp,
+                lp.m,
+                lp.n_total,
+                &c,
+                &lp.l,
+                &lp.u,
+                &lp.b,
+                unrepaired,
+                false,
+                opts,
+                slack_retry_on,
+            );
+            (
+                again,
+                n_lp_solves + solves,
+                n_pivots + pivots,
+                retry.or(slack_retry),
+            )
+        } else {
+            (sol, n_lp_solves, n_pivots, slack_retry)
+        };
     let lp_s = t_lp.elapsed().as_secs_f64();
     let mut n_lp_solves = n_lp_solves;
     let mut n_pivots = n_pivots;
@@ -2909,5 +2947,29 @@ mod tests {
             basic_vars: vec![0, 2],
         };
         assert!(repair_singular_warm_basis(&lp, &fine).is_none());
+
+        // Three identical structural columns over three rows: deficiency 2, which
+        // is left to the cold solve.
+        let (m, n_total) = (3usize, 6usize);
+        let mut dense = vec![0.0; m * n_total];
+        for r in 0..m {
+            for j in 0..3 {
+                dense[r * n_total + j] = 1.0;
+            }
+            dense[r * n_total + 3 + r] = 1.0;
+        }
+        let lp3 = AssembledLp {
+            sp: SparseCols::from_dense(&dense, m, n_total),
+            m,
+            n_total,
+            b: vec![1.0; 3],
+            l: vec![0.0; 6],
+            u: vec![3.0; 6],
+        };
+        let deficient2 = Basis {
+            col_status: vec![BASIC, BASIC, BASIC, AT_LOWER, AT_LOWER, AT_LOWER],
+            basic_vars: vec![0, 1, 2],
+        };
+        assert!(repair_singular_warm_basis(&lp3, &deficient2).is_none());
     }
 }
