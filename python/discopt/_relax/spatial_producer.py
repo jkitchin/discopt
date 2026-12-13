@@ -903,7 +903,16 @@ def build_spatial_kernel_spec(
     _wide_floor = _wide_floor_enabled()
     _pole_aux = _pole_aux_enabled()
     _curv_hold = _pole_aux and _curv_hold_enabled()
-    _blf_hold = _pole_aux and _blf_hold_enabled()
+    # Read ONCE per spec and handed to the kernel as ``monomial_hold_big``: the kernel
+    # must emit a monomial's ``_BIG`` row exactly as this build does. It used to read
+    # the env itself, into a process-wide ``OnceLock``, so a process whose first
+    # kernel solve ran under ``=0`` kept the full rows for every later model admitted
+    # under the default (``test_kernel_obj_floor``: 328 nodes -> node_limit at 20,000
+    # after a ``test_1236_cheap_first_lift_gate`` nvs14 solve on the same worker).
+    # The kernel's own decision was the env flag alone (not ``_pole_aux and ...``);
+    # carrying it unchanged keeps every default spec, and every node count, identical.
+    _monomial_hold_big = _blf_hold_enabled()
+    _blf_hold = _pole_aux and _monomial_hold_big
     # #2421: odd powers over a straddling root base (two-piece hull).
     _odd_hull = _real_pow and _odd_pow_hull_enabled()
 
@@ -1811,6 +1820,9 @@ def build_spatial_kernel_spec(
             blf_b_const=np.asarray(blf_b_const, dtype=np.float64),
             blf_square=np.asarray(blf_square, dtype=np.int64),
             obbt_candidates=np.asarray(obbt_candidates, dtype=np.int64),
+            # Emitted only under ``DISCOPT_KERNEL_BLF_HOLD=0``, so the default spec is
+            # unchanged; the kernel's default is ``True``.
+            **({} if _monomial_hold_big else {"monomial_hold_big": False}),
             # Metadata (stripped before the kernel call): map the kernel's internal
             # minimize-convention value back to model units — model = sign*(internal+off).
             meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),

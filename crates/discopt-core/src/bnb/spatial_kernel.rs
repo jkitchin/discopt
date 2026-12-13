@@ -62,6 +62,19 @@ pub enum EnvTerm {
         s: usize,
         /// Integer power `p >= 2`.
         p: i32,
+        /// `DISCOPT_KERNEL_BLF_HOLD`: a row whose payload reaches `_BIG` is emitted
+        /// empty (`mc::monomial_rows_dropping_big`), matching the cold build the
+        /// producer admitted the model against.
+        ///
+        /// Carried in the spec (`monomial_hold_big`), never read from the
+        /// environment here. It used to be a process-wide `OnceLock` over the env var
+        /// while the producer re-reads it per solve, so a process whose first
+        /// kernel solve ran under `=0` kept emitting the full rows for every later
+        /// solve the producer had admitted under the default: measured, a
+        /// `test_1236_cheap_first_lift_gate` nvs14 solve followed by
+        /// `test_kernel_obj_floor` turned that test's `optimal` in 328 nodes into
+        /// `node_limit` at 20,000 (the intermittent Linux CI failure).
+        hold_big: bool,
     },
     /// `w = (coeff*x_j + cst)^2` — 4 rows.
     AffineSquare {
@@ -118,20 +131,6 @@ pub enum EnvTerm {
     },
 }
 
-/// `DISCOPT_KERNEL_BLF_HOLD` (default ON, `=0` off, as `_env_flag`; `spatial_producer._blf_hold_enabled`):
-/// a monomial row whose payload reaches `_BIG` is emitted empty, matching the cold
-/// build the producer admitted the model against. Read once.
-fn blf_hold_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("DISCOPT_KERNEL_BLF_HOLD")
-            .ok()
-            .map(|v| v != "0")
-            .unwrap_or(true)
-    })
-}
-
 impl EnvTerm {
     /// The auxiliary (output) column this term defines.
     pub fn aux_col(&self) -> usize {
@@ -178,8 +177,8 @@ impl EnvTerm {
             EnvTerm::Bilinear { i, j, w } => {
                 emit(&mc::bilinear_rows(i, j, w, lo[i], hi[i], lo[j], hi[j]), out)
             }
-            EnvTerm::Monomial { i, s, p } => {
-                if blf_hold_enabled() {
+            EnvTerm::Monomial { i, s, p, hold_big } => {
+                if hold_big {
                     emit(&mc::monomial_rows_dropping_big(i, s, lo[i], hi[i], p), out)
                 } else {
                     emit(&mc::monomial_rows(i, s, lo[i], hi[i], p), out)
@@ -1770,7 +1769,12 @@ mod tests {
                 coeffs: vec![-1.0],
                 rhs: -ui,
             }],
-            terms: vec![EnvTerm::Monomial { i: 0, s: 1, p: 3 }],
+            terms: vec![EnvTerm::Monomial {
+                i: 0,
+                s: 1,
+                p: 3,
+                hold_big: true,
+            }],
             norm_terms: vec![],
             uni_terms: vec![],
             blf_terms: vec![],

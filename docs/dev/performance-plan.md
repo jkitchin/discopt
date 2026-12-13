@@ -22220,3 +22220,148 @@ Commands (run data in the session scratchpad, not the repo):
 - `ab.sh <reps> <tl> <out> names...` with `entry_one.py` :: the interleaved
   A/B.
 - `look_ab.py <out>` :: the per-target summary above.
+
+## 153. Parity phase 5: the pre-start LP pump is never rerun (2026-12-13)
+
+**Question.** discopt ports SCIP's primal heuristics (`discopt.heuristics`),
+yet `Model.solve` ends with no incumbent on beuster and on most corpus mpbp
+instances. Why, and is the cause general?
+
+**Entry classification.** One traced `Model.solve(time_limit=30)` per
+target, base `36ea8dcca`, load 7 to 27 (mostly 8 to 13). Each target with no
+point was classed as (a) heuristic never called on this route, (b) called
+with too little budget or a bad start, (c) a point found and then refused or
+lost in mapping, or (d) other.
+
+- (b), budget, a defect in the phase :: mpbp_15, mpbp_21, mpbp_30.
+- (d), out of reach in 30 s :: mpbp_03, 05, 09, 31, 33, 34, 48 and
+  beuster.
+- (c) :: none. Every point a phase heuristic found reached the incumbent.
+- Points found :: mpbp_04 (excluded target) by linear rounding in the
+  second pass; mpbp_06, 19, 32, 46 by the LP pump inside its pre-start cap;
+  mpbp_35 by `nl_dive`; mpbp_07, 22, 36, 47 by the early primal (the phase
+  is skipped).
+
+All ten mpbp instances with no point follow one path:
+
+1. The LP feasibility pump (#2492) runs before the shared NLP start on
+   `_HEUR_FIRST_LP_PUMP_SHARE` = 0.3 of the phase. At 30 s that is a 2.7 s
+   cap, and the pump stops on it (`lp_feasibility_pump:time_limit`).
+2. The #2491 second pass reruns only heuristics that ended on
+   `time_limit`. But the loop over the pre-start heuristics never recorded
+   their outcome, and the pump had already been taken out of the schedule.
+   So the pump is never rerun, although the `DISCOPT_HEUR_FIRST_EXTEND`
+   docstring names it as eligible.
+3. The phase ends after about 18 s with no point. The native kernel's seed
+   gate declines ("no verified seed on an integer model and the kernel
+   phases' budget is spent"), and the Python tree gets about 4 s and 0 to 3
+   nodes.
+
+**What a larger pump budget does, standalone** (`lp_feasibility_pump` on
+the original model, 12 s cap, load about 12):
+
+- mpbp_30 :: 611.17 in 5.26 s (also with a 25 s cap; with a 3 s cap it stops
+  on time after an engine fallback).
+- mpbp_15 :: 851.76 in 4.87 s.
+- mpbp_21 :: −2488.22 in 5.33 s.
+- mpbp_03, 05, 09 (also at 6 s), 31, 33, 34, 48 :: nothing. A bigger budget
+  is not their fix (falsified for them).
+
+**beuster** is (d): no phase heuristic finds a point standalone with a
+15 s cap. The same holds on an FBBT-tightened box, which cuts the infinite
+upper bounds from 97 to 29, so a tighter box is not the fix either
+(falsified). The NLP relaxation fails with NaN rows at the box midpoint.
+SCIP's first point there comes from ALNS after 103 nodes of its LP tree.
+
+**SCIP 10, same instances, 30 s** (first solution and the heuristic that
+found it):
+
+- mpbp_30 :: 999.64 by feaspump at 1.37 s.
+- mpbp_06, 46, 47 :: within 0.17 s. mpbp_07 :: at 0.36 s.
+- mpbp_19 :: at 20.8 s.
+- No point :: mpbp_03, 04, 05, 09, 15, 21, 22, 31, 32, 33, 34, 35, 36, 48.
+
+So mpbp_30 is the real parity gap, and mpbp_15 and mpbp_21 would be points
+SCIP does not find in 30 s. The MINLPLib `.solu` snapshot (June 16) has no
+entry at all for mpbp_15, 21 or 30, and lists only a dual bound for 21 mpbp
+instances (mpbp_22 and mpbp_46 among them). Most mpbp points discopt loses
+are points no reference solver lists, so every point below is checked with
+`verify_point` on a fresh parse.
+
+A secondary quality gap, not a missing incumbent: the phase's point
+(`_HEUR_FIRST_SEED`) reaches only the native kernel. When the kernel
+declines, the Python tree never gets it, so no in-tree LNS runs from it.
+This was not changed here.
+
+**Hypothesis.** It was written before the A/B. A pre-start heuristic that
+stops on its cap, rerun first in the second pass with twice that cap (5.4 s
+at 30 s), finds a point on mpbp_15, 21 and 30 inside `Model.solve`.
+
+Kill if any holds at 30 s:
+
+- fewer than 2 of {mpbp_15, mpbp_21, mpbp_30} get a verified point ON;
+- any incorrect or infeasible result;
+- an instance that has a point OFF loses it ON.
+
+**Implementation.** `DISCOPT_HEUR_FIRST_PRESTART_RERUN`, default OFF, in
+`solver._heur_first_run`. A pre-start heuristic that ends on `time_limit`
+and is not in the schedule is put first in `starved`, with the cap it
+stopped at. In the second pass its share becomes
+`min(1, 2 * cap / ext)` of the extension. The existing 1.25x floor still
+skips it when the extension is too short for the cap to grow. Bound-neutral:
+it moves heuristic time only and adds no rows.
+
+Test: `test_parity_phase5_prestart_rerun.py`. It uses a fake pump that
+spends its cap on the first call and finds a point on the second, and a
+fake clock. ON: first cap 2.7 s, second 5.4 s, point returned. OFF: one
+call, no point. It fails on the base solver (2 of 3 tests).
+
+**A/B.** Flag ON versus OFF, interleaved per instance, 30 s, worktree
+`python/` with `discopt.__file__` and the marker function asserted; one solve
+at a time.
+
+Rep 1 covered 16 instances, load 3.2 to 12.6. Reps 2 and 3 covered the
+three targets with the arm order alternating, load 2.7 to 7.2 (`uptime`
+4.0 to 7.0 over the run). Every incumbent from reps 2 and 3 passed
+`verify_point`. Points found, ON versus OFF:
+
+- mpbp_21 :: 3/3 versus 0/3. Each ON point is −2488.22, found by the pump's
+  second-pass rerun, after which the native kernel takes the seed and runs
+  42 nodes. OFF: no point, 3 Python-tree nodes. **The robust gain.** SCIP
+  finds no point in 30 s.
+- mpbp_30 :: 3/3 versus 2/3. ON: 610.05, 610.40, 610.40. OFF: no point in
+  rep 1 (load 5.6); in reps 2 and 3 (load 3.1 and 5.2) the pump finds
+  610.35 and 610.40 inside its first 2.7 s cap. This gain depends on load:
+  the first cap sits at the edge of the pump's run time. SCIP's point is
+  999.64 (max), so both arms' points are worse than SCIP's.
+- mpbp_15 :: 0/3 versus 0/3. The rerun stops at 5.4 s, while standalone
+  the pump needed 4.87 s. The second cap is too small under solve load.
+- mpbp_03, 05, 09, 31, 33, 34, 48 :: no point in either arm (rep 1). As
+  the standalone runs predicted.
+- mpbp_06, 19, 32, 35, 46 (protect set: points OFF) :: the same point in
+  both arms, all verified. mpbp_06 gave −436.92 on one ON run and −1802.23
+  on the others (max). An extra OFF/ON pair at load 4.0 was identical
+  (−1802.23, 1085 nodes in both), so this is run-to-run variance. The flag
+  cannot act there: the pump finds its point inside the first cap.
+- beuster :: no point in either arm.
+
+No incorrect status, no unverified point, and no instance lost a point.
+
+**Verdict: not killed by the pre-registered criterion** (2 of 3 targets
+have a verified point ON; nothing lost or infeasible). In plain terms, one
+instance gains outright (mpbp_21), one gains only under load (mpbp_30), and
+one does not gain (mpbp_15). The flag stays **default-OFF**. The section 5
+corpus panel was not run: the flag moves time from the scheduled heuristics'
+second pass to the pump, and only a corpus run can show that this harms
+nothing elsewhere. Row in `flag-retirement-audit.md`. A next step at the
+same seam: size the rerun from the pump's own progress, not a fixed 2x
+(mpbp_15 needs about 2.5x of the 30 s cap under load). Then pass the phase's
+point to the Python tree when the kernel declines, the quality gap above.
+
+Commands (run data in the session scratchpad, not the repo):
+
+- `trace_one.py` / `summ.py` :: the per-target trace and classification.
+- `standalone.py <nl> <heuristic> <cap>` (`P5_FBBT=1` for the tightened
+  box) :: one heuristic on the original model.
+- `ab_one.py <nl> <T> <python dir> <on|off>` :: one A/B solve, with the
+  incumbent `verify_point`-ed on a fresh parse; prints `EXECUTED 1`.

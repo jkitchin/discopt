@@ -86,7 +86,7 @@ fn quad_defs(spec: &SpatialKernelSpec) -> HashMap<usize, QuadDef> {
                     b0: 0.0,
                 },
             ),
-            EnvTerm::Monomial { i, s, p: 2 } => (
+            EnvTerm::Monomial { i, s, p: 2, .. } => (
                 s,
                 QuadDef {
                     a: vec![(i, 1.0)],
@@ -444,8 +444,18 @@ mod tests {
             global_hi: vec![hi, hi, hi * hi, hi * hi, hi * hi],
             fixed_rows: vec![],
             terms: vec![
-                EnvTerm::Monomial { i: 0, s: 2, p: 2 },
-                EnvTerm::Monomial { i: 1, s: 3, p: 2 },
+                EnvTerm::Monomial {
+                    i: 0,
+                    s: 2,
+                    p: 2,
+                    hold_big: true,
+                },
+                EnvTerm::Monomial {
+                    i: 1,
+                    s: 3,
+                    p: 2,
+                    hold_big: true,
+                },
             ],
             norm_terms: vec![],
             uni_terms: vec![],

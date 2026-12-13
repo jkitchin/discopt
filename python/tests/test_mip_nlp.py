@@ -4860,11 +4860,13 @@ def test_oa_no_discrete_relaxation_uses_initial_point(monkeypatch):
 
         assert np.asarray(initial_point, dtype=float).tolist() == pytest.approx([3.0])
         # #1501: the integer-free path certifies only a CONVERGED solve, so the
-        # fake reports one.
+        # fake reports one. #2550: and only at a genuine KKT point, so the fake
+        # returns the minimizer of (x - 2)**2 rather than echoing the start point
+        # (x = 3 with status OPTIMAL was certified before #2550; it is not optimal).
         assert return_attempt
         return oa_module._NLPAttempt(
-            x=np.asarray(initial_point, dtype=float),
-            objective=1.0,
+            x=np.array([2.0]),
+            objective=0.0,
             multipliers=None,
             status=SolveStatus.OPTIMAL,
         )
@@ -4877,7 +4879,25 @@ def test_oa_no_discrete_relaxation_uses_initial_point(monkeypatch):
     )
 
     assert result.status == "optimal"
-    assert result.x["x"] == pytest.approx(3.0)
+    assert result.x["x"] == pytest.approx(2.0)
+
+
+def test_oa_no_discrete_non_kkt_optimal_exit_not_certified(monkeypatch):
+    """#2550: an NLP exit reported OPTIMAL at a non-stationary point of a convex
+    model is an incumbent, not a certificate."""
+    import discopt.solvers.oa as oa_module
+    from discopt.solvers import SolveStatus
+
+    def fake_solve_nlp_relaxation(evaluator, lb, ub, nlp_solver, **_kw):
+        return oa_module._NLPAttempt(
+            x=np.array([3.0]), objective=1.0, multipliers=None, status=SolveStatus.OPTIMAL
+        )
+
+    monkeypatch.setattr(oa_module, "_solve_nlp_relaxation", fake_solve_nlp_relaxation)
+    result = oa_module.solve_oa(_continuous_model("no_discrete_non_kkt"))
+    assert result.status == "feasible" and not result.gap_certified
+    assert result.bound is None
+    assert result.objective == pytest.approx(1.0)
 
 
 @pytest.mark.parametrize(
