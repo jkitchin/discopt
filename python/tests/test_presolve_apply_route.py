@@ -230,3 +230,17 @@ def test_reduced_model_is_recentred(flag_on, monkeypatch):
     r = _chain().solve(time_limit=30)
     assert r.algorithm_route.startswith(PREFIX), r.algorithm_route
     assert True in seen, f"the reduced model was never offered to recentring: {seen}"
+
+
+def test_build_respects_its_time_budget():
+    """``substitute(time_limit=0)`` runs no sweep: the route's build budget is a
+    hard stop between passes (acopf_caseactivsg25k_qcqp took 42 s of a 30 s limit
+    before), and a stopped chain is still an exact, empty reduction."""
+    from discopt._rust import model_to_repr
+
+    m = _chain()
+    rep = model_to_repr(m, getattr(m, "_builder", None))
+    _, full = rep.substitute(8)
+    assert full.n_sweeps >= 1 and full.variables_eliminated > 0
+    _, none = rep.substitute(8, time_limit=0.0)
+    assert none.n_sweeps == 0 and none.variables_eliminated == 0

@@ -65,6 +65,10 @@ FLAG = "DISCOPT_PRESOLVE_APPLY"
 #: Substitution sweeps (``substitute_to_fixpoint``): it saturates in two on the
 #: instances measured for #888.
 _MAX_SWEEPS = 8
+#: Share of the remaining time limit the build may take. A sweep that would start
+#: later does not run (the chain so far is still exact). Without it the build took
+#: 42 s of a 30 s limit on MINLPLib acopf_caseactivsg25k_qcqp (15 passes).
+_BUILD_SHARE = 0.25
 
 
 def apply_enabled() -> bool:
@@ -129,7 +133,8 @@ def try_solve(
     if list(pristine.var_names()) != names:
         logger.info("%s: not reducing %r (repr columns differ from the model's)", FLAG, model.name)
         return None
-    reduced_repr, chain = pristine.substitute(_MAX_SWEEPS)
+    build_budget = _BUILD_SHARE * max(0.0, deadline - time.perf_counter())
+    reduced_repr, chain = pristine.substitute(_MAX_SWEEPS, time_limit=build_budget)
     if chain.refused is not None:
         logger.info("%s: not reducing %r (%s)", FLAG, model.name, chain.refused)
         return None

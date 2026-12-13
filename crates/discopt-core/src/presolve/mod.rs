@@ -89,6 +89,7 @@ pub use scaling::{compute_equilibration, ScalingFactors, ScalingStats};
 pub use simplify::{simplify, simplify_until, SimplifyResult};
 pub use substitute::{
     multiaggregate_singletons, postsolve_chain, postsolve_point, substitute_to_fixpoint,
-    substitute_variables, SubstDef, SubstitutionRecord, SubstitutionStats,
+    substitute_to_fixpoint_until, substitute_variables, SubstDef, SubstitutionRecord,
+    SubstitutionStats,
 };
 pub use symmetry::{detect_symmetries, Orbit, SymmetryStats};

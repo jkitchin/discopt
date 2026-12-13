@@ -658,31 +658,67 @@ fn abort(
 /// Returns `(models, chain)` where `chain[i]` is sweep `i`'s stats, `models[i]`
 /// is the model that sweep consumed, and `models[chain.len()]` is the final
 /// reduced model. [`postsolve_chain`] inverts the sweeps in reverse order.
+///
+/// Only the final model is whole: every earlier one keeps just its variable
+/// table, which is all [`postsolve_point`] reads. Holding each intermediate
+/// whole cost 5.7 GB peak on MINLPLib acopf_caseactivsg25k_qcqp, whose solve
+/// alone peaks at 3.9 GB.
 pub fn substitute_to_fixpoint(
     model: &ModelRepr,
     max_sweeps: usize,
 ) -> (Vec<ModelRepr>, Vec<SubstitutionStats>) {
-    let mut models: Vec<ModelRepr> = vec![model.clone()];
+    substitute_to_fixpoint_until(model, max_sweeps, None)
+}
+
+/// [`substitute_to_fixpoint`] with a wall-clock deadline: a pass that would
+/// start after `deadline` does not run. Every prefix of the chain is an exact
+/// reduction, so stopping early is sound; it only reduces less.
+pub fn substitute_to_fixpoint_until(
+    model: &ModelRepr,
+    max_sweeps: usize,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<ModelRepr>, Vec<SubstitutionStats>) {
+    let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    let mut history: Vec<ModelRepr> = Vec::new();
     let mut chain: Vec<SubstitutionStats> = Vec::new();
-    for _ in 0..max_sweeps {
+    let mut current: Option<ModelRepr> = None;
+    'sweeps: for _ in 0..max_sweeps {
         let mut progress = false;
-        let (next, st) = substitute_variables(models.last().expect("seeded above"));
-        if st.variables_eliminated > 0 {
-            models.push(next);
-            chain.push(st);
-            progress = true;
-        }
-        let (next, st) = multiaggregate_singletons(models.last().expect("seeded above"));
-        if st.variables_eliminated > 0 {
-            models.push(next);
-            chain.push(st);
-            progress = true;
+        for pass in 0..2 {
+            if expired() {
+                break 'sweeps;
+            }
+            let src = current.as_ref().unwrap_or(model);
+            let (next, st) = if pass == 0 {
+                substitute_variables(src)
+            } else {
+                multiaggregate_singletons(src)
+            };
+            if st.variables_eliminated > 0 {
+                history.push(variables_only(src));
+                current = Some(next);
+                chain.push(st);
+                progress = true;
+            }
         }
         if !progress {
             break;
         }
     }
-    (models, chain)
+    history.push(current.unwrap_or_else(|| model.clone()));
+    (history, chain)
+}
+
+/// `model`'s variable table alone: an empty arena, no rows.
+fn variables_only(model: &ModelRepr) -> ModelRepr {
+    ModelRepr {
+        arena: ExprArena::new(),
+        objective: ExprId(0),
+        objective_sense: model.objective_sense,
+        constraints: Vec::new(),
+        variables: model.variables.clone(),
+        n_vars: model.n_vars,
+    }
 }
 
 /// Lift a reduced-model point back to the original variable space.
@@ -2147,6 +2183,32 @@ mod tests {
             assert!((m.evaluate_expr(c.body, &full) - c.rhs).abs() < 1e-9);
         }
         assert!((m.evaluate_objective(&full) - red.evaluate_objective(&x_red)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fixpoint_keeps_only_the_final_model_whole() {
+        let m = chain_model();
+        let (models, chain) = substitute_to_fixpoint(&m, 4);
+        assert!(!chain.is_empty());
+        let (last, earlier) = models.split_last().unwrap();
+        for e in earlier {
+            assert!(
+                e.constraints.is_empty() && e.arena.is_empty(),
+                "intermediate held whole"
+            );
+            assert!(!e.variables.is_empty());
+        }
+        assert!(!last.constraints.is_empty() || last.n_vars == 0);
+    }
+
+    #[test]
+    fn an_expired_deadline_runs_no_pass() {
+        let m = chain_model();
+        let past = std::time::Instant::now();
+        let (models, chain) = substitute_to_fixpoint_until(&m, 4, Some(past));
+        assert!(chain.is_empty());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].constraints.len(), m.constraints.len());
     }
 
     #[test]
