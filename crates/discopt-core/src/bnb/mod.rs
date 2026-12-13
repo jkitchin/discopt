@@ -26,7 +26,7 @@ pub mod spatial_tree;
 pub mod tree_manager;
 
 // Re-export primary public types for convenience.
-pub use branching::{BranchDecision, Pseudocosts, VarBranchInfo};
+pub use branching::{BranchDecision, Pseudocosts, UniFn, VarBranchInfo};
 pub use in_tree_presolve::{
     array_rows_enabled, expand_rows_for_fbbt, is_scalar_layout, run_in_tree_presolve,
     run_in_tree_presolve_scalar, run_in_tree_presolve_scalar_cached, run_in_tree_presolve_view,

@@ -571,13 +571,23 @@ impl PyTreeManager {
     /// column on (`DISCOPT_PY_TREE_SPATIAL_SCORE`). `bilinear` is `(k, 2)` original
     /// column pairs (`i == j` a square); `power_cols` / `power_exps` are the powers
     /// `x_i ^ p`. Empty arrays restore the legacy longest-edge rule.
+    ///
+    /// `uni_cols`, `uni_a`, `uni_b`, `uni_kind` (all the same length, optional) are
+    /// univariate terms `f(a * x_col + b)`, `uni_kind` 0 = exp, 1 = log, 2 = sqrt
+    /// (`DISCOPT_SPATIAL_SCORE_UNIVARIATE`).
+    #[pyo3(signature = (bilinear, power_cols, power_exps, uni_cols=None, uni_a=None, uni_b=None, uni_kind=None))]
+    #[allow(clippy::too_many_arguments)]
     fn set_spatial_score_terms(
         &mut self,
         bilinear: PyReadonlyArray2<i64>,
         power_cols: PyReadonlyArray1<i64>,
         power_exps: PyReadonlyArray1<f64>,
+        uni_cols: Option<PyReadonlyArray1<i64>>,
+        uni_a: Option<PyReadonlyArray1<f64>>,
+        uni_b: Option<PyReadonlyArray1<f64>>,
+        uni_kind: Option<PyReadonlyArray1<i64>>,
     ) -> PyResult<()> {
-        use discopt_core::bnb::branching::ScoreTerm;
+        use discopt_core::bnb::branching::{ScoreTerm, UniFn};
         let b = bilinear.as_array();
         if b.ncols() != 2 && b.nrows() > 0 {
             return Err(PyValueError::new_err("bilinear must have shape (k, 2)"));
@@ -602,6 +612,43 @@ impl PyTreeManager {
                 return Err(PyValueError::new_err("negative column index"));
             }
             terms.push(ScoreTerm::Power(c as usize, e));
+        }
+        match (uni_cols, uni_a, uni_b, uni_kind) {
+            (None, None, None, None) => {}
+            (Some(c), Some(a), Some(b), Some(k)) => {
+                let (c, a, b, k) = (c.as_slice()?, a.as_slice()?, b.as_slice()?, k.as_slice()?);
+                if !(c.len() == a.len() && a.len() == b.len() && b.len() == k.len()) {
+                    return Err(PyValueError::new_err(
+                        "uni_cols, uni_a, uni_b and uni_kind differ in length",
+                    ));
+                }
+                for r in 0..c.len() {
+                    if c[r] < 0 {
+                        return Err(PyValueError::new_err("negative column index"));
+                    }
+                    let f = match k[r] {
+                        0 => UniFn::Exp,
+                        1 => UniFn::Log,
+                        2 => UniFn::Sqrt,
+                        other => {
+                            return Err(PyValueError::new_err(format!(
+                                "unknown univariate kind {other}"
+                            )))
+                        }
+                    };
+                    terms.push(ScoreTerm::Univariate {
+                        col: c[r] as usize,
+                        a: a[r],
+                        b: b[r],
+                        f,
+                    });
+                }
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "uni_cols, uni_a, uni_b and uni_kind are given together or not at all",
+                ))
+            }
         }
         self.inner.set_spatial_score_terms(terms);
         Ok(())
