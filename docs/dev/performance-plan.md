@@ -22365,3 +22365,137 @@ Commands (run data in the session scratchpad, not the repo):
   box) :: one heuristic on the original model.
 - `ab_one.py <nl> <T> <python dir> <on|off>` :: one A/B solve, with the
   incumbent `verify_point`-ed on a fresh parse; prints `EXECUTED 1`.
+
+## 154. SCIP's aggregations applied to the solved model (2026-12-13)
+
+`DISCOPT_PRESOLVE_APPLY` (default ON since 154.4) solves the model that the Rust
+substitution pass leaves (`presolve/substitute.rs`), lifts the point through
+the postsolve chain and verifies it on the original. The pass carries SCIP's
+linear aggregations: doubleton aggregation (`SCIPaggregateVars`), integer
+aggregation under an integral map, and column-singleton multi-aggregation
+(`convertLongEquality`, `maxmultaggrquot` 1e3).
+
+### 154.1 Two earlier conclusions, corrected
+
+148.1 concluded that presolve is not the missing piece from discopt solving
+SCIP's presolved `.nl`. That file keeps every column: SCIP's writer emits the
+aggregated variables too, so the experiment never removed one. It tested
+bound tightening, not aggregation, and says nothing about the latter.
+
+`DISCOPT_PRESOLVE_SUBSTITUTE` was retired by #1388 on 0 gains in 13 of 66
+vendored instances, with hda's bound loosened to -1.56e8. That pass also
+eliminated columns inside nonlinear terms, which weakens every relaxation
+the column takes part in (the dependency effect). The route here eliminates a
+column only where it occurs linearly, and is measured on a set selected by a
+property of the model (at least 10% of columns removable), not on the 66.
+
+### 154.2 What jkitchin/discopt-aggregation offers
+
+Its ld1, ecd2 and ld2 rules are the doubleton rules already here. Its d2, gr
+and lm rules substitute nonlinear definitions, the dependency effect above;
+not ported. The pieces used: multi-aggregation restricted to linear
+positions, integer aggregation under implied integrality, and a
+coefficient-growth guard.
+
+### 154.3 Defects found by the panel (fixed)
+
+- A kept row resolved through the eliminations can merge to a cancellation
+  residual: hda's splitter `a = b + c`, `b = 0.95a`, `c = 0.05a` became
+  `4.2e-17·a == 0`, which FBBT reads exactly as `a = 0`. The root McCormick
+  LP then proved the reduced model infeasible while the original's incumbent
+  satisfies it. A merged coefficient at most 1e-12 of the parts that formed
+  it is now dropped (SCIP's zero epsilon on aggregated coefficients, relative
+  form). It occurs on 4 of the 262 scanned instances (14 rows); crudeoil_li01
+  went from no point to 5112.18 (max), crudeoil_li05 from none to 2894.89.
+- A box crossed by one ulp after a bound transfer (hda x210) failed
+  `Model.validate`; it is collapsed to its midpoint.
+- The reduced model was not recentred (it is solved one level down), so
+  st_e16's ran on the Python tree; certified in 1.2 s, 39 nodes, once it is.
+- The build held every intermediate model whole and had no deadline:
+  acopf_caseactivsg25k_qcqp peaked at 5.7 GB (OFF 3.9 GB) and built for 42 s
+  of a 30 s limit. Now only the current model is whole and the build stops
+  between passes at a quarter of the remaining limit: 2.75 GB, 3 passes in
+  21.7 s, solve inside its limit.
+- An empty LP (presolve fixed every column) returned duals of the wrong
+  size from the HiGHS path (#1385 branch).
+
+### 154.4 Panel
+
+264 MINLPLib instances where the pass removes at least 10% of columns, 30 s,
+3 workers, frozen copy of the branch per rep.
+
+| rep | fired | certified OFF / ON | incumbents OFF / ON | SGM wall ON/OFF |
+|---|---|---|---|---|
+| 1 (before the residual fix) | 260 | 118 / 121 | 219 / 215 | 0.932 |
+| 2 (before the build limits) | 262 | 119 / 122 | 220 / 218 | 0.935 |
+| 3 (final build) | 263 | 118 / 121 | 222 / 218 | 0.940 |
+
+All reps: 0 wrong, 0 lifted points rejected by `verify_point`. Rep 3 has no
+ON-only kill (acopf_caseactivsg25k_qcqp was RSS-killed ON in reps 1 and 2).
+Solved in both ON reps of 2 and 3 and neither OFF rep:
+kall_circlesrectangles_c1r13, rsyn0820m04hfsg, wastewater12m2
+(watercontamination0202 in reps 1 and 2, ann_compressor_exp in reps 1 and
+3). Lost in all three: ann_fermentation_exp (aggregation weakens its
+bounding; Python tree both arms).
+
+Incumbents, reps 2 and 3 alike: ON loses camcns, gancns, chp_partload,
+crudeoil_lee3_06, crudeoil_lee3_07 and wager, and gains arki0005,
+crudeoil_li05, gams02 and space960. The #2469 heuristics-first phase runs on
+the reduced model (once, with the remaining budget); on a standalone wager
+run neither arm found its point, so these are which point the wall-clock
+heuristics reach, but the losses repeat and are recorded as a cost.
+
+Verdict: soundness is clean on all three reps (0 wrong, no bound past a
+known optimum, 0 lifted points rejected). Bar 1 is NOT met as CLAUDE.md §5
+writes it: ann_fermentation_exp is `gap_certified` OFF and uncertified ON in
+every rep, a certification regression. **Retraction:** an earlier version of
+this paragraph, the audit row and `apply_enabled`'s docstring said "bar 1
+passes on all three reps"; that was wrong, and the owner's graduation was
+made on it. Bar 2: certifications +3 net and wall 6% lower on the certified
+set, incumbents -4 net. The owner shipped the route default OFF
+(2026-12-13); `DISCOPT_PRESOLVE_APPLY=1` opts in.
+
+ann_fermentation_exp, measured after the review (branch head, 1 process):
+OFF certifies -99.9366 in 283 nodes (20 s); ON stays at bound -100.0077
+after 5075 nodes (200 s). The pass removes x4, x6, x8 and x11, all linear
+columns. The root bound is the same in both arms (-165.879, `max_nodes=1`,
+deterministic) and ON is tighter at 50 nodes (-100.142 vs -102.534), so
+the loss is in the tree, not the relaxation. With `DISCOPT_DEFINED_VARS=0`
+neither arm certifies in 400 nodes. The detector's affine-output rule marks
+x0 and x1 in the original (their rows' strict minimum degree) and nothing
+in the reduced model, where x0, x2, x5 and x7 all occur twice. Two probes
+falsify "the branching set is the cause": marking x0 and x1 in the reduced
+model (bound -100.0196 after 1485 nodes, 60 s), and marking exactly
+{x0, x1, x9, x10} to mirror OFF's candidates (-100.0249, 1455 nodes). No
+structural property to decline on is known yet.
+
+The six incumbent losses repeat across reps, so they are systematic, not
+spread. The mechanism measured so far: the #2469 heuristics-first phase runs
+once, on the reduced model, with the remaining budget, and its wall-clock
+sub-budgets reach a different point; on a standalone wager run neither arm
+found a point. Which property of the six makes the reduced model's
+heuristics miss is not known.
+
+### 154.5 What ships, and what default ON found
+
+Smoke with the route on by default failed 39 tests; all passed with it off.
+The route (default OFF, opt-in) ships with the scope the panel measured:
+
+- It runs only when the pass removes at least 10% of the columns, the
+  property that selected the panel. About 320 MINLPLib instances reduce by
+  less and were never measured; one of them, kall_congruentcircles_c51
+  (1 of 14 columns), went from under 20k nodes to 514k with the route.
+- LP and MILP decline: their engines presolve and return duals the lifted
+  result drops. QP keeps the route (the six panel QPs certify in both arms).
+- A lifted objective that differs from the reduced one falls back to the
+  original solve instead of raising: an ill-scaled LP (coefficients near
+  1e14) differed by 4e-5.
+- When every column is fixed, the single point is verified on the original
+  and returned as the optimum; the convex-NLP route returned
+  `iteration_limit` on such a model, with or without the route.
+- The reduced model of a GDP-lowered model keeps its auxiliaries' reserved
+  names (`model_from_repr(..., allow_generated_names=True)`); the rebuild
+  was refused for every lowered model.
+
+No panel instance is LP or MILP, all reduce by at least 10%, and none raised
+or was fully fixed, so 154.4's numbers stand for this scope.

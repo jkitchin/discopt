@@ -22,6 +22,7 @@ Each option must either take effect or be refused/declared loudly. Covered here:
 
 from __future__ import annotations
 
+import re
 import warnings
 
 import discopt.modeling as dm
@@ -407,7 +408,9 @@ def _kernel_gap_solve(monkeypatch, **kw):
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
         r = _haverly().solve(time_limit=60, **kw)
-    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
+    # The presolve-apply route (default ON) prefixes the route of the reduced solve.
+    route = re.sub(r"^\[presolve-apply [^\]]*\] ", "", r.algorithm_route)
+    assert route.startswith("native-spatial"), r.algorithm_route
     return r, [w for w in rec if "gap_tolerance" in str(w.message)]
 
 

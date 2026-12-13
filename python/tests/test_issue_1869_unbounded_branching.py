@@ -61,6 +61,9 @@ def test_flag_off_drains_unresolved(name, monkeypatch):
     monkeypatch.setenv(FLAG, "0")
     monkeypatch.setenv("DISCOPT_RLT_STRIP_RETRY", "0")
     monkeypatch.setenv("DISCOPT_DEFINED_VARS", "0")
+    # The presolve-apply route substitutes haverly's defined columns away and the
+    # reduced model certifies, so it is pinned off as well.
+    monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
     r = _solve(name)
     assert not r.gap_certified
     assert r.termination == "unresolved", r.termination

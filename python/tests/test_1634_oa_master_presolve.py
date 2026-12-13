@@ -14,6 +14,7 @@ Truth here is exhaustive enumeration over the integer box.
 from __future__ import annotations
 
 import itertools
+import re
 
 import numpy as np
 import pytest
@@ -114,7 +115,8 @@ def test_convex_minlp_route_does_not_certify_the_pruned_master(monkeypatch, rout
         s = m.continuous(f"s{i}", lb=0.0, ub=1e9)
         m.subject_to(sum(A181[i][j] * xs[j] for j in range(5)) + s == B181[i])
     r = m.solve(time_limit=60)
-    route = str(r.algorithm_route)
+    # The presolve-apply route (default ON) prefixes the route of the reduced solve.
+    route = re.sub(r"^\[presolve-apply [^\]]*\] ", "", str(r.algorithm_route))
     assert route.startswith(f"mip-nlp/{route_method}:") and "master=highs" in route, route
     assert r.bound is not None
     assert r.bound <= TRUTH181 + YARD, (r.bound, TRUTH181)

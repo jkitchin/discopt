@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 
 import discopt.modeling as dm
@@ -136,7 +137,10 @@ def test_python_tree_does_not_drop_an_empty_child(kw):
     tally = dict(BOUND_PROVENANCE)
     assert tally.get("ns_safe_bound", 0) > 0, tally
     assert tally.get("trusted_vertex", 0) == 0 and tally.get("trusted_backend", 0) == 0, tally
-    assert r.algorithm_route.startswith("spatial-bb"), r.algorithm_route
+    # The presolve-apply route (default ON) prefixes the route of the reduced solve;
+    # ``presolve=False`` declines it.
+    route = re.sub(r"^\[presolve-apply [^\]]*\] ", "", r.algorithm_route)
+    assert route.startswith("spatial-bb"), r.algorithm_route
     assert r.status == "optimal", (r.status, r.objective, r.bound, r.termination)
     assert r.objective == pytest.approx(400.0, rel=1e-6)
     assert r.bound == pytest.approx(400.0, rel=1e-4)

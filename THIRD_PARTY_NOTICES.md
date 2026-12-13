@@ -122,6 +122,13 @@ differs from SCIP's.
 global rows are aggregated into a propagate-only proof row, with SCIP's
 `conflict/uselocalrows` and `conflict/maxvarsfac` defaults. Its header lists the changes.
 
+`crates/discopt-core/src/presolve/substitute.rs` implements, from their documented rules,
+two aggregations of SCIP's linear constraint handler (`src/scip/cons_linear.c`, the same
+release): integer aggregation under implied integrality (`SCIPaggregateVars`) and the
+multi-aggregation of a column singleton of a long equality (`convertLongEquality`, with its
+`maxmultaggrquot` default). No SCIP source was translated; the module header says how it
+differs.
+
 `python/discopt/_relax/undercover.py` implements the published undercover method (Berthold
 and Gleixner, Math. Program. 144, 2014) that SCIP's `src/scip/heur_undercover.c` also
 implements: a covering MIP picks the variables to fix, then the sub-MIP left is solved. It is

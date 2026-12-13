@@ -11165,6 +11165,48 @@ class Model:
 
         _ubm_snapshot = _ubm_use_counts(self)
 
+        # ``DISCOPT_PRESOLVE_APPLY`` (default OFF, ``=1`` opts in): solve the model
+        # the Rust presolve's substitution pass reduces it to, and lift the point back
+        # (``_presolve_apply``). Only the caller's own top-level solve, with nothing
+        # the reduced model cannot carry through (callbacks, a start point, derived
+        # reports); before recentring, so the reduced solve gets the whole limit.
+        from discopt.modeling import _presolve_apply
+
+        if (
+            _presolve_apply.apply_enabled()
+            and _SOLVE_DEPTH.get() == 1
+            and not stream
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and initial_solution is None
+            and warm_start is None
+            and solver is None
+            and not (llm or sensitivity or validate)
+        ):
+            _pa_result = _presolve_apply.try_solve(
+                self,
+                dict(
+                    time_limit=time_limit,
+                    gap_tolerance=gap_tolerance,
+                    abs_gap_tolerance=abs_gap_tolerance,
+                    threads=threads,
+                    deterministic=deterministic,
+                    partitions=partitions,
+                    skip_convex_check=skip_convex_check,
+                    nlp_bb=nlp_bb,
+                    verify_incumbent=verify_incumbent,
+                    gauss_newton=gauss_newton,
+                    tuning=tuning,
+                    debug=debug,
+                    **kwargs,
+                ),
+                _t_solve0 + float(time_limit),
+            )
+            if _pa_result is not None:
+                return _pa_result
+
         # --- #1537 C: exact recentring of large-offset variables (default ON; =0 opts out) ---
         # A box far from the origin is the same model in coordinates ``x = z + c``
         # but not the same numerics (23/69 certificates lost and 4 false ones under
@@ -11181,8 +11223,14 @@ class Model:
             # a tightened model of its own (RENS, a relaxation probe...) is a nested
             # ``Model.solve``; recentring those broke bound neutrality on unshifted
             # models (graduation panel: 4stufen, hda, heatexch_gen* reported moved
-            # variables although the user's model has nothing to move).
-            and _SOLVE_DEPTH.get() == 1
+            # variables although the user's model has nothing to move). The
+            # presolve-apply route's reduced model (``DISCOPT_PRESOLVE_APPLY``) is the
+            # caller's solve too, one level down: without recentring the native kernel
+            # refused st_e16's reduced model (certified in 1 s unreduced).
+            and (
+                _SOLVE_DEPTH.get() == 1
+                or (_SOLVE_DEPTH.get() == 2 and getattr(self, "_presolve_reduced", False))
+            )
             and not getattr(self, "_recentre_inner", False)
             and not stream
             and lazy_constraints is None
@@ -14800,7 +14848,7 @@ class Model:
         """
         if name in self._names:
             raise ValueError(f"Name '{name}' already used in model")
-        if name.startswith(GDP_AUX_PREFIX):
+        if name.startswith(GDP_AUX_PREFIX) and not getattr(self, "_allow_generated_names", False):
             raise ValueError(
                 f"Name {name!r} is reserved: the {GDP_AUX_PREFIX!r} prefix belongs to "
                 "GDP compiler auxiliaries (disjunction selectors, Tseitin variables), "
@@ -15675,7 +15723,7 @@ def _rebalance_deep_sum(expr: "Expression") -> "Expression":
     return terms[0]
 
 
-def model_from_repr(rep, name: str) -> Model:
+def model_from_repr(rep, name: str, allow_generated_names: bool = False) -> Model:
     """Build a Python :class:`Model` from a Rust ``ModelRepr``.
 
     Shared by :func:`from_nl` (whose ``rep`` comes from the ``.nl`` parser) and
@@ -15697,6 +15745,11 @@ def model_from_repr(rep, name: str) -> Model:
     from discopt._relax.nl_reconstruction import reconstruct_dag
 
     m = Model(name)
+    # A faithful copy of a model that already holds a GDP lowering's auxiliaries
+    # (the presolve-apply route's reduced model) keeps their reserved names; a
+    # parsed or user-facing rebuild still refuses them (``Model._check_name``).
+    if allow_generated_names:
+        m._allow_generated_names = True
 
     var_types = rep.var_types()
     var_names = rep.var_names()
@@ -15724,6 +15777,7 @@ def model_from_repr(rep, name: str) -> Model:
             var.ub = np.broadcast_to(np.clip(np.asarray(ub, dtype=np.float64), 0.0, 1.0), shape)
         elif vt == "integer":
             m.integer(vname, shape=shape, lb=lb, ub=ub)
+    m.__dict__.pop("_allow_generated_names", None)
 
     # A model whose every row is linear takes its rows as matrix blocks
     # (``DISCOPT_NL_LINEAR_MATRIX``); only the objective is rebuilt as an expression.

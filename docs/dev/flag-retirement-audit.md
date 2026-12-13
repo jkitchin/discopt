@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 86 -->
+<!-- live-solver-math-gates: 87 -->
+
+_86 -> 87 (2026-12-13): `DISCOPT_PRESOLVE_APPLY` (solve the model SCIP's aggregations leave, lift and verify the point) ships default OFF by the owner's decision: its panel failed bar 1 on ann_fermentation_exp (its row, near the end)._
 
 _85 -> 86 (2026-12-13): `DISCOPT_HEUR_FIRST_PRESTART_RERUN` (the heuristics-first phase reruns a pre-start LP pump stopped on its cap, first in the second pass with twice that cap; parity phase 5) added default OFF, panel owed: mpbp_21 gains a verified point 3/3 vs 0/3, mpbp_30 3/3 vs 2/3, none lost (its row, at the end)._
 
@@ -1628,6 +1630,12 @@ later scan does not mistake them for unclassified gates.
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_KERNEL_ROOT_MILP_CUTS` (`_relax/kernel_root_cuts.py`, hook in `spatial_producer._attempt`; deleted) | The #781 c-MIR, cover and GMI separators run for up to 30 rounds on the native kernel's real-box root relaxation. The binding cuts are appended as global fixed rows of the spec. Bound-changing. | Performance-plan section 152. 3 interleaved reps, 60 s, on the 10 parity tree-size targets. tln6 certified 3/3 in 7.9 s, against 1/3 in 44.7 ± 26.6 s OFF. crudeoil_pooling_ct4's 60 s gap went from 1.6 to 3.5% down to 0.13%, still uncertified. sporttournament14 ran 24% fewer nodes for the same bound. tln5 ran 4% more nodes and took 0.47 s longer. The rest were unchanged. The pre-registered criterion (time-to-certify or nodes improved on at least 3 targets) failed. Tests: differential bound on 4 fixed boxes and feasible-point sampling, both clean. | **Retired 2026-12-13 in the PR that introduced it.** Bar 2 is not met (1 of 3 targets). The code is recoverable from `a1b773845`. Next step: a kernel cut pool with aging (section 152). |
+
+### Rows added 2026-12-13 (presolve-apply route)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_PRESOLVE_APPLY` (`modeling/_presolve_apply.py`, `apply_enabled`; called from `Model.solve` before recentring) | Solve the model the Rust substitution pass leaves (`presolve/substitute.rs`: SCIP's doubleton and integer aggregation and column-singleton multi-aggregation, columns eliminated only where they occur linearly), lift the point through the postsolve chain and verify it on the original; a reduced `infeasible` falls back to the original solve. Reintroduces the solve-path entry #1388 retired from `DISCOPT_PRESOLVE_SUBSTITUTE`, whose pass also eliminated columns inside nonlinear terms (performance-plan §154.1). | §154.4: 264 MINLPLib instances with >= 10% of columns removable, 30 s, 3 reps: 0 wrong, 0 lifted points rejected; certified OFF 118/119/118, ON 121/122/121; newly solved in both ON reps of the final two and neither OFF: kall_circlesrectangles_c1r13, rsyn0820m04hfsg, wastewater12m2; lost: ann_fermentation_exp; incumbents -4 net (6 lost, 4 gained, both reps); SGM wall ON/OFF 0.94. | **Default OFF (owner decision, 2026-12-13); `DISCOPT_PRESOLVE_APPLY=1` opts in.** Bar 1 is not met: ann_fermentation_exp regresses from certified to uncertified in every rep (§154.4; an earlier "bar 1 passes" here was wrong and is retracted there). What would change the default: a structural cause for that loss, declined on or fixed (the root bound is identical in both arms and two branching-set probes are falsified, §154.4), and a panel re-run that meets bar 1. Bar 2: certifications +3 net and wall -6%, incumbents -4 net, accepted as not harmful for a faithful port of SCIP's default aggregations (§5 bar 2, reason a). Ships in the measured scope only: at least 10% of columns removed (the panel's selection), LP and MILP declined (§154.5). |
 
 ### Rows added 2026-12-13 (parity phase 5 pre-start rerun)
 
