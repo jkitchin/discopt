@@ -22342,3 +22342,27 @@ as timing noise. That was wrong, and is retracted here.
 The dive checks about one assignment per run, while SCIP tests assignments by
 propagation and conflict analysis at roughly a millisecond each. What remains is a new
 component, not a setting.
+
+### 148.12 A faster assignment search is not the missing piece (2026-12-13)
+
+Hypothesis (option 1 after 148.11): discopt tests too few integer assignments per
+second; a fix-and-propagate search with conflict learning would close the gap to SCIP.
+Kill: if the existing search already produces assignments quickly and a cheap check
+cannot tell dead ones from live ones, speed is not the lever.
+
+Measured on gastrans582_cool12 (scratchpad probes `cp_entry.py`, `cp_leaf_lp.py`):
+
+* The existing CP dive (`presolve/nl_dive.rs`, `rep.nl_dive`) is fast: 200 complete
+  assignments in 1.06 s (9,081 propagations, 8,561 per second, 241 backtracks). Every
+  leaf differs from SCIP's assignment in 88-93 of 247 integers, and none holds SCIP's
+  point. `heuristics.nl_dive` with 20 leaves and 90 s completes none by NLP.
+* On the FBBT box, the kernel's node LP rejects none of 30 leaves (all root LPs
+  optimal), and `refute_box` leaves all 30 open at a 5 s / 60-node cap.
+* On the cached 2-round OBBT box, the root node LP rejects **all 30** leaves in
+  0.07-0.08 s each. SCIP's assignment (the control) is not rejected.
+
+So the hypothesis is falsified: the search rate is not the limit, and a faster search
+without the OBBT box only produces dead assignments faster. The useful filter is the
+node LP on the OBBT box, which is what `lp_dive` already uses. Its limit at 30 s is the
+cost of getting that box: kernel spec about 4 s, then two OBBT rounds about 8 s, before
+the first node.
