@@ -21798,16 +21798,325 @@ continuous kernel-routed MINLPLib instances that end with a primal gap at 30 s
 rows and worse on 9 of 90 (the extra NLPs take seed time). Kill criterion
 (no instance gained, incumbents not better) fired; not shipped.
 
-## 149. SCIP's aggregations applied to the solved model (2026-12-13)
+## 149. Parity phase 1: a seedless kernel on integer models (falsified, 2026-12-13)
 
-`DISCOPT_PRESOLVE_APPLY` (default OFF) solves the model that the Rust
+The SCIP-parity scoreboard (#2545) lists 32 losses where SCIP finds a point at
+30 s and discopt does not: 22 end with "Native kernel: no verified seed on an
+integer model and the kernel phases' budget is spent; Python tree", and 10 with
+no search started. Hypothesis: the seed requirement starves the main kernel
+tree, which would find points on these models if allowed to run seedless.
+
+### 149.1 The seed rule is a time rule, not a soundness guard
+
+`_kernel_seed_gate_enabled` (`solver.py:2387`, under `DISCOPT_KERNEL_REAL_POW`)
+does not refuse the kernel. Since section 123.4 an integer model with no
+verified seed already gets a capped *unseeded* kernel trial, kept if it
+certifies or has an incumbent. The trial and the root probe share one slice,
+`_KERNEL_SEED_BUDGET_FRAC` (0.5) of the time left when the route starts
+(`solver.py:4995`). The log line above means that slice was spent before the
+trial began (`solver.py:5356`). Nothing about soundness depends on it, so the
+lever was open. On these models the slice is spent because heuristics-first
+(section 147; up to about 18 s of a 30 s limit with the #2491 extension) runs
+first, so the route starts at about 23 s.
+
+### 149.2 Entry experiment
+
+The 31 instances of the two lists, less ex7_3_6, product2, prolog,
+sepasequ_convent and waste (phase-3 items), at 30 s, gap 1e-4, 1 rep per arm, arms interleaved per instance, 3 jobs, load 6 to 10,
+tree `0928582ac` (asserted by `discopt.__file__`). Incumbents were
+independently verified against the `.nl`; bounds were checked against
+`minlplib.solu`. The arms:
+
+- `base` :: the default.
+- `noext` :: `DISCOPT_HEUR_FIRST_EXTEND=0`.
+- `noext_frac1` :: no extension, and the kernel slice set to all the time
+  left (`_KERNEL_SEED_BUDGET_FRAC = 1.0`).
+- `nohf_frac1` :: no heuristics-first, and the full slice for the kernel.
+- `nohf` :: `DISCOPT_HEUR_FIRST=0`.
+
+The kill criterion: fewer than 5 more instances with a point than `base`, or
+any wrong result.
+
+The results, as instances with a verified point, of 31:
+
+- `base` :: 4 (gastrans582_warm31_95, hvb11, nd_netgen-3000-1-1-b-b-ns_7,
+  portfol_robust200_03).
+- `noext` :: 4 (adds crudeoil_lee3_07, loses portfol_robust200_03).
+- `noext_frac1` :: 3.
+- `nohf_frac1` :: 1 (hvb11, from `early_primal`).
+- `nohf` :: 1.
+
+(The phase-0 scoreboard's 7 of 31 counts a point in any of 3 reps. This is
+1 rep, at higher load.)
+
+There were 0 wrong results, 0 certified, and 155 of 155 runs completed.
+
+**The probe fired.** `KERNEL_SEED_GATE_STATS` in `nohf_frac1`: 22 trial
+entries, 1 skipped, 21 run, 21 declined. The seedless kernel ran on 21 integer
+instances with about 13 to 15 s each and found an incumbent on none. (In
+`base` all 22 entries were skipped, which is the log line.) On beuster the
+kernel trial with about 20 s found nothing, while SCIP has a point at 0.49 s.
+
+**Verdict: killed.** Every point discopt gets on this set comes from
+heuristics-first (tree-polished) or `early_primal`. Removing heuristics-first
+to fund the kernel loses 3 of 4 points. Shortening it (`noext`) is a wash.
+The gap is a primal-heuristic gap (SCIP's first points come from its
+heuristics before or at the root), not a time-allocation gap in the kernel
+route. No flag was added.
+
+Commands (run data in the session scratchpad, not the repo): `drive.py
+targets.txt base,noext,noext_frac1,nohf_frac1,nohf 1 30 3 <tree> entry.jsonl`;
+`analyze_arms.py` (points, wrong results against `.solu`) and `gate_tally.py`
+(probe counts).
+
+## 150. Parity phase 2: a stall clock over the whole native seed (falsified, 2026-12-13)
+
+**Target.** The setup cost on seven small models where SCIP finishes in 0.02 to
+0.8 s and discopt takes 3 to 18 s: ex5_3_2, st_m2, gastrans,
+pooling_bental4stp, tln5, nvs05 and genpooling_lee1.
+
+**Entry measurement.** Each run was profiled with cProfile from `Model.solve`
+to the first main-search entry. Settings: 3 reps, 30 s, the worktree at
+`0928582ac`, `discopt.__file__` asserted, load 4.5 to 13.9. All 21 runs went
+to the native kernel and certified. Search start, over the 3 reps:
+
+- ex5_3_2 :: 2.8 to 3.1 s. Of that, the seed takes 2.3 s; its best point
+  comes 0.03 s in.
+- st_m2 :: 3.7 s; the seed takes 2.7 s, and its best point comes 0.03 s in.
+- pooling_bental4stp :: 3.1 s; the seed takes 2.5 s, and its best point
+  comes 0.58 s in.
+- genpooling_lee1 :: 13.0 s. The seed takes the full 12.0 s
+  (`_NATIVE_SEED_HEURISTIC_S`). Its best point comes 0.07 s in, and then 216
+  enumeration sub-NLPs produce 151 more candidates, none of them better.
+- gastrans :: 4.3 s; most of it is 2.2 s in the heuristics-first phase.
+- nvs05 :: 4.9 s; 2.7 s of it is in the heuristics-first phase.
+- tln5 :: 5.8 s, of which 4.9 s is the #1940 lifted-MILP race slice. That is
+  a route decision.
+
+The spread across reps is at most 0.34 s on every instance.
+
+On the first four the seed keeps pulling candidates long after its best
+point, and both of its stops miss:
+
+- The root-attained stop (#2421, rtol 1e-9) needs a root gap that is closed,
+  and here the gaps are 10 to 72%.
+- The #2430 stall stop lives only inside `continuous_multistart`.
+- The integer sub-NLP enumeration has no stall stop at all.
+
+**Hypothesis.** It was written before any change.
+`DISCOPT_KERNEL_SEED_WIDE_STALL`, default OFF, applies #2430's rule to every
+source of the seed. A source may not start once the seed's best verified
+value has gone `max(floor, t_imp - t_enter)` without a relative improvement
+above 1e-6. The same check applies to each combination of the enumeration. A
+source that has started keeps its own deadline. The rule is off under
+`deterministic`.
+
+This should move search start earlier by at least 1 s median over the seven,
+with outcomes unchanged. Kill it if the median saving is under 1 s at a floor
+where the panel is cert-clean, or if the panel at the chosen floor is not
+cert-clean.
+
+**Floor sweep.** 1 rep at 30 s, arms interleaved, search start OFF versus ON:
+
+- Floors 0.5, 1 and 2 s :: genpooling_lee1 goes from 12.7 to 1.3, 1.8 and
+  2.8 s. At 0.5 s st_m2 goes from 3.0 to 1.0 s. Nothing else moves.
+  - On ex5_3_2 and pooling the time is spent inside consensus and the
+    continuous multistart. Both start before a 0.25 s or longer clock closes.
+- Floor 0.1 s :: ex5_3_2 goes from 2.6 to 0.4 s, pooling_bental4stp from 2.8
+  to 0.6 s, and kall_diffcircles_9 from 3.8 to 0.6 s. Final objectives are
+  unchanged at 1e-4 on these and on the instances that 132.2 found sensitive:
+  kall_circles_c8a, kall_diffcircles_9, pooling_adhya1stp and ex14_1_7.
+- So only at 0.1 s does the median over the seven reach about 2 s. At 0.5 s
+  it is 0, because only st_m2 and genpooling_lee1 move. gastrans, nvs05 and
+  tln5 have no seed cost at any floor.
+
+**Section-5 panel at floor 0.1 s.** `flag_onoff_corpus_panel.py --time-limit
+30 --jobs 2`, ON versus OFF, 136 instances. The population was the in-repo
+corpus, the seven, and 132.2's continuous class: pooling_adhya*,
+kall_circles_c*, kall_diffcircles_*, wastewater*, waterund*, st_rv9,
+himmel16, orth_d3m6 and orth_d3m6_pl. Results:
+
+- 261 incumbent feasibility checks, 0 errors.
+- Certified 93 to 92: gained none, lost **ex14_1_7**.
+  - OFF found the optimum 4.0e-8 and certified in 1 node and 1.5 s.
+  - ON kept the seed value 0.135 and ran 54,156 nodes to the time limit.
+  - Load at that row was 8.8.
+  - This is 132.2's own count-rule example, whose optimum comes from the
+    multistart's 26th start. ON, the clock closed before the multistart
+    began.
+- Over the 92 certified in both arms the flag helped otherwise: wall 278.8 to
+  229.7 s, SGM 1.665 to 1.363 s. The 13 rows whose wall moved by more than
+  2 s are all faster ON:
+  - genpooling_lee1 17.9 to 6.3 s;
+  - nvs09 5.8 to 0.5 s;
+  - st_m2 3.1 to 1.1 s;
+  - ex5_3_2 3.0 to 0.9 s.
+- On the seven, node counts were unchanged except tln5 (9034 vs 9096, run to
+  run), and every one certified in both arms.
+
+**The loss does not reproduce at moderate load.** ex14_1_7 was run 3 more
+reps at floors 0.1 and 0.5, interleaved with OFF, at load 4.3 to 5.2, and 3
+more under six busy loops (load 5.8 to 6.3). It certified in 1 node in all
+18 runs. The rule is a wall-clock rule with a 0.1 s floor. Whether the
+multistart starts depends on how long the earlier sources take, so the
+outcome moves with machine load. One panel row was enough to show it.
+
+**Verdict: killed.** Both arms of the criterion fire:
+
+- At 0.1 s the panel is not cert-clean (section 5 bar 1).
+- At 0.5 s and above, which do not cut the multistart, the median saving
+  over the seven is 0.
+
+The flag and its implementation were not shipped. The setup cost on the
+seven is three different things:
+
+- the seed's continuous search (ex5_3_2, st_m2, pooling);
+- the heuristics-first phase (gastrans, nvs05);
+- a route slice (tln5).
+
+No single general rule removes all three. What the panel does show is
+measured but not shipped: with a 0.5 s or longer floor, the integer
+enumeration's stall stop is the only part that acts (genpooling_lee1, 12 s
+saved). On these seven that is one instance, which is below this phase's bar.
+
+Commands (run data in the session scratchpad, not the repo):
+
+- `setup_probe.py` and `run_entry.py` :: the profiled entry measurement.
+- `seed_trace.py` :: every verified seed candidate, with its time and source.
+- `ab.py <tree> <out> <reps> <floors> <names>` :: the interleaved floor sweep.
+- `flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_SEED_WIDE_STALL` :: the
+  panel. The implementation diff is kept with the run data.
+
+## 152. Parity phase 4: root MILP cuts in the native spatial kernel (falsified, 2026-12-13)
+
+**Target.** Tree size on the ten instances where discopt runs far more nodes
+than SCIP: chakra, sporttournament14, tln5, tln6, carton7, carton9, ex1252a,
+crudeoil_pooling_ct2, crudeoil_pooling_ct4 and crudeoil_lee1_09.
+
+**Entry classification.** Settings: 30 s, the worktree at `2780f0e81`, SCIP
+10 roots with separators on and off. Each target was classed as (i) root gap,
+(ii) branching, (iii) primal or (iv) per-node cost:
+
+- (i), closable by MILP cuts :: sporttournament14, tln5, tln6,
+  crudeoil_pooling_ct2 and crudeoil_pooling_ct4.
+  - With its separators off, SCIP's root falls to or below ours on tln5, tln6
+    and sporttournament14.
+  - SCIP's own separators, run on discopt's kernel relaxation, recover SCIP's
+    root on tln5, tln6 and both crudeoil_pooling instances.
+- (i), base relaxation, plus (iii) :: carton7 and carton9.
+  - Our root is 26 and 30, against SCIP's 129 and 164; cuts close part of it.
+- (i), base relaxation, no integers :: chakra. Out of scope (section 102).
+- (iv) plus (ii) :: ex1252a. Its root is about 0 in both solvers.
+- (iv) plus (iii) :: crudeoil_lee1_09. All roots are 80.
+
+**Hypothesis.** It was written before any code. The native kernel separates
+no MILP cuts. Running the graduated NLP-BB root separators (#781: c-MIR,
+cover, GMI) on the kernel's real-box root relaxation, and appending the
+binding cuts as global fixed rows of the spec, raises every node's bound and
+shrinks the tree on the cut-sensitive targets. The cuts are valid at every
+node because they are implied by the root-box relaxation plus integrality,
+and the kernel only shrinks the box.
+
+Entry evidence: on our rows the in-house separators reproduce at least 50% of
+SCIP's cut gain on 5 of the 7 cut-sensitive targets.
+
+Kill if either holds:
+
+- the node count or time-to-certify does not improve on at least 3 targets
+  beyond the rep spread;
+- the corpus panel shows a soundness failure or a broad regression.
+
+A tighter root that does not shrink the tree counts as a kill (#727,
+`DISCOPT_CUT_INHERIT`).
+
+**Implementation.** `DISCOPT_KERNEL_ROOT_MILP_CUTS`, default OFF, is in
+`_relax/kernel_root_cuts.py` with a hook in `spatial_producer._attempt`. It
+runs up to 30 rounds and stops after 2 stalled rounds. Of the cuts, it keeps
+only those binding at the final LP point.
+
+The tests in `test_parity4_kernel_root_milp_cuts.py` passed (13 tests):
+
+- a differential bound test on 4 fixed boxes against a brute-force optimum;
+- feasible-point sampling with the lifted column at its true value;
+- OFF leaves the spec unchanged.
+
+Commit `a1b773845` holds the implementation and tests. The next commit
+reverts it.
+
+**What the separators did on the solver path** (one trace per target, flag
+ON):
+
+- sporttournament14 :: root 120 to 116.6 (max), 43 rows, 0.18 s.
+- tln5 :: 9.664 to 10.100, 22 rows, 0.02 s.
+- tln6 :: 14.691 to 15.000, 15 rows, 0.04 s.
+- carton7 :: 26.0 to 26.79, 10 rows, 0.31 s.
+- carton9 :: no gain, 0 rows. The entry probe's gain was on a different box.
+- crudeoil_pooling_ct2 :: 11513 to 11019 (max), 17 rows, 0.94 s.
+- crudeoil_pooling_ct4 :: 13904 to 13583 (max), 17 rows, 0.79 s.
+- crudeoil_lee1_09 :: declined by the scope check (no integer column, no
+  rows, or over the dense-size cap; which one was not recorded).
+
+Separation time is at most 0.94 s, so nothing below is setup cost.
+
+**A/B.** 3 reps, 60 s, the arms OFF and ON interleaved with the order
+alternating per rep, `discopt.__file__` and a branch marker asserted. Load
+was 3.3 to 6.4 throughout, one job at a time. Results as OFF versus ON:
+
+- tln6 :: certified 1/3 versus 3/3; wall 44.7 ± 26.6 s versus 7.89 ± 0.01 s;
+  nodes 52403, 52580, 25672 versus 10243, 10191, 10191. **The one win.**
+- crudeoil_pooling_ct4 (max, optimum 13241.5) :: uncertified in both. The
+  bound at 60 s is 13705.7, 13705.0, 13454.3 versus 13258.4 in all three, a
+  gap of 1.6 to 3.5% versus 0.13%.
+- tln5 :: certified 3/3 in both. Nodes about 9250 versus about 9626 (+4%),
+  wall 5.96 ± 0.02 s versus 6.43 ± 0.00 s. Slightly worse.
+- sporttournament14 :: uncertified in both, bound 97 in all reps. Nodes in
+  60 s about 59100 versus about 45000 (−24%): the 43 rows cost throughput
+  and buy nothing.
+- crudeoil_pooling_ct2 :: uncertified, the bound equal at 60 s (10296.7
+  versus 10296.6). Nodes 754 versus 656.
+- carton7 :: uncertified. The incumbents differ (410, 410, 394 versus 254,
+  274, 264), which is a primal effect. The bound is within run-to-run spread
+  (106.0 to 106.8 versus 102.2 to 107.6).
+- carton9, ex1252a, chakra, crudeoil_lee1_09 :: unchanged within spread.
+
+**Verdict: killed** by criterion (a), as pre-registered. Only tln6 improves
+its time-to-certify. crudeoil_pooling_ct4 closes its final gap but does not
+certify, so it does not count. sporttournament14 and tln5 move the wrong way
+on per-node cost. The corpus panel (criterion b) was not run: criterion (a)
+already decided the outcome.
+
+Following section 5, the retired flag leaves with its implementation: the
+PR that carries this section reverts `a1b773845`.
+
+**What the measurement says next.** The cuts help where they are few and
+sharp (tln6: 15 rows, root gap to SCIP closed from 0.53 to 0.22) and hurt
+where they are many and dense (sporttournament14: 43 rows, every node's LP
+pays for them and the bound does not move). A root-only cut set with no
+aging is the wrong shape for the kernel. The candidate follow-up is a kernel
+cut pool with HiGHS-style aging (`HighsCutPool`: a row not binding for k LP
+solves leaves the node LP). Its entry experiment is the sporttournament14
+throughput loss: with aging, ON must recover OFF's node rate while keeping
+the tln6 and ct4 gains.
+
+Commands (run data in the session scratchpad, not the repo):
+
+- `inhouse_cuts.py` :: the entry probe (our separators on our rows).
+- `trace_info.py <marker> names...` :: per-target separation info on the
+  solver path.
+- `ab.sh <reps> <tl> <out> names...` with `entry_one.py` :: the interleaved
+  A/B.
+- `look_ab.py <out>` :: the per-target summary above.
+
+## 153. SCIP's aggregations applied to the solved model (2026-12-13)
+
+`DISCOPT_PRESOLVE_APPLY` (default ON since 153.4) solves the model that the Rust
 substitution pass leaves (`presolve/substitute.rs`), lifts the point through
 the postsolve chain and verifies it on the original. The pass carries SCIP's
 linear aggregations: doubleton aggregation (`SCIPaggregateVars`), integer
 aggregation under an integral map, and column-singleton multi-aggregation
 (`convertLongEquality`, `maxmultaggrquot` 1e3).
 
-### 149.1 Two earlier conclusions, corrected
+### 153.1 Two earlier conclusions, corrected
 
 148.1 concluded that presolve is not the missing piece from discopt solving
 SCIP's presolved `.nl`. That file keeps every column: SCIP's writer emits the
@@ -21821,7 +22130,7 @@ the column takes part in (the dependency effect). The route here eliminates a
 column only where it occurs linearly, and is measured on a set selected by a
 property of the model (at least 10% of columns removable), not on the 66.
 
-### 149.2 What jkitchin/discopt-aggregation offers
+### 153.2 What jkitchin/discopt-aggregation offers
 
 Its ld1, ecd2 and ld2 rules are the doubleton rules already here. Its d2, gr
 and lm rules substitute nonlinear definitions, the dependency effect above;
@@ -21829,7 +22138,7 @@ not ported. The pieces used: multi-aggregation restricted to linear
 positions, integer aggregation under implied integrality, and a
 coefficient-growth guard.
 
-### 149.3 Defects found by the panel (fixed)
+### 153.3 Defects found by the panel (fixed)
 
 - A kept row resolved through the eliminations can merge to a cancellation
   residual: hda's splitter `a = b + c`, `b = 0.95a`, `c = 0.05a` became
@@ -21851,7 +22160,7 @@ coefficient-growth guard.
 - An empty LP (presolve fixed every column) returned duals of the wrong
   size from the HiGHS path (#1385 branch).
 
-### 149.4 Panel
+### 153.4 Panel
 
 264 MINLPLib instances where the pass removes at least 10% of columns, 30 s,
 3 workers, frozen copy of the branch per rep.
@@ -21878,5 +22187,6 @@ run neither arm found its point, so these are which point the wall-clock
 heuristics reach, but the losses repeat and are recorded as a cost.
 
 Verdict: bar 1 (cert-clean) passes on all three reps. Bar 2: certifications
-+3 net and wall 6% lower on the certified set, incumbents -4 net. Default
-OFF; graduation is the owner's call on this record.
++3 net and wall 6% lower on the certified set, incumbents -4 net. Graduated
+default ON by the owner (2026-12-13) as a faithful port of SCIP's default
+aggregations; `DISCOPT_PRESOLVE_APPLY=0` opts out.

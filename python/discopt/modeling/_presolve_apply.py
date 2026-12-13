@@ -41,9 +41,9 @@ found since: an affine substitution into a nonlinear term puts the source column
 twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` an
 ``exp`` argument went to [-2747, 2740] and the native kernel refused the model).
 ``substitute.rs`` now eliminates by an affine map only columns that occur in linear
-positions alone. See performance-plan §149.
+positions alone. See performance-plan §153.
 
-Default OFF until its panel (flag-retirement audit row).
+Default ON since its panel (flag-retirement audit row); ``=0`` opts out.
 """
 
 from __future__ import annotations
@@ -72,8 +72,14 @@ _BUILD_SHARE = 0.25
 
 
 def apply_enabled() -> bool:
-    """``DISCOPT_PRESOLVE_APPLY=1`` turns the route on (default OFF)."""
-    return os.environ.get(FLAG, "0").strip().lower() in ("1", "true", "on", "yes")
+    """The route is default ON; ``DISCOPT_PRESOLVE_APPLY=0`` opts out.
+
+    Graduated on the CLAUDE.md §5 panel (performance-plan §153.4): 264 MINLPLib
+    instances with >= 10% of columns removable, 3 reps, 0 wrong and 0 lifted
+    points rejected; certified +3 net, wall -6% on the certified set, incumbents
+    -4 net. A faithful port of SCIP's default aggregations, so neutral would do.
+    """
+    return os.environ.get(FLAG, "1").strip().lower() not in ("0", "false", "off", "no")
 
 
 def _decline_reason(model: "Model") -> Optional[str]:

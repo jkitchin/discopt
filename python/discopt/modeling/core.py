@@ -11153,8 +11153,8 @@ class Model:
 
         _ubm_snapshot = _ubm_use_counts(self)
 
-        # ``DISCOPT_PRESOLVE_APPLY`` (default OFF): solve the model the Rust presolve's
-        # substitution pass reduces it to, and lift the point back
+        # ``DISCOPT_PRESOLVE_APPLY`` (default ON, ``=0`` opts out): solve the model
+        # the Rust presolve's substitution pass reduces it to, and lift the point back
         # (``_presolve_apply``). Only the caller's own top-level solve, with nothing
         # the reduced model cannot carry through (callbacks, a start point, derived
         # reports); before recentring, so the reduced solve gets the whole limit.
