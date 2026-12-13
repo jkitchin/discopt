@@ -21797,3 +21797,72 @@ continuous kernel-routed MINLPLib instances that end with a primal gap at 30 s
 (SP-0), plus tricp: 2 reps, 0 wrong, certified 1 -> 1, incumbents better on 5
 rows and worse on 9 of 90 (the extra NLPs take seed time). Kill criterion
 (no instance gained, incumbents not better) fired; not shipped.
+
+## 149. SCIP's aggregations applied to the solved model (2026-12-13)
+
+`DISCOPT_PRESOLVE_APPLY` (default OFF) solves the model that the Rust
+substitution pass leaves (`presolve/substitute.rs`), lifts the point through
+the postsolve chain and verifies it on the original. The pass carries SCIP's
+linear aggregations: doubleton aggregation (`SCIPaggregateVars`), integer
+aggregation under an integral map, and column-singleton multi-aggregation
+(`convertLongEquality`, `maxmultaggrquot` 1e3).
+
+### 149.1 Two earlier conclusions, corrected
+
+148.1 concluded that presolve is not the missing piece from discopt solving
+SCIP's presolved `.nl`. That file keeps every column: SCIP's writer emits the
+aggregated variables too, so the experiment never removed one. It tested
+bound tightening, not aggregation, and says nothing about the latter.
+
+`DISCOPT_PRESOLVE_SUBSTITUTE` was retired by #1388 on 0 gains in 13 of 66
+vendored instances, with hda's bound loosened to -1.56e8. That pass also
+eliminated columns inside nonlinear terms, which weakens every relaxation
+the column takes part in (the dependency effect). The route here eliminates a
+column only where it occurs linearly, and is measured on a set selected by a
+property of the model (at least 10% of columns removable), not on the 66.
+
+### 149.2 What jkitchin/discopt-aggregation offers
+
+Its ld1, ecd2 and ld2 rules are the doubleton rules already here. Its d2, gr
+and lm rules substitute nonlinear definitions, the dependency effect above;
+not ported. The pieces used: multi-aggregation restricted to linear
+positions, integer aggregation under implied integrality, and a
+coefficient-growth guard.
+
+### 149.3 Defects found by the panel (fixed)
+
+- A kept row resolved through the eliminations can merge to a cancellation
+  residual: hda's splitter `a = b + c`, `b = 0.95a`, `c = 0.05a` became
+  `4.2e-17·a == 0`, which FBBT reads exactly as `a = 0`. The root McCormick
+  LP then proved the reduced model infeasible while the original's incumbent
+  satisfies it. A merged coefficient at most 1e-12 of the parts that formed
+  it is now dropped (SCIP's zero epsilon on aggregated coefficients, relative
+  form). It occurs on 4 of the 262 scanned instances (14 rows); crudeoil_li01
+  went from no point to 5112.18 (max), crudeoil_li05 from none to 2894.89.
+- A box crossed by one ulp after a bound transfer (hda x210) failed
+  `Model.validate`; it is collapsed to its midpoint.
+- The reduced model was not recentred (it is solved one level down), so
+  st_e16's ran on the Python tree; certified in 1.2 s, 39 nodes, once it is.
+- The build held every intermediate model whole and had no deadline:
+  acopf_caseactivsg25k_qcqp peaked at 5.7 GB (OFF 3.9 GB) and built for 42 s
+  of a 30 s limit. Now only the current model is whole and the build stops
+  between passes at a quarter of the remaining limit: 2.75 GB, 3 passes in
+  21.7 s, solve inside its limit.
+- An empty LP (presolve fixed every column) returned duals of the wrong
+  size from the HiGHS path (#1385 branch).
+
+### 149.4 Panel
+
+264 MINLPLib instances where the pass removes at least 10% of columns, 30 s,
+3 workers, frozen copy of the branch per rep.
+
+| rep | fired | certified OFF / ON | incumbents OFF / ON | SGM wall ON/OFF |
+|---|---|---|---|---|
+| 1 (before the residual fix) | 260 | 118 / 121 | 219 / 215 | 0.932 |
+| 2 | 262 | 119 / 122 | 220 / 218 | 0.935 |
+
+Both reps: 0 wrong, 0 lifted points rejected by `verify_point`.
+Solved in both ON reps and neither OFF rep: kall_circlesrectangles_c1r13,
+rsyn0820m04hfsg, wastewater12m2, watercontamination0202. Lost in both:
+ann_fermentation_exp (aggregation weakens its bounding; Python tree both
+arms).
