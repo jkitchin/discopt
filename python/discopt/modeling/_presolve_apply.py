@@ -51,7 +51,8 @@ twice, and interval arithmetic widens every enclosure through it (on ``st_e32`` 
 ``substitute.rs`` now eliminates by an affine map only columns that occur in linear
 positions alone. See performance-plan §154.
 
-Default ON since its panel (flag-retirement audit row); ``=0`` opts out.
+Default OFF (``DISCOPT_PRESOLVE_APPLY=1`` opts in): its panel failed CLAUDE.md §5
+bar 1 on one instance; see :func:`apply_enabled` and the flag-retirement audit row.
 """
 
 from __future__ import annotations
@@ -86,16 +87,18 @@ _MIN_REDUCTION = 0.10
 
 
 def apply_enabled() -> bool:
-    """The route is default ON; ``DISCOPT_PRESOLVE_APPLY=0`` opts out.
+    """The route is default OFF; ``DISCOPT_PRESOLVE_APPLY=1`` opts in.
 
     The CLAUDE.md §5 panel (performance-plan §154.4): 264 MINLPLib instances
     with >= 10% of columns removable, 3 reps, 0 wrong and 0 lifted points
     rejected; certified +3 net, wall -6% on the certified set, incumbents -4 net.
-    Bar 1 is not met as written: one instance (ann_fermentation_exp) certifies
-    OFF and not ON in every rep, so the default rests on the owner's decision
-    recorded in the flag-retirement audit row.
+    Bar 1 is not met: one instance (ann_fermentation_exp) certifies OFF and not
+    ON in every rep, so the owner shipped it default OFF (2026-12-13). What would
+    change that: a structural cause for that loss (the root bound is identical in
+    both arms and the branching-set hypothesis is falsified, §154.4), declined on
+    or fixed, and a panel re-run that meets bar 1.
     """
-    return os.environ.get(FLAG, "1").strip().lower() not in ("0", "false", "off", "no")
+    return os.environ.get(FLAG, "0").strip().lower() in ("1", "true", "on", "yes")
 
 
 def _decline_reason(model: "Model") -> Optional[str]:

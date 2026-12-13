@@ -22338,7 +22338,8 @@ every rep, a certification regression. **Retraction:** an earlier version of
 this paragraph, the audit row and `apply_enabled`'s docstring said "bar 1
 passes on all three reps"; that was wrong, and the owner's graduation was
 made on it. Bar 2: certifications +3 net and wall 6% lower on the certified
-set, incumbents -4 net.
+set, incumbents -4 net. The owner shipped the route default OFF
+(2026-12-13); `DISCOPT_PRESOLVE_APPLY=1` opts in.
 
 ann_fermentation_exp, measured after the review (branch head, 1 process):
 OFF certifies -99.9366 in 283 nodes (20 s); ON stays at bound -100.0077
@@ -22364,7 +22365,7 @@ heuristics miss is not known.
 ### 154.5 What ships, and what default ON found
 
 Smoke with the route on by default failed 39 tests; all passed with it off.
-The route now ships with the scope the panel measured:
+The route (default OFF, opt-in) ships with the scope the panel measured:
 
 - It runs only when the pass removes at least 10% of the columns, the
   property that selected the panel. About 320 MINLPLib instances reduce by

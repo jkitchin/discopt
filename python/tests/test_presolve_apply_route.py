@@ -4,7 +4,7 @@ The route (``discopt/modeling/_presolve_apply.py``) builds the model's Rust repr
 runs the linear substitution to a fixed point, solves the reduced model and maps
 the point back through the postsolve chain. These tests pin:
 
-* the flag is default ON (``=0`` opts out) and the route records itself in
+* the flag is default OFF (``=1`` opts in) and the route records itself in
   ``algorithm_route``;
 * the lifted point holds every ORIGINAL row and its objective equals the reduced
   one (min and max sense, scalar and vector variables);
@@ -57,14 +57,16 @@ def _chain(sense="min"):
     return m
 
 
-def test_flag_is_default_on_and_opts_out(monkeypatch):
+def test_flag_is_default_off_and_opts_in(monkeypatch):
     monkeypatch.delenv(PA.FLAG, raising=False)
+    assert not PA.apply_enabled()
+    r = _chain().solve(time_limit=30)
+    assert not str(r.algorithm_route or "").startswith(PREFIX)
+    monkeypatch.setenv(PA.FLAG, "1")
     assert PA.apply_enabled()
     assert str(_chain().solve(time_limit=30).algorithm_route).startswith(PREFIX)
     monkeypatch.setenv(PA.FLAG, "0")
     assert not PA.apply_enabled()
-    r = _chain().solve(time_limit=30)
-    assert not str(r.algorithm_route or "").startswith(PREFIX)
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])
