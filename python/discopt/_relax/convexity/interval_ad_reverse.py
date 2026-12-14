@@ -66,6 +66,7 @@ Schichl, Neumaier (2005). *Interval analysis on directed acyclic
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import numpy as np
@@ -305,6 +306,13 @@ def _propagate_binary(node: BinaryOp, parent: Interval, tight: dict, forward: di
         return
 
     if node.op == "*":
+        if _square_mul_enabled() and _same_scalar_operand(node.left, node.right):
+            # x * x is the square x**2: invert it as one (the Rust FBBT rule, #2491).
+            # The product rule below divides by the other factor's enclosure and
+            # abstains whenever it contains 0, so on a box straddling 0 it cannot
+            # tighten ``x * x <= 4`` at all.
+            _invert_square(node.left, parent, tight, forward)
+            return
         # left = parent / right (sound: skip if 0 ∈ right_fwd)
         if not bool(np.any(right_fwd.contains_zero())):
             _update(tight, node.left, parent / right_fwd)
@@ -385,24 +393,7 @@ def _propagate_power(node: BinaryOp, parent: Interval, tight: dict, forward: dic
     if p_int == 0:
         return  # parent must be {1}; cannot tighten base
     if p_int == 2:
-        # x² ∈ parent ⟹ x ∈ [-sqrt(hi), sqrt(hi)] ∩ ([sqrt(max(lo,0)), sqrt(hi)] ∪ symm.)
-        hi = parent.hi
-        lo = np.maximum(parent.lo, 0.0)
-        if np.any(hi < 0):
-            return  # infeasible — caller may detect via empty intersection
-        with np.errstate(invalid="ignore"):
-            r_hi = np.sqrt(np.where(hi >= 0, hi, 0.0))
-            r_lo = np.sqrt(lo)
-        # Without parity info, the safe enclosure is ``[-r_hi, r_hi]``.
-        # Restrict the magnitude using forward sign of base.
-        base_fwd = forward.get(id(node.left))
-        if base_fwd is not None and bool(np.all(np.asarray(base_fwd.lo) >= 0.0)):
-            _update(tight, node.left, Interval(_round_down(r_lo), _round_up(r_hi)))
-            return
-        if base_fwd is not None and bool(np.all(np.asarray(base_fwd.hi) <= 0.0)):
-            _update(tight, node.left, Interval(_round_down(-r_hi), _round_up(-r_lo)))
-            return
-        _update(tight, node.left, Interval(_round_down(-r_hi), _round_up(r_hi)))
+        _invert_square(node.left, parent, tight, forward)
         return
     if p_int >= 3 and p_int % 2 == 1:
         # Odd power: x = parent ** (1/p) is monotone.
@@ -431,6 +422,53 @@ def _propagate_power(node: BinaryOp, parent: Interval, tight: dict, forward: dic
             return
         _update(tight, node.left, Interval(_round_down(-r_hi), _round_up(r_hi)))
         return
+
+
+def _invert_square(base: Expression, parent: Interval, tight: dict, forward: dict) -> None:
+    """Inverse of ``base ** 2`` (equally ``base * base``) onto ``base``."""
+    # x² ∈ parent ⟹ x ∈ [-sqrt(hi), sqrt(hi)] ∩ ([sqrt(max(lo,0)), sqrt(hi)] ∪ symm.)
+    hi = parent.hi
+    lo = np.maximum(parent.lo, 0.0)
+    if np.any(hi < 0):
+        return  # infeasible — caller may detect via empty intersection
+    with np.errstate(invalid="ignore"):
+        r_hi = np.sqrt(np.where(hi >= 0, hi, 0.0))
+        r_lo = np.sqrt(lo)
+    # Without parity info, the safe enclosure is ``[-r_hi, r_hi]``.
+    # Restrict the magnitude using forward sign of base.
+    base_fwd = forward.get(id(base))
+    if base_fwd is not None and bool(np.all(np.asarray(base_fwd.lo) >= 0.0)):
+        _update(tight, base, Interval(_round_down(r_lo), _round_up(r_hi)))
+        return
+    if base_fwd is not None and bool(np.all(np.asarray(base_fwd.hi) <= 0.0)):
+        _update(tight, base, Interval(_round_down(-r_hi), _round_up(-r_lo)))
+        return
+    _update(tight, base, Interval(_round_down(-r_hi), _round_up(r_hi)))
+    return
+
+
+def _square_mul_enabled() -> bool:
+    """``DISCOPT_FBBT_SQUARE_MUL`` (default ON since ce2e5f7aa; ``=0`` opts out).
+
+    The switch of the Rust FBBT rule, parsed the same way (a set but empty value
+    is OFF there too), so the two propagators keep agreeing on ``x * x``.
+    """
+    v = os.environ.get("DISCOPT_FBBT_SQUARE_MUL")
+    if v is None:
+        return True
+    return v.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def _same_scalar_operand(a: Expression, b: Expression) -> bool:
+    """Both factors of a product are one expression, so the product is its square.
+
+    The Rust rule's ``same_scalar_operand``: the same node. Python builds ``x * x``
+    on a ``Variable`` with both operands the same object; an array node squares
+    elementwise, which ``_invert_square`` inverts elementwise, so shape does not
+    matter. Two separately built ``x[0]`` index nodes are not matched (the product
+    rule still applies to them), which only forgoes a tightening.
+    """
+    return a is b
 
 
 def _propagate_sum_over(

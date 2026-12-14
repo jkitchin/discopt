@@ -40,7 +40,7 @@ Jacobian, and Hessian evaluation.
 - **Parameter estimation** -- weighted-least-squares estimation with exact Fisher-information Jacobians; model-based design of experiments (D/A/E-optimality, identifiability, model discrimination) is available via the [discopt-doe](https://github.com/jkitchin/discopt-doe) plugin
 - **Presolve** -- FBBT (interval arithmetic, probing, Big-M simplification, integrality-aware snapping, periodic-variable reduction), reverse-FBBT auxiliary cascade, substitution-graph aggregation with postsolve, OBBT with LP warm-start
 - **Cutting planes** -- reformulation-linearization (RLT, a first-class `rlt=True` option), PSD/SOC cuts for QCQP, GMI cuts, and outer approximation (OA); the structure-gated `rlt="auto"` policy is the default
-- **Primal heuristics** -- multi-start NLP, feasibility pump, diving, RINS, local branching, QUBO/Ising local search, one-hot swap local search for graph-partition MIQPs; a cheap root pass (trivial and lock points, Feasibility Jump, fix-and-propagate dives) runs before setup, and each heuristic is also callable on its own from `discopt.heuristics`
+- **Primal heuristics** -- multi-start NLP, an LP feasibility pump, undercover, diving (including a nonlinear fix-and-propagate dive), RINS, RENS, local branching, QUBO/Ising local search, one-hot swap local search for graph-partition MIQPs; a cheap root pass (trivial and lock points, Feasibility Jump, fix-and-propagate dives) runs before setup, and each heuristic is also callable on its own from `discopt.heuristics`
 - **Infeasibility diagnosis** -- irreducible infeasible subsystem (`compute_iis`; on linear models `include_integrality=True` also isolates integrality, with SAT, parity and exact certificates and a parallel `portfolio=` of deletion orders) and conflict analysis / no-good cuts
 - **Differentiable optimization** -- parameter sensitivity via envelope theorem and KKT implicit differentiation, including differentiable MILP/MIQP (fix-and-differentiate)
 - **scipy-style API** -- `discopt.linprog`, `milp`, `qp` and `minimize` take scipy's arguments and return a scipy-style result
@@ -56,7 +56,7 @@ Jacobian, and Hessian evaluation.
 - **Dynamic optimization** -- DAE collocation (Radau/Legendre), finite differences, and method-of-lines for optimal control, parameter estimation, and PDE-constrained optimization, with multi-experiment trajectory fitting
 - **Benchmark interfaces** -- CUTEst (NLP test set), MINLPLib `.nl`, and QPLIB (453 quadratic instances, 390 nonconvex, with reference solution vectors)
 - **LLM integration** (optional) -- conversational model building, diagnostics, and reformulation suggestions
-- **Extensive test suite** -- 1,400+ Rust + 15,000+ Python test functions
+- **Extensive test suite** -- 1,500+ Rust + 15,800+ Python test functions
 
 ## Quick Start
 

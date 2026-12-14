@@ -563,7 +563,10 @@ def check_variable_bounds(model, x_flat: np.ndarray) -> VerifyResult:
     if not variables:
         return VerifyResult(True)
     x_flat = np.asarray(x_flat, dtype=np.float64)
-    sizes = np.fromiter((int(getattr(v, "size", 1)) for v in variables), np.int64, len(variables))
+    # ``np.intp``, not ``np.int64``: ``np.repeat`` below casts its counts to ``intp``
+    # under the "safe" rule, and on wasm32 (Pyodide, the browser page) ``intp`` is
+    # int32, so int64 counts raised there and every certificate check failed.
+    sizes = np.fromiter((int(getattr(v, "size", 1)) for v in variables), np.intp, len(variables))
     ends = np.cumsum(sizes)
     total = int(ends[-1])
 
