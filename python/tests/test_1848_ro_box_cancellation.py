@@ -149,3 +149,23 @@ def test_random_battery_against_grid_oracle():
             assert r.objective == pytest.approx(min(20.0, x_true), abs=2e-3), (picks, coefs)
         checked += 1
     assert checked == 30 and certified > 0
+
+
+def test_conservative_row_is_not_certified_when_recentred():
+    """#2281 follow-up: a box far from the origin is solved on a recentred twin
+    (#1537 C), which does not carry ``CONSERVATIVE_ATTR``; the guard has to run on
+    the user's model after the result is mapped back."""
+    m = dm.Model()
+    x = m.continuous("x", lb=999_990, ub=1_000_010)
+    p = m.parameter("p", value=np.array(1.0))
+    m.subject_to(x + dm.exp(p) - dm.exp(p / 2) <= 1_000_000)
+    m.maximize(x)
+    RobustCounterpart(m, BoxUncertaintySet(p, delta=1.0)).formulate()
+    assert getattr(m, CONSERVATIVE_ATTR, None) == ["_constraints[0]"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = m.solve(time_limit=60)
+    assert r.solver_stats.get("recentre/variables_moved", 0.0) >= 1.0, r.solver_stats
+    assert r.status == "feasible"
+    assert r.gap_certified is False and r.bound is None
+    assert r.objective <= 1_000_000 - (np.exp(2) - np.exp(1)) + 1e-6  # still robust

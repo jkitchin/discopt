@@ -11379,6 +11379,16 @@ class Model:
                     float(gap_tolerance),
                     _resolve_abs_gap_tolerance(abs_gap_tolerance),
                 )
+                # #2281: the model-level guards judge facts the twin does not
+                # carry, so they run on THIS model, as on the unrecentred path. The
+                # twin writes both sides of every shifted integer, so its
+                # ``_int_default_sides`` is empty and a point on the invented
+                # ``ub = 1e6`` was certified (``min -x``, ``x >= 999_000`` integer,
+                # was ``optimal``); ``_ro_conservative_rows`` is not copied either.
+                # Downgrade-only, in the unrecentred path's order.
+                self._withhold_default_box_certificate(result)
+                self._withhold_user_big_m_certificate(result, _ubm_snapshot)
+                self._withhold_conservative_ro_certificate(result)
                 if result.x is not None:
                     from discopt._evaluator_cache import solution_state_fingerprint
 
