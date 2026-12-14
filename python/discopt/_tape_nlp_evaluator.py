@@ -264,9 +264,18 @@ def chunked_build_tapes() -> bool:
     528 MiB; shared 3.12-3.15 -> 2.26 KiB/row, peak 723-729 -> 531 MiB. So
     such a process tapes by default.
 
-    What would change the default: discopt and POUNCE no longer freeing, before
-    and during the build, the large blocks the taping build leaves unused,
-    measured the same way with the cache on.
+    With #2578 (the extension returns its freed large blocks to the kernel on
+    macOS) most of the gap closes but trees still win on footprint. Measured
+    on ``main`` 94ffd73b plus #2578, same set-up, 3 interleaved repeats, trees
+    -> taped: nonlinear 2.74-2.82 -> 2.70-2.75 KiB/row, peak 772-790 -> 770-779
+    MiB, footprint 857-864 -> 979-991 MiB; shared 3.36-3.39 -> 3.06 KiB/row,
+    peak 857-863 -> 809-811 MiB, footprint 923-942 MiB -> 1.0 GiB. What is
+    still kept is NumPy's and POUNCE's own freed large blocks (134 and 168 MiB
+    taped, against 16 and 53 MiB with trees).
+
+    What would change the default: the taped footprint at or below the trees
+    footprint with the cache on, measured this way -- that is, NumPy's and
+    POUNCE's remaining large frees during the build no longer kept.
 
     ``DISCOPT_TAPE_BUILDER_TAPES`` is a documented A/B lever, not a stalled
     graduation: ``auto`` (default) as above, ``1`` tapes wherever POUNCE can,
