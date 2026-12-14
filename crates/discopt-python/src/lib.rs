@@ -31,10 +31,39 @@ fn version() -> &'static str {
     discopt_core::version()
 }
 
+/// On macOS the extension's large allocations are `mmap`ed and unmapped on
+/// free, so they leave the process instead of staying in `malloc`'s
+/// large-block cache (#2576; measurements in `discopt_core::large_alloc`).
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static GLOBAL: discopt_core::large_alloc::LargeMmap = discopt_core::large_alloc::LargeMmap;
+
+/// Allocate `n_bytes` through the extension's global allocator, touch every
+/// page, free it, and return the process's resident bytes before, while held
+/// and after the free (`None` where there is no reader), plus whether the
+/// returning allocator is installed. A test hook for #2576.
+#[pyfunction]
+fn _large_alloc_probe(n_bytes: usize) -> (Option<u64>, Option<u64>, Option<u64>, bool) {
+    #[cfg(unix)]
+    let resident = discopt_core::large_alloc::resident_bytes;
+    #[cfg(not(unix))]
+    let resident = || None::<u64>;
+    let before = resident();
+    let mut block = vec![0u8; n_bytes];
+    for i in (0..n_bytes).step_by(4096) {
+        block[i] = 1;
+    }
+    let held = resident();
+    std::hint::black_box(&block);
+    drop(block);
+    (before, held, resident(), cfg!(target_os = "macos"))
+}
+
 /// The discopt Rust extension module.
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(_large_alloc_probe, m)?)?;
     m.add_function(wrap_pyfunction!(kkt_work_bindings::ipm_kkt_work_py, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<sat_bindings::PySatSolver>()?;
