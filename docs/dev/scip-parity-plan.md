@@ -493,6 +493,9 @@ interleaved base vs candidate. About 110 instances, about 40 minutes.
 Step 4, record. Update §5 with the commit, the date, the four-way split and the
 per-bucket and per-route counts.
 
+Procedure (setup, resuming, the movers check before believing a delta):
+`docs/dev/minlplib-benchmark-runbook.md`.
+
 Done when: the script is merged with a smoke test on 3 tiny instances (marked
 `requires_highs` or `importorskip("pyscipopt")` as needed), and §5 has a row for
 current `main`.
