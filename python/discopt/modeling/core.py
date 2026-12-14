@@ -6735,6 +6735,50 @@ _RESULT_CHECKS_OWNED: _contextvars.ContextVar[bool] = _contextvars.ContextVar(
 )
 
 
+#: The ``time.perf_counter()`` reading taken by :func:`_starts_solve_clock`, the
+#: outermost decorator on ``Model.solve``, for the solve body to adopt as its entry
+#: clock. ``None`` once adopted (see :func:`_adopt_solve_entry_clock`).
+_SOLVE_ENTRY_T0: _contextvars.ContextVar[Optional[float]] = _contextvars.ContextVar(
+    "discopt_solve_entry_t0", default=None
+)
+
+
+def _starts_solve_clock(fn):
+    """Start ``time_limit``'s clock before the other ``Model.solve`` decorators run.
+
+    ``time_limit`` is measured from the caller's entry, and the #844 fallback caps
+    its grant at what is left of it. The clock used to start in the body, after
+    the decorators' own work (the heuristic-stats scope, the result-check scope,
+    and ``_solve_owns_model``'s box snapshot). That work fell outside the budget:
+    measured under coverage, 0.24-0.85 ms per call and 10-47 ms on a process's first
+    solve, which overran the caller's limit by that much
+    (``test_fallback_budget_never_runs_past_the_callers_time_limit``, 1.16 and
+    1.39 ms past a 6 s limit on CI).
+    """
+
+    @_functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        token = _SOLVE_ENTRY_T0.set(_time.perf_counter())
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _SOLVE_ENTRY_T0.reset(token)
+
+    return wrapper
+
+
+def _adopt_solve_entry_clock() -> float:
+    """The entry clock :func:`_starts_solve_clock` took for this call, or now.
+
+    Read once and cleared, so a nested solve that reaches the body without the
+    decorator (``Model.solve.__wrapped__``) starts its own clock instead of
+    inheriting its caller's.
+    """
+    t0 = _SOLVE_ENTRY_T0.get()
+    _SOLVE_ENTRY_T0.set(None)
+    return _time.perf_counter() if t0 is None else t0
+
+
 def _runs_solve_result_checks(fn):
     """Run the model's declared result checks at the outermost solve entry.
 
@@ -10618,6 +10662,7 @@ class Model:
 
     # ── Solve ──
 
+    @_starts_solve_clock
     @_publishes_heuristic_stats
     @_runs_solve_result_checks
     @_counts_solve_depth
@@ -11121,8 +11166,9 @@ class Model:
             If *initial_solution* contains non-Variable keys.
         """
         # Entry clock: the #844 fallback below caps its budget at what is left of
-        # ``time_limit`` measured from HERE, not from the primary's start.
-        _t_solve0 = _time.perf_counter()
+        # ``time_limit`` measured from the caller's entry, not from the primary's
+        # start. Taken by ``@_starts_solve_clock`` before the other decorators run.
+        _t_solve0 = _adopt_solve_entry_clock()
         # #2469: the sign-LP useless count is per solve (the rows and memo persist).
         from discopt._relax.nonlinear_bound_tightening import (
             reset_lp_sign_counter as _reset_lp_sign_counter,
