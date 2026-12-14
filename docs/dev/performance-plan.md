@@ -22603,3 +22603,43 @@ with `DISCOPT_MILP_LAZY_ROOT_CUTS=0`. The remaining deficit is the
 strength of the aggregation c-MIR discopt already has on these masters,
 not a missing family. squfl025-040 and squfl020-050 trail by 0.48 and
 0.43, and no SCIP family accounts for more than 0.014 of their root.
+
+## 157. SCIP-parity SP-13: anchored envelope rows in the kernel node LP (2026-12-14)
+
+Claim (scip-parity plan SP-13): the native-spatial SCIP-only rows lose on
+node cost, and the node LP is slow because it is rebuilt from each node's
+box, so the parent's basis is far from the child's optimum. A child that
+keeps its parent's envelope rows (valid on the sub-box) and refreshes only
+the branched column's terms would make nodes cheap enough to certify.
+Falsified at the panel; built behind `DISCOPT_KERNEL_ANCHORED_ROWS`
+(default OFF) and retired before merge (branch
+`claude/sp13-anchored-rows-1797211915`, commit a6ebc2bca).
+
+Interleaved A/B on the 21 rows of the entry experiment, 30 s, one rep,
+medians of ON/OFF ratios over the 18-19 rows with a node LP in both arms:
+
+| refresh rule | pivots per LP | wall per node |
+| --- | --- | --- |
+| columns narrowed to 0.9 of parent width, re-anchor at 2x terms | 1.12 | 1.17 |
+| columns narrowed to 0.5, no re-anchor | 0.80 | 0.82 |
+| branched column only, no re-anchor | 0.47 | 0.13 |
+| branched column only, re-anchor at 8x or unbounded vs 2x | 1.00 | 0.99 |
+
+Panel: the 49 `SCIP_ONLY` native-spatial rows in buckets B-D on
+b075204dc, branched-column rule, OFF vs ON, 2 reps, 30 s, 3 workers,
+incumbents checked with `verify_point`, 196 solves.
+
+| measure | result |
+| --- | --- |
+| newly solved (ON 2/2, OFF 0/2) | 0 |
+| newly lost (OFF 2/2, ON 0/2) | 0 |
+| wrong answers | 0 |
+| nodes in 30 s, median ON/OFF | 1.68 |
+| bound at the limit, ON vs OFF | tighter 19, looser 18, equal 11 |
+
+A node keeps weaker rows for every term the branch does not touch, so the
+cheaper node bounds less; refreshing more terms brings the LP cost back.
+Outside the 21 rows the node LP is not most of the node (other phases cap
+the 0.13x wall per node at 1.68x nodes). Negative result: do not rebuild
+this lever for the kernel without a stronger node relaxation to pair it
+with.

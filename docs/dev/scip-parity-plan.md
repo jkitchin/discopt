@@ -1136,8 +1136,10 @@ min set: 20.
 
 ### SP-13. Native spatial kernel, open bound: where the node time goes
 
-Status: in progress (2026-12-14): entry experiment passed, build not
-started (§6). Drawn 2026-12-13 from the §5 row for main b075204dc.
+Status: falsified (2026-12-14, §6); built, measured, retired before
+merge (`DISCOPT_KERNEL_ANCHORED_ROWS`, branch
+`claude/sp13-anchored-rows-1797211915`, commit a6ebc2bca). Drawn
+2026-12-13 from the §5 row for main b075204dc.
 Prerequisite: SP-0.
 
 Hypothesis: the native-spatial rows that explore under 200 nodes in 30 s
@@ -1288,8 +1290,9 @@ Item status board (status; flag; outcome; solved delta from SP-0):
 - **SP-12.** falsified; `DISCOPT_LP_NLP_BB_ROOT_SEPARATORS` not built; no
   family SCIP's bound depends on is missing from the lazy master's root
   loop (§6).
-- **SP-13.** in progress; entry experiment passed (the node LP holds most
-  of the node wall; 6.3x SCIP's wall per node); no build yet (§6).
+- **SP-13.** falsified; `DISCOPT_KERNEL_ANCHORED_ROWS` built and retired
+  before merge; the node LP got 0.13x cheaper per node on the 21 rows,
+  and the 49-row panel shows 0 newly solved, 0 lost (§6).
 
 Defects fixed along the way (no flag; not plan items):
 
@@ -1821,6 +1824,35 @@ convertible one; ex7_3_6 is reference-infeasible.
   adds cuts. That is the hypothesis a build would test; it is an engine
   change to the kernel's node LP, not a work limit, so it waits for the
   owner.
+- **2026-12-14, SP-13 build. "A child that keeps its parent's rows makes
+  the node LP cheap enough to certify."** The owner said "build the node
+  LP change for SP-13". Built as `DISCOPT_KERNEL_ANCHORED_ROWS` (default
+  OFF): envelope rows on an ancestor's box, each child adds rows refreshed
+  on its own box for the terms reading the branched column (and any
+  column whose open side closed), and starts from its parent's basis with
+  the new rows' slacks basic. Valid because rows built on a containing box
+  hold on the sub-box (Rust tests: feasible-point sampling, bound never
+  above the per-box bound, equal to it with every term refreshed).
+  Interleaved A/B on the 21 rows, 30 s, one rep: refreshing every column
+  propagation narrowed to 0.9 of its width was worse than OFF (pivots per
+  LP 1.12x, wall per node 1.17x); at 0.5, 0.80x and 0.82x; the branched
+  column only, 0.47x and 0.13x (chp_shorttermplan1a 73 -> 773 nodes). The
+  re-anchor cap (2x, 8x, unbounded) moved both medians under 2%.
+  Panel (§0): the 49 `SCIP_ONLY` native-spatial rows in buckets B-D (the
+  21 plus those over 200 nodes), OFF vs ON, 2 reps, 30 s, `verify_point`,
+  196 solves: **0 newly solved, 0 lost**, no wrong answer. Edge only:
+  crudeoil_lee1_05 (ON 2/2, OFF 1/2), sfacloc2_3_95 (ON 1/2, OFF 0/2),
+  kall_circlesrectangles_c1r13 (OFF 2/2, ON 1/2), kan_peaks_h1_n2_g3
+  (OFF 1/2, ON 0/2). Nodes in 30 s a median 1.68x OFF; bound at the
+  limit tighter on 19 rows, looser on 18, equal on 11. Why it buys no
+  certificate: the rows a node keeps from its ancestor are weaker, so
+  the cheaper node bounds less, and outside the 21 the node LP is not
+  most of the node (wall per node 0.13x on the 21, nodes only 1.68x on
+  the 49). The plan's counter-evidence held: SCIP needs more nodes than
+  discopt explored on 15 of the 21. Falsified; the owner chose to retire
+  the flag. Nothing merged; the code stays on the branch above.
+  Not run: the corpus flag panel and the protect panel. Measurement in
+  `performance-plan.md` §157. Falsified count since the SP-13 resume: 1.
 
 ## 7. Standing gates (every PR from this plan)
 
