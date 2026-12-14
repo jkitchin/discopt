@@ -88,6 +88,8 @@ def test_verified_point_of_a_constant_objective_is_certified(monkeypatch, status
     assert r.bound == pytest.approx(constant)
     assert r.gap == pytest.approx(0.0)
     assert r.solver_stats.get("certificate/constant_objective") == 1.0
+    assert r.bound_valid is True
+    assert r.bound_source == "constant_objective"
 
 
 def test_maximize_is_certified_too(monkeypatch):

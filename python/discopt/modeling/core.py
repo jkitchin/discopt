@@ -5156,8 +5156,19 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
+#: * ``"constant_objective"`` -- the objective is a constant, so every feasible
+#:   point attains it and the constant is the optimum; granted only beside a
+#:   point ``verify_point`` accepted (``Model.solve``'s
+#:   ``_certify_constant_objective``).
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {
+        "bnb_tree",
+        "convex_proof",
+        "root_relaxation",
+        "lp_dual",
+        "external_solver",
+        "constant_objective",
+    }
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -5595,8 +5606,9 @@ class SolveResult:
     bound_source : str or None
         Where a valid bound came from — one of
         :data:`~discopt.modeling.core.BOUND_SOURCES` (``"bnb_tree"``,
-        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``, and
-        ``"external_solver"`` for an unproved bound from ``solver="scip"``) — or ``None``
+        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``,
+        ``"constant_objective"``, and ``"external_solver"`` for an unproved bound
+        from ``solver="scip"``) — or ``None``
         when there is no bound, or when the producer asserted validity without
         naming a provenance. Diagnostic: ``bound_valid`` is the safety-critical
         flag; this says which machinery earned it.
@@ -11796,10 +11808,9 @@ class Model:
             _c = _constant_objective_entry
             res.status = "optimal"
             res.objective = _c
-            res.bound = _c
+            res._set_bound(_c, valid=True, source="constant_objective")
             res.gap = 0.0
             res.gap_certified = True
-            res.bound_valid = True
             res.solver_stats = dict(res.solver_stats or {})
             res.solver_stats["certificate/constant_objective"] = 1.0
 
