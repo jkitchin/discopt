@@ -1,0 +1,157 @@
+# MINLPLib benchmark runbook (discopt vs SCIP, 30 s)
+
+How to run the full-corpus MINLPLib comparison behind the scoreboard in
+`docs/dev/scip-parity-plan.md` §5, and how to read its numbers without
+fooling yourself. The harness is
+`discopt_benchmarks/scripts/scip_parity_panel.py`; its docstring lists the
+measurement rules. This file is the procedure around it.
+
+For the three-way comparison with BARON, see CLAUDE.md, "The 3-way
+head-to-head". BARON does not go through this harness.
+
+## 1. What you need
+
+**The corpus.** Download three files from minlplib.org into one directory,
+`$M`, and unzip the `.nl` archive there:
+
+```bash
+mkdir -p $M && cd $M
+curl -LO https://www.minlplib.org/minlplib_nl.zip
+curl -LO https://www.minlplib.org/minlplib.solu
+curl -LO https://www.minlplib.org/instancedata.csv
+unzip -q minlplib_nl.zip
+```
+
+Pass the directory that holds the `<name>.nl` files as `--corpus`. With the
+2026-12 archive that is `$M/minlplib/nl`, 1609 instances. `minlplib.solu` is
+the oracle, and `instancedata.csv` gives each instance's objective sense.
+Instances with no row in `minlplib.solu` (21 in 2026-12) are never scored
+as solved.
+
+The local copy of the corpus described in CLAUDE.md
+(`~/Dropbox/projects/discopt-minlp-benchmark/`) also works, if it is
+current.
+
+**A discopt build per commit you measure.** Give each commit its own
+worktree and its own venv, so an arm can never import the wrong tree:
+
+```bash
+git worktree add ../wt-<ver> <commit>
+python3.12 -m venv ../venv-<ver> && . ../venv-<ver>/bin/activate
+cd ../wt-<ver> && pip install -e ".[dev,pounce,ipopt,highs]" maturin
+maturin develop --release        # from the worktree root, never crates/
+python -c "import discopt; print(discopt.__file__)"   # must name the worktree
+```
+
+A release build takes 15-25 minutes on one core. Every result row records
+`discopt.__file__` and the git commit, so check them before you believe a
+run.
+
+**pyscipopt for the SCIP arm**, in any venv: `pip install pyscipopt`. Rows
+record the pyscipopt version, and `analyze` refuses to mix versions.
+
+**A quiet machine.** The runs below use 3 workers on 4 cores. Start nothing
+else that competes for CPU, and check `uptime` and `pgrep -fa python`
+first.
+
+## 2. The full run
+
+The command takes one arm (discopt) and reuses the SCIP rows from an
+earlier run:
+
+```bash
+python -u discopt_benchmarks/scripts/scip_parity_panel.py run \
+    --out <out> --corpus $M/minlplib/nl --arms discopt \
+    --python discopt=$(realpath ../venv-<ver>/bin/python) \
+    --time-limit 30 --workers 3 >> <out>/run.log 2>&1
+```
+
+- **Time:** about 4.5 hours for the discopt arm at 3 workers, and about the
+  same again for SCIP.
+- **Progress:** one line per instance in `run.log`. "No output" is not
+  "dead": check `pgrep -f scip_parity_panel` and whether
+  `<out>/results.jsonl` is growing.
+- **Resuming:** results are appended as each arm finishes. Rerunning the
+  same command skips the rows already done. A killed run, or a container
+  that restarts, loses at most the instances in flight.
+- **Cloud sessions:** an idle cloud container is reclaimed, and the run
+  dies with it. The 2026-12-13 run died twice this way. Start it with
+  `setsid nohup ... &` and keep a background task waiting on it, for
+  example `while pgrep -f scip_parity_panel; do sleep 60; done`, so the
+  session stays active.
+
+**SCIP rows.** Run the SCIP arm only when the pyscipopt version changes, or
+when the earlier SCIP results file is gone. Use the same command with
+`--arms scip --python scip=<venv with pyscipopt>/bin/python`. SCIP rows are
+run data, so they are not in the repo; keep the file somewhere durable. The
+first SCIP export, a CSV, was converted with `import-scip-csv --csv <file>
+--pyscipopt-version <v> --out <dir>`.
+
+## 3. Scoring
+
+```bash
+python discopt_benchmarks/scripts/scip_parity_panel.py analyze --out <out> \
+    --solu $M/minlplib.solu --sense-csv $M/instancedata.csv \
+    --scip-from <scip-dir>/results.jsonl
+```
+
+It prints:
+- the solved and wrong counts;
+- the four-way split (both, SCIP only, discopt only, neither);
+- the SCIP-only buckets: A no point, B optimal incumbent but open bound,
+  C suboptimal and open bound, D suboptimal with the bound at the optimum;
+- the SCIP-only routes;
+- the protect list (written to `<out>/protect_discopt.txt`);
+- wall overruns, and the incumbent verification count.
+
+It exits non-zero on zero rows, on any discopt `wrong`, and on any discopt
+incumbent that fails `verify_point`. Any of those stops the work.
+
+## 4. Before you believe a change in the count
+
+Two full runs of builds with no relevant difference can disagree by about
+15 instances. The figure comes from one pair of runs (scip-parity plan §6,
+2026-12-13), and about 15 of the movers finish at 20-30 s. A full-run delta
+is therefore not a result. To check one:
+
+1. List the instances whose classification changed between the two runs
+   (`classify` in the harness module scores a row).
+2. Re-run only those, both builds side by side, interleaved, 2 reps each:
+
+   ```bash
+   for rep in 1 2; do
+     python -u discopt_benchmarks/scripts/scip_parity_panel.py run \
+       --out <ab>/r$rep --corpus $M/minlplib/nl --arms old,new \
+       --python old=<old venv>/bin/python --python new=<new venv>/bin/python \
+       --names-file movers.txt --time-limit 30 --workers 3
+   done
+   ```
+
+3. Count an instance as gained only if it is solved in both `new` reps and
+   in neither `old` rep, with the incumbent verified. A loss is the reverse.
+   Anything else is the edge.
+
+On 2026-12-13 this turned a "+9" (13 in, 4 out) into 1 gained and 0 lost.
+
+## 5. Flag A/B
+
+- **Quick look:** the same driver takes two arms on one build:
+  `--arms base,cand --env cand:DISCOPT_X=1`.
+- **Graduating a flag:** use `flag_onoff_corpus_panel.py` (the command is
+  in the scip-parity plan, §0 step 6) with both bars from CLAUDE.md §5.
+- **Protect panel:** run the protect panel (`protect_discopt.txt` from the
+  latest full run) twice; no instance on it may lose in both reps.
+
+## 6. Recording
+
+- Add a row to the scip-parity plan, §5. It should give:
+  - the commit measured and the solver commit;
+  - the split, the wrong count, and how many incumbents were returned and
+    verified;
+  - kills, the protect-list size, the median solved wall, and the overruns;
+  - the bucket and route rows;
+  - the result of the movers check from §4.
+- Log anything surprising in §6.
+- Keep `results.jsonl`, logs and analyze output out of the repo (CLAUDE.md,
+  "Do not add run data to the repo"). Put the numbers and the commands in
+  the plan or the PR.

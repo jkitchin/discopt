@@ -22566,3 +22566,40 @@ Graduated under §5 bar 2 reason (b): neutral on the default route, and it
 removes the only bar-1 failure of the presolve-apply route. That route's own
 default is unchanged (OFF, owner decision); a re-run of its §154.4 panel is
 what would change it.
+
+## 156. SCIP-parity SP-12: separator families on the lazy master (2026-12-14)
+
+Claim (scip-parity plan SP-12): the convex route's SCIP-only rows with an
+open bound lose for want of separator families on the lazy OA master.
+Falsified; nothing built.
+
+Measured on main b075204dc (solver 77b28049e), 38 rows selected by the
+plan's rule (`SCIP_ONLY`, route `lp_nlp_bb`, bucket B or C, relative dual
+gap under 1, under 5000 nodes at 30 s). SCIP 10 via pyscipopt 6.3.0, root
+only (`limits/nodes=1`), one thread, 60 s cap; each family off by setting
+its `separating/<name>/freq` to -1.
+
+| family off | rows whose root bound weakens | median gap closed lost |
+| --- | --- | --- |
+| cmir | 24 | 0.006 |
+| aggregation | 23 | 0.009 |
+| gomory + gomorymi | 22 | 0.010 |
+| flowcover | 12 | 0.000 |
+| clique | 10 | 0.000 |
+| impliedbounds | 9 | 0.000 |
+| mixing | 9 | 0.000 |
+| zerohalf | 8 | 0.000 |
+| knapsackcover | 5 | 0.000 |
+| strongcg | 1 | 0.000 |
+| mcf | 0 | 0.000 |
+
+Every family the bound depends on, except mixing, already runs in the lazy
+master's root loop through the ported HiGHS separation. Root gap closed
+(against SCIP's no-cut root): discopt median 0.591, SCIP 0.710, n = 36.
+On the 11 rsyn*m rows, aggregation alone holds 0.13-0.32 of SCIP's root
+gap; discopt's default reaches a median 0.589 against SCIP's 0.700,
+0.320 with `DISCOPT_MILP_ROOT_CMIR=0`, and less than SCIP's no-cut root
+with `DISCOPT_MILP_LAZY_ROOT_CUTS=0`. The remaining deficit is the
+strength of the aggregation c-MIR discopt already has on these masters,
+not a missing family. squfl025-040 and squfl020-050 trail by 0.48 and
+0.43, and no SCIP family accounts for more than 0.014 of their root.
