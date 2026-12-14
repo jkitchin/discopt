@@ -334,6 +334,9 @@ python discopt_benchmarks/run_benchmarks.py --gate phase1     # Check phase gate
 python discopt_benchmarks/run_benchmarks.py --suite comparison --solvers discopt,baron
 ```
 
+The full-corpus discopt vs SCIP run (MINLPLib, 30 s) and how to check a
+change in its count: `docs/dev/minlplib-benchmark-runbook.md`.
+
 #### The 3-way head-to-head (discopt vs BARON vs SCIP) — run it THIS way
 
 This is the standard pre-release comparison. It has been re-derived from scratch
