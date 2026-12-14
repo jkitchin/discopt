@@ -251,6 +251,20 @@ The release procedure that produces these entries is documented in
   (closes #2527). Benchmark scripts: `scip_parity_panel.py` (#2533),
   `scip_parity_scoreboard.py` (#2545).
 
+### Known issues
+
+- **On slower CPUs, MINLPLib `heatexch_gen2` can return a worse incumbent at a 10 s
+  time limit than at 5 s (#2566).** The heuristics added to the pre-search phase in
+  this release (#2517, #2534) take about 1.2 s there and find nothing on this
+  instance. Round-and-fix therefore starts later and does not reach its first
+  improvement within 10 s, while a 5 s solve goes on to the tree and finds a better
+  point. Measured on CI: the 5/10/20 s ladder was non-monotone in 12 of 15 repeats
+  on AMD EPYC 9V74, EPYC 7763 and Xeon 8573C runners, and monotone in 9 of 9 on
+  EPYC 9V45 and locally on Apple silicon. Every returned point is feasible, and no
+  bound or certificate is wrong. The slow-lane gate
+  `test_incumbent_quality_is_monotone_in_time_limit[legacy]` fails when it lands on
+  an affected runner.
+
 ## [0.15.0] - 2026-12-09
 
 ### Added
