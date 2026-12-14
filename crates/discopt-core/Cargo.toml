@@ -260,6 +260,12 @@ num-traits = "0.2"
 # function in the expression IR. Pure-Rust, preserves clean-wheel builds.
 libm = "0.2"
 
+[target.'cfg(unix)'.dependencies]
+# libc: `mmap`/`munmap` for `large_alloc::LargeMmap`, the allocator that gives
+# freed large blocks back to the kernel on macOS (#2576), and the resident-
+# memory readers its tests use. Already in the lockfile through other crates.
+libc = "0.2"
+
 [features]
 # Parallel node evaluation in the MILP B&B driver via rayon. On by default
 # (benchmarks show ~3.7x on 4 cores with an identical, deterministic tree);
