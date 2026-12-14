@@ -22,7 +22,8 @@ use crate::bnb::convex_quad_cuts::{detect_convex_quad_forms, separate_round, Con
 use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, ProofReject};
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::spatial_kernel::{
-    solve_spatial_node_with_cuts, EnvTerm, FixedRow, SpatialKernelSpec, SpatialNodeResult, UniTerm,
+    refresh_rows_for_cols, solve_spatial_node_anchored, solve_spatial_node_with_cuts, EnvTerm,
+    FixedRow, RowAnchor, SpatialKernelSpec, SpatialNodeResult, UniTerm,
 };
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
@@ -72,6 +73,111 @@ struct QNode {
     /// were binding at its parent's final LP. They are the last rows of the node
     /// LP, in this order, so `basis` (which was taken over the same rows) fits it.
     cuts: Rc<Vec<FixedRow>>,
+    /// SP-13 ([`SpatialTreeConfig::anchored_rows`]): the envelope-row anchor and
+    /// local rows the parent's LP was built with, which `basis` was taken over.
+    /// `None` with the flag off and at the root.
+    anchor: Option<Rc<AnchorRows>>,
+}
+
+/// SP-13: the anchored envelope rows of a node LP
+/// ([`crate::bnb::spatial_kernel::RowAnchor`]): the ancestor box the envelope rows
+/// are generated on, and the rows refreshed on smaller boxes since.
+struct AnchorRows {
+    rows_box: Rc<NodeBox>,
+    local: Vec<FixedRow>,
+}
+
+/// SP-13: the local-row block a node may carry before it re-anchors (rebuilds every
+/// envelope row on its own box and drops the local rows): `max(64, 2 * terms)`.
+/// Measured on the 21 SP-13 rows at 30 s: a cap of 8x or unbounded changed the
+/// median pivots per LP and wall per node by under 2% (scip-parity-plan §6).
+fn anchor_local_cap(spec: &SpatialKernelSpec) -> usize {
+    let terms =
+        spec.terms.len() + spec.blf_terms.len() + spec.uni_terms.len() + spec.norm_terms.len();
+    (2 * terms).max(64)
+}
+
+/// SP-13: the columns whose terms a child refreshes on its own box: the
+/// `branched` one, and any whose box side was open (`|bound| >= 1e20`) in the
+/// parent's box `(plo, phi)` and is closed in the child's `(lo, hi)` (a generator
+/// emits no row over an open side, so without this the term would stay
+/// unrelaxed for the whole subtree). Columns propagation merely narrowed keep
+/// their anchor rows: refreshing every column that narrowed to 0.9 or 0.5 of its
+/// parent width gave back most of the pivot saving (median wall per node 0.82x of
+/// the per-box rebuild at 0.5, 0.13x for the branched column alone; §6).
+/// `None` when no column is marked.
+fn anchor_refresh_mark(
+    plo: &[f64],
+    phi: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    branched: Option<usize>,
+) -> Option<Vec<bool>> {
+    let open = |v: f64| v.abs() >= 1e20;
+    let mut any = false;
+    let mark: Vec<bool> = (0..lo.len())
+        .map(|c| {
+            let m = branched == Some(c)
+                || (open(plo[c]) && !open(lo[c]))
+                || (open(phi[c]) && !open(hi[c]));
+            any |= m;
+            m
+        })
+        .collect();
+    any.then_some(mark)
+}
+
+/// SP-13: insert `k` BASIC slack columns for rows inserted at row `at` of an LP
+/// with `n_cols` structural columns. The new rows' slacks are basic, so the basis
+/// stays square, and every row dual and reduced cost it had is unchanged (the new
+/// rows get dual 0): a dual-feasible basis stays dual feasible. `None` when `b`
+/// does not span `n_cols + m` columns or `at > m`.
+fn insert_basic_slacks(b: &Basis, n_cols: usize, at: usize, k: usize) -> Option<Basis> {
+    use crate::lp::basis::BASIC;
+    let m = b.basic_vars.len();
+    if b.col_status.len() != n_cols + m || at > m {
+        return None;
+    }
+    let pos = n_cols + at;
+    let mut col_status = b.col_status.clone();
+    col_status.splice(pos..pos, std::iter::repeat_n(BASIC, k));
+    let mut basic_vars: Vec<usize> = b
+        .basic_vars
+        .iter()
+        .map(|&j| if j >= pos { j + k } else { j })
+        .collect();
+    basic_vars.extend(pos..pos + k);
+    Some(Basis {
+        col_status,
+        basic_vars,
+    })
+}
+
+/// SP-13: drop the `k` rows starting at row `at` together with their slack columns,
+/// when every one of those slacks is basic (then the remaining basis is square over
+/// the remaining rows with the same basic structurals). `None` otherwise.
+fn remove_basic_slacks(b: &Basis, n_cols: usize, at: usize, k: usize) -> Option<Basis> {
+    use crate::lp::basis::BASIC;
+    let m = b.basic_vars.len();
+    if b.col_status.len() != n_cols + m || at + k > m {
+        return None;
+    }
+    let pos = n_cols + at;
+    if b.col_status[pos..pos + k].iter().any(|&s| s != BASIC) {
+        return None;
+    }
+    let mut col_status = b.col_status.clone();
+    col_status.drain(pos..pos + k);
+    let basic_vars = b
+        .basic_vars
+        .iter()
+        .filter(|&&j| j < pos || j >= pos + k)
+        .map(|&j| if j >= pos + k { j - k } else { j })
+        .collect();
+    Some(Basis {
+        col_status,
+        basic_vars,
+    })
 }
 
 /// A frontier node's parent box (see [`QNode::base`]).
@@ -519,12 +625,25 @@ pub struct SpatialTreeConfig {
     /// multiple of this, once an incumbent exists. `0` (the default) never calls it,
     /// which is the tree before it, bit for bit.
     pub lns_hook_every: usize,
+    /// SP-13 (`DISCOPT_KERNEL_ANCHORED_ROWS`): build a node's envelope rows on an
+    /// ancestor's box (the anchor) instead of its own, append rows refreshed on its
+    /// own box only for the terms reading the branched column
+    /// ([`anchor_refresh_mark`]), and hand the child its parent's basis with the
+    /// new rows' slacks basic ([`insert_basic_slacks`]). A child LP is then its
+    /// parent's with tighter bounds and a few more rows, so the warm dual simplex
+    /// starts near the optimum instead of on rows whose coefficients all moved.
+    /// Re-anchors on the node's own box when the local block passes
+    /// [`anchor_local_cap`]. Bound-changing: a node's rows for terms that do not
+    /// read the branched column are an ancestor's (weaker, still valid). Off (the
+    /// default) is the tree before it, bit for bit.
+    pub anchored_rows: bool,
 }
 
 impl Default for SpatialTreeConfig {
     fn default() -> Self {
         Self {
             lns_hook_every: 0,
+            anchored_rows: false,
             max_nodes: 100_000,
             max_open_nodes: usize::MAX,
             deadline: None,
@@ -741,6 +860,11 @@ pub struct SpatialTreeResult {
     pub n_slack_retries: usize,
     /// #2202: slack-basis re-solves that decided (see above).
     pub n_slack_retry_decided: usize,
+    /// SP-13: local envelope rows refreshed onto anchored node LPs, and how many
+    /// times a node re-anchored ([`SpatialTreeConfig::anchored_rows`]). 0 when off.
+    pub n_anchor_local_rows: usize,
+    /// SP-13: see `n_anchor_local_rows`.
+    pub n_reanchors: usize,
     /// #2092: the search stopped because the open frontier reached
     /// [`SpatialTreeConfig::max_open_nodes`] (status [`TreeStatus::NodeLimit`]).
     pub frontier_capped: bool,
@@ -1136,6 +1260,9 @@ pub fn solve_spatial_tree_lns(
     let mut n_prop_retry_decided = 0usize;
     let mut n_slack_retries = 0usize;
     let mut n_slack_retry_decided = 0usize;
+    let mut n_anchor_local_rows = 0usize;
+    let mut n_reanchors = 0usize;
+    let anchor_cap = anchor_local_cap(spec);
     // #2092: set only on the frontier-budget exit below.
     let mut frontier_capped = false;
     // #2142: the tree-global pool of learned dual-proof rows (empty, and never
@@ -1159,6 +1286,7 @@ pub fn solve_spatial_tree_lns(
         basis: None,
         parent: None,
         cuts: Rc::new(Vec::new()),
+        anchor: None,
     });
     // #1913: per-column pseudocosts, `[down, up]` sums of per-unit bound gains and
     // their observation counts. Read only under `config.pseudocost_branching`.
@@ -1225,6 +1353,7 @@ pub fn solve_spatial_tree_lns(
         basis: frontier_basis,
         parent: parent_id,
         cuts: inherited_cuts,
+        anchor: inherited_anchor,
     }) = heap.pop()
     {
         if deadline.is_some_and(|d| Instant::now() >= d) && !extension_taken && incumbent.is_some()
@@ -1311,6 +1440,8 @@ pub fn solve_spatial_tree_lns(
                 n_prop_retry_decided,
                 n_slack_retries,
                 n_slack_retry_decided,
+                n_anchor_local_rows,
+                n_reanchors,
                 frontier_capped,
                 dual_proof: dp_stats(&dp_pool, &dp_counts),
             };
@@ -1371,6 +1502,8 @@ pub fn solve_spatial_tree_lns(
                 n_prop_retry_decided,
                 n_slack_retries,
                 n_slack_retry_decided,
+                n_anchor_local_rows,
+                n_reanchors,
                 frontier_capped,
                 dual_proof: dp_stats(&dp_pool, &dp_counts),
             };
@@ -1387,11 +1520,13 @@ pub fn solve_spatial_tree_lns(
         // fathom above: a node fathomed straight off the heap never copies its
         // box or its basis, and dropping its `Rc<NodeBox>` frees the sibling's
         // share early.
+        // SP-13: the parent's box, to tell which columns this node narrowed.
+        let parent_box = inherited_anchor.as_ref().map(|_| base.clone());
         let (mut lo, mut hi) = QNode::into_box(base, fix);
         // One `Basis` allocation per evaluated node (the `u32` indices are
         // widened back), where the LP used to borrow the shared `Rc<Basis>`:
         // O(n + m), negligible next to the node LP it warm-starts.
-        let parent_basis: Option<Basis> = frontier_basis.as_deref().map(FrontierBasis::unpack);
+        let mut parent_basis: Option<Basis> = frontier_basis.as_deref().map(FrontierBasis::unpack);
         // #1995: the box as the node was pushed, kept only under the retry flag.
         let mut pre_propagation = (config.undecided_unpropagated_retry && config.run_propagation)
             .then(|| (lo.clone(), hi.clone()));
@@ -1445,7 +1580,68 @@ pub fn solve_spatial_tree_lns(
         // still cannot be interrupted. See `node_lp_opts`.
         let node_opts = node_lp_opts(opts, deadline);
         let t_node = Instant::now();
-        let mut node = solve_spatial_node_with_cuts(
+        // SP-13: this node's anchored rows, and the parent basis fitted to them.
+        let mut node_anchor: Option<Rc<AnchorRows>> = None;
+        if config.anchored_rows {
+            let own_box = || {
+                Rc::new(NodeBox {
+                    lo: lo.clone(),
+                    hi: hi.clone(),
+                })
+            };
+            node_anchor = Some(match (&inherited_anchor, &parent_box) {
+                (Some(a), Some(pbox)) => {
+                    let fresh = anchor_refresh_mark(&pbox.lo, &pbox.hi, &lo, &hi, fix.map(|f| f.0))
+                        .map(|mark| refresh_rows_for_cols(spec, &lo, &hi, &mark))
+                        .unwrap_or_default();
+                    // The parent's LP rows: [fixed | env | local | cuts].
+                    let m_parent = parent_basis.as_ref().map(|b| b.basic_vars.len());
+                    let local_end = m_parent.and_then(|m| m.checked_sub(inherited_cuts.len()));
+                    if a.local.len() + fresh.len() > anchor_cap {
+                        n_reanchors += 1;
+                        parent_basis = match (parent_basis.take(), local_end) {
+                            (Some(b), Some(end)) if end >= a.local.len() => remove_basic_slacks(
+                                &b,
+                                spec.n_cols,
+                                end - a.local.len(),
+                                a.local.len(),
+                            ),
+                            _ => None,
+                        };
+                        Rc::new(AnchorRows {
+                            rows_box: own_box(),
+                            local: Vec::new(),
+                        })
+                    } else {
+                        n_anchor_local_rows += fresh.len();
+                        if !fresh.is_empty() {
+                            parent_basis = match (parent_basis.take(), local_end) {
+                                (Some(b), Some(end)) => {
+                                    insert_basic_slacks(&b, spec.n_cols, end, fresh.len())
+                                }
+                                _ => None,
+                            };
+                        }
+                        let mut local = a.local.clone();
+                        local.extend(fresh);
+                        Rc::new(AnchorRows {
+                            rows_box: a.rows_box.clone(),
+                            local,
+                        })
+                    }
+                }
+                _ => Rc::new(AnchorRows {
+                    rows_box: own_box(),
+                    local: Vec::new(),
+                }),
+            });
+        }
+        let row_anchor = node_anchor.as_ref().map(|a| RowAnchor {
+            lo: &a.rows_box.lo,
+            hi: &a.rows_box.hi,
+            local: &a.local,
+        });
+        let mut node = solve_spatial_node_anchored(
             spec,
             &lo,
             &hi,
@@ -1454,6 +1650,7 @@ pub fn solve_spatial_tree_lns(
             parent_basis.as_ref(),
             &inherited_cuts,
             config.node_lp_slack_retry,
+            row_anchor.as_ref(),
         );
         if let Some(decided) = node.slack_retry {
             n_slack_retries += 1;
@@ -1486,6 +1683,7 @@ pub fn solve_spatial_tree_lns(
                 &inherited_cuts,
                 &mut n_lp_solves,
                 &mut n_node_pivots,
+                row_anchor.as_ref(),
             );
             node_cuts = cuts;
             n_cut_rounds += rounds_done;
@@ -1521,6 +1719,17 @@ pub fn solve_spatial_tree_lns(
                     lo = plo;
                     hi = phi;
                     node_cuts = inherited_cuts.clone();
+                    // SP-13: the retry LP is the per-box build over the retry box,
+                    // so the children anchor there with no local rows.
+                    if config.anchored_rows {
+                        node_anchor = Some(Rc::new(AnchorRows {
+                            rows_box: Rc::new(NodeBox {
+                                lo: lo.clone(),
+                                hi: hi.clone(),
+                            }),
+                            local: Vec::new(),
+                        }));
+                    }
                 } else {
                     n_lp_solves += retry.n_lp_solves;
                     n_node_pivots += retry.n_pivots;
@@ -1669,6 +1878,7 @@ pub fn solve_spatial_tree_lns(
                         Some(node_count),
                         inherited_cuts.clone(),
                         false,
+                        inherited_anchor.clone(),
                     );
                 }
                 None => {
@@ -1933,6 +2143,8 @@ pub fn solve_spatial_tree_lns(
                                     n_prop_retry_decided,
                                     n_slack_retries,
                                     n_slack_retry_decided,
+                                    n_anchor_local_rows,
+                                    n_reanchors,
                                     frontier_capped,
                                     dual_proof: dp_stats(&dp_pool, &dp_counts),
                                 };
@@ -2211,6 +2423,7 @@ pub fn solve_spatial_tree_lns(
             Some(node_count),
             child_cuts,
             config.spatial_score,
+            node_anchor,
         );
     }
 
@@ -2266,6 +2479,8 @@ pub fn solve_spatial_tree_lns(
                 n_prop_retry_decided,
                 n_slack_retries,
                 n_slack_retry_decided,
+                n_anchor_local_rows,
+                n_reanchors,
                 frontier_capped,
                 dual_proof: dp_stats(&dp_pool, &dp_counts),
             }
@@ -2323,6 +2538,8 @@ pub fn solve_spatial_tree_lns(
             n_prop_retry_decided,
             n_slack_retries,
             n_slack_retry_decided,
+            n_anchor_local_rows,
+            n_reanchors,
             frontier_capped,
             dual_proof: dp_stats(&dp_pool, &dp_counts),
         },
@@ -2490,6 +2707,7 @@ fn push_children(
     parent: Option<usize>,
     cuts: Rc<Vec<FixedRow>>,
     record_spatial: bool,
+    anchor: Option<Rc<AnchorRows>>,
 ) {
     // #1913: a fractional-integer branch records its column, side and the distance
     // the LP value moves, for the pseudocost update when each child is solved.
@@ -2512,6 +2730,7 @@ fn push_children(
                 basis: basis.clone(),
                 parent,
                 cuts: cuts.clone(),
+                anchor: anchor.clone(),
             });
         }
         if hi[split_col] >= (f + 1.0) - 1e-12 {
@@ -2524,6 +2743,7 @@ fn push_children(
                 basis: basis.clone(),
                 parent,
                 cuts: cuts.clone(),
+                anchor: anchor.clone(),
             });
         }
     } else {
@@ -2545,6 +2765,7 @@ fn push_children(
             basis: basis.clone(),
             parent,
             cuts: cuts.clone(),
+            anchor: anchor.clone(),
         });
         heap.push(QNode {
             pb,
@@ -2555,6 +2776,7 @@ fn push_children(
             basis: basis.clone(),
             parent,
             cuts: cuts.clone(),
+            anchor: anchor.clone(),
         });
     }
 }
@@ -3088,6 +3310,7 @@ fn separation_loop(
     inherited: &Rc<Vec<FixedRow>>,
     n_lp_solves: &mut usize,
     n_node_pivots: &mut usize,
+    anchor: Option<&RowAnchor>,
 ) -> (Rc<Vec<FixedRow>>, usize, usize) {
     use crate::lp::basis::BASIC;
     let mut cuts: Vec<FixedRow> = inherited.as_ref().clone();
@@ -3128,7 +3351,7 @@ fn separation_loop(
         warm.basic_vars.extend(n_total..n_total + k);
         let base_len = cuts.len();
         cuts.extend(new);
-        let next = solve_spatial_node_with_cuts(
+        let next = solve_spatial_node_anchored(
             spec,
             lo,
             hi,
@@ -3137,6 +3360,7 @@ fn separation_loop(
             Some(&warm),
             &cuts,
             config.node_lp_slack_retry,
+            anchor,
         );
         *n_lp_solves += next.n_lp_solves;
         *n_node_pivots += next.n_pivots;
@@ -3430,6 +3654,7 @@ mod tests {
             None,
             cuts.clone(),
             false,
+            None,
         );
         assert_eq!(heap.len(), 2);
         assert!(heap
@@ -3458,6 +3683,7 @@ mod tests {
             None,
             cuts.clone(),
             false,
+            None,
         );
         let boxes = drain_boxes(&mut heap);
         assert_eq!(
@@ -3471,7 +3697,7 @@ mod tests {
         // An empty integer side is still not pushed: x in [0, 4], split at 4.5
         // gives x <= 4 (kept) and x >= 5 (empty, dropped).
         push_children(
-            &mut heap, &lo, &hi, 0, 4.5, 0.0, true, None, None, None, cuts, false,
+            &mut heap, &lo, &hi, 0, 4.5, 0.0, true, None, None, None, cuts, false, None,
         );
         assert_eq!(heap.len(), 1);
         let q = heap.pop().unwrap();
@@ -4210,6 +4436,7 @@ mod tests {
                         None,
                         Rc::new(Vec::new()),
                         true,
+                        None,
                     );
                     let boxes = drain_boxes(&mut heap);
                     assert_eq!(boxes.len(), 2);
@@ -5126,6 +5353,49 @@ mod gap_criterion_tests {
         }
     }
 
+    /// SP-13: the anchored-row tree (`anchored_rows`) certifies the same optimum as
+    /// the per-box tree on a problem that needs a real tree, each bound stays below
+    /// both incumbents, and the probe fired (rows were refreshed and nodes started
+    /// warm from the spliced basis).
+    #[test]
+    fn anchored_rows_tree_certifies_the_per_box_optimum_sp13() {
+        let spec = three_term_spec();
+        let off = SpatialTreeConfig {
+            max_nodes: 20_000,
+            gap_tol: 1e-6,
+            warm_start_children: true,
+            ..SpatialTreeConfig::default()
+        };
+        let on = SpatialTreeConfig {
+            anchored_rows: true,
+            ..off
+        };
+        let opts = SimplexOptions::default();
+        let r0 = solve_spatial_tree(&spec, &off, &opts);
+        let r1 = solve_spatial_tree(&spec, &on, &opts);
+        assert_eq!(r0.status, TreeStatus::Optimal, "{r0:?}");
+        assert_eq!(r1.status, TreeStatus::Optimal, "{r1:?}");
+        assert!(r1.node_count > 3, "too few nodes: {}", r1.node_count);
+        assert_eq!(
+            r0.n_anchor_local_rows + r0.n_reanchors,
+            0,
+            "flag off must not anchor"
+        );
+        assert!(r1.n_anchor_local_rows > 0, "no row was refreshed");
+        assert!(r1.n_warm_starts > 0, "no anchored node started warm");
+        let (i0, i1) = (r0.incumbent.unwrap(), r1.incumbent.unwrap());
+        assert!((i0 - i1).abs() <= 2e-6, "incumbents {i0} vs {i1}");
+        // Incumbents are feasible to the row tolerance, so either can sit ~1e-6
+        // below the true optimum (-8.625); the bound must not pass that slack.
+        assert!(
+            r1.bound <= i0.max(i1) + 2e-6 && r1.bound <= -8.625 + 1e-9,
+            "bounds {} {} inc {i0} {i1}",
+            r0.bound,
+            r1.bound
+        );
+        assert!(r0.bound <= -8.625 + 1e-9);
+    }
+
     /// #1935: `warm_start_children` changes how node LPs START, never what the
     /// search may conclude. On a nonconvex box-constrained problem with several
     /// lifted terms (two bilinear products, a square, a linear coupling row), the
@@ -5615,5 +5885,33 @@ mod gap_criterion_tests {
             "{obj} vs {r1:?}"
         );
         assert!(x[0] + x[1] <= 6.0 + 1e-9);
+    }
+
+    /// SP-13: the slack splice keeps the basis square and its structurals, and
+    /// removing what was inserted gives the original back.
+    #[test]
+    fn anchored_basis_splice_round_trips_sp13() {
+        use crate::lp::basis::BASIC;
+        // n_cols = 2, m = 3: rows 0..3, slacks at columns 2, 3, 4.
+        let b = Basis {
+            col_status: vec![BASIC, 0, 0, BASIC, BASIC],
+            basic_vars: vec![0, 3, 4],
+        };
+        let ins = insert_basic_slacks(&b, 2, 2, 2).expect("fits");
+        assert_eq!(ins.col_status.len(), 7);
+        assert_eq!(ins.basic_vars.len(), 5);
+        assert_eq!(
+            ins.col_status,
+            vec![BASIC, 0, 0, BASIC, BASIC, BASIC, BASIC]
+        );
+        // Old row-2 slack (column 4) moved to column 6; new slacks 4, 5 basic.
+        let mut bv = ins.basic_vars.clone();
+        bv.sort_unstable();
+        assert_eq!(bv, vec![0, 3, 4, 5, 6]);
+        let back = remove_basic_slacks(&ins, 2, 2, 2).expect("all basic");
+        assert_eq!(back, b);
+        // A block holding a nonbasic slack is not removable; a misfit is refused.
+        assert!(remove_basic_slacks(&b, 2, 0, 1).is_none());
+        assert!(insert_basic_slacks(&b, 3, 0, 1).is_none());
     }
 }

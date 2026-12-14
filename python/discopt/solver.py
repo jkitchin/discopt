@@ -5318,6 +5318,9 @@ def _try_native_spatial_kernel(
     # opts out; see the helper).
     if _kernel_node_lp_slack_retry_enabled():
         solve_kwargs["node_lp_slack_retry"] = True
+    # SP-13: anchored envelope rows (default OFF; see the helper).
+    if _kernel_anchored_rows_enabled():
+        solve_kwargs["anchored_rows"] = True
     # #2472: held-term shares by operand width; operand ranges from fixed rows.
     if _kernel_held_width_share_enabled():
         solve_kwargs["held_width_share"] = True
@@ -5876,6 +5879,9 @@ def _try_native_spatial_kernel(
     # (``DISCOPT_NODE_LP_SLACK_RETRY``) and how many decided; 0 when off.
     _native_stats["tree/slack_retries"] = float(int(res.get("n_slack_retries") or 0))
     _native_stats["tree/slack_retry_decided"] = float(int(res.get("n_slack_retry_decided") or 0))
+    # SP-13: anchored-row local rows and re-anchors (``DISCOPT_KERNEL_ANCHORED_ROWS``).
+    _native_stats["tree/anchor_local_rows"] = float(int(res.get("n_anchor_local_rows") or 0))
+    _native_stats["tree/reanchors"] = float(int(res.get("n_reanchors") or 0))
     # #2142 learned dual-proof rows (``DISCOPT_DUAL_PROOF_PROPAGATION``). #2202 needed
     # these and found them only in the raw kernel dict; ``DISCOPT_PROFILE`` dumps
     # print the pre-kernel MILP sub-solves' (zero) counters on this path.
@@ -15981,6 +15987,29 @@ def _kernel_undecided_retry_enabled() -> bool:
         "no",
         "off",
         "",
+    )
+
+
+def _kernel_anchored_rows_enabled() -> bool:
+    """SP-13: ``DISCOPT_KERNEL_ANCHORED_ROWS`` for the native spatial kernel
+    (``SpatialTreeConfig::anchored_rows``).
+
+    **Default OFF** (bound-changing; ``docs/dev/flag-retirement-audit.md``). ``=1``
+    builds a node's envelope rows on an ancestor's box and refreshes only the terms
+    reading a column the node narrowed, so a child LP is its parent's with tighter
+    bounds and a few appended rows and the warm dual simplex starts near the
+    optimum. Every row still holds on the node's box (rows built on a containing box
+    stay valid), so the node LP is still a relaxation; rows of terms whose columns
+    did not narrow are the ancestor's and can be weaker. Entry measurement:
+    scip-parity-plan section 6, SP-13 (a median 6.9x SCIP's LP iterations per LP
+    on 21 native-spatial rows). Probe: ``tree/anchor_local_rows`` /
+    ``tree/reanchors``.
+    """
+    return os.environ.get("DISCOPT_KERNEL_ANCHORED_ROWS", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
 
 

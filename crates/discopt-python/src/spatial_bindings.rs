@@ -71,7 +71,7 @@ use std::time::{Duration, Instant};
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50, norm_cut_rounds=0,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
-    dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
+    dual_proof_propagation=false, node_lp_slack_retry=false, anchored_rows=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
     uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
     lns_hook=None, lns_hook_every=0,
 ))]
@@ -151,6 +151,8 @@ pub fn solve_spatial_tree_py<'py>(
     // #2202: re-solve an undecided node LP from the slack basis
     // (`SpatialTreeConfig::node_lp_slack_retry`).
     node_lp_slack_retry: bool,
+    // SP-13: anchored envelope rows (`SpatialTreeConfig::anchored_rows`).
+    anchored_rows: bool,
     // #2472: `SpatialTreeConfig::held_width_share` / `blf_width_share` /
     // `form_row_range`.
     held_width_share: bool,
@@ -333,6 +335,7 @@ pub fn solve_spatial_tree_py<'py>(
         max_open_nodes: max_open_nodes.unwrap_or(usize::MAX),
         dual_proof_propagation,
         node_lp_slack_retry,
+        anchored_rows,
         lns_hook_every: if lns_hook.is_some() {
             lns_hook_every
         } else {
@@ -621,6 +624,9 @@ pub fn solve_spatial_tree_py<'py>(
     out.set_item("n_prop_retry_decided", res.n_prop_retry_decided)?;
     out.set_item("n_slack_retries", res.n_slack_retries)?;
     out.set_item("n_slack_retry_decided", res.n_slack_retry_decided)?;
+    // SP-13: anchored-row counters (zero with the flag off).
+    out.set_item("n_anchor_local_rows", res.n_anchor_local_rows)?;
+    out.set_item("n_reanchors", res.n_reanchors)?;
     // #2092: the search stopped on the frontier memory budget.
     out.set_item("frontier_capped", res.frontier_capped)?;
     // #2142: learned dual-proof counters (all zero with the flag off).

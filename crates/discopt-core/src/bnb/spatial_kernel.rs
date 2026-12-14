@@ -132,6 +132,19 @@ pub enum EnvTerm {
 }
 
 impl EnvTerm {
+    /// SP-13: every column this term's rows read (operands and the aux column), so
+    /// [`refresh_rows_for_cols`] can tell whether a box change reaches it.
+    fn touches(&self, mark: &[bool]) -> bool {
+        match *self {
+            EnvTerm::Bilinear { i, j, w } => mark[i] || mark[j] || mark[w],
+            EnvTerm::Monomial { i, s, .. } => mark[i] || mark[s],
+            EnvTerm::AffineSquare { j, w, .. } => mark[j] || mark[w],
+            EnvTerm::Sqrt { x, w, .. } => mark[x] || mark[w],
+            EnvTerm::AffinePow { x, w, .. } => mark[x] || mark[w],
+            EnvTerm::AffineAbs { x, w, .. } => mark[x] || mark[w],
+        }
+    }
+
     /// The auxiliary (output) column this term defines.
     pub fn aux_col(&self) -> usize {
         match *self {
@@ -771,7 +784,67 @@ pub fn assemble_node_lp_with_cuts(
     hi: &[f64],
     cuts: &[FixedRow],
 ) -> AssembledLp {
-    assemble_lp_rows(spec, lo, hi, cuts, true)
+    assemble_lp_rows(spec, lo, hi, cuts, true, None)
+}
+
+/// SP-13 (`DISCOPT_KERNEL_ANCHORED_ROWS`): the envelope rows of a node LP built on
+/// an ANCESTOR's box instead of the node's own, plus `local` rows refreshed on
+/// boxes between that ancestor and the node.
+///
+/// Validity: every envelope generator returns rows that hold at every point of the
+/// box it was given (with its aux column at the true term value), so rows built on
+/// a box containing the node's box hold on the node's box too. Each `local` row was
+/// built on a box containing the node's (an ancestor's or the node's own, after
+/// propagation), so it holds there as well. The node's column and aux bounds still
+/// come from its own box.
+///
+/// Why: a node LP rebuilt per box has new coefficients on every envelope row, so
+/// its parent's optimal basis is far from optimal and the warm dual simplex runs
+/// many pivots (measured, scip-parity-plan §6 SP-13: a median 6.9x SCIP's LP
+/// iterations per LP). With anchored rows a child's LP is its parent's with
+/// tighter bounds and a few appended rows, which is the case the dual simplex
+/// warm start is built for.
+pub struct RowAnchor<'a> {
+    /// The box the envelope rows are generated on (contains the node's box).
+    pub lo: &'a [f64],
+    /// See `lo`.
+    pub hi: &'a [f64],
+    /// Rows refreshed on smaller boxes, placed after the envelope rows and before
+    /// the cuts.
+    pub local: &'a [FixedRow],
+}
+
+/// [`assemble_node_lp_with_cuts`] with the envelope rows taken from `anchor`
+/// ([`RowAnchor`]). The row layout is `[fixed | envelope(anchor) | local | cuts]`,
+/// so the fixed rows stay first and the cuts last (what the dual-proof and
+/// binding-cut code index by).
+pub fn assemble_node_lp_anchored(
+    spec: &SpatialKernelSpec,
+    lo: &[f64],
+    hi: &[f64],
+    cuts: &[FixedRow],
+    anchor: &RowAnchor,
+) -> AssembledLp {
+    assemble_lp_rows(spec, lo, hi, cuts, true, Some(anchor))
+}
+
+/// SP-13: the envelope rows, over the box `(lo, hi)`, of every term that reads a
+/// column with `mark[c]` set (`mark.len() == spec.n_cols`). They hold at every
+/// point of that box, so a node whose box lies inside it can append them to its
+/// anchored rows ([`RowAnchor::local`]).
+pub fn refresh_rows_for_cols(
+    spec: &SpatialKernelSpec,
+    lo: &[f64],
+    hi: &[f64],
+    mark: &[bool],
+) -> Vec<FixedRow> {
+    assert_eq!(mark.len(), spec.n_cols);
+    let (lo_open, hi_open) = open_box(lo, hi);
+    let mut rows = Vec::new();
+    push_envelope_rows(spec, &lo_open, &hi_open, Some(mark), &mut rows);
+    rows.into_iter()
+        .map(|(cols, coeffs, rhs)| FixedRow { cols, coeffs, rhs })
+        .collect()
 }
 
 /// The node LP over the GLOBAL rows only (#2142): the fixed rows then `cuts`, no
@@ -783,7 +856,7 @@ pub fn assemble_global_rows_lp(
     hi: &[f64],
     cuts: &[FixedRow],
 ) -> AssembledLp {
-    assemble_lp_rows(spec, lo, hi, cuts, false)
+    assemble_lp_rows(spec, lo, hi, cuts, false, None)
 }
 
 /// The LP layer's `1e20` sentinel, read as an open bound.
@@ -808,12 +881,83 @@ pub(crate) fn open_box(lo: &[f64], hi: &[f64]) -> (Vec<f64>, Vec<f64>) {
     (l, h)
 }
 
+/// The per-box envelope rows over `(lo, hi)` (an OPEN box, see [`open_box`]): the
+/// fixed-width terms, then the affine-form ones, then the univariate and the norm
+/// terms. With `mark`, only the terms reading a marked column (SP-13,
+/// [`refresh_rows_for_cols`]).
+fn push_envelope_rows(
+    spec: &SpatialKernelSpec,
+    lo: &[f64],
+    hi: &[f64],
+    mark: Option<&[bool]>,
+    rows: &mut Vec<(Vec<usize>, Vec<f64>, f64)>,
+) {
+    for t in spec
+        .terms
+        .iter()
+        .filter(|t| mark.is_none_or(|m| t.touches(m)))
+    {
+        t.push_rows(lo, hi, rows);
+    }
+    for t in spec
+        .blf_terms
+        .iter()
+        .filter(|t| mark.is_none_or(|m| blf_touches(t, m)))
+    {
+        let [ia, ib] = t.form_intervals(lo, hi);
+        if t.form_ranges != [mc::NO_FORM_RANGE; 2] || t.clip_by_aux {
+            // #2472: a clipped enclosure is also stated as rows on the form, so it
+            // binds the LP even where the envelope below is skipped (an enclosure
+            // narrower than `mc::MIN_WIDTH` emits no secant, and only the box ever
+            // pinned the form there). Valid: it contains every feasible value.
+            push_form_enclosure_rows(&t.a_cols, &t.a_coeffs, t.a_const, ia, lo, hi, rows);
+            if !t.square {
+                push_form_enclosure_rows(&t.b_cols, &t.b_coeffs, t.b_const, ib, lo, hi, rows);
+            }
+        }
+        if t.square {
+            mc::linform_square_rows_on(&t.a_cols, &t.a_coeffs, t.a_const, t.w, ia, rows);
+            continue;
+        }
+        mc::bilinear_linform_rows_on(
+            &t.a_cols,
+            &t.a_coeffs,
+            t.a_const,
+            &t.b_cols,
+            &t.b_coeffs,
+            t.b_const,
+            t.w,
+            ia,
+            ib,
+            rows,
+        );
+    }
+    for t in spec
+        .uni_terms
+        .iter()
+        .filter(|t| mark.is_none_or(|m| m[t.w] || t.cols.iter().any(|&c| m[c])))
+    {
+        let (t_lo, t_hi) = t.t_interval(lo, hi);
+        mc::univariate_form_rows(&t.cols, &t.coeffs, t.cst, t.w, t_lo, t_hi, t.atom, rows);
+    }
+    for t in spec.norm_terms.iter().filter(|t| {
+        mark.is_none_or(|m| m[t.w] || t.forms.iter().any(|(c, _, _)| c.iter().any(|&j| m[j])))
+    }) {
+        t.push_rows(lo, hi, rows);
+    }
+}
+
+fn blf_touches(t: &BlfTerm, m: &[bool]) -> bool {
+    m[t.w] || t.a_cols.iter().any(|&c| m[c]) || t.b_cols.iter().any(|&c| m[c])
+}
+
 fn assemble_lp_rows(
     spec: &SpatialKernelSpec,
     lo: &[f64],
     hi: &[f64],
     cuts: &[FixedRow],
     envelopes: bool,
+    anchor: Option<&RowAnchor>,
 ) -> AssembledLp {
     let n_cols = spec.n_cols;
     assert_eq!(lo.len(), n_cols);
@@ -881,46 +1025,19 @@ fn assemble_lp_rows(
     for fr in &spec.fixed_rows {
         rows.push((fr.cols.clone(), fr.coeffs.clone(), fr.rhs));
     }
-    for t in spec.terms.iter().filter(|_| envelopes) {
-        t.push_rows(lo, hi, &mut rows);
-    }
-    for t in spec.blf_terms.iter().filter(|_| envelopes) {
-        let [ia, ib] = t.form_intervals(lo, hi);
-        if t.form_ranges != [mc::NO_FORM_RANGE; 2] || t.clip_by_aux {
-            // #2472: a clipped enclosure is also stated as rows on the form, so it
-            // binds the LP even where the envelope below is skipped (an enclosure
-            // narrower than `mc::MIN_WIDTH` emits no secant, and only the box ever
-            // pinned the form there). Valid: it contains every feasible value.
-            push_form_enclosure_rows(&t.a_cols, &t.a_coeffs, t.a_const, ia, lo, hi, &mut rows);
-            if !t.square {
-                push_form_enclosure_rows(&t.b_cols, &t.b_coeffs, t.b_const, ib, lo, hi, &mut rows);
+    if envelopes {
+        match anchor {
+            None => push_envelope_rows(spec, lo, hi, None, &mut rows),
+            Some(a) => {
+                assert_eq!(a.lo.len(), n_cols);
+                assert_eq!(a.hi.len(), n_cols);
+                let (alo, ahi) = open_box(a.lo, a.hi);
+                push_envelope_rows(spec, &alo, &ahi, None, &mut rows);
+                for fr in a.local {
+                    rows.push((fr.cols.clone(), fr.coeffs.clone(), fr.rhs));
+                }
             }
         }
-        if t.square {
-            mc::linform_square_rows_on(&t.a_cols, &t.a_coeffs, t.a_const, t.w, ia, &mut rows);
-            continue;
-        }
-        mc::bilinear_linform_rows_on(
-            &t.a_cols,
-            &t.a_coeffs,
-            t.a_const,
-            &t.b_cols,
-            &t.b_coeffs,
-            t.b_const,
-            t.w,
-            ia,
-            ib,
-            &mut rows,
-        );
-    }
-    for t in spec.uni_terms.iter().filter(|_| envelopes) {
-        let (t_lo, t_hi) = t.t_interval(lo, hi);
-        mc::univariate_form_rows(
-            &t.cols, &t.coeffs, t.cst, t.w, t_lo, t_hi, t.atom, &mut rows,
-        );
-    }
-    for t in spec.norm_terms.iter().filter(|_| envelopes) {
-        t.push_rows(lo, hi, &mut rows);
     }
     for cut in cuts {
         rows.push((cut.cols.clone(), cut.coeffs.clone(), cut.rhs));
@@ -1333,7 +1450,29 @@ pub fn solve_spatial_node_with_cuts(
     cuts: &[FixedRow],
     slack_retry: bool,
 ) -> SpatialNodeResult {
-    let lp = assemble_node_lp_with_cuts(spec, lo, hi, cuts);
+    solve_spatial_node_anchored(spec, lo, hi, run_obbt, opts, warm, cuts, slack_retry, None)
+}
+
+/// [`solve_spatial_node_with_cuts`] over the anchored row layout of
+/// [`assemble_node_lp_anchored`] when `anchor` is given (SP-13); `None` is exactly
+/// the per-box rebuild. Verdict and bound rules are unchanged: every row holds on
+/// the node's box ([`RowAnchor`]), so the LP is a relaxation of the node region.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_spatial_node_anchored(
+    spec: &SpatialKernelSpec,
+    lo: &[f64],
+    hi: &[f64],
+    run_obbt: bool,
+    opts: &SimplexOptions,
+    warm: Option<&crate::lp::basis::Basis>,
+    cuts: &[FixedRow],
+    slack_retry: bool,
+    anchor: Option<&RowAnchor>,
+) -> SpatialNodeResult {
+    let lp = match anchor {
+        Some(a) => assemble_node_lp_anchored(spec, lo, hi, cuts, a),
+        None => assemble_node_lp_with_cuts(spec, lo, hi, cuts),
+    };
     // Objective padded with zeros over the slack columns.
     let mut c = spec.c.clone();
     c.resize(lp.n_total, 0.0);
@@ -2472,6 +2611,147 @@ mod tests {
         assert!(
             old < 0.5 && (new - 1.0).abs() < 1e-6,
             "root bound {old} -> {new}"
+        );
+    }
+
+    /// x, y, z and two products w1 = x*y, w2 = y*z; min w1 + w2 s.t. x + y + z >= 2.
+    fn two_product_spec() -> SpatialKernelSpec {
+        SpatialKernelSpec {
+            n_cols: 5,
+            n_orig: 3,
+            c: vec![0.0, 0.0, 0.0, 1.0, 1.0],
+            integrality: vec![false; 5],
+            global_lo: vec![-1.0, 0.0, -2.0, -1e20, -1e20],
+            global_hi: vec![3.0, 2.0, 1.0, 1e20, 1e20],
+            fixed_rows: vec![FixedRow {
+                cols: vec![0, 1, 2],
+                coeffs: vec![-1.0, -1.0, -1.0],
+                rhs: -2.0,
+            }],
+            terms: vec![
+                EnvTerm::Bilinear { i: 0, j: 1, w: 3 },
+                EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
+            ],
+            norm_terms: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![],
+            obbt_candidates: vec![],
+            obj_floor: None,
+        }
+    }
+
+    /// SP-13: anchored rows (envelopes on a containing box plus rows refreshed on
+    /// intermediate boxes) hold at every true point of the node box; with no local
+    /// rows the node bound is never above the per-box one; with every term refreshed
+    /// on the node box it equals it. Sampled over a grid of nested boxes.
+    #[test]
+    fn anchored_rows_are_valid_and_bracket_the_per_box_bound_sp13() {
+        let spec = two_product_spec();
+        let opts = SimplexOptions::default();
+        let (glo, ghi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        let cuts: Vec<FixedRow> = vec![];
+        let (mut n_points, mut n_boxes, mut n_weaker) = (0usize, 0usize, 0usize);
+        let fr = [0.0, 0.25, 0.5];
+        for &a in &fr {
+            for &b in &fr {
+                // A mid box (an intermediate ancestor) and the node box inside it.
+                let mut mlo = glo.clone();
+                let mut mhi = ghi.clone();
+                mlo[0] = glo[0] + a * (ghi[0] - glo[0]);
+                mhi[1] = ghi[1] - b * (ghi[1] - glo[1]);
+                let mut lo = mlo.clone();
+                let mut hi = mhi.clone();
+                hi[0] = mhi[0] - 0.5 * (mhi[0] - mlo[0]);
+                lo[2] = mlo[2] + 0.5 * (mhi[2] - mlo[2]);
+                // Local rows: column 1 refreshed on the mid box, column 0 on the
+                // node box (term x*y only); y*z keeps the global anchor.
+                let mut m1 = vec![false; 5];
+                m1[1] = true;
+                let mut local = refresh_rows_for_cols(&spec, &mlo, &mhi, &m1);
+                let mut m0 = vec![false; 5];
+                m0[0] = true;
+                let fresh = refresh_rows_for_cols(&spec, &lo, &hi, &m0);
+                assert!(!fresh.is_empty(), "x*y reads column 0, so it is refreshed");
+                local.extend(fresh);
+                let anchor = RowAnchor {
+                    lo: &glo,
+                    hi: &ghi,
+                    local: &local,
+                };
+                let lp = assemble_node_lp_anchored(&spec, &lo, &hi, &cuts, &anchor);
+                // Feasible-point sampling: no true point of the node box is cut.
+                for i in 0..=4 {
+                    for j in 0..=4 {
+                        for k in 0..=4 {
+                            let t = |c: usize, f: usize| lo[c] + (f as f64 / 4.0) * (hi[c] - lo[c]);
+                            let (x, y, z) = (t(0, i), t(1, j), t(2, k));
+                            let v = max_row_violation(&lp, &[x, y, z, x * y, y * z]);
+                            // The fixed row is the one a point may violate; check
+                            // only points that satisfy it.
+                            if x + y + z < 2.0 {
+                                continue;
+                            }
+                            assert!(v <= 1e-9, "true point cut by {v}");
+                            n_points += 1;
+                        }
+                    }
+                }
+                let per_box = solve_spatial_node(&spec, &lo, &hi, false, &opts);
+                let bare = RowAnchor {
+                    lo: &glo,
+                    hi: &ghi,
+                    local: &[],
+                };
+                let weak = solve_spatial_node_anchored(
+                    &spec,
+                    &lo,
+                    &hi,
+                    false,
+                    &opts,
+                    None,
+                    &cuts,
+                    false,
+                    Some(&bare),
+                );
+                let all = refresh_rows_for_cols(&spec, &lo, &hi, &[true; 5]);
+                let full = RowAnchor {
+                    lo: &glo,
+                    hi: &ghi,
+                    local: &all,
+                };
+                let same = solve_spatial_node_anchored(
+                    &spec,
+                    &lo,
+                    &hi,
+                    false,
+                    &opts,
+                    None,
+                    &cuts,
+                    false,
+                    Some(&full),
+                );
+                assert_eq!(per_box.status, LpStatus::Optimal);
+                assert!(
+                    weak.bound <= per_box.bound + 1e-9,
+                    "{} > {}",
+                    weak.bound,
+                    per_box.bound
+                );
+                assert!(
+                    (same.bound - per_box.bound).abs() <= 1e-7 * (1.0 + per_box.bound.abs()),
+                    "{} != {}",
+                    same.bound,
+                    per_box.bound
+                );
+                n_weaker += usize::from(weak.bound < per_box.bound - 1e-7);
+                n_boxes += 1;
+            }
+        }
+        assert!(n_points > 100, "only {n_points} points checked");
+        assert_eq!(n_boxes, 9);
+        assert!(
+            n_weaker > 0,
+            "the anchor never weakened a bound: the test checks nothing"
         );
     }
 }
