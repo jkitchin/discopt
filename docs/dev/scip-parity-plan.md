@@ -1889,7 +1889,11 @@ convertible one; ex7_3_6 is reference-infeasible.
   reps, 30 s, every incumbent verified: **3 newly solved (camcns,
   gancns, gastrans135), 0 lost**; korcns 14 s -> 0.8 s, gastrans040 12 s
   -> 2.6 s; gastrans582_warm31 1 of 2 new reps. The other 19 gastrans582
-  still find no point in 30 s: the L-BFGS item above is next.
+  still find no point in 30 s. Entry experiment on them, on this branch:
+  L-BFGS for the heuristics-first phase's NLPs only, 1 rep, 30 s: 2 of
+  20 certified (both verified) vs 0 of 20. Weak: `oa_rounding` still
+  stops on its time limit on 30 of its 40 calls, so the phase's time,
+  not the NLP alone, bounds this family. Not built.
 
 ## 7. Standing gates (every PR from this plan)
 
