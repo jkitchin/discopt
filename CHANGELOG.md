@@ -227,6 +227,10 @@ The release procedure that produces these entries is documented in
     limit); the MILP driver's postsolve repair LP honours the solve deadline; the
     relaxation builder's RLT passes poll `abort_deadline` for every caller (#2496).
   - MILP symmetry detection stops at the caller's deadline (#2495).
+  - `time_limit`'s clock starts before `Model.solve`'s decorators run (#2570). It used to
+    start in the body, so the decorators' work fell outside the budget and the #844
+    no-incumbent fallback's grant ended past the caller's limit: 1.16 and 1.39 ms past
+    6 s on CI's coverage lane. Merged after the rest of this section was written.
 
 - **Objective reconciliation and the #2483 box projection skipped N-D variables (#2508,
   closes #2506).** Affected every DAE model.
