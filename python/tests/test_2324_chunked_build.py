@@ -371,6 +371,52 @@ def test_one_call_build_drops_the_expression_trees(monkeypatch):
     assert seen and seen[0] is False
 
 
+def _spy_builder(monkeypatch, signature: str):
+    """Record the ``keep_expressions`` each ``NlProblemBuilder`` is made with,
+    behind a constructor advertising ``signature`` -- what the evaluator reads
+    to decide whether to pass it."""
+    seen: list = []
+    real = pounce.NlProblemBuilder
+
+    def spy(*a, **kw):
+        seen.append(kw.get("keep_expressions"))
+        return real(*a, **kw)
+
+    spy.__text_signature__ = signature  # type: ignore[attr-defined]
+    monkeypatch.setattr(pounce, "NlProblemBuilder", spy)
+    return seen
+
+
+@needs_builder
+@pytest.mark.skipif(
+    not T.pounce_builder_tapes_chunks(),
+    reason="this POUNCE's NlProblemBuilder has no keep_expressions= (pounce#1261)",
+)
+@pytest.mark.parametrize("kind", ["nonlinear", "shared"])
+def test_chunked_build_tapes_each_chunk_as_it_is_added(kind, monkeypatch):
+    """pounce#1261: a builder made with ``keep_expressions=False`` tapes each
+    chunk and frees its trees as it arrives, instead of holding every row's
+    tree until ``build``. The evaluator makes it that way, and what it builds
+    is still the one-call problem bit for bit."""
+    seen = _spy_builder(monkeypatch, pounce.NlProblemBuilder.__text_signature__)
+    chunked, whole = _pair(lambda: _ode_model(40, kind), monkeypatch, 100)
+    assert chunked._n_build_chunks is not None and chunked._n_build_chunks > 1
+    assert seen == [False]
+    _assert_bit_identical(chunked, whole)
+
+
+@needs_builder
+def test_chunked_build_on_a_builder_without_the_flag(monkeypatch):
+    """A POUNCE whose builder predates pounce#1261 (``pounce-solver`` 0.20) is
+    made without ``keep_expressions`` and still chunks, bit for bit."""
+    seen = _spy_builder(monkeypatch, "(n, x_l=None, x_u=None, x0=None, var_names=None)")
+    assert not T.pounce_builder_tapes_chunks()
+    chunked, whole = _pair(lambda: _ode_model(40, "nonlinear"), monkeypatch, 100)
+    assert chunked._n_build_chunks is not None and chunked._n_build_chunks > 1
+    assert seen == [None]
+    _assert_bit_identical(chunked, whole)
+
+
 @needs_builder
 def test_corpus_chunked_at_four_rows_is_bit_identical(monkeypatch):
     """Every in-repo MINLPLib instance, chunked as finely as the planner allows
