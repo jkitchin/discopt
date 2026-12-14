@@ -205,6 +205,71 @@ def test_fallback_budget_never_runs_past_the_callers_time_limit(fb, monkeypatch)
     assert at + budget <= t_start[0] + t_limit + 1e-3
 
 
+def test_solve_clock_starts_before_the_solve_decorators(fb, monkeypatch):
+    """The fallback's grant counts the work ``Model.solve``'s decorators do before the
+    body runs. The clock used to start in the body, so that work ran outside
+    ``time_limit``: 1.16 and 1.39 ms past a 6 s limit on CI's coverage lane, failing
+    the test above. Here the model-snapshot layer is slowed by 0.5 s, which the old
+    clock missed by exactly that much."""
+    import contextlib
+    import dataclasses
+    import time
+
+    import discopt._relax.lp_spatial_bb as lsb
+    import discopt.modeling.core as core_mod
+    import discopt.solver as solver_mod
+
+    fb("1")
+    real_solve_model = solver_mod.solve_model
+    real_owns = core_mod._solve_owns_model
+    t_limit = 6.0
+    t_start = [0.0]
+
+    @contextlib.contextmanager
+    def slow_owns(model):
+        time.sleep(0.5)
+        with real_owns(model) as owner:
+            yield owner
+
+    def overrunning_primary(*args, **kwargs):
+        r = real_solve_model(*args, **kwargs)
+        time.sleep(max(0.0, t_start[0] + 5.0 - time.perf_counter()))
+        return dataclasses.replace(r, objective=None, x=None, status="time_limit")
+
+    granted = []
+
+    def recording_engine(model, time_limit, **kwargs):
+        granted.append((time_limit, time.perf_counter()))
+        return None
+
+    monkeypatch.setattr(core_mod, "_solve_owns_model", slow_owns)
+    monkeypatch.setattr(solver_mod, "solve_model", overrunning_primary)
+    monkeypatch.setattr(lsb, "solve_lp_spatial_bb", recording_engine)
+    model = _pure_integer_min()
+    t_start[0] = time.perf_counter()
+    model.solve(time_limit=t_limit)
+    assert len(granted) == 1, "the fallback never ran: the probe measured nothing"
+    budget, at = granted[0]
+    assert at + budget <= t_start[0] + t_limit + 1e-3
+
+
+def test_nested_unwrapped_solve_starts_its_own_clock():
+    """The entry clock is adopted once: a body reached without the decorator gets a
+    fresh clock, not a value left over from an enclosing solve."""
+    import time
+
+    import discopt.modeling.core as core_mod
+
+    token = core_mod._SOLVE_ENTRY_T0.set(time.perf_counter() - 100.0)
+    try:
+        first = core_mod._adopt_solve_entry_clock()
+        second = core_mod._adopt_solve_entry_clock()
+    finally:
+        core_mod._SOLVE_ENTRY_T0.reset(token)
+    assert time.perf_counter() - first >= 100.0
+    assert time.perf_counter() - second < 1.0
+
+
 def test_engine_budget_clock_starts_at_entry(monkeypatch):
     """#1757: ``solve_lp_spatial_bb`` started its clock AFTER classifying the
     model's terms (~1.6 s on QPLIB_3709), so a fallback granted 5.60 s at T+24.40
