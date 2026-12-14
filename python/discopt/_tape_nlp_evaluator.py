@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 from typing import TYPE_CHECKING, Any, Optional, cast
 
@@ -214,6 +215,74 @@ def pounce_builder_tapes_chunks() -> bool:
     builder = getattr(pounce, "NlProblemBuilder", None)
     sig = getattr(builder, "__text_signature__", None) or ""
     return "keep_expressions" in sig
+
+
+_TAPING_ENV = "DISCOPT_TAPE_BUILDER_TAPES"
+
+
+def _allocator_keeps_freed_large_blocks() -> bool:
+    """Does this platform's ``malloc`` keep freed large blocks resident (#2576)?
+
+    macOS's does: a freed block of 128 KiB or more stays mapped, resident and
+    dirty as ``MALLOC_LARGE (empty)`` in ``vmmap``, counted in the physical
+    footprint, until a later allocation of that size reuses it, and
+    ``malloc_zone_pressure_relief`` returned none of it (measured, #2576).
+    glibc returns a freed mapping to the system. So does macOS in a process
+    started with ``MallocLargeCache=0``, which turns that cache off (the
+    variable is read at process start; measured, no ``MALLOC_LARGE (empty)``
+    left). Its own function so a test can stand in for either platform.
+    """
+    if sys.platform != "darwin":
+        return False
+    return os.environ.get("MallocLargeCache", "").strip() != "0"
+
+
+def chunked_build_tapes() -> bool:
+    """Does the chunked build make its builder with ``keep_expressions=False``?
+
+    Only where this POUNCE takes it (:func:`pounce_builder_tapes_chunks`), and
+    by default only where the allocator does not keep freed large blocks
+    (:func:`_allocator_keeps_freed_large_blocks`): on glibc, not on macOS
+    unless its large-block cache is off (#2576).
+
+    Why not macOS. Building the problem frees large blocks before the builder
+    runs (the arena lowering's tables, NumPy arrays), and macOS keeps them. The
+    tree-keeping builder's own allocations reuse them; the taping builder
+    allocates in small pieces and does not, so they stay in the footprint.
+    Measured on #2293's reproducer at N=8192 (229,376 rows) on macOS arm64,
+    3 interleaved repeats each, discopt with #2575 and POUNCE 640c1645 (which
+    has pounce#1359's fix for POUNCE's own share), KiB/row after the build,
+    trees -> taped: nonlinear 3.17-3.21 -> 4.05-4.08, shared 3.61-3.64 ->
+    4.03-4.06; freed large blocks kept 110 -> 427 MiB and 107 -> 379 MiB.
+    The peak does not fall either (nonlinear 910-915 MiB both; shared 809-816
+    -> 904-910 MiB over the start). On glibc the same flag cuts heap held after
+    the build by 22% (:meth:`TapeNLPEvaluator._build_chunked`).
+
+    The cache is the whole cause. In processes started with
+    ``MallocLargeCache=0`` (2 interleaved repeats, same set-up), taping wins
+    on macOS as on glibc: nonlinear 2.59-2.62 -> 2.00 KiB/row, peak 660-666 ->
+    528 MiB; shared 3.12-3.15 -> 2.26 KiB/row, peak 723-729 -> 531 MiB. So
+    such a process tapes by default.
+
+    What would change the default: discopt and POUNCE no longer freeing, before
+    and during the build, the large blocks the taping build leaves unused,
+    measured the same way with the cache on.
+
+    ``DISCOPT_TAPE_BUILDER_TAPES`` is a documented A/B lever, not a stalled
+    graduation: ``auto`` (default) as above, ``1`` tapes wherever POUNCE can,
+    ``0`` never tapes. No numerical effect either way -- the builder builds
+    the one-call problem bit for bit (``test_2324_chunked_build.py``).
+    """
+    if not pounce_builder_tapes_chunks():
+        return False
+    mode = os.environ.get(_TAPING_ENV, "auto").strip().lower()
+    if mode == "1":
+        return True
+    if mode == "0":
+        return False
+    if mode != "auto":
+        raise ValueError(f"{_TAPING_ENV}={mode!r}: expected 'auto', '1' or '0'")
+    return not _allocator_keeps_freed_large_blocks()
 
 
 _CHUNKED_ENV = "DISCOPT_TAPE_CHUNKED_BUILD"
@@ -542,7 +611,8 @@ class TapeNLPEvaluator:
         nodes a later chunk (or the objective) still reaches.
 
         Where this POUNCE's builder takes ``keep_expressions=False``
-        (:func:`pounce_builder_tapes_chunks`, pounce#1261), it also tapes each
+        (:func:`pounce_builder_tapes_chunks`, pounce#1261) and the platform is
+        not macOS (:func:`chunked_build_tapes`, #2576), it also tapes each
         chunk as it is added and frees its trees, so the problem never holds
         every row's tree either. Measured on #2293's reproducer at N=8192 (one
         process per run, ``mallinfo2`` and ``VmHWM``), B/row, without -> with:
@@ -582,9 +652,10 @@ class TapeNLPEvaluator:
                 f"{len(self._source_constraints)} constraints; row attribution "
                 f"(duals, row map, feasibility) would be wrong"
             )
-        # Tape each chunk as it is added where this POUNCE can, so the problem
-        # never holds every row's tree either (pounce#1261).
-        taping = {"keep_expressions": False} if pounce_builder_tapes_chunks() else {}
+        # Tape each chunk as it is added where this POUNCE can and the
+        # allocator gains from it, so the problem never holds every row's tree
+        # either (pounce#1261; not on macOS, #2576).
+        taping = {"keep_expressions": False} if chunked_build_tapes() else {}
         builder = self._pounce.NlProblemBuilder(
             self._n_variables, x_l=self._lo, x_u=self._hi, **taping
         )
