@@ -348,48 +348,157 @@ pub enum ExprNode {
 /// structure + operand ids (see [`ExprArena::evaluate`]). Scalar constants are keyed
 /// by their exact IEEE-754 bit pattern (`f64::to_bits`) so `0.0`/`-0.0` and any NaN
 /// bit patterns never falsely merge. Different shapes/types never share a key.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum StructuralKey {
+///
+/// The key *borrows* from its node (#2293). The intern table used to own one key
+/// per node -- 72 B, plus a heap copy of every operand list, index spec and
+/// parameter value -- and at 2.06M nodes (#2293's 229,376 nonlinear rows) that
+/// table was ~340 MiB, the peak of the whole evaluator build. The table now holds
+/// only each key's 64-bit hash and the node's id (see [`InternTable`]), and a key
+/// is rebuilt from the arena node, without allocating, whenever two hashes meet.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum StructuralKey<'a> {
     Constant(u64),
-    ConstantArray(Vec<u64>, Vec<usize>),
+    ConstantArray(F64Bits<'a>, &'a [usize]),
     /// Variable identity is its block index (name is metadata, not identity).
     Variable(usize),
     /// Parameter identity is (name, value bits, shape).
-    Parameter(String, Vec<u64>, Vec<usize>),
+    Parameter(&'a str, F64Bits<'a>, &'a [usize]),
     BinaryOp(BinOp, ExprId, ExprId),
     UnaryOp(UnOp, ExprId),
-    FunctionCall(MathFunc, Vec<ExprId>),
-    Index(ExprId, IndexSpec),
+    FunctionCall(MathFunc, &'a [ExprId]),
+    Index(ExprId, &'a IndexSpec),
     MatMul(ExprId, ExprId),
     Sum(ExprId, Option<usize>),
-    SumOver(Vec<ExprId>),
+    SumOver(&'a [ExprId]),
 }
 
-impl StructuralKey {
+/// A float slice compared and hashed by IEEE-754 bit pattern, element by element:
+/// exactly the `Vec<u64>` of `to_bits` the owned key used to hold, without the copy.
+#[derive(Debug)]
+struct F64Bits<'a>(&'a [f64]);
+
+impl PartialEq for F64Bits<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(other.0)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
+impl Eq for F64Bits<'_> {}
+
+impl std::hash::Hash for F64Bits<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.0.len());
+        for v in self.0 {
+            state.write_u64(v.to_bits());
+        }
+    }
+}
+
+impl<'a> StructuralKey<'a> {
     /// Derive the structural key for a node. All operand ids referenced are the
     /// (already-interned) child ids, so equal keys imply semantic equivalence.
-    fn of(node: &ExprNode) -> Self {
+    fn of(node: &'a ExprNode) -> Self {
         match node {
             ExprNode::Constant(v) => StructuralKey::Constant(v.to_bits()),
-            ExprNode::ConstantArray(data, shape) => StructuralKey::ConstantArray(
-                data.iter().map(|v| v.to_bits()).collect(),
-                shape.clone(),
-            ),
+            ExprNode::ConstantArray(data, shape) => {
+                StructuralKey::ConstantArray(F64Bits(data), shape)
+            }
             ExprNode::Variable { index, .. } => StructuralKey::Variable(*index),
-            ExprNode::Parameter { name, value, shape } => StructuralKey::Parameter(
-                name.clone(),
-                value.iter().map(|v| v.to_bits()).collect(),
-                shape.clone(),
-            ),
+            ExprNode::Parameter { name, value, shape } => {
+                StructuralKey::Parameter(name, F64Bits(value), shape)
+            }
             ExprNode::BinaryOp { op, left, right } => StructuralKey::BinaryOp(*op, *left, *right),
             ExprNode::UnaryOp { op, operand } => StructuralKey::UnaryOp(*op, *operand),
-            ExprNode::FunctionCall { func, args } => {
-                StructuralKey::FunctionCall(*func, args.clone())
-            }
-            ExprNode::Index { base, index } => StructuralKey::Index(*base, index.clone()),
+            ExprNode::FunctionCall { func, args } => StructuralKey::FunctionCall(*func, args),
+            ExprNode::Index { base, index } => StructuralKey::Index(*base, index),
             ExprNode::MatMul { left, right } => StructuralKey::MatMul(*left, *right),
             ExprNode::Sum { operand, axis } => StructuralKey::Sum(*operand, *axis),
-            ExprNode::SumOver { terms } => StructuralKey::SumOver(terms.clone()),
+            ExprNode::SumOver { terms } => StructuralKey::SumOver(terms),
+        }
+    }
+
+    /// The key's 64-bit hash. `DefaultHasher::new()` has fixed keys, so this is a
+    /// pure function of the key; nothing depends on its value beyond bucketing.
+    fn hash64(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// A `u64` that is already a hash, used as a map key as it is.
+#[derive(Default)]
+struct PrehashedHasher(u64);
+
+impl std::hash::Hasher for PrehashedHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        // Only `write_u64` is reached (the key type is `u64`); fold anything else
+        // in rather than drop it, so a misuse degrades bucketing, not correctness.
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v;
+    }
+}
+
+type PrehashedMap<V> =
+    std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<PrehashedHasher>>;
+
+/// The intern table: structural-key hash -> id of the first node with that key.
+///
+/// 16 B a bucket instead of the 80 B (plus heap) of an owned `(key, id)` pair
+/// (#2293). Equality is decided by [`StructuralKey`] equality between the probe
+/// and the stored node, so two different structures that share a 64-bit hash are
+/// never merged: the second goes to `collisions`, which is otherwise empty.
+/// A hash enters `collisions` only while `first` already holds it, and nothing is
+/// ever removed, so a hash absent from `first` is absent from both.
+#[derive(Debug, Clone, Default)]
+struct InternTable {
+    first: PrehashedMap<ExprId>,
+    collisions: PrehashedMap<Vec<ExprId>>,
+}
+
+impl InternTable {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            first: PrehashedMap::with_capacity_and_hasher(n, Default::default()),
+            collisions: PrehashedMap::default(),
+        }
+    }
+
+    /// The id of an arena node structurally equal to `key`, if one is recorded.
+    fn get(&self, nodes: &[ExprNode], h: u64, key: &StructuralKey<'_>) -> Option<ExprId> {
+        let &id = self.first.get(&h)?;
+        if StructuralKey::of(&nodes[id.0]) == *key {
+            return Some(id);
+        }
+        self.collisions
+            .get(&h)?
+            .iter()
+            .copied()
+            .find(|id| StructuralKey::of(&nodes[id.0]) == *key)
+    }
+
+    /// Record `id` under `h`; the caller has checked no equal node is recorded.
+    fn insert(&mut self, h: u64, id: ExprId) {
+        match self.first.entry(h) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(id);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.collisions.entry(h).or_default().push(id);
+            }
         }
     }
 }
@@ -409,7 +518,7 @@ pub struct ExprArena {
     /// Content-address → existing id, populated only while interning is enabled.
     /// Keyed lookup only (never iterated on an ordering-sensitive path), so
     /// node-id assignment stays deterministic and byte-reproducible.
-    intern: Option<std::collections::HashMap<StructuralKey, ExprId>>,
+    intern: Option<InternTable>,
     /// Memo of [`ExprArena::var_offset_map`] (#1712).
     var_offsets: VarOffsetCache,
 }
@@ -477,13 +586,17 @@ impl ExprArena {
         if self.intern.is_some() {
             return;
         }
-        let mut map = std::collections::HashMap::with_capacity(self.nodes.len());
+        let mut table = InternTable::with_capacity(self.nodes.len());
         // First occurrence of each structural key wins (lowest id), matching the
         // append order and keeping the mapping deterministic.
         for (i, node) in self.nodes.iter().enumerate() {
-            map.entry(StructuralKey::of(node)).or_insert(ExprId(i));
+            let key = StructuralKey::of(node);
+            let h = key.hash64();
+            if table.get(&self.nodes, h, &key).is_none() {
+                table.insert(h, ExprId(i));
+            }
         }
-        self.intern = Some(map);
+        self.intern = Some(table);
     }
 
     /// Disable hash-consing. Subsequent [`ExprArena::intern`] calls append like
@@ -515,13 +628,16 @@ impl ExprArena {
     /// replaces (both are pure functions of the same structure). Operands are assumed
     /// to already be interned; the caller (a bottom-up build) guarantees this.
     pub fn intern(&mut self, node: ExprNode) -> ExprId {
-        if self.intern.is_some() {
+        if let Some(table) = &self.intern {
             let key = StructuralKey::of(&node);
-            if let Some(&id) = self.intern.as_ref().unwrap().get(&key) {
+            let h = key.hash64();
+            if let Some(id) = table.get(&self.nodes, h, &key) {
                 return id;
             }
             let id = self.add(node);
-            self.intern.as_mut().unwrap().insert(key, id);
+            if let Some(table) = &mut self.intern {
+                table.insert(h, id);
+            }
             id
         } else {
             self.add(node)
@@ -3477,6 +3593,102 @@ mod tests {
         let c2 = arena.intern(ExprNode::Constant(7.0));
         assert_eq!(c, c2);
         assert_eq!(arena.len(), 1);
+    }
+
+    #[test]
+    fn test_intern_table_never_merges_on_a_hash_collision() {
+        // #2293: the table keys on a 64-bit hash, so two different structures
+        // can share one. Force that: both nodes are recorded under the same hash,
+        // and each must still be found as itself, and only itself.
+        let nodes = vec![
+            ExprNode::Constant(1.0),
+            ExprNode::Constant(2.0),
+            ExprNode::Constant(3.0),
+        ];
+        let key = |i: usize| StructuralKey::of(&nodes[i]);
+        let mut t = InternTable::default();
+        assert_eq!(t.get(&nodes, 7, &key(0)), None);
+        t.insert(7, ExprId(0));
+        assert_eq!(
+            t.get(&nodes, 7, &key(1)),
+            None,
+            "a collision must not merge"
+        );
+        t.insert(7, ExprId(1));
+        t.insert(7, ExprId(2));
+        assert_eq!(t.get(&nodes, 7, &key(0)), Some(ExprId(0)));
+        assert_eq!(t.get(&nodes, 7, &key(1)), Some(ExprId(1)));
+        assert_eq!(t.get(&nodes, 7, &key(2)), Some(ExprId(2)));
+        // A hash nothing was recorded under finds nothing, whatever the key.
+        assert_eq!(t.get(&nodes, 8, &key(0)), None);
+        assert_eq!(t.collisions.get(&7).map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn test_intern_table_entry_is_hash_and_id() {
+        // #2293: the table holds a hash and an id per node, not an owned key.
+        // The owned `(StructuralKey, ExprId)` it replaced was 80 B per bucket
+        // plus a heap copy of every operand list; at 2.06M nodes that table was
+        // the peak of the whole evaluator build.
+        assert_eq!(std::mem::size_of::<(u64, ExprId)>(), 16);
+        let mut arena = ExprArena::new();
+        arena.enable_interning();
+        let x = arena.intern(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 4,
+            shape: vec![4],
+        });
+        for i in 0..1000usize {
+            arena.intern(ExprNode::Index {
+                base: x,
+                index: IndexSpec::Tuple(vec![i % 4, i]),
+            });
+        }
+        let t = arena.intern.as_ref().expect("interning is on");
+        assert_eq!(t.first.len(), 1001);
+        assert!(t.collisions.is_empty());
+    }
+
+    #[test]
+    fn test_intern_keys_floats_and_payloads_by_bit_pattern() {
+        // The rules the owned key had, held by the borrowed one: floats compare
+        // by IEEE-754 bits (0.0 and -0.0 never merge, one NaN pattern merges with
+        // itself), and a parameter is (name, value bits, shape).
+        let mut arena = ExprArena::new();
+        arena.enable_interning();
+        let z = arena.intern(ExprNode::Constant(0.0));
+        assert_ne!(z, arena.intern(ExprNode::Constant(-0.0)));
+        let nan = arena.intern(ExprNode::Constant(f64::NAN));
+        assert_eq!(nan, arena.intern(ExprNode::Constant(f64::NAN)));
+        let a = arena.intern(ExprNode::ConstantArray(vec![0.0, 1.0], vec![2]));
+        assert_ne!(
+            a,
+            arena.intern(ExprNode::ConstantArray(vec![-0.0, 1.0], vec![2]))
+        );
+        assert_ne!(
+            a,
+            arena.intern(ExprNode::ConstantArray(vec![0.0, 1.0], vec![2, 1]))
+        );
+        assert_eq!(
+            a,
+            arena.intern(ExprNode::ConstantArray(vec![0.0, 1.0], vec![2]))
+        );
+        let p = |name: &str, v: f64| ExprNode::Parameter {
+            name: name.into(),
+            value: vec![v],
+            shape: vec![],
+        };
+        let p1 = arena.intern(p("p", 1.0));
+        assert_eq!(p1, arena.intern(p("p", 1.0)));
+        assert_ne!(p1, arena.intern(p("q", 1.0)));
+        assert_ne!(p1, arena.intern(p("p", 2.0)));
+        // An array and a scalar with the same bits are different shapes.
+        let one = arena.intern(ExprNode::Constant(1.0));
+        assert_ne!(
+            one,
+            arena.intern(ExprNode::ConstantArray(vec![1.0], vec![1]))
+        );
     }
 
     /// Build a moderately deep expression with heavy structural sharing, once
