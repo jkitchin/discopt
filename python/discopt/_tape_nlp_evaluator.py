@@ -550,6 +550,9 @@ class TapeNLPEvaluator:
         (shared), stranded 1411 -> 704 and 1366 -> 539, in use unchanged
         (1810, 2365). Peak RSS moves less, 3660 -> 3581 and 4068 -> 3562: on
         nonlinear rows the peak (3581) is reached before this method runs.
+        That earlier peak was ``model_to_repr``'s intern table (an owned key per
+        arena node, ~340 MiB at these 229,376 rows), which now holds a hash and
+        an id; the whole-build peak is in this method again (#2293).
 
         It is taken only where it builds exactly what one ``build_nl_problem``
         call builds (:func:`~discopt._arena_tape.plan_chunks`), so this is a
