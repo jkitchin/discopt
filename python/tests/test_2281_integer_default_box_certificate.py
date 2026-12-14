@@ -216,3 +216,54 @@ def test_a_discopt_internal_restore_outside_a_solve_keeps_the_record():
     assert n._int_default_sides == {"lb"}
     r, _msgs = _solve(m)
     assert r.status == "feasible" and r.gap_certified is False and r.bound is None
+
+
+# --- the recentred path (#2281 follow-up, 2026-12-14) ---------------------------
+# With ``lb`` large relative to the box width, ``Model.solve`` recentres the model
+# (#1537 C) and returns from that branch early. The twin rebuilds every shifted
+# integer with both sides written, so its record is empty, and the outer model's
+# guard never ran: both models below were certified ``optimal``.
+
+
+def _recentred_unbounded():
+    m = dm.Model("u")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        x = m.integer("x", lb=999_000)
+    m.minimize(-x)
+    return m
+
+
+def _recentred_cut_off():
+    """True minimum 0 at ``x = 1_000_002``, beyond the default ``ub``."""
+    m = dm.Model("d")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        x = m.integer("x", lb=999_999)
+    m.subject_to(x <= 1_000_100)
+    m.minimize((x - 1_000_002) ** 2)
+    return m
+
+
+@pytest.mark.parametrize("build", [_recentred_unbounded, _recentred_cut_off])
+def test_recentred_point_on_default_integer_ub_is_not_certified(build):
+    r, msgs = _solve(build())
+    # The probe must exercise the recentred branch, or it tests nothing new.
+    assert r.solver_stats.get("recentre/variables_moved", 0.0) >= 1.0, r.solver_stats
+    assert r.status == "feasible", r.status
+    assert r.gap_certified is False
+    assert r.bound is None
+    assert r.solver_stats["certificate/default_box_withheld"] == 1.0
+    assert any(_MATCH in s and "ub=1e+06" in s for s in msgs), msgs
+
+
+def test_recentred_explicit_ub_keeps_certificate():
+    m = dm.Model("d_explicit")
+    x = m.integer("x", lb=999_999, ub=3_000_000)
+    m.subject_to(x <= 1_000_100)
+    m.minimize((x - 1_000_002) ** 2)
+    r, _ = _solve(m)
+    assert r.solver_stats.get("recentre/variables_moved", 0.0) >= 1.0, r.solver_stats
+    assert r.status == "optimal"
+    assert r.gap_certified is True
+    assert r.x["x"] == pytest.approx(1_000_002, abs=1e-6)
