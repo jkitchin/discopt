@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, cast
 import numpy as np
 
 from discopt._heuristic_ledger import attributed
+from discopt._relax._numeric import EFFECTIVE_INF, row_bound_excess
 from discopt._tape_nlp_evaluator import make_evaluator as cached_evaluator
 from discopt._work_budget import EVAL, NLP_SOLVE, WorkBudget
 from discopt.constants import DEFAULT_VARIABLE_BOUND
@@ -1234,7 +1235,7 @@ def _reduce_subnlp(
         # ``SMALL_ROW_ABS_FLOOR`` whose Jacobian it cannot form, so nothing the
         # legacy pose could return is refused, and a clearly violated row still is.
         scale = np.where(np.isfinite(scale), scale, 0.0)
-        viol = np.maximum(np.maximum(cl - g, 0.0), np.maximum(g - cu, 0.0))
+        viol = row_bound_excess(g, cl, cu)
         threshold = 10.0 * np.maximum(SMALL_ROW_ABS_FLOOR, feas_tol + 1e-9 * scale)
         if np.any(constant & ~(viol <= threshold)):
             return _REDUCED_REFUTED
@@ -2055,8 +2056,8 @@ def row_violations(
     n = min(g.size, cl.size, cu.size)
     if n == 0:
         return np.zeros(0, dtype=np.float64)
-    g, cl, cu = g[:n], cl[:n], cu[:n]
-    return np.maximum(np.maximum(cl - g, 0.0), np.maximum(g - cu, 0.0))
+    # The open side of a one-sided row is the +-1e20 sentinel, not a bound (#2571).
+    return row_bound_excess(g[:n], cl[:n], cu[:n])
 
 
 def _row_gradient_norms(
@@ -2084,7 +2085,10 @@ def _row_gradient_norms(
     m = jac.shape[0]
     direction = np.zeros(m, dtype=np.float64)
     k = min(m, g.size, cl.size, cu.size)
-    direction[:k] = np.where(g[:k] > cu[:k], 1.0, np.where(g[:k] < cl[:k], -1.0, 0.0))
+    # An open side (the +-1e20 sentinel) is never violated (#2571).
+    over = (cu[:k] < EFFECTIVE_INF) & (g[:k] > cu[:k])
+    under = (cl[:k] > -EFFECTIVE_INF) & (g[:k] < cl[:k])
+    direction[:k] = np.where(over, 1.0, np.where(under, -1.0, 0.0))
     lb, ub, int_mask = box
     return improving_gradient_norms(jac, x, lb, ub, direction, int_mask)
 
@@ -2969,7 +2973,7 @@ def integer_local_search(
     def violation(x: np.ndarray) -> float:
         budget.charge(EVAL)
         g = np.asarray(evaluator.evaluate_constraints(x))
-        return float(np.sum(np.maximum(0.0, cl - g)) + np.sum(np.maximum(0.0, g - cu)))
+        return float(np.sum(row_bound_excess(g, cl, cu)))
 
     has_continuous = bool(np.any(~int_mask))
 

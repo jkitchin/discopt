@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
 import numpy as np
 
 from discopt import _timing
+from discopt._relax._numeric import row_bound_excess
 from discopt.modeling.core import Model
 from discopt.solver_tuning import subsolve_wall_options
 from discopt.solvers import NLPResult, PounceOptionError, SolveStatus, _factor_budget
@@ -355,7 +356,7 @@ def _constant_row_retry(callbacks, lb, ub, cl, cu, x0):
     hi = np.asarray(cu, dtype=np.float64)[constant]
     if not np.all(np.isfinite(g)):
         return None
-    if np.any(g < lo - _CONSTANT_ROW_TOL) or np.any(g > hi + _CONSTANT_ROW_TOL):
+    if np.any(row_bound_excess(g, lo, hi) > _CONSTANT_ROW_TOL):
         return None
     keep = np.flatnonzero(touches_free)
     return keep, _RowSubsetCallbacks(callbacks, keep, m)

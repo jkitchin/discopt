@@ -45,6 +45,7 @@ import numpy as np
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
 from discopt import _heuristic_ledger, _timing
 from discopt._relax import _fallback
+from discopt._relax._numeric import EFFECTIVE_INF, row_bound_excess
 from discopt._relax.model_utils import flat_variable_bounds
 from discopt._relax.problem_classifier import _sp_issparse
 from discopt._relax.problem_classifier import dense_A as _dense_A
@@ -7649,7 +7650,8 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
     # screen, whose no-gradient fallback returns True. Reject before that.
     if not np.all(np.isfinite(cons[:n_check])):
         return False
-    viol = np.maximum(np.maximum(cons[:n_check] - cu[:n_check], cl[:n_check] - cons[:n_check]), 0.0)
+    # The open side of a one-sided row is the +-1e20 sentinel, not a bound (#2571).
+    viol = row_bound_excess(cons[:n_check], cl[:n_check], cu[:n_check])
     max_viol = float(np.max(viol))
     if max_viol > tol:
         return False
@@ -7697,7 +7699,9 @@ def _feas_improving_row_norms(evaluator, jac, x, cons, cl, cu, n_check):
     if box is None or box[0].size != jac.shape[1]:
         return _feas_row_gradient_norms(jac)[:n_check]
     c = np.asarray(cons, dtype=np.float64)[:n_check]
-    direction = np.where(c > cu[:n_check], 1.0, np.where(c < cl[:n_check], -1.0, 0.0))
+    over = (cu[:n_check] < EFFECTIVE_INF) & (c > cu[:n_check])
+    under = (cl[:n_check] > -EFFECTIVE_INF) & (c < cl[:n_check])
+    direction = np.where(over, 1.0, np.where(under, -1.0, 0.0))
     lb, ub, int_mask = box
     return improving_gradient_norms(jac[:n_check], x, lb, ub, direction, int_mask)
 
@@ -7940,7 +7944,7 @@ def _nonlinear_point_excess(
             bad = ~np.isfinite(g[:n])
             if bad.any():
                 return np.inf, f"constraint row {int(np.argmax(bad))} is not finite", 2 * n
-            viol = np.maximum(np.maximum(cl[:n] - g[:n], g[:n] - cu[:n]), 0.0)
+            viol = row_bound_excess(g[:n], cl[:n], cu[:n])
             n_compared += 2 * n
             excess = max(excess, float(viol.max()))
             where = f"constraint row {int(viol.argmax())}"
@@ -33991,7 +33995,7 @@ def _pounce_point_quality(evaluator, x: np.ndarray) -> tuple[float, float]:
     if evaluator.n_constraints > 0:
         g = np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64)
         cl, cu = _infer_constraint_bounds(evaluator)
-        viol = float(np.max(np.maximum(cl - g, 0.0) + np.maximum(g - cu, 0.0)))
+        viol = float(np.max(row_bound_excess(g, cl, cu)))
     lb, ub = evaluator.variable_bounds
     box = np.maximum(np.asarray(lb, dtype=np.float64) - x, 0.0) + np.maximum(
         x - np.asarray(ub, dtype=np.float64), 0.0

@@ -26,6 +26,27 @@ def is_effectively_finite(value: float) -> bool:
     return bool(np.isfinite(value) and abs(float(value)) < EFFECTIVE_INF)
 
 
+def row_bound_excess(g, cl, cu) -> np.ndarray:
+    """Per-row amount by which ``g`` leaves ``[cl, cu]``, ``0`` on a satisfied row.
+
+    A side at or beyond :data:`EFFECTIVE_INF` in magnitude (``+-inf``, or the
+    ``+-1e20`` sentinel ``_infer_constraint_bounds`` gives the open side of a
+    one-sided row) is the absence of a bound and contributes nothing. #2571: the
+    plain ``max(cl - g, 0)`` read ``cl = -1e20`` as a real lower bound, so the row
+    ``y - x**4 <= 0`` at ``x = 5e5`` (``g = -6.25e22``) showed a violation of
+    6.2e22, and the false-primal guard withheld a feasible optimum on every route.
+    This is the same 1e19 threshold IPOPT (``nlp_lower_bound_inf``) and pounce
+    apply to the rows they solve, so a check agrees with the solve it judges.
+    """
+    g = np.asarray(g, dtype=np.float64)
+    cl = np.asarray(cl, dtype=np.float64)
+    cu = np.asarray(cu, dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        lo = np.where(cl > -EFFECTIVE_INF, cl - g, 0.0)
+        hi = np.where(cu < EFFECTIVE_INF, g - cu, 0.0)
+    return np.maximum(np.maximum(lo, hi), 0.0)
+
+
 #: #1397: operation-count slack in the round-off bound below. A tightened bound is
 #: the result of a short chain of multiplies, divides and a sum, so its error is a
 #: few ulps of the largest operand; 8 covers the longest chain any caller here

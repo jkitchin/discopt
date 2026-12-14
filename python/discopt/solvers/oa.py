@@ -37,6 +37,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from discopt._openmp_guard import OpenMPRuntimeConflictError
+from discopt._relax._numeric import row_bound_excess
 from discopt._work_budget import WorkBudget
 from discopt.modeling.core import Constraint, Model, ObjectiveSense, SolveResult, VarType
 from discopt.solvers import pounce_incumbent_options, pounce_option_defaults
@@ -1801,7 +1802,7 @@ def _is_primal_feasible(evaluator, x, tol: float = 1e-4) -> bool:
 
         cl, cu = _infer_constraint_bounds(evaluator._model)
         cons = np.asarray(evaluator.evaluate_constraints(x))
-        return bool(np.all(cons >= cl - tol) and np.all(cons <= cu + tol))
+        return bool(np.all(row_bound_excess(cons, cl, cu) <= tol))
     except Exception:
         return False
 
@@ -2427,7 +2428,7 @@ def _fixed_subproblem_rigorously_infeasible(
         cons = np.asarray(evaluator.evaluate_constraints(x_point), dtype=np.float64)
         if not np.all(np.isfinite(cons)):
             return False
-        return bool(np.any(cons < cl - tol) or np.any(cons > cu + tol))
+        return bool(np.any(row_bound_excess(cons, cl, cu) > tol))
     except Exception:
         return False
 
