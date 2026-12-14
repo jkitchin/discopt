@@ -80,6 +80,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from discopt._heuristic_ledger import attributed
+from discopt._relax._numeric import row_bound_excess
 from discopt.modeling.core import Model
 
 #: SCIP's defaults (``heur_mpec.c`` lines 73-81).
@@ -558,7 +559,7 @@ def mpec(
         g = reg.evaluate_constraints(x)
         rlo, rhi = (np.asarray(v, dtype=np.float64) for v in zip(*reg.bounds(cl, cu)))
         viol = max(
-            float(np.max(np.maximum(rlo - g, g - rhi), initial=0.0)),
+            float(np.max(row_bound_excess(g, rlo, rhi), initial=0.0)),
             float(np.max(np.maximum(reg.lb - x, x - reg.ub), initial=0.0)),
         )
         return ("feasible" if viol <= NLP_FEASTOL else "unknown"), x, iters

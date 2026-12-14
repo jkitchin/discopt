@@ -27,6 +27,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from discopt._relax._numeric import row_bound_excess
 from discopt.modeling.core import Model
 
 logger = logging.getLogger(__name__)
@@ -112,7 +113,7 @@ def build_oracle(model: Model, *, log_prefix: str) -> tuple[Oracle, int, np.ndar
             lo, hi = bounds
             g = np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64)
             g = np.where(np.isfinite(g), g, np.inf)
-            viol = float(np.sum(np.maximum(0.0, g - hi)) + np.sum(np.maximum(0.0, lo - g)))
+            viol = float(np.sum(row_bound_excess(g, lo, hi)))
         return fval, viol
 
     return evaluate, n_vars, integer_mask
