@@ -200,6 +200,22 @@ def pounce_has_problem_builder() -> bool:
     return hasattr(pounce, "NlProblemBuilder")
 
 
+def pounce_builder_tapes_chunks() -> bool:
+    """Does this POUNCE's ``NlProblemBuilder`` take ``keep_expressions=`` itself?
+
+    pounce#1261 (P3). A builder made with ``keep_expressions=False`` tapes each
+    chunk as it is added and frees its trees at once, instead of keeping every
+    row's tree until ``build``; the problem it builds is the one
+    ``build(obj, keep_expressions=False)`` gives, bit for bit. Read off the
+    constructor's signature, as :func:`pounce_takes_con_linear` is.
+    """
+    import pounce
+
+    builder = getattr(pounce, "NlProblemBuilder", None)
+    sig = getattr(builder, "__text_signature__", None) or ""
+    return "keep_expressions" in sig
+
+
 _CHUNKED_ENV = "DISCOPT_TAPE_CHUNKED_BUILD"
 
 #: :meth:`TapeNLPEvaluator._build_chunked`'s "the arena declined partway" result.
@@ -525,6 +541,16 @@ class TapeNLPEvaluator:
         1.4 -> 0.5 KiB/row. The arena lowering keeps, between chunks, only the
         nodes a later chunk (or the objective) still reaches.
 
+        Where this POUNCE's builder takes ``keep_expressions=False``
+        (:func:`pounce_builder_tapes_chunks`, pounce#1261), it also tapes each
+        chunk as it is added and frees its trees, so the problem never holds
+        every row's tree either. Measured on #2293's reproducer at N=8192 (one
+        process per run, ``mallinfo2`` and ``VmHWM``), B/row, without -> with:
+        heap held after the build 3221 -> 2514 (nonlinear) and 3731 -> 2906
+        (shared), stranded 1411 -> 704 and 1366 -> 539, in use unchanged
+        (1810, 2365). Peak RSS moves less, 3660 -> 3581 and 4068 -> 3562: on
+        nonlinear rows the peak (3581) is reached before this method runs.
+
         It is taken only where it builds exactly what one ``build_nl_problem``
         call builds (:func:`~discopt._arena_tape.plan_chunks`), so this is a
         memory change and not a numerical one. ``None`` -- the caller builds
@@ -556,7 +582,12 @@ class TapeNLPEvaluator:
                 f"{len(self._source_constraints)} constraints; row attribution "
                 f"(duals, row map, feasibility) would be wrong"
             )
-        builder = self._pounce.NlProblemBuilder(self._n_variables, x_l=self._lo, x_u=self._hi)
+        # Tape each chunk as it is added where this POUNCE can, so the problem
+        # never holds every row's tree either (pounce#1261).
+        taping = {"keep_expressions": False} if pounce_builder_tapes_chunks() else {}
+        builder = self._pounce.NlProblemBuilder(
+            self._n_variables, x_l=self._lo, x_u=self._hi, **taping
+        )
         try:
             for rows, csr in plan.chunks():
                 builder.add_constraints(rows, con_linear=csr)
