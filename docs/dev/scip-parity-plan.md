@@ -1133,7 +1133,8 @@ min set: 20.
 
 ### SP-13. Native spatial kernel, open bound: where the node time goes
 
-Status: open (drawn 2026-12-13 from the §5 row for main b075204dc).
+Status: in progress (2026-12-14): entry experiment passed, build not
+started (§6). Drawn 2026-12-13 from the §5 row for main b075204dc.
 Prerequisite: SP-0.
 
 Hypothesis: the native-spatial rows that explore under 200 nodes in 30 s
@@ -1284,8 +1285,8 @@ Item status board (status; flag; outcome; solved delta from SP-0):
 - **SP-12.** falsified; `DISCOPT_LP_NLP_BB_ROOT_SEPARATORS` not built; no
   family SCIP's bound depends on is missing from the lazy master's root
   loop (§6).
-- **SP-13.** open; no flag yet; selection 21 rows; entry experiment not
-  run.
+- **SP-13.** in progress; entry experiment passed (the node LP holds most
+  of the node wall; 6.3x SCIP's wall per node); no build yet (§6).
 
 Defects fixed along the way (no flag; not plan items):
 
@@ -1790,6 +1791,33 @@ convertible one; ex7_3_6 is reference-infeasible.
   Measurement in `performance-plan.md` §156. Falsified count since the
   resume: 2 in a row (SP-11, SP-12), a §0 escalation: the loop stops and
   reports.
+- **2026-12-14, resume at SP-13.** The owner said "pick up the next step
+  in the loop"; the loop resumed at SP-13 with the falsified counter fresh.
+- **2026-12-14, SP-13 entry experiment. "One phase holds the node time."**
+  Passed; nothing built. 21 rows as selected, main b075204dc, 30 s, one
+  thread. Step 1 by sampling (py-spy, native, 50 Hz; Python frames name
+  the phases, the kernel's own `tree/node_lp_s` gives the LP inside the
+  Rust tree): the Rust tree holds 0.31-0.87 of the wall on 19 rows, and
+  inside it the node LP holds 0.55 to all of it on 19 of 21 (0.22 on
+  crudeoil_pooling_ct2, 0.45 on watertreatnd_flow; the sampler reads up
+  to 19% low, so a few ratios exceed 1). The pre-tree seed search holds
+  0.12-0.23 on the crudeoil and chp rows. Step 2: discopt's wall per node
+  is a median 6.3x SCIP's (SCIP wall over SCIP nodes from its 30 s run).
+  Neither kill clause fires.
+  Why the node LP is slow, measured on the same rows: pivots per LP are a
+  median 6.9x SCIP's LP iterations per LP (1-2x on crudeoil_lee*, 8-53x
+  on pooling_foulds*stp, kan_peaks, edgecross14-039, chp, oil2), at
+  0.1-2.4 ms per pivot. The warm start helps but leaves most of the work:
+  with `DISCOPT_NATIVE_WARM_START=0` pivots per LP rise by a median 2.4x,
+  so a warm-started child still costs 0.41 of a cold solve. The
+  weak-dual cold retry is not the cause (`DISCOPT_NODE_LP_DUAL_RETRY=0`:
+  pivots per node a median 1.02x). Each node LP is assembled anew from
+  the node's box (`assemble_node_lp_with_cuts`), so the envelope
+  coefficients the parent's basis was optimal for have changed. SCIP's
+  child keeps its parent's rows, which stay valid on the sub-box, and
+  adds cuts. That is the hypothesis a build would test; it is an engine
+  change to the kernel's node LP, not a work limit, so it waits for the
+  owner.
 
 ## 7. Standing gates (every PR from this plan)
 
