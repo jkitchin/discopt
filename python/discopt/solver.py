@@ -2935,7 +2935,7 @@ def _native_kernel_noise_repair(model, x_flat, source, bound_val, gap_tolerance,
 
     For a kernel exit that claims ``optimal``: the point is moved by
     :func:`~discopt.validation.feasibility.repair_point` (no NLP re-solve), and is
-    returned only if the repair reached float noise, the moved point verifies on the
+    returned only if the repair returned a point, the moved point verifies on the
     lift and on ``source``, and its objective still closes the gap to ``bound_val``
     (published units) at the requested tolerances. Anything less is ``None``: the
     certificate the kernel granted was against a value no verified point attains.
@@ -2947,7 +2947,10 @@ def _native_kernel_noise_repair(model, x_flat, source, bound_val, gap_tolerance,
     if not math.isfinite(bound_val):
         return None
     rep = repair_point(model, np.asarray(x_flat, dtype=np.float64), evaluator=make_evaluator(model))
-    if rep.x is None or rep.excess_after > 0.0:
+    # #2580: no ``excess_after > 0.0`` test. The publication repair (#1537 E) adopts
+    # any repaired point that verifies, so a strict-zero gate here rejected points
+    # publication would then publish (see ``_native_kernel_incumbent_value``).
+    if rep.x is None:
         return None
     ok, obj = _native_kernel_verify_point(model, rep.x, source=source)
     if not ok or obj is None:
@@ -3099,12 +3102,22 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
     fathomed against it, exited ``optimal`` -- and the published-incumbent repair
     (#1537 E) then moved the point to 3.00887207 and withdrew the certificate,
     with 99.5% of the budget unspent. The point is therefore run through the same
-    :func:`~discopt.validation.feasibility.repair_point` first; when that reaches
-    float noise and the repaired point verifies (on the lift and on ``source``),
-    the incumbent is priced there, and the repaired point is kept in
+    :func:`~discopt.validation.feasibility.repair_point` first; when that returns
+    a point and the repaired point verifies (on the lift and on ``source``), the
+    incumbent is priced there, and the repaired point is kept in
     ``price.repaired`` (keyed by the tight point's bytes) so the caller publishes
     the point the value belongs to. A repair that declines leaves the point
     priced as it is -- the publication repair would decline on it too.
+
+    The acceptance test is the publication repair's (``rep.x is not None`` plus
+    ``verify_point``), not ``excess_after == 0.0`` (#2580). ``repair_point``
+    returns a point only when its excess beyond the noise floor strictly fell, but
+    it need not reach exactly zero: on the same cstr nt=5 hull instance one priced
+    point repaired from 9.6e-7 to 2.5e-17, the strict-zero gate priced the
+    UNREPAIRED objective 3.0088484579, the tree fathomed against it, and
+    publication then adopted the same repaired point at 3.00887206613 and withdrew
+    the certificate. Pricing and publication must accept the same points, or the
+    kernel certifies against a value publication does not report.
 
     No ``except``: an evaluator failure is raised by the binding when the tree
     returns (CLAUDE.md §7).
@@ -3145,7 +3158,7 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
                 return "decline"
             return None
         rep = repair_point(model, x_orig, evaluator=model_ev)
-        if rep.x is None or rep.excess_after > 0.0:
+        if rep.x is None:
             return internal
         ok_rep, _ = _native_kernel_verify_point(model, rep.x, source=source)
         if not ok_rep:
