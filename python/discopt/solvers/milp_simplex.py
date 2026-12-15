@@ -1255,10 +1255,15 @@ def _farkas_certified_std(
 FARKAS_OUTCOMES: "collections.Counter[str]" = collections.Counter()
 
 
-#: Relative widening a Farkas fathom must survive (#2581). The same conservative
-#: tolerance as ``mccormick_lp._EMPTY_BOX_TOL``, the bar a crossed node box must
-#: clear before it is called empty: a box is not empty by less than this.
-_FARKAS_ROBUST_TOL = 1e-6
+#: Relative widening a Farkas fathom must survive (#2581). Measured, not chosen by
+#: taste, on the two instances where the check fires (default route, 60 s, 500
+#: nodes): it must exceed the tightening round-off that empties ``maxmineig2``'s
+#: node LPs (margin ~5e-9; 1e-9 leaves the root fathomed and the solve with no
+#: bound), and stay well below the scale at which genuine fathoms are lost (1e-6
+#: kept ``ann_fermentation_exp``'s tolerance-empty nodes open: optimal -> feasible,
+#: bound -99.9464 -> -100.0381). At 1e-8 both certify, and
+#: ``ann_fermentation_exp`` is node-for-node identical to the exact check.
+_FARKAS_ROBUST_TOL = 1e-8
 
 
 def _farkas_robust_margin_enabled() -> bool:

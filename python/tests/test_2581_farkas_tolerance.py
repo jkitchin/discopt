@@ -9,9 +9,10 @@ margin ``g0 = 8.7e-8`` that fathomed the root. Depending on timing the solve
 then ended ``time_limit`` with no bound or ``infeasible``, on a model discopt
 also reports optimal at 0.3955 with points its own 1e-6 check accepts.
 
-A Farkas fathom now has to prove the box empty after widening it by the
-feasibility tolerance, and a node that is empty only within tolerance is bounded
-over a slightly widened box instead of being left without a bound.
+A Farkas fathom now has to prove the box empty after widening it by
+``_FARKAS_ROBUST_TOL`` (1e-8, relative; the measurement that bracketed it is in
+its comment), and a node that is empty only within that tolerance is bounded over
+the widened box instead of being left without a bound.
 """
 
 from __future__ import annotations
@@ -61,11 +62,12 @@ def test_widened_box_only_loosens():
     a_std, b, lb, ub = _one_var_lp(0.0)
     w_lb, w_ub = MS._farkas_widened_box(a_std, b, lb, ub)
     assert np.all(w_lb <= lb) and np.all(w_ub >= ub)
+    tol = MS._FARKAS_ROBUST_TOL
     # The 1e20 sentinel stays the sentinel; finite sides move by tol * max(1, |v|).
     assert w_ub[1] == 1e20
-    assert w_ub[0] == pytest.approx(1.0 + 1e-6)
+    assert w_ub[0] == pytest.approx(1.0 + tol, rel=0, abs=1e-15)
     # The slack column (row 0) widens by tol * max(1, |b_0|).
-    assert w_lb[1] == pytest.approx(-1e-6)
+    assert w_lb[1] == pytest.approx(-tol, rel=0, abs=1e-15)
 
 
 @pytest.mark.slow
