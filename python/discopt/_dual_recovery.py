@@ -63,10 +63,17 @@ def bounded_least_squares(A, b, lo, hi, **caps):
     of ``rsyn0805m`` with its #2588 hull rows (170 x 134, rank 129): the default call
     did not return in 300 s; ``bvls`` returns in 3 iterations with cost 7.6e-19.
     A sparse system keeps ``trf`` (``bvls`` needs a dense matrix) with the
-    caller's iteration caps (#1926).
+    caller's iteration caps (#1926). Caps mean the caller asked for a bounded fit,
+    so a dense system that comes with them takes that same capped path as CSR:
+    ``bvls`` has no LSMR inner loop to cap, and its active-set iterations each cost
+    a dense least-squares solve, so dropping the caps would leave a large dense fit
+    unbounded (#2594 review, item 2). See :func:`refit_caps` for when a fit is
+    capped: by its size, never by its storage.
     """
     if sparse.issparse(A):
         return lsq_linear(A, b, bounds=(lo, hi), **caps)
+    if caps:
+        return lsq_linear(sparse.csr_matrix(np.asarray(A, dtype=float)), b, bounds=(lo, hi), **caps)
     return lsq_linear(np.asarray(A, dtype=float), b, bounds=(lo, hi), method="bvls")
 
 
@@ -88,6 +95,16 @@ ACTIVE_TOL = 1e-6
 #: the caller's residual check and its duals are withheld, never reported wrong.
 REFIT_LSMR_MAXITER = 1000
 REFIT_MAX_TRF_ITER = 10
+
+
+def refit_caps(A) -> dict:
+    """The #1926 iteration caps for a refit whose least-squares system is LARGE
+    (``min(m, n) > REFIT_LSMR_MAXITER``), dense or sparse; ``{}`` otherwise. Decided
+    by size, not storage: a dense Jacobian of a large model builds a dense system
+    exactly as costly to fit (#2594 review, item 2)."""
+    if min(A.shape) > REFIT_LSMR_MAXITER:
+        return {"lsmr_maxiter": REFIT_LSMR_MAXITER, "max_iter": REFIT_MAX_TRF_ITER}
+    return {}
 
 
 def _jac_rows(jac) -> int:
@@ -426,9 +443,7 @@ def recover_multipliers(
             ub_active=ub_active,
             stat_resid=np.zeros(0),
         )
-    _caps: dict = {}
-    if use_sparse and min(A.shape) > REFIT_LSMR_MAXITER:
-        _caps = {"lsmr_maxiter": REFIT_LSMR_MAXITER, "max_iter": REFIT_MAX_TRF_ITER}
+    _caps = refit_caps(A)
     try:
         y = bounded_least_squares(A, b, np.asarray(var_lb_y), np.asarray(var_ub_y), **_caps).x
     except Exception as e:  # pragma: no cover - scipy failure path

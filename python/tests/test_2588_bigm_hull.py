@@ -209,6 +209,89 @@ def test_feasible_points_and_tolerance_points_satisfy_every_row():
     assert n_points == 600 and n_tol > 500
 
 
+def test_points_slightly_outside_the_selector_box_satisfy_every_row():
+    """An NLP solver may return a selector a hair outside ``[0, 1]`` (Ipopt's
+    ``bound_relax_factor``), and the solve reports such a point as returned. Every
+    row must hold on the whole set the solver accepts near each option: the block's
+    rows relaxed by ``FEAS_TOL``, its continuous box by the same, and each selector
+    within ``INT_TOL`` of its value *on both sides of* ``[0, 1]`` (#2594 review,
+    item 3). Exact: an LP maximizes each row over that set. Before the fix the
+    option sets stopped at ``[0, 1]`` and 56 of rsyn0805m's 196 checks exceeded the
+    rhs, by up to 3e-5 relative (sampling missed them: only extreme points do)."""
+    from discopt.modeling.core import from_nl
+
+    m = from_nl(str(RSYN))
+    blocks, rows, (_c, lb, ub), _rep = BH.find_blocks(m)
+    n_checks, seen = 0, set()
+    for blk in blocks:
+        L = BH._local(blk, rows, lb, ub)
+        if BH._signature(L) in seen:
+            continue
+        seen.add(BH._signature(L))
+        local, reason = BH.block_cuts(L)
+        if reason is not None:
+            continue
+        A, b, _, _ = BH._split(L, widen=BH.FEAS_TOL)
+        box = [
+            (
+                None if not np.isfinite(lo) else lo - BH.FEAS_TOL * max(1.0, abs(lo)),
+                None if not np.isfinite(hi) else hi + BH.FEAS_TOL * max(1.0, abs(hi)),
+            )
+            for lo, hi in zip(L.lb, L.ub)
+        ]
+        for j in BH._options(L):
+            sel = [
+                (v - BH.INT_TOL, v + BH.INT_TOL)
+                for v in (1.0 if i == j else 0.0 for i in range(L.k))
+            ]
+            for alpha, rhs in local:
+                r = linprog(-np.asarray(alpha), A_ub=A, b_ub=b, bounds=box + sel, method="highs")
+                if r.status == 2:
+                    continue  # this option's accepted set is empty
+                assert r.status == 0
+                assert -r.fun <= rhs + 1e-9 * max(1.0, abs(rhs)), (
+                    f"option {j}: row max {-r.fun} > rhs {rhs}"
+                )
+                n_checks += 1
+    assert n_checks >= 150
+
+
+def test_repr_in_another_variable_order_is_refused(monkeypatch, caplog):
+    """The rows are read off the repr by column index. A repr whose variable blocks
+    match the model's in count but not in order would put every row on the wrong
+    columns; the pass declines instead (#2594 review, item 1). Before the check,
+    only the column count was compared and the swapped repr's rows were returned."""
+    import logging
+
+    import discopt._repr_cache as RC
+    from discopt._rust import model_to_repr
+
+    def build(order):
+        m = dm.Model("order")
+        made = {}
+        for name in order:
+            if name == "x":
+                made[name] = m.continuous("x", lb=0.0, ub=10.0, shape=(2,))
+            else:
+                made[name] = m.binary("y", shape=(2,))
+        x, y = made["x"], made["y"]
+        for j in range(2):
+            m.subject_to(x[j] <= 10.0 * y[j])
+        m.subject_to(y[0] + y[1] <= 1)
+        m.minimize(-x[0] - x[1])
+        return m
+
+    model = build(("x", "y"))
+    swapped = model_to_repr(build(("y", "x")), None)
+    n = len(BH._flat_columns(model)[0])
+    assert int(swapped.n_vars) == n  # the old count check alone would accept it
+    assert BH._linear_rows(model, n) is not None
+    monkeypatch.setattr(RC, "readonly_model_repr", lambda _m: swapped)
+    with caplog.at_level(logging.WARNING, logger=BH.logger.name):
+        assert BH._linear_rows(model, n) is None
+    assert "not in its variable space" in caplog.text
+
+
 def test_exact_bound_is_never_below_the_true_maximum():
     """Weak duality in rationals: any multipliers give a valid bound or None."""
     from fractions import Fraction

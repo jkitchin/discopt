@@ -132,3 +132,17 @@ def readonly_model_repr(model: Model) -> Any:
     repr_ = model_to_repr(model, None)
     setattr(model, _ATTR, (key, pins, repr_))
     return repr_
+
+
+def repr_in_model_space(model: Model, repr_: Any) -> bool:
+    """Whether ``repr_``'s variables are ``model._variables``: the same blocks, in
+    the same order, of the same total size. A consumer that indexes the repr's
+    columns by the model's flat columns checks this first and declines on a
+    mismatch (#2593, #2594 review), rather than reading rows onto the wrong
+    columns."""
+    blocks = list(model._variables)
+    if int(repr_.n_var_blocks) != len(blocks):
+        return False
+    if list(repr_.var_names()) != [blk.name for blk in blocks]:
+        return False
+    return int(repr_.n_vars) == sum(int(blk.size) for blk in blocks)

@@ -35,9 +35,10 @@ computed once and re-indexed):
 4. **Recompute the right-hand side** as the maximum of ``alpha.(v, y)`` over each
    option's tolerance-widened set: every block row relaxed by
    :data:`FEAS_TOL` (relative to ``max(1, |rhs|)``), every column bound by the same,
-   the option's selector in ``[1 - INT_TOL, 1]`` and the others in
-   ``[0, INT_TOL]``. A point the solver accepts within those tolerances lies in one
-   of these sets, so it satisfies the row.
+   the option's selector in ``[1 - INT_TOL, 1 + INT_TOL]`` and the others in
+   ``[-INT_TOL, INT_TOL]`` (past ``[0, 1]`` too: an NLP solver may return a selector
+   just outside its box). A point the solver accepts within those tolerances lies
+   in one of these sets, so it satisfies the row.
 
 Soundness: each right-hand side is **proven**, not estimated. An LP over each
 option supplies multipliers, and :func:`_exact_bound` turns any
@@ -178,7 +179,7 @@ def _linear_rows(model: Any, n: int) -> Optional[list[tuple[dict[int, float], st
     on ``pedigree_ex1058``'s long sums). ``None`` when there is no repr or its
     columns are not the model's flat columns; the pass then declines.
     """
-    from discopt._repr_cache import readonly_model_repr
+    from discopt._repr_cache import readonly_model_repr, repr_in_model_space
 
     try:
         rep = readonly_model_repr(model)
@@ -187,7 +188,16 @@ def _linear_rows(model: Any, n: int) -> Optional[list[tuple[dict[int, float], st
         # wherever it needs one. Only this optional pass declines, and says so.
         logger.debug("bigm hull: declined; model_to_repr refused: %s: %s", type(exc).__name__, exc)
         return None
-    if int(rep.n_vars) != n:
+    if int(rep.n_vars) != n or not repr_in_model_space(model, rep):
+        # Not a silent remap: the rows would land on the wrong columns (#2594
+        # review, item 1). A repr built from this model is always in its space, so
+        # this is a defect upstream; say so and leave the model unchanged.
+        logger.warning(
+            "bigm hull: declined; the model's repr is not in its variable space "
+            "(%d repr columns, %d model columns)",
+            int(rep.n_vars),
+            n,
+        )
         return None
     rows = []
     for i in range(int(rep.n_constraints)):
@@ -642,9 +652,12 @@ def _box(L: _LocalBlock, widen: float, j: Optional[int], relaxed_y: bool):
         if relaxed_y:
             out.append((0.0, 1.0))
         elif j == i:
-            out.append((1.0 - INT_TOL, 1.0))
+            # Past 1 as well: an NLP solver may return a selector just outside its
+            # box (Ipopt's bound_relax_factor) and the solve reports that point as
+            # returned; the rows must hold there too (#2594 review, item 3).
+            out.append((1.0 - INT_TOL, 1.0 + INT_TOL))
         else:
-            out.append((0.0, INT_TOL))
+            out.append((-INT_TOL, INT_TOL))
     return out
 
 
