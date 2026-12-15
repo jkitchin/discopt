@@ -12,6 +12,20 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **In-tree presolve ran on no node after root aggregation (#2581).** Root presolve's
+  `aggregate` pass shrinks the repr it returns, and every later model-space consumer
+  (in-tree presolve on the spatial and NLP-BB loops, root FBBT, C3 cutoff FBBT) then refused
+  it. Those consumers now get the pre-presolve repr with the propagated bounds
+  (`DISCOPT_NODE_SPACE_REPR=0` restores the old behaviour).
+- **Farkas certificates now respect the feasibility tolerance.** A ray that proves a node
+  LP empty only by less than 1e-8 is declined, and the node is re-solved on a box widened by
+  that tolerance. maxmineig2, feasible only to ~1e-8, had its optimum fathomed by such a ray;
+  it now certifies (`DISCOPT_FARKAS_ROBUST_MARGIN=0` restores the old check).
+- **`deterministic=True` no longer depends on machine speed in the native kernel.** The
+  kernel ran its pseudocost reliability pass only when ~512 more nodes fit in the time
+  left on the wall clock, so a node-capped bound changed run to run (tspn10 at
+  `max_nodes=300`: three bounds in three runs). Under `deterministic` the pass now always
+  runs; `time_limit` still stops the search. Default solves are unchanged.
 - **`pounce_options` (and the GAMS `discopt.opt` keys `tol` / `constr_viol_tol`) no
   longer move a solve off the native spatial kernel (#2584).** The kernel route has passed
   the caller's NLP options to every NLP it runs since #2421; the routing check predated

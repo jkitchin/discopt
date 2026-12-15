@@ -5307,6 +5307,11 @@ def _try_native_spatial_kernel(
     if _kernel_pseudocost_branching_enabled():
         solve_kwargs["pseudocost_branching"] = True
         solve_kwargs["pseudocost_reliability"] = _kernel_pseudocost_reliability()
+    # ``deterministic`` makes every role-2 wall budget inert; the kernel's one
+    # clock-read decision besides its deadline (the reliability pass's
+    # affordability test) is one of them, so it is handed the mode too.
+    if _tuning().deterministic:
+        solve_kwargs["deterministic"] = True
     # #1970: the scored spatial branching rule (see the helper; default ON).
     solve_kwargs.update(_kernel_spatial_branching_kwargs())
     # #1935: start each child's node LP from its parent's basis (default OFF);
@@ -6301,6 +6306,82 @@ def _in_tree_presolve_refusal(repr_, n_box: int) -> str | None:
     if int(repr_.n_var_blocks) != n_scalar and not _in_tree_array_fbbt_enabled():
         return "array variable blocks with DISCOPT_IN_TREE_ARRAY_FBBT=0"
     return None
+
+
+def _node_space_repr_enabled() -> bool:
+    """Whether a presolved repr in another variable space falls back to the
+    pre-presolve repr for the model-space consumers (#2581).
+
+    ``DISCOPT_NODE_SPACE_REPR`` -- default ON; ``=0`` restores the pre-#2581
+    behaviour (the presolved repr is kept, and in-tree FBBT is skipped on every
+    node of a model root presolve aggregated a variable out of). Kept as an
+    opt-out for A/B only (CLAUDE.md §5): the ON arm runs the graduated in-tree
+    kernel on a class the OFF arm skipped by accident.
+    """
+    return os.environ.get("DISCOPT_NODE_SPACE_REPR", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _repr_in_model_space(model, repr_) -> bool:
+    """Whether ``repr_``'s variables are ``model._variables``, in order and size."""
+    blocks = list(model._variables)
+    if int(repr_.n_var_blocks) != len(blocks):
+        return False
+    if list(repr_.var_names()) != [blk.name for blk in blocks]:
+        return False
+    return int(repr_.n_vars) == sum(int(blk.size) for blk in blocks)
+
+
+def _node_space_repr(model, pre_presolve_repr, presolved_repr):
+    """The repr to hand the model-space consumers after root presolve (#2581).
+
+    Root presolve's ``aggregate`` pass removes a variable from the repr it
+    returns (``polynomial_reform`` adds some), but the B&B node box, root FBBT's
+    block map and the cutoff-FBBT alignment gate are all indexed by the model's
+    variables. Handing them that repr skipped in-tree FBBT on every node box of
+    the solve (``repr has 4 scalar variables but the node box has 5``) and
+    dropped root and cutoff FBBT on the misalignment checks.
+
+    When the presolved repr is still in the model's space it is returned as-is
+    (bound-neutral there). Otherwise the pre-presolve repr is returned, with its
+    declared bounds intersected with the model's bounds -- which
+    ``propagate_bounds_to_model`` has just tightened from presolve and which hold
+    on the whole feasible region (it refuses an optimality-derived box). That
+    repr is the original formulation: everything FBBT derives from it is valid,
+    and it sees the node bounds of the aggregated variables, which the reduced
+    repr could not.
+    """
+    if presolved_repr is None or pre_presolve_repr is None:
+        return presolved_repr
+    if presolved_repr is pre_presolve_repr:
+        # Presolve handed back its input (Rust presolve always builds a new repr):
+        # nothing was reduced, so there is nothing to map back.
+        return presolved_repr
+    if _repr_in_model_space(model, presolved_repr):
+        return presolved_repr
+    if not _node_space_repr_enabled():
+        return presolved_repr
+    if not _repr_in_model_space(model, pre_presolve_repr):
+        # The repr built from this model is not in its space either; nothing
+        # better to hand over. The consumers' own gates report the mismatch.
+        return presolved_repr
+    for bi, blk in enumerate(model._variables):
+        pre_presolve_repr.tighten_var_bounds(
+            bi,
+            np.asarray(blk.lb, dtype=np.float64).ravel().tolist(),
+            np.asarray(blk.ub, dtype=np.float64).ravel().tolist(),
+        )
+    logger.info(
+        "Root presolve changed the variable space (%d -> %d scalar variables); "
+        "node-level FBBT uses the full-space repr (#2581)",
+        int(pre_presolve_repr.n_vars),
+        int(presolved_repr.n_vars),
+    )
+    return pre_presolve_repr
 
 
 def _note_in_tree_presolve_skip(reason: str, n_nodes: int, loop: str) -> None:
@@ -22828,6 +22909,7 @@ def solve_model(
         # the corpus fell 58.5s -> 15.4s. Keep the cap anyway — a model
         # whose passes genuinely keep finding work must not starve search.
         _presolve_budget_s = min(min(max(0.25 * float(time_limit), 2.0), 30.0), _remaining_budget())
+        _pre_presolve_repr = _model_repr
         _model_repr, _presolve_stats = run_root_presolve(
             _model_repr,
             eliminate=True,
@@ -22854,6 +22936,12 @@ def solve_model(
                 n_tightened,
                 poly.get("aux_variables_introduced", 0),
             )
+        # #2581: every consumer of ``_model_repr`` past this point (root FBBT,
+        # in-tree presolve on both node loops, cutoff FBBT) indexes it by the
+        # MODEL's variables. A pass that removes or adds variables (``aggregate``,
+        # ``polynomial_reform``) leaves a repr in another space, which disabled
+        # in-tree FBBT on every node of the solve. Fall back to the full-space repr.
+        _model_repr = _node_space_repr(model, _pre_presolve_repr, _model_repr)
 
     # --- Activity-based big-M coefficient tightening (#282, opt-in) ---
     # Shrinks big-M coefficients on binary-indicator rows toward the FBBT
