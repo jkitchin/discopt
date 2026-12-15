@@ -10,6 +10,18 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Fixed
+
+- **In-tree presolve ran on no node after root aggregation (#2581).** Root presolve's
+  `aggregate` pass shrinks the repr it returns, and every later model-space consumer
+  (in-tree presolve on the spatial and NLP-BB loops, root FBBT, C3 cutoff FBBT) then refused
+  it. Those consumers now get the pre-presolve repr with the propagated bounds
+  (`DISCOPT_NODE_SPACE_REPR=0` restores the old behaviour).
+- **Farkas certificates now respect the feasibility tolerance.** A ray that proves a node
+  LP empty only by less than 1e-8 is declined, and the node is re-solved on a box widened by
+  that tolerance. maxmineig2, feasible only to ~1e-8, had its optimum fathomed by such a ray;
+  it now certifies (`DISCOPT_FARKAS_ROBUST_MARGIN=0` restores the old check).
+
 ## [0.16.0] - 2026-12-13
 
 ### Added
