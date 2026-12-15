@@ -17895,8 +17895,9 @@ def _heur_first_cut_first_enabled() -> bool:
 
     The second pass reruns the heuristics the first pass stopped on time, in schedule
     order. A heuristic stopped by its own share (``share * after_start``) had the time
-    the schedule meant for it; one stopped by the pass's end did not. ON: the latter
-    run first in the second pass. Measured on routingdelay_bigm at 30 s: the first
+    the schedule meant for it; one stopped by the pass's end, or never started, did
+    not. ON: the latter run first in the second pass (never-started ones since #2596's
+    review). Measured on routingdelay_bigm at 30 s: the first
     pass gave ``nl_dive`` its 2.56 s share and ``oa_rounding`` 0.49 s of its share of
     1.0 (the pass's end); the second pass then gave ``nl_dive`` 4.36 s and
     ``oa_rounding`` the 0.84 s left, and no point was found. ``oa_rounding`` finds it
@@ -18152,7 +18153,8 @@ def _heur_first_run(
             shares[n] = min(1.0, _HEUR_FIRST_PRESTART_RERUN_GROWTH * c / ext)
         second = [(n, shares[n]) for n in starved]
         if _heur_first_cut_first_enabled():
-            # #2535: the heuristics the first pass's end cut short go first; those
+            # #2535: the heuristics that got less than their share (cut short by the
+            # first pass's end, or never started) go first, in schedule order; those
             # that already had their whole share follow, in the order they ran.
             second = [e for e in second if e[0] in cut] + [e for e in second if e[0] not in cut]
         model._solve_deadline = deadline2
@@ -18256,8 +18258,9 @@ def _heur_first_schedule_run(
     cap (status ``time_limit``), with that cap, and those the pass had no time left to
     start, with cap 0. ``floor``, when given, skips a heuristic whose cap here is not
     above ``_HEUR_FIRST_RERUN_GROWTH`` times its ``floor`` entry. ``cut``, when given,
-    collects the heuristics that ran and ended at their time cap where that cap was
-    the pass's end and not their share (#2535, :func:`_heur_first_cut_first_enabled`).
+    collects the heuristics that got less than their share: those that ran and ended
+    at their time cap where that cap was the pass's end, and those the pass had no time
+    left to start (#2535, :func:`_heur_first_cut_first_enabled`).
 
     The skip is measured: on beuster at ``time_limit=30`` the second pass reran
     ``nl_dive`` under the same 4.5 s cap and ``deterministic`` repeated it exactly (the
@@ -18282,6 +18285,8 @@ def _heur_first_schedule_run(
         if left <= 0.05:
             if starved is not None:
                 starved[name] = 0.0
+                if cut is not None:
+                    cut.add(name)  # it had none of its share: least served of all
             continue
         cap = min(left, share * after_start)
         if floor is not None and cap <= _HEUR_FIRST_RERUN_GROWTH * floor.get(name, 0.0):

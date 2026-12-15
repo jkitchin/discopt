@@ -6053,7 +6053,9 @@ def _oa_project_start(
         integrality=np.zeros(width, dtype=np.int64),
         time_limit=left,
     )
-    if res.x is None:
+    # Only a solved LP is the projection; a capped iterate is some other point, and
+    # the caller then starts from ``xm`` as it did before the projection (#2596).
+    if res.status != SolveStatus.OPTIMAL or res.x is None:
         return None
     y = np.asarray(res.x, dtype=np.float64)[:n].copy()
     y[fix] = xm[:n][fix]
