@@ -73,6 +73,11 @@ def _install_fake_rust_classifier(monkeypatch, problem_kind: str) -> None:
         presolve_pipeline, "run_root_presolve", lambda model_repr, **_kw: (model_repr, {})
     )
     monkeypatch.setattr(presolve_pipeline, "propagate_bounds_to_model", lambda *_a, **_kw: 0)
+    # Same for the #2588 big-M hull pass (default ON): it reads affine rows off the
+    # Rust repr, which the fake does not have.
+    from discopt._relax import bigm_hull
+
+    monkeypatch.setenv(bigm_hull.FLAG, "0")
 
 
 def _require_gurobi():

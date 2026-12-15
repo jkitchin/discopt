@@ -2220,6 +2220,22 @@ def _coerce_nlp_attempt(result) -> _NLPAttempt:
     raise TypeError(f"Expected _NLPAttempt or (x, objective), got {type(result).__name__}.")
 
 
+def _root_relaxation_start(model, initial_point, decomp):
+    """The start of the root relaxation solve: the caller's point, else the
+    warm start a pre-solve pass left on the model (``bigm_hull.RELAXATION_HINT``,
+    #2588), else None. A hint of the wrong shape (a lifted or lowered model) is
+    ignored. Only the interior point method's start changes, never the problem."""
+    if initial_point is not None:
+        return initial_point
+    hint = getattr(model, "_relaxation_warm_start", None)
+    if hint is None:
+        return None
+    hint = np.asarray(hint, dtype=np.float64).ravel()
+    if hint.shape != np.shape(decomp.lb) or not np.all(np.isfinite(hint)):
+        return None
+    return np.clip(hint, decomp.lb, decomp.ub)
+
+
 def _solve_nlp_relaxation(
     evaluator,
     lb,
@@ -8482,7 +8498,7 @@ def solve_lp_nlp_bb(
             decomp.lb,
             decomp.ub,
             nlp_solver,
-            initial_point=initial_point,
+            initial_point=_root_relaxation_start(model, initial_point, decomp),
             max_wall_time=_remaining_wall(t_start, time_limit),
         )
         if x_relax is not None:
@@ -11474,7 +11490,7 @@ def solve_oa(
                 decomp.lb,
                 decomp.ub,
                 nlp_solver,
-                initial_point=initial_point,
+                initial_point=_root_relaxation_start(model, initial_point, decomp),
                 return_attempt=True,
                 max_wall_time=_remaining_wall(t_start, time_limit),
             )
@@ -11485,7 +11501,7 @@ def solve_oa(
                 decomp.lb,
                 decomp.ub,
                 nlp_solver,
-                initial_point=initial_point,
+                initial_point=_root_relaxation_start(model, initial_point, decomp),
                 max_wall_time=_remaining_wall(t_start, time_limit),
             )
 
