@@ -6295,6 +6295,18 @@ def linear_rounding(
     return None
 
 
+#: Wall cap of :func:`_oa_project_start`'s LP, seconds (#2535): measured at
+#: 0.01-0.06 s on routingdelay_bigm, waters, watersbp and hda.
+_OA_PROJECT_CAP_S = 1.0
+
+
+def _oa_project_deadline(deadline: Optional[float]) -> float:
+    """The projection LP's deadline: at most :data:`_OA_PROJECT_CAP_S` from now, and
+    by ``deadline`` (the round's completion needs the rest)."""
+    cap = _now() + _OA_PROJECT_CAP_S
+    return cap if deadline is None else min(cap, float(deadline))
+
+
 def _oa_project_start_enabled() -> bool:
     """``DISCOPT_OA_PROJECT_START`` (#2535), read at call time: :func:`oa_rounding`
     starts each completion from :func:`_oa_project_start`. Default ON; ``=0`` starts
@@ -6550,7 +6562,7 @@ def oa_rounding(
                 sos1,
                 (box_lb, box_ub),
                 engine,
-                None if deadline is None else _now() + 0.1 * max(0.0, float(deadline) - _now()),
+                _oa_project_deadline(deadline),
             )
             st[f"project_{k}_wall"] = round(_now() - t_p, 3)
             if proj is not None:
