@@ -49,6 +49,27 @@ def lsq_linear(*args, **kwargs):
     return _lsq_linear(*args, **kwargs)
 
 
+def bounded_least_squares(A, b, lo, hi, **caps):
+    """``min ||A y - b||`` over ``lo <= y <= hi``: the one call every multiplier fit
+    in discopt makes.
+
+    A dense system uses ``method="bvls"`` (an active-set method with finite
+    termination). SciPy's default ``trf`` can loop forever on a dense,
+    rank-deficient system whose residual is already ~0: its
+    ``trf_linear.backtracking`` is ``while True`` with no floor on the step, so
+    once ``alpha`` underflows the step is zero, ``cost_change == 0`` is never
+    ``> -0.1 * alpha * p_dot_g``, and the loop never exits (SciPy 1.18.1, the
+    latest release when this was written). Measured on the continuous relaxation
+    of ``rsyn0805m`` with its #2588 hull rows (170 x 134, rank 129): the default call
+    did not return in 300 s; ``bvls`` returns in 3 iterations with cost 7.6e-19.
+    A sparse system keeps ``trf`` (``bvls`` needs a dense matrix) with the
+    caller's iteration caps (#1926).
+    """
+    if sparse.issparse(A):
+        return lsq_linear(A, b, bounds=(lo, hi), **caps)
+    return lsq_linear(np.asarray(A, dtype=float), b, bounds=(lo, hi), method="bvls")
+
+
 # Distance within which a point counts as sitting ON a bound / row. Matches
 # ``examiner.ACTIVE_TOL``; kept here so the solver does not have to import the
 # validation layer just to name a tolerance.
@@ -409,7 +430,7 @@ def recover_multipliers(
     if use_sparse and min(A.shape) > REFIT_LSMR_MAXITER:
         _caps = {"lsmr_maxiter": REFIT_LSMR_MAXITER, "max_iter": REFIT_MAX_TRF_ITER}
     try:
-        y = lsq_linear(A, b, bounds=(np.asarray(var_lb_y), np.asarray(var_ub_y)), **_caps).x
+        y = bounded_least_squares(A, b, np.asarray(var_lb_y), np.asarray(var_ub_y), **_caps).x
     except Exception as e:  # pragma: no cover - scipy failure path
         return DualRecovery(
             ok=False,

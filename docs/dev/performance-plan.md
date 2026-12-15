@@ -22644,6 +22644,178 @@ the 0.13x wall per node at 1.68x nodes). Negative result: do not rebuild
 this lever for the kernel without a stronger node relaxation to pair it
 with.
 
+## 158. #2588: projected hull rows for big-M selector blocks (2026-12-15)
+
+Claim (#2588, from an outside contributor's fork): a model that encodes "pick
+one mode" with binary selectors and big-M rows has a weak relaxation that
+per-row big-M tightening cannot fix (#282 stage 2: `rsyn0805m` root gap 62.87%
+to 62.27%), and the convex hull of each selector block, written on the
+existing columns, closes much of it. Built behind `DISCOPT_BIGM_HULL_CUTS`
+(default OFF), `python/discopt/_relax/bigm_hull.py`. Measured on main
+`2857f06` plus this branch; instances from minlplib.org, oracle
+`minlplib.solu`; run data in the session scratchpad, not the repo.
+
+**Entry experiment (before any implementation).** An independent probe (the
+fork is outside this repository) added the exact *extended* (disaggregated)
+hull of every block to the 24 `rsyn*m` instances: the strongest bound any
+projected row over the same blocks can give. Pre-registered kill: median gain
+in root gap closed under 0.05 and fewer than 3 instances gaining 0.10. Root =
+the first dual-bound check-in of the `lp_nlp_bb` route's progress guard (the
+SP-12 definition; `root_bound` is `None` on this route, and `max_nodes` is
+ignored by it). Gap closed against the continuous relaxation. Result: median
+gain **+0.177**, 20 of 24 at least 0.10, min +0.037; certified at 30 s 6/24
+OFF vs 15/24 ON; nodes typically from thousands to tens; no bound crossed the
+oracle. The entry passed.
+
+**Implementation.** Blocks are recognized on the affine rows read off the Rust
+repr (a recursive Python walker raised `RecursionError` on `pedigree_ex1058`).
+Per distinct block, the vertices of each option polytope are lifted to the
+Cayley embedding `(v, e_j)` and qhull's facet normals of its hull become
+candidate directions. Each kept row's right-hand side is then recomputed by LP
+as the maximum over the options widened by the solver's tolerances (rows by
+1e-6 relative, selectors within 1e-5), plus a 1e-7 relative pad, so qhull's
+floating-point error costs tightness, never validity. The rows reproduce the
+extended hull: `rsyn0805m` continuous relaxation 2111.02 without, 1677.61 with
+the extended form, 1677.82 with the projected rows.
+
+**Panel 1: every pool row added.** 42 models where the pass produces rows (24
+`rsyn*m`, `batchs101006m/121208m/151208m`, `clay020[3-5]m`, `clay030[3-5]m`,
+`csched1a`, `hda`, `slay04m`-`slay10m`), found by running the pass on 251
+models: the 74-model in-repo corpus and the `syn*m`, `clay`, `slay`, `batchs`,
+`fo7`/`m7`/`no7`/`o7`, `squfl`, `tls`, `sssd`, `flay`, `pedigree` families.
+OFF vs ON, 30 s, arms interleaved with alternating order, 2 workers, one rep,
+incumbents checked against the oracle. Cert-clean (no bound crossed the oracle,
+every certified objective matched it). Certified 19 OFF vs 30 ON: rsyn +13.
+**Harmful on two families:** `clay0205m` and `clay0305m` lost their
+certificates, `clay0204m` 5.0 to 12.8 s, `slay04m`-`slay08m` 1.4-2x slower
+with more nodes, `slay09m`/`slay10m` ended looser.
+
+**Why, measured.** The first dual check-in on `slay` was unchanged
+(`slay04m` 8600.875 vs 8600.875, `slay10m` 119188.47 vs 119188.47): the rows
+cost LP work at every node and move no bound. Block-local depth does not
+explain it: slay's rows cut 10-18% of their direction's width over their own
+block, clay's 5-14%, batchs' a median 15%, rsyn's 50%, so the fork's 5% rule
+would keep slay's rows and any threshold separating rsyn from slay would be a
+fit to named instances. What does separate them is the *whole* model's
+relaxation: at its optimum **0%** of the slay and clay pool is violated
+(every row slack by 15-36% of its scale), against 26-51% on rsyn, 9-10% on
+batchs, 50-67% on csched1a and hda. The rest of those models already implies
+the hull rows.
+
+**Remedy: separation.** The pass solves the continuous relaxation
+(`oa._decompose_model` + `oa._solve_nlp_relaxation`), adds the pool rows
+violated at its solution, and re-solves, at most 2 rounds under a cap of 20% of
+`time_limit`. No relaxation point adds nothing. Cost on `rsyn0840m04m`: pool
+2.4 s, each relaxation solve 2.4 s (5.5 s with rows).
+
+**Panel 2: separation.** Same 42 models and protocol. Cert-clean. Certified
+**19 OFF vs 31 ON, none lost**: gained `batchs121208m` and 11 rsyn
+(`rsyn0805m02m/03m/04m`, `0810m02m/03m/04m`, `0815m02m/03m`, `0820m02m`,
+`0830m02m`, `0840m02m`); `batchs101006m` 27.5 to 18.6 s. clay and slay get no
+rows (identical node counts on clay and on `slay04m`-`slay07m`); median wall
+ratio ON/OFF over the 19 certified in both is 0.97, the worst `slay05m` 1.85
+to 2.35 s (the pass's own time). Of the 11 certified in neither arm, 8 end
+tighter and 1 looser (`rsyn0830m04m`, gap 0.97 vs 1.02). `hda` gets no rows
+(its relaxation solve returns no point), so panel 1's gap gain there (6.58 to
+0.17) is not kept.
+
+**Cost and reach.** Pool computation over the 251 models: median 0.013 s, max
+3.0 s (`pedigree_sim2000`, no rows), never abandoned. `syn*m` has 1,260
+recognized blocks and no row beyond the block relaxation, consistent with
+SP-12's finding that the rsyn deficit is not syn's. On the in-repo corpus only
+`hda` produces a pool, and separation adds nothing to it, so the flag changes
+no row there.
+
+**Verdict (superseded by the addendum below: graduated default ON).** Both bars hold on the
+42-model panel. Open before graduation, in order: (1) the right-hand sides are
+LP optima plus a pad, not certified by exact nonnegative multipliers as #2588
+asks; (2) the corpus-wide differential panel of section 5 (one rep here; no
+spread measured); (3) the relaxation solve duplicates the one the convex route
+runs next, the cost that keeps the largest rsyn instances uncertified at 30 s
+(the issue's alternative: hand the pool to the OA master and separate there).
+
+Commands: `run_ab.sh` / `flag_ab.py` (interleaved A/B with a branch marker
+asserted), `analyze_ab.py` (oracle and bound-sense checks), `viol_probe.py`
+(relaxation-point violation), `depth_probe.py`; session scratchpad.
+
+**Addendum: the three open items, and graduation (2026-12-15).**
+
+*(1) Exact right-hand sides.* Each rhs is now a proof, not an LP optimum plus a
+pad. HiGHS supplies the optimal basis; the multipliers are re-solved on that
+basis in `fractions.Fraction`, and the bound is weak duality evaluated exactly
+and rounded up (`_exact_bound`). A residual on a column with no finite bound
+pays nothing, so the coefficient vector is tilted by at most 1e-6 relative (8
+rounds) until every such residual is zero (`_certify`); an option the LP calls
+infeasible is skipped only with an exactly checked Farkas certificate. A row
+with no proof is dropped. HiGHS's dual and primal feasibility tolerances are set
+to 1e-10 on these LPs: at the default 1e-7 the tilt oscillated on ~5e-10
+residuals and certified 47 of rsyn's 49 separated rows; at 1e-10, 49 of 49. Over
+the 251-model detection set the certified pool is the same 8,694 rows as the
+padded one. Tests: an exact bound is never below the true maximum, garbage
+multipliers cannot produce an invalid row, and emptiness requires Farkas.
+
+*(2) Work budget (#912).* The pass had a wall-clock cap (20% of `time_limit`),
+a work gate that `test_912` rejects. It is now a deterministic count of LP
+solves, `MAX_LP_SOLVES = 50,000` (corpus maximum 11,370, `rsyn0840m04m`), with
+the #1456 abandon hook and the solve's own deadline for stopping.
+
+*(3) Duplicated relaxation solve. Retraction.* §158 said the relaxation solve
+"duplicates the one the convex route runs next, the cost that keeps the largest
+rsyn instances uncertified at 30 s". The second half is unsupported: on
+`rsyn0840m04m` the whole pass costs 3.4 s and the instance ends at a 10% gap,
+so removing the pass entirely would not certify it. The duplication was real
+and is fixed: each separation round warm-starts from the previous point, and
+the returned model carries the last point (`RELAXATION_HINT`), which
+`oa._root_relaxation_start` uses for the rNLP root solve of `solve_lp_nlp_bb`
+and `solve_oa`. On `rsyn0830m03m` the route's root relaxation went 2.42 to
+0.53 s (IPM cold 2.364 s vs warm 0.535 s, sd at most 0.025) and the pass's
+second round 1.96 to 0.81 s.
+
+*Found on the way, fixed here.* (a) `max_nodes` was silently ignored when the
+#1059 auto-route sent a convex MINLP to `lp_nlp_bb` (`rsyn0805m`,
+`max_nodes=5`: 238 nodes). An explicit `max_nodes` now declines the auto-route
+(7 nodes on nlp-bb). (b) SciPy's `lsq_linear(method="trf")` can loop forever:
+`trf_linear.backtracking` is a `while True` with no step floor, and a
+rank-deficient dense multiplier fit in `_dual_recovery` hung the rsyn test past
+300 s. Dense fits now use `bvls` (`bounded_least_squares`); fixture
+`python/tests/data/issue_2588/lsq_trf_hang.npz`.
+
+*Lazy pool.* Panel 3 below showed the only cost on models that get no row is
+the pool itself (median 0.64 s, max 2.06 s, on clay/slay/hda). A block's
+geometry is now computed only when an extended-formulation membership LP
+(min s subject to |sum_j w_j - v| <= s) puts the relaxation point outside its
+hull. Selected rows are identical to the eager pool on all 42 models with a
+pool (same rows, order and rounds); slay/clay pass time 0.33-1.50 s to
+0.08-0.17 s; total pass time over the 42, 94.2 to 77.1 s.
+
+*Panel 3 (section 5, code before the lazy pool).* 115 models: the 74-model
+in-repo corpus plus 41 from the families above. OFF vs ON, 30 s, 3 reps per
+arm, arms interleaved, 3 workers; 690 runs, 0 failures. Bar 1: 0 violations (no
+certified objective off the oracle, no bound past it, no certification lost),
+every incumbent feasibility-verified. Certified in every rep 76 OFF vs 90 ON
+(majority 77 vs 91). 28 instances got rows; no route changed. Against the
+per-instance run-to-run spread: better 23, worse 2. Total wall (sum of
+per-instance medians) 1422.2 to 1267.4 s. Both "worse" had no row: `slay06m`
+3.41 to 4.46 s (the pool's cost, now removed) and `clay0305m` certified 1/3 to
+0/3 (OFF itself is 1/3 at the time-limit edge, so not a lost certificate).
+
+*Panel 4 (confirmation on the lazy code).* The 42 models with a pool, same
+protocol, 252 runs, 0 failures. Bar 1: 0 violations. Certified (majority of
+reps) 17 OFF vs 31 ON, in every rep 17 vs 29, none lost; better 24, worse 0;
+total wall 891.9 to 705.7 s. clay, slay and hda are unchanged within the
+spread (node counts equal on clay0203m-0303m and slay04m-07m). `rsyn0830m04m`,
+looser in panel 2, now ends tighter (gap 1.06 to 0.0053).
+
+**Verdict: graduated, default ON** (bar 1 clean, bar 2 measurably helpful).
+`DISCOPT_BIGM_HULL_CUTS=0` opts out and leaves the OFF path as it was. Still
+open in #2588, not a graduation condition: separating in the OA master instead
+of before the route (the issue's alternative); `hda`, whose relaxation solve
+returns no point, gets no rows.
+
+Commands (session scratchpad): `cert_probe.py`, `warm_probe.py`,
+`maxnodes.py`, `run_panel3.sh` / `run_panel4.sh` with `panel_one.py` (branch
+markers asserted), `analyze3.py` (oracle, bound sense, spread).
+
 ## 159. #2535: the phase-budget pair, and what was not the budget (2026-12-15)
 
 #2535 listed crudeoil_lee4_08 and routingdelay_bigm as phase-budget
