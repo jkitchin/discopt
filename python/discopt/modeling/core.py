@@ -4943,6 +4943,23 @@ def objective_sense_sign(model: Model) -> float:
     return -1.0 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1.0
 
 
+def _scalar_constant_objective(model: "Model") -> Optional[float]:
+    """The value of ``model``'s objective when it is a finite scalar constant.
+
+    ``None`` on every doubt: no objective, a node other than :class:`Constant`,
+    a non-0-d or non-finite value. A sum that only happens to be constant
+    (``0 * x``) is not recognised; it keeps its usual route.
+    """
+    objective = model._objective
+    if objective is None:
+        return None
+    expr = objective.expression
+    if type(expr) is not Constant or np.ndim(expr.value) != 0:
+        return None
+    value = float(expr.value)
+    return value if math.isfinite(value) else None
+
+
 def repr_space_cutoff(
     repr_: Any,
     internal_cutoff: Optional[float],
@@ -5139,8 +5156,19 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
+#: * ``"constant_objective"`` -- the objective is a constant, so every feasible
+#:   point attains it and the constant is the optimum; granted only beside a
+#:   point ``verify_point`` accepted (``Model.solve``'s
+#:   ``_certify_constant_objective``).
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {
+        "bnb_tree",
+        "convex_proof",
+        "root_relaxation",
+        "lp_dual",
+        "external_solver",
+        "constant_objective",
+    }
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -5583,8 +5611,9 @@ class SolveResult:
     bound_source : str or None
         Where a valid bound came from — one of
         :data:`~discopt.modeling.core.BOUND_SOURCES` (``"bnb_tree"``,
-        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``, and
-        ``"external_solver"`` for an unproved bound from ``solver="scip"``) — or ``None``
+        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``,
+        ``"constant_objective"``, and ``"external_solver"`` for an unproved bound
+        from ``solver="scip"``) — or ``None``
         when there is no bound, or when the producer asserted validity without
         naming a provenance. Diagnostic: ``bound_valid`` is the safety-critical
         flag; this says which machinery earned it.
@@ -11623,6 +11652,8 @@ class Model:
         from discopt.validation.feasibility import declared_variables as _declared_variables
 
         _declared_vars_entry = _declared_variables(self)
+        # A constant objective, read before any route can rewrite the objective.
+        _constant_objective_entry = _scalar_constant_objective(self)
         _declared_cons_entry = list(self._constraints)
         _declared_builder_rows_entry = self._num_builder_constraint_rows()
 
@@ -11643,6 +11674,51 @@ class Model:
             from discopt.validation.feasibility import DeclaredLogic, has_declared_logic
 
             return DeclaredLogic(self) if has_declared_logic(self) else None
+
+        def _judge_declared_point(res, evaluator=None, declared=None, logic=None):
+            """``verify_point``'s verdict on ``res.x`` over the DECLARED model.
+
+            Shared by the #1561 backstop and the constant-objective certificate
+            below, so both judge a point by the same rule. Returns ``(ok, reason)``;
+            a check that cannot run is a rejection (§7), never a pass.
+            """
+            import numpy as _np
+
+            from discopt.validation.feasibility import verify_point
+
+            try:
+                if evaluator is None and _model_unchanged_since_entry():
+                    # #1743: an all-affine model's rows are read off the affine
+                    # walk, not a tape/JAX evaluator built after the solve.
+                    from discopt._affine_evaluator import post_solve_evaluator
+
+                    evaluator = post_solve_evaluator(self)
+                    declared = _declared_vars_entry
+                    logic = _declared_logic_now()
+                if evaluator is not None:
+                    if declared is None:
+                        raise ValueError("a pre-solve evaluator needs its declared variables")
+                    _cols = [d.name for d in declared]
+                else:
+                    _cols = [v.name for v in self._variables]
+                _flat = _np.concatenate(
+                    [
+                        _np.atleast_1d(_np.asarray(res.x[_n], dtype=_np.float64)).ravel()
+                        for _n in _cols
+                    ]
+                )
+                if evaluator is not None:
+                    _verdict = verify_point(
+                        self, _flat, evaluator=evaluator, variables=declared, logic=logic
+                    )
+                else:
+                    _verdict = verify_point(self, _flat)
+                _ok, _reason = bool(_verdict.ok), _verdict.reason
+            except Exception as _vexc:
+                # A check that cannot run cannot vouch for a certificate (§7):
+                # decertify rather than publish an unchecked one.
+                _ok, _reason = False, f"verification raised {type(_vexc).__name__}: {_vexc}"
+            return _ok, _reason
 
         def _withhold_unverified_certificate(
             res: "SolveResult", evaluator=None, declared=None, logic=None
@@ -11681,42 +11757,7 @@ class Model:
                 return
             import logging as _vlogging
 
-            import numpy as _np
-
-            from discopt.validation.feasibility import verify_point
-
-            try:
-                if evaluator is None and _model_unchanged_since_entry():
-                    # #1743: an all-affine model's rows are read off the affine
-                    # walk, not a tape/JAX evaluator built after the solve.
-                    from discopt._affine_evaluator import post_solve_evaluator
-
-                    evaluator = post_solve_evaluator(self)
-                    declared = _declared_vars_entry
-                    logic = _declared_logic_now()
-                if evaluator is not None:
-                    if declared is None:
-                        raise ValueError("a pre-solve evaluator needs its declared variables")
-                    _cols = [d.name for d in declared]
-                else:
-                    _cols = [v.name for v in self._variables]
-                _flat = _np.concatenate(
-                    [
-                        _np.atleast_1d(_np.asarray(res.x[_n], dtype=_np.float64)).ravel()
-                        for _n in _cols
-                    ]
-                )
-                if evaluator is not None:
-                    _verdict = verify_point(
-                        self, _flat, evaluator=evaluator, variables=declared, logic=logic
-                    )
-                else:
-                    _verdict = verify_point(self, _flat)
-                _ok, _reason = bool(_verdict.ok), _verdict.reason
-            except Exception as _vexc:
-                # A check that cannot run cannot vouch for a certificate (§7):
-                # decertify rather than publish an unchecked one.
-                _ok, _reason = False, f"verification raised {type(_vexc).__name__}: {_vexc}"
+            _ok, _reason = _judge_declared_point(res, evaluator, declared, logic)
             if _ok:
                 return
             _vlogging.getLogger("discopt.solver").error(
@@ -11732,6 +11773,51 @@ class Model:
             res.gap_certified = False
             res.solver_stats = dict(res.solver_stats or {})
             res.solver_stats["certificate/incumbent_unverified"] = 1.0
+
+        def _certify_constant_objective(
+            res: "SolveResult", evaluator=None, declared=None, logic=None
+        ) -> None:
+            """A verified point of a constant-objective model is a certified optimum.
+
+            Every feasible point of ``min c`` (or ``max c``) attains ``c``, so the
+            first point ``verify_point`` accepts on the declared model closes the
+            gap: objective and bound are both ``c``. The routes did not know this:
+            a feasibility model (MINLPLib's gastrans582 family, camcns, gancns:
+            27 instances whose objective is ``0``) whose search found a point at
+            30 s came back ``time_limit`` or ``feasible`` with ``bound=0.0`` and no
+            certificate, or with no bound at all. This generalises
+            ``solver._constant_objective_result`` (#1385, zero columns) to models
+            with columns, using the incumbent the solve found.
+
+            Upgrade-only and fail-closed: a result that is already certified, has
+            no point, or ended in a status without a point (``infeasible``,
+            ``error``, ...) is untouched; the point must pass the same check as the
+            #1561 backstop, and every guard after this one can still withdraw the
+            certificate.
+            """
+            if _constant_objective_entry is None or not res.x:
+                return
+            if res.status == "optimal" and res.gap_certified:
+                return
+            if res.status not in (
+                "feasible",
+                "time_limit",
+                "node_limit",
+                "iteration_limit",
+                "optimal",
+            ):
+                return
+            _ok, _reason = _judge_declared_point(res, evaluator, declared, logic)
+            if not _ok:
+                return
+            _c = _constant_objective_entry
+            res.status = "optimal"
+            res.objective = _c
+            res._set_bound(_c, valid=True, source="constant_objective")
+            res.gap = 0.0
+            res.gap_certified = True
+            res.solver_stats = dict(res.solver_stats or {})
+            res.solver_stats["certificate/constant_objective"] = 1.0
 
         def _repair_published_incumbent(
             res: "SolveResult", evaluator=None, declared=None, logic=None
@@ -12466,6 +12552,100 @@ class Model:
         # The pre-setup heuristics' refutations may have advanced it; the solve
         # starts from zero.
         _reset_lp_sign_counter(self)
+
+        _caller_seed_memo: list[Optional[dict]] = []
+
+        def _verified_caller_seed() -> Optional[dict]:
+            """The caller's ``initial_solution`` / ``warm_start`` point as a
+            ``SolveResult.x`` dict when ``verify_point`` accepts it on the declared
+            model, else ``None``. Unlike the finders' points it arrives unchecked,
+            so it is judged here, by the #1561 rule, once per solve.
+
+            ``None`` under the pre-setup finders' exclusions (#2471): a solver the
+            caller named (``solver="pounce"`` promises one local solve and reports
+            its own point), callbacks (a ``lazy_constraints`` or ``cut_callback``
+            may reject a point ``verify_point`` accepts, and an
+            ``incumbent_callback`` vetoes points), and a decomposition."""
+            if not _caller_seed_memo:
+                _seed_x = None
+                if (
+                    _x0_flat is not None
+                    and solver in (None, "bb")
+                    and lazy_constraints is None
+                    and incumbent_callback is None
+                    and cut_callback is None
+                    and not kwargs.get("decomposition")
+                    and _model_unchanged_since_entry()
+                ):
+                    from types import SimpleNamespace as _SeedNS
+
+                    from discopt.solver import _unpack_solution as _unpack_seed
+
+                    _cand = _unpack_seed(self, np.asarray(_x0_flat, dtype=np.float64))
+                    if _verify_snap is not None and _verify_snap_vars is not None:
+                        _seed_ok, _ = _judge_declared_point(
+                            _SeedNS(x=_cand),
+                            _verify_snap[0],
+                            _verify_snap_vars,
+                            _verify_snap_logic,
+                        )
+                    else:
+                        _seed_ok, _ = _judge_declared_point(_SeedNS(x=_cand))
+                    _seed_x = _cand if _seed_ok else None
+                _caller_seed_memo.append(_seed_x)
+            return _caller_seed_memo[0]
+
+        def _constant_objective_pre_result():
+            """The first verified point in hand before the search, as the result,
+            when the objective is a constant; ``None`` otherwise. The caller's
+            ``initial_solution`` / ``warm_start`` is verified here
+            (:func:`_verified_caller_seed`). Each finder (#2471's early primal, the
+            #2469 trivial points and heuristics-first phase) returns only points
+            ``verify_point`` accepted on the declared model, flat over the variables
+            declared at entry, which ``_model_unchanged_since_entry`` confirms.
+
+            The result skips ``solve_model``, so it carries no multipliers and no
+            route statistics: there is no NLP or tree solve to report them from."""
+            if _constant_objective_entry is None or not _model_unchanged_since_entry():
+                return None
+            from discopt.solver import _unpack_solution as _unpack_const
+
+            _seed_x = _verified_caller_seed()
+            if _seed_x is not None:
+                _wall = _time.perf_counter() - _t_primary0
+                return SolveResult(
+                    status="feasible",
+                    objective=_constant_objective_entry,
+                    x=_seed_x,
+                    wall_time=_wall,
+                    python_time=_wall,
+                    node_count=0,
+                    bound_valid=False,
+                    algorithm_route="constant objective: verified initial point",
+                )
+            for _flat, _src in (
+                (None if _early_seed is None else _early_seed.x, "early primal"),
+                (None if _trivial_early is None else _trivial_early[0], "trivial point"),
+                (None if _heur_first is None else _heur_first[0], "heuristics-first"),
+            ):
+                if _flat is None:
+                    continue
+                _wall = _time.perf_counter() - _t_primary0
+                return SolveResult(
+                    status="feasible",
+                    objective=_constant_objective_entry,
+                    x=_unpack_const(self, np.asarray(_flat, dtype=np.float64)),
+                    wall_time=_wall,
+                    python_time=_wall,
+                    node_count=0,
+                    bound_valid=False,
+                    algorithm_route=f"constant objective: verified {_src} point",
+                )
+            return None
+
+        # Judged now, on the model as declared: the solve may add columns and rows,
+        # after which the declared model cannot be rebuilt to judge it against.
+        _verified_caller_seed()
         _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
         try:
             with (
@@ -12474,26 +12654,36 @@ class Model:
                 collect_squared_soc_rows() as _soc_rows_by_model,
                 _early_seed_scope(_early_seed),
             ):
-                result = solve_model(
-                    self,
-                    time_limit=_primary_tl,
-                    incumbent_time_extension=_fb_extension,
-                    gap_tolerance=gap_tolerance,
-                    abs_gap_tolerance=abs_gap_tolerance,
-                    threads=threads,
-                    deterministic=deterministic,
-                    partitions=partitions,
-                    initial_point=_x0_flat,
-                    warm_start=_warm_start_state,
-                    skip_convex_check=skip_convex_check,
-                    nlp_bb=nlp_bb,
-                    lazy_constraints=lazy_constraints,
-                    incumbent_callback=incumbent_callback,
-                    node_callback=node_callback,
-                    cut_callback=cut_callback,
-                    solver=solver,
-                    tuning=tuning,
-                    **kwargs,
+                # A constant objective with a verified pre-setup point: every
+                # feasible point is optimal, so there is nothing to search for.
+                # The point is returned uncertified, as ``feasible``; the
+                # certificate is granted below by ``_certify_constant_objective``,
+                # which judges it again, and the later guards can withdraw it.
+                _const_pre = _constant_objective_pre_result()
+                result = (
+                    _const_pre
+                    if _const_pre is not None
+                    else solve_model(
+                        self,
+                        time_limit=_primary_tl,
+                        incumbent_time_extension=_fb_extension,
+                        gap_tolerance=gap_tolerance,
+                        abs_gap_tolerance=abs_gap_tolerance,
+                        threads=threads,
+                        deterministic=deterministic,
+                        partitions=partitions,
+                        initial_point=_x0_flat,
+                        warm_start=_warm_start_state,
+                        skip_convex_check=skip_convex_check,
+                        nlp_bb=nlp_bb,
+                        lazy_constraints=lazy_constraints,
+                        incumbent_callback=incumbent_callback,
+                        node_callback=node_callback,
+                        cut_callback=cut_callback,
+                        solver=solver,
+                        tuning=tuning,
+                        **kwargs,
+                    )
                 )
         finally:
             _HEUR_FIRST_SEED.reset(_hf_token)
@@ -13020,6 +13210,27 @@ class Model:
                         else "early trivial point"
                     )
                     result.algorithm_route = f"{result.algorithm_route or 'unknown'} [#2469 {_tag}]"
+            # The caller's own verified point is never dropped. Measured on
+            # MINLPLib gancns at 30 s: seeded with a certified-optimal point as
+            # ``initial_solution``, the solve returned ``time_limit`` with no
+            # ``x`` at all. Same gate as the points above: installed only when it
+            # improves on the route's incumbent, refused loudly on a contradiction.
+            _seed_x = _verified_caller_seed()
+            if _seed_x is not None:
+                _seed_obj = _objective_at_point(self, _seed_x)
+                if _seed_obj is not None and _adopt_verified_incumbent(
+                    self,
+                    result,
+                    float(_seed_obj),
+                    _seed_x,
+                    abs_gap_tolerance,
+                    what="caller's initial point: DISCARDING the verified point",
+                    issue="initial point",
+                    adopted_log="caller's initial point: adopted the verified point",
+                ):
+                    result.algorithm_route = (
+                        f"{result.algorithm_route or 'unknown'} [verified initial point]"
+                    )
 
         # Attach model reference and auto-generate LLM explanation
         result._model = self
@@ -13101,6 +13312,14 @@ class Model:
             # judges the point the ROUTE certified: a route whose gate accepted a
             # point verify_point rejects loses its certificate whatever the repair
             # below makes of the point.
+            # A verified point of a constant objective is its certified optimum.
+            # Before #1561 so that backstop re-judges what this grants.
+            if _verify_snap is not None and _verify_snap_vars is not None:
+                _certify_constant_objective(
+                    result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
+                )
+            else:
+                _certify_constant_objective(result)
             if _verify_snap is not None and _verify_snap_vars is not None:
                 _withhold_unverified_certificate(
                     result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
