@@ -21,6 +21,11 @@ The release procedure that produces these entries is documented in
   LP empty only by less than 1e-8 is declined, and the node is re-solved on a box widened by
   that tolerance. maxmineig2, feasible only to ~1e-8, had its optimum fathomed by such a ray;
   it now certifies (`DISCOPT_FARKAS_ROBUST_MARGIN=0` restores the old check).
+- **`deterministic=True` no longer depends on machine speed in the native kernel.** The
+  kernel ran its pseudocost reliability pass only when ~512 more nodes fit in the time
+  left on the wall clock, so a node-capped bound changed run to run (tspn10 at
+  `max_nodes=300`: three bounds in three runs). Under `deterministic` the pass now always
+  runs; `time_limit` still stops the search. Default solves are unchanged.
 
 ## [0.16.0] - 2026-12-13
 
