@@ -6357,6 +6357,10 @@ def _node_space_repr(model, pre_presolve_repr, presolved_repr):
     """
     if presolved_repr is None or pre_presolve_repr is None:
         return presolved_repr
+    if presolved_repr is pre_presolve_repr:
+        # Presolve handed back its input (Rust presolve always builds a new repr):
+        # nothing was reduced, so there is nothing to map back.
+        return presolved_repr
     if _repr_in_model_space(model, presolved_repr):
         return presolved_repr
     if not _node_space_repr_enabled():

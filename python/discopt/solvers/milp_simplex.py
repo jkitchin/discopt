@@ -1305,13 +1305,21 @@ def _farkas_widened_box(
     b = np.asarray(b, dtype=np.float64)
     n_cols = lb.shape[0]
     m = b.shape[0]
-    pad = tol * np.maximum(1.0, np.maximum(np.abs(lb), np.abs(ub)))
-    if 0 < m <= n_cols and a_std.shape[1] == n_cols:
-        pad[n_cols - m :] = tol * np.maximum(1.0, np.abs(b))
     fin_lo = np.isfinite(lb) & (np.abs(lb) < _INF)
     fin_hi = np.isfinite(ub) & (np.abs(ub) < _INF)
-    lb[fin_lo] -= pad[fin_lo]
-    ub[fin_hi] += pad[fin_hi]
+    # Each bound is padded by ITS OWN magnitude. Scaling by max(|lb|, |ub|) let the
+    # 1e20 sentinel of an open side widen the finite side by 1e12, which declined
+    # every certificate resting on a one-sided column.
+    pad_lo = np.zeros(n_cols)
+    pad_hi = np.zeros(n_cols)
+    pad_lo[fin_lo] = tol * np.maximum(1.0, np.abs(lb[fin_lo]))
+    pad_hi[fin_hi] = tol * np.maximum(1.0, np.abs(ub[fin_hi]))
+    if 0 < m <= n_cols and a_std.shape[1] == n_cols:
+        row_pad = tol * np.maximum(1.0, np.abs(b))
+        pad_lo[n_cols - m :] = row_pad
+        pad_hi[n_cols - m :] = row_pad
+    lb[fin_lo] -= pad_lo[fin_lo]
+    ub[fin_hi] += pad_hi[fin_hi]
     return lb, ub
 
 

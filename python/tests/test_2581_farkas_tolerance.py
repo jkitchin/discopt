@@ -21,6 +21,7 @@ import os
 
 import numpy as np
 import pytest
+import scipy.sparse as sp
 from discopt.solvers import milp_simplex as MS
 
 _DATA = os.path.join(os.path.dirname(__file__), "data")
@@ -68,6 +69,24 @@ def test_widened_box_only_loosens():
     assert w_ub[0] == pytest.approx(1.0 + tol, rel=0, abs=1e-15)
     # The slack column (row 0) widens by tol * max(1, |b_0|).
     assert w_lb[1] == pytest.approx(-tol, rel=0, abs=1e-15)
+
+
+def test_one_sided_column_widens_by_its_own_bound():
+    """An open side (the 1e20 sentinel) must not scale the finite side's pad.
+
+    The first version padded by ``max(|lb|, |ub|)``, so ``x0 in [2, 1e20]`` had its
+    lower bound moved by 1e12, and the certificate of ``x0 >= 2, x0 + s = 1`` (empty
+    by a margin of 1) was declined.
+    """
+    a_std = sp.csr_matrix(np.array([[1.0, 1.0]]))
+    b = np.array([1.0])
+    lb = np.array([2.0, 0.0])
+    ub = np.array([1e20, 1e20])
+    w_lb, w_ub = MS._farkas_widened_box(a_std, b, lb, ub)
+    tol = MS._FARKAS_ROBUST_TOL
+    assert w_lb[0] == pytest.approx(2.0 - 2.0 * tol, rel=0, abs=1e-15)
+    assert w_ub[0] == 1e20
+    assert MS._farkas_certified_std(np.array([1.0]), a_std, b, lb, ub) is True
 
 
 @pytest.mark.slow
