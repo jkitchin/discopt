@@ -246,7 +246,14 @@ def test_sparse_path_preserves_the_ge_row_sign_convention():
     assert dense.ok and sparse.ok and dense.n_active_cons > 0
     ge = np.nonzero(sense == ">=")[0]
     assert np.allclose(dense.mu_full[ge], sparse.mu_full[ge], atol=1e-6)
-    assert np.allclose(np.sign(dense.mu_full), np.sign(sparse.mu_full))
+    # Signs of the multipliers that are not zero. A zero multiplier has no sign to
+    # preserve: the dense fit (``bvls`` since #2588) returns an exact 0 where the
+    # sparse one (``trf``) returns ~1e-11 or ~1e-24, and comparing their signs
+    # compares rounding. A flipped convention flips the nonzero ones, which this
+    # still catches.
+    nz = np.maximum(np.abs(dense.mu_full), np.abs(sparse.mu_full)) > 1e-6
+    assert nz.sum() > 0
+    assert np.array_equal(np.sign(dense.mu_full[nz]), np.sign(sparse.mu_full[nz]))
 
 
 # --------------------------------------------------------------------------

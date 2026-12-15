@@ -20749,8 +20749,9 @@ def solve_model(
     # shallow copy, so every route below -- the convex-MINLP master, the spatial
     # tree, the MILP engines -- reads them as ordinary affine rows and the solution
     # keeps its layout. Ahead of the router: the rows are affine, so the convexity
-    # verdict is unchanged. Bounded by its own wall cap and the #1456 abandon hook;
-    # stopping early keeps the rows already built (each is valid on its own).
+    # verdict is unchanged. Its work is a deterministic LP-solve budget (#912); the
+    # #1456 abandon hook and the solve's own deadline say when to stop, and stopping
+    # early keeps the rows already built (each is valid on its own).
     from discopt._relax import bigm_hull as _bigm_hull
 
     if _bigm_hull.enabled() and _presolve_deadline.afford("bigm_hull"):
@@ -20758,7 +20759,7 @@ def solve_model(
         model, _hull_report = _bigm_hull.add_hull_cuts(
             model,
             deadline=_presolve_deadline.abandon_hook("bigm_hull"),
-            max_seconds=_bigm_hull.wall_cap(time_limit),
+            solve_deadline=_solve_t0 + float(time_limit),
         )
         _carry_solve_clocks(_hull_src, model)
 
@@ -20776,6 +20777,14 @@ def solve_model(
         # that pass ``nlp_bb=True``/``node_callback=`` got routed away from the
         # loop they were written to exercise, and their callbacks never fired.
         _caller_set = _mip_nlp_ignored_options(_mip_nlp_option_values)
+        # An explicit node cap has no meaning on the route: ``lp_nlp_bb`` reads it
+        # as ``max_iterations``, which caps only its feasibility-pump initializer,
+        # and ``oa`` as an OA iteration count. Routed, ``solve(max_nodes=20)`` ran
+        # the single tree to its own end (found measuring #2588 on rsyn0805m). Not
+        # in the shared table: under an explicit ``solver="mip-nlp"`` the iteration
+        # reading is the documented mapping, not an option it drops.
+        if max_nodes != _DEFAULT_MAX_NODES:
+            _caller_set = [*_caller_set, "max_nodes"]
         if _caller_set:
             _auto_route_method = None
             _auto_route_reason = (
@@ -41961,13 +41970,13 @@ def _qp_estimated_multipliers(
         return lam
     lo_b = np.where(up[rows] & lo[rows], -np.inf, np.where(up[rows], 0.0, -np.inf))
     hi_b = np.where(up[rows] & lo[rows], np.inf, np.where(up[rows], np.inf, 0.0))
-    from scipy.optimize import lsq_linear
+    from discopt._dual_recovery import bounded_least_squares
 
     if _sp_issparse(A):
         At = A[rows].T.tocsr()[free]
     else:
         At = np.asarray(A, dtype=np.float64)[rows].T[free]
-    fit = lsq_linear(At, -grad[free], bounds=(lo_b, hi_b))
+    fit = bounded_least_squares(At, -grad[free], lo_b, hi_b)
     est = np.asarray(fit.x, dtype=np.float64)
     if not np.all(np.isfinite(est)):
         return lam
