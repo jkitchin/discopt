@@ -1,5 +1,7 @@
 """Solver backends for discopt."""
 
+import contextlib
+import contextvars
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
@@ -16,6 +18,50 @@ class PounceOptionError(ValueError):
     option is not a node outcome: every node would fail the same way, and
     swallowing it silently drops the option the caller asked for (CLAUDE.md §3).
     """
+
+
+#: The refusals raised during the outermost ``solve_model`` in progress (#2584), or
+#: ``None`` outside one. A mutable list, so a nested solve and a context copied into
+#: a worker share the outermost solve's record.
+_OPTION_REFUSALS: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar(
+    "discopt_option_refusals", default=None
+)
+
+
+def record_option_refusal(err: "PounceOptionError") -> "PounceOptionError":
+    """Note ``err`` on the solve in progress and return it, for ``raise`` (#2584).
+
+    The node handlers let a :class:`PounceOptionError` through, but the tree's
+    heuristics and polishes run their NLPs under ``except Exception`` and swallowed
+    it: measured on the Haverly pooling model with ``pounce_options={"theta_min":
+    1e-4}`` on the Python spatial tree, POUNCE refused the option twice (root
+    multistart, incumbent polish) and the solve returned ``optimal`` with the
+    option dropped. :func:`option_refusal_scope` re-raises it when the solve ends.
+    """
+    refusals = _OPTION_REFUSALS.get()
+    if refusals is not None:
+        refusals.append(err)
+    return err
+
+
+def pending_option_refusal() -> "Optional[PounceOptionError]":
+    """The first refusal recorded on the solve in progress, or ``None``."""
+    refusals = _OPTION_REFUSALS.get()
+    return refusals[0] if refusals else None
+
+
+@contextlib.contextmanager
+def option_refusal_scope():
+    """Yield the refusal record of the outermost solve, opening one if none is open."""
+    if _OPTION_REFUSALS.get() is not None:
+        yield _OPTION_REFUSALS.get()
+        return
+    refusals: list = []
+    token = _OPTION_REFUSALS.set(refusals)
+    try:
+        yield refusals
+    finally:
+        _OPTION_REFUSALS.reset(token)
 
 
 class SolveStatus(Enum):

@@ -12027,6 +12027,98 @@ class Model:
             if was_certified and not res.gap_certified:
                 stats["certificate/repair_decertified"] = 1.0
 
+        def _requested_feasibility_tol() -> Optional[float]:
+            """The caller's ``constr_viol_tol`` when it is TIGHTER than the 1e-6
+            every exit gate holds a point to, else ``None`` (#2584)."""
+            from discopt.solver import _resolve_pounce_options
+            from discopt.validation.feasibility import ABS_TOL
+
+            opts = _resolve_pounce_options(
+                kwargs.get("ipopt_options"), kwargs.get("pounce_options")
+            )
+            raw = (opts or {}).get("constr_viol_tol")
+            if raw is None or isinstance(raw, bool):
+                return None
+            try:
+                tol = float(raw)
+            except (TypeError, ValueError):
+                return None  # POUNCE refuses the option itself, with its own message
+            return tol if 0.0 < tol < ABS_TOL else None
+
+        def _withhold_requested_feasibility_certificate(
+            res: "SolveResult", evaluator=None, declared=None
+        ) -> None:
+            """#2584: no certificate on a point outside the caller's ``constr_viol_tol``.
+
+            Every route's exit gate (NLP-BB's and the spatial tree's #954/#1659
+            gate, the native kernel's ``verify_point``) holds the incumbent to the
+            repo's 1e-6. A caller who asks POUNCE for ``constr_viol_tol=1e-9`` --
+            the GAMS link's ``discopt.opt`` forwards it -- is asking for a point
+            feasible to 1e-9, and was certified one violated by up to 1e-6
+            (reported: a WTN power-chain incumbent at 1.92e-9 against a requested
+            1e-9). Judged here, at the one place every route's result passes,
+            AFTER the #1537 E repair, so the point judged is the one published and
+            the repair has had its chance to drive the residual to float noise.
+
+            :func:`~discopt.validation.feasibility.absolute_feasibility_excess` is
+            the test: every algebraic row and declared bound, absolute, with only
+            float evaluation noise forgiven. Downgrade-only: a point that fails is
+            still published, ``feasible`` and uncertified; ``bound`` is untouched.
+            ``solver_stats["certificate/requested_feasibility_excess"]`` records
+            the measured excess (clamped at 0) whenever the check runs.
+            """
+            tol = _requested_feasibility_tol()
+            if tol is None or not res.x or res.objective is None:
+                return
+            import logging as _flogging
+
+            import numpy as _np
+
+            from discopt.validation.feasibility import absolute_feasibility_excess
+
+            if evaluator is None:
+                # As in ``_withhold_unverified_certificate``: without a pre-solve
+                # snapshot the rows are compiled now. When the solve left the model
+                # untouched that is the declared model; when it did not, the
+                # post-solve model (declared rows plus the solver's own additions,
+                # columns included) is judged -- stricter, never looser.
+                from discopt._affine_evaluator import post_solve_evaluator
+
+                evaluator = post_solve_evaluator(self)
+                declared = _declared_vars_entry if _model_unchanged_since_entry() else None
+            _names = [d.name for d in (declared or self._variables)]
+            if not set(_names) <= set(res.x):
+                excess, where, n_cmp = _np.inf, "the result lacks a column", 0
+            else:
+                _flat = _np.concatenate(
+                    [
+                        _np.atleast_1d(_np.asarray(res.x[n], dtype=_np.float64)).ravel()
+                        for n in _names
+                    ]
+                )
+                excess, where, n_cmp = absolute_feasibility_excess(
+                    self, _flat, evaluator=evaluator, variables=declared
+                )
+            stats = res.solver_stats = dict(res.solver_stats or {})
+            stats["certificate/requested_feasibility_excess"] = float(max(excess, 0.0))
+            if excess <= tol:
+                return
+            if res.status == "optimal" or res.gap_certified:
+                _flogging.getLogger("discopt.solver").warning(
+                    "requested constr_viol_tol=%.0e (#2584): the incumbent (objective=%s) "
+                    "is outside it -- %s violated by %.3e (%d comparisons). Reporting it "
+                    "as 'feasible', uncertified.",
+                    tol,
+                    res.objective,
+                    where,
+                    excess,
+                    n_cmp,
+                )
+                if res.status == "optimal":
+                    res.status = "feasible"
+                res.gap_certified = False
+                stats["certificate/requested_feasibility_unmet"] = 1.0
+
         _ck_elapsed = 0.0
         # #1422: the native-tree share of ``_ck_elapsed``, so the attempt can be
         # billed to ``wall_time`` without breaking its rust/python partition.
@@ -12144,6 +12236,7 @@ class Model:
                 # improves what is published (downgrade-only), and #1551 judges that.
                 _withhold_unverified_certificate(_ck_res)
                 _repair_published_incumbent(_ck_res)
+                _withhold_requested_feasibility_certificate(_ck_res)
                 _guard_unresolved_objective(_ck_res)
                 self._withhold_default_box_certificate(_ck_res)
                 self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
@@ -13334,6 +13427,13 @@ class Model:
                 )
             else:
                 _repair_published_incumbent(result)
+            # #2584: after the repair, so the published point is the one judged.
+            if _verify_snap is not None and _verify_snap_vars is not None:
+                _withhold_requested_feasibility_certificate(
+                    result, _verify_snap[0], _verify_snap_vars
+                )
+            else:
+                _withhold_requested_feasibility_certificate(result)
             _guard_unresolved_objective(result)
             # #1678 (b): after every other guard, so nothing re-grants it.
             self._withhold_default_box_certificate(result)
