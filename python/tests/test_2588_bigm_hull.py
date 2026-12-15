@@ -12,6 +12,10 @@ of the alternatives on the original columns. These tests pin:
 * feasible-point sampling: every exact option point, every convex combination
   across options at integral ``y``, and points accepted within the solver's
   tolerances satisfy every row;
+* the right-hand-side proof: :func:`_exact_bound` never returns a bound below
+  the true maximum whatever multipliers it is handed (garbage included), an empty
+  option is skipped only with a Farkas certificate, and a solve whose LP returns
+  wrong multipliers yields valid rows or none, never an invalid one;
 * the recogniser's gates (unbounded option, an integer outside the group,
   no group) and that the flag is off by default;
 * end to end on ``rsyn0805m`` (minlplib.org, 13 kB): the continuous relaxation
@@ -205,6 +209,98 @@ def test_feasible_points_and_tolerance_points_satisfy_every_row():
     assert n_points == 600 and n_tol > 500
 
 
+def test_exact_bound_is_never_below_the_true_maximum():
+    """Weak duality in rationals: any multipliers give a valid bound or None."""
+    from fractions import Fraction
+
+    rng = np.random.default_rng(11)
+    n_valid = n_tight = 0
+    for _trial in range(60):
+        n, m = 3, 6
+        A = rng.normal(size=(m, n)).round(3)
+        x0 = rng.uniform(-1, 1, size=n)
+        b = A @ x0 + rng.uniform(0.1, 1.0, size=m)
+        bounds = [(-5.0, 5.0), (-4.0, 6.0), (-3.0, 3.5)]
+        alpha = rng.normal(size=n)
+        r = linprog(-alpha, A_ub=A, b_ub=b, bounds=bounds, method="highs")
+        assert r.status == 0
+        true = -r.fun
+        lam_lp = -np.asarray(r.ineqlin.marginals)
+        garbage = (
+            lam_lp,
+            lam_lp * 1.1,
+            lam_lp + rng.uniform(0, 0.1, size=m),
+            rng.uniform(-1, 1, size=m),
+            np.zeros(m),
+        )
+        for lam in garbage:
+            ub, unpaid = BH._exact_bound(alpha, A, b, bounds, lam)
+            assert ub is not None and not unpaid  # every column is boxed
+            assert isinstance(ub, Fraction)
+            # The LP's own value is within its tolerance of the true maximum.
+            assert float(ub) >= true - 1e-9 * (1 + abs(true))
+            n_valid += 1
+        ub, _ = BH._exact_bound(alpha, A, b, bounds, lam_lp)
+        if float(ub) <= true + 1e-7 * (1 + abs(true)):
+            n_tight += 1
+    assert n_valid == 300 and n_tight >= 50
+
+    # A column with no finite bound in the residual's direction cannot pay for it:
+    # the bound is withheld and the column named, never a finite guess.
+    A = np.array([[1.0, 1.0]])
+    ub, unpaid = BH._exact_bound(
+        np.array([1.0, 2.0]), A, np.array([1.0]), [(0.0, None), (0.0, None)], np.array([1.0])
+    )
+    assert ub is None and set(unpaid) == {1}
+    ub, unpaid = BH._exact_bound(
+        np.array([1.0, 1.0]), A, np.array([1.0]), [(0.0, None), (0.0, None)], np.array([1.0])
+    )
+    assert ub == 1 and not unpaid
+
+
+def test_infeasible_option_is_skipped_only_with_a_farkas_certificate():
+    m = dm.Model("farkas")
+    x = m.continuous("x", lb=0.0, ub=100.0)
+    y = m.binary("y", shape=(2,))
+    # Option 0 asks x >= 60 and x <= 50: empty. Option 1: x in [0, 100].
+    m.subject_to(x >= 60.0 * y[0])
+    m.subject_to(x <= 50.0 * y[0] + 100.0 * y[1])
+    m.subject_to(y[0] + y[1] <= 1)
+    m.minimize(x)
+    blocks, rows, (_cols, lb, ub), _rep = BH.find_blocks(m)
+    assert len(blocks) == 1
+    L = BH._local(blocks[0], rows, lb, ub)
+    opts = BH._widened_options(L)
+    flags = [o.proven_empty() for o in opts]
+    assert flags == [True, False, False], flags  # option 0, option 1, off state
+
+
+def test_wrong_lp_multipliers_cannot_produce_an_invalid_row(monkeypatch):
+    """The LP is only a hint. Hand the certifier garbage multipliers and no basis:
+    every row that survives must still hold at every exact feasible point."""
+    rng = np.random.default_rng(3)
+    real = BH._LP.solve_with_duals
+
+    def lying(self, c):
+        st, fun, x, y = real(self, c)
+        self.last_basis = None
+        if y is not None:
+            y = y * rng.uniform(0.0, 2.0, size=y.shape) - rng.uniform(0, 0.5, size=y.shape)
+        return st, fun, x, y
+
+    monkeypatch.setattr(BH._LP, "solve_with_duals", lying)
+    m = _unit_model()
+    cuts, _rep = BH.compute_hull_cuts(m)
+    A, b = _cut_matrix(cuts, 4)
+    n_points = 0
+    for (lo, hi), a, ys in (((0, 50), 0.80, (1, 0)), ((0, 175), 0.85, (0, 1)), ((0, 0), 0, (0, 0))):
+        for x in np.linspace(lo, hi, 51):
+            p = np.array([x, a * x, *ys], dtype=float)
+            assert np.all(A @ p <= b), "a row certified from wrong multipliers is invalid"
+            n_points += 1
+    assert n_points == 153
+
+
 def test_truly_unbounded_option_is_skipped():
     m = dm.Model("free")
     x = m.continuous("x", lb=0.0)
@@ -250,6 +346,8 @@ def test_rsyn0805m_relaxation_and_flagged_solve(monkeypatch):
     n_rows = len(m._constraints)
     new, rep = BH.add_hull_cuts(m)
     assert rep.n_blocks == 9 and rep.n_cuts > 0
+    # Every pool row is proven: the exact certificate drops none of the 49.
+    assert rep.n_pool == 49
     assert len(m._constraints) == n_rows, "the caller's model must not be mutated"
     assert len(new._constraints) == n_rows + rep.n_cuts
 
@@ -288,3 +386,60 @@ def test_separation_adds_nothing_when_the_model_already_implies_the_pool():
     new, rep = BH.add_hull_cuts(m)
     assert rep.n_pool > 0 and rep.n_rounds == 1
     assert rep.n_cuts == 0 and new is m
+
+
+def test_dense_multiplier_fit_terminates_on_a_rank_deficient_system():
+    """Found while measuring #2588: SciPy's default ``lsq_linear`` (``trf``) never
+    returned on this system (the active-set stationarity fit of ``rsyn0805m``'s
+    continuous relaxation with its hull rows; 170 x 134, rank 129, residual ~0):
+    ``trf_linear.backtracking`` halves the step with no floor and loops forever once
+    it underflows. ``bounded_least_squares`` uses ``bvls`` for a dense system."""
+    import time
+
+    import scipy.sparse as sp
+    from discopt._dual_recovery import bounded_least_squares
+
+    d = np.load(DATA / "lsq_trf_hang.npz")
+    A = sp.csr_matrix((d["data"], d["indices"], d["indptr"]), shape=tuple(d["shape"])).toarray()
+    assert A.shape == (170, 134) and np.linalg.matrix_rank(A) == 129
+    t0 = time.perf_counter()
+    fit = bounded_least_squares(A, d["b"], d["lo"], d["hi"])
+    assert time.perf_counter() - t0 < 10.0
+    assert np.all(fit.x >= d["lo"]) and np.all(fit.x <= d["hi"])
+    assert float(np.max(np.abs(A @ fit.x - d["b"]))) < 1e-8
+
+
+def test_work_budget_is_deterministic_and_truncates():
+    """#912: the pool's work is an LP-solve count, not a clock. The same budget
+    gives the same rows on any machine; a smaller one stops early and keeps only
+    rows already proven."""
+    from discopt.modeling.core import from_nl
+
+    m = from_nl(str(RSYN))
+    full, rep_full = BH.compute_hull_cuts(m)
+    assert not rep_full.abandoned and rep_full.n_lp_solves > 0
+    budget = rep_full.n_lp_solves // 3
+    a, rep_a = BH.compute_hull_cuts(m, max_lp_solves=budget)
+    b, rep_b = BH.compute_hull_cuts(m, max_lp_solves=budget)
+    assert rep_a.abandoned and 0 < len(a) < len(full)
+    assert a == b and rep_a.n_lp_solves == rep_b.n_lp_solves
+    assert set(a) <= set(full)
+
+
+def test_relaxation_hint_warm_starts_only_the_root_relaxation():
+    from discopt.modeling.core import from_nl
+    from discopt.solvers.oa import _decompose_model, _root_relaxation_start
+
+    m = from_nl(str(RSYN))
+    new, rep = BH.add_hull_cuts(m)
+    assert rep.n_cuts > 0 and rep.n_rounds >= 1
+    hint = getattr(new, BH.RELAXATION_HINT)
+    assert not hasattr(m, BH.RELAXATION_HINT), "the caller's model must not be touched"
+    d = _decompose_model(new)
+    assert hint.shape == d.lb.shape
+    got = _root_relaxation_start(new, None, d)
+    assert np.array_equal(got, np.clip(hint, d.lb, d.ub))
+    user = np.zeros_like(hint)
+    assert _root_relaxation_start(new, user, d) is user, "the caller's point wins"
+    setattr(new, BH.RELAXATION_HINT, hint[:-1])
+    assert _root_relaxation_start(new, None, d) is None, "a mis-shaped hint is ignored"

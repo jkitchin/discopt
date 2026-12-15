@@ -37,14 +37,15 @@ computed once and re-indexed):
    :data:`FEAS_TOL` (relative to ``max(1, |rhs|)``), every column bound by the same,
    the option's selector in ``[1 - INT_TOL, 1]`` and the others in
    ``[0, INT_TOL]``. A point the solver accepts within those tolerances lies in one
-   of these sets, so it satisfies the row. Step 2's floating-point error can
-   therefore cost tightness, never validity.
+   of these sets, so it satisfies the row.
 
-Soundness status (read before graduating the flag): step 4's maxima are LP
-optima from HiGHS (via ``scipy.optimize.linprog``), padded by
-``LP_MARGIN * (1 + |rhs|)``. They are not certified by exact nonnegative
-multipliers, which is what the issue asks for before such rows ship by default.
-That certificate is the open item listed in ``docs/dev/flag-retirement-audit.md``.
+Soundness: each right-hand side is **proven**, not estimated. An LP over each
+option supplies multipliers, and :func:`_exact_bound` turns any
+nonnegative multipliers into an upper bound by weak duality evaluated in exact
+rational arithmetic and rounded up; an option the LP calls infeasible is skipped
+only with a Farkas certificate checked the same way. A wrong or inexact LP answer
+can therefore cost a row (it is dropped when no proof is found) or tightness,
+never validity. Step 2's floating-point geometry only proposes directions.
 
 Default **OFF** (``DISCOPT_BIGM_HULL_CUTS=1`` turns it on). Entry experiment and
 measurements: ``docs/dev/performance-plan.md`` §158.
@@ -85,8 +86,6 @@ MAX_CUTS_PER_BLOCK = 32
 FEAS_TOL = 1e-6
 #: Selector integrality tolerance (discopt's integrality tolerance is 1e-5).
 INT_TOL = 1e-5
-#: Relative pad on every recomputed right-hand side, for the LP's own tolerances.
-LP_MARGIN = 1e-7
 #: A candidate must cut the block relaxation by more than this (relative).
 MIN_VIOLATION = 1e-6
 #: Separation rounds (relaxation solves) at most; each adds the violated pool rows.
@@ -97,16 +96,15 @@ SEPARATION_TOL = 1e-6
 _INF = 1e19
 
 
-def wall_cap(time_limit: Optional[float]) -> float:
-    """Seconds the pass may spend: 20% of ``time_limit``, at least 1 s, at most 30 s.
+#: Work budget of one pass, in LP solves (deterministic, #912: a clock may decide
+#: when the *solve* stops, never how much work a stage does). Measured over 251
+#: MINLPLib models (the rsyn/syn/batchs/clay/slay families and the in-repo corpus):
+#: median 1,250 among those with a block, max 11,370 (``rsyn0840m04m``, 2.6 s),
+#: so it never binds there; it stops a pathological model, keeping the rows built.
+MAX_LP_SOLVES = 50_000
 
-    Measured on the slowest rsyn instance (rsyn0840m04m): the row pool 2.4 s, each
-    relaxation solve 2.4 s (5.5 s once rows are added). Past the cap the pass keeps
-    the rows it has already selected; each is valid on its own.
-    """
-    if time_limit is None or not np.isfinite(time_limit):
-        return 30.0
-    return float(min(max(0.2 * float(time_limit), 1.0), 30.0))
+#: LP solves so far in the current pass (reset by :func:`compute_hull_cuts`).
+_LP_SOLVES = [0]
 
 
 def enabled() -> bool:
@@ -137,6 +135,8 @@ class HullReport:
     n_pool: int = 0
     #: Relaxation solves the separation loop ran.
     n_rounds: int = 0
+    #: LP solves the pool computation ran (its deterministic work measure).
+    n_lp_solves: int = 0
     skipped: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     abandoned: bool = False
     seconds: float = 0.0
@@ -368,6 +368,10 @@ class _LP:
         h = hp.Highs()
         h.setOptionValue("output_flag", False)
         h.setOptionValue("presolve", "off")
+        # Tight dual feasibility: the exact verification below needs a basis whose
+        # multipliers are dual feasible, not merely within 1e-7 (see _certify).
+        h.setOptionValue("dual_feasibility_tolerance", 1e-10)
+        h.setOptionValue("primal_feasibility_tolerance", 1e-10)
         inf = hp.kHighsInf
         lo = np.array([-inf if b[0] is None else b[0] for b in bounds], dtype=float)
         hi = np.array([inf if b[1] is None else b[1] for b in bounds], dtype=float)
@@ -404,29 +408,60 @@ class _LP:
         self.all_idx = np.arange(self.n, dtype=np.int32)
 
     def solve(self, c) -> tuple[int, float, Optional[np.ndarray]]:
+        st, fun, x, _y = self.solve_with_duals(c)
+        return st, fun, x
+
+    def solve_with_duals(self, c) -> tuple[int, float, Optional[np.ndarray], Optional[np.ndarray]]:
+        """As :meth:`solve`, plus the row multipliers ``y`` of ``min c.x`` (rows in
+        ``A_ub``-then-``A_eq`` order; ``-y >= 0`` on an active ``<=`` row). Only a
+        hint: :func:`_exact_bound` proves whatever it is given, so a wrong sign
+        or an inexact value costs tightness, never validity."""
         c = np.asarray(c, dtype=float)
+        self.last_basis: Optional[tuple[list[int], list[int]]] = None
         if self.h is not None:
             from discopt._optional_highs import run_checked
 
             hp, h = self.hp, self.h
+            _LP_SOLVES[0] += 1
             h.changeColsCost(self.n, self.all_idx, c)
             run_checked(h)
             st = h.getModelStatus()
             if st == hp.HighsModelStatus.kOptimal:
-                x = np.array(h.getSolution().col_value, dtype=float)
-                return 0, float(h.getInfo().objective_function_value), x
+                sol = h.getSolution()
+                x = np.array(sol.col_value, dtype=float)
+                y = np.array(sol.row_dual, dtype=float)
+                basis = h.getBasis()
+                basic = hp.HighsBasisStatus.kBasic
+                self.last_basis = (
+                    (
+                        [i for i, st_i in enumerate(basis.col_status) if st_i == basic],
+                        [k for k, st_k in enumerate(basis.row_status) if st_k != basic],
+                    )
+                    if basis.valid
+                    else None
+                )
+                return 0, float(h.getInfo().objective_function_value), x, y
             if st == hp.HighsModelStatus.kInfeasible:
-                return 2, np.inf, None
+                return 2, np.inf, None, None
             if st == hp.HighsModelStatus.kUnbounded:
-                return 3, -np.inf, None
+                return 3, -np.inf, None, None
             # kUnboundedOrInfeasible and the rest: ask the stateless route.
         r = _linprog(c, *self.args)
-        return int(r.status), (float(r.fun) if r.status == 0 else np.nan), r.x
+        if r.status != 0:
+            return int(r.status), np.nan, None, None
+        parts = []
+        if getattr(r, "ineqlin", None) is not None and len(r.ineqlin.marginals):
+            parts.append(np.asarray(r.ineqlin.marginals, dtype=float))
+        if getattr(r, "eqlin", None) is not None and len(r.eqlin.marginals):
+            parts.append(np.asarray(r.eqlin.marginals, dtype=float))
+        y = np.concatenate(parts) if parts else np.zeros(0)
+        return 0, float(r.fun), r.x, y
 
 
 def _linprog(c, A_ub, b_ub, A_eq, b_eq, bounds):
     from scipy.optimize import linprog
 
+    _LP_SOLVES[0] += 1
     return linprog(
         c,
         A_ub=A_ub if A_ub is not None and len(A_ub) else None,
@@ -614,25 +649,248 @@ def _box(L: _LocalBlock, widen: float, j: Optional[int], relaxed_y: bool):
     return out
 
 
-def _widened_option_lps(L: _LocalBlock) -> list[_LP]:
-    """One LP per option over its tolerance-widened set (see the module docstring)."""
-    A_ub, b_ub, _, _ = _split(L, widen=FEAS_TOL)
-    return [_LP(A_ub, b_ub, None, None, _box(L, FEAS_TOL, j, relaxed_y=False)) for j in _options(L)]
+def _finite(v: Any) -> bool:
+    return v is not None and bool(np.isfinite(v))
 
 
-def _certified_rhs(option_lps: list[_LP], alpha: np.ndarray) -> Optional[float]:
-    """``max alpha.p`` over the union of the tolerance-widened options, padded."""
-    best = -np.inf
-    for lp in option_lps:
-        st, fun, _x = lp.solve(-alpha)
-        if st == 2:
-            continue  # no accepted point selects this option
-        if st != 0:
-            return None
-        best = max(best, -fun)
-    if not np.isfinite(best):
+def _round_up(q: Any) -> float:
+    """The smallest float ``>= q`` (``q`` a :class:`fractions.Fraction`)."""
+    from fractions import Fraction
+
+    f = float(q)
+    if Fraction(f) < q:
+        f = float(np.nextafter(f, np.inf))
+    return f
+
+
+def _exact_bound(alpha, A, b, bounds, lam) -> tuple[Optional[Any], dict[int, Any]]:
+    """Weak duality in exact rational arithmetic.
+
+    For any ``lam >= 0`` and ``r = alpha - A^T lam``, every ``p`` with ``A p <= b``
+    and ``p`` in ``bounds`` has ``alpha.p = lam.(A p) + r.p <= lam.b +
+    sum_i max(r_i lo_i, r_i hi_i)``. Each product and sum is a
+    :class:`fractions.Fraction` of the float data as stored, so the bound holds
+    exactly, not to a tolerance (Neumaier and Shcherbina 2004 obtain the same with
+    directed rounding). ``lam`` may be inexact or wrong-signed; it is clipped to
+    ``lam >= 0`` and the residual pays for any error.
+
+    Returns ``(bound, {})``, or ``(None, unpaid)`` where ``unpaid`` maps each column
+    whose residual sign needs an infinite bound to that residual. ``alpha = 0``
+    gives a Farkas test: a bound below zero proves the set empty.
+    """
+    from fractions import Fraction
+
+    if isinstance(lam, dict):
+        lam_q = {int(k): v for k, v in lam.items() if v > 0}
+    elif lam is not None:
+        lam_q = {int(k): Fraction(float(lam[k])) for k in np.nonzero(np.asarray(lam) > 0)[0]}
+    else:
+        lam_q = {}
+    r = [Fraction(float(v)) for v in alpha]
+    total = Fraction(0)
+    for k, lk in lam_q.items():
+        total += lk * Fraction(float(b[k]))
+        row = A[k]
+        for i in np.nonzero(row)[0]:
+            r[i] -= lk * Fraction(float(row[i]))
+    unpaid: dict[int, Any] = {}
+    for i, ri in enumerate(r):
+        if ri == 0:
+            continue
+        lo, hi = bounds[i]
+        lim = hi if ri > 0 else lo
+        if not _finite(lim):
+            unpaid[i] = ri
+            continue
+        total += ri * Fraction(float(lim))
+    return (None, unpaid) if unpaid else (total, {})
+
+
+def _exact_solve(M: list[list[Any]], rhs: list[Any]) -> Optional[list[Any]]:
+    """A solution of ``M z = rhs`` in :class:`fractions.Fraction` (free unknowns
+    zero), or None if inconsistent. Gaussian elimination; the systems here are
+    tiny (at most ``MAX_CONT + MAX_OPTIONS`` equations)."""
+    if not M:
+        return []
+    ncol = len(M[0])
+    T = [list(row) + [v] for row, v in zip(M, rhs)]
+    piv_cols: list[int] = []
+    row = 0
+    for col in range(ncol):
+        p = next((i for i in range(row, len(T)) if T[i][col] != 0), None)
+        if p is None:
+            continue
+        T[row], T[p] = T[p], T[row]
+        pv = T[row][col]
+        T[row] = [v / pv for v in T[row]]
+        for i in range(len(T)):
+            if i != row and T[i][col] != 0:
+                f = T[i][col]
+                T[i] = [vi - f * vr for vi, vr in zip(T[i], T[row])]
+        piv_cols.append(col)
+        row += 1
+        if row == len(T):
+            break
+    if any(T[i][ncol] != 0 for i in range(row, len(T))):
         return None
-    return best + LP_MARGIN * (1.0 + abs(best))
+    z = [T[0][ncol] * 0] * ncol
+    for i, col in enumerate(piv_cols):
+        z[col] = T[i][ncol]
+    return z
+
+
+def _basis_multipliers(alpha, A, basis) -> Optional[dict[int, Any]]:
+    """The LP's optimal basis, re-solved in exact arithmetic: multipliers on the
+    nonbasic (active) rows with ``alpha_i = sum_k lam_k A[k, i]`` exactly on every
+    basic column, so no rounding residual is left on a basic column (where an
+    unbounded column normally sits)."""
+    from fractions import Fraction
+
+    if A is None or basis is None:
+        return None
+    basic_cols, active_rows = basis
+    if not active_rows:
+        return None
+    M = [[Fraction(float(A[k][i])) for k in active_rows] for i in basic_cols]
+    lam = _exact_solve(M, [Fraction(float(alpha[i])) for i in basic_cols])
+    if lam is None:
+        return None
+    return {k: v for k, v in zip(active_rows, lam)}
+
+
+class _Option:
+    """One option's tolerance-widened set ``{A p <= b, p in bounds}`` (see the
+    module docstring) with an LP over it and, once settled, whether it is
+    *proven* empty."""
+
+    def __init__(self, L: _LocalBlock, j: Optional[int]) -> None:
+        self.A, self.b, _, _ = _split(L, widen=FEAS_TOL)
+        self.bounds = _box(L, FEAS_TOL, j, relaxed_y=False)
+        self.lp = _LP(self.A, self.b, None, None, self.bounds)
+        self._empty: Optional[bool] = None
+        self._settled = False
+
+    def proven_empty(self) -> Optional[bool]:
+        """True if a Farkas certificate proves the set empty, False if an LP found
+        a point in it, None if neither could be established."""
+        if self._settled:
+            return self._empty
+        self._settled = True
+        st, _fun, _x = self.lp.solve(np.zeros(len(self.bounds)))
+        if st == 0:
+            self._empty = False
+            return False
+        if st != 2 or self.A is None:
+            return None
+        # Phase 1, min t st A p - t <= b, t >= 0: its row multipliers are the
+        # Farkas multipliers of the original system.
+        m = self.A.shape[0]
+        A1 = np.hstack([self.A, -np.ones((m, 1))])
+        lp1 = _LP(A1, self.b, None, None, list(self.bounds) + [(0.0, None)])
+        c = np.zeros(A1.shape[1])
+        c[-1] = 1.0
+        st1, fun1, _x1, y = lp1.solve_with_duals(c)
+        if st1 != 0 or y is None or not fun1 > 0:
+            return None
+        zero = np.zeros(self.A.shape[1])
+        for lam in (np.maximum(0.0, -y), np.maximum(0.0, y)):
+            ub, _unpaid = _exact_bound(zero, self.A, self.b, self.bounds, lam)
+            if ub is not None and ub < 0:
+                self._empty = True
+                return True
+        return None
+
+    def bound(self, alpha: np.ndarray) -> tuple[bool, Optional[Any], dict[int, Any]]:
+        """``(resolved, bound, unpaid)``: a proven upper bound on ``max alpha.p``
+        (a Fraction), or the unpaid residuals of the best multipliers found.
+        ``resolved`` is False when the LP itself gave no answer."""
+        st, _fun, _x, y = self.lp.solve_with_duals(-alpha)
+        if st != 0 or y is None:
+            return False, None, {}
+        cands: list[Any] = []
+        exact = _basis_multipliers(alpha, self.A, self.lp.last_basis)
+        if exact is not None:
+            cands.append(exact)
+        cands += [np.maximum(0.0, -y), np.maximum(0.0, y)]
+        best = None
+        first_unpaid: Optional[dict[int, Any]] = None
+        for lam in cands:
+            ub, unpaid = _exact_bound(alpha, self.A, self.b, self.bounds, lam)
+            if ub is not None:
+                best = ub if best is None or ub < best else best
+            elif first_unpaid is None:
+                first_unpaid = unpaid
+        if best is not None:
+            return True, best, {}
+        return True, None, first_unpaid or {}
+
+
+def _widened_options(L: _LocalBlock) -> list[_Option]:
+    return [_Option(L, j) for j in _options(L)]
+
+
+#: Rounds of coefficient tilting :func:`_certify` tries before giving up on a row.
+MAX_TILT_ROUNDS = 8
+#: A row whose coefficients would tilt by more than this (relative to its largest
+#: coefficient) is dropped instead: the tilt pays for the LP basis's dual
+#: infeasibility, which HiGHS keeps below its 1e-7 dual feasibility tolerance.
+MAX_TILT = 1e-6
+
+
+def _certify(options: list[_Option], alpha: np.ndarray) -> Optional[tuple[np.ndarray, float]]:
+    """A row ``alpha'.p <= rhs`` valid on the union of the tolerance-widened
+    options, with ``rhs`` *proven*: each option is proven empty (Farkas) or bounded
+    by :func:`_exact_bound`. None if no proof is found.
+
+    ``alpha'`` is ``alpha`` *tilted*: the exact residual of the LP's multipliers can
+    be nonzero on a column with no finite bound in that direction (a degenerate
+    optimum leaves 1e-17 after rounding; a basis within HiGHS's dual feasibility
+    tolerance leaves up to about 1e-10), and no bound can pay for it. Moving that
+    coefficient by the residual, rounded away from the infinite side, zeroes or
+    flips it, so the row is provable again; the LP is then re-solved with the
+    tilted row. A total tilt above :data:`MAX_TILT` drops the row. The tilted row
+    is the row the model receives, and it is proven as stored.
+    """
+    a = np.array(alpha, dtype=float)
+    scale = float(np.max(np.abs(a))) if a.size else 1.0
+    for _round in range(MAX_TILT_ROUNDS):
+        if float(np.max(np.abs(a - alpha))) > MAX_TILT * scale:
+            return None
+        best = None
+        need: dict[int, Any] = {}
+        for opt in options:
+            empty = opt.proven_empty()
+            if empty is None:
+                return None
+            if empty:
+                continue
+            resolved, ub, unpaid = opt.bound(a)
+            if not resolved:
+                return None
+            if ub is None:
+                if not unpaid:
+                    return None
+                for i, ri in unpaid.items():
+                    prev = need.get(i)
+                    if prev is not None and (prev > 0) != (ri > 0):
+                        return None  # one option wants it lower, another higher
+                    if prev is None or abs(ri) > abs(prev):
+                        need[i] = ri
+            elif best is None or ub > best:
+                best = ub
+        if not need:
+            return (a, _round_up(best)) if best is not None else None
+        from fractions import Fraction
+
+        for i, ri in need.items():
+            target = Fraction(float(a[i])) - ri
+            v = float(target)
+            if ri > 0 and Fraction(v) > target:
+                v = float(np.nextafter(v, -np.inf))
+            elif ri < 0 and Fraction(v) < target:
+                v = float(np.nextafter(v, np.inf))
+            a[i] = v
+    return None
 
 
 def _block_relaxation_lp(L: _LocalBlock) -> _LP:
@@ -687,15 +945,16 @@ def block_cuts(L: _LocalBlock) -> tuple[list[tuple[np.ndarray, float]], Optional
             scored.append((viol, alpha))
     scored.sort(key=lambda t: -t[0])
     cuts = []
-    option_lps = _widened_option_lps(L) if scored else []
+    options = _widened_options(L) if scored else []
     for _viol, alpha in scored[:MAX_CUTS_PER_BLOCK]:
-        rhs = _certified_rhs(option_lps, alpha)
-        if rhs is None:
+        row = _certify(options, alpha)
+        if row is None:
             continue
+        alpha_c, rhs = row
         # The vertices are points of the exact options: a row they violate is wrong.
-        if float(np.max(P @ alpha)) > rhs:
+        if float(np.max(P @ alpha_c)) > rhs:
             return [], "certification_contradicts_vertices"
-        cuts.append((alpha, rhs))
+        cuts.append((alpha_c, rhs))
     return cuts, None if cuts else "no_cut_beyond_relaxation"
 
 
@@ -708,26 +967,29 @@ def compute_hull_cuts(
     model: Any,
     *,
     deadline: Optional[Callable[[], bool]] = None,
-    max_seconds: Optional[float] = None,
+    max_lp_solves: int = MAX_LP_SOLVES,
 ) -> tuple[list[HullCut], HullReport]:
     """All hull cuts for ``model``'s selector blocks, on its flat columns.
 
-    ``deadline`` (the solve's abandon hook) and ``max_seconds`` are checked once per
-    block. Stopping early keeps the cuts already computed: each row is valid on its
-    own, so a partial set is a weaker relaxation, never an unsound one.
+    Checked before each block that is not a cache hit: ``deadline`` (the solve's
+    abandon hook: *when* the solve stops) and the deterministic work budget
+    ``max_lp_solves`` (*how much* this stage does, the same on every machine,
+    #912). Stopping early keeps the cuts already computed: each row is valid on
+    its own, so a partial set is a weaker relaxation, never an unsound one.
     """
     t0 = time.perf_counter()
+    _LP_SOLVES[0] = 0
     blocks, rows, (_cols, lb, ub), rep = find_blocks(model)
     cache: dict[tuple, tuple[list[tuple[np.ndarray, float]], Optional[str]]] = {}
     cuts: list[HullCut] = []
     for blk in blocks:
-        if (deadline is not None and deadline()) or (
-            max_seconds is not None and time.perf_counter() - t0 > max_seconds
+        L = _local(blk, rows, lb, ub)
+        sig = _signature(L)
+        if sig not in cache and (
+            (deadline is not None and deadline()) or _LP_SOLVES[0] >= max_lp_solves
         ):
             rep.abandoned = True
             break
-        L = _local(blk, rows, lb, ub)
-        sig = _signature(L)
         # The signature sorts rows, so a cache hit may list them in another order;
         # the cuts are in (V, group) coordinates, which the signature fixes.
         if sig not in cache:
@@ -749,6 +1011,7 @@ def compute_hull_cuts(
             )
     rep.n_distinct = len(cache)
     rep.n_cuts = len(cuts)
+    rep.n_lp_solves = _LP_SOLVES[0]
     rep.seconds = time.perf_counter() - t0
     rep.skipped = dict(rep.skipped)
     return cuts, rep
@@ -773,19 +1036,25 @@ def _with_rows(model: Any, cols: list[Any], cuts: list[HullCut]) -> Any:
     return new_model
 
 
-def _relaxation_point(model: Any, max_wall: float) -> Optional[np.ndarray]:
+def _relaxation_point(
+    model: Any, max_wall: Optional[float], start: Optional[np.ndarray] = None
+) -> Optional[np.ndarray]:
     """The continuous relaxation's solution (integrality dropped), or None.
 
     The same solve the convex-MINLP route starts from (``oa._decompose_model`` +
     ``oa._solve_nlp_relaxation``). On a nonconvex model it is a local solution; the
     point only *selects* rows (each row is valid by construction), so a local point
-    can cost strength, never soundness.
+    can cost strength, never soundness. ``start`` warm-starts the interior point
+    method (the previous round's point: measured 2.4 to 0.5 s on rsyn0830m03m).
     """
     from discopt.solvers.oa import _decompose_model, _solve_nlp_relaxation
 
     decomp = _decompose_model(model)
+    x0 = None
+    if start is not None and np.shape(start) == np.shape(decomp.lb):
+        x0 = np.clip(np.asarray(start, dtype=float), decomp.lb, decomp.ub)
     x, _obj = _solve_nlp_relaxation(
-        decomp.evaluator, decomp.lb, decomp.ub, "ipm", max_wall_time=max_wall
+        decomp.evaluator, decomp.lb, decomp.ub, "ipm", initial_point=x0, max_wall_time=max_wall
     )
     if x is None:
         return None
@@ -802,11 +1071,17 @@ def _violated(cuts: list[HullCut], x: np.ndarray) -> list[int]:
     return out
 
 
+#: Attribute the pass sets on the model it returns: its last relaxation point,
+#: a warm start for the route's own root relaxation solve (a hint only).
+RELAXATION_HINT = "_relaxation_warm_start"
+
+
 def add_hull_cuts(
     model: Any,
     *,
     deadline: Optional[Callable[[], bool]] = None,
-    max_seconds: Optional[float] = None,
+    solve_deadline: Optional[float] = None,
+    max_lp_solves: int = MAX_LP_SOLVES,
     separate: bool = True,
 ) -> tuple[Any, HullReport]:
     """Return ``model`` with hull rows appended, or ``model`` itself if none.
@@ -821,17 +1096,29 @@ def add_hull_cuts(
     With no relaxation point the pass adds nothing (``no_relaxation_point``).
     ``separate=False`` adds the whole pool (tests, and the measurement above).
 
+    Each round's relaxation solve is warm-started from the previous point, and
+    the last point is left on the returned model as :data:`RELAXATION_HINT`, which
+    the convex-MINLP route uses to warm-start its own root relaxation (it solves
+    the model with every chosen row, which no round here has solved). A hint
+    changes where an interior point method starts, never what is valid.
+
+    ``deadline`` is the solve's abandon hook and ``solve_deadline`` its absolute
+    end (``time.perf_counter()`` scale); a relaxation solve may use all of what is
+    left, never a carved fraction (#912). The pool's work is bounded by
+    ``max_lp_solves``.
+
     A shallow copy with a fresh ``_constraints`` list, as the other pre-solve
     rewrites build it (``soc_rewrite``, ``objective_epigraph``): the caller's model
     and its constraint objects are never mutated, and the variables are shared, so
     the solution vector keeps its layout.
     """
     t0 = time.perf_counter()
-    pool, rep = compute_hull_cuts(model, deadline=deadline, max_seconds=max_seconds)
+    pool, rep = compute_hull_cuts(model, deadline=deadline, max_lp_solves=max_lp_solves)
     rep.n_pool = len(pool)
     if not pool:
         return model, rep
     cols, *_ = _flat_columns(model)
+    last_x: Optional[np.ndarray] = None
     if not separate:
         chosen = pool
     else:
@@ -839,20 +1126,21 @@ def add_hull_cuts(
         taken: set[int] = set()
         current = model
         for _round in range(MAX_SEPARATION_ROUNDS):
-            spent = time.perf_counter() - t0
-            if (deadline is not None and deadline()) or (
-                max_seconds is not None and spent > max_seconds
-            ):
+            if deadline is not None and deadline():
                 rep.abandoned = True
                 break
-            budget = 30.0 if max_seconds is None else max(0.5, max_seconds - spent)
-            x = _relaxation_point(current, budget)
+            left = None if solve_deadline is None else solve_deadline - time.perf_counter()
+            if left is not None and left <= 0.0:
+                rep.abandoned = True
+                break
+            x = _relaxation_point(current, left, start=last_x)
             if x is None or x.size < len(cols):
                 if _round == 0:
                     rep.skipped["no_relaxation_point"] = (
                         rep.skipped.get("no_relaxation_point", 0) + 1
                     )
                 break
+            last_x = x
             new = [i for i in _violated(pool, x[: len(cols)]) if i not in taken]
             rep.n_rounds += 1
             if not new:
@@ -864,20 +1152,24 @@ def add_hull_cuts(
     rep.seconds = time.perf_counter() - t0
     rep.skipped = dict(rep.skipped)
     logger.info(
-        "bigm hull: %d of %d pool row(s) on %d of %d block(s) (%d distinct), "
-        "%d round(s), %.2fs; skipped %s",
+        "bigm hull: %d of %d pool row(s) on %d of %d block(s) (%d distinct, %d LP "
+        "solves), %d round(s), %.2fs; skipped %s",
         rep.n_cuts,
         rep.n_pool,
         rep.n_blocks_with_cuts,
         rep.n_blocks,
         rep.n_distinct,
+        rep.n_lp_solves,
         rep.n_rounds,
         rep.seconds,
         rep.skipped,
     )
     if not chosen:
         return model, rep
-    return _with_rows(model, cols, chosen), rep
+    out = _with_rows(model, cols, chosen)
+    if last_x is not None:
+        setattr(out, RELAXATION_HINT, last_x)
+    return out, rep
 
 
 def strip_duals(result: Any) -> None:
@@ -899,6 +1191,6 @@ __all__ = [
     "compute_hull_cuts",
     "enabled",
     "strip_duals",
-    "wall_cap",
+    "RELAXATION_HINT",
     "find_blocks",
 ]
