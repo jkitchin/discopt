@@ -4920,7 +4920,7 @@ def _master_row_scale_enabled() -> bool:
     column ``s``, and an OA tangent's genuine coefficient on ``s`` was -1.3e-6, a
     1.9e-11 ratio. Divided by ``2**16`` the row holds 1.03 there and the ratio is
     1.3e-6; the replayed master then certifies (with
-    ``DISCOPT_MILP_TINY_ENTRY_CUTOFF`` for the separate roundoff entry).
+    ``DISCOPT_MILP_NOISE_RELAX_CUTOFF`` for the separate roundoff entry).
 
     **Why exact.** Multiplying a row and its right-hand side by ``2**-k`` changes
     no bit of the feasible set. Only rows whose largest entry exceeds 2 are scaled,

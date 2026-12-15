@@ -6640,11 +6640,7 @@ pub fn solve_milp_node_hooked(
             &mut reduced_infeasible,
         ) {
             crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
-            if unscalable
-                && !tiny_entries_settled_under_cutoff(
-                    &prep.csc, m, n, l, u, b, c, obj_const, opts, &res,
-                )
-            {
+            if unscalable {
                 // Counted for the top-level solve only (see below).
                 if MILP_DEPTH.with(|d| d.get()) == 0 {
                     crate::profile::incr(crate::profile::Ctr::MilpTinyEntryDecert);
@@ -6669,8 +6665,6 @@ pub fn solve_milp_node_hooked(
     // Kept for the unbounded check below (the search consumes and extends the matrix).
     let top_level = MILP_DEPTH.with(|d| d.get()) == 0;
     let csc_orig = (top_level && !opts.integer_cols.is_empty()).then(|| prep.csc.clone());
-    // The caller's rows, for the cutoff-scoped re-test of the #1296 gate below.
-    let csc_gate = (unscalable && tiny_entry_cutoff_enabled()).then(|| prep.csc.clone());
     let mut res = solve_milp_node_search_sym(
         prep.csc, m, n, c, l, u, b, obj_const, opts, hook, lazy, node,
     );
@@ -6684,10 +6678,7 @@ pub fn solve_milp_node_hooked(
         crate::profile::Ctr::MilpNoiseEntriesRelaxedMasked,
         n_relaxed_masked,
     );
-    let settled = csc_gate.as_ref().is_some_and(|g| {
-        tiny_entries_settled_under_cutoff(g, m, n, l, u, b, c, obj_const, opts, &res)
-    });
-    if unscalable && !settled {
+    if unscalable {
         // The counter describes the top-level solve: a nested sub-MIP (a root
         // heuristic) on the same rows withdraws its own certificate too, but counting
         // it reported 2 decertifications for one solve (measured on the #1537
@@ -8434,77 +8425,70 @@ fn has_unscalable_tiny_entry(
 
 #[cfg(test)]
 thread_local! {
-    /// Tests pin `DISCOPT_MILP_TINY_ENTRY_CUTOFF` without touching the process
+    /// Tests pin `DISCOPT_MILP_NOISE_RELAX_CUTOFF` without touching the process
     /// environment (tests run in parallel).
-    static FORCE_TINY_ENTRY_CUTOFF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FORCE_NOISE_RELAX_CUTOFF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DISCOPT_MILP_TINY_ENTRY_CUTOFF` (read per call, garbage refused): whether the
-/// #1296 gate is re-tested over the cutoff box before it withdraws a certificate
-/// (see [`tiny_entries_settled_under_cutoff`]). **Default OFF** (it changes which
-/// results are certified, CLAUDE.md §5) until its corpus panel; flag-retirement
-/// audit row.
-fn tiny_entry_cutoff_enabled() -> bool {
+/// `DISCOPT_MILP_NOISE_RELAX_CUTOFF` (read per call, garbage refused): whether the
+/// #2107 noise relaxation may measure a noise entry's reach over the box implied
+/// under a seeded incumbent's cutoff (see [`cutoff_gate_box`]). **Default OFF**
+/// (bound-changing, CLAUDE.md section 5) until its corpus panel;
+/// flag-retirement audit row.
+fn noise_relax_cutoff_enabled() -> bool {
     #[cfg(test)]
-    if let Some(v) = FORCE_TINY_ENTRY_CUTOFF.with(|f| f.get()) {
+    if let Some(v) = FORCE_NOISE_RELAX_CUTOFF.with(|f| f.get()) {
         return v;
     }
-    match std::env::var("DISCOPT_MILP_TINY_ENTRY_CUTOFF") {
+    match std::env::var("DISCOPT_MILP_NOISE_RELAX_CUTOFF") {
         Err(_) => false,
         Ok(v) => {
             match v.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => true,
                 "0" | "false" | "no" | "off" | "" => false,
                 other => {
-                    panic!("DISCOPT_MILP_TINY_ENTRY_CUTOFF={other:?} is not recognized (expected 1 or 0)")
+                    panic!("DISCOPT_MILP_NOISE_RELAX_CUTOFF={other:?} is not recognized (expected 1 or 0)")
                 }
             }
         }
     }
 }
 
-/// Whether every entry the #1296 gate flagged is harmless over the region the
-/// result's claims are about (#2591).
+/// The box FBBT implies from the rows plus the cutoff `c x <= U` of a seeded
+/// incumbent, intersected with `(gl, gu)`; `None` without a seed that validates
+/// on these rows, or when the box comes out empty (#2591).
 ///
-/// The gate asks whether an entry the LP cannot see, `a_ij x_j`, can move its row
-/// by more than [`TINY_ENTRY_ROW_TOL`] over the box. On an open column it always
-/// answers yes. But a dual bound `L` (and an `Optimal` verdict, which is `L` within
-/// the gap of the incumbent `U`) is a claim about the points with `c x < L <= U`
-/// only, and every such point lies in the box FBBT implies from the rows plus the
-/// cutoff `c x <= U` (rhs rounded up, bounds outward, as [`sepa_cutoff_box`]). The
-/// gate's own test over that box is therefore the same test on every point the
-/// certificate covers, and it passes or fails exactly as it does for a column
-/// whose declared box is that small. Points outside it have `c x > U`, where no
-/// claim is made.
+/// **Why it is a sound reach for [`relax_noise_entries`].** A relaxation built
+/// over this box keeps every point of the original that lies in it, at the same
+/// objective. Every original feasible point with `c x <= U` lies in it (FBBT is
+/// outward-rounded, the cutoff rhs is rounded up and widened). A point with
+/// `c x > U` cannot beat the seed, which the driver re-validates and keeps as the
+/// incumbent, so no claim the search makes about points below `U` loses one.
 ///
-/// Found on the #2591 sssd persp masters: an OA tangent of a convex row whose
-/// partial derivative in the service column `s` (declared `[0, inf)`) is zero
-/// came out as -5.55e-17. The cutoff box bounds `s` through the objective row,
-/// the entry's effect is ~1e-14, and the search that had closed its gap was
-/// otherwise reported uncertified. The #1296 witness (`x - 1e-11 y`,
-/// `y - 1e11 t`) still withdraws: the rows themselves bound `y` by 1e11, and the
-/// cutoff does not tighten it.
-///
-/// Requires an incumbent: with none there is no cutoff, and the gate stands.
+/// **What it replaces.** `DISCOPT_MILP_TINY_ENTRY_CUTOFF` re-tested the #1296
+/// gate over this box after the search and kept the certificate when the gate
+/// passed; it never removed the entry. That was unsound and is retired: on the
+/// sssd15-06persp OA master (-5.55e-17 in an OA tangent on the open service
+/// column `s`) the true optimum violates the row by 1.3e-17 in exact arithmetic,
+/// and the engine's outward-rounded but exact propagation divides that by the
+/// entry, deriving `s >= 0.92` against `s* = 0.69`. The search certified
+/// 539963.25 against a true optimum of 539635.47. A gate that is passed is not an
+/// entry that is gone; relaxing it removes the amplifier and widens the slack by
+/// the entry's whole effect, which the true optimum's 1.3e-17 fits inside.
 #[allow(clippy::too_many_arguments)]
-fn tiny_entries_settled_under_cutoff(
+fn cutoff_gate_box(
     csc: &SparseCols,
     m: usize,
     n: usize,
+    c: &[f64],
     l: &[f64],
     u: &[f64],
     b: &[f64],
-    c: &[f64],
-    obj_const: f64,
     opts: &MilpOptions,
-    res: &MilpResult,
-) -> bool {
-    if !tiny_entry_cutoff_enabled()
-        || !matches!(res.status, MilpStatus::Optimal | MilpStatus::Feasible)
-        || !res.obj.is_finite()
-    {
-        return false;
-    }
+    gl: &[f64],
+    gu: &[f64],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let seed = opts.initial_incumbent.as_ref()?;
     let ns = opts.n_struct.min(n);
     let mut is_int = vec![false; n];
     for &j in &opts.integer_cols {
@@ -8512,9 +8496,12 @@ fn tiny_entries_settled_under_cutoff(
             is_int[j] = true;
         }
     }
-    // The returned point's own value, recomputed (#1296): the cutoff is never
-    // tighter than a point that exists. An empty cutoff box would say no point
-    // beats `U`; it is not needed for that, and the gate stands.
+    let (_, sobj) = validate_seed_incumbent(seed, ns, &is_int, csc, b, c, l, u, m, n)?;
+    if !sobj.is_finite() {
+        return None;
+    }
+    // Widened past the recomputed value's rounding: only ever a larger box.
+    let rhs = add_up(sobj, 1e-9 * sobj.abs().max(1.0));
     let mut w = c.to_vec();
     w.resize(n, 0.0);
     let pr = fbbt_rows_with_row(
@@ -8526,18 +8513,17 @@ fn tiny_entries_settled_under_cutoff(
         b,
         &is_int,
         opts.simplex.tol,
-        Some((&w, sub_up(res.obj, obj_const))),
+        Some((&w, rhs)),
     );
     if pr.infeasible {
-        return false;
+        return None;
     }
-    let gl: Vec<f64> = (0..n).map(|j| pr.l[j].max(l[j])).collect();
-    let gu: Vec<f64> = (0..n).map(|j| pr.u[j].min(u[j])).collect();
-    let settled = !has_unscalable_tiny_entry(csc, m, n, &gl, &gu, b);
-    if settled && MILP_DEPTH.with(|d| d.get()) == 0 {
-        crate::profile::incr(crate::profile::Ctr::MilpTinyEntryCutoffKept);
+    let bl: Vec<f64> = (0..n).map(|j| pr.l[j].max(gl[j])).collect();
+    let bu: Vec<f64> = (0..n).map(|j| pr.u[j].min(gu[j])).collect();
+    if (0..n).any(|j| bl[j] > bu[j]) {
+        return None;
     }
-    settled
+    Some((bl, bu))
 }
 
 /// Row movement a noise-floor entry may cause before it withdraws a certificate:
@@ -8884,10 +8870,49 @@ fn prepare_entry(
     b: &[f64],
     opts: &MilpOptions,
 ) -> PreparedEntry {
+    let plain = prepare_entry_over(csc_w.clone(), m, n, c, l, u, b, opts, false);
+    // #2591: an entry the gate still withdraws on may be settled over the box a
+    // seeded incumbent's cutoff implies (`cutoff_gate_box`); a solve the gate
+    // passes is left exactly as it was.
+    if !plain.unscalable || !noise_relax_enabled() || !noise_relax_cutoff_enabled() {
+        return plain;
+    }
+    let cut = prepare_entry_over(csc_w, m, n, c, l, u, b, opts, true);
+    if cut.unscalable {
+        return plain;
+    }
+    if MILP_DEPTH.with(|d| d.get()) == 0 {
+        crate::profile::incr(crate::profile::Ctr::MilpNoiseRelaxCutoff);
+    }
+    cut
+}
+
+/// [`prepare_entry`] over the rows' implied box, or (`cutoff`) that box cut down
+/// by the seeded incumbent's cutoff ([`cutoff_gate_box`]).
+#[allow(clippy::too_many_arguments)]
+fn prepare_entry_over(
+    csc_w: SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &MilpOptions,
+    cutoff: bool,
+) -> PreparedEntry {
     // #1296: decided on the caller's rows, before any cut changes them, over the
     // box those rows imply (#2107; see `tiny_entry_gate_box`).
+    let box_of = |csc: &SparseCols, l: &[f64], u: &[f64]| {
+        let (gl, gu) = tiny_entry_gate_box(csc, m, n, l, u, b, opts);
+        if cutoff {
+            cutoff_gate_box(csc, m, n, c, l, u, b, opts, &gl, &gu).unwrap_or((gl, gu))
+        } else {
+            (gl, gu)
+        }
+    };
     let (mut gate_l, mut gate_u) = if noise_relax_enabled() {
-        tiny_entry_gate_box(&csc_w, m, n, l, u, b, opts)
+        box_of(&csc_w, l, u)
     } else {
         (l.to_vec(), u.to_vec())
     };
@@ -8903,7 +8928,7 @@ fn prepare_entry(
             n_relaxed = r.relaxed as u64;
             n_relaxed_masked = r.relaxed_by_mask as u64;
             csc_w = r.csc;
-            (gate_l, gate_u) = tiny_entry_gate_box(&csc_w, m, n, &r.l, &r.u, b, opts);
+            (gate_l, gate_u) = box_of(&csc_w, &r.l, &r.u);
             l_relaxed = Some(r.l);
             u_relaxed = Some(r.u);
         }
@@ -27537,11 +27562,12 @@ mod relaxable_rows_2223 {
     }
 }
 
-/// #2591 (`DISCOPT_MILP_TINY_ENTRY_CUTOFF`): the #1296 gate re-tested over the
-/// cutoff box. Every test pins the arm with the thread-local override and asserts
-/// the decertification / kept counters (CLAUDE.md §6).
+/// #2591 (`DISCOPT_MILP_NOISE_RELAX_CUTOFF`): the #2107 noise relaxation measured
+/// over a seeded incumbent's cutoff box. Every test pins the arm with the
+/// thread-local override and asserts the decertification / cutoff counters
+/// (CLAUDE.md section 6).
 #[cfg(test)]
-mod tiny_entry_cutoff_2591 {
+mod noise_relax_cutoff_2591 {
     use super::relaxable_rows_2223::opts;
     use super::*;
     use crate::lp::simplex::sparse::SparseCols;
@@ -27549,18 +27575,19 @@ mod tiny_entry_cutoff_2591 {
     struct Pin;
     impl Pin {
         fn set(on: bool) -> Self {
-            FORCE_TINY_ENTRY_CUTOFF.with(|f| f.set(Some(on)));
+            FORCE_NOISE_RELAX_CUTOFF.with(|f| f.set(Some(on)));
             Pin
         }
     }
     impl Drop for Pin {
         fn drop(&mut self) {
-            FORCE_TINY_ENTRY_CUTOFF.with(|f| f.set(None));
+            FORCE_NOISE_RELAX_CUTOFF.with(|f| f.set(None));
         }
     }
 
     /// Solve `dense` (columns: structurals then one slack per row) with the arm
-    /// pinned; returns the result and the (decertified, kept) counters.
+    /// pinned and `seed` as the initial incumbent; returns the result and the
+    /// (decertified, relaxed-over-cutoff) counters.
     #[allow(clippy::too_many_arguments)]
     fn run(
         on: bool,
@@ -27571,9 +27598,13 @@ mod tiny_entry_cutoff_2591 {
         l: &[f64],
         u: &[f64],
         b: &[f64],
-        o: &MilpOptions,
+        ns: usize,
+        ints: Vec<usize>,
+        seed: Option<Vec<f64>>,
     ) -> (MilpResult, u64, u64) {
         use crate::profile::{counter, Ctr};
+        let mut o = opts(ns, ints);
+        o.initial_incumbent = seed;
         let _pin = Pin::set(on);
         let _guard = crate::profile::test_guard();
         crate::profile::set_enabled(true);
@@ -27587,60 +27618,68 @@ mod tiny_entry_cutoff_2591 {
             u,
             b,
             0.0,
-            o,
+            &o,
             None,
         );
         let out = (
             counter(Ctr::MilpTinyEntryDecert),
-            counter(Ctr::MilpTinyEntryCutoffKept),
+            counter(Ctr::MilpNoiseRelaxCutoff),
         );
         crate::profile::set_enabled(false);
         (r, out.0, out.1)
     }
 
-    /// `min 0.5 x + s` s.t. `x + s >= 1` and `x - 5.55e-17 s <= 1`, x binary, `s`
-    /// declared `[0, inf)`: the second row carries an OA tangent's roundoff on a
-    /// column whose true partial derivative is zero (the sssd persp masters). No
-    /// row bounds `s` above, so the #1296 gate fires; the cutoff `0.5 x + s <= 0.5`
-    /// bounds it by 0.5, where the entry moves its row by ~3e-17. Optimum 0.5 at
-    /// `x = 1, s = 0`.
-    fn roundoff_on_open_column(on: bool) -> (MilpResult, u64, u64) {
-        let (m, n, ns) = (2, 4, 2);
+    /// `min 10 y + s` over `y` binary, `t in [0, 1]`, `s >= 0` open, with
+    /// `t - y - 5.55e-17 s <= -5.08e-17` and `s >= 0.5`: the first row is an OA
+    /// tangent whose partial in `s` (truly zero) and right-hand side (truly zero)
+    /// came out as roundoff, the sssd15-06persp master in miniature. The intended
+    /// optimum `y = t = 0, s = 0.5` violates that row by 2.3e-17 in exact
+    /// arithmetic, and exact propagation through the entry turns that into
+    /// `s >= 0.915`. Seed: `y = 1, t = 0, s = 0.5` (objective 10.5).
+    fn sssd_miniature(on: bool, seeded: bool) -> (MilpResult, u64, u64) {
+        let (m, n, ns) = (2, 5, 3);
         #[rustfmt::skip]
         let dense = vec![
-            1.0, 1.0,       -1.0, 0.0,
-            1.0, -5.55e-17, 0.0,  1.0,
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
         ];
-        let c = [0.5, 1.0, 0.0, 0.0];
-        let l = [0.0; 4];
-        let u = [1.0, INF, INF, INF];
-        let b = [1.0, 1.0];
-        run(on, &dense, m, n, &c, &l, &u, &b, &opts(ns, vec![0]))
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        let seed = seeded.then(|| vec![1.0, 0.0, 0.5]);
+        run(on, &dense, m, n, &c, &l, &u, &b, ns, vec![0], seed)
     }
 
     #[test]
-    fn roundoff_entry_on_a_cost_bounded_open_column_keeps_the_certificate() {
-        let (off, decert_off, kept_off) = roundoff_on_open_column(false);
-        // The gate fires: before #2591 this is the only outcome.
-        assert_eq!(decert_off, 1, "gate did not fire: {off:?}");
-        assert_eq!(kept_off, 0);
-        assert_eq!(off.status, MilpStatus::Feasible, "{off:?}");
-        assert_eq!(off.bound, f64::NEG_INFINITY);
-        let (on, decert_on, kept_on) = roundoff_on_open_column(true);
-        assert_eq!((decert_on, kept_on), (0, 1), "{on:?}");
+    fn roundoff_entry_is_relaxed_over_the_cutoff_box() {
+        let (off, decert_off, cut_off) = sssd_miniature(false, true);
+        // The gate fires on the open column: before #2591 the only outcome.
+        assert_eq!((decert_off, cut_off), (1, 0), "gate did not fire: {off:?}");
+        assert_eq!(off.bound, f64::NEG_INFINITY, "{off:?}");
+        let (on, decert_on, cut_on) = sssd_miniature(true, true);
+        assert_eq!((decert_on, cut_on), (0, 1), "{on:?}");
         assert_eq!(on.status, MilpStatus::Optimal, "{on:?}");
-        assert!((on.obj - 0.5).abs() < 1e-9, "{on:?}");
-        assert!(
-            on.bound <= on.obj + 1e-9 && on.bound >= 0.5 - 1e-6,
-            "{on:?}"
-        );
-        // Same incumbent either way: the arm changes the verdict, not the search.
-        assert_eq!(off.x, on.x);
+        // The intended optimum is kept: neither the incumbent nor the bound may sit
+        // above it (the retired DISCOPT_MILP_TINY_ENTRY_CUTOFF certified the
+        // exact-arithmetic 0.915 analogue of this on sssd15-06persp).
+        assert!((on.obj - 0.5).abs() < 1e-6, "{on:?}");
+        assert!(on.bound <= 0.5 + 1e-6, "{on:?}");
+        assert!(on.bound >= 0.5 - 1e-4, "{on:?}");
     }
 
-    /// The #1296 witness (`x - 1e-11 y <= 0.5`, `y - 1e11 t <= 0`): the rows
-    /// themselves bound `y` by 1e11 and the cutoff does not tighten it, so the
-    /// dropped term is worth O(1) over the cutoff box and the gate must stand.
+    /// With no seed there is no cutoff: the gate stands, nothing is relaxed.
+    #[test]
+    fn no_seed_leaves_the_gate_standing() {
+        let (r, decert, cut) = sssd_miniature(true, false);
+        assert_eq!((decert, cut), (1, 0), "{r:?}");
+        assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+    }
+
+    /// The #1296 witness (`x - 1e-11 y <= 0.5`, `y - 1e11 t <= 0`), seeded at the
+    /// origin: the rows bound `y` by 1e11 and the cutoff does not tighten it, so
+    /// the entry's effect over the cutoff box is O(1), it is not relaxed, and the
+    /// gate stands.
     #[test]
     fn noise_floor_big_m_is_still_never_certified() {
         let eps = 1e-11;
@@ -27654,32 +27693,12 @@ mod tiny_entry_cutoff_2591 {
         let l = [0.0; 5];
         let u = [1.0, INF, 1.0, INF, INF];
         let b = [0.5, 0.0];
-        let (r, decert, kept) = run(true, &dense, m, n, &c, &l, &u, &b, &opts(ns, vec![0]));
-        assert_eq!((decert, kept), (1, 0), "{r:?}");
+        let seed = Some(vec![0.0, 0.0, 0.0]);
+        let (r, decert, cut) = run(true, &dense, m, n, &c, &l, &u, &b, ns, vec![0], seed);
+        assert_eq!((decert, cut), (1, 0), "{r:?}");
         assert_ne!(r.status, MilpStatus::Optimal, "{r:?}");
         assert_ne!(r.status, MilpStatus::Infeasible, "{r:?}");
         assert_eq!(r.bound, f64::NEG_INFINITY);
-    }
-
-    /// With no incumbent there is no cutoff: an infeasible model whose rows carry
-    /// an unscalable entry keeps the gate's verdict (no emptiness claim). Rows:
-    /// `x + s >= 1`, `x - 5.55e-17 s <= 1`, `x >= 2`, x binary, `s` open.
-    #[test]
-    fn no_incumbent_leaves_the_gate_standing() {
-        let (m, n, ns) = (3, 5, 2);
-        #[rustfmt::skip]
-        let dense = vec![
-            1.0, 1.0,       -1.0, 0.0, 0.0,
-            1.0, -5.55e-17, 0.0,  1.0, 0.0,
-            1.0, 0.0,       0.0,  0.0, -1.0,
-        ];
-        let c = [0.5, 1.0, 0.0, 0.0, 0.0];
-        let l = [0.0; 5];
-        let u = [1.0, INF, INF, INF, INF];
-        let b = [1.0, 1.0, 2.0];
-        let (r, decert, kept) = run(true, &dense, m, n, &c, &l, &u, &b, &opts(ns, vec![0]));
-        assert_eq!((decert, kept), (1, 0), "{r:?}");
-        assert_eq!(r.status, MilpStatus::NodeLimit, "{r:?}");
     }
 }
 

@@ -1,20 +1,25 @@
-"""#2591: an OA master whose certificate the #1296 tiny-entry gate withdrew.
+"""#2591: OA masters whose certificate the #1296 tiny-entry gate withdrew.
 
-The fixture is the first master the convex LP/NLP route built on MINLPLib
-``sssd08-04persp`` with the shared-service tangent cuts of #2591 added (dumped from
+Both fixtures are masters the convex LP/NLP route built on MINLPLib ``persp``
+instances with the shared-service tangent cuts of #2591 added (dumped from
 ``solve_milp_lazy_csc_py``; standard form ``A z = b``, slacks after the structural
-columns). Two entries trip the gate:
+columns), each with the incumbent the route seeded it with.
 
-* row 53 holds ``-5.55e-17`` on the service column 47: roundoff of an OA tangent's
-  zero partial derivative, on a column declared ``[0, inf)``.
-  ``DISCOPT_MILP_TINY_ENTRY_CUTOFF`` (Rust) re-tests the gate over the cutoff box.
-* row 51 holds a genuine ``-1.3e-6`` on column 46, whose other entries are the
-  model's objective-defining row (``objvar = sum c_j x_j``) at ``+-67691.6``: a
-  1.9e-11 ratio the MILP engine cannot represent. ``DISCOPT_OA_MASTER_ROW_SCALE``
+* An OA tangent's zero partial derivative in a service column declared
+  ``[0, inf)`` comes out as ``-5.55e-17``. ``DISCOPT_MILP_NOISE_RELAX_CUTOFF``
+  (Rust) relaxes it into its row's slack over the box the seed's cutoff implies.
+* On ``sssd08-04persp`` a genuine ``-1.3e-6`` sits on a column whose other entries
+  are the model's objective-defining row at ``+-67691.6``: a 1.9e-11 ratio the
+  MILP engine cannot represent. ``DISCOPT_OA_MASTER_ROW_SCALE``
   (``oa._build_master_milp_data``) scales the model's linear rows by exact powers
   of two.
 
-Each flag alone leaves the master decertified; both together certify it.
+The retired ``DISCOPT_MILP_TINY_ENTRY_CUTOFF`` kept the certificate when the gate
+passed over the cutoff box but left the entry in the matrix. On the
+``sssd15-06persp`` master the true optimum violates the entry's row by 1.3e-17 in
+exact arithmetic, propagation through the entry excluded it, and the search
+certified 539963.25 above the true optimum's 539635.54 on this master
+(:func:`test_true_optimum_is_not_cut_off`).
 """
 
 from __future__ import annotations
@@ -76,6 +81,7 @@ def _solve(d, m, n, ns, vals, b):
         rel_gap_max_abs=True,
         abs_gap_tol=1e-6,
         time_limit_s=60.0,
+        initial_incumbent=d["seed"],
     )
     counters = dict(R.profile_counters_py())
     return out, counters
@@ -87,7 +93,7 @@ def _solve(d, m, n, ns, vals, b):
 )
 def test_both_fixes_are_needed_and_together_certify(monkeypatch, scale, cutoff, certified):
     monkeypatch.setenv("DISCOPT_PROFILE", "1")
-    monkeypatch.setenv("DISCOPT_MILP_TINY_ENTRY_CUTOFF", "1" if cutoff else "0")
+    monkeypatch.setenv("DISCOPT_MILP_NOISE_RELAX_CUTOFF", "1" if cutoff else "0")
     d, m, n, ns = _load()
     if scale:
         vals, b, n_scaled = _model_row_scaled(d, m, n)
@@ -96,17 +102,51 @@ def test_both_fixes_are_needed_and_together_certify(monkeypatch, scale, cutoff, 
         vals, b = d["data"], d["b"]
     out, counters = _solve(d, m, n, ns, vals, b)
     status, obj, bound = out[0], out[2], out[3]
-    # The gate ran: it either withdrew the certificate or kept it under the cutoff.
-    assert counters["MilpTinyEntryDecert"] + counters["MilpTinyEntryCutoffKept"] >= 1, counters
     assert math.isfinite(obj), out
     if certified:
         assert status == "optimal", out
         assert counters["MilpTinyEntryDecert"] == 0, counters
+        assert counters["MilpNoiseRelaxCutoff"] == 1, counters
         assert math.isfinite(bound) and bound <= obj + 1e-6 * max(1.0, abs(obj)), out
     else:
         assert status != "optimal", out
-        assert counters["MilpTinyEntryDecert"] >= 1, counters
+        assert counters["MilpTinyEntryDecert"] == 1, counters
+        assert counters["MilpNoiseRelaxCutoff"] == 0, counters
         assert bound is None or bound == -math.inf, out
+
+
+def test_true_optimum_is_not_cut_off(monkeypatch):
+    """The sssd15-06persp master (row-scaled by the builder when captured): the
+    MINLP's true optimum, mapped into the master's columns (``xstar``), satisfies
+    every row to 1e-9 but violates a tiny-entry row by 1.3e-17 exactly. With the
+    flag the master certifies, and its bound may not exceed that point's value."""
+    monkeypatch.setenv("DISCOPT_PROFILE", "1")
+    d = np.load(Path(__file__).parent / "data" / "oa_master_2591_sssd15_06persp.npz")
+    m, n, ns = (int(x) for x in d["shape"])
+    A = sp.csc_matrix((d["data"], d["indices"], d["indptr"]), shape=(m, n))
+    xs = d["xstar"]
+    # The probe point is the true optimum's: feasible for the rows, given slacks
+    # in their bounds (each slack is a singleton column; solve for it).
+    resid = d["b"] - A[:, :ns] @ xs
+    slack = A[:, ns:].tocsr()
+    checks = 0
+    for i in range(m):
+        row = slack.getrow(i)
+        assert row.nnz == 1, i
+        k, a = ns + int(row.indices[0]), float(row.data[0])
+        z = resid[i] / a
+        assert d["lb"][k] - 1e-9 <= z <= d["ub"][k] + 1e-9, (i, z)
+        checks += 1
+    assert checks == m
+    x_obj = float(d["c"][:ns] @ xs)
+    for flag, want in (("0", "feasible"), ("1", "optimal")):
+        monkeypatch.setenv("DISCOPT_MILP_NOISE_RELAX_CUTOFF", flag)
+        out, counters = _solve(d, m, n, ns, d["data"], d["b"])
+        assert out[0] == want, (flag, out[0], out[2], out[3])
+        assert counters["MilpNoiseRelaxCutoff"] == int(flag), counters
+        if flag == "1":
+            assert out[3] <= x_obj + 1e-6 * abs(x_obj), (out[3], x_obj)
+            assert out[2] <= x_obj + 1e-6 * abs(x_obj), (out[2], x_obj)
 
 
 def test_row_scale_is_an_exact_power_of_two():
