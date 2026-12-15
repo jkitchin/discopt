@@ -475,3 +475,27 @@ def test_membership_test_skips_only_blocks_whose_rows_cannot_be_violated():
             assert BH._block_outside_hull(L, q[:2], q[2:]), q
             n_outside += 1
     assert n_inside == 300 and n_outside > 100
+
+
+@pytest.mark.smoke
+def test_relaxation_point_does_not_classify_convexity(monkeypatch):
+    """The separation's relaxation solve needs the evaluator and the box, not the OA
+    convexity mask: classifying it (an LP per affine operand, redone each round)
+    took ~200 s of a 30 s solve on routingdelay_bigm, for 0 rows. The rows are the
+    same without it."""
+    import discopt._relax.convexity as CV
+
+    want, rep0 = BH.add_hull_cuts(_unit_model())
+    assert rep0.n_cuts > 0
+
+    def refuse(*a, **k):
+        raise AssertionError("the hull pass classified convexity")
+
+    monkeypatch.setattr(CV, "classify_oa_cut_convexity", refuse)
+    monkeypatch.setattr(CV, "classify_constraint", refuse)
+    got, rep = BH.add_hull_cuts(_unit_model())
+    assert rep.n_cuts == rep0.n_cuts
+    n = len(_unit_model()._constraints)
+    assert [repr(c.body) + c.sense + repr(c.rhs) for c in got._constraints[n:]] == [
+        repr(c.body) + c.sense + repr(c.rhs) for c in want._constraints[n:]
+    ]

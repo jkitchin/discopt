@@ -1581,7 +1581,9 @@ class _OARows:
     has_unclassified: bool
 
 
-def _oa_rows(evaluator, model: Model, constraint_mask: list[bool]) -> _OARows:
+def _oa_rows(
+    evaluator, model: Model, constraint_mask: list[bool], classify: bool = True
+) -> _OARows:
     """Expand a per-``model._constraints`` convexity mask to evaluator rows (#1297).
 
     OA cut generation indexes senses and the convexity mask by evaluator row, and
@@ -1590,9 +1592,10 @@ def _oa_rows(evaluator, model: Model, constraint_mask: list[bool]) -> _OARows:
     ``convex_mask[k]`` past its end (IndexError), so no OA decomposition ran on
     such a model. The evaluator's own row map (#908) is the correspondence; it
     also covers the #840 builder rows ``model._constraints`` does not hold, which
-    are classified here. ``has_unclassified`` records a ``model._constraints``
-    entry that is not a :class:`Constraint`: it has no row, but ``constraint_mask``
-    marked it nonconvex and a convexity certificate must still refuse.
+    are classified here (``classify=False``: marked not convex instead).
+    ``has_unclassified`` records a ``model._constraints`` entry that is not a
+    :class:`Constraint`: it has no row, but ``constraint_mask`` marked it nonconvex
+    and a convexity certificate must still refuse.
     """
     from discopt._relax.convexity import classify_constraint
 
@@ -1611,7 +1614,7 @@ def _oa_rows(evaluator, model: Model, constraint_mask: list[bool]) -> _OARows:
     for start, stop, c in evaluator.constraint_row_map():
         is_cvx = mask_by_con.get(id(c))
         if is_cvx is None:
-            is_cvx = bool(classify_constraint(c, model))
+            is_cvx = bool(classify_constraint(c, model)) if classify else False
         senses.extend([c.sense] * (stop - start))
         convex_mask.extend([is_cvx] * (stop - start))
     if len(convex_mask) != evaluator.n_constraints:
@@ -1626,9 +1629,17 @@ def _oa_rows(evaluator, model: Model, constraint_mask: list[bool]) -> _OARows:
     )
 
 
-def _decompose_model(model: Model) -> _DecomposedProblem:
-    """Separate model into linear/nonlinear constraints, identify integers."""
-    from discopt._relax.convexity import classify_oa_cut_convexity
+def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _DecomposedProblem:
+    """Separate model into linear/nonlinear constraints, identify integers.
+
+    ``classify_convexity=False`` skips the OA convexity classification and marks
+    every row and the objective not convex, the conservative verdict (no OA cut
+    rests on it). For a caller that only solves the relaxation from ``evaluator``,
+    ``lb`` and ``ub``, which do not depend on it: the #2588 hull pass, where the
+    classification (an LP per affine operand) took about 200 s of a 30 s solve on
+    routingdelay_bigm and was redone on every separation round.
+    """
+    from discopt._relax.convexity import OACutConvexity, classify_oa_cut_convexity
     from discopt._relax.gdp_reformulate import _extract_body_coeffs
     from discopt._tape_nlp_evaluator import make_evaluator
 
@@ -1660,7 +1671,12 @@ def _decompose_model(model: Model) -> _DecomposedProblem:
         evaluator._perspective_row_terms = _PerspectiveRowState(
             perspective_row_terms(model, evaluator.constraint_row_map())
         )
-    oa_convexity = classify_oa_cut_convexity(model)
+    if classify_convexity:
+        oa_convexity = classify_oa_cut_convexity(model)
+    else:
+        oa_convexity = OACutConvexity(
+            objective_is_convex=False, constraint_mask=[False] * len(model._constraints)
+        )
     n_vars = evaluator.n_variables
     n_cons = evaluator.n_constraints
     lb, ub = evaluator.variable_bounds
@@ -1700,7 +1716,7 @@ def _decompose_model(model: Model) -> _DecomposedProblem:
     # (IndexError), so the convex OA route was never taken on such models. Expand
     # them over the evaluator's own row map (#908), which also covers the #840
     # builder rows ``model._constraints`` does not hold.
-    rows = _oa_rows(evaluator, model, oa_convexity.constraint_mask)
+    rows = _oa_rows(evaluator, model, oa_convexity.constraint_mask, classify=classify_convexity)
     for start, stop, c in evaluator.constraint_row_map():
         n_rows = stop - start
         # #1039: single-gate on the extractor, which answers with the row
