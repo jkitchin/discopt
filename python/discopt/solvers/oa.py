@@ -4906,6 +4906,43 @@ def _add_primal_reduction_cut(
 # ── MILP Master Problem ──────────────────────────────────────
 
 
+def _master_row_scale_enabled() -> bool:
+    """``DISCOPT_OA_MASTER_ROW_SCALE``: scale each of the model's linear rows in an
+    OA master by an exact power of two, so its largest entry lies in ``[1, 2)``
+    (#2591). **Default OFF** until its §5 panel (flag-retirement audit row).
+
+    **Why.** A linear row with large coefficients puts them in every column it
+    touches, and the MILP engine's equilibration ignores an entry below
+    ``1e-10`` of its row's or column's largest one (``MAX_LINE_RANGE``); the #1296
+    gate then withdraws the certificate when such an entry can still move its row.
+    Measured on the sssd persp OA masters: the model's objective-defining row
+    (``objvar = sum c_j x_j``, the GAMS convention) holds 67691.6 on each service
+    column ``s``, and an OA tangent's genuine coefficient on ``s`` was -1.3e-6, a
+    1.9e-11 ratio. Divided by ``2**16`` the row holds 1.03 there and the ratio is
+    1.3e-6; the replayed master then certifies (with
+    ``DISCOPT_MILP_TINY_ENTRY_CUTOFF`` for the separate roundoff entry).
+
+    **Why exact.** Multiplying a row and its right-hand side by ``2**-k`` changes
+    no bit of the feasible set. Only rows whose largest entry exceeds 2 are scaled,
+    and only down; the feasibility checks read ``decomp``'s unscaled rows, never
+    these.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_OA_MASTER_ROW_SCALE", default=False)
+
+
+def _master_row_scale(vals: np.ndarray) -> float:
+    """``2**-floor(log2(max|vals|))`` when that maximum exceeds 2, else 1.0: an exact
+    factor that puts the row's largest entry in ``[1, 2)``."""
+    if vals.size == 0:
+        return 1.0
+    mx = float(np.max(np.abs(vals)))
+    if not math.isfinite(mx) or mx <= 2.0:
+        return 1.0
+    return math.ldexp(1.0, -math.floor(math.log2(mx)))
+
+
 def _build_master_milp_data(
     linear_A_rows,
     linear_b_rows,
@@ -4987,8 +5024,10 @@ def _build_master_milp_data(
     A_ub_rows = _MasterRows()
     b_ub_vals = []
 
-    def _linear_entries(i: int) -> tuple[np.ndarray, np.ndarray]:
-        return _master_row_entries(
+    scale_rows = _master_row_scale_enabled()
+
+    def _linear_entries(i: int) -> tuple[np.ndarray, np.ndarray, float]:
+        cols, vals = _master_row_entries(
             linear_A_rows[i],
             n_vars=n_vars,
             n_master=n_master,
@@ -4998,16 +5037,18 @@ def _build_master_milp_data(
             integer_binary_expansion=integer_binary_expansion,
             integer_binary_start=integer_binary_start,
         )
+        f = _master_row_scale(vals) if scale_rows else 1.0
+        return cols, vals * f, f
 
     for i, sense in enumerate(linear_senses):
         if sense == "<=":
-            cols, vals = _linear_entries(i)
+            cols, vals, f = _linear_entries(i)
             A_ub_rows.append_entries(cols, vals)
-            b_ub_vals.append(linear_b_rows[i])
+            b_ub_vals.append(linear_b_rows[i] * f)
         elif sense == ">=":
-            cols, vals = _linear_entries(i)
+            cols, vals, f = _linear_entries(i)
             A_ub_rows.append_entries(cols, -vals)
-            b_ub_vals.append(-linear_b_rows[i])
+            b_ub_vals.append(-linear_b_rows[i] * f)
 
     # OA cuts (all in <= form already)
     # Constraint cuts have length n_vars; objective cuts carry the eta column.
@@ -5060,9 +5101,9 @@ def _build_master_milp_data(
     b_eq_vals = []
     for i, sense in enumerate(linear_senses):
         if sense == "==":
-            cols, vals = _linear_entries(i)
+            cols, vals, f = _linear_entries(i)
             A_eq_rows.append_entries(cols, vals)
-            b_eq_vals.append(linear_b_rows[i])
+            b_eq_vals.append(linear_b_rows[i] * f)
     _append_integer_binary_link_rows(
         A_eq_rows,
         b_eq_vals,
