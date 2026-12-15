@@ -22726,7 +22726,7 @@ SP-12's finding that the rsyn deficit is not syn's. On the in-repo corpus only
 `hda` produces a pool, and separation adds nothing to it, so the flag changes
 no row there.
 
-**Verdict: kept OFF, not yet a graduation candidate.** Both bars hold on the
+**Verdict (superseded by the addendum below: graduated default ON).** Both bars hold on the
 42-model panel. Open before graduation, in order: (1) the right-hand sides are
 LP optima plus a pad, not certified by exact nonnegative multipliers as #2588
 asks; (2) the corpus-wide differential panel of section 5 (one rep here; no
@@ -22737,3 +22737,81 @@ runs next, the cost that keeps the largest rsyn instances uncertified at 30 s
 Commands: `run_ab.sh` / `flag_ab.py` (interleaved A/B with a branch marker
 asserted), `analyze_ab.py` (oracle and bound-sense checks), `viol_probe.py`
 (relaxation-point violation), `depth_probe.py`; session scratchpad.
+
+**Addendum: the three open items, and graduation (2026-12-15).**
+
+*(1) Exact right-hand sides.* Each rhs is now a proof, not an LP optimum plus a
+pad. HiGHS supplies the optimal basis; the multipliers are re-solved on that
+basis in `fractions.Fraction`, and the bound is weak duality evaluated exactly
+and rounded up (`_exact_bound`). A residual on a column with no finite bound
+pays nothing, so the coefficient vector is tilted by at most 1e-6 relative (8
+rounds) until every such residual is zero (`_certify`); an option the LP calls
+infeasible is skipped only with an exactly checked Farkas certificate. A row
+with no proof is dropped. HiGHS's dual and primal feasibility tolerances are set
+to 1e-10 on these LPs: at the default 1e-7 the tilt oscillated on ~5e-10
+residuals and certified 47 of rsyn's 49 separated rows; at 1e-10, 49 of 49. Over
+the 251-model detection set the certified pool is the same 8,694 rows as the
+padded one. Tests: an exact bound is never below the true maximum, garbage
+multipliers cannot produce an invalid row, and emptiness requires Farkas.
+
+*(2) Work budget (#912).* The pass had a wall-clock cap (20% of `time_limit`),
+a work gate that `test_912` rejects. It is now a deterministic count of LP
+solves, `MAX_LP_SOLVES = 50,000` (corpus maximum 11,370, `rsyn0840m04m`), with
+the #1456 abandon hook and the solve's own deadline for stopping.
+
+*(3) Duplicated relaxation solve. Retraction.* §158 said the relaxation solve
+"duplicates the one the convex route runs next, the cost that keeps the largest
+rsyn instances uncertified at 30 s". The second half is unsupported: on
+`rsyn0840m04m` the whole pass costs 3.4 s and the instance ends at a 10% gap,
+so removing the pass entirely would not certify it. The duplication was real
+and is fixed: each separation round warm-starts from the previous point, and
+the returned model carries the last point (`RELAXATION_HINT`), which
+`oa._root_relaxation_start` uses for the rNLP root solve of `solve_lp_nlp_bb`
+and `solve_oa`. On `rsyn0830m03m` the route's root relaxation went 2.42 to
+0.53 s (IPM cold 2.364 s vs warm 0.535 s, sd at most 0.025) and the pass's
+second round 1.96 to 0.81 s.
+
+*Found on the way, fixed here.* (a) `max_nodes` was silently ignored when the
+#1059 auto-route sent a convex MINLP to `lp_nlp_bb` (`rsyn0805m`,
+`max_nodes=5`: 238 nodes). An explicit `max_nodes` now declines the auto-route
+(7 nodes on nlp-bb). (b) SciPy's `lsq_linear(method="trf")` can loop forever:
+`trf_linear.backtracking` is a `while True` with no step floor, and a
+rank-deficient dense multiplier fit in `_dual_recovery` hung the rsyn test past
+300 s. Dense fits now use `bvls` (`bounded_least_squares`); fixture
+`python/tests/data/issue_2588/lsq_trf_hang.npz`.
+
+*Lazy pool.* Panel 3 below showed the only cost on models that get no row is
+the pool itself (median 0.64 s, max 2.06 s, on clay/slay/hda). A block's
+geometry is now computed only when an extended-formulation membership LP
+(min s subject to |sum_j w_j - v| <= s) puts the relaxation point outside its
+hull. Selected rows are identical to the eager pool on all 42 models with a
+pool (same rows, order and rounds); slay/clay pass time 0.33-1.50 s to
+0.08-0.17 s; total pass time over the 42, 94.2 to 77.1 s.
+
+*Panel 3 (section 5, code before the lazy pool).* 115 models: the 74-model
+in-repo corpus plus 41 from the families above. OFF vs ON, 30 s, 3 reps per
+arm, arms interleaved, 3 workers; 690 runs, 0 failures. Bar 1: 0 violations (no
+certified objective off the oracle, no bound past it, no certification lost),
+every incumbent feasibility-verified. Certified in every rep 76 OFF vs 90 ON
+(majority 77 vs 91). 28 instances got rows; no route changed. Against the
+per-instance run-to-run spread: better 23, worse 2. Total wall (sum of
+per-instance medians) 1422.2 to 1267.4 s. Both "worse" had no row: `slay06m`
+3.41 to 4.46 s (the pool's cost, now removed) and `clay0305m` certified 1/3 to
+0/3 (OFF itself is 1/3 at the time-limit edge, so not a lost certificate).
+
+*Panel 4 (confirmation on the lazy code).* The 42 models with a pool, same
+protocol, 252 runs, 0 failures. Bar 1: 0 violations. Certified (majority of
+reps) 17 OFF vs 31 ON, in every rep 17 vs 29, none lost; better 24, worse 0;
+total wall 891.9 to 705.7 s. clay, slay and hda are unchanged within the
+spread (node counts equal on clay0203m-0303m and slay04m-07m). `rsyn0830m04m`,
+looser in panel 2, now ends tighter (gap 1.06 to 0.0053).
+
+**Verdict: graduated, default ON** (bar 1 clean, bar 2 measurably helpful).
+`DISCOPT_BIGM_HULL_CUTS=0` opts out and leaves the OFF path as it was. Still
+open in #2588, not a graduation condition: separating in the OA master instead
+of before the route (the issue's alternative); `hda`, whose relaxation solve
+returns no point, gets no rows.
+
+Commands (session scratchpad): `cert_probe.py`, `warm_probe.py`,
+`maxnodes.py`, `run_panel3.sh` / `run_panel4.sh` with `panel_one.py` (branch
+markers asserted), `analyze3.py` (oracle, bound sense, spread).

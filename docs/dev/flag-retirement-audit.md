@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 89 -->
+<!-- live-solver-math-gates: 88 -->
+
+_89 -> 88 (2026-12-15, #2588): `DISCOPT_BIGM_HULL_CUTS` graduated default ON after its §5 panel (its row, under "Rows added 2026-12-15")._
 
 _88 -> 89 (2026-12-15, #2588): `DISCOPT_BIGM_HULL_CUTS` (projected hull rows for big-M selector blocks) added default OFF (its row, under "Rows added 2026-12-15")._
 
@@ -1658,4 +1660,4 @@ later scan does not mistake them for unclassified gates.
 
 | flag | what | evidence | state |
 |---|---|---|---|
-| `DISCOPT_BIGM_HULL_CUTS` (`_relax/bigm_hull.py`, `enabled`; read in `solver.solve_model` after the squared-SOC rewrite) | Recognizes a selector group (`sum y == 1` or `<= 1`) plus the affine rows whose integer columns all lie in it, and appends facets of the convex hull of the alternatives on the original columns, keeping only those violated at the continuous relaxation's solution (2 rounds). Right-hand sides are recomputed by LP over the tolerance-widened options. | `performance-plan.md` §158: entry experiment +0.177 median root gap closed on 24 `rsyn*m`; 42-model panel (30 s, interleaved, one rep) cert-clean, certified 19 OFF vs 31 ON, none lost, clay/slay unchanged (no rows). Adding every pool row instead was harmful (clay lost 2 certificates, slay 1.4-2x slower); separation is the remedy measured. | **OFF, graduation candidate with open items**: (1) exact-multiplier certification of the right-hand sides, (2) the corpus-wide §5 panel with a measured spread, (3) the duplicated relaxation solve (candidate: separate in the OA master). Owner: #2588. |
+| `DISCOPT_BIGM_HULL_CUTS` (`_relax/bigm_hull.py`, `enabled`; read in `solver.solve_model` after the squared-SOC rewrite) | Recognizes a selector group (`sum y == 1` or `<= 1`) plus the affine rows whose integer columns all lie in it, and appends facets of the convex hull of the alternatives on the original columns that are violated at the continuous relaxation's solution (2 rounds, a lazy pool: geometry only for blocks the point leaves). Each right-hand side is proven by exact rational weak duality over the tolerance-widened options; an option is skipped only with a Farkas certificate. | `performance-plan.md` §158: entry experiment +0.177 median root gap closed on 24 `rsyn*m`. §5 panel, 115 models (74 in-repo + 41), 3 reps, 30 s, interleaved: 0 bar-1 violations, all incumbents verified, certified in every rep 76 OFF vs 90 ON, none lost, better 23 / worse 2 (both no-row pass overhead, since removed by the lazy pool), total wall 1422 -> 1267 s. Confirmatory panel on the lazy code, the 42 models with a pool, 3 reps: 0 violations, certified (majority) 17 -> 31, better 24 / worse 0, wall 892 -> 706 s. | **Graduated (default ON, 2026-12-15, #2588).** `=0` opts out; the OFF path is unchanged. |

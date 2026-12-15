@@ -107,9 +107,9 @@ def _lp_max(c, A_ub, b_ub, A_eq, b_eq, bounds):
     return -r.fun
 
 
-def test_flag_is_off_by_default(monkeypatch):
+def test_flag_is_on_by_default_with_an_opt_out(monkeypatch):
     monkeypatch.delenv(BH.FLAG, raising=False)
-    assert not BH.enabled()
+    assert BH.enabled()
     monkeypatch.setenv(BH.FLAG, "0")
     assert not BH.enabled()
     monkeypatch.setenv(BH.FLAG, "1")

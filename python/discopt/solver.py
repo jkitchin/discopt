@@ -20744,7 +20744,7 @@ def solve_model(
         _carry_solve_clocks(_soc_caller_model, model)
         logger.debug("rewrote %d squared-form cone row(s) to norm form", len(_soc_rows))
 
-    # --- #2588: projected hull cuts for big-M selector blocks (default OFF) ---
+    # --- #2588: projected hull cuts for big-M selector blocks (default ON, =0 opts out) ---
     # Valid rows on the original columns (``_relax/bigm_hull.py``), appended to a
     # shallow copy, so every route below -- the convex-MINLP master, the spatial
     # tree, the MILP engines -- reads them as ordinary affine rows and the solution

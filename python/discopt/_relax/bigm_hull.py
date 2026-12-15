@@ -47,8 +47,8 @@ only with a Farkas certificate checked the same way. A wrong or inexact LP answe
 can therefore cost a row (it is dropped when no proof is found) or tightness,
 never validity. Step 2's floating-point geometry only proposes directions.
 
-Default **OFF** (``DISCOPT_BIGM_HULL_CUTS=1`` turns it on). Entry experiment and
-measurements: ``docs/dev/performance-plan.md`` §158.
+Default **ON** since the #2588 graduation panel (``DISCOPT_BIGM_HULL_CUTS=0`` opts
+out). Entry experiment, panels and measurements: ``docs/dev/performance-plan.md`` §158.
 """
 
 from __future__ import annotations
@@ -108,9 +108,8 @@ _LP_SOLVES = [0]
 
 
 def enabled() -> bool:
-    """``DISCOPT_BIGM_HULL_CUTS`` (default OFF; any value but ``"0"`` turns it on)."""
-    raw = os.environ.get(FLAG)
-    return raw is not None and raw != "0"
+    """``DISCOPT_BIGM_HULL_CUTS`` (default ON; ``"0"`` turns it off)."""
+    return os.environ.get(FLAG, "1") != "0"
 
 
 @dataclass(frozen=True)
