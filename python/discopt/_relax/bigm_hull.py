@@ -1130,7 +1130,9 @@ def _relaxation_point(
     """
     from discopt.solvers.oa import _decompose_model, _solve_nlp_relaxation
 
-    decomp = _decompose_model(model)
+    # The point needs the evaluator and the box only; the OA convexity mask is
+    # never read here, and classifying it cost ~200 s on routingdelay_bigm.
+    decomp = _decompose_model(model, classify_convexity=False)
     x0 = None
     if start is not None and np.shape(start) == np.shape(decomp.lb):
         x0 = np.clip(np.asarray(start, dtype=float), decomp.lb, decomp.ub)

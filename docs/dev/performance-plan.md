@@ -22886,3 +22886,49 @@ gastrans582 rows are found in both arms at the same rate.
 
 Of #2535's 14, this finds crudeoil_lee4_08 and routingdelay_bigm (and
 the intermittent crudeoil_lee2_08); the other 12 are #2595.
+
+## 160. #2596 review follow-ups, and a hull-pass overrun (2026-12-15)
+
+**bchoco08 (§159's open caveat).** Six interleaved pairs, 30 s, one job,
+on main (both #2535 flags ON vs both OFF): 0/6 in each arm. With §159's
+panel and reruns, OFF 1/9 and ON 0/9; the one OFF point came from the
+2-job panel. Not a loss at this count.
+
+**The projection's LP status.** `_oa_project_start` used `res.x` whatever
+the status; a capped iterate is not the projection. It now needs
+`OPTIMAL` and otherwise starts from `xm`, as before the projection.
+
+**Never-started heuristics go first too.** `cut` held the heuristics the
+first pass's end cut short, but not those it never started: they had none
+of their share and still followed the ones that had all of it. Now both go
+first, in schedule order (under `DISCOPT_HEUR_FIRST_CUT_FIRST`). Panel on
+the §159 population (137 instances, 30 s, 2 jobs, a temporary gate around
+the one line, removed after): cert-clean, 209 incumbent checks, points
+104 -> 105. The two rows that lost certification (gastrans582_warm31 and
+_95, ON at 49-50 s of a 30 s limit at load 5.8) and every other changed
+row were rerun, 2 per arm, one job, idle:
+
+| instance | OFF (panel + reruns) | ON |
+| --- | --- | --- |
+| gams02 | 0/3 | 3/3 |
+| waterno2_24 | 2/3 | 3/3 |
+| bchoco08 | 0/3 | 1/3 |
+| gastrans582_warm31 (certified) | 1/3 | 1/3 |
+| gastrans582_warm31_95 (certified) | 2/3 | 2/3 |
+
+No idle run passed 31.5 s; the certification losses were load.
+
+**The #2588 hull pass overran a 30 s solve by 200 s.** The panel had
+routingdelay_bigm hit its hard timeout in both arms. On main alone:
+`time_limit` after 232 s, no point; with `DISCOPT_BIGM_HULL_CUTS=0`, 30.2 s
+and the point (147.777). The stack: `add_hull_cuts` -> `_relaxation_point`
+-> `oa._decompose_model` -> `classify_oa_cut_convexity`, an LP per affine
+operand under no deadline, and `_with_rows` clears the cache, so each
+separation round classifies again. The relaxation solve reads only the
+evaluator and the box, so `_decompose_model(classify_convexity=False)` now
+skips the classification and marks every row not convex. Bound-neutral:
+`add_hull_cuts` with the classification forced on vs off gives identical
+rows and warm-start hint on rsyn0830m03m (106 rows), batchs101006m (40),
+csched1a (7), hda, syn10m, clay0203m and routingdelay_bigm (0 each), 14
+checks; routingdelay's pass 227 s -> 1.1 s. The solve then returns at
+30.4 s with the point.
