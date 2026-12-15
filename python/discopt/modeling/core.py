@@ -5233,7 +5233,8 @@ def _withdraw_refused_incumbent(result, time_limit, max_nodes) -> None:
     5.7e-6 outside ``max(x-0.5, 1.5-x)**2 <= 10``, the exit polish's NLP errors on
     the ``max`` kink, and the repair lands on ``0.5 + sqrt(10)`` exactly. Only a
     point that survives neither is withdrawn: no ``x``, objective or gap, the
-    status naming the resource that ran out (``"unknown"`` if none did), and the
+    status naming the resource that ran out (``"unknown"`` if none did; the
+    route's ``termination`` decides it when it names a limit, #2583), and the
     dual bound left standing.
     """
     stats = result.solver_stats or {}
@@ -5263,7 +5264,11 @@ def _withdraw_refused_incumbent(result, time_limit, max_nodes) -> None:
         result.status = "infeasible"
     else:
         result.status = _status_without_incumbent(
-            result.wall_time, time_limit, result.node_count or 0, max_nodes
+            result.wall_time,
+            time_limit,
+            result.node_count or 0,
+            max_nodes,
+            getattr(result, "termination", None),
         )
     result.x = None
     result.objective = None
