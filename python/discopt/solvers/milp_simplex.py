@@ -2769,6 +2769,10 @@ def _solve_lazy_restarting(
         out_stats["restart_rows_node"] = node_rows_carried
         out_stats["terminate_calls"] = caller_calls[0]
         out_stats["terminated"] = bool(caller_stop[0])
+        # #2591: the last tree's OWN bound, before the restart merge above. A tree
+        # that withdrew its certificate (-inf) is the one a stopping check-in came
+        # from, and the merged bound would hide that behind an earlier tree's.
+        out_stats["final_tree_bound"] = None if res.bound is None else float(res.bound)
         final.callback_stats = out_stats
         return final
 

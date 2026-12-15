@@ -9394,6 +9394,9 @@ def solve_lp_nlp_bb(
 
         lazy_kwargs["terminate_callback"] = _terminate_or_trigger
     master_result = solve_milp_with_lazy_cuts(**lazy_kwargs)  # type: ignore[arg-type]
+    # The run any early-exit check-in stopped: the last one. Its own bound says
+    # whether the tree that reported the check-in kept its certificate (#2591).
+    last_master_run = master_result
     if master_primal_fired[0]:
         # #2432: the tree ran ``_MASTER_PRIMAL_TRIGGER_NODES`` nodes without one
         # integral point its separator accepted. Look for an incumbent from plain-MILP
@@ -9438,10 +9441,8 @@ def solve_lp_nlp_bb(
                 mip_start=incumbent,
                 mip_start_objective=_master_objective_from_evaluator(incumbent_obj),
             )
-        master_result = _merge_master_runs(
-            first_master,
-            solve_milp_with_lazy_cuts(**lazy_kwargs),  # type: ignore[arg-type]
-        )
+        last_master_run = solve_milp_with_lazy_cuts(**lazy_kwargs)  # type: ignore[arg-type]
+        master_result = _merge_master_runs(first_master, last_master_run)
     wall_time = time.perf_counter() - t_start
 
     bound = None
@@ -9488,6 +9489,28 @@ def solve_lp_nlp_bb(
             )
             converged_at[0] = None
             early_exit_unconfirmed = True
+    last_tree_bound = (last_master_run.callback_stats or {}).get(
+        "final_tree_bound", last_master_run.bound
+    )
+    if (
+        converged_at[0] is not None
+        and cross_check is None
+        and _master_bound_internal(last_tree_bound) is None
+    ):
+        # #2591: the stopped tree withdrew its certificate on return (the #1296
+        # gates: an unscalable tiny entry, a contradicted or misvalued bound), so
+        # the check-in bound it reported before that is no proof either. A tree
+        # stopped by the check-in otherwise keeps its finite bound. Measured on
+        # ``sssd18-08persp``: four withdrawn masters, and the route certified a
+        # check-in bound of 833428.92 with an incumbent of 833508.98 against the
+        # known optimum 832795.59.
+        logger.warning(
+            "lp_nlp_bb: early-exit check-in bound %.12g came from a master whose "
+            "certificate was withdrawn; the stop is not reported as convergence",
+            float(converged_at[0]),
+        )
+        converged_at[0] = None
+        early_exit_unconfirmed = True
     if converged_at[0] is not None:
         # Report the bound the stop was actually taken on. Both readings are valid
         # bounds in the internal sense, so the tighter one is the honest one -- and

@@ -279,6 +279,25 @@ pub struct MilpDebugState<'a> {
     pub batch_best_x: Option<&'a [f64]>,
 }
 
+/// A hook adapter for a search whose certificate is withdrawn on return (#1296):
+/// the inner hook sees no dual bound (`-inf`) and no gap (`inf`), so nothing it
+/// does can rest on a bound the result itself refuses (#2591).
+struct UncertifiedHook<'h> {
+    inner: &'h dyn MilpDebugHook,
+}
+
+impl MilpDebugHook for UncertifiedHook<'_> {
+    fn checkpoint(&self, state: &MilpDebugState<'_>) -> MilpDebugControl {
+        let masked = MilpDebugState {
+            bound: f64::NEG_INFINITY,
+            gap: f64::INFINITY,
+            batch_best_bound: None,
+            ..*state
+        };
+        self.inner.checkpoint(&masked)
+    }
+}
+
 /// What a debug hook tells the search to do after a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MilpDebugControl {
@@ -6603,6 +6622,17 @@ pub fn solve_milp_node_hooked(
     let u = prep.u.as_deref().unwrap_or(u);
     let (n_relaxed, unscalable) = (prep.n_relaxed, prep.unscalable);
     let n_relaxed_masked = prep.n_relaxed_masked;
+    // #2591: the certificate of an unscalable solve is withdrawn when it returns,
+    // so the bound its check-ins carry is no proof either. Without this a caller
+    // that stops on a check-in (the OA route's early exit) certified the bound
+    // the final result refuses: measured on an sssd15-06persp master, check-in
+    // 539963.25 against the true optimum's 539635.54.
+    let uncertified_hook = hook.map(|inner| UncertifiedHook { inner });
+    let hook: Option<&dyn MilpDebugHook> = if unscalable {
+        uncertified_hook.as_ref().map(|h| h as &dyn MilpDebugHook)
+    } else {
+        hook
+    };
     // Gap plan §12.34: MILP presolve at the top level, no callbacks.
     // The caller's `presolve: false` covers MILP presolve; a seeded incumbent is in
     // the original columns and is not carried into the reduced problem, so a seeded
@@ -27699,6 +27729,59 @@ mod noise_relax_cutoff_2591 {
         assert_ne!(r.status, MilpStatus::Optimal, "{r:?}");
         assert_ne!(r.status, MilpStatus::Infeasible, "{r:?}");
         assert_eq!(r.bound, f64::NEG_INFINITY);
+    }
+
+    struct Record(std::sync::Mutex<Vec<f64>>);
+    impl MilpDebugHook for Record {
+        fn checkpoint(&self, state: &MilpDebugState<'_>) -> MilpDebugControl {
+            self.0.lock().unwrap().push(state.bound);
+            MilpDebugControl::Continue
+        }
+    }
+
+    /// A search whose certificate is withdrawn on return shows its hook no bound:
+    /// the OA route's early exit certified a check-in bound of a withdrawn master
+    /// on `sssd18-08persp`. With the relaxation on, the hook sees the tree's bound.
+    #[test]
+    fn checkins_of_a_withdrawn_search_carry_no_bound() {
+        let (m, n, ns) = (2, 5, 3);
+        #[rustfmt::skip]
+        let dense = vec![
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
+        ];
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        for on in [false, true] {
+            let mut o = opts(ns, vec![0]);
+            o.initial_incumbent = Some(vec![1.0, 0.0, 0.5]);
+            let _pin = Pin::set(on);
+            let rec = Record(std::sync::Mutex::new(Vec::new()));
+            let r = solve_milp_lazy_hooked(
+                SparseCols::from_dense(&dense, m, n),
+                m,
+                n,
+                &c,
+                &l,
+                &u,
+                &b,
+                0.0,
+                &o,
+                Some(&rec),
+                None,
+            );
+            let seen = rec.0.into_inner().unwrap();
+            assert!(!seen.is_empty(), "the hook never ran");
+            if on {
+                assert_eq!(r.status, MilpStatus::Optimal, "{r:?}");
+                assert!(seen.iter().any(|b| b.is_finite()), "{seen:?}");
+            } else {
+                assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+                assert!(seen.iter().all(|b| *b == f64::NEG_INFINITY), "{seen:?}");
+            }
+        }
     }
 }
 

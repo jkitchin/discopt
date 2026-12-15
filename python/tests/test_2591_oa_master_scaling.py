@@ -204,3 +204,80 @@ def test_builder_scales_only_model_rows_and_keeps_the_feasible_set(monkeypatch):
         assert np.array_equal(np.sign(r_off), np.sign(r_on))
         checks += 1
     assert checks == 2000
+
+
+def test_checkins_of_a_withdrawn_master_carry_no_bound(monkeypatch):
+    """The #1296 gate withdraws an unscalable master's certificate on return; its
+    check-ins must not hand out the bound the result refuses. On this master they
+    did, 15 of 15 finite and 3 above the true optimum's value, and the OA route's
+    early exit certified one on ``sssd18-08persp`` (833428.92 against 832795.59)."""
+    monkeypatch.setenv("DISCOPT_MILP_NOISE_RELAX_CUTOFF", "0")
+    d = np.load(Path(__file__).parent / "data" / "oa_master_2591_sssd15_06persp.npz")
+    m, n, ns = (int(x) for x in d["shape"])
+    seen: list[float] = []
+    out = R.solve_milp_lazy_csc_py(
+        d["c"],
+        m,
+        n,
+        d["indptr"].astype(np.int64),
+        d["indices"].astype(np.int64),
+        d["data"],
+        d["b"],
+        d["lb"],
+        d["ub"],
+        d["integer_cols"].astype(np.int64),
+        ns,
+        lambda x: [],
+        0.0,
+        1_000_000,
+        1e-4,
+        relaxable_rows=d["relaxable_rows"],
+        rel_gap_max_abs=True,
+        abs_gap_tol=1e-6,
+        time_limit_s=60.0,
+        initial_incumbent=d["seed"],
+        debug_hook=lambda s: bool(seen.append(s["bound"])),
+    )
+    assert out[0] == "feasible" and out[3] == -math.inf, out
+    assert len(seen) > 0  # the hook ran (CLAUDE.md §6)
+    assert all(b == -math.inf for b in seen), seen
+
+
+def test_route_early_exit_refuses_a_withdrawn_master(monkeypatch):
+    """The LP/NLP-BB route's early exit stops the in-house master on a check-in
+    bound. If the tree it stopped returns with its certificate withdrawn, the stop is
+    not convergence and the check-in bound certifies nothing. The withdrawal is
+    injected after a real solve (the route's own check-in fires with the final
+    objective), so the test does not depend on finding an unscalable master."""
+    from discopt import Model
+    from discopt.solvers import milp_simplex as MS
+
+    real = MS.solve_milp_with_lazy_cuts
+    fired = []
+
+    def withdrawn(*args, **kwargs):
+        res = real(*args, **kwargs)
+        term = kwargs.get("terminate_callback")
+        if term is not None and res.objective is not None:
+            fired.append(term({"dual_bound": float(res.objective), "nodes": 1}))
+        stats = dict(res.callback_stats or {})
+        stats["final_tree_bound"] = -math.inf
+        res.callback_stats = stats
+        res.bound = -math.inf
+        return res
+
+    monkeypatch.setattr(MS, "solve_milp_with_lazy_cuts", withdrawn)
+    mdl = Model("oa2591_withdrawn")
+    xs = [mdl.continuous(f"x{i}", lb=0.0, ub=3.0) for i in range(4)]
+    ys = [mdl.binary(f"y{i}") for i in range(4)]
+    for xi, yi in zip(xs, ys):
+        mdl.subject_to(xi <= 3.0 * yi)
+    mdl.subject_to(sum(xs) >= 3.0)
+    mdl.minimize(sum((xi - 0.5) ** 2 for xi in xs) + 0.001 * sum(ys))
+    r = oa.solve_lp_nlp_bb(mdl, time_limit=60.0, gap_tolerance=1e-4, milp_solver="simplex")
+    stats = r.mip_nlp_trace["summary"]["callback_stats"]
+    assert True in fired, fired  # the route's check-in said stop (CLAUDE.md §6)
+    assert stats["early_exit_unconfirmed"] is True, stats
+    assert stats["converged_early"] is False, stats
+    assert not r.gap_certified
+    assert r.bound is None or r.bound == -math.inf, r.bound
