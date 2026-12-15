@@ -2274,7 +2274,6 @@ def _native_kernel_ignored_levers(
     in_tree_presolve_stride,
     kwargs,
     nlp_solver="pounce",
-    pounce_options=None,
 ) -> list[str]:
     """Names of explicitly-set search options the native kernel would ignore (#1615).
 
@@ -2294,18 +2293,23 @@ def _native_kernel_ignored_levers(
     if kwargs.get("obbt_at_root", True) is False:
         levers.append("obbt_at_root")
     # The kernel's in-tree NLP (``_native_kernel_repair_point``) always runs the
-    # default KKT backend with the default POUNCE options, so a caller's
-    # ``nlp_solver``/``pounce_options`` would be dropped without a word -- a refused
-    # POUNCE option never refused (``test_1585_textbook_findings``), an explicit
-    # ``nlp_solver="ipopt"`` never reaching cyipopt. Found when #2420 moved such
-    # models onto the kernel; the Python engine honours both.
+    # default KKT backend (POUNCE), so an explicit ``nlp_solver="ipopt"`` would never
+    # reach cyipopt. Found when #2420 moved such models onto the kernel; the Python
+    # engine honours it.
     if nlp_solver in ("ipopt", "cyipopt"):
         levers.append("nlp_solver")
     # Every other value is POUNCE on the Python engine too: ``"ipm"``/``"sparse_ipm"``
     # are aliases kept since the JAX IPM was retired, and ``"pounce"`` is the
     # default the kernel already runs (``_solve_node_nlp``), so none is a departure.
-    if pounce_options:
-        levers.append("pounce_options")
+    #
+    # ``pounce_options`` is NOT a lever (#2584). #2420 listed it because the kernel's
+    # NLP solves then ran POUNCE's defaults; #2421 passes the caller's options to
+    # every one of them (seed, multistart, in-tree repair, exit repair:
+    # ``_kernel_nlp_options``), so the kernel honours them, and the alias
+    # ``ipopt_options`` -- the same dict after ``_resolve_pounce_options`` -- never
+    # was a lever. Routing on it sent a GAMS ``discopt.opt`` carrying ``tol`` /
+    # ``constr_viol_tol`` to the Python tree: an exact WTN power-chain instance the
+    # kernel certified in 666 s hit a 3600 s limit with an open gap there.
     return levers
 
 
@@ -17036,6 +17040,33 @@ def _role2_slice(seconds, *, whole):
     return float(whole) if _tuning().deterministic else float(seconds)
 
 
+def _raising_swallowed_option_refusals(fn: _F) -> _F:
+    """Refuse the solve when POUNCE refused a caller option anywhere inside it (#2584).
+
+    A refused option is the caller's error, not a solver outcome (#1585, #1590 N1),
+    and every NLP on the solve would be refused the same way. The node handlers let
+    :class:`~discopt.solvers.PounceOptionError` through; the heuristics and polishes
+    around them run under ``except Exception`` and did not, so on the Python spatial
+    tree the refusal was logged at debug level and the solve published ``optimal``
+    with the option dropped. Patching each handler would leave the next one to
+    regress, so the refusal is recorded where it is raised
+    (:func:`~discopt.solvers.record_option_refusal`) and re-raised here, at the end
+    of the outermost solve, if nothing let it escape. Nested solves share the
+    outermost record (:func:`~discopt.solvers.option_refusal_scope`).
+    """
+    from discopt.solvers import option_refusal_scope
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with option_refusal_scope() as refusals:
+            result = fn(*args, **kwargs)
+        if refusals:
+            raise refusals[0]
+        return result
+
+    return cast(_F, wrapper)
+
+
 def _scoped_determinism(fn: _F) -> _F:
     """Publish ``deterministic=True`` onto the active :class:`SolverTuning`.
 
@@ -19197,6 +19228,7 @@ def _runs_in_fresh_stack_chunk(fn: _F) -> _F:
 @_scoped_strategy
 @_debug_outermost_solve
 @_runs_in_fresh_stack_chunk
+@_raising_swallowed_option_refusals
 def solve_model(
     model: Model,
     time_limit: float = 3600.0,
@@ -24166,7 +24198,6 @@ def solve_model(
         in_tree_presolve_stride=in_tree_presolve_stride,
         kwargs=kwargs,
         nlp_solver=nlp_solver,
-        pounce_options=pounce_options,
     )
     _native_bypass = _native_kernel_bypass_reasons(
         mccormick_bounds=mccormick_bounds,

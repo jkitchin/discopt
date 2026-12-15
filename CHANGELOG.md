@@ -10,6 +10,18 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Fixed
+
+- **`pounce_options` (and the GAMS `discopt.opt` keys `tol` / `constr_viol_tol`) no
+  longer move a solve off the native spatial kernel (#2584).** The kernel route has passed
+  the caller's NLP options to every NLP it runs since #2421; the routing check predated
+  that. A `constr_viol_tol` below 1e-6 now also holds the published point to it: a
+  certified result whose point misses it is reported `feasible`, uncertified, with the
+  measured excess in `solver_stats["certificate/requested_feasibility_excess"]`.
+- **A POUNCE option POUNCE refuses now refuses the solve on every route (#2584).** On the
+  Python spatial tree the refusal was swallowed by heuristic error handling and the solve
+  returned `optimal` with the option dropped.
+
 ## [0.16.0] - 2026-12-13
 
 ### Added
