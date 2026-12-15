@@ -8,12 +8,20 @@ gancns and gastrans135 ended ``time_limit`` with a verified point and
 ``bound=0.0``, and gastrans582_cold13 given a verified point as
 ``initial_solution`` ran the full 30 s and returned ``feasible``, no bound.
 
-Two pieces: ``Model.solve`` certifies a verified incumbent of a constant
-objective (``_certify_constant_objective``), and ``solve_model`` stops at a
-verified heuristics-first point instead of searching
-(``_constant_objective_seed_result``). Controls: a point ``verify_point``
-rejects is not certified, a non-constant objective is untouched, and a ``0 * x``
-objective (constant in value, not in form) keeps its route.
+Three pieces, all in ``Model.solve``:
+
+* ``_certify_constant_objective`` certifies a verified incumbent of a constant
+  objective;
+* ``_constant_objective_pre_result`` skips the search when a verified point is
+  already in hand: the caller's ``initial_solution`` / ``warm_start``, or a
+  pre-setup finder's (#2471 early primal, #2469 trivial points and
+  heuristics-first);
+* a verified caller point is adopted into any result that lacks a better one,
+  so it is never dropped (gancns, seeded with its optimum, returned no point).
+
+Controls: a point ``verify_point`` rejects is not certified or adopted, a
+non-constant objective is not certified, and a ``0 * x`` objective (constant in
+value, not in form) keeps its route.
 """
 
 from __future__ import annotations
@@ -168,3 +176,72 @@ def test_heuristics_first_point_does_not_end_a_non_constant_solve(monkeypatch):
     monkeypatch.setattr(solver_mod, "_heur_first_point", lambda *a, **k: (flat, 2.0, "fake"))
     r = m.solve(time_limit=20)
     assert "constant objective: verified" not in (r.algorithm_route or "")
+
+
+# --- the caller's own point (initial_solution) -----------------------------
+
+
+def _seed(m, values):
+    return {v: values[v.name] for v in m._variables}
+
+
+def test_verified_initial_solution_ends_a_constant_objective_solve(monkeypatch):
+    m = _feasibility_minlp()
+    monkeypatch.setattr(solver_mod, "solve_model", _must_not_run)
+    r = m.solve(time_limit=20, initial_solution=_seed(m, {"x": 1.0, "y": 2.0, "z": 1.0}))
+    assert r.status == "optimal"
+    assert r.gap_certified is True
+    assert r.bound == pytest.approx(0.0)
+    assert r.bound_source == "constant_objective"
+    assert "constant objective: verified initial point" in (r.algorithm_route or "")
+    assert float(r.x["x"]) * float(r.x["y"]) == pytest.approx(2.0)
+
+
+def test_rejected_initial_solution_does_not_end_the_solve(monkeypatch):
+    m = _feasibility_minlp()
+    calls = _route_returns(monkeypatch, _GOOD)
+    r = m.solve(time_limit=5, initial_solution=_seed(m, {"x": 1.0, "y": 1.0, "z": 1.0}))
+    assert calls, "a seed verify_point rejects must not end the solve"
+    assert "verified initial point" not in (r.algorithm_route or "")
+    # The route's own verified point is still certified.
+    assert r.status == "optimal" and r.gap_certified is True
+
+
+@pytest.mark.parametrize("objective", [0.0, lambda x, y, z: (x - 2.0) ** 2 + z])
+def test_verified_initial_solution_is_never_dropped(monkeypatch, objective):
+    """The route ends with no point: the caller's verified point is reported."""
+    m = _feasibility_minlp(objective)
+    calls = _route_returns(monkeypatch, {}, status="time_limit", objective=None)
+    if callable(objective):
+        r = m.solve(time_limit=5, initial_solution=_seed(m, {"x": 1.0, "y": 2.0, "z": 1.0}))
+        assert calls
+        assert r.x, "the verified initial point was dropped from the result"
+        assert float(r.x["x"]) * float(r.x["y"]) == pytest.approx(2.0)
+        assert r.objective == pytest.approx(2.0)
+        assert "verified initial point" in (r.algorithm_route or "")
+    else:
+        # Constant objective: the seed ends the solve before the route.
+        r = m.solve(time_limit=5, initial_solution=_seed(m, {"x": 1.0, "y": 2.0, "z": 1.0}))
+        assert not calls
+        assert r.x and r.gap_certified is True
+
+
+def test_rejected_initial_solution_is_not_adopted(monkeypatch):
+    m = _feasibility_minlp(lambda x, y, z: (x - 2.0) ** 2 + z)
+    _route_returns(monkeypatch, {}, status="time_limit", objective=None)
+    r = m.solve(time_limit=5, initial_solution=_seed(m, {"x": 1.0, "y": 1.0, "z": 1.0}))
+    assert not r.x
+
+
+def test_initial_solution_does_not_bypass_an_incumbent_callback():
+    """A callback that vetoes every point must see the seed too: no short-circuit,
+    no adoption past it (the pre-setup finders' #2471 exclusions)."""
+    m = _feasibility_minlp()
+    r = m.solve(
+        time_limit=5,
+        initial_solution=_seed(m, {"x": 1.0, "y": 2.0, "z": 1.0}),
+        incumbent_callback=lambda ctx, model, solution: False,
+    )
+    assert "verified initial point" not in (r.algorithm_route or "")
+    assert r.bound_source != "constant_objective"
+    assert not r.x

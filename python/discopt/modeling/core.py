@@ -12548,16 +12548,76 @@ class Model:
         # starts from zero.
         _reset_lp_sign_counter(self)
 
+        _caller_seed_memo: list = []
+
+        def _verified_caller_seed() -> Optional[dict]:
+            """The caller's ``initial_solution`` / ``warm_start`` point as a
+            ``SolveResult.x`` dict when ``verify_point`` accepts it on the declared
+            model, else ``None``. Unlike the finders' points it arrives unchecked,
+            so it is judged here, by the #1561 rule, once per solve.
+
+            ``None`` under the pre-setup finders' exclusions (#2471): a solver the
+            caller named (``solver="pounce"`` promises one local solve and reports
+            its own point), callbacks (a ``lazy_constraints`` or ``cut_callback``
+            may reject a point ``verify_point`` accepts, and an
+            ``incumbent_callback`` vetoes points), and a decomposition."""
+            if not _caller_seed_memo:
+                _seed_x = None
+                if (
+                    _x0_flat is not None
+                    and solver in (None, "bb")
+                    and lazy_constraints is None
+                    and incumbent_callback is None
+                    and cut_callback is None
+                    and not kwargs.get("decomposition")
+                    and _model_unchanged_since_entry()
+                ):
+                    from types import SimpleNamespace as _SeedNS
+
+                    from discopt.solver import _unpack_solution as _unpack_seed
+
+                    _cand = _unpack_seed(self, np.asarray(_x0_flat, dtype=np.float64))
+                    if _verify_snap is not None and _verify_snap_vars is not None:
+                        _seed_ok, _ = _judge_declared_point(
+                            _SeedNS(x=_cand),
+                            _verify_snap[0],
+                            _verify_snap_vars,
+                            _verify_snap_logic,
+                        )
+                    else:
+                        _seed_ok, _ = _judge_declared_point(_SeedNS(x=_cand))
+                    _seed_x = _cand if _seed_ok else None
+                _caller_seed_memo.append(_seed_x)
+            return _caller_seed_memo[0]
+
         def _constant_objective_pre_result():
-            """The first verified pre-setup point as the result, when the objective
-            is a constant; ``None`` otherwise. Each finder (#2471's early primal, the
+            """The first verified point in hand before the search, as the result,
+            when the objective is a constant; ``None`` otherwise. The caller's
+            ``initial_solution`` / ``warm_start`` is verified here
+            (:func:`_verified_caller_seed`). Each finder (#2471's early primal, the
             #2469 trivial points and heuristics-first phase) returns only points
             ``verify_point`` accepted on the declared model, flat over the variables
-            declared at entry, which ``_model_unchanged_since_entry`` confirms."""
+            declared at entry, which ``_model_unchanged_since_entry`` confirms.
+
+            The result skips ``solve_model``, so it carries no multipliers and no
+            route statistics: there is no NLP or tree solve to report them from."""
             if _constant_objective_entry is None or not _model_unchanged_since_entry():
                 return None
             from discopt.solver import _unpack_solution as _unpack_const
 
+            _seed_x = _verified_caller_seed()
+            if _seed_x is not None:
+                _wall = _time.perf_counter() - _t_primary0
+                return SolveResult(
+                    status="feasible",
+                    objective=_constant_objective_entry,
+                    x=_seed_x,
+                    wall_time=_wall,
+                    python_time=_wall,
+                    node_count=0,
+                    bound_valid=False,
+                    algorithm_route="constant objective: verified initial point",
+                )
             for _flat, _src in (
                 (None if _early_seed is None else _early_seed.x, "early primal"),
                 (None if _trivial_early is None else _trivial_early[0], "trivial point"),
@@ -12578,6 +12638,9 @@ class Model:
                 )
             return None
 
+        # Judged now, on the model as declared: the solve may add columns and rows,
+        # after which the declared model cannot be rebuilt to judge it against.
+        _verified_caller_seed()
         _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
         try:
             with (
@@ -13142,6 +13205,27 @@ class Model:
                         else "early trivial point"
                     )
                     result.algorithm_route = f"{result.algorithm_route or 'unknown'} [#2469 {_tag}]"
+            # The caller's own verified point is never dropped. Measured on
+            # MINLPLib gancns at 30 s: seeded with a certified-optimal point as
+            # ``initial_solution``, the solve returned ``time_limit`` with no
+            # ``x`` at all. Same gate as the points above: installed only when it
+            # improves on the route's incumbent, refused loudly on a contradiction.
+            _seed_x = _verified_caller_seed()
+            if _seed_x is not None:
+                _seed_obj = _objective_at_point(self, _seed_x)
+                if _seed_obj is not None and _adopt_verified_incumbent(
+                    self,
+                    result,
+                    float(_seed_obj),
+                    _seed_x,
+                    abs_gap_tolerance,
+                    what="caller's initial point: DISCARDING the verified point",
+                    issue="initial point",
+                    adopted_log="caller's initial point: adopted the verified point",
+                ):
+                    result.algorithm_route = (
+                        f"{result.algorithm_route or 'unknown'} [verified initial point]"
+                    )
 
         # Attach model reference and auto-generate LLM explanation
         result._model = self

@@ -1883,7 +1883,13 @@ convertible one; ex7_3_6 is reference-infeasible.
   gancns, gastrans135 ended `time_limit` holding a verified point.
   Fixed: `Model.solve` certifies a verified incumbent of a `Constant`
   objective (bound = objective = the constant), and stops before the
-  search when a pre-setup finder (#2471, #2469) already verified one. Plus
+  search when a pre-setup finder (#2471, #2469) already verified one, or
+  the caller's `initial_solution` / `warm_start` passes `verify_point`.
+  A verified caller point is also adopted into any result without a
+  better one: seeded with its optimum, gancns had returned `time_limit`
+  with no point (the review on #2579). Seeded at 30 s after the fix:
+  camcns 0.09 s, gancns 0.11 s, gastrans135 2.1 s, gastrans582_cold13
+  8.4 s, all `optimal` with no search. Plus
   the heuristic rounding MILP goes through `solve_milp_point` (it reads
   only the point). Interleaved A/B on the 27, v0.16.0 vs the branch, 2
   reps, 30 s, every incumbent verified: **3 newly solved (camcns,
