@@ -265,3 +265,26 @@ def test_rsyn0805m_relaxation_and_flagged_solve(monkeypatch):
     assert res.bound >= RSYN_OPT - 1e-6 * RSYN_OPT
     assert len(res.x) == 170
     assert not any(str(k).startswith(BH.ROW_PREFIX) for k in (res.constraint_duals or {}))
+
+
+def test_separation_adds_rows_violated_at_the_relaxation_point():
+    m = _unit_model()  # max z - 0.5 x: the relaxation optimum is fractional
+    new, rep = BH.add_hull_cuts(m)
+    assert rep.n_pool > 0 and rep.n_rounds >= 1
+    assert 0 < rep.n_cuts <= rep.n_pool
+    assert new is not m and len(new._constraints) == len(m._constraints) + rep.n_cuts
+
+
+def test_separation_adds_nothing_when_the_model_already_implies_the_pool():
+    # The slay/clay finding (performance-plan.md §158): rows the rest of the model
+    # already implies are never violated at its relaxation optimum, cost LP work at
+    # every node, and must not be added. Make that literal: write the pool into the
+    # model as ordinary rows, then ask again.
+    m = _unit_model()
+    pool, _rep = BH.compute_hull_cuts(m)
+    cols, *_ = BH._flat_columns(m)
+    for cut in pool:
+        m.subject_to(sum(c * cols[j] for j, c in zip(cut.cols, cut.coefs)) <= cut.rhs)
+    new, rep = BH.add_hull_cuts(m)
+    assert rep.n_pool > 0 and rep.n_rounds == 1
+    assert rep.n_cuts == 0 and new is m

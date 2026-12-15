@@ -89,19 +89,24 @@ INT_TOL = 1e-5
 LP_MARGIN = 1e-7
 #: A candidate must cut the block relaxation by more than this (relative).
 MIN_VIOLATION = 1e-6
+#: Separation rounds (relaxation solves) at most; each adds the violated pool rows.
+MAX_SEPARATION_ROUNDS = 2
+#: A pool row is violated at the relaxation point by more than this (relative).
+SEPARATION_TOL = 1e-6
 #: Declared bounds at or beyond this magnitude mean "no bound" (#1678 sentinel).
 _INF = 1e19
 
 
 def wall_cap(time_limit: Optional[float]) -> float:
-    """Seconds the pass may spend: 10% of ``time_limit``, at least 1 s, at most 10 s.
+    """Seconds the pass may spend: 20% of ``time_limit``, at least 1 s, at most 30 s.
 
-    Measured on the slowest rsyn instance (rsyn0840m04m, 308 blocks, 136 distinct):
-    1.9 s. The cap bounds an unrelated model with many small selector groups.
+    Measured on the slowest rsyn instance (rsyn0840m04m): the row pool 2.4 s, each
+    relaxation solve 2.4 s (5.5 s once rows are added). Past the cap the pass keeps
+    the rows it has already selected; each is valid on its own.
     """
     if time_limit is None or not np.isfinite(time_limit):
-        return 10.0
-    return float(min(max(0.1 * float(time_limit), 1.0), 10.0))
+        return 30.0
+    return float(min(max(0.2 * float(time_limit), 1.0), 30.0))
 
 
 def enabled() -> bool:
@@ -128,6 +133,10 @@ class HullReport:
     n_blocks_with_cuts: int = 0
     n_distinct: int = 0
     n_cuts: int = 0
+    #: Rows the geometry produced (``n_cuts`` is how many were added).
+    n_pool: int = 0
+    #: Relaxation solves the separation loop ran.
+    n_rounds: int = 0
     skipped: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     abandoned: bool = False
     seconds: float = 0.0
@@ -745,27 +754,12 @@ def compute_hull_cuts(
     return cuts, rep
 
 
-def add_hull_cuts(
-    model: Any,
-    *,
-    deadline: Optional[Callable[[], bool]] = None,
-    max_seconds: Optional[float] = None,
-) -> tuple[Any, HullReport]:
-    """Return ``model`` with the hull cuts appended, or ``model`` itself if none.
-
-    A shallow copy with a fresh ``_constraints`` list, as the other pre-solve
-    rewrites build it (``soc_rewrite``, ``objective_epigraph``): the caller's model
-    and its constraint objects are never mutated, and the variables are shared, so
-    the solution vector keeps its layout. Rows are named ``_bigm_hull<i>``.
-    """
+def _with_rows(model: Any, cols: list[Any], cuts: list[HullCut]) -> Any:
+    """A shallow copy of ``model`` with ``cuts`` appended as ``_bigm_hull<i>`` rows."""
     import copy as _copy
 
     from discopt.modeling.core import Constraint
 
-    cuts, rep = compute_hull_cuts(model, deadline=deadline, max_seconds=max_seconds)
-    if not cuts:
-        return model, rep
-    cols, *_ = _flat_columns(model)
     new_constraints = list(model._constraints)
     for i, cut in enumerate(cuts):
         expr = sum(coef * cols[c] for c, coef in zip(cut.cols, cut.coefs))
@@ -776,16 +770,114 @@ def add_hull_cuts(
     new_model = _copy.copy(model)
     new_model._constraints = new_constraints
     setattr(new_model, "_convexity_classification_cache", None)
+    return new_model
+
+
+def _relaxation_point(model: Any, max_wall: float) -> Optional[np.ndarray]:
+    """The continuous relaxation's solution (integrality dropped), or None.
+
+    The same solve the convex-MINLP route starts from (``oa._decompose_model`` +
+    ``oa._solve_nlp_relaxation``). On a nonconvex model it is a local solution; the
+    point only *selects* rows (each row is valid by construction), so a local point
+    can cost strength, never soundness.
+    """
+    from discopt.solvers.oa import _decompose_model, _solve_nlp_relaxation
+
+    decomp = _decompose_model(model)
+    x, _obj = _solve_nlp_relaxation(
+        decomp.evaluator, decomp.lb, decomp.ub, "ipm", max_wall_time=max_wall
+    )
+    if x is None:
+        return None
+    x = np.asarray(x, dtype=float).ravel()
+    return x if np.all(np.isfinite(x)) else None
+
+
+def _violated(cuts: list[HullCut], x: np.ndarray) -> list[int]:
+    out = []
+    for i, cut in enumerate(cuts):
+        lhs = sum(c * x[j] for j, c in zip(cut.cols, cut.coefs))
+        if lhs - cut.rhs > SEPARATION_TOL * (1.0 + abs(cut.rhs)):
+            out.append(i)
+    return out
+
+
+def add_hull_cuts(
+    model: Any,
+    *,
+    deadline: Optional[Callable[[], bool]] = None,
+    max_seconds: Optional[float] = None,
+    separate: bool = True,
+) -> tuple[Any, HullReport]:
+    """Return ``model`` with hull rows appended, or ``model`` itself if none.
+
+    ``separate=True`` (what the solve uses) adds only the pool rows violated at
+    the continuous relaxation's solution, re-solving the relaxation with them for up
+    to :data:`MAX_SEPARATION_ROUNDS` rounds. Measured (``performance-plan.md`` §158):
+    a row the rest of the model already implies costs LP work at every node and
+    moves no bound; on slay/clay none of the pool was violated at the relaxation
+    optimum and adding all of it lost two certificates and slowed slay 1.4-2x,
+    while rsyn, batchs, csched1a and hda had 9-67% of their pool violated.
+    With no relaxation point the pass adds nothing (``no_relaxation_point``).
+    ``separate=False`` adds the whole pool (tests, and the measurement above).
+
+    A shallow copy with a fresh ``_constraints`` list, as the other pre-solve
+    rewrites build it (``soc_rewrite``, ``objective_epigraph``): the caller's model
+    and its constraint objects are never mutated, and the variables are shared, so
+    the solution vector keeps its layout.
+    """
+    t0 = time.perf_counter()
+    pool, rep = compute_hull_cuts(model, deadline=deadline, max_seconds=max_seconds)
+    rep.n_pool = len(pool)
+    if not pool:
+        return model, rep
+    cols, *_ = _flat_columns(model)
+    if not separate:
+        chosen = pool
+    else:
+        chosen = []
+        taken: set[int] = set()
+        current = model
+        for _round in range(MAX_SEPARATION_ROUNDS):
+            spent = time.perf_counter() - t0
+            if (deadline is not None and deadline()) or (
+                max_seconds is not None and spent > max_seconds
+            ):
+                rep.abandoned = True
+                break
+            budget = 30.0 if max_seconds is None else max(0.5, max_seconds - spent)
+            x = _relaxation_point(current, budget)
+            if x is None or x.size < len(cols):
+                if _round == 0:
+                    rep.skipped["no_relaxation_point"] = (
+                        rep.skipped.get("no_relaxation_point", 0) + 1
+                    )
+                break
+            new = [i for i in _violated(pool, x[: len(cols)]) if i not in taken]
+            rep.n_rounds += 1
+            if not new:
+                break
+            taken.update(new)
+            chosen = [pool[i] for i in sorted(taken)]
+            current = _with_rows(model, cols, chosen)
+    rep.n_cuts = len(chosen)
+    rep.seconds = time.perf_counter() - t0
+    rep.skipped = dict(rep.skipped)
     logger.info(
-        "bigm hull: %d cut(s) on %d of %d block(s) (%d distinct) in %.2fs; skipped %s",
+        "bigm hull: %d of %d pool row(s) on %d of %d block(s) (%d distinct), "
+        "%d round(s), %.2fs; skipped %s",
         rep.n_cuts,
+        rep.n_pool,
         rep.n_blocks_with_cuts,
         rep.n_blocks,
         rep.n_distinct,
+        rep.n_rounds,
         rep.seconds,
         rep.skipped,
     )
-    return new_model, rep
+    if not chosen:
+        return model, rep
+    return _with_rows(model, cols, chosen), rep
 
 
 def strip_duals(result: Any) -> None:
