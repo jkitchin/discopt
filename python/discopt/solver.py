@@ -20744,6 +20744,24 @@ def solve_model(
         _carry_solve_clocks(_soc_caller_model, model)
         logger.debug("rewrote %d squared-form cone row(s) to norm form", len(_soc_rows))
 
+    # --- #2588: projected hull cuts for big-M selector blocks (default OFF) ---
+    # Valid rows on the original columns (``_relax/bigm_hull.py``), appended to a
+    # shallow copy, so every route below -- the convex-MINLP master, the spatial
+    # tree, the MILP engines -- reads them as ordinary affine rows and the solution
+    # keeps its layout. Ahead of the router: the rows are affine, so the convexity
+    # verdict is unchanged. Bounded by its own wall cap and the #1456 abandon hook;
+    # stopping early keeps the rows already built (each is valid on its own).
+    from discopt._relax import bigm_hull as _bigm_hull
+
+    if _bigm_hull.enabled() and _presolve_deadline.afford("bigm_hull"):
+        _hull_src = model
+        model, _hull_report = _bigm_hull.add_hull_cuts(
+            model,
+            deadline=_presolve_deadline.abandon_hook("bigm_hull"),
+            max_seconds=_bigm_hull.wall_cap(time_limit),
+        )
+        _carry_solve_clocks(_hull_src, model)
+
     # --- #1059: auto-route a convexity-certified MINLP to the MIP-NLP family ---
     # Only when the caller expressed no preference -- neither an explicit
     # solver= (including solver="bb"), nor any option this family would drop.
