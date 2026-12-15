@@ -22643,3 +22643,71 @@ Outside the 21 rows the node LP is not most of the node (other phases cap
 the 0.13x wall per node at 1.68x nodes). Negative result: do not rebuild
 this lever for the kernel without a stronger node relaxation to pair it
 with.
+
+## 159. #2535: the phase-budget pair, and what was not the budget (2026-12-15)
+
+#2535 listed crudeoil_lee4_08 and routingdelay_bigm as phase-budget
+regressions, found in p17 and lost when #2492's pre-phase took the
+phase. On main (2857f06) turning the pre-phase's LP-only undercover off
+recovers neither (0/2 each, 30 s). Three causes, three changes.
+
+**A pump whose build its cap cut reported "declined".** Both pumps
+build the McCormick LP under `abort_deadline`; a build the cap cut
+returned `declined`, and the second pass reruns only heuristics that
+stopped on time, so the pump never got a longer cap. On crudeoil_lee2_08
+the one run where the build finished and timed out instead was rerun and
+found the point. Now a build the deadline cut is `time_limit`; a build
+that fails with time left is still a decline. 30 s, 2 runs per arm
+alternating: crudeoil_lee2_08 0/2 -> 2/2, crudeoil_lee4_08 0/2 -> 1/2.
+
+**routingdelay_bigm: a vertex, not a budget.** `oa_rounding` alone at
+60 s found nothing on main and found the point in 8.2 s at p16 (7aa7bd3).
+The cause is #2491's move of the rounding MILP to `solve_milp_point`
+(no presolve-free cross-check): both solves are optimal (26.6342) with
+the same integers, but two free columns in no priced row come back at
+1575.6 and 507 instead of 24.3 and 3.6. The completion NLP from the
+first point stops at its iteration limit (9 s); from the second it
+solves in 0.9 s. Restoring the cross-check would pick the other vertex
+by luck at 1.8 s per MILP. Starts tried (oa_rounding alone, 30 s):
+
+| completion start | routing | waters | watersbp | hda |
+| --- | --- | --- | --- | --- |
+| MILP point (before) | miss | found | found | found |
+| MILP integers, reference continuous | found | miss | miss | found |
+| only unbounded columns from reference | found | miss | miss | found |
+| projection LP, start only | found | found | found | found |
+
+The projection LP keeps the integers and SOS1 members, moves the other
+columns L1-nearest the reference under the linear rows and elastic cuts,
+and takes 0.01-0.06 s. Used also as the next round's linearization point
+it lost watersbp in 3 of 3 runs (a 1e-13 move changed round 2's MILP),
+so only the start changes. `DISCOPT_OA_PROJECT_START`, default ON.
+
+**Then the budget.** In the solve the projection alone found nothing:
+the first pass gave `nl_dive` its 2.56 s share and `oa_rounding` 0.49 s,
+cut by the pass's end; the second pass, in schedule order, gave
+`nl_dive` 4.36 s more and `oa_rounding` 0.84 s. With `nl_dive` off,
+`oa_rounding` found the point in 2.95 s. `DISCOPT_HEUR_FIRST_CUT_FIRST`
+(default ON): the second pass runs first the heuristics the pass's end
+cut short, then those that had their whole share.
+
+**Panel (80929a6, 30 s, 2 jobs, the 73-instance corpus, #2491's 31 and
+#2492's 33; both flags ON vs OFF, the pump fix in both arms).** Cert-clean:
+certified 60 -> 63, none lost, no error, 214 incumbent checks; the rows
+the absolute 1e-5 check flags are the rounding rows #2535 records
+(chp_shorttermplan2b, the three nd_netgen, deb8). Points: the 31 18 -> 20,
+the 33 11 -> 14, the corpus 71 -> 71 (gained heatexch_gen3, lost
+bchoco08). Reruns of every changed row, 2 per arm:
+
+| instance | OFF (panel + reruns) | ON |
+| --- | --- | --- |
+| routingdelay_bigm | 0/3 | 3/3 (147.777) |
+| heatexch_gen3 | 0/3 | 3/3 |
+| bchoco08 | 1/3 | 0/3 |
+| gastrans582 cold17_95, mild10, warm31 | 0-1 of 3 | 0-1 of 3 |
+
+parabol5_2_2, parabol5_2_3, waterno2_18, casctanks and carton9 move by
+up to 35x in both arms between runs (parabol5_2_3 OFF 57207.8 and
+1576.7); not attributable. Consistent: two gained, none lost 3 of 3.
+bchoco08 (1/3 OFF, 0/3 ON) is not ruled out as a loss at this count; the
+gastrans582 rows are found in both arms at the same rate.
