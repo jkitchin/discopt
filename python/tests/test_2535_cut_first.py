@@ -8,9 +8,21 @@ end). The second pass, in schedule order, gave ``nl_dive`` 4.36 s again and
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from discopt import heuristics as H
-from test_2491_first_point_completion import _fake, _fake_clock, _mixed
+from test_2491_first_point_completion import _fake, _mixed
+
+
+def _frozen_clock(monkeypatch):
+    """``time.perf_counter`` that only the fakes advance. The asserted shares are
+    fractions of the time left, so real time spent before the first heuristic (cold
+    caches when other modules ran first: 0.12 s measured) must not count."""
+    base = time.perf_counter()
+    clock = [0.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: base + clock[0])
+    return clock
 
 
 @pytest.fixture(autouse=True)
@@ -28,7 +40,7 @@ def test_second_pass_runs_the_cut_short_first(monkeypatch, on):
     monkeypatch.delenv("DISCOPT_HEUR_FIRST_LINEAR_ROWS", raising=False)
     monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")  # main's pre-phase (#2492)
     monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "0")
-    clock = _fake_clock(monkeypatch)
+    clock = _frozen_clock(monkeypatch)
 
     def slow_start(m, ev, be, dl):
         clock[0] += 3.9  # the shared start leaves the pass 5.1 s of 9

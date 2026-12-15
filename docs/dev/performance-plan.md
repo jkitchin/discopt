@@ -22711,3 +22711,6 @@ up to 35x in both arms between runs (parabol5_2_3 OFF 57207.8 and
 1576.7); not attributable. Consistent: two gained, none lost 3 of 3.
 bchoco08 (1/3 OFF, 0/3 ON) is not ruled out as a loss at this count; the
 gastrans582 rows are found in both arms at the same rate.
+
+Of #2535's 14, this finds crudeoil_lee4_08 and routingdelay_bigm (and
+the intermittent crudeoil_lee2_08); the other 12 are #2595.
