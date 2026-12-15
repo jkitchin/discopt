@@ -13325,6 +13325,37 @@ def _convex_route_exact_milp_first_enabled() -> bool:
     return os.environ.get("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "1") != "0"
 
 
+def _warn_convex_route_declined_for_nlp_options(caller_set: list[str], model) -> None:
+    """Say so when NLP options keep a convex MINLP off the #1059 route (#2584).
+
+    The MIP-NLP family runs its NLP subproblems at its own options, so a caller's
+    ``ipopt_options`` / ``pounce_options`` keeps the model on NLP branch-and-bound,
+    which honours them. That is the right call, but nothing said it: the route
+    label read ``nlp-bb ... (convex MINLP, auto-selected)``. Measured on the
+    in-repo ``fac2`` with ``pounce_options={"tol": 1e-9, "constr_viol_tol": 1e-9}``
+    (the #2584 panel, 30 s): ``feasible``, uncertified, in 4.5 s, against
+    ``optimal`` and certified in 1.6 s on the convex route without the options. A
+    GAMS ``discopt.opt`` carrying ``tol`` triggers it. Silent when the model would
+    not have been routed anyway, and for the other options in the list, which
+    name an engine (``nlp_bb=True``, ``strategy``, a callback) and so already are
+    the caller's choice of route.
+    """
+    if "ipopt_options" not in caller_set:
+        return
+    if _convex_minlp_auto_route(model)[0] is None:
+        return
+    import warnings
+
+    warnings.warn(
+        "ipopt_options/pounce_options keep this convexity-certified MINLP off the "
+        "MIP-NLP route (#1059), whose NLP subproblems run at their own options; it is "
+        "solved by NLP branch-and-bound, which honours them but may not certify the "
+        "global optimum the MIP-NLP route would. Drop the NLP options to use that "
+        "route, or pass solver='mip-nlp' to use it with the options ignored.",
+        stacklevel=3,
+    )
+
+
 def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str, Any]]:
     """Decide whether ``model`` should be solved by the MIP-NLP family (#1059).
 
@@ -20627,6 +20658,7 @@ def solve_model(
                 + ", ".join(_caller_set)
                 + ")"
             )
+            _warn_convex_route_declined_for_nlp_options(_caller_set, model)
         else:
             _spent = _budget_spent_result("the convex-MINLP auto-route")
             if _spent is not None:

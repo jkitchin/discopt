@@ -21,6 +21,10 @@ The release procedure that produces these entries is documented in
 - **A POUNCE option POUNCE refuses now refuses the solve on every route (#2584).** On the
   Python spatial tree the refusal was swallowed by heuristic error handling and the solve
   returned `optimal` with the option dropped.
+- **NLP options that keep a convexity-certified MINLP off the MIP-NLP route now say so
+  (#2584).** That route runs its NLP subproblems at its own options, so `pounce_options`
+  keeps such a model on NLP branch-and-bound (on `fac2`: uncertified in 4.5 s instead of
+  certified in 1.6 s). This used to happen without a word.
 
 ## [0.16.0] - 2026-12-13
 

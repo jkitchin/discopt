@@ -180,3 +180,42 @@ def test_a_point_outside_the_request_loses_its_certificate(monkeypatch):
     assert r.bound == pytest.approx(base.bound, abs=1e-6)
     assert r.solver_stats["certificate/requested_feasibility_unmet"] == 1.0
     assert r.solver_stats["certificate/requested_feasibility_excess"] == pytest.approx(1e-7)
+
+
+# ── found by the #2584 panel: NLP options keep a convex MINLP off #1059 ──────
+
+
+def _convex_minlp():
+    m = dm.Model("convex_minlp")
+    x = m.continuous("x", lb=0, ub=4)
+    y = m.binary("y")
+    m.minimize((x - 2.5) ** 2 + 3 * y)
+    m.subject_to(x <= 1 + 3 * y)
+    return m
+
+
+def test_nlp_options_declining_the_convex_route_are_reported():
+    import discopt.solver as solver_mod
+
+    assert solver_mod._convex_minlp_auto_route(_convex_minlp())[0] is not None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        r = _convex_minlp().solve(time_limit=60, pounce_options={"tol": 1e-9})
+    hits = [w for w in caught if "MIP-NLP route" in str(w.message)]
+    assert len(hits) == 1, [str(w.message) for w in caught]
+    assert r.objective == pytest.approx(min(1.5**2, 3.0), abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("build", "kw"),
+    [
+        (_convex_minlp, {}),  # routed: nothing declined
+        (_convex_minlp, {"nlp_bb": True}),  # an engine the caller named
+        (_haverly, {"pounce_options": {"tol": 1e-9}}),  # nonconvex: never routed
+    ],
+)
+def test_no_route_warning_when_nothing_was_declined_for_nlp_options(build, kw):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        build().solve(time_limit=60, **kw)
+    assert not [w for w in caught if "MIP-NLP route" in str(w.message)]
