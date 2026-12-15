@@ -12548,7 +12548,7 @@ class Model:
         # starts from zero.
         _reset_lp_sign_counter(self)
 
-        _caller_seed_memo: list = []
+        _caller_seed_memo: list[Optional[dict]] = []
 
         def _verified_caller_seed() -> Optional[dict]:
             """The caller's ``initial_solution`` / ``warm_start`` point as a
