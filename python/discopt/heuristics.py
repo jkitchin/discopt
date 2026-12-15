@@ -390,6 +390,22 @@ class _Run:
         finally:
             self.close()
 
+    def unbuilt(self, reason: str) -> HeuristicResult:
+        """The heuristic's relaxation was not built: ``time_limit`` when the deadline
+        cut the build, else ``declined``. A cut build is a heuristic that ran out of
+        time; reported as ``declined``, the heuristics-first phase's second pass, which
+        reruns only heuristics that stopped on time, never gave it more (#2535:
+        crudeoil_lee4_08's pump, whose build its first-pass cap aborted)."""
+        if self.deadline is not None and time.perf_counter() >= self.deadline:
+            self.close()
+            return HeuristicResult(
+                self.name,
+                "time_limit",
+                reason=f"time limit reached ({reason})",
+                stats={**self.stats, "wall": time.perf_counter() - self.t0},
+            )
+        return self.declined(reason)
+
     def declined(self, reason: str) -> HeuristicResult:
         self.close()
         return HeuristicResult(
@@ -1520,7 +1536,7 @@ def nonconvex_pump(
             trace=list(st.trace),
         )
     if not st.built and x is None:
-        return run.declined(st.stop or "the relaxation could not be built")
+        return run.unbuilt(st.stop or "the relaxation could not be built")
     return run.finish(x, f"no point ({st.stop})")
 
 
@@ -1591,7 +1607,7 @@ def lp_feasibility_pump(
     if st.get("stop"):
         return run.declined(st["stop"])
     if not st.get("built"):
-        return run.declined("the relaxation could not be built in the time limit")
+        return run.unbuilt("the relaxation could not be built in the time limit")
     return run.finish(x)
 
 

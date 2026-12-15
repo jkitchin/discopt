@@ -5912,6 +5912,156 @@ def one_hot_swap_search(
     return cand
 
 
+def _linear_row_triplets(model: Model, n: int):
+    """The model's linear rows as COO triplets: ``(ur, uc, uv, ub_rhs)`` for the
+    ``<=`` rows (``>=`` rows negated) and ``(er, ec, ev, eq_rhs)`` for the ``==``
+    rows, over the first ``n`` columns, and the number of rows read."""
+    from discopt.solvers._root_presolve import _collect_linear_rows
+
+    ur: list[int] = []
+    uc: list[int] = []
+    uv: list[float] = []
+    ub_rhs: list[float] = []
+    er: list[int] = []
+    ec: list[int] = []
+    ev_: list[float] = []
+    eq_rhs: list[float] = []
+    n_linear = 0
+    for row in _collect_linear_rows(model, n):
+        n_linear += 1
+        cols = list(row.terms.keys())
+        vals = [float(v) for v in row.terms.values()]
+        rhs = -float(row.const)  # the row is ``sum terms + const <sense> 0``
+        if row.sense == "==":
+            er += [len(eq_rhs)] * len(cols)
+            ec += cols
+            ev_ += vals
+            eq_rhs.append(rhs)
+        elif row.sense == "<=":
+            ur += [len(ub_rhs)] * len(cols)
+            uc += cols
+            uv += vals
+            ub_rhs.append(rhs)
+        else:  # ">="
+            ur += [len(ub_rhs)] * len(cols)
+            uc += cols
+            uv += [-v for v in vals]
+            ub_rhs.append(-rhs)
+    return ur, uc, uv, ub_rhs, er, ec, ev_, eq_rhs, n_linear
+
+
+def _append_elastic_cuts(cuts, slack0: int, ur, uc, uv, ub_rhs) -> int:
+    """Append ``cuts = (A, b)`` as ``<=`` rows, each scaled to max |coefficient| 1 and
+    given its own slack column (from column ``slack0`` on); the number of cuts."""
+    import scipy.sparse as sp
+
+    if cuts is None or cuts[0].shape[0] == 0:
+        return 0
+    A_cut = sp.csr_matrix(cuts[0])
+    b_cut = np.asarray(cuts[1], dtype=np.float64)
+    n_cut = int(A_cut.shape[0])
+    coo = A_cut.tocoo()
+    scale = np.maximum(np.abs(A_cut).max(axis=1).toarray().ravel(), 1e-12)
+    base = len(ub_rhs)
+    ur += (base + coo.row).tolist()
+    uc += coo.col.tolist()
+    uv += (coo.data / scale[coo.row]).tolist()
+    ur += list(range(base, base + n_cut))
+    uc += list(range(slack0, slack0 + n_cut))
+    uv += [-1.0] * n_cut
+    ub_rhs += [float(v) for v in b_cut / scale]
+    return n_cut
+
+
+def _oa_project_start(
+    model: Model,
+    xm: np.ndarray,
+    ref: np.ndarray,
+    int_mask: np.ndarray,
+    cuts,
+    sos1,
+    box: tuple[np.ndarray, np.ndarray],
+    engine: str,
+    deadline: Optional[float],
+) -> Optional[np.ndarray]:
+    """The completion start for :func:`oa_rounding`'s MILP point ``xm`` (#2535).
+
+    The MILP prices only the integer columns' distance to ``ref`` and the cut slacks,
+    so a continuous column in no priced row is left wherever the MILP engine's
+    vertex happens to put it. This LP keeps the integers and the SOS1 members at
+    ``xm`` and moves the other columns L1-nearest ``ref``, under the same linear rows
+    and elastic cuts (cut slack at :data:`_OA_CUT_PENALTY`). ``None`` when the LP
+    returns no point; the caller then starts from ``xm``.
+
+    Measured on routingdelay_bigm, standalone at 30 s: since #2491 moved this MILP
+    to ``solve_milp_point`` the engine returns an alternative optimum with the same
+    integers and two free columns at 1575.6 and 507 (24.3 and 3.6 at ``ref``); the
+    completion from it stopped at its iteration limit (9 s) in every round and no
+    point was found in 3 of 3 runs. From this start it is found in round 1 in
+    3.8-4.4 s (5 of 5). waters, watersbp and hda stay found (2 of 2 each); the LP
+    takes 0.01-0.06 s. Only the start changes: the next round still linearizes at
+    ``xm``, because using the projected point there lost watersbp in 3 of 3.
+    """
+    import scipy.sparse as sp
+
+    from discopt.solvers import milp_simplex
+
+    solve: Callable[..., Any] = milp_simplex.solve_milp
+    if engine == "highs":
+        from discopt.solvers import milp_highs
+
+        solve = milp_highs.solve_milp_point
+    lb, ub = (np.asarray(v, dtype=np.float64) for v in box)
+    n = lb.size
+    fix = np.asarray(int_mask[:n], dtype=bool).copy()
+    for members, _s_lb, _s_ub in sos1 or ():
+        fix[np.asarray(members, dtype=np.int64)] = True
+    r = np.clip(np.asarray(ref, dtype=np.float64)[:n], lb, ub)
+    cont = np.flatnonzero(~fix)
+    kc = int(cont.size)
+    if kc == 0:
+        return None
+    ur, uc, uv, ub_rhs, er, ec, ev_, eq_rhs, _ = _linear_row_triplets(model, n)
+    for t, j in enumerate(cont):  # e_t >= |x_j - r_j|
+        ur += [len(ub_rhs), len(ub_rhs)]
+        uc += [int(j), n + t]
+        uv += [1.0, -1.0]
+        ub_rhs.append(float(r[j]))
+        ur += [len(ub_rhs), len(ub_rhs)]
+        uc += [int(j), n + t]
+        uv += [-1.0, -1.0]
+        ub_rhs.append(-float(r[j]))
+    n_cut = _append_elastic_cuts(cuts, n + kc, ur, uc, uv, ub_rhs)
+    big = 1e19
+    bounds = [
+        (float(xm[j]), float(xm[j]))
+        if fix[j]
+        else (None if lb[j] <= -big else float(lb[j]), None if ub[j] >= big else float(ub[j]))
+        for j in range(n)
+    ] + [(0.0, None)] * (kc + n_cut)
+    width = n + kc + n_cut
+    A_ub = sp.csr_matrix((uv, (ur, uc)), shape=(len(ub_rhs), width))
+    A_eq = sp.csr_matrix((ev_, (er, ec)), shape=(len(eq_rhs), width)) if eq_rhs else None
+    left = None if deadline is None else max(1e-3, float(deadline) - _now())
+    res = solve(
+        np.concatenate([np.zeros(n), np.ones(kc), np.full(n_cut, _OA_CUT_PENALTY)]),
+        A_ub,
+        np.asarray(ub_rhs, dtype=np.float64),
+        A_eq,
+        np.asarray(eq_rhs, dtype=np.float64) if eq_rhs else None,
+        bounds=bounds,
+        integrality=np.zeros(width, dtype=np.int64),
+        time_limit=left,
+    )
+    if res.x is None:
+        return None
+    y = np.asarray(res.x, dtype=np.float64)[:n].copy()
+    y[fix] = xm[:n][fix]
+    if not np.all(np.isfinite(y)):
+        return None
+    return y
+
+
 def _linear_rounding_milp(
     model: Model,
     ref: np.ndarray,
@@ -5947,7 +6097,6 @@ def _linear_rounding_milp(
     import scipy.sparse as sp
 
     from discopt.solvers import milp_simplex
-    from discopt.solvers._root_presolve import _collect_linear_rows
 
     solve_milp: Callable[..., Any] = milp_simplex.solve_milp
     if engine == "highs":
@@ -5967,35 +6116,7 @@ def _linear_rounding_milp(
     ints = np.flatnonzero(int_mask[:n])
     k = ints.size
     r = np.clip(np.asarray(ref, dtype=np.float64)[:n], lb, ub)
-    ur: list[int] = []
-    uc: list[int] = []
-    uv: list[float] = []
-    ub_rhs: list[float] = []
-    er: list[int] = []
-    ec: list[int] = []
-    ev_: list[float] = []
-    eq_rhs: list[float] = []
-    n_linear = 0
-    for row in _collect_linear_rows(model, n):
-        n_linear += 1
-        cols = list(row.terms.keys())
-        vals = [float(v) for v in row.terms.values()]
-        rhs = -float(row.const)  # the row is ``sum terms + const <sense> 0``
-        if row.sense == "==":
-            er += [len(eq_rhs)] * len(cols)
-            ec += cols
-            ev_ += vals
-            eq_rhs.append(rhs)
-        elif row.sense == "<=":
-            ur += [len(ub_rhs)] * len(cols)
-            uc += cols
-            uv += vals
-            ub_rhs.append(rhs)
-        else:  # ">="
-            ur += [len(ub_rhs)] * len(cols)
-            uc += cols
-            uv += [-v for v in vals]
-            ub_rhs.append(-rhs)
+    ur, uc, uv, ub_rhs, er, ec, ev_, eq_rhs, n_linear = _linear_row_triplets(model, n)
     for t, j in enumerate(ints):
         ur += [len(ub_rhs), len(ub_rhs)]
         uc += [int(j), n + t]
@@ -6005,21 +6126,7 @@ def _linear_rounding_milp(
         uc += [int(j), n + t]
         uv += [-1.0, -1.0]
         ub_rhs.append(-float(r[j]))
-    n_cut = 0
-    if cuts is not None and cuts[0].shape[0] > 0:
-        A_cut = sp.csr_matrix(cuts[0])
-        b_cut = np.asarray(cuts[1], dtype=np.float64)
-        n_cut = A_cut.shape[0]
-        coo = A_cut.tocoo()
-        scale = np.maximum(np.abs(A_cut).max(axis=1).toarray().ravel(), 1e-12)
-        base = len(ub_rhs)
-        ur += (base + coo.row).tolist()
-        uc += coo.col.tolist()
-        uv += (coo.data / scale[coo.row]).tolist()
-        ur += list(range(base, base + n_cut))
-        uc += list(range(n + k, n + k + n_cut))
-        uv += [-1.0] * n_cut
-        ub_rhs += [float(v) for v in b_cut / scale]
+    n_cut = _append_elastic_cuts(cuts, n + k, ur, uc, uv, ub_rhs)
     y0 = n + k + n_cut
     n_y = 0
     for members, s_lb, s_ub in sos1 or ():
@@ -6186,6 +6293,18 @@ def linear_rounding(
         return milp_point
     st["stop"] = "no sub-NLP point"
     return None
+
+
+def _oa_project_start_enabled() -> bool:
+    """``DISCOPT_OA_PROJECT_START`` (#2535), read at call time: :func:`oa_rounding`
+    starts each completion from :func:`_oa_project_start`. Default ON; ``=0`` starts
+    it from the MILP point, as before."""
+    return os.environ.get("DISCOPT_OA_PROJECT_START", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 #: Price of one unit of violation of a (row-normalised) OA cut in
@@ -6419,10 +6538,29 @@ def oa_rounding(
             if budget <= 0.0:
                 st["stop"] = "time limit"
                 break
+        s0 = xm
+        if _oa_project_start_enabled():
+            t_p = _now()
+            proj = _oa_project_start(
+                model,
+                xm,
+                ref,
+                int_mask,
+                (A, b),
+                sos1,
+                (box_lb, box_ub),
+                engine,
+                # The caller's deadline, not a local budget (#912, #1153): one LP,
+                # measured at 0.01-0.06 s on routingdelay_bigm, waters, watersbp, hda.
+                deadline,
+            )
+            st[f"project_{k}_wall"] = round(_now() - t_p, 3)
+            if proj is not None:
+                s0 = proj
         out: dict = {}
         cand = subnlp(
             model,
-            xm,
+            s0,
             backend=backend,
             evaluator=evaluator,
             nlp_options={"hessian_approximation": "exact"},
