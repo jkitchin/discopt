@@ -5953,7 +5953,12 @@ def _linear_rounding_milp(
     if engine == "highs":
         from discopt.solvers import milp_highs
 
-        solve_milp = milp_highs.solve_milp
+        # Only ``res.x`` is read, and the rounded point is verified downstream, so
+        # the #1634 presolve-free cross-check that ``solve_milp`` runs to certify a
+        # bound is wasted work here, as on the nonconvex pump's projection (#2491).
+        # Measured on two captured gastrans582 rounding MILPs: 3.72 s / 29.3 s
+        # through ``solve_milp``, 1.47 s / 11.17 s through ``solve_milp_point``.
+        solve_milp = milp_highs.solve_milp_point
 
     lb, ub = (np.asarray(v, dtype=np.float64) for v in _get_variable_bounds(model))
     if box is not None:

@@ -2274,7 +2274,6 @@ def _native_kernel_ignored_levers(
     in_tree_presolve_stride,
     kwargs,
     nlp_solver="pounce",
-    pounce_options=None,
 ) -> list[str]:
     """Names of explicitly-set search options the native kernel would ignore (#1615).
 
@@ -2294,18 +2293,23 @@ def _native_kernel_ignored_levers(
     if kwargs.get("obbt_at_root", True) is False:
         levers.append("obbt_at_root")
     # The kernel's in-tree NLP (``_native_kernel_repair_point``) always runs the
-    # default KKT backend with the default POUNCE options, so a caller's
-    # ``nlp_solver``/``pounce_options`` would be dropped without a word -- a refused
-    # POUNCE option never refused (``test_1585_textbook_findings``), an explicit
-    # ``nlp_solver="ipopt"`` never reaching cyipopt. Found when #2420 moved such
-    # models onto the kernel; the Python engine honours both.
+    # default KKT backend (POUNCE), so an explicit ``nlp_solver="ipopt"`` would never
+    # reach cyipopt. Found when #2420 moved such models onto the kernel; the Python
+    # engine honours it.
     if nlp_solver in ("ipopt", "cyipopt"):
         levers.append("nlp_solver")
     # Every other value is POUNCE on the Python engine too: ``"ipm"``/``"sparse_ipm"``
     # are aliases kept since the JAX IPM was retired, and ``"pounce"`` is the
     # default the kernel already runs (``_solve_node_nlp``), so none is a departure.
-    if pounce_options:
-        levers.append("pounce_options")
+    #
+    # ``pounce_options`` is NOT a lever (#2584). #2420 listed it because the kernel's
+    # NLP solves then ran POUNCE's defaults; #2421 passes the caller's options to
+    # every one of them (seed, multistart, in-tree repair, exit repair:
+    # ``_kernel_nlp_options``), so the kernel honours them, and the alias
+    # ``ipopt_options`` -- the same dict after ``_resolve_pounce_options`` -- never
+    # was a lever. Routing on it sent a GAMS ``discopt.opt`` carrying ``tol`` /
+    # ``constr_viol_tol`` to the Python tree: an exact WTN power-chain instance the
+    # kernel certified in 666 s hit a 3600 s limit with an open gap there.
     return levers
 
 
@@ -2935,7 +2939,7 @@ def _native_kernel_noise_repair(model, x_flat, source, bound_val, gap_tolerance,
 
     For a kernel exit that claims ``optimal``: the point is moved by
     :func:`~discopt.validation.feasibility.repair_point` (no NLP re-solve), and is
-    returned only if the repair reached float noise, the moved point verifies on the
+    returned only if the repair returned a point, the moved point verifies on the
     lift and on ``source``, and its objective still closes the gap to ``bound_val``
     (published units) at the requested tolerances. Anything less is ``None``: the
     certificate the kernel granted was against a value no verified point attains.
@@ -2947,7 +2951,10 @@ def _native_kernel_noise_repair(model, x_flat, source, bound_val, gap_tolerance,
     if not math.isfinite(bound_val):
         return None
     rep = repair_point(model, np.asarray(x_flat, dtype=np.float64), evaluator=make_evaluator(model))
-    if rep.x is None or rep.excess_after > 0.0:
+    # #2580: no ``excess_after > 0.0`` test. The publication repair (#1537 E) adopts
+    # any repaired point that verifies, so a strict-zero gate here rejected points
+    # publication would then publish (see ``_native_kernel_incumbent_value``).
+    if rep.x is None:
         return None
     ok, obj = _native_kernel_verify_point(model, rep.x, source=source)
     if not ok or obj is None:
@@ -3099,12 +3106,22 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
     fathomed against it, exited ``optimal`` -- and the published-incumbent repair
     (#1537 E) then moved the point to 3.00887207 and withdrew the certificate,
     with 99.5% of the budget unspent. The point is therefore run through the same
-    :func:`~discopt.validation.feasibility.repair_point` first; when that reaches
-    float noise and the repaired point verifies (on the lift and on ``source``),
-    the incumbent is priced there, and the repaired point is kept in
+    :func:`~discopt.validation.feasibility.repair_point` first; when that returns
+    a point and the repaired point verifies (on the lift and on ``source``), the
+    incumbent is priced there, and the repaired point is kept in
     ``price.repaired`` (keyed by the tight point's bytes) so the caller publishes
     the point the value belongs to. A repair that declines leaves the point
     priced as it is -- the publication repair would decline on it too.
+
+    The acceptance test is the publication repair's (``rep.x is not None`` plus
+    ``verify_point``), not ``excess_after == 0.0`` (#2580). ``repair_point``
+    returns a point only when its excess beyond the noise floor strictly fell, but
+    it need not reach exactly zero: on the same cstr nt=5 hull instance one priced
+    point repaired from 9.6e-7 to 2.5e-17, the strict-zero gate priced the
+    UNREPAIRED objective 3.0088484579, the tree fathomed against it, and
+    publication then adopted the same repaired point at 3.00887206613 and withdrew
+    the certificate. Pricing and publication must accept the same points, or the
+    kernel certifies against a value publication does not report.
 
     No ``except``: an evaluator failure is raised by the binding when the tree
     returns (CLAUDE.md §7).
@@ -3145,7 +3162,7 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
                 return "decline"
             return None
         rep = repair_point(model, x_orig, evaluator=model_ev)
-        if rep.x is None or rep.excess_after > 0.0:
+        if rep.x is None:
             return internal
         ok_rep, _ = _native_kernel_verify_point(model, rep.x, source=source)
         if not ok_rep:
@@ -8259,13 +8276,26 @@ def _fallback_exit_incumbent_enabled() -> bool:
     )
 
 
-def _status_without_incumbent(wall_time, time_limit, node_count, max_nodes) -> str:
+_LIMIT_TERMINATIONS = ("time_limit", "node_limit", "iteration_limit")
+
+
+def _status_without_incumbent(
+    wall_time, time_limit, node_count, max_nodes, termination: Optional[str] = None
+) -> str:
     """The status of a solve that reports no incumbent (#1775 G6.2).
 
     Used when the only incumbent fails the exit gate and is withdrawn: nothing was
     proved infeasible, so the honest reason is the resource that ran out, or
     ``"unknown"`` when none did.
+
+    ``termination`` (the route's own record of why its loop stopped) wins when it
+    names a limit (#2583): the spatial loop stops on its deadline with the exit
+    polish's reserve still unspent, so ``wall_time`` can sit just below
+    ``time_limit`` on a solve that did run out of time, and the wall-clock test
+    alone reported such a solve as ``"unknown"`` (GAMS 13/10 instead of 14/3).
     """
+    if termination is not None and termination in _LIMIT_TERMINATIONS:
+        return termination
     if max_nodes is not None and node_count >= max_nodes:
         return "node_limit"
     if time_limit is not None and wall_time >= time_limit:
@@ -13398,6 +13428,37 @@ def _convex_route_exact_milp_first_enabled() -> bool:
     return os.environ.get("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "1") != "0"
 
 
+def _warn_convex_route_declined_for_nlp_options(caller_set: list[str], model) -> None:
+    """Say so when NLP options keep a convex MINLP off the #1059 route (#2584).
+
+    The MIP-NLP family runs its NLP subproblems at its own options, so a caller's
+    ``ipopt_options`` / ``pounce_options`` keeps the model on NLP branch-and-bound,
+    which honours them. That is the right call, but nothing said it: the route
+    label read ``nlp-bb ... (convex MINLP, auto-selected)``. Measured on the
+    in-repo ``fac2`` with ``pounce_options={"tol": 1e-9, "constr_viol_tol": 1e-9}``
+    (the #2584 panel, 30 s): ``feasible``, uncertified, in 4.5 s, against
+    ``optimal`` and certified in 1.6 s on the convex route without the options. A
+    GAMS ``discopt.opt`` carrying ``tol`` triggers it. Silent when the model would
+    not have been routed anyway, and for the other options in the list, which
+    name an engine (``nlp_bb=True``, ``strategy``, a callback) and so already are
+    the caller's choice of route.
+    """
+    if "ipopt_options" not in caller_set:
+        return
+    if _convex_minlp_auto_route(model)[0] is None:
+        return
+    import warnings
+
+    warnings.warn(
+        "ipopt_options/pounce_options keep this convexity-certified MINLP off the "
+        "MIP-NLP route (#1059), whose NLP subproblems run at their own options; it is "
+        "solved by NLP branch-and-bound, which honours them but may not certify the "
+        "global optimum the MIP-NLP route would. Drop the NLP options to use that "
+        "route, or pass solver='mip-nlp' to use it with the options ignored.",
+        stacklevel=3,
+    )
+
+
 def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str, Any]]:
     """Decide whether ``model`` should be solved by the MIP-NLP family (#1059).
 
@@ -17113,6 +17174,33 @@ def _role2_slice(seconds, *, whole):
     return float(whole) if _tuning().deterministic else float(seconds)
 
 
+def _raising_swallowed_option_refusals(fn: _F) -> _F:
+    """Refuse the solve when POUNCE refused a caller option anywhere inside it (#2584).
+
+    A refused option is the caller's error, not a solver outcome (#1585, #1590 N1),
+    and every NLP on the solve would be refused the same way. The node handlers let
+    :class:`~discopt.solvers.PounceOptionError` through; the heuristics and polishes
+    around them run under ``except Exception`` and did not, so on the Python spatial
+    tree the refusal was logged at debug level and the solve published ``optimal``
+    with the option dropped. Patching each handler would leave the next one to
+    regress, so the refusal is recorded where it is raised
+    (:func:`~discopt.solvers.record_option_refusal`) and re-raised here, at the end
+    of the outermost solve, if nothing let it escape. Nested solves share the
+    outermost record (:func:`~discopt.solvers.option_refusal_scope`).
+    """
+    from discopt.solvers import option_refusal_scope
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with option_refusal_scope() as refusals:
+            result = fn(*args, **kwargs)
+        if refusals:
+            raise refusals[0]
+        return result
+
+    return cast(_F, wrapper)
+
+
 def _scoped_determinism(fn: _F) -> _F:
     """Publish ``deterministic=True`` onto the active :class:`SolverTuning`.
 
@@ -19273,6 +19361,7 @@ def _runs_in_fresh_stack_chunk(fn: _F) -> _F:
 @_scoped_highs_options
 @_scoped_strategy
 @_debug_outermost_solve
+@_raising_swallowed_option_refusals
 @_runs_in_fresh_stack_chunk
 def solve_model(
     model: Model,
@@ -20672,6 +20761,7 @@ def solve_model(
                 + ", ".join(_caller_set)
                 + ")"
             )
+            _warn_convex_route_declined_for_nlp_options(_caller_set, model)
         else:
             _spent = _budget_spent_result("the convex-MINLP auto-route")
             if _spent is not None:
@@ -24250,7 +24340,6 @@ def solve_model(
         in_tree_presolve_stride=in_tree_presolve_stride,
         kwargs=kwargs,
         nlp_solver=nlp_solver,
-        pounce_options=pounce_options,
     )
     _native_bypass = _native_kernel_bypass_reasons(
         mccormick_bounds=mccormick_bounds,

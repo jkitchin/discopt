@@ -1853,6 +1853,53 @@ convertible one; ex7_3_6 is reference-infeasible.
   the flag. Nothing merged; the code stays on the branch above.
   Not run: the corpus flag panel and the protect panel. Measurement in
   `performance-plan.md` §157. Falsified count since the SP-13 resume: 1.
+- **2026-12-14, v0.16.0: the 35 `SCIP_ONLY` rows on the Python tree.**
+  The owner asked why 35 end there. On v0.16.0 at 30 s: 20 never reach
+  the native kernel (gastrans582 x17, chp_shorttermplan2a, hvb11,
+  portfol_robust100_09), 2 reach it in some runs (product2, t1000), 12
+  are declined by it (free-column clamp 8, sqrt at 0 2, placeholder rows
+  2), 1 runs it and has its result rejected (ex6_2_14). On gastrans582
+  (py-spy, the phase off): the kernel attempt took 10.4 s and handed
+  over on "no verified seed ... budget spent" on all 18 entries; the
+  Python tree's LP is over the dense cap and runs with no LP bound.
+  Retracted from the same session: a cProfile phase table (pure-Python
+  passes 3-4x inflated) and "convexity 6.6 s run twice" (1.1 + 1.5 s).
+- **2026-12-14. "The heuristics-first phase's budget keeps gastrans582
+  from the kernel."** Entry experiment on the 20 that never reach it, 30
+  s: default, no extension, phase off. 0 solved in every arm.
+  Falsified: the budget is not the lever. What is: the phase finds no
+  point. Its relaxed NLP from the box midpoint does not converge in 25 s
+  with the exact Hessian (787-1043 iterations, every option tried; 900
+  finite-difference Hessian columns checked, 0 wrong); L-BFGS converges
+  in 2.2 s, and the zero start in 4.3 s. With an L-BFGS backend,
+  `oa_rounding` finds a verified point on 6 of the 20 in 25 s (exact: 1).
+  Its time is in the rounding MILP, through `solve_milp`'s #1634
+  presolve-free cross-check (3.72 s / 29.3 s on two captured MILPs,
+  1.47 s / 11.17 s through `solve_milp_point`). Not yet a build.
+- **2026-12-14, constant objective. "A verified point of a constant
+  objective is not certified."** 27 MINLPLib instances have a constant
+  objective (`objtype`, all 0). gastrans582_cold13 seeded with a
+  verified point ran 30 s and returned `feasible`, no bound; camcns,
+  gancns, gastrans135 ended `time_limit` holding a verified point.
+  Fixed: `Model.solve` certifies a verified incumbent of a `Constant`
+  objective (bound = objective = the constant), and stops before the
+  search when a pre-setup finder (#2471, #2469) already verified one, or
+  the caller's `initial_solution` / `warm_start` passes `verify_point`.
+  A verified caller point is also adopted into any result without a
+  better one: seeded with its optimum, gancns had returned `time_limit`
+  with no point (the review on #2579). Seeded at 30 s after the fix:
+  camcns 0.09 s, gancns 0.11 s, gastrans135 2.1 s, gastrans582_cold13
+  8.4 s, all `optimal` with no search. Plus
+  the heuristic rounding MILP goes through `solve_milp_point` (it reads
+  only the point). Interleaved A/B on the 27, v0.16.0 vs the branch, 2
+  reps, 30 s, every incumbent verified: **3 newly solved (camcns,
+  gancns, gastrans135), 0 lost**; korcns 14 s -> 0.8 s, gastrans040 12 s
+  -> 2.6 s; gastrans582_warm31 1 of 2 new reps. The other 19 gastrans582
+  still find no point in 30 s. Entry experiment on them, on this branch:
+  L-BFGS for the heuristics-first phase's NLPs only, 1 rep, 30 s: 2 of
+  20 certified (both verified) vs 0 of 20. Weak: `oa_rounding` still
+  stops on its time limit on 30 of its 40 calls, so the phase's time,
+  not the NLP alone, bounds this family. Not built.
 
 ## 7. Standing gates (every PR from this plan)
 
