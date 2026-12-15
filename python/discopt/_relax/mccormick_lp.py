@@ -255,6 +255,19 @@ _SOLVE_DEADLINE_FLOOR_S = 0.05
 # widening to the enclosing box (sound — widening only enlarges the relaxation).
 _EMPTY_BOX_TOL = 1e-6
 
+
+def _tolerance_robust_emptiness() -> bool:
+    """``DISCOPT_FARKAS_ROBUST_MARGIN`` (#2581), read where the Farkas check lives."""
+    from discopt.solvers.milp_simplex import _farkas_robust_margin_enabled
+
+    return _farkas_robust_margin_enabled()
+
+
+#: Relative widenings tried, in order, when a node LP is empty only within the
+#: feasibility tolerance (#2581, ``_resolve_tolerance_widened``). The last is
+#: ``_EMPTY_BOX_TOL``, the tolerance the robust Farkas check widens by.
+_TOLERANCE_WIDEN_STEPS = (1e-8, _EMPTY_BOX_TOL)
+
 # #1229: an ``optimal`` node's certified bound this far below its vertex objective
 # (relative, floor 1) triggers the row-filtered re-solve. A healthy NS bound is
 # within ~1e-9 relative of the vertex; hda's root loose bound is ~87x the vertex.
@@ -499,6 +512,10 @@ class MccormickLPResult:
     #: Populated on exactly the same path and under the same conditions as
     #: ``reduced_costs``; ``None`` means a consumer must not trust a small ``d_j``.
     rc_absum: Optional[np.ndarray] = None
+    #: #2581: the node LP came back ``infeasible`` with a Farkas ray that did not
+    #: prove emptiness beyond the feasibility tolerance (``status`` is then
+    #: ``numerical``). The wrapper re-solves such a node once over a widened box.
+    uncertified_empty: bool = False
 
     def __post_init__(self) -> None:
         # #961 contract: ``optimal`` asserts a solved relaxation WITH a certified
@@ -1620,6 +1637,58 @@ class MccormickLPRelaxer:
         finally:
             self._rigorous_only = previous
 
+    def _resolve_tolerance_widened(
+        self,
+        res: "MccormickLPResult",
+        node_lb: np.ndarray,
+        node_ub: np.ndarray,
+        time_limit: Optional[float],
+        **kwargs,
+    ) -> "MccormickLPResult":
+        """Bound a node whose relaxation is empty only within tolerance (#2581).
+
+        The node LP was exactly empty, but its Farkas ray did not prove it empty
+        once the box is widened by the feasibility tolerance
+        (``milp_simplex._farkas_widened_box``), so the node may hold points the
+        solver itself accepts as feasible. Measured on MINLPLib ``maxmineig2``,
+        which is infeasible in exact arithmetic (two of its rows sum to
+        ``x199 <= 0`` while ``x199 >= x99 >= 1e-8``) and whose 0.3955 optimum is
+        feasible to 1e-8: once root FBBT derives ``x199 >= 1.09e-8`` every node LP
+        is exactly empty, so without this every node returned no bound at all.
+
+        Re-solve once over the box widened by ``_EMPTY_BOX_TOL * max(1, |bound|)``.
+        A widened box contains the node box, so its relaxation bound is a valid
+        (weaker) bound for the node. Its duals and reduced costs describe the
+        widened LP and are dropped; ``x`` is clipped into the node box. A robustly
+        certified ``infeasible`` on the widened box stands (the node box is a
+        subset). Anything else returns the original inconclusive result.
+        """
+        lo = np.asarray(node_lb, dtype=np.float64)
+        hi = np.asarray(node_ub, dtype=np.float64)
+        fin_lo = np.isfinite(lo)
+        fin_hi = np.isfinite(hi)
+        # Escalate: the smallest widening that bounds the node keeps the envelopes
+        # tightest (1e-6 on a column pinned near 1e-8 multiplies its width ~100x).
+        for tol in _TOLERANCE_WIDEN_STEPS:
+            w_lo = lo.copy()
+            w_hi = hi.copy()
+            w_lo[fin_lo] -= tol * np.maximum(1.0, np.abs(lo[fin_lo]))
+            w_hi[fin_hi] += tol * np.maximum(1.0, np.abs(hi[fin_hi]))
+            wide = self._solve_at_node_impl(w_lo, w_hi, time_limit, inherited_cuts=None, **kwargs)
+            self._pool_stats["tolerance_widened"] = self._pool_stats.get("tolerance_widened", 0) + 1
+            if wide.status == "infeasible":
+                # Robustly certified on a superset of the node box.
+                return MccormickLPResult(status="infeasible")
+            if wide.status == "optimal" and wide.lower_bound is not None:
+                n = 0 if wide.x is None else len(wide.x)
+                return MccormickLPResult(
+                    status="optimal",
+                    lower_bound=wide.lower_bound,
+                    x=None if wide.x is None else np.clip(wide.x, lo[:n], hi[:n]),
+                    safe_bound=wide.safe_bound,
+                )
+        return res
+
     def _solve_at_node_checked(
         self,
         node_lb: np.ndarray,
@@ -1706,6 +1775,20 @@ class MccormickLPRelaxer:
             solve_deadline=solve_deadline,
             yield_round=yield_round,
         )
+        if res.uncertified_empty and _tolerance_robust_emptiness():
+            res = self._resolve_tolerance_widened(
+                res,
+                node_lb,
+                node_ub,
+                time_limit,
+                separate=separate,
+                psd_max_rounds=psd_max_rounds,
+                skip_pool_separators=skip_pool_separators,
+                build_deadline=build_deadline,
+                abort_deadline=abort_deadline,
+                round_deadline=round_deadline,
+                solve_deadline=solve_deadline,
+            )
         # C-43 pool-infeasible re-verification. Only relevant when (a) this was a
         # regular node solve (not a root pool-capture call, which passes no pool),
         # (b) inherited pool rows were on offer, and (c) the augmented solve
@@ -2565,7 +2648,7 @@ class MccormickLPRelaxer:
                 "McCormick LP node reported infeasible without a Farkas certificate; "
                 "treating as inconclusive (no fathom) to avoid a false-infeasible prune"
             )
-            return MccormickLPResult(status="numerical")
+            return MccormickLPResult(status="numerical", uncertified_empty=True)
         # #928: the rigorous floor a round CUT SHORT still owns. A round is cut
         # short when its cold build stopped on a deadline (``_build_truncated`` —
         # the #966 ``round_deadline`` or the #694/#832 root-build flags) or when

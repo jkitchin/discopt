@@ -1221,11 +1221,93 @@ def _farkas_certified_std(
     if ray.size == 0 or not np.all(np.isfinite(ray)):
         return False
     zeros_c = np.zeros(a_std.shape[1], dtype=np.float64)
+    robust = _farkas_robust_margin_enabled()
+    if robust:
+        # #2581: prove emptiness of the box widened by the feasibility tolerance,
+        # not of the exact box. See ``_farkas_widened_box``.
+        w_lb, w_ub = _farkas_widened_box(a_std, b, lb, ub)
     for sign in (1.0, -1.0):
-        g0 = _safe_lp_lower_bound(sign * ray, zeros_c, a_std, b, lb, ub)
-        if g0 is not None and g0 > 0.0:
-            return True
+        if robust:
+            g0 = _safe_lp_lower_bound(sign * ray, zeros_c, a_std, b, w_lb, w_ub)
+            if g0 is not None and g0 > 0.0:
+                FARKAS_OUTCOMES["certified"] += 1
+                return True
+            g_exact = _safe_lp_lower_bound(sign * ray, zeros_c, a_std, b, lb, ub)
+            if g_exact is not None and g_exact > 0.0:
+                # Exactly empty, not empty within tolerance: the verdict #2581 stops.
+                FARKAS_OUTCOMES["declined_within_tolerance"] += 1
+                return False
+        else:
+            g0 = _safe_lp_lower_bound(sign * ray, zeros_c, a_std, b, lb, ub)
+            if g0 is not None and g0 > 0.0:
+                FARKAS_OUTCOMES["certified"] += 1
+                return True
+    FARKAS_OUTCOMES["unverified"] += 1
     return False
+
+
+#: Outcome of every Farkas verification (#2581). ``certified`` -- the ray proved
+#: the box empty (within tolerance when ``DISCOPT_FARKAS_ROBUST_MARGIN`` is on);
+#: ``declined_within_tolerance`` -- it proved the exact box empty but not the
+#: widened one; ``unverified`` -- it proved neither. Diagnostic only: nothing reads
+#: it back, so no verdict depends on it. It exists so a panel can show the margin
+#: fired.
+FARKAS_OUTCOMES: "collections.Counter[str]" = collections.Counter()
+
+
+#: Relative widening a Farkas fathom must survive (#2581). The same conservative
+#: tolerance as ``mccormick_lp._EMPTY_BOX_TOL``, the bar a crossed node box must
+#: clear before it is called empty: a box is not empty by less than this.
+_FARKAS_ROBUST_TOL = 1e-6
+
+
+def _farkas_robust_margin_enabled() -> bool:
+    """``DISCOPT_FARKAS_ROBUST_MARGIN`` -- default ON; ``=0`` verifies the exact box.
+
+    Kept as an opt-out for A/B only (CLAUDE.md §5): the ON arm fathoms strictly
+    fewer nodes than the OFF arm, never more, so it cannot add a false bound.
+    """
+    return os.environ.get("DISCOPT_FARKAS_ROBUST_MARGIN", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _farkas_widened_box(
+    a_std, b: np.ndarray, lb: np.ndarray, ub: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The standard-form box a Farkas fathom must prove empty (#2581).
+
+    A verified ray proves the EXACT polytope empty, which is a proof about the
+    MINLP only if the node box and the relaxation rows hold every feasible point
+    exactly. They hold them up to the tightening passes' round-off and up to the
+    solver's feasibility tolerance: measured on MINLPLib ``maxmineig2`` (bounds of
+    1e-8 beside FBBT bounds of 4.5e7), root FBBT + OBBT pinned 21 columns to
+    widths below 1e-6, the node LP's exact polytope was empty by a uniform row
+    relaxation of only 5.4e-9 (HiGHS, at its 1e-7 tolerance, calls it feasible),
+    and the in-house simplex returned a ray with ``g0 = 8.7e-8`` that fathomed the
+    root; under CPU load the solve then ended ``infeasible`` on a model whose
+    optimum is 0.3955. Widening every finite column bound by
+    ``tol * max(1, |bound|)`` and every row (the slack column's bound, the last
+    ``m`` columns of ``[A_ub | I]``) by ``tol * max(1, |b_i|)`` keeps that ray from
+    proving anything; a ray with a real margin still clears it.
+    """
+    tol = _FARKAS_ROBUST_TOL
+    lb = np.asarray(lb, dtype=np.float64).copy()
+    ub = np.asarray(ub, dtype=np.float64).copy()
+    b = np.asarray(b, dtype=np.float64)
+    n_cols = lb.shape[0]
+    m = b.shape[0]
+    pad = tol * np.maximum(1.0, np.maximum(np.abs(lb), np.abs(ub)))
+    if 0 < m <= n_cols and a_std.shape[1] == n_cols:
+        pad[n_cols - m :] = tol * np.maximum(1.0, np.abs(b))
+    fin_lo = np.isfinite(lb) & (np.abs(lb) < _INF)
+    fin_hi = np.isfinite(ub) & (np.abs(ub) < _INF)
+    lb[fin_lo] -= pad[fin_lo]
+    ub[fin_hi] += pad[fin_hi]
+    return lb, ub
 
 
 def milp_cut_budget_enabled() -> bool:

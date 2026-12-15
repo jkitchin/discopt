@@ -1,0 +1,86 @@
+"""#2581: an emptiness proof must hold beyond the feasibility tolerance.
+
+MINLPLib ``maxmineig2`` is infeasible in exact arithmetic -- two of its rows sum
+to ``x199 <= 0`` while ``x199 = x99 + (nonnegative products)`` and ``x99 >= 1e-8``
+-- and feasible to ~1e-8, with optimum 0.3955068972. Once root FBBT derives
+``x199 >= 1.09e-8`` (which it does since the #2581 node-space repr fix), every
+node LP is exactly empty, and the in-house simplex verified a Farkas ray with
+margin ``g0 = 8.7e-8`` that fathomed the root. Depending on timing the solve
+then ended ``time_limit`` with no bound or ``infeasible``, on a model discopt
+also reports optimal at 0.3955 with points its own 1e-6 check accepts.
+
+A Farkas fathom now has to prove the box empty after widening it by the
+feasibility tolerance, and a node that is empty only within tolerance is bounded
+over a slightly widened box instead of being left without a bound.
+"""
+
+from __future__ import annotations
+
+import os
+
+import numpy as np
+import pytest
+from discopt.solvers import milp_simplex as MS
+
+_DATA = os.path.join(os.path.dirname(__file__), "data")
+
+
+def _one_var_lp(delta: float):
+    """Std form of ``x in [0, 1]`` and ``x >= 1 + delta`` (row ``-x + s = -(1+delta)``)."""
+    a_std = np.array([[-1.0, 1.0]])
+    b = np.array([-(1.0 + delta)])
+    lb = np.array([0.0, 0.0])
+    ub = np.array([1.0, 1e20])
+    return a_std, b, lb, ub
+
+
+@pytest.mark.parametrize("ray", [np.array([1.0]), np.array([-1.0])])
+def test_tiny_margin_ray_is_not_a_proof(monkeypatch, ray):
+    """Empty by 1e-9: certified on the exact box, declined within tolerance."""
+    a_std, b, lb, ub = _one_var_lp(1e-9)
+    monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "0")
+    exact = MS._farkas_certified_std(ray, a_std, b, lb, ub)
+    monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "1")
+    MS.FARKAS_OUTCOMES.clear()
+    robust = MS._farkas_certified_std(ray, a_std, b, lb, ub)
+    assert exact is True
+    assert robust is False
+    assert MS.FARKAS_OUTCOMES["declined_within_tolerance"] == 1
+
+
+def test_real_margin_ray_is_still_a_proof(monkeypatch):
+    """Empty by 0.5: the robust check certifies it too."""
+    a_std, b, lb, ub = _one_var_lp(0.5)
+    monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "1")
+    MS.FARKAS_OUTCOMES.clear()
+    assert MS._farkas_certified_std(np.array([1.0]), a_std, b, lb, ub) is True
+    assert MS.FARKAS_OUTCOMES["certified"] == 1
+
+
+def test_widened_box_only_loosens():
+    a_std, b, lb, ub = _one_var_lp(0.0)
+    w_lb, w_ub = MS._farkas_widened_box(a_std, b, lb, ub)
+    assert np.all(w_lb <= lb) and np.all(w_ub >= ub)
+    # The 1e20 sentinel stays the sentinel; finite sides move by tol * max(1, |v|).
+    assert w_ub[1] == 1e20
+    assert w_ub[0] == pytest.approx(1.0 + 1e-6)
+    # The slack column (row 0) widens by tol * max(1, |b_0|).
+    assert w_lb[1] == pytest.approx(-1e-6)
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
+def test_maxmineig2_certifies_within_tolerance(monkeypatch):
+    """The regression: no bound at all before; the oracle-consistent optimum now."""
+    from discopt.modeling.core import from_nl
+
+    monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "1")
+    MS.FARKAS_OUTCOMES.clear()
+    m = from_nl(os.path.join(_DATA, "maxmineig2_box.nl"))
+    r = m.solve(time_limit=120.0, max_nodes=50, deterministic=True)
+    opt = 0.3955068972  # minlplib.solu
+    # The probe fired: the root's exact-but-not-robust rays were declined.
+    assert MS.FARKAS_OUTCOMES["declined_within_tolerance"] > 0
+    assert r.status == "optimal"
+    assert r.bound is not None and r.bound <= opt + 1e-6
+    assert r.objective == pytest.approx(opt, abs=1e-5)
