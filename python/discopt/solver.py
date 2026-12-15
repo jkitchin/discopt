@@ -19258,8 +19258,8 @@ def _runs_in_fresh_stack_chunk(fn: _F) -> _F:
 @_scoped_highs_options
 @_scoped_strategy
 @_debug_outermost_solve
-@_runs_in_fresh_stack_chunk
 @_raising_swallowed_option_refusals
+@_runs_in_fresh_stack_chunk
 def solve_model(
     model: Model,
     time_limit: float = 3600.0,
