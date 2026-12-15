@@ -848,7 +848,40 @@ def main(argv: list[str] | None = None) -> int:
         rc = solve_via_daemon(control_file, sysdir=sysdir)
         if rc is not None:
             return rc
+    _enable_crash_traceback()
     return solve_from_control_file(control_file, sysdir)
+
+
+def _enable_crash_traceback() -> bool:
+    """Print every thread's Python stack if the in-process solve dies on a signal.
+
+    #2582: three long GAMS solves (``DISCOPT_GAMS_NO_DAEMON=1``) died of glibc
+    heap-corruption aborts, and all the job kept was glibc's one line
+    (``free(): invalid pointer``), which does not say which native library made
+    the bad free. :mod:`faulthandler` adds the Python stack of every thread at
+    the fatal signal (SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL) to stderr, which
+    GAMS keeps, so the call that was running (HiGHS, POUNCE or discopt's Rust)
+    can be named. It changes nothing else: the handler re-raises the signal, so
+    the exit status is the same. The solver link is a short-lived process, so
+    this only ever affects the solve it serves.
+
+    Only the in-process path calls this: the daemon's stderr goes to
+    ``/dev/null`` (``_daemon_core``), so a traceback there would be lost.
+    Returns whether a handler is installed afterwards. ``faulthandler.enable``
+    (not ``dump_traceback_later``, whose watchdog can hang a process; CLAUDE.md
+    §10) is a one-shot handler that runs only when the process is already dying.
+    """
+    import faulthandler
+
+    if faulthandler.is_enabled():
+        return True
+    try:
+        sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        # No file descriptor to write to (stderr replaced or closed).
+        return False
+    faulthandler.enable(file=sys.stderr, all_threads=True)
+    return True
 
 
 if __name__ == "__main__":  # pragma: no cover
