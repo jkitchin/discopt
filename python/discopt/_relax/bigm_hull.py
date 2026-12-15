@@ -963,6 +963,97 @@ def block_cuts(L: _LocalBlock) -> tuple[list[tuple[np.ndarray, float]], Optional
 # --------------------------------------------------------------------------- #
 
 
+def _block_outside_hull(L: _LocalBlock, v: np.ndarray, y: np.ndarray) -> bool:
+    """Could a hull row of this block be violated at ``(v, y)``? False only when
+    ``(v, y)`` is proven (to LP precision) within the block's disjunctive hull.
+
+    The disaggregated (extended) formulation with the selector weights fixed to
+    ``y``: option ``j`` gets its own copy ``w_j`` of the continuous columns, with
+    ``A_v w_j <= (b - A_y e_j) y_j`` and ``lb y_j <= w_j <= ub y_j``, and
+    ``min s`` st ``|sum_j w_j - v| <= s``. Every hull row is valid on the options
+    and normalized to ``max |alpha| = 1``, so at a point within ``s`` of the hull
+    (in ``v``, with ``y`` exact) it is violated by at most ``n s``; below
+    ``SEPARATION_TOL / (2 n)`` none can reach the separation threshold, and the
+    block's geometry is not needed. Every doubt (``y`` off its simplex by more
+    than rounding, an unresolved LP) answers True, so this only ever skips work
+    whose rows could not have been selected.
+    """
+    k = L.k
+    lam = [float(y[j]) for j in range(k)]
+    off = 1.0 - float(np.sum(y))
+    if L.eq:
+        if abs(off) > 1e-12:
+            return True
+    else:
+        lam.append(off)
+    if any(l_j < -1e-12 or l_j > 1.0 + 1e-12 for l_j in lam):
+        return True
+    lam = [min(1.0, max(0.0, l_j)) for l_j in lam]
+    options = _options(L)
+    n, K = L.n, len(options)
+    A_ub, b_ub, A_eq, b_eq = _split(L)
+    rows_ub: list[np.ndarray] = []
+    rhs_ub: list[float] = []
+    rows_eq: list[np.ndarray] = []
+    rhs_eq: list[float] = []
+    nv = n * K + 1
+    for o, j in enumerate(options):
+        ysel = np.zeros(k)
+        if j is not None:
+            ysel[j] = 1.0
+        for A, bb, rows, rhs in ((A_ub, b_ub, rows_ub, rhs_ub), (A_eq, b_eq, rows_eq, rhs_eq)):
+            if A is None:
+                continue
+            for a, b_i in zip(A, bb):
+                row = np.zeros(nv)
+                row[o * n : (o + 1) * n] = a[:n]
+                rows.append(row)
+                rhs.append((b_i - float(a[n:] @ ysel)) * lam[o])
+    for i in range(n):
+        for sgn in (1.0, -1.0):
+            row = np.zeros(nv)
+            row[i : n * K : n] = sgn
+            row[-1] = -1.0
+            rows_ub.append(row)
+            rhs_ub.append(sgn * float(v[i]))
+    bounds = []
+    for o in range(K):
+        for i in range(n):
+            lo = L.lb[i] * lam[o] if np.isfinite(L.lb[i]) else None
+            hi = L.ub[i] * lam[o] if np.isfinite(L.ub[i]) else None
+            bounds.append((lo, hi))
+    bounds.append((0.0, None))
+    c = np.zeros(nv)
+    c[-1] = 1.0
+    lp = _LP(
+        np.array(rows_ub),
+        np.array(rhs_ub),
+        np.array(rows_eq) if rows_eq else None,
+        np.array(rhs_eq) if rows_eq else None,
+        bounds,
+    )
+    st, fun, _x = lp.solve(c)
+    if st != 0:
+        return True
+    return bool(fun > SEPARATION_TOL / (2.0 * max(1, n)))
+
+
+def _global_cuts(blk: _Block, local: list[tuple[np.ndarray, float]]) -> list[HullCut]:
+    """A block's local rows on the model's flat columns."""
+    cols_local = blk.V + blk.group
+    out = []
+    for alpha, rhs in local:
+        nz = np.nonzero(alpha)[0]
+        out.append(
+            HullCut(
+                cols=tuple(int(cols_local[i]) for i in nz),
+                coefs=tuple(float(alpha[i]) for i in nz),
+                rhs=float(rhs),
+            )
+        )
+    return out
+
+
 def compute_hull_cuts(
     model: Any,
     *,
@@ -999,16 +1090,7 @@ def compute_hull_cuts(
             rep.skipped[reason] += 1
             continue
         rep.n_blocks_with_cuts += 1
-        cols_local = blk.V + blk.group
-        for alpha, rhs in local:
-            nz = np.nonzero(alpha)[0]
-            cuts.append(
-                HullCut(
-                    cols=tuple(int(cols_local[i]) for i in nz),
-                    coefs=tuple(float(alpha[i]) for i in nz),
-                    rhs=float(rhs),
-                )
-            )
+        cuts.extend(_global_cuts(blk, local))
     rep.n_distinct = len(cache)
     rep.n_cuts = len(cuts)
     rep.n_lp_solves = _LP_SOLVES[0]
@@ -1113,41 +1195,80 @@ def add_hull_cuts(
     the solution vector keeps its layout.
     """
     t0 = time.perf_counter()
-    pool, rep = compute_hull_cuts(model, deadline=deadline, max_lp_solves=max_lp_solves)
-    rep.n_pool = len(pool)
-    if not pool:
-        return model, rep
-    cols, *_ = _flat_columns(model)
-    last_x: Optional[np.ndarray] = None
     if not separate:
-        chosen = pool
-    else:
-        chosen = []
-        taken: set[int] = set()
-        current = model
-        for _round in range(MAX_SEPARATION_ROUNDS):
-            if deadline is not None and deadline():
+        whole, rep = compute_hull_cuts(model, deadline=deadline, max_lp_solves=max_lp_solves)
+        rep.n_pool = rep.n_cuts
+        if not whole:
+            return model, rep
+        all_cols, *_ = _flat_columns(model)
+        return _with_rows(model, all_cols, whole), rep
+
+    _LP_SOLVES[0] = 0
+    blocks, rows, (cols, lb, ub), rep = find_blocks(model)
+    if not blocks:
+        rep.seconds = time.perf_counter() - t0
+        rep.skipped = dict(rep.skipped)
+        return model, rep
+    local_blocks = [_local(blk, rows, lb, ub) for blk in blocks]
+    cache: dict[tuple, tuple[list[tuple[np.ndarray, float]], Optional[str]]] = {}
+    # Rows by (block, row-in-block), so the chosen rows come out in block order
+    # whatever round computed them.
+    pool: dict[tuple[int, int], HullCut] = {}
+    computed: set[int] = set()
+    taken: set[tuple[int, int]] = set()
+    last_x: Optional[np.ndarray] = None
+    current = model
+    stop = False
+    for _round in range(MAX_SEPARATION_ROUNDS):
+        if deadline is not None and deadline():
+            rep.abandoned = True
+            break
+        left = None if solve_deadline is None else solve_deadline - time.perf_counter()
+        if left is not None and left <= 0.0:
+            rep.abandoned = True
+            break
+        x = _relaxation_point(current, left, start=last_x)
+        if x is None or x.size < len(cols):
+            if _round == 0:
+                rep.skipped["no_relaxation_point"] = rep.skipped.get("no_relaxation_point", 0) + 1
+            break
+        last_x = x
+        xv = x[: len(cols)]
+        # Geometry only for the blocks the point lies outside of (lazy pool):
+        # a block whose hull contains the point has no row to select.
+        for bi, (blk, L) in enumerate(zip(blocks, local_blocks)):
+            if bi in computed:
+                continue
+            if (deadline is not None and deadline()) or _LP_SOLVES[0] >= max_lp_solves:
                 rep.abandoned = True
+                stop = True
                 break
-            left = None if solve_deadline is None else solve_deadline - time.perf_counter()
-            if left is not None and left <= 0.0:
-                rep.abandoned = True
-                break
-            x = _relaxation_point(current, left, start=last_x)
-            if x is None or x.size < len(cols):
-                if _round == 0:
-                    rep.skipped["no_relaxation_point"] = (
-                        rep.skipped.get("no_relaxation_point", 0) + 1
-                    )
-                break
-            last_x = x
-            new = [i for i in _violated(pool, x[: len(cols)]) if i not in taken]
-            rep.n_rounds += 1
-            if not new:
-                break
+            if not _block_outside_hull(L, xv[list(blk.V)], xv[list(blk.group)]):
+                continue
+            computed.add(bi)
+            sig = _signature(L)
+            if sig not in cache:
+                cache[sig] = block_cuts(L)
+            local, reason = cache[sig]
+            if reason is not None:
+                rep.skipped[reason] += 1
+                continue
+            rep.n_blocks_with_cuts += 1
+            for li, cut in enumerate(_global_cuts(blk, local)):
+                pool[(bi, li)] = cut
+        keys = [key for key in pool if key not in taken]
+        new = [keys[i] for i in _violated([pool[key] for key in keys], xv)]
+        rep.n_rounds += 1
+        if not new or stop:
             taken.update(new)
-            chosen = [pool[i] for i in sorted(taken)]
-            current = _with_rows(model, cols, chosen)
+            break
+        taken.update(new)
+        current = _with_rows(model, cols, [pool[key] for key in sorted(taken)])
+    chosen = [pool[key] for key in sorted(taken)]
+    rep.skipped["point_inside_hull"] = len(blocks) - len(computed)
+    rep.n_distinct = len(cache)
+    rep.n_pool = len(pool)
+    rep.n_lp_solves = _LP_SOLVES[0]
     rep.n_cuts = len(chosen)
     rep.seconds = time.perf_counter() - t0
     rep.skipped = dict(rep.skipped)

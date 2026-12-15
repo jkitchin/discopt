@@ -347,7 +347,7 @@ def test_rsyn0805m_relaxation_and_flagged_solve(monkeypatch):
     new, rep = BH.add_hull_cuts(m)
     assert rep.n_blocks == 9 and rep.n_cuts > 0
     # Every pool row is proven: the exact certificate drops none of the 49.
-    assert rep.n_pool == 49
+    assert BH.compute_hull_cuts(m)[1].n_cuts == 49
     assert len(m._constraints) == n_rows, "the caller's model must not be mutated"
     assert len(new._constraints) == n_rows + rep.n_cuts
 
@@ -443,3 +443,35 @@ def test_relaxation_hint_warm_starts_only_the_root_relaxation():
     assert _root_relaxation_start(new, user, d) is user, "the caller's point wins"
     setattr(new, BH.RELAXATION_HINT, hint[:-1])
     assert _root_relaxation_start(new, None, d) is None, "a mis-shaped hint is ignored"
+
+
+def test_membership_test_skips_only_blocks_whose_rows_cannot_be_violated():
+    """The lazy pool computes a block's geometry only when the point lies outside
+    its hull. Pinned against the full pool: every point the test calls inside
+    satisfies every row; the issue's fractional point is outside; points on the
+    selector simplex's interior combinations of option points are inside."""
+    m = _unit_model()
+    blocks, rows, (_cols, lb, ub), _rep = BH.find_blocks(m)
+    L = BH._local(blocks[0], rows, lb, ub)
+    cuts, _ = BH.compute_hull_cuts(m)
+    A, b = _cut_matrix(cuts, 4)
+    order = list(blocks[0].V) + list(blocks[0].group)
+    assert order == [0, 1, 2, 3]
+    # The issue's point: big-M feasible, outside the hull.
+    assert BH._block_outside_hull(L, np.array([0.0, 10.0]), np.array([0.5, 0.5]))
+    rng = np.random.default_rng(5)
+    n_inside = n_outside = 0
+    for _ in range(300):
+        # A convex combination of option points (mode 1, mode 2, off): inside.
+        w = rng.dirichlet(np.ones(3))
+        x1, x2 = rng.uniform(0, 50), rng.uniform(0, 175)
+        p = w[0] * np.array([x1, 0.80 * x1, 1, 0]) + w[1] * np.array([x2, 0.85 * x2, 0, 1])
+        assert not BH._block_outside_hull(L, p[:2], p[2:]), p
+        assert np.all(A @ p <= b + 1e-9)
+        n_inside += 1
+        # Move z off the hull: outside, and some row says so.
+        q = p + np.array([0.0, 5.0 + rng.uniform(0, 5), 0, 0])
+        if np.any(A @ q > b + 1e-6):
+            assert BH._block_outside_hull(L, q[:2], q[2:]), q
+            n_outside += 1
+    assert n_inside == 300 and n_outside > 100
