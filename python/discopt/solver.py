@@ -8182,13 +8182,26 @@ def _fallback_exit_incumbent_enabled() -> bool:
     )
 
 
-def _status_without_incumbent(wall_time, time_limit, node_count, max_nodes) -> str:
+_LIMIT_TERMINATIONS = ("time_limit", "node_limit", "iteration_limit")
+
+
+def _status_without_incumbent(
+    wall_time, time_limit, node_count, max_nodes, termination: Optional[str] = None
+) -> str:
     """The status of a solve that reports no incumbent (#1775 G6.2).
 
     Used when the only incumbent fails the exit gate and is withdrawn: nothing was
     proved infeasible, so the honest reason is the resource that ran out, or
     ``"unknown"`` when none did.
+
+    ``termination`` (the route's own record of why its loop stopped) wins when it
+    names a limit (#2583): the spatial loop stops on its deadline with the exit
+    polish's reserve still unspent, so ``wall_time`` can sit just below
+    ``time_limit`` on a solve that did run out of time, and the wall-clock test
+    alone reported such a solve as ``"unknown"`` (GAMS 13/10 instead of 14/3).
     """
+    if termination is not None and termination in _LIMIT_TERMINATIONS:
+        return termination
     if max_nodes is not None and node_count >= max_nodes:
         return "node_limit"
     if time_limit is not None and wall_time >= time_limit:

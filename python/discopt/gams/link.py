@@ -160,6 +160,11 @@ def status_to_gams(result: SolveResult, has_discrete: bool) -> tuple[int, int]:
     if status == "local_infeasible":
         # Not an infeasibility proof: GAMS's "locally infeasible".
         return MODELSTAT_LOCALLY_INFEASIBLE, SOLVESTAT_NORMAL
+    if status == "unknown" and not has_solution and termination in _TERMINATION_SOLVESTAT:
+        # #2583: no point and no proof, but the search stopped cleanly on a limit
+        # (or an interrupt) it recorded: that is GAMS "no solution returned" with
+        # the matching interrupt, not a solver failure.
+        return MODELSTAT_NO_SOLUTION_RETURNED, _TERMINATION_SOLVESTAT[termination]
     # error / unknown
     return MODELSTAT_ERROR_NO_SOLUTION, SOLVESTAT_SOLVER_ERROR
 
