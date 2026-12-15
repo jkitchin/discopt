@@ -20715,6 +20715,16 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
+
+    # --- #2591: recognize shared-service groups on the rows as written ---
+    # The squared-SOC rewrite below turns the perspective capacity rows into norm
+    # form, which the recognizer does not read; the cuts are added after it.
+    from discopt._relax import shared_service as _shared_service
+
+    _svc_groups = None
+    if _shared_service.enabled() and _presolve_deadline.afford("shared_service"):
+        _svc_groups = _shared_service.detect(model)
+
     _soc_caller_model = model
     _soc_rows: list = []
     # #2387: the generic quadratic-cone detector rewrites rows only a convex
@@ -20759,6 +20769,20 @@ def solve_model(
             solve_deadline=_solve_t0 + float(time_limit),
         )
         _carry_solve_clocks(_hull_src, model)
+
+    # --- #2591: shared-service perspective cuts (default OFF, =1 opts in) ---
+    # Affine rows on the original columns (``_relax/shared_service.py``), added the
+    # same way as the hull rows above and for the same reasons; each row is valid on
+    # its own, so an abandoned pass keeps what it built.
+    if _svc_groups is not None:
+        _svc_src = model
+        model, _svc_report = _shared_service.add_service_cuts(
+            model,
+            deadline=_presolve_deadline.abandon_hook("shared_service"),
+            solve_deadline=_solve_t0 + float(time_limit),
+            groups=_svc_groups,
+        )
+        _carry_solve_clocks(_svc_src, model)
 
     # --- #1059: auto-route a convexity-certified MINLP to the MIP-NLP family ---
     # Only when the caller expressed no preference -- neither an explicit
