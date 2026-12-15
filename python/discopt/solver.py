@@ -5290,6 +5290,11 @@ def _try_native_spatial_kernel(
     if _kernel_pseudocost_branching_enabled():
         solve_kwargs["pseudocost_branching"] = True
         solve_kwargs["pseudocost_reliability"] = _kernel_pseudocost_reliability()
+    # ``deterministic`` makes every role-2 wall budget inert; the kernel's one
+    # clock-read decision besides its deadline (the reliability pass's
+    # affordability test) is one of them, so it is handed the mode too.
+    if _tuning().deterministic:
+        solve_kwargs["deterministic"] = True
     # #1970: the scored spatial branching rule (see the helper; default ON).
     solve_kwargs.update(_kernel_spatial_branching_kwargs())
     # #1935: start each child's node LP from its parent's basis (default OFF);
