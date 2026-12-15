@@ -370,3 +370,90 @@ def test_node_lps_survive_an_earlier_highs_solve():
         timeout=240,
     )
     assert out.returncode == 0 and "OK" in out.stdout, out.stderr[-2000:]
+
+
+def _spy_backend(monkeypatch, rewrite=None):
+    """Wrap the completion backend: log each start point, optionally rewrite the result."""
+    import dataclasses
+
+    from discopt import heuristics as H
+
+    real_backend = H._backend
+    starts: list = []
+
+    def wrapped(options):
+        be = real_backend(options)
+
+        def call(ev, x0, options=None, **k):
+            starts.append(np.array(x0, dtype=np.float64, copy=True))
+            out = be(ev, x0, options=options, **k)
+            return out if rewrite is None or out is None else dataclasses.replace(out, **rewrite)
+
+        return call
+
+    monkeypatch.setattr(H, "_backend", wrapped)
+    return starts
+
+
+def _slack_model() -> Model:
+    """A completion box that is not a point once ``y`` is fixed: ``x + w == y + 0.5``
+    leaves ``x`` and ``w`` a segment, so the LP point and the midpoint differ."""
+    m = Model("lp_dive_slack")
+    x = m.continuous("x", lb=0.0, ub=10.0)
+    w = m.continuous("w", lb=0.0, ub=10.0)
+    y = m.integer("y", lb=1, ub=4)
+    m.subject_to(x + w == y + 0.5)
+    m.subject_to(x * x <= 2.0 * y)
+    m.minimize((x - 3.0) ** 2 + w + y)
+    return m
+
+
+def test_completion_starts_from_the_node_lp_point(monkeypatch):
+    """The completion NLP starts at the node's LP point clipped to its box, not the
+    box midpoint. On the 16 gastrans582 assignments SCIP proves feasible this took
+    the completions from 61 s to 44 s in total, slowest 15 s to 10 s (#2491)."""
+    from discopt import _lp_dive
+
+    seen: list = []
+    real_search = _lp_dive.search
+
+    def search(model, deadline, complete, **k):
+        def logged(lo, hi, x_lp):
+            seen.append((np.array(lo), np.array(hi), np.array(x_lp, dtype=np.float64)))
+            return complete(lo, hi, x_lp)
+
+        return real_search(model, deadline, logged, **k)
+
+    monkeypatch.setattr(_lp_dive, "search", search)
+    starts = _spy_backend(monkeypatch)
+    m = _slack_model()
+    r = heuristics.lp_dive(m, time_limit=20.0)
+    assert r.status == "found", (r.reason, r.stats)
+    assert seen and starts
+    lo, hi, x_lp = seen[0]
+    np.testing.assert_allclose(starts[0], np.clip(x_lp, lo, hi))
+    mid = np.clip(heuristics._clipped_midpoint(m), lo, hi)
+    assert not np.allclose(starts[0], mid), "the probe needs an LP point off the midpoint"
+
+
+def test_completion_start_falls_back_to_the_midpoint():
+    m = _model()
+    lo, hi = heuristics._box(m)
+    mid = np.clip(heuristics._clipped_midpoint(m), lo, hi)
+    for bad in (None, np.zeros(1), np.full(lo.shape, np.nan)):
+        np.testing.assert_array_equal(heuristics._completion_start(m, lo, hi, bad), mid)
+    far = hi + 5.0
+    np.testing.assert_array_equal(heuristics._completion_start(m, lo, hi, far), hi)
+
+
+def test_a_capped_completion_iterate_is_verified_and_kept(monkeypatch):
+    """A completion NLP its cap stopped returns its iterate; the dive puts it to the
+    shared gate instead of discarding it. Here every completion is relabelled
+    TIME_LIMIT: before, no completion was accepted; now the verified iterate is."""
+    from discopt.solvers import SolveStatus
+
+    _spy_backend(monkeypatch, rewrite={"status": SolveStatus.TIME_LIMIT})
+    m = _model()
+    r = heuristics.lp_dive(m, time_limit=20.0)
+    assert r.status == "found", (r.reason, r.stats)
+    assert verify_point(m, r.x_flat, with_objective=True).ok

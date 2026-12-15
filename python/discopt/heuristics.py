@@ -795,6 +795,25 @@ def _better_of(
     return res
 
 
+def _completion_start(model, lo: np.ndarray, hi: np.ndarray, x_lp) -> np.ndarray:
+    """Start of ``lp_dive``'s completion NLP: the node's LP point, clipped to the box.
+
+    It falls back to the clipped declared-box midpoint when the LP point is missing,
+    has the wrong length or is not finite. Measured on the 16 gastrans582
+    assignments SCIP proves feasible, solved on the dive's propagated box (15 s cap,
+    limited-memory Hessian): all 16 converge from either start; median 2.8 s to
+    2.0 s, slowest 15 s to 10 s, total 61 s to 44 s (#2491).
+    """
+    mid: np.ndarray = np.clip(_clipped_midpoint(model), lo, hi)
+    if x_lp is None:
+        return mid
+    x = np.asarray(x_lp, dtype=np.float64)
+    if x.shape != mid.shape or not np.all(np.isfinite(x)):
+        return mid
+    start: np.ndarray = np.clip(x, lo, hi)
+    return start
+
+
 def lp_dive(
     model,
     *,
@@ -813,13 +832,14 @@ def lp_dive(
 
     See :mod:`discopt._lp_dive`. Each integral node LP point is completed by
     fixing its integers on the FBBT box, propagating, and solving the continuous
-    NLP. Three attempts, each capped at ``nlp_cap`` seconds: a limited-memory
-    Hessian, ``mu_strategy=adaptive``, then the backend's defaults. On
-    gastrans582_cool12 the defaults reached TIME_LIMIT from all four starts tried
-    on an assignment SCIP completes in 0.6 s; the other two options found a point
-    from three or four of them (``performance-plan.md`` section 147.11). The point
-    must pass the shared :func:`_finish` gate. ``start``, ``incumbent`` and
-    ``seed`` are unused.
+    NLP from the node's LP point (:func:`_completion_start`). Three attempts, each
+    capped at ``nlp_cap`` seconds: a limited-memory Hessian,
+    ``mu_strategy=adaptive``, then the backend's defaults. On gastrans582_cool12
+    the defaults reached TIME_LIMIT from all four starts tried on an assignment
+    SCIP completes in 0.6 s; the other two options found a point from three or
+    four of them (``performance-plan.md`` section 147.11). The point must pass the
+    shared :func:`_finish` gate; so must an iterate that a cap stopped.
+    ``start``, ``incumbent`` and ``seed`` are unused.
     """
     run = _Run(model, "lp_dive", start, time_limit, deterministic, options, need_start=False)
     from discopt import _lp_dive
@@ -867,7 +887,7 @@ def lp_dive(
                     v.ub = hi[off : off + kk].reshape(shape)
                     off += kk
                 evaluator = _evaluator(model)
-                x0 = np.clip(_clipped_midpoint(model), lo, hi)
+                x0 = _completion_start(model, lo, hi, x_lp)
                 # Read after the evaluator is built (0.05 s on gastrans582_cool12,
                 # which a cap read before it overran by).
                 left = float(run.remaining() or 0.0) - reserve[0]
@@ -875,11 +895,21 @@ def lp_dive(
                     return None
                 opts = {**extra, "max_wall_time": float(min(nlp_cap, left))}
                 out = run.backend(evaluator, x0, options=opts)
-            if out is None or not _is_nlp_feasible(out):
+            # A run its cap stopped still hands back its iterate: verified like any
+            # other point, so accepting one that passes cannot admit a bad point.
+            limited = (
+                out is not None
+                and out.status in _ITERATE_STATUSES
+                and out.x is not None
+                and np.all(np.isfinite(out.x))
+            )
+            if out is None or not (_is_nlp_feasible(out) or limited):
                 run.stats["unconverged"] = run.stats.get("unconverged", 0) + 1
                 continue
             # On the declared model (the bounds are restored above): the shared gate.
             res = _verify(np.asarray(out.x))
+            if res.status != "found" and limited:
+                run.stats["unconverged"] = run.stats.get("unconverged", 0) + 1
             if res.status == "found":
                 verified[:] = [res]
                 return np.asarray(out.x, dtype=np.float64)

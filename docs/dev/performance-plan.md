@@ -22643,3 +22643,56 @@ Outside the 21 rows the node LP is not most of the node (other phases cap
 the 0.13x wall per node at 1.68x nodes). Negative result: do not rebuild
 this lever for the kernel without a stronger node relaxation to pair it
 with.
+
+## 158. #2491: the dive's completion NLP, and what binds instead (2026-12-15)
+
+Claim: `lp_dive` misses gastrans582 points at 30 s because its completion
+NLP (integers fixed, continuous NLP on the propagated box) is slow. On
+mild11's dive assignment it took 9.7 s and 1096 iterations; SCIP completes
+the same assignment in 0.29 s.
+
+**A POUNCE mislabel, retracted.** The first suspect was POUNCE returning
+code 2 (ERROR) when `max_wall_time` cuts a restoration phase. Not so: the
+code-2 returns at the cap came from the `mu_strategy_fallback` and
+`second_opinion` re-solves using up the remainder and then reporting the
+first attempt's genuine verdict, and every one was on an assignment SCIP
+proves infeasible. On mild11's feasible assignment, 18 runs at caps of
+1-30 s never returned code 2: -5 (time limit) when cut, converged at 9.7 s.
+Factorization was 0.48 s of it. No POUNCE change.
+
+**The start point.** The completion started from the declared-box midpoint
+clipped to the assignment box and ignored the node LP point it is handed.
+On the 16 assignments SCIP proves feasible (integers from SCIP's solution,
+the dive's propagated box, 15 s cap, limited-memory Hessian, one run):
+
+| start | converged | median s | slowest s | total s |
+| --- | --- | --- | --- | --- |
+| box midpoint (before) | 16 | 2.8 | 15 | 61 |
+| node LP point | 16 | 2.0 | 10 | 44 |
+
+`mu_strategy=adaptive` converged on 13/16 from either start; the
+declared box instead of the propagated one, and snapping near-fixed
+columns, did not help. Shipped: the completion starts from the LP point
+(midpoint if it is missing or not finite), and an iterate a cap stopped
+is verified with `verify_point` instead of discarded (sound: every point
+the dive returns is verified on the declared model).
+
+**End to end it is neutral.** Standalone `lp_dive` at 18.5 s on the 20
+gastrans582 instances, HEAD vs the change interleaved, one rep each:
+4/20 found in both (mild11_95, warm15, warm15_95, warm31), 13
+completions and 9 unconverged in both, finds at 14.9-17.4 s. Setup takes
+4-5 s and one OBBT round 4.6-5 s; the rest of the dive goes to refuting
+assignments. On the 10 misses of an earlier run exactly 1 completion
+happened; SCIP proves 9 of 10 captured completion assignments infeasible
+in 0.08-2.1 s. The completion NLP is not what binds; reaching a feasible
+assignment is.
+
+**What refutes an assignment.** On those 9: our FBBT reaches a fixed
+point on an open box; the Rust presolve aggregates 161 columns and
+refutes 0 of 4 tried; OBBT on the assignment box (3 rounds, 10 s) refutes
+none; the 60-node refuter gets 3 of 9. SCIP's presolve alone refutes only
+cool12_95 (it needs aggregation, linear and nonlinear presolve together);
+the others need presolve plus 68-507 nodes with OBBT and separation off.
+So the next experiment is "presolve then a small tree" against "the tree
+alone" per assignment, with the kill criterion that it must never refute
+mild11's feasible assignment.
