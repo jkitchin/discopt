@@ -158,23 +158,92 @@ def _pigeonhole_model(p, h):
     return mod
 
 
+def _spy_stage(monkeypatch, stall=0.0):
+    """Record the clause-core stage's own clock: when its share started, the
+    ``stop_at`` it was handed, when it returned and what. ``_lift_implied_binaries``
+    is the stage's first call, made right after the share is set; ``stall`` sleeps
+    there, inside the share, as a pause of the process would (a full GC pass of a
+    long-lived xdist worker's heap, measured at 1.1 s locally on a 6M-object heap,
+    against a 0.54 s share).
+
+    The tests read the stage's clock directly instead of inferring it from
+    ``sat_conflicts > 0``. That proxy failed on CI (PR #2615, shard 0:
+    ``assert 0 > 0``): the stage DID run and was cut off by its share, but inside
+    the encoding, before the solver existed, so it spent no conflicts. Encoding
+    takes 5-13 ms against the 0.54 s share here, idle and at 2x CPU
+    oversubscription, so only a pause of the process explains it."""
+    import time
+
+    import discopt._iis_milp as im
+
+    rec: dict = {}
+    real_lift, real_core = im._lift_implied_binaries, im._binary_core
+
+    def lift(*args, **kwargs):
+        rec["t_share"] = time.perf_counter()
+        if stall:
+            time.sleep(stall)
+        return real_lift(*args, **kwargs)
+
+    def core(*args):
+        rec["stop_at"] = args[-1]
+        out = real_core(*args)
+        rec["t_exit"] = time.perf_counter()
+        rec["out"] = out
+        return out
+
+    monkeypatch.setattr(im, "_lift_implied_binaries", lift)
+    monkeypatch.setattr(im, "_binary_core", core)
+    return rec
+
+
+def _assert_stage_ran_inside_its_share(rec, res, share):
+    """The stage was entered with a share that starts at the stage and is no
+    longer than ``share``; it left the engine no smaller candidate (on PHP its
+    first core, when it finds one in the share, is every row); and it either worked
+    (conflicts) or returned because its own share had run out."""
+    assert {"t_share", "stop_at", "t_exit", "out"} <= rec.keys(), "the stage never ran"
+    left = rec["stop_at"] - rec["t_share"]
+    # #2318 anchored the share at milp_iis's start: ``left`` was then negative.
+    assert 0.5 * share < left <= share + 1e-9, (left, share)
+    _, conflicts = rec["out"]
+    assert res.sat_rows is None  # PHP: no smaller candidate in the share
+    assert res.sat_conflicts == conflicts  # the result reports the stage's count
+    assert conflicts > 0 or rec["t_exit"] >= rec["stop_at"], (conflicts, rec)
+
+
+#: Overall budget of the two budget tests. Their checkpoint 0 (the presolve-free
+#: proof of the full PHP(10,9) set) gets ``_BASE_CONFIRM_FRACTION`` of it. Measured
+#: locally: 0.25-0.32 s idle, 0.67-0.74 s at 2x CPU oversubscription. At 3 s
+#: (0.675 s) it ran out in 2 of 4 loaded runs, and with nothing confirmed the run
+#: ends in TimeoutError: the failure of the share test on main in 5 of the last 60
+#: failed CI runs. At 6 s it gets 1.35 s.
+_BUDGET = 6.0
+
+
 @pytest.mark.smoke
-def test_candidate_stage_respects_the_time_budget():
+@pytest.mark.parametrize("stalled", [False, True], ids=["plain", "stalled"])
+def test_candidate_stage_respects_the_time_budget(monkeypatch, stalled):
     """Pigeonhole is hard for CDCL: PHP(10,9) ran > 280 s inside the 200k-conflict
     budget, and on smallset's hole9/hole10 the candidate stage overran a 60 s
     total_time_limit until the process was killed. The stage is now sliced and
     bounded by a conflict budget and a share of the time budget; the engine then
-    proceeds without it."""
+    proceeds without it. ``stalled`` pauses the process inside the stage past its
+    whole share (the CI failure in :func:`_spy_stage`): the stage must give up with
+    no candidate and the run must still answer in budget."""
     import time
 
-    mod = _pigeonhole_model(10, 9)
-    budget = 6.0
+    import discopt._iis_milp as im
+
+    share = im._SAT_STAGE_FRACTION * _BUDGET  # the filter's budget is a little less
+    rec = _spy_stage(monkeypatch, stall=share + 0.2 if stalled else 0.0)
     t0 = time.perf_counter()
-    res = milp_iis(mod, time_limit=10, total_time_limit=budget)
+    res = milp_iis(_pigeonhole_model(10, 9), time_limit=10, total_time_limit=_BUDGET)
     elapsed = time.perf_counter() - t0
-    assert elapsed < budget + 4.0, elapsed  # CI-safe slack; ~budget locally
-    assert res.sat_rows is None  # no candidate in time: engine ran without one
-    assert res.sat_conflicts > 0  # the SAT stage did run (and was cut off)
+    assert elapsed < _BUDGET + 4.0, elapsed  # CI-safe slack; ~budget locally
+    _assert_stage_ran_inside_its_share(rec, res, share)
+    if stalled:
+        assert res.sat_conflicts == 0  # cut off in the encoding, deterministically
 
 
 def test_candidate_stage_share_starts_when_the_stage_starts(monkeypatch):
@@ -184,13 +253,13 @@ def test_candidate_stage_share_starts_when_the_stage_starts(monkeypatch):
     charged to it. When they outlasted the share the stage started past its own
     deadline, did no work and reported ``sat_conflicts == 0`` (CI, PR #2311's
     Rust-engine lane). Slow the step just before the stage past the
-    whole share: the stage must still run, and the overall budget must still hold."""
+    whole share: the stage must still get its whole share, and the overall budget
+    must still hold."""
     import time
 
     import discopt._iis_milp as im
 
-    budget = 3.0
-    share = im._SAT_STAGE_FRACTION * budget
+    share = im._SAT_STAGE_FRACTION * _BUDGET
     real_arm = im._Engine.arm_lattice
     slept = []
 
@@ -200,13 +269,13 @@ def test_candidate_stage_share_starts_when_the_stage_starts(monkeypatch):
         return real_arm(self, *args, **kwargs)
 
     monkeypatch.setattr(im._Engine, "arm_lattice", slow_arm)
+    rec = _spy_stage(monkeypatch)
     t0 = time.perf_counter()
-    res = milp_iis(_pigeonhole_model(10, 9), time_limit=10, total_time_limit=budget)
+    res = milp_iis(_pigeonhole_model(10, 9), time_limit=10, total_time_limit=_BUDGET)
     elapsed = time.perf_counter() - t0
     assert slept, "the patched step never ran: the probe measured nothing"
-    assert res.sat_conflicts > 0, "the stage was skipped: its share was spent before it began"
-    assert res.sat_rows is None  # PHP: no candidate within the share
-    assert elapsed < budget + 4.0, elapsed
+    _assert_stage_ran_inside_its_share(rec, res, share)
+    assert elapsed < _BUDGET + 4.0, elapsed
 
 
 def test_candidate_is_a_complete_result_wherever_the_clock_cuts(monkeypatch):
