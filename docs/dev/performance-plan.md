@@ -23059,3 +23059,46 @@ do, `batchs`/`clay` do not), then rerun this panel.
 Commands (session scratchpad): `sssd_entry.py`, `svc_one.py` and `run_svc.sh` (the
 product panels), `score_svc.py`, `panel_flag3.py` and `run_panel3a.sh`,
 `checkin_probe.py`, `m18_fix.py`.
+
+## 162. #2595: a refuter node's cost; a Rust solve (falsified, 2026-12-16)
+
+#2595's gastrans582 lever is `_lp_dive.refute_box`: it refutes the
+assignments SCIP refutes, at 52-66 ms a node against SCIP's 7-16 ms. Per
+node on one captured cool12 assignment (214 nodes, deterministic, idle
+machine; probes in the scratchpad, wrappers around each call):
+
+| piece | ms/node |
+| --- | --- |
+| HiGHS `run` (53.6 iterations, 4.2 ms of it a 0-iteration re-run) | 21.7 |
+| Python LP build (`k.assemble` 4.2, `HighsLp` set-up 4.5) | 8.7 |
+| the rest of `solve` (options, status, info) | ~5.5 |
+| DAG FBBT (297 calls: 83 nodes end in propagation) | 8.9 |
+| lifted FBBT | 3.8 |
+| `passModel` 0.6, `branch` 0.06 | 0.7 |
+
+The LP is 5243 columns by 16983 rows (42809 nonzeros), its structure the
+same at all 214 nodes; from parent to child a median of 979 values, 855
+right-hand sides and ~435 column bounds change (p90 3706 values). SCIP on
+the same assignment: 61 nodes in 0.47 s, presolved to 890 variables and
+267 constraints, 263 dual LP calls of 14.3 iterations at 0.034 ms each
+(0.12 s of LP in all). Our iterations cost 10x SCIP's and we take 4x as
+many: the gap is the LP's size first, Python plumbing second.
+
+Correction to §159's SCIP knockouts as read in #2595: "presolve is not the
+lever" holds for node COUNT (SCIP refutes with aggregation off at similar
+counts); it is wrong for the cost of a node, where presolve shrinks the
+LP 14x in rows.
+
+**Falsified: a Rust `SpatialNodeLp.solve`.** Hypothesis: solving each node
+with the kernel's own node solve (`solve_spatial_node_from`, warm from the
+parent's basis) removes the ~15 ms of plumbing, 49 -> ~35 ms a node. Kill
+criterion: not faster than HiGHS plus its build. Built and run beside
+HiGHS on every node LP of the cool12 refutation: status agrees at 214 of
+214, but the median node takes 42.8 ms against HiGHS's 40.1 ms with its
+build, the mean 333 ms against 41.7 ms. Seven nodes took 3.5-19.8 s: the
+warm start failed and the cold solve took 7059-11409 pivots on 17k rows
+(one infeasible node took 19.8 s at 105 pivots, unexplained). The in-house
+simplex is ~2x slower than HiGHS's `run` on this LP. Not shipped.
+
+Next: shrink the LP. Substitute out the linear equalities (gastrans's flow
+balances) before lifting, so the relaxation has fewer columns and rows.
