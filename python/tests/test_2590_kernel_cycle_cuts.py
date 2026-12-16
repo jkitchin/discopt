@@ -192,6 +192,9 @@ def test_spec_off_is_unchanged_and_on_only_appends_fixed_rows(monkeypatch):
         np.testing.assert_array_equal(np.asarray(off[key]), np.asarray(default[key]))
     n_new = on.pop("meta_cycle_rows")
     assert n_new >= 1
+    # The rows go to the kernel as its cut pool: exactly the appended rows.
+    assert on.pop("cut_pool_rows") == n_new
+    assert on.pop("cut_pool_rounds") >= 1
     assert set(on) == set(off)
     n_old = len(off["fixed_rhs"])
     assert len(on["fixed_rhs"]) == n_old + n_new

@@ -82,6 +82,22 @@ def kernel_cycle_cuts_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_CYCLE_CUTS", default=False)
 
 
+#: Separation rounds per node for the cut pool (``SpatialTreeConfig::cut_pool_rounds``).
+POOL_ROUNDS = 5
+
+
+def kernel_cycle_pool_enabled() -> bool:
+    """``DISCOPT_KERNEL_CYCLE_POOL`` -- hand the cycle rows to the kernel as an aging
+    cut pool (``SpatialTreeConfig::cut_pool_rows``) instead of rows of every node LP.
+
+    Read only with ``DISCOPT_KERNEL_CYCLE_CUTS`` on. ``=0`` restores the fixed-row
+    form, the measured comparison in ``performance-plan.md`` section 164.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_CYCLE_POOL", default=True)
+
+
 def unit_product_edges(
     blf_w,
     blf_a_ptr,

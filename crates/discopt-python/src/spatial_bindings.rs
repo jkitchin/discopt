@@ -68,7 +68,7 @@ use std::time::{Duration, Instant};
     cold_dual_start=false, primal_hook=None, incumbent_value=None,
     scale_free_branching=false, pseudocost_branching=false,
     pseudocost_reliability=0, deterministic=false, warm_start_children=false, warm_flip_boxed=false,
-    node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50, norm_cut_rounds=0,
+    node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50, norm_cut_rounds=0, cut_pool_rows=0, cut_pool_rounds=0,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
     dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
@@ -141,6 +141,10 @@ pub fn solve_spatial_tree_py<'py>(
     max_cuts_per_round: usize,
     // #2421: separation rounds for the norm terms (`SpatialTreeConfig::norm_cut_rounds`).
     norm_cut_rounds: usize,
+    // #2590: trailing fixed rows that form the tree's cut pool
+    // (`SpatialTreeConfig::cut_pool_rows`) and its separation rounds.
+    cut_pool_rows: usize,
+    cut_pool_rounds: usize,
     int_fix_probe: bool,
     spatial_score: bool,
     spatial_pscost_weight: f64,
@@ -328,6 +332,8 @@ pub fn solve_spatial_tree_py<'py>(
         cut_rounds_node,
         max_cuts_per_round,
         norm_cut_rounds,
+        cut_pool_rows,
+        cut_pool_rounds,
         int_fix_probe,
         spatial_score,
         spatial_pscost_weight,
@@ -345,6 +351,11 @@ pub fn solve_spatial_tree_py<'py>(
         blf_width_share,
         form_row_range,
     };
+    if cut_pool_rows > spec.fixed_rows.len() {
+        return Err(PyValueError::new_err(
+            "cut_pool_rows exceeds the number of fixed rows",
+        ));
+    }
     // The node LP's start basis (`SimplexOptions::cold_dual_start`, default OFF,
     // set from `DISCOPT_LP_COLD_DUAL_START`). Everything else is the default.
     //
@@ -618,6 +629,7 @@ pub fn solve_spatial_tree_py<'py>(
     out.set_item("n_cut_forms", res.n_cut_forms)?;
     out.set_item("n_cut_rounds", res.n_cut_rounds)?;
     out.set_item("n_cuts_added", res.n_cuts_added)?;
+    out.set_item("n_pool_cuts_added", res.n_pool_cuts_added)?;
     out.set_item("n_int_probes", res.n_int_probes)?;
     out.set_item("n_int_probe_improvements", res.n_int_probe_improvements)?;
     out.set_item("n_prop_retries", res.n_prop_retries)?;

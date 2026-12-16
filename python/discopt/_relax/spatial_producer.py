@@ -1854,6 +1854,13 @@ def build_spatial_kernel_spec(
             meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
             # #2590: emitted only when rows were appended, so the OFF spec is unchanged.
             **({"meta_cycle_rows": n_cycle_rows} if n_cycle_rows else {}),
+            # #2590: the cycle rows are the last fixed rows; as a pool they enter a
+            # node LP only while violated or binding (``SpatialTreeConfig::cut_pool_rows``).
+            **(
+                {"cut_pool_rows": n_cycle_rows, "cut_pool_rounds": _cycle_cuts.POOL_ROUNDS}
+                if n_cycle_rows and _cycle_cuts.kernel_cycle_pool_enabled()
+                else {}
+            ),
             **_obj_floor_kw(
                 model,
                 float(getattr(rel, "obj_sense_sign", 1.0)),

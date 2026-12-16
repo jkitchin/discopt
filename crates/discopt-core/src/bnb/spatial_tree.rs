@@ -528,12 +528,25 @@ pub struct SpatialTreeConfig {
     /// multiple of this, once an incumbent exists. `0` (the default) never calls it,
     /// which is the tree before it, bit for bit.
     pub lns_hook_every: usize,
+    /// #2590: the last `cut_pool_rows` rows of `spec.fixed_rows` form the tree's
+    /// cut pool instead of rows of every node LP. A pool row enters a node LP only
+    /// when the separation loop finds it violated at that LP's point, and a child
+    /// inherits it only while it binds at its parent (`binding_cuts`): a row that
+    /// stops binding ages out of the subtree and comes back when violated again.
+    /// Every pool row must be valid on the whole root box. `0` (the default) keeps
+    /// every fixed row in every node LP, the tree before it.
+    pub cut_pool_rows: usize,
+    /// #2590: separation rounds per node for the cut pool (see `cut_pool_rows`);
+    /// combined with the other separators' rounds by `max`.
+    pub cut_pool_rounds: usize,
 }
 
 impl Default for SpatialTreeConfig {
     fn default() -> Self {
         Self {
             lns_hook_every: 0,
+            cut_pool_rows: 0,
+            cut_pool_rounds: 0,
             max_nodes: 100_000,
             max_open_nodes: usize::MAX,
             deadline: None,
@@ -734,6 +747,9 @@ pub struct SpatialTreeResult {
     pub n_cut_rounds: usize,
     /// #1962: cuts added across all rounds (inherited cuts are not recounted).
     pub n_cuts_added: usize,
+    /// #2590: pool rows the separation loop moved into a node LP (a row that ages
+    /// out of a subtree and is re-added counts again). 0 with no cut pool.
+    pub n_pool_cuts_added: usize,
     /// #1962: integral-point probes run ([`SpatialTreeConfig::int_fix_probe`]) and
     /// how many of them replaced the incumbent. Both 0 with the probe off.
     pub n_int_probes: usize,
@@ -1109,6 +1125,22 @@ pub fn solve_spatial_tree_lns(
     mut observer: Option<&mut NodeObserver<'_>>,
     mut lns_hook: Option<&mut LnsHook<'_>>,
 ) -> SpatialTreeResult {
+    // #2590: split the trailing `cut_pool_rows` fixed rows off into the cut pool.
+    let pool_spec;
+    let (spec, cut_pool): (&SpatialKernelSpec, Vec<FixedRow>) = if config.cut_pool_rows > 0 {
+        assert!(
+            config.cut_pool_rows <= spec.fixed_rows.len(),
+            "cut_pool_rows exceeds the spec's fixed rows"
+        );
+        let mut owned = spec.clone();
+        let keep = owned.fixed_rows.len() - config.cut_pool_rows;
+        let pool = owned.fixed_rows.split_off(keep);
+        pool_spec = owned;
+        (&pool_spec, pool)
+    } else {
+        (spec, Vec::new())
+    };
+    let mut n_pool_cuts_added = 0usize;
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
     // A solve's DSE carry starts empty: nothing an earlier solve on this thread left.
@@ -1315,6 +1347,7 @@ pub fn solve_spatial_tree_lns(
                 n_cut_forms: cut_forms.len(),
                 n_cut_rounds,
                 n_cuts_added,
+                n_pool_cuts_added,
                 n_int_probes,
                 n_int_probe_improvements,
                 n_prop_retries,
@@ -1375,6 +1408,7 @@ pub fn solve_spatial_tree_lns(
                 n_cut_forms: cut_forms.len(),
                 n_cut_rounds,
                 n_cuts_added,
+                n_pool_cuts_added,
                 n_int_probes,
                 n_int_probe_improvements,
                 n_prop_retries,
@@ -1483,14 +1517,21 @@ pub fn solve_spatial_tree_lns(
         } else {
             rounds.max(config.norm_cut_rounds)
         };
+        let rounds = if cut_pool.is_empty() {
+            rounds
+        } else {
+            rounds.max(config.cut_pool_rounds)
+        };
         let mut node_cuts: Rc<Vec<FixedRow>> = inherited_cuts.clone();
-        if rounds > 0 && (!cut_forms.is_empty() || !spec.norm_terms.is_empty()) {
-            let (cuts, rounds_done, added) = separation_loop(
+        if rounds > 0
+            && (!cut_forms.is_empty() || !spec.norm_terms.is_empty() || !cut_pool.is_empty())
+        {
+            let (cuts, rounds_done, added, pool_added) = separation_loop(
                 spec,
                 (&lo, &hi),
                 config,
                 &node_opts,
-                &cut_forms,
+                (&cut_forms, &cut_pool),
                 rounds,
                 &mut node,
                 &inherited_cuts,
@@ -1500,6 +1541,7 @@ pub fn solve_spatial_tree_lns(
             node_cuts = cuts;
             n_cut_rounds += rounds_done;
             n_cuts_added += added;
+            n_pool_cuts_added += pool_added;
         }
         // #1995: an undecided LP over a box propagation tightened is re-solved over
         // the pre-propagation box (see `SpatialTreeConfig::undecided_unpropagated_retry`
@@ -1938,6 +1980,7 @@ pub fn solve_spatial_tree_lns(
                                     n_cut_forms: cut_forms.len(),
                                     n_cut_rounds,
                                     n_cuts_added,
+                                    n_pool_cuts_added,
                                     n_int_probes,
                                     n_int_probe_improvements,
                                     n_prop_retries,
@@ -2271,6 +2314,7 @@ pub fn solve_spatial_tree_lns(
                 n_cut_forms: cut_forms.len(),
                 n_cut_rounds,
                 n_cuts_added,
+                n_pool_cuts_added,
                 n_int_probes,
                 n_int_probe_improvements,
                 n_prop_retries,
@@ -2328,6 +2372,7 @@ pub fn solve_spatial_tree_lns(
             n_cut_forms: cut_forms.len(),
             n_cut_rounds,
             n_cuts_added,
+            n_pool_cuts_added,
             n_int_probes,
             n_int_probe_improvements,
             n_prop_retries,
@@ -3086,25 +3131,29 @@ fn strong_branch_init(
 /// `Infeasible`) with its `bound` raised to the best safe bound any round proved,
 /// and the returned cut list is exactly the cut block of that LP. Stops early when a
 /// round finds nothing violated, when the LP objective stalls, or when an LP decides
-/// nothing (that round's cuts are dropped). Returns `(cuts, rounds, cuts added)`.
+/// nothing (that round's cuts are dropped).
+///
+/// #2590: each round also adds every row of the cut `pool` violated at the LP
+/// point (`pool_violated`). Returns `(cuts, rounds, cuts added, pool rows added)`.
 #[allow(clippy::too_many_arguments)]
 fn separation_loop(
     spec: &SpatialKernelSpec,
     (lo, hi): (&[f64], &[f64]),
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
-    forms: &[ConvexQuadForm],
+    (forms, pool): (&[ConvexQuadForm], &[FixedRow]),
     rounds: usize,
     node: &mut SpatialNodeResult,
     inherited: &Rc<Vec<FixedRow>>,
     n_lp_solves: &mut usize,
     n_node_pivots: &mut usize,
-) -> (Rc<Vec<FixedRow>>, usize, usize) {
+) -> (Rc<Vec<FixedRow>>, usize, usize, usize) {
     use crate::lp::basis::BASIC;
     let mut cuts: Vec<FixedRow> = inherited.as_ref().clone();
     let mut best_bound = node.bound;
     let mut done = 0usize;
     let mut added = 0usize;
+    let mut pool_added = 0usize;
     for _ in 0..rounds {
         if node.status != LpStatus::Optimal {
             break;
@@ -3129,6 +3178,10 @@ fn separation_loop(
             all.truncate(config.max_cuts_per_round);
             all.into_iter().map(|(r, _)| r).collect()
         };
+        let from_pool = pool_violated(pool, &node.x);
+        let n_from_pool = from_pool.len();
+        let mut new = new;
+        new.extend(from_pool);
         if new.is_empty() {
             break;
         }
@@ -3155,6 +3208,7 @@ fn separation_loop(
             LpStatus::Optimal => {
                 done += 1;
                 added += k;
+                pool_added += n_from_pool;
                 let stalled = next.obj - node.obj <= 1e-6 * node.obj.abs().max(1.0);
                 best_bound = best_bound.max(next.bound);
                 // The re-solve skips OBBT; keep the first solve's tightenings. It
@@ -3175,11 +3229,12 @@ fn separation_loop(
                 // feasible point.
                 done += 1;
                 added += k;
+                pool_added += n_from_pool;
                 let (ws, wm) = (node.warm_started, node.warm_shape_mismatch);
                 *node = next;
                 node.warm_started = ws;
                 node.warm_shape_mismatch = wm;
-                return (Rc::new(cuts), done, added);
+                return (Rc::new(cuts), done, added, pool_added);
             }
             LpStatus::Unbounded | LpStatus::IterLimit | LpStatus::Numerical => {
                 cuts.truncate(base_len);
@@ -3188,7 +3243,21 @@ fn separation_loop(
         }
     }
     node.bound = best_bound;
-    (Rc::new(cuts), done, added)
+    (Rc::new(cuts), done, added, pool_added)
+}
+
+/// #2590: the rows of the cut pool violated at the LP point `x` (structural columns
+/// first, as the node LP lays them out), in pool order. A row already in the node LP
+/// holds at its optimum to the LP's feasibility tolerance, far inside `1e-6`, so it
+/// is never returned twice.
+fn pool_violated(pool: &[FixedRow], x: &[f64]) -> Vec<FixedRow> {
+    pool.iter()
+        .filter(|r| {
+            let ax = dot_form(&r.cols, &r.coeffs, x);
+            ax - r.rhs > 1e-6 * r.rhs.abs().max(1.0)
+        })
+        .cloned()
+        .collect()
 }
 
 /// #1962: the cuts a node hands its children -- those whose slack is NONBASIC
@@ -5547,6 +5616,115 @@ mod gap_criterion_tests {
             2 * 11 + 2,
             "cut-loop probe did not run every assertion"
         );
+    }
+
+    /// #2590: `convex_iqp_spec` with tangent rows of `s = x^2` and `t = y^2`
+    /// (`2 a x - s <= a^2`, valid at every point where the lifted columns are exact)
+    /// appended as its last fixed rows, and the number appended.
+    fn convex_iqp_with_tangents() -> (SpatialKernelSpec, usize) {
+        let mut spec = convex_iqp_spec();
+        let mut k = 0usize;
+        for a in [1.0f64, 2.0, 3.0, 4.0, 5.0] {
+            for (x, aux) in [(0usize, 2usize), (1, 3)] {
+                spec.fixed_rows.push(FixedRow {
+                    cols: vec![x, aux],
+                    coeffs: vec![2.0 * a, -1.0],
+                    rhs: a * a,
+                });
+                k += 1;
+            }
+        }
+        (spec, k)
+    }
+
+    /// #2590: the cut pool. Rows handed over as a pool enter a node LP only when
+    /// violated; the tree certifies the same optimum as with the rows fixed, the root
+    /// bound matches theirs (the root re-separates until no pool row is violated),
+    /// and a pool whose rows are never violated leaves the tree bit-identical.
+    #[test]
+    fn cut_pool_matches_fixed_rows_and_is_inert_when_never_violated() {
+        let (spec, k) = convex_iqp_with_tangents();
+        let mut opt = f64::INFINITY;
+        for a in 0..=10 {
+            for b in 0..=10 {
+                let (x, y) = (a as f64, b as f64);
+                if x + y <= 6.0 {
+                    opt = opt.min(x * x + y * y + x * y - 7.0 * x - 8.0 * y);
+                }
+            }
+        }
+        let opts = SimplexOptions::default();
+        let base = SpatialTreeConfig::default();
+        let pool = SpatialTreeConfig {
+            cut_pool_rows: k,
+            cut_pool_rounds: 5,
+            ..base
+        };
+        let none = solve_spatial_tree(&convex_iqp_spec(), &base, &opts);
+        let fixed = solve_spatial_tree(&spec, &base, &opts);
+        let pooled = solve_spatial_tree(&spec, &pool, &opts);
+        let mut checked = 0usize;
+        for r in [&none, &fixed, &pooled] {
+            assert_eq!(r.status, TreeStatus::Optimal, "{r:?}");
+            assert!((r.incumbent.unwrap() - opt).abs() <= 1e-6, "{r:?} vs {opt}");
+            assert!(r.bound <= opt + 1e-9 && r.root_bound <= opt + 1e-9, "{r:?}");
+            checked += 3;
+        }
+        // The tangents tighten the root, and the pool reaches the fixed rows' root.
+        assert!(
+            fixed.root_bound > none.root_bound + 1e-6,
+            "{fixed:?} vs {none:?}"
+        );
+        assert!(
+            (pooled.root_bound - fixed.root_bound).abs() <= 1e-7 * fixed.root_bound.abs().max(1.0),
+            "pool root {} vs fixed {}",
+            pooled.root_bound,
+            fixed.root_bound
+        );
+        assert!(pooled.n_pool_cuts_added > 0 && pooled.n_pool_cuts_added <= pooled.n_cuts_added);
+        assert_eq!(fixed.n_pool_cuts_added + none.n_pool_cuts_added, 0);
+        checked += 4;
+
+        // A pool of rows that no LP point violates is never separated: the tree is
+        // the tree without them, node for node.
+        let mut slack = convex_iqp_spec();
+        for r in [20.0, 30.0] {
+            slack.fixed_rows.push(FixedRow {
+                cols: vec![0, 1],
+                coeffs: vec![1.0, 1.0],
+                rhs: r,
+            });
+        }
+        let inert = solve_spatial_tree(
+            &slack,
+            &SpatialTreeConfig {
+                cut_pool_rows: 2,
+                cut_pool_rounds: 5,
+                ..base
+            },
+            &opts,
+        );
+        assert_eq!(inert.n_pool_cuts_added, 0);
+        assert_eq!(inert.node_count, none.node_count);
+        assert_eq!(inert.bound.to_bits(), none.bound.to_bits());
+        assert_eq!(inert.root_bound.to_bits(), none.root_bound.to_bits());
+        checked += 4;
+        assert_eq!(
+            checked,
+            3 * 3 + 4 + 4,
+            "cut-pool probe did not run every assertion"
+        );
+    }
+
+    /// #2590: a pool larger than the spec's fixed rows is refused, never truncated.
+    #[test]
+    #[should_panic(expected = "cut_pool_rows exceeds")]
+    fn cut_pool_larger_than_the_fixed_rows_is_refused() {
+        let cfg = SpatialTreeConfig {
+            cut_pool_rows: 2,
+            ..SpatialTreeConfig::default()
+        };
+        solve_spatial_tree(&convex_iqp_spec(), &cfg, &SimplexOptions::default());
     }
 
     /// #1962: a child inherits exactly the cuts binding at its parent, and the
