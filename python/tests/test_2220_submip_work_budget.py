@@ -17,6 +17,8 @@ different node counts; with the work budget, 0. The seeds below are three of the
 each certifying in under 0.03 s, so the 0.15 s limit is a 5x margin.
 """
 
+import time
+
 import numpy as np
 import pytest
 from discopt.solvers.milp_simplex import solve_milp
@@ -34,13 +36,32 @@ def _knapsack(seed):
     )
 
 
+SHORT = 0.15
+#: Attempts at the short limit. A short solve that runs out of wall clock (a loaded CI
+#: worker: seed 51 came back ``iteration_limit`` in the 2026-12-16 "Python without
+#: HiGHS" lane, while it certifies in 25-60 ms locally, idle or with the CPU 2x
+#: oversubscribed) is not a certifying solve, so it says nothing about the claim and is
+#: re-run. A certifying solve whose tree differs is never re-run: that is the failure.
+SHORT_ATTEMPTS = 3
+
+
 @pytest.mark.smoke
 @pytest.mark.parametrize("seed", [44, 47, 51])
 def test_a_certifying_solve_does_not_depend_on_its_time_limit(seed):
-    long, short = (solve_milp(**_knapsack(seed), time_limit=t) for t in (30.0, 0.15))
-    assert long.status.value == "optimal" and short.status.value == "optimal", (
-        long.status,
-        short.status,
-    )
+    long = solve_milp(**_knapsack(seed), time_limit=30.0)
+    assert long.status.value == "optimal", long.status
+    timed_out = []
+    for _ in range(SHORT_ATTEMPTS):
+        t = time.perf_counter()
+        short = solve_milp(**_knapsack(seed), time_limit=SHORT)
+        took = time.perf_counter() - t
+        if short.status.value == "optimal":
+            break
+        # Only a time exit is undecided; any other stop is a failure here. The call is
+        # timed from outside, so a stop on the limit cannot read below it.
+        assert short.status.value == "iteration_limit", short.status
+        assert took >= SHORT, (short.status, took)
+        timed_out.append(took)
+    assert short.status.value == "optimal", ("no short solve certified", timed_out)
     assert long.node_count == short.node_count, (long.node_count, short.node_count)
     assert long.objective == pytest.approx(short.objective, abs=1e-9)
