@@ -586,3 +586,72 @@ class TestConstrainedModelFIM:
         """An active inequality binds the states: refuse rather than guess."""
         with pytest.raises(ValueError, match="active"):
             estimate_parameters(ActiveInequalityExperiment(self.X_DATA, self.SIGMA), self._data())
+
+
+# ──────────────────────────────────────────────────────────
+# initial_guess reaches the solve (#2601)
+# ──────────────────────────────────────────────────────────
+
+
+class SinExperiment(Experiment):
+    """y = sin(k), k in [0, 7]: local minima of (y - 0)^2 at 0, pi and 2*pi.
+
+    The default local solve converges to whichever one the start is in the basin
+    of, so the fitted ``k`` shows where the solve started.
+    """
+
+    def __init__(self):
+        self.calls = []
+
+    def create_model(self, **kwargs):
+        self.calls.append(dict(kwargs))
+        m = dm.Model("sin_est")
+        k = m.continuous("k", lb=0.0, ub=7.0)
+        return ExperimentModel(
+            model=m,
+            unknown_parameters={"k": k},
+            design_inputs={},
+            responses={"y": dm.sin(k)},
+            measurement_error={"y": 0.1},
+        )
+
+
+class TestInitialGuessReachesSolve:
+    """Before #2601 every guess below fitted k = 0 (the default start)."""
+
+    @pytest.mark.parametrize("guess, expected", [(0.2, 0.0), (3.0, np.pi), (6.2, 2 * np.pi)])
+    def test_guess_selects_local_minimum(self, guess, expected):
+        r = estimate_parameters(SinExperiment(), {"y": 0.0}, initial_guess={"k": guess})
+        assert r.parameters["k"] == pytest.approx(expected, abs=1e-4)
+
+    def test_non_parameter_kwargs_still_reach_create_model(self):
+        exp = SinExperiment()
+        r = estimate_parameters(exp, {"y": 0.0}, initial_guess={"k": 6.2, "not_a_param": "option"})
+        assert exp.calls == [{"k": 6.2, "not_a_param": "option"}]
+        assert r.parameters["k"] == pytest.approx(2 * np.pi, abs=1e-4)
+
+    def test_caller_initial_solution_takes_precedence(self, monkeypatch):
+        orig = dm.Model.solve
+        seen = {}
+
+        def spy(model, *a, **kw):
+            seen.update(kw)
+            return orig(model, *a, **kw)
+
+        monkeypatch.setattr(dm.Model, "solve", spy)
+        # The caller's start cannot name the experiment's Variable before
+        # create_model runs, so an empty start is used and checked by identity.
+        caller_start: dict = {}
+        estimate_parameters(
+            SinExperiment(),
+            {"y": 0.0},
+            initial_guess={"k": 6.2},
+            solver_options={"initial_solution": caller_start},
+        )
+        assert seen["initial_solution"] is caller_start
+
+    def test_out_of_bounds_guess_is_clamped_with_warning(self):
+        with pytest.warns(UserWarning, match="outside bounds"):
+            r = estimate_parameters(SinExperiment(), {"y": 0.0}, initial_guess={"k": 9.0})
+        # Clamped to ub = 7, in the basin of 2*pi.
+        assert r.parameters["k"] == pytest.approx(2 * np.pi, abs=1e-4)
