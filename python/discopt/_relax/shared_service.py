@@ -56,6 +56,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from discopt._relax import bigm_hull as _bh
+from discopt.modeling.core import Constraint
 
 logger = logging.getLogger(__name__)
 
@@ -356,6 +357,11 @@ def find_groups(model: Any) -> tuple[list[Group], tuple, ServiceReport]:
     """The shared-service groups of ``model`` (module docstring's premises)."""
     rep = ServiceReport()
     cols, isint, isbin, lb, ub = _bh._flat_columns(model)
+    if not isbin.any():
+        # A group needs a packing row over binaries: with no binary column there is
+        # none, so do not build the model's repr to look for one.
+        rep.skipped["no_binary"] += 1
+        return [], (cols, lb, ub), rep
     rows = _bh._linear_rows(model, len(cols))
     if rows is None:
         rep.skipped["no_repr"] += 1
@@ -379,6 +385,10 @@ def find_groups(model: Any) -> tuple[list[Group], tuple, ServiceReport]:
     for con in model._constraints:
         if not off:
             break
+        if not isinstance(con, Constraint):
+            # A GDP disjunction (``_DisjunctiveConstraint``) or another structured
+            # entry: not an algebraic row, so not a capacity.
+            continue
         cap = _capacity(con, col_index, isint, isbin)
         if cap is not None and cap.t in off:
             caps[cap.t].append(cap)
