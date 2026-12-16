@@ -87,7 +87,10 @@ def _param_unflatten(model: Model):
     """Build ``p_flat -> params`` for the NLP compiler's ``(x_flat, params)`` kernels.
 
     ``params[i]`` is ``model._parameters[i]``'s value read out of ``p_flat``: a
-    scalar for a shape-``()`` or size-1 parameter, otherwise the reshaped slice.
+    scalar for a shape-``()`` parameter, otherwise the slice reshaped to the
+    parameter's shape. That matches ``dag_compiler._snapshot_params`` exactly, so a
+    size-1 parameter of shape ``(1,)`` stays an array and ``p[0]`` indexes it on
+    both paths (it used to collapse to a scalar here and raise ``IndexError``).
     Reading from ``p_flat`` (rather than snapshotting ``Parameter.value``) is what
     keeps derivatives with respect to the parameters available via ``argnums=1``.
     """
@@ -95,7 +98,7 @@ def _param_unflatten(model: Model):
     offset = 0
     for p in model._parameters:
         size = int(np.prod(p.shape)) if p.shape else 1
-        layout.append((offset, size, None if (p.shape == () or size == 1) else p.shape))
+        layout.append((offset, size, None if p.shape == () else p.shape))
         offset += size
 
     def unflatten(p_flat):
