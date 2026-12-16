@@ -23100,5 +23100,25 @@ warm start failed and the cold solve took 7059-11409 pivots on 17k rows
 (one infeasible node took 19.8 s at 105 pivots, unexplained). The in-house
 simplex is ~2x slower than HiGHS's `run` on this LP. Not shipped.
 
-Next: shrink the LP. Substitute out the linear equalities (gastrans's flow
-balances) before lifting, so the relaxation has fewer columns and rows.
+**Falsified: substituting out the linear equalities.** Hypothesis: the
+§154 substitution pass (SCIP's linear aggregations, linear positions only)
+run before lifting shrinks the node LP toward SCIP's size. Kill criterion:
+the LP does not shrink by a large factor. On cool12, kernel LP at the FBBT
+box:
+
+| model | cols | rows | lifted cols | LP rows |
+| --- | --- | --- | --- | --- |
+| original | 2186 | 3732 | 5243 | 16923 |
+| substituted | 1300 | 2969 | 4168 | 14685 |
+| integers fixed (as SCIP did) | 2186 | 3732 | 5249 | 17011 |
+| integers fixed, substituted | 1299 | 2967 | 4167 | 14743 |
+
+41% of the columns go, 13% of the LP rows. The LP is 6447 fixed rows
+(linear rows and lifted definitions, an equality as two `<=` rows) and
+10476 envelope rows (1492 terms and 1487 bilinear forms); the pass touches
+only the first. Not built.
+
+What is left of the size gap: the envelope rows, which SCIP adds as
+outer-approximation cuts only where the LP point violates them, and the
+equality rows written twice (one ranged row in HiGHS would do, up to ~2.7k
+rows).
