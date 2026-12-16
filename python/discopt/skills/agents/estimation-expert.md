@@ -38,6 +38,7 @@ result = estimate_parameters(
     fixed_parameters=None,  # optional
     solver_options=None,  # kwargs forwarded to Model.solve(); gauss_newton defaults to "auto"
     parameter_scale=None,  # {"lnA": 30.0}: typical magnitudes, solved in theta/scale (POUNCE)
+    method="nlp",  # or "trf": scipy least_squares trust-region on the residuals (#2618)
 )
 print(result.summary())
 ```
@@ -102,7 +103,7 @@ Each response key must exist in `ExperimentModel.responses`. Extra keys raise `V
 - **"My CI is huge — what do I do?"** First inspect `correlation_matrix`: large off-diagonals mean pairs of parameters are sliding along a flat direction. Profile-likelihood (→ `identifiability-expert`) will tell you if this is structural. If not, the estimability ranking (→ `estimability-expert`) finds a well-determined subset.
 - **"How do I estimate with array-valued data?"** Just pass an ndarray in the data dict — each element contributes its own residual. `n_observations` will equal the total array length across all responses.
 - **"FIM condition number is 10¹²."** The problem is practically rank-deficient. Rescale parameters to O(1) magnitude, reparameterize (e.g. `log k` instead of `k`), or drop weakly-identified parameters.
-- **"Estimation on a `dm.custom` (black-box) model is slow."** The IPM uses the Gauss-Newton Hessian by default (`gauss_newton="auto"`, #2603), one residual Jacobian per iteration. Make all responses index **one** `dm.custom` node returning the vector of predictions, rather than one node per response: a shared node is evaluated once per call. If the IPM stalls on badly scaled parameters (`ln A ~ 30` next to `Ea ~ 1`), pass `parameter_scale`.
+- **"Estimation on a `dm.custom` (black-box) model is slow."** The IPM uses the Gauss-Newton Hessian by default (`gauss_newton="auto"`, #2603), one residual Jacobian per iteration. Make all responses index **one** `dm.custom` node returning the vector of predictions, rather than one node per response: a shared node is evaluated once per call. If the IPM stalls on badly scaled parameters (`ln A ~ 30` next to `Ea ~ 1`), pass `parameter_scale`. If the residuals come from an adaptive ODE solve and the IPM never converges (a noisy gradient keeps the KKT error above tolerance), use `method="trf"` (#2618): it stops on step and chi-squared change and needs only residuals and their Jacobian. It takes no constraints, and every free variable must be an unknown parameter; `solver_options` are then `least_squares` options (`ftol`, `xtol`, `gtol`, `max_nfev`, ...).
 - **"`estimate_parameters` returned `iteration_limit`."** The underlying NLP failed to converge. Increase `time_limit`, give a better `initial_guess`, tighten variable bounds on parameters, or simplify the model. See `diagnose` command for systematic triage.
 - **"My residuals look structured, not random."** Model mis-specification. Plot residuals vs. each design input. Consider reformulation or model discrimination (→ `model-discrimination-expert`).
 - **"Is the objective the log-likelihood?"** No — it is the **deviance** `D = 2·(−log L) + const`. Profile-likelihood thresholds in discopt use this convention directly.
