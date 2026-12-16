@@ -37,6 +37,7 @@ from discopt.modeling.core import (
     BinaryOp,
     Constant,
     Constraint,
+    CustomCall,
     Expression,
     FunctionCall,
     IndexExpression,
@@ -238,6 +239,17 @@ def _compile_parametric_node(expr: Expression, model: Model):
             return fn
 
         raise ValueError(f"Unknown function: {name!r}")
+
+    if isinstance(expr, CustomCall):
+        # An opaque ``dm.custom`` body is a JAX-traceable callable of its
+        # arguments, so it composes with the rest of the trace (#2603).
+        custom_arg_fns = [_compile_parametric_node(a, model) for a in expr.args]
+        user_fn = expr.fn
+
+        def fn(x_flat, p_flat, _user_fn=user_fn, _arg_fns=custom_arg_fns):
+            return _user_fn(*[a(x_flat, p_flat) for a in _arg_fns])
+
+        return fn
 
     if isinstance(expr, IndexExpression):
         base_fn = _compile_parametric_node(expr.base, model)

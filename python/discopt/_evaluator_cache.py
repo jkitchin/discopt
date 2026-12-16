@@ -181,6 +181,9 @@ def evaluator_fingerprint(model: "Model") -> Fingerprint:
         id_column(variables),
         id_column(parameters),
         bool(getattr(model, "_gauss_newton_hessian", False)),
+        # "auto" builds the same evaluator but decides how a GN decline is logged
+        # at construction, so an explicit True after an "auto" build still warns.
+        bool(getattr(model, "_gauss_newton_auto", False)),
     )
     # Every object whose id() is in `key` is pinned, so no id in it can be
     # recycled onto a different object while this fingerprint lives (#1329).

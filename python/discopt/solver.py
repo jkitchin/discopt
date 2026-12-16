@@ -22917,11 +22917,25 @@ def solve_model(
         # and how every collocation model with a control ran without any of
         # them for as long as `u[:, None]` was unconvertible (#1516). So it is a
         # WARNING, not a debug line: the solve still proceeds, but visibly.
-        logger.warning(
-            "Rust model repr unavailable — FBBT/presolve disabled: %s: %s",
-            type(exc).__name__,
-            exc,
-        )
+        #
+        # Except for an opaque ``dm.custom`` node, where it is the documented
+        # behavior (``CustomCall``: "Rust presolve/FBBT does not run on a hidden
+        # model") rather than a lost capability, and a WARNING on every solve of
+        # such a model is noise (#2603). Both conditions are checked: the model
+        # has a CustomCall *and* that is what the conversion refused on.
+        if "CustomCall" in str(exc) and _model_contains_custom_call(model):
+            logger.info(
+                "Rust model repr unavailable for a model with a dm.custom node "
+                "(expected) — FBBT/presolve disabled: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        else:
+            logger.warning(
+                "Rust model repr unavailable — FBBT/presolve disabled: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
 
     # --- Root presolve: M10 variable elimination + (opt-in) M4+M5
     # polynomial reformulation, then FBBT for bound propagation.
