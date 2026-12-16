@@ -168,6 +168,38 @@ class _NodeLP:
         return "optimal", np.asarray(h.getSolution().col_value)[: lb.size], h.getBasis()
 
 
+def _equality_pairs(spec: dict) -> tuple[np.ndarray, np.ndarray]:
+    """``(keep, partner)`` over the spec's fixed rows: ``keep[i]`` is False for a row
+    that is the exact negation (same columns, coefficients negated bit for bit) of an
+    earlier kept row ``j``, and then ``partner[j] = i``; otherwise ``partner`` is -1.
+
+    Row ``j`` and its partner state ``a x <= b_j`` and ``-a x <= b_i``, so the pair is
+    the ranged row ``-b_i <= a x <= b_j``: the same set, whatever the two right-hand
+    sides are (an empty range is an infeasible LP either way).
+    """
+    ptr = np.asarray(spec.get("fixed_row_ptr", (0,)), dtype=np.int64)
+    cols = np.asarray(spec.get("fixed_cols", ()), dtype=np.int64)
+    coeffs = np.asarray(spec.get("fixed_coeffs", ()), dtype=np.float64)
+    nf = max(int(ptr.size) - 1, 0)
+    keep = np.ones(nf, dtype=bool)
+    partner = np.full(nf, -1, dtype=np.int64)
+    first: dict[tuple[bytes, bytes], int] = {}
+    for r in range(nf):
+        s, e = int(ptr[r]), int(ptr[r + 1])
+        if s == e:
+            continue
+        order = np.argsort(cols[s:e], kind="stable")
+        c = cols[s:e][order].tobytes()
+        v = coeffs[s:e][order]
+        j = first.get((c, (-v).tobytes()))
+        if j is not None and partner[j] < 0:
+            keep[r] = False
+            partner[j] = r
+            continue
+        first.setdefault((c, v.tobytes()), r)
+    return keep, partner
+
+
 class _KernelNodeLP(_NodeLP):
     """The native spatial kernel's node relaxation, solved on HiGHS.
 
@@ -203,18 +235,44 @@ class _KernelNodeLP(_NodeLP):
         self.hi0 = np.asarray(spec["global_hi"], dtype=np.float64)
         self.h = _new_highs(highspy)
         self.other_status = {}
+        self._fixed_keep, self._fixed_partner = _equality_pairs(spec)
 
     def lp(self, lb: np.ndarray, ub: np.ndarray):
+        """The node LP on HiGHS, each fixed equality stated once as a ranged row.
+
+        The kernel states a linear equality as two fixed rows, ``a x <= b`` and
+        ``-a x <= -b``. Here the second is dropped and the first gets
+        ``row_lower = b``: the same feasible set in 1,612 fewer rows on
+        gastrans582_cool12 (16,923). With the greedy order in :func:`obbt_round` it cut
+        two OBBT rounds there from 21.3 s to 9.2 s in one interleaved run, every bound
+        within 2e-7 (``performance-plan.md`` section 163). Fixed rows do not depend on the box, so
+        the row map is the same at every node and a parent's basis stays usable.
+        """
         hs = self.highspy
         cp, ri, vv, b, lo, hi = self.k.assemble(lb, ub)
         n = int(self.k.n_cols)
+        keep, partner = self._fixed_keep, self._fixed_partner
+        nf = keep.size
+        row_keep = np.ones(b.size, dtype=bool)
+        row_keep[:nf] = keep
+        new_row = np.cumsum(row_keep) - 1
+        ent = row_keep[ri]
+        col_of = np.repeat(np.arange(n), np.diff(cp))
+        cp = np.concatenate(([0], np.cumsum(np.bincount(col_of[ent], minlength=n))))
+        ri = new_row[ri[ent]]
+        vv = vv[ent]
+        row_lower = np.full(b.size, -hs.kHighsInf)
+        paired = np.flatnonzero(partner >= 0)
+        row_lower[paired] = -b[partner[paired]]
+        row_lower = row_lower[row_keep]
+        b = b[row_keep]
         lp = hs.HighsLp()
         lp.num_col_ = n
         lp.num_row_ = int(b.size)
         lp.col_cost_ = self.c
         lp.col_lower_ = np.where(lo <= -_INF, -hs.kHighsInf, lo)
         lp.col_upper_ = np.where(hi >= _INF, hs.kHighsInf, hi)
-        lp.row_lower_ = np.full(b.size, -hs.kHighsInf)
+        lp.row_lower_ = row_lower
         lp.row_upper_ = b
         lp.a_matrix_.format_ = hs.MatrixFormat.kColwise
         lp.a_matrix_.start_ = cp.astype(np.int32)
@@ -419,51 +477,61 @@ def obbt_round(
     def work(k: int) -> None:
         h = _new_highs(hs)
         h.passModel(lp)
-        mine = cols[k::threads]
-        todo = {+1.0: list(mine), -1.0: list(mine)}
-        done_lo: set[int] = set()
-        done_hi: set[int] = set()
+        mine = np.asarray(cols[k::threads], dtype=np.int64)
+        # Open bounds of this thread's columns: [0] the lower, [1] the upper.
+        todo = np.ones((2, mine.size), dtype=bool)
         cost = np.zeros(N)
         idx = np.arange(N, dtype=np.int32)
-        for sense in (+1.0, -1.0):
-            for j in todo[sense]:
-                if infeasible[0]:
-                    return
-                if (sense > 0 and j in done_lo) or (sense < 0 and j in done_hi):
-                    continue
-                left = deadline - time.perf_counter()
-                if left <= 0.0:
-                    return
-                cost[:] = 0.0
-                cost[j] = sense
-                h.changeColsCost(N, idx, cost)
-                # Offset from the accumulated run time (see ``_NodeLP.solve``): with
-                # ``time_limit = left`` every probe after this thread's total passed
-                # ``left`` ended at once and was skipped.
-                h.setOptionValue("time_limit", h.getRunTime() + float(left))
-                h.run()
-                counts[k] += 1
-                st = h.getModelStatus()
-                if st == hs.HighsModelStatus.kInfeasible:
-                    infeasible[0] = True
-                    return
-                if st != hs.HighsModelStatus.kOptimal:
-                    unsolved[k] += 1
-                    continue
-                v = sense * h.getInfo().objective_function_value
-                pad = _OBBT_MARGIN * (1.0 + abs(v))
-                if sense > 0:
-                    nl[j] = max(nl[j], v - pad)
-                else:
-                    nu[j] = min(nu[j], v + pad)
-                # Filtering: a column at its bound in this LP point cannot move
-                # that bound further.
-                x = np.asarray(h.getSolution().col_value)[: lb.size]
-                for jj in mine:
-                    if x[jj] <= nl[jj] + 1e-9:
-                        done_lo.add(int(jj))
-                    if x[jj] >= nu[jj] - 1e-9:
-                        done_hi.add(int(jj))
+        x: Optional[np.ndarray] = None
+        while todo.any():
+            if infeasible[0]:
+                return
+            # Greedy order (Gleixner et al. 2017, SCIP's ``prop/obbt``): next, the
+            # open bound nearest the last LP point, relative to the column's width, so
+            # the warm start is close to the new optimum. Before the first LP point,
+            # the first open bound.
+            if x is None:
+                side, pos = np.argwhere(todo)[0]
+            else:
+                xm = x[mine]
+                w = np.maximum(nu[mine] - nl[mine], 1e-9)
+                d = np.stack(((xm - nl[mine]) / w, (nu[mine] - xm) / w))
+                d[~todo] = np.inf
+                side, pos = np.unravel_index(int(np.argmin(d)), d.shape)
+            todo[side, pos] = False
+            j = int(mine[pos])
+            sense = 1.0 if side == 0 else -1.0
+            left = deadline - time.perf_counter()
+            if left <= 0.0:
+                return
+            cost[:] = 0.0
+            cost[j] = sense
+            h.changeColsCost(N, idx, cost)
+            # Offset from the accumulated run time (see ``_NodeLP.solve``): with
+            # ``time_limit = left`` every probe after this thread's total passed
+            # ``left`` ended at once and was skipped.
+            h.setOptionValue("time_limit", h.getRunTime() + float(left))
+            h.run()
+            counts[k] += 1
+            st = h.getModelStatus()
+            if st == hs.HighsModelStatus.kInfeasible:
+                infeasible[0] = True
+                return
+            if st != hs.HighsModelStatus.kOptimal:
+                unsolved[k] += 1
+                continue
+            v = sense * h.getInfo().objective_function_value
+            pad = _OBBT_MARGIN * (1.0 + abs(v))
+            if sense > 0:
+                nl[j] = max(nl[j], v - pad)
+            else:
+                nu[j] = min(nu[j], v + pad)
+            # Filtering: a column at its bound in this LP point cannot move
+            # that bound further.
+            x = np.asarray(h.getSolution().col_value)[: lb.size]
+            xm = x[mine]
+            todo[0] &= ~(xm <= nl[mine] + 1e-9)
+            todo[1] &= ~(xm >= nu[mine] - 1e-9)
 
     workers = [threading.Thread(target=work, args=(k,)) for k in range(threads)]
     for w in workers:
