@@ -79,13 +79,14 @@ _MAX_NODES = 400
 
 
 def enabled() -> bool:
-    """``DISCOPT_SHARED_SERVICE_CUTS`` (default OFF). Read like every other
-    ``DISCOPT_*`` gate (``solver_tuning._env_flag``): unset is OFF, ``"0"`` is OFF,
+    """``DISCOPT_SHARED_SERVICE_CUTS`` (default ON since #2591's graduation panel,
+    performance-plan §163; ``"0"`` is the opt-out). Read like every other
+    ``DISCOPT_*`` gate (``solver_tuning._env_flag``): unset is ON, ``"0"`` is OFF,
     any other value is ON. It used to accept only ``1/true/yes/on`` and read
     anything else silently as OFF (#2598 review)."""
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag(FLAG, default=False)
+    return _env_flag(FLAG, default=True)
 
 
 @dataclass(frozen=True)
