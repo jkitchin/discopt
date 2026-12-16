@@ -34,19 +34,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from discopt.modeling.core import (
-    BinaryOp,
-    Constant,
     Constraint,
     Expression,
-    FunctionCall,
-    IndexExpression,
-    MatMulExpression,
     Model,
     ObjectiveSense,
     Parameter,
-    SumExpression,
-    SumOverExpression,
-    UnaryOp,
     Variable,
     _refuse_retired_variable,
     objective_sense_sign,
@@ -91,193 +83,55 @@ def _param_total_size(model: Model) -> int:
     return total
 
 
+def _param_unflatten(model: Model):
+    """Build ``p_flat -> params`` for the NLP compiler's ``(x_flat, params)`` kernels.
+
+    ``params[i]`` is ``model._parameters[i]``'s value read out of ``p_flat``: a
+    scalar for a shape-``()`` or size-1 parameter, otherwise the reshaped slice.
+    Reading from ``p_flat`` (rather than snapshotting ``Parameter.value``) is what
+    keeps derivatives with respect to the parameters available via ``argnums=1``.
+    """
+    layout = []
+    offset = 0
+    for p in model._parameters:
+        size = int(np.prod(p.shape)) if p.shape else 1
+        layout.append((offset, size, None if (p.shape == () or size == 1) else p.shape))
+        offset += size
+
+    def unflatten(p_flat):
+        return tuple(
+            p_flat[off] if shape is None else p_flat[off : off + size].reshape(shape)
+            for off, size, shape in layout
+        )
+
+    return unflatten
+
+
 def _compile_parametric_node(expr: Expression, model: Model):
-    """Compile an expression node into f(x_flat, p_flat) -> value."""
-    if isinstance(expr, Constant):
-        val = jnp.array(expr.value)
+    """Compile an expression node into f(x_flat, p_flat) -> value.
 
-        def fn(x_flat, p_flat):
-            return val
+    Lowered through the NLP DAG compiler's tape (``dag_compiler._build_tape``),
+    so the parametric path supports exactly the node types the NLP path does --
+    ``CustomCall`` (``dm.custom`` / ``dm.external``) and every intrinsic -- and
+    inherits its shared-node (#383) and iterative-depth (#925) handling. This
+    used to be a hand-maintained copy of that compiler that had drifted: it had no
+    ``CustomCall`` branch and was missing ``atan``, ``tanh``, ``atan2``,
+    ``signpower``, ``norm1``/``norminf`` and others, so ``estimate_parameters``
+    failed after a successful solve on any response using one of them (#2602).
+    """
+    from discopt._relax.dag_compiler import (
+        _build_param_index,
+        _build_tape,
+        _evaluate_tape,
+    )
 
-        return fn
+    tape = _build_tape(expr, model, _build_param_index(model))
+    unflatten = _param_unflatten(model)
 
-    if isinstance(expr, Variable):
-        offset = _compute_var_offset(expr, model)
-        size = expr.size
-        shape = expr.shape
-        if shape == () or (len(shape) == 1 and shape[0] == 1 and shape == ()):
+    def fn(x_flat, p_flat):
+        return _evaluate_tape(tape, x_flat, unflatten(p_flat))
 
-            def fn(x_flat, p_flat):
-                return x_flat[offset]
-
-            return fn
-        else:
-
-            def fn(x_flat, p_flat, _offset=offset, _size=size, _shape=shape):
-                return x_flat[_offset : _offset + _size].reshape(_shape)
-
-            return fn
-
-    if isinstance(expr, Parameter):
-        p_offset = _compute_param_offset(expr, model)
-        p_size = int(np.prod(expr.shape)) if expr.shape else 1
-        p_shape = expr.shape
-
-        if p_shape == () or p_size == 1:
-
-            def fn(x_flat, p_flat):
-                return p_flat[p_offset]
-
-            return fn
-        else:
-
-            def fn(x_flat, p_flat, _off=p_offset, _sz=p_size, _sh=p_shape):
-                return p_flat[_off : _off + _sz].reshape(_sh)
-
-            return fn
-
-    if isinstance(expr, BinaryOp):
-        left_fn = _compile_parametric_node(expr.left, model)
-        right_fn = _compile_parametric_node(expr.right, model)
-        op = expr.op
-        if op == "+":
-
-            def fn(x_flat, p_flat):
-                return left_fn(x_flat, p_flat) + right_fn(x_flat, p_flat)
-        elif op == "-":
-
-            def fn(x_flat, p_flat):
-                return left_fn(x_flat, p_flat) - right_fn(x_flat, p_flat)
-        elif op == "*":
-
-            def fn(x_flat, p_flat):
-                return left_fn(x_flat, p_flat) * right_fn(x_flat, p_flat)
-        elif op == "/":
-
-            def fn(x_flat, p_flat):
-                return left_fn(x_flat, p_flat) / right_fn(x_flat, p_flat)
-        elif op == "**":
-
-            def fn(x_flat, p_flat):
-                return left_fn(x_flat, p_flat) ** right_fn(x_flat, p_flat)
-        else:
-            raise ValueError(f"Unknown binary operator: {op!r}")
-        return fn
-
-    if isinstance(expr, UnaryOp):
-        operand_fn = _compile_parametric_node(expr.operand, model)
-        op = expr.op
-        if op == "neg":
-
-            def fn(x_flat, p_flat):
-                return -operand_fn(x_flat, p_flat)
-        elif op == "abs":
-
-            def fn(x_flat, p_flat):
-                return jnp.abs(operand_fn(x_flat, p_flat))
-        else:
-            raise ValueError(f"Unknown unary operator: {op!r}")
-        return fn
-
-    if isinstance(expr, FunctionCall):
-        arg_fns = [_compile_parametric_node(a, model) for a in expr.args]
-        name = expr.func_name
-
-        _unary_funcs = {
-            "exp": jnp.exp,
-            "log": jnp.log,
-            "log2": jnp.log2,
-            "log10": jnp.log10,
-            "sqrt": jnp.sqrt,
-            "sin": jnp.sin,
-            "cos": jnp.cos,
-            "tan": jnp.tan,
-            "abs": jnp.abs,
-            "sign": jnp.sign,
-        }
-
-        if name in _unary_funcs:
-            jax_fn = _unary_funcs[name]
-            a_fn = arg_fns[0]
-
-            def fn(x_flat, p_flat, _jax_fn=jax_fn, _a_fn=a_fn):
-                return _jax_fn(_a_fn(x_flat, p_flat))
-
-            return fn
-
-        if name == "min":
-            a_fn, b_fn = arg_fns[0], arg_fns[1]
-
-            def fn(x_flat, p_flat):
-                return jnp.minimum(a_fn(x_flat, p_flat), b_fn(x_flat, p_flat))
-
-            return fn
-
-        if name == "max":
-            a_fn, b_fn = arg_fns[0], arg_fns[1]
-
-            def fn(x_flat, p_flat):
-                return jnp.maximum(a_fn(x_flat, p_flat), b_fn(x_flat, p_flat))
-
-            return fn
-
-        if name == "prod":
-            a_fn = arg_fns[0]
-
-            def fn(x_flat, p_flat):
-                return jnp.prod(a_fn(x_flat, p_flat))
-
-            return fn
-
-        if name == "norm2":
-            a_fn = arg_fns[0]
-
-            def fn(x_flat, p_flat):
-                return jnp.linalg.norm(a_fn(x_flat, p_flat), ord=2)
-
-            return fn
-
-        raise ValueError(f"Unknown function: {name!r}")
-
-    if isinstance(expr, IndexExpression):
-        base_fn = _compile_parametric_node(expr.base, model)
-        idx = expr.index
-
-        def fn(x_flat, p_flat, _idx=idx):
-            return base_fn(x_flat, p_flat)[_idx]
-
-        return fn
-
-    if isinstance(expr, MatMulExpression):
-        left_fn = _compile_parametric_node(expr.left, model)
-        right_fn = _compile_parametric_node(expr.right, model)
-
-        def fn(x_flat, p_flat):
-            return left_fn(x_flat, p_flat) @ right_fn(x_flat, p_flat)
-
-        return fn
-
-    if isinstance(expr, SumExpression):
-        operand_fn = _compile_parametric_node(expr.operand, model)
-        axis = expr.axis
-
-        def fn(x_flat, p_flat, _axis=axis):
-            return jnp.sum(operand_fn(x_flat, p_flat), axis=_axis)
-
-        return fn
-
-    if isinstance(expr, SumOverExpression):
-        term_fns = [_compile_parametric_node(t, model) for t in expr.terms]
-
-        def fn(x_flat, p_flat):
-            result = term_fns[0](x_flat, p_flat)
-            for t_fn in term_fns[1:]:
-                result = result + t_fn(x_flat, p_flat)
-            return result
-
-        return fn
-
-    raise TypeError(f"Unhandled expression type: {type(expr).__name__}")
+    return fn
 
 
 def _compile_parametric_objective(model: Model):
