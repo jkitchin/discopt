@@ -50,21 +50,20 @@ pub fn init_from_env() {
 /// off-word is off; anything else (`1`, `true`, `yes`, a stray value) is on, so
 /// the historical `DISCOPT_PROFILE=1` keeps working unchanged.
 fn env_arms_profiling() -> bool {
-    // Unset, or not valid UTF-8 -- treat as off.
-    arms_profiling(std::env::var("DISCOPT_PROFILE").ok().as_deref())
+    match std::env::var("DISCOPT_PROFILE") {
+        Err(_) => false, // unset, or not valid UTF-8 -- treat as off
+        Ok(v) => arms_profiling(&v),
+    }
 }
 
-/// The parse behind [`env_arms_profiling`], kept pure so a test can check the
+/// The parse of a set `DISCOPT_PROFILE` value, kept pure so a test can check the
 /// value table without writing the process-wide variable (see
 /// `no_lib_test_writes_discopt_profile` for why a test must never do that).
-fn arms_profiling(value: Option<&str>) -> bool {
-    match value {
-        None => false,
-        Some(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "no"
-        ),
-    }
+fn arms_profiling(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no"
+    )
 }
 
 /// The profiling side of entering a MILP solve: arm from the environment, then
@@ -1719,16 +1718,17 @@ mod tests {
             ("2", true),
         ] {
             assert_eq!(
-                arms_profiling(Some(v)),
+                arms_profiling(v),
                 want,
                 "DISCOPT_PROFILE={v:?} should arm profiling = {want}"
             );
             checked += 1;
         }
-        assert!(!arms_profiling(None), "unset DISCOPT_PROFILE must be off");
-        checked += 1;
+        // Unset is the `Err(_) => false` arm of `env_arms_profiling`; the flag audit
+        // (`test_1345_flag_retirement_audit.py`) pins that default to off, and
+        // `init_from_env_does_not_disarm_an_explicit_test_override` exercises it.
         // §6: the probe must prove it fired rather than report a silent pass.
-        assert_eq!(checked, 11, "the value table was not walked");
+        assert_eq!(checked, 10, "the value table was not walked");
     }
 
     /// No test in this crate may write `DISCOPT_PROFILE` into the process
