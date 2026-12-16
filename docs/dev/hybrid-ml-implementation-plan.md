@@ -169,7 +169,7 @@ any `discopt.ml` frozen-formulation change, AMP vectorized-constraint support
 | Gauss-Newton detector fires on `DAEBuilder.least_squares` sums; build 0.78→0.02 s | `scripts/hybrid_ml/exp_a_gauss_newton.py` |
 | Kernel (linear-in-α) surrogate: 12 iters, zero init, no restarts | `scripts/hybrid_ml/gp_dae_prototype.py` |
 | Certified global training of scalarized kernel hybrid: 1.1 % scaled gap, 127 nodes / 300 s | `scripts/hybrid_ml/exp_e2_global_scalar.py` |
-| Default path on abstained-convexity continuous models = uncertified local NLP; no force-spatial knob | exploration doc §6.4 |
+| Default path on abstained-convexity continuous models = uncertified local NLP; no force-spatial knob (changed by #2600: now spatial B&B) | exploration doc §6.4 |
 | AMP is scalar-constraint-only (clean error on vectorized models, post-fix) | exploration doc §6.4 |
 | pounce-solver 0.7.0 lacks `set_kkt_schur_block`; `nlp_pounce.py:194` cites nonexistent `discopt.aggregation.schur` | exploration doc §6.2 |
 
@@ -448,6 +448,16 @@ not reach it). Design decision for the maintainer before coding (§0.6): a
 flag. Entry experiment: run the scalarized kernel instance through the forced
 path and confirm it reproduces the AMP-certified result (`bound ≤ incumbent`,
 sane nodes). Must not alter any default route.
+
+*Status (2026-12-16, #2600): superseded.* The default route changed: a
+pure-continuous model whose classification abstains now takes the spatial B&B,
+and only an explicit `skip_convex_check=True` runs the single local NLP. The
+adversary found the abstention route costing real bounds: on QPLIB_1507 at
+`time_limit=20` the classifier ran out of its `0.2 * time_limit` budget and the
+solve returned no bound, while at T=40 the spatial B&B returned a valid one. A
+classifier that has already found an unproven part before its deadline now also
+reports the settled "not convex" verdict instead of "unknown". No escape hatch is
+needed: the sound route is the default.
 
 **HM4.3 — global path for vectorized (DAEBuilder) models.** Two candidate routes:
 (a) AMP/classifier support for sliced vectorized constraints (large; touches many
