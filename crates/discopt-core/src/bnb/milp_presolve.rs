@@ -2234,6 +2234,7 @@ impl Work {
         }
         let st = {
             let mut p = Prober::new(&mut dom, &mut table, &mut implics);
+            p.set_deadline(self.deadline);
             if self.enumeration_on {
                 // HiGHS enumerates before it probes (`HPresolve::presolve`).
                 let es = p.presolve_enumeration(0, &self.probe_carry.num_probes);

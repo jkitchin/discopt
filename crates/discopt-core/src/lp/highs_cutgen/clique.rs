@@ -425,6 +425,10 @@ pub struct CliqueTable {
     num_entries_after_presolve: i32,
     /// `numNeighbourhoodQueries`.
     pub num_neighbourhood_queries: i64,
+    /// A wall-clock deadline for [`Self::run_clique_merging`], which stops between
+    /// cliques once it has passed (each merge already made stands). `None` (the
+    /// default) is HiGHS's behaviour: merge until the entry budget.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl CliqueTable {
@@ -455,6 +459,7 @@ impl CliqueTable {
             in_presolve: false,
             num_entries_after_presolve: 0,
             num_neighbourhood_queries: 0,
+            deadline: None,
         }
     }
 
@@ -2144,6 +2149,12 @@ impl CliqueTable {
         let max_new_entries = self.num_entries as i64 + dom.num_model_nonzeros() as i64;
         let mut have_non_model = false;
         for k in 0..numcliqueslots {
+            if self
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                break;
+            }
             let ck = self.cliques[k];
             if ck.start == -1 {
                 continue;
