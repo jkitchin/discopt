@@ -201,7 +201,7 @@ def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
     assert tr["summary"]["nlp_subproblem_count"] <= 40
 
 
-def test_gate_sizing_on_the_default_pricing(monkeypatch):
+def test_gate_sizing_on_the_default_pricing(monkeypatch, request):
     """The same solve on the default path, unpinned: certified at the same optimum
     with the offer adopted, and the master on Devex pricing (#2415).
 
@@ -221,8 +221,16 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     # Likewise the cut-LP fold under the lazy master (#2481, default ON) changes which
     # vertex, and so which assignment, reaches the NLP: measured 2026-12-08, 10 fixed
     # NLPs with it on, certified at 106.26. Pinned off for the same reason.
-    monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
-    monkeypatch.setenv("DISCOPT_MILP_CUT_LP_LAZY", "0")
+    #
+    # Run in a fresh interpreter. The count is a property of the *default* path, and
+    # many of the engine's flags are Rust ``OnceLock``s read once per process: a test
+    # that solves earlier on the same xdist worker with one of them set freezes that
+    # arm for every later test. Measured 2026-12-16: ``DISCOPT_MILP_ROOT_CMIR=0`` read
+    # first, then unset, gives 22 fixed NLPs here in the same process (8 fresh) -- the
+    # count CI reported on three of four failing runs (the fourth, 17), none of which
+    # reproduced in isolation.
+    if rerun_with_env(request, {"DISCOPT_MILP_LAZY_HEUR": "0", "DISCOPT_MILP_CUT_LP_LAZY": "0"}):
+        return
     r = _gate_sizing().solve()
     n = 0
     assert r.status == "optimal" and r.gap_certified
@@ -238,7 +246,7 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     n += 1
     assert cs["nlp_incumbent_adopted"] >= 1, cs
     n += 1
-    assert tr["summary"]["nlp_subproblem_count"] <= 9
+    assert tr["summary"]["nlp_subproblem_count"] <= 9, (tr["summary"], cs)
     n += 1
     assert n == 6
 

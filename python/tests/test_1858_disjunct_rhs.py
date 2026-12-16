@@ -26,10 +26,17 @@ RHS_ERR = "non-zero rhs"
 METHODS = ["big-m", "hull", "mbigm", "binary_multiplication"]
 
 
+# A deterministic work budget is the quality bar, not the wall clock (CLAUDE.md,
+# #2089). ``seed41`` under hull is a 35-node solve on macOS and 129 nodes on Linux
+# (measured 2026-12-16, both certified at 0.458385), ~8 s under amd64 emulation, yet
+# it reached the old 60 s ``time_limit`` on loaded CI shards and failed as
+# ``time_limit``. ``max_nodes`` bounds the work with an order of magnitude of room;
+# ``deterministic=True`` removes the solver's own wall budgets (#1116); the time limit
+# is only a backstop below pytest's 300 s timeout.
 def _solve(m, method):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return m.solve(gdp_method=method, time_limit=60)
+        return m.solve(gdp_method=method, deterministic=True, max_nodes=2000, time_limit=240)
 
 
 def _either_or_model(raw):
