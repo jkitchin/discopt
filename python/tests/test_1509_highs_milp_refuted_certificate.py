@@ -40,7 +40,11 @@ BACKENDS = ["highs", "rust"]
 def _original(c: float) -> dm.Model:
     m = dm.Model("i1509")
     x = m.continuous("x", lb=c, ub=c + 10)
-    n = m.integer("n")
+    # Written, not defaulted: the oracle ``c**2`` needs ``n >= 0``. With ``n``'s
+    # sides left to ``Model.integer``'s fallback (``[0, 1e6]``) the optimum sits on
+    # the invented ``lb = 0`` -- as written, ``n >= 2 - log(c + 11)`` allows
+    # ``c**2 - 6`` -- and #2281 withholds that certificate.
+    n = m.integer("n", lb=0, ub=1e6)
     m.minimize(x**2 + n)
     m.subject_to(dm.log(x + 1) + n >= 2)
     return m

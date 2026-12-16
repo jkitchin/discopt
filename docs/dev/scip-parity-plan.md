@@ -48,8 +48,9 @@ Each iteration, in order:
 
 1. **Pick.** Take the first item in §4 whose status is `open` and whose
    prerequisites are `done`. Execution order: SP-0, SP-1, SP-2, SP-3, SP-4,
-   SP-5, SP-7, SP-8, SP-9, SP-10, SP-11, SP-6 (SP-6 moved last after the oracle
-   probe in §1.5 capped its gain). If SP-0 has not
+   SP-5, SP-7, SP-8, SP-9, SP-10, SP-11, SP-6, SP-12, SP-13 (SP-6 moved last
+   after the oracle probe in §1.5 capped its gain; SP-12 and SP-13 were drawn
+   from the 2026-12-13 SP-0 row). If SP-0 has not
    run on the current `main`, run SP-0 first.
 2. **Re-check relevance.** Re-read the item against the current tree and the
    scoreboard. Run the item's selection rule on the newest SP-0 data. If the
@@ -492,6 +493,9 @@ interleaved base vs candidate. About 110 instances, about 40 minutes.
 Step 4, record. Update §5 with the commit, the date, the four-way split and the
 per-bucket and per-route counts.
 
+Procedure (setup, resuming, the movers check before believing a delta):
+`docs/dev/minlplib-benchmark-runbook.md`.
+
 Done when: the script is merged with a smoke test on 3 tiny instances (marked
 `requires_highs` or `importorskip("pyscipopt")` as needed), and §5 has a row for
 current `main`.
@@ -642,8 +646,9 @@ min set: 3.
 ### SP-4. Convex route: how much root gap does the master's cut loop close?
 
 Status: done 2026-12-10 by `DISCOPT_OA_NODE_CUT_CAP_SCALE` (graduated); see §6
-SP-4. The separator-family work below was not built; it stays open here for a
-later iteration (rsyn*m, clay, no7, sssd are not moved by the cap).
+SP-4. The separator-family work below was not built; it moved to SP-12,
+which restates it on the 2026-12-13 data and owns it now (rsyn*m, clay,
+no7, sssd are not moved by the cap).
 Was: open. Prerequisite: SP-0. This is the largest single bucket (64).
 
 Hypothesis: on convex MINLPs the in-house lazy master closes less of the root
@@ -1067,6 +1072,125 @@ min set: 8.
 
 ---
 
+### SP-12. Convex route, open bound: separator families on the lazy master
+
+Status: falsified (2026-12-14, §6); nothing built. Drawn 2026-12-13 from
+the §5 row for main b075204dc.
+Prerequisite: SP-0. This is the part of SP-4 that was not built, restated
+on the newest data with its own selection rule.
+
+Hypothesis: on the convex route the bucket that stays SCIP-only after SP-4
+is bound-limited, not throughput-limited: discopt reaches a node count
+comparable to the one SCIP needs to certify, and its dual bound is still
+open. More separator families on the lazy master's root loop (and on new
+OA rows at the root) close enough of that gap to certify at 30 s.
+
+Evidence: 59 of the 162 SCIP-only rows are on `lp_nlp_bb`, 20 in bucket B
+and 39 in C. 38 of them satisfy the rule below. On 30 of the 38, discopt's
+30 s node count is at or above the node count SCIP certifies with (rsyn*m:
+discopt 673-3672 nodes, SCIP 197-2326; batchs*m: 137-1702 vs 127-1259),
+so more nodes alone are not the missing piece there. SP-4's root table
+(§6) has discopt closing a median 0.513 of the root gap against SCIP's
+0.648, and SCIP's aggregation/MIR/flow-cover/knapsack family alone holds
+rsyn0830m02m (§1.4).
+Counter-evidence to respect: §8.3 (SCIP's families cover for each other,
+so one family may read as neutral) and §8.4 (the protect list's syn/rsyn
+"hfsg" and sssd "persp" rows share the route).
+
+Selection rule: `SCIP_ONLY` rows with route containing `lp_nlp_bb`, bucket
+B or C, relative dual gap under 1 (the p_ball rows at gap 1 belong to
+SP-9's finding), and fewer than 5000 nodes at 30 s (the layout rows that
+§8.2 assigns to node throughput run 7000-11000). 38 rows on b075204dc.
+
+Entry experiment (measure, no solver change):
+1. For each selected row record the lazy master's bound after the root cut
+   loop, the final bound and the node count, and SCIP's root dual bound with
+   default settings and with `separating/aggregation`, `separating/mcf`,
+   `separating/flowcover` and `separating/knapsackcover` each turned off one
+   at a time.
+2. Rank the families by the number of selected rows whose SCIP root bound
+   moves by more than 1e-4 relative when that family is off.
+3. For the top family that has a Rust separator in `crates/discopt-core/src/lp/`
+   but is not called by the lazy root loop, run it offline on the master LP at
+   the end of the root loop (same rows, same OA cuts) and record the root gap
+   closed before and after.
+Kill criterion: the best family's offline addition closes a median under
+0.05 of the remaining root gap on the selected set, or moves the bound on
+fewer than 5 rows. Then the bucket is not cut-limited in the families
+discopt has; record it and stop.
+
+Implementation sketch: as SP-4 (`_lazy_root_cut_kwargs` in
+`python/discopt/solvers/milp_simplex.py`, the Rust separators under
+`crates/discopt-core/src/lp/`), adding only the families step 2 ranks.
+Flag: `DISCOPT_LP_NLP_BB_ROOT_SEPARATORS` (selector, default the current
+set), with a row in `docs/dev/flag-retirement-audit.md`.
+Verification regime: bound-changing, full; the feasible-point check uses
+SCIP's solution vector against every added cut; the protect panel twice.
+Done criterion: flag graduated or retired, with the per-family table in
+`performance-plan.md`.
+Expected gain: 3-10. The low end is the batchs, slay, squfl and portfol rows
+at dual gap under 5%; the rsyn*m rows (12) are the high end.
+min set: 20.
+
+---
+
+### SP-13. Native spatial kernel, open bound: where the node time goes
+
+Status: falsified (2026-12-14, §6); built, measured, retired before
+merge (`DISCOPT_KERNEL_ANCHORED_ROWS`, branch
+`claude/sp13-anchored-rows-1797211915`, commit a6ebc2bca). Drawn
+2026-12-13 from the §5 row for main b075204dc.
+Prerequisite: SP-0.
+
+Hypothesis: the native-spatial rows that explore under 200 nodes in 30 s
+lose on per-node cost, not on tree size: SCIP certifies several of them in
+fewer nodes than discopt's 30 s count, so a node that costs what SCIP's
+costs would certify them. One phase of the kernel's node (LP solve, FBBT,
+OBBT, local NLP for the upper bound, cut separation) holds most of that
+cost.
+
+Evidence: 51 of the 162 SCIP-only rows are on `native-spatial`, 49 of them
+with a point (buckets B, C, D). 21 of those explore under 200 nodes in 30
+s. On 6 of the 21, SCIP certifies with fewer nodes than discopt explored
+(crudeoil_lee1_05 1 vs 112, crudeoil_lee1_06 40 vs 112, crudeoil_lee1_07
+46 vs 94, crudeoil_lee2_05 1 vs 22, chp_shorttermplan1a 3 vs 82,
+unitcommit2 3 vs 49). SP-10 measured the
+pre-node phases on another selection and found them at 13% of wall; it did
+not measure the node itself. §3 records the kernel's remaining gap as
+"tree size and throughput" (performance-plan §126-132.3) without splitting
+the two.
+Counter-evidence to respect: on 15 of the 21 SCIP needs more nodes than
+discopt explored, sometimes many more (watertreatnd_flow 12481 vs 136,
+crudeoil_pooling_ct2 1868 vs 56), so for those a faster node is necessary
+and not sufficient.
+
+Selection rule: `SCIP_ONLY` rows with route `native-spatial`, bucket B, C
+or D, and fewer than 200 nodes at 30 s. 21 rows on b075204dc.
+
+Entry experiment (measure, no solver change):
+1. Run each selected row at 30 s with the kernel's phase timers (the
+   per-phase wall the kernel already reports in its stats; add a log line
+   for any phase it does not) and record, per row, the share of node wall
+   in each phase and the wall per node.
+2. Record SCIP's wall per node on the same rows from its 30 s run.
+Kill criterion: on fewer than 6 of the 21 does a single phase hold more
+than half of the node wall, or discopt's median wall per node is within
+3x of SCIP's. Then there is no one phase to fix; record the table and
+stop.
+
+Implementation sketch: decided by step 1. If the phase is OBBT or the
+local NLP, the lever is a work limit tied to the measured gain per call
+(the house style of the #2013 stall guard), not a constant.
+Flag: named after the mechanism, default OFF, audit row in the same PR.
+Verification regime: bound-neutral if the change only reschedules or caps
+a phase whose result the node does not depend on for its bound; otherwise
+bound-changing, full.
+Done criterion: flag graduated or retired.
+Expected gain: 2-6 (the 6 rows where SCIP's node count is within reach).
+min set: 10.
+
+---
+
 ### Not planned, with reason
 
 - Symmetry handling for the binary polynomial and graph-partition instances
@@ -1100,12 +1224,29 @@ Solved counts (four-way split is both / SCIP only / discopt only / neither):
   which did not pin discopt's threads. SCIP rows reused (pyscipopt 6.3.0).
   Median solved wall 2.7 s; 79 discopt walls above 35 s (46 up to 40 s, 21 at
   40-60 s, 12 above 60 s, 7 of them the hard kill at 90 s).
+- **2026-12-13, main b075204dc (solver 77b28049e, #2550), SP-0 rescore.**
+  discopt 691, SCIP 790; split 628 / 162 / 63 / 756; discopt wrong 0; 1441
+  incumbents returned, all `verify_point`-clean; 2 rows killed (densitymod
+  at 90 s, acopf_caseactivsg70k_qcqp on RSS). Protect list 85 (87 on
+  4c0b6c6ab; 16 left, 14 entered, listed in §6 2026-12-13). Median
+  solved wall 2.1 s; 76 walls above 35 s (48 up to 40 s, 24 at 40-60 s, 4
+  above 60 s). Same harness, settings and SCIP rows as the 2026-12-11 row.
+  **The +9 is not a gain.** Against the 2026-12-11 row, 13 instances moved
+  in and 4 out. All 17 re-run interleaved, old build (436954802) vs this
+  one, 2 reps each at 30 s, 68 rows, every incumbent verified: 1 clean gain
+  (sssd15-06persp, solved 0/2 -> 2/2), 0 clean losses, 16 at the edge
+  (both builds solve both reps, or one rep only). The 12-11 run is the one
+  that read low; 15 of the 17 finish at 20-30 s. §8.8's edge of about 5 is
+  too small for a full run: use 15. Does not include #2553, #2555 or #2560.
 
 SCIP-only by bucket (A no point / B optimal incumbent, bound open / C
 suboptimal, bound open / D suboptimal, bound at optimum):
 
 - **2026-12, v0.15.0.** 26 / 49 / 86 / 9.
 - **2026-12-11, main 4c0b6c6ab.** 29 / 57 / 76 / 5.
+- **2026-12-13, main b075204dc.** 21 / 63 / 72 / 6. Open-bound rows (B + C)
+  by route: lp_nlp_bb 59, native-spatial 43, spatial-bb 16, highs-milp 9,
+  other 8. SP-12 and SP-13 are drawn from the first two.
 
 SCIP-only by route (lp_nlp_bb / native-spatial / spatial-bb / highs-milp /
 native-milp / none / other):
@@ -1113,12 +1254,14 @@ native-milp / none / other):
 - **2026-12, d899cbc76.** 64 / 49 / 41 / 7 / 3 / 4 / 2.
 - **2026-12-11, main 4c0b6c6ab.** 62 / 47 / 38 / 11 / 2 / 4 / 3 (other:
   local-nlp, convex-nlp, one #2469 heuristics-first exit).
+- **2026-12-13, main b075204dc.** 59 / 51 / 34 / 9 / 2 / 3 / 4 (other:
+  local-nlp, convex-nlp, two #2469 heuristics-first exits).
 
 Item status board (status; flag; outcome; solved delta from SP-0):
 
 - **SP-0.** done; no flag; harness committed
-  (`discopt_benchmarks/scripts/scip_parity_panel.py`), §5 row for main
-  4c0b6c6ab recorded; protect list 87 instances (§6).
+  (`discopt_benchmarks/scripts/scip_parity_panel.py`); latest §5 row is
+  main b075204dc (2026-12-13), protect list 85 instances (§6).
 - **SP-1.** falsified; `DISCOPT_MILP_PRIMARY_FULL_BUDGET` not built; 0 of 6
   certify with the full budget (§6).
 - **SP-2.** stale; `DISCOPT_EXIT_RESUME` not built; 2 rows selected, below
@@ -1126,7 +1269,7 @@ Item status board (status; flag; outcome; solved delta from SP-0):
 - **SP-3.** falsified; nothing built; 0 of 8 convert (§6).
 - **SP-4.** done (graduated); `DISCOPT_OA_NODE_CUT_CAP_SCALE`; +2 new
   (squfl020-040, squfl025-025), 0 lost; separator families not built. SP-0
-  not yet run.
+  rerun 2026-12-13; separator families moved to SP-12.
 - **SP-5.** falsified; `DISCOPT_KERNEL_MIP_CUTS` not built; root MIP cuts close a
   median 0.04 of the root gap on 33 instances, and the RLT/minor reading explains 4 (§6).
 - **SP-6.** falsified; `DISCOPT_KERNEL_BESTBOUND_NLP` not built; the seeded
@@ -1143,6 +1286,13 @@ Item status board (status; flag; outcome; solved delta from SP-0):
   wall on the selected set, all of them together 13% (§6).
 - **SP-11.** falsified; nothing built; 3 of 10 corrected rows certify at 120
   s, below the kill bar of 4; node cut rounds 4: 0 new, 1 lost (§6).
+
+- **SP-12.** falsified; `DISCOPT_LP_NLP_BB_ROOT_SEPARATORS` not built; no
+  family SCIP's bound depends on is missing from the lazy master's root
+  loop (§6).
+- **SP-13.** falsified; `DISCOPT_KERNEL_ANCHORED_ROWS` built and retired
+  before merge; the node LP got 0.13x cheaper per node on the 21 rows,
+  and the 49-row panel shows 0 newly solved, 0 lost (§6).
 
 Defects fixed along the way (no flag; not plan items):
 
@@ -1585,6 +1735,171 @@ convertible one; ex7_3_6 is reference-infeasible.
   then killed during interpreter teardown, which is why its row carries both
   a status and the kill. Every plan item
   is now done, falsified or stale; the loop has no open item.
+- **2026-12-13, SP-0 rescore and two new items.** Run on main b075204dc
+  (solver 77b28049e), 1609 x 30 s, 3 workers, discopt single-threaded, SCIP
+  rows reused (pyscipopt 6.3.0). The container restarted twice (at 817 and
+  1036 rows); the run resumed from its results file each time. Result in
+  §5: 691 vs 682 two days earlier, 13 in and 4 out. Claim checked before
+  recording: the 17 movers re-run interleaved against a build of the 12-11
+  commit (436954802), 2 reps each. One clean gain (sssd15-06persp), no clean
+  loss, 16 edge rows; kall_circlesrectangles_c1r13, which went from 12.6 s
+  certified to a time-out, certifies in both reps on both builds (11-14 s).
+  So run-to-run spread between two full SP-0 runs is about 15 instances,
+  not the 5 §8.8 states; a full-run delta under 15 says nothing by itself.
+  New items drawn from the open-bound buckets: SP-12 (lp_nlp_bb, 38 rows,
+  bound-limited: 30 of the 38 already reach SCIP's certifying node count)
+  and SP-13 (native-spatial, 21 rows under 200 nodes in 30 s; SCIP
+  certifies 6 of them in fewer nodes). Both open, entry experiments not run.
+  Protect list 87 -> 85. The list is the discopt-only set plus every jointly
+  solved row with discopt wall above 20 s, so it moves with wall. 16 left:
+  14 still solved by both, now under 20 s (ann_fermentation_exp, clay0204hfsg,
+  clay0304hfsg, clay0304m, ex8_4_1, gsg_0001, m7_ar25_1, parallel, slay06h,
+  slay08m, squfl010-080, squfl015-080persp, squfl020-050persp, syn40m03m);
+  arki0021 (discopt-only before, unsolved in this run) and t1000 (34.3 s
+  before, past the limit now), both edge rows in the A/B above. 14 entered:
+  11 of the 13 movers (the other two, nous1 and maxcsp-geo50-20-d4-75-36,
+  solve under 20 s), plus three jointly solved rows that crossed 20 s:
+  cvxnonsep_psig20 (19.9 -> 20.1 s), kall_diffcircles_6 (18.8 -> 23.9 s)
+  and gastrans040 (11.0 -> 26.7 s). gastrans040 was not re-run; a
+  regression on it was once retracted as a timing artifact, so it needs
+  the interleaved A/B before anyone reads it as one.
+- **2026-12-14, SP-12. "The convex route's open bound is missing separator
+  families."** Falsified at step 3; nothing built. Selection: 38 rows as
+  stated (b075204dc). Step 1, SCIP root (`limits/nodes=1`, one thread)
+  with all separators, none, and each of 11 families off one at a time
+  (aggregation, cmir, flowcover, knapsackcover, mcf, gomory+gomorymi,
+  zerohalf, impliedbounds, mixing, strongcg, clique): 494 runs, 2 with no
+  result (the no-cut arm of squfl030-100persp and squfl040-080persp), 38
+  rows compared. Step 2, rows whose root bound weakens by more than 1e-4
+  relative with the family off: cmir 24, aggregation 23, gomory 22,
+  flowcover 12, clique 10, impliedbounds 9, mixing 9, zerohalf 8,
+  knapsackcover 5, strongcg 1, mcf 0. The median root gap each one alone
+  costs is at most 0.010 (the §8.3 redundancy). Step 3 has no candidate:
+  the lazy master's root loop is the ported HiGHS separation
+  (`DISCOPT_MILP_ROOT_CMIR=highs`, the default), which already runs
+  aggregation c-MIR with lifted covers, tableau GMI, cliques, implied
+  bounds and mod-k. Of the families SCIP's bound depends on, only mixing
+  has no Rust separator, and alone it costs a median 0.0. The kill clause
+  "moves the bound on fewer than 5 rows" fires with 0.
+  What the root gap is, measured (discopt root = first progress check-in
+  of a 30 s solve, gap closed against SCIP's no-cut root): median 0.591
+  against SCIP's 0.710 on 36 rows; discopt at or ahead on 12, behind by
+  more than 0.05 on 16. Those 16 are 11 rsyn*m rows (0.09-0.44 behind),
+  squfl025-040 and squfl020-050 (0.48, 0.43), netmod_kar1, clay0305m and
+  syn40m04m. On rsyn*m SCIP's aggregation family alone is worth 0.13-0.32
+  of the root gap, and discopt's own aggregation fires: on the 11 rsyn
+  rows `DISCOPT_MILP_ROOT_CMIR=0` drops its median from 0.589 to 0.320,
+  and `DISCOPT_MILP_LAZY_ROOT_CUTS=0` to below SCIP's no-cut root. So the
+  rsyn deficit is the strength of a family discopt has, not a missing
+  one. On the two squfl rows SCIP's families explain at most 0.014; its
+  0.98 root comes from somewhere other than a separator. Neither reading
+  is this item's mechanism; both are recorded for a narrower item.
+  Measurement in `performance-plan.md` §156. Falsified count since the
+  resume: 2 in a row (SP-11, SP-12), a §0 escalation: the loop stops and
+  reports.
+- **2026-12-14, resume at SP-13.** The owner said "pick up the next step
+  in the loop"; the loop resumed at SP-13 with the falsified counter fresh.
+- **2026-12-14, SP-13 entry experiment. "One phase holds the node time."**
+  Passed; nothing built. 21 rows as selected, main b075204dc, 30 s, one
+  thread. Step 1 by sampling (py-spy, native, 50 Hz; Python frames name
+  the phases, the kernel's own `tree/node_lp_s` gives the LP inside the
+  Rust tree): the Rust tree holds 0.31-0.87 of the wall on 19 rows, and
+  inside it the node LP holds 0.55 to all of it on 19 of 21 (0.22 on
+  crudeoil_pooling_ct2, 0.45 on watertreatnd_flow; the sampler reads up
+  to 19% low, so a few ratios exceed 1). The pre-tree seed search holds
+  0.12-0.23 on the crudeoil and chp rows. Step 2: discopt's wall per node
+  is a median 6.3x SCIP's (SCIP wall over SCIP nodes from its 30 s run).
+  Neither kill clause fires.
+  Why the node LP is slow, measured on the same rows: pivots per LP are a
+  median 6.9x SCIP's LP iterations per LP (1-2x on crudeoil_lee*, 8-53x
+  on pooling_foulds*stp, kan_peaks, edgecross14-039, chp, oil2), at
+  0.1-2.4 ms per pivot. The warm start helps but leaves most of the work:
+  with `DISCOPT_NATIVE_WARM_START=0` pivots per LP rise by a median 2.4x,
+  so a warm-started child still costs 0.41 of a cold solve. The
+  weak-dual cold retry is not the cause (`DISCOPT_NODE_LP_DUAL_RETRY=0`:
+  pivots per node a median 1.02x). Each node LP is assembled anew from
+  the node's box (`assemble_node_lp_with_cuts`), so the envelope
+  coefficients the parent's basis was optimal for have changed. SCIP's
+  child keeps its parent's rows, which stay valid on the sub-box, and
+  adds cuts. That is the hypothesis a build would test; it is an engine
+  change to the kernel's node LP, not a work limit, so it waits for the
+  owner.
+- **2026-12-14, SP-13 build. "A child that keeps its parent's rows makes
+  the node LP cheap enough to certify."** The owner said "build the node
+  LP change for SP-13". Built as `DISCOPT_KERNEL_ANCHORED_ROWS` (default
+  OFF): envelope rows on an ancestor's box, each child adds rows refreshed
+  on its own box for the terms reading the branched column (and any
+  column whose open side closed), and starts from its parent's basis with
+  the new rows' slacks basic. Valid because rows built on a containing box
+  hold on the sub-box (Rust tests: feasible-point sampling, bound never
+  above the per-box bound, equal to it with every term refreshed).
+  Interleaved A/B on the 21 rows, 30 s, one rep: refreshing every column
+  propagation narrowed to 0.9 of its width was worse than OFF (pivots per
+  LP 1.12x, wall per node 1.17x); at 0.5, 0.80x and 0.82x; the branched
+  column only, 0.47x and 0.13x (chp_shorttermplan1a 73 -> 773 nodes). The
+  re-anchor cap (2x, 8x, unbounded) moved both medians under 2%.
+  Panel (§0): the 49 `SCIP_ONLY` native-spatial rows in buckets B-D (the
+  21 plus those over 200 nodes), OFF vs ON, 2 reps, 30 s, `verify_point`,
+  196 solves: **0 newly solved, 0 lost**, no wrong answer. Edge only:
+  crudeoil_lee1_05 (ON 2/2, OFF 1/2), sfacloc2_3_95 (ON 1/2, OFF 0/2),
+  kall_circlesrectangles_c1r13 (OFF 2/2, ON 1/2), kan_peaks_h1_n2_g3
+  (OFF 1/2, ON 0/2). Nodes in 30 s a median 1.68x OFF; bound at the
+  limit tighter on 19 rows, looser on 18, equal on 11. Why it buys no
+  certificate: the rows a node keeps from its ancestor are weaker, so
+  the cheaper node bounds less, and outside the 21 the node LP is not
+  most of the node (wall per node 0.13x on the 21, nodes only 1.68x on
+  the 49). The plan's counter-evidence held: SCIP needs more nodes than
+  discopt explored on 15 of the 21. Falsified; the owner chose to retire
+  the flag. Nothing merged; the code stays on the branch above.
+  Not run: the corpus flag panel and the protect panel. Measurement in
+  `performance-plan.md` §157. Falsified count since the SP-13 resume: 1.
+- **2026-12-14, v0.16.0: the 35 `SCIP_ONLY` rows on the Python tree.**
+  The owner asked why 35 end there. On v0.16.0 at 30 s: 20 never reach
+  the native kernel (gastrans582 x17, chp_shorttermplan2a, hvb11,
+  portfol_robust100_09), 2 reach it in some runs (product2, t1000), 12
+  are declined by it (free-column clamp 8, sqrt at 0 2, placeholder rows
+  2), 1 runs it and has its result rejected (ex6_2_14). On gastrans582
+  (py-spy, the phase off): the kernel attempt took 10.4 s and handed
+  over on "no verified seed ... budget spent" on all 18 entries; the
+  Python tree's LP is over the dense cap and runs with no LP bound.
+  Retracted from the same session: a cProfile phase table (pure-Python
+  passes 3-4x inflated) and "convexity 6.6 s run twice" (1.1 + 1.5 s).
+- **2026-12-14. "The heuristics-first phase's budget keeps gastrans582
+  from the kernel."** Entry experiment on the 20 that never reach it, 30
+  s: default, no extension, phase off. 0 solved in every arm.
+  Falsified: the budget is not the lever. What is: the phase finds no
+  point. Its relaxed NLP from the box midpoint does not converge in 25 s
+  with the exact Hessian (787-1043 iterations, every option tried; 900
+  finite-difference Hessian columns checked, 0 wrong); L-BFGS converges
+  in 2.2 s, and the zero start in 4.3 s. With an L-BFGS backend,
+  `oa_rounding` finds a verified point on 6 of the 20 in 25 s (exact: 1).
+  Its time is in the rounding MILP, through `solve_milp`'s #1634
+  presolve-free cross-check (3.72 s / 29.3 s on two captured MILPs,
+  1.47 s / 11.17 s through `solve_milp_point`). Not yet a build.
+- **2026-12-14, constant objective. "A verified point of a constant
+  objective is not certified."** 27 MINLPLib instances have a constant
+  objective (`objtype`, all 0). gastrans582_cold13 seeded with a
+  verified point ran 30 s and returned `feasible`, no bound; camcns,
+  gancns, gastrans135 ended `time_limit` holding a verified point.
+  Fixed: `Model.solve` certifies a verified incumbent of a `Constant`
+  objective (bound = objective = the constant), and stops before the
+  search when a pre-setup finder (#2471, #2469) already verified one, or
+  the caller's `initial_solution` / `warm_start` passes `verify_point`.
+  A verified caller point is also adopted into any result without a
+  better one: seeded with its optimum, gancns had returned `time_limit`
+  with no point (the review on #2579). Seeded at 30 s after the fix:
+  camcns 0.09 s, gancns 0.11 s, gastrans135 2.1 s, gastrans582_cold13
+  8.4 s, all `optimal` with no search. Plus
+  the heuristic rounding MILP goes through `solve_milp_point` (it reads
+  only the point). Interleaved A/B on the 27, v0.16.0 vs the branch, 2
+  reps, 30 s, every incumbent verified: **3 newly solved (camcns,
+  gancns, gastrans135), 0 lost**; korcns 14 s -> 0.8 s, gastrans040 12 s
+  -> 2.6 s; gastrans582_warm31 1 of 2 new reps. The other 19 gastrans582
+  still find no point in 30 s. Entry experiment on them, on this branch:
+  L-BFGS for the heuristics-first phase's NLPs only, 1 rep, 30 s: 2 of
+  20 certified (both verified) vs 0 of 20. Weak: `oa_rounding` still
+  stops on its time limit on 30 of its 40 calls, so the phase's time,
+  not the NLP alone, bounds this family. Not built.
 
 ## 7. Standing gates (every PR from this plan)
 
@@ -1643,7 +1958,9 @@ convertible one; ex7_3_6 is reference-infeasible.
    behaviour is better than this comparison shows; the comparison stays
    single-thread because SCIP's is.
 8. **Run-to-run edge.** About 5 instances move between two discopt builds with
-   no relevant change. A gain under 5 from one SP-0 run is not a gain; use two
+   no relevant change (about 15 between two full SP-0 runs, §6
+   2026-12-13; one pair of runs, so a working figure, not a measured
+   spread). A gain under 15 from one SP-0 run is not a gain; use two
    repetitions on the item's selected set to claim it.
 9. **SCIP's count is soft at the edges.** 6 of its 790 beat the reference and 7
    more answers are wrong. The target is 790 as scored, but 3 of its wrong

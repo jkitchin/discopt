@@ -383,6 +383,15 @@ pub struct SpatialTreeConfig {
     /// recorded as observations (at most `STRONG_BRANCH_CANDIDATES` per node, and
     /// skipped unless ~512 more nodes fit in the time left). `0` is plain pseudocost branching.
     pub pseudocost_reliability: usize,
+    /// `solve(deterministic=True)`: take no decision that reads the clock other than
+    /// the role-1 [`Self::deadline`]. Today that is the reliability pass's
+    /// affordability test (~512 more nodes in the time left), which otherwise makes
+    /// the branching order, and so a node-capped bound, depend on machine speed:
+    /// tspn10 at `max_nodes=300` returned three different bounds in three runs, and
+    /// three identical ones with the test passing every time. Under this flag the
+    /// pass always runs, and the deadline still stops the search. Off (the default)
+    /// keeps the wall-clock test.
+    pub deterministic: bool,
     /// #1935 warm-start experiment: start each child's node LP from its parent's
     /// optimal basis (dual simplex) instead of solving it from scratch. Off (the
     /// default) is the cold solve every node has always had.
@@ -544,6 +553,7 @@ impl Default for SpatialTreeConfig {
             scale_free_branching: false,
             pseudocost_branching: false,
             pseudocost_reliability: 0,
+            deterministic: false,
             warm_start_children: false,
             cut_rounds_root: 0,
             cut_rounds_node: 0,
@@ -1770,12 +1780,13 @@ pub fn solve_spatial_tree_lns(
             // 98) for a looser bound. A global LP-count or wall-time quota instead
             // throttled the cheap-node instances that gain from it (st_e31,
             // genpooling_meyer04).
-            let affordable = deadline.is_none_or(|d| {
-                let left = d.saturating_duration_since(Instant::now());
-                let per_node = t_tree_start.elapsed() / node_count.max(1) as u32;
-                per_node * 512 <= left
-                    && node_time * (2 * STRONG_BRANCH_CANDIDATES as u32) <= left / 32
-            });
+            let affordable = config.deterministic
+                || deadline.is_none_or(|d| {
+                    let left = d.saturating_duration_since(Instant::now());
+                    let per_node = t_tree_start.elapsed() / node_count.max(1) as u32;
+                    per_node * 512 <= left
+                        && node_time * (2 * STRONG_BRANCH_CANDIDATES as u32) <= left / 32
+                });
             if config.pseudocost_reliability > 0 && bound.is_finite() && affordable {
                 n_lp_solves += strong_branch_init(
                     spec,
@@ -5111,7 +5122,12 @@ mod gap_criterion_tests {
             terms: vec![
                 EnvTerm::Bilinear { i: 0, j: 1, w: 3 },
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
-                EnvTerm::Monomial { i: 0, s: 5, p: 2 },
+                EnvTerm::Monomial {
+                    i: 0,
+                    s: 5,
+                    p: 2,
+                    hold_big: true,
+                },
             ],
             norm_terms: vec![],
             uni_terms: vec![],
@@ -5310,7 +5326,12 @@ mod gap_criterion_tests {
             terms: vec![
                 EnvTerm::Bilinear { i: 0, j: 1, w: 3 },
                 EnvTerm::Bilinear { i: 1, j: 2, w: 4 },
-                EnvTerm::Monomial { i: 0, s: 5, p: 2 },
+                EnvTerm::Monomial {
+                    i: 0,
+                    s: 5,
+                    p: 2,
+                    hold_big: true,
+                },
             ],
             norm_terms: vec![],
             uni_terms: vec![],
@@ -5339,8 +5360,18 @@ mod gap_criterion_tests {
                 rhs: 6.0,
             }],
             terms: vec![
-                EnvTerm::Monomial { i: 0, s: 2, p: 2 },
-                EnvTerm::Monomial { i: 1, s: 3, p: 2 },
+                EnvTerm::Monomial {
+                    i: 0,
+                    s: 2,
+                    p: 2,
+                    hold_big: true,
+                },
+                EnvTerm::Monomial {
+                    i: 1,
+                    s: 3,
+                    p: 2,
+                    hold_big: true,
+                },
             ],
             norm_terms: vec![],
             uni_terms: vec![],

@@ -294,8 +294,8 @@ def test_kernel_route_passes_the_callers_nlp_options(monkeypatch):
     caller's ``pounce_options``, with each solve's wall cap only shortened by a
     caller's ``max_wall_time``. They used to drop them (#1533's alias test caught it
     once this module's flags routed its double-well model to the kernel). Passed as
-    ``ipopt_options``: since #1615 (main) a non-empty ``pounce_options`` routes the
-    solve to the Python tree instead (``_native_kernel_ignored_levers``)."""
+    ``ipopt_options``; ``test_2584_kernel_pounce_options`` covers the
+    ``pounce_options`` spelling, which since #2584 also stays on the kernel."""
     import discopt.solver as solver
     from discopt.solvers import nlp_pounce
 

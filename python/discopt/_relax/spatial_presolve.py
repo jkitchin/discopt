@@ -930,6 +930,111 @@ class _Problem:
             n_new += 1
         return n_new
 
+    def merge_duplicates(self) -> int:
+        """Merge terms that state the same function of the same input (#2595).
+
+        Two terms with equal kind, inputs and parameters have equal outputs
+        (``w_d = f(x) = w_r``), so the duplicate is dropped and its output
+        eliminated as ``w_d := w_r``: an exact reduction, common-subexpression
+        merging as SCIP's nonlinear presolve does it. Doubleton aggregation
+        renames columns (``x_p := x_q``), which turns ``x_p**2`` and ``x_q**2``
+        into two copies of one term; on a gastrans582_cool12 assignment 472 of
+        the 1194 terms left by aggregation were such copies. A bilinear term's
+        key sorts its two factors. A duplicate whose output cannot be eliminated
+        (``_elim_cost`` declines: an atom references it, it is fixed, or it
+        feeds its representative) is kept.
+        """
+        groups: dict[tuple, int] = {}
+        n_new = 0
+        for count, t in enumerate(sorted(self.terms)):
+            if count % 256 == 0:
+                self.check_deadline()
+            d = self.terms.get(t)
+            if d is None:
+                continue
+            if d["kind"] == 0:
+                ins: tuple = tuple(sorted((d["i"], d["j"])))
+            else:
+                ins = (d["i"],)
+            pexp = d["pexp"] if d["kind"] == 4 else None
+            key = (d["kind"], ins, d["p"], d["coeff"], d["cst"], pexp)
+            r = groups.get(key)
+            if r is None or r not in self.terms:
+                groups[key] = t
+                continue
+            w_d, w_r = d["out"], self.terms[r]["out"]
+            if w_d == w_r:
+                self.terms.pop(t)
+                self.stats["duplicate_term_dropped"] += 1
+                n_new += 1
+                continue
+            if w_r in self.dead or w_r in self.fixed or w_d in self.fixed:
+                continue
+            if self._elim_cost(w_d, w_r, 1.0, 0.0) is None:
+                continue
+            self.terms.pop(t)
+            self.substitute(w_d, {w_r: 1.0}, 0.0, eliminate=True)
+            self.stats["duplicate_term_merged"] += 1
+            n_new += 1
+        # The same for products of affine forms, keyed on the unordered pair of
+        # sides (each side its sorted coefficients and constant): 132 of 809 on the
+        # same cool12 assignment.
+        blf_groups: dict[tuple, int] = {}
+        for count, t in enumerate(sorted(self.blfs)):
+            if count % 256 == 0:
+                self.check_deadline()
+            d = self.blfs.get(t)
+            if d is None:
+                continue
+            sides = sorted((tuple(sorted(side[0].items())), side[1]) for side in (d["A"], d["B"]))
+            bkey = (d["square"], tuple(sides))
+            r = blf_groups.get(bkey)
+            if r is None or r not in self.blfs:
+                blf_groups[bkey] = t
+                continue
+            w_d, w_r = d["w"], self.blfs[r]["w"]
+            if w_d == w_r:
+                self.blfs.pop(t)
+                self.stats["duplicate_blf_dropped"] += 1
+                n_new += 1
+                continue
+            if w_r in self.dead or w_r in self.fixed or w_d in self.fixed:
+                continue
+            if self._elim_cost(w_d, w_r, 1.0, 0.0) is None:
+                continue
+            self.blfs.pop(t)
+            self.substitute(w_d, {w_r: 1.0}, 0.0, eliminate=True)
+            self.stats["duplicate_blf_merged"] += 1
+            n_new += 1
+        return n_new
+
+    def drop_implied_rows(self) -> int:
+        """Drop each row the box already implies: ``max over the box of a x`` below
+        ``rhs`` by a margin of ``1e-9 (1 + |rhs|)`` (#2595).
+
+        Valid for the box and for every box inside it, so for the global box of a
+        spec and every node of a tree over it; a row with an infinite bound on a
+        column it needs is kept. On a gastrans582_cool12 assignment's box 707 of the
+        1453 linear rows left after aggregation are implied.
+        """
+        n_new = 0
+        for r in list(self.rows):
+            row, rhs = self.rows[r]
+            if not row:
+                continue
+            terms = []
+            for k, a in row.items():
+                v = self.hi[k] if a > 0.0 else self.lo[k]
+                if not np.isfinite(v) or abs(v) >= 1e19:
+                    break
+                terms.append(a * v)
+            else:
+                if math.fsum(terms) <= rhs - 1e-9 * (1.0 + abs(rhs)):
+                    self._drop_row(r)
+                    self.stats["rows_implied_dropped"] += 1
+                    n_new += 1
+        return n_new
+
     # -- spec I/O ----------------------------------------------------------------
 
     def to_spec(self) -> dict:
@@ -1034,6 +1139,9 @@ _KNOWN_KEYS = frozenset(_SPEC_ARRAY_KEYS) | {
     "uni_coeffs",
     "uni_meta",
     "uni_branch_through",
+    # ``EnvTerm::Monomial::hold_big`` (``DISCOPT_KERNEL_BLF_HOLD``): one bool, no
+    # column index, so it passes through every reduction unchanged.
+    "monomial_hold_big",
     "norm_spec",
     "obj_floor",
 }
@@ -1125,6 +1233,10 @@ def _compact(prob: "_Problem", spec: dict) -> tuple[dict, np.ndarray, dict]:
 def presolve_spec(
     spec: dict,
     deadline: Optional[float] = None,
+    *,
+    merge_duplicates: bool = False,
+    drop_implied_rows: bool = False,
+    why: Optional[list] = None,
 ) -> Optional[tuple[dict, Callable[[np.ndarray], np.ndarray], dict]]:
     """Reduce a kernel spec; ``(reduced_spec, expand, info)`` or ``None``.
 
@@ -1141,10 +1253,21 @@ def presolve_spec(
     are appended after the original ``n_cols`` untouched) to the original space.
     ``info`` holds the counters, the eliminated columns, ``keep`` (original index of
     each reduced column) and ``compress`` (original point -> reduced point).
+
+    ``merge_duplicates`` also merges terms that state the same function of the same
+    input (:meth:`_Problem.merge_duplicates`) and ``drop_implied_rows`` drops rows the
+    box implies (:meth:`_Problem.drop_implied_rows`); both off by default, so the main
+    kernel path is unchanged. The LP dive's per-assignment refuter turns them on
+    (#2595). ``why``, when given, receives the reason for a ``None``: ``"declined"``,
+    ``"deadline"``, ``"nothing"`` (no column fixed or eliminated), or
+    ``"infeasible"`` (the root propagation or a reduction found the box holds no
+    point of the spec's relaxation, which proves the box empty).
     """
-    why = _decline_reason(spec)
-    if why is not None:
-        PRESOLVE_STATS[f"declined_{why}"] += 1
+    reason = _decline_reason(spec)
+    if reason is not None:
+        PRESOLVE_STATS[f"declined_{reason}"] += 1
+        if why is not None:
+            why.append("declined")
         return None
     prob = _Problem(spec, deadline)
     try:
@@ -1155,6 +1278,8 @@ def presolve_spec(
             if box is None:
                 prob.stats["declined_root_infeasible"] += 1
                 PRESOLVE_STATS.update(prob.stats)
+                if why is not None:
+                    why.append("infeasible")
                 return None
             plo, phi = box
             for j in range(prob.n):
@@ -1167,20 +1292,30 @@ def presolve_spec(
                     prob.fix(j, float(plo[j]))
             while prob.aggregate():
                 pass
+            if merge_duplicates:
+                prob.merge_duplicates()
             prob.cleanup_rows()
+            if drop_implied_rows:
+                prob.drop_implied_rows()
             if (len(prob.fixed), len(prob.dead), len(prob.rows)) == before:
                 break
         reduced = prob.to_spec()
     except _DeadlineExpired:
         PRESOLVE_STATS["declined_deadline"] += 1
+        if why is not None:
+            why.append("deadline")
         return None
     except _Infeasible:
         prob.stats["declined_inconsistent"] += 1
         PRESOLVE_STATS.update(prob.stats)
+        if why is not None:
+            why.append("infeasible")
         return None
     PRESOLVE_STATS.update(prob.stats)
     PRESOLVE_STATS["calls"] += 1
     if not prob.dead and not prob.fixed:
+        if why is not None:
+            why.append("nothing")
         return None
     # Pass through the (empty) univariate/norm arrays exactly as given.
     for k in spec:

@@ -390,6 +390,22 @@ class _Run:
         finally:
             self.close()
 
+    def unbuilt(self, reason: str) -> HeuristicResult:
+        """The heuristic's relaxation was not built: ``time_limit`` when the deadline
+        cut the build, else ``declined``. A cut build is a heuristic that ran out of
+        time; reported as ``declined``, the heuristics-first phase's second pass, which
+        reruns only heuristics that stopped on time, never gave it more (#2535:
+        crudeoil_lee4_08's pump, whose build its first-pass cap aborted)."""
+        if self.deadline is not None and time.perf_counter() >= self.deadline:
+            self.close()
+            return HeuristicResult(
+                self.name,
+                "time_limit",
+                reason=f"time limit reached ({reason})",
+                stats={**self.stats, "wall": time.perf_counter() - self.t0},
+            )
+        return self.declined(reason)
+
     def declined(self, reason: str) -> HeuristicResult:
         self.close()
         return HeuristicResult(
@@ -795,6 +811,66 @@ def _better_of(
     return res
 
 
+def _set_flat_bounds(model, sizes: list, lo: np.ndarray, hi: np.ndarray) -> None:
+    """Write the flat box ``(lo, hi)`` onto ``model``'s variables (callers hold
+    ``model.saved_bounds()``)."""
+    off = 0
+    for v, kk in zip(model._variables, sizes):
+        shape = np.shape(v.lb)
+        v.lb = lo[off : off + kk].reshape(shape)
+        v.ub = hi[off : off + kk].reshape(shape)
+        off += kk
+
+
+#: Substitution sweeps of :func:`_reduced_nlp` (it saturates in 2-3 on gastrans582).
+_REDUCED_NLP_SWEEPS = 8
+
+
+def _reduced_nlp(model, sizes: list, lo: np.ndarray, hi: np.ndarray, stats: dict):
+    """The continuous NLP of ``model`` over the box ``(lo, hi)`` (integers fixed in
+    it), substituted: ``(reduced_model, chain)``, or ``None`` to solve ``model``
+    itself.
+
+    ``ModelRepr.substitute`` with ``bound_fixed`` (a column the box fixes becomes a
+    constant) and ``nonlinear_affine`` (a doubleton equality's column is mapped
+    affinely even inside a nonlinear term, as SCIP's ``SCIPaggregateVars`` does; it
+    widens interval enclosures, which this model never computes). Both are exact: a
+    point of the reduced model lifts through ``chain.postsolve`` to a point of the
+    box, and the caller verifies the lifted point on the declared model, so a
+    reduction that were not exact here could only lose a point, never pass a wrong
+    one. On gastrans582_cool12 an assignment's NLP went from 2186 columns to 492 and
+    a successful completion from 2.6-4.1 s to 0.5-0.8 s (performance-plan section
+    164). ``DISCOPT_LP_DIVE_REDUCED_NLP=0`` solves ``model`` itself.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    if not _env_flag("DISCOPT_LP_DIVE_REDUCED_NLP", default=True):
+        return None
+    from discopt._rust import model_to_repr
+    from discopt.modeling.core import model_from_repr
+
+    t = time.perf_counter()
+    with model.saved_bounds():
+        _set_flat_bounds(model, sizes, lo, hi)
+        rep = model_to_repr(model, getattr(model, "_builder", None))
+    if list(rep.var_names()) != [v.name for v in model._variables]:
+        stats["reduced_nlp_declined"] = stats.get("reduced_nlp_declined", 0) + 1
+        return None
+    red_rep, chain = rep.substitute(_REDUCED_NLP_SWEEPS, nonlinear_affine=True, bound_fixed=True)
+    if chain.refused is not None or chain.variables_eliminated == 0:
+        stats["reduced_nlp_declined"] = stats.get("reduced_nlp_declined", 0) + 1
+        return None
+    if int(red_rep.n_vars) == 0:
+        # Nothing left to solve for; the NLP on ``model`` finds the one point.
+        stats["reduced_nlp_declined"] = stats.get("reduced_nlp_declined", 0) + 1
+        return None
+    red = model_from_repr(red_rep, model.name, allow_generated_names=True)
+    stats["reduced_nlp"] = stats.get("reduced_nlp", 0) + 1
+    stats["reduced_nlp_s"] = stats.get("reduced_nlp_s", 0.0) + (time.perf_counter() - t)
+    stats["reduced_nlp_cols"] = int(sum(int(np.size(v.lb)) for v in red._variables))
+    return red, chain
+
+
 def lp_dive(
     model,
     *,
@@ -807,6 +883,7 @@ def lp_dive(
     obbt_share: float = 0.35,
     obbt_rounds: int = 2,
     nlp_cap: float = 10.0,
+    stop=None,
     **options,
 ) -> HeuristicResult:
     """LP-guided dive with backtracking, after FBBT and one OBBT round (#2491).
@@ -819,7 +896,10 @@ def lp_dive(
     on an assignment SCIP completes in 0.6 s; the other two options found a point
     from three or four of them (``performance-plan.md`` section 147.11). The point
     must pass the shared :func:`_finish` gate. ``start``, ``incumbent`` and
-    ``seed`` are unused.
+    ``seed`` are unused. ``stop`` (a ``threading.Event``), when set, ends the search
+    at its next OBBT LP, node or completion attempt (:func:`discopt._lp_dive.search`);
+    the solve sets it when the dive runs beside the heuristics-first phase and the
+    phase found a point first.
     """
     run = _Run(model, "lp_dive", start, time_limit, deterministic, options, need_start=False)
     from discopt import _lp_dive
@@ -856,18 +936,26 @@ def lp_dive(
     def complete(lo: np.ndarray, hi: np.ndarray, x_lp: np.ndarray) -> Optional[np.ndarray]:
         if not reserve:
             _verify(_clipped_midpoint(model))  # measures the reserve; the verdict is unused
+        # The assignment's NLP, reduced once for all three attempts.
+        reduced: list = []
         for extra in attempts:
+            if stop is not None and stop.is_set():
+                return None
             if float(run.remaining() or 0.0) - reserve[0] <= 0.05:
                 return None
+            if not reduced:
+                reduced.append(_reduced_nlp(model, sizes, lo, hi, run.stats))
             with model.saved_bounds():
-                off = 0
-                for v, kk in zip(model._variables, sizes):
-                    shape = np.shape(v.lb)
-                    v.lb = lo[off : off + kk].reshape(shape)
-                    v.ub = hi[off : off + kk].reshape(shape)
-                    off += kk
-                evaluator = _evaluator(model)
-                x0 = np.clip(_clipped_midpoint(model), lo, hi)
+                red = reduced[0]
+                if red is None:
+                    _set_flat_bounds(model, sizes, lo, hi)
+                    target = model
+                else:
+                    target = red[0]
+                evaluator = _evaluator(target)
+                x0 = _clipped_midpoint(target)
+                if red is None:
+                    x0 = np.clip(x0, lo, hi)
                 # Read after the evaluator is built (0.05 s on gastrans582_cool12,
                 # which a cap read before it overran by).
                 left = float(run.remaining() or 0.0) - reserve[0]
@@ -878,11 +966,14 @@ def lp_dive(
             if out is None or not _is_nlp_feasible(out):
                 run.stats["unconverged"] = run.stats.get("unconverged", 0) + 1
                 continue
+            x_out = np.asarray(out.x, dtype=np.float64)
+            if red is not None:
+                x_out = np.asarray(red[1].postsolve(x_out.tolist()), dtype=np.float64)
             # On the declared model (the bounds are restored above): the shared gate.
-            res = _verify(np.asarray(out.x))
+            res = _verify(x_out)
             if res.status == "found":
                 verified[:] = [res]
-                return np.asarray(out.x, dtype=np.float64)
+                return x_out
         return None
 
     # Under ``deterministic`` a sub-solve's wall cap becomes the role-1 remainder
@@ -901,6 +992,7 @@ def lp_dive(
             obbt_share=float(obbt_share),
             obbt_rounds=int(obbt_rounds),
             stats=run.stats,
+            stop=stop,
         )
     finally:
         ROLE1_DEADLINE.reset(tok)
@@ -1520,7 +1612,7 @@ def nonconvex_pump(
             trace=list(st.trace),
         )
     if not st.built and x is None:
-        return run.declined(st.stop or "the relaxation could not be built")
+        return run.unbuilt(st.stop or "the relaxation could not be built")
     return run.finish(x, f"no point ({st.stop})")
 
 
@@ -1591,7 +1683,7 @@ def lp_feasibility_pump(
     if st.get("stop"):
         return run.declined(st["stop"])
     if not st.get("built"):
-        return run.declined("the relaxation could not be built in the time limit")
+        return run.unbuilt("the relaxation could not be built in the time limit")
     return run.finish(x)
 
 

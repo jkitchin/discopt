@@ -895,6 +895,9 @@ def test_solver_flag_on_lifted_trilinears_reaches_the_same_optimum(monkeypatch):
         m.minimize(x[1] * x[2] * x[3] + 0.5 * x[4] + x[0] * x[2])
         return m
 
+    # The fixture's lifted pairs are the subject: the presolve-apply route would fix
+    # ``x0`` first and leave fewer of them, so the model is solved as written.
+    monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
     off = build().solve(time_limit=60)
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "1")

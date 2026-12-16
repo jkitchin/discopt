@@ -18,9 +18,17 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
 import numpy as np
 
 from discopt import _timing
+from discopt._relax._numeric import row_bound_excess
 from discopt.modeling.core import Model
 from discopt.solver_tuning import subsolve_wall_options
-from discopt.solvers import NLPResult, PounceOptionError, SolveStatus, _factor_budget
+from discopt.solvers import (
+    NLPResult,
+    PounceOptionError,
+    SolveStatus,
+    _factor_budget,
+    pending_option_refusal,
+    record_option_refusal,
+)
 from discopt.solvers._nlp_feasible_stop import OPTION as _FEASIBLE_STOP_OPTION
 from discopt.solvers._nlp_feasible_stop import FeasibleStopCallbacks
 from discopt.solvers._nlp_hard_stop import (
@@ -355,7 +363,7 @@ def _constant_row_retry(callbacks, lb, ub, cl, cu, x0):
     hi = np.asarray(cu, dtype=np.float64)[constant]
     if not np.all(np.isfinite(g)):
         return None
-    if np.any(g < lo - _CONSTANT_ROW_TOL) or np.any(g > hi + _CONSTANT_ROW_TOL):
+    if np.any(row_bound_excess(g, lo, hi) > _CONSTANT_ROW_TOL):
         return None
     keep = np.flatnonzero(touches_free)
     return keep, _RowSubsetCallbacks(callbacks, keep, m)
@@ -501,6 +509,12 @@ def solve_nlp(
             the point, objective and multipliers back in the caller's units.
             Passing it with a different ``nlp_scaling_method`` raises.
     """
+    # #2584: once POUNCE has refused an option on this solve, the solve refuses
+    # (``option_refusal_scope``). Every later NLP re-raises at once rather than
+    # solving -- or re-probing each option -- on a solve that is already lost.
+    _prior = pending_option_refusal()
+    if _prior is not None:
+        raise _prior
     if not POUNCE_AVAILABLE:
         raise ImportError(
             "pounce is required for this backend. Install it with:\n"
@@ -737,10 +751,12 @@ def solve_nlp(
             # something to drop and carry on with (CLAUDE.md §3).
             msg = str(exc)
             if "OPTION_INVALID" in msg or "Unknown option" in msg:
-                raise PounceOptionError(
-                    f"POUNCE rejected a solver option: {msg.splitlines()[0]}. Options reaching the "
-                    f"NLP backend on this solve: {sorted(opts)}. Fix or drop the offending key "
-                    "(Model.solve(ipopt_options={...}))."
+                raise record_option_refusal(
+                    PounceOptionError(
+                        f"POUNCE rejected a solver option: {msg.splitlines()[0]}. Options "
+                        f"reaching the NLP backend on this solve: {sorted(opts)}. Fix or drop "
+                        "the offending key (Model.solve(ipopt_options={...}))."
+                    )
                 ) from exc
             raise
         wall_time = time.perf_counter() - t0
@@ -779,7 +795,7 @@ def solve_nlp(
     if status_code == _INVALID_OPTION:
         # #1585: a refused option VALUE stops the solve before iteration 0. It is
         # the caller's error, not a solver outcome -- raise with the reason.
-        raise _invalid_option_error(opts)
+        raise record_option_refusal(_invalid_option_error(opts))
     status = _IPOPT_STATUS_MAP.get(status_code, SolveStatus.ERROR)
     if status_code == USER_REQUESTED_STOP and getattr(callbacks, "fired", False):
         status = SolveStatus.TIME_LIMIT

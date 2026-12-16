@@ -250,6 +250,26 @@ class EstimationResult:
 # ─────────────────────────────────────────────────────────────
 
 
+def _initial_solution_from_guess(em: ExperimentModel, guess: dict[str, Any]) -> dict:
+    """Map ``{parameter name: value}`` to ``solve(initial_solution=...)`` form (#2601).
+
+    Names that are not unknown parameters are ``create_model`` options and are
+    skipped. A scalar value for an array parameter is broadcast to its shape.
+    Values outside the parameter's bounds are not clamped here:
+    :func:`~discopt.warm_start.validate_initial_solution` clamps them with a warning.
+    """
+    start: dict = {}
+    for name, value in guess.items():
+        var = em.unknown_parameters.get(name)
+        if var is None:
+            continue
+        val = np.asarray(value, dtype=np.float64)
+        if var.shape and val.ndim == 0:
+            val = np.full(var.shape, float(val))
+        start[var] = val
+    return start
+
+
 def estimate_parameters(
     experiment: Experiment,
     data: dict[str, Union[float, np.ndarray]],
@@ -258,6 +278,8 @@ def estimate_parameters(
     fixed_parameters: dict[str, float] | None = None,
     solver_options: dict[str, Any] | None = None,
     hessian: str = "gauss-newton",
+    parameter_scale: dict[str, Any] | None = None,
+    method: str = "nlp",
 ) -> EstimationResult:
     """Estimate unknown parameters from experimental data.
 
@@ -280,7 +302,11 @@ def estimate_parameters(
         from the ExperimentModel. Scalar or 1-D array values.
     initial_guess : dict[str, float], optional
         Starting values for unknown parameters. Passed as kwargs to
-        ``experiment.create_model()``.
+        ``experiment.create_model()``, and, for names that are unknown
+        parameters, as the solve's ``initial_solution`` (values outside a
+        parameter's bounds are clamped with a warning). An
+        ``initial_solution`` or ``warm_start`` in ``solver_options`` takes
+        precedence.
     fixed_parameters : dict[str, float], optional
         Parameters to hold fixed during the estimation. After
         ``create_model``, the variable's lower and upper bounds are both
@@ -292,10 +318,48 @@ def estimate_parameters(
         Options passed to the solver. When omitted, estimation uses a local
         continuous NLP solve (``skip_convex_check=True``) rather than global
         spatial branch-and-bound, which is usually inappropriate for
-        nonlinear least-squares fitting.
+        nonlinear least-squares fitting. The objective is always a weighted
+        sum of squares, so ``gauss_newton`` defaults to ``"auto"``: the
+        interior-point solve uses the Gauss-Newton Hessian ``2 JᵀJ`` (one
+        residual Jacobian, no second derivatives) and the exact Hessian only
+        where Gauss-Newton does not apply (#2603). It changes the iteration
+        path, not the point converged to. Pass ``{"gauss_newton": False}``
+        for the exact Hessian.
     hessian : {"gauss-newton", "observed"}
         Information matrix passed to :func:`fisher`: the expected (Gauss-Newton)
         ``Jᵀ W J`` or the observed ``½ ∇²`` of the fitted objective.
+    parameter_scale : dict[str, float or numpy.ndarray], optional
+        Typical magnitude of named unknown parameters, as scipy's ``x_scale``:
+        the interior-point method works in ``θ / scale``, so ``ln A ≈ 30``
+        estimated next to ``Ea ≈ 1`` both become order one. Parameters not
+        listed keep scale 1. Results come back in the model's own units. It is
+        POUNCE's user scaling (``Model.solve(pounce_scaling=...)``), so it
+        selects ``solver="pounce"`` unless ``solver_options`` names a solver,
+        and raises ``ValueError`` with any other solver. With ``method="trf"``
+        it is ``scipy.optimize.least_squares``'s ``x_scale``.
+    method : {"nlp", "trf"}, default "nlp"
+        ``"nlp"`` solves the weighted least-squares problem as an NLP through
+        :meth:`Model.solve` (an interior-point method by default).
+
+        ``"trf"`` solves it with the trust-region reflective least-squares
+        method (``scipy.optimize.least_squares(method="trf")``, the method
+        ``pounce.curve_fit(method="trf")`` calls) on the weighted residuals
+        ``(y_obs - y(θ)) / σ`` and their Jacobian, with the parameter bounds as
+        its box (#2618). It uses only residuals and the residual Jacobian (``JᵀJ``
+        in place of second derivatives) and stops on the change in the step or
+        in ``χ²`` (``xtol``/``ftol``) as well as on the projected gradient
+        (``gtol``). That is the route for residuals from a black-box adaptive
+        ODE solve (``dm.custom``), whose gradient carries solver noise that an
+        interior-point KKT test cannot get below its tolerance. It needs a model
+        whose only free variables are the unknown parameters, with no
+        constraints and scalar responses, and raises ``ValueError`` otherwise.
+        ``fixed_parameters`` are taken out of the vector before the solve.
+        ``solver_options`` are then ``least_squares`` options, from ``ftol``,
+        ``xtol``, ``gtol``, ``max_nfev``, ``tr_solver``, ``tr_options`` and
+        ``verbose``; any other key raises ``ValueError``. The status is
+        ``local_optimal`` when ``least_squares`` reports convergence, and
+        ``local_limit`` (which raises here) when it stops on ``max_nfev``. The
+        covariance and FIM come from :func:`fisher`, as on the ``"nlp"`` route.
 
     Returns
     -------
@@ -307,8 +371,11 @@ def estimate_parameters(
     ValueError
         If data keys don't match response names, or if the solve fails.
     KeyError
-        If a name in ``fixed_parameters`` is not an unknown parameter.
+        If a name in ``fixed_parameters`` or ``parameter_scale`` is not an
+        unknown parameter.
     """
+    if method not in _ESTIMATION_METHODS:
+        raise ValueError(f"method must be one of {_ESTIMATION_METHODS}; got {method!r}")
     kwargs = dict(initial_guess or {})
     if fixed_parameters:
         # Fixed values take precedence over initial guesses for the same
@@ -337,6 +404,9 @@ def estimate_parameters(
 
     # Build weighted least-squares objective
     residual_terms = []
+    # One entry per residual row, for ``method="trf"``: the response it
+    # measures, the observed value, and its sigma.
+    observations: list[tuple[str, float, float]] = []
     n_obs = 0
     for name in em.response_names:
         if name not in data:
@@ -348,6 +418,7 @@ def estimate_parameters(
         if y_obs.ndim == 0:
             # Scalar observation
             residual_terms.append(((y_obs.item() - y_model) / sigma) ** 2)
+            observations.append((name, y_obs.item(), float(sigma)))
             n_obs += 1
         else:
             # Repeated observations of the same response (e.g. accumulated
@@ -355,6 +426,7 @@ def estimate_parameters(
             # independent measurement and contributes its own residual.
             for val in y_obs.flat:
                 residual_terms.append(((float(val) - y_model) / sigma) ** 2)
+                observations.append((name, float(val), float(sigma)))
                 n_obs += 1
 
     if not residual_terms:
@@ -362,13 +434,12 @@ def estimate_parameters(
 
     em.model.minimize(dm.sum(residual_terms))
 
-    # Solve. Parameter estimation is a local nonlinear least-squares workflow;
-    # callers that need certified global optimization can override this.
-    effective_solver_options: dict[str, Any] = {"skip_convex_check": True}
-    effective_solver_options.update(solver_options or {})
-    solve_out = em.model.solve(**effective_solver_options)
-    # solve() returns SolveResult (not streaming iterator) by default
-    result: dm.SolveResult = solve_out  # type: ignore[assignment]
+    if method == "trf":
+        result = _solve_least_squares(
+            em, observations, kwargs, dict(solver_options or {}), parameter_scale
+        )
+    else:
+        result = _solve_nlp(em, kwargs, solver_options, parameter_scale)
 
     # ``local_optimal`` is what a local solver (``solver="pounce"``/``"ipopt"``)
     # reports at a verified KKT point -- the same kind of answer as this function's
@@ -377,6 +448,53 @@ def estimate_parameters(
     if result.status not in ("optimal", "feasible", "local_optimal"):
         raise ValueError(f"Estimation solve failed with status: {result.status}")
 
+    return _estimation_result(em, data, result, n_obs, hessian)
+
+
+def _solve_nlp(
+    em: ExperimentModel,
+    kwargs: dict[str, Any],
+    solver_options: dict[str, Any] | None,
+    parameter_scale: dict[str, Any] | None,
+) -> dm.SolveResult:
+    """The ``method="nlp"`` solve: the least-squares objective through ``Model.solve``."""
+    # Solve. Parameter estimation is a local nonlinear least-squares workflow;
+    # callers that need certified global optimization can override this.
+    user_options = dict(solver_options or {})
+    effective_solver_options: dict[str, Any] = {"gauss_newton": "auto"}
+    if parameter_scale:
+        effective_solver_options.update(
+            _parameter_scaling_options(em.unknown_parameters, parameter_scale, user_options)
+        )
+    # ``solver="pounce"`` is already a single local solve and warns that it
+    # ignores ``skip_convex_check``, so the flag is added only for other routes.
+    if user_options.get("solver", effective_solver_options.get("solver")) != "pounce":
+        effective_solver_options["skip_convex_check"] = True
+    effective_solver_options.update(user_options)
+    # Start the solve at the caller's guess (#2601). ``create_model`` receives the
+    # guess as kwargs, but nothing there reaches the solver: ``Model.initial_point``
+    # is not read on the solve path (#1225), and an experiment has no way to pass
+    # ``initial_solution`` itself. A caller's own ``initial_solution`` or
+    # ``warm_start`` wins (solve() refuses both at once).
+    if not (
+        "initial_solution" in effective_solver_options or "warm_start" in effective_solver_options
+    ):
+        start = _initial_solution_from_guess(em, kwargs)
+        if start:
+            effective_solver_options["initial_solution"] = start
+    # solve() returns SolveResult (not streaming iterator) by default
+    result: dm.SolveResult = em.model.solve(**effective_solver_options)  # type: ignore[assignment]
+    return result
+
+
+def _estimation_result(
+    em: ExperimentModel,
+    data: dict[str, Any],
+    result: dm.SolveResult,
+    n_obs: int,
+    hessian: str,
+) -> EstimationResult:
+    """Parameters, FIM and covariance at a successful estimation solve."""
     # Extract estimated parameters
     params = {}
     for name, var in em.unknown_parameters.items():
@@ -414,6 +532,231 @@ def estimate_parameters(
         n_observations=n_obs,
         active_bounds=dict(info.active_bounds),
         information=info,
+    )
+
+
+def _parameter_scaling_options(
+    unknown_parameters: dict[str, Variable],
+    parameter_scale: dict[str, Any],
+    user_options: dict[str, Any],
+) -> dict[str, Any]:
+    """``estimate_parameters(parameter_scale=...)`` as ``Model.solve`` options (#2603).
+
+    ``scale`` is a typical magnitude (scipy's ``x_scale``); POUNCE's user
+    scaling solves in ``f * x``, so the factor is ``1 / scale``.
+    """
+    solver = user_options.get("solver", "pounce")
+    if solver != "pounce":
+        raise ValueError(
+            f"parameter_scale is POUNCE's user scaling and needs solver='pounce'; "
+            f"solver_options names solver={solver!r}"
+        )
+    if "pounce_scaling" in user_options:
+        raise ValueError(
+            "pass parameter scaling either as parameter_scale or as "
+            "solver_options['pounce_scaling'], not both"
+        )
+    factors = {
+        var: 1.0 / scale
+        for var, scale in _parameter_scales(unknown_parameters, parameter_scale).items()
+    }
+    return {"solver": "pounce", "pounce_scaling": {"variables": factors}}
+
+
+def _parameter_scales(
+    unknown_parameters: dict[str, Variable], parameter_scale: dict[str, Any]
+) -> dict[Variable, np.ndarray]:
+    """``{Variable: typical magnitude}`` from ``parameter_scale``, validated."""
+    scales: dict[Variable, np.ndarray] = {}
+    for name, scale in parameter_scale.items():
+        if name not in unknown_parameters:
+            raise KeyError(
+                f"parameter_scale names {name!r}, which is not an unknown parameter "
+                f"(known: {list(unknown_parameters)})"
+            )
+        arr = np.asarray(scale, dtype=np.float64)
+        if not np.all(np.isfinite(arr)) or not np.all(arr > 0.0):
+            raise ValueError(
+                f"parameter_scale[{name!r}] must be finite and positive, got {scale!r}"
+            )
+        scales[unknown_parameters[name]] = arr
+    return scales
+
+
+# ─────────────────────────────────────────────────────────────
+# Trust-region least-squares route (#2618)
+# ─────────────────────────────────────────────────────────────
+
+_ESTIMATION_METHODS = ("nlp", "trf")
+
+# ``scipy.optimize.least_squares`` options ``method="trf"`` accepts through
+# ``solver_options``. The rest are refused, not ignored: ``loss``/``f_scale``
+# change the objective away from χ², ``jac``/``diff_step`` replace the exact
+# Jacobian, ``bounds``/``x_scale``/``method`` are set from the experiment, and a
+# ``Model.solve`` option (``solver``, ``time_limit``, ...) means nothing here.
+_LEAST_SQUARES_OPTIONS = frozenset(
+    {"ftol", "xtol", "gtol", "max_nfev", "tr_solver", "tr_options", "verbose"}
+)
+
+
+def _solve_least_squares(
+    em: ExperimentModel,
+    observations: list[tuple[str, float, float]],
+    guess: dict[str, Any],
+    options: dict[str, Any],
+    parameter_scale: dict[str, Any] | None,
+) -> dm.SolveResult:
+    """The ``method="trf"`` solve: ``scipy.optimize.least_squares`` on the residuals.
+
+    The residual vector is ``(y_obs - y(θ)) / σ`` over ``observations``, so
+    ``Σ r²`` is the objective :func:`estimate_parameters` set on the model, and
+    the Jacobian is the exact ``dy/dθ`` from :func:`_response_evaluator`.
+    """
+    import time
+
+    from scipy.optimize import least_squares
+
+    from discopt.modeling.core import VarType
+
+    refused = sorted(set(options) - _LEAST_SQUARES_OPTIONS)
+    if refused:
+        raise ValueError(
+            f"method='trf' takes scipy.optimize.least_squares options "
+            f"{sorted(_LEAST_SQUARES_OPTIONS)} in solver_options; got {refused}"
+        )
+    model = em.model
+    if model._constraints:
+        raise ValueError(
+            "method='trf' solves an unconstrained (box-bounded) least-squares problem, "
+            f"but the model has {len(model._constraints)} constraint(s). Use "
+            "method='nlp' for a model with constraints (a collocation or "
+            "method-of-lines transcription, for instance)."
+        )
+
+    slices, lb, ub = _flat_layout(model)
+    n = lb.size
+    is_param = np.zeros(n, dtype=bool)
+    for name, var in em.unknown_parameters.items():
+        if var.var_type != VarType.CONTINUOUS:
+            raise ValueError(
+                f"method='trf' needs continuous parameters; {name!r} is {var.var_type.name.lower()}"
+            )
+        is_param[slices[id(var)]] = True
+    pinned = lb == ub
+    loose = [
+        v.name
+        for v in model._variables
+        if np.any(~is_param[slices[id(v)]] & ~pinned[slices[id(v)]])
+    ]
+    if loose:
+        raise ValueError(
+            "method='trf' needs every free variable to be an unknown parameter; "
+            f"{loose} are neither unknown parameters nor fixed (lb == ub). Fix them, "
+            "declare them as unknown parameters, or use method='nlp'."
+        )
+    # Fixed parameters (``fixed_parameters``, or any lb == ub) leave the vector.
+    F = np.flatnonzero(is_param & ~pinned)
+
+    # Start: the guess, else the midpoint of the bounds clipped to [-100, 100] --
+    # the start the default NLP route takes (``solvers/nlp_pounce.py``).
+    x = np.where(pinned, lb, 0.5 * (np.clip(lb, -100.0, 100.0) + np.clip(ub, -100.0, 100.0)))
+    for var, value in _initial_solution_from_guess(em, guess).items():
+        x[slices[id(var)]] = np.broadcast_to(value, (int(var.size),)).ravel()
+    x[pinned] = lb[pinned]
+    outside = (x < lb) | (x > ub)
+    if np.any(outside[F]):
+        warnings.warn(
+            "initial_guess puts some parameters outside their bounds; method='trf' "
+            "starts them clipped to the bounds.",
+            UserWarning,
+            stacklevel=3,
+        )
+    x = np.clip(x, lb, ub)
+
+    # Residual rows over the responses that have data.
+    names = list(dict.fromkeys(name for name, _, _ in observations))
+    evaluate, sizes = _response_evaluator(model, [em.responses[nm] for nm in names], x, lb, ub)
+    nonscalar = [nm for nm, size in zip(names, sizes) if size != 1]
+    if nonscalar:
+        raise ValueError(
+            f"method='trf' needs scalar responses; {nonscalar} are array-valued. "
+            "Give each element its own response name."
+        )
+    position = {nm: i for i, nm in enumerate(names)}
+    rows = np.asarray([position[nm] for nm, _, _ in observations], dtype=np.int64)
+    y_obs = np.asarray([val for _, val, _ in observations], dtype=np.float64)
+    sigma = np.asarray([sd for _, _, sd in observations], dtype=np.float64)
+
+    # ``least_squares`` asks for the residuals and then the Jacobian at the same
+    # point; one evaluation serves both.
+    cache: dict[str, Any] = {"theta": None}
+
+    def at(theta: np.ndarray) -> tuple[np.ndarray, Any]:
+        if cache["theta"] is None or not np.array_equal(cache["theta"], theta):
+            xa = x.copy()
+            xa[F] = theta
+            cache["theta"] = np.array(theta, dtype=np.float64)
+            cache["value"] = evaluate(xa)
+        values, jac = cache["value"]
+        return np.asarray(values, dtype=np.float64), jac
+
+    def residuals(theta: np.ndarray) -> np.ndarray:
+        values, _ = at(theta)
+        return np.asarray((y_obs - values[rows]) / sigma, dtype=np.float64)
+
+    def jacobian(theta: np.ndarray) -> np.ndarray:
+        _, jac = at(theta)
+        return -np.asarray(jac[rows][:, F].toarray(), dtype=np.float64) / sigma[:, None]
+
+    x_scale = np.ones(F.size)
+    if parameter_scale:
+        column = np.full(n, 1.0)
+        for var, scale in _parameter_scales(em.unknown_parameters, parameter_scale).items():
+            column[slices[id(var)]] = np.broadcast_to(scale, (int(var.size),)).ravel()
+        x_scale = column[F]
+
+    t0 = time.perf_counter()
+    if F.size:
+        fit = least_squares(
+            residuals,
+            x[F],
+            jac=jacobian,
+            bounds=(lb[F], ub[F]),
+            method="trf",
+            x_scale=x_scale,
+            **options,
+        )
+        x[F] = fit.x
+        r = np.asarray(fit.fun, dtype=np.float64)
+        # status > 0 is convergence on gtol (1), ftol (2), xtol (3) or both (4);
+        # 0 is the max_nfev limit. -1 (bad input) raises inside least_squares.
+        status = "local_optimal" if fit.status > 0 else "local_limit"
+        termination = str(fit.message)
+        stats = {
+            "least_squares/status": int(fit.status),
+            "least_squares/nfev": int(fit.nfev),
+            "least_squares/njev": int(fit.njev or 0),
+            "least_squares/optimality": float(fit.optimality),
+        }
+    else:
+        # Every parameter is fixed: nothing to move, the point is the answer.
+        r = residuals(np.zeros(0))
+        status, termination, stats = "local_optimal", "no free parameters", {}
+    wall = time.perf_counter() - t0
+    values = {
+        v.name: x[slices[id(v)]].reshape(v.shape) if v.shape else np.asarray(x[slices[id(v)]][0])
+        for v in model._variables
+    }
+    return dm.SolveResult(
+        status=status,
+        objective=float(r @ r),
+        x=values,
+        wall_time=wall,
+        gap_certified=False,
+        solver_stats=stats,
+        algorithm_route="least_squares_trf",
+        termination=termination,
+        _model=model,
     )
 
 
@@ -609,10 +952,20 @@ def _per_response(value: Any, names: list[str], sizes: list[int], what: str) -> 
 
 
 def _response_jacobian(model: Model, exprs: list[Expression], x: np.ndarray, lb, ub):
-    """``(values, sparse dy/dx, sizes)`` of the responses at ``x``.
+    """``(values, sparse dy/dx, sizes)`` of the responses at ``x``."""
+    evaluate, sizes = _response_evaluator(model, exprs, x, lb, ub)
+    values, jac = evaluate(x)
+    return values, jac, sizes
 
-    The POUNCE tape when it represents every response (no JAX), otherwise the
-    legacy JAX compiler — the same fallback the NLP evaluator takes.
+
+def _response_evaluator(model: Model, exprs: list[Expression], x: np.ndarray, lb, ub):
+    """``(evaluate, sizes)``: ``evaluate(x) -> (values, sparse dy/dx)`` of the responses.
+
+    Built once and called many times (the ``method="trf"`` route of
+    :func:`estimate_parameters` calls it once per iteration). The POUNCE tape
+    when it represents every response (no JAX), otherwise the legacy JAX
+    compiler — the same fallback the NLP evaluator takes. ``x`` is only a
+    template for the shape.
     """
     import scipy.sparse as sp
 
@@ -631,7 +984,7 @@ def _response_jacobian(model: Model, exprs: list[Expression], x: np.ndarray, lb,
             sizes = [int(a.size) for a in arrays]
             rows = [node for a in arrays for node in a.tolist()]
             if not rows:
-                return np.zeros(0), sp.csr_matrix((0, n)), sizes
+                return (lambda xa: (np.zeros(0), sp.csr_matrix((0, n)))), sizes
             prob = pounce.build_nl_problem(
                 n,
                 pounce.NlExpr.const_(0.0),
@@ -642,13 +995,18 @@ def _response_jacobian(model: Model, exprs: list[Expression], x: np.ndarray, lb,
             from discopt._tape_nlp_evaluator import pounce_structure
 
             r, c = pounce_structure(prob, "jacobian")
-            vals = np.asarray(prob.jacobian(x), dtype=np.float64)
-            jac = sp.coo_matrix(
-                (vals, (np.asarray(r, dtype=np.int64), np.asarray(c, dtype=np.int64))),
-                shape=(len(rows), n),
-            ).tocsr()
-            values = np.asarray(prob.constraints(x), dtype=np.float64)
-            return values, jac, sizes
+            r_idx = np.asarray(r, dtype=np.int64)
+            c_idx = np.asarray(c, dtype=np.int64)
+            m = len(rows)
+
+            def evaluate_tape(xa):
+                xa = np.asarray(xa, dtype=np.float64)
+                vals = np.asarray(prob.jacobian(xa), dtype=np.float64)
+                jac = sp.coo_matrix((vals, (r_idx, c_idx)), shape=(m, n)).tocsr()
+                values = np.asarray(prob.constraints(xa), dtype=np.float64)
+                return values, jac
+
+            return evaluate_tape, sizes
 
     from discopt._optional_jax import require_jax
 
@@ -658,24 +1016,42 @@ def _response_jacobian(model: Model, exprs: list[Expression], x: np.ndarray, lb,
     )
     import jax
 
-    from discopt.parametric import compile_expression, flatten_params
+    # The compiler the JAX NLP evaluator itself uses, so every node the solve
+    # could evaluate (a ``dm.custom`` CustomCall included, #2603) has a Jacobian
+    # here too. ``discopt.parametric``'s compiler covers a smaller node set.
+    #
+    # All responses go on one tape under one ``jax.jit``: a node they share (one
+    # ODE solve indexed by every response) is evaluated once, and the Jacobian is
+    # one compiled call instead of one eager ``jax.jacobian`` per response. #2603
+    # measured the per-response form at 180 s of a 195 s estimate (30 responses
+    # indexing one RK4 solve, 1158 XLA compiles).
+    from discopt._relax.dag_compiler import (
+        _build_param_index,
+        _snapshot_params,
+        compile_expressions_params,
+    )
 
-    p_flat = flatten_params(model)
-    values_parts, jac_parts, sizes = [], [], []
-    for e in exprs:
-        fn = compile_expression(e, model)
+    if not exprs:
+        return (lambda xa: (np.zeros(0), sp.csr_matrix((0, n)))), []
+    params = _snapshot_params(model)
+    fn = compile_expressions_params(exprs, model, _build_param_index(model))
 
-        def flat_fn(xa, fn=fn):
-            return jax.numpy.ravel(fn(xa, p_flat))
+    def flat_fn(xa):
+        return jax.numpy.concatenate([jax.numpy.ravel(v) for v in fn(xa, params)])
 
-        v = np.asarray(flat_fn(x), dtype=np.float64).ravel()
-        J = np.asarray(jax.jacobian(flat_fn)(x), dtype=np.float64).reshape(v.size, n)
-        values_parts.append(v)
-        jac_parts.append(sp.csr_matrix(J))
-        sizes.append(int(v.size))
-    values = np.concatenate(values_parts) if values_parts else np.zeros(0)
-    jac = sp.vstack(jac_parts, format="csr") if jac_parts else sp.csr_matrix((0, n))
-    return values, jac, sizes
+    sizes = [int(np.prod(v.shape)) for v in jax.eval_shape(lambda xa: fn(xa, params), x)]
+    m = int(sum(sizes))
+    value_fn = jax.jit(flat_fn)
+    # Forward mode costs one pass per column, reverse one per row.
+    jac_fn = jax.jit((jax.jacfwd if n <= m else jax.jacrev)(flat_fn))
+
+    def evaluate_jax(xa):
+        xa = np.asarray(xa, dtype=np.float64)
+        values = np.asarray(value_fn(xa), dtype=np.float64).ravel()
+        J = np.asarray(jac_fn(xa), dtype=np.float64).reshape(m, n)
+        return values, sp.csr_matrix(J)
+
+    return evaluate_jax, sizes
 
 
 def _exact_hessian_evaluator(model: Model, ev: Any) -> Any:

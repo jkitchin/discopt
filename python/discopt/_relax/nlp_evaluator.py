@@ -66,7 +66,7 @@ from discopt._hessian_cost_model import (
 from discopt._relax.dag_compiler import (
     _build_param_index,
     compile_constraint_params,
-    compile_expression_params,
+    compile_expressions_params,
     compile_objective_params,
 )
 from discopt.modeling.core import Constraint, Model, ObjectiveSense
@@ -552,6 +552,12 @@ class NLPEvaluator:
         # Rayon-concurrent reader only ever consumes a value whose key matches its
         # own x (worst case under contention is a recompute, never a wrong value).
         # The Lagrangian Hessian stays on its own path (called ~10x less).
+        #
+        # Slots 2 and 3 hold the objective and its gradient on a model with no
+        # constraints, where there is nothing to fuse: the IPM still asks for both at
+        # a point it has already evaluated (on the #2603 ODE fit, 3 of 14 objective
+        # and 4 of 13 gradient calls repeated a point), and with a ``dm.custom`` body
+        # each repeat is a full simulation.
         self._memo_cap = 32
         self._iter_memo: dict[bytes, list] = {}
         self._fused_gj_jit = None  # lazily built concat([grad, jac.ravel()])
@@ -581,7 +587,8 @@ class NLPEvaluator:
         return xb + b"|" + ptok
 
     def _memo_store(self, key: bytes, idx: int, arr: np.ndarray) -> None:
-        """Store ``arr`` in slot ``idx`` (0=FC, 1=GJ) under ``key`` with bounded
+        """Store ``arr`` in slot ``idx`` (0=FC, 1=GJ, 2=objective, 3=gradient; the
+        last two only on the unfused path) under ``key`` with bounded
         FIFO eviction. Race-tolerant: dict/list element assignment is atomic under
         the GIL; a concurrent eviction only costs a later recompute."""
         e = self._iter_memo.get(key)
@@ -593,9 +600,21 @@ class NLPEvaluator:
                     pass
             e = self._iter_memo.get(key)
             if e is None:
-                e = [None, None]
+                e = [None, None, None, None]
                 self._iter_memo[key] = e
         e[idx] = arr
+
+    def _memoized(self, x: np.ndarray, idx: int, compute) -> np.ndarray:
+        """The value in memo slot ``idx`` at ``x``, computing and storing it on a
+        miss. ``compute`` is a pure function of ``(x, params)``, and the key carries
+        both, so a hit returns exactly the array a recompute would."""
+        key = self._memo_key(x)
+        e = self._iter_memo.get(key)
+        if e is not None and e[idx] is not None:
+            return e[idx]
+        arr = np.asarray(compute())
+        self._memo_store(key, idx, arr)
+        return arr
 
     def _fused_fc_array(self, x: np.ndarray) -> np.ndarray:
         """Return the fused concat([objective, constraints]) numpy array at x,
@@ -658,16 +677,22 @@ class NLPEvaluator:
         import logging
 
         logger = logging.getLogger("discopt.nlp")
+        # ``solve(gauss_newton="auto")`` (#2603) asked for GN only where it
+        # applies, so a decline there is expected and logged at INFO.
+        _decline = (
+            logger.info if bool(getattr(model, "_gauss_newton_auto", False)) else logger.warning
+        )
 
-        # WARNING, not INFO, on both arms: the caller passed `gauss_newton=True`
-        # explicitly, so a decline means an option they set had no effect, and at
-        # INFO that is invisible under the default logging config. Falling back to
-        # the exact Hessian is always numerically correct, so this is not an error
-        # — but it is the difference between a 1000x compile and not, and a silent
-        # "your flag did nothing" is exactly the swallowed-option failure the
-        # solve() option validator already refuses to allow.
+        # WARNING, not INFO, on both arms (INFO under "auto", above): the caller
+        # passed `gauss_newton=True` explicitly, so a decline means an option they
+        # set had no effect, and at INFO that is invisible under the default
+        # logging config. Falling back to the exact Hessian is always numerically
+        # correct, so this is not an error — but it is the difference between a
+        # 1000x compile and not, and a silent "your flag did nothing" is exactly
+        # the swallowed-option failure the solve() option validator already
+        # refuses to allow.
         if self._negate:
-            logger.warning(
+            _decline(
                 "gauss_newton ignored: objective is maximized (not a minimized "
                 "sum of squares); using exact dense Hessian."
             )
@@ -678,7 +703,7 @@ class NLPEvaluator:
         assert model._objective is not None  # guaranteed by __init__
         residual_exprs = extract_residuals(model._objective_expression())
         if not residual_exprs:
-            logger.warning(
+            _decline(
                 "gauss_newton requested but the objective is not a recognized "
                 "non-negative-weighted sum of squares, so the exact dense Hessian "
                 "is used instead. Recognized forms are `r**2`, `r*r`, `c*<square>` "
@@ -686,12 +711,14 @@ class NLPEvaluator:
             )
             return None
 
-        residual_fns = [
-            compile_expression_params(e, model, self._param_index) for e in residual_exprs
-        ]
+        # One tape over every residual, so a node they share -- a ``dm.custom``
+        # ODE solve that each residual indexes -- is traced once per call, not
+        # once per residual (#2603: 30 residuals made GN 3x slower than the
+        # exact Hessian it is meant to undercut).
+        residuals_fn = compile_expressions_params(residual_exprs, model, self._param_index)
 
         def residual_vector(x, params):
-            parts = [jnp.reshape(fn(x, params), (-1,)) for fn in residual_fns]
+            parts = [jnp.reshape(r, (-1,)) for r in residuals_fn(x, params)]
             if len(parts) == 1:
                 return parts[0]
             return jnp.concatenate(parts)
@@ -754,13 +781,18 @@ class NLPEvaluator:
         # at ~88% of iterates; the fused concat computes both in one dispatch.
         if self._fused_fc_jit is not None:
             return float(self._fused_fc_array(x)[0])
-        return float(self._obj_fn_jit(x, self._current_params()))
+        return float(self._memoized(x, 2, lambda: self._obj_fn_jit(x, self._current_params())))
 
     def evaluate_gradient(self, x: np.ndarray) -> np.ndarray:
         """Evaluate gradient of objective at x. Returns (n,) array."""
         # G1: fuse with the dense Jacobian when that path is byte-identical.
         if self._gj_fusable():
             return np.array(self._fused_gj_array(x)[: self._n_variables], dtype=np.float64)
+        if self._fused_fc_jit is None:
+            # The unconstrained model (see ``_memo_cap``). A copy: the caller may
+            # write into the array it gets, and the memo must keep the value.
+            g = self._memoized(x, 3, lambda: self._grad_fn_jit(x, self._current_params()))
+            return np.array(g, dtype=np.float64)
         return np.asarray(self._grad_fn_jit(x, self._current_params()))
 
     def evaluate_hessian(self, x: np.ndarray) -> np.ndarray:

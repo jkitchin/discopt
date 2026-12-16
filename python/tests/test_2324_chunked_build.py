@@ -18,6 +18,8 @@ and show, with a negative control, that this comparison does see a bad cut.
 
 from __future__ import annotations
 
+import sys
+
 import discopt.modeling as dm
 import numpy as np
 import pytest
@@ -369,6 +371,113 @@ def test_one_call_build_drops_the_expression_trees(monkeypatch):
     ev = T.TapeNLPEvaluator(_ode_model(3, "nonlinear"))
     assert ev._n_build_chunks is None
     assert seen and seen[0] is False
+
+
+def _spy_builder(monkeypatch, signature: str):
+    """Record the ``keep_expressions`` each ``NlProblemBuilder`` is made with,
+    behind a constructor advertising ``signature`` -- what the evaluator reads
+    to decide whether to pass it."""
+    seen: list = []
+    real = pounce.NlProblemBuilder
+
+    def spy(*a, **kw):
+        seen.append(kw.get("keep_expressions"))
+        return real(*a, **kw)
+
+    spy.__text_signature__ = signature  # type: ignore[attr-defined]
+    monkeypatch.setattr(pounce, "NlProblemBuilder", spy)
+    return seen
+
+
+@needs_builder
+@pytest.mark.skipif(
+    not T.pounce_builder_tapes_chunks(),
+    reason="this POUNCE's NlProblemBuilder has no keep_expressions= (pounce#1261)",
+)
+@pytest.mark.parametrize("kind", ["nonlinear", "shared"])
+def test_chunked_build_tapes_each_chunk_as_it_is_added(kind, monkeypatch):
+    """pounce#1261: a builder made with ``keep_expressions=False`` tapes each
+    chunk and frees its trees as it arrives, instead of holding every row's
+    tree until ``build``. The evaluator makes it that way where the allocator
+    returns freed large blocks (glibc, pinned here), and what it builds is
+    still the one-call problem bit for bit."""
+    monkeypatch.setattr(T, "_allocator_keeps_freed_large_blocks", lambda: False)
+    monkeypatch.delenv("DISCOPT_TAPE_BUILDER_TAPES", raising=False)
+    seen = _spy_builder(monkeypatch, pounce.NlProblemBuilder.__text_signature__)
+    chunked, whole = _pair(lambda: _ode_model(40, kind), monkeypatch, 100)
+    assert chunked._n_build_chunks is not None and chunked._n_build_chunks > 1
+    assert seen == [False]
+    _assert_bit_identical(chunked, whole)
+
+
+_TAPING = [
+    # (allocator keeps freed large blocks, DISCOPT_TAPE_BUILDER_TAPES, builder's keep_expressions)
+    (True, None, None),  # macOS default: trees (#2576)
+    (True, "auto", None),
+    (True, "1", False),  # the A/B lever forces taping
+    (False, None, False),  # glibc default: taped
+    (False, "0", None),  # the A/B lever turns it off
+]
+
+
+@needs_builder
+@pytest.mark.skipif(
+    not T.pounce_builder_tapes_chunks(),
+    reason="this POUNCE's NlProblemBuilder has no keep_expressions= (pounce#1261)",
+)
+@pytest.mark.parametrize("keeps_blocks, env, expected", _TAPING)
+def test_taping_builder_follows_the_allocator(keeps_blocks, env, expected, monkeypatch):
+    """#2576: on macOS, whose allocator keeps freed large blocks resident, the
+    taping builder left ~300 MiB more resident after the build than the
+    tree-keeping one at 229k rows and lowered no peak, so by default it is
+    used only where the allocator returns them. Either way the chunked
+    problem is the one-call problem bit for bit."""
+    monkeypatch.setattr(T, "_allocator_keeps_freed_large_blocks", lambda: keeps_blocks)
+    if env is None:
+        monkeypatch.delenv("DISCOPT_TAPE_BUILDER_TAPES", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_TAPE_BUILDER_TAPES", env)
+    seen = _spy_builder(monkeypatch, pounce.NlProblemBuilder.__text_signature__)
+    chunked, whole = _pair(lambda: _ode_model(40, "shared"), monkeypatch, 100)
+    assert chunked._n_build_chunks is not None and chunked._n_build_chunks > 1
+    assert seen == [expected]
+    _assert_bit_identical(chunked, whole)
+
+
+@pytest.mark.parametrize("cache", [None, "0", "1"])
+def test_taping_builder_platform_default(cache, monkeypatch):
+    """The allocator probe names macOS with its large-block cache on, the case
+    #2576 measured; ``MallocLargeCache=0`` turns the cache off."""
+    if cache is None:
+        monkeypatch.delenv("MallocLargeCache", raising=False)
+    else:
+        monkeypatch.setenv("MallocLargeCache", cache)
+    expected = sys.platform == "darwin" and cache != "0"
+    assert T._allocator_keeps_freed_large_blocks() == expected
+    monkeypatch.setattr(T.sys, "platform", "darwin")
+    assert T._allocator_keeps_freed_large_blocks() == (cache != "0")
+    monkeypatch.setattr(T.sys, "platform", "linux")
+    assert T._allocator_keeps_freed_large_blocks() is False
+
+
+def test_taping_builder_rejects_an_unknown_setting(monkeypatch):
+    """A typo in the lever is an error, not a silent default."""
+    monkeypatch.setattr(T, "pounce_builder_tapes_chunks", lambda: True)
+    monkeypatch.setenv("DISCOPT_TAPE_BUILDER_TAPES", "yes")
+    with pytest.raises(ValueError, match="DISCOPT_TAPE_BUILDER_TAPES"):
+        T.chunked_build_tapes()
+
+
+@needs_builder
+def test_chunked_build_on_a_builder_without_the_flag(monkeypatch):
+    """A POUNCE whose builder predates pounce#1261 (``pounce-solver`` 0.20) is
+    made without ``keep_expressions`` and still chunks, bit for bit."""
+    seen = _spy_builder(monkeypatch, "(n, x_l=None, x_u=None, x0=None, var_names=None)")
+    assert not T.pounce_builder_tapes_chunks()
+    chunked, whole = _pair(lambda: _ode_model(40, "nonlinear"), monkeypatch, 100)
+    assert chunked._n_build_chunks is not None and chunked._n_build_chunks > 1
+    assert seen == [None]
+    _assert_bit_identical(chunked, whole)
 
 
 @needs_builder

@@ -842,6 +842,8 @@ def _repair_discrete(
     # is not what this repair is for — a selector is binary.
     candidates: dict[int, list[float]] = {}
     for j in cols:
+        if not (np.isfinite(lo_arr[j]) and np.isfinite(hi_arr[j])):
+            continue  # an unbounded integer is wide; ``int(inf)`` raised OverflowError
         lo = int(np.ceil(lo_arr[j] - 1e-9))
         hi = int(np.floor(hi_arr[j] + 1e-9))
         if hi < lo or hi - lo > 4:

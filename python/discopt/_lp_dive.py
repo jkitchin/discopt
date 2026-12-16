@@ -48,6 +48,10 @@ _INT_TOL = 1e-6
 _NODE_LP_CAP = 2.0
 
 
+def _stopped(stop: Optional[threading.Event]) -> bool:
+    return stop is not None and stop.is_set()
+
+
 def _ms_left(deadline: Optional[float]) -> Optional[int]:
     """``propagate_box``'s ``time_limit_ms`` for a ``perf_counter`` ``deadline``.
 
@@ -168,6 +172,38 @@ class _NodeLP:
         return "optimal", np.asarray(h.getSolution().col_value)[: lb.size], h.getBasis()
 
 
+def _equality_pairs(spec: dict) -> tuple[np.ndarray, np.ndarray]:
+    """``(keep, partner)`` over the spec's fixed rows: ``keep[i]`` is False for a row
+    that is the exact negation (same columns, coefficients negated bit for bit) of an
+    earlier kept row ``j``, and then ``partner[j] = i``; otherwise ``partner`` is -1.
+
+    Row ``j`` and its partner state ``a x <= b_j`` and ``-a x <= b_i``, so the pair is
+    the ranged row ``-b_i <= a x <= b_j``: the same set, whatever the two right-hand
+    sides are (an empty range is an infeasible LP either way).
+    """
+    ptr = np.asarray(spec.get("fixed_row_ptr", (0,)), dtype=np.int64)
+    cols = np.asarray(spec.get("fixed_cols", ()), dtype=np.int64)
+    coeffs = np.asarray(spec.get("fixed_coeffs", ()), dtype=np.float64)
+    nf = max(int(ptr.size) - 1, 0)
+    keep = np.ones(nf, dtype=bool)
+    partner = np.full(nf, -1, dtype=np.int64)
+    first: dict[tuple[bytes, bytes], int] = {}
+    for r in range(nf):
+        s, e = int(ptr[r]), int(ptr[r + 1])
+        if s == e:
+            continue
+        order = np.argsort(cols[s:e], kind="stable")
+        c = cols[s:e][order].tobytes()
+        v = coeffs[s:e][order]
+        j = first.get((c, (-v).tobytes()))
+        if j is not None and partner[j] < 0:
+            keep[r] = False
+            partner[j] = r
+            continue
+        first.setdefault((c, v.tobytes()), r)
+    return keep, partner
+
+
 class _KernelNodeLP(_NodeLP):
     """The native spatial kernel's node relaxation, solved on HiGHS.
 
@@ -203,22 +239,74 @@ class _KernelNodeLP(_NodeLP):
         self.hi0 = np.asarray(spec["global_hi"], dtype=np.float64)
         self.h = _new_highs(highspy)
         self.other_status = {}
+        self._fixed_keep, self._fixed_partner = _equality_pairs(spec)
+        self._row_map: Optional[tuple] = None
 
     def lp(self, lb: np.ndarray, ub: np.ndarray):
+        """The node LP on HiGHS, each fixed equality stated once as a ranged row.
+
+        The kernel states a linear equality as two fixed rows, ``a x <= b`` and
+        ``-a x <= -b``. Here the second is dropped and the first gets
+        ``row_lower = b``: the same feasible set in 1,612 fewer rows on
+        gastrans582_cool12 (16,923). With the greedy order in :func:`obbt_round` it cut
+        two OBBT rounds there from 21.3 s to 9.2 s in one interleaved run, every bound
+        within 2e-7 (``performance-plan.md`` section 164). Fixed rows do not depend on the box, so
+        the row map is the same at every node and a parent's basis stays usable.
+        """
         hs = self.highspy
         cp, ri, vv, b, lo, hi = self.k.assemble(lb, ub)
         n = int(self.k.n_cols)
+        # The row map depends only on the LP's sparsity pattern, which ``assemble``
+        # keeps from box to box; it is rebuilt only when the pattern changes (2.1 of
+        # a 19.3 ms refuter node on a presolved gastrans582 assignment, #2595).
+        cache = self._row_map
+        if (
+            cache is None
+            or cache[0].size != cp.size
+            or cache[1].size != ri.size
+            or cache[5] != b.size
+            or not np.array_equal(cache[0], cp)
+            or not np.array_equal(cache[1], ri)
+        ):
+            keep, partner = self._fixed_keep, self._fixed_partner
+            nf = keep.size
+            row_keep = np.ones(b.size, dtype=bool)
+            row_keep[:nf] = keep
+            new_row = np.cumsum(row_keep) - 1
+            ent = row_keep[ri]
+            col_of = np.repeat(np.arange(n), np.diff(cp))
+            cp_new = np.concatenate(([0], np.cumsum(np.bincount(col_of[ent], minlength=n))))
+            ri_new = new_row[ri[ent]]
+            paired = np.flatnonzero(partner >= 0)
+            cache = (
+                cp.copy(),
+                ri.copy(),
+                ent,
+                cp_new.astype(np.int32),
+                ri_new.astype(np.int32),
+                b.size,
+                row_keep,
+                paired,
+                partner[paired],
+            )
+            self._row_map = cache
+        _, _, ent, cp, ri, _, row_keep, paired, partner_of = cache
+        vv = vv[ent]
+        row_lower = np.full(b.size, -hs.kHighsInf)
+        row_lower[paired] = -b[partner_of]
+        row_lower = row_lower[row_keep]
+        b = b[row_keep]
         lp = hs.HighsLp()
         lp.num_col_ = n
         lp.num_row_ = int(b.size)
         lp.col_cost_ = self.c
         lp.col_lower_ = np.where(lo <= -_INF, -hs.kHighsInf, lo)
         lp.col_upper_ = np.where(hi >= _INF, hs.kHighsInf, hi)
-        lp.row_lower_ = np.full(b.size, -hs.kHighsInf)
+        lp.row_lower_ = row_lower
         lp.row_upper_ = b
         lp.a_matrix_.format_ = hs.MatrixFormat.kColwise
-        lp.a_matrix_.start_ = cp.astype(np.int32)
-        lp.a_matrix_.index_ = ri.astype(np.int32)
+        lp.a_matrix_.start_ = cp
+        lp.a_matrix_.index_ = ri
         lp.a_matrix_.value_ = vv
         return lp, n
 
@@ -318,6 +406,140 @@ def refute_box(
     return ("refuted" if complete else "open"), None, nodes
 
 
+class _ReducedKernelNodeLP(_KernelNodeLP):
+    """The kernel's node LP over a spec presolved for one integer assignment.
+
+    The presolve fixes, eliminates and renumbers columns, so propagation is the
+    kernel's lifted FBBT on the reduced spec alone. The model's DAG FBBT was carried
+    across (box mapped through the presolve's ``keep``, fixings and eliminations) and
+    measured on the 9 captured gastrans582 assignments: no node saved on cool12 (260
+    against 246 without) and about twice the time elsewhere (cold17_95: 91 nodes in
+    6.8 s against 58 in 1.3 s), so it is not done (performance-plan section 165).
+    """
+
+    def __init__(self, highspy, spec: dict) -> None:
+        import inspect
+
+        from discopt import _rust
+
+        self.highspy = highspy
+        keys = set(inspect.signature(_rust.SpatialNodeLp).parameters)
+        self.k = _rust.SpatialNodeLp(**{k: v for k, v in spec.items() if k in keys})
+        self.rep = None
+        self.spec = spec
+        self.n_orig = int(spec["n_orig"])
+        self.c = np.asarray(spec["c"], dtype=np.float64)
+        self.lo0 = np.asarray(spec["global_lo"], dtype=np.float64)
+        self.hi0 = np.asarray(spec["global_hi"], dtype=np.float64)
+        self.h = _new_highs(highspy)
+        self.other_status = {}
+        self._fixed_keep, self._fixed_partner = _equality_pairs(spec)
+        self._row_map = None
+
+    def propagate(self, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None):
+        live, lo, hi = self.k.propagate(lb, ub)
+        if not live:
+            return None
+        return np.asarray(lo, float), np.asarray(hi, float)
+
+
+#: Node cap of a refutation on a presolved assignment spec. Its node costs 18-20 ms
+#: against 45-50 ms on the full spec, so the full spec's 60 nodes buy about 150
+#: here; 250 refutes 7 of the 9 captured gastrans582 assignments (the full spec at
+#: 60: 4 of 9; performance-plan section 165). The refutation's time share bounds it
+#: as before.
+_REDUCED_REFUTE_NODES = 250
+
+#: Nodes of the full-spec refutation tried before an assignment is presolved. The
+#: presolve costs 0.3-0.4 s per assignment, while an easy assignment dies in 2-4
+#: nodes on the full spec: on gastrans582_cold17_95 all 18 dive assignments were
+#: refuted in at most 4 full-spec nodes (4.4 s in all), against 7.4 s through the
+#: presolve (performance-plan section 165). Only survivors are presolved.
+_QUICK_REFUTE_NODES = 5
+
+
+def _assignment_presolve_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_ASSIGNMENT_PRESOLVE``: refute each integer assignment on
+    the kernel spec presolved for its box (default ON; ``=0`` refutes on the full
+    spec). Not a solver-math switch: the refuter only decides which assignments the
+    dive's completion NLP is spent on, and the dive's points are verified on the
+    declared model."""
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_LP_DIVE_ASSIGNMENT_PRESOLVE", default=True)
+
+
+def refute_assignment(
+    refuter: "_KernelNodeLP",
+    lo: np.ndarray,
+    hi: np.ndarray,
+    deadline: float,
+    max_nodes: int,
+    stats: Optional[dict] = None,
+) -> tuple[str, int]:
+    """:func:`refute_box` for one integer assignment's box ``(lo, hi)`` (lifted,
+    integers fixed): ``(verdict, nodes)``.
+
+    With the integers fixed, much of the lifted problem is fixed, implied or a copy
+    of something else. So the spec is first presolved with ``(lo, hi)`` as its
+    global box (:func:`~discopt._relax.spatial_presolve.presolve_spec`: fixings,
+    doubleton aggregation, duplicate terms and products merged, rows the box implies
+    dropped) and refuted there. Every reduction is exact on the box and on every box
+    inside it, so the reduced problem has a point exactly when the box does. On the
+    gastrans582 assignments of #2595 (performance-plan section 165) the node LP went
+    from 5243 x 15371 to about 2050 x 6150 and a node from 45-50 ms to 18-20 ms;
+    cold17's assignment was refuted in 19 nodes (SCIP: 19), against 63.
+
+    The full spec gets :data:`_QUICK_REFUTE_NODES` nodes first, and only an
+    assignment still open after them is presolved: most die in a few nodes, and the
+    presolve costs 0.3-0.4 s each.
+
+    When the presolve returns nothing (declined, nothing to remove, its deadline, or
+    an inconsistency), the full spec is refuted as before: an inconsistency found by
+    the presolve is not taken as a proof here.
+    """
+    stats = {} if stats is None else stats
+    if _assignment_presolve_enabled() and type(refuter) is _KernelNodeLP:
+        from discopt._relax.spatial_presolve import presolve_spec
+
+        quick = min(max_nodes, _QUICK_REFUTE_NODES)
+        verdict, _, n0 = refute_box(refuter, lo, hi, deadline, quick)
+        if verdict != "open" or n0 < quick or time.perf_counter() >= deadline:
+            stats["assignment_quick"] = stats.get("assignment_quick", 0) + 1
+            return verdict, n0
+
+        pr = refuter.k.propagate(lo, hi)
+        if not pr[0]:
+            return "refuted", 0
+        sp = {k: v for k, v in refuter.spec.items() if not k.startswith("meta_")}
+        sp["global_lo"] = np.asarray(pr[1], dtype=np.float64)
+        sp["global_hi"] = np.asarray(pr[2], dtype=np.float64)
+        why: list = []
+        t = time.perf_counter()
+        out = presolve_spec(
+            sp,
+            deadline=deadline,
+            merge_duplicates=True,
+            drop_implied_rows=True,
+            why=why,
+        )
+        stats["assignment_presolve_s"] = stats.get("assignment_presolve_s", 0.0) + (
+            time.perf_counter() - t
+        )
+        if out is not None:
+            stats["assignment_presolved"] = stats.get("assignment_presolved", 0) + 1
+            eng = _ReducedKernelNodeLP(refuter.highspy, out[0])
+            cap = max(max_nodes, _REDUCED_REFUTE_NODES)
+            verdict, _, n = refute_box(eng, eng.lo0.copy(), eng.hi0.copy(), deadline, cap)
+            return verdict, n0 + n
+        key = f"assignment_presolve_{why[0] if why else 'none'}"
+        stats[key] = stats.get(key, 0) + 1
+        verdict, _, n = refute_box(refuter, lo, hi, deadline, max(max_nodes - n0, 0))
+        return verdict, n0 + n
+    verdict, _, n = refute_box(refuter, lo, hi, deadline, max_nodes)
+    return verdict, n
+
+
 def _kernel_engine_enabled() -> bool:
     """``DISCOPT_LP_DIVE_KERNEL``: relax the dive's nodes with the native kernel's
     closed-form patcher when its producer takes the model (default ON; ``=0`` keeps
@@ -402,8 +624,12 @@ def obbt_round(
     deadline: float,
     threads: int,
     stats: dict,
+    stop: Optional[threading.Event] = None,
 ) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """One filtered OBBT round over ``cols``; ``None`` if the LP is infeasible.
+
+    ``stop``, when set, ends the round as the deadline does: each thread stops before
+    its next LP, and the bounds proved so far are returned.
 
     Columns are split statically (``cols[k::threads]``), each thread on its own HiGHS
     model, and each thread filters only by its own LP points, so the result does not
@@ -419,51 +645,61 @@ def obbt_round(
     def work(k: int) -> None:
         h = _new_highs(hs)
         h.passModel(lp)
-        mine = cols[k::threads]
-        todo = {+1.0: list(mine), -1.0: list(mine)}
-        done_lo: set[int] = set()
-        done_hi: set[int] = set()
+        mine = np.asarray(cols[k::threads], dtype=np.int64)
+        # Open bounds of this thread's columns: [0] the lower, [1] the upper.
+        todo = np.ones((2, mine.size), dtype=bool)
         cost = np.zeros(N)
         idx = np.arange(N, dtype=np.int32)
-        for sense in (+1.0, -1.0):
-            for j in todo[sense]:
-                if infeasible[0]:
-                    return
-                if (sense > 0 and j in done_lo) or (sense < 0 and j in done_hi):
-                    continue
-                left = deadline - time.perf_counter()
-                if left <= 0.0:
-                    return
-                cost[:] = 0.0
-                cost[j] = sense
-                h.changeColsCost(N, idx, cost)
-                # Offset from the accumulated run time (see ``_NodeLP.solve``): with
-                # ``time_limit = left`` every probe after this thread's total passed
-                # ``left`` ended at once and was skipped.
-                h.setOptionValue("time_limit", h.getRunTime() + float(left))
-                h.run()
-                counts[k] += 1
-                st = h.getModelStatus()
-                if st == hs.HighsModelStatus.kInfeasible:
-                    infeasible[0] = True
-                    return
-                if st != hs.HighsModelStatus.kOptimal:
-                    unsolved[k] += 1
-                    continue
-                v = sense * h.getInfo().objective_function_value
-                pad = _OBBT_MARGIN * (1.0 + abs(v))
-                if sense > 0:
-                    nl[j] = max(nl[j], v - pad)
-                else:
-                    nu[j] = min(nu[j], v + pad)
-                # Filtering: a column at its bound in this LP point cannot move
-                # that bound further.
-                x = np.asarray(h.getSolution().col_value)[: lb.size]
-                for jj in mine:
-                    if x[jj] <= nl[jj] + 1e-9:
-                        done_lo.add(int(jj))
-                    if x[jj] >= nu[jj] - 1e-9:
-                        done_hi.add(int(jj))
+        x: Optional[np.ndarray] = None
+        while todo.any():
+            if infeasible[0] or (stop is not None and stop.is_set()):
+                return
+            # Greedy order (Gleixner et al. 2017, SCIP's ``prop/obbt``): next, the
+            # open bound nearest the last LP point, relative to the column's width, so
+            # the warm start is close to the new optimum. Before the first LP point,
+            # the first open bound.
+            if x is None:
+                side, pos = np.argwhere(todo)[0]
+            else:
+                xm = x[mine]
+                w = np.maximum(nu[mine] - nl[mine], 1e-9)
+                d = np.stack(((xm - nl[mine]) / w, (nu[mine] - xm) / w))
+                d[~todo] = np.inf
+                side, pos = np.unravel_index(int(np.argmin(d)), d.shape)
+            todo[side, pos] = False
+            j = int(mine[pos])
+            sense = 1.0 if side == 0 else -1.0
+            left = deadline - time.perf_counter()
+            if left <= 0.0:
+                return
+            cost[:] = 0.0
+            cost[j] = sense
+            h.changeColsCost(N, idx, cost)
+            # Offset from the accumulated run time (see ``_NodeLP.solve``): with
+            # ``time_limit = left`` every probe after this thread's total passed
+            # ``left`` ended at once and was skipped.
+            h.setOptionValue("time_limit", h.getRunTime() + float(left))
+            h.run()
+            counts[k] += 1
+            st = h.getModelStatus()
+            if st == hs.HighsModelStatus.kInfeasible:
+                infeasible[0] = True
+                return
+            if st != hs.HighsModelStatus.kOptimal:
+                unsolved[k] += 1
+                continue
+            v = sense * h.getInfo().objective_function_value
+            pad = _OBBT_MARGIN * (1.0 + abs(v))
+            if sense > 0:
+                nl[j] = max(nl[j], v - pad)
+            else:
+                nu[j] = min(nu[j], v + pad)
+            # Filtering: a column at its bound in this LP point cannot move
+            # that bound further.
+            x = np.asarray(h.getSolution().col_value)[: lb.size]
+            xm = x[mine]
+            todo[0] &= ~(xm <= nl[mine] + 1e-9)
+            todo[1] &= ~(xm >= nu[mine] - 1e-9)
 
     workers = [threading.Thread(target=work, args=(k,)) for k in range(threads)]
     for w in workers:
@@ -516,11 +752,15 @@ def search(
     stats: Optional[dict] = None,
     refute_nodes: int = 60,
     refute_share: float = 0.25,
+    stop: Optional[threading.Event] = None,
 ) -> Optional[np.ndarray]:
     """Run FBBT, OBBT and the dive; return the first point ``complete`` accepts.
 
     ``complete(lb, ub, x_lp)`` is handed the FBBT box with the integers fixed and
     propagated, and the node's LP point; it returns a verified point or ``None``.
+    ``stop``, when set, ends the search at its next OBBT LP or node, with
+    ``stats["reason"] = "stopped"``; a call already running (the spec build, one
+    refutation, one completion) finishes first.
     """
     from discopt._optional_highs import require_highspy
     from discopt._repr_cache import readonly_model_repr
@@ -578,10 +818,10 @@ def search(
     obbt_deadline = t1 + obbt_share * max(left, 0.0)
     stats["obbt_lps"] = 0
     for rd in range(obbt_rounds):
-        if not cols.size or time.perf_counter() >= obbt_deadline:
+        if not cols.size or time.perf_counter() >= obbt_deadline or _stopped(stop):
             break
         rstats: dict = {}
-        ob = obbt_round(node_lp, lb, ub, cols, obbt_deadline, threads, rstats)
+        ob = obbt_round(node_lp, lb, ub, cols, obbt_deadline, threads, rstats, stop)
         stats["obbt_lps"] += rstats.get("obbt_lps", 0)
         stats["obbt_unsolved"] = stats.get("obbt_unsolved", 0) + rstats.get("obbt_unsolved", 0)
         if ob is None:
@@ -602,6 +842,9 @@ def search(
 
     stack: list = [(lb, ub, None)]
     while stack and nodes < max_nodes and time.perf_counter() < deadline:
+        if _stopped(stop):
+            stats["reason"] = "stopped"
+            break
         lo, hi, basis = stack.pop()
         rr = node_lp.propagate(lo, hi, deadline)
         if rr is None:
@@ -654,12 +897,13 @@ def search(
                     ra[:n0] = np.maximum(ra[:n0], rs[0][:n0])
                     rb[:n0] = np.minimum(rb[:n0], rs[1][:n0])
                 left = deadline - time.perf_counter()
-                verdict, _, rn = refute_box(
+                verdict, rn = refute_assignment(
                     refuter,
                     ra,
                     rb,
                     time.perf_counter() + refute_share * max(left, 0.0),
                     refute_nodes,
+                    stats,
                 )
                 stats["refute_nodes"] = stats.get("refute_nodes", 0) + rn
                 if verdict == "refuted":

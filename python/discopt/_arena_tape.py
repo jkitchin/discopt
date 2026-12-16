@@ -62,6 +62,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from array import array
 from typing import Any, Optional
 
 import numpy as np
@@ -356,7 +357,64 @@ def _arena_sum_of_squares(prog: _Program, root: int) -> bool:
     return True
 
 
-def _mark_needed(prog: _Program, roots: Any) -> tuple[np.ndarray, dict[int, list[tuple[int, int]]]]:
+class _Chains:
+    """Every additive chain's flattened ``(sign, leaf)`` list, in flat arrays (#2293).
+
+    :func:`_mark_needed` records one chain per row on a time-discretized model,
+    and the whole record lives through the chunked build. As a ``dict`` of lists
+    of ``(sign, leaf)`` tuples it cost ~450 B a row (~100 MiB on #2293's 229,376
+    nonlinear rows, measured with ``tracemalloc``); here it is a leaf id and a
+    sign byte per leaf, an offset per chain and an ``int32`` slot per arena node.
+    The content, and the order chains and leaves are visited in, are exactly the
+    dict's: chains in the order :func:`_mark_needed` found them, leaves
+    left-to-right.
+    """
+
+    __slots__ = ("_slot", "_roots", "_ptr", "_leaf", "_sign")
+
+    def __init__(self, n: int) -> None:
+        self._slot = np.full(n, -1, dtype=np.int32)
+        self._roots = array("q")
+        self._ptr = array("q", [0])
+        self._leaf = array("q")
+        self._sign = array("b")
+
+    def add(self, root: int, leaves: list[tuple[int, int]]) -> None:
+        self._slot[root] = len(self._roots)
+        self._roots.append(root)
+        for sign, leaf in leaves:
+            self._sign.append(sign)
+            self._leaf.append(leaf)
+        self._ptr.append(len(self._leaf))
+
+    def __len__(self) -> int:
+        return len(self._roots)
+
+    def get(self, i: int) -> Optional[Any]:
+        """Chain *i*'s ``(sign, leaf)`` pairs, left to right, or ``None``."""
+        c = int(self._slot[i])
+        if c < 0:
+            return None
+        lo, hi = self._ptr[c], self._ptr[c + 1]
+        return zip(self._sign[lo:hi], self._leaf[lo:hi])
+
+    def roots(self) -> np.ndarray:
+        """Chain roots, in the order they were found."""
+        return np.frombuffer(self._roots, dtype=np.int64) if len(self._roots) else _EMPTY_I64
+
+    def lengths(self) -> np.ndarray:
+        """Leaves per chain, aligned with :meth:`roots`."""
+        return np.diff(np.frombuffer(self._ptr, dtype=np.int64))
+
+    def leaves(self) -> np.ndarray:
+        """Every chain's leaves, concatenated in :meth:`roots` order."""
+        return np.frombuffer(self._leaf, dtype=np.int64) if len(self._leaf) else _EMPTY_I64
+
+
+_EMPTY_I64 = np.zeros(0, dtype=np.int64)
+
+
+def _mark_needed(prog: _Program, roots: Any) -> tuple[np.ndarray, _Chains]:
     """The backward pass of :func:`lower`: which nodes are materialised, and the chains.
 
     Walks *backwards* from the roots marking which nodes are actually reachable
@@ -370,7 +428,7 @@ def _mark_needed(prog: _Program, roots: Any) -> tuple[np.ndarray, dict[int, list
     op, a, b = prog.op, prog.a, prog.b
 
     needed = np.zeros(n, dtype=bool)
-    chains: dict[int, list[tuple[int, int]]] = {}
+    chains = _Chains(n)
     for r in roots:
         needed[r] = True
 
@@ -381,7 +439,7 @@ def _mark_needed(prog: _Program, roots: Any) -> tuple[np.ndarray, dict[int, list
         if o == OP_ADD or o == OP_SUB:
             ch = _chain_leaves(prog, i)
             if ch is not None:
-                chains[i] = ch
+                chains.add(i, ch)
                 for _, leaf in ch:
                     needed[leaf] = True
                 continue
@@ -395,9 +453,7 @@ def _mark_needed(prog: _Program, roots: Any) -> tuple[np.ndarray, dict[int, list
     return needed, chains
 
 
-def _lower_node(
-    prog: _Program, i: int, chains: dict[int, list[tuple[int, int]]], cache: list, E: Any
-) -> None:
+def _lower_node(prog: _Program, i: int, chains: _Chains, cache: list, E: Any) -> None:
     """The forward step of :func:`lower` for one needed node: set ``cache[i]``.
 
     Leaves ``cache[i]`` as ``None`` where the node is unsupported. Every operand
@@ -725,7 +781,7 @@ CHUNK_ROWS = 1024
 
 
 def _operand_csr(
-    prog: _Program, needed: np.ndarray, chains: dict[int, list[tuple[int, int]]]
+    prog: _Program, needed: np.ndarray, chains: _Chains
 ) -> tuple[np.ndarray, np.ndarray]:
     """``(ptr, idx)``: each needed node's operands as :func:`_lower_node` reads them.
 
@@ -733,12 +789,11 @@ def _operand_csr(
     unary or function node reads ``a``; a binary node reads ``a`` and ``b``; a
     leaf or unsupported node reads nothing. Only what lowering reads is an edge:
     an edge the tape does not have would be counted as a reference POUNCE never
-    sees (:func:`plan_chunks`). Repeats are kept. Built with numpy except for the
-    chains, which are already Python lists.
+    sees (:func:`plan_chunks`). Repeats are kept. Built with numpy throughout.
     """
     n = prog.n
     op, a, b = prog.op, prog.a, prog.b
-    chain_ids = np.fromiter(chains.keys(), dtype=np.int64, count=len(chains))
+    chain_ids = chains.roots()
     is_chain = np.zeros(n, dtype=bool)
     is_chain[chain_ids] = True
     is_sum = needed & (op == OP_SUMOVER)
@@ -750,7 +805,7 @@ def _operand_csr(
     cnt = reads_a.astype(np.int64) + reads_b
     cnt[is_sum] = sum_len[is_sum]
     if len(chains):
-        cnt[chain_ids] = [len(ch) for ch in chains.values()]
+        cnt[chain_ids] = chains.lengths()
     ptr = np.zeros(n + 1, dtype=np.int64)
     np.cumsum(cnt, out=ptr[1:])
     idx = np.empty(int(ptr[-1]), dtype=np.int64)
@@ -767,8 +822,11 @@ def _operand_csr(
         idx[np.repeat(ptr[s], lens) + within] = prog._args_flat[
             np.repeat(prog._args_ptr[s], lens) + within
         ]
-    for i, ch in chains.items():
-        idx[ptr[i] : ptr[i + 1]] = [leaf for _, leaf in ch]
+    if len(chains):
+        lens = chains.lengths()
+        total = int(lens.sum())
+        within = np.arange(total, dtype=np.int64) - np.repeat(np.cumsum(lens) - lens, lens)
+        idx[np.repeat(ptr[chain_ids], lens) + within] = chains.leaves()
     return ptr, idx
 
 
@@ -778,7 +836,7 @@ def plan_chunks(
     con_ids: list[int],
     linear: dict[int, Any],
     target_rows: int = CHUNK_ROWS,
-    marked: Optional[tuple[np.ndarray, dict[int, list[tuple[int, int]]]]] = None,
+    marked: Optional[tuple[np.ndarray, _Chains]] = None,
 ) -> Optional[tuple[list[range], np.ndarray, np.ndarray]]:
     """Cut the rows into chunks that ``NlProblemBuilder`` builds exactly as one call does.
 

@@ -2136,19 +2136,19 @@ class _Builder:
         out = None if self.skip_convex_lift else self._try_convex_lift(node)
         # #2421: under ``skip_convex_lift`` the producer still asks which nodes the
         # cold build WOULD lift (an exact OA lift the native kernel does not have).
-        lift_certified = (
-            out is None
-            and self.record_lift_cols
-            and self.skip_convex_lift
-            and self._lift_certificate(node) is not None
-        )
+        ask_lift = out is None and self.record_lift_cols and self.skip_convex_lift
         if out is None:
             out = self._rep_impl(node)
-        if lift_certified and out.const == 0.0 and len(out.coeffs) == 1:
+        # The certificate (a DCP walk, then an interval Hessian) only matters for a
+        # node relaxed to one aux column, so it is asked for only then. It adds no
+        # column or row, so asking after ``_rep_impl`` changes nothing else. Asked of
+        # every node it was 6.9 s of a 12.1 s profiled spec build on
+        # gastrans582_cool12 (8171 calls; ``performance-plan.md`` section 164).
+        if ask_lift and out.const == 0.0 and len(out.coeffs) == 1:
             # The node is one atom's aux (``sqrt(sum of squares)``); a sum the cold
             # build lifts is relaxed term by term here, by its own terms.
             ((j, cj),) = out.coeffs.items()
-            if cj == 1.0:
+            if cj == 1.0 and self._lift_certificate(node) is not None:
                 self.lift_certified_cols.add(int(j))
                 forms = self._norm_forms(node)
                 if forms is not None:

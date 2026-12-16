@@ -1616,9 +1616,30 @@ impl PyModelRepr {
     /// `chain.refused` set) when the model carries complementarity relations:
     /// those reference variable indices outside `ModelRepr`, which this pass
     /// renumbers.
-    #[pyo3(signature = (max_sweeps=4))]
-    fn substitute(&self, max_sweeps: usize) -> PyResult<(PyModelRepr, PySubstitutionChain)> {
-        use discopt_core::presolve::substitute_to_fixpoint;
+    ///
+    /// `time_limit` (seconds) bounds the build: a sweep that would start after it
+    /// does not run, and the chain so far is returned (an exact reduction too).
+    ///
+    /// `nonlinear_affine` also eliminates, by an affine map, a column that occurs
+    /// inside a nonlinear term, and `bound_fixed` a column whose bounds coincide
+    /// (`SubstOptions`). Both are exact; the first widens interval enclosures, so
+    /// pass it only for a model that is evaluated, never relaxed: the continuous
+    /// NLP of a MINLP with its integers fixed.
+    #[pyo3(signature = (max_sweeps=4, time_limit=None, nonlinear_affine=false, bound_fixed=false))]
+    fn substitute(
+        &self,
+        py: Python<'_>,
+        max_sweeps: usize,
+        time_limit: Option<f64>,
+        nonlinear_affine: bool,
+        bound_fixed: bool,
+    ) -> PyResult<(PyModelRepr, PySubstitutionChain)> {
+        use discopt_core::presolve::{substitute_to_fixpoint_with, SubstOptions};
+
+        let opts = SubstOptions {
+            nonlinear_affine,
+            bound_fixed,
+        };
 
         if !self.complementarities.is_empty() {
             return Ok((
@@ -1642,8 +1663,25 @@ impl PyModelRepr {
             ));
         }
 
-        let (models, chain) = substitute_to_fixpoint(&self.inner, max_sweeps);
-        let reduced = models.last().expect("seeded with the input model").clone();
+        let deadline = time_limit
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .map(|t| std::time::Instant::now() + std::time::Duration::from_secs_f64(t));
+        let inner = &self.inner;
+        let (mut models, chain) =
+            py.allow_threads(|| substitute_to_fixpoint_with(inner, max_sweeps, deadline, opts));
+        // Postsolve reads only each model's variable table (`postsolve_point`):
+        // the intermediates come back slim, and the chain keeps a slim copy of the
+        // final model too, so no model is held whole twice (MINLPLib
+        // acopf_caseactivsg25k_qcqp peaked at 5.7 GB this way, 3.9 GB unreduced).
+        let reduced = models.pop().expect("seeded with the input model");
+        models.push(ModelRepr {
+            arena: discopt_core::expr::ExprArena::new(),
+            objective: discopt_core::expr::ExprId(0),
+            objective_sense: reduced.objective_sense,
+            constraints: Vec::new(),
+            variables: reduced.variables.clone(),
+            n_vars: reduced.n_vars,
+        });
         Ok((
             PyModelRepr {
                 n_builder_constraints: 0,
@@ -1746,6 +1784,8 @@ impl PySubstitutionChain {
             d.set_item("pivots_rejected", st.pivots_rejected)?;
             d.set_item("growth_rejected", st.growth_rejected)?;
             d.set_item("ineligible_rejected", st.ineligible_rejected)?;
+            d.set_item("residuals_dropped", st.residuals_dropped)?;
+            d.set_item("rows_cancelled", st.rows_cancelled)?;
             d.set_item("infeasible_detected", st.infeasible_detected)?;
             d.set_item("aborted", st.aborted.clone())?;
             out.append(d)?;
@@ -1777,6 +1817,11 @@ impl PySubstitutionChain {
                     rd.set_item("kind", "affine")?;
                     rd.set_item("source_block", source_block)?;
                     rd.set_item("coeff", coeff)?;
+                    rd.set_item("offset", offset)?;
+                }
+                discopt_core::presolve::SubstDef::Linear { ref terms, offset } => {
+                    rd.set_item("kind", "linear")?;
+                    rd.set_item("terms", terms.clone())?;
                     rd.set_item("offset", offset)?;
                 }
             }

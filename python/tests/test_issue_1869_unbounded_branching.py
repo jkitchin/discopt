@@ -61,9 +61,38 @@ def test_flag_off_drains_unresolved(name, monkeypatch):
     monkeypatch.setenv(FLAG, "0")
     monkeypatch.setenv("DISCOPT_RLT_STRIP_RETRY", "0")
     monkeypatch.setenv("DISCOPT_DEFINED_VARS", "0")
+    # The presolve-apply route substitutes haverly's defined columns away and the
+    # reduced model certifies, so it is pinned off as well.
+    monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
+    # #2581's tolerance-widened re-solve resolves the uncertified nodes of this dead
+    # end (haverly: 7 re-solves, all bounded, certifying -400; see the test below),
+    # so it is pinned off too.
+    monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "0")
     r = _solve(name)
     assert not r.gap_certified
     assert r.termination == "unresolved", r.termination
+
+
+def test_widened_resolve_certifies_the_dead_end(monkeypatch):
+    """#2581: on the same pinned Python tree, the Farkas margin's one-time re-solve
+    on the tolerance-widened box gives the dead end's uncertified node LPs a bound
+    (each one is feasible there, so none was empty), and the search completes with a
+    bound that does not cross the oracle."""
+    import discopt._relax.mccormick_lp as ML
+
+    for k in ("DISCOPT_NATIVE_SPATIAL_KERNEL", FLAG, "DISCOPT_RLT_STRIP_RETRY"):
+        monkeypatch.setenv(k, "0")
+    monkeypatch.setenv("DISCOPT_DEFINED_VARS", "0")
+    monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
+    monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "1")
+    ML.TOLERANCE_WIDEN_OUTCOMES.clear()
+    r = _solve("haverly")
+    opt = OPTIMA["haverly"]
+    # The probe fired: the re-solve ran and bounded the nodes.
+    assert ML.TOLERANCE_WIDEN_OUTCOMES["bounded"] > 0, dict(ML.TOLERANCE_WIDEN_OUTCOMES)
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.bound, r.termination)
+    assert r.objective == pytest.approx(opt, rel=1e-4, abs=1e-6)
+    assert r.bound <= opt + 1e-4 * max(1.0, abs(opt))
 
 
 def test_rlt_strip_retry_alone_certifies_haverly(monkeypatch):

@@ -642,6 +642,7 @@ def train(
     # model (that is what the evaluator-cache fingerprint keys on and what both
     # backends read), rather than as a ctor kwarg only the JAX evaluator accepts.
     model._gauss_newton_hessian = bool(gauss_newton)
+    model._gauss_newton_auto = False
     evaluator = make_evaluator(model)
     if x0 is None:
         lb, ub = evaluator.variable_bounds

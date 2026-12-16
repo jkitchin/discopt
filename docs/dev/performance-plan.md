@@ -21797,3 +21797,1597 @@ continuous kernel-routed MINLPLib instances that end with a primal gap at 30 s
 (SP-0), plus tricp: 2 reps, 0 wrong, certified 1 -> 1, incumbents better on 5
 rows and worse on 9 of 90 (the extra NLPs take seed time). Kill criterion
 (no instance gained, incumbents not better) fired; not shipped.
+
+## 149. Parity phase 1: a seedless kernel on integer models (falsified, 2026-12-13)
+
+The SCIP-parity scoreboard (#2545) lists 32 losses where SCIP finds a point at
+30 s and discopt does not: 22 end with "Native kernel: no verified seed on an
+integer model and the kernel phases' budget is spent; Python tree", and 10 with
+no search started. Hypothesis: the seed requirement starves the main kernel
+tree, which would find points on these models if allowed to run seedless.
+
+### 149.1 The seed rule is a time rule, not a soundness guard
+
+`_kernel_seed_gate_enabled` (`solver.py:2387`, under `DISCOPT_KERNEL_REAL_POW`)
+does not refuse the kernel. Since section 123.4 an integer model with no
+verified seed already gets a capped *unseeded* kernel trial, kept if it
+certifies or has an incumbent. The trial and the root probe share one slice,
+`_KERNEL_SEED_BUDGET_FRAC` (0.5) of the time left when the route starts
+(`solver.py:4995`). The log line above means that slice was spent before the
+trial began (`solver.py:5356`). Nothing about soundness depends on it, so the
+lever was open. On these models the slice is spent because heuristics-first
+(section 147; up to about 18 s of a 30 s limit with the #2491 extension) runs
+first, so the route starts at about 23 s.
+
+### 149.2 Entry experiment
+
+The 31 instances of the two lists, less ex7_3_6, product2, prolog,
+sepasequ_convent and waste (phase-3 items), at 30 s, gap 1e-4, 1 rep per arm, arms interleaved per instance, 3 jobs, load 6 to 10,
+tree `0928582ac` (asserted by `discopt.__file__`). Incumbents were
+independently verified against the `.nl`; bounds were checked against
+`minlplib.solu`. The arms:
+
+- `base` :: the default.
+- `noext` :: `DISCOPT_HEUR_FIRST_EXTEND=0`.
+- `noext_frac1` :: no extension, and the kernel slice set to all the time
+  left (`_KERNEL_SEED_BUDGET_FRAC = 1.0`).
+- `nohf_frac1` :: no heuristics-first, and the full slice for the kernel.
+- `nohf` :: `DISCOPT_HEUR_FIRST=0`.
+
+The kill criterion: fewer than 5 more instances with a point than `base`, or
+any wrong result.
+
+The results, as instances with a verified point, of 31:
+
+- `base` :: 4 (gastrans582_warm31_95, hvb11, nd_netgen-3000-1-1-b-b-ns_7,
+  portfol_robust200_03).
+- `noext` :: 4 (adds crudeoil_lee3_07, loses portfol_robust200_03).
+- `noext_frac1` :: 3.
+- `nohf_frac1` :: 1 (hvb11, from `early_primal`).
+- `nohf` :: 1.
+
+(The phase-0 scoreboard's 7 of 31 counts a point in any of 3 reps. This is
+1 rep, at higher load.)
+
+There were 0 wrong results, 0 certified, and 155 of 155 runs completed.
+
+**The probe fired.** `KERNEL_SEED_GATE_STATS` in `nohf_frac1`: 22 trial
+entries, 1 skipped, 21 run, 21 declined. The seedless kernel ran on 21 integer
+instances with about 13 to 15 s each and found an incumbent on none. (In
+`base` all 22 entries were skipped, which is the log line.) On beuster the
+kernel trial with about 20 s found nothing, while SCIP has a point at 0.49 s.
+
+**Verdict: killed.** Every point discopt gets on this set comes from
+heuristics-first (tree-polished) or `early_primal`. Removing heuristics-first
+to fund the kernel loses 3 of 4 points. Shortening it (`noext`) is a wash.
+The gap is a primal-heuristic gap (SCIP's first points come from its
+heuristics before or at the root), not a time-allocation gap in the kernel
+route. No flag was added.
+
+Commands (run data in the session scratchpad, not the repo): `drive.py
+targets.txt base,noext,noext_frac1,nohf_frac1,nohf 1 30 3 <tree> entry.jsonl`;
+`analyze_arms.py` (points, wrong results against `.solu`) and `gate_tally.py`
+(probe counts).
+
+## 150. Parity phase 2: a stall clock over the whole native seed (falsified, 2026-12-13)
+
+**Target.** The setup cost on seven small models where SCIP finishes in 0.02 to
+0.8 s and discopt takes 3 to 18 s: ex5_3_2, st_m2, gastrans,
+pooling_bental4stp, tln5, nvs05 and genpooling_lee1.
+
+**Entry measurement.** Each run was profiled with cProfile from `Model.solve`
+to the first main-search entry. Settings: 3 reps, 30 s, the worktree at
+`0928582ac`, `discopt.__file__` asserted, load 4.5 to 13.9. All 21 runs went
+to the native kernel and certified. Search start, over the 3 reps:
+
+- ex5_3_2 :: 2.8 to 3.1 s. Of that, the seed takes 2.3 s; its best point
+  comes 0.03 s in.
+- st_m2 :: 3.7 s; the seed takes 2.7 s, and its best point comes 0.03 s in.
+- pooling_bental4stp :: 3.1 s; the seed takes 2.5 s, and its best point
+  comes 0.58 s in.
+- genpooling_lee1 :: 13.0 s. The seed takes the full 12.0 s
+  (`_NATIVE_SEED_HEURISTIC_S`). Its best point comes 0.07 s in, and then 216
+  enumeration sub-NLPs produce 151 more candidates, none of them better.
+- gastrans :: 4.3 s; most of it is 2.2 s in the heuristics-first phase.
+- nvs05 :: 4.9 s; 2.7 s of it is in the heuristics-first phase.
+- tln5 :: 5.8 s, of which 4.9 s is the #1940 lifted-MILP race slice. That is
+  a route decision.
+
+The spread across reps is at most 0.34 s on every instance.
+
+On the first four the seed keeps pulling candidates long after its best
+point, and both of its stops miss:
+
+- The root-attained stop (#2421, rtol 1e-9) needs a root gap that is closed,
+  and here the gaps are 10 to 72%.
+- The #2430 stall stop lives only inside `continuous_multistart`.
+- The integer sub-NLP enumeration has no stall stop at all.
+
+**Hypothesis.** It was written before any change.
+`DISCOPT_KERNEL_SEED_WIDE_STALL`, default OFF, applies #2430's rule to every
+source of the seed. A source may not start once the seed's best verified
+value has gone `max(floor, t_imp - t_enter)` without a relative improvement
+above 1e-6. The same check applies to each combination of the enumeration. A
+source that has started keeps its own deadline. The rule is off under
+`deterministic`.
+
+This should move search start earlier by at least 1 s median over the seven,
+with outcomes unchanged. Kill it if the median saving is under 1 s at a floor
+where the panel is cert-clean, or if the panel at the chosen floor is not
+cert-clean.
+
+**Floor sweep.** 1 rep at 30 s, arms interleaved, search start OFF versus ON:
+
+- Floors 0.5, 1 and 2 s :: genpooling_lee1 goes from 12.7 to 1.3, 1.8 and
+  2.8 s. At 0.5 s st_m2 goes from 3.0 to 1.0 s. Nothing else moves.
+  - On ex5_3_2 and pooling the time is spent inside consensus and the
+    continuous multistart. Both start before a 0.25 s or longer clock closes.
+- Floor 0.1 s :: ex5_3_2 goes from 2.6 to 0.4 s, pooling_bental4stp from 2.8
+  to 0.6 s, and kall_diffcircles_9 from 3.8 to 0.6 s. Final objectives are
+  unchanged at 1e-4 on these and on the instances that 132.2 found sensitive:
+  kall_circles_c8a, kall_diffcircles_9, pooling_adhya1stp and ex14_1_7.
+- So only at 0.1 s does the median over the seven reach about 2 s. At 0.5 s
+  it is 0, because only st_m2 and genpooling_lee1 move. gastrans, nvs05 and
+  tln5 have no seed cost at any floor.
+
+**Section-5 panel at floor 0.1 s.** `flag_onoff_corpus_panel.py --time-limit
+30 --jobs 2`, ON versus OFF, 136 instances. The population was the in-repo
+corpus, the seven, and 132.2's continuous class: pooling_adhya*,
+kall_circles_c*, kall_diffcircles_*, wastewater*, waterund*, st_rv9,
+himmel16, orth_d3m6 and orth_d3m6_pl. Results:
+
+- 261 incumbent feasibility checks, 0 errors.
+- Certified 93 to 92: gained none, lost **ex14_1_7**.
+  - OFF found the optimum 4.0e-8 and certified in 1 node and 1.5 s.
+  - ON kept the seed value 0.135 and ran 54,156 nodes to the time limit.
+  - Load at that row was 8.8.
+  - This is 132.2's own count-rule example, whose optimum comes from the
+    multistart's 26th start. ON, the clock closed before the multistart
+    began.
+- Over the 92 certified in both arms the flag helped otherwise: wall 278.8 to
+  229.7 s, SGM 1.665 to 1.363 s. The 13 rows whose wall moved by more than
+  2 s are all faster ON:
+  - genpooling_lee1 17.9 to 6.3 s;
+  - nvs09 5.8 to 0.5 s;
+  - st_m2 3.1 to 1.1 s;
+  - ex5_3_2 3.0 to 0.9 s.
+- On the seven, node counts were unchanged except tln5 (9034 vs 9096, run to
+  run), and every one certified in both arms.
+
+**The loss does not reproduce at moderate load.** ex14_1_7 was run 3 more
+reps at floors 0.1 and 0.5, interleaved with OFF, at load 4.3 to 5.2, and 3
+more under six busy loops (load 5.8 to 6.3). It certified in 1 node in all
+18 runs. The rule is a wall-clock rule with a 0.1 s floor. Whether the
+multistart starts depends on how long the earlier sources take, so the
+outcome moves with machine load. One panel row was enough to show it.
+
+**Verdict: killed.** Both arms of the criterion fire:
+
+- At 0.1 s the panel is not cert-clean (section 5 bar 1).
+- At 0.5 s and above, which do not cut the multistart, the median saving
+  over the seven is 0.
+
+The flag and its implementation were not shipped. The setup cost on the
+seven is three different things:
+
+- the seed's continuous search (ex5_3_2, st_m2, pooling);
+- the heuristics-first phase (gastrans, nvs05);
+- a route slice (tln5).
+
+No single general rule removes all three. What the panel does show is
+measured but not shipped: with a 0.5 s or longer floor, the integer
+enumeration's stall stop is the only part that acts (genpooling_lee1, 12 s
+saved). On these seven that is one instance, which is below this phase's bar.
+
+Commands (run data in the session scratchpad, not the repo):
+
+- `setup_probe.py` and `run_entry.py` :: the profiled entry measurement.
+- `seed_trace.py` :: every verified seed candidate, with its time and source.
+- `ab.py <tree> <out> <reps> <floors> <names>` :: the interleaved floor sweep.
+- `flag_onoff_corpus_panel.py --flag DISCOPT_KERNEL_SEED_WIDE_STALL` :: the
+  panel. The implementation diff is kept with the run data.
+
+## 151. Parity phase 3: an exit-gate refusal erased a proof and a point (2026-12-13)
+
+Phase 3 targeted five instances where SCIP returns a point or a proof and discopt
+returned neither: `ex7_3_6`, `product2`, `prolog`, `sepasequ_convent` and `waste`.
+Each was reproduced at 30 s on `8c0b05e4f` before any change. Two of them share one
+class. The other three are different problems and are recorded here, not fixed.
+
+### 151.1 The class: the 1e-4 search arbiter and the 1e-6 exit gate disagree
+
+The tree accepts an incumbent at the search's 1e-4 row arbiter. The #1659 exit gate
+judges the reported point at 1e-6, and `Model.solve` withdraws a refused point that no
+repair verifies (#1775 G6.2). Withdrawal cost two things it should not have.
+
+- **The proof (`ex7_3_6`, `=inf=`).**
+  - The root batch is rigorously infeasible.
+  - The #2436 trivial point violates a row by 6.5e-5, so the #467 sub-bug #3 discard
+    (also at 1e-4) keeps it.
+  - The exit gate refuses it, and the withdrawal reported `unknown`.
+  - With `DISCOPT_TRIVIAL_PRIMAL=0` the same build reports a certified `infeasible`
+    in 1 node.
+- **The point (`sepasequ_convent`).**
+  - Incumbents 491.499, 489.082, 483.84 and 472.95 arrived in turn.
+  - The last is below the instance's best known dual bound of 481.12. It is refused at
+    row 172 by 8.9e-6 and withdrawn, so the solve returns `time_limit` with no point.
+
+Fixes. Neither moves a bound or a search decision, and no relaxation is touched.
+
+- The route marks `spatial/root_proved_empty` when the refused point is withdrawn and:
+  - the root batch was infeasible-masked,
+  - the tree held no finite incumbent when that was decided (see below),
+  - no fathom was non-rigorous,
+  - the tree was exhausted with proof.
+
+  The withdrawal then reports `infeasible`, certified. A point the #1537 repair verified
+  is still kept, so a verified feasible point always wins over the proof.
+- The tree keeps the best incumbent that cleared the exit gate, checked once per distinct
+  incumbent at the end of each iteration. It is reported when the final one is refused.
+  The tree's incumbent only improves, so the fallback is no better than the refused
+  point. It is reported `feasible` and never certified (see below).
+  `DISCOPT_EXIT_VERIFIED_FALLBACK=0` is the opt-out, an A/B lever rather than a
+  graduation candidate.
+
+Two corrections from review (#2548), made before merge:
+
+- **The first version could certify a feasible model infeasible.** The root mask
+  `node_infeasible_mask` does not hold only emptiness proofs. It also holds
+  incumbent-cutoff fathoms:
+  - the cutoff-box intersection,
+  - cutoff-aware in-tree FBBT,
+  - per-node probing and OBBT,
+  - per-node DBBT.
+
+  These prove only "nothing better than the incumbent". That is enough for the #467
+  discard, which is unchanged. It is not a proof of infeasibility once that incumbent
+  is withdrawn. Reproduced on the first version:
+  - the model is min `x` with `x*y >= 4`, `x` in [-1, 4] and `y` in [-1, 2], so the
+    optimum is 2 at (2, 2);
+  - the warm start is (1.99999, 2), which misses the row by 2e-5;
+  - the cutoff `x <= 1.99999` empties the root by FBBT;
+  - with the exit polish failing, the solve returned a certified `infeasible`.
+
+  The flag now also requires that the tree held no finite incumbent when the root mask
+  was decided. Incumbents are never removed from the tree, so an empty slot then means
+  no site had a cutoff. The same model now returns `unknown`, uncertified.
+  `ex7_3_6` still certifies, because its trivial point arrives at the end of the root,
+  after the mask.
+- **The fallback was certifiable.** The tree pruned against the refused point's cutoff,
+  so its bound ignores the band between the refused and fallback objectives. The
+  fallback point is now never certified. On the regression model of the fallback test,
+  the first version reported `optimal`, certified.
+
+### 151.2 Measurement
+
+Base was `8c0b05e4f`, run from an archived copy with the same `_rust` build. Each arm
+asserted its `discopt.__file__`, and the fix arm also asserted a marker function.
+Arms were interleaved per instance, and every incumbent was checked with `verify_point`
+on a freshly parsed model.
+
+Five instances, 30 s, 3 reps (load 4.3 to 6.2):
+- `ex7_3_6` :: `unknown` 3/3 becomes `infeasible`, certified, 3/3. 1 node in both arms,
+  7.8 to 7.9 s.
+- `sepasequ_convent` :: `time_limit` with no point 3/3 becomes `feasible` 491.49905
+  (verified) 3/3. Bound 20.578 and 17 nodes in both arms.
+- `product2`, `waste`, `prolog` :: identical status, objective, bound and nodes in
+  every rep.
+
+In-repo corpus (`python/tests/data/minlplib_nl/`, 74 instances), 20 s, 1 rep, load 4.2
+to 6.0:
+- 208 executed checks.
+- 0 unverified incumbents.
+- 0 status changes.
+- Neither new arm fired.
+- On 60 certifying pairs, 59 have node count and objective exactly unchanged.
+- The exception is `cvxnonsep_psig30`, at the same objective. It is run-to-run spread,
+  not this change: 3 more interleaved reps gave 12523 nodes for base every time, against
+  12615, 12429 and 12523 for the fix. The panel's own base run gave 12615.
+
+### 151.3 Not fixed (diagnosis)
+
+- `prolog` :: The root LP is exactly unbounded over its double data (#1966). Boxing the
+  open upper bounds at 1e4 or 1e6 certifies 0 in about 1.2 s. The fix is a relaxation
+  that respects the budget row along the ray (RLT, per #1966), which is bound-changing
+  work for its own flag and panel.
+- `waste` :: The native kernel declines the open box: `_try_native_kernel_clamped`
+  returns `None` at the slab-floor screen, and open factors are off. The Python tree
+  reaches 3 nodes in 30 s. This is kernel coverage and root cost, not verification.
+- `product2` :: No rejected candidate appears on this build. The point is -2097.86 and
+  the bound is -2118.78 at 15 nodes. The phase-0 "rows violated by 4e4" premise did
+  not reproduce. The gap is search speed (a 24 s root).
+
+Scripts (run data in the session scratchpad): `panel.sh` / `panel_one.py` (interleaved
+A/B with `verify_point`), `analyze_corpus.py`, and `trace_decline.py` (where the kernel
+route returns `None`).
+
+## 152. Parity phase 4: root MILP cuts in the native spatial kernel (falsified, 2026-12-13)
+
+**Target.** Tree size on the ten instances where discopt runs far more nodes
+than SCIP: chakra, sporttournament14, tln5, tln6, carton7, carton9, ex1252a,
+crudeoil_pooling_ct2, crudeoil_pooling_ct4 and crudeoil_lee1_09.
+
+**Entry classification.** Settings: 30 s, the worktree at `2780f0e81`, SCIP
+10 roots with separators on and off. Each target was classed as (i) root gap,
+(ii) branching, (iii) primal or (iv) per-node cost:
+
+- (i), closable by MILP cuts :: sporttournament14, tln5, tln6,
+  crudeoil_pooling_ct2 and crudeoil_pooling_ct4.
+  - With its separators off, SCIP's root falls to or below ours on tln5, tln6
+    and sporttournament14.
+  - SCIP's own separators, run on discopt's kernel relaxation, recover SCIP's
+    root on tln5, tln6 and both crudeoil_pooling instances.
+- (i), base relaxation, plus (iii) :: carton7 and carton9.
+  - Our root is 26 and 30, against SCIP's 129 and 164; cuts close part of it.
+- (i), base relaxation, no integers :: chakra. Out of scope (section 102).
+- (iv) plus (ii) :: ex1252a. Its root is about 0 in both solvers.
+- (iv) plus (iii) :: crudeoil_lee1_09. All roots are 80.
+
+**Hypothesis.** It was written before any code. The native kernel separates
+no MILP cuts. Running the graduated NLP-BB root separators (#781: c-MIR,
+cover, GMI) on the kernel's real-box root relaxation, and appending the
+binding cuts as global fixed rows of the spec, raises every node's bound and
+shrinks the tree on the cut-sensitive targets. The cuts are valid at every
+node because they are implied by the root-box relaxation plus integrality,
+and the kernel only shrinks the box.
+
+Entry evidence: on our rows the in-house separators reproduce at least 50% of
+SCIP's cut gain on 5 of the 7 cut-sensitive targets.
+
+Kill if either holds:
+
+- the node count or time-to-certify does not improve on at least 3 targets
+  beyond the rep spread;
+- the corpus panel shows a soundness failure or a broad regression.
+
+A tighter root that does not shrink the tree counts as a kill (#727,
+`DISCOPT_CUT_INHERIT`).
+
+**Implementation.** `DISCOPT_KERNEL_ROOT_MILP_CUTS`, default OFF, is in
+`_relax/kernel_root_cuts.py` with a hook in `spatial_producer._attempt`. It
+runs up to 30 rounds and stops after 2 stalled rounds. Of the cuts, it keeps
+only those binding at the final LP point.
+
+The tests in `test_parity4_kernel_root_milp_cuts.py` passed (13 tests):
+
+- a differential bound test on 4 fixed boxes against a brute-force optimum;
+- feasible-point sampling with the lifted column at its true value;
+- OFF leaves the spec unchanged.
+
+Commit `a1b773845` holds the implementation and tests. The next commit
+reverts it.
+
+**What the separators did on the solver path** (one trace per target, flag
+ON):
+
+- sporttournament14 :: root 120 to 116.6 (max), 43 rows, 0.18 s.
+- tln5 :: 9.664 to 10.100, 22 rows, 0.02 s.
+- tln6 :: 14.691 to 15.000, 15 rows, 0.04 s.
+- carton7 :: 26.0 to 26.79, 10 rows, 0.31 s.
+- carton9 :: no gain, 0 rows. The entry probe's gain was on a different box.
+- crudeoil_pooling_ct2 :: 11513 to 11019 (max), 17 rows, 0.94 s.
+- crudeoil_pooling_ct4 :: 13904 to 13583 (max), 17 rows, 0.79 s.
+- crudeoil_lee1_09 :: declined by the scope check (no integer column, no
+  rows, or over the dense-size cap; which one was not recorded).
+
+Separation time is at most 0.94 s, so nothing below is setup cost.
+
+**A/B.** 3 reps, 60 s, the arms OFF and ON interleaved with the order
+alternating per rep, `discopt.__file__` and a branch marker asserted. Load
+was 3.3 to 6.4 throughout, one job at a time. Results as OFF versus ON:
+
+- tln6 :: certified 1/3 versus 3/3; wall 44.7 ± 26.6 s versus 7.89 ± 0.01 s;
+  nodes 52403, 52580, 25672 versus 10243, 10191, 10191. **The one win.**
+- crudeoil_pooling_ct4 (max, optimum 13241.5) :: uncertified in both. The
+  bound at 60 s is 13705.7, 13705.0, 13454.3 versus 13258.4 in all three, a
+  gap of 1.6 to 3.5% versus 0.13%.
+- tln5 :: certified 3/3 in both. Nodes about 9250 versus about 9626 (+4%),
+  wall 5.96 ± 0.02 s versus 6.43 ± 0.00 s. Slightly worse.
+- sporttournament14 :: uncertified in both, bound 97 in all reps. Nodes in
+  60 s about 59100 versus about 45000 (−24%): the 43 rows cost throughput
+  and buy nothing.
+- crudeoil_pooling_ct2 :: uncertified, the bound equal at 60 s (10296.7
+  versus 10296.6). Nodes 754 versus 656.
+- carton7 :: uncertified. The incumbents differ (410, 410, 394 versus 254,
+  274, 264), which is a primal effect. The bound is within run-to-run spread
+  (106.0 to 106.8 versus 102.2 to 107.6).
+- carton9, ex1252a, chakra, crudeoil_lee1_09 :: unchanged within spread.
+
+**Verdict: killed** by criterion (a), as pre-registered. Only tln6 improves
+its time-to-certify. crudeoil_pooling_ct4 closes its final gap but does not
+certify, so it does not count. sporttournament14 and tln5 move the wrong way
+on per-node cost. The corpus panel (criterion b) was not run: criterion (a)
+already decided the outcome.
+
+Following section 5, the retired flag leaves with its implementation: the
+PR that carries this section reverts `a1b773845`.
+
+**What the measurement says next.** The cuts help where they are few and
+sharp (tln6: 15 rows, root gap to SCIP closed from 0.53 to 0.22) and hurt
+where they are many and dense (sporttournament14: 43 rows, every node's LP
+pays for them and the bound does not move). A root-only cut set with no
+aging is the wrong shape for the kernel. The candidate follow-up is a kernel
+cut pool with HiGHS-style aging (`HighsCutPool`: a row not binding for k LP
+solves leaves the node LP). Its entry experiment is the sporttournament14
+throughput loss: with aging, ON must recover OFF's node rate while keeping
+the tln6 and ct4 gains.
+
+Commands (run data in the session scratchpad, not the repo):
+
+- `inhouse_cuts.py` :: the entry probe (our separators on our rows).
+- `trace_info.py <marker> names...` :: per-target separation info on the
+  solver path.
+- `ab.sh <reps> <tl> <out> names...` with `entry_one.py` :: the interleaved
+  A/B.
+- `look_ab.py <out>` :: the per-target summary above.
+
+## 153. Parity phase 5: the pre-start LP pump is never rerun (2026-12-13)
+
+**Question.** discopt ports SCIP's primal heuristics (`discopt.heuristics`),
+yet `Model.solve` ends with no incumbent on beuster and on most corpus mpbp
+instances. Why, and is the cause general?
+
+**Entry classification.** One traced `Model.solve(time_limit=30)` per
+target, base `36ea8dcca`, load 7 to 27 (mostly 8 to 13). Each target with no
+point was classed as (a) heuristic never called on this route, (b) called
+with too little budget or a bad start, (c) a point found and then refused or
+lost in mapping, or (d) other.
+
+- (b), budget, a defect in the phase :: mpbp_15, mpbp_21, mpbp_30.
+- (d), out of reach in 30 s :: mpbp_03, 05, 09, 31, 33, 34, 48 and
+  beuster.
+- (c) :: none. Every point a phase heuristic found reached the incumbent.
+- Points found :: mpbp_04 (excluded target) by linear rounding in the
+  second pass; mpbp_06, 19, 32, 46 by the LP pump inside its pre-start cap;
+  mpbp_35 by `nl_dive`; mpbp_07, 22, 36, 47 by the early primal (the phase
+  is skipped).
+
+All ten mpbp instances with no point follow one path:
+
+1. The LP feasibility pump (#2492) runs before the shared NLP start on
+   `_HEUR_FIRST_LP_PUMP_SHARE` = 0.3 of the phase. At 30 s that is a 2.7 s
+   cap, and the pump stops on it (`lp_feasibility_pump:time_limit`).
+2. The #2491 second pass reruns only heuristics that ended on
+   `time_limit`. But the loop over the pre-start heuristics never recorded
+   their outcome, and the pump had already been taken out of the schedule.
+   So the pump is never rerun, although the `DISCOPT_HEUR_FIRST_EXTEND`
+   docstring names it as eligible.
+3. The phase ends after about 18 s with no point. The native kernel's seed
+   gate declines ("no verified seed on an integer model and the kernel
+   phases' budget is spent"), and the Python tree gets about 4 s and 0 to 3
+   nodes.
+
+**What a larger pump budget does, standalone** (`lp_feasibility_pump` on
+the original model, 12 s cap, load about 12):
+
+- mpbp_30 :: 611.17 in 5.26 s (also with a 25 s cap; with a 3 s cap it stops
+  on time after an engine fallback).
+- mpbp_15 :: 851.76 in 4.87 s.
+- mpbp_21 :: −2488.22 in 5.33 s.
+- mpbp_03, 05, 09 (also at 6 s), 31, 33, 34, 48 :: nothing. A bigger budget
+  is not their fix (falsified for them).
+
+**beuster** is (d): no phase heuristic finds a point standalone with a
+15 s cap. The same holds on an FBBT-tightened box, which cuts the infinite
+upper bounds from 97 to 29, so a tighter box is not the fix either
+(falsified). The NLP relaxation fails with NaN rows at the box midpoint.
+SCIP's first point there comes from ALNS after 103 nodes of its LP tree.
+
+**SCIP 10, same instances, 30 s** (first solution and the heuristic that
+found it):
+
+- mpbp_30 :: 999.64 by feaspump at 1.37 s.
+- mpbp_06, 46, 47 :: within 0.17 s. mpbp_07 :: at 0.36 s.
+- mpbp_19 :: at 20.8 s.
+- No point :: mpbp_03, 04, 05, 09, 15, 21, 22, 31, 32, 33, 34, 35, 36, 48.
+
+So mpbp_30 is the real parity gap, and mpbp_15 and mpbp_21 would be points
+SCIP does not find in 30 s. The MINLPLib `.solu` snapshot (June 16) has no
+entry at all for mpbp_15, 21 or 30, and lists only a dual bound for 21 mpbp
+instances (mpbp_22 and mpbp_46 among them). Most mpbp points discopt loses
+are points no reference solver lists, so every point below is checked with
+`verify_point` on a fresh parse.
+
+A secondary quality gap, not a missing incumbent: the phase's point
+(`_HEUR_FIRST_SEED`) reaches only the native kernel. When the kernel
+declines, the Python tree never gets it, so no in-tree LNS runs from it.
+This was not changed here.
+
+**Hypothesis.** It was written before the A/B. A pre-start heuristic that
+stops on its cap, rerun first in the second pass with twice that cap (5.4 s
+at 30 s), finds a point on mpbp_15, 21 and 30 inside `Model.solve`.
+
+Kill if any holds at 30 s:
+
+- fewer than 2 of {mpbp_15, mpbp_21, mpbp_30} get a verified point ON;
+- any incorrect or infeasible result;
+- an instance that has a point OFF loses it ON.
+
+**Implementation.** `DISCOPT_HEUR_FIRST_PRESTART_RERUN`, default OFF, in
+`solver._heur_first_run`. A pre-start heuristic that ends on `time_limit`
+and is not in the schedule is put first in `starved`, with the cap it
+stopped at. In the second pass its share becomes
+`min(1, 2 * cap / ext)` of the extension. The existing 1.25x floor still
+skips it when the extension is too short for the cap to grow. Bound-neutral:
+it moves heuristic time only and adds no rows.
+
+Test: `test_parity_phase5_prestart_rerun.py`. It uses a fake pump that
+spends its cap on the first call and finds a point on the second, and a
+fake clock. ON: first cap 2.7 s, second 5.4 s, point returned. OFF: one
+call, no point. It fails on the base solver (2 of 3 tests).
+
+**A/B.** Flag ON versus OFF, interleaved per instance, 30 s, worktree
+`python/` with `discopt.__file__` and the marker function asserted; one solve
+at a time.
+
+Rep 1 covered 16 instances, load 3.2 to 12.6. Reps 2 and 3 covered the
+three targets with the arm order alternating, load 2.7 to 7.2 (`uptime`
+4.0 to 7.0 over the run). Every incumbent from reps 2 and 3 passed
+`verify_point`. Points found, ON versus OFF:
+
+- mpbp_21 :: 3/3 versus 0/3. Each ON point is −2488.22, found by the pump's
+  second-pass rerun, after which the native kernel takes the seed and runs
+  42 nodes. OFF: no point, 3 Python-tree nodes. **The robust gain.** SCIP
+  finds no point in 30 s.
+- mpbp_30 :: 3/3 versus 2/3. ON: 610.05, 610.40, 610.40. OFF: no point in
+  rep 1 (load 5.6); in reps 2 and 3 (load 3.1 and 5.2) the pump finds
+  610.35 and 610.40 inside its first 2.7 s cap. This gain depends on load:
+  the first cap sits at the edge of the pump's run time. SCIP's point is
+  999.64 (max), so both arms' points are worse than SCIP's.
+- mpbp_15 :: 0/3 versus 0/3. The rerun stops at 5.4 s, while standalone
+  the pump needed 4.87 s. The second cap is too small under solve load.
+- mpbp_03, 05, 09, 31, 33, 34, 48 :: no point in either arm (rep 1). As
+  the standalone runs predicted.
+- mpbp_06, 19, 32, 35, 46 (protect set: points OFF) :: the same point in
+  both arms, all verified. mpbp_06 gave −436.92 on one ON run and −1802.23
+  on the others (max). An extra OFF/ON pair at load 4.0 was identical
+  (−1802.23, 1085 nodes in both), so this is run-to-run variance. The flag
+  cannot act there: the pump finds its point inside the first cap.
+- beuster :: no point in either arm.
+
+No incorrect status, no unverified point, and no instance lost a point.
+
+**Verdict: not killed by the pre-registered criterion** (2 of 3 targets
+have a verified point ON; nothing lost or infeasible). In plain terms, one
+instance gains outright (mpbp_21), one gains only under load (mpbp_30), and
+one does not gain (mpbp_15). The flag stays **default-OFF**. The section 5
+corpus panel was not run: the flag moves time from the scheduled heuristics'
+second pass to the pump, and only a corpus run can show that this harms
+nothing elsewhere. Row in `flag-retirement-audit.md`. A next step at the
+same seam: size the rerun from the pump's own progress, not a fixed 2x
+(mpbp_15 needs about 2.5x of the 30 s cap under load). Then pass the phase's
+point to the Python tree when the kernel declines, the quality gap above.
+
+Commands (run data in the session scratchpad, not the repo):
+
+- `trace_one.py` / `summ.py` :: the per-target trace and classification.
+- `standalone.py <nl> <heuristic> <cap>` (`P5_FBBT=1` for the tightened
+  box) :: one heuristic on the original model.
+- `ab_one.py <nl> <T> <python dir> <on|off>` :: one A/B solve, with the
+  incumbent `verify_point`-ed on a fresh parse; prints `EXECUTED 1`.
+
+## 154. SCIP's aggregations applied to the solved model (2026-12-13)
+
+`DISCOPT_PRESOLVE_APPLY` (default ON since 154.4) solves the model that the Rust
+substitution pass leaves (`presolve/substitute.rs`), lifts the point through
+the postsolve chain and verifies it on the original. The pass carries SCIP's
+linear aggregations: doubleton aggregation (`SCIPaggregateVars`), integer
+aggregation under an integral map, and column-singleton multi-aggregation
+(`convertLongEquality`, `maxmultaggrquot` 1e3).
+
+### 154.1 Two earlier conclusions, corrected
+
+148.1 concluded that presolve is not the missing piece from discopt solving
+SCIP's presolved `.nl`. That file keeps every column: SCIP's writer emits the
+aggregated variables too, so the experiment never removed one. It tested
+bound tightening, not aggregation, and says nothing about the latter.
+
+`DISCOPT_PRESOLVE_SUBSTITUTE` was retired by #1388 on 0 gains in 13 of 66
+vendored instances, with hda's bound loosened to -1.56e8. That pass also
+eliminated columns inside nonlinear terms, which weakens every relaxation
+the column takes part in (the dependency effect). The route here eliminates a
+column only where it occurs linearly, and is measured on a set selected by a
+property of the model (at least 10% of columns removable), not on the 66.
+
+### 154.2 What jkitchin/discopt-aggregation offers
+
+Its ld1, ecd2 and ld2 rules are the doubleton rules already here. Its d2, gr
+and lm rules substitute nonlinear definitions, the dependency effect above;
+not ported. The pieces used: multi-aggregation restricted to linear
+positions, integer aggregation under implied integrality, and a
+coefficient-growth guard.
+
+### 154.3 Defects found by the panel (fixed)
+
+- A kept row resolved through the eliminations can merge to a cancellation
+  residual: hda's splitter `a = b + c`, `b = 0.95a`, `c = 0.05a` became
+  `4.2e-17·a == 0`, which FBBT reads exactly as `a = 0`. The root McCormick
+  LP then proved the reduced model infeasible while the original's incumbent
+  satisfies it. A merged coefficient at most 1e-12 of the parts that formed
+  it is now dropped (SCIP's zero epsilon on aggregated coefficients, relative
+  form). It occurs on 4 of the 262 scanned instances (14 rows); crudeoil_li01
+  went from no point to 5112.18 (max), crudeoil_li05 from none to 2894.89.
+- A box crossed by one ulp after a bound transfer (hda x210) failed
+  `Model.validate`; it is collapsed to its midpoint.
+- The reduced model was not recentred (it is solved one level down), so
+  st_e16's ran on the Python tree; certified in 1.2 s, 39 nodes, once it is.
+- The build held every intermediate model whole and had no deadline:
+  acopf_caseactivsg25k_qcqp peaked at 5.7 GB (OFF 3.9 GB) and built for 42 s
+  of a 30 s limit. Now only the current model is whole and the build stops
+  between passes at a quarter of the remaining limit: 2.75 GB, 3 passes in
+  21.7 s, solve inside its limit.
+- An empty LP (presolve fixed every column) returned duals of the wrong
+  size from the HiGHS path (#1385 branch).
+
+### 154.4 Panel
+
+264 MINLPLib instances where the pass removes at least 10% of columns, 30 s,
+3 workers, frozen copy of the branch per rep.
+
+| rep | fired | certified OFF / ON | incumbents OFF / ON | SGM wall ON/OFF |
+|---|---|---|---|---|
+| 1 (before the residual fix) | 260 | 118 / 121 | 219 / 215 | 0.932 |
+| 2 (before the build limits) | 262 | 119 / 122 | 220 / 218 | 0.935 |
+| 3 (final build) | 263 | 118 / 121 | 222 / 218 | 0.940 |
+
+All reps: 0 wrong, 0 lifted points rejected by `verify_point`. Rep 3 has no
+ON-only kill (acopf_caseactivsg25k_qcqp was RSS-killed ON in reps 1 and 2).
+Solved in both ON reps of 2 and 3 and neither OFF rep:
+kall_circlesrectangles_c1r13, rsyn0820m04hfsg, wastewater12m2
+(watercontamination0202 in reps 1 and 2, ann_compressor_exp in reps 1 and
+3). Lost in all three: ann_fermentation_exp (aggregation weakens its
+bounding; Python tree both arms).
+
+Incumbents, reps 2 and 3 alike: ON loses camcns, gancns, chp_partload,
+crudeoil_lee3_06, crudeoil_lee3_07 and wager, and gains arki0005,
+crudeoil_li05, gams02 and space960. The #2469 heuristics-first phase runs on
+the reduced model (once, with the remaining budget); on a standalone wager
+run neither arm found its point, so these are which point the wall-clock
+heuristics reach, but the losses repeat and are recorded as a cost.
+
+Verdict: soundness is clean on all three reps (0 wrong, no bound past a
+known optimum, 0 lifted points rejected). Bar 1 is NOT met as CLAUDE.md §5
+writes it: ann_fermentation_exp is `gap_certified` OFF and uncertified ON in
+every rep, a certification regression. **Retraction:** an earlier version of
+this paragraph, the audit row and `apply_enabled`'s docstring said "bar 1
+passes on all three reps"; that was wrong, and the owner's graduation was
+made on it. Bar 2: certifications +3 net and wall 6% lower on the certified
+set, incumbents -4 net. The owner shipped the route default OFF
+(2026-12-13); `DISCOPT_PRESOLVE_APPLY=1` opts in.
+
+ann_fermentation_exp, measured after the review (branch head, 1 process):
+OFF certifies -99.9366 in 283 nodes (20 s); ON stays at bound -100.0077
+after 5075 nodes (200 s). The pass removes x4, x6, x8 and x11, all linear
+columns. The root bound is the same in both arms (-165.879, `max_nodes=1`,
+deterministic) and ON is tighter at 50 nodes (-100.142 vs -102.534), so
+the loss is in the tree, not the relaxation. With `DISCOPT_DEFINED_VARS=0`
+neither arm certifies in 400 nodes. The detector's affine-output rule marks
+x0 and x1 in the original (their rows' strict minimum degree) and nothing
+in the reduced model, where x0, x2, x5 and x7 all occur twice. Two probes
+falsify "the branching set is the cause": marking x0 and x1 in the reduced
+model (bound -100.0196 after 1485 nodes, 60 s), and marking exactly
+{x0, x1, x9, x10} to mirror OFF's candidates (-100.0249, 1455 nodes). No
+structural property to decline on is known yet.
+
+The six incumbent losses repeat across reps, so they are systematic, not
+spread. The mechanism measured so far: the #2469 heuristics-first phase runs
+once, on the reduced model, with the remaining budget, and its wall-clock
+sub-budgets reach a different point; on a standalone wager run neither arm
+found a point. Which property of the six makes the reduced model's
+heuristics miss is not known.
+
+### 154.5 What ships, and what default ON found
+
+Smoke with the route on by default failed 39 tests; all passed with it off.
+The route (default OFF, opt-in) ships with the scope the panel measured:
+
+- It runs only when the pass removes at least 10% of the columns, the
+  property that selected the panel. About 320 MINLPLib instances reduce by
+  less and were never measured; one of them, kall_congruentcircles_c51
+  (1 of 14 columns), went from under 20k nodes to 514k with the route.
+- LP and MILP decline: their engines presolve and return duals the lifted
+  result drops. QP keeps the route (the six panel QPs certify in both arms).
+- A lifted objective that differs from the reduced one falls back to the
+  original solve instead of raising: an ill-scaled LP (coefficients near
+  1e14) differed by 4e-5.
+- When every column is fixed, the single point is verified on the original
+  and returned as the optimum; the convex-NLP route returned
+  `iteration_limit` on such a model, with or without the route.
+- The reduced model of a GDP-lowered model keeps its auxiliaries' reserved
+  names (`model_from_repr(..., allow_generated_names=True)`); the rebuild
+  was refused for every lowered model.
+
+No panel instance is LP or MILP, all reduce by at least 10%, and none raised
+or was fully fixed, so 154.4's numbers stand for this scope.
+
+## 155. Univariate terms in the spatial branching score (2026-12-13)
+
+`DISCOPT_SPATIAL_SCORE_UNIVARIATE`, default ON. The #1978 scored rule now
+also counts the secant gap of `exp`, `log` and `sqrt` of an affine function
+of one column. It is branching-only: no bound or cut moves.
+
+### 155.1 The cause of the §154.4 loss
+
+ann_fermentation_exp certified with the presolve route OFF and not ON, in
+every rep. Measured on a hand-built copy, deterministic, `max_nodes` 3000,
+eliminating the route's four columns one at a time:
+
+| eliminated | result |
+|---|---|
+| none | certified, 267 nodes |
+| x4, x8 or x11 alone | certified, 161 to 179 nodes |
+| x6 alone | open, bound -100.026 at 3003 nodes |
+| all four | open, bound -100.023 at 3023 nodes |
+
+The row `x6 = 0.025 x2 - 3.5` makes the defined-variable detector mark x2,
+the objective's denominator, so x2 is not branched on. Without that row x2 is
+a candidate. Its only scored term is the lifted quotient's product, while the
+tanh rows' `exp(2 x0)` and `exp(2 x1)` sit in `general_nl`, where the rule
+did not look. It split x2 on 81 of 307 nodes. With the score off, the x6
+model certifies in 167 nodes and the four-column model in 141.
+
+### 155.2 Carrying the original marks over (falsified)
+
+Hypothesis: re-apply the original model's marks to the reduced model. With
+x6 alone eliminated and x2 kept marked, it certifies in 199 nodes. On the
+full reduction the carried marks are {x0, x1, x2, x3, x5, x9, x10}: every one
+of 153 branches went to x7, and the model stayed open. Built behind a
+ContextVar and measured on the real route; not shipped. (An earlier report
+of "certifies in 199 nodes" was from the x6-only probe; it is retracted.)
+
+### 155.3 Entry experiment
+
+Same hand-built models, `max_nodes` 3000:
+
+| model | OFF | ON |
+|---|---|---|
+| base | 267 nodes | 267 nodes (identical branching) |
+| x6 eliminated | open at 3003 | certified, 57 nodes |
+| all four eliminated | open at 3023 | certified, 55 nodes |
+| real file, route ON, 30 s | uncertified | certified, 55 nodes, 5.8 s |
+
+### 155.4 Panels (30 s, interleaved, flag ON vs OFF)
+
+- Default route: 198 instances (the in-repo corpus plus every MINLPLib
+  instance with an exp/log/sqrt opcode and at most 200 variables and
+  constraints). 0 problems. Certified 138 -> 138. Terms registered on 9;
+  the rule changed a pick on 1 (least, 270 picks, same bound). A second rep
+  on those 9 plus the two rep-0 flips (tls5, tspn10, where nothing
+  registered, so both arms ran the same code): 3 -> 3, no flip repeated.
+- Route ON (`DISCOPT_PRESOLVE_APPLY=1`), the 264 §154.4 instances. 0
+  problems, 425 incumbent checks. Certified 119 -> 120: ann_fermentation_exp
+  gained, in this rep and the second rep on the 6 fired instances; no loss.
+  hda had an incumbent OFF and none ON in both reps, with 0 scored picks and
+  identical bounds. Six interleaved local runs found it once per arm in
+  three: it arrives at the time limit.
+- SGM wall ON/OFF: 4.43/4.45 (default route), 10.34/10.42 (route ON).
+
+Graduated under §5 bar 2 reason (b): neutral on the default route, and it
+removes the only bar-1 failure of the presolve-apply route. That route's own
+default is unchanged (OFF, owner decision); a re-run of its §154.4 panel is
+what would change it.
+
+## 156. SCIP-parity SP-12: separator families on the lazy master (2026-12-14)
+
+Claim (scip-parity plan SP-12): the convex route's SCIP-only rows with an
+open bound lose for want of separator families on the lazy OA master.
+Falsified; nothing built.
+
+Measured on main b075204dc (solver 77b28049e), 38 rows selected by the
+plan's rule (`SCIP_ONLY`, route `lp_nlp_bb`, bucket B or C, relative dual
+gap under 1, under 5000 nodes at 30 s). SCIP 10 via pyscipopt 6.3.0, root
+only (`limits/nodes=1`), one thread, 60 s cap; each family off by setting
+its `separating/<name>/freq` to -1.
+
+| family off | rows whose root bound weakens | median gap closed lost |
+| --- | --- | --- |
+| cmir | 24 | 0.006 |
+| aggregation | 23 | 0.009 |
+| gomory + gomorymi | 22 | 0.010 |
+| flowcover | 12 | 0.000 |
+| clique | 10 | 0.000 |
+| impliedbounds | 9 | 0.000 |
+| mixing | 9 | 0.000 |
+| zerohalf | 8 | 0.000 |
+| knapsackcover | 5 | 0.000 |
+| strongcg | 1 | 0.000 |
+| mcf | 0 | 0.000 |
+
+Every family the bound depends on, except mixing, already runs in the lazy
+master's root loop through the ported HiGHS separation. Root gap closed
+(against SCIP's no-cut root): discopt median 0.591, SCIP 0.710, n = 36.
+On the 11 rsyn*m rows, aggregation alone holds 0.13-0.32 of SCIP's root
+gap; discopt's default reaches a median 0.589 against SCIP's 0.700,
+0.320 with `DISCOPT_MILP_ROOT_CMIR=0`, and less than SCIP's no-cut root
+with `DISCOPT_MILP_LAZY_ROOT_CUTS=0`. The remaining deficit is the
+strength of the aggregation c-MIR discopt already has on these masters,
+not a missing family. squfl025-040 and squfl020-050 trail by 0.48 and
+0.43, and no SCIP family accounts for more than 0.014 of their root.
+
+## 157. SCIP-parity SP-13: anchored envelope rows in the kernel node LP (2026-12-14)
+
+Claim (scip-parity plan SP-13): the native-spatial SCIP-only rows lose on
+node cost, and the node LP is slow because it is rebuilt from each node's
+box, so the parent's basis is far from the child's optimum. A child that
+keeps its parent's envelope rows (valid on the sub-box) and refreshes only
+the branched column's terms would make nodes cheap enough to certify.
+Falsified at the panel; built behind `DISCOPT_KERNEL_ANCHORED_ROWS`
+(default OFF) and retired before merge (branch
+`claude/sp13-anchored-rows-1797211915`, commit a6ebc2bca).
+
+Interleaved A/B on the 21 rows of the entry experiment, 30 s, one rep,
+medians of ON/OFF ratios over the 18-19 rows with a node LP in both arms:
+
+| refresh rule | pivots per LP | wall per node |
+| --- | --- | --- |
+| columns narrowed to 0.9 of parent width, re-anchor at 2x terms | 1.12 | 1.17 |
+| columns narrowed to 0.5, no re-anchor | 0.80 | 0.82 |
+| branched column only, no re-anchor | 0.47 | 0.13 |
+| branched column only, re-anchor at 8x or unbounded vs 2x | 1.00 | 0.99 |
+
+Panel: the 49 `SCIP_ONLY` native-spatial rows in buckets B-D on
+b075204dc, branched-column rule, OFF vs ON, 2 reps, 30 s, 3 workers,
+incumbents checked with `verify_point`, 196 solves.
+
+| measure | result |
+| --- | --- |
+| newly solved (ON 2/2, OFF 0/2) | 0 |
+| newly lost (OFF 2/2, ON 0/2) | 0 |
+| wrong answers | 0 |
+| nodes in 30 s, median ON/OFF | 1.68 |
+| bound at the limit, ON vs OFF | tighter 19, looser 18, equal 11 |
+
+A node keeps weaker rows for every term the branch does not touch, so the
+cheaper node bounds less; refreshing more terms brings the LP cost back.
+Outside the 21 rows the node LP is not most of the node (other phases cap
+the 0.13x wall per node at 1.68x nodes). Negative result: do not rebuild
+this lever for the kernel without a stronger node relaxation to pair it
+with.
+
+## 158. #2588: projected hull rows for big-M selector blocks (2026-12-15)
+
+Claim (#2588, from an outside contributor's fork): a model that encodes "pick
+one mode" with binary selectors and big-M rows has a weak relaxation that
+per-row big-M tightening cannot fix (#282 stage 2: `rsyn0805m` root gap 62.87%
+to 62.27%), and the convex hull of each selector block, written on the
+existing columns, closes much of it. Built behind `DISCOPT_BIGM_HULL_CUTS`
+(default OFF), `python/discopt/_relax/bigm_hull.py`. Measured on main
+`2857f06` plus this branch; instances from minlplib.org, oracle
+`minlplib.solu`; run data in the session scratchpad, not the repo.
+
+**Entry experiment (before any implementation).** An independent probe (the
+fork is outside this repository) added the exact *extended* (disaggregated)
+hull of every block to the 24 `rsyn*m` instances: the strongest bound any
+projected row over the same blocks can give. Pre-registered kill: median gain
+in root gap closed under 0.05 and fewer than 3 instances gaining 0.10. Root =
+the first dual-bound check-in of the `lp_nlp_bb` route's progress guard (the
+SP-12 definition; `root_bound` is `None` on this route, and `max_nodes` is
+ignored by it). Gap closed against the continuous relaxation. Result: median
+gain **+0.177**, 20 of 24 at least 0.10, min +0.037; certified at 30 s 6/24
+OFF vs 15/24 ON; nodes typically from thousands to tens; no bound crossed the
+oracle. The entry passed.
+
+**Implementation.** Blocks are recognized on the affine rows read off the Rust
+repr (a recursive Python walker raised `RecursionError` on `pedigree_ex1058`).
+Per distinct block, the vertices of each option polytope are lifted to the
+Cayley embedding `(v, e_j)` and qhull's facet normals of its hull become
+candidate directions. Each kept row's right-hand side is then recomputed by LP
+as the maximum over the options widened by the solver's tolerances (rows by
+1e-6 relative, selectors within 1e-5), plus a 1e-7 relative pad, so qhull's
+floating-point error costs tightness, never validity. The rows reproduce the
+extended hull: `rsyn0805m` continuous relaxation 2111.02 without, 1677.61 with
+the extended form, 1677.82 with the projected rows.
+
+**Panel 1: every pool row added.** 42 models where the pass produces rows (24
+`rsyn*m`, `batchs101006m/121208m/151208m`, `clay020[3-5]m`, `clay030[3-5]m`,
+`csched1a`, `hda`, `slay04m`-`slay10m`), found by running the pass on 251
+models: the 74-model in-repo corpus and the `syn*m`, `clay`, `slay`, `batchs`,
+`fo7`/`m7`/`no7`/`o7`, `squfl`, `tls`, `sssd`, `flay`, `pedigree` families.
+OFF vs ON, 30 s, arms interleaved with alternating order, 2 workers, one rep,
+incumbents checked against the oracle. Cert-clean (no bound crossed the oracle,
+every certified objective matched it). Certified 19 OFF vs 30 ON: rsyn +13.
+**Harmful on two families:** `clay0205m` and `clay0305m` lost their
+certificates, `clay0204m` 5.0 to 12.8 s, `slay04m`-`slay08m` 1.4-2x slower
+with more nodes, `slay09m`/`slay10m` ended looser.
+
+**Why, measured.** The first dual check-in on `slay` was unchanged
+(`slay04m` 8600.875 vs 8600.875, `slay10m` 119188.47 vs 119188.47): the rows
+cost LP work at every node and move no bound. Block-local depth does not
+explain it: slay's rows cut 10-18% of their direction's width over their own
+block, clay's 5-14%, batchs' a median 15%, rsyn's 50%, so the fork's 5% rule
+would keep slay's rows and any threshold separating rsyn from slay would be a
+fit to named instances. What does separate them is the *whole* model's
+relaxation: at its optimum **0%** of the slay and clay pool is violated
+(every row slack by 15-36% of its scale), against 26-51% on rsyn, 9-10% on
+batchs, 50-67% on csched1a and hda. The rest of those models already implies
+the hull rows.
+
+**Remedy: separation.** The pass solves the continuous relaxation
+(`oa._decompose_model` + `oa._solve_nlp_relaxation`), adds the pool rows
+violated at its solution, and re-solves, at most 2 rounds under a cap of 20% of
+`time_limit`. No relaxation point adds nothing. Cost on `rsyn0840m04m`: pool
+2.4 s, each relaxation solve 2.4 s (5.5 s with rows).
+
+**Panel 2: separation.** Same 42 models and protocol. Cert-clean. Certified
+**19 OFF vs 31 ON, none lost**: gained `batchs121208m` and 11 rsyn
+(`rsyn0805m02m/03m/04m`, `0810m02m/03m/04m`, `0815m02m/03m`, `0820m02m`,
+`0830m02m`, `0840m02m`); `batchs101006m` 27.5 to 18.6 s. clay and slay get no
+rows (identical node counts on clay and on `slay04m`-`slay07m`); median wall
+ratio ON/OFF over the 19 certified in both is 0.97, the worst `slay05m` 1.85
+to 2.35 s (the pass's own time). Of the 11 certified in neither arm, 8 end
+tighter and 1 looser (`rsyn0830m04m`, gap 0.97 vs 1.02). `hda` gets no rows
+(its relaxation solve returns no point), so panel 1's gap gain there (6.58 to
+0.17) is not kept.
+
+**Cost and reach.** Pool computation over the 251 models: median 0.013 s, max
+3.0 s (`pedigree_sim2000`, no rows), never abandoned. `syn*m` has 1,260
+recognized blocks and no row beyond the block relaxation, consistent with
+SP-12's finding that the rsyn deficit is not syn's. On the in-repo corpus only
+`hda` produces a pool, and separation adds nothing to it, so the flag changes
+no row there.
+
+**Verdict (superseded by the addendum below: graduated default ON).** Both bars hold on the
+42-model panel. Open before graduation, in order: (1) the right-hand sides are
+LP optima plus a pad, not certified by exact nonnegative multipliers as #2588
+asks; (2) the corpus-wide differential panel of section 5 (one rep here; no
+spread measured); (3) the relaxation solve duplicates the one the convex route
+runs next, the cost that keeps the largest rsyn instances uncertified at 30 s
+(the issue's alternative: hand the pool to the OA master and separate there).
+
+Commands: `run_ab.sh` / `flag_ab.py` (interleaved A/B with a branch marker
+asserted), `analyze_ab.py` (oracle and bound-sense checks), `viol_probe.py`
+(relaxation-point violation), `depth_probe.py`; session scratchpad.
+
+**Addendum: the three open items, and graduation (2026-12-15).**
+
+*(1) Exact right-hand sides.* Each rhs is now a proof, not an LP optimum plus a
+pad. HiGHS supplies the optimal basis; the multipliers are re-solved on that
+basis in `fractions.Fraction`, and the bound is weak duality evaluated exactly
+and rounded up (`_exact_bound`). A residual on a column with no finite bound
+pays nothing, so the coefficient vector is tilted by at most 1e-6 relative (8
+rounds) until every such residual is zero (`_certify`); an option the LP calls
+infeasible is skipped only with an exactly checked Farkas certificate. A row
+with no proof is dropped. HiGHS's dual and primal feasibility tolerances are set
+to 1e-10 on these LPs: at the default 1e-7 the tilt oscillated on ~5e-10
+residuals and certified 47 of rsyn's 49 separated rows; at 1e-10, 49 of 49. Over
+the 251-model detection set the certified pool is the same 8,694 rows as the
+padded one. Tests: an exact bound is never below the true maximum, garbage
+multipliers cannot produce an invalid row, and emptiness requires Farkas.
+
+*(2) Work budget (#912).* The pass had a wall-clock cap (20% of `time_limit`),
+a work gate that `test_912` rejects. It is now a deterministic count of LP
+solves, `MAX_LP_SOLVES = 50,000` (corpus maximum 11,370, `rsyn0840m04m`), with
+the #1456 abandon hook and the solve's own deadline for stopping.
+
+*(3) Duplicated relaxation solve. Retraction.* §158 said the relaxation solve
+"duplicates the one the convex route runs next, the cost that keeps the largest
+rsyn instances uncertified at 30 s". The second half is unsupported: on
+`rsyn0840m04m` the whole pass costs 3.4 s and the instance ends at a 10% gap,
+so removing the pass entirely would not certify it. The duplication was real
+and is fixed: each separation round warm-starts from the previous point, and
+the returned model carries the last point (`RELAXATION_HINT`), which
+`oa._root_relaxation_start` uses for the rNLP root solve of `solve_lp_nlp_bb`
+and `solve_oa`. On `rsyn0830m03m` the route's root relaxation went 2.42 to
+0.53 s (IPM cold 2.364 s vs warm 0.535 s, sd at most 0.025) and the pass's
+second round 1.96 to 0.81 s.
+
+*Found on the way, fixed here.* (a) `max_nodes` was silently ignored when the
+#1059 auto-route sent a convex MINLP to `lp_nlp_bb` (`rsyn0805m`,
+`max_nodes=5`: 238 nodes). An explicit `max_nodes` now declines the auto-route
+(7 nodes on nlp-bb). (b) SciPy's `lsq_linear(method="trf")` can loop forever:
+`trf_linear.backtracking` is a `while True` with no step floor, and a
+rank-deficient dense multiplier fit in `_dual_recovery` hung the rsyn test past
+300 s. Dense fits now use `bvls` (`bounded_least_squares`); fixture
+`python/tests/data/issue_2588/lsq_trf_hang.npz`.
+
+*Lazy pool.* Panel 3 below showed the only cost on models that get no row is
+the pool itself (median 0.64 s, max 2.06 s, on clay/slay/hda). A block's
+geometry is now computed only when an extended-formulation membership LP
+(min s subject to |sum_j w_j - v| <= s) puts the relaxation point outside its
+hull. Selected rows are identical to the eager pool on all 42 models with a
+pool (same rows, order and rounds); slay/clay pass time 0.33-1.50 s to
+0.08-0.17 s; total pass time over the 42, 94.2 to 77.1 s.
+
+*Panel 3 (section 5, code before the lazy pool).* 115 models: the 74-model
+in-repo corpus plus 41 from the families above. OFF vs ON, 30 s, 3 reps per
+arm, arms interleaved, 3 workers; 690 runs, 0 failures. Bar 1: 0 violations (no
+certified objective off the oracle, no bound past it, no certification lost),
+every incumbent feasibility-verified. Certified in every rep 76 OFF vs 90 ON
+(majority 77 vs 91). 28 instances got rows; no route changed. Against the
+per-instance run-to-run spread: better 23, worse 2. Total wall (sum of
+per-instance medians) 1422.2 to 1267.4 s. Both "worse" had no row: `slay06m`
+3.41 to 4.46 s (the pool's cost, now removed) and `clay0305m` certified 1/3 to
+0/3 (OFF itself is 1/3 at the time-limit edge, so not a lost certificate).
+
+*Panel 4 (confirmation on the lazy code).* The 42 models with a pool, same
+protocol, 252 runs, 0 failures. Bar 1: 0 violations. Certified (majority of
+reps) 17 OFF vs 31 ON, in every rep 17 vs 29, none lost; better 24, worse 0;
+total wall 891.9 to 705.7 s. clay, slay and hda are unchanged within the
+spread (node counts equal on clay0203m-0303m and slay04m-07m). `rsyn0830m04m`,
+looser in panel 2, now ends tighter (gap 1.06 to 0.0053).
+
+**Verdict: graduated, default ON** (bar 1 clean, bar 2 measurably helpful).
+`DISCOPT_BIGM_HULL_CUTS=0` opts out and leaves the OFF path as it was. Still
+open in #2588, not a graduation condition: separating in the OA master instead
+of before the route (the issue's alternative); `hda`, whose relaxation solve
+returns no point, gets no rows.
+
+Commands (session scratchpad): `cert_probe.py`, `warm_probe.py`,
+`maxnodes.py`, `run_panel3.sh` / `run_panel4.sh` with `panel_one.py` (branch
+markers asserted), `analyze3.py` (oracle, bound sense, spread).
+
+## 159. #2535: the phase-budget pair, and what was not the budget (2026-12-15)
+
+#2535 listed crudeoil_lee4_08 and routingdelay_bigm as phase-budget
+regressions, found in p17 and lost when #2492's pre-phase took the
+phase. On main (2857f06) turning the pre-phase's LP-only undercover off
+recovers neither (0/2 each, 30 s). Three causes, three changes.
+
+**A pump whose build its cap cut reported "declined".** Both pumps
+build the McCormick LP under `abort_deadline`; a build the cap cut
+returned `declined`, and the second pass reruns only heuristics that
+stopped on time, so the pump never got a longer cap. On crudeoil_lee2_08
+the one run where the build finished and timed out instead was rerun and
+found the point. Now a build the deadline cut is `time_limit`; a build
+that fails with time left is still a decline. 30 s, 2 runs per arm
+alternating: crudeoil_lee2_08 0/2 -> 2/2, crudeoil_lee4_08 0/2 -> 1/2.
+
+**routingdelay_bigm: a vertex, not a budget.** `oa_rounding` alone at
+60 s found nothing on main and found the point in 8.2 s at p16 (7aa7bd3).
+The cause is #2491's move of the rounding MILP to `solve_milp_point`
+(no presolve-free cross-check): both solves are optimal (26.6342) with
+the same integers, but two free columns in no priced row come back at
+1575.6 and 507 instead of 24.3 and 3.6. The completion NLP from the
+first point stops at its iteration limit (9 s); from the second it
+solves in 0.9 s. Restoring the cross-check would pick the other vertex
+by luck at 1.8 s per MILP. Starts tried (oa_rounding alone, 30 s):
+
+| completion start | routing | waters | watersbp | hda |
+| --- | --- | --- | --- | --- |
+| MILP point (before) | miss | found | found | found |
+| MILP integers, reference continuous | found | miss | miss | found |
+| only unbounded columns from reference | found | miss | miss | found |
+| projection LP, start only | found | found | found | found |
+
+The projection LP keeps the integers and SOS1 members, moves the other
+columns L1-nearest the reference under the linear rows and elastic cuts,
+and takes 0.01-0.06 s. Used also as the next round's linearization point
+it lost watersbp in 3 of 3 runs (a 1e-13 move changed round 2's MILP),
+so only the start changes. `DISCOPT_OA_PROJECT_START`, default ON.
+
+**Then the budget.** In the solve the projection alone found nothing:
+the first pass gave `nl_dive` its 2.56 s share and `oa_rounding` 0.49 s,
+cut by the pass's end; the second pass, in schedule order, gave
+`nl_dive` 4.36 s more and `oa_rounding` 0.84 s. With `nl_dive` off,
+`oa_rounding` found the point in 2.95 s. `DISCOPT_HEUR_FIRST_CUT_FIRST`
+(default ON): the second pass runs first the heuristics the pass's end
+cut short, then those that had their whole share.
+
+**Panel (80929a6, 30 s, 2 jobs, the 73-instance corpus, #2491's 31 and
+#2492's 33; both flags ON vs OFF, the pump fix in both arms).** Cert-clean:
+certified 60 -> 63, none lost, no error, 214 incumbent checks; the rows
+the absolute 1e-5 check flags are the rounding rows #2535 records
+(chp_shorttermplan2b, the three nd_netgen, deb8). Points: the 31 18 -> 20,
+the 33 11 -> 14, the corpus 71 -> 71 (gained heatexch_gen3, lost
+bchoco08). Reruns of every changed row, 2 per arm:
+
+| instance | OFF (panel + reruns) | ON |
+| --- | --- | --- |
+| routingdelay_bigm | 0/3 | 3/3 (147.777) |
+| heatexch_gen3 | 0/3 | 3/3 |
+| bchoco08 | 1/3 | 0/3 |
+| gastrans582 cold17_95, mild10, warm31 | 0-1 of 3 | 0-1 of 3 |
+
+parabol5_2_2, parabol5_2_3, waterno2_18, casctanks and carton9 move by
+up to 35x in both arms between runs (parabol5_2_3 OFF 57207.8 and
+1576.7); not attributable. Consistent: two gained, none lost 3 of 3.
+bchoco08 (1/3 OFF, 0/3 ON) is not ruled out as a loss at this count; the
+gastrans582 rows are found in both arms at the same rate.
+
+Of #2535's 14, this finds crudeoil_lee4_08 and routingdelay_bigm (and
+the intermittent crudeoil_lee2_08); the other 12 are #2595.
+
+## 160. #2596 review follow-ups, and a hull-pass overrun (2026-12-15)
+
+**bchoco08 (§159's open caveat).** Six interleaved pairs, 30 s, one job,
+on main (both #2535 flags ON vs both OFF): 0/6 in each arm. With §159's
+panel and reruns, OFF 1/9 and ON 0/9; the one OFF point came from the
+2-job panel. Not a loss at this count.
+
+**The projection's LP status.** `_oa_project_start` used `res.x` whatever
+the status; a capped iterate is not the projection. It now needs
+`OPTIMAL` and otherwise starts from `xm`, as before the projection.
+
+**Never-started heuristics go first too.** `cut` held the heuristics the
+first pass's end cut short, but not those it never started: they had none
+of their share and still followed the ones that had all of it. Now both go
+first, in schedule order (under `DISCOPT_HEUR_FIRST_CUT_FIRST`). Panel on
+the §159 population (137 instances, 30 s, 2 jobs, a temporary gate around
+the one line, removed after): cert-clean, 209 incumbent checks, points
+104 -> 105. The two rows that lost certification (gastrans582_warm31 and
+_95, ON at 49-50 s of a 30 s limit at load 5.8) and every other changed
+row were rerun, 2 per arm, one job, idle:
+
+| instance | OFF (panel + reruns) | ON |
+| --- | --- | --- |
+| gams02 | 0/3 | 3/3 |
+| waterno2_24 | 2/3 | 3/3 |
+| bchoco08 | 0/3 | 1/3 |
+| gastrans582_warm31 (certified) | 1/3 | 1/3 |
+| gastrans582_warm31_95 (certified) | 2/3 | 2/3 |
+
+No idle run passed 31.5 s; the certification losses were load.
+
+**The #2588 hull pass overran a 30 s solve by 200 s.** The panel had
+routingdelay_bigm hit its hard timeout in both arms. On main alone:
+`time_limit` after 232 s, no point; with `DISCOPT_BIGM_HULL_CUTS=0`, 30.2 s
+and the point (147.777). The stack: `add_hull_cuts` -> `_relaxation_point`
+-> `oa._decompose_model` -> `classify_oa_cut_convexity`, an LP per affine
+operand under no deadline, and `_with_rows` clears the cache, so each
+separation round classifies again. The relaxation solve reads only the
+evaluator and the box, so `_decompose_model(classify_convexity=False)` now
+skips the classification and marks every row not convex. Bound-neutral:
+`add_hull_cuts` with the classification forced on vs off gives identical
+rows and warm-start hint on rsyn0830m03m (106 rows), batchs101006m (40),
+csched1a (7), hda, syn10m, clay0203m and routingdelay_bigm (0 each), 14
+checks; routingdelay's pass 227 s -> 1.1 s. The solve then returns at
+30.4 s with the point.
+
+## 161. #2591: shared-service perspective cuts and the OA master's tiny entries (2026-12-15)
+
+Claim (#2591): on `sssd*` (a service level `s` shared by modes `j`, each with a
+capacity `t_j <= alpha_j s/(c_j + s)` switched by `y_j`, `sum y_j <= 1`), the
+tangent of `f(t) = c t/(alpha - t)` at `alpha(1 - 1/k)`, combined across the packing
+row in perspective form, gives `s >= sum_j ((c_j/alpha_j) k_j^2 t_j - c_j (k_j-1)^2
+y_j)`, and no common `k` separates what per-mode `k_j` does. Measured on this branch
+over all 26 MINLPLib `sssd*` (13 plain, 13 `persp`), 30 s, interleaved, 3 workers,
+oracle `minlplib.solu`; every run checks the bound against the best primal and
+re-verifies the incumbent on a fresh parse. Run data in the session scratchpad.
+
+**Entry experiments (pre-registered, before the product code).**
+1. Exact extended form (16-point `k` grid, one auxiliary column per mode): KILL,
+   certified 16 OFF vs 9 ON. The losses are primal-side (no incumbent on every
+   `persp` ON run).
+2. Projected cuts on the original columns, separated at the continuous relaxation
+   (up to 4 rounds, starters `k` in {1.5, 2, 4}): KILL, 16 vs 14. Plain 8 -> 11, nodes
+   10-1000x fewer; `persp` 8 -> 3.
+3. The `persp` diagnosis given with result 2 (an iteration limit, large `k`
+   coefficients) was **wrong and is retracted**. A replay of the dumped master shows
+   the in-house MILP search closing its gap. The #1296 tiny-entry gate then withdraws
+   the certificate, because an OA tangent of the squared-SOC-rewritten capacity row
+   carries `-5.55e-17` (the roundoff of a zero partial) on an open column `s`. The
+   route reads that as uncertified and falls back to NLP-BB.
+
+**The retired cutoff gate (unsound).** `DISCOPT_MILP_TINY_ENTRY_CUTOFF` re-tested
+the gate over the box FBBT derives from the rows plus the seed's cutoff, and kept
+the certificate when it passed. Experiment 5 (it plus row scaling, below) certified
+`sssd15-06persp` at 539963.25 against the true 539635.47. The tangent row
+`-x99 - 5.55e-17 x111 + x123 <= -5.08e-17` is violated by the true optimum by
+1.27e-17 in exact arithmetic, and propagation through the entry derives
+`x111 >= 0.916` against `x*111 = 0.686`. A gate that passes leaves the entry in the
+matrix. **Retracted and retired** in the same PR (flag and implementation deleted).
+
+**`DISCOPT_MILP_NOISE_RELAX_CUTOFF` (Rust, default OFF).** It is the replacement. Only
+where the plain gate withdraws, it reruns the #2107 noise relaxation (an entry absorbed
+into its row's slack, within the relaxation's caps) over the cutoff box of a
+*validated* seed incumbent. The entry leaves the matrix instead of being judged
+harmless. On the captured master: OFF feasible, bound `-inf`. ON optimal, bound
+539388.40, which is no more than the true point's 539635.54
+(`test_2591_oa_master_scaling.py`, fixture `oa_master_2591_sssd15_06persp.npz`).
+Two holes found in review of PR #2598 and closed before any graduation:
+(1) the box bounds only points with `c x <= U`, which is a certificate only if the
+seed (or a better point) stays the incumbent, and a lazy separator can veto the seed.
+The result is now withdrawn unless the search ends with an incumbent at or below `U`
+(`settle_cutoff`, counter `MilpNoiseRelaxCutoffWithdrawn`), and the presolve-only
+verdict decides nothing over a cutoff-relaxed box. (2) The final gate was judged
+over the cutoff box, so an entry the relaxation could not remove (no slack column,
+cap spent) could still keep the certificate: the retired mechanism. Entries left in
+the matrix are now judged over the rows' own box. Each fix has a Rust test that
+fails without it; the captured `sssd` masters still certify.
+
+**`DISCOPT_OA_MASTER_ROW_SCALE` (Python, default OFF).** On `sssd08-04persp` a
+*genuine* tangent coefficient `-1.3e-6` shares the `s` column with the model's
+objective rows at `+-67691.6`. That is a 1.9e-11 ratio, under `MAX_LINE_RANGE`, so the
+gate is right to refuse it. `oa._build_master_milp_data` now scales the model's
+linear rows (not the OA cuts) by exact powers of two into `[1, 2)`. Each fix alone
+leaves that master decertified; both together certify it (a 4-way test).
+
+**Panel 3a (the master flags, 141 instances, 30 s, base / cutoff / cutoff+scale).**
+0 false bounds and 0 infeasible incumbents. The noise-cutoff relaxation fired on 0
+runs: every base-vs-cutoff difference is spread (10 better / 12 worse). Row scaling
+was rerun 3 reps on the 7 instances whose certification changed. It gains
+`rsyn0815m04m`, `rsyn0840m03m` and `slay09m` (0/3 -> 3/3). It loses `sssd16-07persp`
+and `sssd18-08persp` (3/3 -> 0/3) and `clay0305m` (2/3 -> 0/3). Sound, mixed.
+
+**Experiments 6-7.** Probe cuts with both master flags on in both arms: PROCEED,
+certified 14 -> 23, 0 violations. Row scaling off (noise cutoff on): 16 -> 17. The
+cuts' gain needs the row-scaled master.
+
+**`DISCOPT_SHARED_SERVICE_CUTS` (default OFF), `_relax/shared_service.py`.**
+- *Recognition.* Capacities are recognized structurally in three forms: rational,
+  polynomial, and perspective `t s + c t y - alpha s y <= 0`. The packing row and the
+  `t <= M y` off links are recognized too. Groups are recognized before the
+  squared-SOC rewrite and separated after it.
+- *Rhs widening.* Each rhs is widened by the closed-form worst case over the
+  tolerance-accepted points, so no point the solver accepts is cut. It holds over
+  240 feasible and 36 tolerance-edge points; with the widening zeroed exactly those
+  tests fail.
+- *Rows added.* Starters plus up to 4 separation rounds. Preparation takes 0.1-0.5 s.
+- *Product results.* With both master flags on: certified 14 -> 26 of 26. With both
+  off: 16 vs 16 (plain +6, `persp` -6), and one **false certificate**.
+
+**The false certificate: the route's early exit on a withdrawn master.** On
+`sssd18-08persp` (cuts on, master flags off), 2 of 7 runs under 3-worker load
+certified 833508.98 with bound 833428.92, against the known optimum 832795.59.
+- *The cuts are not the cause.* All 52 added cuts and 2,400 random-`k` cuts hold at
+  the optimum.
+- *The masters did not certify.* Every lazy master in those runs returned bound
+  `-inf`, its certificate withdrawn by the gate.
+- *Cause.* The withdrawal happens on return, but the search's check-ins carried the
+  tree's bound all along, and the LP/NLP-BB early exit (`callback_terminate`)
+  certified on one. On the captured `sssd15-06persp` master, 15 of 15 check-in bounds
+  were finite and 3 sat above the true optimum's value.
+- *Fix (default path, all gates).* An unscalable search's hook now sees bound `-inf`.
+  The lazy wrapper exports the last tree's own bound (`final_tree_bound`). The route
+  refuses an early exit whose stopped tree withdrew its certificate, whichever #1296
+  gate withdrew it (`early_exit_unconfirmed`). Each part has a test that fails
+  without it. After the fix: 0 of 9 loaded runs certify a wrong bound.
+- *Panels on the fixed code* (52 checks each, 0 violations, incumbents verified):
+  master flags off, 16 vs 16; master flags on, 14 -> 26 of 26.
+
+**Verdict.** All three stay **default OFF**, documented in the audit. The cuts need
+both master flags (alone they trade 6 plain certificates for 6 `persp` ones). Row
+scaling alone is mixed. The noise-cutoff relaxation alone never fires outside this
+family.
+
+**Combined panel (all three as one switch, pre-registered).** 141 instances (panel 3a's,
+which include all 26 `sssd`), base vs trio, 30 s, interleaved, 3 workers. Rule: graduate
+if bar 1 is clean and no instance certified by base in >= 2/3 reps is certified by trio
+in <= 1/3. 1 rep: 282 runs, 0 bounds past the oracle, 0 infeasible incumbents; certified
+105 -> 118; total wall 1768 -> 1480 s; certificate lost on `tspn10` (it flips run to run
+on main). The 18 instances whose certification moved (plus `clay0305m`, `slay09m`,
+`rsyn0805m04m`), 3 reps per arm: certified (majority) 2 -> 12; gains on 9 `sssd`,
+`rsyn0815m04m` (0/3 -> 3/3) and `rsyn0820m03m` (1/3 -> 2/3); `tspn10` equal. One
+loss: `batchs121208m` 3/3 -> 0/3 (in the 1-rep panel it had gone 0 -> 1). Single-flag
+attribution, 3 reps each: base is itself 0/3 under that load (time-limit edge), and
+only row scaling changes the run (incumbent 1243940.8 vs 1241125.5, bound looser by
+~4,500); the cutoff and the cuts alone leave it as base. **The rule's harm clause
+fired: all three stay default OFF.** Next step for whoever picks this up: make row
+scaling conditional on the master actually tripping the #1296 gate (the `sssd` masters
+do, `batchs`/`clay` do not), then rerun this panel.
+
+Commands (session scratchpad): `sssd_entry.py`, `svc_one.py` and `run_svc.sh` (the
+product panels), `score_svc.py`, `panel_flag3.py` and `run_panel3a.sh`,
+`checkin_probe.py`, `m18_fix.py`.
+
+## 162. #2595: a refuter node's cost; a Rust solve (falsified, 2026-12-16)
+
+#2595's gastrans582 lever is `_lp_dive.refute_box`: it refutes the
+assignments SCIP refutes, at 52-66 ms a node against SCIP's 7-16 ms. Per
+node on one captured cool12 assignment (214 nodes, deterministic, idle
+machine; probes in the scratchpad, wrappers around each call):
+
+| piece | ms/node |
+| --- | --- |
+| HiGHS `run` (53.6 iterations, 4.2 ms of it a 0-iteration re-run) | 21.7 |
+| Python LP build (`k.assemble` 4.2, `HighsLp` set-up 4.5) | 8.7 |
+| the rest of `solve` (options, status, info) | ~5.5 |
+| DAG FBBT (297 calls: 83 nodes end in propagation) | 8.9 |
+| lifted FBBT | 3.8 |
+| `passModel` 0.6, `branch` 0.06 | 0.7 |
+
+The LP is 5243 columns by 16983 rows (42809 nonzeros), its structure the
+same at all 214 nodes; from parent to child a median of 979 values, 855
+right-hand sides and ~435 column bounds change (p90 3706 values). SCIP on
+the same assignment: 61 nodes in 0.47 s, presolved to 890 variables and
+267 constraints, 263 dual LP calls of 14.3 iterations at 0.034 ms each
+(0.12 s of LP in all). Our iterations cost 10x SCIP's and we take 4x as
+many: the gap is the LP's size first, Python plumbing second.
+
+Correction to #2595's SCIP knockouts: "presolve is not the
+lever" holds for node COUNT (SCIP refutes with aggregation off at similar
+counts); it is wrong for the cost of a node, where presolve shrinks the
+LP 14x in rows.
+
+**Falsified: a Rust `SpatialNodeLp.solve`.** Hypothesis: solving each node
+with the kernel's own node solve (`solve_spatial_node_from`, warm from the
+parent's basis) removes the ~15 ms of plumbing, 49 -> ~35 ms a node. Kill
+criterion: not faster than HiGHS plus its build. Built and run beside
+HiGHS on every node LP of the cool12 refutation: status agrees at 214 of
+214, but the median node takes 42.8 ms against HiGHS's 40.1 ms with its
+build, the mean 333 ms against 41.7 ms. Seven nodes took 3.5-19.8 s: the
+warm start failed and the cold solve took 7059-11409 pivots on 17k rows
+(one infeasible node took 19.8 s at 105 pivots, unexplained). The in-house
+simplex is ~2x slower than HiGHS's `run` on this LP. Not shipped.
+
+**Falsified: substituting out the linear equalities.** Hypothesis: the
+§154 substitution pass (SCIP's linear aggregations, linear positions only)
+run before lifting shrinks the node LP toward SCIP's size. Kill criterion:
+the LP does not shrink by a large factor. On cool12, kernel LP at the FBBT
+box:
+
+| model | cols | rows | lifted cols | LP rows |
+| --- | --- | --- | --- | --- |
+| original | 2186 | 3732 | 5243 | 16923 |
+| substituted | 1300 | 2969 | 4168 | 14685 |
+| integers fixed (as SCIP did) | 2186 | 3732 | 5249 | 17011 |
+| integers fixed, substituted | 1299 | 2967 | 4167 | 14743 |
+
+41% of the columns go, 13% of the LP rows. The LP is 6447 fixed rows
+(linear rows and lifted definitions, an equality as two `<=` rows) and
+10476 envelope rows (1492 terms and 1487 bilinear forms); the pass touches
+only the first. Not built.
+
+What is left of the size gap: the envelope rows, which SCIP adds as
+outer-approximation cuts only where the LP point violates them, and the
+equality rows written twice (one ranged row in HiGHS would do, up to ~2.7k
+rows).
+
+## 163. #2591: row scaling retired, the cutoff relaxation and the cuts graduated (2026-12-16)
+
+Follows §161. Measured on this branch: 141 instances (§161's panel 3a set, all 26
+`sssd` included), 30 s, 3 workers, arms interleaved; oracle `minlplib.solu`; every
+run checks its bound against the oracle and re-verifies its incumbent on a fresh
+parse. Run data stays in the session scratchpad.
+
+**Conditional row scaling: never fired; retired.** §161 ended on "make row scaling
+conditional on the master tripping the #1296 gate". Built that way (the engine
+retries only a gate-tripping entry with every row scaled by a power of two into
+`[1, 2)`; a gate-passing solve stays bit-identical), it fired on **0 of 141**
+instances. On the `sssd` masters it does try, and the scaled rows still trip the
+gate. Three arms, 1 rep: base 105, cutoff+cuts 112, all three 114 certified; the
+two extra (`rsyn0820m03m`, `tspn10`) are time-limit edge cases in which row scaling
+never ran. Unconditionally applied (§161) it cost `batchs121208m`. Neutral where it
+is safe and harmful where it acts: `DISCOPT_OA_MASTER_ROW_SCALE` is **retired**,
+flag and implementation, and the OA master builder is back to its pre-#2591 code
+(the whole function is identical by AST). The first removal left the equality-row
+loop unpacking the dropped scale factor: every master with a linear equality raised,
+and the route fell back to the default path, visible only as `sssd08-04persp` going
+from certified in ~1 s to uncertified at 30 s. Fixed before any measurement, with a
+test (`test_master_builder_takes_equality_rows`); the panel probe now records a
+route that raised.
+
+**Retraction (§161, panel 3a): "the noise-cutoff relaxation fired on 0 runs" is
+wrong.** `MilpNoiseRelaxCutoff` was incremented in `prepare_entry`, before the
+search's `profile::begin_solve`. In a fresh process profiling is not armed until
+`begin_solve` reads `DISCOPT_PROFILE`, so the increment was a no-op; once armed,
+`begin_solve` zeroes the per-solve dump anyway. The panel probes read the dump. With
+the count moved into `settle_cutoff` (after the search), the relaxation fires on 10
+`sssd*persp` instances and nowhere else in the 141. Test:
+`test_cutoff_relaxation_is_counted_in_a_fresh_profiled_process`, which fails on the
+old placement. §161's other claim, that the cuts need the row-scaled master
+(experiment 7, 16 -> 17 without it), does not hold on this code either: without row
+scaling the cutoff relaxation and the cuts certify both `sssd08-04persp` and
+`sssd18-08persp`, and without the cutoff relaxation neither certifies, scaled or not.
+
+**Graduation panel (pre-registered).** `DISCOPT_MILP_NOISE_RELAX_CUTOFF` and
+`DISCOPT_SHARED_SERVICE_CUTS` flipped default ON; arms `new` (both unset) vs
+`optout` (both `=0`). Rule: bar 1 clean (no bound past the oracle, no infeasible
+incumbent, no wrong certified objective, no instance certified by `optout` in >= 2/3
+reps and by `new` in <= 1/3), bar 2 (total wall no more than 5% worse, certified
+count not lower). 1 rep: 276 checks, 0 violations, 0 failed runs, 0 route
+crashes; the relaxation fired only in `new`. Certified 101 -> 112; total wall 1902 ->
+1668 s. Gains: 9 `sssd` (`sssd15-08`, `sssd15-08persp`, `sssd16-07`, `sssd18-08`,
+`sssd18-08persp`, `sssd20-08`, `sssd20-08persp`, `sssd22-08`, `sssd22-08persp`),
+plus `batchs101006m`, `rsyn0830m03m` and `tspn10` at the time limit. Lost:
+`rsyn0820m03m` (30.6 vs 30.9 s, at the limit in every panel since §161).
+
+3 reps per arm on the 15 instances whose certification moved, plus `batchs121208m`
+and `clay0305m` (90 runs, 0 failed, 0 infeasible incumbents, 0 route crashes):
+all 9 `sssd` 0/3 -> 3/3; `batchs101006m` 3/3 both; `rsyn0820m03m` 0/3 -> 1/3;
+`rsyn0830m03m` 1/3 -> 0/3; `tspn10` 1/3 -> 2/3; `clay0305m` 0/3 -> 1/3;
+`batchs121208m` 0/3 both. No instance certified by `optout` in >= 2/3 reps is
+certified by `new` in <= 1/3. **Both bars pass: the two flags graduate default ON**
+(`=0` keeps the old path), and `rsyn0820m03m`'s 1-rep loss was the time-limit edge.
+
+Commands (session scratchpad): `panel_grad.py` and `run_grad.sh` (the graduation
+panel, reading run totals via `profile_counters_py`), `panel_trio2.py` and
+`run_trio2.sh` (the three-arm row-scaling panel), `svc_one.py` and `run_svc.sh`.
+
+## 164. #2595: the LP dive's time budget; the dive beside the phase (2026-12-16)
+
+**Falsified first: lazy envelope rows.** Hypothesis: few envelope rows are
+needed at a refuter node, so a lazy-envelope LP is much smaller. The
+refuter's node LP has a zero objective, so "tight" or "binding" means only
+the vertex HiGHS landed on; a lazy loop is the real test. On cool12's
+node LP (5243 columns, 6447 fixed and 10536 envelope rows), adding
+violated envelope rows until none is left keeps 74% of the envelope rows,
+cuts total rows only 16%, and is 6.6x slower than the full LP.
+Not built. A zero objective is not a node-count lever either: three random
++-1 objectives and +1 or -1 on the aux columns moved the nodes to refute
+cold17 from 63 to 119-380 and cool12 from 214 to 72-201: no winner.
+
+**Where the 30 s went.** `lp_dive` was default OFF and, when on, ran after
+the heuristics-first phase and its extension (up to 70% of the limit): it
+started at about 21 s. Before the dive: the kernel spec
+build 4.1-5.7 s and two OBBT rounds 15-20 s. The nine "infeasible
+assignments" of #2595's refuter table were captured under an OBBT cut short
+at its share; with the full OBBT, cool12's first assignment is feasible.
+
+**Ceiling.** With the spec and the full two-round OBBT box served from a
+capture, the dive alone reached a verified point within 12 s on 5 of 10
+instances in both reps (cool12, warm15, mild11, cold13_95, mild11_95;
+6.6-11.5 s). With one OBBT round, 3 of 10, a different 3: the second round
+helps on balance and is not monotone. The misses failed on one completion
+NLP; SCIP proves each of those assignments infeasible (1.5-2.6 s). Each
+attempt there ran to its 10 s cap, at about 60 ms an Ipopt iteration.
+
+**Built.**
+
+1. *Ranged equality rows.* The kernel states a linear equality as two
+   fixed `<=` rows; `_KernelNodeLP.lp` drops the exact negation and gives
+   the first a `row_lower`. 1612 rows fewer on cool12 (16923).
+2. *Greedy OBBT order* (Gleixner et al. 2017; SCIP's `prop/obbt`): next,
+   the open bound nearest the last LP point, relative to its width.
+   With 1 and 2, two rounds on cool12 took 9.2 s against 21.3 s in one
+   run (16.3-16.8 s in two others), every bound within 2e-7 of the old
+   order's. Primal simplex on top reached 7.0 s but left an LP unsolved;
+   not taken.
+3. *Lazy lift certificate.* The spec build's real-box pass asked
+   `_lift_certificate` (a DCP walk, then an interval Hessian) of every
+   node; its answer matters only for a node relaxed to one aux column,
+   so it is now asked only then. Spec build 4.4-4.6 -> 2.7-2.9 s on cool12
+   and mild11; the spec is identical, array for array, on all 74 in-repo
+   corpus instances (40 build one) against main. Bound-neutral.
+4. *The dive beside the phase.* `Model.solve` starts `lp_dive` on a clone
+   in a thread with the heuristics-first phase (`DISCOPT_LP_DIVE_CONCURRENT`,
+   default ON), ending by 85% of the limit, 3 OBBT threads. A stop event
+   (`lp_dive`, `search`, `obbt_round`) ends it when the phase finds a
+   point; otherwise its point is re-verified on the declared model.
+   Under contention the spec build takes about 4.6 s, not 2.8 s
+   (the GIL).
+
+**Measured, 30 s `Model.solve`, the 10 gastrans582 instances, 2 reps,
+interleaved.** Concurrent dive with `lp_dive`'s defaults (OBBT share 0.35,
+10 s per completion attempt): no instance has a point in both reps. With
+OBBT share 0.5 and 4 s per attempt: warm15, mild11,
+cold13_95 and mild11_95 have a verified point in both reps, each certified
+optimal (zero objective); before, 0. Those settings are the concurrent
+dive's (`_LP_DIVE_CONCURRENT_KW`). Standalone at 27 s the dive finds 6 of
+10 (share 0.5).
+
+**Graduation panel** (in-repo corpus, 30 s, the 62 instances with integer
+columns, dive on vs off, interleaved): 0 incorrect, every point verified,
+certified 50 = 50, points 59 vs 60, total wall 499 vs 500 s. The one point
+lost, bchoco07's, was found in 0 of 3 reruns of either arm. `lp_dive`
+graduated default ON (`DISCOPT_HEUR_LP_DIVE=off` opts out).
+
+**Left on #2595.** cool12, cold17_95 and cool14_95: the refuter leaves an
+infeasible assignment open at its 60-node cap and the completion NLP
+spends its attempts on it. warm15_95, warm31_95, freezing30_95: a point in
+one rep of two. beuster and nuclear49 share nothing with this class
+(nuclear49's SCIP point is at 30.00 s).
+
+## 165. #2595: completing and refuting the dive's assignments (2026-12-16)
+
+Goal: a point within 30 s on the 10 gastrans582 instances of #2595. Measured
+on top of section 164 (`7474a9c60`). Scripts and run data in the session
+scratchpad, not committed. **No instance moved.** Six instances get points in
+30 s solves with and without everything below; cold17_95, cool12, cool14_95
+and freezing30_95 got none in any run. What ships is sound and faster where
+measured, and is recorded here with the reason it did not move the panel.
+
+### 165.1 Assignment presolve for the refuter (built, neutral)
+
+Entry experiment on cool12's dive assignment. SCIP 10's presolve, by ablation
+(active variables / rows; then the size and cold solve of discopt's relaxation
+LP built from SCIP's presolved export):
+
+| SCIP presolve | vars / rows | discopt LP | cold LP |
+|---|---|---|---|
+| full | 205 / 268 | 679 x 2295 | 8-11 ms |
+| no dual reductions | 415 / 375 | 997 x 2928 | 9 ms |
+| no aggregation | 788 / 922 | 1774 x 5458 | 45 ms |
+| no linear presolve | 1701 / 3723 | 4663 x 15930 | 113 ms |
+| none | - | 5249 x 16705 | 93 ms |
+
+Built: `refute_assignment` presolves the kernel spec with the assignment's box
+as its global box (`presolve_spec`, plus duplicate-term and duplicate-product
+merging and dropping rows the box implies), then refutes on the reduced spec.
+Node LP 5243 x 15371 -> about 2050 x 6150; node 45-50 ms -> 18-20 ms. On the
+9 captured assignments, refuted at a 60-node cap: 5 against 4 on the full
+spec. All 21 refutations on cold17_95 are infeasible per SCIP.
+
+Falsified on the way: carrying the model's DAG FBBT into the reduced engine
+(mapping the box through the presolve). cool12 260 nodes against 246 without;
+cold17_95 91 nodes in 6.8 s against 58 in 1.3 s. Not done.
+
+The presolve costs 0.3-0.4 s per assignment (`presolve_spec` is Python; hot:
+`equalities()` and the Fraction-based right-hand sides). Staged: the full
+spec gets 5 nodes first (`_QUICK_REFUTE_NODES`), and only a survivor is
+presolved. On cold17_95's 18 dive assignments: all 18 refuted within 5
+full-spec nodes, 4.4 s in all, against 7.4 s through the presolve.
+
+Panels, 30 s `Model.solve`, interleaved, every point `verify_point`-clean:
+presolve ON 12 / OFF 13 points of 30 (3 reps); with staging ON 14 / OFF 11.
+The OFF arm runs the same code in both panels and went 13 -> 11, so the
+difference is spread. No instance changed.
+
+### 165.2 The dive's leaves are one flip from feasible
+
+SCIP's minimum Hamming distance (binaries; general integers free) from
+discopt's leaf to a feasible assignment: cool12 1; cold17_95 1, and 6 on two
+leaves stopped at 60 s with a bound of 1. On cool12 the flip opens a valve
+(`i2074`: closed forces the arc's flow to 0 and frees its end pressures).
+
+Neither propagation nor refutation can pick the flip. From the dive's own
+leaf on its OBBT box, flipping each of 248 binaries: propagation kills 236
+and a 5-node refutation none more, in 4.8 s. Of the 11 kept (the leaf and
+10 flips), SCIP finds 2 feasible (flips 136 and 204, 0.2 s each at node 1)
+and proves 9 infeasible in 2.0-4.5 s and 45-403 nodes each. discopt's
+refuter leaves all 11 open at 255 nodes; `run_root_presolve` refutes none.
+So proving these infeasible is hard for SCIP too; finding the feasible one
+is easy, given a fast NLP.
+
+SCIP's own first points: ALNS on cool12, cold17_95 and freezing30_95 (8-9 s;
+with no incumbent only its RENS neighbourhood can run), MPEC on cool14_95
+(17.9 s).
+
+### 165.3 The completion NLP, substituted (built)
+
+On a fixed assignment, discopt's completion NLP took 2.6-4.1 s where it
+succeeded (cool12's 2 feasible flips) and ran to every cap where it did not.
+SCIP's sub-NLP runs on a model about 10x smaller. `ModelRepr.substitute` got
+two options, both exact and both default off:
+
+- `nonlinear_affine`: a doubleton's column is mapped affinely even inside a
+  nonlinear term, as SCIP's `SCIPaggregateVars` does. Refused by default
+  because interval arithmetic then widens enclosures (st_e32, section 154);
+  an NLP that is only evaluated has none.
+- `bound_fixed`: a column whose bounds coincide becomes a constant, with no
+  defining row (508 of 1081 remaining cool12 columns were such).
+
+`lp_dive` now solves each completion on the substituted model and lifts the
+point through the chain; `verify_point` on the declared model is unchanged.
+cool12 (columns, then the feasible flips' completion time):
+
+| substitution | columns | rows | flip 136 | flip 204 |
+|---|---|---|---|---|
+| none | 2186 | 3732 | 4.06 s | 2.59 s |
+| default | 1296 | 2964 | 2.65 s | 1.82 s |
+| + nonlinear_affine | 1081 | 2747 | 1.06 s | 0.66 s |
+| + bound_fixed | 492 | 1577 | 0.78 s | 0.52 s |
+
+Ipopt (MUMPS) on the default-substituted model: 2.0 and 3.6 s, against
+POUNCE's 2.65 and 1.82 s; the backend is not the gap. In 30 s solves the
+successful completions on five instances took 0.14-0.37 s. Panel on the
+10 instances, 2 reps: ON 10 / OFF 11 points, the same instances, all
+verified. `DISCOPT_LP_DIVE_REDUCED_NLP=0` opts out.
+
+Corpus panel (`flag_onoff_corpus_panel.py`, the in-repo 74, 30 s, 2 jobs):
+0 problems, 143 incumbent feasibility checks, certified 60 -> 60, none
+gained or lost, no bound past a reference, total wall 577 -> 575 s. Nodes
+differ only on time-limited rows (casctanks, heatexch_gen1, tspn12,
+cvxnonsep_psig30) and tspn08 (89/91). bchoco07 had a point OFF and none ON;
+re-run, a point in 3 of 7 OFF and 2 of 7 ON, every time from another phase
+(the dive found none in either arm). ON, the dive ran 10 completions where
+OFF ran 1, which competes with that phase for the interpreter; the runs do
+not separate that from spread. It stays a noted risk, not a measured loss.
+
+### 165.4 A one-flip leaf repair (measured, not shipped)
+
+After a failed completion, the repair scanned the leaf's one-flip
+neighbourhood through the filters of 164.2 and completed each survivor on
+the reduced NLP (1.5 s cap). Ordered by the failed NLP's final iterate (the
+largest relative row violation among rows one continuous column away from
+the binary's rows), flip 204 was first of the 11 survivors on cool12; in
+column order it was 10th. Offline that is about 3 s from a failed leaf.
+
+In the solve it never had the time. The dive's window is 22 s of 30 (it
+opens at 3.9 s): spec 4.3 s and OBBT 8.5 s, then 5.3 s of tree to the first
+leaf on cool12 (node LPs 2.3 s, refutation 2.0 s, propagation 1.0 s). The
+first completion started at 18.3-21.4 s of the window, and the repair got
+0-1.3 s in every run. Things tried, each on cool12: one completion attempt
+instead of three (60 of 60 point-finding completions in three panels
+succeeded on the first); a 1.5 s cap on the reduced NLP; one OBBT round
+(the first leaf at 15.1 s, or none); starting the dive at 1 s by skipping
+the early-point pass (the OBBT share and a slower tree took the gain). None
+gave the repair its 3 s. The repair is not shipped; this record is.
+
+### 165.5 Where #2595 stands
+
+The gap is the dive's fixed cost, not one step: SCIP reaches these points
+at 8-18 s with root OBBT 6.6 s and sub-solves of 0.2-0.9 s, while discopt's
+dive spends 13 s before its tree. Moving these four instances needs a
+cheaper dive front end (spec and OBBT), measured on one instance family,
+which section 2 of CLAUDE.md does not let a change rest on.

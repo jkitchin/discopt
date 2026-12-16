@@ -246,7 +246,14 @@ def test_sparse_path_preserves_the_ge_row_sign_convention():
     assert dense.ok and sparse.ok and dense.n_active_cons > 0
     ge = np.nonzero(sense == ">=")[0]
     assert np.allclose(dense.mu_full[ge], sparse.mu_full[ge], atol=1e-6)
-    assert np.allclose(np.sign(dense.mu_full), np.sign(sparse.mu_full))
+    # Signs of the multipliers that are not zero. A zero multiplier has no sign to
+    # preserve: the dense fit (``bvls`` since #2588) returns an exact 0 where the
+    # sparse one (``trf``) returns ~1e-11 or ~1e-24, and comparing their signs
+    # compares rounding. A flipped convention flips the nonzero ones, which this
+    # still catches.
+    nz = np.maximum(np.abs(dense.mu_full), np.abs(sparse.mu_full)) > 1e-6
+    assert nz.sum() > 0
+    assert np.array_equal(np.sign(dense.mu_full[nz]), np.sign(sparse.mu_full[nz]))
 
 
 # --------------------------------------------------------------------------
@@ -374,3 +381,36 @@ def test_tape_evaluator_is_routed_to_the_sparse_jacobian_when_large():
 
     J = jacobian_for_recovery(ev, np.array([0.3, -0.7]), m=_DENSE_JACOBIAN_COMPILE_LIMIT)
     assert sp.issparse(J), "a tape evaluator over the limit must yield a sparse Jacobian"
+
+
+def test_large_dense_refit_is_capped_like_a_sparse_one(monkeypatch):
+    """#2594 review, item 2: the caps are decided by the system's size, not its
+    storage. A large dense system reaches SciPy with the #1926 caps (as CSR on the
+    capped ``trf`` path); a small dense one still takes ``bvls`` uncapped. Before,
+    ``recover_multipliers`` set caps only for a sparse Jacobian and the dense branch
+    of ``bounded_least_squares`` dropped any caps it was given."""
+    import discopt._dual_recovery as DR
+    import scipy.sparse as _sp
+
+    calls = []
+    real = DR.lsq_linear
+
+    def spy(A, b, **kw):
+        calls.append((_sp.issparse(A), A.shape, dict(kw)))
+        return real(A, b, **kw)
+
+    monkeypatch.setattr(DR, "lsq_linear", spy)
+    n = DR.REFIT_LSMR_MAXITER + 5
+    big = np.eye(n)
+    caps = DR.refit_caps(big)
+    assert caps == {"lsmr_maxiter": DR.REFIT_LSMR_MAXITER, "max_iter": DR.REFIT_MAX_TRF_ITER}
+    res = DR.bounded_least_squares(big, np.ones(n), np.zeros(n), np.full(n, np.inf), **caps)
+    is_sparse, shape, kw = calls[-1]
+    assert is_sparse and shape == (n, n)
+    assert kw.get("max_iter") == DR.REFIT_MAX_TRF_ITER and "method" not in kw
+    assert np.allclose(res.x, 1.0, atol=1e-6)
+    small = np.eye(5)
+    assert DR.refit_caps(small) == {}
+    DR.bounded_least_squares(small, np.ones(5), np.zeros(5), np.full(5, np.inf))
+    assert calls[-1][2].get("method") == "bvls" and calls[-1][0] is False
+    assert len(calls) == 2

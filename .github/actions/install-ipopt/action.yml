@@ -82,14 +82,28 @@ runs:
           for i in 1 2 3; do
             sudo rm -rf "$DEBS"
             mkdir -p "$DEBS"
-            if sudo apt-get update \
-              && sudo apt-get install -y --no-install-recommends --download-only \
+            # A failed cache-hit `dpkg -i` leaves packages unpacked but
+            # unconfigured, and then every `apt-get install` below refuses with
+            # "Unmet dependencies" -- so the fallback could never recover from the
+            # stale cache it exists for. Measured on PR #2609 (run 49837900740,
+            # image 20261214.36.1): the cached closure lacked librdmacm1t64, which
+            # libfabric1 needs, and all three attempts failed. `apt-get -f install`
+            # installs the missing dependencies and configures the rest; it is a
+            # no-op when dpkg is consistent.
+            if ! sudo apt-get update || ! sudo apt-get install -y -f; then
+              echo "apt attempt $i failed; retrying in $((i * 15))s..." >&2
+              sleep $((i * 15))
+              continue
+            fi
+            if sudo apt-get install -y --no-install-recommends --download-only \
                    -o Dir::Cache::archives="$DEBS" $PKGS; then
               sudo rm -rf "$DEBS/partial" "$DEBS/lock"
               sudo chown -R "$(id -u):$(id -g)" "$DEBS"
               downloaded=("$DEBS"/*.deb)
               if [ "${#downloaded[@]}" -eq 0 ] && pkg-config --exists ipopt; then
-                path="preinstalled"  # the image already has everything; nothing to cache
+                # Nothing left to fetch: the image already had everything, or the
+                # `-f` repair above completed a half-installed cached closure.
+                path="preinstalled"  # nothing to cache
                 break
               fi
               if install_debs; then

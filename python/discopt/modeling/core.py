@@ -4943,6 +4943,23 @@ def objective_sense_sign(model: Model) -> float:
     return -1.0 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1.0
 
 
+def _scalar_constant_objective(model: "Model") -> Optional[float]:
+    """The value of ``model``'s objective when it is a finite scalar constant.
+
+    ``None`` on every doubt: no objective, a node other than :class:`Constant`,
+    a non-0-d or non-finite value. A sum that only happens to be constant
+    (``0 * x``) is not recognised; it keeps its usual route.
+    """
+    objective = model._objective
+    if objective is None:
+        return None
+    expr = objective.expression
+    if type(expr) is not Constant or np.ndim(expr.value) != 0:
+        return None
+    value = float(expr.value)
+    return value if math.isfinite(value) else None
+
+
 def repr_space_cutoff(
     repr_: Any,
     internal_cutoff: Optional[float],
@@ -5139,8 +5156,19 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
+#: * ``"constant_objective"`` -- the objective is a constant, so every feasible
+#:   point attains it and the constant is the optimum; granted only beside a
+#:   point ``verify_point`` accepted (``Model.solve``'s
+#:   ``_certify_constant_objective``).
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {
+        "bnb_tree",
+        "convex_proof",
+        "root_relaxation",
+        "lp_dual",
+        "external_solver",
+        "constant_objective",
+    }
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -5233,7 +5261,8 @@ def _withdraw_refused_incumbent(result, time_limit, max_nodes) -> None:
     5.7e-6 outside ``max(x-0.5, 1.5-x)**2 <= 10``, the exit polish's NLP errors on
     the ``max`` kink, and the repair lands on ``0.5 + sqrt(10)`` exactly. Only a
     point that survives neither is withdrawn: no ``x``, objective or gap, the
-    status naming the resource that ran out (``"unknown"`` if none did), and the
+    status naming the resource that ran out (``"unknown"`` if none did; the
+    route's ``termination`` decides it when it names a limit, #2583), and the
     dual bound left standing.
     """
     stats = result.solver_stats or {}
@@ -5250,13 +5279,29 @@ def _withdraw_refused_incumbent(result, time_limit, max_nodes) -> None:
         "verified (objective %s); no point is reported.",
         result.objective,
     )
-    result.status = _status_without_incumbent(
-        result.wall_time, time_limit, result.node_count or 0, max_nodes
-    )
+    # Parity phase 3: the route proved the root empty by rigorous certificates
+    # alone (every root node's relaxation empty over a finite box, no non-rigorous
+    # fathom, the tree exhausted with proof), so the refused point was the only
+    # thing standing between the search and its ``infeasible`` verdict. Measured on
+    # MINLPLib ``ex7_3_6`` (``=inf=``): the #2436 trivial point violates a row by
+    # 6.5e-5 (inside the search's 1e-4, outside the exit gate's 1e-6) and turned a
+    # certified ``infeasible`` (1 node) into ``unknown``. A point the #1537 repair
+    # verified returned above, so a feasible point always wins over the proof.
+    proved_empty = bool(stats.get("spatial/root_proved_empty"))
+    if proved_empty:
+        result.status = "infeasible"
+    else:
+        result.status = _status_without_incumbent(
+            result.wall_time,
+            time_limit,
+            result.node_count or 0,
+            max_nodes,
+            getattr(result, "termination", None),
+        )
     result.x = None
     result.objective = None
     result.gap = None
-    result.gap_certified = False
+    result.gap_certified = proved_empty
     for _dual in ("constraint_duals", "bound_duals_lower", "bound_duals_upper"):
         if getattr(result, _dual, None) is not None:
             setattr(result, _dual, None)
@@ -5566,8 +5611,9 @@ class SolveResult:
     bound_source : str or None
         Where a valid bound came from — one of
         :data:`~discopt.modeling.core.BOUND_SOURCES` (``"bnb_tree"``,
-        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``, and
-        ``"external_solver"`` for an unproved bound from ``solver="scip"``) — or ``None``
+        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``,
+        ``"constant_objective"``, and ``"external_solver"`` for an unproved bound
+        from ``solver="scip"``) — or ``None``
         when there is no bound, or when the producer asserted validity without
         naming a provenance. Diagnostic: ``bound_valid`` is the safety-critical
         flag; this says which machinery earned it.
@@ -6721,6 +6767,50 @@ _SOLVE_DEPTH: _contextvars.ContextVar[int] = _contextvars.ContextVar(
 _RESULT_CHECKS_OWNED: _contextvars.ContextVar[bool] = _contextvars.ContextVar(
     "discopt_result_checks_owned", default=False
 )
+
+
+#: The ``time.perf_counter()`` reading taken by :func:`_starts_solve_clock`, the
+#: outermost decorator on ``Model.solve``, for the solve body to adopt as its entry
+#: clock. ``None`` once adopted (see :func:`_adopt_solve_entry_clock`).
+_SOLVE_ENTRY_T0: _contextvars.ContextVar[Optional[float]] = _contextvars.ContextVar(
+    "discopt_solve_entry_t0", default=None
+)
+
+
+def _starts_solve_clock(fn):
+    """Start ``time_limit``'s clock before the other ``Model.solve`` decorators run.
+
+    ``time_limit`` is measured from the caller's entry, and the #844 fallback caps
+    its grant at what is left of it. The clock used to start in the body, after
+    the decorators' own work (the heuristic-stats scope, the result-check scope,
+    and ``_solve_owns_model``'s box snapshot). That work fell outside the budget:
+    measured under coverage, 0.24-0.85 ms per call and 10-47 ms on a process's first
+    solve, which overran the caller's limit by that much
+    (``test_fallback_budget_never_runs_past_the_callers_time_limit``, 1.16 and
+    1.39 ms past a 6 s limit on CI).
+    """
+
+    @_functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        token = _SOLVE_ENTRY_T0.set(_time.perf_counter())
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _SOLVE_ENTRY_T0.reset(token)
+
+    return wrapper
+
+
+def _adopt_solve_entry_clock() -> float:
+    """The entry clock :func:`_starts_solve_clock` took for this call, or now.
+
+    Read once and cleared, so a nested solve that reaches the body without the
+    decorator (``Model.solve.__wrapped__``) starts its own clock instead of
+    inheriting its caller's.
+    """
+    t0 = _SOLVE_ENTRY_T0.get()
+    _SOLVE_ENTRY_T0.set(None)
+    return _time.perf_counter() if t0 is None else t0
 
 
 def _runs_solve_result_checks(fn):
@@ -10606,6 +10696,7 @@ class Model:
 
     # ── Solve ──
 
+    @_starts_solve_clock
     @_publishes_heuristic_stats
     @_runs_solve_result_checks
     @_counts_solve_depth
@@ -10632,7 +10723,7 @@ class Model:
         solver: Optional[str] = None,
         validate: bool = False,
         verify_incumbent: bool = True,
-        gauss_newton: bool = False,
+        gauss_newton: Union[bool, str] = False,
         tuning: Optional["SolverTuning"] = None,
         debug: Any = None,
         heuristics: Optional[dict] = None,
@@ -11066,7 +11157,7 @@ class Model:
             engine read (e.g. on an MINLP) is listed under
             ``solver_stats["heuristics"]["switches_not_applied"]`` with a
             ``UserWarning``.
-        gauss_newton : bool, default False
+        gauss_newton : bool or "auto", default False
             If True and the objective is a non-negative-weighted sum of squares
             (e.g. ``dm.sum((C @ S - D) ** 2)`` or an explicit
             ``Σ (resid_i) ** 2``), use the Gauss-Newton objective Hessian
@@ -11079,8 +11170,12 @@ class Model:
             Hessian is always PSD and exact at a zero-residual solution, but
             drops the ``Σ rᵢ ∇²rᵢ`` curvature term, so it changes the Newton
             step (iteration path) without changing the KKT point converged to.
-            Silently falls back to the exact dense Hessian when the objective
-            is not a recognized sum of squares (or the model maximizes).
+            Falls back to the exact Hessian, with a logged WARNING, when the
+            objective is not a recognized sum of squares, the model maximizes,
+            or (tape arm) the model has a numpy-evaluated node.
+            ``"auto"`` does the same but logs the fallback at INFO: it means
+            "use Gauss-Newton where it applies", and is what
+            :func:`discopt.estimate.estimate_parameters` passes by default (#2603).
         debug : bool, str, or DebugSession, optional
             Attach the interactive branch-and-bound debugger (a "pdb for B&B").
             ``True`` / ``"repl"`` drops into a human REPL at the first
@@ -11109,8 +11204,9 @@ class Model:
             If *initial_solution* contains non-Variable keys.
         """
         # Entry clock: the #844 fallback below caps its budget at what is left of
-        # ``time_limit`` measured from HERE, not from the primary's start.
-        _t_solve0 = _time.perf_counter()
+        # ``time_limit`` measured from the caller's entry, not from the primary's
+        # start. Taken by ``@_starts_solve_clock`` before the other decorators run.
+        _t_solve0 = _adopt_solve_entry_clock()
         # #2469: the sign-LP useless count is per solve (the rows and memo persist).
         from discopt._relax.nonlinear_bound_tightening import (
             reset_lp_sign_counter as _reset_lp_sign_counter,
@@ -11128,6 +11224,9 @@ class Model:
             kwargs.get("relaxation_arithmetic", "mccormick"),
             kwargs.get("use_learned_relaxations", False),
         )
+        # Before any route can return: a misspelled mode must not run as True.
+        if isinstance(gauss_newton, str) and gauss_newton != "auto":
+            raise ValueError(f"gauss_newton must be True, False or 'auto', got {gauss_newton!r}")
         # #2441 step 0: ``heuristics=`` is consumed by ``@_publishes_heuristic_stats``
         # (folded into ``tuning`` or published as the ambient tuning) and never
         # reaches this body; it is in the signature so ``help(Model.solve)`` shows it.
@@ -11153,6 +11252,48 @@ class Model:
 
         _ubm_snapshot = _ubm_use_counts(self)
 
+        # ``DISCOPT_PRESOLVE_APPLY`` (default OFF, ``=1`` opts in): solve the model
+        # the Rust presolve's substitution pass reduces it to, and lift the point back
+        # (``_presolve_apply``). Only the caller's own top-level solve, with nothing
+        # the reduced model cannot carry through (callbacks, a start point, derived
+        # reports); before recentring, so the reduced solve gets the whole limit.
+        from discopt.modeling import _presolve_apply
+
+        if (
+            _presolve_apply.apply_enabled()
+            and _SOLVE_DEPTH.get() == 1
+            and not stream
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and initial_solution is None
+            and warm_start is None
+            and solver is None
+            and not (llm or sensitivity or validate)
+        ):
+            _pa_result = _presolve_apply.try_solve(
+                self,
+                dict(
+                    time_limit=time_limit,
+                    gap_tolerance=gap_tolerance,
+                    abs_gap_tolerance=abs_gap_tolerance,
+                    threads=threads,
+                    deterministic=deterministic,
+                    partitions=partitions,
+                    skip_convex_check=skip_convex_check,
+                    nlp_bb=nlp_bb,
+                    verify_incumbent=verify_incumbent,
+                    gauss_newton=gauss_newton,
+                    tuning=tuning,
+                    debug=debug,
+                    **kwargs,
+                ),
+                _t_solve0 + float(time_limit),
+            )
+            if _pa_result is not None:
+                return _pa_result
+
         # --- #1537 C: exact recentring of large-offset variables (default ON; =0 opts out) ---
         # A box far from the origin is the same model in coordinates ``x = z + c``
         # but not the same numerics (23/69 certificates lost and 4 false ones under
@@ -11169,8 +11310,14 @@ class Model:
             # a tightened model of its own (RENS, a relaxation probe...) is a nested
             # ``Model.solve``; recentring those broke bound neutrality on unshifted
             # models (graduation panel: 4stufen, hda, heatexch_gen* reported moved
-            # variables although the user's model has nothing to move).
-            and _SOLVE_DEPTH.get() == 1
+            # variables although the user's model has nothing to move). The
+            # presolve-apply route's reduced model (``DISCOPT_PRESOLVE_APPLY``) is the
+            # caller's solve too, one level down: without recentring the native kernel
+            # refused st_e16's reduced model (certified in 1 s unreduced).
+            and (
+                _SOLVE_DEPTH.get() == 1
+                or (_SOLVE_DEPTH.get() == 2 and getattr(self, "_presolve_reduced", False))
+            )
             and not getattr(self, "_recentre_inner", False)
             and not stream
             and lazy_constraints is None
@@ -11273,6 +11420,16 @@ class Model:
                     float(gap_tolerance),
                     _resolve_abs_gap_tolerance(abs_gap_tolerance),
                 )
+                # #2281: the model-level guards judge facts the twin does not
+                # carry, so they run on THIS model, as on the unrecentred path. The
+                # twin writes both sides of every shifted integer, so its
+                # ``_int_default_sides`` is empty and a point on the invented
+                # ``ub = 1e6`` was certified (``min -x``, ``x >= 999_000`` integer,
+                # was ``optimal``); ``_ro_conservative_rows`` is not copied either.
+                # Downgrade-only, in the unrecentred path's order.
+                self._withhold_default_box_certificate(result)
+                self._withhold_user_big_m_certificate(result, _ubm_snapshot)
+                self._withhold_conservative_ro_certificate(result)
                 if result.x is not None:
                     from discopt._evaluator_cache import solution_state_fingerprint
 
@@ -11388,6 +11545,9 @@ class Model:
         # ``solver._make_evaluator`` when (re)building the NLPEvaluator; toggling
         # it participates in the evaluator-cache fingerprint.
         self._gauss_newton_hessian = bool(gauss_newton)
+        # ``"auto"`` (#2603): a decline is expected, not a dropped request, so the
+        # evaluators log it at INFO instead of WARNING.
+        self._gauss_newton_auto = gauss_newton == "auto"
 
         # Validate initial solution if provided
         _x0_flat = None
@@ -11502,6 +11662,8 @@ class Model:
         from discopt.validation.feasibility import declared_variables as _declared_variables
 
         _declared_vars_entry = _declared_variables(self)
+        # A constant objective, read before any route can rewrite the objective.
+        _constant_objective_entry = _scalar_constant_objective(self)
         _declared_cons_entry = list(self._constraints)
         _declared_builder_rows_entry = self._num_builder_constraint_rows()
 
@@ -11522,6 +11684,51 @@ class Model:
             from discopt.validation.feasibility import DeclaredLogic, has_declared_logic
 
             return DeclaredLogic(self) if has_declared_logic(self) else None
+
+        def _judge_declared_point(res, evaluator=None, declared=None, logic=None):
+            """``verify_point``'s verdict on ``res.x`` over the DECLARED model.
+
+            Shared by the #1561 backstop and the constant-objective certificate
+            below, so both judge a point by the same rule. Returns ``(ok, reason)``;
+            a check that cannot run is a rejection (§7), never a pass.
+            """
+            import numpy as _np
+
+            from discopt.validation.feasibility import verify_point
+
+            try:
+                if evaluator is None and _model_unchanged_since_entry():
+                    # #1743: an all-affine model's rows are read off the affine
+                    # walk, not a tape/JAX evaluator built after the solve.
+                    from discopt._affine_evaluator import post_solve_evaluator
+
+                    evaluator = post_solve_evaluator(self)
+                    declared = _declared_vars_entry
+                    logic = _declared_logic_now()
+                if evaluator is not None:
+                    if declared is None:
+                        raise ValueError("a pre-solve evaluator needs its declared variables")
+                    _cols = [d.name for d in declared]
+                else:
+                    _cols = [v.name for v in self._variables]
+                _flat = _np.concatenate(
+                    [
+                        _np.atleast_1d(_np.asarray(res.x[_n], dtype=_np.float64)).ravel()
+                        for _n in _cols
+                    ]
+                )
+                if evaluator is not None:
+                    _verdict = verify_point(
+                        self, _flat, evaluator=evaluator, variables=declared, logic=logic
+                    )
+                else:
+                    _verdict = verify_point(self, _flat)
+                _ok, _reason = bool(_verdict.ok), _verdict.reason
+            except Exception as _vexc:
+                # A check that cannot run cannot vouch for a certificate (§7):
+                # decertify rather than publish an unchecked one.
+                _ok, _reason = False, f"verification raised {type(_vexc).__name__}: {_vexc}"
+            return _ok, _reason
 
         def _withhold_unverified_certificate(
             res: "SolveResult", evaluator=None, declared=None, logic=None
@@ -11560,42 +11767,7 @@ class Model:
                 return
             import logging as _vlogging
 
-            import numpy as _np
-
-            from discopt.validation.feasibility import verify_point
-
-            try:
-                if evaluator is None and _model_unchanged_since_entry():
-                    # #1743: an all-affine model's rows are read off the affine
-                    # walk, not a tape/JAX evaluator built after the solve.
-                    from discopt._affine_evaluator import post_solve_evaluator
-
-                    evaluator = post_solve_evaluator(self)
-                    declared = _declared_vars_entry
-                    logic = _declared_logic_now()
-                if evaluator is not None:
-                    if declared is None:
-                        raise ValueError("a pre-solve evaluator needs its declared variables")
-                    _cols = [d.name for d in declared]
-                else:
-                    _cols = [v.name for v in self._variables]
-                _flat = _np.concatenate(
-                    [
-                        _np.atleast_1d(_np.asarray(res.x[_n], dtype=_np.float64)).ravel()
-                        for _n in _cols
-                    ]
-                )
-                if evaluator is not None:
-                    _verdict = verify_point(
-                        self, _flat, evaluator=evaluator, variables=declared, logic=logic
-                    )
-                else:
-                    _verdict = verify_point(self, _flat)
-                _ok, _reason = bool(_verdict.ok), _verdict.reason
-            except Exception as _vexc:
-                # A check that cannot run cannot vouch for a certificate (§7):
-                # decertify rather than publish an unchecked one.
-                _ok, _reason = False, f"verification raised {type(_vexc).__name__}: {_vexc}"
+            _ok, _reason = _judge_declared_point(res, evaluator, declared, logic)
             if _ok:
                 return
             _vlogging.getLogger("discopt.solver").error(
@@ -11611,6 +11783,51 @@ class Model:
             res.gap_certified = False
             res.solver_stats = dict(res.solver_stats or {})
             res.solver_stats["certificate/incumbent_unverified"] = 1.0
+
+        def _certify_constant_objective(
+            res: "SolveResult", evaluator=None, declared=None, logic=None
+        ) -> None:
+            """A verified point of a constant-objective model is a certified optimum.
+
+            Every feasible point of ``min c`` (or ``max c``) attains ``c``, so the
+            first point ``verify_point`` accepts on the declared model closes the
+            gap: objective and bound are both ``c``. The routes did not know this:
+            a feasibility model (MINLPLib's gastrans582 family, camcns, gancns:
+            27 instances whose objective is ``0``) whose search found a point at
+            30 s came back ``time_limit`` or ``feasible`` with ``bound=0.0`` and no
+            certificate, or with no bound at all. This generalises
+            ``solver._constant_objective_result`` (#1385, zero columns) to models
+            with columns, using the incumbent the solve found.
+
+            Upgrade-only and fail-closed: a result that is already certified, has
+            no point, or ended in a status without a point (``infeasible``,
+            ``error``, ...) is untouched; the point must pass the same check as the
+            #1561 backstop, and every guard after this one can still withdraw the
+            certificate.
+            """
+            if _constant_objective_entry is None or not res.x:
+                return
+            if res.status == "optimal" and res.gap_certified:
+                return
+            if res.status not in (
+                "feasible",
+                "time_limit",
+                "node_limit",
+                "iteration_limit",
+                "optimal",
+            ):
+                return
+            _ok, _reason = _judge_declared_point(res, evaluator, declared, logic)
+            if not _ok:
+                return
+            _c = _constant_objective_entry
+            res.status = "optimal"
+            res.objective = _c
+            res._set_bound(_c, valid=True, source="constant_objective")
+            res.gap = 0.0
+            res.gap_certified = True
+            res.solver_stats = dict(res.solver_stats or {})
+            res.solver_stats["certificate/constant_objective"] = 1.0
 
         def _repair_published_incumbent(
             res: "SolveResult", evaluator=None, declared=None, logic=None
@@ -11820,6 +12037,98 @@ class Model:
             if was_certified and not res.gap_certified:
                 stats["certificate/repair_decertified"] = 1.0
 
+        def _requested_feasibility_tol() -> Optional[float]:
+            """The caller's ``constr_viol_tol`` when it is TIGHTER than the 1e-6
+            every exit gate holds a point to, else ``None`` (#2584)."""
+            from discopt.solver import _resolve_pounce_options
+            from discopt.validation.feasibility import ABS_TOL
+
+            opts = _resolve_pounce_options(
+                kwargs.get("ipopt_options"), kwargs.get("pounce_options")
+            )
+            raw = (opts or {}).get("constr_viol_tol")
+            if raw is None or isinstance(raw, bool):
+                return None
+            try:
+                tol = float(raw)
+            except (TypeError, ValueError):
+                return None  # POUNCE refuses the option itself, with its own message
+            return tol if 0.0 < tol < ABS_TOL else None
+
+        def _withhold_requested_feasibility_certificate(
+            res: "SolveResult", evaluator=None, declared=None
+        ) -> None:
+            """#2584: no certificate on a point outside the caller's ``constr_viol_tol``.
+
+            Every route's exit gate (NLP-BB's and the spatial tree's #954/#1659
+            gate, the native kernel's ``verify_point``) holds the incumbent to the
+            repo's 1e-6. A caller who asks POUNCE for ``constr_viol_tol=1e-9`` --
+            the GAMS link's ``discopt.opt`` forwards it -- is asking for a point
+            feasible to 1e-9, and was certified one violated by up to 1e-6
+            (reported: a WTN power-chain incumbent at 1.92e-9 against a requested
+            1e-9). Judged here, at the one place every route's result passes,
+            AFTER the #1537 E repair, so the point judged is the one published and
+            the repair has had its chance to drive the residual to float noise.
+
+            :func:`~discopt.validation.feasibility.absolute_feasibility_excess` is
+            the test: every algebraic row and declared bound, absolute, with only
+            float evaluation noise forgiven. Downgrade-only: a point that fails is
+            still published, ``feasible`` and uncertified; ``bound`` is untouched.
+            ``solver_stats["certificate/requested_feasibility_excess"]`` records
+            the measured excess (clamped at 0) whenever the check runs.
+            """
+            tol = _requested_feasibility_tol()
+            if tol is None or not res.x or res.objective is None:
+                return
+            import logging as _flogging
+
+            import numpy as _np
+
+            from discopt.validation.feasibility import absolute_feasibility_excess
+
+            if evaluator is None:
+                # As in ``_withhold_unverified_certificate``: without a pre-solve
+                # snapshot the rows are compiled now. When the solve left the model
+                # untouched that is the declared model; when it did not, the
+                # post-solve model (declared rows plus the solver's own additions,
+                # columns included) is judged -- stricter, never looser.
+                from discopt._affine_evaluator import post_solve_evaluator
+
+                evaluator = post_solve_evaluator(self)
+                declared = _declared_vars_entry if _model_unchanged_since_entry() else None
+            _names = [d.name for d in (declared or self._variables)]
+            if not set(_names) <= set(res.x):
+                excess, where, n_cmp = _np.inf, "the result lacks a column", 0
+            else:
+                _flat = _np.concatenate(
+                    [
+                        _np.atleast_1d(_np.asarray(res.x[n], dtype=_np.float64)).ravel()
+                        for n in _names
+                    ]
+                )
+                excess, where, n_cmp = absolute_feasibility_excess(
+                    self, _flat, evaluator=evaluator, variables=declared
+                )
+            stats = res.solver_stats = dict(res.solver_stats or {})
+            stats["certificate/requested_feasibility_excess"] = float(max(excess, 0.0))
+            if excess <= tol:
+                return
+            if res.status == "optimal" or res.gap_certified:
+                _flogging.getLogger("discopt.solver").warning(
+                    "requested constr_viol_tol=%.0e (#2584): the incumbent (objective=%s) "
+                    "is outside it -- %s violated by %.3e (%d comparisons). Reporting it "
+                    "as 'feasible', uncertified.",
+                    tol,
+                    res.objective,
+                    where,
+                    excess,
+                    n_cmp,
+                )
+                if res.status == "optimal":
+                    res.status = "feasible"
+                res.gap_certified = False
+                stats["certificate/requested_feasibility_unmet"] = 1.0
+
         _ck_elapsed = 0.0
         # #1422: the native-tree share of ``_ck_elapsed``, so the attempt can be
         # billed to ``wall_time`` without breaking its rust/python partition.
@@ -11937,6 +12246,7 @@ class Model:
                 # improves what is published (downgrade-only), and #1551 judges that.
                 _withhold_unverified_certificate(_ck_res)
                 _repair_published_incumbent(_ck_res)
+                _withhold_requested_feasibility_certificate(_ck_res)
                 _guard_unresolved_objective(_ck_res)
                 self._withhold_default_box_certificate(_ck_res)
                 self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
@@ -12222,23 +12532,39 @@ class Model:
                     # The phase's sub-NLPs are not the solve: keep them out of an
                     # attached debugger, as nested sub-solves are.
                     with _hf_debug.silenced():
-                        from discopt.solver import _resolve_pounce_options
-
-                        _heur_first = _heur_first_point(
-                            self,
-                            time_limit,
-                            _resolve_pounce_options(
-                                kwargs.get("ipopt_options"), kwargs.get("pounce_options")
-                            ),
-                            solve_t0=_t_solve0,
+                        from discopt.solver import (
+                            _resolve_pounce_options,
+                            _start_concurrent_lp_dive,
                         )
-                        # #2491: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``, default
-                        # OFF) when the phase found nothing; its point is used exactly
-                        # as the phase's would be.
-                        if _heur_first is None:
-                            from discopt.solver import _lp_dive_point
 
-                            _heur_first = _lp_dive_point(self, time_limit, _t_solve0)
+                        # #2595: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``, default
+                        # ON) starts beside the phase, on a clone, when it runs at all
+                        # (``DISCOPT_LP_DIVE_CONCURRENT``); its point is used exactly
+                        # as the phase's would be, and only when the phase found none.
+                        _dive = _start_concurrent_lp_dive(self, time_limit, _t_solve0)
+                        try:
+                            _heur_first = _heur_first_point(
+                                self,
+                                time_limit,
+                                _resolve_pounce_options(
+                                    kwargs.get("ipopt_options"), kwargs.get("pounce_options")
+                                ),
+                                solve_t0=_t_solve0,
+                            )
+                        except BaseException:
+                            if _dive is not None:
+                                _dive.cancel()
+                            raise
+                        if _dive is not None and _heur_first is not None:
+                            _dive.cancel()
+                        if _heur_first is None:
+                            if _dive is not None:
+                                _heur_first = _dive.result()
+                            else:
+                                # #2491: the dive after the phase found nothing.
+                                from discopt.solver import _lp_dive_point
+
+                                _heur_first = _lp_dive_point(self, time_limit, _t_solve0)
 
         from discopt._relax.factorable_reform import _max_expr_node_count
 
@@ -12345,6 +12671,100 @@ class Model:
         # The pre-setup heuristics' refutations may have advanced it; the solve
         # starts from zero.
         _reset_lp_sign_counter(self)
+
+        _caller_seed_memo: list[Optional[dict]] = []
+
+        def _verified_caller_seed() -> Optional[dict]:
+            """The caller's ``initial_solution`` / ``warm_start`` point as a
+            ``SolveResult.x`` dict when ``verify_point`` accepts it on the declared
+            model, else ``None``. Unlike the finders' points it arrives unchecked,
+            so it is judged here, by the #1561 rule, once per solve.
+
+            ``None`` under the pre-setup finders' exclusions (#2471): a solver the
+            caller named (``solver="pounce"`` promises one local solve and reports
+            its own point), callbacks (a ``lazy_constraints`` or ``cut_callback``
+            may reject a point ``verify_point`` accepts, and an
+            ``incumbent_callback`` vetoes points), and a decomposition."""
+            if not _caller_seed_memo:
+                _seed_x = None
+                if (
+                    _x0_flat is not None
+                    and solver in (None, "bb")
+                    and lazy_constraints is None
+                    and incumbent_callback is None
+                    and cut_callback is None
+                    and not kwargs.get("decomposition")
+                    and _model_unchanged_since_entry()
+                ):
+                    from types import SimpleNamespace as _SeedNS
+
+                    from discopt.solver import _unpack_solution as _unpack_seed
+
+                    _cand = _unpack_seed(self, np.asarray(_x0_flat, dtype=np.float64))
+                    if _verify_snap is not None and _verify_snap_vars is not None:
+                        _seed_ok, _ = _judge_declared_point(
+                            _SeedNS(x=_cand),
+                            _verify_snap[0],
+                            _verify_snap_vars,
+                            _verify_snap_logic,
+                        )
+                    else:
+                        _seed_ok, _ = _judge_declared_point(_SeedNS(x=_cand))
+                    _seed_x = _cand if _seed_ok else None
+                _caller_seed_memo.append(_seed_x)
+            return _caller_seed_memo[0]
+
+        def _constant_objective_pre_result():
+            """The first verified point in hand before the search, as the result,
+            when the objective is a constant; ``None`` otherwise. The caller's
+            ``initial_solution`` / ``warm_start`` is verified here
+            (:func:`_verified_caller_seed`). Each finder (#2471's early primal, the
+            #2469 trivial points and heuristics-first phase) returns only points
+            ``verify_point`` accepted on the declared model, flat over the variables
+            declared at entry, which ``_model_unchanged_since_entry`` confirms.
+
+            The result skips ``solve_model``, so it carries no multipliers and no
+            route statistics: there is no NLP or tree solve to report them from."""
+            if _constant_objective_entry is None or not _model_unchanged_since_entry():
+                return None
+            from discopt.solver import _unpack_solution as _unpack_const
+
+            _seed_x = _verified_caller_seed()
+            if _seed_x is not None:
+                _wall = _time.perf_counter() - _t_primary0
+                return SolveResult(
+                    status="feasible",
+                    objective=_constant_objective_entry,
+                    x=_seed_x,
+                    wall_time=_wall,
+                    python_time=_wall,
+                    node_count=0,
+                    bound_valid=False,
+                    algorithm_route="constant objective: verified initial point",
+                )
+            for _flat, _src in (
+                (None if _early_seed is None else _early_seed.x, "early primal"),
+                (None if _trivial_early is None else _trivial_early[0], "trivial point"),
+                (None if _heur_first is None else _heur_first[0], "heuristics-first"),
+            ):
+                if _flat is None:
+                    continue
+                _wall = _time.perf_counter() - _t_primary0
+                return SolveResult(
+                    status="feasible",
+                    objective=_constant_objective_entry,
+                    x=_unpack_const(self, np.asarray(_flat, dtype=np.float64)),
+                    wall_time=_wall,
+                    python_time=_wall,
+                    node_count=0,
+                    bound_valid=False,
+                    algorithm_route=f"constant objective: verified {_src} point",
+                )
+            return None
+
+        # Judged now, on the model as declared: the solve may add columns and rows,
+        # after which the declared model cannot be rebuilt to judge it against.
+        _verified_caller_seed()
         _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
         try:
             with (
@@ -12353,26 +12773,36 @@ class Model:
                 collect_squared_soc_rows() as _soc_rows_by_model,
                 _early_seed_scope(_early_seed),
             ):
-                result = solve_model(
-                    self,
-                    time_limit=_primary_tl,
-                    incumbent_time_extension=_fb_extension,
-                    gap_tolerance=gap_tolerance,
-                    abs_gap_tolerance=abs_gap_tolerance,
-                    threads=threads,
-                    deterministic=deterministic,
-                    partitions=partitions,
-                    initial_point=_x0_flat,
-                    warm_start=_warm_start_state,
-                    skip_convex_check=skip_convex_check,
-                    nlp_bb=nlp_bb,
-                    lazy_constraints=lazy_constraints,
-                    incumbent_callback=incumbent_callback,
-                    node_callback=node_callback,
-                    cut_callback=cut_callback,
-                    solver=solver,
-                    tuning=tuning,
-                    **kwargs,
+                # A constant objective with a verified pre-setup point: every
+                # feasible point is optimal, so there is nothing to search for.
+                # The point is returned uncertified, as ``feasible``; the
+                # certificate is granted below by ``_certify_constant_objective``,
+                # which judges it again, and the later guards can withdraw it.
+                _const_pre = _constant_objective_pre_result()
+                result = (
+                    _const_pre
+                    if _const_pre is not None
+                    else solve_model(
+                        self,
+                        time_limit=_primary_tl,
+                        incumbent_time_extension=_fb_extension,
+                        gap_tolerance=gap_tolerance,
+                        abs_gap_tolerance=abs_gap_tolerance,
+                        threads=threads,
+                        deterministic=deterministic,
+                        partitions=partitions,
+                        initial_point=_x0_flat,
+                        warm_start=_warm_start_state,
+                        skip_convex_check=skip_convex_check,
+                        nlp_bb=nlp_bb,
+                        lazy_constraints=lazy_constraints,
+                        incumbent_callback=incumbent_callback,
+                        node_callback=node_callback,
+                        cut_callback=cut_callback,
+                        solver=solver,
+                        tuning=tuning,
+                        **kwargs,
+                    )
                 )
         finally:
             _HEUR_FIRST_SEED.reset(_hf_token)
@@ -12410,6 +12840,14 @@ class Model:
             from discopt._relax.soc_rewrite import convert_squared_soc_duals
 
             convert_squared_soc_duals(result, self, _soc_rows)
+
+        # --- #2588: the bigm hull pass appends rows the caller did not write ---- #
+        if isinstance(result, SolveResult):
+            from discopt._relax.bigm_hull import strip_duals
+            from discopt._relax.shared_service import strip_duals as strip_service_duals
+
+            strip_duals(result)
+            strip_service_duals(result)
 
         # --- Bill the convex-kernel attempt to the reported wall (#1422) ------ #
         # #911 made the DECLINED attempt's wall count against the budget handed to
@@ -12899,6 +13337,27 @@ class Model:
                         else "early trivial point"
                     )
                     result.algorithm_route = f"{result.algorithm_route or 'unknown'} [#2469 {_tag}]"
+            # The caller's own verified point is never dropped. Measured on
+            # MINLPLib gancns at 30 s: seeded with a certified-optimal point as
+            # ``initial_solution``, the solve returned ``time_limit`` with no
+            # ``x`` at all. Same gate as the points above: installed only when it
+            # improves on the route's incumbent, refused loudly on a contradiction.
+            _seed_x = _verified_caller_seed()
+            if _seed_x is not None:
+                _seed_obj = _objective_at_point(self, _seed_x)
+                if _seed_obj is not None and _adopt_verified_incumbent(
+                    self,
+                    result,
+                    float(_seed_obj),
+                    _seed_x,
+                    abs_gap_tolerance,
+                    what="caller's initial point: DISCARDING the verified point",
+                    issue="initial point",
+                    adopted_log="caller's initial point: adopted the verified point",
+                ):
+                    result.algorithm_route = (
+                        f"{result.algorithm_route or 'unknown'} [verified initial point]"
+                    )
 
         # Attach model reference and auto-generate LLM explanation
         result._model = self
@@ -12980,6 +13439,14 @@ class Model:
             # judges the point the ROUTE certified: a route whose gate accepted a
             # point verify_point rejects loses its certificate whatever the repair
             # below makes of the point.
+            # A verified point of a constant objective is its certified optimum.
+            # Before #1561 so that backstop re-judges what this grants.
+            if _verify_snap is not None and _verify_snap_vars is not None:
+                _certify_constant_objective(
+                    result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
+                )
+            else:
+                _certify_constant_objective(result)
             if _verify_snap is not None and _verify_snap_vars is not None:
                 _withhold_unverified_certificate(
                     result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
@@ -12994,6 +13461,13 @@ class Model:
                 )
             else:
                 _repair_published_incumbent(result)
+            # #2584: after the repair, so the published point is the one judged.
+            if _verify_snap is not None and _verify_snap_vars is not None:
+                _withhold_requested_feasibility_certificate(
+                    result, _verify_snap[0], _verify_snap_vars
+                )
+            else:
+                _withhold_requested_feasibility_certificate(result)
             _guard_unresolved_objective(result)
             # #1678 (b): after every other guard, so nothing re-grants it.
             self._withhold_default_box_certificate(result)
@@ -13090,14 +13564,14 @@ class Model:
         # incumbent was produced and then refused, with its own WARNING; "could not
         # bound this objective" would misdescribe that too.
         # #1753: a deliberate local solve (skip_convex_check=True) builds no
-        # relaxation either; the abstained-classifier local route gets its own
-        # warning below instead of the envelope advice.
+        # relaxation either. It is the only ``local-nlp:`` route: since #2600 a
+        # classifier that abstains sends the model to the spatial B&B instead.
         _local_nlp_route = isinstance(result, SolveResult) and (
             result.algorithm_route or ""
         ).startswith("local-nlp:")
         _no_bound_by_design = isinstance(result, SolveResult) and (
             (result.algorithm_route or "").startswith("pounce:")
-            or (_local_nlp_route and "skip_convex_check=True" in (result.algorithm_route or ""))
+            or _local_nlp_route
             or bool((result.solver_stats or {}).get("certificate/objective_unresolved"))
             # #1678 (b): withdrawn because it rested on the default box, with its
             # own warning naming the variables.
@@ -13163,23 +13637,6 @@ class Model:
                     result.status,
                     describe_poles(_poles),
                 )
-        elif (
-            isinstance(result, SolveResult)
-            and result.bound is None
-            and result.status not in ("infeasible", "unbounded")
-            and not _no_bound_by_design
-            and _local_nlp_route
-        ):
-            # #1753: the convexity classifier abstained, so the solve ran one local
-            # NLP and built no relaxation; the envelope advice would misdescribe it.
-            _logging.getLogger("discopt.solver").warning(
-                "No valid dual bound was produced for model %r (status=%s): "
-                "convexity could not be established, so the model was solved by a "
-                "single local NLP and no relaxation was built. The result is a "
-                "feasible point with no global optimality claim.",
-                self.name,
-                result.status,
-            )
         elif (
             isinstance(result, SolveResult)
             and result.bound is None
@@ -14788,7 +15245,7 @@ class Model:
         """
         if name in self._names:
             raise ValueError(f"Name '{name}' already used in model")
-        if name.startswith(GDP_AUX_PREFIX):
+        if name.startswith(GDP_AUX_PREFIX) and not getattr(self, "_allow_generated_names", False):
             raise ValueError(
                 f"Name {name!r} is reserved: the {GDP_AUX_PREFIX!r} prefix belongs to "
                 "GDP compiler auxiliaries (disjunction selectors, Tseitin variables), "
@@ -15663,7 +16120,7 @@ def _rebalance_deep_sum(expr: "Expression") -> "Expression":
     return terms[0]
 
 
-def model_from_repr(rep, name: str) -> Model:
+def model_from_repr(rep, name: str, allow_generated_names: bool = False) -> Model:
     """Build a Python :class:`Model` from a Rust ``ModelRepr``.
 
     Shared by :func:`from_nl` (whose ``rep`` comes from the ``.nl`` parser) and
@@ -15685,6 +16142,11 @@ def model_from_repr(rep, name: str) -> Model:
     from discopt._relax.nl_reconstruction import reconstruct_dag
 
     m = Model(name)
+    # A faithful copy of a model that already holds a GDP lowering's auxiliaries
+    # (the presolve-apply route's reduced model) keeps their reserved names; a
+    # parsed or user-facing rebuild still refuses them (``Model._check_name``).
+    if allow_generated_names:
+        m._allow_generated_names = True
 
     var_types = rep.var_types()
     var_names = rep.var_names()
@@ -15712,6 +16174,7 @@ def model_from_repr(rep, name: str) -> Model:
             var.ub = np.broadcast_to(np.clip(np.asarray(ub, dtype=np.float64), 0.0, 1.0), shape)
         elif vt == "integer":
             m.integer(vname, shape=shape, lb=lb, ub=ub)
+    m.__dict__.pop("_allow_generated_names", None)
 
     # A model whose every row is linear takes its rows as matrix blocks
     # (``DISCOPT_NL_LINEAR_MATRIX``); only the objective is rebuilt as an expression.

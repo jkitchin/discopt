@@ -11,6 +11,8 @@ pub mod expand;
 pub mod expr;
 pub mod highs_config;
 pub mod kkt_work;
+#[cfg(unix)]
+pub mod large_alloc;
 pub mod lp;
 pub mod lp_file;
 pub mod mps;

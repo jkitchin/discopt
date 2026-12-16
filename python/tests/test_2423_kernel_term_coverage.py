@@ -174,6 +174,9 @@ def test_default_admits_and_opt_out_declines(default_flags, factory, flag):
 
 @pytest.mark.parametrize(("factory", "flag"), FLAGGED, ids=FLAGGED_IDS)
 def test_flagged_kernel_matches_python_tree(default_flags, factory, flag):
+    # The fixtures' terms are the subject (a pinned base, a square row): the
+    # presolve-apply route would substitute them away before the kernel sees them.
+    default_flags.setenv("DISCOPT_PRESOLVE_APPLY", "0")
     got = _solve(factory())
     assert got.algorithm_route.startswith("native-spatial"), got.algorithm_route
     assert got.gap_certified, (got.status, got.bound, got.objective)

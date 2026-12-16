@@ -133,6 +133,11 @@ def _enumeration_finds_nothing(monkeypatch):
 def test_seed_ils_gives_nous1_a_verified_seed(monkeypatch):
     """When the kernel seed's enumeration finds nothing on nous1, the local search does."""
     monkeypatch.setenv("DISCOPT_KERNEL_SEED_ILS", "1")
+    # Undercover (default ON, #2441 item 2) is an earlier seed source and, on the
+    # v0.16.0 candidate, finds nous1's point first, so the local search never ran (measured:
+    # fails as is, passes with only this set). Isolate the ILS as the twin
+    # test below does.
+    monkeypatch.setenv("DISCOPT_HEUR_UNDERCOVER", "0")
     calls = _enumeration_finds_nothing(monkeypatch)
     SV.KERNEL_SEED_ILS_STATS.clear()
     value, point = _nous1_seed()

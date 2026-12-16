@@ -238,7 +238,7 @@ solver option file, `discopt.opt` in the working directory (`discopt.op2` for
 | Key | Meaning |
 |---|---|
 | `tol` | POUNCE NLP convergence tolerance, for every NLP the solve runs (node NLPs, incumbent polishing). Same as `Model.solve(pounce_options={"tol": ...})`. |
-| `constr_viol_tol` | POUNCE's absolute constraint-violation tolerance (discopt's default `1e-8`). |
+| `constr_viol_tol` | POUNCE's absolute constraint-violation tolerance (discopt's default `1e-8`). A value below `1e-6` also tightens what a certified point is held to: the returned point must meet every row and bound to it (float noise aside), or the result is reported `feasible` and uncertified (model status `7 Feasible Solution`, or `8 Integer Solution` for a discrete model, not `1 Optimal`). These keys no longer move the solve off the native spatial kernel. |
 | `frontier_memory_mb` | Memory budget for the open branch-and-bound frontier, in MiB, for this solve only (default 2048, `0` = no budget). Same as `DISCOPT_FRONTIER_MEMORY_MB`. Reaching it ends the search like `nodlim` does, with the incumbent and a valid bound. |
 
 ```text

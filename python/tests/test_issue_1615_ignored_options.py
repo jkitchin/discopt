@@ -22,6 +22,7 @@ Each option must either take effect or be refused/declared loudly. Covered here:
 
 from __future__ import annotations
 
+import re
 import warnings
 
 import discopt.modeling as dm
@@ -83,8 +84,6 @@ def test_explicit_tuning_routes_off_native_kernel(kernel_calls):
         {"presolve": False},
         {"in_tree_presolve_stride": 0},
         {"obbt_at_root": False},
-        # #2420: the kernel's in-tree NLP runs the default POUNCE options.
-        {"pounce_options": {"max_iter": 3000}},
     ],
 )
 def test_kernel_ignored_levers_route_to_python_engine(kernel_calls, kw):
@@ -109,16 +108,15 @@ def test_kernel_lever_defaults_are_not_flagged():
 
 
 def test_nlp_backend_requests_are_levers():
-    """#2420: an explicit Ipopt request or POUNCE options are not read by the
-    kernel's in-tree NLP; the default backend names are not levers."""
+    """#2420: an explicit Ipopt request is not read by the kernel's in-tree NLP; the
+    default backend names are not levers. #2584: neither are POUNCE options, which
+    the kernel route passes to every NLP solve it makes (#2421)."""
     base = dict(strategy="best_first", rlt="auto", presolve=True, in_tree_presolve_stride=1)
     lev = solver_mod._native_kernel_ignored_levers
     for name in ("pounce", "ipm", "sparse_ipm", "simplex"):
         assert lev(**base, kwargs={}, nlp_solver=name) == [], name
     assert lev(**base, kwargs={}, nlp_solver="ipopt") == ["nlp_solver"]
     assert lev(**base, kwargs={}, nlp_solver="cyipopt") == ["nlp_solver"]
-    assert lev(**base, kwargs={}, pounce_options={"tol": 1e-9}) == ["pounce_options"]
-    assert lev(**base, kwargs={}, pounce_options={}) == []
 
 
 def test_mu_init_honoured_under_warm_start():
@@ -407,7 +405,9 @@ def _kernel_gap_solve(monkeypatch, **kw):
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
         r = _haverly().solve(time_limit=60, **kw)
-    assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
+    # The presolve-apply route (default ON) prefixes the route of the reduced solve.
+    route = re.sub(r"^\[presolve-apply [^\]]*\] ", "", r.algorithm_route)
+    assert route.startswith("native-spatial"), r.algorithm_route
     return r, [w for w in rec if "gap_tolerance" in str(w.message)]
 
 

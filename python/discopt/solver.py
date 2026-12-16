@@ -45,6 +45,7 @@ import numpy as np
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
 from discopt import _heuristic_ledger, _timing
 from discopt._relax import _fallback
+from discopt._relax._numeric import EFFECTIVE_INF, row_bound_excess
 from discopt._relax.model_utils import flat_variable_bounds
 from discopt._relax.problem_classifier import _sp_issparse
 from discopt._relax.problem_classifier import dense_A as _dense_A
@@ -2273,7 +2274,6 @@ def _native_kernel_ignored_levers(
     in_tree_presolve_stride,
     kwargs,
     nlp_solver="pounce",
-    pounce_options=None,
 ) -> list[str]:
     """Names of explicitly-set search options the native kernel would ignore (#1615).
 
@@ -2293,18 +2293,23 @@ def _native_kernel_ignored_levers(
     if kwargs.get("obbt_at_root", True) is False:
         levers.append("obbt_at_root")
     # The kernel's in-tree NLP (``_native_kernel_repair_point``) always runs the
-    # default KKT backend with the default POUNCE options, so a caller's
-    # ``nlp_solver``/``pounce_options`` would be dropped without a word -- a refused
-    # POUNCE option never refused (``test_1585_textbook_findings``), an explicit
-    # ``nlp_solver="ipopt"`` never reaching cyipopt. Found when #2420 moved such
-    # models onto the kernel; the Python engine honours both.
+    # default KKT backend (POUNCE), so an explicit ``nlp_solver="ipopt"`` would never
+    # reach cyipopt. Found when #2420 moved such models onto the kernel; the Python
+    # engine honours it.
     if nlp_solver in ("ipopt", "cyipopt"):
         levers.append("nlp_solver")
     # Every other value is POUNCE on the Python engine too: ``"ipm"``/``"sparse_ipm"``
     # are aliases kept since the JAX IPM was retired, and ``"pounce"`` is the
     # default the kernel already runs (``_solve_node_nlp``), so none is a departure.
-    if pounce_options:
-        levers.append("pounce_options")
+    #
+    # ``pounce_options`` is NOT a lever (#2584). #2420 listed it because the kernel's
+    # NLP solves then ran POUNCE's defaults; #2421 passes the caller's options to
+    # every one of them (seed, multistart, in-tree repair, exit repair:
+    # ``_kernel_nlp_options``), so the kernel honours them, and the alias
+    # ``ipopt_options`` -- the same dict after ``_resolve_pounce_options`` -- never
+    # was a lever. Routing on it sent a GAMS ``discopt.opt`` carrying ``tol`` /
+    # ``constr_viol_tol`` to the Python tree: an exact WTN power-chain instance the
+    # kernel certified in 666 s hit a 3600 s limit with an open gap there.
     return levers
 
 
@@ -2934,7 +2939,7 @@ def _native_kernel_noise_repair(model, x_flat, source, bound_val, gap_tolerance,
 
     For a kernel exit that claims ``optimal``: the point is moved by
     :func:`~discopt.validation.feasibility.repair_point` (no NLP re-solve), and is
-    returned only if the repair reached float noise, the moved point verifies on the
+    returned only if the repair returned a point, the moved point verifies on the
     lift and on ``source``, and its objective still closes the gap to ``bound_val``
     (published units) at the requested tolerances. Anything less is ``None``: the
     certificate the kernel granted was against a value no verified point attains.
@@ -2946,7 +2951,10 @@ def _native_kernel_noise_repair(model, x_flat, source, bound_val, gap_tolerance,
     if not math.isfinite(bound_val):
         return None
     rep = repair_point(model, np.asarray(x_flat, dtype=np.float64), evaluator=make_evaluator(model))
-    if rep.x is None or rep.excess_after > 0.0:
+    # #2580: no ``excess_after > 0.0`` test. The publication repair (#1537 E) adopts
+    # any repaired point that verifies, so a strict-zero gate here rejected points
+    # publication would then publish (see ``_native_kernel_incumbent_value``).
+    if rep.x is None:
         return None
     ok, obj = _native_kernel_verify_point(model, rep.x, source=source)
     if not ok or obj is None:
@@ -3098,12 +3106,22 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
     fathomed against it, exited ``optimal`` -- and the published-incumbent repair
     (#1537 E) then moved the point to 3.00887207 and withdrew the certificate,
     with 99.5% of the budget unspent. The point is therefore run through the same
-    :func:`~discopt.validation.feasibility.repair_point` first; when that reaches
-    float noise and the repaired point verifies (on the lift and on ``source``),
-    the incumbent is priced there, and the repaired point is kept in
+    :func:`~discopt.validation.feasibility.repair_point` first; when that returns
+    a point and the repaired point verifies (on the lift and on ``source``), the
+    incumbent is priced there, and the repaired point is kept in
     ``price.repaired`` (keyed by the tight point's bytes) so the caller publishes
     the point the value belongs to. A repair that declines leaves the point
     priced as it is -- the publication repair would decline on it too.
+
+    The acceptance test is the publication repair's (``rep.x is not None`` plus
+    ``verify_point``), not ``excess_after == 0.0`` (#2580). ``repair_point``
+    returns a point only when its excess beyond the noise floor strictly fell, but
+    it need not reach exactly zero: on the same cstr nt=5 hull instance one priced
+    point repaired from 9.6e-7 to 2.5e-17, the strict-zero gate priced the
+    UNREPAIRED objective 3.0088484579, the tree fathomed against it, and
+    publication then adopted the same repaired point at 3.00887206613 and withdrew
+    the certificate. Pricing and publication must accept the same points, or the
+    kernel certifies against a value publication does not report.
 
     No ``except``: an evaluator failure is raised by the binding when the tree
     returns (CLAUDE.md §7).
@@ -3144,7 +3162,7 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
                 return "decline"
             return None
         rep = repair_point(model, x_orig, evaluator=model_ev)
-        if rep.x is None or rep.excess_after > 0.0:
+        if rep.x is None:
             return internal
         ok_rep, _ = _native_kernel_verify_point(model, rep.x, source=source)
         if not ok_rep:
@@ -5289,6 +5307,11 @@ def _try_native_spatial_kernel(
     if _kernel_pseudocost_branching_enabled():
         solve_kwargs["pseudocost_branching"] = True
         solve_kwargs["pseudocost_reliability"] = _kernel_pseudocost_reliability()
+    # ``deterministic`` makes every role-2 wall budget inert; the kernel's one
+    # clock-read decision besides its deadline (the reliability pass's
+    # affordability test) is one of them, so it is handed the mode too.
+    if _tuning().deterministic:
+        solve_kwargs["deterministic"] = True
     # #1970: the scored spatial branching rule (see the helper; default ON).
     solve_kwargs.update(_kernel_spatial_branching_kwargs())
     # #1935: start each child's node LP from its parent's basis (default OFF);
@@ -6283,6 +6306,79 @@ def _in_tree_presolve_refusal(repr_, n_box: int) -> str | None:
     if int(repr_.n_var_blocks) != n_scalar and not _in_tree_array_fbbt_enabled():
         return "array variable blocks with DISCOPT_IN_TREE_ARRAY_FBBT=0"
     return None
+
+
+def _node_space_repr_enabled() -> bool:
+    """Whether a presolved repr in another variable space falls back to the
+    pre-presolve repr for the model-space consumers (#2581).
+
+    ``DISCOPT_NODE_SPACE_REPR`` -- default ON; ``=0`` restores the pre-#2581
+    behaviour (the presolved repr is kept, and in-tree FBBT is skipped on every
+    node of a model root presolve aggregated a variable out of). Kept as an
+    opt-out for A/B only (CLAUDE.md §5): the ON arm runs the graduated in-tree
+    kernel on a class the OFF arm skipped by accident.
+    """
+    return os.environ.get("DISCOPT_NODE_SPACE_REPR", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _repr_in_model_space(model, repr_) -> bool:
+    """Whether ``repr_``'s variables are ``model._variables``, in order and size."""
+    from discopt._repr_cache import repr_in_model_space
+
+    return repr_in_model_space(model, repr_)
+
+
+def _node_space_repr(model, pre_presolve_repr, presolved_repr):
+    """The repr to hand the model-space consumers after root presolve (#2581).
+
+    Root presolve's ``aggregate`` pass removes a variable from the repr it
+    returns (``polynomial_reform`` adds some), but the B&B node box, root FBBT's
+    block map and the cutoff-FBBT alignment gate are all indexed by the model's
+    variables. Handing them that repr skipped in-tree FBBT on every node box of
+    the solve (``repr has 4 scalar variables but the node box has 5``) and
+    dropped root and cutoff FBBT on the misalignment checks.
+
+    When the presolved repr is still in the model's space it is returned as-is
+    (bound-neutral there). Otherwise the pre-presolve repr is returned, with its
+    declared bounds intersected with the model's bounds -- which
+    ``propagate_bounds_to_model`` has just tightened from presolve and which hold
+    on the whole feasible region (it refuses an optimality-derived box). That
+    repr is the original formulation: everything FBBT derives from it is valid,
+    and it sees the node bounds of the aggregated variables, which the reduced
+    repr could not.
+    """
+    if presolved_repr is None or pre_presolve_repr is None:
+        return presolved_repr
+    if presolved_repr is pre_presolve_repr:
+        # Presolve handed back its input (Rust presolve always builds a new repr):
+        # nothing was reduced, so there is nothing to map back.
+        return presolved_repr
+    if _repr_in_model_space(model, presolved_repr):
+        return presolved_repr
+    if not _node_space_repr_enabled():
+        return presolved_repr
+    if not _repr_in_model_space(model, pre_presolve_repr):
+        # The repr built from this model is not in its space either; nothing
+        # better to hand over. The consumers' own gates report the mismatch.
+        return presolved_repr
+    for bi, blk in enumerate(model._variables):
+        pre_presolve_repr.tighten_var_bounds(
+            bi,
+            np.asarray(blk.lb, dtype=np.float64).ravel().tolist(),
+            np.asarray(blk.ub, dtype=np.float64).ravel().tolist(),
+        )
+    logger.info(
+        "Root presolve changed the variable space (%d -> %d scalar variables); "
+        "node-level FBBT uses the full-space repr (#2581)",
+        int(pre_presolve_repr.n_vars),
+        int(presolved_repr.n_vars),
+    )
+    return pre_presolve_repr
 
 
 def _note_in_tree_presolve_skip(reason: str, n_nodes: int, loop: str) -> None:
@@ -7649,7 +7745,8 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
     # screen, whose no-gradient fallback returns True. Reject before that.
     if not np.all(np.isfinite(cons[:n_check])):
         return False
-    viol = np.maximum(np.maximum(cons[:n_check] - cu[:n_check], cl[:n_check] - cons[:n_check]), 0.0)
+    # The open side of a one-sided row is the +-1e20 sentinel, not a bound (#2571).
+    viol = row_bound_excess(cons[:n_check], cl[:n_check], cu[:n_check])
     max_viol = float(np.max(viol))
     if max_viol > tol:
         return False
@@ -7697,7 +7794,9 @@ def _feas_improving_row_norms(evaluator, jac, x, cons, cl, cu, n_check):
     if box is None or box[0].size != jac.shape[1]:
         return _feas_row_gradient_norms(jac)[:n_check]
     c = np.asarray(cons, dtype=np.float64)[:n_check]
-    direction = np.where(c > cu[:n_check], 1.0, np.where(c < cl[:n_check], -1.0, 0.0))
+    over = (cu[:n_check] < EFFECTIVE_INF) & (c > cu[:n_check])
+    under = (cl[:n_check] > -EFFECTIVE_INF) & (c < cl[:n_check])
+    direction = np.where(over, 1.0, np.where(under, -1.0, 0.0))
     lb, ub, int_mask = box
     return improving_gradient_norms(jac[:n_check], x, lb, ub, direction, int_mask)
 
@@ -7940,7 +8039,7 @@ def _nonlinear_point_excess(
             bad = ~np.isfinite(g[:n])
             if bad.any():
                 return np.inf, f"constraint row {int(np.argmax(bad))} is not finite", 2 * n
-            viol = np.maximum(np.maximum(cl[:n] - g[:n], g[:n] - cu[:n]), 0.0)
+            viol = row_bound_excess(g[:n], cl[:n], cu[:n])
             n_compared += 2 * n
             excess = max(excess, float(viol.max()))
             where = f"constraint row {int(viol.argmax())}"
@@ -8162,13 +8261,42 @@ def _exit_polish_floor(time_limit, repair: bool) -> float:
     )
 
 
-def _status_without_incumbent(wall_time, time_limit, node_count, max_nodes) -> str:
+def _fallback_exit_incumbent_enabled() -> bool:
+    """``DISCOPT_EXIT_VERIFIED_FALLBACK`` (parity phase 3, default ON; ``=0`` opts out).
+
+    When the spatial tree's final incumbent fails the #1659 exit gate, report the best
+    earlier tree incumbent that cleared it instead of a point ``Model.solve`` would
+    withdraw (#1775 G6.2). Reporting only: no bound or search decision reads it, so
+    this is an opt-out for A/B, not a graduation candidate. Read at call time.
+    """
+    return os.environ.get("DISCOPT_EXIT_VERIFIED_FALLBACK", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+_LIMIT_TERMINATIONS = ("time_limit", "node_limit", "iteration_limit")
+
+
+def _status_without_incumbent(
+    wall_time, time_limit, node_count, max_nodes, termination: Optional[str] = None
+) -> str:
     """The status of a solve that reports no incumbent (#1775 G6.2).
 
     Used when the only incumbent fails the exit gate and is withdrawn: nothing was
     proved infeasible, so the honest reason is the resource that ran out, or
     ``"unknown"`` when none did.
+
+    ``termination`` (the route's own record of why its loop stopped) wins when it
+    names a limit (#2583): the spatial loop stops on its deadline with the exit
+    polish's reserve still unspent, so ``wall_time`` can sit just below
+    ``time_limit`` on a solve that did run out of time, and the wall-clock test
+    alone reported such a solve as ``"unknown"`` (GAMS 13/10 instead of 14/3).
     """
+    if termination is not None and termination in _LIMIT_TERMINATIONS:
+        return termination
     if max_nodes is not None and node_count >= max_nodes:
         return "node_limit"
     if time_limit is not None and wall_time >= time_limit:
@@ -12862,7 +12990,9 @@ def _classify_model_convexity(
     of ``time_limit``, set by ``solve_model``): if the per-constraint walk would
     overrun that budget it is abandoned and the model is reported as
     convexity-unknown, which routes to the sound spatial Branch and Bound. This
-    keeps a tight ``time_limit`` from being blown by classification alone.
+    keeps a tight ``time_limit`` from being blown by classification alone. A walk
+    that reaches the deadline after some part was already unproven reports
+    "not convex" instead, the verdict a full walk would give (#2600).
 
     That per-call budget alone does not bound the *solve*, because the memo is keyed
     to a model object and a reformulation produces a new one: each classification
@@ -13299,6 +13429,37 @@ def _convex_route_exact_milp_first_enabled() -> bool:
     routing, kept so the two can be A/B'd. Panel: ``performance-plan.md`` section
     140."""
     return os.environ.get("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "1") != "0"
+
+
+def _warn_convex_route_declined_for_nlp_options(caller_set: list[str], model) -> None:
+    """Say so when NLP options keep a convex MINLP off the #1059 route (#2584).
+
+    The MIP-NLP family runs its NLP subproblems at its own options, so a caller's
+    ``ipopt_options`` / ``pounce_options`` keeps the model on NLP branch-and-bound,
+    which honours them. That is the right call, but nothing said it: the route
+    label read ``nlp-bb ... (convex MINLP, auto-selected)``. Measured on the
+    in-repo ``fac2`` with ``pounce_options={"tol": 1e-9, "constr_viol_tol": 1e-9}``
+    (the #2584 panel, 30 s): ``feasible``, uncertified, in 4.5 s, against
+    ``optimal`` and certified in 1.6 s on the convex route without the options. A
+    GAMS ``discopt.opt`` carrying ``tol`` triggers it. Silent when the model would
+    not have been routed anyway, and for the other options in the list, which
+    name an engine (``nlp_bb=True``, ``strategy``, a callback) and so already are
+    the caller's choice of route.
+    """
+    if "ipopt_options" not in caller_set:
+        return
+    if _convex_minlp_auto_route(model)[0] is None:
+        return
+    import warnings
+
+    warnings.warn(
+        "ipopt_options/pounce_options keep this convexity-certified MINLP off the "
+        "MIP-NLP route (#1059), whose NLP subproblems run at their own options; it is "
+        "solved by NLP branch-and-bound, which honours them but may not certify the "
+        "global optimum the MIP-NLP route would. Drop the NLP options to use that "
+        "route, or pass solver='mip-nlp' to use it with the options ignored.",
+        stacklevel=3,
+    )
 
 
 def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str, Any]]:
@@ -16252,7 +16413,19 @@ def _register_spatial_score_terms(tree, relaxer) -> bool:
     bil = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
     pcols = np.asarray([i for i, _ in monos], dtype=np.int64)
     pexps = np.asarray([float(p) for _, p in monos], dtype=np.float64)
-    tree.set_spatial_score_terms(bil, pcols, pexps)
+    uni = getattr(relaxer, "_score_univariate", None) or []
+    if uni:
+        tree.set_spatial_score_terms(
+            bil,
+            pcols,
+            pexps,
+            np.asarray([t[0] for t in uni], dtype=np.int64),
+            np.asarray([t[1] for t in uni], dtype=np.float64),
+            np.asarray([t[2] for t in uni], dtype=np.float64),
+            np.asarray([t[3] for t in uni], dtype=np.int64),
+        )
+    else:
+        tree.set_spatial_score_terms(bil, pcols, pexps)
     return True
 
 
@@ -17004,6 +17177,33 @@ def _role2_slice(seconds, *, whole):
     return float(whole) if _tuning().deterministic else float(seconds)
 
 
+def _raising_swallowed_option_refusals(fn: _F) -> _F:
+    """Refuse the solve when POUNCE refused a caller option anywhere inside it (#2584).
+
+    A refused option is the caller's error, not a solver outcome (#1585, #1590 N1),
+    and every NLP on the solve would be refused the same way. The node handlers let
+    :class:`~discopt.solvers.PounceOptionError` through; the heuristics and polishes
+    around them run under ``except Exception`` and did not, so on the Python spatial
+    tree the refusal was logged at debug level and the solve published ``optimal``
+    with the option dropped. Patching each handler would leave the next one to
+    regress, so the refusal is recorded where it is raised
+    (:func:`~discopt.solvers.record_option_refusal`) and re-raised here, at the end
+    of the outermost solve, if nothing let it escape. Nested solves share the
+    outermost record (:func:`~discopt.solvers.option_refusal_scope`).
+    """
+    from discopt.solvers import option_refusal_scope
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with option_refusal_scope() as refusals:
+            result = fn(*args, **kwargs)
+        if refusals:
+            raise refusals[0]
+        return result
+
+    return cast(_F, wrapper)
+
+
 def _scoped_determinism(fn: _F) -> _F:
     """Publish ``deterministic=True`` onto the active :class:`SolverTuning`.
 
@@ -17683,6 +17883,61 @@ def _heur_first_extend_enabled() -> bool:
     )
 
 
+#: Parity phase 5: the factor on a pre-start heuristic's first-pass cap that its
+#: second-pass cap gets (:func:`_heur_first_prestart_rerun_enabled`).
+_HEUR_FIRST_PRESTART_RERUN_GROWTH = 2.0
+
+
+def _heur_first_cut_first_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_CUT_FIRST`` (#2535), read at call time. Default ON; ``=0``
+    opts out.
+
+    The second pass reruns the heuristics the first pass stopped on time, in schedule
+    order. A heuristic stopped by its own share (``share * after_start``) had the time
+    the schedule meant for it; one stopped by the pass's end, or never started, did
+    not. ON: the latter run first in the second pass (never-started ones since #2596's
+    review). Measured on routingdelay_bigm at 30 s: the first
+    pass gave ``nl_dive`` its 2.56 s share and ``oa_rounding`` 0.49 s of its share of
+    1.0 (the pass's end); the second pass then gave ``nl_dive`` 4.36 s and
+    ``oa_rounding`` the 0.84 s left, and no point was found. ``oa_rounding`` finds it
+    in 2.95 s of phase with ``nl_dive`` off.
+    """
+    return os.environ.get("DISCOPT_HEUR_FIRST_CUT_FIRST", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _heur_first_prestart_rerun_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_PRESTART_RERUN`` (SCIP-parity phase 5), read at call time.
+    Default OFF pending its section 5 panel (row in
+    ``docs/dev/flag-retirement-audit.md``).
+
+    ON: a pre-start heuristic of the phase (#2492's LP feasibility pump, run ahead of
+    the shared start on ``_HEUR_FIRST_LP_PUMP_SHARE`` of the phase) that stops at its
+    cap is rerun in the #2491 second pass, first, under
+    ``_HEUR_FIRST_PRESTART_RERUN_GROWTH`` times that cap. OFF (the shipped
+    behaviour): the second pass reruns only the scheduled heuristics, so the pump,
+    which ``_heur_first_extend_enabled`` documents as eligible, never gets its rerun.
+
+    Measured (``performance-plan.md`` section 153): at ``time_limit=30`` the pump
+    stops at its 2.7 s cap on all 10 corpus mpbp instances the solve ends with no
+    point on; standalone with a 12 s cap it finds a point on mpbp_15, mpbp_21 and
+    mpbp_30 in 4.9-5.3 s (load 12). In ``Model.solve`` at 30 s (3 interleaved reps,
+    every point ``verify_point``-ed): mpbp_21 has a point 3/3 ON vs 0/3 OFF,
+    mpbp_30 3/3 vs 2/3 (OFF misses it only under load), mpbp_15 0/3 in both, and no
+    instance loses a point. Not the default because it moves time from the scheduled
+    heuristics' second pass to the pump, which the corpus panel has to show is not
+    harmful elsewhere; that panel is what would graduate it."""
+    return os.environ.get("DISCOPT_HEUR_FIRST_PRESTART_RERUN", "0").strip().lower() in (
+        "1",
+        "on",
+        "true",
+    )
+
+
 def _heur_first_backend(nlp_options: Optional[dict]) -> Optional[Callable]:
     """The NLP backend for the phase's heuristics: the default one with the caller's
     ``ipopt_options`` / ``pounce_options`` merged over each solve's own, its wall cap
@@ -17809,6 +18064,10 @@ def _heur_first_run(
     if schedule and schedule[0][0] == "lp_feasibility_pump":
         pre.append(schedule[0])
         schedule = schedule[1:]
+    # Parity phase 5 (``_heur_first_prestart_rerun_enabled``): a pre-start heuristic
+    # stopped at its cap, with its cap. Only one the schedule below does not also run
+    # (the pump, which left it above; LP-only undercover's heuristic has its own slot).
+    pre_starved: dict[str, float] = {}
     for name, share in pre:
         if deadline - time.perf_counter() <= 0.05:
             break
@@ -17826,6 +18085,12 @@ def _heur_first_run(
             got, _status = _heur_first_try(model, name, None, cap, deadline, budget, backend)
         if got is not None:
             return got
+        if (
+            _status == "time_limit"
+            and name not in dict(schedule)
+            and _heur_first_prestart_rerun_enabled()
+        ):
+            pre_starved[name] = cap
         now = time.perf_counter()
         start_deadline = min(deadline, now + _HEUR_FIRST_START_FRAC * (deadline - now))
 
@@ -17856,10 +18121,13 @@ def _heur_first_run(
     from discopt.solvers._nlp_feasible_stop import first_point_phase
 
     ctx = _HeurFirstPass(start=start, src=src, uc_lp_tried=uc_lp_tried)
-    starved: dict[str, float] = {}
+    # The pre-start heuristics stopped on time head the second pass, in the order
+    # they ran (dict order).
+    starved: dict[str, float] = dict(pre_starved)
+    cut: set[str] = set()
     with first_point_phase():
         out = _heur_first_schedule_run(
-            model, budget, t0, deadline, backend, ctx, after_start, schedule, starved
+            model, budget, t0, deadline, backend, ctx, after_start, schedule, starved, cut=cut
         )
         if out is not None or ext <= 0.0 or not starved:
             return out
@@ -17869,7 +18137,6 @@ def _heur_first_run(
         # deadline published for the extension. A heuristic whose cap would not grow
         # is skipped (``floor``): under ``deterministic`` it would repeat itself.
         shares = dict(schedule)
-        second = [(n, shares[n]) for n in starved]
         t1 = time.perf_counter()
         deadline2 = t1 + ext
         if ext_until is not None:
@@ -17877,6 +18144,18 @@ def _heur_first_run(
         if deadline2 - t1 <= 0.5:
             return None
         ext = deadline2 - t1
+        # A pre-start heuristic's share was of the whole phase, not of a pass's
+        # remainder; in the second pass it gets ``_HEUR_FIRST_PRESTART_RERUN_GROWTH``
+        # times the cap it stopped at, as a share of the extension (the ``floor``
+        # skips it when the extension is too short for that to grow).
+        for n, c in pre_starved.items():
+            shares[n] = min(1.0, _HEUR_FIRST_PRESTART_RERUN_GROWTH * c / ext)
+        second = [(n, shares[n]) for n in starved]
+        if _heur_first_cut_first_enabled():
+            # #2535: the heuristics that got less than their share (cut short by the
+            # first pass's end, or never started) go first, in schedule order; those
+            # that already had their whole share follow, in the order they ran.
+            second = [e for e in second if e[0] in cut] + [e for e in second if e[0] not in cut]
         model._solve_deadline = deadline2
         token = _ROLE1_DEADLINE.set(deadline2)
         try:
@@ -17971,12 +18250,16 @@ def _heur_first_schedule_run(
     schedule: list[tuple[str, float]],
     starved: Optional[dict[str, float]],
     floor: Optional[dict[str, float]] = None,
+    cut: Optional[set[str]] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """One pass of ``schedule`` after the shared start: the first verified point, or
     ``None``. ``starved``, when given, collects the heuristics that ended at their time
     cap (status ``time_limit``), with that cap, and those the pass had no time left to
     start, with cap 0. ``floor``, when given, skips a heuristic whose cap here is not
-    above ``_HEUR_FIRST_RERUN_GROWTH`` times its ``floor`` entry.
+    above ``_HEUR_FIRST_RERUN_GROWTH`` times its ``floor`` entry. ``cut``, when given,
+    collects the heuristics that got less than their share: those that ran and ended
+    at their time cap where that cap was the pass's end, and those the pass had no time
+    left to start (#2535, :func:`_heur_first_cut_first_enabled`).
 
     The skip is measured: on beuster at ``time_limit=30`` the second pass reran
     ``nl_dive`` under the same 4.5 s cap and ``deterministic`` repeated it exactly (the
@@ -18001,6 +18284,8 @@ def _heur_first_schedule_run(
         if left <= 0.05:
             if starved is not None:
                 starved[name] = 0.0
+                if cut is not None:
+                    cut.add(name)  # it had none of its share: least served of all
             continue
         cap = min(left, share * after_start)
         if floor is not None and cap <= _HEUR_FIRST_RERUN_GROWTH * floor.get(name, 0.0):
@@ -18015,6 +18300,8 @@ def _heur_first_schedule_run(
             return got
         if starved is not None and status == "time_limit":
             starved[name] = cap
+            if cut is not None and left < share * after_start:
+                cut.add(name)
     logger.info(
         "heuristics-first (#2469): no point in %.2f s of a %.2f s phase",
         time.perf_counter() - t0,
@@ -18036,10 +18323,11 @@ def _lp_dive_point(
     """Run :func:`discopt.heuristics.lp_dive` when the heuristics-first phase found
     no point (#2491); ``(x_flat, model_objective, "lp_dive")`` or ``None``.
 
-    Default OFF (``DISCOPT_HEUR_LP_DIVE``, :data:`solver_tuning.DEFAULT_OFF_HEURISTICS`)
-    pending its section 5 panel. Only for models with integer columns. Its budget is
-    ``_LP_DIVE_FRAC`` of the time left, published as the solve deadline for its
-    duration, as :func:`_heur_first_point` publishes the phase's. A point is
+    Default ON since its section 5 panel (#2595; ``DISCOPT_HEUR_LP_DIVE=off`` opts
+    out); this after-the-phase call runs only under ``DISCOPT_LP_DIVE_CONCURRENT=0``
+    or where :func:`_start_concurrent_lp_dive` declines. Only for models with integer
+    columns. Its budget is ``_LP_DIVE_FRAC`` of the time left, published as the solve
+    deadline for its duration, as :func:`_heur_first_point` publishes the phase's. A point is
     returned only if it passed the heuristic's ``verify_point`` gate.
     """
     from discopt.solver_tuning import current as _current_tuning
@@ -18059,8 +18347,11 @@ def _lp_dive_point(
     return out
 
 
-def _lp_dive_scoped(model: Model, budget: float, deadline: float):
-    """:func:`_lp_dive_point`'s body under its published deadline."""
+def _lp_dive_scoped(
+    model: Model, budget: float, deadline: float, stop=None, threads: int = 4, **dive_kw
+):
+    """:func:`_lp_dive_point`'s body under its published deadline; ``dive_kw`` goes to
+    :func:`discopt.heuristics.lp_dive`."""
     from discopt import heuristics as _H
 
     _had = "_solve_deadline" in model.__dict__
@@ -18068,7 +18359,7 @@ def _lp_dive_scoped(model: Model, budget: float, deadline: float):
     model._solve_deadline = deadline
     _role1 = _ROLE1_DEADLINE.set(deadline)
     try:
-        r = _H.lp_dive(model, time_limit=budget)
+        r = _H.lp_dive(model, time_limit=budget, stop=stop, threads=threads, **dive_kw)
     except Exception as exc:  # noqa: BLE001 - logged at WARNING; the solve continues
         logger.warning("lp_dive (#2491) raised %s: %s", type(exc).__name__, exc)
         return None
@@ -18089,6 +18380,117 @@ def _lp_dive_scoped(model: Model, budget: float, deadline: float):
     if r.status == "found" and r.x_flat is not None and r.objective is not None:
         return np.asarray(r.x_flat, dtype=np.float64), float(r.objective), "lp_dive"
     return None
+
+
+#: When the LP dive runs beside the heuristics-first phase (#2595), it ends by this
+#: share of the solve's ``time_limit``, counted from the solve's start.
+_LP_DIVE_CONCURRENT_END = 0.85
+#: OBBT threads of a dive that runs beside the phase: one core is left to the phase.
+_LP_DIVE_CONCURRENT_THREADS = 3
+#: ``lp_dive`` settings of a dive that runs beside the phase. Measured on the 10
+#: gastrans582 instances of #2595 in 30 s solves, two reps each (section 164): with
+#: ``lp_dive``'s defaults (OBBT share 0.35, a 10 s cap per completion attempt) one
+#: OBBT round fit and no instance had a point in both reps; with these, 4 did. A
+#: completion that converged took 1-3 s per attempt there, and the ones that ran to
+#: the cap were on assignments SCIP proves infeasible.
+_LP_DIVE_CONCURRENT_KW = {"obbt_share": 0.5, "nlp_cap": 4.0}
+
+
+def _lp_dive_concurrent_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_CONCURRENT`` (#2595), read at call time. ON (the default):
+    when the LP dive runs at all (``DISCOPT_HEUR_LP_DIVE``, default ON), it
+    starts with the heuristics-first phase, on a clone of the model in a background
+    thread, instead of after the phase ends. On gastrans582 the dive alone needs
+    19-25 s at 27 s (spec 3 s, two OBBT rounds 8-11 s, dive and completion), and run
+    after the phase it started at about 21 s of a 30 s solve. ``=0`` runs it after
+    the phase, as before."""
+    return os.environ.get("DISCOPT_LP_DIVE_CONCURRENT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+class _ConcurrentLpDive:
+    """:func:`discopt.heuristics.lp_dive` on a clone of the model, in a thread.
+
+    The clone keeps the dive's bound changes (its completions tighten the bounds
+    they solve on) away from the phase, which works on the model itself. ``cancel``
+    sets the dive's stop event and does not wait: a call already running (the spec
+    build, one completion NLP) finishes in the daemon thread, on the clone.
+    ``result`` waits for the dive and re-verifies its point on the declared model.
+    """
+
+    def __init__(self, model: Model, budget: float) -> None:
+        self.model = model
+        self.clone = model.clone()
+        self.stop = threading.Event()
+        self.out: Optional[tuple[np.ndarray, float, str]] = None
+        t0 = time.perf_counter()
+        ctx = contextvars.copy_context()
+        self.thread = threading.Thread(
+            target=ctx.run,
+            args=(self._run, budget, t0 + budget),
+            name="discopt-lp-dive",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def _run(self, budget: float, deadline: float) -> None:
+        self.out = _lp_dive_scoped(
+            self.clone,
+            budget,
+            deadline,
+            stop=self.stop,
+            threads=_LP_DIVE_CONCURRENT_THREADS,
+            **_LP_DIVE_CONCURRENT_KW,
+        )
+
+    def cancel(self) -> None:
+        self.stop.set()
+
+    def result(self) -> Optional[tuple[np.ndarray, float, str]]:
+        self.thread.join()
+        if self.out is None:
+            return None
+        from discopt.validation.feasibility import verify_point
+
+        x = np.asarray(self.out[0], dtype=np.float64)
+        vr = verify_point(self.model, x, with_objective=True)
+        if not vr.ok or vr.objective is None:
+            logger.warning(
+                "lp_dive (#2595): the clone's point failed verify_point on the model (%s)",
+                getattr(vr, "reason", vr),
+            )
+            return None
+        return x, float(vr.objective), "lp_dive"
+
+
+def _start_concurrent_lp_dive(
+    model: Model, time_limit: float, t_solve0: float
+) -> Optional[_ConcurrentLpDive]:
+    """A :class:`_ConcurrentLpDive` when the LP dive runs, runs beside the phase
+    (:func:`_lp_dive_concurrent_enabled`), the model has integer columns and a
+    finite limit leaves it over a second; else ``None`` (the caller then runs
+    :func:`_lp_dive_point` after the phase, which re-checks the same gates). A model
+    deep enough for the phase's deep-recursion thread runs the dive after the phase
+    too: a plain thread has the default stack."""
+    from discopt._relax.factorable_reform import _max_expr_node_count
+    from discopt.solver_tuning import current as _current_tuning
+
+    if not _lp_dive_concurrent_enabled() or not _current_tuning().heuristic_runs("lp_dive"):
+        return None
+    if not any(v.var_type.name != "CONTINUOUS" for v in model._variables):
+        return None
+    if _max_expr_node_count(model) > _DEEP_SOLVE_DEPTH_GATE:
+        return None
+    # A role-2 carve (#1153): saturated, so a larger time limit goes to the search.
+    window = _role2_saturate(_LP_DIVE_CONCURRENT_END * float(time_limit), _LP_DIVE_CONCURRENT_END)
+    budget = float(t_solve0) + window - time.perf_counter()
+    if not np.isfinite(budget) or budget <= 1.0:
+        return None
+    return _ConcurrentLpDive(model, budget)
 
 
 #: Outcome counts of :func:`_heur_first_point`, per ``heuristic:status`` (probes).
@@ -19113,6 +19515,7 @@ def _runs_in_fresh_stack_chunk(fn: _F) -> _F:
 @_scoped_highs_options
 @_scoped_strategy
 @_debug_outermost_solve
+@_raising_swallowed_option_refusals
 @_runs_in_fresh_stack_chunk
 def solve_model(
     model: Model,
@@ -20465,6 +20868,16 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
+
+    # --- #2591: recognize shared-service groups on the rows as written ---
+    # The squared-SOC rewrite below turns the perspective capacity rows into norm
+    # form, which the recognizer does not read; the cuts are added after it.
+    from discopt._relax import shared_service as _shared_service
+
+    _svc_groups = None
+    if _shared_service.enabled() and _presolve_deadline.afford("shared_service"):
+        _svc_groups = _shared_service.detect(model)
+
     _soc_caller_model = model
     _soc_rows: list = []
     # #2387: the generic quadratic-cone detector rewrites rows only a convex
@@ -20491,6 +20904,39 @@ def solve_model(
         _carry_solve_clocks(_soc_caller_model, model)
         logger.debug("rewrote %d squared-form cone row(s) to norm form", len(_soc_rows))
 
+    # --- #2588: projected hull cuts for big-M selector blocks (default ON, =0 opts out) ---
+    # Valid rows on the original columns (``_relax/bigm_hull.py``), appended to a
+    # shallow copy, so every route below -- the convex-MINLP master, the spatial
+    # tree, the MILP engines -- reads them as ordinary affine rows and the solution
+    # keeps its layout. Ahead of the router: the rows are affine, so the convexity
+    # verdict is unchanged. Its work is a deterministic LP-solve budget (#912); the
+    # #1456 abandon hook and the solve's own deadline say when to stop, and stopping
+    # early keeps the rows already built (each is valid on its own).
+    from discopt._relax import bigm_hull as _bigm_hull
+
+    if _bigm_hull.enabled() and _presolve_deadline.afford("bigm_hull"):
+        _hull_src = model
+        model, _hull_report = _bigm_hull.add_hull_cuts(
+            model,
+            deadline=_presolve_deadline.abandon_hook("bigm_hull"),
+            solve_deadline=_solve_t0 + float(time_limit),
+        )
+        _carry_solve_clocks(_hull_src, model)
+
+    # --- #2591: shared-service perspective cuts (default OFF, =1 opts in) ---
+    # Affine rows on the original columns (``_relax/shared_service.py``), added the
+    # same way as the hull rows above and for the same reasons; each row is valid on
+    # its own, so an abandoned pass keeps what it built.
+    if _svc_groups is not None:
+        _svc_src = model
+        model, _svc_report = _shared_service.add_service_cuts(
+            model,
+            deadline=_presolve_deadline.abandon_hook("shared_service"),
+            solve_deadline=_solve_t0 + float(time_limit),
+            groups=_svc_groups,
+        )
+        _carry_solve_clocks(_svc_src, model)
+
     # --- #1059: auto-route a convexity-certified MINLP to the MIP-NLP family ---
     # Only when the caller expressed no preference -- neither an explicit
     # solver= (including solver="bb"), nor any option this family would drop.
@@ -20505,6 +20951,14 @@ def solve_model(
         # that pass ``nlp_bb=True``/``node_callback=`` got routed away from the
         # loop they were written to exercise, and their callbacks never fired.
         _caller_set = _mip_nlp_ignored_options(_mip_nlp_option_values)
+        # An explicit node cap has no meaning on the route: ``lp_nlp_bb`` reads it
+        # as ``max_iterations``, which caps only its feasibility-pump initializer,
+        # and ``oa`` as an OA iteration count. Routed, ``solve(max_nodes=20)`` ran
+        # the single tree to its own end (found measuring #2588 on rsyn0805m). Not
+        # in the shared table: under an explicit ``solver="mip-nlp"`` the iteration
+        # reading is the documented mapping, not an option it drops.
+        if max_nodes != _DEFAULT_MAX_NODES:
+            _caller_set = [*_caller_set, "max_nodes"]
         if _caller_set:
             _auto_route_method = None
             _auto_route_reason = (
@@ -20512,6 +20966,7 @@ def solve_model(
                 + ", ".join(_caller_set)
                 + ")"
             )
+            _warn_convex_route_declined_for_nlp_options(_caller_set, model)
         else:
             _spent = _budget_spent_result("the convex-MINLP auto-route")
             if _spent is not None:
@@ -22579,11 +23034,25 @@ def solve_model(
         # and how every collocation model with a control ran without any of
         # them for as long as `u[:, None]` was unconvertible (#1516). So it is a
         # WARNING, not a debug line: the solve still proceeds, but visibly.
-        logger.warning(
-            "Rust model repr unavailable — FBBT/presolve disabled: %s: %s",
-            type(exc).__name__,
-            exc,
-        )
+        #
+        # Except for an opaque ``dm.custom`` node, where it is the documented
+        # behavior (``CustomCall``: "Rust presolve/FBBT does not run on a hidden
+        # model") rather than a lost capability, and a WARNING on every solve of
+        # such a model is noise (#2603). Both conditions are checked: the model
+        # has a CustomCall *and* that is what the conversion refused on.
+        if "CustomCall" in str(exc) and _model_contains_custom_call(model):
+            logger.info(
+                "Rust model repr unavailable for a model with a dm.custom node "
+                "(expected) — FBBT/presolve disabled: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        else:
+            logger.warning(
+                "Rust model repr unavailable — FBBT/presolve disabled: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
 
     # --- Root presolve: M10 variable elimination + (opt-in) M4+M5
     # polynomial reformulation, then FBBT for bound propagation.
@@ -22655,6 +23124,7 @@ def solve_model(
         # the corpus fell 58.5s -> 15.4s. Keep the cap anyway — a model
         # whose passes genuinely keep finding work must not starve search.
         _presolve_budget_s = min(min(max(0.25 * float(time_limit), 2.0), 30.0), _remaining_budget())
+        _pre_presolve_repr = _model_repr
         _model_repr, _presolve_stats = run_root_presolve(
             _model_repr,
             eliminate=True,
@@ -22681,6 +23151,12 @@ def solve_model(
                 n_tightened,
                 poly.get("aux_variables_introduced", 0),
             )
+        # #2581: every consumer of ``_model_repr`` past this point (root FBBT,
+        # in-tree presolve on both node loops, cutoff FBBT) indexes it by the
+        # MODEL's variables. A pass that removes or adds variables (``aggregate``,
+        # ``polynomial_reform``) leaves a repr in another space, which disabled
+        # in-tree FBBT on every node of the solve. Fall back to the full-space repr.
+        _model_repr = _node_space_repr(model, _pre_presolve_repr, _model_repr)
 
     # --- Activity-based big-M coefficient tightening (#282, opt-in) ---
     # Shrinks big-M coefficients on binary-indicator rows toward the FBBT
@@ -23666,12 +24142,16 @@ def solve_model(
             # regression).
             return result
 
-    # --- Pure continuous: solve directly only when spatial search was not requested ---
-    if (
-        _pure_continuous
-        and not _pure_continuous_force_spatial
-        and (skip_convex_check or not _pure_continuous_convexity_known)
-    ):
+    # --- Pure continuous: one local NLP, only when the caller asked for it ---
+    # #2600: only ``skip_convex_check=True`` takes this route. A classifier that
+    # abstained (timed out or failed) used to send the model here as well, so a
+    # nonconvex model whose classification overran its ``0.2 * time_limit`` budget
+    # got one local NLP and no dual bound, while the same model under a longer
+    # ``time_limit`` got the spatial B&B and a valid bound (QPLIB_1507: no bound at
+    # T=20, bound -11.33 at T=40). Convexity-unknown now takes the spatial B&B
+    # below, as ``_classify_model_convexity`` documents: sound for every model, and
+    # what a model the classifier refutes already gets.
+    if _pure_continuous and not _pure_continuous_force_spatial and skip_convex_check:
         # #1721: the local NLP runs on the model the user posed, not on its
         # factorable lift. The lift is a relaxation device, and as an NLP it can
         # carry KKT points the source does not have: Rosenbrock's ``w = x0**2``
@@ -23697,19 +24177,18 @@ def solve_model(
             warm_start=warm_start,
             pinned_out=_cont_pinned,
         )
-        # A local NLP on a model we could NOT certify convex (classification
-        # failed/timed out, leaving convexity unknown) is best-effort only. If it
-        # errors outright (e.g. the NLP backend failed on a large/ill-conditioned
-        # problem), don't surface a bare status="error": fall through to the sound
-        # spatial McCormick B&B below, which returns a valid bound / feasible point
-        # under the time limit. The user-requested skip_convex_check path keeps its
-        # local-only result on any non-error status. (issue #266)
+        # A local NLP on a model whose convexity was not checked is best-effort
+        # only. If it errors outright (e.g. the NLP backend failed on a
+        # large/ill-conditioned problem), don't surface a bare status="error": fall
+        # through to the sound spatial McCormick B&B below, which returns a valid
+        # bound / feasible point under the time limit. Any non-error status is
+        # returned as the local-only result the caller asked for. (issue #266)
         if _cont_result.status != "error":
-            # C-33/SC-1 (P0, DEFAULT path): reaching this fallback means convexity
-            # was NOT established — either the user set skip_convex_check, or the
-            # classifier abstained (`not _pure_continuous_convexity_known`). The
-            # KNOWN-convex case already returned via the convex fast path above
-            # (line ~3745), so a *convex* certificate can never be lost here.
+            # C-33/SC-1 (P0): reaching this route means convexity was NOT
+            # established -- the user set skip_convex_check (#2600: a classifier
+            # abstention no longer comes here). The KNOWN-convex case already
+            # returned via the convex fast path above, so a *convex* certificate
+            # can never be lost here.
             # On a nonconvex model the single NLP finds only a LOCAL optimum, which
             # is not global — emitting it with gap_certified=True (and bound set to
             # the local objective) is a FALSE optimality certificate (a nonconvex
@@ -23724,13 +24203,8 @@ def solve_model(
             # was built, so the "relaxation layer could not bound" diagnostic would
             # misdescribe it (``Model.solve`` reads the prefix).
             _declare_route(
-                f"local-nlp: single {nlp_solver} local NLP solve ("
-                + (
-                    "skip_convex_check=True"
-                    if skip_convex_check
-                    else "convexity could not be established"
-                )
-                + "; no dual bound by design)"
+                f"local-nlp: single {nlp_solver} local NLP solve "
+                "(skip_convex_check=True; no dual bound by design)"
             )
             # #2366: the same "no strict interior" report as ``solver="pounce"``'s
             # NLP arm, on this route's backend (Ipopt included). Report only: this
@@ -23754,7 +24228,7 @@ def solve_model(
                 )
             return _withhold_local_optimality_certificate(_cont_result)
         logger.info(
-            "Local NLP on convexity-unknown continuous model returned error; "
+            "Local NLP (skip_convex_check=True) returned error; "
             "falling back to spatial Branch-and-Bound (issue #266)"
         )
 
@@ -24083,7 +24557,6 @@ def solve_model(
         in_tree_presolve_stride=in_tree_presolve_stride,
         kwargs=kwargs,
         nlp_solver=nlp_solver,
-        pounce_options=pounce_options,
     )
     _native_bypass = _native_kernel_bypass_reasons(
         mccormick_bounds=mccormick_bounds,
@@ -24659,6 +25132,14 @@ def solve_model(
     # would mean the root proof over-tightened — then the incumbent stands and no
     # false ``infeasible`` is emitted).
     _root_rigorously_infeasible = False
+    # Parity phase 3 (#2548 review): whether the root was proved empty with NO
+    # finite incumbent cutoff in the tree. ``node_infeasible_mask`` also holds
+    # cutoff fathoms (the cutoff-box intersection, cutoff-aware in-tree FBBT,
+    # per-node probing/OBBT, per-node DBBT), which prove only "nothing better than
+    # the incumbent". That is enough for the #467 discard above but not for a
+    # positive ``infeasible`` certificate once that incumbent is withdrawn, so
+    # ``spatial/root_proved_empty`` requires this flag too.
+    _root_empty_without_cutoff = False
 
     # Sense-derived negation flag for the internal (minimization) B&B, valid in
     # every relaxation mode, so the interval bound stays sound for maximization
@@ -26337,6 +26818,41 @@ def solve_model(
         _inc = tree.incumbent()
         return _inc is None or (_gdp_preroot_obj is not None and float(_inc[1]) == _gdp_preroot_obj)
 
+    # Parity phase 3: the best incumbent that cleared the #1659 exit gate. The tree
+    # accepts a point at the search's 1e-4 arbiter, so a later, better incumbent
+    # can be one the exit gate (1e-6) refuses; it replaces the tree's verified
+    # point, and when no repair verifies it ``Model.solve`` withdraws it (#1775
+    # G6.2), so the solve reported nothing although it had held a verified point.
+    # Measured on MINLPLib ``sepasequ_convent`` (30 s): incumbents 491.499,
+    # 489.082, 483.84, then 472.95 -- below the instance's best known dual bound
+    # 481.12, refused at row 172 by 8.9e-6, withdrawn: ``time_limit`` with no
+    # point. Recorded once per distinct tree incumbent; consulted only when the
+    # final incumbent fails the exit gate. Reporting only: no search decision reads it.
+    _exit_verified_inc: list = [None, None]  # [(x, obj) or None, last obj seen]
+
+    def _record_exit_verified_incumbent() -> None:
+        _inc = tree.incumbent()
+        if _inc is None:
+            return
+        _x_i, _o_i = _inc
+        _o_i = float(_o_i)
+        if not np.isfinite(_o_i) or _o_i >= _SENTINEL_THRESHOLD or _o_i == _exit_verified_inc[1]:
+            return
+        _exit_verified_inc[1] = _o_i
+        _x_i = np.array(_x_i, dtype=np.float64)
+        if _inj_arb[0] is None:
+            _inj_arb[0] = _spatial_row_arbiter(
+                evaluator, cl_list, cu_list, _prereform_model, _prereform_nvars
+            )
+        _x_r, _ = _round_incumbent_integers(_x_i, int_offsets, int_sizes)
+        if _passes_exit_gate(_inj_arb[0], _x_r) and (
+            not _arb_has_rows(_inj_arb[0])
+            or _check_constraint_feasibility(
+                _inj_arb[0].evaluator, _inj_arb[0].view(_x_r), _inj_arb[0].cl, _inj_arb[0].cu
+            )
+        ):
+            _exit_verified_inc[0] = (_x_r, _o_i)
+
     while True:
         elapsed = time.perf_counter() - t_start
         if not _rr_reserve_released and elapsed >= time_limit - _rr_reserve_s:
@@ -27812,6 +28328,15 @@ def solve_model(
             and not _nonrigorous_fathom
         ):
             _root_rigorously_infeasible = True
+            # Incumbents are never removed from the tree, so an empty incumbent
+            # slot here means no cutoff was available to any site of this batch
+            # (nor to the global-box tightening before it).
+            _rie_inc = tree.incumbent()
+            _root_empty_without_cutoff = not (
+                _rie_inc is not None
+                and np.isfinite(_rie_inc[1])
+                and _rie_inc[1] < _SENTINEL_THRESHOLD
+            )
 
         # --- Objective-gating priority branching (issue #184) ---
         # The global dual bound is the minimum over the open frontier, so it stays
@@ -29818,6 +30343,7 @@ def solve_model(
                                     _b_rf = _b_rf[-_root_cut_max:]
                                 _root_cut_pool = (_A_rf, _b_rf, _idents_rf)
 
+        _record_exit_verified_incumbent()
         iteration += 1
 
         # #1869: an incumbent just outside the gap, re-solved to full NLP accuracy.
@@ -29974,6 +30500,7 @@ def solve_model(
     # #1659: set by the spatial exit gate below; consumed just before the final
     # certificate check.
     _spatial_exit_unverified = False
+    _exit_fallback_used = False
 
     if incumbent is not None:
         sol_flat = np.array(sol_array)
@@ -30236,6 +30763,32 @@ def solve_model(
                 _arb.evaluator, _arb.view(sol_flat), _arb.cl, _arb.cu
             ):
                 _sx_exc, _sx_where = np.inf, "a row (outside the #1254 feasible-distance cap)"
+        if (
+            _sx_cmp > 0
+            and _sx_exc > _NLPBB_EXIT_ABS_TOL
+            and _exit_verified_inc[0] is not None
+            and _fallback_exit_incumbent_enabled()
+        ):
+            # Parity phase 3: report the best incumbent that cleared this gate
+            # instead of a refused one ``Model.solve`` would withdraw. Its objective
+            # is no better than the refused one's (the tree's incumbent only
+            # improves). It is reported but never certified (see below): the tree
+            # pruned against the refused point's cutoff.
+            _fb_x, _fb_obj = _exit_verified_inc[0]
+            logger.info(
+                "spatial B&B (parity phase 3): the final incumbent fails the exit gate "
+                "(%s, %.3e); reporting the best exit-verified incumbent (obj=%.10g) "
+                "instead.",
+                _sx_where,
+                _sx_exc,
+                _fb_obj,
+            )
+            sol_flat = np.array(_fb_x, dtype=np.float64)
+            x_dict = _unpack_solution(model, sol_flat)
+            _sx_exc, _sx_where, _sx_cmp = _nonlinear_point_excess(
+                _arb.evaluator, _arb.view(sol_flat), _arb.cl, _arb.cu
+            )
+            _exit_fallback_used = True
         if _sx_cmp > 0 and _sx_exc > _NLPBB_EXIT_ABS_TOL:
             _spatial_exit_unverified = True
             logger.warning(
@@ -30789,6 +31342,11 @@ def solve_model(
         )
     if _spatial_score_registered:
         _solver_stats["tree/py_spatial_score_picks"] = float(tree.spatial_score_picks())
+        # performance-plan §155 probe: univariate terms the score saw (0 when
+        # DISCOPT_SPATIAL_SCORE_UNIVARIATE is off or the model has none).
+        _solver_stats["tree/py_spatial_score_univariate_terms"] = float(
+            len(getattr(_mc_lp_relaxer, "_score_univariate", None) or [])
+        )
     if _compl_pairs_registered:
         # #2167 probe: dichotomies taken. Present only when pairs were registered,
         # so a missing key means "the branch was never armed", not "it fired 0x".
@@ -30859,6 +31417,8 @@ def solve_model(
     # actually reclaimed (see ``_extend_budget_for_incumbent``). Surfaced only
     # when non-zero, so "the extension fired" is directly observable rather
     # than inferred from a wall-clock reading.
+    if _exit_fallback_used:
+        _solver_stats["spatial/exit_verified_fallback"] = 1.0
     if _incumbent_extension_taken > 0.0:
         _solver_stats["budget/incumbent_extension_s"] = float(_incumbent_extension_taken)
     for _gate_key, _gate_val in _cut_gate_tally.items():
@@ -30875,6 +31435,25 @@ def solve_model(
     # turns it into one ``verify_point`` accepts (#1775 G6.2).
     if _spatial_exit_unverified:
         _solver_stats["spatial/exit_gate_refused"] = 1.0
+        # Parity phase 3: the route proved the root empty without the refused
+        # point, so ``Model.solve``'s withdrawal reports ``infeasible``, not
+        # ``unknown`` (see ``_withdraw_refused_incumbent``).
+        if (
+            _root_rigorously_infeasible
+            and _root_empty_without_cutoff
+            and not _nonrigorous_fathom
+            and not _debug_quit
+            and _tree_exhausted_with_proof(tree)
+        ):
+            _solver_stats["spatial/root_proved_empty"] = 1.0
+        if status == "optimal":
+            status = "feasible"
+        _gap_certified = False
+    # Parity phase 3 (#2548 review): the fallback point is never certified. The
+    # tree pruned against the REFUSED incumbent's cutoff, so its bound ignores the
+    # band between the refused objective and the fallback's; a gap closed against
+    # that bound is not a proof for the fallback point.
+    if _exit_fallback_used:
         if status == "optimal":
             status = "feasible"
         _gap_certified = False
@@ -33806,7 +34385,7 @@ def _pounce_point_quality(evaluator, x: np.ndarray) -> tuple[float, float]:
     if evaluator.n_constraints > 0:
         g = np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64)
         cl, cu = _infer_constraint_bounds(evaluator)
-        viol = float(np.max(np.maximum(cl - g, 0.0) + np.maximum(g - cu, 0.0)))
+        viol = float(np.max(row_bound_excess(g, cl, cu)))
     lb, ub = evaluator.variable_bounds
     box = np.maximum(np.asarray(lb, dtype=np.float64) - x, 0.0) + np.maximum(
         x - np.asarray(ub, dtype=np.float64), 0.0
@@ -41577,13 +42156,13 @@ def _qp_estimated_multipliers(
         return lam
     lo_b = np.where(up[rows] & lo[rows], -np.inf, np.where(up[rows], 0.0, -np.inf))
     hi_b = np.where(up[rows] & lo[rows], np.inf, np.where(up[rows], np.inf, 0.0))
-    from scipy.optimize import lsq_linear
+    from discopt._dual_recovery import bounded_least_squares, refit_caps
 
     if _sp_issparse(A):
         At = A[rows].T.tocsr()[free]
     else:
         At = np.asarray(A, dtype=np.float64)[rows].T[free]
-    fit = lsq_linear(At, -grad[free], bounds=(lo_b, hi_b))
+    fit = bounded_least_squares(At, -grad[free], lo_b, hi_b, **refit_caps(At))
     est = np.asarray(fit.x, dtype=np.float64)
     if not np.all(np.isfinite(est)):
         return lam

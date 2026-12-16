@@ -43,6 +43,8 @@ from typing import Any, Iterator, Optional
 
 import numpy as np
 
+from discopt._relax._numeric import row_bound_excess
+
 #: The options key the backend reads: ``(tol, after_s)``.
 OPTION = "discopt_stop_at_feasible"
 
@@ -146,9 +148,10 @@ class FeasibleStopCallbacks:
             return False
         if not (np.all(np.isfinite(x)) and np.all(np.isfinite(g))):
             return False
-        # An open side is the 1e20 sentinel or +-inf, so ``cl - g`` there is hugely
-        # negative and never counts.
-        if np.any(self._cl - g > tol) or np.any(g - self._cu > tol):
+        # An open side is the 1e20 sentinel or +-inf and never counts. ``cl - g``
+        # alone is NOT enough: a row value past the sentinel (``g = -6e22`` on a
+        # ``<=`` row) made ``-1e20 - g`` a huge "violation" (#2571).
+        if np.any(row_bound_excess(g, self._cl, self._cu) > tol):
             return False
         return not (np.any(self._lb - x > tol) or np.any(x - self._ub > tol))
 

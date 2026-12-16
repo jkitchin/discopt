@@ -2096,11 +2096,15 @@ def solve_lp_std(
             # it fell to the catch-all and returned ``error`` with the constant
             # discarded. The shape test is the certificate: we answer only for a
             # model that really is empty, never for a HiGHS status we merely
-            # recognise by name.
+            # recognise by name. Its duals are exact too: there is no row and no
+            # column to price, so both are empty (``None`` read as "no duals" and
+            # crashed the caller's dual mapping on a model presolve had emptied).
             return done(
                 HighsOutcome(
                     "optimal",
                     x=np.zeros(0, dtype=np.float64),
+                    row_dual=np.zeros(0, dtype=np.float64),
+                    col_dual=np.zeros(0, dtype=np.float64),
                     objective=float(sf.obj_const),
                     bound=float(sf.obj_const),
                     gap_certified=True,

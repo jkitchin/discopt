@@ -563,7 +563,10 @@ def check_variable_bounds(model, x_flat: np.ndarray) -> VerifyResult:
     if not variables:
         return VerifyResult(True)
     x_flat = np.asarray(x_flat, dtype=np.float64)
-    sizes = np.fromiter((int(getattr(v, "size", 1)) for v in variables), np.int64, len(variables))
+    # ``np.intp``, not ``np.int64``: ``np.repeat`` below casts its counts to ``intp``
+    # under the "safe" rule, and on wasm32 (Pyodide, the browser page) ``intp`` is
+    # int32, so int64 counts raised there and every certificate check failed.
+    sizes = np.fromiter((int(getattr(v, "size", 1)) for v in variables), np.intp, len(variables))
     ends = np.cumsum(sizes)
     total = int(ends[-1])
 
@@ -1736,6 +1739,56 @@ def _noise_floor(J, x, r, rhs, step=None):
             * np.asarray(abs(J) @ moved, dtype=np.float64).ravel()
         )
     return REPAIR_NOISE_ULPS * _EPS * (term + np.abs(r + rhs) + np.abs(rhs))
+
+
+def absolute_feasibility_excess(model, x_flat, *, evaluator, variables=None):
+    """``(excess, where, n_compared)``: how far ``x_flat`` sits outside its rows and box (#2584).
+
+    The test a caller's ``constr_viol_tol`` asks for: every algebraic row and every
+    declared bound met to an ABSOLUTE tolerance ``t`` exactly when ``excess <= t``.
+    Unlike :func:`verify_point`, whose row allowance is ``ABS_TOL * max(1, |rhs|,
+    term scale)``, nothing here grows with a row's terms except float evaluation
+    noise (:func:`_noise_floor`, 16 ulp of the row's magnitude): a request tighter
+    than the 1e-6 default is a request about the residual itself, as POUNCE/Ipopt
+    read ``constr_viol_tol`` (the unscaled maximum violation).
+
+    Rows are the evaluator's own (``constraint_row_map``), so ``variables``/
+    ``evaluator`` follow :func:`verify_point`'s declared-snapshot contract. The point
+    is judged as given; integrality is :func:`verify_point`'s business. Non-algebraic
+    rows (disjunctions, indicators, SOS, logic) are not judged here.
+
+    ``n_compared`` counts the executed comparisons (CLAUDE.md §6). An evaluator
+    failure or a non-finite residual is an infinite excess, never a pass.
+    """
+    if variables is not None:
+        model = _DeclaredModelView(model, variables)
+    x = np.asarray(x_flat, dtype=np.float64)
+    if x.ndim != 1 or not np.all(np.isfinite(x)):
+        return math.inf, "the point is not a finite 1-D vector", 0
+    lb = np.concatenate([np.ravel(np.asarray(v.lb, dtype=np.float64)) for v in model._variables])
+    ub = np.concatenate([np.ravel(np.asarray(v.ub, dtype=np.float64)) for v in model._variables])
+    if lb.size != x.size:
+        return math.inf, "the point does not match the columns", 0
+    excess, where, n_compared = 0.0, "nothing violated", 0
+    with np.errstate(invalid="ignore"):
+        box = np.maximum(np.maximum(lb - x, x - ub), 0.0)
+    box = np.where(np.isnan(box), 0.0, box)  # an infinite bound minus a finite x
+    n_compared += 2 * x.size
+    if box.size and float(box.max()) > excess:
+        excess, where = float(box.max()), f"bound on column {int(box.argmax())}"
+    if getattr(evaluator, "n_constraints", 0) > 0:
+        senses, rhs, problem = _row_senses_and_rhs(evaluator)
+        if problem is not None:
+            return math.inf, problem, n_compared
+        r, viol = _signed_rows(evaluator, x, senses, rhs)
+        if not np.all(np.isfinite(r)):
+            bad = int(np.argmax(~np.isfinite(r)))
+            return math.inf, f"constraint row {bad} is not finite", n_compared
+        net = viol - _noise_floor(_dense_jacobian(evaluator, x), x, r, rhs)
+        n_compared += int(net.size)
+        if net.size and float(net.max()) > excess:
+            excess, where = float(net.max()), f"constraint row {int(net.argmax())}"
+    return excess, where, n_compared
 
 
 def repair_point(model, x_flat, *, evaluator, variables=None, deadline=None) -> RepairResult:

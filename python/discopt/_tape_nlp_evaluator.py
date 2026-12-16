@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 from typing import TYPE_CHECKING, Any, Optional, cast
 
@@ -200,6 +201,99 @@ def pounce_has_problem_builder() -> bool:
     return hasattr(pounce, "NlProblemBuilder")
 
 
+def pounce_builder_tapes_chunks() -> bool:
+    """Does this POUNCE's ``NlProblemBuilder`` take ``keep_expressions=`` itself?
+
+    pounce#1261 (P3). A builder made with ``keep_expressions=False`` tapes each
+    chunk as it is added and frees its trees at once, instead of keeping every
+    row's tree until ``build``; the problem it builds is the one
+    ``build(obj, keep_expressions=False)`` gives, bit for bit. Read off the
+    constructor's signature, as :func:`pounce_takes_con_linear` is.
+    """
+    import pounce
+
+    builder = getattr(pounce, "NlProblemBuilder", None)
+    sig = getattr(builder, "__text_signature__", None) or ""
+    return "keep_expressions" in sig
+
+
+_TAPING_ENV = "DISCOPT_TAPE_BUILDER_TAPES"
+
+
+def _allocator_keeps_freed_large_blocks() -> bool:
+    """Does this platform's ``malloc`` keep freed large blocks resident (#2576)?
+
+    macOS's does: a freed block of 128 KiB or more stays mapped, resident and
+    dirty as ``MALLOC_LARGE (empty)`` in ``vmmap``, counted in the physical
+    footprint, until a later allocation of that size reuses it, and
+    ``malloc_zone_pressure_relief`` returned none of it (measured, #2576).
+    glibc returns a freed mapping to the system. So does macOS in a process
+    started with ``MallocLargeCache=0``, which turns that cache off (the
+    variable is read at process start; measured, no ``MALLOC_LARGE (empty)``
+    left). Its own function so a test can stand in for either platform.
+    """
+    if sys.platform != "darwin":
+        return False
+    return os.environ.get("MallocLargeCache", "").strip() != "0"
+
+
+def chunked_build_tapes() -> bool:
+    """Does the chunked build make its builder with ``keep_expressions=False``?
+
+    Only where this POUNCE takes it (:func:`pounce_builder_tapes_chunks`), and
+    by default only where the allocator does not keep freed large blocks
+    (:func:`_allocator_keeps_freed_large_blocks`): on glibc, not on macOS
+    unless its large-block cache is off (#2576).
+
+    Why not macOS. Building the problem frees large blocks before the builder
+    runs (the arena lowering's tables, NumPy arrays), and macOS keeps them. The
+    tree-keeping builder's own allocations reuse them; the taping builder
+    allocates in small pieces and does not, so they stay in the footprint.
+    Measured on #2293's reproducer at N=8192 (229,376 rows) on macOS arm64,
+    3 interleaved repeats each, discopt with #2575 and POUNCE 640c1645 (which
+    has pounce#1359's fix for POUNCE's own share), KiB/row after the build,
+    trees -> taped: nonlinear 3.17-3.21 -> 4.05-4.08, shared 3.61-3.64 ->
+    4.03-4.06; freed large blocks kept 110 -> 427 MiB and 107 -> 379 MiB.
+    The peak does not fall either (nonlinear 910-915 MiB both; shared 809-816
+    -> 904-910 MiB over the start). On glibc the same flag cuts heap held after
+    the build by 22% (:meth:`TapeNLPEvaluator._build_chunked`).
+
+    The cache is the whole cause. In processes started with
+    ``MallocLargeCache=0`` (2 interleaved repeats, same set-up), taping wins
+    on macOS as on glibc: nonlinear 2.59-2.62 -> 2.00 KiB/row, peak 660-666 ->
+    528 MiB; shared 3.12-3.15 -> 2.26 KiB/row, peak 723-729 -> 531 MiB. So
+    such a process tapes by default.
+
+    With #2578 (the extension returns its freed large blocks to the kernel on
+    macOS) most of the gap closes but trees still win on footprint. Measured
+    on ``main`` 94ffd73b plus #2578, same set-up, 3 interleaved repeats, trees
+    -> taped: nonlinear 2.74-2.82 -> 2.70-2.75 KiB/row, peak 772-790 -> 770-779
+    MiB, footprint 857-864 -> 979-991 MiB; shared 3.36-3.39 -> 3.06 KiB/row,
+    peak 857-863 -> 809-811 MiB, footprint 923-942 MiB -> 1.0 GiB. What is
+    still kept is NumPy's and POUNCE's own freed large blocks (134 and 168 MiB
+    taped, against 16 and 53 MiB with trees).
+
+    What would change the default: the taped footprint at or below the trees
+    footprint with the cache on, measured this way -- that is, NumPy's and
+    POUNCE's remaining large frees during the build no longer kept.
+
+    ``DISCOPT_TAPE_BUILDER_TAPES`` is a documented A/B lever, not a stalled
+    graduation: ``auto`` (default) as above, ``1`` tapes wherever POUNCE can,
+    ``0`` never tapes. No numerical effect either way -- the builder builds
+    the one-call problem bit for bit (``test_2324_chunked_build.py``).
+    """
+    if not pounce_builder_tapes_chunks():
+        return False
+    mode = os.environ.get(_TAPING_ENV, "auto").strip().lower()
+    if mode == "1":
+        return True
+    if mode == "0":
+        return False
+    if mode != "auto":
+        raise ValueError(f"{_TAPING_ENV}={mode!r}: expected 'auto', '1' or '0'")
+    return not _allocator_keeps_freed_large_blocks()
+
+
 _CHUNKED_ENV = "DISCOPT_TAPE_CHUNKED_BUILD"
 
 #: :meth:`TapeNLPEvaluator._build_chunked`'s "the arena declined partway" result.
@@ -305,6 +399,8 @@ class TapeNLPEvaluator:
         if model._objective is None:
             raise ValueError("Model has no objective set.")
         self._gauss_newton_requested = bool(getattr(model, "_gauss_newton_hessian", False))
+        # ``solve(gauss_newton="auto")`` (#2603): a decline is expected, log at INFO.
+        self._gauss_newton_auto = bool(getattr(model, "_gauss_newton_auto", False))
         # `_build` re-runs whenever a `Parameter.value` moves, which in a fitting
         # loop is every iteration; warn once per evaluator, not once per rebuild.
         self._gn_decline_logged = False
@@ -525,6 +621,20 @@ class TapeNLPEvaluator:
         1.4 -> 0.5 KiB/row. The arena lowering keeps, between chunks, only the
         nodes a later chunk (or the objective) still reaches.
 
+        Where this POUNCE's builder takes ``keep_expressions=False``
+        (:func:`pounce_builder_tapes_chunks`, pounce#1261) and the platform is
+        not macOS (:func:`chunked_build_tapes`, #2576), it also tapes each
+        chunk as it is added and frees its trees, so the problem never holds
+        every row's tree either. Measured on #2293's reproducer at N=8192 (one
+        process per run, ``mallinfo2`` and ``VmHWM``), B/row, without -> with:
+        heap held after the build 3221 -> 2514 (nonlinear) and 3731 -> 2906
+        (shared), stranded 1411 -> 704 and 1366 -> 539, in use unchanged
+        (1810, 2365). Peak RSS moves less, 3660 -> 3581 and 4068 -> 3562: on
+        nonlinear rows the peak (3581) is reached before this method runs.
+        That earlier peak was ``model_to_repr``'s intern table (an owned key per
+        arena node, ~340 MiB at these 229,376 rows), which now holds a hash and
+        an id; the whole-build peak is in this method again (#2293).
+
         It is taken only where it builds exactly what one ``build_nl_problem``
         call builds (:func:`~discopt._arena_tape.plan_chunks`), so this is a
         memory change and not a numerical one. ``None`` -- the caller builds
@@ -556,7 +666,13 @@ class TapeNLPEvaluator:
                 f"{len(self._source_constraints)} constraints; row attribution "
                 f"(duals, row map, feasibility) would be wrong"
             )
-        builder = self._pounce.NlProblemBuilder(self._n_variables, x_l=self._lo, x_u=self._hi)
+        # Tape each chunk as it is added where this POUNCE can and the
+        # allocator gains from it, so the problem never holds every row's tree
+        # either (pounce#1261; not on macOS, #2576).
+        taping = {"keep_expressions": False} if chunked_build_tapes() else {}
+        builder = self._pounce.NlProblemBuilder(
+            self._n_variables, x_l=self._lo, x_u=self._hi, **taping
+        )
         try:
             for rows, csr in plan.chunks():
                 builder.add_constraints(rows, con_linear=csr)
@@ -716,7 +832,10 @@ class TapeNLPEvaluator:
         if self._gn_decline_logged:
             return
         self._gn_decline_logged = True
-        logger.warning(message)
+        if self._gauss_newton_auto:
+            logger.info(message)
+        else:
+            logger.warning(message)
 
     def _new_problem(self) -> Any:
         """``(main, residual_or_None)``. The pair is built and cached together so

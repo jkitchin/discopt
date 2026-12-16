@@ -2408,7 +2408,8 @@ _STATE_NOT_CARRIED = frozenset(
 #: Attached after ``__init__`` by a solve, and deliberately not carried for the
 #: same reason as ``_last_solve_result``: each records the *last* solve in this
 #: process, and every solve rewrites it before anything reads it.
-#: ``_gauss_newton_hessian`` is ``solve(gauss_newton=...)``'s argument, set at the
+#: ``_gauss_newton_hessian`` (and ``_gauss_newton_auto``, #2603) is
+#: ``solve(gauss_newton=...)``'s argument, set at the
 #: top of every solve (and by ``discopt.ml.train`` before its own); the other two
 #: are budgets ``solve_model`` stamps at the start of each solve.
 #: ``_solve_deadline`` is moreover an absolute ``time.perf_counter()`` reading,
@@ -2421,6 +2422,7 @@ _STATE_NOT_CARRIED = frozenset(
 _LAZY_NOT_CARRIED = frozenset(
     {
         "_gauss_newton_hessian",
+        "_gauss_newton_auto",
         "_convexity_time_budget",
         "_solve_deadline",
         "_disjunctive_config_floor",

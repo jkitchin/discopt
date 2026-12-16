@@ -25,14 +25,15 @@ def _model() -> Model:
     return m
 
 
-def test_registered_and_default_off():
+def test_registered_and_default_on():
+    """Default ON since its section 5 panel (#2595); ``off`` opts out."""
     from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, HEURISTIC_KEYS, SolverTuning
 
     assert "lp_dive" in heuristics.available()
     assert "lp_dive" in HEURISTIC_KEYS
-    assert "lp_dive" in DEFAULT_OFF_HEURISTICS
-    assert not SolverTuning().heuristic_runs("lp_dive")
-    assert SolverTuning().with_heuristics({"lp_dive": True}).heuristic_runs("lp_dive")
+    assert "lp_dive" not in DEFAULT_OFF_HEURISTICS
+    assert SolverTuning().heuristic_runs("lp_dive")
+    assert not SolverTuning().with_heuristics({"lp_dive": False}).heuristic_runs("lp_dive")
 
 
 def test_finds_a_verified_point_and_restores_bounds():
@@ -81,10 +82,7 @@ def test_solve_runs_it_only_when_on_and_the_phase_found_nothing(on, monkeypatch)
     # The #2471 early-primal pass finds this model's point first, and the
     # heuristics-first block (where lp_dive hooks in) is skipped when it does.
     monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
-    if on:
-        monkeypatch.setenv("DISCOPT_HEUR_LP_DIVE", "on")
-    else:
-        monkeypatch.delenv("DISCOPT_HEUR_LP_DIVE", raising=False)
+    monkeypatch.setenv("DISCOPT_HEUR_LP_DIVE", "on" if on else "off")
     r = _model().solve(time_limit=20.0)
     assert bool(calls) is on
     assert r.objective is not None

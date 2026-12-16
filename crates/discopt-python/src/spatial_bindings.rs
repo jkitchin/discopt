@@ -67,12 +67,12 @@ use std::time::{Duration, Instant};
     incumbent_time_extension_s=None, bound_time_extension_s=None,
     cold_dual_start=false, primal_hook=None, incumbent_value=None,
     scale_free_branching=false, pseudocost_branching=false,
-    pseudocost_reliability=0, warm_start_children=false, warm_flip_boxed=false,
+    pseudocost_reliability=0, deterministic=false, warm_start_children=false, warm_flip_boxed=false,
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50, norm_cut_rounds=0,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
     dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None,
+    uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
     lns_hook=None, lns_hook_every=0,
 ))]
 pub fn solve_spatial_tree_py<'py>(
@@ -131,6 +131,8 @@ pub fn solve_spatial_tree_py<'py>(
     scale_free_branching: bool,
     pseudocost_branching: bool,
     pseudocost_reliability: usize,
+    // `SpatialTreeConfig::deterministic`: no clock-read decision but the deadline.
+    deterministic: bool,
     warm_start_children: bool,
     warm_flip_boxed: bool,
     node_observer: Option<PyObject>,
@@ -172,6 +174,9 @@ pub fn solve_spatial_tree_py<'py>(
     uni_branch_through: bool,
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
+    // `EnvTerm::Monomial::hold_big` for every monomial term (`DISCOPT_KERNEL_BLF_HOLD`,
+    // decided by the producer and carried in its spec; never read from the env here).
+    monomial_hold_big: bool,
     // #2441 item 7: `lns_hook(node_count, x, incumbent, incumbent_x, global_bound)
     // -> None | (value, point_list)`, called at node 1 (`incumbent` may be None) and
     // every `lns_hook_every` nodes once an incumbent exists
@@ -217,6 +222,7 @@ pub fn solve_spatial_tree_py<'py>(
             norm: norm_spec.as_ref(),
             obj_floor: obj_floor.as_ref(),
             branch_through: uni_branch_through,
+            monomial_hold_big,
         },
     )?;
     // #2472: ranges fixed rows place on the affine-form operands (default OFF).
@@ -316,6 +322,7 @@ pub fn solve_spatial_tree_py<'py>(
         scale_free_branching,
         pseudocost_branching,
         pseudocost_reliability,
+        deterministic,
         warm_start_children,
         cut_rounds_root,
         cut_rounds_node,
@@ -659,7 +666,7 @@ pub fn solve_spatial_tree_py<'py>(
     blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cutoff=None, rounds=15, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None,
+    uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
 ))]
 pub fn propagate_spec_py<'py>(
     py: Python<'py>,
@@ -710,6 +717,9 @@ pub fn propagate_spec_py<'py>(
     uni_branch_through: bool,
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
+    // `EnvTerm::Monomial::hold_big` for every monomial term (`DISCOPT_KERNEL_BLF_HOLD`,
+    // decided by the producer and carried in its spec; never read from the env here).
+    monomial_hold_big: bool,
 ) -> PyResult<(bool, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
     let spec = build_spec(
         n_cols,
@@ -749,6 +759,7 @@ pub fn propagate_spec_py<'py>(
             norm: norm_spec.as_ref(),
             obj_floor: obj_floor.as_ref(),
             branch_through: uni_branch_through,
+            monomial_hold_big,
         },
     )?;
     let mut lo = lo.as_slice()?.to_vec();
@@ -780,7 +791,7 @@ pub fn propagate_spec_py<'py>(
     blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
     obbt_candidates, lo, hi, cut_ptr, cut_cols, cut_coeffs, cut_rhs,
     cold_dual_start=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-    uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None,
+    uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
 ))]
 pub fn solve_spatial_node_py<'py>(
     py: Python<'py>,
@@ -834,6 +845,9 @@ pub fn solve_spatial_node_py<'py>(
     uni_branch_through: bool,
     // `BlfTerm::square` per blf term (nonzero = `w = A^2`); `None` = all products.
     blf_square: Option<PyReadonlyArray1<'py, i64>>,
+    // `EnvTerm::Monomial::hold_big` for every monomial term (`DISCOPT_KERNEL_BLF_HOLD`,
+    // decided by the producer and carried in its spec; never read from the env here).
+    monomial_hold_big: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_spec(
         n_cols,
@@ -873,6 +887,7 @@ pub fn solve_spatial_node_py<'py>(
             norm: norm_spec.as_ref(),
             obj_floor: obj_floor.as_ref(),
             branch_through: uni_branch_through,
+            monomial_hold_big,
         },
     )?;
     let lo = lo.as_slice()?;
@@ -939,6 +954,8 @@ struct UniArrays<'a, 'py> {
     /// #1869 (c): flat separable objective floor (`ObjFloor::decode` layout).
     obj_floor: Option<&'a PyReadonlyArray1<'py, f64>>,
     branch_through: bool,
+    /// `EnvTerm::Monomial::hold_big` for every monomial term.
+    monomial_hold_big: bool,
 }
 
 fn build_uni_terms(uni: &UniArrays<'_, '_>, n_cols: usize) -> PyResult<Vec<UniTerm>> {
@@ -1188,6 +1205,7 @@ fn build_spec(
                 i: ti[k] as usize,
                 s: tout[k] as usize,
                 p: tp[k] as i32,
+                hold_big: uni.monomial_hold_big,
             },
             2 => EnvTerm::AffineSquare {
                 j: ti[k] as usize,
@@ -1340,7 +1358,7 @@ impl PySpatialNodeLp {
         blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
         blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const,
         obbt_candidates, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
-        uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None,
+        uni_meta=None, norm_spec=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new<'py>(
@@ -1379,6 +1397,7 @@ impl PySpatialNodeLp {
         norm_spec: Option<PyReadonlyArray1<'py, f64>>,
         uni_branch_through: bool,
         blf_square: Option<PyReadonlyArray1<'py, i64>>,
+        monomial_hold_big: bool,
     ) -> PyResult<Self> {
         let spec = build_spec(
             n_cols,
@@ -1419,6 +1438,7 @@ impl PySpatialNodeLp {
                 // The node-LP inspector builds no tree, so it carries no floor.
                 obj_floor: None,
                 branch_through: uni_branch_through,
+                monomial_hold_big,
             },
         )?;
         Ok(Self { spec })

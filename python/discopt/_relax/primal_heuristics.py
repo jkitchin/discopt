@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, cast
 import numpy as np
 
 from discopt._heuristic_ledger import attributed
+from discopt._relax._numeric import EFFECTIVE_INF, row_bound_excess
 from discopt._tape_nlp_evaluator import make_evaluator as cached_evaluator
 from discopt._work_budget import EVAL, NLP_SOLVE, WorkBudget
 from discopt.constants import DEFAULT_VARIABLE_BOUND
@@ -1234,7 +1235,7 @@ def _reduce_subnlp(
         # ``SMALL_ROW_ABS_FLOOR`` whose Jacobian it cannot form, so nothing the
         # legacy pose could return is refused, and a clearly violated row still is.
         scale = np.where(np.isfinite(scale), scale, 0.0)
-        viol = np.maximum(np.maximum(cl - g, 0.0), np.maximum(g - cu, 0.0))
+        viol = row_bound_excess(g, cl, cu)
         threshold = 10.0 * np.maximum(SMALL_ROW_ABS_FLOOR, feas_tol + 1e-9 * scale)
         if np.any(constant & ~(viol <= threshold)):
             return _REDUCED_REFUTED
@@ -2055,8 +2056,8 @@ def row_violations(
     n = min(g.size, cl.size, cu.size)
     if n == 0:
         return np.zeros(0, dtype=np.float64)
-    g, cl, cu = g[:n], cl[:n], cu[:n]
-    return np.maximum(np.maximum(cl - g, 0.0), np.maximum(g - cu, 0.0))
+    # The open side of a one-sided row is the +-1e20 sentinel, not a bound (#2571).
+    return row_bound_excess(g[:n], cl[:n], cu[:n])
 
 
 def _row_gradient_norms(
@@ -2084,7 +2085,10 @@ def _row_gradient_norms(
     m = jac.shape[0]
     direction = np.zeros(m, dtype=np.float64)
     k = min(m, g.size, cl.size, cu.size)
-    direction[:k] = np.where(g[:k] > cu[:k], 1.0, np.where(g[:k] < cl[:k], -1.0, 0.0))
+    # An open side (the +-1e20 sentinel) is never violated (#2571).
+    over = (cu[:k] < EFFECTIVE_INF) & (g[:k] > cu[:k])
+    under = (cl[:k] > -EFFECTIVE_INF) & (g[:k] < cl[:k])
+    direction[:k] = np.where(over, 1.0, np.where(under, -1.0, 0.0))
     lb, ub, int_mask = box
     return improving_gradient_norms(jac, x, lb, ub, direction, int_mask)
 
@@ -2771,6 +2775,38 @@ def continuous_multistart(
     return best_x, best_obj
 
 
+#: Half-width floor of the window :func:`integer_local_search` resamples an integer
+#: column in when a bound is infinite (or beyond exact float integers).
+_RESAMPLE_HALF_WIDTH = 10
+#: Above this magnitude a float bound cannot be converted to an int64 draw range and
+#: is treated as no bound (2**52: every integer below it is exactly representable).
+_RESAMPLE_EXACT_INT = float(2**52)
+
+
+def _resample_range(lo: float, hi: float, x: float) -> tuple[int, int]:
+    """The integer range ``[lo_i, hi_i]`` to draw a resampled value from.
+
+    The column's own ``[lo, hi]`` when both bounds are finite and int64-safe, which
+    is every bounded column, so their draws are unchanged. A missing side is
+    replaced by a window around the current value ``x`` of half-width
+    ``max(_RESAMPLE_HALF_WIDTH, |x|)``: a full-domain draw has no meaning on an
+    infinite domain, and ``int(inf)`` raised ``OverflowError`` (MINLPLib
+    ``ball_mk4_15``, whose integers have no upper bound).
+    """
+    xr = float(np.round(x)) if np.isfinite(x) else 0.0
+    w = max(float(_RESAMPLE_HALF_WIDTH), abs(xr))
+    lo_ok = np.isfinite(lo) and abs(lo) <= _RESAMPLE_EXACT_INT
+    hi_ok = np.isfinite(hi) and abs(hi) <= _RESAMPLE_EXACT_INT
+    # ``int()`` on a finite bound, as before, so a bounded column's draw is identical.
+    lo_i = int(lo) if lo_ok else int(xr - w)
+    hi_i = int(hi) if hi_ok else int(xr + w)
+    if lo_ok and not hi_ok:
+        hi_i = max(hi_i, lo_i)
+    if hi_ok and not lo_ok:
+        lo_i = min(lo_i, hi_i)
+    return lo_i, hi_i
+
+
 @attributed("integer_local_search")
 @_stops_at_solve_deadline
 def integer_local_search(
@@ -2937,7 +2973,7 @@ def integer_local_search(
     def violation(x: np.ndarray) -> float:
         budget.charge(EVAL)
         g = np.asarray(evaluator.evaluate_constraints(x))
-        return float(np.sum(np.maximum(0.0, cl - g)) + np.sum(np.maximum(0.0, g - cu)))
+        return float(np.sum(row_bound_excess(g, cl, cu)))
 
     has_continuous = bool(np.any(~int_mask))
 
@@ -3098,7 +3134,8 @@ def integer_local_search(
                 # Descent from the random point then drives each integer to its
                 # nearest root, so diverse random draws cover diverse root combos.
                 for j in sel:
-                    xc[j] = float(rng.integers(int(lb[j]), int(ub[j]) + 1))
+                    lo_j, hi_j = _resample_range(lb[j], ub[j], xc[j])
+                    xc[j] = float(rng.integers(lo_j, hi_j + 1))
 
         cur = violation(xc)
         for _ in range(eff_steps):
@@ -3410,8 +3447,14 @@ def integer_box_search(
     # Per-variable candidate values, clamped to the box AND to [lb, ub].
     axes: list[list[float]] = []
     for k, j in enumerate(int_idx):
-        lo = max(int(np.ceil(lb[j] - 1e-9)), int(centers[k]) - radius)
-        hi = min(int(np.floor(ub[j] + 1e-9)), int(centers[k]) + radius)
+        # An infinite bound does not narrow the box (``int(inf)`` raised
+        # OverflowError on an unbounded integer column).
+        lo = int(centers[k]) - radius
+        hi = int(centers[k]) + radius
+        if np.isfinite(lb[j]):
+            lo = max(int(np.ceil(lb[j] - 1e-9)), lo)
+        if np.isfinite(ub[j]):
+            hi = min(int(np.floor(ub[j] + 1e-9)), hi)
         if hi < lo:
             return None
         axes.append([float(v) for v in range(lo, hi + 1)])
@@ -5869,6 +5912,158 @@ def one_hot_swap_search(
     return cand
 
 
+def _linear_row_triplets(model: Model, n: int):
+    """The model's linear rows as COO triplets: ``(ur, uc, uv, ub_rhs)`` for the
+    ``<=`` rows (``>=`` rows negated) and ``(er, ec, ev, eq_rhs)`` for the ``==``
+    rows, over the first ``n`` columns, and the number of rows read."""
+    from discopt.solvers._root_presolve import _collect_linear_rows
+
+    ur: list[int] = []
+    uc: list[int] = []
+    uv: list[float] = []
+    ub_rhs: list[float] = []
+    er: list[int] = []
+    ec: list[int] = []
+    ev_: list[float] = []
+    eq_rhs: list[float] = []
+    n_linear = 0
+    for row in _collect_linear_rows(model, n):
+        n_linear += 1
+        cols = list(row.terms.keys())
+        vals = [float(v) for v in row.terms.values()]
+        rhs = -float(row.const)  # the row is ``sum terms + const <sense> 0``
+        if row.sense == "==":
+            er += [len(eq_rhs)] * len(cols)
+            ec += cols
+            ev_ += vals
+            eq_rhs.append(rhs)
+        elif row.sense == "<=":
+            ur += [len(ub_rhs)] * len(cols)
+            uc += cols
+            uv += vals
+            ub_rhs.append(rhs)
+        else:  # ">="
+            ur += [len(ub_rhs)] * len(cols)
+            uc += cols
+            uv += [-v for v in vals]
+            ub_rhs.append(-rhs)
+    return ur, uc, uv, ub_rhs, er, ec, ev_, eq_rhs, n_linear
+
+
+def _append_elastic_cuts(cuts, slack0: int, ur, uc, uv, ub_rhs) -> int:
+    """Append ``cuts = (A, b)`` as ``<=`` rows, each scaled to max |coefficient| 1 and
+    given its own slack column (from column ``slack0`` on); the number of cuts."""
+    import scipy.sparse as sp
+
+    if cuts is None or cuts[0].shape[0] == 0:
+        return 0
+    A_cut = sp.csr_matrix(cuts[0])
+    b_cut = np.asarray(cuts[1], dtype=np.float64)
+    n_cut = int(A_cut.shape[0])
+    coo = A_cut.tocoo()
+    scale = np.maximum(np.abs(A_cut).max(axis=1).toarray().ravel(), 1e-12)
+    base = len(ub_rhs)
+    ur += (base + coo.row).tolist()
+    uc += coo.col.tolist()
+    uv += (coo.data / scale[coo.row]).tolist()
+    ur += list(range(base, base + n_cut))
+    uc += list(range(slack0, slack0 + n_cut))
+    uv += [-1.0] * n_cut
+    ub_rhs += [float(v) for v in b_cut / scale]
+    return n_cut
+
+
+def _oa_project_start(
+    model: Model,
+    xm: np.ndarray,
+    ref: np.ndarray,
+    int_mask: np.ndarray,
+    cuts,
+    sos1,
+    box: tuple[np.ndarray, np.ndarray],
+    engine: str,
+    deadline: Optional[float],
+) -> Optional[np.ndarray]:
+    """The completion start for :func:`oa_rounding`'s MILP point ``xm`` (#2535).
+
+    The MILP prices only the integer columns' distance to ``ref`` and the cut slacks,
+    so a continuous column in no priced row is left wherever the MILP engine's
+    vertex happens to put it. This LP keeps the integers and the SOS1 members at
+    ``xm`` and moves the other columns L1-nearest ``ref``, under the same linear rows
+    and elastic cuts (cut slack at :data:`_OA_CUT_PENALTY`). ``None`` when the LP
+    returns no point; the caller then starts from ``xm``.
+
+    Measured on routingdelay_bigm, standalone at 30 s: since #2491 moved this MILP
+    to ``solve_milp_point`` the engine returns an alternative optimum with the same
+    integers and two free columns at 1575.6 and 507 (24.3 and 3.6 at ``ref``); the
+    completion from it stopped at its iteration limit (9 s) in every round and no
+    point was found in 3 of 3 runs. From this start it is found in round 1 in
+    3.8-4.4 s (5 of 5). waters, watersbp and hda stay found (2 of 2 each); the LP
+    takes 0.01-0.06 s. Only the start changes: the next round still linearizes at
+    ``xm``, because using the projected point there lost watersbp in 3 of 3.
+    """
+    import scipy.sparse as sp
+
+    from discopt.solvers import milp_simplex
+
+    solve: Callable[..., Any] = milp_simplex.solve_milp
+    if engine == "highs":
+        from discopt.solvers import milp_highs
+
+        solve = milp_highs.solve_milp_point
+    lb, ub = (np.asarray(v, dtype=np.float64) for v in box)
+    n = lb.size
+    fix = np.asarray(int_mask[:n], dtype=bool).copy()
+    for members, _s_lb, _s_ub in sos1 or ():
+        fix[np.asarray(members, dtype=np.int64)] = True
+    r = np.clip(np.asarray(ref, dtype=np.float64)[:n], lb, ub)
+    cont = np.flatnonzero(~fix)
+    kc = int(cont.size)
+    if kc == 0:
+        return None
+    ur, uc, uv, ub_rhs, er, ec, ev_, eq_rhs, _ = _linear_row_triplets(model, n)
+    for t, j in enumerate(cont):  # e_t >= |x_j - r_j|
+        ur += [len(ub_rhs), len(ub_rhs)]
+        uc += [int(j), n + t]
+        uv += [1.0, -1.0]
+        ub_rhs.append(float(r[j]))
+        ur += [len(ub_rhs), len(ub_rhs)]
+        uc += [int(j), n + t]
+        uv += [-1.0, -1.0]
+        ub_rhs.append(-float(r[j]))
+    n_cut = _append_elastic_cuts(cuts, n + kc, ur, uc, uv, ub_rhs)
+    big = 1e19
+    bounds = [
+        (float(xm[j]), float(xm[j]))
+        if fix[j]
+        else (None if lb[j] <= -big else float(lb[j]), None if ub[j] >= big else float(ub[j]))
+        for j in range(n)
+    ] + [(0.0, None)] * (kc + n_cut)
+    width = n + kc + n_cut
+    A_ub = sp.csr_matrix((uv, (ur, uc)), shape=(len(ub_rhs), width))
+    A_eq = sp.csr_matrix((ev_, (er, ec)), shape=(len(eq_rhs), width)) if eq_rhs else None
+    left = None if deadline is None else max(1e-3, float(deadline) - _now())
+    res = solve(
+        np.concatenate([np.zeros(n), np.ones(kc), np.full(n_cut, _OA_CUT_PENALTY)]),
+        A_ub,
+        np.asarray(ub_rhs, dtype=np.float64),
+        A_eq,
+        np.asarray(eq_rhs, dtype=np.float64) if eq_rhs else None,
+        bounds=bounds,
+        integrality=np.zeros(width, dtype=np.int64),
+        time_limit=left,
+    )
+    # Only a solved LP is the projection; a capped iterate is some other point, and
+    # the caller then starts from ``xm`` as it did before the projection (#2596).
+    if res.status != SolveStatus.OPTIMAL or res.x is None:
+        return None
+    y = np.asarray(res.x, dtype=np.float64)[:n].copy()
+    y[fix] = xm[:n][fix]
+    if not np.all(np.isfinite(y)):
+        return None
+    return y
+
+
 def _linear_rounding_milp(
     model: Model,
     ref: np.ndarray,
@@ -5904,13 +6099,17 @@ def _linear_rounding_milp(
     import scipy.sparse as sp
 
     from discopt.solvers import milp_simplex
-    from discopt.solvers._root_presolve import _collect_linear_rows
 
     solve_milp: Callable[..., Any] = milp_simplex.solve_milp
     if engine == "highs":
         from discopt.solvers import milp_highs
 
-        solve_milp = milp_highs.solve_milp
+        # Only ``res.x`` is read, and the rounded point is verified downstream, so
+        # the #1634 presolve-free cross-check that ``solve_milp`` runs to certify a
+        # bound is wasted work here, as on the nonconvex pump's projection (#2491).
+        # Measured on two captured gastrans582 rounding MILPs: 3.72 s / 29.3 s
+        # through ``solve_milp``, 1.47 s / 11.17 s through ``solve_milp_point``.
+        solve_milp = milp_highs.solve_milp_point
 
     lb, ub = (np.asarray(v, dtype=np.float64) for v in _get_variable_bounds(model))
     if box is not None:
@@ -5919,35 +6118,7 @@ def _linear_rounding_milp(
     ints = np.flatnonzero(int_mask[:n])
     k = ints.size
     r = np.clip(np.asarray(ref, dtype=np.float64)[:n], lb, ub)
-    ur: list[int] = []
-    uc: list[int] = []
-    uv: list[float] = []
-    ub_rhs: list[float] = []
-    er: list[int] = []
-    ec: list[int] = []
-    ev_: list[float] = []
-    eq_rhs: list[float] = []
-    n_linear = 0
-    for row in _collect_linear_rows(model, n):
-        n_linear += 1
-        cols = list(row.terms.keys())
-        vals = [float(v) for v in row.terms.values()]
-        rhs = -float(row.const)  # the row is ``sum terms + const <sense> 0``
-        if row.sense == "==":
-            er += [len(eq_rhs)] * len(cols)
-            ec += cols
-            ev_ += vals
-            eq_rhs.append(rhs)
-        elif row.sense == "<=":
-            ur += [len(ub_rhs)] * len(cols)
-            uc += cols
-            uv += vals
-            ub_rhs.append(rhs)
-        else:  # ">="
-            ur += [len(ub_rhs)] * len(cols)
-            uc += cols
-            uv += [-v for v in vals]
-            ub_rhs.append(-rhs)
+    ur, uc, uv, ub_rhs, er, ec, ev_, eq_rhs, n_linear = _linear_row_triplets(model, n)
     for t, j in enumerate(ints):
         ur += [len(ub_rhs), len(ub_rhs)]
         uc += [int(j), n + t]
@@ -5957,21 +6128,7 @@ def _linear_rounding_milp(
         uc += [int(j), n + t]
         uv += [-1.0, -1.0]
         ub_rhs.append(-float(r[j]))
-    n_cut = 0
-    if cuts is not None and cuts[0].shape[0] > 0:
-        A_cut = sp.csr_matrix(cuts[0])
-        b_cut = np.asarray(cuts[1], dtype=np.float64)
-        n_cut = A_cut.shape[0]
-        coo = A_cut.tocoo()
-        scale = np.maximum(np.abs(A_cut).max(axis=1).toarray().ravel(), 1e-12)
-        base = len(ub_rhs)
-        ur += (base + coo.row).tolist()
-        uc += coo.col.tolist()
-        uv += (coo.data / scale[coo.row]).tolist()
-        ur += list(range(base, base + n_cut))
-        uc += list(range(n + k, n + k + n_cut))
-        uv += [-1.0] * n_cut
-        ub_rhs += [float(v) for v in b_cut / scale]
+    n_cut = _append_elastic_cuts(cuts, n + k, ur, uc, uv, ub_rhs)
     y0 = n + k + n_cut
     n_y = 0
     for members, s_lb, s_ub in sos1 or ():
@@ -6138,6 +6295,18 @@ def linear_rounding(
         return milp_point
     st["stop"] = "no sub-NLP point"
     return None
+
+
+def _oa_project_start_enabled() -> bool:
+    """``DISCOPT_OA_PROJECT_START`` (#2535), read at call time: :func:`oa_rounding`
+    starts each completion from :func:`_oa_project_start`. Default ON; ``=0`` starts
+    it from the MILP point, as before."""
+    return os.environ.get("DISCOPT_OA_PROJECT_START", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 #: Price of one unit of violation of a (row-normalised) OA cut in
@@ -6371,10 +6540,29 @@ def oa_rounding(
             if budget <= 0.0:
                 st["stop"] = "time limit"
                 break
+        s0 = xm
+        if _oa_project_start_enabled():
+            t_p = _now()
+            proj = _oa_project_start(
+                model,
+                xm,
+                ref,
+                int_mask,
+                (A, b),
+                sos1,
+                (box_lb, box_ub),
+                engine,
+                # The caller's deadline, not a local budget (#912, #1153): one LP,
+                # measured at 0.01-0.06 s on routingdelay_bigm, waters, watersbp, hda.
+                deadline,
+            )
+            st[f"project_{k}_wall"] = round(_now() - t_p, 3)
+            if proj is not None:
+                s0 = proj
         out: dict = {}
         cand = subnlp(
             model,
-            xm,
+            s0,
             backend=backend,
             evaluator=evaluator,
             nlp_options={"hessian_approximation": "exact"},

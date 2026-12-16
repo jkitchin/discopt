@@ -115,8 +115,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: change that. ``nl_dive`` (#2491) graduated on its panel (2026-12-10, with
 #: ``DISCOPT_EXACT_CONSTANT_ABS``), and ``feasibility_nlp`` (#2491) on its panel
 #: (2026-12-11, with ``DISCOPT_HEUR_FIRST_LINEAR_ROWS``).
-#: ``lp_dive`` (#2491) is new and off pending its panel.
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "lp_dive"})
+#: ``lp_dive`` (#2491) graduated on its panel (2026-12-16, #2595), run beside the
+#: heuristics-first phase (``DISCOPT_LP_DIVE_CONCURRENT``).
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441

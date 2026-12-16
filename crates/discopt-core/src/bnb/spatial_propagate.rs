@@ -376,7 +376,7 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
                 hi,
             )?;
         }
-        EnvTerm::Monomial { i, s, p } => {
+        EnvTerm::Monomial { i, s, p, .. } => {
             // Sign-definite boxes only (the engine's registration precondition;
             // branching only shrinks boxes so it is preserved). Straddling: skip.
             // `p >= 2` is the registration contract; anything else is skipped (sound).
