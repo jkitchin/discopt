@@ -22284,6 +22284,28 @@ def solve_model(
                     )
                     if not _tangents.rows:
                         logger.info("convex tangent rows: none (%s)", _tangents.reason)
+            # #2590 (``DISCOPT_MILP_CYCLE_ROWS``, default OFF): frustrated-cycle rows
+            # over the reform's pair-product columns, separated on its LP relaxation
+            # within a share of the remaining time. Added once per reform object.
+            from discopt._relax import cycle_cuts as _cycle_cuts
+
+            if _cycle_cuts.milp_cycle_rows_enabled() and not getattr(
+                _bml, "_cycle_rows_added", False
+            ):
+                _bml._cycle_rows_added = True  # type: ignore[attr-defined]
+                _left = float(time_limit) - (time.perf_counter() - _solve_t0)
+                _cyc = _cycle_cuts.add_milp_cycle_rows(
+                    _bml,
+                    deadline=time.perf_counter() + _cycle_cuts.MILP_TIME_SHARE * max(_left, 0.0),
+                )
+                logger.info(
+                    "cycle rows: %d added (%d pair columns, stop=%s, LP %s -> %s)",
+                    _cyc["rows"],
+                    _cyc["edges"],
+                    _cyc["stop"],
+                    _cyc.get("bound0"),
+                    _cyc.get("bound"),
+                )
             model = _bml
             model._convexity_classification_cache = None
             model._convexity_time_budget = _convexity_time_budget
