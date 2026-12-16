@@ -17886,6 +17886,28 @@ def _heur_first_extend_enabled() -> bool:
 _HEUR_FIRST_PRESTART_RERUN_GROWTH = 2.0
 
 
+def _heur_first_cut_first_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_CUT_FIRST`` (#2535), read at call time. Default ON; ``=0``
+    opts out.
+
+    The second pass reruns the heuristics the first pass stopped on time, in schedule
+    order. A heuristic stopped by its own share (``share * after_start``) had the time
+    the schedule meant for it; one stopped by the pass's end, or never started, did
+    not. ON: the latter run first in the second pass (never-started ones since #2596's
+    review). Measured on routingdelay_bigm at 30 s: the first
+    pass gave ``nl_dive`` its 2.56 s share and ``oa_rounding`` 0.49 s of its share of
+    1.0 (the pass's end); the second pass then gave ``nl_dive`` 4.36 s and
+    ``oa_rounding`` the 0.84 s left, and no point was found. ``oa_rounding`` finds it
+    in 2.95 s of phase with ``nl_dive`` off.
+    """
+    return os.environ.get("DISCOPT_HEUR_FIRST_CUT_FIRST", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def _heur_first_prestart_rerun_enabled() -> bool:
     """``DISCOPT_HEUR_FIRST_PRESTART_RERUN`` (SCIP-parity phase 5), read at call time.
     Default OFF pending its section 5 panel (row in
@@ -18100,9 +18122,10 @@ def _heur_first_run(
     # The pre-start heuristics stopped on time head the second pass, in the order
     # they ran (dict order).
     starved: dict[str, float] = dict(pre_starved)
+    cut: set[str] = set()
     with first_point_phase():
         out = _heur_first_schedule_run(
-            model, budget, t0, deadline, backend, ctx, after_start, schedule, starved
+            model, budget, t0, deadline, backend, ctx, after_start, schedule, starved, cut=cut
         )
         if out is not None or ext <= 0.0 or not starved:
             return out
@@ -18126,6 +18149,11 @@ def _heur_first_run(
         for n, c in pre_starved.items():
             shares[n] = min(1.0, _HEUR_FIRST_PRESTART_RERUN_GROWTH * c / ext)
         second = [(n, shares[n]) for n in starved]
+        if _heur_first_cut_first_enabled():
+            # #2535: the heuristics that got less than their share (cut short by the
+            # first pass's end, or never started) go first, in schedule order; those
+            # that already had their whole share follow, in the order they ran.
+            second = [e for e in second if e[0] in cut] + [e for e in second if e[0] not in cut]
         model._solve_deadline = deadline2
         token = _ROLE1_DEADLINE.set(deadline2)
         try:
@@ -18220,12 +18248,16 @@ def _heur_first_schedule_run(
     schedule: list[tuple[str, float]],
     starved: Optional[dict[str, float]],
     floor: Optional[dict[str, float]] = None,
+    cut: Optional[set[str]] = None,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """One pass of ``schedule`` after the shared start: the first verified point, or
     ``None``. ``starved``, when given, collects the heuristics that ended at their time
     cap (status ``time_limit``), with that cap, and those the pass had no time left to
     start, with cap 0. ``floor``, when given, skips a heuristic whose cap here is not
-    above ``_HEUR_FIRST_RERUN_GROWTH`` times its ``floor`` entry.
+    above ``_HEUR_FIRST_RERUN_GROWTH`` times its ``floor`` entry. ``cut``, when given,
+    collects the heuristics that got less than their share: those that ran and ended
+    at their time cap where that cap was the pass's end, and those the pass had no time
+    left to start (#2535, :func:`_heur_first_cut_first_enabled`).
 
     The skip is measured: on beuster at ``time_limit=30`` the second pass reran
     ``nl_dive`` under the same 4.5 s cap and ``deterministic`` repeated it exactly (the
@@ -18250,6 +18282,8 @@ def _heur_first_schedule_run(
         if left <= 0.05:
             if starved is not None:
                 starved[name] = 0.0
+                if cut is not None:
+                    cut.add(name)  # it had none of its share: least served of all
             continue
         cap = min(left, share * after_start)
         if floor is not None and cap <= _HEUR_FIRST_RERUN_GROWTH * floor.get(name, 0.0):
@@ -18264,6 +18298,8 @@ def _heur_first_schedule_run(
             return got
         if starved is not None and status == "time_limit":
             starved[name] = cap
+            if cut is not None and left < share * after_start:
+                cut.add(name)
     logger.info(
         "heuristics-first (#2469): no point in %.2f s of a %.2f s phase",
         time.perf_counter() - t0,

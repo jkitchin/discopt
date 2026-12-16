@@ -176,6 +176,9 @@ def test_second_pass_reruns_only_heuristics_that_get_more_time(monkeypatch, exte
     monkeypatch.setattr(H, "_relaxation_start", lambda m, ev, be, dl: (H._clipped_midpoint(m), "x"))
     monkeypatch.setenv("DISCOPT_UNDERCOVER_LP_REF", "0")  # main's pre-phase (#2492)
     monkeypatch.setenv("DISCOPT_HEUR_FIRST_LP_PUMP", "0")
+    # The skips in schedule order; ``test_2535_cut_first`` covers the cut-first order,
+    # under which the pump (cut by the pass's end) runs first and ends the pass.
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_CUT_FIRST", "0")
     calls: list = []
     clock = _fake_clock(monkeypatch)
     # (status, uses its whole cap)

@@ -22816,7 +22816,124 @@ Commands (session scratchpad): `cert_probe.py`, `warm_probe.py`,
 `maxnodes.py`, `run_panel3.sh` / `run_panel4.sh` with `panel_one.py` (branch
 markers asserted), `analyze3.py` (oracle, bound sense, spread).
 
-## 159. #2591: shared-service perspective cuts and the OA master's tiny entries (2026-12-15)
+## 159. #2535: the phase-budget pair, and what was not the budget (2026-12-15)
+
+#2535 listed crudeoil_lee4_08 and routingdelay_bigm as phase-budget
+regressions, found in p17 and lost when #2492's pre-phase took the
+phase. On main (2857f06) turning the pre-phase's LP-only undercover off
+recovers neither (0/2 each, 30 s). Three causes, three changes.
+
+**A pump whose build its cap cut reported "declined".** Both pumps
+build the McCormick LP under `abort_deadline`; a build the cap cut
+returned `declined`, and the second pass reruns only heuristics that
+stopped on time, so the pump never got a longer cap. On crudeoil_lee2_08
+the one run where the build finished and timed out instead was rerun and
+found the point. Now a build the deadline cut is `time_limit`; a build
+that fails with time left is still a decline. 30 s, 2 runs per arm
+alternating: crudeoil_lee2_08 0/2 -> 2/2, crudeoil_lee4_08 0/2 -> 1/2.
+
+**routingdelay_bigm: a vertex, not a budget.** `oa_rounding` alone at
+60 s found nothing on main and found the point in 8.2 s at p16 (7aa7bd3).
+The cause is #2491's move of the rounding MILP to `solve_milp_point`
+(no presolve-free cross-check): both solves are optimal (26.6342) with
+the same integers, but two free columns in no priced row come back at
+1575.6 and 507 instead of 24.3 and 3.6. The completion NLP from the
+first point stops at its iteration limit (9 s); from the second it
+solves in 0.9 s. Restoring the cross-check would pick the other vertex
+by luck at 1.8 s per MILP. Starts tried (oa_rounding alone, 30 s):
+
+| completion start | routing | waters | watersbp | hda |
+| --- | --- | --- | --- | --- |
+| MILP point (before) | miss | found | found | found |
+| MILP integers, reference continuous | found | miss | miss | found |
+| only unbounded columns from reference | found | miss | miss | found |
+| projection LP, start only | found | found | found | found |
+
+The projection LP keeps the integers and SOS1 members, moves the other
+columns L1-nearest the reference under the linear rows and elastic cuts,
+and takes 0.01-0.06 s. Used also as the next round's linearization point
+it lost watersbp in 3 of 3 runs (a 1e-13 move changed round 2's MILP),
+so only the start changes. `DISCOPT_OA_PROJECT_START`, default ON.
+
+**Then the budget.** In the solve the projection alone found nothing:
+the first pass gave `nl_dive` its 2.56 s share and `oa_rounding` 0.49 s,
+cut by the pass's end; the second pass, in schedule order, gave
+`nl_dive` 4.36 s more and `oa_rounding` 0.84 s. With `nl_dive` off,
+`oa_rounding` found the point in 2.95 s. `DISCOPT_HEUR_FIRST_CUT_FIRST`
+(default ON): the second pass runs first the heuristics the pass's end
+cut short, then those that had their whole share.
+
+**Panel (80929a6, 30 s, 2 jobs, the 73-instance corpus, #2491's 31 and
+#2492's 33; both flags ON vs OFF, the pump fix in both arms).** Cert-clean:
+certified 60 -> 63, none lost, no error, 214 incumbent checks; the rows
+the absolute 1e-5 check flags are the rounding rows #2535 records
+(chp_shorttermplan2b, the three nd_netgen, deb8). Points: the 31 18 -> 20,
+the 33 11 -> 14, the corpus 71 -> 71 (gained heatexch_gen3, lost
+bchoco08). Reruns of every changed row, 2 per arm:
+
+| instance | OFF (panel + reruns) | ON |
+| --- | --- | --- |
+| routingdelay_bigm | 0/3 | 3/3 (147.777) |
+| heatexch_gen3 | 0/3 | 3/3 |
+| bchoco08 | 1/3 | 0/3 |
+| gastrans582 cold17_95, mild10, warm31 | 0-1 of 3 | 0-1 of 3 |
+
+parabol5_2_2, parabol5_2_3, waterno2_18, casctanks and carton9 move by
+up to 35x in both arms between runs (parabol5_2_3 OFF 57207.8 and
+1576.7); not attributable. Consistent: two gained, none lost 3 of 3.
+bchoco08 (1/3 OFF, 0/3 ON) is not ruled out as a loss at this count; the
+gastrans582 rows are found in both arms at the same rate.
+
+Of #2535's 14, this finds crudeoil_lee4_08 and routingdelay_bigm (and
+the intermittent crudeoil_lee2_08); the other 12 are #2595.
+
+## 160. #2596 review follow-ups, and a hull-pass overrun (2026-12-15)
+
+**bchoco08 (§159's open caveat).** Six interleaved pairs, 30 s, one job,
+on main (both #2535 flags ON vs both OFF): 0/6 in each arm. With §159's
+panel and reruns, OFF 1/9 and ON 0/9; the one OFF point came from the
+2-job panel. Not a loss at this count.
+
+**The projection's LP status.** `_oa_project_start` used `res.x` whatever
+the status; a capped iterate is not the projection. It now needs
+`OPTIMAL` and otherwise starts from `xm`, as before the projection.
+
+**Never-started heuristics go first too.** `cut` held the heuristics the
+first pass's end cut short, but not those it never started: they had none
+of their share and still followed the ones that had all of it. Now both go
+first, in schedule order (under `DISCOPT_HEUR_FIRST_CUT_FIRST`). Panel on
+the §159 population (137 instances, 30 s, 2 jobs, a temporary gate around
+the one line, removed after): cert-clean, 209 incumbent checks, points
+104 -> 105. The two rows that lost certification (gastrans582_warm31 and
+_95, ON at 49-50 s of a 30 s limit at load 5.8) and every other changed
+row were rerun, 2 per arm, one job, idle:
+
+| instance | OFF (panel + reruns) | ON |
+| --- | --- | --- |
+| gams02 | 0/3 | 3/3 |
+| waterno2_24 | 2/3 | 3/3 |
+| bchoco08 | 0/3 | 1/3 |
+| gastrans582_warm31 (certified) | 1/3 | 1/3 |
+| gastrans582_warm31_95 (certified) | 2/3 | 2/3 |
+
+No idle run passed 31.5 s; the certification losses were load.
+
+**The #2588 hull pass overran a 30 s solve by 200 s.** The panel had
+routingdelay_bigm hit its hard timeout in both arms. On main alone:
+`time_limit` after 232 s, no point; with `DISCOPT_BIGM_HULL_CUTS=0`, 30.2 s
+and the point (147.777). The stack: `add_hull_cuts` -> `_relaxation_point`
+-> `oa._decompose_model` -> `classify_oa_cut_convexity`, an LP per affine
+operand under no deadline, and `_with_rows` clears the cache, so each
+separation round classifies again. The relaxation solve reads only the
+evaluator and the box, so `_decompose_model(classify_convexity=False)` now
+skips the classification and marks every row not convex. Bound-neutral:
+`add_hull_cuts` with the classification forced on vs off gives identical
+rows and warm-start hint on rsyn0830m03m (106 rows), batchs101006m (40),
+csched1a (7), hda, syn10m, clay0203m and routingdelay_bigm (0 each), 14
+checks; routingdelay's pass 227 s -> 1.1 s. The solve then returns at
+30.4 s with the point.
+
+## 161. #2591: shared-service perspective cuts and the OA master's tiny entries (2026-12-15)
 
 Claim (#2591): on `sssd*` (a service level `s` shared by modes `j`, each with a
 capacity `t_j <= alpha_j s/(c_j + s)` switched by `y_j`, `sum y_j <= 1`), the

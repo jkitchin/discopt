@@ -41,7 +41,7 @@ on the exact one. A cut whose widened form no longer separates the point is not
 added.
 
 Default **OFF** (``DISCOPT_SHARED_SERVICE_CUTS=1`` turns it on) pending its CLAUDE.md
-section 5 panel; flag-retirement audit row. Entry experiments: performance-plan §159.
+section 5 panel; flag-retirement audit row. Entry experiments: performance-plan §161.
 """
 
 from __future__ import annotations
