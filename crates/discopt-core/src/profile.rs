@@ -50,9 +50,17 @@ pub fn init_from_env() {
 /// off-word is off; anything else (`1`, `true`, `yes`, a stray value) is on, so
 /// the historical `DISCOPT_PROFILE=1` keeps working unchanged.
 fn env_arms_profiling() -> bool {
-    match std::env::var("DISCOPT_PROFILE") {
-        Err(_) => false, // unset, or not valid UTF-8 -- treat as off
-        Ok(v) => !matches!(
+    // Unset, or not valid UTF-8 -- treat as off.
+    arms_profiling(std::env::var("DISCOPT_PROFILE").ok().as_deref())
+}
+
+/// The parse behind [`env_arms_profiling`], kept pure so a test can check the
+/// value table without writing the process-wide variable (see
+/// `no_lib_test_writes_discopt_profile` for why a test must never do that).
+fn arms_profiling(value: Option<&str>) -> bool {
+    match value {
+        None => false,
+        Some(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "" | "0" | "false" | "no"
         ),
@@ -1566,7 +1574,9 @@ pub fn counter_snapshot() -> Vec<(&'static str, u64)> {
 /// Deliberately one-directional: `set_enabled(true)` raises it, `set_enabled(false)`
 /// clears it. A test that arms the counters through the env var instead (the
 /// `DISCOPT_PROFILE` route, which some driver tests need because they measure the
-/// driver's own `init_from_env` path) is therefore unaffected.
+/// driver's own `init_from_env` path) is therefore unaffected. Such a test lives in
+/// `tests/`, its own process; a lib test must not write the variable
+/// (`no_lib_test_writes_discopt_profile`).
 #[cfg(test)]
 static TEST_OVERRIDE: AtomicBool = AtomicBool::new(false);
 
@@ -1695,8 +1705,6 @@ mod tests {
 
     #[test]
     fn discopt_profile_zero_means_off_not_on() {
-        let _guard = test_guard();
-        let prior = std::env::var_os("DISCOPT_PROFILE");
         let mut checked = 0;
         for (v, want) in [
             ("", false),
@@ -1710,24 +1718,70 @@ mod tests {
             ("yes", true),
             ("2", true),
         ] {
-            std::env::set_var("DISCOPT_PROFILE", v);
             assert_eq!(
-                env_arms_profiling(),
+                arms_profiling(Some(v)),
                 want,
                 "DISCOPT_PROFILE={v:?} should arm profiling = {want}"
             );
             checked += 1;
         }
-        std::env::remove_var("DISCOPT_PROFILE");
-        assert!(!env_arms_profiling(), "unset DISCOPT_PROFILE must be off");
+        assert!(!arms_profiling(None), "unset DISCOPT_PROFILE must be off");
         checked += 1;
-
-        match prior {
-            Some(v) => std::env::set_var("DISCOPT_PROFILE", v),
-            None => std::env::remove_var("DISCOPT_PROFILE"),
-        }
         // §6: the probe must prove it fired rather than report a silent pass.
         assert_eq!(checked, 11, "the value table was not walked");
+    }
+
+    /// No test in this crate may write `DISCOPT_PROFILE` into the process
+    /// environment.
+    ///
+    /// The lib tests share one process. Every MILP solve enters through
+    /// `begin_solve` -> `init_from_env`, which stores the env var's verdict in the
+    /// global `ENABLED`. The value-table test above used to `set_var` it to `1`, so a
+    /// solve on a sibling thread inside that window armed `ENABLED` with no
+    /// `TEST_OVERRIDE` up, and the flag stayed on after the test ended. The next
+    /// counter test then calls `reset()` before `set_enabled(true)` (the order ~34
+    /// tests use), and any sibling solve's increment in that gap landed in its
+    /// measurement. Observed as `dual_steepest_edge_matches_devex_from_a_slack_basis`
+    /// reading `DualDseSolves = 1` on its Devex arm (2 failures in 60 stressed runs,
+    /// the same leak also hitting `sparse_dual_solves_agree_with_the_dense_solves_on_every_captured_lp`).
+    /// `TEST_LOCK` cannot cover it: the solve that reads the env var never takes it.
+    ///
+    /// A test that needs the env-armed route belongs in `tests/`, which Cargo runs
+    /// as a separate process per file (`tests/row_side_round_root.rs` does this).
+    #[test]
+    fn no_lib_test_writes_discopt_profile() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Built from parts so this test's own source does not match.
+        let needles = [
+            ["set_var(\"", "DISCOPT_PROFILE"].concat(),
+            ["remove_var(\"", "DISCOPT_PROFILE"].concat(),
+        ];
+        let mut stack = vec![root];
+        let mut scanned = 0usize;
+        let mut hits = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).expect("read source file");
+                    scanned += 1;
+                    for (k, line) in text.lines().enumerate() {
+                        if needles.iter().any(|n| line.contains(n.as_str())) {
+                            hits.push(format!("{}:{}", path.display(), k + 1));
+                        }
+                    }
+                }
+            }
+        }
+        // §6: an empty walk would pass vacuously.
+        assert!(scanned > 50, "scanned only {scanned} source files");
+        assert!(
+            hits.is_empty(),
+            "a lib test writes DISCOPT_PROFILE process-wide; a sibling solve then \
+             arms the global profiler and leaks counts into other tests: {hits:?}"
+        );
     }
 
     /// `init_from_env` must not disarm a measurement a test explicitly armed.
