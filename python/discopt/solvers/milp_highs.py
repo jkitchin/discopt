@@ -62,9 +62,7 @@ logger = logging.getLogger(__name__)
 # 1e-3 certified 0.02082 against an enumerated 0.00801). The same masters through this
 # backend directly: 35/1200 false bounds with HiGHS defaults, 1/1200 with rule 13 off.
 #: The ``presolve_rule_off`` value every master solve here sets: the pure-MILP route's
-#: rules (13, #1634; 16, enumeration, which ignores ``time_limit``, see
-#: :data:`~discopt.solvers.lp_milp_highs._PRESOLVE_RULE_ENUMERATION`) plus sparsify
-#: (rule 14). The route dropped sparsify in #2335; the
+#: rule 13 (#1634) plus sparsify (rule 14). The route dropped sparsify in #2335; the
 #: masters keep it as a documented choice, not a cycle guard (highspy >= 1.16 does not
 #: cycle). Why, and what would change it, is the #2335 record at
 #: :data:`~discopt.solvers.lp_milp_highs._PRESOLVE_RULE_SPARSIFY`: on the lazy master

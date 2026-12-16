@@ -140,34 +140,9 @@ _PRESOLVE_RULE_PARALLEL_ROWS_AND_COLS = 1 << 13
 #: ``test_1671_highs_presolve_cycle_canary.py`` now guards the other direction: the
 #: route runs sparsify, so the installed HiGHS must not cycle on the hand-off.
 _PRESOLVE_RULE_SPARSIFY = 1 << 14
-#: HiGHS ``presolve_rule_off`` bit for ``kPresolveRuleEnumeration`` (rule 16). Off on the
-#: pure-MILP route and the ``milp_highs`` masters because it ignores ``time_limit``.
-#:
-#: HiGHS 1.16's ``HPresolve::enumerateSolutions`` enumerates every 0/1 fixing of up to
-#: 400 short binary rows, propagating the whole domain at each leaf, and polls neither
-#: ``time_limit`` nor the interrupt callbacks. The only presolve time check runs once per
-#: 1024 reductions (``HPresolve::checkLimits``), and dense set partitioning makes few.
-#: Measured on highspy 1.16.1 (the latest release), plain ``Highs`` with threads 2 and
-#: ``time_limit=30``, on random set-partitioning models:
-#:
-#: * 1000 rows x 5000 columns, 5% dense: 82.2 s, 82.21 s in presolve, 0 nodes, no
-#:   incumbent, no bound; with this rule off, 30.6 s and an incumbent;
-#: * 200 x 20000, 18% dense: still in presolve when killed at 300 s; off, 30.2 s.
-#:
-#: ``Model.solve(time_limit=30)`` on the first ran 80.2 s and returned nothing. A HiGHS
-#: callback cannot stop the rule: in that run the MIP interrupt callback fired once, after
-#: presolve. HiGHS's log blames probing, but probing (bit 15) off alone changed nothing
-#: (81.1 s); bisecting ``presolve_rule_off`` isolated this bit.
-#:
-#: The rule is not free: on a 200 x 2000 model it lets HiGHS prove optimality in 0.71 s
-#: where the run without it reaches a 1 s limit. ``panel_enumeration_presolve.py``
-#: measured the route with the rule on and off (numbers in the PR that set this bit).
-#: What would change this: a HiGHS release whose enumeration checks the time limit.
-#: ``test_highs_enumeration_presolve_time_limit.py`` guards it.
-_PRESOLVE_RULE_ENUMERATION = 1 << 16
-#: Every ``presolve_rule_off`` bit the pure-MILP route sets: #1634's rule 13 and the
-#: enumeration rule 16 above. Sparsify was dropped by #2335, see above.
-MILP_PRESOLVE_RULE_OFF = _PRESOLVE_RULE_PARALLEL_ROWS_AND_COLS | _PRESOLVE_RULE_ENUMERATION
+#: Every ``presolve_rule_off`` bit the pure-MILP route sets (#1634's rule 13; sparsify
+#: was dropped by #2335, see above).
+MILP_PRESOLVE_RULE_OFF = _PRESOLVE_RULE_PARALLEL_ROWS_AND_COLS
 #: The only terminal statuses a limit can produce.
 _LIMIT_STATUSES = ("kTimeLimit", "kIterationLimit", "kSolutionLimit", "kInterrupt")
 
