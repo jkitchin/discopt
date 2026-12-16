@@ -23059,3 +23059,66 @@ do, `batchs`/`clay` do not), then rerun this panel.
 Commands (session scratchpad): `sssd_entry.py`, `svc_one.py` and `run_svc.sh` (the
 product panels), `score_svc.py`, `panel_flag3.py` and `run_panel3a.sh`,
 `checkin_probe.py`, `m18_fix.py`.
+
+## 162. #2595: a refuter node's cost; a Rust solve (falsified, 2026-12-16)
+
+#2595's gastrans582 lever is `_lp_dive.refute_box`: it refutes the
+assignments SCIP refutes, at 52-66 ms a node against SCIP's 7-16 ms. Per
+node on one captured cool12 assignment (214 nodes, deterministic, idle
+machine; probes in the scratchpad, wrappers around each call):
+
+| piece | ms/node |
+| --- | --- |
+| HiGHS `run` (53.6 iterations, 4.2 ms of it a 0-iteration re-run) | 21.7 |
+| Python LP build (`k.assemble` 4.2, `HighsLp` set-up 4.5) | 8.7 |
+| the rest of `solve` (options, status, info) | ~5.5 |
+| DAG FBBT (297 calls: 83 nodes end in propagation) | 8.9 |
+| lifted FBBT | 3.8 |
+| `passModel` 0.6, `branch` 0.06 | 0.7 |
+
+The LP is 5243 columns by 16983 rows (42809 nonzeros), its structure the
+same at all 214 nodes; from parent to child a median of 979 values, 855
+right-hand sides and ~435 column bounds change (p90 3706 values). SCIP on
+the same assignment: 61 nodes in 0.47 s, presolved to 890 variables and
+267 constraints, 263 dual LP calls of 14.3 iterations at 0.034 ms each
+(0.12 s of LP in all). Our iterations cost 10x SCIP's and we take 4x as
+many: the gap is the LP's size first, Python plumbing second.
+
+Correction to §159's SCIP knockouts as read in #2595: "presolve is not the
+lever" holds for node COUNT (SCIP refutes with aggregation off at similar
+counts); it is wrong for the cost of a node, where presolve shrinks the
+LP 14x in rows.
+
+**Falsified: a Rust `SpatialNodeLp.solve`.** Hypothesis: solving each node
+with the kernel's own node solve (`solve_spatial_node_from`, warm from the
+parent's basis) removes the ~15 ms of plumbing, 49 -> ~35 ms a node. Kill
+criterion: not faster than HiGHS plus its build. Built and run beside
+HiGHS on every node LP of the cool12 refutation: status agrees at 214 of
+214, but the median node takes 42.8 ms against HiGHS's 40.1 ms with its
+build, the mean 333 ms against 41.7 ms. Seven nodes took 3.5-19.8 s: the
+warm start failed and the cold solve took 7059-11409 pivots on 17k rows
+(one infeasible node took 19.8 s at 105 pivots, unexplained). The in-house
+simplex is ~2x slower than HiGHS's `run` on this LP. Not shipped.
+
+**Falsified: substituting out the linear equalities.** Hypothesis: the
+§154 substitution pass (SCIP's linear aggregations, linear positions only)
+run before lifting shrinks the node LP toward SCIP's size. Kill criterion:
+the LP does not shrink by a large factor. On cool12, kernel LP at the FBBT
+box:
+
+| model | cols | rows | lifted cols | LP rows |
+| --- | --- | --- | --- | --- |
+| original | 2186 | 3732 | 5243 | 16923 |
+| substituted | 1300 | 2969 | 4168 | 14685 |
+| integers fixed (as SCIP did) | 2186 | 3732 | 5249 | 17011 |
+| integers fixed, substituted | 1299 | 2967 | 4167 | 14743 |
+
+41% of the columns go, 13% of the LP rows. The LP is 6447 fixed rows
+(linear rows and lifted definitions, an equality as two `<=` rows) and
+10476 envelope rows (1492 terms and 1487 bilinear forms); the pass touches
+only the first. Not built.
+
+What is left of the size gap: the envelope rows, which SCIP adds as
+outer-approximation cuts only where the LP point violates them, and the
+equality rows written twice (one ranged row in HiGHS would do, up to ~2.7k
+rows).
