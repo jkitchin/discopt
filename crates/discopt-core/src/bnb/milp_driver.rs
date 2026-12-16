@@ -8465,16 +8465,16 @@ thread_local! {
 
 /// `DISCOPT_MILP_NOISE_RELAX_CUTOFF` (read per call, garbage refused): whether the
 /// #2107 noise relaxation may measure a noise entry's reach over the box implied
-/// under a seeded incumbent's cutoff (see [`cutoff_gate_box`]). **Default OFF**
-/// (bound-changing, CLAUDE.md section 5) until its corpus panel;
-/// flag-retirement audit row.
+/// under a seeded incumbent's cutoff (see [`cutoff_gate_box`]). **Default ON**
+/// since #2591's graduation panel (performance-plan §163: with the shared-service
+/// cuts, base 105 -> 112 certified of 141, 0 false bounds); `=0` is the opt-out.
 fn noise_relax_cutoff_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_NOISE_RELAX_CUTOFF.with(|f| f.get()) {
         return v;
     }
     match std::env::var("DISCOPT_MILP_NOISE_RELAX_CUTOFF") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => {
             match v.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => true,
@@ -8925,9 +8925,9 @@ fn prepare_entry(
     if cut.unscalable {
         return plain;
     }
-    if MILP_DEPTH.with(|d| d.get()) == 0 {
-        crate::profile::incr(crate::profile::Ctr::MilpNoiseRelaxCutoff);
-    }
+    // Counted in `settle_cutoff`, after the search: this runs before the search's
+    // `profile::begin_solve`, which arms profiling from `DISCOPT_PROFILE` and zeroes
+    // the per-solve dump, so a count here read 0 on a solve the relaxation settled.
     cut
 }
 
@@ -9019,6 +9019,11 @@ fn prepare_entry_over(
 /// bound or an infeasible verdict says nothing about it.
 fn settle_cutoff(res: &mut MilpResult, cutoff_obj: Option<f64>, obj_const: f64) {
     let Some(u) = cutoff_obj else { return };
+    // `cutoff_obj` is `Some` exactly when `prepare_entry` cleared the #1296 gate over
+    // the cutoff box; counted here, after the search's `begin_solve` (#2591).
+    if MILP_DEPTH.with(|d| d.get()) == 0 {
+        crate::profile::incr(crate::profile::Ctr::MilpNoiseRelaxCutoff);
+    }
     let kept = matches!(res.status, MilpStatus::Optimal | MilpStatus::Feasible)
         && !res.x.is_empty()
         && res.obj.is_finite()
