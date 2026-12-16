@@ -665,12 +665,13 @@ class NLPEvaluator:
         )
 
         # WARNING, not INFO, on both arms (INFO under "auto", above): the caller
-        # passed `gauss_newton=True` explicitly, so a decline means an option they set had no effect, and at
-        # INFO that is invisible under the default logging config. Falling back to
-        # the exact Hessian is always numerically correct, so this is not an error
-        # — but it is the difference between a 1000x compile and not, and a silent
-        # "your flag did nothing" is exactly the swallowed-option failure the
-        # solve() option validator already refuses to allow.
+        # passed `gauss_newton=True` explicitly, so a decline means an option they
+        # set had no effect, and at INFO that is invisible under the default
+        # logging config. Falling back to the exact Hessian is always numerically
+        # correct, so this is not an error — but it is the difference between a
+        # 1000x compile and not, and a silent "your flag did nothing" is exactly
+        # the swallowed-option failure the solve() option validator already
+        # refuses to allow.
         if self._negate:
             _decline(
                 "gauss_newton ignored: objective is maximized (not a minimized "
