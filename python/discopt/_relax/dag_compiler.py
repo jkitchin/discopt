@@ -78,9 +78,21 @@ def _compute_var_offset(var: Variable, model: Model) -> int:
 def _build_tape(expr: Expression, model: Model, param_index: dict) -> list[tuple]:
     """Flatten an Expression DAG into a post-order evaluation tape.
 
-    Returns a list of ``(kernel, child_slots)`` entries in dependency order: every
-    entry's children occupy strictly earlier slots, and the root is the final
-    entry. Each distinct node (keyed by ``id(expr)``) gets exactly one slot, so a
+    The single-root case of :func:`_build_tape_multi`; the root is the final entry.
+    """
+    tape, _ = _build_tape_multi([expr], model, param_index)
+    return tape
+
+
+def _build_tape_multi(
+    exprs: list[Expression], model: Model, param_index: dict
+) -> tuple[list[tuple], list[int]]:
+    """Flatten several Expression DAGs into one post-order tape and their root slots.
+
+    Returns ``(tape, roots)``: ``tape`` is a list of ``(kernel, child_slots)``
+    entries in dependency order (every entry's children occupy strictly earlier
+    slots) and ``roots[k]`` is the slot of ``exprs[k]``; with one root, it is the
+    final entry. Each distinct node (keyed by ``id(expr)``) gets exactly one slot, so a
     node shared by k parents is compiled and evaluated once (#383).
 
     The walk uses an explicit stack rather than recursion so a deep chain — a
@@ -89,7 +101,10 @@ def _build_tape(expr: Expression, model: Model, param_index: dict) -> list[tuple
     tape: list[tuple] = []
     slot_of: dict[int, int] = {}  # id(expr) -> tape slot, set on emission
     pending: dict[int, tuple] = {}  # id(expr) -> (children, kernel), set on first visit
-    stack: list[tuple[Expression, bool]] = [(expr, False)]
+    # Roots are walked in reverse so they are emitted in order; a node shared by
+    # several roots (e.g. one ``dm.custom`` ODE solve indexed by every response)
+    # gets one slot on the shared tape and is evaluated once per call.
+    stack: list[tuple[Expression, bool]] = [(e, False) for e in reversed(exprs)]
 
     while stack:
         node, expanded = stack.pop()
@@ -117,7 +132,7 @@ def _build_tape(expr: Expression, model: Model, param_index: dict) -> list[tuple
         for child in reversed(children):
             stack.append((child, False))
 
-    return tape
+    return tape, [slot_of[id(e)] for e in exprs]
 
 
 def _evaluate_tape(tape: list[tuple], x_flat, params):
@@ -430,6 +445,28 @@ def compile_expression_params(
         # Each tape slot is computed once per call, so shared DAG nodes evaluate
         # once (#383) and depth costs heap rather than C stack (#925).
         return _evaluate_tape(tape, x_flat, params)
+
+    return fn
+
+
+def compile_expressions_params(
+    exprs: list[Expression], model: Model, param_index: dict | None = None
+) -> Callable:
+    """Compile several expressions into ``fn(x_flat, params) -> list`` of their values.
+
+    One tape for all of them, so a subexpression they share is evaluated once per
+    call rather than once per expression (#2603: thirty responses indexing one
+    ``dm.custom`` ODE solve ran the solve thirty times).
+    """
+    if param_index is None:
+        param_index = _build_param_index(model)
+    tape, roots = _build_tape_multi(list(exprs), model, param_index)
+
+    def fn(x_flat, params):
+        values: list = [None] * len(tape)
+        for i, (kernel, child_slots) in enumerate(tape):
+            values[i] = kernel(x_flat, params, [values[s] for s in child_slots])
+        return [values[r] for r in roots]
 
     return fn
 

@@ -10723,7 +10723,7 @@ class Model:
         solver: Optional[str] = None,
         validate: bool = False,
         verify_incumbent: bool = True,
-        gauss_newton: bool = False,
+        gauss_newton: Union[bool, str] = False,
         tuning: Optional["SolverTuning"] = None,
         debug: Any = None,
         heuristics: Optional[dict] = None,
@@ -11157,7 +11157,7 @@ class Model:
             engine read (e.g. on an MINLP) is listed under
             ``solver_stats["heuristics"]["switches_not_applied"]`` with a
             ``UserWarning``.
-        gauss_newton : bool, default False
+        gauss_newton : bool or "auto", default False
             If True and the objective is a non-negative-weighted sum of squares
             (e.g. ``dm.sum((C @ S - D) ** 2)`` or an explicit
             ``Σ (resid_i) ** 2``), use the Gauss-Newton objective Hessian
@@ -11170,8 +11170,12 @@ class Model:
             Hessian is always PSD and exact at a zero-residual solution, but
             drops the ``Σ rᵢ ∇²rᵢ`` curvature term, so it changes the Newton
             step (iteration path) without changing the KKT point converged to.
-            Silently falls back to the exact dense Hessian when the objective
-            is not a recognized sum of squares (or the model maximizes).
+            Falls back to the exact Hessian, with a logged WARNING, when the
+            objective is not a recognized sum of squares, the model maximizes,
+            or (tape arm) the model has a numpy-evaluated node.
+            ``"auto"`` does the same but logs the fallback at INFO: it means
+            "use Gauss-Newton where it applies", and is what
+            :func:`discopt.estimate.estimate_parameters` passes by default (#2603).
         debug : bool, str, or DebugSession, optional
             Attach the interactive branch-and-bound debugger (a "pdb for B&B").
             ``True`` / ``"repl"`` drops into a human REPL at the first
@@ -11220,6 +11224,9 @@ class Model:
             kwargs.get("relaxation_arithmetic", "mccormick"),
             kwargs.get("use_learned_relaxations", False),
         )
+        # Before any route can return: a misspelled mode must not run as True.
+        if isinstance(gauss_newton, str) and gauss_newton != "auto":
+            raise ValueError(f"gauss_newton must be True, False or 'auto', got {gauss_newton!r}")
         # #2441 step 0: ``heuristics=`` is consumed by ``@_publishes_heuristic_stats``
         # (folded into ``tuning`` or published as the ambient tuning) and never
         # reaches this body; it is in the signature so ``help(Model.solve)`` shows it.
@@ -11538,6 +11545,9 @@ class Model:
         # ``solver._make_evaluator`` when (re)building the NLPEvaluator; toggling
         # it participates in the evaluator-cache fingerprint.
         self._gauss_newton_hessian = bool(gauss_newton)
+        # ``"auto"`` (#2603): a decline is expected, not a dropped request, so the
+        # evaluators log it at INFO instead of WARNING.
+        self._gauss_newton_auto = gauss_newton == "auto"
 
         # Validate initial solution if provided
         _x0_flat = None

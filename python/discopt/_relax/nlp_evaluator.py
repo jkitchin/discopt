@@ -66,7 +66,7 @@ from discopt._hessian_cost_model import (
 from discopt._relax.dag_compiler import (
     _build_param_index,
     compile_constraint_params,
-    compile_expression_params,
+    compile_expressions_params,
     compile_objective_params,
 )
 from discopt.modeling.core import Constraint, Model, ObjectiveSense
@@ -658,16 +658,22 @@ class NLPEvaluator:
         import logging
 
         logger = logging.getLogger("discopt.nlp")
+        # ``solve(gauss_newton="auto")`` (#2603) asked for GN only where it
+        # applies, so a decline there is expected and logged at INFO.
+        _decline = (
+            logger.info if bool(getattr(model, "_gauss_newton_auto", False)) else logger.warning
+        )
 
-        # WARNING, not INFO, on both arms: the caller passed `gauss_newton=True`
-        # explicitly, so a decline means an option they set had no effect, and at
-        # INFO that is invisible under the default logging config. Falling back to
-        # the exact Hessian is always numerically correct, so this is not an error
-        # — but it is the difference between a 1000x compile and not, and a silent
-        # "your flag did nothing" is exactly the swallowed-option failure the
-        # solve() option validator already refuses to allow.
+        # WARNING, not INFO, on both arms (INFO under "auto", above): the caller
+        # passed `gauss_newton=True` explicitly, so a decline means an option they
+        # set had no effect, and at INFO that is invisible under the default
+        # logging config. Falling back to the exact Hessian is always numerically
+        # correct, so this is not an error — but it is the difference between a
+        # 1000x compile and not, and a silent "your flag did nothing" is exactly
+        # the swallowed-option failure the solve() option validator already
+        # refuses to allow.
         if self._negate:
-            logger.warning(
+            _decline(
                 "gauss_newton ignored: objective is maximized (not a minimized "
                 "sum of squares); using exact dense Hessian."
             )
@@ -678,7 +684,7 @@ class NLPEvaluator:
         assert model._objective is not None  # guaranteed by __init__
         residual_exprs = extract_residuals(model._objective_expression())
         if not residual_exprs:
-            logger.warning(
+            _decline(
                 "gauss_newton requested but the objective is not a recognized "
                 "non-negative-weighted sum of squares, so the exact dense Hessian "
                 "is used instead. Recognized forms are `r**2`, `r*r`, `c*<square>` "
@@ -686,12 +692,14 @@ class NLPEvaluator:
             )
             return None
 
-        residual_fns = [
-            compile_expression_params(e, model, self._param_index) for e in residual_exprs
-        ]
+        # One tape over every residual, so a node they share -- a ``dm.custom``
+        # ODE solve that each residual indexes -- is traced once per call, not
+        # once per residual (#2603: 30 residuals made GN 3x slower than the
+        # exact Hessian it is meant to undercut).
+        residuals_fn = compile_expressions_params(residual_exprs, model, self._param_index)
 
         def residual_vector(x, params):
-            parts = [jnp.reshape(fn(x, params), (-1,)) for fn in residual_fns]
+            parts = [jnp.reshape(r, (-1,)) for r in residuals_fn(x, params)]
             if len(parts) == 1:
                 return parts[0]
             return jnp.concatenate(parts)

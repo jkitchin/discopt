@@ -278,6 +278,7 @@ def estimate_parameters(
     fixed_parameters: dict[str, float] | None = None,
     solver_options: dict[str, Any] | None = None,
     hessian: str = "gauss-newton",
+    parameter_scale: dict[str, Any] | None = None,
 ) -> EstimationResult:
     """Estimate unknown parameters from experimental data.
 
@@ -316,10 +317,24 @@ def estimate_parameters(
         Options passed to the solver. When omitted, estimation uses a local
         continuous NLP solve (``skip_convex_check=True``) rather than global
         spatial branch-and-bound, which is usually inappropriate for
-        nonlinear least-squares fitting.
+        nonlinear least-squares fitting. The objective is always a weighted
+        sum of squares, so ``gauss_newton`` defaults to ``"auto"``: the
+        interior-point solve uses the Gauss-Newton Hessian ``2 JᵀJ`` (one
+        residual Jacobian, no second derivatives) and the exact Hessian only
+        where Gauss-Newton does not apply (#2603). It changes the iteration
+        path, not the point converged to. Pass ``{"gauss_newton": False}``
+        for the exact Hessian.
     hessian : {"gauss-newton", "observed"}
         Information matrix passed to :func:`fisher`: the expected (Gauss-Newton)
         ``Jᵀ W J`` or the observed ``½ ∇²`` of the fitted objective.
+    parameter_scale : dict[str, float or numpy.ndarray], optional
+        Typical magnitude of named unknown parameters, as scipy's ``x_scale``:
+        the interior-point method works in ``θ / scale``, so ``ln A ≈ 30``
+        estimated next to ``Ea ≈ 1`` both become order one. Parameters not
+        listed keep scale 1. Results come back in the model's own units. It is
+        POUNCE's user scaling (``Model.solve(pounce_scaling=...)``), so it
+        selects ``solver="pounce"`` unless ``solver_options`` names a solver,
+        and raises ``ValueError`` with any other solver.
 
     Returns
     -------
@@ -331,7 +346,8 @@ def estimate_parameters(
     ValueError
         If data keys don't match response names, or if the solve fails.
     KeyError
-        If a name in ``fixed_parameters`` is not an unknown parameter.
+        If a name in ``fixed_parameters`` or ``parameter_scale`` is not an
+        unknown parameter.
     """
     kwargs = dict(initial_guess or {})
     if fixed_parameters:
@@ -388,8 +404,17 @@ def estimate_parameters(
 
     # Solve. Parameter estimation is a local nonlinear least-squares workflow;
     # callers that need certified global optimization can override this.
-    effective_solver_options: dict[str, Any] = {"skip_convex_check": True}
-    effective_solver_options.update(solver_options or {})
+    user_options = dict(solver_options or {})
+    effective_solver_options: dict[str, Any] = {"gauss_newton": "auto"}
+    if parameter_scale:
+        effective_solver_options.update(
+            _parameter_scaling_options(em.unknown_parameters, parameter_scale, user_options)
+        )
+    # ``solver="pounce"`` is already a single local solve and warns that it
+    # ignores ``skip_convex_check``, so the flag is added only for other routes.
+    if user_options.get("solver", effective_solver_options.get("solver")) != "pounce":
+        effective_solver_options["skip_convex_check"] = True
+    effective_solver_options.update(user_options)
     # Start the solve at the caller's guess (#2601). ``create_model`` receives the
     # guess as kwargs, but nothing there reaches the solver: ``Model.initial_point``
     # is not read on the solve path (#1225), and an experiment has no way to pass
@@ -450,6 +475,43 @@ def estimate_parameters(
         active_bounds=dict(info.active_bounds),
         information=info,
     )
+
+
+def _parameter_scaling_options(
+    unknown_parameters: dict[str, Variable],
+    parameter_scale: dict[str, Any],
+    user_options: dict[str, Any],
+) -> dict[str, Any]:
+    """``estimate_parameters(parameter_scale=...)`` as ``Model.solve`` options (#2603).
+
+    ``scale`` is a typical magnitude (scipy's ``x_scale``); POUNCE's user
+    scaling solves in ``f * x``, so the factor is ``1 / scale``.
+    """
+    solver = user_options.get("solver", "pounce")
+    if solver != "pounce":
+        raise ValueError(
+            f"parameter_scale is POUNCE's user scaling and needs solver='pounce'; "
+            f"solver_options names solver={solver!r}"
+        )
+    if "pounce_scaling" in user_options:
+        raise ValueError(
+            "pass parameter scaling either as parameter_scale or as "
+            "solver_options['pounce_scaling'], not both"
+        )
+    factors: dict[Variable, np.ndarray] = {}
+    for name, scale in parameter_scale.items():
+        if name not in unknown_parameters:
+            raise KeyError(
+                f"parameter_scale names {name!r}, which is not an unknown parameter "
+                f"(known: {list(unknown_parameters)})"
+            )
+        arr = np.asarray(scale, dtype=np.float64)
+        if not np.all(np.isfinite(arr)) or not np.all(arr > 0.0):
+            raise ValueError(
+                f"parameter_scale[{name!r}] must be finite and positive, got {scale!r}"
+            )
+        factors[unknown_parameters[name]] = 1.0 / arr
+    return {"solver": "pounce", "pounce_scaling": {"variables": factors}}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -693,24 +755,35 @@ def _response_jacobian(model: Model, exprs: list[Expression], x: np.ndarray, lb,
     )
     import jax
 
-    from discopt.parametric import compile_expression, flatten_params
+    # The compiler the JAX NLP evaluator itself uses, so every node the solve
+    # could evaluate (a ``dm.custom`` CustomCall included, #2603) has a Jacobian
+    # here too. ``discopt.parametric``'s compiler covers a smaller node set.
+    #
+    # All responses go on one tape under one ``jax.jit``: a node they share (one
+    # ODE solve indexed by every response) is evaluated once, and the Jacobian is
+    # one compiled call instead of one eager ``jax.jacobian`` per response. #2603
+    # measured the per-response form at 180 s of a 195 s estimate (30 responses
+    # indexing one RK4 solve, 1158 XLA compiles).
+    from discopt._relax.dag_compiler import (
+        _build_param_index,
+        _snapshot_params,
+        compile_expressions_params,
+    )
 
-    p_flat = flatten_params(model)
-    values_parts, jac_parts, sizes = [], [], []
-    for e in exprs:
-        fn = compile_expression(e, model)
+    if not exprs:
+        return np.zeros(0), sp.csr_matrix((0, n)), []
+    params = _snapshot_params(model)
+    fn = compile_expressions_params(exprs, model, _build_param_index(model))
 
-        def flat_fn(xa, fn=fn):
-            return jax.numpy.ravel(fn(xa, p_flat))
+    def flat_fn(xa):
+        return jax.numpy.concatenate([jax.numpy.ravel(v) for v in fn(xa, params)])
 
-        v = np.asarray(flat_fn(x), dtype=np.float64).ravel()
-        J = np.asarray(jax.jacobian(flat_fn)(x), dtype=np.float64).reshape(v.size, n)
-        values_parts.append(v)
-        jac_parts.append(sp.csr_matrix(J))
-        sizes.append(int(v.size))
-    values = np.concatenate(values_parts) if values_parts else np.zeros(0)
-    jac = sp.vstack(jac_parts, format="csr") if jac_parts else sp.csr_matrix((0, n))
-    return values, jac, sizes
+    sizes = [int(np.prod(v.shape)) for v in jax.eval_shape(lambda xa: fn(xa, params), x)]
+    values = np.asarray(jax.jit(flat_fn)(x), dtype=np.float64).ravel()
+    # Forward mode costs one pass per column, reverse one per row.
+    jac_of = jax.jacfwd if n <= values.size else jax.jacrev
+    J = np.asarray(jax.jit(jac_of(flat_fn))(x), dtype=np.float64).reshape(values.size, n)
+    return values, sp.csr_matrix(J), sizes
 
 
 def _exact_hessian_evaluator(model: Model, ev: Any) -> Any:
