@@ -13,6 +13,7 @@ The oracle for each model is its hand-computed optimum; the normalized twin of
 every refused model is solved alongside as a control.
 """
 
+import os
 import random
 import warnings
 
@@ -332,5 +333,11 @@ def test_seed41_normalized_twin(method):
     # Same rows written with the operators: all three lowerings agree on 0.45839,
     # the optimum the issue reports for this instance.
     r = _solve(_battery_model(41, raw=False), method)
-    assert r.status == "optimal"
+    # The context is for the CI-only ``time_limit`` (local: optimal, 35 nodes macOS /
+    # 129 Linux), which still occurred under the node budget.
+    assert r.status == "optimal", (
+        r.status, r.node_count, r.wall_time, r.bound, r.objective, r.gap,
+        getattr(r, "algorithm_route", None),
+        {k: v for k, v in os.environ.items() if k.startswith("DISCOPT_")},
+    )  # fmt: skip
     assert r.objective == pytest.approx(0.458385, abs=1e-4)

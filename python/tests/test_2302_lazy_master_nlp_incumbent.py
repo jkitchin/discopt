@@ -201,6 +201,16 @@ def test_gate_sizing_master_prunes_on_the_nlp_incumbent(monkeypatch, request):
     assert tr["summary"]["nlp_subproblem_count"] <= 40
 
 
+def _ci_context(r, *extra):
+    """Everything that could make this count differ between machines (CI-only 17/22)."""
+    import os
+    import platform
+
+    env = {k: v for k, v in os.environ.items() if k.startswith(("DISCOPT_", "OMP_", "RAYON_"))}
+    route = getattr(r, "algorithm_route", None)
+    return (extra, r.wall_time, route, env, os.cpu_count(), platform.platform())
+
+
 def test_gate_sizing_on_the_default_pricing(monkeypatch, request):
     """The same solve on the default path, unpinned: certified at the same optimum
     with the offer adopted, and the master on Devex pricing (#2415).
@@ -226,9 +236,10 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch, request):
     # many of the engine's flags are Rust ``OnceLock``s read once per process: a test
     # that solves earlier on the same xdist worker with one of them set freezes that
     # arm for every later test. Measured 2026-12-16: ``DISCOPT_MILP_ROOT_CMIR=0`` read
-    # first, then unset, gives 22 fixed NLPs here in the same process (8 fresh) -- the
-    # count CI reported on three of four failing runs (the fourth, 17), none of which
-    # reproduced in isolation.
+    # first, then unset, gives 22 fixed NLPs here in the same process (8 fresh). That
+    # does NOT explain CI's 17/22: the fresh-interpreter run still gave 17 on CI, while
+    # every local reproduction (macOS, Linux amd64, CPU-starved, debug-assertion build)
+    # gives 8. The failure message carries the context needed to find the difference.
     if rerun_with_env(request, {"DISCOPT_MILP_LAZY_HEUR": "0", "DISCOPT_MILP_CUT_LP_LAZY": "0"}):
         return
     r = _gate_sizing().solve()
@@ -246,7 +257,7 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch, request):
     n += 1
     assert cs["nlp_incumbent_adopted"] >= 1, cs
     n += 1
-    assert tr["summary"]["nlp_subproblem_count"] <= 9, (tr["summary"], cs)
+    assert tr["summary"]["nlp_subproblem_count"] <= 9, _ci_context(r, tr["summary"], cs)
     n += 1
     assert n == 6
 
