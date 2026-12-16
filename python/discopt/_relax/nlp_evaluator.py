@@ -552,12 +552,6 @@ class NLPEvaluator:
         # Rayon-concurrent reader only ever consumes a value whose key matches its
         # own x (worst case under contention is a recompute, never a wrong value).
         # The Lagrangian Hessian stays on its own path (called ~10x less).
-        #
-        # Slots 2 and 3 hold the objective and its gradient on a model with no
-        # constraints, where there is nothing to fuse: the IPM still asks for both at
-        # a point it has already evaluated (on the #2603 ODE fit, 3 of 14 objective
-        # and 4 of 13 gradient calls repeated a point), and with a ``dm.custom`` body
-        # each repeat is a full simulation.
         self._memo_cap = 32
         self._iter_memo: dict[bytes, list] = {}
         self._fused_gj_jit = None  # lazily built concat([grad, jac.ravel()])
@@ -587,8 +581,7 @@ class NLPEvaluator:
         return xb + b"|" + ptok
 
     def _memo_store(self, key: bytes, idx: int, arr: np.ndarray) -> None:
-        """Store ``arr`` in slot ``idx`` (0=FC, 1=GJ, 2=objective, 3=gradient; the
-        last two only on the unfused path) under ``key`` with bounded
+        """Store ``arr`` in slot ``idx`` (0=FC, 1=GJ) under ``key`` with bounded
         FIFO eviction. Race-tolerant: dict/list element assignment is atomic under
         the GIL; a concurrent eviction only costs a later recompute."""
         e = self._iter_memo.get(key)
@@ -600,21 +593,9 @@ class NLPEvaluator:
                     pass
             e = self._iter_memo.get(key)
             if e is None:
-                e = [None, None, None, None]
+                e = [None, None]
                 self._iter_memo[key] = e
         e[idx] = arr
-
-    def _memoized(self, x: np.ndarray, idx: int, compute) -> np.ndarray:
-        """The value in memo slot ``idx`` at ``x``, computing and storing it on a
-        miss. ``compute`` is a pure function of ``(x, params)``, and the key carries
-        both, so a hit returns exactly the array a recompute would."""
-        key = self._memo_key(x)
-        e = self._iter_memo.get(key)
-        if e is not None and e[idx] is not None:
-            return e[idx]
-        arr = np.asarray(compute())
-        self._memo_store(key, idx, arr)
-        return arr
 
     def _fused_fc_array(self, x: np.ndarray) -> np.ndarray:
         """Return the fused concat([objective, constraints]) numpy array at x,
@@ -781,18 +762,13 @@ class NLPEvaluator:
         # at ~88% of iterates; the fused concat computes both in one dispatch.
         if self._fused_fc_jit is not None:
             return float(self._fused_fc_array(x)[0])
-        return float(self._memoized(x, 2, lambda: self._obj_fn_jit(x, self._current_params())))
+        return float(self._obj_fn_jit(x, self._current_params()))
 
     def evaluate_gradient(self, x: np.ndarray) -> np.ndarray:
         """Evaluate gradient of objective at x. Returns (n,) array."""
         # G1: fuse with the dense Jacobian when that path is byte-identical.
         if self._gj_fusable():
             return np.array(self._fused_gj_array(x)[: self._n_variables], dtype=np.float64)
-        if self._fused_fc_jit is None:
-            # The unconstrained model (see ``_memo_cap``). A copy: the caller may
-            # write into the array it gets, and the memo must keep the value.
-            g = self._memoized(x, 3, lambda: self._grad_fn_jit(x, self._current_params()))
-            return np.array(g, dtype=np.float64)
         return np.asarray(self._grad_fn_jit(x, self._current_params()))
 
     def evaluate_hessian(self, x: np.ndarray) -> np.ndarray:
