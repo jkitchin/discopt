@@ -23123,7 +23123,68 @@ outer-approximation cuts only where the LP point violates them, and the
 equality rows written twice (one ranged row in HiGHS would do, up to ~2.7k
 rows).
 
-## 163. #2595: the LP dive's time budget; the dive beside the phase (2026-12-16)
+## 163. #2591: row scaling retired, the cutoff relaxation and the cuts graduated (2026-12-16)
+
+Follows §161. Measured on this branch: 141 instances (§161's panel 3a set, all 26
+`sssd` included), 30 s, 3 workers, arms interleaved; oracle `minlplib.solu`; every
+run checks its bound against the oracle and re-verifies its incumbent on a fresh
+parse. Run data stays in the session scratchpad.
+
+**Conditional row scaling: never fired; retired.** §161 ended on "make row scaling
+conditional on the master tripping the #1296 gate". Built that way (the engine
+retries only a gate-tripping entry with every row scaled by a power of two into
+`[1, 2)`; a gate-passing solve stays bit-identical), it fired on **0 of 141**
+instances. On the `sssd` masters it does try, and the scaled rows still trip the
+gate. Three arms, 1 rep: base 105, cutoff+cuts 112, all three 114 certified; the
+two extra (`rsyn0820m03m`, `tspn10`) are time-limit edge cases in which row scaling
+never ran. Unconditionally applied (§161) it cost `batchs121208m`. Neutral where it
+is safe and harmful where it acts: `DISCOPT_OA_MASTER_ROW_SCALE` is **retired**,
+flag and implementation, and the OA master builder is back to its pre-#2591 code
+(the whole function is identical by AST). The first removal left the equality-row
+loop unpacking the dropped scale factor: every master with a linear equality raised,
+and the route fell back to the default path, visible only as `sssd08-04persp` going
+from certified in ~1 s to uncertified at 30 s. Fixed before any measurement, with a
+test (`test_master_builder_takes_equality_rows`); the panel probe now records a
+route that raised.
+
+**Retraction (§161, panel 3a): "the noise-cutoff relaxation fired on 0 runs" is
+wrong.** `MilpNoiseRelaxCutoff` was incremented in `prepare_entry`, before the
+search's `profile::begin_solve`. In a fresh process profiling is not armed until
+`begin_solve` reads `DISCOPT_PROFILE`, so the increment was a no-op; once armed,
+`begin_solve` zeroes the per-solve dump anyway. The panel probes read the dump. With
+the count moved into `settle_cutoff` (after the search), the relaxation fires on 10
+`sssd*persp` instances and nowhere else in the 141. Test:
+`test_cutoff_relaxation_is_counted_in_a_fresh_profiled_process`, which fails on the
+old placement. §161's other claim, that the cuts need the row-scaled master
+(experiment 7, 16 -> 17 without it), does not hold on this code either: without row
+scaling the cutoff relaxation and the cuts certify both `sssd08-04persp` and
+`sssd18-08persp`, and without the cutoff relaxation neither certifies, scaled or not.
+
+**Graduation panel (pre-registered).** `DISCOPT_MILP_NOISE_RELAX_CUTOFF` and
+`DISCOPT_SHARED_SERVICE_CUTS` flipped default ON; arms `new` (both unset) vs
+`optout` (both `=0`). Rule: bar 1 clean (no bound past the oracle, no infeasible
+incumbent, no wrong certified objective, no instance certified by `optout` in >= 2/3
+reps and by `new` in <= 1/3), bar 2 (total wall no more than 5% worse, certified
+count not lower). 1 rep: 276 checks, 0 violations, 0 failed runs, 0 route
+crashes; the relaxation fired only in `new`. Certified 101 -> 112; total wall 1902 ->
+1668 s. Gains: 9 `sssd` (`sssd15-08`, `sssd15-08persp`, `sssd16-07`, `sssd18-08`,
+`sssd18-08persp`, `sssd20-08`, `sssd20-08persp`, `sssd22-08`, `sssd22-08persp`),
+plus `batchs101006m`, `rsyn0830m03m` and `tspn10` at the time limit. Lost:
+`rsyn0820m03m` (30.6 vs 30.9 s, at the limit in every panel since §161).
+
+3 reps per arm on the 15 instances whose certification moved, plus `batchs121208m`
+and `clay0305m` (90 runs, 0 failed, 0 infeasible incumbents, 0 route crashes):
+all 9 `sssd` 0/3 -> 3/3; `batchs101006m` 3/3 both; `rsyn0820m03m` 0/3 -> 1/3;
+`rsyn0830m03m` 1/3 -> 0/3; `tspn10` 1/3 -> 2/3; `clay0305m` 0/3 -> 1/3;
+`batchs121208m` 0/3 both. No instance certified by `optout` in >= 2/3 reps is
+certified by `new` in <= 1/3. **Both bars pass: the two flags graduate default ON**
+(`=0` keeps the old path), and `rsyn0820m03m`'s 1-rep loss was the time-limit edge.
+
+Commands (session scratchpad): `panel_grad.py` and `run_grad.sh` (the graduation
+panel, reading run totals via `profile_counters_py`), `panel_trio2.py` and
+`run_trio2.sh` (the three-arm row-scaling panel), `svc_one.py` and `run_svc.sh`.
+
+## 164. #2595: the LP dive's time budget; the dive beside the phase (2026-12-16)
 
 **Falsified first: lazy envelope rows.** Hypothesis: few envelope rows are
 needed at a refuter node, so a lazy-envelope LP is much smaller. The
@@ -23197,16 +23258,16 @@ spends its attempts on it. warm15_95, warm31_95, freezing30_95: a point in
 one rep of two. beuster and nuclear49 share nothing with this class
 (nuclear49's SCIP point is at 30.00 s).
 
-## 164. #2595: completing and refuting the dive's assignments (2026-12-16)
+## 165. #2595: completing and refuting the dive's assignments (2026-12-16)
 
 Goal: a point within 30 s on the 10 gastrans582 instances of #2595. Measured
-on top of section 163 (`7474a9c60`). Scripts and run data in the session
+on top of section 164 (`7474a9c60`). Scripts and run data in the session
 scratchpad, not committed. **No instance moved.** Six instances get points in
 30 s solves with and without everything below; cold17_95, cool12, cool14_95
 and freezing30_95 got none in any run. What ships is sound and faster where
 measured, and is recorded here with the reason it did not move the panel.
 
-### 164.1 Assignment presolve for the refuter (built, neutral)
+### 165.1 Assignment presolve for the refuter (built, neutral)
 
 Entry experiment on cool12's dive assignment. SCIP 10's presolve, by ablation
 (active variables / rows; then the size and cold solve of discopt's relaxation
@@ -23242,7 +23303,7 @@ presolve ON 12 / OFF 13 points of 30 (3 reps); with staging ON 14 / OFF 11.
 The OFF arm runs the same code in both panels and went 13 -> 11, so the
 difference is spread. No instance changed.
 
-### 164.2 The dive's leaves are one flip from feasible
+### 165.2 The dive's leaves are one flip from feasible
 
 SCIP's minimum Hamming distance (binaries; general integers free) from
 discopt's leaf to a feasible assignment: cool12 1; cold17_95 1, and 6 on two
@@ -23262,7 +23323,7 @@ SCIP's own first points: ALNS on cool12, cold17_95 and freezing30_95 (8-9 s;
 with no incumbent only its RENS neighbourhood can run), MPEC on cool14_95
 (17.9 s).
 
-### 164.3 The completion NLP, substituted (built)
+### 165.3 The completion NLP, substituted (built)
 
 On a fixed assignment, discopt's completion NLP took 2.6-4.1 s where it
 succeeded (cool12's 2 feasible flips) and ran to every cap where it did not.
@@ -23303,7 +23364,7 @@ re-run, a point in 3 of 7 OFF and 2 of 7 ON, every time from another phase
 OFF ran 1, which competes with that phase for the interpreter; the runs do
 not separate that from spread. It stays a noted risk, not a measured loss.
 
-### 164.4 A one-flip leaf repair (measured, not shipped)
+### 165.4 A one-flip leaf repair (measured, not shipped)
 
 After a failed completion, the repair scanned the leaf's one-flip
 neighbourhood through the filters of 164.2 and completed each survivor on
@@ -23323,7 +23384,7 @@ succeeded on the first); a 1.5 s cap on the reduced NLP; one OBBT round
 the early-point pass (the OBBT share and a slower tree took the gain). None
 gave the repair its 3 s. The repair is not shipped; this record is.
 
-### 164.5 Where #2595 stands
+### 165.5 Where #2595 stands
 
 The gap is the dive's fixed cost, not one step: SCIP reaches these points
 at 8-18 s with root OBBT 6.6 s and sub-solves of 0.2-0.9 s, while discopt's

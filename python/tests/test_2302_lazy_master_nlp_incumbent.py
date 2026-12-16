@@ -209,8 +209,19 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     8), because pricing picks which optimal vertex of a degenerate master LP, and so
     which integer assignment, reaches the NLP. The master's pricing is now a per-seam
     choice (``DISCOPT_OA_MASTER_DUAL_PRICING``, default ``devex``). Measured
-    2026-12-03: 8 fixed NLPs, the same as Devex everywhere. The bar is that count
-    with ~15% room."""
+    2026-12-03: 8 fixed NLPs, the same as Devex everywhere.
+
+    No fixed-NLP count is asserted, absolute or against DSE: on this instance the count
+    is noise in the NLP solver's last digits, not a property of the pricing. Measured
+    2026-12-16 on pounce main at 000315e, whose gh#1366 slack re-anchoring certifies
+    one NLP an iteration earlier (point moved by ~1e-6, objective by 2e-8): Devex took
+    17-22 fixed NLPs against 6-8 on pounce 0.20.0, and the ``<= 9`` bar this test had
+    failed CI on every run. With every optimal NLP solution perturbed by +/-1e-7 (8
+    seeds per arm), Devex took 67, 28, 18, 17, 14, 17, 20, 15 and DSE 18, 23, 21, 17,
+    11, 14, 20, 15: Devex was below DSE on 1 seed of 8, and all 18 runs certified the
+    same optimum. Whether Devex spends fewer fixed NLPs is a question for a
+    multi-instance panel, not for one instance. What this test pins is that the
+    default reaches the engine as Devex and that both pricings certify the optimum."""
     monkeypatch.delenv("DISCOPT_CONVEX_ROUTE_OA_MASTER", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_NLP_INCUMBENT", raising=False)
     monkeypatch.delenv("DISCOPT_OA_MASTER_DUAL_PRICING", raising=False)
@@ -238,9 +249,17 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     n += 1
     assert cs["nlp_incumbent_adopted"] >= 1, cs
     n += 1
-    assert tr["summary"]["nlp_subproblem_count"] <= 9
+    # The engine default certifies the same optimum (no count: see the docstring).
+    monkeypatch.setenv("DISCOPT_OA_MASTER_DUAL_PRICING", "default")
+    ctl = _gate_sizing().solve()
+    assert ctl.status == "optimal" and ctl.gap_certified
     n += 1
-    assert n == 6
+    assert math.exp(ctl.objective) == pytest.approx(106.26, abs=5e-3)
+    n += 1
+    ctl_cs = ctl.mip_nlp_trace["summary"]["callback_stats"]
+    assert ctl_cs["dual_pricing"] != "devex", ctl_cs
+    n += 1
+    assert n == 8
 
 
 def test_master_pricing_opt_out_follows_the_engine(monkeypatch):

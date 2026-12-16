@@ -250,7 +250,7 @@ class _KernelNodeLP(_NodeLP):
         ``row_lower = b``: the same feasible set in 1,612 fewer rows on
         gastrans582_cool12 (16,923). With the greedy order in :func:`obbt_round` it cut
         two OBBT rounds there from 21.3 s to 9.2 s in one interleaved run, every bound
-        within 2e-7 (``performance-plan.md`` section 163). Fixed rows do not depend on the box, so
+        within 2e-7 (``performance-plan.md`` section 164). Fixed rows do not depend on the box, so
         the row map is the same at every node and a parent's basis stays usable.
         """
         hs = self.highspy
@@ -414,7 +414,7 @@ class _ReducedKernelNodeLP(_KernelNodeLP):
     across (box mapped through the presolve's ``keep``, fixings and eliminations) and
     measured on the 9 captured gastrans582 assignments: no node saved on cool12 (260
     against 246 without) and about twice the time elsewhere (cold17_95: 91 nodes in
-    6.8 s against 58 in 1.3 s), so it is not done (performance-plan section 164).
+    6.8 s against 58 in 1.3 s), so it is not done (performance-plan section 165).
     """
 
     def __init__(self, highspy, spec: dict) -> None:
@@ -446,7 +446,7 @@ class _ReducedKernelNodeLP(_KernelNodeLP):
 #: Node cap of a refutation on a presolved assignment spec. Its node costs 18-20 ms
 #: against 45-50 ms on the full spec, so the full spec's 60 nodes buy about 150
 #: here; 250 refutes 7 of the 9 captured gastrans582 assignments (the full spec at
-#: 60: 4 of 9; performance-plan section 164). The refutation's time share bounds it
+#: 60: 4 of 9; performance-plan section 165). The refutation's time share bounds it
 #: as before.
 _REDUCED_REFUTE_NODES = 250
 
@@ -454,7 +454,7 @@ _REDUCED_REFUTE_NODES = 250
 #: presolve costs 0.3-0.4 s per assignment, while an easy assignment dies in 2-4
 #: nodes on the full spec: on gastrans582_cold17_95 all 18 dive assignments were
 #: refuted in at most 4 full-spec nodes (4.4 s in all), against 7.4 s through the
-#: presolve (performance-plan section 164). Only survivors are presolved.
+#: presolve (performance-plan section 165). Only survivors are presolved.
 _QUICK_REFUTE_NODES = 5
 
 
@@ -486,7 +486,7 @@ def refute_assignment(
     doubleton aggregation, duplicate terms and products merged, rows the box implies
     dropped) and refuted there. Every reduction is exact on the box and on every box
     inside it, so the reduced problem has a point exactly when the box does. On the
-    gastrans582 assignments of #2595 (performance-plan section 164) the node LP went
+    gastrans582 assignments of #2595 (performance-plan section 165) the node LP went
     from 5243 x 15371 to about 2050 x 6150 and a node from 45-50 ms to 18-20 ms;
     cold17's assignment was refuted in 19 nodes (SCIP: 19), against 63.
 

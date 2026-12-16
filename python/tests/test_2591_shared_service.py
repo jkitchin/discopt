@@ -210,3 +210,29 @@ def test_solve_with_cuts_keeps_the_optimum_and_drops_their_duals(monkeypatch):
         assert not any(str(k).startswith(SS.ROW_PREFIX) for k in duals)
     assert len(reports) == 1 and reports[0].n_groups == 1 and reports[0].n_cuts >= 3, reports
     assert results["1"].objective == pytest.approx(results["0"].objective, abs=1e-6)
+
+
+def test_detect_skips_gdp_disjunctions():
+    """A GDP model's ``_constraints`` holds ``_DisjunctiveConstraint`` entries with
+    no ``sense``. With the cuts on by default, the recognizer read ``con.sense`` on
+    every entry and a default solve of any GDP model with a big-M off link raised
+    ``AttributeError`` (caught by CI on PR #2606)."""
+    import discopt.modeling as dm
+    from discopt._relax import shared_service as SS
+    from discopt.modeling.core import Constraint
+
+    m = dm.Model("gdp_svc")
+    x = m.continuous("x", lb=0.1, ub=4)
+    V = [m.continuous(f"V{k}", lb=0, ub=50) for k in range(2)]
+    Y = m.boolean("Y", shape=2)
+    m.either_or(
+        [[V[0] >= 3 * x, Y.variable[0] == 1], [V[1] >= 2 * x, Y.variable[1] == 1]],
+        name="d",
+    )
+    for k in range(2):
+        m.subject_to(V[k] <= 50 * Y.variable[k])
+    m.subject_to(Y.variable[0] + Y.variable[1] <= 1)
+    m.minimize(V[0] + V[1] + x)
+    assert any(not isinstance(c, Constraint) for c in m._constraints)  # the case (§6)
+    groups, rep, n = SS.detect(m)
+    assert groups == [] and n >= 5, (groups, rep, n)

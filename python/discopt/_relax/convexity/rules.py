@@ -2044,10 +2044,16 @@ def classify_model(
     overrides an already-proven CONVEX/CONCAVE, preserving the
     soundness invariant.
 
-    ``deadline`` is an optional ``time.perf_counter()`` timestamp; if the
-    per-constraint walk crosses it, :class:`ConvexityBudgetExceeded` is raised so
-    the solver can fall back to the spatial path rather than overrun its
-    ``time_limit``.
+    ``deadline`` is an optional ``time.perf_counter()`` timestamp. A walk that
+    crosses it while every part walked so far is proven raises
+    :class:`ConvexityBudgetExceeded` (convexity-unknown: the solver falls back to the
+    spatial path rather than overrun its ``time_limit``). A walk that crosses it
+    *after* the objective or a constraint was left unproven returns
+    ``is_convex=False`` instead (#2600): that verdict is already settled, since
+    ``is_convex`` is the conjunction of every part and a full walk could only fill
+    in the rest of the mask, never flip it. The parts not walked are reported
+    ``False`` ("not proven"), the conservative mask entry, which is exactly what the
+    spatial B&B uses for every row when convexity is unknown.
 
     On large models the syntactic walk can recurse past CPython's default
     recursion limit; the walk runs with size-scaled recursion headroom (see
@@ -2055,7 +2061,7 @@ def classify_model(
     of demoting to convexity-unknown (issue #266).
     """
     obj_convex, mask = classify_model_parts(
-        model, use_certificate=use_certificate, deadline=deadline
+        model, use_certificate=use_certificate, deadline=deadline, settle_on_deadline=True
     )
     return obj_convex and all(mask), mask
 
@@ -2099,16 +2105,30 @@ def proven_convex_quick(model: Model, *, deadline: float) -> bool:
 
 
 def classify_model_parts(
-    model: Model, *, use_certificate: bool = False, deadline: float | None = None
+    model: Model,
+    *,
+    use_certificate: bool = False,
+    deadline: float | None = None,
+    settle_on_deadline: bool = False,
 ) -> tuple[bool, list[bool]]:
     """:func:`classify_model`, returning ``(objective_convex, constraint_mask)``.
 
     The one walk behind :func:`classify_model`, kept separate so a caller that
     reports *which* part failed (``Model.convexity()``, #1616 A-01) reads the same
     verdicts the solver dispatches on instead of re-deriving them.
+
+    ``settle_on_deadline``: when the walk crosses ``deadline`` after some part was
+    left unproven, return the parts walked so far with every part not walked
+    reported ``False`` instead of raising :class:`ConvexityBudgetExceeded` (#2600).
+    Off by default: a per-part report would then name rows it never looked at.
     """
     return _run_with_deep_recursion(
-        lambda: _classify_model_inner(model, use_certificate=use_certificate, deadline=deadline),
+        lambda: _classify_model_inner(
+            model,
+            use_certificate=use_certificate,
+            deadline=deadline,
+            settle_on_deadline=settle_on_deadline,
+        ),
         depth_need=_recursion_headroom_need(model),
     )
 
@@ -2179,7 +2199,11 @@ def _objective_is_convex(
 
 
 def _classify_model_inner(
-    model: Model, *, use_certificate: bool = False, deadline: float | None = None
+    model: Model,
+    *,
+    use_certificate: bool = False,
+    deadline: float | None = None,
+    settle_on_deadline: bool = False,
 ) -> tuple[bool, list[bool]]:
     import time as _time
 
@@ -2203,17 +2227,43 @@ def _classify_model_inner(
         model, cache, use_certificate=use_certificate, exact_qp=use_certificate, deadline=deadline
     )
 
+    n_rows = len(model._constraints)
     constraint_mask: list[bool] = []
+
+    def _settled(exc: ConvexityBudgetExceeded) -> tuple[bool, list[bool]]:
+        # #2600: the deadline passed. If a part walked so far is unproven, the
+        # model-level verdict (the conjunction) is already False and a full walk
+        # could not change it; report it with the rest of the mask "not proven"
+        # rather than abandoning a settled answer to convexity-unknown.
+        if not settle_on_deadline or (obj_convex and all(constraint_mask)):
+            raise exc
+        walked = len(constraint_mask)
+        logger.info(
+            "convexity classification reached its deadline after %d/%d constraints "
+            "with a part already unproven: model not proven convex; the %d rows not "
+            "walked are reported unproven",
+            walked,
+            n_rows,
+            n_rows - walked,
+        )
+        return obj_convex, constraint_mask + [False] * (n_rows - walked)
+
     for c in model._constraints:
         if deadline is not None and _time.perf_counter() > deadline:
-            raise ConvexityBudgetExceeded(
-                f"convexity classification exceeded its time budget after "
-                f"{len(constraint_mask)}/{len(model._constraints)} constraints"
+            return _settled(
+                ConvexityBudgetExceeded(
+                    f"convexity classification exceeded its time budget after "
+                    f"{len(constraint_mask)}/{n_rows} constraints"
+                )
             )
         if isinstance(c, Constraint):
-            constraint_mask.append(
-                classify_constraint(c, model, cache, use_certificate=use_certificate)
-            )
+            try:
+                verdict = classify_constraint(c, model, cache, use_certificate=use_certificate)
+            except ConvexityBudgetExceeded as exc:
+                # The mid-walk abort (``_tick_deadline``) inside this row: the row
+                # itself is unproven, which ``_settled`` pads as False.
+                return _settled(exc)
+            constraint_mask.append(verdict)
         else:
             constraint_mask.append(False)
 

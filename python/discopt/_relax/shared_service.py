@@ -56,6 +56,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from discopt._relax import bigm_hull as _bh
+from discopt.modeling.core import Constraint
 
 logger = logging.getLogger(__name__)
 
@@ -79,13 +80,14 @@ _MAX_NODES = 400
 
 
 def enabled() -> bool:
-    """``DISCOPT_SHARED_SERVICE_CUTS`` (default OFF). Read like every other
-    ``DISCOPT_*`` gate (``solver_tuning._env_flag``): unset is OFF, ``"0"`` is OFF,
+    """``DISCOPT_SHARED_SERVICE_CUTS`` (default ON since #2591's graduation panel,
+    performance-plan §163; ``"0"`` is the opt-out). Read like every other
+    ``DISCOPT_*`` gate (``solver_tuning._env_flag``): unset is ON, ``"0"`` is OFF,
     any other value is ON. It used to accept only ``1/true/yes/on`` and read
     anything else silently as OFF (#2598 review)."""
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag(FLAG, default=False)
+    return _env_flag(FLAG, default=True)
 
 
 @dataclass(frozen=True)
@@ -355,6 +357,11 @@ def find_groups(model: Any) -> tuple[list[Group], tuple, ServiceReport]:
     """The shared-service groups of ``model`` (module docstring's premises)."""
     rep = ServiceReport()
     cols, isint, isbin, lb, ub = _bh._flat_columns(model)
+    if not isbin.any():
+        # A group needs a packing row over binaries: with no binary column there is
+        # none, so do not build the model's repr to look for one.
+        rep.skipped["no_binary"] += 1
+        return [], (cols, lb, ub), rep
     rows = _bh._linear_rows(model, len(cols))
     if rows is None:
         rep.skipped["no_repr"] += 1
@@ -378,6 +385,10 @@ def find_groups(model: Any) -> tuple[list[Group], tuple, ServiceReport]:
     for con in model._constraints:
         if not off:
             break
+        if not isinstance(con, Constraint):
+            # A GDP disjunction (``_DisjunctiveConstraint``) or another structured
+            # entry: not an algebraic row, so not a capacity.
+            continue
         cap = _capacity(con, col_index, isint, isbin)
         if cap is not None and cap.t in off:
             caps[cap.t].append(cap)

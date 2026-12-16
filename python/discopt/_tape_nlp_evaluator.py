@@ -399,6 +399,8 @@ class TapeNLPEvaluator:
         if model._objective is None:
             raise ValueError("Model has no objective set.")
         self._gauss_newton_requested = bool(getattr(model, "_gauss_newton_hessian", False))
+        # ``solve(gauss_newton="auto")`` (#2603): a decline is expected, log at INFO.
+        self._gauss_newton_auto = bool(getattr(model, "_gauss_newton_auto", False))
         # `_build` re-runs whenever a `Parameter.value` moves, which in a fitting
         # loop is every iteration; warn once per evaluator, not once per rebuild.
         self._gn_decline_logged = False
@@ -830,7 +832,10 @@ class TapeNLPEvaluator:
         if self._gn_decline_logged:
             return
         self._gn_decline_logged = True
-        logger.warning(message)
+        if self._gauss_newton_auto:
+            logger.info(message)
+        else:
+            logger.warning(message)
 
     def _new_problem(self) -> Any:
         """``(main, residual_or_None)``. The pair is built and cached together so

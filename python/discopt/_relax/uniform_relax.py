@@ -2143,7 +2143,7 @@ class _Builder:
         # node relaxed to one aux column, so it is asked for only then. It adds no
         # column or row, so asking after ``_rep_impl`` changes nothing else. Asked of
         # every node it was 6.9 s of a 12.1 s profiled spec build on
-        # gastrans582_cool12 (8171 calls; ``performance-plan.md`` section 163).
+        # gastrans582_cool12 (8171 calls; ``performance-plan.md`` section 164).
         if ask_lift and out.const == 0.0 and len(out.coeffs) == 1:
             # The node is one atom's aux (``sqrt(sum of squares)``); a sum the cold
             # build lifts is relaxed term by term here, by its own terms.

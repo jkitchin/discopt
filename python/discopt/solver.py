@@ -12990,7 +12990,9 @@ def _classify_model_convexity(
     of ``time_limit``, set by ``solve_model``): if the per-constraint walk would
     overrun that budget it is abandoned and the model is reported as
     convexity-unknown, which routes to the sound spatial Branch and Bound. This
-    keeps a tight ``time_limit`` from being blown by classification alone.
+    keeps a tight ``time_limit`` from being blown by classification alone. A walk
+    that reaches the deadline after some part was already unproven reports
+    "not convex" instead, the verdict a full walk would give (#2600).
 
     That per-call budget alone does not bound the *solve*, because the memo is keyed
     to a model object and a reformulation produces a new one: each classification
@@ -18386,7 +18388,7 @@ _LP_DIVE_CONCURRENT_END = 0.85
 #: OBBT threads of a dive that runs beside the phase: one core is left to the phase.
 _LP_DIVE_CONCURRENT_THREADS = 3
 #: ``lp_dive`` settings of a dive that runs beside the phase. Measured on the 10
-#: gastrans582 instances of #2595 in 30 s solves, two reps each (section 163): with
+#: gastrans582 instances of #2595 in 30 s solves, two reps each (section 164): with
 #: ``lp_dive``'s defaults (OBBT share 0.35, a 10 s cap per completion attempt) one
 #: OBBT round fit and no instance had a point in both reps; with these, 4 did. A
 #: completion that converged took 1-3 s per attempt there, and the ones that ran to
@@ -23032,11 +23034,25 @@ def solve_model(
         # and how every collocation model with a control ran without any of
         # them for as long as `u[:, None]` was unconvertible (#1516). So it is a
         # WARNING, not a debug line: the solve still proceeds, but visibly.
-        logger.warning(
-            "Rust model repr unavailable — FBBT/presolve disabled: %s: %s",
-            type(exc).__name__,
-            exc,
-        )
+        #
+        # Except for an opaque ``dm.custom`` node, where it is the documented
+        # behavior (``CustomCall``: "Rust presolve/FBBT does not run on a hidden
+        # model") rather than a lost capability, and a WARNING on every solve of
+        # such a model is noise (#2603). Both conditions are checked: the model
+        # has a CustomCall *and* that is what the conversion refused on.
+        if "CustomCall" in str(exc) and _model_contains_custom_call(model):
+            logger.info(
+                "Rust model repr unavailable for a model with a dm.custom node "
+                "(expected) — FBBT/presolve disabled: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        else:
+            logger.warning(
+                "Rust model repr unavailable — FBBT/presolve disabled: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
 
     # --- Root presolve: M10 variable elimination + (opt-in) M4+M5
     # polynomial reformulation, then FBBT for bound propagation.
@@ -24126,12 +24142,16 @@ def solve_model(
             # regression).
             return result
 
-    # --- Pure continuous: solve directly only when spatial search was not requested ---
-    if (
-        _pure_continuous
-        and not _pure_continuous_force_spatial
-        and (skip_convex_check or not _pure_continuous_convexity_known)
-    ):
+    # --- Pure continuous: one local NLP, only when the caller asked for it ---
+    # #2600: only ``skip_convex_check=True`` takes this route. A classifier that
+    # abstained (timed out or failed) used to send the model here as well, so a
+    # nonconvex model whose classification overran its ``0.2 * time_limit`` budget
+    # got one local NLP and no dual bound, while the same model under a longer
+    # ``time_limit`` got the spatial B&B and a valid bound (QPLIB_1507: no bound at
+    # T=20, bound -11.33 at T=40). Convexity-unknown now takes the spatial B&B
+    # below, as ``_classify_model_convexity`` documents: sound for every model, and
+    # what a model the classifier refutes already gets.
+    if _pure_continuous and not _pure_continuous_force_spatial and skip_convex_check:
         # #1721: the local NLP runs on the model the user posed, not on its
         # factorable lift. The lift is a relaxation device, and as an NLP it can
         # carry KKT points the source does not have: Rosenbrock's ``w = x0**2``
@@ -24157,19 +24177,18 @@ def solve_model(
             warm_start=warm_start,
             pinned_out=_cont_pinned,
         )
-        # A local NLP on a model we could NOT certify convex (classification
-        # failed/timed out, leaving convexity unknown) is best-effort only. If it
-        # errors outright (e.g. the NLP backend failed on a large/ill-conditioned
-        # problem), don't surface a bare status="error": fall through to the sound
-        # spatial McCormick B&B below, which returns a valid bound / feasible point
-        # under the time limit. The user-requested skip_convex_check path keeps its
-        # local-only result on any non-error status. (issue #266)
+        # A local NLP on a model whose convexity was not checked is best-effort
+        # only. If it errors outright (e.g. the NLP backend failed on a
+        # large/ill-conditioned problem), don't surface a bare status="error": fall
+        # through to the sound spatial McCormick B&B below, which returns a valid
+        # bound / feasible point under the time limit. Any non-error status is
+        # returned as the local-only result the caller asked for. (issue #266)
         if _cont_result.status != "error":
-            # C-33/SC-1 (P0, DEFAULT path): reaching this fallback means convexity
-            # was NOT established — either the user set skip_convex_check, or the
-            # classifier abstained (`not _pure_continuous_convexity_known`). The
-            # KNOWN-convex case already returned via the convex fast path above
-            # (line ~3745), so a *convex* certificate can never be lost here.
+            # C-33/SC-1 (P0): reaching this route means convexity was NOT
+            # established -- the user set skip_convex_check (#2600: a classifier
+            # abstention no longer comes here). The KNOWN-convex case already
+            # returned via the convex fast path above, so a *convex* certificate
+            # can never be lost here.
             # On a nonconvex model the single NLP finds only a LOCAL optimum, which
             # is not global — emitting it with gap_certified=True (and bound set to
             # the local objective) is a FALSE optimality certificate (a nonconvex
@@ -24184,13 +24203,8 @@ def solve_model(
             # was built, so the "relaxation layer could not bound" diagnostic would
             # misdescribe it (``Model.solve`` reads the prefix).
             _declare_route(
-                f"local-nlp: single {nlp_solver} local NLP solve ("
-                + (
-                    "skip_convex_check=True"
-                    if skip_convex_check
-                    else "convexity could not be established"
-                )
-                + "; no dual bound by design)"
+                f"local-nlp: single {nlp_solver} local NLP solve "
+                "(skip_convex_check=True; no dual bound by design)"
             )
             # #2366: the same "no strict interior" report as ``solver="pounce"``'s
             # NLP arm, on this route's backend (Ipopt included). Report only: this
@@ -24214,7 +24228,7 @@ def solve_model(
                 )
             return _withhold_local_optimality_certificate(_cont_result)
         logger.info(
-            "Local NLP on convexity-unknown continuous model returned error; "
+            "Local NLP (skip_convex_check=True) returned error; "
             "falling back to spatial Branch-and-Bound (issue #266)"
         )
 
