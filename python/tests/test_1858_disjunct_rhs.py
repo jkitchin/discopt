@@ -320,10 +320,27 @@ def test_seed41_raw_model_refused():
         _battery_model(41, raw=True)
 
 
+SEED41_OPT = 0.458385
+
+
 @pytest.mark.parametrize("method", ["big-m", "hull", "mbigm"])
 def test_seed41_normalized_twin(method):
     # Same rows written with the operators: all three lowerings agree on 0.45839,
-    # the optimum the issue reports for this instance.
-    r = _solve(_battery_model(41, raw=False), method)
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(0.458385, abs=1e-4)
+    # the optimum the issue reports for this instance. Each finds it, and none
+    # proves a bound above it.
+    #
+    # A node budget, not a wall clock (CLAUDE.md, #2089). The hull tree is long: by
+    # node 20 it holds the optimum and a bound of 0.4583285, a gap of 1.24e-4 against
+    # the 1e-4 tolerance, and closing that last 2e-5 is the rest of the search, whose
+    # length swings with the last digits of the node NLPs. Measured 2026-12-16: 171
+    # nodes (22 s) on pounce 0.20.0, 743 nodes (134 s) on pounce main at 000315e,
+    # whose gh#1366 slack re-anchoring moves NLP points by ~3e-7; the 60 s limit this
+    # test had then failed CI on every run. At 20 nodes both pounces give the same
+    # incumbent and bound, in ~6 s. big-m and mbigm certify at 7 nodes.
+    m = _battery_model(41, raw=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = m.solve(gdp_method=method, max_nodes=20, deterministic=True, time_limit=100)
+    assert r.objective == pytest.approx(SEED41_OPT, abs=1e-4)
+    assert r.bound <= SEED41_OPT + 1e-6
+    assert r.status == ("node_limit" if method == "hull" else "optimal"), r.status
