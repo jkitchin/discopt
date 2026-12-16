@@ -1858,7 +1858,7 @@ def build_spatial_kernel_spec(
             # node LP only while violated or binding (``SpatialTreeConfig::cut_pool_rows``).
             **(
                 {"cut_pool_rows": n_cycle_rows, "cut_pool_rounds": _cycle_cuts.POOL_ROUNDS}
-                if n_cycle_rows and _cycle_cuts.kernel_cycle_pool_enabled()
+                if n_cycle_rows
                 else {}
             ),
             **_obj_floor_kw(
