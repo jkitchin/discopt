@@ -23084,7 +23084,7 @@ the same assignment: 61 nodes in 0.47 s, presolved to 890 variables and
 (0.12 s of LP in all). Our iterations cost 10x SCIP's and we take 4x as
 many: the gap is the LP's size first, Python plumbing second.
 
-Correction to §159's SCIP knockouts as read in #2595: "presolve is not the
+Correction to #2595's SCIP knockouts: "presolve is not the
 lever" holds for node COUNT (SCIP refutes with aggregation off at similar
 counts); it is wrong for the cost of a node, where presolve shrinks the
 LP 14x in rows.
@@ -23122,3 +23122,77 @@ What is left of the size gap: the envelope rows, which SCIP adds as
 outer-approximation cuts only where the LP point violates them, and the
 equality rows written twice (one ranged row in HiGHS would do, up to ~2.7k
 rows).
+
+## 163. #2595: the LP dive's time budget; the dive beside the phase (2026-12-16)
+
+**Falsified first: lazy envelope rows.** Hypothesis: few envelope rows are
+needed at a refuter node, so a lazy-envelope LP is much smaller. The
+refuter's node LP has a zero objective, so "tight" or "binding" means only
+the vertex HiGHS landed on; a lazy loop is the real test. On cool12's
+node LP (5243 columns, 6447 fixed and 10536 envelope rows), adding
+violated envelope rows until none is left keeps 74% of the envelope rows,
+cuts total rows only 16%, and is 6.6x slower than the full LP.
+Not built. A zero objective is not a node-count lever either: three random
++-1 objectives and +1 or -1 on the aux columns moved the nodes to refute
+cold17 from 63 to 119-380 and cool12 from 214 to 72-201: no winner.
+
+**Where the 30 s went.** `lp_dive` was default OFF and, when on, ran after
+the heuristics-first phase and its extension (up to 70% of the limit): it
+started at about 21 s. Before the dive: the kernel spec
+build 4.1-5.7 s and two OBBT rounds 15-20 s. The nine "infeasible
+assignments" of #2595's refuter table were captured under an OBBT cut short
+at its share; with the full OBBT, cool12's first assignment is feasible.
+
+**Ceiling.** With the spec and the full two-round OBBT box served from a
+capture, the dive alone reached a verified point within 12 s on 5 of 10
+instances in both reps (cool12, warm15, mild11, cold13_95, mild11_95;
+6.6-11.5 s). With one OBBT round, 3 of 10, a different 3: the second round
+helps on balance and is not monotone. The misses failed on one completion
+NLP; SCIP proves each of those assignments infeasible (1.5-2.6 s). Each
+attempt there ran to its 10 s cap, at about 60 ms an Ipopt iteration.
+
+**Built.**
+
+1. *Ranged equality rows.* The kernel states a linear equality as two
+   fixed `<=` rows; `_KernelNodeLP.lp` drops the exact negation and gives
+   the first a `row_lower`. 1612 rows fewer on cool12 (16923).
+2. *Greedy OBBT order* (Gleixner et al. 2017; SCIP's `prop/obbt`): next,
+   the open bound nearest the last LP point, relative to its width.
+   With 1 and 2, two rounds on cool12 took 9.2 s against 21.3 s in one
+   run (16.3-16.8 s in two others), every bound within 2e-7 of the old
+   order's. Primal simplex on top reached 7.0 s but left an LP unsolved;
+   not taken.
+3. *Lazy lift certificate.* The spec build's real-box pass asked
+   `_lift_certificate` (a DCP walk, then an interval Hessian) of every
+   node; its answer matters only for a node relaxed to one aux column,
+   so it is now asked only then. Spec build 4.4-4.6 -> 2.7-2.9 s on cool12
+   and mild11; the spec is identical, array for array, on all 74 in-repo
+   corpus instances (40 build one) against main. Bound-neutral.
+4. *The dive beside the phase.* `Model.solve` starts `lp_dive` on a clone
+   in a thread with the heuristics-first phase (`DISCOPT_LP_DIVE_CONCURRENT`,
+   default ON), ending by 85% of the limit, 3 OBBT threads. A stop event
+   (`lp_dive`, `search`, `obbt_round`) ends it when the phase finds a
+   point; otherwise its point is re-verified on the declared model.
+   Under contention the spec build takes about 4.6 s, not 2.8 s
+   (the GIL).
+
+**Measured, 30 s `Model.solve`, the 10 gastrans582 instances, 2 reps,
+interleaved.** Concurrent dive with `lp_dive`'s defaults (OBBT share 0.35,
+10 s per completion attempt): no instance has a point in both reps. With
+OBBT share 0.5 and 4 s per attempt: warm15, mild11,
+cold13_95 and mild11_95 have a verified point in both reps, each certified
+optimal (zero objective); before, 0. Those settings are the concurrent
+dive's (`_LP_DIVE_CONCURRENT_KW`). Standalone at 27 s the dive finds 6 of
+10 (share 0.5).
+
+**Graduation panel** (in-repo corpus, 30 s, the 62 instances with integer
+columns, dive on vs off, interleaved): 0 incorrect, every point verified,
+certified 50 = 50, points 59 vs 60, total wall 499 vs 500 s. The one point
+lost, bchoco07's, was found in 0 of 3 reruns of either arm. `lp_dive`
+graduated default ON (`DISCOPT_HEUR_LP_DIVE=off` opts out).
+
+**Left on #2595.** cool12, cold17_95 and cool14_95: the refuter leaves an
+infeasible assignment open at its 60-node cap and the completion NLP
+spends its attempts on it. warm15_95, warm31_95, freezing30_95: a point in
+one rep of two. beuster and nuclear49 share nothing with this class
+(nuclear49's SCIP point is at 30.00 s).

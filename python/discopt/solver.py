@@ -18321,10 +18321,11 @@ def _lp_dive_point(
     """Run :func:`discopt.heuristics.lp_dive` when the heuristics-first phase found
     no point (#2491); ``(x_flat, model_objective, "lp_dive")`` or ``None``.
 
-    Default OFF (``DISCOPT_HEUR_LP_DIVE``, :data:`solver_tuning.DEFAULT_OFF_HEURISTICS`)
-    pending its section 5 panel. Only for models with integer columns. Its budget is
-    ``_LP_DIVE_FRAC`` of the time left, published as the solve deadline for its
-    duration, as :func:`_heur_first_point` publishes the phase's. A point is
+    Default ON since its section 5 panel (#2595; ``DISCOPT_HEUR_LP_DIVE=off`` opts
+    out); this after-the-phase call runs only under ``DISCOPT_LP_DIVE_CONCURRENT=0``
+    or where :func:`_start_concurrent_lp_dive` declines. Only for models with integer
+    columns. Its budget is ``_LP_DIVE_FRAC`` of the time left, published as the solve
+    deadline for its duration, as :func:`_heur_first_point` publishes the phase's. A point is
     returned only if it passed the heuristic's ``verify_point`` gate.
     """
     from discopt.solver_tuning import current as _current_tuning
@@ -18395,7 +18396,7 @@ _LP_DIVE_CONCURRENT_KW = {"obbt_share": 0.5, "nlp_cap": 4.0}
 
 def _lp_dive_concurrent_enabled() -> bool:
     """``DISCOPT_LP_DIVE_CONCURRENT`` (#2595), read at call time. ON (the default):
-    when the LP dive runs at all (``DISCOPT_HEUR_LP_DIVE``, itself default OFF), it
+    when the LP dive runs at all (``DISCOPT_HEUR_LP_DIVE``, default ON), it
     starts with the heuristics-first phase, on a clone of the model in a background
     thread, instead of after the phase ends. On gastrans582 the dive alone needs
     19-25 s at 27 s (spec 3 s, two OBBT rounds 8-11 s, dive and completion), and run
@@ -18482,7 +18483,9 @@ def _start_concurrent_lp_dive(
         return None
     if _max_expr_node_count(model) > _DEEP_SOLVE_DEPTH_GATE:
         return None
-    budget = float(t_solve0) + _LP_DIVE_CONCURRENT_END * float(time_limit) - time.perf_counter()
+    # A role-2 carve (#1153): saturated, so a larger time limit goes to the search.
+    window = _role2_saturate(_LP_DIVE_CONCURRENT_END * float(time_limit), _LP_DIVE_CONCURRENT_END)
+    budget = float(t_solve0) + window - time.perf_counter()
     if not np.isfinite(budget) or budget <= 1.0:
         return None
     return _ConcurrentLpDive(model, budget)

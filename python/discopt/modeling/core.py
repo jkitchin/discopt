@@ -12528,7 +12528,7 @@ class Model:
                         )
 
                         # #2595: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``, default
-                        # OFF) starts beside the phase, on a clone, when it runs at all
+                        # ON) starts beside the phase, on a clone, when it runs at all
                         # (``DISCOPT_LP_DIVE_CONCURRENT``); its point is used exactly
                         # as the phase's would be, and only when the phase found none.
                         _dive = _start_concurrent_lp_dive(self, time_limit, _t_solve0)

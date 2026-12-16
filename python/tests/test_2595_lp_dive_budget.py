@@ -283,7 +283,7 @@ def test_concurrent_dive_is_cancelled_when_the_phase_finds_a_point(monkeypatch):
 def test_concurrent_gate_is_off_without_the_dive(monkeypatch):
     import discopt.solver as S
 
-    monkeypatch.delenv("DISCOPT_HEUR_LP_DIVE", raising=False)
+    monkeypatch.setenv("DISCOPT_HEUR_LP_DIVE", "off")
     assert S._start_concurrent_lp_dive(_model(), 30.0, time.perf_counter()) is None
     monkeypatch.setenv("DISCOPT_HEUR_LP_DIVE", "on")
     monkeypatch.setenv("DISCOPT_LP_DIVE_CONCURRENT", "0")
