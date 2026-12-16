@@ -276,9 +276,7 @@ def cmd_run(a) -> int:
                     if "error" not in res:
                         want_bit = 0 if arm == "on" else BIT
                         bad = [v for v in res["rule_off_seen"] if (v & BIT) != want_bit]
-                        # An LP never reaches the MILP options (no mask, the arms are the
-                        # same solve); a generated model is always a MILP and must get one.
-                        if not res["rule_off_seen"] and it["suite"] == "spp":
+                        if not res["rule_off_seen"]:
                             raise SystemExit(f"{it['name']} {arm}: HiGHS was handed no mask")
                         if bad:
                             raise SystemExit(f"{it['name']} {arm}: HiGHS got {bad}")
