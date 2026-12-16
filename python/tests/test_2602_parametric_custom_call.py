@@ -167,3 +167,25 @@ def test_deep_chain_does_not_recurse():
         expr = expr + x * p
     fn = compile_expression(expr, m)
     np.testing.assert_allclose(float(fn(jnp.array([0.5]), flatten_params(m))), 5001.0)
+
+
+@pytest.mark.parametrize(
+    "value,index",
+    [(2.5, None), ([2.5], 0), ([2.5], None), ([2.5, -1.0], 1), ([[2.5, 0.0], [1.0, 3.0]], (1, 1))],
+    ids=["scalar", "shape1-indexed", "shape1-whole", "vector-indexed", "matrix-indexed"],
+)
+def test_parameter_shape_matches_nlp_compiler(value, index):
+    """A parameter keeps the shape the NLP compiler gives it (review of #2607).
+
+    A size-1 parameter of shape ``(1,)`` used to collapse to a scalar here, so
+    ``p[0]`` worked on the NLP path and raised ``IndexError`` on this one.
+    """
+    m = dm.Model("pshape")
+    x = m.continuous("x", lb=0.0, ub=4.0)
+    p = m.parameter("p", value=value)
+    expr = x * (p if index is None else p[index])
+    xv = jnp.array([2.0])
+    got = compile_expression(expr, m)(xv, flatten_params(m))
+    want = nlp_compile(expr, m)(xv)
+    assert jnp.shape(got) == jnp.shape(want)
+    np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=0, atol=0)

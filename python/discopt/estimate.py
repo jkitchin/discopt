@@ -250,6 +250,26 @@ class EstimationResult:
 # ─────────────────────────────────────────────────────────────
 
 
+def _initial_solution_from_guess(em: ExperimentModel, guess: dict[str, Any]) -> dict:
+    """Map ``{parameter name: value}`` to ``solve(initial_solution=...)`` form (#2601).
+
+    Names that are not unknown parameters are ``create_model`` options and are
+    skipped. A scalar value for an array parameter is broadcast to its shape.
+    Values outside the parameter's bounds are not clamped here:
+    :func:`~discopt.warm_start.validate_initial_solution` clamps them with a warning.
+    """
+    start: dict = {}
+    for name, value in guess.items():
+        var = em.unknown_parameters.get(name)
+        if var is None:
+            continue
+        val = np.asarray(value, dtype=np.float64)
+        if var.shape and val.ndim == 0:
+            val = np.full(var.shape, float(val))
+        start[var] = val
+    return start
+
+
 def estimate_parameters(
     experiment: Experiment,
     data: dict[str, Union[float, np.ndarray]],
@@ -281,7 +301,11 @@ def estimate_parameters(
         from the ExperimentModel. Scalar or 1-D array values.
     initial_guess : dict[str, float], optional
         Starting values for unknown parameters. Passed as kwargs to
-        ``experiment.create_model()``.
+        ``experiment.create_model()``, and, for names that are unknown
+        parameters, as the solve's ``initial_solution`` (values outside a
+        parameter's bounds are clamped with a warning). An
+        ``initial_solution`` or ``warm_start`` in ``solver_options`` takes
+        precedence.
     fixed_parameters : dict[str, float], optional
         Parameters to hold fixed during the estimation. After
         ``create_model``, the variable's lower and upper bounds are both
@@ -391,6 +415,17 @@ def estimate_parameters(
     if user_options.get("solver", effective_solver_options.get("solver")) != "pounce":
         effective_solver_options["skip_convex_check"] = True
     effective_solver_options.update(user_options)
+    # Start the solve at the caller's guess (#2601). ``create_model`` receives the
+    # guess as kwargs, but nothing there reaches the solver: ``Model.initial_point``
+    # is not read on the solve path (#1225), and an experiment has no way to pass
+    # ``initial_solution`` itself. A caller's own ``initial_solution`` or
+    # ``warm_start`` wins (solve() refuses both at once).
+    if not (
+        "initial_solution" in effective_solver_options or "warm_start" in effective_solver_options
+    ):
+        start = _initial_solution_from_guess(em, kwargs)
+        if start:
+            effective_solver_options["initial_solution"] = start
     solve_out = em.model.solve(**effective_solver_options)
     # solve() returns SolveResult (not streaming iterator) by default
     result: dm.SolveResult = solve_out  # type: ignore[assignment]
