@@ -279,6 +279,25 @@ pub struct MilpDebugState<'a> {
     pub batch_best_x: Option<&'a [f64]>,
 }
 
+/// A hook adapter for a search whose certificate is withdrawn on return (#1296):
+/// the inner hook sees no dual bound (`-inf`) and no gap (`inf`), so nothing it
+/// does can rest on a bound the result itself refuses (#2591).
+struct UncertifiedHook<'h> {
+    inner: &'h dyn MilpDebugHook,
+}
+
+impl MilpDebugHook for UncertifiedHook<'_> {
+    fn checkpoint(&self, state: &MilpDebugState<'_>) -> MilpDebugControl {
+        let masked = MilpDebugState {
+            bound: f64::NEG_INFINITY,
+            gap: f64::INFINITY,
+            batch_best_bound: None,
+            ..*state
+        };
+        self.inner.checkpoint(&masked)
+    }
+}
+
 /// What a debug hook tells the search to do after a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MilpDebugControl {
@@ -6602,7 +6621,19 @@ pub fn solve_milp_node_hooked(
     let l = prep.l.as_deref().unwrap_or(l);
     let u = prep.u.as_deref().unwrap_or(u);
     let (n_relaxed, unscalable) = (prep.n_relaxed, prep.unscalable);
+    let cutoff_obj = prep.cutoff_obj;
     let n_relaxed_masked = prep.n_relaxed_masked;
+    // #2591: the certificate of an unscalable solve is withdrawn when it returns,
+    // so the bound its check-ins carry is no proof either. Without this a caller
+    // that stops on a check-in (the OA route's early exit) certified the bound
+    // the final result refuses: measured on an sssd15-06persp master, check-in
+    // 539963.25 against the true optimum's 539635.54.
+    let uncertified_hook = hook.map(|inner| UncertifiedHook { inner });
+    let hook: Option<&dyn MilpDebugHook> = if unscalable {
+        uncertified_hook.as_ref().map(|h| h as &dyn MilpDebugHook)
+    } else {
+        hook
+    };
     // Gap plan §12.34: MILP presolve at the top level, no callbacks.
     // The caller's `presolve: false` covers MILP presolve; a seeded incumbent is in
     // the original columns and is not carried into the reduced problem, so a seeded
@@ -6647,6 +6678,7 @@ pub fn solve_milp_node_hooked(
                 }
                 withdraw_certificate(&mut res);
             }
+            settle_cutoff(&mut res, cutoff_obj, obj_const);
             return res;
         }
     }
@@ -6688,6 +6720,7 @@ pub fn solve_milp_node_hooked(
         }
         withdraw_certificate(&mut res);
     }
+    settle_cutoff(&mut res, cutoff_obj, obj_const);
     res
 }
 
@@ -8423,6 +8456,109 @@ fn has_unscalable_tiny_entry(
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests pin `DISCOPT_MILP_NOISE_RELAX_CUTOFF` without touching the process
+    /// environment (tests run in parallel).
+    static FORCE_NOISE_RELAX_CUTOFF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DISCOPT_MILP_NOISE_RELAX_CUTOFF` (read per call, garbage refused): whether the
+/// #2107 noise relaxation may measure a noise entry's reach over the box implied
+/// under a seeded incumbent's cutoff (see [`cutoff_gate_box`]). **Default OFF**
+/// (bound-changing, CLAUDE.md section 5) until its corpus panel;
+/// flag-retirement audit row.
+fn noise_relax_cutoff_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_NOISE_RELAX_CUTOFF.with(|f| f.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_MILP_NOISE_RELAX_CUTOFF") {
+        Err(_) => false,
+        Ok(v) => {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" | "" => false,
+                other => {
+                    panic!("DISCOPT_MILP_NOISE_RELAX_CUTOFF={other:?} is not recognized (expected 1 or 0)")
+                }
+            }
+        }
+    }
+}
+
+/// The box FBBT implies from the rows plus the cutoff `c x <= U` of a seeded
+/// incumbent, intersected with `(gl, gu)`; `None` without a seed that validates
+/// on these rows, or when the box comes out empty (#2591).
+///
+/// **Why it is a sound reach for [`relax_noise_entries`].** A relaxation built
+/// over this box keeps every point of the original that lies in it, at the same
+/// objective. Every original feasible point with `c x <= U` lies in it (FBBT is
+/// outward-rounded, the cutoff rhs is rounded up and widened). A point with
+/// `c x > U` cannot beat the seed, which the driver re-validates and keeps as the
+/// incumbent, so no claim the search makes about points below `U` loses one.
+///
+/// **What it replaces.** `DISCOPT_MILP_TINY_ENTRY_CUTOFF` re-tested the #1296
+/// gate over this box after the search and kept the certificate when the gate
+/// passed; it never removed the entry. That was unsound and is retired: on the
+/// sssd15-06persp OA master (-5.55e-17 in an OA tangent on the open service
+/// column `s`) the true optimum violates the row by 1.3e-17 in exact arithmetic,
+/// and the engine's outward-rounded but exact propagation divides that by the
+/// entry, deriving `s >= 0.92` against `s* = 0.69`. The search certified
+/// 539963.25 against a true optimum of 539635.47. A gate that is passed is not an
+/// entry that is gone; relaxing it removes the amplifier and widens the slack by
+/// the entry's whole effect, which the true optimum's 1.3e-17 fits inside.
+#[allow(clippy::too_many_arguments)]
+fn cutoff_gate_box(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &MilpOptions,
+    gl: &[f64],
+    gu: &[f64],
+) -> Option<(Vec<f64>, Vec<f64>, f64)> {
+    let seed = opts.initial_incumbent.as_ref()?;
+    let ns = opts.n_struct.min(n);
+    let mut is_int = vec![false; n];
+    for &j in &opts.integer_cols {
+        if j < ns {
+            is_int[j] = true;
+        }
+    }
+    let (_, sobj) = validate_seed_incumbent(seed, ns, &is_int, csc, b, c, l, u, m, n)?;
+    if !sobj.is_finite() {
+        return None;
+    }
+    // Widened past the recomputed value's rounding: only ever a larger box.
+    let rhs = add_up(sobj, 1e-9 * sobj.abs().max(1.0));
+    let mut w = c.to_vec();
+    w.resize(n, 0.0);
+    let pr = fbbt_rows_with_row(
+        csc,
+        m,
+        n,
+        l,
+        u,
+        b,
+        &is_int,
+        opts.simplex.tol,
+        Some((&w, rhs)),
+    );
+    if pr.infeasible {
+        return None;
+    }
+    let bl: Vec<f64> = (0..n).map(|j| pr.l[j].max(gl[j])).collect();
+    let bu: Vec<f64> = (0..n).map(|j| pr.u[j].min(gu[j])).collect();
+    if (0..n).any(|j| bl[j] > bu[j]) {
+        return None;
+    }
+    Some((bl, bu, rhs))
+}
+
 /// Row movement a noise-floor entry may cause before it withdraws a certificate:
 /// the node LP's own primal feasibility scale.
 const TINY_ENTRY_ROW_TOL: f64 = 1e-9;
@@ -8731,6 +8867,11 @@ pub fn milp_presolve_verdict(
     let mut o = opts.clone();
     o.presolve = true;
     let prep = prepare_entry(csc, m, n, c, l, u, b, &o);
+    if prep.cutoff_obj.is_some() {
+        // A box relaxed over a seed's cutoff bounds only points below it: its
+        // emptiness is no infeasibility proof (see `settle_cutoff`).
+        return false;
+    }
     let l = prep.l.as_deref().unwrap_or(l);
     let u = prep.u.as_deref().unwrap_or(u);
     let ns = o.n_struct;
@@ -8754,6 +8895,12 @@ struct PreparedEntry {
     n_relaxed: u64,
     n_relaxed_masked: u64,
     unscalable: bool,
+    /// The cutoff `U` (structural objective, `obj_const` excluded) of the box the
+    /// noise entries were relaxed over (`DISCOPT_MILP_NOISE_RELAX_CUTOFF`), or
+    /// `None`. The relaxation keeps every point with `c x <= U` and nothing
+    /// above it, so the result is a certificate only if the search ends with an
+    /// incumbent at or below `U` (`settle_cutoff`).
+    cutoff_obj: Option<f64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8767,10 +8914,55 @@ fn prepare_entry(
     b: &[f64],
     opts: &MilpOptions,
 ) -> PreparedEntry {
+    let plain = prepare_entry_over(csc_w.clone(), m, n, c, l, u, b, opts, false);
+    // #2591: an entry the gate still withdraws on may be settled over the box a
+    // seeded incumbent's cutoff implies (`cutoff_gate_box`); a solve the gate
+    // passes is left exactly as it was.
+    if !plain.unscalable || !noise_relax_enabled() || !noise_relax_cutoff_enabled() {
+        return plain;
+    }
+    let cut = prepare_entry_over(csc_w, m, n, c, l, u, b, opts, true);
+    if cut.unscalable {
+        return plain;
+    }
+    if MILP_DEPTH.with(|d| d.get()) == 0 {
+        crate::profile::incr(crate::profile::Ctr::MilpNoiseRelaxCutoff);
+    }
+    cut
+}
+
+/// [`prepare_entry`] over the rows' implied box, or (`cutoff`) that box cut down
+/// by the seeded incumbent's cutoff ([`cutoff_gate_box`]).
+#[allow(clippy::too_many_arguments)]
+fn prepare_entry_over(
+    csc_w: SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &MilpOptions,
+    cutoff: bool,
+) -> PreparedEntry {
     // #1296: decided on the caller's rows, before any cut changes them, over the
     // box those rows imply (#2107; see `tiny_entry_gate_box`).
+    let mut cutoff_obj: Option<f64> = None;
+    let mut box_of = |csc: &SparseCols, l: &[f64], u: &[f64]| {
+        let (gl, gu) = tiny_entry_gate_box(csc, m, n, l, u, b, opts);
+        if !cutoff {
+            return (gl, gu);
+        }
+        match cutoff_gate_box(csc, m, n, c, l, u, b, opts, &gl, &gu) {
+            Some((bl, bu, rhs)) => {
+                cutoff_obj = Some(rhs);
+                (bl, bu)
+            }
+            None => (gl, gu),
+        }
+    };
     let (mut gate_l, mut gate_u) = if noise_relax_enabled() {
-        tiny_entry_gate_box(&csc_w, m, n, l, u, b, opts)
+        box_of(&csc_w, l, u)
     } else {
         (l.to_vec(), u.to_vec())
     };
@@ -8786,10 +8978,22 @@ fn prepare_entry(
             n_relaxed = r.relaxed as u64;
             n_relaxed_masked = r.relaxed_by_mask as u64;
             csc_w = r.csc;
-            (gate_l, gate_u) = tiny_entry_gate_box(&csc_w, m, n, &r.l, &r.u, b, opts);
+            (gate_l, gate_u) = if cutoff {
+                // #2598 review: the cutoff box may only help RELAX an entry. An
+                // entry left in the matrix is judged over the rows' own box, as
+                // without the flag: passing the gate over the narrower cutoff box
+                // is the retired DISCOPT_MILP_TINY_ENTRY_CUTOFF mechanism.
+                tiny_entry_gate_box(&csc_w, m, n, &r.l, &r.u, b, opts)
+            } else {
+                box_of(&csc_w, &r.l, &r.u)
+            };
             l_relaxed = Some(r.l);
             u_relaxed = Some(r.u);
         }
+    }
+    if cutoff && l_relaxed.is_none() {
+        // Nothing was relaxed over the cutoff box: judge over the rows' own box.
+        (gate_l, gate_u) = tiny_entry_gate_box(&csc_w, m, n, l, u, b, opts);
     }
     let unscalable = has_unscalable_tiny_entry(&csc_w, m, n, &gate_l, &gate_u, b);
     PreparedEntry {
@@ -8799,6 +9003,31 @@ fn prepare_entry(
         n_relaxed,
         n_relaxed_masked,
         unscalable,
+        cutoff_obj: if cutoff && n_relaxed > 0 {
+            cutoff_obj
+        } else {
+            None
+        },
+    }
+}
+
+/// `DISCOPT_MILP_NOISE_RELAX_CUTOFF` (#2598 review): the relaxation over the
+/// cutoff box keeps the original's points with `c x <= U` only. That is a
+/// certificate when the search ends with an incumbent at or below `U` (the
+/// seed, or a better point). The search may end without one when a lazy hook
+/// vetoes the seed: then the optimum may lie above `U`, outside the box, and the
+/// bound or an infeasible verdict says nothing about it.
+fn settle_cutoff(res: &mut MilpResult, cutoff_obj: Option<f64>, obj_const: f64) {
+    let Some(u) = cutoff_obj else { return };
+    let kept = matches!(res.status, MilpStatus::Optimal | MilpStatus::Feasible)
+        && !res.x.is_empty()
+        && res.obj.is_finite()
+        && res.obj - obj_const <= add_up(u, 1e-9 * u.abs().max(1.0));
+    if !kept {
+        if MILP_DEPTH.with(|d| d.get()) == 0 {
+            crate::profile::incr(crate::profile::Ctr::MilpNoiseRelaxCutoffWithdrawn);
+        }
+        withdraw_certificate(res);
     }
 }
 
@@ -27417,6 +27646,283 @@ mod relaxable_rows_2223 {
             None,
             None,
         );
+    }
+}
+
+/// #2591 (`DISCOPT_MILP_NOISE_RELAX_CUTOFF`): the #2107 noise relaxation measured
+/// over a seeded incumbent's cutoff box. Every test pins the arm with the
+/// thread-local override and asserts the decertification / cutoff counters
+/// (CLAUDE.md section 6).
+#[cfg(test)]
+mod noise_relax_cutoff_2591 {
+    use super::relaxable_rows_2223::opts;
+    use super::*;
+    use crate::lp::simplex::sparse::SparseCols;
+
+    struct Pin;
+    impl Pin {
+        fn set(on: bool) -> Self {
+            FORCE_NOISE_RELAX_CUTOFF.with(|f| f.set(Some(on)));
+            Pin
+        }
+    }
+    impl Drop for Pin {
+        fn drop(&mut self) {
+            FORCE_NOISE_RELAX_CUTOFF.with(|f| f.set(None));
+        }
+    }
+
+    /// Solve `dense` (columns: structurals then one slack per row) with the arm
+    /// pinned and `seed` as the initial incumbent; returns the result and the
+    /// (decertified, relaxed-over-cutoff) counters.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        on: bool,
+        dense: &[f64],
+        m: usize,
+        n: usize,
+        c: &[f64],
+        l: &[f64],
+        u: &[f64],
+        b: &[f64],
+        ns: usize,
+        ints: Vec<usize>,
+        seed: Option<Vec<f64>>,
+    ) -> (MilpResult, u64, u64) {
+        use crate::profile::{counter, Ctr};
+        let mut o = opts(ns, ints);
+        o.initial_incumbent = seed;
+        let _pin = Pin::set(on);
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        crate::profile::reset();
+        let r = solve_milp_hooked(
+            SparseCols::from_dense(dense, m, n),
+            m,
+            n,
+            c,
+            l,
+            u,
+            b,
+            0.0,
+            &o,
+            None,
+        );
+        let out = (
+            counter(Ctr::MilpTinyEntryDecert),
+            counter(Ctr::MilpNoiseRelaxCutoff),
+        );
+        crate::profile::set_enabled(false);
+        (r, out.0, out.1)
+    }
+
+    /// `min 10 y + s` over `y` binary, `t in [0, 1]`, `s >= 0` open, with
+    /// `t - y - 5.55e-17 s <= -5.08e-17` and `s >= 0.5`: the first row is an OA
+    /// tangent whose partial in `s` (truly zero) and right-hand side (truly zero)
+    /// came out as roundoff, the sssd15-06persp master in miniature. The intended
+    /// optimum `y = t = 0, s = 0.5` violates that row by 2.3e-17 in exact
+    /// arithmetic, and exact propagation through the entry turns that into
+    /// `s >= 0.915`. Seed: `y = 1, t = 0, s = 0.5` (objective 10.5).
+    fn sssd_miniature(on: bool, seeded: bool) -> (MilpResult, u64, u64) {
+        let (m, n, ns) = (2, 5, 3);
+        #[rustfmt::skip]
+        let dense = vec![
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
+        ];
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        let seed = seeded.then(|| vec![1.0, 0.0, 0.5]);
+        run(on, &dense, m, n, &c, &l, &u, &b, ns, vec![0], seed)
+    }
+
+    #[test]
+    fn roundoff_entry_is_relaxed_over_the_cutoff_box() {
+        let (off, decert_off, cut_off) = sssd_miniature(false, true);
+        // The gate fires on the open column: before #2591 the only outcome.
+        assert_eq!((decert_off, cut_off), (1, 0), "gate did not fire: {off:?}");
+        assert_eq!(off.bound, f64::NEG_INFINITY, "{off:?}");
+        let (on, decert_on, cut_on) = sssd_miniature(true, true);
+        assert_eq!((decert_on, cut_on), (0, 1), "{on:?}");
+        assert_eq!(on.status, MilpStatus::Optimal, "{on:?}");
+        // The intended optimum is kept: neither the incumbent nor the bound may sit
+        // above it (the retired DISCOPT_MILP_TINY_ENTRY_CUTOFF certified the
+        // exact-arithmetic 0.915 analogue of this on sssd15-06persp).
+        assert!((on.obj - 0.5).abs() < 1e-6, "{on:?}");
+        assert!(on.bound <= 0.5 + 1e-6, "{on:?}");
+        assert!(on.bound >= 0.5 - 1e-4, "{on:?}");
+    }
+
+    /// With no seed there is no cutoff: the gate stands, nothing is relaxed.
+    #[test]
+    fn no_seed_leaves_the_gate_standing() {
+        let (r, decert, cut) = sssd_miniature(true, false);
+        assert_eq!((decert, cut), (1, 0), "{r:?}");
+        assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+    }
+
+    /// The #1296 witness (`x - 1e-11 y <= 0.5`, `y - 1e11 t <= 0`), seeded at the
+    /// origin: the rows bound `y` by 1e11 and the cutoff does not tighten it, so
+    /// the entry's effect over the cutoff box is O(1), it is not relaxed, and the
+    /// gate stands.
+    #[test]
+    fn noise_floor_big_m_is_still_never_certified() {
+        let eps = 1e-11;
+        let (m, n, ns) = (2, 5, 3);
+        #[rustfmt::skip]
+        let dense = vec![
+            1.0, -eps, 0.0,        1.0, 0.0,
+            0.0, 1.0,  -1.0 / eps, 0.0, 1.0,
+        ];
+        let c = [-1.0, 0.0, 0.1, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, INF, 1.0, INF, INF];
+        let b = [0.5, 0.0];
+        let seed = Some(vec![0.0, 0.0, 0.0]);
+        let (r, decert, cut) = run(true, &dense, m, n, &c, &l, &u, &b, ns, vec![0], seed);
+        assert_eq!((decert, cut), (1, 0), "{r:?}");
+        assert_ne!(r.status, MilpStatus::Optimal, "{r:?}");
+        assert_ne!(r.status, MilpStatus::Infeasible, "{r:?}");
+        assert_eq!(r.bound, f64::NEG_INFINITY);
+    }
+
+    /// #2598 review, note 2: an entry the cutoff box cannot RELAX (its row has
+    /// no slack column) must not keep the certificate by passing the gate over
+    /// that box. The structural `w` stands in for the row's slack.
+    #[test]
+    fn entry_left_in_the_matrix_is_judged_over_the_rows_box() {
+        let (m, n, ns) = (2, 5, 4);
+        #[rustfmt::skip]
+        let dense = vec![
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
+        ];
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        let seed = Some(vec![1.0, 0.0, 0.5, 1.0]);
+        let (r, decert, cut) = run(true, &dense, m, n, &c, &l, &u, &b, ns, vec![0], seed);
+        assert_eq!((decert, cut), (1, 0), "{r:?}");
+        assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+        assert_ne!(r.status, MilpStatus::Optimal, "{r:?}");
+    }
+
+    /// Rejects every point with `s < 20`, returning `s >= 20`.
+    struct NeedS20;
+    impl MilpLazyHook for NeedS20 {
+        fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
+            if x[2] < 20.0 - 1e-6 {
+                let mut coeffs = vec![0.0; x.len()];
+                coeffs[2] = 1.0;
+                MilpLazyVerdict::Reject(vec![GomoryCut { coeffs, rhs: 20.0 }])
+            } else {
+                MilpLazyVerdict::Accept
+            }
+        }
+    }
+
+    /// #2598 review, note 1: the relaxation over the cutoff box assumes the seed
+    /// stays the incumbent. A lazy hook that vetoes it (here: the true optimum is
+    /// `s = 20`, above the seed's cutoff 10.5) leaves the box saying nothing
+    /// about the optimum, so the certificate is withdrawn.
+    #[test]
+    fn vetoed_seed_withdraws_the_cutoff_certificate() {
+        use crate::profile::{counter, Ctr};
+        let (m, n, ns) = (2, 5, 3);
+        #[rustfmt::skip]
+        let dense = vec![
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
+        ];
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        let mut o = opts(ns, vec![0]);
+        o.initial_incumbent = Some(vec![1.0, 0.0, 0.5]);
+        let _pin = Pin::set(true);
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        crate::profile::reset();
+        let r = solve_milp_lazy_hooked(
+            SparseCols::from_dense(&dense, m, n),
+            m,
+            n,
+            &c,
+            &l,
+            &u,
+            &b,
+            0.0,
+            &o,
+            None,
+            Some(&NeedS20),
+        );
+        let (relaxed, withdrawn) = (
+            counter(Ctr::MilpNoiseRelaxCutoff),
+            counter(Ctr::MilpNoiseRelaxCutoffWithdrawn),
+        );
+        crate::profile::set_enabled(false);
+        assert_eq!(relaxed, 1, "the cutoff arm did not run: {r:?}");
+        assert_eq!(withdrawn, 1, "{r:?}");
+        assert_ne!(r.status, MilpStatus::Optimal, "{r:?}");
+        assert_ne!(r.status, MilpStatus::Infeasible, "{r:?}");
+        assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+    }
+
+    struct Record(std::sync::Mutex<Vec<f64>>);
+    impl MilpDebugHook for Record {
+        fn checkpoint(&self, state: &MilpDebugState<'_>) -> MilpDebugControl {
+            self.0.lock().unwrap().push(state.bound);
+            MilpDebugControl::Continue
+        }
+    }
+
+    /// A search whose certificate is withdrawn on return shows its hook no bound:
+    /// the OA route's early exit certified a check-in bound of a withdrawn master
+    /// on `sssd18-08persp`. With the relaxation on, the hook sees the tree's bound.
+    #[test]
+    fn checkins_of_a_withdrawn_search_carry_no_bound() {
+        let (m, n, ns) = (2, 5, 3);
+        #[rustfmt::skip]
+        let dense = vec![
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
+        ];
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        for on in [false, true] {
+            let mut o = opts(ns, vec![0]);
+            o.initial_incumbent = Some(vec![1.0, 0.0, 0.5]);
+            let _pin = Pin::set(on);
+            let rec = Record(std::sync::Mutex::new(Vec::new()));
+            let r = solve_milp_lazy_hooked(
+                SparseCols::from_dense(&dense, m, n),
+                m,
+                n,
+                &c,
+                &l,
+                &u,
+                &b,
+                0.0,
+                &o,
+                Some(&rec),
+                None,
+            );
+            let seen = rec.0.into_inner().unwrap();
+            assert!(!seen.is_empty(), "the hook never ran");
+            if on {
+                assert_eq!(r.status, MilpStatus::Optimal, "{r:?}");
+                assert!(seen.iter().any(|b| b.is_finite()), "{seen:?}");
+            } else {
+                assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+                assert!(seen.iter().all(|b| *b == f64::NEG_INFINITY), "{seen:?}");
+            }
+        }
     }
 }
 

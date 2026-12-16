@@ -22932,3 +22932,130 @@ rows and warm-start hint on rsyn0830m03m (106 rows), batchs101006m (40),
 csched1a (7), hda, syn10m, clay0203m and routingdelay_bigm (0 each), 14
 checks; routingdelay's pass 227 s -> 1.1 s. The solve then returns at
 30.4 s with the point.
+
+## 161. #2591: shared-service perspective cuts and the OA master's tiny entries (2026-12-15)
+
+Claim (#2591): on `sssd*` (a service level `s` shared by modes `j`, each with a
+capacity `t_j <= alpha_j s/(c_j + s)` switched by `y_j`, `sum y_j <= 1`), the
+tangent of `f(t) = c t/(alpha - t)` at `alpha(1 - 1/k)`, combined across the packing
+row in perspective form, gives `s >= sum_j ((c_j/alpha_j) k_j^2 t_j - c_j (k_j-1)^2
+y_j)`, and no common `k` separates what per-mode `k_j` does. Measured on this branch
+over all 26 MINLPLib `sssd*` (13 plain, 13 `persp`), 30 s, interleaved, 3 workers,
+oracle `minlplib.solu`; every run checks the bound against the best primal and
+re-verifies the incumbent on a fresh parse. Run data in the session scratchpad.
+
+**Entry experiments (pre-registered, before the product code).**
+1. Exact extended form (16-point `k` grid, one auxiliary column per mode): KILL,
+   certified 16 OFF vs 9 ON. The losses are primal-side (no incumbent on every
+   `persp` ON run).
+2. Projected cuts on the original columns, separated at the continuous relaxation
+   (up to 4 rounds, starters `k` in {1.5, 2, 4}): KILL, 16 vs 14. Plain 8 -> 11, nodes
+   10-1000x fewer; `persp` 8 -> 3.
+3. The `persp` diagnosis given with result 2 (an iteration limit, large `k`
+   coefficients) was **wrong and is retracted**. A replay of the dumped master shows
+   the in-house MILP search closing its gap. The #1296 tiny-entry gate then withdraws
+   the certificate, because an OA tangent of the squared-SOC-rewritten capacity row
+   carries `-5.55e-17` (the roundoff of a zero partial) on an open column `s`. The
+   route reads that as uncertified and falls back to NLP-BB.
+
+**The retired cutoff gate (unsound).** `DISCOPT_MILP_TINY_ENTRY_CUTOFF` re-tested
+the gate over the box FBBT derives from the rows plus the seed's cutoff, and kept
+the certificate when it passed. Experiment 5 (it plus row scaling, below) certified
+`sssd15-06persp` at 539963.25 against the true 539635.47. The tangent row
+`-x99 - 5.55e-17 x111 + x123 <= -5.08e-17` is violated by the true optimum by
+1.27e-17 in exact arithmetic, and propagation through the entry derives
+`x111 >= 0.916` against `x*111 = 0.686`. A gate that passes leaves the entry in the
+matrix. **Retracted and retired** in the same PR (flag and implementation deleted).
+
+**`DISCOPT_MILP_NOISE_RELAX_CUTOFF` (Rust, default OFF).** It is the replacement. Only
+where the plain gate withdraws, it reruns the #2107 noise relaxation (an entry absorbed
+into its row's slack, within the relaxation's caps) over the cutoff box of a
+*validated* seed incumbent. The entry leaves the matrix instead of being judged
+harmless. On the captured master: OFF feasible, bound `-inf`. ON optimal, bound
+539388.40, which is no more than the true point's 539635.54
+(`test_2591_oa_master_scaling.py`, fixture `oa_master_2591_sssd15_06persp.npz`).
+Two holes found in review of PR #2598 and closed before any graduation:
+(1) the box bounds only points with `c x <= U`, which is a certificate only if the
+seed (or a better point) stays the incumbent, and a lazy separator can veto the seed.
+The result is now withdrawn unless the search ends with an incumbent at or below `U`
+(`settle_cutoff`, counter `MilpNoiseRelaxCutoffWithdrawn`), and the presolve-only
+verdict decides nothing over a cutoff-relaxed box. (2) The final gate was judged
+over the cutoff box, so an entry the relaxation could not remove (no slack column,
+cap spent) could still keep the certificate: the retired mechanism. Entries left in
+the matrix are now judged over the rows' own box. Each fix has a Rust test that
+fails without it; the captured `sssd` masters still certify.
+
+**`DISCOPT_OA_MASTER_ROW_SCALE` (Python, default OFF).** On `sssd08-04persp` a
+*genuine* tangent coefficient `-1.3e-6` shares the `s` column with the model's
+objective rows at `+-67691.6`. That is a 1.9e-11 ratio, under `MAX_LINE_RANGE`, so the
+gate is right to refuse it. `oa._build_master_milp_data` now scales the model's
+linear rows (not the OA cuts) by exact powers of two into `[1, 2)`. Each fix alone
+leaves that master decertified; both together certify it (a 4-way test).
+
+**Panel 3a (the master flags, 141 instances, 30 s, base / cutoff / cutoff+scale).**
+0 false bounds and 0 infeasible incumbents. The noise-cutoff relaxation fired on 0
+runs: every base-vs-cutoff difference is spread (10 better / 12 worse). Row scaling
+was rerun 3 reps on the 7 instances whose certification changed. It gains
+`rsyn0815m04m`, `rsyn0840m03m` and `slay09m` (0/3 -> 3/3). It loses `sssd16-07persp`
+and `sssd18-08persp` (3/3 -> 0/3) and `clay0305m` (2/3 -> 0/3). Sound, mixed.
+
+**Experiments 6-7.** Probe cuts with both master flags on in both arms: PROCEED,
+certified 14 -> 23, 0 violations. Row scaling off (noise cutoff on): 16 -> 17. The
+cuts' gain needs the row-scaled master.
+
+**`DISCOPT_SHARED_SERVICE_CUTS` (default OFF), `_relax/shared_service.py`.**
+- *Recognition.* Capacities are recognized structurally in three forms: rational,
+  polynomial, and perspective `t s + c t y - alpha s y <= 0`. The packing row and the
+  `t <= M y` off links are recognized too. Groups are recognized before the
+  squared-SOC rewrite and separated after it.
+- *Rhs widening.* Each rhs is widened by the closed-form worst case over the
+  tolerance-accepted points, so no point the solver accepts is cut. It holds over
+  240 feasible and 36 tolerance-edge points; with the widening zeroed exactly those
+  tests fail.
+- *Rows added.* Starters plus up to 4 separation rounds. Preparation takes 0.1-0.5 s.
+- *Product results.* With both master flags on: certified 14 -> 26 of 26. With both
+  off: 16 vs 16 (plain +6, `persp` -6), and one **false certificate**.
+
+**The false certificate: the route's early exit on a withdrawn master.** On
+`sssd18-08persp` (cuts on, master flags off), 2 of 7 runs under 3-worker load
+certified 833508.98 with bound 833428.92, against the known optimum 832795.59.
+- *The cuts are not the cause.* All 52 added cuts and 2,400 random-`k` cuts hold at
+  the optimum.
+- *The masters did not certify.* Every lazy master in those runs returned bound
+  `-inf`, its certificate withdrawn by the gate.
+- *Cause.* The withdrawal happens on return, but the search's check-ins carried the
+  tree's bound all along, and the LP/NLP-BB early exit (`callback_terminate`)
+  certified on one. On the captured `sssd15-06persp` master, 15 of 15 check-in bounds
+  were finite and 3 sat above the true optimum's value.
+- *Fix (default path, all gates).* An unscalable search's hook now sees bound `-inf`.
+  The lazy wrapper exports the last tree's own bound (`final_tree_bound`). The route
+  refuses an early exit whose stopped tree withdrew its certificate, whichever #1296
+  gate withdrew it (`early_exit_unconfirmed`). Each part has a test that fails
+  without it. After the fix: 0 of 9 loaded runs certify a wrong bound.
+- *Panels on the fixed code* (52 checks each, 0 violations, incumbents verified):
+  master flags off, 16 vs 16; master flags on, 14 -> 26 of 26.
+
+**Verdict.** All three stay **default OFF**, documented in the audit. The cuts need
+both master flags (alone they trade 6 plain certificates for 6 `persp` ones). Row
+scaling alone is mixed. The noise-cutoff relaxation alone never fires outside this
+family.
+
+**Combined panel (all three as one switch, pre-registered).** 141 instances (panel 3a's,
+which include all 26 `sssd`), base vs trio, 30 s, interleaved, 3 workers. Rule: graduate
+if bar 1 is clean and no instance certified by base in >= 2/3 reps is certified by trio
+in <= 1/3. 1 rep: 282 runs, 0 bounds past the oracle, 0 infeasible incumbents; certified
+105 -> 118; total wall 1768 -> 1480 s; certificate lost on `tspn10` (it flips run to run
+on main). The 18 instances whose certification moved (plus `clay0305m`, `slay09m`,
+`rsyn0805m04m`), 3 reps per arm: certified (majority) 2 -> 12; gains on 9 `sssd`,
+`rsyn0815m04m` (0/3 -> 3/3) and `rsyn0820m03m` (1/3 -> 2/3); `tspn10` equal. One
+loss: `batchs121208m` 3/3 -> 0/3 (in the 1-rep panel it had gone 0 -> 1). Single-flag
+attribution, 3 reps each: base is itself 0/3 under that load (time-limit edge), and
+only row scaling changes the run (incumbent 1243940.8 vs 1241125.5, bound looser by
+~4,500); the cutoff and the cuts alone leave it as base. **The rule's harm clause
+fired: all three stay default OFF.** Next step for whoever picks this up: make row
+scaling conditional on the master actually tripping the #1296 gate (the `sssd` masters
+do, `batchs`/`clay` do not), then rerun this panel.
+
+Commands (session scratchpad): `sssd_entry.py`, `svc_one.py` and `run_svc.sh` (the
+product panels), `score_svc.py`, `panel_flag3.py` and `run_panel3a.sh`,
+`checkin_probe.py`, `m18_fix.py`.

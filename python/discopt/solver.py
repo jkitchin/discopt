@@ -6328,12 +6328,9 @@ def _node_space_repr_enabled() -> bool:
 
 def _repr_in_model_space(model, repr_) -> bool:
     """Whether ``repr_``'s variables are ``model._variables``, in order and size."""
-    blocks = list(model._variables)
-    if int(repr_.n_var_blocks) != len(blocks):
-        return False
-    if list(repr_.var_names()) != [blk.name for blk in blocks]:
-        return False
-    return int(repr_.n_vars) == sum(int(blk.size) for blk in blocks)
+    from discopt._repr_cache import repr_in_model_space
+
+    return repr_in_model_space(model, repr_)
 
 
 def _node_space_repr(model, pre_presolve_repr, presolved_repr):
@@ -20754,6 +20751,16 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
+
+    # --- #2591: recognize shared-service groups on the rows as written ---
+    # The squared-SOC rewrite below turns the perspective capacity rows into norm
+    # form, which the recognizer does not read; the cuts are added after it.
+    from discopt._relax import shared_service as _shared_service
+
+    _svc_groups = None
+    if _shared_service.enabled() and _presolve_deadline.afford("shared_service"):
+        _svc_groups = _shared_service.detect(model)
+
     _soc_caller_model = model
     _soc_rows: list = []
     # #2387: the generic quadratic-cone detector rewrites rows only a convex
@@ -20798,6 +20805,20 @@ def solve_model(
             solve_deadline=_solve_t0 + float(time_limit),
         )
         _carry_solve_clocks(_hull_src, model)
+
+    # --- #2591: shared-service perspective cuts (default OFF, =1 opts in) ---
+    # Affine rows on the original columns (``_relax/shared_service.py``), added the
+    # same way as the hull rows above and for the same reasons; each row is valid on
+    # its own, so an abandoned pass keeps what it built.
+    if _svc_groups is not None:
+        _svc_src = model
+        model, _svc_report = _shared_service.add_service_cuts(
+            model,
+            deadline=_presolve_deadline.abandon_hook("shared_service"),
+            solve_deadline=_solve_t0 + float(time_limit),
+            groups=_svc_groups,
+        )
+        _carry_solve_clocks(_svc_src, model)
 
     # --- #1059: auto-route a convexity-certified MINLP to the MIP-NLP family ---
     # Only when the caller expressed no preference -- neither an explicit
@@ -42006,13 +42027,13 @@ def _qp_estimated_multipliers(
         return lam
     lo_b = np.where(up[rows] & lo[rows], -np.inf, np.where(up[rows], 0.0, -np.inf))
     hi_b = np.where(up[rows] & lo[rows], np.inf, np.where(up[rows], np.inf, 0.0))
-    from discopt._dual_recovery import bounded_least_squares
+    from discopt._dual_recovery import bounded_least_squares, refit_caps
 
     if _sp_issparse(A):
         At = A[rows].T.tocsr()[free]
     else:
         At = np.asarray(A, dtype=np.float64)[rows].T[free]
-    fit = bounded_least_squares(At, -grad[free], lo_b, hi_b)
+    fit = bounded_least_squares(At, -grad[free], lo_b, hi_b, **refit_caps(At))
     est = np.asarray(fit.x, dtype=np.float64)
     if not np.all(np.isfinite(est)):
         return lam

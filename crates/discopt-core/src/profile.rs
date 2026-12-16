@@ -1055,6 +1055,13 @@ counters!(
     // its row past the feasibility tolerance, or because an integral node
     // contradicted an ancestor's bound.
     MilpTinyEntryDecert,
+    // #2591 (`DISCOPT_MILP_NOISE_RELAX_CUTOFF`): top-level solves whose noise
+    // entries were relaxed over the seeded incumbent's cutoff box, clearing a #1296
+    // gate the plain box left standing.
+    MilpNoiseRelaxCutoff,
+    // ... and of those, solves whose certificate was then withdrawn because the
+    // search ended without an incumbent at or below the cutoff (#2598 review).
+    MilpNoiseRelaxCutoffWithdrawn,
     MilpBoundContradictedDecert,
     // `DISCOPT_MILP_ROW_SIDE_ROUND` (default ON): row sides tightened to an integer at the root
     // because every column of the row is integer with an integral coefficient

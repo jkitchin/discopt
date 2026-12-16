@@ -12818,8 +12818,10 @@ class Model:
         # --- #2588: the bigm hull pass appends rows the caller did not write ---- #
         if isinstance(result, SolveResult):
             from discopt._relax.bigm_hull import strip_duals
+            from discopt._relax.shared_service import strip_duals as strip_service_duals
 
             strip_duals(result)
+            strip_service_duals(result)
 
         # --- Bill the convex-kernel attempt to the reported wall (#1422) ------ #
         # #911 made the DECLINED attempt's wall count against the budget handed to

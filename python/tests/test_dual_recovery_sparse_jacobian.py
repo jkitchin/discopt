@@ -381,3 +381,36 @@ def test_tape_evaluator_is_routed_to_the_sparse_jacobian_when_large():
 
     J = jacobian_for_recovery(ev, np.array([0.3, -0.7]), m=_DENSE_JACOBIAN_COMPILE_LIMIT)
     assert sp.issparse(J), "a tape evaluator over the limit must yield a sparse Jacobian"
+
+
+def test_large_dense_refit_is_capped_like_a_sparse_one(monkeypatch):
+    """#2594 review, item 2: the caps are decided by the system's size, not its
+    storage. A large dense system reaches SciPy with the #1926 caps (as CSR on the
+    capped ``trf`` path); a small dense one still takes ``bvls`` uncapped. Before,
+    ``recover_multipliers`` set caps only for a sparse Jacobian and the dense branch
+    of ``bounded_least_squares`` dropped any caps it was given."""
+    import discopt._dual_recovery as DR
+    import scipy.sparse as _sp
+
+    calls = []
+    real = DR.lsq_linear
+
+    def spy(A, b, **kw):
+        calls.append((_sp.issparse(A), A.shape, dict(kw)))
+        return real(A, b, **kw)
+
+    monkeypatch.setattr(DR, "lsq_linear", spy)
+    n = DR.REFIT_LSMR_MAXITER + 5
+    big = np.eye(n)
+    caps = DR.refit_caps(big)
+    assert caps == {"lsmr_maxiter": DR.REFIT_LSMR_MAXITER, "max_iter": DR.REFIT_MAX_TRF_ITER}
+    res = DR.bounded_least_squares(big, np.ones(n), np.zeros(n), np.full(n, np.inf), **caps)
+    is_sparse, shape, kw = calls[-1]
+    assert is_sparse and shape == (n, n)
+    assert kw.get("max_iter") == DR.REFIT_MAX_TRF_ITER and "method" not in kw
+    assert np.allclose(res.x, 1.0, atol=1e-6)
+    small = np.eye(5)
+    assert DR.refit_caps(small) == {}
+    DR.bounded_least_squares(small, np.ones(5), np.zeros(5), np.full(5, np.inf))
+    assert calls[-1][2].get("method") == "bvls" and calls[-1][0] is False
+    assert len(calls) == 2
