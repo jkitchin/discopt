@@ -1619,14 +1619,27 @@ impl PyModelRepr {
     ///
     /// `time_limit` (seconds) bounds the build: a sweep that would start after it
     /// does not run, and the chain so far is returned (an exact reduction too).
-    #[pyo3(signature = (max_sweeps=4, time_limit=None))]
+    ///
+    /// `nonlinear_affine` also eliminates, by an affine map, a column that occurs
+    /// inside a nonlinear term, and `bound_fixed` a column whose bounds coincide
+    /// (`SubstOptions`). Both are exact; the first widens interval enclosures, so
+    /// pass it only for a model that is evaluated, never relaxed: the continuous
+    /// NLP of a MINLP with its integers fixed.
+    #[pyo3(signature = (max_sweeps=4, time_limit=None, nonlinear_affine=false, bound_fixed=false))]
     fn substitute(
         &self,
         py: Python<'_>,
         max_sweeps: usize,
         time_limit: Option<f64>,
+        nonlinear_affine: bool,
+        bound_fixed: bool,
     ) -> PyResult<(PyModelRepr, PySubstitutionChain)> {
-        use discopt_core::presolve::substitute_to_fixpoint_until;
+        use discopt_core::presolve::{substitute_to_fixpoint_with, SubstOptions};
+
+        let opts = SubstOptions {
+            nonlinear_affine,
+            bound_fixed,
+        };
 
         if !self.complementarities.is_empty() {
             return Ok((
@@ -1655,7 +1668,7 @@ impl PyModelRepr {
             .map(|t| std::time::Instant::now() + std::time::Duration::from_secs_f64(t));
         let inner = &self.inner;
         let (mut models, chain) =
-            py.allow_threads(|| substitute_to_fixpoint_until(inner, max_sweeps, deadline));
+            py.allow_threads(|| substitute_to_fixpoint_with(inner, max_sweeps, deadline, opts));
         // Postsolve reads only each model's variable table (`postsolve_point`):
         // the intermediates come back slim, and the chain keeps a slim copy of the
         // final model too, so no model is held whole twice (MINLPLib

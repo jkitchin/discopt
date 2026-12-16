@@ -240,6 +240,7 @@ class _KernelNodeLP(_NodeLP):
         self.h = _new_highs(highspy)
         self.other_status = {}
         self._fixed_keep, self._fixed_partner = _equality_pairs(spec)
+        self._row_map: Optional[tuple] = None
 
     def lp(self, lb: np.ndarray, ub: np.ndarray):
         """The node LP on HiGHS, each fixed equality stated once as a ranged row.
@@ -255,19 +256,44 @@ class _KernelNodeLP(_NodeLP):
         hs = self.highspy
         cp, ri, vv, b, lo, hi = self.k.assemble(lb, ub)
         n = int(self.k.n_cols)
-        keep, partner = self._fixed_keep, self._fixed_partner
-        nf = keep.size
-        row_keep = np.ones(b.size, dtype=bool)
-        row_keep[:nf] = keep
-        new_row = np.cumsum(row_keep) - 1
-        ent = row_keep[ri]
-        col_of = np.repeat(np.arange(n), np.diff(cp))
-        cp = np.concatenate(([0], np.cumsum(np.bincount(col_of[ent], minlength=n))))
-        ri = new_row[ri[ent]]
+        # The row map depends only on the LP's sparsity pattern, which ``assemble``
+        # keeps from box to box; it is rebuilt only when the pattern changes (2.1 of
+        # a 19.3 ms refuter node on a presolved gastrans582 assignment, #2595).
+        cache = self._row_map
+        if (
+            cache is None
+            or cache[0].size != cp.size
+            or cache[1].size != ri.size
+            or cache[5] != b.size
+            or not np.array_equal(cache[0], cp)
+            or not np.array_equal(cache[1], ri)
+        ):
+            keep, partner = self._fixed_keep, self._fixed_partner
+            nf = keep.size
+            row_keep = np.ones(b.size, dtype=bool)
+            row_keep[:nf] = keep
+            new_row = np.cumsum(row_keep) - 1
+            ent = row_keep[ri]
+            col_of = np.repeat(np.arange(n), np.diff(cp))
+            cp_new = np.concatenate(([0], np.cumsum(np.bincount(col_of[ent], minlength=n))))
+            ri_new = new_row[ri[ent]]
+            paired = np.flatnonzero(partner >= 0)
+            cache = (
+                cp.copy(),
+                ri.copy(),
+                ent,
+                cp_new.astype(np.int32),
+                ri_new.astype(np.int32),
+                b.size,
+                row_keep,
+                paired,
+                partner[paired],
+            )
+            self._row_map = cache
+        _, _, ent, cp, ri, _, row_keep, paired, partner_of = cache
         vv = vv[ent]
         row_lower = np.full(b.size, -hs.kHighsInf)
-        paired = np.flatnonzero(partner >= 0)
-        row_lower[paired] = -b[partner[paired]]
+        row_lower[paired] = -b[partner_of]
         row_lower = row_lower[row_keep]
         b = b[row_keep]
         lp = hs.HighsLp()
@@ -279,8 +305,8 @@ class _KernelNodeLP(_NodeLP):
         lp.row_lower_ = row_lower
         lp.row_upper_ = b
         lp.a_matrix_.format_ = hs.MatrixFormat.kColwise
-        lp.a_matrix_.start_ = cp.astype(np.int32)
-        lp.a_matrix_.index_ = ri.astype(np.int32)
+        lp.a_matrix_.start_ = cp
+        lp.a_matrix_.index_ = ri
         lp.a_matrix_.value_ = vv
         return lp, n
 
@@ -378,6 +404,140 @@ def refute_box(
         stack.append(up)
         stack.append(down)
     return ("refuted" if complete else "open"), None, nodes
+
+
+class _ReducedKernelNodeLP(_KernelNodeLP):
+    """The kernel's node LP over a spec presolved for one integer assignment.
+
+    The presolve fixes, eliminates and renumbers columns, so propagation is the
+    kernel's lifted FBBT on the reduced spec alone. The model's DAG FBBT was carried
+    across (box mapped through the presolve's ``keep``, fixings and eliminations) and
+    measured on the 9 captured gastrans582 assignments: no node saved on cool12 (260
+    against 246 without) and about twice the time elsewhere (cold17_95: 91 nodes in
+    6.8 s against 58 in 1.3 s), so it is not done (performance-plan section 164).
+    """
+
+    def __init__(self, highspy, spec: dict) -> None:
+        import inspect
+
+        from discopt import _rust
+
+        self.highspy = highspy
+        keys = set(inspect.signature(_rust.SpatialNodeLp).parameters)
+        self.k = _rust.SpatialNodeLp(**{k: v for k, v in spec.items() if k in keys})
+        self.rep = None
+        self.spec = spec
+        self.n_orig = int(spec["n_orig"])
+        self.c = np.asarray(spec["c"], dtype=np.float64)
+        self.lo0 = np.asarray(spec["global_lo"], dtype=np.float64)
+        self.hi0 = np.asarray(spec["global_hi"], dtype=np.float64)
+        self.h = _new_highs(highspy)
+        self.other_status = {}
+        self._fixed_keep, self._fixed_partner = _equality_pairs(spec)
+        self._row_map = None
+
+    def propagate(self, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None):
+        live, lo, hi = self.k.propagate(lb, ub)
+        if not live:
+            return None
+        return np.asarray(lo, float), np.asarray(hi, float)
+
+
+#: Node cap of a refutation on a presolved assignment spec. Its node costs 18-20 ms
+#: against 45-50 ms on the full spec, so the full spec's 60 nodes buy about 150
+#: here; 250 refutes 7 of the 9 captured gastrans582 assignments (the full spec at
+#: 60: 4 of 9; performance-plan section 164). The refutation's time share bounds it
+#: as before.
+_REDUCED_REFUTE_NODES = 250
+
+#: Nodes of the full-spec refutation tried before an assignment is presolved. The
+#: presolve costs 0.3-0.4 s per assignment, while an easy assignment dies in 2-4
+#: nodes on the full spec: on gastrans582_cold17_95 all 18 dive assignments were
+#: refuted in at most 4 full-spec nodes (4.4 s in all), against 7.4 s through the
+#: presolve (performance-plan section 164). Only survivors are presolved.
+_QUICK_REFUTE_NODES = 5
+
+
+def _assignment_presolve_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_ASSIGNMENT_PRESOLVE``: refute each integer assignment on
+    the kernel spec presolved for its box (default ON; ``=0`` refutes on the full
+    spec). Not a solver-math switch: the refuter only decides which assignments the
+    dive's completion NLP is spent on, and the dive's points are verified on the
+    declared model."""
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_LP_DIVE_ASSIGNMENT_PRESOLVE", default=True)
+
+
+def refute_assignment(
+    refuter: "_KernelNodeLP",
+    lo: np.ndarray,
+    hi: np.ndarray,
+    deadline: float,
+    max_nodes: int,
+    stats: Optional[dict] = None,
+) -> tuple[str, int]:
+    """:func:`refute_box` for one integer assignment's box ``(lo, hi)`` (lifted,
+    integers fixed): ``(verdict, nodes)``.
+
+    With the integers fixed, much of the lifted problem is fixed, implied or a copy
+    of something else. So the spec is first presolved with ``(lo, hi)`` as its
+    global box (:func:`~discopt._relax.spatial_presolve.presolve_spec`: fixings,
+    doubleton aggregation, duplicate terms and products merged, rows the box implies
+    dropped) and refuted there. Every reduction is exact on the box and on every box
+    inside it, so the reduced problem has a point exactly when the box does. On the
+    gastrans582 assignments of #2595 (performance-plan section 164) the node LP went
+    from 5243 x 15371 to about 2050 x 6150 and a node from 45-50 ms to 18-20 ms;
+    cold17's assignment was refuted in 19 nodes (SCIP: 19), against 63.
+
+    The full spec gets :data:`_QUICK_REFUTE_NODES` nodes first, and only an
+    assignment still open after them is presolved: most die in a few nodes, and the
+    presolve costs 0.3-0.4 s each.
+
+    When the presolve returns nothing (declined, nothing to remove, its deadline, or
+    an inconsistency), the full spec is refuted as before: an inconsistency found by
+    the presolve is not taken as a proof here.
+    """
+    stats = {} if stats is None else stats
+    if _assignment_presolve_enabled() and type(refuter) is _KernelNodeLP:
+        from discopt._relax.spatial_presolve import presolve_spec
+
+        quick = min(max_nodes, _QUICK_REFUTE_NODES)
+        verdict, _, n0 = refute_box(refuter, lo, hi, deadline, quick)
+        if verdict != "open" or n0 < quick or time.perf_counter() >= deadline:
+            stats["assignment_quick"] = stats.get("assignment_quick", 0) + 1
+            return verdict, n0
+
+        pr = refuter.k.propagate(lo, hi)
+        if not pr[0]:
+            return "refuted", 0
+        sp = {k: v for k, v in refuter.spec.items() if not k.startswith("meta_")}
+        sp["global_lo"] = np.asarray(pr[1], dtype=np.float64)
+        sp["global_hi"] = np.asarray(pr[2], dtype=np.float64)
+        why: list = []
+        t = time.perf_counter()
+        out = presolve_spec(
+            sp,
+            deadline=deadline,
+            merge_duplicates=True,
+            drop_implied_rows=True,
+            why=why,
+        )
+        stats["assignment_presolve_s"] = stats.get("assignment_presolve_s", 0.0) + (
+            time.perf_counter() - t
+        )
+        if out is not None:
+            stats["assignment_presolved"] = stats.get("assignment_presolved", 0) + 1
+            eng = _ReducedKernelNodeLP(refuter.highspy, out[0])
+            cap = max(max_nodes, _REDUCED_REFUTE_NODES)
+            verdict, _, n = refute_box(eng, eng.lo0.copy(), eng.hi0.copy(), deadline, cap)
+            return verdict, n0 + n
+        key = f"assignment_presolve_{why[0] if why else 'none'}"
+        stats[key] = stats.get(key, 0) + 1
+        verdict, _, n = refute_box(refuter, lo, hi, deadline, max(max_nodes - n0, 0))
+        return verdict, n0 + n
+    verdict, _, n = refute_box(refuter, lo, hi, deadline, max_nodes)
+    return verdict, n
 
 
 def _kernel_engine_enabled() -> bool:
@@ -737,12 +897,13 @@ def search(
                     ra[:n0] = np.maximum(ra[:n0], rs[0][:n0])
                     rb[:n0] = np.minimum(rb[:n0], rs[1][:n0])
                 left = deadline - time.perf_counter()
-                verdict, _, rn = refute_box(
+                verdict, rn = refute_assignment(
                     refuter,
                     ra,
                     rb,
                     time.perf_counter() + refute_share * max(left, 0.0),
                     refute_nodes,
+                    stats,
                 )
                 stats["refute_nodes"] = stats.get("refute_nodes", 0) + rn
                 if verdict == "refuted":
