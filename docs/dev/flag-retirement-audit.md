@@ -182,6 +182,8 @@ in the audit.
 
 _91 -> 88 (2026-12-16, #2591): `DISCOPT_MILP_NOISE_RELAX_CUTOFF` and `DISCOPT_SHARED_SERVICE_CUTS` graduated default ON after their §5 panel; `DISCOPT_OA_MASTER_ROW_SCALE` retired with its implementation (performance-plan §163; their rows, under "Rows added 2026-12-15 (#2591)")._
 
+_91, unchanged (2026-12-16, #2595): `DISCOPT_HEUR_LP_DIVE` (the LP-guided dive) graduated default ON on its section 5 panel (a heuristic switch the source scan does not count; `=off` opts out). It now starts beside the heuristics-first phase on a clone of the model (`DISCOPT_LP_DIVE_CONCURRENT`, default ON, an opt-out for a shipped default). Panel, in-repo corpus, 30 s, 62 instances with integer columns, dive on vs off, interleaved: 0 incorrect, every point verified, certified 50 = 50, points 59 vs 60 (bchoco07's off-arm point was found in 0 of 3 reruns of either arm), total wall 499 vs 500 s. gastrans582 (#2595), 30 s, 2 reps: points in both reps 0 -> 4 of 10. `performance-plan.md` section 164._
+
 _88 -> 91 (2026-12-15, #2591): `DISCOPT_MILP_NOISE_RELAX_CUTOFF`, `DISCOPT_OA_MASTER_ROW_SCALE` and `DISCOPT_SHARED_SERVICE_CUTS` added default OFF; `DISCOPT_MILP_TINY_ENTRY_CUTOFF` was added and retired in the same PR (unsound), so it never counted (their rows, under "Rows added 2026-12-15 (#2591)")._
 
 _89 -> 88 (2026-12-15, #2588): `DISCOPT_BIGM_HULL_CUTS` graduated default ON after its §5 panel (its row, under "Rows added 2026-12-15")._

@@ -301,6 +301,33 @@ impl AffineUf {
 /// unchanged** with an empty record list, so the caller can always treat the
 /// result as a drop-in replacement.
 pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats) {
+    substitute_variables_with(model, SubstOptions::default())
+}
+
+/// Options of [`substitute_variables_with`]. The default is [`substitute_variables`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubstOptions {
+    /// Also eliminate, by an affine map, a column that occurs inside a nonlinear
+    /// subexpression. Exact, but interval arithmetic then treats the two copies of
+    /// the source column independently and widens every enclosure through the term
+    /// (`nonlinear_blocks`), which costs a relaxation. A model that is only
+    /// *evaluated*, such as the continuous NLP left once a MINLP's integers are
+    /// fixed, has no enclosure to widen; there this is what SCIP's
+    /// `SCIPaggregateVars` does, which rewrites an aggregated variable inside
+    /// nonlinear expressions too.
+    pub nonlinear_affine: bool,
+    /// Also eliminate a column whose bounds coincide (`lb == ub`, integral for an
+    /// integer column) as a constant, with no defining row. Exact: the column can
+    /// take no other value.
+    pub bound_fixed: bool,
+}
+
+/// [`substitute_variables`] under [`SubstOptions`].
+pub fn substitute_variables_with(
+    model: &ModelRepr,
+    opts: SubstOptions,
+) -> (ModelRepr, SubstitutionStats) {
+    let nonlinear_affine = opts.nonlinear_affine;
     let n_blocks = model.variables.len();
     let mut stats = SubstitutionStats {
         block_map: (0..n_blocks).map(Some).collect(),
@@ -331,12 +358,35 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
     // native kernel refused the model (1212 -> 15 nodes at 30 s). So a column is
     // eliminated by an affine map only when it occurs in linear positions alone;
     // a *fixing* (`x = v`) substitutes a constant and stays allowed everywhere.
-    let nonlinear = nonlinear_blocks(model, &leaf_to_block);
+    let nonlinear = if nonlinear_affine {
+        HashSet::new()
+    } else {
+        nonlinear_blocks(model, &leaf_to_block)
+    };
     let eliminable_affine = |b: usize| -> bool { eliminable(b) && !nonlinear.contains(&b) };
 
     let mut uf = AffineUf::new(n_blocks);
     let mut consumed_rows: Vec<usize> = Vec::new();
     let mut eliminated: HashSet<usize> = HashSet::new();
+    // Columns fixed by their own bounds: eliminated with no defining row.
+    let mut bound_fixed = 0usize;
+    if opts.bound_fixed {
+        for b in 0..n_blocks {
+            if !eliminable(b) || model.variables[b].ub.is_empty() {
+                continue;
+            }
+            let (lo, hi) = (model.variables[b].lb[0], model.variables[b].ub[0]);
+            if !(lo.is_finite() && hi.is_finite()) || lo != hi || lo.abs() > MAX_ABS_OFFSET {
+                continue;
+            }
+            if is_integer(model, b) && integral(lo) != Some(lo) {
+                continue;
+            }
+            uf.fixed[b] = Some(lo);
+            eliminated.insert(b);
+            bound_fixed += 1;
+        }
+    }
 
     for (ci, c) in model.constraints.iter().enumerate() {
         if c.sense != ConstraintSense::Eq {
@@ -595,9 +645,10 @@ pub fn substitute_variables(model: &ModelRepr) -> (ModelRepr, SubstitutionStats)
 
     let drop_rows: HashSet<usize> = consumed_rows.iter().copied().collect();
     assert_eq!(
-        drop_rows.len(),
+        drop_rows.len() + bound_fixed,
         records.len(),
-        "substitution invariant: exactly one dropped equality per eliminated block"
+        "substitution invariant: exactly one dropped equality per eliminated block \
+         that its bounds do not fix"
     );
 
     let (new_model, residuals_dropped, rows_cancelled) = rewrite_model(
@@ -678,6 +729,17 @@ pub fn substitute_to_fixpoint_until(
     max_sweeps: usize,
     deadline: Option<std::time::Instant>,
 ) -> (Vec<ModelRepr>, Vec<SubstitutionStats>) {
+    substitute_to_fixpoint_with(model, max_sweeps, deadline, SubstOptions::default())
+}
+
+/// [`substitute_to_fixpoint_until`], with `opts` passed to
+/// [`substitute_variables_with`] on every sweep.
+pub fn substitute_to_fixpoint_with(
+    model: &ModelRepr,
+    max_sweeps: usize,
+    deadline: Option<std::time::Instant>,
+    opts: SubstOptions,
+) -> (Vec<ModelRepr>, Vec<SubstitutionStats>) {
     let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
     let mut history: Vec<ModelRepr> = Vec::new();
     let mut chain: Vec<SubstitutionStats> = Vec::new();
@@ -690,7 +752,7 @@ pub fn substitute_to_fixpoint_until(
             }
             let src = current.as_ref().unwrap_or(model);
             let (next, st) = if pass == 0 {
-                substitute_variables(src)
+                substitute_variables_with(src, opts)
             } else {
                 multiaggregate_singletons(src)
             };
@@ -2040,6 +2102,65 @@ mod tests {
         );
         assert_eq!(st.records[0].eliminated_block, 0);
         assert_eq!(red.variables.len(), 1);
+    }
+
+    #[test]
+    fn nonlinear_affine_eliminates_a_column_inside_a_nonlinear_term_exactly() {
+        // `2x - y = 1`, `x*x + y*y <= 50`: refused by default, eliminated with the
+        // option, and the lifted point satisfies the original rows.
+        let m = nonlinear_model(true, false);
+        assert_eq!(substitute_variables(&m).1.variables_eliminated, 0);
+        let opts = SubstOptions {
+            nonlinear_affine: true,
+            ..Default::default()
+        };
+        let (red, st) = substitute_variables_with(&m, opts);
+        assert_eq!(st.variables_eliminated, 1);
+        assert_eq!(red.variables.len(), 1);
+        assert_eq!(red.constraints.len(), 1, "the defining row is dropped");
+        let full = postsolve_point(&m, &red, &st, &[2.0]).expect("invertible");
+        let (x, y) = (full[0], full[1]);
+        assert!(
+            (2.0 * x - y - 1.0).abs() < 1e-12,
+            "defining row holds: {full:?}"
+        );
+        assert!(x * x + y * y <= 50.0, "nonlinear row holds: {full:?}");
+    }
+
+    #[test]
+    fn bound_fixed_eliminates_a_column_its_box_fixes_without_a_row() {
+        // `y` has `lb == ub == 2`; no equality fixes it. With `bound_fixed` it goes
+        // as a constant, and every remaining row and the postsolve see 2.
+        let mut m = nonlinear_model(true, false);
+        m.variables[1].lb[0] = 2.0;
+        m.variables[1].ub[0] = 2.0;
+        let opts = SubstOptions {
+            bound_fixed: true,
+            ..Default::default()
+        };
+        let (red, st) = substitute_variables_with(&m, opts);
+        assert!(
+            st.records
+                .iter()
+                .any(|r| r.eliminated_block == 1 && matches!(r.def, SubstDef::Fixed(v) if v == 2.0)),
+            "y fixed to 2 by its bounds: {:?}",
+            st.records
+        );
+        assert!(red.variables.iter().all(|v| v.name != "y"));
+        // `2x - 2 = 1` now fixes x too, in the same pass.
+        let full = postsolve_point(&m, &red, &st, &vec![0.0; red.n_vars]).expect("invertible");
+        assert!(
+            (full[1] - 2.0).abs() < 1e-12 && (full[0] - 1.5).abs() < 1e-12,
+            "{full:?}"
+        );
+
+        // A fractional bound-fixed value on an integer column is left alone.
+        let mut mi = nonlinear_model(true, false);
+        mi.variables[1].var_type = VarType::Integer;
+        mi.variables[1].lb[0] = 2.5;
+        mi.variables[1].ub[0] = 2.5;
+        let (_, st) = substitute_variables_with(&mi, opts);
+        assert!(st.records.iter().all(|r| r.eliminated_block != 1));
     }
 
     #[test]
