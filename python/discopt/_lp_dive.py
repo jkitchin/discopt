@@ -48,6 +48,10 @@ _INT_TOL = 1e-6
 _NODE_LP_CAP = 2.0
 
 
+def _stopped(stop: Optional[threading.Event]) -> bool:
+    return stop is not None and stop.is_set()
+
+
 def _ms_left(deadline: Optional[float]) -> Optional[int]:
     """``propagate_box``'s ``time_limit_ms`` for a ``perf_counter`` ``deadline``.
 
@@ -460,8 +464,12 @@ def obbt_round(
     deadline: float,
     threads: int,
     stats: dict,
+    stop: Optional[threading.Event] = None,
 ) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """One filtered OBBT round over ``cols``; ``None`` if the LP is infeasible.
+
+    ``stop``, when set, ends the round as the deadline does: each thread stops before
+    its next LP, and the bounds proved so far are returned.
 
     Columns are split statically (``cols[k::threads]``), each thread on its own HiGHS
     model, and each thread filters only by its own LP points, so the result does not
@@ -484,7 +492,7 @@ def obbt_round(
         idx = np.arange(N, dtype=np.int32)
         x: Optional[np.ndarray] = None
         while todo.any():
-            if infeasible[0]:
+            if infeasible[0] or (stop is not None and stop.is_set()):
                 return
             # Greedy order (Gleixner et al. 2017, SCIP's ``prop/obbt``): next, the
             # open bound nearest the last LP point, relative to the column's width, so
@@ -584,11 +592,15 @@ def search(
     stats: Optional[dict] = None,
     refute_nodes: int = 60,
     refute_share: float = 0.25,
+    stop: Optional[threading.Event] = None,
 ) -> Optional[np.ndarray]:
     """Run FBBT, OBBT and the dive; return the first point ``complete`` accepts.
 
     ``complete(lb, ub, x_lp)`` is handed the FBBT box with the integers fixed and
     propagated, and the node's LP point; it returns a verified point or ``None``.
+    ``stop``, when set, ends the search at its next OBBT LP or node, with
+    ``stats["reason"] = "stopped"``; a call already running (the spec build, one
+    refutation, one completion) finishes first.
     """
     from discopt._optional_highs import require_highspy
     from discopt._repr_cache import readonly_model_repr
@@ -646,10 +658,10 @@ def search(
     obbt_deadline = t1 + obbt_share * max(left, 0.0)
     stats["obbt_lps"] = 0
     for rd in range(obbt_rounds):
-        if not cols.size or time.perf_counter() >= obbt_deadline:
+        if not cols.size or time.perf_counter() >= obbt_deadline or _stopped(stop):
             break
         rstats: dict = {}
-        ob = obbt_round(node_lp, lb, ub, cols, obbt_deadline, threads, rstats)
+        ob = obbt_round(node_lp, lb, ub, cols, obbt_deadline, threads, rstats, stop)
         stats["obbt_lps"] += rstats.get("obbt_lps", 0)
         stats["obbt_unsolved"] = stats.get("obbt_unsolved", 0) + rstats.get("obbt_unsolved", 0)
         if ob is None:
@@ -670,6 +682,9 @@ def search(
 
     stack: list = [(lb, ub, None)]
     while stack and nodes < max_nodes and time.perf_counter() < deadline:
+        if _stopped(stop):
+            stats["reason"] = "stopped"
+            break
         lo, hi, basis = stack.pop()
         rr = node_lp.propagate(lo, hi, deadline)
         if rr is None:

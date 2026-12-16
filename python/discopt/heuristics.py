@@ -823,6 +823,7 @@ def lp_dive(
     obbt_share: float = 0.35,
     obbt_rounds: int = 2,
     nlp_cap: float = 10.0,
+    stop=None,
     **options,
 ) -> HeuristicResult:
     """LP-guided dive with backtracking, after FBBT and one OBBT round (#2491).
@@ -835,7 +836,10 @@ def lp_dive(
     on an assignment SCIP completes in 0.6 s; the other two options found a point
     from three or four of them (``performance-plan.md`` section 147.11). The point
     must pass the shared :func:`_finish` gate. ``start``, ``incumbent`` and
-    ``seed`` are unused.
+    ``seed`` are unused. ``stop`` (a ``threading.Event``), when set, ends the search
+    at its next OBBT LP, node or completion attempt (:func:`discopt._lp_dive.search`);
+    the solve sets it when the dive runs beside the heuristics-first phase and the
+    phase found a point first.
     """
     run = _Run(model, "lp_dive", start, time_limit, deterministic, options, need_start=False)
     from discopt import _lp_dive
@@ -873,6 +877,8 @@ def lp_dive(
         if not reserve:
             _verify(_clipped_midpoint(model))  # measures the reserve; the verdict is unused
         for extra in attempts:
+            if stop is not None and stop.is_set():
+                return None
             if float(run.remaining() or 0.0) - reserve[0] <= 0.05:
                 return None
             with model.saved_bounds():
@@ -917,6 +923,7 @@ def lp_dive(
             obbt_share=float(obbt_share),
             obbt_rounds=int(obbt_rounds),
             stats=run.stats,
+            stop=stop,
         )
     finally:
         ROLE1_DEADLINE.reset(tok)

@@ -12522,23 +12522,39 @@ class Model:
                     # The phase's sub-NLPs are not the solve: keep them out of an
                     # attached debugger, as nested sub-solves are.
                     with _hf_debug.silenced():
-                        from discopt.solver import _resolve_pounce_options
-
-                        _heur_first = _heur_first_point(
-                            self,
-                            time_limit,
-                            _resolve_pounce_options(
-                                kwargs.get("ipopt_options"), kwargs.get("pounce_options")
-                            ),
-                            solve_t0=_t_solve0,
+                        from discopt.solver import (
+                            _resolve_pounce_options,
+                            _start_concurrent_lp_dive,
                         )
-                        # #2491: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``, default
-                        # OFF) when the phase found nothing; its point is used exactly
-                        # as the phase's would be.
-                        if _heur_first is None:
-                            from discopt.solver import _lp_dive_point
 
-                            _heur_first = _lp_dive_point(self, time_limit, _t_solve0)
+                        # #2595: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``, default
+                        # OFF) starts beside the phase, on a clone, when it runs at all
+                        # (``DISCOPT_LP_DIVE_CONCURRENT``); its point is used exactly
+                        # as the phase's would be, and only when the phase found none.
+                        _dive = _start_concurrent_lp_dive(self, time_limit, _t_solve0)
+                        try:
+                            _heur_first = _heur_first_point(
+                                self,
+                                time_limit,
+                                _resolve_pounce_options(
+                                    kwargs.get("ipopt_options"), kwargs.get("pounce_options")
+                                ),
+                                solve_t0=_t_solve0,
+                            )
+                        except BaseException:
+                            if _dive is not None:
+                                _dive.cancel()
+                            raise
+                        if _dive is not None and _heur_first is not None:
+                            _dive.cancel()
+                        if _heur_first is None:
+                            if _dive is not None:
+                                _heur_first = _dive.result()
+                            else:
+                                # #2491: the dive after the phase found nothing.
+                                from discopt.solver import _lp_dive_point
+
+                                _heur_first = _lp_dive_point(self, time_limit, _t_solve0)
 
         from discopt._relax.factorable_reform import _max_expr_node_count
 

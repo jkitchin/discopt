@@ -18344,8 +18344,11 @@ def _lp_dive_point(
     return out
 
 
-def _lp_dive_scoped(model: Model, budget: float, deadline: float):
-    """:func:`_lp_dive_point`'s body under its published deadline."""
+def _lp_dive_scoped(
+    model: Model, budget: float, deadline: float, stop=None, threads: int = 4, **dive_kw
+):
+    """:func:`_lp_dive_point`'s body under its published deadline; ``dive_kw`` goes to
+    :func:`discopt.heuristics.lp_dive`."""
     from discopt import heuristics as _H
 
     _had = "_solve_deadline" in model.__dict__
@@ -18353,7 +18356,7 @@ def _lp_dive_scoped(model: Model, budget: float, deadline: float):
     model._solve_deadline = deadline
     _role1 = _ROLE1_DEADLINE.set(deadline)
     try:
-        r = _H.lp_dive(model, time_limit=budget)
+        r = _H.lp_dive(model, time_limit=budget, stop=stop, threads=threads, **dive_kw)
     except Exception as exc:  # noqa: BLE001 - logged at WARNING; the solve continues
         logger.warning("lp_dive (#2491) raised %s: %s", type(exc).__name__, exc)
         return None
@@ -18374,6 +18377,115 @@ def _lp_dive_scoped(model: Model, budget: float, deadline: float):
     if r.status == "found" and r.x_flat is not None and r.objective is not None:
         return np.asarray(r.x_flat, dtype=np.float64), float(r.objective), "lp_dive"
     return None
+
+
+#: When the LP dive runs beside the heuristics-first phase (#2595), it ends by this
+#: share of the solve's ``time_limit``, counted from the solve's start.
+_LP_DIVE_CONCURRENT_END = 0.85
+#: OBBT threads of a dive that runs beside the phase: one core is left to the phase.
+_LP_DIVE_CONCURRENT_THREADS = 3
+#: ``lp_dive`` settings of a dive that runs beside the phase. Measured on the 10
+#: gastrans582 instances of #2595 in 30 s solves, two reps each (section 163): with
+#: ``lp_dive``'s defaults (OBBT share 0.35, a 10 s cap per completion attempt) one
+#: OBBT round fit and no instance had a point in both reps; with these, 4 did. A
+#: completion that converged took 1-3 s per attempt there, and the ones that ran to
+#: the cap were on assignments SCIP proves infeasible.
+_LP_DIVE_CONCURRENT_KW = {"obbt_share": 0.5, "nlp_cap": 4.0}
+
+
+def _lp_dive_concurrent_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_CONCURRENT`` (#2595), read at call time. ON (the default):
+    when the LP dive runs at all (``DISCOPT_HEUR_LP_DIVE``, itself default OFF), it
+    starts with the heuristics-first phase, on a clone of the model in a background
+    thread, instead of after the phase ends. On gastrans582 the dive alone needs
+    19-25 s at 27 s (spec 3 s, two OBBT rounds 8-11 s, dive and completion), and run
+    after the phase it started at about 21 s of a 30 s solve. ``=0`` runs it after
+    the phase, as before."""
+    return os.environ.get("DISCOPT_LP_DIVE_CONCURRENT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+class _ConcurrentLpDive:
+    """:func:`discopt.heuristics.lp_dive` on a clone of the model, in a thread.
+
+    The clone keeps the dive's bound changes (its completions tighten the bounds
+    they solve on) away from the phase, which works on the model itself. ``cancel``
+    sets the dive's stop event and does not wait: a call already running (the spec
+    build, one completion NLP) finishes in the daemon thread, on the clone.
+    ``result`` waits for the dive and re-verifies its point on the declared model.
+    """
+
+    def __init__(self, model: Model, budget: float) -> None:
+        self.model = model
+        self.clone = model.clone()
+        self.stop = threading.Event()
+        self.out: Optional[tuple[np.ndarray, float, str]] = None
+        t0 = time.perf_counter()
+        ctx = contextvars.copy_context()
+        self.thread = threading.Thread(
+            target=ctx.run,
+            args=(self._run, budget, t0 + budget),
+            name="discopt-lp-dive",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def _run(self, budget: float, deadline: float) -> None:
+        self.out = _lp_dive_scoped(
+            self.clone,
+            budget,
+            deadline,
+            stop=self.stop,
+            threads=_LP_DIVE_CONCURRENT_THREADS,
+            **_LP_DIVE_CONCURRENT_KW,
+        )
+
+    def cancel(self) -> None:
+        self.stop.set()
+
+    def result(self) -> Optional[tuple[np.ndarray, float, str]]:
+        self.thread.join()
+        if self.out is None:
+            return None
+        from discopt.validation.feasibility import verify_point
+
+        x = np.asarray(self.out[0], dtype=np.float64)
+        vr = verify_point(self.model, x, with_objective=True)
+        if not vr.ok or vr.objective is None:
+            logger.warning(
+                "lp_dive (#2595): the clone's point failed verify_point on the model (%s)",
+                getattr(vr, "reason", vr),
+            )
+            return None
+        return x, float(vr.objective), "lp_dive"
+
+
+def _start_concurrent_lp_dive(
+    model: Model, time_limit: float, t_solve0: float
+) -> Optional[_ConcurrentLpDive]:
+    """A :class:`_ConcurrentLpDive` when the LP dive runs, runs beside the phase
+    (:func:`_lp_dive_concurrent_enabled`), the model has integer columns and a
+    finite limit leaves it over a second; else ``None`` (the caller then runs
+    :func:`_lp_dive_point` after the phase, which re-checks the same gates). A model
+    deep enough for the phase's deep-recursion thread runs the dive after the phase
+    too: a plain thread has the default stack."""
+    from discopt._relax.factorable_reform import _max_expr_node_count
+    from discopt.solver_tuning import current as _current_tuning
+
+    if not _lp_dive_concurrent_enabled() or not _current_tuning().heuristic_runs("lp_dive"):
+        return None
+    if not any(v.var_type.name != "CONTINUOUS" for v in model._variables):
+        return None
+    if _max_expr_node_count(model) > _DEEP_SOLVE_DEPTH_GATE:
+        return None
+    budget = float(t_solve0) + _LP_DIVE_CONCURRENT_END * float(time_limit) - time.perf_counter()
+    if not np.isfinite(budget) or budget <= 1.0:
+        return None
+    return _ConcurrentLpDive(model, budget)
 
 
 #: Outcome counts of :func:`_heur_first_point`, per ``heuristic:status`` (probes).
