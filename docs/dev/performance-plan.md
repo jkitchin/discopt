@@ -22911,8 +22911,23 @@ certified 833508.98 with bound 833428.92, against the known optimum 832795.59.
 **Verdict.** All three stay **default OFF**, documented in the audit. The cuts need
 both master flags (alone they trade 6 plain certificates for 6 `persp` ones). Row
 scaling alone is mixed. The noise-cutoff relaxation alone never fires outside this
-family. A combined panel (all three as one switch) decides graduation; its result is
-recorded below when it lands.
+family.
+
+**Combined panel (all three as one switch, pre-registered).** 141 instances (panel 3a's,
+which include all 26 `sssd`), base vs trio, 30 s, interleaved, 3 workers. Rule: graduate
+if bar 1 is clean and no instance certified by base in >= 2/3 reps is certified by trio
+in <= 1/3. 1 rep: 282 runs, 0 bounds past the oracle, 0 infeasible incumbents; certified
+105 -> 118; total wall 1768 -> 1480 s; certificate lost on `tspn10` (it flips run to run
+on main). The 18 instances whose certification moved (plus `clay0305m`, `slay09m`,
+`rsyn0805m04m`), 3 reps per arm: certified (majority) 2 -> 12; gains on 9 `sssd`,
+`rsyn0815m04m` (0/3 -> 3/3) and `rsyn0820m03m` (1/3 -> 2/3); `tspn10` equal. One
+loss: `batchs121208m` 3/3 -> 0/3 (in the 1-rep panel it had gone 0 -> 1). Single-flag
+attribution, 3 reps each: base is itself 0/3 under that load (time-limit edge), and
+only row scaling changes the run (incumbent 1243940.8 vs 1241125.5, bound looser by
+~4,500); the cutoff and the cuts alone leave it as base. **The rule's harm clause
+fired: all three stay default OFF.** Next step for whoever picks this up: make row
+scaling conditional on the master actually tripping the #1296 gate (the `sssd` masters
+do, `batchs`/`clay` do not), then rerun this panel.
 
 Commands (session scratchpad): `sssd_entry.py`, `svc_one.py` and `run_svc.sh` (the
 product panels), `score_svc.py`, `panel_flag3.py` and `run_panel3a.sh`,
