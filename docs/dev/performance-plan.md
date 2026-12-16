@@ -23171,3 +23171,15 @@ crashes; the relaxation fired only in `new`. Certified 101 -> 112; total wall 19
 `sssd18-08persp`, `sssd20-08`, `sssd20-08persp`, `sssd22-08`, `sssd22-08persp`),
 plus `batchs101006m`, `rsyn0830m03m` and `tspn10` at the time limit. Lost:
 `rsyn0820m03m` (30.6 vs 30.9 s, at the limit in every panel since §161).
+
+3 reps per arm on the 15 instances whose certification moved, plus `batchs121208m`
+and `clay0305m` (90 runs, 0 failed, 0 infeasible incumbents, 0 route crashes):
+all 9 `sssd` 0/3 -> 3/3; `batchs101006m` 3/3 both; `rsyn0820m03m` 0/3 -> 1/3;
+`rsyn0830m03m` 1/3 -> 0/3; `tspn10` 1/3 -> 2/3; `clay0305m` 0/3 -> 1/3;
+`batchs121208m` 0/3 both. No instance certified by `optout` in >= 2/3 reps is
+certified by `new` in <= 1/3. **Both bars pass: the two flags graduate default ON**
+(`=0` keeps the old path), and `rsyn0820m03m`'s 1-rep loss was the time-limit edge.
+
+Commands (session scratchpad): `panel_grad.py` and `run_grad.sh` (the graduation
+panel, reading run totals via `profile_counters_py`), `panel_trio2.py` and
+`run_trio2.sh` (the three-arm row-scaling panel), `svc_one.py` and `run_svc.sh`.
