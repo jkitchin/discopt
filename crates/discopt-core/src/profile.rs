@@ -1059,6 +1059,9 @@ counters!(
     // entries were relaxed over the seeded incumbent's cutoff box, clearing a #1296
     // gate the plain box left standing.
     MilpNoiseRelaxCutoff,
+    // ... and of those, solves whose certificate was then withdrawn because the
+    // search ended without an incumbent at or below the cutoff (#2598 review).
+    MilpNoiseRelaxCutoffWithdrawn,
     MilpBoundContradictedDecert,
     // `DISCOPT_MILP_ROW_SIDE_ROUND` (default ON): row sides tightened to an integer at the root
     // because every column of the row is integer with an integral coefficient

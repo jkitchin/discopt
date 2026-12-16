@@ -48,7 +48,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -80,8 +79,13 @@ _MAX_NODES = 400
 
 
 def enabled() -> bool:
-    """``DISCOPT_SHARED_SERVICE_CUTS`` (default OFF; ``"1"`` turns it on)."""
-    return os.environ.get(FLAG, "0").strip().lower() in ("1", "true", "yes", "on")
+    """``DISCOPT_SHARED_SERVICE_CUTS`` (default OFF). Read like every other
+    ``DISCOPT_*`` gate (``solver_tuning._env_flag``): unset is OFF, ``"0"`` is OFF,
+    any other value is ON. It used to accept only ``1/true/yes/on`` and read
+    anything else silently as OFF (#2598 review)."""
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag(FLAG, default=False)
 
 
 @dataclass(frozen=True)

@@ -22974,6 +22974,16 @@ into its row's slack, within the relaxation's caps) over the cutoff box of a
 harmless. On the captured master: OFF feasible, bound `-inf`. ON optimal, bound
 539388.40, which is no more than the true point's 539635.54
 (`test_2591_oa_master_scaling.py`, fixture `oa_master_2591_sssd15_06persp.npz`).
+Two holes found in review of PR #2598 and closed before any graduation:
+(1) the box bounds only points with `c x <= U`, which is a certificate only if the
+seed (or a better point) stays the incumbent, and a lazy separator can veto the seed.
+The result is now withdrawn unless the search ends with an incumbent at or below `U`
+(`settle_cutoff`, counter `MilpNoiseRelaxCutoffWithdrawn`), and the presolve-only
+verdict decides nothing over a cutoff-relaxed box. (2) The final gate was judged
+over the cutoff box, so an entry the relaxation could not remove (no slack column,
+cap spent) could still keep the certificate: the retired mechanism. Entries left in
+the matrix are now judged over the rows' own box. Each fix has a Rust test that
+fails without it; the captured `sssd` masters still certify.
 
 **`DISCOPT_OA_MASTER_ROW_SCALE` (Python, default OFF).** On `sssd08-04persp` a
 *genuine* tangent coefficient `-1.3e-6` shares the `s` column with the model's
