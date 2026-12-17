@@ -839,7 +839,10 @@ def solve_gp(model: Model, **solve_kwargs) -> Optional[SolveResult]:
     # mapped bound is finite, and (e) the ``x``-space gap is within tolerance.
     # Otherwise ``bound`` is whatever valid bound there is and ``gap_certified``
     # is False: an under-claim, which stays sound.
-    gap_tolerance = float(solve_kwargs.get("gap_tolerance", 1e-4) or 1e-4)
+    # An explicit 0 is a valid request (``Model.solve`` accepts it) and is kept;
+    # only an absent or ``None`` tolerance takes the default.
+    _gap_tol = solve_kwargs.get("gap_tolerance")
+    gap_tolerance = 1e-4 if _gap_tol is None else float(_gap_tol)
     bound: Optional[float] = None
     gap: Optional[float] = None
     status = log_result.status

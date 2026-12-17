@@ -240,3 +240,20 @@ def test_gp_minlp_does_not_prune_on_an_unconverged_node(monkeypatch):
     assert r is not None
     assert not r.gap_certified
     assert r.bound is None or r.bound <= 3.125 + 1e-9
+
+
+def test_gp_zero_gap_tolerance_is_kept(monkeypatch):
+    """An explicit ``gap_tolerance=0`` is not replaced by the 1e-4 default (#2627
+    review): a log solve whose own bound sits below its point then certifies only
+    if the x-space gap is exactly zero."""
+    from discopt.gp import solve_gp
+
+    m = _declared_gp_with_large_offset()
+    r = solve_gp(m, gap_tolerance=0.0)
+    assert r is not None
+    # Measured: the log solve itself withholds its certificate at gap 0 (its KKT
+    # residuals are ~1e-9), so no bound reaches this route and it under-claims.
+    assert r.gap_certified == (r.gap == 0.0)
+    assert not r.gap_certified or r.status == "optimal"
+    if not r.gap_certified:
+        assert r.status != "optimal"
