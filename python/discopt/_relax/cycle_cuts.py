@@ -358,7 +358,7 @@ def add_milp_cycle_rows(reform, *, deadline: Optional[float] = None) -> dict:
     with each pair column at its exact product, a point every cycle row admits.
     """
     from discopt._relax.problem_classifier import extract_lp_data
-    from discopt.modeling.core import Constraint
+    from discopt.modeling.core import Constraint, Expression
 
     info: dict = {"rows": 0, "edges": 0, "stop": "no_edges"}
     edges = reform_pair_edges(reform)
@@ -392,12 +392,15 @@ def add_milp_cycle_rows(reform, *, deadline: Optional[float] = None) -> dict:
         if info.get(key) is not None:
             info[key] = float(info[key]) + const
     for k, (coef, rhs) in enumerate(rows):
-        body = None
+        body: Optional[Expression] = None
         for j, v in sorted(coef.items()):
             if j >= n:
                 raise RuntimeError(f"cycle rows: row refers to slack column {j}")
             term = v * refs[j]
             body = term if body is None else body + term
-        reform._constraints.append(Constraint(body - float(rhs), "<=", 0.0, f"_cycle_row{k}"))
+        if body is None:
+            raise RuntimeError(f"cycle rows: row {k} has no coefficients")
+        lhs: Expression = body - float(rhs)
+        reform._constraints.append(Constraint(lhs, "<=", 0.0, f"_cycle_row{k}"))
     info["rows"] = len(rows)
     return info
