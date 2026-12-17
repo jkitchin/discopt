@@ -286,6 +286,14 @@ pub struct Prober<'a> {
     /// `mipdata_->implications`.
     pub implics: &'a mut Implications,
     is_int: Vec<bool>,
+    /// The caller's wall-clock deadline (by default the clique table's): presolve
+    /// enumeration, presolve probing, candidate probing and the clique merging after
+    /// presolve probing stop between items once it has passed. HiGHS's
+    /// own `HPresolve` never checks its time limit inside these loops (rule 16
+    /// enumeration ran 82 s on a 30 s limit), and this port inherited that: on a
+    /// dense set-partitioning model presolve probing ran 79 s on a 30 s limit.
+    /// Stopping early only skips reductions; every reduction already made stands.
+    deadline: Option<std::time::Instant>,
 }
 
 impl<'a> Prober<'a> {
@@ -306,12 +314,25 @@ impl<'a> Prober<'a> {
         );
         let n = dom.col_lower.len();
         let is_int = (0..n).map(|j| dom.is_int(j)).collect();
+        // A table built under a deadline (the root separation's) passes it on.
+        let deadline = table.deadline;
         Prober {
             dom,
             table,
             implics,
             is_int,
+            deadline,
         }
+    }
+
+    /// Stop enumeration, probing and clique merging once `deadline` has passed.
+    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
+    }
+
+    fn past_deadline(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
     }
 
     fn is_binary(&self, col: usize) -> bool {
@@ -772,7 +793,7 @@ impl<'a> Prober<'a> {
                     return st;
                 }
             }
-            if self.table.is_full() {
+            if self.table.is_full() || self.past_deadline() {
                 break;
             }
         }
@@ -949,6 +970,9 @@ impl Prober<'_> {
         let mut num_fails = 0i64;
         self.dom.clear_changed_cols();
         for &row in &cand {
+            if self.past_deadline() {
+                break;
+            }
             if self.dom.is_redundant_row(row) {
                 continue;
             }
@@ -1241,6 +1265,7 @@ impl Prober<'_> {
                 || self.implics.num_implications - num_implics_start > cap
                 || self.table.num_neighbourhood_queries > splay_contingent
                 || carry.contingent - carry.num_probed < 0
+                || self.past_deadline()
             {
                 break;
             }
@@ -1289,7 +1314,15 @@ impl Prober<'_> {
         self.commit();
         if !self.dom.infeasible() {
             let mut v = view(self.dom, &self.is_int);
+            let old_deadline = self.table.deadline;
+            // The earlier of the prober's and the table's own (the root separation
+            // sets the latter).
+            self.table.deadline = match (self.deadline, old_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.table.run_clique_merging(&mut v);
+            self.table.deadline = old_deadline;
         }
         self.commit();
         self.table.set_presolve_flag(old_flag);
@@ -1720,6 +1753,109 @@ mod tests {
     ///
     /// And when probing reports the domain infeasible, there is no feasible point.
     /// The executed-check counts are asserted (CLAUDE.md §6).
+    /// Presolve enumeration and probing over a small set-partitioning program, with
+    /// `deadline`: enumeration when `enumerate`, else probing; returns (enumerated
+    /// rows, probed columns).
+    fn enumerate_or_probe(enumerate: bool, deadline: Option<std::time::Instant>) -> (usize, usize) {
+        enumerate_or_probe_with(enumerate, deadline, false)
+    }
+
+    /// [`enumerate_or_probe`], the deadline set on the clique table instead of the
+    /// prober when `on_table` (the prober must inherit it).
+    fn enumerate_or_probe_with(
+        enumerate: bool,
+        deadline: Option<std::time::Instant>,
+        on_table: bool,
+    ) -> (usize, usize) {
+        use super::super::clique::GlobalDomainView;
+        let n = 8;
+        let is_int = vec![true; n];
+        let lb0 = vec![0.0; n];
+        let ub0 = vec![1.0; n];
+        let rows: Vec<(Vec<usize>, Vec<f64>)> = vec![
+            (vec![0, 1, 2], vec![1.0; 3]),
+            (vec![2, 3, 4], vec![1.0; 3]),
+            (vec![4, 5, 6], vec![1.0; 3]),
+            (vec![6, 7, 0], vec![1.0; 3]),
+            (vec![1, 3, 5, 7], vec![1.0; 4]),
+        ];
+        let lo = vec![1.0; rows.len()];
+        let up = vec![1.0; rows.len()];
+        let model = Arc::new(DomainModel::from_rows(
+            n,
+            &rows,
+            lo.clone(),
+            up.clone(),
+            is_int.clone(),
+        ));
+        let nnz: usize = rows.iter().map(|r| r.0.len()).sum();
+        let mut dom = Domain::new(Arc::clone(&model), &lb0, &ub0, 1e-6, 1e-9);
+        dom.propagate();
+        let mut table = CliqueTable::new(n);
+        table.set_max_entries(nnz as i32);
+        {
+            let cr = CliqueRows {
+                ar_start: &model.ar_start,
+                ar_index: &model.ar_index,
+                ar_value: &model.ar_value,
+                row_lower: &lo,
+                row_upper: &up,
+                num_orig_rows: lo.len(),
+                feastol: 1e-6,
+                epsilon: 1e-9,
+            };
+            let mut v = GlobalDomainView {
+                dom: &mut dom,
+                is_int: &is_int,
+                feastol: 1e-6,
+                num_model_nonzeros: nnz,
+            };
+            table.extract_cliques(&mut v, &cr, None, true);
+        }
+        if !dom.domain_change_stack().is_empty() {
+            dom.commit_as_global();
+        }
+        let mut implics = Implications::new(n);
+        if on_table {
+            table.deadline = deadline;
+        }
+        let mut p = Prober::new(&mut dom, &mut table, &mut implics);
+        if !on_table {
+            p.set_deadline(deadline);
+        }
+        if enumerate {
+            (p.presolve_enumeration(0, &vec![0u32; n]).rows, 0)
+        } else {
+            (0, p.presolve_probing(false, 0, lo.len(), nnz as i64).probed)
+        }
+    }
+
+    /// A deadline that has passed stops presolve enumeration and probing before
+    /// their first item (HiGHS checks neither loop against its time limit: rule 16
+    /// enumeration ran 82 s on a 30 s limit, and this port's probing 79 s).
+    #[test]
+    fn presolve_enumeration_and_probing_stop_at_a_past_deadline() {
+        let mut executed = 0;
+        for enumerate in [true, false] {
+            let free = enumerate_or_probe(enumerate, None);
+            assert!(
+                free.0 + free.1 > 0,
+                "no work without a deadline ({enumerate})"
+            );
+            let far = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+            assert_eq!(enumerate_or_probe(enumerate, Some(far)), free);
+            let past = std::time::Instant::now();
+            assert_eq!(enumerate_or_probe(enumerate, Some(past)), (0, 0));
+            // A prober built on a table that carries a deadline (the root
+            // separation's) inherits it.
+            assert_eq!(enumerate_or_probe_with(enumerate, Some(far), true), free);
+            let past = std::time::Instant::now();
+            assert_eq!(enumerate_or_probe_with(enumerate, Some(past), true), (0, 0));
+            executed += 1;
+        }
+        assert_eq!(executed, 2);
+    }
+
     #[test]
     fn probing_never_cuts_a_feasible_point() {
         let mut rng = HighsRandom::new(4242);

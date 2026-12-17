@@ -425,6 +425,12 @@ pub struct CliqueTable {
     num_entries_after_presolve: i32,
     /// `numNeighbourhoodQueries`.
     pub num_neighbourhood_queries: i64,
+    /// A wall-clock deadline for the loops HiGHS bounds by work only: clique
+    /// extraction (between rows), [`Self::run_clique_merging`] (between cliques) and
+    /// [`Self::separate_cliques`]' extension (between cliques). Each stops once it
+    /// has passed; every clique, merge and cut already made stands. `None` (the
+    /// default) is HiGHS's behaviour.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl CliqueTable {
@@ -455,6 +461,7 @@ impl CliqueTable {
             in_presolve: false,
             num_entries_after_presolve: 0,
             num_neighbourhood_queries: 0,
+            deadline: None,
         }
     }
 
@@ -573,6 +580,12 @@ impl CliqueTable {
                 .entry(cliqueid)
                 .or_insert(pos as i32);
         }
+    }
+
+    /// Whether [`Self::deadline`] has passed.
+    fn past_deadline(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
     }
 
     /// `findCommonCliqueId(numQueries, v1, v2)`.
@@ -1651,7 +1664,7 @@ impl CliqueTable {
         let mut entries: Vec<(usize, f64)> = Vec::new();
         let mut entry_pos: HashMap<usize, usize> = HashMap::new();
         for i in 0..nrows {
-            if i >= rows.num_orig_rows {
+            if i >= rows.num_orig_rows || self.past_deadline() {
                 break;
             }
             let (start, end) = (rows.ar_start[i], rows.ar_start[i + 1]);
@@ -2144,6 +2157,9 @@ impl CliqueTable {
         let max_new_entries = self.num_entries as i64 + dom.num_model_nonzeros() as i64;
         let mut have_non_model = false;
         for k in 0..numcliqueslots {
+            if self.past_deadline() {
+                break;
+            }
             let ck = self.cliques[k];
             if ck.start == -1 {
                 continue;
@@ -2437,6 +2453,9 @@ impl CliqueTable {
         let mut runcliquesubsumption = false;
         let mut cuts = Vec::with_capacity(data.cliques.len());
         for ci in 0..data.cliques.len() {
+            if self.past_deadline() {
+                break;
+            }
             let mut clique = std::mem::take(&mut data.cliques[ci]);
             let mut extensionend = data.z.len();
             for &v in &clique {
@@ -2757,6 +2776,53 @@ mod tests {
         assert_eq!(t.num_implications_val(2, true), 3);
         assert_eq!(t.num_implications(2), 3);
         assert_eq!(t.num_fixings(), 0);
+    }
+
+    /// With the table's deadline already past, clique extraction adds no clique and
+    /// clique separation returns no cut (HiGHS bounds both by work only: on dense set
+    /// partitioning the root round ran 50 s past a 30 s limit).
+    #[test]
+    fn clique_extraction_and_separation_stop_at_a_past_deadline() {
+        // x0 + x1 + x2 <= 1 ; x2 + x3 <= 1
+        let start = [0, 3, 5];
+        let index = [0, 1, 2, 2, 3];
+        let value = [1.0; 5];
+        let lo = [-INF, -INF];
+        let up = [1.0, 1.0];
+        let rows = rows_of(&start, &index, &value, &lo, &up);
+        let past = Some(std::time::Instant::now());
+        let far = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        let extract = |deadline| {
+            let mut dom = BoxDomain::binaries(4);
+            let mut t = CliqueTable::new(4);
+            t.deadline = deadline;
+            t.extract_cliques(&mut dom, &rows, None, true);
+            t
+        };
+        assert_eq!(extract(None).num_cliques(), 2);
+        assert_eq!(extract(far).num_cliques(), 2);
+        assert_eq!(extract(past).num_cliques(), 0);
+        let separate = |deadline| {
+            let mut t = extract(None);
+            t.deadline = deadline;
+            let dom = BoxDomain::binaries(4);
+            let mut q = 0i64;
+            t.separate_cliques(
+                &dom,
+                &[0.5, 0.5, 0.5, 0.0],
+                &[0, 1, 2, 3],
+                1e-6,
+                5,
+                0,
+                None,
+                &mut q,
+            )
+            .len()
+        };
+        let cuts = separate(None);
+        assert!(cuts > 0, "the fractional point violates x0 + x1 + x2 <= 1");
+        assert_eq!(separate(far), cuts);
+        assert_eq!(separate(past), 0);
     }
 
     #[test]

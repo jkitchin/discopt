@@ -446,13 +446,6 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         "counted",  # ``_ROUND_ATTEMPT_CAP`` (64) is the real bound
     ),
     (
-        "solver.py",
-        "float(time_limit)",
-        1,
-        "derived",  # the ``deterministic`` no-clock arm; the live arm caps at
-        # ``_SIMPLEX_MILP_BUDGET_CAP_S``
-    ),
-    (
         "solvers/amp.py",
         "iter_budget = remaining / horizon",
         1,

@@ -1055,7 +1055,7 @@ impl RootSeparation {
         let mut agg = LpAggregator::new(&view);
         let before = self.pool.num_cuts();
         if self.cliques.is_none() && clique_sepa_enabled() {
-            let (table, cbox, merged) = self.build_cliques(&view);
+            let (table, cbox, merged) = self.build_cliques(&view, r.deadline);
             // The extended set-packing rows enter the pool as cuts: HiGHS's presolve
             // writes the extensions into the rows themselves (`getCliqueExtensions`).
             let mut sink = PoolSink {
@@ -1270,6 +1270,7 @@ impl RootSeparation {
             let nnz = dom.num_model_nonzeros() as i64;
             if !dom.infeasible() {
                 let mut p = Prober::new(&mut dom, table, &mut implics);
+                p.set_deadline(r.deadline);
                 presolve = Some(p.presolve_probing(!self.top_level, 0, k, nnz));
                 // `HighsImplications::rebuild` after presolve: `hasProbed` reset,
                 // `nextCleanupCall = numNonzero()`, and
@@ -1400,6 +1401,7 @@ impl RootSeparation {
     fn build_cliques(
         &self,
         view: &View<'_>,
+        deadline: Option<std::time::Instant>,
     ) -> (CliqueTable, CliqueBox, Vec<(Vec<i32>, Vec<f64>, f64)>) {
         let ns = view.ns;
         // Each side of a ranged model row becomes its own `a x <= up` row (the lower
@@ -1444,6 +1446,10 @@ impl RootSeparation {
         };
         let mut table = CliqueTable::new(ns);
         table.set_max_entries(self.model_nnz.min(i32::MAX as usize / 20) as i32);
+        // HiGHS bounds extraction, merging and clique separation by work only; on
+        // dense set partitioning that ran the root round 50 s past a 30 s limit.
+        // The table keeps the solve's deadline for the later rounds' separation.
+        table.deadline = deadline;
         let rows = CliqueRows {
             ar_start: &ar_start,
             ar_index: &ar_index,
