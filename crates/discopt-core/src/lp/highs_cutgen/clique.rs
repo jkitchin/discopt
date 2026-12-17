@@ -2778,6 +2778,53 @@ mod tests {
         assert_eq!(t.num_fixings(), 0);
     }
 
+    /// With the table's deadline already past, clique extraction adds no clique and
+    /// clique separation returns no cut (HiGHS bounds both by work only: on dense set
+    /// partitioning the root round ran 50 s past a 30 s limit).
+    #[test]
+    fn clique_extraction_and_separation_stop_at_a_past_deadline() {
+        // x0 + x1 + x2 <= 1 ; x2 + x3 <= 1
+        let start = [0, 3, 5];
+        let index = [0, 1, 2, 2, 3];
+        let value = [1.0; 5];
+        let lo = [-INF, -INF];
+        let up = [1.0, 1.0];
+        let rows = rows_of(&start, &index, &value, &lo, &up);
+        let past = Some(std::time::Instant::now());
+        let far = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        let extract = |deadline| {
+            let mut dom = BoxDomain::binaries(4);
+            let mut t = CliqueTable::new(4);
+            t.deadline = deadline;
+            t.extract_cliques(&mut dom, &rows, None, true);
+            t
+        };
+        assert_eq!(extract(None).num_cliques(), 2);
+        assert_eq!(extract(far).num_cliques(), 2);
+        assert_eq!(extract(past).num_cliques(), 0);
+        let separate = |deadline| {
+            let mut t = extract(None);
+            t.deadline = deadline;
+            let dom = BoxDomain::binaries(4);
+            let mut q = 0i64;
+            t.separate_cliques(
+                &dom,
+                &[0.5, 0.5, 0.5, 0.0],
+                &[0, 1, 2, 3],
+                1e-6,
+                5,
+                0,
+                None,
+                &mut q,
+            )
+            .len()
+        };
+        let cuts = separate(None);
+        assert!(cuts > 0, "the fractional point violates x0 + x1 + x2 <= 1");
+        assert_eq!(separate(far), cuts);
+        assert_eq!(separate(past), 0);
+    }
+
     #[test]
     fn knapsack_row_yields_the_clique_of_its_large_items() {
         // 3 x0 + 3 x1 + 2 x2 + x3 <= 4 : {x0, x1, x2} pairwise exceed 4, x3 fits with any.

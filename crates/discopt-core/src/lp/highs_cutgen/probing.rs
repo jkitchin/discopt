@@ -1757,6 +1757,16 @@ mod tests {
     /// `deadline`: enumeration when `enumerate`, else probing; returns (enumerated
     /// rows, probed columns).
     fn enumerate_or_probe(enumerate: bool, deadline: Option<std::time::Instant>) -> (usize, usize) {
+        enumerate_or_probe_with(enumerate, deadline, false)
+    }
+
+    /// [`enumerate_or_probe`], the deadline set on the clique table instead of the
+    /// prober when `on_table` (the prober must inherit it).
+    fn enumerate_or_probe_with(
+        enumerate: bool,
+        deadline: Option<std::time::Instant>,
+        on_table: bool,
+    ) -> (usize, usize) {
         use super::super::clique::GlobalDomainView;
         let n = 8;
         let is_int = vec![true; n];
@@ -1806,8 +1816,13 @@ mod tests {
             dom.commit_as_global();
         }
         let mut implics = Implications::new(n);
+        if on_table {
+            table.deadline = deadline;
+        }
         let mut p = Prober::new(&mut dom, &mut table, &mut implics);
-        p.set_deadline(deadline);
+        if !on_table {
+            p.set_deadline(deadline);
+        }
         if enumerate {
             (p.presolve_enumeration(0, &vec![0u32; n]).rows, 0)
         } else {
@@ -1831,6 +1846,11 @@ mod tests {
             assert_eq!(enumerate_or_probe(enumerate, Some(far)), free);
             let past = std::time::Instant::now();
             assert_eq!(enumerate_or_probe(enumerate, Some(past)), (0, 0));
+            // A prober built on a table that carries a deadline (the root
+            // separation's) inherits it.
+            assert_eq!(enumerate_or_probe_with(enumerate, Some(far), true), free);
+            let past = std::time::Instant::now();
+            assert_eq!(enumerate_or_probe_with(enumerate, Some(past), true), (0, 0));
             executed += 1;
         }
         assert_eq!(executed, 2);
