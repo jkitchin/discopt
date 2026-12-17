@@ -23357,3 +23357,46 @@ dense-graph slowdown; either is re-panelled on the same 132 instances.
 Commands (session scratchpad, not the repo): `milpcyc.py` (entry), `scan1.py`
 (population), `runp.py` + `pair.sh` / `runpop.sh` (panel), `reps.sh` (repeats),
 `popsum.py` / `repsum.py` (summaries).
+
+**Addendum: the cut pool (falsified, 2026-12-17).** The verdict above named a cut
+pool as the route to a default. Two findings close it.
+
+1. *HiGHS cannot take one.* highspy 1.16.1 declares
+   `kCallbackMipDefineLazyConstraints` (8) and `kCallbackMipGetCutPool` (7), and
+   `startCallback` accepts both, but on a small MILP with presolve off neither fired
+   (only `kCallbackMipSolution` did, 4 calls). `HighsCallbackInput` carries
+   `user_solution`/`user_interrupt` and no cut fields. There is no way to hand HiGHS
+   rows that enter only when violated.
+2. *The in-house substitute loses.* The Rust MILP driver has a fractional-node
+   separator (`solve_milp_with_lazy_cuts(node_callback=...)`, #1141): rows are
+   separated at node LPs and folded in when violated. Entry probe (scratch
+   `pool/nodecyc.py`; 15 instances, 1 rep, 60 s, arms rotated): H = production
+   default (HiGHS, rows off), R = the reform on the Rust driver, RN = R plus cycle
+   separation at nodes (50 most violated per call, cap 2000). Kill criterion: RN not
+   faster than H on any certified instance. 29 certified objectives checked against
+   `minlplib.solu`, 0 wrong.
+
+| instance | H | R | RN (rows) |
+|---|---|---|---|
+| graphpart_3g-0444 | 17.3 s | 21.1 s | 38.8 s (801) |
+| graphpart_3pm-0344 | 14.9 s | 15.9 s | 24.2 s (545) |
+| graphpart_3g-0344 | 5.1 s | 6.5 s | 16.8 s (526) |
+| graphpart_2g-1010-0824 | 2.2 s | 4.6 s | 5.7 s (73) |
+| edgecross10-040 | 5.8 s | 11.4 s | 17.7 s (700) |
+| edgecross10-090 | 3.7 s | 4.7 s | 7.9 s (600) |
+| edgecross10-050 | 19.1 s | 31.4 s | uncertified (1500) |
+| edgecross20-040 | 17.6 s | uncertified | uncertified (1141) |
+| chimera_mis-01 | 23.0 s | uncertified | uncertified (2000) |
+| chimera_k64ising-01 | 7.9 s | uncertified | uncertified (430) |
+| sporttournament20 | 16.7 s | 53.9 s | 40.3 s (10) |
+| toroidal2g20_5555 | 6.8 s | 8.9 s | 7.0 s (145) |
+
+On the two instances no arm certified, the Rust arms end with the tighter bound (edgecross10-070: H 555, R 680.5, RN 585; edgecross14-058: H 190, R 251.3, RN 204.7), R ahead of RN, so it is the Rust engine and not the rows; noted, not pursued here.
+
+Killed: RN is faster than H nowhere. The rows do their job on the tree (graphpart_3g-0444
+3700 -> 111 nodes, edgecross10-040 838 -> 7), but the driver folds them in for good, so
+every later node LP carries hundreds of dense rows, and the Rust driver is itself
+slower than HiGHS on this class (R loses to H on all 12). The static rows on HiGHS
+(above) remain the better form. What would reopen it: a HiGHS release whose lazy or
+cut callback accepts rows, or row aging in the Rust driver's node pool together with
+an engine at HiGHS's speed on these models.
