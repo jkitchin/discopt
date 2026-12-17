@@ -52,6 +52,7 @@ from discopt._relax.convexity.posynomial import (
     Monomial,
     PosynomialForm,
     is_posynomial,
+    lower_bound_override,
 )
 from discopt.modeling.core import (
     BinaryOp,
@@ -278,6 +279,112 @@ def classify_gp(model: Model) -> Optional[GPStructure]:
         return None
 
     return _classify_gp_body(model)
+
+
+#: FBBT sweeps :func:`implied_positive_gp` may spend (#2589; the #1456 work budget
+#: of a pass that runs before the time limit is armed). prob07 reaches its
+#: fixpoint well inside it; a sweep is linear in the model's DAG.
+_IMPLIED_GP_FBBT_SWEEPS = 20
+
+
+def gp_implied_positivity_enabled() -> bool:
+    """``DISCOPT_GP_IMPLIED_POSITIVITY`` (#2589, default ON; ``=0`` opts out).
+
+    Lets the GP routes accept a model whose variables are positive only because
+    the rows imply it (a declared ``lb = 0`` or a free column that FBBT proves
+    positive), via :func:`implied_positive_gp`. Graduated in the PR that
+    introduced it, on its CLAUDE.md section 5 panel (``docs/dev/performance-plan.md``
+    section 168): over 239 MINLPLib and in-repo models it changes one route,
+    prob07's (4.6 % gap at 60 s -> certified in 0.2 s); on every other model it
+    returns before FBBT or after at most 5 ms. The route it opens is the existing
+    exact GP route.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_GP_IMPLIED_POSITIVITY", default=True)
+
+
+def implied_positive_gp(model: Model) -> Optional[Model]:
+    """A copy of ``model`` with proved positive lower bounds that is a GP, or ``None``.
+
+    :func:`classify_gp` needs every variable's DECLARED lower bound to be strictly
+    positive. Many GPs state positivity through their rows instead
+    (``x0 >= 1.2*x3`` with ``x3 >= 100`` and ``x0 >= 0``; an epigraph objective
+    ``x14 >= posynomial`` with ``x14`` free). This proves those bounds with FBBT and
+    returns a clone carrying them, so the existing exact GP route can solve it.
+
+    Soundness: FBBT's bounds hold at every feasible point, so raising a declared
+    bound to a value at or below them leaves the feasible set unchanged and the
+    clone has the same optimum. The clone gets HALF the proved bound wherever FBBT
+    raised one: positivity is all the log map ``y = log x`` needs, and the margin
+    keeps the clone's box strictly wider than the proved one, so no rounding in
+    FBBT can cut a feasible point. The model's own rows still enforce the full
+    implied bound.
+
+    Cost: ``None`` without running FBBT unless the model is continuous, already
+    has GP shape when every variable is taken positive (one recogniser walk), and
+    has some declared ``lb <= 0``.
+    """
+    if not gp_implied_positivity_enabled():
+        return None
+    if model._objective is None or model._has_builder_only_rows():
+        return None
+    if any(v.var_type != VarType.CONTINUOUS for v in model._variables):
+        return None
+    n = _total_scalars(model)
+    declared, _ = _x_bounds(model, n)
+    if bool((declared > 0.0).all()):
+        return None  # :func:`classify_gp` already gave the answer
+    # Shape first: is it a GP if every variable were positive? A cheap walk that
+    # spares FBBT on every model that is not GP-shaped.
+    with lower_bound_override(np.ones(n)):
+        if _classify_gp_body(model) is None:
+            return None
+    from discopt.tightening import fbbt_box
+
+    bt = fbbt_box(model, max_iter=_IMPLIED_GP_FBBT_SWEEPS)
+    if bt.infeasible:
+        return None
+    proved = np.maximum(declared, np.asarray(bt.lb, dtype=np.float64))
+    if not bool((proved > 0.0).all()):
+        return None
+    raised = proved > declared
+    new_lb = np.where(raised, np.maximum(declared, 0.5 * proved), declared)
+    clone = model.clone()
+    offset = 0
+    for v in clone._variables:
+        block = new_lb[offset : offset + v.size]
+        v.lb = block.reshape(np.shape(v.lb)) if np.ndim(v.lb) else float(block[0])
+        offset += v.size
+    if classify_gp(clone) is None:
+        return None
+    return clone
+
+
+def solve_gp_implied(model: Model, **solve_kwargs) -> Optional[SolveResult]:
+    """:func:`solve_gp` on :func:`implied_positive_gp`'s copy, reported for ``model``.
+
+    ``None`` when the copy is not built. The result names ``model`` and marks the
+    route, since the solved program is the copy with proved bounds.
+    """
+    gp_model = implied_positive_gp(model)
+    if gp_model is None:
+        return None
+    result = solve_gp(gp_model, **solve_kwargs)
+    if result is None:
+        return None
+    return implied_gp_result(result, model)
+
+
+def implied_gp_result(result: SolveResult, model: Model) -> SolveResult:
+    """Report a solve of :func:`implied_positive_gp`'s copy as a solve of ``model``."""
+    import dataclasses
+
+    return dataclasses.replace(
+        result,
+        _model=model,
+        algorithm_route=f"{result.algorithm_route} [#2589 implied positivity]",
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -659,6 +766,37 @@ def as_geometric_program(model: Model) -> Optional[GeometricProgram]:
 # ──────────────────────────────────────────────────────────────────────
 
 
+def _x_space_bound(structure: GPStructure, log_result: SolveResult) -> Optional[float]:
+    """The log-space solve's own dual bound, mapped exactly to the ``x``-space objective.
+
+    The log model minimises ``log f`` for a monomial objective (``maximises`` it
+    for a monomial maximisation) and ``f`` itself, as a sum of exponentials, for a
+    posynomial one (``_build_log_model``). ``exp`` is increasing, so
+    ``exp(log_bound)`` bounds ``f`` on the same side; it is rounded one ulp outward
+    so the rounding of ``exp`` cannot move it inside. ``None`` when the log solve
+    gave no finite bound.
+
+    The objective at the returned point is NOT a bound (#2589): it is the
+    interior-point solution's value, which sits above the minimum by the solve's
+    tolerance. Used as one, it crossed a verified feasible point on prob07
+    (bound 154990.234083 > point 154990.229402).
+    """
+    b = log_result.bound
+    if b is None or not math.isfinite(float(b)):
+        return None
+    b = float(b)
+    if not structure.objective.is_monomial:
+        return b
+    if b > 709.0:  # exp overflows: the bound says nothing finite
+        return math.inf if not structure.minimize else None
+    v = math.exp(b)
+    return math.nextafter(v, -math.inf if structure.minimize else math.inf)
+
+
+def _x_space_gap(objective: float, bound: float) -> float:
+    return abs(objective - bound) / max(1.0, abs(objective))
+
+
 def solve_gp(model: Model, **solve_kwargs) -> Optional[SolveResult]:
     """Solve ``model`` as a GP via its log-space convex formulation.
 
@@ -684,31 +822,34 @@ def solve_gp(model: Model, **solve_kwargs) -> Optional[SolveResult]:
     # The log-space program is convex and *exactly* equivalent to the original
     # GP: ``classify_gp`` accepts only an exact posynomial/monomial transform
     # (no approximation), and under ``y = log x`` a posynomial becomes a convex
-    # sum-of-exponentials. Hence a converged (``optimal``) log-space solution is
-    # a *certified global optimum* of the GP — its recovered objective is
-    # simultaneously the best incumbent and a valid global lower bound, so the
-    # gap is exactly zero and the result is genuinely certified.
+    # sum-of-exponentials. A converged log-space solve's dual bound is therefore
+    # a valid global bound on the GP, mapped to ``x``-space exactly by
+    # :func:`_x_space_bound`.
     #
-    # This certification is claimed ONLY when all of the following hold, so we
-    # never over-claim on a non-optimal / degenerate case:
-    #   (a) the model classified as a GP — guaranteed here, since ``gp`` is
-    #       non-None, i.e. an *exact* transform, not an approximation;
-    #   (b) the convex solve returned status ``"optimal"`` (a certified-optimal
-    #       convex solve, not a limit/infeasible/error termination);
-    #   (c) a finite objective was recovered (a NaN/inf recovery certifies
-    #       nothing and must never pose as an optimum).
-    # On any other status we leave ``bound=None`` and ``gap=None`` (an
-    # under-claim, which stays sound) rather than fabricate a bound in the wrong
-    # (log-space) units.
-    certified = (
-        log_result.status == "optimal" and objective is not None and math.isfinite(objective)
-    )
-    if certified:
-        bound: Optional[float] = objective
-        gap: Optional[float] = 0.0
-    else:
-        bound = None
-        gap = None
+    # The bound is the log solve's bound, not the recovered objective (#2589):
+    # the objective is the interior-point solution's value and sits above the
+    # minimum by the solve's tolerance, so reporting it as the bound (as this did
+    # before) put the bound above a feasible point. The gap is recomputed in
+    # ``x``-space and held to the caller's ``gap_tolerance``: for a monomial
+    # objective the log solve's gap is in ``log f`` units, where an absolute
+    # ``1e-4 * |log f|`` is a relative ``x``-space gap of the same size.
+    #
+    # Certified only when (a) the model classified as a GP (``gp`` is non-None),
+    # (b) the log solve returned ``optimal``, (c) the objective is finite, (d) the
+    # mapped bound is finite, and (e) the ``x``-space gap is within tolerance.
+    # Otherwise ``bound`` is whatever valid bound there is and ``gap_certified``
+    # is False: an under-claim, which stays sound.
+    gap_tolerance = float(solve_kwargs.get("gap_tolerance", 1e-4) or 1e-4)
+    bound: Optional[float] = None
+    gap: Optional[float] = None
+    status = log_result.status
+    if log_result.status == "optimal" and objective is not None and math.isfinite(objective):
+        bound = _x_space_bound(gp.structure, log_result)
+        if bound is not None and math.isfinite(bound):
+            gap = _x_space_gap(objective, bound)
+    certified = gap is not None and gap <= gap_tolerance
+    if status == "optimal" and not certified:
+        status = "feasible"
 
     # Construct the result in one shot with its final fields so
     # ``SolveResult.__post_init__`` validates the *actual* bound. Building it
@@ -717,7 +858,7 @@ def solve_gp(model: Model, **solve_kwargs) -> Optional[SolveResult]:
     # GP-2 bug). A certified GP optimum thus correctly keeps
     # ``gap_certified=True``.
     result = SolveResult(
-        status=log_result.status,
+        status=status,
         objective=objective,
         bound=bound,
         gap=gap,
@@ -871,13 +1012,22 @@ def _solve_gp_node(
     x_ub: np.ndarray,
     node_index: int,
     solve_kwargs: dict,
-) -> tuple[str, Optional[float], Optional[np.ndarray]]:
+) -> tuple[str, Optional[float], Optional[float], Optional[np.ndarray]]:
     """Solve one node's convex log-space relaxation on the box ``[x_lb, x_ub]``.
 
-    Returns ``(status, x_objective, x_flat)``. ``x_objective`` is the original
-    ``x``-space posynomial objective value at the relaxation optimum (a valid
-    node bound); both it and ``x_flat`` are ``None`` when the convex solve did
-    not converge to ``optimal``/``feasible``.
+    Returns ``(status, node_bound, x_objective, x_flat)``:
+
+    * ``node_bound`` -- a valid bound on the node's relaxation in ``x``-space
+      (:func:`_x_space_bound` of the log solve's own dual bound), or ``None`` when
+      the solve did not converge to ``optimal`` with one. It, not ``x_objective``,
+      is what may prune the node or bound its children (#2589): the objective at
+      an interior-point solution sits above the relaxation minimum by the solve's
+      tolerance, and at a merely ``feasible`` (unconverged) point by any amount.
+    * ``x_objective`` -- the original posynomial objective at the relaxation
+      point, its value as an incumbent if the point is integral;
+    * ``x_flat`` -- that point in ``x``-space.
+
+    ``x_objective`` and ``x_flat`` are ``None`` when the solve gave no point.
     """
     log_lb = np.log(x_lb)
     log_ub = np.where(np.isfinite(x_ub), np.log(np.where(np.isfinite(x_ub), x_ub, 1.0)), np.inf)
@@ -886,14 +1036,22 @@ def _solve_gp_node(
     if not isinstance(result, SolveResult):
         raise TypeError("solve_gp_minlp does not support streaming solve options")
     if result.status not in ("optimal", "feasible"):
-        return result.status, None, None
+        return result.status, None, None, None
     if result.x is None or "y" not in result.x:
-        return result.status, None, None
+        return result.status, None, None, None
     y_values = np.asarray(result.x["y"], dtype=np.float64).reshape(-1)
     x_objective = _posynomial_value(structure.objective, y_values)
     if not math.isfinite(x_objective):
-        return result.status, None, None
-    return result.status, x_objective, np.exp(y_values)
+        return result.status, None, None, None
+    node_bound = _x_space_bound(structure, result) if result.status == "optimal" else None
+    return result.status, node_bound, x_objective, np.exp(y_values)
+
+
+def _rounded(x_flat: np.ndarray, integer_offsets: list[int]) -> np.ndarray:
+    x_round = np.array(x_flat, dtype=np.float64)
+    for off in integer_offsets:
+        x_round[off] = float(np.round(x_round[off]))
+    return x_round
 
 
 def _most_fractional_offset(
@@ -997,6 +1155,11 @@ def solve_gp_minlp(
     # its parent bound (``priority`` — a rigorous convex bound on that subtree)
     # or the incumbent would be mis-reported as a valid lower bound (unsound).
     abandoned_bound = math.inf
+    # Smallest valid bound (internal sense) of a node closed by an integral
+    # relaxation point (#2589). The point is within the log solve's tolerance of
+    # that node's minimum, not at it, so the global bound must not rise above the
+    # node's bound when the incumbent came from there.
+    closed_bound = math.inf
     limit_status: Optional[str] = None
 
     while heap:
@@ -1021,34 +1184,46 @@ def solve_gp_minlp(
         node_kwargs = dict(solve_kwargs)
         if deadline is not None:
             node_kwargs["time_limit"] = max(0.0, deadline - time.time())
-        status, obj, x_flat = _solve_gp_node(structure, xl, xu, node_count, node_kwargs)
+        status, node_bound, obj, x_flat = _solve_gp_node(structure, xl, xu, node_count, node_kwargs)
 
         if status == "infeasible":
             continue  # a rigorously infeasible node is pruned soundly
-        if obj is None or x_flat is None:
-            # A non-convergent relaxation yields no bound: we cannot certify
-            # this subtree. Do not prune it as infeasible (unsound); record the
+        if obj is None or x_flat is None or node_bound is None:
+            # A relaxation without a converged bound cannot certify this
+            # subtree. Do not prune it as infeasible (unsound); record the
             # failure so the final result is reported uncertified, and keep the
             # parent bound (``priority``) as this abandoned subtree's dual bound
-            # so the reported global bound stays a valid lower bound.
+            # so the reported global bound stays a valid lower bound. An integral
+            # point it did return is still a feasible point (#2589).
+            if obj is not None and x_flat is not None:
+                _frac = _most_fractional_offset(x_flat, integer_offsets, integrality_tol)
+                if _frac is None and (best_obj is None or to_internal(obj) < best_internal):
+                    best_internal = to_internal(obj)
+                    best_obj = obj
+                    best_x_flat = _rounded(x_flat, integer_offsets)
             solve_failed = True
             abandoned_bound = min(abandoned_bound, priority)
             continue
 
-        internal = to_internal(obj)
-        if best_obj is not None and internal >= best_internal - fathom_slack():
+        # The node's valid bound (#2589), never below its parent's: tightening a
+        # box cannot lower a convex minimum, so ``priority`` bounds it too.
+        internal_bound = max(to_internal(node_bound), priority)
+        if best_obj is not None and internal_bound >= best_internal - fathom_slack():
             continue  # node cannot improve the incumbent beyond tolerance
 
         frac_off = _most_fractional_offset(x_flat, integer_offsets, integrality_tol)
         if frac_off is None:
             # Integer-feasible relaxation optimum → a genuine incumbent; its
-            # objective is exact (values are integral to tolerance).
-            best_internal = internal
-            best_obj = obj
-            x_round = np.array(x_flat, dtype=np.float64)
-            for off in integer_offsets:
-                x_round[off] = float(np.round(x_round[off]))
-            best_x_flat = x_round
+            # objective is exact (values are integral to tolerance). Its node is
+            # closed: the subtree's minimum is within the log solve's tolerance
+            # of this point, which ``internal_bound`` (folded into the frontier
+            # below through ``abandoned_bound``) still bounds from below.
+            internal = to_internal(obj)
+            if best_obj is None or internal < best_internal:
+                best_internal = internal
+                best_obj = obj
+                best_x_flat = _rounded(x_flat, integer_offsets)
+            closed_bound = min(closed_bound, internal_bound)
             continue
 
         # Branch on the most-fractional discrete component. Each child must be
@@ -1067,7 +1242,7 @@ def solve_gp_minlp(
         for new_lb, new_ub in children:
             if new_lb[frac_off] > new_ub[frac_off] + 1e-12:
                 continue  # empty child box
-            heapq.heappush(heap, (internal, next(counter), new_lb, new_ub))
+            heapq.heappush(heap, (internal_bound, next(counter), new_lb, new_ub))
 
     # ── Assemble the result ────────────────────────────────────────────────
     # The search is *proven* (a certified verdict) when it ended by exhausting /
@@ -1083,7 +1258,11 @@ def solve_gp_minlp(
     # incumbent (a dual bound can never exceed the incumbent for a minimisation).
     # With nothing unresolved and an incumbent, it floors at the incumbent (a
     # closed tree — zero gap).
-    bound_candidates = [min((item[0] for item in heap), default=math.inf), abandoned_bound]
+    bound_candidates = [
+        min((item[0] for item in heap), default=math.inf),
+        abandoned_bound,
+        closed_bound,
+    ]
     if best_obj is not None:
         bound_candidates.append(best_internal)
     bound_internal = min(bound_candidates)

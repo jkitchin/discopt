@@ -23615,3 +23615,92 @@ slower than HiGHS on this class (R loses to H on all 12). The static rows on HiG
 cut callback accepts rows, or row aging in the Rust driver's node pool together with
 an engine at HiGHS's speed on these models.
 
+
+## 168. #2589: geometric programs whose positivity the rows imply, and the GP routes' bound (2026-12-17)
+
+**Question.** #2589 asks for log-space reformulations of signomial rows. Its entry
+experiment (current tree, 60 s) found two of its three headline instances already
+certified (batch0812_nc 14.3 s, cvxnonsep_nsig30 38.1 s) and the third, prob07, not:
+4.6 % gap after ~1400 Python-tree nodes. prob07 has no integers and is a whole-model
+geometric program. `classify_gp` refuses it only because x0, x1, x2 are declared
+`lb = 0` and the epigraph variable x14 is free, while the rows imply x0 >= 120,
+x1 >= 140, x2 >= 100 and x14 > 0. With those bounds set by hand, `solve_gp`
+certifies in 0.15 s (relative error 3e-8 against the MINLPLib optimum).
+
+**Population.** Over 184 MINLPLib models with signomial rows, scanned with FBBT
+lower bounds applied before classifying: of the 40 continuous ones, none is a GP on
+declared bounds and only prob07 becomes one on implied bounds; of the 144 discrete
+ones, 6 are GP-MINLPs (all cvxnonsep_*) and implied bounds add none. So the
+detection gap is one instance wide. The class #2589 names (log rows inside MINLPs:
+95 discrete models with a positive GP row, 75 of them uncertified at 30 s, led by
+fo*, gastrans*, o*) is not touched here; no prototype has shown that log rows move
+their bound.
+
+**Change 1, `DISCOPT_GP_IMPLIED_POSITIVITY` (default ON, `=0` opts out).**
+`discopt.gp.implied_positive_gp(model)` returns a copy that `classify_gp` accepts, or
+`None`. Gates, cheapest first: flag, objective present, all variables continuous,
+some declared `lb <= 0`. Then the recogniser walk with every variable taken positive
+(`posynomial.lower_bound_override`, a scoped context variable that `_parse_monomial`
+reads in place of the declared bound). Then FBBT (`fbbt_box`, 20 sweeps, the #1456
+budget `_IMPLIED_GP_FBBT_SWEEPS`). Each raised bound goes into the clone at **half**
+its proved value: positivity is all `y = log x` needs, and the margin keeps the
+clone's box strictly wider than the proved one, so FBBT rounding cannot cut a
+feasible point. The original rows still enforce the full bound. Both the auto GP
+route and `solver="gp"` use it, and the result names the caller's model with the
+route suffixed `[#2589 implied positivity]`.
+
+**Change 2, recentring left a GP route model alone.** `Model.solve` recentres a
+variable with a one-sided `lb >= 100` to `x = z + c` (#1537) before `solve_model`
+runs, turning `x**a` into `(z + c)**a`, which no posynomial recogniser accepts. That
+hid prob07's monomials, and it also broke GPs with *declared* positive bounds:
+`x >= 150` made `solver="gp"` raise "not a geometric program" and the auto route
+fall through to spatial B&B (measured on the regression test's model, which then
+certified only via the native kernel). `recentre()` now takes a `keep_coordinates`
+predicate, asked only when some variable would move, and `Model.solve` passes "the
+GP route takes this model". The GP route works in `log x`, where an offset is a
+constant shift, so recentring bought it nothing.
+
+**Change 3, the GP routes' bound (a soundness fix found on the way).** `solve_gp`
+reported `bound = objective`: the value at the interior-point solution, which sits
+above the minimum by the solve's tolerance. On prob07 the early-primal check had
+already verified 154990.229402, and the route reported bound 154990.234083 above it:
+the solve called the pair unsound and discarded the better point. `solve_gp` now
+reports the log solve's own dual bound mapped exactly to `x`-space
+(`_x_space_bound`: `exp`, rounded one ulp outward, for a monomial objective, whose
+log model minimises `log f`; unchanged for a posynomial one, whose log model
+minimises `f`). It recomputes the gap in `x`-space and certifies only within the
+caller's `gap_tolerance`; without a bound it reports `feasible`, uncertified.
+`solve_gp_minlp` had the same pattern at every node, and accepted a `feasible`
+(unconverged) relaxation's point value as the node's pruning bound. It now prunes and
+orders by the mapped bound (never below the parent's). A node without one is
+abandoned with its parent bound, as non-convergence already was, keeping any
+integral point it returned as an incumbent. Tests that fail on the old code:
+`test_gp_log_solve_without_a_bound_is_not_certified`,
+`test_gp_minlp_does_not_prune_on_an_unconverged_node`.
+
+**Panel (CLAUDE.md §5).** Route scan, no solves: 239 models (the 66-file in-repo
+corpus plus 185 MINLPLib signomial candidates, one of which downloaded as HTML and
+was skipped by name): exactly one changes route, prob07. `implied_positive_gp` costs
+at most 5.0 ms (glider400) and is unmeasurable on most. 55 models have a recentring
+plan; the GP test on them costs at most 5 ms, and prob07 is the only one it keeps
+in its own coordinates. Solves, 60 s, old (`origin/main` 9f3034f worktree, marker asserted absent)
+and new interleaved per instance, load 0.6-2.4:
+
+| instance | route | old | new |
+|---|---|---|---|
+| prob07 | auto | feasible, 4.6 % gap at 60 s, 1363-1641 nodes | **optimal, certified, 0.2 s**, obj 154990.2294, bound 154989.9676 (oracle 154990.2294) |
+| cvxnonsep_nsig20 | gp-minlp | cert, 2.05 s, bound 80.94410638 | cert, 1.45 s, bound 80.94410633 |
+| cvxnonsep_nsig30 | gp-minlp | cert, 4.40 s, bound **130.62871270 > incumbent 130.62871264** | cert, 4.29 s, bound 130.62871262 |
+| cvxnonsep_nsig40 | gp-minlp | cert, 10.23 s | cert, 10.03 s |
+| cvxnonsep_psig20 | gp-minlp | cert, 0.86 s, bound = obj | cert, 0.87 s, bound 1.5e-10 below |
+| cvxnonsep_psig30 | gp-minlp | cert, 2.14 s, bound = obj | cert, 2.11 s, bound 1.5e-10 below |
+| cvxnonsep_psig40 | gp-minlp | cert, 3.03 s, bound = obj | cert, 2.98 s, bound 1.7e-10 below |
+
+All objectives are identical across arms; every new bound is at or below the old one
+and below its incumbent. The default route of the six cvxnonsep models (lp_nlp_bb)
+returned identical objectives, bounds and certificates in both arms. Cert-clean and
+net-positive on its one instance, so the flag graduates in the PR that adds it.
+
+**Where #2589 stands.** prob07, the one headline instance not certified, now
+certifies. The issue's general class (log-space rows inside MINLPs) is not addressed:
+it needs its own entry experiment on the 75 uncertified models above.

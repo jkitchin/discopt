@@ -22,7 +22,9 @@ Preconditions enforced (any failure -> ``None``):
 
 * The expression flattens into a sum of monomials.
 * Every monomial coefficient is strictly positive (no signomials).
-* Every variable leaf has a strictly positive declared lower bound.
+* Every variable leaf has a strictly positive declared lower bound, or a
+  strictly positive bound in a scoped :func:`lower_bound_override` (bounds the
+  caller has proved, e.g. by FBBT; #2589).
 * Every exponent is a real *constant* (a :class:`Constant` /
   :class:`Parameter` scalar), never another expression.
 
@@ -32,6 +34,9 @@ Geometric Programming).
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -52,6 +57,29 @@ from discopt.modeling.core import (
 
 # Tolerance for treating an extracted coefficient as non-positive.
 _POS_TOL = 1e-12
+
+#: #2589: flat per-scalar lower bounds that replace the declared ones in the
+#: positivity test of :func:`_parse_monomial`, set only inside
+#: :func:`lower_bound_override`. ``None`` (the default) reads the declared bounds.
+_LB_OVERRIDE: contextvars.ContextVar[Optional[np.ndarray]] = contextvars.ContextVar(
+    "discopt_posynomial_lb_override", default=None
+)
+
+
+@contextlib.contextmanager
+def lower_bound_override(lb: np.ndarray) -> Iterator[None]:
+    """Recognise posynomials as if the flat lower bounds were ``lb`` (#2589).
+
+    ``lb`` must be bounds the caller has PROVED hold on the feasible set (implied
+    by the rows, e.g. by FBBT): the recogniser then answers "is this a posynomial
+    on the box these bounds describe", which is only sound if every feasible point
+    lies in it. The model's declared bounds are not read or changed.
+    """
+    token = _LB_OVERRIDE.set(np.asarray(lb, dtype=np.float64))
+    try:
+        yield
+    finally:
+        _LB_OVERRIDE.reset(token)
 
 
 @dataclass
@@ -259,6 +287,9 @@ def _parse_monomial(expr: Expression, model: Model) -> Optional[Monomial]:
     leaf = _leaf_offset_and_lb(expr, model)
     if leaf is not None:
         offset, lb = leaf
+        override = _LB_OVERRIDE.get()
+        if override is not None:
+            lb = float(override[offset])
         if lb <= 0.0:
             return None
         return Monomial(1.0, {offset: 1.0})
