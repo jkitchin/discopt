@@ -107,9 +107,35 @@ if (
         # the cache is a pure optimization, absence only costs recompilation.
         pass
     else:
+        _min_time_set = "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS" in _os.environ
+        _min_size_set = "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES" in _os.environ
         _os.environ["JAX_COMPILATION_CACHE_DIR"] = _jax_cache
         _os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
         _os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "0")
+        # As with x64 above, the variables only reach a jax that is imported
+        # *after* discopt. ``import jax`` first (the usual notebook order) left the
+        # cache off, so every compile in the process was paid in full: #2625
+        # measured ``estimate_parameters`` at 0.64 s per repeated call that way and
+        # 0.21 s with the cache on. Set the live config instead, without
+        # overriding a cache directory or threshold the caller already chose. If
+        # jax has already compiled something, it has decided whether to use the
+        # cache and this changes nothing; the cost is recompilation, never a
+        # different result.
+        _jax_mod = _sys.modules.get("jax")
+        if _jax_mod is not None:
+            try:
+                if _jax_mod.config.jax_compilation_cache_dir is None:
+                    _jax_mod.config.update("jax_compilation_cache_dir", _jax_cache)
+                    if not _min_time_set:
+                        _jax_mod.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+                    if not _min_size_set:
+                        _jax_mod.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
+            except Exception as _exc:  # noqa: BLE001 - never make ``import discopt`` fail
+                _logging.getLogger(__name__).debug(
+                    "could not enable jax's persistent compilation cache (%s: %s)",
+                    type(_exc).__name__,
+                    _exc,
+                )
 
 from discopt._relax.simplex_lowering import (
     disjunction_residuals as disjunction_residuals,
