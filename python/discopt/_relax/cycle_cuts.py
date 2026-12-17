@@ -38,8 +38,8 @@ keeps the most violated rows per round, and returns only the rows binding at the
 final LP point, so the solve does not carry dead rows. A failed first LP returns no
 rows; a later failure keeps the rows of the last solved LP.
 
-Measurement: ``docs/dev/performance-plan.md`` sections 164 (the native-kernel form,
-retired) and 165 (the MILP route).
+Measurement: ``docs/dev/performance-plan.md`` sections 166 (the native-kernel form,
+retired) and 167 (the MILP route).
 """
 
 from __future__ import annotations
@@ -304,7 +304,7 @@ def milp_cycle_rows_enabled() -> bool:
     MILP solve. What would make it the default: a measured predictor of that
     slowdown. A cut pool was tried and falsified (HiGHS takes no user cuts; the Rust
     driver with node separation lost to the HiGHS default everywhere). See
-    ``docs/dev/flag-retirement-audit.md`` and ``performance-plan.md`` section 165.
+    ``docs/dev/flag-retirement-audit.md`` and ``performance-plan.md`` section 167.
     """
     from discopt.solver_tuning import _env_flag
 

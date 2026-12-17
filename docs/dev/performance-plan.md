@@ -23084,7 +23084,7 @@ the same assignment: 61 nodes in 0.47 s, presolved to 890 variables and
 (0.12 s of LP in all). Our iterations cost 10x SCIP's and we take 4x as
 many: the gap is the LP's size first, Python plumbing second.
 
-Correction to §159's SCIP knockouts as read in #2595: "presolve is not the
+Correction to #2595's SCIP knockouts: "presolve is not the
 lever" holds for node COUNT (SCIP refutes with aggregation off at similar
 counts); it is wrong for the cost of a node, where presolve shrinks the
 LP 14x in rows.
@@ -23184,7 +23184,215 @@ Commands (session scratchpad): `panel_grad.py` and `run_grad.sh` (the graduation
 panel, reading run totals via `profile_counters_py`), `panel_trio2.py` and
 `run_trio2.sh` (the three-arm row-scaling panel), `svc_one.py` and `run_svc.sh`.
 
-## 164. #2590: frustrated-cycle rows for the native kernel, and an aging cut pool (2026-12-16)
+## 164. #2595: the LP dive's time budget; the dive beside the phase (2026-12-16)
+
+**Falsified first: lazy envelope rows.** Hypothesis: few envelope rows are
+needed at a refuter node, so a lazy-envelope LP is much smaller. The
+refuter's node LP has a zero objective, so "tight" or "binding" means only
+the vertex HiGHS landed on; a lazy loop is the real test. On cool12's
+node LP (5243 columns, 6447 fixed and 10536 envelope rows), adding
+violated envelope rows until none is left keeps 74% of the envelope rows,
+cuts total rows only 16%, and is 6.6x slower than the full LP.
+Not built. A zero objective is not a node-count lever either: three random
++-1 objectives and +1 or -1 on the aux columns moved the nodes to refute
+cold17 from 63 to 119-380 and cool12 from 214 to 72-201: no winner.
+
+**Where the 30 s went.** `lp_dive` was default OFF and, when on, ran after
+the heuristics-first phase and its extension (up to 70% of the limit): it
+started at about 21 s. Before the dive: the kernel spec
+build 4.1-5.7 s and two OBBT rounds 15-20 s. The nine "infeasible
+assignments" of #2595's refuter table were captured under an OBBT cut short
+at its share; with the full OBBT, cool12's first assignment is feasible.
+
+**Ceiling.** With the spec and the full two-round OBBT box served from a
+capture, the dive alone reached a verified point within 12 s on 5 of 10
+instances in both reps (cool12, warm15, mild11, cold13_95, mild11_95;
+6.6-11.5 s). With one OBBT round, 3 of 10, a different 3: the second round
+helps on balance and is not monotone. The misses failed on one completion
+NLP; SCIP proves each of those assignments infeasible (1.5-2.6 s). Each
+attempt there ran to its 10 s cap, at about 60 ms an Ipopt iteration.
+
+**Built.**
+
+1. *Ranged equality rows.* The kernel states a linear equality as two
+   fixed `<=` rows; `_KernelNodeLP.lp` drops the exact negation and gives
+   the first a `row_lower`. 1612 rows fewer on cool12 (16923).
+2. *Greedy OBBT order* (Gleixner et al. 2017; SCIP's `prop/obbt`): next,
+   the open bound nearest the last LP point, relative to its width.
+   With 1 and 2, two rounds on cool12 took 9.2 s against 21.3 s in one
+   run (16.3-16.8 s in two others), every bound within 2e-7 of the old
+   order's. Primal simplex on top reached 7.0 s but left an LP unsolved;
+   not taken.
+3. *Lazy lift certificate.* The spec build's real-box pass asked
+   `_lift_certificate` (a DCP walk, then an interval Hessian) of every
+   node; its answer matters only for a node relaxed to one aux column,
+   so it is now asked only then. Spec build 4.4-4.6 -> 2.7-2.9 s on cool12
+   and mild11; the spec is identical, array for array, on all 74 in-repo
+   corpus instances (40 build one) against main. Bound-neutral.
+4. *The dive beside the phase.* `Model.solve` starts `lp_dive` on a clone
+   in a thread with the heuristics-first phase (`DISCOPT_LP_DIVE_CONCURRENT`,
+   default ON), ending by 85% of the limit, 3 OBBT threads. A stop event
+   (`lp_dive`, `search`, `obbt_round`) ends it when the phase finds a
+   point; otherwise its point is re-verified on the declared model.
+   Under contention the spec build takes about 4.6 s, not 2.8 s
+   (the GIL).
+
+**Measured, 30 s `Model.solve`, the 10 gastrans582 instances, 2 reps,
+interleaved.** Concurrent dive with `lp_dive`'s defaults (OBBT share 0.35,
+10 s per completion attempt): no instance has a point in both reps. With
+OBBT share 0.5 and 4 s per attempt: warm15, mild11,
+cold13_95 and mild11_95 have a verified point in both reps, each certified
+optimal (zero objective); before, 0. Those settings are the concurrent
+dive's (`_LP_DIVE_CONCURRENT_KW`). Standalone at 27 s the dive finds 6 of
+10 (share 0.5).
+
+**Graduation panel** (in-repo corpus, 30 s, the 62 instances with integer
+columns, dive on vs off, interleaved): 0 incorrect, every point verified,
+certified 50 = 50, points 59 vs 60, total wall 499 vs 500 s. The one point
+lost, bchoco07's, was found in 0 of 3 reruns of either arm. `lp_dive`
+graduated default ON (`DISCOPT_HEUR_LP_DIVE=off` opts out).
+
+**Left on #2595.** cool12, cold17_95 and cool14_95: the refuter leaves an
+infeasible assignment open at its 60-node cap and the completion NLP
+spends its attempts on it. warm15_95, warm31_95, freezing30_95: a point in
+one rep of two. beuster and nuclear49 share nothing with this class
+(nuclear49's SCIP point is at 30.00 s).
+
+## 165. #2595: completing and refuting the dive's assignments (2026-12-16)
+
+Goal: a point within 30 s on the 10 gastrans582 instances of #2595. Measured
+on top of section 164 (`7474a9c60`). Scripts and run data in the session
+scratchpad, not committed. **No instance moved.** Six instances get points in
+30 s solves with and without everything below; cold17_95, cool12, cool14_95
+and freezing30_95 got none in any run. What ships is sound and faster where
+measured, and is recorded here with the reason it did not move the panel.
+
+### 165.1 Assignment presolve for the refuter (built, neutral)
+
+Entry experiment on cool12's dive assignment. SCIP 10's presolve, by ablation
+(active variables / rows; then the size and cold solve of discopt's relaxation
+LP built from SCIP's presolved export):
+
+| SCIP presolve | vars / rows | discopt LP | cold LP |
+|---|---|---|---|
+| full | 205 / 268 | 679 x 2295 | 8-11 ms |
+| no dual reductions | 415 / 375 | 997 x 2928 | 9 ms |
+| no aggregation | 788 / 922 | 1774 x 5458 | 45 ms |
+| no linear presolve | 1701 / 3723 | 4663 x 15930 | 113 ms |
+| none | - | 5249 x 16705 | 93 ms |
+
+Built: `refute_assignment` presolves the kernel spec with the assignment's box
+as its global box (`presolve_spec`, plus duplicate-term and duplicate-product
+merging and dropping rows the box implies), then refutes on the reduced spec.
+Node LP 5243 x 15371 -> about 2050 x 6150; node 45-50 ms -> 18-20 ms. On the
+9 captured assignments, refuted at a 60-node cap: 5 against 4 on the full
+spec. All 21 refutations on cold17_95 are infeasible per SCIP.
+
+Falsified on the way: carrying the model's DAG FBBT into the reduced engine
+(mapping the box through the presolve). cool12 260 nodes against 246 without;
+cold17_95 91 nodes in 6.8 s against 58 in 1.3 s. Not done.
+
+The presolve costs 0.3-0.4 s per assignment (`presolve_spec` is Python; hot:
+`equalities()` and the Fraction-based right-hand sides). Staged: the full
+spec gets 5 nodes first (`_QUICK_REFUTE_NODES`), and only a survivor is
+presolved. On cold17_95's 18 dive assignments: all 18 refuted within 5
+full-spec nodes, 4.4 s in all, against 7.4 s through the presolve.
+
+Panels, 30 s `Model.solve`, interleaved, every point `verify_point`-clean:
+presolve ON 12 / OFF 13 points of 30 (3 reps); with staging ON 14 / OFF 11.
+The OFF arm runs the same code in both panels and went 13 -> 11, so the
+difference is spread. No instance changed.
+
+### 165.2 The dive's leaves are one flip from feasible
+
+SCIP's minimum Hamming distance (binaries; general integers free) from
+discopt's leaf to a feasible assignment: cool12 1; cold17_95 1, and 6 on two
+leaves stopped at 60 s with a bound of 1. On cool12 the flip opens a valve
+(`i2074`: closed forces the arc's flow to 0 and frees its end pressures).
+
+Neither propagation nor refutation can pick the flip. From the dive's own
+leaf on its OBBT box, flipping each of 248 binaries: propagation kills 236
+and a 5-node refutation none more, in 4.8 s. Of the 11 kept (the leaf and
+10 flips), SCIP finds 2 feasible (flips 136 and 204, 0.2 s each at node 1)
+and proves 9 infeasible in 2.0-4.5 s and 45-403 nodes each. discopt's
+refuter leaves all 11 open at 255 nodes; `run_root_presolve` refutes none.
+So proving these infeasible is hard for SCIP too; finding the feasible one
+is easy, given a fast NLP.
+
+SCIP's own first points: ALNS on cool12, cold17_95 and freezing30_95 (8-9 s;
+with no incumbent only its RENS neighbourhood can run), MPEC on cool14_95
+(17.9 s).
+
+### 165.3 The completion NLP, substituted (built)
+
+On a fixed assignment, discopt's completion NLP took 2.6-4.1 s where it
+succeeded (cool12's 2 feasible flips) and ran to every cap where it did not.
+SCIP's sub-NLP runs on a model about 10x smaller. `ModelRepr.substitute` got
+two options, both exact and both default off:
+
+- `nonlinear_affine`: a doubleton's column is mapped affinely even inside a
+  nonlinear term, as SCIP's `SCIPaggregateVars` does. Refused by default
+  because interval arithmetic then widens enclosures (st_e32, section 154);
+  an NLP that is only evaluated has none.
+- `bound_fixed`: a column whose bounds coincide becomes a constant, with no
+  defining row (508 of 1081 remaining cool12 columns were such).
+
+`lp_dive` now solves each completion on the substituted model and lifts the
+point through the chain; `verify_point` on the declared model is unchanged.
+cool12 (columns, then the feasible flips' completion time):
+
+| substitution | columns | rows | flip 136 | flip 204 |
+|---|---|---|---|---|
+| none | 2186 | 3732 | 4.06 s | 2.59 s |
+| default | 1296 | 2964 | 2.65 s | 1.82 s |
+| + nonlinear_affine | 1081 | 2747 | 1.06 s | 0.66 s |
+| + bound_fixed | 492 | 1577 | 0.78 s | 0.52 s |
+
+Ipopt (MUMPS) on the default-substituted model: 2.0 and 3.6 s, against
+POUNCE's 2.65 and 1.82 s; the backend is not the gap. In 30 s solves the
+successful completions on five instances took 0.14-0.37 s. Panel on the
+10 instances, 2 reps: ON 10 / OFF 11 points, the same instances, all
+verified. `DISCOPT_LP_DIVE_REDUCED_NLP=0` opts out.
+
+Corpus panel (`flag_onoff_corpus_panel.py`, the in-repo 74, 30 s, 2 jobs):
+0 problems, 143 incumbent feasibility checks, certified 60 -> 60, none
+gained or lost, no bound past a reference, total wall 577 -> 575 s. Nodes
+differ only on time-limited rows (casctanks, heatexch_gen1, tspn12,
+cvxnonsep_psig30) and tspn08 (89/91). bchoco07 had a point OFF and none ON;
+re-run, a point in 3 of 7 OFF and 2 of 7 ON, every time from another phase
+(the dive found none in either arm). ON, the dive ran 10 completions where
+OFF ran 1, which competes with that phase for the interpreter; the runs do
+not separate that from spread. It stays a noted risk, not a measured loss.
+
+### 165.4 A one-flip leaf repair (measured, not shipped)
+
+After a failed completion, the repair scanned the leaf's one-flip
+neighbourhood through the filters of 164.2 and completed each survivor on
+the reduced NLP (1.5 s cap). Ordered by the failed NLP's final iterate (the
+largest relative row violation among rows one continuous column away from
+the binary's rows), flip 204 was first of the 11 survivors on cool12; in
+column order it was 10th. Offline that is about 3 s from a failed leaf.
+
+In the solve it never had the time. The dive's window is 22 s of 30 (it
+opens at 3.9 s): spec 4.3 s and OBBT 8.5 s, then 5.3 s of tree to the first
+leaf on cool12 (node LPs 2.3 s, refutation 2.0 s, propagation 1.0 s). The
+first completion started at 18.3-21.4 s of the window, and the repair got
+0-1.3 s in every run. Things tried, each on cool12: one completion attempt
+instead of three (60 of 60 point-finding completions in three panels
+succeeded on the first); a 1.5 s cap on the reduced NLP; one OBBT round
+(the first leaf at 15.1 s, or none); starting the dive at 1 s by skipping
+the early-point pass (the OBBT share and a slower tree took the gain). None
+gave the repair its 3 s. The repair is not shipped; this record is.
+
+### 165.5 Where #2595 stands
+
+The gap is the dive's fixed cost, not one step: SCIP reaches these points
+at 8-18 s with root OBBT 6.6 s and sub-solves of 0.2-0.9 s, while discopt's
+dive spends 13 s before its tree. Moving these four instances needs a
+cheaper dive front end (spec and OBBT), measured on one instance family,
+which section 2 of CLAUDE.md does not let a change rest on.
+
+## 166. #2590: frustrated-cycle rows for the native kernel, and an aging cut pool (2026-12-16)
 
 **Hypothesis.** Products `y_ij = x_i x_j` of `[0,1]` variables satisfy the
 cycle inequalities of the boolean quadric polytope (Barahona-Mahjoub; valid on the
@@ -23275,12 +23483,12 @@ Commands (session scratchpad, not the repo): `cycle_probe.py` (entry), `scan2.py
 **Retired (2026-12-17).** On review the opt-in above was not worth keeping: it helped
 one instance of six and harmed three. `DISCOPT_KERNEL_CYCLE_CUTS`, its producer hook and
 the kernel's `cut_pool_rows` pool were deleted in the PR that would have added them; the
-separator stays in `_relax/cycle_cuts.py` for the MILP route (§165). The measurements
+separator stays in `_relax/cycle_cuts.py` for the MILP route (§167). The measurements
 above are the record; what would reopen it is unchanged.
 
-## 165. #2590: frustrated-cycle rows on the exact binary MILP route (2026-12-17)
+## 167. #2590: frustrated-cycle rows on the exact binary MILP route (2026-12-17)
 
-**Hypothesis.** The kernel form (§164) fires on 6 corpus instances. The larger home
+**Hypothesis.** The kernel form (§166) fires on 6 corpus instances. The larger home
 for cycle rows is the exact `binary.multilinear` MILP route, where every pair
 product `x_i x_j` of binaries is its own column and HiGHS solves the reform. Adding
 the binding triangle and chordless 4-cycle rows over those columns before the solve
@@ -23406,3 +23614,4 @@ slower than HiGHS on this class (R loses to H on all 12). The static rows on HiG
 (above) remain the better form. What would reopen it: a HiGHS release whose lazy or
 cut callback accepts rows, or row aging in the Rust driver's node pool together with
 an engine at HiGHS's speed on these models.
+
