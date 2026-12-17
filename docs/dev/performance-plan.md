@@ -23391,3 +23391,227 @@ at 8-18 s with root OBBT 6.6 s and sub-solves of 0.2-0.9 s, while discopt's
 dive spends 13 s before its tree. Moving these four instances needs a
 cheaper dive front end (spec and OBBT), measured on one instance family,
 which section 2 of CLAUDE.md does not let a change rest on.
+
+## 166. #2590: frustrated-cycle rows for the native kernel, and an aging cut pool (2026-12-16)
+
+**Hypothesis.** Products `y_ij = x_i x_j` of `[0,1]` variables satisfy the
+cycle inequalities of the boolean quadric polytope (Barahona-Mahjoub; valid on the
+continuous box with exact products, Burer-Letchford). The McCormick rows miss
+them, so separating them on the kernel's root relaxation raises every node's
+bound on models whose product graph has frustrated cycles. Kill: no certification
+or bound gain beyond the rep spread on the instances where they fire, or any
+bar-1 failure.
+
+**Entry experiment (root bound, `build_uniform_relaxation`).** sporttournament14
+(max, opt 96) 120 -> 108 with 15 rows; edgecross10-040 48 -> 142 (= opt);
+faclay20h 3543 -> 13347 (opt 15549); autocorr_bern20-05 -4096 -> -3976. About 50M
+feasible-point checks against the rows found no violation. Of these, only
+sporttournament14 reaches the native kernel; the pure-binary instances route to
+the HiGHS MILP route and never build a kernel spec.
+
+**Population.** 0 of the 74 in-repo instances fire. A solve-path scan over 720
+MINLPLib nonconvex quadratics (15 s each, specs captured as the solver builds them,
+presolved bounds) fires on 6: sporttournament14 (17 rows) and pointpack06/08/10/12/14
+(6, 20, 62, 77, 87 rows). An earlier scan that built specs at the declared bounds
+reported other instances; it measured the wrong spec and is retracted.
+
+**First form: fixed rows in every node LP.** Panel (6 instances, 3 interleaved
+reps, 60 s, load ~1.0): bar 1 clean (144 checks). sporttournament14 certified 0/3 ->
+3/3 (7.7 s, 1523 nodes vs ~20.2k at the limit); pointpack06/08 certified in both
+arms; pointpack10/12/14 harmed (max problems, higher bound is worse): 0.263 -> 0.267,
+0.252 -> 0.315, 0.241 -> 0.286, with nodes 18420 -> 13970, 8334 -> 3679, 3616 -> 1904.
+Root gain does not separate the two groups (relative root gain 0.10 on
+sporttournament14, 0.08-0.11 on pointpack10-14). A gate on edges with an integer
+operand was falsified: sporttournament14 with only its 20 integer-integer edges, or
+its 58 edges with any integer operand, stays at the time limit (bound 98).
+
+**Second form: an aging cut pool (§152's named follow-up).** The rows are the last
+fixed rows of the spec and `SpatialTreeConfig::cut_pool_rows` makes them a tree-level
+pool. A pool row enters a node LP only when the separation loop finds it violated at
+that LP's point (up to `cut_pool_rounds = 5` rounds); a child inherits it only while
+it binds at the parent (`binding_cuts`), so a row that stops binding ages out of the
+subtree and returns when violated. Rounding until no pool row is violated gives the
+same LP optimum as the full row set, so aging changes LP size, not LP strength.
+
+Pre-registered kill: pointpack10-14 must recover their OFF node rate while
+sporttournament14 keeps its win. **Killed.** Panel, pool vs OFF (same design,
+load 0.97-1.26): 72 checks, 0 violations, all incumbents feasible on a fresh parse.
+
+| instance | OFF | pool | fixed rows (first panel) |
+| --- | --- | --- | --- |
+| sporttournament14 | 0/3 cert, bound 99, 20.5k nodes | 3/3 cert, 8.2 +- 0.6 s, 1839 nodes | 3/3, 7.7 s |
+| pointpack06 | 3/3, 3.1 s | 3/3, 3.3 s | 3/3, 3.4 s |
+| pointpack08 | 3/3, 46.5 +- 3.7 s | 3/3, 40.9 +- 2.8 s | 3/3, 50.0 s |
+| pointpack10 | 0.2629, 19.3k nodes | 0.2659, 15.9k | 0.267, 14.0k |
+| pointpack12 | 0.2518, 8.9k nodes | 0.2689, 4.7k | 0.315, 3.7k |
+| pointpack14 | 0.2405, 3.7k nodes | 0.2694, 2.3k | 0.286, 1.9k |
+
+The pool is better than fixed rows everywhere and still harmful on pointpack10-14.
+Two measurements say why aging cannot close it:
+
+- Per-node LP time on pointpack12 (30 s, timers around the node's first solve and
+  around each separation re-solve, since removed): first solve 8.4 ms/node OFF,
+  10.7 ms with the pool, 13.9 ms with fixed rows; a pool re-solve costs 1.8 ms. With
+  no cut inheritance at all (every pool row re-separated at every node) the first
+  solve, whose rows are then identical to OFF, costs 27.7 ms: the cost follows the
+  boxes this tree visits, not the rows.
+- Bound at an equal node budget (pointpack12, `max_nodes`): 1 node 0.833 OFF vs
+  0.741 pool; 30 nodes 0.467 vs 0.473; 150: 0.347 vs 0.383; 500: 0.304 vs 0.335;
+  1500: 0.268 vs 0.301 (fixed rows 0.338). The rows win only at the root. From
+  about 30 nodes on, each node of their tree is worth less, so the harm is in the
+  branching the rows induce, not in LP throughput. The likely mechanism (untested):
+  the rows pull the product columns toward consistent values at the LP point, so the
+  gap-based branching picks less useful terms.
+
+Instrument note: the kernel's `n_node_pivots` undercounts. The engine profiler shows
+571k dual pivots on pointpack12 OFF where the counter reports 285k (the cost-
+perturbation clean-up pivots are not added), so per-node cost above is wall time,
+not that counter.
+
+**Verdict.** `DISCOPT_KERNEL_CYCLE_CUTS` stays default OFF, kept as a documented
+opt-in (cert-clean; certifies sporttournament14; harmful on 3 of 6). The pool is
+its only form. The cut pool itself (`cut_pool_rows`, default 0) is general kernel
+machinery, inert unless a producer asks for it (a never-violated pool leaves the
+tree node for node identical, tested). What would change the verdict: branching that
+is not misled by the rows on continuous-only product graphs, measured on
+pointpack10-14 at an equal node budget first.
+
+Commands (session scratchpad, not the repo): `cycle_probe.py` (entry), `scan2.py`
+(solve-path population scan), `run1.py` + `panel.sh` / `panel_pool.sh` (the panels),
+`diag.py` (kernel counters per arm), `nodebud.py` (bound at a node budget).
+
+**Retired (2026-12-17).** On review the opt-in above was not worth keeping: it helped
+one instance of six and harmed three. `DISCOPT_KERNEL_CYCLE_CUTS`, its producer hook and
+the kernel's `cut_pool_rows` pool were deleted in the PR that would have added them; the
+separator stays in `_relax/cycle_cuts.py` for the MILP route (§167). The measurements
+above are the record; what would reopen it is unchanged.
+
+## 167. #2590: frustrated-cycle rows on the exact binary MILP route (2026-12-17)
+
+**Hypothesis.** The kernel form (§166) fires on 6 corpus instances. The larger home
+for cycle rows is the exact `binary.multilinear` MILP route, where every pair
+product `x_i x_j` of binaries is its own column and HiGHS solves the reform. Adding
+the binding triangle and chordless 4-cycle rows over those columns before the solve
+should shorten the solve on graph-partition-like models. Kill criterion: no
+certified instance faster outside the spread, or any soundness check failing.
+
+**Validity.** Every original binary point extends to the reform with the pair
+columns at their exact products, and every cycle row admits such a point. So the
+rows keep the reform's optimum; they may cut points whose pair columns are off the
+product, which is the point.
+
+**Entry experiment** (scratch probe with warm `highspy`, 17 MILP-route instances,
+3 interleaved reps, 60 s): 204 checks, 0 violations. graphpart_3g-0444 23.6 ->
+8.4 s, graphpart_3pm-0344 20.3 -> 6.1 s, sporttournament20 22.4 -> 18.4 s,
+faclay20h bound 5642 -> 12052. Losses on dense graphs: edgecross20-040 23.0 ->
+41.4 s, edgecross14-098/137 bounds looser, autocorr_bern20-05 11.9 -> 18.8 s.
+Passed; built.
+
+**Build** (`DISCOPT_MILP_CYCLE_ROWS`, default OFF, `_relax/cycle_cuts.py`
+`add_milp_cycle_rows`, read where `solve_model` adopts the reform). Separation runs
+on the reform's LP with the in-house simplex: equalities passed natively, each
+round warm-started from the previous basis, at most 100 rows per round, 500 in
+all, 15% of the remaining time. A round whose LP fails is dropped and the earlier
+rows are kept. Warm rounds took graphpart from 4.6 s (cold, `[A; -A]`) to 0.27 s.
+
+**Population scan.** Of 720 MINLPLib nonconvex quadratics, 134 adopt the reform and
+132 have cycles: graphpart 25, sporttournament 22, edgecross 19, chimera about 20,
+sonet 13, faclay 6, graphpart_clique 6, qspp 6, a few others.
+
+**Population panel** (132 instances, production flag, 30 s, 2 workers, arms
+back-to-back in alternating order): 264 runs, 0 crashed, 514 checks (bound vs
+`minlplib.solu`, incumbent feasibility on a fresh parse, objective vs optimum),
+0 violations. Certified 46 OFF vs 44 ON. Certified ON only: graphpart_3g-0444,
+graphpart_3pm-0344. Certified OFF only: chimera_mis-01/02, edgecross10-050,
+edgecross20-040. Faster: seven graphpart, sporttournament16/18/20,
+toroidal2g20_5555. Slower: chimera_k64ising-01, edgecross10-040/090,
+graphpart_2g-1010-0824. Bound tighter on most uncertified chimera, sporttournament,
+edgecross10-070/14-058 and toroidal3g7. Looser where no row was added
+(`stop=no_lp` on faclay20h/33/35 and edgecross14-137/20-080/22-048/24-057: the
+root LP did not finish inside the share, so the time was lost), and on
+sporttournament36/44.
+
+**Repeats on the movers** (10 instances, 3 interleaved reps, 60 s, 1 worker;
+mean +- sd wall, all 60 runs feasibility-verified, every run certified in both
+arms):
+
+| instance | OFF | ON | rows |
+|---|---|---|---|
+| graphpart_3g-0444 | 20.1 +- 3.4 | 7.8 +- 1.4 | 322 |
+| graphpart_3pm-0344 | 17.3 +- 2.6 | 5.4 +- 0.9 | 289 |
+| chimera_mis-01 | 27.3 +- 5.2 | 31.2 +- 0.2 | 500 |
+| chimera_mis-02 | 27.4 +- 3.9 | 30.5 +- 5.6 | 500 |
+| edgecross10-050 | 21.6 +- 4.1 | 28.1 +- 5.2 | 500 |
+| edgecross20-040 | 19.8 +- 3.8 | 34.0 +- 6.2 | 470 |
+| chimera_k64ising-01 | 9.1 +- 1.4 | 17.3 +- 2.5 | 131 |
+| edgecross10-040 | 6.9 +- 1.0 | 11.4 +- 2.0 | 500 |
+| edgecross10-090 | 4.3 +- 0.9 | 6.1 +- 1.0 | 500 |
+| graphpart_2g-1010-0824 | 2.8 +- 0.4 | 6.0 +- 1.1 | 137 |
+
+The four certified-OFF-only flips at 30 s are time-limit effects (each certifies in
+both arms at 60 s), but the slowdowns behind them are real and outside the spread.
+
+**What does not predict the harm.** Root gap closed by the rows (against the
+oracle, diagnostic only) is 1.00 on edgecross10-040 and 10-090 and 0.99 on
+graphpart_2g-1010, all of which lose, and 0.77-0.95 on the graphpart winners. The
+loss is the solve on a reform carrying hundreds of dense rows (plus 2-6 s of
+separation on edgecross), not a weak cut. A selector keyed to closure would not
+separate the classes, and none was built.
+
+**Verdict.** Bar 1 holds (0 violations; no certification loss at 60 s). Bar 2 does
+not: the harm on dense edgecross and chimera graphs (1.3-2.1x slower, consistent
+across reps) is a class, as is the graphpart/sporttournament gain. Cycle rows are
+not a default component of HiGHS (and SCIP ships its odd-cycle separator disabled),
+so the neutral-is-enough clause does not apply. `DISCOPT_MILP_CYCLE_ROWS` stays
+default OFF, **kept as a documented opt-in** for graph-partition-like models. What
+would change that: handing the rows to the MILP solver as a cut pool (rows that
+enter only when violated) instead of static rows, or a measured predictor of the
+dense-graph slowdown; either is re-panelled on the same 132 instances.
+
+Commands (session scratchpad, not the repo): `milpcyc.py` (entry), `scan1.py`
+(population), `runp.py` + `pair.sh` / `runpop.sh` (panel), `reps.sh` (repeats),
+`popsum.py` / `repsum.py` (summaries).
+
+**Addendum: the cut pool (falsified, 2026-12-17).** The verdict above named a cut
+pool as the route to a default. Two findings close it.
+
+1. *HiGHS cannot take one.* highspy 1.16.1 declares
+   `kCallbackMipDefineLazyConstraints` (8) and `kCallbackMipGetCutPool` (7), and
+   `startCallback` accepts both, but on a small MILP with presolve off neither fired
+   (only `kCallbackMipSolution` did, 4 calls). `HighsCallbackInput` carries
+   `user_solution`/`user_interrupt` and no cut fields. There is no way to hand HiGHS
+   rows that enter only when violated.
+2. *The in-house substitute loses.* The Rust MILP driver has a fractional-node
+   separator (`solve_milp_with_lazy_cuts(node_callback=...)`, #1141): rows are
+   separated at node LPs and folded in when violated. Entry probe (scratch
+   `pool/nodecyc.py`; 15 instances, 1 rep, 60 s, arms rotated): H = production
+   default (HiGHS, rows off), R = the reform on the Rust driver, RN = R plus cycle
+   separation at nodes (50 most violated per call, cap 2000). Kill criterion: RN not
+   faster than H on any certified instance. 29 certified objectives checked against
+   `minlplib.solu`, 0 wrong.
+
+| instance | H | R | RN (rows) |
+|---|---|---|---|
+| graphpart_3g-0444 | 17.3 s | 21.1 s | 38.8 s (801) |
+| graphpart_3pm-0344 | 14.9 s | 15.9 s | 24.2 s (545) |
+| graphpart_3g-0344 | 5.1 s | 6.5 s | 16.8 s (526) |
+| graphpart_2g-1010-0824 | 2.2 s | 4.6 s | 5.7 s (73) |
+| edgecross10-040 | 5.8 s | 11.4 s | 17.7 s (700) |
+| edgecross10-090 | 3.7 s | 4.7 s | 7.9 s (600) |
+| edgecross10-050 | 19.1 s | 31.4 s | uncertified (1500) |
+| edgecross20-040 | 17.6 s | uncertified | uncertified (1141) |
+| chimera_mis-01 | 23.0 s | uncertified | uncertified (2000) |
+| chimera_k64ising-01 | 7.9 s | uncertified | uncertified (430) |
+| sporttournament20 | 16.7 s | 53.9 s | 40.3 s (10) |
+| toroidal2g20_5555 | 6.8 s | 8.9 s | 7.0 s (145) |
+
+On the two instances no arm certified, the Rust arms end with the tighter bound (edgecross10-070: H 555, R 680.5, RN 585; edgecross14-058: H 190, R 251.3, RN 204.7), R ahead of RN, so it is the Rust engine and not the rows; noted, not pursued here.
+
+Killed: RN is faster than H nowhere. The rows do their job on the tree (graphpart_3g-0444
+3700 -> 111 nodes, edgecross10-040 838 -> 7), but the driver folds them in for good, so
+every later node LP carries hundreds of dense rows, and the Rust driver is itself
+slower than HiGHS on this class (R loses to H on all 12). The static rows on HiGHS
+(above) remain the better form. What would reopen it: a HiGHS release whose lazy or
+cut callback accepts rows, or row aging in the Rust driver's node pool together with
+an engine at HiGHS's speed on these models.
+
