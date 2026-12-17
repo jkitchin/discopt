@@ -35209,6 +35209,45 @@ def _solve_continuous(
         _error_reason = None
         constraint_duals = bound_duals_lower = bound_duals_upper = None
 
+    # #2622: the screen above is deliberately loose (atol 1e-3) so it never refuses
+    # a point the NLP CONVERGED to within its own tolerance. A point the NLP did not
+    # converge to has no such claim: an interior-point solve that gives up on an
+    # infeasible model stops at its least-infeasible iterate, which on a convex model
+    # infeasible by a margin of 1e-5..1e-4 sits inside that screen. #1493 below then
+    # reported it as ``status="feasible"`` -- an incumbent that
+    # ``discopt.validation.feasibility`` rejects by 20-100x its tolerance
+    # (``exp(x) + y^2 <= 1``, ``x >= 1e-4``: violation 1.0e-4, allowed 1e-6). So on
+    # this route an unconverged point must pass the incumbent verifier itself
+    # (``verify_point``, row-scaled 1e-6) before it may be reported as ``x``;
+    # otherwise it is withheld exactly like a screened-out iterate. Downgrade-only:
+    # it removes an incumbent and never touches a bound (this path has none when the
+    # NLP did not converge), so it cannot loosen or falsify a certificate.
+    if (
+        certify_convex
+        and x_dict is not None
+        and nlp_result.x is not None
+        and nlp_result.status != SolveStatus.OPTIMAL
+    ):
+        from discopt.validation.feasibility import verify_point
+
+        _vr = verify_point(model, np.asarray(nlp_result.x, dtype=np.float64), evaluator=evaluator)
+        if not _vr.ok:
+            logger.warning(
+                "continuous NLP stopped without converging (status=%s) at a point the "
+                "incumbent verifier rejects (%s); withholding it (issue #2622). The "
+                "final iterate is in result.last_iterate.",
+                status,
+                _vr.reason,
+            )
+            _last_iterate = x_dict
+            _last_iterate_violation = _iterate_violation()
+            obj_val = None
+            x_dict = None
+            _c_bound = None
+            _c_gap = None
+            if _error_reason is not None:
+                _error_reason += f"; its final iterate failed verification ({_vr.reason})"
+
     # #1493: an NLP failure that nevertheless left a point which PASSED the
     # false-primal screen above is not an error in the caller's terms -- it is a
     # feasible incumbent without an optimality proof, which is exactly

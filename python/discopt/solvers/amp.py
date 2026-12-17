@@ -2469,7 +2469,19 @@ def _solve_amp_impl(
                     certify_convex=True,
                 )
                 result.convex_fast_path = True
-                return _finish(result)
+                if result.status != "error" or result.x is not None:
+                    return _finish(result)
+                # #2622: the single NLP failed and left no point (on a convex model
+                # infeasible by a small margin, POUNCE stops at its least-infeasible
+                # iterate, which is withheld). Returning that ``error`` ended the AMP
+                # solve where the default route falls through to its global search
+                # and certifies ``infeasible``. AMP's own loop below (root FBBT,
+                # nonlinear bound tightening, the MILP relaxation) is that search.
+                logger.info(
+                    "AMP: convex single NLP ended without a point (%s); continuing with "
+                    "the partitioning algorithm",
+                    result.error,
+                )
         except Exception as exc:
             logger.debug("AMP: convex delegation check failed: %s", exc)
 
