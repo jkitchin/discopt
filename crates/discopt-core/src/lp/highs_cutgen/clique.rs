@@ -425,9 +425,11 @@ pub struct CliqueTable {
     num_entries_after_presolve: i32,
     /// `numNeighbourhoodQueries`.
     pub num_neighbourhood_queries: i64,
-    /// A wall-clock deadline for [`Self::run_clique_merging`], which stops between
-    /// cliques once it has passed (each merge already made stands). `None` (the
-    /// default) is HiGHS's behaviour: merge until the entry budget.
+    /// A wall-clock deadline for the loops HiGHS bounds by work only: clique
+    /// extraction (between rows), [`Self::run_clique_merging`] (between cliques) and
+    /// [`Self::separate_cliques`]' extension (between cliques). Each stops once it
+    /// has passed; every clique, merge and cut already made stands. `None` (the
+    /// default) is HiGHS's behaviour.
     pub deadline: Option<std::time::Instant>,
 }
 
@@ -578,6 +580,12 @@ impl CliqueTable {
                 .entry(cliqueid)
                 .or_insert(pos as i32);
         }
+    }
+
+    /// Whether [`Self::deadline`] has passed.
+    fn past_deadline(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
     }
 
     /// `findCommonCliqueId(numQueries, v1, v2)`.
@@ -1656,7 +1664,7 @@ impl CliqueTable {
         let mut entries: Vec<(usize, f64)> = Vec::new();
         let mut entry_pos: HashMap<usize, usize> = HashMap::new();
         for i in 0..nrows {
-            if i >= rows.num_orig_rows {
+            if i >= rows.num_orig_rows || self.past_deadline() {
                 break;
             }
             let (start, end) = (rows.ar_start[i], rows.ar_start[i + 1]);
@@ -2149,10 +2157,7 @@ impl CliqueTable {
         let max_new_entries = self.num_entries as i64 + dom.num_model_nonzeros() as i64;
         let mut have_non_model = false;
         for k in 0..numcliqueslots {
-            if self
-                .deadline
-                .is_some_and(|d| std::time::Instant::now() >= d)
-            {
+            if self.past_deadline() {
                 break;
             }
             let ck = self.cliques[k];
@@ -2448,6 +2453,9 @@ impl CliqueTable {
         let mut runcliquesubsumption = false;
         let mut cuts = Vec::with_capacity(data.cliques.len());
         for ci in 0..data.cliques.len() {
+            if self.past_deadline() {
+                break;
+            }
             let mut clique = std::mem::take(&mut data.cliques[ci]);
             let mut extensionend = data.z.len();
             for &v in &clique {

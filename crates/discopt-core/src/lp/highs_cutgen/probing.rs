@@ -286,8 +286,9 @@ pub struct Prober<'a> {
     /// `mipdata_->implications`.
     pub implics: &'a mut Implications,
     is_int: Vec<bool>,
-    /// The caller's wall-clock deadline: presolve enumeration, presolve probing and
-    /// the clique merging after it stop between items once it has passed. HiGHS's
+    /// The caller's wall-clock deadline (by default the clique table's): presolve
+    /// enumeration, presolve probing, candidate probing and the clique merging after
+    /// presolve probing stop between items once it has passed. HiGHS's
     /// own `HPresolve` never checks its time limit inside these loops (rule 16
     /// enumeration ran 82 s on a 30 s limit), and this port inherited that: on a
     /// dense set-partitioning model presolve probing ran 79 s on a 30 s limit.
@@ -313,12 +314,14 @@ impl<'a> Prober<'a> {
         );
         let n = dom.col_lower.len();
         let is_int = (0..n).map(|j| dom.is_int(j)).collect();
+        // A table built under a deadline (the root separation's) passes it on.
+        let deadline = table.deadline;
         Prober {
             dom,
             table,
             implics,
             is_int,
-            deadline: None,
+            deadline,
         }
     }
 
@@ -790,7 +793,7 @@ impl<'a> Prober<'a> {
                     return st;
                 }
             }
-            if self.table.is_full() {
+            if self.table.is_full() || self.past_deadline() {
                 break;
             }
         }
@@ -1312,7 +1315,12 @@ impl Prober<'_> {
         if !self.dom.infeasible() {
             let mut v = view(self.dom, &self.is_int);
             let old_deadline = self.table.deadline;
-            self.table.deadline = self.deadline;
+            // The earlier of the prober's and the table's own (the root separation
+            // sets the latter).
+            self.table.deadline = match (self.deadline, old_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.table.run_clique_merging(&mut v);
             self.table.deadline = old_deadline;
         }
