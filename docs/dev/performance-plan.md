@@ -23702,5 +23702,81 @@ returned identical objectives, bounds and certificates in both arms. Cert-clean 
 net-positive on its one instance, so the flag graduates in the PR that adds it.
 
 **Where #2589 stands.** prob07, the one headline instance not certified, now
-certifies. The issue's general class (log-space rows inside MINLPs) is not addressed:
-it needs its own entry experiment on the 75 uncertified models above.
+certifies. The issue's general class, log-space rows inside MINLPs, was measured
+next and falsified in the form proposed (section 169).
+
+## 169. #2589: shared log variables inside MINLPs, as a model augmentation (falsified 2026-12-17)
+
+**Hypothesis.** #2589 proposes, for every row of a MINLP that is a GP row once its
+variables are known positive, one shared `u_x` per positive variable with the link
+`exp(u_x) <= x`, plus the row's convex log-space form, keeping every source row. The
+projection is exact (every feasible point extends with `u = log x`; the source rows
+cut anything the one-sided links admit). Claim: a stronger relaxation, so more
+certificates. Kill criterion: at a longer limit, ON certifies no more instances than
+OFF.
+
+**Prototype.** A model-level augmentation (scratch script, not committed). It selects
+rows with `gp._classify_constraint` under `posynomial.lower_bound_override` of the FBBT
+lower bounds, skips purely linear rows, and adds:
+- `u` boxed in `[log lb, log ub]`;
+- one-term rows (`m1 <= m2`, `m1 == m2`) in affine log form;
+- rows with an affine right side (constant or `c*x`) as `sum T_k <= rhs`, linear terms
+  kept in `x`, nonlinear ones as `exp(log c + a.u)`;
+- all other rows in the divided form `sum exp(l_k - l_m) <= 1`.
+
+On the issue's example it is accepted and both arms certify the optimum 1 at once,
+on the convex-MINLP route. The augmentation took at most 1.6 s per model.
+
+**Population.** The 95 MINLPLib discrete models with a positive nonlinear GP row
+(section 168), 30 s, ON against the earlier 30 s OFF run:
+
+| | ON | OFF |
+|---|---|---|
+| certified | 18 | 20 (4 gained, 6 lost) |
+
+- **Bounds, both uncertified (55):** tighter on 37, looser on 12. The largest moves are
+  fo9 5.73 -> 16.25 and flay06h 54.37 -> 58.00.
+- **Incumbents:** lost on 14 (fo/o/gastrans/pooling_epa3), gained on 7.
+- **Soundness:** no bound past a reference optimum; every ON incumbent verified on the
+  original model (`verify_point`).
+
+51 of the 95 run on the convex-MINLP route (`lp_nlp_bb`) in both arms. There the rows
+act as a separable extended formulation for the OA master: `x*y >= A` becomes affine
+in `u` plus 1-D links.
+
+**Interleaved recheck.** The 22 instances whose certificate or incumbent changed, run
+OFF/ON back to back at 30 s:
+- ON lost every incumbent on the 9 fo/o instances (OFF: 31-400);
+- ON lost 4 gastrans feasibility certificates (their route is "constant objective:
+  verify a feasible point"; ON leaves it for the spatial tree), plus m7 and nvs05.
+
+The fixed-integer NLP is not the cause: on o8_ar4_1 it solves to 399.674 on both the
+original and the augmented model (0.41 s and 0.55 s). The master's search changes.
+
+**Longer horizon (the kill test).** 20 convex-route instances neither arm certified at
+30 s, chosen by family and `ar` variant before any 120 s outcome was seen. 120 s,
+interleaved, one solve at a time (each uses about 3 cores):
+
+| | OFF | ON |
+|---|---|---|
+| certified | 3 | 2 |
+
+- **Lost:** m7_ar5_1, bound 106.458 -> 97.305 with ON.
+- **Bounds:** ON higher on 11, lower on 8. Better: flay06h 56.94 -> 59.95, o8_ar4_1
+  125.2 -> 135.6, no7_ar2_1 85.7 -> 93.2. Worse: fo7 17.12 -> 16.20, o7_ar2_1 105.8 ->
+  100.3.
+- **Incumbents:** mixed (o8_ar4_1 399.7 -> 301.4 and fo9 48.1 -> 36.7 better; fo7_2
+  17.75 -> 20.44 and fo9_ar2_1 43.6 -> 52.4 worse; o9_ar4_1 lost).
+
+**Verdict: falsified** in the form proposed. The 30 s bound advantage (37 tighter vs 12
+looser) shrinks to 11 vs 8 at 120 s and buys no certificate, while the primal side
+loses certificates. Nothing was committed; the prototype stays in the scratchpad.
+
+**What would reopen it.** A form that keeps the lifted rows out of the primal search:
+a master-only block in `lp_nlp_bb`, like the #2059 SOC outer block, with `u` columns
+and exp tangents separated in the master and the NLP subproblems on the original
+model. The 120 s bound data are the evidence against expecting much from it: the
+relaxation gain alone did not certify anything new here. The issue's fork reported
+its gains at 600 s on three instances, two of which (batch0812_nc, cvxnonsep_nsig30)
+current discopt already certifies without log rows, and the third, prob07, is
+section 168's GP route.
