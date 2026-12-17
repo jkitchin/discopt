@@ -134,6 +134,14 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`pounce-solver>=0.21` (core dependency and the `pounce` extra; was `>=0.20`).**
+  POUNCE 0.21.0 is the current release. It now refuses three option values that it used
+  to accept and then silently replace (`nlp_scaling_method=equilibration-based`,
+  `alpha_for_y=acceptor`, `fixed_variable_treatment=make_constraint`). discopt passes
+  none of them. The staged Pyodide wheel for the browser page
+  (`crates/discopt-wasm/web/wheels/`) is POUNCE's own 0.21.0 build, copied from the
+  `v0.21.0` tag. The MIPcc27 image pins `pounce-solver==0.21.0`.
+
 - **Spatial branching scores `exp`/`log`/`sqrt` terms (#2560).** The #1978 gap-scored rule
   now also measures the secant gap of `exp`, `log` and `sqrt` of an affine function of one
   column (`DISCOPT_SPATIAL_SCORE_UNIVARIATE`, default ON, `=0` restores the products-only
