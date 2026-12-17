@@ -50,6 +50,9 @@ def test_the_constraint_rows_stay_fixed_rows(monkeypatch):
 
 def test_the_kernel_certifies_it(monkeypatch):
     monkeypatch.delenv("DISCOPT_KERNEL_BLF_FULL_SUPPORT", raising=False)
+    # FBBT proves x >= 0.5, so this model is a geometric program and the #2589 GP
+    # route would solve it before the kernel; the kernel is what this test probes.
+    monkeypatch.setenv("DISCOPT_GP_IMPLIED_POSITIVITY", "0")
     r = _model().solve(time_limit=20)
     assert (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route
     assert r.status == "optimal" and r.gap_certified
