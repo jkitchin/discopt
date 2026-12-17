@@ -23272,6 +23272,12 @@ Commands (session scratchpad, not the repo): `cycle_probe.py` (entry), `scan2.py
 (solve-path population scan), `run1.py` + `panel.sh` / `panel_pool.sh` (the panels),
 `diag.py` (kernel counters per arm), `nodebud.py` (bound at a node budget).
 
+**Retired (2026-12-17).** On review the opt-in above was not worth keeping: it helped
+one instance of six and harmed three. `DISCOPT_KERNEL_CYCLE_CUTS`, its producer hook and
+the kernel's `cut_pool_rows` pool were deleted in the PR that would have added them; the
+separator stays in `_relax/cycle_cuts.py` for the MILP route (§165). The measurements
+above are the record; what would reopen it is unchanged.
+
 ## 165. #2590: frustrated-cycle rows on the exact binary MILP route (2026-12-17)
 
 **Hypothesis.** The kernel form (§164) fires on 6 corpus instances. The larger home

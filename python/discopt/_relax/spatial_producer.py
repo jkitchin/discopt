@@ -39,8 +39,6 @@ from typing import Optional
 import numpy as np
 import scipy.sparse as sp
 
-from discopt._relax import cycle_cuts as _cycle_cuts
-
 _TOL = 1e-12
 
 
@@ -1772,29 +1770,6 @@ def build_spatial_kernel_spec(
             # producer defect, and a dropped exponent would be read as ``p = 0``.
             raise AssertionError(f"term_pexp misaligned: {len(tpexp)} vs {len(tk)} terms")
 
-        # #2590 (``DISCOPT_KERNEL_CYCLE_CUTS``, default OFF): frustrated-cycle rows over
-        # the kernel's own ``x_i * x_j`` BlfTerms with unit-box operands, separated on the
-        # REAL-box root relaxation and appended as box-independent fixed rows. Valid in
-        # every node box: see ``cycle_cuts``. Off, the spec is unchanged.
-        n_cycle_rows = 0
-        if _cycle_cuts.kernel_cycle_cuts_enabled() and blf_w:
-            _edges = _cycle_cuts.unit_product_edges(
-                blf_w, blf_a_ptr, blf_a_cols, blf_a_coeffs, blf_a_const,
-                blf_b_ptr, blf_b_cols, blf_b_coeffs, blf_b_const, blf_square,
-                global_lo, global_hi,
-            )  # fmt: skip
-            if _edges:
-                _rows, _info = _cycle_cuts.separate_cycle_cuts(
-                    Ar, br, c, global_lo, global_hi, _edges, deadline=deadline
-                )
-                for _coef, _rhs in _rows:
-                    for _j, _v in _coef.items():
-                        fixed_cols.append(int(_j))
-                        fixed_coeffs.append(float(_v))
-                    fixed_row_ptr.append(len(fixed_cols))
-                    fixed_rhs.append(float(_rhs))
-                n_cycle_rows = len(_rows)
-
         return dict(
             n_cols=ncol,
             n_orig=n_orig,
@@ -1852,15 +1827,6 @@ def build_spatial_kernel_spec(
             # minimize-convention value back to model units — model = sign*(internal+off).
             meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),
             meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
-            # #2590: emitted only when rows were appended, so the OFF spec is unchanged.
-            **({"meta_cycle_rows": n_cycle_rows} if n_cycle_rows else {}),
-            # #2590: the cycle rows are the last fixed rows; as a pool they enter a
-            # node LP only while violated or binding (``SpatialTreeConfig::cut_pool_rows``).
-            **(
-                {"cut_pool_rows": n_cycle_rows, "cut_pool_rounds": _cycle_cuts.POOL_ROUNDS}
-                if n_cycle_rows
-                else {}
-            ),
             **_obj_floor_kw(
                 model,
                 float(getattr(rel, "obj_sense_sign", 1.0)),

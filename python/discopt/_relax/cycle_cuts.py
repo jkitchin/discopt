@@ -1,8 +1,8 @@
-"""Frustrated-cycle inequalities on the native kernel's bilinear products (#2590).
+"""Frustrated-cycle inequalities on pair-product columns (#2590).
 
-``DISCOPT_KERNEL_CYCLE_CUTS``, default OFF (CLAUDE.md section 5: bound-changing).
-
-The kernel bounds each product ``y_ij = x_i x_j`` by its own McCormick envelope. A
+Used by the exact binary MILP route (``DISCOPT_MILP_CYCLE_ROWS``, default OFF,
+:func:`add_milp_cycle_rows`). A relaxation bounds each product ``y_ij = x_i x_j``
+by its own McCormick envelope (on the ``binary.multilinear`` reform, Fortet rows). A
 set of products can satisfy every envelope while encoding contradictory relations
 between the variables: at ``x = 1/2`` the envelope admits ``y_ij`` anywhere in
 ``[0, 1/2]``, so a triangle can read "``x_1 = x_2``, ``x_2 = x_3``, ``x_1 != x_3``".
@@ -21,27 +21,25 @@ match the odd pattern ``F`` on every edge. For continuous ``x`` in ``[0, 1]`` wi
 the left side is linear in the ``y`` and ``x``, and its expectation equals its value
 at ``(x, y)`` because ``E[z_i z_j] = x_i x_j`` for ``i != j``. Every outcome satisfies
 the inequality, so the expectation does (Burer and Letchford, SIAM J. Optim. 20, 2009).
-The rows therefore hold at every point of the original feasible set inside the root
-box with each product column at its true value. The kernel only shrinks that box, so
-they are valid in every node box: box-independent fixed rows.
+The rows therefore hold at every point of the original feasible set with each product
+column at its true value, so they never cut the optimum of a model whose product
+columns are exact.
 
 What is admitted
 ----------------
-- An edge is a kernel ``BlfTerm`` that is exactly ``x_i * x_j``: one column per form,
-  coefficient 1, constant 0, not a square, ``i != j``. That term is the kernel's own
-  product: it regenerates the term's envelope on every node box and branches on it,
-  so its column is a product column, not a lifted model row.
-- Both operands' root bounds lie in ``[0, 1]``.
+- An edge is a pair-product column ``x_i * x_j`` (``i != j``) with both operands in
+  ``[0, 1]``; on the MILP route, a ``_bml_z`` column whose operands are two distinct
+  binaries (:func:`reform_pair_edges`).
 - Cycles: triangles, and four-cycles with no chord (a chorded four-cycle's
   inequality is the sum of its two triangles' inequalities).
 
-Separation runs on the real-box root LP (in-house simplex), keeps the most violated
-rows per round, and returns only the rows binding at the final LP point, so the
-node LPs do not carry dead rows (the section 152 lesson: 43 dense root rows cost
-sporttournament14 24% of its node rate). A failed root LP returns no rows; a later
-failure keeps the rows of the last solved LP.
+Separation runs on the LP relaxation (in-house simplex, each round warm-started),
+keeps the most violated rows per round, and returns only the rows binding at the
+final LP point, so the solve does not carry dead rows. A failed first LP returns no
+rows; a later failure keeps the rows of the last solved LP.
 
-Measurement: ``docs/dev/performance-plan.md`` section 164.
+Measurement: ``docs/dev/performance-plan.md`` sections 164 (the native-kernel form,
+retired) and 165 (the MILP route).
 """
 
 from __future__ import annotations
@@ -69,59 +67,6 @@ VIOLATION_TOL = 1e-6
 BINDING_TOL = 1e-7
 #: The LP layer's "no bound" sentinel (``INF`` is 1e20).
 _SENTINEL = 1e19
-
-
-def kernel_cycle_cuts_enabled() -> bool:
-    """``DISCOPT_KERNEL_CYCLE_CUTS`` -- separate root frustrated-cycle rows for the
-    native kernel.
-
-    Default OFF: bound-changing (CLAUDE.md section 5), behind its panel. See
-    ``docs/dev/flag-retirement-audit.md`` and ``performance-plan.md`` section 164.
-    """
-    from discopt.solver_tuning import _env_flag
-
-    return _env_flag("DISCOPT_KERNEL_CYCLE_CUTS", default=False)
-
-
-#: Separation rounds per node for the cut pool (``SpatialTreeConfig::cut_pool_rounds``).
-POOL_ROUNDS = 5
-
-
-def unit_product_edges(
-    blf_w,
-    blf_a_ptr,
-    blf_a_cols,
-    blf_a_coeffs,
-    blf_a_const,
-    blf_b_ptr,
-    blf_b_cols,
-    blf_b_coeffs,
-    blf_b_const,
-    blf_square,
-    lo,
-    hi,
-) -> dict[tuple[int, int], int]:
-    """``{(i, j): w}`` (``i < j``) for each kernel ``BlfTerm`` that is ``x_i * x_j`` with
-    both operands boxed in ``[0, 1]``. The first term for a pair wins."""
-    edges: dict[tuple[int, int], int] = {}
-    for t, w in enumerate(blf_w):
-        if blf_square[t]:
-            continue
-        a0, a1 = blf_a_ptr[t], blf_a_ptr[t + 1]
-        b0, b1 = blf_b_ptr[t], blf_b_ptr[t + 1]
-        if a1 - a0 != 1 or b1 - b0 != 1:
-            continue
-        if blf_a_coeffs[a0] != 1.0 or blf_b_coeffs[b0] != 1.0:
-            continue
-        if blf_a_const[t] != 0.0 or blf_b_const[t] != 0.0:
-            continue
-        i, j = int(blf_a_cols[a0]), int(blf_b_cols[b0])
-        if i == j or int(w) in (i, j):
-            continue
-        if not all(lo[k] >= 0.0 and hi[k] <= 1.0 for k in (i, j)):
-            continue
-        edges.setdefault((min(i, j), max(i, j)), int(w))
-    return edges
 
 
 def enumerate_cycles(
