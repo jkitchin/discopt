@@ -5326,6 +5326,11 @@ def _try_native_spatial_kernel(
     _cut_rounds = _kernel_convex_cut_rounds()
     if _cut_rounds is not None:
         solve_kwargs["cut_rounds_root"], solve_kwargs["cut_rounds_node"] = _cut_rounds
+    # Tangent cuts of the univariate atoms at the LP point (default OFF; see the
+    # helper).
+    _uni_rounds = _kernel_uni_tangent_cut_rounds()
+    if _uni_rounds is not None:
+        solve_kwargs["uni_cut_rounds_root"], solve_kwargs["uni_cut_rounds_node"] = _uni_rounds
     # #1962: the integral-point probe (default ON; ``=0`` opts out; see the helper).
     if _kernel_int_probe_enabled():
         solve_kwargs["int_fix_probe"] = True
@@ -15785,6 +15790,36 @@ def _kernel_convex_cut_rounds() -> Optional[tuple[int, int]]:
         return None
     root = max(0, int(os.environ.get("DISCOPT_KERNEL_CUT_ROUNDS_ROOT", "30") or 0))
     node = max(0, int(os.environ.get("DISCOPT_KERNEL_CUT_ROUNDS_NODE", "3") or 0))
+    return root, node
+
+
+def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:
+    """``DISCOPT_KERNEL_UNI_TANGENT_CUTS`` -- separate the tangent of every univariate
+    atom ``w = f(a.x + c)`` of the native spatial kernel at the node LP point
+    (``SpatialTreeConfig::uni_cut_rounds_root`` / ``uni_cut_rounds_node``,
+    ``crates/discopt-core/src/bnb/uni_tangent_cuts.rs``). The kernel's envelope has
+    three fixed tangents per box; between them the LP can sit far from the curve.
+
+    Returns ``(root_rounds, node_rounds)``, or ``None`` when off (the default).
+    ``DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT`` / ``DISCOPT_KERNEL_UNI_CUT_ROUNDS_NODE``
+    are the round caps (numeric knobs, read only under the flag).
+
+    Bound-changing: the cuts tighten the node LP. Soundness: a cut is the tangent of
+    an atom whose curvature over the node box is the kernel's own envelope verdict,
+    so it holds at every feasible point of the box and of every sub-box (children
+    inherit it); its right side is relaxed outward by ``1e-9 (1 + M)`` over the box.
+
+    **Default OFF pending its section 5 flag panel** (``flag-retirement-audit.md``).
+    Entry measurement (root LP, 64 tangents vs 3 on the kernel's box): closes 99.9%
+    of chakra's, 99.6% of gilbert's and 99.1% of cvxnonsep_nsig40r's root gap to
+    SCIP's bound.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    if not _env_flag("DISCOPT_KERNEL_UNI_TANGENT_CUTS", default=False):
+        return None
+    root = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT", "30") or 0))
+    node = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_NODE", "3") or 0))
     return root, node
 
 

@@ -27,6 +27,7 @@ use crate::bnb::spatial_kernel::{
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
 };
+use crate::bnb::uni_tangent_cuts::{collect_uni_atoms, UniAtom};
 use crate::lp::basis::Basis;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use crate::numeric::clamp_ordered;
@@ -423,6 +424,13 @@ pub struct SpatialTreeConfig {
     /// with the quadratic forms when those are configured too. `0` (the default)
     /// leaves the loop as `cut_rounds_root` / `cut_rounds_node` set it.
     pub norm_cut_rounds: usize,
+    /// `DISCOPT_KERNEL_UNI_TANGENT_CUTS`: separation rounds at the root for the
+    /// tangent of every univariate atom at the LP point
+    /// ([`crate::bnb::uni_tangent_cuts`]), valid on the node box and so handed to
+    /// children. `0` (the default) leaves the loop as the other rounds set it.
+    pub uni_cut_rounds_root: usize,
+    /// As `uni_cut_rounds_root`, at every non-root node.
+    pub uni_cut_rounds_node: usize,
     /// #1962: the integral-point probe. When a node's LP point is integral on every
     /// integer column but some lifted term is not tight, re-solve the node LP with
     /// the integer original columns fixed at their LP values (once per assignment)
@@ -559,6 +567,8 @@ impl Default for SpatialTreeConfig {
             cut_rounds_node: 0,
             max_cuts_per_round: 50,
             norm_cut_rounds: 0,
+            uni_cut_rounds_root: 0,
+            uni_cut_rounds_node: 0,
             int_fix_probe: false,
             spatial_score: false,
             spatial_pscost_weight: 0.0,
@@ -1135,6 +1145,13 @@ pub fn solve_spatial_tree_lns(
     } else {
         Vec::new()
     };
+    // The univariate atoms the tangent separator reads (none unless configured).
+    let uni_atoms: Vec<UniAtom> =
+        if config.uni_cut_rounds_root > 0 || config.uni_cut_rounds_node > 0 {
+            collect_uni_atoms(spec)
+        } else {
+            Vec::new()
+        };
     let mut n_cut_rounds = 0usize;
     let mut n_cuts_added = 0usize;
     // #1962: the integer assignments the integral-point probe has tried.
@@ -1483,14 +1500,24 @@ pub fn solve_spatial_tree_lns(
         } else {
             rounds.max(config.norm_cut_rounds)
         };
+        let rounds = if uni_atoms.is_empty() {
+            rounds
+        } else if node_count == 1 {
+            rounds.max(config.uni_cut_rounds_root)
+        } else {
+            rounds.max(config.uni_cut_rounds_node)
+        };
         let mut node_cuts: Rc<Vec<FixedRow>> = inherited_cuts.clone();
-        if rounds > 0 && (!cut_forms.is_empty() || !spec.norm_terms.is_empty()) {
+        if rounds > 0
+            && (!cut_forms.is_empty() || !spec.norm_terms.is_empty() || !uni_atoms.is_empty())
+        {
             let (cuts, rounds_done, added) = separation_loop(
                 spec,
                 (&lo, &hi),
                 config,
                 &node_opts,
                 &cut_forms,
+                &uni_atoms,
                 rounds,
                 &mut node,
                 &inherited_cuts,
@@ -3094,6 +3121,7 @@ fn separation_loop(
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
     forms: &[ConvexQuadForm],
+    uni_atoms: &[UniAtom],
     rounds: usize,
     node: &mut SpatialNodeResult,
     inherited: &Rc<Vec<FixedRow>>,
@@ -3112,7 +3140,7 @@ fn separation_loop(
         if opts.deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        let new = if spec.norm_terms.is_empty() {
+        let new = if spec.norm_terms.is_empty() && uni_atoms.is_empty() {
             separate_round(forms, &node.x, 1e-6, config.max_cuts_per_round)
         } else {
             // #2421: the norms' tangents at the LP point, ranked with the quadratic
@@ -3124,6 +3152,13 @@ fn separation_loop(
                     .chain(spec.norm_terms.iter().filter_map(|t| {
                         t.separate(&node.x, &spec.global_lo, &spec.global_hi, 1e-6)
                     }))
+                    // The univariate tangents hold on this node's box (the children
+                    // inherit cuts, and their boxes are sub-boxes of it).
+                    .chain(
+                        uni_atoms
+                            .iter()
+                            .filter_map(|a| a.separate(&node.x, lo, hi, 1e-6)),
+                    )
                     .collect();
             all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             all.truncate(config.max_cuts_per_round);
