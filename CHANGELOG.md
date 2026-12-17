@@ -12,6 +12,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The Rust MILP engine's presolve probing now stops at `time_limit`.** Probing, solution
+  enumeration and clique merging (ported from HiGHS) stopped only on work budgets, which
+  are large on dense set partitioning: a 200 x 20000 model ran 82 s on a 30 s limit. These
+  loops now check the deadline between items; a solve that finishes within its limit is
+  unchanged.
 - **In-tree presolve ran on no node after root aggregation (#2581).** Root presolve's
   `aggregate` pass shrinks the repr it returns, and every later model-space consumer
   (in-tree presolve on the spatial and NLP-BB loops, root FBBT, C3 cutoff FBBT) then refused
