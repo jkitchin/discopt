@@ -353,7 +353,11 @@ def milp_cycle_rows_enabled() -> bool:
     """``DISCOPT_MILP_CYCLE_ROWS`` -- add frustrated-cycle rows to the exact binary
     multilinear MILP reform (``binary.multilinear``) before it is solved.
 
-    Default OFF: bound-changing (CLAUDE.md section 5), behind its panel. See
+    Default OFF, kept as a documented opt-in (CLAUDE.md section 5): cert-clean on
+    the 132-instance MILP-route population, 2.6-3.2x faster on graphpart, but
+    1.3-2.1x slower on dense edgecross/chimera graphs, where the static rows slow the
+    MILP solve. What would make it the default: passing the rows as a cut pool rather
+    than static rows, or a measured predictor of that slowdown. See
     ``docs/dev/flag-retirement-audit.md`` and ``performance-plan.md`` section 165.
     """
     from discopt.solver_tuning import _env_flag

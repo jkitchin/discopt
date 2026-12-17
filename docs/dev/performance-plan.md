@@ -23271,3 +23271,89 @@ pointpack10-14 at an equal node budget first.
 Commands (session scratchpad, not the repo): `cycle_probe.py` (entry), `scan2.py`
 (solve-path population scan), `run1.py` + `panel.sh` / `panel_pool.sh` (the panels),
 `diag.py` (kernel counters per arm), `nodebud.py` (bound at a node budget).
+
+## 165. #2590: frustrated-cycle rows on the exact binary MILP route (2026-12-17)
+
+**Hypothesis.** The kernel form (§164) fires on 6 corpus instances. The larger home
+for cycle rows is the exact `binary.multilinear` MILP route, where every pair
+product `x_i x_j` of binaries is its own column and HiGHS solves the reform. Adding
+the binding triangle and chordless 4-cycle rows over those columns before the solve
+should shorten the solve on graph-partition-like models. Kill criterion: no
+certified instance faster outside the spread, or any soundness check failing.
+
+**Validity.** Every original binary point extends to the reform with the pair
+columns at their exact products, and every cycle row admits such a point. So the
+rows keep the reform's optimum; they may cut points whose pair columns are off the
+product, which is the point.
+
+**Entry experiment** (scratch probe with warm `highspy`, 17 MILP-route instances,
+3 interleaved reps, 60 s): 204 checks, 0 violations. graphpart_3g-0444 23.6 ->
+8.4 s, graphpart_3pm-0344 20.3 -> 6.1 s, sporttournament20 22.4 -> 18.4 s,
+faclay20h bound 5642 -> 12052. Losses on dense graphs: edgecross20-040 23.0 ->
+41.4 s, edgecross14-098/137 bounds looser, autocorr_bern20-05 11.9 -> 18.8 s.
+Passed; built.
+
+**Build** (`DISCOPT_MILP_CYCLE_ROWS`, default OFF, `_relax/cycle_cuts.py`
+`add_milp_cycle_rows`, read where `solve_model` adopts the reform). Separation runs
+on the reform's LP with the in-house simplex: equalities passed natively, each
+round warm-started from the previous basis, at most 100 rows per round, 500 in
+all, 15% of the remaining time. A round whose LP fails is dropped and the earlier
+rows are kept. Warm rounds took graphpart from 4.6 s (cold, `[A; -A]`) to 0.27 s.
+
+**Population scan.** Of 720 MINLPLib nonconvex quadratics, 134 adopt the reform and
+132 have cycles: graphpart 25, sporttournament 22, edgecross 19, chimera about 20,
+sonet 13, faclay 6, graphpart_clique 6, qspp 6, a few others.
+
+**Population panel** (132 instances, production flag, 30 s, 2 workers, arms
+back-to-back in alternating order): 264 runs, 0 crashed, 514 checks (bound vs
+`minlplib.solu`, incumbent feasibility on a fresh parse, objective vs optimum),
+0 violations. Certified 46 OFF vs 44 ON. Certified ON only: graphpart_3g-0444,
+graphpart_3pm-0344. Certified OFF only: chimera_mis-01/02, edgecross10-050,
+edgecross20-040. Faster: seven graphpart, sporttournament16/18/20,
+toroidal2g20_5555. Slower: chimera_k64ising-01, edgecross10-040/090,
+graphpart_2g-1010-0824. Bound tighter on most uncertified chimera, sporttournament,
+edgecross10-070/14-058 and toroidal3g7. Looser where no row was added
+(`stop=no_lp` on faclay20h/33/35 and edgecross14-137/20-080/22-048/24-057: the
+root LP did not finish inside the share, so the time was lost), and on
+sporttournament36/44.
+
+**Repeats on the movers** (10 instances, 3 interleaved reps, 60 s, 1 worker;
+mean +- sd wall, all 60 runs feasibility-verified, every run certified in both
+arms):
+
+| instance | OFF | ON | rows |
+|---|---|---|---|
+| graphpart_3g-0444 | 20.1 +- 3.4 | 7.8 +- 1.4 | 322 |
+| graphpart_3pm-0344 | 17.3 +- 2.6 | 5.4 +- 0.9 | 289 |
+| chimera_mis-01 | 27.3 +- 5.2 | 31.2 +- 0.2 | 500 |
+| chimera_mis-02 | 27.4 +- 3.9 | 30.5 +- 5.6 | 500 |
+| edgecross10-050 | 21.6 +- 4.1 | 28.1 +- 5.2 | 500 |
+| edgecross20-040 | 19.8 +- 3.8 | 34.0 +- 6.2 | 470 |
+| chimera_k64ising-01 | 9.1 +- 1.4 | 17.3 +- 2.5 | 131 |
+| edgecross10-040 | 6.9 +- 1.0 | 11.4 +- 2.0 | 500 |
+| edgecross10-090 | 4.3 +- 0.9 | 6.1 +- 1.0 | 500 |
+| graphpart_2g-1010-0824 | 2.8 +- 0.4 | 6.0 +- 1.1 | 137 |
+
+The four certified-OFF-only flips at 30 s are time-limit effects (each certifies in
+both arms at 60 s), but the slowdowns behind them are real and outside the spread.
+
+**What does not predict the harm.** Root gap closed by the rows (against the
+oracle, diagnostic only) is 1.00 on edgecross10-040 and 10-090 and 0.99 on
+graphpart_2g-1010, all of which lose, and 0.77-0.95 on the graphpart winners. The
+loss is the solve on a reform carrying hundreds of dense rows (plus 2-6 s of
+separation on edgecross), not a weak cut. A selector keyed to closure would not
+separate the classes, and none was built.
+
+**Verdict.** Bar 1 holds (0 violations; no certification loss at 60 s). Bar 2 does
+not: the harm on dense edgecross and chimera graphs (1.3-2.1x slower, consistent
+across reps) is a class, as is the graphpart/sporttournament gain. Cycle rows are
+not a default component of HiGHS (and SCIP ships its odd-cycle separator disabled),
+so the neutral-is-enough clause does not apply. `DISCOPT_MILP_CYCLE_ROWS` stays
+default OFF, **kept as a documented opt-in** for graph-partition-like models. What
+would change that: handing the rows to the MILP solver as a cut pool (rows that
+enter only when violated) instead of static rows, or a measured predictor of the
+dense-graph slowdown; either is re-panelled on the same 132 instances.
+
+Commands (session scratchpad, not the repo): `milpcyc.py` (entry), `scan1.py`
+(population), `runp.py` + `pair.sh` / `runpop.sh` (panel), `reps.sh` (repeats),
+`popsum.py` / `repsum.py` (summaries).
