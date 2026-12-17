@@ -35930,11 +35930,28 @@ def _solve_pounce_route(
         # a 1e-8 slab, then project onto the declared box. The retry is adopted only
         # when it converged AND the projected point passes discopt's own 1e-6
         # feasibility check; otherwise the first result stands, with the report.
-        # Its budget is capped at the first solve's wall time, so a retry that
+        # Its budget is capped at the first solve's iteration count, so a retry that
         # does not help at most doubles the call: measured on the #2366
         # reproducer, a retry that converges takes 4-5 s after a 48-72 s stall.
         masks = _pinned_slab_masks(model, report)
-        retry_budget = min(_remaining(), max(first_wall, _POUNCE_MIDPATH_MIN_CONTINUATION_TIME))
+        # The cap is WORK, not wall clock (#912: a clock may decide when to stop, not
+        # how much work to do): the retry gets at most the first solve's iteration
+        # count, under the caller's own ``max_iter`` and remaining ``time_limit``. It
+        # used to get ``max(first_wall, 0.05 s)`` of wall time, so on a loaded runner
+        # the same retry that converges in 26 iterations (the first solve took 49;
+        # 0.017 s on a dev machine) ran past its 0.05 s and the result flipped to
+        # ``local_limit`` (PR #2624 CI, test_2366's slab test). Where the first solve
+        # left no iteration log, the wall-clock cap stands.
+        retry_options = dict(options or {})
+        first_iters = len((result.solve_report or {}).get("iterations") or []) - 1
+        if first_iters > 0:
+            retry_budget = _remaining()
+            caller_cap = retry_options.get("max_iter")
+            retry_options["max_iter"] = (
+                first_iters if caller_cap is None else min(int(caller_cap), first_iters)
+            )
+        else:
+            retry_budget = min(_remaining(), max(first_wall, _POUNCE_MIDPATH_MIN_CONTINUATION_TIME))
         retried: Optional[SolveResult] = None
         verified: list = []
         if (
@@ -35947,7 +35964,7 @@ def _solve_pounce_route(
             retried = _solve_continuous(
                 model,
                 retry_budget,
-                options,
+                retry_options,
                 time.perf_counter(),
                 "pounce",
                 initial_point=initial_point,
