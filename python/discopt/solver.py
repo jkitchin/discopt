@@ -20890,9 +20890,11 @@ def solve_model(
     # the model as nonconvex) keeps it off too.
     _soc_generic = _solver in (None, "bb", "mip-nlp") and not skip_convex_check
     if _soc_generic and _solver is None:
-        from discopt.gp import classify_gp
+        from discopt.gp import classify_gp, implied_positive_gp
 
-        _soc_generic = classify_gp(model) is None
+        # A GP by declared bounds, or by bounds FBBT proves (#2589), is left for
+        # the auto GP fast path below.
+        _soc_generic = classify_gp(model) is None and implied_positive_gp(model) is None
     if _presolve_deadline.afford("squared_soc"):
         model, _soc_rows = rewrite_squared_soc_rows(
             model,
@@ -21662,9 +21664,12 @@ def solve_model(
     if _solver == "gp":
         import warnings
 
-        from discopt.gp import classify_gp, solve_gp
+        from discopt.gp import classify_gp, implied_gp_result, implied_positive_gp, solve_gp
 
-        if classify_gp(model) is None:
+        # A GP whose positivity the rows imply rather than declare (#2589) is
+        # solved on a copy carrying the proved bounds; the result names ``model``.
+        _gp_model = model if classify_gp(model) is not None else implied_positive_gp(model)
+        if _gp_model is None:
             raise ValueError(
                 "solver='gp' was requested but the model is not a geometric "
                 "program. A GP needs a posynomial (or monomial) objective, "
@@ -21701,7 +21706,7 @@ def solve_model(
             )
 
         result = solve_gp(
-            model,
+            _gp_model,
             time_limit=time_limit,
             gap_tolerance=gap_tolerance,
             nlp_solver=nlp_solver,
@@ -21709,6 +21714,8 @@ def solve_model(
         )
         if result is None:  # pragma: no cover - guarded by classify_gp above
             raise RuntimeError("GP reformulation failed unexpectedly.")
+        if _gp_model is not model:
+            result = implied_gp_result(result, model)
         return result
 
     # --- Signomial global (certified spatial B&B on the log-domain DC envelope) ---
@@ -21829,12 +21836,13 @@ def solve_model(
         and not _feasibility_callbacks
         and not skip_convex_check
     ):
-        from discopt.gp import classify_gp, solve_gp
+        from discopt.gp import classify_gp, implied_gp_result, implied_positive_gp, solve_gp
 
+        _gp_model = model if classify_gp(model) is not None else implied_positive_gp(model)
         # A GP that is also a pure LP (a linear posynomial over positive boxes, e.g.
         # ``minimize(dm.sum(y))`` with ``y >= 1``) goes to the #1229 HiGHS route. The
         # log-space NLP answers it only to IPM accuracy (3 + 7.5e-9 for an optimum of 3).
-        if classify_gp(model) is not None and not _highs_takes_pure_lp_milp(
+        if _gp_model is not None and not _highs_takes_pure_lp_milp(
             model,
             solver_name=_solver,
             nlp_bb=nlp_bb,
@@ -21849,13 +21857,15 @@ def solve_model(
             backend=_lpm_backend,
         ):
             gp_result = solve_gp(
-                model,
+                _gp_model,
                 time_limit=time_limit,
                 gap_tolerance=gap_tolerance,
                 nlp_solver=nlp_solver,
                 ipopt_options=ipopt_options,
             )
             if gp_result is not None:
+                if _gp_model is not model:
+                    gp_result = implied_gp_result(gp_result, model)
                 return gp_result
 
     # --- Benders / Lagrangian decomposition: opt-in, structure-exploiting ---

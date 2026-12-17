@@ -36,7 +36,7 @@ import logging
 import os
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -623,8 +623,19 @@ _REFUSED_FIELDS = (
 )
 
 
-def recentre(model: Model, ratio: Optional[float] = None) -> Optional[Recentring]:
+def recentre(
+    model: Model,
+    ratio: Optional[float] = None,
+    keep_coordinates: Optional[Callable[[], bool]] = None,
+) -> Optional[Recentring]:
     """The recentred twin of ``model``, or ``None`` when no variable qualifies.
+
+    ``keep_coordinates`` is asked only when some variable qualifies; ``True``
+    leaves the model unrecentred (``None`` is returned). The caller uses it for a
+    model whose route needs the user's coordinates: a geometric program, which the
+    GP route solves in ``log x`` where an offset costs nothing, and whose
+    monomials ``x**a`` recentring turns into ``(z + c)**a``, which no posynomial
+    recogniser accepts (#2589).
 
     Every piece of model state that reaches a solve is either translated exactly
     or refused with :class:`RecentreUnsupported` (the caller then solves the model
@@ -654,6 +665,8 @@ def recentre(model: Model, ratio: Optional[float] = None) -> Optional[Recentring
     """
     plan = plan_shifts(model, recentre_ratio() if ratio is None else ratio)
     if not plan:
+        return None
+    if keep_coordinates is not None and keep_coordinates():
         return None
     from discopt._relax.convexity.rules import _run_with_deep_recursion
     from discopt._relax.factorable_reform import _max_expr_node_count
