@@ -22409,10 +22409,11 @@ def solve_model(
             ):
                 _bml._cycle_rows_added = True  # type: ignore[attr-defined]
                 _left = float(time_limit) - (time.perf_counter() - _solve_t0)
-                _cyc = _cycle_cuts.add_milp_cycle_rows(
-                    _bml,
-                    deadline=time.perf_counter() + _cycle_cuts.MILP_TIME_SHARE * max(_left, 0.0),
-                )
+                # #912: a role-2 slice of what is left; under ``deterministic`` the
+                # separation is bounded by its round and row caps and the role-1 wall.
+                _cyc_share = _cycle_cuts.MILP_TIME_SHARE * max(_left, 0.0)
+                _cyc_deadline = _role2_deadline(time.perf_counter() + _cyc_share)
+                _cyc = _cycle_cuts.add_milp_cycle_rows(_bml, deadline=_cyc_deadline)
                 logger.info(
                     "cycle rows: %d added (%d pair columns, stop=%s, LP %s -> %s)",
                     _cyc["rows"],

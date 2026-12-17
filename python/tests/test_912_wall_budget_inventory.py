@@ -726,6 +726,14 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "deadline = _role2_deadline((time.perf_counter() + budget) if budget else None)",
         "residual",
     ),
+    # #2590: the MILP-route cycle-row separation (``DISCOPT_MILP_CYCLE_ROWS``, default
+    # OFF) gets a share of what is left; routed through ``_role2_deadline``, so under
+    # ``deterministic`` only its round/row caps and the role-1 wall bound it.
+    (
+        "solver.py",
+        "_cyc_deadline = _role2_deadline(time.perf_counter() + _cyc_share)",
+        "residual",
+    ),
     # The #138 root-relaxation fallback's rule-2 stop. This was ``residual`` and is
     # now ``contract``, because the thing it spends changed: the fallback used to
     # receive a fresh ``_ROOT_FALLBACK_FLOOR_S`` grant handed out *past* an already
@@ -1250,8 +1258,13 @@ def test_residual_count_is_visible():
     # proven-convex model. The proof's syntactic walk and per-row PSD tests have no
     # shared work metric; the cap only decides whether a skip happens, and the phase
     # it gates is skipped under ``deterministic``; see its KNOWN entry.
-    assert len(residual) == 32, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 32). "
+    # 32 -> 33: the #2590 MILP-route cycle-row separation's share of what is left
+    # (``DISCOPT_MILP_CYCLE_ROWS``, default OFF, a documented opt-in). Its rounds and
+    # rows are count-capped; the share only stops an LP too slow to finish in time
+    # (faclay), and under ``deterministic`` it gives way to the role-1 wall
+    # (``_role2_deadline``); see its KNOWN entry.
+    assert len(residual) == 33, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 33). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1400,8 +1413,9 @@ def test_1116_wrapped_gates_stay_wrapped():
         "— this probe has stopped measuring (rule 6)"
     )
     # 11 -> 12: LOA's convexity-certification slice (#1775 G4.1).
-    assert len(wrapped) == 12, (
-        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 12).\n"
+    # 12 -> 13: the #2590 MILP-route cycle-row separation (``DISCOPT_MILP_CYCLE_ROWS``).
+    assert len(wrapped) == 13, (
+        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 13).\n"
         + "\n".join(f"  {p}: {s}" for p, s in sorted(wrapped))
     )
     for path, line in wrapped:
