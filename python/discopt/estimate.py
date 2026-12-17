@@ -182,6 +182,8 @@ class EstimationResult:
         inverse of the FIM over the *free* parameters only.
     information : FisherInformation or None
         The full :func:`fisher` result (sensitivities, reduced gradient, ...).
+        ``None`` for ``estimate_parameters(compute_covariance=False)``, where
+        ``covariance`` and ``fim`` are all ``nan``.
     """
 
     parameters: dict[str, float]
@@ -238,6 +240,9 @@ class EstimationResult:
             lines.append(f"  {name:>12s} = {val:12.6g}  ± {se[name]:.4g}  [{lo:.4g}, {hi:.4g}]")
         lines.append(f"  {'Objective':>12s} = {self.objective:.6g}")
         lines.append(f"  {'N obs':>12s} = {self.n_observations}")
+        if self.information is None and np.all(np.isnan(self.fim)):
+            lines.append("  (covariance not computed: compute_covariance=False)")
+            return "\n".join(lines)
         det = np.linalg.det(self.fim)
         lines.append(f"  {'FIM det':>12s} = {det:.4g}")
         cond = np.linalg.cond(self.fim)
@@ -280,6 +285,7 @@ def estimate_parameters(
     hessian: str = "gauss-newton",
     parameter_scale: dict[str, Any] | None = None,
     method: str = "nlp",
+    compute_covariance: bool = True,
 ) -> EstimationResult:
     """Estimate unknown parameters from experimental data.
 
@@ -360,6 +366,16 @@ def estimate_parameters(
         ``local_optimal`` when ``least_squares`` reports convergence, and
         ``local_limit`` (which raises here) when it stops on ``max_nfev``. The
         covariance and FIM come from :func:`fisher`, as on the ``"nlp"`` route.
+    compute_covariance : bool, default True
+        Compute the Fisher information and covariance at the solution. Pass
+        ``False`` when only the optimum and the objective are needed (the refits
+        of a profile likelihood, multistart, bootstrap): the post-fit
+        :func:`fisher` step is skipped, which was most of a repeated call's cost
+        on a small model (#2625). ``fim`` and ``covariance`` are then all
+        ``nan``, ``information`` is ``None`` and ``standard_errors`` are ``nan``;
+        ``parameters``, ``objective`` and ``active_bounds`` are unchanged, and
+        the refusals :func:`fisher` raises (an active inequality, a non-square
+        state system) are not checked.
 
     Returns
     -------
@@ -434,9 +450,19 @@ def estimate_parameters(
 
     em.model.minimize(dm.sum(residual_terms))
 
+    # One response evaluator serves the ``"trf"`` solve and the Fisher step. With
+    # a response the POUNCE tape cannot represent (``dm.custom``) it is a JAX
+    # trace and compile, which was paid once per use (#2625).
+    responses_evaluator: tuple[Any, list[int]] | None = None
     if method == "trf":
+        responses_evaluator = _experiment_response_evaluator(em)
         result = _solve_least_squares(
-            em, observations, kwargs, dict(solver_options or {}), parameter_scale
+            em,
+            observations,
+            kwargs,
+            dict(solver_options or {}),
+            parameter_scale,
+            responses_evaluator,
         )
     else:
         result = _solve_nlp(em, kwargs, solver_options, parameter_scale)
@@ -448,7 +474,60 @@ def estimate_parameters(
     if result.status not in ("optimal", "feasible", "local_optimal"):
         raise ValueError(f"Estimation solve failed with status: {result.status}")
 
-    return _estimation_result(em, data, result, n_obs, hessian)
+    return _estimation_result(
+        em,
+        data,
+        result,
+        n_obs,
+        hessian,
+        observations,
+        responses_evaluator if compute_covariance else None,
+        compute_covariance,
+    )
+
+
+def _experiment_response_evaluator(em: ExperimentModel) -> tuple[Any, list[int]]:
+    """``(evaluate, sizes)`` over every response of ``em``, in ``em.response_names`` order."""
+    _, lb, ub = _flat_layout(em.model)
+    evaluate, sizes = _response_evaluator(
+        em.model, [em.responses[nm] for nm in em.response_names], np.zeros(lb.size), lb, ub
+    )
+    return evaluate, list(sizes)
+
+
+def _least_squares_gradient(
+    em: ExperimentModel,
+    observations: list[tuple[str, float, float]],
+    sizes: list[int],
+) -> Any:
+    """``grad(x, y, J_y)`` of the objective :func:`estimate_parameters` sets, or ``None``.
+
+    The objective is ``Σ ((y_obs - y)/σ)²`` over ``observations``, so its gradient
+    is ``J_yᵀ c`` with ``c_j = -2 Σ (y_obs - y_j)/σ²`` over the observations of
+    response ``j``: no evaluator of the objective is needed, only the responses
+    and their Jacobian, which :func:`fisher` evaluates anyway. ``None`` (use the
+    model's evaluator) when a response with data is array-valued, where the
+    residual rows do not map one-to-one onto response rows.
+    """
+    position = {nm: i for i, nm in enumerate(em.response_names)}
+    if any(sizes[position[nm]] != 1 for nm, _, _ in observations):
+        return None
+    if any(size != 1 for size in sizes):
+        # Offsets of scalar responses past an array-valued one without data.
+        offsets = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64)
+    else:
+        offsets = np.arange(len(sizes), dtype=np.int64)
+    rows = np.asarray([offsets[position[nm]] for nm, _, _ in observations], dtype=np.int64)
+    y_obs = np.asarray([val for _, val, _ in observations], dtype=np.float64)
+    sigma = np.asarray([sd for _, _, sd in observations], dtype=np.float64)
+    m = int(sum(sizes))
+
+    def gradient(x: np.ndarray, y: np.ndarray, J_y: Any) -> np.ndarray:
+        c = np.zeros(m, dtype=np.float64)
+        np.add.at(c, rows, -2.0 * (y_obs - np.asarray(y, dtype=np.float64)[rows]) / sigma**2)
+        return np.asarray(J_y.T @ c, dtype=np.float64).ravel()
+
+    return gradient
 
 
 def _solve_nlp(
@@ -493,6 +572,9 @@ def _estimation_result(
     result: dm.SolveResult,
     n_obs: int,
     hessian: str,
+    observations: list[tuple[str, float, float]],
+    responses_evaluator: tuple[Any, list[int]] | None,
+    compute_covariance: bool,
 ) -> EstimationResult:
     """Parameters, FIM and covariance at a successful estimation solve."""
     # Extract estimated parameters
@@ -500,6 +582,27 @@ def _estimation_result(
     for name, var in em.unknown_parameters.items():
         raw = np.asarray(result.value(var))
         params[name] = float(raw.flat[0])
+
+    if not compute_covariance:
+        slices, lb, ub = _flat_layout(em.model)
+        x = _point_vector(result, em.model)
+        names, cols = _parameter_columns(list(em.unknown_parameters.values()), slices)
+        active, _ = _bound_activity(names, x[cols], lb[cols], ub[cols], 1e-6)
+        nan = np.full((len(names), len(names)), np.nan)
+        return EstimationResult(
+            parameters=params,
+            covariance=nan,
+            fim=nan.copy(),
+            objective=result.objective or 0.0,
+            solve_result=result,
+            parameter_names=em.parameter_names,
+            n_observations=n_obs,
+            active_bounds=active,
+            information=None,
+        )
+
+    if responses_evaluator is None:
+        responses_evaluator = _experiment_response_evaluator(em)
 
     # Information at the solution. Per-response replication counts come from the
     # observed data so that repeated measurements (e.g. accumulated across
@@ -518,6 +621,8 @@ def _estimation_result(
         model=em.model,
         hessian=hessian,
         n_reps=n_reps,
+        _responses_evaluator=responses_evaluator,
+        _objective_gradient=_least_squares_gradient(em, observations, responses_evaluator[1]),
     )
     fim = info.fim
     covariance = info.covariance
@@ -605,12 +710,15 @@ def _solve_least_squares(
     guess: dict[str, Any],
     options: dict[str, Any],
     parameter_scale: dict[str, Any] | None,
+    responses_evaluator: tuple[Any, list[int]],
 ) -> dm.SolveResult:
     """The ``method="trf"`` solve: ``scipy.optimize.least_squares`` on the residuals.
 
     The residual vector is ``(y_obs - y(θ)) / σ`` over ``observations``, so
     ``Σ r²`` is the objective :func:`estimate_parameters` set on the model, and
-    the Jacobian is the exact ``dy/dθ`` from :func:`_response_evaluator`.
+    the Jacobian is the exact ``dy/dθ`` from ``responses_evaluator``, the
+    :func:`_response_evaluator` over every response of ``em`` in
+    ``em.response_names`` order.
     """
     import time
 
@@ -674,16 +782,17 @@ def _solve_least_squares(
     x = np.clip(x, lb, ub)
 
     # Residual rows over the responses that have data.
+    evaluate, sizes = responses_evaluator
+    offset = dict(zip(em.response_names, np.concatenate([[0], np.cumsum(sizes)[:-1]]).tolist()))
+    size_of = dict(zip(em.response_names, sizes))
     names = list(dict.fromkeys(name for name, _, _ in observations))
-    evaluate, sizes = _response_evaluator(model, [em.responses[nm] for nm in names], x, lb, ub)
-    nonscalar = [nm for nm, size in zip(names, sizes) if size != 1]
+    nonscalar = [nm for nm in names if size_of[nm] != 1]
     if nonscalar:
         raise ValueError(
             f"method='trf' needs scalar responses; {nonscalar} are array-valued. "
             "Give each element its own response name."
         )
-    position = {nm: i for i, nm in enumerate(names)}
-    rows = np.asarray([position[nm] for nm, _, _ in observations], dtype=np.int64)
+    rows = np.asarray([int(offset[nm]) for nm, _, _ in observations], dtype=np.int64)
     y_obs = np.asarray([val for _, val, _ in observations], dtype=np.float64)
     sigma = np.asarray([sd for _, _, sd in observations], dtype=np.float64)
 
@@ -863,6 +972,45 @@ class FisherInformation:
         """Standard error per parameter (``nan`` for a parameter on a bound)."""
         se = np.sqrt(np.diag(self.covariance))
         return dict(zip(self.parameter_names, (float(s) for s in se)))
+
+
+def _parameter_columns(
+    params: list[Variable], slices: dict[int, slice]
+) -> tuple[list[str], np.ndarray]:
+    """Scalar parameter labels and their columns of the flat variable vector."""
+    param_cols: list[int] = []
+    param_names: list[str] = []
+    for var in params:
+        sl = slices.get(id(var))
+        if sl is None:
+            raise ValueError(f"parameter {var.name!r} is not a variable of this model")
+        param_cols.extend(range(sl.start, sl.stop))
+        if var.shape == ():
+            param_names.append(var.name)
+        else:
+            param_names.extend(f"{var.name}[{i}]" for i in range(int(var.size)))
+    if len(set(param_cols)) != len(param_cols):
+        raise ValueError("a parameter Variable was passed more than once")
+    return param_names, np.asarray(param_cols, dtype=np.int64)
+
+
+def _bound_activity(
+    names: list[str], theta: np.ndarray, lo: np.ndarray, hi: np.ndarray, bound_tol: float
+) -> tuple[dict[str, str], np.ndarray]:
+    """``({name: "lower" | "upper" | "fixed"}, free mask)`` of parameters at ``theta``."""
+    active_bounds: dict[str, str] = {}
+    free = np.ones(len(names), dtype=bool)
+    for i, name in enumerate(names):
+        if lo[i] == hi[i]:
+            active_bounds[name] = "fixed"
+        elif np.isfinite(lo[i]) and theta[i] - lo[i] <= bound_tol * max(1.0, abs(lo[i])):
+            active_bounds[name] = "lower"
+        elif np.isfinite(hi[i]) and hi[i] - theta[i] <= bound_tol * max(1.0, abs(hi[i])):
+            active_bounds[name] = "upper"
+        else:
+            continue
+        free[i] = False
+    return active_bounds, free
 
 
 def _flat_layout(model: Model) -> tuple[dict[int, slice], np.ndarray, np.ndarray]:
@@ -1127,6 +1275,8 @@ def fisher(
     n_reps: Any = None,
     objective_scale: float = 0.5,
     bound_tol: float = 1e-6,
+    _responses_evaluator: tuple[Any, list[int]] | None = None,
+    _objective_gradient: Any = None,
 ) -> FisherInformation:
     r"""Fisher information, ``dy/dθ`` and a bound-aware covariance at a model point.
 
@@ -1185,6 +1335,16 @@ def fisher(
     -------
     FisherInformation
 
+    Notes
+    -----
+    ``_responses_evaluator`` and ``_objective_gradient`` are for
+    :func:`estimate_parameters`, which has built the response evaluator already
+    and knows its own objective's gradient in closed form (#2625): the
+    :func:`_response_evaluator` over ``responses`` in order, and
+    ``grad(x, y, J_y)`` of the model's objective. With the gradient given, a
+    model without constraints needs no evaluator of its own for
+    ``hessian="gauss-newton"``.
+
     Raises
     ------
     ValueError
@@ -1210,20 +1370,7 @@ def fisher(
     n_x = x.size
 
     # Parameter columns and names.
-    param_cols: list[int] = []
-    param_names: list[str] = []
-    for var in params:
-        sl = slices.get(id(var))
-        if sl is None:
-            raise ValueError(f"parameter {var.name!r} is not a variable of this model")
-        param_cols.extend(range(sl.start, sl.stop))
-        if var.shape == ():
-            param_names.append(var.name)
-        else:
-            param_names.extend(f"{var.name}[{i}]" for i in range(int(var.size)))
-    if len(set(param_cols)) != len(param_cols):
-        raise ValueError("a parameter Variable was passed more than once")
-    P = np.asarray(param_cols, dtype=np.int64)
+    param_names, P = _parameter_columns(params, slices)
     p = P.size
 
     # Every column of x is exactly one of three things, and conflating the last
@@ -1246,26 +1393,17 @@ def fisher(
 
     # Bound activity of the parameters.
     theta = x[P]
-    lo, hi = lb[P], ub[P]
-    active_bounds: dict[str, str] = {}
-    free = np.ones(p, dtype=bool)
-    for i, name in enumerate(param_names):
-        if lo[i] == hi[i]:
-            active_bounds[name] = "fixed"
-        elif np.isfinite(lo[i]) and theta[i] - lo[i] <= bound_tol * max(1.0, abs(lo[i])):
-            active_bounds[name] = "lower"
-        elif np.isfinite(hi[i]) and hi[i] - theta[i] <= bound_tol * max(1.0, abs(hi[i])):
-            active_bounds[name] = "upper"
-        else:
-            continue
-        free[i] = False
+    active_bounds, free = _bound_activity(param_names, theta, lb[P], ub[P], bound_tol)
 
     # Constraint rows: classify equalities, refuse an active inequality.
     from discopt.solver import _make_evaluator
 
     has_objective = model._objective is not None
-    ev = _make_evaluator(model) if has_objective else None
-    if ev is None and (hessian == "observed" or model._constraints):
+    need_evaluator = bool(
+        model._constraints or hessian == "observed" or _objective_gradient is None
+    )
+    ev = _make_evaluator(model) if has_objective and need_evaluator else None
+    if not has_objective and (hessian == "observed" or model._constraints):
         raise ValueError(
             "fisher needs the model's objective to build its evaluator (and, for "
             "hessian='observed', to differentiate); set one with model.minimize()."
@@ -1358,7 +1496,11 @@ def fisher(
     # partial derivative is the total one.
 
     # Responses and their total Jacobian.
-    y, J_y, sizes = _response_jacobian(model, resp_exprs, x, lb, ub)
+    if _responses_evaluator is None:
+        y, J_y, sizes = _response_jacobian(model, resp_exprs, x, lb, ub)
+    else:
+        evaluate, sizes = _responses_evaluator
+        y, J_y = evaluate(x)
     J = np.asarray(J_y @ Z, dtype=np.float64)
 
     # Multipliers from stationarity in the states, and the reduced gradient.
@@ -1370,6 +1512,12 @@ def fisher(
         if lu is not None:
             lam_eq = lu.solve(-grad[S], trans="T")
             lam_full[np.asarray(eq_rows, dtype=np.int64)] = lam_eq
+        reduced_gradient = np.asarray(Z.T @ grad, dtype=np.float64)
+    elif has_objective:
+        # No constraints (else ``ev`` was built): no multipliers, and the gradient
+        # comes from the responses.
+        grad = np.asarray(_objective_gradient(x, y, J_y), dtype=np.float64)
+        lam_full = np.zeros(0, dtype=np.float64)
         reduced_gradient = np.asarray(Z.T @ grad, dtype=np.float64)
 
     if hessian == "gauss-newton":
