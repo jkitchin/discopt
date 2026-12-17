@@ -18,6 +18,10 @@ The release procedure that produces these entries is documented in
   200 x 20000 model ran 82 s on a 30 s limit in presolve, and the root round could run
   50 s past it. These loops, in presolve, the root separation and the search set-up, now
   check the deadline between items; a solve that finishes within its limit is unchanged.
+- **A short `time_limit` no longer runs the Rust MILP engine past it.** The engine's first
+  slice was floored at 0.5 s even when less time was left after the Python set-up, so a
+  loaded machine overran the limit (a 100 x 2000 set-partitioning model at `time_limit=1`
+  returned after 1.6 s on a contended core). The slice is now capped at the time left.
 - **In-tree presolve ran on no node after root aggregation (#2581).** Root presolve's
   `aggregate` pass shrinks the repr it returns, and every later model-space consumer
   (in-tree presolve on the spatial and NLP-BB loops, root FBBT, C3 cutoff FBBT) then refused

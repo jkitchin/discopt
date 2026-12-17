@@ -58,3 +58,24 @@ def test_rust_milp_presolve_probing_stops_at_the_time_limit(monkeypatch):
     assert res.status in ("time_limit", "optimal", "feasible"), res.status
     # Before the fix: 2.63 s (probing ran on past the deadline). After: 1.02 s.
     assert wall < tl + 0.75, f"m.solve(time_limit={tl}) took {wall:.2f} s"
+
+
+def test_engine_budget_never_exceeds_the_time_left():
+    """The engine's first slice keeps its 0.5 s floor only while that much time is left.
+
+    Uncapped, the floor ran the engine past ``time_limit`` whenever the Python set-up
+    left less than 0.5 s: the test above returned after 2.95 s on a CI runner and a
+    second solve of its model at ``time_limit=0.1`` after 0.62 s.
+    """
+    from discopt.solver import _SIMPLEX_MILP_BUDGET_CAP_S, _simplex_milp_engine_budget
+
+    executed = 0
+    for remaining in (-1.0, 0.0, 0.05, 0.3, 0.49, 0.5, 0.9, 1.0, 1.2, 5.0, 30.0, 1e4):
+        b = _simplex_milp_engine_budget(remaining)
+        assert 0.0 <= b <= max(0.0, remaining), (remaining, b)
+        if remaining >= 1.0:  # half the time left, floored and capped as before
+            assert b == min(max(0.5, 0.5 * remaining), _SIMPLEX_MILP_BUDGET_CAP_S)
+        elif remaining >= 0.5:
+            assert b == 0.5
+        executed += 1
+    assert executed == 12

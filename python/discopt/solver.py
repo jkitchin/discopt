@@ -44887,6 +44887,17 @@ def _separate_gomory_cuts(lp_data, x_vertex, n_orig, int_idx, max_cuts: int = 8)
 _SIMPLEX_MILP_BUDGET_CAP_S = 10.0
 
 
+def _simplex_milp_engine_budget(remaining: float) -> float:
+    """The Rust MILP engine's first-run slice: half of ``remaining``, at most
+    ``_SIMPLEX_MILP_BUDGET_CAP_S``, at least 0.5 s, and never more than ``remaining``.
+
+    The 0.5 s floor gives a short budget one useful pass. Before it was capped at
+    ``remaining``, a Python set-up that left less than 0.5 s (a loaded machine) ran
+    the engine past the caller's ``time_limit``.
+    """
+    return min(max(0.5, min(0.5 * remaining, _SIMPLEX_MILP_BUDGET_CAP_S)), max(0.0, remaining))
+
+
 #: Values ``DISCOPT_LP_ENGINE`` accepts (the LP/MILP engine switch).
 _LP_ENGINE_VALUES = ("auto", "highs", "rust")
 
@@ -46968,10 +46979,14 @@ def _solve_milp_simplex(
     # much of the tree the Rust driver explores, so the BOUND it returns depends on
     # machine speed. Under ``deterministic`` the driver is bounded by ``max_nodes``
     # (already passed below) and the whole role-1 budget is the only wall.
+    # The 0.5 s floor gives a short budget one useful pass, but never past what is
+    # left of ``time_limit``: uncapped, the Python set-up before this point (slow on a
+    # loaded machine) left less than 0.5 s and the floor ran the engine past the
+    # user's limit (measured: a 100 x 2000 set-partitioning model, time_limit=1,
+    # returned after 1.6 s on a contended core and 2.95 s on a CI runner; a second
+    # solve of the same model at time_limit=0.1 returned after 0.62 s).
     _milp_budget = (
-        float(time_limit)
-        if _tuning().deterministic
-        else max(0.5, min(0.5 * _remaining, _SIMPLEX_MILP_BUDGET_CAP_S))
+        float(time_limit) if _tuning().deterministic else _simplex_milp_engine_budget(_remaining)
     )
     # Interactive debugger: install the Rust checkpoint hook only when a debugger
     # is attached now (bound-neutral otherwise). This is the pure-Rust MILP
