@@ -4915,6 +4915,7 @@ def _try_native_spatial_kernel(
     _outer_budget = float(time_limit)
     outer_deadline = t_start + _outer_budget if math.isfinite(_outer_budget) else None
     _t_phase = time.perf_counter()
+    _decline_reasons: list[str] = []
     spec = build_spatial_kernel_spec(
         model,
         bounds=(
@@ -4922,9 +4923,11 @@ def _try_native_spatial_kernel(
             np.asarray(ub, dtype=np.float64)[:n_vars],
         ),
         deadline=outer_deadline,
+        reasons=_decline_reasons,
     )
     _native_jax_s += time.perf_counter() - _t_phase
     if spec is None:
+        logger.debug("native spatial kernel declined: %s", "; ".join(_decline_reasons))
         if _kernel_clamp_slabs_enabled():
             # #2422: retry on the clamped box when the decline is an open box and
             # every slab outside the clamp is provably no better than the kernel's

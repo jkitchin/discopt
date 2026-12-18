@@ -783,6 +783,36 @@ def _subbox_probe_enabled() -> bool:
 _PHI = 0.6180339887498949
 
 
+def _no(log: Optional[list[str]], reason: str) -> Optional[dict]:
+    """A decline of :func:`build_spatial_kernel_spec`: record ``reason`` (when a log
+    is kept) and return ``None``. Diagnostics only; no caller decides on it."""
+    if log is not None:
+        log.append(reason)
+    return None
+
+
+#: ``UniTerm`` atom codes (``uniform_relax._KERNEL_UNI_ATOMS`` and its extras) by name,
+#: for decline reasons.
+_ATOM_NAMES = {
+    0: "pow",
+    1: "exp",
+    2: "log",
+    3: "log10",
+    4: "log2",
+    5: "sqrt",
+    6: "scaled exp",
+    7: "sin",
+    8: "cos",
+    9: "xlogx",
+    10: "abs",
+    11: "tanh",
+}
+
+
+def _atom_name(atom: int) -> str:
+    return _ATOM_NAMES.get(int(atom), f"atom {int(atom)}")
+
+
 def _subbox_probe(lb: np.ndarray, ub: np.ndarray) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """#2421: a probe box inside the real box ``[lb, ub]``, sign-definite and with
     distinct, nonzero bounds per column (what the structure read needs).
@@ -839,6 +869,7 @@ def build_spatial_kernel_spec(
     bounds: Optional[tuple] = None,
     deadline: Optional[float] = None,
     open_factors: bool = False,
+    reasons: Optional[list[str]] = None,
 ) -> Optional[dict]:
     """Return the flat-array ``SpatialKernelSpec`` kwargs for
     ``discopt._rust.solve_spatial_tree_py``, or ``None`` if the model uses a lifted
@@ -858,7 +889,13 @@ def build_spatial_kernel_spec(
     ``meta_obj_sense_sign`` and ``meta_obj_offset`` — for mapping the kernel's
     internal (minimize-convention) objective/bound back to model units:
     ``model_value = sign * (internal + offset)``. Callers pass the non-``meta_`` keys
-    to the kernel; :func:`solve_with_native_kernel` strips them automatically."""
+    to the kernel; :func:`solve_with_native_kernel` strips them automatically.
+
+    ``reasons``, when a list is passed, receives one string per decline naming the
+    check that declined (``"default probe: ..."`` / ``"sub-box probe: ..."`` for the two
+    attempts when the sub-box retry ran). A spec admitted by the retry leaves the default
+    probe's reasons in it. Diagnostics only: nothing reads it to decide
+    anything, and the spec returned is the same with or without it."""
     from discopt._relax.incremental_mccormick import row_support_within
     from discopt._relax.model_utils import flat_variable_bounds
     from discopt._relax.uniform_relax import RelaxationBuildAborted, build_uniform_relaxation
@@ -869,22 +906,25 @@ def build_spatial_kernel_spec(
     # logical constraint has no ``body``: the relaxation build used to raise
     # ``AttributeError`` on it (water3, waters, watersbp at declared bounds), and
     # dropping it instead would certify points that violate it. Decline (#2421).
-    if any(not isinstance(c, Constraint) for c in model._constraints):
-        return None
+    _foreign = sorted(
+        {type(c).__name__ for c in model._constraints if not isinstance(c, Constraint)}
+    )
+    if _foreign:
+        return _no(reasons, f"non-algebraic constraint rows: {', '.join(_foreign)}")
 
     # Columns 0..n_orig-1 of the relaxation are the model's variables flattened in
     # C order, one per scalar ELEMENT. Without the flag a model with any array
     # variable is declined (the pre-flag behaviour); see ``_vector_vars_enabled``.
     sizes = [int(getattr(v, "size", 1)) for v in model._variables]
     if any(sz != 1 for sz in sizes) and not _vector_vars_enabled():
-        return None
+        return _no(reasons, "array variable (DISCOPT_NATIVE_KERNEL_VECTOR_VARS off)")
     n_orig = sum(sizes)
 
     if bounds is not None:
         lb = np.asarray(bounds[0], dtype=np.float64).copy()
         ub = np.asarray(bounds[1], dtype=np.float64).copy()
         if lb.shape != (n_orig,) or ub.shape != (n_orig,):
-            return None
+            return _no(reasons, f"bounds override has shape {lb.shape}, want ({n_orig},)")
     else:
         lb, ub = flat_variable_bounds(model)
 
@@ -966,8 +1006,11 @@ def build_spatial_kernel_spec(
         else:
             lb_p[k], ub_p[k] = 1.0, 7.0 + k
 
-    def _attempt(lb_p, ub_p, why: list[str]) -> Optional[dict]:
-        """One spec attempt with structure read off the probe box ``(lb_p, ub_p)``."""
+    def _attempt(lb_p, ub_p, why: list[str], log: list[str]) -> Optional[dict]:
+        """One spec attempt with structure read off the probe box ``(lb_p, ub_p)``.
+
+        ``why`` collects the probe-dependent declines that earn the sub-box retry;
+        ``log`` names the check behind every decline (diagnostics only)."""
 
         # Out of time is the same decline as out of scope: the caller keeps the
         # Python path, which polls the same deadline.
@@ -987,7 +1030,7 @@ def build_spatial_kernel_spec(
                 )
             ):
                 why.append("probe")
-                return None
+                return _no(log, "probe build: no usable objective bound")
             # #2142: the PROBE box is where structure is read, so it must have every
             # row. A placeholder there is a row the probe build dropped: no term can
             # claim it, and its real-box counterpart would be compared against an
@@ -1002,12 +1045,12 @@ def build_spatial_kernel_spec(
                 probe_tph and not _linform_uni
             ):
                 why.append("probe")
-                return None
+                return _no(log, "probe build: a row dropped to a placeholder")
             rel_real = _build(lb, ub, record_lift_cols=_linform_uni)
         except RelaxationBuildAborted:
-            return None
+            return _no(log, "relaxation build aborted (deadline)")
         if rel_real.model._A_ub is None:
-            return None
+            return _no(log, "real box: relaxation has no inequality rows")
         # Soundness guard: if the relaxation has no valid objective bound at the real box
         # — e.g. an unbounded original variable makes a bilinear/monomial aux range
         # infinite, so the McCormick envelope is degenerate — decline rather than emit a
@@ -1025,7 +1068,11 @@ def build_spatial_kernel_spec(
                 and getattr(rel_real.model, "_objective_bound_refusal", None)
                 in ("free_cost", "inf_floor")
             ):
-                return None
+                return _no(
+                    log,
+                    "real box: no usable objective bound "
+                    f"({getattr(rel_real.model, '_objective_bound_refusal', None)})",
+                )
             _cost_on_pole = True
         # #2011: an infinite bound on a LIFTED column, or with the flag off on any
         # column, declines. Under the flag a free ORIGINAL column passes here and is
@@ -1035,10 +1082,10 @@ def build_spatial_kernel_spec(
         pole_cols: list[int] = []
         if _real_inf.any():
             if not _free_linear_enabled():
-                return None
+                return _no(log, "real box: infinite column bound (free-linear columns off)")
             if _real_inf[n_orig:].any():
                 if not _pole_aux:
-                    return None
+                    return _no(log, "real box: infinite bound on a lifted column (pole aux off)")
                 pole_cols = [n_orig + int(k) for k in np.flatnonzero(_real_inf[n_orig:])]
             free_cols = [int(k) for k in np.flatnonzero(_real_inf[:n_orig])]
 
@@ -1050,22 +1097,26 @@ def build_spatial_kernel_spec(
             or (rel.ratio_map and not _ratio_enabled())
             or rel.composite_multivar_specs
         ):
-            return None
+            return _no(
+                log, "lifted family the kernel lacks (trilinear/multilinear/ratio/composite)"
+            )
         # #2421: under ``_linform_uni`` an ``exp``/``log``/... atom of one original is a
         # ``UniTerm`` when its envelope was recorded; any other is still out of scope.
         from discopt._relax.uniform_relax import _KERNEL_UNI_ATOMS
 
         _uni_ws = {int(spec[0]) for spec in rel.linform_uni_kernel_specs} if _linform_uni else set()
         _ent_ok = _xlogx_enabled()
-        if any(
-            fname != "sqrt"
+        _out_of_kernel = [
+            fname
+            for (fname, _w, *_rest) in rel.univariate_atom_specs
+            if fname != "sqrt"
             and not (
                 (fname in _KERNEL_UNI_ATOMS or (_ent_ok and fname == "entropy"))
                 and int(_w) in _uni_ws
             )
-            for (fname, _w, *_rest) in rel.univariate_atom_specs
-        ):
-            return None
+        ]
+        if _out_of_kernel:
+            return _no(log, f"univariate atom outside the kernel: {_out_of_kernel[0]}")
         # VERTICAL TANGENT (#1111): the Rust kernel's ``mccormick_patch::univariate_rows``
         # regenerates the 4-row sqrt envelope UNCONDITIONALLY — it guards ``f`` on the
         # box but not ``f'``, so at ``t_lo == 0`` its tangent-at-``t_lo`` row is
@@ -1092,7 +1143,9 @@ def build_spatial_kernel_spec(
                 # ``singular_tangent`` re-anchors that tangent at an interior point
                 # the kernel does not reproduce: decline, as the real-power path does.
                 if not (_sqrt_zero and min(ta, tb) == 0.0 and not bool(_tuning().singular_tangent)):
-                    return None
+                    return _no(
+                        log, f"sqrt base reaches 0: t in [{min(ta, tb):.6g}, {max(ta, tb):.6g}]"
+                    )
         # #2142: a negative power has a pole at t = 0. A real box whose base touches
         # or holds it has no envelope (``_pow_curv`` abstains) and an aux enclosure
         # open on at least one side, which the infinite-bound check above already
@@ -1103,9 +1156,9 @@ def build_spatial_kernel_spec(
             ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
             tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
             if not (np.isfinite(ta) and np.isfinite(tb)):
-                return None
+                return _no(log, "affine power: non-finite base interval")
             if min(ta, tb) <= 0.0 <= max(ta, tb) and not _pole_aux:
-                return None
+                return _no(log, "affine power: base interval holds the pole at 0")
         # #2421: ``_build_power`` atoms with a real exponent. A negative ``p`` has the
         # pole guard above. A non-integer ``p`` is real only for ``t >= 0``: a root
         # base box reaching below 0 has no envelope and an open aux (already declined
@@ -1121,14 +1174,14 @@ def build_spatial_kernel_spec(
                 ta = float(_coeff) * float(lb[int(_var)]) + float(_cst)
                 tb = float(_coeff) * float(ub[int(_var)]) + float(_cst)
                 if not (np.isfinite(ta) and np.isfinite(tb)):
-                    return None
+                    return _no(log, "real power: non-finite base interval")
                 t_lo, t_hi = min(ta, tb), max(ta, tb)
                 if _p < 0.0 and t_lo <= 0.0 <= t_hi and not _pole_aux:
-                    return None
+                    return _no(log, "real power: negative exponent, base interval holds 0")
                 if not float(_p).is_integer() and t_lo < 0.0 and not _pole_aux:
-                    return None
+                    return _no(log, "real power: fractional exponent, base below 0")
                 if _singular and 0.0 < _p < 1.0 and t_lo <= 0.0:
-                    return None
+                    return _no(log, "real power: vertical tangent at 0 under singular_tangent")
 
         A = sp.csr_matrix(milp._A_ub, dtype=np.float64)
         A.sort_indices()
@@ -1230,7 +1283,7 @@ def build_spatial_kernel_spec(
                 # (some held empty over an open factor bound). Claim exactly those,
                 # when every non-empty one lies within the product's support.
                 if not all(_support_within(int(r), allowed) for r in held_rows):
-                    return None
+                    return _no(log, "bilinear form: held rows outside the term support")
                 rows = [int(r) for r in held_rows]
                 blf_held.update(rows)
             elif rows and _blf_full_support_enabled():
@@ -1271,9 +1324,9 @@ def build_spatial_kernel_spec(
                 if _emit is not None and all(_support_within(int(r), allowed) for r in _emit):
                     rows = [int(r) for r in _emit]
             if rows is not None and len(rows) != 4:
-                return None
+                return _no(log, f"bilinear form: {len(rows)} envelope rows, want 4")
             if not rows:
-                return None
+                return _no(log, "bilinear form: no envelope rows")
             env_rows.update(rows)
             blf_rows.update(rows)
             claimed_aux.add(int(w))
@@ -1295,7 +1348,7 @@ def build_spatial_kernel_spec(
                 int(w) not in _blf_out
                 for w in (*rel.trilinear_map.values(), *rel_real.trilinear_map.values())
             ):
-                return None
+                return _no(log, "trilinear product is not two bilinear-form terms")
         # ``DISCOPT_KERNEL_RATIO``: the same for a registered quotient of originals.
         if _ratio_enabled() and (rel.ratio_map or rel_real.ratio_map):
             _blf_out = set(blf_w)
@@ -1303,7 +1356,7 @@ def build_spatial_kernel_spec(
                 int(w) not in _blf_out
                 for w in (*rel.ratio_map.values(), *rel_real.ratio_map.values())
             ):
-                return None
+                return _no(log, "ratio is not a bilinear-form term")
         # #2421: rows of odd monomials, which hold the two-piece hull's tangent
         # placeholders on a straddling real box (``_odd_hull``).
         odd_mono_rows: set[int] = set()
@@ -1347,7 +1400,7 @@ def build_spatial_kernel_spec(
                 continue
             rows = _claim_monomial(w, i)
             if rows is None:
-                return None
+                return _no(log, "monomial: envelope rows not claimed")
             _push(1, i, -1, w, p, 0.0, 0.0, rows)
             _note_fixed_base(int(i), rows)
             if _odd_hull and int(p) % 2 == 1:
@@ -1363,7 +1416,7 @@ def build_spatial_kernel_spec(
                 continue
             rows = _claim_monomial(w, i)
             if rows is None:
-                return None
+                return _no(log, "univariate square: envelope rows not claimed")
             _push(1, i, -1, w, int(p), 0.0, 0.0, rows)
             _note_fixed_base(int(i), rows)
         for (j, w), (coeff, cst) in rel.affine_square_map.items():
@@ -1371,7 +1424,7 @@ def build_spatial_kernel_spec(
                 continue
             rows = _claim(w, (j,), 4)
             if rows is None:
-                return None
+                return _no(log, "affine square: envelope rows not claimed")
             _push(2, j, -1, w, 0, coeff, cst, rows)
             _note_fixed_base(int(j), rows)
         # Squares of a multi-column affine form: a ``BlfTerm`` with ``A == B`` and
@@ -1407,7 +1460,7 @@ def build_spatial_kernel_spec(
                 else:
                     rows = _claim(int(w), _cols, 4)
                 if rows is None:
-                    return None
+                    return _no(log, "linear-form square: envelope rows not claimed")
                 # A square whose rows hold a dropped-tangent placeholder in either
                 # build is left to the ``_linform_uni`` loop: its ``UniTerm`` mirrors
                 # the placeholder (checked below), the square ``BlfTerm`` does not
@@ -1437,7 +1490,7 @@ def build_spatial_kernel_spec(
             # whatever the build emitted for this box (>=1), the kernel regenerates them.
             rows = _claim(w, (var,), None)
             if not rows:
-                return None
+                return _no(log, "sqrt: envelope rows not claimed")
             _push(3, var, -1, w, 0, coeff, cst, rows)
             _note_fixed_base(int(var), rows)
             # Only the vertical tangent's slot: the argument's real-box range starts
@@ -1465,10 +1518,10 @@ def build_spatial_kernel_spec(
                 continue
             rows = _claim(w, (var,), None)
             if rows is None:
-                return None
+                return _no(log, "affine power: envelope rows not claimed")
             rows = [r for r in rows if _row_support(r) == {int(var), int(w)}]
             if len(rows) != 4:
-                return None
+                return _no(log, f"affine power: {len(rows)} envelope rows, want 4")
             _push(4, var, -1, w, int(p), coeff, cst, rows)
             tpexp.append(float(p))
             pow_rows.update(rows)
@@ -1478,10 +1531,10 @@ def build_spatial_kernel_spec(
                 continue
             rows = _claim(w, (var,), None)
             if rows is None:
-                return None
+                return _no(log, "real power: envelope rows not claimed")
             rows = [r for r in rows if _row_support(r) == {int(var), int(w)}]
             if len(rows) != 4:
-                return None
+                return _no(log, f"real power: {len(rows)} envelope rows, want 4")
             _push(4, var, -1, w, int(p) if float(p).is_integer() else 0, coeff, cst, rows)
             tpexp.append(float(p))
             pow_rows.update(rows)
@@ -1504,10 +1557,10 @@ def build_spatial_kernel_spec(
                 continue
             rows = _claim(w, (var,), None)
             if rows is None:
-                return None
+                return _no(log, "abs: envelope rows not claimed")
             upper = [r for r in rows if _coef(r, int(w)) > 0.0]
             if upper not in ([int(srow)], []) or (not upper and _row_support(int(srow))):
-                return None
+                return _no(log, "abs: secant row not the only upper row")
             _push(5, var, -1, w, 0, coeff, cst, [int(srow)])
             tpexp.append(float("nan"))
         # #2421: 1-D atoms over an affine form of any columns, after every other family
@@ -1542,7 +1595,7 @@ def build_spatial_kernel_spec(
             if int(w) in rel_real.lift_certified_cols:
                 _forms = rel_real.norm_specs.get(int(w)) if _norm_oa_on else None
                 if _forms is None:
-                    return None
+                    return _no(log, "lift-certified column without a norm form")
                 norm_terms.append((int(w), _forms))
             items = sorted((int(k), float(v)) for k, v in ucoeffs.items())
             allowed = {k for k, _ in items} | {int(w)}
@@ -1550,14 +1603,20 @@ def build_spatial_kernel_spec(
             # ``Abs`` owns its one secant row; every other atom its 4 ``_emit_1d`` rows.
             _want = 1 if int(uatom) == 10 else 4
             if len(full) != _want or not all(_support_within(r, allowed) for r in full):
-                return None
+                return _no(
+                    log, f"univariate atom {_atom_name(int(uatom))}: rows not its own envelope"
+                )
             # All 4 already claimed is the same atom under another family (``x**3``
             # is a monomial too): leave it there. A partial overlap declines.
             claimed = [r for r in full if r in env_rows]
             if len(claimed) == _want:
                 continue
             if claimed:
-                return None
+                return _no(
+                    log,
+                    f"univariate atom {_atom_name(int(uatom))}: "
+                    "rows partly claimed by another term",
+                )
             rows = full
             env_rows.update(rows)
             claimed_aux.add(int(w))
@@ -1582,7 +1641,7 @@ def build_spatial_kernel_spec(
         br = np.asarray(rel_real.model._b_ub, dtype=np.float64).ravel()
         if Ar.shape != A.shape or br.shape[0] != b.shape[0]:
             why.append("shape")
-            return None
+            return _no(log, "probe and real-box builds differ in shape")
         # #2421: a real-box ``_emit_1d`` placeholder stands for a row the kernel must
         # also leave out: a dropped tangent (``univariate_rows``' guarded path emits a
         # vacuous row) or a degenerate base box (``univariate_rows`` returns no rows).
@@ -1592,7 +1651,7 @@ def build_spatial_kernel_spec(
         # declines.
         if not probe_tph <= uni_rows | blf_held | pinned_rows:
             why.append("probe")
-            return None
+            return _no(log, "probe-build tangent placeholder outside the claimed rows")
         # ``DISCOPT_KERNEL_POLE_AUX``: a real-box McCormick slot is held only over a
         # non-finite factor bound, where the kernel's ``BlfTerm`` (``open_box``) emits
         # no row either.
@@ -1603,7 +1662,7 @@ def build_spatial_kernel_spec(
             _ph_ok = _ph_ok | sqrt_rows
         _ph_ok = _ph_ok | pinned_rows
         if any(int(r) not in _ph_ok for r in getattr(rel_real, "tangent_placeholder_rows", ())):
-            return None
+            return _no(log, "real-box tangent placeholder outside the claimed rows")
         if _cost_on_pole:
             # Every column whose cost can descend along an open bound must be a pole
             # column: a free original column (or any other open column) with such a
@@ -1615,17 +1674,17 @@ def build_spatial_kernel_spec(
                 down = _c[j] > 0.0 and not np.isfinite(_bd[j, 0])
                 up = _c[j] < 0.0 and not np.isfinite(_bd[j, 1])
                 if (down or up) and int(j) not in _pole_set:
-                    return None
+                    return _no(log, "objective descends along an open non-pole column")
             if not pole_cols:
-                return None
+                return _no(log, "open objective cost without pole columns")
         if pole_cols:
             # A lifted column unbounded at the real box: only the output of a term the
             # kernel regenerates per node box, so its bound is recomputed (and finite
             # once the operand box avoids the pole) at every node.
             if any(k not in claimed_aux for k in pole_cols):
-                return None
+                return _no(log, "pole column is not a claimed term output")
             if not (np.isfinite(Ar.data).all() and np.isfinite(br).all()):
-                return None
+                return _no(log, "non-finite coefficient with pole columns")
         if free_cols:
             # #2011: only purely linear free columns. A free factor of any lifted term
             # (or an infinite coefficient the real-box build derived from its bound)
@@ -1636,18 +1695,18 @@ def build_spatial_kernel_spec(
             # ``_open_factors_enabled``), so it never preempts that route.
             _open_factors = open_factors and _open_factors_enabled()
             if any(k in claimed_aux for k in free_cols):
-                return None
+                return _no(log, "free column is a term output")
             if not _open_factors and any(k in factors for k in free_cols):
-                return None
+                return _no(log, "free column is a term factor")
             if not (np.isfinite(Ar.data).all() and np.isfinite(br).all()):
-                return None
+                return _no(log, "non-finite coefficient with free columns")
             # An envelope row over a free factor is regenerated per node box by the
             # kernel over the open box (rows with an infinite endpoint skipped), so
             # under the flag it is the kernel's row, not a fixed one.
             if not _open_factors and any(
                 int(r) in env_rows for k in free_cols for r in rows_with_col(k)
             ):
-                return None
+                return _no(log, "envelope row over a free factor")
         rp_indptr, rp_indices, rp_data = Ar.indptr, Ar.indices, Ar.data
         # #1944: bound-factor RLT rows carry the box they were built at. The probe
         # build's copies are valid only in the probe box, so they are never used; the
@@ -1657,7 +1716,7 @@ def build_spatial_kernel_spec(
         # check below relies on is gone.
         _root_box = frozenset(int(r) for r in getattr(rel, "root_box_rows", ()))
         if _root_box != frozenset(int(r) for r in getattr(rel_real, "root_box_rows", ())):
-            return None
+            return _no(log, "builds disagree on the root-box RLT rows")
         for r in range(A.shape[0]):
             if r in env_rows or r in _root_box:
                 continue
@@ -1671,7 +1730,7 @@ def build_spatial_kernel_spec(
                 or abs(float(b[r]) - float(br[r])) > 1e-6 * (1.0 + abs(float(br[r])))
             ):
                 why.append("fixed")
-                return None
+                return _no(log, f"fixed row {r} differs between the probe and real box")
 
         # Fixed (box-independent) rows: everything not owned by a term envelope.
         fixed_row_ptr = [0]
@@ -1699,10 +1758,10 @@ def build_spatial_kernel_spec(
         # cost, and the factorable intermediate aux are only bounded by these. The column
         # layout is identical to the probe build (structure is box-independent).
         if int(np.size(rel_real.model._c)) != ncol:
-            return None
+            return _no(log, "column count differs between builds")
         bnds = np.asarray(rel_real.model._bounds, dtype=np.float64)
         if bnds.shape != (ncol, 2):
-            return None
+            return _no(log, "real-box bounds have the wrong shape")
         global_lo = bnds[:, 0].copy()
         global_hi = bnds[:, 1].copy()
         # Original columns take the (possibly presolved) branchable box.
@@ -1731,7 +1790,7 @@ def build_spatial_kernel_spec(
         if free_cols or _free_linear_enabled():
             for col in np.flatnonzero(~(np.isfinite(global_lo) & np.isfinite(global_hi))):
                 if int(col) not in _admitted:
-                    return None
+                    return _no(log, f"non-finite bound on column {int(col)}")
         for k in [*free_cols, *pole_cols]:
             if not np.isfinite(global_lo[k]):
                 global_lo[k] = -_LP_INF
@@ -1745,10 +1804,10 @@ def build_spatial_kernel_spec(
         # A wide interval that reaches past it (``x**8`` over ``[-1e3, 1e3]``) is
         # different: branching narrows it.
         if np.any(global_lo >= _LP_INF) or np.any(global_hi <= -_LP_INF):
-            return None
+            return _no(log, "a column interval lies past the LP sentinel")
 
         if c.shape[0] != ncol:
-            return None
+            return _no(log, "cost vector length differs")
         # #2421: each ``UniTerm``'s root base interval, over the box the kernel starts
         # from (the same column interval it computes at every node).
         if len(uni_ptr) > 1:
@@ -1764,7 +1823,11 @@ def build_spatial_kernel_spec(
                 if not _uni_root_ok(
                     atom, p, t_lo, t_hi, _singular, _odd_hull, _pole_aux, _curv_hold
                 ):
-                    return None
+                    return _no(
+                        log,
+                        f"univariate root interval: {_atom_name(atom)} p={p:g} "
+                        f"t=[{t_lo:.6g}, {t_hi:.6g}]",
+                    )
         if len(tpexp) != len(tk):
             # Every ``_push`` after ``tpexp`` was sized appends to it; a mismatch is a
             # producer defect, and a dropped exponent would be read as ``p = 0``.
@@ -1840,12 +1903,22 @@ def build_spatial_kernel_spec(
     # bound or holds a placeholder, or the two builds differ in shape or in a fixed
     # row) is retried once on a probe inside the real box (``_subbox_probe``),
     # under ``DISCOPT_KERNEL_SUBBOX_PROBE``. Every other decline is final.
+    # Both attempts' reasons are kept: the retry used to run with a fresh list, so a
+    # caller could see only that the model declined, never why the probe box did.
     why: list[str] = []
-    spec = _attempt(lb_p, ub_p, why)
+    log: list[str] = []
+    spec = _attempt(lb_p, ub_p, why, log)
+    if spec is None and reasons is not None:
+        reasons.extend(f"default probe: {m}" for m in log or ["unlabelled decline"])
     if spec is None and why and _subbox_probe_enabled():
         sub = _subbox_probe(lb, ub)
-        if sub is not None:
-            spec = _attempt(sub[0], sub[1], [])
+        if sub is None:
+            _no(reasons, "sub-box probe: none with sign-definite bounds inside the real box")
+        else:
+            log = []
+            spec = _attempt(sub[0], sub[1], [], log)
+            if spec is None and reasons is not None:
+                reasons.extend(f"sub-box probe: {m}" for m in log or ["unlabelled decline"])
     return spec
 
 
