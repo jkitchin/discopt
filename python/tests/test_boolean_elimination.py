@@ -298,6 +298,9 @@ def test_solve_entry_point_respects_the_flag(monkeypatch):
     r_on = build().solve(time_limit=60)
     assert r_on.status == "optimal" and r_on.gap_certified
     assert "boolean-elimination" in (r_on.algorithm_route or "")
+    monkeypatch.delenv("DISCOPT_BOOLEAN_ELIMINATION")
+    r_default = build().solve(time_limit=60)
+    assert "boolean-elimination" in (r_default.algorithm_route or "")  # default ON
     monkeypatch.setenv("DISCOPT_BOOLEAN_ELIMINATION", "0")
     r_off = build().solve(time_limit=60)
     assert "boolean-elimination" not in (r_off.algorithm_route or "")

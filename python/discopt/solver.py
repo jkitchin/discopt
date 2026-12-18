@@ -22010,7 +22010,7 @@ def solve_model(
     # --- Exact Boolean polynomial by variable elimination (DISCOPT_BOOLEAN_ELIMINATION) ---
     # A polynomial objective over a box of 0/1 coordinates with no constraint but the
     # objective-variable row is minimized exactly here, or the pass declines and the
-    # model continues unchanged. Default OFF until its section 5 panel runs; see
+    # model continues unchanged. Default ON after its section 5 panel (=0 opts out); see
     # ``discopt/_boolean_elimination.py`` and the flag-retirement audit.
     if (
         _solver is None

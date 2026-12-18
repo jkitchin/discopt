@@ -49,7 +49,7 @@ agent-swarm campaign on discopt (fork ``sergey-gusev94/discopt-dev``,
 ``python/discopt/solvers/boolean_exact.py``, EPL-2.0, (c) 2026 Sergey Gusev). This is
 an independent implementation of the textbook method, not a translation of that code.
 
-Default OFF behind ``DISCOPT_BOOLEAN_ELIMINATION``; see
+Default ON since its section 5 panel; ``DISCOPT_BOOLEAN_ELIMINATION=0`` opts out. See
 ``docs/dev/flag-retirement-audit.md``.
 """
 
@@ -109,14 +109,14 @@ def boolean_elimination_enabled() -> bool:
     """``DISCOPT_BOOLEAN_ELIMINATION`` -- solve pure Boolean polynomial models exactly
     by variable elimination before branch and bound.
 
-    Default OFF until a section 5 panel (CLAUDE.md) runs: flag ON vs OFF over the
-    in-repo corpus and the MINLPLib models it applies to. It cannot change a bound
-    (it either returns a verified exact optimum or declines), so bar 1 reduces to
-    the witness checks; bar 2 is the time it spends on models it declines.
+    Default ON after its section 5 panel (CLAUDE.md): flag ON vs OFF on the 95
+    MINLPLib models it applies to, 60 s, interleaved, 524 checks and 0 violations;
+    certified 17 OFF -> 54 ON, the 46 declined models unchanged. It captures none of
+    the in-repo corpus (worst decline 7 ms). ``=0`` restores the previous routing.
     """
     from discopt.solver_tuning import _env_flag
 
-    return _env_flag("DISCOPT_BOOLEAN_ELIMINATION", default=False)
+    return _env_flag("DISCOPT_BOOLEAN_ELIMINATION", default=True)
 
 
 class Decline(Exception):
