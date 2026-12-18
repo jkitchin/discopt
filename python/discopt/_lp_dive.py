@@ -52,6 +52,36 @@ def _stopped(stop: Optional[threading.Event]) -> bool:
     return stop is not None and stop.is_set()
 
 
+def _block_sizes(model) -> Optional[np.ndarray]:
+    """Entries per variable block, or ``None`` when every block is a scalar."""
+    sizes = np.asarray([int(np.size(v.lb)) for v in model._variables], dtype=np.int64)
+    return None if bool(np.all(sizes == 1)) else sizes
+
+
+def _propagate(rep, sizes: Optional[np.ndarray], lb, ub, ms: Optional[int]):
+    """``rep.propagate_box`` on a flat (one entry per scalar column) box.
+
+    The Rust repr keeps one interval per variable BLOCK, so an array variable is one
+    interval there; a flat box handed in as is raised ``propagate_box: lb/ub must have
+    N entries`` (#2633 review: an SOS1 set over an array variable). The flat box is
+    reduced to each block's hull, propagated, and each entry intersected with its
+    block's result: a valid outer box, since the block interval contains every entry's.
+    Returns ``(lb, ub)`` or ``None`` when propagation (or that intersection) is empty.
+    """
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    if sizes is None:
+        r = rep.propagate_box(lb, ub, ms)
+        return None if r is None else (np.asarray(r[0], float), np.asarray(r[1], float))
+    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    r = rep.propagate_box(np.minimum.reduceat(lb, starts), np.maximum.reduceat(ub, starts), ms)
+    if r is None:
+        return None
+    lo = np.maximum(lb, np.repeat(np.asarray(r[0], float), sizes))
+    hi = np.minimum(ub, np.repeat(np.asarray(r[1], float), sizes))
+    return None if bool(np.any(lo > hi)) else (lo, hi)
+
+
 def _ms_left(deadline: Optional[float]) -> Optional[int]:
     """``propagate_box``'s ``time_limit_ms`` for a ``perf_counter`` ``deadline``.
 
@@ -122,6 +152,7 @@ class _NodeLP:
         self.highspy = highspy
         self.rel = MccormickLPRelaxer(model, build_incremental=False)
         self.rep = readonly_model_repr(model)
+        self.sizes = _block_sizes(model)
         self.h = _new_highs(highspy)
         self.other_status = {}
 
@@ -134,10 +165,7 @@ class _NodeLP:
         return _highs_lp(A, b, c, lo, hi, self.highspy), A.shape[1]
 
     def propagate(self, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None):
-        r = self.rep.propagate_box(lb, ub, _ms_left(deadline))
-        if r is None:
-            return None
-        return np.asarray(r[0], float), np.asarray(r[1], float)
+        return _propagate(self.rep, self.sizes, lb, ub, _ms_left(deadline))
 
     def solve(self, lb, ub, basis, deadline: float):
         """``(status, x, basis)``; status ``"infeasible"``, ``"optimal"`` or
@@ -232,6 +260,7 @@ class _KernelNodeLP(_NodeLP):
         from discopt._repr_cache import readonly_model_repr
 
         self.rep = readonly_model_repr(model)
+        self.sizes = _block_sizes(model)
         self.spec = spec
         self.n_orig = int(spec["n_orig"])
         self.c = np.asarray(spec["c"], dtype=np.float64)
@@ -330,7 +359,7 @@ class _KernelNodeLP(_NodeLP):
         5 in 34.6-108.3 s without (warm31_95: 43 nodes against 1,250).
         """
         n0 = self.n_orig
-        rr = self.rep.propagate_box(lb[:n0].copy(), ub[:n0].copy(), _ms_left(deadline))
+        rr = _propagate(self.rep, self.sizes, lb[:n0], ub[:n0], _ms_left(deadline))
         if rr is None:
             return None
         lb, ub = lb.copy(), ub.copy()
@@ -773,7 +802,8 @@ def search(
     lb0, ub0 = _box(model)
     lb0 = np.asarray(lb0, dtype=np.float64)
     ub0 = np.asarray(ub0, dtype=np.float64)
-    r = rep.propagate_box(lb0, ub0, _ms_left(deadline))
+    sizes = _block_sizes(model)
+    r = _propagate(rep, sizes, lb0, ub0, _ms_left(deadline))
     if r is None:
         stats["reason"] = "FBBT proves the box empty"
         return None
@@ -869,7 +899,7 @@ def search(
             fl, fu = flb.copy(), fub.copy()
             fl[ints] = v
             fu[ints] = v
-            rc = rep.propagate_box(fl, fu, _ms_left(deadline))
+            rc = _propagate(rep, sizes, fl, fu, _ms_left(deadline))
             if rc is None:
                 refuted += 1
                 _branch_integral(stack, lo, hi, basis2, ints, free, v)

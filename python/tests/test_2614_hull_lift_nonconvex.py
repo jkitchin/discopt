@@ -9,7 +9,7 @@ kernel's node LPs over such boxes were infeasible but uncertifiable, and the tre
 stalled at -0.76 against the optimum 1.194 (~150k nodes at 120 s); lifted, it
 certifies in 16 nodes. Pinned here:
 
-* default ON (graduated after its section 5 panels); ``=0`` keeps the eps-perspective;
+* default OFF (reverted on review of #2633); ``=0`` keeps the eps-perspective;
 * flag ON: the row is ``y g(t)`` with ``v - y t = 0`` (no division), counted;
 * a row the detector proves convex keeps the eps-perspective (the retired
   ``DISCOPT_HULL_LIFTED_PERSPECTIVE`` lost GDPlib eight_process lifting convex rows);
@@ -73,13 +73,15 @@ def _nonlinear_rows(low):
     return [c for c in low._constraints if not _is_linear(c.body)]
 
 
-def test_flag_is_default_on(monkeypatch):
+def test_flag_is_default_off(monkeypatch):
+    """Graduated, then reverted on review of #2633: harmful on competing lifted
+    disjuncts (``test_competing_disjuncts_certify_in_few_nodes_by_default``)."""
     from discopt.solver_tuning import SolverTuning
 
     monkeypatch.delenv(FLAG, raising=False)
-    assert SolverTuning().hull_lift_nonconvex is True
-    monkeypatch.setenv(FLAG, "0")
     assert SolverTuning().hull_lift_nonconvex is False
+    monkeypatch.setenv(FLAG, "1")
+    assert SolverTuning().hull_lift_nonconvex is True
 
 
 def test_flag_off_keeps_the_eps_perspective(monkeypatch):
@@ -130,19 +132,89 @@ def test_differential_battery(monkeypatch):
     rep.assert_sound()
 
 
-def test_default_lift_makes_exp_eq_decidable(monkeypatch):
+def test_lift_makes_exp_eq_decidable(monkeypatch):
     """The #2142 ``exp_eq`` shape is a strict xfail under the eps-perspective: the off
     disjunct evaluates ``exp(v / eps)``, which overflows at every probed point, so the
-    battery cannot decide it. Under the default lift there is no ``v / eps`` and the
-    battery decides every point, soundly."""
+    battery cannot decide it. Lifted there is no ``v / eps`` and the battery decides
+    every point, soundly."""
     import test_2142_hull_lifted_perspective_retired as R
 
-    monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.setenv(FLAG, "1")
     (shape,) = [s for s in R.SHAPES if s.name == "exp_eq"]
     rep = run_shape(shape, "hull")
     assert rep.refused is None, rep.refused
     assert rep.feasible_checked > 0 and rep.infeasible_checked > 0, rep
     rep.assert_sound()
+
+
+def _nested_sibling():
+    """#2633 review: outer = A [x <= 3, inner = A1 [exp(0.1 x y) >= 2] v A2 [y >= 8]]
+    v B [x >= 7, x + y_A1 <= 9]. B reads the indicator of A's child A1, so A1's
+    selector is not local to A, and a lifted A1 row cannot be kept by A."""
+    m = dm.Model("nested_sibling_2633")
+    x = m.continuous("x", lb=0, ub=10)
+    y = m.continuous("y", lb=0, ub=10)
+    a = m.make_disjunct("A")
+    a.subject_to(x <= 3)
+    a1, a2 = m.make_disjunct("A1"), m.make_disjunct("A2")
+    a1.subject_to(dm.exp(0.1 * x * y) >= 2)
+    a2.subject_to(y >= 8)
+    a.add_disjunction([a1, a2], name="inner")
+    b = m.make_disjunct("B")
+    b.subject_to([x >= 7, x + a1.indicator.variable <= 9])
+    m.add_disjunction([a, b], name="outer")
+    m.minimize(x + y)
+    return m
+
+
+def test_nested_lift_read_by_a_sibling_falls_back(monkeypatch):
+    """#2633 review: with the lift on, this raised ``HullPerspectiveOriginError`` (a
+    nested child's lifted row read by a sibling of its parent). The lowering now
+    retries with the lift declined in nested children and solves to big-M's optimum;
+    the discarded attempt counts nothing."""
+    monkeypatch.setenv(FLAG, "1")
+    before = dict(G._HULL_LIFT_STATS)
+    low = reformulate_gdp(_nested_sibling(), "hull")
+    assert not [v for v in low._variables if "_t0_" in v.name]
+    assert G._HULL_LIFT_STATS["lifted"] == before["lifted"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        hull = _nested_sibling().solve(gdp_method="hull", time_limit=60)
+        big = _nested_sibling().solve(gdp_method="big-m", time_limit=60)
+    assert hull.status == big.status == "optimal", (hull.status, big.status)
+    assert hull.objective == pytest.approx(big.objective, abs=1e-6, rel=1e-4)
+    assert hull.objective == pytest.approx(5.2655377, abs=1e-5)
+
+
+def _competing():
+    """#2633 review: two lifted disjuncts over one region, and a linear one."""
+    m = dm.Model("competing_2633")
+    x = m.continuous("x", lb=-2, ub=3)
+    z = m.continuous("z", lb=-2, ub=3)
+    m.either_or(
+        [
+            [x <= 0.5, dm.exp(0.4 * x * z) <= 1.1],
+            [x <= 0.5, dm.cos(x + z) >= 0.6],
+            [x >= 2, z <= -1],
+        ],
+        name="d",
+    )
+    m.minimize(x + z)
+    return m
+
+
+def test_competing_disjuncts_certify_in_few_nodes_by_default(monkeypatch):
+    """Node-count pin for the shape that reverted the lift's graduation: by default
+    (eps-perspective) it certifies -2.1191377 in 13 nodes; lifted it timed out at
+    30 s after about 500k nodes (gap about 5e-3). A default that regressed there would
+    fail this budget."""
+    monkeypatch.delenv(FLAG, raising=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = _competing().solve(gdp_method="hull", time_limit=60, max_nodes=200)
+    assert r.status == "optimal", (r.status, r.node_count)
+    assert r.objective == pytest.approx(-2.1191377, abs=1e-5)
+    assert r.node_count <= 50, r.node_count
 
 
 def test_solve_agrees_with_big_m(monkeypatch):

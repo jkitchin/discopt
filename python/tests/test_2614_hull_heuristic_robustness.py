@@ -166,3 +166,20 @@ def test_lp_dive_dives_a_model_with_declared_disjunctions():
     assert r.stats.get("lowered") == "big-m"
     assert len(m._variables) == n, "the declared model is not changed"
     assert verify_point(m, r.x_flat, with_objective=True).ok
+
+
+@pytest.mark.requires_highs
+def test_lp_dive_on_an_sos1_array_variable():
+    """#2633 review (pre-existing): ``lp_dive`` handed ``propagate_box`` a flat box
+    (one entry per scalar), but the Rust repr keeps one interval per variable block,
+    so any array variable raised ``propagate_box: lb/ub must have N entries``. The box
+    now goes through each block's hull and back (``_lp_dive._propagate``)."""
+    m = dm.Model("sos1_array_2633")
+    x = m.continuous("x", shape=(4,), lb=0, ub=5)
+    m.sos1(x)
+    m.subject_to(x[0] + x[1] + x[2] + x[3] >= 2)
+    m.minimize(x[0] + 2 * x[1] + 3 * x[2] + 0.5 * x[3] * x[3])
+    r = heuristics.lp_dive(m, time_limit=30)
+    assert r.status == "found", (r.status, r.reason)
+    assert verify_point(m, np.asarray(r.x_flat)).ok
+    assert r.objective == pytest.approx(2.0, abs=1e-6)

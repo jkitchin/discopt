@@ -20,7 +20,7 @@ import contextvars
 import functools
 import warnings
 from collections.abc import Callable
-from typing import Any, NamedTuple, Optional, cast
+from typing import Any, NamedTuple, Optional, Union, cast
 
 import numpy as np
 
@@ -190,34 +190,105 @@ def reformulate_gdp(
         constraints. If no GDP constraints exist, returns the original
         model unchanged.
     """
-    seen: list[int] = [0]
-    token = _CONVEX_EPS_ROWS.set(seen)
+    kw = dict(respect_disjunction_methods=respect_disjunction_methods, fbbt_deadline=fbbt_deadline)
+    lifted: set[str] = set()
+    token = _LIFTED_RATIO.set(lifted)
     try:
-        out = _reformulate_gdp_body(
-            model,
-            method,
-            respect_disjunction_methods=respect_disjunction_methods,
-            fbbt_deadline=fbbt_deadline,
-        )
+        attempt = _buffered_pass(lambda: _reformulate_gdp_passes(model, method, **kw))
     finally:
-        _CONVEX_EPS_ROWS.reset(token)
+        _LIFTED_RATIO.reset(token)
+    if not isinstance(attempt, _HullLiftNestedConflict):
+        return attempt
+    # #2614 review: a nested child's lifted row (DISCOPT_HULL_LIFT_NONCONVEX, an
+    # optional form) reads a selector a sibling of its parent also reads, so the
+    # parent cannot keep it. Lower again with the lift declined in nested children:
+    # their rows get the eps-perspective, which the parent re-hulls as before.
+    token = _LIFT_IN_NESTED.set(False)
+    try:
+        return _reformulate_gdp_passes(model, method, **kw)
+    finally:
+        _LIFT_IN_NESTED.reset(token)
+
+
+#: #2614: the process-wide lowering counters a discarded pass must not count.
+def _hull_stats_dicts() -> tuple[dict[str, int], ...]:
+    return (_HULL_CONVEX_STATS, _HULL_LIFT_STATS, _HULL_EXACT_STATS)
+
+
+def _buffered_pass(run: Callable[[], Model]) -> Union[Model, "_HullLiftNestedConflict"]:
+    """Run one lowering with its warnings held back and its counters snapshotted.
+
+    The lowering's warnings are re-emitted and its counts kept when it returns a
+    model; on a :class:`_HullLiftNestedConflict` both are discarded (the caller lowers
+    again) and the conflict is returned. Any other exception propagates after its
+    warnings are re-emitted, so a refusal still reads as before.
+    """
+    snap = [dict(d) for d in _hull_stats_dicts()]
+    with warnings.catch_warnings(record=True) as held:
+        warnings.simplefilter("always")
+        try:
+            out: Union[Model, _HullLiftNestedConflict] = run()
+        except _HullLiftNestedConflict as exc:
+            out = exc
+        except BaseException:
+            caught = list(held)
+            held.clear()
+            _reemit(caught)
+            raise
+    caught = list(held)
+    if isinstance(out, _HullLiftNestedConflict):
+        for d, before in zip(_hull_stats_dicts(), snap):
+            d.clear()
+            d.update(before)
+        return out
+    _reemit(caught)
+    return out
+
+
+def _reemit(caught: list) -> None:
+    for w in caught:
+        warnings.warn_explicit(w.message, w.category, w.filename, w.lineno, source=w.source)
+
+
+def _reformulate_gdp_passes(model: Model, method: str, **kw: Any) -> Model:
+    """One or two lowering passes (#2614): the second, with convex polynomial rows
+    homogenized, replaces the first when that one is not certified convex. The first
+    pass's warnings and counters are kept only if it is the one returned."""
+    seen: list[int] = [0]
+
+    def first() -> Model:
+        token = _CONVEX_EPS_ROWS.set(seen)
+        try:
+            return _reformulate_gdp_body(model, method, **kw)
+        finally:
+            _CONVEX_EPS_ROWS.reset(token)
+
+    if not _hull_homogenize_convex_enabled():
+        return first()
+    snap = [dict(d) for d in _hull_stats_dicts()]
+    with warnings.catch_warnings(record=True) as held:
+        warnings.simplefilter("always")
+        out = first()
+    caught = list(held)
     # #2614: a convex polynomial row kept the eps-perspective (its convex hull, for
     # the convex route); if the lowering cannot take that route anyway, lower again
     # with such rows homogenized (``DISCOPT_HULL_HOMOGENIZE_CONVEX``).
-    if not seen[0] or not _hull_homogenize_convex_enabled():
+    if not seen[0]:
+        _reemit(caught)
         return out
     if _lowered_convex(out):
+        _reemit(caught)
         _HULL_CONVEX_STATS["kept_convex"] += 1
         return out
+    # The first pass is discarded: its warnings and counts with it. (Both passes
+    # share ``fbbt_deadline``, the caller's absolute wall budget for the lowering.)
+    for d, before in zip(_hull_stats_dicts(), snap):
+        d.clear()
+        d.update(before)
     _HULL_CONVEX_STATS["homogenize"] += 1
     token2 = _HOMOGENIZE_CONVEX.set(True)
     try:
-        return _reformulate_gdp_body(
-            model,
-            method,
-            respect_disjunction_methods=respect_disjunction_methods,
-            fbbt_deadline=fbbt_deadline,
-        )
+        return _reformulate_gdp_body(model, method, **kw)
     finally:
         _HOMOGENIZE_CONVEX.reset(token2)
 
@@ -3247,6 +3318,15 @@ def _reformulate_disjunction_hull(
                 # A child's lifted-perspective row whose locals are not all disjunct
                 # k's own (one is shared with a sibling): re-hulling it would scale
                 # its ratio column as a quantity, so refuse rather than guess.
+                lifted_by_choice = _LIFTED_RATIO.get()
+                if lifted_by_choice is not None and con_vars & child_ratio <= lifted_by_choice:
+                    # #2614 review: the row was lifted by DISCOPT_HULL_LIFT_NONCONVEX,
+                    # an optional form; reformulate_gdp lowers again without it.
+                    raise _HullLiftNestedConflict(
+                        f"GDP hull reformulation of disjunction {prefix!r}: a nested "
+                        "lifted row (DISCOPT_HULL_LIFT_NONCONVEX) reads "
+                        f"{sorted(con_vars - set(local[k]))}, not local to disjunct {k}"
+                    )
                 raise HullPerspectiveOriginError(
                     f"GDP hull reformulation of disjunction {prefix!r}: a nested "
                     f"disjunction's eps-free lifted perspective row uses "
@@ -3339,7 +3419,7 @@ def _reformulate_disjunction_hull(
                         new_vars,
                         new_cons,
                     )
-                    if lift_nonconvex
+                    if lift_nonconvex and (ratio_cols is None or _LIFT_IN_NESTED.get())
                     else None
                 )
                 if lifted is not None:
@@ -3694,6 +3774,7 @@ def _lifted_nonconvex_hull_row(
     marker = HullPerspectiveOriginError(
         "#2614 DISCOPT_HULL_LIFT_NONCONVEX: a nonconvex non-polynomial row"
     )
+    before = set(cache)
     try:
         out = _origin_free_hull_row(
             con, y_k, owned, bounds_k, cache, model, stem, new_vars, new_cons, marker
@@ -3704,6 +3785,9 @@ def _lifted_nonconvex_hull_row(
         _HULL_LIFT_STATS["declined_unbounded"] += 1
         return None
     _HULL_LIFT_STATS["lifted"] += 1
+    made = _LIFTED_RATIO.get()
+    if made is not None:
+        made.update(cache[n].name for n in set(cache) - before)
     return out
 
 
@@ -3738,6 +3822,19 @@ def _hull_homogenize_convex_enabled() -> bool:
     from discopt.solver_tuning import current as _tuning
 
     return bool(_tuning().hull_homogenize_convex)
+
+
+#: #2614: may a nested child lift a row (``DISCOPT_HULL_LIFT_NONCONVEX``)? Set
+#: ``False`` by :func:`reformulate_gdp`'s retry after a :class:`_HullLiftNestedConflict`.
+_LIFT_IN_NESTED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_LIFT_IN_NESTED", default=True
+)
+
+#: #2614: names of the ratio columns the optional lift made in this lowering (the
+#: mandatory origin-free rows of #1917 are not in it). ``None`` outside.
+_LIFTED_RATIO: contextvars.ContextVar[Optional[set[str]]] = contextvars.ContextVar(
+    "_LIFTED_RATIO", default=None
+)
 
 
 #: #2614: whether this lowering gives convex polynomial disjunct rows the homogenized
@@ -4183,6 +4280,13 @@ class HullPerspectiveOriginError(ValueError):
     Raised by :func:`_body_at_zero`. See its docstring for why this is a refusal
     rather than a fallback value.
     """
+
+
+class _HullLiftNestedConflict(HullPerspectiveOriginError):
+    """#2614 review: a nested child's row lifted by ``DISCOPT_HULL_LIFT_NONCONVEX``
+    reads a variable that is not local to its parent's disjunct (a sibling reads the
+    child's selector), so the parent cannot keep it. Internal: :func:`reformulate_gdp`
+    catches it and lowers again with the lift declined in nested children."""
 
 
 class HullOriginCollectionError(HullPerspectiveOriginError):

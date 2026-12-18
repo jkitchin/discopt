@@ -70,13 +70,15 @@ def _nonlinear_rows(low):
     return [c for c in low._constraints if not _is_linear(c.body)]
 
 
-def test_flag_is_default_on(monkeypatch):
+def test_flag_is_default_off(monkeypatch):
+    """Graduated with the lift and reverted with it on review of #2633 (alone it
+    loses #1858 seed 114)."""
     from discopt.solver_tuning import SolverTuning
 
     monkeypatch.delenv(FLAG, raising=False)
-    assert SolverTuning().hull_homogenize_convex is True
-    monkeypatch.setenv(FLAG, "0")
     assert SolverTuning().hull_homogenize_convex is False
+    monkeypatch.setenv(FLAG, "1")
+    assert SolverTuning().hull_homogenize_convex is True
 
 
 @pytest.mark.parametrize("name", list(ROWS))
@@ -196,3 +198,37 @@ def test_seed41_hull_certifies(monkeypatch):
     assert r.status == "optimal", r.status
     assert r.objective == pytest.approx(T.SEED41_OPT, abs=1e-5)
     assert r.bound <= r.objective + 1e-9
+
+
+def test_a_discarded_pass_leaves_no_warnings_or_counts(monkeypatch):
+    """#2633 review: when the homogenized second pass replaces the first, the first
+    pass's warnings were emitted too and its rows counted in ``_HULL_*_STATS``. Each
+    pass here warns once; exactly one warning must surface, and the counters must move
+    as they do for the returned pass alone."""
+    monkeypatch.setenv(FLAG, "1")
+    real = G._reformulate_gdp_body
+    calls = [0]
+
+    def body(*a, **k):
+        calls[0] += 1
+        warnings.warn(f"probe pass {calls[0]}", UserWarning, stacklevel=2)
+        return real(*a, **k)
+
+    # The returned pass alone, for the expected counts.
+    token = G._HOMOGENIZE_CONVEX.set(True)
+    try:
+        exact0 = dict(G._HULL_EXACT_STATS)
+        real(_model("parabola"), "hull")
+        single = {k: G._HULL_EXACT_STATS[k] - exact0[k] for k in exact0}
+    finally:
+        G._HOMOGENIZE_CONVEX.reset(token)
+
+    monkeypatch.setattr(G, "_reformulate_gdp_body", body)
+    exact0 = dict(G._HULL_EXACT_STATS)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        G.reformulate_gdp(_model("parabola"), "hull")
+    assert calls[0] == 2, "the second pass did not run, so this test checks nothing"
+    probes = [str(x.message) for x in w if str(x.message).startswith("probe")]
+    assert probes == ["probe pass 2"], probes
+    assert {k: G._HULL_EXACT_STATS[k] - exact0[k] for k in exact0} == single

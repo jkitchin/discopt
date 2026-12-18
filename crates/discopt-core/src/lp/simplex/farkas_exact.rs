@@ -1194,14 +1194,19 @@ fn backoff_skips(key: (usize, usize, usize)) -> bool {
     }
     BACKOFF.with(|c| {
         let mut slots = c.borrow_mut();
-        let Some(slot) = slots.iter_mut().find(|s| s.0 == key) else {
+        let Some(i) = slots.iter().position(|s| s.0 == key) else {
             return false;
         };
-        if slot.1 < BACKOFF_AFTER {
-            return false;
-        }
-        slot.2 += 1;
-        slot.2 % BACKOFF_EVERY != 0
+        // A lookup is a use: move the slot to the most-recent end, so a key that is
+        // mostly skipped is not evicted and given its BACKOFF_AFTER attempts again
+        // (#2614 review).
+        let mut slot = slots.remove(i);
+        let skip = slot.1 >= BACKOFF_AFTER && {
+            slot.2 += 1;
+            slot.2 % BACKOFF_EVERY != 0
+        };
+        slots.push(slot);
+        skip
     })
 }
 
@@ -1363,6 +1368,38 @@ mod tests {
     /// #2614: two structures checked alternately, in runs shorter than
     /// `BACKOFF_AFTER` (the node LP and its retry, as on the #1858 seed-41 hull
     /// model), both back off once each has `BACKOFF_AFTER` refusals in total.
+    /// #2614 review: a skipped lookup refreshes the slot's LRU position, so a key that
+    /// is backed off and mostly skipped survives bursts of other structures. Before,
+    /// a skip left the slot where it was: after `BACKOFF_SLOTS` other keys recorded
+    /// failures it was evicted and ran its `BACKOFF_AFTER` attempts again.
+    #[test]
+    fn exact_backoff_skip_refreshes_lru_2614() {
+        let hot = (7, 7, 7);
+        BACKOFF.with(|c| c.borrow_mut().clear());
+        for _ in 0..BACKOFF_AFTER {
+            assert!(!backoff_skips(hot));
+            backoff_record(hot, false);
+        }
+        let mut ran = 0;
+        for round in 0..20usize {
+            // One lookup of `hot` (mostly a skip), then BACKOFF_SLOTS - 1 other
+            // structures, each recording a failure.
+            if !backoff_skips(hot) {
+                ran += 1;
+                backoff_record(hot, false);
+            }
+            for k in 0..BACKOFF_SLOTS - 1 {
+                let other = (1000 + round, k, 0);
+                if !backoff_skips(other) {
+                    backoff_record(other, false);
+                }
+            }
+        }
+        // 20 lookups after backing off: at most one in BACKOFF_EVERY runs. Without
+        // the refresh `hot` is evicted and runs on every lookup (20).
+        assert!(ran <= 20 / BACKOFF_EVERY + 1, "ran {ran} of 20");
+    }
+
     #[test]
     fn exact_backoff_survives_alternating_structures_2614() {
         let (a, b) = ((166, 208, 692), (166, 374, 858));
