@@ -23872,3 +23872,51 @@ Checked in the same review: the convex route's OA master on HiGHS instead
 of the in-house lazy master, on the 219-instance protect set: 213
 certified in-house against 189 on HiGHS. Dropped; the in-house master
 stays the default (as #2237 found on syn/rsyn).
+
+## 171. Root FBBT before the primal phases (2026-12-18)
+
+`Model.solve` ran the #2471 early pass, the #2469 trivial points,
+heuristics first and the LP dive before `solve_model`'s root FBBT. A model
+root FBBT refutes paid for all of them first. Measured: a GDP subproblem
+(`x**2 >= 4`, `x in [0, 1]`, two indicator binaries fixed by equality
+rows) took 7.0-7.2 s in `Enumerate` before "infeasibility proved by root
+FBBT"; `x**3 >= 8` took 5.8-6.0 s. The declared-box check in `solve_model`
+catches `sqrt(x) >= 2` and `exp(x) >= 10`, not these: they need backward
+propagation.
+
+### 171.1 Change
+
+`solver._declared_box_fbbt_refutes`: root FBBT on the shared read-only repr
+of the declared model (the early pass builds it anyway), capped at
+min(0.25 s, 1% of the limit). On a refutation the primal phases are
+skipped; `solve_model` still runs and proves the infeasibility itself, so
+the proof and the certificate are unchanged. Not on LP / QP / MILP, a
+caller's start, callbacks or a decomposition, as for the phases.
+`DISCOPT_FBBT_BEFORE_HEURISTICS=0` opts out (an opt-out for a shipped
+default, outside the flag audit).
+
+Result, interleaved ON/OFF/ON/OFF through `Enumerate`: `x**2 >= 4`
+0.16-0.17 s against 7.04-7.20 s; `x**3 >= 8` 0.01 s against 5.75-5.99 s;
+`exp(x) >= 10` 0.01 s against 0.72-0.77 s. Same route, `gap_certified`.
+
+### 171.2 Cost
+
+The 804-instance population: FBBT refutes none of it, so the change there
+is wall time only. FBBT wall on the declared model: median 1.4 ms, 80
+instances over 0.1 s. Serially, the cap holds up to a fixed 0.1-0.45 s
+(the count table over 1-2.5 M arena nodes): 0.45 s on
+acopf_caseactivsg25k_qcqp, 0.31 s on junkturn. A first version computed
+the repr cache key twice (about 1 s each on the 328k-column model); the
+helper now checks the key's refusals directly.
+
+PANEL_PLACEHOLDER
+
+### 171.3 Found on the way: `lp_dive` on array variables
+
+`ModelRepr.propagate_box` takes one interval per variable block; the dive
+passed one per column, so on any model built with `shape=` it raised
+`ValueError: propagate_box: lb/ub must have N entries` and found nothing.
+`_lp_dive.propagate_flat` seeds each block with its columns' hull and
+intersects the result with each column's bounds. Sound because the DAG
+FBBT narrows only size-1 blocks backward (C-31); identical to the plain
+call on an all-scalar (`.nl`) model.

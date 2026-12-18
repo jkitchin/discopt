@@ -12399,9 +12399,34 @@ class Model:
         # accepts) or a caller's own start keep their behaviour. The seed is published
         # for ``solve_model`` (kernel seed, end-of-root fallback) and adopted below
         # when the route returns no incumbent. Its wall is charged to ``_prework_s``.
-        _early_seed = None
+        # Section 171: root FBBT on the declared box before the primal phases below
+        # (this pass, the trivial points, heuristics first and the LP dive). They ran
+        # before ``solve_model``'s root FBBT, so a model FBBT refutes spent seconds in
+        # them first. A refutation only skips them: ``solve_model`` still runs and
+        # proves the infeasibility itself. ``DISCOPT_FBBT_BEFORE_HEURISTICS=0`` opts
+        # out. Not on LP / QP / MILP, where none of the phases runs.
+        _fbbt_refuted = False
         if (
             _x0_flat is None
+            and _warm_start_state is None
+            and solver in (None, "bb")
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and cut_callback is None
+            and not kwargs.get("decomposition")
+        ):
+            from discopt.solver import _declared_box_fbbt_refutes, _early_fbbt_enabled
+
+            if _early_fbbt_enabled():
+                from discopt._relax.problem_classifier import ProblemClass as _FBClass
+                from discopt._relax.problem_classifier import classify_problem as _fb_classify
+
+                if _fb_classify(self) not in (_FBClass.LP, _FBClass.QP, _FBClass.MILP):
+                    _fbbt_refuted = _declared_box_fbbt_refutes(self, time_limit)
+        _early_seed = None
+        if (
+            not _fbbt_refuted
+            and _x0_flat is None
             and _warm_start_state is None
             and solver is None
             and lazy_constraints is None
@@ -12485,7 +12510,8 @@ class Model:
         # (a ``cut_callback`` may reject a point ``verify_point`` accepts, and these
         # points can be the solve's answer) and a decomposition keep their behaviour.
         _pre_setup_ok = (
-            _early_seed is None
+            not _fbbt_refuted
+            and _early_seed is None
             and _x0_flat is None
             and _warm_start_state is None
             and solver in (None, "bb")

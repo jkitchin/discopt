@@ -65,6 +65,40 @@ def _ms_left(deadline: Optional[float]) -> Optional[int]:
     return max(1, int((deadline - time.perf_counter()) * 1000.0))
 
 
+def block_sizes(rep) -> np.ndarray:
+    """Columns per variable block of ``rep`` (an array block is one FBBT interval)."""
+    return np.array([int(np.prod(s)) if len(s) else 1 for s in rep.var_shapes()], np.int64)
+
+
+def propagate_flat(rep, sizes: np.ndarray, lb: np.ndarray, ub: np.ndarray, time_limit_ms):
+    """``rep.propagate_box`` on a flat box, one entry per column; ``None`` when empty.
+
+    ``propagate_box`` takes one interval per variable block, so on a model with an
+    array variable a flat box raised ``ValueError`` ("lb/ub must have N entries") and
+    the dive returned nothing (any ``Model`` built with ``shape=``). Here each block
+    is seeded with its columns' hull and the propagated block interval is
+    intersected with every column's own bounds. That is sound: the DAG FBBT only
+    narrows a size-1 block backward (``fbbt.rs``, C-31), so an array block's result
+    encloses every element's feasible values, and an empty intersection leaves no
+    feasible value. On an all-scalar model (every ``.nl`` model) it is the plain call.
+    """
+    if lb.size != int(sizes.sum()) or ub.size != lb.size:
+        raise ValueError(f"propagate_flat: box has {lb.size} columns, repr {int(sizes.sum())}")
+    if np.all(sizes == 1):
+        return rep.propagate_box(lb, ub, time_limit_ms)
+    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    r = rep.propagate_box(
+        np.minimum.reduceat(lb, starts), np.maximum.reduceat(ub, starts), time_limit_ms
+    )
+    if r is None:
+        return None
+    lo = np.maximum(lb, np.repeat(np.asarray(r[0], dtype=np.float64), sizes))
+    hi = np.minimum(ub, np.repeat(np.asarray(r[1], dtype=np.float64), sizes))
+    if np.any(lo > hi):
+        return None
+    return lo, hi
+
+
 def _milp_arrays(milp, n: int, highspy):
     """``(A csr, b_ub, c, col_lo, col_hi)`` of a relaxation, HiGHS infinities."""
     import scipy.sparse as sp
@@ -122,6 +156,7 @@ class _NodeLP:
         self.highspy = highspy
         self.rel = MccormickLPRelaxer(model, build_incremental=False)
         self.rep = readonly_model_repr(model)
+        self.sizes = block_sizes(self.rep)
         self.h = _new_highs(highspy)
         self.other_status = {}
 
@@ -134,7 +169,7 @@ class _NodeLP:
         return _highs_lp(A, b, c, lo, hi, self.highspy), A.shape[1]
 
     def propagate(self, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None):
-        r = self.rep.propagate_box(lb, ub, _ms_left(deadline))
+        r = propagate_flat(self.rep, self.sizes, lb, ub, _ms_left(deadline))
         if r is None:
             return None
         return np.asarray(r[0], float), np.asarray(r[1], float)
@@ -232,6 +267,7 @@ class _KernelNodeLP(_NodeLP):
         from discopt._repr_cache import readonly_model_repr
 
         self.rep = readonly_model_repr(model)
+        self.sizes = block_sizes(self.rep)
         self.spec = spec
         self.n_orig = int(spec["n_orig"])
         self.c = np.asarray(spec["c"], dtype=np.float64)
@@ -330,7 +366,9 @@ class _KernelNodeLP(_NodeLP):
         5 in 34.6-108.3 s without (warm31_95: 43 nodes against 1,250).
         """
         n0 = self.n_orig
-        rr = self.rep.propagate_box(lb[:n0].copy(), ub[:n0].copy(), _ms_left(deadline))
+        rr = propagate_flat(
+            self.rep, self.sizes, lb[:n0].copy(), ub[:n0].copy(), _ms_left(deadline)
+        )
         if rr is None:
             return None
         lb, ub = lb.copy(), ub.copy()
@@ -773,7 +811,8 @@ def search(
     lb0, ub0 = _box(model)
     lb0 = np.asarray(lb0, dtype=np.float64)
     ub0 = np.asarray(ub0, dtype=np.float64)
-    r = rep.propagate_box(lb0, ub0, _ms_left(deadline))
+    sizes = block_sizes(rep)
+    r = propagate_flat(rep, sizes, lb0, ub0, _ms_left(deadline))
     if r is None:
         stats["reason"] = "FBBT proves the box empty"
         return None
@@ -869,7 +908,7 @@ def search(
             fl, fu = flb.copy(), fub.copy()
             fl[ints] = v
             fu[ints] = v
-            rc = rep.propagate_box(fl, fu, _ms_left(deadline))
+            rc = propagate_flat(rep, sizes, fl, fu, _ms_left(deadline))
             if rc is None:
                 refuted += 1
                 _branch_integral(stack, lo, hi, basis2, ints, free, v)
