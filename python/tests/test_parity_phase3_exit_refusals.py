@@ -171,6 +171,10 @@ def test_a_cutoff_emptied_root_is_not_an_infeasibility_proof(monkeypatch):
 
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "0")
+    # FBBT proves x >= 2 and y >= 1, so this model is a geometric program and the
+    # #2589 GP route would solve it exactly before the spatial exit gate is reached.
+    # The gate is what this test probes, so keep the model on the spatial path.
+    monkeypatch.setenv("DISCOPT_GP_IMPLIED_POSITIVITY", "0")
     polish = {"calls": 0}
 
     def _failed_polish(*a, **k):

@@ -306,6 +306,7 @@ _BUDGET_HOME = {
     # budget each).
     "_MODEL_DISTRIBUTE_TERM_BUDGET": "discopt._relax.term_classifier",
     "_FBBT_MAX_ITER": "discopt._relax.disjunctive_config_bound",
+    "_IMPLIED_GP_FBBT_SWEEPS": "discopt.gp",
     # Not a work count: the #1456 outer-loop deadline. A row may name it
     # ALONGSIDE a work budget (never instead of one) when the budget bounds
     # each iteration and the deadline bounds the loop — the distinction
@@ -509,6 +510,7 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ),
     ("discopt._relax.convexity.eigenvalue_arith", "QuadraticForm", "trivial", "constructor"),
     ("discopt._relax.convexity.g_convex_inject", "g_convex_cuts_enabled", "trivial", "env read"),
+    ("discopt.gp", "implied_gp_result", "trivial", "field copy of a SolveResult"),
     (
         "discopt._relax.binary_multilinear_reform",
         "binary_quadratic_milp_enabled",
@@ -587,6 +589,10 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt._relax.problem_classifier", "classify_problem", "residual", ""),
     ("discopt.decomposition", "analyze_decomposition", "residual", ""),
     ("discopt.gp", "classify_gp", "residual", ""),
+    # #2589: FBBT under its sweep budget, after the same one-pass recogniser walk
+    # ``classify_gp`` makes (reached only on a GP-shaped model with some lb <= 0;
+    # 5 ms at most over 239 MINLPLib/in-repo models).
+    ("discopt.gp", "implied_positive_gp", "bounded", "_IMPLIED_GP_FBBT_SWEEPS"),
     ("discopt.gp", "classify_gp_minlp", "residual", ""),
     ("discopt.solvers._root_presolve", "tighten_bigm_coefficients", "residual", ""),
 )

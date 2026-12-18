@@ -19,8 +19,10 @@ from discopt._relax.spatial_producer import build_spatial_kernel_spec
 def _model():
     """min x + 2y  s.t.  x*y == 2, x in [-1, 4], y in [0.5, 4]  ->  x = 2, y = 1, objective 4.
 
-    ``x`` may be negative so the model is not a posynomial program (the GP route
-    would take it); ``x*y == 2`` with ``y > 0`` still forces ``x > 0``."""
+    ``x`` may be negative, so the model is not a GP on its declared bounds;
+    ``x*y == 2`` with ``y > 0`` still forces ``x > 0``. Since #2589 FBBT proves
+    ``x >= 0.5`` and the default GP route takes the model as an implied GP, so a
+    test that probes the kernel sets ``DISCOPT_GP_IMPLIED_POSITIVITY=0``."""
     m = dm.Model("blf_full_support")
     x = m.continuous("x", lb=-1.0, ub=4.0)
     y = m.continuous("y", lb=0.5, ub=4.0)
@@ -50,6 +52,9 @@ def test_the_constraint_rows_stay_fixed_rows(monkeypatch):
 
 def test_the_kernel_certifies_it(monkeypatch):
     monkeypatch.delenv("DISCOPT_KERNEL_BLF_FULL_SUPPORT", raising=False)
+    # FBBT proves x >= 0.5, so this model is a geometric program and the #2589 GP
+    # route would solve it before the kernel; the kernel is what this test probes.
+    monkeypatch.setenv("DISCOPT_GP_IMPLIED_POSITIVITY", "0")
     r = _model().solve(time_limit=20)
     assert (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route
     assert r.status == "optimal" and r.gap_certified

@@ -2713,8 +2713,56 @@ def _restoring_tuning(fn: Callable[..., HeuristicResult]) -> Callable[..., Heuri
     return wrapper
 
 
+def _standalone_deadline(fn: Callable[..., HeuristicResult]) -> Callable[..., HeuristicResult]:
+    """``fn`` with its ``time_limit`` standing in for the solve deadline it lacks (#2504).
+
+    Inside ``solve_model`` the passes a heuristic reaches stop at the solve's
+    deadline: node FBBT's nonlinear pass and the other pre-solve passes read
+    ``model._solve_deadline``, and every primal-heuristic NLP is stopped at the
+    role-1 deadline (:mod:`discopt.solvers._nlp_hard_stop`). A standalone call has
+    neither, so those passes ran unbounded whatever ``time_limit`` said. Measured on
+    watercontamination0202 at ``time_limit=10``: ``integer_local_search`` returned
+    after 46 s, 38 s of it in one node-FBBT pass inside the repair ``subnlp``.
+
+    A call outside a solve (no role-1 deadline is live) with a ``time_limit`` is its
+    own solve: for the call's duration ``model._solve_deadline`` is the call's
+    deadline and the NLP hard stop is armed at it. Both are restored on return or
+    raise. A call inside a solve is passed through untouched, so the solve's own
+    deadlines, and the default path, are unchanged. A pass stopped early yields a
+    looser box (#2431), never an unsound one, and a stopped NLP yields no point.
+    """
+    import functools
+
+    from discopt.solver_tuning import ROLE1_DEADLINE
+    from discopt.solvers._nlp_hard_stop import NLP_HARD_DEADLINE
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> HeuristicResult:
+        time_limit = kwargs.get("time_limit")
+        if time_limit is None or ROLE1_DEADLINE.get() is not None:
+            return fn(*args, **kwargs)
+        model = args[0] if args else kwargs["model"]
+        deadline = _deadline(time_limit)
+        assert deadline is not None  # time_limit is not None here
+        had = "_solve_deadline" in model.__dict__
+        prev = model.__dict__.get("_solve_deadline")
+        model._solve_deadline = deadline
+        armed = NLP_HARD_DEADLINE.get()
+        stop = NLP_HARD_DEADLINE.set(deadline if armed is None else min(armed, deadline))
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            NLP_HARD_DEADLINE.reset(stop)
+            if had:
+                model._solve_deadline = prev
+            else:
+                model.__dict__.pop("_solve_deadline", None)
+
+    return wrapper
+
+
 for _name, _fn in list(_REGISTRY.items()):
-    _REGISTRY[_name] = globals()[_name] = _restoring_tuning(_fn)
+    _REGISTRY[_name] = globals()[_name] = _restoring_tuning(_standalone_deadline(_fn))
 del _name, _fn
 
 

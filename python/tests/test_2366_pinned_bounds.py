@@ -131,6 +131,55 @@ def test_lb_zero_stall_is_retried_on_a_slab_and_converges():
     )
 
 
+def test_slab_retry_outcome_does_not_depend_on_the_wall_clock(monkeypatch):
+    """The retry is budgeted by iterations, not wall time (PR #2624 CI).
+
+    It used to get ``max(first_wall, 0.05 s)``: the first solve takes ~0.04 s, the
+    converging retry 0.017 s on a dev machine, and a loaded CI runner pushed it past
+    0.05 s, so this fit came back ``local_limit``. Slowing only the retry's
+    evaluations reproduces that runner: measured, the old budget returns
+    ``local_limit`` here and the iteration budget ``local_optimal``.
+    """
+    import time
+
+    import discopt.solver as solver_mod
+    import discopt.solvers.nlp_pounce as nlp_pounce
+
+    in_retry = {"on": False, "slowed": 0}
+    orig_continuous = solver_mod._solve_continuous
+    orig_nlp = nlp_pounce.solve_nlp
+
+    def continuous(model, time_limit, *args, **kwargs):
+        in_retry["on"] = kwargs.get("widen_columns") is not None
+        return orig_continuous(model, time_limit, *args, **kwargs)
+
+    class _Slow:
+        def __init__(self, ev):
+            self._ev = ev
+
+        def __getattr__(self, name):
+            attr = getattr(self._ev, name)
+            if not (name.startswith("evaluate") and callable(attr)):
+                return attr
+
+            def slowed(*a, **k):
+                time.sleep(0.004)
+                in_retry["slowed"] += 1
+                return attr(*a, **k)
+
+            return slowed
+
+    def nlp(ev, *args, **kwargs):
+        return orig_nlp(_Slow(ev) if in_retry["on"] else ev, *args, **kwargs)
+
+    monkeypatch.setattr(solver_mod, "_solve_continuous", continuous)
+    monkeypatch.setattr(nlp_pounce, "solve_nlp", nlp)
+    r, msgs = _solve(_pulse_fit(0.0))
+    assert in_retry["slowed"] > 0, "the probe never slowed the retry"
+    assert r.status == "local_optimal", (r.status, msgs)
+    assert r.algorithm_route == "pounce:nlp [#2366 bound-slab retry: t_a lb, t_c lb]"
+
+
 @pytest.mark.smoke
 def test_slightly_negative_bound_converges_without_a_report():
     """The documented remedy: same fit, ``lb=-1e-8``, converges and says nothing."""
@@ -176,36 +225,50 @@ def test_unconverged_solve_off_the_bound_is_not_reported():
 
 
 @pytest.mark.smoke
-def test_retry_budget_is_capped_at_the_first_solves_wall(monkeypatch):
-    """The retry may not spend more than the first solve did, so a retry that does
-    not help at most doubles the call (#2378 review)."""
-    import time
-
+def test_retry_budget_is_capped_at_the_first_solves_iterations(monkeypatch):
+    """The retry may not do more work than the first solve did, so a retry that does
+    not help at most doubles the call (#2378 review). The cap is the first solve's
+    iteration count, not its wall time: a wall-clock cap made the outcome depend on
+    runner load (PR #2624 CI; see the wall-clock test above). The caller's time
+    limit stays the backstop."""
     import discopt.solver as solver_mod
 
     real = solver_mod._solve_continuous
-    calls: list[tuple[float, float, bool]] = []
+    calls: list[tuple[dict, int, bool]] = []
 
-    def recording(model, time_limit, *args, **kwargs):
-        t0 = time.perf_counter()
-        out = real(model, time_limit, *args, **kwargs)
-        calls.append(
-            (time_limit, time.perf_counter() - t0, kwargs.get("widen_columns") is not None)
-        )
+    def recording(model, time_limit, options, *args, **kwargs):
+        out = real(model, time_limit, options, *args, **kwargs)
+        iters = len((out.solve_report or {}).get("iterations") or []) - 1
+        calls.append((dict(options or {}), iters, kwargs.get("widen_columns") is not None))
         return out
 
     monkeypatch.setattr(solver_mod, "_solve_continuous", recording)
     r, _ = _solve(_pulse_fit(0.0))
     assert r.status == "local_optimal"
     assert [widened for _, _, widened in calls] == [False, True]
-    (_, first_wall, _), (retry_budget, _, _) = calls
-    # The cap is the first call's wall, floored at the continuation minimum (a
-    # first solve faster than the floor still leaves the retry that much), taken
-    # just after the first call returns: it cannot exceed the wrapper's
-    # measurement by more than the wrapper's own overhead.
-    floor = solver_mod._POUNCE_MIDPATH_MIN_CONTINUATION_TIME
-    assert retry_budget <= max(first_wall, floor) + 1e-3
-    assert retry_budget >= floor
+    (_, first_iters, _), (retry_opts, retry_iters, _) = calls
+    assert first_iters > 0
+    assert retry_opts["max_iter"] == first_iters
+    assert retry_iters <= first_iters
+
+
+@pytest.mark.smoke
+def test_retry_iteration_cap_respects_the_callers_max_iter(monkeypatch):
+    """A caller's own ``max_iter`` below the first solve's count still binds."""
+    import discopt.solver as solver_mod
+
+    real = solver_mod._solve_continuous
+    retry_opts: list[dict] = []
+
+    def recording(model, time_limit, options, *args, **kwargs):
+        if kwargs.get("widen_columns") is not None:
+            retry_opts.append(dict(options or {}))
+        return real(model, time_limit, options, *args, **kwargs)
+
+    monkeypatch.setattr(solver_mod, "_solve_continuous", recording)
+    _solve(_pulse_fit(0.0), max_iter=15)
+    assert len(retry_opts) == 1, "the stall at max_iter=15 must trigger one retry"
+    assert retry_opts[0]["max_iter"] <= 15
 
 
 @pytest.mark.smoke

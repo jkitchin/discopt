@@ -15847,7 +15847,7 @@ def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:
     **Graduated default ON** (``=0`` opts out) after its section 5 panel: 804
     MINLPLib instances, 30 s, cert-clean (0 wrong, 0 of 1,467 bounds past the
     reference optimum); chakra, cvxnonsep_nsig40r and hhfair newly solved in two
-    reps of each arm, none lost. ``performance-plan.md`` section 168.
+    reps of each arm, none lost. ``performance-plan.md`` section 170.
     """
     from discopt.solver_tuning import _env_flag
 
@@ -20960,9 +20960,11 @@ def solve_model(
     # the model as nonconvex) keeps it off too.
     _soc_generic = _solver in (None, "bb", "mip-nlp") and not skip_convex_check
     if _soc_generic and _solver is None:
-        from discopt.gp import classify_gp
+        from discopt.gp import classify_gp, implied_positive_gp
 
-        _soc_generic = classify_gp(model) is None
+        # A GP by declared bounds, or by bounds FBBT proves (#2589), is left for
+        # the auto GP fast path below.
+        _soc_generic = classify_gp(model) is None and implied_positive_gp(model) is None
     if _presolve_deadline.afford("squared_soc"):
         model, _soc_rows = rewrite_squared_soc_rows(
             model,
@@ -21732,9 +21734,12 @@ def solve_model(
     if _solver == "gp":
         import warnings
 
-        from discopt.gp import classify_gp, solve_gp
+        from discopt.gp import classify_gp, implied_gp_result, implied_positive_gp, solve_gp
 
-        if classify_gp(model) is None:
+        # A GP whose positivity the rows imply rather than declare (#2589) is
+        # solved on a copy carrying the proved bounds; the result names ``model``.
+        _gp_model = model if classify_gp(model) is not None else implied_positive_gp(model)
+        if _gp_model is None:
             raise ValueError(
                 "solver='gp' was requested but the model is not a geometric "
                 "program. A GP needs a posynomial (or monomial) objective, "
@@ -21771,7 +21776,7 @@ def solve_model(
             )
 
         result = solve_gp(
-            model,
+            _gp_model,
             time_limit=time_limit,
             gap_tolerance=gap_tolerance,
             nlp_solver=nlp_solver,
@@ -21779,6 +21784,8 @@ def solve_model(
         )
         if result is None:  # pragma: no cover - guarded by classify_gp above
             raise RuntimeError("GP reformulation failed unexpectedly.")
+        if _gp_model is not model:
+            result = implied_gp_result(result, model)
         return result
 
     # --- Signomial global (certified spatial B&B on the log-domain DC envelope) ---
@@ -21899,12 +21906,13 @@ def solve_model(
         and not _feasibility_callbacks
         and not skip_convex_check
     ):
-        from discopt.gp import classify_gp, solve_gp
+        from discopt.gp import classify_gp, implied_gp_result, implied_positive_gp, solve_gp
 
+        _gp_model = model if classify_gp(model) is not None else implied_positive_gp(model)
         # A GP that is also a pure LP (a linear posynomial over positive boxes, e.g.
         # ``minimize(dm.sum(y))`` with ``y >= 1``) goes to the #1229 HiGHS route. The
         # log-space NLP answers it only to IPM accuracy (3 + 7.5e-9 for an optimum of 3).
-        if classify_gp(model) is not None and not _highs_takes_pure_lp_milp(
+        if _gp_model is not None and not _highs_takes_pure_lp_milp(
             model,
             solver_name=_solver,
             nlp_bb=nlp_bb,
@@ -21919,13 +21927,15 @@ def solve_model(
             backend=_lpm_backend,
         ):
             gp_result = solve_gp(
-                model,
+                _gp_model,
                 time_limit=time_limit,
                 gap_tolerance=gap_tolerance,
                 nlp_solver=nlp_solver,
                 ipopt_options=ipopt_options,
             )
             if gp_result is not None:
+                if _gp_model is not model:
+                    gp_result = implied_gp_result(gp_result, model)
                 return gp_result
 
     # --- Benders / Lagrangian decomposition: opt-in, structure-exploiting ---
@@ -35279,6 +35289,45 @@ def _solve_continuous(
         _error_reason = None
         constraint_duals = bound_duals_lower = bound_duals_upper = None
 
+    # #2622: the screen above is deliberately loose (atol 1e-3) so it never refuses
+    # a point the NLP CONVERGED to within its own tolerance. A point the NLP did not
+    # converge to has no such claim: an interior-point solve that gives up on an
+    # infeasible model stops at its least-infeasible iterate, which on a convex model
+    # infeasible by a margin of 1e-5..1e-4 sits inside that screen. #1493 below then
+    # reported it as ``status="feasible"`` -- an incumbent that
+    # ``discopt.validation.feasibility`` rejects by 20-100x its tolerance
+    # (``exp(x) + y^2 <= 1``, ``x >= 1e-4``: violation 1.0e-4, allowed 1e-6). So on
+    # this route an unconverged point must pass the incumbent verifier itself
+    # (``verify_point``, row-scaled 1e-6) before it may be reported as ``x``;
+    # otherwise it is withheld exactly like a screened-out iterate. Downgrade-only:
+    # it removes an incumbent and never touches a bound (this path has none when the
+    # NLP did not converge), so it cannot loosen or falsify a certificate.
+    if (
+        certify_convex
+        and x_dict is not None
+        and nlp_result.x is not None
+        and nlp_result.status != SolveStatus.OPTIMAL
+    ):
+        from discopt.validation.feasibility import verify_point
+
+        _vr = verify_point(model, np.asarray(nlp_result.x, dtype=np.float64), evaluator=evaluator)
+        if not _vr.ok:
+            logger.warning(
+                "continuous NLP stopped without converging (status=%s) at a point the "
+                "incumbent verifier rejects (%s); withholding it (issue #2622). The "
+                "final iterate is in result.last_iterate.",
+                status,
+                _vr.reason,
+            )
+            _last_iterate = x_dict
+            _last_iterate_violation = _iterate_violation()
+            obj_val = None
+            x_dict = None
+            _c_bound = None
+            _c_gap = None
+            if _error_reason is not None:
+                _error_reason += f"; its final iterate failed verification ({_vr.reason})"
+
     # #1493: an NLP failure that nevertheless left a point which PASSED the
     # false-primal screen above is not an error in the caller's terms -- it is a
     # feasible incumbent without an optimality proof, which is exactly
@@ -35961,11 +36010,28 @@ def _solve_pounce_route(
         # a 1e-8 slab, then project onto the declared box. The retry is adopted only
         # when it converged AND the projected point passes discopt's own 1e-6
         # feasibility check; otherwise the first result stands, with the report.
-        # Its budget is capped at the first solve's wall time, so a retry that
+        # Its budget is capped at the first solve's iteration count, so a retry that
         # does not help at most doubles the call: measured on the #2366
         # reproducer, a retry that converges takes 4-5 s after a 48-72 s stall.
         masks = _pinned_slab_masks(model, report)
-        retry_budget = min(_remaining(), max(first_wall, _POUNCE_MIDPATH_MIN_CONTINUATION_TIME))
+        # The cap is WORK, not wall clock (#912: a clock may decide when to stop, not
+        # how much work to do): the retry gets at most the first solve's iteration
+        # count, under the caller's own ``max_iter`` and remaining ``time_limit``. It
+        # used to get ``max(first_wall, 0.05 s)`` of wall time, so on a loaded runner
+        # the same retry that converges in 26 iterations (the first solve took 49;
+        # 0.017 s on a dev machine) ran past its 0.05 s and the result flipped to
+        # ``local_limit`` (PR #2624 CI, test_2366's slab test). Where the first solve
+        # left no iteration log, the wall-clock cap stands.
+        retry_options = dict(options or {})
+        first_iters = len((result.solve_report or {}).get("iterations") or []) - 1
+        if first_iters > 0:
+            retry_budget = _remaining()
+            caller_cap = retry_options.get("max_iter")
+            retry_options["max_iter"] = (
+                first_iters if caller_cap is None else min(int(caller_cap), first_iters)
+            )
+        else:
+            retry_budget = min(_remaining(), max(first_wall, _POUNCE_MIDPATH_MIN_CONTINUATION_TIME))
         retried: Optional[SolveResult] = None
         verified: list = []
         if (
@@ -35978,7 +36044,7 @@ def _solve_pounce_route(
             retried = _solve_continuous(
                 model,
                 retry_budget,
-                options,
+                retry_options,
                 time.perf_counter(),
                 "pounce",
                 initial_point=initial_point,

@@ -11359,8 +11359,17 @@ class Model:
             def _left_of_limit() -> float:
                 return max(0.0, float(time_limit) - (_time.perf_counter() - _t_solve0))
 
+            def _gp_route_takes_it() -> bool:
+                # The GP route reads the user's coordinates (#2589): ``solver="gp"``
+                # always, the auto route under the same gate ``solve_model`` uses.
+                if solver not in (None, "gp") or (solver is None and skip_convex_check):
+                    return False
+                from discopt.gp import classify_gp, implied_positive_gp
+
+                return classify_gp(self) is not None or implied_positive_gp(self) is not None
+
             try:
-                _rc = _recentre.recentre(self)
+                _rc = _recentre.recentre(self, keep_coordinates=_gp_route_takes_it)
             except _recentre.RecentreUnsupported as exc:
                 import logging as _logging
 

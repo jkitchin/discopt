@@ -237,7 +237,7 @@ class TestSolve:
 
         def flaky(structure, x_lb, x_ub, node_index, solve_kwargs):
             if float(x_lb[0]) >= 2.0:  # the n >= 2 branch
-                return "iteration_limit", None, None
+                return "iteration_limit", None, None, None
             return real(structure, x_lb, x_ub, node_index, solve_kwargs)
 
         monkeypatch.setattr(gp, "_solve_gp_node", flaky)
