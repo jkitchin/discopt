@@ -131,9 +131,15 @@ def test_enumerate_publishes_no_bound_before_the_last_configuration():
 
 
 def test_enumerate_proves_an_infeasible_gdp():
+    # Every configuration's global subproblem must come back certified infeasible.
+    # The nonlinear disjunct is ``sqrt(x) >= 2``, which the declared-box tightening
+    # refutes before any heuristic runs. With ``x**2 >= 4`` (this test until #2630)
+    # only root FBBT refutes it, and on the MINLP path (the indicator binaries stay
+    # in the subproblem) early primal and the heuristics run first: about 9 s of
+    # the test's 11-15.5 s in CI against the 15 s fast-lane budget.
     m = dm.Model("infeasible")
     x = m.continuous("x", lb=0, ub=1)
-    m.either_or([[x**2 >= 4], [x >= 2]], name="d")
+    m.either_or([[dm.sqrt(x) >= 2], [x >= 2]], name="d")
     m.minimize(x)
     r = _quiet(Enumerate(m, time_limit=60).run)
     assert r.status == "infeasible" and r.gap_certified

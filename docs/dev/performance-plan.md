@@ -23836,8 +23836,9 @@ existing stall test) is undone: its rows are dropped and the previous LP
 point kept; its bound still counts, since its rows are valid. The tangents
 run below the root only if a root round with them was kept. On gsg_0001 the
 ON tree is then the OFF tree exactly (bound 2375.741781 at 3,000 nodes,
-5,769 nodes to certify in both arms). Probes `tree/uni_rounds_undone`,
-`tree/uni_below_root`. Regression tests: the Rust
+5,769 nodes to certify in both arms). Probes `tree/uni_cut_rounds`,
+`tree/uni_cuts_added` (the tangents are not counted in `tree/cut_rounds`),
+`tree/uni_rounds_undone`, `tree/uni_below_root`. Regression tests: the Rust
 `uni_tangents_that_raise_nothing_at_the_root_leave_the_tree_unchanged`
 (fails with the undo and the gate disabled) and
 `test_kernel_pricer_near_miss.py`.

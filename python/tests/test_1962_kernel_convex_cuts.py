@@ -85,9 +85,6 @@ def test_flags_reach_the_kernel_and_opt_out(monkeypatch):
     by default (graduated in #1962)."""
     monkeypatch.setenv("DISCOPT_KERNEL_CONVEX_CUTS", "0")
     monkeypatch.setenv("DISCOPT_KERNEL_INT_PROBE", "0")
-    # The univariate tangents (default ON) cut the squares too and count in
-    # `tree/cut_rounds`; off here so the arm isolates the convex-cut opt-out.
-    monkeypatch.setenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", "0")
     r0 = _iqp_model(integer=False).solve(time_limit=60)
     s0 = r0.solver_stats or {}
     assert s0.get("tree/nodes") is not None, "solve did not take the native kernel"

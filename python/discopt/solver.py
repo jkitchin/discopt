@@ -5351,8 +5351,8 @@ def _try_native_spatial_kernel(
     _cut_rounds = _kernel_convex_cut_rounds()
     if _cut_rounds is not None:
         solve_kwargs["cut_rounds_root"], solve_kwargs["cut_rounds_node"] = _cut_rounds
-    # Tangent cuts of the univariate atoms at the LP point (default OFF; see the
-    # helper).
+    # Tangent cuts of the univariate atoms at the LP point (default ON, =0 opts
+    # out; see the helper).
     _uni_rounds = _kernel_uni_tangent_cut_rounds()
     if _uni_rounds is not None:
         solve_kwargs["uni_cut_rounds_root"], solve_kwargs["uni_cut_rounds_node"] = _uni_rounds
@@ -5918,6 +5918,8 @@ def _try_native_spatial_kernel(
     # certified, rounds that re-solved, cuts added. All 0 with the flag off.
     _native_stats["tree/cut_forms"] = float(int(res.get("n_cut_forms") or 0))
     _native_stats["tree/cut_rounds"] = float(int(res.get("n_cut_rounds") or 0))
+    _native_stats["tree/uni_cut_rounds"] = float(int(res.get("n_uni_cut_rounds") or 0))
+    _native_stats["tree/uni_cuts_added"] = float(int(res.get("n_uni_cuts_added") or 0))
     _native_stats["tree/uni_rounds_undone"] = float(int(res.get("n_uni_rounds_undone") or 0))
     _native_stats["tree/uni_below_root"] = float(bool(res.get("uni_below_root")))
     _native_stats["tree/cuts_added"] = float(int(res.get("n_cuts_added") or 0))

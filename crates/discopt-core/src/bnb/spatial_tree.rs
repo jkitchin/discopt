@@ -740,10 +740,16 @@ pub struct SpatialTreeResult {
     /// #1962: certified convex quadratic forms the separator found in the spec
     /// (0 with separation off, where detection is skipped).
     pub n_cut_forms: usize,
-    /// #1962: separation rounds that added at least one cut and re-solved the LP.
+    /// #1962: kept separation rounds that added at least one convex-form or norm
+    /// cut (the univariate tangents are counted in `n_uni_cut_rounds`).
     pub n_cut_rounds: usize,
-    /// #1962: cuts added across all rounds (inherited cuts are not recounted).
+    /// #1962: convex-form and norm cuts added across all rounds (inherited cuts
+    /// are not recounted).
     pub n_cuts_added: usize,
+    /// Kept separation rounds that added at least one univariate tangent.
+    pub n_uni_cut_rounds: usize,
+    /// Univariate tangents added across all rounds.
+    pub n_uni_cuts_added: usize,
     /// Univariate tangent rounds undone because they did not raise the LP
     /// objective (see `separation_loop`). 0 with the tangents off.
     pub n_uni_rounds_undone: usize,
@@ -1163,6 +1169,8 @@ pub fn solve_spatial_tree_lns(
     // raised the root LP objective (see `separation_loop`'s stall test).
     let mut uni_below_root = true;
     let mut n_uni_rounds_undone = 0usize;
+    let mut n_uni_cut_rounds = 0usize;
+    let mut n_uni_cuts_added = 0usize;
     let mut n_cuts_added = 0usize;
     // #1962: the integer assignments the integral-point probe has tried.
     let mut int_probed: std::collections::HashSet<Vec<i64>> = std::collections::HashSet::new();
@@ -1342,6 +1350,8 @@ pub fn solve_spatial_tree_lns(
                 n_cut_forms: cut_forms.len(),
                 n_cut_rounds,
                 n_uni_rounds_undone,
+                n_uni_cut_rounds,
+                n_uni_cuts_added,
                 uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                 n_cuts_added,
                 n_int_probes,
@@ -1404,6 +1414,8 @@ pub fn solve_spatial_tree_lns(
                 n_cut_forms: cut_forms.len(),
                 n_cut_rounds,
                 n_uni_rounds_undone,
+                n_uni_cut_rounds,
+                n_uni_cuts_added,
                 uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                 n_cuts_added,
                 n_int_probes,
@@ -1529,7 +1541,7 @@ pub fn solve_spatial_tree_lns(
         let rounds = rounds.max(uni_rounds);
         let mut node_cuts: Rc<Vec<FixedRow>> = inherited_cuts.clone();
         if rounds > 0 && (!cut_forms.is_empty() || !spec.norm_terms.is_empty() || uni_rounds > 0) {
-            let (cuts, rounds_done, added, uni_kept, undone) = separation_loop(
+            let sep = separation_loop(
                 spec,
                 (&lo, &hi),
                 config,
@@ -1543,17 +1555,19 @@ pub fn solve_spatial_tree_lns(
                 &mut n_lp_solves,
                 &mut n_node_pivots,
             );
-            node_cuts = cuts;
-            n_cut_rounds += rounds_done;
-            n_uni_rounds_undone += usize::from(undone);
-            n_cuts_added += added;
+            node_cuts = sep.cuts;
+            n_cut_rounds += sep.rounds;
+            n_cuts_added += sep.added;
+            n_uni_cut_rounds += sep.uni_rounds;
+            n_uni_cuts_added += sep.uni_added;
+            n_uni_rounds_undone += usize::from(sep.undone);
             // A separator that raised nothing at the root is not run in the tree
             // (measured on MINLPLib gsg_0001: 19 violated root tangents, root
             // bound unmoved; with them at every node the tree's bound at 3000
             // nodes was 2369.88 against 2375.74 without, at twice the node LP
             // time, and its 15 s certified solve timed out at 30 s).
             if node_count == 1 && uni_rounds > 0 {
-                uni_below_root = uni_kept > 0;
+                uni_below_root = sep.uni_kept > 0;
             }
         }
         // #1995: an undecided LP over a box propagation tightened is re-solved over
@@ -1993,6 +2007,8 @@ pub fn solve_spatial_tree_lns(
                                     n_cut_forms: cut_forms.len(),
                                     n_cut_rounds,
                                     n_uni_rounds_undone,
+                                    n_uni_cut_rounds,
+                                    n_uni_cuts_added,
                                     uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                                     n_cuts_added,
                                     n_int_probes,
@@ -2328,6 +2344,8 @@ pub fn solve_spatial_tree_lns(
                 n_cut_forms: cut_forms.len(),
                 n_cut_rounds,
                 n_uni_rounds_undone,
+                n_uni_cut_rounds,
+                n_uni_cuts_added,
                 uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                 n_cuts_added,
                 n_int_probes,
@@ -2387,6 +2405,8 @@ pub fn solve_spatial_tree_lns(
             n_cut_forms: cut_forms.len(),
             n_cut_rounds,
             n_uni_rounds_undone,
+            n_uni_cut_rounds,
+            n_uni_cuts_added,
             uni_below_root: uni_below_root && !uni_atoms.is_empty(),
             n_cuts_added,
             n_int_probes,
@@ -3138,6 +3158,22 @@ fn strong_branch_init(
     n_lp
 }
 
+/// What [`separation_loop`] returns: the node's cuts and the kept rounds and
+/// cuts, the univariate tangents' counted apart from the convex forms' and norms'.
+struct SeparationOut {
+    cuts: Rc<Vec<FixedRow>>,
+    /// Kept rounds that added a convex-form or norm cut, and those cuts.
+    rounds: usize,
+    added: usize,
+    /// Kept rounds that added a univariate tangent, and those tangents.
+    uni_rounds: usize,
+    uni_added: usize,
+    /// Rounds inside the tangent budget that were kept.
+    uni_kept: usize,
+    /// Whether a tangent round was undone (did not raise the LP objective).
+    undone: bool,
+}
+
 /// #1962: run up to `rounds` separation rounds on a solved node. Each round adds
 /// the violated cuts of `forms` at `node`'s LP point, extends its basis by the new
 /// rows (each new slack basic, so the extended basis is primal-feasible except on
@@ -3147,7 +3183,8 @@ fn strong_branch_init(
 /// `Infeasible`) with its `bound` raised to the best safe bound any round proved,
 /// and the returned cut list is exactly the cut block of that LP. Stops early when a
 /// round finds nothing violated, when the LP objective stalls, or when an LP decides
-/// nothing (that round's cuts are dropped). Returns `(cuts, rounds, cuts added)`.
+/// nothing (that round's cuts are dropped). Returns the cuts and the counts in
+/// [`SeparationOut`].
 #[allow(clippy::too_many_arguments)]
 fn separation_loop(
     spec: &SpatialKernelSpec,
@@ -3162,7 +3199,7 @@ fn separation_loop(
     inherited: &Rc<Vec<FixedRow>>,
     n_lp_solves: &mut usize,
     n_node_pivots: &mut usize,
-) -> (Rc<Vec<FixedRow>>, usize, usize, usize, bool) {
+) -> SeparationOut {
     use crate::lp::basis::BASIC;
     let mut cuts: Vec<FixedRow> = inherited.as_ref().clone();
     let mut best_bound = node.bound;
@@ -3172,6 +3209,10 @@ fn separation_loop(
     // node infeasible).
     let mut uni_kept = 0usize;
     let mut undone = false;
+    // Kept rounds and cuts of the univariate tangents, counted apart from the
+    // convex forms' and norms' (`done` / `added`).
+    let mut uni_done = 0usize;
+    let mut uni_added = 0usize;
     for round in 0..rounds {
         let uni_atoms: &[UniAtom] = if round < uni_rounds { uni_atoms } else { &[] };
         if node.status != LpStatus::Optimal {
@@ -3180,40 +3221,48 @@ fn separation_loop(
         if opts.deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        let new = if spec.norm_terms.is_empty() && uni_atoms.is_empty() {
+        // Each cut with whether it is a univariate tangent.
+        let new: Vec<(FixedRow, bool)> = if spec.norm_terms.is_empty() && uni_atoms.is_empty() {
             separate_round(forms, &node.x, 1e-6, config.max_cuts_per_round)
+                .into_iter()
+                .map(|r| (r, false))
+                .collect()
         } else {
             // #2421: the norms' tangents at the LP point, ranked with the quadratic
             // forms' cuts by violation.
-            let mut all: Vec<(FixedRow, f64)> =
+            let mut all: Vec<(FixedRow, f64, bool)> =
                 forms
                     .iter()
                     .filter_map(|f| f.separate(&node.x, 1e-6))
                     .chain(spec.norm_terms.iter().filter_map(|t| {
                         t.separate(&node.x, &spec.global_lo, &spec.global_hi, 1e-6)
                     }))
+                    .map(|(r, v)| (r, v, false))
                     // The univariate tangents hold on this node's box (the children
                     // inherit cuts, and their boxes are sub-boxes of it).
                     .chain(
                         uni_atoms
                             .iter()
-                            .filter_map(|a| a.separate(&node.x, lo, hi, 1e-6)),
+                            .filter_map(|a| a.separate(&node.x, lo, hi, 1e-6))
+                            .map(|(r, v)| (r, v, true)),
                     )
                     .collect();
             all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             all.truncate(config.max_cuts_per_round);
-            all.into_iter().map(|(r, _)| r).collect()
+            all.into_iter().map(|(r, _, uni)| (r, uni)).collect()
         };
         if new.is_empty() {
             break;
         }
         let k = new.len();
+        let k_uni = new.iter().filter(|(_, uni)| *uni).count();
+        let k_other = k - k_uni;
         let mut warm = node.basis.clone();
         let n_total = warm.col_status.len();
         warm.col_status.extend(std::iter::repeat_n(BASIC, k));
         warm.basic_vars.extend(n_total..n_total + k);
         let base_len = cuts.len();
-        cuts.extend(new);
+        cuts.extend(new.into_iter().map(|(r, _)| r));
         let next = solve_spatial_node_with_cuts(
             spec,
             lo,
@@ -3242,8 +3291,10 @@ fn separation_loop(
                     break;
                 }
                 uni_kept += usize::from(round < uni_rounds);
-                done += 1;
-                added += k;
+                done += usize::from(k_other > 0);
+                added += k_other;
+                uni_done += usize::from(k_uni > 0);
+                uni_added += k_uni;
                 // The re-solve skips OBBT; keep the first solve's tightenings. It
                 // is also always warm, so keep the first solve's warm-start record:
                 // that is what `n_warm_starts` reports (the inherited basis).
@@ -3260,14 +3311,24 @@ fn separation_loop(
             LpStatus::Infeasible => {
                 // A verified Farkas ray over valid rows: the region holds no
                 // feasible point.
-                done += 1;
-                added += k;
+                done += usize::from(k_other > 0);
+                added += k_other;
+                uni_done += usize::from(k_uni > 0);
+                uni_added += k_uni;
                 uni_kept += usize::from(round < uni_rounds);
                 let (ws, wm) = (node.warm_started, node.warm_shape_mismatch);
                 *node = next;
                 node.warm_started = ws;
                 node.warm_shape_mismatch = wm;
-                return (Rc::new(cuts), done, added, uni_kept, undone);
+                return SeparationOut {
+                    cuts: Rc::new(cuts),
+                    rounds: done,
+                    added,
+                    uni_rounds: uni_done,
+                    uni_added,
+                    uni_kept,
+                    undone,
+                };
             }
             LpStatus::Unbounded | LpStatus::IterLimit | LpStatus::Numerical => {
                 cuts.truncate(base_len);
@@ -3276,7 +3337,15 @@ fn separation_loop(
         }
     }
     node.bound = best_bound;
-    (Rc::new(cuts), done, added, uni_kept, undone)
+    SeparationOut {
+        cuts: Rc::new(cuts),
+        rounds: done,
+        added,
+        uni_rounds: uni_done,
+        uni_added,
+        uni_kept,
+        undone,
+    }
 }
 
 /// #1962: the cuts a node hands its children -- those whose slack is NONBASIC
@@ -5699,8 +5768,13 @@ mod gap_criterion_tests {
         assert!(r_on.root_bound >= r_off.root_bound, "{r_on:?}");
         assert!(r_on.root_bound <= opt + 1e-9, "{r_on:?}");
         assert_eq!((r_on.n_cut_rounds, r_on.n_cuts_added), (0, 0), "{r_on:?}");
-        checked += 7;
-        assert_eq!(checked, 12, "gating probe did not run every assertion");
+        assert_eq!(
+            (r_on.n_uni_cut_rounds, r_on.n_uni_cuts_added),
+            (0, 0),
+            "{r_on:?}"
+        );
+        checked += 8;
+        assert_eq!(checked, 13, "gating probe did not run every assertion");
     }
 
     /// #1962: a child inherits exactly the cuts binding at its parent, and the
