@@ -1,8 +1,25 @@
-# Native spatial kernel: families the producer still declines
+# Native spatial kernel: decline families (scan of 2026-12-03)
 
-Status: backlog, captured 2026-12-03; tracked in #2420-#2423 (one per heading below). To be worked after the multi-column
-affine-square lift and its five regressions (st_e36, kall_diffcircles_6,
-kall_circlesrectangles_c6r1, knp4-24, kall_congruentcircles_c52) are settled.
+Status: worked, 2026-12-05. All four tracking issues are closed:
+
+- #2420 (family 1): PR #2426, merged 2026-12-04. Adds `exp`, `log`, entropy,
+  `tanh`, `sin` and `cos` atoms, their composition over lifted columns, and
+  powers and `sqrt` of affine forms. PR #2428 later merged this with its own
+  `UniTerm` and kept the latter.
+- #2421 (families 2 and 4): PR #2428, merged 2026-12-05. 83 of the 84
+  instances are admitted by default. contvar stays declined: the term built
+  for it was harmful on its panel and was retired.
+- #2422 (family 3): closed by PR #2428 on its measurement
+  (`performance-plan.md` §123.8), not by admitting the family. 24 open-box
+  instances still decline after the clamp-and-slab cover; they need branching
+  on the open sides, which the Python tree does.
+- #2423 (families 5-8): PR #2429, merged 2026-12-05, on top of #2428's
+  coverage (`sqrt` at 0, pinned monomials, squares with model rows).
+
+The counts below are from the 2026-12-03 scan and predate those PRs. No full
+re-scan after them is recorded here; the SP-7 section at the end is a later,
+partial one (24 rows). Re-run the scan before treating any list below as
+current. Family 9 was never re-scanned.
 
 ## What was measured
 
@@ -36,6 +53,9 @@ producer.
 
 ### 1. Univariate atoms other than sqrt (54) -- #2420
 
+Worked by PR #2426 and #2428 (see Status). SP-7 below still finds one
+`exp` decline (ann_peaks_exp).
+
 The producer accepts only `sqrt` univariate atoms. Kernel terms are needed for
 exp, log, entropy (`x*log(x)`), sin/cos and tanh. This is the largest single
 family, and the entropy instances (`ex6_*`) form one coherent group.
@@ -54,6 +74,8 @@ family, and the entropy instances (`ex6_*`) form one coherent group.
 
 ### 2. A fixed row differs between the probe box and the real box (37) -- #2421
 
+Worked by PR #2428 (see Status).
+
 Some relaxation row has box-dependent coefficients and no kernel term claims it,
 so it cannot be frozen. The term that emits these rows has not been identified
 yet; that is the first step for this family.
@@ -64,6 +86,9 @@ ex7_2_2, ex7_2_4, filter, heatexch_spec1\*, hhfair, kport20, kport40, maxmin\*,
 nvs01, nvs04, nvs05, nvs08, nvs22, st_e15, st_e16, st_e41, synheat\*
 
 ### 3. Unbounded columns after presolve (50) -- #2422
+
+Not admitted. #2422 closed on the slab measurement; 24 instances still
+decline (see Status and SP-7 below).
 
 Two decline sites, both because a column stays infinite in the bounds the solver
 passes:
@@ -84,6 +109,8 @@ finite aux ranges), not admitting infinite columns into the kernel.
 
 ### 4. Probe and real relaxations differ in shape (47) -- #2421
 
+Worked by PR #2428 (see Status).
+
 The relaxation built on the probe box and the one built on the real box do not
 line up. Three sites:
 
@@ -100,10 +127,15 @@ line up. Three sites:
 
 ### 5. Bilinear-form terms that claim other than 4 rows (9) -- #2423
 
+Worked by PR #2428 and #2429 (see Status).
+
 The #861 rule declines a BLF term whose envelope does not claim exactly four
 rows: mathopt2, st_e09, st_e11, st_e40, tspn05, tspn08, tspn10, tspn12, tspn15.
 
 ### 6. Lifted families with no kernel term (7) -- #2423
+
+Worked by PR #2428 and #2429 (see Status). SP-7 below still finds t1000
+declining on its trilinear and multilinear maps.
 
 - ratio: gear, gear2, gear3, gear4\*, parallel\*, windfac
 - trilinear: transswitch0009p
@@ -113,11 +145,16 @@ would hit this site once their first decline is removed.
 
 ### 7. sqrt argument can reach zero (4) -- #2423
 
+Admitted by PR #2429 (`DISCOPT_KERNEL_SQRT_ZERO`, default ON).
+
 `f'(t) = 0.5/sqrt(t)` diverges at `t = 0`, so the producer requires a positive
 lower bound on the argument: kall_ellipsoids_tc02b, kriging_peaks-full010,
 kriging_peaks-full020, kriging_peaks-full030.
 
 ### 8. Single cases (2) -- #2423
+
+Both admitted by PR #2429: hs62 (`DISCOPT_KERNEL_SQUARE_ROWS`) and
+orth_d3m6 (`DISCOPT_KERNEL_PINNED_MONOMIAL`).
 
 - hs62: the multi-column affine-square claim fails (not exactly four rows).
 - orth_d3m6: a monomial claim fails.
