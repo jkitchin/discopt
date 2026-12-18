@@ -17688,6 +17688,70 @@ def _heur_first_base_schedule(model: Model) -> tuple[tuple[str, float], ...]:
     return _HEUR_FIRST_SCHEDULE
 
 
+#: Wall cap of :func:`_declared_box_fbbt_refutes`: this share of ``time_limit``, at
+#: most ``_EARLY_FBBT_CAP_S`` seconds (``performance-plan.md`` section 171).
+_EARLY_FBBT_FRAC = 0.01
+_EARLY_FBBT_CAP_S = 0.25
+
+
+def _early_fbbt_enabled() -> bool:
+    """``DISCOPT_FBBT_BEFORE_HEURISTICS`` (default ON, ``=0`` opts out; section 171).
+
+    Kept as an opt-out so the order can be A/B'd: off, the primal phases run on a
+    model that FBBT refutes, as before."""
+    return os.environ.get("DISCOPT_FBBT_BEFORE_HEURISTICS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _declared_box_fbbt_refutes(model: Model, time_limit: float) -> bool:
+    """Whether root FBBT on the declared model proves its box empty (section 171).
+
+    ``Model.solve`` asks this before its primal phases (the #2471 early pass, the
+    #2469 trivial points, heuristics first and the LP dive). Those ran before
+    ``solve_model``'s root FBBT, so a model FBBT refutes spent them first: a GDP
+    subproblem with ``x**2 >= 4`` on ``x in [0, 1]`` and two fixed indicator binaries
+    took 7-9 s in ``Enumerate`` before "infeasibility proved by root FBBT".
+
+    ``True`` only skips those phases; the solve still runs and proves the
+    infeasibility itself, so nothing is certified here. FBBT's rules are
+    outward-rounded, so ``True`` means no point satisfies the rows. Truncation by the
+    cap only loses a proof (``False``, and the phases run as before).
+
+    Uses the shared read-only repr, which the early pass builds anyway; a model that
+    repr cannot cache (a builder, fast-API rows, a constraint that is not a plain
+    row) is declined rather than marshalled a second time, as is one
+    ``model_to_repr`` refuses (the solve reports that where it needs the repr).
+    """
+    from discopt._repr_cache import readonly_model_repr
+
+    # ``_repr_cache._state_key``'s refusals, without computing the key twice (about
+    # 1 s on a 328k-column model; ``readonly_model_repr`` computes it once).
+    if (
+        not model._variables
+        or not model._constraints
+        or getattr(model, "_builder", None) is not None
+        or getattr(model, "_builder_linear_blocks", None)
+        or not all(type(c) is Constraint for c in model._constraints)
+    ):
+        return False
+    cap_s = min(_EARLY_FBBT_CAP_S, _EARLY_FBBT_FRAC * float(time_limit))
+    if not cap_s > 0.0:
+        return False
+    try:
+        rep = readonly_model_repr(model)
+    except Exception as exc:  # noqa: BLE001 -- the early pass declines the same way
+        logger.debug("early FBBT: declined; model_to_repr refused: %s: %s", type(exc).__name__, exc)
+        return False
+    lbs, ubs = rep.fbbt(max_iter=20, tol=1e-8, time_limit_ms=max(1, int(1000 * cap_s)))
+    # #1852's test: a proven-empty box comes back as ``[+inf, -inf]`` on every block.
+    gap = np.asarray(lbs, dtype=np.float64) - np.asarray(ubs, dtype=np.float64)
+    return bool(np.any(gap > 1e-8))
+
+
 def _heur_first_enabled() -> bool:
     """``DISCOPT_HEUR_FIRST`` gate (#2469), read at call time. Runs the standalone
     primal heuristics on the model as stated, before presolve and the relaxation

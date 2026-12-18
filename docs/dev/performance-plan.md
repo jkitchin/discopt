@@ -23872,3 +23872,64 @@ Checked in the same review: the convex route's OA master on HiGHS instead
 of the in-house lazy master, on the 219-instance protect set: 213
 certified in-house against 189 on HiGHS. Dropped; the in-house master
 stays the default (as #2237 found on syn/rsyn).
+
+## 171. Root FBBT before the primal phases (2026-12-18)
+
+`Model.solve` ran the #2471 early pass, the #2469 trivial points,
+heuristics first and the LP dive before `solve_model`'s root FBBT. A model
+root FBBT refutes paid for all of them first. Measured: a GDP subproblem
+(`x**2 >= 4`, `x in [0, 1]`, two indicator binaries fixed by equality
+rows) took 7.0-7.2 s in `Enumerate` before "infeasibility proved by root
+FBBT"; `x**3 >= 8` took 5.8-6.0 s. The declared-box check in `solve_model`
+catches `sqrt(x) >= 2` and `exp(x) >= 10`, not these: they need backward
+propagation.
+
+### 171.1 Change
+
+`solver._declared_box_fbbt_refutes`: root FBBT on the shared read-only repr
+of the declared model (the early pass builds it anyway), capped at
+min(0.25 s, 1% of the limit). On a refutation the primal phases are
+skipped; `solve_model` still runs and proves the infeasibility itself, so
+the proof and the certificate are unchanged. Not on LP / QP / MILP, a
+caller's start, callbacks or a decomposition, as for the phases.
+`DISCOPT_FBBT_BEFORE_HEURISTICS=0` opts out (an opt-out for a shipped
+default, outside the flag audit).
+
+Result, interleaved ON/OFF/ON/OFF through `Enumerate`: `x**2 >= 4`
+0.16-0.17 s against 7.04-7.20 s; `x**3 >= 8` 0.01 s against 5.75-5.99 s;
+`exp(x) >= 10` 0.01 s against 0.72-0.77 s. Same route, `gap_certified`.
+
+### 171.2 Cost
+
+The 804-instance population: FBBT refutes none of it, so the change there
+is wall time only. FBBT wall on the declared model: median 1.4 ms, 80
+instances over 0.1 s. Serially, the cap holds up to a fixed 0.1-0.45 s
+(the count table over 1-2.5 M arena nodes): 0.45 s on
+acopf_caseactivsg25k_qcqp, 0.31 s on junkturn. A first version computed
+the repr cache key twice (about 1 s each on the 328k-column model); the
+helper now checks the key's refusals directly.
+
+Panels at 30 s, flag ON against OFF (`DISCOPT_FBBT_BEFORE_HEURISTICS`),
+on 939046307 (before the merge of main's #2633):
+- the 80 instances where the check costs most: 0 wrong, neither arm
+  certifies any; points 25 off / 24 on, the one mover (sjup2) found no
+  point in any of 4 serial runs with either arm;
+- the 804-instance population: 0 wrong, 0 of 1,463 checks past the
+  reference optimum; 360 solved by both, wall geometric ratio 0.995,
+  nodes 1.001; no ON-only. One OFF-only, kall_diffcircles_6 (29.3 s
+  against the 30 s limit): it certified in all 4 alternating serial
+  reps, 21.5-22.4 s in either arm.
+
+Cert-clean and not harmful; it changes nothing on the corpus but wall
+time, and saves the primal phases on every model FBBT refutes.
+
+### 171.3 Found on the way: `lp_dive` on array variables
+
+`ModelRepr.propagate_box` takes one interval per variable block; the dive
+passed one per column, so on any model built with `shape=` it raised
+`ValueError: propagate_box: lb/ub must have N entries` and found nothing.
+Found here on the probe models above, and fixed the same way on main by
+#2633 (`_lp_dive._propagate`: each block seeded with its columns' hull,
+the result intersected per column; sound because the DAG FBBT narrows only
+size-1 blocks backward, C-31). This branch keeps main's fix and adds a
+test on an array model without SOS rows.
