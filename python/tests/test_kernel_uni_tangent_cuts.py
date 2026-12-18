@@ -39,11 +39,11 @@ def _solve(monkeypatch, flag: str):
     return r
 
 
-def test_flag_default_off(monkeypatch):
+def test_flag_default_on(monkeypatch):
     monkeypatch.delenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", raising=False)
-    assert _kernel_uni_tangent_cut_rounds() is None
-    monkeypatch.setenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", "1")
     assert _kernel_uni_tangent_cut_rounds() == (30, 3)
+    monkeypatch.setenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", "0")
+    assert _kernel_uni_tangent_cut_rounds() is None
 
 
 def test_tangent_cuts_keep_the_optimum_and_cut_nodes(monkeypatch):

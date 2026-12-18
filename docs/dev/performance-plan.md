@@ -23615,3 +23615,94 @@ slower than HiGHS on this class (R loses to H on all 12). The static rows on HiG
 cut callback accepts rows, or row aging in the Rust driver's node pool together with
 an engine at HiGHS's speed on these models.
 
+
+## 168. Tangent cuts of the kernel's univariate atoms (2026-12-17)
+
+### 168.1 Entry experiment
+
+The native kernel relaxes a univariate atom `w = f(a.x + c)` with three
+fixed tangents per box. Between them the node LP can sit far from the curve.
+Entry measurement (root LP, 64 tangents instead of 3, on the kernel's box):
+the tangents close 99.9% of chakra's, 99.6% of gilbert's and 99.1% of
+cvxnonsep_nsig40r's root gap to SCIP's bound. Built as a separator in the
+existing cut loop (`bnb/uni_tangent_cuts.rs`): at the node LP point, the
+tangent of every atom whose curvature over the node box is the envelope's
+own verdict, right side relaxed outward by `1e-9 (1 + M)`, warm re-solve,
+binding cuts inherited by children. Flag `DISCOPT_KERNEL_UNI_TANGENT_CUTS`.
+
+### 168.2 First panel, and the gsg_0001 loss
+
+804 MINLPLib instances, 30 s, off/on: cert-clean (0 wrong, 0 bound
+crossings). Solved ON-only: chakra, cvxnonsep_nsig40r, hhfair, oil2,
+kan_peaks_h1_n2_g3. Lost: ex8_5_2, gsg_0001, kall_circles_c6a,
+kriging_peaks-full100, tspn10 (most of them noise in a 2-rep re-run).
+
+ex8_5_2 was a pricer bug the tangents exposed: the kernel's incumbent
+pricer declined a point that missed a composed slack by 1.1e-6 against a
+1e-6 tolerance, and the solve fell to the Python tree. The pricer now repairs
+such a near miss (`repair_point`) and prices the repaired point, if the
+repair moves no coordinate by more than `1e-4 (1 + |x|)` and the repaired
+point verifies. Measured: 429 ex8_5_2 repairs moved at most 1.2e-6
+relative; the #1842 repro's 10,205 repairs each moved 0.59, and an
+unbounded rule there cost the solve its time limit. Probe
+`tree/pricer_near_miss_repaired`.
+
+gsg_0001 (stable over 2 reps): 19 violated root tangents raised the root
+bound by exactly 0 (2346.26 in both arms). Inherited at every node they
+doubled node LP time, and at 3,000 nodes the bound was 2369.88 ON against
+2375.74 OFF; the 15 s certified solve timed out. Falsified on the way:
+
+- the Neumaier-Shcherbina safe bound was not the cause (LP objective minus
+  safe bound about 3e-9 in both arms);
+- the tangents did not steer branching away from the power atoms: both arms
+  branch on the multiplicands x0..x21;
+- a minimum-gain threshold on kept rounds (relative gain 1e-5, 1e-4, 1e-3;
+  gap fraction 0.01, 0.05, 0.2) raised the 3,000-node bound to between
+  2371.37 and 2376.05 but kept node LP time near 2x. Rejected as a knob.
+
+Root gain as a share of the root gap separates the classes without a
+threshold: gsg_0001 0%, kan_peaks_h1_n2_g3 0%, chakra 100%,
+cvxnonsep_nsig40r 99%, hhfair 7.6%, tspn10 1.4%, oil2 0.27%.
+
+### 168.3 The rule shipped
+
+A round with tangents that does not raise the node LP objective (the
+existing stall test) is undone: its rows are dropped and the previous LP
+point kept; its bound still counts, since its rows are valid. The tangents
+run below the root only if a root round with them was kept. On gsg_0001 the
+ON tree is then the OFF tree exactly (bound 2375.741781 at 3,000 nodes,
+5,769 nodes to certify in both arms). Probes `tree/uni_rounds_undone`,
+`tree/uni_below_root`. Regression tests: the Rust
+`uni_tangents_that_raise_nothing_at_the_root_leave_the_tree_unchanged`
+(fails with the undo and the gate disabled) and
+`test_kernel_pricer_near_miss.py`.
+
+### 168.4 Gate panel and graduation
+
+Same 804 instances on the final code, 30 s: cert-clean, 0 wrong, 0 of
+1,467 bounds past the reference optimum. Both solved: 358, wall geometric
+ratio 1.004, nodes 0.937. Movers re-run 2 reps per arm:
+
+| Instance | OFF (2 reps) | ON (2 reps) |
+|---|---|---|
+| chakra | time limit | 2.6 s, 2.3 s |
+| cvxnonsep_nsig40r | time limit | 2.1 s, 2.2 s |
+| hhfair | time limit | 6.4 s, 6.4 s |
+| gsg_0001 | 13.2 s, 13.1 s | 13.3 s, 13.6 s |
+| kriging_peaks-full100 | 20.0 s, 19.6 s | 28.0 s, 27.9 s |
+| tspn10 | 19.0 s, 18.8 s | 19.5 s, 19.1 s |
+
+kall_circlesrectangles_c1r13 and crudeoil_lee1_05 flipped in single runs
+of both arms; with a fixed work budget (`max_nodes`, `deterministic=True`)
+kall_circlesrectangles_c1r13 builds the same tree in both arms (825 cuts
+at 14,000 nodes), so its difference is timing. oil2 times out in both.
+Graduated default ON (`=0` opts out): 3 instances newly solved in both
+reps, none lost. kriging_peaks-full100 (root gain 0.0006% of its root gap)
+is the one measured cost, 1.4x wall, still certified.
+
+### 168.5 Falsified: HiGHS as the OA master
+
+Checked in the same review: the convex route's OA master on HiGHS instead
+of the in-house lazy master, on the 219-instance protect set: 213
+certified in-house against 189 on HiGHS. Dropped; the in-house master
+stays the default (as #2237 found on syn/rsyn).

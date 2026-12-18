@@ -623,6 +623,8 @@ pub fn solve_spatial_tree_py<'py>(
     out.set_item("node_lp_s", res.node_lp_s)?;
     out.set_item("n_cut_forms", res.n_cut_forms)?;
     out.set_item("n_cut_rounds", res.n_cut_rounds)?;
+    out.set_item("n_uni_rounds_undone", res.n_uni_rounds_undone)?;
+    out.set_item("uni_below_root", res.uni_below_root)?;
     out.set_item("n_cuts_added", res.n_cuts_added)?;
     out.set_item("n_int_probes", res.n_int_probes)?;
     out.set_item("n_int_probe_improvements", res.n_int_probe_improvements)?;
