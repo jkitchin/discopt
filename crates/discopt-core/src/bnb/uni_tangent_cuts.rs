@@ -140,7 +140,8 @@ impl UniAtom {
         }
         // Violation at x: s * (tangent(tx) - w) > 0.
         let viol = s * (g + gp * (tx - t0) - x[self.w]);
-        if !(viol > tol * (1.0 + g.abs())) {
+        // Not `>` also when `viol` is NaN: no cut.
+        if viol.partial_cmp(&(tol * (1.0 + g.abs()))) != Some(std::cmp::Ordering::Greater) {
             return None;
         }
         // s*gp*t - s*w <= s*(gp*t0 - g), t = cst + a.x.
