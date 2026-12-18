@@ -1471,6 +1471,33 @@ class SolverTuning:
     arm's: clay0303 certified 28351.42 against the optimum 26669.11 (#2088), which
     ON certifies correctly. Audit row in ``docs/dev/flag-retirement-audit.md``."""
 
+    hull_lift_nonconvex: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_HULL_LIFT_NONCONVEX", default=False)
+    )
+    """Hull a nonconvex NON-polynomial disjunct row by the eps-free lifted perspective
+    (``DISCOPT_HULL_LIFT_NONCONVEX``, #2614; bound-changing on the ``"hull"`` route).
+
+    ``hull_exact_perspective`` takes nonconvex polynomial rows; a non-polynomial one
+    (``exp(0.3 x0 x1) <= 4.38``) keeps the eps-perspective, whose reciprocal
+    ``1 / ((1 - eps) y + eps)`` is fixed at ``1e8`` (its square ``1e16``) when the
+    disjunct is off. On the spatial kernel those columns keep infeasible node LPs from
+    certifying, so such regions stay undecided at their parent's bound. With this on,
+    such a row gets ``y g(t) <sense> y rhs`` with ``v = y t`` and ``t`` in the
+    disjunct's own box (``_lifted_nonconvex_hull_row``): exact at ``y`` in ``{0, 1}``,
+    no eps. A row the detector proves convex keeps the eps-perspective (lifting convex
+    ``exp`` rows is what lost GDPlib ``eight_process`` its certificates under the
+    retired ``DISCOPT_HULL_LIFTED_PERSPECTIVE``).
+
+    **Default OFF, why.** Its section 5 panel (2026-12-18; 104 items where it or
+    ``hull_homogenize_convex`` fires: #1858 battery seeds and the Pyomo GDP examples,
+    60 s, arms interleaved, 2 reps, big-M reference) is cert-clean (624 hull solves,
+    0 wrong optima, 0 bounds past the reference, every incumbent verified) and
+    helpful: 188 -> 203 of 208 certified, 0 lost, wall SGM 7.84 -> 4.09 s; GDPlib's
+    ``eight_process``, which the retired lift lost, certifies in 15 nodes against 59.
+    It stays OFF only until the GDPlib arm runs: GDPlib would not build where the
+    panel ran (its data files were missing), and GDPlib is the corpus the earlier hull
+    flags were judged on. Row in ``docs/dev/flag-retirement-audit.md``."""
+
     hull_homogenize_convex: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_HULL_HOMOGENIZE_CONVEX", default=False)
     )
@@ -1491,17 +1518,17 @@ class SolverTuning:
     nonlinear row or the objective unproven) is redone with those rows homogenized
     (``_homogenized_hull_row``). A lowering certified convex is kept as it is.
 
-    **Default OFF, why (section 5 panel, 2026-12-18).** On the #1858 battery it fires
-    on 78 of 120 seeds and is sound there (312 hull solves: 0 wrong optima, 0 bounds
-    past the big-M optimum, every incumbent verified on the declared model); it
-    certifies 150 of 156 solves against 142 and halves the wall SGM. But it loses one
-    certification (seed 114: optimal in 29 nodes OFF, stuck at the time limit ON), and
-    bar 1 allows none. The loss is the eps-perspective of a NON-polynomial row this
-    flag does not touch: with that disjunct switched off its column keeps a 1e-9
-    sliver carrying ~1e16 coefficients, so the node LPs stay undecided. Fixing that
-    (an exact zero once the indicator is fixed at 0, or no eps-perspective on the
-    kernel route) and re-running the panel is what would graduate this flag. Row in
-    ``docs/dev/flag-retirement-audit.md``."""
+    **Default OFF, why.** Panel 1 (2026-12-18, the #1858 battery, 78 seeds where it
+    fires): sound (312 hull solves, 0 wrong optima, 0 bounds past the big-M optimum,
+    every incumbent verified on the declared model) and broadly helpful, but seed 114
+    lost its certificate: a NON-polynomial ``exp`` row kept the eps-perspective, whose
+    reciprocal is ``1e8`` (square ``1e16``) when its disjunct is off, so infeasible
+    node LPs there could not be certified. ``hull_lift_nonconvex`` removes that, and
+    panel 2 (104 battery seeds and Pyomo GDP examples, this flag on top of it) lost
+    no certificate: 203 -> 206 of 208 certified, wall SGM 4.09 -> 1.97 s. It stays OFF
+    until the GDPlib arm of that panel runs (GDPlib would not build where panel 2
+    ran), and it should graduate with ``hull_lift_nonconvex``, not alone: without it,
+    seed 114 is lost again. Row in ``docs/dev/flag-retirement-audit.md``."""
 
     hull_exact_perspective: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_HULL_EXACT_PERSPECTIVE", default=True)

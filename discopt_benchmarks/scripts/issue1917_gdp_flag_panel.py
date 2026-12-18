@@ -121,6 +121,8 @@ FLAG_METHODS: dict[str, tuple[str, ...]] = {
     # #2614: the homogenized perspective for convex polynomial rows of a hull lowering
     # that is not certified convex. A lowering flag: the fire phase fingerprints it.
     "DISCOPT_HULL_HOMOGENIZE_CONVEX": ("hull",),
+    # #2614: nonconvex non-polynomial hull rows get the eps-free lifted perspective.
+    "DISCOPT_HULL_LIFT_NONCONVEX": ("hull",),
     # #2143: acts on the heuristics' sub-NLPs at solve time (lowering identical):
     # solve ``--all``. big-m is in the panel because FBBT pins columns there too.
     "DISCOPT_SUBNLP_REDUCED": ("hull", "big-m"),

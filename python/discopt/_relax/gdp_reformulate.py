@@ -3055,6 +3055,7 @@ def _reformulate_disjunction_hull(
     child_ratio: set[str] = set()
     conic = _hull_conic_quadratic_enabled()
     exact_persp = _hull_exact_perspective_enabled()
+    lift_nonconvex = _hull_lift_nonconvex_enabled()
     for k, disjunct in enumerate(dc.disjuncts):
         rows_k: list[Constraint] = []
         local_k: dict[str, Variable] = {}
@@ -3326,15 +3327,8 @@ def _reformulate_disjunction_hull(
                 # 3.86e-09 (the on disjunct). Shrinking eps does not help --
                 # the model is still exactly infeasible at eps = 1e-14 -- which is
                 # why only cancelling the terms, not making them small, fixes it.
-                try:
-                    g0 = _body_at_zero(con.body, zero_vars) - float(np.max(con.rhs))
-                    g0_live = _parametric_body_at_zero(con.body, zero_vars)
-                except HullPerspectiveOriginError as origin_exc:
-                    # #1917: g(0) is not finite, so the eps-perspective cannot cancel
-                    # its residual. The eps-free lifted perspective needs no g(0);
-                    # it is used when g is bounded on the disjunct's own box, and the
-                    # refusal stands otherwise (_origin_free_hull_row).
-                    hull_body, rhs_expr = _origin_free_hull_row(
+                lifted = (
+                    _lifted_nonconvex_hull_row(
                         con,
                         y_k,
                         [*((n, disagg[k][n]) for n in all_vars), *local[k].items()],
@@ -3344,12 +3338,42 @@ def _reformulate_disjunction_hull(
                         f"{prefix}_{k}",
                         new_vars,
                         new_cons,
-                        origin_exc,
                     )
+                    if lift_nonconvex
+                    else None
+                )
+                if lifted is not None:
+                    # #2614 (DISCOPT_HULL_LIFT_NONCONVEX): a non-polynomial row the
+                    # detector does not prove convex gets the eps-free lifted
+                    # perspective -- no 1/yhat, no eps (_lifted_nonconvex_hull_row).
+                    hull_body, rhs_expr = lifted
                     g0_live = None
                     origin_free = True
                 else:
                     origin_free = False
+                if not origin_free:
+                    try:
+                        g0 = _body_at_zero(con.body, zero_vars) - float(np.max(con.rhs))
+                        g0_live = _parametric_body_at_zero(con.body, zero_vars)
+                    except HullPerspectiveOriginError as origin_exc:
+                        # #1917: g(0) is not finite, so the eps-perspective cannot cancel
+                        # its residual. The eps-free lifted perspective needs no g(0);
+                        # it is used when g is bounded on the disjunct's own box, and the
+                        # refusal stands otherwise (_origin_free_hull_row).
+                        hull_body, rhs_expr = _origin_free_hull_row(
+                            con,
+                            y_k,
+                            [*((n, disagg[k][n]) for n in all_vars), *local[k].items()],
+                            disjunct_bounds[k],
+                            origin_ratio[k],
+                            model,
+                            f"{prefix}_{k}",
+                            new_vars,
+                            new_cons,
+                            origin_exc,
+                        )
+                        g0_live = None
+                        origin_free = True
                 if not origin_free:
                     y_clamp = _wrap(1.0 - eps) * y_k + _wrap(eps)
                     persp_map = {vname: disagg[k][vname] / y_clamp for vname in all_vars}
@@ -3624,6 +3648,71 @@ def _origin_free_hull_row(
         )
         cache[vname] = t
     return g_t * y_k, _wrap(con.rhs) * y_k
+
+
+#: #2614: lifted-perspective rows (``DISCOPT_HULL_LIFT_NONCONVEX``): rows lifted, and
+#: rows whose enclosure on the disjunct box was not finite (eps-perspective kept).
+_HULL_LIFT_STATS: dict[str, int] = {"lifted": 0, "declined_unbounded": 0}
+
+
+def _lifted_nonconvex_hull_row(
+    con: Constraint,
+    y_k: Expression,
+    owned: list[tuple[str, Variable]],
+    bounds_k: dict[str, tuple[float, float]],
+    cache: dict[str, Variable],
+    model: Model,
+    stem: str,
+    new_vars: list[Variable],
+    new_cons: list[Constraint],
+) -> Optional[tuple[Expression, Expression]]:
+    """#2614: the eps-free lifted perspective for a nonlinear row the convexity detector
+    does not prove convex, or ``None`` (the caller keeps the eps-perspective).
+
+    Called only for rows :func:`_homogenized_hull_row` did not take (not a polynomial),
+    so this is the non-polynomial counterpart of ``DISCOPT_HULL_EXACT_PERSPECTIVE``: the
+    row becomes ``y_k * g(t) <sense> y_k * rhs`` with ``v - y_k * t = 0`` and ``t`` in the
+    disjunct's own box (:func:`_origin_free_hull_row`, exact at ``y_k`` in ``{0, 1}``,
+    the perspective at fractional ``y_k``).
+
+    **Why.** The eps-perspective's ``1 / ((1 - eps) y_k + eps)`` is ``1e8`` when the
+    disjunct is off, and its square ``1e16``; on the spatial kernel those fixed columns
+    keep the node LPs' Farkas rays from certifying (the #1858 battery seed 114 under
+    ``DISCOPT_HULL_HOMOGENIZE_CONVEX``: infeasible node LPs left undecided, the bound
+    stuck at -0.76 against the optimum 1.194). A row the detector proves convex keeps
+    the eps-perspective, which stays convex: the retired
+    ``DISCOPT_HULL_LIFTED_PERSPECTIVE`` lifted those too and lost GDPlib
+    ``eight_process``'s certificates on its convex ``exp`` rows.
+
+    ``None`` too when ``g`` has no finite enclosure on the disjunct's box, where the
+    lifted relaxation would be unbounded (counted in ``_HULL_LIFT_STATS``).
+    """
+    from discopt._relax.convexity import classify_constraint
+
+    if classify_constraint(con, model):
+        return None
+    marker = HullPerspectiveOriginError(
+        "#2614 DISCOPT_HULL_LIFT_NONCONVEX: a nonconvex non-polynomial row"
+    )
+    try:
+        out = _origin_free_hull_row(
+            con, y_k, owned, bounds_k, cache, model, stem, new_vars, new_cons, marker
+        )
+    except HullPerspectiveOriginError as exc:
+        if exc.__cause__ is not marker:
+            raise
+        _HULL_LIFT_STATS["declined_unbounded"] += 1
+        return None
+    _HULL_LIFT_STATS["lifted"] += 1
+    return out
+
+
+def _hull_lift_nonconvex_enabled() -> bool:
+    """Do nonconvex non-polynomial hull rows get the eps-free lifted perspective?
+    (``DISCOPT_HULL_LIFT_NONCONVEX``, #2614; see ``SolverTuning``.)"""
+    from discopt.solver_tuning import current as _tuning
+
+    return bool(_tuning().hull_lift_nonconvex)
 
 
 def _hull_conic_quadratic_enabled() -> bool:
