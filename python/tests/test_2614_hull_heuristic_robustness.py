@@ -6,11 +6,13 @@ relaxation. On the ``test_1858_disjunct_rhs`` battery, seeds 0-119, that broke t
 primal heuristics:
 
 * the nonconvex pump handed such projections to HiGHS 1.16.x, which segfaulted the
-  whole process (10 of 120 seeds; a 14 x 14 reduction crashes standalone HiGHS 1.16.0
-  and 1.16.1, and 1.15.1 answers ``Infeasible``). Pinned: a projection past
-  :data:`~discopt._relax.nonconvex_pump.HIGHS_PROJECTION_SCALE_LIMIT` skips HiGHS;
+  whole process (10 of 120 seeds). Main's ``solve_milp_point`` scaling guard
+  (``_mip_row_scaling_hazard``, #2632) now refuses those projections and the pump
+  moves them to the Rust engine; this branch's own coarser screen was removed in its
+  favour (with it disabled and both #2614 hull flags off, all 120 seeds ran without a
+  crash, the guard refusing 84 of 97 projections it saw). Pinned: seed 35 solves;
 * the LP feasibility pump let HiGHS's refusal of a row it would silently drop a term
-  of (:class:`~discopt.solvers.milp_highs.HighsUnrepresentableRow`) abort the solve
+  of (:class:`~discopt.solvers.milp_highs.HighsRowRefusal`) abort the solve
   (seed 56). Pinned: the pump drops that engine and keeps going;
 * ``lp_dive`` raised ``AttributeError`` on a model with declared disjunctions (its
   relaxer reads ``.body``). Pinned: it dives on the big-M lowering and verifies the
@@ -29,10 +31,9 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 from discopt import heuristics
-from discopt._relax import nonconvex_pump as ncp
 from discopt._relax.lp_feasibility_pump import lp_feasibility_pump
 from discopt._relax.primal_heuristics import _get_integer_mask, _get_variable_bounds
-from discopt.solvers.milp_highs import HighsUnrepresentableRow, _fit_rows_to_window
+from discopt.solvers.milp_highs import HighsRowRefusal, _fit_rows_to_window
 from discopt.validation.feasibility import verify_point
 
 HERE = os.path.dirname(__file__)
@@ -52,60 +53,14 @@ def _ring():
     return m
 
 
-# ------------------------------------------------------------- nonconvex pump screen
-
-
-def test_projection_scale_reads_coefficients_rhs_and_finite_bounds():
-    A = sp.csr_matrix(np.array([[1.0, -3e13], [0.0, 2.0]]))
-    assert ncp._projection_scale(A, np.array([1.0, -5.0]), [(0, 1), (None, 4)]) == 3e13
-    assert ncp._projection_scale(A * 0, np.array([np.inf, -7e15]), [(0, 1)]) == 7e15
-    # Infinite and absent bounds are not magnitudes.
-    big = [(-np.inf, 9e16), (None, np.inf)]
-    assert ncp._projection_scale(sp.csr_matrix((1, 2)), np.zeros(1), big) == 9e16
-
-
-def _pump_with_engines(monkeypatch, limit):
-    from discopt.solvers.milp_simplex import solve_milp as rust_milp
-
-    calls: list[str] = []
-
-    def highs(*a, **k):
-        calls.append("highs")
-        return rust_milp(*a, **k)
-
-    def rust(*a, **k):
-        calls.append("rust")
-        return rust_milp(*a, **k)
-
-    monkeypatch.setattr(ncp, "_projection_milp_solvers", lambda: (("highs", highs), ("rust", rust)))
-    monkeypatch.setattr(ncp, "HIGHS_PROJECTION_SCALE_LIMIT", limit)
-    m = _ring()
-    st = ncp.PumpStats()
-    pts = list(ncp.nonconvex_pump(m, time.perf_counter() + 60.0, stats=st))
-    return m, pts, st, calls
-
-
-def test_nonconvex_pump_keeps_highs_for_an_ordinary_projection(monkeypatch):
-    """The wiring control: within the limit the projection goes to HiGHS first."""
-    _m, _pts, st, calls = _pump_with_engines(monkeypatch, ncp.HIGHS_PROJECTION_SCALE_LIMIT)
-    assert st.milp_solves >= 1
-    assert calls and calls[0] == "highs"
-    assert st.highs_screened == 0
-
-
-def test_nonconvex_pump_screens_highs_past_the_scale_limit(monkeypatch):
-    """Past the limit no projection reaches HiGHS, and the pump still finds its point."""
-    m, pts, st, calls = _pump_with_engines(monkeypatch, 0.5)  # the ring's scale is 3.5
-    assert st.milp_solves >= 1
-    assert st.highs_screened == st.milp_solves
-    assert "highs" not in calls and "rust" in calls
-    assert pts and any(verify_point(m, p).ok for p in pts)
+# ------------------------------------------------------------- nonconvex pump crash
 
 
 @pytest.mark.slow
 @pytest.mark.requires_highs
 def test_hull_battery_seed_that_crashed_highs_solves():
     """Seed 35 under ``hull`` segfaulted in the pump's HiGHS projection (rc -11).
+    With both hull flags off it still reaches the #2632 guard.
     Run in a child so a crash fails this test instead of the worker. 20 s measured."""
     code = (
         "import sys, warnings\n"
@@ -117,7 +72,12 @@ def test_hull_battery_seed_that_crashed_highs_solves():
         "    r = m.solve(gdp_method='hull', time_limit=200)\n"
         "print('RES', r.status, repr(r.objective), flush=True)\n"
     )
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=280)
+    # The flags' lowering keeps this projection off HiGHS; their opt-out is the
+    # eps-perspective lowering that crashed.
+    env = dict(os.environ, DISCOPT_HULL_LIFT_NONCONVEX="0", DISCOPT_HULL_HOMOGENIZE_CONVEX="0")
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=280, env=env
+    )
     assert out.returncode == 0, (out.returncode, out.stderr[-2000:])
     res = [ln for ln in out.stdout.splitlines() if ln.startswith("RES")]
     assert res, out.stdout[-2000:]
@@ -131,11 +91,11 @@ def test_hull_battery_seed_that_crashed_highs_solves():
 
 def test_highs_row_refusal_is_its_own_value_error():
     a = sp.csr_matrix(np.array([[1e11, -1e-14]]))
-    with pytest.raises(HighsUnrepresentableRow, match="unbounded on the binding side"):
+    with pytest.raises(HighsRowRefusal, match="unbounded on the binding side"):
         _fit_rows_to_window(
             a, np.array([1.0]), np.zeros(2), np.array([10.0, np.inf]), 1e-9, 1e15, equality=False
         )
-    assert issubclass(HighsUnrepresentableRow, ValueError)
+    assert issubclass(HighsRowRefusal, ValueError)
 
 
 def test_lp_pump_drops_an_engine_that_refuses_the_projection(monkeypatch):
@@ -148,7 +108,7 @@ def test_lp_pump_drops_an_engine_that_refuses_the_projection(monkeypatch):
     def solve(self, *a, backend="auto", **k):
         calls.append(backend)
         if backend == "refuses":
-            raise HighsUnrepresentableRow("cannot add this lazy cut to the HiGHS master")
+            raise HighsRowRefusal("cannot add this lazy cut to the HiGHS master")
         return real(self, *a, backend="simplex", **k)
 
     monkeypatch.setattr(P, "_projection_engines", lambda: ("refuses", "simplex"))

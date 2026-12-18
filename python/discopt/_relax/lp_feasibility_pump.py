@@ -177,7 +177,7 @@ def lp_feasibility_pump(
     from discopt._relax.term_classifier import classify_nonlinear_terms
     from discopt._relax.uniform_relax import RelaxationBuildAborted
     from discopt.solver import _role2_budget
-    from discopt.solvers.milp_highs import HighsUnrepresentableRow
+    from discopt.solvers.milp_highs import HighsRowRefusal
 
     st = stats if stats is not None else {}
     lb = np.asarray(lb, dtype=np.float64)
@@ -246,7 +246,7 @@ def lp_feasibility_pump(
                 res = MilpRelaxationModel(c, A, b, bounds, integrality=None).solve(
                     time_limit=cap if math.isfinite(cap) else None, backend=engine
                 )
-            except HighsUnrepresentableRow as exc:
+            except HighsRowRefusal as exc:
                 # #2614: HiGHS refuses a row it would silently drop a term of (a hull
                 # eps-perspective row puts 1e-8 next to an open column). The same LP
                 # stands on every projection, so the engine is dropped for the pump;
