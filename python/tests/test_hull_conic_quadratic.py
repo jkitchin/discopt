@@ -52,8 +52,9 @@ def _ellipse(sense="<="):
 def test_flag_off_emits_no_cone(monkeypatch):
     monkeypatch.setenv(FLAG, "0")
     # The nested outer row is the inner eps-perspective, which the #2614 lift (default
-    # ON) would take; this test is about the cone, so the lift is opted out.
+    # ON) would take, and #2614's convex homogenizing too; this test is about the cone.
     monkeypatch.setenv("DISCOPT_HULL_LIFT_NONCONVEX", "0")
+    monkeypatch.setenv("DISCOPT_HULL_HOMOGENIZE_CONVEX", "0")
     m, x, y = nesting._circles()
     m.minimize(x + y)
     rows = _nonlinear_rows(reformulate_gdp(m, "hull"))

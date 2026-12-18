@@ -70,6 +70,15 @@ def _nonlinear_rows(low):
     return [c for c in low._constraints if not _is_linear(c.body)]
 
 
+def test_flag_is_default_on(monkeypatch):
+    from discopt.solver_tuning import SolverTuning
+
+    monkeypatch.delenv(FLAG, raising=False)
+    assert SolverTuning().hull_homogenize_convex is True
+    monkeypatch.setenv(FLAG, "0")
+    assert SolverTuning().hull_homogenize_convex is False
+
+
 @pytest.mark.parametrize("name", list(ROWS))
 def test_flag_off_keeps_the_eps_perspective(monkeypatch, name):
     monkeypatch.setenv(FLAG, "0")

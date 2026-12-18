@@ -1502,7 +1502,7 @@ class SolverTuning:
     at 60 s, 0 certifications lost. Row in ``docs/dev/flag-retirement-audit.md``."""
 
     hull_homogenize_convex: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_HULL_HOMOGENIZE_CONVEX", default=False)
+        default_factory=lambda: _env_flag("DISCOPT_HULL_HOMOGENIZE_CONVEX", default=True)
     )
     """Give a convex polynomial disjunct row the homogenized perspective too, when the
     hull lowering is not certified convex (``DISCOPT_HULL_HOMOGENIZE_CONVEX``, #2614;
@@ -1521,21 +1521,20 @@ class SolverTuning:
     nonlinear row or the objective unproven) is redone with those rows homogenized
     (``_homogenized_hull_row``). A lowering certified convex is kept as it is.
 
-    **Default OFF, why.** Panel 1 (2026-12-18, the #1858 battery, 78 seeds where it
-    fires): sound (312 hull solves, 0 wrong optima, 0 bounds past the big-M optimum,
-    every incumbent verified on the declared model) and broadly helpful, but seed 114
-    lost its certificate: a NON-polynomial ``exp`` row kept the eps-perspective, whose
-    reciprocal is ``1e8`` (square ``1e16``) when its disjunct is off, so infeasible
-    node LPs there could not be certified. ``hull_lift_nonconvex`` (now default ON)
-    removes that, and panel 2 (104 battery seeds and Pyomo GDP examples, this flag on
-    top of it) lost no certificate: 203 -> 206 of 208 certified, wall SGM 4.09 ->
-    1.97 s. Its GDPlib arm was cert-clean but not a clear pass: neutral on 8 of 9
-    models (``hda`` gains an incumbent), and one of 18 ``water_network`` runs stopped
-    at 3 nodes with bound 0 and status ``feasible`` where the other ran 1,041 nodes
-    to bound 327,656 (lift alone: 1,225 and 1,323 nodes). That run was not
-    reproduced or explained, so the flag stays OFF until a rerun of
-    ``water_network`` with it (``issue1917_gdp_flag_panel.py``) shows whether the
-    stall is this flag's. Row in ``docs/dev/flag-retirement-audit.md``."""
+    **Default ON** (graduated 2026-12-18; ``=0`` restores the eps-perspective for
+    convex rows). Panel 1 (the #1858 battery, 78 seeds where it fires) was sound
+    (312 hull solves, 0 wrong optima, 0 bounds past the big-M optimum, every
+    incumbent verified) and broadly helpful, but lost seed 114: a NON-polynomial
+    ``exp`` row kept the eps-perspective, whose reciprocal is ``1e8`` (square
+    ``1e16``) when its disjunct is off, so infeasible node LPs there could not be
+    certified. ``hull_lift_nonconvex`` (default ON) removes that; panel 2 (104
+    battery seeds and Pyomo GDP examples, this flag on top of the lift) lost no
+    certificate: 203 -> 206 of 208, wall SGM 4.09 -> 1.97 s. Its GDPlib arm was
+    cert-clean and neutral (4 -> 4 of 18 certified, hda gains an incumbent); one
+    ``water_network`` run that stopped at 3 nodes was not this flag's: it does not
+    fire there (``homogenize`` 0, lowering identical to the lift alone), and 4
+    reruns with it and 2 without, at no load, ran 935-1,341 nodes to bounds
+    323k-335k with no stall. Row in ``docs/dev/flag-retirement-audit.md``."""
 
     hull_exact_perspective: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_HULL_EXACT_PERSPECTIVE", default=True)
