@@ -143,6 +143,49 @@ def lean_relaxation_enabled() -> bool:
     )
 
 
+#: #2614: the largest finite magnitude (bound, right-hand side or coefficient) a MILP
+#: projection may carry and still go to HiGHS; a larger one goes to the Rust engine.
+#:
+#: **Why.** highspy 1.16.0 and 1.16.1 segfault, ending the whole process, on
+#: projections of hull lowerings whose eps-perspective rows (a non-polynomial row
+#: keeps ``v / ((1 - eps) y + eps)``, ``eps = 1e-8``) put bounds and right-hand sides
+#: near ``1e16`` and coefficients near ``1e14`` into the McCormick relaxation.
+#: Measured on the ``test_1858_disjunct_rhs`` battery under ``gdp_method="hull"``:
+#: 10 of seeds 0-119 crashed in ``solve_milp_point``; the captured MILPs (largest
+#: bound 2e16 to 6e16) crash standalone HiGHS 1.16.x under its default options and
+#: are ``Infeasible`` under 1.15.1 and 1.14.0, and a 14 x 14 reduction crashes too.
+#: The same seeds with Rust projections return the big-M optimum. HiGHS's own
+#: assessment of such a model is "badly scaled ... may compromise the ... reliability
+#: of solvers in HiGHS". The projection reads only the point, which the pump
+#: verifies, so the engine choice cannot affect a certificate. ``1e12`` leaves every
+#: projection with ordinary magnitudes on HiGHS (``ub / eps`` alone is ``>= 1e8``,
+#: and the crashing ones are past ``1e15``).
+HIGHS_PROJECTION_SCALE_LIMIT = 1e12
+
+
+def _projection_scale(A: Any, b: np.ndarray, bounds: list) -> float:
+    """The largest finite ``|value|`` among ``A``'s entries, ``b`` and ``bounds``."""
+    vals = [0.0]
+    data = np.abs(np.asarray(A.data, dtype=np.float64)) if A.nnz else np.zeros(0)
+    if data.size:
+        vals.append(float(np.max(data)))
+    bb = np.abs(np.asarray(b, dtype=np.float64))
+    bb = bb[np.isfinite(bb)]
+    if bb.size:
+        vals.append(float(np.max(bb)))
+    for lo, hi in bounds:
+        for v in (lo, hi):
+            if v is not None and math.isfinite(float(v)):
+                vals.append(abs(float(v)))
+    return max(vals)
+
+
+def _rust_projection_milp() -> Callable[..., Any]:
+    from discopt.solvers.milp_simplex import solve_milp as rust_milp
+
+    return rust_milp
+
+
 def _projection_milp_solvers() -> tuple[tuple[str, Callable[..., Any]], ...]:
     """The ``solve_milp`` engines a projection tries, in order (#2491).
 
@@ -195,6 +238,9 @@ class PumpStats:
     #: how many projections moved to the next engine after an ``error`` (#2491).
     milp_engines: list[str] = field(default_factory=list)
     engine_fallbacks: int = 0
+    #: Projections kept off HiGHS because their scale is past
+    #: :data:`HIGHS_PROJECTION_SCALE_LIMIT` (#2614).
+    highs_screened: int = 0
     #: Per iteration: ``(L1 distance of the MILP point to the previous NLP point on
     #: the integer columns, L2 distance of the new NLP point to the MILP point, event)``
     #: where ``event`` is ``""``, ``"cycle"``, ``"stall"`` or ``"no projection"``; a
@@ -542,7 +588,15 @@ def nonconvex_pump(
         bounds = bounds0 + [(0.0, float("inf"))] * n_aux
         integrality = np.concatenate([integrality0, np.zeros(n_aux, dtype=np.int64)])
         st.milp_solves += 1
-        for k, (engine, solve_milp) in enumerate(milp_solvers):
+        engines = milp_solvers
+        scale = _projection_scale(A, b, bounds) if engines[0][0] == "highs" else 0.0
+        if scale > HIGHS_PROJECTION_SCALE_LIMIT:
+            # #2614: HiGHS 1.16 segfaults on such projections; see the constant.
+            engines = tuple(e for e in milp_solvers if e[0] != "highs") or (
+                ("rust", _rust_projection_milp()),
+            )
+            st.highs_screened += 1
+        for k, (engine, solve_milp) in enumerate(engines):
             if k > 0:
                 st.engine_fallbacks += 1
             res = solve_milp(

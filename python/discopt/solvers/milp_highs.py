@@ -100,6 +100,19 @@ from discopt._optional_highs import MissingHighsError as HighsBackendUnavailable
 from discopt._optional_highs import run_checked, wrap_callback  # noqa: E402
 
 
+class HighsUnrepresentableRow(ValueError):
+    """A row HiGHS cannot hold faithfully: an entry at or below its
+    ``small_matrix_value`` on a column unbounded on the row's binding side, which
+    HiGHS would drop with no finite right-hand side able to compensate.
+
+    A ``ValueError``, as before #2614, so callers that refuse the model keep doing
+    so. The class exists so that a caller with another engine to try, such as a
+    pump projection that reads only a point (:mod:`discopt._relax.lp_feasibility_pump`),
+    can tell this refusal from any other error and move on without catching every
+    ``ValueError``.
+    """
+
+
 def _require_highspy():
     from discopt._optional_highs import require_highspy
 
@@ -316,7 +329,7 @@ def _prepare_cut_row(
     stuck = ~free & binding_open
     if stuck.any():
         bad = np.flatnonzero(tiny)[stuck][:5]
-        raise ValueError(
+        raise HighsUnrepresentableRow(
             "cannot add this lazy cut to the HiGHS master: even rescaled it has "
             f"coefficients at or below HiGHS's small_matrix_value ({small_tol:g}) on "
             f"columns that are unbounded on the binding side (columns {bad.tolist()}), "

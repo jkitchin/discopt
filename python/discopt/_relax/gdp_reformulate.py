@@ -16,6 +16,7 @@ original model is returned unchanged (zero overhead).
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import warnings
 from collections.abc import Callable
@@ -189,6 +190,47 @@ def reformulate_gdp(
         constraints. If no GDP constraints exist, returns the original
         model unchanged.
     """
+    seen: list[int] = [0]
+    token = _CONVEX_EPS_ROWS.set(seen)
+    try:
+        out = _reformulate_gdp_body(
+            model,
+            method,
+            respect_disjunction_methods=respect_disjunction_methods,
+            fbbt_deadline=fbbt_deadline,
+        )
+    finally:
+        _CONVEX_EPS_ROWS.reset(token)
+    # #2614: a convex polynomial row kept the eps-perspective (its convex hull, for
+    # the convex route); if the lowering cannot take that route anyway, lower again
+    # with such rows homogenized (``DISCOPT_HULL_HOMOGENIZE_CONVEX``).
+    if not seen[0] or not _hull_homogenize_convex_enabled():
+        return out
+    if _lowered_convex(out):
+        _HULL_CONVEX_STATS["kept_convex"] += 1
+        return out
+    _HULL_CONVEX_STATS["homogenize"] += 1
+    token2 = _HOMOGENIZE_CONVEX.set(True)
+    try:
+        return _reformulate_gdp_body(
+            model,
+            method,
+            respect_disjunction_methods=respect_disjunction_methods,
+            fbbt_deadline=fbbt_deadline,
+        )
+    finally:
+        _HOMOGENIZE_CONVEX.reset(token2)
+
+
+def _reformulate_gdp_body(
+    model: Model,
+    method: str = "big-m",
+    *,
+    respect_disjunction_methods: bool = True,
+    fbbt_deadline: Optional[float] = None,
+) -> Model:
+    """The body of :func:`reformulate_gdp` (#2614 split it out so the wrapper can
+    decide, once per call, whether convex polynomial hull rows are homogenized)."""
     _require_reformulation_method(method, "GDP reformulation method")
     has_gdp = any(
         isinstance(
@@ -3238,7 +3280,11 @@ def _reformulate_disjunction_hull(
                 exact_persp
                 and (
                     homog := _homogenized_hull_row(
-                        con, y_k, {**{n: disagg[k][n] for n in all_vars}, **local[k]}, model
+                        con,
+                        y_k,
+                        {**{n: disagg[k][n] for n in all_vars}, **local[k]},
+                        model,
+                        allow_convex=_HOMOGENIZE_CONVEX.get(),
                     )
                 )
                 is not None
@@ -3596,6 +3642,58 @@ def _hull_exact_perspective_enabled() -> bool:
     return bool(_tuning().hull_exact_perspective)
 
 
+def _hull_homogenize_convex_enabled() -> bool:
+    """Do convex polynomial hull rows get the homogenized perspective when the declared
+    GDP is not convex? (``DISCOPT_HULL_HOMOGENIZE_CONVEX``, #2614; see
+    ``SolverTuning``.)"""
+    from discopt.solver_tuning import current as _tuning
+
+    return bool(_tuning().hull_homogenize_convex)
+
+
+#: #2614: whether this lowering gives convex polynomial disjunct rows the homogenized
+#: perspective too (set by :func:`reformulate_gdp`'s second pass). ``False`` outside.
+_HOMOGENIZE_CONVEX: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_HOMOGENIZE_CONVEX", default=False
+)
+
+#: #2614: per lowering pass, how many convex polynomial rows were declined by
+#: :func:`_homogenized_hull_row` (and so got the eps-perspective). ``None`` outside.
+_CONVEX_EPS_ROWS: contextvars.ContextVar[Optional[list[int]]] = contextvars.ContextVar(
+    "_CONVEX_EPS_ROWS", default=None
+)
+
+#: #2614: lowerings by verdict (CLAUDE.md section 6: a run can prove the branch
+#: fired). ``homogenize``: the lowering was not certified convex, so it was redone
+#: with convex polynomial rows homogenized (``convex_rows`` of them); ``kept_convex``:
+#: it was, so they kept the eps-perspective. Cumulative over the process.
+_HULL_CONVEX_STATS: dict[str, int] = {"homogenize": 0, "kept_convex": 0, "convex_rows": 0}
+
+
+def _lowered_convex(model: Model) -> bool:
+    """Is every nonlinear row and the objective of the lowered ``model`` certified
+    convex? (#2614) Only then can it take the convex route, where the eps-perspective
+    of a convex row (its exact convex hull, solved by NLPs) is the better lowering;
+    otherwise it goes to the spatial kernel, which relaxes ``v / yhat`` over
+    ``[lb / eps, ub / eps]``."""
+    from discopt._relax.convexity import classify_constraint, classify_expr
+    from discopt._relax.convexity.lattice import Curvature
+    from discopt.modeling.core import ObjectiveSense
+
+    cache: dict = {}
+    for c in model._constraints:
+        if not isinstance(c, Constraint):
+            return False
+        if not _is_linear(c.body) and not classify_constraint(c, model, cache):
+            return False
+    obj = model._objective
+    if obj is None or _is_linear(obj.expression):
+        return True
+    curv = classify_expr(obj.expression, model, cache)
+    want = Curvature.CONVEX if obj.sense == ObjectiveSense.MINIMIZE else Curvature.CONCAVE
+    return curv in (want, Curvature.AFFINE)
+
+
 #: #2142: what the homogenized perspective did, per lowering row (CLAUDE.md §6: a run
 #: can prove the branch fired). ``homogenized`` rows emitted; ``convex`` rows left to
 #: the eps-perspective because the detector proves them convex; ``not_polynomial``
@@ -3691,6 +3789,8 @@ def _homogenized_hull_row(
     y_k: Expression,
     copies: dict[str, Variable],
     model: Model,
+    *,
+    allow_convex: bool = False,
 ) -> Optional[tuple[Expression, Expression]]:
     """#2142: the homogenized perspective of a nonconvex polynomial disjunct row.
 
@@ -3721,8 +3821,12 @@ def _homogenized_hull_row(
         return None
     from discopt._relax.convexity import classify_constraint
 
-    if classify_constraint(con, model):
+    convex_row = bool(classify_constraint(con, model))
+    if convex_row and not allow_convex:
         _HULL_EXACT_STATS["convex"] += 1
+        declined = _CONVEX_EPS_ROWS.get()
+        if declined is not None:
+            declined[0] += 1
         return None
     # d >= 1: a row that cancels to a constant still needs ``c y <sense> rhs y`` so it
     # reads 0 <sense> 0 when the disjunct is off.
@@ -3735,7 +3839,10 @@ def _homogenized_hull_row(
         for f in factors[1:]:
             term = term * f
         body = body + _wrap(c) * term
-    _HULL_EXACT_STATS["homogenized"] += 1
+    if convex_row:
+        _HULL_CONVEX_STATS["convex_rows"] += 1
+    else:
+        _HULL_EXACT_STATS["homogenized"] += 1
     return body, _wrap(float(rhs_arr.ravel()[0])) * _y_power(y_k, d)
 
 

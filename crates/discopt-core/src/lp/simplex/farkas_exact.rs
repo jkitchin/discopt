@@ -1142,11 +1142,21 @@ const BACKOFF_AFTER: u32 = 32;
 /// While backed off, one attempt in this many still runs (a success resets).
 const BACKOFF_EVERY: u32 = 32;
 
+/// LP structures the backoff remembers per thread (least recently used goes first).
+const BACKOFF_SLOTS: usize = 8;
+
+/// One remembered structure: its key `(rows, columns, nonzeros)`, its run of
+/// consecutive refusals, and the attempts made since backing off.
+type BackoffSlot = ((usize, usize, usize), u32, u32);
+
 thread_local! {
-    /// Per thread: the LP structure `(rows, columns, nonzeros)` last checked, its run of
-    /// consecutive refusals, and the attempts made since backing off.
-    static BACKOFF: std::cell::Cell<((usize, usize, usize), u32, u32)> =
-        const { std::cell::Cell::new(((0, 0, 0), 0, 0)) };
+    /// Per thread: the last [`BACKOFF_SLOTS`] LP structures checked, most recent last.
+    /// #2614: one slot was not enough. A spatial tree alternates between a node LP and
+    /// its retry (more rows and columns), so a single remembered key reset on every
+    /// switch: on the #1858 seed-41 hull model the runs of one key were at most 30
+    /// long, under [`BACKOFF_AFTER`], and 50,624 attempts were all refused.
+    static BACKOFF: std::cell::RefCell<Vec<BackoffSlot>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether the backoff work limit is on (`DISCOPT_FARKAS_EXACT_BACKOFF`, read once;
@@ -1183,26 +1193,35 @@ fn backoff_skips(key: (usize, usize, usize)) -> bool {
         return false;
     }
     BACKOFF.with(|c| {
-        let (k, fails, since) = c.get();
-        if k != key || fails < BACKOFF_AFTER {
+        let mut slots = c.borrow_mut();
+        let Some(slot) = slots.iter_mut().find(|s| s.0 == key) else {
+            return false;
+        };
+        if slot.1 < BACKOFF_AFTER {
             return false;
         }
-        let since = since + 1;
-        c.set((k, fails, since));
-        since % BACKOFF_EVERY != 0
+        slot.2 += 1;
+        slot.2 % BACKOFF_EVERY != 0
     })
 }
 
 fn backoff_record(key: (usize, usize, usize), ok: bool) {
     BACKOFF.with(|c| {
-        let (k, fails, since) = c.get();
+        let mut slots = c.borrow_mut();
+        let mut slot = match slots.iter().position(|s| s.0 == key) {
+            Some(i) => slots.remove(i),
+            None => (key, 0, 0),
+        };
         if ok {
-            c.set((key, 0, 0));
-        } else if k == key {
-            c.set((key, fails.saturating_add(1), since));
+            slot.1 = 0;
+            slot.2 = 0;
         } else {
-            c.set((key, 1, 0));
+            slot.1 = slot.1.saturating_add(1);
         }
+        if slots.len() >= BACKOFF_SLOTS {
+            slots.remove(0);
+        }
+        slots.push(slot);
     });
 }
 
@@ -1304,11 +1323,12 @@ mod tests {
 
     /// #2225: the backoff engages only after `BACKOFF_AFTER` consecutive refusals on
     /// one structure, lets every `BACKOFF_EVERY`-th attempt through, and resets on a
-    /// success or on another structure.
+    /// success. #2614: a check on another structure no longer resets it; only being
+    /// evicted, after `BACKOFF_SLOTS` other structures, does.
     #[test]
     fn exact_backoff_counts_refusals_per_structure_2225() {
         let (a, b) = ((3, 5, 9), (4, 5, 9));
-        backoff_record(b, true); // fresh state on this thread
+        BACKOFF.with(|c| c.borrow_mut().clear()); // fresh state on this thread
         for _ in 0..BACKOFF_AFTER {
             assert!(!backoff_skips(a));
             backoff_record(a, false);
@@ -1324,13 +1344,48 @@ mod tests {
         assert_eq!(ran, 2);
         assert!(!backoff_skips(b), "another structure is not backed off");
         backoff_record(b, false);
-        assert!(!backoff_skips(a), "a different structure reset the run");
+        assert!(
+            backoff_skips(a),
+            "another structure does not reset the run (#2614)"
+        );
+        for i in 0..BACKOFF_SLOTS {
+            backoff_record((100 + i, 1, 1), false);
+        }
+        assert!(!backoff_skips(a), "an evicted structure starts afresh");
         for _ in 0..BACKOFF_AFTER {
             backoff_record(a, false);
         }
         assert!(backoff_skips(a));
         backoff_record(a, true);
         assert!(!backoff_skips(a), "a success resets the run");
+    }
+
+    /// #2614: two structures checked alternately, in runs shorter than
+    /// `BACKOFF_AFTER` (the node LP and its retry, as on the #1858 seed-41 hull
+    /// model), both back off once each has `BACKOFF_AFTER` refusals in total.
+    #[test]
+    fn exact_backoff_survives_alternating_structures_2614() {
+        let (a, b) = ((166, 208, 692), (166, 374, 858));
+        BACKOFF.with(|c| c.borrow_mut().clear());
+        let (mut ran_a, mut ran_b) = (0, 0);
+        for _ in 0..40 {
+            for _ in 0..8 {
+                if !backoff_skips(a) {
+                    ran_a += 1;
+                    backoff_record(a, false);
+                }
+            }
+            for _ in 0..14 {
+                if !backoff_skips(b) {
+                    ran_b += 1;
+                    backoff_record(b, false);
+                }
+            }
+        }
+        // 320 checks of `a`: 32 before backing off, then one in 32 of the other 288.
+        assert_eq!(ran_a, BACKOFF_AFTER + 288 / BACKOFF_EVERY);
+        // 560 checks of `b`: 32, then one in 32 of 528.
+        assert_eq!(ran_b, BACKOFF_AFTER + 528 / BACKOFF_EVERY);
     }
 
     use super::*;

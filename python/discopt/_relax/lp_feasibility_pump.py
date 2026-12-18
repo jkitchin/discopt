@@ -177,6 +177,7 @@ def lp_feasibility_pump(
     from discopt._relax.term_classifier import classify_nonlinear_terms
     from discopt._relax.uniform_relax import RelaxationBuildAborted
     from discopt.solver import _role2_budget
+    from discopt.solvers.milp_highs import HighsUnrepresentableRow
 
     st = stats if stats is not None else {}
     lb = np.asarray(lb, dtype=np.float64)
@@ -241,9 +242,20 @@ def lp_feasibility_pump(
             # entry stopped at its iteration limit on every projection (5 s each),
             # HiGHS solved it in 0.69 s; the pump went from 2 rounds to 7 in 30 s.
             cap = left * _FIRST_ENGINE_SHARE if revised and engine is not engines[-1] else left
-            res = MilpRelaxationModel(c, A, b, bounds, integrality=None).solve(
-                time_limit=cap if math.isfinite(cap) else None, backend=engine
-            )
+            try:
+                res = MilpRelaxationModel(c, A, b, bounds, integrality=None).solve(
+                    time_limit=cap if math.isfinite(cap) else None, backend=engine
+                )
+            except HighsUnrepresentableRow as exc:
+                # #2614: HiGHS refuses a row it would silently drop a term of (a hull
+                # eps-perspective row puts 1e-8 next to an open column). The same LP
+                # stands on every projection, so the engine is dropped for the pump;
+                # the refusal is logged, not hidden, and the point the pump returns
+                # is verified on the model either way.
+                logger.debug("LP pump: %s refused the projection LP: %s", engine, exc)
+                st["engines_refused"] = st.get("engines_refused", 0) + 1
+                engines.remove(engine)
+                continue
             if res.x is not None and np.ndim(res.x) == 1:
                 return np.asarray(res.x, dtype=np.float64)
             if revised and res.status in ("time_limit", "iteration_limit") and len(engines) > 1:

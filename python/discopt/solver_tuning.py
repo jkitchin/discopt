@@ -1471,6 +1471,27 @@ class SolverTuning:
     arm's: clay0303 certified 28351.42 against the optimum 26669.11 (#2088), which
     ON certifies correctly. Audit row in ``docs/dev/flag-retirement-audit.md``."""
 
+    hull_homogenize_convex: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_HULL_HOMOGENIZE_CONVEX", default=False)
+    )
+    """Give a convex polynomial disjunct row the homogenized perspective too, when the
+    hull lowering is not certified convex (``DISCOPT_HULL_HOMOGENIZE_CONVEX``, #2614;
+    bound-changing on the ``"hull"`` route).
+
+    ``hull_exact_perspective`` homogenizes nonconvex polynomial rows only; a convex
+    one the cone does not take (``x0^2 + x2^2 - 1.43 x1 <= 1.04``: ``x1`` has no
+    square) keeps the eps-perspective ``yhat g(v / yhat)``, whose ``v / yhat`` reaches
+    ``ub / eps``. That is the row's convex hull and can keep an all-convex lowering on
+    the convex route. A lowering with any row or objective not certified convex goes
+    to the spatial kernel whatever is done with its convex rows, and there the
+    eps-perspective's
+    McCormick rows carry coefficients near ``1e16`` (the #1858 seed-41 model: node LPs
+    the dual simplex leaves undecided, 50,623 refused exact Farkas checks in 743
+    nodes). With this on, a hull lowering that gave a convex polynomial row the
+    eps-perspective and is not certified convex as a whole (``_lowered_convex``: a
+    nonlinear row or the objective unproven) is redone with those rows homogenized
+    (``_homogenized_hull_row``). A lowering certified convex is kept as it is."""
+
     hull_exact_perspective: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_HULL_EXACT_PERSPECTIVE", default=True)
     )
