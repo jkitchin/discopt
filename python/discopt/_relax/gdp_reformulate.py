@@ -16,10 +16,11 @@ original model is returned unchanged (zero overhead).
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import warnings
 from collections.abc import Callable
-from typing import Any, NamedTuple, Optional, cast
+from typing import Any, NamedTuple, Optional, Union, cast
 
 import numpy as np
 
@@ -189,6 +190,118 @@ def reformulate_gdp(
         constraints. If no GDP constraints exist, returns the original
         model unchanged.
     """
+    kw = dict(respect_disjunction_methods=respect_disjunction_methods, fbbt_deadline=fbbt_deadline)
+    lifted: set[str] = set()
+    token = _LIFTED_RATIO.set(lifted)
+    try:
+        attempt = _buffered_pass(lambda: _reformulate_gdp_passes(model, method, **kw))
+    finally:
+        _LIFTED_RATIO.reset(token)
+    if not isinstance(attempt, _HullLiftNestedConflict):
+        return attempt
+    # #2614 review: a nested child's lifted row (DISCOPT_HULL_LIFT_NONCONVEX, an
+    # optional form) reads a selector a sibling of its parent also reads, so the
+    # parent cannot keep it. Lower again with the lift declined in nested children:
+    # their rows get the eps-perspective, which the parent re-hulls as before.
+    nested_token = _LIFT_IN_NESTED.set(False)
+    try:
+        return _reformulate_gdp_passes(model, method, **kw)
+    finally:
+        _LIFT_IN_NESTED.reset(nested_token)
+
+
+#: #2614: the process-wide lowering counters a discarded pass must not count.
+def _hull_stats_dicts() -> tuple[dict[str, int], ...]:
+    return (_HULL_CONVEX_STATS, _HULL_LIFT_STATS, _HULL_EXACT_STATS)
+
+
+def _buffered_pass(run: Callable[[], Model]) -> Union[Model, "_HullLiftNestedConflict"]:
+    """Run one lowering with its warnings held back and its counters snapshotted.
+
+    The lowering's warnings are re-emitted and its counts kept when it returns a
+    model; on a :class:`_HullLiftNestedConflict` both are discarded (the caller lowers
+    again) and the conflict is returned. Any other exception propagates after its
+    warnings are re-emitted, so a refusal still reads as before.
+    """
+    snap = [dict(d) for d in _hull_stats_dicts()]
+    with warnings.catch_warnings(record=True) as held:
+        warnings.simplefilter("always")
+        try:
+            out: Union[Model, _HullLiftNestedConflict] = run()
+        except _HullLiftNestedConflict as exc:
+            out = exc
+        except BaseException:
+            caught = list(held)
+            held.clear()
+            _reemit(caught)
+            raise
+    caught = list(held)
+    if isinstance(out, _HullLiftNestedConflict):
+        for d, before in zip(_hull_stats_dicts(), snap):
+            d.clear()
+            d.update(before)
+        return out
+    _reemit(caught)
+    return out
+
+
+def _reemit(caught: list) -> None:
+    for w in caught:
+        warnings.warn_explicit(w.message, w.category, w.filename, w.lineno, source=w.source)
+
+
+def _reformulate_gdp_passes(model: Model, method: str, **kw: Any) -> Model:
+    """One or two lowering passes (#2614): the second, with convex polynomial rows
+    homogenized, replaces the first when that one is not certified convex. The first
+    pass's warnings and counters are kept only if it is the one returned."""
+    seen: list[int] = [0]
+
+    def first() -> Model:
+        token = _CONVEX_EPS_ROWS.set(seen)
+        try:
+            return _reformulate_gdp_body(model, method, **kw)
+        finally:
+            _CONVEX_EPS_ROWS.reset(token)
+
+    if not _hull_homogenize_convex_enabled():
+        return first()
+    snap = [dict(d) for d in _hull_stats_dicts()]
+    with warnings.catch_warnings(record=True) as held:
+        warnings.simplefilter("always")
+        out = first()
+    caught = list(held)
+    # #2614: a convex polynomial row kept the eps-perspective (its convex hull, for
+    # the convex route); if the lowering cannot take that route anyway, lower again
+    # with such rows homogenized (``DISCOPT_HULL_HOMOGENIZE_CONVEX``).
+    if not seen[0]:
+        _reemit(caught)
+        return out
+    if _lowered_convex(out):
+        _reemit(caught)
+        _HULL_CONVEX_STATS["kept_convex"] += 1
+        return out
+    # The first pass is discarded: its warnings and counts with it. (Both passes
+    # share ``fbbt_deadline``, the caller's absolute wall budget for the lowering.)
+    for d, before in zip(_hull_stats_dicts(), snap):
+        d.clear()
+        d.update(before)
+    _HULL_CONVEX_STATS["homogenize"] += 1
+    token2 = _HOMOGENIZE_CONVEX.set(True)
+    try:
+        return _reformulate_gdp_body(model, method, **kw)
+    finally:
+        _HOMOGENIZE_CONVEX.reset(token2)
+
+
+def _reformulate_gdp_body(
+    model: Model,
+    method: str = "big-m",
+    *,
+    respect_disjunction_methods: bool = True,
+    fbbt_deadline: Optional[float] = None,
+) -> Model:
+    """The body of :func:`reformulate_gdp` (#2614 split it out so the wrapper can
+    decide, once per call, whether convex polynomial hull rows are homogenized)."""
     _require_reformulation_method(method, "GDP reformulation method")
     has_gdp = any(
         isinstance(
@@ -3013,6 +3126,7 @@ def _reformulate_disjunction_hull(
     child_ratio: set[str] = set()
     conic = _hull_conic_quadratic_enabled()
     exact_persp = _hull_exact_perspective_enabled()
+    lift_nonconvex = _hull_lift_nonconvex_enabled()
     for k, disjunct in enumerate(dc.disjuncts):
         rows_k: list[Constraint] = []
         local_k: dict[str, Variable] = {}
@@ -3204,6 +3318,15 @@ def _reformulate_disjunction_hull(
                 # A child's lifted-perspective row whose locals are not all disjunct
                 # k's own (one is shared with a sibling): re-hulling it would scale
                 # its ratio column as a quantity, so refuse rather than guess.
+                lifted_by_choice = _LIFTED_RATIO.get()
+                if lifted_by_choice is not None and con_vars & child_ratio <= lifted_by_choice:
+                    # #2614 review: the row was lifted by DISCOPT_HULL_LIFT_NONCONVEX,
+                    # an optional form; reformulate_gdp lowers again without it.
+                    raise _HullLiftNestedConflict(
+                        f"GDP hull reformulation of disjunction {prefix!r}: a nested "
+                        "lifted row (DISCOPT_HULL_LIFT_NONCONVEX) reads "
+                        f"{sorted(con_vars - set(local[k]))}, not local to disjunct {k}"
+                    )
                 raise HullPerspectiveOriginError(
                     f"GDP hull reformulation of disjunction {prefix!r}: a nested "
                     f"disjunction's eps-free lifted perspective row uses "
@@ -3238,7 +3361,11 @@ def _reformulate_disjunction_hull(
                 exact_persp
                 and (
                     homog := _homogenized_hull_row(
-                        con, y_k, {**{n: disagg[k][n] for n in all_vars}, **local[k]}, model
+                        con,
+                        y_k,
+                        {**{n: disagg[k][n] for n in all_vars}, **local[k]},
+                        model,
+                        allow_convex=_HOMOGENIZE_CONVEX.get(),
                     )
                 )
                 is not None
@@ -3280,15 +3407,8 @@ def _reformulate_disjunction_hull(
                 # 3.86e-09 (the on disjunct). Shrinking eps does not help --
                 # the model is still exactly infeasible at eps = 1e-14 -- which is
                 # why only cancelling the terms, not making them small, fixes it.
-                try:
-                    g0 = _body_at_zero(con.body, zero_vars) - float(np.max(con.rhs))
-                    g0_live = _parametric_body_at_zero(con.body, zero_vars)
-                except HullPerspectiveOriginError as origin_exc:
-                    # #1917: g(0) is not finite, so the eps-perspective cannot cancel
-                    # its residual. The eps-free lifted perspective needs no g(0);
-                    # it is used when g is bounded on the disjunct's own box, and the
-                    # refusal stands otherwise (_origin_free_hull_row).
-                    hull_body, rhs_expr = _origin_free_hull_row(
+                lifted = (
+                    _lifted_nonconvex_hull_row(
                         con,
                         y_k,
                         [*((n, disagg[k][n]) for n in all_vars), *local[k].items()],
@@ -3298,12 +3418,42 @@ def _reformulate_disjunction_hull(
                         f"{prefix}_{k}",
                         new_vars,
                         new_cons,
-                        origin_exc,
                     )
+                    if lift_nonconvex and (ratio_cols is None or _LIFT_IN_NESTED.get())
+                    else None
+                )
+                if lifted is not None:
+                    # #2614 (DISCOPT_HULL_LIFT_NONCONVEX): a non-polynomial row the
+                    # detector does not prove convex gets the eps-free lifted
+                    # perspective -- no 1/yhat, no eps (_lifted_nonconvex_hull_row).
+                    hull_body, rhs_expr = lifted
                     g0_live = None
                     origin_free = True
                 else:
                     origin_free = False
+                if not origin_free:
+                    try:
+                        g0 = _body_at_zero(con.body, zero_vars) - float(np.max(con.rhs))
+                        g0_live = _parametric_body_at_zero(con.body, zero_vars)
+                    except HullPerspectiveOriginError as origin_exc:
+                        # #1917: g(0) is not finite, so the eps-perspective cannot cancel
+                        # its residual. The eps-free lifted perspective needs no g(0);
+                        # it is used when g is bounded on the disjunct's own box, and the
+                        # refusal stands otherwise (_origin_free_hull_row).
+                        hull_body, rhs_expr = _origin_free_hull_row(
+                            con,
+                            y_k,
+                            [*((n, disagg[k][n]) for n in all_vars), *local[k].items()],
+                            disjunct_bounds[k],
+                            origin_ratio[k],
+                            model,
+                            f"{prefix}_{k}",
+                            new_vars,
+                            new_cons,
+                            origin_exc,
+                        )
+                        g0_live = None
+                        origin_free = True
                 if not origin_free:
                     y_clamp = _wrap(1.0 - eps) * y_k + _wrap(eps)
                     persp_map = {vname: disagg[k][vname] / y_clamp for vname in all_vars}
@@ -3580,6 +3730,75 @@ def _origin_free_hull_row(
     return g_t * y_k, _wrap(con.rhs) * y_k
 
 
+#: #2614: lifted-perspective rows (``DISCOPT_HULL_LIFT_NONCONVEX``): rows lifted, and
+#: rows whose enclosure on the disjunct box was not finite (eps-perspective kept).
+_HULL_LIFT_STATS: dict[str, int] = {"lifted": 0, "declined_unbounded": 0}
+
+
+def _lifted_nonconvex_hull_row(
+    con: Constraint,
+    y_k: Expression,
+    owned: list[tuple[str, Variable]],
+    bounds_k: dict[str, tuple[float, float]],
+    cache: dict[str, Variable],
+    model: Model,
+    stem: str,
+    new_vars: list[Variable],
+    new_cons: list[Constraint],
+) -> Optional[tuple[Expression, Expression]]:
+    """#2614: the eps-free lifted perspective for a nonlinear row the convexity detector
+    does not prove convex, or ``None`` (the caller keeps the eps-perspective).
+
+    Called only for rows :func:`_homogenized_hull_row` did not take (not a polynomial),
+    so this is the non-polynomial counterpart of ``DISCOPT_HULL_EXACT_PERSPECTIVE``: the
+    row becomes ``y_k * g(t) <sense> y_k * rhs`` with ``v - y_k * t = 0`` and ``t`` in the
+    disjunct's own box (:func:`_origin_free_hull_row`, exact at ``y_k`` in ``{0, 1}``,
+    the perspective at fractional ``y_k``).
+
+    **Why.** The eps-perspective's ``1 / ((1 - eps) y_k + eps)`` is ``1e8`` when the
+    disjunct is off, and its square ``1e16``; on the spatial kernel those fixed columns
+    keep the node LPs' Farkas rays from certifying (the #1858 battery seed 114 under
+    ``DISCOPT_HULL_HOMOGENIZE_CONVEX``: infeasible node LPs left undecided, the bound
+    stuck at -0.76 against the optimum 1.194). A row the detector proves convex keeps
+    the eps-perspective, which stays convex: the retired
+    ``DISCOPT_HULL_LIFTED_PERSPECTIVE`` lifted those too and lost GDPlib
+    ``eight_process``'s certificates on its convex ``exp`` rows.
+
+    ``None`` too when ``g`` has no finite enclosure on the disjunct's box, where the
+    lifted relaxation would be unbounded (counted in ``_HULL_LIFT_STATS``).
+    """
+    from discopt._relax.convexity import classify_constraint
+
+    if classify_constraint(con, model):
+        return None
+    marker = HullPerspectiveOriginError(
+        "#2614 DISCOPT_HULL_LIFT_NONCONVEX: a nonconvex non-polynomial row"
+    )
+    before = set(cache)
+    try:
+        out = _origin_free_hull_row(
+            con, y_k, owned, bounds_k, cache, model, stem, new_vars, new_cons, marker
+        )
+    except HullPerspectiveOriginError as exc:
+        if exc.__cause__ is not marker:
+            raise
+        _HULL_LIFT_STATS["declined_unbounded"] += 1
+        return None
+    _HULL_LIFT_STATS["lifted"] += 1
+    made = _LIFTED_RATIO.get()
+    if made is not None:
+        made.update(cache[n].name for n in set(cache) - before)
+    return out
+
+
+def _hull_lift_nonconvex_enabled() -> bool:
+    """Do nonconvex non-polynomial hull rows get the eps-free lifted perspective?
+    (``DISCOPT_HULL_LIFT_NONCONVEX``, #2614; see ``SolverTuning``.)"""
+    from discopt.solver_tuning import current as _tuning
+
+    return bool(_tuning().hull_lift_nonconvex)
+
+
 def _hull_conic_quadratic_enabled() -> bool:
     """Is the cone hull of separable convex quadratic rows on?
     (``DISCOPT_HULL_CONIC_QUADRATIC``, default ON since the #1917 panel; ``=0`` opts out)."""
@@ -3594,6 +3813,71 @@ def _hull_exact_perspective_enabled() -> bool:
     from discopt.solver_tuning import current as _tuning
 
     return bool(_tuning().hull_exact_perspective)
+
+
+def _hull_homogenize_convex_enabled() -> bool:
+    """Do convex polynomial hull rows get the homogenized perspective when the declared
+    GDP is not convex? (``DISCOPT_HULL_HOMOGENIZE_CONVEX``, #2614; see
+    ``SolverTuning``.)"""
+    from discopt.solver_tuning import current as _tuning
+
+    return bool(_tuning().hull_homogenize_convex)
+
+
+#: #2614: may a nested child lift a row (``DISCOPT_HULL_LIFT_NONCONVEX``)? Set
+#: ``False`` by :func:`reformulate_gdp`'s retry after a :class:`_HullLiftNestedConflict`.
+_LIFT_IN_NESTED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_LIFT_IN_NESTED", default=True
+)
+
+#: #2614: names of the ratio columns the optional lift made in this lowering (the
+#: mandatory origin-free rows of #1917 are not in it). ``None`` outside.
+_LIFTED_RATIO: contextvars.ContextVar[Optional[set[str]]] = contextvars.ContextVar(
+    "_LIFTED_RATIO", default=None
+)
+
+
+#: #2614: whether this lowering gives convex polynomial disjunct rows the homogenized
+#: perspective too (set by :func:`reformulate_gdp`'s second pass). ``False`` outside.
+_HOMOGENIZE_CONVEX: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_HOMOGENIZE_CONVEX", default=False
+)
+
+#: #2614: per lowering pass, how many convex polynomial rows were declined by
+#: :func:`_homogenized_hull_row` (and so got the eps-perspective). ``None`` outside.
+_CONVEX_EPS_ROWS: contextvars.ContextVar[Optional[list[int]]] = contextvars.ContextVar(
+    "_CONVEX_EPS_ROWS", default=None
+)
+
+#: #2614: lowerings by verdict (CLAUDE.md section 6: a run can prove the branch
+#: fired). ``homogenize``: the lowering was not certified convex, so it was redone
+#: with convex polynomial rows homogenized (``convex_rows`` of them); ``kept_convex``:
+#: it was, so they kept the eps-perspective. Cumulative over the process.
+_HULL_CONVEX_STATS: dict[str, int] = {"homogenize": 0, "kept_convex": 0, "convex_rows": 0}
+
+
+def _lowered_convex(model: Model) -> bool:
+    """Is every nonlinear row and the objective of the lowered ``model`` certified
+    convex? (#2614) Only then can it take the convex route, where the eps-perspective
+    of a convex row (its exact convex hull, solved by NLPs) is the better lowering;
+    otherwise it goes to the spatial kernel, which relaxes ``v / yhat`` over
+    ``[lb / eps, ub / eps]``."""
+    from discopt._relax.convexity import classify_constraint, classify_expr
+    from discopt._relax.convexity.lattice import Curvature
+    from discopt.modeling.core import ObjectiveSense
+
+    cache: dict = {}
+    for c in model._constraints:
+        if not isinstance(c, Constraint):
+            return False
+        if not _is_linear(c.body) and not classify_constraint(c, model, cache):
+            return False
+    obj = model._objective
+    if obj is None or _is_linear(obj.expression):
+        return True
+    curv = classify_expr(obj.expression, model, cache)
+    want = Curvature.CONVEX if obj.sense == ObjectiveSense.MINIMIZE else Curvature.CONCAVE
+    return curv in (want, Curvature.AFFINE)
 
 
 #: #2142: what the homogenized perspective did, per lowering row (CLAUDE.md §6: a run
@@ -3691,6 +3975,8 @@ def _homogenized_hull_row(
     y_k: Expression,
     copies: dict[str, Variable],
     model: Model,
+    *,
+    allow_convex: bool = False,
 ) -> Optional[tuple[Expression, Expression]]:
     """#2142: the homogenized perspective of a nonconvex polynomial disjunct row.
 
@@ -3721,8 +4007,12 @@ def _homogenized_hull_row(
         return None
     from discopt._relax.convexity import classify_constraint
 
-    if classify_constraint(con, model):
+    convex_row = bool(classify_constraint(con, model))
+    if convex_row and not allow_convex:
         _HULL_EXACT_STATS["convex"] += 1
+        declined = _CONVEX_EPS_ROWS.get()
+        if declined is not None:
+            declined[0] += 1
         return None
     # d >= 1: a row that cancels to a constant still needs ``c y <sense> rhs y`` so it
     # reads 0 <sense> 0 when the disjunct is off.
@@ -3735,7 +4025,10 @@ def _homogenized_hull_row(
         for f in factors[1:]:
             term = term * f
         body = body + _wrap(c) * term
-    _HULL_EXACT_STATS["homogenized"] += 1
+    if convex_row:
+        _HULL_CONVEX_STATS["convex_rows"] += 1
+    else:
+        _HULL_EXACT_STATS["homogenized"] += 1
     return body, _wrap(float(rhs_arr.ravel()[0])) * _y_power(y_k, d)
 
 
@@ -3987,6 +4280,13 @@ class HullPerspectiveOriginError(ValueError):
     Raised by :func:`_body_at_zero`. See its docstring for why this is a refusal
     rather than a fallback value.
     """
+
+
+class _HullLiftNestedConflict(HullPerspectiveOriginError):
+    """#2614 review: a nested child's row lifted by ``DISCOPT_HULL_LIFT_NONCONVEX``
+    reads a variable that is not local to its parent's disjunct (a sibling reads the
+    child's selector), so the parent cannot keep it. Internal: :func:`reformulate_gdp`
+    catches it and lowers again with the lift declined in nested children."""
 
 
 class HullOriginCollectionError(HullPerspectiveOriginError):

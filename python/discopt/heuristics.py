@@ -900,7 +900,29 @@ def lp_dive(
     at its next OBBT LP, node or completion attempt (:func:`discopt._lp_dive.search`);
     the solve sets it when the dive runs beside the heuristics-first phase and the
     phase found a point first.
+
+    A model with disjunctive, indicator or logical constraints is dived on its big-M
+    lowering (the node LP is built from algebraic rows only); the declared variables
+    are a prefix of the lowering's, so the point is cut back to them and verified on
+    the declared model with its logic.
     """
+    from discopt.validation.feasibility import has_declared_logic
+
+    if has_declared_logic(model):
+        return _lp_dive_lowered(
+            model,
+            start=start,
+            incumbent=incumbent,
+            time_limit=time_limit,
+            deterministic=deterministic,
+            seed=seed,
+            threads=threads,
+            obbt_share=obbt_share,
+            obbt_rounds=obbt_rounds,
+            nlp_cap=nlp_cap,
+            stop=stop,
+            **options,
+        )
     run = _Run(model, "lp_dive", start, time_limit, deterministic, options, need_start=False)
     from discopt import _lp_dive
     from discopt._optional_highs import highs_available
@@ -1004,6 +1026,36 @@ def lp_dive(
         res.stats = {**run.stats, "wall": time.perf_counter() - run.t0}
         return res
     return run.finish(found, reason_if_none=str(run.stats.get("reason", "no point")))
+
+
+def _lp_dive_lowered(model, *, time_limit: Optional[float], **kwargs) -> HeuristicResult:
+    """:func:`lp_dive` on the big-M lowering of a model that declares logic.
+
+    The node LP (``MccormickLPRelaxer``) reads algebraic rows only and raised
+    ``AttributeError`` on a ``_DisjunctiveConstraint``; inside a solve the
+    heuristics-first phase logged that and lost the dive on every GDP model (#2614).
+    The lowering is the solver's own ``gdp.bigm`` on a clone, so ``model`` is not
+    changed; its time counts against ``time_limit``. A lowering that refuses raises,
+    as it would for the solve.
+    """
+    import discopt.transformations as dt
+
+    t0 = time.perf_counter()
+    low = dt.create_using("gdp.bigm", model)
+    n = _n_vars(model)
+    if [v.name for v in low._variables[: len(model._variables)]] != [
+        v.name for v in model._variables
+    ]:
+        raise AssertionError("gdp.bigm lowering reordered the declared variables")
+    left = None if time_limit is None else float(time_limit) - (time.perf_counter() - t0)
+    if left is not None and left <= 0.0:
+        return _finish(model, "lp_dive", None, t0, {"lowered": "big-m"}, t0)
+    r = lp_dive(low, time_limit=left, **kwargs)
+    stats = {**r.stats, "lowered": "big-m"}
+    if r.status != "found":
+        return HeuristicResult("lp_dive", r.status, reason=r.reason, stats=stats)
+    assert r.x_flat is not None
+    return _finish(model, "lp_dive", r.x_flat[:n], t0, stats, None)
 
 
 def _diving(mode: str, model, start, time_limit, deterministic, options) -> HeuristicResult:
