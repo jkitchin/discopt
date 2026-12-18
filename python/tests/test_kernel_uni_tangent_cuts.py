@@ -49,8 +49,10 @@ def test_flag_default_on(monkeypatch):
 def test_tangent_cuts_keep_the_optimum_and_cut_nodes(monkeypatch):
     off = _solve(monkeypatch, "0")
     on = _solve(monkeypatch, "1")
-    assert off.solver_stats["tree/cuts_added"] == 0
-    assert on.solver_stats["tree/cuts_added"] > 0
+    # The tangents are counted apart from the convex forms' cuts.
+    assert off.solver_stats["tree/uni_cuts_added"] == 0
+    assert on.solver_stats["tree/uni_cuts_added"] > 0
+    assert on.solver_stats["tree/uni_cut_rounds"] > 0
     assert on.objective == pytest.approx(off.objective, abs=1e-6, rel=1e-4)
     # Certificate invariant: bound <= incumbent (min sense).
     for r in (off, on):
