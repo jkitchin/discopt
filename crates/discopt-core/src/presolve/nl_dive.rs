@@ -599,6 +599,134 @@ pub fn nl_dive(
     (leaves, stats)
 }
 
+/// Counters of one [`lock_fixings`] call.
+#[derive(Debug, Clone, Default)]
+pub struct LockFixStats {
+    /// Fixings kept in the returned box (dropped ones not counted).
+    pub fixed: usize,
+    /// Columns skipped because propagation had already fixed them.
+    pub already_fixed: usize,
+    /// Incremental propagation calls after a fixing.
+    pub propagations: usize,
+    /// Fixings whose value propagation refuted, retried at the other value.
+    pub flips: usize,
+    /// Unpropagated fixings undone by a refutation (back to the last propagated box).
+    pub dropped: usize,
+    /// Row visits over all propagation calls.
+    pub row_visits: usize,
+    /// Both values of a column were refuted (or the root box): no box is returned.
+    pub cutoff: bool,
+    /// The deadline stopped the loop; the box so far is returned.
+    pub timed_out: bool,
+}
+
+/// The fixing loop of SCIP's `locks` heuristic (#2492), over the expression DAG.
+///
+/// Derived from `SCIPapplyLockFixings` in SCIP's `src/scip/heur_locks.c` (SCIP
+/// Optimization Suite 10, Copyright (c) 2002-2026 Zuse Institute Berlin, Apache
+/// License 2.0; see `THIRD_PARTY_NOTICES.md`): the loop was written after reading that
+/// function; no code was copied. The caller chooses the order and the values (SCIP:
+/// binaries by descending lock count, each to the side with fewer locks); this fixes
+/// `cols[k]` to `values[k]` in turn, skipping a column propagation already fixed, and
+/// when `propagate[k]` holds propagates from the fixings made since the last
+/// propagation, with the worklist FBBT of [`Propagator`]. A refuted fixing goes back
+/// to the last propagated box, which undoes the fixings not yet propagated (SCIP
+/// backtracks its probing node the same way), and tries the column's other bound
+/// once; if that is refuted too the loop stops with no box (SCIP's dead end).
+/// Fixings left unpropagated at the end are propagated once.
+///
+/// Differences from SCIP: propagation runs to a fixpoint (or `max_row_visits` /
+/// `deadline`), where SCIP's probing takes at most `maxproprounds` (2) rounds; the
+/// lock counts are not updated as rows become redundant (the caller's order is
+/// static).
+///
+/// Soundness: a returned box only lost points that violate a row under the fixings
+/// it holds; it is a candidate for a completion NLP, never a bound.
+pub fn lock_fixings(
+    model: &ModelRepr,
+    seed: Vec<Interval>,
+    cols: &[usize],
+    values: &[f64],
+    propagate: &[bool],
+    max_row_visits: usize,
+    deadline: Option<Instant>,
+) -> (Option<Vec<Interval>>, LockFixStats) {
+    let mut out = LockFixStats::default();
+    let mut st = NlDiveStats::default();
+    let mut prop = Propagator::new(model);
+    let mut b = seed;
+    let done = |st: &NlDiveStats, out: &mut LockFixStats| out.row_visits = st.row_visits;
+    if !prop.propagate_until(&mut b, None, &mut st, max_row_visits, deadline) {
+        out.cutoff = true;
+        done(&st, &mut out);
+        return (None, out);
+    }
+    let mut snap = b.clone();
+    let mut pending: Vec<usize> = Vec::new();
+    for (k, &j) in cols.iter().enumerate() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            out.timed_out = true;
+            break;
+        }
+        if j >= b.len() || b[j].hi - b[j].lo < 0.5 {
+            out.already_fixed += 1;
+            continue;
+        }
+        let v = values
+            .get(k)
+            .copied()
+            .unwrap_or(b[j].lo)
+            .clamp(b[j].lo, b[j].hi);
+        b[j] = Interval::new(v, v);
+        out.fixed += 1;
+        pending.push(j);
+        if !propagate.get(k).copied().unwrap_or(true) {
+            continue;
+        }
+        out.propagations += 1;
+        if prop.propagate_until(&mut b, Some(&pending), &mut st, max_row_visits, deadline) {
+            snap.clone_from(&b);
+            pending.clear();
+            continue;
+        }
+        // Back to the last propagated box: the unpropagated fixings go with it.
+        out.dropped += pending.len() - 1;
+        out.fixed -= pending.len();
+        pending.clear();
+        b.clone_from(&snap);
+        let (lo, hi) = (snap[j].lo, snap[j].hi);
+        let w = if (v - lo).abs() <= (hi - v).abs() {
+            hi
+        } else {
+            lo
+        };
+        if (w - v).abs() < 0.5 {
+            out.cutoff = true;
+            done(&st, &mut out);
+            return (None, out);
+        }
+        b[j] = Interval::new(w, w);
+        out.flips += 1;
+        out.propagations += 1;
+        if !prop.propagate_until(&mut b, Some(&[j]), &mut st, max_row_visits, deadline) {
+            out.cutoff = true;
+            done(&st, &mut out);
+            return (None, out);
+        }
+        out.fixed += 1;
+        snap.clone_from(&b);
+    }
+    if !pending.is_empty()
+        && !prop.propagate_until(&mut b, Some(&pending), &mut st, max_row_visits, deadline)
+    {
+        out.cutoff = true;
+        done(&st, &mut out);
+        return (None, out);
+    }
+    done(&st, &mut out);
+    (Some(b), out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,6 +824,55 @@ mod tests {
             .iter()
             .map(|v| Interval::new(v.lb[0], v.ub[0]))
             .collect()
+    }
+
+    fn toy_box(p_hi: f64) -> (ModelRepr, Vec<Interval>) {
+        let m = toy();
+        let mut b = seed(&m);
+        b[0] = Interval::new(1.0, p_hi);
+        b[1] = Interval::new(1.0, p_hi);
+        (m, b)
+    }
+
+    #[test]
+    fn test_2492_lock_fixings_fixes_in_order() {
+        // z0 = 1, z1 = 0 needs p0^2 - p1^2 = 15 (p0 = 4, p1 = 1): live.
+        let (m, b) = toy_box(4.0);
+        let (bx, st) = lock_fixings(&m, b, &[2, 3], &[1.0, 0.0], &[true, true], 200_000, None);
+        let bx = bx.expect("live assignment");
+        assert_eq!(
+            (bx[2].lo, bx[2].hi, bx[3].lo, bx[3].hi),
+            (1.0, 1.0, 0.0, 0.0),
+            "{st:?}"
+        );
+        assert!(!st.cutoff && st.flips == 0 && st.fixed == 2, "{st:?}");
+        assert!(bx[0].lo >= 3.9, "propagation pushed p0 up: {:?}", bx[0]);
+    }
+
+    #[test]
+    fn test_2492_lock_fixings_flips_and_drops_unpropagated() {
+        // p in [1, 2.5]: p0^2 - p1^2 in [-5.25, 5.25]. z0 = 1 is left unpropagated, then
+        // z1 = 0 gives 15: refuted. The loop returns to the root box (z0's fixing is
+        // dropped) and fixes z1 = 1, which is live.
+        let (m, b) = toy_box(2.5);
+        let (bx, st) = lock_fixings(&m, b, &[2, 3], &[1.0, 0.0], &[false, true], 200_000, None);
+        let bx = bx.expect("z1 = 1 is live");
+        assert_eq!((bx[3].lo, bx[3].hi), (1.0, 1.0), "{st:?}");
+        assert!(
+            bx[2].hi > bx[2].lo,
+            "z0's unpropagated fixing was dropped: {:?}",
+            bx[2]
+        );
+        assert_eq!((st.flips, st.dropped, st.fixed), (1, 1, 1), "{st:?}");
+    }
+
+    #[test]
+    fn test_2492_lock_fixings_dead_end_returns_no_box() {
+        // p in [1, 2]: every (z0, z1) needs a value outside [-3, 3], so no box comes
+        // back (here the root propagation already proves it, with integral snapping).
+        let (m, b) = toy_box(2.0);
+        let (bx, st) = lock_fixings(&m, b, &[2, 3], &[0.0, 0.0], &[true, true], 200_000, None);
+        assert!(bx.is_none() && st.cutoff, "{st:?}");
     }
 
     #[test]

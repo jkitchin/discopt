@@ -23933,3 +23933,85 @@ Found here on the probe models above, and fixed the same way on main by
 the result intersected per column; sound because the DAG FBBT narrows only
 size-1 blocks backward, C-31). This branch keeps main's fix and adds a
 test on an array model without SOS rows.
+
+## 172. #2492 class A: SCIP's locks heuristic and DAG refutation in subnlp (2026-12-18)
+
+Class A of #2492 is the instances where the phase finds no integer assignment that
+completes. Nine of its 15 had no point in a 30 s solve: gastrans582 x5,
+crudeoil_li05, gabriel09, nuclear25a and portfol_robust200_03.
+
+### 172.1 Entry experiments
+
+- Each of the LP pump's assignments was fixed in SCIP 10 as ground truth. Of 7
+  that SCIP proves infeasible, the Rust DAG FBBT (`ModelRepr.propagate_box`)
+  refutes 4 in 6-18 ms, where `subnlp` had spent 2.7-10 s on each. It refutes
+  none of the 9 that complete. 6 assignments (nuclear25a, nuclear14b) are
+  undecided even by SCIP.
+- SCIP seed study (`randomseedshift` 0-4, 30 s):
+  - crudeoil_li05 is found 2/5 and nuclear25a 1/5. SCIP's default-seed points
+    there are luck, not a target.
+  - portfol_robust200_03 is found 5/5 by `locks` in 0.74-0.80 s, and gabriel09
+    4/5 by `locks` in 3-4 s.
+  - gastrans582 cold13 and mild10 are found 5/5 by tree heuristics in 5-13 s
+    (#2595).
+- SCIP's locks plus its sub-NLP alone, presolve on/off: portfol 0.39/0.24 s,
+  gabriel09 3.07/0.87 s.
+
+### 172.2 Change
+
+- `heuristics.locks`, `_relax/locks_heuristic.py`: SCIP 10.0.2's `heur_locks.c`
+  (order, value rule, 65 % fixing rate, seed 73) over a Rust fixing loop
+  (`nl_dive.rs` `lock_fixings`: incremental worklist FBBT after each locked
+  fixing, one flip on a refutation). It is completed by `subnlp` on the
+  propagated box.
+- Standalone at 15 s it finds verified points on:
+  - gabriel09, in 1.98 s (a Python prototype took 9.5 s, 7.45 s of it
+    propagation);
+  - portfol_robust200_03, 2.72 s;
+  - transswitch0039r, 3.51 s;
+  - crudeoil_lee3_07.
+
+  Elsewhere it ends in a propagation cutoff in under 0.4 s, except:
+  - nuclear14a and nuclear25a, where the fixing loop alone takes 6.7-7.6 s;
+  - nuclear14b, where the completion NLP hits its iteration limit.
+- It is first in the heuristics-first phase, on 0.4 of it.
+- `subnlp`'s DAG refutation (`DISCOPT_SUBNLP_DAG_REFUTE`, section 172.3) uses a
+  bound-free repr cached per model (`_repr_cache.box_query_model_repr`).
+
+### 172.3 Measurements and verdicts
+
+**Locks panel.** In-repo corpus plus the 15 class-A instances: 89 instances,
+30 s, one rep.
+- Cert-clean: 0 problems, certified 61 = 61.
+- Points 77 -> 78.
+- Wall 1005 vs 1007 s (sd of the per-instance difference 0.43 s).
+
+**Locks 3-rep recheck.**
+- gabriel09: 3/3 vs 0/3.
+- nuclear14b: better 3/3.
+- hda: worse 3/3, from about 2.4 s spent on a completion that fails.
+
+**Verdict on locks:** graduated, default ON.
+
+**DAG refutation panel.** Same 89 instances.
+- Cert-clean.
+- Certified 60 -> 61 (gastrans582_cold13).
+- Points 77 -> 79.
+
+**DAG refutation 3-rep recheck.** Load 3-5, so its point counts are
+contaminated. Its feasibility findings are not:
+- With the refuter ON, bchoco07's in-solve `oa_rounding` incumbent failed the
+  panel's absolute 1e-5 check in 4 of 5 finds (residuals 1.9e-5 to 0.18).
+- With it OFF, 0 of 5 failed.
+- The ON points pass `verify_point`, whose row-scaled allowance on that row is
+  about 175.
+
+**Verdict on the DAG refutation:** default OFF, panel owed.
+
+### 172.4 Falsified
+
+- Running the locks completion under the phase's first-feasible-iterate stop:
+  hda's failure fell from 2.42 to 1.59 s, but nuclear14b's rose from 3.12 to
+  7.94 s, and gabriel09's NLP ended in ERROR. Not shipped.
+- Tightened boxes for the pump (FBBT/OBBT on crudeoil_li05 and nuclear25a): mixed,
+  no point on nuclear25a.

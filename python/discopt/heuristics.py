@@ -69,6 +69,7 @@ __all__ = [
     "integer_local_search",
     "linear_rounding",
     "local_branching",
+    "locks",
     "mpec",
     "nlp_diving",
     "nonconvex_pump",
@@ -1739,6 +1740,53 @@ def lp_feasibility_pump(
     return run.finish(x)
 
 
+def locks(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """SCIP's locks heuristic over the binaries, then a sub-NLP (#2492).
+
+    Fixes the binary columns in descending order of their rounding locks, each to
+    the side with fewer locks, propagating with the Rust worklist FBBT and flipping a
+    refuted fixing once; completes the propagated box with :func:`subnlp` from its
+    midpoint. A port of SCIP's ``heur_locks.c``
+    (:mod:`discopt._relax.locks_heuristic`, whose docstring lists the changes).
+    Needs no NLP start: ``start`` and ``incumbent`` are unused. ``seed`` is added to
+    SCIP's seed (73) for the tie-breaking draw. Declines on a model with no scalar
+    binary column or no bound-free Rust repr.
+
+    ``stats``: ``stop`` (``found``, ``cutoff``, ``fixing_rate``, ``subnlp``, ...),
+    the fixing loop's counters (``fix_*``), ``locks_s``, ``fix_s`` and ``subnlp``.
+    """
+    run = _Run(model, "locks", start, time_limit, deterministic, options, need_start=False)
+    from discopt._relax import locks_heuristic as lh
+
+    if run.options:
+        run.close()
+        raise TypeError(f"locks: unknown options {sorted(run.options)}")
+    st: dict = {}
+    try:
+        out = lh.locks(
+            model,
+            evaluator=run.evaluator,
+            backend=run.backend,
+            deadline=run.deadline,
+            stats=st,
+            seed=lh.RANDOM_SEED + int(seed),
+        )
+    finally:
+        run.stats.update(st)
+    if st.get("stop") in ("no_repr", "no_binary", "no_jacobian"):
+        return run.declined(f"locks: {st['stop']}")
+    return run.finish(_point(out), f"no point ({st.get('stop', 'none')})")
+
+
 def linear_rounding(
     model,
     *,
@@ -2725,6 +2773,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "linear_rounding": linear_rounding,
     "oa_rounding": oa_rounding,
     "lp_feasibility_pump": lp_feasibility_pump,
+    "locks": locks,
     "rens": rens,
     "nlp_diving": nlp_diving,
     "dins": dins,
