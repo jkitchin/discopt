@@ -203,11 +203,11 @@ def reformulate_gdp(
     # optional form) reads a selector a sibling of its parent also reads, so the
     # parent cannot keep it. Lower again with the lift declined in nested children:
     # their rows get the eps-perspective, which the parent re-hulls as before.
-    token = _LIFT_IN_NESTED.set(False)
+    nested_token = _LIFT_IN_NESTED.set(False)
     try:
         return _reformulate_gdp_passes(model, method, **kw)
     finally:
-        _LIFT_IN_NESTED.reset(token)
+        _LIFT_IN_NESTED.reset(nested_token)
 
 
 #: #2614: the process-wide lowering counters a discarded pass must not count.
