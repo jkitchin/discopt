@@ -9,7 +9,7 @@ kernel's node LPs over such boxes were infeasible but uncertifiable, and the tre
 stalled at -0.76 against the optimum 1.194 (~150k nodes at 120 s); lifted, it
 certifies in 16 nodes. Pinned here:
 
-* flag OFF: the row keeps the eps-perspective (today's lowering);
+* default ON (graduated after its section 5 panels); ``=0`` keeps the eps-perspective;
 * flag ON: the row is ``y g(t)`` with ``v - y t = 0`` (no division), counted;
 * a row the detector proves convex keeps the eps-perspective (the retired
   ``DISCOPT_HULL_LIFTED_PERSPECTIVE`` lost GDPlib eight_process lifting convex rows);
@@ -73,10 +73,12 @@ def _nonlinear_rows(low):
     return [c for c in low._constraints if not _is_linear(c.body)]
 
 
-def test_flag_is_default_off(monkeypatch):
+def test_flag_is_default_on(monkeypatch):
     from discopt.solver_tuning import SolverTuning
 
     monkeypatch.delenv(FLAG, raising=False)
+    assert SolverTuning().hull_lift_nonconvex is True
+    monkeypatch.setenv(FLAG, "0")
     assert SolverTuning().hull_lift_nonconvex is False
 
 
@@ -123,6 +125,21 @@ def test_an_unbounded_enclosure_keeps_the_eps_perspective(monkeypatch):
 def test_differential_battery(monkeypatch):
     monkeypatch.setenv(FLAG, "1")
     rep = run_shape(Shape("lift_exp", _exp_model, _exp_ok, n_samples=60), "hull")
+    assert rep.refused is None, rep.refused
+    assert rep.feasible_checked > 0 and rep.infeasible_checked > 0, rep
+    rep.assert_sound()
+
+
+def test_default_lift_makes_exp_eq_decidable(monkeypatch):
+    """The #2142 ``exp_eq`` shape is a strict xfail under the eps-perspective: the off
+    disjunct evaluates ``exp(v / eps)``, which overflows at every probed point, so the
+    battery cannot decide it. Under the default lift there is no ``v / eps`` and the
+    battery decides every point, soundly."""
+    import test_2142_hull_lifted_perspective_retired as R
+
+    monkeypatch.delenv(FLAG, raising=False)
+    (shape,) = [s for s in R.SHAPES if s.name == "exp_eq"]
+    rep = run_shape(shape, "hull")
     assert rep.refused is None, rep.refused
     assert rep.feasible_checked > 0 and rep.infeasible_checked > 0, rep
     rep.assert_sound()

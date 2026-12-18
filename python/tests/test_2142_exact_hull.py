@@ -187,8 +187,10 @@ def _reset_stats():
 @pytest.mark.parametrize("name", sorted(BUILDERS))
 def test_flag_off_is_byte_identical_to_before(monkeypatch, name):
     """``=0`` (the opt-out since the flag graduated) restores the eps-perspective
-    lowering byte for byte."""
+    lowering byte for byte (with the #2614 lift, which would otherwise take these
+    nonconvex rows once they are not homogenized, opted out too)."""
     monkeypatch.setenv(FLAG, "0")
+    monkeypatch.setenv("DISCOPT_HULL_LIFT_NONCONVEX", "0")
     low = reformulate_gdp(BUILDERS[name](), "hull")
     assert _fp(low) == PRE_FLAG_FINGERPRINTS[name]
     assert G._HULL_EXACT_STATS == {"homogenized": 0, "convex": 0, "not_polynomial": 0}

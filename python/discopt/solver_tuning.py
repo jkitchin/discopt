@@ -1472,7 +1472,7 @@ class SolverTuning:
     ON certifies correctly. Audit row in ``docs/dev/flag-retirement-audit.md``."""
 
     hull_lift_nonconvex: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_HULL_LIFT_NONCONVEX", default=False)
+        default_factory=lambda: _env_flag("DISCOPT_HULL_LIFT_NONCONVEX", default=True)
     )
     """Hull a nonconvex NON-polynomial disjunct row by the eps-free lifted perspective
     (``DISCOPT_HULL_LIFT_NONCONVEX``, #2614; bound-changing on the ``"hull"`` route).
@@ -1488,15 +1488,18 @@ class SolverTuning:
     ``exp`` rows is what lost GDPlib ``eight_process`` its certificates under the
     retired ``DISCOPT_HULL_LIFTED_PERSPECTIVE``).
 
-    **Default OFF, why.** Its section 5 panel (2026-12-18; 104 items where it or
-    ``hull_homogenize_convex`` fires: #1858 battery seeds and the Pyomo GDP examples,
-    60 s, arms interleaved, 2 reps, big-M reference) is cert-clean (624 hull solves,
-    0 wrong optima, 0 bounds past the reference, every incumbent verified) and
-    helpful: 188 -> 203 of 208 certified, 0 lost, wall SGM 7.84 -> 4.09 s; GDPlib's
-    ``eight_process``, which the retired lift lost, certifies in 15 nodes against 59.
-    It stays OFF only until the GDPlib arm runs: GDPlib would not build where the
-    panel ran (its data files were missing), and GDPlib is the corpus the earlier hull
-    flags were judged on. Row in ``docs/dev/flag-retirement-audit.md``."""
+    **Default ON** (graduated 2026-12-18; ``=0`` restores the eps-perspective
+    lowering). Section 5 panel 2 (104 items where it or ``hull_homogenize_convex``
+    fires: #1858 battery seeds and the Pyomo GDP examples, 60 s, arms interleaved,
+    2 reps, big-M reference) is cert-clean (624 hull solves, 0 wrong optima, 0 bounds
+    past the reference, every incumbent verified) and helpful: 188 -> 203 of 208
+    certified, 0 lost, wall SGM 7.84 -> 4.09 s; GDPlib's ``eight_process``, which the
+    retired lift lost, certifies in 15 nodes against 59. Its GDPlib arm (the 9 of 22
+    buildable GDPlib models where either flag fires, same protocol) is cert-clean too
+    (0 bounds past the big-M optimum or any verified incumbent, 0 unverified
+    incumbents) and helpful: ``syngas`` 0/2 -> 2/2 certified (about 40 s), the
+    ``methanol`` bound -21352 -> -4699 and the ``water_network`` bound 302k -> 333k
+    at 60 s, 0 certifications lost. Row in ``docs/dev/flag-retirement-audit.md``."""
 
     hull_homogenize_convex: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_HULL_HOMOGENIZE_CONVEX", default=False)
@@ -1523,12 +1526,16 @@ class SolverTuning:
     every incumbent verified on the declared model) and broadly helpful, but seed 114
     lost its certificate: a NON-polynomial ``exp`` row kept the eps-perspective, whose
     reciprocal is ``1e8`` (square ``1e16``) when its disjunct is off, so infeasible
-    node LPs there could not be certified. ``hull_lift_nonconvex`` removes that, and
-    panel 2 (104 battery seeds and Pyomo GDP examples, this flag on top of it) lost
-    no certificate: 203 -> 206 of 208 certified, wall SGM 4.09 -> 1.97 s. It stays OFF
-    until the GDPlib arm of that panel runs (GDPlib would not build where panel 2
-    ran), and it should graduate with ``hull_lift_nonconvex``, not alone: without it,
-    seed 114 is lost again. Row in ``docs/dev/flag-retirement-audit.md``."""
+    node LPs there could not be certified. ``hull_lift_nonconvex`` (now default ON)
+    removes that, and panel 2 (104 battery seeds and Pyomo GDP examples, this flag on
+    top of it) lost no certificate: 203 -> 206 of 208 certified, wall SGM 4.09 ->
+    1.97 s. Its GDPlib arm was cert-clean but not a clear pass: neutral on 8 of 9
+    models (``hda`` gains an incumbent), and one of 18 ``water_network`` runs stopped
+    at 3 nodes with bound 0 and status ``feasible`` where the other ran 1,041 nodes
+    to bound 327,656 (lift alone: 1,225 and 1,323 nodes). That run was not
+    reproduced or explained, so the flag stays OFF until a rerun of
+    ``water_network`` with it (``issue1917_gdp_flag_panel.py``) shows whether the
+    stall is this flag's. Row in ``docs/dev/flag-retirement-audit.md``."""
 
     hull_exact_perspective: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_HULL_EXACT_PERSPECTIVE", default=True)
