@@ -177,6 +177,15 @@ def _violates_pending(a: np.ndarray, r: float, x: np.ndarray) -> bool:
     return float(np.dot(a, x)) > r + tol
 
 
+class HighsRowRefusal(ValueError):
+    """A row HiGHS cannot take without silently changing it (see :func:`_prepare_cut_row`).
+
+    A ``ValueError`` subclass, so every existing ``except ValueError`` still catches it;
+    the type lets :func:`solve_milp_point` answer this refusal, and only this one, with
+    an ``ERROR`` result its callers' engine fallback acts on.
+    """
+
+
 def _prepare_cut_row(
     coeffs: np.ndarray,
     rhs: float,
@@ -316,7 +325,7 @@ def _prepare_cut_row(
     stuck = ~free & binding_open
     if stuck.any():
         bad = np.flatnonzero(tiny)[stuck][:5]
-        raise ValueError(
+        raise HighsRowRefusal(
             "cannot add this lazy cut to the HiGHS master: even rescaled it has "
             f"coefficients at or below HiGHS's small_matrix_value ({small_tol:g}) on "
             f"columns that are unbounded on the binding side (columns {bad.tolist()}), "
@@ -377,7 +386,7 @@ def _fit_rows_to_window(
             dense, float(rhs[i]), lb, ub, small_tol, large_tol, drop_negligible=not equality
         )
         if equality and idx.size != nnz_before:
-            raise ValueError(
+            raise HighsRowRefusal(
                 f"equality row {i} of the HiGHS master has coefficients at or below "
                 f"HiGHS's small_matrix_value ({small_tol:g}) that no exact rescaling "
                 "lifts clear of it; HiGHS would drop them and the row would change."
@@ -557,21 +566,37 @@ def solve_milp_point(
 
     The result's ``bound`` and status are HiGHS's word only: never a certificate. An
     ``error`` is returned as is (no presolve-free retry).
+
+    A row HiGHS cannot take unchanged (:class:`HighsRowRefusal`) is also answered with
+    ``ERROR``, its reason in ``callback_stats["highs_refusal"]``, instead of raising:
+    every caller of this entry has another engine for "HiGHS could not solve this",
+    and the refusal is that case. Measured on gdplib ``gdp_col`` under the hull
+    lowering: the pump's projection rows held a sub-window coefficient on a free
+    column, and the raise escaped ``Model.solve`` past the pump's Rust fallback.
+    :func:`solve_milp`, whose callers publish the bound, still raises.
     """
-    return _solve_milp_once(
-        c,
-        A_ub,
-        b_ub,
-        A_eq,
-        b_eq,
-        bounds,
-        integrality,
-        time_limit,
-        gap_tolerance,
-        None,
-        presolve=True,
-        max_nodes=max_nodes,
-    )
+    t0 = time.time()
+    try:
+        return _solve_milp_once(
+            c,
+            A_ub,
+            b_ub,
+            A_eq,
+            b_eq,
+            bounds,
+            integrality,
+            time_limit,
+            gap_tolerance,
+            None,
+            presolve=True,
+            max_nodes=max_nodes,
+        )
+    except HighsRowRefusal as exc:
+        return MILPResult(
+            status=SolveStatus.ERROR,
+            wall_time=time.time() - t0,
+            callback_stats={"highs_refusal": str(exc)},
+        )
 
 
 def _recover_from_error(
