@@ -1484,13 +1484,24 @@ class SolverTuning:
     ``ub / eps``. That is the row's convex hull and can keep an all-convex lowering on
     the convex route. A lowering with any row or objective not certified convex goes
     to the spatial kernel whatever is done with its convex rows, and there the
-    eps-perspective's
-    McCormick rows carry coefficients near ``1e16`` (the #1858 seed-41 model: node LPs
-    the dual simplex leaves undecided, 50,623 refused exact Farkas checks in 743
-    nodes). With this on, a hull lowering that gave a convex polynomial row the
+    eps-perspective's McCormick rows carry coefficients near ``1e16`` (the #1858
+    seed-41 model: node LPs the dual simplex leaves undecided, 50,623 refused exact
+    Farkas checks in 743 nodes). With this on, a hull lowering that gave a convex polynomial row the
     eps-perspective and is not certified convex as a whole (``_lowered_convex``: a
     nonlinear row or the objective unproven) is redone with those rows homogenized
-    (``_homogenized_hull_row``). A lowering certified convex is kept as it is."""
+    (``_homogenized_hull_row``). A lowering certified convex is kept as it is.
+
+    **Default OFF, why (section 5 panel, 2026-12-18).** On the #1858 battery it fires
+    on 78 of 120 seeds and is sound there (312 hull solves: 0 wrong optima, 0 bounds
+    past the big-M optimum, every incumbent verified on the declared model); it
+    certifies 150 of 156 solves against 142 and halves the wall SGM. But it loses one
+    certification (seed 114: optimal in 29 nodes OFF, stuck at the time limit ON), and
+    bar 1 allows none. The loss is the eps-perspective of a NON-polynomial row this
+    flag does not touch: with that disjunct switched off its column keeps a 1e-9
+    sliver carrying ~1e16 coefficients, so the node LPs stay undecided. Fixing that
+    (an exact zero once the indicator is fixed at 0, or no eps-perspective on the
+    kernel route) and re-running the panel is what would graduate this flag. Row in
+    ``docs/dev/flag-retirement-audit.md``."""
 
     hull_exact_perspective: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_HULL_EXACT_PERSPECTIVE", default=True)
