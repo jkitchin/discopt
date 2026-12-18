@@ -40,6 +40,15 @@ FLAG = "DISCOPT_HULL_EXACT_PERSPECTIVE"
 N_EXEC = {"n": 0}
 
 
+@pytest.fixture(autouse=True)
+def _convex_rows_keep_the_eps_perspective(monkeypatch):
+    """This file pins the routing of ``DISCOPT_HULL_EXACT_PERSPECTIVE``. Since #2614 the
+    default-ON ``DISCOPT_HULL_HOMOGENIZE_CONVEX`` also homogenizes a convex polynomial
+    row when the lowering is not certified convex (its own tests:
+    ``test_2614_hull_homogenize_convex.py``), so it is opted out here."""
+    monkeypatch.setenv("DISCOPT_HULL_HOMOGENIZE_CONVEX", "0")
+
+
 def _check(cond, msg=""):
     N_EXEC["n"] += 1
     assert cond, msg
@@ -187,8 +196,10 @@ def _reset_stats():
 @pytest.mark.parametrize("name", sorted(BUILDERS))
 def test_flag_off_is_byte_identical_to_before(monkeypatch, name):
     """``=0`` (the opt-out since the flag graduated) restores the eps-perspective
-    lowering byte for byte."""
+    lowering byte for byte (with the #2614 lift, which would otherwise take these
+    nonconvex rows once they are not homogenized, opted out too)."""
     monkeypatch.setenv(FLAG, "0")
+    monkeypatch.setenv("DISCOPT_HULL_LIFT_NONCONVEX", "0")
     low = reformulate_gdp(BUILDERS[name](), "hull")
     assert _fp(low) == PRE_FLAG_FINGERPRINTS[name]
     assert G._HULL_EXACT_STATS == {"homogenized": 0, "convex": 0, "not_polynomial": 0}

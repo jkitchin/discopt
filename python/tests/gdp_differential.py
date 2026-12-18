@@ -363,6 +363,20 @@ class _Lowered:
         bad = self._violated_on_pinned(z1, pinned)
         if bad is not None:
             return False, bad
+        # #2614: the LP witness may put a free coordinate where a row is undefined
+        # (an inactive disjunct's lifted ``t`` below 0 in ``0 * g(t) <= 0`` with
+        # ``g = exp(-|t^0.5|)``), although completions inside the row's domain meet
+        # every row. Search the free coordinates for an explicit witness; a point is
+        # admitted only on one, so this never admits a point no completion extends.
+        free = ~pinned
+        for _ in range(64):
+            z2 = z1.copy()
+            z2[np.asarray(c)[free]] = a_lo[free] + rng.random(int(free.sum())) * (
+                a_hi[free] - a_lo[free]
+            )
+            v2 = self._max_violation(z2)
+            if v2 <= ADMIT_TOL:
+                return True, f"free-coordinate witness, max violation {v2:.2e}"
         raise RuntimeError(
             "a lowered row is nonlinear in the continuous auxiliaries and the affine rows "
             "do not pin them; the battery has no solver-free verdict for this point"

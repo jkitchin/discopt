@@ -61,9 +61,12 @@ def test_a_row_unbounded_on_its_own_box_still_refuses():
     [s for s in SHAPES if not s.name.endswith("_off_origin")],
     ids=lambda s: s.name,
 )
-def test_rows_the_eps_perspective_can_lower_are_untouched(shape):
+def test_rows_the_eps_perspective_can_lower_are_untouched(monkeypatch, shape):
     """Bound-neutral outside the refusal: no shape whose ``g(0)`` is finite gets a
-    lifted row (the eps-perspective is kept, so its convexity is kept too)."""
+    lifted row (the eps-perspective is kept, so its convexity is kept too). Pinned
+    with ``DISCOPT_HULL_LIFT_NONCONVEX=0``: since #2614 that flag (default ON) lifts a
+    nonconvex non-polynomial row on purpose, which is its own test's subject."""
+    monkeypatch.setenv("DISCOPT_HULL_LIFT_NONCONVEX", "0")
     try:
         low = reformulate_gdp(shape.build(), "hull")
     except Exception:  # noqa: BLE001 - shapes that declare a hull refusal

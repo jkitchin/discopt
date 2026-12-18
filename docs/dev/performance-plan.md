@@ -23910,7 +23910,7 @@ the repr cache key twice (about 1 s each on the 328k-column model); the
 helper now checks the key's refusals directly.
 
 Panels at 30 s, flag ON against OFF (`DISCOPT_FBBT_BEFORE_HEURISTICS`),
-on 939046307:
+on 939046307 (before the merge of main's #2633):
 - the 80 instances where the check costs most: 0 wrong, neither arm
   certifies any; points 25 off / 24 on, the one mover (sjup2) found no
   point in any of 4 serial runs with either arm;
@@ -23928,7 +23928,8 @@ time, and saves the primal phases on every model FBBT refutes.
 `ModelRepr.propagate_box` takes one interval per variable block; the dive
 passed one per column, so on any model built with `shape=` it raised
 `ValueError: propagate_box: lb/ub must have N entries` and found nothing.
-`_lp_dive.propagate_flat` seeds each block with its columns' hull and
-intersects the result with each column's bounds. Sound because the DAG
-FBBT narrows only size-1 blocks backward (C-31); identical to the plain
-call on an all-scalar (`.nl`) model.
+Found here on the probe models above, and fixed the same way on main by
+#2633 (`_lp_dive._propagate`: each block seeded with its columns' hull,
+the result intersected per column; sound because the DAG FBBT narrows only
+size-1 blocks backward, C-31). This branch keeps main's fix and adds a
+test on an array model without SOS rows.

@@ -47,6 +47,15 @@ from discopt.modeling.core import (
     VarType,
 )
 
+
+@pytest.fixture(autouse=True)
+def _eps_perspective_rows(monkeypatch):
+    """These tests pin the eps-perspective row itself. Since #2614 the default-ON
+    ``DISCOPT_HULL_LIFT_NONCONVEX`` lifts a nonconvex non-polynomial row instead
+    (its own tests: ``test_2614_hull_lift_nonconvex.py``), so it is opted out here."""
+    monkeypatch.setenv("DISCOPT_HULL_LIFT_NONCONVEX", "0")
+
+
 # ---------------------------------------------------------------------------
 # Shared model builders
 # ---------------------------------------------------------------------------

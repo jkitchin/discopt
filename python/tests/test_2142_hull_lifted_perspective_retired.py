@@ -26,6 +26,14 @@ from discopt.transformations import create_using, model_fingerprint
 from gdp_differential import Shape, run_shape
 
 
+@pytest.fixture(autouse=True)
+def _eps_perspective_rows(monkeypatch):
+    """These tests pin the eps-perspective row itself. Since #2614 the default-ON
+    ``DISCOPT_HULL_LIFT_NONCONVEX`` lifts a nonconvex non-polynomial row instead
+    (its own tests: ``test_2614_hull_lift_nonconvex.py``), so it is opted out here."""
+    monkeypatch.setenv("DISCOPT_HULL_LIFT_NONCONVEX", "0")
+
+
 def _exp_eq():
     """Disjunct 1: ``exp(x z) == y`` (non-polynomial, ``g(0) = 1``); disjunct 2: a box."""
     m = dm.Model("exp_eq")
