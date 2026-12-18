@@ -336,11 +336,14 @@ def test_seed41_normalized_twin(method):
     # nodes (22 s) on pounce 0.20.0, 743 nodes (134 s) on pounce main at 000315e,
     # whose gh#1366 slack re-anchoring moves NLP points by ~3e-7; the 60 s limit this
     # test had then failed CI on every run. At 20 nodes both pounces give the same
-    # incumbent and bound, in ~6 s. big-m and mbigm certify at 7 nodes.
+    # incumbent and bound, in ~6 s. big-m and mbigm certify at 7 nodes. Since
+    # DISCOPT_KERNEL_UNI_TANGENT_CUTS went default ON (performance-plan.md section
+    # 170) hull certifies at 7 nodes too (bound 0.4583837); with it =0 hull still
+    # stops at the node limit with the 1.24e-4 gap above.
     m = _battery_model(41, raw=False)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = m.solve(gdp_method=method, max_nodes=20, deterministic=True, time_limit=100)
     assert r.objective == pytest.approx(SEED41_OPT, abs=1e-4)
     assert r.bound <= SEED41_OPT + 1e-6
-    assert r.status == ("node_limit" if method == "hull" else "optimal"), r.status
+    assert r.status == "optimal", r.status

@@ -3153,15 +3153,39 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
             KERNEL_DECLINE_EXACT_STATS["kept"] += 1
             price.kept += 1  # type: ignore[attr-defined]
         ok, _ = _native_kernel_verify_point(model, x_orig)
-        if not ok:
+        if not ok and not np.array_equal(snap_integers(model, x_orig), x_orig):
             # Reject only the #1938 class, where the snap moved an integer column.
-            # A point that fails with every integer already integral means the
-            # kernel's tight points are not points of the model: #789's response,
-            # taken now instead of after the search.
-            if np.array_equal(snap_integers(model, x_orig), x_orig):
-                return "decline"
             return None
         rep = repair_point(model, x_orig, evaluator=model_ev)
+        if not ok:
+            # Every integer is already integral. A point that the publication
+            # repair turns into a verified point NEARBY (no coordinate moved by
+            # more than #789's tolerance, 1e-4 (1 + |x|)) is a near miss of the
+            # terms' composed slack, not evidence that the lift is another
+            # problem: price it at the repaired point. Measured on MINLPLib
+            # ex8_5_2: a tight point failed one row by 1.112e-6 (allowed
+            # 1.0e-6) and the decline sent a 5.9 s certified solve to the
+            # Python tree, which ran out of time; its 429 repairs moved the
+            # point by at most 1.2e-6 (relative). A point the repair cannot
+            # fix, or fixes only by moving it far, is #789's case, the
+            # kernel's tight points are not points of the model (#1842's
+            # repro: 10 205 repairs, each moved 0.59): decline now instead of
+            # after the search.
+            if rep.x is None:
+                return "decline"
+            moved = np.abs(np.asarray(rep.x, dtype=np.float64)[:n_orig] - x_orig)
+            if np.any(moved > 1e-4 * (1.0 + np.abs(x_orig))):
+                return "decline"
+            ok_rep, _ = _native_kernel_verify_point(model, rep.x, source=source)
+            if not ok_rep:
+                return "decline"
+            f_rep = float(ev.evaluate_objective(rep.x[:n_target]))
+            internal_rep = sign * (-f_rep if negate else f_rep) - off
+            if not math.isfinite(internal_rep):
+                return "decline"
+            repaired[x_orig.tobytes()] = rep.x
+            price.near_miss_repaired += 1  # type: ignore[attr-defined]
+            return internal_rep
         if rep.x is None:
             return internal
         ok_rep, _ = _native_kernel_verify_point(model, rep.x, source=source)
@@ -3176,6 +3200,7 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
 
     price.repaired = repaired  # type: ignore[attr-defined]
     price.kept = 0  # type: ignore[attr-defined]
+    price.near_miss_repaired = 0  # type: ignore[attr-defined]
     return price
 
 
@@ -5326,6 +5351,11 @@ def _try_native_spatial_kernel(
     _cut_rounds = _kernel_convex_cut_rounds()
     if _cut_rounds is not None:
         solve_kwargs["cut_rounds_root"], solve_kwargs["cut_rounds_node"] = _cut_rounds
+    # Tangent cuts of the univariate atoms at the LP point (default OFF; see the
+    # helper).
+    _uni_rounds = _kernel_uni_tangent_cut_rounds()
+    if _uni_rounds is not None:
+        solve_kwargs["uni_cut_rounds_root"], solve_kwargs["uni_cut_rounds_node"] = _uni_rounds
     # #1962: the integral-point probe (default ON; ``=0`` opts out; see the helper).
     if _kernel_int_probe_enabled():
         solve_kwargs["int_fix_probe"] = True
@@ -5871,6 +5901,9 @@ def _try_native_spatial_kernel(
     )
     # #2015: disagreements the exact-lift check kept rather than declined.
     _native_stats["tree/decline_exact_kept"] = float(int(getattr(_pricer, "kept", 0)))
+    _native_stats["tree/pricer_near_miss_repaired"] = float(
+        int(getattr(_pricer, "near_miss_repaired", 0))
+    )
     # #1913: integer branches chosen by pseudocost; 0 unless DISCOPT_KERNEL_PSEUDOCOST.
     _native_stats["tree/pseudocost_picks"] = float(int(res.get("n_pseudocost_picks") or 0))
     _native_stats["tree/spatial_score_picks"] = float(int(res.get("n_spatial_score_picks") or 0))
@@ -5885,6 +5918,8 @@ def _try_native_spatial_kernel(
     # certified, rounds that re-solved, cuts added. All 0 with the flag off.
     _native_stats["tree/cut_forms"] = float(int(res.get("n_cut_forms") or 0))
     _native_stats["tree/cut_rounds"] = float(int(res.get("n_cut_rounds") or 0))
+    _native_stats["tree/uni_rounds_undone"] = float(int(res.get("n_uni_rounds_undone") or 0))
+    _native_stats["tree/uni_below_root"] = float(bool(res.get("uni_below_root")))
     _native_stats["tree/cuts_added"] = float(int(res.get("n_cuts_added") or 0))
     # #1962: the integral-point probe (``DISCOPT_KERNEL_INT_PROBE``); 0 when off.
     _native_stats["tree/int_probes"] = float(int(res.get("n_int_probes") or 0))
@@ -15785,6 +15820,41 @@ def _kernel_convex_cut_rounds() -> Optional[tuple[int, int]]:
         return None
     root = max(0, int(os.environ.get("DISCOPT_KERNEL_CUT_ROUNDS_ROOT", "30") or 0))
     node = max(0, int(os.environ.get("DISCOPT_KERNEL_CUT_ROUNDS_NODE", "3") or 0))
+    return root, node
+
+
+def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:
+    """``DISCOPT_KERNEL_UNI_TANGENT_CUTS`` -- separate the tangent of every univariate
+    atom ``w = f(a.x + c)`` of the native spatial kernel at the node LP point
+    (``SpatialTreeConfig::uni_cut_rounds_root`` / ``uni_cut_rounds_node``,
+    ``crates/discopt-core/src/bnb/uni_tangent_cuts.rs``). The kernel's envelope has
+    three fixed tangents per box; between them the LP can sit far from the curve.
+
+    Returns ``(root_rounds, node_rounds)``, or ``None`` when off (``=0``).
+    ``DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT`` / ``DISCOPT_KERNEL_UNI_CUT_ROUNDS_NODE``
+    are the round caps (numeric knobs, read only under the flag).
+
+    Bound-changing: the cuts tighten the node LP. Soundness: a cut is the tangent of
+    an atom whose curvature over the node box is the kernel's own envelope verdict,
+    so it holds at every feasible point of the box and of every sub-box (children
+    inherit it); its right side is relaxed outward by ``1e-9 (1 + M)`` over the box.
+
+    A tangent round that does not raise the node LP objective is undone, and the
+    tangents run below the root only if a root round with them raised it: on
+    gsg_0001 violated root tangents moved the bound by 0, and kept at every node
+    they doubled the node LP time and lost a 15 s certificate.
+
+    **Graduated default ON** (``=0`` opts out) after its section 5 panel: 804
+    MINLPLib instances, 30 s, cert-clean (0 wrong, 0 of 1,467 bounds past the
+    reference optimum); chakra, cvxnonsep_nsig40r and hhfair newly solved in two
+    reps of each arm, none lost. ``performance-plan.md`` section 170.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    if not _env_flag("DISCOPT_KERNEL_UNI_TANGENT_CUTS", default=True):
+        return None
+    root = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT", "30") or 0))
+    node = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_NODE", "3") or 0))
     return root, node
 
 

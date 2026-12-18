@@ -57,8 +57,14 @@ def test_native_kernel_certifies_the_published_pair(monkeypatch, scale_free, pre
     # priced on the lift's aux columns (1.6e-8 below the published objective);
     # `_native_kernel_verify_point` now returns the worse of the lift's and the
     # source's objective, and the certificate is asserted in every arm.
+    #
+    # The univariate tangents (default ON) do the same: the kernel certifies in
+    # 1107 nodes instead of 1161 without accepting an LP point, so the witness
+    # arm also pins them off (performance-plan.md section 170).
     monkeypatch.setenv("DISCOPT_SCALE_FREE_BRANCHING", scale_free)
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", presolve)
+    if scale_free == "0" and presolve == "0":
+        monkeypatch.setenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", "0")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = _lsq().solve(time_limit=60)

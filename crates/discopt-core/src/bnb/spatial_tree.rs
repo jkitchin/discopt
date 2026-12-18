@@ -27,6 +27,7 @@ use crate::bnb::spatial_kernel::{
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
 };
+use crate::bnb::uni_tangent_cuts::{collect_uni_atoms, UniAtom};
 use crate::lp::basis::Basis;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use crate::numeric::clamp_ordered;
@@ -423,6 +424,13 @@ pub struct SpatialTreeConfig {
     /// with the quadratic forms when those are configured too. `0` (the default)
     /// leaves the loop as `cut_rounds_root` / `cut_rounds_node` set it.
     pub norm_cut_rounds: usize,
+    /// `DISCOPT_KERNEL_UNI_TANGENT_CUTS`: separation rounds at the root for the
+    /// tangent of every univariate atom at the LP point
+    /// ([`crate::bnb::uni_tangent_cuts`]), valid on the node box and so handed to
+    /// children. `0` (the default) leaves the loop as the other rounds set it.
+    pub uni_cut_rounds_root: usize,
+    /// As `uni_cut_rounds_root`, at every non-root node.
+    pub uni_cut_rounds_node: usize,
     /// #1962: the integral-point probe. When a node's LP point is integral on every
     /// integer column but some lifted term is not tight, re-solve the node LP with
     /// the integer original columns fixed at their LP values (once per assignment)
@@ -559,6 +567,8 @@ impl Default for SpatialTreeConfig {
             cut_rounds_node: 0,
             max_cuts_per_round: 50,
             norm_cut_rounds: 0,
+            uni_cut_rounds_root: 0,
+            uni_cut_rounds_node: 0,
             int_fix_probe: false,
             spatial_score: false,
             spatial_pscost_weight: 0.0,
@@ -734,6 +744,12 @@ pub struct SpatialTreeResult {
     pub n_cut_rounds: usize,
     /// #1962: cuts added across all rounds (inherited cuts are not recounted).
     pub n_cuts_added: usize,
+    /// Univariate tangent rounds undone because they did not raise the LP
+    /// objective (see `separation_loop`). 0 with the tangents off.
+    pub n_uni_rounds_undone: usize,
+    /// Whether the univariate tangents ran below the root: false when no root
+    /// round with them raised the root LP objective, or with them off.
+    pub uni_below_root: bool,
     /// #1962: integral-point probes run ([`SpatialTreeConfig::int_fix_probe`]) and
     /// how many of them replaced the incumbent. Both 0 with the probe off.
     pub n_int_probes: usize,
@@ -1135,7 +1151,18 @@ pub fn solve_spatial_tree_lns(
     } else {
         Vec::new()
     };
+    // The univariate atoms the tangent separator reads (none unless configured).
+    let uni_atoms: Vec<UniAtom> =
+        if config.uni_cut_rounds_root > 0 || config.uni_cut_rounds_node > 0 {
+            collect_uni_atoms(spec)
+        } else {
+            Vec::new()
+        };
     let mut n_cut_rounds = 0usize;
+    // Whether the tangents run below the root: only if a root round with them
+    // raised the root LP objective (see `separation_loop`'s stall test).
+    let mut uni_below_root = true;
+    let mut n_uni_rounds_undone = 0usize;
     let mut n_cuts_added = 0usize;
     // #1962: the integer assignments the integral-point probe has tried.
     let mut int_probed: std::collections::HashSet<Vec<i64>> = std::collections::HashSet::new();
@@ -1314,6 +1341,8 @@ pub fn solve_spatial_tree_lns(
                 node_lp_s,
                 n_cut_forms: cut_forms.len(),
                 n_cut_rounds,
+                n_uni_rounds_undone,
+                uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                 n_cuts_added,
                 n_int_probes,
                 n_int_probe_improvements,
@@ -1374,6 +1403,8 @@ pub fn solve_spatial_tree_lns(
                 node_lp_s,
                 n_cut_forms: cut_forms.len(),
                 n_cut_rounds,
+                n_uni_rounds_undone,
+                uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                 n_cuts_added,
                 n_int_probes,
                 n_int_probe_improvements,
@@ -1483,14 +1514,29 @@ pub fn solve_spatial_tree_lns(
         } else {
             rounds.max(config.norm_cut_rounds)
         };
+        // The tangents run in the first `uni_rounds` rounds only: the convex
+        // forms' and norms' rounds are their own budget, and a tangent round
+        // count of 0 at a node means no tangents there.
+        let uni_rounds = if uni_atoms.is_empty() {
+            0
+        } else if node_count == 1 {
+            config.uni_cut_rounds_root
+        } else if uni_below_root {
+            config.uni_cut_rounds_node
+        } else {
+            0
+        };
+        let rounds = rounds.max(uni_rounds);
         let mut node_cuts: Rc<Vec<FixedRow>> = inherited_cuts.clone();
-        if rounds > 0 && (!cut_forms.is_empty() || !spec.norm_terms.is_empty()) {
-            let (cuts, rounds_done, added) = separation_loop(
+        if rounds > 0 && (!cut_forms.is_empty() || !spec.norm_terms.is_empty() || uni_rounds > 0) {
+            let (cuts, rounds_done, added, uni_kept, undone) = separation_loop(
                 spec,
                 (&lo, &hi),
                 config,
                 &node_opts,
                 &cut_forms,
+                &uni_atoms[..],
+                uni_rounds,
                 rounds,
                 &mut node,
                 &inherited_cuts,
@@ -1499,7 +1545,16 @@ pub fn solve_spatial_tree_lns(
             );
             node_cuts = cuts;
             n_cut_rounds += rounds_done;
+            n_uni_rounds_undone += usize::from(undone);
             n_cuts_added += added;
+            // A separator that raised nothing at the root is not run in the tree
+            // (measured on MINLPLib gsg_0001: 19 violated root tangents, root
+            // bound unmoved; with them at every node the tree's bound at 3000
+            // nodes was 2369.88 against 2375.74 without, at twice the node LP
+            // time, and its 15 s certified solve timed out at 30 s).
+            if node_count == 1 && uni_rounds > 0 {
+                uni_below_root = uni_kept > 0;
+            }
         }
         // #1995: an undecided LP over a box propagation tightened is re-solved over
         // the pre-propagation box (see `SpatialTreeConfig::undecided_unpropagated_retry`
@@ -1937,6 +1992,8 @@ pub fn solve_spatial_tree_lns(
                                     node_lp_s,
                                     n_cut_forms: cut_forms.len(),
                                     n_cut_rounds,
+                                    n_uni_rounds_undone,
+                                    uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                                     n_cuts_added,
                                     n_int_probes,
                                     n_int_probe_improvements,
@@ -2270,6 +2327,8 @@ pub fn solve_spatial_tree_lns(
                 node_lp_s,
                 n_cut_forms: cut_forms.len(),
                 n_cut_rounds,
+                n_uni_rounds_undone,
+                uni_below_root: uni_below_root && !uni_atoms.is_empty(),
                 n_cuts_added,
                 n_int_probes,
                 n_int_probe_improvements,
@@ -2327,6 +2386,8 @@ pub fn solve_spatial_tree_lns(
             node_lp_s,
             n_cut_forms: cut_forms.len(),
             n_cut_rounds,
+            n_uni_rounds_undone,
+            uni_below_root: uni_below_root && !uni_atoms.is_empty(),
             n_cuts_added,
             n_int_probes,
             n_int_probe_improvements,
@@ -3094,25 +3155,32 @@ fn separation_loop(
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
     forms: &[ConvexQuadForm],
+    uni_atoms: &[UniAtom],
+    uni_rounds: usize,
     rounds: usize,
     node: &mut SpatialNodeResult,
     inherited: &Rc<Vec<FixedRow>>,
     n_lp_solves: &mut usize,
     n_node_pivots: &mut usize,
-) -> (Rc<Vec<FixedRow>>, usize, usize) {
+) -> (Rc<Vec<FixedRow>>, usize, usize, usize, bool) {
     use crate::lp::basis::BASIC;
     let mut cuts: Vec<FixedRow> = inherited.as_ref().clone();
     let mut best_bound = node.bound;
     let mut done = 0usize;
     let mut added = 0usize;
-    for _ in 0..rounds {
+    // Rounds with the tangents on that were kept (raised the LP or proved the
+    // node infeasible).
+    let mut uni_kept = 0usize;
+    let mut undone = false;
+    for round in 0..rounds {
+        let uni_atoms: &[UniAtom] = if round < uni_rounds { uni_atoms } else { &[] };
         if node.status != LpStatus::Optimal {
             break;
         }
         if opts.deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        let new = if spec.norm_terms.is_empty() {
+        let new = if spec.norm_terms.is_empty() && uni_atoms.is_empty() {
             separate_round(forms, &node.x, 1e-6, config.max_cuts_per_round)
         } else {
             // #2421: the norms' tangents at the LP point, ranked with the quadratic
@@ -3124,6 +3192,13 @@ fn separation_loop(
                     .chain(spec.norm_terms.iter().filter_map(|t| {
                         t.separate(&node.x, &spec.global_lo, &spec.global_hi, 1e-6)
                     }))
+                    // The univariate tangents hold on this node's box (the children
+                    // inherit cuts, and their boxes are sub-boxes of it).
+                    .chain(
+                        uni_atoms
+                            .iter()
+                            .filter_map(|a| a.separate(&node.x, lo, hi, 1e-6)),
+                    )
                     .collect();
             all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             all.truncate(config.max_cuts_per_round);
@@ -3153,10 +3228,22 @@ fn separation_loop(
         *n_node_pivots += next.n_pivots;
         match next.status {
             LpStatus::Optimal => {
-                done += 1;
-                added += k;
                 let stalled = next.obj - node.obj <= 1e-6 * node.obj.abs().max(1.0);
                 best_bound = best_bound.max(next.bound);
+                if stalled && round < uni_rounds {
+                    // With the tangents on, a round that does not raise the LP
+                    // objective is undone: its rows only move the LP point among
+                    // alternative optima, which re-steers branching, and the
+                    // children would inherit them. Its bound still counts (its
+                    // rows are valid). Without the tangents the round is kept as
+                    // before.
+                    cuts.truncate(base_len);
+                    undone = true;
+                    break;
+                }
+                uni_kept += usize::from(round < uni_rounds);
+                done += 1;
+                added += k;
                 // The re-solve skips OBBT; keep the first solve's tightenings. It
                 // is also always warm, so keep the first solve's warm-start record:
                 // that is what `n_warm_starts` reports (the inherited basis).
@@ -3175,11 +3262,12 @@ fn separation_loop(
                 // feasible point.
                 done += 1;
                 added += k;
+                uni_kept += usize::from(round < uni_rounds);
                 let (ws, wm) = (node.warm_started, node.warm_shape_mismatch);
                 *node = next;
                 node.warm_started = ws;
                 node.warm_shape_mismatch = wm;
-                return (Rc::new(cuts), done, added);
+                return (Rc::new(cuts), done, added, uni_kept, undone);
             }
             LpStatus::Unbounded | LpStatus::IterLimit | LpStatus::Numerical => {
                 cuts.truncate(base_len);
@@ -3188,7 +3276,7 @@ fn separation_loop(
         }
     }
     node.bound = best_bound;
-    (Rc::new(cuts), done, added)
+    (Rc::new(cuts), done, added, uni_kept, undone)
 }
 
 /// #1962: the cuts a node hands its children -- those whose slack is NONBASIC
@@ -5547,6 +5635,72 @@ mod gap_criterion_tests {
             2 * 11 + 2,
             "cut-loop probe did not run every assertion"
         );
+    }
+
+    /// `DISCOPT_KERNEL_UNI_TANGENT_CUTS`: tangents whose root rounds raise
+    /// nothing are undone and not run below the root, so the tree is the one
+    /// without them, node for node. The atom `w = exp(u)` sits in no
+    /// row and costs next to nothing: its root tangent is violated and moves
+    /// the objective by less than the stall test's step (MINLPLib gsg_0001 was this case at scale).
+    #[test]
+    fn uni_tangents_that_raise_nothing_at_the_root_leave_the_tree_unchanged() {
+        use crate::bnb::spatial_kernel::UniTerm;
+        // Without the squares (they are tangent atoms too): `-7x - 8y + xy`
+        // over the integer grid, so the tree still branches.
+        let mut spec = convex_iqp_spec();
+        spec.terms.clear();
+        spec.c[2] = 0.0;
+        spec.c[3] = 0.0;
+        // `x + y <= 6.5` so the root LP is fractional and the tree branches.
+        spec.fixed_rows[0].rhs = 6.5;
+        // `w = exp(u)`, `u` in [0, 2]. The costs pull `u` up and `w` down at a
+        // ratio between the envelope's tangent slopes, so the LP sits at a
+        // breakpoint of the under-estimator, below the curve; a tangent there
+        // raises the objective by about 1e-8, below the stall test's 1e-6
+        // relative step.
+        spec.n_cols += 2;
+        spec.c.extend([-1.5e-7, 1e-7]);
+        spec.integrality.extend([false, false]);
+        spec.global_lo.extend([0.0, -10.0]);
+        spec.global_hi.extend([2.0, 10.0]);
+        spec.uni_terms.push(UniTerm {
+            cols: vec![5],
+            coeffs: vec![1.0],
+            cst: 0.0,
+            w: 6,
+            atom: mc::Univariate::Exp,
+            branch_through: false,
+        });
+        let opts = SimplexOptions::default();
+        let off = SpatialTreeConfig::default();
+        let on = SpatialTreeConfig {
+            uni_cut_rounds_root: 30,
+            uni_cut_rounds_node: 3,
+            ..off
+        };
+        let r_off = solve_spatial_tree(&spec, &off, &opts);
+        let r_on = solve_spatial_tree(&spec, &on, &opts);
+        let mut checked = 0usize;
+        assert_eq!(r_off.status, TreeStatus::Optimal, "{r_off:?}");
+        assert_eq!(r_on.status, TreeStatus::Optimal, "{r_on:?}");
+        checked += 2;
+        // The probe fired: a root round was separated and undone.
+        assert_eq!(r_off.n_uni_rounds_undone, 0);
+        assert_eq!(r_on.n_uni_rounds_undone, 1, "{r_on:?}");
+        assert!(!r_off.uni_below_root && !r_on.uni_below_root, "{r_on:?}");
+        checked += 3;
+        assert!(r_off.node_count > 1, "the tree must branch: {r_off:?}");
+        assert_eq!(r_on.node_count, r_off.node_count);
+        assert_eq!(r_on.incumbent, r_off.incumbent);
+        assert_eq!(r_on.bound, r_off.bound);
+        // The undone round's bound still counts (its rows are valid), so the
+        // root bound may only rise, and stays below the optimum.
+        let opt = r_off.incumbent.unwrap();
+        assert!(r_on.root_bound >= r_off.root_bound, "{r_on:?}");
+        assert!(r_on.root_bound <= opt + 1e-9, "{r_on:?}");
+        assert_eq!((r_on.n_cut_rounds, r_on.n_cuts_added), (0, 0), "{r_on:?}");
+        checked += 7;
+        assert_eq!(checked, 12, "gating probe did not run every assertion");
     }
 
     /// #1962: a child inherits exactly the cuts binding at its parent, and the

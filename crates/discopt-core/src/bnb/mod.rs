@@ -24,6 +24,7 @@ pub mod spatial_kernel;
 pub mod spatial_propagate;
 pub mod spatial_tree;
 pub mod tree_manager;
+pub mod uni_tangent_cuts;
 
 // Re-export primary public types for convenience.
 pub use branching::{BranchDecision, Pseudocosts, UniFn, VarBranchInfo};
