@@ -90,7 +90,7 @@ class _Recorder:
     def wrap(self, fn, key: str):
         @functools.wraps(fn)
         def wrapper(*a, **k):
-            path = ">".join([f[0] for f in self.stack] + [key])
+            path = f"{self.stack[-1][0]}>{key}" if self.stack else key
             frame = [path, 0.0]
             self.stack.append(frame)
             t0 = time.perf_counter()
