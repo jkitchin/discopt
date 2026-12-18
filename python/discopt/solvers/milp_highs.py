@@ -398,6 +398,57 @@ def _fit_rows_to_window(
     return a.tocsr(), rhs
 
 
+def _mip_row_scaling_hazard(
+    a_csc: sp.spmatrix, int_mask: Optional[np.ndarray], large_tol: float
+) -> Optional[tuple[int, float]]:
+    """The first row HiGHS's MIP solver would scale past its own matrix window, or ``None``.
+
+    HiGHS's MIP presolve (``HPresolve::scaleMIP``, HiGHS 1.16) multiplies every row
+    holding a continuous column by ``2**round(-log2 m_c)``, ``m_c`` the row's largest
+    continuous ``|a_ij|``, and leaves integer columns unscaled. A row whose largest
+    integer term ``m_i`` dwarfs ``m_c`` therefore leaves presolve with an integer
+    coefficient near ``m_i / m_c``. At or past ``large_matrix_value`` the MIP solver's
+    own LP relaxation is refused by ``passModel``, the root LP is empty (0 columns,
+    "LP solved to unexpected status: Empty"), and the RENS heuristic then reads that
+    empty LP's bounds: a null dereference that kills the process
+    (``HighsSearch::evaluateNode``), or with other numerics a final "Empty" status.
+    Every coefficient handed in is inside the window, so :func:`_fit_rows_to_window`
+    cannot see it: the hazard is the *ratio*, which no row scaling changes.
+
+    Measured on the nonconvex pump's projection of gdplib syngas under the hull
+    lowering (72 such rows, ratio 1e16: hull eps-perspective rows pairing a big-M
+    near 3e13 on a binary with 1e-8 terms) and on its 5-row delta-debugged reduction
+    (ratio 3e21), which segfaults the HiGHS 1.16.1 CLI. Dropping the tiny terms
+    removes the crash; rescaling one row exactly leaves the crash or the "Empty"
+    status.
+
+    Conservative: rounding the scale to a power of two can multiply the ratio by up
+    to ``sqrt(2)``, so a row is flagged at ``ratio * sqrt(2) >= large_tol``. It may
+    flag a row HiGHS's presolve would have removed first; a false hit costs one point
+    MILP on the other engine, never an answer.
+    """
+    if int_mask is None or a_csc.nnz == 0:
+        return None
+    is_int = np.asarray(int_mask, dtype=bool)
+    if not is_int.any() or is_int.all():
+        return None
+    a = sp.csr_matrix(a_csc)
+    col_is_int = is_int[a.indices]
+    a_abs = np.abs(a.data)
+    rows = np.repeat(np.arange(a.shape[0]), np.diff(a.indptr))
+    max_int = np.zeros(a.shape[0])
+    max_cont = np.zeros(a.shape[0])
+    np.maximum.at(max_int, rows[col_is_int], a_abs[col_is_int])
+    np.maximum.at(max_cont, rows[~col_is_int], a_abs[~col_is_int])
+    mixed = (max_int > 0) & (max_cont > 0)
+    ratio = np.zeros(a.shape[0])
+    ratio[mixed] = max_int[mixed] / max_cont[mixed]
+    hit = np.flatnonzero(ratio * math.sqrt(2.0) >= large_tol)
+    if hit.size == 0:
+        return None
+    return int(hit[0]), float(ratio[hit[0]])
+
+
 def _stack_rows(
     A_ub: Optional[Union[np.ndarray, sp.spmatrix]],
     b_ub: Optional[np.ndarray],
@@ -574,6 +625,13 @@ def solve_milp_point(
     lowering: the pump's projection rows held a sub-window coefficient on a free
     column, and the raise escaped ``Model.solve`` past the pump's Rust fallback.
     :func:`solve_milp`, whose callers publish the bound, still raises.
+
+    SAFETY GUARD (not a flag, not a graduation candidate): a model with a row
+    :func:`_mip_row_scaling_hazard` flags is refused the same way, before HiGHS sees
+    it. Such a row makes HiGHS 1.16's MIP solver dereference an empty LP relaxation
+    and kill the process (gdplib syngas under the hull lowering), which no in-process
+    fallback can catch. The rule is a property of the matrix, so a refusal costs one
+    point MILP on the next engine, never an answer.
     """
     t0 = time.time()
     try:
@@ -590,6 +648,7 @@ def solve_milp_point(
             None,
             presolve=True,
             max_nodes=max_nodes,
+            refuse_scaling_hazard=True,
         )
     except HighsRowRefusal as exc:
         return MILPResult(
@@ -719,8 +778,13 @@ def _solve_milp_once(
     mip_start: Optional[np.ndarray],
     presolve: bool,
     max_nodes: Optional[int] = None,
+    refuse_scaling_hazard: bool = False,
 ) -> MILPResult:
-    """One HiGHS MILP solve; ``presolve=False`` is the #1634 cross-solve, not an option."""
+    """One HiGHS MILP solve; ``presolve=False`` is the #1634 cross-solve, not an option.
+
+    ``refuse_scaling_hazard`` raises :class:`HighsRowRefusal`, before HiGHS sees the
+    model, when :func:`_mip_row_scaling_hazard` flags a row.
+    """
     highspy = _require_highspy()
     t0 = time.time()
 
@@ -756,6 +820,16 @@ def _solve_milp_once(
             highspy.HighsVarType.kInteger if f else highspy.HighsVarType.kContinuous
             for f in int_mask
         ]
+        if refuse_scaling_hazard:
+            hazard = _mip_row_scaling_hazard(a_csc, int_mask, large_tol)
+            if hazard is not None:
+                row, ratio = hazard
+                raise HighsRowRefusal(
+                    f"row {row} has integer/continuous coefficient ratio {ratio:.3g}; "
+                    "HiGHS's MIP presolve would scale its integer term past "
+                    f"large_matrix_value ({large_tol:g}), and the MIP solver then reads an "
+                    "empty LP relaxation (process crash in HiGHS 1.16)"
+                )
 
     # Every option write is checked: a rejected option would silently leave the
     # solve on a different configuration than the one reported (CLAUDE.md §6/§7).
