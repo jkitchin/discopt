@@ -4828,6 +4828,77 @@ def _clamped_run_accepted(model, res, floor):
     return res
 
 
+#: ``DISCOPT_KERNEL_FIRST_TRIAL`` counters: ``trials`` run, ``final`` (the trial's
+#: exit ended the solve), ``handed_over`` (rerun with the trial off), ``seeded`` (the
+#: rerun adopted the trial's point as its seed), ``bound_kept`` (the rerun's
+#: uncertified bound was raised to the trial's).
+KERNEL_FIRST_TRIAL_STATS: dict[str, int] = {
+    "trials": 0,
+    "final": 0,
+    "handed_over": 0,
+    "seeded": 0,
+    "bound_kept": 0,
+}
+
+#: The node cap of the ``DISCOPT_KERNEL_FIRST_TRIAL`` trial (see
+#: :attr:`~discopt.solver_tuning.SolverTuning.kernel_first_trial`).
+_KERNEL_FIRST_TRIAL_NODES = 200
+
+
+def _kernel_first_trial_nodes() -> int:
+    """The trial's node cap: ``DISCOPT_KERNEL_FIRST_TRIAL_NODES`` (a positive count),
+    else :data:`_KERNEL_FIRST_TRIAL_NODES`. A count, never a clock, so a
+    deterministic solve stays deterministic."""
+    raw = os.environ.get("DISCOPT_KERNEL_FIRST_TRIAL_NODES")
+    if raw is None or not raw.strip():
+        return _KERNEL_FIRST_TRIAL_NODES
+    n = int(raw)
+    if n <= 0:
+        raise ValueError(f"DISCOPT_KERNEL_FIRST_TRIAL_NODES must be positive, got {raw!r}")
+    return n
+
+
+def _kernel_first_trial_applies(model, kernel_trial: Optional[tuple], max_nodes) -> bool:
+    """Whether this kernel call runs the ``DISCOPT_KERNEL_FIRST_TRIAL`` trial: the
+    flag is on, this is not the rerun after a trial, the caller's node limit exceeds
+    the trial's cap, and the call is not an LNS sub-tree (whose budget is the
+    parent's).
+
+    The node-limit condition makes the trial's ``node_limit`` exit unambiguous: it is
+    always the trial's own cap, never the caller's. A trial at the caller's own limit
+    could not report what the unchanged path reports for that limit (that path has
+    the seed), so it does not run; the solve takes the unchanged path."""
+    if kernel_trial is not None or not _tuning().kernel_first_trial:
+        return False
+    if int(max_nodes) <= _kernel_first_trial_nodes():
+        return False
+    from discopt._relax import lns as _lns_mod
+
+    return not _lns_mod.in_sub_solve()
+
+
+def _kernel_first_trial_rerun(res: dict, n_orig: int, repaired: dict, call):
+    """Hand a trial that did not end the solve over to ``call((bound, point))``, the
+    unchanged kernel path with the trial off. Kept from the trial: its bound
+    (internal minimize convention) when finite, and its incumbent point, mapped to
+    the pricer's repaired point when it has one; the rerun re-verifies the point
+    before adopting it as a seed, as it does every other candidate."""
+    bound = res.get("bound")
+    t_bound = float(bound) if bound is not None and math.isfinite(float(bound)) else None
+    point = None
+    x = res.get("incumbent_x")
+    if res.get("incumbent") is not None and x is not None and len(x) >= n_orig:
+        point = np.asarray(x, dtype=np.float64)[:n_orig].copy()
+        rep = repaired.get(point.tobytes())
+        if rep is not None:
+            point = np.asarray(rep, dtype=np.float64)[:n_orig].copy()
+    out = call((t_bound, point))
+    # The trial's nodes are part of the solve's work.
+    if out is not None and getattr(out, "node_count", None) is not None:
+        out.node_count = int(out.node_count) + int(res.get("node_count") or 0)
+    return out
+
+
 def _try_native_spatial_kernel(
     model,
     lb,
@@ -4859,6 +4930,10 @@ def _try_native_spatial_kernel(
     # #2421: the caller's ``ipopt_options`` / ``pounce_options``, for every NLP solve
     # on this route (seed, in-tree repair, exit repair).
     nlp_options: Optional[dict] = None,
+    # ``DISCOPT_KERNEL_FIRST_TRIAL``: ``None`` on a first call; ``(bound, point)``
+    # (internal minimize convention; either may be ``None``) on the rerun after a
+    # trial that did not end the solve, which then runs with the trial off.
+    kernel_trial: Optional[tuple] = None,
 ):
     """Issue #764: if the native Rust spatial kernel is enabled and the model is in
     its covered subset — scalar variables; bilinear / monomial / affine-square / sqrt
@@ -5042,7 +5117,12 @@ def _try_native_spatial_kernel(
     # (or never start on a root LP that is infeasible).
     _seed_stop_at = None
     _probe_seed: Optional[tuple] = None
-    if _kernel_seed_root_probe_enabled():
+    # ``DISCOPT_KERNEL_FIRST_TRIAL``: the capped kernel trial runs first, at the main
+    # call below, in place of the root probe and the seed search; a trial that does
+    # not end the solve hands over to a rerun of this function with the trial off
+    # (:func:`_kernel_first_trial_rerun`), which takes the path below unchanged.
+    _trial_first = _kernel_first_trial_applies(model, kernel_trial, max_nodes)
+    if _kernel_seed_root_probe_enabled() and not _trial_first:
         _t_phase = time.perf_counter()
         _probe_hooks: Optional[dict] = None
         if _kernel_probe_hook_enabled():
@@ -5107,7 +5187,9 @@ def _try_native_spatial_kernel(
 
     # Task 1: obtain a cheap, rigorously-verified feasible seed for the cutoff.
     _t_phase = time.perf_counter()
-    if _probe_seed is not None:
+    if _trial_first:
+        initial_incumbent, seed_point = None, None
+    elif _probe_seed is not None:
         initial_incumbent, seed_point = _probe_seed
     else:
         initial_incumbent, seed_point = _native_kernel_seed(
@@ -5142,6 +5224,19 @@ def _try_native_spatial_kernel(
             ):
                 initial_incumbent, seed_point = _hf_internal, _hf_x
                 HEUR_FIRST_STATS["kernel_seed"] += 1
+    # ``DISCOPT_KERNEL_FIRST_TRIAL``: the point a trial that did not certify found,
+    # re-verified here like the heuristics-first point.
+    if isinstance(kernel_trial, tuple) and kernel_trial[1] is not None:
+        _kt_x = np.asarray(kernel_trial[1], dtype=np.float64)[:n_orig].copy()
+        if _kt_x.shape[0] >= n_orig:
+            _kt_ok, _kt_obj = _native_kernel_verify_point(model, _kt_x, source=source)
+            if _kt_ok and _kt_obj is not None:
+                _kt_internal = sign * float(_kt_obj) - off
+                if math.isfinite(_kt_internal) and (
+                    initial_incumbent is None or _kt_internal < initial_incumbent
+                ):
+                    initial_incumbent, seed_point = _kt_internal, _kt_x
+                    KERNEL_FIRST_TRIAL_STATS["seeded"] += 1
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
@@ -5149,7 +5244,7 @@ def _try_native_spatial_kernel(
     # #2421: no verified seed on an integer model -> a capped kernel trial; the
     # Python tree takes over if the kernel finds no incumbent either.
     _unseeded_trial = False
-    if initial_incumbent is None and _kernel_seed_gate_enabled():
+    if initial_incumbent is None and _kernel_seed_gate_enabled() and not _trial_first:
         from discopt.modeling.core import VarType as _VT
 
         _unseeded_trial = any(v.var_type != _VT.CONTINUOUS for v in model._variables)
@@ -5475,12 +5570,80 @@ def _try_native_spatial_kernel(
         _main_spec = _kernel_sign_symmetry_main(
             _main_spec, deadline=_kernel_spec_pass_deadline(outer_deadline)
         )
-    _t_phase = time.perf_counter()
-    with _timing.charge("rust"):
-        res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
-    _native_rust_s += time.perf_counter() - _t_phase
+    if _trial_first:
+        _trial_nodes = _kernel_first_trial_nodes()
+        _trial_kwargs = dict(solve_kwargs)
+        _trial_kwargs["max_nodes"] = _trial_nodes  # < the caller's (see the gate)
+        # The trial has no seed, so it may not spend the run's clock: on a model whose
+        # nodes are slow, a trial that ran out the full limit would end the solve
+        # without the point the seed search finds. It gets the kernel phases' share
+        # (as the #2421 trial does), no extensions, and a time-out hands over.
+        _trial_tl = _trial_kwargs.get("time_limit_s")
+        if _trial_tl is not None:
+            _trial_kwargs["time_limit_s"] = _KERNEL_SEED_BUDGET_FRAC * float(_trial_tl)
+        _trial_kwargs.pop("bound_time_extension_s", None)
+        _trial_kwargs.pop("incumbent_time_extension_s", None)
+        _t_phase = time.perf_counter()
+        with _timing.charge("rust"):
+            res = _rust.solve_spatial_tree_py(**_main_spec, **_trial_kwargs)
+        _native_rust_s += time.perf_counter() - _t_phase
+        KERNEL_FIRST_TRIAL_STATS["trials"] += 1
+        if res is None:
+            return None  # model outside the covered subset -> Python path
+        # Only a certificate ends the solve. ``node_limit`` is the trial's own cap
+        # (it runs only below the caller's limit) and ``time_limit`` its share of the
+        # clock; both, and every other exit, hand over to the unchanged path.
+        _trial_status = res.get("status")
+        _trial_final = _trial_status == "optimal"
+        if _trial_final:
+            KERNEL_FIRST_TRIAL_STATS["final"] += 1
+        else:
+            KERNEL_FIRST_TRIAL_STATS["handed_over"] += 1
+            if _presolve_expand is not None:
+                res["incumbent_x"] = _presolve_expand(res)
+            return _kernel_first_trial_rerun(
+                res,
+                n_orig,
+                _pricer.repaired,
+                lambda _kt: _try_native_spatial_kernel(
+                    model,
+                    lb,
+                    ub,
+                    n_vars,
+                    gap_tolerance,
+                    max_nodes,
+                    time_limit,
+                    t_start,
+                    rust_time,
+                    jax_time,
+                    incumbent_time_extension=incumbent_time_extension,
+                    rr_reserve_s=rr_reserve_s,
+                    psd_cuts=psd_cuts,
+                    abs_gap_tolerance=abs_gap_tolerance,
+                    source=source,
+                    clamp_discard=clamp_discard,
+                    nlp_options=nlp_options,
+                    kernel_trial=_kt,
+                ),
+            )
+    else:
+        _t_phase = time.perf_counter()
+        with _timing.charge("rust"):
+            res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
+        _native_rust_s += time.perf_counter() - _t_phase
     if res is None:
         return None  # model outside the covered subset -> Python path
+    # ``DISCOPT_KERNEL_FIRST_TRIAL``: the bound of a trial that did not certify is a
+    # valid global bound for this run too (same spec root box, same model).
+    if (
+        isinstance(kernel_trial, tuple)
+        and kernel_trial[0] is not None
+        and res.get("status") in ("time_limit", "node_limit")
+        and res.get("bound") is not None
+        and float(kernel_trial[0]) > float(res["bound"])
+    ):
+        res["bound"] = float(kernel_trial[0])
+        KERNEL_FIRST_TRIAL_STATS["bound_kept"] += 1
     if _presolve_expand is not None:
         res["incumbent_x"] = _presolve_expand(res)
     res.update(meta)

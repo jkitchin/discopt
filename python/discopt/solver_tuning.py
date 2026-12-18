@@ -1869,6 +1869,22 @@ class SolverTuning:
     ``docs/dev/flag-retirement-audit.md``.
     """
 
+    kernel_first_trial: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_KERNEL_FIRST_TRIAL", default=False)
+    )
+    """Run a node-capped native-kernel trial before the kernel's seed search
+    (``DISCOPT_KERNEL_FIRST_TRIAL``, GDP plan Phase 1). Default **OFF**; ``=1`` opts
+    in. The cap is ``DISCOPT_KERNEL_FIRST_TRIAL_NODES`` (default 200 nodes), a count,
+    not a clock.
+
+    The trial is the main kernel call with ``max_nodes`` capped and the root probe
+    and the seed search skipped (the trivial and heuristics-first points still seed
+    it). If it certifies, or ends on the clock, that is the solve's result: the
+    kernel's ordinary exit, with no new acceptance rule. Otherwise the kernel path
+    runs again unchanged with the trial off, seeded additionally with the trial's
+    incumbent (re-verified) and with its bound kept when the rerun ends uncertified.
+    """
+
     # --- determinism (#1116) --------------------------------------------------
     deterministic: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_DETERMINISTIC", default=False)
