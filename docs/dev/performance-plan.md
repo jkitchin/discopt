@@ -23909,7 +23909,19 @@ acopf_caseactivsg25k_qcqp, 0.31 s on junkturn. A first version computed
 the repr cache key twice (about 1 s each on the 328k-column model); the
 helper now checks the key's refusals directly.
 
-PANEL_PLACEHOLDER
+Panels at 30 s, flag ON against OFF (`DISCOPT_FBBT_BEFORE_HEURISTICS`),
+on 939046307:
+- the 80 instances where the check costs most: 0 wrong, neither arm
+  certifies any; points 25 off / 24 on, the one mover (sjup2) found no
+  point in any of 4 serial runs with either arm;
+- the 804-instance population: 0 wrong, 0 of 1,463 checks past the
+  reference optimum; 360 solved by both, wall geometric ratio 0.995,
+  nodes 1.001; no ON-only. One OFF-only, kall_diffcircles_6 (29.3 s
+  against the 30 s limit): it certified in all 4 alternating serial
+  reps, 21.5-22.4 s in either arm.
+
+Cert-clean and not harmful; it changes nothing on the corpus but wall
+time, and saves the primal phases on every model FBBT refutes.
 
 ### 171.3 Found on the way: `lp_dive` on array variables
 
