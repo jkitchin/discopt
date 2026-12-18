@@ -23933,3 +23933,149 @@ Found here on the probe models above, and fixed the same way on main by
 the result intersected per column; sound because the DAG FBBT narrows only
 size-1 blocks backward, C-31). This branch keeps main's fix and adds a
 test on an array model without SOS rows.
+
+## 172. A node-capped kernel trial before the seed search (falsified, 2026-12-18)
+
+Hypothesis (GDP speed plan, phase 1): on small GDP lowerings the native
+spatial kernel's first-incumbent seed search (`_native_kernel_seed`: one
+NLP relaxation, one sub-NLP per enumerated integer assignment, then point
+verification) is most of the wall, and the kernel certifies many of those
+models in a few hundred nodes without it. So run the kernel without a seed,
+capped at N nodes, first. Run the seed only if the trial does not certify.
+Kill, written before the run: fewer than 5 gdplib cells improve by >30%, or
+any objective or status changes, or the trial adds >5% median wall on the
+instances it does not certify.
+
+Prototype: `DISCOPT_KERNEL_FIRST_TRIAL` (default off), commit `96ef0b12d`
+on branch `perf/gdp-p1-kernel-first-trial`. The branch is not merged and has
+no PR; the flag does not exist on main. At the kernel's main call, a seedless
+trial runs with N nodes (`DISCOPT_KERNEL_FIRST_TRIAL_NODES`, default 200) and
+0.5 of the remaining time, with no time extensions. It replaces the root probe
+and the seed search. Only `optimal` ends the solve. Any other exit hands over
+to the unchanged seeded run, which keeps the trial's bound and its
+re-verified point. The trial does not run when the caller's `max_nodes` is
+at or below N, or inside an LNS sub-solve. Every probe asserted
+`discopt.__file__` under the worktree and the branch's
+`KERNEL_FIRST_TRIAL_STATS` marker.
+
+### 172.1 Entry: the seed against heuristics-first
+
+11 gdplib cells (`convert_pyomo_gdp(...).model.solve(gdp_method=...,
+time_limit=120)`), four arms interleaved and rotated per rep, 3 reps. The
+arms: base; seed patched to return nothing; `DISCOPT_HEUR_FIRST=0`; both.
+Wall mean ± sd in s. Rep 1 ran at load 18-60, hence the wide sds.
+
+- On the small cells, the seed is most of the wall:
+  - eight_process big-M :: 3.39 ± 1.95 → 0.37
+  - ex_633 :: 1.79 → 0.29
+  - modprodnet :: big-M 3.82 → 1.32; hull 4.74 → 1.62
+  - nonconvex_hen :: 4.42 → 0.87
+- Heuristics-first is the larger cost on spectralog and syngas:
+  - spectralog big-M :: base 12.42, no-HF 6.76, neither 2.19
+  - spectralog hull :: base 9.82, no-HF 4.51, neither 1.85
+  - syngas :: base 28.94, no-HF 21.44, neither 12.45
+- cstr, with the seed patched out, reaches the #2421 unseeded trial. That
+  trial finds no incumbent and declines to the Python tree: a 120 s time-out
+  against 52 s (big-M) and 73 s (hull). The prototype does not go through that
+  gate. With the flag on, cstr stays on the kernel and is optimal in 67.3 s
+  (big-M) and 76.1 s (hull), 1 rep.
+- Clause (a) passes: 9 cells improve by more than 30%.
+
+The seed does not run through JAX. Measured on `96ef0b12d`:
+- The seed's evaluator comes from `_make_evaluator` (`solver.py`, via
+  `build_evaluator`).
+- Wrapping `_native_kernel_seed` on eight_process big-M and nonconvex_hen
+  big-M (both optimal) gave:
+  - `sys.modules` holds 0 `jax` modules before the seed, after it, and at
+    the end of the solve;
+  - an import hook saw no `jax` import at all;
+  - both evaluators built are `TapeNLPEvaluator`.
+- On eight_process hull, the seed is not called at all.
+
+The seed's cost is in its NLP solves, not in the JAX fallback.
+
+### 172.2 The trial's cost on the corpus
+
+On the in-repo corpus (`python/tests/data/minlplib_nl/`, 74 files, N=1000,
+30 s), the trial fires on 36 files. Its certified objectives match
+`minlplib.solu` on 29 of 29.
+
+The first design accepted a trial `time_limit` exit as final, and lost
+incumbents:
+- beuster :: no point
+- casctanks :: 26.44 against 9.16
+- tspn12 :: 511.98 against 262.6
+
+So a time-out now hands over.
+
+Cost run: 36 files, arms off/N=50/200/1000, interleaved and rotated, 3 reps,
+30 s, load about 3-7. The command is per file and arm:
+
+```
+DISCOPT_KERNEL_FIRST_TRIAL=<0|1> DISCOPT_KERNEL_FIRST_TRIAL_NODES=<N> \
+    python -u corpus_trial.py <marker> <file>.nl 30 <arm>
+```
+
+Here `corpus_trial.py` is `from_nl(path).solve(time_limit=30)` with a seed-call
+counter. The table is the median of the per-file ON/OFF wall ratio (3-rep
+means):
+
+- N=50 :: all 0.903; certified by the trial (n=21) 0.742; handed over
+  (n=15) 1.033
+- N=200 :: all 0.779; certified (n=25) 0.735; handed over (n=11) 1.000
+- N=1000 :: all 0.741; certified (n=29) 0.720; handed over (n=7) 1.000
+
+The handover medians are diluted: 6 of the 11 at N=200 time out at 30 s in
+both arms. On the 5 handovers that finish, the N=200 median is **1.07**:
+- ex8_5_3 :: 1.07
+- nvs05 :: 1.55
+- st_e36 :: 1.02
+- tanksize :: 1.16
+- tspn10 :: 0.90
+
+Clause (c) fires. This is not spread: per-file sds are ≤ 0.05 s and node
+counts are identical across reps. N=1000 also loses tspn10's certificate
+(0/3 against 2/3 off).
+
+The cause is that node counts add. Examples:
+- nvs05 :: 509 = 200 + 309
+- ex8_5_3 :: 569 = 200 + 369, which is off + 200
+- tanksize :: 621 = 200 + 421
+- st_e36 :: 265 = 200 + 65
+
+A handover pays for the N discarded nodes and then for the whole seed search;
+an nvs05 node costs about 20 ms.
+
+### 172.3 Falsified: skipping the seed on handover
+
+The fix tried for the class: when the trial has a verified point, the
+handover run skips the seed search. It was a prototype env switch and has
+been reverted. Run on 11 handover files, arms off/on/skip at N=200,
+interleaved, 3 reps, 30 s:
+
+- Wins:
+  - ex8_5_3 :: 1.06 → 0.45 s
+  - st_e36 :: 4.14 → 1.03 s
+  - tanksize :: 2.39 → 1.70 s
+- nvs05 is not fixed: off 8.50 s, skip 12.75 s, on 13.27 s.
+- tspn10 :: off certifies 3/3 at 14.79 ± 0.11 s; on 2/3 (22.08 ± 6.87 s, one
+  rep ending at 225.4737); skip 0/3, all at 225.4737 against 225.1261.
+  - That is a lost certificate and a worse incumbent, a bar-1/2 failure.
+  - tspn10 needs the seed's point, and the trial's point is not a substitute.
+- Time-outs (4stufen, bchoco06, casctanks, tspn12) have the same objective in
+  every arm and rep. On beuster and bchoco07, off found a point in 1 of 3
+  reps; on and skip found one in 0 of 3.
+
+Retracted: the cost run's "tspn10 2/3 → 3/3" under the trial was luck. Under
+the trial, tspn10 is bimodal, and lost 1 of 3 reps here.
+
+### 172.4 Verdict
+
+Clause (c) kills the trial at every N. The one class fix tried makes tspn10
+strictly worse. The cost is structural: a trial that does not certify throws
+its nodes away. A version that keeps them needs the kernel to resume its own
+tree, and no Rust API for that exists.
+
+The seed's cost on the small cells (eight_process 3.4 → 0.4 s) is real, and
+it remains the target. The direct lever is to cut the seed's own cost (its
+NLP solves, 172.1), not to avoid the seed. That work is not started.
