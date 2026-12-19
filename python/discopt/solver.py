@@ -19707,6 +19707,24 @@ def _runs_in_fresh_stack_chunk(fn: _F) -> _F:
     return cast(_F, wrapper)
 
 
+def _cyipopt_installed() -> bool:
+    """Whether ``cyipopt`` can be imported, without importing it.
+
+    ``find_spec`` locates the package without executing it (importing cyipopt can
+    abort a macOS process that already holds another OpenMP runtime, #2205). A module
+    already imported counts; ``sys.modules["cyipopt"] = None``, the standard way to
+    block an import in a test, does not.
+    """
+    import importlib.util
+
+    if "cyipopt" in sys.modules:
+        return sys.modules["cyipopt"] is not None
+    try:
+        return importlib.util.find_spec("cyipopt") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 @_runs_solve_result_checks
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
@@ -20364,6 +20382,20 @@ def solve_model(
         # only broad heuristic handlers and the solve returned without Ipopt.
         from discopt._openmp_guard import check_openmp_compatible
 
+        # An install without cyipopt at all is refused the same way. Without this
+        # check the request was served silently by other code: the convex MINLP
+        # route's fixed-NLP subsolves raised ImportError, were logged at DEBUG and
+        # reported ``no_feasible_point``, the solve fell back to the default path,
+        # which logged "Using Ipopt (via cyipopt)" and finished on POUNCE. A
+        # backend comparison then labelled POUNCE's numbers "ipopt".
+        if not _cyipopt_installed():
+            raise ModuleNotFoundError(
+                f"nlp_solver={nlp_solver!r} needs cyipopt, which is not installed. "
+                "Install it with `pip install 'discopt[ipopt]'` (it also needs the Ipopt "
+                "C library), or use the default nlp_solver='pounce', a pure-Rust port "
+                "of Ipopt.",
+                name="cyipopt",
+            )
         check_openmp_compatible("cyipopt", feature=f"nlp_solver={nlp_solver!r}")
 
     # C-18: the "midpoint" mode returned the McCormick underestimator's VALUE at

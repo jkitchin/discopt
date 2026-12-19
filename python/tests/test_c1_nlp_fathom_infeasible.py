@@ -119,9 +119,17 @@ def test_nonrigorous_fathom_is_not_reported_infeasible(monkeypatch):
     m = _build_feasible_nonconvex_minlp()
     real_cls = S.PyTreeManager
 
-    monkeypatch.setattr(
-        S, "PyTreeManager", lambda *a, **k: _ExhaustNoIncumbentTree(real_cls, *a, **k)
-    )
+    trees = []
+
+    def _make_tree(*a, **k):
+        trees.append(_ExhaustNoIncumbentTree(real_cls, *a, **k))
+        return trees[-1]
+
+    monkeypatch.setattr(S, "PyTreeManager", _make_tree)
+    # The Python tree, not the native kernel: these doubles wrap ``PyTreeManager``.
+    # (This used to pass ``nlp_solver="ipopt"`` for that, which an install without
+    # cyipopt now refuses; Ipopt was never exercised, the node NLP is stubbed.)
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setattr(S, "_solve_node_nlp", _failing_node_nlp)
     monkeypatch.setattr(S, "_solve_root_node_multistart", _failing_multistart)
     # No rigorous relaxation bound available (mccormick 'none' + no interval save):
@@ -133,12 +141,14 @@ def test_nonrigorous_fathom_is_not_reported_infeasible(monkeypatch):
         time_limit=20.0,
         max_nodes=5000,
         mccormick_bounds="none",
-        nlp_solver="ipopt",
         subnlp_enabled=False,
         rens=False,
         presolve=False,
         skip_convex_check=True,
     )
+
+    # Probe fired (CLAUDE.md section 6): the wrapped Python tree imported a batch.
+    assert trees and trees[0]._imported >= 1, "the Python tree path was not exercised"
 
     # Headline: the false certificate must be gone. A feasible model must never be
     # declared infeasible off non-rigorous fathoms.
