@@ -10,6 +10,15 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Fixed
+
+- **A separable convex objective is proved optimal on the native spatial kernel
+  (#2651).** The kernel's convex-form cuts treated a sum of squares as one form and added
+  one combined tangent per round, which stalled; the 100-variable model from the 0.17.0
+  known issue did not return without `time_limit`. Each independent block of a form now
+  gets its own tangent (`DISCOPT_KERNEL_CONVEX_CUT_SPLIT`, default ON, `=0` restores the
+  old cuts), and that model is certified at the root in about 3 s.
+
 ## [0.17.0] - 2026-12-19
 
 ### Added

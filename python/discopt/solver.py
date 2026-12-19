@@ -5354,6 +5354,10 @@ def _try_native_spatial_kernel(
     _cut_rounds = _kernel_convex_cut_rounds()
     if _cut_rounds is not None:
         solve_kwargs["cut_rounds_root"], solve_kwargs["cut_rounds_node"] = _cut_rounds
+        # #2651: one tangent per separable block of a form (default ON since its
+        # panel; ``=0`` opts out; see the helper).
+        if _kernel_convex_cut_split():
+            solve_kwargs["cut_split_forms"] = True
     # Tangent cuts of the univariate atoms at the LP point (default ON, =0 opts
     # out; see the helper).
     _uni_rounds = _kernel_uni_tangent_cut_rounds()
@@ -15828,6 +15832,46 @@ def _kernel_convex_cut_rounds() -> Optional[tuple[int, int]]:
     return root, node
 
 
+def _kernel_convex_cut_split() -> bool:
+    """#2651: ``DISCOPT_KERNEL_CONVEX_CUT_SPLIT`` -- separate each separable block of
+    a certified convex quadratic form on its own (``SpatialTreeConfig::cut_split_forms``,
+    ``detect_convex_quad_forms`` in ``crates/discopt-core/src/bnb/convex_quad_cuts.rs``),
+    a single variable included, instead of one aggregated tangent of the whole form;
+    a round's cut cap then counts restrictions, not blocks (``truncate_by_group``).
+    Read only when ``DISCOPT_KERNEL_CONVEX_CUTS`` is on.
+
+    Bound-changing: per round, one tangent per block, whose sum is the whole form's
+    tangent at the same point, so the LP is at least as tight. Soundness: a block's
+    tangent holds at every feasible point on its own (the block's ``Q`` is certified
+    positive semidefinite by the same Rump test, and rounding goes outward over the
+    global box as for a whole form). A restriction over more than ``MAX_FORM_DIM``
+    variables is not split (the size envelope #1962 was measured on).
+
+    Why: on ``sum_i (x_i - t_i)^2`` (100 terms) the aggregated tangent is Kelley's
+    method in 100 dimensions; most terms cost nothing at the LP point, the round
+    stalls, and ``Model.solve`` without a time limit did not return (#2651). Split,
+    the kernel root goes 2.88674 -> 3.074116 (optimum 3.0741188) in 9 rounds and
+    certifies in 1 node, 2.8 s.
+
+    **Graduated default ON** (``=0`` opts out), section 5 panels, 30 s, interleaved,
+    every incumbent ``verify_point``-ed: (1) ``issue1944_rlt_panel.py --with-corpus``,
+    272 instances, 1,632 checks, 0 problems; the split changes the forms on 39,
+    nodes 2,817 -> 2,693, geometric wall ratio 0.993, no certificate gained or lost.
+    (2) the 138 further MINLPLib instances (<= 2,000 variables) whose detected forms
+    the split changes, ``scip_parity_panel.py``: 563 checks, 0 problems, total wall
+    2,127.5 -> 2,113.1 s. Re-run 3x: kall_circlesrectangles_c1r13 certifies 3/3
+    (0/3 off); bounds rise on eq6_1 (-28.5 -> 2.6), ex8_4_2 (0.20 -> 0.33), tspn15
+    (254 -> 265), kall_circlesrectangles_c6r29 (0 -> 1.72). Reproducible losses: the
+    30 s bound of waterno2_04 (~52 -> 45.3), waterno2_06 (~15.5 -> ~10) and
+    p_ball_10b_5p_4d_m (~58.5 -> ~53), where more rounds stop stalling and cost
+    nodes; nvs05 certifies in both but 8.4 -> 14.4 s (its ON trajectory starts an
+    ALNS hook the OFF one never runs). ``performance-plan.md`` section 176.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_CONVEX_CUT_SPLIT", default=True)
+
+
 def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:
     """``DISCOPT_KERNEL_UNI_TANGENT_CUTS`` -- separate the tangent of every univariate
     atom ``w = f(a.x + c)`` of the native spatial kernel at the node LP point
@@ -19663,6 +19707,24 @@ def _runs_in_fresh_stack_chunk(fn: _F) -> _F:
     return cast(_F, wrapper)
 
 
+def _cyipopt_installed() -> bool:
+    """Whether ``cyipopt`` can be imported, without importing it.
+
+    ``find_spec`` locates the package without executing it (importing cyipopt can
+    abort a macOS process that already holds another OpenMP runtime, #2205). A module
+    already imported counts; ``sys.modules["cyipopt"] = None``, the standard way to
+    block an import in a test, does not.
+    """
+    import importlib.util
+
+    if "cyipopt" in sys.modules:
+        return sys.modules["cyipopt"] is not None
+    try:
+        return importlib.util.find_spec("cyipopt") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 @_runs_solve_result_checks
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
@@ -20320,6 +20382,20 @@ def solve_model(
         # only broad heuristic handlers and the solve returned without Ipopt.
         from discopt._openmp_guard import check_openmp_compatible
 
+        # An install without cyipopt at all is refused the same way. Without this
+        # check the request was served silently by other code: the convex MINLP
+        # route's fixed-NLP subsolves raised ImportError, were logged at DEBUG and
+        # reported ``no_feasible_point``, the solve fell back to the default path,
+        # which logged "Using Ipopt (via cyipopt)" and finished on POUNCE. A
+        # backend comparison then labelled POUNCE's numbers "ipopt".
+        if not _cyipopt_installed():
+            raise ModuleNotFoundError(
+                f"nlp_solver={nlp_solver!r} needs cyipopt, which is not installed. "
+                "Install it with `pip install 'discopt[ipopt]'` (it also needs the Ipopt "
+                "C library), or use the default nlp_solver='pounce', a pure-Rust port "
+                "of Ipopt.",
+                name="cyipopt",
+            )
         check_openmp_compatible("cyipopt", feature=f"nlp_solver={nlp_solver!r}")
 
     # C-18: the "midpoint" mode returned the McCormick underestimator's VALUE at

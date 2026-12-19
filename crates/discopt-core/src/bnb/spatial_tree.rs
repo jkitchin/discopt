@@ -18,7 +18,9 @@
 //!   `lo = p` for a split point `p in [lo,hi]`), whose union is the parent — so no
 //!   feasible point is ever lost.
 
-use crate::bnb::convex_quad_cuts::{detect_convex_quad_forms, separate_round, ConvexQuadForm};
+use crate::bnb::convex_quad_cuts::{
+    detect_convex_quad_forms, separate_round, truncate_by_group, ConvexQuadForm,
+};
 use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, ProofReject};
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::spatial_kernel::{
@@ -417,8 +419,17 @@ pub struct SpatialTreeConfig {
     pub cut_rounds_root: usize,
     /// #1962: separation rounds at every non-root node (see `cut_rounds_root`).
     pub cut_rounds_node: usize,
-    /// #1962: most cuts one round adds (the most violated first).
+    /// #1962: most cuts one round adds (the most violated first). With
+    /// `cut_split_forms` (#2651) it counts restrictions, not rows: the blocks of one
+    /// restriction stand or fall together (`truncate_by_group`), so a round can add
+    /// up to `MAX_FORM_DIM` (300) block cuts per restriction, not a hard 50 rows.
     pub max_cuts_per_round: usize,
+    /// #2651 (`DISCOPT_KERNEL_CONVEX_CUT_SPLIT`): register each separable block of a
+    /// convex quadratic form as a form of its own, a single variable included
+    /// ([`crate::bnb::convex_quad_cuts::detect_convex_quad_forms`]), so a round
+    /// adds one tangent per block instead of one aggregated tangent. Off (the
+    /// default) is the whole-form separator of #1962.
+    pub cut_split_forms: bool,
     /// #2421 (`DISCOPT_KERNEL_NORM_OA`): separation rounds at every node for the
     /// spec's Euclidean norms (`NormTerm::separate`, the tangent at the LP point),
     /// with the quadratic forms when those are configured too. `0` (the default)
@@ -566,6 +577,7 @@ impl Default for SpatialTreeConfig {
             cut_rounds_root: 0,
             cut_rounds_node: 0,
             max_cuts_per_round: 50,
+            cut_split_forms: false,
             norm_cut_rounds: 0,
             uni_cut_rounds_root: 0,
             uni_cut_rounds_node: 0,
@@ -1153,7 +1165,7 @@ pub fn solve_spatial_tree_lns(
     // separation is configured, so the default path never runs detection).
     let cut_forms: Vec<ConvexQuadForm> = if config.cut_rounds_root > 0 || config.cut_rounds_node > 0
     {
-        detect_convex_quad_forms(spec)
+        detect_convex_quad_forms(spec, config.cut_split_forms)
     } else {
         Vec::new()
     };
@@ -3230,26 +3242,26 @@ fn separation_loop(
         } else {
             // #2421: the norms' tangents at the LP point, ranked with the quadratic
             // forms' cuts by violation.
-            let mut all: Vec<(FixedRow, f64, bool)> =
-                forms
-                    .iter()
-                    .filter_map(|f| f.separate(&node.x, 1e-6))
-                    .chain(spec.norm_terms.iter().filter_map(|t| {
-                        t.separate(&node.x, &spec.global_lo, &spec.global_hi, 1e-6)
-                    }))
-                    .map(|(r, v)| (r, v, false))
-                    // The univariate tangents hold on this node's box (the children
-                    // inherit cuts, and their boxes are sub-boxes of it).
-                    .chain(
-                        uni_atoms
-                            .iter()
-                            .filter_map(|a| a.separate(&node.x, lo, hi, 1e-6))
-                            .map(|(r, v)| (r, v, true)),
-                    )
-                    .collect();
-            all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            all.truncate(config.max_cuts_per_round);
-            all.into_iter().map(|(r, _, uni)| (r, uni)).collect()
+            let all: Vec<((FixedRow, bool), f64, Option<usize>)> = forms
+                .iter()
+                .filter_map(|f| {
+                    f.separate(&node.x, 1e-6)
+                        .map(|(r, v)| ((r, false), v, Some(f.source)))
+                })
+                .chain(spec.norm_terms.iter().filter_map(|t| {
+                    t.separate(&node.x, &spec.global_lo, &spec.global_hi, 1e-6)
+                        .map(|(r, v)| ((r, false), v, None))
+                }))
+                // The univariate tangents hold on this node's box (the children
+                // inherit cuts, and their boxes are sub-boxes of it).
+                .chain(
+                    uni_atoms
+                        .iter()
+                        .filter_map(|a| a.separate(&node.x, lo, hi, 1e-6))
+                        .map(|(r, v)| ((r, true), v, None)),
+                )
+                .collect();
+            truncate_by_group(all, config.max_cuts_per_round)
         };
         if new.is_empty() {
             break;
@@ -5638,6 +5650,109 @@ mod gap_criterion_tests {
         keys.dedup();
         assert!(seen.len() - keys.len() <= base.node_count, "{seen:?}");
         assert!(checks >= 1);
+    }
+
+    /// #2651: `min Σ (x_i − t_i)²` over `[-5, 5]^n` with `x_i + x_{i+1} >= −2`, the
+    /// issue's separable shape. `t` repeats `(−1.5, −1.5, 1)`: in each triple the
+    /// first pair is pushed to `(−1, −1)` and every other row is slack, so the
+    /// optimum is `0.5` per triple. Most terms cost nothing at the LP point, so the
+    /// most violated tangents are on terms the LP moves for free.
+    fn separable_chain_spec(n_triples: usize) -> (SpatialKernelSpec, f64) {
+        let n = 3 * n_triples;
+        let t: Vec<f64> = (0..n)
+            .map(|i| if i % 3 == 2 { 1.0 } else { -1.5 })
+            .collect();
+        let spec = SpatialKernelSpec {
+            n_cols: 2 * n,
+            n_orig: n,
+            c: [vec![0.0; n], vec![1.0; n]].concat(),
+            integrality: vec![false; 2 * n],
+            global_lo: [vec![-5.0; n], vec![0.0; n]].concat(),
+            global_hi: [vec![5.0; n], vec![100.0; n]].concat(),
+            fixed_rows: (0..n - 1)
+                .map(|i| FixedRow {
+                    cols: vec![i, i + 1],
+                    coeffs: vec![-1.0, -1.0],
+                    rhs: 2.0,
+                })
+                .collect(),
+            terms: (0..n)
+                .map(|i| EnvTerm::AffineSquare {
+                    j: i,
+                    w: n + i,
+                    coeff: 1.0,
+                    cst: -t[i],
+                })
+                .collect(),
+            norm_terms: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![],
+            obbt_candidates: vec![],
+            obj_floor: None,
+        };
+        (spec, 0.5 * n_triples as f64)
+    }
+
+    /// #2651: with the whole objective one form, a round adds one aggregated
+    /// tangent and the tree does not certify within the node budget; split into
+    /// its separable blocks, with the round cap counting the objective once, the
+    /// root closes and the tree certifies the known optimum. Every bound of both
+    /// arms stays at or below it.
+    #[test]
+    fn split_convex_forms_certify_a_separable_objective_2651() {
+        let (spec, opt) = separable_chain_spec(20);
+        let opts = SimplexOptions::default();
+        let off = SpatialTreeConfig {
+            cut_rounds_root: 30,
+            cut_rounds_node: 3,
+            max_nodes: 300,
+            ..SpatialTreeConfig::default()
+        };
+        let on = SpatialTreeConfig {
+            cut_split_forms: true,
+            ..off
+        };
+        let r_off = solve_spatial_tree(&spec, &off, &opts);
+        let r_on = solve_spatial_tree(&spec, &on, &opts);
+        let mut checked = 0usize;
+        for r in [&r_off, &r_on] {
+            assert!(
+                r.bound <= opt + 1e-6 && r.root_bound <= opt + 1e-6,
+                "{r:?} vs {opt}"
+            );
+            // An incumbent is the lifted objective of a point whose products are
+            // within `mccormick_tol` of exact, 60 of them: 1e-4 below is allowed.
+            if let Some(inc) = r.incumbent {
+                assert!(inc >= opt - 1e-4, "{r:?} vs {opt}");
+            }
+            checked += 1;
+        }
+        assert_eq!(r_off.n_cut_forms, 1, "{r_off:?}");
+        assert_eq!(r_on.n_cut_forms, 60, "{r_on:?}");
+        assert_eq!(r_on.status, TreeStatus::Optimal, "{r_on:?}");
+        assert!(
+            (r_on.incumbent.unwrap() - opt).abs() <= 1e-4,
+            "{r_on:?} vs {opt}"
+        );
+        assert!(
+            opt - r_on.root_bound <= 1e-4 * opt,
+            "split root {} vs optimum {opt}",
+            r_on.root_bound
+        );
+        assert_ne!(r_off.status, TreeStatus::Optimal, "{r_off:?}");
+        assert!(r_on.root_bound > r_off.root_bound, "{r_on:?} vs {r_off:?}");
+        eprintln!(
+            "2651 off: {:?} root {} bound {} nodes {}; on: {:?} root {} bound {} nodes {}",
+            r_off.status,
+            r_off.root_bound,
+            r_off.bound,
+            r_off.node_count,
+            r_on.status,
+            r_on.root_bound,
+            r_on.bound,
+            r_on.node_count
+        );
+        assert_eq!(checked, 2);
     }
 
     /// #1962: the separation loop tightens the root, keeps every bound valid, and

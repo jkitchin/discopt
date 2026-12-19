@@ -41,6 +41,12 @@ def macos(monkeypatch):
     def set_runtimes(loaded, shipped):
         monkeypatch.setattr(guard, "loaded_omp_runtimes", lambda: set(loaded))
         monkeypatch.setattr(guard, "package_omp_runtimes", lambda module: frozenset(shipped))
+        # A package that ships a runtime is installed: the solve's preflight refuses
+        # an Ipopt request on an install WITHOUT cyipopt before the OpenMP check
+        # (#2651 follow-up), so the simulated install must also read as installed.
+        import discopt.solver as solver_mod
+
+        monkeypatch.setattr(solver_mod, "_cyipopt_installed", lambda: bool(shipped))
 
     return set_runtimes
 
