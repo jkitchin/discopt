@@ -163,6 +163,12 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`mip_nlp_method="ecp"` reports an infeasible convex MIQCP as `infeasible`, not
+  `error` (#2647).** When the outer-approximation loop ended without a verified point, it
+  returned its best rejected candidate, even after the master problem had proved the
+  model infeasible. The exit check then rejected that point again, and the result became
+  `status="error"`. A proven-infeasible master now keeps its `infeasible` verdict, in
+  `solve_oa` and in `solve_lp_nlp_bb`.
 - **The Rust MILP engine's probing and clique code now stops at `time_limit`.** Probing,
   solution enumeration, clique extraction, clique merging and clique separation (ported
   from HiGHS) stopped only on work budgets, which are large on dense set partitioning: a
