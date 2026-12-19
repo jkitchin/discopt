@@ -10,6 +10,18 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Retracted
+
+- **The 0.17.0 known issue "MINLPLib `oil2` certifies about 5x slower than in 0.16.0"
+  was wrong, and has been removed from the 0.17.0 notes (#2648).** It rested on two
+  120 s runs and a bisect that blamed the kernel tangent cuts (#2629), all from one
+  session on one machine. The same solver code was rerun for #2655 on that machine in
+  the release environment, in a fresh environment and on Linux: with the tangent cuts
+  on, `oil2` certifies in 24-49 s at 33 nodes, even at 1-minute loads of 92-224. That
+  is at or near 0.16.0's ~25 s, and no run came near 120 s. The cause of the original
+  timing was not identified. #2655 also made the exact Farkas check that `oil2` spends
+  its node time in cheaper, with node counts and bounds unchanged.
+
 ### Fixed
 
 - **A separable convex objective is proved optimal on the native spatial kernel
@@ -286,11 +298,6 @@ The release procedure that produces these entries is documented in
 
 ### Known issues
 
-- **MINLPLib `oil2` certifies about 5x slower than in 0.16.0 (#2648).** The tangent
-  cuts added to the native kernel (#2629) leave its warm dual re-solves where the exact
-  Farkas check runs often and fails, so each search node costs about 3 s instead of
-  0.12 s: 120 s against 25 s. The answer is unchanged. `DISCOPT_KERNEL_UNI_TANGENT_CUTS=0`
-  restores the 0.16.0 time on this instance (and gives up the cuts' gains elsewhere).
 - **`maxmineig2` certifies in about 19 s instead of 2.5 s (#2649).** The sound root OBBT
   box introduced by #2593 sends the feasibility pump to a worse starting basin. Under
   load the 60 s slow-lane test `test_maxmineig2_is_certified_at_its_optimum` can miss
