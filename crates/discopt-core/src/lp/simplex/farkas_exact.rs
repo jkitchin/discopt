@@ -28,6 +28,7 @@
 //! (work cap, inconsistent system, still an open side, inequality fails) returns
 //! `false`, which is the pre-flag behaviour.
 
+use num_bigint::{BigInt, Sign};
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
 use std::collections::{BTreeMap, BTreeSet};
@@ -326,6 +327,188 @@ fn reduced(cols: &SparseCols, j: usize, y: &[BigRational]) -> BigRational {
     }
     crate::work::add(crate::work::Kind::ExactLimb, units);
     s
+}
+
+/// #2648: an exact dyadic rational `m · 2^e`, kept normalized (`m` odd, or `m = 0`
+/// with `e = 0`).
+///
+/// **Why.** Every value the final Farkas test forms from a float ray is a sum of
+/// products of floats, and so dyadic. Over [`BigRational`] each addition of two such
+/// values reduces the result by a binary gcd, quadratic in the operand length, while
+/// aligning the exponents and adding the mantissas is linear and needs no gcd. Measured
+/// on MINLPLib `oil2` with the kernel's tangent cuts (Linux, `5013667`): each exact
+/// attempt evaluated 1,279 noise-level reduced costs (the basic columns of the ray)
+/// over 5,588 rows, ~50 ms per orientation, almost all in that gcd; a `sample` of the
+/// same solve on macOS put ~90% of the node LP time in `num_bigint` gcd, shifts and
+/// subtraction under `certify_rounds` -> `reduced`.
+///
+/// **Why it changes nothing.** The value is the same exact rational; it is converted
+/// back with [`Dyadic::to_rational`], so every sign, comparison and float conversion
+/// downstream is the one the rational path computed. The work charged to
+/// [`crate::work`] is computed from the normalized value's bit lengths, the same units
+/// [`reduced`] charges, so a work budget sees the same count.
+#[derive(Clone, Debug)]
+struct Dyadic {
+    m: BigInt,
+    e: i64,
+}
+
+impl Dyadic {
+    fn zero() -> Self {
+        Self {
+            m: BigInt::zero(),
+            e: 0,
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.m.is_zero()
+    }
+
+    fn normalized(mut self) -> Self {
+        match self.m.trailing_zeros() {
+            None => Self::zero(),
+            Some(0) => self,
+            Some(k) => {
+                // The low `k` bits are zero, so the shift is exact for either sign.
+                self.m >>= k;
+                self.e += k as i64;
+                self
+            }
+        }
+    }
+
+    /// A finite float, exactly.
+    fn from_f64(v: f64) -> Self {
+        debug_assert!(v.is_finite());
+        if v == 0.0 {
+            return Self::zero();
+        }
+        let raw = v.to_bits();
+        let exp = ((raw >> 52) & 0x7ff) as i64;
+        let frac = raw & ((1u64 << 52) - 1);
+        let (mant, e) = if exp == 0 {
+            (frac, -1074)
+        } else {
+            (frac | (1u64 << 52), exp - 1075)
+        };
+        let m = BigInt::from(mant);
+        let m = if raw >> 63 == 1 { -m } else { m };
+        Self { m, e }.normalized()
+    }
+
+    /// `r` when its denominator is a power of two, else `None`.
+    fn from_rational(r: &BigRational) -> Option<Self> {
+        let d = r.denom();
+        let k = d.trailing_zeros()?;
+        if d.bits() != k + 1 {
+            return None; // an odd factor in the denominator
+        }
+        Some(
+            Self {
+                m: r.numer().clone(),
+                e: -(k as i64),
+            }
+            .normalized(),
+        )
+    }
+
+    fn mul(&self, o: &Self) -> Self {
+        if self.is_zero() || o.is_zero() {
+            return Self::zero();
+        }
+        // A product of odd mantissas is odd: still normalized.
+        Self {
+            m: &self.m * &o.m,
+            e: self.e + o.e,
+        }
+    }
+
+    fn neg(&self) -> Self {
+        Self {
+            m: -&self.m,
+            e: self.e,
+        }
+    }
+
+    fn add_assign(&mut self, o: &Self) {
+        if o.is_zero() {
+            return;
+        }
+        if self.is_zero() {
+            *self = o.clone();
+            return;
+        }
+        if self.e <= o.e {
+            self.m += &o.m << ((o.e - self.e) as u64);
+        } else {
+            self.m <<= (self.e - o.e) as u64;
+            self.m += &o.m;
+            self.e = o.e;
+        }
+        *self = std::mem::replace(self, Self::zero()).normalized();
+    }
+
+    fn sign(&self) -> Sign {
+        self.m.sign()
+    }
+
+    /// [`bits`] of the equal [`BigRational`] (numerator plus denominator bit lengths).
+    fn bits(&self) -> u64 {
+        if self.is_zero() {
+            return 1;
+        }
+        if self.e >= 0 {
+            self.m.bits() + self.e as u64 + 1
+        } else {
+            self.m.bits() + (-self.e) as u64 + 1
+        }
+    }
+
+    /// The equal [`BigRational`], already in lowest terms (odd numerator over a power of
+    /// two), so it is built without a gcd.
+    fn to_rational(&self) -> BigRational {
+        if self.e >= 0 {
+            BigRational::from_integer(&self.m << (self.e as u64))
+        } else {
+            BigRational::new_raw(self.m.clone(), BigInt::one() << ((-self.e) as u64))
+        }
+    }
+}
+
+/// `y` as [`Dyadic`]s when every entry is dyadic (a float ray, or one corrected only
+/// by dyadic amounts), else `None`.
+fn to_dyadics(y: &[BigRational]) -> Option<Vec<Dyadic>> {
+    y.iter().map(Dyadic::from_rational).collect()
+}
+
+/// [`reduced`] over a dyadic `y`: the same value, and the same work charged.
+fn reduced_dyadic(cols: &SparseCols, j: usize, yd: &[Dyadic]) -> BigRational {
+    let _t = crate::profile::Timer::new(crate::profile::Phase::FarkasExactReduced);
+    let (rows, vals) = cols.col(j);
+    let mut s = Dyadic::zero();
+    let mut units = 0u64;
+    for (k, &i) in rows.iter().enumerate() {
+        if !yd[i].is_zero() && vals[k] != 0.0 {
+            units += 1 + (yd[i].bits() + s.bits()) / 64;
+            s.add_assign(&Dyadic::from_f64(vals[k]).mul(&yd[i]));
+        }
+    }
+    crate::work::add(crate::work::Kind::ExactLimb, units);
+    s.to_rational()
+}
+
+/// `(Aᵀy)_j` exactly, by [`reduced_dyadic`] when `yd` (the dyadic form of `y`) is given.
+fn reduced_with(
+    cols: &SparseCols,
+    j: usize,
+    y: &[BigRational],
+    yd: Option<&[Dyadic]>,
+) -> BigRational {
+    match yd {
+        Some(yd) => reduced_dyadic(cols, j, yd),
+        None => reduced(cols, j, y),
+    }
 }
 
 /// `y` as floats, or `None` when a value does not convert to a finite, normal-range
@@ -732,6 +915,8 @@ fn certify_rounds_on(
         // screened in floating point; only a column the float value cannot sign goes
         // exact (`float_sign`).
         let yf = to_floats(yq);
+        // The dyadic form of `yq`, built the first time a column needs an exact value.
+        let yd: std::cell::OnceCell<Option<Vec<Dyadic>>> = std::cell::OnceCell::new();
         let wrong: Vec<usize> = open_cols
             .iter()
             .copied()
@@ -739,7 +924,10 @@ fn certify_rounds_on(
             .filter(
                 |&j| match yf.as_deref().and_then(|yf| float_sign(cols, j, yf)) {
                     Some(sg) => (sg > 0 && u[j] >= INF) || (sg < 0 && l[j] <= -INF),
-                    None => selects_open(&reduced(cols, j, yq), l[j], u[j]),
+                    None => {
+                        let yd = yd.get_or_init(|| to_dyadics(yq));
+                        selects_open(&reduced_with(cols, j, yq, yd.as_deref()), l[j], u[j])
+                    }
                 },
             )
             .collect();
@@ -864,6 +1052,7 @@ fn final_by_rows(
         return None;
     }
     let yf = to_floats(yq)?;
+    let yd = to_dyadics(yq);
     let feas = super::primal::AUDIT_FEAS;
     // Each margin term is a product of at most four rounded factors; the outer sum of
     // n + m positive terms adds at most (n + m) eps relative. 8 (n + m + 8) ulps covers
@@ -878,7 +1067,7 @@ fn final_by_rows(
     // `w_i = sum_{j in J} a_ij side_j`, exactly: in floating point while every product
     // and partial sum is provably error-free (`fma` residual and TwoSum error both
     // zero), else as dyadic rationals from that row on.
-    let mut w: Vec<BigRational> = vec![BigRational::zero(); m];
+    let mut w: Vec<Dyadic> = vec![Dyadic::zero(); m];
     let mut wf = vec![0.0f64; m];
     let mut inexact = vec![false; m];
     let mut touched = vec![false; m];
@@ -898,7 +1087,7 @@ fn final_by_rows(
                 (sg, (t.abs() - e).max(0.0), t.abs() + e)
             }
             None => {
-                let rc = reduced(cols, j, yq);
+                let rc = reduced_with(cols, j, yq, yd.as_deref());
                 if rc.is_zero() {
                     continue;
                 }
@@ -936,9 +1125,9 @@ fn final_by_rows(
                         continue;
                     }
                     inexact[i] = true;
-                    w[i] = q(wf[i]);
+                    w[i] = Dyadic::from_f64(wf[i]);
                 }
-                w[i] += q(a) * q(side);
+                w[i].add_assign(&Dyadic::from_f64(a).mul(&Dyadic::from_f64(side)));
             }
         }
     }
@@ -947,31 +1136,51 @@ fn final_by_rows(
     if !mlo.is_finite() || !mhi.is_finite() {
         return None;
     }
-    // g = b.y - sum_i y_i w_i, exactly.
-    let mut g = BigRational::zero();
-    for i in 0..m {
-        if yq[i].is_zero() {
-            continue;
-        }
-        let mut c = if b[i] != 0.0 {
-            q(b[i])
-        } else {
-            BigRational::zero()
-        };
+    // g = b.y - sum_i y_i w_i, exactly. `c_i = b_i - w_i` is dyadic; so is `g` when
+    // `y` is (#2648: then it is summed without a gcd).
+    let c_of = |i: usize| -> Dyadic {
+        let mut c = Dyadic::from_f64(b[i]);
         if touched[i] {
             if inexact[i] {
-                c -= &w[i];
+                c.add_assign(&w[i].neg());
             } else if wf[i] != 0.0 {
-                c -= q(wf[i]);
+                c.add_assign(&Dyadic::from_f64(-wf[i]));
             }
         }
-        if !c.is_zero() {
-            g += c * &yq[i];
+        c
+    };
+    let (above, at_most) = if let Some(yd) = &yd {
+        let mut g = Dyadic::zero();
+        for (i, yi) in yd.iter().enumerate() {
+            if yi.is_zero() {
+                continue;
+            }
+            let c = c_of(i);
+            if !c.is_zero() {
+                g.add_assign(&c.mul(yi));
+            }
         }
-    }
-    if g > q(mhi) {
+        let mut over = g.clone();
+        over.add_assign(&Dyadic::from_f64(-mhi));
+        let mut under = g;
+        under.add_assign(&Dyadic::from_f64(-mlo.max(0.0)));
+        (over.sign() == Sign::Plus, under.sign() != Sign::Plus)
+    } else {
+        let mut g = BigRational::zero();
+        for (i, yi) in yq.iter().enumerate() {
+            if yi.is_zero() {
+                continue;
+            }
+            let c = c_of(i);
+            if !c.is_zero() {
+                g += c.to_rational() * yi;
+            }
+        }
+        (g > q(mhi), g <= q(mlo.max(0.0)))
+    };
+    if above {
         Some(true)
-    } else if g <= q(mlo.max(0.0)) {
+    } else if at_most {
         Some(false)
     } else {
         None
@@ -1001,8 +1210,9 @@ fn exact_final(
         }
         margin += yi.abs() * &feas * (&one + q(bi.abs()));
     }
+    let yd = to_dyadics(yq);
     for j in 0..n {
-        let rc = reduced(cols, j, yq);
+        let rc = reduced_with(cols, j, yq, yd.as_deref());
         if rc.is_zero() {
             continue;
         }
@@ -1776,6 +1986,141 @@ mod tests {
                     )
                 })
                 .collect();
+            let ex = exact_final(&yq, &c, n, &b, &l, &u);
+            total += 1;
+            yes += ex as usize;
+            if let Some(v) = final_by_rows(&yq, &c, n, &b, &l, &u) {
+                decided += 1;
+                assert_eq!(v, ex, "a={a:?} b={b:?} l={l:?} u={u:?} y={yq:?}");
+            }
+        }
+        assert!(yes > 100, "only {yes} certificates in the sample");
+        assert!(
+            decided * 10 > total * 9,
+            "row form decided {decided} of {total}"
+        );
+    }
+
+    /// A float with a random sign and mantissa over a wide exponent range: zero,
+    /// subnormals, and magnitudes from 1e-300 to 1e300.
+    fn wild_float(r: &mut Lcg) -> f64 {
+        let mant = (r.next() as f64) / (1u64 << 31) as f64 + 0.5;
+        let sign = if r.int(0, 1) == 0 { 1.0 } else { -1.0 };
+        match r.int(0, 9) {
+            0 => 0.0,
+            1 => sign * f64::from_bits(r.next() % (1u64 << 52)), // subnormal
+            2 => sign * mant * 10f64.powi(r.int(-300, 300) as i32),
+            _ => sign * mant * 2f64.powi(r.int(-40, 40) as i32),
+        }
+    }
+
+    /// #2648: [`Dyadic`] is exact, and agrees with [`BigRational`] in value and in the
+    /// bit lengths the work count is charged by.
+    #[test]
+    fn dyadic_matches_rational_2648() {
+        let mut r = Lcg(2648);
+        let mut checks = 0usize;
+        for _ in 0..3000 {
+            let (a, b) = (wild_float(&mut r), wild_float(&mut r));
+            let (da, db) = (Dyadic::from_f64(a), Dyadic::from_f64(b));
+            assert_eq!(da.to_rational(), q(a), "{a:e}");
+            assert_eq!(da.bits(), bits(&q(a)), "{a:e}");
+            let p = da.mul(&db);
+            assert_eq!(p.to_rational(), q(a) * q(b));
+            let mut s = da.clone();
+            s.add_assign(&db);
+            let qs = q(a) + q(b);
+            assert_eq!(s.to_rational(), qs, "{a:e} + {b:e}");
+            assert_eq!(s.bits(), bits(&qs));
+            let mut z = da.clone();
+            z.add_assign(&da.neg());
+            assert!(z.is_zero() && z.to_rational().is_zero());
+            let back = Dyadic::from_rational(&qs).expect("a sum of floats is dyadic");
+            assert_eq!(back.to_rational(), qs);
+            assert_eq!(back.sign(), s.sign());
+            checks += 8;
+        }
+        // An odd factor in the denominator is not dyadic.
+        let third = BigRational::new(BigInt::from(1), BigInt::from(3));
+        assert!(Dyadic::from_rational(&third).is_none());
+        assert!(Dyadic::from_rational(&BigRational::from_integer(BigInt::from(12))).is_some());
+        assert!(checks > 20_000, "{checks}");
+    }
+
+    /// #2648: [`reduced_dyadic`] returns [`reduced`]'s value and charges the same work.
+    #[test]
+    fn reduced_dyadic_matches_value_and_work_2648() {
+        let mut r = Lcg(0x2648);
+        let mut compared = 0usize;
+        for _ in 0..400 {
+            let m = r.int(1, 12) as usize;
+            let n = r.int(1, 8) as usize;
+            let a: Vec<f64> = (0..m * n)
+                .map(|_| {
+                    if r.int(0, 2) == 0 {
+                        0.0
+                    } else {
+                        wild_float(&mut r)
+                    }
+                })
+                .collect();
+            let c = csc(&a, m, n);
+            let yq: Vec<BigRational> = (0..m).map(|_| q(wild_float(&mut r))).collect();
+            let yd = to_dyadics(&yq).expect("a float ray is dyadic");
+            for j in 0..n {
+                let (_s1, w1) = crate::work::Scope::new_solve(None);
+                let v1 = reduced(&c, j, &yq);
+                let (_s2, w2) = crate::work::Scope::new_solve(None);
+                let v2 = reduced_dyadic(&c, j, &yd);
+                assert_eq!(v1, v2);
+                assert_eq!(
+                    w1.get(crate::work::Kind::ExactLimb),
+                    w2.get(crate::work::Kind::ExactLimb)
+                );
+                compared += 1;
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+    }
+
+    /// #2648: on dyadic (float) rays the row form, now summed without a gcd, still
+    /// returns the column form's answer whenever it returns one.
+    #[test]
+    fn row_form_final_on_float_rays_matches_the_column_form_2648() {
+        let mut r = Lcg(0xF1A7);
+        let (mut decided, mut total, mut yes) = (0, 0, 0);
+        for _ in 0..4000 {
+            let m = r.int(1, 5) as usize;
+            let n = r.int(1, 6) as usize;
+            let a: Vec<f64> = (0..m * n)
+                .map(|_| r.int(-9, 9) as f64 * 0.1f64.powi(r.int(0, 2) as i32))
+                .collect();
+            let c = csc(&a, m, n);
+            let l: Vec<f64> = (0..n)
+                .map(|_| {
+                    if r.int(0, 6) == 0 {
+                        -INF
+                    } else {
+                        -(r.int(0, 4) as f64) * 0.3
+                    }
+                })
+                .collect();
+            let u: Vec<f64> = l
+                .iter()
+                .map(|lo| {
+                    if r.int(0, 6) == 0 {
+                        INF
+                    } else {
+                        lo.max(-4.0) + r.int(0, 5) as f64 / 3.0
+                    }
+                })
+                .collect();
+            let b: Vec<f64> = (0..m)
+                .map(|_| r.int(-40, 40) as f64 / 7.0 + r.int(-1, 1) as f64 * 1e-9)
+                .collect();
+            // A float ray: `k / 3` rounded, so reduced costs land at rounding noise.
+            let yq: Vec<BigRational> = (0..m).map(|_| q(r.int(-9, 9) as f64 / 3.0)).collect();
+            assert!(to_dyadics(&yq).is_some());
             let ex = exact_final(&yq, &c, n, &b, &l, &u);
             total += 1;
             yes += ex as usize;
