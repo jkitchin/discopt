@@ -419,7 +419,10 @@ pub struct SpatialTreeConfig {
     pub cut_rounds_root: usize,
     /// #1962: separation rounds at every non-root node (see `cut_rounds_root`).
     pub cut_rounds_node: usize,
-    /// #1962: most cuts one round adds (the most violated first).
+    /// #1962: most cuts one round adds (the most violated first). With
+    /// `cut_split_forms` (#2651) it counts restrictions, not rows: the blocks of one
+    /// restriction stand or fall together (`truncate_by_group`), so a round can add
+    /// up to `MAX_FORM_DIM` (300) block cuts per restriction, not a hard 50 rows.
     pub max_cuts_per_round: usize,
     /// #2651 (`DISCOPT_KERNEL_CONVEX_CUT_SPLIT`): register each separable block of a
     /// convex quadratic form as a form of its own, a single variable included
