@@ -24408,3 +24408,54 @@ budgets only: no bound, cut or acceptance gate changed.
 The dive-off 30 s solve of the GDP still certifies faster (12.9 s): the dive keeps
 `0.85 * time_limit - slot_end` after the slot, about 7 s at 30 s, and finds nothing on
 this model.
+
+## 178. #2669: the lazy route's integral nodes, pruned by bound before separation (2026-12-19)
+
+**What was wrong.** In the LP branch-and-cut's lazy route (`native-milp-lazy`, and the
+convex-MINLP route's in-house OA master, which runs the same driver), the fractional
+node separator already skipped a node whose LP bound met the incumbent, but the
+integral branch did not: every integral vertex went to the user's separator, and a veto
+re-queued the node to be solved and separated again, although the tree prunes that node
+on its bound at import (`process_evaluated` step 1, `cutoff_value`) whatever the
+separator says. On #2669's one-tree Benders model (8 binaries, 4 recourse columns, one
+transportation LP per scenario per call), 109 of 174 separator calls were at points that
+could not improve the incumbent.
+
+**Built.** `DISCOPT_MILP_LAZY_BOUND_PRUNE` (default ON, `=0` opts out): an integral
+node whose LP bound is at or above `tm.cutoff_value()` is not separated; its point is
+withdrawn as a candidate (never offered unseparated) and the node is pruned on its bound.
+Sound: the bound is the node's LP optimum over its own box with every lazy row folded so
+far, a relaxation of the node's feasible set. Counted as `milp_lazy/bound_pruned` (and in
+the route string, which now also counts the repair sub-MIPs' separator calls). Found on
+the way: the `MilpNoiseEntriesRelaxed{,Masked}` profile counters also counted a nested
+sub-MIP's relaxation of its own rows as the caller's (a root heuristic's sub-MIP now runs
+in `relaxable_rows_2223`'s fixture); they now count the top-level solve only, like
+`MilpTinyEntryDecert`.
+
+**Measured, #2669's Benders model** (`OMP/OPENBLAS/MKL/RAYON_NUM_THREADS=1`, 4 cores,
+interleaved, 2 reps each, every run `optimal` at 410.29887660608):
+
+| arm | separator calls | `not_improving` calls | requeues | bound-pruned | wall s |
+|---|---|---|---|---|---|
+| `=0` (before) | 174, 174 | 109, 109 | 99, 99 | 0 | 51.65, 52.78 |
+| default | 97, 101 | 33, 36 | 54, 62 | 65, 65 | 29.40, 29.66 |
+| `DISCOPT_MILP_LAZY_NATIVE=0` (spatial route, 1 run) | 73 | 38 | - | - | 23.41 |
+
+The remaining excess over the spatial route is the restarts and the heuristics under the
+separator, both graduated defaults (measured once each with the gate on:
+`DISCOPT_MILP_LAZY_RESTARTS=0` 60 calls, 17.7 s; `DISCOPT_MILP_LAZY_HEUR=0` 68 calls,
+19.6 s). They were graduated on OA masters, where a separator call is cheap; changing them
+needs its own panel and is not done here. On the `test_2669` no-good model, every
+remaining not-improving call came from the repair sub-MIPs (188 of 1046 with
+`DISCOPT_MILP_LAZY_REPAIR` on, 0 of 349 off).
+
+**Panel** (`flag_onoff_corpus_panel.py --flag DISCOPT_MILP_LAZY_BOUND_PRUNE`, in-repo
+corpus, 74 instances, 20 s, 2 jobs, interleaved): 0 instances with a problem, 139
+incumbent feasibility checks, certified 59 -> 60 (tspn10 gained, a native-spatial
+instance the gate does not reach: timing), none lost, total wall 409 vs 405 s. Firing
+probe (every `solve_milp_lazy_csc_py` call's `lazy_bound_pruned`, summed per instance):
+18 instances reach the lazy driver and the gate fires on 9 (clay0303hfsg 24, flay03m 42,
+cvxnonsep_nsig30 3, flay02m 3, m3 3, st_testgr3 3, cvxnonsep_psig40r 2, fac2 2,
+st_test1 1); all 9 certify the same objective in both arms, wall equal or lower
+(flay03m 1.5 -> 1.1 s, clay0303hfsg 4.9 -> 4.1 s). Cert-clean and not harmful:
+default ON.

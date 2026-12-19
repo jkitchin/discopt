@@ -180,6 +180,9 @@ pub struct MilpResult {
     /// "the separator re-searched boxes", which is the signal the OA caller
     /// needs to tell a converged single-tree run from a vacuous one.
     pub lazy_requeues: usize,
+    /// #2669: integral nodes whose LP bound already met the tree's cutoff, pruned by
+    /// that bound without calling the lazy separator. Zero without a hook.
+    pub lazy_bound_pruned: usize,
     /// Number of times a [`MilpNodeHook`] separator was actually invoked at a
     /// **fractional** node relaxation. Zero whenever no node hook was attached.
     ///
@@ -3168,6 +3171,22 @@ fn lazy_heuristics_enabled() -> bool {
     }
     let raw = std::env::var("DISCOPT_MILP_LAZY_HEUR").unwrap_or_default();
     parse_lazy_heur(&raw).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// `DISCOPT_MILP_LAZY_BOUND_PRUNE` (#2669), read once per solve. ON (the default): an
+/// integral node whose LP bound already meets the tree's cutoff is pruned by that
+/// bound without calling the lazy separator, as the fractional separator already
+/// skips such nodes. `=0` separates it as before. Garbage is refused.
+fn lazy_bound_prune_enabled() -> bool {
+    let raw = std::env::var("DISCOPT_MILP_LAZY_BOUND_PRUNE").unwrap_or_default();
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => false,
+        "" | "1" | "true" | "yes" | "on" => true,
+        other => panic!(
+            "DISCOPT_MILP_LAZY_BOUND_PRUNE={other:?} is not recognized (expected 1/0). \
+             Refusing rather than silently picking an arm."
+        ),
+    }
 }
 
 /// The parse table behind [`lazy_heuristics_enabled`]; garbage is refused, not defaulted.
@@ -6670,7 +6689,12 @@ pub fn solve_milp_node_hooked(
             &mut repair_seed,
             &mut reduced_infeasible,
         ) {
-            crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
+            // Top-level solve only, like the decertification counter below (#2669: a
+            // root heuristic's sub-MIP relaxes its own rows' entries and was counted
+            // as the caller's).
+            if MILP_DEPTH.with(|d| d.get()) == 0 {
+                crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
+            }
             if unscalable {
                 // Counted for the top-level solve only (see below).
                 if MILP_DEPTH.with(|d| d.get()) == 0 {
@@ -6704,12 +6728,17 @@ pub fn solve_milp_node_hooked(
     if res.status == MilpStatus::Unbounded && !opts.integer_cols.is_empty() {
         settle_unbounded(&mut res, csc_orig, m, n, l, u, b, opts, lazy, node, t0);
     }
-    // After the search: its `begin_solve` resets the counters.
-    crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
-    crate::profile::incr_by(
-        crate::profile::Ctr::MilpNoiseEntriesRelaxedMasked,
-        n_relaxed_masked,
-    );
+    // After the search: its `begin_solve` resets the counters. Top-level solve only,
+    // like the decertification counter below: a nested sub-MIP (a root heuristic)
+    // relaxes entries of its own rows, and counting them reported a relaxation the
+    // caller's solve never made (#2669).
+    if MILP_DEPTH.with(|d| d.get()) == 0 {
+        crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
+        crate::profile::incr_by(
+            crate::profile::Ctr::MilpNoiseEntriesRelaxedMasked,
+            n_relaxed_masked,
+        );
+    }
     if unscalable {
         // The counter describes the top-level solve: a nested sub-MIP (a root
         // heuristic) on the same rows withdraws its own certificate too, but counting
@@ -7190,6 +7219,7 @@ fn trusted_sub_mip_infeasible(
         lp_iters,
         lazy_calls: 0,
         lazy_requeues: 0,
+        lazy_bound_pruned: 0,
         node_calls: 0,
         node_cuts_added: 0,
         presolved_infeasible_nodes: Some(reduced_nodes),
@@ -9151,6 +9181,7 @@ fn solve_milp_node_search(
             lp_iters: 0,
             lazy_calls: 0,
             lazy_requeues: 0,
+            lazy_bound_pruned: 0,
             node_calls: 0,
             node_cuts_added: 0,
             presolved_infeasible_nodes: None,
@@ -9280,6 +9311,9 @@ fn solve_milp_node_search(
     // Total re-queue events across all nodes (the per-node counts above are
     // consumed by the cap; this one is reported).
     let mut lazy_requeue_events: usize = 0;
+    // #2669: integral nodes pruned by bound before the lazy separator saw them.
+    let mut lazy_bound_pruned_events: usize = 0;
+    let lazy_bound_prune = lazy.is_some() && lazy_bound_prune_enabled();
 
     // --- Fractional-node separation state (only live when `node` is Some) ---
     // Rows the node separator produced, awaiting the next batch-boundary fold.
@@ -12410,8 +12444,25 @@ fn solve_milp_node_search(
                     }
                 }
             }
+            // #2669: an integral vertex whose node LP bound already meets the
+            // tree's cutoff is pruned by that bound at import (`process_evaluated`
+            // step 1, the same `cutoff_value` test), so the separator cannot change
+            // what happens to it: an accepted point cannot improve the incumbent and
+            // a veto only re-queues the node, to be re-solved and separated again.
+            // The fractional separator above already skips such nodes. Sound: the
+            // bound is this node's LP optimum over its own box with every lazy row
+            // folded so far, a relaxation of the node's feasible set. The point is
+            // withdrawn as a candidate (never offered unseparated), and the node is
+            // pruned on its bound.
+            let lazy_prunable =
+                lazy_bound_prune && integral && out.result.lower_bound >= tm.cutoff_value();
+            if lazy_prunable {
+                lazy_bound_pruned_events += 1;
+                out.result.is_feasible = false;
+                out.point_value = f64::NAN;
+            }
             if let Some(h) = lazy {
-                if integral {
+                if integral && !lazy_prunable {
                     // #1561: the separator judges the vertex's INTEGRAL REALISATION
                     // (integers rounded), as every exit gate does. A raw vertex
                     // within `INT_TOL` of integral can satisfy a nonlinear row its
@@ -12516,6 +12567,7 @@ fn solve_milp_node_search(
                 let lb0 = out.result.lower_bound;
                 if batch_index % opts.bound_hook_every.max(1) == 0
                     && !out.result.is_feasible
+                    && !lazy_prunable
                     && lb0.is_finite()
                     && lb0 < INFEAS_SENTINEL
                 {
@@ -13148,6 +13200,7 @@ fn solve_milp_node_search(
         lp_iters,
         lazy_calls,
         lazy_requeues: lazy_requeue_events,
+        lazy_bound_pruned: lazy_bound_pruned_events,
         node_calls,
         node_cuts_added,
         presolved_infeasible_nodes: None,
@@ -13285,6 +13338,7 @@ fn highs_search_result(
         lp_iters: lp_iters + o.lp_iters as usize,
         lazy_calls: 0,
         lazy_requeues: 0,
+        lazy_bound_pruned: 0,
         node_calls: 0,
         node_cuts_added: 0,
         presolved_infeasible_nodes: None,
@@ -17460,6 +17514,7 @@ mod tests {
             lp_iters: 11,
             lazy_calls: 0,
             lazy_requeues: 0,
+            lazy_bound_pruned: 0,
             node_calls: 0,
             node_cuts_added: 0,
             presolved_infeasible_nodes: None,

@@ -48613,6 +48613,7 @@ def _solve_milp_lazy_native(
         "milp_lazy/overruled": float(rep["overruled"]),
         "milp_lazy/rows": float(state["rows"]),
         "milp_lazy/requeues": float(cast(int, stats.get("lazy_requeues", 0) or 0)),
+        "milp_lazy/bound_pruned": float(cast(int, stats.get("lazy_bound_pruned", 0) or 0)),
         "milp_lazy/repair_attempts": float(rep["attempts"]),
         "milp_lazy/repair_found": float(rep["found"]),
         "milp_lazy/repair_offered": float(cast(int, stats.get("incumbent_offers", 0) or 0)),
@@ -48623,7 +48624,10 @@ def _solve_milp_lazy_native(
     }
     route = (
         "native-milp-lazy: discopt LP branch-and-cut, lazy_constraints separated at every "
-        f"integer-feasible point ({state['calls']} separator calls, {state['rows']} rows)"
+        "integer-feasible point that can improve the incumbent "
+        f"({state['calls']} separator calls, {rep['sub_calls']} more in repair sub-MIPs, "
+        f"{state['rows']} rows, "
+        f"{int(cast(int, stats.get('lazy_bound_pruned', 0) or 0))} pruned by bound)"
     )
     if res.status == SolveStatus.INFEASIBLE:
         return SolveResult(
