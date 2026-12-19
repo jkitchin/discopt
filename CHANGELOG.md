@@ -30,6 +30,16 @@ The release procedure that produces these entries is documented in
   known issue did not return without `time_limit`. Each independent block of a form now
   gets its own tangent (`DISCOPT_KERNEL_CONVEX_CUT_SPLIT`, default ON, `=0` restores the
   old cuts), and that model is certified at the root in about 3 s.
+- **The Python spatial tree's infeasibility re-verify no longer crashes on a
+  pool-extended node LP, and its recovered bound keeps the objective offset (#2660).**
+  When `DISCOPT_INCREMENTAL_POOL_EXTEND` widened the node LP, the re-verify passed the
+  unpadded objective to the equilibration and raised `ValueError: operands could not be
+  broadcast` (reached from `debug=` and `node_callback` solves). The objective is now
+  padded with zeros for the extension columns. The same path also dropped the
+  relaxation's constant objective offset when equilibration recovered a feasible point,
+  so a model with a negative constant in its objective could get a lower bound above the
+  LP optimum; the offset is now added back. The issue's pooling model solves to 402.028
+  in 13 nodes, as with the extension off.
 
 ## [0.17.0] - 2026-12-19
 
