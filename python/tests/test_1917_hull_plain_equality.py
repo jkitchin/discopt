@@ -26,6 +26,8 @@ and neither dominates. What stays pinned here:
 
 from __future__ import annotations
 
+import sys
+
 import discopt.modeling as dm
 import numpy as np
 import pytest
@@ -165,6 +167,12 @@ def _cstr_hull_first_kernel_spec(monkeypatch):
     specs = []
 
     def spy(*a, **k):
+        # Only the routing build counts. Other callers (the ``lp_dive`` heuristic
+        # has built a spec for its node LPs on disjunctive models since #2633, and
+        # its guard swallows exceptions) are passed through untouched; raising in
+        # them made the helper see two builds.
+        if sys._getframe(1).f_code.co_name != "_try_native_spatial_kernel":
+            return orig(*a, **k)
         specs.append(orig(*a, **k))
         raise _ReachedProducer
 
