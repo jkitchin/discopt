@@ -539,7 +539,9 @@ impl GfkSolve {
         }
         let lookup = |i: usize, col: i32| -> Option<u32> {
             let seg = &frow[frow_start[i]..frow_start[i + 1]];
-            seg.binary_search_by_key(&col, |e| e.0).ok().map(|p| seg[p].1)
+            seg.binary_search_by_key(&col, |e| e.0)
+                .ok()
+                .map(|p| seg[p].1)
         };
         let mut swap_pos = 0usize;
         loop {

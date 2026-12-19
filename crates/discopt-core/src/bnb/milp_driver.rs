@@ -9978,18 +9978,16 @@ fn solve_milp_node_search(
         // (`search_with_restarts`), as HiGHS computes this cap only while
         // `numRestarts == 0`. The rounds of the second root pass (after root RENS) are
         // not counted against it; HiGHS runs single extra rounds there.
-        let root_round_cap = if hs_stall_on
-            && root_sepa_cap_enabled()
-            && (!in_restarted_search() || in_sub_mip())
-        {
-            let cap = highs_max_sepa_rounds(&heur_is_int, &l_w[..ns], &u_w[..ns]);
-            if cap < opts.cut_rounds {
-                crate::profile::incr(crate::profile::Ctr::RootSepaCapApplied);
-            }
-            opts.cut_rounds.min(cap)
-        } else {
-            opts.cut_rounds
-        };
+        let root_round_cap =
+            if hs_stall_on && root_sepa_cap_enabled() && (!in_restarted_search() || in_sub_mip()) {
+                let cap = highs_max_sepa_rounds(&heur_is_int, &l_w[..ns], &u_w[..ns]);
+                if cap < opts.cut_rounds {
+                    crate::profile::incr(crate::profile::Ctr::RootSepaCapApplied);
+                }
+                opts.cut_rounds.min(cap)
+            } else {
+                opts.cut_rounds
+            };
         for root_pass in 0..if root_rens_on { 2 } else { 1 } {
             if root_pass > 0 {
                 // Root RENS (HiGHS `evaluateRootNode`): on the root LP point, after the
