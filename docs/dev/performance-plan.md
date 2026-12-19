@@ -23934,13 +23934,198 @@ the result intersected per column; sound because the DAG FBBT narrows only
 size-1 blocks backward, C-31). This branch keeps main's fix and adds a
 test on an array model without SOS rows.
 
-## 172. #2492 class A: SCIP's locks heuristic and DAG refutation in subnlp (2026-12-18)
+## 172. A node-capped kernel trial before the seed search (falsified, 2026-12-18)
+
+Hypothesis (GDP speed plan, phase 1): on small GDP lowerings the native
+spatial kernel's first-incumbent seed search (`_native_kernel_seed`: one
+NLP relaxation, one sub-NLP per enumerated integer assignment, then point
+verification) is most of the wall, and the kernel certifies many of those
+models in a few hundred nodes without it. So run the kernel without a seed,
+capped at N nodes, first. Run the seed only if the trial does not certify.
+Kill, written before the run: fewer than 5 gdplib cells improve by >30%, or
+any objective or status changes, or the trial adds >5% median wall on the
+instances it does not certify.
+
+Prototype: `DISCOPT_KERNEL_FIRST_TRIAL` (default off), commit `96ef0b12d`
+on branch `perf/gdp-p1-kernel-first-trial`. The branch is not merged and has
+no PR; the flag does not exist on main. At the kernel's main call, a seedless
+trial runs with N nodes (`DISCOPT_KERNEL_FIRST_TRIAL_NODES`, default 200) and
+0.5 of the remaining time, with no time extensions. It replaces the root probe
+and the seed search. Only `optimal` ends the solve. Any other exit hands over
+to the unchanged seeded run, which keeps the trial's bound and its
+re-verified point. The trial does not run when the caller's `max_nodes` is
+at or below N, or inside an LNS sub-solve. Every probe asserted
+`discopt.__file__` under the worktree and the branch's
+`KERNEL_FIRST_TRIAL_STATS` marker.
+
+### 172.1 Entry: the seed against heuristics-first
+
+11 gdplib cells (`convert_pyomo_gdp(...).model.solve(gdp_method=...,
+time_limit=120)`), four arms interleaved and rotated per rep, 3 reps. The
+arms: base; seed patched to return nothing; `DISCOPT_HEUR_FIRST=0`; both.
+Wall mean ± sd in s. Rep 1 ran at load 18-60, hence the wide sds.
+
+- On the small cells, the seed is most of the wall:
+  - eight_process big-M :: 3.39 ± 1.95 → 0.37
+  - ex_633 :: 1.79 → 0.29
+  - modprodnet :: big-M 3.82 → 1.32; hull 4.74 → 1.62
+  - nonconvex_hen :: 4.42 → 0.87
+- Heuristics-first is the larger cost on spectralog and syngas:
+  - spectralog big-M :: base 12.42, no-HF 6.76, neither 2.19
+  - spectralog hull :: base 9.82, no-HF 4.51, neither 1.85
+  - syngas :: base 28.94, no-HF 21.44, neither 12.45
+- cstr, with the seed patched out, reaches the #2421 unseeded trial. That
+  trial finds no incumbent and declines to the Python tree: a 120 s time-out
+  against 52 s (big-M) and 73 s (hull). The prototype does not go through that
+  gate. With the flag on, cstr stays on the kernel and is optimal in 67.3 s
+  (big-M) and 76.1 s (hull), 1 rep.
+- Clause (a) passes: 9 cells improve by more than 30%.
+
+The seed does not run through JAX. Measured on `96ef0b12d`:
+- The seed's evaluator comes from `_make_evaluator` (`solver.py`, via
+  `build_evaluator`).
+- Wrapping `_native_kernel_seed` on eight_process big-M and nonconvex_hen
+  big-M (both optimal) gave:
+  - `sys.modules` holds 0 `jax` modules before the seed, after it, and at
+    the end of the solve;
+  - an import hook saw no `jax` import at all;
+  - both evaluators built are `TapeNLPEvaluator`.
+- On eight_process hull, the seed is not called at all.
+
+The seed's cost is in its NLP solves, not in the JAX fallback.
+
+### 172.2 The trial's cost on the corpus
+
+On the in-repo corpus (`python/tests/data/minlplib_nl/`, 74 files, N=1000,
+30 s), the trial fires on 36 files. Its certified objectives match
+`minlplib.solu` on 29 of 29.
+
+The first design accepted a trial `time_limit` exit as final, and lost
+incumbents:
+- beuster :: no point
+- casctanks :: 26.44 against 9.16
+- tspn12 :: 511.98 against 262.6
+
+So a time-out now hands over.
+
+Cost run: 36 files, arms off/N=50/200/1000, interleaved and rotated, 3 reps,
+30 s, load about 3-7. The command is per file and arm:
+
+```
+DISCOPT_KERNEL_FIRST_TRIAL=<0|1> DISCOPT_KERNEL_FIRST_TRIAL_NODES=<N> \
+    python -u corpus_trial.py <marker> <file>.nl 30 <arm>
+```
+
+Here `corpus_trial.py` is `from_nl(path).solve(time_limit=30)` with a seed-call
+counter. The table is the median of the per-file ON/OFF wall ratio (3-rep
+means):
+
+- N=50 :: all 0.903; certified by the trial (n=21) 0.742; handed over
+  (n=15) 1.033
+- N=200 :: all 0.779; certified (n=25) 0.735; handed over (n=11) 1.000
+- N=1000 :: all 0.741; certified (n=29) 0.720; handed over (n=7) 1.000
+
+The handover medians are diluted: 6 of the 11 at N=200 time out at 30 s in
+both arms. On the 5 handovers that finish, the N=200 median is **1.07**:
+- ex8_5_3 :: 1.07
+- nvs05 :: 1.55
+- st_e36 :: 1.02
+- tanksize :: 1.16
+- tspn10 :: 0.90
+
+Clause (c) fires. This is not spread: per-file sds are ≤ 0.05 s and node
+counts are identical across reps. N=1000 also loses tspn10's certificate
+(0/3 against 2/3 off).
+
+The cause is that node counts add. Examples:
+- nvs05 :: 509 = 200 + 309
+- ex8_5_3 :: 569 = 200 + 369, which is off + 200
+- tanksize :: 621 = 200 + 421
+- st_e36 :: 265 = 200 + 65
+
+A handover pays for the N discarded nodes and then for the whole seed search;
+an nvs05 node costs about 20 ms.
+
+### 172.3 Falsified: skipping the seed on handover
+
+The fix tried for the class: when the trial has a verified point, the
+handover run skips the seed search. It was a prototype env switch and has
+been reverted. Run on 11 handover files, arms off/on/skip at N=200,
+interleaved, 3 reps, 30 s:
+
+- Wins:
+  - ex8_5_3 :: 1.06 → 0.45 s
+  - st_e36 :: 4.14 → 1.03 s
+  - tanksize :: 2.39 → 1.70 s
+- nvs05 is not fixed: off 8.50 s, skip 12.75 s, on 13.27 s.
+- tspn10 :: off certifies 3/3 at 14.79 ± 0.11 s; on 2/3 (22.08 ± 6.87 s, one
+  rep ending at 225.4737); skip 0/3, all at 225.4737 against 225.1261.
+  - That is a lost certificate and a worse incumbent, a bar-1/2 failure.
+  - tspn10 needs the seed's point, and the trial's point is not a substitute.
+- Time-outs (4stufen, bchoco06, casctanks, tspn12) have the same objective in
+  every arm and rep. On beuster and bchoco07, off found a point in 1 of 3
+  reps; on and skip found one in 0 of 3.
+
+Retracted: the cost run's "tspn10 2/3 → 3/3" under the trial was luck. Under
+the trial, tspn10 is bimodal, and lost 1 of 3 reps here.
+
+### 172.4 Verdict
+
+Clause (c) kills the trial at every N. The one class fix tried makes tspn10
+strictly worse. The cost is structural: a trial that does not certify throws
+its nodes away. A version that keeps them needs the kernel to resume its own
+tree, and no Rust API for that exists.
+
+The seed's cost on the small cells (eight_process 3.4 → 0.4 s) is real, and
+it remains the target. The direct lever is to cut the seed's own cost (its
+NLP solves, 172.1), not to avoid the seed. That work is not started.
+
+## 173. The automatic GP route falls through without a certificate (2026-12-19)
+
+The #2589 GP fast path in `solve_model` returned its result whatever it
+was. On nemhaus that is `iteration_limit`, uncertified: every variable is
+fixed by an equality, so the log-space KKT check has nothing to assess. The
+convex-QP route, which certifies nemhaus in 0.27 s, never ran. nemhaus was
+the one instance lost in the df58235a7 MINLPLib run against e6cbe3b04.
+
+### 173.1 The change
+
+The fast path now ends the solve only when its result is certified, or the
+time limit cut it short (status `time_limit`).
+Otherwise it logs and falls through to the other routes. Its point goes to
+`Model.solve` through a context variable (`_GP_FALLBACK_POINT`). There it is
+checked with `verify_point` on the declared model and offered to the final
+result by `_adopt_verified_incumbent`. A worse point is not adopted.
+
+This is bound-neutral wherever the GP route certifies or times out. Only 2
+corpus instances take the route: prob07 (certified, unchanged) and nemhaus.
+
+Found along the way: `is_posynomial` rejected a term with a zero
+coefficient as "non-positive". Python's `sum()` starts with `0 +`, so a GP
+written with `sum()` was classified as a signomial. Exactly-zero terms are
+now skipped; negative ones are still rejected. `classify_gp` and
+`implied_positive_gp` give identical answers on all 1609 corpus instances
+before and after (no `.nl` model carries a literal zero term).
+
+### 173.2 Measurement
+
+Base is origin/main 229aac595 (the three changed files restored), new is
+the branch. 30 s, interleaved, 2 reps, points checked with `verify_point`:
+
+- nemhaus :: base `iteration_limit`, uncertified, 31.0 (both reps);
+  new `optimal`, certified, 31.0 on `convex-qp`, 0.26-0.27 s.
+- prob07 :: `optimal`, certified, 154990.2294 on the GP route in both arms,
+  0.32-0.36 s.
+
+Oracle: nemhaus 31.0, prob07 154990.2294. Net: +1 solved (nemhaus).
+
+## 174. #2492 class A: SCIP's locks heuristic and DAG refutation in subnlp (2026-12-18)
 
 Class A of #2492 is the instances where the phase finds no integer assignment that
 completes. Nine of its 15 had no point in a 30 s solve: gastrans582 x5,
 crudeoil_li05, gabriel09, nuclear25a and portfol_robust200_03.
 
-### 172.1 Entry experiments
+### 174.1 Entry experiments
 
 - Each of the LP pump's assignments was fixed in SCIP 10 as ground truth. Of 7
   that SCIP proves infeasible, the Rust DAG FBBT (`ModelRepr.propagate_box`)
@@ -23957,7 +24142,7 @@ crudeoil_li05, gabriel09, nuclear25a and portfol_robust200_03.
 - SCIP's locks plus its sub-NLP alone, presolve on/off: portfol 0.39/0.24 s,
   gabriel09 3.07/0.87 s.
 
-### 172.2 Change
+### 174.2 Change
 
 - `heuristics.locks`, `_relax/locks_heuristic.py`: SCIP 10.0.2's `heur_locks.c`
   (order, value rule, 65 % fixing rate, seed 73) over a Rust fixing loop
@@ -23975,10 +24160,10 @@ crudeoil_li05, gabriel09, nuclear25a and portfol_robust200_03.
   - nuclear14a and nuclear25a, where the fixing loop alone takes 6.7-7.6 s;
   - nuclear14b, where the completion NLP hits its iteration limit.
 - It is first in the heuristics-first phase, on 0.4 of it.
-- `subnlp`'s DAG refutation (`DISCOPT_SUBNLP_DAG_REFUTE`, section 172.3) uses a
+- `subnlp`'s DAG refutation (`DISCOPT_SUBNLP_DAG_REFUTE`, section 174.3) uses a
   bound-free repr cached per model (`_repr_cache.box_query_model_repr`).
 
-### 172.3 Measurements and verdicts
+### 174.3 Measurements and verdicts
 
 **Locks panel.** In-repo corpus plus the 15 class-A instances: 89 instances,
 30 s, one rep.
@@ -24008,7 +24193,7 @@ contaminated. Its feasibility findings are not:
 
 **Verdict on the DAG refutation:** default OFF, panel owed.
 
-### 172.4 Falsified
+### 174.4 Falsified
 
 - Running the locks completion under the phase's first-feasible-iterate stop:
   hda's failure fell from 2.42 to 1.59 s, but nuclear14b's rose from 3.12 to
@@ -24016,13 +24201,13 @@ contaminated. Its feasibility findings are not:
 - Tightened boxes for the pump (FBBT/OBBT on crudeoil_li05 and nuclear25a): mixed,
   no point on nuclear25a.
 
-## 173. #2595: the gastrans582 tree, measured again (2026-12-19)
+## 175. #2595: the gastrans582 tree, measured again (2026-12-19)
 
 Goal: first points within 30 s on the five gastrans582 instances still without one
-after section 172 (cold13, cool12_95, freezing30, mild10, mild10_95). Measured on
+after section 174 (cold13, cool12_95, freezing30, mild10, mild10_95). Measured on
 `fe50b42`. Scripts and run data in the session scratchpad, not committed.
 
-### 173.1 Where the dive's 22 s go, in-solve
+### 175.1 Where the dive's 22 s go, in-solve
 
 30 s `Model.solve`, one run each: the dive opens at 3.9-4.5 s, builds its kernel spec in
 3.8-4.8 s (2.4 s standalone; the heuristics phase competes for the interpreter), runs
@@ -24039,7 +24224,7 @@ box is 515 decades of log10 width wider than the two-round OBBT box, one OBBT ro
 leaves 30, and the kernel's own propagation adds nothing over FBBT at the root. 321 of
 the 515 decades are on OBBT's operand columns, 212 elsewhere; 4 columns are fixed.
 
-### 173.2 An exact `c * x * |x|` rule in the Rust FBBT (built, default OFF)
+### 175.2 An exact `c * x * |x|` rule in the Rust FBBT (built, default OFF)
 
 Weymouth rows read `((c * |q|) * q) / D - y`. As two independent factors the product
 rule stalls: `q |q| in [1, 4]` with `q in [-10, 10]` gives `q >= 0.1` where the exact
@@ -24061,9 +24246,9 @@ points (mild10_95 once), OFF 3 of 10 (cold13 twice, mild10_95 once). ON reaches 
 first completion 2-3 s earlier on freezing30 and mild10, but those leaves do not
 complete; the changed path lost cold13's early leaf. n is small and the dive is
 path-sensitive (a different first leaf decides each run), so this reads as "does not
-help", not as a measured harm. Its corpus panel is in 173.4.
+help", not as a measured harm. Its corpus panel is in 175.4.
 
-### 173.3 One-flip repair of a failed leaf, again (falsified on these leaves)
+### 175.3 One-flip repair of a failed leaf, again (falsified on these leaves)
 
 With the rule ON, filtering a leaf's 250 one-flip neighbours by DAG FBBT takes 1.2-1.4 s
 (about 5 ms each, against 4.8 s with the kernel filters in 165.2). Survivors and
@@ -24073,17 +24258,17 @@ freezing30 0 survivors. Caveat: the leaf captured was each dive's first completi
 ran at the 30 s deadline, so whether the leaf itself completes was not tested. 165.4's
 one-flip lead is a property of cool12's leaf, not of these.
 
-### 173.4 Corpus panel for `DISCOPT_FBBT_SIGNED_SQUARE`
+### 175.4 Corpus panel for `DISCOPT_FBBT_SIGNED_SQUARE`
 
 Panel (`flag_onoff_corpus_panel.py`, the in-repo corpus plus the 15 class-A instances
-of section 172, 89 instances, 30 s, one rep, 2 jobs): 0 instances with a problem, 157
+of section 174, 89 instances, 30 s, one rep, 2 jobs): 0 instances with a problem, 157
 incumbent feasibility checks, certified 60 -> 62 (gained gastrans582_mild10 and
 gastrans582_warm31, lost none), points 77 -> 80 (+mild10, +warm31, +nuclear14b), wall
 1012 -> 1002 s (per-instance mean -0.11 s, sd 0.70). Of the 60 instances certified in
 both arms, 57 have identical node counts; cvxnonsep_nsig30 4167 -> 3709,
 cvxnonsep_psig30 5725 -> 5981 and tspn08 95 -> 93 are time-limited or known spread.
 Objective changes: bchoco06 0.95896 -> 0.95491 (maximize), hda -4513 -> -4345 (known
-noisy, section 172), heatexch_gen3 1.354e6 -> 8.60e5.
+noisy, section 174), heatexch_gen3 1.354e6 -> 8.60e5.
 
 Gastrans582 alone, 30 s solves interleaved ON/OFF, 4-5 reps on six instances (the run
 was stopped at 25 of 36 rows of its last batch): OFF 8 of 22 points, ON 6 of 23. Per
@@ -24092,12 +24277,12 @@ instance OFF/ON: cold13 2/4 vs 1/4, cool12_95 0/4 vs 0/4, freezing30 0/4 vs 1/5,
 this spread. Verdict: cert-clean, neutral on the corpus, no effect on the gastrans
 first-point gap. Kept default OFF (audit row).
 
-### 173.5 Where #2595 stands
+### 175.5 Where #2595 stands
 
 Not closed, and nothing here moves it. The first point on these instances is decided by
 which leaf the dive reaches first after a 13 s front end (spec and OBBT), and each run's
 first leaf differs. Measured and ruled out this round: a cheaper OBBT (its time is
 HiGHS's), FBBT in place of OBBT (515 decades looser), exact signed-square propagation
-(above), and one-flip leaf repair (173.3). SCIP gets these points from its sub-NLP at
+(above), and one-flip leaf repair (175.3). SCIP gets these points from its sub-NLP at
 nodes 7-23 of an ordinary tree, so what remains untested is the main B&B tree itself
 reaching integral nodes within 30 s, rather than the dive.

@@ -18660,6 +18660,15 @@ _HEUR_FIRST_SEED: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextV
     "discopt_heur_first_seed", default=None
 )
 
+#: The automatic GP fast path's uncertified result (performance-plan section 173).
+#: ``Model.solve`` sets a fresh list per solve; ``solve_model`` appends ``(objective,
+#: x)`` when the GP route found a point but did not certify it and the solve went on
+#: to the other routes. ``Model.solve`` verifies the point on the declared model and
+#: offers it to the final result. A list, so a ``copy_context`` run still writes it.
+_GP_FALLBACK_POINT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "discopt_gp_fallback_point", default=None
+)
+
 
 def _declare_strategy_ignored(ignored: Sequence[str]) -> None:
     """Record that a route's own warning already named ``strategy`` as ignored."""
@@ -22017,7 +22026,25 @@ def solve_model(
             if gp_result is not None:
                 if _gp_model is not model:
                     gp_result = implied_gp_result(gp_result, model)
-                return gp_result
+                # Section 173: only a certified answer, or one the limit cut short,
+                # ends the solve here. An uncertified one (the log-space KKT check
+                # withheld the certificate: nemhaus, a convex QP the convex-QP route
+                # certifies in 0.5 s, returned ``iteration_limit``) leaves the rest of
+                # the budget to the routes below, and its point is kept for
+                # ``Model.solve`` to verify and offer to their result.
+                if gp_result.gap_certified or gp_result.status == "time_limit":
+                    return gp_result
+                logger.info(
+                    "GP fast path ended %s without a certificate; continuing to the other routes",
+                    gp_result.status,
+                )
+                _gp_holder = _GP_FALLBACK_POINT.get()
+                if (
+                    _gp_holder is not None
+                    and gp_result.x is not None
+                    and gp_result.objective is not None
+                ):
+                    _gp_holder.append((float(gp_result.objective), gp_result.x))
 
     # --- Benders / Lagrangian decomposition: opt-in, structure-exploiting ---
     if decomposition is not None:

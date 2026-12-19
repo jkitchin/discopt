@@ -4428,6 +4428,40 @@ def one_hot_config_subnlp(
     return results
 
 
+def _gdp_dive_memo_enabled() -> bool:
+    """Whether :func:`one_hot_config_dive` remembers completed configurations
+    (``DISCOPT_GDP_DIVE_MEMO``; ``=0`` restores the memo-less dive).
+
+    Measured on gdplib (native-kernel seed path, on ``18d65f36a``): the dive's
+    randomised restarts keep completing configurations it has already solved -- 15
+    of 26 sub-NLP solves on ``eight_process`` big-M, 16 of 19 on ``modprodnet``
+    big-M (one disjunction, two configurations) -- and run until the seed deadline.
+    Interleaved A/B over 12 gdplib cells, 3 reps each: ``modprodnet`` big-M
+    3.24 +/- 0.04 s -> 2.06 +/- 0.03 s (the dive stops "exhausted"); the other 11
+    cells unchanged within their spread, with identical status, objective,
+    ``gap_certified`` and node count on every certifying cell. A deadline-bound dive
+    (``eight_process``) gains nothing: cheaper restarts only fit more restarts.
+
+    When on, a configuration whose first start already returned a point is not
+    solved again, one whose first start failed is retried from the dive's own
+    point only, and the dive stops once every one-hot configuration has been
+    completed. Primal only: it changes which incumbents are proposed, never a
+    bound.
+
+    A "stop after K restarts that complete nothing new" rule was tried and rejected:
+    later restarts are *more* random (``p_rand`` grows with the restart count), so a
+    stall early in the run does not mean the space is spent. On the one-disjunction
+    model in ``test_gdp_dive_memo.py`` it stopped after 4 repeats of the argmax
+    configuration and returned 4.0, where the memo-less dive found 3.25.
+    """
+    return os.environ.get("DISCOPT_GDP_DIVE_MEMO", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 @attributed("one_hot_config", declined=list)
 @_stops_at_solve_deadline
 def one_hot_config_dive(
@@ -4557,6 +4591,20 @@ def one_hot_config_dive(
     dead_ends = 0
     repairs = 0
     stop = "restart cap"
+    # Configuration memo (DISCOPT_GDP_DIVE_MEMO). Key: the rounded integer part of
+    # the sub-NLP's first start, which fixes every integer the sub-NLP fixes; value:
+    # whether that start returned a point. The first start's continuous part is the
+    # constant ``zero_cont``, so a repeat of it is the same solve again.
+    memo_on = _gdp_dive_memo_enabled()
+    seen: dict[tuple, bool] = {}
+    repeats = 0
+    # Every one-hot configuration completed once: nothing a further restart can
+    # complete is new. Only the group picks count -- an integer outside the groups
+    # can still differ, which keeps this a lower bound on the key space.
+    picks_seen: set[tuple[int, ...]] = set()
+    n_configs = 1
+    for group in groups:
+        n_configs *= len(group)
 
     def _release_all() -> None:
         for v, (lb_v, ub_v) in zip(model._variables, saved):
@@ -4698,11 +4746,21 @@ def one_hot_config_dive(
                 for j in group:
                     seed_x[j] = 0.0
                 seed_x[fixed[gi]] = 1.0
+            starts: tuple[np.ndarray, ...] = (seed_x, x_cur)
+            if memo_on:
+                key = tuple(np.round(np.clip(seed_x, lb0, ub0)[int_mask]).tolist())
+                picks_seen.add(tuple(fixed[gi] for gi in range(n_groups)))
+                if key in seen:
+                    repeats += 1
+                    # A configuration whose first start already returned a point
+                    # adds nothing; one whose first start failed still gets the
+                    # dive's own point, which differs between restarts.
+                    starts = () if seen[key] else (x_cur,)
             # Two starts, in the order measured to matter: the zero continuous start
             # (what makes a fresh configuration solve at all) then the dive's own
             # point (better once the configuration is nearly settled).
             found = None
-            for x0 in (seed_x, x_cur):
+            for si, x0 in enumerate(starts):
                 subnlp_attempts += 1
                 found = subnlp(
                     model,
@@ -4713,10 +4771,15 @@ def one_hot_config_dive(
                     integer_tol=integer_tol,
                     time_budget=(None if deadline is None else max(0.0, deadline - _now())),
                 )
+                if memo_on and si == 0 and x0 is seed_x:
+                    seen[key] = found is not None
                 if found is not None or _out_of_budget():
                     break
             if found is not None:
                 results.append(found)
+            if memo_on and len(picks_seen) >= n_configs:
+                stop = "exhausted"
+                break
     finally:
         for v, (lb_v, ub_v) in zip(model._variables, saved):
             v.lb = lb_v
@@ -4726,7 +4789,8 @@ def one_hot_config_dive(
     # the deadline cut it, or every configuration was genuinely infeasible.
     logger.debug(
         "one_hot_config_dive: %d group(s), %d restart(s), %d dead end(s), %d local "
-        "repair(s), %d relaxation solve(s), %d sub-NLP solve(s) (%s), %d feasible",
+        "repair(s), %d relaxation solve(s), %d sub-NLP solve(s) (%s), %d feasible, "
+        "%d repeated configuration(s), %d distinct",
         n_groups,
         restarts,
         dead_ends,
@@ -4735,9 +4799,14 @@ def one_hot_config_dive(
         subnlp_attempts,
         stop,
         len(results),
+        repeats,
+        len(seen),
     )
     if stats is not None:
         stats["attempted"] = subnlp_attempts
+        stats["repeats"] = repeats
+        stats["distinct"] = len(seen)
+        stats["stop"] = stop
     return results
 
 

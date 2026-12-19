@@ -50,6 +50,18 @@ The release procedure that produces these entries is documented in
   keeps such a model on NLP branch-and-bound (on `fac2`: uncertified in 4.5 s instead of
   certified in 1.6 s). This used to happen without a word.
 
+### Changed
+
+- **`pounce-solver>=0.22` (core dependency and the `pounce` extra; was `>=0.21`).**
+  POUNCE 0.22.0 is the current release, a release of fixes. Square systems whose
+  equations are smaller than `tol` now solve instead of stopping with an error.
+  `qp-ipm` reports an unbounded LP with a redundant equality row as unbounded. Two
+  time-limit overruns are gone. Its one breaking change is in the `pounce-algorithm`
+  Rust API (`square_system::FeasibilityTest`), which discopt does not use. The staged
+  Pyodide wheel for the browser page (`crates/discopt-wasm/web/wheels/`) is POUNCE's
+  own 0.22.0 build, copied from the `v0.22.0` tag. The MIPcc27 image pins
+  `pounce-solver==0.22.0`.
+
 ## [0.16.0] - 2026-12-13
 
 ### Added
