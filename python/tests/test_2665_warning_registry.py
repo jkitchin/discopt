@@ -88,6 +88,59 @@ def test_gdp_model_default_flags_does_not_touch_filters(spy, monkeypatch, method
     assert spy.calls == 0
 
 
+def _nonlinear_disjunctive() -> dm.Model:
+    m = dm.Model("nl_disj")
+    x = m.continuous("x", lb=0, ub=10)
+    y = m.continuous("y", lb=0, ub=10)
+    m.either_or([[x**2 + y <= 4], [x >= 8]], name="d")
+    m.minimize((x - 5) ** 2 + y)
+    return m
+
+
+def test_nonlinear_big_m_default_flags_does_not_touch_filters(spy, monkeypatch):
+    # #2614: DISCOPT_HULL_HOMOGENIZE_CONVEX is default ON and may lower a hull twice,
+    # holding the first pass's warnings back. A big-M lowering never gives a row a
+    # perspective, so it must not enter catch_warnings even with nonlinear disjuncts.
+    monkeypatch.delenv("DISCOPT_HULL_LIFT_NONCONVEX", raising=False)
+    monkeypatch.delenv("DISCOPT_HULL_HOMOGENIZE_CONVEX", raising=False)
+    out = reformulate_gdp(_nonlinear_disjunctive(), method="big-m")
+    assert out is not None
+    assert spy.calls == 0
+
+
+def test_homogenize_still_buffers_a_nonlinear_hull(spy, monkeypatch):
+    # Control for the spy: a nonlinear hull lowering may be redone, so its first
+    # pass's warnings are still held back.
+    monkeypatch.delenv("DISCOPT_HULL_LIFT_NONCONVEX", raising=False)
+    monkeypatch.delenv("DISCOPT_HULL_HOMOGENIZE_CONVEX", raising=False)
+    out = reformulate_gdp(_nonlinear_disjunctive(), method="hull")
+    assert out is not None
+    assert spy.calls >= 1
+
+
+@pytest.mark.parametrize(
+    "method, nonlinear, expected",
+    [
+        ("big-m", True, False),
+        ("mbigm", True, False),
+        ("hull", False, False),
+        ("hull", True, True),
+        ("auto", True, True),
+    ],
+)
+def test_may_homogenize_convex(method, nonlinear, expected):
+    m = _nonlinear_disjunctive() if nonlinear else _disjunctive()
+    assert gdp._may_homogenize_convex(m, method, True) is expected
+
+
+def test_may_homogenize_convex_reads_a_hull_override():
+    m = _nonlinear_disjunctive()
+    m.either_or([[m._variables[1] <= 1], [m._variables[1] ** 2 >= 9]], name="e")
+    m._constraints[-1].method = "hull"
+    assert gdp._may_homogenize_convex(m, "big-m", True) is True
+    assert gdp._may_homogenize_convex(m, "big-m", False) is False
+
+
 def test_lift_flag_still_buffers(spy, monkeypatch):
     # Control for the spy: with the optional lift on, a discarded first pass is
     # possible and its warnings are still held back.
