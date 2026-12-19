@@ -1277,7 +1277,7 @@ native-milp / none / other):
 - **2026-12-13, main b075204dc.** 59 / 51 / 34 / 9 / 2 / 3 / 4 (other:
   local-nlp, convex-nlp, two #2469 heuristics-first exits).
 - **2026-12-19, v0.17.0 (SCIP re-run).** 40 / 50 / 21 / 2 / 2 / 11 / 3 (other:
-  convex-nlp, two #2469 heuristics-first locks exits).
+  convex-nlp, two #2469 heuristics-first exits).
 
 Item status board (status; flag; outcome; solved delta from SP-0):
 
