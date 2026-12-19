@@ -48308,6 +48308,26 @@ def _milp_lazy_repair_enabled() -> bool:
     return os.environ.get("DISCOPT_MILP_LAZY_REPAIR", "1") != "0"
 
 
+def _milp_lazy_bound_prune_enabled() -> bool:
+    """``DISCOPT_MILP_LAZY_BOUND_PRUNE`` (#2669, default ON; ``=0`` opts out).
+
+    The Rust driver reads the same variable for its gates (an integral node bounded at
+    the cutoff, a heuristic point that cannot improve, an accepted point installed at
+    once). Here it gives each veto-repair sub-MIP an objective cutoff row, so the
+    sub-MIP never hands the separator a point that cannot beat the incumbent: the
+    repair keeps such a point never (``_repair``). Garbage is refused, as in Rust.
+    """
+    raw = os.environ.get("DISCOPT_MILP_LAZY_BOUND_PRUNE", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("", "1", "true", "yes", "on"):
+        return True
+    raise ValueError(
+        f"DISCOPT_MILP_LAZY_BOUND_PRUNE={raw!r} is not recognized (expected 1/0). "
+        "Refusing rather than silently picking an arm."
+    )
+
+
 def _solve_milp_lazy_native(
     model: Model,
     lazy_constraints: Callable,
@@ -48395,6 +48415,7 @@ def _solve_milp_lazy_native(
     state: dict[str, Any] = {"nodes": 0, "best": None, "calls": 0, "rows": 0}
     # Veto repair (``DISCOPT_MILP_LAZY_REPAIR``): see :func:`_milp_lazy_repair_enabled`.
     _repair_on = _milp_lazy_repair_enabled()
+    _repair_cutoff_on = _repair_on and _milp_lazy_bound_prune_enabled()
     _int_mask = np.zeros(n_orig, dtype=bool)
     _int_mask[int_idx] = True
     _lo_arr = np.array([-np.inf if b[0] is None else b[0] for b in bounds], dtype=np.float64)
@@ -48551,10 +48572,25 @@ def _solve_milp_lazy_native(
             remaining = float(time_limit) - (time.perf_counter() - t_start)
             if remaining <= 0.0:
                 return None
+            # #2669: only a point below the incumbent is kept (below), so the
+            # sub-MIP gets that as an objective cutoff row and never asks the
+            # separator about a point that cannot beat it. Measured on the #2669
+            # no-good model, 174 of 565 repair separator calls were such points.
+            # Sound: the repair is a heuristic, and what it offers the tree is
+            # re-checked against the tree's own rows and re-separated.
+            sub_A_ub, sub_b_ub = A_ub, b_ub
+            if _repair_cutoff_on and np.isfinite(rep["best_min"]):
+                cut_row = sp.csr_matrix(c.reshape(1, -1))
+                cut_rhs = np.array([rep["best_min"] - 1e-9])
+                if A_ub is None:
+                    sub_A_ub, sub_b_ub = cut_row, cut_rhs
+                else:
+                    sub_A_ub = sp.vstack([sp.csr_matrix(A_ub), cut_row]).tocsr()
+                    sub_b_ub = np.concatenate([np.asarray(b_ub, dtype=np.float64), cut_rhs])
             sub = solve_milp_with_lazy_cuts(
                 c,
-                A_ub,
-                b_ub,
+                sub_A_ub,
+                sub_b_ub,
                 A_eq,
                 b_eq,
                 sub_bounds,
@@ -48614,6 +48650,8 @@ def _solve_milp_lazy_native(
         "milp_lazy/rows": float(state["rows"]),
         "milp_lazy/requeues": float(cast(int, stats.get("lazy_requeues", 0) or 0)),
         "milp_lazy/bound_pruned": float(cast(int, stats.get("lazy_bound_pruned", 0) or 0)),
+        "milp_lazy/heur_skipped": float(cast(int, stats.get("lazy_heur_skipped", 0) or 0)),
+        "milp_lazy/early_incumbents": float(cast(int, stats.get("lazy_early_incumbents", 0) or 0)),
         "milp_lazy/repair_attempts": float(rep["attempts"]),
         "milp_lazy/repair_found": float(rep["found"]),
         "milp_lazy/repair_offered": float(cast(int, stats.get("incumbent_offers", 0) or 0)),

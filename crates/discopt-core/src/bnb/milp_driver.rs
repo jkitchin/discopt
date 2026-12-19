@@ -183,6 +183,12 @@ pub struct MilpResult {
     /// #2669: integral nodes whose LP bound already met the tree's cutoff, pruned by
     /// that bound without calling the lazy separator. Zero without a hook.
     pub lazy_bound_pruned: usize,
+    /// #2669: node heuristic candidates not separated because they could not improve
+    /// the incumbent.
+    pub lazy_heur_skipped: usize,
+    /// #2669: accepted integral nodes installed as the incumbent at once, before the
+    /// batch's import.
+    pub lazy_early_incumbents: usize,
     /// Number of times a [`MilpNodeHook`] separator was actually invoked at a
     /// **fractional** node relaxation. Zero whenever no node hook was attached.
     ///
@@ -3173,10 +3179,14 @@ fn lazy_heuristics_enabled() -> bool {
     parse_lazy_heur(&raw).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// `DISCOPT_MILP_LAZY_BOUND_PRUNE` (#2669), read once per solve. ON (the default): an
-/// integral node whose LP bound already meets the tree's cutoff is pruned by that
-/// bound without calling the lazy separator, as the fractional separator already
-/// skips such nodes. `=0` separates it as before. Garbage is refused.
+/// `DISCOPT_MILP_LAZY_BOUND_PRUNE` (#2669), read once per solve. ON (the default), the
+/// lazy separator is not asked about a point the tree cannot use: an integral node
+/// whose LP bound already meets the tree's cutoff is pruned by that bound (as the
+/// fractional separator already skips such nodes), and a node heuristic's point that
+/// does not improve the incumbent is dropped unseparated. An accepted integral point
+/// becomes the incumbent at once instead of at the batch's import. The Python lazy
+/// route reads the same variable for its repair sub-MIPs' cutoff row. `=0` restores all
+/// of it. Garbage is refused.
 fn lazy_bound_prune_enabled() -> bool {
     let raw = std::env::var("DISCOPT_MILP_LAZY_BOUND_PRUNE").unwrap_or_default();
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -7220,6 +7230,8 @@ fn trusted_sub_mip_infeasible(
         lazy_calls: 0,
         lazy_requeues: 0,
         lazy_bound_pruned: 0,
+        lazy_heur_skipped: 0,
+        lazy_early_incumbents: 0,
         node_calls: 0,
         node_cuts_added: 0,
         presolved_infeasible_nodes: Some(reduced_nodes),
@@ -9182,6 +9194,8 @@ fn solve_milp_node_search(
             lazy_calls: 0,
             lazy_requeues: 0,
             lazy_bound_pruned: 0,
+            lazy_heur_skipped: 0,
+            lazy_early_incumbents: 0,
             node_calls: 0,
             node_cuts_added: 0,
             presolved_infeasible_nodes: None,
@@ -9313,6 +9327,10 @@ fn solve_milp_node_search(
     let mut lazy_requeue_events: usize = 0;
     // #2669: integral nodes pruned by bound before the lazy separator saw them.
     let mut lazy_bound_pruned_events: usize = 0;
+    // #2669: node heuristic candidates not separated (they could not improve), and
+    // accepted integral nodes installed as the incumbent before the batch's import.
+    let mut lazy_heur_skipped_events: usize = 0;
+    let mut lazy_early_incumbents: usize = 0;
     let lazy_bound_prune = lazy.is_some() && lazy_bound_prune_enabled();
 
     // --- Fractional-node separation state (only live when `node` is Some) ---
@@ -12281,8 +12299,16 @@ fn solve_milp_node_search(
                 // integral relaxation. Nothing to re-queue here: the candidate is
                 // not this node's LP solution, so vetoing it leaves the node's
                 // own result (fractional, or handled below) untouched.
+                // #2669: a candidate that cannot improve the incumbent is not
+                // separated (`inject_incumbent` would drop it anyway), as
+                // `adopt_heuristic_point!` already does for the other heuristics.
+                let improves = tm.incumbent().is_none_or(|(_, v)| cobj < v);
                 let accept = match lazy {
                     None => true,
+                    Some(_) if lazy_bound_prune && !improves => {
+                        lazy_heur_skipped_events += 1;
+                        false
+                    }
                     Some(h) => match separate_screened!(h, &cand) {
                         MilpLazyVerdict::Accept => true,
                         MilpLazyVerdict::Reject(cuts) => {
@@ -12497,7 +12523,40 @@ fn solve_milp_node_search(
                     // was just vetoed with comes back as an empty veto: re-queued, it
                     // re-solves against the folded rows.
                     match separate_screened!(h, &realised) {
-                        MilpLazyVerdict::Accept => {}
+                        MilpLazyVerdict::Accept => {
+                            // #2669: the accepted point becomes the incumbent now,
+                            // not at the batch's import, so the rest of this batch
+                            // prunes against it (the gate above). Measured on #2669's
+                            // Benders model: the optimum was accepted while the tree
+                            // still pruned against an incumbent 14% worse for the
+                            // rest of the batch. It is checked as any outside point is
+                            // before it becomes the incumbent (`validate_seed_
+                            // incumbent`: integral, in the box, every current row),
+                            // and its value is its own objective, not the node's
+                            // bound, which can sit below it. The import still
+                            // processes the node as before. The point is `realised`
+                            // (integer columns rounded), the one the separator just
+                            // accepted, so a near-integral vertex qualifies too: the
+                            // validation re-checks every row at the rounded point.
+                            if lazy_bound_prune {
+                                if let Some((sx, sobj)) = validate_seed_incumbent(
+                                    &realised[..ns.min(realised.len())],
+                                    ns,
+                                    &heur_is_int,
+                                    &csc_w,
+                                    &b_w,
+                                    &c_w,
+                                    &l_w,
+                                    &u_w,
+                                    m_w,
+                                    n_w,
+                                ) {
+                                    if tm.inject_incumbent(sx, sobj + obj_const) {
+                                        lazy_early_incumbents += 1;
+                                    }
+                                }
+                            }
+                        }
                         MilpLazyVerdict::Reject(cuts)
                             if off.is_some() && lazy_requeues.get(&id).is_some_and(|&k| k >= 1) =>
                         {
@@ -13201,6 +13260,8 @@ fn solve_milp_node_search(
         lazy_calls,
         lazy_requeues: lazy_requeue_events,
         lazy_bound_pruned: lazy_bound_pruned_events,
+        lazy_heur_skipped: lazy_heur_skipped_events,
+        lazy_early_incumbents,
         node_calls,
         node_cuts_added,
         presolved_infeasible_nodes: None,
@@ -13339,6 +13400,8 @@ fn highs_search_result(
         lazy_calls: 0,
         lazy_requeues: 0,
         lazy_bound_pruned: 0,
+        lazy_heur_skipped: 0,
+        lazy_early_incumbents: 0,
         node_calls: 0,
         node_cuts_added: 0,
         presolved_infeasible_nodes: None,
@@ -17515,6 +17578,8 @@ mod tests {
             lazy_calls: 0,
             lazy_requeues: 0,
             lazy_bound_pruned: 0,
+            lazy_heur_skipped: 0,
+            lazy_early_incumbents: 0,
             node_calls: 0,
             node_cuts_added: 0,
             presolved_infeasible_nodes: None,

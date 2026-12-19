@@ -24449,6 +24449,68 @@ needs its own panel and is not done here. On the `test_2669` no-good model, ever
 remaining not-improving call came from the repair sub-MIPs (188 of 1046 with
 `DISCOPT_MILP_LAZY_REPAIR` on, 0 of 349 off).
 
+**Retracted (same day): "the remaining excess is the restarts and the heuristics".**
+Switching them off lowered the count, but that was not the cause. A per-call-site trace
+of the default arm showed three ways the route still asked the separator about a point
+it could not use, none of them specific to restarts:
+
+1. *The accepted optimum waited for the batch's import.* Node results are imported per
+   batch, so an integral node the separator accepted became the incumbent only at the
+   import. On the Benders model the optimum (410.30) was accepted while the tree pruned
+   against 466.64 for the rest of a large batch, and those nodes were separated against
+   the stale value.
+2. *Node heuristic points were separated whether or not they improved.* The candidate a
+   node's heuristics return went to the separator before the improvement test that
+   `inject_incumbent` applies anyway (`adopt_heuristic_point!`, the other heuristics'
+   path, already tested first). 42 calls on the Benders model came from this site.
+3. *Repair sub-MIPs separated points above the incumbent.* `_repair` keeps a sub-MIP's
+   point only below the incumbent, but the sub-MIP had no cutoff, so it separated
+   whatever it found on the way (174 of 565 repair calls on the no-good model).
+
+**Built (part 2), under the same opt-out.** (1) An accepted integral point is installed
+at once (`inject_incumbent`) after `validate_seed_incumbent` re-checks it (integral, in
+the box, every current row) and re-prices it from `c`; the node is still processed at
+the import as before. Counted as `milp_lazy/early_incumbents`. The point is the rounded
+realisation the separator judged, so a near-integral vertex qualifies; a first version
+that required an exactly integral vertex installed 1 point in a run because almost every
+accepted vertex carries an integrality residual near 1e-14. (2) A node heuristic's point
+that does not improve the incumbent is not separated (`milp_lazy/heur_skipped`). (3) Each
+repair sub-MIP gets the row `c x <= best_min - 1e-9`. None of the three can change a
+certificate: (1) installs a point that passed the same checks as any seed, (2) drops a
+point `inject_incumbent` would drop, and (3) changes only a heuristic whose output the
+tree re-checks and re-separates before adopting it.
+
+| arm (Benders model, same setup) | tree calls | repair calls | total | `not_improving` | wall s |
+|---|---|---|---|---|---|
+| part 1 only | - | - | 97, 101 | 33, 36 | 29.40, 29.66 |
+| part 2 | 59, 59 | 11, 10 | 70, 71 | 4, 4 | 20.04, 19.97 |
+| spatial route | - | - | 73 | 38 | 23.41 |
+
+Every run certifies 410.29887660608. On the no-good model (`test_2669`, N=8) the total
+falls from 1434 to 838 calls, with 0 not-improving calls against 565 under `=0`, and the
+cutoff row lets the repair find 8 points (2 before). The heuristic path never fires on the
+no-good model, so the test adds an uncapacitated facility-location model with its
+closed-form Benders cut (`eta_j >= c_kj - sum_i (c_kj - c_ij)^+ y_i`), where it skips 1-2
+points per instance and the opt-out makes 4-9 not-improving calls. `test_2494`'s seed 21
+stopped overruling an Accept (its overruled points never beat the incumbent, and are no
+longer separated); it was replaced by seed 157, chosen by re-measuring seeds 0..199.
+
+**Panel (part 2)** (same script and flag, 74 instances, 20 s, 2 jobs, interleaved, on
+part 1's commit `c2a03f5` plus these changes): 0 instances with a problem, 139 incumbent
+feasibility checks, certified 60 -> 60, none gained or lost, total wall 407.4 s (`=0`)
+vs 402.5 s. Objectives differ only on hda, a spatial-bb instance at the time limit that
+the lazy driver does not reach (OFF found no incumbent in 20 s, ON a verified one; part
+1's panel showed the same 0/3 node split there). Node counts moved on the OA-master
+instances (cvxnonsep_nsig30 2957 -> 3575, cvxnonsep_psig30 3221 -> 3935, m3 29 -> 18,
+clay0303hfsg 156 -> 162), each with the same certified objective and equal or lower
+wall (cvxnonsep_nsig30 16.3 -> 16.0 s, cvxnonsep_psig30 14.0 -> 13.7 s). Firing probe on
+the 18 instances that reach the lazy driver, both arms: the three gates fire on 11
+(cvxnonsep_nsig30 skips 865 heuristic points and prunes 13 nodes, cvxnonsep_psig30 skips
+93, flay03m prunes 42, clay0303hfsg prunes 24 and installs 1 point early; nvs15, fac2,
+st_test1 and st_testgr3 install points early), and all 18 certify the same objective in
+both arms (largest difference 5e-9 absolute, cvxnonsep_nsig30). Cert-clean and not
+harmful: default ON, one opt-out for all four gates.
+
 **Panel** (`flag_onoff_corpus_panel.py --flag DISCOPT_MILP_LAZY_BOUND_PRUNE`, in-repo
 corpus, 74 instances, 20 s, 2 jobs, interleaved): 0 instances with a problem, 139
 incumbent feasibility checks, certified 59 -> 60 (tspn10 gained, a native-spatial

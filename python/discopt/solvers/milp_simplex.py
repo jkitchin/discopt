@@ -2232,6 +2232,8 @@ def _solve_lazy_tree(
 
     _last = milp_last_solve_stats() or {}
     stats["lazy_bound_pruned"] = int(_last.get("lazy_bound_pruned", 0))
+    stats["lazy_heur_skipped"] = int(_last.get("lazy_heur_skipped", 0))
+    stats["lazy_early_incumbents"] = int(_last.get("lazy_early_incumbents", 0))
     # Reported unconditionally so a caller can tell "the check-in ran and never
     # asked to stop" from "the check-in never ran" -- the same anti-vacuity rule
     # the separator counters follow (CLAUDE.md §6).
@@ -2555,6 +2557,8 @@ _SUMMED_LAZY_STATS = (
     "driver_lazy_calls",
     "lazy_requeues",
     "lazy_bound_pruned",
+    "lazy_heur_skipped",
+    "lazy_early_incumbents",
     "driver_node_calls",
     "driver_node_cuts",
 )

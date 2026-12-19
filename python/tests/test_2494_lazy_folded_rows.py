@@ -225,9 +225,11 @@ def test_lazy_constraints_route_forgets_overruled_accepts(monkeypatch):
 #: Seeds on which the real ``lazy_constraints`` route overrules an Accept (measured at
 #: the PR head: 21 -> 4 overrules, 35 -> 5; 0 on the other 38 of seeds 0..39). With the
 #: route's restore disabled, seed 35 shows ``incumbent_obj`` -324 against the true -297
-#: and fails; seed 21's overruled points never beat the incumbent, so it guards only
-#: the certificate.
-_ROUTE_SEEDS = (21, 35)
+#: and fails. Seed 21's overruled points never beat the incumbent, and since #2669 such
+#: points are no longer separated (0 overrules), so it was replaced by 157: re-measured
+#: over seeds 0..199, 18 overrule (35 -> 5, 157 -> 4), and with the restore disabled
+#: 35, 53, 157, 175 and 186 all fail.
+_ROUTE_SEEDS = (35, 157)
 
 
 @pytest.mark.parametrize("seed", _ROUTE_SEEDS)
