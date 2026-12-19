@@ -1238,6 +1238,25 @@ Solved counts (four-way split is both / SCIP only / discopt only / neither):
   (both builds solve both reps, or one rep only). The 12-11 run is the one
   that read low; 15 of the 17 finish at 20-30 s. §8.8's edge of about 5 is
   too small for a full run: use 15. Does not include #2553, #2555 or #2560.
+- **2026-12-19, v0.17.0 release panel (rc 742901bf6, solver fd7478f4c), SP-0
+  harness, three arms in one run.** All 1,610 instances at 30 s, 9 workers,
+  every child single-threaded. **SCIP was re-run** (SCIP 10.0, pyscipopt 6.2.1)
+  rather than reused, so the SCIP count is not comparable to the rows above.
+  - v0.17.0: discopt 801, SCIP 827; split 698 / 129 / 103 / 680; discopt wrong
+    0; 1,487 incumbents returned, all `verify_point`-clean.
+  - v0.16.0 (0d0cbe42d), same run: 727; split 668 / 159 / 59 / 724; wrong 0;
+    1,463 of 1,463 verified.
+  - Against v0.16.0, 79 gained and 5 lost. All 5 losses were re-run
+    interleaved, 2 reps at 30 s. Three are timing (pointpack08, slay09m and
+    tspn10 solve in both builds at about the same wall). Two are real:
+    oil2 (#2648, #2629's tangent cuts, 25 s to 120 s) and maxmineig2 (#2649,
+    #2593, 2.5 s to 19 s).
+  - SCIP wrong 8 and SCIP rows without a result line 16 (5 `.nl` read errors,
+    7 RSS, 4 timeouts; scored unsolved since #2646).
+  - Median solved wall 1.35 s, total wall 7.94 h (v0.16.0: 1.33 s, 8.38 h).
+    40 walls above 35 s (23 up to 40 s, 10 at 40-60 s, 7 above 60 s). Protect
+    list 136.
+  - Run data: scratchpad only (`rel017/minlplib_panel`), per the no-run-data rule.
 
 SCIP-only by bucket (A no point / B optimal incumbent, bound open / C
 suboptimal, bound open / D suboptimal, bound at optimum):
@@ -1247,6 +1266,7 @@ suboptimal, bound open / D suboptimal, bound at optimum):
 - **2026-12-13, main b075204dc.** 21 / 63 / 72 / 6. Open-bound rows (B + C)
   by route: lp_nlp_bb 59, native-spatial 43, spatial-bb 16, highs-milp 9,
   other 8. SP-12 and SP-13 are drawn from the first two.
+- **2026-12-19, v0.17.0 (SCIP re-run).** 15 / 43 / 66 / 5.
 
 SCIP-only by route (lp_nlp_bb / native-spatial / spatial-bb / highs-milp /
 native-milp / none / other):
@@ -1256,6 +1276,8 @@ native-milp / none / other):
   local-nlp, convex-nlp, one #2469 heuristics-first exit).
 - **2026-12-13, main b075204dc.** 59 / 51 / 34 / 9 / 2 / 3 / 4 (other:
   local-nlp, convex-nlp, two #2469 heuristics-first exits).
+- **2026-12-19, v0.17.0 (SCIP re-run).** 40 / 50 / 21 / 2 / 2 / 11 / 3 (other:
+  convex-nlp, two #2469 heuristics-first exits).
 
 Item status board (status; flag; outcome; solved delta from SP-0):
 
