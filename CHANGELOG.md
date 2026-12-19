@@ -10,6 +10,8 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-19
+
 ### Added
 
 - **Exact Boolean polynomial route by variable elimination (#2642).** Models whose only
@@ -8784,7 +8786,8 @@ git log v0.2.0..v0.2.1
 
 Going forward, every release will have a section above with curated entries.
 
-[Unreleased]: https://github.com/jkitchin/discopt/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/jkitchin/discopt/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/jkitchin/discopt/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/jkitchin/discopt/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/jkitchin/discopt/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/jkitchin/discopt/compare/v0.13.0...v0.14.0
