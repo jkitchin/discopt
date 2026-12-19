@@ -34871,6 +34871,39 @@ def _convex_polish_resolve(
     return polished
 
 
+#: Below this much of ``time_limit`` left, a stalled ``gauss_newton="auto"`` solve
+#: is reported as it stands: the NLP's ``max_wall_time`` floor is 0.1 s, so a retry
+#: with less would run past the caller's deadline.
+_GN_AUTO_RETRY_MIN_TIME = 0.1
+
+
+def _gauss_newton_auto_stalled(
+    model: Model, gn_in_effect: bool, nlp_result: Any, time_limit: float, t_start: float
+) -> bool:
+    """Whether a ``gauss_newton="auto"`` NLP solve should be redone with the exact Hessian (#2663).
+
+    Gauss-Newton drops the ``S = Σ rᵢ ∇²rᵢ`` term of the objective Hessian. At a
+    large-residual solution ``S`` is not small next to ``2 JᵀJ``, and the undamped
+    Gauss-Newton step's local contraction factor is ``ρ(H_GN⁻¹ S)``; past 1 the full
+    step overshoots and the line search crawls (Dennis and Schnabel, *Numerical
+    Methods for Unconstrained Optimization*, Thm 10.2.1). Measured on the #2663
+    Langmuir-Hinshelwood fit (``k`` on its upper bound): ``ρ = 14.9`` on the free
+    parameters while the exact reduced Hessian is positive definite; POUNCE sat at
+    the optimum with ``α = 1/8`` steps and dual infeasibility ~3e-7 (scaled) for
+    3000 iterations, where the exact Hessian converges in 0.13 s.
+
+    ``"auto"`` means "Gauss-Newton where it helps", so a non-converged stop
+    (iteration limit, or an error) with time left earns one exact-Hessian solve.
+    An explicit ``gauss_newton=True`` is honoured as asked and never retried; a
+    time limit, an infeasibility verdict or a success is reported as it stands.
+    """
+    if not gn_in_effect or not bool(getattr(model, "_gauss_newton_auto", False)):
+        return False
+    if nlp_result.status not in (SolveStatus.ITERATION_LIMIT, SolveStatus.ERROR):
+        return False
+    return time_limit - (time.perf_counter() - t_start) >= _GN_AUTO_RETRY_MIN_TIME
+
+
 def _solve_continuous(
     model: Model,
     time_limit: float,
@@ -34944,6 +34977,8 @@ def _solve_continuous(
     t_jax_start = time.perf_counter()
     evaluator = _make_evaluator(model)
     jax_time = time.perf_counter() - t_jax_start
+    # Read before any wrapper (block eval, bound override) hides the property.
+    _gn_in_effect = bool(getattr(evaluator, "is_gauss_newton", False))
 
     raw_lb, raw_ub = evaluator.variable_bounds
     lb = np.asarray(raw_lb, dtype=np.float64).copy()
@@ -35127,6 +35162,50 @@ def _solve_continuous(
             backend_evaluator, x0, constraint_bounds=constraint_bounds, options=opts
         )
     jax_time += time.perf_counter() - t_jax_start
+    if _gauss_newton_auto_stalled(model, _gn_in_effect, nlp_result, time_limit, t_start):
+        # #2663: ``gauss_newton="auto"`` asked for Gauss-Newton where it helps. On
+        # a large-residual fit it does not converge (see the helper), so solve once
+        # more with the exact Hessian. Nothing has been reported for the first
+        # attempt yet (no out-list appended), so the retry's result is the result.
+        _from_endpoint = (
+            nlp_result.status == SolveStatus.ITERATION_LIMIT and nlp_result.x is not None
+        )
+        logger.info(
+            "gauss_newton='auto': the Gauss-Newton solve stopped with status %s; "
+            "re-solving with the exact Hessian from %s (#2663)",
+            nlp_result.status.value,
+            "its last iterate" if _from_endpoint else "the original start",
+        )
+        _saved_gn = getattr(model, "_gauss_newton_hessian", False)
+        model._gauss_newton_hessian = False
+        try:
+            return _solve_continuous(
+                model,
+                time_limit,
+                ipopt_options,
+                t_start,
+                nlp_solver,
+                initial_point=(
+                    np.asarray(nlp_result.x, dtype=np.float64) if _from_endpoint else initial_point
+                ),
+                # The duals were taken for the original start; the GN endpoint has
+                # none worth reusing (its multipliers solve a different Newton model).
+                warm_start=None if _from_endpoint else warm_start,
+                gap_tolerance=gap_tolerance,
+                certify_convex=certify_convex,
+                tighten_bounds=tighten_bounds,
+                raw_status_out=raw_status_out,
+                pounce_scaling=pounce_scaling,
+                equilibrate_rows=equilibrate_rows,
+                midpath_out=midpath_out,
+                withhold_diverging=withhold_diverging,
+                pinned_out=pinned_out,
+                widen_columns=widen_columns,
+                widened_out=widened_out,
+                withheld_out=withheld_out,
+            )
+        finally:
+            model._gauss_newton_hessian = _saved_gn
     if row_scaled is not None:
         # Every judgement of the point below (duals, certificate, verify) is made
         # on the original rows, in the model's units.
