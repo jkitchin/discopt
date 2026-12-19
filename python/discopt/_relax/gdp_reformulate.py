@@ -191,6 +191,20 @@ def reformulate_gdp(
         model unchanged.
     """
     kw = dict(respect_disjunction_methods=respect_disjunction_methods, fbbt_deadline=fbbt_deadline)
+    # #2665: decide "nothing to lower" before any warning buffering. Entering
+    # ``warnings.catch_warnings`` bumps CPython's filter version, which clears every
+    # ``__warningregistry__`` and ``warnings.onceregistry`` at the next warning, so a
+    # solve warning would repeat at every solve even under a "once" filter. Every
+    # solve calls this (the convex kernel's spec build), almost always on a model
+    # with no GDP rows.
+    _require_reformulation_method(method, "GDP reformulation method")
+    if not _has_gdp_constraints(model):
+        return model
+    if not _hull_lift_nonconvex_enabled():
+        # Only the optional lift (DISCOPT_HULL_LIFT_NONCONVEX) can raise a
+        # _HullLiftNestedConflict, the one outcome that discards a pass; without it
+        # there is nothing to hold back, so the lowering warns directly.
+        return _reformulate_gdp_passes(model, method, **kw)
     lifted: set[str] = set()
     token = _LIFTED_RATIO.set(lifted)
     try:
@@ -245,9 +259,30 @@ def _buffered_pass(run: Callable[[], Model]) -> Union[Model, "_HullLiftNestedCon
     return out
 
 
+#: #2665: per-file registries for re-emitted warnings. ``warn_explicit`` without a
+#: ``registry`` de-duplicates nothing, so a "default" filter would repeat a held GDP
+#: warning on every lowering; this gives each originating file one registry, as
+#: ``warnings.warn`` does with the caller's ``__warningregistry__``.
+_REEMIT_REGISTRIES: dict[str, dict] = {}
+
+
 def _reemit(caught: list) -> None:
     for w in caught:
-        warnings.warn_explicit(w.message, w.category, w.filename, w.lineno, source=w.source)
+        registry = _REEMIT_REGISTRIES.setdefault(w.filename, {})
+        warnings.warn_explicit(
+            w.message, w.category, w.filename, w.lineno, registry=registry, source=w.source
+        )
+
+
+def _has_gdp_constraints(model: Model) -> bool:
+    """Does ``model`` carry an indicator, disjunctive, SOS or logical constraint?"""
+    return any(
+        isinstance(
+            c,
+            (_IndicatorConstraint, _DisjunctiveConstraint, _SOSConstraint, _LogicalConstraint),
+        )
+        for c in model._constraints
+    )
 
 
 def _reformulate_gdp_passes(model: Model, method: str, **kw: Any) -> Model:
@@ -303,14 +338,7 @@ def _reformulate_gdp_body(
     """The body of :func:`reformulate_gdp` (#2614 split it out so the wrapper can
     decide, once per call, whether convex polynomial hull rows are homogenized)."""
     _require_reformulation_method(method, "GDP reformulation method")
-    has_gdp = any(
-        isinstance(
-            c,
-            (_IndicatorConstraint, _DisjunctiveConstraint, _SOSConstraint, _LogicalConstraint),
-        )
-        for c in model._constraints
-    )
-    if not has_gdp:
+    if not _has_gdp_constraints(model):
         return model
 
     new_model = Model(model.name)
