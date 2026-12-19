@@ -502,6 +502,41 @@ impl GfkSolve {
             }
         }
 
+        // #2674: the back-solve below only READS the factored rows, once per solution
+        // entry per row per basis swap. HiGHS looks each entry up with `findNonzero`,
+        // which splays the row's tree; here each factor row is copied once into a
+        // slice sorted by column and searched. Same entries, same values, so the same
+        // solutions in the same order: the trees' shapes feed only the orders read
+        // above (`store_row_positions`, `basis_swaps`), which are fixed by now, and
+        // nothing reads the trees after this. Measured on chimera_mis-01's root (90
+        // calls, k = 2, about 2,300 factor rows and 2,380 basis swaps each): 8.9 M
+        // splays and 133 ms per call, against 35 ms per call for HiGHS's own mod-k.
+        let mut frow_start: Vec<usize> = Vec::with_capacity(num_factor_rows + 1);
+        let mut frow: Vec<(i32, u32)> = Vec::new();
+        frow_start.push(0);
+        for i in 0..num_factor_rows {
+            let row = self.factor_row_perm[i] as usize;
+            let seg = frow.len();
+            if self.rowroot[row] != -1 {
+                self.iterstack.push(self.rowroot[row]);
+            }
+            while let Some(p) = self.iterstack.pop() {
+                let pu = p as usize;
+                frow.push((self.acol[pu], self.avalue[pu]));
+                if self.arleft[pu] != -1 {
+                    self.iterstack.push(self.arleft[pu]);
+                }
+                if self.arright[pu] != -1 {
+                    self.iterstack.push(self.arright[pu]);
+                }
+            }
+            frow[seg..].sort_unstable_by_key(|e| e.0);
+            frow_start.push(frow.len());
+        }
+        let lookup = |i: usize, col: i32| -> Option<u32> {
+            let seg = &frow[frow_start[i]..frow_start[i + 1]];
+            seg.binary_search_by_key(&col, |e| e.0).ok().map(|p| seg[p].1)
+        };
         let mut swap_pos = 0usize;
         loop {
             // One re-solve per basis swap: the long mode on reblock166.
@@ -515,16 +550,14 @@ impl GfkSolve {
                 let mut solval: u32 = 0;
                 for e in 0..solution.len() {
                     let se = solution[e];
-                    let pos = self.find_nonzero(row, se.index);
-                    if pos != -1 {
-                        solval += self.avalue[pos as usize] * se.weight;
+                    if let Some(v) = lookup(i, se.index) {
+                        solval += v * se.weight;
                     }
                 }
                 solval = self.rhs[row] + k - (solval % k);
                 let col = self.factor_col_perm[i];
-                let pos = self.find_nonzero(row, col);
-                debug_assert!(pos != -1);
-                let inv = gfk_inverse(k, self.avalue[pos as usize]);
+                let a = lookup(i, col).expect("the basic column has a nonzero in its factor row");
+                let inv = gfk_inverse(k, a);
                 solval = (solval * inv) % k;
                 if solval != 0 {
                     solution.push(SolutionEntry {
