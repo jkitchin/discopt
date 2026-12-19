@@ -161,13 +161,20 @@ def test_probe_box_placeholder_declines(monkeypatch):
 
 
 def test_cstr_hull_spec_has_affine_pow_terms(monkeypatch):
-    """GDPlib cstr under hull: 20 ``yc**-1`` atoms become kind-4 terms; the real-box
-    build holds placeholders for the 44 McCormick rows of the ``yc**-3`` chains that
-    reach ``_BIG``, the probe build none.
+    """GDPlib cstr under hull: every ``yhat**-1`` atom (``yhat = (1 - eps) y + eps``,
+    one per eps-perspective row) becomes a kind-4 ``AffinePow`` term with ``p = -1``;
+    the accepted real-box build holds placeholders the probe build does not.
 
     Pinned to the eps-perspective lowering (``DISCOPT_HULL_EXACT_PERSPECTIVE=0``): the
-    ``yc**-1`` atoms exist only there. The default homogenized hull is division-free and
-    is pinned by ``test_1917_hull_plain_equality.test_cstr_hull_reaches_the_native_kernel``.
+    ``yhat**-1`` atoms exist only there. The default homogenized hull is division-free
+    and is pinned by
+    ``test_1917_hull_plain_equality.test_cstr_hull_reaches_the_native_kernel``.
+
+    Counts re-measured 2026-12-19 on b2b1636 (GDPlib cstr unchanged since May 2026).
+    They were 20 terms and one probe/real build pair (44 placeholders) when this was
+    written (692679f): the lowering now gives each of the 5 selectors 5 such rows, not
+    4, and the producer's default probe carries 20 tangent placeholders, so it is
+    declined and the spec comes from the sub-box retry (builds 3 and 4).
     """
     monkeypatch.setenv("DISCOPT_HULL_EXACT_PERSPECTIVE", "0")
     pytest.importorskip("pyomo")
@@ -180,8 +187,18 @@ def test_cstr_hull_spec_has_affine_pow_terms(monkeypatch):
     spec = sp.build_spatial_kernel_spec(low)
     assert spec is not None, "the producer declined cstr under hull"
     kinds = collections.Counter(spec["term_kind"].tolist())
-    assert kinds[4] == 20
-    assert set(spec["term_p"][spec["term_kind"] == 4].tolist()) == {-1}
-    probe, real = builds
+    assert kinds[4] == 25
+    k4 = spec["term_kind"] == 4
+    assert set(spec["term_p"][k4].tolist()) == {-1}
+    # Each is the selector's eps-perspective reciprocal, 5 per selector.
+    names = [v.name for v in low._variables if int(v.size) == 1]
+    assert len(names) == len(low._variables), "cstr's lowering has only scalar columns"
+    bases = collections.Counter(names[int(i)] for i in spec["term_i"][k4])
+    assert all(n.endswith("_active") for n in bases) and set(bases.values()) == {5}
+    assert np.allclose(spec["term_coeff"][k4], 1 - 1e-8)
+    assert np.allclose(spec["term_cst"][k4], 1e-8)
+    assert len(builds) == 4
+    assert len(builds[0].shape_placeholder_rows) == 20  # default probe: declined
+    probe, real = builds[2], builds[3]  # the sub-box retry the spec came from
     assert probe.shape_placeholder_rows == []
-    assert len(real.shape_placeholder_rows) == 44
+    assert len(real.shape_placeholder_rows) == 64
