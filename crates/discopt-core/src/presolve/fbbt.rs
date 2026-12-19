@@ -1177,7 +1177,22 @@ fn eval_node_interval(
                 BinOp::Mul if square_mul_enabled() && same_scalar_operand(arena, *left, *right) => {
                     interval_pow(&l, &Interval::point(2.0))
                 }
-                BinOp::Mul => interval_mul(&l, &r),
+                BinOp::Mul => {
+                    let generic = interval_mul(&l, &r);
+                    match signed_square_enabled()
+                        .then(|| signed_square_match(arena, *left, *right))
+                        .flatten()
+                    {
+                        // #2595: `c * x * |x|`, exact; intersected with the product
+                        // rule, so it can only narrow.
+                        Some((x, c)) => interval_mul(
+                            &signed_square_image(&node_bounds[x.0]),
+                            &Interval::point(c),
+                        )
+                        .intersect(&generic),
+                        None => generic,
+                    }
+                }
                 BinOp::Div => interval_div(&l, &r),
                 BinOp::Pow => interval_pow(&l, &r),
             }
@@ -1565,6 +1580,111 @@ fn same_scalar_operand(arena: &ExprArena, a: ExprId, b: ExprId) -> bool {
     }
 }
 
+/// Is `x * |x|` (times a constant) propagated as the signed square `c * sign(x) x^2`
+/// (#2595)? `DISCOPT_FBBT_SIGNED_SQUARE`, **default OFF** pending its CLAUDE.md §5
+/// panel; `=1` opts in. Weymouth rows write `c * |q| * q` (gastrans). As a product of
+/// two independent factors, backward `q * |q| in [1, 4]` with `q in [-10, 10]` gives
+/// `q in [0.1, 10]`; the signed square is monotone, so its exact preimage is `[1, 2]`.
+/// ON only ever tightens: both images are exact and outward-rounded, and the forward
+/// image is intersected with the product rule's.
+pub fn signed_square_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SIGNED_SQUARE_FORCE.with(|c| c.get()) {
+        return on;
+    }
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DISCOPT_FBBT_SIGNED_SQUARE")
+            .ok()
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no" | ""
+                )
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static SIGNED_SQUARE_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The operand of `|a|` (`UnOp::Abs` or `MathFunc::Abs`), if `id` is one.
+fn abs_operand(arena: &ExprArena, id: ExprId) -> Option<ExprId> {
+    match arena.get(id) {
+        ExprNode::UnaryOp {
+            op: UnOp::Abs,
+            operand,
+        } => Some(*operand),
+        ExprNode::FunctionCall {
+            func: MathFunc::Abs,
+            args,
+        } if args.len() == 1 => Some(args[0]),
+        _ => None,
+    }
+}
+
+/// `(x, c)` when `p * q` is `c * x * |x|` (#2595): one factor is `|x|` or a constant
+/// times `|x|` (either order), the other is `x` itself (`same_scalar_operand`).
+fn signed_square_match(arena: &ExprArena, p: ExprId, q: ExprId) -> Option<(ExprId, f64)> {
+    let scaled_abs = |id: ExprId| -> Option<(ExprId, f64)> {
+        if let Some(a) = abs_operand(arena, id) {
+            return Some((a, 1.0));
+        }
+        if let ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left,
+            right,
+        } = arena.get(id)
+        {
+            for (k, e) in [(*left, *right), (*right, *left)] {
+                if let ExprNode::Constant(c) = arena.get(k) {
+                    if let Some(a) = abs_operand(arena, e) {
+                        return Some((a, *c));
+                    }
+                }
+            }
+        }
+        None
+    };
+    for (s, x) in [(p, q), (q, p)] {
+        if let Some((a, c)) = scaled_abs(s) {
+            if c.is_finite() && c != 0.0 && same_scalar_operand(arena, a, x) {
+                return Some((x, c));
+            }
+        }
+    }
+    None
+}
+
+/// Outward image of `g(x) = x |x|` over `x` (monotone increasing).
+fn signed_square_image(x: &Interval) -> Interval {
+    Interval::new(mul_down(x.lo, x.lo.abs()), mul_up(x.hi, x.hi.abs()))
+}
+
+/// Outward preimage of `s` under `g(x) = x |x|`: `g^-1(s) = sign(s) sqrt(|s|)`,
+/// monotone increasing.
+fn signed_square_preimage(s: &Interval) -> Interval {
+    let down = |v: f64| {
+        if v >= 0.0 {
+            root_down(v, 2)
+        } else {
+            -root_up(-v, 2)
+        }
+    };
+    let up = |v: f64| {
+        if v >= 0.0 {
+            root_up(v, 2)
+        } else {
+            -root_down(-v, 2)
+        }
+    };
+    Interval::new(down(s.lo), up(s.hi))
+}
+
 /// Backward rule for `MathFunc::Abs` (#2491): `DISCOPT_FBBT_FUNC_ABS_BACKWARD`,
 /// **default ON** since its CLAUDE.md §5 panel (`performance-plan.md` §147.3); `=0` opts
 /// out. `UnOp::Abs` already had a backward rule; the function-call form (what `.nl` and `dm.abs` produce) had none.
@@ -1891,6 +2011,26 @@ fn backward_propagate_with(
                         backward_propagate_with(
                             arena,
                             *left,
+                            new,
+                            node_bounds,
+                            var_bounds,
+                            reduce_counts,
+                        );
+                    }
+                }
+                BinOp::Mul
+                    if signed_square_enabled()
+                        && signed_square_match(arena, *left, *right).is_some() =>
+                {
+                    // #2595: `c * x * |x|` in T is `x |x|` in T / c, whose exact
+                    // preimage is monotone. As two independent factors the product
+                    // rule stalls (`q |q| in [1, 4]`, `q in [-10, 10]`: `q >= 0.1`).
+                    if let Some((x, c)) = signed_square_match(arena, *left, *right) {
+                        let s = interval_div(&tightened, &Interval::point(c));
+                        let new = signed_square_preimage(&s);
+                        backward_propagate_with(
+                            arena,
+                            x,
                             new,
                             node_bounds,
                             var_bounds,
@@ -7503,6 +7643,173 @@ mod reduce_table_tests {
         let out = fbbt(&model, 50, 1e-12);
         SQUARE_MUL_FORCE.with(|f| f.set(None));
         out[0]
+    }
+
+    /// `lo <= c * x * |x| <= hi` (shape 0: `(c * |x|) * x`, 1: `x * |x|` with c = 1,
+    /// 2: `x * (|x| * c)` with `MathFunc::Abs`) on `x in [xl, xu]`, FBBT with the
+    /// signed-square rule forced (#2595). Returns x's box (`None`: proved empty).
+    fn signed_square_row(
+        shape: u8,
+        c: f64,
+        lo: f64,
+        hi: f64,
+        xl: f64,
+        xu: f64,
+        on: bool,
+    ) -> Interval {
+        let mut arena = ExprArena::new();
+        let x = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let body = match shape {
+            0 => {
+                let a = arena.add(ExprNode::UnaryOp {
+                    op: UnOp::Abs,
+                    operand: x,
+                });
+                let k = arena.add(ExprNode::Constant(c));
+                let ca = arena.add(ExprNode::BinaryOp {
+                    op: BinOp::Mul,
+                    left: k,
+                    right: a,
+                });
+                arena.add(ExprNode::BinaryOp {
+                    op: BinOp::Mul,
+                    left: ca,
+                    right: x,
+                })
+            }
+            1 => {
+                let a = arena.add(ExprNode::UnaryOp {
+                    op: UnOp::Abs,
+                    operand: x,
+                });
+                arena.add(ExprNode::BinaryOp {
+                    op: BinOp::Mul,
+                    left: x,
+                    right: a,
+                })
+            }
+            _ => {
+                let a = arena.add(ExprNode::FunctionCall {
+                    func: MathFunc::Abs,
+                    args: vec![x],
+                });
+                let k = arena.add(ExprNode::Constant(c));
+                let ac = arena.add(ExprNode::BinaryOp {
+                    op: BinOp::Mul,
+                    left: a,
+                    right: k,
+                });
+                arena.add(ExprNode::BinaryOp {
+                    op: BinOp::Mul,
+                    left: x,
+                    right: ac,
+                })
+            }
+        };
+        let mut cons = vec![];
+        for (sense, rhs) in [(ConstraintSense::Ge, lo), (ConstraintSense::Le, hi)] {
+            if rhs.is_finite() {
+                cons.push(ConstraintRepr {
+                    body,
+                    sense,
+                    rhs,
+                    name: None,
+                });
+            }
+        }
+        let model = ModelRepr {
+            arena,
+            objective: x,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: cons,
+            variables: vec![VarInfo {
+                name: "x".into(),
+                var_type: VarType::Continuous,
+                offset: 0,
+                size: 1,
+                shape: vec![],
+                lb: vec![xl],
+                ub: vec![xu],
+            }],
+            n_vars: 1,
+        };
+        SIGNED_SQUARE_FORCE.with(|f| f.set(Some(on)));
+        let out = fbbt(&model, 50, 1e-12);
+        SIGNED_SQUARE_FORCE.with(|f| f.set(None));
+        out[0]
+    }
+
+    #[test]
+    fn test_2595_signed_square_exact_preimage() {
+        // x|x| in [1, 4], x in [-10, 10]: exact preimage [1, 2]; the product rule
+        // stalls at x >= 0.1.
+        let off = signed_square_row(1, 1.0, 1.0, 4.0, -10.0, 10.0, false);
+        assert!(
+            off.lo < 0.5,
+            "OFF control: the stall this fixes, got {off:?}"
+        );
+        let on = signed_square_row(1, 1.0, 1.0, 4.0, -10.0, 10.0, true);
+        assert!(
+            on.lo <= 1.0 && on.lo > 1.0 - 1e-9 && on.hi >= 2.0 && on.hi < 2.0 + 1e-9,
+            "{on:?}"
+        );
+        // Negative side, scaled, MathFunc::Abs: -2 x|x| in [2, 8] => x|x| in [-4, -1] => [-2, -1].
+        let neg = signed_square_row(2, -2.0, 2.0, 8.0, -10.0, 10.0, true);
+        assert!(
+            neg.lo <= -2.0 && neg.lo > -2.0 - 1e-9 && neg.hi >= -1.0 && neg.hi < -1.0 + 1e-9,
+            "{neg:?}"
+        );
+        // Straddling: 0.5 x|x| in [-2, 8] => x|x| in [-4, 16] => [-2, 4].
+        let st = signed_square_row(0, 0.5, -2.0, 8.0, -10.0, 10.0, true);
+        assert!(
+            st.lo <= -2.0 && st.lo > -2.0 - 1e-9 && st.hi >= 4.0 && st.hi < 4.0 + 1e-9,
+            "{st:?}"
+        );
+    }
+
+    #[test]
+    fn test_2595_signed_square_sound_by_sampling() {
+        // Every sampled feasible x stays inside the ON box, over shapes, signs and boxes;
+        // the ON box is never wider than the OFF box.
+        let mut checked = 0usize;
+        let cs = [0.37, -1.9, 3.1e-5, 1.0];
+        let boxes = [(-10.0, 10.0), (-3.0, 0.5), (0.2, 7.0), (-8.0, -0.1)];
+        for shape in 0..3u8 {
+            for &c in &cs {
+                let c = if shape == 1 { 1.0 } else { c };
+                for &(xl, xu) in &boxes {
+                    for &(fa, fb) in &[(0.1, 0.4), (0.45, 0.55), (0.0, 0.9)] {
+                        // A row band taken from the image of two points of the box.
+                        let g = |t: f64| c * t * t.abs();
+                        let (a, b) = (xl + fa * (xu - xl), xl + fb * (xu - xl));
+                        let (lo, hi) = (g(a).min(g(b)), g(a).max(g(b)));
+                        let on = signed_square_row(shape, c, lo, hi, xl, xu, true);
+                        let off = signed_square_row(shape, c, lo, hi, xl, xu, false);
+                        assert!(
+                            on.lo >= off.lo - 1e-12 && on.hi <= off.hi + 1e-12,
+                            "{on:?} {off:?}"
+                        );
+                        for k in 0..=400 {
+                            let t = xl + (xu - xl) * (k as f64) / 400.0;
+                            let v = g(t);
+                            if v >= lo && v <= hi {
+                                assert!(
+                                    t >= on.lo && t <= on.hi,
+                                    "x={t} cut: {on:?} shape {shape} c {c}"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "probe fired {checked} times");
     }
 
     #[test]
