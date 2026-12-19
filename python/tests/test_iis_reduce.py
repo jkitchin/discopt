@@ -14,6 +14,7 @@ differential one against HiGHS on random models, with infeasible ones in the mix
 
 import itertools
 import random
+import time
 from fractions import Fraction
 
 import discopt.modeling as dm
@@ -124,6 +125,89 @@ def test_coefficient_tightening_and_aggregation_reach_the_small_model():
     with pytest.raises(Infeasible):  # u + y >= 2 forces u = 1 = x and y = 1: x + y = 2 > 1
         model.reduce()
     assert model.n_rules["P"] >= 1
+
+
+def _wide_row(n, coef, rhs):
+    """One row ``coef * sum(x) <= rhs`` over ``n`` binaries."""
+    return Model(
+        sp.csr_matrix(np.full((1, n), float(coef))),
+        np.array([-np.inf]),
+        np.array([float(rhs)]),
+        np.zeros(n),
+        np.ones(n),
+        np.ones(n, dtype=bool),
+    )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("rule", ["tighten", "propagate_row"])
+def test_row_rules_are_linear_in_the_row_length(rule, monkeypatch):
+    """Both rules re-summed the whole row per column: ~1e10 exact operations on
+    the 103249-entry row of a MIPcc27 model. Counted, not timed."""
+    ops = [0]
+    for name in ("__add__", "__radd__", "__sub__", "__rsub__", "__mul__", "__rmul__"):
+
+        def counted(a, b, _f=getattr(Fraction, name)):
+            ops[0] += 1
+            return _f(a, b)
+
+        monkeypatch.setattr(Fraction, name, counted)
+
+    def cost(n):
+        # tighten: every binary is tested. propagate: every column is fixed at
+        # 0, so every column changes the activity.
+        m = _wide_row(n, 3, 3 * n - 1 if rule == "tighten" else 1)
+        ops[0] = 0
+        changed = getattr(m, rule)(0)
+        assert changed is True if rule == "tighten" else len(changed) == n
+        return ops[0]
+
+    assert cost(800) < 2.5 * cost(400)
+
+
+@pytest.mark.smoke
+def test_tighten_matches_the_definition_on_random_rows():
+    """The running total against the rule as defined: each binary in turn against
+    the maximum activity of the rest of the row as it then stands."""
+    rng = random.Random(5)
+    n_changed = 0
+    for _ in range(500):
+        n = rng.randint(2, 7)
+        a = [rng.choice([-9, -5, -3, -1, 1, 2, 4, 7]) for _ in range(n)]
+        b = rng.randint(-8, 14)
+        binary = [rng.random() < 0.8 for _ in range(n)]
+        ub = [1 if k else 3 for k in binary]
+        m = Model(
+            sp.csr_matrix(np.array([a], float)),
+            np.array([-np.inf]),
+            np.array([float(b)]),
+            np.zeros(n),
+            np.array(ub, float),
+            np.ones(n, dtype=bool),
+        )
+        want, rhs = list(a), b
+        for k in range(n):
+            if not binary[k]:
+                continue
+            mx = sum(max(want[j], 0) * ub[j] for j in range(n) if j != k)
+            if want[k] < 0 and rhs < mx < rhs - want[k]:
+                want[k] = rhs - mx
+            elif want[k] > 0 and mx < rhs and rhs - want[k] < mx:
+                want[k], rhs = want[k] - (rhs - mx), mx
+        assert m.tighten(0) == (want != a)
+        assert (m.rows[0], m.rhi[0]) == (dict(enumerate(want)), rhs)
+        n_changed += want != a
+    assert n_changed >= 50
+
+
+@pytest.mark.smoke
+def test_the_deadline_is_honoured_inside_one_row(monkeypatch):
+    """The clock was read only between rows, so one long row could overrun the
+    budget without limit. Here the clock advances one second per reading."""
+    m = _wide_row(2000, 3, 5999)
+    clock = itertools.count()
+    monkeypatch.setattr(time, "perf_counter", lambda: float(next(clock)))
+    assert m.reduce(deadline=3.0) == "timeout"
 
 
 def test_aggregation_substitutes_and_keeps_the_answer():

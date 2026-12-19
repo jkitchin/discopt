@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 from fractions import Fraction as F
 from functools import lru_cache
 from typing import Optional
@@ -54,6 +55,14 @@ from discopt._optional_highs import run_checked
 
 class Infeasible(Exception):
     pass
+
+
+class _OutOfTime(Exception):
+    """The deadline of :meth:`Model.reduce` passed inside a rule."""
+
+
+#: Row entries a rule handles between two looks at the clock.
+_CLOCK_STRIDE = 256
 
 
 #: Largest denominator :func:`_rational` tries before keeping a float's binary
@@ -113,6 +122,7 @@ class Model:
         self.held = {j for j in range(n) if held[j]}
         self.n_rules = {"P": 0, "R": 0, "F": 0, "D": 0, "T": 0, "A": 0}
         self._n_tight: dict[int, int] = {}
+        self._deadline: Optional[float] = None  # set by reduce()
         for j in self.held:  # held integer boxes are integral
             if self.lb[j] is not None:
                 self.lb[j] = F(math.ceil(self.lb[j]))
@@ -126,30 +136,36 @@ class Model:
         if lo is not None and hi is not None and lo > hi:
             raise Infeasible(("col", j))
 
+    def _check_clock(self):
+        if self._deadline is not None and time.perf_counter() > self._deadline:
+            raise _OutOfTime
+
+    def _term_min(self, j, a) -> Optional[F]:
+        """Smallest value of ``a * x_j`` over the column's box; None if unbounded."""
+        v = self.lb[j] if a > 0 else self.ub[j]
+        return None if v is None else a * v
+
+    def _term_max(self, j, a) -> Optional[F]:
+        """Largest value of ``a * x_j`` over the column's box; None if unbounded."""
+        v = self.ub[j] if a > 0 else self.lb[j]
+        return None if v is None else a * v
+
     def _act(self, r):
         """(minact, n_inf_min, maxact, n_inf_max) of row r."""
         mn = mx = F(0)
         nmn = nmx = 0
-        for j, a in self.rows[r].items():
-            lo, hi = self.lb[j], self.ub[j]
-            if a > 0:
-                if lo is None:
-                    nmn += 1
-                else:
-                    mn += a * lo
-                if hi is None:
-                    nmx += 1
-                else:
-                    mx += a * hi
+        for i, (j, a) in enumerate(self.rows[r].items()):
+            if i % _CLOCK_STRIDE == 0:
+                self._check_clock()
+            tmin, tmax = self._term_min(j, a), self._term_max(j, a)
+            if tmin is None:
+                nmn += 1
             else:
-                if hi is None:
-                    nmn += 1
-                else:
-                    mn += a * hi
-                if lo is None:
-                    nmx += 1
-                else:
-                    mx += a * lo
+                mn += tmin
+            if tmax is None:
+                nmx += 1
+            else:
+                mx += tmax
         return mn, nmn, mx, nmx
 
     def _remove_row(self, r):
@@ -203,7 +219,10 @@ class Model:
 
     # -- rules ---------------------------------------------------------------------
     def propagate_row(self, r) -> set:
-        """P on one row; returns columns whose bounds changed. Raises Infeasible."""
+        """P on one row; returns columns whose bounds changed. Raises Infeasible.
+
+        The row's activity is summed once and then updated by the one term a
+        bound change moves (exact arithmetic, so no drift): linear in the row."""
         changed = set()
         mn, nmn, mx, nmx = self._act(r)
         lo, hi = self.rlo[r], self.rhi[r]
@@ -211,19 +230,11 @@ class Model:
             raise Infeasible(("row", r))
         if lo is not None and nmx == 0 and mx < lo:
             raise Infeasible(("row", r))
-        for j, a in list(self.rows[r].items()):
-            lbj, ubj = self.lb[j], self.ub[j]
+        for i, (j, a) in enumerate(self.rows[r].items()):
+            if i % _CLOCK_STRIDE == 0:
+                self._check_clock()
             # contribution of j to min / max activity
-            cmin = (
-                (a * lbj if lbj is not None else None)
-                if a > 0
-                else (a * ubj if ubj is not None else None)
-            )
-            cmax = (
-                (a * ubj if ubj is not None else None)
-                if a > 0
-                else (a * lbj if lbj is not None else None)
-            )
+            cmin, cmax = self._term_min(j, a), self._term_max(j, a)
             if hi is not None and (nmn == 0 or (nmn == 1 and cmin is None)):
                 rest = mn - (cmin if cmin is not None else 0)
                 bound = (hi - rest) / a
@@ -235,7 +246,14 @@ class Model:
                 if self._set_lb(j, bound) if a > 0 else self._set_ub(j, bound):
                     changed.add(j)
             if j in changed:
-                mn, nmn, mx, nmx = self._act(r)
+                tmin, tmax = self._term_min(j, a), self._term_max(j, a)
+                # A tightened bound is finite, so a term only ever becomes finite.
+                if tmin is not None:
+                    mn += tmin - (cmin if cmin is not None else 0)
+                    nmn -= cmin is None
+                if tmax is not None:
+                    mx += tmax - (cmax if cmax is not None else 0)
+                    nmx -= cmax is None
         if changed:
             self.n_rules["P"] += 1
         return changed
@@ -319,7 +337,11 @@ class Model:
         return self.fix_and_substitute(j)
 
     def tighten(self, r) -> bool:
-        """T: coefficient tightening of binary columns in a one-sided row."""
+        """T: coefficient tightening of binary columns in a one-sided row.
+
+        The row's maximum activity is summed once; "the rest of the row" is that
+        total less the column's own term. Re-summing it per binary was quadratic
+        in the row length, hours on a row of 1e5 binaries."""
         lo, hi = self.rlo[r], self.rhi[r]
         if (lo is None) == (hi is None):
             return False  # equality / ranged rows: not handled here
@@ -330,29 +352,30 @@ class Model:
             assert lo is not None
             sign, b = -1, -lo
         row = {j: sign * a for j, a in self.rows[r].items()}
+        total = F(0)
+        for i, (j, c) in enumerate(row.items()):
+            if i % _CLOCK_STRIDE == 0:
+                self._check_clock()
+            t = self._term_max(j, c)
+            if t is None:
+                return False  # not a binary's term, so every binary's rest is unbounded
+            total += t
         changed = False
-        for k, a in list(row.items()):
+        for i, (k, a) in enumerate(row.items()):
+            if i % _CLOCK_STRIDE == 0:
+                self._check_clock()
             if k not in self.held or self.lb[k] != 0 or self.ub[k] != 1:
                 continue
-            # max activity of the rest
-            mx: Optional[F] = F(0)
-            for j, c in row.items():
-                if j == k:
-                    continue
-                v = self.ub[j] if c > 0 else self.lb[j]
-                if v is None:
-                    mx = None
-                    break
-                mx = mx + c * v if mx is not None else None
-            if mx is None:
-                continue
+            # max activity of the rest (k is binary: its own term is max(a, 0))
+            mx = total - a if a > 0 else total
             if a < 0 and b < mx < b - a:  # strict: a' = b - mx is a real change
-                # x=1 side redundant: a' = b - mx
+                # x=1 side redundant: a' = b - mx, still < 0, so `total` stands
                 row[k] = b - mx
                 changed = True
             elif a > 0 and mx < b and b - a < mx:  # strict: a' < a
                 # x=0 side redundant: a' = a - (b - mx), b' = mx
-                row[k] = a - (b - mx)
+                row[k] = a - (b - mx)  # still > 0
+                total = mx + row[k]
                 b = mx
                 changed = True
         if changed:
@@ -430,15 +453,21 @@ class Model:
 
     # -- driver ----------------------------------------------------------------------
     def reduce(self, deadline=None, max_rounds=1000):
-        import time
+        """Apply the rules to a fixpoint: "fixpoint", "maxrounds" or "timeout".
+        After "timeout" the model may be mid-rule; discard it."""
+        self._deadline = deadline
+        try:
+            return self._reduce(max_rounds)
+        except _OutOfTime:
+            return "timeout"
 
+    def _reduce(self, max_rounds):
         queue = set(self.rows)
         rounds = 0
         while rounds < max_rounds:
             rounds += 1
             while queue:
-                if deadline is not None and time.perf_counter() > deadline:
-                    return "timeout"
+                self._check_clock()
                 r = queue.pop()
                 if r not in self.rows:
                     continue
@@ -454,7 +483,9 @@ class Model:
                     self.redundant_or_empty(r)
             # column rules, then go round again if anything changed
             progress = False
-            for j in list(self.cols):
+            for i, j in enumerate(list(self.cols)):
+                if i % _CLOCK_STRIDE == 0:
+                    self._check_clock()
                 if not self.cols.get(j):
                     continue
                 t = self.dominated(j)
@@ -565,8 +596,6 @@ def reduced_infeasible(
     ``"highs"`` or ``"rust"`` (the in-house MILP driver, which honours the budget
     itself and takes no guard); the reduction and every check before it are the
     same either way."""
-    import time
-
     now = time.perf_counter()
     cap = now + REDUCE_CAP_S
     model = Model(A, rlo, rhi, lb, ub, held)
