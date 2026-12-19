@@ -12576,49 +12576,58 @@ class Model:
                     # attached debugger, as nested sub-solves are.
                     with _hf_debug.silenced():
                         from discopt.solver import (
+                            _heur_first_convex_skips_dive,
                             _heur_first_slot_end,
                             _lp_dive_wait_deadline,
                             _resolve_pounce_options,
                             _start_concurrent_lp_dive,
                         )
 
-                        # #2595: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``, default
-                        # ON) starts beside the phase, on a clone, when it runs at all
-                        # (``DISCOPT_LP_DIVE_CONCURRENT``); its point is used exactly
-                        # as the phase's would be, and only when the phase found none.
-                        _dive = _start_concurrent_lp_dive(self, time_limit, _t_solve0)
-                        _hf_slot_end = _heur_first_slot_end(
-                            time_limit, _time.perf_counter(), _t_solve0
-                        )
-                        try:
-                            _heur_first = _heur_first_point(
-                                self,
-                                time_limit,
-                                _resolve_pounce_options(
-                                    kwargs.get("ipopt_options"), kwargs.get("pounce_options")
-                                ),
-                                solve_t0=_t_solve0,
+                        # #2675: a model the phase skips as proven convex (#2490)
+                        # skips the LP dive too, asked before the dive starts: the
+                        # solve used to wait for a dive on such a model until its
+                        # deadline (7.4 s of 30 s on ball_mk4_10).
+                        _hf_convex = _heur_first_convex_skips_dive(self, time_limit, _t_solve0)
+                        if not _hf_convex:
+                            # #2595: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``,
+                            # default ON) starts beside the phase, on a clone, when
+                            # it runs at all (``DISCOPT_LP_DIVE_CONCURRENT``); its
+                            # point is used exactly as the phase's would be, and
+                            # only when the phase found none.
+                            _dive = _start_concurrent_lp_dive(self, time_limit, _t_solve0)
+                            _hf_slot_end = _heur_first_slot_end(
+                                time_limit, _time.perf_counter(), _t_solve0
                             )
-                        except BaseException:
-                            if _dive is not None:
-                                _dive.cancel()
-                            raise
-                        if _dive is not None and _heur_first is not None:
-                            _dive.cancel()
-                        if _heur_first is None:
-                            if _dive is not None:
-                                # #2668: the part of the phase's slot it did not
-                                # use goes to the search, not to the dive.
-                                _heur_first = _dive.result(
-                                    _lp_dive_wait_deadline(
-                                        _dive.deadline, _hf_slot_end, _time.perf_counter()
-                                    )
+                            try:
+                                _heur_first = _heur_first_point(
+                                    self,
+                                    time_limit,
+                                    _resolve_pounce_options(
+                                        kwargs.get("ipopt_options"), kwargs.get("pounce_options")
+                                    ),
+                                    solve_t0=_t_solve0,
+                                    convex_checked=True,
                                 )
-                            else:
-                                # #2491: the dive after the phase found nothing.
-                                from discopt.solver import _lp_dive_point
+                            except BaseException:
+                                if _dive is not None:
+                                    _dive.cancel()
+                                raise
+                            if _dive is not None and _heur_first is not None:
+                                _dive.cancel()
+                            if _heur_first is None:
+                                if _dive is not None:
+                                    # #2668: the part of the phase's slot it did not
+                                    # use goes to the search, not to the dive.
+                                    _heur_first = _dive.result(
+                                        _lp_dive_wait_deadline(
+                                            _dive.deadline, _hf_slot_end, _time.perf_counter()
+                                        )
+                                    )
+                                else:
+                                    # #2491: the dive after the phase found nothing.
+                                    from discopt.solver import _lp_dive_point
 
-                                _heur_first = _lp_dive_point(self, time_limit, _t_solve0)
+                                    _heur_first = _lp_dive_point(self, time_limit, _t_solve0)
 
         from discopt._relax.factorable_reform import _max_expr_node_count
 
