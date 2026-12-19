@@ -22033,7 +22033,7 @@ def solve_model(
         if _boolean_elimination.boolean_elimination_enabled():
             _be_result = _boolean_elimination.solve(model, time_limit=float(time_limit))
             if _be_result is not None:
-                _declare_route(_be_result.algorithm_route)
+                _declare_route(_be_result.algorithm_route or "boolean-elimination")
                 return _be_result
 
     # --- Benders / Lagrangian decomposition: opt-in, structure-exploiting ---
