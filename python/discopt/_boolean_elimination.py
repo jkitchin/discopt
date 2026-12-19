@@ -45,9 +45,13 @@ is a *decline*: the caller continues with its usual route, and nothing was chang
 
 Provenance: the idea of solving such models exactly before the tree, and of using the
 complement symmetry, follows the "Exact Boolean optimization" topic of the SECQUOIA
-agent-swarm campaign on discopt (fork ``sergey-gusev94/discopt-dev``,
-``python/discopt/solvers/boolean_exact.py``, EPL-2.0, (c) 2026 Sergey Gusev). This is
-an independent implementation of the textbook method, not a translation of that code.
+agent-swarm campaign on discopt, https://secquoia.github.io/minlp-solver-agent-swarms/
+(``secquoia-agent-swarms-2026`` in ``docs/references.bib``; fork
+``sergey-gusev94/discopt-dev``, ``python/discopt/solvers/boolean_exact.py``, EPL-2.0,
+(c) 2026 Sergey Gusev). This is an independent implementation of the textbook method,
+not a translation of that code. Method: bucket elimination (``Dechter1999``), the
+pseudo-Boolean basic algorithm (``CramaHansenJaumard1990``), and the vertex property
+of multilinear functions on a box (``Rosenberg1972``).
 
 Default ON since its section 5 panel; ``DISCOPT_BOOLEAN_ELIMINATION=0`` opts out. See
 ``docs/dev/flag-retirement-audit.md``.
