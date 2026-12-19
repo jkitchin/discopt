@@ -22,6 +22,19 @@ The release procedure that produces these entries is documented in
   timing was not identified. #2655 also made the exact Farkas check that `oil2` spends
   its node time in cheaper, with node counts and bounds unchanged.
 
+### Changed
+
+- **The hull GDP lowering homogenizes convex polynomial disjunct rows by default (#2614).**
+  `DISCOPT_HULL_HOMOGENIZE_CONVEX` is now default ON. When a `gdp_method="hull"` lowering
+  is not certified convex, a convex polynomial disjunct row gets the division-free
+  homogenized perspective instead of the `eps = 1e-8` perspective. With the
+  eps-perspective, the spatial kernel's node LPs carried coefficients near 1e16 and were
+  left undecided. On every corpus item where the flag fires (78 #1858 battery seeds and
+  GDPlib `hda`; 60 s, 2 reps, each incumbent verified), certified hull solves went from
+  142 to 154 of 158, with none lost, no wrong optima and no bound past the big-M reference.
+  Wall time SGM went from 6.06 to 3.02 s. `DISCOPT_HULL_HOMOGENIZE_CONVEX=0` restores the
+  previous lowering. `DISCOPT_HULL_LIFT_NONCONVEX` stays default OFF.
+
 ### Fixed
 
 - **`maxmineig2` certifies again (#2649).** Since #2593 root OBBT tightens the root box,

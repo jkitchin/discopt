@@ -285,6 +285,48 @@ def _has_gdp_constraints(model: Model) -> bool:
     )
 
 
+def _may_homogenize_convex(model: Model, method: str, respect_methods: bool) -> bool:
+    """Can a lowering of ``model`` give a convex polynomial row the eps-perspective,
+    the one outcome that makes :func:`_reformulate_gdp_passes` lower a second time?
+
+    Conservative: ``True`` unless no disjunction can be lowered by the hull (neither
+    ``method`` nor any per-disjunction override is ``"hull"`` or ``"auto"``) or no GDP
+    row is nonlinear (a linear row never gets a perspective). Saying ``True`` only
+    costs the warning buffering (#2665); saying ``False`` wrongly would skip the
+    homogenized pass, so anything not recognised counts as possible.
+    """
+    methods = {method}
+    nonlinear = False
+
+    def visit(items: Any) -> None:
+        nonlocal nonlinear
+        for c in items:
+            if isinstance(c, _DisjunctiveConstraint):
+                if respect_methods and c.method is not None:
+                    methods.add(c.method)
+                for d in c.disjuncts:
+                    visit(d)
+            elif isinstance(c, _IndicatorConstraint):
+                visit([c.constraint])
+            elif isinstance(c, Constraint):
+                if not nonlinear and not _is_linear(c.body):
+                    nonlinear = True
+            elif isinstance(c, (_SOSConstraint, _LogicalConstraint)):
+                continue
+            else:
+                nonlinear = True  # unrecognised: assume it may need the second pass
+
+    # Only rows inside a disjunction or an indicator get a perspective.
+    visit(
+        [
+            c
+            for c in model._constraints
+            if isinstance(c, (_DisjunctiveConstraint, _IndicatorConstraint))
+        ]
+    )
+    return nonlinear and bool(methods & {"hull", "auto"})
+
+
 def _reformulate_gdp_passes(model: Model, method: str, **kw: Any) -> Model:
     """One or two lowering passes (#2614): the second, with convex polynomial rows
     homogenized, replaces the first when that one is not certified convex. The first
@@ -298,7 +340,11 @@ def _reformulate_gdp_passes(model: Model, method: str, **kw: Any) -> Model:
         finally:
             _CONVEX_EPS_ROWS.reset(token)
 
-    if not _hull_homogenize_convex_enabled():
+    if not _hull_homogenize_convex_enabled() or not _may_homogenize_convex(
+        model, method, kw.get("respect_disjunction_methods", True)
+    ):
+        # #2665: no second pass is possible, so nothing to hold back; entering
+        # ``warnings.catch_warnings`` here would reset the warning registries.
         return first()
     snap = [dict(d) for d in _hull_stats_dicts()]
     with warnings.catch_warnings(record=True) as held:
@@ -3845,8 +3891,8 @@ def _hull_exact_perspective_enabled() -> bool:
 
 def _hull_homogenize_convex_enabled() -> bool:
     """Do convex polynomial hull rows get the homogenized perspective when the declared
-    GDP is not convex? (``DISCOPT_HULL_HOMOGENIZE_CONVEX``, #2614; see
-    ``SolverTuning``.)"""
+    GDP is not convex? (``DISCOPT_HULL_HOMOGENIZE_CONVEX``, #2614, default ON since
+    its 2026-12-19 panel; see ``SolverTuning``.)"""
     from discopt.solver_tuning import current as _tuning
 
     return bool(_tuning().hull_homogenize_convex)
