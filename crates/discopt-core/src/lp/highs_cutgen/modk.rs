@@ -556,7 +556,7 @@ impl GfkSolve {
                 let splay = self.splay_backsolve;
                 #[cfg(not(test))]
                 let splay = false;
-                let mut find = |g: &mut Self, c: i32| -> Option<u32> {
+                let find = |g: &mut Self, c: i32| -> Option<u32> {
                     if splay {
                         let p = g.find_nonzero(row, c);
                         (p != -1).then(|| g.avalue[p as usize])

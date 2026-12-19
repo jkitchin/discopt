@@ -9971,12 +9971,13 @@ fn solve_milp_node_search(
             (None, Some(rc)) => Some(t_start + std::time::Duration::from_secs_f64(rc.max(0.0))),
             (None, None) => None,
         };
-        // HiGHS's root round cap (`HighsMipSolverData.cpp:1990-1993, 1044-1046`):
-        // 2 sqrt(maxTreeSizeLog2), each unfixed integer adding ceil(log2(min(1024,
-        // 1 + u - l))) (under `DISCOPT_MILP_ROOT_CMIR`).
-        // #2674: HiGHS's first-root cap (`DISCOPT_MILP_ROOT_SEPA_CAP`). A restarted
-        // search is already capped at the first root's rounds (`search_with_restarts`),
-        // as HiGHS computes this cap only while `numRestarts == 0`.
+        // #2674: HiGHS's first-root round cap, `2 sqrt(maxTreeSizeLog2)`
+        // (`highs_max_sepa_rounds`), under `DISCOPT_MILP_ROOT_SEPA_CAP`. This comment
+        // used to say the cap was ported when it was not; the loop ran to `cut_rounds`.
+        // A restarted search is already capped at the first root's rounds
+        // (`search_with_restarts`), as HiGHS computes this cap only while
+        // `numRestarts == 0`. The rounds of the second root pass (after root RENS) are
+        // not counted against it; HiGHS runs single extra rounds there.
         let root_round_cap = if hs_stall_on
             && root_sepa_cap_enabled()
             && (!in_restarted_search() || in_sub_mip())

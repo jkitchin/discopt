@@ -24590,3 +24590,45 @@ in 1 of 2 runs in each arm. tspn10 certified in 3 of 4 runs unchanged and 1 of 4
 changed, but no solve of it reaches the changed code (`_heur_first_convex_skips_dive`
 is called 0 times: the heuristics-first phase does not run on it), so that is timing spread on a
 marginal instance, as recorded for it in earlier panels.
+
+## 180. #2674: the Rust MILP root is slow, not weak; mod-k back-solve and HiGHS's round cap (2026-12-19)
+
+**The issue's hypothesis is falsified.** #2674 proposed that the Rust MILP engine loses
+the MINLPLib MILP-route instances (chimera, edgecross, graphpart) on root bound strength.
+Entry experiment: the MILP each engine receives was captured at `solve_milp_csc_py`
+(MINLPLib 2026-12 `.nl`, 13 instances) and solved by both engines with `max_nodes=1`
+(HiGHS 1.16.1 through `highspy`, `threads=1`). The Rust root bound after cuts is equal or
+better on nearly every row: edgecross10-040 126 vs 63, edgecross10-050 237 vs 132,
+edgecross20-040 45 vs 14, chimera within 1 % either way, graphpart_clique-30..60 0-8 vs 0
+(minimization form). By the issue's own kill criterion the gap is not root cuts.
+
+**What is different: root time.** The Rust root took 11-40 s against 2-8 s for HiGHS, so a
+30 s solve barely reached the tree. `DISCOPT_PROFILE=1` and a `py-spy --native` profile on
+chimera_mis-01's root: 25 s of 28 s in the root separator call, 60 % of all samples in
+the mod-k separator (`modk::Splay::splay` 37 % self). A HiGHS source build with timing
+prints in `HighsSeparation::separationRound` (single thread, same MPS): **87** separation
+rounds, mod-k 3.0 s in total (35 ms per call), path separator 0.3 s. Ours: 150 rounds,
+mod-k about 133 ms per call. The GF(k) systems are the same size (HiGHS 1965 pivots and
+2374 basis swaps per call, ours 2307 and 2379); per call our elimination took 1.8 ms and
+the back-solve 131 ms, 8.9 M `findNonzero` splays.
+
+**Two changes.**
+1. Bound-neutral: the back-solve reads each factor row from a sorted copy instead of
+   splaying its tree per solution entry. Same entries, same values, same order; the tree
+   shapes feed only orders fixed before the back-solve. Root bound, LP iterations and cut
+   rows identical on 5 instances (chimera_mis-01, chimera_k64ising-02, edgecross10-050,
+   graphpart_clique-30, graphpart_3pm-0344-0344), also after merging main; a unit test pins
+   it to the splaying back-solve on random systems. Mod-k 133 -> 50 ms per call;
+   chimera_mis-01's root (cap on) 17.8 -> 10.7 s.
+2. `DISCOPT_MILP_ROOT_SEPA_CAP` (default OFF): HiGHS's first-root cap `2 sqrt(maxTreeSizeLog2)`,
+   which a comment in `milp_driver.rs` claimed was ported and was not
+   (highs-mip-replacement-plan, 2026-11-12 entry on 23588, already recorded "ours 42
+   rounds, HiGHS 30, its cap"). On
+   chimera_mis-01 each round adds about one cut and 0.1 to the bound: HiGHS stops at 87
+   rounds at -489, ours ran 150 to -483.45 in 26 s; capped (90 here, 2032 true integers
+   before HiGHS's presolve) it stops at -489.0, HiGHS's root exactly.
+
+**What is still open.** After its root HiGHS finds the incumbent with a sub-MIP and closes
+chimera_mis-01 at one node (8.6 s single thread); ours does not. That, not the root, is the
+remaining gap for the chimera rows. The cap needs its population panel (MIPLIB-38) before
+it can default ON.
