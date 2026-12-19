@@ -16,6 +16,7 @@ cost the certificate (measured on MINLPLib ``maxmineig2``, optimum 0.3955068972)
 
 from __future__ import annotations
 
+import logging
 import os
 
 import discopt.modeling as dm
@@ -123,13 +124,34 @@ def test_repair_still_repairs_the_solvers_own_residual_in_the_box():
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_maxmineig2_is_certified_at_its_optimum():
+def test_maxmineig2_is_certified_at_its_optimum(caplog, monkeypatch):
     """The instance the defect was measured on; either fix alone leaves it
-    ``feasible`` at 0.39617 with gap 1.7e-3."""
+    ``feasible`` at 0.39617 with gap 1.7e-3.
+
+    #2649: since #2593 root OBBT tightens this box, and every seed the
+    NLP-relaxation pump solved over the tightened box ended at 0.697 or worse
+    (``feasible`` at the 60 s limit). The pump's pre-OBBT seed supplies the
+    optimum, the root gap closes, and the incumbent-cutoff OBBT is not launched
+    after it. Both flags at ``=0`` reproduce the failure."""
+    import discopt._relax.obbt as obbt_mod
     from discopt.modeling.core import from_nl
 
+    cutoff_calls = []
+    _orig_obbt = obbt_mod.obbt_tighten_root
+
+    def _spy(*a, **k):
+        if k.get("incumbent_cutoff") is not None:
+            cutoff_calls.append(k["incumbent_cutoff"])
+        return _orig_obbt(*a, **k)
+
+    monkeypatch.setattr(obbt_mod, "obbt_tighten_root", _spy)
     m = from_nl(os.path.join(_DATA, "maxmineig2_box.nl"))
-    r = m.solve(time_limit=60)
+    with caplog.at_level(logging.INFO, logger="discopt.solver"):
+        r = m.solve(time_limit=60)
+    assert any(
+        "pump (pre-OBBT box) found incumbent" in rec.getMessage() for rec in caplog.records
+    ), "the pre-OBBT seed did not supply an incumbent"
+    assert cutoff_calls == [], cutoff_calls
     ref = 0.3955068972
     assert r.objective is not None
     assert abs(r.objective - ref) <= 1e-6 + 1e-4 * abs(ref), r.objective

@@ -12,6 +12,14 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`maxmineig2` certifies again (#2649).** Since #2593 root OBBT tightens the root box,
+  and every local NLP the NLP-relaxation pump's seed solved over the tightened box landed
+  in a worse basin (0.697 against the optimum 0.3955); the solve ended `feasible` at the
+  60 s limit. The pump now also seeds from one local solve over the root box as it was
+  before root OBBT, started from the root LP point, and skips the post-OBBT seed when that
+  point closes the root gap (`DISCOPT_PUMP_PRE_OBBT_SEED=0` restores the old seed). The
+  incumbent-cutoff OBBT phase no longer runs in an iteration whose gap is already closed
+  (`DISCOPT_PERIODIC_OBBT_GAP_GATE=0`). `maxmineig2` certifies in 13.6 s.
 - **The Rust MILP engine's probing and clique code now stops at `time_limit`.** Probing,
   solution enumeration, clique extraction, clique merging and clique separation (ported
   from HiGHS) stopped only on work budgets, which are large on dense set partitioning: a
