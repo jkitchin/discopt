@@ -12568,6 +12568,8 @@ class Model:
                     # attached debugger, as nested sub-solves are.
                     with _hf_debug.silenced():
                         from discopt.solver import (
+                            _heur_first_slot_end,
+                            _lp_dive_wait_deadline,
                             _resolve_pounce_options,
                             _start_concurrent_lp_dive,
                         )
@@ -12577,6 +12579,9 @@ class Model:
                         # (``DISCOPT_LP_DIVE_CONCURRENT``); its point is used exactly
                         # as the phase's would be, and only when the phase found none.
                         _dive = _start_concurrent_lp_dive(self, time_limit, _t_solve0)
+                        _hf_slot_end = _heur_first_slot_end(
+                            time_limit, _time.perf_counter(), _t_solve0
+                        )
                         try:
                             _heur_first = _heur_first_point(
                                 self,
@@ -12594,7 +12599,13 @@ class Model:
                             _dive.cancel()
                         if _heur_first is None:
                             if _dive is not None:
-                                _heur_first = _dive.result()
+                                # #2668: the part of the phase's slot it did not
+                                # use goes to the search, not to the dive.
+                                _heur_first = _dive.result(
+                                    _lp_dive_wait_deadline(
+                                        _dive.deadline, _hf_slot_end, _time.perf_counter()
+                                    )
+                                )
                             else:
                                 # #2491: the dive after the phase found nothing.
                                 from discopt.solver import _lp_dive_point

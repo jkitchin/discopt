@@ -18004,10 +18004,10 @@ def _heur_first_point(
     solve's ``time_limit`` counted from ``solve_t0`` (the solve's start; the phase's
     own start when ``None``).
     """
-    budget = min(_HEUR_FIRST_FRAC * float(time_limit), _HEUR_FIRST_CAP_S)
+    t0 = time.perf_counter()
+    budget, ext, ext_until = _heur_first_budgets(time_limit, t0, solve_t0)
     if not np.isfinite(budget) or budget <= 0.0:
         return None
-    t0 = time.perf_counter()
     deadline = t0 + budget
     # The phase runs before ``solve_model`` publishes a solve deadline, and the passes
     # nested in its heuristics (node FBBT's nonlinear tightening reads
@@ -18019,13 +18019,6 @@ def _heur_first_point(
     # restored.
     # In a copy of the context, so nothing a heuristic publishes in a context
     # variable (a tuning scope, a deadline) can outlive the phase.
-    ext = 0.0
-    ext_until = None
-    if _heur_first_extend_enabled():
-        ext = min(_HEUR_FIRST_EXT_FRAC * float(time_limit), _HEUR_FIRST_EXT_CAP_S)
-        ext_until = (t0 if solve_t0 is None else float(solve_t0)) + _HEUR_FIRST_EXT_END * float(
-            time_limit
-        )
 
     def _run() -> tuple[np.ndarray, float, str] | None:
         return contextvars.copy_context().run(
@@ -18049,6 +18042,40 @@ def _heur_first_point(
         _run, depth_need=min(4000 + 8 * depth, 1_000_000)
     )
     return out
+
+
+def _heur_first_budgets(
+    time_limit: float, t0: float, solve_t0: Optional[float] = None
+) -> tuple[float, float, Optional[float]]:
+    """``(budget, ext, ext_until)`` of a heuristics-first phase starting at ``t0``:
+    the first pass's budget, the second pass's (0 when
+    :func:`_heur_first_extend_enabled` is off) and the time the second pass must end
+    by (``None`` when off). Shared by :func:`_heur_first_point` and
+    :func:`_heur_first_slot_end`."""
+    budget = min(_HEUR_FIRST_FRAC * float(time_limit), _HEUR_FIRST_CAP_S)
+    ext = 0.0
+    ext_until = None
+    if _heur_first_extend_enabled():
+        ext = min(_HEUR_FIRST_EXT_FRAC * float(time_limit), _HEUR_FIRST_EXT_CAP_S)
+        ext_until = (t0 if solve_t0 is None else float(solve_t0)) + _HEUR_FIRST_EXT_END * float(
+            time_limit
+        )
+    return budget, ext, ext_until
+
+
+def _heur_first_slot_end(
+    time_limit: float, t0: float, solve_t0: Optional[float] = None
+) -> Optional[float]:
+    """The latest time a heuristics-first phase started at ``t0`` may run to: its
+    first pass and, when on, its second pass (#2668). ``None`` when the phase has
+    no finite budget."""
+    budget, ext, ext_until = _heur_first_budgets(time_limit, t0, solve_t0)
+    if not np.isfinite(budget) or budget <= 0.0:
+        return None
+    end = t0 + budget
+    if ext > 0.0 and ext_until is not None:
+        end = max(end, min(end + ext, ext_until))
+    return end
 
 
 def _heur_first_extend_enabled() -> bool:
@@ -18539,6 +18566,12 @@ def _lp_dive_point(
     out: Optional[tuple[np.ndarray, float, str]] = contextvars.copy_context().run(
         _lp_dive_scoped, model, budget, t0 + budget
     )
+    # #2668: charged to the solve's heuristics ledger like the phase's heuristics.
+    _led = _heuristic_ledger.current()
+    if _led is not None:
+        _led.record_call("lp_dive", time.perf_counter() - t0)
+        if out is not None:
+            _led.record_counts("lp_dive", found=1)
     return out
 
 
@@ -18623,6 +18656,12 @@ class _ConcurrentLpDive:
         self.stop = threading.Event()
         self.out: Optional[tuple[np.ndarray, float, str]] = None
         t0 = time.perf_counter()
+        self.t0 = t0
+        self.deadline = t0 + budget
+        # #2668: recorded from the calling thread, once, when the solve stops
+        # waiting for the dive (``cancel`` or ``result``).
+        self._ledger = _heuristic_ledger.current()
+        self._recorded = False
         ctx = contextvars.copy_context()
         self.thread = threading.Thread(
             target=ctx.run,
@@ -18642,11 +18681,42 @@ class _ConcurrentLpDive:
             **_LP_DIVE_CONCURRENT_KW,
         )
 
+    def _record(self, found: bool) -> None:
+        """Charge the dive to the solve's heuristics ledger (#2668): one call, the
+        wall from its start to when the solve stopped waiting for it."""
+        if self._recorded or self._ledger is None:
+            return
+        self._recorded = True
+        self._ledger.record_call("lp_dive", time.perf_counter() - self.t0)
+        if found:
+            self._ledger.record_counts("lp_dive", found=1)
+
     def cancel(self) -> None:
         self.stop.set()
+        self._record(False)
 
-    def result(self) -> Optional[tuple[np.ndarray, float, str]]:
-        self.thread.join()
+    def result(self, deadline: Optional[float] = None) -> Optional[tuple[np.ndarray, float, str]]:
+        """Wait for the dive and return its re-verified point, or ``None``.
+
+        ``deadline`` (#2668), when earlier than the dive's own, is when the solve
+        stops waiting: a dive still running then is cancelled (as :meth:`cancel`:
+        its thread is not waited for) and ``None`` returned."""
+        if deadline is not None and deadline < self.deadline:
+            self.thread.join(max(0.0, deadline - time.perf_counter()))
+            if self.thread.is_alive():
+                self.cancel()
+                LP_DIVE_STATS["stopped_early"] += 1
+                logger.info(
+                    "lp_dive (#2668): stopped at %.2f s of its %.2f s: the "
+                    "heuristics-first phase ended early with no point, and the part "
+                    "of its slot it did not use goes to the search",
+                    time.perf_counter() - self.t0,
+                    self.deadline - self.t0,
+                )
+                return None
+        else:
+            self.thread.join()
+        self._record(self.out is not None)
         if self.out is None:
             return None
         from discopt.validation.feasibility import verify_point
@@ -18660,6 +18730,33 @@ class _ConcurrentLpDive:
             )
             return None
         return x, float(vr.objective), "lp_dive"
+
+
+#: Probe counters of the concurrent dive (#2668): ``stopped_early`` counts dives the
+#: solve stopped waiting for at :func:`_lp_dive_wait_deadline`.
+LP_DIVE_STATS: collections.Counter = collections.Counter()
+
+
+def _lp_dive_wait_deadline(
+    dive_deadline: float, slot_end: Optional[float], phase_end: float
+) -> float:
+    """When the solve stops waiting for a concurrent dive whose phase ended at
+    ``phase_end`` with no point (#2668): the dive's own deadline, moved earlier by
+    the part of the phase's slot (``slot_end``, :func:`_heur_first_slot_end`) the
+    phase did not use. Never before ``phase_end``.
+
+    The dive's window (``_LP_DIVE_CONCURRENT_END`` of the limit) was sized on
+    gastrans582, where the phase spends its whole slot (17.4-17.6 s of a 30 s solve)
+    and the dive's points come after it (21.5-23.9 s); there this deadline is the
+    dive's own. A phase that gives up early returns the rest of its slot, and that
+    time is the search's, not the dive's: on #2668's GDP the phase ended at 0.6 s of
+    an 8 s solve and the solve then waited for the dive until 6.5 s, leaving the
+    native kernel too little to start. The time the dive keeps after the slot,
+    ``dive_deadline - slot_end``, does not change."""
+    if slot_end is None:
+        return dive_deadline
+    unused = max(0.0, float(slot_end) - float(phase_end))
+    return max(float(phase_end), float(dive_deadline) - unused)
 
 
 def _start_concurrent_lp_dive(

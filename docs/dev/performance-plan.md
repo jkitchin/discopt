@@ -24363,3 +24363,48 @@ none reproducibly lost), with the narrow losses above. **Graduated default ON**,
 opts out. Open: the node rounds' stall rule (`1e-6` relative) lets block cuts keep a
 node in the loop for small gains (waterno2); a per-node progress rule measured over
 this population is the next lever, not part of #2651.
+
+## 177. #2668: the dive beside a phase that gives up early; `tuning=` before `solve_model` (2026-12-19)
+
+**What was wrong.** The concurrent LP dive (section 164) has a deadline fixed at the
+solve's start, 85% of `time_limit`. When the heuristics-first phase returned no point,
+`Model.solve` joined the dive thread and waited for that deadline, however early the
+phase had ended. On #2668's process-synthesis GDP (24 continuous, 12 Booleans, big-M)
+the phase gave up at 0.6-0.8 s of an 8 s solve and the solve then waited for the dive
+until 6.5-7.0 s; the native kernel declined ("the kernel phases' budget is spent") and
+the Python tree ended with no incumbent. Separately, `Model.solve`'s pre-`solve_model`
+work (the phase, the dive) read `solver_tuning.current()` before `solve_model`'s
+`_scoped_tuning` had published `tuning=`, so `tuning=SolverTuning(heur_lp_dive="off")`
+did not stop the dive, and the explicit `tuning=` moved the solve off the kernel.
+
+**Measured first: where the dive's points come from.** The 10 gastrans582 instances of
+#2595 (the dive's graduation population), 30 s `Model.solve`, `OMP/OPENBLAS/MKL/RAYON
+_NUM_THREADS=1`, one run each on `e25157398`: the phase spends its whole slot on every
+instance (ends at 17.4-17.6 s of its 17.3-17.5 s slot; the slot is the first pass plus
+the second, capped at 70% of the limit), and the dive's 4 points (cold13_95, mild11,
+mild11_95, warm31_95) come at 21.4-23.9 s from the solve's start, after the phase. So
+the dive's useful time is the part of its window after the phase's slot; a phase that
+quits early hands back time the dive was never sized to use.
+
+**Built.** When the phase ends with no point, the solve waits for the dive until its own
+deadline moved earlier by the part of the phase's slot the phase did not use
+(`_lp_dive_wait_deadline`, `_heur_first_slot_end`), never before the phase's end; a
+dive still running then is cancelled. The dive's time after the slot is unchanged.
+`publishes_heuristic_stats` now publishes an explicit `tuning=` as the ambient tuning
+for the whole call, and a `tuning=` that differs from the ambient tuning only in
+`heur_*` switches is handled exactly as `heuristics=` (published, not passed on), so it
+keeps the native kernel. `lp_dive` is recorded in `solver_stats["heuristics"]`. Wall
+budgets only: no bound, cut or acceptance gate changed.
+
+**Measured after** (same machine and settings, one run each):
+
+| | before | after |
+|---|---|---|
+| #2668 GDP, 8 s, default | no incumbent, bound -1974.7 / 1303.5, Python tree | 1946.56, native kernel |
+| #2668 GDP, 8 s, `tuning=SolverTuning(heur_lp_dive="off")` | no incumbent, dive ran 6.4 s, Python tree | 1945.96, native kernel, no dive |
+| #2668 GDP, 30 s, default | `time_limit`, 2006.15, bound 1420.4 | `optimal` 1945.96 at 20.7 s (dive stopped at 7.8 s) |
+| gastrans582 x10, 30 s | points on 4 | points on 5 (cold17_95's from the phase: run noise); early stop fired on 0 |
+
+The dive-off 30 s solve of the GDP still certifies faster (12.9 s): the dive keeps
+`0.85 * time_limit - slot_end` after the slot, about 7 s at 30 s, and finds nothing on
+this model.
