@@ -288,6 +288,15 @@ The release procedure that produces these entries is documented in
   The answer is never wrong. 0.16.0 behaves the same. `DISCOPT_NATIVE_SPATIAL_KERNEL=0`
   certifies it in under 2 s. `tutorial_solver_selection.ipynb` keeps its earlier saved
   outputs until the fix.
+- **Two time-budget monotonicity tests can fail on a slow runner (#2566).**
+  `test_finder_entry_share_stops_the_throughput_collapse` and
+  `test_incumbent_quality_is_monotone_in_time_limit[legacy]` in the on-demand slow lane
+  count `heatexch_gen2` nodes inside 5 s and 10 s wall-clock budgets. On the release CI
+  runner the 10 s solve reached 3 nodes against 7, with or without the entry-share cap.
+  An interleaved rerun of 0.17.0 and of a passing pre-release commit on a dev machine
+  showed no collapse (10 s always explored more nodes than 5 s). The new locks heuristic
+  costs about 0.5 s per solve. These tests check speed, not answers. Each is to be
+  rebuilt on a work budget instead of a wall clock.
 
 The first two are the only instances of the 1,610 MINLPLib models that 0.16.0 certifies and
 0.17.0 does not, confirmed in two interleaved reruns. Release panel at 30 s: 0.17.0
