@@ -19,7 +19,26 @@ The release procedure that produces these entries is documented in
   before root OBBT, started from the root LP point, and skips the post-OBBT seed when that
   point closes the root gap (`DISCOPT_PUMP_PRE_OBBT_SEED=0` restores the old seed). The
   incumbent-cutoff OBBT phase no longer runs in an iteration whose gap is already closed
-  (`DISCOPT_PERIODIC_OBBT_GAP_GATE=0`). `maxmineig2` certifies in 13.6 s.
+  (`DISCOPT_PERIODIC_OBBT_GAP_GATE=0`).
+- **The native spatial kernel no longer declares a root infeasible when its LP is empty
+  only within the feasibility tolerance (#2649).** `maxmineig2` is infeasible in exact
+  arithmetic and feasible to ~1e-8; after root OBBT the kernel's root LP was empty by
+  ~1e-8, its Farkas ray certified, and the kernel reported the root infeasible and handed
+  the solve to the Python tree. At the root the kernel now applies #2581's rule: a Farkas
+  fathom stands only if the ray also proves the box widened by 1e-8 (bounds and row
+  slacks) empty; otherwise the root is bounded by re-solving the same rows over that
+  widened box, or left undecided and branched. Below the root the kernel keeps exact
+  verdicts: applied at every node, the rule took `gdp_cstr/cstr_nt5_bigm_0006` at
+  `gap_tolerance=1e-6` from certified in 7.2 s to the 120 s limit (679 of 1393 node LPs
+  empty only within 1e-8). `DISCOPT_FARKAS_ROBUST_MARGIN=0` turns the rule off on both
+  routes.
+- **The kernel seed stops sooner once it holds a point (#2649).** The continuous
+  multistart's stall stop (#2430) now also arms on a point an earlier seed source has
+  already verified (`DISCOPT_KERNEL_SEED_STALL_HELD=0` restores the old rule), and the
+  kernel's cutoff OBBT is skipped when the seed already closes the gap against the root
+  probe's bound (`DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE=0`). `maxmineig2` certifies on the
+  kernel at 1 node in 13.8-16.9 s (5 runs), down from 25 s with the rule alone; the
+  remaining cost is root OBBT (5.7 s) and the seed (5 s).
 - **The Rust MILP engine's probing and clique code now stops at `time_limit`.** Probing,
   solution enumeration, clique extraction, clique merging and clique separation (ported
   from HiGHS) stopped only on work budgets, which are large on dense set partitioning: a

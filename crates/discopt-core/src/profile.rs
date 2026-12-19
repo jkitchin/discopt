@@ -735,6 +735,16 @@ counters!(
     // open column and was recovered from the open-column dual repair
     // (`DISCOPT_KERNEL_NS_REPAIR`).
     NodeLpNsRepair,
+    // #2649: spatial-kernel node LPs that ended `Infeasible`, by what the robust
+    // check (`DISCOPT_FARKAS_ROBUST_MARGIN`) made of the ray: it proved the box
+    // widened by the feasibility tolerance empty; it proved only the exact box
+    // empty, and the node was re-solved over the widened box, which then bounded
+    // it / proved it robustly empty / decided nothing.
+    NodeLpFarkasRobust,
+    NodeLpFarkasWithinTol,
+    NodeLpTolWidenBounded,
+    NodeLpTolWidenInfeasible,
+    NodeLpTolWidenInconclusive,
     // Degeneracy-stall detection in the warm dual loop (#1013). `DualStallTrips`
     // above fires only when the F2 *cap* is reached, so an LP that grinds below
     // the cap reads 0 there while 43% of its pivots take a zero-length step —

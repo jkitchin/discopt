@@ -3465,8 +3465,40 @@ def _seed_emit(origin, name, x):
         origin.pop()
 
 
+def _kernel_seed_stall_held_enabled() -> bool:
+    """``DISCOPT_KERNEL_SEED_STALL_HELD`` (#2649), default ON; ``=0`` is the opt-out.
+
+    The #2430 stall rule arms only once the continuous multistart has found a
+    point itself. When an earlier seed source already holds a verified point the
+    multistart cannot beat, nothing arms it and the multistart runs every start its
+    window allows. Measured on maxmineig2: ``undercover`` found 0.3955068985 8.7 s
+    in, and the multistart then ran 8.3 s (11.0 -> 19.3 s) without a point. ON, the
+    held point arms the clock at entry (``continuous_multistart``'s ``held_x``), so
+    the same floor applies to it as to the multistart's own best.
+
+    Primal only, like the stall rule it extends: the seed is a cutoff, never a
+    bound. Off under ``deterministic`` with the stall rule.
+    """
+    return os.environ.get("DISCOPT_KERNEL_SEED_STALL_HELD", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
 def _native_kernel_seed_candidates(
-    model, lb, ub, n_orig, deadline, nlp_options=None, stop_when=None, source=None, origin=None
+    model,
+    lb,
+    ub,
+    n_orig,
+    deadline,
+    nlp_options=None,
+    stop_when=None,
+    source=None,
+    origin=None,
+    held=None,
 ):
     """Yield candidate feasible points (flat) for the native-kernel seed, from the SAME
     NLP heuristics the trusted spatial path uses to find its first incumbent — general
@@ -4009,6 +4041,13 @@ def _native_kernel_seed_candidates(
                 stop_when=stop_when,
                 stall_floor_s=_stall,
                 stats=KERNEL_SEED_STALL_STATS,
+                # #2649: the best point the consumer has verified so far arms the
+                # stall clock, so a multistart that cannot beat it stops.
+                held_x=(
+                    held[0]
+                    if held and held[0] is not None and _kernel_seed_stall_held_enabled()
+                    else None
+                ),
             )
             if cand is not None and cand[0] is not None:
                 yield from _seed_emit(origin, "continuous_multistart", cand[0])
@@ -4274,6 +4313,7 @@ def _native_kernel_seed(
         return math.isfinite(v) and v - stop_at[0] <= stop_at[1](v)
 
     _origin: list = []
+    _held: list = [None]  # the best verified point, read by the multistart (#2649)
     candidates = _native_kernel_seed_candidates(
         model,
         lb,
@@ -4284,6 +4324,7 @@ def _native_kernel_seed(
         stop_when=_attains_root_bound if stop_at is not None else None,
         source=source,
         origin=_origin,
+        held=_held,
     )
     _led = _heuristic_ledger.current()
     for x_cand in candidates:
@@ -4303,6 +4344,7 @@ def _native_kernel_seed(
             continue
         best_internal = internal
         best_point = point
+        _held[0] = point
         if stop_at is not None and best_internal - stop_at[0] <= stop_at[1](best_internal):
             KERNEL_SEED_PROBE_STATS["early_stop"] += 1
             candidates.close()
@@ -5045,6 +5087,7 @@ def _try_native_spatial_kernel(
     # (or never start on a root LP that is infeasible).
     _seed_stop_at = None
     _probe_seed: Optional[tuple] = None
+    _probe_root_bound: Optional[float] = None  # internal units, for the #2649 gate
     if _kernel_seed_root_probe_enabled():
         _t_phase = time.perf_counter()
         _probe_hooks: Optional[dict] = None
@@ -5080,6 +5123,7 @@ def _try_native_spatial_kernel(
                 return None
             _rb = _probe.get("root_bound")
             if _rb is not None and math.isfinite(float(_rb)):
+                _probe_root_bound = float(_rb)
                 _seed_stop_at = (
                     float(_rb),
                     lambda inc: _SEED_ROOT_ATTAINED_RTOL * max(1.0, abs(inc + off)),
@@ -5162,7 +5206,27 @@ def _try_native_spatial_kernel(
     # #1871: the Python tree re-runs root OBBT with the incumbent as a cutoff the
     # moment it has one (Phase C); the kernel's box was fixed before its seed
     # existed. Same call, same budget, and the spec is rebuilt on the result.
-    if initial_incumbent is not None and _kernel_cutoff_obbt_enabled() and n_vars <= 200:
+    # #2649: a seed that already closes the gap against the probe's root bound
+    # leaves the cutoff pass nothing to decide; the kernel's root closes it as is.
+    _cutoff_gap_closed = (
+        initial_incumbent is not None
+        and _probe_root_bound is not None
+        and _kernel_cutoff_obbt_gap_gate_enabled()
+        and _gap_values_converged(
+            float(initial_incumbent) + off,
+            _probe_root_bound + off,
+            gap_tolerance,
+            _native_kernel_abs_tol(gap_tolerance, abs_gap_tolerance),
+        )
+    )
+    if _cutoff_gap_closed:
+        KERNEL_CUTOFF_OBBT_STATS["gap_closed_skip"] += 1
+    if (
+        initial_incumbent is not None
+        and _kernel_cutoff_obbt_enabled()
+        and n_vars <= 200
+        and not _cutoff_gap_closed
+    ):
         _t_phase = time.perf_counter()
         _lb0 = np.asarray(lb, dtype=np.float64)[:n_vars]
         _ub0 = np.asarray(ub, dtype=np.float64)[:n_vars]
@@ -6147,6 +6211,13 @@ def _pump_pre_obbt_seed_enabled() -> bool:
         "no",
         "off",
     )
+
+
+#: Wall cap of one seed NLP solve of the NLP-relaxation pump, pre-OBBT (#2649) and
+#: post-OBBT alike; also bounded by the heuristic stage deadline. Wall-clock, so
+#: whether a seed converges inside it depends on machine load: the maxmineig2
+#: pre-OBBT seed converges in 0.87 s idle and hit the cap under a 4-worker test run.
+_PUMP_SEED_NLP_CAP_S = 3.0
 
 
 def _pump_pre_obbt_seed_box(pre_lb, pre_ub, node_lb, node_ub, lp_point):
@@ -11620,6 +11691,27 @@ def _kernel_documented_gap_enabled() -> bool:
     ``min`` mapping.
     """
     return os.environ.get("DISCOPT_KERNEL_DOCUMENTED_GAP", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
+def _kernel_cutoff_obbt_gap_gate_enabled() -> bool:
+    """``DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE`` (#2649), default ON; ``=0`` is the opt-out.
+
+    Skip the #1871 cutoff OBBT when the verified seed already meets the solve's gap
+    test against the root bound the seed probe (#2421) measured on the same box.
+    The pass exists to tighten a box the kernel must still branch on; on a closed
+    gap it only spends its budget. Measured on maxmineig2: the seed meets the 1e-4
+    gap against the probe's root bound 0.3955051 and the pass ran 4.5 s before a
+    1-node kernel solve. Performance only: the kernel computes its own root bound
+    on the untightened box, which is the bound the certificate rests on, so a
+    skipped pass can cost nodes but never a false bound.
+    """
+    return os.environ.get("DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE", "1").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -29118,7 +29210,7 @@ def solve_model(
                         _pre_opts = dict(opts)
                         _pre_opts["max_wall_time"] = max(
                             _DEADLINE_NODE_FLOOR_S,
-                            min(3.0, _fp_stage_deadline - time.perf_counter()),
+                            min(_PUMP_SEED_NLP_CAP_S, _fp_stage_deadline - time.perf_counter()),
                         )
                         with stop_at_solve_deadline():
                             _pre_relax = _solve_node_nlp(
@@ -29130,6 +29222,13 @@ def solve_model(
                                 _pre_opts,
                                 nlp_solver=nlp_solver,
                             )
+                        logger.debug(
+                            "NLP-relaxation feasibility pump (pre-OBBT box): seed NLP %s "
+                            "in %.2fs (cap %.2fs)",
+                            _pre_relax.status,
+                            time.perf_counter() - _t_pre_seed,
+                            _pre_opts["max_wall_time"],
+                        )
                         if _pre_relax.x is not None and _pre_relax.status in (
                             SolveStatus.OPTIMAL,
                             SolveStatus.ITERATION_LIMIT,
@@ -29196,7 +29295,7 @@ def solve_model(
                         _relax_opts = dict(opts)
                         _relax_opts["max_wall_time"] = max(
                             _DEADLINE_NODE_FLOOR_S,
-                            min(3.0, _fp_stage_deadline - time.perf_counter()),
+                            min(_PUMP_SEED_NLP_CAP_S, _fp_stage_deadline - time.perf_counter()),
                         )
                         # #2143: this NLP only seeds the pump below (a primal
                         # heuristic), so it is hard-stopped at the solve's deadline
