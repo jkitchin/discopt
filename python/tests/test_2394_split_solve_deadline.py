@@ -77,8 +77,12 @@ def test_relaxer_deadline_argument_bounds_structure_builds():
     assert _structure_builds(m, deadline=time.perf_counter() - 1.0) == 0
 
 
-def test_solve_hands_kernel_a_split_model_with_deadline():
+def test_solve_hands_kernel_a_split_model_with_deadline(monkeypatch):
     import discopt.solver as S
+
+    # An unconstrained multilinear box objective: the exact Boolean elimination
+    # route would solve it before the path under test, so pin that route off.
+    monkeypatch.setenv("DISCOPT_BOOLEAN_ELIMINATION", "0")
 
     seen: dict = {}
     kernel = S._try_native_spatial_kernel
