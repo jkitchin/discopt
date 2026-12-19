@@ -114,13 +114,22 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
     # filtered one -7062.847 -- so the filter has nothing to tighten there either.
     if rerun_with_lp_rescue_off(request, lu_feral=True, devex=True):
         return
-    with_filter = _root_bound()
+    # Both arms without the cut rounds, and always the SAME setting on both: the bar is
+    # relational, and a separated filtered bound against an unseparated unfiltered one
+    # would clear it with an inert filter (measured in this env: unfiltered -1.6155e6
+    # separated, -2.2263e8 not). What #671 owns is the root LP's certified bound; the
+    # filter under separation is pinned by
+    # ``test_cleanup_root_is_not_looser_than_the_failed_lp_path``. Separating cost this
+    # test its time budget: the unfiltered arm took 29.5 s with the cut rounds and 9.8 s
+    # without (filtered arm ~10 s either way), and the whole test ran 75-95 s under CI
+    # coverage against its 120 s timeout, which it hit on main.
+    with_filter = _root_bound(separate=False)
     assert with_filter.status == "optimal"
     assert with_filter.lower_bound is not None
     assert with_filter.lower_bound <= _HDA_OPT, "the certified bound must stay sound"
 
     monkeypatch.setenv("DISCOPT_RELAX_ROW_FILTER", "0")
-    without = _root_bound()
+    without = _root_bound(separate=False)
     assert without.lower_bound is not None
     assert without.lower_bound <= _HDA_OPT, "the unfiltered bound must be sound too"
     # The "fraction of the distance to zero" form below is stated for a NEGATIVE
@@ -194,7 +203,7 @@ def test_opt_out_keeps_a_valid_bound(monkeypatch, flag):
     (-1.88e6 against -2.20e8), so the loop ran 7 rounds instead of 1, each paying a cold
     primal phase 1 of 50k-178k pivots on this badly scaled LP (PR #2425 CI;
     highs-mip-replacement-plan 8.30). That cost is the open gap 8.30 records; the
-    separating arm of the filter is ``test_hda_root_bound_is_not_the_loose_safe_bound``.
+    separating arm of the filter is ``test_cleanup_root_is_not_looser_than_the_failed_lp_path``.
     """
     monkeypatch.setenv(flag, "0")
     res = _root_bound(separate=False)
