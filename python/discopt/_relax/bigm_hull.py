@@ -58,6 +58,7 @@ import logging
 import os
 import time
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -147,28 +148,68 @@ class HullReport:
 # --------------------------------------------------------------------------- #
 
 
-def _flat_columns(model: Any) -> tuple[list[Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Per flat column: an expression for it, is-integer, is-binary, lb, ub."""
+class _FlatColumns(Sequence):
+    """The model's flat columns as indexable expressions, each built on first use.
+
+    ``_flat_columns`` used to build every column's expression up front (one
+    ``Variable.__getitem__`` per scalar column) although the passes that call it
+    read only the columns of the rows they add, and usually none: a model with no
+    binary column is rejected right after this call. Building them lazily returns
+    the same expression objects (cached, so one per column) at a fraction of the
+    cost; on a 97,500-column LP the eager list was most of the pass's time."""
+
+    __slots__ = ("_vars", "_starts", "_cache", "_n")
+
+    def __init__(self, variables: list[Any]) -> None:
+        self._vars = list(variables)
+        sizes = [int(v.size) for v in self._vars]
+        self._starts = np.concatenate(([0], np.cumsum(sizes))).astype(np.int64)
+        self._n = int(self._starts[-1])
+        self._cache: dict[int, Any] = {}
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, k):  # type: ignore[override]
+        if isinstance(k, slice):
+            return [self[i] for i in range(*k.indices(self._n))]
+        k = int(k)
+        if k < 0:
+            k += self._n
+        if not 0 <= k < self._n:
+            raise IndexError(k)
+        got = self._cache.get(k)
+        if got is None:
+            vi = int(np.searchsorted(self._starts, k, side="right")) - 1
+            v = self._vars[vi]
+            off = k - int(self._starts[vi])
+            got = v if v.shape == () else v[np.unravel_index(off, v.shape)]
+            self._cache[k] = got
+        return got
+
+
+def _flat_columns(model: Any) -> tuple[Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per flat column: an expression for it (built lazily), is-integer, is-binary, lb, ub."""
     from discopt.modeling.core import VarType
 
-    cols: list[Any] = []
-    isint: list[bool] = []
-    lbs: list[float] = []
-    ubs: list[float] = []
-    for v in model._variables:
-        lb = np.broadcast_to(np.asarray(v.lb, dtype=float), v.shape).ravel()
-        ub = np.broadcast_to(np.asarray(v.ub, dtype=float), v.shape).ravel()
-        integral = v.var_type in (VarType.BINARY, VarType.INTEGER)
-        for k in range(v.size):
-            cols.append(v if v.shape == () else v[np.unravel_index(k, v.shape)])
-            isint.append(integral)
-            lbs.append(float(lb[k]))
-            ubs.append(float(ub[k]))
-    lb_a = np.array(lbs, dtype=float)
-    ub_a = np.array(ubs, dtype=float)
-    isint_a = np.array(isint, dtype=bool)
+    variables = list(model._variables)
+    if not variables:
+        e = np.zeros(0)
+        return _FlatColumns([]), e.astype(bool), e.astype(bool), e, e
+    lb_a = np.concatenate(
+        [np.broadcast_to(np.asarray(v.lb, dtype=float), v.shape).ravel() for v in variables]
+    ).astype(float)
+    ub_a = np.concatenate(
+        [np.broadcast_to(np.asarray(v.ub, dtype=float), v.shape).ravel() for v in variables]
+    ).astype(float)
+    isint_a = np.concatenate(
+        [
+            np.full(int(v.size), v.var_type in (VarType.BINARY, VarType.INTEGER), dtype=bool)
+            for v in variables
+        ]
+    )
     isbin = isint_a & (lb_a >= 0.0) & (ub_a <= 1.0)
-    return cols, isint_a, isbin, lb_a, ub_a
+    return _FlatColumns(variables), isint_a, isbin, lb_a, ub_a
 
 
 def _linear_rows(model: Any, n: int) -> Optional[list[tuple[dict[int, float], str, float, int]]]:
@@ -257,6 +298,11 @@ def find_blocks(model: Any) -> tuple[list[_Block], list, Any, HullReport]:
     """Recognize the selector blocks of ``model`` (no geometry yet)."""
     rep = HullReport()
     cols, isint, isbin, lb, ub = _flat_columns(model)
+    if not isbin.any():
+        # A block is selected by binaries (``_selector_groups``): with no binary column
+        # there is none, so do not build the rows to look for one.
+        rep.skipped["no_binary"] += 1
+        return [], [], (cols, lb, ub), rep
     rows = _linear_rows(model, len(cols))
     if rows is None:
         rep.skipped["no_repr"] += 1
