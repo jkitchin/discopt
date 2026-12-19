@@ -267,6 +267,24 @@ The release procedure that produces these entries is documented in
   verifies the point on the declared model. On a model with an array variable it raised
   `ValueError: propagate_box: lb/ub must have N entries`.
 
+### Known issues
+
+- **MINLPLib `oil2` certifies about 5x slower than in 0.16.0 (#2648).** The tangent
+  cuts added to the native kernel (#2629) leave its warm dual re-solves where the exact
+  Farkas check runs often and fails, so each search node costs about 3 s instead of
+  0.12 s: 120 s against 25 s. The answer is unchanged. `DISCOPT_KERNEL_UNI_TANGENT_CUTS=0`
+  restores the 0.16.0 time on this instance (and gives up the cuts' gains elsewhere).
+- **`maxmineig2` certifies in about 19 s instead of 2.5 s (#2649).** The sound root OBBT
+  box introduced by #2593 sends the feasibility pump to a worse starting basin. Under
+  load the 60 s slow-lane test `test_maxmineig2_is_certified_at_its_optimum` can miss
+  its certificate, so it is marked expected-fail when uncertified. Its soundness checks
+  (no bound above the optimum, no incumbent below it) still run every time.
+
+These are the only two instances of the 1,610 MINLPLib models that 0.16.0 certifies and
+0.17.0 does not, confirmed in two interleaved reruns. Release panel at 30 s: 0.17.0
+certifies 801 (0.16.0: 727, SCIP 10.0: 827), with 0 wrong answers and all 1,487
+returned incumbents verified.
+
 ## [0.16.0] - 2026-12-13
 
 ### Added
