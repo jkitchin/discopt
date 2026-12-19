@@ -92,7 +92,15 @@ def test_wide_clean_up_rescues_warm_entry_refusals():
 
 
 def test_unrecognized_flag_value_is_refused():
-    env = dict(os.environ, DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE="maybe", DISCOPT_LP_ENGINE="rust")
+    # The flag is read by the LPs of the kernel's incumbent-cutoff OBBT; since #2649
+    # that pass is skipped when the seed already closes the gap, as it does here, so
+    # keep it running to reach the read.
+    env = dict(
+        os.environ,
+        DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE="maybe",
+        DISCOPT_LP_ENGINE="rust",
+        DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE="0",
+    )
     probe = (
         "import discopt.modeling as dm\n"
         f"m = dm.from_nl({NL!r})\n"

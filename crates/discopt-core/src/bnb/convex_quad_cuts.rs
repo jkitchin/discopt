@@ -137,6 +137,10 @@ pub struct ConvexQuadForm {
     pub aux: Vec<(usize, f64)>,
     /// The LP columns `Q` and `l` are indexed over (local index -> column).
     pub vars: Vec<usize>,
+    /// Which restriction the form came from (0 the objective, `1 + r` fixed row
+    /// `r`). The separable blocks of one restriction (#2651) share it, and a
+    /// round's cut cap counts restrictions, not blocks ([`truncate_by_group`]).
+    pub source: usize,
     /// Dense row-major `Q` over `vars` (`d × d`, symmetric).
     q: Vec<f64>,
     /// Linear part `l` over `vars`.
@@ -200,13 +204,14 @@ fn certify_pd(a: &[f64], d: usize, shift: f64) -> bool {
 impl ConvexQuadForm {
     /// Build and certify the form `Σ coeffs[k] · w_{cols[k]}` restricted to the
     /// quadratic lifted columns among `cols`. `None` when the restriction is not a
-    /// form worth separating (fewer than two variables), reads an unbounded column,
-    /// or is not certified convex.
+    /// form worth separating (fewer than `min_dim` variables), reads an unbounded
+    /// column, or is not certified convex.
     fn build(
         spec: &SpatialKernelSpec,
         defs: &HashMap<usize, QuadDef>,
         cols: &[usize],
         coeffs: &[f64],
+        min_dim: usize,
     ) -> Option<Self> {
         let mut aux: Vec<(usize, f64)> = Vec::new();
         for (&c, &v) in cols.iter().zip(coeffs.iter()) {
@@ -229,7 +234,7 @@ impl ConvexQuadForm {
         vars.sort_unstable();
         vars.dedup();
         let d = vars.len();
-        if !(2..=MAX_FORM_DIM).contains(&d) {
+        if !(min_dim.max(1)..=MAX_FORM_DIM).contains(&d) {
             return None;
         }
         let pos: HashMap<usize, usize> = vars.iter().enumerate().map(|(k, &j)| (j, k)).collect();
@@ -305,6 +310,7 @@ impl ConvexQuadForm {
         Some(ConvexQuadForm {
             aux,
             vars,
+            source: 0,
             q,
             lin,
             c0,
@@ -365,57 +371,180 @@ impl ConvexQuadForm {
     }
 }
 
+/// The separable blocks of the form `Σ coeffs[k] · w_{cols[k]}` (#2651): its
+/// quadratic lifted columns grouped by the connected components of the graph that
+/// links two columns when their definitions share a variable. `Q`, `l` and `c₀`
+/// are sums over lifted columns, so `F = Σ_B F_B` with every `F_B` reading only its
+/// own block's variables, and `Q` is block-diagonal over the blocks. Non-quadratic
+/// columns are dropped (as `build` drops them). Blocks come in order of their
+/// smallest lifted column.
+fn separable_blocks(
+    defs: &HashMap<usize, QuadDef>,
+    cols: &[usize],
+    coeffs: &[f64],
+) -> Vec<(Vec<usize>, Vec<f64>)> {
+    let aux: Vec<(usize, f64)> = cols
+        .iter()
+        .zip(coeffs.iter())
+        .filter(|&(c, &v)| v != 0.0 && defs.contains_key(c))
+        .map(|(&c, &v)| (c, v))
+        .collect();
+    // Union-find over the lifted columns, joined through a shared variable.
+    let mut parent: Vec<usize> = (0..aux.len()).collect();
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut owner: HashMap<usize, usize> = HashMap::new();
+    for (k, &(c, _)) in aux.iter().enumerate() {
+        let d = &defs[&c];
+        for &(j, _) in d.a.iter().chain(d.b.iter()) {
+            match owner.get(&j) {
+                Some(&o) => {
+                    let (ra, rb) = (find(&mut parent, o), find(&mut parent, k));
+                    if ra != rb {
+                        parent[ra.max(rb)] = ra.min(rb);
+                    }
+                }
+                None => {
+                    owner.insert(j, k);
+                }
+            }
+        }
+    }
+    let mut block_of: HashMap<usize, usize> = HashMap::new();
+    let mut out: Vec<(Vec<usize>, Vec<f64>)> = Vec::new();
+    for (k, &(c, v)) in aux.iter().enumerate() {
+        let r = find(&mut parent, k);
+        let b = *block_of.entry(r).or_insert_with(|| {
+            out.push((Vec::new(), Vec::new()));
+            out.len() - 1
+        });
+        out[b].0.push(c);
+        out[b].1.push(v);
+    }
+    out
+}
+
 /// Every certified convex quadratic form in `spec`: the objective's and each fixed
 /// row's restriction to its quadratic lifted columns (duplicates dropped).
-pub fn detect_convex_quad_forms(spec: &SpatialKernelSpec) -> Vec<ConvexQuadForm> {
+///
+/// With `split` (#2651, `DISCOPT_KERNEL_CONVEX_CUT_SPLIT`), each restriction is
+/// first cut into its separable blocks ([`separable_blocks`]) and every block is
+/// certified and registered as a form of its own, a single variable included. The
+/// tangent of a block holds at every feasible point on its own (`F_B(w) = q_B(x)`
+/// there and `q_B` is convex), and the block tangents at one point sum to the
+/// whole form's tangent there, so the block cuts are at least as strong. A block
+/// may also be convex where the whole form is not. Without blocks, a separable
+/// 100-term objective gets one aggregated tangent per round: Kelley's method in
+/// 100 dimensions, which stalls (measured on the #2651 model).
+pub fn detect_convex_quad_forms(spec: &SpatialKernelSpec, split: bool) -> Vec<ConvexQuadForm> {
     let defs = quad_defs(spec);
     if defs.is_empty() {
         return Vec::new();
     }
     let mut out: Vec<ConvexQuadForm> = Vec::new();
-    let push = |f: Option<ConvexQuadForm>, out: &mut Vec<ConvexQuadForm>| {
-        if let Some(f) = f {
-            if !out.iter().any(|g| g.aux == f.aux) {
-                out.push(f);
+    let push = |source: usize, cols: &[usize], coeffs: &[f64], out: &mut Vec<ConvexQuadForm>| {
+        // A restriction over more variables than one form may hold is not split
+        // either: the split keeps to the size envelope the whole-form separator
+        // was measured on (#1962), so it adds no rows on models it never reached.
+        let split = split && {
+            let mut vs: Vec<usize> = Vec::new();
+            for (&c, &v) in cols.iter().zip(coeffs.iter()) {
+                if let Some(d) = defs.get(&c).filter(|_| v != 0.0) {
+                    vs.extend(d.a.iter().chain(d.b.iter()).map(|&(j, _)| j));
+                }
+            }
+            vs.sort_unstable();
+            vs.dedup();
+            vs.len() <= MAX_FORM_DIM
+        };
+        let parts: Vec<(Vec<usize>, Vec<f64>)> = if split {
+            separable_blocks(&defs, cols, coeffs)
+        } else {
+            vec![(cols.to_vec(), coeffs.to_vec())]
+        };
+        let min_dim = if split { 1 } else { 2 };
+        for (bc, bv) in &parts {
+            if let Some(mut f) = ConvexQuadForm::build(spec, &defs, bc, bv, min_dim) {
+                f.source = source;
+                if !out.iter().any(|g| g.aux == f.aux) {
+                    out.push(f);
+                }
             }
         }
     };
     let obj_cols: Vec<usize> = (0..spec.n_cols).filter(|&k| spec.c[k] != 0.0).collect();
     let obj_coeffs: Vec<f64> = obj_cols.iter().map(|&k| spec.c[k]).collect();
-    push(
-        ConvexQuadForm::build(spec, &defs, &obj_cols, &obj_coeffs),
-        &mut out,
-    );
-    for fr in &spec.fixed_rows {
-        push(
-            ConvexQuadForm::build(spec, &defs, &fr.cols, &fr.coeffs),
-            &mut out,
-        );
+    push(0, &obj_cols, &obj_coeffs, &mut out);
+    for (r, fr) in spec.fixed_rows.iter().enumerate() {
+        push(1 + r, &fr.cols, &fr.coeffs, &mut out);
     }
     out
 }
 
+/// Keep the cuts of at most `max_groups` groups, most violated first. A cut with
+/// group `None` is a group of its own; cuts that share `Some(g)` (the separable
+/// blocks of one restriction, #2651) stand or fall together, ranked by their
+/// total violation, so the blocks of one form never crowd each other out of a
+/// round. When every group is a single cut this is exactly "sort by violation,
+/// keep the first `max_groups`", the rule before #2651.
+///
+/// Measured on the #2651 model (100 separable squares, 50-cut cap): capped per
+/// cut, a root round held the 50 most violated block tangents, all on terms the
+/// LP could move at no cost, and the objective rose by 3e-8 (a stall); capped per
+/// restriction, the root closed from 2.88674 to 3.074116 (optimum 3.0741188) in
+/// 9 rounds.
+pub fn truncate_by_group<T>(mut items: Vec<(T, f64, Option<usize>)>, max_groups: usize) -> Vec<T> {
+    items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Groups in order of their most violated member, then (stably) by total.
+    let mut groups: Vec<(f64, Vec<T>)> = Vec::new();
+    let mut slot: HashMap<usize, usize> = HashMap::new();
+    for (row, viol, key) in items {
+        let g = match key {
+            Some(k) => *slot.entry(k).or_insert_with(|| {
+                groups.push((0.0, Vec::new()));
+                groups.len() - 1
+            }),
+            None => {
+                groups.push((0.0, Vec::new()));
+                groups.len() - 1
+            }
+        };
+        groups[g].0 += viol;
+        groups[g].1.push(row);
+    }
+    groups.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    groups.truncate(max_groups);
+    groups.into_iter().flat_map(|(_, rows)| rows).collect()
+}
+
 /// One separation round: the violated cut of every form at `x`, most violated
-/// first, at most `max_cuts`.
+/// first, from at most `max_cuts` restrictions ([`truncate_by_group`]).
 pub fn separate_round(
     forms: &[ConvexQuadForm],
     x: &[f64],
     viol_tol: f64,
     max_cuts: usize,
 ) -> Vec<FixedRow> {
-    let mut cuts: Vec<(FixedRow, f64)> = forms
+    let cuts: Vec<(FixedRow, f64, Option<usize>)> = forms
         .iter()
-        .filter_map(|f| f.separate(x, viol_tol))
+        .filter_map(|f| f.separate(x, viol_tol).map(|(r, v)| (r, v, Some(f.source))))
         .collect();
-    cuts.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    cuts.truncate(max_cuts);
-    cuts.into_iter().map(|(r, _)| r).collect()
+    truncate_by_group(cuts, max_cuts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bnb::spatial_kernel::BlfTerm;
+
+    fn detect_convex_quad_forms_whole(s: &SpatialKernelSpec) -> Vec<ConvexQuadForm> {
+        detect_convex_quad_forms(s, false)
+    }
 
     fn blf(i: usize, j: usize, w: usize) -> BlfTerm {
         BlfTerm {
@@ -469,17 +598,19 @@ mod tests {
     fn pd_form_is_detected_and_indefinite_is_not() {
         // x² + y² + xy: Q = [[1, .5], [.5, 1]] ≻ 0.
         assert_eq!(
-            detect_convex_quad_forms(&spec([1.0, 1.0, 1.0], -2.0, 3.0)).len(),
+            detect_convex_quad_forms_whole(&spec([1.0, 1.0, 1.0], -2.0, 3.0)).len(),
             1
         );
         // x² + y² + 3xy: eigenvalues 2.5, −0.5.
-        assert!(detect_convex_quad_forms(&spec([1.0, 1.0, 3.0], -2.0, 3.0)).is_empty());
+        assert!(detect_convex_quad_forms_whole(&spec([1.0, 1.0, 3.0], -2.0, 3.0)).is_empty());
         // (x − y)² = x² + y² − 2xy: semidefinite, certified with a shift.
-        let f = detect_convex_quad_forms(&spec([1.0, 1.0, -2.0], -2.0, 3.0));
+        let f = detect_convex_quad_forms_whole(&spec([1.0, 1.0, -2.0], -2.0, 3.0));
         assert_eq!(f.len(), 1);
         assert!(f[0].tau > 0.0);
         // Unbounded operand: never registered.
-        assert!(detect_convex_quad_forms(&spec([1.0, 1.0, 1.0], -2.0, f64::INFINITY)).is_empty());
+        assert!(
+            detect_convex_quad_forms_whole(&spec([1.0, 1.0, 1.0], -2.0, f64::INFINITY)).is_empty()
+        );
     }
 
     /// The cut is violated at an LP point that underestimates the form, and no
@@ -489,7 +620,7 @@ mod tests {
         let mut executed = 0usize;
         for c_aux in [[1.0, 1.0, 1.0], [1.0, 1.0, -2.0], [2.0, 0.5, 1.9]] {
             let s = spec(c_aux, -2.0, 3.0);
-            let forms = detect_convex_quad_forms(&s);
+            let forms = detect_convex_quad_forms_whole(&s);
             assert_eq!(forms.len(), 1, "{c_aux:?}");
             for &(px, py) in &[(0.3, -1.1), (2.9, -2.0), (-1.7, 2.2), (0.0, 0.0)] {
                 // LP point with the products pushed below their true values.
@@ -527,5 +658,135 @@ mod tests {
         assert!(!certify_pd(&[1.0, 1.0, 1.0, 1.0], 2, 0.0)); // singular
         assert!(!certify_pd(&[1.0, 2.0, 2.0, 1.0], 2, 0.0)); // indefinite
         assert!(certify_pd(&[1.0, 1.0, 1.0, 1.0], 2, 1e-6)); // shifted
+    }
+
+    /// #2651: `min Σ (x_i − t_i)²` as `n` affine squares, plus the coupled
+    /// `x² + y² + xy` block of `spec`. Columns: `x_0..x_{n−1}`, then `w_0..w_{n−1}`.
+    fn separable_spec(n: usize, lo: f64, hi: f64) -> SpatialKernelSpec {
+        let t: Vec<f64> = (0..n).map(|i| 0.7 * i as f64 - 1.3).collect();
+        let m = (hi - lo).powi(2);
+        SpatialKernelSpec {
+            n_cols: 2 * n,
+            n_orig: n,
+            c: [vec![0.0; n], vec![1.0; n]].concat(),
+            integrality: vec![false; 2 * n],
+            global_lo: [vec![lo; n], vec![0.0; n]].concat(),
+            global_hi: [vec![hi; n], vec![4.0 * m; n]].concat(),
+            fixed_rows: vec![],
+            terms: (0..n)
+                .map(|i| EnvTerm::AffineSquare {
+                    j: i,
+                    w: n + i,
+                    coeff: 1.0,
+                    cst: -t[i],
+                })
+                .collect(),
+            norm_terms: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![],
+            obbt_candidates: vec![],
+            obj_floor: None,
+        }
+    }
+
+    #[test]
+    fn split_registers_one_form_per_separable_block_2651() {
+        // n separable squares: whole, one form; split, n one-variable forms that
+        // share the objective as their source.
+        let s = separable_spec(6, -5.0, 5.0);
+        assert_eq!(detect_convex_quad_forms(&s, false).len(), 1);
+        let f = detect_convex_quad_forms(&s, true);
+        assert_eq!(f.len(), 6);
+        assert!(f
+            .iter()
+            .all(|g| g.vars.len() == 1 && g.source == 0 && g.tau == 0.0));
+        // A coupled block stays one block: x² + y² + xy has one component.
+        assert_eq!(
+            detect_convex_quad_forms(&spec([1.0, 1.0, 1.0], -2.0, 3.0), true).len(),
+            1
+        );
+        // x² + y² − 3xy is indefinite: no form either way.
+        assert!(detect_convex_quad_forms(&spec([1.0, 1.0, -3.0], -2.0, 3.0), true).is_empty());
+        // A single square, whole: not registered (fewer than two variables);
+        // split: registered.
+        let one = separable_spec(1, -5.0, 5.0);
+        assert!(detect_convex_quad_forms(&one, false).is_empty());
+        assert_eq!(detect_convex_quad_forms(&one, true).len(), 1);
+        // Past the size envelope the restriction is left whole (and then too
+        // large to register), as before the split.
+        let big = separable_spec(MAX_FORM_DIM + 1, -5.0, 5.0);
+        assert!(detect_convex_quad_forms(&big, true).is_empty());
+    }
+
+    /// Every block cut is violated at an underestimating LP point, no feasible
+    /// point (`w = q(x)`) violates it, and the block cuts at one point sum to
+    /// at least the whole form's cut there.
+    #[test]
+    fn block_cuts_are_valid_and_dominate_the_whole_form_2651() {
+        let n = 4;
+        let s = separable_spec(n, -3.0, 2.0);
+        let whole = detect_convex_quad_forms(&s, false);
+        let blocks = detect_convex_quad_forms(&s, true);
+        assert_eq!((whole.len(), blocks.len()), (1, n));
+        let t: Vec<f64> = (0..n).map(|i| 0.7 * i as f64 - 1.3).collect();
+        let mut executed = 0usize;
+        for &(shift, under) in &[(0.4, 0.5), (-1.1, 2.0), (1.9, 0.01)] {
+            let xh: Vec<f64> = (0..n).map(|i| (t[i] + shift).clamp(-3.0, 2.0)).collect();
+            let mut lp: Vec<f64> = xh.clone();
+            lp.extend((0..n).map(|i| ((xh[i] - t[i]).powi(2) - under).max(0.0)));
+            let cuts: Vec<FixedRow> = blocks
+                .iter()
+                .filter_map(|f| f.separate(&lp, 1e-9).map(|(r, _)| r))
+                .collect();
+            assert!(!cuts.is_empty());
+            // Validity on a grid of feasible points.
+            for c in &cuts {
+                for a in 0..=40 {
+                    let mut z = vec![0.0; 2 * n];
+                    for i in 0..n {
+                        z[i] = -3.0 + 5.0 * ((a + 7 * i) % 41) as f64 / 40.0;
+                        z[n + i] = (z[i] - t[i]).powi(2);
+                    }
+                    let lhs: f64 = c.cols.iter().zip(&c.coeffs).map(|(&k, &v)| v * z[k]).sum();
+                    assert!(lhs <= c.rhs, "block cut {c:?} cuts feasible {z:?}");
+                    executed += 1;
+                }
+            }
+            // Σ block cuts is the whole cut up to the slack: at the LP point the
+            // block violations add up to at least the whole violation (less the
+            // rounding slack of each).
+            let vb: f64 = blocks
+                .iter()
+                .filter_map(|f| f.separate(&lp, 0.0))
+                .map(|(_, v)| v)
+                .sum();
+            let vw = whole[0].separate(&lp, 0.0).map_or(0.0, |(_, v)| v);
+            assert!(vb >= vw - 1e-9, "blocks {vb} < whole {vw}");
+            executed += 1;
+        }
+        assert!(executed > 0);
+    }
+
+    #[test]
+    fn truncate_by_group_keeps_whole_groups_and_matches_the_old_rule_on_singletons() {
+        // Singletons: sort by violation, keep the first k (the pre-#2651 rule).
+        let items = vec![
+            (0, 0.5, None),
+            (1, 3.0, None),
+            (2, 1.0, None),
+            (3, 3.0, None),
+        ];
+        assert_eq!(truncate_by_group(items.clone(), 2), vec![1, 3]);
+        assert_eq!(truncate_by_group(items, 10), vec![1, 3, 2, 0]);
+        // Groups stand or fall together, ranked by total violation.
+        let g = vec![
+            (0, 2.0, Some(7)),
+            (1, 0.9, Some(5)),
+            (2, 0.9, Some(5)),
+            (3, 0.9, Some(5)),
+            (4, 1.5, None),
+        ];
+        assert_eq!(truncate_by_group(g.clone(), 1), vec![1, 2, 3]);
+        assert_eq!(truncate_by_group(g, 2), vec![1, 2, 3, 0]);
     }
 }

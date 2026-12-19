@@ -458,9 +458,11 @@ KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
     # ``max_wall_time`` clamps on root heuristic / polish / recovery NLPs.
     # #1153 renamed this stage's deadline ``_deadline`` -> ``_fp_stage_deadline``
     # when it gave the feasibility pump its own clock; same gate, same category.
+    # #2649 named the 3.0 ``_PUMP_SEED_NLP_CAP_S``; same gate. (The pre-OBBT seed's
+    # backstop is routed through ``_role2_horizon``: ``_pump_pre_obbt_seed_wall``.)
     (
         "solver.py",
-        "min(3.0, _fp_stage_deadline - time.perf_counter())",
+        "min(_PUMP_SEED_NLP_CAP_S, _fp_stage_deadline - time.perf_counter())",
         "residual",
     ),
     (

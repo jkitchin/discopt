@@ -50,6 +50,7 @@ POUNCE *is* installed, the final test pins full cross-backend agreement.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
@@ -63,6 +64,13 @@ import discopt.solver as S  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 from discopt.solvers import LPResult, SolveStatus  # noqa: E402
+
+# An explicit nlp_solver="ipopt" refuses when cyipopt is missing (it used to run on
+# POUNCE under the "ipopt" label), so its cases skip where cyipopt is absent.
+_HAVE_CYIPOPT = importlib.util.find_spec("cyipopt") is not None
+_IPOPT = pytest.param(
+    "ipopt", marks=pytest.mark.skipif(not _HAVE_CYIPOPT, reason="cyipopt not installed")
+)
 
 pytestmark = pytest.mark.unit
 
@@ -283,7 +291,7 @@ def test_obs3_exact_point_accepted():
 # ── End-to-end: the certificate every backend must produce ──
 
 
-@pytest.mark.parametrize("backend", ["ipm", "ipopt", "pounce"])
+@pytest.mark.parametrize("backend", ["ipm", _IPOPT, "pounce"])
 def test_obs1_explicit_huge_box_optimal_at_corner(backend):
     """min -x on a DECLARED huge finite box returns ``optimal`` at the corner on
     every engine -- the box as posed, the #850 decision."""
@@ -297,7 +305,7 @@ def test_obs1_explicit_huge_box_optimal_at_corner(backend):
     assert r.objective == pytest.approx(-1e17, rel=1e-9)
 
 
-@pytest.mark.parametrize("backend", ["ipm", "ipopt", "pounce"])
+@pytest.mark.parametrize("backend", ["ipm", _IPOPT, "pounce"])
 def test_obs1_default_box_is_unbounded(backend):
     """#1678 (b): the DEFAULT box is not a declared bound -- it stands in for "no
     bound" -- so min -x over ``x >= 0`` is ``unbounded`` on every engine, not
@@ -312,7 +320,7 @@ def test_obs1_default_box_is_unbounded(backend):
     assert r.objective is None and r.x is None
 
 
-@pytest.mark.parametrize("backend", ["ipm", "ipopt"])
+@pytest.mark.parametrize("backend", ["ipm", _IPOPT])
 def test_obs2_default_integer_box_not_certified(backend):
     """Obs 2, revised by #2281: the integer default ``ub = 1e6`` is a finite box the
     solve runs on, so the point lands at -1e6 on every backend -- but the user never
@@ -330,7 +338,7 @@ def test_obs2_default_integer_box_not_certified(backend):
     assert r.objective == pytest.approx(-1e6, rel=1e-9)
 
 
-@pytest.mark.parametrize("backend", ["ipm", "ipopt"])
+@pytest.mark.parametrize("backend", ["ipm", _IPOPT])
 def test_obs3_general_inequality_feasible_optimum(backend):
     """Obs 3 end-to-end: the returned point sits exactly on ``x ≤ 1e4`` (no
     super-optimal violation) with objective -10000 on every backend."""
@@ -374,7 +382,7 @@ def test_cross_backend_agreement_when_pounce_present(build):
         pytest.skip("pounce not installed; stub tests cover the degrade path")
 
     results = {}
-    for backend in ["ipm", "ipopt", "pounce"]:
+    for backend in ["ipm", "pounce"] + (["ipopt"] if _HAVE_CYIPOPT else []):
         m = dm.Model(f"xb_{backend}")
         build(m)
         with warnings.catch_warnings():

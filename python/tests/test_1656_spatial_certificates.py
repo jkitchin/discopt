@@ -61,10 +61,16 @@ def test_native_kernel_certifies_the_published_pair(monkeypatch, scale_free, pre
     # The univariate tangents (default ON) do the same: the kernel certifies in
     # 1107 nodes instead of 1161 without accepting an LP point, so the witness
     # arm also pins them off (performance-plan.md section 170).
+    #
+    # #2651: so does the per-block split of the convex forms (default ON): the two
+    # separable squares become two forms and the kernel certifies in 1137 nodes
+    # instead of 1161, again without accepting an LP point (0 pricing calls vs 1),
+    # so the witness arm pins it off too (performance-plan.md section 176).
     monkeypatch.setenv("DISCOPT_SCALE_FREE_BRANCHING", scale_free)
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", presolve)
     if scale_free == "0" and presolve == "0":
         monkeypatch.setenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", "0")
+        monkeypatch.setenv("DISCOPT_KERNEL_CONVEX_CUT_SPLIT", "0")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = _lsq().solve(time_limit=60)

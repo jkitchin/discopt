@@ -142,16 +142,12 @@ def test_maxmineig2_is_certified_at_its_optimum(route, caplog, monkeypatch):
       pump's pre-OBBT seed supplies the optimum, the root gap closes, and the
       incumbent-cutoff OBBT is not launched after it."""
     import discopt._relax.obbt as obbt_mod
+    import discopt.solver as S
     from discopt.modeling.core import from_nl
 
     if route == "python":
         monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
-        # The seed NLP's 3 s wall cap is what a loaded test worker can miss (it
-        # converges in 0.87 s idle and hit the cap under ``-n 4``); this test pins
-        # the pre-OBBT box, not the cap, so the cap is lifted here.
-        import discopt.solver as S
-
-        monkeypatch.setattr(S, "_PUMP_SEED_NLP_CAP_S", 30.0)
+        S.PUMP_PRE_OBBT_STATS.clear()
     cutoff_calls = []
     _orig_obbt = obbt_mod.obbt_tighten_root
 
@@ -172,12 +168,21 @@ def test_maxmineig2_is_certified_at_its_optimum(route, caplog, monkeypatch):
         assert any("pump (pre-OBBT box) found incumbent" in t for t in msgs), (
             "the pre-OBBT seed did not supply an incumbent"
         )
+        # Started from the pre-OBBT box's own LP point, which does not depend on how
+        # far the time-boxed root OBBT got (from the tightened root's LP point the
+        # seed ended at 0.697 or 0.526 when OBBT got less far), and budgeted by
+        # iterations, not a 3 s wall cap a loaded worker misses.
+        assert S.PUMP_PRE_OBBT_STATS["pre_box_lp_start"] == 1, dict(S.PUMP_PRE_OBBT_STATS)
     assert cutoff_calls == [], cutoff_calls
     ref = 0.3955068972
+    tol = 1e-6 + 1e-4 * abs(ref)
+    # Soundness holds on every run: no bound above the optimum, no incumbent below it.
+    assert r.bound is None or r.bound <= ref + tol, r.bound
+    assert r.objective is None or r.objective >= ref - tol, r.objective
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.gap, r.objective)
     assert r.objective is not None
-    assert abs(r.objective - ref) <= 1e-6 + 1e-4 * abs(ref), r.objective
+    assert abs(r.objective - ref) <= tol, r.objective
     assert r.bound is not None and r.bound <= r.objective + 1e-9
-    assert r.status == "optimal" and r.gap_certified, (r.status, r.gap, r.gap_certified)
     fresh = from_nl(os.path.join(_DATA, "maxmineig2_box.nl"))
     flat = np.concatenate(
         [np.atleast_1d(np.asarray(r.x[v.name], float)).ravel() for v in fresh._variables]

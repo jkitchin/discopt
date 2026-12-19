@@ -108,4 +108,11 @@ def test_maxmineig2_certifies_within_tolerance(monkeypatch):
     assert MS.FARKAS_OUTCOMES["declined_within_tolerance"] > 0
     assert r.status == "optimal"
     assert r.bound is not None and r.bound <= opt + 1e-6
-    assert r.objective == pytest.approx(opt, abs=1e-5)
+    # Optimal to the solve's own certificate (default relative gap 1e-4), not
+    # tighter: since #2649 the incumbent comes from the pre-OBBT pump seed, whose
+    # point verifies at 0.3955288 (5.5e-5 relative above the optimum). The
+    # 0.3955070 this test saw before came from a start that only worked when root
+    # OBBT finished tightening (0.697 with fewer bounds tightened).
+    assert r.gap_certified
+    assert r.objective is not None
+    assert opt - 1e-6 <= r.objective <= opt + 1e-4 * abs(opt)

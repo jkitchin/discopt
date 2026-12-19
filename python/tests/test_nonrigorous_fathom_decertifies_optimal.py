@@ -195,9 +195,17 @@ def test_integration_nonrigorous_fathom_reports_feasible_not_optimal(monkeypatch
     m = _build_feasible_nonconvex_minlp()
     real_cls = S.PyTreeManager
 
-    monkeypatch.setattr(
-        S, "PyTreeManager", lambda *a, **k: _IncumbentThenExhaustTree(real_cls, *a, **k)
-    )
+    trees = []
+
+    def _make_tree(*a, **k):
+        trees.append(_IncumbentThenExhaustTree(real_cls, *a, **k))
+        return trees[-1]
+
+    monkeypatch.setattr(S, "PyTreeManager", _make_tree)
+    # The Python tree, not the native kernel: these doubles wrap ``PyTreeManager``.
+    # (This used to pass ``nlp_solver="ipopt"`` for that, which an install without
+    # cyipopt now refuses; Ipopt was never exercised, the node NLP is stubbed.)
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setattr(S, "_solve_node_nlp", _nonrigorous_failing_node_nlp)
     # No rigorous relaxation bound available: the only thing removing a node from
     # the tree is the non-rigorous sentinel.
@@ -208,12 +216,14 @@ def test_integration_nonrigorous_fathom_reports_feasible_not_optimal(monkeypatch
         time_limit=20.0,
         max_nodes=5000,
         mccormick_bounds="none",
-        nlp_solver="ipopt",
         subnlp_enabled=False,
         rens=False,
         presolve=False,
         skip_convex_check=True,
     )
+
+    # Probe fired (CLAUDE.md section 6): the wrapped Python tree imported a batch.
+    assert trees and trees[0]._imported >= 1, "the Python tree path was not exercised"
 
     # Headline soundness assertion: a non-rigorous fathom must NOT certify optimal.
     assert res.status != "optimal", (

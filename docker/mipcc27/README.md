@@ -40,7 +40,7 @@ The build needs network access to fetch the base images, the crates and the whee
 finished image never touches the network. The pins are:
 
 - the base images, by digest: `python:3.12.12-slim-bookworm` for the build and runtime
-  stages, and `rust:1.91.1-slim-bookworm` for the toolchain;
+  stages, and `rust:1.96.0-slim-bookworm` for the toolchain;
 - maturin, by version;
 - the crates, by `Cargo.lock` (the build passes `--locked`);
 - the runtime packages, by `constraints.txt`.

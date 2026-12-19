@@ -5418,6 +5418,10 @@ def _try_native_spatial_kernel(
     _cut_rounds = _kernel_convex_cut_rounds()
     if _cut_rounds is not None:
         solve_kwargs["cut_rounds_root"], solve_kwargs["cut_rounds_node"] = _cut_rounds
+        # #2651: one tangent per separable block of a form (default ON since its
+        # panel; ``=0`` opts out; see the helper).
+        if _kernel_convex_cut_split():
+            solve_kwargs["cut_split_forms"] = True
     # Tangent cuts of the univariate atoms at the LP point (default ON, =0 opts
     # out; see the helper).
     _uni_rounds = _kernel_uni_tangent_cut_rounds()
@@ -6213,11 +6217,40 @@ def _pump_pre_obbt_seed_enabled() -> bool:
     )
 
 
-#: Wall cap of one seed NLP solve of the NLP-relaxation pump, pre-OBBT (#2649) and
-#: post-OBBT alike; also bounded by the heuristic stage deadline. Wall-clock, so
-#: whether a seed converges inside it depends on machine load: the maxmineig2
-#: pre-OBBT seed converges in 0.87 s idle and hit the cap under a 4-worker test run.
+#: Wall cap of one seed NLP solve of the NLP-relaxation pump over the post-OBBT box;
+#: also bounded by the heuristic stage deadline.
 _PUMP_SEED_NLP_CAP_S = 3.0
+
+#: #2649: wall BACKSTOP of the pre-OBBT pump seed NLP. That seed is budgeted by
+#: work, the solve's own ``max_iter``, so whether it converges does not depend on
+#: machine load; this cap only bounds a seed whose iterations are expensive. Sized
+#: well above the measured cost: on maxmineig2 the seed takes 1442 iterations, 2.8 to
+#: 3.2 s idle, identical with 54, 85 and 135 bounds tightened by root OBBT; a 3 s wall
+#: cap decided the outcome (OPTIMAL in 2.89 s on one run, ``ERROR`` at 3.00 s on the
+#: next, and the solve then ended uncertified at 0.697).
+_PUMP_PRE_OBBT_SEED_WALL_BACKSTOP_S = 15.0
+
+
+def _pump_pre_obbt_seed_wall(stage_deadline: float) -> float:
+    """Wall seconds for one solve of the pre-OBBT pump seed (#2649): its LP or NLP.
+
+    ``_PUMP_PRE_OBBT_SEED_WALL_BACKSTOP_S``, capped by the heuristic stage's deadline,
+    routed through :func:`_role2_horizon` (#1187): under ``deterministic`` the cap is
+    the role-1 remainder, so only ``max_iter`` decides how much work the seed does. At
+    least ``_DEADLINE_NODE_FLOOR_S``; a non-finite horizon (no role-1 deadline) falls
+    back to the stage's remainder.
+    """
+    left = stage_deadline - time.perf_counter()
+    wall = _role2_horizon(min(_PUMP_PRE_OBBT_SEED_WALL_BACKSTOP_S, left))
+    if not math.isfinite(wall):
+        wall = left
+    return float(max(_DEADLINE_NODE_FLOOR_S, wall))
+
+
+#: #2649: which start the pre-OBBT pump seed took: the root LP point over the
+#: pre-OBBT box (``pre_box_lp_start``) or, when that LP did not solve, the root LP
+#: point of the tightened box (``post_box_lp_start``). Diagnostic only.
+PUMP_PRE_OBBT_STATS: "collections.Counter[str]" = collections.Counter()
 
 
 def _pump_pre_obbt_seed_box(pre_lb, pre_ub, node_lb, node_ub, lp_point):
@@ -6231,10 +6264,15 @@ def _pump_pre_obbt_seed_box(pre_lb, pre_ub, node_lb, node_ub, lp_point):
     ``maxmineig2`` (optimum 0.3955068972): OBBT tightened all 200 columns. Over
     that box, the post-OBBT seed's four starts gave 0.790, 0.790, 0.697 and 0.790
     in 19.7 s, and a start from the root LP point gave 0.697. Over the pre-OBBT box,
-    a start from the root LP point gave 0.3955070 in 0.87 s.
+    a start from that tightened root's LP point gave 0.3955070 in 0.87 s, but only
+    when OBBT had tightened all 135 bounds it can: with 85 it gave 0.697.
 
-    The seed is one local solve over ``[pre_lb, pre_ub]`` from ``lp_point`` (the
-    root relaxation's solution, clipped into that box). Returns ``None`` when the
+    The seed is one local solve over ``[pre_lb, pre_ub]``. The caller starts it from
+    the root LP point over the pre-OBBT box when that LP solves, and from
+    ``lp_point`` (the tightened root's LP solution, clipped into the box) when it
+    does not, and budgets it by iterations with a wall backstop
+    (``_PUMP_PRE_OBBT_SEED_WALL_BACKSTOP_S``), so neither how far a time-boxed OBBT
+    got nor machine load decides the seed (see the call site). Returns ``None`` when the
     boxes differ in shape (a reform changed the variable space), when OBBT widened
     nothing (``pre`` is not strictly wider anywhere: the post-OBBT seed already
     covers it), or when the LP point is unusable. Primal only: the point is offered
@@ -15987,6 +16025,46 @@ def _kernel_convex_cut_rounds() -> Optional[tuple[int, int]]:
     return root, node
 
 
+def _kernel_convex_cut_split() -> bool:
+    """#2651: ``DISCOPT_KERNEL_CONVEX_CUT_SPLIT`` -- separate each separable block of
+    a certified convex quadratic form on its own (``SpatialTreeConfig::cut_split_forms``,
+    ``detect_convex_quad_forms`` in ``crates/discopt-core/src/bnb/convex_quad_cuts.rs``),
+    a single variable included, instead of one aggregated tangent of the whole form;
+    a round's cut cap then counts restrictions, not blocks (``truncate_by_group``).
+    Read only when ``DISCOPT_KERNEL_CONVEX_CUTS`` is on.
+
+    Bound-changing: per round, one tangent per block, whose sum is the whole form's
+    tangent at the same point, so the LP is at least as tight. Soundness: a block's
+    tangent holds at every feasible point on its own (the block's ``Q`` is certified
+    positive semidefinite by the same Rump test, and rounding goes outward over the
+    global box as for a whole form). A restriction over more than ``MAX_FORM_DIM``
+    variables is not split (the size envelope #1962 was measured on).
+
+    Why: on ``sum_i (x_i - t_i)^2`` (100 terms) the aggregated tangent is Kelley's
+    method in 100 dimensions; most terms cost nothing at the LP point, the round
+    stalls, and ``Model.solve`` without a time limit did not return (#2651). Split,
+    the kernel root goes 2.88674 -> 3.074116 (optimum 3.0741188) in 9 rounds and
+    certifies in 1 node, 2.8 s.
+
+    **Graduated default ON** (``=0`` opts out), section 5 panels, 30 s, interleaved,
+    every incumbent ``verify_point``-ed: (1) ``issue1944_rlt_panel.py --with-corpus``,
+    272 instances, 1,632 checks, 0 problems; the split changes the forms on 39,
+    nodes 2,817 -> 2,693, geometric wall ratio 0.993, no certificate gained or lost.
+    (2) the 138 further MINLPLib instances (<= 2,000 variables) whose detected forms
+    the split changes, ``scip_parity_panel.py``: 563 checks, 0 problems, total wall
+    2,127.5 -> 2,113.1 s. Re-run 3x: kall_circlesrectangles_c1r13 certifies 3/3
+    (0/3 off); bounds rise on eq6_1 (-28.5 -> 2.6), ex8_4_2 (0.20 -> 0.33), tspn15
+    (254 -> 265), kall_circlesrectangles_c6r29 (0 -> 1.72). Reproducible losses: the
+    30 s bound of waterno2_04 (~52 -> 45.3), waterno2_06 (~15.5 -> ~10) and
+    p_ball_10b_5p_4d_m (~58.5 -> ~53), where more rounds stop stalling and cost
+    nodes; nvs05 certifies in both but 8.4 -> 14.4 s (its ON trajectory starts an
+    ALNS hook the OFF one never runs). ``performance-plan.md`` section 176.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_CONVEX_CUT_SPLIT", default=True)
+
+
 def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:
     """``DISCOPT_KERNEL_UNI_TANGENT_CUTS`` -- separate the tangent of every univariate
     atom ``w = f(a.x + c)`` of the native spatial kernel at the node LP point
@@ -19822,6 +19900,24 @@ def _runs_in_fresh_stack_chunk(fn: _F) -> _F:
     return cast(_F, wrapper)
 
 
+def _cyipopt_installed() -> bool:
+    """Whether ``cyipopt`` can be imported, without importing it.
+
+    ``find_spec`` locates the package without executing it (importing cyipopt can
+    abort a macOS process that already holds another OpenMP runtime, #2205). A module
+    already imported counts; ``sys.modules["cyipopt"] = None``, the standard way to
+    block an import in a test, does not.
+    """
+    import importlib.util
+
+    if "cyipopt" in sys.modules:
+        return sys.modules["cyipopt"] is not None
+    try:
+        return importlib.util.find_spec("cyipopt") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 @_runs_solve_result_checks
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
@@ -20479,6 +20575,20 @@ def solve_model(
         # only broad heuristic handlers and the solve returned without Ipopt.
         from discopt._openmp_guard import check_openmp_compatible
 
+        # An install without cyipopt at all is refused the same way. Without this
+        # check the request was served silently by other code: the convex MINLP
+        # route's fixed-NLP subsolves raised ImportError, were logged at DEBUG and
+        # reported ``no_feasible_point``, the solve fell back to the default path,
+        # which logged "Using Ipopt (via cyipopt)" and finished on POUNCE. A
+        # backend comparison then labelled POUNCE's numbers "ipopt".
+        if not _cyipopt_installed():
+            raise ModuleNotFoundError(
+                f"nlp_solver={nlp_solver!r} needs cyipopt, which is not installed. "
+                "Install it with `pip install 'discopt[ipopt]'` (it also needs the Ipopt "
+                "C library), or use the default nlp_solver='pounce', a pure-Rust port "
+                "of Ipopt.",
+                name="cyipopt",
+            )
         check_openmp_compatible("cyipopt", feature=f"nlp_solver={nlp_solver!r}")
 
     # C-18: the "midpoint" mode returned the McCormick underestimator's VALUE at
@@ -29207,11 +29317,42 @@ def solve_model(
                         from discopt.solvers._nlp_hard_stop import stop_at_solve_deadline
 
                         _pre_lb_s, _pre_ub_s, _pre_x0 = _pre_seed_box
-                        _pre_opts = dict(opts)
-                        _pre_opts["max_wall_time"] = max(
-                            _DEADLINE_NODE_FLOOR_S,
-                            min(_PUMP_SEED_NLP_CAP_S, _fp_stage_deadline - time.perf_counter()),
+                        # Start from the root LP point over the PRE-OBBT box when
+                        # that LP solves. The post-OBBT LP point depends on how far a
+                        # time-boxed OBBT got, and so does the seed's outcome from it:
+                        # on maxmineig2, 0.3955 in 0.9 s with 135 bounds tightened,
+                        # 0.697 with 85, and the 3 s cap with 54. From the pre-OBBT
+                        # LP point it is the same 1442-iteration solve to 0.3955 with
+                        # 54, 85 and 135 tightened.
+                        _pre_lp = None
+                        if _mc_lp_relaxer is not None:  # always, by the entry test
+                            _pre_lp = _mc_lp_relaxer.solve_at_node(
+                                np.asarray(_pre_obbt_lb, dtype=np.float64),
+                                np.asarray(_pre_obbt_ub, dtype=np.float64),
+                                time_limit=_pump_pre_obbt_seed_wall(_fp_stage_deadline),
+                                separate=False,
+                                solve_deadline=_fp_stage_deadline,
+                            )
+                        _pre_lp_x = (
+                            np.asarray(_pre_lp.x, dtype=np.float64)[: len(_pre_lb_s)]
+                            if _pre_lp is not None
+                            and _pre_lp.status == "optimal"
+                            and _pre_lp.x is not None
+                            else None
                         )
+                        if (
+                            _pre_lp_x is not None
+                            and _pre_lp_x.shape == _pre_x0.shape
+                            and np.all(np.isfinite(_pre_lp_x))
+                        ):
+                            _pre_x0 = np.clip(_pre_lp_x, _pre_lb_s, _pre_ub_s)
+                            PUMP_PRE_OBBT_STATS["pre_box_lp_start"] += 1
+                        else:
+                            PUMP_PRE_OBBT_STATS["post_box_lp_start"] += 1
+                        # Budgeted by work (``opts["max_iter"]``, the solve's own);
+                        # the wall cap is a backstop (see its definition).
+                        _pre_opts = dict(opts)
+                        _pre_opts["max_wall_time"] = _pump_pre_obbt_seed_wall(_fp_stage_deadline)
                         with stop_at_solve_deadline():
                             _pre_relax = _solve_node_nlp(
                                 _active_evaluator,
@@ -29224,9 +29365,11 @@ def solve_model(
                             )
                         logger.debug(
                             "NLP-relaxation feasibility pump (pre-OBBT box): seed NLP %s "
-                            "in %.2fs (cap %.2fs)",
+                            "in %.2fs, %d iterations (max_iter %s, wall backstop %.2fs)",
                             _pre_relax.status,
                             time.perf_counter() - _t_pre_seed,
+                            _pre_relax.iterations,
+                            _pre_opts.get("max_iter"),
                             _pre_opts["max_wall_time"],
                         )
                         if _pre_relax.x is not None and _pre_relax.status in (
