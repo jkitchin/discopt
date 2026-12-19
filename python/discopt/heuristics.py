@@ -929,8 +929,13 @@ def lp_dive(
     from discopt._optional_highs import highs_available
     from discopt._relax.primal_heuristics import _is_nlp_feasible
 
-    if not highs_available():
-        return run.declined("highspy is not installed")
+    # #2676: ``DISCOPT_LP_DIVE_ENGINE=rust`` solves the dive's LPs on the Rust
+    # simplex (an opt-in: ``_lp_dive.lp_engine`` records why it is not the default).
+    if _lp_dive.lp_engine() == "highs" and not highs_available():
+        return run.declined(
+            "highspy is not installed (DISCOPT_LP_DIVE_ENGINE=rust runs the dive on the "
+            "Rust simplex)"
+        )
     if run.deadline is None:
         return run.declined("lp_dive needs a time_limit (its OBBT share is a fraction of it)")
     sizes = [int(np.size(v.lb)) for v in model._variables]
