@@ -11,6 +11,13 @@ the test pins Devex (``DISCOPT_LP_DUAL_DSE=0``), where it does: measured 2026-12
 retry off ends ``node_limit`` at 2000 nodes with bound -2.34e-6; retry on certifies
 in 57 nodes with 1 retry that improved the bound. The flags are read once per
 process, so each arm runs in a subprocess.
+
+The univariate tangent cuts of #2629 (``DISCOPT_KERNEL_UNI_TANGENT_CUTS``, default ON)
+tighten ``x**3 - 2x**2 + x`` enough that the tree no longer visits that box: measured
+2026-12-18 on ``ab2ef5de7``, retry off and retry on both certify ``optimal`` with 0
+retries, so neither test below could reach the defect. Both arms therefore pin the
+cuts off, which restores the measured premise; the retry is still the default and
+still guards any node that inherits such a basis.
 """
 
 from __future__ import annotations
@@ -47,6 +54,7 @@ def _solve(retry: str) -> dict:
         DISCOPT_NODE_LP_DUAL_RETRY=retry,
         DISCOPT_LP_DUAL_DSE="0",
         DISCOPT_PROFILE="1",
+        DISCOPT_KERNEL_UNI_TANGENT_CUTS="0",  # see the module docstring
     )
     env.pop("DISCOPT_LU_ENGINE", None)  # the default LU, hfactor
     out = subprocess.run(
