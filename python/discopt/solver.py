@@ -18080,8 +18080,10 @@ def _heur_first_convex_skip_enabled() -> bool:
     62, no certificate lost); on the 39 convex-class rows the phase skip recovers
     portfol_classical200_2 (no point with the phase, -0.09975 without), cuts the
     certified tls2 4.1 -> 2.0 s and clay0303hfsg 6.8 -> 5.2 s, SGM wall 12.97 ->
-    12.53, and loses none of the phase's points: not harmful (bar 2). ``=0`` restores
-    the phase on convex models."""
+    12.53, and loses none of the phase's points: not harmful (bar 2). Since #2675 the
+    same proof also skips the LP dive (``DISCOPT_HEUR_LP_DIVE``), beside the phase and
+    after it (:func:`_heur_first_convex_skips_dive`). ``=0`` restores the phase and the
+    dive on convex models."""
     return os.environ.get("DISCOPT_HEUR_FIRST_CONVEX_SKIP", "1").strip().lower() not in (
         "0",
         "false",
@@ -18193,11 +18195,59 @@ def _heur_first_proven_convex(model: Model, deadline: float) -> bool:
     return proven_convex_quick(model, deadline=deadline)
 
 
+def _heur_first_convex_skip(model: Model, budget: float, t0: float) -> bool:
+    """Whether the heuristics-first phase skips ``model`` as proven convex (#2490).
+
+    Not on a model the syntactic walker proves convex: its solve takes the convex NLP
+    path or the convex-MINLP route, whose own primal machinery finds the points, and
+    the phase's heuristics (built for nonconvex models) only spend its budget first.
+    The proof is charged to the phase (``budget`` from ``t0``): at most
+    ``_HEUR_FIRST_CONVEX_FRAC`` of it, and an unproven model runs the phase as before.
+    ``False`` under ``DISCOPT_HEUR_FIRST_CONVEX_SKIP=0``."""
+    if not _heur_first_convex_skip_enabled():
+        return False
+    if not _heur_first_proven_convex(
+        model,
+        min(
+            t0 + _HEUR_FIRST_CONVEX_FRAC * budget,
+            time.perf_counter() + _HEUR_FIRST_CONVEX_PROOF_S,
+        ),
+    ):
+        return False
+    HEUR_FIRST_STATS["skipped:convex"] += 1
+    logger.info(
+        "heuristics-first (#2490): skipped, model proven convex in %.2f s",
+        time.perf_counter() - t0,
+    )
+    return True
+
+
+def _heur_first_convex_skips_dive(
+    model: Model, time_limit: float, solve_t0: Optional[float] = None
+) -> bool:
+    """:func:`_heur_first_convex_skip` asked by ``Model.solve`` before it starts the
+    concurrent LP dive (#2675), with the budget of a phase starting now.
+
+    ``True`` skips the phase, the dive beside it and the dive after it. The dive's
+    point is used exactly as the phase's would be, so #2490's premise holds for it
+    too: a proven-convex model's route finds its own points. Before this, the phase
+    was skipped inside its own body, after the dive had started, and the solve then
+    waited for the dive until its deadline less the phase's unused slot: 7.4 s of a
+    30 s solve on ball_mk4_10 (MINLPLib, infeasible, convex), whose route proves
+    infeasibility in 0.01 s once it runs (#2675)."""
+    t0 = time.perf_counter()
+    budget = _heur_first_budgets(time_limit, t0, solve_t0)[0]
+    if not np.isfinite(budget) or budget <= 0.0:
+        return False
+    return _heur_first_convex_skip(model, budget, t0)
+
+
 def _heur_first_point(
     model: Model,
     time_limit: float,
     nlp_options: Optional[dict] = None,
     solve_t0: Optional[float] = None,
+    convex_checked: bool = False,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The first verified point of the heuristics-first phase (#2469), as
     ``(x_flat, model_objective, heuristic)``, or ``None``.
@@ -18217,7 +18267,8 @@ def _heur_first_point(
     ``min(_HEUR_FIRST_EXT_FRAC * time_limit, _HEUR_FIRST_EXT_CAP_S)`` more
     (:func:`_heur_first_extend_enabled`), ending by ``_HEUR_FIRST_EXT_END`` of the
     solve's ``time_limit`` counted from ``solve_t0`` (the solve's start; the phase's
-    own start when ``None``).
+    own start when ``None``). ``convex_checked``: the caller already asked
+    :func:`_heur_first_convex_skip` and got ``False``, so the phase does not ask again.
     """
     t0 = time.perf_counter()
     budget, ext, ext_until = _heur_first_budgets(time_limit, t0, solve_t0)
@@ -18237,7 +18288,15 @@ def _heur_first_point(
 
     def _run() -> tuple[np.ndarray, float, str] | None:
         return contextvars.copy_context().run(
-            _heur_first_scoped, model, budget, t0, deadline, nlp_options, ext, ext_until
+            _heur_first_scoped,
+            model,
+            budget,
+            t0,
+            deadline,
+            nlp_options,
+            ext,
+            ext_until,
+            convex_checked,
         )
 
     # #2492: the phase runs before ``solve_model``'s ``_scoped_deep_recursion``, and
@@ -18408,6 +18467,7 @@ def _heur_first_scoped(
     nlp_options: Optional[dict] = None,
     ext: float = 0.0,
     ext_until: Optional[float] = None,
+    convex_checked: bool = False,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """:func:`_heur_first_run` under the phase's published deadline; the second pass
     (``ext`` > 0, ending by ``ext_until``) under its own."""
@@ -18424,6 +18484,7 @@ def _heur_first_scoped(
             _heur_first_backend(nlp_options),
             ext=ext,
             ext_until=ext_until,
+            convex_checked=convex_checked,
         )
     finally:
         _ROLE1_DEADLINE.reset(_role1)
@@ -18441,29 +18502,15 @@ def _heur_first_run(
     backend: Optional[Callable] = None,
     ext: float = 0.0,
     ext_until: Optional[float] = None,
+    convex_checked: bool = False,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The body of :func:`_heur_first_point`, under its published deadline."""
     from discopt import heuristics as _H
 
-    # #2490: not on a model the syntactic walker proves convex. Its solve takes the
-    # convex NLP path or the convex-MINLP route, whose own primal machinery finds the
-    # points, and the phase's heuristics (built for nonconvex models) only spend its
-    # budget first. The proof is charged to the phase: at most
-    # ``_HEUR_FIRST_CONVEX_FRAC`` of it, and an unproven model runs the phase as before.
-    if _heur_first_convex_skip_enabled():
-        if _heur_first_proven_convex(
-            model,
-            min(
-                t0 + _HEUR_FIRST_CONVEX_FRAC * budget,
-                time.perf_counter() + _HEUR_FIRST_CONVEX_PROOF_S,
-            ),
-        ):
-            HEUR_FIRST_STATS["skipped:convex"] += 1
-            logger.info(
-                "heuristics-first (#2490): skipped, model proven convex in %.2f s",
-                time.perf_counter() - t0,
-            )
-            return None
+    # #2490: not on a model the syntactic walker proves convex (``convex_checked``:
+    # the caller, ``Model.solve``, already asked :func:`_heur_first_convex_skip`).
+    if not convex_checked and _heur_first_convex_skip(model, budget, t0):
+        return None
 
     from discopt.solver_tuning import current as _current_tuning_hf
 
