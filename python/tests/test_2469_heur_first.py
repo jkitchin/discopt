@@ -133,6 +133,26 @@ def _small_minlp():
     return m
 
 
+def _settled_heur_first_count() -> int:
+    """``HEUR_FIRST_STATS``'s total once no earlier solve's LP dive is still running.
+
+    ``_ConcurrentLpDive.cancel`` does not wait for the dive (#2595/#2668): its daemon
+    thread finishes on its own and then counts ``lp_dive:<status>``. A dive an earlier
+    test in this worker cancelled can therefore land inside a later test's
+    before/after window and read as a phase that ran. Seen on CI as
+    ``assert 5 == 4`` in ``test_callers_start_or_callback_runs_no_phase``.
+    """
+    import threading
+
+    import discopt.solver as S
+
+    for t in threading.enumerate():
+        if t.name == "discopt-lp-dive":
+            t.join(timeout=60.0)
+            assert not t.is_alive(), "an earlier solve's LP dive did not stop within 60 s"
+    return sum(S.HEUR_FIRST_STATS.values())
+
+
 def test_heur_first_point_is_verified():
     from discopt.solver import _heur_first_point
     from discopt.validation.feasibility import verify_point
@@ -166,7 +186,7 @@ def test_opt_out_runs_no_phase(monkeypatch):
     import discopt.solver as S
 
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
-    before = sum(S.HEUR_FIRST_STATS.values())
+    before = _settled_heur_first_count()
     _small_minlp().solve(time_limit=30)
     assert sum(S.HEUR_FIRST_STATS.values()) == before
 
@@ -248,7 +268,7 @@ def test_skip_convex_check_runs_no_phase(monkeypatch):
     import discopt.solver as S
 
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
-    before = sum(S.HEUR_FIRST_STATS.values())
+    before = _settled_heur_first_count()
     _small_minlp().solve(time_limit=30, skip_convex_check=True)
     assert sum(S.HEUR_FIRST_STATS.values()) == before
 
@@ -322,7 +342,7 @@ def test_deterministic_solve_runs_no_phase_and_repeats_exactly(monkeypatch):
     import discopt.solver as S
 
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
-    before = sum(S.HEUR_FIRST_STATS.values())
+    before = _settled_heur_first_count()
     a = _small_minlp().solve(time_limit=60, deterministic=True)
     b = _small_minlp().solve(time_limit=60, deterministic=True)
     assert sum(S.HEUR_FIRST_STATS.values()) == before
@@ -345,7 +365,7 @@ def test_callers_start_or_callback_runs_no_phase(monkeypatch, case):
         kw["initial_solution"] = {x: np.array([1.0, 1.0, 1.0]), y: 1}
     else:
         kw["cut_callback"] = lambda *a, **k: []
-    before = sum(S.HEUR_FIRST_STATS.values())
+    before = _settled_heur_first_count()
     m.solve(time_limit=30, **kw)
     assert sum(S.HEUR_FIRST_STATS.values()) == before
 
