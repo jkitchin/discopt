@@ -508,6 +508,16 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # #2663: a ``gauss_newton="auto"`` continuous NLP that stalled is re-solved with
+    # the exact Hessian only if at least the NLP's 0.1 s ``max_wall_time`` floor of
+    # the caller's ``time_limit`` is left, so the retry cannot run past the deadline.
+    # The retry gets all of what is left (the recursive ``_solve_continuous`` reads
+    # ``time_limit - elapsed`` itself), never a carved slice -- ``contract``.
+    (
+        "solver.py",
+        "return time_limit - (time.perf_counter() - t_start) >= _GN_AUTO_RETRY_MIN_TIME",
+        "contract",
+    ),
     # The #1654 coefficient-tightening rescue returns the primary unchanged when the
     # caller's ``time_limit`` is spent; this reads it before building the tightened
     # form rather than after, so the build does not run past the deadline. The
