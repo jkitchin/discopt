@@ -1504,11 +1504,12 @@ class SolverTuning:
     a corpus-wide flag ON vs OFF panel. Row in ``docs/dev/flag-retirement-audit.md``."""
 
     hull_homogenize_convex: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_HULL_HOMOGENIZE_CONVEX", default=False)
+        default_factory=lambda: _env_flag("DISCOPT_HULL_HOMOGENIZE_CONVEX", default=True)
     )
     """Give a convex polynomial disjunct row the homogenized perspective too, when the
     hull lowering is not certified convex (``DISCOPT_HULL_HOMOGENIZE_CONVEX``, #2614;
-    bound-changing on the ``"hull"`` route).
+    bound-changing on the ``"hull"`` route; default ON since its 2026-12-19 panel, ``=0``
+    restores the eps-perspective for these rows).
 
     ``hull_exact_perspective`` homogenizes nonconvex polynomial rows only; a convex
     one the cone does not take (``x0^2 + x2^2 - 1.43 x1 <= 1.04``: ``x1`` has no
@@ -1523,19 +1524,16 @@ class SolverTuning:
     nonlinear row or the objective unproven) is redone with those rows homogenized
     (``_homogenized_hull_row``). A lowering certified convex is kept as it is.
 
-    **Default OFF, why.** Panel 1 (the #1858 battery, 78 seeds where it fires) was
-    sound (312 hull solves, 0 wrong optima, 0 bounds past the big-M optimum, every
-    incumbent verified) and broadly helpful (142 -> 150 of 156 certified, wall SGM
-    6.33 -> 3.26 s), but lost seed 114: a NON-polynomial ``exp`` row kept the
-    eps-perspective, whose reciprocal is ``1e8`` (square ``1e16``) when its disjunct
-    is off, so infeasible node LPs there could not be certified.
-    ``hull_lift_nonconvex`` removes that, and with it this flag passed panel 2 (203
-    -> 206 of 208, 0 lost, SGM 4.09 -> 1.97 s) and the GDPlib arm (cert-clean,
-    neutral; the one water_network stall did not involve it and did not reproduce in
-    6 reruns). Both were graduated together and both reverted on review of #2633,
-    because the lift is harmful on competing lifted disjuncts; alone this flag
-    loses seed 114 again. It graduates with a lift that passes, or on a panel that
-    shows the seed-114 loss is not broad. Row in ``docs/dev/flag-retirement-audit.md``."""
+    **Default ON since 2026-12-19 (#2614).** It was held OFF after review of #2633
+    because, without ``hull_lift_nonconvex``, it lost #1858 seed 114 (a non-polynomial
+    ``exp`` row's eps-perspective left node LPs undecided). That loss no longer
+    reproduces: on the 2026-12-19 panel (every corpus item where it fires: 78 battery
+    seeds and GDPlib ``hda``; 60 s, OFF/ON interleaved, 2 reps, big-M reference,
+    every incumbent verified on the declared model) it was cert-clean (316 hull
+    solves, 0 wrong optima, 0 bounds past the reference) and certified 142 -> 154 of
+    158 with 0 lost; wall SGM 6.06 -> 3.02 s, 43 items faster and 2 slower (both
+    still certified). ``hull_lift_nonconvex`` stays OFF. Row in
+    ``docs/dev/flag-retirement-audit.md``."""
 
     hull_exact_perspective: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_HULL_EXACT_PERSPECTIVE", default=True)

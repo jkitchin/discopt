@@ -7,7 +7,8 @@ seed-41 model its ``v / yhat`` reached ``2e8`` and the square ``4e16``, the kern
 node LPs built on those McCormick rows were undecided, and the search spent 40 of its
 94 s on refused exact Farkas checks (743 nodes with the tangent cuts off). Pinned here:
 
-* flag OFF: such a row keeps the eps-perspective (today's lowering);
+* flag OFF (`=0`, the opt-out since it went default ON): such a row keeps the
+  eps-perspective;
 * flag ON, lowering not certified convex: the row is homogenized (no division);
 * flag ON, lowering certified convex: unchanged, and the solve stays on the convex
   route;
@@ -70,15 +71,35 @@ def _nonlinear_rows(low):
     return [c for c in low._constraints if not _is_linear(c.body)]
 
 
-def test_flag_is_default_off(monkeypatch):
-    """Graduated with the lift and reverted with it on review of #2633 (alone it
-    loses #1858 seed 114)."""
+def test_flag_is_default_on(monkeypatch):
+    """Graduated with the lift and reverted with it on review of #2633 (alone it lost
+    #1858 seed 114); graduated alone on its 2026-12-19 panel, where seed 114 no longer
+    regresses. ``=0`` opts out."""
     from discopt.solver_tuning import SolverTuning
 
     monkeypatch.delenv(FLAG, raising=False)
-    assert SolverTuning().hull_homogenize_convex is False
-    monkeypatch.setenv(FLAG, "1")
     assert SolverTuning().hull_homogenize_convex is True
+    monkeypatch.setenv(FLAG, "0")
+    assert SolverTuning().hull_homogenize_convex is False
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [52, pytest.param(114, marks=[pytest.mark.slow, pytest.mark.correctness])],  # 114: ~27 s
+)
+def test_default_hull_certifies_battery_seed(monkeypatch, seed):
+    """The default path (no flag set). Seed 52: with ``=0`` the hull search hits the
+    node budget (1,170 nodes and a 60 s time limit on the panel, bound -2.5705 against
+    the optimum -2.53219); by default it certifies in 7 nodes. Seed 114 is the
+    certification the flag once lost (29 nodes either way on the panel)."""
+    import test_1858_disjunct_rhs as T
+
+    monkeypatch.delenv(FLAG, raising=False)
+    m = T._battery_model(seed, raw=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = m.solve(gdp_method="hull", max_nodes=60, deterministic=True, time_limit=120)
+    assert r.status == "optimal", (r.status, r.node_count, r.bound)
 
 
 @pytest.mark.parametrize("name", list(ROWS))

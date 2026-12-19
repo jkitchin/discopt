@@ -338,8 +338,9 @@ def test_seed41_normalized_twin(method):
     # test had then failed CI on every run. At 20 nodes both pounces give the same
     # incumbent and bound, in ~6 s. big-m and mbigm certify at 7 nodes. Since
     # DISCOPT_KERNEL_UNI_TANGENT_CUTS went default ON (performance-plan.md section
-    # 170) hull certifies at 7 nodes too (bound 0.4583837); with it =0 hull still
-    # stops at the node limit with the 1.24e-4 gap above.
+    # 170) hull certifies at 7 nodes too (bound 0.4583837). Measured 2026-12-19 on
+    # e61f4b3 (#2614): hull certifies in 3 nodes with the tangent cuts on or off, and
+    # in 1 node with DISCOPT_HULL_HOMOGENIZE_CONVEX (default ON since then).
     m = _battery_model(41, raw=False)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
