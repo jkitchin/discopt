@@ -5539,6 +5539,9 @@ def _try_native_spatial_kernel(
     # #1244: the kernel's own frontier minimum until the bound-less fallback
     # below replaces it.
     _native_bound_source = "bnb_tree"
+    # #2666: ``(bound, seconds since t_start)`` when the #933 fallback below supplies
+    # the reported bound; it then also stands as the root bound.
+    _native_fb_root: Optional[tuple[float, float]] = None
     x_incumbent = np.asarray(res["incumbent_x"], dtype=np.float64)
     if obj_val is None:
         x_flat = None
@@ -5767,6 +5770,11 @@ def _try_native_spatial_kernel(
             )
             bound_val = _fb_bound
             _native_bound_source = "root_relaxation"
+            # #2666: proved over ``lb``/``ub``, the box the kernel's root region is,
+            # so it is a root bound; the kernel's own (``-inf``: node 1 never
+            # finished) cannot be. A #2422 clamped rerun is on a smaller box, but
+            # ``_clamped_run_accepted`` keeps only certified runs, never this arm.
+            _native_fb_root = (_fb_bound, time.perf_counter() - t_start)
 
     # #1193: an uncertified exit ends the solve here, so this is the LAST place the
     # incumbent can still be improved — #1153 made the kernel terminal on
@@ -5991,6 +5999,13 @@ def _try_native_spatial_kernel(
     if _root_internal is not None and math.isfinite(float(_root_internal)):
         root_bound_val = sign * (float(_root_internal) + off)
         root_time_val = float(res.get("root_time_s") or 0.0)
+        if obj_val is not None and math.isfinite(obj_val):
+            root_gap_val = abs(obj_val - root_bound_val) / max(1.0, abs(obj_val))
+    elif _native_fb_root is not None:
+        # #2666: the kernel proved no root bound, but the reported bound is the
+        # root-relaxation fallback over the same root box -- a root bound by
+        # ``SolveResult.root_bound``'s definition. Same gap form as above.
+        root_bound_val, root_time_val = _native_fb_root
         if obj_val is not None and math.isfinite(obj_val):
             root_gap_val = abs(obj_val - root_bound_val) / max(1.0, abs(obj_val))
     _result = SolveResult(
@@ -25013,6 +25028,7 @@ def solve_model(
         from discopt.modeling.core import ObjectiveSense as _ObjSenseSC
 
         _rr_bound: Optional[float] = None
+        _rr_root_time: Optional[float] = None
         if model._objective is not None:
             _is_maximize = model._objective.sense == _ObjSenseSC.MAXIMIZE
             # Whatever is genuinely left, and no more. A zero/negative remainder
@@ -25037,6 +25053,7 @@ def solve_model(
                 # minimizes ``-obj`` so a lower bound ``L`` on ``-obj`` gives the
                 # valid upper bound ``-L`` (mirrors the post-search negation).
                 _rr_bound = -_rr_val if _is_maximize else _rr_val
+                _rr_root_time = time.perf_counter() - t_start
         logger.info(
             "time_limit spent before spatial search build (#654) — declining the "
             "search apparatus; reporting the rigorous root-relaxation bound "
@@ -25078,6 +25095,13 @@ def solve_model(
             # exists to express.
             bound_valid=_rr_bound is not None,
             bound_source="root_relaxation" if _rr_bound is not None else None,
+            # #2666: the bound above was proved over ``_root_lb_snapshot`` /
+            # ``_root_ub_snapshot`` -- the root box -- so it IS a root bound under
+            # ``SolveResult.root_bound``'s definition, as on the tree path when the
+            # same fallback is all there is. ``root_gap`` stays None: no incumbent.
+            root_bound=_rr_bound,
+            root_gap=None,
+            root_time=_rr_root_time,
         )
 
     # --- Create PyTreeManager (Rust) ---
@@ -31519,6 +31543,7 @@ def solve_model(
     # this is the whole recovery, and it costs zero additional wall time.
     # ``_admissible_probe_bound`` applies the same box-equality gate the fallback
     # applies, so the two paths cannot disagree about what is sound.
+    _rr_root_fill: Optional[tuple[float, float]] = None
     if _rr_needed:
         _is_maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
         _rr = None
@@ -31542,6 +31567,9 @@ def solve_model(
             # the surfaced bound is rigorous and on the correct side of the
             # incumbent (a maximize upper bound is ``>= obj``).
             _rr_signed = -_rr if _is_maximize else _rr
+            # #2666: proved over the root snapshot box, so a root bound whether or
+            # not it beats the tree's; used below only when the tree proved none.
+            _rr_root_fill = (float(_rr_signed), time.perf_counter() - t_start)
             # Keep the tighter rigorous bound (a MINIMIZE wants the larger lower
             # bound, a MAXIMIZE the smaller upper bound). When the independently
             # rigorous fallback wins, the taint-recovery gate lifts (it may
@@ -31636,6 +31664,14 @@ def solve_model(
         _root_internal = _root_pool_bound
     if _root_internal is not None and np.isfinite(_root_internal):
         root_bound_val = -_root_internal if _is_max else _root_internal
+        if obj_val is not None and np.isfinite(obj_val):
+            root_gap_val = abs(obj_val - root_bound_val) / max(1.0, abs(obj_val))
+    elif _rr_root_fill is not None:
+        # #2666: no root node finished, but the root-relaxation fallback above proved
+        # a bound over the root snapshot box -- a root bound by definition.
+        root_bound_val, _rr_fill_time = _rr_root_fill
+        if _root_time is None:
+            _root_time = _rr_fill_time
         if obj_val is not None and np.isfinite(obj_val):
             root_gap_val = abs(obj_val - root_bound_val) / max(1.0, abs(obj_val))
 
