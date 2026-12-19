@@ -129,6 +129,9 @@ def _eval_linear(expr, refs, val) -> float:
 def _solve(model, flag: str, monkeypatch):
     """Solve with the flag set; returns ``(result, rows added on the solver path)``."""
     monkeypatch.setenv(FLAG, flag)
+    # These models are unconstrained binary polynomials, which the exact Boolean
+    # elimination route solves before the MILP reform; pin the reform route under test.
+    monkeypatch.setenv("DISCOPT_BOOLEAN_ELIMINATION", "0")
     added: list[int] = []
     real = cc.add_milp_cycle_rows
 

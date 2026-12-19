@@ -22034,6 +22034,35 @@ def solve_model(
                 ):
                     _gp_holder.append((float(gp_result.objective), gp_result.x))
 
+    # --- Exact Boolean polynomial by variable elimination (DISCOPT_BOOLEAN_ELIMINATION) ---
+    # A polynomial objective over a box of 0/1 coordinates with no constraint but the
+    # objective-variable row is minimized exactly here, or the pass declines and the
+    # model continues unchanged. Default ON after its section 5 panel (=0 opts out); see
+    # ``discopt/_boolean_elimination.py`` and the flag-retirement audit.
+    if (
+        _solver is None
+        and milp_backend is None
+        and decomposition is None
+        and not _has_bb_callbacks
+        and not _feasibility_callbacks
+        and cut_callback is None
+        # An engine the caller named (a native GDP method, a MILP solver, NLP-B&B,
+        # HiGHS options, lazy rows) is a request this route would not honour.
+        and gdp_method not in NATIVE_GDP_METHODS
+        and gdp_method != "oa"  # the deprecated alias of the MIP-NLP engine
+        and kwargs.get("milp_solver") in (None, "auto")
+        and nlp_bb is None
+        and lazy_constraints is None
+        and highs_options is None
+    ):
+        from discopt import _boolean_elimination
+
+        if _boolean_elimination.boolean_elimination_enabled():
+            _be_result = _boolean_elimination.solve(model, time_limit=float(time_limit))
+            if _be_result is not None:
+                _declare_route(_be_result.algorithm_route or "boolean-elimination")
+                return _be_result
+
     # --- Benders / Lagrangian decomposition: opt-in, structure-exploiting ---
     if decomposition is not None:
         _warn_abs_gap_ignored(f"decomposition={decomposition!r}", abs_gap_tolerance)

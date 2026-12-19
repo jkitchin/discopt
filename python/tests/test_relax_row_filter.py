@@ -387,6 +387,9 @@ def test_row_filter_counter_moves_when_the_branch_opens(monkeypatch):
     # The filter lives in the Python tree's node LP; keep this array model off the
     # native kernel, which has no such LP to doctor (DISCOPT_NATIVE_KERNEL_VECTOR_VARS).
     monkeypatch.setenv("DISCOPT_NATIVE_KERNEL_VECTOR_VARS", "0")
+    # A bilinear objective on a box: the exact Boolean elimination route would solve
+    # it at a vertex before any node LP; pin that route off.
+    monkeypatch.setenv("DISCOPT_BOOLEAN_ELIMINATION", "0")
 
     m = dm.Model("ctl")
     x = m.continuous("x", shape=(2,), lb=0, ub=1)
