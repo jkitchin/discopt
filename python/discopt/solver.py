@@ -34711,6 +34711,25 @@ def _pounce_point_quality(evaluator, x: np.ndarray) -> tuple[float, float]:
     return viol, float(evaluator.evaluate_objective(x))
 
 
+def _pounce_first_solve_iterations(report: Optional[dict]) -> int:
+    """Iterations the whole first POUNCE solve paid for: the #2366 retry's work cap.
+
+    A first solve can be several POUNCE calls (a #1768 mid-path continuation, a
+    gh#884 retry); its published report is then the LAST call's, so its own
+    ``iterations`` log counts only that call. ``record_attempts`` stores the sum
+    over the calls as ``statistics["total_iteration_count"]`` (#1985); prefer it.
+    #2667: counting the published log alone gave the retry 5 iterations after a
+    163 + 5 first solve, so a retry that converges in 18 stopped at its cap and
+    the solve dropped from ``local_optimal`` to ``local_limit``. Returns 0 when
+    the report has neither count (the caller then falls back to the wall cap).
+    """
+    rep = report or {}
+    from_log = len(rep.get("iterations") or []) - 1
+    total = (rep.get("statistics") or {}).get("total_iteration_count")
+    from_total = int(total) if isinstance(total, (int, float)) and total > 0 else 0
+    return max(from_log, from_total, 0)
+
+
 def _pounce_midpath_continuation(
     evaluator, first, solve_nlp_pounce, opts: dict, solve_kwargs: dict, options: Optional[dict]
 ):
@@ -36233,10 +36252,11 @@ def _solve_pounce_route(
         # used to get ``max(first_wall, 0.05 s)`` of wall time, so on a loaded runner
         # the same retry that converges in 26 iterations (the first solve took 49;
         # 0.017 s on a dev machine) ran past its 0.05 s and the result flipped to
-        # ``local_limit`` (PR #2624 CI, test_2366's slab test). Where the first solve
-        # left no iteration log, the wall-clock cap stands.
+        # ``local_limit`` (PR #2624 CI, test_2366's slab test). The count is the
+        # whole first solve's, a #1768 continuation included (#2667). Where the first
+        # solve left no iteration count, the wall-clock cap stands.
         retry_options = dict(options or {})
-        first_iters = len((result.solve_report or {}).get("iterations") or []) - 1
+        first_iters = _pounce_first_solve_iterations(result.solve_report)
         if first_iters > 0:
             retry_budget = _remaining()
             caller_cap = retry_options.get("max_iter")
