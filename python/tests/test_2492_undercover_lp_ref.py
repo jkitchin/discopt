@@ -184,8 +184,8 @@ def test_fbbt_from_rejects_a_wrong_length_box():
 
 def test_heur_first_runs_lp_only_undercover_first(lp_ref_on, monkeypatch):
     """With the flag on, the heuristics-first phase calls undercover with
-    ``lp_reference="only"`` before anything else, and the later undercover slot
-    with ``lp_reference="off"``."""
+    ``lp_reference="only"`` before the schedule (right after the locks pre-slot,
+    #2492), and the later undercover slot with ``lp_reference="off"``."""
     import discopt.solver as SV
 
     calls: list[tuple[str, dict]] = []
@@ -202,11 +202,13 @@ def test_heur_first_runs_lp_only_undercover_first(lp_ref_on, monkeypatch):
         monkeypatch.setattr(H, name, fake(name))
     monkeypatch.setattr(H, "nonconvex_pump", fake("nonconvex_pump"))
     monkeypatch.setattr(H, "round_and_fix", fake("round_and_fix"))
+    monkeypatch.setattr(H, "locks", fake("locks"))
     # The pre-phase runs only on the general schedule (#2491): a class schedule
     # keeps its own finders first. ex1224 is nonconvex and on the general one.
     m = from_nl(str(DATA / "ex1224.nl"))
     assert SV._heur_first_base_schedule(m) is SV._HEUR_FIRST_SCHEDULE
     SV._heur_first_point(m, time_limit=30.0)
-    assert calls[0] == ("undercover", {"lp_reference": "only"})
-    later = [kw for nm, kw in calls[1:] if nm == "undercover"]
+    assert calls[0][0] == "locks"
+    assert calls[1] == ("undercover", {"lp_reference": "only"})
+    later = [kw for nm, kw in calls[2:] if nm == "undercover"]
     assert later == [{"lp_reference": "off"}]

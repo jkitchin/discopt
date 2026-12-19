@@ -51,12 +51,13 @@ def test_phase_records_a_wall_per_heuristic_run(monkeypatch):
 
 def _phase_names(S):
     # Every name the phase can call: the schedule (with the LP pump inserted by
-    # ``_heur_first_schedule``), the static table, and undercover's LP-reference
-    # pre-slot. Stubbing only the static table let the real LP pump run.
+    # ``_heur_first_schedule``), the static table, and the pre-start slots (locks,
+    # #2492, and undercover's LP reference). Stubbing only the static table let the
+    # real LP pump run.
     return (
         {n for n, _ in S._heur_first_schedule()}
         | {n for n, _ in S._HEUR_FIRST_SCHEDULE}
-        | {"undercover"}
+        | {"locks", "undercover"}
     )
 
 

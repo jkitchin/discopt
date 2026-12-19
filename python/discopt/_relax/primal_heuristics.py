@@ -2482,7 +2482,7 @@ def subnlp(
             if _subnlp_dag_refute_enabled():
                 dag_s = _SUBNLP_DAG_FBBT_MAX_S
                 if time_budget is not None and time_budget > 0.0:
-                    dag_s = min(dag_s, 0.25 * float(time_budget))
+                    dag_s = min(_SUBNLP_DAG_FBBT_MAX_S, 0.25 * float(time_budget))
                 if _refuted_by_dag_fbbt(model, int_mask, x0, lb_orig, ub_orig, dag_s):
                     outcome["refuted"] = "dag_fbbt"
                     return None
