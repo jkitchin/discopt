@@ -37,16 +37,6 @@ The release procedure that produces these entries is documented in
   incumbent-cutoff OBBT phase no longer runs in an iteration whose gap is already closed
   (`DISCOPT_PERIODIC_OBBT_GAP_GATE=0`). The 0.17.0 known issue is resolved, and the xfail
   on `test_maxmineig2_is_certified_at_its_optimum` is removed.
-- **The incremental McCormick re-verify returned a bound without the objective's
-  constant, and crashed on a node LP widened by a pool extension (#2649).** When a warm
-  node LP says `infeasible` without a certified ray, the relaxer re-solves an
-  equilibrated copy. An `optimal` re-solve returned its value as the node's lower bound
-  without the relaxation's objective offset, so a model whose objective has a negative
-  constant got a bound above the true box minimum (constant -100: 2.67 against -96).
-  The re-solve also passed the structure's objective unpadded, which did not broadcast
-  against the columns a #1941 `PoolColumnExtension` appends (a `ValueError` out of the
-  node engine). Both are fixed; the appended columns get zero cost, as in the warm
-  solve.
 - **The native spatial kernel no longer declares a root infeasible when its LP is empty
   only within the feasibility tolerance (#2649).** `maxmineig2` is infeasible in exact
   arithmetic and feasible to ~1e-8; after root OBBT the kernel's root LP was empty by
@@ -72,6 +62,16 @@ The release procedure that produces these entries is documented in
   known issue did not return without `time_limit`. Each independent block of a form now
   gets its own tangent (`DISCOPT_KERNEL_CONVEX_CUT_SPLIT`, default ON, `=0` restores the
   old cuts), and that model is certified at the root in about 3 s.
+- **The Python spatial tree's infeasibility re-verify no longer crashes on a
+  pool-extended node LP, and its recovered bound keeps the objective offset (#2660).**
+  When `DISCOPT_INCREMENTAL_POOL_EXTEND` widened the node LP, the re-verify passed the
+  unpadded objective to the equilibration and raised `ValueError: operands could not be
+  broadcast` (reached from `debug=` and `node_callback` solves). The objective is now
+  padded with zeros for the extension columns. The same path also dropped the
+  relaxation's constant objective offset when equilibration recovered a feasible point,
+  so a model with a negative constant in its objective could get a lower bound above the
+  LP optimum; the offset is now added back. The issue's pooling model solves to 402.028
+  in 13 nodes, as with the extension off.
 
 ## [0.17.0] - 2026-12-19
 

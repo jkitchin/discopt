@@ -1505,10 +1505,9 @@ class MccormickLPRelaxer:
         # #1520: no except. ``equilibrate_relaxation_lp`` is an exact numpy rescale and
         # ``solve_assembled_full`` declines by status (``"other"`` -> ``None`` below).
         bl = [(float(bounds[i, 0]), float(bounds[i, 1])) for i in range(bounds.shape[0])]
-        # A ``PoolColumnExtension`` (#1941) appends columns past ``inc.ncol``; they
-        # carry no objective cost, as in ``solve_assembled_full``'s own padding.
-        # Unpadded, ``inc.c`` did not broadcast against the wider node matrix (#2649:
-        # a ValueError out of the node engine, on test_1656's presolve-off model).
+        # #2660: ``A`` may be wider than ``inc.c`` when a ``PoolColumnExtension``
+        # appended columns; they carry no objective cost, exactly as in
+        # ``solve_assembled_full``. Without the pad the equilibration crashed.
         c_full = np.asarray(inc.c, dtype=np.float64)
         if a_csr.shape[1] > c_full.size:
             c_full = np.concatenate([c_full, np.zeros(a_csr.shape[1] - c_full.size)])
@@ -1538,14 +1537,13 @@ class MccormickLPRelaxer:
             # equilibrated basis has different scaling, so don't carry it as a warm
             # start (the ``nrows`` guard would reject it anyway).
             x_orig = (np.asarray(x_s, dtype=np.float64) * col_scale)[: self._n_orig]
-            # ``c_override`` solves carry no objective offset (they are surrogates
-            # elsewhere); this one is the node's bound, so add it back as every other
-            # bound exit does. Without it, a model whose objective has a constant -100
-            # got 2.67 here for a box whose true minimum is -96 (#2649).
+            # #2660: ``c_override`` makes ``solve_assembled_full`` drop the objective
+            # offset, so add it back here. Equilibration leaves the optimal value
+            # unchanged, so ``bound + obj_offset`` is the relaxation's ``c·x +
+            # obj_offset`` that every other path returns. Without it a negative
+            # offset yielded a lower bound above the LP optimum (unsound).
             return MccormickLPResult(
-                status="optimal",
-                lower_bound=float(bound) + float(getattr(inc, "obj_offset", 0.0) or 0.0),
-                x=x_orig,
+                status="optimal", lower_bound=float(bound) + float(inc.obj_offset), x=x_orig
             )
         return None
 
