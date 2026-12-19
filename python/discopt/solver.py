@@ -12160,7 +12160,14 @@ def _format_bad_bound_entries(
             continue
         lb_flat = np.asarray(flat_lb[offset : offset + v.size], dtype=np.float64)
         ub_flat = np.asarray(flat_ub[offset : offset + v.size], dtype=np.float64)
-        for j in range(v.size):
+        # Only the scalars with a large or non-finite side can be reported; find them
+        # with one vectorized test instead of a Python loop over every column (the loop
+        # cost ~30 ms per solve on a 97k-column LP).
+        with np.errstate(invalid="ignore"):
+            maybe = ~(np.abs(lb_flat) <= _BOUND_WARN_THRESHOLD) | ~(
+                np.abs(ub_flat) <= _BOUND_WARN_THRESHOLD
+            )
+        for j in np.flatnonzero(maybe).tolist():
             lo, hi = float(lb_flat[j]), float(ub_flat[j])
             lo_bad = (not np.isfinite(lo) or abs(lo) > _BOUND_WARN_THRESHOLD) and (
                 vi,
