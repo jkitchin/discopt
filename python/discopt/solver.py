@@ -5354,6 +5354,10 @@ def _try_native_spatial_kernel(
     _cut_rounds = _kernel_convex_cut_rounds()
     if _cut_rounds is not None:
         solve_kwargs["cut_rounds_root"], solve_kwargs["cut_rounds_node"] = _cut_rounds
+        # #2651: one tangent per separable block of a form (default ON since its
+        # panel; ``=0`` opts out; see the helper).
+        if _kernel_convex_cut_split():
+            solve_kwargs["cut_split_forms"] = True
     # Tangent cuts of the univariate atoms at the LP point (default ON, =0 opts
     # out; see the helper).
     _uni_rounds = _kernel_uni_tangent_cut_rounds()
@@ -15826,6 +15830,46 @@ def _kernel_convex_cut_rounds() -> Optional[tuple[int, int]]:
     root = max(0, int(os.environ.get("DISCOPT_KERNEL_CUT_ROUNDS_ROOT", "30") or 0))
     node = max(0, int(os.environ.get("DISCOPT_KERNEL_CUT_ROUNDS_NODE", "3") or 0))
     return root, node
+
+
+def _kernel_convex_cut_split() -> bool:
+    """#2651: ``DISCOPT_KERNEL_CONVEX_CUT_SPLIT`` -- separate each separable block of
+    a certified convex quadratic form on its own (``SpatialTreeConfig::cut_split_forms``,
+    ``detect_convex_quad_forms`` in ``crates/discopt-core/src/bnb/convex_quad_cuts.rs``),
+    a single variable included, instead of one aggregated tangent of the whole form;
+    a round's cut cap then counts restrictions, not blocks (``truncate_by_group``).
+    Read only when ``DISCOPT_KERNEL_CONVEX_CUTS`` is on.
+
+    Bound-changing: per round, one tangent per block, whose sum is the whole form's
+    tangent at the same point, so the LP is at least as tight. Soundness: a block's
+    tangent holds at every feasible point on its own (the block's ``Q`` is certified
+    positive semidefinite by the same Rump test, and rounding goes outward over the
+    global box as for a whole form). A restriction over more than ``MAX_FORM_DIM``
+    variables is not split (the size envelope #1962 was measured on).
+
+    Why: on ``sum_i (x_i - t_i)^2`` (100 terms) the aggregated tangent is Kelley's
+    method in 100 dimensions; most terms cost nothing at the LP point, the round
+    stalls, and ``Model.solve`` without a time limit did not return (#2651). Split,
+    the kernel root goes 2.88674 -> 3.074116 (optimum 3.0741188) in 9 rounds and
+    certifies in 1 node, 2.8 s.
+
+    **Graduated default ON** (``=0`` opts out), section 5 panels, 30 s, interleaved,
+    every incumbent ``verify_point``-ed: (1) ``issue1944_rlt_panel.py --with-corpus``,
+    272 instances, 1,632 checks, 0 problems; the split changes the forms on 39,
+    nodes 2,817 -> 2,693, geometric wall ratio 0.993, no certificate gained or lost.
+    (2) the 138 further MINLPLib instances (<= 2,000 variables) whose detected forms
+    the split changes, ``scip_parity_panel.py``: 563 checks, 0 problems, total wall
+    2,127.5 -> 2,113.1 s. Re-run 3x: kall_circlesrectangles_c1r13 certifies 3/3
+    (0/3 off); bounds rise on eq6_1 (-28.5 -> 2.6), ex8_4_2 (0.20 -> 0.33), tspn15
+    (254 -> 265), kall_circlesrectangles_c6r29 (0 -> 1.72). Reproducible losses: the
+    30 s bound of waterno2_04 (~52 -> 45.3), waterno2_06 (~15.5 -> ~10) and
+    p_ball_10b_5p_4d_m (~58.5 -> ~53), where more rounds stop stalling and cost
+    nodes; nvs05 certifies in both but 8.4 -> 14.4 s (its ON trajectory starts an
+    ALNS hook the OFF one never runs). ``performance-plan.md`` section 176.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_CONVEX_CUT_SPLIT", default=True)
 
 
 def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:

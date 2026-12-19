@@ -24286,3 +24286,80 @@ HiGHS's), FBBT in place of OBBT (515 decades looser), exact signed-square propag
 (above), and one-flip leaf repair (175.3). SCIP gets these points from its sub-NLP at
 nodes 7-23 of an ordinary tree, so what remains untested is the main B&B tree itself
 reaching integral nodes within 30 s, rather than the dive.
+
+## 176. #2651: separable convex forms in the native kernel (2026-12-19)
+
+Goal: the kernel certifies `min sum_i (x_i - t_i)^2` (100 terms, `x_i + x_{i+1} >= -2`,
+one `sin` row), which the Python tree certifies in 5 nodes and on which `Model.solve`
+without a time limit did not return. Measured on `5013667` plus this change; scripts and
+run data in the session scratchpad, not committed.
+
+### 176.1 Where the bound went
+
+- The #1962 separator registered the whole objective as one certified form and added
+  one aggregated tangent per round. At the root, a forced trace of the loop: the LP
+  point violated the form by 64.9, the round's cut raised the LP objective by 2e-8,
+  the stall test (`1e-6` relative) ended the loop, and the root stayed at 2.88674
+  (optimum 3.0741188).
+- The `sin` row is not the gap: the convex QP with `sin(x0)` relaxed to `<= M` has
+  the same optimum for every `M` from 1 to 100.
+- Why a violated cut moves nothing: at the LP point most `w_i` are 0 and the LP can
+  move those `x_i` at no cost; only the few terms the chain rows bind carry the
+  objective. The aggregated tangent is dominated by the free terms.
+
+### 176.2 Entry experiment (the issue's kill criterion)
+
+Per-block tangents (one form per square), kernel root, `uni` tangents off:
+
+| cut cap per round | root rounds kept | root bound |
+|---|---|---|
+| 50 cuts (the #1962 cap) | 1 (stalled, +3e-8) | 2.88674 |
+| 100 cuts / one restriction | 9 | 3.074116 |
+
+The 50 most violated block tangents were all on free terms. With the cap counting
+restrictions (the blocks of one form stand or fall together), the root reaches 7e-7
+relative of the optimum in 9 rounds: inside the kill criterion (1e-4 in 30 rounds).
+Hypothesis confirmed, with the cap as the second half of the cause.
+
+### 176.3 The change
+
+`DISCOPT_KERNEL_CONVEX_CUT_SPLIT` (`SpatialTreeConfig::cut_split_forms`): each
+restriction's quadratic lifted columns are grouped by the connected components of the
+graph that joins two columns sharing a variable, and every block is certified (same
+Rump test) and registered as its own form, one variable included; `truncate_by_group`
+caps a round by restrictions. With the flag off every form is its own group and the
+order is the old one. A restriction over more than `MAX_FORM_DIM` (300) variables is
+left whole. The issue's model: optimal in 1 node, 2.8 s (OFF: `time_limit` at 30 s,
+3,747 nodes, bound 2.9949).
+
+### 176.4 Panels (30 s, interleaved, every incumbent `verify_point`-ed)
+
+1. `issue1944_rlt_panel.py --with-corpus`, 272 instances: 1,632 checks, 0 problems.
+   The split changes the detected forms on 39; nodes 2,817 -> 2,693, wall 67.0 ->
+   68.9 s, geometric ratio 0.993; no certificate gained or lost.
+2. A detection-only screen over the 1,420 MINLPLib instances with at most 2,000
+   variables (spec built from the parsed model, split off vs on) finds the forms
+   changed on 155; the 138 not in panel 1 ran in `scip_parity_panel.py`
+   (`--arms off,on`): 563 checks, 0 problems (no bound past an `=opt=`, no wrong
+   optimum, every incumbent verified), total wall 2,127.5 -> 2,113.1 s; on the 75
+   both certify, nodes 51,408 -> 64,002 at geometric wall ratio 0.99. The screen
+   misses 22 of panel 1's 39 (`Model.solve` reformulates before the kernel), so it is
+   a lower bound on where the split fires.
+3. The 18 movers re-run 3 more times, interleaved:
+   - gained: kall_circlesrectangles_c1r13 certifies 3/3 at ~14 s (0/3 off);
+   - bounds up: eq6_1 -28.5 -> 2.6, ex8_4_2 0.20 -> 0.33, tspn15 254 -> 265,
+     kall_circlesrectangles_c6r29 0 -> 1.72;
+   - bounds down: waterno2_04 ~52 -> 45.3, waterno2_06 ~15.5 -> ~10,
+     p_ball_10b_5p_4d_m ~58.5 -> ~53. On waterno2_04 the rounds stop stalling: cut
+     rounds 207 -> 1,019, cuts 508 -> 4,096, node LP time equal (11.7 s), nodes
+     951 -> 649;
+   - nvs05 certifies in both, 8.4 -> 14.4 s: the ON trajectory starts an ALNS hook
+     (4.0 s, 2 kernel sub-solves) the OFF one never runs; node LP 1.9 -> 3.6 s;
+   - noise: p_ball_10b_5p_3d_m sits at the 30 s edge (2/3 off, 1/3 on, both arms
+     certify in 28-30 s), polygon75 reports no root bound in some reps of both arms.
+
+Verdict: cert-clean; not broadly harmful (aggregates neutral, certificates gained and
+none reproducibly lost), with the narrow losses above. **Graduated default ON**, `=0`
+opts out. Open: the node rounds' stall rule (`1e-6` relative) lets block cuts keep a
+node in the loop for small gains (waterno2); a per-node progress rule measured over
+this population is the next lever, not part of #2651.
