@@ -366,6 +366,10 @@ def test_in_loop_incumbent_obbt_deadline_never_exceeds_time_limit(monkeypatch):
         return orig(*args, **kwargs)
 
     monkeypatch.setattr(ob, "obbt_tighten_root", _spy)
+    # On ex1222 the seed already closes the gap against the probe's root bound, so
+    # since #2649 the kernel skips its incumbent-cutoff OBBT; keep it running so
+    # there is a deadline to check.
+    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE", "0")
     nl = Path(__file__).parent / "data" / "minlplib_nl" / "ex1222.nl"
     m = dm.from_nl(str(nl))
     T = 3.0

@@ -16,6 +16,7 @@ cost the certificate (measured on MINLPLib ``maxmineig2``, optimum 0.3955068972)
 
 from __future__ import annotations
 
+import logging
 import os
 
 import discopt.modeling as dm
@@ -123,24 +124,62 @@ def test_repair_still_repairs_the_solvers_own_residual_in_the_box():
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_maxmineig2_is_certified_at_its_optimum():
+@pytest.mark.parametrize("route", ["kernel", "python"])
+def test_maxmineig2_is_certified_at_its_optimum(route, caplog, monkeypatch):
     """The instance the defect was measured on; either fix alone leaves it
-    ``feasible`` at 0.39617 with gap 1.7e-3."""
+    ``feasible`` at 0.39617 with gap 1.7e-3.
+
+    #2649: since #2593 root OBBT tightens this box, which is infeasible in exact
+    arithmetic and feasible to ~1e-8. Two routes failed on it:
+
+    * ``kernel`` (the default): the native kernel's root LP is empty only within
+      the feasibility tolerance, its Farkas ray certified, and the kernel reported
+      the root infeasible and handed the solve to the Python tree. The kernel's
+      tolerance-robust Farkas rule bounds that root instead; the seed already meets
+      the gap against the probe's root bound, so the cutoff OBBT is not launched.
+    * ``python`` (kernel off): every seed the NLP-relaxation pump solved over the
+      tightened box ended at 0.697 or worse (``feasible`` at the 60 s limit). The
+      pump's pre-OBBT seed supplies the optimum, the root gap closes, and the
+      incumbent-cutoff OBBT is not launched after it."""
+    import discopt._relax.obbt as obbt_mod
+    import discopt.solver as S
     from discopt.modeling.core import from_nl
 
+    if route == "python":
+        monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+        S.PUMP_PRE_OBBT_STATS.clear()
+    cutoff_calls = []
+    _orig_obbt = obbt_mod.obbt_tighten_root
+
+    def _spy(*a, **k):
+        if k.get("incumbent_cutoff") is not None:
+            cutoff_calls.append(k["incumbent_cutoff"])
+        return _orig_obbt(*a, **k)
+
+    monkeypatch.setattr(obbt_mod, "obbt_tighten_root", _spy)
     m = from_nl(os.path.join(_DATA, "maxmineig2_box.nl"))
-    r = m.solve(time_limit=60)
+    with caplog.at_level(logging.INFO, logger="discopt.solver"):
+        r = m.solve(time_limit=60)
+    msgs = [rec.getMessage() for rec in caplog.records]
+    if route == "kernel":
+        assert not any("root LP infeasible" in t for t in msgs), "kernel fathomed its root"
+        assert any("native spatial kernel (#764) exited optimal" in t for t in msgs), msgs[-5:]
+    else:
+        assert any("pump (pre-OBBT box) found incumbent" in t for t in msgs), (
+            "the pre-OBBT seed did not supply an incumbent"
+        )
+        # Started from the pre-OBBT box's own LP point, which does not depend on how
+        # far the time-boxed root OBBT got (from the tightened root's LP point the
+        # seed ended at 0.697 or 0.526 when OBBT got less far), and budgeted by
+        # iterations, not a 3 s wall cap a loaded worker misses.
+        assert S.PUMP_PRE_OBBT_STATS["pre_box_lp_start"] == 1, dict(S.PUMP_PRE_OBBT_STATS)
+    assert cutoff_calls == [], cutoff_calls
     ref = 0.3955068972
     tol = 1e-6 + 1e-4 * abs(ref)
     # Soundness holds on every run: no bound above the optimum, no incumbent below it.
     assert r.bound is None or r.bound <= ref + tol, r.bound
     assert r.objective is None or r.objective >= ref - tol, r.objective
-    if not (r.status == "optimal" and r.gap_certified):
-        # #2649: since #2593 the root OBBT box sends the pump to a worse basin, so the
-        # certificate now takes ~19 s idle and can miss 60 s under CI load. That is a
-        # speed regression, not a wrong answer (the asserts above still gate that).
-        # Remove this xfail with #2649's fix.
-        pytest.xfail(f"#2649: not certified in 60 s ({r.status}, obj={r.objective})")
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.gap, r.objective)
     assert r.objective is not None
     assert abs(r.objective - ref) <= tol, r.objective
     assert r.bound is not None and r.bound <= r.objective + 1e-9

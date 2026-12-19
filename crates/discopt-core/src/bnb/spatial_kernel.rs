@@ -1278,6 +1278,207 @@ fn solve_node_lp(
     (sol, n_solves, n_pivots, outcome)
 }
 
+/// Relative widening a Farkas fathom must survive (#2649, the kernel port of #2581's
+/// `milp_simplex._FARKAS_ROBUST_TOL`; the measurement that bracketed the value is
+/// recorded there): above the tightening round-off that empties MINLPLib
+/// `maxmineig2`'s node LPs (margin ~5e-9), well below the scale at which genuine
+/// fathoms are lost (1e-6 cost `ann_fermentation_exp` its certificate).
+pub(crate) const FARKAS_ROBUST_TOL: f64 = 1e-8;
+
+/// `DISCOPT_FARKAS_ROBUST_MARGIN` -- the switch the Python LP path reads for the
+/// same rule (#2581), so one opt-out restores exact-box verdicts on both. Default
+/// ON; `0`/`false`/`no`/`off` (case-insensitive) is off, as in Python. Read once.
+///
+/// Kept as an opt-out for A/B only (CLAUDE.md §5). The kernel applies it at the
+/// root only (see [`solve_spatial_node_tol`]). The ON arm fathoms a root in
+/// strictly fewer cases than the OFF arm (a ray that proves the widened box empty
+/// proves the exact box empty too), and the bound it gives a root it no longer
+/// fathoms comes from a relaxation of a superset of the root box, so it adds no
+/// false bound.
+pub(crate) fn farkas_robust_margin_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_FARKAS_ROBUST_MARGIN") {
+        Err(_) => true,
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+    })
+}
+
+/// `v` moved outward by `tol * max(1, |v|)`, unless it is an open (`|v| >= 1e20`)
+/// sentinel side, which stays as it is. `sign` is `-1` for a lower bound, `+1` for
+/// an upper bound.
+fn pad_bound(v: f64, sign: f64, tol: f64) -> f64 {
+    if !v.is_finite() || v.abs() >= LP_SENTINEL {
+        v
+    } else {
+        v + sign * tol * v.abs().max(1.0)
+    }
+}
+
+/// The standard-form box a kernel Farkas fathom must prove empty (#2649): every
+/// finite structural bound padded by its own magnitude, and every row's slack
+/// (the last `m` columns of `[A | I]`) padded by `tol * max(1, |b_r|)` on both
+/// sides -- the twin of `milp_simplex._farkas_widened_box`. Each bound is padded by
+/// ITS OWN magnitude, so a `1e20` sentinel on one side never widens the other.
+fn farkas_widened_std_box(lp: &AssembledLp, tol: f64) -> (Vec<f64>, Vec<f64>) {
+    let n_struct = lp.n_total - lp.m;
+    let mut wl = lp.l.clone();
+    let mut wu = lp.u.clone();
+    for j in 0..n_struct {
+        wl[j] = pad_bound(lp.l[j], -1.0, tol);
+        wu[j] = pad_bound(lp.u[j], 1.0, tol);
+    }
+    for r in 0..lp.m {
+        let j = n_struct + r;
+        let pad = tol * lp.b[r].abs().max(1.0);
+        wl[j] = lp.l[j] - pad;
+        if lp.u[j] < LP_SENTINEL {
+            wu[j] = lp.u[j] + pad;
+        }
+    }
+    (wl, wu)
+}
+
+/// Whether `sol`'s Farkas ray proves `lp`'s box empty beyond the feasibility
+/// tolerance, i.e. on [`farkas_widened_std_box`]. The floating-point rungs only
+/// (raw, then the #1355 noise cleanup): each is a sound proof or a refusal.
+fn ray_robustly_certifies(sol: &crate::lp::simplex::LpSolve, lp: &AssembledLp) -> bool {
+    let (wl, wu) = farkas_widened_std_box(lp, FARKAS_ROBUST_TOL);
+    crate::lp::simplex::primal::farkas_ray_certifies_cols_float(
+        &sol.dual, &lp.sp, lp.n_total, lp.m, &lp.b, &wl, &wu,
+    )
+}
+
+/// The verdict for a node LP that came back `Infeasible` (#2649, the kernel port of
+/// #2581).
+///
+/// A verified Farkas ray proves the EXACT node polytope empty. That is a proof about
+/// the model only if the node box and the rows hold every point the solver accepts
+/// as feasible, and they hold them only up to the tightening passes' round-off and
+/// the feasibility tolerance. Measured on MINLPLib `maxmineig2` (infeasible in exact
+/// arithmetic -- two rows sum to `x199 <= 0` while `x199 >= 1.09e-8` -- and
+/// optimal at 0.3955068972 to 1e-8): after root OBBT the kernel's root LP is empty
+/// by ~1e-8 (HiGHS calls it optimal at 0.3955058 at its 1e-7 tolerance and
+/// infeasible at 1e-9), the ray certified, the root was fathomed, and the solve
+/// left the kernel for the Python tree, which since #2581 applies this rule.
+///
+/// * The ray also proves the widened box ([`farkas_widened_std_box`]) empty: the
+///   verdict stands.
+/// * It proves only the exact box empty: re-solve the same rows over that widened
+///   box (structural bounds and row slacks padded). It contains the node
+///   polytope, so an `Optimal` re-solve's safe bound is a valid (weaker) bound for
+///   the node; its x is clipped into the node box. A re-solve that is `Infeasible`
+///   with a ray that proves the widened box empty leaves the node empty. Anything
+///   else is `Numerical`: the LP decided nothing, and the tree branches the node
+///   (#927) instead of pruning it. (The Python `_resolve_tolerance_widened` pads
+///   only the column box; padding it alone was measured inconclusive on
+///   maxmineig2 once the kernel presolve had run, because the gap is in the rows.)
+///
+/// Returns the solve to report, its bound, the extra LP solves and pivots, and
+/// whether the returned x/basis belong to the node LP (`false` for the widened one).
+fn tolerance_robust_verdict(
+    spec: &SpatialKernelSpec,
+    lo: &[f64],
+    hi: &[f64],
+    lp: &AssembledLp,
+    sol: crate::lp::simplex::LpSolve,
+    opts: &SimplexOptions,
+) -> (crate::lp::simplex::LpSolve, f64, usize, usize, bool) {
+    use crate::profile::{incr, Ctr};
+    if ray_robustly_certifies(&sol, lp) {
+        incr(Ctr::NodeLpFarkasRobust);
+        return (sol, f64::NEG_INFINITY, 0, 0, true);
+    }
+    incr(Ctr::NodeLpFarkasWithinTol);
+    // Re-solve the SAME rows over the box the ray failed to prove empty: the
+    // structural bounds and the row slacks both padded (`farkas_widened_std_box`).
+    // Padding the column box alone (and re-assembling) left a gap that lives in the
+    // rows unresolved: on maxmineig2 after the kernel presolve two rows still summed
+    // to `x199 <= 0` against `x199 >= 9e-10` and the re-solve stayed empty. Same rows
+    // with looser bounds is a superset of the node polytope, so its bound is valid.
+    let (wl, wu) = farkas_widened_std_box(lp, FARKAS_ROBUST_TOL);
+    let mut wc = spec.c.clone();
+    wc.resize(lp.n_total, 0.0);
+    let certifies = |w: &crate::lp::simplex::LpSolve| {
+        crate::lp::simplex::primal::farkas_ray_certifies_cols_float(
+            &w.dual, &lp.sp, lp.n_total, lp.m, &lp.b, &wl, &wu,
+        )
+    };
+    let decided = |w: &crate::lp::simplex::LpSolve| match w.status {
+        LpStatus::Optimal => true,
+        LpStatus::Infeasible => certifies(w),
+        _ => false,
+    };
+    let solve_from = |cold: Option<&crate::lp::basis::Basis>| {
+        solve_node_lp(
+            &lp.sp,
+            lp.m,
+            lp.n_total,
+            &wc,
+            &wl,
+            &wu,
+            &lp.b,
+            cold,
+            cold.is_some(),
+            opts,
+            false,
+        )
+    };
+    let slack = cold_dual_start_basis(&wc, &wl, &wu, lp.m, lp.n_total);
+    // The node's own start first (cold dual when the node used it), then the other
+    // one if that decided nothing: measured on maxmineig2 after the kernel presolve,
+    // the scaled primal start left the widened root undecided where the slack-basis
+    // dual start bounds it.
+    let first = if opts.cold_dual_start {
+        slack.as_ref()
+    } else {
+        None
+    };
+    let (mut wide, mut solves, mut pivots, _) = solve_from(first);
+    if !decided(&wide) {
+        let second = if first.is_some() {
+            None
+        } else {
+            slack.as_ref()
+        };
+        if first.is_some() || second.is_some() {
+            let (w2, s2, p2, _) = solve_from(second);
+            solves += s2;
+            pivots += p2;
+            if decided(&w2) {
+                wide = w2;
+            }
+        }
+    }
+    match wide.status {
+        LpStatus::Optimal => {
+            let wbound = node_safe_bound(&wide, &lp.sp, lp.m, lp.n_total, &wc, &wl, &wu, &lp.b);
+            incr(Ctr::NodeLpTolWidenBounded);
+            let mut wide = wide;
+            for (j, xj) in wide.x.iter_mut().enumerate().take(spec.n_cols) {
+                *xj = xj.clamp(lo[j], hi[j]);
+            }
+            (wide, wbound, solves, pivots, false)
+        }
+        LpStatus::Infeasible if certifies(&wide) => {
+            // Empty on the widened box itself, a superset of the node box. The node
+            // LP's own ray (an exact proof over its own rows) is the one reported, so
+            // a consumer of the ray (the #2142 dual proof) reads the node LP's layout.
+            incr(Ctr::NodeLpTolWidenInfeasible);
+            (sol, f64::NEG_INFINITY, solves, pivots, true)
+        }
+        _ => {
+            incr(Ctr::NodeLpTolWidenInconclusive);
+            let mut sol = sol;
+            sol.status = LpStatus::Numerical;
+            sol.dual = Vec::new();
+            (sol, f64::NEG_INFINITY, solves, pivots, true)
+        }
+    }
+}
+
 /// Run one native spatial node over the box `(lo, hi)` (length `n_cols`): assemble,
 /// solve the relaxation, and — if `run_obbt` and candidates exist — run the in-kernel
 /// OBBT sweep warm-started from the node's optimal basis.
@@ -1332,6 +1533,34 @@ pub fn solve_spatial_node_with_cuts(
     warm: Option<&crate::lp::basis::Basis>,
     cuts: &[FixedRow],
     slack_retry: bool,
+) -> SpatialNodeResult {
+    solve_spatial_node_tol(spec, lo, hi, run_obbt, opts, warm, cuts, slack_retry, false)
+}
+
+/// [`solve_spatial_node_with_cuts`] with the tolerance-robust Farkas verdict
+/// ([`tolerance_robust_verdict`], #2649) applied when `tol_robust` is set and
+/// `DISCOPT_FARKAS_ROBUST_MARGIN` is on.
+///
+/// The tree sets `tol_robust` at the ROOT only. There a Farkas fathom of a node
+/// empty only within the feasibility tolerance declares the whole problem
+/// infeasible: measured on maxmineig2, the kernel exited `root LP infeasible` and
+/// handed the solve to the Python tree. Below the root the rule was measured
+/// harmful: on `gdp_cstr/cstr_nt5_bigm_0006` at `gap_tolerance=1e-6`, 679 of 1393
+/// node LPs were empty only within 1e-8; bounding them over the widened box put
+/// their bounds ~2e-6 relative below the incumbent, and the solve went from
+/// certified in 7.2 s to the 120 s limit (still 374 such nodes with an absolute
+/// 1e-8 row pad). Exact verdicts below the root are the kernel's established rule.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_spatial_node_tol(
+    spec: &SpatialKernelSpec,
+    lo: &[f64],
+    hi: &[f64],
+    run_obbt: bool,
+    opts: &SimplexOptions,
+    warm: Option<&crate::lp::basis::Basis>,
+    cuts: &[FixedRow],
+    slack_retry: bool,
+    tol_robust: bool,
 ) -> SpatialNodeResult {
     let lp = assemble_node_lp_with_cuts(spec, lo, hi, cuts);
     // Objective padded with zeros over the slack columns.
@@ -1407,8 +1636,29 @@ pub fn solve_spatial_node_with_cuts(
         (sol, bound)
     };
 
+    // #2649: an `Infeasible` verdict fathoms only when its ray proves the box empty
+    // beyond the feasibility tolerance (see `tolerance_robust_verdict`). The
+    // widened re-solve's x and basis stand in for the node's (the OBBT sweep below
+    // reads them only when the result is `Optimal`).
+    let (sol, bound, x_over_node) =
+        if tol_robust && sol.status == LpStatus::Infeasible && farkas_robust_margin_enabled() {
+            let (sol, bound, solves, pivots, over_node) =
+                tolerance_robust_verdict(spec, lo, hi, &lp, sol, opts);
+            n_lp_solves += solves;
+            n_pivots += pivots;
+            (sol, bound, over_node)
+        } else {
+            (sol, bound, true)
+        };
+
     let mut tightened = Vec::new();
-    if run_obbt && sol.status == LpStatus::Optimal && !spec.obbt_candidates.is_empty() {
+    // The sweep's LPs are the node LP's; a bound taken from the widened LP
+    // (`x_over_node` false) has no node basis to warm-start them from.
+    if run_obbt
+        && x_over_node
+        && sol.status == LpStatus::Optimal
+        && !spec.obbt_candidates.is_empty()
+    {
         let sweep: ObbtSweepResult = obbt_probe_sweep(
             &lp.sp,
             lp.m,
@@ -1524,6 +1774,214 @@ mod tests {
         // 4 envelope rows -> m=4, n_total = 3 + 4.
         assert_eq!(lp.m, 4);
         assert_eq!(lp.n_total, 7);
+    }
+
+    /// #2649: `x in [0, 1]` with the row `-x <= -(1 + delta)`, minimize `x`. One
+    /// column, no envelope terms: the node LP is exactly the box plus that row.
+    fn tolerance_gap_spec(delta: f64) -> SpatialKernelSpec {
+        SpatialKernelSpec {
+            n_cols: 1,
+            n_orig: 1,
+            c: vec![1.0],
+            integrality: vec![false],
+            global_lo: vec![0.0],
+            global_hi: vec![1.0],
+            fixed_rows: vec![FixedRow {
+                cols: vec![0],
+                coeffs: vec![-1.0],
+                rhs: -(1.0 + delta),
+            }],
+            terms: vec![],
+            norm_terms: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![],
+            obbt_candidates: vec![],
+            obj_floor: None,
+        }
+    }
+
+    /// An `Infeasible` solve of `spec`'s node LP carrying the exact Farkas ray of
+    /// `-x <= -(1 + delta)`, `x <= 1`: `y = -1` gives `bᵀy = 1 + delta` against a
+    /// box maximum of `1`. On a well-scaled one-row LP the simplex itself absorbs a
+    /// gap below ~1e-5 and returns `Optimal` (measured: `solve_lp_py` is optimal at
+    /// 1e-6, infeasible at 1e-5), so the verdict is handed to the rule directly; on
+    /// `maxmineig2` the simplex returns such a ray because the LP spans 1e-8..4.5e7.
+    fn infeasible_with_exact_ray(lp: &AssembledLp) -> crate::lp::simplex::LpSolve {
+        crate::lp::simplex::LpSolve {
+            status: LpStatus::Infeasible,
+            x: vec![1.0, 0.0],
+            obj: 1.0,
+            basis: crate::lp::basis::Basis {
+                col_status: vec![crate::lp::basis::AT_UPPER, crate::lp::basis::BASIC],
+                basic_vars: vec![1],
+            },
+            iters: 0,
+            dual: vec![-1.0; lp.m],
+            ray: Vec::new(),
+        }
+    }
+
+    /// #2649: a node LP empty only within the feasibility tolerance is not fathomed;
+    /// it is bounded over the widened box, and that bound is a valid one (no higher
+    /// than the optimum over the widened box, `1 + delta`).
+    #[test]
+    fn empty_within_tolerance_is_bounded_not_fathomed_2649() {
+        // Widening `x <= 1` and the row's slack adds ~1e-8 each, so a gap below
+        // ~2e-8 is tolerance-feasible.
+        let delta = 1.5e-8;
+        let spec = tolerance_gap_spec(delta);
+        let (lo, hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        let lp = assemble_node_lp(&spec, &lo, &hi);
+        let sol = infeasible_with_exact_ray(&lp);
+        // Precondition: the ray proves the EXACT box empty, so the rule is exercised.
+        assert!(crate::lp::simplex::primal::farkas_ray_certifies_cols_float(
+            &sol.dual, &lp.sp, lp.n_total, lp.m, &lp.b, &lp.l, &lp.u
+        ));
+        assert!(!ray_robustly_certifies(&sol, &lp));
+        let opts = SimplexOptions::default();
+        let (res, bound, solves, _, over_node) =
+            tolerance_robust_verdict(&spec, &lo, &hi, &lp, sol, &opts);
+        assert_eq!(
+            res.status,
+            LpStatus::Optimal,
+            "fathomed a tolerance-feasible node"
+        );
+        assert_eq!(solves, 1);
+        assert!(!over_node);
+        assert!(bound.is_finite());
+        assert!(
+            bound <= 1.0 + delta + 1e-12,
+            "bound {bound} above 1 + delta"
+        );
+        assert!(bound > 1.0 - 1e-6, "bound {bound} far below the optimum");
+        assert!(
+            res.x[0] >= 0.0 && res.x[0] <= 1.0,
+            "x not clipped into the node box"
+        );
+    }
+
+    /// #2649: a gap that lives in the rows, not the box. `x + y <= 100` and
+    /// `x + y >= 100 + 1.5e-6` contradict each other in any box (`y` is boxed only
+    /// because a float Farkas check refuses open columns), so padding the column box (the first version of the re-solve, and the Python rule)
+    /// leaves the LP empty, as measured on maxmineig2 once the kernel presolve had
+    /// run. Padding the two slacks by `1e-8 * 100` each opens it, and the bound (0
+    /// over the widened rows) is no higher than the optimum there.
+    #[test]
+    fn row_gap_within_tolerance_is_bounded_2649() {
+        let gap = 1.5e-6;
+        let spec = SpatialKernelSpec {
+            n_cols: 2,
+            n_orig: 2,
+            c: vec![1.0, 0.0],
+            integrality: vec![false, false],
+            global_lo: vec![0.0, -1e3],
+            global_hi: vec![10.0, 1e3],
+            fixed_rows: vec![
+                FixedRow {
+                    cols: vec![0, 1],
+                    coeffs: vec![1.0, 1.0],
+                    rhs: 100.0,
+                },
+                FixedRow {
+                    cols: vec![0, 1],
+                    coeffs: vec![-1.0, -1.0],
+                    rhs: -(100.0 + gap),
+                },
+            ],
+            terms: vec![],
+            norm_terms: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![],
+            obbt_candidates: vec![],
+            obj_floor: None,
+        };
+        let (lo, hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        let lp = assemble_node_lp(&spec, &lo, &hi);
+        assert_eq!(lp.m, 2);
+        let sol = crate::lp::simplex::LpSolve {
+            status: LpStatus::Infeasible,
+            x: vec![0.0; lp.n_total],
+            obj: 0.0,
+            basis: crate::lp::basis::Basis {
+                col_status: vec![
+                    crate::lp::basis::AT_LOWER,
+                    crate::lp::basis::AT_LOWER,
+                    crate::lp::basis::BASIC,
+                    crate::lp::basis::BASIC,
+                ],
+                basic_vars: vec![2, 3],
+            },
+            iters: 0,
+            dual: vec![-1.0, -1.0],
+            ray: Vec::new(),
+        };
+        // Preconditions: an exact proof that is not a robust one.
+        assert!(crate::lp::simplex::primal::farkas_ray_certifies_cols_float(
+            &sol.dual, &lp.sp, lp.n_total, lp.m, &lp.b, &lp.l, &lp.u
+        ));
+        assert!(!ray_robustly_certifies(&sol, &lp));
+        let opts = SimplexOptions::default();
+        let (res, bound, _, _, over_node) =
+            tolerance_robust_verdict(&spec, &lo, &hi, &lp, sol, &opts);
+        assert_eq!(
+            res.status,
+            LpStatus::Optimal,
+            "row gap left the node undecided"
+        );
+        assert!(!over_node);
+        assert!(
+            bound.is_finite() && bound <= 1e-12,
+            "bound {bound} above the optimum 0"
+        );
+        assert!(res.x[0] >= 0.0 && res.x[0] <= 10.0);
+    }
+
+    /// #2649: the same ray with a real margin proves the widened box empty too, and
+    /// the verdict stands with no re-solve.
+    #[test]
+    fn robust_ray_keeps_the_fathom_without_a_resolve_2649() {
+        let spec = tolerance_gap_spec(0.5);
+        let (lo, hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        let lp = assemble_node_lp(&spec, &lo, &hi);
+        let sol = infeasible_with_exact_ray(&lp);
+        let opts = SimplexOptions::default();
+        let (res, _, solves, _, _) = tolerance_robust_verdict(&spec, &lo, &hi, &lp, sol, &opts);
+        assert_eq!(res.status, LpStatus::Infeasible);
+        assert_eq!(solves, 0);
+    }
+
+    /// #2649: a node empty by a real margin is still fathomed.
+    #[test]
+    fn empty_beyond_tolerance_is_still_fathomed_2649() {
+        let spec = tolerance_gap_spec(0.5);
+        let opts = SimplexOptions::default();
+        let (lo, hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        let res = solve_spatial_node_tol(&spec, &lo, &hi, false, &opts, None, &[], false, true);
+        assert_eq!(res.status, LpStatus::Infeasible);
+    }
+
+    /// #2649: the widened box pads each finite bound by its own magnitude, each
+    /// slack by its row's rhs, and leaves a `1e20` sentinel side alone.
+    #[test]
+    fn farkas_widened_box_pads_each_bound_by_its_own_magnitude_2649() {
+        let lp = AssembledLp {
+            sp: SparseCols::from_dense(&[1.0, 1.0, 1.0, 0.0], 1, 4),
+            m: 1,
+            n_total: 4,
+            b: vec![-300.0],
+            l: vec![0.0, -1e20, 50.0, 0.0],
+            u: vec![2.0, 4.0, 1e20, 7.0],
+        };
+        let (wl, wu) = farkas_widened_std_box(&lp, 1e-8);
+        assert_eq!(wl[0], -1e-8);
+        assert_eq!(wu[0], 2.0 + 1e-8 * 2.0);
+        assert_eq!(wl[1], -1e20, "open lower side moved");
+        assert_eq!(wu[1], 4.0 + 1e-8 * 4.0);
+        assert_eq!(wl[2], 50.0 - 1e-8 * 50.0);
+        assert_eq!(wu[2], 1e20, "open upper side moved");
+        // The slack (last column): padded by 1e-8 * |b| = 3e-6 on both sides.
+        assert!((wl[3] + 3e-6).abs() < 1e-18);
+        assert!((wu[3] - (7.0 + 3e-6)).abs() < 1e-15);
     }
 
     /// A spec with a linear EQUALITY (as the two opposing `<=` rows the producer

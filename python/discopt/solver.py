@@ -3465,8 +3465,40 @@ def _seed_emit(origin, name, x):
         origin.pop()
 
 
+def _kernel_seed_stall_held_enabled() -> bool:
+    """``DISCOPT_KERNEL_SEED_STALL_HELD`` (#2649), default ON; ``=0`` is the opt-out.
+
+    The #2430 stall rule arms only once the continuous multistart has found a
+    point itself. When an earlier seed source already holds a verified point the
+    multistart cannot beat, nothing arms it and the multistart runs every start its
+    window allows. Measured on maxmineig2: ``undercover`` found 0.3955068985 8.7 s
+    in, and the multistart then ran 8.3 s (11.0 -> 19.3 s) without a point. ON, the
+    held point arms the clock at entry (``continuous_multistart``'s ``held_x``), so
+    the same floor applies to it as to the multistart's own best.
+
+    Primal only, like the stall rule it extends: the seed is a cutoff, never a
+    bound. Off under ``deterministic`` with the stall rule.
+    """
+    return os.environ.get("DISCOPT_KERNEL_SEED_STALL_HELD", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
 def _native_kernel_seed_candidates(
-    model, lb, ub, n_orig, deadline, nlp_options=None, stop_when=None, source=None, origin=None
+    model,
+    lb,
+    ub,
+    n_orig,
+    deadline,
+    nlp_options=None,
+    stop_when=None,
+    source=None,
+    origin=None,
+    held=None,
 ):
     """Yield candidate feasible points (flat) for the native-kernel seed, from the SAME
     NLP heuristics the trusted spatial path uses to find its first incumbent — general
@@ -4009,6 +4041,13 @@ def _native_kernel_seed_candidates(
                 stop_when=stop_when,
                 stall_floor_s=_stall,
                 stats=KERNEL_SEED_STALL_STATS,
+                # #2649: the best point the consumer has verified so far arms the
+                # stall clock, so a multistart that cannot beat it stops.
+                held_x=(
+                    held[0]
+                    if held and held[0] is not None and _kernel_seed_stall_held_enabled()
+                    else None
+                ),
             )
             if cand is not None and cand[0] is not None:
                 yield from _seed_emit(origin, "continuous_multistart", cand[0])
@@ -4274,6 +4313,7 @@ def _native_kernel_seed(
         return math.isfinite(v) and v - stop_at[0] <= stop_at[1](v)
 
     _origin: list = []
+    _held: list = [None]  # the best verified point, read by the multistart (#2649)
     candidates = _native_kernel_seed_candidates(
         model,
         lb,
@@ -4284,6 +4324,7 @@ def _native_kernel_seed(
         stop_when=_attains_root_bound if stop_at is not None else None,
         source=source,
         origin=_origin,
+        held=_held,
     )
     _led = _heuristic_ledger.current()
     for x_cand in candidates:
@@ -4303,6 +4344,7 @@ def _native_kernel_seed(
             continue
         best_internal = internal
         best_point = point
+        _held[0] = point
         if stop_at is not None and best_internal - stop_at[0] <= stop_at[1](best_internal):
             KERNEL_SEED_PROBE_STATS["early_stop"] += 1
             candidates.close()
@@ -5045,6 +5087,7 @@ def _try_native_spatial_kernel(
     # (or never start on a root LP that is infeasible).
     _seed_stop_at = None
     _probe_seed: Optional[tuple] = None
+    _probe_root_bound: Optional[float] = None  # internal units, for the #2649 gate
     if _kernel_seed_root_probe_enabled():
         _t_phase = time.perf_counter()
         _probe_hooks: Optional[dict] = None
@@ -5080,6 +5123,7 @@ def _try_native_spatial_kernel(
                 return None
             _rb = _probe.get("root_bound")
             if _rb is not None and math.isfinite(float(_rb)):
+                _probe_root_bound = float(_rb)
                 _seed_stop_at = (
                     float(_rb),
                     lambda inc: _SEED_ROOT_ATTAINED_RTOL * max(1.0, abs(inc + off)),
@@ -5162,7 +5206,27 @@ def _try_native_spatial_kernel(
     # #1871: the Python tree re-runs root OBBT with the incumbent as a cutoff the
     # moment it has one (Phase C); the kernel's box was fixed before its seed
     # existed. Same call, same budget, and the spec is rebuilt on the result.
-    if initial_incumbent is not None and _kernel_cutoff_obbt_enabled() and n_vars <= 200:
+    # #2649: a seed that already closes the gap against the probe's root bound
+    # leaves the cutoff pass nothing to decide; the kernel's root closes it as is.
+    _cutoff_gap_closed = (
+        initial_incumbent is not None
+        and _probe_root_bound is not None
+        and _kernel_cutoff_obbt_gap_gate_enabled()
+        and _gap_values_converged(
+            float(initial_incumbent) + off,
+            _probe_root_bound + off,
+            gap_tolerance,
+            _native_kernel_abs_tol(gap_tolerance, abs_gap_tolerance),
+        )
+    )
+    if _cutoff_gap_closed:
+        KERNEL_CUTOFF_OBBT_STATS["gap_closed_skip"] += 1
+    if (
+        initial_incumbent is not None
+        and _kernel_cutoff_obbt_enabled()
+        and n_vars <= 200
+        and not _cutoff_gap_closed
+    ):
         _t_phase = time.perf_counter()
         _lb0 = np.asarray(lb, dtype=np.float64)[:n_vars]
         _ub0 = np.asarray(ub, dtype=np.float64)[:n_vars]
@@ -6136,6 +6200,114 @@ def _root_pump_skip_enabled() -> bool:
         "no",
         "off",
     )
+
+
+def _periodic_obbt_gap_gate_enabled() -> bool:
+    """Whether the incumbent-cutoff OBBT phase is skipped once the gap is closed (#2649).
+
+    ``DISCOPT_PERIODIC_OBBT_GAP_GATE`` -- default ON; ``=0`` runs the phase on every
+    incumbent improvement as before. An opt-out for A/B only: with the gap closed the
+    search ends in the same iteration, so the phase's box is never read.
+    """
+    return os.environ.get("DISCOPT_PERIODIC_OBBT_GAP_GATE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _pump_pre_obbt_seed_enabled() -> bool:
+    """Whether the NLP-relaxation pump also seeds from the pre-OBBT root box (#2649).
+
+    ``DISCOPT_PUMP_PRE_OBBT_SEED`` -- default ON; ``=0`` restores the post-OBBT seed
+    alone. Kept as an opt-out for A/B (CLAUDE.md §5): a primal heuristic, so no
+    bound reads it.
+    """
+    return os.environ.get("DISCOPT_PUMP_PRE_OBBT_SEED", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+#: Wall cap of one seed NLP solve of the NLP-relaxation pump over the post-OBBT box;
+#: also bounded by the heuristic stage deadline.
+_PUMP_SEED_NLP_CAP_S = 3.0
+
+#: #2649: wall BACKSTOP of the pre-OBBT pump seed NLP. That seed is budgeted by
+#: work, the solve's own ``max_iter``, so whether it converges does not depend on
+#: machine load; this cap only bounds a seed whose iterations are expensive. Sized
+#: well above the measured cost: on maxmineig2 the seed takes 1442 iterations, 2.8 to
+#: 3.2 s idle, identical with 54, 85 and 135 bounds tightened by root OBBT; a 3 s wall
+#: cap decided the outcome (OPTIMAL in 2.89 s on one run, ``ERROR`` at 3.00 s on the
+#: next, and the solve then ended uncertified at 0.697).
+_PUMP_PRE_OBBT_SEED_WALL_BACKSTOP_S = 15.0
+
+
+def _pump_pre_obbt_seed_wall(stage_deadline: float) -> float:
+    """Wall seconds for one solve of the pre-OBBT pump seed (#2649): its LP or NLP.
+
+    ``_PUMP_PRE_OBBT_SEED_WALL_BACKSTOP_S``, capped by the heuristic stage's deadline,
+    routed through :func:`_role2_horizon` (#1187): under ``deterministic`` the cap is
+    the role-1 remainder, so only ``max_iter`` decides how much work the seed does. At
+    least ``_DEADLINE_NODE_FLOOR_S``; a non-finite horizon (no role-1 deadline) falls
+    back to the stage's remainder.
+    """
+    left = stage_deadline - time.perf_counter()
+    wall = _role2_horizon(min(_PUMP_PRE_OBBT_SEED_WALL_BACKSTOP_S, left))
+    if not math.isfinite(wall):
+        wall = left
+    return float(max(_DEADLINE_NODE_FLOOR_S, wall))
+
+
+#: #2649: which start the pre-OBBT pump seed took: the root LP point over the
+#: pre-OBBT box (``pre_box_lp_start``) or, when that LP did not solve, the root LP
+#: point of the tightened box (``post_box_lp_start``). Diagnostic only.
+PUMP_PRE_OBBT_STATS: "collections.Counter[str]" = collections.Counter()
+
+
+def _pump_pre_obbt_seed_box(pre_lb, pre_ub, node_lb, node_ub, lp_point):
+    """``(lb, ub, x0)`` for the pump's pre-OBBT seed NLP, or ``None`` (#2649).
+
+    The NLP-relaxation pump seeds from a local solve of the root NLP relaxation over
+    the root node's box, which is the box root OBBT has already tightened. OBBT is
+    sound (every feasible point stays inside), but a local NLP solved over the
+    tighter box can still land in a worse basin, because the bounds the interior
+    point method pushes away from are different. Measured on MINLPLib
+    ``maxmineig2`` (optimum 0.3955068972): OBBT tightened all 200 columns. Over
+    that box, the post-OBBT seed's four starts gave 0.790, 0.790, 0.697 and 0.790
+    in 19.7 s, and a start from the root LP point gave 0.697. Over the pre-OBBT box,
+    a start from that tightened root's LP point gave 0.3955070 in 0.87 s, but only
+    when OBBT had tightened all 135 bounds it can: with 85 it gave 0.697.
+
+    The seed is one local solve over ``[pre_lb, pre_ub]``. The caller starts it from
+    the root LP point over the pre-OBBT box when that LP solves, and from
+    ``lp_point`` (the tightened root's LP solution, clipped into the box) when it
+    does not, and budgets it by iterations with a wall backstop
+    (``_PUMP_PRE_OBBT_SEED_WALL_BACKSTOP_S``), so neither how far a time-boxed OBBT
+    got nor machine load decides the seed (see the call site). Returns ``None`` when the
+    boxes differ in shape (a reform changed the variable space), when OBBT widened
+    nothing (``pre`` is not strictly wider anywhere: the post-OBBT seed already
+    covers it), or when the LP point is unusable. Primal only: the point is offered
+    to the incumbent gate like any heuristic's, and no bound reads the box.
+    """
+    if pre_lb is None or pre_ub is None or lp_point is None:
+        return None
+    pre_lb = np.asarray(pre_lb, dtype=np.float64).ravel()
+    pre_ub = np.asarray(pre_ub, dtype=np.float64).ravel()
+    node_lb = np.asarray(node_lb, dtype=np.float64).ravel()
+    node_ub = np.asarray(node_ub, dtype=np.float64).ravel()
+    x0 = np.asarray(lp_point, dtype=np.float64).ravel()
+    n = pre_lb.size
+    if not (pre_ub.size == node_lb.size == node_ub.size == x0.size == n) or n == 0:
+        return None
+    if not np.all(np.isfinite(x0)):
+        return None
+    if not bool(np.any((pre_lb < node_lb) | (pre_ub > node_ub))):
+        return None
+    return pre_lb, pre_ub, np.clip(x0, pre_lb, pre_ub)
 
 
 def _root_pump_skip_decision(
@@ -11572,6 +11744,27 @@ def _kernel_documented_gap_enabled() -> bool:
     ``min`` mapping.
     """
     return os.environ.get("DISCOPT_KERNEL_DOCUMENTED_GAP", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
+def _kernel_cutoff_obbt_gap_gate_enabled() -> bool:
+    """``DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE`` (#2649), default ON; ``=0`` is the opt-out.
+
+    Skip the #1871 cutoff OBBT when the verified seed already meets the solve's gap
+    test against the root bound the seed probe (#2421) measured on the same box.
+    The pass exists to tighten a box the kernel must still branch on; on a closed
+    gap it only spends its budget. Measured on maxmineig2: the seed meets the 1e-4
+    gap against the probe's root bound 0.3955051 and the pass ran 4.5 s before a
+    1-node kernel solve. Performance only: the kernel computes its own root bound
+    on the untightened box, which is the bound the certificate rests on, so a
+    skipped pass can cost nodes but never a false bound.
+    """
+    return os.environ.get("DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE", "1").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -24734,6 +24927,11 @@ def solve_model(
     # shrinks the envelope for the whole tree. ``obbt_tighten_root`` self-gates to
     # a no-op when there is no relaxable nonlinearity, so a pure-linear (MILP)
     # model pays nothing here.
+    # #2649: the root box before root OBBT (root FBBT only), for the NLP-relaxation
+    # pump's pre-OBBT seed (:func:`_pump_pre_obbt_seed_enabled`). A primal-only use:
+    # no bound is ever read from it.
+    _pre_obbt_lb = np.asarray(lb, dtype=np.float64).copy()
+    _pre_obbt_ub = np.asarray(ub, dtype=np.float64).copy()
     _obbt_has_continuous = any(v.var_type == VarType.CONTINUOUS for v in model._variables)
     _obbt_has_nonlinear = False
     if not _obbt_has_continuous:
@@ -29122,10 +29320,141 @@ def solve_model(
                 # improve the current incumbent are injected (``inject_incumbent``
                 # enforces strict improvement), so a worse seed can never regress
                 # the reported solution.
+                # #2649: one seed NLP over the root box as it was BEFORE root OBBT,
+                # started from the root LP point, ahead of the post-OBBT seed below.
+                # See :func:`_pump_pre_obbt_seed_box`. When its point closes the root
+                # gap, the post-OBBT seed (whose starts are a primal heuristic too)
+                # is skipped by the same test the pumps' entry uses.
+                _pre_seed_closed = False
+                _pre_seed_box = None
                 if (
                     _mc_lp_relaxer is not None
                     and not _model_is_convex
                     and not _fp_skip
+                    and _pump_pre_obbt_seed_enabled()
+                    and _root_heur_nlp_entry_ok(_active_evaluator)
+                ):
+                    _pre_seed_box = _pump_pre_obbt_seed_box(
+                        _pre_obbt_lb,
+                        _pre_obbt_ub,
+                        batch_lb[best_root_idx],
+                        batch_ub[best_root_idx],
+                        result_sols[best_root_idx],
+                    )
+                if _pre_seed_box is not None:
+                    _t_pre_seed = time.perf_counter()
+                    try:
+                        from discopt._relax.primal_heuristics import round_and_fix
+                        from discopt.solvers._nlp_hard_stop import stop_at_solve_deadline
+
+                        _pre_lb_s, _pre_ub_s, _pre_x0 = _pre_seed_box
+                        # Start from the root LP point over the PRE-OBBT box when
+                        # that LP solves. The post-OBBT LP point depends on how far a
+                        # time-boxed OBBT got, and so does the seed's outcome from it:
+                        # on maxmineig2, 0.3955 in 0.9 s with 135 bounds tightened,
+                        # 0.697 with 85, and the 3 s cap with 54. From the pre-OBBT
+                        # LP point it is the same 1442-iteration solve to 0.3955 with
+                        # 54, 85 and 135 tightened.
+                        _pre_lp = None
+                        if _mc_lp_relaxer is not None:  # always, by the entry test
+                            _pre_lp = _mc_lp_relaxer.solve_at_node(
+                                np.asarray(_pre_obbt_lb, dtype=np.float64),
+                                np.asarray(_pre_obbt_ub, dtype=np.float64),
+                                time_limit=_pump_pre_obbt_seed_wall(_fp_stage_deadline),
+                                separate=False,
+                                solve_deadline=_fp_stage_deadline,
+                            )
+                        _pre_lp_x = (
+                            np.asarray(_pre_lp.x, dtype=np.float64)[: len(_pre_lb_s)]
+                            if _pre_lp is not None
+                            and _pre_lp.status == "optimal"
+                            and _pre_lp.x is not None
+                            else None
+                        )
+                        if (
+                            _pre_lp_x is not None
+                            and _pre_lp_x.shape == _pre_x0.shape
+                            and np.all(np.isfinite(_pre_lp_x))
+                        ):
+                            _pre_x0 = np.clip(_pre_lp_x, _pre_lb_s, _pre_ub_s)
+                            PUMP_PRE_OBBT_STATS["pre_box_lp_start"] += 1
+                        else:
+                            PUMP_PRE_OBBT_STATS["post_box_lp_start"] += 1
+                        # Budgeted by work (``opts["max_iter"]``, the solve's own);
+                        # the wall cap is a backstop (see its definition).
+                        _pre_opts = dict(opts)
+                        _pre_opts["max_wall_time"] = _pump_pre_obbt_seed_wall(_fp_stage_deadline)
+                        with stop_at_solve_deadline():
+                            _pre_relax = _solve_node_nlp(
+                                _active_evaluator,
+                                _pre_x0,
+                                _pre_lb_s,
+                                _pre_ub_s,
+                                _active_cb,
+                                _pre_opts,
+                                nlp_solver=nlp_solver,
+                            )
+                        logger.debug(
+                            "NLP-relaxation feasibility pump (pre-OBBT box): seed NLP %s "
+                            "in %.2fs, %d iterations (max_iter %s, wall backstop %.2fs)",
+                            _pre_relax.status,
+                            time.perf_counter() - _t_pre_seed,
+                            _pre_relax.iterations,
+                            _pre_opts.get("max_iter"),
+                            _pre_opts["max_wall_time"],
+                        )
+                        if _pre_relax.x is not None and _pre_relax.status in (
+                            SolveStatus.OPTIMAL,
+                            SolveStatus.ITERATION_LIMIT,
+                        ):
+                            fp_sol3 = round_and_fix(
+                                model,
+                                np.asarray(_pre_relax.x, dtype=float),
+                                max_rounds=5,
+                                backend=_resolve_heuristic_backend(nlp_solver),
+                                evaluator=evaluator,
+                                deadline=_fp_stage_deadline,
+                            )
+                            if fp_sol3 is not None:
+                                fp_obj3 = float(evaluator.evaluate_objective(fp_sol3))
+                                fp_feas3 = not cl_list or _check_constraint_feasibility(
+                                    evaluator, fp_sol3, cl_list, cu_list
+                                )
+                                if (
+                                    np.isfinite(fp_obj3)
+                                    and fp_obj3 < _SENTINEL_THRESHOLD
+                                    and fp_feas3
+                                    and _inject_incumbent(
+                                        fp_sol3, fp_obj3, source="round_and_fix_pre_obbt"
+                                    )
+                                ):
+                                    logger.info(
+                                        "NLP-relaxation feasibility pump (pre-OBBT box) "
+                                        "found incumbent: obj=%.6g",
+                                        fp_obj3,
+                                    )
+                                    _pre_seed_closed, _pre_why = _root_pump_skip_decision(
+                                        tree, gap_tolerance, abs_gap_tol, root_lb=_batch_relax_lb
+                                    )
+                                    if _pre_seed_closed:
+                                        logger.info(
+                                            "NLP-relaxation feasibility pump (post-OBBT "
+                                            "box): skipped, %s",
+                                            _pre_why,
+                                        )
+                    except OpenMPRuntimeConflictError:
+                        # #2205: an NLP backend that cannot load here refuses the solve.
+                        raise
+                    except Exception as e:
+                        logger.debug("NLP-relaxation feasibility pump (pre-OBBT) failed: %s", e)
+                    finally:
+                        _observe_heur_nlp(time.perf_counter() - _t_pre_seed)
+
+                if (
+                    _mc_lp_relaxer is not None
+                    and not _model_is_convex
+                    and not _fp_skip
+                    and not _pre_seed_closed
                     and _root_heur_nlp_entry_ok(_active_evaluator)
                 ):
                     # Taken BEFORE the try: ``_observe_heur_nlp`` in the
@@ -29140,7 +29469,7 @@ def solve_model(
                         _relax_opts = dict(opts)
                         _relax_opts["max_wall_time"] = max(
                             _DEADLINE_NODE_FLOOR_S,
-                            min(3.0, _fp_stage_deadline - time.perf_counter()),
+                            min(_PUMP_SEED_NLP_CAP_S, _fp_stage_deadline - time.perf_counter()),
                         )
                         # #2143: this NLP only seeds the pump below (a primal
                         # heuristic), so it is hard-stopped at the solve's deadline
@@ -30382,7 +30711,21 @@ def solve_model(
         # OMLT reduced-space net at ``time_limit=30`` returned at 35.4 s). Skipping or
         # shortening OBBT only forgoes a tightening -- the box stays valid.
         _pc_budget = min(_PERIODIC_OBBT_BUDGET_S, _remaining_budget())
-        if _incumbent_improved and n_vars <= 200 and _pc_budget > _DEADLINE_NODE_FLOOR_S:
+        # #2649: not once the gap is closed. The loop's own termination test (the same
+        # ``_gap_converged``) ends the search at the bottom of THIS iteration, and
+        # nothing in between can reopen it (the incumbent only falls, the bound only
+        # rises), so the tightened box would never be read. Measured on MINLPLib
+        # ``maxmineig2``: the root gap closed at iteration 0 and this phase then ran
+        # its whole 5 s budget before the loop exited.
+        if (
+            _incumbent_improved
+            and n_vars <= 200
+            and _pc_budget > _DEADLINE_NODE_FLOOR_S
+            and not (
+                _periodic_obbt_gap_gate_enabled()
+                and _gap_converged(tree, gap_tolerance, abs_gap_tol)
+            )
+        ):
             incumbent_info = tree.incumbent()
             if incumbent_info is not None:
                 inc_sol, inc_obj = incumbent_info

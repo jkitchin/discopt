@@ -24,7 +24,8 @@ use crate::bnb::convex_quad_cuts::{
 use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, ProofReject};
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::spatial_kernel::{
-    solve_spatial_node_with_cuts, EnvTerm, FixedRow, SpatialKernelSpec, SpatialNodeResult, UniTerm,
+    solve_spatial_node_tol, solve_spatial_node_with_cuts, EnvTerm, FixedRow, SpatialKernelSpec,
+    SpatialNodeResult, UniTerm,
 };
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
@@ -1510,7 +1511,9 @@ pub fn solve_spatial_tree_lns(
         // still cannot be interrupted. See `node_lp_opts`.
         let node_opts = node_lp_opts(opts, deadline);
         let t_node = Instant::now();
-        let mut node = solve_spatial_node_with_cuts(
+        // #2649: the tolerance-robust Farkas verdict at the root only (see
+        // `solve_spatial_node_tol`).
+        let mut node = solve_spatial_node_tol(
             spec,
             &lo,
             &hi,
@@ -1519,6 +1522,7 @@ pub fn solve_spatial_tree_lns(
             parent_basis.as_ref(),
             &inherited_cuts,
             config.node_lp_slack_retry,
+            node_count == 1,
         );
         if let Some(decided) = node.slack_retry {
             n_slack_retries += 1;
@@ -1566,6 +1570,7 @@ pub fn solve_spatial_tree_lns(
                 &inherited_cuts,
                 &mut n_lp_solves,
                 &mut n_node_pivots,
+                node_count == 1,
             );
             node_cuts = sep.cuts;
             n_cut_rounds += sep.rounds;
@@ -1592,7 +1597,7 @@ pub fn solve_spatial_tree_lns(
                 n_prop_retries += 1;
                 n_lp_solves += node.n_lp_solves;
                 n_node_pivots += node.n_pivots;
-                let retry = solve_spatial_node_with_cuts(
+                let retry = solve_spatial_node_tol(
                     spec,
                     &plo,
                     &phi,
@@ -1601,6 +1606,7 @@ pub fn solve_spatial_tree_lns(
                     parent_basis.as_ref(),
                     &inherited_cuts,
                     config.node_lp_slack_retry,
+                    node_count == 1,
                 );
                 if let Some(decided) = retry.slack_retry {
                     n_slack_retries += 1;
@@ -3211,6 +3217,7 @@ fn separation_loop(
     inherited: &Rc<Vec<FixedRow>>,
     n_lp_solves: &mut usize,
     n_node_pivots: &mut usize,
+    tol_robust: bool,
 ) -> SeparationOut {
     use crate::lp::basis::BASIC;
     let mut cuts: Vec<FixedRow> = inherited.as_ref().clone();
@@ -3275,7 +3282,7 @@ fn separation_loop(
         warm.basic_vars.extend(n_total..n_total + k);
         let base_len = cuts.len();
         cuts.extend(new.into_iter().map(|(r, _)| r));
-        let next = solve_spatial_node_with_cuts(
+        let next = solve_spatial_node_tol(
             spec,
             lo,
             hi,
@@ -3284,6 +3291,7 @@ fn separation_loop(
             Some(&warm),
             &cuts,
             config.node_lp_slack_retry,
+            tol_robust,
         );
         *n_lp_solves += next.n_lp_solves;
         *n_node_pivots += next.n_pivots;

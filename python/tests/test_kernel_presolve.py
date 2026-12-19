@@ -680,6 +680,11 @@ def test_solver_flag_routes_main_call_through_presolve(monkeypatch):
         m.minimize(x * z - y)
         return m
 
+    # The columns the presolve removes are the ones the kernel's incumbent-cutoff
+    # OBBT fixes. On this model the seed already closes the gap against the probe's
+    # root bound, so since #2649 that pass is skipped and there is nothing to
+    # presolve; keep it running to reach the presolve.
+    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE", "0")
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
     off = build().solve(time_limit=60)
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "1")

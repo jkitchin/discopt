@@ -1651,7 +1651,7 @@ fn slack_upper_bounds(
 /// exact decision -- measured at ~4 ms per call on p0201's 134x323 node LP, 2,518
 /// calls per 100 nodes -- cannot change what is returned soundly.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn farkas_ray_certifies_cols_float(
+pub(crate) fn farkas_ray_certifies_cols_float(
     y: &[f64],
     cols: &SparseCols,
     n: usize,

@@ -24,6 +24,38 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`maxmineig2` certifies again (#2649).** Since #2593 root OBBT tightens the root box,
+  and every local NLP the NLP-relaxation pump's seed solved over the tightened box landed
+  in a worse basin (0.697 against the optimum 0.3955); the solve ended `feasible` at the
+  60 s limit. The pump now also seeds from one local solve over the root box as it was
+  before root OBBT. That solve starts from the root LP point over that same box and is
+  budgeted by iterations (the solve's `max_iter`, with a 15 s wall backstop), so neither
+  how far the time-boxed OBBT got nor machine load decides it: from the tightened root's
+  LP point it reached 0.3955 only when OBBT finished (0.697 with 85 of 135 bounds
+  tightened), and a 3 s wall cap failed it under load. The pump skips the post-OBBT seed
+  when that point closes the root gap (`DISCOPT_PUMP_PRE_OBBT_SEED=0` restores the old seed). The
+  incumbent-cutoff OBBT phase no longer runs in an iteration whose gap is already closed
+  (`DISCOPT_PERIODIC_OBBT_GAP_GATE=0`). The 0.17.0 known issue is resolved, and the xfail
+  on `test_maxmineig2_is_certified_at_its_optimum` is removed.
+- **The native spatial kernel no longer declares a root infeasible when its LP is empty
+  only within the feasibility tolerance (#2649).** `maxmineig2` is infeasible in exact
+  arithmetic and feasible to ~1e-8; after root OBBT the kernel's root LP was empty by
+  ~1e-8, its Farkas ray certified, and the kernel reported the root infeasible and handed
+  the solve to the Python tree. At the root the kernel now applies #2581's rule: a Farkas
+  fathom stands only if the ray also proves the box widened by 1e-8 (bounds and row
+  slacks) empty; otherwise the root is bounded by re-solving the same rows over that
+  widened box, or left undecided and branched. Below the root the kernel keeps exact
+  verdicts: applied at every node, the rule took `gdp_cstr/cstr_nt5_bigm_0006` at
+  `gap_tolerance=1e-6` from certified in 7.2 s to the 120 s limit (679 of 1393 node LPs
+  empty only within 1e-8). `DISCOPT_FARKAS_ROBUST_MARGIN=0` turns the rule off on both
+  routes.
+- **The kernel seed stops sooner once it holds a point (#2649).** The continuous
+  multistart's stall stop (#2430) now also arms on a point an earlier seed source has
+  already verified (`DISCOPT_KERNEL_SEED_STALL_HELD=0` restores the old rule), and the
+  kernel's cutoff OBBT is skipped when the seed already closes the gap against the root
+  probe's bound (`DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE=0`). `maxmineig2` certifies on the
+  kernel at 1 node in 13.8-16.9 s (5 runs), down from 25 s with the rule alone; the
+  remaining cost is root OBBT (5.7 s) and the seed (5 s).
 - **A separable convex objective is proved optimal on the native spatial kernel
   (#2651).** The kernel's convex-form cuts treated a sum of squares as one form and added
   one combined tangent per round, which stalled; the 100-variable model from the 0.17.0

@@ -2642,6 +2642,7 @@ def continuous_multistart(
     stall_floor_s: Optional[float] = None,
     stall_rtol: float = 1e-6,
     stats: Optional[dict] = None,
+    held_x: Optional[np.ndarray] = None,
 ) -> Optional[tuple[np.ndarray, float]]:
     """Stratified continuous multistart for pure-continuous nonconvex models.
 
@@ -2700,7 +2701,16 @@ def continuous_multistart(
             pass it under ``deterministic``.
         stall_rtol: Relative improvement that resets the stall clock.
         stats: Optional counter; ``"stall_stop"`` is incremented when the stall
-            rule ends the loop (the probe counter, CLAUDE.md section 6).
+            rule ends the loop (the probe counter, CLAUDE.md section 6), and
+            ``"held_armed"`` when ``held_x`` arms the clock.
+        held_x: A point the caller already holds (#2649). When it lies in the box
+            and passes the same ``_check_constraint_feasibility`` test as a start's
+            point, the stall
+            clock starts at entry with its objective as the value to beat, so a
+            search that never improves on it stops after ``stall_floor_s`` instead
+            of running every start. It does not change what is returned: a start
+            is still kept on its own merit and the caller still re-verifies. Only
+            read when ``stall_floor_s`` is set.
 
     Returns:
         ``(x, obj)`` for the best constraint-feasible local optimum found that
@@ -2730,6 +2740,26 @@ def continuous_multistart(
     t_enter = _now()
     t_imp: Optional[float] = None
     stall_ref = math.inf  # the best value at the last clock reset
+    held = False
+    if (
+        stall_floor_s is not None
+        and held_x is not None
+        and np.asarray(held_x).shape == (evaluator.n_variables,)
+    ):
+        hx = np.asarray(held_x, dtype=np.float64)
+        in_box = np.all(hx >= lb - feas_tol) and np.all(hx <= ub + feas_tol)
+        if (
+            np.all(np.isfinite(hx))
+            and in_box
+            and _check_constraint_feasibility(evaluator, hx, tol=feas_tol)
+        ):
+            h_obj = float(evaluator.evaluate_objective(hx))
+            if math.isfinite(h_obj):
+                held = True
+                stall_ref = h_obj
+                t_imp = t_enter
+                if stats is not None:
+                    stats["held_armed"] = stats.get("held_armed", 0) + 1
 
     for i in range(n_starts):
         remaining = np.inf if deadline is None else deadline - _now()
@@ -2737,7 +2767,7 @@ def continuous_multistart(
             break
         if (
             stall_floor_s is not None
-            and best_x is not None
+            and (best_x is not None or held)
             and t_imp is not None
             and _now() >= t_imp + max(float(stall_floor_s), t_imp - t_enter)
         ):

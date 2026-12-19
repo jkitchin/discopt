@@ -194,6 +194,11 @@ def _assert_pq_certified(r):
 def test_pq_pooling_certifies_at_the_root_again(monkeypatch):
     monkeypatch.delenv("DISCOPT_KERNEL_CUTOFF_OBBT_SLACK", raising=False)
     monkeypatch.delenv("DISCOPT_KERNEL_CUTOFF_OBBT", raising=False)
+    # #2649: pq_pooling's seed already closes the gap against the root probe's
+    # bound, so by default the cutoff pass is skipped (and the solve still
+    # certifies at the root, ``test_2649_kernel_seed_held_stall``). The pass is
+    # what this test pins, so the gate is off here.
+    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE", "0")
     S.KERNEL_CUTOFF_OBBT_STATS.clear()
     r = _quiet_solve(pq_pooling(), max_nodes=2000, time_limit=120)
     st = S.KERNEL_CUTOFF_OBBT_STATS
@@ -222,6 +227,7 @@ def test_undecided_exact_cutoff_root_takes_the_slack_box(monkeypatch):
     is adopted, and the solve certifies at the root."""
     monkeypatch.delenv("DISCOPT_KERNEL_CUTOFF_OBBT_SLACK", raising=False)
     monkeypatch.delenv("DISCOPT_KERNEL_CUTOFF_OBBT", raising=False)
+    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE", "0")  # see above (#2649)
     real_probe, real_box = S._kernel_root_undecided, S._kernel_cutoff_obbt_box
     probes, cutoffs = [], []
 
