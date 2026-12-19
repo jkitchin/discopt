@@ -3189,13 +3189,18 @@ fn lazy_heuristics_enabled() -> bool {
 /// of it. Garbage is refused.
 fn lazy_bound_prune_enabled() -> bool {
     let raw = std::env::var("DISCOPT_MILP_LAZY_BOUND_PRUNE").unwrap_or_default();
+    parse_lazy_bound_prune(&raw).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The parse table behind [`lazy_bound_prune_enabled`]; garbage is refused, not defaulted.
+fn parse_lazy_bound_prune(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "no" | "off" => false,
-        "" | "1" | "true" | "yes" | "on" => true,
-        other => panic!(
+        "0" | "false" | "no" | "off" => Ok(false),
+        "" | "1" | "true" | "yes" | "on" => Ok(true),
+        other => Err(format!(
             "DISCOPT_MILP_LAZY_BOUND_PRUNE={other:?} is not recognized (expected 1/0). \
              Refusing rather than silently picking an arm."
-        ),
+        )),
     }
 }
 
