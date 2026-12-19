@@ -107,6 +107,19 @@ def test_analyze_refuses_mixed_scip_versions(tmp_path):
         panel.main(_write(tmp_path, rows))
 
 
+def test_analyze_counts_scip_rows_without_a_result_line(tmp_path, capsys):
+    # A SCIP child that died before printing (read error, RSS kill) reports no
+    # pyscipopt version. Before the fix this read as a version mix and refused
+    # the whole panel; it must count as unsolved and be listed instead.
+    dead = {"name": "ex1222", "arm": "scip", "error": "no result line", "killed": "rss"}
+    rows = [_discopt_row(), _scip_row(), {**_discopt_row(), "name": "ex1222"}, dead]
+    assert panel.main(_write(tmp_path, rows)) == 0
+    out = capsys.readouterr().out
+    assert "SCIP rows without a result line: 1" in out
+    assert "ex1222 error=no result line killed=rss" in out
+    assert "scip     solved 1" in out
+
+
 TINY = {"ex1221": 7.66718007, "nvs01": 12.46966882, "st_e13": 2.0}
 
 

@@ -430,9 +430,18 @@ def cmd_analyze(a: argparse.Namespace) -> int:
     print(f"EXECUTED rows: {len(names)} instances with both {arm} and scip")
     if not names:
         return 2
-    pv = {by[n]["scip"].get("pyscipopt_version") for n in names}
+    # A SCIP child that died before printing its result line (read error, RSS cap,
+    # timeout kill) reports no version. It still counts, as unsolved, through
+    # ``classify``; only rows that reported a version take part in the mix check,
+    # and the crashed ones are listed so they cannot pass unnoticed.
+    crashed = sorted(n for n in names if by[n]["scip"].get("pyscipopt_version") is None)
+    pv = {by[n]["scip"]["pyscipopt_version"] for n in names if n not in crashed}
     if len(pv) != 1:
         raise SystemExit(f"SCIP rows mix pyscipopt versions {pv}; rerun the SCIP arm")
+    print(f"SCIP rows without a result line: {len(crashed)}")
+    for n in crashed:
+        r = by[n]["scip"]
+        print(f"  {n} error={r.get('error')} killed={r.get('killed')}")
     commits = collections.Counter(
         (by[n][arm].get("solver_commit") or by[n][arm].get("git_commit")) for n in names
     )
