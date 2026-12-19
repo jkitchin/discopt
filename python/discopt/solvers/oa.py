@@ -9627,7 +9627,9 @@ def solve_lp_nlp_bb(
         gap_is_certified = True
     callback_stats["refused_candidates"] = int(refused_candidates[0])
     unverified_incumbent = False
-    if incumbent is None and best_refused[0] is not None:
+    if incumbent is None and best_refused[0] is not None and status != "infeasible":
+        # ``status == "infeasible"`` is a proof (see above) that already excludes
+        # every refused point; a refused candidate must not override it (#2647).
         # #1658: every candidate failed the screen. Return the best one as
         # ``solve_oa`` does: unverified, uncertified, flagged so the #1059 merge
         # does not rank it as a primal bound (#1380). The master bound is left
@@ -13070,11 +13072,22 @@ def solve_oa(
         # reports *less*, so it cannot manufacture a certificate.
         bound = None
 
-    if incumbent is None and best_refused is not None:
+    # A no-incumbent exit is a proof of infeasibility only on these reasons (see
+    # the no-incumbent return below for why every other reason is inconclusive).
+    _PROVEN_INFEASIBLE_REASONS = {"master_infeasible", "master_infeasible_unrepaired"}
+    proven_infeasible = final_reason in _PROVEN_INFEASIBLE_REASONS and not has_unresolved
+    if incumbent is None and best_refused is not None and not proven_infeasible:
         # Every candidate failed the screen in ``verified_candidate``. Return the
         # best one exactly as the exit gate returned it before that screen existed:
         # it is refused again just below and leaves as an unverified point. ``UB``
         # stays infinite, so no gap is computed against it.
+        #
+        # #2647: not when the master has proven the model infeasible. The master is
+        # a relaxation carrying only valid rows, so its infeasibility already
+        # excludes every refused point; resurrecting one replaced the
+        # ``infeasible`` verdict with a point the exit gate then refused, and
+        # ``Model.solve``'s false-primal guard turned that into ``status="error"``
+        # (ECP on a convex MIQCP infeasible by 0.1 at every integer point).
         incumbent, incumbent_obj = best_refused
     if incumbent is not None and incumbent_obj is not None:
         # --- exit gate: verify the point that actually LEAVES ---
@@ -13182,7 +13195,8 @@ def solve_oa(
     # C-35: if any integer configuration was left unresolved by a non-rigorous
     # NLP failure we deliberately did NOT exclude it, so infeasibility is not
     # proved either -- ``has_unresolved`` vetoes the "infeasible" arm as well.
-    _PROVEN_INFEASIBLE_REASONS = {"master_infeasible", "master_infeasible_unrepaired"}
+    # (``_PROVEN_INFEASIBLE_REASONS`` / ``proven_infeasible`` are defined above,
+    # where they also keep a refused candidate from overriding the proof, #2647.)
     # #1105: "unknown" is right for an exit whose cause we cannot name, but a
     # solve that simply ran out of its wall-clock or iteration budget has a
     # perfectly nameable cause, and it is the one fact the caller needs to
@@ -13191,7 +13205,7 @@ def solve_oa(
     # returns for the same exits, so reporting them here also makes the two
     # routes comparable. Neither claims anything about feasibility.
     _LIMIT_REASON_STATUS = {"time_limit": "time_limit", "iteration_limit": "iteration_limit"}
-    if final_reason in _PROVEN_INFEASIBLE_REASONS and not has_unresolved:
+    if proven_infeasible:
         status = "infeasible"
     else:
         status = _LIMIT_REASON_STATUS.get(final_reason or "", "unknown")
