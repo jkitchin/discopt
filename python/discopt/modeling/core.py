@@ -11176,6 +11176,10 @@ class Model:
             ``"auto"`` does the same but logs the fallback at INFO: it means
             "use Gauss-Newton where it applies", and is what
             :func:`discopt.estimate.estimate_parameters` passes by default (#2603).
+            On a single continuous NLP solve, ``"auto"`` also re-solves once with
+            the exact Hessian when the Gauss-Newton solve stops on an iteration
+            limit or an error with time left (#2663): Gauss-Newton can fail to
+            converge on a large-residual fit, where the dropped term dominates.
         debug : bool, str, or DebugSession, optional
             Attach the interactive branch-and-bound debugger (a "pdb for B&B").
             ``True`` / ``"repl"`` drops into a human REPL at the first

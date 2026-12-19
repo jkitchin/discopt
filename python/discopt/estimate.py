@@ -329,8 +329,10 @@ def estimate_parameters(
         interior-point solve uses the Gauss-Newton Hessian ``2 JᵀJ`` (one
         residual Jacobian, no second derivatives) and the exact Hessian only
         where Gauss-Newton does not apply (#2603). It changes the iteration
-        path, not the point converged to. Pass ``{"gauss_newton": False}``
-        for the exact Hessian.
+        path, not the point converged to. Where Gauss-Newton stops short of
+        convergence (a large-residual fit, #2663) the solve is repeated once
+        with the exact Hessian. Pass ``{"gauss_newton": False}`` for the exact
+        Hessian throughout.
     hessian : {"gauss-newton", "observed"}
         Information matrix passed to :func:`fisher`: the expected (Gauss-Newton)
         ``Jᵀ W J`` or the observed ``½ ∇²`` of the fitted objective.
@@ -472,7 +474,16 @@ def estimate_parameters(
     # own default local solve, so refusing it made every local-solver call raise
     # (#1617). Any other status has no point to estimate from.
     if result.status not in ("optimal", "feasible", "local_optimal"):
-        raise ValueError(f"Estimation solve failed with status: {result.status}")
+        hint = ""
+        if method != "trf" and (solver_options or {}).get("gauss_newton") is True:
+            # #2663: the default ("auto") already retries with the exact Hessian;
+            # an explicit True is honoured as asked, so say what to change.
+            hint = (
+                " (solver_options requested gauss_newton=True; the Gauss-Newton "
+                "Hessian can stall on a large-residual fit, so try "
+                "gauss_newton='auto' or False)"
+            )
+        raise ValueError(f"Estimation solve failed with status: {result.status}{hint}")
 
     return _estimation_result(
         em,
