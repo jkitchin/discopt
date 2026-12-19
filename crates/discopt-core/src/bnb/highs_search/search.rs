@@ -359,10 +359,17 @@ pub trait SearchEnv {
     fn queue_tag(&mut self, _ident: NodeIdent) {}
     /// A node was created (pushed on the stack, queued, or pruned at creation).
     fn node_created(&mut self, _ident: NodeIdent) {}
-    /// A node is about to be evaluated (the stack's top), or a child committed by
-    /// strong branching was evaluated inside `branch`. Called on every evaluation;
-    /// the environment decides what is a first selection.
+    /// A node is about to be evaluated (the stack's top). Called on every evaluation;
+    /// the environment decides what is a first selection. A child committed by strong
+    /// branching inside `branch` is reported through [`Self::committed_selected`].
     fn node_selected(&mut self, _node: &NodeData) {}
+    /// A child committed by strong branching, the `k`-th `BranchStep::Commit` of the
+    /// last [`Self::branch`], is reported selected. The control replays the commits
+    /// only after `branch` returned, so an environment that reads the node's box from
+    /// its domain must use what it recorded for commit `k` instead (#2664).
+    fn committed_selected(&mut self, node: &NodeData, _k: usize) {
+        self.node_selected(node);
+    }
     /// A node's processing ended.
     fn node_closed(&mut self, _id: u64, _fate: NodeFate) {}
     /// After a main-loop round: bounds updated, solutions synced, limits checked,
@@ -558,7 +565,10 @@ impl Search {
         let n0 = self.nodestack.len();
         let parent0 = (n0 >= 2).then(|| &self.nodestack[n0 - 2]);
         let out = env.branch(self.nodestack.last().unwrap(), parent0, depth);
-        let mut committed: Option<usize> = None;
+        // The committed child awaiting its report: its stack index and its commit's
+        // ordinal among the steps.
+        let mut committed: Option<(usize, usize)> = None;
+        let mut ncommits = 0usize;
         for step in &out.steps {
             match *step {
                 BranchStep::Commit {
@@ -570,8 +580,8 @@ impl Search {
                 } => {
                     // A child committed before without an `Update` is selected first: it
                     // is this commit's parent.
-                    if let Some(i) = committed.take() {
-                        env.node_selected(&self.nodestack[i]);
+                    if let Some((i, k)) = committed.take() {
+                        env.committed_selected(&self.nodestack[i], k);
                     }
                     let parent_id = self.nodestack.last().unwrap().ident.id;
                     self.branch_to(decision, branching_point, pos);
@@ -589,7 +599,8 @@ impl Search {
                         env.node_created(sib);
                     }
                     env.node_closed(parent_id, NodeFate::Branched);
-                    committed = Some(n - 1);
+                    committed = Some((n - 1, ncommits));
+                    ncommits += 1;
                 }
                 BranchStep::Update {
                     lower_bound,
@@ -603,14 +614,14 @@ impl Search {
                     top.lp_objective = lp_objective;
                     top.opensubtrees = opensubtrees;
                     // A committed child is reported selected with its evaluated values.
-                    if let Some(i) = committed.take() {
-                        env.node_selected(&self.nodestack[i]);
+                    if let Some((i, k)) = committed.take() {
+                        env.committed_selected(&self.nodestack[i], k);
                     }
                 }
             }
         }
-        if let Some(i) = committed.take() {
-            env.node_selected(&self.nodestack[i]);
+        if let Some((i, k)) = committed.take() {
+            env.committed_selected(&self.nodestack[i], k);
         }
         let r = out.result;
         if let Some((decision, bp, ocl, lb, est, child_lb, pos)) = out.branched {

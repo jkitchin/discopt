@@ -1746,6 +1746,9 @@ pub(super) struct HighsEnv<'a, 'b> {
     lurking: Option<super::lurking::Lurking>,
     /// The id of the node evaluated last (profile split of node-LP iterations).
     last_eval: Option<u64>,
+    /// The box [`Self::node_selected`] reports instead of the live domain: set by
+    /// `committed_selected` to what strong branching recorded for that commit (#2664).
+    selected_box: Option<(Vec<f64>, Vec<f64>)>,
     /// `NodeData::nodeBasis` (`DISCOPT_HIGHS_NODE_BASIS`): each evaluated node's
     /// optimal LP basis and reduced costs, keyed by node id, for its children to start
     /// from when the search reaches them by a backtrack or a queue pick. Cleared when
@@ -2730,8 +2733,16 @@ impl SearchEnv for HighsEnv<'_, '_> {
         }
         d.open.insert(id);
         let ns = self.ctx.ns;
-        let mut lo = self.eval.dom.col_lower[..ns].to_vec();
-        let mut hi = self.eval.dom.col_upper[..ns].to_vec();
+        // A child committed by strong branching is reported after `branch` returned,
+        // when the domain holds the last commit's box (and the final branching
+        // change): its own box is the one recorded at its commit (#2664).
+        let (mut lo, mut hi) = match self.selected_box.take() {
+            Some((l, h)) => (l[..ns].to_vec(), h[..ns].to_vec()),
+            None => (
+                self.eval.dom.col_lower[..ns].to_vec(),
+                self.eval.dom.col_upper[..ns].to_vec(),
+            ),
+        };
         if let Some(p) = node.ident.parent {
             if let Some((plo, phi, settled)) = d.boxes.get_mut(&p) {
                 for j in 0..ns {
@@ -2773,6 +2784,18 @@ impl SearchEnv for HighsEnv<'_, '_> {
             None,
             None,
         );
+    }
+    fn committed_selected(&mut self, node: &NodeData, k: usize) {
+        if self.dbg.is_some() {
+            let b = self.eval.commit_boxes.as_ref().and_then(|b| b.get(k));
+            debug_assert!(
+                b.is_some(),
+                "no box recorded for strong-branching commit {k}"
+            );
+            self.selected_box = b.cloned();
+        }
+        self.node_selected(node);
+        self.selected_box = None;
     }
     fn node_closed(&mut self, id: u64, fate: NodeFate) {
         let Some(d) = self.dbg.as_mut() else { return };
@@ -3736,6 +3759,8 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     ) -> Option<Self> {
         let mut eval = HighsEval::new(ctx)?;
         eval.tighten_cutoff = false;
+        // Only the debugger reports a committed child's box (#2664).
+        eval.commit_boxes = dbg.is_some().then(Vec::new);
         let pc = Pseudocost::new(
             ctx.ns,
             if lim.strong_branch {
@@ -3788,6 +3813,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             conf: None,
             lurking: None,
             last_eval: None,
+            selected_box: None,
             node_bases: std::collections::BTreeMap::new(),
             hsep: None,
             node_simplex: None,

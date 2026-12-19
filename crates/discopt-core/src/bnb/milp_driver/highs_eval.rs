@@ -126,6 +126,13 @@ pub(super) struct HighsEval {
     /// node (solve coordinates) in [`Self::ray`] for its dual proof.
     pub keep_ray: bool,
     pub ray: Option<Vec<f64>>,
+    /// The debugger's boxes of the children strong branching committed to (#2664):
+    /// `Some` while a debugger is attached, then [`Self::branch`] records, for each
+    /// `BranchStep::Commit` in order, the local domain `(col_lower, col_upper)` right
+    /// after that child was propagated and evaluated. The control reports a committed
+    /// child only after `branch` returns, when the domain has moved on to the last
+    /// commit (and the final branching change), so the live domain is the wrong box.
+    pub commit_boxes: Option<Vec<(Vec<f64>, Vec<f64>)>>,
 }
 
 /// See [`HighsEval::sb_budget`].
@@ -188,6 +195,7 @@ impl HighsEval {
             stats: EvalStats::default(),
             keep_ray: false,
             ray: None,
+            commit_boxes: None,
         })
     }
 
