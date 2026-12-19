@@ -366,6 +366,11 @@ def is_posynomial(expr: Expression, model: Model) -> Optional[PosynomialForm]:
         if mono is None:
             return None
         coeff = mono.coeff * scale
+        if coeff == 0.0:
+            # An exactly-zero term adds nothing: Python's ``sum()`` starts every
+            # expression with ``0 +``, which made any GP written with it a
+            # "signomial" and sent it off the GP route (performance-plan 173).
+            continue
         if coeff <= _POS_TOL:
             # Non-positive coefficient -> signomial, not a posynomial.
             return None

@@ -24079,3 +24079,42 @@ tree, and no Rust API for that exists.
 The seed's cost on the small cells (eight_process 3.4 → 0.4 s) is real, and
 it remains the target. The direct lever is to cut the seed's own cost (its
 NLP solves, 172.1), not to avoid the seed. That work is not started.
+
+## 173. The automatic GP route falls through without a certificate (2026-12-19)
+
+The #2589 GP fast path in `solve_model` returned its result whatever it
+was. On nemhaus that is `iteration_limit`, uncertified: every variable is
+fixed by an equality, so the log-space KKT check has nothing to assess. The
+convex-QP route, which certifies nemhaus in 0.27 s, never ran. nemhaus was
+the one instance lost in the df58235a7 MINLPLib run against e6cbe3b04.
+
+### 173.1 The change
+
+The fast path now ends the solve only when its result is certified, or the
+time limit cut it short (status `time_limit`).
+Otherwise it logs and falls through to the other routes. Its point goes to
+`Model.solve` through a context variable (`_GP_FALLBACK_POINT`). There it is
+checked with `verify_point` on the declared model and offered to the final
+result by `_adopt_verified_incumbent`. A worse point is not adopted.
+
+This is bound-neutral wherever the GP route certifies or times out. Only 2
+corpus instances take the route: prob07 (certified, unchanged) and nemhaus.
+
+Found along the way: `is_posynomial` rejected a term with a zero
+coefficient as "non-positive". Python's `sum()` starts with `0 +`, so a GP
+written with `sum()` was classified as a signomial. Exactly-zero terms are
+now skipped; negative ones are still rejected. `classify_gp` and
+`implied_positive_gp` give identical answers on all 1609 corpus instances
+before and after (no `.nl` model carries a literal zero term).
+
+### 173.2 Measurement
+
+Base is origin/main 229aac595 (the three changed files restored), new is
+the branch. 30 s, interleaved, 2 reps, points checked with `verify_point`:
+
+- nemhaus :: base `iteration_limit`, uncertified, 31.0 (both reps);
+  new `optimal`, certified, 31.0 on `convex-qp`, 0.26-0.27 s.
+- prob07 :: `optimal`, certified, 154990.2294 on the GP route in both arms,
+  0.32-0.36 s.
+
+Oracle: nemhaus 31.0, prob07 154990.2294. Net: +1 solved (nemhaus).

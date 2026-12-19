@@ -12801,6 +12801,10 @@ class Model:
         # after which the declared model cannot be rebuilt to judge it against.
         _verified_caller_seed()
         _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
+        from discopt.solver import _GP_FALLBACK_POINT
+
+        _gp_fallback: list = []
+        _gp_token = _GP_FALLBACK_POINT.set(_gp_fallback)
         try:
             with (
                 deadline_scope(_primary_tl),
@@ -12841,6 +12845,7 @@ class Model:
                 )
         finally:
             _HEUR_FIRST_SEED.reset(_hf_token)
+            _GP_FALLBACK_POINT.reset(_gp_token)
             if _debug_guard is not None:
                 _debug_guard.__exit__(None, None, None)
             # Drop the wall-clock deadline ``solve_model`` stashes on the model
@@ -13248,6 +13253,34 @@ class Model:
                     _ep_internal = objective_sense_sign(self) * float(_early_seed.objective)
                     _ep_led.record_offer(
                         _ep_mod.KEY, accepted=True, improved=True, obj=_ep_internal
+                    )
+
+        # --- The automatic GP route's uncertified point (section 173) --------- #
+        # The GP fast path found it, could not certify it, and left the budget to
+        # the other routes; it is judged here on the declared model, like the early
+        # seed above, and installed only if it improves on the route's result.
+        if _gp_fallback and isinstance(result, SolveResult):
+            _gp_obj, _gp_x = _gp_fallback[0]
+            _gp_by_name = {getattr(k, "name", k): v for k, v in _gp_x.items()}
+            if all(v.name in _gp_by_name for v in self._variables):
+                from discopt.validation.feasibility import verify_point as _gp_verify
+
+                _gp_flat = np.concatenate(
+                    [
+                        np.ravel(np.asarray(_gp_by_name[v.name], dtype=np.float64))
+                        for v in self._variables
+                    ]
+                )
+                if _gp_verify(self, _gp_flat).ok:
+                    _adopt_verified_incumbent(
+                        self,
+                        result,
+                        _gp_obj,
+                        {v.name: np.asarray(_gp_by_name[v.name]) for v in self._variables},
+                        abs_gap_tolerance,
+                        what="GP fast path: DISCARDING its verified point",
+                        issue="#2589",
+                        adopted_log="GP fast path: adopted its verified point",
                     )
 
         # --- Adopt a DECLINED convex-kernel attempt's dual bound (#1422) ------ #
