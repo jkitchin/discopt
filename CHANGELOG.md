@@ -281,8 +281,15 @@ The release procedure that produces these entries is documented in
   load the 60 s slow-lane test `test_maxmineig2_is_certified_at_its_optimum` can miss
   its certificate, so it is marked expected-fail when uncertified. Its soundness checks
   (no bound above the optimum, no incumbent below it) still run every time.
+- **A separable convex objective in many variables may never be proved optimal on the
+  native spatial kernel (#2651).** On a 100-variable sum of squares with one `sin` row the
+  kernel finds the optimum at once, but its lower bound stalls about 2% below it, so a
+  solve without `time_limit` does not return with `nlp_solver="pounce"` or `"ipm"`.
+  The answer is never wrong. 0.16.0 behaves the same. `DISCOPT_NATIVE_SPATIAL_KERNEL=0`
+  certifies it in under 2 s. `tutorial_solver_selection.ipynb` keeps its earlier saved
+  outputs until the fix.
 
-These are the only two instances of the 1,610 MINLPLib models that 0.16.0 certifies and
+The first two are the only instances of the 1,610 MINLPLib models that 0.16.0 certifies and
 0.17.0 does not, confirmed in two interleaved reruns. Release panel at 30 s: 0.17.0
 certifies 801 (0.16.0: 727, SCIP 10.0: 827), with 0 wrong answers and all 1,487
 returned incumbents verified.
