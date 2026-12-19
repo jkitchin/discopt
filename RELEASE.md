@@ -10,15 +10,14 @@ For each release, fill in:
 - `vX.Y.Z` -- the target version
 - `vA.B.C` -- the previous released version
 
-The next planned release is **`v0.16.0`** (minor bump on top of `v0.15.0`: new
-public API -- `discopt.heuristics.rens`, `nl_dive`, `feasibility_nlp`, `oa_rounding` and
-`lp_dive` (#2516, #2534), `undercover(lp_reference=)` (#2496), `solve_milp(max_improving_sols=)`
-(#2495) and `lazy_overruled_callback` (#2521) -- changed defaults (linear MILPs with
-`lazy_constraints` on the LP branch-and-cut, #2513/#2514; worklist probing, #2510; and the
-graduated heuristic flags of #2495, #2496, #2515, #2516, #2517, #2534 and #2548), retired
-lazy-master flags (#2521), and correctness fixes for false certificates (#2521, #2541,
-#2542, #2544, #2551); no dependency floor changes).
-
+The next planned release is **`v0.17.0`** (minor bump on top of `v0.16.0`: new
+public API -- `estimate_parameters(method="trf")` (#2619) and black-box `dm.custom` least
+squares in `estimate` (#2609) -- changed defaults (the exact Boolean elimination route,
+#2642; SCIP's locks heuristic, #2643; projected hull rows, #2594; shared-service cuts,
+#2606; univariate tangent cuts in the native kernel, #2629; root FBBT before the primal
+phases, #2635; convexity-unknown continuous models on spatial B&B, #2604), the
+`pounce-solver>=0.22` dependency floor (#2623, #2640), and correctness fixes for false
+certificates and bounds (#2573, #2574, #2579, #2585, #2593, #2598, #2624, #2627, #2639)).
 ---
 
 ## 1. Pre-flight
