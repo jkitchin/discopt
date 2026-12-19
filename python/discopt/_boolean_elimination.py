@@ -92,6 +92,7 @@ MAX_TRACE_CELLS = 1 << 32
 #: decline up front a model whose estimated work would not fit the time budget.
 _OPS_PER_SECOND = 3e8
 #: Monomials of the expanded polynomial.
+CAPTURE_SECONDS = 2.0  # capture budget floor; 2% of the time limit if larger
 MAX_TERMS = 500_000
 #: Expansion operations (products and additions of monomials).
 MAX_EXPAND_OPS = 20_000_000
@@ -130,14 +131,18 @@ class Decline(Exception):
 _ONE: frozenset = frozenset()
 
 
-def _exact(value) -> Fraction:
+def _exact(value) -> Fraction | int:
+    """The exact value of a binary64 constant: an ``int`` when integral (cheap
+    arithmetic on the common case), else a ``Fraction``. Both are exact."""
     v = float(value)
     if not math.isfinite(v):
         raise Decline("non-finite constant")
+    if v.is_integer():
+        return int(v)
     return Fraction(v)
 
 
-def _scalar(node) -> Fraction:
+def _scalar(node) -> Fraction | int:
     arr = np.asarray(node.value)
     if arr.size != 1:
         raise Decline("non-scalar constant")
@@ -163,12 +168,18 @@ class _Expander:
     boolean: set
     fixed: dict
     variables: dict = field(default_factory=dict)
+    deadline: Optional[float] = None
+    _next_clock: int = 0
     ops: int = 0
 
     def charge(self, n: int) -> None:
         self.ops += n
         if self.ops > MAX_EXPAND_OPS:
             raise Decline("expansion work budget")
+        if self.deadline is not None and self.ops >= self._next_clock:
+            self._next_clock = self.ops + (1 << 16)
+            if time.perf_counter() > self.deadline:
+                raise Decline("deadline while expanding")
 
     def leaf(self, var: Variable, elem: int) -> dict:
         key = (var._index, elem)
@@ -176,7 +187,7 @@ class _Expander:
         if key in self.fixed:
             v = self.fixed[key]
             return {_ONE: v} if v else {}
-        return {frozenset((key,)): Fraction(1)}
+        return {frozenset((key,)): 1}
 
     def add(self, out: dict, q: dict, sign: Fraction | int = 1) -> None:
         self.charge(len(q))
@@ -192,7 +203,10 @@ class _Expander:
     def mul(self, p: dict, q: dict) -> dict:
         self.charge(len(p) * len(q))
         out: dict = {}
-        for m1, c1 in p.items():
+        for row, (m1, c1) in enumerate(p.items()):
+            if row & 255 == 255 and self.deadline is not None:
+                if time.perf_counter() > self.deadline:
+                    raise Decline("deadline while expanding")
             for m2, c2 in q.items():
                 dup = m1 & m2
                 if dup and not dup <= self.boolean:
@@ -268,7 +282,7 @@ class _Expander:
             if set(right) - {_ONE} or not right.get(_ONE):
                 raise Decline("division by a non-constant or zero")
             d = right[_ONE]
-            return {m: c / d for m, c in left.items()}
+            return {m: Fraction(c) / d for m, c in left.items()}
         if node.op == "**":
             if set(right) - {_ONE}:
                 raise Decline("non-constant exponent")
@@ -353,18 +367,24 @@ def _carrier(model: Model, mu: int):
     ub = float(np.asarray(expr.ub).reshape(()))
     if lb > -_FREE or ub < _FREE:
         return None
-    from discopt._relax.binary_multilinear_reform import _detect_objvar_row
+    # With a single row, that row is the only candidate. capture() validates it
+    # exactly (tau linear, on the improving side) and declines otherwise. A generic
+    # row search here cost 43 s on hadamard_9 and is not needed.
+    if len(model._constraints) != 1:
+        return None
+    return (expr, 0)
 
-    found = _detect_objvar_row(model, float(mu))
-    return None if found is None else (expr, found[0])
 
-
-def capture(model: Model) -> Capture:
+def capture(model: Model, deadline: Optional[float] = None) -> Capture:
     """Read ``model`` into a :class:`Capture`, or raise :class:`Decline`."""
     from discopt._relax.binary_multilinear_reform import _model_carries_unsupported_state
 
     if model._objective is None:
         raise Decline("no objective")
+    # At most one row (the objective-variable carrier) can be accepted; say no before
+    # the carrier search, which scans every row (seconds on faclay80).
+    if len(model._constraints) > 1:
+        raise Decline("constraints beyond the objective row")
     if _model_carries_unsupported_state(model) or getattr(model, "_complementarities", None):
         raise Decline("model carries structure outside rows")
     mu = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
@@ -374,7 +394,7 @@ def capture(model: Model) -> Capture:
     if rows:
         raise Decline("constraints beyond the objective row")
     boolean, fixed, box = _domains(model, tau)
-    ex = _Expander(boolean=boolean, fixed=fixed)
+    ex = _Expander(boolean=boolean, fixed=fixed, deadline=deadline)
     carrier = None
     if found is None:
         poly = ex.expand(model._objective.expression)  # the user objective f(x)
@@ -405,8 +425,8 @@ def capture(model: Model) -> Capture:
         if not ok:
             raise Decline("objective row does not bind on the improving side")
         # tau* = (rhs - g(x)) / a  =>  f(x) = rhs/a - g(x)/a
-        poly = {m: -c / a for m, c in g.items()}
-        poly[_ONE] = poly.get(_ONE, 0) + rhs / a
+        poly = {m: -Fraction(c) / a for m, c in g.items()}
+        poly[_ONE] = poly.get(_ONE, 0) + Fraction(rhs) / a
         if not poly[_ONE]:
             del poly[_ONE]
         carrier = (tau, a, rhs, g)
@@ -799,8 +819,10 @@ def solve(
     """
     t0 = time.perf_counter()
     deadline = t0 + budget_fraction * float(time_limit)
+    # Reading the model must stay cheap next to the solve it may replace.
+    capture_deadline = min(deadline, t0 + max(CAPTURE_SECONDS, 0.02 * float(time_limit)))
     try:
-        cap = capture(model)
+        cap = capture(model, capture_deadline)
         poly = cap.poly
         n = len(cap.coords)
         nonconst = [c for m, c in poly.items() if m]

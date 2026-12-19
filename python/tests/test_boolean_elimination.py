@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 import random
+import time
 
 import discopt.modeling as dm
 import numpy as np
@@ -305,3 +306,27 @@ def test_solve_entry_point_respects_the_flag(monkeypatch):
     r_off = build().solve(time_limit=60)
     assert "boolean-elimination" not in (r_off.algorithm_route or "")
     assert r_off.objective == pytest.approx(r_on.objective, abs=1e-6)
+
+
+def test_many_rows_decline_before_the_carrier_search():
+    """More than one row can never be captured; the decline must not scan rows."""
+    m = dm.Model("rows")
+    x = [m.binary(f"x{i}") for i in range(4)]
+    for i in range(3):
+        m.subject_to(x[i] + x[i + 1] <= 1)
+    m.minimize(-x[0] * x[1] - x[2])
+    with pytest.raises(be.Decline, match="constraints beyond the objective row"):
+        be.capture(m)
+
+
+def test_capture_honours_its_deadline():
+    """An expansion past its deadline declines instead of running on."""
+    m = dm.Model("deadline")
+    x = [m.binary(f"x{i}") for i in range(12)]
+    expr = 0
+    for i in range(12):
+        expr = expr + (x[i] - x[(i + 5) % 12]) * (x[(i + 1) % 12] + x[(i + 7) % 12])
+    m.minimize(expr * expr)
+    with pytest.raises(be.Decline, match="deadline"):
+        be.capture(m, deadline=time.perf_counter() - 1.0)
+    be.capture(m)  # the same model is captured without a deadline
