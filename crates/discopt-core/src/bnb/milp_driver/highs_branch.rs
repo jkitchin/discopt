@@ -442,6 +442,9 @@ impl HighsEval {
         bc: &BranchCtx<'_>,
     ) -> BranchOutcome {
         debug_assert!(self.dom.changed_cols().is_empty());
+        if let Some(b) = self.commit_boxes.as_mut() {
+            b.clear();
+        }
         let mut steps: Vec<BranchStep> = Vec::new();
         // The node on top of the control's stack, as the control will see it after
         // each step, and the node under it.
@@ -521,6 +524,12 @@ impl HighsEval {
             // A commitment changed the domain: evaluate the new top node.
             debug_assert!(!self.dom.changed_cols().is_empty());
             result = self.evaluate_in_branch(ctx, pc, &mut cur, under.as_ref(), bc);
+            // Every commit returns from selection before anything else touches the
+            // domain, so this is the committed child's box: its bound change, its
+            // propagation and its evaluation, and nothing of a later commit (#2664).
+            if let Some(b) = self.commit_boxes.as_mut() {
+                b.push((self.dom.col_lower.clone(), self.dom.col_upper.clone()));
+            }
             steps.push(BranchStep::Update {
                 lower_bound: cur.lower_bound,
                 estimate: cur.estimate,

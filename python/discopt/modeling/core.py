@@ -7148,6 +7148,10 @@ def _adopt_verified_incumbent(
         )
     else:
         result.gap = None
+    # #2666: ``root_gap`` is against the FINAL incumbent (its docstring), so it
+    # follows the adopted point, in every driver's ``|obj - rb| / max(1, |obj|)`` form.
+    if result.root_bound is not None and math.isfinite(float(result.root_bound)):
+        result.root_gap = abs(float(obj) - float(result.root_bound)) / max(1.0, abs(float(obj)))
     _ci_log.debug(
         "%s %.12g (previous: %s)",
         adopted_log,
