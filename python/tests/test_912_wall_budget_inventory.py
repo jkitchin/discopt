@@ -1056,6 +1056,13 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "h_deadline = min(deadline, time.perf_counter() + cap)",
         "contract",
     ),
+    # #2668: ``_heur_first_slot_end`` -- when the phase's slot (first pass plus its
+    # extension, both fixed fractions of the caller's ``time_limit``) ends, so the
+    # solve stops waiting for the concurrent LP dive by the slot time the phase left
+    # unused. The phase's own budget, re-derived; it decides when to stop waiting,
+    # not how much work any heuristic does. Neither the phase nor the dive is armed
+    # under ``deterministic``.
+    ("solver.py", "end = t0 + budget", "contract"),
     # The completion stop (``DISCOPT_HEUR_FIRST_COMPLETION``): an NLP may stop at a
     # feasible iterate only after ``after_s``, so a cheap solve still converges.
     # Decides when to stop, over an iterate already found.

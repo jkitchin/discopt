@@ -2840,10 +2840,12 @@ class SolverTuning:
 
     heur_lp_dive: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_LP_DIVE"))
     """LP-guided dive with backtracking after one OBBT round (#2491,
-    :func:`discopt.heuristics.lp_dive`), run by ``Model.solve`` when the
-    heuristics-first phase found no point (:func:`discopt.solver._lp_dive_point`).
-    ``"auto"`` (OFF pending its section 5 panel, see :data:`DEFAULT_OFF_HEURISTICS`
-    and ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``."""
+    :func:`discopt.heuristics.lp_dive`), run by ``Model.solve`` beside the
+    heuristics-first phase (:func:`discopt.solver._start_concurrent_lp_dive`), or
+    after it (:func:`discopt.solver._lp_dive_point`); its point is used only when the
+    phase found none. ``"auto"`` (ON since its section 5 panel, #2595, see
+    ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"``. Honoured whether
+    given as ``tuning=``, ``heuristics=`` or ``DISCOPT_HEUR_LP_DIVE`` (#2668)."""
 
     heur_feasibility_nlp: str = field(
         default_factory=lambda: _env_heur("DISCOPT_HEUR_FEASIBILITY_NLP")
