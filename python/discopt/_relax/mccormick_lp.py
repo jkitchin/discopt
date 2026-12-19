@@ -1505,7 +1505,13 @@ class MccormickLPRelaxer:
         # #1520: no except. ``equilibrate_relaxation_lp`` is an exact numpy rescale and
         # ``solve_assembled_full`` declines by status (``"other"`` -> ``None`` below).
         bl = [(float(bounds[i, 0]), float(bounds[i, 1])) for i in range(bounds.shape[0])]
-        c2, a2, b2, bd2, col_scale = equilibrate_relaxation_lp(inc.c, a_csr, b, bl, None)
+        # #2660: ``A`` may be wider than ``inc.c`` when a ``PoolColumnExtension``
+        # appended columns; they carry no objective cost, exactly as in
+        # ``solve_assembled_full``. Without the pad the equilibration crashed.
+        c_full = np.asarray(inc.c, dtype=np.float64)
+        if a_csr.shape[1] > c_full.size:
+            c_full = np.concatenate([c_full, np.zeros(a_csr.shape[1] - c_full.size)])
+        c2, a2, b2, bd2, col_scale = equilibrate_relaxation_lp(c_full, a_csr, b, bl, None)
         status, bound, x_s, _, farkas = inc.solve_assembled_full(
             a2,
             b2,
@@ -1531,7 +1537,14 @@ class MccormickLPRelaxer:
             # equilibrated basis has different scaling, so don't carry it as a warm
             # start (the ``nrows`` guard would reject it anyway).
             x_orig = (np.asarray(x_s, dtype=np.float64) * col_scale)[: self._n_orig]
-            return MccormickLPResult(status="optimal", lower_bound=float(bound), x=x_orig)
+            # #2660: ``c_override`` makes ``solve_assembled_full`` drop the objective
+            # offset, so add it back here. Equilibration leaves the optimal value
+            # unchanged, so ``bound + obj_offset`` is the relaxation's ``c·x +
+            # obj_offset`` that every other path returns. Without it a negative
+            # offset yielded a lower bound above the LP optimum (unsound).
+            return MccormickLPResult(
+                status="optimal", lower_bound=float(bound) + float(inc.obj_offset), x=x_orig
+            )
         return None
 
     def expected_build_cost(self) -> Optional[float]:
