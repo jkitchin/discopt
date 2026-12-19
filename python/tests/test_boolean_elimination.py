@@ -330,3 +330,20 @@ def test_capture_honours_its_deadline():
     with pytest.raises(be.Decline, match="deadline"):
         be.capture(m, deadline=time.perf_counter() - 1.0)
     be.capture(m)  # the same model is captured without a deadline
+
+
+@pytest.mark.parametrize(
+    "option",
+    [{"milp_solver": "highs"}, {"nlp_bb": True}, {"highs_options": {"presolve": "off"}}],
+    ids=["milp_solver", "nlp_bb", "highs_options"],
+)
+def test_route_steps_aside_for_an_engine_the_caller_named(option, monkeypatch):
+    """An explicit engine choice is honoured, not replaced by the exact route."""
+    pytest.importorskip("highspy")
+    monkeypatch.delenv("DISCOPT_BOOLEAN_ELIMINATION", raising=False)
+    m = dm.Model("named")
+    x = [m.binary(f"x{i}") for i in range(4)]
+    m.minimize(x[0] * x[1] - x[2] * x[3] + x[1] * x[2])
+    r = m.solve(time_limit=30, **option)
+    assert "boolean-elimination" not in (r.algorithm_route or "")
+    assert r.objective == pytest.approx(-1.0, abs=1e-6)

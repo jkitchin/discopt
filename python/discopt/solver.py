@@ -22019,6 +22019,14 @@ def solve_model(
         and not _has_bb_callbacks
         and not _feasibility_callbacks
         and cut_callback is None
+        # An engine the caller named (a native GDP method, a MILP solver, NLP-B&B,
+        # HiGHS options, lazy rows) is a request this route would not honour.
+        and gdp_method not in NATIVE_GDP_METHODS
+        and gdp_method != "oa"  # the deprecated alias of the MIP-NLP engine
+        and kwargs.get("milp_solver") in (None, "auto")
+        and nlp_bb is None
+        and lazy_constraints is None
+        and highs_options is None
     ):
         from discopt import _boolean_elimination
 

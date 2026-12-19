@@ -92,7 +92,8 @@ MAX_TRACE_CELLS = 1 << 32
 #: decline up front a model whose estimated work would not fit the time budget.
 _OPS_PER_SECOND = 3e8
 #: Monomials of the expanded polynomial.
-CAPTURE_SECONDS = 2.0  # capture budget floor; 2% of the time limit if larger
+CAPTURE_SECONDS = 2.0  # capture budget floor; 2% of the time limit if larger ...
+CAPTURE_MAX_SECONDS = 10.0  # ... up to this ceiling (#1153: a carve must saturate)
 MAX_TERMS = 500_000
 #: Expansion operations (products and additions of monomials).
 MAX_EXPAND_OPS = 20_000_000
@@ -820,7 +821,8 @@ def solve(
     t0 = time.perf_counter()
     deadline = t0 + budget_fraction * float(time_limit)
     # Reading the model must stay cheap next to the solve it may replace.
-    capture_deadline = min(deadline, t0 + max(CAPTURE_SECONDS, 0.02 * float(time_limit)))
+    capture_s = min(CAPTURE_MAX_SECONDS, max(CAPTURE_SECONDS, 0.02 * float(time_limit)))
+    capture_deadline = min(deadline, t0 + capture_s)
     try:
         cap = capture(model, capture_deadline)
         poly = cap.poly

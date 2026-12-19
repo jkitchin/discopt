@@ -354,6 +354,12 @@ def _scan() -> dict[tuple[str, str], int]:
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
+        "_boolean_elimination.py",
+        "deadline = t0 + budget_fraction * float(time_limit)",
+        1,
+        "split",  # exact Boolean route: the solve's limit split between it and the fallback
+    ),
+    (
         "_lp_dive.py",
         "return max(1, int((deadline - time.perf_counter()) * 1000.0))",
         1,
