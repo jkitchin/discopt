@@ -17617,6 +17617,12 @@ _HEUR_FIRST_LP_PUMP_SHARE = 0.3
 #: sub-MIP), and fails in well under that where it finds nothing.
 _HEUR_FIRST_UC_LP_SHARE = 1.0
 
+#: SCIP's locks heuristic's cap as a share of the whole phase (#2492), run before
+#: LP-only undercover. Standalone at 15 s on the #2492 class-A instances its points
+#: came at 1.98 s (gabriel09), 2.72 s (portfol_robust200_03) and 3.51 s
+#: (transswitch0039r); 0.4 of the 9 s phase at ``time_limit=30`` is 3.6 s.
+_HEUR_FIRST_LOCKS_SHARE = 0.4
+
 
 def _uc_lp_ref_enabled() -> bool:
     from discopt._relax.undercover import undercover_lp_ref_enabled
@@ -18198,6 +18204,12 @@ def _heur_first_run(
     start_deadline = t0 + _HEUR_FIRST_START_FRAC * budget
     uc_lp_tried = False
     pre: list[tuple[str, float]] = []
+    # SCIP's locks heuristic (#2492; ``heuristics={"locks": ...}``, ON since its
+    # section 5 panel) needs no start either and runs first: where it fails it fails
+    # fast (a propagation cutoff in well under 0.5 s on 15 of the 21 #2492 class-A
+    # probes, standalone at 15 s), and its points came at 2.0-3.5 s.
+    if general and tuning.heuristic_runs("locks"):
+        pre.append(("locks", _HEUR_FIRST_LOCKS_SHARE))
     if general and tuning.heuristic_runs("undercover") and _uc_lp_ref_enabled():
         pre.append(("undercover", _HEUR_FIRST_UC_LP_SHARE))
     if schedule and schedule[0][0] == "lp_feasibility_pump":

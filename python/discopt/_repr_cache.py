@@ -46,7 +46,7 @@ import numpy as np
 from discopt._evaluator_cache import _value_bytes, id_column
 from discopt.modeling.core import Constraint, Model
 
-__all__ = ["readonly_model_repr"]
+__all__ = ["box_query_model_repr", "readonly_model_repr"]
 
 _ATTR = "_readonly_repr_cache"
 
@@ -131,6 +131,35 @@ def readonly_model_repr(model: Model) -> Any:
         return entry[2]
     repr_ = model_to_repr(model, None)
     setattr(model, _ATTR, (key, pins, repr_))
+    return repr_
+
+
+_BOX_ATTR = "_box_query_repr_cache"
+
+
+def box_query_model_repr(model: Model) -> Any:
+    """A read-only repr of *model* for queries that take their box explicitly, or
+    ``None`` when *model* is not cacheable (see :func:`_state_key`).
+
+    The key is :func:`readonly_model_repr`'s without the variable bounds, so a
+    caller that sets bounds per node (a sub-NLP fixing integers, a B&B node box)
+    reuses one repr instead of marshalling the model again on every call. Only a
+    query that reads no bound from the repr may use it: ``propagate_box(lb, ub, ms)``
+    takes its whole box as arguments (``crates/discopt-python/src/expr_bindings.rs``).
+    The same contract as :func:`readonly_model_repr` holds: query it, never mutate it.
+    """
+    from discopt._rust import model_to_repr
+
+    state = _state_key(model)
+    if state is None:
+        return None
+    key, pins = state
+    key = key[:6] + key[7:]  # index 6 is the bounds column
+    entry = getattr(model, _BOX_ATTR, None)
+    if entry is not None and entry[0] == key:
+        return entry[2]
+    repr_ = model_to_repr(model, None)
+    setattr(model, _BOX_ATTR, (key, pins, repr_))
     return repr_
 
 

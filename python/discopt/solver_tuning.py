@@ -98,6 +98,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "lp_dive",
     "feasibility_nlp",
     "oa_rounding",
+    "locks",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -117,6 +118,7 @@ _HEUR_MODES = ("auto", "on", "off")
 #: (2026-12-11, with ``DISCOPT_HEUR_FIRST_LINEAR_ROWS``).
 #: ``lp_dive`` (#2491) graduated on its panel (2026-12-16, #2595), run beside the
 #: heuristics-first phase (``DISCOPT_LP_DIVE_CONCURRENT``).
+#: ``locks`` (#2492, SCIP's ``heur_locks.c``) graduated on its panel (2026-12-18).
 DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
@@ -2858,6 +2860,13 @@ class SolverTuning:
     :func:`discopt.heuristics.oa_rounding`), in the heuristics-first phase.
     ``"auto"`` (ON, panel owed, ``docs/dev/flag-retirement-audit.md``), ``"on"`` or
     ``"off"``."""
+
+    heur_locks: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_LOCKS"))
+    """SCIP's locks heuristic (#2492, :func:`discopt.heuristics.locks`): fix the
+    binaries by their rounding locks with Rust FBBT after each fixing, then a
+    sub-NLP, run first in the heuristics-first phase. ``"auto"`` (ON since its
+    section 5 panel, 2026-12-18, ``docs/dev/flag-retirement-audit.md``), ``"on"`` or
+    ``"off"`` (the opt-out)."""
 
     def __post_init__(self) -> None:
         for _hk in HEURISTIC_KEYS:

@@ -179,6 +179,14 @@ the greedy clustering by relative distance and SCIP's default parameter values a
 that file onto discopt's NLP evaluator and sub-NLP heuristic. Its module docstring lists the
 changes.
 
+`python/discopt/_relax/locks_heuristic.py` and the `lock_fixings` loop in
+`crates/discopt-core/src/presolve/nl_dive.rs` are a derived work of SCIP's
+`src/scip/heur_locks.c` (the same release): the fixing order by total rounding locks, the
+value rule (fewer locks, then the objective coefficient, then a draw with
+`roundupprobability`), propagation only after a locked fixing, the one flip on a refuted
+fixing, the minimum fixing rate and SCIP's default parameter values were written after
+reading that file; no code was copied. The module docstring lists the changes.
+
 ```
 
                                  Apache License

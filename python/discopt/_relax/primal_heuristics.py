@@ -2422,7 +2422,7 @@ def subnlp(
         outcome: Optional dict this call fills with why it returned what it did
             (#2143), for a caller that memoizes failed fixings
             (:class:`_FixingMemo`): ``"refuted"`` is set to ``"integer_rows"``,
-            ``"fbbt"`` or ``"reduced"`` when the integer fixing itself was proved
+            ``"dag_fbbt"``, ``"fbbt"`` or ``"reduced"`` when the integer fixing itself was proved
             to admit no point (a proof over the fixed box, independent of the
             start), and ``"nlp_status"`` to the backend's :class:`SolveStatus`
             when an NLP was solved (``"nlp_raised"`` when it raised).
@@ -2476,6 +2476,16 @@ def subnlp(
             if _refuted_by_integer_rows(model, int_mask, x0, feas_tol):
                 outcome["refuted"] = "integer_rows"
                 return None
+
+            # #2492: the Rust DAG FBBT on the fixed box, before node FBBT and the NLP
+            # (``_subnlp_dag_refute_enabled``). A quarter of ``time_budget`` at most.
+            if _subnlp_dag_refute_enabled():
+                dag_s = _SUBNLP_DAG_FBBT_MAX_S
+                if time_budget is not None and time_budget > 0.0:
+                    dag_s = min(_SUBNLP_DAG_FBBT_MAX_S, 0.25 * float(time_budget))
+                if _refuted_by_dag_fbbt(model, int_mask, x0, lb_orig, ub_orig, dag_s):
+                    outcome["refuted"] = "dag_fbbt"
+                    return None
 
             # Tighten bounds on integer variables; ``saved_bounds`` restores them.
             offset = 0
@@ -5767,6 +5777,85 @@ def _integer_linear_rows(model: Model, int_mask: np.ndarray) -> list[_IntegerRow
         )
     _INT_ROW_CACHE[model] = (key, rows)
     return rows
+
+
+#: Most wall seconds the DAG FBBT check of one fixing may take
+#: (:func:`_refuted_by_dag_fbbt`). Measured (#2492): on the pump's assignments it
+#: decided in 6-97 ms, except nuclear14a's two infeasible ones, which it proved only
+#: after 8.7 s each; past the cap the check is no claim and the fixing goes on.
+_SUBNLP_DAG_FBBT_MAX_S = 0.5
+
+
+def _subnlp_dag_refute_enabled() -> bool:
+    """``DISCOPT_SUBNLP_DAG_REFUTE`` (#2492), read at call time. Default OFF, panel
+    owed; ``=1`` opts in.
+
+    ON: :func:`subnlp` first propagates the box with its integers fixed through the
+    Rust DAG FBBT (``ModelRepr.propagate_box``, the propagation the LP dive refutes
+    its boxes with) and refuses a fixing it proves empty, before node FBBT and the
+    NLP. Heuristic only: a refused fixing is a sub-NLP not solved, and no bound reads
+    it.
+
+    Measured (#2492, the LP pump's assignments on 10 MINLPLib instances, each fixed in
+    SCIP 10 as ground truth): of 7 assignments SCIP proves infeasible, this check
+    refutes 4 in 6-18 ms (crudeoil_li05, portfol_robust200_03, gastrans582_cold13) and
+    2 more only after 8.7 s (nuclear14a, past the cap); ``subnlp`` had spent 2.7-10.0 s
+    on each, its node FBBT refuting one of them (portfol, after 2.4 s). On the 9
+    assignments ``subnlp`` completes, it refutes none.
+
+    Why OFF: its section 5 panel (89 instances, 30 s, one rep) was cert-clean, with
+    certified 60 -> 61 (gastrans582_cold13) and points 77 -> 79. But in a 3-rep
+    recheck, bchoco07's in-solve ``oa_rounding`` incumbent failed the panel's
+    independent check (``check_feasibility``, absolute 1e-5) in 4 of 5 ON finds
+    (equality residuals 1.9e-5 to 0.18), and in 0 of 5 OFF finds. The points pass
+    ``verify_point``, whose allowance on that row scales with its terms (about 175
+    there). The refutation only skips sub-NLPs, so the mechanism is the later
+    completions it leaves time for, which stop at their first row-feasible iterate.
+    Graduating it needs that bchoco07 disagreement resolved: either the completions
+    meet the absolute check, or the panel's tolerance is changed on purpose.
+    """
+    return os.environ.get("DISCOPT_SUBNLP_DAG_REFUTE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _refuted_by_dag_fbbt(
+    model: Model,
+    int_mask: np.ndarray,
+    x: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    max_s: float,
+) -> bool:
+    """Whether the Rust DAG FBBT proves the box ``(lb, ub)`` empty with the integer
+    columns fixed at their values in ``x``, within ``max_s`` seconds.
+
+    ``False`` is no claim: the model has no cacheable repr (a Rust builder, fast-API
+    rows, or a constraint that is not a plain :class:`Constraint`), the repr is not in
+    the model's column space, or propagation stopped at its time cap with a box. The
+    repr is the bound-free one (:func:`~discopt._repr_cache.box_query_model_repr`):
+    ``propagate_box`` reads its whole box from the arguments.
+
+    FBBT is an interval proof with no feasibility tolerance, so a fixing whose only
+    completions violate a row by up to the final check's tolerance can be refused.
+    Such a fixing loses at most a point that tolerance would have admitted; the
+    node-FBBT refutation that follows makes the same trade.
+    """
+    from discopt._lp_dive import _block_sizes, _propagate
+    from discopt._repr_cache import box_query_model_repr, repr_in_model_space
+
+    rep = box_query_model_repr(model)
+    if rep is None or not repr_in_model_space(model, rep):
+        return False
+    lo = np.asarray(lb, dtype=np.float64).copy()
+    hi = np.asarray(ub, dtype=np.float64).copy()
+    lo[int_mask] = x[int_mask]
+    hi[int_mask] = x[int_mask]
+    ms = max(1, int(1000.0 * max_s))
+    return _propagate(rep, _block_sizes(model), lo, hi, ms) is None
 
 
 def _refuted_by_integer_rows(

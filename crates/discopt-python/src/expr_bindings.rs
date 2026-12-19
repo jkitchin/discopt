@@ -993,6 +993,85 @@ impl PyModelRepr {
         Ok((out.into_any().unbind(), d.into()))
     }
 
+    /// The fixing loop of SCIP's `locks` heuristic (#2492): fix ``cols[k]`` to
+    /// ``values[k]`` in order, propagating with the worklist FBBT where
+    /// ``propagate[k]``, one flip on a refuted fixing (see
+    /// `discopt_core::presolve::nl_dive::lock_fixings`). ``lb``/``ub`` and ``cols``
+    /// are per variable block. Returns ``(box, stats)`` where ``box`` is
+    /// ``(lb, ub)`` or ``None`` at a dead end. The box is a candidate, never a bound.
+    #[pyo3(signature = (lb, ub, cols, values, propagate, time_limit_ms=None, max_row_visits=200_000))]
+    #[allow(clippy::too_many_arguments)]
+    fn lock_fixings(
+        &self,
+        py: Python<'_>,
+        lb: numpy::PyReadonlyArray1<f64>,
+        ub: numpy::PyReadonlyArray1<f64>,
+        cols: Vec<usize>,
+        values: Vec<f64>,
+        propagate: Vec<bool>,
+        time_limit_ms: Option<u64>,
+        max_row_visits: usize,
+    ) -> PyResult<(PyObject, PyObject)> {
+        use discopt_core::presolve::fbbt::Interval;
+        use discopt_core::presolve::nl_dive::lock_fixings;
+        let n = self.inner.variables.len();
+        let (lb, ub) = (lb.as_array(), ub.as_array());
+        if lb.len() != n || ub.len() != n {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "lock_fixings: lb/ub must have one entry per variable block ({n}), got {} / {}",
+                lb.len(),
+                ub.len()
+            )));
+        }
+        if values.len() != cols.len() || propagate.len() != cols.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "lock_fixings: cols, values and propagate must have the same length",
+            ));
+        }
+        if let Some(&bad) = cols.iter().find(|&&c| c >= n) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "lock_fixings: column {bad} out of range ({n} blocks)"
+            )));
+        }
+        let seed: Vec<Interval> = (0..n).map(|i| Interval::new(lb[i], ub[i])).collect();
+        let deadline = time_limit_ms
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+        let (bx, st) = py.allow_threads(|| {
+            lock_fixings(
+                &self.inner,
+                seed,
+                &cols,
+                &values,
+                &propagate,
+                max_row_visits,
+                deadline,
+            )
+        });
+        let d = PyDict::new(py);
+        d.set_item("fixed", st.fixed)?;
+        d.set_item("already_fixed", st.already_fixed)?;
+        d.set_item("propagations", st.propagations)?;
+        d.set_item("flips", st.flips)?;
+        d.set_item("dropped", st.dropped)?;
+        d.set_item("cutoff", st.cutoff)?;
+        d.set_item("timed_out", st.timed_out)?;
+        let out = match bx {
+            None => py.None(),
+            Some(b) => {
+                let l: Vec<f64> = b.iter().map(|x| x.lo).collect();
+                let u: Vec<f64> = b.iter().map(|x| x.hi).collect();
+                (
+                    numpy::PyArray1::from_vec(py, l),
+                    numpy::PyArray1::from_vec(py, u),
+                )
+                    .into_pyobject(py)?
+                    .into_any()
+                    .unbind()
+            }
+        };
+        Ok((out, d.into()))
+    }
+
     /// FBBT from the caller's box ``[lb, ub]`` (one entry per variable block),
     /// leaving the repr's own bounds untouched (#2492). The same propagation as
     /// :meth:`fbbt` on a repr whose bounds were tightened to that box

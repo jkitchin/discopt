@@ -24118,3 +24118,171 @@ the branch. 30 s, interleaved, 2 reps, points checked with `verify_point`:
   0.32-0.36 s.
 
 Oracle: nemhaus 31.0, prob07 154990.2294. Net: +1 solved (nemhaus).
+
+## 174. #2492 class A: SCIP's locks heuristic and DAG refutation in subnlp (2026-12-18)
+
+Class A of #2492 is the instances where the phase finds no integer assignment that
+completes. Nine of its 15 had no point in a 30 s solve: gastrans582 x5,
+crudeoil_li05, gabriel09, nuclear25a and portfol_robust200_03.
+
+### 174.1 Entry experiments
+
+- Each of the LP pump's assignments was fixed in SCIP 10 as ground truth. Of 7
+  that SCIP proves infeasible, the Rust DAG FBBT (`ModelRepr.propagate_box`)
+  refutes 4 in 6-18 ms, where `subnlp` had spent 2.7-10 s on each. It refutes
+  none of the 9 that complete. 6 assignments (nuclear25a, nuclear14b) are
+  undecided even by SCIP.
+- SCIP seed study (`randomseedshift` 0-4, 30 s):
+  - crudeoil_li05 is found 2/5 and nuclear25a 1/5. SCIP's default-seed points
+    there are luck, not a target.
+  - portfol_robust200_03 is found 5/5 by `locks` in 0.74-0.80 s, and gabriel09
+    4/5 by `locks` in 3-4 s.
+  - gastrans582 cold13 and mild10 are found 5/5 by tree heuristics in 5-13 s
+    (#2595).
+- SCIP's locks plus its sub-NLP alone, presolve on/off: portfol 0.39/0.24 s,
+  gabriel09 3.07/0.87 s.
+
+### 174.2 Change
+
+- `heuristics.locks`, `_relax/locks_heuristic.py`: SCIP 10.0.2's `heur_locks.c`
+  (order, value rule, 65 % fixing rate, seed 73) over a Rust fixing loop
+  (`nl_dive.rs` `lock_fixings`: incremental worklist FBBT after each locked
+  fixing, one flip on a refutation). It is completed by `subnlp` on the
+  propagated box.
+- Standalone at 15 s it finds verified points on:
+  - gabriel09, in 1.98 s (a Python prototype took 9.5 s, 7.45 s of it
+    propagation);
+  - portfol_robust200_03, 2.72 s;
+  - transswitch0039r, 3.51 s;
+  - crudeoil_lee3_07.
+
+  Elsewhere it ends in a propagation cutoff in under 0.4 s, except:
+  - nuclear14a and nuclear25a, where the fixing loop alone takes 6.7-7.6 s;
+  - nuclear14b, where the completion NLP hits its iteration limit.
+- It is first in the heuristics-first phase, on 0.4 of it.
+- `subnlp`'s DAG refutation (`DISCOPT_SUBNLP_DAG_REFUTE`, section 174.3) uses a
+  bound-free repr cached per model (`_repr_cache.box_query_model_repr`).
+
+### 174.3 Measurements and verdicts
+
+**Locks panel.** In-repo corpus plus the 15 class-A instances: 89 instances,
+30 s, one rep.
+- Cert-clean: 0 problems, certified 61 = 61.
+- Points 77 -> 78.
+- Wall 1005 vs 1007 s (sd of the per-instance difference 0.43 s).
+
+**Locks 3-rep recheck.**
+- gabriel09: 3/3 vs 0/3.
+- nuclear14b: better 3/3.
+- hda: worse 3/3, from about 2.4 s spent on a completion that fails.
+
+**Verdict on locks:** graduated, default ON.
+
+**DAG refutation panel.** Same 89 instances.
+- Cert-clean.
+- Certified 60 -> 61 (gastrans582_cold13).
+- Points 77 -> 79.
+
+**DAG refutation 3-rep recheck.** Load 3-5, so its point counts are
+contaminated. Its feasibility findings are not:
+- With the refuter ON, bchoco07's in-solve `oa_rounding` incumbent failed the
+  panel's absolute 1e-5 check in 4 of 5 finds (residuals 1.9e-5 to 0.18).
+- With it OFF, 0 of 5 failed.
+- The ON points pass `verify_point`, whose row-scaled allowance on that row is
+  about 175.
+
+**Verdict on the DAG refutation:** default OFF, panel owed.
+
+### 174.4 Falsified
+
+- Running the locks completion under the phase's first-feasible-iterate stop:
+  hda's failure fell from 2.42 to 1.59 s, but nuclear14b's rose from 3.12 to
+  7.94 s, and gabriel09's NLP ended in ERROR. Not shipped.
+- Tightened boxes for the pump (FBBT/OBBT on crudeoil_li05 and nuclear25a): mixed,
+  no point on nuclear25a.
+
+## 175. #2595: the gastrans582 tree, measured again (2026-12-19)
+
+Goal: first points within 30 s on the five gastrans582 instances still without one
+after section 174 (cold13, cool12_95, freezing30, mild10, mild10_95). Measured on
+`fe50b42`. Scripts and run data in the session scratchpad, not committed.
+
+### 175.1 Where the dive's 22 s go, in-solve
+
+30 s `Model.solve`, one run each: the dive opens at 3.9-4.5 s, builds its kernel spec in
+3.8-4.8 s (2.4 s standalone; the heuristics phase competes for the interpreter), runs
+OBBT for 8.4-9.1 s, and has about 9 s of tree. Only the dive builds a spec in these
+solves, so there is no second build to share. OBBT: two rounds of 746 and 795 LPs on the
+5243 x 15311 kernel LP at 4 threads (12.9 ms per LP on one thread, 20.9 ms of thread
+time at four: the 4 vCPUs give 2.1x). 98 % of an LP's time is HiGHS `run()` (about 200
+simplex iterations per warm-started LP); setting costs and reading the solution are
+0.4 ms. The round is already filtered and greedily ordered (Gleixner et al. 2017), so
+there is no cheap cut there.
+
+OBBT, not FBBT, is what tightens the box: summed over continuous columns, the root FBBT
+box is 515 decades of log10 width wider than the two-round OBBT box, one OBBT round
+leaves 30, and the kernel's own propagation adds nothing over FBBT at the root. 321 of
+the 515 decades are on OBBT's operand columns, 212 elsewhere; 4 columns are fixed.
+
+### 175.2 An exact `c * x * |x|` rule in the Rust FBBT (built, default OFF)
+
+Weymouth rows read `((c * |q|) * q) / D - y`. As two independent factors the product
+rule stalls: `q |q| in [1, 4]` with `q in [-10, 10]` gives `q >= 0.1` where the exact
+preimage is `[1, 2]`. `DISCOPT_FBBT_SIGNED_SQUARE` matches `x * |x|`, `x * (c |x|)` and
+their mirrors (`UnOp::Abs` or `MathFunc::Abs`) and uses the monotone image
+`[lo |lo|, hi |hi|]` forward (intersected with the product rule's) and
+`sign(s) sqrt(|s|)` backward, outward-rounded. Rust tests: the toy above, a negative and
+a straddling band, and 1000+ sampled feasible points over three shapes, four constants
+and four boxes, none cut, the ON box never wider than OFF. On real data, SCIP's feasible
+point on freezing30, cool12_95 and cold13 stays inside the ON root box and inside the ON
+box with its integers fixed (largest excess 2.7e-12).
+
+What it does on the dive's assignments (those that passed propagation and went to the
+spatial refuter, 0.6 s each): freezing30, 232 of 232 refuted by DAG FBBT alone, ON
+(0 of 232 OFF); cool12_95, 0 of 71 either way.
+
+Falsified as a fix for the gap. 30 s solves, interleaved, 2 reps x 5 instances: ON 1 of 10
+points (mild10_95 once), OFF 3 of 10 (cold13 twice, mild10_95 once). ON reaches its
+first completion 2-3 s earlier on freezing30 and mild10, but those leaves do not
+complete; the changed path lost cold13's early leaf. n is small and the dive is
+path-sensitive (a different first leaf decides each run), so this reads as "does not
+help", not as a measured harm. Its corpus panel is in 175.4.
+
+### 175.3 One-flip repair of a failed leaf, again (falsified on these leaves)
+
+With the rule ON, filtering a leaf's 250 one-flip neighbours by DAG FBBT takes 1.2-1.4 s
+(about 5 ms each, against 4.8 s with the kernel filters in 165.2). Survivors and
+completions (the dive's own `complete`, three attempts, fresh 200 s budget): cool12_95
+22 survivors, none completes (6.5-16.8 s each); mild10_95 25 survivors, none completes;
+freezing30 0 survivors. Caveat: the leaf captured was each dive's first completion, which
+ran at the 30 s deadline, so whether the leaf itself completes was not tested. 165.4's
+one-flip lead is a property of cool12's leaf, not of these.
+
+### 175.4 Corpus panel for `DISCOPT_FBBT_SIGNED_SQUARE`
+
+Panel (`flag_onoff_corpus_panel.py`, the in-repo corpus plus the 15 class-A instances
+of section 174, 89 instances, 30 s, one rep, 2 jobs): 0 instances with a problem, 157
+incumbent feasibility checks, certified 60 -> 62 (gained gastrans582_mild10 and
+gastrans582_warm31, lost none), points 77 -> 80 (+mild10, +warm31, +nuclear14b), wall
+1012 -> 1002 s (per-instance mean -0.11 s, sd 0.70). Of the 60 instances certified in
+both arms, 57 have identical node counts; cvxnonsep_nsig30 4167 -> 3709,
+cvxnonsep_psig30 5725 -> 5981 and tspn08 95 -> 93 are time-limited or known spread.
+Objective changes: bchoco06 0.95896 -> 0.95491 (maximize), hda -4513 -> -4345 (known
+noisy, section 174), heatexch_gen3 1.354e6 -> 8.60e5.
+
+Gastrans582 alone, 30 s solves interleaved ON/OFF, 4-5 reps on six instances (the run
+was stopped at 25 of 36 rows of its last batch): OFF 8 of 22 points, ON 6 of 23. Per
+instance OFF/ON: cold13 2/4 vs 1/4, cool12_95 0/4 vs 0/4, freezing30 0/4 vs 1/5, mild10
+2/4 vs 1/4, mild10_95 2/4 vs 2/4, warm31 2/2 vs 1/2. The panel's two gains are within
+this spread. Verdict: cert-clean, neutral on the corpus, no effect on the gastrans
+first-point gap. Kept default OFF (audit row).
+
+### 175.5 Where #2595 stands
+
+Not closed, and nothing here moves it. The first point on these instances is decided by
+which leaf the dive reaches first after a 13 s front end (spec and OBBT), and each run's
+first leaf differs. Measured and ruled out this round: a cheaper OBBT (its time is
+HiGHS's), FBBT in place of OBBT (515 decades looser), exact signed-square propagation
+(above), and one-flip leaf repair (175.3). SCIP gets these points from its sub-NLP at
+nodes 7-23 of an ordinary tree, so what remains untested is the main B&B tree itself
+reaching integral nodes within 30 s, rather than the dive.
