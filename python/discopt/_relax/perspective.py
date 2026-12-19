@@ -188,16 +188,26 @@ def _objective_hessian(model: Model):
 
     ``Q`` follows the classifier's ``0.5 x'Qx`` convention, so a term ``q*x^2``
     appears as ``Q[j, j] = 2q``.
+
+    ``Q`` is a scipy CSR matrix at every size (#2678). The pass reads only the
+    diagonal and each row's off-diagonal entries, both available from the sparse
+    structure, so it never needs the dense ``(n, n)`` matrix. Densifying it cost
+    8*n**2 bytes even for a linear objective (``nnz == 0``): 9.1 GiB on a
+    34,940-variable MILP, which died with ``_ArrayMemoryError`` inside
+    ``Model.solve()``.
     """
+    import scipy.sparse as sp
+
     from .problem_classifier import (
         _EXTRACTION_DECLINES,
+        _FORCE_SPARSE_Q,
         _extract_quadratic_coefficients,
-        dense_Q,
     )
 
     if model._objective is None:
         return None
     n = sum(v.size for v in model._variables)
+    token = _FORCE_SPARSE_Q.set(True)
     try:
         Q, _c, _d = _extract_quadratic_coefficients(model._objective.expression, model, n)
     except _EXTRACTION_DECLINES as exc:
@@ -208,7 +218,11 @@ def _objective_hessian(model: Model):
         # which crashed OA's decomposition (#1802; ``patterns.py`` already had it).
         logger.debug("perspective reform: objective is not quadratic (%s)", exc)
         return None
-    Q = dense_Q(Q)
+    finally:
+        _FORCE_SPARSE_Q.reset(token)
+    # ``_materialise_Q`` returns a dense (0, 0) array for n == 0 even when forced
+    # sparse; normalise so every consumer sees CSR.
+    Q = sp.csr_matrix(Q, dtype=np.float64)
     if model._objective.sense == ObjectiveSense.MAXIMIZE:
         Q = -Q
     return Q, n
@@ -237,9 +251,24 @@ def find_candidates(model: Model) -> list[_Candidate]:
     Q, _n = hess
     if Q.ndim != 2 or Q.shape[0] != Q.shape[1]:
         return []
+    if Q.nnz == 0:
+        # A linear objective has no square to lift (#2678).
+        return []
     rows = _semicontinuity_rows(model)
     if not rows:
         return []
+    # Read the two gates off the sparse structure (#2678): the diagonal, and per
+    # row the sum of |off-diagonal| entries. #1397: sum the off-diagonals
+    # DIRECTLY rather than as ``row_sum - |diag|``; that difference of two large
+    # numbers absorbed a genuine cross-term of 1e-5 against a 1e12 diagonal and
+    # read a non-separable row as separable. Summing only off-diagonal entries has
+    # no cancellation (every term is non-negative), so the absolute comparison
+    # against ``_ZERO_TOL`` stays coherent. The tolerance does not move.
+    coo = Q.tocoo()
+    diag = Q.diagonal()
+    is_off = coo.row != coo.col
+    off_sum = np.zeros(Q.shape[0], dtype=np.float64)
+    np.add.at(off_sum, coo.row[is_off], np.abs(coo.data[is_off]))
 
     out: list[_Candidate] = []
     for v in model._variables:
@@ -253,27 +282,14 @@ def find_candidates(model: Model) -> list[_Candidate]:
                 continue
             if flat >= Q.shape[0]:
                 continue
-            if Q[flat, flat] <= _ZERO_TOL:
+            if diag[flat] <= _ZERO_TOL:
                 continue
-            # #1397: sum the off-diagonals DIRECTLY. The previous form,
-            # ``np.abs(Q[flat, :]).sum() - abs(Q[flat, flat])``, is a difference of two
-            # large numbers, so the quantity compared against the absolute 1e-12 was
-            # itself scale-dependent: with ``Q[flat, flat] = 1e12`` (ulp 1.2e-4) a
-            # genuine cross-term of 1e-5 is absorbed by the row sum and the subtraction
-            # returns exactly 0.0 -- a non-separable row read as separable, and the
-            # separability gate is a *soundness* condition per this docstring, not a
-            # heuristic. Summing only the off-diagonal entries has no cancellation at
-            # all (every term is non-negative), so its error is relative to ``off``
-            # itself and the absolute comparison is coherent again. The tolerance does
-            # not move: this is a yardstick fix, not a tolerance fix (#1397 non-goal).
-            row = np.abs(Q[flat, :])
-            off = float(np.delete(row, flat).sum())
-            if off > _ZERO_TOL:
+            if off_sum[flat] > _ZERO_TOL:
                 continue
             if _bound(v, e, "lb") < -_ZERO_TOL:
                 continue
             ind_var, ind_elem, u = hit
-            out.append(_Candidate(v, e, flat, ind_var, ind_elem, u, 0.5 * float(Q[flat, flat])))
+            out.append(_Candidate(v, e, flat, ind_var, ind_elem, u, 0.5 * float(diag[flat])))
     return out
 
 

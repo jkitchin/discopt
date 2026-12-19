@@ -197,6 +197,9 @@ class MilpIIS:
     # Constraints in the lattice candidate (:func:`_lattice_candidate`; None: not
     # used). The name is from the mod-2 candidate it generalizes.
     parity_rows: Optional[int] = None
+    # Constraints in the grown row subset the filter ran on (order flag ``g``,
+    # :func:`_grown_iis`; None: not used, or the whole model was filtered).
+    grown_rows: Optional[int] = None
     n_lattice: int = 0  # probes proven infeasible by the exact lattice test, no solve
     n_exact: int = 0  # confirmations decided exactly when presolve-off could not
     ladder_size: Optional[int] = None  # elements left by the oracle ladder (None: not run)
@@ -3244,21 +3247,80 @@ def _parse_order(order: str) -> tuple[str, bool, bool, bool]:
 
     A permutation of ``"ICB"`` (phase order), optionally followed by ``"-"`` and
     flags: ``r`` visits elements in reverse, ``n`` skips the candidate stages, ``l``
-    runs the staged-oracle ladder (:func:`_milp_iis_arrays`) before filtering.
-    E.g. ``"CIB-r"``, ``"ICB-n"``, ``"CIB-l"``.
+    runs the staged-oracle ladder (:func:`_milp_iis_arrays`) before filtering, ``g``
+    filters a grown row subset instead of the whole model (:func:`_grown_iis`; not in
+    the returned tuple, since it wraps the filter rather than changing it).
+    E.g. ``"CIB-r"``, ``"ICB-n"``, ``"CIB-l"``, ``"CIB-g"``.
     """
     phases, _, flags = order.partition("-")
     if (
         sorted(phases) != ["B", "C", "I"]
-        or not set(flags) <= {"r", "n", "l"}
+        or not set(flags) <= {"r", "n", "l", "g"}
         or len(set(flags)) != len(flags)
         or ("-" in order and not flags)
     ):
         raise ValueError(
             "order must be a permutation of 'ICB' with optional '-' flags "
-            f"('r' reverse, 'n' no candidate stage, 'l' oracle ladder), got {order!r}"
+            "('r' reverse, 'n' no candidate stage, 'l' oracle ladder, 'g' grown row subset), "
+            f"got {order!r}"
         )
     return phases, "r" in flags, "n" not in flags, "l" in flags
+
+
+#: Order flag ``g``: the share of the overall budget the growing stage may use, and
+#: its limit when there is no overall budget. Measured on the MIPcc27 public models
+#: 10 and 15-18 (400 s budget) it used 34-79 s; a share rather than a constant because
+#: the first infeasible set of a large model is itself worth most of the stage.
+_GROW_FRACTION = 0.4
+_GROW_DEFAULT_S = 60.0
+
+
+def _grown_iis(arrays: tuple, order: str, t_start: float, **kwargs) -> MilpIIS:
+    """:func:`_milp_iis_arrays` for an order with flag ``g``: find a small infeasible
+    subset of the rows by adding violated ones (:mod:`discopt._iis_grow`), then run
+    the order without the flag on that subset as a model of its own.
+
+    Nothing rests on the subset being infeasible: the inner run takes its own base
+    proof and confirmations, and an infeasible subset of rows makes the whole model
+    infeasible. When no subset is found, or the inner run cannot prove it, the order
+    runs on the whole model with the time left, as it would without the flag."""
+    from discopt import _iis_grow
+
+    phases, _, flags = order.partition("-")
+    rest = flags.replace("g", "")
+    inner = f"{phases}-{rest}" if rest else phases
+    total = kwargs.pop("total_time_limit")
+    deadline = None if total is None else t_start + float(total)
+    now = time.perf_counter()
+    stop = now + (_GROW_DEFAULT_S if total is None else _GROW_FRACTION * float(total))
+    if deadline is not None:
+        stop = min(stop, deadline)
+    cons = _iis_grow.grow_rows(arrays, kwargs["engine"], stop)
+    if cons is not None and len(cons) < len(arrays[3]):
+        sub, cols = _iis_grow.restrict(arrays, cons)
+        if cols.size:
+            try:
+                res = _milp_iis_arrays(
+                    sub, order=inner, total_time_limit=total, t_start=t_start, **kwargs
+                )
+            except ValueError:
+                pass  # not proven infeasible after all: the whole model decides
+            else:
+                return replace(
+                    res,
+                    bounds=sorted((int(cols[j]), side) for j, side in res.bounds),
+                    integrality=sorted(int(cols[j]) for j in res.integrality),
+                    certificates={
+                        _iis_grow.lift_key(k, cols): _iis_grow.lift_point(
+                            x, cols, arrays[4], arrays[5]
+                        )
+                        for k, x in res.certificates.items()
+                    },
+                    order=order,
+                    grown_rows=len(cons),
+                )
+    res = _milp_iis_arrays(arrays, order=inner, total_time_limit=total, t_start=t_start, **kwargs)
+    return replace(res, order=order)
 
 
 def _milp_iis_arrays(
@@ -3278,8 +3340,22 @@ def _milp_iis_arrays(
     """:func:`milp_iis` on the extracted matrix, with one deletion order."""
     if t_start is None:
         t_start = time.perf_counter()
-    deadline = None if total_time_limit is None else t_start + float(total_time_limit)
     phase_order, reverse, order_sat, use_ladder = _parse_order(order)
+    if "g" in order.partition("-")[2]:
+        return _grown_iis(
+            arrays,
+            order,
+            t_start,
+            include_bounds=include_bounds,
+            time_limit=time_limit,
+            cert_tol=cert_tol,
+            max_batch=max_batch,
+            confirm=confirm,
+            sat_candidate=sat_candidate,
+            total_time_limit=total_time_limit,
+            engine=engine,
+        )
+    deadline = None if total_time_limit is None else t_start + float(total_time_limit)
     sat_candidate = sat_candidate and order_sat
     A, row_lo, row_hi, row_groups, col_lb, col_ub, is_int = arrays
 
@@ -4182,7 +4258,15 @@ def _milp_iis_arrays(
 #: jjliu_clique it completes at 135 s with 255 against the next best 265 (ICB /
 #: CIB) and Gurobi's 265; measured earlier at 60 s it also gave domset-hexgrid
 #: 308 -> 171 and enlight4 19 -> 18.
-DEFAULT_PORTFOLIO: tuple[str, ...] = ("ICB", "CIB", "ICB-r", "ICB-n", "CIB-l", "CIB-n")
+#: ``CIB-g`` (starts from rows grown out of an empty model, ``_iis_grow``) joins for
+#: models too large for the filters to get through from the whole model. With it
+#: against without it on MIPcc27's public set at 600 s: model 15 549 against the whole
+#: model, model 16 239695 against the whole model, models 10 and 17 smaller by 14 and
+#: 1, model 18 the same. Those runs shared a loaded machine; alone on it, model 16
+#: ends at 1682 (the other members: 651472 or more). On the smallset it gives
+#: misc05inf 124 against 127; no other size changes but neos859080 (260 against 262,
+#: both from ICB, so not its doing).
+DEFAULT_PORTFOLIO: tuple[str, ...] = ("ICB", "CIB", "ICB-r", "ICB-n", "CIB-l", "CIB-n", "CIB-g")
 
 
 def _normalize_portfolio(portfolio: Any) -> Optional[tuple[str, ...]]:

@@ -54,6 +54,7 @@ this order inside `_Engine.confirm_infeasible`:
 | Confirmation budgets sized from confirmations (R2) | no effect alone (falsified); needed by the reduction route |
 | Integrality phase relaxes whole columns (integrality + bounds) | dijle 6282 -> 3961 (reduction) -> **2426** at 600 s (Gurobi 2402); neos-942886 47 -> 38; dell 158 -> 157; misc05inf 126 -> 127 |
 | Order flag `i` + `ICB-i` portfolio member (tried, reverted) | misc05inf back to 126, but bell3ainf 124 -> 126: `ICB-i` finishes it so early that the fast-wait window closes before `CIB-l` delivers 124 (126 twice with 6 workers, 124 twice with 5); net one element worse, one more core |
+| Order flag `g` + `CIB-g` portfolio member (`_iis_grow`): start from rows grown out of an empty model | public set, 600 s, 8 threads, with it vs without: model 15 549 vs whole model, model 16 239695 vs whole model (1682 when run alone on the machine), 10 / 17 smaller by 14 / 1, 18 same. Smallset: 48 of 50 sizes the same, misc05inf 124 vs 127 (`CIB-g` won), neos859080 260 vs 262 (`ICB` won both) |
 
 Regression panel for the column-relaxing phase (20 completing smallset instances, 600 s, checker PASSED on all): sizes unchanged except neos-942886 47 -> 38, dell 158 -> 157, misc05inf 126 -> 127. On this 4-core machine the full portfolio gives dijle 4322 at 600 s (its CIB member alone: 2426) -- members share cores here; the competition gives >= 8 threads.
 
