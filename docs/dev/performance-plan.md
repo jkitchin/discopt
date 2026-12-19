@@ -24363,3 +24363,161 @@ none reproducibly lost), with the narrow losses above. **Graduated default ON**,
 opts out. Open: the node rounds' stall rule (`1e-6` relative) lets block cuts keep a
 node in the loop for small gains (waterno2); a per-node progress rule measured over
 this population is the next lever, not part of #2651.
+
+## 177. #2668: the dive beside a phase that gives up early; `tuning=` before `solve_model` (2026-12-19)
+
+**What was wrong.** The concurrent LP dive (section 164) has a deadline fixed at the
+solve's start, 85% of `time_limit`. When the heuristics-first phase returned no point,
+`Model.solve` joined the dive thread and waited for that deadline, however early the
+phase had ended. On #2668's process-synthesis GDP (24 continuous, 12 Booleans, big-M)
+the phase gave up at 0.6-0.8 s of an 8 s solve and the solve then waited for the dive
+until 6.5-7.0 s; the native kernel declined ("the kernel phases' budget is spent") and
+the Python tree ended with no incumbent. Separately, `Model.solve`'s pre-`solve_model`
+work (the phase, the dive) read `solver_tuning.current()` before `solve_model`'s
+`_scoped_tuning` had published `tuning=`, so `tuning=SolverTuning(heur_lp_dive="off")`
+did not stop the dive, and the explicit `tuning=` moved the solve off the kernel.
+
+**Measured first: where the dive's points come from.** The 10 gastrans582 instances of
+#2595 (the dive's graduation population), 30 s `Model.solve`, `OMP/OPENBLAS/MKL/RAYON
+_NUM_THREADS=1`, one run each on `e25157398`: the phase spends its whole slot on every
+instance (ends at 17.4-17.6 s of its 17.3-17.5 s slot; the slot is the first pass plus
+the second, capped at 70% of the limit), and the dive's 4 points (cold13_95, mild11,
+mild11_95, warm31_95) come at 21.4-23.9 s from the solve's start, after the phase. So
+the dive's useful time is the part of its window after the phase's slot; a phase that
+quits early hands back time the dive was never sized to use.
+
+**Built.** When the phase ends with no point, the solve waits for the dive until its own
+deadline moved earlier by the part of the phase's slot the phase did not use
+(`_lp_dive_wait_deadline`, `_heur_first_slot_end`), never before the phase's end; a
+dive still running then is cancelled. The dive's time after the slot is unchanged.
+`publishes_heuristic_stats` now publishes an explicit `tuning=` as the ambient tuning
+for the whole call, and a `tuning=` that differs from the ambient tuning only in
+`heur_*` switches is handled exactly as `heuristics=` (published, not passed on), so it
+keeps the native kernel. `lp_dive` is recorded in `solver_stats["heuristics"]`. Wall
+budgets only: no bound, cut or acceptance gate changed.
+
+**Measured after** (same machine and settings, one run each):
+
+| | before | after |
+|---|---|---|
+| #2668 GDP, 8 s, default | no incumbent, bound -1974.7 / 1303.5, Python tree | 1946.56, native kernel |
+| #2668 GDP, 8 s, `tuning=SolverTuning(heur_lp_dive="off")` | no incumbent, dive ran 6.4 s, Python tree | 1945.96, native kernel, no dive |
+| #2668 GDP, 30 s, default | `time_limit`, 2006.15, bound 1420.4 | `optimal` 1945.96 at 20.7 s (dive stopped at 7.8 s) |
+| gastrans582 x10, 30 s | points on 4 | points on 5 (cold17_95's from the phase: run noise); early stop fired on 0 |
+
+The dive-off 30 s solve of the GDP still certifies faster (12.9 s): the dive keeps
+`0.85 * time_limit - slot_end` after the slot, about 7 s at 30 s, and finds nothing on
+this model.
+
+## 178. #2669: the lazy route's integral nodes, pruned by bound before separation (2026-12-19)
+
+**What was wrong.** In the LP branch-and-cut's lazy route (`native-milp-lazy`, and the
+convex-MINLP route's in-house OA master, which runs the same driver), the fractional
+node separator already skipped a node whose LP bound met the incumbent, but the
+integral branch did not: every integral vertex went to the user's separator, and a veto
+re-queued the node to be solved and separated again, although the tree prunes that node
+on its bound at import (`process_evaluated` step 1, `cutoff_value`) whatever the
+separator says. On #2669's one-tree Benders model (8 binaries, 4 recourse columns, one
+transportation LP per scenario per call), 109 of 174 separator calls were at points that
+could not improve the incumbent.
+
+**Built.** `DISCOPT_MILP_LAZY_BOUND_PRUNE` (default ON, `=0` opts out): an integral
+node whose LP bound is at or above `tm.cutoff_value()` is not separated; its point is
+withdrawn as a candidate (never offered unseparated) and the node is pruned on its bound.
+Sound: the bound is the node's LP optimum over its own box with every lazy row folded so
+far, a relaxation of the node's feasible set. Counted as `milp_lazy/bound_pruned` (and in
+the route string, which now also counts the repair sub-MIPs' separator calls). Found on
+the way: the `MilpNoiseEntriesRelaxed{,Masked}` profile counters also counted a nested
+sub-MIP's relaxation of its own rows as the caller's (a root heuristic's sub-MIP now runs
+in `relaxable_rows_2223`'s fixture); they now count the top-level solve only, like
+`MilpTinyEntryDecert`.
+
+**Measured, #2669's Benders model** (`OMP/OPENBLAS/MKL/RAYON_NUM_THREADS=1`, 4 cores,
+interleaved, 2 reps each, every run `optimal` at 410.29887660608):
+
+| arm | separator calls | `not_improving` calls | requeues | bound-pruned | wall s |
+|---|---|---|---|---|---|
+| `=0` (before) | 174, 174 | 109, 109 | 99, 99 | 0 | 51.65, 52.78 |
+| default | 97, 101 | 33, 36 | 54, 62 | 65, 65 | 29.40, 29.66 |
+| `DISCOPT_MILP_LAZY_NATIVE=0` (spatial route, 1 run) | 73 | 38 | - | - | 23.41 |
+
+The remaining excess over the spatial route is the restarts and the heuristics under the
+separator, both graduated defaults (measured once each with the gate on:
+`DISCOPT_MILP_LAZY_RESTARTS=0` 60 calls, 17.7 s; `DISCOPT_MILP_LAZY_HEUR=0` 68 calls,
+19.6 s). They were graduated on OA masters, where a separator call is cheap; changing them
+needs its own panel and is not done here. On the `test_2669` no-good model, every
+remaining not-improving call came from the repair sub-MIPs (188 of 1046 with
+`DISCOPT_MILP_LAZY_REPAIR` on, 0 of 349 off).
+
+**Retracted (same day): "the remaining excess is the restarts and the heuristics".**
+Switching them off lowered the count, but that was not the cause. A per-call-site trace
+of the default arm showed three ways the route still asked the separator about a point
+it could not use, none of them specific to restarts:
+
+1. *The accepted optimum waited for the batch's import.* Node results are imported per
+   batch, so an integral node the separator accepted became the incumbent only at the
+   import. On the Benders model the optimum (410.30) was accepted while the tree pruned
+   against 466.64 for the rest of a large batch, and those nodes were separated against
+   the stale value.
+2. *Node heuristic points were separated whether or not they improved.* The candidate a
+   node's heuristics return went to the separator before the improvement test that
+   `inject_incumbent` applies anyway (`adopt_heuristic_point!`, the other heuristics'
+   path, already tested first). 42 calls on the Benders model came from this site.
+3. *Repair sub-MIPs separated points above the incumbent.* `_repair` keeps a sub-MIP's
+   point only below the incumbent, but the sub-MIP had no cutoff, so it separated
+   whatever it found on the way (174 of 565 repair calls on the no-good model).
+
+**Built (part 2), under the same opt-out.** (1) An accepted integral point is installed
+at once (`inject_incumbent`) after `validate_seed_incumbent` re-checks it (integral, in
+the box, every current row) and re-prices it from `c`; the node is still processed at
+the import as before. Counted as `milp_lazy/early_incumbents`. The point is the rounded
+realisation the separator judged, so a near-integral vertex qualifies; a first version
+that required an exactly integral vertex installed 1 point in a run because almost every
+accepted vertex carries an integrality residual near 1e-14. (2) A node heuristic's point
+that does not improve the incumbent is not separated (`milp_lazy/heur_skipped`). (3) Each
+repair sub-MIP gets the row `c x <= best_min - 1e-9`. None of the three can change a
+certificate: (1) installs a point that passed the same checks as any seed, (2) drops a
+point `inject_incumbent` would drop, and (3) changes only a heuristic whose output the
+tree re-checks and re-separates before adopting it.
+
+| arm (Benders model, same setup) | tree calls | repair calls | total | `not_improving` | wall s |
+|---|---|---|---|---|---|
+| part 1 only | - | - | 97, 101 | 33, 36 | 29.40, 29.66 |
+| part 2 | 59, 59 | 11, 10 | 70, 71 | 4, 4 | 20.04, 19.97 |
+| spatial route | - | - | 73 | 38 | 23.41 |
+
+Every run certifies 410.29887660608. On the no-good model (`test_2669`, N=8) the total
+falls from 1434 to 838 calls, with 0 not-improving calls against 565 under `=0`, and the
+cutoff row lets the repair find 8 points (2 before). The heuristic path never fires on the
+no-good model, so the test adds an uncapacitated facility-location model with its
+closed-form Benders cut (`eta_j >= c_kj - sum_i (c_kj - c_ij)^+ y_i`), where it skips 1-2
+points per instance and the opt-out makes 4-9 not-improving calls. `test_2494`'s seed 21
+stopped overruling an Accept (its overruled points never beat the incumbent, and are no
+longer separated); it was replaced by seed 157, chosen by re-measuring seeds 0..199.
+
+**Panel (part 2)** (same script and flag, 74 instances, 20 s, 2 jobs, interleaved, on
+part 1's commit `c2a03f5` plus these changes): 0 instances with a problem, 139 incumbent
+feasibility checks, certified 60 -> 60, none gained or lost, total wall 407.4 s (`=0`)
+vs 402.5 s. Objectives differ only on hda, a spatial-bb instance at the time limit that
+the lazy driver does not reach (OFF found no incumbent in 20 s, ON a verified one; part
+1's panel showed the same 0/3 node split there). Node counts moved on the OA-master
+instances (cvxnonsep_nsig30 2957 -> 3575, cvxnonsep_psig30 3221 -> 3935, m3 29 -> 18,
+clay0303hfsg 156 -> 162), each with the same certified objective and equal or lower
+wall (cvxnonsep_nsig30 16.3 -> 16.0 s, cvxnonsep_psig30 14.0 -> 13.7 s). Firing probe on
+the 18 instances that reach the lazy driver, both arms: the three gates fire on 11
+(cvxnonsep_nsig30 skips 865 heuristic points and prunes 13 nodes, cvxnonsep_psig30 skips
+93, flay03m prunes 42, clay0303hfsg prunes 24 and installs 1 point early; nvs15, fac2,
+st_test1 and st_testgr3 install points early), and all 18 certify the same objective in
+both arms (largest difference 5e-9 absolute, cvxnonsep_nsig30). Cert-clean and not
+harmful: default ON, one opt-out for all four gates.
+
+**Panel** (`flag_onoff_corpus_panel.py --flag DISCOPT_MILP_LAZY_BOUND_PRUNE`, in-repo
+corpus, 74 instances, 20 s, 2 jobs, interleaved): 0 instances with a problem, 139
+incumbent feasibility checks, certified 59 -> 60 (tspn10 gained, a native-spatial
+instance the gate does not reach: timing), none lost, total wall 409 vs 405 s. Firing
+probe (every `solve_milp_lazy_csc_py` call's `lazy_bound_pruned`, summed per instance):
+18 instances reach the lazy driver and the gate fires on 9 (clay0303hfsg 24, flay03m 42,
+cvxnonsep_nsig30 3, flay02m 3, m3 3, st_testgr3 3, cvxnonsep_psig40r 2, fac2 2,
+st_test1 1); all 9 certify the same objective in both arms, wall equal or lower
+(flay03m 1.5 -> 1.1 s, clay0303hfsg 4.9 -> 4.1 s). Cert-clean and not harmful:
+default ON.

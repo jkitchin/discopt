@@ -328,6 +328,19 @@ def enter_milp_route(engine: str) -> None:
     req.applied.update(req.modes)
 
 
+def _differs_only_in_heuristics(tuning: Any, ambient: Any) -> bool:
+    """Whether ``tuning`` equals ``ambient`` in every field but the ``heur_*``
+    switches (#2668)."""
+    from dataclasses import fields
+
+    for f in fields(tuning):
+        if f.name.startswith("heur_"):
+            continue
+        if getattr(tuning, f.name) != getattr(ambient, f.name):
+            return False
+    return True
+
+
 def publishes_heuristic_stats(solve: _F) -> _F:
     """Wrap ``Model.solve``: open a ledger for the call and publish it on the result.
 
@@ -354,7 +367,24 @@ def publishes_heuristic_stats(solve: _F) -> _F:
         # heuristic off must not change the algorithm route.
         switches = kwargs.pop("heuristics", None)
         tuning = kwargs.get("tuning")
-        eff = tuning if tuning is not None else _st.current()
+        ambient = _st.current()
+        if (
+            tuning is not None
+            and not kwargs.get("stream")
+            and _differs_only_in_heuristics(tuning, ambient)
+        ):
+            # #2668: a ``tuning=`` that changes only ``heur_*`` switches is the
+            # typed form of ``heuristics=``, and is handled like it: published as
+            # the ambient tuning, not passed on, so it does not route the solve off
+            # the native kernel.
+            # ``heuristics=`` still wins over ``tuning=``, as below.
+            switches = {
+                **{k: tuning.heuristic_mode(k) for k in _st.HEURISTIC_KEYS},
+                **(switches or {}),
+            }
+            kwargs.pop("tuning")
+            tuning = None
+        eff = tuning if tuning is not None else ambient
         ambient_token = None
         if switches is not None:
             eff = eff.with_heuristics(switches)
@@ -365,6 +395,12 @@ def publishes_heuristic_stats(solve: _F) -> _F:
                 kwargs["tuning"] = eff
             else:
                 ambient_token = _st.set_current(eff)
+        if ambient_token is None and tuning is not None and not kwargs.get("stream"):
+            # #2668: ``Model.solve`` runs work before ``solve_model`` publishes
+            # ``tuning=`` (the heuristics-first phase and the LP dive beside it read
+            # ``solver_tuning.current()``); publish it for the whole call so those
+            # reads honour it too. ``solve_model`` publishes the same object.
+            ambient_token = _st.set_current(eff)
         if kwargs.get("stream") and any(
             eff.heuristic_mode(k) != "auto" for k in ("milp_trivial", "milp_feasibility_jump")
         ):

@@ -18219,10 +18219,10 @@ def _heur_first_point(
     solve's ``time_limit`` counted from ``solve_t0`` (the solve's start; the phase's
     own start when ``None``).
     """
-    budget = min(_HEUR_FIRST_FRAC * float(time_limit), _HEUR_FIRST_CAP_S)
+    t0 = time.perf_counter()
+    budget, ext, ext_until = _heur_first_budgets(time_limit, t0, solve_t0)
     if not np.isfinite(budget) or budget <= 0.0:
         return None
-    t0 = time.perf_counter()
     deadline = t0 + budget
     # The phase runs before ``solve_model`` publishes a solve deadline, and the passes
     # nested in its heuristics (node FBBT's nonlinear tightening reads
@@ -18234,13 +18234,6 @@ def _heur_first_point(
     # restored.
     # In a copy of the context, so nothing a heuristic publishes in a context
     # variable (a tuning scope, a deadline) can outlive the phase.
-    ext = 0.0
-    ext_until = None
-    if _heur_first_extend_enabled():
-        ext = min(_HEUR_FIRST_EXT_FRAC * float(time_limit), _HEUR_FIRST_EXT_CAP_S)
-        ext_until = (t0 if solve_t0 is None else float(solve_t0)) + _HEUR_FIRST_EXT_END * float(
-            time_limit
-        )
 
     def _run() -> tuple[np.ndarray, float, str] | None:
         return contextvars.copy_context().run(
@@ -18264,6 +18257,40 @@ def _heur_first_point(
         _run, depth_need=min(4000 + 8 * depth, 1_000_000)
     )
     return out
+
+
+def _heur_first_budgets(
+    time_limit: float, t0: float, solve_t0: Optional[float] = None
+) -> tuple[float, float, Optional[float]]:
+    """``(budget, ext, ext_until)`` of a heuristics-first phase starting at ``t0``:
+    the first pass's budget, the second pass's (0 when
+    :func:`_heur_first_extend_enabled` is off) and the time the second pass must end
+    by (``None`` when off). Shared by :func:`_heur_first_point` and
+    :func:`_heur_first_slot_end`."""
+    budget = min(_HEUR_FIRST_FRAC * float(time_limit), _HEUR_FIRST_CAP_S)
+    ext = 0.0
+    ext_until = None
+    if _heur_first_extend_enabled():
+        ext = min(_HEUR_FIRST_EXT_FRAC * float(time_limit), _HEUR_FIRST_EXT_CAP_S)
+        ext_until = (t0 if solve_t0 is None else float(solve_t0)) + _HEUR_FIRST_EXT_END * float(
+            time_limit
+        )
+    return budget, ext, ext_until
+
+
+def _heur_first_slot_end(
+    time_limit: float, t0: float, solve_t0: Optional[float] = None
+) -> Optional[float]:
+    """The latest time a heuristics-first phase started at ``t0`` may run to: its
+    first pass and, when on, its second pass (#2668). ``None`` when the phase has
+    no finite budget."""
+    budget, ext, ext_until = _heur_first_budgets(time_limit, t0, solve_t0)
+    if not np.isfinite(budget) or budget <= 0.0:
+        return None
+    end = t0 + budget
+    if ext > 0.0 and ext_until is not None:
+        end = max(end, min(end + ext, ext_until))
+    return end
 
 
 def _heur_first_extend_enabled() -> bool:
@@ -18754,6 +18781,12 @@ def _lp_dive_point(
     out: Optional[tuple[np.ndarray, float, str]] = contextvars.copy_context().run(
         _lp_dive_scoped, model, budget, t0 + budget
     )
+    # #2668: charged to the solve's heuristics ledger like the phase's heuristics.
+    _led = _heuristic_ledger.current()
+    if _led is not None:
+        _led.record_call("lp_dive", time.perf_counter() - t0)
+        if out is not None:
+            _led.record_counts("lp_dive", found=1)
     return out
 
 
@@ -18838,6 +18871,12 @@ class _ConcurrentLpDive:
         self.stop = threading.Event()
         self.out: Optional[tuple[np.ndarray, float, str]] = None
         t0 = time.perf_counter()
+        self.t0 = t0
+        self.deadline = t0 + budget
+        # #2668: recorded from the calling thread, once, when the solve stops
+        # waiting for the dive (``cancel`` or ``result``).
+        self._ledger = _heuristic_ledger.current()
+        self._recorded = False
         ctx = contextvars.copy_context()
         self.thread = threading.Thread(
             target=ctx.run,
@@ -18857,11 +18896,42 @@ class _ConcurrentLpDive:
             **_LP_DIVE_CONCURRENT_KW,
         )
 
+    def _record(self, found: bool) -> None:
+        """Charge the dive to the solve's heuristics ledger (#2668): one call, the
+        wall from its start to when the solve stopped waiting for it."""
+        if self._recorded or self._ledger is None:
+            return
+        self._recorded = True
+        self._ledger.record_call("lp_dive", time.perf_counter() - self.t0)
+        if found:
+            self._ledger.record_counts("lp_dive", found=1)
+
     def cancel(self) -> None:
         self.stop.set()
+        self._record(False)
 
-    def result(self) -> Optional[tuple[np.ndarray, float, str]]:
-        self.thread.join()
+    def result(self, deadline: Optional[float] = None) -> Optional[tuple[np.ndarray, float, str]]:
+        """Wait for the dive and return its re-verified point, or ``None``.
+
+        ``deadline`` (#2668), when earlier than the dive's own, is when the solve
+        stops waiting: a dive still running then is cancelled (as :meth:`cancel`:
+        its thread is not waited for) and ``None`` returned."""
+        if deadline is not None and deadline < self.deadline:
+            self.thread.join(max(0.0, deadline - time.perf_counter()))
+            if self.thread.is_alive():
+                self.cancel()
+                LP_DIVE_STATS["stopped_early"] += 1
+                logger.info(
+                    "lp_dive (#2668): stopped at %.2f s of its %.2f s: the "
+                    "heuristics-first phase ended early with no point, and the part "
+                    "of its slot it did not use goes to the search",
+                    time.perf_counter() - self.t0,
+                    self.deadline - self.t0,
+                )
+                return None
+        else:
+            self.thread.join()
+        self._record(self.out is not None)
         if self.out is None:
             return None
         from discopt.validation.feasibility import verify_point
@@ -18875,6 +18945,33 @@ class _ConcurrentLpDive:
             )
             return None
         return x, float(vr.objective), "lp_dive"
+
+
+#: Probe counters of the concurrent dive (#2668): ``stopped_early`` counts dives the
+#: solve stopped waiting for at :func:`_lp_dive_wait_deadline`.
+LP_DIVE_STATS: collections.Counter = collections.Counter()
+
+
+def _lp_dive_wait_deadline(
+    dive_deadline: float, slot_end: Optional[float], phase_end: float
+) -> float:
+    """When the solve stops waiting for a concurrent dive whose phase ended at
+    ``phase_end`` with no point (#2668): the dive's own deadline, moved earlier by
+    the part of the phase's slot (``slot_end``, :func:`_heur_first_slot_end`) the
+    phase did not use. Never before ``phase_end``.
+
+    The dive's window (``_LP_DIVE_CONCURRENT_END`` of the limit) was sized on
+    gastrans582, where the phase spends its whole slot (17.4-17.6 s of a 30 s solve)
+    and the dive's points come after it (21.5-23.9 s); there this deadline is the
+    dive's own. A phase that gives up early returns the rest of its slot, and that
+    time is the search's, not the dive's: on #2668's GDP the phase ended at 0.6 s of
+    an 8 s solve and the solve then waited for the dive until 6.5 s, leaving the
+    native kernel too little to start. The time the dive keeps after the slot,
+    ``dive_deadline - slot_end``, does not change."""
+    if slot_end is None:
+        return dive_deadline
+    unused = max(0.0, float(slot_end) - float(phase_end))
+    return max(float(phase_end), float(dive_deadline) - unused)
 
 
 def _start_concurrent_lp_dive(
@@ -48696,6 +48793,26 @@ def _milp_lazy_repair_enabled() -> bool:
     return os.environ.get("DISCOPT_MILP_LAZY_REPAIR", "1") != "0"
 
 
+def _milp_lazy_bound_prune_enabled() -> bool:
+    """``DISCOPT_MILP_LAZY_BOUND_PRUNE`` (#2669, default ON; ``=0`` opts out).
+
+    The Rust driver reads the same variable for its gates (an integral node bounded at
+    the cutoff, a heuristic point that cannot improve, an accepted point installed at
+    once). Here it gives each veto-repair sub-MIP an objective cutoff row, so the
+    sub-MIP never hands the separator a point that cannot beat the incumbent: the
+    repair keeps such a point never (``_repair``). Garbage is refused, as in Rust.
+    """
+    raw = os.environ.get("DISCOPT_MILP_LAZY_BOUND_PRUNE", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("", "1", "true", "yes", "on"):
+        return True
+    raise ValueError(
+        f"DISCOPT_MILP_LAZY_BOUND_PRUNE={raw!r} is not recognized (expected 1/0). "
+        "Refusing rather than silently picking an arm."
+    )
+
+
 def _solve_milp_lazy_native(
     model: Model,
     lazy_constraints: Callable,
@@ -48783,6 +48900,7 @@ def _solve_milp_lazy_native(
     state: dict[str, Any] = {"nodes": 0, "best": None, "calls": 0, "rows": 0}
     # Veto repair (``DISCOPT_MILP_LAZY_REPAIR``): see :func:`_milp_lazy_repair_enabled`.
     _repair_on = _milp_lazy_repair_enabled()
+    _repair_cutoff_on = _repair_on and _milp_lazy_bound_prune_enabled()
     _int_mask = np.zeros(n_orig, dtype=bool)
     _int_mask[int_idx] = True
     _lo_arr = np.array([-np.inf if b[0] is None else b[0] for b in bounds], dtype=np.float64)
@@ -48939,10 +49057,25 @@ def _solve_milp_lazy_native(
             remaining = float(time_limit) - (time.perf_counter() - t_start)
             if remaining <= 0.0:
                 return None
+            # #2669: only a point below the incumbent is kept (below), so the
+            # sub-MIP gets that as an objective cutoff row and never asks the
+            # separator about a point that cannot beat it. Measured on the #2669
+            # no-good model, 174 of 565 repair separator calls were such points.
+            # Sound: the repair is a heuristic, and what it offers the tree is
+            # re-checked against the tree's own rows and re-separated.
+            sub_A_ub, sub_b_ub = A_ub, b_ub
+            if _repair_cutoff_on and np.isfinite(rep["best_min"]):
+                cut_row = sp.csr_matrix(c.reshape(1, -1))
+                cut_rhs = np.array([rep["best_min"] - 1e-9])
+                if A_ub is None:
+                    sub_A_ub, sub_b_ub = cut_row, cut_rhs
+                else:
+                    sub_A_ub = sp.vstack([sp.csr_matrix(A_ub), cut_row]).tocsr()
+                    sub_b_ub = np.concatenate([np.asarray(b_ub, dtype=np.float64), cut_rhs])
             sub = solve_milp_with_lazy_cuts(
                 c,
-                A_ub,
-                b_ub,
+                sub_A_ub,
+                sub_b_ub,
                 A_eq,
                 b_eq,
                 sub_bounds,
@@ -49001,6 +49134,9 @@ def _solve_milp_lazy_native(
         "milp_lazy/overruled": float(rep["overruled"]),
         "milp_lazy/rows": float(state["rows"]),
         "milp_lazy/requeues": float(cast(int, stats.get("lazy_requeues", 0) or 0)),
+        "milp_lazy/bound_pruned": float(cast(int, stats.get("lazy_bound_pruned", 0) or 0)),
+        "milp_lazy/heur_skipped": float(cast(int, stats.get("lazy_heur_skipped", 0) or 0)),
+        "milp_lazy/early_incumbents": float(cast(int, stats.get("lazy_early_incumbents", 0) or 0)),
         "milp_lazy/repair_attempts": float(rep["attempts"]),
         "milp_lazy/repair_found": float(rep["found"]),
         "milp_lazy/repair_offered": float(cast(int, stats.get("incumbent_offers", 0) or 0)),
@@ -49011,7 +49147,10 @@ def _solve_milp_lazy_native(
     }
     route = (
         "native-milp-lazy: discopt LP branch-and-cut, lazy_constraints separated at every "
-        f"integer-feasible point ({state['calls']} separator calls, {state['rows']} rows)"
+        "integer-feasible point that can improve the incumbent "
+        f"({state['calls']} separator calls, {rep['sub_calls']} more in repair sub-MIPs, "
+        f"{state['rows']} rows, "
+        f"{int(cast(int, stats.get('lazy_bound_pruned', 0) or 0))} pruned by bound)"
     )
     if res.status == SolveStatus.INFEASIBLE:
         return SolveResult(
