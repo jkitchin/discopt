@@ -375,9 +375,10 @@ def test_certified_optimum_matches_big_m(monkeypatch, name):
 
 # --------------------------------------------------------------------------- GDPlib cstr
 
-#: The prototype (``docs/dev/data/2142-exact-hull/exact_hull_proto.py``, arm ``homog``,
-#: driver ``arm.py``) at 2,000 deterministic nodes: the implementation must reproduce
-#: its tree bit for bit (bound-neutral against the prototype).
+#: The prototype's bound (``docs/dev/data/2142-exact-hull/exact_hull_proto.py``, arm
+#: ``homog``, driver ``arm.py``) at 2,000 deterministic nodes, which the implementation
+#: reproduced bit for bit when it landed (53c3d0c). Kept as a record, no longer
+#: asserted: see ``test_cstr_2000_nodes_bound_is_valid``.
 CSTR_PROTO_2000 = {"bound": 0.38595045554133645, "node_count": 2000}
 CSTR_ORACLE = 3.0620073
 
@@ -420,9 +421,24 @@ def test_cstr_spec_magnitude_bounded(cstr_flag_on):
 
 
 @pytest.mark.slow
-def test_cstr_2000_nodes_matches_prototype(cstr_flag_on):
+def test_cstr_2000_nodes_bound_is_valid(cstr_flag_on):
+    """The 2,000-node search under the homogenized hull: the node budget is honoured,
+    the search moves the bound off the root, and neither the bound nor the incumbent
+    crosses the oracle.
+
+    This used to assert the prototype's bound bit for bit. That was the landing check
+    of a bound-neutral port, and the later bound-changing defaults moved the tree on
+    this nonconvex model: bisected 2026-12-19 over 53c3d0c..b2b1636 with each commit's
+    own build and pinned POUNCE, the bound at 2,000 nodes went 0.386 -> 0.512 -> 0.399
+    -> 0.391 -> 0.376 before 104cec2 (``DISCOPT_LP_PRIMAL_SKIP_FIXED``, default ON:
+    primal pricing skips fixed columns, as HiGHS does) took it to 0.155 (0.171 on
+    b2b1636). No node LP is uncertified or undecided in either arm. The flag's ``=0``
+    gives 0.576 at 2,000 nodes and 2.926 at 20,000, against 2.727 by default, with
+    1.9x the node-LP pivots (86k vs 167k at 2,000 nodes): a different path through the
+    tree, not a weaker relaxation. Neither arm certifies cstr at 20,000 nodes.
+    """
     res, _, _ = cstr_flag_on
     assert res.node_count == CSTR_PROTO_2000["node_count"]
-    assert res.bound == CSTR_PROTO_2000["bound"]
+    assert res.bound > 0.0  # the root bound is ~0 (-1e-12): the search moved it
     assert res.bound <= CSTR_ORACLE + 1e-6
     assert res.objective is None or res.objective >= CSTR_ORACLE - 1e-5

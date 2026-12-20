@@ -160,23 +160,29 @@ def test_probe_box_placeholder_declines(monkeypatch):
     assert sp.build_spatial_kernel_spec(m) is not None
 
 
-def test_cstr_hull_spec_has_affine_pow_terms(monkeypatch):
+@pytest.mark.parametrize("pinned_base", ["1", "0"])
+def test_cstr_hull_spec_has_affine_pow_terms(monkeypatch, pinned_base):
     """GDPlib cstr under hull: every ``yhat**-1`` atom (``yhat = (1 - eps) y + eps``,
-    one per eps-perspective row) becomes a kind-4 ``AffinePow`` term with ``p = -1``;
-    the accepted real-box build holds placeholders the probe build does not.
+    one per eps-perspective row) over a free selector becomes a kind-4 ``AffinePow``
+    term with ``p = -1``.
 
     Pinned to the eps-perspective lowering (``DISCOPT_HULL_EXACT_PERSPECTIVE=0``): the
     ``yhat**-1`` atoms exist only there. The default homogenized hull is division-free
     and is pinned by
     ``test_1917_hull_plain_equality.test_cstr_hull_reaches_the_native_kernel``.
 
-    Counts re-measured 2026-12-19 on b2b1636 (GDPlib cstr unchanged since May 2026).
-    They were 20 terms and one probe/real build pair (44 placeholders) when this was
-    written (692679f): the lowering now gives each of the 5 selectors 5 such rows, not
-    4, and the producer's default probe carries 20 tangent placeholders, so it is
-    declined and the spec comes from the sub-box retry (builds 3 and 4).
+    Counts re-measured 2026-12-20 (GDPlib cstr unchanged since May 2026). Each of the 5
+    selectors has 5 such rows. ``YP_is_cstr[1]_active`` is fixed to 1 by a model
+    equality, so its 5 atoms take ``_emit_1d``'s fixed-base branch: 4 held, empty slots
+    each (20 tangent placeholders in the default probe) and no term.
+
+    * ``DISCOPT_KERNEL_PINNED_BASE`` on (the default, #2679): those slots are claimed,
+      the default probe/real pair is accepted, and the 4 free selectors give 20 terms.
+    * ``=0``: the default probe declines on them; the sub-box retry (builds 3 and 4)
+      moves the pinned selector's box off its value, so all 5 give terms (25).
     """
     monkeypatch.setenv("DISCOPT_HULL_EXACT_PERSPECTIVE", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_PINNED_BASE", pinned_base)
     pytest.importorskip("pyomo")
     cstr = pytest.importorskip("gdplib.cstr")
     from discopt._relax.gdp_reformulate import reformulate_gdp
@@ -187,18 +193,25 @@ def test_cstr_hull_spec_has_affine_pow_terms(monkeypatch):
     spec = sp.build_spatial_kernel_spec(low)
     assert spec is not None, "the producer declined cstr under hull"
     kinds = collections.Counter(spec["term_kind"].tolist())
-    assert kinds[4] == 25
     k4 = spec["term_kind"] == 4
     assert set(spec["term_p"][k4].tolist()) == {-1}
-    # Each is the selector's eps-perspective reciprocal, 5 per selector.
     names = [v.name for v in low._variables if int(v.size) == 1]
     assert len(names) == len(low._variables), "cstr's lowering has only scalar columns"
     bases = collections.Counter(names[int(i)] for i in spec["term_i"][k4])
     assert all(n.endswith("_active") for n in bases) and set(bases.values()) == {5}
     assert np.allclose(spec["term_coeff"][k4], 1 - 1e-8)
     assert np.allclose(spec["term_cst"][k4], 1e-8)
-    assert len(builds) == 4
-    assert len(builds[0].shape_placeholder_rows) == 20  # default probe: declined
-    probe, real = builds[2], builds[3]  # the sub-box retry the spec came from
-    assert probe.shape_placeholder_rows == []
-    assert len(real.shape_placeholder_rows) == 64
+    assert len(builds[0].shape_placeholder_rows) == 20  # the pinned selector's slots
+    pinned = {names[c] for cs in builds[0].fixed_base_cols.values() for c in cs}
+    assert pinned == {"YP_is_cstr[1]_active"}
+    if pinned_base == "1":
+        assert kinds[4] == 20
+        assert "YP_is_cstr[1]_active" not in bases
+        assert len(builds) == 2  # the default probe/real pair is accepted
+        assert len(builds[1].shape_placeholder_rows) == 64
+    else:
+        assert kinds[4] == 25
+        assert len(builds) == 4
+        probe, real = builds[2], builds[3]  # the sub-box retry the spec came from
+        assert probe.shape_placeholder_rows == []
+        assert len(real.shape_placeholder_rows) == 64

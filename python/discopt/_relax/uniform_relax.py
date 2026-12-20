@@ -548,6 +548,10 @@ class UniformRelaxation:
     # equality is fixed on the producer's probe box too, so the producer needs to
     # know whose slots they are.
     fixed_base_slots: dict = dataclasses.field(default_factory=dict)
+    # #2679: ``{w: cols}`` -- the columns of the fixed base whose slots
+    # ``fixed_base_slots`` holds, so the producer can check each is pinned in the
+    # real box (and so in every node box the kernel visits).
+    fixed_base_cols: dict = dataclasses.field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -1293,6 +1297,7 @@ class _Builder:
         self.keep_tangent_shape = keep_tangent_shape
         self.tangent_placeholder_rows: list[int] = []
         self.fixed_base_slots: dict[int, tuple[int, ...]] = {}
+        self.fixed_base_cols: dict[int, tuple[int, ...]] = {}
         self.aux_expr: dict[int, object] = {}
 
     # -- columns / rows ----------------------------------------------------- #
@@ -2882,6 +2887,9 @@ def _emit_1d(
                 ctx.skip_tangent_row()
             if len(ctx.rows) == _first + 4:
                 ctx.fixed_base_slots[int(w)] = tuple(range(_first, _first + 4))
+                ctx.fixed_base_cols[int(w)] = tuple(
+                    sorted(int(j) for j, c in lt.coeffs.items() if c != 0.0)
+                )
         return False
     try:
         # An endpoint on an open domain edge (``atanh(1.0)``) evaluates to inf;
@@ -6305,6 +6313,7 @@ def build_uniform_relaxation(
         shape_placeholder_rows=list(ctx.shape_placeholder_rows),
         tangent_placeholder_rows=list(ctx.tangent_placeholder_rows),
         fixed_base_slots=dict(ctx.fixed_base_slots),
+        fixed_base_cols=dict(ctx.fixed_base_cols),
     )
 
 
