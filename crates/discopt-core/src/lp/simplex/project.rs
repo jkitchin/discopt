@@ -193,6 +193,9 @@ fn dense_approx_inverse(a: &[f64], k: usize) -> Option<Vec<f64>> {
     inv.iter().all(|v| v.is_finite()).then_some(inv)
 }
 
+/// [`enclose_block`]'s result: centre, radius, approximate inverse.
+type Enclosed = (Vec<f64>, Vec<f64>, Vec<f64>);
+
 /// Step B's verified solve (Rump's verification of a linear system, see the module
 /// docs): with `K[p][s] = af[sel[s]][p]` (the block's `k` columns on its `k`
 /// selected rows, global indices `rows_sel`), solve `K z = r` approximately,
@@ -209,7 +212,7 @@ fn enclose_block(
     rows_sel: &[usize],
     r: &[f64],
     er: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), ProjectFail> {
+) -> Result<Enclosed, ProjectFail> {
     // K[p][s] = a_{S_s, B_p}.
     let mut kmat = vec![0.0f64; k * k];
     for p in 0..k {
