@@ -64,6 +64,11 @@ def _run(flag: str | None, *, skip_fixed: str = "0", expect_refusal: bool = True
     )
     env.pop("DISCOPT_LP_STD_ENGINE", None)
     env.pop("DISCOPT_LP_PRIMAL_DUAL_CLEANUP", None)
+    # The refusal was captured on the fixed 48-update refactorization path. On HiGHS's
+    # clock (#2705, default ON 2026-12-20) the opted-out cold primal returns a bound
+    # itself (-0.06756047745692018, HiGHS's optimum to 1e-14), so pin the path the
+    # fixture belongs to.
+    env["DISCOPT_LP_REFAC_SYNTHETIC_CLOCK"] = "0"
     if flag is not None:
         env["DISCOPT_LP_PRIMAL_DUAL_CLEANUP"] = flag
     cp = subprocess.run(

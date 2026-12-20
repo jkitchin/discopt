@@ -722,15 +722,25 @@ impl FeralLU {
     /// The [`LuParams`] for this solver's factorizations, carrying the configured
     /// refinement depth and, when hardening is on, the `PerturbToEps` singular
     /// action. All other fields are feral's defaults (strict partial pivoting,
-    /// `zero_pivot_tol = 1e-13`, etc.).
+    /// `zero_pivot_tol = 1e-13`, etc.), except the update budget.
+    ///
+    /// `max_updates` is at least the simplex's own refactorization interval
+    /// (`DISCOPT_LP_REFAC_INTERVAL`): feral's default budget is 64, so an interval set
+    /// above 64 used to be silently cut to 64 by feral (`RefactorCause::UpdateBudget`,
+    /// counted as a failed update), which is what #1008's interval sweep measured
+    /// (#2705). At the default interval (48) the budget stays feral's 64, unchanged.
     fn params(&self) -> LuParams {
+        let default = LuParams::default();
         LuParams {
+            max_updates: default
+                .max_updates
+                .max(super::dual::refac_interval_default()),
             refine_steps: self.refine_steps,
             on_singular: match self.singular_perturb {
                 Some(abs_floor) => LuSingularAction::PerturbToEps { abs_floor },
                 None => LuSingularAction::Fail,
             },
-            ..LuParams::default()
+            ..default
         }
     }
 
@@ -867,6 +877,33 @@ impl FeralLU {
             Some(Factored::Dense(lu)) => lu.last_refactor(),
             Some(Factored::HFactor(_)) => None,
             None => None,
+        }
+    }
+
+    /// HiGHS's synthetic tick of the most recent solve (`HVector::synthetic_tick`) on
+    /// the `HFactor` route; `0` on every other route, which keeps no such measure.
+    pub fn last_solve_tick(&self) -> f64 {
+        match &self.lu {
+            Some(Factored::HFactor(lu)) => lu.last_solve_tick(),
+            _ => 0.0,
+        }
+    }
+
+    /// Charge `tick` to the current factor's refactorization clock (HiGHS
+    /// `HEkk::total_synthetic_tick_ += ...`; #2705). A no-op off the `HFactor` route.
+    pub fn charge_solve_ticks(&mut self, tick: f64) {
+        if let Some(Factored::HFactor(lu)) = &mut self.lu {
+            lu.charge_ticks(tick);
+        }
+    }
+
+    /// `(charged, build)` on the `HFactor` route: the solve ticks charged since the
+    /// current factor was built and the build's own synthetic tick. `None` on any
+    /// other route (feral, dense), which has no synthetic clock.
+    pub fn synthetic_clock(&self) -> Option<(f64, f64)> {
+        match &self.lu {
+            Some(Factored::HFactor(lu)) => Some(lu.synthetic_clock()),
+            _ => None,
         }
     }
 

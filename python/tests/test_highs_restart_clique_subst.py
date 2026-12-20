@@ -79,8 +79,15 @@ def test_clique_substitutions_reach_the_restart_and_keep_the_answer():
     assert on["cert"] and off["cert"], (on, off)
     for r in (on, off):
         assert r["obj"] == pytest.approx(OPTIMUM, rel=1e-6, abs=1e-6), r
+    # The instance is a MAXIMIZATION (`OBJSENSE MAX`): the dual bound is an upper
+    # bound, so a sound one is at least the optimum, and a certificate at
+    # `gap_tolerance=1e-4` puts it within that gap of the incumbent. (This check once
+    # read `bound <= obj + 1e-6|obj|`, the minimization direction; it passed only while
+    # the certified gap happened to be under 1e-6, and failed on a valid bound of
+    # -785.3319, gap 2.97e-5, when #2705's refactorization clock changed the path.)
     for r in (on, off):
-        assert r["bound"] <= r["obj"] + 1e-6 * max(1.0, abs(r["obj"])), r
+        assert r["bound"] >= OPTIMUM - 1e-6 * abs(OPTIMUM), r
+        assert r["bound"] - r["obj"] <= 1e-4 * abs(r["obj"]) + 1e-9, r
 
 
 def test_clique_subst_switch_refuses_garbage():

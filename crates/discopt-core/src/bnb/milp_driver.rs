@@ -7009,6 +7009,42 @@ fn ns_project_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_NS_PROJECT_BASIS` (#2705): when the #2115 projection fails `Singular`,
+/// retry it with only the LP's basic columns annihilated
+/// ([`crate::lp::simplex::project::project_dual_closed_basic`]). Bound-changing (a
+/// node can get a bound where it had none), sound either way: the retry's enclosure
+/// is verified like the first one. Default ON since its §5 panel (2026-12-20);
+/// unset / `1` retries, `0` keeps the legacy ladder exactly, anything else is
+/// refused. Read once per process.
+///
+/// Measured (performance-plan §185): on swath1 the first projection failed on every
+/// call, so the leaves of the tree whose LP was optimal got no bound and pinned the
+/// search's dual bound below the optimum; how many depended on the pivot path's
+/// rounding noise. Graduation panel, OFF vs ON (MINLP corpus 74 at 20 s, MIPLIB-38
+/// and the 112-instance MIPLIB population on the Rust engine at 20 s, the #2115
+/// class of 17 at 60 s): no incorrect result, no certificate lost (59 -> 60, 32 ->
+/// 32, 21 -> 21, 11 -> 11); on the #2115 class it fired 63 times on 7 instances and
+/// tightened the final bound on all 5 of them that ended uncertified, wall where it
+/// fired 312.8 -> 312.4 s.
+fn ns_project_basis_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_NS_PROJECT_BASIS").unwrap_or_default();
+        parse_ns_project_basis(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_ns_project_basis(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "" | "1" => Ok(true),
+        "0" => Ok(false),
+        t => Err(format!(
+            "DISCOPT_NS_PROJECT_BASIS={t:?}: use 1 (retry a singular NS projection over \
+             the basic columns, the default) or 0 (the legacy ladder)."
+        )),
+    }
+}
+
 /// #2115: the NS bound from `y` projected so that every open column whose reduced
 /// cost rides its open side by rounding noise has reduced cost **exactly** zero
 /// (`crate::lp::simplex::project`), evaluated rigorously over the projection's
@@ -7022,7 +7058,9 @@ fn ns_project_enabled() -> bool {
 /// produce. Valid for any `y`: weak duality holds for the exact `y*`, and the
 /// evaluation is a lower bound over every point of its enclosure.
 fn node_ns_bound_projected(d: &NsData, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
-    use crate::lp::simplex::project::{ns_bound_enclosed, project_dual_closed, ProjectFail};
+    use crate::lp::simplex::project::{
+        ns_bound_enclosed, project_dual_closed, project_dual_closed_basic, ProjectFail,
+    };
     if !ns_project_enabled() {
         return None;
     }
@@ -7033,7 +7071,16 @@ fn node_ns_bound_projected(d: &NsData, y: &[f64], l: &[f64], u: &[f64]) -> Optio
         Err(ProjectFail::Singular) => {
             crate::profile::incr(crate::profile::Ctr::NodeNsProjectTry);
             crate::profile::incr(crate::profile::Ctr::NodeNsProjectSingular);
-            return None;
+            // #2705: the retry over the basic columns, when the basis is known.
+            let basic = d.basic.as_deref()?;
+            crate::profile::incr(crate::profile::Ctr::NodeNsProjectBasisTry);
+            let pd =
+                project_dual_closed_basic(y, d.c, d.csc, m, n, l, |j| u[j] >= INF, basic).ok()?;
+            let g = ns_bound_enclosed(&pd, d.c, d.csc, m, n, d.b, l, u);
+            if g.is_some() {
+                crate::profile::incr(crate::profile::Ctr::NodeNsProjectBasisRescue);
+            }
+            return g;
         }
         Err(ProjectFail::TooLarge) => {
             crate::profile::incr(crate::profile::Ctr::NodeNsProjectTry);
@@ -7061,10 +7108,25 @@ struct NsData<'a> {
     tol: f64,
     inc: Option<f64>,
     obj_const: f64,
+    /// The LP's final basis, as a per-column "basic" mask, when known: the
+    /// [`node_ns_bound_projected`] retry over basic columns (#2705) needs it.
+    basic: Option<Vec<bool>>,
 }
 
-/// [`ns_ladder`] over a tree node's LP.
-fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
+/// The per-column "basic" mask of `basis` over `n` columns, or `None` when its
+/// length does not match.
+fn basic_mask(basis: &Basis, n: usize) -> Option<Vec<bool>> {
+    (basis.col_status.len() == n).then(|| {
+        basis
+            .col_status
+            .iter()
+            .map(|&s| s == crate::lp::basis::BASIC)
+            .collect()
+    })
+}
+
+/// [`ns_ladder`] over a tree node's LP, `basis` its final basis.
+fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64], basis: &Basis) -> Option<f64> {
     let d = NsData {
         csc: ctx.csc_rc,
         c: ctx.c_w,
@@ -7075,6 +7137,9 @@ fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> 
         tol: ctx.opts.simplex.tol,
         inc: ctx.inc_snapshot,
         obj_const: ctx.obj_const,
+        basic: ns_project_basis_enabled()
+            .then(|| basic_mask(basis, ctx.n_w))
+            .flatten(),
     };
     ns_ladder(&d, y, l, u)
 }
@@ -11007,6 +11072,9 @@ fn solve_milp_node_search(
                                     tol: opts.simplex.tol,
                                     inc: tm.incumbent().map(|(_, v)| v),
                                     obj_const,
+                                    basic: ns_project_basis_enabled()
+                                        .then(|| basic_mask(&root.basis, n_w))
+                                        .flatten(),
                                 };
                                 let g = ns_ladder(&d, &root.dual, &l_w, &u_w);
                                 if g.is_some() {
@@ -15309,7 +15377,7 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
             s.unscale_dual(&mut y);
         }
         let g = (y.len() == ctx.m_w && bound_box.is_none())
-            .then(|| node_ns_bound(ctx, &y, &full_l, &full_u))
+            .then(|| node_ns_bound(ctx, &y, &full_l, &full_u, &sol.basis))
             .flatten();
         if let (Some(g), Some(p)) = (g, ctx.prune_above) {
             if g > p {
@@ -15366,8 +15434,8 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
             // points, only its NS bound over `bound_box` is: require it.
             let node_lp_bound = if ns_node_bound_enabled() || bound_box.is_some() {
                 match &bound_box {
-                    Some((bl, bu)) => node_ns_bound(ctx, rc, bl, bu),
-                    None => node_ns_bound(ctx, rc, full_l, full_u),
+                    Some((bl, bu)) => node_ns_bound(ctx, rc, bl, bu, &sol.basis),
+                    None => node_ns_bound(ctx, rc, full_l, full_u, &sol.basis),
                 }
                 .map(|g| g.min(sol.obj))
             } else {
@@ -18155,6 +18223,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ns_project_basis_parses_or_refuses_2705() {
+        let mut checks = 0;
+        for (raw, want) in [("", true), ("0", false), (" 1 ", true), ("1", true)] {
+            assert_eq!(parse_ns_project_basis(raw), Ok(want), "{raw:?}");
+            checks += 1;
+        }
+        for raw in ["on", "true", "2", "yes"] {
+            assert!(
+                parse_ns_project_basis(raw).is_err(),
+                "{raw:?} must be refused"
+            );
+            checks += 1;
+        }
+        assert_eq!(checks, 8);
+    }
+
     /// 8.33: a root round's bare NS bound abstains on a basic surplus whose reduced
     /// cost is rounding noise of the wrong sign (its box is open above, so the noise
     /// times infinity sinks the bound); the node ladder certifies it. `min x + y`,
@@ -18184,6 +18269,7 @@ mod tests {
             tol: 1e-9,
             inc: None,
             obj_const: 0.0,
+            basic: None,
         };
         let g = ns_ladder(&d, &y, &l, &u).expect("the ladder abstained too");
         assert!(
