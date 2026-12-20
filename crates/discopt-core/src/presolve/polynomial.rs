@@ -225,6 +225,153 @@ pub fn try_polynomial_budgeted(
     (r, work.spent)
 }
 
+/// Outcome of [`try_linear_terms_budgeted`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinearTerms {
+    /// The expression is in the fast path's class. The terms are exactly the
+    /// monomials [`try_polynomial_budgeted`] returns for it, in the same
+    /// order: `(leaf id, coefficient)`, each of degree 1.
+    Terms(Vec<(ExprId, f64)>),
+    /// [`try_polynomial_budgeted`] would exhaust the budget on it, after
+    /// spending exactly the units reported alongside.
+    BudgetExhausted,
+    /// Outside the fast path's class. Nothing is implied: call
+    /// [`try_polynomial_budgeted`], with the original budget.
+    Unsupported,
+}
+
+/// The linear rows of [`try_polynomial_budgeted`], without building a
+/// [`Polynomial`] per term (#2684).
+///
+/// A fast-API row is `SumOver` of leaves and `Constant * leaf` products. The
+/// general expansion allocates a factor vector per term, and per product two
+/// sub-polynomials, so on a 145-row LP with 13.6 M terms the once-per-solve
+/// scaling check took ~4 s, which a short `time_limit` could not afford.
+///
+/// The class is `Constant`, a size-1 `Variable`, an `Index` of a `Variable`,
+/// `Neg`, `Add`, `Sub`, an axis-free `Sum`, `SumOver`, and `Mul` of a
+/// `Constant` with one of the two leaf kinds (either order). Inside it the walk
+/// charges the same units, in the same order, as the general one, and merges
+/// terms the way `canonicalise` does (stable by leaf id, summed from `0.0`,
+/// exact zeros dropped), so the terms, the units spent and the point of
+/// exhaustion are all identical. Anything else is [`LinearTerms::Unsupported`]
+/// and the caller falls back to the general expansion with the original budget.
+pub fn try_linear_terms_budgeted(
+    arena: &ExprArena,
+    root: ExprId,
+    budget: PolyBudget,
+) -> (LinearTerms, PolySpent) {
+    let mut work = PolyWork {
+        budget,
+        spent: PolySpent::default(),
+    };
+    let mut terms: Vec<(ExprId, f64)> = Vec::new();
+    match walk_linear(arena, root, 1.0, &mut terms, &mut work) {
+        Ok(true) => {}
+        Ok(false) => return (LinearTerms::Unsupported, work.spent),
+        Err(_) => return (LinearTerms::BudgetExhausted, work.spent),
+    }
+    terms.sort_by_key(|t| t.0 .0); // stable, as `canonicalise`'s sort
+    let mut merged: Vec<(ExprId, f64)> = Vec::with_capacity(terms.len());
+    let mut k = 0;
+    while k < terms.len() {
+        let id = terms[k].0;
+        let mut coeff = 0.0_f64;
+        while k < terms.len() && terms[k].0 == id {
+            coeff += terms[k].1;
+            k += 1;
+        }
+        if coeff.abs() > 0.0 {
+            merged.push((id, coeff));
+        }
+    }
+    (LinearTerms::Terms(merged), work.spent)
+}
+
+/// A degree-1 leaf as the general walk pushes it: a size-1 `Variable`, or an
+/// `Index` whose base is a `Variable`.
+fn is_linear_leaf(arena: &ExprArena, id: ExprId) -> bool {
+    match arena.get(id) {
+        ExprNode::Variable { size, .. } => *size == 1,
+        ExprNode::Index { base, .. } => matches!(arena.get(*base), ExprNode::Variable { .. }),
+        _ => false,
+    }
+}
+
+/// `Ok(true)` walked, `Ok(false)` left the class (nothing implied), `Err` the
+/// budget ran out. Mirrors `walk_into_polynomial` charge for charge.
+fn walk_linear(
+    arena: &ExprArena,
+    id: ExprId,
+    sign: f64,
+    out: &mut Vec<(ExprId, f64)>,
+    work: &mut PolyWork,
+) -> Result<bool, PolyStop> {
+    work.linear(1)?;
+    match arena.get(id) {
+        ExprNode::Constant(_) => Ok(true),
+        _ if is_linear_leaf(arena, id) => {
+            work.linear(1)?;
+            out.push((id, sign));
+            Ok(true)
+        }
+        ExprNode::UnaryOp {
+            op: UnOp::Neg,
+            operand,
+        } => walk_linear(arena, *operand, -sign, out, work),
+        ExprNode::BinaryOp {
+            op: BinOp::Add,
+            left,
+            right,
+        } => Ok(walk_linear(arena, *left, sign, out, work)?
+            && walk_linear(arena, *right, sign, out, work)?),
+        ExprNode::BinaryOp {
+            op: BinOp::Sub,
+            left,
+            right,
+        } => Ok(walk_linear(arena, *left, sign, out, work)?
+            && walk_linear(arena, *right, -sign, out, work)?),
+        ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left,
+            right,
+        } => {
+            // General walk: expand each side (a constant: 1 visit; a leaf: 1
+            // visit + 1 push), then price the product, nl*nr + nl + nr + 1 = 2
+            // linear units with one side monomial-free, then emit
+            // `sign * c * 1.0` (or `sign * 1.0 * c`), which is `sign * c`.
+            // Either order charges 1, 1, 1 (the two visits and the push) then 2.
+            let (c, leaf) = match (arena.get(*left), arena.get(*right)) {
+                (ExprNode::Constant(c), _) if is_linear_leaf(arena, *right) => (*c, *right),
+                (_, ExprNode::Constant(c)) if is_linear_leaf(arena, *left) => (*c, *left),
+                _ => return Ok(false),
+            };
+            work.linear(1)?;
+            work.linear(1)?;
+            work.linear(1)?;
+            work.linear(2)?;
+            // `0.0 + 1.0 * c` is the sub-polynomial's constant; a zero (either
+            // sign) emits nothing, as `multiply_into`'s `!= 0.0` test.
+            if c != 0.0 {
+                out.push((leaf, sign * c));
+            }
+            Ok(true)
+        }
+        ExprNode::Sum { operand, axis } if axis.is_none() => {
+            walk_linear(arena, *operand, sign, out, work)
+        }
+        ExprNode::SumOver { terms } => {
+            for t in terms {
+                if !walk_linear(arena, *t, sign, out, work)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PolyStop {
     NotPolynomial,
@@ -1255,5 +1402,177 @@ mod tests {
         // (w2, x) → w3 OR uses cache to share. With sharing across the
         // same constraint, at most 3 aux vars per chain of 4 factors.
         assert!(stats.aux_variables_introduced <= 3);
+    }
+
+    /// #2684: `try_linear_terms_budgeted` is a faster route to the same answer,
+    /// never a different one. Random trees mixing the fast path's class with
+    /// nodes outside it (products of leaves, a constant times a sum, division,
+    /// a size-3 variable), under random budgets from a handful of units to
+    /// unlimited: whenever the fast path answers, the general expansion must
+    /// give the same monomials (ids, order, coefficient bits) and spend the same
+    /// units, and exhaust the budget exactly when it does.
+    #[test]
+    fn linear_fast_path_matches_general_expansion() {
+        use crate::expr::{IndexSpec, UnOp};
+        let mut seed = 0x2684_u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let consts = [1.0, -1.0, 0.0, -0.0, 2.5, 1e-300, 7.0, -3.0];
+        let (mut answered, mut exhausted, mut unsupported) = (0usize, 0usize, 0usize);
+        for _ in 0..3000 {
+            let mut a = ExprArena::new();
+            let scalars: Vec<ExprId> = (0..3)
+                .map(|k| {
+                    a.add(ExprNode::Variable {
+                        name: format!("s{k}"),
+                        index: k,
+                        size: 1,
+                        shape: vec![],
+                    })
+                })
+                .collect();
+            let vecv = a.add(ExprNode::Variable {
+                name: "v".into(),
+                index: 3,
+                size: 3,
+                shape: vec![3],
+            });
+            let elems: Vec<ExprId> = (0..3)
+                .map(|k| {
+                    a.add(ExprNode::Index {
+                        base: vecv,
+                        index: IndexSpec::Scalar(k),
+                    })
+                })
+                .collect();
+            let mut pick = |r: u64| -> ExprId {
+                if r % 2 == 0 {
+                    scalars[(r / 2 % 3) as usize]
+                } else {
+                    elems[(r / 2 % 3) as usize]
+                }
+            };
+            let rare = rnd() % 4 == 0; // a quarter of trees may leave the class
+            let mut pool: Vec<ExprId> = Vec::new();
+            for _ in 0..(2 + rnd() % 12) {
+                let r = rnd();
+                let leaf = pick(rnd());
+                let c = a.add(ExprNode::Constant(consts[(rnd() % 8) as usize]));
+                let node = match r % 6 {
+                    0 => leaf,
+                    1 => c,
+                    2 => a.add(ExprNode::BinaryOp {
+                        op: BinOp::Mul,
+                        left: c,
+                        right: leaf,
+                    }),
+                    3 => a.add(ExprNode::BinaryOp {
+                        op: BinOp::Mul,
+                        left: leaf,
+                        right: c,
+                    }),
+                    4 => a.add(ExprNode::UnaryOp {
+                        op: UnOp::Neg,
+                        operand: leaf,
+                    }),
+                    _ if rare => match rnd() % 4 {
+                        0 => {
+                            let other = pick(rnd());
+                            a.add(ExprNode::BinaryOp {
+                                op: BinOp::Mul,
+                                left: leaf,
+                                right: other,
+                            })
+                        }
+                        1 => vecv,
+                        2 => a.add(ExprNode::BinaryOp {
+                            op: BinOp::Div,
+                            left: leaf,
+                            right: c,
+                        }),
+                        _ => {
+                            let other = pick(rnd());
+                            let sum = a.add(ExprNode::BinaryOp {
+                                op: BinOp::Add,
+                                left: leaf,
+                                right: other,
+                            });
+                            a.add(ExprNode::BinaryOp {
+                                op: BinOp::Mul,
+                                left: c,
+                                right: sum,
+                            })
+                        }
+                    },
+                    _ => leaf,
+                };
+                pool.push(node);
+            }
+            // Combine the pool into one row: nested Add/Sub/Neg/Sum around a SumOver.
+            while pool.len() > 1 {
+                let r = rnd();
+                if r % 3 == 0 && pool.len() >= 3 {
+                    let n = 2 + (rnd() % (pool.len() as u64 - 1)) as usize;
+                    let terms: Vec<ExprId> = pool.drain(..n).collect();
+                    let sn = a.add(ExprNode::SumOver { terms });
+                    pool.push(sn);
+                } else {
+                    let l = pool.remove(0);
+                    let r2 = pool.remove(0);
+                    let op = if rnd() % 2 == 0 {
+                        BinOp::Add
+                    } else {
+                        BinOp::Sub
+                    };
+                    let mut n = a.add(ExprNode::BinaryOp {
+                        op,
+                        left: l,
+                        right: r2,
+                    });
+                    if rnd() % 5 == 0 {
+                        n = a.add(ExprNode::Sum {
+                            operand: n,
+                            axis: None,
+                        });
+                    }
+                    pool.push(n);
+                }
+            }
+            let root = pool[0];
+            let budget = match rnd() % 3 {
+                0 => PolyBudget::UNLIMITED,
+                _ => PolyBudget {
+                    linear: 1 + rnd() % 80,
+                    expansion: if rnd() % 2 == 0 { u64::MAX } else { rnd() % 20 },
+                },
+            };
+            let (fast, fspent) = try_linear_terms_budgeted(&a, root, budget);
+            let (slow, sspent) = try_polynomial_budgeted(&a, root, budget);
+            match fast {
+                LinearTerms::Terms(t) => {
+                    let p = slow.expect("fast path answered where the general one failed");
+                    assert_eq!(fspent, sspent, "units spent differ");
+                    assert_eq!(t.len(), p.monomials.len());
+                    for ((id, c), m) in t.iter().zip(&p.monomials) {
+                        assert_eq!(m.factors, vec![(*id, 1)]);
+                        assert_eq!(c.to_bits(), m.coeff.to_bits(), "coefficient bits differ");
+                    }
+                    answered += 1;
+                }
+                LinearTerms::BudgetExhausted => {
+                    assert!(matches!(slow, Err(PolyBudgetedError::BudgetExhausted)));
+                    assert_eq!(fspent, sspent, "units spent at exhaustion differ");
+                    exhausted += 1;
+                }
+                LinearTerms::Unsupported => unsupported += 1,
+            }
+        }
+        assert!(answered > 1000, "answered {answered}");
+        assert!(exhausted > 100, "exhausted {exhausted}");
+        assert!(unsupported > 100, "unsupported {unsupported}");
     }
 }
