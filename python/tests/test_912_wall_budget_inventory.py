@@ -687,15 +687,12 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     # 1e-9, as the checker), each guarded by a wall-clock interrupt 1 s past
     # what is left (HiGHS overruns its own limit 7-10x on some solves). The
     # caller derives ``time_limit`` from the process hard stop
-    # (``mipcc._checked_answer`` / ``_repair``: ``deadline = t0 + hard_stop - 5``,
-    # each solve capped at CHECKER_SOLVE_CAP_S). This clock DOES decide which
-    # elements are reported, and that is the competition's contract, not a
-    # work gate: the answer is already on disk before the first solve; a solve
-    # that runs out is "unknown", which the official checker (same solve, same
-    # limit family) would also fail, so the entry moves to the next confirmed
-    # fallback, the add-back repair, or the whole model -- each written only once
-    # the checker's own settings find it infeasible. Measured on the #2225
-    # held-out run and the gate8 panel: every checker solve <= 10.7 s.
+    # (``mipcc._checked_answer`` / ``_repair``: ``deadline = t0 + hard_stop - 5``).
+    # This clock DOES decide which elements are reported, and that is the
+    # competition's contract, not a work gate: the answer is already on disk before
+    # the first solve. A solve that runs out is a "timeout", which predicts nothing;
+    # the entry then writes the best subsystem the same solve did find infeasible in
+    # the time left (``_Race``), else the whole model if that was, else the answer.
     (
         "mipcc.py",
         "stop = time.perf_counter() + float(time_limit)",
