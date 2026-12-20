@@ -153,7 +153,9 @@ class FeasibilityPhaseEvaluator:
         (duplicates included: the backend sums them, as the dense scatter would),
         times ``_coef_sign[k]``, followed by one ``(k, n)`` entry per row for ``t``.
         """
-        cached = getattr(self, "_jac_map_cache", None)
+        cached: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = getattr(
+            self, "_jac_map_cache", None
+        )
         if cached is not None:
             return cached
         br, bc = (np.asarray(a, dtype=np.int64) for a in self._base.jacobian_structure())
@@ -189,7 +191,8 @@ class FeasibilityPhaseEvaluator:
 
     def hessian_structure(self) -> tuple[np.ndarray, np.ndarray]:
         """The base's lower-triangle pattern: ``t`` (column ``n``) is linear."""
-        return self._base.hessian_structure()
+        rows, cols = self._base.hessian_structure()
+        return np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64)
 
     def _base_multipliers(self, lambda_: np.ndarray) -> np.ndarray:
         lam = np.asarray(lambda_, dtype=np.float64)
