@@ -893,15 +893,17 @@ def _row_scales_and_gradients(evaluator, x_flat: np.ndarray, rows: np.ndarray, b
     if J.ndim != 2 or J.shape[0] <= int(rows.max()):
         logger.debug("feasibility: Jacobian shape %s cannot cover rows; stricter bound", J.shape)
         return None, None, None
-    sub, all_finite = _jacobian_row_scales_checked(J[rows, :], x_flat)
+    # The suspect rows, sliced once (#2706: a sparse fancy-index per use was three).
+    J_rows = J[rows, :]
+    sub, all_finite = _jacobian_row_scales_checked(J_rows, x_flat)
     if not all_finite:
         logger.debug("feasibility: non-finite Jacobian entry; stricter bound")
         return None, None, None
-    plain = jacobian_row_gradient_norms(J[rows, :])
+    plain = jacobian_row_gradient_norms(J_rows)
     if box is None:
         return sub, plain, plain
     lb, ub, int_mask, direction = box
-    return sub, improving_gradient_norms(J[rows, :], x_flat, lb, ub, direction, int_mask), plain
+    return sub, improving_gradient_norms(J_rows, x_flat, lb, ub, direction, int_mask), plain
 
 
 def check_constraints(model, x_flat: np.ndarray, evaluator=None) -> VerifyResult:
