@@ -588,6 +588,9 @@ counters!(
     SubMipPropInfeas,
     SubMipRensRun,
     SubMipRensRetries,
+    // RENS sub-MIPs that finished `Optimal` at or above the caller's upper limit, read as
+    // HiGHS's infeasible-below-the-limit (#2674).
+    SubMipRensLimitInfeasible,
     // Heuristic sub-MIPs whose presolve/reduced infeasible verdict was taken as the
     // sub-MIP's answer instead of re-decided on the original
     // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).

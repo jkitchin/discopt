@@ -5172,6 +5172,35 @@ fn dive_with_backtracking(
     }
 }
 
+/// The sub-MIP base `cut` with the objective appended as row `m`, `c x + s = rhs`,
+/// and its slack as column `n` (bounds `[0, INF]`, continuous): the dive's objective
+/// propagation ([`try_rens_highs`]). Returns the matrix, the right-hand sides and the
+/// integrality of the `m + 1` by `n + 1` system.
+fn objective_row_system(cut: &SubMipBase, rhs: f64) -> (SparseCols, Vec<f64>, Vec<bool>) {
+    let (cp, ri, va) = cut.csc.raw();
+    let mut col_ptr = Vec::with_capacity(cut.n + 2);
+    let mut row_idx = Vec::with_capacity(ri.len() + cut.n + 1);
+    let mut vals = Vec::with_capacity(ri.len() + cut.n + 1);
+    col_ptr.push(0);
+    for j in 0..cut.n {
+        row_idx.extend_from_slice(&ri[cp[j]..cp[j + 1]]);
+        vals.extend_from_slice(&va[cp[j]..cp[j + 1]]);
+        if cut.c[j] != 0.0 {
+            row_idx.push(cut.m);
+            vals.push(cut.c[j]);
+        }
+        col_ptr.push(row_idx.len());
+    }
+    row_idx.push(cut.m);
+    vals.push(1.0);
+    col_ptr.push(row_idx.len());
+    let mut b = cut.b.clone();
+    b.push(rhs);
+    let mut is_int = cut.is_int_full.clone();
+    is_int.push(false);
+    (SparseCols::from_csc(col_ptr, row_idx, vals), b, is_int)
+}
+
 /// Gap plan P3 (under `DISCOPT_MILP_ROOT_CMIR`): HiGHS's RENS (`HighsPrimalHeuristics.cpp:394-640`).
 ///
 /// 1. Neighbourhood dive (`:430-570`): restrict every integer to `[floor, ceil]` of the
@@ -5197,11 +5226,17 @@ fn try_rens_highs(
     node_x: &[f64],
     root_x: Option<&[f64]>,
     inc: Option<(&[f64], f64)>,
+    upper_limit: Option<f64>,
+    obj_limit: Option<f64>,
     start_basis: Option<&Basis>,
     opts: &MilpOptions,
     deadline: Option<std::time::Instant>,
     parent_nodes: usize,
 ) -> Option<(Vec<f64>, f64)> {
+    // HiGHS's `upper_limit` (`solveSubMip`'s objective bound) is the incumbent value
+    // whether this call is RENS or RINS. `inc` selects RINS (a point to fix towards);
+    // RENS is called without it, which dropped the cutoff until #2674.
+    let upper_limit = cutoff_min(upper_limit, inc.map(|(_, v)| v));
     // A deadline-bounded heuristic: how far it gets depends on the clock, so the DSE
     // weights it stores must not reach the solves after it (`DseCarryScope`).
     let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
@@ -5219,7 +5254,11 @@ fn try_rens_highs(
     if left <= 0.0 {
         return None;
     }
-    let dive_deadline = t0 + std::time::Duration::from_secs_f64((0.1 * left).min(1.0));
+    let dive_window = |now: std::time::Instant| {
+        let left = deadline.map_or(10.0, |d| d.saturating_duration_since(now).as_secs_f64());
+        now + std::time::Duration::from_secs_f64((0.1 * left).min(1.0))
+    };
+    let mut dive_deadline = dive_window(t0);
     crate::profile::incr(crate::profile::Ctr::SubMipRensRun);
     let (mut l, mut u) = (cut.l.clone(), cut.u.clone());
     let free_ints: Vec<usize> = order.iter().copied().filter(|&j| l[j] < u[j]).collect();
@@ -5230,24 +5269,50 @@ fn try_rens_highs(
     let rate = |l: &[f64], u: &[f64]| {
         free_ints.iter().filter(|&&j| l[j] >= u[j]).count() as f64 / n_total as f64
     };
+    // HiGHS's dive domain propagates the objective against `upper_limit` as well as the
+    // rows (`HighsDomain::ObjectivePropagation`, set up in `runSetup`): near an
+    // incumbent that is what fixes a neighbourhood infeasible before its sub-MIP
+    // (#2674: on maxcsp-geo50-20-d4-75-36 the limit 1 forces every penalty column to
+    // 0). Ours: the objective as one more row `c x + s = limit - obj_const`, `s >= 0`.
+    let obj_row = obj_limit
+        .filter(|v| submip_cutoff_enabled() && v.is_finite() && *v < INFEAS_SENTINEL - 1.0)
+        .map(|lim| objective_row_system(cut, lim - obj_const));
+    let (p_csc, p_m, p_n, p_b, p_int) = match &obj_row {
+        Some(a) => (&a.0, cut.m + 1, cut.n + 1, &a.1[..], &a.2[..]),
+        None => (&cut.csc, cut.m, cut.n, &cut.b[..], &cut.is_int_full[..]),
+    };
+    let ext = |v: &[f64], slack: f64| -> Vec<f64> {
+        let mut w = v.to_vec();
+        if obj_row.is_some() {
+            w.push(slack);
+        }
+        w
+    };
     let inc_on = crate::lp::cmir::root_cmir_mode().on();
     let incp = std::cell::RefCell::new(inc_on.then(|| {
-        IncProp::new(
-            &cut.csc,
-            cut.m,
-            cut.n,
-            &cut.b,
-            &cut.is_int_full,
-            &cut.l,
-            &cut.u,
-        )
+        let mut p = IncProp::new(
+            p_csc,
+            p_m,
+            p_n,
+            p_b,
+            p_int,
+            &ext(&cut.l, 0.0),
+            &ext(&cut.u, INF),
+        );
+        if obj_row.is_some() {
+            // Queue the objective row (through its slack): it holds on the whole box,
+            // not only once a cost column's bound moves.
+            p.push_col(cut.n);
+        }
+        p
     }));
+    let n_cut = cut.n;
     let prop = |l: &[f64], u: &[f64]| {
         if let Some(p) = incp.borrow_mut().as_mut() {
             // Loosened anywhere (a restored snapshot): restart from this box.
             if (0..l.len()).any(|j| l[j] < p.l[j] || u[j] > p.u[j]) {
-                *p = IncProp::new(&cut.csc, cut.m, cut.n, &cut.b, &cut.is_int_full, l, u);
-                for j in 0..l.len() {
+                *p = IncProp::new(p_csc, p_m, p_n, p_b, p_int, &ext(l, 0.0), &ext(u, INF));
+                for j in 0..p_n {
                     p.push_col(j);
                 }
             } else {
@@ -5259,19 +5324,26 @@ fn try_rens_highs(
                     }
                 }
             }
-            return p.propagate().then(|| (p.l.clone(), p.u.clone()));
+            return p
+                .propagate()
+                .then(|| (p.l[..n_cut].to_vec(), p.u[..n_cut].to_vec()));
         }
         let pr = fbbt_rows_exact(
-            &cut.csc,
-            cut.m,
-            cut.n,
-            l,
-            u,
-            &cut.b,
-            &cut.is_int_full,
+            p_csc,
+            p_m,
+            p_n,
+            &ext(l, 0.0),
+            &ext(u, INF),
+            p_b,
+            p_int,
             opts.simplex.tol,
         );
-        (!pr.infeasible).then_some((pr.l, pr.u))
+        (!pr.infeasible).then(|| {
+            let (mut pl, mut pu) = (pr.l, pr.u);
+            pl.truncate(n_cut);
+            pu.truncate(n_cut);
+            (pl, pu)
+        })
     };
     let mut simplex = opts.simplex.clone();
     simplex.deadline = Some(dive_deadline);
@@ -5504,9 +5576,10 @@ fn try_rens_highs(
         let rens_trace = std::env::var_os("DISCOPT_RENS_TRACE").is_some();
         if rens_trace {
             eprintln!(
-                "RENS depth={} rins={} free_ints={} fixing={:.3} dive_s={:.3}",
+                "RENS depth={} rins={} upper={:?} free_ints={} fixing={:.3} dive_s={:.3}",
                 MILP_DEPTH.with(|d| d.get()),
                 inc.is_some(),
+                upper_limit,
                 n_total,
                 fixing,
                 t0.elapsed().as_secs_f64()
@@ -5547,7 +5620,7 @@ fn try_rens_highs(
             // HiGHS's `solveSubMip`: no start point, the caller's upper limit as
             // `objective_bound`; unseeded, the sub-MIP is presolved.
             let mut o = sub_solve_options(opts, sub_nodes, None);
-            o.objective_cutoff = cutoff_min(opts.objective_cutoff, inc.map(|(_, v)| v));
+            o.objective_cutoff = cutoff_min(opts.objective_cutoff, upper_limit);
             o
         } else {
             sub_solve_options(opts, sub_nodes, seed)
@@ -5604,24 +5677,45 @@ fn try_rens_highs(
         );
         }
         crate::profile::incr_by(crate::profile::Ctr::SubMipSubNodes, res.nodes as u64);
-        if res.status == MilpStatus::Infeasible {
+        // HiGHS's sub-MIP runs with `objective_bound = upper_limit` and reports a
+        // neighbourhood with nothing below that limit as infeasible (`solveSubMip`,
+        // `:225-226`), which is what sends RENS into its retry. Ours adopts any point as
+        // the sub-search's incumbent (as HiGHS's `upper_bound` does, apart from the
+        // limit), so it can finish `Optimal` above the limit instead (#2674:
+        // maxcsp-geo50-20-d4-75-36's first RENS ended "Optimal 18" against a limit of 1
+        // and never retried; HiGHS retried twice and found 0).
+        let limit_infeasible = submip_cutoff_enabled()
+            && res.status == MilpStatus::Optimal
+            && upper_limit.is_some_and(|w| res.obj + obj_const >= w - 1e-9 * (1.0 + w.abs()));
+        if limit_infeasible {
+            crate::profile::incr(crate::profile::Ctr::SubMipRensLimitInfeasible);
+        }
+        if res.status == MilpStatus::Infeasible || limit_infeasible {
             record_fixing_outcome(fixing, true, false);
         }
-        if !sub_mip_found_point(&res) || res.x.len() < ns {
+        if !sub_mip_found_point(&res) || res.x.len() < ns || limit_infeasible {
             // HiGHS's retry (`HighsPrimalHeuristics.cpp:633-655`, RINS `:944-965`): a
             // sub-MIP that `solveSubMip` reports as failed (infeasible at its root,
             // `:225-226`) sends the dive back to half its depth with half the fixing rate.
             // HiGHS also stops when the heuristic LP budget is spent (`:636-643`); ours is
             // bounded by the dive deadline and each sub-MIP's budget instead.
-            if !(dive_backtrack_enabled() && rens_retry_wanted(&res)) {
+            let retry = rens_retry_wanted(&res) || (limit_infeasible && res.nodes <= 1);
+            if !(dive_backtrack_enabled() && retry) {
                 return None;
             }
             // HiGHS: `targetdepth = heur.getCurrentDepth() / 2`, the root node being depth 1.
             let depth = st.stack.len() + 1;
             let target_depth = depth / 2;
-            if target_depth <= 1 || std::time::Instant::now() >= dive_deadline {
+            // The retry's dive gets a window of its own: the first window also had to
+            // hold the sub-MIP just solved, so a retry after any sub-MIP longer than it
+            // could never start (#2674: maxcsp-geo50-20-d4-75-36's 1.8 s sub-MIP against
+            // a 1 s window). HiGHS gates the retry on its heuristic LP budget instead.
+            let now = std::time::Instant::now();
+            if target_depth <= 1 || deadline.is_some_and(|d| now >= d) {
                 return None;
             }
+            dive_deadline = dive_window(now);
+            simplex.deadline = Some(dive_deadline);
             target = fixing * 0.5;
             st.nback += 1;
             if !dive_backtrack_until_depth(&prop, &mut l, &mut u, &mut st.stack, target_depth) {
@@ -10082,6 +10176,8 @@ fn solve_milp_node_search(
                     &rx[..ns],
                     Some(&rx[..ns]),
                     None,
+                    before_rens,
+                    cutoff_min(before_rens, opts.objective_cutoff).map(|v| tm.cutoff_for(v)),
                     start.as_ref(),
                     opts,
                     deadline,
@@ -12111,6 +12207,9 @@ fn solve_milp_node_search(
                             x,
                             rens_root_x.as_deref(),
                             if rens_now { None } else { inc },
+                            inc.map(|(_, v)| v),
+                            cutoff_min(inc.map(|(_, v)| v), opts.objective_cutoff)
+                                .map(|v| tm.cutoff_for(v)),
                             rens_root_basis.as_ref(),
                             opts,
                             deadline,
@@ -12983,6 +13082,9 @@ fn solve_milp_node_search(
                             } else {
                                 inc.as_ref().map(|(x, v)| (x.as_slice(), *v))
                             },
+                            inc.as_ref().map(|(_, v)| *v),
+                            cutoff_min(inc.as_ref().map(|(_, v)| *v), opts.objective_cutoff)
+                                .map(|v| tm.cutoff_for(v)),
                             rens_root_basis.as_ref(),
                             opts,
                             deadline,
@@ -23437,6 +23539,11 @@ pub(crate) mod sparse_milp_diff {
         // Pinned to the pre-graduation defaults (batched search, no HiGHS root): this
         // test's subject and measured counts belong to that configuration.
         crate::lp::cmir::LEGACY_DEFAULTS.with(|c| c.set(true));
+        // Feasibility jump off: these values predate its #2674 sign fix, which made it
+        // find cuts_firing_knapsack's optimum before the root (one root cut round fewer,
+        // lp_iters 2 -> 1). The old, wrong-signed FJ never changed a value here: with FJ
+        // off every value below is the one recorded with it on.
+        let prev = set_pre_root_heur_override(None, Some(false));
 
         for case in panel() {
             let r = case.solve_dense();
@@ -23480,6 +23587,7 @@ pub(crate) mod sparse_milp_diff {
                 assert_eq!(r.bound, bound, "{}: bound", case.name);
             }
         }
+        set_pre_root_heur_override(prev.0, prev.1);
     }
 
     /// T3b6 branching integration golden. The panel solves at the root (nodes=1) so
@@ -25218,8 +25326,13 @@ mod root_cut_budget_tests {
     fn a_zero_root_cut_budget_skips_the_separation_phase() {
         let (sp, m, ns, c, b, l, u) = knapsack(40);
         let n = l.len();
+        // Feasibility jump off: since its #2674 sign fix it finds this knapsack's optimum
+        // before the root, and the budgeted-out arm then closes at the root as well, which
+        // says nothing about the cut loop this test is about.
+        let prev = set_pre_root_heur_override(None, Some(false));
         let full = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &budget_opts(ns, None));
         let zero = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &budget_opts(ns, Some(0.0)));
+        set_pre_root_heur_override(prev.0, prev.1);
 
         assert_eq!(
             full.status,
@@ -26206,6 +26319,56 @@ mod p3_incprop_tests {
                 .wrapping_add(1442695040888963407);
             (self.0 >> 11) as f64 / (1u64 << 53) as f64
         }
+    }
+
+    /// #2674: the RENS dive propagates the objective against the upper limit, as HiGHS's
+    /// dive domain does. Penalty model: `y >= x1 + x2 - 1` (row `x1 + x2 - y + s = 1`,
+    /// `s >= 0`), cost 1 on `y`. With `x1 = x2 = 1` fixed, `y >= 1`; under a limit of
+    /// 0.5 the objective row forces `y <= 0.5` and the neighbourhood is empty. Without
+    /// the row the same fixings propagate to a nonempty box, which is how our first
+    /// RENS sub-MIP on maxcsp-geo50-20-d4-75-36 got a neighbourhood HiGHS rejects.
+    #[test]
+    fn objective_row_makes_a_neighbourhood_without_a_better_point_empty() {
+        // Columns: x1, x2, y, s.
+        let (m, n) = (1usize, 4usize);
+        let csc = SparseCols::from_dense(&[1.0, 1.0, -1.0, 1.0], m, n);
+        let cut = SubMipBase {
+            csc: csc.clone(),
+            m,
+            n,
+            c: vec![0.0, 0.0, 1.0, 0.0],
+            l: vec![0.0; 4],
+            u: vec![1.0, 1.0, 1.0, INF],
+            b: vec![1.0],
+            is_int_full: vec![true, true, false, false],
+            first_root: Default::default(),
+        };
+        let mut plain = IncProp::new(&cut.csc, m, n, &cut.b, &cut.is_int_full, &cut.l, &cut.u);
+        assert!(plain.set(0, 1.0, 1.0) && plain.set(1, 1.0, 1.0));
+        assert_eq!(plain.l[2], 1.0, "the row alone forces y to 1");
+
+        let (oc, ob, oi) = objective_row_system(&cut, 0.5);
+        assert_eq!((ob.len(), oi.len(), oc.ncols()), (2, 5, 5));
+        let mut l = cut.l.clone();
+        let mut u = cut.u.clone();
+        l.push(0.0);
+        u.push(INF);
+        let mut with = IncProp::new(&oc, m + 1, n + 1, &ob, &oi, &l, &u);
+        for j in 0..n + 1 {
+            with.push_col(j);
+        }
+        assert!(with.propagate(), "the unfixed box admits y = 0");
+        assert!(
+            with.u[2] <= 0.5 + 1e-9,
+            "the objective row caps y: {}",
+            with.u[2]
+        );
+        let fixed_one = with.set(0, 1.0, 1.0);
+        let fixed_both = fixed_one && with.set(1, 1.0, 1.0);
+        assert!(
+            !fixed_both,
+            "x1 = x2 = 1 needs y >= 1 > 0.5: the box must be empty"
+        );
     }
 
     /// #2225: a term with a sentinel bound is open even when `|a| < 1` makes the

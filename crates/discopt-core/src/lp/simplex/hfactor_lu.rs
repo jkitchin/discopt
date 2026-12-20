@@ -818,7 +818,11 @@ mod tests {
                 b.btran_sparse(&[(slot, 1.0)], &mut out).unwrap();
                 let want: f64 = out.iter().map(|&(_, v)| v * v).sum();
                 let want_nz = out.iter().filter(|&&(_, v)| v != 0.0).count();
-                assert_eq!(sum.to_bits(), want.to_bits(), "slot {slot}: {sum} vs {want}");
+                assert_eq!(
+                    sum.to_bits(),
+                    want.to_bits(),
+                    "slot {slot}: {sum} vs {want}"
+                );
                 assert_eq!(nz, want_nz, "slot {slot}");
                 compared += 1;
             }

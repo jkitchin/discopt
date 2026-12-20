@@ -177,7 +177,10 @@ impl OrbitalReduction {
         if closure {
             let cap = CLOSURE_MAX_ELEMENTS.min(CLOSURE_MAX_ENTRIES / ns.max(1));
             if let Some(all) = group_closure(&gens, ns, cap) {
-                crate::profile::incr_by(crate::profile::Ctr::MilpSymOrbClosureElements, all.len() as u64);
+                crate::profile::incr_by(
+                    crate::profile::Ctr::MilpSymOrbClosureElements,
+                    all.len() as u64,
+                );
                 gens = all;
             } else {
                 crate::profile::incr(crate::profile::Ctr::MilpSymOrbClosureTooLarge);

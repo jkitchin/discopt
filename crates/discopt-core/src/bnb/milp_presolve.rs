@@ -11764,7 +11764,12 @@ mod tests {
     /// kept when feasible; a bounded nonempty polygon attains its minimum at one).
     fn exact_min_mixed(f: &RowForm) -> Option<f64> {
         let cont: Vec<usize> = (0..f.n).filter(|&j| !f.is_int[j]).collect();
-        assert!(cont.len() <= 2 && cont.iter().all(|&h| f.l[h].is_finite() && f.u[h].is_finite()));
+        assert!(
+            cont.len() <= 2
+                && cont
+                    .iter()
+                    .all(|&h| f.l[h].is_finite() && f.u[h].is_finite())
+        );
         let ints: Vec<usize> = (0..f.n).filter(|&j| f.is_int[j]).collect();
         let mut x: Vec<f64> = f.l.clone();
         let mut best: Option<f64> = None;
@@ -11803,12 +11808,13 @@ mod tests {
                     }
                 }
                 let feasible = |y: &[f64]| {
-                    cont.iter().enumerate().all(|(p, &h)| {
-                        y[p] >= f.l[h] - 1e-9 && y[p] <= f.u[h] + 1e-9
-                    }) && cons.iter().all(|(a, lo, up)| {
-                        let v: f64 = a.iter().zip(y).map(|(a, y)| a * y).sum();
-                        v >= lo - 1e-9 && v <= up + 1e-9
-                    })
+                    cont.iter()
+                        .enumerate()
+                        .all(|(p, &h)| y[p] >= f.l[h] - 1e-9 && y[p] <= f.u[h] + 1e-9)
+                        && cons.iter().all(|(a, lo, up)| {
+                            let v: f64 = a.iter().zip(y).map(|(a, y)| a * y).sum();
+                            v >= lo - 1e-9 && v <= up + 1e-9
+                        })
                 };
                 let mut cands: Vec<Vec<f64>> = Vec::new();
                 match cont.len() {
@@ -11970,7 +11976,11 @@ mod tests {
                         (Some(wv), Some(gv)) => gv > wv,
                         _ => false,
                     };
-                    bad.push((case, tightens, format!("original {w:?} reduced {g:?} for {f:?}")));
+                    bad.push((
+                        case,
+                        tightens,
+                        format!("original {w:?} reduced {g:?} for {f:?}"),
+                    ));
                 }
             }
         }
@@ -12020,7 +12030,10 @@ mod tests {
         let (off, on) = (run(false), run(true));
         assert_eq!(off.stats.zero_cost_singletons, k, "{:?}", off.stats);
         assert_eq!(on.stats.zero_cost_singletons, k, "{:?}", on.stats);
-        assert_eq!((on.form.n, on.form.rows.len()), (off.form.n, off.form.rows.len()));
+        assert_eq!(
+            (on.form.n, on.form.rows.len()),
+            (off.form.n, off.form.rows.len())
+        );
     }
 
     /// `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT` (#2674) on the two-continuous census: neither
@@ -12031,7 +12044,10 @@ mod tests {
     /// point and falls back to the original problem. `XSEED` reseeds.
     #[test]
     fn early_implied_integers_with_two_continuous_columns_preserve_the_optimum() {
-        let seed = std::env::var("XSEED").ok().and_then(|v| v.parse().ok()).unwrap_or(2674);
+        let seed = std::env::var("XSEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2674);
         let (c0, m0, d0, bad0) = two_continuous_census(false, seed, 6000);
         let (c1, m1, d1, bad1) = two_continuous_census(true, seed, 6000);
         eprintln!(
