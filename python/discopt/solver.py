@@ -40422,9 +40422,19 @@ def _sparse_constraint_jacobian(ev: Any, x: np.ndarray) -> Any:
 def _affine_constraint_rows(
     model: Model, n_orig: int
 ) -> Optional[tuple[Any, np.ndarray, list[tuple[int, int, Any]]]]:
-    """:func:`discopt._affine_evaluator.affine_constraint_rows` (#1720, #1743)."""
-    from discopt._affine_evaluator import affine_constraint_rows
+    """:func:`discopt._affine_evaluator.affine_constraint_rows` (#1720, #1743).
 
+    #2706: read from the memoized :class:`AffineEvaluator` when the model has one.
+    The post-solve consumers of an LP build that evaluator anyway, and it assembles
+    these same rows first (same function, same ``n``, an empty memo), so taking
+    them from it builds them once per solve instead of twice. A model it declines
+    (a quadratic objective) gets the rows built here, as before.
+    """
+    from discopt._affine_evaluator import _affine_evaluator, affine_constraint_rows
+
+    ev = _affine_evaluator(model)
+    if ev is not None and ev.n_variables == n_orig:
+        return ev._J, ev._g0, ev.constraint_row_map()
     return affine_constraint_rows(model, n_orig)
 
 
@@ -40596,7 +40606,9 @@ def _name_matched_row_duals(model: Model, row_map, row_value, bad_rows):
         shape = (
             () if builder_row_of(con) is not None else tuple(getattr(con.body, "shape", ()) or ())
         )
-        if int(np.prod(shape)) != vals.size or (shape == (1,) and vals.size == 1):
+        # ``math.prod``: the same integer as ``np.prod`` on a shape, without numpy's
+        # reduction set-up per row (#2706).
+        if int(math.prod(shape)) != vals.size or (shape == (1,) and vals.size == 1):
             shape = () if vals.size == 1 else (vals.size,)
         out[name] = vals.reshape(shape)
     return out or None
@@ -41239,20 +41251,30 @@ def _slack_row_orientation(
     # that row read as an inequality. ``None`` (no ``col_ub``) leaves every
     # column free, which is the pre-consolidation behaviour exactly.
     fixed = _fixed_col_mask(col_ub, A.shape[1])
-    if n_slack > 0:
-        for i in range(m):
-            best_abs = 0.0
-            best_val = 0.0
-            for k in range(indptr[i], indptr[i + 1]):
-                if indices[k] < n_orig or (fixed is not None and fixed[indices[k]]):
-                    continue
-                a = abs(data[k])
-                if a > best_abs:  # strict: ties keep the lowest column index
-                    best_abs = a
-                    best_val = data[k]
-            if best_abs > 1e-15:
-                is_ub[i] = True
-                sign[i] = 1.0 if best_val > 0 else -1.0
+    if n_slack > 0 and m > 0:
+        # Per row: the stored entry of largest ``|a|`` among the free slack columns,
+        # ties going to the first one in stored order, as a scan with a strict ``>``
+        # from ``best_abs = 0`` picks it (so a zero or NaN entry is never picked).
+        # Vectorized (#2706): the scan was a Python loop over every stored entry,
+        # run twice per HiGHS LP solve. ``test_2706_small_lp_overhead`` pins it to
+        # that loop.
+        indices = np.asarray(indices)
+        data = np.asarray(data, dtype=np.float64)
+        rows = np.repeat(np.arange(m), np.diff(np.asarray(indptr)))
+        a = np.abs(data)
+        cand = indices >= n_orig
+        if fixed is not None:
+            cand &= ~fixed[indices]
+        with np.errstate(invalid="ignore"):
+            cand &= a > 0.0
+        best_abs = np.zeros(m, dtype=np.float64)
+        np.maximum.at(best_abs, rows[cand], a[cand])
+        hit = np.flatnonzero(cand & (a == best_abs[rows]))
+        hit_rows, first = np.unique(rows[hit], return_index=True)
+        best_val = np.zeros(m, dtype=np.float64)
+        best_val[hit_rows] = data[hit[first]]
+        is_ub = best_abs > 1e-15
+        sign = np.where(is_ub & ~(best_val > 0), -1.0, 1.0)
     return is_ub, sign
 
 

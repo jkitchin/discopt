@@ -4985,6 +4985,19 @@ DEFAULT_NONLINEAR_BOUND_RULES: tuple[NonlinearBoundTighteningRule, ...] = (
 )
 
 
+def _same_bits(a: np.ndarray, b: np.ndarray) -> bool:
+    """True when two float64 arrays are identical bit for bit (so ``-0.0 != 0.0``
+    and a NaN equals the same NaN), which is what makes ``np.maximum(a, b)`` equal
+    ``a`` exactly."""
+    return (
+        a.shape == b.shape
+        and a.dtype == b.dtype == np.float64
+        and np.array_equal(
+            np.ascontiguousarray(a).view(np.int64), np.ascontiguousarray(b).view(np.int64)
+        )
+    )
+
+
 def _snap_tolerant_crossovers(lb: np.ndarray, ub: np.ndarray) -> None:
     """Collapse sub-tolerance ``lb > ub`` crossovers to a degenerate box in place.
 
@@ -5154,6 +5167,22 @@ def tighten_nonlinear_bounds(
 
             cand_lb_arr = np.asarray(cand_lb, dtype=np.float64)
             cand_ub_arr = np.asarray(cand_ub, dtype=np.float64)
+            # #2706: a rule that does not apply returns the box it was given. Then
+            # the intersection below is that box, bit for bit, and the box already
+            # passed the emptiness test and the snap (both ran on it when it was
+            # produced, and the snap leaves nothing for either to act on), so every
+            # step below is a no-op: skip them. Compared bitwise, and against the
+            # untouched ``tightened_*`` as well as the copies the rule received, so a
+            # rule that edits its input in place still takes the full path. Measured:
+            # 16 non-applying rules cost 1.36 ms on a 1,950-column LP, 0.11 ms of it
+            # in the rules.
+            if (
+                _same_bits(cand_lb_arr, tightened_lb)
+                and _same_bits(cand_ub_arr, tightened_ub)
+                and _same_bits(prev_lb, tightened_lb)
+                and _same_bits(prev_ub, tightened_ub)
+            ):
+                continue
             tightened_lb = np.maximum(prev_lb, cand_lb_arr)
             tightened_ub = np.minimum(prev_ub, cand_ub_arr)
             empty_indices = np.flatnonzero(

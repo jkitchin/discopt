@@ -150,6 +150,51 @@ def affine_constraint_rows(
     return J, g0, row_map
 
 
+def _builder_linear_objective_row(model: Model, n: int) -> Optional[tuple[Any, float]]:
+    """``(c, c0)`` of an ``add_linear_objective`` objective, read off its block (#2706).
+
+    ``(c, c0)`` is exactly what :meth:`AffineEvaluator.try_build` reads off
+    ``affine_of`` of the expression that :func:`_builder_objective_expression`
+    builds from that block when it has an array variable and a nonzero cost:
+    ``c`` is the ``(1, n)`` canonical CSR row of the nonzero costs at the block's
+    flat columns (zeros, ``-0.0`` included, dropped), and ``c0`` is the constant
+    (the walk adds ``sum(c_j * 0.0)``, a zero, which leaves any constant but
+    ``-0.0`` unchanged when every cost is finite; other cases are declined).
+    The general walk costs ~0.4 ms on a 1,950-term cost vector and builds a scipy
+    matrix per node; this is one vector op.
+    ``test_2706_small_lp_overhead`` pins it bitwise against that walk. Anything else
+    (a quadratic block, a placeholder with no block, a block whose columns do not
+    fit) returns ``None`` and the caller walks the expression as before.
+    """
+    from discopt.modeling.core import Variable
+
+    if not getattr(model._objective, "_is_placeholder", False):
+        return None
+    blk = getattr(model, "_builder_linear_objective", None)
+    if blk is None or getattr(model, "_builder_quadratic_objective", None) is not None:
+        return None
+    c, x, constant, _sense = blk
+    if not isinstance(x, Variable):
+        return None
+    c = np.asarray(c, dtype=np.float64).ravel()
+    off = int(model._flat_var_offset(x))
+    if c.size != int(x.size) or off < 0 or off + c.size > n:
+        return None
+    nz = np.flatnonzero(c != 0.0)
+    if int(x.size) < 2 or nz.size == 0:
+        # The expression is then a scalar tree (``Constant``, or ``Constant + c * x``)
+        # that ``scalar_linear_of`` reads, with its own conventions; leave it to it.
+        return None
+    constant = float(constant)
+    if not np.isfinite(c).all() or (constant == 0.0 and np.signbit(constant)):
+        # The walk's constant is ``constant + sum(c_j * 0.0)``: NaN for an infinite
+        # cost, and a signed zero whose sign depends on the costs for a ``-0.0``
+        # constant. Every other case is ``constant`` exactly; these are left to it.
+        return None
+    row = sp.csr_matrix((c[nz], (np.zeros(nz.size, dtype=np.int64), off + nz)), shape=(1, n))
+    return _csr_rows(row, n), constant
+
+
 class AffineEvaluator:
     """The evaluator protocol's row and objective half, exact for an all-affine model.
 
@@ -219,6 +264,10 @@ class AffineEvaluator:
         if rows is None:
             return None
         J, g0, row_map = rows
+        direct = _builder_linear_objective_row(model, n)
+        if direct is not None:
+            c, c0 = direct
+            return cls(model, J, g0, row_map, c, c0)
         lin = scalar_linear_of(obj, model._flat_var_offset, n)
         if lin is not None:
             cols, vals, c0 = lin

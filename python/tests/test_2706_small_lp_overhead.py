@@ -197,3 +197,152 @@ def test_vectorized_dual_matching_matches_reference_loop(monkeypatch):
     # And the duplicate rows really were withheld (the fail-closed rule ran).
     dup = _lp_models()[-2].solve(time_limit=30)
     assert "dup" not in (dup.constraint_duals or {}) and "flip" not in (dup.constraint_duals or {})
+
+
+# ── The builder linear objective read off its block, against the expression walk ─
+
+
+def _walk_objective_row(m, n):
+    """What ``AffineEvaluator.try_build`` computed before #2706, verbatim."""
+    from discopt._affine_evaluator import _csr_rows
+    from discopt._relax.affine_array import affine_of, scalar_linear_of
+
+    obj = m._objective_expression()
+    lin = scalar_linear_of(obj, m._flat_var_offset, n)
+    if lin is not None:
+        cols, vals, c0 = lin
+        return _csr_rows(sp.csr_matrix((vals, (np.zeros_like(cols), cols)), shape=(1, n)), n), c0
+    aff = affine_of(obj, m._flat_var_offset, n)
+    return (None if aff.M is None else _csr_rows(aff.M, n)), float(aff.b[0])
+
+
+def _row_bits(c):
+    if c is None:
+        return None
+    return (
+        c.shape,
+        np.asarray(c.indptr, np.int64).tobytes(),
+        np.asarray(c.indices, np.int64).tobytes(),
+        c.data.view(np.int64).tobytes(),
+    )
+
+
+def test_builder_linear_objective_row_matches_expression_walk():
+    from discopt._affine_evaluator import _builder_linear_objective_row
+
+    rng = np.random.default_rng(27061)
+    special = np.array([0.0, -0.0, 1.0, -2.5, 1e300, -1e-300, np.inf, -np.inf, np.nan])
+    taken = compared = 0
+    for case in range(240):
+        m = dm.Model(f"o{case}")
+        m.continuous("lead", shape=(int(rng.integers(0, 3)),), lb=0, ub=1)
+        shape = [(), (1,), (int(rng.integers(2, 9)),), (2, int(rng.integers(2, 5)))][case % 4]
+        y = m.continuous("y", shape=shape, lb=0, ub=1)
+        m.continuous("tail", shape=(2,), lb=0, ub=1)
+        size = int(np.prod(shape)) if shape else 1
+        c = rng.choice(special, size) if case % 3 else rng.normal(size=size)
+        if case % 7 == 0:
+            c = np.zeros(size)
+        constant = float(rng.choice([0.0, -0.0, 0.25, -1e300, 3.0]))
+        m.add_linear_objective(c.reshape(shape) if shape else float(c[0]), y, constant=constant)
+        n = int(sum(v.size for v in m._variables))
+        got = _builder_linear_objective_row(m, n)
+        if got is None:
+            continue
+        taken += 1
+        want = _walk_objective_row(m, n)
+        assert _row_bits(got[0]) == _row_bits(want[0]), case
+        assert np.float64(got[1]).tobytes() == np.float64(want[1]).tobytes(), case
+        compared += 1
+    assert compared == taken and taken > 30, (taken, compared)
+
+
+# ── Nonlinear bound tightening: a non-applying rule is skipped, result unchanged ─
+
+
+def test_tightening_skip_is_bit_identical(monkeypatch):
+    import discopt._relax.nonlinear_bound_tightening as N
+    from discopt.solver import flat_variable_bounds
+
+    def run_both(m):
+        lb, ub = flat_variable_bounds(m)
+        fast = N.tighten_nonlinear_bounds(m, lb, ub)
+        with monkeypatch.context() as mp:
+            mp.setattr(N, "_same_bits", lambda a, b: False)
+            ref = N.tighten_nonlinear_bounds(m, lb, ub)
+        return fast, ref
+
+    names = sorted(f[:-3] for f in os.listdir(DATA) if f.endswith(".nl"))
+    compared = 0
+    for name in names:
+        m = from_nl(os.path.join(DATA, name + ".nl"))
+        (flb, fub, fst), (rlb, rub, rst) = run_both(m)
+        assert flb.tobytes() == rlb.tobytes() and fub.tobytes() == rub.tobytes(), name
+        assert fst == rst, name
+        compared += 1
+    assert compared == len(names) > 50
+
+
+# ── Slack-row orientation: vectorized against the scan it replaced ──────────────
+
+
+def _orientation_loop(A, n_orig, n_slack, col_ub):
+    """The pre-#2706 body of ``_slack_row_orientation``'s inference path, verbatim."""
+    from discopt.solver import _fixed_col_mask
+
+    m = A.shape[0]
+    indptr, indices, data = A.indptr, A.indices, A.data
+    is_ub = np.zeros(m, dtype=bool)
+    sign = np.ones(m, dtype=np.float64)
+    fixed = _fixed_col_mask(col_ub, A.shape[1])
+    if n_slack > 0:
+        for i in range(m):
+            best_abs = 0.0
+            best_val = 0.0
+            for k in range(indptr[i], indptr[i + 1]):
+                if indices[k] < n_orig or (fixed is not None and fixed[indices[k]]):
+                    continue
+                a = abs(data[k])
+                if a > best_abs:
+                    best_abs = a
+                    best_val = data[k]
+            if best_abs > 1e-15:
+                is_ub[i] = True
+                sign[i] = 1.0 if best_val > 0 else -1.0
+    return is_ub, sign
+
+
+def test_slack_row_orientation_matches_scan():
+    from discopt.solver import _slack_row_orientation
+
+    rng = np.random.default_rng(27062)
+    vals = np.array([0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 1e-16, -1e-16, 1e-15, 3.0, np.nan])
+    compared = picked = 0
+    for case in range(300):
+        m, n_orig, n_slack = (
+            int(rng.integers(0, 12)),
+            int(rng.integers(0, 6)),
+            int(rng.integers(0, 6)),
+        )
+        n = n_orig + n_slack
+        if n == 0:
+            continue
+        dense = np.where(rng.random((m, n)) < 0.5, rng.choice(vals, (m, n)), 0.0)
+        A = sp.csr_matrix(dense)
+        if case % 3 == 0 and A.nnz:  # explicit stored zeros and an unsorted row order
+            A.data[rng.random(A.nnz) < 0.2] = 0.0
+            for i in range(m):
+                lo, hi = A.indptr[i], A.indptr[i + 1]
+                p = rng.permutation(hi - lo) + lo
+                A.indices[lo:hi], A.data[lo:hi] = A.indices[p], A.data[p].copy()
+            A.has_sorted_indices = False
+        col_ub = None
+        if case % 2:
+            col_ub = np.where(rng.random(n) < 0.3, 0.0, np.inf)
+        got = _slack_row_orientation(A, n_orig, n_slack, col_ub)
+        want = _orientation_loop(A, n_orig, n_slack, col_ub)
+        assert got[0].tobytes() == want[0].tobytes(), case
+        assert got[1].tobytes() == want[1].tobytes(), case
+        compared += 1
+        picked += int(want[0].sum())
+    assert compared > 250 and picked > 200, (compared, picked)
