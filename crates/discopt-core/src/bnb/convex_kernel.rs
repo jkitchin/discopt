@@ -1349,7 +1349,18 @@ impl ConvexKernelSpec {
             if ok && ub.is_finite() {
                 // Relative safety margin: the bound must never sit BELOW the value an
                 // optimal solution needs, so round it outward past accumulated roundoff.
-                hi[j] = ub + 1e-9 * (1.0 + ub.abs());
+                let mut cap = ub + 1e-9 * (1.0 + ub.abs());
+                // An integer column must keep an integral cap: a fractional one
+                // (e.g. `z >= b/2` gives 0.5) is floored by the next FBBT pass,
+                // which then cuts off the integer value the rows need (#2726).
+                // Rounding UP keeps every row satisfiable at `ceil(U)`.
+                if self.integrality[j] {
+                    cap = cap.ceil();
+                }
+                if !cap.is_finite() {
+                    continue;
+                }
+                hi[j] = cap;
                 changed = true;
             }
         }
@@ -3412,6 +3423,38 @@ mod tests {
         });
         let (lo, mut hi) = (nl.lb.clone(), nl.ub.clone());
         assert!(!nl.tighten_dominated_columns(&lo, &mut hi));
+    }
+
+    /// #2726: `b ≤ 2·z`, `b` binary, `z` integer in `[0, ∞)` with positive
+    /// minimized cost. The row needs `z ≥ b/2`, so `U = 0.5`; a fractional cap is
+    /// floored to 0 by FBBT and cuts off `(b, z) = (1, 1)`. The cap on an integer
+    /// column must be `ceil(U) = 1`.
+    #[test]
+    fn dominated_integer_column_gets_an_integral_cap() {
+        let spec = ConvexKernelSpec {
+            n: 2,
+            c: vec![0.0, 1.0],
+            sense_max: false,
+            integrality: vec![true, true],
+            lb: vec![0.0, 0.0],
+            ub: vec![1.0, f64::INFINITY],
+            le_rows: vec![LinRow {
+                cols: vec![0, 1],
+                coeffs: vec![1.0, -2.0],
+                rhs: 0.0,
+            }],
+            eq_rows: Vec::new(),
+            nl_rows: Vec::new(),
+        };
+        let (lo, mut hi) = (spec.lb.clone(), spec.ub.clone());
+        assert!(spec.tighten_dominated_columns(&lo, &mut hi));
+        assert_eq!(hi[1], 1.0, "integer cap must be ceil(0.5)=1, got {}", hi[1]);
+        // A continuous column keeps the (outward-rounded) fractional cap.
+        let mut cont = spec.clone();
+        cont.integrality[1] = false;
+        let (lo, mut hi) = (cont.lb.clone(), cont.ub.clone());
+        assert!(cont.tighten_dominated_columns(&lo, &mut hi));
+        assert!(hi[1] >= 0.5 && hi[1] < 0.5 + 1e-6, "got {}", hi[1]);
     }
 
     #[test]
