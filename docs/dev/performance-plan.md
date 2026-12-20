@@ -24862,3 +24862,23 @@ the matching four timers (temporary, not committed). "it" is simplex iterations.
 
 Next for #2700: the NODE_BASIS §5 panel (a faithful HiGHS component, so neutral graduates
 it), then a breakdown of dcmulti's sub-MIP time.
+
+**`DISCOPT_HIGHS_NODE_BASIS` graduated (2026-12-20).** The per-category table above put
+mik-250-20-75-2's gap on node-LP iterations after a queue pick, which HiGHS's stored node
+basis addresses; the port had it default OFF with its panel owed. Panel on `277c7f3`, arms
+interleaved in one run with the new `--arm-env` option (`miplib_panel.py run --arms R,RN,H
+--arm-env RN=R:DISCOPT_HIGHS_NODE_BASIS=1 --rounds 3 --time-limit 20 --load-gate 2.0`; 5 of
+38 rows over the gate):
+
+| arm | certified | total wall | geomean / H (34 both-certify) |
+|---|---|---|---|
+| R (flag off) | 102 | 599 s | 1.173 |
+| RN (flag on) | 105 | 532 s | 1.140 |
+| H | 105 | 431 s | 1 |
+
+0 incorrect of 342 solves, no certificate lost; RN certifies neos-2624317-amur 3/3 (R 0/3,
+H 0/3). Geomean wall RN/R 0.972 over the 34 rows both certify (RN faster on 18), nodes
+0.97. Largest moves: mik-250-20-75-5 16.1 -> 9.6 s, mik-250-20-75-1 20.0 -> 13.0 s,
+enlight_hard 10.1 -> 6.8 s; slower: 23588 5.4 -> 6.5 s. Both §5 bars pass, so the flag is
+default ON with `=0` kept. #2700 after it: R certifies as many as H (105 = 105), geomean
+1.140 > 1.0, so the issue's wall criterion is still open.

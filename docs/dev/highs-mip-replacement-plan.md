@@ -2918,7 +2918,7 @@ start basis, our pivot count) and re-solved in HiGHS 1.16.1 from the same start 
 (presolve off, simplex). HiGHS took 136.2 pivots per LP and we took 111.5. The gap lies
 in which LPs the tree asks for, not in the engine.
 
-- **Node basis storage** (`DISCOPT_HIGHS_NODE_BASIS`, default OFF). A backtrack or
+- **Node basis storage** (`DISCOPT_HIGHS_NODE_BASIS`, default ON since #2700). A backtrack or
   queue pick starts from the parent's stored basis. On the three open rows it cut
   jump-LP pivots per evaluation (neos-911970 178 -> 143, obra 30 -> 24, gsvm2rl3
   31 -> 19), but no outcome improved.
