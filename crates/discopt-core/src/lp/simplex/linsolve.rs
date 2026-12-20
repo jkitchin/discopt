@@ -51,10 +51,12 @@ pub trait LinearSolver {
     /// so backends without a native sparse path keep working; [`FeralLU`] overrides
     /// it to build feral's sparse matrix from the sparse columns directly.
     fn factorize_sparse(&mut self, m: usize, cols: &[Vec<(usize, f64)>]) -> Result<(), LinError> {
+        // #2695: a repeated row within a column is SUMMED (`+=`), the one rule
+        // `SparseCols::from_csc` applies; a column without repeats is unchanged.
         let mut dense = vec![vec![0.0; m]; m];
         for (slot, col) in cols.iter().enumerate() {
             for &(row, v) in col {
-                dense[slot][row] = v;
+                dense[slot][row] += v;
             }
         }
         self.factorize(m, &dense)
@@ -1206,6 +1208,24 @@ impl LinearSolver for FeralLU {
     }
 
     fn factorize_sparse(&mut self, m: usize, cols: &[Vec<(usize, f64)>]) -> Result<(), LinError> {
+        // #2695: one rule for a repeated row in a basis column -- SUM it, as
+        // `SparseCols::from_csc` does -- before any backend sees the lists.
+        // HFactor's row counts assume distinct rows per column (repeats made it
+        // report full rank on a basis whose pivots skipped a row), and the dense
+        // scatter below overwrote. Columns without repeats are untouched.
+        if cols.iter().any(|c| super::sparse::list_has_repeated_row(c)) {
+            let canon: Vec<Vec<(usize, f64)>> = cols
+                .iter()
+                .map(|c| {
+                    if super::sparse::list_has_repeated_row(c) {
+                        super::sparse::sum_repeated(c.iter().copied())
+                    } else {
+                        c.clone()
+                    }
+                })
+                .collect();
+            return self.factorize_sparse(m, &canon);
+        }
         let params = self.params();
         // nnz is the sum of column lengths — O(m), not the O(m²) dense scan the
         // `Vec<Vec<f64>>` path pays.
