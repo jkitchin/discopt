@@ -51,18 +51,28 @@ print("RESULT " + json.dumps({{
 """
 
 
-def _run(flag: str | None, *, skip_fixed: str = "0", expect_refusal: bool = True) -> dict:
+def _run(
+    flag: str | None,
+    *,
+    skip_fixed: str = "0",
+    expect_refusal: bool = True,
+    pivoting: str | None = None,
+) -> dict:
     """Run the route in a fresh process; ``flag=None`` leaves the variable unset.
 
     ``skip_fixed`` sets ``DISCOPT_LP_PRIMAL_SKIP_FIXED``. The cases below pin the #2236
     clean-up on the refusal it was built for, which the cold primal makes only when it
     prices fixed columns (``=0``); with the default pricing it decides the fixture
-    itself (``test_default_pricing_decides_the_fixture_without_the_clean_up``)."""
+    itself (``test_default_pricing_decides_the_fixture_without_the_clean_up``).
+    ``pivoting`` sets feral's ``DISCOPT_LU_PIVOTING`` (``None`` leaves the default)."""
     env = dict(os.environ)
     env.update(
         DISCOPT_LP_ENGINE="rust", DISCOPT_PROFILE="1", DISCOPT_LP_PRIMAL_SKIP_FIXED=skip_fixed
     )
     env.pop("DISCOPT_LP_STD_ENGINE", None)
+    env.pop("DISCOPT_LU_PIVOTING", None)
+    if pivoting is not None:
+        env["DISCOPT_LU_PIVOTING"] = pivoting
     env.pop("DISCOPT_LP_PRIMAL_DUAL_CLEANUP", None)
     if flag is not None:
         env["DISCOPT_LP_PRIMAL_DUAL_CLEANUP"] = flag
@@ -86,8 +96,12 @@ def _run(flag: str | None, *, skip_fixed: str = "0", expect_refusal: bool = True
 
 def test_opt_out_still_refuses_the_fixture():
     """The captured defect: with ``=0`` the Rust route returns no bound, and the clean-up
-    never runs. If this starts passing a bound, the premise of #2236 changed."""
-    out = _run("0")
+    never runs. If this starts passing a bound, the premise of #2236 changed.
+
+    The refusal was captured on feral's ``Markowitz`` pivot order. Under #2708's default
+    ``MarkowitzSuhl`` the opted-out route decides the fixture itself, at HiGHS's optimum
+    (measured -0.06756047745693072, sound), so the premise is pinned to the old order."""
+    out = _run("0", pivoting="markowitz")
     assert out["attempts"] == 0
     assert out["bound"] is None
 
