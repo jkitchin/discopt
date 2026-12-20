@@ -357,9 +357,23 @@ python -u discopt_benchmarks/run_benchmarks.py --suite global50 \
 CMU floating-network license lives inside GAMS, which reads `.gms`, not `.nl`:
 
 ```bash
-python -u -m discopt_benchmarks.scripts.global_opt_baron_vs_discopt \
+DISCOPT_SOLVE_SOCKET=<scratch>/solve.sock \
+python -u -m discopt_benchmarks.scripts.global_opt_baron_vs_discopt --via-daemon \
     --time-limit 60 --instances "<comma-separated names>" --out-dir <dir>
+python -m discopt.daemon stop   # same DISCOPT_SOLVE_SOCKET; ends the run's daemon
 ```
+
+**Pass `--via-daemon`.** Without it every discopt row runs in a fresh process and
+pays the ~0.55 s Python import, while BARON's row is engine time; on an easy panel
+that floor is most of discopt's wall. The flag sends each solve to a warm discopt
+daemon and runs one untimed warm-up solve first. A private `DISCOPT_SOLVE_SOCKET`
+keeps the run from attaching to a daemon started from another checkout (the daemon
+also refuses a version mismatch). If the daemon is unreachable a row falls back to a
+fresh process, so the column can mix the two; check that the warm rows are fast.
+Measured 2026-12-19 on global50 at 60 s, fresh vs daemon (main `27f1d66ad` vs
+`ce352c8fb`, load ~50 vs ~25, so rough): discopt median over solved 1.47 -> 0.16 s,
+SGM 2.90 -> 0.86 s, geomean discopt/BARON on the 45 both-optimal instances 17x ->
+4.2x; certified 48/50 in both.
 
 That script fetches `minlplib.org/gms/<name>.gms` (the canonical GAMS source, so
 there is no `.nl → .gms` conversion-fidelity risk), runs

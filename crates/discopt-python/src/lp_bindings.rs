@@ -750,64 +750,43 @@ pub fn solve_lp_warm_csc_py<'py>(
         (Some(cs), Some(bv)) => build_extended_basis(cs.as_slice()?, bv.as_slice()?, n, m),
         _ => None,
     };
-    // DISCOPT_LP_PRESOLVE (default on since 2026-12-03, `=0` opts out): presolve, solve the reduced LP like the cold
-    // dual below, postsolve its basis, and finish with the warm route's own solve of
-    // this exact LP from it. Declined (None) falls through to the usual route.
-    let presolved = if cold_dual && start.is_none() && lp_presolve::lp_presolve_enabled() {
-        let mut o = opts.clone();
-        discopt_core::lp::simplex::dual::milp_lp_members(&mut o);
-        let r = lp_presolve::solve_equality_presolved(
-            &sp,
-            m,
-            n,
-            c.as_slice()?,
-            lb.as_slice()?,
-            ub.as_slice()?,
-            b.as_slice()?,
-            &o,
-            &o,
-        );
-        discopt_core::profile::incr(if r.is_some() {
-            discopt_core::profile::Ctr::LpPresolveTaken
+    let (c_s, lb_s, ub_s, b_s) = (c.as_slice()?, lb.as_slice()?, ub.as_slice()?, b.as_slice()?);
+    // #2676: the solve touches no Python object, so it runs with the GIL released.
+    // The LP dive (`discopt._lp_dive`) runs this LP beside the heuristics-first phase
+    // in a background thread and its OBBT on several threads; holding the GIL there
+    // stalled the phase and serialized the OBBT threads. Same thread, same inputs:
+    // the result is unchanged.
+    let sol = py.allow_threads(move || {
+        // DISCOPT_LP_PRESOLVE (default on since 2026-12-03, `=0` opts out): presolve, solve the reduced LP like the cold
+        // dual below, postsolve its basis, and finish with the warm route's own solve of
+        // this exact LP from it. Declined (None) falls through to the usual route.
+        let presolved = if cold_dual && start.is_none() && lp_presolve::lp_presolve_enabled() {
+            let mut o = opts.clone();
+            discopt_core::lp::simplex::dual::milp_lp_members(&mut o);
+            let r = lp_presolve::solve_equality_presolved(&sp, m, n, c_s, lb_s, ub_s, b_s, &o, &o);
+            discopt_core::profile::incr(if r.is_some() {
+                discopt_core::profile::Ctr::LpPresolveTaken
+            } else {
+                discopt_core::profile::Ctr::LpPresolveDeclined
+            });
+            r.map(|(sol, _)| sol)
         } else {
-            discopt_core::profile::Ctr::LpPresolveDeclined
-        });
-        r.map(|(sol, _)| sol)
-    } else {
-        None
-    };
-    let dual_first = if presolved.is_some() {
-        presolved
-    } else if cold_dual && start.is_none() {
-        let mut o = opts.clone();
-        discopt_core::lp::simplex::dual::milp_lp_members(&mut o);
-        cold_dual_csc(
-            &sp,
-            m,
-            n,
-            c.as_slice()?,
-            lb.as_slice()?,
-            ub.as_slice()?,
-            b.as_slice()?,
-            &o,
-        )
-    } else {
-        None
-    };
-    let sol = match dual_first {
-        Some(sol) => sol,
-        None => solve_lp_warm_csc(
-            sp,
-            m,
-            n,
-            c.as_slice()?,
-            lb.as_slice()?,
-            ub.as_slice()?,
-            b.as_slice()?,
-            start.as_ref(),
-            &opts,
-        ),
-    };
+            None
+        };
+        let dual_first = if presolved.is_some() {
+            presolved
+        } else if cold_dual && start.is_none() {
+            let mut o = opts.clone();
+            discopt_core::lp::simplex::dual::milp_lp_members(&mut o);
+            cold_dual_csc(&sp, m, n, c_s, lb_s, ub_s, b_s, &o)
+        } else {
+            None
+        };
+        match dual_first {
+            Some(sol) => sol,
+            None => solve_lp_warm_csc(sp, m, n, c_s, lb_s, ub_s, b_s, start.as_ref(), &opts),
+        }
+    });
     // THRU-5: emit the per-node warm-dual phase profile to stderr when
     // DISCOPT_PROFILE is set (no-op otherwise), so the pure-LP node-bound path
     // (the dominant per-node cost) is visible alongside the solve_milp_py driver.

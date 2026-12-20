@@ -24521,3 +24521,114 @@ cvxnonsep_nsig30 3, flay02m 3, m3 3, st_testgr3 3, cvxnonsep_psig40r 2, fac2 2,
 st_test1 1); all 9 certify the same objective in both arms, wall equal or lower
 (flay03m 1.5 -> 1.1 s, clay0303hfsg 4.9 -> 4.1 s). Cert-clean and not harmful:
 default ON.
+
+## 179. #2675: a proven-convex model skips the LP dive too (2026-12-19)
+
+**What was wrong.** On MINLPLib `ball_mk3_*` / `ball_mk4_*` (convex MIQCPs, infeasible)
+`Model.solve` with `highspy` took up to 100x longer than without it, for the same
+`presolve: infeasibility proved by nonlinear bound tightening`. The HiGHS step is the
+concurrent LP dive (section 164; `heuristics.lp_dive` declines without `highspy`).
+`Model.solve` started the dive before the heuristics-first phase, and the phase's #2490
+convexity skip lived inside the phase's own body. On a proven-convex model the phase
+returned at once with no point, and the solve then waited for the dive until its
+deadline less the phase's unused slot (section 177): about 7.4 s of a 30 s solve. The
+dive's McCormick node LPs do not see the integer-block infeasibility, so it enumerates
+nodes until it is stopped (ball_mk3_10 exhausts its tree in 1.0 s; the mk4 ones are
+stopped at 7.4 s).
+
+**Entry experiment** (`ce352c8`, Linux, 4 cores). `ball_mk4_10`, 30 s: 7.52 s with
+`highspy`, 0.14 s with `highspy` blocked. A `cProfile` of the solve: 943 calls of
+`_lp_dive._NodeLP.lp` (the per-node relaxation rebuild) take 6.86 s of 7.31 s profiled.
+The log: phase "skipped, model proven convex in 0.00 s" at 0.44 s, then "lp_dive:
+stopped at 7.40 s of its 25.39 s" (2959 nodes, 0 OBBT LPs), then the proof in 0.01 s.
+With `DISCOPT_HEUR_LP_DIVE=off` and `highspy` present: 0.13 / 0.14 s (2 runs) against
+7.52 / 7.52 s. One seam accounts for 98% of the time, so the kill criterion (no single
+seam) does not hold.
+
+**Measured before building: does the dive help a proven-convex model?** #2490 skipped
+the phase on these models because the convex route's own primal machinery finds the
+points; the dive's point is used exactly as the phase's would be. On a proven-convex
+model the change is the same as `DISCOPT_HEUR_LP_DIVE=off`, so it was measured that way
+on the unchanged tree: 34 proven-convex integer rows (13 in-repo corpus, 7 `ball_mk*`,
+14 MINLPLib convex instances: clay0303m, cvxnonsep_nsig20, enpro48pb, ex1223, fo7, m6,
+o7_2, portfol_classical050_1, rsyn0805m, rsyn0810m02m, sssd08-04, syn10m, syn20m03m,
+tls4), 30 s, a fresh process per solve, dive on / off interleaved, 2 reps, every
+incumbent `verify_point`-ed: 0 infeasible incumbents, certified 62 = 62, points 58 = 58,
+total wall 435.3 -> 380.5 s. The dive found the first point on clay0303hfsg, clay0303m,
+m3, m6, o7_2, tls2 and tls4; each certifies the same optimum without it, as fast or
+faster (o7_2 is uncertified in both arms, at 121.7 / 124.2 on and 120.4 / 124.2 off).
+fo7 (uncertified) ended at 32.997 twice on and 25.64 / 28.73 off; a later run of the
+changed tree ended at 32.997, so that is spread.
+
+**Built.** `solver._heur_first_convex_skips_dive` asks the #2490 proof
+(`_heur_first_convex_skip`, the same budget and cap) in `Model.solve` before the dive
+starts. A proven-convex model runs neither the phase nor the dive beside it nor the one
+after it. Otherwise the phase is told the proof was asked (`convex_checked`), so it is
+asked once per solve. `DISCOPT_HEUR_FIRST_CONVEX_SKIP=0` restores the phase and the
+dive. Wall only: no bound, cut or acceptance gate changed.
+
+**Measured after.** The issue's instances, 30 s, 3 reps, the four arms interleaved
+(load 0.0-0.9), `solve_wall` mean +- sd; status the same in every run (mk2 optimal,
+mk3/mk4 infeasible):
+
+| instance | before | after | before, no highspy | after, no highspy |
+|---|---|---|---|---|
+| ball_mk2_10 | 0.39 +- 0.13 | 0.32 +- 0.04 | 0.27 +- 0.01 | 0.27 +- 0.01 |
+| ball_mk2_30 | 0.35 +- 0.01 | 0.35 +- 0.01 | 0.29 +- 0.02 | 0.27 +- 0.01 |
+| ball_mk3_10 | 1.15 +- 0.06 | 0.11 +- 0.01 | 0.12 +- 0.01 | 0.11 +- 0.01 |
+| ball_mk3_30 | 4.83 +- 0.08 | 0.12 +- 0.00 | 0.13 +- 0.00 | 0.13 +- 0.01 |
+| ball_mk4_05 | 7.52 +- 0.00 | 0.10 +- 0.00 | 0.11 +- 0.02 | 0.10 +- 0.01 |
+| ball_mk4_10 | 7.52 +- 0.01 | 0.11 +- 0.00 | 0.12 +- 0.00 | 0.11 +- 0.00 |
+| ball_mk4_15 | 7.52 +- 0.01 | 0.11 +- 0.01 | 0.12 +- 0.01 | 0.11 +- 0.01 |
+
+The changed tree against the unchanged one, 1 rep: on the 34 convex rows it matches the
+dive-off arm (certified 31 = 31, points 29 = 29, wall 221.6 -> 192.8 s, no `lp_dive`
+point recorded); on the 49 in-repo integer rows the proof does not prove (the skip
+fired on none), certified 37 / 36 and points 45 / 47. Two more interleaved reps of the
+four rows that differed: bchoco07 and hda the same in both arms, heatexch_gen3 a point
+in 1 of 2 runs in each arm. tspn10 certified in 3 of 4 runs unchanged and 1 of 4
+changed, but no solve of it reaches the changed code (`_heur_first_convex_skips_dive`
+is called 0 times: the heuristics-first phase does not run on it), so that is timing spread on a
+marginal instance, as recorded for it in earlier panels.
+
+## 180. #2674: the Rust MILP root is slow, not weak; mod-k back-solve and HiGHS's round cap (2026-12-19)
+
+**The issue's hypothesis is falsified.** #2674 proposed that the Rust MILP engine loses
+the MINLPLib MILP-route instances (chimera, edgecross, graphpart) on root bound strength.
+Entry experiment: the MILP each engine receives was captured at `solve_milp_csc_py`
+(MINLPLib 2026-12 `.nl`, 13 instances) and solved by both engines with `max_nodes=1`
+(HiGHS 1.16.1 through `highspy`, `threads=1`). The Rust root bound after cuts is equal or
+better on nearly every row: edgecross10-040 126 vs 63, edgecross10-050 237 vs 132,
+edgecross20-040 45 vs 14, chimera within 1 % either way, graphpart_clique-30..60 0-8 vs 0
+(minimization form). By the issue's own kill criterion the gap is not root cuts.
+
+**What is different: root time.** The Rust root took 11-40 s against 2-8 s for HiGHS, so a
+30 s solve barely reached the tree. `DISCOPT_PROFILE=1` and a `py-spy --native` profile on
+chimera_mis-01's root: 25 s of 28 s in the root separator call, 60 % of all samples in
+the mod-k separator (`modk::Splay::splay` 37 % self). A HiGHS source build with timing
+prints in `HighsSeparation::separationRound` (single thread, same MPS): **87** separation
+rounds, mod-k 3.0 s in total (35 ms per call), path separator 0.3 s. Ours: 150 rounds,
+mod-k about 133 ms per call. The GF(k) systems are the same size (HiGHS 1965 pivots and
+2374 basis swaps per call, ours 2307 and 2379); per call our elimination took 1.8 ms and
+the back-solve 131 ms, 8.9 M `findNonzero` splays.
+
+**Two changes.**
+1. Bound-neutral: the back-solve reads each factor row from a sorted copy instead of
+   splaying its tree per solution entry. Same entries, same values, same order; the tree
+   shapes feed only orders fixed before the back-solve. Root bound, LP iterations and cut
+   rows identical on 5 instances (chimera_mis-01, chimera_k64ising-02, edgecross10-050,
+   graphpart_clique-30, graphpart_3pm-0344-0344), also after merging main; a unit test pins
+   it to the splaying back-solve on random systems. Mod-k 133 -> 50 ms per call;
+   chimera_mis-01's root (cap on) 17.8 -> 10.7 s.
+2. `DISCOPT_MILP_ROOT_SEPA_CAP` (default OFF): HiGHS's first-root cap `2 sqrt(maxTreeSizeLog2)`,
+   which a comment in `milp_driver.rs` claimed was ported and was not
+   (highs-mip-replacement-plan, 2026-11-12 entry on 23588, already recorded "ours 42
+   rounds, HiGHS 30, its cap"). On
+   chimera_mis-01 each round adds about one cut and 0.1 to the bound: HiGHS stops at 87
+   rounds at -489, ours ran 150 to -483.45 in 26 s; capped (90 here, 2032 true integers
+   before HiGHS's presolve) it stops at -489.0, HiGHS's root exactly.
+
+**What is still open.** After its root HiGHS finds the incumbent with a sub-MIP and closes
+chimera_mis-01 at one node (8.6 s single thread); ours does not. That, not the root, is the
+remaining gap for the chimera rows. The cap needs its population panel (MIPLIB-38) before
+it can default ON.

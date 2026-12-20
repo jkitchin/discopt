@@ -260,6 +260,9 @@ counters!(
     HighsRouteRootSbSkipped,
     // Gap plan P3: the root loop's c-MIR phase handed over to GMI.
     RootCmirGmiHandover,
+    // #2674: HiGHS's first-root separation cap (`DISCOPT_MILP_ROOT_SEPA_CAP`) lowered
+    // the root loop's round budget below the caller's `cut_rounds`.
+    RootSepaCapApplied,
     // Gap plan P3 option A (`DISCOPT_MILP_ROOT_CMIR=highs`): a root round's reduced-cost
     // fixing / FBBT over the LP rows (cuts included) tightened the root box.
     RootHighsPropagated,

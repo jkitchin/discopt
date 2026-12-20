@@ -315,7 +315,10 @@ def compute_iis(
         integrality, constraints, bounds phases -- with optional flags after a
         ``"-"``: ``r`` visits elements in reverse, ``n`` skips the candidate
         stages -- the SAT core on pure-binary models and the mod-2 (parity)
-        certificate on integer equality systems (``"CIB-r"``, ``"ICB-n"``);
+        certificate on integer equality systems (``"CIB-r"``, ``"ICB-n"``) --
+        ``l`` first filters with cheap incomplete proofs (``"CIB-l"``), and ``g``
+        filters a small infeasible row subset built by adding violated rows,
+        instead of the whole model (``"CIB-g"``, for models with many rows);
         :data:`discopt._iis_milp.DEFAULT_PORTFOLIO` is
         a measured default. Which IIS a filter finds depends on its order, so a
         portfolio buys size (and, when orders differ in speed, time) with cores.
