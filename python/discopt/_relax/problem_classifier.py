@@ -1644,28 +1644,45 @@ class _LPRows(NamedTuple):
     row_sense: np.ndarray
 
 
-def _lp_rows_from_repr(model: Model, repr_, *, for_qp: bool = False) -> _LPRows:
-    """Constraints, slacks and bounds off the Rust arena. No objective.
+def _lp_row_coo_bulk(repr_):
+    """Every constraint row in one Rust call (#2706), or ``None``.
 
-    Split out of :func:`_extract_lp_data_from_repr` because it has two callers
-    that want different halves: the LP extractor, which adds a linear objective,
-    and :func:`_assemble_qp_from_repr`, which brings a *quadratic* one.
-
-    That second caller is why the split is a correctness fix and not tidying. It
-    used to call the whole LP extractor and discard the objective it returned.
-    While the objective arm was a numeric probe that silently projected a
-    quadratic objective onto its linear part, discarding the answer was merely
-    wasteful. The arm reads the arena now and refuses a nonlinear objective
-    (:func:`_linear_terms_from_repr`), so routing a QP through it raised on every
-    quadratic objective -- every model the QP path exists for.
-
-    Rows are reduced to their nonzeros as they are produced (#863): retaining
-    ``n_con`` dense ``(n_orig,)`` vectors and ``np.stack``-ing them is 91.5 GB on
-    ``watercontamination0202`` and needs every row resident at once.
+    Returns ``(row_kinds, rows, cols, vals, b)`` laid out exactly as
+    :func:`_lp_row_coo_per_row` lays them out: equality rows first, then
+    inequalities, each in declared order, entries in ascending column order (the
+    order ``constraint_quadratic_form`` emits), ``b = rhs - g(0)``. The per-row
+    path costs a Python round trip, a dict and list appends per row: 1.4 of the
+    2.2 ms this extraction took on a 1,950-column, 89-row LP. ``None`` when the
+    binding is absent or any row is not linear; the per-row path then runs and
+    names the row it declines.
     """
-    n_orig = repr_.n_vars
-    n_con = repr_.n_constraints
+    bulk = getattr(repr_, "constraint_linear_rows", None)
+    got = bulk() if bulk is not None else None
+    if got is None:
+        return None
+    indptr, indices, data, g0, sense, rhs = got
+    eq_ids = np.flatnonzero(sense == 0)
+    ineq_ids = np.flatnonzero(sense != 0)
+    perm = np.concatenate([eq_ids, ineq_ids])
+    starts = indptr[perm]
+    lens = indptr[perm + 1] - starts
+    new_ptr = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(lens)])
+    pos = (
+        np.arange(int(new_ptr[-1]), dtype=np.int64)
+        - np.repeat(new_ptr[:-1], lens)
+        + np.repeat(starts, lens)
+    )
+    rows = np.repeat(np.arange(perm.size, dtype=np.int64), lens)
+    kinds = ["eq"] * int(eq_ids.size) + ["le" if k == 1 else "ge" for k in sense[ineq_ids].tolist()]
+    return kinds, rows, indices[pos], data[pos], rhs[perm] - g0[perm]
 
+
+def _lp_row_coo_per_row(repr_, n_orig: int, n_con: int, for_qp: bool):
+    """Rows, one ``constraint_quadratic_form`` call each, for :func:`_lp_rows_from_repr`.
+
+    Returns ``(n_eq, n_ineq, block, rows, cols, vals, b)``; raises
+    :class:`_NotQuadraticError` naming the first row that is not linear.
+    """
     eq_terms: list[dict[int, float]] = []
     eq_rhs: list[float] = []
     ineq_terms: list[dict[int, float]] = []
@@ -1700,8 +1717,6 @@ def _lp_rows_from_repr(model: Model, repr_, *, for_qp: bool = False) -> _LPRows:
         eq_logicals=False if for_qp else None,
         inf_value=np.inf,
     )
-    n_slack = block.n_logical
-    n_total = n_orig + n_slack
 
     coo_rows: list[int] = []
     coo_cols: list[int] = []
@@ -1716,6 +1731,51 @@ def _lp_rows_from_repr(model: Model, repr_, *, for_qp: bool = False) -> _LPRows:
         r = n_eq + i
         _append_row_coo(coo_rows, coo_cols, coo_vals, r, ineq_terms[i])
         b_vals.append(ineq_rhs[i])
+    return n_eq, n_ineq, block, coo_rows, coo_cols, coo_vals, b_vals
+
+
+def _lp_rows_from_repr(model: Model, repr_, *, for_qp: bool = False) -> _LPRows:
+    """Constraints, slacks and bounds off the Rust arena. No objective.
+
+    Split out of :func:`_extract_lp_data_from_repr` because it has two callers
+    that want different halves: the LP extractor, which adds a linear objective,
+    and :func:`_assemble_qp_from_repr`, which brings a *quadratic* one.
+
+    That second caller is why the split is a correctness fix and not tidying. It
+    used to call the whole LP extractor and discard the objective it returned.
+    While the objective arm was a numeric probe that silently projected a
+    quadratic objective onto its linear part, discarding the answer was merely
+    wasteful. The arm reads the arena now and refuses a nonlinear objective
+    (:func:`_linear_terms_from_repr`), so routing a QP through it raised on every
+    quadratic objective -- every model the QP path exists for.
+
+    Rows are reduced to their nonzeros as they are produced (#863): retaining
+    ``n_con`` dense ``(n_orig,)`` vectors and ``np.stack``-ing them is 91.5 GB on
+    ``watercontamination0202`` and needs every row resident at once.
+    """
+    n_orig = repr_.n_vars
+    n_con = repr_.n_constraints
+
+    bulk = _lp_row_coo_bulk(repr_)
+    if bulk is not None:
+        row_kinds, coo_r, coo_c, coo_v, b_arr = bulk
+        n_eq = row_kinds.count("eq")
+        n_ineq = len(row_kinds) - n_eq
+        # Layout owned by :mod:`discopt._relax.std_form`; ``for_qp`` pins the
+        # inequality-only block for ``_assemble_qp_from_repr``'s IPM consumer.
+        block = _logical_block(
+            row_kinds, n_orig, eq_logicals=False if for_qp else None, inf_value=np.inf
+        )
+        coo_rows: list[int] = coo_r.tolist()
+        coo_cols: list[int] = coo_c.tolist()
+        coo_vals: list[float] = coo_v.tolist()
+        b_vals: list[float] = b_arr.tolist()
+    else:
+        n_eq, n_ineq, block, coo_rows, coo_cols, coo_vals, b_vals = _lp_row_coo_per_row(
+            repr_, n_orig, n_con, for_qp
+        )
+    n_slack = block.n_logical
+    n_total = n_orig + n_slack
 
     # body <= 0 becomes body + s = 0; body >= 0 becomes body - s = 0; s >= 0.
     # An equality's logical (row-logical layout only) is fixed at 0 by its box.

@@ -40458,6 +40458,150 @@ def _row_match_close_scalar(a: float, b: float) -> bool:
     return bool(np.allclose(a, b, rtol=_ROW_MATCH_RTOL, atol=_ROW_MATCH_ATOL))
 
 
+#: :func:`_match_rows_vectorized`'s answer when the reference loop would itself
+#: return ``None`` (a right-hand side of the wrong length).
+_MATCH_REFUSED = object()
+
+#: Largest support bucket :func:`_match_rows_vectorized` takes; past it the
+#: reference loop's projection window (#1730) keeps the compare count down.
+_MATCH_VECTOR_MAX_BUCKET = 8
+
+
+def _csr_nonzero_rows(M) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(ptr, indices, values)`` of ``M``'s rows with explicit zeros dropped, the
+    surviving entries kept in stored order (what ``_row`` in
+    :func:`_matched_row_constraint_duals` reads)."""
+    keep = M.data != 0.0
+    csum = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(keep, dtype=np.int64)])
+    ptr = csum[np.asarray(M.indptr, dtype=np.int64)]
+    return ptr, np.asarray(M.indices[keep], dtype=np.int64), np.asarray(M.data[keep])
+
+
+def _match_rows_vectorized(J, g0, cl, cu, A_ub_s, b_ub, A_eq_s, b_eq, n_ub, n_eq, row_dual):
+    """The row matching of :func:`_matched_row_constraint_duals`, all rows at once.
+
+    #2706: the reference loop costs Python work per row and per candidate (~45 us a
+    row; 2.9 of the 4.2 ms the HiGHS route spent naming the duals of an 89-row LP).
+    This computes the same hit set, ``{(row, k, s)}`` such that ``J_k`` has row
+    ``row``'s support (same stored order, zeros dropped), every entry passes
+    ``|a - s v| <= atol + rtol |s v|`` and the right-hand side passes the same scalar
+    test, with the same float operations, then applies the same uniqueness rules.
+    Returns ``(row_value, bad_rows)``, ``_MATCH_REFUSED`` where the reference returns
+    ``None``, or ``None`` to defer to the reference loop: a support bucket larger
+    than ``_MATCH_VECTOR_MAX_BUCKET`` (where the reference windows its candidates) or
+    a non-finite right-hand side (where the scalar test defers to ``np.allclose``).
+    Callers only use it when every matrix entry is finite.
+    """
+    b_ub_v = np.zeros(0) if b_ub is None else np.asarray(b_ub, dtype=np.float64).reshape(-1)
+    b_eq_v = np.zeros(0) if b_eq is None else np.asarray(b_eq, dtype=np.float64).reshape(-1)
+    if b_ub_v.size != n_ub or b_eq_v.size != n_eq:
+        return _MATCH_REFUSED
+    import scipy.sparse as _sp
+
+    blocks = [M for M in (A_ub_s, A_eq_s) if M is not None and M.shape[0]]
+    S = blocks[0] if len(blocks) == 1 else _sp.vstack(blocks, format="csr")
+    b_all = np.concatenate([b_ub_v[:n_ub], b_eq_v[:n_eq]])
+    is_eq = np.concatenate([np.zeros(n_ub, dtype=bool), np.ones(n_eq, dtype=bool)])
+    n_s = n_ub + n_eq
+    jp, ji, jv = _csr_nonzero_rows(J)
+    sp_, si, sv = _csr_nonzero_rows(S)
+    ji_b, si_b = ji.tobytes(), si.tobytes()
+    by_key: dict[bytes, list[int]] = {}
+    for k in range(int(J.shape[0])):
+        by_key.setdefault(ji_b[8 * int(jp[k]) : 8 * int(jp[k + 1])], []).append(k)
+    pr: list[int] = []
+    pk: list[int] = []
+    for r in range(n_s):
+        ks = by_key.get(si_b[8 * int(sp_[r]) : 8 * int(sp_[r + 1])])
+        if not ks:
+            continue
+        if len(ks) > _MATCH_VECTOR_MAX_BUCKET:
+            return None
+        pr.extend([r] * len(ks))
+        pk.extend(ks)
+    pr_a = np.asarray(pr, dtype=np.int64)
+    pk_a = np.asarray(pk, dtype=np.int64)
+    L = sp_[pr_a + 1] - sp_[pr_a]
+    seg = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(L)])
+    within = np.arange(int(seg[-1]), dtype=np.int64) - np.repeat(seg[:-1], L)
+    a = sv[np.repeat(sp_[pr_a], L) + within]
+    v = jv[np.repeat(jp[pk_a], L) + within]
+    atol, rtol = _ROW_MATCH_ATOL, _ROW_MATCH_RTOL
+    hits_r: list[np.ndarray] = []
+    hits_k: list[np.ndarray] = []
+    hits_s: list[np.ndarray] = []
+    b_p = b_all[pr_a]
+    eq_p = is_eq[pr_a]
+    for s in (1.0, -1.0):
+        sv_ = s * v
+        bad = ~(np.abs(a - sv_) <= atol + rtol * np.abs(sv_))
+        cb = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(bad, dtype=np.int64)])
+        rows_ok = (cb[seg[1:]] - cb[seg[:-1]]) == 0
+        # The right-hand side the reference compares against, per pair.
+        if s > 0:
+            target_ub = cu[pk_a] - g0[pk_a]
+            usable_ub = np.isfinite(cu[pk_a])
+        else:
+            target_ub = -(cl[pk_a] - g0[pk_a])
+            usable_ub = np.isfinite(cl[pk_a])
+        target_eq = s * (cl[pk_a] - g0[pk_a])
+        target = np.where(eq_p, target_eq, target_ub)
+        usable = np.where(eq_p, cl[pk_a] == cu[pk_a], usable_ub)
+        cand = rows_ok & usable
+        if not (np.isfinite(b_p[cand]).all() and np.isfinite(target[cand]).all()):
+            return None
+        rhs_ok = np.abs(b_p - target) <= atol + rtol * np.abs(target)
+        hit = cand & rhs_ok
+        hits_r.append(pr_a[hit])
+        hits_k.append(pk_a[hit])
+        hits_s.append(np.full(int(hit.sum()), s))
+    hr = np.concatenate(hits_r)
+    hk = np.concatenate(hits_k)
+    hs = np.concatenate(hits_s)
+    count = np.bincount(hr, minlength=n_s)
+    bad_rows: set[int] = set(int(k) for k in hk[count[hr] != 1])
+    row_value: dict[int, float] = {}
+    uniq = count[hr] == 1
+    order = np.argsort(hr[uniq], kind="stable")
+    for r, k, s in zip(
+        hr[uniq][order].tolist(), hk[uniq][order].tolist(), hs[uniq][order].tolist()
+    ):
+        if k in row_value:
+            bad_rows.add(k)  # two solved rows for one source row (e.g. a split range)
+            continue
+        rd = float(row_dual[r])
+        row_value[k] = (-s * rd) if is_eq[r] else -rd
+    return row_value, bad_rows
+
+
+def _name_matched_row_duals(model: Model, row_map, row_value, bad_rows):
+    """Name the matched row duals per source constraint (fails closed per constraint)."""
+    con_index = {id(c): i for i, c in enumerate(model._constraints)}
+    out: dict[str, np.ndarray] = {}
+    claimed: set[str] = set()
+    for start, stop, con in row_map:
+        idx = con_index.get(id(con))
+        name = con.name if con.name else (f"c{idx}" if idx is not None else None)
+        if not name or name in claimed:
+            if name:
+                out.pop(name, None)  # duplicate name: neither value is identifiable
+            continue
+        claimed.add(name)
+        rows = range(start, stop)
+        if any(k in bad_rows or k not in row_value for k in rows):
+            continue
+        vals = np.array([row_value[k] for k in rows], dtype=np.float64)
+        # A builder row is scalar; reading its shape off ``body`` would build the
+        # body the tape evaluator deliberately left unbuilt (#1712).
+        shape = (
+            () if builder_row_of(con) is not None else tuple(getattr(con.body, "shape", ()) or ())
+        )
+        if int(np.prod(shape)) != vals.size or (shape == (1,) and vals.size == 1):
+            shape = () if vals.size == 1 else (vals.size,)
+        out[name] = vals.reshape(shape)
+    return out or None
+
+
 def _matched_row_constraint_duals(
     model: Model,
     *,
@@ -40559,6 +40703,18 @@ def _matched_row_constraint_duals(
         M_ is None or bool(np.isfinite(M_.data).all()) for M_ in (A_ub_s, A_eq_s)
     )
 
+    if _all_finite:
+        # #2706: every row compared at once when no support bucket is large; the
+        # loop below is the reference and handles the rest.
+        fast = _match_rows_vectorized(
+            J, g0, cl, cu, A_ub_s, b_ub, A_eq_s, b_eq, n_ub, n_eq, row_dual
+        )
+        if fast is not None:
+            if fast is _MATCH_REFUSED:
+                return None
+            row_value_f, bad_rows_f = fast
+            return _name_matched_row_duals(model, row_map, row_value_f, bad_rows_f)
+
     def _close(a: np.ndarray, b: np.ndarray) -> bool:
         if _all_finite and a.shape == b.shape:
             return _row_match_close_finite(a, b)
@@ -40658,30 +40814,7 @@ def _matched_row_constraint_duals(
         rd = float(row_dual[r])
         row_value[k] = (-s * rd) if is_eq else -rd
 
-    con_index = {id(c): i for i, c in enumerate(model._constraints)}
-    out: dict[str, np.ndarray] = {}
-    claimed: set[str] = set()
-    for start, stop, con in row_map:
-        idx = con_index.get(id(con))
-        name = con.name if con.name else (f"c{idx}" if idx is not None else None)
-        if not name or name in claimed:
-            if name:
-                out.pop(name, None)  # duplicate name: neither value is identifiable
-            continue
-        claimed.add(name)
-        rows = range(start, stop)
-        if any(k in bad_rows or k not in row_value for k in rows):
-            continue
-        vals = np.array([row_value[k] for k in rows], dtype=np.float64)
-        # A builder row is scalar; reading its shape off ``body`` would build the
-        # body the tape evaluator deliberately left unbuilt (#1712).
-        shape = (
-            () if builder_row_of(con) is not None else tuple(getattr(con.body, "shape", ()) or ())
-        )
-        if int(np.prod(shape)) != vals.size or (shape == (1,) and vals.size == 1):
-            shape = () if vals.size == 1 else (vals.size,)
-        out[name] = vals.reshape(shape)
-    return out or None
+    return _name_matched_row_duals(model, row_map, row_value, bad_rows)
 
 
 def _lp_qp_unpack_duals(
