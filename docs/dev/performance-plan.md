@@ -25032,3 +25032,42 @@ in 35.8 s (sub-MIP 6.2 s), and with `DISCOPT_HIGHS_DIVE_OBJ_LIMIT` too in 33.5 s
 branching (about 71 per node outside it); our pivots cost about 180 us, so the gap is
 iterations per node, and 3.4 s of exact DSE weight starts (188).
 
+**The node-LP machinery is at parity; the per-node gap is which nodes are visited
+(2026-12-20).** The paragraph above read the iteration gap as a node-LP cost. Measured
+directly on edgecross20-040 (base flags plus `RENS_INTEGRAL_RATE` and `DIVE_OBJ_LIMIT`,
+which certifies in 33-36 s here), that reading is falsified on every axis we could
+isolate:
+
+- *Per-evaluation split.* HiGHS (`HighsSearch::evaluateNode`, instrumented in a scratch
+  build): 424 node LP solves, 22,806 iterations; jumps (a node installed from the queue
+  or after a backtrack) 167 at 84 each, plunges and re-evaluations 257 at 34. Ours: 374
+  evaluations, 578 LP solves, 56,095 iterations; recovered-basis jumps 129 per LP solve,
+  plunges 98, and 27 jumps with no stored parent basis at 395. Strong branching is at
+  parity (32,903 vs 28,060).
+- *Simplex given the start.* 270 of our node-evaluation LPs (optimal ones, 134 jumps and
+  136 plunges) dumped with the start basis we gave them and re-solved in HiGHS from that
+  basis: HiGHS 45,036 iterations, ours 43,219. Same on 160 other dumped node LPs, mostly
+  root strong-branching probes (HiGHS 40,378, ours 34,014). Our dual simplex pivots no
+  more than HiGHS's from the same start.
+- *The start is the parent's.* Each plunge LP re-solved in HiGHS from the final basis
+  HiGHS reaches on the parent LP: 16,693 iterations against 16,462 from our start. A
+  child's box differs from its parent's in 10 to 500 columns (branching, propagation,
+  reduced-cost fixing), which is what the iterations pay for.
+- *Cost per pivot.* HiGHS on the same replayed LPs: 170 us per iteration, factorization
+  and exact DSE weights included; ours about 180 us.
+- *DSE weights.* Our carry misses on 192 solves: 104 starts with no stored weights and
+  about 90 whose basis matrix grew by a few cut rows since the weights were stored. HiGHS
+  loses its weights in both cases too (`HEkk::updateStatus(kNewRows)` clears the Ekk data,
+  `setBasis` invalidates them) and computes them again unless the start is near-optimal,
+  as ours does.
+- *Conflicts and objective limit.* HiGHS runs 214 conflict analyses here (182 bound
+  exceeding, 32 infeasible, 1 domain), ours 174; its node objective limit is the cutoff
+  plus 0.5 on an integral objective, ours the cutoff plus 1e-3, which can only stop sooner.
+
+So the 2.4x is the tree: both searches see about 340-370 nodes, but HiGHS's children
+move less from their parents. Next for edgecross20-040 is search order and branching
+(which nodes the tree visits), not the LP. The 27 jumps with no stored basis (11,453
+iterations, a fifth of the node-LP work) are the one machinery item left: their parent
+bases were dropped by a cut-row deletion (`node_bases.clear()`) or never stored, which
+HiGHS does the same way when the row count changes.
+
