@@ -78,8 +78,10 @@
 //! / max are taken over `f64` with explicit handling of zeros. No
 //! `HashMap` iteration on the hot path.
 
-use super::polynomial::{try_polynomial_budgeted, PolyBudget, PolyBudgetedError};
-use crate::expr::{index_spec_collect_flat, ExprId, ExprNode, ModelRepr};
+use super::polynomial::{
+    try_linear_terms_budgeted, try_polynomial_budgeted, LinearTerms, PolyBudget, PolyBudgetedError,
+};
+use crate::expr::{index_spec_collect_flat, ExprId, ExprNode, IndexSpec, ModelRepr};
 
 /// Expansion units (monomials created by multiplying two non-constant
 /// polynomials) one row may spend before it is abstained on. A row that can
@@ -150,6 +152,11 @@ fn flat_column(model: &ModelRepr, leaf: ExprId) -> Option<usize> {
         ExprNode::Index { base, index } => match model.arena.get(*base) {
             ExprNode::Variable { index: block, .. } => {
                 let v = model.variables.get(*block)?;
+                // The fast-API row's `x[k]` on a 1-D variable, without the allocation
+                // `index_spec_collect_flat` makes (#2684: 13.6 M terms on `us01`).
+                if let (IndexSpec::Scalar(e), [_]) = (index, v.shape.as_slice()) {
+                    return (*e < v.size).then_some(v.offset + *e);
+                }
                 match index_spec_collect_flat(index, &v.shape).as_slice() {
                     [e] if *e < v.size => Some(v.offset + *e),
                     _ => None,
@@ -196,32 +203,55 @@ pub fn compute_equilibration(model: &ModelRepr) -> (ScalingFactors, ScalingStats
             linear: row_linear.min(pass_linear),
             expansion: ROW_EXPANSION_BUDGET.min(pass_expansion),
         };
-        let (res, spent) = try_polynomial_budgeted(&model.arena, c.body, budget);
-        pass_linear -= spent.linear;
-        pass_expansion -= spent.expansion;
-        let poly = match res {
-            Ok(p) => p,
-            Err(PolyBudgetedError::NotPolynomial) => continue,
-            Err(PolyBudgetedError::BudgetExhausted) => {
+        // #2684: the linear-row fast path first. Within its class it returns the
+        // same terms and spends the same units as the general expansion; outside
+        // it, the general expansion runs with the original budget.
+        let (fast, fast_spent) = try_linear_terms_budgeted(&model.arena, c.body, budget);
+        entries.clear();
+        match fast {
+            LinearTerms::Terms(terms) => {
+                pass_linear -= fast_spent.linear;
+                pass_expansion -= fast_spent.expansion;
+                for (leaf, coeff) in terms {
+                    if let Some(col) = flat_column(model, leaf) {
+                        entries.push((col, coeff));
+                    }
+                }
+            }
+            LinearTerms::BudgetExhausted => {
+                pass_linear -= fast_spent.linear;
+                pass_expansion -= fast_spent.expansion;
                 stats.rows_over_budget += 1;
                 continue;
             }
-        };
-        if poly.max_total_degree() > 1 {
-            continue;
+            LinearTerms::Unsupported => {
+                let (res, spent) = try_polynomial_budgeted(&model.arena, c.body, budget);
+                pass_linear -= spent.linear;
+                pass_expansion -= spent.expansion;
+                let poly = match res {
+                    Ok(p) => p,
+                    Err(PolyBudgetedError::NotPolynomial) => continue,
+                    Err(PolyBudgetedError::BudgetExhausted) => {
+                        stats.rows_over_budget += 1;
+                        continue;
+                    }
+                };
+                if poly.max_total_degree() > 1 {
+                    continue;
+                }
+                for m in &poly.monomials {
+                    if m.factors.len() != 1 || m.factors[0].1 != 1 {
+                        continue;
+                    }
+                    if let Some(col) = flat_column(model, m.factors[0].0) {
+                        entries.push((col, m.coeff));
+                    }
+                }
+            }
         }
         // Merge the row's entries per flat column first: two distinct leaf
         // nodes can select the same scalar (a bare size-1 `Variable` and an
         // `Index` of it), and the matrix entry is their sum.
-        entries.clear();
-        for m in &poly.monomials {
-            if m.factors.len() != 1 || m.factors[0].1 != 1 {
-                continue;
-            }
-            if let Some(col) = flat_column(model, m.factors[0].0) {
-                entries.push((col, m.coeff));
-            }
-        }
         entries.sort_by_key(|e| e.0);
         let mut any = false;
         let mut k = 0;

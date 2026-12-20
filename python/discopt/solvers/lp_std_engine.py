@@ -99,15 +99,19 @@ class HighsEngine:
 
     def solve(self, sf, *, time_limit, presolve, tight_tolerances) -> LpRaw:
         from discopt.solvers.lp_milp_highs import (
+            LP_PRESOLVE_RULE_OFF,
             _new_highs,
             _pass_model,
             _ray,
+            _set_options,
             _status_name,
             _version_number,
+            lp_dependent_equations_rule_off,
             require_highspy,
         )
 
         highspy = require_highspy()
+        t_entry = time.perf_counter()
         opts: list[tuple[str, Any]] = []
         if tight_tolerances:
             opts += [("primal_feasibility_tolerance", 1e-7), ("dual_feasibility_tolerance", 1e-7)]
@@ -116,6 +120,10 @@ class HighsEngine:
             opts.append(("time_limit", float(time_limit)))
         if presolve is False:
             opts.append(("presolve", "off"))
+        elif lp_dependent_equations_rule_off():
+            # #2684: HiGHS's dependent-equations rule does not poll ``time_limit``.
+            opts.append(("presolve_rule_off", int(LP_PRESOLVE_RULE_OFF)))
+            HIGHS_LP_STATS["dep_eq_rule_off"] += 1
         h = _new_highs(highspy, opts)
         version = _version_number(h)
         pass_st, pass_why = _pass_model(h, highspy, sf, integer=False)
@@ -123,6 +131,15 @@ class HighsEngine:
             return LpRaw(
                 "error", "", pass_error=pass_why or "HiGHS passModel error", version=version
             )
+        if time_limit is not None:
+            # #2684: HiGHS starts its clock at ``run()``, so the time spent building and
+            # passing the model (0.46 s on a 1M-column LP) was not charged to the limit.
+            rem = float(time_limit) - (time.perf_counter() - t_entry)
+            if rem <= 0.0:
+                return LpRaw(
+                    "time_limit", "kTimeLimit", pass_warning=bool(pass_why), version=version
+                )
+            _set_options(h, highspy, [("time_limit", rem)])
         run_st = h.run()
         name = _status_name(h)
         info = h.getInfo()
@@ -294,6 +311,10 @@ class RustEngine:
             raw.x_primal = np.asarray(x, dtype=np.float64)
         return raw
 
+
+#: Process-wide count of presolved ``HighsEngine`` runs with HiGHS's dependent-equations
+#: rule switched off (#2684; see ``lp_milp_highs.lp_dependent_equations_rule_off``).
+HIGHS_LP_STATS: dict[str, int] = {"dep_eq_rule_off": 0}
 
 #: Process-wide counts of the numerical-breakdown retry: ``attempts`` (the cold solve broke
 #: down and the retry ran), ``decided`` (the equilibrated solve did not break down), and the

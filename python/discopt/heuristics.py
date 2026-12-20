@@ -1337,7 +1337,15 @@ def _row_form(model):
     if m:
         cl, cu = _infer_constraint_bounds(model, ev)
         g0 = np.asarray(ev.evaluate_constraints(x0), dtype=np.float64).reshape(-1)
-        A = sp.csr_matrix(np.asarray(ev.evaluate_jacobian(x0), dtype=np.float64).reshape(m, n))
+        A = None
+        if getattr(ev, "sparse_jacobian_is_exact", False) is True:
+            # #2709: the tape's CSR, not a dense (m, n) scatter converted back.
+            js = ev.evaluate_sparse_jacobian(x0)
+            if sp.issparse(js):
+                A = sp.csr_matrix(js, dtype=np.float64)
+                A.sum_duplicates()
+        if A is None:
+            A = sp.csr_matrix(np.asarray(ev.evaluate_jacobian(x0), dtype=np.float64).reshape(m, n))
         lo = np.asarray(cl, dtype=np.float64) - g0
         up = np.asarray(cu, dtype=np.float64) - g0
     else:
