@@ -613,13 +613,30 @@ def _build(model, bounds) -> dict:
     # Equal constants at BOTH sampled points is the affine check the gradient
     # comparison alone cannot make: two gradients can coincide on a nonlinear
     # objective, and then ``c @ x + c0`` is not the objective at all.
-    _c0a = float(ev.evaluate_objective(xa)) - float(ga @ xa)
-    _c0b = float(ev.evaluate_objective(xb)) - float(gb @ xb)
-    if not (np.isfinite(_c0a) and np.isfinite(_c0b)) or abs(_c0a - _c0b) > 1e-9 * max(
-        1.0, abs(_c0a), abs(_c0b)
-    ):
-        raise NotConvexKernel("objective is not affine")
-    obj_const = float(-_c0a if negate else _c0a)
+    #
+    # #2697: the constant itself is read at the ORIGIN, ``f(0)``, not recovered as
+    # ``f(x) - grad.x`` at a sampled point. With ``s >= 0`` unbounded the sample
+    # sits near ``1e19..1e20`` (``hi`` is the finite ``9.999e19`` default), where
+    # ``f(x)`` and ``grad.x`` agree to every bit and the ``+0.25`` cancels away:
+    # both samples gave 0, the agreement check passed, and the kernel certified
+    # 1.0 (with bound 1.000000000002) on a maximum of 1.25. The objective is
+    # proven linear above, so ``f(0)`` IS the constant, with no cancellation.
+    # The sampled agreement below stays as the affinity cross-check, judged
+    # against the roundoff of the sample's own magnitudes.
+    x0 = np.zeros(n)
+    c0 = float(ev.evaluate_objective(x0))
+    if not np.isfinite(c0):
+        raise NotConvexKernel("objective constant is not finite")
+    eps = np.finfo(float).eps
+    for xs, gs in ((xa, ga), (xb, gb)):
+        fx = float(ev.evaluate_objective(xs))
+        lin = float(gs @ xs)
+        mag = abs(fx) + float(np.abs(gs) @ np.abs(xs)) + abs(c0)
+        if not np.isfinite(fx) or abs(fx - lin - c0) > 1e-9 * max(1.0, abs(c0)) + (
+            4 * n + 8
+        ) * eps * mag:
+            raise NotConvexKernel("objective is not affine")
+    obj_const = float(-c0 if negate else c0)
 
     # #1680: the two model-level refusals below used to run only AFTER the row
     # classification, which scattered the constraint Jacobian into two DENSE
