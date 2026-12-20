@@ -302,7 +302,6 @@ def test_hook_runs_on_the_rust_engine_soundly_and_prunes():
 
 
 def _hook_runs_on_the_rust_engine_soundly():
-
     def build():
         # The 11-column instance above closes at the engine's root; this size branches
         # (measured: 7 nodes with root cuts off).
