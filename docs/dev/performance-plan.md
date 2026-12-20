@@ -24708,3 +24708,75 @@ with `--python <arm>=<venv>` per arm and `--env rust_old:PYTHONPATH=<dir>`,
 `--env rust_new:PYTHONPATH=<dir>`, where `<dir>/sitecustomize.py` sets
 `sys.modules["highspy"] = None`; pool comparison and attribution scripts in the session
 scratchpad. Tests: `python/tests/test_bigm_hull_rust_lp.py`.
+
+## 182. #2700: the Rust MILP route on MIPLIB-38; feasibility jump brought to HiGHS 1.16.1 (2026-12-20)
+
+**Re-measured on `main` `51cc59f`** (the issue's first step), `miplib_panel.py run --arms
+R,H --rounds 3 --time-limit 20 --load-gate 2.0`, 4 cores, highspy 1.16.1: certified R
+105 / H 105 of 114, 0 incorrect, total wall R 573 s / H 432 s, geomean R/H **1.173** over
+the 34 instances both certify in every round (R slower on 18). R still loses neos-911970
+(0/3; H 3/3 at 8.9 s) and still wins gsvm2rl3 (3/3 at 9.8 s; H 0/3). Node counts are
+identical across rounds on every certified row, so node comparisons below are exact. 18 of
+38 instances ran over the load gate (load about 2 from the panel itself); their walls are
+indicative.
+
+**Feasibility jump was the 1.15.1 heuristic.** `bnb/feas_jump.rs` is a translation of
+HiGHS's `feasibilityjump.hh`, made from 1.15.1. 1.16.1, the version every panel compares
+against, changed three things in that file: the objective term of `resetMoves` and
+`updateWeights` is subtracted (`-=`, "to align objective minimization with score
+maximization"; 1.15.1 added it, so once a point was feasible the objective weight
+rewarded worse points); `JumpMove::updateValue` swaps a row's bounds for a negative
+coefficient (1.15.1 did not, and skipped the inverted range); `selectVariable` returning
+`UINT_MAX` ends the solve. Found on app2-2: before the root LP HiGHS's FJ finds 212,538.5
+(the optimum is 212,041.5), ours found 1,720,718; HiGHS's reduced-cost fixing against
+its near-optimal point then fixes 91 % of the columns.
+
+Replay against HiGHS 1.16.1 on the 38 raw models (presolve off, our FJ through
+`feasibility_jump_rows`, HiGHS's `J` value from its log): **36 of 38 identical** after the
+port (app2-2 212,045.5 both, neos17 0.5025270529 both). b-ball: ours returns 0.0, HiGHS
+logs no `J` row; its own `trySolution` rejects the point, as our caller's
+`validate_seed_incumbent` would. gsvm2rl3: ours 1.110, HiGHS 0.424. A HiGHS source build
+with a per-step trace places the divergence at step 0: HiGHS's FJ sees the continuous
+columns rescaled by powers of two (bound 2.0 in the file, 0.0156-0.5 inside FJ, presolve on
+or off), i.e. the simplex-scaled model. That is HiGHS's input, not a translation
+difference, and it is not reproduced. Rust tests:
+`feasibility_jump_improves_the_objective` and
+`feasibility_jump_negative_coefficient_matches_the_positive_form`, both failing on the
+1.15.1 code (the first returned `x = 10` for `min x + 3y, x + y >= 4`).
+
+**Panel with the port** (same command, same machine): certified R **102** / H 105, 0
+incorrect, total wall R 594 s / H 429 s, geomean R/H **1.174** over 34. Rows whose R
+nodes or certificates changed, plus app2-2 (1 node either way): app2-2 median 2.24 ->
+0.92 s (H 0.74 s; walls over the gate in both runs, so indicative), p0201 54 -> 118 nodes but 2.18 -> 1.91 s,
+neos-911970 / neos-2624317-amur / neos-3118745-obra still uncertified, and **gsvm2rl3
+3/3 -> 0/3**. On gsvm2rl3 the new FJ gives the better root (incumbent 0.5057 against
+0.600, root bound 0.1829 against 0.1790); the old run certified because its search found
+0.5575 by node 1,000 and closed at 2,050, a path the new root no longer takes. HiGHS itself
+does not certify gsvm2rl3 at 20 s. So the port is not the R/H gap's lever: it removes one
+cause (app2-2's heuristic) and moves one path-sensitive instance the other way.
+
+**Falsified, not shipped.**
+1. *HiGHS's restart before separation* (`evaluateRootNode` 1.16.1 lines 2337-2357:
+   after the first root LP, randomized rounding and reduced-cost fixing, restart when
+   `percentageInactiveIntegers() >= 10`). The port has only the check after separation.
+   Built behind a flag and tried on 7 instances: it never fired on app2-2 (with the FJ
+   fix the gap closes at the root first), and where it fired it was harmful:
+   mik-250-20-75-3 certified in 4,393 nodes / 12.0 s without it, feasible-only at 20 s
+   with it; mik-250-20-75-1 bound at 20 s -49,738 -> -49,906. Removed.
+2. *Strong-branching volume.* On mik-250-20-75-1 our search spent 1,655 strong-branching
+   LP iterations in 9,550 nodes against HiGHS's 21,905 in 734. The port's
+   `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` (HiGHS's `reliableatnode.clear()` per dive,
+   default OFF since #2448) was re-tried on the current stack, one round on 14 slow
+   instances: mik-250-20-75-3 4,393 -> 2,969 nodes, but mik-250-20-75-2 1,884 -> 2,417,
+   neos-3610040-iskar 5.1 -> 11.1 s, mik-250-20-75-1 and gsvm2rl3 still uncertified. Mixed,
+   not a fix; the SB gap stays the open lead for signature 1.
+3. `DISCOPT_MILP_ROOT_SEPA_CAP=1` (§180), one round on 10 instances: neos17 1,885 -> 645
+   nodes, p0201 54 -> 28, but neos-3611689-kaihu 302 -> 787 and mik-250-20-75-1 unchanged
+   (8,377). Not the gap; its population panel is still owed.
+
+**Where #2700 stands.** Not done: R 102 vs H 105 certified, geomean 1.174. Signature 1
+(tree size, the mik family: 5.1x / 2.3x / 1.9x / 1.5x) is the bulk of the gap, and the
+measured difference there is strong-branching volume and restarts (HiGHS restarts three
+times on mik-250-20-75-1, the port once), not the root bound (R -50,675.5 vs H -50,655.9
+after the root, 2 % of the root gap). Commands: `miplib_panel.py run` as above; replay and
+trace scripts in the session scratchpad.

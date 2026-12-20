@@ -23429,6 +23429,10 @@ pub(crate) mod sparse_milp_diff {
         // Pinned to the pre-graduation defaults (batched search, no HiGHS root): this
         // test's subject and measured counts belong to that configuration.
         crate::lp::cmir::LEGACY_DEFAULTS.with(|c| c.set(true));
+        // #2700: the pre-root feasibility jump (HiGHS 1.16.1) now finds the knapsacks'
+        // optima before the root and changes the pivot counts this lock records for the
+        // root cut loop; pinned off, as the configuration the counts were measured in.
+        let prev = set_pre_root_heur_override(None, Some(false));
 
         for case in panel() {
             let r = case.solve_dense();
@@ -23472,6 +23476,7 @@ pub(crate) mod sparse_milp_diff {
                 assert_eq!(r.bound, bound, "{}: bound", case.name);
             }
         }
+        set_pre_root_heur_override(prev.0, prev.1);
     }
 
     /// T3b6 branching integration golden. The panel solves at the root (nodes=1) so
@@ -25208,6 +25213,9 @@ mod root_cut_budget_tests {
     /// would separate cuts and the node counts would be equal.
     #[test]
     fn a_zero_root_cut_budget_skips_the_separation_phase() {
+        // #2700: the pre-root feasibility jump (HiGHS 1.16.1) finds this knapsack's
+        // optimum before the root, so neither arm would reach the cut loop under test.
+        let prev = set_pre_root_heur_override(None, Some(false));
         let (sp, m, ns, c, b, l, u) = knapsack(40);
         let n = l.len();
         let full = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &budget_opts(ns, None));
@@ -25230,6 +25238,7 @@ mod root_cut_budget_tests {
             full.nodes,
             zero.nodes
         );
+        set_pre_root_heur_override(prev.0, prev.1);
     }
 
     /// Gating the cuts must not change the ANSWER. The budget trades search
