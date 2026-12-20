@@ -131,9 +131,85 @@ class FeasibilityPhaseEvaluator:
         return lb, ub
 
     def has_sparse_structure(self) -> bool:
-        # Force the dense callback path; this wrapper returns dense Jacobian and
-        # Hessian only.
-        return False
+        """True when the wrapped evaluator reports a sparsity pattern (#2709).
+
+        This used to return ``False`` unconditionally, so every phase-1 solve took
+        the dense callback path: a dense ``(m, n + 1)`` Jacobian and a dense
+        ``(n + 1, n + 1)`` Hessian per iteration, plus the callback adapter's
+        all-pairs Jacobian structure and ``tril_indices(n + 1)``. On a 14k x 33k
+        sparse model that is ~3.6 GiB and ~9 GiB per call. The elastic rows are
+        signed copies of base rows plus one ``-1`` in the ``t`` column, and ``t``
+        carries no curvature, so both patterns follow from the base's exactly.
+        """
+        return bool(
+            hasattr(self._base, "has_sparse_structure") and self._base.has_sparse_structure()
+        )
+
+    def _jac_map(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """``(rows, cols, take, sign)``: the elastic Jacobian's COO structure, the
+        index into the base values each base-derived entry copies, and its sign.
+
+        Elastic row ``k`` holds every base COO entry of base row ``_base_row[k]``
+        (duplicates included: the backend sums them, as the dense scatter would),
+        times ``_coef_sign[k]``, followed by one ``(k, n)`` entry per row for ``t``.
+        """
+        cached: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = getattr(
+            self, "_jac_map_cache", None
+        )
+        if cached is not None:
+            return cached
+        br, bc = (np.asarray(a, dtype=np.int64) for a in self._base.jacobian_structure())
+        order = np.argsort(br, kind="stable")
+        counts = np.bincount(br, minlength=self._m_base)
+        starts = np.concatenate([[0], np.cumsum(counts)])
+        base_row = np.asarray(self._base_row, dtype=np.int64)
+        per_row = counts[base_row] if self._m else np.zeros(0, dtype=np.int64)
+        k_of = np.repeat(np.arange(self._m, dtype=np.int64), per_row)
+        offset = np.arange(k_of.size, dtype=np.int64) - np.repeat(
+            np.concatenate([[0], np.cumsum(per_row)[:-1]]) if self._m else np.zeros(0, np.int64),
+            per_row,
+        )
+        take = order[starts[base_row[k_of]] + offset] if k_of.size else np.zeros(0, np.int64)
+        sign = self._sign_arr[k_of] if k_of.size else np.zeros(0)
+        t_rows = np.arange(self._m, dtype=np.int64)
+        rows = np.concatenate([k_of, t_rows])
+        cols = np.concatenate([bc[take], np.full(self._m, self._n, dtype=np.int64)])
+        self._jac_map_cache = (rows, cols, take, sign)
+        return self._jac_map_cache
+
+    def jacobian_structure(self) -> tuple[np.ndarray, np.ndarray]:
+        rows, cols, _take, _sign = self._jac_map()
+        return rows, cols
+
+    def evaluate_jacobian_values(self, z: np.ndarray) -> np.ndarray:
+        x, _ = self._split(z)
+        _rows, _cols, take, sign = self._jac_map()
+        if self._m == 0:
+            return np.zeros(0, dtype=np.float64)
+        vals = np.asarray(self._base.evaluate_jacobian_values(x), dtype=np.float64)
+        return np.concatenate([sign * vals[take], np.full(self._m, -1.0)])
+
+    def hessian_structure(self) -> tuple[np.ndarray, np.ndarray]:
+        """The base's lower-triangle pattern: ``t`` (column ``n``) is linear."""
+        rows, cols = self._base.hessian_structure()
+        return np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64)
+
+    def _base_multipliers(self, lambda_: np.ndarray) -> np.ndarray:
+        lam = np.asarray(lambda_, dtype=np.float64)
+        base_lam = np.zeros(self._m_base, dtype=np.float64)
+        if self._m:
+            np.add.at(base_lam, np.asarray(self._base_row, dtype=np.int64), self._sign_arr * lam)
+        return base_lam
+
+    def evaluate_hessian_values(
+        self, z: np.ndarray, obj_factor: float, lambda_: np.ndarray
+    ) -> np.ndarray:
+        # The phase-1 objective (t) is linear, so obj_factor drops out.
+        x, _ = self._split(z)
+        return np.asarray(
+            self._base.evaluate_hessian_values(x, 0.0, self._base_multipliers(lambda_)),
+            dtype=np.float64,
+        )
 
     def constraint_bounds(self) -> list[tuple[float, float]]:
         """Explicit ``(cl, cu)`` per elastic row: every row is ``<= 0``."""
@@ -165,9 +241,8 @@ class FeasibilityPhaseEvaluator:
         if self._m == 0:
             return jac
         base_jac = np.asarray(self._base.evaluate_jacobian(x), dtype=np.float64)
-        for k, (i, sgn) in enumerate(zip(self._base_row, self._coef_sign)):
-            jac[k, : self._n] = sgn * base_jac[i, :]
-            jac[k, self._n] = -1.0
+        jac[:, : self._n] = self._sign_arr[:, None] * base_jac[self._base_row, :]
+        jac[:, self._n] = -1.0
         return jac
 
     def evaluate_lagrangian_hessian(
@@ -180,10 +255,7 @@ class FeasibilityPhaseEvaluator:
         H = np.zeros((self._n + 1, self._n + 1), dtype=np.float64)
         if self._m == 0:
             return H
-        lam = np.asarray(lambda_, dtype=np.float64)
-        base_lam = np.zeros(self._m_base, dtype=np.float64)
-        for k, (i, sgn) in enumerate(zip(self._base_row, self._coef_sign)):
-            base_lam[i] += sgn * lam[k]
+        base_lam = self._base_multipliers(lambda_)
         H[: self._n, : self._n] = np.asarray(
             self._base.evaluate_lagrangian_hessian(x, 0.0, base_lam), dtype=np.float64
         )

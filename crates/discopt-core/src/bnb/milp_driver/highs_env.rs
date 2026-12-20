@@ -1336,29 +1336,18 @@ const NODE_BASIS_CAP: usize = 4096;
 /// `DISCOPT_HIGHS_NODE_BASIS`: HiGHS's node basis storage in the HiGHS-design search
 /// (`NodeData::nodeBasis`): a node reached by a backtrack or a queue pick starts its LP
 /// from its parent's optimal basis, not from the last LP solved. Changes the pivot path
-/// only (every node LP is still solved to its own optimum).
-///
-/// **Default ON** since #2700's §5 panel (MIPLIB-38, Rust route, R vs R+flag vs HiGHS
-/// interleaved, 3 x 20 s, `miplib_panel.py run --arms R,RN,H --arm-env
-/// RN=R:DISCOPT_HIGHS_NODE_BASIS=1`): 0 incorrect of 342 solves, certified 102 -> 105
-/// (HiGHS 105; neos-2624317-amur 0/3 -> 3/3, which HiGHS leaves open), no certificate
-/// lost, total wall 599 -> 532 s, geomean wall flag/off 0.972 over the 34 rows both
-/// certify, R/H 1.173 -> 1.140. On mik-250-20-75-2 it cuts node-LP iterations per LP
-/// 21.6 -> 13.6 (HiGHS 6.0). `=0` is the legacy path, kept so it can be A/B'd. Read per
-/// call, refusing garbage.
+/// only (every node LP is still solved to its own optimum). Default OFF until its
+/// panel; `=1` turns it on.
 fn node_basis_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_NODE_BASIS") {
-        Err(_) => true,
-        Ok(v) => node_basis_value(&v),
-    }
-}
-
-/// A set `DISCOPT_HIGHS_NODE_BASIS` value; garbage is refused, not read as either.
-fn node_basis_value(v: &str) -> bool {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" | "" => true,
-        "0" | "false" | "no" | "off" => false,
-        other => panic!("DISCOPT_HIGHS_NODE_BASIS={other:?} is not recognized (expected 1 or 0)"),
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_NODE_BASIS={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
     }
 }
 
@@ -5159,18 +5148,4 @@ fn sym_root_symmetrize_enabled() -> bool {
             other => panic!("DISCOPT_MILP_SYM_ROOT_SYMMETRIZE={other:?} is not 1 or 0"),
         },
     })
-}
-
-#[cfg(test)]
-mod node_basis_flag_tests {
-    /// #2700: node basis recovery graduated default ON (the unset arm of
-    /// `node_basis_enabled`, which the flag-audit scan checks); `=0` keeps the legacy
-    /// path, and a value that is neither is refused rather than read as either.
-    #[test]
-    fn node_basis_values_parse_and_garbage_is_refused() {
-        assert!(super::node_basis_value("1"));
-        assert!(!super::node_basis_value("0"));
-        assert!(!super::node_basis_value(" Off "));
-        assert!(std::panic::catch_unwind(|| super::node_basis_value("maybe")).is_err());
-    }
 }

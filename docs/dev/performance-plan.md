@@ -24733,7 +24733,108 @@ with `--python <arm>=<venv>` per arm and `--env rust_old:PYTHONPATH=<dir>`,
 `sys.modules["highspy"] = None`; pool comparison and attribution scripts in the session
 scratchpad. Tests: `python/tests/test_bigm_hull_rust_lp.py`.
 
-## 182. #2700: the Rust MILP route on MIPLIB-38; feasibility jump brought to HiGHS 1.16.1 (2026-12-20)
+## 182. #2492: undercover's sub-MIP on the engine switch; DOF-deficient models; row fitting by slice (2026-12-20)
+
+Measured on `main` `d33b161`, 4 vCPU, instances from minlplib.org. Scripts and run data
+in the session scratchpad, not committed.
+
+### 182.1 Where the 33 stand
+
+30 s `Model.solve`, one run each, 2 jobs: 12 of the 33 end with a point (arki0009,
+arki0016, chp_shorttermplan2b, crudeoil_lee3_07, gabriel09, mpbp_46, nd_netgen-2000-2-5,
+pooling_sppb0stp, portfol_robust200_03, waterno2_09/12/18). Several are noisy across runs
+(gams02, waterno2_24, deb8, transswitch0039r found in earlier PRs; see 183.5).
+
+### 182.2 Class D (pooling `stp`): what was in the way
+
+- **All nine `stp` pooling formulations of MINLPLib declare more equality rows than
+  columns** (sppc1stp 9600 on 6613; sppb5stp 15928 on 9753); none of the 18 `pq`/`tp`
+  formulations, none of the 74 in-repo corpus models and none of the other 30 #2492
+  instances do. On such a model every interior-point NLP stops at once, and they have no
+  integer column, so the phase runs the continuous schedule (#2491): feasibility_nlp,
+  nl_dive and subnlp each end in 0.11-0.41 s without a point on sppc1stp, and undercover,
+  fourth, gets a 2.2 s slot (0.66 s on sppc3stp). LP-only undercover, which the general
+  schedule runs first, does not run first here.
+- **Undercover's sub-MIP ran on the Rust engine only.** With the cover fixed the sub-MIP of
+  an `stp` model is a pure LP; standalone undercover (LP reference, 25 s, same fixing both
+  arms) took ITERATION_LIMIT after 17.5 s on sppb5stp with the Rust simplex and 0.41 s with
+  HiGHS's LP entry (sppc3stp 12.7 vs 0.48 s, sppc1stp 2.8 vs 0.30 s, sppa9stp 0.99 vs 0.07 s,
+  same objectives). The engine switch already sends pure LP/MILP to HiGHS under `auto`, and
+  the nonconvex pump's projection follows it; this seam did not.
+- **HiGHS's MILP entry spent 23 s in Python on that sub-LP.** Wired through
+  `solve_milp_point`, sppb5stp's sub-MIP took 19-22 s in a solve, overran its 2.34 s
+  `time_limit` by 20 s, and pushed the solve to 35.9 s on a 30 s limit. cProfile: 23.6 s of
+  23.8 s in `_fit_rows_to_window`, which densified each of the 15413 rows holding an entry
+  outside HiGHS's coefficient window (`getrow().toarray()` over 9191 columns, then a LIL
+  write-back): O(rows x columns). HiGHS itself solved it in under 1 s.
+
+### 182.3 Changes
+
+1. `_fit_rows_to_window` fits each misfit row on its CSR slice (sorted, duplicates summed)
+   and reassembles the matrix from slices. Bound-neutral: `_prepare_cut_row` reads only a
+   row's nonzero positions, so the output is the dense route's bit for bit. Checked on the
+   captured sppb5stp sub-MIP (787 + 15911 rows, identical, 17.56 s -> 0.30 s) and on 4000
+   random matrices with unsorted and duplicate entries, explicit zeros, open bounds and
+   coefficients 1e-14..1e18 (3451 fitted, 549 refused, identical matrices, right-hand
+   sides and refusal messages); pinned by `test_slice_fitting_is_the_dense_fitting_bit_for_bit`.
+   `_prepare_cut_row` takes the row's columns to name them in a refusal. The entry on the
+   sppb5stp sub-MIP: 23.8 s -> 0.77 s. Every HiGHS MILP solve with a misfit row gets this
+   (OA, GOA and GDP masters included).
+2. `DISCOPT_UNDERCOVER_SUBMIP_ENGINE` (default ON): undercover's sub-MIP follows the
+   LP/MILP engine switch, HiGHS's point-only entry under `auto` with the Rust engine after a
+   HiGHS `error`.
+3. `DISCOPT_HEUR_FIRST_DOF_UNDERCOVER` (default ON): on a class-schedule model with more
+   equality rows than free columns, LP-only undercover runs before the shared start, as on
+   the general schedule.
+
+### 182.4 Measurements
+
+- A/B (2), 30 s, 2 reps, the nine `stp` models, (2) ON in both arms: sppb5stp 2/2 vs 0/2
+  (-30196.22), sppc1stp 2/2 vs 0/2 (-10999.07), both verified; found by undercover 7.2 s
+  and 4.8 s into the phase. The other seven are unchanged.
+- Panel, (1) in both arms, (2)+(3) bundled ON vs OFF, in-repo corpus plus the 33 and six
+  more `stp` models (113), 30 s, 2 jobs: 0 errors, 180 incumbent checks, no bound past an
+  oracle, certified 61 -> 60 (tspn10), points 91 -> 89 (+sppb5stp, +sppc1stp; -crudeoil_li05,
+  -hda, -mpbp_46, -portfol_robust200_03), both-certified wall geometric ratio ON/OFF 0.970
+  (sd of log 0.119), total wall 1826 vs 1822 s, nodes identical on 57 of 60.
+- (2) alone, same instances, 3 jobs at load 5-8: certified 60 -> 59 (tspn10), points 89 ->
+  88, wall ratio 1.021.
+- Rechecks (interleaved, one solve at a time, every undercover sub-MIP recorded with a hash
+  of its point): hda, waterno2_18, crudeoil_li05 and portfol run no sub-MIP in either arm,
+  so the flags cannot reach them (no DOF-deficient model among them either); mpbp_46 same
+  point 3/3. tspn10's sub-MIP point is bit-identical in every ON/OFF pair; tspn10 is bimodal
+  in both arms (certified at 535 nodes in ~25 s, or ~635 nodes at the 30 s limit): over 12
+  runs per arm, OFF 6, ON 4. A first HiGHS call costs 0.01 s, and HiGHS is loaded in both
+  arms (`linear_reference`). Read as spread. Verdict: both graduated (cert-clean; (3)
+  measurably helpful on its class, (2) its prerequisite and neutral elsewhere).
+
+### 182.5 Falsified or not shipped
+
+- **"Locks starves the class-B start" (deb8, gams02).** Since #2643 locks runs first on 0.4
+  of the phase and ran to its 3.6 s cap without a point on deb8, gams02 and
+  transswitch0039r, leaving the shared start under 1 s (2.25 s in #2496). A/B locks ON vs
+  OFF, 30 s, 2 reps, 8 instances: deb8 0/2 both ways, transswitch 0/2 both ways; locks
+  helps gabriel09 (2/0), portfol (2/0), gams02 (1/0) and costs nuclear14b (0/2). Kept.
+- **deb8 is a schedule problem, not a start problem.** Standalone, subnlp and
+  linear_rounding find deb8 in 0.7-1.6 s even from a 0.9 s relaxation iterate. In the solve
+  subnlp got 0.38 s in the first pass, and the second pass gave all 8.5 s to oa_rounding
+  (share 1.0, cut short in the first pass, so first under #2535's rule). An equal split of
+  the second pass among its entries gave subnlp 1.29 s, still short (one run): not shipped.
+- **Locks' completion from the linear-rows LP optimum** instead of the propagated box's
+  midpoint (SCIP's locks starts from its LP): transswitch0039r 5.5 s -> 0.26 s and deb8 fails
+  faster, but gams02 loses its point and nuclear14b fails slower (one run each). Not
+  shipped. Locks' time on these is its completion NLP (fixing < 0.2 s).
+- One 30 s solve of nuclear14b (locks OFF) ended at 41.4 s; its rerun ended at 31.2 s. Not
+  reproduced; recorded.
+
+### 182.6 What remains for #2492
+
+Without a point at 30 s, by cause: gastrans582 x6 (#2595); the class-B/C NLP-bound
+instances deb8, gams02, transswitch0039r, nuclear14a/14b/25a, crudeoil_li05 (schedule and
+completion-NLP time, 183.5); nd_netgen-2000-3-4/3000-1-1, sjup2, pedigree_ex1058,
+pooling_sppc3tp, waterno2_24 (noisy).
+
+## 183. #2700: the Rust MILP route on MIPLIB-38; feasibility jump brought to HiGHS 1.16.1 (2026-12-20)
 
 **Re-measured on `main` `51cc59f`** (the issue's first step), `miplib_panel.py run --arms
 R,H --rounds 3 --time-limit 20 --load-gate 2.0`, 4 cores, highspy 1.16.1: certified R
@@ -24907,7 +25008,7 @@ enlight_hard 10.1 -> 6.8 s; slower: 23588 5.4 -> 6.5 s. Both §5 bars pass, so t
 default ON with `=0` kept. #2700 after it: R certifies as many as H (105 = 105), geomean
 1.140 > 1.0, so the issue's wall criterion is still open.
 
-## 183. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
+## 184. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
 
 **A sub-MIP's cutoff fathomed improving points (fixed).** `TreeManager::cutoff_for(v)`
 assumed `v` is a value of the problem's own objective lattice and fathomed at `v - g`.

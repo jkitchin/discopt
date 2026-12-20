@@ -94,6 +94,7 @@ from discopt.solvers import (
     pounce_option_defaults,
 )
 from discopt.solvers import _gap as _gap_mod
+from discopt.solvers._box_bounds import BoxBounds, bounds_arrays
 from discopt.solvers._pounce_report import report_in_model_sense as _report_in_model_sense
 from discopt.validation.feasibility import feasible_distance_cap as _feas_distance_cap
 from discopt.validation.feasibility import (
@@ -18078,6 +18079,54 @@ def _uc_lp_ref_enabled() -> bool:
     return undercover_lp_ref_enabled()
 
 
+def _heur_first_dof_first_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_DOF_UNDERCOVER`` (#2492), read at call time. Default ON
+    since its section 5 panel (``docs/dev/flag-retirement-audit.md``,
+    ``performance-plan.md`` section 182); ``=0`` opts out.
+
+    ON: on a model of a class schedule (#2491: no integer column, or only linear
+    rows) that :func:`_heur_first_dof_deficient` finds DOF-deficient, LP-only
+    undercover runs before the shared start, on :data:`_HEUR_FIRST_UC_LP_SHARE` of
+    the phase, as it does for every model of the general schedule.
+
+    Why: an interior-point NLP with more equality rows than free columns stops at
+    once ("Not Enough Degrees of Freedom"), so the shared start and every NLP-based
+    heuristic of the continuous schedule fail on such a model; undercover's sub-MIP is
+    an LP, which takes redundant rows. Measured on pooling_sppc1stp in a 30 s solve:
+    feasibility_nlp, nl_dive and subnlp ended in 0.11-0.41 s without a point and
+    undercover, fourth, had a 2.2 s slot. ON (with
+    ``DISCOPT_UNDERCOVER_SUBMIP_ENGINE``), a 30 s solve finds pooling_sppc1stp
+    (-10999.07) and pooling_sppb5stp (-30196.22) 2 of 2 times, OFF 0 of 2; the
+    check runs only on a class-schedule model, and no in-repo corpus model is
+    deficient.
+    """
+    return os.environ.get("DISCOPT_HEUR_FIRST_DOF_UNDERCOVER", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+        "no",
+    )
+
+
+def _heur_first_dof_deficient(model: Model) -> bool:
+    """Whether ``model`` declares more equality rows than free columns (#2492): an
+    interior-point NLP solver refuses it for too few degrees of freedom. Counted on
+    the evaluator's flat rows and box (a row with equal finite bounds; a column with
+    ``lb < ub``). ``False`` when the model cannot be evaluated."""
+    from discopt import heuristics as _H
+    from discopt.solvers.nlp_ipopt import _infer_constraint_bounds as _row_bounds
+
+    try:
+        ev = _H._evaluator(model)
+        cl, cu = (np.asarray(a, dtype=np.float64) for a in _row_bounds(ev))
+        lb, ub = (np.asarray(a, dtype=np.float64) for a in ev.variable_bounds)
+    except Exception as exc:  # noqa: BLE001 - "not proven deficient": the schedule stays
+        logger.debug("heuristics-first: no DOF count (%s: %s)", type(exc).__name__, exc)
+        return False
+    n_eq = int(np.count_nonzero(np.isfinite(cl) & (cl == cu)))
+    return n_eq > int(np.count_nonzero(lb < ub))
+
+
 #: The schedule for a model with integer columns whose every constraint is linear
 #: (#2491): :func:`discopt.heuristics.linear_rounding` first, with whatever is left.
 #: Its MILP keeps every row, so its point is a feasible point of such a model by
@@ -18732,7 +18781,16 @@ def _heur_first_run(
     # probes, standalone at 15 s), and its points came at 2.0-3.5 s.
     if general and tuning.heuristic_runs("locks"):
         pre.append(("locks", _HEUR_FIRST_LOCKS_SHARE))
-    if general and tuning.heuristic_runs("undercover") and _uc_lp_ref_enabled():
+    if (
+        tuning.heuristic_runs("undercover")
+        and _uc_lp_ref_enabled()
+        and (
+            general
+            # #2492: a DOF-deficient model of a class schedule, where no NLP of the
+            # phase can run (``_heur_first_dof_first_enabled``).
+            or (_heur_first_dof_first_enabled() and _heur_first_dof_deficient(model))
+        )
+    ):
         pre.append(("undercover", _HEUR_FIRST_UC_LP_SHARE))
     if schedule and schedule[0][0] == "lp_feasibility_pump":
         pre.append(schedule[0])
@@ -40499,9 +40557,19 @@ def _sparse_constraint_jacobian(ev: Any, x: np.ndarray) -> Any:
 def _affine_constraint_rows(
     model: Model, n_orig: int
 ) -> Optional[tuple[Any, np.ndarray, list[tuple[int, int, Any]]]]:
-    """:func:`discopt._affine_evaluator.affine_constraint_rows` (#1720, #1743)."""
-    from discopt._affine_evaluator import affine_constraint_rows
+    """:func:`discopt._affine_evaluator.affine_constraint_rows` (#1720, #1743).
 
+    #2706: read from the memoized :class:`AffineEvaluator` when the model has one.
+    The post-solve consumers of an LP build that evaluator anyway, and it assembles
+    these same rows first (same function, same ``n``, an empty memo), so taking
+    them from it builds them once per solve instead of twice. A model it declines
+    (a quadratic objective) gets the rows built here, as before.
+    """
+    from discopt._affine_evaluator import _affine_evaluator, affine_constraint_rows
+
+    ev = _affine_evaluator(model)
+    if ev is not None and ev.n_variables == n_orig:
+        return ev._J, ev._g0, ev.constraint_row_map()
     return affine_constraint_rows(model, n_orig)
 
 
@@ -40533,6 +40601,154 @@ def _row_match_close_scalar(a: float, b: float) -> bool:
     if math.isfinite(a) and math.isfinite(b):
         return abs(a - b) <= _ROW_MATCH_ATOL + _ROW_MATCH_RTOL * abs(b)
     return bool(np.allclose(a, b, rtol=_ROW_MATCH_RTOL, atol=_ROW_MATCH_ATOL))
+
+
+#: :func:`_match_rows_vectorized`'s answer when the reference loop would itself
+#: return ``None`` (a right-hand side of the wrong length).
+_MATCH_REFUSED = object()
+
+#: Largest support bucket :func:`_match_rows_vectorized` takes; past it the
+#: reference loop's projection window (#1730) keeps the compare count down.
+_MATCH_VECTOR_MAX_BUCKET = 8
+
+
+def _csr_nonzero_rows(M) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(ptr, indices, values)`` of ``M``'s rows with explicit zeros dropped, the
+    surviving entries kept in stored order (what ``_row`` in
+    :func:`_matched_row_constraint_duals` reads)."""
+    keep = M.data != 0.0
+    csum = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(keep, dtype=np.int64)])
+    ptr = csum[np.asarray(M.indptr, dtype=np.int64)]
+    return ptr, np.asarray(M.indices[keep], dtype=np.int64), np.asarray(M.data[keep])
+
+
+def _match_rows_vectorized(J, g0, cl, cu, A_ub_s, b_ub, A_eq_s, b_eq, n_ub, n_eq, row_dual):
+    """The row matching of :func:`_matched_row_constraint_duals`, all rows at once.
+
+    #2706: the reference loop costs Python work per row and per candidate (~45 us a
+    row; 2.9 of the 4.2 ms the HiGHS route spent naming the duals of an 89-row LP).
+    This computes the same hit set, ``{(row, k, s)}`` such that ``J_k`` has row
+    ``row``'s support (same stored order, zeros dropped), every entry passes
+    ``|a - s v| <= atol + rtol |s v|`` and the right-hand side passes the same scalar
+    test, with the same float operations, then applies the same uniqueness rules.
+    Returns ``(row_value, bad_rows)``, ``_MATCH_REFUSED`` where the reference returns
+    ``None``, or ``None`` to defer to the reference loop: a support bucket larger
+    than ``_MATCH_VECTOR_MAX_BUCKET`` (where the reference windows its candidates) or
+    a non-finite right-hand side (where the scalar test defers to ``np.allclose``).
+    Callers only use it when every matrix entry is finite.
+    """
+    b_ub_v = np.zeros(0) if b_ub is None else np.asarray(b_ub, dtype=np.float64).reshape(-1)
+    b_eq_v = np.zeros(0) if b_eq is None else np.asarray(b_eq, dtype=np.float64).reshape(-1)
+    if b_ub_v.size != n_ub or b_eq_v.size != n_eq:
+        return _MATCH_REFUSED
+    import scipy.sparse as _sp
+
+    blocks = [M for M in (A_ub_s, A_eq_s) if M is not None and M.shape[0]]
+    S = blocks[0] if len(blocks) == 1 else _sp.vstack(blocks, format="csr")
+    b_all = np.concatenate([b_ub_v[:n_ub], b_eq_v[:n_eq]])
+    is_eq = np.concatenate([np.zeros(n_ub, dtype=bool), np.ones(n_eq, dtype=bool)])
+    n_s = n_ub + n_eq
+    jp, ji, jv = _csr_nonzero_rows(J)
+    sp_, si, sv = _csr_nonzero_rows(S)
+    ji_b, si_b = ji.tobytes(), si.tobytes()
+    by_key: dict[bytes, list[int]] = {}
+    for k in range(int(J.shape[0])):
+        by_key.setdefault(ji_b[8 * int(jp[k]) : 8 * int(jp[k + 1])], []).append(k)
+    pr: list[int] = []
+    pk: list[int] = []
+    for r in range(n_s):
+        ks = by_key.get(si_b[8 * int(sp_[r]) : 8 * int(sp_[r + 1])])
+        if not ks:
+            continue
+        if len(ks) > _MATCH_VECTOR_MAX_BUCKET:
+            return None
+        pr.extend([r] * len(ks))
+        pk.extend(ks)
+    pr_a = np.asarray(pr, dtype=np.int64)
+    pk_a = np.asarray(pk, dtype=np.int64)
+    L = sp_[pr_a + 1] - sp_[pr_a]
+    seg = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(L)])
+    within = np.arange(int(seg[-1]), dtype=np.int64) - np.repeat(seg[:-1], L)
+    a = sv[np.repeat(sp_[pr_a], L) + within]
+    v = jv[np.repeat(jp[pk_a], L) + within]
+    atol, rtol = _ROW_MATCH_ATOL, _ROW_MATCH_RTOL
+    hits_r: list[np.ndarray] = []
+    hits_k: list[np.ndarray] = []
+    hits_s: list[np.ndarray] = []
+    b_p = b_all[pr_a]
+    eq_p = is_eq[pr_a]
+    for s in (1.0, -1.0):
+        sv_ = s * v
+        bad = ~(np.abs(a - sv_) <= atol + rtol * np.abs(sv_))
+        cb = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(bad, dtype=np.int64)])
+        rows_ok = (cb[seg[1:]] - cb[seg[:-1]]) == 0
+        # The right-hand side the reference compares against, per pair.
+        if s > 0:
+            target_ub = cu[pk_a] - g0[pk_a]
+            usable_ub = np.isfinite(cu[pk_a])
+        else:
+            target_ub = -(cl[pk_a] - g0[pk_a])
+            usable_ub = np.isfinite(cl[pk_a])
+        target_eq = s * (cl[pk_a] - g0[pk_a])
+        target = np.where(eq_p, target_eq, target_ub)
+        usable = np.where(eq_p, cl[pk_a] == cu[pk_a], usable_ub)
+        cand = rows_ok & usable
+        if not (np.isfinite(b_p[cand]).all() and np.isfinite(target[cand]).all()):
+            return None
+        rhs_ok = np.abs(b_p - target) <= atol + rtol * np.abs(target)
+        hit = cand & rhs_ok
+        hits_r.append(pr_a[hit])
+        hits_k.append(pk_a[hit])
+        hits_s.append(np.full(int(hit.sum()), s))
+    hr = np.concatenate(hits_r)
+    hk = np.concatenate(hits_k)
+    hs = np.concatenate(hits_s)
+    count = np.bincount(hr, minlength=n_s)
+    bad_rows: set[int] = set(int(k) for k in hk[count[hr] != 1])
+    row_value: dict[int, float] = {}
+    uniq = count[hr] == 1
+    order = np.argsort(hr[uniq], kind="stable")
+    for r, k, s in zip(
+        hr[uniq][order].tolist(), hk[uniq][order].tolist(), hs[uniq][order].tolist()
+    ):
+        if k in row_value:
+            bad_rows.add(k)  # two solved rows for one source row (e.g. a split range)
+            continue
+        rd = float(row_dual[r])
+        row_value[k] = (-s * rd) if is_eq[r] else -rd
+    return row_value, bad_rows
+
+
+def _name_matched_row_duals(
+    model: Model, row_map, row_value, bad_rows
+) -> Optional[dict[str, np.ndarray]]:
+    """Name the matched row duals per source constraint (fails closed per constraint)."""
+    con_index = {id(c): i for i, c in enumerate(model._constraints)}
+    out: dict[str, np.ndarray] = {}
+    claimed: set[str] = set()
+    for start, stop, con in row_map:
+        idx = con_index.get(id(con))
+        name = con.name if con.name else (f"c{idx}" if idx is not None else None)
+        if not name or name in claimed:
+            if name:
+                out.pop(name, None)  # duplicate name: neither value is identifiable
+            continue
+        claimed.add(name)
+        rows = range(start, stop)
+        if any(k in bad_rows or k not in row_value for k in rows):
+            continue
+        vals = np.array([row_value[k] for k in rows], dtype=np.float64)
+        # A builder row is scalar; reading its shape off ``body`` would build the
+        # body the tape evaluator deliberately left unbuilt (#1712).
+        shape = (
+            () if builder_row_of(con) is not None else tuple(getattr(con.body, "shape", ()) or ())
+        )
+        # ``math.prod``: the same integer as ``np.prod`` on a shape, without numpy's
+        # reduction set-up per row (#2706).
+        if int(math.prod(shape)) != vals.size or (shape == (1,) and vals.size == 1):
+            shape = () if vals.size == 1 else (vals.size,)
+        out[name] = vals.reshape(shape)
+    return out or None
 
 
 def _matched_row_constraint_duals(
@@ -40636,6 +40852,18 @@ def _matched_row_constraint_duals(
         M_ is None or bool(np.isfinite(M_.data).all()) for M_ in (A_ub_s, A_eq_s)
     )
 
+    if _all_finite:
+        # #2706: every row compared at once when no support bucket is large; the
+        # loop below is the reference and handles the rest.
+        fast = _match_rows_vectorized(
+            J, g0, cl, cu, A_ub_s, b_ub, A_eq_s, b_eq, n_ub, n_eq, row_dual
+        )
+        if fast is not None:
+            if fast is _MATCH_REFUSED:
+                return None
+            row_value_f, bad_rows_f = fast
+            return _name_matched_row_duals(model, row_map, row_value_f, bad_rows_f)
+
     def _close(a: np.ndarray, b: np.ndarray) -> bool:
         if _all_finite and a.shape == b.shape:
             return _row_match_close_finite(a, b)
@@ -40735,30 +40963,7 @@ def _matched_row_constraint_duals(
         rd = float(row_dual[r])
         row_value[k] = (-s * rd) if is_eq else -rd
 
-    con_index = {id(c): i for i, c in enumerate(model._constraints)}
-    out: dict[str, np.ndarray] = {}
-    claimed: set[str] = set()
-    for start, stop, con in row_map:
-        idx = con_index.get(id(con))
-        name = con.name if con.name else (f"c{idx}" if idx is not None else None)
-        if not name or name in claimed:
-            if name:
-                out.pop(name, None)  # duplicate name: neither value is identifiable
-            continue
-        claimed.add(name)
-        rows = range(start, stop)
-        if any(k in bad_rows or k not in row_value for k in rows):
-            continue
-        vals = np.array([row_value[k] for k in rows], dtype=np.float64)
-        # A builder row is scalar; reading its shape off ``body`` would build the
-        # body the tape evaluator deliberately left unbuilt (#1712).
-        shape = (
-            () if builder_row_of(con) is not None else tuple(getattr(con.body, "shape", ()) or ())
-        )
-        if int(np.prod(shape)) != vals.size or (shape == (1,) and vals.size == 1):
-            shape = () if vals.size == 1 else (vals.size,)
-        out[name] = vals.reshape(shape)
-    return out or None
+    return _name_matched_row_duals(model, row_map, row_value, bad_rows)
 
 
 def _lp_qp_unpack_duals(
@@ -41183,21 +41388,73 @@ def _slack_row_orientation(
     # that row read as an inequality. ``None`` (no ``col_ub``) leaves every
     # column free, which is the pre-consolidation behaviour exactly.
     fixed = _fixed_col_mask(col_ub, A.shape[1])
-    if n_slack > 0:
-        for i in range(m):
-            best_abs = 0.0
-            best_val = 0.0
-            for k in range(indptr[i], indptr[i + 1]):
-                if indices[k] < n_orig or (fixed is not None and fixed[indices[k]]):
-                    continue
-                a = abs(data[k])
-                if a > best_abs:  # strict: ties keep the lowest column index
-                    best_abs = a
-                    best_val = data[k]
-            if best_abs > 1e-15:
-                is_ub[i] = True
-                sign[i] = 1.0 if best_val > 0 else -1.0
+    if n_slack > 0 and m > 0:
+        # Per row: the stored entry of largest ``|a|`` among the free slack columns,
+        # ties going to the first one in stored order, as a scan with a strict ``>``
+        # from ``best_abs = 0`` picks it (so a zero or NaN entry is never picked).
+        # Vectorized (#2706): the scan was a Python loop over every stored entry,
+        # run twice per HiGHS LP solve. ``test_2706_small_lp_overhead`` pins it to
+        # that loop.
+        indices = np.asarray(indices)
+        data = np.asarray(data, dtype=np.float64)
+        rows = np.repeat(np.arange(m), np.diff(np.asarray(indptr)))
+        a = np.abs(data)
+        cand = indices >= n_orig
+        if fixed is not None:
+            cand &= ~fixed[indices]
+        with np.errstate(invalid="ignore"):
+            cand &= a > 0.0
+        best_abs = np.zeros(m, dtype=np.float64)
+        np.maximum.at(best_abs, rows[cand], a[cand])
+        hit = np.flatnonzero(cand & (a == best_abs[rows]))
+        hit_rows, first = np.unique(rows[hit], return_index=True)
+        best_val = np.zeros(m, dtype=np.float64)
+        best_val[hit_rows] = data[hit[first]]
+        is_ub = best_abs > 1e-15
+        sign = np.where(is_ub & ~(best_val > 0), -1.0, 1.0)
     return is_ub, sign
+
+
+def _diag_rows_matmul(s: np.ndarray, M: Any) -> Any:
+    """``scipy.sparse.diags(s) @ M`` for a CSR ``M``, without the sparse product.
+
+    The product is SpGEMM, and its output is what every consumer of ``A_ub`` has
+    been reading (row sums like ``A_ub @ x`` add in stored order, so the order is
+    part of the result): row ``i`` holds ``s_i * M_ij`` for each stored entry, in
+    the REVERSE of ``M``'s stored order, with every product equal to zero dropped.
+    When ``M`` has no duplicate in a row this builds exactly that (#2706: the
+    general product was ~0.3 ms of a 1,950-column LP's set-up); otherwise it runs
+    the reference. ``test_2706_small_lp_overhead`` holds the two equal bitwise
+    against the installed scipy, so a change in scipy's ordering fails there.
+    """
+    import scipy.sparse as _sp
+
+    M = M.tocsr()
+    m = int(M.shape[0])
+    s = np.asarray(s, dtype=np.float64).reshape(-1)
+    if s.shape[0] != m or M.dtype != np.float64:
+        return _sp.diags(s) @ M
+    indptr = M.indptr.astype(np.int64)
+    lens = np.diff(indptr)
+    row = np.repeat(np.arange(m, dtype=np.int64), lens)
+    cols = M.indices.astype(np.int64)
+    # Duplicate-free per row: sort (row, col) pairs and look for an equal neighbour.
+    key = row * int(M.shape[1]) + cols
+    srt = np.sort(key)
+    if srt.size > 1 and bool(np.any(srt[1:] == srt[:-1])):
+        return _sp.diags(s) @ M
+    pos = np.arange(row.size, dtype=np.int64)
+    rev = indptr[row] + indptr[row + 1] - 1 - pos
+    prod = s[row] * M.data
+    order = rev  # entry p of the result's (unfiltered) layout comes from rev[p]
+    out_vals = prod[order]
+    keep = out_vals != 0.0
+    out_rows = row[order][keep]
+    new_ptr = np.zeros(m + 1, dtype=np.int64)
+    np.cumsum(np.bincount(out_rows, minlength=m), out=new_ptr[1:])
+    return _sp.csr_matrix(
+        (out_vals[keep], cols[order][keep], new_ptr), shape=M.shape, dtype=np.float64
+    )
 
 
 def _decompose_eq_slack_form_sparse(
@@ -41225,8 +41482,6 @@ def _decompose_eq_slack_form_sparse(
     Returns sparse ``A_ub``/``A_eq``. Consumers use them only via ``@`` and
     ``.shape``, which behave identically on scipy sparse matrices.
     """
-    import scipy.sparse as _sp
-
     A = A_eq_full.tocsr()
     b = np.asarray(b_eq_full, dtype=np.float64)
     is_ub, sign = _slack_row_orientation(A, n_orig, n_slack, col_ub, row_sense)
@@ -41237,7 +41492,7 @@ def _decompose_eq_slack_form_sparse(
 
     A_ub = b_ub = A_eq = b_eq = None
     if ub_idx.size:
-        A_ub = _sp.diags(sign[ub_idx]) @ orig[ub_idx, :]
+        A_ub = _diag_rows_matmul(sign[ub_idx], orig[ub_idx, :])
         b_ub = sign[ub_idx] * b[ub_idx]
     if eq_idx.size:
         A_eq = orig[eq_idx, :]
@@ -41760,7 +42015,9 @@ def _solve_lp_matrix(
     _xu = np.array(lp_data.x_u[:n_orig], dtype=np.float64)
     _xl[_xl <= -_default_side] = -_CONSTRAINT_INF
     _xu[_xu >= _default_side] = _CONSTRAINT_INF
-    bounds = list(zip(_xl.tolist(), _xu.tolist()))
+    # #2706: still the ``[(lo, hi), ...]`` list every backend reads, carrying the
+    # two arrays so the readers below need not rebuild them from it.
+    bounds = BoxBounds(_xl, _xu)
 
     # A rung that cannot emit COO (the tape / autodiff fallbacks) still returns a
     # dense array; ``_dense_A`` validates it and CSR keeps the rest of this
@@ -41989,8 +42246,12 @@ def _native_lp_ns_certificate(c, A_ub, b_ub, A_eq, b_eq, bounds, x, y, obj_const
     m_eq = 0 if A_eq is None else A_eq.shape[0]
     if y is None or np.asarray(y).shape != (m_ub + m_eq,):
         return obj, None, "", ""
-    lo = np.array([bd[0] for bd in bounds], dtype=np.float64)
-    hi = np.array([bd[1] for bd in bounds], dtype=np.float64)
+    _arrs = bounds_arrays(bounds)
+    if _arrs is not None:
+        lo, hi = _arrs
+    else:
+        lo = np.array([bd[0] for bd in bounds], dtype=np.float64)
+        hi = np.array([bd[1] for bd in bounds], dtype=np.float64)
     lo = np.where(np.isnan(lo), -_CONSTRAINT_INF, lo)
     hi = np.where(np.isnan(hi), _CONSTRAINT_INF, hi)
     xl = np.concatenate([lo, np.zeros(m_ub)])
@@ -42764,6 +43025,29 @@ def _solve_scip(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class FeasRows:
+    """A row block prepared once for :func:`_matrix_solution_feasible` (#2712).
+
+    The arbiter needs the block as float64 (CSR when sparse), its entrywise
+    ``|A|`` and each row's ``‖A_i‖_∞``; all three depend on ``A`` alone. A caller
+    that checks many points against the same rows (``LpHandle``) prepares them
+    once and passes this in place of the matrix; every other caller passes the
+    matrix and gets exactly the arithmetic it always got.
+    """
+
+    A: Any
+    abs_A: Any
+    grad_inf: np.ndarray
+
+    @classmethod
+    def of(cls, A) -> "FeasRows":
+        if isinstance(A, cls):
+            return A
+        A = _feas_matrix(A)
+        return cls(A, abs(A) if _sp_issparse(A) else np.abs(A), _row_grad_inf(A))
+
+
 def _feas_matrix(A):
     """``A`` as float64 for the feasibility arbiter: CSR when sparse, else ndarray.
 
@@ -42853,19 +43137,21 @@ def _matrix_solution_feasible(x, A_ub, b_ub, A_eq, b_eq, bounds, tol=1e-6, rtol=
         return False
     absx = np.abs(x)
     if A_ub is not None and b_ub is not None and len(b_ub):
-        A_ub = _feas_matrix(A_ub)
+        P_ub = FeasRows.of(A_ub)
+        A_ub = P_ub.A
         viol = A_ub @ x - np.asarray(b_ub, dtype=np.float64)
-        row_scale = np.asarray(abs(A_ub) @ absx, dtype=np.float64).ravel()
-        thresh = _matrix_row_threshold(A_ub, row_scale, tol, rtol)
+        row_scale = np.asarray(P_ub.abs_A @ absx, dtype=np.float64).ravel()
+        thresh = _row_threshold_from_grad(P_ub.grad_inf, row_scale, tol, rtol)
         bad = _rows_to_retest(viol, thresh, row_scale)
         thresh = _exact_overflowed_thresholds(A_ub, x, thresh, row_scale, bad, tol, rtol)
         if bad.size and _any_row_truly_violated(A_ub, x, b_ub, bad, thresh, signed=True):
             return False
     if A_eq is not None and b_eq is not None and len(b_eq):
-        A_eq = _feas_matrix(A_eq)
+        P_eq = FeasRows.of(A_eq)
+        A_eq = P_eq.A
         viol = np.abs(A_eq @ x - np.asarray(b_eq, dtype=np.float64))
-        row_scale = np.asarray(abs(A_eq) @ absx, dtype=np.float64).ravel()
-        thresh = _matrix_row_threshold(A_eq, row_scale, tol, rtol)
+        row_scale = np.asarray(P_eq.abs_A @ absx, dtype=np.float64).ravel()
+        thresh = _row_threshold_from_grad(P_eq.grad_inf, row_scale, tol, rtol)
         bad = _rows_to_retest(viol, thresh, row_scale)
         thresh = _exact_overflowed_thresholds(A_eq, x, thresh, row_scale, bad, tol, rtol)
         if bad.size and _any_row_truly_violated(A_eq, x, b_eq, bad, thresh, signed=False):
@@ -42876,7 +43162,12 @@ def _matrix_solution_feasible(x, A_ub, b_ub, A_eq, b_eq, bounds, tol=1e-6, rtol=
         # ``zip``-style truncation to the shorter of ``x``/``bounds`` — but O(n)
         # numpy instead of O(n) Python, because the MIQP B&B node gate now calls
         # this once per node rather than once per solve.
-        box = np.asarray(bounds, dtype=np.float64)
+        _arrs = bounds_arrays(bounds)
+        box = (
+            np.asarray(bounds, dtype=np.float64)
+            if _arrs is None
+            else np.stack(_arrs, axis=1).reshape(-1, 2)
+        )
         if box.size:
             k = min(x.shape[0], box.shape[0])
             # #1335: same three-part threshold as a row. A bound row is
@@ -42984,8 +43275,18 @@ def _row_truly_violated_exact(a_i, x, b_i: float, thresh_i: float, *, signed: bo
     return resid > max(Fraction(t), floor)
 
 
-def _matrix_row_threshold(A, row_scale, tol: float, rtol: float) -> np.ndarray:
+def _row_grad_inf(A) -> np.ndarray:
+    """``‖A_i‖_∞`` per row, dense or sparse (the position cap's scale)."""
+    if _sp_issparse(A):
+        # Implicit zeros take part in the max exactly as the dense zeros do.
+        return np.asarray(abs(A).max(axis=1).toarray(), dtype=np.float64).ravel()
+    return np.abs(np.asarray(A, dtype=np.float64)).max(axis=1)
+
+
+def _row_threshold_from_grad(grad_inf, row_scale, tol: float, rtol: float) -> np.ndarray:
     """Per-row violation a matrix-form solution may carry and still be feasible.
+
+    ``grad_inf`` is each row's ``‖A_i‖_∞`` (:func:`_row_grad_inf`).
 
     Three parts, in the order they bind (#1335):
 
@@ -43017,11 +43318,6 @@ def _matrix_row_threshold(A, row_scale, tol: float, rtol: float) -> np.ndarray:
     no allowance for rounding, while ``tol + rtol·row_scale`` here is exactly such
     an allowance. Passing it would restore the 2e6 this function exists to remove.
     """
-    if _sp_issparse(A):
-        # Implicit zeros take part in the max exactly as the dense zeros do.
-        grad_inf = np.asarray(abs(A).max(axis=1).toarray(), dtype=np.float64).ravel()
-    else:
-        grad_inf = np.abs(np.asarray(A, dtype=np.float64)).max(axis=1)
     capped = np.minimum(tol + rtol * row_scale, _feas_distance_cap(grad_inf))
     return np.asarray(capped, dtype=np.float64)
 
@@ -43029,7 +43325,7 @@ def _matrix_row_threshold(A, row_scale, tol: float, rtol: float) -> np.ndarray:
 def _exact_overflowed_thresholds(A, x, thresh, row_scale, rows, tol: float, rtol: float):
     """Restore the term-scaled allowance on rows whose float ``row_scale`` overflowed.
 
-    :func:`_matrix_row_threshold` takes ``min(tol + rtol·row_scale, cap)`` in floats,
+    :func:`_row_threshold_from_grad` takes ``min(tol + rtol·row_scale, cap)`` in floats,
     so a row whose term magnitudes sum past ``f64`` max (every term finite) got
     ``min(inf, cap) = cap`` -- the distance cap alone, a far LARGER allowance than
     its own rule gives (#2315: terms ``[2**1023, 2**1023, 0]`` allowed ~9e303 where

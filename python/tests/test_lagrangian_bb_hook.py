@@ -276,32 +276,8 @@ def test_hook_runs_on_the_rust_engine_soundly_and_prunes():
     engine through its ``MilpBoundHook``. Both arms on the engine with root cuts off
     (``milp_backend="native", milp_cuts=False``) so the tree branches; the hook must
     fire (§6), raise node bounds, keep the brute-force optimum, and not explore more.
-
-    The checks run in a fresh process with the pre-root feasibility jump off
-    (``DISCOPT_MILP_FEAS_JUMP=0``, read once per process): since #2700 brought it to
-    HiGHS 1.16.1 it finds this instance's optimum before the root, so the tree closes
-    without branching and the hook has nothing to prune (measured: 0 nodes with it, 3
-    without; every size 18/20 and seed 0-5 of this family closes at the root with it).
     """
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
 
-    here = Path(__file__).resolve().parent
-    code = (
-        f"import sys; sys.path.insert(0, {str(here)!r}); "
-        "import test_lagrangian_bb_hook as t; t._hook_runs_on_the_rust_engine_soundly()"
-    )
-    env = dict(os.environ, DISCOPT_MILP_FEAS_JUMP="0")
-    p = subprocess.run(
-        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=240
-    )
-    assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-4000:]
-    assert "HOOK-CHECKS-OK" in p.stdout, p.stdout[-2000:]
-
-
-def _hook_runs_on_the_rust_engine_soundly():
     def build():
         # The 11-column instance above closes at the engine's root; this size branches
         # (measured: 7 nodes with root cuts off).
@@ -332,4 +308,3 @@ def _hook_runs_on_the_rust_engine_soundly():
     assert st.get("lagrangian/node_bound_raised", 0) > 0, st
     assert "lagrangian/node_bound_calls" not in (off.solver_stats or {})
     assert on.node_count <= off.node_count, (on.node_count, off.node_count)
-    print("HOOK-CHECKS-OK")

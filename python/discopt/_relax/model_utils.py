@@ -8,13 +8,19 @@ from discopt.modeling.core import Model, VarType
 
 
 def flat_variable_bounds(model: Model) -> tuple[np.ndarray, np.ndarray]:
-    """Return flattened lower and upper bounds for all model variables."""
-    lbs: list[float] = []
-    ubs: list[float] = []
-    for v in model._variables:
-        lbs.extend(np.asarray(v.lb, dtype=np.float64).ravel().tolist())
-        ubs.extend(np.asarray(v.ub, dtype=np.float64).ravel().tolist())
-    return np.array(lbs, dtype=np.float64), np.array(ubs, dtype=np.float64)
+    """Return flattened lower and upper bounds for all model variables.
+
+    Each variable contributes its stored ``lb``/``ub`` raveled as is (no
+    broadcasting), and the result is always a fresh array the caller may write.
+    (#2706: this used to round-trip every bound through a Python list; it is called
+    several times per solve, and on a 1,950-column LP that was ~0.15 ms a call.)
+    """
+    variables = model._variables
+    if not variables:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+    lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in variables])
+    ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in variables])
+    return lb, ub
 
 
 def binary_flat_cols(model: Model) -> frozenset[int]:

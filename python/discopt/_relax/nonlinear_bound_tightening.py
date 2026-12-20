@@ -14,7 +14,7 @@ import math
 import operator
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Callable, NoReturn, Optional, Sequence, TypeVar
 
@@ -100,6 +100,10 @@ class FlatVariableMetadata:
 
     base_offsets: dict[int, int]
     flat_var_types: tuple[VarType, ...]
+    #: ``flat_var_types[j] in (INTEGER, BINARY)`` as a read-only bool array, built
+    #: once per model (#2706: the per-call generator over every column cost a third
+    #: of the whole pass on a 1,950-column LP, and the pass runs per B&B node).
+    is_integer: np.ndarray = field(compare=False, repr=False)
 
     def scalar_flat_index(self, expr) -> Optional[int]:
         """Return the flat scalar index for a scalar variable expression."""
@@ -141,12 +145,22 @@ def build_flat_variable_metadata(model: Model) -> FlatVariableMetadata:
     """Build flat-variable indexing metadata for a model."""
     base_offsets: dict[int, int] = {}
     flat_var_types: list[VarType] = []
+    is_int_parts: list[np.ndarray] = []
     offset = 0
     for var in model._variables:
         base_offsets[id(var)] = offset
         flat_var_types.extend([var.var_type] * var.size)
+        is_int_parts.append(
+            np.full(var.size, var.var_type in (VarType.INTEGER, VarType.BINARY), dtype=bool)
+        )
         offset += var.size
-    return FlatVariableMetadata(base_offsets=base_offsets, flat_var_types=tuple(flat_var_types))
+    is_integer = np.concatenate(is_int_parts) if is_int_parts else np.zeros(0, dtype=bool)
+    is_integer.setflags(write=False)
+    return FlatVariableMetadata(
+        base_offsets=base_offsets,
+        flat_var_types=tuple(flat_var_types),
+        is_integer=is_integer,
+    )
 
 
 def _model_structural_token(model: Model) -> tuple[int, int, int, int]:
@@ -4985,6 +4999,19 @@ DEFAULT_NONLINEAR_BOUND_RULES: tuple[NonlinearBoundTighteningRule, ...] = (
 )
 
 
+def _same_bits(a: np.ndarray, b: np.ndarray) -> bool:
+    """True when two float64 arrays are identical bit for bit (so ``-0.0 != 0.0``
+    and a NaN equals the same NaN), which is what makes ``np.maximum(a, b)`` equal
+    ``a`` exactly."""
+    return (
+        a.shape == b.shape
+        and a.dtype == b.dtype == np.float64
+        and np.array_equal(
+            np.ascontiguousarray(a).view(np.int64), np.ascontiguousarray(b).view(np.int64)
+        )
+    )
+
+
 def _snap_tolerant_crossovers(lb: np.ndarray, ub: np.ndarray) -> None:
     """Collapse sub-tolerance ``lb > ub`` crossovers to a degenerate box in place.
 
@@ -5080,11 +5107,7 @@ def tighten_nonlinear_bounds(
     # tighten, so with no row to tighten (``x`` integer in [1.2, 1.8], no constraints)
     # nothing saw it, and the Rust MILP route raised on the clipped non-integer point.
     # The 1e-5 slack is the integrality tolerance, so no tolerance-feasible point is cut.
-    is_int = np.fromiter(
-        (t in (VarType.INTEGER, VarType.BINARY) for t in metadata.flat_var_types),
-        dtype=bool,
-        count=len(metadata.flat_var_types),
-    )
+    is_int = metadata.is_integer
     if is_int.shape == tightened_lb.shape and is_int.any():
         with np.errstate(invalid="ignore"):
             no_integer = is_int & (
@@ -5154,6 +5177,22 @@ def tighten_nonlinear_bounds(
 
             cand_lb_arr = np.asarray(cand_lb, dtype=np.float64)
             cand_ub_arr = np.asarray(cand_ub, dtype=np.float64)
+            # #2706: a rule that does not apply returns the box it was given. Then
+            # the intersection below is that box, bit for bit, and the box already
+            # passed the emptiness test and the snap (both ran on it when it was
+            # produced, and the snap leaves nothing for either to act on), so every
+            # step below is a no-op: skip them. Compared bitwise, and against the
+            # untouched ``tightened_*`` as well as the copies the rule received, so a
+            # rule that edits its input in place still takes the full path. Measured:
+            # 16 non-applying rules cost 1.36 ms on a 1,950-column LP, 0.11 ms of it
+            # in the rules.
+            if (
+                _same_bits(cand_lb_arr, tightened_lb)
+                and _same_bits(cand_ub_arr, tightened_ub)
+                and _same_bits(prev_lb, tightened_lb)
+                and _same_bits(prev_ub, tightened_ub)
+            ):
+                continue
             tightened_lb = np.maximum(prev_lb, cand_lb_arr)
             tightened_ub = np.minimum(prev_ub, cand_ub_arr)
             empty_indices = np.flatnonzero(
