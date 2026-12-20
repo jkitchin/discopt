@@ -1521,9 +1521,17 @@ fn proof_row_from_dual(
 }
 
 /// Cut rows the search's LP may carry at once, beyond the root's: bounds the per-LP
-/// cost (the falsified 1d-5 fold doubled it with unmanaged rows).
-fn search_cut_cap(base_rows: usize) -> usize {
-    base_rows.max(100)
+/// cost of discopt's per-node GMI (the falsified 1d-5 fold doubled it with unmanaged
+/// rows). Under `DISCOPT_HIGHS_SEARCH_SEPA` (`hsep_separation`) there is no cap: HiGHS's
+/// `separationRound` bounds the LP by ageing alone (`performAging(true)` after each
+/// `resolveLp`), and with the cap the search LP sat at it and later rounds added
+/// nothing (#2674, enlight_hard: 1,270 nodes uncapped vs 4,036 capped; HiGHS 1,023).
+fn search_cut_cap(base_rows: usize, hsep_separation: bool) -> usize {
+    if hsep_separation {
+        usize::MAX
+    } else {
+        base_rows.max(100)
+    }
 }
 
 /// The row update of HiGHS `performAging(deleteRows)` (`HighsLpRelaxation.cpp:
@@ -2025,7 +2033,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         let base = self.ctx;
         let n0 = base.n_w;
         let lp = self.lp.get_or_insert_with(|| SearchLp::from_base(base));
-        let room = search_cut_cap(base.m_w).saturating_sub(lp.rows.len());
+        let room = search_cut_cap(base.m_w, self.hsep.is_some()).saturating_sub(lp.rows.len());
         let mut add: Vec<GomoryCut> = Vec::new();
         let mut released: Vec<i32> = Vec::new();
         let mut refused: Vec<i32> = Vec::new();
@@ -2256,6 +2264,14 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         self.resolved_untrusted = true;
         if let NodeLpVerdict::Bound { .. } = nl.verdict {
             self.resolved_untrusted = false;
+            // The duals below are the resolve's, on the LP with this round's rows:
+            // HiGHS's `performAging(true)` after `resolveLp` (`HighsSeparation.cpp`,
+            // `separationRound`) ages on them. Appending the rows cleared the flag
+            // (`clear_lp_caches`), and nothing set it again, so the ageing below
+            // returned at once: no row was ever deleted, and once the search LP
+            // reached `search_cut_cap` every later round added nothing (#2674,
+            // enlight_hard: 357 of 380 rounds).
+            self.dual_fresh = true;
             self.eval.basis = Some(nl.sol.basis.clone());
             self.eval.redcost = Some(super::highs_eval::structural_redcost(&ctx, &nl));
             self.eval.last_dual = Some(nl.rc_dual().to_vec());

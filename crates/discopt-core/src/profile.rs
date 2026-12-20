@@ -148,6 +148,11 @@ timed_phases!(
     // #2107: the aggregated c-MIR separator in the root cut loop.
     SepCmir,
     SepGomory,
+    // #2674: the HiGHS separation round's separators, inside `SepCmir`.
+    SepHsClique,
+    SepHsTableau,
+    SepHsPath,
+    SepHsModk,
     Augment,
     DiveRepair,
     // D2 sub-MIP heuristic (`DISCOPT_MILP_SUBMIP`).

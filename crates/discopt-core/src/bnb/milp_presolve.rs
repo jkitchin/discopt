@@ -186,6 +186,9 @@ pub struct PresolveStats {
     pub dominated_pairs: usize,
     /// Of those, dominations admitted by relaxing a row (`Work::dom_row_ok`).
     pub dominated_pairs_relaxed: usize,
+    /// Aggregations refused because a column the implied-free test reads has crossed
+    /// effective bounds (`Work::crossed_eff_bounds`).
+    pub agg_crossed_refused: usize,
     /// Parallel columns merged.
     pub parallel_cols: usize,
     /// Continuous columns marked integral because an equality row implies it
@@ -895,6 +898,9 @@ struct Work {
     is_int: Vec<bool>,
     /// Original-index columns marked integral by `detect_implied_integers`.
     implied_int: Vec<usize>,
+    /// Which stat counted each `implied_int` entry, so a marked column a later rule
+    /// removes comes off the right count.
+    implied_int_src: Vec<ImplIntSrc>,
     col_alive: Vec<bool>,
     /// Implied lower/upper bounds of continuous columns with the row implying them
     /// (HiGHS `implColLower/Upper` + source). Never written into `l/u`: they only feed
@@ -1028,6 +1034,7 @@ impl Work {
             u: f.u.clone(),
             is_int: f.is_int.clone(),
             implied_int: Vec::new(),
+            implied_int_src: Vec::new(),
             col_alive: vec![true; f.n],
             impl_l: vec![(-INF, usize::MAX); f.n],
             impl_u: vec![(INF, usize::MAX); f.n],
@@ -1549,6 +1556,7 @@ impl Work {
                 (self.l[jc], self.u[jc]) = (l, u);
                 self.is_int[jc] = true;
                 self.implied_int.push(jc);
+                self.implied_int_src.push(ImplIntSrc::EqGcd);
                 self.stats.eq_implied_int += 1;
                 self.eq_gcd_done[r] = true;
                 changed = true;
@@ -3221,6 +3229,17 @@ impl Work {
                     }
                 }
             }
+            // The implied-free verdict reads the other columns' bounds tightened by their
+            // implied bounds. A column whose implied bound crosses its own bound (an
+            // implied `x_k <= 0` from one row, then a forcing row fixing `x_k = 1`) proves
+            // the problem infeasible, and the verdict read off its empty range means
+            // nothing: measured (#2674), it let a fixed column be substituted out, its
+            // bound lost, and an infeasible MILP presolved to a feasible empty problem
+            // (`crossed_implied_bounds_block_aggregation`). Refuse the substitution.
+            if self.crossed_eff_bounds(s) {
+                self.stats.agg_crossed_refused += 1;
+                continue;
+            }
             // Fill-in: new entries in the other rows of x_s, i.e. the columns of row r
             // other than x_s missing from row q (HiGHS `countFillin`). Counted against a
             // mark of row r's columns, so a row costs its length, not the product of the
@@ -3361,8 +3380,16 @@ impl Work {
     /// counts as integer only original and primal-detected columns, never another
     /// dual-detected one (HiGHS counts all), so no two dual-detected columns share a
     /// row and each interval argument stands alone. And integrality is tested at
-    /// `1e-12` relative, not HiGHS's feasibility tolerance. It runs after the last
-    /// pass, so no later rule rewrites the rows a dual detection relied on.
+    /// `1e-12` relative, not HiGHS's feasibility tolerance.
+    ///
+    /// It runs after the last pass and, under `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT`, also
+    /// before every pass, as HiGHS converts implied integers in `colPresolve` well before
+    /// `dominatedColumns`. Earlier and repeated calls stay sound: a mark replaces the
+    /// problem `P` with `P` restricted to `x_s` integral, whose optimal value is `P`'s at
+    /// that moment (the argument above, on the current rows), and every later reduction
+    /// is a valid reduction of the restricted problem. A later call argues on that
+    /// problem, where the earlier marks are integer columns, so it may count them (the
+    /// one-call rule above concerns marks made together, not in sequence).
     fn detect_implied_integers(&mut self) {
         let integral = |v: f64| (v - v.round()).abs() <= 1e-12 * v.abs().max(1.0);
         loop {
@@ -3390,6 +3417,7 @@ impl Work {
                 self.u[s] = up;
                 self.is_int[s] = true;
                 self.implied_int.push(s);
+                self.implied_int_src.push(ImplIntSrc::Primal);
                 self.stats.implied_int_primal += 1;
                 changed = true;
             }
@@ -3432,6 +3460,7 @@ impl Work {
                 self.u[s] = self.u[s].round();
                 self.is_int[s] = true;
                 self.implied_int.push(s);
+                self.implied_int_src.push(ImplIntSrc::Dual);
                 self.stats.implied_int_dual += 1;
             }
         }
@@ -3521,6 +3550,22 @@ impl Work {
         let tu = self.tol(self.u[s]);
         (self.l[s].is_finite() && (il < self.l[s] - tl || il.is_nan()))
             || (self.u[s].is_finite() && (iu > self.u[s] + tu || iu.is_nan()))
+    }
+
+    /// Whether some column sharing an alive row with `x_s` has effective bounds (its
+    /// own, tightened by its implied bounds from other rows, as the implied-free test
+    /// reads them) that cross: the problem is then infeasible.
+    fn crossed_eff_bounds(&self, s: usize) -> bool {
+        self.col_rows[s].iter().any(|&q| {
+            self.row_alive[q]
+                && self.rows[q].0.iter().any(|&k| {
+                    if k == s {
+                        return false;
+                    }
+                    let (lk, uk) = self.eff_bounds(q, k);
+                    lk > uk + self.tol(uk)
+                })
+        })
     }
 
     /// The effective bounds the implied-free test uses for column `k` in row `q`.
@@ -6912,6 +6957,8 @@ thread_local! {
     pub(crate) static VAR_BOUND_AGG_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_ENUMERATION`.
     static ENUMERATION_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test override of `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT`.
+    static EARLY_IMPLINT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test override of `DISCOPT_MILP_PRESOLVE_PROBING_REPEAT`.
     static PROBING_REPEAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -7106,6 +7153,34 @@ fn presolve_var_bound_agg_enabled() -> bool {
     }
 }
 
+/// The rule that marked an implied-integer column (`Work::implied_int_src`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImplIntSrc {
+    EqGcd,
+    Primal,
+    Dual,
+}
+
+/// `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT` (#2674; default OFF until its section 5
+/// panel): implied-integer detection (`Work::detect_implied_integers`) before every
+/// presolve pass as well as after the last, as HiGHS converts implied integers in
+/// `colPresolve` (initial sweep and each column's presolve), before `dominatedColumns`.
+/// Without it, a continuous column that only becomes integral at the end is a
+/// continuous partner to the dominated-column pairs, which skip integer/continuous
+/// pairs (HiGHS `varsHaveSameType`). Entry evidence: on chimera_mis-01's reduced model
+/// HiGHS fixes 1,100 columns by predictive bound analysis on binary / implied-integer
+/// pairs (e.g. `y >= x0 + x4 - 1`, `c_y > 0`: `y = 0`), where ours fixes none.
+fn presolve_early_implint_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT") {
+        Err(_) => false,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" | "" => false,
+            other => panic!("DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT={other:?}: expected 0 or 1"),
+        },
+    }
+}
+
 /// `DISCOPT_MILP_PRESOLVE_ENUMERATION` (default ON since its section 5 panel, 2026-12-06;
 /// `=0` opt-out): HiGHS's
 /// `enumerateSolutions` (`Prober::presolve_enumeration`) before each presolve probing
@@ -7222,9 +7297,16 @@ fn presolve_impl(
     let mut try_probing = probing;
     // HiGHS `dependentEquationsCalled`.
     let mut domcol_after_probing = false;
+    let early_implint = implied_int
+        && EARLY_IMPLINT_TEST
+            .with(|t| t.get())
+            .unwrap_or_else(presolve_early_implint_enabled);
     while !w.infeasible && w.stats.passes < max_passes && !w.out_of_time() {
         w.stats.passes += 1;
         let (r0, c0) = alive(&w);
+        if early_implint {
+            w.detect_implied_integers();
+        }
         let mut changed = w.pass();
         // HiGHS: Fourier-Motzkin once, after the first fast presolve loop.
         if w.fm_on
@@ -7331,9 +7413,19 @@ fn presolve_impl(
     // Detection runs after the last pass, so every marked column is still alive.
     // Detection runs after the last pass, so its columns are alive; `eq_gcd` marks
     // columns mid-presolve, and a later rule may remove them.
-    let dead = w.implied_int.iter().filter(|&&j| !w.col_alive[j]).count();
-    assert!(dead <= w.stats.eq_implied_int);
-    w.stats.eq_implied_int -= dead;
+    debug_assert_eq!(w.implied_int.len(), w.implied_int_src.len());
+    for (&j, &src) in w.implied_int.iter().zip(&w.implied_int_src) {
+        if w.col_alive[j] {
+            continue;
+        }
+        let n = match src {
+            ImplIntSrc::EqGcd => &mut w.stats.eq_implied_int,
+            ImplIntSrc::Primal => &mut w.stats.implied_int_primal,
+            ImplIntSrc::Dual => &mut w.stats.implied_int_dual,
+        };
+        assert!(*n > 0, "implied-integer count out of step");
+        *n -= 1;
+    }
     let mut implied_int_cols: Vec<usize> = w
         .implied_int
         .iter()
@@ -11630,6 +11722,268 @@ mod tests {
 
     #[test]
     fn implied_integer_marking_preserves_the_optimum() {
+        implied_integer_marking_case(false, 200, 200);
+    }
+
+    /// The same exact-optimum check with `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT` on: the
+    /// marking runs before every pass, so the rules after it see the column as an
+    /// integer (#2674). More cases are then solved outright by those rules, hence the
+    /// lower floor on the cases checked against a reduced problem.
+    #[test]
+    fn early_implied_integer_marking_preserves_the_optimum() {
+        // Early marking lets more columns fold away before they could be listed.
+        implied_integer_marking_case(true, 100, 100);
+    }
+
+    /// Exact minimum of a row form with at most two continuous columns, all of them
+    /// with finite bounds: every integer assignment, then the continuous LP by its
+    /// vertices (each pair of the lines `a h = side` and `h_i = bound`, solved and
+    /// kept when feasible; a bounded nonempty polygon attains its minimum at one).
+    fn exact_min_mixed(f: &RowForm) -> Option<f64> {
+        let cont: Vec<usize> = (0..f.n).filter(|&j| !f.is_int[j]).collect();
+        assert!(cont.len() <= 2 && cont.iter().all(|&h| f.l[h].is_finite() && f.u[h].is_finite()));
+        let ints: Vec<usize> = (0..f.n).filter(|&j| f.is_int[j]).collect();
+        let mut x: Vec<f64> = f.l.clone();
+        let mut best: Option<f64> = None;
+        loop {
+            // Lines over the continuous columns: (coefficients, value).
+            let mut lines: Vec<(Vec<f64>, f64)> = Vec::new();
+            let mut cons: Vec<(Vec<f64>, f64, f64)> = Vec::new();
+            let mut ok = true;
+            for (r, (ri, rv)) in f.rows.iter().enumerate() {
+                let mut a = vec![0.0; cont.len()];
+                let mut sint = 0.0;
+                for (&j, &v) in ri.iter().zip(rv) {
+                    match cont.iter().position(|&h| h == j) {
+                        Some(p) => a[p] += v,
+                        None => sint += v * x[j],
+                    }
+                }
+                let (lo, up) = (f.lo[r] - sint, f.up[r] - sint);
+                if a.iter().all(|&v| v == 0.0) {
+                    ok &= 0.0 >= lo - 1e-9 && 0.0 <= up + 1e-9;
+                    continue;
+                }
+                for side in [lo, up] {
+                    if side.is_finite() {
+                        lines.push((a.clone(), side));
+                    }
+                }
+                cons.push((a, lo, up));
+            }
+            if ok {
+                for (p, &h) in cont.iter().enumerate() {
+                    for b in [f.l[h], f.u[h]] {
+                        let mut a = vec![0.0; cont.len()];
+                        a[p] = 1.0;
+                        lines.push((a, b));
+                    }
+                }
+                let feasible = |y: &[f64]| {
+                    cont.iter().enumerate().all(|(p, &h)| {
+                        y[p] >= f.l[h] - 1e-9 && y[p] <= f.u[h] + 1e-9
+                    }) && cons.iter().all(|(a, lo, up)| {
+                        let v: f64 = a.iter().zip(y).map(|(a, y)| a * y).sum();
+                        v >= lo - 1e-9 && v <= up + 1e-9
+                    })
+                };
+                let mut cands: Vec<Vec<f64>> = Vec::new();
+                match cont.len() {
+                    0 => cands.push(Vec::new()),
+                    1 => cands.extend(lines.iter().map(|(a, b)| vec![b / a[0]])),
+                    _ => {
+                        for i in 0..lines.len() {
+                            for k in i + 1..lines.len() {
+                                let ((a, b), (c, d)) = (&lines[i], &lines[k]);
+                                let det = a[0] * c[1] - a[1] * c[0];
+                                if det.abs() < 1e-12 {
+                                    continue;
+                                }
+                                cands.push(vec![
+                                    (b * c[1] - a[1] * d) / det,
+                                    (a[0] * d - b * c[0]) / det,
+                                ]);
+                            }
+                        }
+                    }
+                }
+                for y in cands.iter().filter(|y| feasible(y)) {
+                    let v: f64 = ints.iter().map(|&j| f.c[j] * x[j]).sum::<f64>()
+                        + cont.iter().zip(y).map(|(&h, y)| f.c[h] * y).sum::<f64>();
+                    if best.is_none_or(|b| v < b - 1e-9) {
+                        best = Some(v);
+                    }
+                }
+            }
+            let mut k = 0;
+            while k < ints.len() {
+                let j = ints[k];
+                x[j] += 1.0;
+                if x[j] <= f.u[j] {
+                    break;
+                }
+                x[j] = f.l[j];
+                k += 1;
+            }
+            if k == ints.len() {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Random programs with two continuous columns that share rows (so a later pass's
+    /// dual marking can count an earlier mark as an integer) and AND rows
+    /// `h >= x_a + x_b - 1` over binaries (the chimera structure whose binary /
+    /// implied-integer dominated pairs `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT` opens), each
+    /// reduced problem against the exact optimum (`exact_min_mixed`). Returns
+    /// `(checked, marked, dominated pairs, violations)`; a violation is `(case index,
+    /// tightens, description)` for a reduced problem whose optimum or feasibility differs
+    /// from the original's. `tightens` is a reduced problem that cuts the optimum off
+    /// (declared infeasible, or a higher optimum); otherwise it is a relaxation.
+    fn two_continuous_census(
+        early: bool,
+        seed: u64,
+        cases: usize,
+    ) -> (usize, usize, usize, Vec<(usize, bool, String)>) {
+        EARLY_IMPLINT_TEST.with(|t| t.set(Some(early)));
+        let mut r = Lcg(seed);
+        let (mut checked, mut marked, mut dom) = (0usize, 0usize, 0usize);
+        let mut bad: Vec<(usize, bool, String)> = Vec::new();
+        for case in 0..cases {
+            let ni = r.int(2, 4) as usize;
+            let n = ni + 2;
+            let mut l: Vec<f64> = vec![0.0; n];
+            let mut u: Vec<f64> = vec![1.0; n];
+            for j in 0..ni {
+                if r.int(0, 3) == 0 {
+                    l[j] = r.int(-1, 0) as f64;
+                    u[j] = l[j] + r.int(1, 2) as f64;
+                }
+            }
+            for h in ni..n {
+                l[h] = r.int(-1, 0) as f64;
+                u[h] = l[h] + r.int(1, 3) as f64 + if r.int(0, 5) == 0 { 0.5 } else { 0.0 };
+            }
+            let c: Vec<f64> = (0..n).map(|_| r.int(-4, 4) as f64 * 0.2).collect();
+            let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..r.int(1, 4) {
+                let (mut ri, mut rv) = (Vec::new(), Vec::new());
+                if r.int(0, 1) == 0 {
+                    // AND row: h - x_a - x_b >= -1.
+                    let h = ni + r.int(0, 1) as usize;
+                    let a = r.int(0, ni as i64 - 1) as usize;
+                    let b = (a + 1 + r.int(0, ni as i64 - 2) as usize) % ni;
+                    ri.extend([h, a, b]);
+                    rv.extend([1.0, -1.0, -1.0]);
+                    if r.int(0, 2) == 0 {
+                        // Sometimes the other continuous column too.
+                        ri.push(2 * ni + 1 - h);
+                        rv.push([1.0, -1.0, 2.0][r.int(0, 2) as usize]);
+                    }
+                    rows.push((ri, rv));
+                    lo.push(-1.0);
+                    up.push(INF);
+                    continue;
+                }
+                for j in 0..n {
+                    if r.int(0, 2) > 0 {
+                        let v = [1.0, -1.0, 2.0, -2.0, 0.5][r.int(0, 4) as usize];
+                        ri.push(j);
+                        rv.push(v);
+                    }
+                }
+                if ri.is_empty() {
+                    continue;
+                }
+                let base = r.int(-3, 3) as f64 + if r.int(0, 5) == 0 { 0.5 } else { 0.0 };
+                let (a, b) = match r.int(0, 2) {
+                    0 => (base, base),
+                    1 => (-INF, base),
+                    _ => (base, INF),
+                };
+                rows.push((ri, rv));
+                lo.push(a);
+                up.push(b);
+            }
+            let mut is_int = vec![true; n];
+            is_int[ni] = false;
+            is_int[ni + 1] = false;
+            let f = RowForm {
+                n,
+                rows,
+                lo,
+                up,
+                c,
+                l,
+                u,
+                is_int,
+            };
+            let want = exact_min_mixed(&f);
+            let p = presolve_opts(&f, 1e-9, 20, true, false);
+            if p.infeasible {
+                if want.is_some() {
+                    bad.push((case, true, format!("feasible declared infeasible: {f:?}")));
+                }
+                continue;
+            }
+            marked += p.stats.implied_int_primal + p.stats.implied_int_dual;
+            dom += p.stats.dominated_pairs;
+            if p.form.is_int.iter().filter(|&&b| !b).count() > 2
+                || (0..p.form.n).any(|j| {
+                    !p.form.is_int[j] && !(p.form.l[j].is_finite() && p.form.u[j].is_finite())
+                })
+            {
+                continue;
+            }
+            checked += 1;
+            match (want, exact_min_mixed(&p.form)) {
+                (None, None) => {}
+                (Some(wv), Some(gv)) if (wv - (gv + p.offset)).abs() <= 1e-7 => {}
+                (w, g) => {
+                    let g = g.map(|g| g + p.offset);
+                    let tightens = match (w, g) {
+                        (Some(_), None) => true,
+                        (Some(wv), Some(gv)) => gv > wv,
+                        _ => false,
+                    };
+                    bad.push((case, tightens, format!("original {w:?} reduced {g:?} for {f:?}")));
+                }
+            }
+        }
+        EARLY_IMPLINT_TEST.with(|t| t.set(None));
+        (checked, marked, dom, bad)
+    }
+
+    /// `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT` (#2674) on the two-continuous census: neither
+    /// arm ever cuts the optimum off, and the flag adds no relaxation the default presolve
+    /// does not already make on the same case. The default's relaxations (6 of 4,514
+    /// checked at seed 2674, all an aggregation that loses a column bound) are within the
+    /// aggregator's documented contract: `solve_presolved` re-verifies the postsolved
+    /// point and falls back to the original problem. `XSEED` reseeds.
+    #[test]
+    fn early_implied_integers_with_two_continuous_columns_preserve_the_optimum() {
+        let seed = std::env::var("XSEED").ok().and_then(|v| v.parse().ok()).unwrap_or(2674);
+        let (c0, m0, d0, bad0) = two_continuous_census(false, seed, 6000);
+        let (c1, m1, d1, bad1) = two_continuous_census(true, seed, 6000);
+        eprintln!(
+            "two-continuous census: off checked {c0} marked {m0} dominated {d0} bad {}; \
+             on checked {c1} marked {m1} dominated {d1} bad {}",
+            bad0.len(),
+            bad1.len()
+        );
+        assert!(c1 > 3000 && m1 > 10 && d1 > 1000, "probe fired too little");
+        for (_, tightens, msg) in bad0.iter().chain(&bad1) {
+            assert!(!tightens, "presolve cut the optimum off: {msg}");
+        }
+        let off: std::collections::HashSet<usize> = bad0.iter().map(|b| b.0).collect();
+        for (case, _, msg) in &bad1 {
+            assert!(off.contains(case), "the flag adds a relaxation: {msg}");
+        }
+    }
+
+    fn implied_integer_marking_case(early: bool, checked_floor: usize, listed_floor: usize) {
+        EARLY_IMPLINT_TEST.with(|t| t.set(Some(early)));
         pin_graduated_2026_12_06(Some(false), true);
         // The equation transforms mark implied integers of their own (and the
         // single-row steps remove rows first); off here, this test counts the
@@ -11769,11 +12123,12 @@ mod tests {
                 && refused > 300
                 // 237 since forcing columns, dual-implied equations and repeated probing
                 // became default (2026-12-05): they solve more cases outright.
-                && checked > 200
-                && listed > 200,
+                && checked > checked_floor
+                && listed > listed_floor,
             "probe fired too little: primal {primal} dual {dual} refused {refused} checked {checked}"
         );
         pin_graduated_2026_12_06(None, true);
+        EARLY_IMPLINT_TEST.with(|t| t.set(None));
     }
 
     /// Presolve on integer programs with FRACTIONAL row coefficients (thirds): the

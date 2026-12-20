@@ -1082,6 +1082,7 @@ impl RootSeparation {
             self.cliques = Some((table, cbox));
         }
         if let Some((table, cbox)) = self.cliques.as_mut() {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::SepHsClique);
             if !cbox.infeasible {
                 // `HighsSeparation::separationRound`: the clique separator runs before
                 // the LP separators, into the same pool (`addCut(..., integral=true)`).
@@ -1125,6 +1126,7 @@ impl RootSeparation {
             }
         }
         {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::SepHsTableau);
             self.tableau.num_calls += 1;
             let seed = self.random_seed as i64 + self.lp_iterations + self.pool.num_cuts();
             let mut sink = PoolSink {
@@ -1145,6 +1147,7 @@ impl RootSeparation {
             }
         }
         {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::SepHsPath);
             self.path.num_calls += 1;
             let seed = self.random_seed as i64 + self.lp_iterations + self.pool.num_cuts();
             let mut sink = PoolSink {
@@ -1165,6 +1168,7 @@ impl RootSeparation {
             }
         }
         if modk_enabled() {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::SepHsModk);
             let seed = self.random_seed as i64 + self.lp_iterations + self.pool.num_cuts();
             let mut sink = PoolSink {
                 pool: &mut self.pool,
