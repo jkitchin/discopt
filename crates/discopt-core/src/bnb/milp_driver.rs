@@ -5235,8 +5235,15 @@ fn try_rens_highs(
 ) -> Option<(Vec<f64>, f64)> {
     // HiGHS's `upper_limit` (`solveSubMip`'s objective bound) is the incumbent value
     // whether this call is RENS or RINS. `inc` selects RINS (a point to fix towards);
-    // RENS is called without it, which dropped the cutoff until #2674.
-    let upper_limit = cutoff_min(upper_limit, inc.map(|(_, v)| v));
+    // RENS is called without it, which dropped the cutoff until #2674. Inside a
+    // sub-MIP HiGHS's `upper_limit` is also bounded by the sub-MIP's own
+    // `objective_bound` (our `objective_cutoff`): without it a nested RENS hunted for
+    // points below its local incumbent (156 on edgecross20-040) that its parent,
+    // limited to 73, could only discard.
+    let upper_limit = cutoff_min(
+        cutoff_min(upper_limit, inc.map(|(_, v)| v)),
+        opts.objective_cutoff,
+    );
     // A deadline-bounded heuristic: how far it gets depends on the clock, so the DSE
     // weights it stores must not reach the solves after it (`DseCarryScope`).
     let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
@@ -5665,8 +5672,8 @@ fn try_rens_highs(
             eprintln!(
             "RENS sub status={:?} obj={:e} bound={:e} nodes={} budget_s={:.2} took_s={:.2} inc={:?} lp_iters={} m={} n={}",
             res.status,
-            res.obj + obj_const,
-            res.bound + obj_const,
+            res.obj,
+            res.bound,
             res.nodes,
             budget,
             t0.elapsed().as_secs_f64(),
@@ -5684,9 +5691,7 @@ fn try_rens_highs(
         // limit), so it can finish `Optimal` above the limit instead (#2674:
         // maxcsp-geo50-20-d4-75-36's first RENS ended "Optimal 18" against a limit of 1
         // and never retried; HiGHS retried twice and found 0).
-        let limit_infeasible = submip_cutoff_enabled()
-            && res.status == MilpStatus::Optimal
-            && upper_limit.is_some_and(|w| res.obj + obj_const >= w - 1e-9 * (1.0 + w.abs()));
+        let limit_infeasible = submip_cutoff_enabled() && rens_limit_infeasible(&res, upper_limit);
         if limit_infeasible {
             crate::profile::incr(crate::profile::Ctr::SubMipRensLimitInfeasible);
         }
@@ -5948,6 +5953,17 @@ fn try_root_reduced_cost(
     }
     crate::profile::incr(crate::profile::Ctr::RootRcImproved);
     Some((sx, v))
+}
+
+/// Whether a sub-MIP that finished `Optimal` found nothing below `upper_limit`, which
+/// HiGHS's sub-MIP (run with `objective_bound = upper_limit`) reports as infeasible.
+/// Both sides are the full objective: [`MilpResult::obj`] already holds `obj_const`.
+/// #2674: adding `obj_const` again discarded every improving point within the constant
+/// of the limit as "limit-infeasible" (edgecross20-040's constant is ~460, so every
+/// RENS point was dropped and the dive retried, costing seconds of the search).
+fn rens_limit_infeasible(res: &MilpResult, upper_limit: Option<f64>) -> bool {
+    res.status == MilpStatus::Optimal
+        && upper_limit.is_some_and(|w| res.obj >= w - 1e-9 * (1.0 + w.abs()))
 }
 
 /// Whether a RENS/RINS sub-MIP failed the way `solveSubMip` reports as failure, which
@@ -19385,6 +19401,51 @@ mod tests {
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
+    }
+
+    /// #2674: a sub-MIP's `obj` is the full objective, `obj_const` included, so the
+    /// RENS limit test compares it to the upper limit as it is. A knapsack with
+    /// optimum -22 under a constant of 460 ends at 438: below a limit of 440 it is an
+    /// improving point, at a limit of 438 it is not. The test before the fix added the
+    /// constant again (898 >= 440) and threw the improving point away.
+    #[test]
+    fn rens_limit_test_reads_the_full_objective_2674() {
+        let w = [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        let (ns, m) = (w.len(), 1usize);
+        let n = ns + m;
+        let mut a = w.to_vec();
+        a.push(1.0);
+        let mut c: Vec<f64> = w.iter().map(|v| -(v + 0.5)).collect();
+        c.push(0.0);
+        let l = vec![0.0; n];
+        let mut u = vec![1.0; ns];
+        u.push(INF);
+        let lp = LpView {
+            a: &a,
+            m,
+            n,
+            c: &c,
+            l: &l,
+            u: &u,
+        };
+        let b = [20.0];
+        let o = opts(ns, (0..ns).collect());
+        let r = solve_milp(&lp, &b, 460.0, &o);
+        assert_eq!(r.status, MilpStatus::Optimal);
+        assert!(
+            (r.obj - 438.0).abs() <= 1e-9,
+            "obj holds obj_const: {}",
+            r.obj
+        );
+        assert!(
+            !rens_limit_infeasible(&r, Some(440.0)),
+            "438 improves on 440"
+        );
+        assert!(!rens_limit_infeasible(&r, None));
+        assert!(
+            rens_limit_infeasible(&r, Some(438.0)),
+            "438 does not improve on 438"
+        );
     }
 
     /// A solve whose budget is already spent when the search starts skips the pre-root
