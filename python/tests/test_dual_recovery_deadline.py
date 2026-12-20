@@ -95,7 +95,10 @@ def test_miqp_route_wall_time_includes_dual_recovery(monkeypatch):
     assert rec, "dual recovery did not run"
     assert res.status == "optimal"
     assert res.wall_time >= SLEEP
-    assert res.python_time + res.rust_time + res.jax_time == pytest.approx(res.wall_time, abs=1e-6)
+    # rust_time and python_time partition the wall; jax_time is a subset of
+    # python_time (discopt._timing), so it is not added a second time.
+    assert res.python_time + res.rust_time == pytest.approx(res.wall_time, abs=1e-6)
+    assert res.jax_time <= res.python_time + 1e-9
 
 
 def test_post_solve_guards_are_billed_to_wall_time(monkeypatch):

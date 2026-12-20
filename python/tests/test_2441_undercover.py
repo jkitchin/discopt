@@ -289,6 +289,10 @@ class TestAdversarial:
             return res
 
         monkeypatch.setattr(ms, "solve_milp", liar)
+        # The seam's engine list (#2492): the liar whichever engine the switch names.
+        import discopt._relax.undercover as uc
+
+        monkeypatch.setattr(uc, "_sub_mip_solvers", lambda: (("liar", liar),))
         r = heuristics.undercover(_toy(), post_nlp=False)
         assert calls["n"] >= 1
         assert r.status != "found"

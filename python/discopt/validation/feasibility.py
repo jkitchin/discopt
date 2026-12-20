@@ -840,17 +840,21 @@ def screen_jacobian(evaluator, x_flat: np.ndarray):
     the same matrix (see ``TapeNLPEvaluator.evaluate_sparse_jacobian``: its
     structure is the tape's exact COO, so it is *exactly* the dense matrix).
 
-    Only the tape evaluator is asked. The legacy JAX evaluator's sparse form can
+    Only an evaluator declaring ``sparse_jacobian_is_exact`` is asked: the tape,
+    the ``AffineEvaluator`` (#1743: its Jacobian is the exact constant matrix, held
+    CSR), and a wrapper forwarding either's declaration (#2709: the solver's
+    cut-augmented node evaluator used to fall to the dense ``(m, n)`` scatter here
+    because the gate named classes). The legacy JAX evaluator's sparse form can
     take its pattern from a nonzero mask traced at one interior point, which is
-    not guaranteed to cover an entry that vanishes there; the screen keeps that
-    evaluator on its dense Jacobian rather than inherit the assumption.
+    not guaranteed to cover an entry that vanishes there; it does not declare
+    exactness, so the screen keeps it on its dense Jacobian.
     """
-    from discopt._affine_evaluator import AffineEvaluator
-    from discopt._tape_nlp_evaluator import TapeNLPEvaluator
+    import scipy.sparse as sp
 
-    # #1743: an AffineEvaluator's Jacobian is the exact constant matrix, held CSR.
-    if isinstance(evaluator, (TapeNLPEvaluator, AffineEvaluator)):
-        return evaluator.evaluate_sparse_jacobian(x_flat)
+    if getattr(evaluator, "sparse_jacobian_is_exact", False) is True:
+        jac = evaluator.evaluate_sparse_jacobian(x_flat)
+        if sp.issparse(jac):
+            return jac
     return np.asarray(evaluator.evaluate_jacobian(x_flat), dtype=np.float64)
 
 
@@ -889,15 +893,17 @@ def _row_scales_and_gradients(evaluator, x_flat: np.ndarray, rows: np.ndarray, b
     if J.ndim != 2 or J.shape[0] <= int(rows.max()):
         logger.debug("feasibility: Jacobian shape %s cannot cover rows; stricter bound", J.shape)
         return None, None, None
-    sub, all_finite = _jacobian_row_scales_checked(J[rows, :], x_flat)
+    # The suspect rows, sliced once (#2706: a sparse fancy-index per use was three).
+    J_rows = J[rows, :]
+    sub, all_finite = _jacobian_row_scales_checked(J_rows, x_flat)
     if not all_finite:
         logger.debug("feasibility: non-finite Jacobian entry; stricter bound")
         return None, None, None
-    plain = jacobian_row_gradient_norms(J[rows, :])
+    plain = jacobian_row_gradient_norms(J_rows)
     if box is None:
         return sub, plain, plain
     lb, ub, int_mask, direction = box
-    return sub, improving_gradient_norms(J[rows, :], x_flat, lb, ub, direction, int_mask), plain
+    return sub, improving_gradient_norms(J_rows, x_flat, lb, ub, direction, int_mask), plain
 
 
 def check_constraints(model, x_flat: np.ndarray, evaluator=None) -> VerifyResult:

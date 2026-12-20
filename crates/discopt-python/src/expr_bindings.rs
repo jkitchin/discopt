@@ -1,6 +1,6 @@
 //! PyO3 bindings for the Expression IR.
 //!
-//! Converts Python `jaxminlp_api.Model` objects to Rust `ModelRepr`,
+//! Converts Python `discopt.modeling.Model` objects to Rust `ModelRepr`,
 //! and exposes evaluation functions for round-trip verification.
 
 use pyo3::prelude::*;
@@ -283,6 +283,67 @@ impl PyModelRepr {
             .arena
             .quadratic_form(c.body, max_terms)
             .map(|q| q.to_coo()))
+    }
+
+    /// Every constraint row as one sparse linear block, or `None` (#2706).
+    ///
+    /// Returns `(indptr, indices, data, g0, sense, rhs)`: row `i`'s linear
+    /// coefficients in CSR (columns ascending, exact zeros dropped), its body's
+    /// value at zero `g0[i]`, its sense (`0` for `==`, `1` for `<=`, `2` for
+    /// `>=`) and its right-hand side. Each row is exactly
+    /// [`Self::constraint_quadratic_form`]'s linear part and constant, read in
+    /// one call instead of one Python round trip per row.
+    ///
+    /// `None` when any row is not linear (its walk declines or has a quadratic
+    /// term): the caller then uses the per-row path, which names the row.
+    #[pyo3(signature = (max_terms = 20_000_000))]
+    #[allow(clippy::type_complexity)]
+    fn constraint_linear_rows<'py>(
+        &self,
+        py: Python<'py>,
+        max_terms: usize,
+    ) -> Option<(
+        Bound<'py, numpy::PyArray1<i64>>,
+        Bound<'py, numpy::PyArray1<i64>>,
+        Bound<'py, numpy::PyArray1<f64>>,
+        Bound<'py, numpy::PyArray1<f64>>,
+        Bound<'py, numpy::PyArray1<i8>>,
+        Bound<'py, numpy::PyArray1<f64>>,
+    )> {
+        use numpy::PyArray1;
+        let m = self.inner.constraints.len();
+        let mut indptr: Vec<i64> = Vec::with_capacity(m + 1);
+        let mut indices: Vec<i64> = Vec::new();
+        let mut data: Vec<f64> = Vec::new();
+        let mut g0: Vec<f64> = Vec::with_capacity(m);
+        let mut sense: Vec<i8> = Vec::with_capacity(m);
+        let mut rhs: Vec<f64> = Vec::with_capacity(m);
+        indptr.push(0);
+        for c in &self.inner.constraints {
+            let q = self.inner.arena.quadratic_form(c.body, max_terms)?;
+            if !q.quadratic.is_empty() {
+                return None;
+            }
+            let (_, _, _, ci, cd, constant) = q.to_coo();
+            indices.extend(ci.iter().map(|&j| j as i64));
+            data.extend_from_slice(&cd);
+            indptr.push(indices.len() as i64);
+            g0.push(constant);
+            sense.push(match c.sense {
+                ConstraintSense::Eq => 0,
+                ConstraintSense::Le => 1,
+                ConstraintSense::Ge => 2,
+            });
+            rhs.push(c.rhs);
+        }
+        Some((
+            PyArray1::from_vec(py, indptr),
+            PyArray1::from_vec(py, indices),
+            PyArray1::from_vec(py, data),
+            PyArray1::from_vec(py, g0),
+            PyArray1::from_vec(py, sense),
+            PyArray1::from_vec(py, rhs),
+        ))
     }
 
     /// Is constraint i linear?
@@ -2552,6 +2613,11 @@ fn convert_expr<'py>(
 #[pyclass]
 pub struct PyModelBuilder {
     inner: ModelBuilder,
+    /// Bumped by every method that can change `inner` (#2684), *before* it
+    /// changes anything, so a call that fails half way still reads as a change.
+    /// `discopt._repr_cache` keys a builder model's repr on it: the builder's
+    /// arena, rows and objective live only here, outside any Python state.
+    generation: u64,
 }
 
 #[pymethods]
@@ -2561,7 +2627,14 @@ impl PyModelBuilder {
     fn new() -> Self {
         Self {
             inner: ModelBuilder::new(),
+            generation: 0,
         }
+    }
+
+    /// Mutation counter: changes whenever the builder may have (#2684).
+    #[getter]
+    fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Register a variable block. Returns the block index.
@@ -2573,6 +2646,7 @@ impl PyModelBuilder {
         lb: numpy::PyReadonlyArray1<f64>,
         ub: numpy::PyReadonlyArray1<f64>,
     ) -> PyResult<usize> {
+        self.generation += 1;
         let vt = match var_type {
             "continuous" => VarType::Continuous,
             "binary" => VarType::Binary,
@@ -2609,6 +2683,7 @@ impl PyModelBuilder {
         rhs: numpy::PyReadonlyArray1<f64>,
         name_prefix: Option<String>,
     ) -> PyResult<()> {
+        self.generation += 1;
         let cs = parse_constraint_sense(sense)?;
 
         let indptr_usize: Vec<usize> = indptr.as_array().iter().map(|&v| v as usize).collect();
@@ -2643,6 +2718,7 @@ impl PyModelBuilder {
         rhs: numpy::PyReadonlyArray1<f64>,
         name_prefix: Option<String>,
     ) -> PyResult<()> {
+        self.generation += 1;
         let cs = parse_constraint_sense(sense)?;
         let u = |a: &numpy::PyReadonlyArray1<i64>| -> Vec<usize> {
             a.as_array().iter().map(|&v| v as usize).collect()
@@ -2687,6 +2763,7 @@ impl PyModelBuilder {
         constant: f64,
         sense: &str,
     ) -> PyResult<()> {
+        self.generation += 1;
         let os = parse_objective_sense(sense)?;
         let c_vec: Vec<f64> = c.as_array().iter().copied().collect();
         self.inner
@@ -2708,6 +2785,7 @@ impl PyModelBuilder {
         constant: f64,
         sense: &str,
     ) -> PyResult<()> {
+        self.generation += 1;
         let os = parse_objective_sense(sense)?;
         let qi: Vec<usize> = q_indptr.as_array().iter().map(|&v| v as usize).collect();
         let qj: Vec<usize> = q_indices.as_array().iter().map(|&v| v as usize).collect();

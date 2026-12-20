@@ -7,10 +7,6 @@ cuts — with no hand-fed equations. Also checks graceful no-op on a non-matchin
 model and (slow) the end-to-end bound closure.
 """
 
-import os
-
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import pytest
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")

@@ -12,14 +12,9 @@ thread breaks, the sub-solve re-enters the layer and recurses without bound.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt._relax.primal_heuristics as PH  # noqa: E402
-import discopt.modeling as dm  # noqa: E402
-import discopt.solver as S  # noqa: E402
+import discopt._relax.primal_heuristics as PH
+import discopt.modeling as dm
+import discopt.solver as S
 
 
 def _bilinear_minlp() -> dm.Model:

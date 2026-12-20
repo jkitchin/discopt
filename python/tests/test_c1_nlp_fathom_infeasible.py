@@ -27,11 +27,6 @@ every PR. ``test_nonrigorous_fathom_is_not_reported_infeasible`` reproduces the 
 confirms genuine infeasibility is preserved.
 """
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import discopt.solver as S
 import numpy as np
 import pytest

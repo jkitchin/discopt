@@ -196,8 +196,13 @@ def _prepare_cut_row(
     *,
     lift_to_unit: bool = False,
     drop_negligible: bool = True,
+    columns: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Make ``coeffs @ x <= rhs`` safe to hand :meth:`highspy.Highs.addRow`.
+
+    ``columns``, when given, names the model column of each entry of ``coeffs`` (a
+    row passed by its nonzeros, :func:`_fit_rows_to_window`); it is used only to name
+    the columns in a refusal. The returned indices are positions in ``coeffs``.
 
     ``drop_negligible`` (#1759) keeps a term from setting the row's scale when its
     largest magnitude over the (finite) column box is at most ``_NEGLIGIBLE_REL``
@@ -325,6 +330,8 @@ def _prepare_cut_row(
     stuck = ~free & binding_open
     if stuck.any():
         bad = np.flatnonzero(tiny)[stuck][:5]
+        if columns is not None:
+            bad = np.asarray(columns)[bad]
         raise HighsRowRefusal(
             "cannot add this lazy cut to the HiGHS master: even rescaled it has "
             f"coefficients at or below HiGHS's small_matrix_value ({small_tol:g}) on "
@@ -377,25 +384,51 @@ def _fit_rows_to_window(
     misfit_row[rows_of_nz[(a_abs <= small_tol) | (a_abs >= large_tol)]] = True
     if not misfit_row.any():
         return a, rhs
-    a = a.tolil(copy=True)
+    # #2492: each misfit row is fitted on its own nonzeros, not on a dense copy of the
+    # row, and the matrix is reassembled from row slices. ``_prepare_cut_row`` reads
+    # only a row's nonzero positions (in column order) and returns positions into what
+    # it was given, so the result is the dense route's bit for bit
+    # (``test_highs_master_matrix_window``); the dense route cost O(rows x columns): 23 s
+    # of Python on the 15413 misfit rows of an undercover sub-MIP (pooling_sppb5stp,
+    # 9191 columns), where HiGHS then solved the MILP in under 1 s.
+    a = sp.csr_matrix(a, copy=True)
+    a.sum_duplicates()  # sorted column indices, one entry per column: the dense order
     rhs = rhs.copy()
-    for i in np.flatnonzero(misfit_row):
-        dense = a.getrow(i).toarray().ravel()
-        nnz_before = int(np.count_nonzero(dense))
-        idx, vals, new_rhs = _prepare_cut_row(
-            dense, float(rhs[i]), lb, ub, small_tol, large_tol, drop_negligible=not equality
+    indptr, indices, data = a.indptr, a.indices, a.data
+    new_idx: list[np.ndarray] = []
+    new_val: list[np.ndarray] = []
+    counts = np.diff(indptr).astype(np.int64)
+    for i in range(a.shape[0]):
+        lo_p, hi_p = int(indptr[i]), int(indptr[i + 1])
+        cols, vals = indices[lo_p:hi_p], data[lo_p:hi_p]
+        if not misfit_row[i]:
+            new_idx.append(cols)
+            new_val.append(vals)
+            continue
+        nnz_before = int(np.count_nonzero(vals))
+        pos, kept, new_rhs = _prepare_cut_row(
+            vals.astype(np.float64, copy=True),
+            float(rhs[i]),
+            lb[cols],
+            ub[cols],
+            small_tol,
+            large_tol,
+            drop_negligible=not equality,
+            columns=cols,
         )
-        if equality and idx.size != nnz_before:
+        if equality and pos.size != nnz_before:
             raise HighsRowRefusal(
                 f"equality row {i} of the HiGHS master has coefficients at or below "
                 f"HiGHS's small_matrix_value ({small_tol:g}) that no exact rescaling "
                 "lifts clear of it; HiGHS would drop them and the row would change."
             )
-        row = np.zeros(a.shape[1])
-        row[idx] = vals
-        a[i, :] = row
+        new_idx.append(cols[pos])
+        new_val.append(np.asarray(kept, dtype=np.float64))
+        counts[i] = pos.size
         rhs[i] = new_rhs
-    return a.tocsr(), rhs
+    out_ptr = np.concatenate(([0], np.cumsum(counts)))
+    out = sp.csr_matrix((np.concatenate(new_val), np.concatenate(new_idx), out_ptr), shape=a.shape)
+    return out, rhs
 
 
 def _mip_row_scaling_hazard(

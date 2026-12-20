@@ -33,6 +33,7 @@ import scipy.sparse as sp
 
 from discopt import _timing
 from discopt.solvers import LPResult, SolveStatus
+from discopt.solvers._box_bounds import bounds_arrays
 
 try:
     from discopt._rust import solve_lp_warm_csc_py  # noqa: F401  (the binding solve_lp calls)
@@ -132,6 +133,48 @@ def _sparse_rows(A: Optional[Union[np.ndarray, sp.spmatrix]], n: int) -> "sp.csr
 _SIMPLEX_DEFAULT_MAX_ITER = 100_000
 
 
+def _std_form_csc_arrays(
+    a_struct: "sp.csr_matrix", m: int, n: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """CSC ``(indptr, indices, data)`` of ``[a_struct | I_m]``, rows ascending per column.
+
+    The reference is ``sp.hstack([a_struct, I], format="csc").tocsc()`` then
+    ``sort_indices()``. When ``a_struct`` holds no duplicate entry its CSC transpose
+    is canonical, and the identity block only appends one entry per slack column,
+    so the arrays are assembled directly (#2706: the stacking went
+    through COO and cost more than the cold simplex on a small LP). Otherwise the
+    reference runs. ``test_2706_small_lp_overhead`` holds the two equal bitwise.
+    """
+    if m == 0:
+        return (
+            np.zeros(n + 1, dtype=np.int64),
+            np.zeros(0, dtype=np.int64),
+            np.zeros(0, dtype=np.float64),
+        )
+    # CSR -> CSC is a counting transpose that visits rows in order, so every column
+    # of the result lists its rows ascending whatever the CSR's column order; a
+    # duplicate ``(i, j)`` survives it, adjacent, and is what the reference would
+    # sum. So the result is canonical iff the input had no duplicates.
+    a_csc = a_struct.tocsc()
+    if a_csc.has_canonical_format:
+        nnz = int(a_csc.nnz)
+        indptr = np.concatenate(
+            [a_csc.indptr.astype(np.int64), nnz + np.arange(1, m + 1, dtype=np.int64)]
+        )
+        indices = np.concatenate([a_csc.indices.astype(np.int64), np.arange(m, dtype=np.int64)])
+        data = np.concatenate([a_csc.data.astype(np.float64), np.ones(m, dtype=np.float64)])
+        return indptr, indices, data
+    a_std = sp.hstack(
+        [a_struct, sp.identity(m, format="csc", dtype=np.float64)], format="csc"
+    ).tocsc()
+    a_std.sort_indices()
+    return (
+        np.ascontiguousarray(a_std.indptr, dtype=np.int64),
+        np.ascontiguousarray(a_std.indices, dtype=np.int64),
+        np.ascontiguousarray(a_std.data, dtype=np.float64),
+    )
+
+
 def solve_lp(
     c: np.ndarray,
     A_ub: Optional[Union[np.ndarray, sp.spmatrix]] = None,
@@ -206,21 +249,23 @@ def solve_lp(
     # inequality rows and pinned to [0, 0] for the equality rows. ``sort_indices``
     # gives ascending row order per column, which the CSC-native simplex requires.
     a_struct = sp.vstack([a_ub, a_eq], format="csr") if m else sp.csr_matrix((0, n))
-    if m > 0:
-        a_std = sp.hstack(
-            [a_struct, sp.identity(m, format="csc", dtype=np.float64)], format="csc"
-        ).tocsc()
-        a_std.sort_indices()
-    else:
-        a_std = sp.csc_matrix((0, n), dtype=np.float64)
+    std_indptr, std_indices, std_data = _std_form_csc_arrays(a_struct, m, n)
+
+    def _a_std() -> "sp.csc_matrix":
+        # The matrix form, for the rare non-optimal exits that certify a verdict.
+        return sp.csc_matrix((std_data, std_indices, std_indptr), shape=(m, n + m))
+
     c_std = np.concatenate([c_arr, np.zeros(m)])
     if bounds is not None:
         # `None`/NaN on either side means "no bound" here (scipy's spelling and
         # the modeling layer's); `_finite_box` maps both onto the LP sentinel.
-        lb, ub = _finite_box(
-            np.array([lo for lo, _ in bounds], dtype=np.float64),
-            np.array([hi for _, hi in bounds], dtype=np.float64),
-        )
+        _arrs = bounds_arrays(bounds)
+        if _arrs is None:
+            _arrs = (
+                np.array([lo for lo, _ in bounds], dtype=np.float64),
+                np.array([hi for _, hi in bounds], dtype=np.float64),
+            )
+        lb, ub = _finite_box(*_arrs)
     else:
         lb = np.zeros(n, dtype=np.float64)
         ub = np.full(n, _LP_INF, dtype=np.float64)
@@ -249,9 +294,9 @@ def solve_lp(
             np.ascontiguousarray(c_std),
             m,
             n + m,
-            np.ascontiguousarray(a_std.indptr, dtype=np.int64),
-            np.ascontiguousarray(a_std.indices, dtype=np.int64),
-            np.ascontiguousarray(a_std.data, dtype=np.float64),
+            std_indptr,
+            std_indices,
+            std_data,
             np.ascontiguousarray(b_vec),
             np.ascontiguousarray(lb_std),
             np.ascontiguousarray(ub_std),
@@ -288,7 +333,7 @@ def solve_lp(
         from discopt.solvers.lp_milp_highs import StdForm, phase1_infeasibility_proof
 
         proved, _why = phase1_infeasibility_proof(
-            StdForm.from_arrays(c_std, a_std, b_vec, lb_std, ub_std),
+            StdForm.from_arrays(c_std, _a_std(), b_vec, lb_std, ub_std),
             time_limit=(
                 None
                 if time_limit is None
@@ -305,7 +350,7 @@ def solve_lp(
 
         ray = np.asarray(_ray, dtype=np.float64)
         verified = ray.shape == (n + m,) and primal_ray_verified(
-            ray, StdForm.from_arrays(c_std, a_std, b_vec, lb_std, ub_std)
+            ray, StdForm.from_arrays(c_std, _a_std(), b_vec, lb_std, ub_std)
         )
         return LPResult(status=st, ray_verified=bool(verified))
     if st != SolveStatus.OPTIMAL:
@@ -322,8 +367,12 @@ def solve_lp(
     # genuine solver defect still surfaces rather than being masked.
     if bounds is not None:
         mm = min(len(x), len(bounds))
-        lo = np.array([bounds[i][0] for i in range(mm)], dtype=np.float64)
-        hi = np.array([bounds[i][1] for i in range(mm)], dtype=np.float64)
+        _arrs = bounds_arrays(bounds)
+        if _arrs is not None:
+            lo, hi = _arrs[0][:mm], _arrs[1][:mm]
+        else:
+            lo = np.array([bounds[i][0] for i in range(mm)], dtype=np.float64)
+            hi = np.array([bounds[i][1] for i in range(mm)], dtype=np.float64)
         xm = x[:mm]
         below = (xm < lo) & (xm >= lo - _BOUND_SNAP_TOL)
         above = (xm > hi) & (xm <= hi + _BOUND_SNAP_TOL)

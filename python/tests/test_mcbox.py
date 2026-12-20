@@ -7,9 +7,6 @@ containment lo <= f <= hi. Plus: composite expressions, pytree jit/vmap, and lou
 refusal outside scope.
 """
 
-import os
-
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 import pytest
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")

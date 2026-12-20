@@ -94,6 +94,7 @@ from discopt.solvers import (
     pounce_option_defaults,
 )
 from discopt.solvers import _gap as _gap_mod
+from discopt.solvers._box_bounds import BoxBounds, bounds_arrays
 from discopt.solvers._pounce_report import report_in_model_sense as _report_in_model_sense
 from discopt.validation.feasibility import feasible_distance_cap as _feas_distance_cap
 from discopt.validation.feasibility import (
@@ -285,7 +286,7 @@ def _heur_wall_cost_enabled() -> bool:
     that. ON keeps the formula and measures both sides:
 
     * one unit is the search's **node-processing wall** per processed node -- the
-      ``rust_time + jax_time`` each loop already accumulates (batch export, node
+      ``rust_time + nlp_phase_time`` each loop already accumulates (batch export, node
       relaxation / NLP solves, import and processing), which excludes the root
       heuristics (LOA proposer, pumps, multistart, OBBT) and the improvers;
     * a heuristic's price is the mean wall of its earlier calls in this solve,
@@ -716,6 +717,38 @@ _PERIODIC_OBBT_BUDGET_S = 5.0
 # once presolve was fast enough to reach node bound-tightening; tln6 (~1.7k) and
 # the broad corpus sit far below the cap, so this is inert on normal models.
 _MAX_DENSE_JACOBIAN_ELEMS = 1_000_000
+
+
+def _jacobian_sized(evaluator, x: np.ndarray):
+    """The constraint Jacobian at ``x``: dense ``(m, n)`` while it holds at most
+    ``_MAX_DENSE_JACOBIAN_ELEMS`` entries, CSR from ``evaluate_sparse_jacobian``
+    above that when the evaluator declares ``sparse_jacobian_is_exact`` (#2709).
+
+    For callers that only multiply by the Jacobian or hand it to an LP that takes
+    CSR. Below the cap the result is the dense array, unchanged, so small models'
+    arithmetic is bit-identical. Above it the dense form is ``8 m n`` bytes to carry
+    the tape's few nonzeros: 3.6 GiB on topopt-* (14,323 x 33,600, 256,608 nnz).
+    Without the declaration, or when the sparse call returns no scipy matrix, the
+    documented dense ``evaluate_jacobian`` is used.
+    """
+    m = int(getattr(evaluator, "n_constraints", 0) or 0)
+    if (
+        m * int(np.asarray(x).size) > _MAX_DENSE_JACOBIAN_ELEMS
+        and getattr(evaluator, "sparse_jacobian_is_exact", False) is True
+    ):
+        sparse_fn = getattr(evaluator, "evaluate_sparse_jacobian", None)
+        if callable(sparse_fn):
+            jac = sparse_fn(x)
+            if _sp_issparse(jac):
+                import scipy.sparse as _sps
+
+                out = _sps.csr_matrix(jac, dtype=np.float64)
+                out.sum_duplicates()
+                out.eliminate_zeros()  # as a dense array's conversion would
+                return out
+    return np.asarray(evaluator.evaluate_jacobian(x), dtype=np.float64)
+
+
 # Per-node OBBT (Lever A) gates. Per-node optimization-based bound tightening is
 # powerful but costs O(n_vars) LPs per node, so it is enabled only for the
 # functionally-dependent-intermediate structural class and on small models, and
@@ -2135,8 +2168,8 @@ def _native_spatial_kernel_enabled() -> bool:
 
     *The two loose ends #902 recorded here as open are now closed.* The accounting
     fields were genuinely broken on this path — ``rust_time`` read ~1e-4 s for a ~7 s
-    Rust tree and ``jax_time`` 0.0 — and :func:`_try_native_spatial_kernel` now charges
-    the producer build, the seed phase and the Rust tree to their buckets. And the
+    Rust tree and ``jax_time`` 0.0 — and are now set from the FFI-boundary counters
+    (:mod:`discopt._timing`) in ``Model.solve``, which charge the Rust tree to Rust. And the
     "kernel abandons ~1/3 of its wall budget (nvs19/nvs24 exit at ~39 s of a 60 s
     limit)" symptom is **not a kernel defect at all**; that attribution is retracted
     (CLAUDE.md §11). ``Model.solve`` deducts ``_fb_reserve = 0.35 * time_limit`` up
@@ -4929,7 +4962,6 @@ def _try_native_spatial_kernel(
     time_limit,
     t_start,
     rust_time,
-    jax_time,
     incumbent_time_extension: float = 0.0,
     rr_reserve_s: float = 0.0,
     psd_cuts: bool = False,
@@ -4985,9 +5017,16 @@ def _try_native_spatial_kernel(
     # the Rust tree reported ``rust_time`` ~1e-4 s and ``jax_time`` 0.0 (measured on
     # nvs19) and ``python_time`` — the residual — absorbed the whole solve. The three
     # fields together said "pure Python" about a solve that was almost entirely Rust.
-    # These two accumulators charge the kernel's own work to the right buckets: the
-    # producer build and the NLP seed phase are JAX, the tree is Rust.
-    _native_jax_s = 0.0
+    # These two accumulators time the kernel's own phases for the exit log line:
+    # ``_native_rust_s`` the Rust tree, ``_native_around_s`` everything around it
+    # (producer build, NLP seed, verification, polish, crossover). The second was
+    # once logged as "jax", from when those phases ran on the JAX evaluator; they no
+    # longer do (the seed NLPs run on the POUNCE tape, which is Rust), and a solve
+    # that logged "jax 2.6s" loaded zero ``jax`` modules. It is a phase timer, not a
+    # JAX measurement, so it is not fed into ``jax_time``: the published
+    # ``rust_time``/``python_time``/``jax_time`` come from the FFI-boundary counters
+    # in :mod:`discopt._timing`, applied in ``Model.solve``.
+    _native_around_s = 0.0
     _native_rust_s = 0.0
     # #1520: no ``except``. ``build_spatial_kernel_spec`` declines by returning
     # ``None`` (model outside the covered subset), and every ``ValueError``
@@ -5016,7 +5055,7 @@ def _try_native_spatial_kernel(
         deadline=outer_deadline,
         reasons=_decline_reasons,
     )
-    _native_jax_s += time.perf_counter() - _t_phase
+    _native_around_s += time.perf_counter() - _t_phase
     if spec is None:
         logger.debug("native spatial kernel declined: %s", "; ".join(_decline_reasons))
         if _kernel_clamp_slabs_enabled():
@@ -5034,7 +5073,6 @@ def _try_native_spatial_kernel(
                     _time_limit,
                     t_start,
                     rust_time,
-                    jax_time,
                     incumbent_time_extension=0.0,
                     rr_reserve_s=rr_reserve_s,
                     psd_cuts=psd_cuts,
@@ -5074,7 +5112,7 @@ def _try_native_spatial_kernel(
             deadline=outer_deadline,
             open_factors=True,
         )
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
         if spec is None:
             return None
     meta = {k: spec.pop(k) for k in list(spec) if k.startswith("meta_")}
@@ -5109,7 +5147,7 @@ def _try_native_spatial_kernel(
             n_orig,
             source=source,
         )
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
     # #2471: the early primal seed (``Model.solve``'s pre-setup pass) takes the trivial
     # point's slot when it is better: tried at the root probe, and the fallback when
     # the seed search below finds nothing better. With it an integer model skips the
@@ -5249,9 +5287,9 @@ def _try_native_spatial_kernel(
         # way the #1537 E publication repair would, or unchanged.
         initial_incumbent, seed_point = _pricer.publication_priced(initial_incumbent, seed_point)
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
-    # assignment plus a verification of each candidate — all through the JAX
-    # evaluator, and on nvs19 it was the single largest cost in the solve.
-    _native_jax_s += time.perf_counter() - _t_phase
+    # assignment plus a verification of each candidate (POUNCE tape evaluator,
+    # #1873), and on nvs19 it was the single largest cost in the solve.
+    _native_around_s += time.perf_counter() - _t_phase
     # #2421: no verified seed on an integer model -> a capped kernel trial; the
     # Python tree takes over if the kernel finds no incumbent either.
     _unseeded_trial = False
@@ -5326,7 +5364,7 @@ def _try_native_spatial_kernel(
         if _spec_cut is not None:
             spec = _spec_cut
             KERNEL_CUTOFF_OBBT_STATS["adopted"] += 1
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
 
     remaining = None if outer_deadline is None else max(0.0, outer_deadline - time.perf_counter())
     # #933: withhold the caller's root-fallback reserve from the kernel's
@@ -5726,7 +5764,7 @@ def _try_native_spatial_kernel(
         assert obj_val is not None
         _t_phase = time.perf_counter()
         _ok, _model_obj = _native_kernel_verify_point(model, x_flat[:n_orig], source=source)
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
         if (
             not _ok
             and native_status != "optimal"
@@ -5747,7 +5785,7 @@ def _try_native_spatial_kernel(
             _repaired = _native_kernel_repair_point(
                 model, x_flat[:n_orig], source, outer_deadline, nlp_options=nlp_options
             )
-            _native_jax_s += time.perf_counter() - _t_phase
+            _native_around_s += time.perf_counter() - _t_phase
             _crosses = False
             if _repaired is not None:
                 # A VERIFIED feasible point beyond the dual bound means the bound is
@@ -5803,7 +5841,7 @@ def _try_native_spatial_kernel(
             _fixed = _native_kernel_noise_repair(
                 model, x_flat[:n_orig], source, bound_val, gap_tolerance, abs_gap_tolerance
             )
-            _native_jax_s += time.perf_counter() - _t_phase
+            _native_around_s += time.perf_counter() - _t_phase
             if _fixed is not None:
                 logger.info(
                     "native spatial kernel: final incumbent obj=%.10g failed verification; "
@@ -5884,7 +5922,7 @@ def _try_native_spatial_kernel(
                 _fb_remaining,
                 psd_cuts=psd_cuts,
             )
-            _native_jax_s += time.perf_counter() - _t_phase
+            _native_around_s += time.perf_counter() - _t_phase
         _fb_bound, _, _ = _finalize_reported_bound(
             tree_bound_internal=None,
             tree_bound_valid=False,
@@ -5917,7 +5955,7 @@ def _try_native_spatial_kernel(
         _polished = _native_exit_primal_polish(
             model, x_flat, obj_val, bound_val, n_orig, _polish_deadline, source=source
         )
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
         if _polished is not None:
             x_flat, obj_val = _polished
 
@@ -5960,7 +5998,7 @@ def _try_native_spatial_kernel(
             source=source,
             nlp_options=nlp_options,
         )
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
         if _crossed is not None:
             x_flat, obj_val = _crossed
 
@@ -5971,16 +6009,15 @@ def _try_native_spatial_kernel(
     # own phases are added here so ``python_time`` — the residual — means what it says.
     # Reported, never gated on: nothing in the solver branches on these fields.
     rust_total = rust_time + _native_rust_s
-    jax_total = jax_time + _native_jax_s
     logger.info(
         "native spatial kernel (#764) exited %s: obj=%s bound=%.6g nodes=%d "
-        "(rust %.2fs, jax %.2fs of %.2fs wall)",
+        "(rust tree %.2fs, around the tree %.2fs, of %.2fs wall)",
         native_status,
         obj_val,
         bound_val,
         int(res["node_count"]),
         _native_rust_s,
-        _native_jax_s,
+        _native_around_s,
         wall_time,
     )
     # #917: surface the reserve the kernel actually reclaimed, matching the key the
@@ -6152,8 +6189,8 @@ def _try_native_spatial_kernel(
         wall_time=wall_time,
         node_count=int(res["node_count"]),
         rust_time=rust_total,
-        jax_time=jax_total,
-        python_time=wall_time - rust_total - jax_total,
+        jax_time=0.0,
+        python_time=wall_time - rust_total,
         # #1262: certified means the gap CLOSED, which on this route only an
         # ``optimal`` kernel exit proves. A budgeted exit (``time_limit`` /
         # ``node_limit``) carries a valid bound (``bound_valid`` below) but an open
@@ -7023,6 +7060,28 @@ class _AugmentedEvaluator:
         if self._n_cuts == 0:
             return orig
         return np.vstack([orig, self._A])
+
+    @property
+    def sparse_jacobian_is_exact(self) -> bool:
+        """The wrapped evaluator's declaration (#2709): the cut block is a constant
+        matrix, so :meth:`evaluate_sparse_jacobian` is exactly
+        :meth:`evaluate_jacobian` whenever the wrapped evaluator's sparse form is.
+        Without it every sparse-aware reader (``screen_jacobian``,
+        ``jacobian_row_reader``, ``_jacobian_sized``) took the dense ``(m, n)``
+        scatter on every cut-augmented node."""
+        return getattr(self._ev, "sparse_jacobian_is_exact", False) is True
+
+    def evaluate_sparse_jacobian(self, x):
+        """CSR of :meth:`evaluate_jacobian`: the wrapped sparse Jacobian with the
+        cut rows stacked below it (#2709)."""
+        import scipy.sparse as _sps
+
+        orig = self._ev.evaluate_sparse_jacobian(x)
+        if not _sp_issparse(orig):
+            return orig
+        if self._n_cuts == 0:
+            return orig
+        return _sps.vstack([orig, _sps.csr_matrix(self._A)], format="csr")
 
     def evaluate_lagrangian_hessian(self, x, obj_factor, lambda_):
         # Cut constraints are linear so their Hessian contribution is zero
@@ -8370,7 +8429,7 @@ def _nonlinear_point_excess(
     where = "nothing checked"
     if n > 0:
         try:
-            jac = np.asarray(evaluator.evaluate_jacobian(x), dtype=np.float64)
+            jac = _jacobian_sized(evaluator, x)
             # ``np.asarray`` on a sparse matrix silently yields a 0-d object array
             # (CLAUDE.md "Key Constraints"), which would feed garbage into the
             # scale. ``evaluate_jacobian`` documents a dense (m, n) return; verify
@@ -8380,7 +8439,17 @@ def _nonlinear_point_excess(
             # ``inf * 0`` (an infinite slope at a zero coordinate) is NaN and an
             # overflowing product is inf; both are handled below, not warned on.
             with np.errstate(invalid="ignore", over="ignore"):
-                scale = np.asarray(np.abs(jac[:n]) @ np.abs(x), dtype=np.float64).ravel()[:n]
+                if _sp_issparse(jac):
+                    # #2709: CSR above the dense cap. A non-finite coordinate
+                    # makes every dense row NaN or inf (``0 * inf`` included);
+                    # the stored-entries product would miss that, so reproduce it.
+                    if np.all(np.isfinite(x)):
+                        scale = np.asarray(abs(jac[:n]) @ np.abs(x), dtype=np.float64)
+                    else:
+                        scale = np.full(n, np.nan)
+                    scale = scale.ravel()[:n]
+                else:
+                    scale = np.asarray(np.abs(jac[:n]) @ np.abs(x), dtype=np.float64).ravel()[:n]
         except Exception as exc:
             if certify:
                 raise
@@ -10841,7 +10910,8 @@ def _strong_branch_lp(
     try:
         if evaluator.n_constraints > 0:
             g_vals = np.asarray(evaluator.evaluate_constraints(solution), dtype=np.float64).ravel()
-            J = np.asarray(evaluator.evaluate_jacobian(solution), dtype=np.float64)
+            # #2709: CSR above the dense cap; both LP engines take it.
+            J = _jacobian_sized(evaluator, solution)
             if J.ndim == 1:
                 J = J.reshape(1, -1)
             # Linearized constraints: J @ (x - x0) + g(x0) <= 0
@@ -13716,18 +13786,29 @@ def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
         hit: Optional[Model] = cached[1]
         return hit
     result: Optional[Model] = None
+    # #2492: the solve's deadline (published by ``solve_model``; ``None`` outside a
+    # solve) stops the probe's walks. Past it ``WalkDeadlineReached`` propagates
+    # and nothing is cached: an unfinished probe is not an answer.
+    from discopt._relax.presolve_deadline import WalkDeadline
+
+    abort = getattr(model, "_solve_deadline", None)
+    walk = WalkDeadline(abort)
+    walk.check()
     # #2487: nonlinear terms of unary-defined discrete columns are tabulated as
     # polynomials in their binaries first; the substituted model is used only if
     # the multilinear pass then makes it a pure MILP.
     source = model
     if has_finite_domain_work(model):
         source = _get_transformation("discrete.finite_domain").apply(model)
-    reformed = _get_transformation("binary.multilinear").apply(source)
+        walk.check()
+    reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
     if reformed is not source:
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
         from discopt._relax.term_classifier import classify_nonlinear_terms
 
-        nl = classify_nonlinear_terms(reformed)
+        walk.check()
+        nl = classify_nonlinear_terms(reformed, abort_deadline=abort)
+        walk.check()
         pure_milp = not (
             nl.bilinear
             or nl.trilinear
@@ -13937,10 +14018,20 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     if _convex_route_exact_milp_first_enabled():
         from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
         from discopt._relax.finite_domain_substitution import has_finite_domain_work
+        from discopt._relax.presolve_deadline import WalkDeadlineReached
 
-        if (
-            has_binary_multilinear_work(model) or has_finite_domain_work(model)
-        ) and _exact_binary_multilinear_milp(model) is not None:
+        try:
+            exact = (
+                has_binary_multilinear_work(model) or has_finite_domain_work(model)
+            ) and _exact_binary_multilinear_milp(model) is not None
+        except WalkDeadlineReached:
+            return (
+                None,
+                "not routed: the time limit ran out in the exact pure-MILP probe "
+                "(binary multilinear, #187)",
+                {},
+            )
+        if exact:
             return (
                 None,
                 "not routed: the model has an exact pure-MILP linearization (binary "
@@ -17484,6 +17575,7 @@ def _root_relaxation_lower_bound(
 
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+_T = TypeVar("_T")
 
 
 def _role2_budget(seconds):
@@ -18009,6 +18101,54 @@ def _uc_lp_ref_enabled() -> bool:
     return undercover_lp_ref_enabled()
 
 
+def _heur_first_dof_first_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_DOF_UNDERCOVER`` (#2492), read at call time. Default ON
+    since its section 5 panel (``docs/dev/flag-retirement-audit.md``,
+    ``performance-plan.md`` section 182); ``=0`` opts out.
+
+    ON: on a model of a class schedule (#2491: no integer column, or only linear
+    rows) that :func:`_heur_first_dof_deficient` finds DOF-deficient, LP-only
+    undercover runs before the shared start, on :data:`_HEUR_FIRST_UC_LP_SHARE` of
+    the phase, as it does for every model of the general schedule.
+
+    Why: an interior-point NLP with more equality rows than free columns stops at
+    once ("Not Enough Degrees of Freedom"), so the shared start and every NLP-based
+    heuristic of the continuous schedule fail on such a model; undercover's sub-MIP is
+    an LP, which takes redundant rows. Measured on pooling_sppc1stp in a 30 s solve:
+    feasibility_nlp, nl_dive and subnlp ended in 0.11-0.41 s without a point and
+    undercover, fourth, had a 2.2 s slot. ON (with
+    ``DISCOPT_UNDERCOVER_SUBMIP_ENGINE``), a 30 s solve finds pooling_sppc1stp
+    (-10999.07) and pooling_sppb5stp (-30196.22) 2 of 2 times, OFF 0 of 2; the
+    check runs only on a class-schedule model, and no in-repo corpus model is
+    deficient.
+    """
+    return os.environ.get("DISCOPT_HEUR_FIRST_DOF_UNDERCOVER", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+        "no",
+    )
+
+
+def _heur_first_dof_deficient(model: Model) -> bool:
+    """Whether ``model`` declares more equality rows than free columns (#2492): an
+    interior-point NLP solver refuses it for too few degrees of freedom. Counted on
+    the evaluator's flat rows and box (a row with equal finite bounds; a column with
+    ``lb < ub``). ``False`` when the model cannot be evaluated."""
+    from discopt import heuristics as _H
+    from discopt.solvers.nlp_ipopt import _infer_constraint_bounds as _row_bounds
+
+    try:
+        ev = _H._evaluator(model)
+        cl, cu = (np.asarray(a, dtype=np.float64) for a in _row_bounds(ev))
+        lb, ub = (np.asarray(a, dtype=np.float64) for a in ev.variable_bounds)
+    except Exception as exc:  # noqa: BLE001 - "not proven deficient": the schedule stays
+        logger.debug("heuristics-first: no DOF count (%s: %s)", type(exc).__name__, exc)
+        return False
+    n_eq = int(np.count_nonzero(np.isfinite(cl) & (cl == cu)))
+    return n_eq > int(np.count_nonzero(lb < ub))
+
+
 #: The schedule for a model with integer columns whose every constraint is linear
 #: (#2491): :func:`discopt.heuristics.linear_rounding` first, with whatever is left.
 #: Its MILP keeps every row, so its point is a feasible point of such a model by
@@ -18419,22 +18559,28 @@ def _heur_first_point(
             convex_checked,
         )
 
-    # #2492: the phase runs before ``solve_model``'s ``_scoped_deep_recursion``, and
-    # its sub-NLPs reach the same recursive walkers (node FBBT's nonlinear
-    # tightening in the sub-NLP's refutation), so a model with a deep expression
-    # gets the same headroom here, as the #2471 pass already does. On
-    # pedigree_ex1058 (depth 289441) ``linear_rounding`` raised ``RecursionError`` in
-    # the polynomial-root tightener and was skipped. Shallow models run inline,
-    # unchanged.
+    return _run_deep_if_needed(model, _run)
+
+
+def _run_deep_if_needed(model: Model, fn: Callable[[], _T]) -> _T:
+    """``fn()``, on the deep-recursion worker when ``model`` has an expression deeper
+    than :data:`_DEEP_SOLVE_DEPTH_GATE`; inline (unchanged) otherwise.
+
+    #2492: the heuristics-first phase and the LP dive after it run before
+    ``solve_model``'s ``_scoped_deep_recursion``, and reach the same recursive walkers
+    (node FBBT's nonlinear tightening in a sub-NLP's refutation, the dive's relaxation
+    build), so a model with a deep expression gets the same headroom here, as the
+    #2471 pass already does. On pedigree_ex1058 (depth 289441) ``linear_rounding``
+    raised ``RecursionError`` in the polynomial-root tightener and was skipped, and so
+    did the LP dive after the phase, on every solve (a model that deep never gets the
+    concurrent dive: a plain thread has the default stack)."""
     from discopt._relax.convexity.rules import _run_with_deep_recursion
     from discopt._relax.factorable_reform import _max_expr_node_count
 
     depth = _max_expr_node_count(model)
     if depth <= _DEEP_SOLVE_DEPTH_GATE:
-        return _run()
-    out: tuple[np.ndarray, float, str] | None = _run_with_deep_recursion(
-        _run, depth_need=min(4000 + 8 * depth, 1_000_000)
-    )
+        return fn()
+    out: _T = _run_with_deep_recursion(fn, depth_need=min(4000 + 8 * depth, 1_000_000))
     return out
 
 
@@ -18663,7 +18809,16 @@ def _heur_first_run(
     # probes, standalone at 15 s), and its points came at 2.0-3.5 s.
     if general and tuning.heuristic_runs("locks"):
         pre.append(("locks", _HEUR_FIRST_LOCKS_SHARE))
-    if general and tuning.heuristic_runs("undercover") and _uc_lp_ref_enabled():
+    if (
+        tuning.heuristic_runs("undercover")
+        and _uc_lp_ref_enabled()
+        and (
+            general
+            # #2492: a DOF-deficient model of a class schedule, where no NLP of the
+            # phase can run (``_heur_first_dof_first_enabled``).
+            or (_heur_first_dof_first_enabled() and _heur_first_dof_deficient(model))
+        )
+    ):
         pre.append(("undercover", _HEUR_FIRST_UC_LP_SHARE))
     if schedule and schedule[0][0] == "lp_feasibility_pump":
         pre.append(schedule[0])
@@ -18945,8 +19100,8 @@ def _lp_dive_point(
     if not np.isfinite(budget) or budget <= 1.0:
         return None
     t0 = time.perf_counter()
-    out: Optional[tuple[np.ndarray, float, str]] = contextvars.copy_context().run(
-        _lp_dive_scoped, model, budget, t0 + budget
+    out: Optional[tuple[np.ndarray, float, str]] = _run_deep_if_needed(
+        model, lambda: contextvars.copy_context().run(_lp_dive_scoped, model, budget, t0 + budget)
     )
     # #2668: charged to the solve's heuristics ledger like the phase's heuristics.
     _led = _heuristic_ledger.current()
@@ -18969,7 +19124,10 @@ def _lp_dive_scoped(
     model._solve_deadline = deadline
     _role1 = _ROLE1_DEADLINE.set(deadline)
     try:
-        r = _H.lp_dive(model, time_limit=budget, stop=stop, threads=threads, **dive_kw)
+        # The time left to the published deadline, not ``budget`` again: the call
+        # starts after the deep-recursion worker and the context copy (#2492).
+        left = max(0.0, deadline - time.perf_counter())
+        r = _H.lp_dive(model, time_limit=left, stop=stop, threads=threads, **dive_kw)
     except Exception as exc:  # noqa: BLE001 - logged at WARNING; the solve continues
         logger.warning("lp_dive (#2491) raised %s: %s", type(exc).__name__, exc)
         return None
@@ -19004,6 +19162,67 @@ _LP_DIVE_CONCURRENT_THREADS = 3
 #: completion that converged took 1-3 s per attempt there, and the ones that ran to
 #: the cap were on assignments SCIP proves infeasible.
 _LP_DIVE_CONCURRENT_KW = {"obbt_share": 0.5, "nlp_cap": 4.0}
+
+#: The interpreter's thread switch interval while a concurrent dive runs
+#: (:func:`_lp_dive_gil_handoff_enabled`, #2492). CPython's default is 5 ms.
+_LP_DIVE_SWITCH_INTERVAL_S = 1e-4
+
+
+def _lp_dive_gil_handoff_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_GIL_HANDOFF`` (#2492), read when a concurrent dive starts.
+    ON: while a dive runs beside the phase (:class:`_ConcurrentLpDive`), the
+    interpreter's switch interval is :data:`_LP_DIVE_SWITCH_INTERVAL_S` instead of
+    CPython's 5 ms, and it is restored when the last such dive's thread ends.
+
+    The cost it removes is the GIL convoy. The phase's NLPs run on POUNCE through
+    Python callbacks (``nlp_pounce._IpoptCallbacks``), so each evaluation re-takes the
+    GIL; while the dive's thread holds it, each re-take waits up to the switch
+    interval. Measured on deb8 (``performance-plan.md`` section 183): the shared
+    start's NLP took 2.9 s alone and 8.3-8.8 s beside the dive (5.8-6.7 s with one
+    OBBT thread, so not cores), 4.05 s at 1e-4 s. ``oa_rounding``, deb8's finder:
+    1.7 s alone, 5.2-5.9 s beside the dive, 3.8-3.9 s at 1e-4 s. What remains is two
+    Python-bound threads in one process, which no interval removes. ``=0`` keeps
+    the interpreter's interval.
+
+    Default ON since its section 5 panel (113 instances, 30 s): certified 58 -> 60,
+    0 lost; gastrans582_warm31 certified in 4 of 4 runs ON and 1 of 4 OFF; wall
+    ratio 1.002."""
+    return os.environ.get("DISCOPT_LP_DIVE_GIL_HANDOFF", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+_GIL_HANDOFF_LOCK = threading.Lock()
+#: ``[active dives, the interval before the first, the interval as set]``. The
+#: interpreter keeps whole microseconds, so the value read back is compared, not
+#: :data:`_LP_DIVE_SWITCH_INTERVAL_S` (1e-4 reads back as 9.999999999999999e-05).
+_GIL_HANDOFF_STATE: list = [0, None, None]
+
+
+def _gil_handoff_acquire() -> None:
+    """Shorten the switch interval for one more concurrent dive (the first saves the
+    interpreter's own)."""
+    with _GIL_HANDOFF_LOCK:
+        if _GIL_HANDOFF_STATE[0] == 0:
+            _GIL_HANDOFF_STATE[1] = sys.getswitchinterval()
+            sys.setswitchinterval(_LP_DIVE_SWITCH_INTERVAL_S)
+            _GIL_HANDOFF_STATE[2] = sys.getswitchinterval()
+        _GIL_HANDOFF_STATE[0] += 1
+
+
+def _gil_handoff_release() -> None:
+    """One concurrent dive ended; the last restores the saved interval, unless the
+    interval is no longer ours (someone set another while the dive ran: theirs
+    stands)."""
+    with _GIL_HANDOFF_LOCK:
+        _GIL_HANDOFF_STATE[0] -= 1
+        if _GIL_HANDOFF_STATE[0] == 0:
+            if sys.getswitchinterval() == _GIL_HANDOFF_STATE[2]:
+                sys.setswitchinterval(_GIL_HANDOFF_STATE[1])
+            _GIL_HANDOFF_STATE[1] = _GIL_HANDOFF_STATE[2] = None
 
 
 def _lp_dive_concurrent_enabled() -> bool:
@@ -19051,17 +19270,31 @@ class _ConcurrentLpDive:
             name="discopt-lp-dive",
             daemon=True,
         )
-        self.thread.start()
+        # #2492: released by the thread itself when it ends, so a cancelled dive
+        # still finishing its last call keeps the short interval until it does.
+        self._handoff = _lp_dive_gil_handoff_enabled()
+        if self._handoff:
+            _gil_handoff_acquire()
+        try:
+            self.thread.start()
+        except BaseException:
+            if self._handoff:
+                _gil_handoff_release()
+            raise
 
     def _run(self, budget: float, deadline: float) -> None:
-        self.out = _lp_dive_scoped(
-            self.clone,
-            budget,
-            deadline,
-            stop=self.stop,
-            threads=_LP_DIVE_CONCURRENT_THREADS,
-            **_LP_DIVE_CONCURRENT_KW,
-        )
+        try:
+            self.out = _lp_dive_scoped(
+                self.clone,
+                budget,
+                deadline,
+                stop=self.stop,
+                threads=_LP_DIVE_CONCURRENT_THREADS,
+                **_LP_DIVE_CONCURRENT_KW,
+            )
+        finally:
+            if self._handoff:
+                _gil_handoff_release()
 
     def _record(self, found: bool) -> None:
         """Charge the dive to the solve's heuristics ledger (#2668): one call, the
@@ -19667,7 +19900,10 @@ def _stamp_layer_timing(fn: _F) -> _F:
 
     The buckets come from :mod:`discopt._timing`, which measures at FFI
     boundaries. ``rust`` and ``python`` partition the wall; ``pounce`` and ``jax``
-    are subsets of those two respectively (see ``SolveResult``).
+    are subsets of those two respectively (see ``SolveResult``). The return sites
+    therefore pass ``jax_time=0.0`` and leave the attribution to this stamp; the
+    local phase timers some of them keep (``nlp_phase_time``) are not JAX time and
+    are never published.
     """
 
     @functools.wraps(fn)
@@ -23105,7 +23341,19 @@ def solve_model(
         and _presolve_deadline.afford("binary_multilinear")
         and (has_binary_multilinear_work(model) or has_finite_domain_work(model))
     ):
-        _bml = _exact_binary_multilinear_milp(model)
+        from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+        try:
+            _bml = _exact_binary_multilinear_milp(model)
+        except WalkDeadlineReached:
+            # #2492: an unfinished probe adopts nothing (the pass is optional;
+            # skipping it only weakens structure recognition, as ``afford`` does).
+            _presolve_deadline.record_abandoned("binary_multilinear")
+            logger.info(
+                "binary-multilinear linearization: the time limit ran out in the "
+                "exact pure-MILP probe; not adopted"
+            )
+            _bml = None
         if _bml is not None:
             logger.info(
                 "binary-multilinear linearization: exact pure-MILP "
@@ -24045,8 +24293,14 @@ def solve_model(
     # so every ``now - t_start > time_limit`` deadline check and the reported
     # wall time account for the preprocessing already spent.
     t_start = _solve_t0
+    # Phase timers, read only as the per-node wall base of the #1344 heuristic
+    # contingent (``node_wall``). ``nlp_phase_time`` spans the evaluator build and
+    # the node relaxation / NLP solve phase -- POUNCE (Rust) and Python alike, not
+    # JAX (it was named ``jax_time`` before #1873 took JAX off this path). Neither
+    # is a published profile: ``SolveResult``'s timing fields are stamped from the
+    # FFI-boundary counters by ``_stamp_layer_timing``.
     rust_time = 0.0
-    jax_time = 0.0
+    nlp_phase_time = 0.0
 
     # --- AD-only user functions (dm.custom) ---
     # A CustomCall wraps an opaque JAX-traceable callable. discopt can autodiff it (so
@@ -25145,8 +25399,8 @@ def solve_model(
             wall_time=wall_time,
             node_count=0,
             rust_time=rust_time,
-            jax_time=jax_time,
-            python_time=wall_time - rust_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time - rust_time,
         )
 
     # --- Python nonlinear forward-substitution FBBT (on top of the Rust FBBT) ---
@@ -25171,8 +25425,8 @@ def solve_model(
             wall_time=wall_time,
             node_count=0,
             rust_time=rust_time,
-            jax_time=jax_time,
-            python_time=wall_time - rust_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time - rust_time,
         )
 
     # --- Root OBBT over the McCormick relaxation (range reduction) ---
@@ -25303,8 +25557,8 @@ def solve_model(
                 wall_time=wall_time,
                 node_count=0,
                 rust_time=rust_time,
-                jax_time=jax_time,
-                python_time=wall_time - rust_time - jax_time,
+                jax_time=0.0,
+                python_time=wall_time - rust_time,
             )
         if _obbt_res.n_tightened > 0:
             lb = np.maximum(lb, _obbt_res.lb)
@@ -25417,7 +25671,6 @@ def solve_model(
             time_limit,
             t_start,
             rust_time,
-            jax_time,
             incumbent_time_extension=incumbent_time_extension,
             # #933: the kernel-side mirror of the #844 policy — withhold the
             # root-fallback reserve only while the kernel is bound-less, so a
@@ -25554,8 +25807,8 @@ def solve_model(
             wall_time=wall_time,
             node_count=0,
             rust_time=rust_time,
-            jax_time=jax_time,
-            python_time=wall_time - rust_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time - rust_time,
             # #1244: stated, not derived. With no incumbent the #875 guard clears
             # ``gap_certified``, and rightly so -- no gap was formed. The bound is
             # still what the log line above calls it: a rigorous root-relaxation
@@ -25596,9 +25849,9 @@ def solve_model(
     _tree_spatial_int_cols = np.zeros(0, dtype=np.int64)
 
     # --- Compile NLP evaluator ---
-    t_jax_start = time.perf_counter()
+    t_nlp_phase = time.perf_counter()
     evaluator = _make_evaluator(model)
-    jax_time += time.perf_counter() - t_jax_start
+    nlp_phase_time += time.perf_counter() - t_nlp_phase
 
     # --- Infer constraint bounds ---
     cl_list, cu_list = _infer_constraint_bounds(model, evaluator)
@@ -27000,7 +27253,7 @@ def solve_model(
             quot=_HEUR_BUDGET_QUOT,
             key=key,
             # #2176: the node-processing wall this loop accumulates.
-            node_wall=rust_time + jax_time,
+            node_wall=rust_time + nlp_phase_time,
         )
 
     def _record_improver(cost: float, improved: bool, key: Optional[str] = None) -> None:
@@ -28101,7 +28354,7 @@ def solve_model(
                     batch_ub[i] = np.asarray(_pn_res.ub, dtype=np.float64).tolist()
 
         # Solve NLP relaxation for each node in the batch
-        t_jax_start = time.perf_counter()
+        t_nlp_phase = time.perf_counter()
 
         # Use augmented evaluator with cuts if available
         _active_evaluator = evaluator
@@ -29015,7 +29268,7 @@ def solve_model(
                             )
                         _adaptive_nlp_state["eff_stride"] = _new_stride
                         _adaptive_nlp_state["no_improve"] = 0
-        jax_time += time.perf_counter() - t_jax_start
+        nlp_phase_time += time.perf_counter() - t_nlp_phase
 
         # #1611 D-30: on a fully linear model (a MILP that reached this tree
         # because it carries a lazy_constraints / incumbent / cut callback) every
@@ -31363,7 +31616,7 @@ def solve_model(
         unproven_removal=_nonrigorous_fathom,
         frontier_capped=_frontier_capped,
     )
-    python_time = wall_time - rust_time - jax_time
+    python_time = wall_time - rust_time
 
     stats = tree.stats()
     incumbent = tree.incumbent()
@@ -32463,7 +32716,7 @@ def solve_model(
         wall_time=wall_time,
         node_count=stats["total_nodes"],
         rust_time=rust_time,
-        jax_time=jax_time,
+        jax_time=0.0,
         python_time=python_time,
         root_bound=root_bound_val,
         root_gap=root_gap_val,
@@ -35636,9 +35889,7 @@ def _solve_continuous(
     if nlp_solver == "ipm":
         nlp_solver = _default_nlp_solver()
 
-    t_jax_start = time.perf_counter()
     evaluator = _make_evaluator(model)
-    jax_time = time.perf_counter() - t_jax_start
     # Read before any wrapper (block eval, bound override) hides the property.
     _gn_in_effect = bool(getattr(evaluator, "is_gauss_newton", False))
 
@@ -35658,8 +35909,8 @@ def _solve_continuous(
             **_presolve_infeasible_fields("nonlinear bound tightening"),
             wall_time=wall_time,
             gap_certified=True,
-            jax_time=jax_time,
-            python_time=wall_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time,
         )
     lb, ub = tightened_lb, tightened_ub
     _widened_lo = _widened_hi = None
@@ -35801,7 +36052,6 @@ def _solve_continuous(
                     lagrange=np.asarray(pounce_warm_start.lagrange) / row_scaled._s,
                 )
 
-    t_jax_start = time.perf_counter()
     if nlp_solver == "pounce":
         from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
 
@@ -35823,7 +36073,6 @@ def _solve_continuous(
         nlp_result = solve_nlp(
             backend_evaluator, x0, constraint_bounds=constraint_bounds, options=opts
         )
-    jax_time += time.perf_counter() - t_jax_start
     if _gauss_newton_auto_stalled(model, _gn_in_effect, nlp_result, time_limit, t_start):
         # #2663: ``gauss_newton="auto"`` asked for Gauss-Newton where it helps. On
         # a large-residual fit it does not converge (see the helper), so solve once
@@ -35891,7 +36140,6 @@ def _solve_continuous(
         # first point stands, unconverged (local_limit). The continuation gets
         # exactly ``remaining`` -- no padding past the caller's deadline.
         if remaining >= _POUNCE_MIDPATH_MIN_CONTINUATION_TIME:
-            t_cont = time.perf_counter()
             nlp_result, converged = _pounce_midpath_continuation(
                 unscaled_evaluator,
                 nlp_result,
@@ -35905,7 +36153,6 @@ def _solve_continuous(
                 },
                 ipopt_options,
             )
-            jax_time += time.perf_counter() - t_cont
         if midpath_out is not None:
             midpath_out.append(not converged)
     if raw_status_out is not None:
@@ -35934,7 +36181,7 @@ def _solve_continuous(
             widened_out.append(_verified)
 
     wall_time = time.perf_counter() - t_start
-    python_time = wall_time - jax_time
+    python_time = wall_time
 
     if nlp_result.status == SolveStatus.OPTIMAL:
         status = "optimal"
@@ -36371,7 +36618,7 @@ def _solve_continuous(
         wall_time=wall_time,
         node_count=0,
         rust_time=0.0,
-        jax_time=jax_time,
+        jax_time=0.0,
         python_time=python_time,
         root_bound=_c_bound,
         root_gap=_c_gap,
@@ -37129,8 +37376,14 @@ def _solve_nlp_bb(
     model = _get_transformation("gdp").apply(model, method="big-m")
     _carry_solve_clocks(model_before_gdp, model)
 
+    # Phase timers, read only as the per-node wall base of the #1344 heuristic
+    # contingent (``node_wall``). ``nlp_phase_time`` spans the evaluator build and
+    # the node relaxation / NLP solve phase -- POUNCE (Rust) and Python alike, not
+    # JAX (it was named ``jax_time`` before #1873 took JAX off this path). Neither
+    # is a published profile: ``SolveResult``'s timing fields are stamped from the
+    # FFI-boundary counters by ``_stamp_layer_timing``.
     rust_time = 0.0
-    jax_time = 0.0
+    nlp_phase_time = 0.0
 
     # --- Convexity gate ---
     # #723: the caller (``solve_model`` dispatch) has already run the memoized
@@ -37203,8 +37456,8 @@ def _solve_nlp_bb(
             wall_time=wall_time,
             node_count=0,
             rust_time=rust_time,
-            jax_time=jax_time,
-            python_time=wall_time - rust_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time - rust_time,
             nlp_bb=True,
             gap_certified=_gap_certified,
         )
@@ -37266,7 +37519,7 @@ def _solve_nlp_bb(
                     # the deadline on squfl030-150persp, whose fallback entered with
                     # 0.37 s left. The documented decline below is the flag-off path.
                     raise RootCutsNotApplicable("no time left before the deadline (#2387)")
-                t_jax_start = time.perf_counter()
+                t_nlp_phase = time.perf_counter()
                 _rc_ev = _make_evaluator(model)  # pre-cut evaluator (cached)
                 _rc = generate_root_cuts(
                     model,
@@ -37284,7 +37537,7 @@ def _solve_nlp_bb(
                         else _root_cuts_mod.ROUNDS
                     ),
                 )
-                jax_time += time.perf_counter() - t_jax_start
+                nlp_phase_time += time.perf_counter() - t_nlp_phase
                 _rc_cols = flat_column_terms(model)
                 for _rc_a, _rc_r in _rc.cuts:
                     _rc_body = None
@@ -37337,9 +37590,9 @@ def _solve_nlp_bb(
     rust_time += time.perf_counter() - t_rust_start
 
     # --- Compile NLP evaluator ---
-    t_jax_start = time.perf_counter()
+    t_nlp_phase = time.perf_counter()
     evaluator = _make_evaluator(model)
-    jax_time += time.perf_counter() - t_jax_start
+    nlp_phase_time += time.perf_counter() - t_nlp_phase
 
     # --- Infer constraint bounds ---
     cl_list, cu_list = _infer_constraint_bounds(model, evaluator)
@@ -37517,7 +37770,7 @@ def _solve_nlp_bb(
             quot=_HEUR_BUDGET_QUOT,
             key=key,
             # #2176: the node-processing wall this loop accumulates.
-            node_wall=rust_time + jax_time,
+            node_wall=rust_time + nlp_phase_time,
         )
 
     def _record_improver(cost: float, improved: bool, key: Optional[str] = None) -> None:
@@ -37796,12 +38049,12 @@ def _solve_nlp_bb(
                     batch_ub[i] = list(delta["ub"])
 
         # Solve NLP at each node (no relaxation, no multistart for convex)
-        t_jax_start = time.perf_counter()
+        t_nlp_phase = time.perf_counter()
         # #2387: refresh the node NLPs' wall budget. ``remaining`` was read at the top
         # of the iteration; the batch's own deadline is ``now + max_wall_time``, so the
         # export/FBBT/in-tree-presolve work in between moved it past the solve's: on
         # squfl020-150persp a wave starting 0.05 s past the deadline ran 0.45 s more.
-        opts["max_wall_time"] = max(time_limit - (t_jax_start - t_start), 0.1)
+        opts["max_wall_time"] = max(time_limit - (t_nlp_phase - t_start), 0.1)
 
         if _use_pounce_batch and n_batch > 1:
             result_ids, result_lbs, result_sols, result_feas, _batch_trusted = _solve_batch_pounce(
@@ -38028,7 +38281,7 @@ def _solve_nlp_bb(
                     result_sols[i] = 0.5 * (lb_c + ub_c)
                     result_feas[i] = False
 
-        jax_time += time.perf_counter() - t_jax_start
+        nlp_phase_time += time.perf_counter() - t_nlp_phase
 
         if np.any(node_infeasible_mask):
             for idx in np.flatnonzero(node_infeasible_mask):
@@ -38630,7 +38883,7 @@ def _solve_nlp_bb(
         debug_quit=_debug_quit,
         frontier_capped=_frontier_capped,
     )
-    python_time = wall_time - rust_time - jax_time
+    python_time = wall_time - rust_time
 
     stats = tree.stats()
     incumbent = tree.incumbent()
@@ -39489,7 +39742,7 @@ def _solve_nlp_bb(
         wall_time=wall_time,
         node_count=stats["total_nodes"],
         rust_time=rust_time,
-        jax_time=jax_time,
+        jax_time=0.0,
         python_time=python_time,
         root_bound=root_bound_val,
         root_gap=root_gap_val,
@@ -40422,9 +40675,19 @@ def _sparse_constraint_jacobian(ev: Any, x: np.ndarray) -> Any:
 def _affine_constraint_rows(
     model: Model, n_orig: int
 ) -> Optional[tuple[Any, np.ndarray, list[tuple[int, int, Any]]]]:
-    """:func:`discopt._affine_evaluator.affine_constraint_rows` (#1720, #1743)."""
-    from discopt._affine_evaluator import affine_constraint_rows
+    """:func:`discopt._affine_evaluator.affine_constraint_rows` (#1720, #1743).
 
+    #2706: read from the memoized :class:`AffineEvaluator` when the model has one.
+    The post-solve consumers of an LP build that evaluator anyway, and it assembles
+    these same rows first (same function, same ``n``, an empty memo), so taking
+    them from it builds them once per solve instead of twice. A model it declines
+    (a quadratic objective) gets the rows built here, as before.
+    """
+    from discopt._affine_evaluator import _affine_evaluator, affine_constraint_rows
+
+    ev = _affine_evaluator(model)
+    if ev is not None and ev.n_variables == n_orig:
+        return ev._J, ev._g0, ev.constraint_row_map()
     return affine_constraint_rows(model, n_orig)
 
 
@@ -40456,6 +40719,154 @@ def _row_match_close_scalar(a: float, b: float) -> bool:
     if math.isfinite(a) and math.isfinite(b):
         return abs(a - b) <= _ROW_MATCH_ATOL + _ROW_MATCH_RTOL * abs(b)
     return bool(np.allclose(a, b, rtol=_ROW_MATCH_RTOL, atol=_ROW_MATCH_ATOL))
+
+
+#: :func:`_match_rows_vectorized`'s answer when the reference loop would itself
+#: return ``None`` (a right-hand side of the wrong length).
+_MATCH_REFUSED = object()
+
+#: Largest support bucket :func:`_match_rows_vectorized` takes; past it the
+#: reference loop's projection window (#1730) keeps the compare count down.
+_MATCH_VECTOR_MAX_BUCKET = 8
+
+
+def _csr_nonzero_rows(M) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(ptr, indices, values)`` of ``M``'s rows with explicit zeros dropped, the
+    surviving entries kept in stored order (what ``_row`` in
+    :func:`_matched_row_constraint_duals` reads)."""
+    keep = M.data != 0.0
+    csum = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(keep, dtype=np.int64)])
+    ptr = csum[np.asarray(M.indptr, dtype=np.int64)]
+    return ptr, np.asarray(M.indices[keep], dtype=np.int64), np.asarray(M.data[keep])
+
+
+def _match_rows_vectorized(J, g0, cl, cu, A_ub_s, b_ub, A_eq_s, b_eq, n_ub, n_eq, row_dual):
+    """The row matching of :func:`_matched_row_constraint_duals`, all rows at once.
+
+    #2706: the reference loop costs Python work per row and per candidate (~45 us a
+    row; 2.9 of the 4.2 ms the HiGHS route spent naming the duals of an 89-row LP).
+    This computes the same hit set, ``{(row, k, s)}`` such that ``J_k`` has row
+    ``row``'s support (same stored order, zeros dropped), every entry passes
+    ``|a - s v| <= atol + rtol |s v|`` and the right-hand side passes the same scalar
+    test, with the same float operations, then applies the same uniqueness rules.
+    Returns ``(row_value, bad_rows)``, ``_MATCH_REFUSED`` where the reference returns
+    ``None``, or ``None`` to defer to the reference loop: a support bucket larger
+    than ``_MATCH_VECTOR_MAX_BUCKET`` (where the reference windows its candidates) or
+    a non-finite right-hand side (where the scalar test defers to ``np.allclose``).
+    Callers only use it when every matrix entry is finite.
+    """
+    b_ub_v = np.zeros(0) if b_ub is None else np.asarray(b_ub, dtype=np.float64).reshape(-1)
+    b_eq_v = np.zeros(0) if b_eq is None else np.asarray(b_eq, dtype=np.float64).reshape(-1)
+    if b_ub_v.size != n_ub or b_eq_v.size != n_eq:
+        return _MATCH_REFUSED
+    import scipy.sparse as _sp
+
+    blocks = [M for M in (A_ub_s, A_eq_s) if M is not None and M.shape[0]]
+    S = blocks[0] if len(blocks) == 1 else _sp.vstack(blocks, format="csr")
+    b_all = np.concatenate([b_ub_v[:n_ub], b_eq_v[:n_eq]])
+    is_eq = np.concatenate([np.zeros(n_ub, dtype=bool), np.ones(n_eq, dtype=bool)])
+    n_s = n_ub + n_eq
+    jp, ji, jv = _csr_nonzero_rows(J)
+    sp_, si, sv = _csr_nonzero_rows(S)
+    ji_b, si_b = ji.tobytes(), si.tobytes()
+    by_key: dict[bytes, list[int]] = {}
+    for k in range(int(J.shape[0])):
+        by_key.setdefault(ji_b[8 * int(jp[k]) : 8 * int(jp[k + 1])], []).append(k)
+    pr: list[int] = []
+    pk: list[int] = []
+    for r in range(n_s):
+        ks = by_key.get(si_b[8 * int(sp_[r]) : 8 * int(sp_[r + 1])])
+        if not ks:
+            continue
+        if len(ks) > _MATCH_VECTOR_MAX_BUCKET:
+            return None
+        pr.extend([r] * len(ks))
+        pk.extend(ks)
+    pr_a = np.asarray(pr, dtype=np.int64)
+    pk_a = np.asarray(pk, dtype=np.int64)
+    L = sp_[pr_a + 1] - sp_[pr_a]
+    seg = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(L)])
+    within = np.arange(int(seg[-1]), dtype=np.int64) - np.repeat(seg[:-1], L)
+    a = sv[np.repeat(sp_[pr_a], L) + within]
+    v = jv[np.repeat(jp[pk_a], L) + within]
+    atol, rtol = _ROW_MATCH_ATOL, _ROW_MATCH_RTOL
+    hits_r: list[np.ndarray] = []
+    hits_k: list[np.ndarray] = []
+    hits_s: list[np.ndarray] = []
+    b_p = b_all[pr_a]
+    eq_p = is_eq[pr_a]
+    for s in (1.0, -1.0):
+        sv_ = s * v
+        bad = ~(np.abs(a - sv_) <= atol + rtol * np.abs(sv_))
+        cb = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(bad, dtype=np.int64)])
+        rows_ok = (cb[seg[1:]] - cb[seg[:-1]]) == 0
+        # The right-hand side the reference compares against, per pair.
+        if s > 0:
+            target_ub = cu[pk_a] - g0[pk_a]
+            usable_ub = np.isfinite(cu[pk_a])
+        else:
+            target_ub = -(cl[pk_a] - g0[pk_a])
+            usable_ub = np.isfinite(cl[pk_a])
+        target_eq = s * (cl[pk_a] - g0[pk_a])
+        target = np.where(eq_p, target_eq, target_ub)
+        usable = np.where(eq_p, cl[pk_a] == cu[pk_a], usable_ub)
+        cand = rows_ok & usable
+        if not (np.isfinite(b_p[cand]).all() and np.isfinite(target[cand]).all()):
+            return None
+        rhs_ok = np.abs(b_p - target) <= atol + rtol * np.abs(target)
+        hit = cand & rhs_ok
+        hits_r.append(pr_a[hit])
+        hits_k.append(pk_a[hit])
+        hits_s.append(np.full(int(hit.sum()), s))
+    hr = np.concatenate(hits_r)
+    hk = np.concatenate(hits_k)
+    hs = np.concatenate(hits_s)
+    count = np.bincount(hr, minlength=n_s)
+    bad_rows: set[int] = set(int(k) for k in hk[count[hr] != 1])
+    row_value: dict[int, float] = {}
+    uniq = count[hr] == 1
+    order = np.argsort(hr[uniq], kind="stable")
+    for r, k, s in zip(
+        hr[uniq][order].tolist(), hk[uniq][order].tolist(), hs[uniq][order].tolist()
+    ):
+        if k in row_value:
+            bad_rows.add(k)  # two solved rows for one source row (e.g. a split range)
+            continue
+        rd = float(row_dual[r])
+        row_value[k] = (-s * rd) if is_eq[r] else -rd
+    return row_value, bad_rows
+
+
+def _name_matched_row_duals(
+    model: Model, row_map, row_value, bad_rows
+) -> Optional[dict[str, np.ndarray]]:
+    """Name the matched row duals per source constraint (fails closed per constraint)."""
+    con_index = {id(c): i for i, c in enumerate(model._constraints)}
+    out: dict[str, np.ndarray] = {}
+    claimed: set[str] = set()
+    for start, stop, con in row_map:
+        idx = con_index.get(id(con))
+        name = con.name if con.name else (f"c{idx}" if idx is not None else None)
+        if not name or name in claimed:
+            if name:
+                out.pop(name, None)  # duplicate name: neither value is identifiable
+            continue
+        claimed.add(name)
+        rows = range(start, stop)
+        if any(k in bad_rows or k not in row_value for k in rows):
+            continue
+        vals = np.array([row_value[k] for k in rows], dtype=np.float64)
+        # A builder row is scalar; reading its shape off ``body`` would build the
+        # body the tape evaluator deliberately left unbuilt (#1712).
+        shape = (
+            () if builder_row_of(con) is not None else tuple(getattr(con.body, "shape", ()) or ())
+        )
+        # ``math.prod``: the same integer as ``np.prod`` on a shape, without numpy's
+        # reduction set-up per row (#2706).
+        if int(math.prod(shape)) != vals.size or (shape == (1,) and vals.size == 1):
+            shape = () if vals.size == 1 else (vals.size,)
+        out[name] = vals.reshape(shape)
+    return out or None
 
 
 def _matched_row_constraint_duals(
@@ -40559,6 +40970,18 @@ def _matched_row_constraint_duals(
         M_ is None or bool(np.isfinite(M_.data).all()) for M_ in (A_ub_s, A_eq_s)
     )
 
+    if _all_finite:
+        # #2706: every row compared at once when no support bucket is large; the
+        # loop below is the reference and handles the rest.
+        fast = _match_rows_vectorized(
+            J, g0, cl, cu, A_ub_s, b_ub, A_eq_s, b_eq, n_ub, n_eq, row_dual
+        )
+        if fast is not None:
+            if fast is _MATCH_REFUSED:
+                return None
+            row_value_f, bad_rows_f = fast
+            return _name_matched_row_duals(model, row_map, row_value_f, bad_rows_f)
+
     def _close(a: np.ndarray, b: np.ndarray) -> bool:
         if _all_finite and a.shape == b.shape:
             return _row_match_close_finite(a, b)
@@ -40658,30 +41081,7 @@ def _matched_row_constraint_duals(
         rd = float(row_dual[r])
         row_value[k] = (-s * rd) if is_eq else -rd
 
-    con_index = {id(c): i for i, c in enumerate(model._constraints)}
-    out: dict[str, np.ndarray] = {}
-    claimed: set[str] = set()
-    for start, stop, con in row_map:
-        idx = con_index.get(id(con))
-        name = con.name if con.name else (f"c{idx}" if idx is not None else None)
-        if not name or name in claimed:
-            if name:
-                out.pop(name, None)  # duplicate name: neither value is identifiable
-            continue
-        claimed.add(name)
-        rows = range(start, stop)
-        if any(k in bad_rows or k not in row_value for k in rows):
-            continue
-        vals = np.array([row_value[k] for k in rows], dtype=np.float64)
-        # A builder row is scalar; reading its shape off ``body`` would build the
-        # body the tape evaluator deliberately left unbuilt (#1712).
-        shape = (
-            () if builder_row_of(con) is not None else tuple(getattr(con.body, "shape", ()) or ())
-        )
-        if int(np.prod(shape)) != vals.size or (shape == (1,) and vals.size == 1):
-            shape = () if vals.size == 1 else (vals.size,)
-        out[name] = vals.reshape(shape)
-    return out or None
+    return _name_matched_row_duals(model, row_map, row_value, bad_rows)
 
 
 def _lp_qp_unpack_duals(
@@ -41106,21 +41506,73 @@ def _slack_row_orientation(
     # that row read as an inequality. ``None`` (no ``col_ub``) leaves every
     # column free, which is the pre-consolidation behaviour exactly.
     fixed = _fixed_col_mask(col_ub, A.shape[1])
-    if n_slack > 0:
-        for i in range(m):
-            best_abs = 0.0
-            best_val = 0.0
-            for k in range(indptr[i], indptr[i + 1]):
-                if indices[k] < n_orig or (fixed is not None and fixed[indices[k]]):
-                    continue
-                a = abs(data[k])
-                if a > best_abs:  # strict: ties keep the lowest column index
-                    best_abs = a
-                    best_val = data[k]
-            if best_abs > 1e-15:
-                is_ub[i] = True
-                sign[i] = 1.0 if best_val > 0 else -1.0
+    if n_slack > 0 and m > 0:
+        # Per row: the stored entry of largest ``|a|`` among the free slack columns,
+        # ties going to the first one in stored order, as a scan with a strict ``>``
+        # from ``best_abs = 0`` picks it (so a zero or NaN entry is never picked).
+        # Vectorized (#2706): the scan was a Python loop over every stored entry,
+        # run twice per HiGHS LP solve. ``test_2706_small_lp_overhead`` pins it to
+        # that loop.
+        indices = np.asarray(indices)
+        data = np.asarray(data, dtype=np.float64)
+        rows = np.repeat(np.arange(m), np.diff(np.asarray(indptr)))
+        a = np.abs(data)
+        cand = indices >= n_orig
+        if fixed is not None:
+            cand &= ~fixed[indices]
+        with np.errstate(invalid="ignore"):
+            cand &= a > 0.0
+        best_abs = np.zeros(m, dtype=np.float64)
+        np.maximum.at(best_abs, rows[cand], a[cand])
+        hit = np.flatnonzero(cand & (a == best_abs[rows]))
+        hit_rows, first = np.unique(rows[hit], return_index=True)
+        best_val = np.zeros(m, dtype=np.float64)
+        best_val[hit_rows] = data[hit[first]]
+        is_ub = best_abs > 1e-15
+        sign = np.where(is_ub & ~(best_val > 0), -1.0, 1.0)
     return is_ub, sign
+
+
+def _diag_rows_matmul(s: np.ndarray, M: Any) -> Any:
+    """``scipy.sparse.diags(s) @ M`` for a CSR ``M``, without the sparse product.
+
+    The product is SpGEMM, and its output is what every consumer of ``A_ub`` has
+    been reading (row sums like ``A_ub @ x`` add in stored order, so the order is
+    part of the result): row ``i`` holds ``s_i * M_ij`` for each stored entry, in
+    the REVERSE of ``M``'s stored order, with every product equal to zero dropped.
+    When ``M`` has no duplicate in a row this builds exactly that (#2706: the
+    general product was ~0.3 ms of a 1,950-column LP's set-up); otherwise it runs
+    the reference. ``test_2706_small_lp_overhead`` holds the two equal bitwise
+    against the installed scipy, so a change in scipy's ordering fails there.
+    """
+    import scipy.sparse as _sp
+
+    M = M.tocsr()
+    m = int(M.shape[0])
+    s = np.asarray(s, dtype=np.float64).reshape(-1)
+    if s.shape[0] != m or M.dtype != np.float64:
+        return _sp.diags(s) @ M
+    indptr = M.indptr.astype(np.int64)
+    lens = np.diff(indptr)
+    row = np.repeat(np.arange(m, dtype=np.int64), lens)
+    cols = M.indices.astype(np.int64)
+    # Duplicate-free per row: sort (row, col) pairs and look for an equal neighbour.
+    key = row * int(M.shape[1]) + cols
+    srt = np.sort(key)
+    if srt.size > 1 and bool(np.any(srt[1:] == srt[:-1])):
+        return _sp.diags(s) @ M
+    pos = np.arange(row.size, dtype=np.int64)
+    rev = indptr[row] + indptr[row + 1] - 1 - pos
+    prod = s[row] * M.data
+    order = rev  # entry p of the result's (unfiltered) layout comes from rev[p]
+    out_vals = prod[order]
+    keep = out_vals != 0.0
+    out_rows = row[order][keep]
+    new_ptr = np.zeros(m + 1, dtype=np.int64)
+    np.cumsum(np.bincount(out_rows, minlength=m), out=new_ptr[1:])
+    return _sp.csr_matrix(
+        (out_vals[keep], cols[order][keep], new_ptr), shape=M.shape, dtype=np.float64
+    )
 
 
 def _decompose_eq_slack_form_sparse(
@@ -41148,8 +41600,6 @@ def _decompose_eq_slack_form_sparse(
     Returns sparse ``A_ub``/``A_eq``. Consumers use them only via ``@`` and
     ``.shape``, which behave identically on scipy sparse matrices.
     """
-    import scipy.sparse as _sp
-
     A = A_eq_full.tocsr()
     b = np.asarray(b_eq_full, dtype=np.float64)
     is_ub, sign = _slack_row_orientation(A, n_orig, n_slack, col_ub, row_sense)
@@ -41160,7 +41610,7 @@ def _decompose_eq_slack_form_sparse(
 
     A_ub = b_ub = A_eq = b_eq = None
     if ub_idx.size:
-        A_ub = _sp.diags(sign[ub_idx]) @ orig[ub_idx, :]
+        A_ub = _diag_rows_matmul(sign[ub_idx], orig[ub_idx, :])
         b_ub = sign[ub_idx] * b[ub_idx]
     if eq_idx.size:
         A_eq = orig[eq_idx, :]
@@ -41683,7 +42133,9 @@ def _solve_lp_matrix(
     _xu = np.array(lp_data.x_u[:n_orig], dtype=np.float64)
     _xl[_xl <= -_default_side] = -_CONSTRAINT_INF
     _xu[_xu >= _default_side] = _CONSTRAINT_INF
-    bounds = list(zip(_xl.tolist(), _xu.tolist()))
+    # #2706: still the ``[(lo, hi), ...]`` list every backend reads, carrying the
+    # two arrays so the readers below need not rebuild them from it.
+    bounds = BoxBounds(_xl, _xu)
 
     # A rung that cannot emit COO (the tape / autodiff fallbacks) still returns a
     # dense array; ``_dense_A`` validates it and CSR keeps the rest of this
@@ -41912,8 +42364,12 @@ def _native_lp_ns_certificate(c, A_ub, b_ub, A_eq, b_eq, bounds, x, y, obj_const
     m_eq = 0 if A_eq is None else A_eq.shape[0]
     if y is None or np.asarray(y).shape != (m_ub + m_eq,):
         return obj, None, "", ""
-    lo = np.array([bd[0] for bd in bounds], dtype=np.float64)
-    hi = np.array([bd[1] for bd in bounds], dtype=np.float64)
+    _arrs = bounds_arrays(bounds)
+    if _arrs is not None:
+        lo, hi = _arrs
+    else:
+        lo = np.array([bd[0] for bd in bounds], dtype=np.float64)
+        hi = np.array([bd[1] for bd in bounds], dtype=np.float64)
     lo = np.where(np.isnan(lo), -_CONSTRAINT_INF, lo)
     hi = np.where(np.isnan(hi), _CONSTRAINT_INF, hi)
     xl = np.concatenate([lo, np.zeros(m_ub)])
@@ -42687,6 +43143,29 @@ def _solve_scip(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class FeasRows:
+    """A row block prepared once for :func:`_matrix_solution_feasible` (#2712).
+
+    The arbiter needs the block as float64 (CSR when sparse), its entrywise
+    ``|A|`` and each row's ``‖A_i‖_∞``; all three depend on ``A`` alone. A caller
+    that checks many points against the same rows (``LpHandle``) prepares them
+    once and passes this in place of the matrix; every other caller passes the
+    matrix and gets exactly the arithmetic it always got.
+    """
+
+    A: Any
+    abs_A: Any
+    grad_inf: np.ndarray
+
+    @classmethod
+    def of(cls, A) -> "FeasRows":
+        if isinstance(A, cls):
+            return A
+        A = _feas_matrix(A)
+        return cls(A, abs(A) if _sp_issparse(A) else np.abs(A), _row_grad_inf(A))
+
+
 def _feas_matrix(A):
     """``A`` as float64 for the feasibility arbiter: CSR when sparse, else ndarray.
 
@@ -42776,19 +43255,21 @@ def _matrix_solution_feasible(x, A_ub, b_ub, A_eq, b_eq, bounds, tol=1e-6, rtol=
         return False
     absx = np.abs(x)
     if A_ub is not None and b_ub is not None and len(b_ub):
-        A_ub = _feas_matrix(A_ub)
+        P_ub = FeasRows.of(A_ub)
+        A_ub = P_ub.A
         viol = A_ub @ x - np.asarray(b_ub, dtype=np.float64)
-        row_scale = np.asarray(abs(A_ub) @ absx, dtype=np.float64).ravel()
-        thresh = _matrix_row_threshold(A_ub, row_scale, tol, rtol)
+        row_scale = np.asarray(P_ub.abs_A @ absx, dtype=np.float64).ravel()
+        thresh = _row_threshold_from_grad(P_ub.grad_inf, row_scale, tol, rtol)
         bad = _rows_to_retest(viol, thresh, row_scale)
         thresh = _exact_overflowed_thresholds(A_ub, x, thresh, row_scale, bad, tol, rtol)
         if bad.size and _any_row_truly_violated(A_ub, x, b_ub, bad, thresh, signed=True):
             return False
     if A_eq is not None and b_eq is not None and len(b_eq):
-        A_eq = _feas_matrix(A_eq)
+        P_eq = FeasRows.of(A_eq)
+        A_eq = P_eq.A
         viol = np.abs(A_eq @ x - np.asarray(b_eq, dtype=np.float64))
-        row_scale = np.asarray(abs(A_eq) @ absx, dtype=np.float64).ravel()
-        thresh = _matrix_row_threshold(A_eq, row_scale, tol, rtol)
+        row_scale = np.asarray(P_eq.abs_A @ absx, dtype=np.float64).ravel()
+        thresh = _row_threshold_from_grad(P_eq.grad_inf, row_scale, tol, rtol)
         bad = _rows_to_retest(viol, thresh, row_scale)
         thresh = _exact_overflowed_thresholds(A_eq, x, thresh, row_scale, bad, tol, rtol)
         if bad.size and _any_row_truly_violated(A_eq, x, b_eq, bad, thresh, signed=False):
@@ -42799,7 +43280,12 @@ def _matrix_solution_feasible(x, A_ub, b_ub, A_eq, b_eq, bounds, tol=1e-6, rtol=
         # ``zip``-style truncation to the shorter of ``x``/``bounds`` — but O(n)
         # numpy instead of O(n) Python, because the MIQP B&B node gate now calls
         # this once per node rather than once per solve.
-        box = np.asarray(bounds, dtype=np.float64)
+        _arrs = bounds_arrays(bounds)
+        box = (
+            np.asarray(bounds, dtype=np.float64)
+            if _arrs is None
+            else np.stack(_arrs, axis=1).reshape(-1, 2)
+        )
         if box.size:
             k = min(x.shape[0], box.shape[0])
             # #1335: same three-part threshold as a row. A bound row is
@@ -42907,8 +43393,18 @@ def _row_truly_violated_exact(a_i, x, b_i: float, thresh_i: float, *, signed: bo
     return resid > max(Fraction(t), floor)
 
 
-def _matrix_row_threshold(A, row_scale, tol: float, rtol: float) -> np.ndarray:
+def _row_grad_inf(A) -> np.ndarray:
+    """``‖A_i‖_∞`` per row, dense or sparse (the position cap's scale)."""
+    if _sp_issparse(A):
+        # Implicit zeros take part in the max exactly as the dense zeros do.
+        return np.asarray(abs(A).max(axis=1).toarray(), dtype=np.float64).ravel()
+    return np.abs(np.asarray(A, dtype=np.float64)).max(axis=1)
+
+
+def _row_threshold_from_grad(grad_inf, row_scale, tol: float, rtol: float) -> np.ndarray:
     """Per-row violation a matrix-form solution may carry and still be feasible.
+
+    ``grad_inf`` is each row's ``‖A_i‖_∞`` (:func:`_row_grad_inf`).
 
     Three parts, in the order they bind (#1335):
 
@@ -42940,11 +43436,6 @@ def _matrix_row_threshold(A, row_scale, tol: float, rtol: float) -> np.ndarray:
     no allowance for rounding, while ``tol + rtol·row_scale`` here is exactly such
     an allowance. Passing it would restore the 2e6 this function exists to remove.
     """
-    if _sp_issparse(A):
-        # Implicit zeros take part in the max exactly as the dense zeros do.
-        grad_inf = np.asarray(abs(A).max(axis=1).toarray(), dtype=np.float64).ravel()
-    else:
-        grad_inf = np.abs(np.asarray(A, dtype=np.float64)).max(axis=1)
     capped = np.minimum(tol + rtol * row_scale, _feas_distance_cap(grad_inf))
     return np.asarray(capped, dtype=np.float64)
 
@@ -42952,7 +43443,7 @@ def _matrix_row_threshold(A, row_scale, tol: float, rtol: float) -> np.ndarray:
 def _exact_overflowed_thresholds(A, x, thresh, row_scale, rows, tol: float, rtol: float):
     """Restore the term-scaled allowance on rows whose float ``row_scale`` overflowed.
 
-    :func:`_matrix_row_threshold` takes ``min(tol + rtol·row_scale, cap)`` in floats,
+    :func:`_row_threshold_from_grad` takes ``min(tol + rtol·row_scale, cap)`` in floats,
     so a row whose term magnitudes sum past ``f64`` max (every term finite) got
     ``min(inf, cap) = cap`` -- the distance cap alone, a far LARGER allowance than
     its own rule gives (#2315: terms ``[2**1023, 2**1023, 0]`` allowed ~9e303 where
@@ -49431,11 +49922,8 @@ def _solve_miqp_bb(
     from discopt._relax.problem_classifier import extract_qp_data
 
     rust_time = 0.0
-    jax_time = 0.0
 
-    t_jax_start = time.perf_counter()
     qp_data = extract_qp_data(model)
-    jax_time += time.perf_counter() - t_jax_start
 
     n_vars, lb, ub, int_offsets, int_sizes = _extract_variable_info(model)
     n_orig = sum(v.size for v in model._variables)
@@ -49473,8 +49961,8 @@ def _solve_miqp_bb(
             wall_time=wall_time,
             node_count=0,
             rust_time=rust_time,
-            jax_time=jax_time,
-            python_time=wall_time - rust_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time - rust_time,
         )
 
     t_rust_start = time.perf_counter()
@@ -49821,7 +50309,6 @@ def _solve_miqp_bb(
             _debug_quit = True
             break
 
-        t_jax_start = time.perf_counter()
         result_ids = np.array(batch_ids, dtype=np.int64)
         # Solve every node's convex QP relaxation with POUNCE (JAX-free). The
         # batched JAX QP IPM was the last JAX dependency on the MIQP path; POUNCE
@@ -49876,8 +50363,6 @@ def _solve_miqp_bb(
                 _handle_nonclean(
                     i, result_lbs, result_sols, x_seed, obj_seed, node_lb, node_ub, result_excl
                 )
-
-        jax_time += time.perf_counter() - t_jax_start
 
         # Interactive debugger: steer point — relaxations solved, not imported.
         if _debug.fire(
@@ -49950,7 +50435,7 @@ def _solve_miqp_bb(
         debug_quit=_debug_quit,
         frontier_capped=_frontier_capped,
     )
-    python_time = wall_time - rust_time - jax_time
+    python_time = wall_time - rust_time
 
     stats = tree.stats()
     incumbent = tree.incumbent()
@@ -50368,7 +50853,7 @@ def _solve_miqp_bb(
         wall_time=wall_time + _epilogue,
         node_count=stats["total_nodes"],
         rust_time=rust_time,
-        jax_time=jax_time,
+        jax_time=0.0,
         python_time=python_time + _epilogue,
         root_bound=root_bound_val,
         root_gap=root_gap_val,

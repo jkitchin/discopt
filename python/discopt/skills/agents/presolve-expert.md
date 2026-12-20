@@ -32,7 +32,7 @@ You are an expert on discopt's presolve and bound-tightening infrastructure. You
 
 ### Key files (Python side)
 - `python/discopt/solver.py::_tighten_node_bounds` — Python hook calling into Rust presolve.
-- `python/discopt/_relax/obbt.py` (if present) — JAX-side OBBT when the LP relaxation is built on the JAX path.
+- `python/discopt/_relax/obbt.py` — Python-side OBBT over the numpy LP relaxation.
 
 ### How to inspect what presolve did
 discopt currently doesn't expose a full presolve report via the Python API (as of the current version). The Rust side logs pass-by-pass reductions when `RUST_LOG=discopt_core::presolve=debug` is set. Practical tools:

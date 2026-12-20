@@ -532,6 +532,12 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     # O(1), and it is the thing that bounds the aggregate rather than any leaf.
     ("discopt._relax.presolve_deadline", "PresolveDeadline", "trivial", "clock read per pass"),
     ("discopt._relax.presolve_deadline", "presolve_deadline_enabled", "trivial", "env read"),
+    (
+        "discopt._relax.presolve_deadline",
+        "WalkDeadline",
+        "trivial",
+        "constructor only; the walks it stops are recorded by their own rows (#2492)",
+    ),
     ("discopt._relax.model_utils", "_dcb_flat", "trivial", "flat index map"),
     ("discopt._relax.soc_rewrite", "record_squared_soc_rows", "trivial", "list append (#1933)"),
     (

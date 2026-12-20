@@ -1917,6 +1917,33 @@ def _nlp_row_equilibration_enabled() -> bool:
     )
 
 
+def _jacobian_row_abs_max(evaluator, x: np.ndarray) -> np.ndarray:
+    """``np.max(np.abs(J), axis=1, initial=0.0)`` of the Jacobian at ``x`` (#2709).
+
+    Read off the CSR when the evaluator declares ``sparse_jacobian_is_exact``
+    instead of the dense ``(m, n)`` scatter. Same values as the dense reduction: a
+    NaN entry makes its row NaN (``np.maximum`` propagates it, as ``np.max`` does),
+    an empty row is 0, and an entry that is not stored is a zero, which cannot
+    raise a maximum of absolute values above ``initial=0``.
+    """
+    import scipy.sparse as sp
+
+    if getattr(evaluator, "sparse_jacobian_is_exact", False) is True:
+        jac = evaluator.evaluate_sparse_jacobian(x)
+        if sp.issparse(jac):
+            csr = sp.csr_matrix(jac, dtype=np.float64)
+            csr.sum_duplicates()
+            out = np.zeros(csr.shape[0], dtype=np.float64)
+            nonempty = np.flatnonzero(np.diff(csr.indptr) > 0)
+            if nonempty.size:
+                out[nonempty] = np.maximum(
+                    0.0, np.maximum.reduceat(np.abs(csr.data), csr.indptr[nonempty])
+                )
+            return out
+    jac = np.asarray(evaluator.evaluate_jacobian(x), dtype=np.float64)
+    return np.max(np.abs(jac), axis=1, initial=0.0)
+
+
 def _jacobian_row_inf_norms(evaluator, x0: np.ndarray, m: int) -> Optional[np.ndarray]:
     """``max_j |dg_i/dx_j(x0)|`` per row, or ``None`` when the Jacobian has not ``m`` rows.
 
@@ -8477,8 +8504,7 @@ def solve_lp_nlp_bb(
             return False
         if float(viol.max(initial=0.0)) <= 0.0:
             return True
-        jac = np.asarray(evaluator.evaluate_jacobian(x_master), dtype=np.float64)
-        scale = np.minimum(1.0, np.max(np.abs(jac), axis=1, initial=0.0))
+        scale = np.minimum(1.0, _jacobian_row_abs_max(evaluator, x_master))
         return bool(np.all(viol <= 1e-6 * scale))
 
     if soc_outer is not None and perspective_row_epigraph is not None:

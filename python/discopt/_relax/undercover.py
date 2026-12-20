@@ -845,6 +845,63 @@ def fix_and_propagate(
     return Fixing(x, clb, cub, changed, prop.calls, prop.usable)
 
 
+def undercover_sub_mip_engine_follows_switch() -> bool:
+    """``DISCOPT_UNDERCOVER_SUBMIP_ENGINE`` (#2492), read at call time. Default ON
+    since its section 5 panel (``docs/dev/flag-retirement-audit.md``); ``=0`` keeps
+    the Rust engine.
+
+    ON: :func:`solve_sub_mip` solves its MILP on the engine ``DISCOPT_LP_ENGINE``
+    names for a pure LP / MILP (:func:`discopt.solver._lp_milp_backend`:
+    ``DISCOPT_LP_MILP_BACKEND`` when set, else HiGHS under ``auto`` when ``highspy``
+    imports, else the in-house Rust engine), through HiGHS's point-only entry
+    (:func:`discopt.solvers.milp_highs.solve_milp_point`), with the Rust engine after
+    a HiGHS ``error`` under ``auto`` (:func:`discopt.solver._lp_engine_falls_back`),
+    as the nonconvex pump's projection does
+    (:func:`discopt._relax.nonconvex_pump.projection_engine_follows_switch`). OFF:
+    the Rust engine only, the route before this flag.
+
+    Why: once the cover is fixed, the sub-MIP is a pure LP on a model with no free
+    integer column. On the DOF-deficient pooling ``stp`` models of #2492 (more
+    equality rows than columns) the in-house simplex took 1-18 s on it; measured
+    standalone (undercover at the linear-rows LP reference, 25 s, same fixing on both
+    arms, same objective where both solved): pooling_sppb5stp ITERATION_LIMIT after
+    17.5 s vs OPTIMAL in 0.41 s on HiGHS, sppc3stp 12.7 vs 0.48 s, sppc1stp 2.8 vs
+    0.30 s, sppa9stp 0.99 vs 0.07 s. Only a point leaves: the caller verifies it.
+    (HiGHS's own MILP entry first spent 23 s of Python fitting that sub-LP's rows to
+    its coefficient window, O(rows x columns); ``milp_highs._fit_rows_to_window`` now
+    fits by row slice, bit for bit the same rows, in 0.3 s.)
+
+    Panel (with ``DISCOPT_HEUR_FIRST_DOF_UNDERCOVER``, ``performance-plan.md`` section
+    182): cert-clean, both-certified wall ratio ON/OFF 0.970; on the corpus the
+    sub-MIPs it reaches are small and both engines return the same point.
+    """
+    return os.environ.get("DISCOPT_UNDERCOVER_SUBMIP_ENGINE", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+        "no",
+    )
+
+
+def _sub_mip_solvers() -> tuple[tuple[str, Any], ...]:
+    """The ``solve_milp`` engines :func:`solve_sub_mip` tries, in order: see
+    :func:`undercover_sub_mip_engine_follows_switch`."""
+    from discopt.solvers.milp_simplex import solve_milp as rust_milp
+
+    if undercover_sub_mip_engine_follows_switch():
+        from discopt.solver import _lp_engine_falls_back, _lp_milp_backend
+
+        if _lp_milp_backend() == "highs":
+            # The point-only entry: the sub-MIP's bound is never used, so the #1634
+            # presolve-free cross-solve is not run.
+            from discopt.solvers.milp_highs import solve_milp_point as highs_milp
+
+            if _lp_engine_falls_back("DISCOPT_LP_MILP_BACKEND"):
+                return (("highs", highs_milp), ("rust", rust_milp))
+            return (("highs", highs_milp),)
+    return (("rust", rust_milp),)
+
+
 def undercover_lp_ref_enabled() -> bool:
     """``DISCOPT_UNDERCOVER_LP_REF`` (#2492), read at call time. Default ON since its
     section 5 panel (in-repo corpus plus the 33 #2492 instances, 30 s: 0 problems,
@@ -1064,7 +1121,6 @@ def solve_sub_mip(
     joins ``U`` inside that box. The MILP is then a linearization in those columns,
     not exact; the caller verifies every point.
     """
-    from discopt.solvers.milp_simplex import solve_milp
     from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
 
     t0 = time.perf_counter()
@@ -1121,20 +1177,34 @@ def solve_sub_mip(
     b_ub = np.concatenate([cu[up_rows] - const[up_rows], -(cl[lo_rows] - const[lo_rows])])
     A_eq = JU[eq_rows].tocsr()
     b_eq = cl[eq_rows] - const[eq_rows]
-    res = solve_milp(
-        grad[U],
-        A_ub=A_ub if A_ub.shape[0] else None,
-        b_ub=b_ub if A_ub.shape[0] else None,
-        A_eq=A_eq if A_eq.shape[0] else None,
-        b_eq=b_eq if A_eq.shape[0] else None,
-        bounds=list(zip(lb[U].tolist(), ub[U].tolist())),
-        integrality=is_int[U].astype(np.int64),
-        time_limit=time_limit,
-        max_nodes=max_nodes,
-    )
+    deadline = None if time_limit is None else t0 + float(time_limit)
+    res = None
+    engine = ""
+    for name, solve_milp in _sub_mip_solvers():
+        left = None if deadline is None else deadline - time.perf_counter()
+        if left is not None and left <= 0.0:
+            break
+        engine = name
+        res = solve_milp(
+            grad[U],
+            A_ub=A_ub if A_ub.shape[0] else None,
+            b_ub=b_ub if A_ub.shape[0] else None,
+            A_eq=A_eq if A_eq.shape[0] else None,
+            b_eq=b_eq if A_eq.shape[0] else None,
+            bounds=list(zip(lb[U].tolist(), ub[U].tolist())),
+            integrality=is_int[U].astype(np.int64),
+            time_limit=left,
+            max_nodes=max_nodes,
+        )
+        # Only an engine error moves to the next engine (the switch's fallback rule);
+        # any other status is that engine's answer.
+        if "error" not in str(getattr(res, "status", "")).lower():
+            break
     wall = time.perf_counter() - t0
     xu = getattr(res, "x", None)
-    status = str(getattr(res, "status", ""))
+    status = str(getattr(res, "status", "no time left"))
+    if engine:
+        status = f"{status} [{engine}]"
     if xu is None:
         return SubMipOutcome(None, status, len(U), int(A_ub.shape[0] + A_eq.shape[0]), wall)
     x = x0.copy()

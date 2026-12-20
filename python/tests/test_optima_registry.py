@@ -9,11 +9,6 @@ soundness check.
 
 from __future__ import annotations
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import pytest
 from _optima import known_optimum, optima_registry
 
