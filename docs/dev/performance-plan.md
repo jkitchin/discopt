@@ -24906,3 +24906,53 @@ H 0/3). Geomean wall RN/R 0.972 over the 34 rows both certify (RN faster on 18),
 enlight_hard 10.1 -> 6.8 s; slower: 23588 5.4 -> 6.5 s. Both §5 bars pass, so the flag is
 default ON with `=0` kept. #2700 after it: R certifies as many as H (105 = 105), geomean
 1.140 > 1.0, so the issue's wall criterion is still open.
+
+## 183. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
+
+**A sub-MIP's cutoff fathomed improving points (fixed).** `TreeManager::cutoff_for(v)`
+assumed `v` is a value of the problem's own objective lattice and fathomed at `v - g`.
+A heuristic sub-MIP receives its parent's incumbent as `objective_cutoff`, and its
+fixings shift and can coarsen its lattice: with sub-MIP spacing 2 and a parent cutoff of
+-15, the rule fathomed at -17 and dropped the sub-MIP's -16, which is strictly better
+than the cutoff. The same holds for a restarted search whose presolve moved the lattice
+offset. Found by `sub_mip_stops_at_a_root_above_its_cutoff_2674`: with cutoff
+`optimum + 1` the sub-MIP, the nested solve and the top-level solve all answered
+infeasible. `cutoff_for` now applies the floor rule it already used for `optimum_only`
+lattices to every value: when `v` is not within the drift window of a lattice point, the
+cutoff is the largest lattice point below `v` (plus the drift). For a value attained on a
+lattice that holds at every feasible point nothing changes; otherwise the cutoff only
+rises, so nothing more is pruned. Test
+`off_lattice_cutoff_keeps_the_largest_lattice_point_below_it_2674`. The #2454 test that
+asserted every arm infeasible at `optimum - 0.5` had relied on the over-pruning; it now
+accepts "infeasible or a point at or above the cutoff", which is what the caller reads
+(`rens_limit_infeasible`; HiGHS's `solveSubMip` caller drops such a point the same way).
+8 #2674 instances, base flags, 30 s, 2 interleaved reps, before vs after: 6/8 certified
+in every run, identical objectives, nodes within the spread (edgecross20-040 189/148 vs
+191/189, graphpart_3pm-0344 7,322/7,438 vs 7,305/7,144).
+
+**Four sub-MIP / dive ports, measured harmful together (default OFF).**
+`DISCOPT_HIGHS_SUBMIP_BASIS_TRANSFER` (HiGHS's `basisTransfer` + `accommodateAlienBasis`
+for a RENS sub-MIP's root), `DISCOPT_HIGHS_RINS_FIX_RESET` (HiGHS's per-iteration
+`fixtolpsol`), `DISCOPT_HIGHS_DIVE_OBJ_LIMIT` (the objective limit on dive LPs) and
+`DISCOPT_HIGHS_DIVE_ITER_CHARGE` (dive iterations in the heuristic effort count). Each does
+what it ports: on edgecross20-040 all 9 basis transfers were used (sub-MIP root LP
+iterations 1,637 -> 231, 3,484 -> 585), and the first RINS dive took 944 iterations to fix
+30% (was 2,219 to fix 43%; HiGHS 490-1,146). Falsified: that the sub-MIP's LP start was
+its cost. With the transfer each large sub-MIP still took about 2.4 s; the time is root
+separation (`SepCmir`, `SepHsTableau`), the legacy `DiveRepair` at the sub-MIP root
+(~280 ms each, no HiGHS counterpart), exact DSE weights and nested sub-MIPs. On the 8
+instances (2 interleaved reps, 30 s) base certified 6/8 in both reps, the bundle 5/8 in
+both: edgecross10-050 lost each time (about 1,910 nodes, bound 264-271). Single flags on
+edgecross10-050 (one run each): base 28.2 s, `DIVE_ITER_CHARGE` 26.6 s, the other three
+lost it. edgecross10-050 certifies at 27-28 s of 30, so this is the instance most exposed
+to any shift of the tree; the measurement says "not helpful here", not "unsound".
+`DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF` (a sub-MIP stops at a root above its cutoff, as
+HiGHS's root LP under `setObjectiveLimit`) is in the base configuration of these panels.
+Rows in `flag-retirement-audit.md`.
+
+Where #2674 stands on these 8 (Rust engine, 30 s): certified chimera_mis-01/02,
+edgecross10-050, graphpart_clique-30, graphpart_3pm-0344, maxcsp; open edgecross20-040
+(57 found, bound 31-35; HiGHS certifies at 11 s) and tls5 (10.4, bound 4.2; HiGHS 26 s,
+2,095 nodes). With sub-MIPs off (`DISCOPT_MILP_SUBMIP=0`) edgecross20-040 certifies at
+about 20 s in 209 nodes, so its gap is sub-MIP cost; tls5 with the optimum given as a
+cutoff still takes 58.7 s and 2,866 nodes, so its gap is node throughput and tree size.

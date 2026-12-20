@@ -26,6 +26,7 @@ fn warm_and_cold_solves_find_the_minimum() {
     let basis = Basis {
         col_status: vec![1, 1, 1, 0],
         basic_vars: vec![0, 1, 2],
+        dse: None,
     };
     let mut checked = 0;
     for a in [repeated(), summed()] {

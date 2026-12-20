@@ -4813,6 +4813,8 @@ struct DiveCtx<'a> {
     min_rate_rins: f64,
     simplex: &'a SimplexOptions,
     dive_deadline: std::time::Instant,
+    /// The dive's LP iterations so far ([`DiveIterCharge`]).
+    lp_iters: &'a std::cell::Cell<usize>,
 }
 
 /// One branching decision of the dive: `x_j >= val` (`lower`) or `x_j <= val`, with
@@ -4832,6 +4834,35 @@ struct DiveState {
     stack: Vec<DiveDecision>,
     nback: usize,
     fixtolpsol: bool,
+}
+
+/// `DISCOPT_HIGHS_RINS_FIX_RESET` (#2674): every step of a RINS dive starts in the
+/// RINS neighbourhood again, as HiGHS's does: `RINS` declares `bool fixtolpsol = true;`
+/// inside its `while (true)` dive loop (`HighsPrimalHeuristics.cpp` 1.16.1), so a step
+/// whose LP has no fractional column agreeing with the incumbent first fixes every
+/// integer column where the current LP equals the incumbent, and falls back to fixing
+/// fractional columns (`calcFixVal`, until the change reaches 0.5) only for that step.
+/// Ours kept the fallback for the rest of the dive ([`DiveState::fixtolpsol`]), so each
+/// later step fixed a handful of fractional columns where HiGHS's fixed every agreeing
+/// one: on edgecross20-040 (30 s) our first RINS dive used 26 LPs and 2,219 iterations
+/// where HiGHS's used 490 iterations. Primal only (which neighbourhood a heuristic
+/// searches); never a bound. `=0` keeps the old dive; garbage is refused.
+fn rins_fix_reset_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = RINS_FIX_RESET_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_RINS_FIX_RESET") {
+        Err(_) => false,
+        Ok(v) => parse_switch("DISCOPT_HIGHS_RINS_FIX_RESET", &v),
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`rins_fix_reset_enabled`].
+    static RINS_FIX_RESET_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The dive's backtrack budget (HiGHS: `if (nbacktracks >= 10) break;`).
@@ -5004,7 +5035,11 @@ fn dive_with_backtracking(
                     cx.simplex,
                 ),
             };
-            if warm && !matches!(sol.status, LpStatus::Optimal | LpStatus::Infeasible) {
+            cx.lp_iters.set(cx.lp_iters.get() + sol.iters);
+            if warm
+                && !sol.obj_bound_exit
+                && !matches!(sol.status, LpStatus::Optimal | LpStatus::Infeasible)
+            {
                 sol = solve_lp_root_csc(
                     &cx.cut.csc,
                     cx.cut.m,
@@ -5015,8 +5050,12 @@ fn dive_with_backtracking(
                     &cx.cut.b,
                     cx.simplex,
                 );
+                cx.lp_iters.set(cx.lp_iters.get() + sol.iters);
             }
-            if sol.status == LpStatus::Infeasible {
+            if sol.status == LpStatus::Infeasible || sol.obj_bound_exit {
+                if sol.obj_bound_exit {
+                    crate::profile::incr(crate::profile::Ctr::SubMipDiveObjLimit);
+                }
                 if !dive_backtrack(prop, l, u, &mut st.stack, &mut st.nback, true) {
                     break;
                 }
@@ -5037,6 +5076,11 @@ fn dive_with_backtracking(
         let stop_rate = (1.0 - (1.0 - fixing) * 0.9).min(cx.target);
         let mut branched = 0usize;
         let mut infeasible = false;
+        // HiGHS's RINS declares `bool fixtolpsol = true;` inside its dive loop: each
+        // step starts by fixing towards the incumbent again ([`rins_fix_reset_enabled`]).
+        if rins_fix_reset_enabled() {
+            st.fixtolpsol = cx.inc.is_some();
+        }
         if let (Some((ix, _)), true) = (cx.inc, st.fixtolpsol) {
             let any_frac_agree = cx.order.iter().any(|&j| {
                 l[j] < u[j]
@@ -5261,6 +5305,10 @@ fn try_rens_highs(
     };
     let mut dive_deadline = dive_window(t0);
     crate::profile::incr(crate::profile::Ctr::SubMipRensRun);
+    // HiGHS charges the dive's LP iterations to the caller's heuristic count on every
+    // way out of RENS/RINS ([`DiveIterCharge`]).
+    let dive_iters = std::cell::Cell::new(0usize);
+    let _charge = DiveIterCharge(&dive_iters);
     let (mut l, mut u) = (cut.l.clone(), cut.u.clone());
     let free_ints: Vec<usize> = order.iter().copied().filter(|&j| l[j] < u[j]).collect();
     let n_total = free_ints.len();
@@ -5348,6 +5396,15 @@ fn try_rens_highs(
     };
     let mut simplex = opts.simplex.clone();
     simplex.deadline = Some(dive_deadline);
+    // HiGHS's dive LPs carry the objective limit (`evaluateNode` under
+    // `setObjectiveLimit(upper_limit)`): a dive node whose LP passes it is pruned
+    // ([`dive_obj_limit_enabled`]).
+    if dive_obj_limit_enabled() {
+        if let Some(lim) = obj_limit.filter(|v| v.is_finite() && *v < INFEAS_SENTINEL - 1.0) {
+            let z = lim - obj_const;
+            simplex.objective_bound = Some(z + 1e-6 * (1.0 + z.abs()));
+        }
+    }
     let mut x: Vec<f64> = node_x[..ns].to_vec();
     // Warm-start the dive from the node's optimal basis when it spans this LP (the
     // node LP and the post-root LP are the same matrix unless rows were added since).
@@ -5383,6 +5440,7 @@ fn try_rens_highs(
                     min_rate_rins,
                     simplex: &simplex,
                     dive_deadline,
+                    lp_iters: &dive_iters,
                 },
                 &mut st,
                 retried,
@@ -5559,9 +5617,14 @@ fn try_rens_highs(
                         solve_lp_root_csc(&cut.csc, cut.m, cut.n, &cut.c, &l, &u, &cut.b, &simplex)
                     }
                 };
-                if warm && !matches!(sol.status, LpStatus::Optimal | LpStatus::Infeasible) {
+                dive_iters.set(dive_iters.get() + sol.iters);
+                if warm
+                    && !sol.obj_bound_exit
+                    && !matches!(sol.status, LpStatus::Optimal | LpStatus::Infeasible)
+                {
                     sol =
                         solve_lp_root_csc(&cut.csc, cut.m, cut.n, &cut.c, &l, &u, &cut.b, &simplex);
+                    dive_iters.set(dive_iters.get() + sol.iters);
                 }
                 if sol.status != LpStatus::Optimal || sol.x.len() < ns {
                     (l, u) = snap;
@@ -5643,7 +5706,12 @@ fn try_rens_highs(
         let res = {
             let _t = crate::profile::Timer::new(crate::profile::Phase::SubMip);
             let _nest = SubMipNest::enter();
+            let hint: Option<Basis> = submip_basis_transfer_enabled()
+                .then(|| basis.clone())
+                .flatten()
+                .filter(|b| b.basic_vars.len() == cut.m && b.col_status.len() == cut.n);
             run_sub_mip_budgeted(cut.m + cut.n, work, share_sub, |o| {
+                let _hint = SubMipBasisHint::set(hint.clone());
                 solve_milp_node_hooked(
                     cut.csc.clone(),
                     cut.m,
@@ -6081,6 +6149,205 @@ fn record_fixing_outcome(rate: f64, infeasible: bool, improved: bool) {
     });
 }
 
+thread_local! {
+    /// The basis a RENS/RINS dive ended on, over the sub-MIP's input (its rows and
+    /// columns), for the sub-MIP's root ([`submip_basis_transfer_enabled`]).
+    static SUBMIP_BASIS_HINT: std::cell::RefCell<Option<Basis>> = const { std::cell::RefCell::new(None) };
+    /// That basis mapped into the space the sub-MIP's search runs in (after its
+    /// presolve), for the first root LP of the search to start from.
+    static ROOT_START_BASIS: std::cell::RefCell<Option<Basis>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `DISCOPT_HIGHS_SUBMIP_BASIS_TRANSFER` (#2674): a RENS/RINS sub-MIP's root LP starts
+/// from the basis its dive ended on, mapped through the sub-MIP's presolve, as HiGHS's
+/// does: `solveSubMip` passes `heurlp.getLpSolver().getBasis()` as `rootbasis`, and
+/// `HighsMipSolverData::basisTransfer` (1.16.1) gives every row and column presolve
+/// kept its status there; the LP solver then completes that "alien" basis
+/// (`accommodateAlienBasis`: factor it, give rows left without a pivot their logical).
+/// Without it our sub-MIP root LP started cold: 450-2,400 dual iterations on
+/// edgecross20-040 where HiGHS's took 67, and since a sub-MIP's heuristics are gated
+/// by `heuristic_lp_iterations < 0.8 * total_lp_iterations`, the cold root also opened
+/// the gate for the nested RENS/RINS that were most of a sub-MIP's time. Changes only
+/// where an LP starts; the start is verified like any warm start, and a transfer that
+/// cannot be completed is dropped (cold start). Primal only: a sub-MIP issues no
+/// bound. Default OFF pending the panel; garbage is refused.
+fn submip_basis_transfer_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = BASIS_TRANSFER_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_HIGHS_SUBMIP_BASIS_TRANSFER") {
+            Err(_) => false,
+            Ok(v) => parse_switch("DISCOPT_HIGHS_SUBMIP_BASIS_TRANSFER", &v),
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`submip_basis_transfer_enabled`].
+    static BASIS_TRANSFER_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Holds a sub-MIP's basis hint for the duration of its solve and clears both hint
+/// slots when the solve returns, consumed or not.
+struct SubMipBasisHint;
+
+impl SubMipBasisHint {
+    fn set(b: Option<Basis>) -> Self {
+        SUBMIP_BASIS_HINT.with(|c| *c.borrow_mut() = b);
+        ROOT_START_BASIS.with(|c| *c.borrow_mut() = None);
+        SubMipBasisHint
+    }
+}
+
+impl Drop for SubMipBasisHint {
+    fn drop(&mut self) {
+        SUBMIP_BASIS_HINT.with(|c| *c.borrow_mut() = None);
+        ROOT_START_BASIS.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// The start basis for a sub-MIP's first root LP of `m` rows and `n` columns: the
+/// presolve-mapped transfer, else the untransformed hint (a sub-MIP its presolve did
+/// not reduce), when it has exactly that shape. Taken: a later root starts as before.
+fn take_root_start_basis(m: usize, n: usize) -> Option<Basis> {
+    if !in_sub_mip() {
+        return None;
+    }
+    let fits = |b: &Basis| b.basic_vars.len() == m && b.col_status.len() == n;
+    let mapped = ROOT_START_BASIS.with(|c| c.borrow_mut().take());
+    let raw = SUBMIP_BASIS_HINT.with(|c| c.borrow_mut().take());
+    let b = mapped.filter(fits).or(raw.filter(fits))?;
+    crate::profile::incr(crate::profile::Ctr::SubMipBasisTransferUsed);
+    Some(b)
+}
+
+/// HiGHS's `basisTransfer` followed by `accommodateAlienBasis`, into the layout
+/// `solve_presolved` rebuilds: column `q` of the reduced problem had status
+/// `src_status(q)` in the hint (`None`: a column the hint does not know, made basic),
+/// `flip(q)` when its orientation is reversed (a negative scale). The basic columns
+/// are capped at `m`, padded with slacks, and factored; each variable left without a
+/// pivot is replaced by the slack of a row left without one (`row_slack`, the
+/// equivalent of HiGHS's logical). `None` when such a row has no slack.
+#[allow(clippy::too_many_arguments)]
+fn complete_transferred_basis(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    src_status: &dyn Fn(usize) -> Option<i8>,
+    flip: &dyn Fn(usize) -> bool,
+    row_slack: &[Option<usize>],
+) -> Option<Basis> {
+    use crate::lp::hfactor::{
+        ColMatrix, HFactor, DEFAULT_PIVOT_THRESHOLD, DEFAULT_PIVOT_TOLERANCE,
+    };
+    let mut st = vec![AT_LOWER; n];
+    let mut cand: Vec<usize> = Vec::new();
+    for q in 0..n {
+        match src_status(q) {
+            Some(BASIC) | None => cand.push(q),
+            Some(s) => {
+                st[q] = if flip(q) {
+                    if s == AT_LOWER {
+                        AT_UPPER
+                    } else {
+                        AT_LOWER
+                    }
+                } else {
+                    s
+                }
+            }
+        }
+    }
+    cand.truncate(m);
+    if cand.len() < m {
+        let mut in_b = vec![false; n];
+        for &q in &cand {
+            in_b[q] = true;
+        }
+        for &q in row_slack.iter().flatten() {
+            if cand.len() == m {
+                break;
+            }
+            if !in_b[q] {
+                in_b[q] = true;
+                cand.push(q);
+            }
+        }
+        if cand.len() < m {
+            return None;
+        }
+    }
+    let (cp, ri, va) = csc.raw();
+    let a = ColMatrix {
+        num_col: n as i32,
+        num_row: m as i32,
+        start: cp.iter().map(|&v| v as i32).collect(),
+        index: ri.iter().map(|&v| v as i32).collect(),
+        value: va.to_vec(),
+    };
+    let mut bi: Vec<i32> = cand.iter().map(|&q| q as i32).collect();
+    let mut f = HFactor::setup(
+        &a,
+        m as i32,
+        DEFAULT_PIVOT_THRESHOLD,
+        DEFAULT_PIVOT_TOLERANCE,
+    );
+    if f.build(&a, &mut bi) < 0 {
+        return None;
+    }
+    let mut basic = Vec::with_capacity(m);
+    for &v in &bi {
+        let v = v as usize;
+        let q = if v >= n { row_slack[v - n]? } else { v };
+        basic.push(q);
+    }
+    // A slack that replaced a dependent column can already be basic: then the basis is
+    // not what the factorization proved nonsingular.
+    let mut was_cand = vec![false; n];
+    for &q in &cand {
+        was_cand[q] = true;
+    }
+    let mut seen = vec![false; n];
+    for &q in &basic {
+        if std::mem::replace(&mut seen[q], true) {
+            return None;
+        }
+    }
+    for q in 0..n {
+        if seen[q] {
+            st[q] = BASIC;
+        } else if st[q] == BASIC || was_cand[q] {
+            st[q] = if l[q] > -INF {
+                AT_LOWER
+            } else if u[q] < INF {
+                AT_UPPER
+            } else {
+                AT_LOWER
+            };
+        }
+    }
+    // A transferred nonbasic status on a side the reduced box made infinite moves to
+    // the finite side.
+    for q in 0..n {
+        if st[q] == AT_UPPER && u[q] >= INF && l[q] > -INF {
+            st[q] = AT_LOWER;
+        } else if st[q] == AT_LOWER && l[q] <= -INF && u[q] < INF {
+            st[q] = AT_UPPER;
+        }
+    }
+    Some(Basis {
+        col_status: st,
+        basic_vars: basic,
+        dse: None,
+    })
+}
+
 /// RAII marker for [`SUB_MIP_NEST`] around a heuristic sub-MIP solve.
 struct SubMipNest;
 
@@ -6146,6 +6413,110 @@ fn charge_sub_mip(
         }
         v[d] += c;
     });
+}
+
+/// `DISCOPT_HIGHS_DIVE_ITER_CHARGE` (#2674): the LP iterations of a RENS/RINS dive
+/// count as the caller's heuristic LP iterations, as HiGHS adds
+/// `heur.getLocalLpIterations()` to `heuristic_lp_iterations` on every way out of
+/// `RENS`/`RINS` (`HighsPrimalHeuristics.cpp` 1.16.1: after the sub-MIP, in
+/// `subMipShouldRetry`, and on the dive-only exits). Without it only a finished
+/// sub-MIP's iterations were charged ([`charge_sub_mip`]), so the effort gate
+/// (`moreHeuristicsAllowed`, `heuristic_lp_iterations < effort * total`) never saw the
+/// dives: inside a heuristic sub-MIP, whose own LP work is a few hundred iterations, a
+/// nested RENS dive of ~1,300 iterations left the gate open for nested RINS and its
+/// retries. Measured on edgecross20-040 (12 s): those nested tries were ~1.3 s of a
+/// 2.2 s sub-MIP. Primal only: it decides which heuristics run, never a bound.
+/// Default OFF pending the panel; garbage is refused.
+fn dive_iter_charge_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = DIVE_ITER_CHARGE_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_DIVE_ITER_CHARGE") {
+        Err(_) => false,
+        Ok(v) => parse_switch("DISCOPT_HIGHS_DIVE_ITER_CHARGE", &v),
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only overrides of [`sub_mip_root_cutoff_enabled`] and
+    /// [`dive_obj_limit_enabled`].
+    static SUBMIP_ROOT_CUTOFF_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static DIVE_OBJ_LIMIT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`dive_iter_charge_enabled`].
+    static DIVE_ITER_CHARGE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF` (#2674): a heuristic sub-MIP stops at its root
+/// once a root LP's value is above its `objective_cutoff` (on the objective lattice,
+/// `cutoff_for`), and answers infeasible. HiGHS sets a sub-MIP's `upper_limit` to
+/// `objective_bound` before the root and solves every LP under that objective limit
+/// (`HighsLpRelaxation::setObjectiveLimit`), so such a root is pruned before any
+/// separation round or root heuristic. Ours went on: on edgecross20-040 (30 s) a RINS
+/// sub-MIP reported "Optimal 188, 0 nodes" against a cutoff of 73 after root rounds
+/// and four nested RENS (~1.4 s). The root LP is a relaxation of the sub-MIP (its box,
+/// valid cuts), so nothing below the cutoff is lost; a sub-MIP issues no certificate,
+/// and its caller already reads "nothing below the cutoff" as infeasible
+/// ([`rens_limit_infeasible`]). Never consulted outside a sub-MIP. Default OFF pending
+/// the panel; garbage is refused.
+fn sub_mip_root_cutoff_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SUBMIP_ROOT_CUTOFF_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF") {
+        Err(_) => false,
+        Ok(v) => parse_switch("DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF", &v),
+    })
+}
+
+/// `DISCOPT_HIGHS_DIVE_OBJ_LIMIT` (#2674): the LPs of a RENS/RINS dive run under the
+/// caller's objective limit (the cutoff on the objective lattice), and a dive node
+/// whose LP passes it is treated as infeasible and backtracked, as HiGHS's dive
+/// evaluates its nodes under `setObjectiveLimit(upper_limit)` and prunes them. Ours
+/// solved every dive LP to optimality. Primal only: a dive changes no bound. Default
+/// OFF pending the panel; garbage is refused.
+fn dive_obj_limit_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = DIVE_OBJ_LIMIT_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_DIVE_OBJ_LIMIT") {
+        Err(_) => false,
+        Ok(v) => parse_switch("DISCOPT_HIGHS_DIVE_OBJ_LIMIT", &v),
+    })
+}
+
+/// Add `k` LP iterations to this driver depth's heuristic count ([`HEUR_LP_ITERS`]).
+fn charge_heur_lp_iters(k: i64) {
+    let d = MILP_DEPTH.with(|x| x.get()) as usize;
+    HEUR_LP_ITERS.with(|v| {
+        let mut v = v.borrow_mut();
+        if v.len() <= d {
+            v.resize(d + 1, 0);
+        }
+        v[d] += k;
+    });
+}
+
+/// Charges a RENS/RINS dive's LP iterations to the caller's heuristic count when the
+/// heuristic returns, whichever way it returns ([`dive_iter_charge_enabled`]).
+struct DiveIterCharge<'a>(&'a std::cell::Cell<usize>);
+
+impl Drop for DiveIterCharge<'_> {
+    fn drop(&mut self) {
+        if dive_iter_charge_enabled() {
+            charge_heur_lp_iters(self.0.get() as i64);
+        }
+    }
 }
 
 thread_local! {
@@ -7659,6 +8030,11 @@ fn solve_presolved(
     let mut has_slack = vec![false; m2];
     // Recorded after the search (its `begin_solve` resets the counters).
     let mut rewritten_kept = 0u64;
+    // Per rebuilt slack column (after the `k` structurals): the input column it is
+    // (`None` for a row presolve added) and its row's scale; per reduced row, its slack.
+    let mut slack_src: Vec<Option<usize>> = Vec::new();
+    let mut slack_t: Vec<f64> = Vec::new();
+    let mut row_slack: Vec<Option<usize>> = vec![None; m2];
     for j in ns..n {
         let (ri, rv) = csc.col(j);
         let (i, sigma) = ri
@@ -7692,6 +8068,9 @@ fn solve_presolved(
         su += 1e-9 * (1.0 + su.abs());
         cols.push(vec![(r2, sigma)]);
         c2.push(0.0);
+        slack_src.push(Some(j));
+        slack_t.push(p.row_scale[r2]);
+        row_slack[r2] = Some(cols.len() - 1);
         // A side of a row presolve rewrote past its shift (`Presolved::row_rewritten`)
         // that moved past the original slack's bound (beyond the rounding allowance) is
         // taken as is: that bound belongs to the original coefficients, and imposing it
@@ -7759,6 +8138,9 @@ fn solve_presolved(
         su += 1e-9 * (1.0 + su.abs());
         cols.push(vec![(r2, 1.0)]);
         c2.push(0.0);
+        slack_src.push(None);
+        slack_t.push(1.0);
+        row_slack[r2] = Some(cols.len() - 1);
         l2.push(if sl.is_finite() { sl } else { -INF });
         u2.push(if su.is_finite() { su } else { INF });
     }
@@ -7846,6 +8228,40 @@ fn solve_presolved(
         // negate one. Continuous columns (the only ones `scaleMIP` scales) carry no
         // branching pseudocost, so this matters only for those integer transforms.
         highs_env::map_pscost_init(&p.keep_cols);
+    }
+    // HiGHS `basisTransfer`: a sub-MIP's dive basis, mapped into the reduced problem.
+    if in_sub_mip() {
+        let hint = SUBMIP_BASIS_HINT.with(|c| {
+            let h = c.borrow();
+            h.as_ref()
+                .is_some_and(|h| h.col_status.len() == n && h.basic_vars.len() == m)
+        });
+        if hint {
+            let h = SUBMIP_BASIS_HINT
+                .with(|c| c.borrow_mut().take())
+                .expect("checked above");
+            let src = |q: usize| -> Option<i8> {
+                if q < k {
+                    Some(h.col_status[p.keep_cols[q]])
+                } else {
+                    slack_src[q - k].map(|j| h.col_status[j])
+                }
+            };
+            let flip = |q: usize| {
+                if q < k {
+                    p.col_scale[q] < 0.0
+                } else {
+                    slack_t[q - k] < 0.0
+                }
+            };
+            match complete_transferred_basis(&csc2, m2, n2, &l2, &u2, &src, &flip, &row_slack) {
+                Some(bs) => {
+                    crate::profile::incr(crate::profile::Ctr::SubMipBasisTransfer);
+                    ROOT_START_BASIS.with(|c| *c.borrow_mut() = Some(bs));
+                }
+                None => crate::profile::incr(crate::profile::Ctr::SubMipBasisTransferRefused),
+            }
+        }
     }
     let res2 = search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2);
     // After the search: its `begin_solve` resets the counters.
@@ -9430,12 +9846,11 @@ fn solve_milp_node_search(
     // up to its feasibility tolerance. Either way the lattice is an `optimum_only` one:
     // the optimal value is still a lattice point (some optimum has every implied column
     // integral), so the bound lift stays sound, and `cutoff_for` cuts below the largest
-    // lattice point under an off-lattice incumbent.
+    // lattice point under an off-lattice incumbent (it does so for any off-lattice value).
     let lattice = lattice.map(|mut l| {
         l.optimum_only |= !opts.implied_int_cols.is_empty();
         l
     });
-    tm.set_objective_lattice_optimum_only(lattice.is_some_and(|l| l.optimum_only));
     if lattice.is_some_and(|l| l.optimum_only) && milp_depth == 0 {
         crate::profile::incr(crate::profile::Ctr::ObjLatticeInterval);
     }
@@ -9980,7 +10395,9 @@ fn solve_milp_node_search(
     // Optimal basis from the last successful root-cut solve, with the matrix size
     // (`n_w`) it was computed at. Reused to warm-start the root B&B node so it does
     // not re-derive the augmented LP from a cold slack basis. See `root_warm_basis`.
-    let mut root_basis: Option<(Basis, usize)> = None;
+    // A heuristic sub-MIP's root starts from its caller's dive basis
+    // ([`submip_basis_transfer_enabled`]).
+    let mut root_basis: Option<(Basis, usize)> = take_root_start_basis(m_w, n_w).map(|b| (b, n_w));
     // Snapshot of the matrix as it stood before any root cut, kept so the cut
     // cleanup after the loop can rebuild from it with a subset of the cuts. Only
     // taken when more than one round can run: with `cut_rounds == 1` every cut is
@@ -10066,6 +10483,9 @@ fn solve_milp_node_search(
     let mut first_root_x: Option<Vec<f64>> = None;
     let mut central_pending = central_rounding_enabled() && milp_depth == 0 && opts.heuristics;
     let mut root_rens_ran = false;
+    // A heuristic sub-MIP whose root LP reached its `objective_cutoff`
+    // ([`sub_mip_root_cutoff_enabled`]).
+    let mut sub_root_cut_off = false;
     if opts.root_cuts > 0 {
         let _t = crate::profile::Timer::new(crate::profile::Phase::RootCutLoop);
         let mut total_cuts = 0usize;
@@ -10116,6 +10536,9 @@ fn solve_milp_node_search(
                 opts.cut_rounds
             };
         for root_pass in 0..if root_rens_on { 2 } else { 1 } {
+            if sub_root_cut_off {
+                break;
+            }
             if root_pass > 0 {
                 // Root RENS (HiGHS `evaluateRootNode`): on the root LP point, after the
                 // first pass of rounds. Only an improved incumbent earns a second pass.
@@ -10388,6 +10811,20 @@ fn solve_milp_node_search(
                 root_solves += 1;
                 if root.status != LpStatus::Optimal {
                     break;
+                }
+                // HiGHS sets a sub-MIP's `upper_limit` to its `objective_bound` before
+                // the root and gives every LP that objective limit, so a root LP whose
+                // value reaches it ends the sub-MIP: no separation, no heuristics.
+                if in_sub_mip() && sub_mip_root_cutoff_enabled() {
+                    if let Some(c) = opts.objective_cutoff.filter(|v| v.is_finite()) {
+                        let lim = tm.cutoff_for(c);
+                        let z = root.obj + obj_const;
+                        if z > lim + 1e-6 * (1.0 + lim.abs()) {
+                            crate::profile::incr(crate::profile::Ctr::SubMipRootCutoff);
+                            sub_root_cut_off = true;
+                            break;
+                        }
+                    }
                 }
                 // `DISCOPT_MILP_ROOT_ROUND_BOUND`: a finished round's LP (original rows
                 // plus valid cuts, over the root box) is a relaxation of the MILP, so the
@@ -11200,6 +11637,14 @@ fn solve_milp_node_search(
                     }
                 }
             }
+        }
+    }
+
+    // The sub-MIP's root LP reached its cutoff: no point below it in this box, its
+    // answer (HiGHS: the root node is pruned and the sub-MIP reports infeasible).
+    if sub_root_cut_off {
+        if let Some(r) = trusted_sub_mip_infeasible(ns, 0, lp_iters, opts) {
+            return r;
         }
     }
 
@@ -20888,7 +21333,16 @@ mod tests {
                 (&off, "re-deciding sub-MIP"),
                 (&top, "nested"),
             ] {
-                assert_eq!(r.status, MilpStatus::Infeasible, "{name}: {r:?}");
+                // "Nothing below the cutoff": infeasible, or a point at or above it,
+                // which the caller reads the same way (`rens_limit_infeasible`; HiGHS's
+                // sub-MIP also returns such a point and its caller's `trySolution`
+                // drops it). #2674: before `cutoff_for` kept the lattice point below an
+                // off-lattice cutoff, every arm was pruned to infeasible at -0.5 - 1.
+                assert!(
+                    r.status == MilpStatus::Infeasible
+                        || rens_limit_infeasible(r, o.objective_cutoff),
+                    "{name}: {r:?}"
+                );
             }
             // A solve outside a sub-MIP never trusts.
             assert_eq!(k_top.0, 0, "trusted outside a sub-MIP");
@@ -22384,6 +22838,330 @@ mod tests {
         assert_eq!(sb_budget(Some(r3), 10_000, 0, 5_000), (25_000, 122_500));
         // Heuristic iterations are excluded from the total.
         assert_eq!(sb_budget(None, 50_000, 20_000, 10_000), (10_000, 110_000));
+    }
+
+    /// A random small MILP in the driver's standard form (`ns` structurals, one slack
+    /// per row), for the #2674 sub-MIP tests below.
+    fn random_milp_2674(
+        seed: &mut u64,
+    ) -> (
+        Vec<f64>,
+        usize,
+        usize,
+        usize,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+    ) {
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((*seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let ns = rnd(5, 9) as usize;
+        let m = rnd(3, 6) as usize;
+        let n = ns + m;
+        let mut a = vec![0.0; m * n];
+        for i in 0..m {
+            for j in 0..ns {
+                a[i * n + j] = rnd(-1, 4) as f64;
+            }
+            a[i * n + ns + i] = 1.0;
+        }
+        let b: Vec<f64> = (0..m).map(|_| rnd(4, 14) as f64).collect();
+        let mut c: Vec<f64> = (0..ns).map(|_| -(rnd(1, 6) as f64)).collect();
+        c.extend(std::iter::repeat_n(0.0, m));
+        let l = vec![0.0; n];
+        let mut u: Vec<f64> = (0..ns).map(|_| rnd(1, 3) as f64).collect();
+        u.extend(std::iter::repeat_n(INF, m));
+        (a, m, n, ns, b, c, l, u)
+    }
+
+    /// `DISCOPT_HIGHS_SUBMIP_BASIS_TRANSFER` end to end (#2674): a sub-MIP given its
+    /// caller's basis (here the root LP's optimal one) starts its root LP from it,
+    /// presolved or not, and finds the same optimum as without it. Counts what it
+    /// compared and that the transfer was taken up (CLAUDE.md §6).
+    #[test]
+    fn sub_mip_root_starts_from_the_transferred_basis_2674() {
+        let _g = crate::profile::test_guard();
+        BASIS_TRANSFER_TEST.with(|c| c.set(Some(true)));
+        let mut seed = 2674u64;
+        let (mut compared, mut used) = (0usize, 0u64);
+        for _ in 0..40 {
+            let (a, m, n, ns, b, c, l, u) = random_milp_2674(&mut seed);
+            let lp = LpView {
+                a: &a,
+                m,
+                n,
+                c: &c,
+                l: &l,
+                u: &u,
+            };
+            let mut o = opts(ns, (0..ns).collect());
+            o.heuristics = false;
+            let plain = solve_milp(&lp, &b, 0.0, &o);
+            if plain.status != MilpStatus::Optimal {
+                continue;
+            }
+            let csc = SparseCols::from_dense(&a, m, n);
+            let root = solve_lp_root_csc(&csc, m, n, &c, &l, &u, &b, &o.simplex);
+            if root.status != LpStatus::Optimal || root.basis.basic_vars.len() != m {
+                continue;
+            }
+            crate::profile::set_enabled(true);
+            crate::profile::reset();
+            let r = {
+                let (_d, _) = MilpDepthGuard::enter();
+                let _n = SubMipNest::enter();
+                let _h = SubMipBasisHint::set(Some(root.basis.clone()));
+                solve_milp(&lp, &b, 0.0, &o)
+            };
+            used += crate::profile::counter(crate::profile::Ctr::SubMipBasisTransferUsed);
+            crate::profile::set_enabled(false);
+            assert_eq!(r.status, MilpStatus::Optimal, "{r:?}");
+            assert!(
+                (r.obj - plain.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()),
+                "obj {} vs plain {}",
+                r.obj,
+                plain.obj
+            );
+            // The hint never outlives its sub-MIP.
+            assert!(SUBMIP_BASIS_HINT.with(|c| c.borrow().is_none()));
+            assert!(ROOT_START_BASIS.with(|c| c.borrow().is_none()));
+            compared += 1;
+        }
+        BASIS_TRANSFER_TEST.with(|c| c.set(None));
+        assert!(compared >= 20, "only {compared} problems compared");
+        assert!(used >= 1, "no sub-MIP root took the transferred basis");
+    }
+
+    /// `DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF` (#2674): a heuristic sub-MIP whose root LP is
+    /// above its `objective_cutoff` stops there and answers infeasible; with the cutoff
+    /// above the optimum it finds the optimum as before (nothing below the cutoff is
+    /// lost). Off, the root goes on. Counts its comparisons.
+    #[test]
+    fn sub_mip_stops_at_a_root_above_its_cutoff_2674() {
+        let _g = crate::profile::test_guard();
+        let mut seed = 26740u64;
+        let (mut cut_off, mut kept) = (0usize, 0usize);
+        for _ in 0..40 {
+            let (a, m, n, ns, b, c, l, u) = random_milp_2674(&mut seed);
+            let lp = LpView {
+                a: &a,
+                m,
+                n,
+                c: &c,
+                l: &l,
+                u: &u,
+            };
+            let mut o = opts(ns, (0..ns).collect());
+            o.heuristics = false;
+            let plain = solve_milp(&lp, &b, 0.0, &o);
+            if plain.status != MilpStatus::Optimal {
+                continue;
+            }
+            let csc = SparseCols::from_dense(&a, m, n);
+            let root = solve_lp_root_csc(&csc, m, n, &c, &l, &u, &b, &o.simplex);
+            if root.status != LpStatus::Optimal || root.obj < -1e6 {
+                continue;
+            }
+            let sub = |cutoff: f64, on: bool| {
+                SUBMIP_ROOT_CUTOFF_TEST.with(|c| c.set(Some(on)));
+                crate::profile::set_enabled(true);
+                crate::profile::reset();
+                let mut o2 = o.clone();
+                o2.objective_cutoff = Some(cutoff);
+                let r = {
+                    let (_d, _) = MilpDepthGuard::enter();
+                    let _n = SubMipNest::enter();
+                    solve_milp(&lp, &b, 0.0, &o2)
+                };
+                let k = crate::profile::counter(crate::profile::Ctr::SubMipRootCutoff);
+                crate::profile::set_enabled(false);
+                SUBMIP_ROOT_CUTOFF_TEST.with(|c| c.set(None));
+                (r, k)
+            };
+            // Below the root bound: nothing can be found; the flag stops at the root.
+            let (r, k) = sub(root.obj - 1.0, true);
+            assert!(
+                r.x.is_empty() || r.status != MilpStatus::Optimal || r.obj < root.obj - 1.0 + 1e-6
+            );
+            if k >= 1 {
+                assert_eq!(r.status, MilpStatus::Infeasible, "{r:?}");
+                assert_eq!(r.nodes, 0);
+                cut_off += 1;
+            }
+            let (_, k_off) = sub(root.obj - 1.0, false);
+            assert_eq!(k_off, 0, "the flag off still stopped at the root");
+            // Above the optimum: the optimum is still found.
+            let (r, kk) = sub(plain.obj + 1.0, true);
+            let (r0, _) = sub(plain.obj + 1.0, false);
+            assert_eq!(kk, 0, "a root at or below the optimum was cut off");
+            assert_eq!(r0.status, MilpStatus::Optimal, "{r0:?}");
+            assert_eq!(r.status, MilpStatus::Optimal, "{r:?}");
+            assert!((r.obj - plain.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()));
+            kept += 1;
+        }
+        assert!(kept >= 20, "only {kept} problems compared");
+        assert!(cut_off >= 10, "the root cutoff fired on only {cut_off}");
+    }
+
+    /// `DISCOPT_HIGHS_DIVE_ITER_CHARGE` (#2674): a RENS/RINS dive's LP iterations are
+    /// charged to this depth's heuristic count when the heuristic returns, only with the
+    /// flag on.
+    #[test]
+    fn dive_iterations_are_charged_to_the_heuristic_count_2674() {
+        let (_d, _) = MilpDepthGuard::enter();
+        reset_heur_lp_iters_here();
+        let it = std::cell::Cell::new(0usize);
+        DIVE_ITER_CHARGE_TEST.with(|c| c.set(Some(false)));
+        {
+            let _c = DiveIterCharge(&it);
+            it.set(123);
+        }
+        assert_eq!(heur_lp_iters_here(), 0);
+        DIVE_ITER_CHARGE_TEST.with(|c| c.set(Some(true)));
+        {
+            let _c = DiveIterCharge(&it);
+            it.set(456);
+        }
+        DIVE_ITER_CHARGE_TEST.with(|c| c.set(None));
+        assert_eq!(heur_lp_iters_here(), 456);
+        reset_heur_lp_iters_here();
+    }
+
+    /// The #2674 dive flags (`DISCOPT_HIGHS_DIVE_OBJ_LIMIT`, `DISCOPT_HIGHS_RINS_FIX_RESET`,
+    /// the transfer and the root cutoff) change which points heuristics find, never the
+    /// optimum: random MILPs with heuristics on solve to the same value with all of
+    /// them on as off. Counts its comparisons.
+    #[test]
+    fn dive_flags_keep_the_optimum_2674() {
+        let mut seed = 267400u64;
+        let mut compared = 0usize;
+        for _ in 0..40 {
+            let (a, m, n, ns, b, c, l, u) = random_milp_2674(&mut seed);
+            let lp = LpView {
+                a: &a,
+                m,
+                n,
+                c: &c,
+                l: &l,
+                u: &u,
+            };
+            let o = opts(ns, (0..ns).collect());
+            let plain = solve_milp(&lp, &b, 0.0, &o);
+            let set = |v: Option<bool>| {
+                DIVE_OBJ_LIMIT_TEST.with(|c| c.set(v));
+                RINS_FIX_RESET_TEST.with(|c| c.set(v));
+                BASIS_TRANSFER_TEST.with(|c| c.set(v));
+                SUBMIP_ROOT_CUTOFF_TEST.with(|c| c.set(v));
+                DIVE_ITER_CHARGE_TEST.with(|c| c.set(v));
+            };
+            set(Some(true));
+            let on = solve_milp(&lp, &b, 0.0, &o);
+            set(None);
+            assert_eq!(on.status, plain.status);
+            if plain.status != MilpStatus::Optimal {
+                continue;
+            }
+            assert!((on.obj - plain.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()));
+            compared += 1;
+        }
+        assert!(compared >= 20, "only {compared} problems compared");
+    }
+
+    /// `complete_transferred_basis` (#2674, HiGHS `basisTransfer` +
+    /// `accommodateAlienBasis`): whatever statuses arrive, the result has exactly `m`
+    /// distinct basic columns whose matrix is nonsingular, nonbasic columns sit on a
+    /// finite side, and a row left without a pivot gets its slack. Counts its checks.
+    #[test]
+    fn transferred_basis_is_completed_to_a_nonsingular_basis_2674() {
+        // Rows: x0 + x1 + 2 x2 + s0 = 4 ; x0 + x1 - x2 + s1 = 1 ; x0 - x2 = 0 (no slack).
+        // Columns: x0 x1 x2 s0 s1.
+        let csc = SparseCols::from_csc(
+            vec![0, 3, 5, 8, 9, 10],
+            vec![0, 1, 2, 0, 1, 0, 1, 2, 0, 1],
+            vec![1.0, 1.0, 1.0, 1.0, 1.0, 2.0, -1.0, -1.0, 1.0, 1.0],
+        );
+        let (m, n) = (3, 5);
+        let l = vec![0.0, 0.0, -INF, 0.0, 0.0];
+        let u = vec![1.0, 1.0, 5.0, INF, INF];
+        let row_slack = vec![Some(3), Some(4), None];
+        let dense = |j: usize| {
+            let mut v = vec![0.0; m];
+            let (ri, rv) = csc.col(j);
+            for (&i, &x) in ri.iter().zip(rv) {
+                v[i] = x;
+            }
+            v
+        };
+        let det3 = |c: &[usize]| {
+            let (a, b, d) = (dense(c[0]), dense(c[1]), dense(c[2]));
+            a[0] * (b[1] * d[2] - b[2] * d[1]) - b[0] * (a[1] * d[2] - a[2] * d[1])
+                + d[0] * (a[1] * b[2] - a[2] * b[1])
+        };
+        let mut checks = 0usize;
+        let mut check = |bs: &Basis| {
+            assert_eq!(bs.basic_vars.len(), m);
+            let mut seen = std::collections::HashSet::new();
+            for &q in &bs.basic_vars {
+                assert!(seen.insert(q), "basic column {q} twice");
+                assert_eq!(bs.col_status[q], BASIC);
+            }
+            assert_eq!(bs.col_status.iter().filter(|&&s| s == BASIC).count(), m);
+            assert!(
+                det3(&bs.basic_vars).abs() > 1e-9,
+                "singular {:?}",
+                bs.basic_vars
+            );
+            for q in 0..n {
+                match bs.col_status[q] {
+                    AT_LOWER => assert!(l[q] > -INF || u[q] >= INF),
+                    AT_UPPER => assert!(u[q] < INF),
+                    _ => {}
+                }
+            }
+            checks += 1;
+        };
+        let none = |_: usize| false;
+        let mut cases = 0usize;
+        // Too many basic columns (all five): capped at three, repaired if singular.
+        let all = |_: usize| Some(BASIC);
+        check(&complete_transferred_basis(&csc, m, n, &l, &u, &all, &none, &row_slack).unwrap());
+        // Too few: x0 alone; padded with slacks.
+        let one = |q: usize| Some(if q == 0 { BASIC } else { AT_UPPER });
+        let bs = complete_transferred_basis(&csc, m, n, &l, &u, &one, &none, &row_slack).unwrap();
+        check(&bs);
+        // `AT_UPPER` on s0/s1 (infinite upper) moved to the finite side.
+        assert!(bs.basic_vars.contains(&0));
+        // Dependent: x0 and x1 are the same column on rows 0-1 but not row 2, x1 and
+        // the slacks basic: x1, s0, s1 leave row 2 without a pivot, which has no slack.
+        let dep = |q: usize| {
+            Some(if q == 1 || q == 3 || q == 4 {
+                BASIC
+            } else {
+                AT_LOWER
+            })
+        };
+        assert!(complete_transferred_basis(&csc, m, n, &l, &u, &dep, &none, &row_slack).is_none());
+        cases += 1;
+        // A flipped column's status is mirrored: x2 at its lower (infinite) side is
+        // reported at its upper side, then kept there (finite).
+        let fl = |q: usize| {
+            Some(if q == 0 || q == 3 || q == 4 {
+                BASIC
+            } else {
+                AT_LOWER
+            })
+        };
+        let flip = |q: usize| q == 2;
+        let bs = complete_transferred_basis(&csc, m, n, &l, &u, &fl, &flip, &row_slack).unwrap();
+        check(&bs);
+        assert_eq!(bs.col_status[2], AT_UPPER);
+        cases += 1;
+        assert_eq!(checks + cases, 5, "every case ran");
     }
 
     #[test]

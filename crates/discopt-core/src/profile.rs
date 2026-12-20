@@ -591,6 +591,17 @@ counters!(
     // RENS sub-MIPs that finished `Optimal` at or above the caller's upper limit, read as
     // HiGHS's infeasible-below-the-limit (#2674).
     SubMipRensLimitInfeasible,
+    // Heuristic sub-MIPs whose root LP reached their objective cutoff and stopped there
+    // (`DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF`, #2674).
+    SubMipRootCutoff,
+    // RENS/RINS dive LPs that stopped at the objective limit and were backtracked
+    // (`DISCOPT_HIGHS_DIVE_OBJ_LIMIT`, #2674).
+    SubMipDiveObjLimit,
+    // Sub-MIP root bases transferred through presolve, refused (could not be completed),
+    // and taken up by the root LP (`DISCOPT_HIGHS_SUBMIP_BASIS_TRANSFER`, #2674).
+    SubMipBasisTransfer,
+    SubMipBasisTransferRefused,
+    SubMipBasisTransferUsed,
     // Heuristic sub-MIPs whose presolve/reduced infeasible verdict was taken as the
     // sub-MIP's answer instead of re-decided on the original
     // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).

@@ -280,9 +280,6 @@ struct ObjLattice {
     spacing: f64,
     offset: f64,
     drift: f64,
-    /// The lattice holds at some optimum only (`obj_integral::ObjLattice::optimum_only`):
-    /// an incumbent may sit off it.
-    optimum_only: bool,
 }
 
 /// Orchestrates the Branch-and-Bound search.
@@ -2072,39 +2069,10 @@ impl TreeManager {
                     spacing: g,
                     offset,
                     drift,
-                    optimum_only: false,
                 })
             }
             _ => None,
         };
-    }
-
-    /// Mark the installed lattice as holding at some optimal solution only
-    /// ([`crate::bnb::obj_integral::ObjLattice::optimum_only`]); a no-op without one.
-    /// [`Self::cutoff_for`] then fathoms below the largest lattice point under an
-    /// off-lattice incumbent instead of at `incumbent - spacing`.
-    pub fn set_objective_lattice_optimum_only(&mut self, on: bool) {
-        if let Some(l) = self.obj_lattice.as_mut() {
-            l.optimum_only = on;
-        }
-    }
-
-    /// Test helper: an empty manager carrying only this one's objective lattice.
-    #[cfg(test)]
-    pub(crate) fn clone_lattice_probe(&self) -> TreeManager {
-        let mut t = TreeManager::new(
-            1,
-            vec![0.0],
-            vec![1.0],
-            vec![crate::bnb::branching::VarBranchInfo {
-                offset: 0,
-                size: 1,
-                is_integer: true,
-            }],
-            SelectionStrategy::BestFirst,
-        );
-        t.obj_lattice = self.obj_lattice;
-        t
     }
 
     /// How far below the incumbent a lattice-fathomed node may still reach:
@@ -2149,25 +2117,27 @@ impl TreeManager {
                 spacing,
                 drift,
                 offset,
-                optimum_only,
             }) if inc.is_finite() => {
                 let mut c = inc - spacing + 2.0 * drift;
-                if optimum_only {
-                    // The incumbent may sit off the lattice (its continuous column
-                    // need not be at an interval end). A strictly better optimum is
-                    // a lattice point below `inc`; when `inc` is not within the
-                    // drift window of one, the largest such point is `floor`, not
-                    // `inc - spacing`, and every optimal value below `inc` is at
-                    // most that point plus the drift.
-                    let k = (inc - offset) / spacing;
-                    if !k.is_finite() {
-                        return inc;
-                    }
-                    let near = (k - k.round()).abs() * spacing
-                        <= 2.0 * drift + LATTICE_EPS * inc.abs().max(1.0);
-                    if !near {
-                        c = c.max(k.floor() * spacing + offset + drift);
-                    }
+                // `inc` may sit off the lattice: with an `optimum_only` lattice
+                // (`obj_integral::ObjLattice::optimum_only`) an incumbent's
+                // continuous column need not be at an interval end, and a caller's
+                // `objective_cutoff` is a value of another problem's lattice (#2674:
+                // a sub-MIP's fixings shift and coarsen its lattice, so the parent's
+                // incumbent is off it). A strictly better value is a lattice point
+                // below `inc`; when `inc` is not within the drift window of one, the
+                // largest such point is `floor`, not `inc - spacing`, and every
+                // attainable value below `inc` is at most that point plus the drift.
+                // A value attained on a lattice that holds at every feasible point is
+                // always within the window, so this changes nothing for it.
+                let k = (inc - offset) / spacing;
+                if !k.is_finite() {
+                    return inc;
+                }
+                let near = (k - k.round()).abs() * spacing
+                    <= 2.0 * drift + LATTICE_EPS * inc.abs().max(1.0);
+                if !near {
+                    c = c.max(k.floor() * spacing + offset + drift);
                 }
                 c + LATTICE_EPS * c.abs().max(1.0)
             }
@@ -2902,6 +2872,29 @@ mod tests {
         );
         tm.set_objective_lattice(Some(1.0), 0.0, 0.0);
         assert_eq!(tm.cutoff_value(), f64::INFINITY);
+    }
+
+    /// #2674: a cutoff that is not a value of this problem's lattice (a parent's
+    /// incumbent handed to a sub-MIP whose fixings coarsened its lattice) keeps every
+    /// lattice point strictly below it. With spacing 2 the values are ..., -18, -16,
+    /// -14; a cutoff of -15 wants -16, which `cutoff - spacing = -17` fathomed: the
+    /// sub-MIP answered infeasible above its own optimum.
+    #[test]
+    fn off_lattice_cutoff_keeps_the_largest_lattice_point_below_it_2674() {
+        let tm = lattice_tm(Some(2.0), f64::INFINITY);
+        let c = tm.cutoff_for(-15.0);
+        assert!(c >= -16.0, "cutoff {c} fathoms -16 < -15");
+        assert!(c < -15.0, "cutoff {c} keeps a value not below -15");
+        // On the lattice, the step is a full spacing, as before.
+        let c = tm.cutoff_for(-16.0);
+        assert!(c >= -18.0 && c < -16.0 - 1.0, "cutoff {c}");
+        // With an offset and a drift: values within 0.01 of 0.5 + 2k.
+        let mut tm = lattice_tm(Some(2.0), f64::INFINITY);
+        tm.set_objective_lattice(Some(2.0), 0.5, 0.01);
+        let c = tm.cutoff_for(3.0);
+        assert!(c >= 1.5 + 0.01, "cutoff {c} fathoms 1.51 < 3");
+        let c = tm.cutoff_for(2.5);
+        assert!(c >= 0.5 + 0.01 && c < 2.5 - 0.02 + 1e-9, "cutoff {c}");
     }
 
     /// The certifying half of the rule. A frontier stuck at 7.72 under an integral

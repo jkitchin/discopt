@@ -1574,11 +1574,9 @@ mod tests {
                 SelectionStrategy::BestFirst,
             );
             tm.set_objective_lattice(Some(l.spacing), l.shift, l.drift);
-            tm.set_objective_lattice_optimum_only(l.optimum_only);
-            let mut plain = tm.clone_lattice_probe();
-            plain.set_objective_lattice_optimum_only(false);
             for &u in &attained {
-                if u > opt + 1e-9 && plain.cutoff_for(u) < opt - 1e-9 {
+                // The rule before the off-lattice floor: `incumbent - spacing`.
+                if u > opt + 1e-9 && u - l.spacing + 2.0 * l.drift < opt - 1e-6 {
                     plain_violations += 1;
                 }
                 if u > opt + 1e-9 {
