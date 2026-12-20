@@ -6,6 +6,9 @@
 //! header places it in the HiGHS suite under the MIT License) and of the driver
 //! half of `highs/mip/HighsFeasibilityJump.cpp`; [`trivial_points`] translates
 //! `HighsMipSolverData::trivialHeuristics` (`highs/mip/HighsMipSolverData.cpp`).
+//! The solver follows HiGHS 1.16.1's `feasibilityjump.hh` (#2700: it was translated
+//! from 1.15.1, whose objective term had the wrong sign and whose jump values ignored
+//! the sign of a row's coefficient; 1.16.1 fixed both).
 //! HiGHS: https://github.com/ERGO-Code/HiGHS, MIT License, "Copyright (c) 2026
 //! HiGHS"; the license text is in `THIRD_PARTY_NOTICES.md`. The Mersenne Twister
 //! and the canonical-uniform draw are written from the published MT19937
@@ -320,7 +323,10 @@ impl FeasJump {
             if self.vars.is_empty() {
                 break;
             }
-            let v = self.select_variable();
+            // HiGHS 1.16.1: `selectVariable` returning `UINT_MAX` ends the solve.
+            let Some(v) = self.select_variable() else {
+                break;
+            };
             self.do_variable_move(v);
             step += 1;
         }
@@ -358,11 +364,12 @@ impl FeasJump {
         }
     }
 
-    fn select_variable(&mut self) -> usize {
+    /// `selectVariable`; `None` is its `UINT_MAX` (no move scores above `-inf`).
+    fn select_variable(&mut self) -> Option<usize> {
         if !self.good.is_empty() {
             if self.rng.uniform01() < RANDOM_VAR_PROBABILITY {
                 let k = self.rng.below(self.good.len());
-                return self.good[k] as usize;
+                return Some(self.good[k] as usize);
             }
             let sample = MAX_MOVES_TO_EVALUATE.min(self.good.len());
             self.total_effort += sample;
@@ -377,20 +384,17 @@ impl FeasJump {
                     best_var = v;
                 }
             }
-            debug_assert!(best_var != usize::MAX);
-            return best_var;
+            return (best_var != usize::MAX).then_some(best_var);
         }
         self.update_weights();
         if !self.violated.is_empty() {
             let ci = self.violated[self.rng.below(self.violated.len())] as usize;
             if self.rng.uniform01() < RANDOM_CELL_PROBABILITY {
                 let k = self.rng.below(self.cons[ci].coeffs.len());
-                return self.cons[ci].coeffs[k].0 as usize;
+                return Some(self.cons[ci].coeffs[k].0 as usize);
             }
             let mut best_score = f64::NEG_INFINITY;
-            // The C++ leaves `UINT_MAX` when no cell scores above -inf; the
-            // first cell is the defined stand-in for that unreachable case.
-            let mut best_var = self.cons[ci].coeffs[0].0 as usize;
+            let mut best_var = usize::MAX;
             for &(j, _) in &self.cons[ci].coeffs {
                 let s = self.moves[j as usize].score;
                 if s > best_score {
@@ -398,9 +402,9 @@ impl FeasJump {
                     best_var = j as usize;
                 }
             }
-            return best_var;
+            return (best_var != usize::MAX).then_some(best_var);
         }
-        self.rng.below(self.vars.len())
+        Some(self.rng.below(self.vars.len()))
     }
 
     fn update_weights(&mut self) {
@@ -414,8 +418,8 @@ impl FeasJump {
             dt += self.vars.len();
             for (vi, var) in self.vars.iter().enumerate() {
                 let m = &mut self.moves[vi];
-                // HiGHS: `move.score -= ...`, "to align objective minimization with
-                // score maximization" (`feasibilityjump.hh`, `updateWeights`).
+                // `-=` aligns objective minimization with score maximization (#2700:
+                // this was `+=`, which pushed every feasible point uphill).
                 m.score -= self.weight_update_increment * var.obj * (m.value - self.x[vi]);
             }
         } else {
@@ -524,8 +528,7 @@ impl FeasJump {
         let var = &self.vars[vi];
         let m = &mut self.moves[vi];
         m.score = 0.0;
-        // HiGHS `resetMoves`: `-=`, so a move that raises a minimised objective scores
-        // lower (#2674: `+=` here steered every feasible point uphill).
+        // `-=` aligns objective minimization with score maximization (#2700).
         m.score -= self.objective_weight * var.obj * (m.value - self.x[vi]);
         for &(ci, a) in &var.coeffs {
             let c = &self.cons[ci as usize];
@@ -538,8 +541,9 @@ impl FeasJump {
     /// `JumpMove::updateValue`: the value minimizing the weighted violation of
     /// `vi`'s rows over its range, by a sweep of the piecewise-linear breakpoints.
     ///
-    /// Faithful to HiGHS, including that a row's valid range is not swapped for a
-    /// negative coefficient (an inverted range is skipped, `first > second`).
+    /// HiGHS 1.16.1: a negative coefficient swaps the row's bounds, so the valid
+    /// range is ordered (1.15.1 did not swap, and skipped the inverted range; #2700).
+    /// An integer range that rounds empty (`first > second`) is still swept, as there.
     fn update_jump_value(&mut self, vi: usize) {
         self.shift_buf.clear();
         let var = &self.vars[vi];
@@ -554,14 +558,16 @@ impl FeasJump {
                 RowType::Gte => (c.rhs, f64::INFINITY),
             };
             let residual = c.lhs - a * inc;
-            let mut lo = (1.0 / a) * (bound.0 - residual);
-            let mut hi = (1.0 / a) * (bound.1 - residual);
+            let (valid_lo, valid_hi) = if a < 0.0 {
+                (bound.1, bound.0)
+            } else {
+                (bound.0, bound.1)
+            };
+            let mut lo = (1.0 / a) * (valid_lo - residual);
+            let mut hi = (1.0 / a) * (valid_hi - residual);
             if var.vartype == VarType::Integer {
                 lo = (lo - self.eq_tol).ceil();
                 hi = (hi + self.eq_tol).floor();
-            }
-            if lo > hi {
-                continue;
             }
             if lo > current_start {
                 slope -= c.weight;
@@ -877,6 +883,62 @@ mod tests {
             inc * 3.0 * 2.0,
             "moving x 2 -> 0 lowers the objective"
         );
+    }
+
+    /// One integer column `x` in `[0, 10]`, one row `lo <= a x <= up`, minimize `c x`.
+    fn fj_one_column(a: f64, lo: f64, up: f64, c: f64) -> Option<f64> {
+        let (ptr, idx, val) = (vec![0, 1], vec![0], vec![a]);
+        let (lo, up) = (vec![lo], vec![up]);
+        let (l, u, c, is_int) = (vec![0.0], vec![10.0], vec![c], vec![true]);
+        let m = RowModel {
+            row_ptr: &ptr,
+            row_idx: &idx,
+            row_val: &val,
+            lo: &lo,
+            up: &up,
+            l: &l,
+            u: &u,
+            c: &c,
+            is_int: &is_int,
+        };
+        feasibility_jump(&m, None, || false).map(|(x, _)| x[0])
+    }
+
+    /// #2700, HiGHS 1.16.1: the objective weight pulls a feasible point *downhill*.
+    /// `min x + 3y` (and the mirror `min 3x + y`), `x + y >= 4`, `x, y` integer in
+    /// `[0, 10]`: 1.16.1 reaches the optimum, the cheap column at 4. Under 1.15.1's
+    /// sign (`+=`) the objective weight rewarded worse points: measured, the first
+    /// form returned `x = 10` (objective 10).
+    #[test]
+    fn feasibility_jump_improves_the_objective() {
+        for (c, want) in [([1.0, 3.0], [4.0, 0.0]), ([3.0, 1.0], [0.0, 4.0])] {
+            let (ptr, idx, val) = (vec![0, 2], vec![0, 1], vec![1.0, 1.0]);
+            let (lo, up) = (vec![4.0], vec![f64::INFINITY]);
+            let (l, u, is_int) = (vec![0.0; 2], vec![10.0; 2], vec![true; 2]);
+            let m = RowModel {
+                row_ptr: &ptr,
+                row_idx: &idx,
+                row_val: &val,
+                lo: &lo,
+                up: &up,
+                l: &l,
+                u: &u,
+                c: &c,
+                is_int: &is_int,
+            };
+            let (x, _) = feasibility_jump(&m, None, || false).expect("a point exists");
+            assert_eq!(x, want, "c = {c:?}");
+        }
+    }
+
+    /// #2700, HiGHS 1.16.1: a negative coefficient swaps the row's bounds in the jump
+    /// value. `min -x, -x >= -3` is the same set as above written with `a = -1`; it
+    /// must reach the same optimum. Under 1.15.1's unswapped range the row's valid
+    /// range came out inverted and was skipped, so the jump never saw the row.
+    #[test]
+    fn feasibility_jump_negative_coefficient_matches_the_positive_form() {
+        assert_eq!(fj_one_column(-1.0, -3.0, f64::INFINITY, -1.0), Some(3.0));
+        assert_eq!(fj_one_column(-1.0, f64::NEG_INFINITY, -2.0, 1.0), Some(2.0));
     }
 
     #[test]

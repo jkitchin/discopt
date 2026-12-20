@@ -139,6 +139,11 @@ _BUDGET = 6
 # Every budget from 13 on refuses an in-loop candidate and still ends identical. The
 # test now classifies each budget by the gate's recorded outcome instead of relying on
 # the budget being a repair.
+#
+# Re-measured at the `DISCOPT_HIGHS_NODE_BASIS` graduation (#2700, 2026-12-20): with it
+# on, budgets 12 and 13 hand the gate no rejected point (a queue pick starts from the
+# parent's stored basis, so the masters' vertices change); `=0` reproduces them. The
+# control pins it off too.
 _CONTROL_BUDGETS = (12, 13)
 _TL = 300.0  # deliberately non-binding; see above
 
@@ -264,6 +269,7 @@ def _control(budget):
         DISCOPT_HIGHS_CONFIG="0",
         DISCOPT_HIGHS_BASIS_FIT_MOVE="0",
         DISCOPT_HIGHS_SUBMIP_NODE_CHARGE="0",
+        DISCOPT_HIGHS_NODE_BASIS="0",
         DISCOPT_MILP_FEASIBILITY_PUMP="0",
     )
     p = subprocess.run(

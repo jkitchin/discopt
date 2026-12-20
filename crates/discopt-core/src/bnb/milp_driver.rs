@@ -10235,6 +10235,14 @@ fn solve_milp_node_search(
                     }
                 }
                 crate::profile::incr(crate::profile::Ctr::RootCutRounds);
+                // A known deviation from HiGHS, kept on measurement (#2700,
+                // performance-plan §182): HiGHS's `nseparounds` counts every root round,
+                // the rounds after root RENS included, while this keeps the last pass's
+                // count, so a 25-round first root followed by 3 rounds after RENS caps a
+                // restarted root at 3. Counting every round, as HiGHS does, was measured
+                // harmful on MIPLIB-38 (Rust route, 3 x 20 s: 102 -> 99 certified, total
+                // wall 594 -> 658 s), although it lifts mik-250-20-75-1's last root bound
+                // from -50956 to -50517 (HiGHS: -50509).
                 if milp_depth == 0 && !in_sub_mip() {
                     TOP_ROOT_SEPA_ROUNDS.with(|r| r.set(round + 1));
                 }
@@ -23744,10 +23752,9 @@ pub(crate) mod sparse_milp_diff {
         // Pinned to the pre-graduation defaults (batched search, no HiGHS root): this
         // test's subject and measured counts belong to that configuration.
         crate::lp::cmir::LEGACY_DEFAULTS.with(|c| c.set(true));
-        // Feasibility jump off: these values predate its #2674 sign fix, which made it
-        // find cuts_firing_knapsack's optimum before the root (one root cut round fewer,
-        // lp_iters 2 -> 1). The old, wrong-signed FJ never changed a value here: with FJ
-        // off every value below is the one recorded with it on.
+        // #2700: the pre-root feasibility jump (HiGHS 1.16.1) now finds the knapsacks'
+        // optima before the root and changes the pivot counts this lock records for the
+        // root cut loop; pinned off, as the configuration the counts were measured in.
         let prev = set_pre_root_heur_override(None, Some(false));
 
         for case in panel() {
@@ -25529,6 +25536,9 @@ mod root_cut_budget_tests {
     /// would separate cuts and the node counts would be equal.
     #[test]
     fn a_zero_root_cut_budget_skips_the_separation_phase() {
+        // #2700: the pre-root feasibility jump (HiGHS 1.16.1) finds this knapsack's
+        // optimum before the root, so neither arm would reach the cut loop under test.
+        let prev = set_pre_root_heur_override(None, Some(false));
         let (sp, m, ns, c, b, l, u) = knapsack(40);
         let n = l.len();
         // Feasibility jump off: since its #2674 sign fix it finds this knapsack's optimum
@@ -25556,6 +25566,7 @@ mod root_cut_budget_tests {
             full.nodes,
             zero.nodes
         );
+        set_pre_root_heur_override(prev.0, prev.1);
     }
 
     /// Gating the cuts must not change the ANSWER. The budget trades search
