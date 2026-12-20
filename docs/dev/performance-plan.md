@@ -25135,3 +25135,34 @@ iterations, a fifth of the node-LP work) are the one machinery item left: their 
 bases were dropped by a cut-row deletion (`node_bases.clear()`) or never stored, which
 HiGHS does the same way when the row count changes.
 
+**The tree gap is the root LP, not search order (2026-12-20).** Traced per node in both
+engines (scratch builds; HiGHS `HighsSearch::branch`/`selectBranchingCandidate`, ours the
+search environment). HiGHS's first dive raises the node bound about 7.5 per branching
+(13.5, 21, 26.5, 34, 41.5, 51, 64.5) and reaches the cutoff at depth 7; ours 1 to 3 per
+level (27, 30.8, 33.8, ..., 62.5), depth 18. HiGHS branches on implied integers in 76 of
+171 decisions, ours in 7 of 184. The reason is strong-branching coverage: at the root
+HiGHS probes 619 candidates (286 integer, 333 implied integer) at about 40 iterations
+each within its 25,177-iteration budget; ours probes 84, all integer (probes go in column
+order, and our true integers have the low indices), at 311 iterations each. The probe
+cost is the root LP's: re-solving our probes in HiGHS from our bases costs as much, and
+every LP in the tree is dearer on it (152 iterations per node evaluation against 85
+when the root stops at 12 rounds).
+
+Our root LP is not HiGHS's. Its separation runs all 38 rounds the cap allows and raises
+the bound from 1 to 27 with 82-126 cut rows (mean 29 nonzeros, model rows have at most
+3); HiGHS's stalls after 24 rounds at 13.5 with 36 cuts in the LP. All our cut rows are
+binding at the root, so this is not stale cuts. Per round the generators do the same
+amount of work: in round 1 both turn 309 tableau candidates into 618 cuts, but HiGHS's
+collapse onto 3 distinct cuts (615 pool duplicates) and ours onto 56. Over the root our
+pool keeps about 2,500 distinct cuts (tableau 2,644 added, 11,064 duplicates), HiGHS's
+30 to 200. Tableau cuts are read off the optimal basis of a highly degenerate LP, and the
+two simplex codes end on different optimal bases, so the separators (replay-verified
+against HiGHS on the same LP state) see different rows. Entry experiment on the cost
+side: stopping our root at 12 rounds (bound 9) gives 753 root probes at 33.5 iterations,
+85 iterations per node evaluation, certified in 19.2 s at 242 nodes (one run, load
+about 2); 24 rounds does not help (the second root pass after root RENS climbs back to
+27; 43.1 s). Falsified: that branching order or child selection loses this instance.
+Not shipped: a round cap tuned to one instance is the kind of fix CLAUDE.md §2 rejects,
+and HiGHS has no rule that would stop a separation that keeps raising the bound. What a
+general rule would have to weigh is root bound against the cost of every LP after it.
+
