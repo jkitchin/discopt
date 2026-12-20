@@ -1658,10 +1658,21 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
     # sites and receives the evaluator but not the model. ``_BoundsProxy``
     # forwards unknown attributes to the evaluator it wraps, so a bounds-scoped
     # copy sees the same table. See ``_relax.perspective.perspective_objective_terms``.
+    #
+    # #2694: ``make_evaluator`` may hand back a CACHED evaluator, reused across
+    # solves of the same model after its bounds change. Every perspective
+    # attribute is therefore assigned on EVERY decomposition -- empty / None
+    # when its switch is off -- never left over from an earlier one. A term
+    # detected while ``x.lb = 0`` (so ``y = 0`` pinned ``x = 0``) and kept after
+    # ``x.lb = -2`` strengthened the tangent by ``1 - y`` that no longer holds,
+    # and OA certified 0 on a minimum of -1. The master-scoped epigraphs are
+    # cleared here too; ``solve_lp_nlp_bb`` sets them for its own master.
     if _perspective_oa_terms_enabled():
         from discopt._relax.perspective import perspective_objective_terms
 
         evaluator._perspective_oa_terms = perspective_objective_terms(model)
+    else:
+        evaluator._perspective_oa_terms = []
     # #2021 §3: the diagonal-perspective split of a coupled quadratic ``<=`` row,
     # carried the same way for the same reason (a model property the cut sites
     # cannot see). Keyed by EVALUATOR row, which is what a cut's id names.
@@ -1671,6 +1682,10 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
         evaluator._perspective_row_terms = _PerspectiveRowState(
             perspective_row_terms(model, evaluator.constraint_row_map())
         )
+    else:
+        evaluator._perspective_row_terms = None
+    evaluator._perspective_epigraph = None
+    evaluator._perspective_row_epigraph = None
     if classify_convexity:
         oa_convexity = classify_oa_cut_convexity(model)
     else:
@@ -5866,6 +5881,27 @@ def _published_integral(
     return out, float(obj_sign * verdict.objective)
 
 
+#: Trace key naming the status a run would have reported had its exit not
+#: carried a point the exit gate refused (#2696). Present only on such a run.
+UNVERIFIED_EXIT_STATUS_KEY = "unverified_incumbent_exit_status"
+
+
+def _with_unverified_exit_status(
+    trace: dict[str, object], exit_status: Optional[str]
+) -> dict[str, object]:
+    """Record on ``trace`` the no-incumbent status behind an unverified exit (#2696).
+
+    Both OA producers return a refused point, flagged ``oa/unverified_incumbent``,
+    when nothing verified was found. The status they publish with it is
+    ``feasible``, which says nothing about why the run stopped; this keeps the
+    reason (``time_limit``, ``iteration_limit`` or ``unknown``) so a caller that
+    withholds the point can report it. ``None`` leaves the trace unchanged.
+    """
+    if exit_status is not None:
+        trace[UNVERIFIED_EXIT_STATUS_KEY] = exit_status
+    return trace
+
+
 def _exit_verified_incumbent(
     model: Model,
     x_flat: np.ndarray,
@@ -8306,8 +8342,9 @@ def solve_lp_nlp_bb(
         perspective_epigraph = _perspective_epigraph_for(
             getattr(evaluator, "_perspective_oa_terms", None) or [], n_vars
         )
-        if perspective_epigraph is not None:
-            evaluator._perspective_epigraph = perspective_epigraph  # type: ignore[attr-defined]
+    # #2694: assigned unconditionally, so an earlier master's block (built over
+    # an earlier term list) never outlives it on a reused evaluator.
+    evaluator._perspective_epigraph = perspective_epigraph  # type: ignore[attr-defined]
     # #2021 §3: the disaggregated epigraph of each split quadratic row. Purely
     # additive (the aggregate split cut stays), so unlike the objective block it
     # needs no all-or-nothing guard; it is still built only on this driver's own
@@ -8323,7 +8360,7 @@ def solve_lp_nlp_bb(
         candidate_epigraph = _PerspectiveRowEpigraph(row_state.by_row.values())
         if candidate_epigraph.n_cols > 0:
             perspective_row_epigraph = candidate_epigraph
-            evaluator._perspective_row_epigraph = perspective_row_epigraph  # type: ignore[attr-defined]
+    evaluator._perspective_row_epigraph = perspective_row_epigraph  # type: ignore[attr-defined]
 
     # SP-4: the fractional-node row budget, sized by the objects the ECP hook cuts
     # separately (``DISCOPT_OA_NODE_CUT_CAP_SCALE``, default ON; flat 500 with =0).
@@ -9627,6 +9664,7 @@ def solve_lp_nlp_bb(
         gap_is_certified = True
     callback_stats["refused_candidates"] = int(refused_candidates[0])
     unverified_incumbent = False
+    unverified_exit_status: Optional[str] = None
     if incumbent is None and best_refused[0] is not None and status != "infeasible":
         # ``status == "infeasible"`` is a proof (see above) that already excludes
         # every refused point; a refused candidate must not override it (#2647).
@@ -9636,6 +9674,9 @@ def solve_lp_nlp_bb(
         # alone -- the master never saw this point.
         incumbent, incumbent_obj = best_refused[0]
         unverified_incumbent = True
+        # #2696: the status this exit had without the refused point, published by
+        # ``Model.solve``'s false-primal guard when it withholds the point.
+        unverified_exit_status = status
         status = "feasible"
         gap = None
         gap_is_certified = False
@@ -9701,6 +9742,7 @@ def solve_lp_nlp_bb(
         # of ``final_lb`` so nothing reads it as a dual certificate.
         "inverted_master_bound": _trace_value(inverted_master_bound),
     }
+    _with_unverified_exit_status(single_tree_trace, unverified_exit_status)
 
     # Numeric markers a caller (the panel's ``--fired-stat``) can count; ``None``
     # when nothing fired, as before.
@@ -11484,10 +11526,14 @@ def solve_oa(
         The best refused candidate is kept in ``best_refused`` and returned,
         UNVERIFIED, only if the loop ends with no verified incumbent -- which is
         what the exit gate already did with it before this screen existed. It is a
-        warm start for the caller (the #1059 route hands it to the fallback), never
-        a bound. Measured on ``portfol_roundlot`` (unscaled): the fixed NLP's point
-        misses row 5 by 2.6e-6 (allowed 1e-6); dropping it outright left the
-        fallback cold, and the solve lost the certificate it earns from that start.
+        diagnostic for a direct caller of this function, never a bound. Measured on
+        ``portfol_roundlot`` (unscaled): the fixed NLP's point misses row 5 by
+        2.6e-6 (allowed 1e-6); dropping it outright left the fallback cold, and the
+        solve lost the certificate it earns from that start. (The #1059 route has
+        since stopped warm-starting its fallback from the route's point; see
+        ``_merge_route_and_fallback``.) Where ``Model.solve``'s false-primal guard
+        rejects it, the run reports its limit status rather than ``error`` (#2696,
+        ``solver._withhold_unverified_route_incumbent``).
         """
         nonlocal rejected_incumbents, best_refused
         x_out, obj_out, refusal = _exit_verified_incumbent(model, x, obj, _obj_sign, warn=False)
@@ -13125,6 +13171,7 @@ def solve_oa(
         if termination_reason in {"cycling", "stalling"}:
             status = "feasible"
         _unverified_incumbent = False
+        _unverified_exit_status: Optional[str] = None
         if _exit_refusal is not None:
             # An unverified incumbent's objective is not a proven upper bound, so
             # the gap it participates in is not a certificate and the run is not
@@ -13133,6 +13180,15 @@ def solve_oa(
             # would discard a valid dual bound to report a primal defect.
             status = "feasible"
             reported_gap = None
+            # #2696: what this run would report had the refused point not been
+            # returned -- the no-incumbent exit below maps the same reasons the
+            # same way. When ``Model.solve``'s false-primal guard rejects the point
+            # it publishes this status (``solver._withhold_unverified_route_incumbent``);
+            # before, the guard turned that budget exit into ``error``.
+            _unverified_exit_status = {
+                "time_limit": "time_limit",
+                "iteration_limit": "iteration_limit",
+            }.get(final_reason or "", "unknown")
             final_reason = "unverified_incumbent"
             # #1380: the point and its objective still reach the caller -- a caller
             # that wants to look at what the gate refused can -- but the fact that
@@ -13173,7 +13229,9 @@ def solve_oa(
             wall_time=wall_time,
             mip_count=mip_count,
             subnlp_calls=nlp_subproblem_count,
-            mip_nlp_trace=_build_mip_nlp_trace(final_reason),
+            mip_nlp_trace=_with_unverified_exit_status(
+                _build_mip_nlp_trace(final_reason), _unverified_exit_status
+            ),
             gap_certified=(status == "optimal"),
         )
 

@@ -12242,6 +12242,7 @@ class Model:
                         self,
                         time_limit=max(0.0, float(time_limit) - _ck_reserve),
                         gap_tolerance=gap_tolerance,
+                        abs_gap_tolerance=abs_gap_tolerance,
                         defer_to=_route_preempts_convex_kernel,
                     )
                 finally:
@@ -12263,6 +12264,18 @@ class Model:
                 # improves what is published (downgrade-only), and #1551 judges that.
                 _withhold_unverified_certificate(_ck_res)
                 _repair_published_incumbent(_ck_res)
+                # #2693: this early return bypasses ``solve_model``'s #1536
+                # choke point, so judge the published (repaired) pair here.
+                from discopt.solver import (
+                    _refuse_unclosed_published_pair,
+                    _resolve_abs_gap_tolerance,
+                )
+
+                _refuse_unclosed_published_pair(
+                    _ck_res,
+                    float(gap_tolerance),
+                    _resolve_abs_gap_tolerance(abs_gap_tolerance),
+                )
                 _withhold_requested_feasibility_certificate(_ck_res)
                 _guard_unresolved_objective(_ck_res)
                 self._withhold_default_box_certificate(_ck_res)
@@ -13483,6 +13496,10 @@ class Model:
                 import numpy as _np
 
                 from discopt._relax.primal_heuristics import passes_false_primal_screen
+                from discopt.solver import (
+                    _incumbent_is_unverified,
+                    _withhold_unverified_route_incumbent,
+                )
 
                 _snap_ev, _snap_names = _verify_snap
                 _flat = _np.concatenate(
@@ -13491,7 +13508,15 @@ class Model:
                         for _n in _snap_names
                     ]
                 )
-                if not passes_false_primal_screen(_snap_ev, _flat):
+                _screen_ok = passes_false_primal_screen(_snap_ev, _flat)
+                if not _screen_ok and _incumbent_is_unverified(result):
+                    # #2696: the OA route returned a point its own exit gate had
+                    # already refused (and warned about) because nothing verified
+                    # was found within the budget. That is a limit exit, not an
+                    # unsound presolve or heuristic: withhold the point and report
+                    # the limit the route recorded, not ``error``.
+                    _withhold_unverified_route_incumbent(result)
+                elif not _screen_ok:
                     _logging.getLogger("discopt.solver").error(
                         "FALSE PRIMAL DETECTED: the reported incumbent (objective=%s) is "
                         "INFEASIBLE in the original problem. This indicates an unsound presolve "

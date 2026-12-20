@@ -123,7 +123,7 @@ def _dense_reference(model: dm.Model) -> list[tuple[int, int, float]]:
                 continue
             if Q[flat, flat] <= _ZERO_TOL:
                 continue
-            if float(np.delete(np.abs(Q[flat, :]), flat).sum()) > _ZERO_TOL:
+            if float(np.delete(np.abs(Q[flat, :]), flat).sum()) != 0.0:  # #2692
                 continue
             if _bound(v, e, "lb") < -_ZERO_TOL:
                 continue

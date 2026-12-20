@@ -58,7 +58,9 @@ def _declining_attempt(monkeypatch):
 
     calls = []
 
-    def _fake_try(model, *, time_limit=3600.0, gap_tolerance=1e-4, defer_to=None):
+    def _fake_try(
+        model, *, time_limit=3600.0, gap_tolerance=1e-4, abs_gap_tolerance=None, defer_to=None
+    ):
         # ``defer_to`` (#1624) is part of the real signature. Without it every call
         # raised ``TypeError``, which ``Model.solve`` treats as a declined attempt,
         # so the sleep never ran and the tests passed on the fake clocks alone.
