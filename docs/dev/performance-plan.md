@@ -24820,6 +24820,11 @@ pooling_sppb0stp, portfol_robust200_03, waterno2_09/12/18). Several are noisy ac
   subnlp got 0.38 s in the first pass, and the second pass gave all 8.5 s to oa_rounding
   (share 1.0, cut short in the first pass, so first under #2535's rule). An equal split of
   the second pass among its entries gave subnlp 1.29 s, still short (one run): not shipped.
+  **Retracted (section 183):** the schedule was not the cause. With the concurrent LP dive
+  off (`DISCOPT_LP_DIVE_CONCURRENT=0`) the same second pass finds deb8 with `oa_rounding` in
+  2.1 s, 2 of 2 runs; beside the dive `oa_rounding` runs about 3x slower (1.7 s vs 5.2-5.9 s
+  standalone) and its 8.5 s were not enough. The phase's heuristics were slowed by the dive
+  sharing the GIL, not starved by the order.
 - **Locks' completion from the linear-rows LP optimum** instead of the propagated box's
   midpoint (SCIP's locks starts from its LP): transswitch0039r 5.5 s -> 0.26 s and deb8 fails
   faster, but gams02 loses its point and nuclear14b fails slower (one run each). Not
@@ -24831,10 +24836,120 @@ pooling_sppb0stp, portfol_robust200_03, waterno2_09/12/18). Several are noisy ac
 
 Without a point at 30 s, by cause: gastrans582 x6 (#2595); the class-B/C NLP-bound
 instances deb8, gams02, transswitch0039r, nuclear14a/14b/25a, crudeoil_li05 (schedule and
-completion-NLP time, 183.5); nd_netgen-2000-3-4/3000-1-1, sjup2, pedigree_ex1058,
-pooling_sppc3tp, waterno2_24 (noisy).
+completion-NLP time, 182.5; but see section 183: much of it was the concurrent LP dive
+slowing the phase); nd_netgen-2000-3-4/3000-1-1, sjup2, pedigree_ex1058, pooling_sppc3tp,
+waterno2_24 (noisy).
 
-## 183. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
+## 183. #2492: the concurrent LP dive slowed the heuristics-first phase (2026-12-20)
+
+### 183.1 Hypothesis and entry experiment
+
+Section 182.6 left deb8, gams02, transswitch0039r, nuclear14a/14b/25a and crudeoil_li05
+without a point, put down to schedule and completion-NLP time. A standalone probe (each
+phase heuristic alone, 15 s, from the NLP relaxation's solution) found deb8 with
+`round_and_fix` in 0.76 s, `linear_rounding` 1.47 s, `subnlp` 1.58 s (start 2.82 s);
+nuclear14a with `round_and_fix` 0.17 s, `subnlp` 0.36 s (start 3.19 s); nuclear14b with
+`nonconvex_pump` 2.40 s; transswitch0039r with `nl_dive` 1.02 s and `locks` 1.04 s; gams02
+with `oa_rounding` 5.8 s, `nl_dive` 6.4 s, `locks` 7.1 s (start 8.1 s, an iterate).
+nuclear25a and crudeoil_li05: nothing in 15 s. In the solve, the pre-start heuristics
+(locks 3.6 s, LP-only undercover, LP pump 2.7 s) left the shared start 0.22-0.94 s, so it
+returned a cut-short `nlp_relaxation_iterate` on all four traced.
+
+E1, re-solving a cut-short start at the head of the second pass with a share f of the
+extension (30 s, one run per arm, 7 instances): f = 0.5 gained nuclear14a, nothing else;
+on deb8 the re-solve ran 4.5 s and still returned an iterate, where standalone it ends in
+2.8 s. That gap was the finding. Not `first_point_phase` (2.54-2.73 s in and out of it);
+the LP dive (#2595), which runs in a thread beside the phase:
+
+| deb8, the shared start's NLP | wall |
+|---|---|
+| alone | 2.92, 2.93 s |
+| beside the dive, 3 OBBT threads | 8.79, 8.26 s |
+| beside the dive, 1 OBBT thread | 5.76, 6.71 s |
+
+One OBBT thread leaves cores free, so this is the GIL, not CPU. `highspy.run` releases the
+GIL (a main-thread counter kept full speed through 10 s of HiGHS solves). A GIL meter
+(main-thread pure-Python throughput in 0.1 s windows, each window attributed to the dive
+thread's frame) puts the dive's own GIL time at 5.6 s of 19 s on deb8 (3.25 s in
+`make_node_lp`, its relaxation build) and 3.8 s of 20 s on nuclear14a: about 30 %. The rest
+is the convoy effect: the phase's NLPs run on POUNCE through Python callbacks
+(`nlp_pounce._IpoptCallbacks`), so every evaluation re-takes the GIL, and beside a thread
+holding it each re-take waits up to CPython's 5 ms switch interval. With the interval at
+5 ms / 0.5 ms / 0.1 ms the start NLP took 8.67 / 6.12 / 4.05 s beside the dive (alone
+3.28 / 2.99 / 2.92 s). `oa_rounding` on deb8 from the relaxation: 1.73, 1.64 s alone;
+5.35, 5.87 s beside the dive (5.17 s with one thread); 3.83 s at 0.1 ms.
+
+E2, `DISCOPT_LP_DIVE_CONCURRENT` on vs off, 30 s, 2 reps, one solve at a time: deb8 0/2 vs
+2/2 (`oa_rounding`, second pass), transswitch0039r 0/2 vs 1/2, but nuclear14a and 14b 1/2
+vs 0/2 each (the dive's own points), gams02 2/2 both, nuclear25a and crudeoil_li05 0/2
+both. Turning the dive off trades instances; the defect is the contention.
+
+### 183.2 Change: `DISCOPT_LP_DIVE_GIL_HANDOFF`
+
+While a concurrent dive's thread lives, the interpreter's switch interval is
+`_LP_DIVE_SWITCH_INTERVAL_S` = 1e-4 s; the last dive thread to end restores the saved
+interval, unless someone else set another meanwhile (the interpreter keeps whole
+microseconds, so the value read back after setting is what is compared: 1e-4 reads back as
+9.999999999999999e-05, which the first version's test caught). E3, whole solves, 9
+instances (the 7 above and gastrans582_cold13/mild10) x 2 reps: +2 points (nuclear14b,
+gastrans582_mild10, which also certified), 0 lost; deb8 still 0/2.
+
+Panel (`flag_onoff_corpus_panel.py`, in-repo corpus plus the issue's list, 113 instances,
+30 s, 2 jobs, load 2-5): 0 errors, 189 incumbent checks; certified 58 -> 60 (+ex14_1_7,
++gastrans582_warm31, 0 lost); points 94 -> 95 (+gastrans582_warm31, +waterno2_18,
+-bchoco07); both-certified wall geometric ratio ON/OFF 1.002 (sd of log 0.157), total wall
+1836 vs 1813 s; nodes identical on 55 of 58 (cvxnonsep_nsig30/psig30, tspn08, known
+spread); time-limited objectives 4 better, 3 worse. Recheck, 3 reps per arm:
+gastrans582_warm31 certified ON 3/3, OFF 1/3 (with the panel, ON 4/4, OFF 1/4); ex14_1_7
+and hda the same in each arm rep for rep; bchoco07 a point in 1 of 4 OFF runs, 0 of 4 ON
+(its #2595 row: found in 0 of 3 reruns of either arm). The panel's ON arm ran, for its
+first few instances, a build whose release compared against 1e-4 and so never restored
+the interval after the dive; a solve is one process and its dive ends at 0.85 of the
+limit, so that touched only each solve's last 15 %. The incumbents the panel's absolute
+1e-5 check flags are in both arms, on rows with terms of 1e7-1e14: gams02 row 864
+(locks' own point: 7e-9 on terms of 4.5e7), bchoco07 rows 0-2 (coefficients to 1e9),
+nd_netgen-2000-2-5-a-a (as in section 182). All pass `verify_point`. Graduated default ON
+(both bars: cert-clean, certified +2 / -0).
+
+### 183.3 Change: the LP dive after the phase gets the phase's recursion headroom
+
+A model deeper than `_DEEP_SOLVE_DEPTH_GATE` never gets the concurrent dive (a plain
+thread has the default stack), so its dive runs after the phase, and that call was not on
+the deep-recursion worker the phase runs on. On pedigree_ex1058 (depth 289441) it raised
+`RecursionError` in `milp_relaxation._collect_affine_powers` on every solve. Both calls now
+go through `solver._run_deep_if_needed`. A/B, old (the dive inline) vs new, 30 s, one run
+each, on the 12 corpus-plus-list instances above the gate with an integer column: only
+pedigree_ex1058 changes (its dive raised, now runs to its budget: `time_limit`, no point,
+0.6 s past its 6.2 s; wall 33.6 vs 34.2 s, see 183.4). On the other 11 no dive raised in
+either arm; the dive ran on bchoco08 and nd_netgen-2000-3-4 / 3000-1-1 (`time_limit` in
+both arms) and was not reached on the 8 where the phase found a point; objectives equal
+except the time-limited heatexch_gen3 and gams02 (both arms found points; known spread).
+The regression test pins the headroom: a dive body that recurses 5000 frames deep raises
+on the old path and completes on the new one.
+
+### 183.4 What remains for #2492
+
+The remaining two-fold slowdown beside the dive (start NLP 2.9 -> 4.05 s, `oa_rounding`
+1.7 -> 3.8 s at 0.1 ms) is two Python-bound threads in one process; no interval removes
+it, and deb8 still needs the dive off. Only a dive in its own process does: that needs a
+`from_nl` model to travel with its Rust repr (`Model.__getstate__` replaces it with
+`_DetachedNlRepr`, which refuses use). Not built here.
+
+The time-bound instances: sjup2's finders need 10.8-14.6 s standalone (LP pump 10.8 s,
+`nl_dive` 11.2 s, locks 11.4 s, undercover 14.6 s) against 2.7-3.6 s caps;
+nd_netgen-3000-1-1 `oa_rounding` 7.7 s after an 8 s start; nd_netgen-2000-3-4 only
+undercover at 15.3 s; nuclear25a and crudeoil_li05 nothing in 15 s per heuristic.
+pooling_sppc3tp only by undercover, at 15.3 s (its cap; the
+rest decline or time out). gams02 and waterno2_24 had points in both arms of the panel (gams02
+by locks, about one run in two). gastrans582 stays with #2595.
+
+pedigree_ex1058 ends 4-5 s past a 30 s limit: after the dive (28.7 s) the convex-MINLP
+auto-route's pre-work (`_exact_binary_multilinear_milp`'s reformulation, then
+`classify_nonlinear_terms`) runs about 5 s with no deadline inside it; its only guard
+(`_budget_spent_result`) is before it. A time-limit adherence defect in that route, not a
+first-point one.
+
+## 184. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
 
 **A sub-MIP's cutoff fathomed improving points (fixed).** `TreeManager::cutoff_for(v)`
 assumed `v` is a value of the problem's own objective lattice and fathomed at `v - g`.
