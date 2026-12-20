@@ -1736,15 +1736,24 @@ def _noise_floor(J, x, r, rhs, step=None):
     repair rejected every iterate of a point it had in fact repaired (#2001). The
     term is row-local, and invariant under a row rescale and a translation alike.
     """
-    term = np.asarray(abs(J) @ np.abs(x), dtype=np.float64).ravel()
-    if step is not None:
-        moved = (step != 0.0).astype(np.float64)
-        term = (
-            term
-            + float(np.max(np.abs(step), initial=0.0))
-            * np.asarray(abs(J) @ moved, dtype=np.float64).ravel()
-        )
-    return REPAIR_NOISE_ULPS * _EPS * (term + np.abs(r + rhs) + np.abs(rhs))
+    with np.errstate(invalid="ignore", over="ignore"):
+        term = np.asarray(abs(J) @ np.abs(x), dtype=np.float64).ravel()
+        if step is not None:
+            moved = (step != 0.0).astype(np.float64)
+            term = (
+                term
+                + float(np.max(np.abs(step), initial=0.0))
+                * np.asarray(abs(J) @ moved, dtype=np.float64).ravel()
+            )
+        noise = REPAIR_NOISE_ULPS * _EPS * (term + np.abs(r + rhs) + np.abs(rhs))
+    # #2728: a singular derivative (``sqrt`` at 0 gives ``+inf``, times ``x = 0``
+    # gives NaN) makes the allowance non-finite. ``viol - NaN`` is NaN, which
+    # compares False everywhere, and a NaN in one row made ``max`` NaN and hid a
+    # violation in another. The rule is #2314's: a non-finite allowance earns no
+    # allowance, so that row is judged on its raw residual.
+    noise = np.array(noise, dtype=np.float64, copy=True)
+    noise[~np.isfinite(noise)] = 0.0
+    return noise
 
 
 def absolute_feasibility_excess(model, x_flat, *, evaluator, variables=None):
@@ -1791,6 +1800,9 @@ def absolute_feasibility_excess(model, x_flat, *, evaluator, variables=None):
             bad = int(np.argmax(~np.isfinite(r)))
             return math.inf, f"constraint row {bad} is not finite", n_compared
         net = viol - _noise_floor(_dense_jacobian(evaluator, x), x, r, rhs)
+        # #2728: a non-finite net violation is a violation, never a NaN that
+        # compares False and leaves the excess at zero.
+        net = np.where(np.isfinite(net), net, np.inf)
         n_compared += int(net.size)
         if net.size and float(net.max()) > excess:
             excess, where = float(net.max()), f"constraint row {int(net.argmax())}"
