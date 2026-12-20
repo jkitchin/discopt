@@ -632,9 +632,10 @@ def _build(model, bounds) -> dict:
         fx = float(ev.evaluate_objective(xs))
         lin = float(gs @ xs)
         mag = abs(fx) + float(np.abs(gs) @ np.abs(xs)) + abs(c0)
-        if not np.isfinite(fx) or abs(fx - lin - c0) > 1e-9 * max(1.0, abs(c0)) + (
-            4 * n + 8
-        ) * eps * mag:
+        if (
+            not np.isfinite(fx)
+            or abs(fx - lin - c0) > 1e-9 * max(1.0, abs(c0)) + (4 * n + 8) * eps * mag
+        ):
             raise NotConvexKernel("objective is not affine")
     obj_const = float(-c0 if negate else c0)
 
@@ -707,9 +708,11 @@ def _build(model, bounds) -> dict:
     _eps = np.finfo(float).eps
     for i in np.flatnonzero(lin_rows):
         nnz_i = int(ja.indptr[i + 1] - ja.indptr[i])
-        if not (np.isfinite(const[i]) and np.isfinite(g_a[i])) or abs(
-            g_a[i] - lin_a[i] - const[i]
-        ) > 1e-9 * max(1.0, abs(const[i])) + (4 * nnz_i + 8) * _eps * mag_a[i]:
+        if (
+            not (np.isfinite(const[i]) and np.isfinite(g_a[i]))
+            or abs(g_a[i] - lin_a[i] - const[i])
+            > 1e-9 * max(1.0, abs(const[i])) + (4 * nnz_i + 8) * _eps * mag_a[i]
+        ):
             raise NotConvexKernel(f"linear row {i} is not affine at the sample")
     offsets = _flat_offsets(m)
 
