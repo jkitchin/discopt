@@ -42,23 +42,19 @@ Every copy now delegates to ``Model._flat_var_offset``: ``convexity/linear_conte
 
 from __future__ import annotations
 
-import os
 import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt._relax.convexity.linear_context as linear_context  # noqa: E402
-import discopt.modeling as dm  # noqa: E402
-import discopt.solvers.amp as amp  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.problem_classifier import (  # noqa: E402
+import discopt._relax.convexity.linear_context as linear_context
+import discopt.modeling as dm
+import discopt.solvers.amp as amp
+import numpy as np
+import pytest
+from discopt._relax.problem_classifier import (
     _compute_var_offset,
     dense_A,
     extract_lp_data,
 )
-from discopt._relax.sparsity import _var_offset  # noqa: E402
+from discopt._relax.sparsity import _var_offset
 
 # Every module-level copy of the offset helper. `obbt` has four more as nested
 # closures, which are the same one-line delegation but not reachable from here.

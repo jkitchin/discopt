@@ -21,19 +21,14 @@ ships behind ``DISCOPT_LP_WARM_DEADLINE`` (CLAUDE.md §5).
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-import scipy.sparse as sp  # noqa: E402
-from discopt._relax.milp_relaxation import (  # noqa: E402
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from discopt._relax.milp_relaxation import (
     MilpRelaxationModel,
     _lp_warm_deadline_enabled,
 )
-from discopt.solvers.milp_simplex import solve_lp_warm_std  # noqa: E402
+from discopt.solvers.milp_simplex import solve_lp_warm_std
 
 
 @pytest.fixture

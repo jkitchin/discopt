@@ -1,4 +1,4 @@
-//! Batch dispatch interface for Rust <-> Python/JAX zero-copy array transfer.
+//! Batch dispatch interface for Rust <-> Python zero-copy array transfer.
 //!
 //! Provides `PyBatchDispatcher` which manages pending B&B nodes and exports
 //! their bounds as numpy arrays with zero-copy semantics. Results (relaxation

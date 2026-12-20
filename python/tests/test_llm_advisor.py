@@ -9,11 +9,7 @@ layer degrades to the rule-based result on any failure.
 
 from __future__ import annotations
 
-import os
 from unittest.mock import patch
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import pytest
 from discopt.llm.advisor import (

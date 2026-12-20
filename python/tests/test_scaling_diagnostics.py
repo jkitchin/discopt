@@ -128,3 +128,45 @@ def test_solve_is_silent_on_a_well_scaled_model():
         _well_scaled_model().solve(time_limit=10)
     hits = [str(w.message) for w in caught if "Badly scaled model" in str(w.message)]
     assert not hits, f"spurious scaling warning: {hits}"
+
+
+# Columns are flat scalar variables, not variable blocks. Keyed by block, every
+# element of a vector variable was pooled into one column: two well-scaled
+# elements read as one badly scaled "column" and the solve warned about a
+# problem the model does not have. Both tests below fail on the block-keyed code.
+
+
+def _vector_with_well_scaled_elements():
+    """x[0] carries only 1e-5 and x[2] only 1e5: each column spans 1, the block 1e10."""
+    m = dm.Model()
+    x = m.continuous("x", shape=(3,), lb=0, ub=1)
+    m.subject_to(1e-5 * x[0] + x[1] <= 1, name="r0")
+    m.subject_to(x[1] + 1e5 * x[2] <= 1, name="r1")
+    m.minimize(-x[0] - x[1] - x[2])
+    return m
+
+
+@pytest.mark.smoke
+def test_vector_elements_are_separate_columns():
+    diag = model_to_repr(_vector_with_well_scaled_elements()).scaling_diagnostics()
+    assert diag["worst_col_dynamic_range"] == pytest.approx(1.0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _vector_with_well_scaled_elements().solve(time_limit=10)
+    hits = [str(w.message) for w in caught if "Badly scaled model" in str(w.message)]
+    # r0 and r1 each span 1e5, under the threshold: nothing to warn about.
+    assert not hits, f"spurious scaling warning from pooled vector columns: {hits}"
+
+
+@pytest.mark.smoke
+def test_badly_scaled_vector_column_names_the_element():
+    """The offending column is named down to its element, ``X[1, 0]``."""
+    m = dm.Model()
+    X = m.continuous("X", shape=(2, 2), lb=0, ub=1)
+    m.subject_to(1e-6 * X[1, 0] + X[0, 0] <= 1)
+    m.subject_to(1e6 * X[1, 0] + X[0, 1] <= 1)
+    m.minimize(-X[0, 0] - X[0, 1] - X[1, 0])
+    diag = model_to_repr(m).scaling_diagnostics()
+    assert diag["worst_col_dynamic_range"] == pytest.approx(1e12)
+    assert diag["worst_col_index"] == 2  # flat column of X[1, 0]
+    assert diag["worst_col_name"] == "X[1, 0]"

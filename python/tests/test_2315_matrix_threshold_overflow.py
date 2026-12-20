@@ -1,6 +1,6 @@
 """#2315: the matrix gate keeps its term-scaled tolerance when the term sum overflows.
 
-``_matrix_row_threshold`` computes ``min(tol + rtol*row_scale, cap)`` in floats.
+``_row_threshold_from_grad`` computes ``min(tol + rtol*row_scale, cap)`` in floats.
 When ``sum_j |A_ij x_j|`` overflows although every term is finite, the first
 argument is ``inf`` and only the (much larger) distance cap remained. The re-test
 then compared the exactly recomputed residual against that cap.

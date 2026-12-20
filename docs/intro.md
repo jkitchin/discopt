@@ -77,8 +77,9 @@ print(result.x)          # {"x": 0.5, "y": 0.5, "z": 0.0}
 
 ## Parameter Estimation
 
-discopt includes model-based parameter estimation using exact JAX autodiff for
-Fisher Information Matrix computation. (Optimal experimental design on the same
+discopt includes model-based parameter estimation using exact derivatives from the
+POUNCE tape for Fisher Information Matrix computation (JAX, the optional extra, only
+for a `dm.custom` response the tape cannot represent). (Optimal experimental design on the same
 `Experiment` interface is provided by the
 [discopt-doe](https://github.com/jkitchin/discopt-doe) plugin:
 `pip install discopt-doe`.)

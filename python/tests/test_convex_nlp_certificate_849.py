@@ -28,14 +28,10 @@ must stay certified (no false negative).
 from __future__ import annotations
 
 import math
-import os
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
 
 
 def _qcp(R: float) -> dm.Model:

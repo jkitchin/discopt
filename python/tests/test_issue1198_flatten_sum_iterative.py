@@ -15,11 +15,6 @@ same leaves, in the same order, with the same scales.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import numpy as np
 import pytest
 from discopt._relax.model_utils import flat_variable_bounds

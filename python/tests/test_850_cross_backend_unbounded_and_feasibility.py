@@ -51,19 +51,14 @@ POUNCE *is* installed, the final test pins full cross-backend agreement.
 from __future__ import annotations
 
 import importlib.util
-import os
+import time
+import warnings
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import time  # noqa: E402
-import warnings  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import discopt.solver as S  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt.solvers import LPResult, SolveStatus  # noqa: E402
+import discopt.modeling as dm
+import discopt.solver as S
+import numpy as np
+import pytest
+from discopt.solvers import LPResult, SolveStatus
 
 # An explicit nlp_solver="ipopt" refuses when cyipopt is missing (it used to run on
 # POUNCE under the "ipopt" label), so its cases skip where cyipopt is absent.

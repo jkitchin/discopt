@@ -23,19 +23,14 @@ The algebraic twin (same mathematics, inspectable AST → the convexity-unknown
 path) is the control: the two paths must agree.
 """
 
-import os
+import math
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import math  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
+import discopt.modeling as dm
 import pytest
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")
 
-import jax.numpy as jnp  # noqa: E402
+import jax.numpy as jnp
 
 # Ackley's global minimum on any box containing the origin.
 TRUE_GLOBAL = 0.0

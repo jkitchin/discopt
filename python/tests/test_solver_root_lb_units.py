@@ -8,11 +8,7 @@ model's `.l` levels seed the solve without changing the certificate.
 
 from __future__ import annotations
 
-import os
 import textwrap
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import numpy as np
 import pytest

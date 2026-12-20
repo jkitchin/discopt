@@ -17,11 +17,6 @@ selector dispatch is not wired yet, by design of the phase split.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import sys
 from pathlib import Path
 
@@ -31,7 +26,7 @@ import pytest
 from discopt.solvers.surrogate import solve_surrogate
 
 sys.path.insert(0, str(Path(__file__).parent))
-from support import direct_testfuncs as tfs  # noqa: E402
+from support import direct_testfuncs as tfs
 
 _TIME_LIMIT = 600.0
 

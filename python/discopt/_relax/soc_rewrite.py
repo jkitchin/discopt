@@ -434,6 +434,13 @@ def rewrite_squared_soc_rows(
     from .convexity.rules import _recursion_headroom_need, _run_with_deep_recursion
     from .factorable_reform import _max_expr_node_count
 
+    if not model._constraints:
+        # Nothing to scan (a fast-API model keeps its affine rows in builder
+        # blocks, outside ``_constraints``): the pass would return ``(model, [])``,
+        # after starting the large-stack worker its size estimate asks for, ~0.5 ms
+        # on a 1,950-column LP (#2706).
+        return model, []
+
     # #2387: the model-size estimate misses a small model with one deep row: the
     # cone detector's ``distribute_products`` recursed past the default limit on
     # hadamard_6, autocorr_bern* and edgecross10-* when this ran outside a solve

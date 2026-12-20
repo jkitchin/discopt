@@ -21,18 +21,14 @@ has nothing to contribute, so the #844 path keeps its exact budgets and ordering
 
 from __future__ import annotations
 
-import os
 import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.deadline import deadline_scope, get_deadline  # noqa: E402
-from discopt.constants import SENTINEL_THRESHOLD  # noqa: E402
-from discopt.modeling.core import _lp_spatial_reserve_extension_enabled  # noqa: E402
-from discopt.solver import (  # noqa: E402
+import discopt.modeling as dm
+import pytest
+from discopt._relax.deadline import deadline_scope, get_deadline
+from discopt.constants import SENTINEL_THRESHOLD
+from discopt.modeling.core import _lp_spatial_reserve_extension_enabled
+from discopt.solver import (
     _extend_budget_for_incumbent,
     _tree_has_incumbent,
     solve_model_accepted_kwargs,

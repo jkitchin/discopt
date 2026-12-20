@@ -23,24 +23,20 @@ prevent, so the probe checks itself.
 
 from __future__ import annotations
 
-import os
+import pathlib
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-
-import pathlib  # noqa: E402
-
-import discopt.modeling.core as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt import status as dstatus  # noqa: E402
-from discopt.mpec import (  # noqa: E402
+import discopt.modeling.core as dm
+import numpy as np
+import pytest
+from discopt import status as dstatus
+from discopt.mpec import (
     box_mcp,
     complementarity,
     generated_rows,
     solve_mpec,
     source_residuals,
 )
-from discopt.mpec_report import (  # noqa: E402
+from discopt.mpec_report import (
     ComplementarityKind,
     ContinuationStage,
     ContinuationTrace,

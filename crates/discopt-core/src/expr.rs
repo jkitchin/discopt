@@ -1,6 +1,6 @@
 //! Expression IR — arena-allocated DAG for MINLP expressions.
 //!
-//! Mirrors the Python expression hierarchy in `jaxminlp_api/core.py`.
+//! Mirrors the Python expression hierarchy in `python/discopt/modeling/core.py`.
 //! Each expression node is stored in an [`ExprArena`] and referenced by
 //! an [`ExprId`] (lightweight index). The arena provides O(1) lookup
 //! and guaranteed memory locality for tree-walking passes.
@@ -1369,6 +1369,136 @@ impl ExprArena {
     /// point; they agree to machine precision by construction.
     pub fn quadratic_form(&self, id: ExprId, max_terms: usize) -> Option<QuadForm> {
         let offsets = self.var_offset_map();
+        // #2706: a flat linear row -- what `add_linear_constraints` and
+        // `add_linear_objective` build -- is read off directly. The general walk
+        // below spends ~1.6 us per term on it (a memo entry, an `Rc<Vec<_>>` and
+        // two hash maps per node); the 1,950-term objective of a small
+        // transportation LP took 3.2 ms. The fast path performs the same
+        // floating-point operations in the same order, so its output is
+        // bit-identical (tested against the general walk below); anything it does
+        // not recognise falls through unchanged.
+        let fast = if max_terms > 0 {
+            self.flat_linear_form(id, &offsets)
+        } else {
+            None
+        };
+        let mut out = match fast {
+            Some(q) if q.n_terms() <= max_terms => q,
+            _ => self.quadratic_form_walk(id, max_terms, &offsets)?,
+        };
+        // Drop exact zeros once, at the end. Pruning inside the accumulation
+        // loop would re-scan the whole accumulator per term and reintroduce
+        // the quadratic behaviour this function exists to remove.
+        out.linear.retain(|_, v| *v != 0.0);
+        out.quadratic.retain(|_, v| *v != 0.0);
+
+        // Refuse a non-finite coefficient rather than emit one. `scaled(0.0)`
+        // collapses `0 * x` to the constant 0, which differs from `evaluate`'s
+        // `0 * inf = NaN`; division by an infinite constant is the reachable
+        // route to that divergence. Checking the output once (O(nnz)) is
+        // cheaper and more general than case-analysing every operator, and a
+        // decline costs only the caller's fallback -- never a wrong model.
+        if !out.is_finite() {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// One term of a flat linear row: `(flat column, coefficient, constant)` as
+    /// [`Self::quad_combine`] would compute that term's [`QuadForm`], or `None`
+    /// when the term is not `x[i]`, `c * x[i]` or `x[i] * c`.
+    fn flat_linear_term(
+        &self,
+        t: ExprId,
+        offsets: &std::collections::HashMap<usize, usize>,
+    ) -> Option<(usize, f64, f64)> {
+        // A scalar element of a variable block: `QuadForm::variable(off + f)`.
+        let var_col = |id: ExprId| -> Option<usize> {
+            match self.get(id) {
+                ExprNode::Variable { index, size, .. } if *size == 1 => Some(*offsets.get(index)?),
+                ExprNode::Index { base, index } => match self.get(*base) {
+                    ExprNode::Variable {
+                        shape,
+                        index: vi,
+                        size,
+                        ..
+                    } => {
+                        let flat = index_spec_collect_flat(index, shape);
+                        if flat.len() != 1 || flat[0] >= *size {
+                            return None;
+                        }
+                        Some(*offsets.get(vi)? + flat[0])
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        match self.get(t) {
+            ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left,
+                right,
+            } => {
+                // `QuadForm::mul` of a constant `c` and `x_j`: constant `c * 0.0`
+                // (or `0.0 * c`), coefficient `0.0 + 1.0 * c`.
+                if let ExprNode::Constant(c) = self.get(*left) {
+                    let j = var_col(*right)?;
+                    Some((j, 0.0 + 1.0 * *c, *c * 0.0))
+                } else if let ExprNode::Constant(c) = self.get(*right) {
+                    let j = var_col(*left)?;
+                    Some((j, 0.0 + 1.0 * *c, 0.0 * *c))
+                } else {
+                    None
+                }
+            }
+            _ => Some((var_col(t)?, 1.0, 0.0)),
+        }
+    }
+
+    /// [`Self::quadratic_form`]'s fast path for a flat linear row: a single
+    /// term, or a `SumOver` of terms, each `x[i]`, `c * x[i]` or `x[i] * c`.
+    /// `None` when the body has any other shape. The result is the form the
+    /// general walk computes, operation for operation (see `quad_combine`'s
+    /// `SumOver` and `Mul` arms and `QuadForm::add_assign_scaled`).
+    fn flat_linear_form(
+        &self,
+        id: ExprId,
+        offsets: &std::collections::HashMap<usize, usize>,
+    ) -> Option<QuadForm> {
+        match self.get(id) {
+            ExprNode::SumOver { terms } => {
+                let mut acc = QuadForm::default();
+                acc.linear.reserve(terms.len());
+                for t in terms {
+                    let (j, coef, cst) = self.flat_linear_term(*t, offsets)?;
+                    acc.constant += cst * 1.0;
+                    *acc.linear.entry(j).or_insert(0.0) += coef * 1.0;
+                    acc.deg = 1;
+                }
+                Some(acc)
+            }
+            ExprNode::BinaryOp { op: BinOp::Mul, .. }
+            | ExprNode::Index { .. }
+            | ExprNode::Variable { .. } => {
+                let (j, coef, cst) = self.flat_linear_term(id, offsets)?;
+                let mut q = QuadForm::constant(cst);
+                q.linear.insert(j, coef);
+                q.deg = 1;
+                Some(q)
+            }
+            _ => None,
+        }
+    }
+
+    /// The general walk behind [`Self::quadratic_form`], before its final
+    /// zero-pruning and finiteness check.
+    fn quadratic_form_walk(
+        &self,
+        id: ExprId,
+        max_terms: usize,
+        offsets: &VarOffsets,
+    ) -> Option<QuadForm> {
         let mut memo: std::collections::HashMap<ExprId, Option<std::rc::Rc<Vec<QuadForm>>>> =
             std::collections::HashMap::new();
         // Static shape of every node combined so far (#1845). The flat value
@@ -1419,7 +1549,7 @@ impl ExprArena {
                 }
             } else {
                 shapes.record(self, cur);
-                let v = self.quad_combine(cur, &offsets, &memo, &shapes);
+                let v = self.quad_combine(cur, offsets, &memo, &shapes);
                 if let Some(rc) = v.as_ref() {
                     live += rc.iter().map(|q| q.n_terms()).sum::<usize>();
                     // Declining here keeps a would-be dense `Q` from ever being
@@ -1456,23 +1586,7 @@ impl ExprArena {
             // An array-valued objective is not a scalar quadratic form.
             return None;
         }
-        let mut out = vals[0].clone();
-        // Drop exact zeros once, at the end. Pruning inside the accumulation
-        // loop would re-scan the whole accumulator per term and reintroduce
-        // the quadratic behaviour this function exists to remove.
-        out.linear.retain(|_, v| *v != 0.0);
-        out.quadratic.retain(|_, v| *v != 0.0);
-
-        // Refuse a non-finite coefficient rather than emit one. `scaled(0.0)`
-        // collapses `0 * x` to the constant 0, which differs from `evaluate`'s
-        // `0 * inf = NaN`; division by an infinite constant is the reachable
-        // route to that divergence. Checking the output once (O(nnz)) is
-        // cheaper and more general than case-analysing every operator, and a
-        // decline costs only the caller's fallback -- never a wrong model.
-        if !out.is_finite() {
-            return None;
-        }
-        Some(out)
+        Some(vals[0].clone())
     }
 
     /// Combine a node's already-computed children into its polynomial value.
@@ -2607,6 +2721,149 @@ mod tests {
             left: l,
             right: r,
         })
+    }
+
+    /// The general walk's answer, with `quadratic_form`'s final pruning and
+    /// finiteness check: what `quadratic_form` returned before the #2706 fast path.
+    fn walk_form(a: &ExprArena, id: ExprId) -> Option<QuadFormCoo> {
+        let offsets = a.var_offset_map();
+        let mut out = a.quadratic_form_walk(id, 20_000_000, &offsets)?;
+        out.linear.retain(|_, v| *v != 0.0);
+        out.quadratic.retain(|_, v| *v != 0.0);
+        if !out.is_finite() {
+            return None;
+        }
+        Some(out.to_coo())
+    }
+
+    /// Bitwise image of a COO payload, so `-0.0` vs `0.0` and NaN payloads count.
+    fn coo_bits(q: &Option<QuadFormCoo>) -> Option<(Vec<usize>, Vec<u64>, u64)> {
+        q.as_ref().map(|(qi, _, _, ci, cd, c)| {
+            assert!(qi.is_empty());
+            (
+                ci.clone(),
+                cd.iter().map(|v| v.to_bits()).collect(),
+                c.to_bits(),
+            )
+        })
+    }
+
+    #[test]
+    fn test_flat_linear_fast_path_matches_general_walk() {
+        // #2706: the fast path must return exactly what the general walk does,
+        // bit for bit, on every row shape the fast API builds: unit, negative,
+        // zero and -0.0 coefficients, duplicate columns, non-finite values (both
+        // must decline), 1-D, 2-D and scalar blocks, and a linear objective with
+        // and without a constant.
+        let mut seed: u64 = 0x2706;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let specials = [1.0, -1.0, 0.0, -0.0, 2.5, -3.75, 1e-300, 1e300, 0.1, -7.0];
+        let mut checked = 0usize;
+        let mut fast_hits = 0usize;
+        for case in 0..60 {
+            let mut b = ModelBuilder::new();
+            let v1 = b.add_variable(
+                "x".into(),
+                VarType::Continuous,
+                vec![12],
+                vec![0.0; 12],
+                vec![1.0; 12],
+            );
+            let v2 = b.add_variable(
+                "Y".into(),
+                VarType::Continuous,
+                vec![3, 4],
+                vec![0.0; 12],
+                vec![1.0; 12],
+            );
+            let v3 = b.add_variable(
+                "z".into(),
+                VarType::Continuous,
+                vec![],
+                vec![0.0],
+                vec![1.0],
+            );
+            let m = 1 + next() % 6;
+            for (blk, ncol) in [(v1, 12usize), (v2, 12usize)] {
+                let mut indptr = vec![0usize];
+                let mut indices = Vec::new();
+                let mut data = Vec::new();
+                for _ in 0..m {
+                    let k = next() % 7; // 0 = empty row
+                    for _ in 0..k {
+                        indices.push(next() % ncol); // duplicates allowed
+                        let v = if case % 13 == 7 && next() % 5 == 0 {
+                            [f64::INFINITY, f64::NAN, f64::NEG_INFINITY][next() % 3]
+                        } else if next() % 2 == 0 {
+                            specials[next() % specials.len()]
+                        } else {
+                            (next() % 2001) as f64 / 97.0 - 10.0
+                        };
+                        data.push(v);
+                    }
+                    indptr.push(indices.len());
+                }
+                b.add_linear_constraints_csr(
+                    &indptr,
+                    &indices,
+                    &data,
+                    blk,
+                    ConstraintSense::Le,
+                    &vec![1.0; m],
+                    None,
+                );
+            }
+            // Rows over several blocks, including the scalar `z` (a bare Variable node).
+            let col_var = [v1, v2, v3, v1];
+            let col_local = [next() % 12, next() % 12, 0, next() % 12];
+            let indptr = [0usize, 4, 5];
+            let indices = [0usize, 1, 2, 3, 2];
+            let data = [specials[next() % 10], -2.0, 1.0, 0.5, -1.0];
+            b.add_linear_constraints_cols(
+                &indptr,
+                &indices,
+                &data,
+                &col_var,
+                &col_local,
+                ConstraintSense::Eq,
+                &[0.0, 1.0],
+                None,
+            );
+            let c: Vec<f64> = (0..12).map(|_| specials[next() % 10]).collect();
+            b.set_linear_objective(
+                &c,
+                v1,
+                if case % 2 == 0 { 0.0 } else { -4.5 },
+                ObjectiveSense::Minimize,
+            );
+
+            let a = &b.arena;
+            let offsets = a.var_offset_map();
+            let mut bodies: Vec<ExprId> = b.constraints.iter().map(|c| c.body).collect();
+            bodies.push(b.objective.expect("objective set"));
+            for id in bodies {
+                if a.flat_linear_form(id, &offsets).is_some() {
+                    fast_hits += 1;
+                }
+                let got = a.quadratic_form(id, 20_000_000).map(|q| q.to_coo());
+                assert_eq!(
+                    coo_bits(&got),
+                    coo_bits(&walk_form(a, id)),
+                    "case {case}, body {id:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 300, "only {checked} bodies compared");
+        assert!(
+            fast_hits * 2 > checked,
+            "fast path taken on {fast_hits} of {checked}"
+        );
     }
 
     #[test]

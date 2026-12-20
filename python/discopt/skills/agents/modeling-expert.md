@@ -44,7 +44,7 @@ val = result.value(x)  # numpy array
 - `python/discopt/modeling/core.py` — `Model`, `Variable`, `Parameter`, `Expression`, `Constraint`, `Objective`, `SolveResult`. This is the authoritative API surface.
 - `python/discopt/modeling/examples.py` — canonical textbook MINLPs (simple, Haverly pooling, pump network, etc.).
 - `python/discopt/modeling/gams_parser.py` — GAMS `.gms` importer with statement-level support for loops, conditions, sums, semicontinuous, etc.
-- `python/discopt/_relax/dag_compiler.py` — `compile_expression`, `compile_objective`, `compile_constraint`; the JAX lowering.
+- `python/discopt/_relax/dag_compiler.py` — `compile_expression`, `compile_objective`, `compile_constraint`; the legacy JAX lowering, used only by the evaluator fallback and the optional differentiable features (derivatives on the default path come from the POUNCE AD tape).
 - `python/discopt/_relax/gdp_reformulate.py` — GDP (generalized disjunctive programming) reformulation patterns.
 
 ### Idioms you recommend

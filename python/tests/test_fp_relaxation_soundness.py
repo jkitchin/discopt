@@ -24,11 +24,6 @@ True optimum (brute force over integer ``x2``; for each, the binding constraint
     x2=3, x0=0.533776  ->  obj = (x0+4)**2 + (x2-2)**2 = 21.555127   (minimum)
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import discopt.modeling as dm
 import pytest
 

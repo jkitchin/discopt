@@ -16,10 +16,6 @@ bound. A separate slow test locks that it lifts ex1252 off its 5134 floor.
 
 import math
 import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import time
 from pathlib import Path
 

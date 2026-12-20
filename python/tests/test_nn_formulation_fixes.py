@@ -16,11 +16,6 @@ They pass after the fix. See ``nn-module-plan.md`` §3.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import pathlib
 import sys
 

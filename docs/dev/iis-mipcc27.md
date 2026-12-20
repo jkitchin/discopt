@@ -19,7 +19,12 @@ default deletion-order portfolio through `_iis_milp.milp_iis_arrays`, re-checks 
 certificate against the checker's rule with a safety margin (others within 0.5e-5, the
 certified element violated by more than 2e-5; the checker uses 1e-5 for both), and writes
 the solution atomically. The whole model is written first and stays the answer if the
-engine fails or runs out of time; a watchdog exits 0 before the limit. The library API is
+engine fails or runs out of time; a watchdog exits 0 before the limit. The answer is
+then re-solved with the checker's own settings (`mipcc._checked_answer`, in a window kept
+from the engine's budget: 40 s of 600, 115 s of 3600). A set that solve rejects (feasible
+within 1e-5, or a solve error) is never written. One that only runs out of time gives way
+to the best fallback the same solve finds infeasible, else to the whole model if that is
+found infeasible, else it stays; the candidates are solved in parallel. The library API is
 `compute_iis(model, include_integrality=True, portfolio=..., portfolio_wait="fast"|"all")`.
 
 The submission is a container image: `docker/mipcc27/` holds the `Dockerfile`, a build

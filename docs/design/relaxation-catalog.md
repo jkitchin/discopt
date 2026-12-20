@@ -115,7 +115,7 @@ The modeling API exposes builders for all of them, including `atan/asin/acos`
 | `if_else` | `dm.if_else` | lowers to max/min + aux var | GDP/big-M |
 | `norm(X, 2)`, 2-D `X` | `dm.norm` | `_build_spectral_norm` (#1903): `w >= u^T X v` for every singular pair of the box centre and `w >= +-x_ij` (valid for any unit pair, since `sigma_1 = max u^T X v`); aux bounds `[centre-cut minimum over the box, min(sigma_1(max|X|), sigma_1(C) + sigma_1(R))]` | sound for any box; exact at the centre, converges as branching shrinks the box; routed to the spatial B&B (non-differentiable at tied singular values) |
 | `prod(x)` | `dm.prod` | recursive McCormick fold (corner-product interval tracking) | valid for any factor sign; not the exact hull |
-| `norm(x, ord)` | `dm.norm` | norm-equivalence envelopes `max_i|x_i| ≤ ‖x‖_p ≤ Σ_i|x_i|` | L1/L2/L∞ in the IR (certified); other orders JAX-path only |
+| `norm(x, ord)` | `dm.norm` | norm-equivalence envelopes `max_i|x_i| ≤ ‖x‖_p ≤ Σ_i|x_i|` | L1/L2/L∞ in the IR (certified); other orders are evaluated on the POUNCE tape but have no envelope, so they get no certified bound |
 | `entropy(x) = x·log x` | `FunctionCall("entropy", x)` | convex tangent-cut underestimator + secant over (univariate path) | convex on `x ≥ 0`; recovered from raw `x·log x` by `canonicalize_entropy` |
 | `centropy(x, y) = x·log(x/y)` | `FunctionCall("centropy", x, y)` | jointly-convex **supporting-hyperplane (gradient) cuts** on the composite-multivariate lift, with LP-point separation | jointly convex on `x ≥ 0, y > 0` (Boyd & Vandenberghe §3.2.6); claimed only when both args are affine and the domain is provable (RELAX-1) — unlocks the MINLPLib `ex6_2_*` entropy family |
 
@@ -259,7 +259,8 @@ previously approximated `atanh→atan`, `asinh→asin`, `acosh→acos`.)
 
 `dm.prod` and `dm.norm` are relaxed (prod via recursive McCormick; norm via
 norm-equivalence envelopes). The Rust IR carries `Norm1/Norm2/NormInf`, so **L1, L2, L∞
-are globally certified**; other integer orders are JAX-path only. A latent bug was fixed:
+are globally certified**; other integer orders are evaluated on the POUNCE tape (no JAX)
+but have no envelope, so they get no certified bound. A latent bug was fixed:
 the Rust evaluator for vector `norm2`/`prod` was a scalar stub returning **NaN** for array
 arguments — it now reduces over the components.
 

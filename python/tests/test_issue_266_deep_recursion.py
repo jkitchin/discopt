@@ -18,14 +18,9 @@ Two robustness fixes are exercised here:
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.convexity.rules import (  # noqa: E402
+import discopt.modeling as dm
+import pytest
+from discopt._relax.convexity.rules import (
     _recursion_headroom_need,
     _run_with_deep_recursion,
     classify_model,
