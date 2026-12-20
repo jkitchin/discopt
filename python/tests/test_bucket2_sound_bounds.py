@@ -23,11 +23,6 @@ Reference optima are the MINLPLib values (cross-checked against
 """
 
 import math
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from pathlib import Path
 
 import discopt.modeling as dm

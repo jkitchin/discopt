@@ -140,6 +140,44 @@ _PRESOLVE_RULE_PARALLEL_ROWS_AND_COLS = 1 << 13
 #: ``test_1671_highs_presolve_cycle_canary.py`` now guards the other direction: the
 #: route runs sparsify, so the installed HiGHS must not cycle on the hand-off.
 _PRESOLVE_RULE_SPARSIFY = 1 << 14
+#: HiGHS ``presolve_rule_off`` bit for ``kPresolveRuleDependentEquations`` (rule 10;
+#: HiGHS logs it as "Rule 10 (set bit 10 = 1024): Dependent equations"). The LP engine
+#: (``lp_std_engine.HighsEngine``) switches it off (#2684); see
+#: :func:`lp_dependent_equations_rule_off`.
+_PRESOLVE_RULE_DEPENDENT_EQUATIONS = 1 << 10
+#: The ``presolve_rule_off`` value every presolved ``HighsEngine`` LP solve sets.
+LP_PRESOLVE_RULE_OFF = _PRESOLVE_RULE_DEPENDENT_EQUATIONS
+
+
+def lp_dependent_equations_rule_off() -> bool:
+    """Whether ``HighsEngine`` turns HiGHS's dependent-equations presolve rule off.
+
+    Default ON; ``DISCOPT_LP_HIGHS_SKIP_DEPENDENT_EQ=0`` restores HiGHS's own default.
+    An opt-out for a shipped default (CLAUDE.md §5 "out of scope"), so the default can be
+    A/B'd.
+
+    **Why (#2684).** The rule's search (``HPresolve::removeDependentEquations``) runs to
+    completion without polling ``time_limit``. On the OR-Library ``us01`` LP after the
+    duplicate-column reduction (145 rows, 370,642 columns, 4.9 M nonzeros) it took ~5 s of
+    a 3 s ``time_limit`` (HiGHS 1.16.1 log: "Considering dependency of 87 equations in
+    370642 variables", run returned at 6.4 s), and it was the last overrun left on a
+    ``Model.solve(time_limit=15)`` of the full LP: HiGHS handed 5.5 s, returned after 8.0 s.
+    Turning only this rule off solved the same LP to the same objective, 9963.0667, in 7.2 s
+    against 8.8 s with it on.
+
+    Not a soundness choice: a dependent equation left in is a redundant row, which the
+    simplex carries as a basic slack, and every answer is still verified against the
+    full ``StdForm`` by the route's certificate ladder. What would change the default: an
+    LP panel where the rule is ahead and HiGHS polls its clock inside it.
+    """
+    return os.environ.get("DISCOPT_LP_HIGHS_SKIP_DEPENDENT_EQ", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 #: Every ``presolve_rule_off`` bit the pure-MILP route sets (#1634's rule 13; sparsify
 #: was dropped by #2335, see above).
 MILP_PRESOLVE_RULE_OFF = _PRESOLVE_RULE_PARALLEL_ROWS_AND_COLS
@@ -149,6 +187,7 @@ _LIMIT_STATUSES = ("kTimeLimit", "kIterationLimit", "kSolutionLimit", "kInterrup
 
 from discopt._optional_highs import MissingHighsError as HighsUnavailable  # noqa: E402, F401
 from discopt._optional_highs import run_checked, wrap_callback  # noqa: E402
+from discopt.solvers import lp_duplicate_columns as _lp_dup_cols  # noqa: E402
 
 
 def require_highspy():
@@ -1967,12 +2006,26 @@ def solve_lp_std(
         if rem is not None and rem <= 0.0:
             return done(HighsOutcome("time_limit", message="LP time budget exhausted"))
         sf_pass = _relax_huge_box(sf, huge_lo, huge_hi) if relaxed else sf
-        raw = eng.solve(
-            sf_pass,
-            time_limit=rem,
-            presolve=False if (presolve_off or relaxed) else None,
-            tight_tolerances=True,
-        )
+        if (
+            not presolve_off
+            and not relaxed
+            and _lp_dup_cols.enabled()
+            and not _primary_presolve_off()
+        ):
+            # #2684: the presolved pass runs without the dominated duplicate columns
+            # (HiGHS's own parallel-column rule is where a wide LP's solve went);
+            # the answer comes back lifted to ``sf`` and is checked below as usual.
+            raw = _lp_dup_cols.solve(
+                eng, sf_pass, time_limit=rem, presolve=None, tight_tolerances=True,
+                stats=stats,
+            )  # fmt: skip
+        else:
+            raw = eng.solve(
+                sf_pass,
+                time_limit=rem,
+                presolve=False if (presolve_off or relaxed) else None,
+                tight_tolerances=True,
+            )
         if raw.version is not None:
             stats["highs/version"] = raw.version
         if raw.pass_error:
@@ -2014,6 +2067,7 @@ def solve_lp_std(
 
         if raw.status == "optimal":
             x, y, rc = raw.x, raw.y, raw.rc
+            assert x is not None and y is not None  # every engine's optimal exit sets both
             why = readback_problem(x, sf, row_dual=y, col_dual=rc) or feasibility_problem(
                 x, sf, check_integrality=False
             )

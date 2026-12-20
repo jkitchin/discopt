@@ -31,32 +31,28 @@ before the fix, the budget bugs via an expired deadline.
 from __future__ import annotations
 
 import os
+import time
+from pathlib import Path
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import time  # noqa: E402
-from pathlib import Path  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.milp_relaxation import (  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax.milp_relaxation import (
     _any_linear_constraint_form,
     _linear_constraint_forms,
     _linearize_affine_expr,
     _linearize_affine_expr_sparse,
 )
-from discopt._relax.model_utils import flat_variable_bounds  # noqa: E402
-from discopt._relax.nonlinear_bound_tightening import (  # noqa: E402
+from discopt._relax.model_utils import flat_variable_bounds
+from discopt._relax.nonlinear_bound_tightening import (
     DEFAULT_NONLINEAR_BOUND_RULES,
     FunctionDomainBoundRule,
     NonlinearBoundTighteningRule,
     PeriodicVariableBoundRule,
     tighten_nonlinear_bounds,
 )
-from discopt._relax.uniform_relax import _fix_single_var_equalities  # noqa: E402
-from discopt.modeling.core import SolveResult  # noqa: E402
+from discopt._relax.uniform_relax import _fix_single_var_equalities
+from discopt.modeling.core import SolveResult
 
 # --------------------------------------------------------------------------
 # The sparse affine linearizer: same answer, no O(n_vars) per call

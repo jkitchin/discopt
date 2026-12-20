@@ -235,7 +235,7 @@ def test_budget_leaves_a_margin():
     for limit in (12.0, 60.0, 600.0, 3600.0):
         engine, hard = mipcc.budget(limit)
         assert engine < hard < limit
-    assert mipcc.budget(3600.0)[0] >= 3480.0  # a margin, not a large share of the hour
+    assert mipcc.budget(3600.0)[0] >= 3420.0  # a margin, not a large share of the hour
 
 
 def test_budget_leaves_time_for_the_checker_settings_re_solve_2225():
@@ -247,8 +247,9 @@ def test_budget_leaves_time_for_the_checker_settings_re_solve_2225():
     for limit in (40.0, 60.0, 120.0, 200.0, 600.0, 3600.0):
         engine, hard = mipcc.budget(limit)
         assert hard - mipcc._EXIT_MARGIN_S - engine >= 5.0, limit
-    # The evaluation's budget is unchanged.
-    assert mipcc.budget(3600.0) == (3480.0, 3540.0)
+    # Four public instances needed 16-33 s at 600 s, where the window was 10 s.
+    assert mipcc.budget(600.0) == (540.0, 585.0)
+    assert mipcc.budget(3600.0) == (3420.0, 3540.0)
 
 
 def test_watchdog_stands_down_after_an_in_process_main(tmp_path):
@@ -335,7 +336,7 @@ def test_the_answer_is_written_before_the_checker_settings_solve(tmp_path, monke
     out = tmp_path / "sol.json"
     seen = {}
 
-    def checking(data, sub, time_limit):
+    def checking(data, sub, time_limit, cancel=None):
         seen["on_disk"] = json.loads(out.read_text())
         seen["time_limit"] = time_limit
         raise RuntimeError("checker-settings solve failed")
@@ -349,7 +350,7 @@ def test_the_answer_is_written_before_the_checker_settings_solve(tmp_path, monke
     printed = capsys.readouterr().out
     assert "answer is the confirmed subsystem" in printed
     assert "full model" not in printed
-    assert seen["time_limit"] <= mipcc.CHECKER_SOLVE_CAP_S
+    assert seen["time_limit"] <= mipcc.CHECKER_RACE_CAP_S
 
 
 def _gap_data():
@@ -430,6 +431,103 @@ def test_a_rejected_answer_falls_back_to_a_confirmed_alternative():
     log: dict = {}
     assert mipcc._checked_answer(data, res, time.perf_counter() + 60.0, log) is alt
     assert log == {"verdicts": ["feasible", "infeasible"], "chosen": "fallback 1"}
+
+
+def _race(monkeypatch, verdicts, n_fallbacks=1, window=1.5, threads=4):
+    """``_checked_answer`` on an answer of 2 rows and fallbacks of 3, 4, ... (the
+    gap model has 5 rows), with ``checker_verdict`` scripted by row count: a missing
+    entry never decides. Returns ``(chosen size or None, log, rejected, threads)``."""
+    import time
+    from types import SimpleNamespace
+
+    def verdict(data, sub, time_limit, cancel=None):
+        v = verdicts.get(len(sub.constraints))
+        if v is not None:
+            return v, None
+        stop = time.perf_counter() + time_limit
+        while time.perf_counter() < stop and not (cancel is not None and cancel.is_set()):
+            time.sleep(0.005)
+        return "timeout", None
+
+    def cand(size, **kw):
+        return SimpleNamespace(
+            constraints=list(range(size)), bounds=[], integrality=[], certificates={}, **kw
+        )
+
+    monkeypatch.setattr(mipcc, "checker_verdict", verdict)
+    monkeypatch.setattr(mipcc, "CHECKER_RACE_AFTER_S", 0.1)
+    monkeypatch.setattr(mipcc, "_repair", lambda *a, **k: None)
+    log, rejected, started = {}, [], []
+    got = mipcc._checked_answer(
+        _gap_data(),
+        cand(2, fallbacks=[cand(3 + k) for k in range(n_fallbacks)]),
+        time.perf_counter() + window,
+        log,
+        on_reject=lambda: rejected.append(1),
+        threads=threads,
+        started=started,
+    )
+    for t in started:
+        t.join(5.0)
+        assert not t.is_alive()  # every solve is told to stop
+    return None if got is None else len(got.constraints), log, bool(rejected), len(started)
+
+
+def test_an_undecided_answer_gives_way_to_a_smaller_set_than_the_whole_model(monkeypatch):
+    """Public instances 3, 13 and 22 at 600 s: the checker-settings solve of the
+    answer ran out of time, its fallbacks were never tried, and the whole model was
+    written. A fallback found infeasible in the meantime is the answer instead."""
+    size, log, rejected, _ = _race(monkeypatch, {3: "infeasible", 5: "infeasible"})
+    assert size == 3 and not rejected
+    assert log == {
+        "verdicts": ["timeout", "infeasible"],
+        "whole": "infeasible",
+        "chosen": "fallback 1",
+    }
+
+
+def test_an_undecided_answer_loses_only_to_a_verified_whole_model(monkeypatch):
+    """With no subsystem decided, the whole model is written only if the checker's
+    solve finds IT infeasible: undecided too, it is no safer than the answer."""
+    assert _race(monkeypatch, {5: "infeasible"})[0] is None
+    size, log, rejected, _ = _race(monkeypatch, {})
+    assert size == 2 and not rejected and log["undecided"] is True
+
+
+@pytest.mark.parametrize("bad", ["feasible", "unknown"])
+def test_a_rejected_answer_is_never_kept(monkeypatch, bad):
+    """A genuine failure (a point within 1e-5, a solve error) is not a timeout: the
+    answer goes, whether or not anything else is decided."""
+    assert _race(monkeypatch, {2: bad})[::2] == (None, True)
+    assert _race(monkeypatch, {2: bad, 3: bad, 4: "infeasible"}, n_fallbacks=2)[0] == 4
+
+
+def test_a_decided_answer_is_checked_alone(monkeypatch):
+    size, log, _, n = _race(monkeypatch, {2: "infeasible"})
+    assert size == 2 and n == 1 and log == {"verdicts": ["infeasible"], "chosen": "answer"}
+
+
+def test_checker_verdict_tells_a_timeout_from_a_failure():
+    import threading
+    from types import SimpleNamespace
+
+    data = _gap_data()
+    clear = SimpleNamespace(constraints=[2, 3, 4], bounds=[], integrality=[])
+    assert mipcc.checker_verdict(data, clear, 0.0)[0] == "timeout"
+    stop = threading.Event()
+    stop.set()
+    assert mipcc.checker_verdict(data, clear, 30.0, cancel=stop)[0] == "timeout"
+
+
+def test_the_whole_model_is_on_disk_when_it_beats_an_undecided_answer(tmp_path, monkeypatch):
+    """An undecided answer stays on disk while the others are checked; when the whole
+    model wins, the file must say so."""
+    inst = _readme_example(tmp_path)
+    out = tmp_path / "sol.json"
+    monkeypatch.setattr(mipcc, "_checked_answer", lambda *a, **k: None)
+    monkeypatch.setenv("MIPCC_TIME_LIMIT", "60")
+    assert mipcc.main([inst, str(out)]) == 0
+    assert json.loads(out.read_text()) == {}
 
 
 def test_the_entry_writes_a_checker_infeasible_answer_on_a_tolerance_gap(tmp_path, monkeypatch):

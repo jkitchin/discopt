@@ -7,11 +7,6 @@ Test classes:
   - TestUtilities: flatten_params, variable_total_size, extract_x_flat
 """
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import discopt.modeling as dm
 import pytest
 

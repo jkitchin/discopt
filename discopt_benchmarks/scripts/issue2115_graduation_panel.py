@@ -146,6 +146,26 @@ _FLAGS = {
         "leak": lambda off: off["LpStdEquilRetryAttempts"],
         "show": ("LpStdEquilRetryAttempts", "LpStdEquilRetryDecided"),
     },
+    # #2684: dominated duplicate columns of a presolved HiGHS ``solve_lp_std`` pass are
+    # fixed and priced (``lp_duplicate_columns.DUP_COLS_STATS``, Python-side).
+    # `LpDupColsReduced` ON is where it ran; `LpDupColsLifted` counts answers it
+    # returned (priced out and lifted); any reduction OFF is a leak.
+    "DISCOPT_LP_DUPLICATE_COLUMNS": {
+        "fired": lambda off, on: on["LpDupColsLifted"],
+        "ran": lambda off, on: on["LpDupColsReduced"] > 0,
+        "leak": lambda off: off["LpDupColsReduced"],
+        "show": ("LpDupColsReduced", "LpDupColsLifted"),
+    },
+    # #2684: presolved ``HighsEngine`` LP runs switch off HiGHS's dependent-equations rule
+    # (``lp_std_engine.HIGHS_LP_STATS``). `HighsLpDepEqOff` ON counts the runs it applied
+    # to; any OFF is a leak. Every such run is "fired": whether it changed the answer is
+    # what the ON/OFF comparison measures.
+    "DISCOPT_LP_HIGHS_SKIP_DEPENDENT_EQ": {
+        "fired": lambda off, on: on["HighsLpDepEqOff"],
+        "ran": lambda off, on: on["HighsLpDepEqOff"] > 0,
+        "leak": lambda off: off["HighsLpDepEqOff"],
+        "show": ("HighsLpDepEqOff", "LpDupColsReduced"),
+    },
     # #2236: a cold primal solve refused by the final audit on a bounds excursion is
     # re-optimized warm by the dual from the refused basis (``DISCOPT_LP_PRIMAL_DUAL_CLEANUP``,
     # `lp/simplex/primal.rs` + `dual.rs::bounds_refusal_dual_cleanup`). Only a rescue
@@ -379,6 +399,12 @@ _CTRS = (
     "LogicalDualColdSkippedRepeat",
     "LpStdEquilRetryAttempts",
     "LpStdEquilRetryDecided",
+    # DISCOPT_LP_DUPLICATE_COLUMNS.
+    "LpDupColsCalls",
+    "LpDupColsReduced",
+    "LpDupColsLifted",
+    # DISCOPT_LP_HIGHS_SKIP_DEPENDENT_EQ.
+    "HighsLpDepEqOff",
 )
 _FLAG = "DISCOPT_NS_PROJECT"  # set from --flag in main()
 
@@ -419,6 +445,15 @@ _ers = getattr(_lse, "RUST_EQUIL_RETRY_STATS", None)
 if _ers is not None:
     ctrs["LpStdEquilRetryAttempts"] = _ers["attempts"]
     ctrs["LpStdEquilRetryDecided"] = _ers["decided"]
+import discopt.solvers.lp_duplicate_columns as _ldc
+_dcs = getattr(_ldc, "DUP_COLS_STATS", None)
+if _dcs is not None:
+    ctrs["LpDupColsCalls"] = _dcs["calls"]
+    ctrs["LpDupColsReduced"] = _dcs["reduced"]
+    ctrs["LpDupColsLifted"] = _dcs["lifted"]
+_hls = getattr(_lse, "HIGHS_LP_STATS", None)
+if _hls is not None:
+    ctrs["HighsLpDepEqOff"] = _hls["dep_eq_rule_off"]
 
 verified = None
 if res.x:

@@ -7,11 +7,6 @@ reciprocal of a monomial product is relaxed as a fractional power rather than
 dropped.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import discopt.modeling as dm
 from discopt._relax.term_classifier import extract_reciprocal_power, extract_single_var_power
 

@@ -38,25 +38,20 @@ therefore fails closed (``test_the_unbounded_term_guard_fails_closed``).
 
 from __future__ import annotations
 
-import os
+import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import time  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.factorable_reform import _has_unbounded_nonlinear_term  # noqa: E402
-from discopt._relax.term_classifier import (  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax.factorable_reform import _has_unbounded_nonlinear_term
+from discopt._relax.term_classifier import (
     _DISTRIBUTE_TERM_BUDGET,
     _distribute_unbudgeted,
     distribute_products,
     distribution_exceeds_budget,
     estimate_distributed_terms,
 )
-from discopt.modeling.core import BinaryOp  # noqa: E402
+from discopt.modeling.core import BinaryOp
 
 pytestmark = pytest.mark.unit
 

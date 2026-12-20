@@ -91,15 +91,17 @@ the GMO/GEV bindings) ships with every GAMS system and is also on PyPI.
 ## Low latency: the warm daemon
 
 GAMS launches a solver as a fresh process for every solve, so a naive link
-re-pays Python and JAX import plus first-JIT warmup each time, even though a
-*warm* discopt solve is on the order of 10 ms. Two things keep the link fast:
+re-pays the Python import (about 0.5 s) each time, even though a *warm* discopt
+solve is on the order of 10 ms. Two things keep the link fast:
 
-- **Lazy JAX.** `import discopt` no longer imports JAX eagerly (it sets
-  `JAX_ENABLE_X64` in the environment instead), so LP/MILP solves — which run
-  entirely in the Rust core — never load JAX at all.
+- **No JAX on the solve path.** JAX is the optional `discopt[jax]` extra (#1873),
+  and an ordinary solve loads none of it: derivatives come from the POUNCE AD tape
+  in Rust. Only a model with an expression the tape cannot represent falls back to
+  the JAX evaluator, and only then pays its import and first-JIT cost.
 - **A warm solver daemon** (`discopt.gams.daemon`). The first solve spawns a
-  detached, long-lived process that holds JAX and the JIT cache warm; every
-  subsequent GAMS solve becomes a thin unix-socket round-trip to it. The daemon
+  detached, long-lived process that keeps discopt imported (and, for a model that
+  needs the JAX fallback, its JIT cache warm); every subsequent GAMS solve becomes
+  a thin unix-socket round-trip to it. The daemon
   self-terminates on idle timeout, max lifetime, max solves, or a version
   change, and the client lazily respawns it — so it never needs explicit
   management. If the daemon is unreachable and cannot be started, the link
@@ -131,7 +133,7 @@ Every guard treats **0 (or negative) as "no limit"**:
 | `DISCOPT_GAMS_MAX_LIFETIME` | 3600 s | exit after this wall-clock age |
 | `DISCOPT_GAMS_MAX_SOLVES` | 500 | exit after this many solves |
 | `DISCOPT_GAMS_MAX_RSS_MB` | 0 (off) | exit once resident memory exceeds this |
-| `DISCOPT_GAMS_JAX_CLEAR_EVERY` | 0 (off) | `jax.clear_caches()` every N solves |
+| `DISCOPT_GAMS_JAX_CLEAR_EVERY` | 0 (off) | `jax.clear_caches()` every N solves (matters only when JAX is loaded) |
 | `DISCOPT_GAMS_SOCKET` | per-user | socket path |
 
 Recycle guards are evaluated only after an actual solve, and the client lazily

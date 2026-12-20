@@ -13,8 +13,8 @@
 //! basis of each node is stored back on the node so its children inherit it.
 //!
 //! No per-node Python round-trip: the whole search is one call, exposed to
-//! Python by a single PyO3 entry. MINLP/MIQP/NLP are untouched (they keep the
-//! POUNCE/JAX path); only linear MILP reaches here.
+//! Python by a single PyO3 entry. MINLP/MIQP/NLP are untouched (they keep their
+//! POUNCE-based paths); only linear MILP reaches here.
 
 use std::collections::{HashMap, HashSet};
 
@@ -6362,7 +6362,7 @@ fn ns_project_enabled() -> bool {
 /// unset / `1` retries, `0` keeps the legacy ladder exactly, anything else is
 /// refused. Read once per process.
 ///
-/// Measured (performance-plan §182): on swath1 the first projection failed on every
+/// Measured (performance-plan §184): on swath1 the first projection failed on every
 /// call, so the leaves of the tree whose LP was optimal got no bound and pinned the
 /// search's dual bound below the optimum; how many depended on the pivot path's
 /// rounding noise. Graduation panel, OFF vs ON (MINLP corpus 74 at 20 s, MIPLIB-38

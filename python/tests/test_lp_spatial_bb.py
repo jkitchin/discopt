@@ -6,13 +6,10 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.lp_spatial_bb import _separate_node_cuts, solve_lp_spatial_bb  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax.lp_spatial_bb import _separate_node_cuts, solve_lp_spatial_bb
 
 _DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib")
 _DATA_NL = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")

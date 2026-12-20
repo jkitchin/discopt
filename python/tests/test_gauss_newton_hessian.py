@@ -11,10 +11,6 @@ evaluator falls back to the dense Hessian whenever GN does not apply.
 from __future__ import annotations
 
 import logging
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import discopt.modeling as dm
 import numpy as np

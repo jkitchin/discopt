@@ -15,11 +15,6 @@ fast simplex falsely report the node LP infeasible. Both fixes together let
 nvs08 certify soundly.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from pathlib import Path
 
 import discopt.modeling as dm

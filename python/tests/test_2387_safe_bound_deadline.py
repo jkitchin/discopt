@@ -81,6 +81,11 @@ def test_deadline_passing_mid_batch_stops_the_remaining_nodes(monkeypatch):
     # 11.0 after; the deadline is 10.5.
     ticks = iter([10.0, 10.0, 11.0, 11.0, 11.0])
     monkeypatch.setattr(S, "time", types.SimpleNamespace(perf_counter=lambda: next(ticks)))
+    # #2709: the node LP now also reads the clock (it gets the time left before the
+    # deadline). On this test's fake timeline the two LPs that run start before the
+    # deadline, so that clock reads 10.0; the real ``perf_counter`` would put them
+    # past the fake 10.5 and refuse them.
+    monkeypatch.setattr(convex_node_bound, "time", types.SimpleNamespace(perf_counter=lambda: 10.0))
     ev, lbs, ubs, vals, sols, cl, cu = _convex_nodes(5)
     counts: dict = {}
     _pts, proved, abstained, _ = S._apply_convex_node_safe_bounds(

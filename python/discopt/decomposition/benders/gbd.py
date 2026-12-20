@@ -527,8 +527,12 @@ def solve_gbd(
         grad = np.asarray(evaluator.evaluate_gradient(x_full), dtype=np.float64)
         if evaluator.n_constraints and mu.size == evaluator.n_constraints:
             mu_p = _project_mu(mu)
-            jac = np.asarray(evaluator.evaluate_jacobian(x_full), dtype=np.float64)
-            grad_lag = grad + jac.T @ mu_p
+            # #2709: CSR above the dense cap (only ``jac.T @ mu`` is needed); the
+            # dense (m, n) array below it, so small models are unchanged.
+            from discopt.solver import _jacobian_sized
+
+            jac = _jacobian_sized(evaluator, x_full)
+            grad_lag = grad + np.asarray(jac.T @ mu_p, dtype=np.float64).ravel()
             g_raw = np.asarray(evaluator.evaluate_constraints(x_full), dtype=np.float64)
             l0 = v + float(mu_p @ g_raw)
         else:

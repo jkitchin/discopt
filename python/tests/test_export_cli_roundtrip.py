@@ -20,12 +20,8 @@ from __future__ import annotations
 import io
 import os
 import sys
-from unittest.mock import MagicMock, patch
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import tempfile
+from unittest.mock import MagicMock, patch
 
 import discopt.modeling as dm
 import numpy as np

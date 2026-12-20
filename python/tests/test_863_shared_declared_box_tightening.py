@@ -19,19 +19,14 @@ repeatable on an unmodified model:
 
 from __future__ import annotations
 
-import os
+from pathlib import Path
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-from pathlib import Path  # noqa: E402
-
-import discopt._relax.nonlinear_bound_tightening as nbt  # noqa: E402
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.model_utils import flat_variable_bounds  # noqa: E402
-from discopt.solver import (  # noqa: E402
+import discopt._relax.nonlinear_bound_tightening as nbt
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax.model_utils import flat_variable_bounds
+from discopt.solver import (
     _check_finite_bounds,
     _declared_box_tightening,
     _detect_nonlinear_bound_infeasibility,

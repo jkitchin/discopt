@@ -27,13 +27,9 @@ was cyclic garbage really collected by the foreign thread.
 from __future__ import annotations
 
 import gc
-import os
 import sys
 import threading
 import weakref
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import numpy as np
 import pytest

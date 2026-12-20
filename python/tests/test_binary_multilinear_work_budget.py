@@ -27,17 +27,12 @@ charged total (``ctx.ops``) rather than re-deriving it.
 
 from __future__ import annotations
 
-import os
+import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import time  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax import binary_multilinear_reform as bml  # noqa: E402
-from discopt.modeling.core import SumOverExpression  # noqa: E402
+import discopt.modeling as dm
+import pytest
+from discopt._relax import binary_multilinear_reform as bml
+from discopt.modeling.core import SumOverExpression
 
 pytestmark = pytest.mark.unit
 

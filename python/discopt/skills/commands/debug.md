@@ -147,10 +147,11 @@ If you doubt the result is correct:
   solve elsewhere (`discopt convert model.py-derived.nl out.mps` → external solver).
 
 ### F. Slow solve / huge B&B tree
-- Read layer profiling on the result (`rust_time`, `jax_time`, `python_time`).
-  High rust = tree too big (tighten bounds/relaxation); high jax = NLP evals
-  expensive (simplify nonlinearity); high python = orchestration (normal for
-  tiny solves).
+- Read layer profiling on the result (`rust_time`, `python_time`, and the
+  subsets `pounce_time` and `jax_time`). High rust = tree too big (tighten
+  bounds/relaxation), or NLP solves if `pounce_time` is most of it (simplify
+  nonlinearity); high python = orchestration (normal for tiny solves); nonzero
+  jax = the legacy JAX evaluator fallback ran.
 - Tighten the relaxation: `rlt=True`, `psd_cuts=True` (QCQP), `solver="amp"` (bilinear),
   `gdp_method="hull"` for disjunctive models, `cutting_planes=True`.
 - Tighten bounds (manually or `tightening.fbbt_box`) — directly strengthens

@@ -18,12 +18,8 @@ floor plumbing; the OFF path is untouched (attribute absent → no combine).
 
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import discopt.modeling as dm
 import numpy as np

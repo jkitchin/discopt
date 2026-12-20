@@ -49,16 +49,12 @@ representation for the second, and deleting the probe outright for the first.
 from __future__ import annotations
 
 import gc
-import os
 import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.problem_classifier import extract_qp_data  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax.problem_classifier import extract_qp_data
 
 #: Interleaved repetitions of the scaling A/B. Odd, so the median is a measured
 #: sample rather than an average of two.

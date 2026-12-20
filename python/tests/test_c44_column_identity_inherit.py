@@ -18,11 +18,6 @@ is skipped (sound — fewer cuts only loosen). These tests pin the mechanism.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import numpy as np
 import pytest
 from discopt._relax.mccormick_lp import _remap_pool_rows, column_identities

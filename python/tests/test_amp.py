@@ -10,9 +10,6 @@ import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import discopt.modeling as dm
 import numpy as np
 import pytest

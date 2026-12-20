@@ -28,14 +28,9 @@ cuts a feasible (let alone optimal) solution"; these tests hold it to that.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt.solvers.milp_simplex import solve_milp  # noqa: E402
+import numpy as np
+import pytest
+from discopt.solvers.milp_simplex import solve_milp
 
 # The shrunk gear4 core: 1 row, 2 columns. x1 alone satisfies the row (at its
 # upper bound 1600 the row activity is -3051 <= -17.6), so x0 = 0 is feasible and
