@@ -24922,4 +24922,66 @@ pedigree_ex1058 ends 4-5 s past a 30 s limit: after the dive (28.7 s) the convex
 auto-route's pre-work (`_exact_binary_multilinear_milp`'s reformulation, then
 `classify_nonlinear_terms`) runs about 5 s with no deadline inside it; its only guard
 (`_budget_spent_result`) is before it. A time-limit adherence defect in that route, not a
-first-point one.
+first-point one. Fixed in section 184.
+
+## 184. #2492: the exact pure-MILP probe stops at the solve's deadline (2026-12-20)
+
+pedigree_ex1058 (183.4) ended 4-5 s past a 30 s limit. Measured step by step on the
+instance (one constraint of 289,441 nodes, the rest at most 1,999): `binary.multilinear`
+apply 2.17 s, then `classify_nonlinear_terms` of the result 1.97 s (expandable-square walk
+0.97 s, Rust classifier 0.74 s). Both run inside `_exact_binary_multilinear_milp`, which the
+convex-MINLP auto-route and the reformulation block call after their entry gates. A
+per-constraint check (`PresolveDeadline.abandon_hook`) cannot stop it: the time is inside
+one constraint. A stack sampler then placed the last second in `_reformulate`'s
+model-building loop (one aux `Variable` and its Fortet rows per monomial).
+
+Change: `presolve_deadline.WalkDeadline`, an abort deadline (`model._solve_deadline`) read
+on the first tick and then once per 4,096 counted operations, raising
+`WalkDeadlineReached`. It is ticked at the expansion's four `_MAX_EXPAND_OPS` charge
+sites, per monomial and per square in the build, per stack pop of the expandable-square
+walk, and checked between constraints and between the probe's steps. It does not reach
+the Rust classifier call (0.74 s). The probe produces no bound, only a verdict, so stopped
+it has none: nothing is cached, the auto-route declines ("not routed: the time limit ran
+out in the exact pure-MILP probe"), and the reformulation block adopts nothing and records
+the pass in `PresolveDeadline.abandoned` (new `record_abandoned`, so `deterministic`
+reads False). This is the convexity classifier's precedent (`ConvexityBudgetExceeded`
+read as UNKNOWN), not a truncated rewrite.
+
+Result, pedigree_ex1058 at 30 s, two runs, load about 2: the process ends 30.70 and 30.82 s
+after start (was 33.6-35 s). That includes 0.58 s of import and `.nl` read; timed from
+`Model.solve`, the solve takes 30.07 s. **Correction:** an earlier version of this section
+(and of PR #2725's description) said the rest of the overrun was the LP dive's own 0.6 s past
+its budget. Measured from the solve's start there was no rest: the probe stops at the solve's
+deadline, so a late dive only takes time from the probe.
+
+The dive's lateness is fixed all the same (184.1), since it overruns its own budget
+wherever it runs.
+
+### 184.1 The LP dive ends at its published deadline
+
+pedigree_ex1058, `_lp_dive_point` at a 4.9 s budget: 0.78-0.85 s late. Timing each step
+showed two causes:
+
+- The kernel spec build reached the deadline and declined (it stops within 33 ms of the
+  deadline standalone). `make_node_lp` then built the Python engine anyway, which took
+  0.52 s, all past the deadline, for a dive that could not use it.
+- `_lp_dive_scoped` passed `lp_dive` the whole `budget` again, but the call started after
+  the deep-recursion worker and the context copy had used about 0.2 s of it.
+
+Fixes:
+
+- `make_node_lp` returns `None` once the deadline has passed, and `search` stops with
+  reason "time limit".
+- `lp_dive` gets the time left until the published deadline.
+
+After both: 0.03 and 0.06 s late at 4.9 and 6.3 s budgets. In the 30 s solve the dive
+ends at 27.95-28.09 s (was 28.5-28.7). Without a deadline nothing changes:
+`make_node_lp` builds the same engine. The tests are in `test_2492_lp_dive_deadline.py`;
+all 3 fail on the old code.
+
+Bound-neutral: with a deadline that has not passed the walks only count, and
+`WalkDeadline(None)` (no solve deadline) neither counts nor reads the clock.
+`test_2492_walk_deadline.py` pins that a far deadline reforms identically to none, that a
+past one raises in the reform, the term classifier and the probe, that the probe then
+caches nothing and answers once given time, and that the route declines with its reason;
+7 of its 9 tests fail on the old code.
