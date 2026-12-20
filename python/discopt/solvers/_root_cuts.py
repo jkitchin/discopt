@@ -301,6 +301,67 @@ class RootCutsNotApplicable(ValueError):
     """
 
 
+#: Ceiling, in bytes, on the dense working set of the root-cut stage (#2709). The
+#: stage is dense over its linear rows by design (the c-MIR / cover / GMI
+#: separators and the Rust LP's ``[A_le I; A_eq 0]`` all take dense arrays), so on a
+#: large sparse model it is declined with :class:`RootCutsNotApplicable`, the
+#: flag-off path, instead of raising ``MemoryError`` out of the solve. A size guard
+#: of the same shape as ``problem_classifier._AUTODIFF_DENSE_MAX_BYTES`` (2 GiB).
+#: The estimate is :func:`_dense_stage_bytes`.
+ROOT_CUTS_DENSE_MAX_BYTES = 2 * 1024**3
+
+
+def _dense_stage_bytes(n: int, n_lin: int, n_nl: int) -> int:
+    """Estimated peak bytes of the stage's dense arrays over ``n`` columns (#2709).
+
+    The LP holds the ``n_lin`` linear rows plus, after one OA pass, up to one
+    tangent per nonlinear row: ``r = n_lin + n_nl`` rows. Counted: the linear rows
+    (``A_le``/``A_eq``), the stacked ``a_all`` the separators read, and the Rust
+    LP's standard form ``(r, n + r)`` with the same-size ``|a_std|`` temporary of
+    its small-entry filter. Cut rows added by later rounds are not counted; the
+    stage's wall budget bounds them.
+    """
+    r = n_lin + n_nl
+    return 8 * (n_lin * n + r * n + 2 * r * (n + r))
+
+
+def _linear_rows_sparse(ja, jb, g0: np.ndarray) -> np.ndarray:
+    """``_RootLP``'s linear-row mask from two sparse Jacobian samples (#2709).
+
+    The same predicate as the dense arm, ``finite & all(isclose(ja, jb,
+    atol=1e-9), axis=1)``, evaluated on the union of the two sparsity patterns
+    only: an entry stored in neither is ``0`` in both, which ``isclose`` calls
+    close. Each compared pair is read with ``np.isclose`` itself on the stored
+    values, so no entry is classified differently than on the dense arrays.
+    """
+    import scipy.sparse as sp
+
+    a = sp.csr_matrix(ja)
+    b = sp.csr_matrix(jb)
+    a.sum_duplicates()
+    b.sum_duplicates()
+    m = a.shape[0]
+    finite = np.isfinite(g0).copy()
+    for mat in (a, b):
+        bad = ~np.isfinite(mat.data)
+        if bad.any():
+            rows = np.repeat(np.arange(m), np.diff(mat.indptr))
+            finite[rows[bad]] = False
+    # Union pattern: ``|a| + |b|`` drops only positions zero in both (scipy's
+    # binary ops store no zero results), which are close by definition. A
+    # non-finite entry is nonzero, so it stays and is read below.
+    with np.errstate(invalid="ignore"):
+        union = (abs(a) + abs(b)).tocoo()
+    r, c = union.row, union.col
+    va = np.asarray(a[r, c]).ravel()
+    vb = np.asarray(b[r, c]).ravel()
+    with np.errstate(invalid="ignore"):
+        not_close = ~np.isclose(va, vb, atol=1e-9)
+    close = np.ones(m, dtype=bool)
+    close[r[not_close]] = False
+    return finite & close
+
+
 # ── linearised root view ─────────────────────────────────────────────────────
 
 
@@ -363,27 +424,70 @@ class _RootLP:
         self.c0 = -_c0a if negate else _c0a
         self.c0_negate = negate
 
-        ja = np.asarray(evaluator.evaluate_jacobian(xa), float)
-        jb = np.asarray(evaluator.evaluate_jacobian(xb), float)
+        m = int(evaluator.n_constraints)
         g0 = np.asarray(evaluator.evaluate_constraints(xa), float)
-        # #2317: a row is linear only if its value and BOTH sampled Jacobian rows
-        # are finite. ``np.isclose`` calls equal infinities close, and a fixed
-        # column is sampled at the same value twice, so ``sqrt(x)`` with ``x``
-        # fixed at 0 (infinite slope since #1491) was classed linear with
-        # ``A = [-inf, -1]``, ``b = -inf * 0 = nan``. Any other row stays in
-        # ``nl_rows``, where ``oa_tangent`` already refuses a non-finite
-        # linearization, so the LP only loses that row.
-        finite = np.isfinite(g0) & np.all(np.isfinite(ja), axis=1) & np.all(np.isfinite(jb), axis=1)
-        lin_rows = finite & np.all(np.isclose(ja, jb, atol=1e-9), axis=1)
-        const = np.zeros(ja.shape[0])
-        const[lin_rows] = g0[lin_rows] - ja[lin_rows] @ xa
-        self.nl_rows = [i for i in range(ja.shape[0]) if not lin_rows[i]]
+        # #2709: classify on the sparse Jacobian when the evaluator's sparse form is
+        # exactly its dense one (the tape's is). The dense arm materialised two
+        # (m, n) arrays plus ``np.isclose`` temporaries: 7.2 GiB on topopt-*
+        # (14,323 x 33,600, 256,608 nonzeros) to read 0.05 % of their entries.
+        sparse_jac = None
+        if getattr(evaluator, "sparse_jacobian_is_exact", False) is True and callable(
+            getattr(evaluator, "evaluate_sparse_jacobian", None)
+        ):
+            import scipy.sparse as sp
+
+            ja_s = evaluator.evaluate_sparse_jacobian(xa)
+            jb_s = evaluator.evaluate_sparse_jacobian(xb)
+            if sp.issparse(ja_s) and sp.issparse(jb_s):
+                sparse_jac = (ja_s, jb_s)
+        if sparse_jac is not None:
+            ja_csr = sparse_jac[0].tocsr()
+            lin_rows = _linear_rows_sparse(ja_csr, sparse_jac[1], g0)
+        else:
+            # Refuse before allocating: two (m, n) arrays plus ``np.isclose``'s
+            # temporaries (two float, a few bool) peak near 4 float arrays.
+            need = 4 * 8 * m * self.n
+            if need > ROOT_CUTS_DENSE_MAX_BYTES:
+                raise RootCutsNotApplicable(
+                    f"dense Jacobian classification needs ~{need / 2**30:.2f} GiB for "
+                    f"({m}, {self.n}), over the stage's "
+                    f"{ROOT_CUTS_DENSE_MAX_BYTES / 2**30:.2f} GiB budget (#2709)"
+                )
+            ja = np.asarray(evaluator.evaluate_jacobian(xa), float)
+            jb = np.asarray(evaluator.evaluate_jacobian(xb), float)
+            # #2317: a row is linear only if its value and BOTH sampled Jacobian rows
+            # are finite. ``np.isclose`` calls equal infinities close, and a fixed
+            # column is sampled at the same value twice, so ``sqrt(x)`` with ``x``
+            # fixed at 0 (infinite slope since #1491) was classed linear with
+            # ``A = [-inf, -1]``, ``b = -inf * 0 = nan``. Any other row stays in
+            # ``nl_rows``, where ``oa_tangent`` already refuses a non-finite
+            # linearization, so the LP only loses that row.
+            finite = (
+                np.isfinite(g0) & np.all(np.isfinite(ja), axis=1) & np.all(np.isfinite(jb), axis=1)
+            )
+            lin_rows = finite & np.all(np.isclose(ja, jb, atol=1e-9), axis=1)
+            del jb
+        lin_idx = np.flatnonzero(lin_rows)
+        self.nl_rows = [i for i in range(m) if not lin_rows[i]]
+        # #2709: every later stage is dense over the linear rows (the separators,
+        # the Rust LP's ``[A_le I; A_eq 0]``), so refuse here, before densifying,
+        # when that working set would not fit. Declining is the flag-off path.
+        need = _dense_stage_bytes(self.n, len(lin_idx), len(self.nl_rows))
+        if need > ROOT_CUTS_DENSE_MAX_BYTES:
+            raise RootCutsNotApplicable(
+                f"dense root LP needs ~{need / 2**30:.2f} GiB ({len(lin_idx)} linear and "
+                f"{len(self.nl_rows)} nonlinear rows, {self.n} columns), over the stage's "
+                f"{ROOT_CUTS_DENSE_MAX_BYTES / 2**30:.2f} GiB budget (#2709)"
+            )
+        # The linear rows as one C-ordered dense block: ``a_lin @ xa`` is then the
+        # same product, on the same values, as the former ``ja[lin_rows] @ xa``.
+        a_lin = ja_csr[lin_idx].toarray() if sparse_jac is not None else ja[lin_idx]
+        const = np.zeros(m)
+        const[lin_idx] = g0[lin_idx] - a_lin @ xa
 
         a_le, b_le, a_eq, b_eq = [], [], [], []
-        for i in range(ja.shape[0]):
-            if not lin_rows[i]:
-                continue
-            a = np.asarray(ja[i], float)
+        for k, i in enumerate(lin_idx):
+            a = np.asarray(a_lin[k], float)
             ci = float(const[i])
             s = self.senses[i]
             if s == "<=":
@@ -460,15 +564,27 @@ class _RootLP:
         self.lb_sep = lb
         self.ub_sep = ub
 
-    def oa_tangent(self, row_idx, x):
-        from discopt._relax.cutting_planes import anchor_outside_proof_region
+    def oa_tangent(self, row_idx, x, g_all=None, jac_row=None):
+        """The OA tangent of nonlinear row ``row_idx`` at ``x`` as ``(a, rhs)``.
+
+        ``g_all`` (the constraint values at ``x``) and ``jac_row`` (a
+        :func:`~discopt._relax.cutting_planes.jacobian_row_reader` at ``x``) let a
+        caller taking several tangents at one point evaluate once. Without them
+        each call evaluated the constraints and the WHOLE dense ``(m, n)``
+        Jacobian to read one row (#2709).
+        """
+        from discopt._relax.cutting_planes import anchor_outside_proof_region, jacobian_row_reader
 
         if anchor_outside_proof_region(self.ev, x):
             # #2388 (PR #2390 review): no tangent outside the region the row's
             # convexity was proved on.
             return None
-        g = self.ev.evaluate_constraints(x)[row_idx]
-        jrow = self.ev.evaluate_jacobian(x)[row_idx]
+        if g_all is None:
+            g_all = self.ev.evaluate_constraints(x)
+        if jac_row is None:
+            jac_row = jacobian_row_reader(self.ev, x)
+        g = g_all[row_idx]
+        jrow = jac_row(row_idx)
         if not (np.isfinite(g) and np.all(np.isfinite(jrow))):
             # #1491: an infinite/undefined slope (sqrt at 0) has no tangent.
             return None
@@ -479,8 +595,8 @@ class _RootLP:
             return -np.asarray(jrow, float), float(-(jrow @ x) + g)
         return None  # nonlinear equality: model would not be convex-certified
 
-    def nonlinear_violations(self, x):
-        g = self.ev.evaluate_constraints(x)
+    def nonlinear_violations(self, x, g_all=None):
+        g = self.ev.evaluate_constraints(x) if g_all is None else g_all
         out = {}
         for i in self.nl_rows:
             s = self.senses[i]
@@ -1089,10 +1205,16 @@ def generate_root_cuts(
     pool = _CutPool()
 
     def add_oa(x):
+        from discopt._relax.cutting_planes import jacobian_row_reader
+
         added = 0
-        for i, v in root.nonlinear_violations(x).items():
+        g_x = np.asarray(evaluator.evaluate_constraints(x), float)
+        jac_row = None  # read once per point, and only if some row is violated
+        for i, v in root.nonlinear_violations(x, g_all=g_x).items():
             if v > OA_TOL:
-                tang = root.oa_tangent(i, x)
+                if jac_row is None:
+                    jac_row = jacobian_row_reader(evaluator, x)
+                tang = root.oa_tangent(i, x, g_all=g_x, jac_row=jac_row)
                 if tang is None:
                     continue
                 a, bb = tang

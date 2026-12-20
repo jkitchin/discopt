@@ -1020,7 +1020,9 @@ def separate_oa_cuts_report(
         )
 
     cons_vals = evaluator.evaluate_constraints(x_sol)
-    jac = evaluator.evaluate_jacobian(x_sol)
+    # #2709: rows off the CSR when the evaluator's sparse Jacobian is exact, not
+    # the dense (m, n) scatter, which this loop reads only at violated rows.
+    jac_row = jacobian_row_reader(evaluator, x_sol)
 
     if constraint_senses is None:
         constraint_senses = ["<="] * m
@@ -1044,7 +1046,7 @@ def separate_oa_cuts_report(
             violated = True
 
         if violated:
-            grad_k = jac[k, :]
+            grad_k = jac_row(k)
             if not linearization_is_finite(grad_k, g_k, x_sol):
                 skipped.append(OACutSkip(constraint_index=k, reason=NON_FINITE_LINEARIZATION))
                 continue
