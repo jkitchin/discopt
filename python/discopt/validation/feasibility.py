@@ -530,7 +530,77 @@ def _row_violation(val: float, sense: str) -> float:
     return abs(val)
 
 
-def check_variable_bounds(model, x_flat: np.ndarray) -> VerifyResult:
+@dataclass(frozen=True)
+class ColumnLayout:
+    """A model's flat columns, read from ``model._variables`` in ONE pass.
+
+    ``sizes[k]`` is variable ``k``'s element count and ``ends`` their running sum;
+    ``lb``/``ub`` are the stored bounds raveled as they are (no broadcasting, so a
+    bound stored at another shape than its variable leaves them shorter or longer
+    than ``ends[-1]``, exactly as :func:`~discopt._relax.model_utils.
+    flat_variable_bounds` returns them); ``is_int`` is the flat INTEGER/BINARY mask
+    (:func:`model_integer_mask`).
+
+    Not a cache: it is built per :func:`verify_point` call and dropped, so it can
+    never go stale against a bound tightened in place. It exists because
+    ``verify_point`` used to walk ``model._variables`` about eight times (twice in
+    each :func:`check_variable_bounds`, in :func:`snap_integers`, and for the box of
+    the scale-aware row test) -- 0.7-1.1 s a call on watercontamination0202's
+    106,711 scalar variables, enough to carry a heuristic past its time cap (#2723).
+    """
+
+    variables: tuple
+    sizes: np.ndarray
+    ends: np.ndarray
+    lb: np.ndarray
+    ub: np.ndarray
+    is_int: np.ndarray
+
+    @property
+    def total(self) -> int:
+        return int(self.ends[-1]) if self.ends.size else 0
+
+    @property
+    def bounds_match(self) -> bool:
+        """Every bound stored at its variable's size (the vectorized test applies)."""
+        return self.lb.shape[0] == self.total and self.ub.shape[0] == self.total
+
+
+def column_layout(model) -> ColumnLayout:
+    """The :class:`ColumnLayout` of ``model``, from one pass over its variables."""
+    from discopt.modeling.core import VarType
+
+    variables = tuple(model._variables)
+    n = len(variables)
+    # ``np.intp``, not ``np.int64``: ``np.repeat`` casts its counts to ``intp``
+    # under the "safe" rule, and on wasm32 (Pyodide, the browser page) ``intp`` is
+    # int32, so int64 counts raised there and every certificate check failed.
+    sizes = np.empty(n, dtype=np.intp)
+    int_var = np.empty(n, dtype=bool)
+    lbs: list[np.ndarray] = []
+    ubs: list[np.ndarray] = []
+    integral = (VarType.INTEGER, VarType.BINARY)
+    for k, v in enumerate(variables):
+        sizes[k] = int(getattr(v, "size", 1))
+        int_var[k] = v.var_type in integral
+        lbs.append(np.asarray(v.lb, dtype=np.float64).reshape(-1))
+        ubs.append(np.asarray(v.ub, dtype=np.float64).reshape(-1))
+    if n == 0:
+        empty = np.zeros(0, dtype=np.float64)
+        return ColumnLayout(variables, sizes, sizes.copy(), empty, empty, np.zeros(0, dtype=bool))
+    return ColumnLayout(
+        variables,
+        sizes,
+        np.cumsum(sizes),
+        np.concatenate(lbs),
+        np.concatenate(ubs),
+        np.repeat(int_var, sizes),
+    )
+
+
+def check_variable_bounds(
+    model, x_flat: np.ndarray, *, layout: Optional[ColumnLayout] = None
+) -> VerifyResult:
     """Variable bounds + integrality against the ORIGINAL declared model.
 
     Bounds use ``abs_tol + rel_tol * |bound|``. Unlike the old *constraint*
@@ -555,20 +625,18 @@ def check_variable_bounds(model, x_flat: np.ndarray) -> VerifyResult:
     variables, and :func:`verify_point` calls it twice, so a heuristic's final
     verification ran 2.6 s past its deadline. The verdict is the loop's: the first
     variable (in declaration order) holding a failing element is judged again by
-    :func:`_check_one_variable`, whose reason is returned.
+    :func:`_check_one_variable`, whose reason is returned. ``layout`` is the
+    model's :func:`column_layout`, when the caller already has it (#2723).
     """
-    from discopt.modeling.core import VarType
-
-    variables = model._variables
+    if layout is None:
+        layout = column_layout(model)
+    variables = layout.variables
     if not variables:
         return VerifyResult(True)
     x_flat = np.asarray(x_flat, dtype=np.float64)
-    # ``np.intp``, not ``np.int64``: ``np.repeat`` below casts its counts to ``intp``
-    # under the "safe" rule, and on wasm32 (Pyodide, the browser page) ``intp`` is
-    # int32, so int64 counts raised there and every certificate check failed.
-    sizes = np.fromiter((int(getattr(v, "size", 1)) for v in variables), np.intp, len(variables))
-    ends = np.cumsum(sizes)
-    total = int(ends[-1])
+    sizes = layout.sizes
+    ends = layout.ends
+    total = layout.total
 
     def per_variable() -> VerifyResult:
         off = 0
@@ -586,16 +654,11 @@ def check_variable_bounds(model, x_flat: np.ndarray) -> VerifyResult:
         # A short point: judged variable by variable, so an earlier variable's
         # violation is reported ahead of the mismatch, as it always was.
         return per_variable()
-    lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).reshape(-1) for v in variables])
-    ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).reshape(-1) for v in variables])
-    if lb.shape[0] != total or ub.shape[0] != total:
+    if not layout.bounds_match:
         # A bound stored at another shape than its variable (a scalar over a block)
         # broadcasts in the per-variable test; judge it there.
         return per_variable()
-    is_int_var = np.fromiter(
-        (v.var_type in (VarType.INTEGER, VarType.BINARY) for v in variables), bool, len(variables)
-    )
-    is_int = np.repeat(is_int_var, sizes)
+    lb, ub, is_int = layout.lb, layout.ub, layout.is_int
     vals = x_flat[:total]
     with np.errstate(invalid="ignore"):
         rounded = np.round(vals)
@@ -662,7 +725,9 @@ def snap_integer_columns(x: np.ndarray, int_idx) -> np.ndarray:
     return out
 
 
-def snap_integers(model, x_flat: np.ndarray) -> np.ndarray:
+def snap_integers(
+    model, x_flat: np.ndarray, *, layout: Optional[ColumnLayout] = None
+) -> np.ndarray:
     """``x_flat`` with every INTEGER/BINARY column rounded to its nearest integer.
 
     A point is only ever *claimed* at its integral realisation: a solver that
@@ -680,10 +745,20 @@ def snap_integers(model, x_flat: np.ndarray) -> np.ndarray:
     Callers must run :func:`check_variable_bounds` FIRST, which proves every such
     column is within :data:`INT_TOL` of an integer; the snap then moves each by at
     most that much.
+
+    A short point snaps only the variables it holds whole, as it always did.
+    ``layout`` is the model's :func:`column_layout`, when the caller already has it.
     """
+    out = np.array(x_flat, dtype=np.float64, copy=True)
+    if layout is not None:
+        # The variables lying wholly inside the point, then their integer columns.
+        n_whole = int(np.searchsorted(layout.ends, out.shape[0], side="right"))
+        upto = int(layout.ends[n_whole - 1]) if n_whole else 0
+        idx = np.flatnonzero(layout.is_int[:upto])
+        out[idx] = np.round(out[idx])
+        return out
     from discopt.modeling.core import VarType
 
-    out = np.array(x_flat, dtype=np.float64, copy=True)
     off = 0
     for v in model._variables:
         size = int(getattr(v, "size", 1))
@@ -906,8 +981,13 @@ def _row_scales_and_gradients(evaluator, x_flat: np.ndarray, rows: np.ndarray, b
     return sub, improving_gradient_norms(J_rows, x_flat, lb, ub, direction, int_mask), plain
 
 
-def check_constraints(model, x_flat: np.ndarray, evaluator=None) -> VerifyResult:
-    """Every constraint row, enumerated from the evaluator's own row map."""
+def check_constraints(
+    model, x_flat: np.ndarray, evaluator=None, *, layout: Optional[ColumnLayout] = None
+) -> VerifyResult:
+    """Every constraint row, enumerated from the evaluator's own row map.
+
+    ``layout`` is the model's :func:`column_layout`, when the caller already has it.
+    """
     if evaluator is None:
         # #75: via the dispatcher, so the selected backend is honoured and the
         # jax import stays inside its fallback. A direct `cached_evaluator`
@@ -915,7 +995,7 @@ def check_constraints(model, x_flat: np.ndarray, evaluator=None) -> VerifyResult
         from discopt._tape_nlp_evaluator import make_evaluator
 
         evaluator = make_evaluator(model)
-    verdict = _row_verdicts(model, x_flat, evaluator)
+    verdict = _row_verdicts(model, x_flat, evaluator, layout=layout)
     if verdict.error is not None:
         return VerifyResult(False, None, verdict.error)
     if not np.any(verdict.failed):
@@ -950,7 +1030,12 @@ class _RowVerdicts:
 
 
 def _row_verdicts(
-    model, x_flat: np.ndarray, evaluator, *, undefined_is_violated: bool = False
+    model,
+    x_flat: np.ndarray,
+    evaluator,
+    *,
+    undefined_is_violated: bool = False,
+    layout: Optional[ColumnLayout] = None,
 ) -> _RowVerdicts:
     """Per-row verdicts. A non-finite residual refuses the whole judgement, unless
     ``undefined_is_violated`` (#1779): then that row alone is failed, with infinite
@@ -977,29 +1062,45 @@ def _row_verdicts(
     # Pass 1 — residuals under the Jacobian-FREE (stricter) bound. Rows that
     # clear this also clear the scale-aware bound, which is never smaller, so the
     # Jacobian is computed only when some row is actually near or over the line.
-    viol = np.zeros(n_rows, dtype=np.float64)
-    direction = np.zeros(n_rows, dtype=np.float64)
-    anchor = np.ones(n_rows, dtype=np.float64)
-    undefined = np.zeros(n_rows, dtype=bool)
+    #
+    # Vectorized over rows (#2723): the per-row Python loop it replaced cost ~0.7 s
+    # on watercontamination0202's 107,209 rows. Only the per-CONSTRAINT work (its
+    # sense and rhs) stays in Python. The verdict is the loop's, element for
+    # element: a row no constraint covers keeps violation 0 and anchor 1, and the
+    # refusals come in row order -- an unknown sense refuses unless a non-finite
+    # residual sits in an earlier row, which refuses first.
+    sense_code = np.zeros(n_rows, dtype=np.int8)  # 0 uncovered, 1 <=, 2 >=, 3 ==
+    rhs_row = np.zeros(n_rows, dtype=np.float64)
+    codes = {"<=": 1, ">=": 2, "==": 3}
+    bad_sense_at = None
     for start, stop, con in row_map:
         sense = _sense_str(con)
         if sense is None:
-            return refuse(f"unknown constraint sense {con.sense!r}")
+            bad_sense_at = (start, con)
+            break
         # Honour Constraint.rhs. Bodies built through the operator API are
         # normalised to rhs == 0, but the field is settable and the evaluator
         # compiles the BODY ONLY, so `body <sense> rhs` must be re-centred here.
-        rhs = float(getattr(con, "rhs", 0.0) or 0.0)
-        for i in range(start, stop):
-            val = float(g[i]) - rhs
-            if not math.isfinite(val):
-                if not undefined_is_violated:
-                    return refuse(f"non-finite residual in row {i}")
-                undefined[i] = True
-                continue
-            viol[i] = _row_violation(val, sense)
-            if viol[i] > 0.0:
-                direction[i] = -1.0 if sense == ">=" else float(np.sign(val))
-            anchor[i] = max(1.0, abs(rhs))
+        sense_code[start:stop] = codes[sense]
+        rhs_row[start:stop] = float(getattr(con, "rhs", 0.0) or 0.0)
+    covered = sense_code > 0
+    val = g[:n_rows] - rhs_row
+    nonfinite = covered & ~np.isfinite(val)
+    if bad_sense_at is not None:
+        start, con = bad_sense_at
+        early = np.flatnonzero(nonfinite[:start])
+        if early.size and not undefined_is_violated:
+            return refuse(f"non-finite residual in row {int(early[0])}")
+        return refuse(f"unknown constraint sense {con.sense!r}")
+    if not undefined_is_violated and np.any(nonfinite):
+        return refuse(f"non-finite residual in row {int(np.flatnonzero(nonfinite)[0])}")
+    undefined = nonfinite
+    judged = covered & ~undefined
+    with np.errstate(invalid="ignore"):
+        signed = np.where(sense_code == 1, val, np.where(sense_code == 2, -val, np.abs(val)))
+    viol = np.where(judged, signed, 0.0)
+    direction = np.where(judged & (viol > 0.0), np.where(sense_code == 2, -1.0, np.sign(val)), 0.0)
+    anchor = np.where(judged, np.maximum(1.0, np.abs(rhs_row)), 1.0)
     allowed = ABS_TOL * anchor
     failed = np.zeros(n_rows, dtype=bool)
 
@@ -1019,12 +1120,14 @@ def _row_verdicts(
         return _RowVerdicts(failed, viol, allowed)
 
     # Pass 2 — only the suspect rows get the full scale-keyed bound.
-    from discopt._relax.model_utils import flat_variable_bounds
-
-    lb, ub = flat_variable_bounds(model)
+    if layout is None:
+        layout = column_layout(model)
+    # Copies: ``flat_variable_bounds`` returned fresh arrays here, and the
+    # gradient-norm code must not be able to write into the caller's layout.
+    lb, ub = layout.lb.copy(), layout.ub.copy()
     box = None
     if lb.size == np.asarray(x_flat).size:
-        box = (lb, ub, model_integer_mask(model), direction[suspect])
+        box = (lb, ub, layout.is_int.copy(), direction[suspect])
     scales, grad_norms, plain_norms = _row_scales_and_gradients(evaluator, x_flat, suspect, box)
     if scales is None:
         # No Jacobian: no scale estimate, so no cap either (it would be a cap
@@ -1600,7 +1703,9 @@ def verify_point(
                 False, None, f"point has {x_flat.shape[0]} columns, declared {n_declared}"
             )
 
-    res = check_variable_bounds(model, x_flat)
+    # One pass over the variables serves every check below (#2723).
+    layout = column_layout(model)
+    res = check_variable_bounds(model, x_flat, layout=layout)
     if not res.ok:
         return res
 
@@ -1609,8 +1714,8 @@ def verify_point(
     # just proved every integer column is within INT_TOL of an integer, so the
     # snap moves nothing further than that; what it removes is the ability of a
     # column at 1e-6 to buy M*1e-6 of slack on a big-M row.
-    x_flat = snap_integers(model, x_flat)
-    res = check_variable_bounds(model, x_flat)
+    x_flat = snap_integers(model, x_flat, layout=layout)
+    res = check_variable_bounds(model, x_flat, layout=layout)
     if not res.ok:
         # The integral realisation is out of bounds -- the claim is not feasible.
         return VerifyResult(False, None, f"{res.reason} (at the integral point)")
@@ -1623,7 +1728,7 @@ def verify_point(
             from discopt._tape_nlp_evaluator import make_evaluator
 
             evaluator = make_evaluator(model)
-        res = check_constraints(model, x_flat, evaluator=evaluator)
+        res = check_constraints(model, x_flat, evaluator=evaluator, layout=layout)
         if not res.ok:
             return res
         if logic is None and has_declared_logic(model):
