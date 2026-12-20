@@ -20,11 +20,6 @@ i>=3 -> 1.3*i >= 3.9. Optimum 1.94 at (i,x) = (1, 1.5).
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import discopt.modeling as dm
 import discopt.solvers.oa as oa
 import numpy as np

@@ -6,17 +6,12 @@ Requires the real solver stack (the compiled ``_rust`` extension + the POUNCE
 node-LP engine), so the module is skipped where those are unavailable.
 """
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import pytest
 
 pytest.importorskip("pounce", reason="end-to-end solve needs the POUNCE engine")
 
-import discopt.modeling as dm  # noqa: E402
-from discopt.decomposition import MethodKind, analyze_decomposition  # noqa: E402
+import discopt.modeling as dm
+from discopt.decomposition import MethodKind, analyze_decomposition
 
 pytestmark = pytest.mark.requires_pounce
 

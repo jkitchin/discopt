@@ -1,8 +1,8 @@
 //! PyO3 bindings for the native spatial B&B kernel (`discopt_core::bnb::spatial_*`,
 //! issue #764). The Python producer extracts the box-independent relaxation
-//! structure from the JAX McCormick compiler once and hands it over as flat arrays;
-//! Rust regenerates every box-dependent envelope row per node and runs the whole
-//! spatial B&B with no Python boundary crossing.
+//! structure (`python/discopt/_relax/spatial_producer.py`, numpy) once and hands
+//! it over as flat arrays; Rust regenerates every box-dependent envelope row per
+//! node and runs the whole spatial B&B with no Python boundary crossing.
 //!
 //! Term encoding (parallel arrays, one entry per lifted term):
 //! * `term_kind`: 0=Bilinear, 1=Monomial, 2=AffineSquare, 3=Sqrt, 4=AffinePow,

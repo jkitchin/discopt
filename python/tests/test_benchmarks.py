@@ -1,12 +1,8 @@
 """Tests for discopt.benchmarks performance measurement infrastructure."""
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import json
 import math
+import os
 import tempfile
 
 import pytest
@@ -67,7 +63,8 @@ class TestShiftedGeometricMean:
 
 
 def _make_fake_results() -> list[dict]:
-    """Create fake solve results for testing metrics computation."""
+    """Fake solve results. As in ``SolveResult``, ``rust_time + python_time == wall_time``
+    and ``jax_time <= python_time`` (JAX time is a subset of Python time)."""
     return [
         {
             "status": "optimal",
@@ -76,7 +73,7 @@ def _make_fake_results() -> list[dict]:
             "node_count": 100,
             "rust_time": 0.3,
             "jax_time": 0.5,
-            "python_time": 0.2,
+            "python_time": 0.7,
             "gap": 0.0,
             "expected_objective": 10.0,
         },
@@ -87,7 +84,7 @@ def _make_fake_results() -> list[dict]:
             "node_count": 500,
             "rust_time": 1.0,
             "jax_time": 1.5,
-            "python_time": 0.5,
+            "python_time": 2.0,
             "gap": 0.0,
             "expected_objective": 20.5,
         },
@@ -98,7 +95,7 @@ def _make_fake_results() -> list[dict]:
             "node_count": 1000,
             "rust_time": 1.5,
             "jax_time": 2.5,
-            "python_time": 1.0,
+            "python_time": 3.5,
             "gap": 0.05,
             "expected_objective": 14.0,
         },
@@ -109,7 +106,7 @@ def _make_fake_results() -> list[dict]:
             "node_count": 10,
             "rust_time": 0.1,
             "jax_time": 0.2,
-            "python_time": 0.2,
+            "python_time": 0.4,
             "gap": None,
         },
     ]
@@ -143,10 +140,12 @@ class TestSolverMetrics:
         assert abs(metrics.geomean_wall_time - expected) < 1e-10
 
     def test_layer_fractions_sum_to_one(self):
+        """rust and python partition the wall; jax is a subset of python, not a peer."""
         results = _make_fake_results()
         metrics = compute_solver_metrics(results)
-        total = sum(metrics.layer_fractions.values())
-        assert abs(total - 1.0) < 1e-10
+        fr = metrics.layer_fractions
+        assert abs(fr["rust"] + fr["python"] - 1.0) < 1e-10
+        assert 0.0 <= fr["jax"] <= fr["python"] + 1e-12
 
     def test_mean_gap(self):
         results = _make_fake_results()

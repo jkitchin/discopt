@@ -6,11 +6,6 @@ differentiability guarantees — independently of the ``_relax`` internals that
 implement them (covered in ``test_parametric.py``).
 """
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import subprocess
 import sys
 from types import SimpleNamespace

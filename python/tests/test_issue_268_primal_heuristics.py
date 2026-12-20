@@ -13,23 +13,18 @@ Two changes are exercised here:
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")
 
-from discopt._relax.nlp_evaluator import NLPEvaluator  # noqa: E402
-from discopt._relax.primal_heuristics import (  # noqa: E402
+from discopt._relax.nlp_evaluator import NLPEvaluator
+from discopt._relax.primal_heuristics import (
     _HEURISTIC_NLP_MAX_ITER,
     round_and_fix,
 )
-from discopt.solvers import NLPResult, SolveStatus  # noqa: E402
+from discopt.solvers import NLPResult, SolveStatus
 
 pytestmark = pytest.mark.unit
 

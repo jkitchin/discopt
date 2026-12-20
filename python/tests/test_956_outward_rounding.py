@@ -28,10 +28,6 @@ therefore set that global directly and restore it, rather than the environment.
 from __future__ import annotations
 
 import math
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import numpy as np
 import pytest

@@ -12,11 +12,6 @@ single local NLP (continuous) or raises outright (with integers).
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import sys
 from pathlib import Path
 
@@ -25,7 +20,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from support import direct_testfuncs as tfs  # noqa: E402
+from support import direct_testfuncs as tfs
 
 _TIME_LIMIT = 120.0
 

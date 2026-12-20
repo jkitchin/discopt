@@ -30,19 +30,14 @@ until #945 seeded the NLP path from the same baseline; it is now a plain pass.
 
 from __future__ import annotations
 
-import os
+import logging
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import logging  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt.solver import _matrix_solution_feasible  # noqa: E402
-from discopt.solvers import POUNCE_BOUND_RELAX_FACTOR, SolveStatus  # noqa: E402
-from discopt.solvers.lp_pounce import POUNCE_AVAILABLE  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt.solver import _matrix_solution_feasible
+from discopt.solvers import POUNCE_BOUND_RELAX_FACTOR, SolveStatus
+from discopt.solvers.lp_pounce import POUNCE_AVAILABLE
 
 pytestmark = pytest.mark.skipif(not POUNCE_AVAILABLE, reason="pounce not installed")
 

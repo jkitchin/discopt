@@ -20,26 +20,21 @@ is being an independent oracle.
 
 from __future__ import annotations
 
-import os
+from pathlib import Path
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-from pathlib import Path  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.gdp_reformulate import _is_linear  # noqa: E402
-from discopt._relax.implied_integer import (  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax.gdp_reformulate import _is_linear
+from discopt._relax.implied_integer import (
     detect_implied_integers,
     mark_implied_integers,
 )
-from discopt._relax.problem_classifier import (  # noqa: E402
+from discopt._relax.problem_classifier import (
     _extract_linear_coefficients,
     _NotLinearError,
 )
-from discopt.modeling.core import Constraint, VarType  # noqa: E402
+from discopt.modeling.core import Constraint, VarType
 
 _NL_DIR = Path(__file__).parent / "data" / "minlplib_nl"
 

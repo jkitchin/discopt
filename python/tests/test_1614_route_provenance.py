@@ -13,11 +13,6 @@ Every assertion here is on a value the solve returned; each test also checks the
 answer, so a route name cannot pass on a wrong result.
 """
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import discopt.modeling as dm
 import pytest
 from discopt._relax.term_classifier import classify_nonlinear_terms

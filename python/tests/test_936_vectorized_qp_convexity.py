@@ -33,28 +33,25 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.convexity import classify_model  # noqa: E402
-from discopt._relax.convexity.certificate import (  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax.convexity import classify_model
+from discopt._relax.convexity.certificate import (
     certify_quadratic_objective_convex,
 )
-from discopt._relax.convexity.interval_ad import interval_hessian  # noqa: E402
+from discopt._relax.convexity.interval_ad import interval_hessian
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")
 
-from discopt._relax.nlp_evaluator import cached_evaluator  # noqa: E402
-from discopt._relax.problem_classifier import (  # noqa: E402
+from discopt._relax.nlp_evaluator import cached_evaluator
+from discopt._relax.problem_classifier import (
     ProblemClass,
     classify_problem,
     dense_Q,
     extract_qp_data,
 )
-from discopt._relax.quadratic_form import extract_quadratic  # noqa: E402
+from discopt._relax.quadratic_form import extract_quadratic
 
 # Tolerance for "the extracted form reproduces the body". The extraction is
 # exact-or-abstain, so the only slack here is float64 summation order.

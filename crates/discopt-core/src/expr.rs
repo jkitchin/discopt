@@ -1,6 +1,6 @@
 //! Expression IR — arena-allocated DAG for MINLP expressions.
 //!
-//! Mirrors the Python expression hierarchy in `jaxminlp_api/core.py`.
+//! Mirrors the Python expression hierarchy in `python/discopt/modeling/core.py`.
 //! Each expression node is stored in an [`ExprArena`] and referenced by
 //! an [`ExprId`] (lightweight index). The arena provides O(1) lookup
 //! and guaranteed memory locality for tree-walking passes.

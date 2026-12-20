@@ -4,9 +4,10 @@
 //! `discopt-core` — patch the box-dependent McCormick envelopes ([`mccormick_patch`]),
 //! assemble the node LP, warm-solve it, and run the in-kernel OBBT sweep
 //! ([`obbt_sweep`]) — with no Python boundary crossing. The measured payoff
-//! (`issue-764-native-node-kernel-scope.md`, entry experiment step 2): the current
-//! Python/JAX node is ~1352 ms on `tanksize` and ~99.99 % of that is orchestration a
-//! native loop removes, for a conservative ~9×.
+//! (`issue-764-native-node-kernel-scope.md`, entry experiment step 2): the
+//! Python/JAX node of the time (before #1873 took JAX off the solve path) was
+//! ~1352 ms on `tanksize`, and ~99.99 % of that was orchestration a native loop
+//! removes, for a conservative ~9×.
 //!
 //! Python hands the *box-independent* structure over once as a [`SpatialKernelSpec`]
 //! — the fixed linear rows, the objective, the column count / integrality / global

@@ -43,15 +43,11 @@ Two levels of test here, and they prove different things:
 from __future__ import annotations
 
 import os
+import time
+from pathlib import Path
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import time  # noqa: E402
-from pathlib import Path  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
+import discopt.modeling as dm
+import pytest
 
 _NL_DIR = Path(__file__).parent / "data" / "minlplib_nl"
 

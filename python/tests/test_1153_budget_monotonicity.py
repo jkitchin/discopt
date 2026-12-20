@@ -56,10 +56,6 @@ from __future__ import annotations
 import ast
 import os
 import statistics
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 from pathlib import Path
 
 import pytest

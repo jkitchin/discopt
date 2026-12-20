@@ -11,11 +11,7 @@ by "it parsed").
 
 from __future__ import annotations
 
-import os
 import textwrap
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import numpy as np
 import pytest

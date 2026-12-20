@@ -24,18 +24,15 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")
 
-from discopt._relax.nlp_evaluator import NLPEvaluator  # noqa: E402
-from discopt._tape_nlp_evaluator import pounce_structure  # noqa: E402
-from discopt.solvers import nlp_native as N  # noqa: E402
+from discopt._relax.nlp_evaluator import NLPEvaluator
+from discopt._tape_nlp_evaluator import pounce_structure
+from discopt.solvers import nlp_native as N
 
 # `slow`, not `unit`: these build a POUNCE native base directly, which creates a
 # pounce PyNlProblem. That object is unsendable (pyo3); under the fast suite's

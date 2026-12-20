@@ -28,12 +28,8 @@ the corrected wording cannot silently revert.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
+import discopt.modeling as dm
+import pytest
 
 # --------------------------------------------------------------------------- #
 # 1. norm order validation

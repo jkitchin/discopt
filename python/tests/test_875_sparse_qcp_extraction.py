@@ -30,17 +30,12 @@ two on every diagonal entry, silently.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt._relax.problem_classifier as pc  # noqa: E402
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-import scipy.sparse as sp  # noqa: E402
-from discopt._relax.problem_classifier import (  # noqa: E402
+import discopt._relax.problem_classifier as pc
+import discopt.modeling as dm
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from discopt._relax.problem_classifier import (
     _quadratic_coefficients,
     _quadratic_row_has_terms,
     _tape_quadratic_coefficients,

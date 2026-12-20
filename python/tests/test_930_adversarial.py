@@ -45,18 +45,13 @@ corpus at ``time_limit=3`` and recording where the gate fires; see ``_PANEL``.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
+import discopt.solver as solver_mod
 import numpy as np
 import pytest
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.solver as solver_mod  # noqa: E402
-from discopt.modeling.core import ObjectiveSense, from_nl  # noqa: E402
-from discopt.solver import _admissible_probe_bound  # noqa: E402
+from discopt.modeling.core import ObjectiveSense, from_nl
+from discopt.solver import _admissible_probe_bound
 
 _NL_DIR = Path(__file__).parent / "data" / "minlplib_nl"
 

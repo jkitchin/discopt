@@ -15,15 +15,10 @@ reformulation is adopted only when the result is a genuinely pure MILP, and
 
 from __future__ import annotations
 
-import os
+import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import time  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
+import discopt.modeling as dm
+import pytest
 
 pytestmark = pytest.mark.unit
 

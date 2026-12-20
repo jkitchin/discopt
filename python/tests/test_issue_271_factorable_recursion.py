@@ -28,17 +28,12 @@ any explicit limit change is restored in a ``finally``:
 
 from __future__ import annotations
 
-import os
+import sys
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import sys  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax import factorable_reform  # noqa: E402
-from discopt._relax.factorable_reform import (  # noqa: E402
+import discopt.modeling as dm
+import pytest
+from discopt._relax import factorable_reform
+from discopt._relax.factorable_reform import (
     _find_clearable_denominator,
     _max_expr_node_count,
     _recursion_headroom_need,

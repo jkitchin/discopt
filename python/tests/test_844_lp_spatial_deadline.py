@@ -29,15 +29,11 @@ incumbents (tln6 83.1 and tln4 13.3 at a 14 s budget).
 
 from __future__ import annotations
 
-import os
 import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.lp_spatial_bb import _is_in_scope, solve_lp_spatial_bb  # noqa: E402
+import discopt.modeling as dm
+import pytest
+from discopt._relax.lp_spatial_bb import _is_in_scope, solve_lp_spatial_bb
 
 
 def _integer_model(n: int = 12) -> dm.Model:

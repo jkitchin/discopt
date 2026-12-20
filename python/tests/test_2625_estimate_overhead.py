@@ -24,9 +24,6 @@ import subprocess
 import sys
 import textwrap
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import discopt.estimate as est
 import discopt.modeling as dm
 import numpy as np

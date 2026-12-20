@@ -24,17 +24,12 @@ was built for is re-expressed below over both backends rather than dropped.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
+import discopt.modeling as dm
 import pytest
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")
 
-from discopt._relax.nlp_evaluator import cached_evaluator, evaluator_fingerprint  # noqa: E402
+from discopt._relax.nlp_evaluator import cached_evaluator, evaluator_fingerprint
 
 
 def _model() -> dm.Model:
