@@ -1,8 +1,9 @@
 """#2705: refactorize on HiGHS's synthetic clock, not every 48 updates.
 
-``DISCOPT_LP_REFAC_SYNTHETIC_CLOCK=1`` makes the Rust simplex refactorize when the solve
-work since the last build reaches the build's own cost (HiGHS ``HEkk::updateFactor``),
-after at least 50 updates, instead of after a fixed 48. The gate is read once per process,
+``DISCOPT_LP_REFAC_SYNTHETIC_CLOCK`` (default ON since 2026-12-20; ``=0`` opts out) makes
+the Rust simplex refactorize when the solve work since the last build reaches the build's
+own cost (HiGHS ``HEkk::updateFactor``), after at least 50 updates, instead of after a
+fixed 48. The gate is read once per process,
 so each arm runs in its own subprocess.
 
 The LP is a dense-ish random one that needs a few hundred dual pivots from the slack start,
@@ -56,8 +57,12 @@ print("@@" + json.dumps(out))
 """
 
 
-def _run(clock: str) -> dict:
-    env = dict(os.environ, DISCOPT_PROFILE="1", DISCOPT_LP_REFAC_SYNTHETIC_CLOCK=clock)
+def _run(clock: str | None) -> dict:
+    """One arm in a fresh process; ``None`` leaves the variable unset (the default)."""
+    env = dict(os.environ, DISCOPT_PROFILE="1")
+    env.pop("DISCOPT_LP_REFAC_SYNTHETIC_CLOCK", None)
+    if clock is not None:
+        env["DISCOPT_LP_REFAC_SYNTHETIC_CLOCK"] = clock
     env.pop("DISCOPT_LP_REFAC_INTERVAL", None)
     p = subprocess.run(
         [sys.executable, "-c", CHILD], env=env, capture_output=True, text=True, timeout=240
@@ -102,6 +107,17 @@ def test_the_synthetic_clock_is_read_and_refactorizes_on_cost():
     on_total = on["DualRefactorizations"] + on["Refactorizations"]
     off_total = off["DualRefactorizations"] + off["Refactorizations"]
     assert on_total <= off_total, (on, off)
+
+
+def test_the_clock_is_the_default():
+    """Graduated 2026-12-20: unset refactorizes on the clock, ``0`` on the interval."""
+    default = _run(None)
+    off = _run("0")
+    assert default["status"] == "optimal" and off["status"] == "optimal"
+    assert off["DualRefacCap"] > 0, off  # the comparison is not between two zeros
+    assert default["DualRefacClock"] > 0, default
+    assert default["DualRefacCap"] == 0 and default["RefacCap"] == 0, default
+    assert off["DualRefacClock"] == 0 and off["RefacClock"] == 0, off
 
 
 def test_an_unknown_value_is_refused():

@@ -24745,7 +24745,7 @@ hyper-sparse paths), so a fresh factor's solves cost little and the clock runs f
 updates pile up. The update-limit halving after a rank-deficient build applies to HiGHS's
 backtracking, which discopt's loops do not do.
 
-**The change.** `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` (default OFF). `HFactorLu` records each
+**The change.** `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` (default OFF at first; graduated default ON at the end of this section). `HFactorLu` records each
 solve's tick and keeps the charged total per factor (a new factor starts at zero, so every
 rebuild path resets it); `run_dual` and the primal `simplex_loop` charge the solves HiGHS
 charges, where HiGHS charges them, and `refac_due` decides. The feral and dense routes
@@ -24887,3 +24887,19 @@ The one population row that looked worse, neos-1067731 (an incumbent OFF, none O
 20 s), is timing: the retry never runs there (`NodeNsProjectBasisTry` 0 in both arms) and
 at 40 s both arms find one. Cert-clean on every panel and helpful where it runs: graduated
 default ON, `=0` restores the legacy ladder exactly.
+
+**The clock, re-run on that base, graduates (2026-12-20).** swath1 at 60 s, Rust engine:
+optimal in both arms (clock OFF 463 nodes, 15.6 s; ON 412 nodes, 15.3 s; abstains 1 and
+0). Panels, OFF vs ON, 20 s:
+
+| panel | soundness | effect |
+|---|---|---|
+| MIPLIB population, 112, Rust engine | 0 problems, 174 checks | certified 21 -> 22 (+neos-827175, none lost); bounds where OFF had none +2; wall geomean 1.00; nodes 488,813 -> 486,996 |
+| MIPLIB-38, Rust engine | 76 checks; the panel's one flagged row is mik-250-20-75-1 | certified 32 -> 33: the same mik-1/mik-2 swap at the 20 s edge as the first run; at 60 s both arms certify both (mik-1 18.9 -> 29.0 s, mik-2 25.9 -> 14.1 s); wall geomean 0.98 |
+| MINLP corpus, 74 | 0 problems, 140 checks | certified 60 -> 60 |
+
+Bar 1 holds: no wrong answer, and the one certificate the 20 s panel lost is certified by
+both arms at 60 s (a time-limit edge cutting both ways on the mik pair, not a bound the
+clock cannot reach). Bar 2: neutral-to-helpful on MILP, a 0.883 wall geomean on the LP
+relaxations, and a faithful port of HiGHS's default rule. Graduated default ON; `=0`
+restores the fixed interval.

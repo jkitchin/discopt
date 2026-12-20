@@ -201,17 +201,19 @@ pub(super) const SIMPLEX_UPDATE_LIMIT: usize = 5000;
 /// backtracking (`HEkk::getNonsingularInverse`); discopt's loops do not backtrack (a
 /// singular build ends the warm solve), so that half of the rule has nothing to act on.
 ///
-/// Default OFF (2026-12-20): cert-clean everywhere and refactorizations 15,965 -> 2,220
-/// on 57 MIPLIB LP relaxations, but on the Rust MILP route it costs swath1 its
-/// certificate. The cause is not the clock: the node bound abstains on optimal leaf LPs
-/// whose open columns have reduced costs that are rounding noise around zero, so any
-/// pivot-path change moves it (fixed intervals of 56, 64 and 100 lose swath1 too). The
-/// panels and the investigation are in `docs/dev/performance-plan.md` §182 and the flag
-/// audit row.
+/// Default ON since 2026-12-20 (a faithful HiGHS component, §5 bar 2): cert-clean and
+/// refactorizations 15,965 -> 2,220 on 57 MIPLIB LP relaxations (wall geomean 0.883).
+/// It was first held OFF because on the Rust MILP route it cost swath1 its
+/// certificate; the cause was the node bound, not the clock (any pivot-path change,
+/// e.g. a fixed interval of 56, 64 or 100, lost swath1 too), and the basis-guided
+/// projection retry (`DISCOPT_NS_PROJECT_BASIS`) fixed it. On that base: MIPLIB
+/// population certified 21 -> 22, MIPLIB-38 32 -> 33, MINLP corpus 60 -> 60, no
+/// soundness problem. The panels are in `docs/dev/performance-plan.md` §182 and the
+/// flag audit row.
 ///
 /// Path-changing (the refactorization points reseed `x_B` and the duals exactly), so
-/// read once per process. `1` / `on` turns it on, unset / `0` / `off` leaves the fixed
-/// interval; anything else is refused.
+/// read once per process. Unset / `1` / `on` uses the clock, `0` / `off` restores the
+/// fixed interval; anything else is refused.
 pub(super) fn refac_synthetic_clock() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -222,11 +224,11 @@ pub(super) fn refac_synthetic_clock() -> bool {
 
 fn parse_refac_synthetic_clock(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" | "false" => Ok(false),
-        "1" | "on" | "true" => Ok(true),
+        "0" | "off" | "false" => Ok(false),
+        "" | "1" | "on" | "true" => Ok(true),
         t => Err(format!(
             "DISCOPT_LP_REFAC_SYNTHETIC_CLOCK={t:?}: use 1 (refactorize on HiGHS's \
-             synthetic clock) or 0 / unset (every DISCOPT_LP_REFAC_INTERVAL updates)."
+             synthetic clock, the default) or 0 (every DISCOPT_LP_REFAC_INTERVAL updates)."
         )),
     }
 }
@@ -5716,13 +5718,13 @@ mod tests {
         assert_eq!(checked, 13, "probe did not run every case it claims to");
     }
 
-    /// `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` (#2705): unset is off (the fixed interval),
+    /// `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` (#2705): unset is on (HiGHS's clock),
     /// and anything that is neither on nor off is refused rather than read as off.
     #[test]
     fn refac_synthetic_clock_parses_or_refuses() {
         let mut checked = 0;
         for (raw, want) in [
-            ("", false),
+            ("", true),
             ("0", false),
             (" off ", false),
             ("false", false),
