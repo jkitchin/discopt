@@ -1028,6 +1028,30 @@ impl FeralLU {
         }
     }
 
+    /// `(||e_slotᵀB⁻¹||², nonzeros)` for exact DSE weights: on `HFactor`, a bare BTRAN
+    /// of the unit vector (`HFactorLu::btran_unit_norm2`); elsewhere, and when `keep`
+    /// asks for the update's packed copy of this row, through [`Self::btran_sparse`].
+    /// The same value bit for bit either way, and the same work credit.
+    pub fn btran_unit_norm2(
+        &mut self,
+        m: usize,
+        slot: usize,
+        keep: bool,
+        out: &mut Vec<(usize, f64)>,
+    ) -> Result<(f64, usize), LinError> {
+        if !keep {
+            if let Some(Factored::HFactor(lu)) = self.lu.as_mut() {
+                let (sum, nz) = lu.btran_unit_norm2(slot);
+                self.credit_sparse_solve(m, 1, nz);
+                return Ok((sum, nz));
+            }
+        }
+        self.btran_sparse(m, &[(slot, 1.0)], out)?;
+        let sum = out.iter().map(|&(_, v)| v * v).sum::<f64>();
+        let nz = out.iter().filter(|&&(_, v)| v != 0.0).count();
+        Ok((sum, nz))
+    }
+
     /// Raw `B' x = rhs` solve through the current factor (no refinement).
     fn ftran_raw(&mut self, rhs: &mut [f64]) -> Result<(), LinError> {
         lu_work(self.solve_cost);

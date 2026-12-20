@@ -527,6 +527,51 @@ impl HFactorLu {
         Ok(())
     }
 
+    /// `||e_slotᵀB⁻¹||²` and its nonzero count, for exact DSE weights (HiGHS
+    /// `HEkk::computeDualSteepestEdgeWeight`): [`Self::btran_sparse`] of the unit vector
+    /// without the result list, its sort, or the packed copy kept for an update. The sum
+    /// runs over the nonzeros in ascending row order, the order `btran_sparse`'s sorted
+    /// result gave, so the weight is bit for bit the one that path computes; the density
+    /// note is the same.
+    pub(crate) fn btran_unit_norm2(&mut self, slot: usize) -> (f64, usize) {
+        let m = self.m;
+        let row = self.permute[slot];
+        let v = &mut self.v;
+        debug_assert!(
+            v.array.iter().all(|x| x.to_bits() == 0),
+            "solve vector not clean"
+        );
+        v.clear_scalars();
+        v.array[row as usize] = 1.0;
+        v.index[0] = row;
+        v.count = 1;
+        self.f.btran_call(v, self.btran_density);
+        Self::note(&mut self.btran_density, v.count, m);
+        let (mut sum, mut nz) = (0.0f64, 0usize);
+        // `gather_sorted`'s two orders: by array position for a dense result, by the
+        // sorted index list otherwise. Both are ascending by row.
+        if v.count < 0 || v.count as usize > m / 16 {
+            for &x in &v.array[..m] {
+                if x != 0.0 {
+                    sum += x * x;
+                    nz += 1;
+                }
+            }
+        } else {
+            let n = v.count as usize;
+            v.index[..n].sort_unstable();
+            for k in 0..n {
+                let x = v.array[v.index[k] as usize];
+                if x != 0.0 {
+                    sum += x * x;
+                    nz += 1;
+                }
+            }
+        }
+        v.clear();
+        (sum, nz)
+    }
+
     /// The Markowitz pivot threshold the next build should use: this factor's, raised
     /// when an update met numerical trouble.
     pub(crate) fn pivot_threshold(&self) -> f64 {
@@ -755,6 +800,57 @@ mod tests {
     /// sparse FTRAN (by slot) and BTRAN (by row), on the fixture basis, then after each
     /// of 30 slot updates (random sparse entering columns, accepted only where the
     /// pivot is safely nonzero), against feral refactored on the updated basis.
+    /// `btran_unit_norm2` (exact DSE weights, #2674) gives the squared norm and nonzero
+    /// count of `btran_sparse` of the same unit vector bit for bit, through updates.
+    /// Two factors are driven in lockstep, one per path, so their running densities
+    /// (which pick the hyper-sparse or sparse solve) stay equal.
+    #[test]
+    fn unit_btran_norm_matches_btran_sparse_bitwise() {
+        let (m, mut cols) = fixture_cols();
+        let mut a = HFactorLu::factor(m, &cols, 0.1).expect("hfactor");
+        let mut b = HFactorLu::factor(m, &cols, 0.1).expect("hfactor");
+        let mut seed = 0x2674_u64;
+        let (mut compared, mut updates) = (0usize, 0usize);
+        for _ in 0..40 {
+            for slot in 0..m {
+                let (sum, nz) = a.btran_unit_norm2(slot);
+                let mut out = Vec::new();
+                b.btran_sparse(&[(slot, 1.0)], &mut out).unwrap();
+                let want: f64 = out.iter().map(|&(_, v)| v * v).sum();
+                let want_nz = out.iter().filter(|&&(_, v)| v != 0.0).count();
+                assert_eq!(sum.to_bits(), want.to_bits(), "slot {slot}: {sum} vs {want}");
+                assert_eq!(nz, want_nz, "slot {slot}");
+                compared += 1;
+            }
+            let slot = (lcg(&mut seed) * m as f64) as usize % m;
+            let mut col = vec![0.0; m];
+            for _ in 0..6 {
+                col[(lcg(&mut seed) * m as f64) as usize % m] = lcg(&mut seed) * 4.0 - 2.0;
+            }
+            let mut x = col.clone();
+            a.ftran(&mut x).unwrap();
+            if x[slot].abs() < 1e-3 {
+                continue;
+            }
+            let mut y = col.clone();
+            b.ftran(&mut y).unwrap();
+            if a.update(slot, &col).is_ok() && b.update(slot, &col).is_ok() {
+                cols[slot] = col
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| **v != 0.0)
+                    .map(|(i, &v)| (i, v))
+                    .collect();
+                updates += 1;
+            } else {
+                a = HFactorLu::factor(m, &cols, 0.1).expect("hfactor");
+                b = HFactorLu::factor(m, &cols, 0.1).expect("hfactor");
+            }
+        }
+        eprintln!("unit btran norms: {compared} compared over {updates} updates");
+        assert!(compared > 1000 && updates > 10, "{compared} {updates}");
+    }
+
     #[test]
     fn slot_interface_matches_feral_through_updates() {
         let (m, mut cols) = fixture_cols();

@@ -4472,11 +4472,12 @@ fn exact_dse_weights(
     if sparse {
         let mut out: Vec<(usize, f64)> = Vec::new();
         for (i, g) in gamma.iter_mut().enumerate().take(m) {
-            if lu.btran_sparse(m, &[(i, 1.0)], &mut out).is_err() {
+            // The last row's solve stays the cached packed BTRAN an update can reuse, as
+            // it was when every row went through `btran_sparse`.
+            let Ok((sum, nz)) = lu.btran_unit_norm2(m, i, i + 1 == m, &mut out) else {
                 return false;
-            }
-            *g = out.iter().map(|&(_, v)| v * v).sum::<f64>().max(1e-4);
-            let nz = out.iter().filter(|&&(_, v)| v != 0.0).count();
+            };
+            *g = sum.max(1e-4);
             switch.record_row_ep_density(nz as f64 / mf);
         }
     } else {
