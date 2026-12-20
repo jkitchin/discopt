@@ -561,7 +561,7 @@ class ColumnLayout:
     @property
     def bounds_match(self) -> bool:
         """Every bound stored at its variable's size (the vectorized test applies)."""
-        return self.lb.shape[0] == self.total and self.ub.shape[0] == self.total
+        return bool(self.lb.shape[0] == self.total and self.ub.shape[0] == self.total)
 
 
 def column_layout(model) -> ColumnLayout:
