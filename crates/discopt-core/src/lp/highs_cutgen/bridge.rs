@@ -641,8 +641,6 @@ pub struct RootSeparation {
     /// The clique table and the box it reads (#2225); `None` until the first round,
     /// or always under `DISCOPT_HIGHS_SEPA_CLIQUE=0`.
     cliques: Option<(CliqueTable, CliqueBox)>,
-    /// `localNumNeighbourhoodQueries` of `HighsSeparation`'s clique calls.
-    clique_queries: i64,
     /// Nonzeros of the model rows (`numNonzeros`, which bounds the neighbourhood work).
     model_nnz: usize,
     /// Cuts added to the pool across rounds.
@@ -801,7 +799,6 @@ impl RootSeparation {
             top_level,
             vbounds: None,
             cliques: None,
-            clique_queries: 0,
             model_nnz,
             cuts_generated: 0,
             ns,
@@ -1087,7 +1084,11 @@ impl RootSeparation {
                 // `HighsSeparation::separationRound`: the clique separator runs before
                 // the LP separators, into the same pool (`addCut(..., integral=true)`).
                 let intcols: Vec<usize> = (0..r.ns).filter(|&j| r.is_int[j]).collect();
-                let found = table.separate_cliques(
+                // Serial HiGHS passes the table's own `numNeighbourhoodQueries` as the
+                // local count (`HighsSeparation.cpp`), so the query cap of
+                // `separateCliques` holds over the whole solve. A counter of the bridge's
+                // own, read by nothing, reset the cap on every call (#2674).
+                let found = table.separate_cliques_serial(
                     cbox,
                     &view.colval,
                     &intcols,
@@ -1095,7 +1096,6 @@ impl RootSeparation {
                     self.model_nnz as i64,
                     self.lp_iterations,
                     None,
-                    &mut self.clique_queries,
                 );
                 let mut sink = PoolSink {
                     pool: &mut self.pool,
