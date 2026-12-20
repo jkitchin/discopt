@@ -13483,6 +13483,10 @@ class Model:
                 import numpy as _np
 
                 from discopt._relax.primal_heuristics import passes_false_primal_screen
+                from discopt.solver import (
+                    _incumbent_is_unverified,
+                    _withhold_unverified_route_incumbent,
+                )
 
                 _snap_ev, _snap_names = _verify_snap
                 _flat = _np.concatenate(
@@ -13491,7 +13495,15 @@ class Model:
                         for _n in _snap_names
                     ]
                 )
-                if not passes_false_primal_screen(_snap_ev, _flat):
+                _screen_ok = passes_false_primal_screen(_snap_ev, _flat)
+                if not _screen_ok and _incumbent_is_unverified(result):
+                    # #2696: the OA route returned a point its own exit gate had
+                    # already refused (and warned about) because nothing verified
+                    # was found within the budget. That is a limit exit, not an
+                    # unsound presolve or heuristic: withhold the point and report
+                    # the limit the route recorded, not ``error``.
+                    _withhold_unverified_route_incumbent(result)
+                elif not _screen_ok:
                     _logging.getLogger("discopt.solver").error(
                         "FALSE PRIMAL DETECTED: the reported incumbent (objective=%s) is "
                         "INFEASIBLE in the original problem. This indicates an unsound presolve "

@@ -14893,6 +14893,53 @@ def _incumbent_is_unverified(result) -> bool:
         return False
 
 
+def _withhold_unverified_route_incumbent(result: SolveResult) -> SolveResult:
+    """Withhold a refused OA incumbent the false-primal guard rejects; report its limit.
+
+    ``solve_oa`` and ``solve_lp_nlp_bb`` return the best refused candidate when no
+    verified point was found, as ``status="feasible"`` flagged
+    ``oa/unverified_incumbent`` (#1380). When that point is grossly infeasible,
+    ``Model.solve``'s false-primal guard (#772) refuses it -- correctly -- but it
+    then reported ``status="error"`` with an "unsound presolve mutation or a
+    heuristic bug" alarm (#2696). The producer had already refused the point and
+    said so; the run simply ran out of budget. Measured on a feasible convex MIQCP
+    (optimum 55, brute force): ECP at ``max_nodes=2`` returned ``error`` where OA
+    returned ``iteration_limit``; ``nvs23`` (5 s) and ``smallinvDAXr1b100-110``
+    (20 s) returned ``error`` under ECP.
+
+    Called by that guard only, for a point it rejects: the point is withheld exactly
+    as before, and the result reads as the producer's own no-incumbent exit -- the
+    status it recorded under ``oa.UNVERIFIED_EXIT_STATUS_KEY`` (``time_limit`` /
+    ``iteration_limit``, else ``unknown``), no objective, no gap, no certificate.
+    ``bound`` is left alone: it comes from the master relaxation, which never saw
+    this point. The flag stays in ``solver_stats``, so the refusal stays visible. A
+    refused point that passes the guard is not touched (it still leaves as an
+    uncertified ``feasible``, #1380). Never reports ``infeasible``: neither producer
+    returns a refused point on a proven-infeasible master (#2647), and a refused
+    point proves nothing. Returns ``result`` unchanged when it carries no such flag.
+    """
+    if not _incumbent_is_unverified(result) or result.objective is None:
+        return result
+    from discopt.solvers.oa import UNVERIFIED_EXIT_STATUS_KEY
+
+    trace = getattr(result, "mip_nlp_trace", None) or {}
+    exit_status = trace.get(UNVERIFIED_EXIT_STATUS_KEY)
+    if exit_status not in ("time_limit", "iteration_limit"):
+        exit_status = "unknown"
+    logger.info(
+        "#2696: withholding the OA route's unverified incumbent (objective %.10g, "
+        "refused by its own exit gate and by the false-primal guard); reporting status=%s",
+        result.objective,
+        exit_status,
+    )
+    result.status = exit_status
+    result.x = None
+    result.objective = None
+    result.gap = None
+    result.gap_certified = False
+    return result
+
+
 def _merge_route_and_fallback(route, fallback, is_maximize: bool):
     """Return the better of an auto-routed result and the fallback that followed.
 
