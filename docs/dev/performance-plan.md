@@ -2930,6 +2930,19 @@ fresh factor it produces is the point. "Refactorize less often" is not available
 as a #1008 fix. Correctness was unaffected throughout (64 arm×LP comparisons
 against HiGHS, **0 deviations**), so this is a performance verdict only.
 
+> **CORRECTED, 2026-12-20 (#2705, §11).** "Refactorize less often is not available"
+> does not follow from this table. Every arm above 64 was cut to 64 by feral, not by
+> the update degrading: `LinSolver::params()` left `LuParams::max_updates` at feral's
+> default **64**, so `SparseLu::update` returned `NeedsRefactor`
+> (`RefactorCause::UpdateBudget`) at the 65th update, which the dual loop counts as a
+> failed FT update. That is the `DualRefacFtFail` 0 -> 776 above, and why "above ~100
+> the arms are identical". The sweep compared a cap of 48 with a cap of 64. The
+> budget is now raised to the interval (`max_updates >= DISCOPT_LP_REFAC_INTERVAL`,
+> unchanged at the default 48), and the cost-based rule this section ruled out is
+> measured in §182: refactorizations 15,965 -> 2,220 on 57 MIPLIB LP relaxations,
+> answers unchanged. (The basis since 2026-12-02 is factored by the `HFactor` port,
+> which has no such budget.)
+
 **The single-instance trap, for the record (§2).** On `QPLIB_1423_rlt1` alone,
 raising the interval *helped* — 66 → 55 factorizations, 11.37M → 9.55M factor nnz.
 That one LP was read first and looked like confirmation. The corpus aggregate
@@ -24708,3 +24721,60 @@ with `--python <arm>=<venv>` per arm and `--env rust_old:PYTHONPATH=<dir>`,
 `--env rust_new:PYTHONPATH=<dir>`, where `<dir>/sitecustomize.py` sets
 `sys.modules["highspy"] = None`; pool comparison and attribution scripts in the session
 scratchpad. Tests: `python/tests/test_bigm_hull_rust_lp.py`.
+
+## 182. #2705: refactorize on HiGHS's synthetic clock, not every 48 updates (2026-12-20)
+
+**The premise, re-read against the tree.** #2705 argued that a fixed refactorization
+count fits no basis, and that #1008's sweep (§18f), which "ruled out" refactorizing less
+often, never ran past 64 updates because feral's `LuParams::max_updates` defaulted to
+64. The second point holds (§18f now carries the correction). The first had shifted
+under the issue: the default basis factorization since 2026-12-02 is discopt's port of
+HiGHS's `HFactor`, which carries HiGHS's synthetic ticks (`HVector::synthetic_tick`,
+`HFactor::build_synthetic_tick`) bit-exactly. So the rule can be ported faithfully rather
+than approximated with feral's `eta_ops`.
+
+**HiGHS's rule (1.15.1).** `HEkk::updateFactor` refactorizes once
+`total_synthetic_tick_ >= build_synthetic_tick_` with at least
+`kSyntheticTickReinversionMinUpdateCount = 50` updates, and at `simplex_update_limit`
+(5,000) updates. `total_synthetic_tick_` is reset at each build and charged by the loops:
+the dual's `updatePrimal` adds `col_aq` and `row_ep` (whose tick includes the DSE FTRAN
+when DSE runs, since that FTRAN is done in place on `row_ep`) *before* the check; the
+primal adds `col_aq` and `row_ep` *after* it, and `col_aq` on a bound flip. The solve
+ticks price the work the updates add (U columns past `num_row`, the row etas, and the
+hyper-sparse paths), so a fresh factor's solves cost little and the clock runs faster as
+updates pile up. The update-limit halving after a rank-deficient build applies to HiGHS's
+backtracking, which discopt's loops do not do.
+
+**The change.** `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` (default OFF). `HFactorLu` records each
+solve's tick and keeps the charged total per factor (a new factor starts at zero, so every
+rebuild path resets it); `run_dual` and the primal `simplex_loop` charge the solves HiGHS
+charges, where HiGHS charges them, and `refac_due` decides. The feral and dense routes
+have no ticks and keep `DISCOPT_LP_REFAC_INTERVAL`. The primal's artificial clean-up
+loops (no HiGHS counterpart) keep the interval too. feral's `max_updates` is raised to the
+interval so `DISCOPT_LP_REFAC_INTERVAL` above 64 now means what it says (unchanged at 48).
+New counters: `DualRefacClock`, `DualRefacUpdateLimit`, `RefacClock`, `RefacUpdateLimit`.
+
+**Panels (OFF vs ON, fresh process per solve, interleaved).**
+
+| panel | soundness | effect |
+|---|---|---|
+| 57 MIPLIB LP relaxations, cold dual, 120 s (`refac_clock_panel.py`) | 0 objective disagreements with HiGHS on the 52 optimal in both arms; statuses equal on 57 | refactorizations 15,965 -> 2,220; pivots geomean 0.995; wall geomean 0.883 (sd log 0.11, n 12 over 1 s); total 891 -> 867 s |
+| MINLP corpus, 74, 20 s (`flag_onoff_corpus_panel.py`) | 0 problems, 141 incumbent checks | certified 59 -> 60, none lost; wall geomean 0.95 (sd 0.24, n 59); nodes 7,977 -> 8,977 |
+| MIPLIB-38, Rust MILP route, 20 s | 0 soundness problems, 76 incumbent checks | certified 32 -> 33: +mik-250-20-75-2, +neos-911970, -mik-250-20-75-1 |
+
+Largest LP rows: neos-799711 565 -> 104 refactorizations, 25.7 -> 17.2 s; dano3_3 841 ->
+364, 26.0 -> 22.5 s; physiciansched6-2 789 -> 60, 34.4 -> 31.3 s; piperout-d27 270 -> 34,
+3.0 -> 2.6 s (the issue's 16 s root LP is 3 s on today's engine either way). On the LPs
+that hit the 120 s limit the clock gets further: savsched1 91k -> 148k pivots, rail02 300k
+-> 321k. No update limit and no failed update was hit in either arm. ex9 (312 -> 90) and
+map10 (716 -> 55) show the limit of the lever: fewer refactorizations, equal wall, because
+their time is elsewhere. Timing is one run per arm on a 4-core machine with load 1-2.5
+during part of the LP panel (a `cargo` build overlapped some rows); the counts are exact.
+
+**Why it stays OFF.** mik-250-20-75-1 loses its certificate at 20 s in all 3 reps (OFF
+certifies in 18.3 s, 7,369 nodes; ON needs 9.4-9.7k nodes), and its sibling
+mik-250-20-75-2 gains one the same way. At 60 s both arms certify both (mik-1 18.4 -> 28.2
+s, mik-2 25.3 -> 14.6 s): pivot-path dependence in the tree, not a weaker bound. Bar 1
+names a certification regression, so graduating is left to the owner. The flag is a
+faithful reference-solver component, so a neutral bar 2 would be enough.
+
