@@ -24632,3 +24632,79 @@ the back-solve 131 ms, 8.9 M `findNonzero` splays.
 chimera_mis-01 at one node (8.6 s single thread); ours does not. That, not the root, is the
 remaining gap for the chimera rows. The cap needs its population panel (MIPLIB-38) before
 it can default ON.
+
+## 181. The big-M hull pass without HiGHS: its option LPs on the Rust simplex (2026-12-20)
+
+**Found by** a whole-MINLPLib A/B of the shipped default against a run with
+`highspy` unimportable (`sys.modules["highspy"] = None`), commit `e251573`,
+30 s, 3 workers: seven `rsyn*m0Xm` instances certified only with HiGHS, all on
+the convex-MINLP route with `master=simplex` in both arms. A re-check on `main`
+`7d9d3a3` (2 interleaved reps) confirmed six of them.
+
+**Attribution, `rsyn0810m02m`, `main` `7d9d3a3`.** With `highspy` importable the
+route certifies in 140 nodes, also under `DISCOPT_LP_ENGINE=rust`,
+`DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE=0` and `DISCOPT_CONVEX_ROUTE_SOC_HIGHS=0`;
+with it blocked, 2,356 nodes. Wrapping `highspy.Highs` to record each
+construction's call site put all 480 constructions of the solve in
+`_relax/bigm_hull.py` (#2588, §158). Without `highspy`, `_LP` fell back to
+`scipy.optimize.linprog` per call, which reports no basis, so
+`_basis_multipliers` had nothing to re-solve and rows lost their proof: 62 of a
+161-row pool against 100 of 214 with HiGHS, in 7.65 s against 1.44 s.
+`DISCOPT_LP_ENGINE=rust` did not reach this seam at all.
+
+**Change.** `_LP` follows `solver._engine_default()`: HiGHS when it names HiGHS
+(the default with `highspy`; code path unchanged), otherwise `_RustLP`, the
+in-house simplex (`solve_lp_warm_csc_py`) on the slack form, warm-started from
+the previous objective's basis. A `<=` row is active when its slack is nonbasic.
+`linprog` remains only for an answer neither engine settles. Validity never
+depended on the engine: every right-hand side is still proven by
+`_exact_bound`.
+
+**Entry experiment (before the panel).** Hypothesis: with a basis the Rust path
+proves the HiGHS row count. Kill: no more rows than the `linprog` fallback.
+`rsyn0810m02m`, `highspy` blocked: 100 of 214 rows (the HiGHS count) in 1.60 s,
+certified in 56 nodes, 4.1 s. `rsyn0805m` (in-repo fixture): 49 rows (HiGHS 49,
+fallback 28), 0.50 s (fallback 2.64 s).
+
+**Default path, bit-identical.** `compute_hull_cuts` under HiGHS on the 42
+models of §158's panels, old (`7d9d3a3`) against new: 42 of 42 pools identical,
+8,694 rows.
+
+**Panel (§158's 42 models, §5 bars).** Four arms interleaved per instance, 30 s,
+3 workers, 2 reps, 336 solves: `rust_old` / `rust_new` (`highspy` blocked) and
+`highs_old` / `highs_new` (default). Bar 1: 0 wrong, every incumbent verified,
+no bound past the oracle. Certified in both reps:
+
+| arm | certified (both reps) | total median wall |
+|---|---|---|
+| `rust_old` | 21 | 838 s |
+| `rust_new` | **32** | **616 s** |
+| `highs_old` | 29 | 684 s |
+| `highs_new` | 29 | 683 s |
+
+`rust_old` to `rust_new`: 11 gained in both reps (`rsyn0805m04m`,
+`0810m03m/04m`, `0815m02m/03m/04m`, `0820m03m`, `0830m02m/03m`, `0840m02m/03m`),
+0 lost. `rust_new` certifies four that the HiGHS arm does not (`rsyn0810m04m`,
+`0815m04m`, `0820m03m`, `0840m03m`). The default arms' node counts differ old
+to new on 15 of 42 instances per rep, exactly as often as `highs_old` differs
+from itself between reps (wall-clock-dependent search), so that is noise; the
+bit-identical pool is the neutrality evidence.
+
+**Residual, measured.** `batchs121208m` (`highspy` blocked), 3 interleaved
+solves each: old 22-23 s, 112-142 nodes, certified 3/3; new 25-26 s, 172 nodes,
+certified 2/3 (596 nodes when not). The pool has the same size (48 of 144 rows
+selected) but 96 of 288 pool rows are different facets: the vertex step reads
+LP optima, and degenerate LPs end at other optimal vertices on another engine.
+The continuous relaxation with the selected rows is the same to 1e-10 relative
+(1202364.94755 vs 1202364.94749; `rsyn0810m02m` 4899.711869 vs 4899.711870), so
+the rows are not weaker: the tree takes another path. Raising the Rust simplex
+tolerance to HiGHS's 1e-10 left the 96 rows as they were (hypothesis falsified,
+not shipped). A `slay05m` slowdown seen in the panel (1.9 to 4.3 s) did not
+reproduce interleaved (1.44-1.50 s old, 1.46-1.55 s new, 76 nodes each): load
+noise, retracted.
+
+Commands: `scip_parity_panel.py run --arms rust_old,rust_new,highs_old,highs_new`
+with `--python <arm>=<venv>` per arm and `--env rust_old:PYTHONPATH=<dir>`,
+`--env rust_new:PYTHONPATH=<dir>`, where `<dir>/sitecustomize.py` sets
+`sys.modules["highspy"] = None`; pool comparison and attribution scripts in the session
+scratchpad. Tests: `python/tests/test_bigm_hull_rust_lp.py`.

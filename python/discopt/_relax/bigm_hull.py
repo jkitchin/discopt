@@ -401,20 +401,31 @@ def _options(L: _LocalBlock) -> list[Optional[int]]:
 class _LP:
     """``min c.x`` over one fixed polytope, re-solved for many objectives.
 
-    One persistent HiGHS model per polytope (warm-started across objectives) when
-    ``highspy`` imports; otherwise ``scipy.optimize.linprog`` per call. ``solve``
-    returns ``(status, fun, x)`` with scipy's codes: 0 optimal, 2 infeasible,
-    3 unbounded, anything else unresolved (the callers treat that as "cannot tell"
-    and decline, never as a bound).
+    The engine follows ``DISCOPT_LP_ENGINE`` (``solver._engine_default``): one
+    persistent HiGHS model per polytope (warm-started across objectives) when it
+    names HiGHS, otherwise the in-house simplex (:class:`_RustLP`, warm-started the
+    same way). ``scipy.optimize.linprog`` is only the stateless last resort for an
+    answer neither engine settled. ``solve`` returns ``(status, fun, x)`` with
+    scipy's codes: 0 optimal, 2 infeasible, 3 unbounded, anything else unresolved
+    (the callers treat that as "cannot tell" and decline, never as a bound).
+
+    Both engines report the optimal basis, which :func:`_basis_multipliers` re-solves
+    in exact arithmetic. Before the Rust path existed an install without ``highspy``
+    (or ``DISCOPT_LP_ENGINE=rust`` saying it meant Rust, which this class ignored)
+    ran ``linprog`` per call, which reports no basis: on ``rsyn0810m02m`` that
+    proved 62 hull rows instead of 100, in 7.65 s instead of 1.44 s, and the
+    convex-MINLP route then needed 2,356 nodes instead of 140.
     """
 
     def __init__(self, A_ub, b_ub, A_eq, b_eq, bounds) -> None:
         self.n = len(bounds)
         self.args = (A_ub, b_ub, A_eq, b_eq, bounds)
         self.h: Any = None
-        from discopt._optional_highs import highs_available
+        self.rust: Optional[_RustLP] = None
+        from discopt.solver import _engine_default
 
-        if not highs_available():
+        if _engine_default() != "highs":
+            self.rust = _RustLP(A_ub, b_ub, A_eq, b_eq, bounds)
             return
         from discopt._optional_highs import require_highspy
 
@@ -501,6 +512,14 @@ class _LP:
             if st == hp.HighsModelStatus.kUnbounded:
                 return 3, -np.inf, None, None
             # kUnboundedOrInfeasible and the rest: ask the stateless route.
+        if self.rust is not None:
+            _LP_SOLVES[0] += 1
+            got = self.rust.solve(c)
+            if got is not None:
+                st_r, fun_r, x_r, y_r, basis_r = got
+                self.last_basis = basis_r
+                return st_r, fun_r, x_r, y_r
+            # Numerical breakdown or a limit: ask the stateless route.
         r = _linprog(c, *self.args)
         if r.status != 0:
             return int(r.status), np.nan, None, None
@@ -511,6 +530,104 @@ class _LP:
             parts.append(np.asarray(r.eqlin.marginals, dtype=float))
         y = np.concatenate(parts) if parts else np.zeros(0)
         return 0, float(r.fun), r.x, y
+
+
+#: The Rust LP layer's infinity sentinel (CLAUDE.md "Key Constraints"): a bound at
+#: or past it is unbounded. Infinite bounds are clipped to it before the call.
+_RUST_INF = 1e20
+
+
+class _RustLP:
+    """``min c.x`` over ``A_ub x <= b_ub, A_eq x == b_eq, bounds`` on the in-house
+    simplex (``solve_lp_warm_csc_py``), warm-started from the previous objective's
+    basis, as the persistent HiGHS model in :class:`_LP` is.
+
+    The binding solves ``A' z = b, lb <= z <= ub``, so each ``<=`` row gets an explicit
+    slack ``s_k in [0, inf)``. Its ``dual`` is the row multiplier ``y`` (``-y >= 0`` on
+    an active ``<=`` row, HiGHS's convention), and a ``<=`` row is active exactly when
+    its slack is nonbasic. Nothing returned here is trusted: :func:`_exact_bound`
+    proves every bound in exact arithmetic, so a wrong answer costs a row, never
+    validity.
+    """
+
+    def __init__(self, A_ub, b_ub, A_eq, b_eq, bounds) -> None:
+        import scipy.sparse as sp
+
+        n = len(bounds)
+        m_ub = 0 if A_ub is None or not len(A_ub) else len(A_ub)
+        m_eq = 0 if A_eq is None or not len(A_eq) else len(A_eq)
+        blocks = []
+        if m_ub:
+            blocks.append(
+                sp.hstack([sp.csr_matrix(np.asarray(A_ub, dtype=float)), sp.identity(m_ub)])
+            )
+        if m_eq:
+            blocks.append(
+                sp.hstack(
+                    [sp.csr_matrix(np.asarray(A_eq, dtype=float)), sp.csr_matrix((m_eq, m_ub))]
+                )
+            )
+        self.n, self.m_ub, self.m = n, m_ub, m_ub + m_eq
+        self.n_tot = n + m_ub
+        A = sp.vstack(blocks).tocsc() if blocks else sp.csc_matrix((0, self.n_tot))
+        A.eliminate_zeros()
+        A.sort_indices()
+        self.col_ptr = np.ascontiguousarray(A.indptr, dtype=np.int64)
+        self.row_idx = np.ascontiguousarray(A.indices, dtype=np.int64)
+        self.vals = np.ascontiguousarray(A.data, dtype=np.float64)
+        parts = []
+        if m_ub:
+            parts.append(np.asarray(b_ub, dtype=float))
+        if m_eq:
+            parts.append(np.asarray(b_eq, dtype=float))
+        self.b = np.ascontiguousarray(np.concatenate(parts) if parts else np.zeros(0))
+        lo = [-_RUST_INF if lo_i is None else max(float(lo_i), -_RUST_INF) for lo_i, _ in bounds]
+        hi = [_RUST_INF if hi_i is None else min(float(hi_i), _RUST_INF) for _, hi_i in bounds]
+        self.lb = np.ascontiguousarray(lo + [0.0] * m_ub, dtype=np.float64)
+        self.ub = np.ascontiguousarray(hi + [_RUST_INF] * m_ub, dtype=np.float64)
+        self.warm: Optional[tuple[np.ndarray, np.ndarray]] = None
+
+    def solve(self, c) -> Optional[tuple]:
+        """``(status, fun, x, y, basis)`` with :class:`_LP`'s status codes and its
+        ``last_basis`` layout (basic structural columns, active rows), or ``None``
+        when the simplex settled nothing (numerical breakdown, a limit)."""
+        from discopt._rust import solve_lp_warm_csc_py
+
+        cz = np.zeros(self.n_tot)
+        cz[: self.n] = c
+        for start in (self.warm, None) if self.warm is not None else (None,):
+            status, x, obj, _it, cs, bv, dual, _ray = solve_lp_warm_csc_py(
+                cz, self.m, self.n_tot, self.col_ptr, self.row_idx, self.vals,
+                self.b, self.lb, self.ub,
+                None if start is None else start[0],
+                None if start is None else start[1],
+            )  # fmt: skip
+            if status == "optimal":
+                bv = np.asarray(bv, dtype=np.int64)
+                basis = None
+                if bv.size == self.m:
+                    self.warm = (np.asarray(cs, dtype=np.int8), bv)
+                    basic = set(bv.tolist())
+                    basis = (
+                        sorted(j for j in basic if j < self.n),
+                        [k for k in range(self.m_ub) if self.n + k not in basic]
+                        + list(range(self.m_ub, self.m)),
+                    )
+                else:
+                    self.warm = None
+                return (
+                    0,
+                    float(obj),
+                    np.asarray(x, dtype=float)[: self.n],
+                    np.asarray(dual, dtype=float),
+                    basis,
+                )
+            if status == "infeasible":
+                return 2, np.inf, None, None, None
+            if status == "unbounded":
+                return 3, -np.inf, None, None, None
+            # Numerical or a limit: a warm start gets one cold retry.
+        return None
 
 
 def _linprog(c, A_ub, b_ub, A_eq, b_eq, bounds):
