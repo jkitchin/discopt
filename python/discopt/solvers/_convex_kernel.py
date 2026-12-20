@@ -691,8 +691,26 @@ def _build(model, bounds) -> dict:
         # route), and the degree analysis does not prove ``x + 0.0*(x+y)**2`` linear
         # although the exact classifier routes it to the LP/MILP route (A-21).
         raise NotConvexKernel("no nonlinear row: an LP/MILP belongs to the LP/MILP route")
-    g0 = np.asarray(ev.evaluate_constraints(xa), float)
-    const = g0 - np.asarray(ja @ xa, float).ravel()
+    # #2698: a linear row's constant is read at the ORIGIN, ``g(0)``, not as
+    # ``g(xa) - J @ xa``. With ``s >= 0`` unbounded (or ``ub = 1e18``) the sample
+    # put ``s`` near 4e18, where adjacent doubles are 512 apart: ``t + s - 0.25``
+    # and ``t + s`` rounded to the same value, the constant came back 0, and the
+    # row ``t + s <= 0.25`` reached Rust as ``t + s <= 0`` -- the kernel certified
+    # 1 on a maximum of 1.25. Only rows the degree analysis proves linear use
+    # this constant (``lin_rows``), so ``g(0)`` is exact. The sample is kept as a
+    # cross-check, judged against the roundoff of its own magnitudes; a row that
+    # fails it, or whose constant is not finite, declines the kernel.
+    const = np.asarray(ev.evaluate_constraints(np.zeros(n)), float).ravel()
+    g_a = np.asarray(ev.evaluate_constraints(xa), float).ravel()
+    lin_a = np.asarray(ja @ xa, float).ravel()
+    mag_a = np.abs(g_a) + np.asarray(abs(ja) @ np.abs(xa), float).ravel() + np.abs(const)
+    _eps = np.finfo(float).eps
+    for i in np.flatnonzero(lin_rows):
+        nnz_i = int(ja.indptr[i + 1] - ja.indptr[i])
+        if not (np.isfinite(const[i]) and np.isfinite(g_a[i])) or abs(
+            g_a[i] - lin_a[i] - const[i]
+        ) > 1e-9 * max(1.0, abs(const[i])) + (4 * nnz_i + 8) * _eps * mag_a[i]:
+            raise NotConvexKernel(f"linear row {i} is not affine at the sample")
     offsets = _flat_offsets(m)
 
     le_rows, eq_rows = [], []  # each: (cols, coeffs, rhs)
