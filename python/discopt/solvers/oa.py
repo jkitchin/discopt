@@ -1658,10 +1658,21 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
     # sites and receives the evaluator but not the model. ``_BoundsProxy``
     # forwards unknown attributes to the evaluator it wraps, so a bounds-scoped
     # copy sees the same table. See ``_relax.perspective.perspective_objective_terms``.
+    #
+    # #2694: ``make_evaluator`` may hand back a CACHED evaluator, reused across
+    # solves of the same model after its bounds change. Every perspective
+    # attribute is therefore assigned on EVERY decomposition -- empty / None
+    # when its switch is off -- never left over from an earlier one. A term
+    # detected while ``x.lb = 0`` (so ``y = 0`` pinned ``x = 0``) and kept after
+    # ``x.lb = -2`` strengthened the tangent by ``1 - y`` that no longer holds,
+    # and OA certified 0 on a minimum of -1. The master-scoped epigraphs are
+    # cleared here too; ``solve_lp_nlp_bb`` sets them for its own master.
     if _perspective_oa_terms_enabled():
         from discopt._relax.perspective import perspective_objective_terms
 
         evaluator._perspective_oa_terms = perspective_objective_terms(model)
+    else:
+        evaluator._perspective_oa_terms = []
     # #2021 §3: the diagonal-perspective split of a coupled quadratic ``<=`` row,
     # carried the same way for the same reason (a model property the cut sites
     # cannot see). Keyed by EVALUATOR row, which is what a cut's id names.
@@ -1671,6 +1682,10 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
         evaluator._perspective_row_terms = _PerspectiveRowState(
             perspective_row_terms(model, evaluator.constraint_row_map())
         )
+    else:
+        evaluator._perspective_row_terms = None
+    evaluator._perspective_epigraph = None
+    evaluator._perspective_row_epigraph = None
     if classify_convexity:
         oa_convexity = classify_oa_cut_convexity(model)
     else:
@@ -8327,8 +8342,9 @@ def solve_lp_nlp_bb(
         perspective_epigraph = _perspective_epigraph_for(
             getattr(evaluator, "_perspective_oa_terms", None) or [], n_vars
         )
-        if perspective_epigraph is not None:
-            evaluator._perspective_epigraph = perspective_epigraph  # type: ignore[attr-defined]
+    # #2694: assigned unconditionally, so an earlier master's block (built over
+    # an earlier term list) never outlives it on a reused evaluator.
+    evaluator._perspective_epigraph = perspective_epigraph  # type: ignore[attr-defined]
     # #2021 §3: the disaggregated epigraph of each split quadratic row. Purely
     # additive (the aggregate split cut stays), so unlike the objective block it
     # needs no all-or-nothing guard; it is still built only on this driver's own
@@ -8344,7 +8360,7 @@ def solve_lp_nlp_bb(
         candidate_epigraph = _PerspectiveRowEpigraph(row_state.by_row.values())
         if candidate_epigraph.n_cols > 0:
             perspective_row_epigraph = candidate_epigraph
-            evaluator._perspective_row_epigraph = perspective_row_epigraph  # type: ignore[attr-defined]
+    evaluator._perspective_row_epigraph = perspective_row_epigraph  # type: ignore[attr-defined]
 
     # SP-4: the fractional-node row budget, sized by the objects the ECP hook cuts
     # separately (``DISCOPT_OA_NODE_CUT_CAP_SCALE``, default ON; flat 500 with =0).

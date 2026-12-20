@@ -287,12 +287,25 @@ def _affine_of(node, offsets) -> _Decomp:
     return d
 
 
-def _same_affine(a: _Decomp, b: _Decomp, tol: float = 1e-12) -> bool:
-    """True iff two affine forms are the same expression (coefficient-wise)."""
-    if abs(a.const - b.const) > tol:
+def _same_affine(a: _Decomp, b: _Decomp) -> bool:
+    """True iff two affine forms are the same expression (coefficient-wise, EXACTLY).
+
+    #2690: this used to allow a 1e-12 difference per coefficient, which accepted
+    the denominator ``s + 2**-40*w`` as the scale ``s``. With ``w`` up to
+    ``2**40`` that "negligible" term is the whole range ``[0, 1]``, and the
+    perspective rewrite replaced ``s*(x/(s+u))**2`` by ``x**2/s`` -- up to 4x
+    larger -- cutting off the optimum. No absolute tolerance on a coefficient is
+    sound when the variable it multiplies is unbounded in scale; the denominator
+    must BE the scale. Both decompose from the model's own expression, so a true
+    match is bit-identical.
+    """
+    vals = [a.const, b.const, *a.aff.values(), *b.aff.values()]
+    if not all(math.isfinite(v) for v in vals):
+        return False
+    if a.const != b.const:
         return False
     for col in set(a.aff) | set(b.aff):
-        if abs(a.aff.get(col, 0.0) - b.aff.get(col, 0.0)) > tol:
+        if a.aff.get(col, 0.0) != b.aff.get(col, 0.0):
             return False
     return True
 
@@ -362,7 +375,7 @@ def _decompose_over(node, s: _Decomp, offsets) -> _Decomp:
             num = _affine_of(node.left, offsets)
             # `(a·x + b)/s` would contribute `b/s`, which is not a ratio of the
             # admitted form; only a constant-free numerator is representable.
-            if abs(num.const) > 1e-12:
+            if num.const != 0.0:  # #2690: exactly; any constant contributes b/s
                 raise NotConvexKernel("perspective numerator has a constant")
             d.aff = dict(num.aff)
             return d
@@ -434,7 +447,12 @@ def _assert_convex_le(d: _Decomp, lb, ub) -> None:
         # convex iff sign(coeff)*curvature >= 0 (coeff==0 term is trivially fine).
         # This rule is the same for a plain term and for its perspective: the
         # perspective of a convex function is jointly convex on `s > 0`.
-        if t["coeff"] * curv < -1e-15:
+        # #2690: EXACT sign test. A -1e-15 allowance admitted -2**-50*(2**25*z)**2,
+        # i.e. -z**2 -- the scale lives inside the argument, so the outer
+        # coefficient's magnitude says nothing about the term's curvature.
+        if not math.isfinite(t["coeff"]):
+            raise NotConvexKernel(f"non-finite term coefficient {t['coeff']!r}")
+        if t["coeff"] * curv < 0.0:
             raise NotConvexKernel(
                 f"nonconvex term coeff={t['coeff']:+.3g} func={t['func']} (curv={curv:+d})"
             )
@@ -595,13 +613,31 @@ def _build(model, bounds) -> dict:
     # Equal constants at BOTH sampled points is the affine check the gradient
     # comparison alone cannot make: two gradients can coincide on a nonlinear
     # objective, and then ``c @ x + c0`` is not the objective at all.
-    _c0a = float(ev.evaluate_objective(xa)) - float(ga @ xa)
-    _c0b = float(ev.evaluate_objective(xb)) - float(gb @ xb)
-    if not (np.isfinite(_c0a) and np.isfinite(_c0b)) or abs(_c0a - _c0b) > 1e-9 * max(
-        1.0, abs(_c0a), abs(_c0b)
-    ):
-        raise NotConvexKernel("objective is not affine")
-    obj_const = float(-_c0a if negate else _c0a)
+    #
+    # #2697: the constant itself is read at the ORIGIN, ``f(0)``, not recovered as
+    # ``f(x) - grad.x`` at a sampled point. With ``s >= 0`` unbounded the sample
+    # sits near ``1e19..1e20`` (``hi`` is the finite ``9.999e19`` default), where
+    # ``f(x)`` and ``grad.x`` agree to every bit and the ``+0.25`` cancels away:
+    # both samples gave 0, the agreement check passed, and the kernel certified
+    # 1.0 (with bound 1.000000000002) on a maximum of 1.25. The objective is
+    # proven linear above, so ``f(0)`` IS the constant, with no cancellation.
+    # The sampled agreement below stays as the affinity cross-check, judged
+    # against the roundoff of the sample's own magnitudes.
+    x0 = np.zeros(n)
+    c0 = float(ev.evaluate_objective(x0))
+    if not np.isfinite(c0):
+        raise NotConvexKernel("objective constant is not finite")
+    eps = np.finfo(float).eps
+    for xs, gs in ((xa, ga), (xb, gb)):
+        fx = float(ev.evaluate_objective(xs))
+        lin = float(gs @ xs)
+        mag = abs(fx) + float(np.abs(gs) @ np.abs(xs)) + abs(c0)
+        if (
+            not np.isfinite(fx)
+            or abs(fx - lin - c0) > 1e-9 * max(1.0, abs(c0)) + (4 * n + 8) * eps * mag
+        ):
+            raise NotConvexKernel("objective is not affine")
+    obj_const = float(-c0 if negate else c0)
 
     # #1680: the two model-level refusals below used to run only AFTER the row
     # classification, which scattered the constraint Jacobian into two DENSE
@@ -656,8 +692,29 @@ def _build(model, bounds) -> dict:
         # route), and the degree analysis does not prove ``x + 0.0*(x+y)**2`` linear
         # although the exact classifier routes it to the LP/MILP route (A-21).
         raise NotConvexKernel("no nonlinear row: an LP/MILP belongs to the LP/MILP route")
-    g0 = np.asarray(ev.evaluate_constraints(xa), float)
-    const = g0 - np.asarray(ja @ xa, float).ravel()
+    # #2698: a linear row's constant is read at the ORIGIN, ``g(0)``, not as
+    # ``g(xa) - J @ xa``. With ``s >= 0`` unbounded (or ``ub = 1e18``) the sample
+    # put ``s`` near 4e18, where adjacent doubles are 512 apart: ``t + s - 0.25``
+    # and ``t + s`` rounded to the same value, the constant came back 0, and the
+    # row ``t + s <= 0.25`` reached Rust as ``t + s <= 0`` -- the kernel certified
+    # 1 on a maximum of 1.25. Only rows the degree analysis proves linear use
+    # this constant (``lin_rows``), so ``g(0)`` is exact. The sample is kept as a
+    # cross-check, judged against the roundoff of its own magnitudes; a row that
+    # fails it, or whose constant is not finite, declines the kernel.
+    const = np.asarray(ev.evaluate_constraints(np.zeros(n)), float).ravel()
+    g_a = np.asarray(ev.evaluate_constraints(xa), float).ravel()
+    lin_a = np.asarray(ja @ xa, float).ravel()
+    mag_a = np.abs(g_a) + np.asarray(abs(ja) @ np.abs(xa), float).ravel() + np.abs(const)
+    _eps = np.finfo(float).eps
+    for r_i in np.flatnonzero(lin_rows):
+        ri = int(r_i)
+        nnz_i = int(ja.indptr[ri + 1] - ja.indptr[ri])
+        if (
+            not (np.isfinite(const[ri]) and np.isfinite(g_a[ri]))
+            or abs(g_a[ri] - lin_a[ri] - const[ri])
+            > 1e-9 * max(1.0, abs(const[ri])) + (4 * nnz_i + 8) * _eps * mag_a[ri]
+        ):
+            raise NotConvexKernel(f"linear row {ri} is not affine at the sample")
     offsets = _flat_offsets(m)
 
     le_rows, eq_rows = [], []  # each: (cols, coeffs, rhs)
@@ -770,7 +827,12 @@ def _csr_from_rows(rows, n):
     ptr, cols, vals, rhs = [0], [], [], []
     for a, r in rows:
         a = np.asarray(a, float)
-        nz = np.where(np.abs(a) > 1e-13)[0]
+        if not (np.all(np.isfinite(a)) and math.isfinite(float(r))):
+            raise NotConvexKernel("non-finite linear-row coefficient or right-hand side")
+        # #2690: keep EVERY nonzero. A 1e-13 cutoff dropped -2**-44*w from
+        # 2**-16*x - 2**-44*w <= 0 with w up to 2**28, leaving x <= 0; the term's
+        # magnitude at the optimum was 2**-16, not 1e-13.
+        nz = np.flatnonzero(a)
         cols.extend(nz.tolist())
         vals.extend(a[nz].tolist())
         ptr.append(len(cols))
@@ -1361,6 +1423,7 @@ def try_convex_solve(
     *,
     time_limit: float = 3600.0,
     gap_tolerance: float = 1e-4,
+    abs_gap_tolerance: Optional[float] = None,
     defer_to: Optional[Callable[[Any], Optional[str]]] = None,
 ) -> Optional[SolveResult]:
     """Route `model` to the native convex kernel, or return ``None`` to fall back.
@@ -1430,7 +1493,11 @@ def try_convex_solve(
     _attempt_t0 = time.perf_counter()
     try:
         return _attempt_convex_solve(
-            model, time_limit=time_limit, gap_tolerance=gap_tolerance, defer_to=defer_to
+            model,
+            time_limit=time_limit,
+            gap_tolerance=gap_tolerance,
+            abs_gap_tolerance=abs_gap_tolerance,
+            defer_to=defer_to,
         )
     finally:
         _ATTEMPT.seconds = time.perf_counter() - _attempt_t0
@@ -1441,6 +1508,7 @@ def _attempt_convex_solve(
     *,
     time_limit: float,
     gap_tolerance: float,
+    abs_gap_tolerance: Optional[float] = None,
     defer_to: Optional[Callable[[Any], Optional[str]]] = None,
 ) -> Optional[SolveResult]:
     """The attempt itself; :func:`try_convex_solve` wraps it to clock every exit."""
@@ -1525,28 +1593,40 @@ def _attempt_convex_solve(
     if not _incumbent_is_feasible(model, x_flat):
         return None
 
-    gap = None
-    if incumbent not in (None, 0.0):
-        gap = abs(incumbent - r["bound"]) / max(1.0, abs(incumbent))
-    # The kernel's own termination test is relative, and it ran on the objective
-    # BEFORE the constant term was added back (see ``solve_convex_tree``). A
-    # shift leaves the absolute gap alone but changes the denominator, so a
-    # certificate earned on the shifted scale is not automatically one on the
-    # model's. Re-test it here on the values actually reported, and defer to the
-    # default path rather than certify a gap the caller did not ask for.
-    if gap is not None and gap > gap_tolerance:
+    # #2693: re-judge the certificate on the pair actually reported, with BOTH
+    # caller tolerances and the shared arithmetic (``solver._gap_criterion``,
+    # denominator floor 1e-10). The kernel's own test is relative with a unit
+    # floor and runs before the objective constant is restored, and this check
+    # used to skip a zero incumbent and divide by ``max(1, |obj|)``: a 0 on a
+    # maximum of 0.00195 (absolute gap 0.0078, relative gap 1) was certified.
+    from discopt.solver import _gap_criterion, _resolve_abs_gap_tolerance
+    from discopt.solvers._gap import reported_gap
+
+    abs_tol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
+    inc_f, bnd_f = float(incumbent), float(r["bound"])
+    sense_max = bool(spec.get("sense_max", False))
+    # Bound validity and direction: a MAXIMIZE bound sits at or above its
+    # incumbent, a MINIMIZE bound at or below.
+    ordered = np.isfinite(inc_f) and np.isfinite(bnd_f)
+    if ordered:
+        slack = abs_tol + 1e-9 * max(1.0, abs(inc_f))
+        ordered = (bnd_f >= inc_f - slack) if sense_max else (bnd_f <= inc_f + slack)
+    hi, lo = (inc_f, bnd_f) if inc_f >= bnd_f else (bnd_f, inc_f)
+    criterion = _gap_criterion(hi, lo, gap_tolerance, abs_tol) if ordered else None
+    if criterion is None:
         logger.debug(
-            "convex kernel: relative gap %.3g on the model's objective scale exceeds "
-            "the requested %.3g (the kernel converged on the pre-constant scale); "
-            "deferring to the default path",
-            gap,
+            "convex kernel: reported pair (%.12g, %.12g) does not close the requested "
+            "gap (rel %g, abs %g) or is mis-ordered; deferring to the default path",
+            inc_f,
+            bnd_f,
             gap_tolerance,
+            abs_tol,
         )
-        # #1440: this decline discards a point that ``_incumbent_is_feasible`` has
-        # ALREADY accepted six lines above -- the gap, not the point, is what failed
-        # the re-test. Recover it like any other declined incumbent.
+        # #1440: the point was already verified feasible above; the gap, not the
+        # point, failed. Recover it like any other declined incumbent.
         _publish_declined_incumbent(model, incumbent, inc_x)
         return None
+    gap = reported_gap(inc_f, bnd_f, abs_tol=abs_tol)
     return SolveResult(
         status=status,
         objective=float(incumbent),

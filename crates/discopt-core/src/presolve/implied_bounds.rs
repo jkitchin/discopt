@@ -79,6 +79,14 @@ pub struct ImpliedBoundsStats {
 /// `bounds` argument.
 pub fn propagate_implied_bounds(model: &ModelRepr, bounds: &mut [Interval]) -> ImpliedBoundsStats {
     let mut stats = ImpliedBoundsStats::default();
+    debug_assert_eq!(
+        bounds.len(),
+        model.variables.len(),
+        "implied bounds: one interval per variable block (#2691)"
+    );
+    if bounds.len() != model.variables.len() {
+        return stats; // a mis-shaped box: tighten nothing rather than mis-index
+    }
 
     for c in &model.constraints {
         let row = match extract_linear_row(model, c.body) {
@@ -142,14 +150,23 @@ fn extract_linear_row(model: &ModelRepr, body: ExprId) -> Option<LinearRow> {
     })
 }
 
-/// Resolve a polynomial leaf id to a scalar bound index. Returns
-/// `None` if the leaf is not a scalar `Variable` or if the index is
-/// out of range.
+/// Resolve a polynomial leaf id to its bound index. Returns `None` if the
+/// leaf is not a scalar `Variable` block or the block index is out of range.
+///
+/// **Contract:** `bounds` holds one interval per variable *block*
+/// (`model.variables.len()` entries, see `PresolveContext::bounds`), so the
+/// bound index is the BLOCK index, never the flat offset. #2691: returning
+/// `v.offset` made a scalar `x` after a two-element vector read and write the
+/// next block's interval (`y`), and opt-in propagation certified 4 instead of
+/// 12. Only a size-1 block has a single interval to tighten.
 fn leaf_scalar_bound_index(arena: &ExprArena, model: &ModelRepr, leaf: ExprId) -> Option<usize> {
     match arena.get(leaf) {
         ExprNode::Variable { index, size, .. } if *size == 1 => {
             let v = model.variables.get(*index)?;
-            Some(v.offset)
+            if v.size != 1 {
+                return None;
+            }
+            Some(*index)
         }
         _ => None,
     }
@@ -335,6 +352,43 @@ mod tests {
             n_vars: terms.len(),
             variables,
         }
+    }
+
+    /// #2691: `bounds` is per BLOCK. Blocks `v` (size 2, offset 0), `x` (offset 2),
+    /// `y` (offset 3); the row `x <= 2` must tighten block 1, not block 2 (= `x`'s
+    /// flat offset, which is `y`'s block).
+    #[test]
+    fn a_scalar_after_a_vector_block_uses_its_block_index() {
+        let mut arena = ExprArena::new();
+        let x = scalar_var(&mut arena, "x", 1);
+        let body = lin(&mut arena, 1.0, x);
+        let mut v = vinfo("v", 0, 0.0, 1.0);
+        v.size = 2;
+        v.shape = vec![2];
+        v.lb = vec![0.0; 2];
+        v.ub = vec![1.0; 2];
+        let model = ModelRepr {
+            objective: body,
+            arena,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense: ConstraintSense::Le,
+                rhs: 2.0,
+                name: None,
+            }],
+            n_vars: 4,
+            variables: vec![v, vinfo("x", 2, 0.0, 10.0), vinfo("y", 3, 0.0, 10.0)],
+        };
+        let mut bounds = vec![
+            Interval::new(0.0, 1.0),
+            Interval::new(0.0, 10.0),
+            Interval::new(0.0, 10.0),
+        ];
+        propagate_implied_bounds(&model, &mut bounds);
+        assert_eq!(bounds[1].hi, 2.0, "x not tightened");
+        assert_eq!(bounds[2].hi, 10.0, "y tightened by x's row");
+        assert_eq!(bounds[0].hi, 1.0);
     }
 
     /// #2362 sweep. Two misfires of a tiny coefficient, each checked against a point

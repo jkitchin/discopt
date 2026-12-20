@@ -263,7 +263,19 @@ def find_candidates(model: Model) -> list[_Candidate]:
     # numbers absorbed a genuine cross-term of 1e-5 against a 1e12 diagonal and
     # read a non-separable row as separable. Summing only off-diagonal entries has
     # no cancellation (every term is non-negative), so the absolute comparison
-    # against ``_ZERO_TOL`` stays coherent. The tolerance does not move.
+    # against ``_ZERO_TOL`` stays coherent.
+    #
+    # #2692: separability is now an EXACT test, ``off_sum == 0``. The absolute
+    # ``_ZERO_TOL`` cutoff still let a genuine coupling below 1e-12 through: an
+    # ``x*t`` coefficient of 2**-40 next to a 2**-36 diagonal (an ordinary unit
+    # scaling, x ~ 2**18) was read as separable, the whole ``x**2`` was lifted,
+    # and the residual ``XT + T**2/2`` is indefinite, so its tangent overestimated
+    # it and the OA master certified 0.51 on a problem whose optimum is 0.5. No
+    # absolute cutoff is sound here: the coupling's effect scales with the
+    # variables' ranges, not with the coefficient. Declining a lift is always
+    # sound, so float noise from a non-exact cancellation only costs strength;
+    # an exact cancellation (stored zero or no entry) still lifts. The diagonal
+    # gate keeps ``_ZERO_TOL``: a tiny positive diagonal is still convex.
     coo = Q.tocoo()
     diag = Q.diagonal()
     is_off = coo.row != coo.col
@@ -284,7 +296,7 @@ def find_candidates(model: Model) -> list[_Candidate]:
                 continue
             if diag[flat] <= _ZERO_TOL:
                 continue
-            if off_sum[flat] > _ZERO_TOL:
+            if off_sum[flat] != 0.0:
                 continue
             if _bound(v, e, "lb") < -_ZERO_TOL:
                 continue

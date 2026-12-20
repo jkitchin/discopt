@@ -243,36 +243,227 @@ impl ConvexRow {
         g
     }
 
-    /// The OA (first-order) tangent cut at `x̄`: the valid linear inequality
-    /// `∇g(x̄)·x ≤ rhs − g(x̄) + ∇g(x̄)·x̄`. Returns `None` when the gradient or
-    /// value is non-finite at `x̄` (e.g. `ln` of a non-positive argument), so the
-    /// caller skips an ill-defined tangent rather than emit a NaN row.
-    pub fn oa_tangent(&self, x: &[f64]) -> Option<LinCut> {
-        let mut map = std::collections::BTreeMap::new();
-        self.accumulate_gradient(x, &mut map);
-        let g_val = self.value(x);
-        if !g_val.is_finite() {
+    /// The OA (first-order) tangent cut at `x̄`, valid over the box `[lb, ub]` it
+    /// will be used in (the global box for a persisted tangent).
+    ///
+    /// #2687: the cut is built **term by term**, never as
+    /// `rhs − g(x̄) + ∇g(x̄)·x̄`. That difference cancels catastrophically: with
+    /// `g = x² + 2²⁷·y − 9` at `x̄ = (3, 2²⁷)` both `g(x̄)` and `∇g·x̄` are about
+    /// `2⁵⁴`, the `+18` the cut needs rounds to `+16`, and the row `6x + By ≤ 16`
+    /// cut off the optimum `(3, 0)` -- the kernel certified 2 on a maximum of 3.
+    ///
+    /// Each term `coeff·f(arg)` is underestimated by the supporting line
+    /// `coeff·(ŝ·arg + h(ŝ))` with `ŝ = f'(ā)` and the closed-form intercept
+    /// `h(ŝ) = f(a*) − ŝ·a*`, `f'(a*) = ŝ` (an infimum for convex `f`, a supremum
+    /// for concave `f`; the producer guarantees `coeff` has the matching sign).
+    /// That line is valid for ANY slope, so the rounding of `ŝ` itself costs
+    /// nothing; only the intercept and the coefficient products round, and both
+    /// are bounded: coefficient products and sums carry their EXACT rounding
+    /// error (FMA / TwoSum), and the right-hand side is pushed outward by the
+    /// intercept error plus `Σ_k err_k·max(|lb_k|, |ub_k|)`. A perspective term
+    /// `coeff·s·f(a/s)` (`s > 0`) uses `coeff·(ŝ·a + h(ŝ)·s)`, with the `s`
+    /// coefficient rounded toward the valid side.
+    ///
+    /// Returns `None` when the tangent is ill-defined (non-finite value or slope)
+    /// or cannot be certified (an inexactly rounded coefficient on a column with
+    /// an infinite bound). Skipping is sound: the LP stays a relaxation and a
+    /// vertex that still violates the row is never accepted as an incumbent.
+    pub fn oa_tangent(&self, x: &[f64], lb: &[f64], ub: &[f64]) -> Option<LinCut> {
+        const U: f64 = f64::EPSILON * 0.5;
+        // col -> (coefficient, bound on |exact − coefficient|)
+        let mut map: std::collections::BTreeMap<usize, (f64, f64)> =
+            std::collections::BTreeMap::new();
+        fn add(map: &mut std::collections::BTreeMap<usize, (f64, f64)>, c: usize, v: f64, e: f64) {
+            let ent = map.entry(c).or_insert((0.0, 0.0));
+            let (s, se) = two_sum(ent.0, v);
+            ent.0 = s;
+            ent.1 += e + se.abs();
+        }
+        // Constant part K of the underestimator (cut: Σ c·x ≤ rhs − K), with an
+        // absolute error bound `k_err`.
+        let mut k_val = self.lin.cst;
+        let mut k_err = 0.0f64;
+        let k_add = |v: f64, e: f64, k_val: &mut f64, k_err: &mut f64| {
+            let (s, se) = two_sum(*k_val, v);
+            *k_val = s;
+            *k_err += e + se.abs();
+        };
+        for (c, a) in self.lin.cols.iter().zip(self.lin.coeffs.iter()) {
+            add(&mut map, *c, *a, 0.0);
+        }
+        for t in &self.terms {
+            let a_bar = t.arg.eval(x);
+            let t_bar = match &t.scale {
+                None => a_bar,
+                Some(s_aff) => {
+                    let s = s_aff.eval(x);
+                    if s.is_nan() || s <= 0.0 {
+                        return None;
+                    }
+                    a_bar / s
+                }
+            };
+            let (_f, slope) = t.func.eval_and_deriv(t_bar);
+            if !slope.is_finite() || !t_bar.is_finite() {
+                return None;
+            }
+            // Commit to the arg-space slope σ/coeff, where σ = fl(coeff·ŝ) is the
+            // coefficient actually emitted; its intercept differs from h(ŝ) by at
+            // most |Δŝ|·|a*| (dh/ds = −a*).
+            let sigma = t.coeff * slope;
+            if !sigma.is_finite() {
+                return None;
+            }
+            let (h, h_err0, a_star) = conj_intercept(t.func, slope)?;
+            let h_err = h_err0 + 2.0 * U * slope.abs() * a_star.abs() * 1.01;
+            // x-coefficients of σ·arg(x).
+            for (c, a) in t.arg.cols.iter().zip(t.arg.coeffs.iter()) {
+                let (p, e) = two_prod(sigma, *a);
+                add(&mut map, *c, p, e.abs());
+            }
+            // σ·arg.cst into K.
+            {
+                let (p, e) = two_prod(sigma, t.arg.cst);
+                k_add(p, e.abs(), &mut k_val, &mut k_err);
+            }
+            let ch_err = t.coeff.abs() * h_err * (1.0 + 4.0 * U);
+            let ch = t.coeff * h;
+            let ch_err = ch_err + U * ch.abs();
+            match &t.scale {
+                None => {
+                    // coeff·h into K (true value within ch ± ch_err).
+                    k_add(ch, ch_err, &mut k_val, &mut k_err);
+                }
+                Some(s_aff) => {
+                    // Coefficient d on s(x) must satisfy d ≤ coeff·h_true (s > 0):
+                    // round it DOWN past its error bound.
+                    let d = ch - ch_err * (1.0 + 4.0 * U) - f64::MIN_POSITIVE;
+                    if !d.is_finite() {
+                        return None;
+                    }
+                    for (c, a) in s_aff.cols.iter().zip(s_aff.coeffs.iter()) {
+                        let (p, e) = two_prod(d, *a);
+                        add(&mut map, *c, p, e.abs());
+                    }
+                    let (p, e) = two_prod(d, s_aff.cst);
+                    k_add(p, e.abs(), &mut k_val, &mut k_err);
+                }
+            }
+        }
+        if !k_val.is_finite() || !k_err.is_finite() {
             return None;
         }
         let mut cols = Vec::with_capacity(map.len());
         let mut coeffs = Vec::with_capacity(map.len());
-        let mut grad_dot_x = 0.0;
-        for (c, v) in map {
-            if !v.is_finite() {
+        let mut slack = k_err;
+        for (c, (v, e)) in map {
+            if !v.is_finite() || !e.is_finite() {
                 return None;
+            }
+            if e > 0.0 {
+                let m = lb
+                    .get(c)
+                    .copied()
+                    .unwrap_or(f64::INFINITY)
+                    .abs()
+                    .max(ub.get(c).copied().unwrap_or(f64::INFINITY).abs());
+                if !m.is_finite() || m >= 1e20 {
+                    return None; // inexact coefficient on an unbounded column
+                }
+                slack += e * m * (1.0 + 4.0 * U);
             }
             if v == 0.0 {
                 continue;
             }
-            grad_dot_x += v * x[c];
             cols.push(c);
             coeffs.push(v);
         }
-        let rhs = self.rhs - g_val + grad_dot_x;
+        let base = self.rhs - k_val;
+        let rhs = base + (slack + 2.0 * U * base.abs()) * (1.0 + 8.0 * U) + f64::MIN_POSITIVE;
         if !rhs.is_finite() {
             return None;
         }
         Some(LinCut { cols, coeffs, rhs })
+    }
+}
+
+/// `(p, e)` with `p = fl(a·b)` and `a·b = p + e` exactly (FMA).
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    (p, a.mul_add(b, -p))
+}
+
+/// `(s, e)` with `s = fl(a+b)` and `a+b = s + e` exactly (Knuth TwoSum).
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    (s, (a - (s - bb)) + (b - bb))
+}
+
+/// The intercept `h(ŝ) = f(a*) − ŝ·a*` of the supporting line of slope `ŝ` to
+/// `f` (`f'(a*) = ŝ`), an absolute error bound on its floating evaluation, and
+/// `a*` itself. `None` when `ŝ` is outside the slope range of `f`.
+///
+/// The error bounds are deliberately generous (8 units of roundoff per libm
+/// call): they only widen a right-hand side by a few ulps.
+fn conj_intercept(func: ConvexFunc, s: f64) -> Option<(f64, f64, f64)> {
+    const U: f64 = f64::EPSILON * 0.5;
+    let out = match func {
+        // f = a²: a* = s/2, h = −s²/4.
+        ConvexFunc::Sqr => {
+            let h = -(s * s) * 0.25;
+            (h, 2.0 * U * h.abs(), 0.5 * s)
+        }
+        // f = eᵃ: a* = ln s, h = s − s·ln s (h(0) = 0, the infimum of eᵃ).
+        ConvexFunc::Exp => {
+            if s < 0.0 {
+                return None;
+            }
+            if s == 0.0 {
+                (0.0, 0.0, 0.0)
+            } else {
+                let l = s.ln();
+                let h = s - s * l;
+                (h, 8.0 * U * (s.abs() + (s * l).abs() + h.abs()), l)
+            }
+        }
+        // f = ln a: a* = 1/s, h = −ln s − 1.
+        ConvexFunc::Log => {
+            if s <= 0.0 {
+                return None;
+            }
+            let l = s.ln();
+            let h = -l - 1.0;
+            (h, 8.0 * U * (l.abs() + 1.0 + h.abs()), 1.0 / s)
+        }
+        // f = √a: a* = 1/(4s²), h = 1/(4s).
+        ConvexFunc::Sqrt => {
+            if s <= 0.0 {
+                return None;
+            }
+            let h = 0.25 / s;
+            (h, 4.0 * U * h.abs(), 0.25 / (s * s))
+        }
+        // f = ln(1+a): a* = 1/s − 1, h = −ln s − 1 + s.
+        ConvexFunc::Log1p => {
+            if s <= 0.0 {
+                return None;
+            }
+            let l = s.ln();
+            let h = (s - 1.0) - l;
+            (
+                h,
+                8.0 * U * (l.abs() + 1.0 + s.abs() + h.abs()),
+                1.0 / s - 1.0,
+            )
+        }
+    };
+    if out.0.is_finite() && out.1.is_finite() && out.2.is_finite() {
+        Some(out)
+    } else {
+        None
     }
 }
 
@@ -614,7 +805,7 @@ impl ConvexKernelSpec {
             if rows.len() - n_base < append_cap {
                 for row in &self.nl_rows {
                     if row.residual(&last_x) > oa_tol {
-                        if let Some(cut) = row.oa_tangent(&last_x) {
+                        if let Some(cut) = row.oa_tangent(&last_x, &self.lb, &self.ub) {
                             rows.push(AsmRow {
                                 cols: cut.cols,
                                 coeffs: cut.coeffs,
@@ -1892,7 +2083,7 @@ impl W0WarmLp {
             let mut added = false;
             for row in &spec.nl_rows {
                 if row.residual(&x) > oa_tol {
-                    if let Some(cut) = row.oa_tangent(&x) {
+                    if let Some(cut) = row.oa_tangent(&x, &spec.lb, &spec.ub) {
                         self.b.push(cut.rhs);
                         self.rows.push(AsmRow {
                             cols: cut.cols,
@@ -2189,6 +2380,9 @@ impl ConvexKernelSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A finite box wide enough for every hand-built test row (#2687).
+    const WIDE_LB: [f64; 16] = [-1e6; 16];
+    const WIDE_UB: [f64; 16] = [1e6; 16];
     use crate::lp::simplex::SimplexOptions;
 
     /// #1955: with x1 = x2 = x3 = 1 fixed, the row `±x0 + 1e16·x1 − x2 − 1e16·x3 <= rhs`
@@ -2320,11 +2514,74 @@ mod tests {
         }
     }
 
+    /// #2687: `x² + 2²⁷·y ≤ 9` at `x̄ = (3, 2²⁷)`. The old `rhs − g + ∇g·x̄` form
+    /// rounded the exact right-hand side 18 down to 16 and cut off `(3, 0)`.
+    #[test]
+    fn oa_tangent_has_no_cancellation_at_a_large_point() {
+        let b = (1u64 << 27) as f64;
+        let row = ConvexRow {
+            lin: Affine {
+                cols: vec![1],
+                coeffs: vec![b],
+                cst: 0.0,
+            },
+            terms: vec![CompositeTerm {
+                coeff: 1.0,
+                func: ConvexFunc::Sqr,
+                arg: Affine {
+                    cols: vec![0],
+                    coeffs: vec![1.0],
+                    cst: 0.0,
+                },
+                scale: None,
+            }],
+            rhs: 9.0,
+        };
+        let lb = [0.0, 0.0];
+        let ub = [3.0, b];
+        let cut = row.oa_tangent(&[3.0, b], &lb, &ub).expect("finite tangent");
+        let at = |p: [f64; 2]| -> f64 {
+            cut.cols
+                .iter()
+                .zip(cut.coeffs.iter())
+                .map(|(c, a)| a * p[*c])
+                .sum()
+        };
+        assert!(
+            at([3.0, 0.0]) <= cut.rhs,
+            "cut excludes the optimum: rhs {}",
+            cut.rhs
+        );
+        assert!(cut.rhs >= 18.0 && cut.rhs < 18.0 + 1e-9, "rhs {}", cut.rhs);
+        // An inexact coefficient on an unbounded column cannot be certified.
+        let row2 = ConvexRow {
+            terms: vec![CompositeTerm {
+                coeff: 0.1,
+                func: ConvexFunc::Exp,
+                arg: Affine {
+                    cols: vec![0],
+                    coeffs: vec![0.3],
+                    cst: 0.0,
+                },
+                scale: None,
+            }],
+            ..row.clone()
+        };
+        assert!(row2
+            .oa_tangent(&[1.0, 0.0], &[f64::NEG_INFINITY, 0.0], &[f64::INFINITY, b])
+            .is_none());
+        assert!(row2
+            .oa_tangent(&[1.0, 0.0], &[-5.0, 0.0], &[5.0, b])
+            .is_some());
+    }
+
     #[test]
     fn oa_tangent_is_valid_and_tight_at_the_point() {
         let row = panel_row();
         let xbar = [3.0, 0.5, 0.25, 0.0];
-        let cut = row.oa_tangent(&xbar).expect("finite tangent");
+        let cut = row
+            .oa_tangent(&xbar, &WIDE_LB, &WIDE_UB)
+            .expect("finite tangent");
         // At x̄ the tangent is exact: a·x̄ == rhs_cut − (g(x̄) − rhs_row).
         let a_dot_xbar: f64 = cut
             .cols
@@ -2746,7 +3003,9 @@ mod tests {
         // row at every point of the box — otherwise the OA relaxation is invalid.
         let row = perspective_row();
         let xbar = [2.0, 0.3, 0.6, 0.0];
-        let cut = row.oa_tangent(&xbar).expect("finite tangent");
+        let cut = row
+            .oa_tangent(&xbar, &WIDE_LB, &WIDE_UB)
+            .expect("finite tangent");
         for i in 0..12 {
             for k in 0..12 {
                 let x = [0.05 + 0.9 * (i as f64), 0.3, 0.001 + 0.08 * (k as f64), 0.0];
@@ -2778,7 +3037,7 @@ mod tests {
         });
         let x = [3.0, 0.5, 0.0, 0.0]; // s = 0
         assert!(!bad.value(&x).is_finite());
-        assert!(bad.oa_tangent(&x).is_none());
+        assert!(bad.oa_tangent(&x, &WIDE_LB, &WIDE_UB).is_none());
     }
 
     #[test]
@@ -3025,7 +3284,9 @@ mod tests {
         // and the property #879 suspected (wrongly) of being violated.
         let row = sqr_perspective_row();
         let xbar = [1.5, 0.4, 0.55, 0.0];
-        let cut = row.oa_tangent(&xbar).expect("finite tangent");
+        let cut = row
+            .oa_tangent(&xbar, &WIDE_LB, &WIDE_UB)
+            .expect("finite tangent");
         for i in 0..14 {
             for k in 0..14 {
                 let x = [0.05 + 0.5 * (i as f64), 0.4, 0.001 + 0.07 * (k as f64), 0.0];

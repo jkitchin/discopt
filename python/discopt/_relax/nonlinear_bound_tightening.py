@@ -1273,16 +1273,62 @@ def _tighten_univariate_quadratic_interval(
             return (lb, min(ub, bound))
         return (max(lb, bound), ub)
 
-    discriminant = b * b + 4.0 * a * rhs
+    return _quadratic_root_enclosure(a, b, rhs, lb, ub)
+
+
+def _quadratic_root_enclosure(
+    a: float, b: float, rhs: float, lb: float, ub: float
+) -> Optional[tuple[float, float]]:
+    """Outward enclosure of ``{x : a*x^2 + b*x <= rhs}`` intersected with ``[lb, ub]``.
+
+    #2689: the textbook ``(-b +/- sqrt(D)) / (2a)`` loses the small root to
+    cancellation. At ``a = 2**-35, b = 2**22, rhs ~ 2**22`` the term ``4*a*rhs``
+    is below half an ulp of ``b*b``, so ``D`` rounded to ``b*b``, ``sqrt(D) == b``
+    and the upper root came out exactly 0: ``x <= 1`` was tightened to ``x <= 0``
+    and the convex NLP certified 0 on a maximum of 1. Every quantity here is now
+    rounded outward (``_directed``), the discriminant is bracketed
+    ``[D_lo, D_hi]``, and the root nearer zero uses the cancellation-free
+    ``2*rhs / (b + sqrt(D))``; ``b < 0`` is reflected onto ``b > 0``. Any
+    non-finite intermediate skips the tightening (returns the box unchanged),
+    which is always sound.
+    """
+    if not (a > 0.0) or not all(np.isfinite(v) for v in (a, b, rhs)):
+        return (lb, ub)
+    if b < 0.0:
+        # x -> -x maps a*x^2 + b*x <= rhs onto a*x^2 + (-b)*x <= rhs.
+        out = _quadratic_root_enclosure(a, -b, rhs, -ub, -lb)
+        if out is None:
+            return None
+        return (-out[1], -out[0])
+    two_a = 2.0 * a  # exact (power-of-two scaling)
+    four_a = 4.0 * a
+    two_r = 2.0 * rhs
+    bb_hi, bb_lo = mul_up(b, b), mul_down(b, b)
+    d_hi = add_up(bb_hi, mul_up(four_a, rhs))
+    d_lo = add_down(bb_lo, mul_down(four_a, rhs))
+    if not (np.isfinite(d_hi) and np.isfinite(d_lo) and np.isfinite(two_r)):
+        return (lb, ub)
     # Vertex violation = -discriminant / (4a); infeasible only beyond tolerance,
     # and only beyond the round-off of the cancellation that built the
-    # discriminant (#1397 -- see the caller contract in the docstring).
-    if discriminant < -4.0 * a * _EMPTY_INTERVAL_FEAS_TOL - _roundoff_slack(b * b, 4.0 * a * rhs):
+    # discriminant (#1397 -- see the caller contract in the docstring). Tested
+    # on the UPPER bound of the discriminant, so rounding never manufactures it.
+    if d_hi < -four_a * _EMPTY_INTERVAL_FEAS_TOL - _roundoff_slack(b * b, four_a * rhs):
         return None
-    discriminant = max(discriminant, 0.0)
-    sqrt_disc = float(np.sqrt(discriminant))
-    root_lo = (-b - sqrt_disc) / (2.0 * a)
-    root_hi = (-b + sqrt_disc) / (2.0 * a)
+    sq_hi = sqrt_up(max(d_hi, 0.0))
+    sq_lo = sqrt_down(max(d_lo, 0.0))
+    # Lower root -(b + sqrt(D)) / (2a): both terms nonnegative, no cancellation.
+    root_lo = -div_up(add_up(b, sq_hi), two_a)
+    # Upper root: the direct form is a valid upper bound; the stable
+    # 2*rhs / (b + sqrt(D)) is tighter when the denominator's sign is known.
+    root_hi = div_up(add_up(-b, sq_hi), two_a)
+    den_lo, den_hi = add_down(b, sq_lo), add_up(b, sq_hi)
+    if rhs >= 0.0:
+        if den_lo > 0.0:
+            root_hi = min(root_hi, div_up(two_r, den_lo))
+    elif den_hi > 0.0:
+        root_hi = min(root_hi, div_up(two_r, den_hi))
+    if not (np.isfinite(root_lo) and np.isfinite(root_hi)):
+        return (lb, ub)
     return (max(lb, root_lo), min(ub, root_hi))
 
 

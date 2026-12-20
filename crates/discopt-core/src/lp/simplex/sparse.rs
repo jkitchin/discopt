@@ -66,14 +66,65 @@ impl SparseCols {
     /// `m·n` scan). `col_ptr` has length `n_cols + 1`; `row_idx`/`vals` are the
     /// column-major nonzeros. The sparse-native ingestion path for the warm LP
     /// solve, so a 0.3%-dense lifted relaxation is never materialized dense.
+    ///
+    /// **Repeated entries are summed (#2695).** A `(row, col)` coordinate listed
+    /// more than once in a column means the SUM of its values -- the rule the
+    /// modeling layer, the LP reader and the MILP assembly already apply. Such a
+    /// column is canonicalized here (rows ascending, repeats summed, an exact
+    /// zero total dropped), so every consumer (`dot`, `scatter`, both LU
+    /// backends) sees one meaning. Before, `dot` summed repeats while `scatter`
+    /// and the factorization overwrote them, and HFactor built a "full-rank"
+    /// factor that skipped a row: the warm solve reported `Optimal` 0 on an LP
+    /// whose minimum is −1. A column with no repeated row is kept exactly as
+    /// given (order and explicit zeros included), so canonical input is
+    /// bit-identical.
     pub fn from_csc(col_ptr: Vec<usize>, row_idx: Vec<usize>, vals: Vec<f64>) -> Self {
         debug_assert!(!col_ptr.is_empty());
         debug_assert_eq!(*col_ptr.last().unwrap(), row_idx.len());
         debug_assert_eq!(row_idx.len(), vals.len());
+        let n = col_ptr.len().saturating_sub(1);
+        let has_repeat = |a: usize, b: usize| -> bool {
+            let rows = &row_idx[a..b];
+            if rows.windows(2).all(|w| w[0] < w[1]) {
+                return false;
+            }
+            let mut sorted = rows.to_vec();
+            sorted.sort_unstable();
+            sorted.windows(2).any(|w| w[0] == w[1])
+        };
+        if !(0..n).any(|j| has_repeat(col_ptr[j], col_ptr[j + 1])) {
+            return Self {
+                col_ptr,
+                row_idx,
+                vals,
+            };
+        }
+        let mut out_ptr = Vec::with_capacity(col_ptr.len());
+        let mut out_rows = Vec::with_capacity(row_idx.len());
+        let mut out_vals = Vec::with_capacity(vals.len());
+        out_ptr.push(0);
+        for j in 0..n {
+            let (a, b) = (col_ptr[j], col_ptr[j + 1]);
+            if !has_repeat(a, b) {
+                out_rows.extend_from_slice(&row_idx[a..b]);
+                out_vals.extend_from_slice(&vals[a..b]);
+            } else {
+                for (r, v) in sum_repeated(
+                    row_idx[a..b]
+                        .iter()
+                        .copied()
+                        .zip(vals[a..b].iter().copied()),
+                ) {
+                    out_rows.push(r);
+                    out_vals.push(v);
+                }
+            }
+            out_ptr.push(out_rows.len());
+        }
         Self {
-            col_ptr,
-            row_idx,
-            vals,
+            col_ptr: out_ptr,
+            row_idx: out_rows,
+            vals: out_vals,
         }
     }
 
@@ -192,9 +243,72 @@ impl SparseCols {
     }
 }
 
+/// One column's `(row, value)` entries with repeated rows SUMMED (#2695): rows
+/// ascending, values of a repeated row added in input order, an exact zero
+/// total dropped. Entries of a row that is not repeated are kept as given
+/// (explicit zeros included). The single canonical rule shared by
+/// [`SparseCols::from_csc`] and the LU list path (`linsolve::factorize_sparse`).
+pub fn sum_repeated<I: IntoIterator<Item = (usize, f64)>>(entries: I) -> Vec<(usize, f64)> {
+    let mut e: Vec<(usize, f64)> = entries.into_iter().collect();
+    e.sort_by_key(|&(r, _)| r); // stable: input order within a row is kept
+    let mut out: Vec<(usize, f64)> = Vec::with_capacity(e.len());
+    let mut k = 0;
+    while k < e.len() {
+        let r = e[k].0;
+        let mut total = e[k].1;
+        let mut cnt = 1;
+        while k + cnt < e.len() && e[k + cnt].0 == r {
+            total += e[k + cnt].1;
+            cnt += 1;
+        }
+        if cnt == 1 || total != 0.0 {
+            out.push((r, total));
+        }
+        k += cnt;
+    }
+    out
+}
+
+/// True when some row appears more than once in the `(row, value)` list.
+/// Allocation-free for the common strictly-ascending column (the refactor hot
+/// path); only an out-of-order column pays a sort of its row indices.
+pub fn list_has_repeated_row(col: &[(usize, f64)]) -> bool {
+    if col.windows(2).all(|w| w[0].0 < w[1].0) {
+        return false;
+    }
+    let mut v: Vec<usize> = col.iter().map(|&(r, _)| r).collect();
+    v.sort_unstable();
+    v.windows(2).any(|w| w[0] == w[1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2695: repeats are summed, cancellations dropped, other columns untouched.
+    #[test]
+    fn from_csc_sums_repeated_rows() {
+        let sp = SparseCols::from_csc(
+            vec![0, 1, 4, 7, 9],
+            vec![0, 0, 0, 1, 0, 2, 0, 2, 0],
+            vec![1., -1., -1., 1., 1., 1., 1., 0.0, 3.0],
+        );
+        assert_eq!(sp.col(0), (&[0usize][..], &[1.0][..]));
+        assert_eq!(sp.col(1), (&[0usize, 1][..], &[-2.0, 1.0][..]));
+        assert_eq!(sp.col(2), (&[0usize, 2][..], &[2.0, 1.0][..]));
+        // No repeat: kept as given (unsorted, explicit zero).
+        assert_eq!(sp.col(3), (&[2usize, 0][..], &[0.0, 3.0][..]));
+        let c = SparseCols::from_csc(vec![0, 3], vec![1, 0, 1], vec![2.0, 5.0, -2.0]);
+        assert_eq!(c.col(0), (&[0usize][..], &[5.0][..]));
+        // scatter agrees with dot.
+        let y = [1.0, 10.0, 100.0];
+        for j in 0..sp.ncols() {
+            let mut buf = vec![0.0; 3];
+            sp.scatter(j, &mut buf);
+            let d: f64 = buf.iter().zip(y.iter()).map(|(a, b)| a * b).sum();
+            assert_eq!(d, sp.dot(j, &y), "col {j}");
+        }
+    }
 
     #[test]
     fn csc_roundtrip_dot_scatter() {
