@@ -371,6 +371,13 @@ counters!(
     // Attempt still certified Optimal, but with the sharper x_B values.
     RefinedRecoveryAttemptsDual,
     RefinedRecoveryRescuesDual,
+    // #2708: of the dual Attempts, those whose fresh factorization of the final
+    // basis was refused (a numerically singular basis cannot certify optimality),
+    // and those whose reduced costs on the fresh refined factor were dual
+    // infeasible though the working factor's were not. Both return None -> cold
+    // solve instead of certifying "Optimal" from the flagged working factor.
+    RefinedRecoveryFactorFailDual,
+    RefinedRecoveryDualInfeasDual,
     // Dual-simplex anti-cycling (discopt#364): degenerate dual pivots (entering
     // reduced cost ≈ 0 → no dual-objective progress) that accumulate the stall
     // count, and how often that stall crossed the threshold and switched the dual
