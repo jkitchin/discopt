@@ -72,10 +72,45 @@ struct QNode {
     /// The `node_count` id of the node that pushed this one (`None` at the root);
     /// read only by a [`NodeObserver`].
     parent: Option<usize>,
-    /// #1962: the globally valid cuts this node's LP starts with -- the ones that
-    /// were binding at its parent's final LP. They are the last rows of the node
-    /// LP, in this order, so `basis` (which was taken over the same rows) fits it.
-    cuts: Rc<Vec<FixedRow>>,
+    /// #1962: the cuts this node's LP starts with -- the ones that were binding at
+    /// its parent's final LP. They are the last rows of the node LP, in this order,
+    /// so `basis` (which was taken over the same rows) fits it. Each is valid on
+    /// this node's box; only those [`NodeCuts`] marks global hold on the spec's
+    /// global box (#2686).
+    cuts: NodeCuts,
+}
+
+/// #2686: a node's cut block, in LP row order, with each cut's scope. Every cut is
+/// valid on the box it was separated over and so on every descendant's box (which
+/// is all a node LP and inheritance need). Only a GLOBAL cut also holds on the
+/// spec's global box: the convex-form and norm cuts, whose rounding slack is sized
+/// over the global box. A univariate tangent is LOCAL: its curvature side and
+/// rounding slack come from the node box, and outside it the tangent can cut off
+/// feasible points (the tangent to `w = x³` at `x = 1`, `w ≥ 3x − 2`, fails at
+/// `x = −3`). A tree-global object -- a learned dual proof -- may aggregate only
+/// global cuts.
+#[derive(Clone, Debug, Default)]
+struct NodeCuts {
+    rows: Rc<Vec<FixedRow>>,
+    /// `local[k]`: `rows[k]` holds only on the box it was separated over.
+    local: Rc<Vec<bool>>,
+}
+
+impl NodeCuts {
+    fn new(rows: Vec<FixedRow>, local: Vec<bool>) -> Self {
+        assert_eq!(rows.len(), local.len(), "a cut without a scope");
+        Self {
+            rows: Rc::new(rows),
+            local: Rc::new(local),
+        }
+    }
+}
+
+impl std::ops::Deref for NodeCuts {
+    type Target = [FixedRow];
+    fn deref(&self) -> &[FixedRow] {
+        &self.rows
+    }
 }
 
 /// A frontier node's parent box (see [`QNode::base`]).
@@ -540,7 +575,8 @@ pub struct SpatialTreeConfig {
     /// row. Off (the default) is the tree before it, bit for bit.
     pub form_row_range: bool,
     /// #2142: learn a dual-proof row from the Farkas ray of every certified-empty
-    /// node LP (global rows only, [`crate::bnb::dual_proof`]) and propagate the
+    /// node LP (global rows only: the fixed rows and the global cuts, never a
+    /// univariate tangent, #2686; [`crate::bnb::dual_proof`]) and propagate the
     /// tree-global pool of them at every node after the fixed rows. Never added to
     /// the LP. Off (the default) is the tree before it, bit for bit.
     pub dual_proof_propagation: bool,
@@ -1216,7 +1252,7 @@ pub fn solve_spatial_tree_lns(
         sbr: None,
         basis: None,
         parent: None,
-        cuts: Rc::new(Vec::new()),
+        cuts: NodeCuts::default(),
     });
     // #1913: per-column pseudocosts, `[down, up]` sums of per-unit bound gains and
     // their observation counts. Read only under `config.pseudocost_branching`.
@@ -1555,7 +1591,7 @@ pub fn solve_spatial_tree_lns(
             0
         };
         let rounds = rounds.max(uni_rounds);
-        let mut node_cuts: Rc<Vec<FixedRow>> = inherited_cuts.clone();
+        let mut node_cuts: NodeCuts = inherited_cuts.clone();
         if rounds > 0 && (!cut_forms.is_empty() || !spec.norm_terms.is_empty() || uni_rounds > 0) {
             let sep = separation_loop(
                 spec,
@@ -1667,8 +1703,18 @@ pub fn solve_spatial_tree_lns(
                     // the infeasibility, the global-rows feasibility LP on the same
                     // box (pilot, seed 0 at 20k nodes: 1.889 ray-only vs 2.788 with
                     // this fallback; performance-plan §112).
-                    let (got, solved) =
-                        proof_with_global_lp(spec, &node_cuts, &node.dual, &lo, &hi, &node_opts);
+                    // #2686: only the global cuts may enter a tree-global row; a
+                    // univariate tangent separated on this node's (or an
+                    // ancestor's) box can fail in a sibling.
+                    let (got, solved) = proof_with_global_lp(
+                        spec,
+                        &node_cuts.rows,
+                        &node_cuts.local,
+                        &node.dual,
+                        &lo,
+                        &hi,
+                        &node_opts,
+                    );
                     n_lp_solves += usize::from(solved);
                     dp_counts.s.n_global_lps += usize::from(solved);
                     if solved {
@@ -2598,7 +2644,7 @@ fn push_children(
     frac: Option<f64>,
     basis: Option<Rc<FrontierBasis>>,
     parent: Option<usize>,
-    cuts: Rc<Vec<FixedRow>>,
+    cuts: NodeCuts,
     record_spatial: bool,
 ) {
     // #1913: a fractional-integer branch records its column, side and the distance
@@ -3179,7 +3225,7 @@ fn strong_branch_init(
 /// What [`separation_loop`] returns: the node's cuts and the kept rounds and
 /// cuts, the univariate tangents' counted apart from the convex forms' and norms'.
 struct SeparationOut {
-    cuts: Rc<Vec<FixedRow>>,
+    cuts: NodeCuts,
     /// Kept rounds that added a convex-form or norm cut, and those cuts.
     rounds: usize,
     added: usize,
@@ -3214,13 +3260,15 @@ fn separation_loop(
     uni_rounds: usize,
     rounds: usize,
     node: &mut SpatialNodeResult,
-    inherited: &Rc<Vec<FixedRow>>,
+    inherited: &NodeCuts,
     n_lp_solves: &mut usize,
     n_node_pivots: &mut usize,
     tol_robust: bool,
 ) -> SeparationOut {
     use crate::lp::basis::BASIC;
-    let mut cuts: Vec<FixedRow> = inherited.as_ref().clone();
+    let mut cuts: Vec<FixedRow> = inherited.rows.as_ref().clone();
+    // #2686: each cut's scope, aligned with `cuts` (a tangent is local).
+    let mut local: Vec<bool> = inherited.local.as_ref().clone();
     let mut best_bound = node.bound;
     let mut done = 0usize;
     let mut added = 0usize;
@@ -3281,6 +3329,7 @@ fn separation_loop(
         warm.col_status.extend(std::iter::repeat_n(BASIC, k));
         warm.basic_vars.extend(n_total..n_total + k);
         let base_len = cuts.len();
+        local.extend(new.iter().map(|(_, uni)| *uni));
         cuts.extend(new.into_iter().map(|(r, _)| r));
         let next = solve_spatial_node_tol(
             spec,
@@ -3307,6 +3356,7 @@ fn separation_loop(
                     // rows are valid). Without the tangents the round is kept as
                     // before.
                     cuts.truncate(base_len);
+                    local.truncate(base_len);
                     undone = true;
                     break;
                 }
@@ -3341,7 +3391,7 @@ fn separation_loop(
                 node.warm_started = ws;
                 node.warm_shape_mismatch = wm;
                 return SeparationOut {
-                    cuts: Rc::new(cuts),
+                    cuts: NodeCuts::new(cuts, local),
                     rounds: done,
                     added,
                     uni_rounds: uni_done,
@@ -3352,13 +3402,14 @@ fn separation_loop(
             }
             LpStatus::Unbounded | LpStatus::IterLimit | LpStatus::Numerical => {
                 cuts.truncate(base_len);
+                local.truncate(base_len);
                 break;
             }
         }
     }
     node.bound = best_bound;
     SeparationOut {
-        cuts: Rc::new(cuts),
+        cuts: NodeCuts::new(cuts, local),
         rounds: done,
         added,
         uni_rounds: uni_done,
@@ -3375,10 +3426,10 @@ fn separation_loop(
 /// structurals: still the node's optimal vertex, now of the smaller LP.
 fn binding_cuts(
     n_cols: usize,
-    cuts: &Rc<Vec<FixedRow>>,
+    cuts: &NodeCuts,
     basis: Basis,
     keep_basis: bool,
-) -> (Rc<Vec<FixedRow>>, Option<Basis>) {
+) -> (NodeCuts, Option<Basis>) {
     use crate::lp::basis::BASIC;
     if cuts.is_empty() {
         return (cuts.clone(), keep_basis.then_some(basis));
@@ -3403,6 +3454,13 @@ fn binding_cuts(
         .filter(|(_, &k)| k)
         .map(|(c, _)| c.clone())
         .collect();
+    let kept_local: Vec<bool> = cuts
+        .local
+        .iter()
+        .zip(keep.iter())
+        .filter(|(_, &k)| k)
+        .map(|(&l, _)| l)
+        .collect();
     let basis = keep_basis.then(|| {
         let mut col_status = basis.col_status[..first].to_vec();
         col_status.extend(
@@ -3421,7 +3479,7 @@ fn binding_cuts(
             basic_vars,
         }
     });
-    (Rc::new(kept), basis)
+    (NodeCuts::new(kept, kept_local), basis)
 }
 
 /// The largest McCormick gap `|x_aux − f(operands)|` over every lifted term at `x`
@@ -3603,7 +3661,7 @@ mod tests {
     #[test]
     fn shared_frontier_box_materializes_each_childs_box() {
         let (lo, hi) = (vec![0.0, -1.0, 2.0], vec![4.0, 1.0, 3.0]);
-        let cuts = Rc::new(Vec::new());
+        let cuts = NodeCuts::default();
         let mut heap = BinaryHeap::new();
         push_children(
             &mut heap,
@@ -4396,7 +4454,7 @@ mod tests {
                         None,
                         None,
                         None,
-                        Rc::new(Vec::new()),
+                        NodeCuts::default(),
                         true,
                     );
                     let boxes = drain_boxes(&mut heap);
@@ -5910,7 +5968,7 @@ mod gap_criterion_tests {
             coeffs: vec![1.0],
             rhs: r,
         };
-        let cuts = Rc::new(vec![cut(1.0), cut(2.0), cut(3.0)]);
+        let cuts = NodeCuts::new(vec![cut(1.0), cut(2.0), cut(3.0)], vec![false, true, false]);
         // n_cols = 2, two base rows (slacks 2, 3) and three cut rows (slacks 4..7).
         let basis = Basis {
             col_status: vec![BASIC, AT_LOWER, AT_LOWER, BASIC, BASIC, AT_UPPER, BASIC],
@@ -5920,6 +5978,8 @@ mod gap_criterion_tests {
         let (kept, b) = binding_cuts(2, &cuts, basis.clone(), true);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].rhs, 2.0);
+        // #2686: the kept cut carries its own scope.
+        assert_eq!(*kept.local, vec![true]);
         let b = b.unwrap();
         assert_eq!(
             b.col_status,
@@ -5977,5 +6037,103 @@ mod gap_criterion_tests {
             "{obj} vs {r1:?}"
         );
         assert!(x[0] + x[1] <= 6.0 + 1e-9);
+    }
+}
+
+/// #2686: a univariate tangent is valid only on the box it was separated over, so
+/// a dual proof built from a Farkas ray that weights one must not enter the
+/// tree-global pool.
+#[cfg(test)]
+mod local_cut_proof_tests {
+    use super::*;
+    use crate::bnb::spatial_kernel::{EnvTerm, FixedRow};
+
+    fn row(entries: &[(usize, f64)], rhs: f64) -> FixedRow {
+        let (cols, coeffs) = entries.iter().copied().unzip();
+        FixedRow { cols, coeffs, rhs }
+    }
+
+    /// `min x³ − 3x + 100y + v² − 2.3v` with `z = 0 ⇒ x > 0` (infeasible: the first
+    /// row needs `x³ − 3x ≤ −2.25`) and `z = 1 ⇒ x ∈ [−3, −2], y ≥ 0.5`. The minimum
+    /// is 30.6775 at `(x,u,z,y,v,s,r) = (−3,1,1,0.5,1.15,0,0)`. The tangent to
+    /// `w = x³` separated on the `z = 0` side cuts the `z = 1` optimum off.
+    fn spec() -> SpatialKernelSpec {
+        // x, u, z, y, v, s, r, w = x^3, t = v^2
+        SpatialKernelSpec {
+            n_orig: 7,
+            n_cols: 9,
+            c: vec![-3., 0., 0., 100., -2.3, 0., 0., 1., 1.],
+            integrality: vec![false, true, true, false, false, false, false, false, false],
+            global_lo: vec![-3., 1., 0., 0., 0., -100., -100., -27., 0.],
+            global_hi: vec![3., 2., 1., 1., 3., 100., 100., 27., 9.],
+            fixed_rows: vec![
+                row(&[(0, -3.), (1, 1.), (5, 1.), (6, -1.), (7, 1.)], -1.25),
+                row(&[(5, -1.), (6, 1.)], 0.),
+                row(&[(0, -1.), (2, -3.000001)], -0.000001),
+                row(&[(0, 1.), (2, 5.)], 3.),
+                row(&[(2, -1.), (3, -1.)], -0.5),
+                row(&[(2, 1.), (3, -1.)], 0.5),
+            ],
+            terms: vec![
+                EnvTerm::Monomial {
+                    i: 0,
+                    s: 7,
+                    p: 3,
+                    hold_big: true,
+                },
+                EnvTerm::Monomial {
+                    i: 4,
+                    s: 8,
+                    p: 2,
+                    hold_big: true,
+                },
+            ],
+            norm_terms: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![],
+            obbt_candidates: vec![],
+            obj_floor: None,
+        }
+    }
+
+    const OPT: f64 = 30.6775;
+
+    #[test]
+    fn tangent_local_to_one_branch_does_not_prune_the_sibling() {
+        let spec = spec();
+        let mut checked = 0usize;
+        for seed in [None, Some(82.0)] {
+            for learn in [false, true] {
+                let config = SpatialTreeConfig {
+                    max_nodes: 50,
+                    uni_cut_rounds_root: 30,
+                    uni_cut_rounds_node: 3,
+                    initial_incumbent: seed,
+                    dual_proof_propagation: learn,
+                    ..Default::default()
+                };
+                let t = solve_spatial_tree(&spec, &config, &SimplexOptions::default());
+                let tag = format!(
+                    "seed={seed:?} learn={learn}: {:?} {:?} {}",
+                    t.status, t.incumbent, t.bound
+                );
+                if learn {
+                    // The probe fired: the `z = 0` node was proved empty and its
+                    // ray examined; with the tangent excluded neither it nor the
+                    // global-rows LP proves anything (both were what learned the
+                    // false row before #2686).
+                    assert_eq!(t.dual_proof.n_rays, 1, "{tag} {:?}", t.dual_proof);
+                    assert_eq!(t.dual_proof.n_learned, 0, "{tag} {:?}", t.dual_proof);
+                    assert_eq!(t.dual_proof.n_fathoms, 0, "{tag} {:?}", t.dual_proof);
+                }
+                assert_eq!(t.status, TreeStatus::Optimal, "{tag}");
+                let inc = t.incumbent.expect("an incumbent");
+                assert!((inc - OPT).abs() <= 1e-5, "{tag}");
+                // The certificate: the bound never crosses the true optimum.
+                assert!(t.bound <= OPT + 1e-6, "{tag}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 4);
     }
 }
