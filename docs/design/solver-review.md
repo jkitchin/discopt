@@ -13,7 +13,7 @@ and, if feasible, Gurobi and GAMS).
 discopt is, by design (see `docs/design/pounce-only-roadmap.md`), a
 **single-stack solver**: every production solve ultimately runs on one of
 two in-house engines — **POUNCE** (the pure-Rust Ipopt port) for
-continuous LP/QP/NLP relaxations, and discopt's **own Rust/JAX
+continuous LP/QP/NLP relaxations, and discopt's **own Rust
 branch-and-bound** for the integer/global structure. HiGHS and cyipopt
 are already cleanly *swappable* for the continuous and MIP relaxation
 work through two backend "seams." That is the good news for
@@ -49,11 +49,11 @@ GAMS at once, built on machinery that already exists (the exporters).
 | Engine | Language | Role | Availability |
 |---|---|---|---|
 | **POUNCE** | Rust (Ipopt port) | All production LP/QP/NLP relaxation solves; node solves in the self-hosted B&B | **Core dep** (`pounce-solver>=0.9`, `pyproject.toml:31`) |
-| **discopt B&B** | Rust tree + JAX McCormick/relaxations | Integer & spatial branch-and-bound, presolve/FBBT, OBBT, cuts (cover/clique/GMI/MIR), crossover | Core |
-| **HiGHS** | C++ (via `highspy`) | LP/MILP matrix solves; CI correctness oracle (QP/MIQP routing removed, #359) | Optional extra `highs` (`pyproject.toml:45`) |
+| **discopt B&B** | Rust tree + numpy McCormick/relaxations | Integer & spatial branch-and-bound, presolve/FBBT, OBBT, cuts (cover/clique/GMI/MIR), crossover | Core |
+| **HiGHS** | C++ (via `highspy`) | LP/MILP matrix solves; CI correctness oracle (QP/MIQP routing removed, #359) | **Core dep** again since the 2026-11-17 engine switch (`highspy>=1.16`) |
 | **cyipopt / IPOPT** | C++ | NLP node/continuous solves | Optional extra `ipopt` (`pyproject.toml:44`) |
 | **Rust warm-started simplex** | Rust | Opt-in MILP B&B node LPs (`nlp_solver="simplex"`) | Built with the Rust extension |
-| **JAX** | Python/XLA | Autodiff substrate, McCormick relaxations, differentiable layers — **not** a standalone numerical solver anymore (the JAX IPM was deleted) | Core |
+| **JAX** | Python/XLA | Differentiable layers, `dm.custom`, and the legacy evaluator fallback for expressions the POUNCE tape cannot represent — **not** on the default solve path and not a solver (the JAX IPM was deleted) | Optional extra `jax` (#1873) |
 
 ---
 

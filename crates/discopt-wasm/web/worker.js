@@ -6,11 +6,13 @@
 // long enough to be interesting.
 //
 // The install is the subtle part. discopt's `[project] dependencies` declare
-// jax, jaxlib, highspy and pounce-solver alongside numpy and scipy, and three of
-// those cannot be installed under Pyodide at all (jaxlib and highspy publish no
-// emscripten wheel and never will; jax is pure Python but hard-pins jaxlib).
-// None of the three is imported eagerly: every use site is a function-local
-// import, so `import discopt.modeling` loads zero jax and zero highspy modules.
+// highspy and pounce-solver alongside numpy and scipy, and highspy cannot be
+// installed under Pyodide at all (it publishes no emscripten wheel). jax and
+// jaxlib are not dependencies since #1873 (they are the optional discopt[jax]
+// extra, and jaxlib has no emscripten wheel either), but the guard below still
+// checks for them. None of the three is imported eagerly: every use site is a
+// function-local import, so `import discopt.modeling` loads zero jax and zero
+// highspy modules.
 // So the wheel is installed with `deps: false` and the dependencies this page
 // really needs are installed explicitly, in order. That is a deliberate
 // divergence between the browser's dependency contract and the declared one,
@@ -115,18 +117,19 @@ async function installDiscopt() {
   const pounceWheel = await wheelFromManifest('pounce', 'pounce');
   await micropip.install(pounceWheel);
 
-  // See the header: `deps: false` skips jax, jaxlib and highspy, none of which
-  // has an emscripten wheel.
+  // See the header: `deps: false` skips highspy, which has no emscripten wheel.
   //
   // `callKwargs`, NOT `micropip.install(wheel, { deps: false })`. Pyodide maps
   // a trailing JS object to a *positional* argument, so the plain call binds
   // `{deps: false}` to micropip's second parameter (`keep_going`) and the
   // `deps` flag is silently dropped -- the install then tries to resolve the
-  // real dependency list and dies with
+  // real dependency list and dies on highspy. (The error first seen here,
+  // before #1873 made jax optional, was
   //
   //     ValueError: Can't find a pure Python 3 wheel for:
   //     'jaxlib>=0.4', 'highspy>=1.10', 'jax>=0.4'
   //
+  // and with jax now optional it should name only highspy; not re-run since.)
   // Nothing about the call site looks wrong; it just quietly means something
   // else. `callKwargs` passes the object as keyword arguments, which is what
   // was meant.

@@ -31,11 +31,7 @@ feasible point.
 """
 
 import math
-import os
 from pathlib import Path
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
 
 import discopt.modeling as dm
 import numpy as np

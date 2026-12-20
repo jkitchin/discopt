@@ -187,8 +187,6 @@ _ENVELOPE = _TIME_LIMIT * 1.1 + 5.0  # §0.7: T*1.1 + 5 = 10.5 s
 # assertion. It prints "RESULT <wall> <obj> <post_deadline_launches>".
 _CHILD = """
 import os, sys, time
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
 os.environ["DISCOPT_DISABLE_JAX_CACHE"] = "1"
 os.environ["DISCOPT_ROOT_BUDGET_GATE"] = sys.argv[1]
 import discopt.solvers.nlp_pounce as _npounce

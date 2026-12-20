@@ -24,11 +24,6 @@ pre-fix 1.3481 root fallback), stays on the sound side of the oracle optimum
 """
 
 import math
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from pathlib import Path
 
 import discopt.modeling as dm

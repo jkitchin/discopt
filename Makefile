@@ -30,7 +30,7 @@
 #   make test-amp-integration # Run opt-in AMP Alpine/incidence suite
 #   make test-nn             # NN embedding slice (PR-fast)
 #   make test-convexity      # convexity certification slice (PR-fast)
-#   make test-jax            # JAX compiler / relaxation slice (PR-fast)
+#   make test-jax            # optional JAX features slice (PR-fast)
 #   make test-llm            # LLM modules slice (PR-fast)
 #   make lint                # Ruff lint + format check
 #   make hooks               # Install pre-commit hooks
@@ -134,7 +134,7 @@ help:
 	@echo "  make test-amp-integration Run opt-in AMP Alpine/incidence suite"
 	@echo "  make test-nn            NN embedding slice"
 	@echo "  make test-convexity     Convexity certification slice"
-	@echo "  make test-jax           JAX compiler / relaxation slice"
+	@echo "  make test-jax           Optional JAX features slice"
 	@echo "  make test-llm           LLM modules slice"
 	@echo "  make lint               Ruff lint + format check"
 	@echo "  make hooks              Install pre-commit hooks"
@@ -355,17 +355,16 @@ TEST_CONVEXITY := \
     python/tests/test_convexity_soundness.py \
     python/tests/test_convexity_wide_box.py
 
+# The optional JAX features (#1873): the legacy DAG compiler behind the evaluator
+# fallback, the differentiable solve and sparse JAX AD. The list used to name
+# test_envelopes, test_mccormick, test_piecewise_mccormick,
+# test_relaxation_compiler and test_trilinear_exact, which no longer exist, so the
+# target failed; test_mccormick_bounds imports no JAX and runs in the full suite.
 TEST_JAX := \
     python/tests/test_dag_compiler.py \
     python/tests/test_differentiable.py \
-    python/tests/test_envelopes.py \
-    python/tests/test_mccormick.py \
-    python/tests/test_mccormick_bounds.py \
-    python/tests/test_piecewise_mccormick.py \
-    python/tests/test_relaxation_compiler.py \
     python/tests/test_sparse_coo.py \
-    python/tests/test_sparsity.py \
-    python/tests/test_trilinear_exact.py
+    python/tests/test_sparsity.py
 
 TEST_LLM := \
     python/tests/test_llm_modules.py

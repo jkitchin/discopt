@@ -29,11 +29,7 @@ this could be unsound) fails here.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import discopt._relax.obbt as obbt_mod
 import numpy as np

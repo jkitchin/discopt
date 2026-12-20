@@ -156,3 +156,36 @@ def test_native_kernel_time_split_is_consistent(monkeypatch):
         f"jax_time={result.jax_time!r} exceeds python_time={result.python_time!r}; "
         "JAX time is Python time and must be a subset"
     )
+
+
+@pytest.mark.smoke
+def test_native_kernel_exit_log_does_not_label_phase_time_as_jax(monkeypatch, caplog):
+    """The kernel's exit line times the phases around the tree, and calls them that.
+
+    The line used to read ``(rust %.2fs, jax %.2fs of %.2fs wall)``, where "jax" was a
+    phase timer over the seed, verification and polish. Those phases no longer run on
+    JAX (#1873), so a solve logged as spending seconds in "jax" had loaded zero ``jax``
+    modules (kall_circlesrectangles_c1r12, #2701). The injected seed sleep is a lower
+    bound on the around-the-tree figure.
+    """
+    import logging
+    import re
+
+    calls = {"seed": 0, "native": 0}
+    with caplog.at_level(logging.INFO, logger="discopt.solver"):
+        _instrumented_native_solve(monkeypatch, calls=calls)
+    assert calls["native"] == 1 and calls["seed"] >= 1, f"probe did not fire (calls={calls})"
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if "native spatial kernel (#764) exited" in r.getMessage()
+    ]
+    assert len(lines) == 1, lines
+    line = lines[0]
+    assert "jax" not in line.lower(), line
+    m = re.search(r"rust tree ([0-9.]+)s, around the tree ([0-9.]+)s, of ([0-9.]+)s wall", line)
+    assert m is not None, line
+    tree_s, around_s, wall_s = (float(g) for g in m.groups())
+    assert tree_s >= _NATIVE_SLEEP_S - 0.01, line
+    assert around_s >= _SEED_SLEEP_S - 0.01, line
+    assert tree_s + around_s <= wall_s + 0.01, line

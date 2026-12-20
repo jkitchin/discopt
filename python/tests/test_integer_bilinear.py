@@ -22,20 +22,17 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.implied_integer import detect_implied_integers  # noqa: E402
-from discopt._relax.integer_product_reform import (  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax.implied_integer import detect_implied_integers
+from discopt._relax.integer_product_reform import (
     extend_initial_point,
     has_reformulation_work,
     reformulate_integer_bilinear,
 )
-from discopt._relax.term_classifier import classify_nonlinear_terms  # noqa: E402
-from discopt.modeling.core import (  # noqa: E402
+from discopt._relax.term_classifier import classify_nonlinear_terms
+from discopt.modeling.core import (
     BinaryOp,
     Constant,
     IndexExpression,

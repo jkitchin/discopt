@@ -19,14 +19,10 @@ sub-solve, local-branching sub-MIP) hands the enclosing solve its own deadline b
 
 from __future__ import annotations
 
-import os
 import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-from discopt.solver import solve_model_accepted_kwargs  # noqa: E402
+import discopt.modeling as dm
+from discopt.solver import solve_model_accepted_kwargs
 
 _SENTINEL = "_solve_deadline"
 

@@ -25,11 +25,6 @@ Fail-before: on pre-A2 code ``SolveResult(bound=1e30, ...)`` retained ``bound=1e
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import numpy as np
 import pytest
 from discopt.constants import INFEASIBILITY_SENTINEL, SENTINEL_THRESHOLD

@@ -16,9 +16,6 @@ from __future__ import annotations
 import os
 import sys
 
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import discopt
@@ -158,7 +155,7 @@ class TestCutResultToDense:
 # These require the Rust backend (discopt._rust) which provides PyTreeManager.
 
 try:
-    import discopt._rust  # noqa: F401
+    import discopt._rust
 
     _has_rust = True
 except ImportError:

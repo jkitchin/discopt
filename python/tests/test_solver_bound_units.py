@@ -9,11 +9,6 @@ bound <= true box minimum).
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import numpy as np
 import pytest
 from discopt._relax.cutting_planes import CutPool, LinearCut

@@ -10,11 +10,6 @@ global optimum (PSD cuts are valid, so they never remove a feasible point).
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import discopt.modeling.core as dm
 import numpy as np
 import pytest

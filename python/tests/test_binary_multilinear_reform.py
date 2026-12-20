@@ -15,10 +15,7 @@ Soundness gates from the issue:
 """
 
 import itertools
-import os
 import time
-
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import numpy as np
 import pytest

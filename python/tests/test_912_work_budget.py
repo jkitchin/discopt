@@ -22,17 +22,12 @@ These tests pin the two halves of the fix:
 
 from __future__ import annotations
 
-import os
+import time
+from pathlib import Path
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import time  # noqa: E402
-from pathlib import Path  # noqa: E402
-
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._work_budget import EVAL, NLP_SOLVE, WorkBudget  # noqa: E402
+import numpy as np
+import pytest
+from discopt._work_budget import EVAL, NLP_SOLVE, WorkBudget
 
 _NL_DIR = Path(__file__).parent / "data" / "minlplib_nl"
 

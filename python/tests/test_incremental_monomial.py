@@ -9,21 +9,15 @@ and (b) the coverage boundary (spanning root box -> fallback).
 
 from __future__ import annotations
 
-import os
-
+import discopt.modeling as dm
 import numpy as np
 import pytest
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-from discopt._relax.incremental_mccormick import (  # noqa: E402
+from discopt._relax.incremental_mccormick import (
     IncrementalMcCormickLP,
     _monomial_aux_bounds,
     _monomial_rows,
 )
-from discopt._relax.term_classifier import classify_nonlinear_terms  # noqa: E402
+from discopt._relax.term_classifier import classify_nonlinear_terms
 
 
 def _engine(lb, ub, p):

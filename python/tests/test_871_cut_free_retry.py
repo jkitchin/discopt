@@ -37,11 +37,7 @@ from __future__ import annotations
 import os
 
 import pytest
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-from discopt.modeling.core import ObjectiveSense  # noqa: E402
+from discopt.modeling.core import ObjectiveSense
 
 _DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
 
