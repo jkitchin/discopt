@@ -7,11 +7,6 @@ so no network access is needed.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 

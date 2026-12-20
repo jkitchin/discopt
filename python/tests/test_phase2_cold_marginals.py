@@ -27,16 +27,13 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-import scipy.sparse as sp  # noqa: E402
-from discopt._relax.mccormick_lp import MccormickLPRelaxer  # noqa: E402
-from discopt._relax.milp_relaxation import build_milp_relaxation  # noqa: E402
-from discopt.modeling.core import from_nl  # noqa: E402
-from discopt.tightening import fbbt_box  # noqa: E402
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from discopt._relax.mccormick_lp import MccormickLPRelaxer
+from discopt._relax.milp_relaxation import build_milp_relaxation
+from discopt.modeling.core import from_nl
+from discopt.tightening import fbbt_box
 
 _DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
 _INSTANCE = "tanksize"

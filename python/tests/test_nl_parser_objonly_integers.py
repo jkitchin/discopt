@@ -20,13 +20,10 @@ from __future__ import annotations
 import os
 from collections import Counter
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt.modeling.core import VarType  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt.modeling.core import VarType
 
 _DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib")
 _EX1252A_OPT = 128893.741

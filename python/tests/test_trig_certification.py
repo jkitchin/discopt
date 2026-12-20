@@ -31,11 +31,6 @@ minlplib.org and is a follow-on; the periodic family is essentially absent from
 the vendored subset and rare upstream.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import math
 from pathlib import Path
 

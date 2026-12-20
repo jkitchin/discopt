@@ -32,14 +32,9 @@ decline to build, which degraded the engine to the per-node cold build. See
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
-from discopt.modeling.core import _lp_spatial_fallback_enabled  # noqa: E402
+import discopt.modeling as dm
+import pytest
+from discopt.modeling.core import _lp_spatial_fallback_enabled
 
 
 @pytest.fixture

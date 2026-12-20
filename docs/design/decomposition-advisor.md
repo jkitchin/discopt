@@ -796,7 +796,8 @@ graphs of §4.
 - `memory_locality` / `cache_friendliness` — whether blocks fit in cache; block
   size vs cache size. Feeds the GPU/CPU target choice.
 - `gpu_suitability` — many small *dense, identical* blocks (scenarios!) = ideal
-  for batched GPU (discopt already uses JAX/GPU) → PH/DW on GPU. Irregular sparse
+  for batched GPU (discopt has no GPU path today; JAX, the optional `discopt[jax]`
+  extra, is the likely substrate for one) → PH/DW on GPU. Irregular sparse
   blocks = poor GPU fit.
 
 **Convergence quality (predicts: how many iterations?)**
@@ -1329,7 +1330,7 @@ pure per-task function + a deterministic reduce.
 | **Tokio async** | many I/O-bound or heterogeneous subproblem solves (e.g. external solver calls) | subproblems are coarse and call out to HiGHS/IPOPT/BARON |
 | **Ray** | distributed cluster, Python-native, elastic | many blocks, memory exceeds one node, dynamic worker pool (DW column pricing scales elastically) |
 | **MPI** | tightly-coupled HPC, bulk-synchronous | regular, synchronous iterations (nested Benders/SDDP, PH) on a supercomputer |
-| **GPU (JAX vmap/pmap)** | many small **identical** dense blocks | scenarios (PH) or DW subproblems that are isomorphic → batch on GPU; discopt already runs JAX/GPU |
+| **GPU (JAX vmap/pmap)** | many small **identical** dense blocks | scenarios (PH) or DW subproblems that are isomorphic → batch on GPU; discopt has no GPU path yet (JAX is an optional extra) |
 | **Heterogeneous** | CPU master + GPU sub-batch + external MILP | scheduler places each task on its best device |
 
 ### 13.2 Scheduling
@@ -1520,7 +1521,8 @@ At least fifteen publishable directions, roughly ordered by tractability:
     few-shot transfer across problem families.
 16. **GPU-native decomposition.** Which methods (PH, batched DW) map to batched
     linear algebra on GPU, and a cost model for when GPU decomposition beats CPU —
-    directly leveraging discopt's JAX backend.
+    which would need a GPU backend (JAX is the optional extra since #1873; the solve
+    path is CPU-only Rust).
 17. **Decomposition + presolve fixed-point theory.** Prove convergence/quality of
     the iterative presolve↔decompose loop (§11); characterize when iteration helps.
 

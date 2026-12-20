@@ -21,14 +21,9 @@ folds an unresolved child's parent bound — a valid lower bound over the child'
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt._relax.lp_spatial_bb as lpsb  # noqa: E402
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
+import discopt._relax.lp_spatial_bb as lpsb
+import discopt.modeling as dm
+import pytest
 
 
 def _model() -> dm.Model:

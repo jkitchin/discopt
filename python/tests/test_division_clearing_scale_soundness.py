@@ -26,11 +26,6 @@ clearable small denominator triggers it on the production solve path.  The first
 test reproduces exactly that.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import discopt.modeling as dm
 import pytest
 

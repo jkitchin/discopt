@@ -1,6 +1,6 @@
 //! PyO3 bindings for the Expression IR.
 //!
-//! Converts Python `jaxminlp_api.Model` objects to Rust `ModelRepr`,
+//! Converts Python `discopt.modeling.Model` objects to Rust `ModelRepr`,
 //! and exposes evaluation functions for round-trip verification.
 
 use pyo3::prelude::*;

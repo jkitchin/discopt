@@ -6,11 +6,6 @@ reader modules (sklearn, torch, onnx), and the add_predictor convenience API.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import numpy as np
 import pytest
 from discopt.ml.bounds import LayerBounds, propagate_bounds

@@ -42,17 +42,12 @@ and hand back the model they were given.
 
 from __future__ import annotations
 
-import os
+import logging
+import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import logging  # noqa: E402
-import time  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.presolve_deadline import (  # noqa: E402
+import discopt.modeling as dm
+import pytest
+from discopt._relax.presolve_deadline import (
     PresolveDeadline,
     presolve_deadline_enabled,
 )

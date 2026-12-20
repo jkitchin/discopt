@@ -23,15 +23,10 @@ Two layers, both fast:
    integral. Fails-before / passes-after.
 """
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import discopt.solver as S  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
+import discopt.modeling as dm
+import discopt.solver as S
+import numpy as np
+import pytest
 
 
 class _FakeEvaluator:

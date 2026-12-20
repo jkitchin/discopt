@@ -8,11 +8,6 @@ known global optimum, and the model's variable bounds are restored afterwards.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import numpy as np
 import pytest
 
@@ -20,8 +15,8 @@ pytest.importorskip("pounce")
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")
 
-from discopt._relax.nlp_evaluator import NLPEvaluator  # noqa: E402
-from discopt._relax.primal_heuristics import (  # noqa: E402
+from discopt._relax.nlp_evaluator import NLPEvaluator
+from discopt._relax.primal_heuristics import (
     _get_integer_mask,
     _is_integer_feasible,
     diving,
@@ -30,8 +25,8 @@ from discopt._relax.primal_heuristics import (  # noqa: E402
     objective_diving,
     rins,
 )
-from discopt.modeling.core import Model  # noqa: E402
-from discopt.solvers.nlp_backend import get_nlp_solver  # noqa: E402
+from discopt.modeling.core import Model
+from discopt.solvers.nlp_backend import get_nlp_solver
 
 pytestmark = pytest.mark.requires_pounce
 

@@ -131,15 +131,16 @@ await micropip.install.callKwargs(discoptWheelUrl, { deps: false });
 
 `callKwargs` is not decoration. Pyodide binds a trailing JS object to a *positional*
 argument, so `micropip.install(url, { deps: false })` hands the object to micropip's
-second parameter and drops the flag silently — the install then tries to resolve jax and
-dies. The call that looks right is the one that is wrong.
+second parameter and drops the flag silently — the install then tries to resolve
+highspy and dies. The call that looks right is the one that is wrong.
 
-discopt's `[project] dependencies` declare `jax`, `jaxlib` and `highspy` alongside
-numpy, scipy and `pounce-solver`. Three of those cannot be installed under Pyodide:
-`jaxlib` and `highspy` are C++ extension wheels with no emscripten build, and `jax`
-hard-pins `jaxlib`. Every use site is a function-local import, so installing without
-them succeeds and `import discopt.modeling` pulls in none of them, and the wheel goes in
-with `deps: false`.
+discopt's `[project] dependencies` declare `highspy` alongside numpy, scipy and
+`pounce-solver`. `highspy` is a C++ extension wheel with no emscripten build, so it cannot
+be installed under Pyodide. (`jax` and `jaxlib` are not dependencies since #1873; they are
+the optional `discopt[jax]` extra, which this page does not install, and `jaxlib` has no
+emscripten build either.) Every use site of all three is a function-local import, so
+installing without them succeeds and `import discopt.modeling` pulls in none of them, and
+the wheel goes in with `deps: false`.
 
 That is a real divergence between the browser's dependency contract and the declared
 one, so it is checked rather than assumed: immediately after the install, `worker.js`

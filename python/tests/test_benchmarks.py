@@ -1,12 +1,8 @@
 """Tests for discopt.benchmarks performance measurement infrastructure."""
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import json
 import math
+import os
 import tempfile
 
 import pytest

@@ -22,12 +22,12 @@ You are an expert on HiGHS (High-performance Software for Linear Optimization) a
 
 ## Context: discopt Project
 
-You are working within the `discopt` project, a hybrid MINLP solver combining Rust (LP solving, B&B tree management), JAX (automatic differentiation, NLP relaxations, GPU acceleration), and Python orchestration.
+You are working within the `discopt` project, a hybrid MINLP solver combining Rust (LP/MILP simplex, B&B tree management, FBBT/presolve, the POUNCE NLP solver and AD tape), a numpy relaxation layer, and Python orchestration. JAX is an optional extra used only by differentiable-layer features and a legacy evaluator fallback.
 
 ### Key discopt Architecture
 - `python/discopt/modeling/` -- Python modeling API with expression DAG for MINLP formulation
-- `python/discopt/_relax/` -- JAX DAG compiler, McCormick relaxations, NLP evaluator
-- `python/discopt/solvers/` -- HiGHS LP wrapper, cyipopt NLP wrapper
+- `python/discopt/_relax/` -- numpy relaxation layer: McCormick/factorable relaxations, cutting planes, convexity detection (plus the legacy JAX DAG compiler behind the evaluator fallback)
+- `python/discopt/solvers/` -- HiGHS LP/MILP routing, POUNCE and cyipopt NLP wrappers
 - `python/discopt/solver.py` -- Solver orchestrator: end-to-end Model.solve() via B&B
 - `crates/discopt-core/` -- Rust: Expression IR, B&B tree, .nl parser, FBBT/presolve
 - `crates/discopt-python/` -- Rust: PyO3 bindings with zero-copy numpy

@@ -141,7 +141,7 @@ another, and do not have a unified budget.
 | `_relax/problem_classifier.py`          | Top-level problem classification                  |
 | `_relax/sparsity.py`, `sparse_*`        | Sparsity exploitation                             |
 | `_relax/gdp_reformulate.py`             | GDP big-M / hull reformulation                    |
-| `_relax/obbt.py`                        | Python-side OBBT (LP-driven via JAX relaxations)  |
+| `_relax/obbt.py`                        | Python-side OBBT (LP-driven, numpy relaxations)   |
 
 Python preprocessing logic exists but is dispatched ad-hoc from the solver,
 not orchestrated as a pipeline.
@@ -249,9 +249,9 @@ underused in MINLP.
 
 **Dependencies.** A1, A2.
 
-#### B2. Reverse-mode interval AD on JAX DAG (M)
+#### B2. Reverse-mode interval AD on the expression DAG (M)
 
-Mirror of `presolve/fbbt.rs` on the JAX relaxation DAG. Lets Python-side
+Mirror of `presolve/fbbt.rs` on the Python relaxation DAG (numpy; JAX left the solve path in #1873). Lets Python-side
 relaxations participate in bound tightening directly, without bouncing
 through Rust.
 
@@ -440,7 +440,7 @@ package (A3).
   mixed-integer linear programs*, Comput. Chem. Eng. 131. Discusses the
   big-M tightness issue this pass addresses.
 
-**Dependencies.** A3, ideally B2 (interval AD on JAX DAG).
+**Dependencies.** A3, ideally B2 (interval AD on the expression DAG).
 
 ### Track E — Numerics and scaling
 
@@ -595,7 +595,7 @@ correctness suite (per the project-wide invariant).
 
 1. **Where to draw the Rust/Python line for structural detection.** D2 in
    particular could live in either; Rust gives faster iteration on large
-   models, Python is closer to the JAX relaxation compiler that consumes
+   models, Python is closer to the numpy relaxation layer that consumes
    the output. Probably Rust for detection, Python for consumption, with a
    well-defined manifest contract crossing the boundary.
 2. **In-tree presolve cost model.** Naive re-running of FBBT at every node

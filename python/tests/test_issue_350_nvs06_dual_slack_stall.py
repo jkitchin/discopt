@@ -25,11 +25,8 @@ from __future__ import annotations
 import os
 import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
+import discopt.modeling as dm
+import pytest
 
 _DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib")
 _NVS06_OPT = 1.7703125

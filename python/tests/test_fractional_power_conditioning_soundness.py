@@ -27,12 +27,7 @@ Runs fast (relaxation/OBBT only, no full B&B) and is intentionally NOT marked
 regression here.
 """
 
-import os
 import time
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from pathlib import Path
 
 import discopt.modeling as dm

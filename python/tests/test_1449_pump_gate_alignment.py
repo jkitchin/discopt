@@ -32,12 +32,9 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax import primal_heuristics as ph  # noqa: E402
+import numpy as np
+import pytest
+from discopt._relax import primal_heuristics as ph
 
 pytestmark = pytest.mark.unit
 

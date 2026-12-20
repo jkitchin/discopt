@@ -19,11 +19,6 @@ What this file pins:
   integer parameters, array responses) and unknown options are refused loudly.
 """
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import discopt.modeling as dm
 import numpy as np
 import pytest

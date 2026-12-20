@@ -30,11 +30,6 @@ build but four exactly-tight — hence vacuous — rows from the fixed-pattern p
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import itertools
 
 import discopt.modeling as dm

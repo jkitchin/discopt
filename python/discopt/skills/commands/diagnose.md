@@ -111,7 +111,7 @@ inspect the returned `SolveResult`. When the result points to a deeper problem
        validate=False,  # post-solve KKT check -> result.validation_report
    )
    ```
-   (GPU is via `JAX_PLATFORMS`, an env var, not a kwarg.)
+   (There is no GPU option: the solve path is Rust and runs on the CPU.)
 
 4. **Suggest next steps** in priority order (most impactful first).
 
