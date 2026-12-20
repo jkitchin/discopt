@@ -2313,6 +2313,47 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   The panels compared the bundle only all-off against all-on, so one flag that hurts on
   its own could hide inside it; the identical node counts on all 33 MIPLIB-38 instances
   make that unlikely, and each flag keeps its `=0` opt-out.
+- *#2720, fraction-free exact Farkas check (2026-12-20, on `5830123`, Linux, 4 cores).*
+  Contributes to #2720; leaves it open. On the captured `misc05inf` probe the exact
+  check was 6.4 s of an 8.2 s search (4,100 nodes); `py-spy --native` put ~55% of the
+  run in `num_bigint` gcd, shift and subtract, the reduction every `BigRational`
+  operation does (Stein's algorithm: 3.2 us for two 224-bit integers, 0.85 us at 64
+  bits, against 0.16 us for a 224-bit multiply and exact division).
+  `DISCOPT_FARKAS_FRACTION_FREE` (default 1, `=0` opts out, `=check` runs the rational
+  reference beside it and panics on a disagreement) computes the same exact values
+  without that gcd: the elimination over integers (`lp/simplex/exact_ff.rs`: a power of
+  two per equation, unknowns `z = Q x` with `Q` the right-hand sides' lcm, each row
+  divided by its content found with word-sized gcds), and a corrected ray as `Y / den`
+  with `Y` integer, so its exact reduced costs and the row-form final test are dyadic
+  sums. Bound-neutral by construction: same pivot sequence, solutions, verdicts and
+  exported rays. The reference's work caps are bounded from above (past a cap the
+  attempt reruns the reference way, `FarkasFfRerun`: 0 on the probe and ICB runs below), and the
+  route is not taken while a `crate::work` sink is metering, because a heuristic
+  sub-MIP's budget reads the reference's limb count.
+  Probe, two interleaved pairs: exact check 5.3 / 5.6 s -> 1.5 / 1.6 s, wall 6.7 / 7.0 s
+  -> 2.8 / 3.1 s, status, nodes, rescues (1,982) and exported rays (4,028) identical;
+  `=check` passes on it and on a 60 s ICB run of the instance (1,127 attempts on the
+  route). `python -m discopt.mipcc misc05inf` at 120 s, 4 threads, `=0` vs `=1`
+  interleaved, 2 rounds: size 151 in all four, incomplete; uncertified 43 / 42 -> 38 /
+  35; certificates 108 / 109 -> 113 / 116; every answer passes the checker.
+  *Falsified on the way:* (1) "the elimination's O(n^2) scans are the cost": indexing
+  the pivot choice and the rows holding the pivot unknown left the solve time
+  unchanged (~1.4 s before and after; kept, it is the same choice). (2) Bareiss (exact division
+  by the previous pivot, rows that skip a step kept lazily scaled) instead of content
+  division: its entries are minors, which keep every common factor a content division
+  strips (median largest pivot per solve ~2,000 bits); the probe's solves took 1.2 s
+  against 1.0 s. (3) Scaling the unknowns instead of the equations when that totals
+  fewer powers of two (the seven `0.8 = m 2^-52` entries sit on one unknown): basis
+  solves 1.03 -> 1.97 s on the Bareiss prototype, two interleaved pairs; that unknown
+  is in most bases.
+  *What still separates the engines on `misc05inf`* (ICB order alone, 90 s, profile on,
+  single runs): the route takes 412 -> 456 probe solves in the 90 s; HiGHS's ICB order
+  completes after 3,609 (33 s alone), so per probe Rust is still ~20x slower. Of the
+  remaining 40.5 s of exact checking, 24.7 s is in 2,958 attempts inside heuristic
+  sub-MIPs, which stay on the reference route; but a sub-MIP runs to a deterministic
+  work budget, so cheaper arithmetic there would mostly buy more sub-MIP work, not less
+  wall, and changes that budget (a bound-changing panel, not this change). Node LP solves
+  are 33.5 s. The gap is the per-node cost of #2700, as the issue anticipated.
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
