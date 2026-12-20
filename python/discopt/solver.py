@@ -13786,18 +13786,29 @@ def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
         hit: Optional[Model] = cached[1]
         return hit
     result: Optional[Model] = None
+    # #2492: the solve's deadline (published by ``solve_model``; ``None`` outside a
+    # solve) stops the probe's walks. Past it ``WalkDeadlineReached`` propagates
+    # and nothing is cached: an unfinished probe is not an answer.
+    from discopt._relax.presolve_deadline import WalkDeadline
+
+    abort = getattr(model, "_solve_deadline", None)
+    walk = WalkDeadline(abort)
+    walk.check()
     # #2487: nonlinear terms of unary-defined discrete columns are tabulated as
     # polynomials in their binaries first; the substituted model is used only if
     # the multilinear pass then makes it a pure MILP.
     source = model
     if has_finite_domain_work(model):
         source = _get_transformation("discrete.finite_domain").apply(model)
-    reformed = _get_transformation("binary.multilinear").apply(source)
+        walk.check()
+    reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
     if reformed is not source:
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
         from discopt._relax.term_classifier import classify_nonlinear_terms
 
-        nl = classify_nonlinear_terms(reformed)
+        walk.check()
+        nl = classify_nonlinear_terms(reformed, abort_deadline=abort)
+        walk.check()
         pure_milp = not (
             nl.bilinear
             or nl.trilinear
@@ -14007,10 +14018,20 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     if _convex_route_exact_milp_first_enabled():
         from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
         from discopt._relax.finite_domain_substitution import has_finite_domain_work
+        from discopt._relax.presolve_deadline import WalkDeadlineReached
 
-        if (
-            has_binary_multilinear_work(model) or has_finite_domain_work(model)
-        ) and _exact_binary_multilinear_milp(model) is not None:
+        try:
+            exact = (
+                has_binary_multilinear_work(model) or has_finite_domain_work(model)
+            ) and _exact_binary_multilinear_milp(model) is not None
+        except WalkDeadlineReached:
+            return (
+                None,
+                "not routed: the time limit ran out in the exact pure-MILP probe "
+                "(binary multilinear, #187)",
+                {},
+            )
+        if exact:
             return (
                 None,
                 "not routed: the model has an exact pure-MILP linearization (binary "
@@ -19103,7 +19124,10 @@ def _lp_dive_scoped(
     model._solve_deadline = deadline
     _role1 = _ROLE1_DEADLINE.set(deadline)
     try:
-        r = _H.lp_dive(model, time_limit=budget, stop=stop, threads=threads, **dive_kw)
+        # The time left to the published deadline, not ``budget`` again: the call
+        # starts after the deep-recursion worker and the context copy (#2492).
+        left = max(0.0, deadline - time.perf_counter())
+        r = _H.lp_dive(model, time_limit=left, stop=stop, threads=threads, **dive_kw)
     except Exception as exc:  # noqa: BLE001 - logged at WARNING; the solve continues
         logger.warning("lp_dive (#2491) raised %s: %s", type(exc).__name__, exc)
         return None
@@ -23317,7 +23341,19 @@ def solve_model(
         and _presolve_deadline.afford("binary_multilinear")
         and (has_binary_multilinear_work(model) or has_finite_domain_work(model))
     ):
-        _bml = _exact_binary_multilinear_milp(model)
+        from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+        try:
+            _bml = _exact_binary_multilinear_milp(model)
+        except WalkDeadlineReached:
+            # #2492: an unfinished probe adopts nothing (the pass is optional;
+            # skipping it only weakens structure recognition, as ``afford`` does).
+            _presolve_deadline.record_abandoned("binary_multilinear")
+            logger.info(
+                "binary-multilinear linearization: the time limit ran out in the "
+                "exact pure-MILP probe; not adopted"
+            )
+            _bml = None
         if _bml is not None:
             logger.info(
                 "binary-multilinear linearization: exact pure-MILP "

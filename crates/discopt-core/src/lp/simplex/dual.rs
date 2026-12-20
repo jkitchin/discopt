@@ -208,7 +208,7 @@ pub(super) const SIMPLEX_UPDATE_LIMIT: usize = 5000;
 /// e.g. a fixed interval of 56, 64 or 100, lost swath1 too), and the basis-guided
 /// projection retry (`DISCOPT_NS_PROJECT_BASIS`) fixed it. On that base: MIPLIB
 /// population certified 21 -> 22, MIPLIB-38 32 -> 33, MINLP corpus 60 -> 60, no
-/// soundness problem. The panels are in `docs/dev/performance-plan.md` §184 and the
+/// soundness problem. The panels are in `docs/dev/performance-plan.md` §185 and the
 /// flag audit row.
 ///
 /// Path-changing (the refactorization points reseed `x_B` and the duals exactly), so
