@@ -504,8 +504,14 @@ def rerun_with_env(request, env: dict) -> bool:
     return True
 
 
-#: The opt-out basis factorization (``DISCOPT_LU_ENGINE``, default ``hfactor``).
-LU_FERAL = {"DISCOPT_LU_ENGINE": "feral"}
+#: The opt-out basis factorization (``DISCOPT_LU_ENGINE``, default ``hfactor``), with
+#: feral's ``Markowitz`` pivot order (``DISCOPT_LU_PIVOTING=markowitz``). Every premise
+#: these reruns pin (an LP that breaks down, a retry that fires) was measured on that
+#: order; #2708 made ``MarkowitzSuhl`` the default, whose different pivot order decides
+#: some of those LPs outright (measured: the hda root LP certifies -7062.85 without the
+#: row filter; the vendored nvs05 node LP certifies its optimum 5.470728 on the plain
+#: engine), so the path the test is about is no longer taken.
+LU_FERAL = {"DISCOPT_LU_ENGINE": "feral", "DISCOPT_LU_PIVOTING": "markowitz"}
 
 #: Devex dual pricing, the default before 2026-12-02 (``DISCOPT_LP_DUAL_DSE=0``).
 #: DSE (``choose``) takes a different pivot path, so a premise measured on Devex's
