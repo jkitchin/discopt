@@ -24883,3 +24883,20 @@ edgecross10-050, graphpart_clique-30, graphpart_3pm-0344, maxcsp; open edgecross
 2,095 nodes). With sub-MIPs off (`DISCOPT_MILP_SUBMIP=0`) edgecross20-040 certifies at
 about 20 s in 209 nodes, so its gap is sub-MIP cost; tls5 with the optimum given as a
 cutoff still takes 58.7 s and 2,866 nodes, so its gap is node throughput and tree size.
+
+**Sub-MIPs run to their budget; what they cost is how hard they are.** Two more levers,
+both default OFF and neutral (8 instances, 2 interleaved reps, 30 s, same verdicts):
+`DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE` (no legacy repair dive at a sub-MIP root, as in
+HiGHS) skipped 4 dives on edgecross20-040, about 0.6 s, and total sub-MIP time stayed at
+9.9-10.0 s: the time moved into the sub-MIPs' own search. `DISCOPT_HIGHS_HEUR_TIME_CHARGE`
+(the effort gate reads a RENS/RINS call at its wall time in search LP iterations) raised
+the charge once in 7 checks, all allowed, because the expensive calls are the root RENS
+and nested sub-MIPs. The measurement that locates the gap (`DISCOPT_MILP_PRESOLVE_LOG`,
+`DISCOPT_RENS_TRACE`, HiGHS `HS_SUB_TRACE`): HiGHS's root RENS on edgecross20-040 fixes
+30.4% and its presolve leaves 705 columns; the sub-MIP solves in 1 node and 67 LP
+iterations. Ours at 30.5% presolves 4,544x1,091 to 3,431x875 (193 columns fixed) and runs
+8 nodes, 3,588 iterations, bound 49 against a cutoff of 73, plus 5 nested RENS/RINS
+(3.3 s). Its first attempt at 60.3% presolves to 1,390x335 and is infeasible in 0.05 s, as
+HiGHS's sub-MIPs are. Next for edgecross20-040: why the same fixing rate leaves 875
+columns after our presolve and 705 after HiGHS's (the dive's propagated fixings, or the
+sub-MIP presolve's reductions), which decides whether the sub-MIP is a 1-node solve.

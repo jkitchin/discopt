@@ -1781,6 +1781,9 @@ pub(super) struct HighsEnv<'a, 'b> {
     queue_pruned: f64,
     /// The search's `(treeweight, nleaves, nodes)` at the last node processed.
     progress: (f64, i64, i64),
+    /// When the search started, and this depth's heuristic seconds then
+    /// (`DISCOPT_HIGHS_HEUR_TIME_CHARGE`).
+    search_t0: (std::time::Instant, f64),
     /// Consecutive stall installs (`numStallNodes`).
     stall_nodes: usize,
     /// Strict improvements adopted (`numImprovingSols`).
@@ -3695,7 +3698,22 @@ impl SearchEnv for HighsEnv<'_, '_> {
         if !self.lim.heur_effort {
             return true;
         }
-        let heur = super::heur_lp_iters_here();
+        let mut heur = super::heur_lp_iters_here();
+        if super::heur_time_charge_enabled() {
+            // The heuristics' wall time in this search's own LP iterations: the search
+            // spent `nonheur_s` on `iters` node and strong-branching LP iterations, so
+            // a heuristic second is `iters / nonheur_s` of them.
+            let (t0, h0) = self.search_t0;
+            let hs = super::heur_secs_here();
+            let nonheur_s = t0.elapsed().as_secs_f64() - (hs - h0);
+            let iters = (self.eval.lp_iters + self.eval.sb_iters) as f64;
+            if let Some(eq) = super::heur_time_equivalent(hs, nonheur_s, iters) {
+                if eq > heur {
+                    crate::profile::incr(crate::profile::Ctr::HeurTimeChargeRaised);
+                    heur = eq;
+                }
+            }
+        }
         let st = crate::bnb::highs_search::heur_effort::EffortState {
             submip: self.lim.submip,
             heuristic_lp_iterations: heur,
@@ -3893,6 +3911,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             refp,
             queue_pruned: 0.0,
             progress: (0.0, 0, 0),
+            search_t0: (std::time::Instant::now(), super::heur_secs_here()),
             stall_nodes: 0,
             improving_sols: 0,
             conf: None,

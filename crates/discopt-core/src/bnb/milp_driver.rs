@@ -4836,6 +4836,34 @@ struct DiveState {
     fixtolpsol: bool,
 }
 
+/// `DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE` (#2674): a heuristic sub-MIP's root skips the
+/// legacy continuous-repair dive ([`try_dive_repair`]). HiGHS's sub-MIP root runs
+/// randomized rounding, shifting, the root reduced-cost heuristic and RENS
+/// (`evaluateRootNode`), and no repair dive; the dive is this driver's own first-point
+/// heuristic for weak big-M relaxations at the top level. On edgecross20-040 (30 s) it
+/// ran 5 times for 1.47 s, inside a sub-MIP time of 9.9 s. Primal only: a sub-MIP issues
+/// no certificate. Never consulted outside a sub-MIP. Default OFF pending its panel;
+/// garbage is refused.
+fn submip_no_repair_dive_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SUBMIP_NO_REPAIR_DIVE_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE") {
+            Err(_) => false,
+            Ok(v) => parse_switch("DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE", &v),
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`submip_no_repair_dive_enabled`].
+    static SUBMIP_NO_REPAIR_DIVE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `DISCOPT_HIGHS_RINS_FIX_RESET` (#2674): every step of a RINS dive starts in the
 /// RINS neighbourhood again, as HiGHS's does: `RINS` declares `bool fixtolpsol = true;`
 /// inside its `while (true)` dive loop (`HighsPrimalHeuristics.cpp` 1.16.1), so a step
@@ -4846,7 +4874,8 @@ struct DiveState {
 /// later step fixed a handful of fractional columns where HiGHS's fixed every agreeing
 /// one: on edgecross20-040 (30 s) our first RINS dive used 26 LPs and 2,219 iterations
 /// where HiGHS's used 490 iterations. Primal only (which neighbourhood a heuristic
-/// searches); never a bound. `=0` keeps the old dive; garbage is refused.
+/// searches); never a bound. Default OFF (measured harmful on the #2674 panel); `=1`
+/// opts in; garbage is refused.
 fn rins_fix_reset_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = RINS_FIX_RESET_TEST.with(|c| c.get()) {
@@ -5307,6 +5336,7 @@ fn try_rens_highs(
     crate::profile::incr(crate::profile::Ctr::SubMipRensRun);
     // HiGHS charges the dive's LP iterations to the caller's heuristic count on every
     // way out of RENS/RINS ([`DiveIterCharge`]).
+    let _time = HeurTimeCharge(t0);
     let dive_iters = std::cell::Cell::new(0usize);
     let _charge = DiveIterCharge(&dive_iters);
     let (mut l, mut u) = (cut.l.clone(), cut.u.clone());
@@ -6050,6 +6080,9 @@ thread_local! {
     /// HiGHS's `heuristic_lp_iterations` per driver depth: the sub-MIP iterations a
     /// solve at that depth has spent on heuristics ([`charge_sub_mip`]).
     static HEUR_LP_ITERS: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Wall seconds spent in RENS/RINS calls (dive, sub-MIP and anything nested) per
+    /// driver depth ([`HeurTimeCharge`], `DISCOPT_HIGHS_HEUR_TIME_CHARGE`).
+    static HEUR_SECS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
     /// HiGHS's heuristic fixing-rate observations per driver depth
     /// ([`target_fixing_rate_here`]).
     /// Nodes of finished nested sub-MIPs owed to the sub-MIP at each driver depth
@@ -6507,6 +6540,67 @@ fn charge_heur_lp_iters(k: i64) {
     });
 }
 
+/// `DISCOPT_HIGHS_HEUR_TIME_CHARGE` (#2674): HiGHS's heuristic effort gate
+/// (`moreHeuristicsAllowed`: heuristic LP iterations against a share of all LP
+/// iterations) reads a RENS/RINS call at its wall-clock cost, converted to the
+/// search's own node LP iterations, whenever that exceeds the iterations charged.
+/// The gate's units assume a heuristic LP iteration costs what a node LP iteration
+/// does, which holds in HiGHS; ours do not: a heuristic sub-MIP's iteration carries
+/// its root separation, presolve, LU work and nested sub-MIPs. On edgecross20-040 (30 s)
+/// one RENS sub-MIP charged 3,588 iterations for 3.2 s, about 12,700 node-LP iterations
+/// of that search's time, and the 16 sub-MIPs took 9.9 s (33% of the solve) under a
+/// gate meant to hold heuristics near 5%. The gate's formula is unchanged; only the
+/// charge is read in time-consistent units. Primal only: it decides whether a
+/// heuristic runs, never a bound. Default OFF pending its panel; garbage is refused.
+fn heur_time_charge_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = HEUR_TIME_CHARGE_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_HEUR_TIME_CHARGE") {
+        Err(_) => false,
+        Ok(v) => parse_switch("DISCOPT_HIGHS_HEUR_TIME_CHARGE", &v),
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`heur_time_charge_enabled`].
+    static HEUR_TIME_CHARGE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Heuristic seconds `heur_s` in LP iterations of a search that spent `nonheur_s`
+/// seconds on `iters` iterations of its own. `None` until the search has enough of
+/// both (0.05 s and 100 iterations) to give a rate.
+fn heur_time_equivalent(heur_s: f64, nonheur_s: f64, iters: f64) -> Option<i64> {
+    (nonheur_s >= 0.05 && iters >= 100.0 && heur_s.is_finite() && heur_s >= 0.0)
+        .then(|| (heur_s * iters / nonheur_s).round() as i64)
+}
+
+/// This driver depth's heuristic seconds ([`HEUR_SECS`]).
+fn heur_secs_here() -> f64 {
+    let d = MILP_DEPTH.with(|x| x.get()) as usize;
+    HEUR_SECS.with(|v| v.borrow().get(d).copied().unwrap_or(0.0))
+}
+
+/// Adds the wall time of a RENS/RINS call to its caller's depth when it returns.
+struct HeurTimeCharge(std::time::Instant);
+
+impl Drop for HeurTimeCharge {
+    fn drop(&mut self) {
+        let dt = self.0.elapsed().as_secs_f64();
+        let d = MILP_DEPTH.with(|x| x.get()) as usize;
+        HEUR_SECS.with(|v| {
+            let mut v = v.borrow_mut();
+            if v.len() <= d {
+                v.resize(d + 1, 0.0);
+            }
+            v[d] += dt;
+        });
+    }
+}
+
 /// Charges a RENS/RINS dive's LP iterations to the caller's heuristic count when the
 /// heuristic returns, whichever way it returns ([`dive_iter_charge_enabled`]).
 struct DiveIterCharge<'a>(&'a std::cell::Cell<usize>);
@@ -6783,6 +6877,13 @@ fn reset_heur_lp_iters_here() {
             v.resize(d + 1, 0);
         }
         v[d] = 0;
+    });
+    HEUR_SECS.with(|v| {
+        let mut v = v.borrow_mut();
+        if v.len() <= d {
+            v.resize(d + 1, 0.0);
+        }
+        v[d] = 0.0;
     });
     let _ = take_sub_node_charge_here();
 }
@@ -14740,7 +14841,11 @@ fn solve_node(
                 // Sound at any node: the dive fixes within `[lb_k, ub_k]`, a
                 // restriction of the root box, so any point it returns is feasible
                 // for the model — and `inject_incumbent` re-validates it besides.
-                if out.incumbent.is_none() && (is_root || dive_slot) {
+                let skip_repair = in_sub_mip() && submip_no_repair_dive_enabled();
+                if skip_repair && out.incumbent.is_none() && (is_root || dive_slot) {
+                    crate::profile::incr(crate::profile::Ctr::SubMipRepairDiveSkipped);
+                }
+                if out.incumbent.is_none() && (is_root || dive_slot) && !skip_repair {
                     let _t = crate::profile::Timer::new(crate::profile::Phase::DiveRepair);
                     let improve = ctx.improve_dive && !is_root;
                     let mut piv = 0usize;
@@ -22998,6 +23103,96 @@ mod tests {
         }
         assert!(kept >= 20, "only {kept} problems compared");
         assert!(cut_off >= 10, "the root cutoff fired on only {cut_off}");
+    }
+
+    /// `DISCOPT_HIGHS_HEUR_TIME_CHARGE` (#2674): heuristic seconds become search LP
+    /// iterations at the search's own rate, only once that rate is measured, and the
+    /// RENS/RINS guard records its call's wall time at the caller's depth.
+    #[test]
+    fn heuristic_time_is_charged_in_search_iterations_2674() {
+        assert_eq!(heur_time_equivalent(1.0, 2.0, 8000.0), Some(4000));
+        assert_eq!(heur_time_equivalent(0.0, 2.0, 8000.0), Some(0));
+        assert_eq!(heur_time_equivalent(1.0, 0.01, 8000.0), None, "no rate yet");
+        assert_eq!(heur_time_equivalent(1.0, 2.0, 10.0), None, "no rate yet");
+        assert_eq!(heur_time_equivalent(f64::NAN, 2.0, 8000.0), None);
+        let (_d, _) = MilpDepthGuard::enter();
+        reset_heur_lp_iters_here();
+        assert_eq!(heur_secs_here(), 0.0);
+        {
+            let _t = HeurTimeCharge(std::time::Instant::now());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let t = heur_secs_here();
+        assert!(t >= 0.019 && t < 5.0, "{t}");
+        reset_heur_lp_iters_here();
+        assert_eq!(heur_secs_here(), 0.0);
+        HEUR_TIME_CHARGE_TEST.with(|c| c.set(Some(true)));
+        assert!(heur_time_charge_enabled());
+        HEUR_TIME_CHARGE_TEST.with(|c| c.set(None));
+    }
+
+    /// `DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE` (#2674): inside a sub-MIP the root's repair
+    /// dive is skipped with the flag on (counted), never outside one, and the answer is
+    /// the same. Fails before the flag: the counter does not exist.
+    #[test]
+    fn sub_mip_root_skips_the_repair_dive_2674() {
+        let _g = crate::profile::test_guard();
+        let mut seed = 26741u64;
+        let (mut skipped, mut compared) = (0u64, 0usize);
+        // Equality rows through a known integral point (slacks fixed at 0), where
+        // rounding the LP point rarely lands on a row, and the pre-root heuristics
+        // pinned off, so the root reaches the repair dive with no incumbent.
+        let prev = set_pre_root_heur_override(None, Some(false));
+        for t in 0..40u64 {
+            let (a, m, n, ns, _, c, l, mut u) = random_milp_2674(&mut seed);
+            let x0: Vec<f64> = (0..ns)
+                .map(|j| ((t + j as u64) % (u[j] as u64 + 1)) as f64)
+                .collect();
+            let b: Vec<f64> = (0..m)
+                .map(|i| (0..ns).map(|j| a[i * n + j] * x0[j]).sum())
+                .collect();
+            for v in u.iter_mut().skip(ns) {
+                *v = 0.0;
+            }
+            let lp = LpView {
+                a: &a,
+                m,
+                n,
+                c: &c,
+                l: &l,
+                u: &u,
+            };
+            let o = opts(ns, (0..ns).collect());
+            let plain = solve_milp(&lp, &b, 0.0, &o);
+            let run = |sub: bool, on: bool| {
+                SUBMIP_NO_REPAIR_DIVE_TEST.with(|c| c.set(Some(on)));
+                crate::profile::set_enabled(true);
+                crate::profile::reset();
+                let r = {
+                    let (_d, _) = MilpDepthGuard::enter();
+                    let _n = sub.then(SubMipNest::enter);
+                    solve_milp(&lp, &b, 0.0, &o)
+                };
+                let k = crate::profile::counter(crate::profile::Ctr::SubMipRepairDiveSkipped);
+                crate::profile::set_enabled(false);
+                SUBMIP_NO_REPAIR_DIVE_TEST.with(|c| c.set(None));
+                (r, k)
+            };
+            let (on, k_on) = run(true, true);
+            let (_, k_off) = run(true, false);
+            let (_, k_top) = run(false, true);
+            assert_eq!(k_off, 0, "skipped with the flag off");
+            assert_eq!(k_top, 0, "skipped outside a sub-MIP");
+            skipped += k_on;
+            if plain.status == MilpStatus::Optimal {
+                assert_eq!(on.status, MilpStatus::Optimal, "{on:?}");
+                assert!((on.obj - plain.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()));
+                compared += 1;
+            }
+        }
+        set_pre_root_heur_override(prev.0, prev.1);
+        assert!(compared >= 20, "only {compared} compared");
+        assert!(skipped >= 1, "the skip never fired");
     }
 
     /// `DISCOPT_HIGHS_DIVE_ITER_CHARGE` (#2674): a RENS/RINS dive's LP iterations are

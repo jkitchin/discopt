@@ -602,6 +602,12 @@ counters!(
     SubMipBasisTransfer,
     SubMipBasisTransferRefused,
     SubMipBasisTransferUsed,
+    // Sub-MIP roots that skipped the legacy repair dive
+    // (`DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE`, #2674).
+    SubMipRepairDiveSkipped,
+    // Effort-gate checks whose heuristic count was raised to the heuristics' wall time
+    // in search LP iterations (`DISCOPT_HIGHS_HEUR_TIME_CHARGE`, #2674).
+    HeurTimeChargeRaised,
     // Heuristic sub-MIPs whose presolve/reduced infeasible verdict was taken as the
     // sub-MIP's answer instead of re-decided on the original
     // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).
