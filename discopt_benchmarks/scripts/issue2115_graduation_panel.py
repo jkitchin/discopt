@@ -146,6 +146,16 @@ _FLAGS = {
         "leak": lambda off: off["LpStdEquilRetryAttempts"],
         "show": ("LpStdEquilRetryAttempts", "LpStdEquilRetryDecided"),
     },
+    # #2684: dominated duplicate columns of a presolved HiGHS ``solve_lp_std`` pass are
+    # fixed and priced (``lp_duplicate_columns.DUP_COLS_STATS``, Python-side).
+    # `LpDupColsReduced` ON is where it ran; `LpDupColsLifted` counts answers it
+    # returned (priced out and lifted); any reduction OFF is a leak.
+    "DISCOPT_LP_DUPLICATE_COLUMNS": {
+        "fired": lambda off, on: on["LpDupColsLifted"],
+        "ran": lambda off, on: on["LpDupColsReduced"] > 0,
+        "leak": lambda off: off["LpDupColsReduced"],
+        "show": ("LpDupColsReduced", "LpDupColsLifted"),
+    },
     # #2236: a cold primal solve refused by the final audit on a bounds excursion is
     # re-optimized warm by the dual from the refused basis (``DISCOPT_LP_PRIMAL_DUAL_CLEANUP``,
     # `lp/simplex/primal.rs` + `dual.rs::bounds_refusal_dual_cleanup`). Only a rescue
@@ -369,6 +379,10 @@ _CTRS = (
     "LogicalDualColdSkippedRepeat",
     "LpStdEquilRetryAttempts",
     "LpStdEquilRetryDecided",
+    # DISCOPT_LP_DUPLICATE_COLUMNS.
+    "LpDupColsCalls",
+    "LpDupColsReduced",
+    "LpDupColsLifted",
 )
 _FLAG = "DISCOPT_NS_PROJECT"  # set from --flag in main()
 
@@ -409,6 +423,12 @@ _ers = getattr(_lse, "RUST_EQUIL_RETRY_STATS", None)
 if _ers is not None:
     ctrs["LpStdEquilRetryAttempts"] = _ers["attempts"]
     ctrs["LpStdEquilRetryDecided"] = _ers["decided"]
+import discopt.solvers.lp_duplicate_columns as _ldc
+_dcs = getattr(_ldc, "DUP_COLS_STATS", None)
+if _dcs is not None:
+    ctrs["LpDupColsCalls"] = _dcs["calls"]
+    ctrs["LpDupColsReduced"] = _dcs["reduced"]
+    ctrs["LpDupColsLifted"] = _dcs["lifted"]
 
 verified = None
 if res.x:

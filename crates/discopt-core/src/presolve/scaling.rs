@@ -79,7 +79,7 @@
 //! `HashMap` iteration on the hot path.
 
 use super::polynomial::{try_polynomial_budgeted, PolyBudget, PolyBudgetedError};
-use crate::expr::ModelRepr;
+use crate::expr::{index_spec_collect_flat, ExprId, ExprNode, ModelRepr};
 
 /// Expansion units (monomials created by multiplying two non-constant
 /// polynomials) one row may spend before it is abstained on. A row that can
@@ -110,7 +110,8 @@ pub struct ScalingStats {
     /// scaling.
     pub worst_col_dynamic_range: f64,
     /// Index of the constraint attaining `worst_row_dynamic_range`,
-    /// and of the variable attaining `worst_col_dynamic_range`.
+    /// and the flat column (`VarInfo::offset + element`) attaining
+    /// `worst_col_dynamic_range`.
     /// `None` when no linear row (resp. column) was sampled.
     ///
     /// The ranges alone say "something in this model is badly scaled"
@@ -133,16 +134,47 @@ pub struct ScalingFactors {
     /// One scale per constraint. Identity (`1.0`) for non-linear or
     /// empty rows.
     pub row_scales: Vec<f64>,
-    /// One scale per variable block. Identity (`1.0`) for variables
-    /// that appear in no linear constraint.
+    /// One scale per flat (scalar) variable, indexed like `VarInfo::offset`.
+    /// Identity (`1.0`) for variables that appear in no linear constraint.
     pub col_scales: Vec<f64>,
+}
+
+/// Flat column of a degree-1 leaf: `offset` of a size-1 variable, or
+/// `offset + element` of an `Index` selecting exactly one element. `None`
+/// for anything else (the row then contributes nothing for that term).
+fn flat_column(model: &ModelRepr, leaf: ExprId) -> Option<usize> {
+    match model.arena.get(leaf) {
+        ExprNode::Variable { index, size, .. } if *size == 1 => {
+            model.variables.get(*index).map(|v| v.offset)
+        }
+        ExprNode::Index { base, index } => match model.arena.get(*base) {
+            ExprNode::Variable { index: block, .. } => {
+                let v = model.variables.get(*block)?;
+                match index_spec_collect_flat(index, &v.shape).as_slice() {
+                    [e] if *e < v.size => Some(v.offset + *e),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Compute equilibration factors. Pure function; does not mutate the
 /// model. Returns the factors and a `ScalingStats` summary.
 pub fn compute_equilibration(model: &ModelRepr) -> (ScalingFactors, ScalingStats) {
     let n_rows = model.constraints.len();
-    let n_cols = model.variables.len();
+    // Columns are *flat* scalar variables (`VarInfo::offset + element`), not
+    // variable blocks. Keying by block pooled every element of a vector
+    // variable into one column, so two well-scaled elements could report a
+    // spurious range (1e-4 on x[0] and 1e4 on x[2] read as 1e8 for `x`).
+    let n_cols = model
+        .variables
+        .iter()
+        .map(|v| v.offset + v.size)
+        .max()
+        .unwrap_or(0);
     let mut row_max = vec![0.0_f64; n_rows];
     let mut row_min = vec![f64::INFINITY; n_rows];
     let mut col_max = vec![0.0_f64; n_cols];
@@ -157,6 +189,7 @@ pub fn compute_equilibration(model: &ModelRepr) -> (ScalingFactors, ScalingStats
         .saturating_add(LINEAR_BASE);
     let mut pass_linear = row_linear.saturating_mul(4);
     let mut pass_expansion = MODEL_EXPANSION_BUDGET;
+    let mut entries: Vec<(usize, f64)> = Vec::new();
 
     for (i, c) in model.constraints.iter().enumerate() {
         let budget = PolyBudget {
@@ -177,22 +210,29 @@ pub fn compute_equilibration(model: &ModelRepr) -> (ScalingFactors, ScalingStats
         if poly.max_total_degree() > 1 {
             continue;
         }
-        let mut any = false;
+        // Merge the row's entries per flat column first: two distinct leaf
+        // nodes can select the same scalar (a bare size-1 `Variable` and an
+        // `Index` of it), and the matrix entry is their sum.
+        entries.clear();
         for m in &poly.monomials {
             if m.factors.len() != 1 || m.factors[0].1 != 1 {
                 continue;
             }
-            let leaf = m.factors[0].0;
-            // Resolve leaf to a column index via Variable.index.
-            let col = match model.arena.get(leaf) {
-                crate::expr::ExprNode::Variable { index, .. } => *index,
-                crate::expr::ExprNode::Index { base, .. } => match model.arena.get(*base) {
-                    crate::expr::ExprNode::Variable { index, .. } => *index,
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            let a = m.coeff.abs();
+            if let Some(col) = flat_column(model, m.factors[0].0) {
+                entries.push((col, m.coeff));
+            }
+        }
+        entries.sort_by_key(|e| e.0);
+        let mut any = false;
+        let mut k = 0;
+        while k < entries.len() {
+            let col = entries[k].0;
+            let mut coeff = 0.0;
+            while k < entries.len() && entries[k].0 == col {
+                coeff += entries[k].1;
+                k += 1;
+            }
+            let a = coeff.abs();
             if a <= 1e-15 {
                 continue;
             }
@@ -412,6 +452,89 @@ mod tests {
         let (f, s) = compute_equilibration(&model);
         assert_eq!(f.row_scales[0], 1.0);
         assert_eq!(s.linear_rows_sampled, 0);
+    }
+
+    /// Columns are flat scalars, not variable blocks. `x` has three elements;
+    /// x[0] carries only 1e-4 and x[2] only 1e4, so every column spans 1 and
+    /// the worst column is 1. Keyed by block, the three were pooled into one
+    /// column spanning 1e8. `y` is a scalar block after `x` (offset 3), and a
+    /// bare `Variable` node and an `Index` of the same element in one row are
+    /// merged into one matrix entry (2 * x[1] + x[1] is a 3, not a 2 and a 1).
+    #[test]
+    fn vector_elements_are_separate_flat_columns() {
+        use crate::expr::IndexSpec;
+        let mut arena = ExprArena::new();
+        let xv = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 3,
+            shape: vec![3],
+        });
+        let xe: Vec<ExprId> = (0..3)
+            .map(|k| {
+                arena.add(ExprNode::Index {
+                    base: xv,
+                    index: IndexSpec::Scalar(k),
+                })
+            })
+            .collect();
+        let x1_tuple = arena.add(ExprNode::Index {
+            base: xv,
+            index: IndexSpec::Tuple(vec![1]),
+        });
+        let y = scalar_var(&mut arena, "y", 1);
+        // row 0: 1e-4 x[0] + 2 x[1] + 1 x[1] (via a second node) -> x[1] = 3
+        let row0 = {
+            let a = lin(&mut arena, 1e-4, xe[0]);
+            let b = lin(&mut arena, 2.0, xe[1]);
+            let c = lin(&mut arena, 1.0, x1_tuple);
+            let ab = add(&mut arena, a, b);
+            add(&mut arena, ab, c)
+        };
+        // row 1: 3 x[1] + 1e4 x[2] + 5 y
+        let row1 = {
+            let a = lin(&mut arena, 3.0, xe[1]);
+            let b = lin(&mut arena, 1e4, xe[2]);
+            let c = lin(&mut arena, 5.0, y);
+            let ab = add(&mut arena, a, b);
+            add(&mut arena, ab, c)
+        };
+        let mut x_info = vinfo("x", 0);
+        x_info.size = 3;
+        x_info.shape = vec![3];
+        x_info.lb = vec![0.0; 3];
+        x_info.ub = vec![1.0; 3];
+        let model = ModelRepr {
+            arena,
+            objective: y,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![
+                ConstraintRepr {
+                    body: row0,
+                    sense: ConstraintSense::Le,
+                    rhs: 1.0,
+                    name: None,
+                },
+                ConstraintRepr {
+                    body: row1,
+                    sense: ConstraintSense::Le,
+                    rhs: 1.0,
+                    name: None,
+                },
+            ],
+            variables: vec![x_info, vinfo("y", 3)],
+            n_vars: 4,
+        };
+        let (f, s) = compute_equilibration(&model);
+        assert_eq!(f.col_scales.len(), 4, "one scale per flat column");
+        assert_eq!(s.worst_col_dynamic_range, 1.0);
+        // x[1] is 3 in both rows (merged in row 0): its scale is 1/3.
+        assert!((f.col_scales[1] - 1.0 / 3.0).abs() < 1e-12);
+        assert!((f.col_scales[0] - 1e4).abs() < 1e-6);
+        assert!((f.col_scales[2] - 1e-4).abs() < 1e-16);
+        assert!((f.col_scales[3] - 0.2).abs() < 1e-12);
+        // Row 0 spans 3 / 1e-4 = 3e4 (a 2 and a 1 unmerged would read 2e4).
+        assert!((s.worst_row_dynamic_range - 3e4).abs() < 1e-6);
     }
 
     /// The worst row/column must be *identifiable*, not just measurable.

@@ -1126,7 +1126,8 @@ impl PyModelRepr {
     ///
     /// Returns a dict with `linear_rows_sampled`, `worst_row_dynamic_range`,
     /// `worst_col_dynamic_range`, `worst_row_index`, `worst_col_index`,
-    /// `worst_row_name`, `worst_col_name`. The two ranges are the
+    /// `worst_row_name`, `worst_col_name` (`worst_col_index` is a flat column;
+    /// its name carries the element, `x[2]`). The two ranges are the
     /// single-number "is this model badly scaled?" answer; the indices and
     /// names say which row and column attain them.
     ///
@@ -1160,10 +1161,26 @@ impl PyModelRepr {
             .worst_row_index
             .and_then(|i| self.inner.constraints.get(i))
             .and_then(|c| c.name.clone());
-        let col_name = stats
-            .worst_col_index
-            .and_then(|j| self.inner.variables.get(j))
-            .map(|v| v.name.clone());
+        // `worst_col_index` is a flat column: name the element, `x[1, 2]`,
+        // so a vector variable's offending entry is identifiable.
+        let col_name = stats.worst_col_index.and_then(|j| {
+            let v = self
+                .inner
+                .variables
+                .iter()
+                .find(|v| v.offset <= j && j < v.offset + v.size)?;
+            if v.shape.is_empty() {
+                return Some(v.name.clone());
+            }
+            let mut rem = j - v.offset;
+            let mut idx = vec![0usize; v.shape.len()];
+            for (k, &d) in v.shape.iter().enumerate().rev() {
+                idx[k] = rem % d.max(1);
+                rem /= d.max(1);
+            }
+            let parts: Vec<String> = idx.iter().map(|i| i.to_string()).collect();
+            Some(format!("{}[{}]", v.name, parts.join(", ")))
+        });
         dict.set_item("worst_row_name", row_name)?;
         dict.set_item("worst_col_name", col_name)?;
         Ok(dict.into())
