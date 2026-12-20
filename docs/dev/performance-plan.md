@@ -2930,6 +2930,19 @@ fresh factor it produces is the point. "Refactorize less often" is not available
 as a #1008 fix. Correctness was unaffected throughout (64 arm×LP comparisons
 against HiGHS, **0 deviations**), so this is a performance verdict only.
 
+> **CORRECTED, 2026-12-20 (#2705, §11).** "Refactorize less often is not available"
+> does not follow from this table. Every arm above 64 was cut to 64 by feral, not by
+> the update degrading: `LinSolver::params()` left `LuParams::max_updates` at feral's
+> default **64**, so `SparseLu::update` returned `NeedsRefactor`
+> (`RefactorCause::UpdateBudget`) at the 65th update, which the dual loop counts as a
+> failed FT update. That is the `DualRefacFtFail` 0 -> 776 above, and why "above ~100
+> the arms are identical". The sweep compared a cap of 48 with a cap of 64. The
+> budget is now raised to the interval (`max_updates >= DISCOPT_LP_REFAC_INTERVAL`,
+> unchanged at the default 48), and the cost-based rule this section ruled out is
+> measured in §185: refactorizations 15,965 -> 2,220 on 57 MIPLIB LP relaxations,
+> answers unchanged. (The basis since 2026-12-02 is factored by the `HFactor` port,
+> which has no such budget.)
+
 **The single-instance trap, for the record (§2).** On `QPLIB_1423_rlt1` alone,
 raising the interval *helped* — 66 → 55 factorizations, 11.37M → 9.55M factor nnz.
 That one LP was read first and looked like confirmation. The corpus aggregate
@@ -24985,3 +24998,187 @@ Bound-neutral: with a deadline that has not passed the walks only count, and
 past one raises in the reform, the term classifier and the probe, that the probe then
 caches nothing and answers once given time, and that the route declines with its reason;
 7 of its 9 tests fail on the old code.
+
+first-point one.
+
+## 185. #2705: refactorize on HiGHS's synthetic clock, not every 48 updates (2026-12-20)
+
+**The premise, re-read against the tree.** #2705 argued that a fixed refactorization
+count fits no basis, and that #1008's sweep (§18f), which "ruled out" refactorizing less
+often, never ran past 64 updates because feral's `LuParams::max_updates` defaulted to
+64. The second point holds (§18f now carries the correction). The first had shifted
+under the issue: the default basis factorization since 2026-12-02 is discopt's port of
+HiGHS's `HFactor`, which carries HiGHS's synthetic ticks (`HVector::synthetic_tick`,
+`HFactor::build_synthetic_tick`) bit-exactly. So the rule can be ported faithfully rather
+than approximated with feral's `eta_ops`.
+
+**HiGHS's rule (1.15.1).** `HEkk::updateFactor` refactorizes once
+`total_synthetic_tick_ >= build_synthetic_tick_` with at least
+`kSyntheticTickReinversionMinUpdateCount = 50` updates, and at `simplex_update_limit`
+(5,000) updates. `total_synthetic_tick_` is reset at each build and charged by the loops:
+the dual's `updatePrimal` adds `col_aq` and `row_ep` (whose tick includes the DSE FTRAN
+when DSE runs, since that FTRAN is done in place on `row_ep`) *before* the check; the
+primal adds `col_aq` and `row_ep` *after* it, and `col_aq` on a bound flip. The solve
+ticks price the work the updates add (U columns past `num_row`, the row etas, and the
+hyper-sparse paths), so a fresh factor's solves cost little and the clock runs faster as
+updates pile up. The update-limit halving after a rank-deficient build applies to HiGHS's
+backtracking, which discopt's loops do not do.
+
+**The change.** `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` (default OFF at first; graduated default ON at the end of this section). `HFactorLu` records each
+solve's tick and keeps the charged total per factor (a new factor starts at zero, so every
+rebuild path resets it); `run_dual` and the primal `simplex_loop` charge the solves HiGHS
+charges, where HiGHS charges them, and `refac_due` decides. The feral and dense routes
+have no ticks and keep `DISCOPT_LP_REFAC_INTERVAL`. The primal's artificial clean-up
+loops (no HiGHS counterpart) keep the interval too. feral's `max_updates` is raised to the
+interval so `DISCOPT_LP_REFAC_INTERVAL` above 64 now means what it says (unchanged at 48).
+New counters: `DualRefacClock`, `DualRefacUpdateLimit`, `RefacClock`, `RefacUpdateLimit`.
+
+**Panels (OFF vs ON, fresh process per solve, interleaved).**
+
+| panel | soundness | effect |
+|---|---|---|
+| 57 MIPLIB LP relaxations, cold dual, 120 s (`refac_clock_panel.py`) | 0 objective disagreements with HiGHS on the 52 optimal in both arms; statuses equal on 57 | refactorizations 15,965 -> 2,220; pivots geomean 0.995; wall geomean 0.883 (sd log 0.11, n 12 over 1 s); total 891 -> 867 s |
+| MINLP corpus, 74, 20 s (`flag_onoff_corpus_panel.py`) | 0 problems, 141 incumbent checks | certified 59 -> 60, none lost; wall geomean 0.95 (sd 0.24, n 59); nodes 7,977 -> 8,977 |
+| MIPLIB-38, Rust MILP route, 20 s | 0 soundness problems, 76 incumbent checks | certified 32 -> 33: +mik-250-20-75-2, +neos-911970, -mik-250-20-75-1 |
+
+Largest LP rows: neos-799711 565 -> 104 refactorizations, 25.7 -> 17.2 s; dano3_3 841 ->
+364, 26.0 -> 22.5 s; physiciansched6-2 789 -> 60, 34.4 -> 31.3 s; piperout-d27 270 -> 34,
+3.0 -> 2.6 s (the issue's 16 s root LP is 3 s on today's engine either way). On the LPs
+that hit the 120 s limit the clock gets further: savsched1 91k -> 148k pivots, rail02 300k
+-> 321k. No update limit and no failed update was hit in either arm. ex9 (312 -> 90) and
+map10 (716 -> 55) show the limit of the lever: fewer refactorizations, equal wall, because
+their time is elsewhere. Timing is one run per arm on a 4-core machine with load 1-2.5
+during part of the LP panel (a `cargo` build overlapped some rows); the counts are exact.
+
+**Two more panels (owner asked for them before graduating).**
+
+| panel | soundness | effect |
+|---|---|---|
+| MINLP corpus, second rep | 0 soundness problems | certified 60 -> 59 (tspn10, the instance rep 1 gained: run-to-run) |
+| MIPLIB population, 112 readable, Rust MILP route, 20 s | 0 soundness problems, 175 incumbent checks | certified 21 -> 20: -swath1, none gained; uncertified dual bounds better/worse 20/24 |
+
+The population was rebuilt from the rule recorded in highs-mip-replacement-plan §8.3
+(its `select.py` was never checked in): MIPLIB 2017 `easy-v2.test` minus the 38-row
+panel (the other 24 rows of the old 62-row panel are not recorded), `=opt=` in
+`miplib2017-v31.solu`, sha1(name) order, the first 120 at most 1 MB; 8 unreadable
+(INDICATORS sections, a 1.5e15 coefficient), 112 readable, the original count.
+
+**Why it stays OFF.** swath1 is not a time-limit edge. With the clock the Rust MILP
+driver finds the optimal incumbent (379.07) but its bound stops at 355.38 and the search
+ends at 47 s, 939 nodes, under a 60 s limit; deterministic over 3 reps at 20 s.
+
+**RETRACTED (2026-12-20, same session):** an earlier version of this note said the clock's
+node LPs "end `Numerical` more often" and that the dual's pivot path "leads this tree into
+node LPs that end numerically". The investigation below shows the failing node LPs are
+*optimal*; what fails is the safe bound taken from them.
+
+Two hypotheses were tested first and falsified:
+
+1. *The dual's Farkas ray is taken from an updated factor.* HiGHS proves infeasibility
+   only after a fresh rebuild (`assessPossiblyDualUnbounded` requires
+   `has_fresh_rebuild`; `rebuildRefactor` refactorizes when the solve error exceeds
+   1e-8). Refactorizing before our certification when the factor has updates: the OFF
+   arm improves slightly (uncertified Farkas exits 50 -> 36, 20.0 -> 17.4 s), ON is
+   unchanged (bound 354). Not shipped.
+2. *The primal loops' clock causes it.* Clock in the dual loop only: identical to ON.
+
+**What it is (measured, Rust engine, 60 s).** The clock is not needed to lose swath1. With
+the clock OFF and a fixed `DISCOPT_LP_REFAC_INTERVAL`:
+
+| interval | status | bound | `NodeNsAbstain` |
+|---|---|---|---|
+| 40 | optimal (2,046 nodes) | 379.07 | |
+| 48 (default) | optimal (768 nodes) | 379.07 | 409 |
+| 56 | feasible | 351.25 | |
+| 64 | feasible | 348.20 | 1,724 |
+| 100 | feasible | 348.39 | |
+| 48 + clock | feasible | 355.38 | 1,404 |
+
+In the failing runs the search does not stop early. Run 1 of the driver ends at 19.7 s of
+its ~60 s deadline with its queue **empty** (`stop=None`), and run 2 the same way; the bound
+is the search's `unresolved_floor` (`highs_branch.rs`): the leaves with every integer
+column fixed whose node LP gave no trusted bound keep the bound they inherited (218 such
+leaves at interval 64, 29 at 48). Every untrusted node LP behind them (1,637 at 64) is
+`NodeLpVerdict::Abstain`: the LP is optimal, but `node_ns_bound` returns `None`. swath1's
+continuous linking columns have `c = 0` and an open upper bound; a basic one has a reduced
+cost that is zero in exact arithmetic and rounding noise of either sign in floating point,
+so the Neumaier-Shcherbina bound is `-inf`. The #2115 exact projection
+(`lp/simplex/project.rs`) is the rescue for exactly that, and it returns `Singular` on every
+call (5,213 of 5,213 at 64): step A zeroes the dual on the single-entry slack rows and
+freezes them, which leaves each linking column (38 nonzeros) 2 free rows, and the block of
+8-18 of them is rank-deficient on the free rows while full rank (16/16) on all rows.
+Letting row selection fall back to frozen rows (tried, not kept) removes every `Singular`
+but rescues no bound: a linking column whose rows then carry a correction is no longer
+exactly zero, and its reduced cost's enclosure (+-7e-13 around 0) cannot be signed.
+
+So which leaves abstain is decided by rounding noise in the final duals, and any change to
+the pivot path moves it. The default interval 48 is a lucky draw, not a robust setting.
+
+Also measured and not the cause: the factor's accuracy at the dual's optimality test.
+HiGHS's `factorSolveError` (a 50-nonzero random solution through FTRAN and BTRAN) over
+2,197 optimality points at interval 64: max 9.9e-12, median 1.2e-15, so HiGHS's
+`rebuildRefactor` (tolerance 1e-8) would never refactorize there. An *unconditional*
+refactorization at the optimality point did certify swath1 at interval 64 (537 nodes,
+abstains 56) and with the clock (526 nodes, 26), but the factor was already accurate, so
+that is one more path change, not a fix; not shipped.
+
+The clock stays OFF because bar 1 counts a lost certificate whatever its cause. What would
+change it: a node bound for this class (exact-zero reduced costs on open columns; e.g. a
+projection that puts the linking columns in the exactly solved block instead of freezing
+their rows), measured on swath1 at intervals 48/64 and with the clock, then the population
+panel again.
+
+**The fix: a basis-guided retry of the projection (`DISCOPT_NS_PROJECT_BASIS`, graduated
+2026-12-20).** When the #2115 projection fails `Singular`, the node ladder retries it with
+the node LP's final basis as a guide (`project_dual_closed_basic`):
+
+- step A (zeroing a single-entry row) and row freezing apply only to *basic* columns, so a
+  nonbasic degenerate slack no longer freezes a row the linking columns need;
+- the block is eliminated basic columns first, and a dependent column is deferred rather
+  than failing the solve;
+- a deferred column is claimed exactly zero only when it is an exact integer combination
+  of the solved ones (cost included) on every row where the enclosed dual can be nonzero.
+  The check is exact over the dyadic rationals (every f64 is odd * 2^e; the sums run in
+  `i128`, and a sum too wide for that is refused), which is needed because swath1's
+  working matrix is row-scaled by powers of two (entries +-0.0625).
+
+The basis only chooses; soundness does not depend on it. Every zero is exact and the
+enclosure is Rump-verified as before. New counters: `NodeNsProjectBasis{Try,Rescue}`.
+
+swath1 at 60 s, Rust engine, with the retry:
+
+| arm | before | after |
+|---|---|---|
+| interval 64 | feasible 348.20, abstains 1,724 | optimal, 571 nodes, abstains 10 (retry 368 tries, 345 rescues) |
+| 48 + clock | feasible 355.38, abstains 1,404 | optimal, 412 nodes, abstains 0 (210 / 210) |
+
+Graduation panel, OFF vs ON (`flag_onoff_corpus_panel.py`, and
+`issue2115_graduation_panel.py` for the #2115 class with counters, `pyscipopt` blocked):
+
+| panel | soundness | effect |
+|---|---|---|
+| MINLP corpus, 74, 20 s | 0 problems, 140 incumbent checks | certified 59 -> 60 (tspn10: run-to-run, see above); wall geomean 0.96 |
+| MIPLIB-38, Rust engine, 20 s | 0 problems, 76 checks | certified 32 -> 32; wall geomean 1.00 |
+| MIPLIB population, 112, Rust engine, 20 s | 0 problems, 178 checks | certified 21 -> 21; swath1 768 -> 463 nodes; differing final bounds better/worse 15/4; wall geomean 1.00 |
+| #2115 class, 17, 60 s | 194 checks, 0 violations | certified 11 -> 11; fired 63 times on 7 instances; final bound tighter on all 5 of them that ended uncertified (fo7, fo7_2, fo8, o7, o7_2), looser on none where it ran; wall where it fired 312.8 -> 312.4 s |
+
+The one population row that looked worse, neos-1067731 (an incumbent OFF, none ON at
+20 s), is timing: the retry never runs there (`NodeNsProjectBasisTry` 0 in both arms) and
+at 40 s both arms find one. Cert-clean on every panel and helpful where it runs: graduated
+default ON, `=0` restores the legacy ladder exactly.
+
+**The clock, re-run on that base, graduates (2026-12-20).** swath1 at 60 s, Rust engine:
+optimal in both arms (clock OFF 463 nodes, 15.6 s; ON 412 nodes, 15.3 s; abstains 1 and
+0). Panels, OFF vs ON, 20 s:
+
+| panel | soundness | effect |
+|---|---|---|
+| MIPLIB population, 112, Rust engine | 0 problems, 174 checks | certified 21 -> 22 (+neos-827175, none lost); bounds where OFF had none +2; wall geomean 1.00; nodes 488,813 -> 486,996 |
+| MIPLIB-38, Rust engine | 76 checks; the panel's one flagged row is mik-250-20-75-1 | certified 32 -> 33: the same mik-1/mik-2 swap at the 20 s edge as the first run; at 60 s both arms certify both (mik-1 18.9 -> 29.0 s, mik-2 25.9 -> 14.1 s); wall geomean 0.98 |
+| MINLP corpus, 74 | 0 problems, 140 checks | certified 60 -> 60 |
+
+Bar 1 holds: no wrong answer, and the one certificate the 20 s panel lost is certified by
+both arms at 60 s (a time-limit edge cutting both ways on the mik pair, not a bound the
+clock cannot reach). Bar 2: neutral-to-helpful on MILP, a 0.883 wall geomean on the LP
+relaxations, and a faithful port of HiGHS's default rule. Graduated default ON; `=0`
+restores the fixed interval.

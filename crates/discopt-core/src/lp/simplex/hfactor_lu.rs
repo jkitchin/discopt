@@ -180,6 +180,15 @@ pub(crate) struct HFactorLu {
     /// `row_ep_density`), the expected density handed to the next solve.
     ftran_density: f64,
     btran_density: f64,
+    /// HiGHS's synthetic tick of the most recent solve through [`Self::ftran`],
+    /// [`Self::btran`], [`Self::ftran_sparse_ordered`] or [`Self::btran_sparse`]
+    /// (`HVector::synthetic_tick`): what the simplex charges to the refactorization
+    /// clock for the solves HiGHS charges (#2705).
+    last_solve_tick: f64,
+    /// The solve ticks the simplex charged since the build (HiGHS
+    /// `HEkk::total_synthetic_tick_`, reset by `resetSyntheticClock` at each build):
+    /// a fresh factor starts at zero, so every rebuild path resets it.
+    charged_ticks: f64,
 }
 
 impl HFactorLu {
@@ -312,6 +321,8 @@ impl HFactorLu {
             ep,
             ftran_density: 0.0,
             btran_density: 0.0,
+            last_solve_tick: 0.0,
+            charged_ticks: 0.0,
             pivot_threshold,
             updates: 0,
             ftran_cache: Vec::with_capacity(FTRAN_CACHE),
@@ -354,6 +365,7 @@ impl HFactorLu {
             .collect();
         v.pack_flag = true;
         self.f.ftran_call(v, 1.0);
+        self.last_solve_tick = v.synthetic_tick;
         Self::note(&mut self.ftran_density, v.count, m);
         if self.ftran_cache.len() == FTRAN_CACHE {
             self.ftran_cache.remove(0);
@@ -388,6 +400,7 @@ impl HFactorLu {
         v.count = -1;
         v.pack_flag = unit_row.is_some();
         self.f.btran_call(v, 1.0);
+        self.last_solve_tick = v.synthetic_tick;
         Self::note(&mut self.btran_density, v.count, m);
         if let Some(row) = unit_row {
             self.btran_cache = Some((row, PackedSolve::capture(v, vec![(row, 1.0)])));
@@ -473,6 +486,7 @@ impl HFactorLu {
         slot.key.sort_unstable_by_key(|e| e.0);
         v.pack_flag = true;
         self.f.ftran_call(v, self.ftran_density);
+        self.last_solve_tick = v.synthetic_tick;
         let key = std::mem::take(&mut slot.key);
         slot.recapture(v, key.into_iter());
         if self.ftran_cache.len() == FTRAN_CACHE {
@@ -513,6 +527,7 @@ impl HFactorLu {
         let unit_row = (rhs.len() == 1 && rhs[0].1 == 1.0).then(|| permute[rhs[0].0]);
         v.pack_flag = unit_row.is_some();
         self.f.btran_call(v, self.btran_density);
+        self.last_solve_tick = v.synthetic_tick;
         if let Some(row) = unit_row {
             let mut slot = match self.btran_cache.take() {
                 Some((_, p)) => p,
@@ -525,6 +540,23 @@ impl HFactorLu {
         gather_sorted(v, m, None, out);
         v.clear();
         Ok(())
+    }
+
+    /// The synthetic tick of the most recent solve (see `last_solve_tick`).
+    pub(crate) fn last_solve_tick(&self) -> f64 {
+        self.last_solve_tick
+    }
+
+    /// Charge `tick` to this factor's refactorization clock (HiGHS's
+    /// `total_synthetic_tick_ += ...`).
+    pub(crate) fn charge_ticks(&mut self, tick: f64) {
+        self.charged_ticks += tick;
+    }
+
+    /// `(charged, build)`: the solve ticks charged since the build and the build's own
+    /// synthetic tick (HiGHS `total_synthetic_tick_` / `build_synthetic_tick_`).
+    pub(crate) fn synthetic_clock(&self) -> (f64, f64) {
+        (self.charged_ticks, self.f.build_synthetic_tick)
     }
 
     /// The Markowitz pivot threshold the next build should use: this factor's, raised
