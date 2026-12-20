@@ -2608,7 +2608,9 @@ def _native_kernel_repair_point(
     return x_new, float(obj)
 
 
-def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline, nlp_options=None):
+def _native_kernel_primal_hook(
+    model, source, sign, off, n_orig, outer_deadline, nlp_options=None, price=None
+):
     """The kernel's in-tree primal step (#1522, ``SolverTuning.native_nlp_primal``).
 
     Returns ``hook(x, incumbent)`` for ``solve_spatial_tree_py(primal_hook=...)``.
@@ -2617,6 +2619,8 @@ def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline,
     verified on the lift AND on the pre-reform ``source``; its model-units objective
     is mapped to the kernel's internal minimize units with the seed's
     ``internal = sign * model_obj - off``. ``None`` means nothing better was found.
+    ``price`` is the tree's pricing callback (:func:`_native_kernel_incumbent_value`);
+    when given, a point is offered at its publication-repaired value (#2701).
 
     Every call is counted in ``counts`` (attached as ``hook.counts``) so the caller
     can report the hook's firings next to the kernel's own counters.
@@ -2646,6 +2650,9 @@ def _native_kernel_primal_hook(model, source, sign, off, n_orig, outer_deadline,
         internal = sign * float(model_obj) - off
         if not math.isfinite(internal):
             return None
+        if price is not None:
+            # #2701: the value the tree stops against is the published point's.
+            internal, x_new = price.publication_priced(internal, x_new)
         if incumbent is not None and not internal < float(incumbent) - 1e-12:
             return None
         counts["verified"] += 1
@@ -3145,10 +3152,11 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
         lp_published = sign * (float(lp_obj) + off)
         x_orig = np.asarray(x, dtype=np.float64)[:n_orig]
         if abs(declared - lp_published) > 1e-4 * (1.0 + abs(lp_published)):
-            if spec is None or not _kernel_decline_exact_enabled():
+            lift_spec = price.spec  # type: ignore[attr-defined]
+            if lift_spec is None or not _kernel_decline_exact_enabled():
                 return "decline"
             KERNEL_DECLINE_EXACT_STATS["checked"] += 1
-            if not _kernel_lift_agrees_at(spec, x_orig, declared, sign, off):
+            if not _kernel_lift_agrees_at(lift_spec, x_orig, declared, sign, off):
                 return "decline"
             KERNEL_DECLINE_EXACT_STATS["kept"] += 1
             price.kept += 1  # type: ignore[attr-defined]
@@ -3186,19 +3194,57 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
             repaired[x_orig.tobytes()] = rep.x
             price.near_miss_repaired += 1  # type: ignore[attr-defined]
             return internal_rep
-        if rep.x is None:
+        out = _publication_point(x_orig, rep)
+        if out is None:
             return internal
+        repaired[x_orig.tobytes()] = out[1]
+        return out[0]
+
+    def _publication_point(x_orig, rep=None):
+        """``(internal value, point)`` of ``x_orig`` after the publication repair, or
+        ``None`` when that repair would leave the point as it is (#2000, #2580)."""
+        if rep is None:
+            rep = repair_point(model, x_orig, evaluator=model_ev)
+        if rep.x is None:
+            return None
         ok_rep, _ = _native_kernel_verify_point(model, rep.x, source=source)
         if not ok_rep:
-            return internal
+            return None
         f_rep = float(ev.evaluate_objective(rep.x[:n_target]))
         internal_rep = sign * (-f_rep if negate else f_rep) - off
         if not math.isfinite(internal_rep):
-            return internal
-        repaired[x_orig.tobytes()] = rep.x
-        return internal_rep
+            return None
+        return internal_rep, np.asarray(rep.x, dtype=np.float64)
+
+    def publication_priced(internal, x_point):
+        """Price a VERIFIED point that reaches the tree without passing ``price``
+        (#2701): the seed (``initial_incumbent``) and the primal hook's points.
+
+        Returns ``(internal value, point)``: the repaired point and its value when
+        the publication repair (#1537 E) would move the point, else the arguments
+        unchanged. Those points are NLP solutions verified to ``verify_point``'s
+        allowance, so their objective can be bought with a residual exactly as a
+        tight LP point's is. Unrepaired, the tree stopped against a value the
+        published point does not attain: MINLPLib kall_circlesrectangles_c1r12
+        (highspy blocked) closed its gap on the seed's 0.3396018326, publication
+        repaired the seed to 0.3396018366 (residual 2.4e-9), and the pair then
+        missed the relative gap by 5e-9 relative and lost its certificate.
+        """
+        x_arr = np.asarray(x_point, dtype=np.float64)
+        out = _publication_point(x_arr[:n_orig].copy())
+        if out is None:
+            return float(internal), x_arr
+        x_new = x_arr.copy()
+        x_new[: out[1].shape[0]] = out[1]
+        price.publication_repaired += 1  # type: ignore[attr-defined]
+        return out[0], x_new
 
     price.repaired = repaired  # type: ignore[attr-defined]
+    # The caller may rebuild the spec after building the pricer (the #1871 cutoff
+    # pass); it sets this to the spec the tree is given.
+    price.spec = spec  # type: ignore[attr-defined]
+    price.publication_priced = publication_priced  # type: ignore[attr-defined]
+    price.publication_repaired = 0  # type: ignore[attr-defined]
     price.kept = 0  # type: ignore[attr-defined]
     price.near_miss_repaired = 0  # type: ignore[attr-defined]
     return price
@@ -5189,6 +5235,14 @@ def _try_native_spatial_kernel(
             ):
                 initial_incumbent, seed_point = _hf_internal, _hf_x
                 HEUR_FIRST_STATS["kernel_seed"] += 1
+    # #1656: the pricing callback for every McCormick-tight point, built here so the
+    # seed is priced by the same rule (its ``spec`` is updated before the tree runs).
+    _pricer = _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=spec)
+    if initial_incumbent is not None and seed_point is not None:
+        # #2701: the tree stops against the seed's value, so it must be the value of
+        # the point published; ``publication_priced`` returns the seed repaired the
+        # way the #1537 E publication repair would, or unchanged.
+        initial_incumbent, seed_point = _pricer.publication_priced(initial_incumbent, seed_point)
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
     # assignment plus a verification of each candidate — all through the JAX
     # evaluator, and on nvs19 it was the single largest cost in the solve.
@@ -5489,8 +5543,9 @@ def _try_native_spatial_kernel(
         solve_kwargs.pop("incumbent_time_extension_s", None)
     if initial_incumbent is not None:
         solve_kwargs["initial_incumbent"] = float(initial_incumbent)
-    # #1656: price every McCormick-tight point at the posed problem's objective.
-    _pricer = _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=spec)
+    # #1656: price every McCormick-tight point at the posed problem's objective
+    # (the pricer was built with the seed; give it the spec the tree is given).
+    _pricer.spec = spec
     # #2289: both hooks are interpreted Python called from inside the kernel's
     # ``charge("rust")`` region below; ``as_interpreted`` keeps them out of it.
     solve_kwargs["incumbent_value"] = _timing.as_interpreted(_pricer)
@@ -5501,7 +5556,14 @@ def _try_native_spatial_kernel(
     if _tuning().native_nlp_primal and _default_nlp_solver() in ("pounce", "ipopt"):
         solve_kwargs["primal_hook"] = _timing.as_interpreted(
             _native_kernel_primal_hook(
-                model, source, sign, off, n_orig, outer_deadline, nlp_options=nlp_options
+                model,
+                source,
+                sign,
+                off,
+                n_orig,
+                outer_deadline,
+                nlp_options=nlp_options,
+                price=_pricer,
             )
         )
     # #2441 item 7: the in-tree LNS heuristics (DINS, GINS, ALNS), on a
@@ -5982,6 +6044,10 @@ def _try_native_spatial_kernel(
     _native_stats["tree/decline_exact_kept"] = float(int(getattr(_pricer, "kept", 0)))
     _native_stats["tree/pricer_near_miss_repaired"] = float(
         int(getattr(_pricer, "near_miss_repaired", 0))
+    )
+    # #2701: seed / primal-hook points offered at their publication-repaired value.
+    _native_stats["tree/publication_repaired"] = float(
+        int(getattr(_pricer, "publication_repaired", 0))
     )
     # #1913: integer branches chosen by pseudocost; 0 unless DISCOPT_KERNEL_PSEUDOCOST.
     _native_stats["tree/pseudocost_picks"] = float(int(res.get("n_pseudocost_picks") or 0))
