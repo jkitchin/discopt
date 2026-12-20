@@ -14078,7 +14078,31 @@ class Model:
         # unbounded. ``None`` means "could not tell", and then every variable counts.
         used = self._referenced_variable_names()
         by_name = {v.name: v for v in self._variables if used is None or v.name in used}
-        for name, val in (result.x or {}).items():
+        point = result.x or {}
+        # #2723: only a variable with a coordinate past ``EFFECTIVE_INF`` or a
+        # defaulted integer side can be "on" a side, so the per-variable test below
+        # runs on those alone. It was the whole cost: 1.5 s after the search on
+        # watercontamination0202's 106,711 scalar variables, past ``time_limit``.
+        # When every value is a scalar one ``fromiter`` finds them; otherwise every
+        # variable is tested, as before.
+        candidates = None
+        try:
+            with _warnings.catch_warnings():
+                # A size-1 array that is not 0-d converts with a DeprecationWarning;
+                # such a point takes the full test.
+                _warnings.simplefilter("error", DeprecationWarning)
+                values = _np.fromiter(point.values(), dtype=_np.float64, count=len(point))
+        except (TypeError, ValueError, DeprecationWarning):
+            values = None
+        if values is not None:
+            with _np.errstate(invalid="ignore"):
+                big = _np.abs(values) >= _on_side
+            names = list(point)
+            candidates = {names[i] for i in _np.flatnonzero(big)}
+            candidates.update(n for n, v in by_name.items() if v._int_default_sides)
+        for name, val in point.items():
+            if candidates is not None and name not in candidates:
+                continue
             v = by_name.get(name)
             if v is None:
                 continue
@@ -14243,12 +14267,21 @@ class Model:
         # ``(3, 4)`` bound array cannot broadcast to the flat ``(12,)`` (#2506),
         # and the ValueError skipped the whole reconciliation for every N-D
         # variable (every DAE collocation state).
-        lbs, ubs = [], []
-        for v in self._variables:
-            lbs.append(_np.broadcast_to(_np.asarray(v.lb, float), v.shape).ravel())
-            ubs.append(_np.broadcast_to(_np.asarray(v.ub, float), v.shape).ravel())
-        lb = _np.concatenate(lbs) if lbs else _np.zeros(0)
-        ub = _np.concatenate(ubs) if ubs else _np.zeros(0)
+        # #2723: one pass. A bound is stored at its variable's shape
+        # (``_readonly_bound``), so its ravel is the broadcast's; a size that does
+        # not match goes through the broadcast as before.
+        from discopt.validation.feasibility import column_layout
+
+        layout = column_layout(self)
+        if layout.bounds_match:
+            lb, ub = layout.lb, layout.ub
+        else:
+            lbs, ubs = [], []
+            for v in self._variables:
+                lbs.append(_np.broadcast_to(_np.asarray(v.lb, float), v.shape).ravel())
+                ubs.append(_np.broadcast_to(_np.asarray(v.ub, float), v.shape).ravel())
+            lb = _np.concatenate(lbs) if lbs else _np.zeros(0)
+            ub = _np.concatenate(ubs) if ubs else _np.zeros(0)
         if lb.shape != flat.shape or not _np.all(_np.isfinite(flat)):
             return flat
         projected = _np.minimum(_np.maximum(flat, lb), ub)
@@ -14319,7 +14352,7 @@ class Model:
             return
 
         try:
-            flat: list[float] = []
+            parts: list = []
             for v in self._variables:
                 if v.name not in point:
                     _log.warning(
@@ -14331,12 +14364,12 @@ class Model:
                         result.objective,
                     )
                     return
-                flat.extend(_np.atleast_1d(_np.asarray(point[v.name], float)).ravel().tolist())
+                parts.append(_np.asarray(point[v.name], float).reshape(-1))
             from discopt._affine_evaluator import post_solve_evaluator
 
             # #2483: the objective is judged at the point the user gets, and that
             # point is first placed in the declared box where it can be.
-            flat_in = _np.asarray(flat, float)
+            flat_in = _np.concatenate(parts) if parts else _np.zeros(0)
             ev = post_solve_evaluator(self)  # #1743
             flat_x = self._project_result_onto_declared_box(result, flat_in, ev)
             _projected = flat_x is not flat_in

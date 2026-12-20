@@ -215,9 +215,33 @@ def solution_state_fingerprint(model: "Model") -> tuple:
     """
     return (
         evaluator_fingerprint(model),
-        tuple((_value_bytes(v.lb), _value_bytes(v.ub)) for v in model._variables),
+        _bounds_bytes(model._variables),
         tuple(_value_bytes(p.value) for p in model._parameters),
         None if model._objective is None else str(model._objective.sense),
+    )
+
+
+def _bounds_bytes(variables) -> tuple:
+    """Every variable's ``(lb, ub)`` bit pattern, as :func:`_value_bytes` gives it.
+
+    Equal for two models exactly when the per-variable pairs
+    ``(_value_bytes(v.lb), _value_bytes(v.ub))`` are equal: the element counts say
+    where each variable's bytes start, and the concatenations are the same bytes
+    in the same order. One concatenation instead of 2n ``tobytes`` calls (#2723):
+    the per-variable tuple cost 0.4 s a call on watercontamination0202's 106,711
+    variables, and a solve takes it twice after its search.
+    """
+    lbs = [np.asarray(v.lb, dtype=np.float64).reshape(-1) for v in variables]
+    ubs = [np.asarray(v.ub, dtype=np.float64).reshape(-1) for v in variables]
+    if not lbs:
+        return (b"", b"", b"", b"")
+    lb_counts = np.fromiter((a.size for a in lbs), dtype=np.int64, count=len(lbs))
+    ub_counts = np.fromiter((a.size for a in ubs), dtype=np.int64, count=len(ubs))
+    return (
+        lb_counts.tobytes(),
+        ub_counts.tobytes(),
+        (np.concatenate(lbs) + 0.0).tobytes(),
+        (np.concatenate(ubs) + 0.0).tobytes(),
     )
 
 

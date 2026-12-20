@@ -367,13 +367,11 @@ def _sparse_improving_gradient_norms(J, x, lb, ub, d, integer_mask, plain) -> np
 
 def model_integer_mask(model) -> np.ndarray:
     """Flat mask of the model's INTEGER/BINARY columns."""
+    from discopt._relax.model_utils import flat_column_flags
     from discopt.modeling.core import VarType
 
-    parts = [
-        np.full(int(v.size), v.var_type in (VarType.BINARY, VarType.INTEGER), dtype=bool)
-        for v in model._variables
-    ]
-    return np.concatenate(parts) if parts else np.zeros(0, dtype=bool)
+    integral = (VarType.BINARY, VarType.INTEGER)
+    return flat_column_flags(model._variables, lambda v: v.var_type in integral)
 
 
 def evaluator_box(evaluator):
@@ -568,34 +566,24 @@ class ColumnLayout:
 
 def column_layout(model) -> ColumnLayout:
     """The :class:`ColumnLayout` of ``model``, from one pass over its variables."""
+    from discopt._relax.model_utils import _all_scalar, flat_bounds_of
     from discopt.modeling.core import VarType
 
     variables = tuple(model._variables)
     n = len(variables)
+    integral = (VarType.INTEGER, VarType.BINARY)
+    int_var = np.fromiter((v.var_type in integral for v in variables), dtype=bool, count=n)
     # ``np.intp``, not ``np.int64``: ``np.repeat`` casts its counts to ``intp``
     # under the "safe" rule, and on wasm32 (Pyodide, the browser page) ``intp`` is
     # int32, so int64 counts raised there and every certificate check failed.
-    sizes = np.empty(n, dtype=np.intp)
-    int_var = np.empty(n, dtype=bool)
-    lbs: list[np.ndarray] = []
-    ubs: list[np.ndarray] = []
-    integral = (VarType.INTEGER, VarType.BINARY)
-    for k, v in enumerate(variables):
-        sizes[k] = int(getattr(v, "size", 1))
-        int_var[k] = v.var_type in integral
-        lbs.append(np.asarray(v.lb, dtype=np.float64).reshape(-1))
-        ubs.append(np.asarray(v.ub, dtype=np.float64).reshape(-1))
+    if n and _all_scalar(variables):
+        sizes = np.ones(n, dtype=np.intp)
+    else:
+        sizes = np.fromiter((int(getattr(v, "size", 1)) for v in variables), np.intp, n)
+    lb, ub = flat_bounds_of(variables)
     if n == 0:
-        empty = np.zeros(0, dtype=np.float64)
-        return ColumnLayout(variables, sizes, sizes.copy(), empty, empty, np.zeros(0, dtype=bool))
-    return ColumnLayout(
-        variables,
-        sizes,
-        np.cumsum(sizes),
-        np.concatenate(lbs),
-        np.concatenate(ubs),
-        np.repeat(int_var, sizes),
-    )
+        return ColumnLayout(variables, sizes, sizes.copy(), lb, ub, np.zeros(0, dtype=bool))
+    return ColumnLayout(variables, sizes, np.cumsum(sizes), lb, ub, np.repeat(int_var, sizes))
 
 
 def check_variable_bounds(

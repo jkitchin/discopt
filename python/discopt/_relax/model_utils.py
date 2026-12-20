@@ -7,20 +7,68 @@ import numpy as np
 from discopt.modeling.core import Model, VarType
 
 
+def _all_scalar(variables) -> bool:
+    """Every variable is a 0-d (scalar) column.
+
+    Reads ``_shape`` (the stored declared shape of a ``Variable``) and falls back to
+    ``shape`` for any other record (``DeclaredVariable``), so it never runs the
+    expression-shape inference behind ``Variable.shape`` (~0.5 us a call).
+    """
+    for v in variables:
+        shape = getattr(v, "_shape", None)
+        if shape is None:
+            shape = getattr(v, "shape", None)
+        if shape is None or shape != ():
+            return False
+    return True
+
+
+def flat_bounds_of(variables) -> tuple[np.ndarray, np.ndarray]:
+    """``(lb, ub)``: each variable's stored bound as float64, raveled as is (no
+    broadcasting), concatenated in order. Fresh arrays the caller may write.
+
+    #2723: when every variable is a scalar the bounds are read with one
+    ``fromiter`` each instead of an array op per variable -- bit-identical (a
+    float64 0-d array converts to the same double), ~5x cheaper. The reason is the
+    model shape the MINLPLib ``.nl`` reader produces: watercontamination0202 has
+    106,711 scalar variables, and the per-variable path cost ~0.1 s a call in
+    helpers called many times per heuristic and after the search.
+    """
+    variables = variables if isinstance(variables, (list, tuple)) else list(variables)
+    n = len(variables)
+    if n == 0:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+    if _all_scalar(variables):
+        lb = np.fromiter((v.lb for v in variables), dtype=np.float64, count=n)
+        ub = np.fromiter((v.ub for v in variables), dtype=np.float64, count=n)
+        return lb, ub
+    lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in variables])
+    ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in variables])
+    return lb, ub
+
+
+def flat_column_flags(variables, predicate) -> np.ndarray:
+    """Flat bool mask: ``predicate(v)`` repeated over each variable's ``size``
+    columns, in order (one ``fromiter`` and a ``repeat``, #2723)."""
+    variables = variables if isinstance(variables, (list, tuple)) else list(variables)
+    n = len(variables)
+    flags = np.fromiter((bool(predicate(v)) for v in variables), dtype=bool, count=n)
+    if n == 0 or _all_scalar(variables):
+        return flags
+    sizes = np.fromiter((int(v.size) for v in variables), dtype=np.intp, count=n)
+    return np.repeat(flags, sizes)
+
+
 def flat_variable_bounds(model: Model) -> tuple[np.ndarray, np.ndarray]:
     """Return flattened lower and upper bounds for all model variables.
 
     Each variable contributes its stored ``lb``/``ub`` raveled as is (no
     broadcasting), and the result is always a fresh array the caller may write.
     (#2706: this used to round-trip every bound through a Python list; it is called
-    several times per solve, and on a 1,950-column LP that was ~0.15 ms a call.)
+    several times per solve, and on a 1,950-column LP that was ~0.15 ms a call.
+    #2723: see :func:`flat_bounds_of`.)
     """
-    variables = model._variables
-    if not variables:
-        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
-    lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in variables])
-    ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in variables])
-    return lb, ub
+    return flat_bounds_of(model._variables)
 
 
 def binary_flat_cols(model: Model) -> frozenset[int]:

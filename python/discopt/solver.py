@@ -18919,6 +18919,41 @@ class _HeurFirstPass:
     uc_lp_tried: bool
 
 
+#: Seconds one ``verify_point`` takes on a model, measured once per model object by
+#: :func:`_heur_first_verify_seconds` (#2723).
+_HEUR_FIRST_VERIFY_S: "weakref.WeakKeyDictionary[Model, float]" = weakref.WeakKeyDictionary()
+
+
+def _heur_first_verify_seconds(model: Model, start: Optional[np.ndarray]) -> float:
+    """Wall seconds of one ``verify_point`` on ``model``, measured the first time it
+    is asked for, then kept. The verdict is not used, only the time.
+
+    Measured on ``start`` (or the clipped midpoint) with its integer columns rounded
+    into their integer hull, so the point clears the bounds-and-integrality test and
+    the rows are evaluated, as they are for every point a heuristic returns. An
+    unsnapped midpoint stops at its first fractional integer column: 0.04 s on
+    watercontamination0202 against 0.24 s snapped and 0.25 s for the point
+    ``linear_rounding`` found there."""
+    hit = _HEUR_FIRST_VERIFY_S.get(model)
+    if hit is not None:
+        return hit
+    from discopt import heuristics as _H
+    from discopt.validation.feasibility import column_layout, snap_integers, verify_point
+
+    x = _H._clipped_midpoint(model) if start is None else np.asarray(start, dtype=np.float64)
+    layout = column_layout(model)
+    if x.shape == (layout.total,) and layout.bounds_match:
+        lo = np.where(layout.is_int, np.ceil(layout.lb - 1e-9), layout.lb)
+        hi = np.where(layout.is_int, np.floor(layout.ub + 1e-9), layout.ub)
+        with np.errstate(invalid="ignore"):
+            x = np.clip(snap_integers(model, x, layout=layout), lo, hi)
+    t = time.perf_counter()
+    verify_point(model, x, with_objective=True)
+    took = time.perf_counter() - t
+    _HEUR_FIRST_VERIFY_S[model] = took
+    return took
+
+
 def _heur_first_try(
     model: Model,
     name: str,
@@ -18941,7 +18976,21 @@ def _heur_first_try(
     from discopt import heuristics as _H
 
     extra = {} if backend is None else {"backend": backend}
-    h_deadline = min(deadline, time.perf_counter() + cap)
+    # #2723: a point a heuristic returns is checked twice after the NLP that found
+    # it stopped at the cap -- by the heuristic's own row check and by
+    # ``verify_point`` in ``heuristics._finish`` -- and both evaluate every row of the
+    # model. That is kept back from the cap, measured on this model, as ``lp_dive``
+    # keeps back its own verification (#2491). Measured on watercontamination0202
+    # (107,209 rows) in the phase: the two checks ran 0.17 s and 0.38 s past the
+    # NLP's stop, and ``linear_rounding`` returned 0.7 s past its cap.
+    # The measurement (once per model) is charged to this heuristic's cap.
+    t_in = time.perf_counter()
+    reserve = 2.0 * _heur_first_verify_seconds(model, start)
+    cap = cap - reserve - (time.perf_counter() - t_in)
+    if cap <= 0.05:
+        HEUR_FIRST_STATS[f"{name}:cap_below_verify_reserve"] += 1
+        return None, "time_limit"
+    h_deadline = min(deadline - reserve, time.perf_counter() + cap)
     _phase_dl = model.__dict__.get("_solve_deadline")
     model._solve_deadline = h_deadline
     h_token = _ROLE1_DEADLINE.set(h_deadline)
