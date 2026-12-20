@@ -6956,11 +6956,12 @@ fn solve_milp_node_search_sym(
             ));
         }
         if orbital_on {
-            opts_o.sym_orbital = Some(crate::lp::highs_cutgen::sym_orbital::OrbitalReduction::new(
-                &rest,
-                opts.n_struct,
-                c,
-            ));
+            use crate::lp::highs_cutgen::sym_orbital::OrbitalReduction;
+            opts_o.sym_orbital = Some(if crate::bnb::milp_symmetry::orbital_closure_enabled() {
+                OrbitalReduction::with_group_closure(&rest, opts.n_struct, c)
+            } else {
+                OrbitalReduction::new(&rest, opts.n_struct, c)
+            });
         }
         &opts_o
     };

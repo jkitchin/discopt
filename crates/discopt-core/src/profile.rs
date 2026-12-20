@@ -1243,6 +1243,10 @@ counters!(
     MilpSymOrbGenerators,
     MilpSymOrbNodes,
     MilpSymOrbFixings,
+    // `DISCOPT_MILP_SYM_ORBITAL_CLOSURE` (#2674): group elements the orbital reduction
+    // took in place of its generators, and groups over the cap (generators kept).
+    MilpSymOrbClosureElements,
+    MilpSymOrbClosureTooLarge,
     // Structural columns marked symmetry-broken by the search's root box (their
     // generators are not used by orbital reduction).
     MilpSymOrbBrokenCols,

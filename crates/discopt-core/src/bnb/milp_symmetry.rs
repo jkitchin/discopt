@@ -166,6 +166,30 @@ pub fn sym_orbital_enabled() -> bool {
     on
 }
 
+/// `DISCOPT_MILP_SYM_ORBITAL_CLOSURE` (#2674; default OFF until its section 5 panel,
+/// `=1` turns it on): orbital reduction over every element of the group its
+/// generators generate, when that group is small
+/// (`OrbitalReduction::with_group_closure`), not over the generators alone. Its
+/// stabilizer test keeps or drops one map at a time, so a branching on a column every
+/// generator moves leaves it nothing to use. Bound-changing (more reductions). Entry
+/// (graphpart_clique-30, Rust engine, with `DISCOPT_HIGHS_SYM_SB_CHILDREN`): 30 s
+/// bound 211 -> 313, incumbent 539 -> 495 (optimal); certified in 37 s (1,872 nodes)
+/// against bound 433 after 90 s without it. HiGHS (8 s) uses generators alone but
+/// happened to branch first on a column one generator fixes.
+pub fn orbital_closure_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_SYM_ORBITAL_CLOSURE") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => panic!(
+                "DISCOPT_MILP_SYM_ORBITAL_CLOSURE={other:?} is not recognized (expected 1 or 0)"
+            ),
+        },
+    })
+}
+
 /// `DISCOPT_MILP_ORBITOPAL` (default ON since 2026-12-06; `=0` opts out): dynamic
 /// orbitopal fixing of the verified full integer orbitopes, with rows in the search's branching order
 /// (`lp::highs_cutgen::sym_orbitopal`). Combines with `DISCOPT_MILP_SYM_DYNAMIC` and

@@ -81,6 +81,41 @@ fn cost_key(v: f64) -> u64 {
     }
 }
 
+/// Group elements [`OrbitalReduction::with_group_closure`] keeps at most.
+const CLOSURE_MAX_ELEMENTS: usize = 512;
+/// Stored map entries (elements x structural columns) it keeps at most.
+const CLOSURE_MAX_ENTRIES: usize = 2_000_000;
+
+/// Every non-identity element of the group `gens` generate, in BFS order from the
+/// generators, or `None` when it has more than `cap` elements.
+fn group_closure(gens: &[Vec<usize>], ns: usize, cap: usize) -> Option<Vec<Vec<usize>>> {
+    let id: Vec<usize> = (0..ns).collect();
+    let mut seen: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
+    seen.insert(id);
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut k = 0;
+    for g in gens {
+        if seen.insert(g.clone()) {
+            out.push(g.clone());
+        }
+    }
+    while k < out.len() {
+        for g in gens {
+            // (g o e)(j) = g[e[j]].
+            let e = &out[k];
+            let p: Vec<usize> = (0..ns).map(|j| g[e[j]]).collect();
+            if seen.insert(p.clone()) {
+                out.push(p);
+                if out.len() > cap {
+                    return None;
+                }
+            }
+        }
+        k += 1;
+    }
+    Some(out)
+}
+
 struct Uf(Vec<usize>);
 impl Uf {
     fn new(n: usize) -> Self {
@@ -106,6 +141,23 @@ impl OrbitalReduction {
     /// mapping structural columns to structural columns) for a model with costs
     /// `c[..ns]`.
     pub fn new(generators: &[Vec<usize>], ns: usize, c: &[f64]) -> Arc<Self> {
+        Self::build(generators, ns, c, false)
+    }
+
+    /// [`Self::new`] over every element of the group the generators generate, when it
+    /// is small (`DISCOPT_MILP_SYM_ORBITAL_CLOSURE`, #2674). The stabilizer test
+    /// ([`Self::orbits`]) keeps or drops one map at a time, so a branching on a column
+    /// that every generator moves leaves no map, though the group's stabilizer of that
+    /// column is not trivial: on graphpart_clique-30 (3 generators, a group of order 12)
+    /// the search's first branching moved all three and orbital fixing made 5 fixings
+    /// in 1,887 nodes. A product of verified automorphisms is an automorphism, and the
+    /// method takes any set of them, so every element is a map it may use. Over the
+    /// caps (`CLOSURE_MAX_ELEMENTS`, `CLOSURE_MAX_ENTRIES`) the generators are kept.
+    pub fn with_group_closure(generators: &[Vec<usize>], ns: usize, c: &[f64]) -> Arc<Self> {
+        Self::build(generators, ns, c, true)
+    }
+
+    fn build(generators: &[Vec<usize>], ns: usize, c: &[f64], closure: bool) -> Arc<Self> {
         let mut gens: Vec<Vec<usize>> = Vec::new();
         for g in generators {
             assert!(g.len() >= ns, "a generator covers every structural column");
@@ -120,6 +172,15 @@ impl OrbitalReduction {
             }
             if p.iter().enumerate().any(|(j, &t)| j != t) && !gens.contains(&p) {
                 gens.push(p);
+            }
+        }
+        if closure {
+            let cap = CLOSURE_MAX_ELEMENTS.min(CLOSURE_MAX_ENTRIES / ns.max(1));
+            if let Some(all) = group_closure(&gens, ns, cap) {
+                crate::profile::incr_by(crate::profile::Ctr::MilpSymOrbClosureElements, all.len() as u64);
+                gens = all;
+            } else {
+                crate::profile::incr(crate::profile::Ctr::MilpSymOrbClosureTooLarge);
             }
         }
         let supports: Vec<Vec<usize>> = gens
@@ -606,13 +667,24 @@ mod tests {
                 .filter(|x| group.iter().all(|g| pred(&act(g, x))))
                 .collect();
             assert!(!feas.is_empty());
-            for use_group in [false, true] {
+            // (orbital maps, lex maps): the generators, the whole group, and the
+            // closure (`with_group_closure`) beside dynamic lex on the generators, as
+            // the search combines them under `DISCOPT_MILP_SYM_ORBITAL_CLOSURE`.
+            for mode in 0..3 {
+                let use_group = mode == 1;
                 let maps = if use_group {
                     group.clone()
                 } else {
                     gens.clone()
                 };
-                let mut orb = (*OrbitalReduction::new(&maps, n, &vec![0.0; n])).clone();
+                let mut orb = if mode == 2 {
+                    (*OrbitalReduction::with_group_closure(gens, n, &vec![0.0; n])).clone()
+                } else {
+                    (*OrbitalReduction::new(&maps, n, &vec![0.0; n])).clone()
+                };
+                if mode == 2 {
+                    assert_eq!(orb.gens.len(), group.len() - 1, "closure of {gens:?}");
+                }
                 orb.no_stabilizer = no_stabilizer;
                 let broken = orb.broken(&root_lo, &root_hi);
                 assert_eq!(broken.iter().any(|&b| b), *asym);
@@ -756,9 +828,32 @@ mod tests {
     fn every_orbit_keeps_a_representative() {
         let (trees, fired, pruned, orbits) = experiment(false).unwrap();
         assert!(
-            trees == 640 && fired > 1000 && pruned > 50 && orbits > 1000,
+            trees == 960 && fired > 1000 && pruned > 50 && orbits > 1000,
             "{trees} {fired} {pruned} {orbits}"
         );
+    }
+
+    /// `with_group_closure` (#2674): S3 on three binaries from the transpositions (0 1)
+    /// and (1 2), both of which move column 1. After `x1 >= 1` then `x0 <= 0`, the
+    /// stabilizer of column 1 is {id, (0 2)}, so `x2 <= 0` follows; the generators
+    /// alone fail the stabilizer test and give nothing.
+    #[test]
+    fn group_closure_keeps_the_stabilizer_of_a_column_every_generator_moves() {
+        let gens = vec![vec![1, 0, 2], vec![0, 2, 1]];
+        let c = [0.0; 3];
+        let path = [(1, false, 1.0), (0, true, 0.0)];
+        let (root_lo, root_hi) = ([0.0; 3], [1.0; 3]);
+        let (lo, hi) = ([0.0, 1.0, 0.0], [0.0, 1.0, 1.0]);
+        let run = |o: &OrbitalReduction| {
+            let broken = o.broken(&root_lo, &root_hi);
+            let mut out = Vec::new();
+            o.propagate(&path, &root_lo, &root_hi, &broken, &lo, &hi, 1e-9, &mut out);
+            out
+        };
+        let closed = OrbitalReduction::with_group_closure(&gens, 3, &c);
+        assert_eq!(closed.gens.len(), 5, "S3 less the identity");
+        assert_eq!(run(&closed), vec![(2, false, 0.0)]);
+        assert!(run(&OrbitalReduction::new(&gens, 3, &c)).is_empty());
     }
 
     /// Negative control: without the stabilizer condition the experiment must lose an
