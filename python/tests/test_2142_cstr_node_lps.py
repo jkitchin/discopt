@@ -19,8 +19,9 @@ decided 11 of the 12 at HiGHS's objective, and was RETIRED by its CLAUDE.md
 section 5 panel: cert-clean but not net-positive (cstr big-M was the only outcome
 it changed; ``launch`` ran 41% slower with 21 -> 241 ``Numerical`` LP verdicts).
 See ``docs/dev/flag-retirement-audit.md`` and ``docs/dev/data/2142-flag-panel/``.
-This file pins the defect, and holds the bar a future fix must meet as a strict
-xfail.
+This file pinned the defect and held the bar a fix must meet as a strict xfail;
+HiGHS's refactorization clock (#2705, default ON 2026-12-20) meets it, 10 of 12, so
+both tests now pin the decided state (``DISCOPT_LP_REFAC_SYNTHETIC_CLOCK=0`` gives 8).
 """
 
 from __future__ import annotations
@@ -111,15 +112,16 @@ def test_cstr_bigm_node_lps_pin_legacy_verdicts(replay):
     # ``DISCOPT_LP_PRIMAL_SKIP_FIXED``): lp0, lp1, lp5, lp6, lp7, lp9, lp10, lp11, each
     # optimal at HiGHS's objective on an audited point with a full row dual; lp3 is
     # ``numerical`` again (measured 2026-12-04, ``=0`` reproduces the 3).
+    # 8 -> 10 with HiGHS's refactorization clock (#2705,
+    # ``DISCOPT_LP_REFAC_SYNTHETIC_CLOCK``, default ON 2026-12-20): lp2 and lp8 too, at
+    # HiGHS's objective on audited points; lp3 and lp4 stay ``numerical``. ``=0``
+    # reproduces the 8.
     for i in num:
         if replay[i]["status"] == "optimal":
             ref = float(d[f"lp{i}_highs_obj"])
             assert abs(replay[i]["obj"] - ref) <= 1e-6 * (1.0 + abs(ref)), f"lp{i}"
             assert _audit_ok(d, i, np.asarray(replay[i]["x"])), f"lp{i}"
-    assert decided <= 8, (
-        f"{decided}/12 decided: the warm dual now decides the #2142 class; move the "
-        "strict xfail below to a pass and update this pin"
-    )
+    assert decided >= 10, f"{decided}/12 decided: the #2142 bar (10) regressed"
     executed += 1
     for i in num:
         assert replay[i]["status"] != "infeasible", f"lp{i}: false infeasible"
@@ -134,14 +136,12 @@ def test_cstr_bigm_node_lps_pin_legacy_verdicts(replay):
     assert executed == 1 + 1 + 12 + 3 * 4
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#2142: the warm dual leaves these node LPs undecided "
-    "(DISCOPT_LP_DUAL_REBUILD, which decided them, was retired by its panel)",
-)
 def test_cstr_bigm_node_lps_decided_at_highs_optimum(replay):
     """The bar a fix must meet: at least 10 of 12 ``Optimal`` at HiGHS's objective
-    on a point the original-LP audit accepts, with row duals for the NS bound."""
+    on a point the original-LP audit accepts, with row duals for the NS bound.
+
+    A strict xfail until #2705's refactorization clock (default ON 2026-12-20) met it:
+    10/12, with lp3 and lp4 still ``numerical``."""
     d = np.load(FIXTURE)
     num, _ = _kinds(d, len(replay))
     on_opt = [i for i in num if replay[i]["status"] == "optimal"]

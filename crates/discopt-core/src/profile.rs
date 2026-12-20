@@ -345,6 +345,8 @@ counters!(
     // rank-deficient or its enclosure did not verify.
     NodeNsProjectTry,
     NodeNsProjectRescue,
+    NodeNsProjectBasisTry,
+    NodeNsProjectBasisRescue,
     NodeNsProjectSingular,
     Phase1Pivots,
     // highs-parity P3.2: exact open-column Farkas checks run / that certified.
@@ -1434,6 +1436,13 @@ counters!(
     DualRefactorizations,
     DualRefacCap,
     DualRefacFtFail,
+    // #2705: refactorizations due to HiGHS's synthetic clock (the solve ticks since
+    // the build reached the build's own; `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK`) and to its
+    // update limit (5000 updates), in the dual loop and in the primal loops.
+    DualRefacClock,
+    DualRefacUpdateLimit,
+    RefacClock,
+    RefacUpdateLimit,
     // Why GMI separation produced nothing. `separate_gomory_cols` had FIVE
     // uncounted early returns, so a panel that never once looked at a tableau row
     // reported "0 cuts" — indistinguishable from "looked and found none". That is

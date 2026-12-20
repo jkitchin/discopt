@@ -160,12 +160,114 @@ pub(super) fn stall_patience_default() -> usize {
 /// Read once per process: the interval changes the pivot *path* (a refactorization
 /// reseeds `x_B` exactly), so flipping it mid-solve would make a measurement
 /// incomparable with itself.
+///
+/// #1008's sweep of this interval (100 / 200 / 500) never ran past 64 updates: feral's
+/// default `max_updates` of 64 cut every arm (`FeralLU::params` now raises it to the
+/// interval). Under [`refac_synthetic_clock`] the `HFactor` route refactorizes on cost
+/// instead and this interval applies only to the feral and dense routes (#2705).
 pub(super) fn refac_interval_default() -> usize {
     static INTERVAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *INTERVAL.get_or_init(|| {
         let raw = std::env::var("DISCOPT_LP_REFAC_INTERVAL").unwrap_or_default();
         parse_refac_interval(&raw).unwrap_or_else(|e| panic!("{e}"))
     })
+}
+
+/// HiGHS `kSyntheticTickReinversionMinUpdateCount` (`highs/util/HFactorConst.h`): the
+/// synthetic clock may call for a refactorization only after this many updates.
+pub(super) const SYNTHETIC_CLOCK_MIN_UPDATES: usize = 50;
+
+/// HiGHS's default `simplex_update_limit` (`highs/lp_data/HighsOptions.h`): the most
+/// updates a factor takes under the synthetic clock, whatever the clock says.
+pub(super) const SIMPLEX_UPDATE_LIMIT: usize = 5000;
+
+/// `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` (#2705): decide when to refactorize from cost,
+/// as HiGHS does, instead of after a fixed [`refac_interval_default`] updates.
+///
+/// HiGHS (`HEkk::updateFactor`, 1.15.1) refactorizes once the synthetic ticks of the
+/// solves made since the last build (`total_synthetic_tick_`: the entering column's
+/// FTRAN and the pivot row's BTRAN, plus the DSE FTRAN in the dual) reach the build's
+/// own ticks (`build_synthetic_tick_`), after at least
+/// [`SYNTHETIC_CLOCK_MIN_UPDATES`] updates, and at [`SIMPLEX_UPDATE_LIMIT`] updates in
+/// any case. A fixed count fits no basis: near-triangular bases whose solves are cheap
+/// refactorize far more often than they need to (piperout-d27's root LP spends ~7 of
+/// 16 s refactorizing), and bases whose solves grow expensive quickly refactorize too
+/// late. The ticks come from discopt's port of `HFactor` (`crate::lp::hfactor`), which
+/// counts them exactly as HiGHS does, so the rule applies only on that route; the feral
+/// and dense routes keep the fixed interval. With the clock on, the interval does not
+/// apply on the `HFactor` route. A failed or refused update still refactorizes at once.
+///
+/// HiGHS also halves the update limit after a rank-deficient build that it recovers by
+/// backtracking (`HEkk::getNonsingularInverse`); discopt's loops do not backtrack (a
+/// singular build ends the warm solve), so that half of the rule has nothing to act on.
+///
+/// Default ON since 2026-12-20 (a faithful HiGHS component, §5 bar 2): cert-clean and
+/// refactorizations 15,965 -> 2,220 on 57 MIPLIB LP relaxations (wall geomean 0.883).
+/// It was first held OFF because on the Rust MILP route it cost swath1 its
+/// certificate; the cause was the node bound, not the clock (any pivot-path change,
+/// e.g. a fixed interval of 56, 64 or 100, lost swath1 too), and the basis-guided
+/// projection retry (`DISCOPT_NS_PROJECT_BASIS`) fixed it. On that base: MIPLIB
+/// population certified 21 -> 22, MIPLIB-38 32 -> 33, MINLP corpus 60 -> 60, no
+/// soundness problem. The panels are in `docs/dev/performance-plan.md` §185 and the
+/// flag audit row.
+///
+/// Path-changing (the refactorization points reseed `x_B` and the duals exactly), so
+/// read once per process. Unset / `1` / `on` uses the clock, `0` / `off` restores the
+/// fixed interval; anything else is refused.
+pub(super) fn refac_synthetic_clock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_LP_REFAC_SYNTHETIC_CLOCK").unwrap_or_default();
+        parse_refac_synthetic_clock(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_refac_synthetic_clock(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Ok(false),
+        "" | "1" | "on" | "true" => Ok(true),
+        t => Err(format!(
+            "DISCOPT_LP_REFAC_SYNTHETIC_CLOCK={t:?}: use 1 (refactorize on HiGHS's \
+             synthetic clock, the default) or 0 (every DISCOPT_LP_REFAC_INTERVAL updates)."
+        )),
+    }
+}
+
+/// Why a factor is due for a refactorization after an update (see
+/// [`refac_synthetic_clock`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RefacDue {
+    No,
+    /// The fixed interval (`DISCOPT_LP_REFAC_INTERVAL`).
+    Interval,
+    /// The synthetic clock: the solve ticks since the build reached the build's.
+    Clock,
+    /// HiGHS's update limit under the synthetic clock.
+    UpdateLimit,
+}
+
+/// The refactorization rule after `updates` updates of the current factor: HiGHS's
+/// synthetic clock when `clock` is on and the factor keeps one (`HFactor` route), the
+/// fixed `interval` otherwise.
+pub(super) fn refac_due(
+    lu: &super::linsolve::FeralLU,
+    updates: usize,
+    interval: usize,
+    clock: bool,
+) -> RefacDue {
+    match lu.synthetic_clock().filter(|_| clock) {
+        Some((charged, build)) => {
+            if updates >= SIMPLEX_UPDATE_LIMIT {
+                RefacDue::UpdateLimit
+            } else if updates >= SYNTHETIC_CLOCK_MIN_UPDATES && charged >= build {
+                RefacDue::Clock
+            } else {
+                RefacDue::No
+            }
+        }
+        None if updates >= interval => RefacDue::Interval,
+        None => RefacDue::No,
+    }
 }
 
 /// `DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR`: recompute `x_B` and the reduced costs
@@ -3018,6 +3120,13 @@ impl<'a> PreparedDual<'a> {
 
         let mut updates = 0usize;
         let refac_interval = refac_interval_default();
+        let refac_clock = refac_synthetic_clock();
+        // #2705: the synthetic ticks of this pivot's solves HiGHS charges to its
+        // refactorization clock (`HEkkDual::updatePrimal`): the pivot row's BTRAN (the
+        // last one, when the DSE weight check re-chooses the row), the entering
+        // column's FTRAN and, under DSE, the FTRAN of the pivot row. Not the bound-flip
+        // FTRAN, and not the recomputes after a build.
+        let mut tau_tick = 0.0f64;
         // Dual Devex reference weights γ_i ≥ 1, one per basic slot. The leaving
         // variable maximizes (bound violation)²/γ_i — a cheap steepest-edge
         // approximation that cuts dual iterations versus plain largest-violation
@@ -3486,6 +3595,7 @@ impl<'a> PreparedDual<'a> {
                     return None;
                 }
             }
+            let rho_tick = lu.last_solve_tick();
             drop(t_btran);
             // HiGHS's DSE weight check (`HEkkDual::chooseRow`,
             // `acceptDualSteepestEdgeWeight`): the pivot row gives the exact weight
@@ -3795,6 +3905,7 @@ impl<'a> PreparedDual<'a> {
                     return None;
                 }
             }
+            let alpha_tick = lu.last_solve_tick();
             drop(t_ftran);
             let piv = alpha[r];
             if piv.abs() <= tol {
@@ -3907,6 +4018,7 @@ impl<'a> PreparedDual<'a> {
                     }
                     tau_nz.extend(0..m);
                 }
+                tau_tick = lu.last_solve_tick();
                 let mut dse = |i: usize| {
                     if i != r && alpha[i] != 0.0 {
                         let ratio = alpha[i] / piv;
@@ -4111,16 +4223,20 @@ impl<'a> PreparedDual<'a> {
             stat[q] = BASIC;
             drop(t_update);
             let t_luup = crate::profile::Timer::new(crate::profile::Phase::DualLuUpdate);
+            lu.charge_solve_ticks(rho_tick + alpha_tick + tau_tick);
+            tau_tick = 0.0;
             let need_refac = lu.update(r, &raw_q).is_err();
             drop(t_luup);
             updates += 1;
-            if need_refac || updates >= refac_interval {
+            let due = refac_due(&lu, updates, refac_interval, refac_clock);
+            if need_refac || due != RefacDue::No {
                 // #1008 D3: attribute the trigger. Priority FT-fail > cap, matching
                 // the primal loop's convention so the two are comparable.
-                crate::profile::incr(if need_refac {
-                    crate::profile::Ctr::DualRefacFtFail
-                } else {
-                    crate::profile::Ctr::DualRefacCap
+                crate::profile::incr(match due {
+                    _ if need_refac => crate::profile::Ctr::DualRefacFtFail,
+                    RefacDue::Clock => crate::profile::Ctr::DualRefacClock,
+                    RefacDue::UpdateLimit => crate::profile::Ctr::DualRefacUpdateLimit,
+                    _ => crate::profile::Ctr::DualRefacCap,
                 });
                 crate::profile::incr(crate::profile::Ctr::DualRefactorizations);
                 let t_refac = crate::profile::Timer::new(crate::profile::Phase::DualRefactor);
@@ -5656,6 +5772,137 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 13, "probe did not run every case it claims to");
+    }
+
+    /// `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` (#2705): unset is on (HiGHS's clock),
+    /// and anything that is neither on nor off is refused rather than read as off.
+    #[test]
+    fn refac_synthetic_clock_parses_or_refuses() {
+        let mut checked = 0;
+        for (raw, want) in [
+            ("", true),
+            ("0", false),
+            (" off ", false),
+            ("false", false),
+            ("1", true),
+            ("ON", true),
+            ("true", true),
+        ] {
+            assert_eq!(parse_refac_synthetic_clock(raw), Ok(want), "{raw:?}");
+            checked += 1;
+        }
+        for bad in ["2", "yes", "48", "clock"] {
+            assert!(
+                parse_refac_synthetic_clock(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 11, "probe did not run every case it claims to");
+    }
+
+    /// The #2705 rule on a real `HFactor`-route factor: the clock starts at zero at
+    /// each build and counts only what is charged; it calls for a refactorization once
+    /// the charged ticks reach the build's, but not before
+    /// [`SYNTHETIC_CLOCK_MIN_UPDATES`] updates, and at [`SIMPLEX_UPDATE_LIMIT`] updates
+    /// whatever the ticks; with the clock off, or on a route without ticks (feral), the
+    /// fixed interval decides.
+    #[test]
+    fn refac_due_follows_the_synthetic_clock() {
+        // A sparse, non-triangular 40x40 basis (diagonal plus a few off-diagonals), so
+        // the build and the solves both do some work.
+        let m = 40usize;
+        let mut a = vec![0.0f64; m * m];
+        for j in 0..m {
+            a[j * m + j] = 2.0 + j as f64 * 0.1;
+            a[j * m + (j * 7 + 3) % m] += 1.0;
+            a[j * m + (j * 13 + 5) % m] -= 0.5;
+        }
+        let sp = SparseCols::from_dense(&a, m, m);
+        let basis: Vec<usize> = (0..m).collect();
+        let mut checked = 0usize;
+
+        let mut lu = FeralLU::new();
+        lu.factorize_basis(m, &sp, &basis).expect("factor");
+        assert!(
+            super::super::linsolve::hfactor_active(),
+            "test needs the default HFactor route"
+        );
+        let (charged, build) = lu.synthetic_clock().expect("HFactor route keeps a clock");
+        assert_eq!(charged, 0.0);
+        assert!(build > 0.0, "build tick {build}");
+        checked += 2;
+
+        // HiGHS's solve tick prices the work the updates add (the U columns past `m`
+        // and the row etas), so a solve through a fresh factor's sparse path costs 0
+        // and one after an update costs more; solving never charges the clock itself.
+        let mut rhs = vec![1.0f64; m];
+        lu.ftran(&mut rhs).expect("ftran");
+        let fresh = lu.last_solve_tick();
+        let mut col = vec![0.0f64; m];
+        let (rows, vals) = sp.col(0);
+        for (k, &i) in rows.iter().enumerate() {
+            col[i] = 2.0 * vals[k];
+        }
+        col[(m / 2) % m] += 0.75;
+        lu.update(0, &col).expect("update");
+        let mut rhs = vec![1.0f64; m];
+        lu.ftran(&mut rhs).expect("ftran");
+        let updated = lu.last_solve_tick();
+        assert!(
+            updated > fresh,
+            "solve tick after an update {updated} vs fresh {fresh}"
+        );
+        assert_eq!(lu.synthetic_clock().unwrap().0, 0.0);
+        checked += 2;
+
+        // Clock off: the fixed interval.
+        assert_eq!(refac_due(&lu, 47, 48, false), RefacDue::No);
+        assert_eq!(refac_due(&lu, 48, 48, false), RefacDue::Interval);
+        // Clock on, nothing charged: no refactorization until the update limit.
+        assert_eq!(refac_due(&lu, 48, 48, true), RefacDue::No);
+        assert_eq!(
+            refac_due(&lu, SIMPLEX_UPDATE_LIMIT - 1, 48, true),
+            RefacDue::No
+        );
+        assert_eq!(
+            refac_due(&lu, SIMPLEX_UPDATE_LIMIT, 48, true),
+            RefacDue::UpdateLimit
+        );
+        checked += 5;
+
+        // Charged just below the build's ticks: not yet; at them: due, after the floor.
+        lu.charge_solve_ticks(build * 0.5);
+        lu.charge_solve_ticks(build * 0.5 - build * 1e-9);
+        assert_eq!(refac_due(&lu, 100, 48, true), RefacDue::No);
+        lu.charge_solve_ticks(build * 1e-9);
+        assert_eq!(
+            refac_due(&lu, SYNTHETIC_CLOCK_MIN_UPDATES - 1, 48, true),
+            RefacDue::No,
+            "the clock waits for HiGHS's minimum update count"
+        );
+        assert_eq!(
+            refac_due(&lu, SYNTHETIC_CLOCK_MIN_UPDATES, 48, true),
+            RefacDue::Clock
+        );
+        checked += 3;
+
+        // A new build resets the clock.
+        lu.factorize_basis(m, &sp, &basis).expect("refactor");
+        assert_eq!(lu.synthetic_clock().unwrap().0, 0.0);
+        assert_eq!(refac_due(&lu, 100, 48, true), RefacDue::No);
+        checked += 2;
+
+        // feral keeps no ticks: the interval applies even with the clock on.
+        let mut fl = FeralLU::new().feral_only();
+        fl.factorize_basis(m, &sp, &basis).expect("feral factor");
+        assert!(fl.synthetic_clock().is_none());
+        fl.charge_solve_ticks(1e30);
+        assert_eq!(refac_due(&fl, 47, 48, true), RefacDue::No);
+        assert_eq!(refac_due(&fl, 48, 48, true), RefacDue::Interval);
+        checked += 3;
+
+        assert_eq!(checked, 17, "probe did not run every case it claims to");
     }
 
     #[test]
