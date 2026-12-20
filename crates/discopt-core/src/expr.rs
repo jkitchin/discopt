@@ -1549,7 +1549,7 @@ impl ExprArena {
                 }
             } else {
                 shapes.record(self, cur);
-                let v = self.quad_combine(cur, &offsets, &memo, &shapes);
+                let v = self.quad_combine(cur, offsets, &memo, &shapes);
                 if let Some(rc) = v.as_ref() {
                     live += rc.iter().map(|q| q.n_terms()).sum::<usize>();
                     // Declining here keeps a would-be dense `Q` from ever being
