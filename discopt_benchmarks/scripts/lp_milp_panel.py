@@ -453,39 +453,6 @@ def worker(path: str, arm: str, time_limit: float, gap: float, max_nodes: int) -
     }
 
 
-#: Derived arms from ``run --arm-env``: name -> (base arm, extra environment). A derived
-#: arm is its base arm's route with a few env vars set, so a flag ON vs OFF A/B runs
-#: interleaved in one panel (CLAUDE.md §9) instead of two sequential runs.
-DERIVED: dict[str, tuple[str, dict[str, str]]] = {}
-
-
-def parse_arm_env(specs: list[str]) -> dict[str, tuple[str, dict[str, str]]]:
-    """Parse ``NAME=BASE:VAR=VAL[;VAR=VAL]`` specs; refuse anything malformed."""
-    out: dict[str, tuple[str, dict[str, str]]] = {}
-    for spec in specs:
-        name, sep, rest = spec.partition("=")
-        base, sep2, assigns = rest.partition(":")
-        if not (sep and sep2 and name and assigns):
-            raise SystemExit(f"--arm-env {spec!r}: expected NAME=BASE:VAR=VAL[;VAR=VAL]")
-        if name in (*ARM_BACKEND, "H0") or name in out:
-            raise SystemExit(f"--arm-env {spec!r}: arm name {name!r} is taken")
-        if base not in ARM_BACKEND:
-            raise SystemExit(f"--arm-env {spec!r}: base must be one of {sorted(ARM_BACKEND)}")
-        env: dict[str, str] = {}
-        for kv in assigns.split(";"):
-            k, eq, v = kv.partition("=")
-            if not (eq and k) or k in ("DISCOPT_LP_MILP_BACKEND", "DISCOPT_LP_STD_ENGINE"):
-                raise SystemExit(f"--arm-env {spec!r}: bad assignment {kv!r}")
-            env[k] = v
-        out[name] = (base, env)
-    return out
-
-
-def base_arm(arm: str) -> str:
-    """The arm whose route a (possibly derived) arm runs."""
-    return DERIVED[arm][0] if arm in DERIVED else arm
-
-
 def check_route(name: str, arm: str, res: dict) -> None:
     """Refuse a subprocess-arm row that was answered by the other engine's route.
 
@@ -495,7 +462,6 @@ def check_route(name: str, arm: str, res: dict) -> None:
     engine; it is kept -- its verdict is still checked against the oracle -- and
     reported as such, never as a measurement of the arm's engine.
     """
-    arm = base_arm(arm)
     want, env = ARM_ROUTE[arm], ARM_BACKEND[arm]
     if (
         res.get("env_backend") != env
@@ -523,8 +489,6 @@ def load_ok(gate: float | None, *loads: float) -> bool:
 
 def _run_sub(path: str, arm: str, a) -> dict:
     env = dict(os.environ, PYTHONUNBUFFERED="1")
-    extra = DERIVED[arm][1] if arm in DERIVED else {}
-    arm = base_arm(arm)
     if arm in ARM_BACKEND:
         env["DISCOPT_LP_MILP_BACKEND"] = ARM_BACKEND[arm]
         env.pop("DISCOPT_LP_STD_ENGINE", None)
@@ -532,15 +496,11 @@ def _run_sub(path: str, arm: str, a) -> dict:
             env["DISCOPT_LP_STD_ENGINE"] = ARM_STD_ENGINE[arm]
     cmd = [sys.executable, str(HERE), "worker", path, arm, str(a.time_limit), str(a.gap),
            str(a.max_nodes)]  # fmt: skip
-    env.update(extra)
     p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3 * a.time_limit + 120)
     lines = [ln for ln in p.stdout.splitlines() if ln.startswith("RESULT ")]
     if p.returncode != 0 or len(lines) != 1:
         return {"error": f"rc={p.returncode}", "stderr_tail": p.stderr[-1500:]}
-    res = json.loads(lines[0][len("RESULT ") :])
-    if extra:
-        res["arm_env"] = extra
-    return res
+    return json.loads(lines[0][len("RESULT ") :])
 
 
 def _incorrect_inf(res: dict, oracle_status: str) -> list[str]:
@@ -590,14 +550,11 @@ def cmd_run(a) -> int:
         if missing:
             raise SystemExit(f"instances not in manifest: {sorted(missing)}")
     arms = a.arms.split(",")
-    DERIVED.clear()
-    DERIVED.update(parse_arm_env(a.arm_env))
-    bad = [arm for arm in arms if arm not in (*ARM_BACKEND, "H0", *DERIVED)]
+    bad = [arm for arm in arms if arm not in (*ARM_BACKEND, "H0")]
     if bad:
-        raise SystemExit(f"unknown arms {bad}; expected a subset of R,S,H,H0 or an --arm-env name")
+        raise SystemExit(f"unknown arms {bad}; expected a subset of R,S,H,H0")
     hdr = _header()
     hdr["load_gate"] = a.load_gate
-    hdr["arm_env"] = {k: [b, e] for k, (b, e) in DERIVED.items()}
     print("header", json.dumps(hdr), "arms", arms, "n", len(mem), flush=True)
     rows: list[dict] = []
     if a.resume:
@@ -619,7 +576,7 @@ def cmd_run(a) -> int:
         load_start = os.getloadavg()[0]
         for rnd in range(a.rounds):
             for arm in arm_order(arms, rnd):
-                if base_arm(arm) == "S" and int(inst.is_int.sum()) > 0:
+                if arm == "S" and int(inst.is_int.sum()) > 0:
                     # The seam arm is the pure-LP route only; a MILP on it goes to HiGHS
                     # and would be a measurement of the wrong engine (ARM_ROUTE).
                     r = {"skipped": "arm S is the pure-LP route; this instance has integers"}
@@ -699,7 +656,7 @@ def cmd_run(a) -> int:
 
 #: ``run`` arguments that must match for ``--resume`` to append to an earlier run.
 RESUME_KEYS = ("manifest", "panel", "instances", "arms", "rounds", "time_limit", "gap",
-               "max_nodes", "h0_subprocess", "load_gate", "arm_env")  # fmt: skip
+               "max_nodes", "h0_subprocess", "load_gate")  # fmt: skip
 
 
 def tally(rows: list[dict], arms: list[str]) -> dict:
@@ -757,13 +714,8 @@ def resume_rows(path: Path, commit: str, args: dict) -> list[dict]:
             raise SystemExit(f"--resume: {path} was measured at {old_commit}; HEAD {commit} "
                              f"changes the code under test {changed}; a resumed run must "
                              "measure one solver")  # fmt: skip
-
-    # A run from before ``--arm-env`` has no such key: it ran no derived arm.
-    def norm(d: dict, k: str):
-        return d.get(k) or [] if k == "arm_env" else d.get(k)
-
-    diff = {k: (norm(old["args"], k), norm(args, k)) for k in RESUME_KEYS
-            if norm(old["args"], k) != norm(args, k)}  # fmt: skip
+    diff = {k: (old["args"].get(k), args.get(k)) for k in RESUME_KEYS
+            if old["args"].get(k) != args.get(k)}  # fmt: skip
     if diff:
         raise SystemExit(f"--resume: run arguments differ from {path}: {diff}")
     return old["rows"]
@@ -941,13 +893,6 @@ def main(argv=None) -> int:
     )
     r.add_argument("--load-gate", type=float, default=None,
                    help="mark walls not timing-valid when the 1-min load exceeds this")  # fmt: skip
-    r.add_argument(
-        "--arm-env",
-        action="append",
-        default=[],
-        help="a derived arm NAME=BASE:VAR=VAL[;VAR=VAL]: BASE's route with these env vars "
-        "set in its subprocess (e.g. RN=R:DISCOPT_HIGHS_NODE_BASIS=1), for a flag A/B",
-    )
     t = sub.add_parser("tiny")
     t.add_argument("--count", type=int, default=200)
     t.add_argument("--seed", type=int, default=0)

@@ -24708,194 +24708,19 @@ with `--python <arm>=<venv>` per arm and `--env rust_old:PYTHONPATH=<dir>`,
 `--env rust_new:PYTHONPATH=<dir>`, where `<dir>/sitecustomize.py` sets
 `sys.modules["highspy"] = None`; pool comparison and attribution scripts in the session
 scratchpad. Tests: `python/tests/test_bigm_hull_rust_lp.py`.
-
-## 182. #2700: the Rust MILP route on MIPLIB-38; feasibility jump brought to HiGHS 1.16.1 (2026-12-20)
-
-**Re-measured on `main` `51cc59f`** (the issue's first step), `miplib_panel.py run --arms
-R,H --rounds 3 --time-limit 20 --load-gate 2.0`, 4 cores, highspy 1.16.1: certified R
-105 / H 105 of 114, 0 incorrect, total wall R 573 s / H 432 s, geomean R/H **1.173** over
-the 34 instances both certify in every round (R slower on 18). R still loses neos-911970
-(0/3; H 3/3 at 8.9 s) and still wins gsvm2rl3 (3/3 at 9.8 s; H 0/3). Node counts are
-identical across rounds on every certified row, so node comparisons below are exact. 18 of
-38 instances ran over the load gate (load about 2 from the panel itself); their walls are
-indicative.
-
-**Feasibility jump was the 1.15.1 heuristic.** `bnb/feas_jump.rs` is a translation of
-HiGHS's `feasibilityjump.hh`, made from 1.15.1. 1.16.1, the version every panel compares
-against, changed three things in that file: the objective term of `resetMoves` and
-`updateWeights` is subtracted (`-=`, "to align objective minimization with score
-maximization"; 1.15.1 added it, so once a point was feasible the objective weight
-rewarded worse points); `JumpMove::updateValue` swaps a row's bounds for a negative
-coefficient (1.15.1 did not, and skipped the inverted range); `selectVariable` returning
-`UINT_MAX` ends the solve. Found on app2-2: before the root LP HiGHS's FJ finds 212,538.5
-(the optimum is 212,041.5), ours found 1,720,718; HiGHS's reduced-cost fixing against
-its near-optimal point then fixes 91 % of the columns.
-
-Replay against HiGHS 1.16.1 on the 38 raw models (presolve off, our FJ through
-`feasibility_jump_rows`, HiGHS's `J` value from its log): **36 of 38 identical** after the
-port (app2-2 212,045.5 both, neos17 0.5025270529 both). b-ball: ours returns 0.0, HiGHS
-logs no `J` row; its own `trySolution` rejects the point, as our caller's
-`validate_seed_incumbent` would. gsvm2rl3: ours 1.110, HiGHS 0.424. A HiGHS source build
-with a per-step trace places the divergence at step 0: HiGHS's FJ sees the continuous
-columns rescaled by powers of two (bound 2.0 in the file, 0.0156-0.5 inside FJ, presolve on
-or off), i.e. the simplex-scaled model. That is HiGHS's input, not a translation
-difference, and it is not reproduced. Rust tests:
-`feasibility_jump_improves_the_objective` and
-`feasibility_jump_negative_coefficient_matches_the_positive_form`, both failing on the
-1.15.1 code (the first returned `x = 10` for `min x + 3y, x + y >= 4`).
-
-**Panel with the port** (same command, same machine): certified R **102** / H 105, 0
-incorrect, total wall R 594 s / H 429 s, geomean R/H **1.174** over 34. Rows whose R
-nodes or certificates changed, plus app2-2 (1 node either way): app2-2 median 2.24 ->
-0.92 s (H 0.74 s; walls over the gate in both runs, so indicative), p0201 54 -> 118 nodes but 2.18 -> 1.91 s,
-neos-911970 / neos-2624317-amur / neos-3118745-obra still uncertified, and **gsvm2rl3
-3/3 -> 0/3**. On gsvm2rl3 the new FJ gives the better root (incumbent 0.5057 against
-0.600, root bound 0.1829 against 0.1790); the old run certified because its search found
-0.5575 by node 1,000 and closed at 2,050, a path the new root no longer takes. HiGHS itself
-does not certify gsvm2rl3 at 20 s. So the port is not the R/H gap's lever: it removes one
-cause (app2-2's heuristic) and moves one path-sensitive instance the other way.
-
-**Falsified, not shipped.**
-1. *HiGHS's restart before separation* (`evaluateRootNode` 1.16.1 lines 2337-2357:
-   after the first root LP, randomized rounding and reduced-cost fixing, restart when
-   `percentageInactiveIntegers() >= 10`). The port has only the check after separation.
-   Built behind a flag and tried on 7 instances: it never fired on app2-2 (with the FJ
-   fix the gap closes at the root first), and where it fired it was harmful:
-   mik-250-20-75-3 certified in 4,393 nodes / 12.0 s without it, feasible-only at 20 s
-   with it; mik-250-20-75-1 bound at 20 s -49,738 -> -49,906. Removed.
-2. *Strong-branching volume.* On mik-250-20-75-1 our search spent 1,655 strong-branching
-   LP iterations in 9,550 nodes against HiGHS's 21,905 in 734. The port's
-   `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` (HiGHS's `reliableatnode.clear()` per dive,
-   default OFF since #2448) was re-tried on the current stack, one round on 14 slow
-   instances: mik-250-20-75-3 4,393 -> 2,969 nodes, but mik-250-20-75-2 1,884 -> 2,417,
-   neos-3610040-iskar 5.1 -> 11.1 s, mik-250-20-75-1 and gsvm2rl3 still uncertified. Mixed,
-   not a fix; the SB gap stays the open lead for signature 1.
-3. `DISCOPT_MILP_ROOT_SEPA_CAP=1` (§180), one round on 10 instances: neos17 1,885 -> 645
-   nodes, p0201 54 -> 28, but neos-3611689-kaihu 302 -> 787 and mik-250-20-75-1 unchanged
-   (8,377). Not the gap; its population panel is still owed.
-
-**Where #2700 stands.** Not done: R 102 vs H 105 certified, geomean 1.174. Signature 1
-(tree size, the mik family: 5.1x / 2.3x / 1.9x / 1.5x) is the bulk of the gap, and the
-measured difference there is strong-branching volume and restarts (HiGHS restarts three
-times on mik-250-20-75-1, the port once), not the root bound (R -50,675.5 vs H -50,655.9
-after the root, 2 % of the root gap). Commands: `miplib_panel.py run` as above; replay and
-trace scripts in the session scratchpad.
-
-**The restart round cap, and what it rules out (2026-12-20, same session).** The port caps
-a restarted root's separation at `TOP_ROOT_SEPA_ROUNDS` (HiGHS: `maxSepaRounds =
-min(maxSepaRounds, nseparounds)` before a root restart). HiGHS's `nseparounds` counts every
-root round, the extra rounds after root RENS included. The port stores `round + 1` of the
-*last* pass, so on mik-250-20-75-1 a first root of 25 rounds followed by 3 rounds after
-RENS capped the restarted root at 3, and that root ended *weaker* than the first (-50,956
-against -50,675). Counting every round, as HiGHS does:
-
-- mik-250-20-75-1: the port now restarts twice (HiGHS: three times; the third is HiGHS's
-  restart before separation, falsified above), and the last root bound is -50,517
-  against HiGHS's -50,509. Yet the tree is still 6,000-12,000 nodes (HiGHS 461-734). So
-  the mik gap is **not** the root bound or the restart count: with both matched, the
-  tree is still an order of magnitude larger. That retracts the last paragraph's
-  "strong-branching volume and restarts" to "the in-tree search". The SB counter on
-  that run shows why SB is idle: 1,655 SB iterations, all in the first ~1,100 branchings,
-  then none for the remaining ~2,900 although each node had 22-43 unreliable candidates
-  and used 5 % of the SB budget. That is the never-cleared `reliableatnode` that
-  `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` addresses.
-- MIPLIB-38, R only, 3 x 20 s, against the FJ panel above: certified **102 -> 99**, total
-  wall 594 -> 658 s, geomean R/H 1.174 -> 1.186 (33 both-certify). It certifies
-  neos-911970 3/3 (423 nodes, 13.8 s; one of the issue's named losses) and loses
-  mik-250-20-75-1 and -3.
-- With `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET=1` and `DISCOPT_HIGHS_RESTART_INCUMBENT=1`
-  added (all three are HiGHS behaviour, so bar 2(a) would let a neutral result graduate):
-  certified **100**, total wall 677 s, geomean 1.274. Nodes fall on most rows
-  (mik-250-20-75-1 8,377 -> 3,208, -2 1,884 -> 156, p0201 118 -> 22, dcmulti 12 -> 2), but
-  wall rises on most of them (dcmulti 2.59 -> 4.91 s, neos-3610040-iskar 4.97 -> 11.21 s,
-  mik-250-20-75-3 certified -> not): the longer restarted roots and the SB volume cost
-  more than the smaller trees save. Harmful, not shipped. The deviation stays, with a
-  comment at the counter pointing here.
-
-So signature 1 is a per-node-cost problem as much as a tree-size one: the faithful
-components shrink the port's trees towards HiGHS's, and the port then pays more per round
-and per SB probe than HiGHS does. The next measurement for #2700 is the cost of one root
-separation round and one SB probe, R vs HiGHS, on dcmulti and mik-250-20-75-2 (where
-nodes match within 2x and wall does not).
-
-**Per-category cost, R vs HiGHS, on dcmulti and mik-250-20-75-2 (2026-12-20).** Same timers
-on both sides, top-level search only (sub-MIPs excluded), one run each, load < 1.5:
-HiGHS 1.16.1 built from source with counters around `rootSeparationRound`,
-`HighsSeparation::separate`'s rounds, the strong-branching `playground.solveLp` and
-`evaluateNode`'s `resolveLp` (presolve on, 1 thread, `mip_rel_gap` 1e-4); the port with
-the matching four timers (temporary, not committed). "it" is simplex iterations.
-
-| | dcmulti R | dcmulti H | mik-2 R | mik-2 H |
-|---|---|---|---|---|
-| wall (s) | 2.6 | 1.0 | 7.2 | 2.5 |
-| nodes | 12 | 9 | 1,884 | 270 |
-| root rounds: n x ms, it/round | 44 x 12.8, 49 | 16 x 8.6, 31 | 40 x 9.2, 31 | 79 x 5.7, 15 |
-| SB probes: n x ms, it/probe | 88 x 1.95, 35 | 116 x 0.67, 15 | 168 x 0.34, 8.2 | 1,304 x 0.30, 10.5 |
-| node LPs: n x ms, it/LP | 26 x 1.7, 38 | 61 x 0.43, 7 | 2,778 x 0.78, 21.6 | 800 x 0.25, 6.0 |
-| node LP total (s) | 0.04 | 0.03 | 2.15 | 0.20 |
-| sub-MIPs (s, calls) | 1.8, 10 | 0.77, 11 | 1.3, 8 | 1.0, 45 |
-
-(R's sub-MIP time is the profile's inclusive `SubMip` timer; H's is its `subMIP time`.)
-
-1. **Per simplex iteration the engines are at parity**: node and SB LPs 36-56 us/it on R,
-   28-62 us/it on H. The gap is in how many iterations, rounds and nodes, not in the LP
-   engine (as the flag audit's NODE_BASIS row already found for neos-911970).
-2. **mik-250-20-75-2 is node-LP time**: 2.15 s against 0.20 s, from 3.5x the node LPs and
-   3.6x the iterations per LP. The split counters put it on node selection: 1,045 of R's
-   1,884 nodes are jumps (a queue pick or backtrack) at 49.6 it each, against 9.7 it for a
-   plunge. `DISCOPT_HIGHS_NODE_BASIS=1` (HiGHS's stored node basis; default OFF, its §5
-   panel owed) lowers R's iterations per node LP from 21.6 to 13.6 here (8.6 vs 9.3 s with
-   profiling on, nodes 1,884 -> 2,180). Strong branching is not the cost: H spends 0.39 s
-   on it, R 0.06 s.
-3. **dcmulti is root rounds and sub-MIPs.** R runs 2.75x HiGHS's root rounds, each 1.5x
-   as long (1.6x the iterations per round). The extra rounds are two port deviations,
-   seen in a per-round trace: after root RENS the port runs a second full stall-governed
-   loop (5 rounds here) where HiGHS runs one round, and only when the global domain
-   changed; and a restarted root's cap (5) applies to each pass, so it ran 4 + 5 rounds.
-   HiGHS ran 16 and stopped at its `2 sqrt(maxTreeSizeLog2)` cap (stall count 0
-   throughout). Sub-MIPs are the larger item: 1.8 s against 0.77 s for the same number
-   of calls, not yet broken down.
-4. One-run probes, not shipped: one separation round after root RENS (as HiGHS) took
-   dcmulti 2.56 -> 2.05 s but mik-250-20-75-2 7.2 -> 10.9 s (1,884 -> 4,228 nodes);
-   `DISCOPT_MILP_ROOT_SEPA_CAP=1` changes neither much (44 -> 40 rounds on dcmulti, the
-   cap only binds pass 0).
-
-Next for #2700: the NODE_BASIS §5 panel (a faithful HiGHS component, so neutral graduates
-it), then a breakdown of dcmulti's sub-MIP time.
-
-**`DISCOPT_HIGHS_NODE_BASIS` graduated (2026-12-20).** The per-category table above put
-mik-250-20-75-2's gap on node-LP iterations after a queue pick, which HiGHS's stored node
-basis addresses; the port had it default OFF with its panel owed. Panel on `277c7f3`, arms
-interleaved in one run with the new `--arm-env` option (`miplib_panel.py run --arms R,RN,H
---arm-env RN=R:DISCOPT_HIGHS_NODE_BASIS=1 --rounds 3 --time-limit 20 --load-gate 2.0`; 5 of
-38 rows over the gate):
-
-| arm | certified | total wall | geomean / H (34 both-certify) |
-|---|---|---|---|
-| R (flag off) | 102 | 599 s | 1.173 |
-| RN (flag on) | 105 | 532 s | 1.140 |
-| H | 105 | 431 s | 1 |
-
-0 incorrect of 342 solves, no certificate lost; RN certifies neos-2624317-amur 3/3 (R 0/3,
-H 0/3). Geomean wall RN/R 0.972 over the 34 rows both certify (RN faster on 18), nodes
-0.97. Largest moves: mik-250-20-75-5 16.1 -> 9.6 s, mik-250-20-75-1 20.0 -> 13.0 s,
-enlight_hard 10.1 -> 6.8 s; slower: 23588 5.4 -> 6.5 s. Both §5 bars pass, so the flag is
-default ON with `=0` kept. #2700 after it: R certifies as many as H (105 = 105), geomean
-1.140 > 1.0, so the issue's wall criterion is still open.
-
-## 183. #2492: undercover's sub-MIP on the engine switch; DOF-deficient models; row fitting by slice (2026-12-20)
+## 182. #2492: undercover's sub-MIP on the engine switch; DOF-deficient models; row fitting by slice (2026-12-20)
 
 Measured on `main` `d33b161`, 4 vCPU, instances from minlplib.org. Scripts and run data
 in the session scratchpad, not committed.
 
-### 183.1 Where the 33 stand
+### 182.1 Where the 33 stand
 
 30 s `Model.solve`, one run each, 2 jobs: 12 of the 33 end with a point (arki0009,
 arki0016, chp_shorttermplan2b, crudeoil_lee3_07, gabriel09, mpbp_46, nd_netgen-2000-2-5,
 pooling_sppb0stp, portfol_robust200_03, waterno2_09/12/18). Several are noisy across runs
 (gams02, waterno2_24, deb8, transswitch0039r found in earlier PRs; see 183.5).
 
-### 183.2 Class D (pooling `stp`): what was in the way
+### 182.2 Class D (pooling `stp`): what was in the way
 
 - **All nine `stp` pooling formulations of MINLPLib declare more equality rows than
   columns** (sppc1stp 9600 on 6613; sppb5stp 15928 on 9753); none of the 18 `pq`/`tp`
@@ -24918,7 +24743,7 @@ pooling_sppb0stp, portfol_robust200_03, waterno2_09/12/18). Several are noisy ac
   outside HiGHS's coefficient window (`getrow().toarray()` over 9191 columns, then a LIL
   write-back): O(rows x columns). HiGHS itself solved it in under 1 s.
 
-### 183.3 Changes
+### 182.3 Changes
 
 1. `_fit_rows_to_window` fits each misfit row on its CSR slice (sorted, duplicates summed)
    and reassembles the matrix from slices. Bound-neutral: `_prepare_cut_row` reads only a
@@ -24937,7 +24762,7 @@ pooling_sppb0stp, portfol_robust200_03, waterno2_09/12/18). Several are noisy ac
    equality rows than free columns, LP-only undercover runs before the shared start, as on
    the general schedule.
 
-### 183.4 Measurements
+### 182.4 Measurements
 
 - A/B (2), 30 s, 2 reps, the nine `stp` models, (2) ON in both arms: sppb5stp 2/2 vs 0/2
   (-30196.22), sppc1stp 2/2 vs 0/2 (-10999.07), both verified; found by undercover 7.2 s
@@ -24958,7 +24783,7 @@ pooling_sppb0stp, portfol_robust200_03, waterno2_09/12/18). Several are noisy ac
   arms (`linear_reference`). Read as spread. Verdict: both graduated (cert-clean; (3)
   measurably helpful on its class, (2) its prerequisite and neutral elsewhere).
 
-### 183.5 Falsified or not shipped
+### 182.5 Falsified or not shipped
 
 - **"Locks starves the class-B start" (deb8, gams02).** Since #2643 locks runs first on 0.4
   of the phase and ran to its 3.6 s cap without a point on deb8, gams02 and
@@ -24977,7 +24802,7 @@ pooling_sppb0stp, portfol_robust200_03, waterno2_09/12/18). Several are noisy ac
 - One 30 s solve of nuclear14b (locks OFF) ended at 41.4 s; its rerun ended at 31.2 s. Not
   reproduced; recorded.
 
-### 183.6 What remains for #2492
+### 182.6 What remains for #2492
 
 Without a point at 30 s, by cause: gastrans582 x6 (#2595); the class-B/C NLP-bound
 instances deb8, gams02, transswitch0039r, nuclear14a/14b/25a, crudeoil_li05 (schedule and

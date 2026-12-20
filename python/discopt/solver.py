@@ -18081,7 +18081,7 @@ def _uc_lp_ref_enabled() -> bool:
 def _heur_first_dof_first_enabled() -> bool:
     """``DISCOPT_HEUR_FIRST_DOF_UNDERCOVER`` (#2492), read at call time. Default ON
     since its section 5 panel (``docs/dev/flag-retirement-audit.md``,
-    ``performance-plan.md`` section 183); ``=0`` opts out.
+    ``performance-plan.md`` section 182); ``=0`` opts out.
 
     ON: on a model of a class schedule (#2491: no integer column, or only linear
     rows) that :func:`_heur_first_dof_deficient` finds DOF-deficient, LP-only
