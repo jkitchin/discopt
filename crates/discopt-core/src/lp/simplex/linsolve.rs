@@ -229,10 +229,11 @@ pub(crate) fn pin_pivoting_for_this_thread(rule: LuPivoting) {
 /// this rule.
 ///
 /// This governs only factorizations that run on feral: the numeric-focus and
-/// singular-perturb modes, the `engine_retry` fallback, and every basis under
-/// `DISCOPT_LU_ENGINE=feral` (on the default engine, 19 of the 74 corpus instances
-/// reach one). Both rules feed `refactor_markowitz`, so the in-place refactor and the
-/// `natural` symbolic placeholder apply to either.
+/// singular-perturb modes, and every basis under `DISCOPT_LU_ENGINE=feral` (on the
+/// default engine, 19 of the 74 corpus instances reach a feral factor). The
+/// `engine_retry` fallback keeps `Markowitz` (see [`sparse_pivoting`]). Both rules
+/// feed `refactor_markowitz`, so the in-place refactor and the `natural` symbolic
+/// placeholder apply to either.
 pub(crate) fn lu_pivoting() -> LuPivoting {
     #[cfg(test)]
     if let Some(p) = PIVOTING_PINNED.get() {
@@ -247,6 +248,30 @@ pub(crate) fn lu_pivoting() -> LuPivoting {
             other => panic!("DISCOPT_LU_PIVOTING={other:?} is not recognized (suhl|markowitz)"),
         },
     })
+}
+
+/// The sparse pivoting rule of the factorization being built on this thread:
+/// [`lu_pivoting`], except inside the `HFactor` route's failure-triggered feral retry
+/// (`primal::engine_retry`, on the default engine), which keeps `Markowitz`.
+///
+/// That retry exists because the two factorizations take different pivot paths, and a
+/// few ill-conditioned LPs refused on one decide on the other. `MarkowitzSuhl` is
+/// `HFactor`'s own INVERT organisation, so a retry under it repeats much of the path
+/// that just failed. Measured on the #2142 cstr big-M warm node LPs
+/// (`test_2142_cstr_node_lps`, with #2705's refactorization clock): retry under
+/// `MarkowitzSuhl` 8 of 12 decided (51 retries, 3 rescues), under `Markowitz` 10 of 12
+/// (34 retries, 5 rescues), every other factorization under `MarkowitzSuhl` in both.
+/// Under `DISCOPT_LU_ENGINE=feral` there is no retry and [`lu_pivoting`] applies
+/// everywhere; a test's [`pin_pivoting_for_this_thread`] wins over both.
+fn sparse_pivoting() -> LuPivoting {
+    #[cfg(test)]
+    if let Some(p) = PIVOTING_PINNED.get() {
+        return p;
+    }
+    if hfactor_engine_enabled() && HFACTOR_SUPPRESSED.get() {
+        return LuPivoting::Markowitz;
+    }
+    lu_pivoting()
 }
 
 /// Force-dense cutoff: at or below this `m`, a dense LU is always at least as
@@ -791,7 +816,7 @@ impl FeralLU {
     fn params(&self) -> LuParams {
         let default = LuParams::default();
         LuParams {
-            pivoting: lu_pivoting(),
+            pivoting: sparse_pivoting(),
             max_updates: default
                 .max_updates
                 .max(super::dual::refac_interval_default()),
@@ -1587,6 +1612,20 @@ mod tests {
             return;
         }
         assert_eq!(lu_pivoting(), LuPivoting::MarkowitzSuhl);
+        assert_eq!(FeralLU::new().params().pivoting, LuPivoting::MarkowitzSuhl);
+    }
+
+    /// #2708: the `HFactor` route's feral retry keeps `Markowitz` whatever the default
+    /// rule, so it takes a pivot path different from `HFactor`'s INVERT (see
+    /// `sparse_pivoting`); outside the retry the default rule applies.
+    #[test]
+    fn engine_retry_factors_keep_markowitz() {
+        if std::env::var_os("DISCOPT_LU_PIVOTING").is_some() || !hfactor_engine_enabled() {
+            return;
+        }
+        assert_eq!(FeralLU::new().params().pivoting, LuPivoting::MarkowitzSuhl);
+        let inside = with_hfactor_suppressed(|| FeralLU::new().params().pivoting);
+        assert_eq!(inside, LuPivoting::Markowitz);
         assert_eq!(FeralLU::new().params().pivoting, LuPivoting::MarkowitzSuhl);
     }
 
