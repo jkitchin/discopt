@@ -724,8 +724,8 @@ def _checked_answer(
 
     1. the best-ranked candidate found infeasible, once every better one is decided
        or the time is up;
-    2. when ``res`` is rejected, a :func:`_repair` of it (half the time is kept for
-       that), else the whole model;
+    2. when ``res`` is rejected, a :func:`_repair` of it (at least half the time is
+       kept for that), else the whole model;
     3. when ``res`` only ran out of time, the whole model if that was found
        infeasible, else ``res`` itself: the whole model is then no better checked.
 
@@ -764,7 +764,8 @@ def _checked_answer(
                 # Short of a better subsystem the whole model is now the answer
                 # whatever its own verdict: no solve to spend on it.
                 order = [k for k in order if k < n_sub]
-                stop = min(stop, t0 + 0.5 * (deadline - t0))
+                wait = min(0.5 * (deadline - t0), CHECKER_SOLVE_CAP_S)
+                stop = min(stop, t0 + wait)
                 if on_reject is not None:
                     on_reject()
             best = winner()
