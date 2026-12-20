@@ -224,6 +224,7 @@ def _probe(name: str, mode: str, max_nodes: int, **env_set: str) -> dict:
             "DISCOPT_HEUR_SKIP_DRIVE_OUT",
             "DISCOPT_FARKAS_EXPORT_CERTIFIED",
             "DISCOPT_SYM_DEEP_FIND",
+            "DISCOPT_FARKAS_FRACTION_FREE",
         ):
             env.pop(k)
     env.update(env_set)
@@ -264,6 +265,26 @@ def test_row_form_exact_farkas_agrees_with_the_column_form_2225():
     # Bound-neutral: the same verdict, nodes and exact rescues either way.
     assert (chk["status"], chk["nodes"]) == (col["status"], col["nodes"])
     assert chk["ctr"]["FarkasExactRescue"] == col["ctr"]["FarkasExactRescue"]
+
+
+def test_fraction_free_exact_check_is_bound_neutral_2720():
+    """#2720, misc05inf: the exact Farkas check's elimination and reduced costs on the
+    fraction-free route (``DISCOPT_FARKAS_FRACTION_FREE``) are the rational reference's
+    values in another representation. ``check`` runs the reference beside it on every
+    solve and every exact reduced cost and panics on a disagreement; the search, its
+    exact rescues and the rays it exports are those of ``=0``."""
+    chk = _probe(
+        "misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FRACTION_FREE="check"
+    )
+    ref = _probe(
+        "misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FRACTION_FREE="0"
+    )
+    assert chk["ctr"]["FarkasFfAttempt"] > 0
+    assert chk["ctr"]["FarkasFfOverCap"] == 0
+    assert ref["ctr"]["FarkasFfAttempt"] == 0
+    assert (chk["status"], chk["nodes"]) == (ref["status"], ref["nodes"])
+    for k in ("FarkasExactAttempt", "FarkasExactRescue", "FarkasExactRayExported"):
+        assert chk["ctr"][k] == ref["ctr"][k] > 0, k
 
 
 def test_heuristic_completion_lps_are_warm_and_take_the_dual_verdict_2225():

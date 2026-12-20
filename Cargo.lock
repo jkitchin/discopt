@@ -59,6 +59,7 @@ dependencies = [
  "libc",
  "libm",
  "num-bigint",
+ "num-integer",
  "num-rational",
  "num-traits",
  "rayon",

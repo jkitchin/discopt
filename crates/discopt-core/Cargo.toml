@@ -253,6 +253,8 @@ rayon = { version = "1.10", optional = true }
 # a float ray cannot certify an LP's infeasibility when it must have an exactly-zero
 # reduced cost on a free column, so that check is done over the rationals.
 num-bigint = "0.4"
+# num-integer: gcd/lcm for the fraction-free exact solve (`lp/simplex/exact_ff.rs`, #2720).
+num-integer = "0.1"
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std"] }
 num-traits = "0.2"
 # libm: portable libm implementation. Provides erf() (and other special

@@ -205,6 +205,11 @@ timed_phases!(
     FarkasExactSolve,
     FarkasExactReduced,
     FarkasExactFinal,
+    // #2720: the fraction-free solve's back-substitution, and its basis solves.
+    FarkasFfBacksub,
+    FarkasFfBasisSolve,
+    // #2720: exact attempts on the reference route because a work sink is metering.
+    FarkasExactMetered,
     DualFtran,
     DualUpdate,
     DualLuUpdate,
@@ -568,6 +573,14 @@ counters!(
     FarkasExactRayExported,
     FarkasExactProvedAgain,
     FarkasExactFloatRefuted,
+    // #2720: fraction-free solves whose work bound passed a reference cap, and the
+    // exact attempts redone the reference way because of one.
+    FarkasFfOverCap,
+    FarkasFfRerun,
+    // #2720: exact attempts on the fraction-free route, and those left on the
+    // reference route because a work sink (a heuristic sub-MIP's budget) is metering.
+    FarkasFfAttempt,
+    FarkasFfMetered,
     TolRobustFarkasRefused,
     // ...and FBBT emptiness verdicts confirmed over the relaxed rows / refused there.
     TolRobustFbbtConfirm,
