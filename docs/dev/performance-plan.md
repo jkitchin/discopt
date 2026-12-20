@@ -24948,8 +24948,36 @@ reads False). This is the convexity classifier's precedent (`ConvexityBudgetExce
 read as UNKNOWN), not a truncated rewrite.
 
 Result, pedigree_ex1058 at 30 s, two runs, load about 2: the process ends 30.70 and 30.82 s
-after start, import included (was 33.6-35 s). The rest of the overrun is the LP dive's
-own 0.6 s past its budget (183.3), left for a later change.
+after start (was 33.6-35 s). That includes 0.58 s of import and `.nl` read; timed from
+`Model.solve`, the solve takes 30.07 s. **Correction:** an earlier version of this section
+(and of PR #2725's description) said the rest of the overrun was the LP dive's own 0.6 s past
+its budget. Measured from the solve's start there was no rest: the probe stops at the solve's
+deadline, so a late dive only takes time from the probe.
+
+The dive's lateness is fixed all the same (184.1), since it overruns its own budget
+wherever it runs.
+
+### 184.1 The LP dive ends at its published deadline
+
+pedigree_ex1058, `_lp_dive_point` at a 4.9 s budget: 0.78-0.85 s late. Timing each step
+showed two causes:
+
+- The kernel spec build reached the deadline and declined (it stops within 33 ms of the
+  deadline standalone). `make_node_lp` then built the Python engine anyway, which took
+  0.52 s, all past the deadline, for a dive that could not use it.
+- `_lp_dive_scoped` passed `lp_dive` the whole `budget` again, but the call started after
+  the deep-recursion worker and the context copy had used about 0.2 s of it.
+
+Fixes:
+
+- `make_node_lp` returns `None` once the deadline has passed, and `search` stops with
+  reason "time limit".
+- `lp_dive` gets the time left until the published deadline.
+
+After both: 0.03 and 0.06 s late at 4.9 and 6.3 s budgets. In the 30 s solve the dive
+ends at 27.95-28.09 s (was 28.5-28.7). Without a deadline nothing changes:
+`make_node_lp` builds the same engine. The tests are in `test_2492_lp_dive_deadline.py`;
+all 3 fail on the old code.
 
 Bound-neutral: with a deadline that has not passed the walks only count, and
 `WalkDeadline(None)` (no solve deadline) neither counts nor reads the clock.

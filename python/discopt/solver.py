@@ -19124,7 +19124,10 @@ def _lp_dive_scoped(
     model._solve_deadline = deadline
     _role1 = _ROLE1_DEADLINE.set(deadline)
     try:
-        r = _H.lp_dive(model, time_limit=budget, stop=stop, threads=threads, **dive_kw)
+        # The time left to the published deadline, not ``budget`` again: the call
+        # starts after the deep-recursion worker and the context copy (#2492).
+        left = max(0.0, deadline - time.perf_counter())
+        r = _H.lp_dive(model, time_limit=left, stop=stop, threads=threads, **dive_kw)
     except Exception as exc:  # noqa: BLE001 - logged at WARNING; the solve continues
         logger.warning("lp_dive (#2491) raised %s: %s", type(exc).__name__, exc)
         return None
