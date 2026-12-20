@@ -1556,14 +1556,15 @@ class TestComplementarity:
         # Complementarity holds: x^2 * y == 0.
         assert (r.x["x"] ** 2) * r.x["y"] == pytest.approx(0.0, abs=1e-3)
 
-    @pytest.mark.slow
-    def test_disjunctive_encoding_explores_fewer_nodes_than_bilinear(self):
-        # Performance: the disjunctive encoding branches on the finite
-        # (x == 0) ∨ (y == 0) choice and prunes with the integrality-aware FBBT,
-        # so it explores far fewer B&B nodes -- and certifies a zero gap --
-        # versus the smooth x*y == 0 encoding, which needs spatial branching on
-        # the bilinear term and stalls against MPCC constraint-qualification
-        # failures.
+    def test_disjunctive_encoding_explores_no_more_nodes_than_bilinear(self):
+        # The disjunctive encoding branches on the finite (x == 0) v (y == 0)
+        # choice and prunes with the integrality-aware FBBT, and certifies a zero
+        # gap. This used to assert it explored strictly FEWER nodes than the smooth
+        # x*y == 0 encoding, which then stalled on spatial branching. That premise
+        # no longer holds: measured 2026-12-19 on e61f4b3, the bilinear model goes
+        # to the native spatial kernel and certifies in 3 nodes (0.36 s), the same
+        # as the disjunctive one (convex MIQP B&B, 3 nodes, 0.27 s). It is no
+        # longer marked slow: no CI lane ran it, which is how the drift went unseen.
         def disjunctive():
             m = dm.Model("disj")
             x = m.continuous("x", lb=0, ub=10)
@@ -1588,8 +1589,8 @@ class TestComplementarity:
         # Both reach the same global optimum (1.0)...
         assert rd.objective == pytest.approx(1.0, abs=1e-3)
         assert rb.objective == pytest.approx(1.0, abs=1e-3)
-        # ...but the disjunctive tree is markedly smaller.
-        assert rd.node_count < rb.node_count
+        # ...and the disjunctive tree is no larger.
+        assert rd.node_count <= rb.node_count
         # and its optimality gap is certified to (near) zero.
         assert rd.gap == pytest.approx(0.0, abs=1e-6)
 

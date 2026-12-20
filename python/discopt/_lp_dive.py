@@ -5,16 +5,21 @@ a sub-solve heuristic), as one primal heuristic:
 
 1. **FBBT** on the declared box (Rust worklist propagation).
 2. **OBBT** on the McCormick LP over the columns that appear in nonlinear terms: one
-   filtered, warm-started HiGHS round, split statically over ``threads`` models
-   (highspy releases the GIL during ``run``).
+   filtered, warm-started round, split statically over ``threads`` LP models (both
+   engines release the GIL during a solve).
 3. **Dive.** Depth first from the OBBT box. At every node the box is propagated and
-   the McCormick LP is rebuilt on it and solved on HiGHS, warm-started from the
-   parent's basis. A refutation backtracks. Otherwise three children are pushed: the
+   the McCormick LP is rebuilt on it and solved, warm-started from the parent's
+   basis. A refutation backtracks. Otherwise three children are pushed: the
    far side and the near side of the most fractional free integer, and on top a child
    that fixes every free integer the LP has integral.
 4. **Completion.** When the LP point is integral on every free integer, those values
    are fixed on the FBBT box (not the OBBT box), the box is propagated, and the
    continuous NLP is solved there.
+
+The LPs are solved on HiGHS, or on discopt's own Rust simplex under the opt-in
+``DISCOPT_LP_DIVE_ENGINE=rust`` (:func:`lp_engine`, #2676). Without ``highspy`` and
+without the opt-in the dive declines, as before #2676: the Rust path does not yet
+find the points HiGHS finds (see :func:`lp_engine`).
 
 The OBBT and node boxes only steer the search. The completion NLP is posed on the
 FBBT box with the integers fixed, and the caller's gate verifies every returned
@@ -32,7 +37,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -96,14 +101,16 @@ def _ms_left(deadline: Optional[float]) -> Optional[int]:
 
 
 def _milp_arrays(milp, n: int, highspy):
-    """``(A csr, b_ub, c, col_lo, col_hi)`` of a relaxation, HiGHS infinities."""
+    """``(A csr, b_ub, c, col_lo, col_hi)`` of a relaxation, HiGHS infinities
+    (``inf`` when ``highspy`` is :data:`RUST`)."""
     import scipy.sparse as sp
 
+    inf = np.inf if highspy == RUST else highspy.kHighsInf
     A = sp.csr_matrix(milp._A_ub)
     lo = np.array([b[0] if b[0] is not None else -np.inf for b in milp._bounds], float)
     hi = np.array([b[1] if b[1] is not None else np.inf for b in milp._bounds], float)
-    lo[lo <= -_INF] = -highspy.kHighsInf
-    hi[hi >= _INF] = highspy.kHighsInf
+    lo[lo <= -_INF] = -inf
+    hi[hi >= _INF] = inf
     return A, np.asarray(milp._b_ub, float), np.asarray(milp._c, float), lo, hi
 
 
@@ -133,12 +140,154 @@ def _new_highs(highspy):
     return h
 
 
+#: The value of a node LP's ``highspy`` argument that selects the Rust engine.
+RUST = "rust"
+
+
+def lp_engine() -> str:
+    """The dive's LP engine, ``"highs"`` (default) or ``"rust"`` (#2676), read at call
+    time from ``DISCOPT_LP_DIVE_ENGINE``.
+
+    A documented opt-in, not a stalled graduation. The dive's LPs only steer a
+    heuristic whose points are verified on the declared model; nothing it computes is
+    published as a bound, so no certificate depends on the choice.
+
+    Why the Rust engine is not the default, even without ``highspy`` (measured
+    2026-12-19 on ``ce352c8`` + this change, standalone ``lp_dive`` at 45 s with the
+    concurrent settings, Linux, 4 cores, load 2-4): HiGHS found a verified point on 5 of
+    6 gastrans582 instances (warm15 at 22 s; cold13_95, warm15_95, cool12, mild11 at 45
+    s; not warm31_95); the Rust engine found none in 9 runs over the same 6, and started
+    no completion NLP in any of them. Two causes, each measured on gastrans582_warm15's
+    15311 x 5243 kernel node LP: (1) ``solve_lp_warm_csc_py`` is stateless, so every
+    solve re-marshals, rescales and refactorizes: a warm re-solve with nothing changed
+    costs 16 ms, an OBBT probe 18 ms median against HiGHS's 3.2 ms (160 probes,
+    objectives equal), and the dive's OBBT rounds take about twice HiGHS's wall; and
+    some warm node solves run to the 2 s node cap (5-6 dropped subtrees per dive). (2)
+    The node LP of a constant objective is a feasibility LP, so the vertex steers the
+    dive; the Rust vertices are more fractional (gastrans582_mild11 root: 88 of 234 free
+    integers fractional, HiGHS 57). What would change it: a persistent Rust LP
+    (factorization kept across cost and bound changes, as a ``Highs`` object keeps it),
+    then a re-run of the same 45 s comparison and a 30 s solve panel on the gastrans582
+    family with ``highspy`` blocked. Without ``highspy`` the default declines, as before
+    #2676.
+    """
+    import os
+
+    raw = os.environ.get("DISCOPT_LP_DIVE_ENGINE", "").strip().lower()
+    if not raw:
+        return "highs"
+    if raw not in ("highs", RUST):
+        raise ValueError(f"DISCOPT_LP_DIVE_ENGINE={raw!r}: expected 'highs' or 'rust'")
+    return raw
+
+
+def lp_engine_arg():
+    """The node LPs' ``highspy`` argument for :func:`lp_engine`: the ``highspy``
+    module, or :data:`RUST`. HiGHS without ``highspy`` raises
+    :class:`~discopt._optional_highs.MissingHighsError`."""
+    if lp_engine() == RUST:
+        return RUST
+    from discopt._optional_highs import require_highspy
+
+    return require_highspy("the lp_dive heuristic")
+
+
+class _RustLp:
+    """``min c x  s.t.  row_lo <= A x <= row_hi,  col_lo <= x <= col_hi`` in the
+    standard form of ``discopt._rust.solve_lp_warm_csc_py`` (#2676): one logical
+    column per row (:mod:`discopt._relax.std_form`), row ``r``'s logical is column
+    ``n + r``.
+
+    A row with a finite upper side is ``a x + s = row_hi`` with ``s`` in
+    ``[0, row_hi - row_lo]`` (a ranged or ``<=`` row); one with only a lower side is
+    ``a x - s = row_lo``, ``s >= 0``. Infinities become the engine's ``1e20``
+    sentinel. A row or column whose lower side exceeds its upper side makes the LP
+    infeasible as stated, and it is reported so without a solve.
+    """
+
+    def __init__(self, A_csc, row_lo, row_hi, c, col_lo, col_hi) -> None:
+        m, n = A_csc.shape
+        row_lo = np.asarray(row_lo, dtype=np.float64)
+        row_hi = np.asarray(row_hi, dtype=np.float64)
+        has_hi = row_hi < _INF
+        has_lo = row_lo > -_INF
+        coef = np.where(has_hi | ~has_lo, 1.0, -1.0)
+        rhs = np.where(has_hi, row_hi, np.where(has_lo, row_lo, 0.0))
+        s_lo = np.where(has_hi | has_lo, 0.0, -_INF)
+        s_hi = np.where(has_hi & has_lo, row_hi - row_lo, _INF)
+        col_lo = np.maximum(np.asarray(col_lo, dtype=np.float64), -_INF)
+        col_hi = np.minimum(np.asarray(col_hi, dtype=np.float64), _INF)
+        self.n, self.m = int(n), int(m)
+        self.empty = bool(np.any(s_hi < 0.0) or np.any(col_lo > col_hi))
+        nnz = int(A_csc.indptr[-1])
+        self.indptr = np.ascontiguousarray(
+            np.concatenate((A_csc.indptr, nnz + np.arange(1, m + 1))), dtype=np.int64
+        )
+        self.indices = np.ascontiguousarray(
+            np.concatenate((A_csc.indices[:nnz], np.arange(m))), dtype=np.int64
+        )
+        self.data = np.ascontiguousarray(np.concatenate((A_csc.data[:nnz], coef)), dtype=np.float64)
+        self.b = np.ascontiguousarray(rhs, dtype=np.float64)
+        self.lo = np.ascontiguousarray(np.concatenate((col_lo, s_lo)), dtype=np.float64)
+        self.hi = np.ascontiguousarray(np.concatenate((col_hi, s_hi)), dtype=np.float64)
+        self.c = np.asarray(c, dtype=np.float64)
+
+    def solve(self, basis, time_limit_s: float, c: Optional[np.ndarray] = None):
+        """``(status, x, obj, basis)``: ``status`` ``"optimal"``, ``"infeasible"`` or
+        the engine's other status (``iter_limit`` at the time limit, ``numerical``,
+        ``unbounded``); ``x`` (structural columns) and ``basis`` only at
+        ``"optimal"``. ``basis`` is a ``(col_status, basic_vars)`` pair of this LP's
+        shape, else ignored (a cold solve). ``c`` replaces the objective."""
+        from discopt._rust import solve_lp_warm_csc_py
+
+        if self.empty:
+            return "infeasible", None, None, None
+        n, m = self.n, self.m
+        cs0 = bv0 = None
+        if basis is not None and basis[0].size == n + m and basis[1].size == m:
+            cs0, bv0 = basis
+        cost = self.c if c is None else np.asarray(c, dtype=np.float64)
+        c_std = np.ascontiguousarray(np.concatenate((cost, np.zeros(m))), dtype=np.float64)
+        st, x, obj, _it, cs, bv, _dual, _ray = solve_lp_warm_csc_py(
+            c_std,
+            m,
+            n + m,
+            self.indptr,
+            self.indices,
+            self.data,
+            self.b,
+            self.lo,
+            self.hi,
+            cs0,
+            bv0,
+            1e-9,
+            100_000,
+            max(0.0, float(time_limit_s)),
+            False,
+            # A solve with no start basis by the dual simplex from the slack basis
+            # (with the LP presolve), as the MILP engine's LPs are. Measured on the
+            # gastrans582_warm15 root node LP (15311 x 5243): 0.20 s, against 3.18 s
+            # by the default cold route, which made every root LP overrun the 2 s
+            # node cap (HiGHS: 0.09 s). Ignored when a start basis is given.
+            True,
+        )
+        if st != "optimal":
+            return st, None, None, None
+        bv = np.asarray(bv, dtype=np.int64)
+        out_basis = (np.asarray(cs, dtype=np.int8), bv) if bv.size == m else None
+        return "optimal", np.asarray(x, dtype=np.float64)[:n], float(obj), out_basis
+
+
 class _NodeLP:
-    """The McCormick LP of a box on one HiGHS model: one relaxer, rebuilt per box.
+    """The McCormick LP of a box on one LP model: one relaxer, rebuilt per box.
 
     The Python engine: boxes are over the model's columns, propagation is the model's
     FBBT, and every box is relaxed by ``build_uniform_relaxation`` (0.3-0.6 s per node
     on gastrans, section 147.9). :class:`_KernelNodeLP` is the fast engine.
+
+    ``highspy`` is the ``highspy`` module (the LPs are solved on HiGHS) or
+    :data:`RUST` (on discopt's Rust simplex, #2676; ``self.highspy`` is then
+    ``None``). ``self.lp_arg`` keeps the argument for engines built from this one.
     """
 
     engine = "python"
@@ -149,27 +298,43 @@ class _NodeLP:
         from discopt._relax.mccormick_lp import MccormickLPRelaxer
         from discopt._repr_cache import readonly_model_repr
 
-        self.highspy = highspy
+        self._set_lp_engine(highspy)
         self.rel = MccormickLPRelaxer(model, build_incremental=False)
         self.rep = readonly_model_repr(model)
         self.sizes = _block_sizes(model)
-        self.h = _new_highs(highspy)
         self.other_status = {}
 
-    def lp(self, lb: np.ndarray, ub: np.ndarray):
-        """``(HighsLp, n_lp_cols)`` of the relaxation over the box."""
+    def _set_lp_engine(self, highspy) -> None:
+        self.lp_arg = highspy
+        # ``Any``: the ``highspy`` module (untyped) or ``None`` on the Rust engine.
+        self.highspy: Any = None if highspy == RUST else highspy
+        self.lp_engine = RUST if self.highspy is None else "highs"
+        self.h: Any = None if self.highspy is None else _new_highs(highspy)
+
+    def _relaxation(self, lb: np.ndarray, ub: np.ndarray):
         from discopt._relax.uniform_relax import build_uniform_relaxation
 
         milp = build_uniform_relaxation(self.rel._model, (lb, ub)).model
-        A, b, c, lo, hi = _milp_arrays(milp, lb.size, self.highspy)
+        return _milp_arrays(milp, lb.size, self.lp_arg)
+
+    def lp(self, lb: np.ndarray, ub: np.ndarray):
+        """``(HighsLp, n_lp_cols)`` of the relaxation over the box (HiGHS engine)."""
+        A, b, c, lo, hi = self._relaxation(lb, ub)
         return _highs_lp(A, b, c, lo, hi, self.highspy), A.shape[1]
+
+    def rust_lp(self, lb: np.ndarray, ub: np.ndarray) -> _RustLp:
+        """The relaxation over the box for the Rust engine."""
+        A, b, c, lo, hi = self._relaxation(lb, ub)
+        return _RustLp(A.tocsc(), np.full(b.size, -np.inf), b, c, lo, hi)
 
     def propagate(self, lb: np.ndarray, ub: np.ndarray, deadline: Optional[float] = None):
         return _propagate(self.rep, self.sizes, lb, ub, _ms_left(deadline))
 
     def solve(self, lb, ub, basis, deadline: float):
         """``(status, x, basis)``; status ``"infeasible"``, ``"optimal"`` or
-        ``"unknown"`` (anything else HiGHS ends with, the time limit included)."""
+        ``"unknown"`` (anything else the engine ends with, the time limit included)."""
+        if self.highspy is None:
+            return self._solve_rust(lb, ub, basis, deadline)
         hs = self.highspy
         lp, ncol = self.lp(lb, ub)
         h = self.h
@@ -198,6 +363,21 @@ class _NodeLP:
             self.other_status[key] = self.other_status.get(key, 0) + 1
             return "unknown", None, None
         return "optimal", np.asarray(h.getSolution().col_value)[: lb.size], h.getBasis()
+
+    def _solve_rust(self, lb, ub, basis, deadline: float):
+        """:meth:`solve` on the Rust engine: the same node cap, warm-started from
+        ``basis`` when it has this LP's shape."""
+        rlp = self.rust_lp(lb, ub)
+        left = deadline - time.perf_counter()
+        if left <= 0.0:
+            return "unknown", None, None
+        st, x, _obj, b2 = rlp.solve(basis, min(float(left), _NODE_LP_CAP))
+        if st == "infeasible":
+            return "infeasible", None, None
+        if st != "optimal":
+            self.other_status[st] = self.other_status.get(st, 0) + 1
+            return "unknown", None, None
+        return "optimal", x[: lb.size], b2
 
 
 def _equality_pairs(spec: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -254,7 +434,6 @@ class _KernelNodeLP(_NodeLP):
 
         from discopt import _rust
 
-        self.highspy = highspy
         keys = set(inspect.signature(_rust.SpatialNodeLp).parameters)
         self.k = _rust.SpatialNodeLp(**{k: v for k, v in spec.items() if k in keys})
         from discopt._repr_cache import readonly_model_repr
@@ -266,7 +445,7 @@ class _KernelNodeLP(_NodeLP):
         self.c = np.asarray(spec["c"], dtype=np.float64)
         self.lo0 = np.asarray(spec["global_lo"], dtype=np.float64)
         self.hi0 = np.asarray(spec["global_hi"], dtype=np.float64)
-        self.h = _new_highs(highspy)
+        self._set_lp_engine(highspy)
         self.other_status = {}
         self._fixed_keep, self._fixed_partner = _equality_pairs(spec)
         self._row_map: Optional[tuple] = None
@@ -283,6 +462,34 @@ class _KernelNodeLP(_NodeLP):
         the row map is the same at every node and a parent's basis stays usable.
         """
         hs = self.highspy
+        n, cp, ri, vv, row_lower, b, lo, hi = self._lp_arrays(lb, ub)
+        lp = hs.HighsLp()
+        lp.num_col_ = n
+        lp.num_row_ = int(b.size)
+        lp.col_cost_ = self.c
+        lp.col_lower_ = np.where(lo <= -_INF, -hs.kHighsInf, lo)
+        lp.col_upper_ = np.where(hi >= _INF, hs.kHighsInf, hi)
+        lp.row_lower_ = row_lower
+        lp.row_upper_ = b
+        lp.a_matrix_.format_ = hs.MatrixFormat.kColwise
+        lp.a_matrix_.start_ = cp
+        lp.a_matrix_.index_ = ri
+        lp.a_matrix_.value_ = vv
+        return lp, n
+
+    def rust_lp(self, lb: np.ndarray, ub: np.ndarray) -> _RustLp:
+        """The node LP of :meth:`lp` (each fixed equality one ranged row) for the
+        Rust engine."""
+        import scipy.sparse as sp
+
+        n, cp, ri, vv, row_lower, b, lo, hi = self._lp_arrays(lb, ub)
+        A = sp.csc_matrix((vv, ri, cp), shape=(int(b.size), n))
+        return _RustLp(A, row_lower, b, self.c, lo, hi)
+
+    def _lp_arrays(self, lb: np.ndarray, ub: np.ndarray):
+        """``(n, col_ptr, row_idx, vals, row_lower, row_upper, col_lo, col_hi)`` of
+        the node LP: CSC with each fixed equality pair one ranged row, ``-inf`` for
+        a missing row lower side, the kernel's column bounds as assembled."""
         cp, ri, vv, b, lo, hi = self.k.assemble(lb, ub)
         n = int(self.k.n_cols)
         # The row map depends only on the LP's sparsity pattern, which ``assemble``
@@ -321,23 +528,11 @@ class _KernelNodeLP(_NodeLP):
             self._row_map = cache
         _, _, ent, cp, ri, _, row_keep, paired, partner_of = cache
         vv = vv[ent]
-        row_lower = np.full(b.size, -hs.kHighsInf)
+        row_lower = np.full(b.size, -np.inf)
         row_lower[paired] = -b[partner_of]
         row_lower = row_lower[row_keep]
         b = b[row_keep]
-        lp = hs.HighsLp()
-        lp.num_col_ = n
-        lp.num_row_ = int(b.size)
-        lp.col_cost_ = self.c
-        lp.col_lower_ = np.where(lo <= -_INF, -hs.kHighsInf, lo)
-        lp.col_upper_ = np.where(hi >= _INF, hs.kHighsInf, hi)
-        lp.row_lower_ = row_lower
-        lp.row_upper_ = b
-        lp.a_matrix_.format_ = hs.MatrixFormat.kColwise
-        lp.a_matrix_.start_ = cp
-        lp.a_matrix_.index_ = ri
-        lp.a_matrix_.value_ = vv
-        return lp, n
+        return n, cp, ri, vv, row_lower, b, lo, hi
 
     def operand_columns(self) -> np.ndarray:
         """Original columns that are operands of a lifted term (the OBBT targets)."""
@@ -451,7 +646,6 @@ class _ReducedKernelNodeLP(_KernelNodeLP):
 
         from discopt import _rust
 
-        self.highspy = highspy
         keys = set(inspect.signature(_rust.SpatialNodeLp).parameters)
         self.k = _rust.SpatialNodeLp(**{k: v for k, v in spec.items() if k in keys})
         self.rep = None
@@ -460,7 +654,7 @@ class _ReducedKernelNodeLP(_KernelNodeLP):
         self.c = np.asarray(spec["c"], dtype=np.float64)
         self.lo0 = np.asarray(spec["global_lo"], dtype=np.float64)
         self.hi0 = np.asarray(spec["global_hi"], dtype=np.float64)
-        self.h = _new_highs(highspy)
+        self._set_lp_engine(highspy)
         self.other_status = {}
         self._fixed_keep, self._fixed_partner = _equality_pairs(spec)
         self._row_map = None
@@ -557,7 +751,7 @@ def refute_assignment(
         )
         if out is not None:
             stats["assignment_presolved"] = stats.get("assignment_presolved", 0) + 1
-            eng = _ReducedKernelNodeLP(refuter.highspy, out[0])
+            eng = _ReducedKernelNodeLP(refuter.lp_arg, out[0])
             cap = max(max_nodes, _REDUCED_REFUTE_NODES)
             verdict, _, n = refute_box(eng, eng.lo0.copy(), eng.hi0.copy(), deadline, cap)
             return verdict, n0 + n
@@ -604,6 +798,7 @@ def make_node_lp(
 ) -> _NodeLP:
     """The kernel engine when its producer takes ``model`` at the FBBT box, else the
     Python engine. ``stats["engine"]`` records which, and why not the kernel.
+    ``highspy`` is the ``highspy`` module or :data:`RUST` (:func:`lp_engine_arg`).
 
     ``deadline`` bounds the producer's relaxation builds (#2491): on
     routingdelay_bigm the spec took 51.2 s inside a 20 s ``lp_dive``. Past it the
@@ -660,18 +855,26 @@ def obbt_round(
     ``stop``, when set, ends the round as the deadline does: each thread stops before
     its next LP, and the bounds proved so far are returned.
 
-    Columns are split statically (``cols[k::threads]``), each thread on its own HiGHS
+    Columns are split statically (``cols[k::threads]``), each thread on its own LP
     model, and each thread filters only by its own LP points, so the result does not
-    depend on thread timing, only on how far each thread got by ``deadline``.
+    depend on thread timing, only on how far each thread got by ``deadline``. On the
+    Rust engine (#2676) each thread warm-starts every probe from its own last optimal
+    basis, as a HiGHS model does from its own.
     """
     hs = node_lp.highspy
-    lp, N = node_lp.lp(lb, ub)
+    if hs is None:
+        rlp = node_lp.rust_lp(lb, ub)
+        lp, N = None, rlp.n
+    else:
+        lp, N = node_lp.lp(lb, ub)
     nl, nu = lb.copy(), ub.copy()
     infeasible = [False]
     counts = [0] * threads
     unsolved = [0] * threads
 
     def work(k: int) -> None:
+        if hs is None:
+            return _work_rust(k)
         h = _new_highs(hs)
         h.passModel(lp)
         mine = np.asarray(cols[k::threads], dtype=np.int64)
@@ -726,6 +929,53 @@ def obbt_round(
             # Filtering: a column at its bound in this LP point cannot move
             # that bound further.
             x = np.asarray(h.getSolution().col_value)[: lb.size]
+            xm = x[mine]
+            todo[0] &= ~(xm <= nl[mine] + 1e-9)
+            todo[1] &= ~(xm >= nu[mine] - 1e-9)
+
+    def _work_rust(k: int) -> None:
+        """:func:`work` on the Rust engine: the same greedy order, filtering and
+        padding; the probe's cost is passed per solve and its basis carried."""
+        mine = np.asarray(cols[k::threads], dtype=np.int64)
+        todo = np.ones((2, mine.size), dtype=bool)
+        cost = np.zeros(N)
+        basis = None
+        x: Optional[np.ndarray] = None
+        while todo.any():
+            if infeasible[0] or (stop is not None and stop.is_set()):
+                return
+            if x is None:
+                side, pos = np.argwhere(todo)[0]
+            else:
+                xm = x[mine]
+                w = np.maximum(nu[mine] - nl[mine], 1e-9)
+                d = np.stack(((xm - nl[mine]) / w, (nu[mine] - xm) / w))
+                d[~todo] = np.inf
+                side, pos = np.unravel_index(int(np.argmin(d)), d.shape)
+            todo[side, pos] = False
+            j = int(mine[pos])
+            sense = 1.0 if side == 0 else -1.0
+            left = deadline - time.perf_counter()
+            if left <= 0.0:
+                return
+            cost[:] = 0.0
+            cost[j] = sense
+            st, xs, obj, b2 = rlp.solve(basis, left, c=cost)
+            counts[k] += 1
+            if st == "infeasible":
+                infeasible[0] = True
+                return
+            if st != "optimal":
+                unsolved[k] += 1
+                continue
+            basis = b2
+            v = sense * obj
+            pad = _OBBT_MARGIN * (1.0 + abs(v))
+            if sense > 0:
+                nl[j] = max(nl[j], v - pad)
+            else:
+                nu[j] = min(nu[j], v + pad)
+            x = xs[: lb.size]
             xm = x[mine]
             todo[0] &= ~(xm <= nl[mine] + 1e-9)
             todo[1] &= ~(xm >= nu[mine] - 1e-9)
@@ -791,12 +1041,12 @@ def search(
     ``stats["reason"] = "stopped"``; a call already running (the spec build, one
     refutation, one completion) finishes first.
     """
-    from discopt._optional_highs import require_highspy
     from discopt._repr_cache import readonly_model_repr
     from discopt.heuristics import _box, _int_mask
 
-    highspy = require_highspy("the lp_dive heuristic")
+    highspy = lp_engine_arg()
     stats = {} if stats is None else stats
+    stats["lp_engine"] = RUST if highspy == RUST else "highs"
     t0 = time.perf_counter()
     rep = readonly_model_repr(model)
     lb0, ub0 = _box(model)

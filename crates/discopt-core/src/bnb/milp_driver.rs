@@ -4182,6 +4182,38 @@ fn root_gap_exit_enabled() -> bool {
     }
 }
 
+/// `DISCOPT_MILP_ROOT_SEPA_CAP` (#2674): HiGHS's first-root separation round cap,
+/// `maxSepaRounds = 2 sqrt(maxTreeSizeLog2)` (`HighsMipSolverData.cpp`,
+/// `evaluateRootNode`, applied when `numRestarts == 0`), on the root loop of the
+/// HiGHS stack (`DISCOPT_MILP_ROOT_CMIR` on). Bound-changing: fewer rounds can leave a
+/// weaker root, and the time they would have cost goes to the search. Before it the
+/// loop ran to the caller's `cut_rounds` (150): on `chimera_mis-01` the root added
+/// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
+/// at its cap of 87, reaching the same bound (-489) at round 87.
+/// Default OFF until its §5 panel; garbage is refused.
+fn root_sepa_cap_enabled() -> bool {
+    match std::env::var("DISCOPT_MILP_ROOT_SEPA_CAP") {
+        Err(_) => false,
+        Ok(v) => parse_switch("DISCOPT_MILP_ROOT_SEPA_CAP", &v),
+    }
+}
+
+/// HiGHS's `maxSepaRounds` for a search's first root: `2 sqrt(maxTreeSizeLog2)`
+/// truncated, where each true integer column (HiGHS's `integer_cols`: implied integers
+/// do not count) that is not fixed adds `ceil(log2(min(1024, 1 + u - l)))`
+/// (`HighsMipSolverData.cpp`, `runSetup`). An unbounded column adds 10, as
+/// `min(1024, inf)` does there (the `1e20` sentinel behaves the same).
+fn highs_max_sepa_rounds(is_true_int: &[bool], l: &[f64], u: &[f64]) -> usize {
+    let mut log2: u64 = 0;
+    for j in 0..is_true_int.len() {
+        if !is_true_int[j] || l[j] == u[j] {
+            continue;
+        }
+        log2 += 1024f64.min(1.0 + u[j] - l[j]).log2().ceil().max(0.0) as u64;
+    }
+    (2.0 * (log2 as f64).sqrt()) as usize
+}
+
 /// `DISCOPT_MILP_CENTRAL_ROUNDING`: HiGHS's central rounding at the root (default
 /// OFF until its population panel). Garbage is refused.
 fn central_rounding_enabled() -> bool {
@@ -9939,9 +9971,23 @@ fn solve_milp_node_search(
             (None, Some(rc)) => Some(t_start + std::time::Duration::from_secs_f64(rc.max(0.0))),
             (None, None) => None,
         };
-        // HiGHS's root round cap (`HighsMipSolverData.cpp:1990-1993, 1044-1046`):
-        // 2 sqrt(maxTreeSizeLog2), each unfixed integer adding ceil(log2(min(1024,
-        // 1 + u - l))) (under `DISCOPT_MILP_ROOT_CMIR`).
+        // #2674: HiGHS's first-root round cap, `2 sqrt(maxTreeSizeLog2)`
+        // (`highs_max_sepa_rounds`), under `DISCOPT_MILP_ROOT_SEPA_CAP`. This comment
+        // used to say the cap was ported when it was not; the loop ran to `cut_rounds`.
+        // A restarted search is already capped at the first root's rounds
+        // (`search_with_restarts`), as HiGHS computes this cap only while
+        // `numRestarts == 0`. The rounds of the second root pass (after root RENS) are
+        // not counted against it; HiGHS runs single extra rounds there.
+        let root_round_cap =
+            if hs_stall_on && root_sepa_cap_enabled() && (!in_restarted_search() || in_sub_mip()) {
+                let cap = highs_max_sepa_rounds(&heur_is_int, &l_w[..ns], &u_w[..ns]);
+                if cap < opts.cut_rounds {
+                    crate::profile::incr(crate::profile::Ctr::RootSepaCapApplied);
+                }
+                opts.cut_rounds.min(cap)
+            } else {
+                opts.cut_rounds
+            };
         for root_pass in 0..if root_rens_on { 2 } else { 1 } {
             if root_pass > 0 {
                 // Root RENS (HiGHS `evaluateRootNode`): on the root LP point, after the
@@ -10051,7 +10097,7 @@ fn solve_milp_node_search(
                 root_stalled = 0;
                 hs_stall = 0;
             }
-            for round in 0..opts.cut_rounds {
+            for round in 0..root_round_cap {
                 if total_cuts >= opts.root_cuts {
                     break;
                 }

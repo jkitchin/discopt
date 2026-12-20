@@ -203,6 +203,10 @@ pub struct GfkSolve {
     /// `std::priority_queue<HighsInt, vector, greater>`: distinct values, so any
     /// min-heap pops the same sequence.
     freeslots: std::collections::BinaryHeap<std::cmp::Reverse<i32>>,
+    /// Test oracle (#2674): run the back-solve with HiGHS's splaying `findNonzero`
+    /// instead of the sorted row copies, to pin the two to the same solutions.
+    #[cfg(test)]
+    splay_backsolve: bool,
 }
 
 impl GfkSolve {
@@ -502,6 +506,43 @@ impl GfkSolve {
             }
         }
 
+        // #2674: the back-solve below only READS the factored rows, once per solution
+        // entry per row per basis swap. HiGHS looks each entry up with `findNonzero`,
+        // which splays the row's tree; here each factor row is copied once into a
+        // slice sorted by column and searched. Same entries, same values, so the same
+        // solutions in the same order: the trees' shapes feed only the orders read
+        // above (`store_row_positions`, `basis_swaps`), which are fixed by now, and
+        // nothing reads the trees after this. Measured on chimera_mis-01's root (90
+        // calls, k = 2, about 2,300 factor rows and 2,380 basis swaps each): 8.9 M
+        // splays and 133 ms per call, against 35 ms per call for HiGHS's own mod-k.
+        let mut frow_start: Vec<usize> = Vec::with_capacity(num_factor_rows + 1);
+        let mut frow: Vec<(i32, u32)> = Vec::new();
+        frow_start.push(0);
+        for i in 0..num_factor_rows {
+            let row = self.factor_row_perm[i] as usize;
+            let seg = frow.len();
+            if self.rowroot[row] != -1 {
+                self.iterstack.push(self.rowroot[row]);
+            }
+            while let Some(p) = self.iterstack.pop() {
+                let pu = p as usize;
+                frow.push((self.acol[pu], self.avalue[pu]));
+                if self.arleft[pu] != -1 {
+                    self.iterstack.push(self.arleft[pu]);
+                }
+                if self.arright[pu] != -1 {
+                    self.iterstack.push(self.arright[pu]);
+                }
+            }
+            frow[seg..].sort_unstable_by_key(|e| e.0);
+            frow_start.push(frow.len());
+        }
+        let lookup = |i: usize, col: i32| -> Option<u32> {
+            let seg = &frow[frow_start[i]..frow_start[i + 1]];
+            seg.binary_search_by_key(&col, |e| e.0)
+                .ok()
+                .map(|p| seg[p].1)
+        };
         let mut swap_pos = 0usize;
         loop {
             // One re-solve per basis swap: the long mode on reblock166.
@@ -513,18 +554,28 @@ impl GfkSolve {
             for i in (0..num_factor_rows).rev() {
                 let row = self.factor_row_perm[i] as usize;
                 let mut solval: u32 = 0;
+                #[cfg(test)]
+                let splay = self.splay_backsolve;
+                #[cfg(not(test))]
+                let splay = false;
+                let find = |g: &mut Self, c: i32| -> Option<u32> {
+                    if splay {
+                        let p = g.find_nonzero(row, c);
+                        (p != -1).then(|| g.avalue[p as usize])
+                    } else {
+                        lookup(i, c)
+                    }
+                };
                 for e in 0..solution.len() {
                     let se = solution[e];
-                    let pos = self.find_nonzero(row, se.index);
-                    if pos != -1 {
-                        solval += self.avalue[pos as usize] * se.weight;
+                    if let Some(v) = find(self, se.index) {
+                        solval += v * se.weight;
                     }
                 }
                 solval = self.rhs[row] + k - (solval % k);
                 let col = self.factor_col_perm[i];
-                let pos = self.find_nonzero(row, col);
-                debug_assert!(pos != -1);
-                let inv = gfk_inverse(k, self.avalue[pos as usize]);
+                let a = find(self, col).expect("the basic column has a nonzero in its factor row");
+                let inv = gfk_inverse(k, a);
                 solval = (solval * inv) % k;
                 if solval != 0 {
                     solution.push(SolutionEntry {
@@ -770,5 +821,58 @@ mod tests {
             }
         }
         assert!(checked > 100, "only {checked} solutions checked");
+    }
+
+    /// #2674: the back-solve over sorted row copies reports exactly the solutions, in
+    /// exactly the order, of HiGHS's splaying `findNonzero` back-solve, on systems
+    /// large enough to have fill-in and many basis swaps.
+    #[test]
+    fn sorted_row_backsolve_matches_splay_backsolve() {
+        let mut compared = 0usize;
+        let mut seed = 987654321u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as i64
+        };
+        for k in [2u32, 3, 5, 7] {
+            for _ in 0..60 {
+                let ncols = 5 + (rnd() % 60) as usize;
+                let nrows = 3 + (rnd() % 40) as usize;
+                let mut aval = Vec::new();
+                let mut aidx = Vec::new();
+                let mut astart = vec![0i32];
+                for _ in 0..ncols {
+                    for r in 0..=nrows {
+                        if rnd() % 5 == 0 {
+                            let v = rnd() % 11 - 5;
+                            if v != 0 {
+                                aval.push(v);
+                                aidx.push(r as i32);
+                            }
+                        }
+                    }
+                    astart.push(aval.len() as i32);
+                }
+                let mut runs: Vec<Vec<Vec<(i32, u32)>>> = Vec::new();
+                for splay in [true, false] {
+                    let mut g = GfkSolve {
+                        splay_backsolve: splay,
+                        ..Default::default()
+                    };
+                    g.from_csc(k, &aval, &aidx, &astart, nrows + 1);
+                    g.set_rhs(k, nrows, 1);
+                    let mut got = Vec::new();
+                    g.solve(k, None, |w: &mut Vec<SolutionEntry>| {
+                        got.push(w.iter().map(|e| (e.index, e.weight)).collect());
+                    });
+                    runs.push(got);
+                }
+                assert_eq!(runs[0], runs[1], "k={k} ncols={ncols} nrows={nrows}");
+                compared += runs[0].len();
+            }
+        }
+        assert!(compared > 1000, "only {compared} solutions compared");
     }
 }
