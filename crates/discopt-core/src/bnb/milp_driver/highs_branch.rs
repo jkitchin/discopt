@@ -1063,6 +1063,19 @@ impl HighsEval {
                         return None;
                     }
                 }
+                // HiGHS's `kObjectiveBound` probe (`HighsLpRelaxation::run` returns
+                // `kInfeasible`): the infeasible-probe arm, with the dual bound proof
+                // for conflict analysis.
+                NodeLpVerdict::CutoffProved { .. } => {
+                    pc.conflict(ctx, &mut self.dom, BranchConflict::Bound(nl.rc_dual()));
+                    pc.add_cutoff_observation(col, upbranch);
+                    self.dom.backtrack();
+                    self.dom.clear_changed_cols();
+                    self.restore(&parent_basis, &parent_point, &parent_redcost, &parent_dual);
+                    self.basis_d = parent_basis_d.clone();
+                    self.commit_child(cur, under, steps, col, oupper, oval, fracval, 0, None);
+                    return None;
+                }
                 NodeLpVerdict::InfeasibleProved => {
                     pc.conflict(ctx, &mut self.dom, BranchConflict::Farkas(&nl.sol.dual));
                     pc.add_cutoff_observation(col, upbranch);

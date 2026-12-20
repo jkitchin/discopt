@@ -3286,6 +3286,23 @@ impl SearchEnv for HighsEnv<'_, '_> {
             inheuristic: false,
         };
         let ctx = make_ctx(self.ctx, &self.lp, &self.node_simplex);
+        // `DISCOPT_HIGHS_LP_OBJ_BOUND`: HiGHS's strong branching solves its probes
+        // under the same objective limit (`HighsSearch.cpp`, `setObjectiveLimit`).
+        // A cutoff found during the probes only leaves this one looser.
+        let sb_lim = self.eval.cutoff - self.ctx.obj_const;
+        let sb_opts = (lp_obj_bound_enabled() && sb_lim.is_finite() && sb_lim < INF).then(|| {
+            let mut o = ctx.simplex.clone();
+            o.objective_bound = Some(sb_lim + lp_obj_bound_offset(sb_lim));
+            o
+        });
+        let ctx = match &sb_opts {
+            Some(o) => NodeCtx {
+                simplex: o,
+                prune_above: Some(sb_lim),
+                ..ctx
+            },
+            None => ctx,
+        };
         let ns = self.ctx.ns;
         let ref_box = self.refp.as_ref().map(|_| {
             (
