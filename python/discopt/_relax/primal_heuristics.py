@@ -656,6 +656,18 @@ def round_and_fix(
                 if stats is not None:
                     stats["screened"] = stats.get("screened", 0) + 1
                 continue
+            # #2504: the poll at the top of the loop gates whether a round starts,
+            # not what it does after its screen. A perturbation round started just
+            # before the deadline went on to pose its NLP (on the floor cap), verify
+            # the result and restore the bounds after it: on watercontamination0202
+            # at ``time_limit=10`` one started at 9.70 s and returned at 10.96 s. Past
+            # the deadline after the screen, an extra round poses nothing. Round 0
+            # keeps its exemption (the first rounding is the one the caller asked
+            # for).
+            if deadline is not None and round_idx > 0 and _now() >= deadline:
+                if stats is not None:
+                    stats["stopped_after_screen"] = stats.get("stopped_after_screen", 0) + 1
+                break
             if stats is not None:
                 stats["posed"] = stats.get("posed", 0) + 1
             solve_opts = dict(opts)
