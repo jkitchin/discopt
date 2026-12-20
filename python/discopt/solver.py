@@ -2135,8 +2135,8 @@ def _native_spatial_kernel_enabled() -> bool:
 
     *The two loose ends #902 recorded here as open are now closed.* The accounting
     fields were genuinely broken on this path — ``rust_time`` read ~1e-4 s for a ~7 s
-    Rust tree and ``jax_time`` 0.0 — and :func:`_try_native_spatial_kernel` now charges
-    the producer build, the seed phase and the Rust tree to their buckets. And the
+    Rust tree and ``jax_time`` 0.0 — and are now set from the FFI-boundary counters
+    (:mod:`discopt._timing`) in ``Model.solve``, which charge the Rust tree to Rust. And the
     "kernel abandons ~1/3 of its wall budget (nvs19/nvs24 exit at ~39 s of a 60 s
     limit)" symptom is **not a kernel defect at all**; that attribution is retracted
     (CLAUDE.md §11). ``Model.solve`` deducts ``_fb_reserve = 0.35 * time_limit`` up
@@ -4936,9 +4936,16 @@ def _try_native_spatial_kernel(
     # the Rust tree reported ``rust_time`` ~1e-4 s and ``jax_time`` 0.0 (measured on
     # nvs19) and ``python_time`` — the residual — absorbed the whole solve. The three
     # fields together said "pure Python" about a solve that was almost entirely Rust.
-    # These two accumulators charge the kernel's own work to the right buckets: the
-    # producer build and the NLP seed phase are JAX, the tree is Rust.
-    _native_jax_s = 0.0
+    # These two accumulators time the kernel's own phases for the exit log line:
+    # ``_native_rust_s`` the Rust tree, ``_native_around_s`` everything around it
+    # (producer build, NLP seed, verification, polish, crossover). The second was
+    # once logged as "jax", from when those phases ran on the JAX evaluator; they no
+    # longer do (the seed NLPs run on the POUNCE tape, which is Rust), and a solve
+    # that logged "jax 2.6s" loaded zero ``jax`` modules. It is a phase timer, not a
+    # JAX measurement, so it is not fed into ``jax_time``: the published
+    # ``rust_time``/``python_time``/``jax_time`` come from the FFI-boundary counters
+    # in :mod:`discopt._timing`, applied in ``Model.solve``.
+    _native_around_s = 0.0
     _native_rust_s = 0.0
     # #1520: no ``except``. ``build_spatial_kernel_spec`` declines by returning
     # ``None`` (model outside the covered subset), and every ``ValueError``
@@ -4967,7 +4974,7 @@ def _try_native_spatial_kernel(
         deadline=outer_deadline,
         reasons=_decline_reasons,
     )
-    _native_jax_s += time.perf_counter() - _t_phase
+    _native_around_s += time.perf_counter() - _t_phase
     if spec is None:
         logger.debug("native spatial kernel declined: %s", "; ".join(_decline_reasons))
         if _kernel_clamp_slabs_enabled():
@@ -5025,7 +5032,7 @@ def _try_native_spatial_kernel(
             deadline=outer_deadline,
             open_factors=True,
         )
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
         if spec is None:
             return None
     meta = {k: spec.pop(k) for k in list(spec) if k.startswith("meta_")}
@@ -5060,7 +5067,7 @@ def _try_native_spatial_kernel(
             n_orig,
             source=source,
         )
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
     # #2471: the early primal seed (``Model.solve``'s pre-setup pass) takes the trivial
     # point's slot when it is better: tried at the root probe, and the fallback when
     # the seed search below finds nothing better. With it an integer model skips the
@@ -5190,9 +5197,9 @@ def _try_native_spatial_kernel(
                 initial_incumbent, seed_point = _hf_internal, _hf_x
                 HEUR_FIRST_STATS["kernel_seed"] += 1
     # The seed is an NLP relaxation solve plus one sub-NLP per enumerated integer
-    # assignment plus a verification of each candidate — all through the JAX
-    # evaluator, and on nvs19 it was the single largest cost in the solve.
-    _native_jax_s += time.perf_counter() - _t_phase
+    # assignment plus a verification of each candidate (POUNCE tape evaluator,
+    # #1873), and on nvs19 it was the single largest cost in the solve.
+    _native_around_s += time.perf_counter() - _t_phase
     # #2421: no verified seed on an integer model -> a capped kernel trial; the
     # Python tree takes over if the kernel finds no incumbent either.
     _unseeded_trial = False
@@ -5267,7 +5274,7 @@ def _try_native_spatial_kernel(
         if _spec_cut is not None:
             spec = _spec_cut
             KERNEL_CUTOFF_OBBT_STATS["adopted"] += 1
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
 
     remaining = None if outer_deadline is None else max(0.0, outer_deadline - time.perf_counter())
     # #933: withhold the caller's root-fallback reserve from the kernel's
@@ -5659,7 +5666,7 @@ def _try_native_spatial_kernel(
         assert obj_val is not None
         _t_phase = time.perf_counter()
         _ok, _model_obj = _native_kernel_verify_point(model, x_flat[:n_orig], source=source)
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
         if (
             not _ok
             and native_status != "optimal"
@@ -5680,7 +5687,7 @@ def _try_native_spatial_kernel(
             _repaired = _native_kernel_repair_point(
                 model, x_flat[:n_orig], source, outer_deadline, nlp_options=nlp_options
             )
-            _native_jax_s += time.perf_counter() - _t_phase
+            _native_around_s += time.perf_counter() - _t_phase
             _crosses = False
             if _repaired is not None:
                 # A VERIFIED feasible point beyond the dual bound means the bound is
@@ -5736,7 +5743,7 @@ def _try_native_spatial_kernel(
             _fixed = _native_kernel_noise_repair(
                 model, x_flat[:n_orig], source, bound_val, gap_tolerance, abs_gap_tolerance
             )
-            _native_jax_s += time.perf_counter() - _t_phase
+            _native_around_s += time.perf_counter() - _t_phase
             if _fixed is not None:
                 logger.info(
                     "native spatial kernel: final incumbent obj=%.10g failed verification; "
@@ -5817,7 +5824,7 @@ def _try_native_spatial_kernel(
                 _fb_remaining,
                 psd_cuts=psd_cuts,
             )
-            _native_jax_s += time.perf_counter() - _t_phase
+            _native_around_s += time.perf_counter() - _t_phase
         _fb_bound, _, _ = _finalize_reported_bound(
             tree_bound_internal=None,
             tree_bound_valid=False,
@@ -5850,7 +5857,7 @@ def _try_native_spatial_kernel(
         _polished = _native_exit_primal_polish(
             model, x_flat, obj_val, bound_val, n_orig, _polish_deadline, source=source
         )
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
         if _polished is not None:
             x_flat, obj_val = _polished
 
@@ -5893,7 +5900,7 @@ def _try_native_spatial_kernel(
             source=source,
             nlp_options=nlp_options,
         )
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_around_s += time.perf_counter() - _t_phase
         if _crossed is not None:
             x_flat, obj_val = _crossed
 
@@ -5904,16 +5911,16 @@ def _try_native_spatial_kernel(
     # own phases are added here so ``python_time`` — the residual — means what it says.
     # Reported, never gated on: nothing in the solver branches on these fields.
     rust_total = rust_time + _native_rust_s
-    jax_total = jax_time + _native_jax_s
+    jax_total = jax_time
     logger.info(
         "native spatial kernel (#764) exited %s: obj=%s bound=%.6g nodes=%d "
-        "(rust %.2fs, jax %.2fs of %.2fs wall)",
+        "(rust tree %.2fs, around the tree %.2fs, of %.2fs wall)",
         native_status,
         obj_val,
         bound_val,
         int(res["node_count"]),
         _native_rust_s,
-        _native_jax_s,
+        _native_around_s,
         wall_time,
     )
     # #917: surface the reserve the kernel actually reclaimed, matching the key the

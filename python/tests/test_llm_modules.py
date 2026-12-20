@@ -221,7 +221,11 @@ class TestSerializeSolveResult:
         text = serialize_solve_result(optimal_result)
         assert "Wall time" in text
         assert "Rust" in text
-        assert "JAX" in text
+        # jax_time and pounce_time are subsets of python_time and rust_time, so the
+        # report lists them under their parent, never as a peer layer.
+        assert "of which JAX" in text
+        assert "of which POUNCE" in text
+        assert "JAX (NLP)" not in text
 
     def test_contains_solution(self, optimal_result):
         from discopt.llm.serializer import serialize_solve_result

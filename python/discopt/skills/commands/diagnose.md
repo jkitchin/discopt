@@ -36,7 +36,9 @@ inspect the returned `SolveResult`. When the result points to a deeper problem
    - `gap`: relative optimality gap = (objective - bound) / |objective|
    - `wall_time` / `solve_time`: total solve time in seconds
    - `node_count`: B&B nodes explored
-   - `rust_time`, `jax_time`, `python_time`: layer profiling
+   - `rust_time`, `python_time`, `pounce_time`, `jax_time`: layer profiling.
+     `rust_time` and `python_time` partition the wall; `pounce_time` (POUNCE NLP
+     solves, inside Rust) and `jax_time` (inside Python) are subsets of them.
    - `validation_report`: present when solved with `validate=True` (KKT check)
 
 2. **Provide status-specific diagnosis**:
@@ -84,13 +86,16 @@ inspect the returned `SolveResult`. When the result points to a deeper problem
 ### If solve is slow (wall_time high relative to problem size):
 - **Analyze layer profiling**:
   - High `rust_time` fraction: B&B tree is large → tighter bounds/relaxation, RLT.
-  - High `jax_time` fraction: NLP evaluations are expensive → simpler formulation,
+    If `pounce_time` is most of it, NLP solves dominate → simpler formulation,
     remove unnecessary nonlinearity.
   - High `python_time` fraction: orchestration overhead, normal for very fast solves.
+  - Nonzero `jax_time`: the model hit the legacy JAX evaluator fallback (an
+    expression the POUNCE tape does not cover). It is 0 on an ordinary solve; if
+    it is large, the expression that forced the fallback is the thing to change.
 - For repeated CLI solves, the warm `discopt solve` daemon avoids re-import /
   re-JIT cost; `discopt daemon status` shows whether it's running.
-- GPU acceleration for JAX is selected via the `JAX_PLATFORMS=cuda` environment
-  variable (not a `solve()` kwarg). `threads` controls Rust-side parallelism.
+- `threads` controls Rust-side parallelism. (`JAX_PLATFORMS=cuda` only affects
+  the optional JAX paths, not an ordinary solve.)
 
 3. **Reference solver parameters** the user can adjust (real `m.solve()` kwargs):
    ```python

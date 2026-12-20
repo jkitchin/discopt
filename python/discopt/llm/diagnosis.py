@@ -289,16 +289,24 @@ def _diagnose_limit(model: Model, result: SolveResult, llm_model: str | None) ->
     lines.append("")
     lines.append("## Timing Breakdown")
     if result.wall_time > 0:
+        # rust_time and python_time partition the wall; pounce_time and jax_time are
+        # subsets of them (discopt._timing), so they are listed under their parent.
         lines.append(
-            f"- Rust (B&B): {result.rust_time:.1f}s "
+            f"- Rust (native: B&B, LP, POUNCE NLP): {result.rust_time:.1f}s "
             f"({100 * result.rust_time / result.wall_time:.0f}%)"
         )
         lines.append(
-            f"- JAX (NLP): {result.jax_time:.1f}s ({100 * result.jax_time / result.wall_time:.0f}%)"
+            f"  - of which POUNCE: {result.pounce_time:.1f}s "
+            f"({100 * result.pounce_time / result.wall_time:.0f}%)"
         )
         lines.append(
-            f"- Python: {result.python_time:.1f}s "
+            f"- Python (interpreted): {result.python_time:.1f}s "
             f"({100 * result.python_time / result.wall_time:.0f}%)"
+        )
+        lines.append(
+            f"  - of which JAX: {result.jax_time:.1f}s "
+            f"({100 * result.jax_time / result.wall_time:.0f}%; 0 unless the legacy "
+            "JAX evaluator fallback ran)"
         )
 
     return "\n".join(lines)
