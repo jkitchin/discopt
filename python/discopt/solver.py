@@ -42891,6 +42891,29 @@ def _solve_scip(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class FeasRows:
+    """A row block prepared once for :func:`_matrix_solution_feasible` (#2712).
+
+    The arbiter needs the block as float64 (CSR when sparse), its entrywise
+    ``|A|`` and each row's ``‖A_i‖_∞``; all three depend on ``A`` alone. A caller
+    that checks many points against the same rows (``LpHandle``) prepares them
+    once and passes this in place of the matrix; every other caller passes the
+    matrix and gets exactly the arithmetic it always got.
+    """
+
+    A: Any
+    abs_A: Any
+    grad_inf: np.ndarray
+
+    @classmethod
+    def of(cls, A) -> "FeasRows":
+        if isinstance(A, cls):
+            return A
+        A = _feas_matrix(A)
+        return cls(A, abs(A) if _sp_issparse(A) else np.abs(A), _row_grad_inf(A))
+
+
 def _feas_matrix(A):
     """``A`` as float64 for the feasibility arbiter: CSR when sparse, else ndarray.
 
@@ -42980,19 +43003,21 @@ def _matrix_solution_feasible(x, A_ub, b_ub, A_eq, b_eq, bounds, tol=1e-6, rtol=
         return False
     absx = np.abs(x)
     if A_ub is not None and b_ub is not None and len(b_ub):
-        A_ub = _feas_matrix(A_ub)
+        P_ub = FeasRows.of(A_ub)
+        A_ub = P_ub.A
         viol = A_ub @ x - np.asarray(b_ub, dtype=np.float64)
-        row_scale = np.asarray(abs(A_ub) @ absx, dtype=np.float64).ravel()
-        thresh = _matrix_row_threshold(A_ub, row_scale, tol, rtol)
+        row_scale = np.asarray(P_ub.abs_A @ absx, dtype=np.float64).ravel()
+        thresh = _row_threshold_from_grad(P_ub.grad_inf, row_scale, tol, rtol)
         bad = _rows_to_retest(viol, thresh, row_scale)
         thresh = _exact_overflowed_thresholds(A_ub, x, thresh, row_scale, bad, tol, rtol)
         if bad.size and _any_row_truly_violated(A_ub, x, b_ub, bad, thresh, signed=True):
             return False
     if A_eq is not None and b_eq is not None and len(b_eq):
-        A_eq = _feas_matrix(A_eq)
+        P_eq = FeasRows.of(A_eq)
+        A_eq = P_eq.A
         viol = np.abs(A_eq @ x - np.asarray(b_eq, dtype=np.float64))
-        row_scale = np.asarray(abs(A_eq) @ absx, dtype=np.float64).ravel()
-        thresh = _matrix_row_threshold(A_eq, row_scale, tol, rtol)
+        row_scale = np.asarray(P_eq.abs_A @ absx, dtype=np.float64).ravel()
+        thresh = _row_threshold_from_grad(P_eq.grad_inf, row_scale, tol, rtol)
         bad = _rows_to_retest(viol, thresh, row_scale)
         thresh = _exact_overflowed_thresholds(A_eq, x, thresh, row_scale, bad, tol, rtol)
         if bad.size and _any_row_truly_violated(A_eq, x, b_eq, bad, thresh, signed=False):
@@ -43116,8 +43141,18 @@ def _row_truly_violated_exact(a_i, x, b_i: float, thresh_i: float, *, signed: bo
     return resid > max(Fraction(t), floor)
 
 
-def _matrix_row_threshold(A, row_scale, tol: float, rtol: float) -> np.ndarray:
+def _row_grad_inf(A) -> np.ndarray:
+    """``‖A_i‖_∞`` per row, dense or sparse (the position cap's scale)."""
+    if _sp_issparse(A):
+        # Implicit zeros take part in the max exactly as the dense zeros do.
+        return np.asarray(abs(A).max(axis=1).toarray(), dtype=np.float64).ravel()
+    return np.abs(np.asarray(A, dtype=np.float64)).max(axis=1)
+
+
+def _row_threshold_from_grad(grad_inf, row_scale, tol: float, rtol: float) -> np.ndarray:
     """Per-row violation a matrix-form solution may carry and still be feasible.
+
+    ``grad_inf`` is each row's ``‖A_i‖_∞`` (:func:`_row_grad_inf`).
 
     Three parts, in the order they bind (#1335):
 
@@ -43149,11 +43184,6 @@ def _matrix_row_threshold(A, row_scale, tol: float, rtol: float) -> np.ndarray:
     no allowance for rounding, while ``tol + rtol·row_scale`` here is exactly such
     an allowance. Passing it would restore the 2e6 this function exists to remove.
     """
-    if _sp_issparse(A):
-        # Implicit zeros take part in the max exactly as the dense zeros do.
-        grad_inf = np.asarray(abs(A).max(axis=1).toarray(), dtype=np.float64).ravel()
-    else:
-        grad_inf = np.abs(np.asarray(A, dtype=np.float64)).max(axis=1)
     capped = np.minimum(tol + rtol * row_scale, _feas_distance_cap(grad_inf))
     return np.asarray(capped, dtype=np.float64)
 
@@ -43161,7 +43191,7 @@ def _matrix_row_threshold(A, row_scale, tol: float, rtol: float) -> np.ndarray:
 def _exact_overflowed_thresholds(A, x, thresh, row_scale, rows, tol: float, rtol: float):
     """Restore the term-scaled allowance on rows whose float ``row_scale`` overflowed.
 
-    :func:`_matrix_row_threshold` takes ``min(tol + rtol·row_scale, cap)`` in floats,
+    :func:`_row_threshold_from_grad` takes ``min(tol + rtol·row_scale, cap)`` in floats,
     so a row whose term magnitudes sum past ``f64`` max (every term finite) got
     ``min(inf, cap) = cap`` -- the distance cap alone, a far LARGER allowance than
     its own rule gives (#2315: terms ``[2**1023, 2**1023, 0]`` allowed ~9e303 where
