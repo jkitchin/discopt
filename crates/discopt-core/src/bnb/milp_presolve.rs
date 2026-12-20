@@ -901,6 +901,14 @@ struct Work {
     /// Which stat counted each `implied_int` entry, so a marked column a later rule
     /// removes comes off the right count.
     implied_int_src: Vec<ImplIntSrc>,
+    /// `implicit_int[j]`: `is_int[j]` came from an implied-integer mark, not from the
+    /// model (HiGHS `kImplicitInteger` as against `kInteger`).
+    implicit_int: Vec<bool>,
+    /// Rules that HiGHS gates on `kInteger` alone also take marked columns
+    /// ([`Work::zero_cost_singletons`]). Set with
+    /// `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT`, under which marks exist while the passes
+    /// still run.
+    implicit_int_as_highs: bool,
     col_alive: Vec<bool>,
     /// Implied lower/upper bounds of continuous columns with the row implying them
     /// (HiGHS `implColLower/Upper` + source). Never written into `l/u`: they only feed
@@ -1035,6 +1043,8 @@ impl Work {
             is_int: f.is_int.clone(),
             implied_int: Vec::new(),
             implied_int_src: Vec::new(),
+            implicit_int: vec![false; f.n],
+            implicit_int_as_highs: false,
             col_alive: vec![true; f.n],
             impl_l: vec![(-INF, usize::MAX); f.n],
             impl_u: vec![(INF, usize::MAX); f.n],
@@ -1557,6 +1567,7 @@ impl Work {
                 self.is_int[jc] = true;
                 self.implied_int.push(jc);
                 self.implied_int_src.push(ImplIntSrc::EqGcd);
+                self.implicit_int[jc] = true;
                 self.stats.eq_implied_int += 1;
                 self.eq_gcd_done[r] = true;
                 changed = true;
@@ -3418,6 +3429,7 @@ impl Work {
                 self.is_int[s] = true;
                 self.implied_int.push(s);
                 self.implied_int_src.push(ImplIntSrc::Primal);
+                self.implicit_int[s] = true;
                 self.stats.implied_int_primal += 1;
                 changed = true;
             }
@@ -3461,6 +3473,7 @@ impl Work {
                 self.is_int[s] = true;
                 self.implied_int.push(s);
                 self.implied_int_src.push(ImplIntSrc::Dual);
+                self.implicit_int[s] = true;
                 self.stats.implied_int_dual += 1;
             }
         }
@@ -5091,10 +5104,19 @@ impl Work {
     /// projected off `x_j`, and the objective does not see `x_j`. `PostOp::Slack` picks
     /// `x_j`. A noise coefficient is refused (`is_noise`). Returns whether it removed
     /// anything.
+    ///
+    /// HiGHS refuses only `kInteger`: an implied-integer column (`kImplicitInteger`) is
+    /// continuous in the model, so projecting it out is exact for the model's feasible
+    /// set, and `PostOp::Slack` may give it any value in range. Under
+    /// `implicit_int_as_highs` the marked columns are taken too; without it, early
+    /// implied-integer marking blocked 480 of edgecross10-050's 2,835 slacks
+    /// (reduced model 2,835 x 1,355 against HiGHS's 2,835 x 875, #2674).
     fn zero_cost_singletons(&mut self) -> bool {
         let mut changed = false;
         for j in 0..self.n {
-            if !self.col_alive[j] || self.is_int[j] || self.c[j] != 0.0 {
+            let declared_int =
+                self.is_int[j] && !(self.implicit_int_as_highs && self.implicit_int[j]);
+            if !self.col_alive[j] || declared_int || self.c[j] != 0.0 {
                 continue;
             }
             let mut it = self.col_rows[j]
@@ -7301,6 +7323,7 @@ fn presolve_impl(
         && EARLY_IMPLINT_TEST
             .with(|t| t.get())
             .unwrap_or_else(presolve_early_implint_enabled);
+    w.implicit_int_as_highs = early_implint;
     while !w.infeasible && w.stats.passes < max_passes && !w.out_of_time() {
         w.stats.passes += 1;
         let (r0, c0) = alive(&w);
@@ -11953,6 +11976,51 @@ mod tests {
         }
         EARLY_IMPLINT_TEST.with(|t| t.set(None));
         (checked, marked, dom, bad)
+    }
+
+    /// Under `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT` (#2674) a zero-cost slack that the
+    /// early marking makes an implied integer is still projected out, as HiGHS's
+    /// `zeroCostSingleton` refuses only `kInteger`: the reduced model matches the
+    /// default's. The edgecross rows `h - x_a - x_b in [-1, 1]` with `h` in `[0, 2]`.
+    #[test]
+    fn early_implied_integers_keep_zero_cost_slacks_removable() {
+        let k = 6;
+        let mut rows = Vec::new();
+        let (mut lo, mut up) = (Vec::new(), Vec::new());
+        for a in 0..k {
+            let b = (a + 1) % k;
+            rows.push((vec![k + a, a, b], vec![1.0, -1.0, -1.0]));
+            lo.push(-1.0);
+            up.push(1.0);
+        }
+        // A knapsack keeps the binaries from being fixed outright.
+        rows.push(((0..k).collect(), vec![1.0; k]));
+        lo.push(-INF);
+        up.push(3.0);
+        let mut c = vec![-1.0; k];
+        c.extend(vec![0.0; k]);
+        let f = RowForm {
+            n: 2 * k,
+            rows,
+            lo,
+            up,
+            c,
+            l: vec![0.0; 2 * k],
+            u: [vec![1.0; k], vec![2.0; k]].concat(),
+            is_int: [vec![true; k], vec![false; k]].concat(),
+        };
+        let run = |early: bool| {
+            EARLY_IMPLINT_TEST.with(|t| t.set(Some(early)));
+            ZERO_COST_SINGLETON_TEST.with(|t| t.set(Some(true)));
+            let p = presolve_opts(&f, 1e-9, 20, true, false);
+            EARLY_IMPLINT_TEST.with(|t| t.set(None));
+            ZERO_COST_SINGLETON_TEST.with(|t| t.set(None));
+            p
+        };
+        let (off, on) = (run(false), run(true));
+        assert_eq!(off.stats.zero_cost_singletons, k, "{:?}", off.stats);
+        assert_eq!(on.stats.zero_cost_singletons, k, "{:?}", on.stats);
+        assert_eq!((on.form.n, on.form.rows.len()), (off.form.n, off.form.rows.len()));
     }
 
     /// `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT` (#2674) on the two-continuous census: neither
