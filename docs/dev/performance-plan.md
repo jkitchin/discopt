@@ -24786,20 +24786,65 @@ panel (the other 24 rows of the old 62-row panel are not recorded), `=opt=` in
 
 **Why it stays OFF.** swath1 is not a time-limit edge. With the clock the Rust MILP
 driver finds the optimal incumbent (379.07) but its bound stops at 355.38 and the search
-ends at 47 s, 939 nodes, under a 60 s limit; deterministic over 3 reps at 20 s. Node LPs
-end `Numerical` more often (`LpVerdictNumerical` 28 -> 40, `FarkasFailTooMany` 148 ->
-248). Two hypotheses were tested on swath1 and falsified:
+ends at 47 s, 939 nodes, under a 60 s limit; deterministic over 3 reps at 20 s.
+
+**RETRACTED (2026-12-20, same session):** an earlier version of this note said the clock's
+node LPs "end `Numerical` more often" and that the dual's pivot path "leads this tree into
+node LPs that end numerically". The investigation below shows the failing node LPs are
+*optimal*; what fails is the safe bound taken from them.
+
+Two hypotheses were tested first and falsified:
 
 1. *The dual's Farkas ray is taken from an updated factor.* HiGHS proves infeasibility
    only after a fresh rebuild (`assessPossiblyDualUnbounded` requires
    `has_fresh_rebuild`; `rebuildRefactor` refactorizes when the solve error exceeds
    1e-8). Refactorizing before our certification when the factor has updates: the OFF
    arm improves slightly (uncertified Farkas exits 50 -> 36, 20.0 -> 17.4 s), ON is
-   unchanged (40 numerical verdicts, bound 354). Not shipped.
+   unchanged (bound 354). Not shipped.
 2. *The primal loops' clock causes it.* Clock in the dual loop only: identical to ON.
 
-So the dual loop's different pivot path leads this tree into node LPs that end
-numerically; why is not yet known. The earlier mik-250-20-75-1/-2 swap (time-limit
-edge, both certify at 60 s) would not have held the flag alone; swath1 does, under bar 1.
-What would change it: the cause of swath1's numerical node LPs, fixed for its class, then
-the population panel again.
+**What it is (measured, Rust engine, 60 s).** The clock is not needed to lose swath1. With
+the clock OFF and a fixed `DISCOPT_LP_REFAC_INTERVAL`:
+
+| interval | status | bound | `NodeNsAbstain` |
+|---|---|---|---|
+| 40 | optimal (2,046 nodes) | 379.07 | |
+| 48 (default) | optimal (768 nodes) | 379.07 | 409 |
+| 56 | feasible | 351.25 | |
+| 64 | feasible | 348.20 | 1,724 |
+| 100 | feasible | 348.39 | |
+| 48 + clock | feasible | 355.38 | 1,404 |
+
+In the failing runs the search does not stop early. Run 1 of the driver ends at 19.7 s of
+its ~60 s deadline with its queue **empty** (`stop=None`), and run 2 the same way; the bound
+is the search's `unresolved_floor` (`highs_branch.rs`): the leaves with every integer
+column fixed whose node LP gave no trusted bound keep the bound they inherited (218 such
+leaves at interval 64, 29 at 48). Every untrusted node LP behind them (1,637 at 64) is
+`NodeLpVerdict::Abstain`: the LP is optimal, but `node_ns_bound` returns `None`. swath1's
+continuous linking columns have `c = 0` and an open upper bound; a basic one has a reduced
+cost that is zero in exact arithmetic and rounding noise of either sign in floating point,
+so the Neumaier-Shcherbina bound is `-inf`. The #2115 exact projection
+(`lp/simplex/project.rs`) is the rescue for exactly that, and it returns `Singular` on every
+call (5,213 of 5,213 at 64): step A zeroes the dual on the single-entry slack rows and
+freezes them, which leaves each linking column (38 nonzeros) 2 free rows, and the block of
+8-18 of them is rank-deficient on the free rows while full rank (16/16) on all rows.
+Letting row selection fall back to frozen rows (tried, not kept) removes every `Singular`
+but rescues no bound: a linking column whose rows then carry a correction is no longer
+exactly zero, and its reduced cost's enclosure (+-7e-13 around 0) cannot be signed.
+
+So which leaves abstain is decided by rounding noise in the final duals, and any change to
+the pivot path moves it. The default interval 48 is a lucky draw, not a robust setting.
+
+Also measured and not the cause: the factor's accuracy at the dual's optimality test.
+HiGHS's `factorSolveError` (a 50-nonzero random solution through FTRAN and BTRAN) over
+2,197 optimality points at interval 64: max 9.9e-12, median 1.2e-15, so HiGHS's
+`rebuildRefactor` (tolerance 1e-8) would never refactorize there. An *unconditional*
+refactorization at the optimality point did certify swath1 at interval 64 (537 nodes,
+abstains 56) and with the clock (526 nodes, 26), but the factor was already accurate, so
+that is one more path change, not a fix; not shipped.
+
+The clock stays OFF because bar 1 counts a lost certificate whatever its cause. What would
+change it: a node bound for this class (exact-zero reduced costs on open columns; e.g. a
+projection that puts the linking columns in the exactly solved block instead of freezing
+their rows), measured on swath1 at intervals 48/64 and with the clock, then the population
+panel again.

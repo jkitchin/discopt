@@ -203,9 +203,11 @@ pub(super) const SIMPLEX_UPDATE_LIMIT: usize = 5000;
 ///
 /// Default OFF (2026-12-20): cert-clean everywhere and refactorizations 15,965 -> 2,220
 /// on 57 MIPLIB LP relaxations, but on the Rust MILP route it costs swath1 its
-/// certificate (node LPs end `Numerical` more often on the different dual path; not a
-/// time-limit effect). The panels and the two falsified causes are in
-/// `docs/dev/performance-plan.md` §182 and the flag audit row.
+/// certificate. The cause is not the clock: the node bound abstains on optimal leaf LPs
+/// whose open columns have reduced costs that are rounding noise around zero, so any
+/// pivot-path change moves it (fixed intervals of 56, 64 and 100 lose swath1 too). The
+/// panels and the investigation are in `docs/dev/performance-plan.md` §182 and the flag
+/// audit row.
 ///
 /// Path-changing (the refactorization points reseed `x_B` and the duals exactly), so
 /// read once per process. `1` / `on` turns it on, unset / `0` / `off` leaves the fixed
