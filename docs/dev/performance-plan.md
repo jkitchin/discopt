@@ -24771,10 +24771,35 @@ map10 (716 -> 55) show the limit of the lever: fewer refactorizations, equal wal
 their time is elsewhere. Timing is one run per arm on a 4-core machine with load 1-2.5
 during part of the LP panel (a `cargo` build overlapped some rows); the counts are exact.
 
-**Why it stays OFF.** mik-250-20-75-1 loses its certificate at 20 s in all 3 reps (OFF
-certifies in 18.3 s, 7,369 nodes; ON needs 9.4-9.7k nodes), and its sibling
-mik-250-20-75-2 gains one the same way. At 60 s both arms certify both (mik-1 18.4 -> 28.2
-s, mik-2 25.3 -> 14.6 s): pivot-path dependence in the tree, not a weaker bound. Bar 1
-names a certification regression, so graduating is left to the owner. The flag is a
-faithful reference-solver component, so a neutral bar 2 would be enough.
+**Two more panels (owner asked for them before graduating).**
 
+| panel | soundness | effect |
+|---|---|---|
+| MINLP corpus, second rep | 0 soundness problems | certified 60 -> 59 (tspn10, the instance rep 1 gained: run-to-run) |
+| MIPLIB population, 112 readable, Rust MILP route, 20 s | 0 soundness problems, 175 incumbent checks | certified 21 -> 20: -swath1, none gained; uncertified dual bounds better/worse 20/24 |
+
+The population was rebuilt from the rule recorded in highs-mip-replacement-plan §8.3
+(its `select.py` was never checked in): MIPLIB 2017 `easy-v2.test` minus the 38-row
+panel (the other 24 rows of the old 62-row panel are not recorded), `=opt=` in
+`miplib2017-v31.solu`, sha1(name) order, the first 120 at most 1 MB; 8 unreadable
+(INDICATORS sections, a 1.5e15 coefficient), 112 readable, the original count.
+
+**Why it stays OFF.** swath1 is not a time-limit edge. With the clock the Rust MILP
+driver finds the optimal incumbent (379.07) but its bound stops at 355.38 and the search
+ends at 47 s, 939 nodes, under a 60 s limit; deterministic over 3 reps at 20 s. Node LPs
+end `Numerical` more often (`LpVerdictNumerical` 28 -> 40, `FarkasFailTooMany` 148 ->
+248). Two hypotheses were tested on swath1 and falsified:
+
+1. *The dual's Farkas ray is taken from an updated factor.* HiGHS proves infeasibility
+   only after a fresh rebuild (`assessPossiblyDualUnbounded` requires
+   `has_fresh_rebuild`; `rebuildRefactor` refactorizes when the solve error exceeds
+   1e-8). Refactorizing before our certification when the factor has updates: the OFF
+   arm improves slightly (uncertified Farkas exits 50 -> 36, 20.0 -> 17.4 s), ON is
+   unchanged (40 numerical verdicts, bound 354). Not shipped.
+2. *The primal loops' clock causes it.* Clock in the dual loop only: identical to ON.
+
+So the dual loop's different pivot path leads this tree into node LPs that end
+numerically; why is not yet known. The earlier mik-250-20-75-1/-2 swap (time-limit
+edge, both certify at 60 s) would not have held the flag alone; swath1 does, under bar 1.
+What would change it: the cause of swath1's numerical node LPs, fixed for its class, then
+the population panel again.
