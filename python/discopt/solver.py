@@ -285,7 +285,7 @@ def _heur_wall_cost_enabled() -> bool:
     that. ON keeps the formula and measures both sides:
 
     * one unit is the search's **node-processing wall** per processed node -- the
-      ``rust_time + jax_time`` each loop already accumulates (batch export, node
+      ``rust_time + nlp_phase_time`` each loop already accumulates (batch export, node
       relaxation / NLP solves, import and processing), which excludes the root
       heuristics (LOA proposer, pumps, multistart, OBBT) and the improvers;
     * a heuristic's price is the mean wall of its earlier calls in this solve,
@@ -4880,7 +4880,6 @@ def _try_native_spatial_kernel(
     time_limit,
     t_start,
     rust_time,
-    jax_time,
     incumbent_time_extension: float = 0.0,
     rr_reserve_s: float = 0.0,
     psd_cuts: bool = False,
@@ -4992,7 +4991,6 @@ def _try_native_spatial_kernel(
                     _time_limit,
                     t_start,
                     rust_time,
-                    jax_time,
                     incumbent_time_extension=0.0,
                     rr_reserve_s=rr_reserve_s,
                     psd_cuts=psd_cuts,
@@ -5911,7 +5909,6 @@ def _try_native_spatial_kernel(
     # own phases are added here so ``python_time`` — the residual — means what it says.
     # Reported, never gated on: nothing in the solver branches on these fields.
     rust_total = rust_time + _native_rust_s
-    jax_total = jax_time
     logger.info(
         "native spatial kernel (#764) exited %s: obj=%s bound=%.6g nodes=%d "
         "(rust tree %.2fs, around the tree %.2fs, of %.2fs wall)",
@@ -6088,8 +6085,8 @@ def _try_native_spatial_kernel(
         wall_time=wall_time,
         node_count=int(res["node_count"]),
         rust_time=rust_total,
-        jax_time=jax_total,
-        python_time=wall_time - rust_total - jax_total,
+        jax_time=0.0,
+        python_time=wall_time - rust_total,
         # #1262: certified means the gap CLOSED, which on this route only an
         # ``optimal`` kernel exit proves. A budgeted exit (``time_limit`` /
         # ``node_limit``) carries a valid bound (``bound_valid`` below) but an open
@@ -19554,7 +19551,10 @@ def _stamp_layer_timing(fn: _F) -> _F:
 
     The buckets come from :mod:`discopt._timing`, which measures at FFI
     boundaries. ``rust`` and ``python`` partition the wall; ``pounce`` and ``jax``
-    are subsets of those two respectively (see ``SolveResult``).
+    are subsets of those two respectively (see ``SolveResult``). The return sites
+    therefore pass ``jax_time=0.0`` and leave the attribution to this stamp; the
+    local phase timers some of them keep (``nlp_phase_time``) are not JAX time and
+    are never published.
     """
 
     @functools.wraps(fn)
@@ -23932,8 +23932,14 @@ def solve_model(
     # so every ``now - t_start > time_limit`` deadline check and the reported
     # wall time account for the preprocessing already spent.
     t_start = _solve_t0
+    # Phase timers, read only as the per-node wall base of the #1344 heuristic
+    # contingent (``node_wall``). ``nlp_phase_time`` spans the evaluator build and
+    # the node relaxation / NLP solve phase -- POUNCE (Rust) and Python alike, not
+    # JAX (it was named ``jax_time`` before #1873 took JAX off this path). Neither
+    # is a published profile: ``SolveResult``'s timing fields are stamped from the
+    # FFI-boundary counters by ``_stamp_layer_timing``.
     rust_time = 0.0
-    jax_time = 0.0
+    nlp_phase_time = 0.0
 
     # --- AD-only user functions (dm.custom) ---
     # A CustomCall wraps an opaque JAX-traceable callable. discopt can autodiff it (so
@@ -25032,8 +25038,8 @@ def solve_model(
             wall_time=wall_time,
             node_count=0,
             rust_time=rust_time,
-            jax_time=jax_time,
-            python_time=wall_time - rust_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time - rust_time,
         )
 
     # --- Python nonlinear forward-substitution FBBT (on top of the Rust FBBT) ---
@@ -25058,8 +25064,8 @@ def solve_model(
             wall_time=wall_time,
             node_count=0,
             rust_time=rust_time,
-            jax_time=jax_time,
-            python_time=wall_time - rust_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time - rust_time,
         )
 
     # --- Root OBBT over the McCormick relaxation (range reduction) ---
@@ -25190,8 +25196,8 @@ def solve_model(
                 wall_time=wall_time,
                 node_count=0,
                 rust_time=rust_time,
-                jax_time=jax_time,
-                python_time=wall_time - rust_time - jax_time,
+                jax_time=0.0,
+                python_time=wall_time - rust_time,
             )
         if _obbt_res.n_tightened > 0:
             lb = np.maximum(lb, _obbt_res.lb)
@@ -25304,7 +25310,6 @@ def solve_model(
             time_limit,
             t_start,
             rust_time,
-            jax_time,
             incumbent_time_extension=incumbent_time_extension,
             # #933: the kernel-side mirror of the #844 policy — withhold the
             # root-fallback reserve only while the kernel is bound-less, so a
@@ -25441,8 +25446,8 @@ def solve_model(
             wall_time=wall_time,
             node_count=0,
             rust_time=rust_time,
-            jax_time=jax_time,
-            python_time=wall_time - rust_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time - rust_time,
             # #1244: stated, not derived. With no incumbent the #875 guard clears
             # ``gap_certified``, and rightly so -- no gap was formed. The bound is
             # still what the log line above calls it: a rigorous root-relaxation
@@ -25483,9 +25488,9 @@ def solve_model(
     _tree_spatial_int_cols = np.zeros(0, dtype=np.int64)
 
     # --- Compile NLP evaluator ---
-    t_jax_start = time.perf_counter()
+    t_nlp_phase = time.perf_counter()
     evaluator = _make_evaluator(model)
-    jax_time += time.perf_counter() - t_jax_start
+    nlp_phase_time += time.perf_counter() - t_nlp_phase
 
     # --- Infer constraint bounds ---
     cl_list, cu_list = _infer_constraint_bounds(model, evaluator)
@@ -26887,7 +26892,7 @@ def solve_model(
             quot=_HEUR_BUDGET_QUOT,
             key=key,
             # #2176: the node-processing wall this loop accumulates.
-            node_wall=rust_time + jax_time,
+            node_wall=rust_time + nlp_phase_time,
         )
 
     def _record_improver(cost: float, improved: bool, key: Optional[str] = None) -> None:
@@ -27988,7 +27993,7 @@ def solve_model(
                     batch_ub[i] = np.asarray(_pn_res.ub, dtype=np.float64).tolist()
 
         # Solve NLP relaxation for each node in the batch
-        t_jax_start = time.perf_counter()
+        t_nlp_phase = time.perf_counter()
 
         # Use augmented evaluator with cuts if available
         _active_evaluator = evaluator
@@ -28902,7 +28907,7 @@ def solve_model(
                             )
                         _adaptive_nlp_state["eff_stride"] = _new_stride
                         _adaptive_nlp_state["no_improve"] = 0
-        jax_time += time.perf_counter() - t_jax_start
+        nlp_phase_time += time.perf_counter() - t_nlp_phase
 
         # #1611 D-30: on a fully linear model (a MILP that reached this tree
         # because it carries a lazy_constraints / incumbent / cut callback) every
@@ -31250,7 +31255,7 @@ def solve_model(
         unproven_removal=_nonrigorous_fathom,
         frontier_capped=_frontier_capped,
     )
-    python_time = wall_time - rust_time - jax_time
+    python_time = wall_time - rust_time
 
     stats = tree.stats()
     incumbent = tree.incumbent()
@@ -32350,7 +32355,7 @@ def solve_model(
         wall_time=wall_time,
         node_count=stats["total_nodes"],
         rust_time=rust_time,
-        jax_time=jax_time,
+        jax_time=0.0,
         python_time=python_time,
         root_bound=root_bound_val,
         root_gap=root_gap_val,
@@ -35523,9 +35528,7 @@ def _solve_continuous(
     if nlp_solver == "ipm":
         nlp_solver = _default_nlp_solver()
 
-    t_jax_start = time.perf_counter()
     evaluator = _make_evaluator(model)
-    jax_time = time.perf_counter() - t_jax_start
     # Read before any wrapper (block eval, bound override) hides the property.
     _gn_in_effect = bool(getattr(evaluator, "is_gauss_newton", False))
 
@@ -35545,8 +35548,8 @@ def _solve_continuous(
             **_presolve_infeasible_fields("nonlinear bound tightening"),
             wall_time=wall_time,
             gap_certified=True,
-            jax_time=jax_time,
-            python_time=wall_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time,
         )
     lb, ub = tightened_lb, tightened_ub
     _widened_lo = _widened_hi = None
@@ -35688,7 +35691,6 @@ def _solve_continuous(
                     lagrange=np.asarray(pounce_warm_start.lagrange) / row_scaled._s,
                 )
 
-    t_jax_start = time.perf_counter()
     if nlp_solver == "pounce":
         from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
 
@@ -35710,7 +35712,6 @@ def _solve_continuous(
         nlp_result = solve_nlp(
             backend_evaluator, x0, constraint_bounds=constraint_bounds, options=opts
         )
-    jax_time += time.perf_counter() - t_jax_start
     if _gauss_newton_auto_stalled(model, _gn_in_effect, nlp_result, time_limit, t_start):
         # #2663: ``gauss_newton="auto"`` asked for Gauss-Newton where it helps. On
         # a large-residual fit it does not converge (see the helper), so solve once
@@ -35778,7 +35779,6 @@ def _solve_continuous(
         # first point stands, unconverged (local_limit). The continuation gets
         # exactly ``remaining`` -- no padding past the caller's deadline.
         if remaining >= _POUNCE_MIDPATH_MIN_CONTINUATION_TIME:
-            t_cont = time.perf_counter()
             nlp_result, converged = _pounce_midpath_continuation(
                 unscaled_evaluator,
                 nlp_result,
@@ -35792,7 +35792,6 @@ def _solve_continuous(
                 },
                 ipopt_options,
             )
-            jax_time += time.perf_counter() - t_cont
         if midpath_out is not None:
             midpath_out.append(not converged)
     if raw_status_out is not None:
@@ -35821,7 +35820,7 @@ def _solve_continuous(
             widened_out.append(_verified)
 
     wall_time = time.perf_counter() - t_start
-    python_time = wall_time - jax_time
+    python_time = wall_time
 
     if nlp_result.status == SolveStatus.OPTIMAL:
         status = "optimal"
@@ -36258,7 +36257,7 @@ def _solve_continuous(
         wall_time=wall_time,
         node_count=0,
         rust_time=0.0,
-        jax_time=jax_time,
+        jax_time=0.0,
         python_time=python_time,
         root_bound=_c_bound,
         root_gap=_c_gap,
@@ -37016,8 +37015,14 @@ def _solve_nlp_bb(
     model = _get_transformation("gdp").apply(model, method="big-m")
     _carry_solve_clocks(model_before_gdp, model)
 
+    # Phase timers, read only as the per-node wall base of the #1344 heuristic
+    # contingent (``node_wall``). ``nlp_phase_time`` spans the evaluator build and
+    # the node relaxation / NLP solve phase -- POUNCE (Rust) and Python alike, not
+    # JAX (it was named ``jax_time`` before #1873 took JAX off this path). Neither
+    # is a published profile: ``SolveResult``'s timing fields are stamped from the
+    # FFI-boundary counters by ``_stamp_layer_timing``.
     rust_time = 0.0
-    jax_time = 0.0
+    nlp_phase_time = 0.0
 
     # --- Convexity gate ---
     # #723: the caller (``solve_model`` dispatch) has already run the memoized
@@ -37090,8 +37095,8 @@ def _solve_nlp_bb(
             wall_time=wall_time,
             node_count=0,
             rust_time=rust_time,
-            jax_time=jax_time,
-            python_time=wall_time - rust_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time - rust_time,
             nlp_bb=True,
             gap_certified=_gap_certified,
         )
@@ -37153,7 +37158,7 @@ def _solve_nlp_bb(
                     # the deadline on squfl030-150persp, whose fallback entered with
                     # 0.37 s left. The documented decline below is the flag-off path.
                     raise RootCutsNotApplicable("no time left before the deadline (#2387)")
-                t_jax_start = time.perf_counter()
+                t_nlp_phase = time.perf_counter()
                 _rc_ev = _make_evaluator(model)  # pre-cut evaluator (cached)
                 _rc = generate_root_cuts(
                     model,
@@ -37171,7 +37176,7 @@ def _solve_nlp_bb(
                         else _root_cuts_mod.ROUNDS
                     ),
                 )
-                jax_time += time.perf_counter() - t_jax_start
+                nlp_phase_time += time.perf_counter() - t_nlp_phase
                 _rc_cols = flat_column_terms(model)
                 for _rc_a, _rc_r in _rc.cuts:
                     _rc_body = None
@@ -37224,9 +37229,9 @@ def _solve_nlp_bb(
     rust_time += time.perf_counter() - t_rust_start
 
     # --- Compile NLP evaluator ---
-    t_jax_start = time.perf_counter()
+    t_nlp_phase = time.perf_counter()
     evaluator = _make_evaluator(model)
-    jax_time += time.perf_counter() - t_jax_start
+    nlp_phase_time += time.perf_counter() - t_nlp_phase
 
     # --- Infer constraint bounds ---
     cl_list, cu_list = _infer_constraint_bounds(model, evaluator)
@@ -37404,7 +37409,7 @@ def _solve_nlp_bb(
             quot=_HEUR_BUDGET_QUOT,
             key=key,
             # #2176: the node-processing wall this loop accumulates.
-            node_wall=rust_time + jax_time,
+            node_wall=rust_time + nlp_phase_time,
         )
 
     def _record_improver(cost: float, improved: bool, key: Optional[str] = None) -> None:
@@ -37683,12 +37688,12 @@ def _solve_nlp_bb(
                     batch_ub[i] = list(delta["ub"])
 
         # Solve NLP at each node (no relaxation, no multistart for convex)
-        t_jax_start = time.perf_counter()
+        t_nlp_phase = time.perf_counter()
         # #2387: refresh the node NLPs' wall budget. ``remaining`` was read at the top
         # of the iteration; the batch's own deadline is ``now + max_wall_time``, so the
         # export/FBBT/in-tree-presolve work in between moved it past the solve's: on
         # squfl020-150persp a wave starting 0.05 s past the deadline ran 0.45 s more.
-        opts["max_wall_time"] = max(time_limit - (t_jax_start - t_start), 0.1)
+        opts["max_wall_time"] = max(time_limit - (t_nlp_phase - t_start), 0.1)
 
         if _use_pounce_batch and n_batch > 1:
             result_ids, result_lbs, result_sols, result_feas, _batch_trusted = _solve_batch_pounce(
@@ -37915,7 +37920,7 @@ def _solve_nlp_bb(
                     result_sols[i] = 0.5 * (lb_c + ub_c)
                     result_feas[i] = False
 
-        jax_time += time.perf_counter() - t_jax_start
+        nlp_phase_time += time.perf_counter() - t_nlp_phase
 
         if np.any(node_infeasible_mask):
             for idx in np.flatnonzero(node_infeasible_mask):
@@ -38517,7 +38522,7 @@ def _solve_nlp_bb(
         debug_quit=_debug_quit,
         frontier_capped=_frontier_capped,
     )
-    python_time = wall_time - rust_time - jax_time
+    python_time = wall_time - rust_time
 
     stats = tree.stats()
     incumbent = tree.incumbent()
@@ -39376,7 +39381,7 @@ def _solve_nlp_bb(
         wall_time=wall_time,
         node_count=stats["total_nodes"],
         rust_time=rust_time,
-        jax_time=jax_time,
+        jax_time=0.0,
         python_time=python_time,
         root_bound=root_bound_val,
         root_gap=root_gap_val,
@@ -49318,11 +49323,8 @@ def _solve_miqp_bb(
     from discopt._relax.problem_classifier import extract_qp_data
 
     rust_time = 0.0
-    jax_time = 0.0
 
-    t_jax_start = time.perf_counter()
     qp_data = extract_qp_data(model)
-    jax_time += time.perf_counter() - t_jax_start
 
     n_vars, lb, ub, int_offsets, int_sizes = _extract_variable_info(model)
     n_orig = sum(v.size for v in model._variables)
@@ -49360,8 +49362,8 @@ def _solve_miqp_bb(
             wall_time=wall_time,
             node_count=0,
             rust_time=rust_time,
-            jax_time=jax_time,
-            python_time=wall_time - rust_time - jax_time,
+            jax_time=0.0,
+            python_time=wall_time - rust_time,
         )
 
     t_rust_start = time.perf_counter()
@@ -49708,7 +49710,6 @@ def _solve_miqp_bb(
             _debug_quit = True
             break
 
-        t_jax_start = time.perf_counter()
         result_ids = np.array(batch_ids, dtype=np.int64)
         # Solve every node's convex QP relaxation with POUNCE (JAX-free). The
         # batched JAX QP IPM was the last JAX dependency on the MIQP path; POUNCE
@@ -49763,8 +49764,6 @@ def _solve_miqp_bb(
                 _handle_nonclean(
                     i, result_lbs, result_sols, x_seed, obj_seed, node_lb, node_ub, result_excl
                 )
-
-        jax_time += time.perf_counter() - t_jax_start
 
         # Interactive debugger: steer point — relaxations solved, not imported.
         if _debug.fire(
@@ -49837,7 +49836,7 @@ def _solve_miqp_bb(
         debug_quit=_debug_quit,
         frontier_capped=_frontier_capped,
     )
-    python_time = wall_time - rust_time - jax_time
+    python_time = wall_time - rust_time
 
     stats = tree.stats()
     incumbent = tree.incumbent()
@@ -50255,7 +50254,7 @@ def _solve_miqp_bb(
         wall_time=wall_time + _epilogue,
         node_count=stats["total_nodes"],
         rust_time=rust_time,
-        jax_time=jax_time,
+        jax_time=0.0,
         python_time=python_time + _epilogue,
         root_bound=root_bound_val,
         root_gap=root_gap_val,
