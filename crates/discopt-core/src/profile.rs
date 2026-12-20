@@ -345,6 +345,8 @@ counters!(
     // rank-deficient or its enclosure did not verify.
     NodeNsProjectTry,
     NodeNsProjectRescue,
+    NodeNsProjectBasisTry,
+    NodeNsProjectBasisRescue,
     NodeNsProjectSingular,
     Phase1Pivots,
     // highs-parity P3.2: exact open-column Farkas checks run / that certified.
