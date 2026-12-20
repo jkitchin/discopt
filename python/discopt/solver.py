@@ -716,6 +716,38 @@ _PERIODIC_OBBT_BUDGET_S = 5.0
 # once presolve was fast enough to reach node bound-tightening; tln6 (~1.7k) and
 # the broad corpus sit far below the cap, so this is inert on normal models.
 _MAX_DENSE_JACOBIAN_ELEMS = 1_000_000
+
+
+def _jacobian_sized(evaluator, x: np.ndarray):
+    """The constraint Jacobian at ``x``: dense ``(m, n)`` while it holds at most
+    ``_MAX_DENSE_JACOBIAN_ELEMS`` entries, CSR from ``evaluate_sparse_jacobian``
+    above that when the evaluator declares ``sparse_jacobian_is_exact`` (#2709).
+
+    For callers that only multiply by the Jacobian or hand it to an LP that takes
+    CSR. Below the cap the result is the dense array, unchanged, so small models'
+    arithmetic is bit-identical. Above it the dense form is ``8 m n`` bytes to carry
+    the tape's few nonzeros: 3.6 GiB on topopt-* (14,323 x 33,600, 256,608 nnz).
+    Without the declaration, or when the sparse call returns no scipy matrix, the
+    documented dense ``evaluate_jacobian`` is used.
+    """
+    m = int(getattr(evaluator, "n_constraints", 0) or 0)
+    if (
+        m * int(np.asarray(x).size) > _MAX_DENSE_JACOBIAN_ELEMS
+        and getattr(evaluator, "sparse_jacobian_is_exact", False) is True
+    ):
+        sparse_fn = getattr(evaluator, "evaluate_sparse_jacobian", None)
+        if callable(sparse_fn):
+            jac = sparse_fn(x)
+            if _sp_issparse(jac):
+                import scipy.sparse as _sps
+
+                out = _sps.csr_matrix(jac, dtype=np.float64)
+                out.sum_duplicates()
+                out.eliminate_zeros()  # as a dense array's conversion would
+                return out
+    return np.asarray(evaluator.evaluate_jacobian(x), dtype=np.float64)
+
+
 # Per-node OBBT (Lever A) gates. Per-node optimization-based bound tightening is
 # powerful but costs O(n_vars) LPs per node, so it is enabled only for the
 # functionally-dependent-intermediate structural class and on small models, and
@@ -7028,6 +7060,28 @@ class _AugmentedEvaluator:
             return orig
         return np.vstack([orig, self._A])
 
+    @property
+    def sparse_jacobian_is_exact(self) -> bool:
+        """The wrapped evaluator's declaration (#2709): the cut block is a constant
+        matrix, so :meth:`evaluate_sparse_jacobian` is exactly
+        :meth:`evaluate_jacobian` whenever the wrapped evaluator's sparse form is.
+        Without it every sparse-aware reader (``screen_jacobian``,
+        ``jacobian_row_reader``, ``_jacobian_sized``) took the dense ``(m, n)``
+        scatter on every cut-augmented node."""
+        return getattr(self._ev, "sparse_jacobian_is_exact", False) is True
+
+    def evaluate_sparse_jacobian(self, x):
+        """CSR of :meth:`evaluate_jacobian`: the wrapped sparse Jacobian with the
+        cut rows stacked below it (#2709)."""
+        import scipy.sparse as _sps
+
+        orig = self._ev.evaluate_sparse_jacobian(x)
+        if not _sp_issparse(orig):
+            return orig
+        if self._n_cuts == 0:
+            return orig
+        return _sps.vstack([orig, _sps.csr_matrix(self._A)], format="csr")
+
     def evaluate_lagrangian_hessian(self, x, obj_factor, lambda_):
         # Cut constraints are linear so their Hessian contribution is zero
         m_orig = self._ev.n_constraints
@@ -8374,7 +8428,7 @@ def _nonlinear_point_excess(
     where = "nothing checked"
     if n > 0:
         try:
-            jac = np.asarray(evaluator.evaluate_jacobian(x), dtype=np.float64)
+            jac = _jacobian_sized(evaluator, x)
             # ``np.asarray`` on a sparse matrix silently yields a 0-d object array
             # (CLAUDE.md "Key Constraints"), which would feed garbage into the
             # scale. ``evaluate_jacobian`` documents a dense (m, n) return; verify
@@ -8384,7 +8438,17 @@ def _nonlinear_point_excess(
             # ``inf * 0`` (an infinite slope at a zero coordinate) is NaN and an
             # overflowing product is inf; both are handled below, not warned on.
             with np.errstate(invalid="ignore", over="ignore"):
-                scale = np.asarray(np.abs(jac[:n]) @ np.abs(x), dtype=np.float64).ravel()[:n]
+                if _sp_issparse(jac):
+                    # #2709: CSR above the dense cap. A non-finite coordinate
+                    # makes every dense row NaN or inf (``0 * inf`` included);
+                    # the stored-entries product would miss that, so reproduce it.
+                    if np.all(np.isfinite(x)):
+                        scale = np.asarray(abs(jac[:n]) @ np.abs(x), dtype=np.float64)
+                    else:
+                        scale = np.full(n, np.nan)
+                    scale = scale.ravel()[:n]
+                else:
+                    scale = np.asarray(np.abs(jac[:n]) @ np.abs(x), dtype=np.float64).ravel()[:n]
         except Exception as exc:
             if certify:
                 raise
@@ -10845,7 +10909,8 @@ def _strong_branch_lp(
     try:
         if evaluator.n_constraints > 0:
             g_vals = np.asarray(evaluator.evaluate_constraints(solution), dtype=np.float64).ravel()
-            J = np.asarray(evaluator.evaluate_jacobian(solution), dtype=np.float64)
+            # #2709: CSR above the dense cap; both LP engines take it.
+            J = _jacobian_sized(evaluator, solution)
             if J.ndim == 1:
                 J = J.reshape(1, -1)
             # Linearized constraints: J @ (x - x0) + g(x0) <= 0
