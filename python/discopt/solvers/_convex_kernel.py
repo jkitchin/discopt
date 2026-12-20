@@ -287,12 +287,25 @@ def _affine_of(node, offsets) -> _Decomp:
     return d
 
 
-def _same_affine(a: _Decomp, b: _Decomp, tol: float = 1e-12) -> bool:
-    """True iff two affine forms are the same expression (coefficient-wise)."""
-    if abs(a.const - b.const) > tol:
+def _same_affine(a: _Decomp, b: _Decomp) -> bool:
+    """True iff two affine forms are the same expression (coefficient-wise, EXACTLY).
+
+    #2690: this used to allow a 1e-12 difference per coefficient, which accepted
+    the denominator ``s + 2**-40*w`` as the scale ``s``. With ``w`` up to
+    ``2**40`` that "negligible" term is the whole range ``[0, 1]``, and the
+    perspective rewrite replaced ``s*(x/(s+u))**2`` by ``x**2/s`` -- up to 4x
+    larger -- cutting off the optimum. No absolute tolerance on a coefficient is
+    sound when the variable it multiplies is unbounded in scale; the denominator
+    must BE the scale. Both decompose from the model's own expression, so a true
+    match is bit-identical.
+    """
+    vals = [a.const, b.const, *a.aff.values(), *b.aff.values()]
+    if not all(math.isfinite(v) for v in vals):
+        return False
+    if a.const != b.const:
         return False
     for col in set(a.aff) | set(b.aff):
-        if abs(a.aff.get(col, 0.0) - b.aff.get(col, 0.0)) > tol:
+        if a.aff.get(col, 0.0) != b.aff.get(col, 0.0):
             return False
     return True
 
@@ -362,7 +375,7 @@ def _decompose_over(node, s: _Decomp, offsets) -> _Decomp:
             num = _affine_of(node.left, offsets)
             # `(a·x + b)/s` would contribute `b/s`, which is not a ratio of the
             # admitted form; only a constant-free numerator is representable.
-            if abs(num.const) > 1e-12:
+            if num.const != 0.0:  # #2690: exactly; any constant contributes b/s
                 raise NotConvexKernel("perspective numerator has a constant")
             d.aff = dict(num.aff)
             return d
@@ -434,7 +447,12 @@ def _assert_convex_le(d: _Decomp, lb, ub) -> None:
         # convex iff sign(coeff)*curvature >= 0 (coeff==0 term is trivially fine).
         # This rule is the same for a plain term and for its perspective: the
         # perspective of a convex function is jointly convex on `s > 0`.
-        if t["coeff"] * curv < -1e-15:
+        # #2690: EXACT sign test. A -1e-15 allowance admitted -2**-50*(2**25*z)**2,
+        # i.e. -z**2 -- the scale lives inside the argument, so the outer
+        # coefficient's magnitude says nothing about the term's curvature.
+        if not math.isfinite(t["coeff"]):
+            raise NotConvexKernel(f"non-finite term coefficient {t['coeff']!r}")
+        if t["coeff"] * curv < 0.0:
             raise NotConvexKernel(
                 f"nonconvex term coeff={t['coeff']:+.3g} func={t['func']} (curv={curv:+d})"
             )
@@ -770,7 +788,12 @@ def _csr_from_rows(rows, n):
     ptr, cols, vals, rhs = [0], [], [], []
     for a, r in rows:
         a = np.asarray(a, float)
-        nz = np.where(np.abs(a) > 1e-13)[0]
+        if not (np.all(np.isfinite(a)) and math.isfinite(float(r))):
+            raise NotConvexKernel("non-finite linear-row coefficient or right-hand side")
+        # #2690: keep EVERY nonzero. A 1e-13 cutoff dropped -2**-44*w from
+        # 2**-16*x - 2**-44*w <= 0 with w up to 2**28, leaving x <= 0; the term's
+        # magnitude at the optimum was 2**-16, not 1e-13.
+        nz = np.flatnonzero(a)
         cols.extend(nz.tolist())
         vals.extend(a[nz].tolist())
         ptr.append(len(cols))
