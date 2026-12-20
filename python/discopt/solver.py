@@ -18079,6 +18079,54 @@ def _uc_lp_ref_enabled() -> bool:
     return undercover_lp_ref_enabled()
 
 
+def _heur_first_dof_first_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_DOF_UNDERCOVER`` (#2492), read at call time. Default ON
+    since its section 5 panel (``docs/dev/flag-retirement-audit.md``,
+    ``performance-plan.md`` section 182); ``=0`` opts out.
+
+    ON: on a model of a class schedule (#2491: no integer column, or only linear
+    rows) that :func:`_heur_first_dof_deficient` finds DOF-deficient, LP-only
+    undercover runs before the shared start, on :data:`_HEUR_FIRST_UC_LP_SHARE` of
+    the phase, as it does for every model of the general schedule.
+
+    Why: an interior-point NLP with more equality rows than free columns stops at
+    once ("Not Enough Degrees of Freedom"), so the shared start and every NLP-based
+    heuristic of the continuous schedule fail on such a model; undercover's sub-MIP is
+    an LP, which takes redundant rows. Measured on pooling_sppc1stp in a 30 s solve:
+    feasibility_nlp, nl_dive and subnlp ended in 0.11-0.41 s without a point and
+    undercover, fourth, had a 2.2 s slot. ON (with
+    ``DISCOPT_UNDERCOVER_SUBMIP_ENGINE``), a 30 s solve finds pooling_sppc1stp
+    (-10999.07) and pooling_sppb5stp (-30196.22) 2 of 2 times, OFF 0 of 2; the
+    check runs only on a class-schedule model, and no in-repo corpus model is
+    deficient.
+    """
+    return os.environ.get("DISCOPT_HEUR_FIRST_DOF_UNDERCOVER", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+        "no",
+    )
+
+
+def _heur_first_dof_deficient(model: Model) -> bool:
+    """Whether ``model`` declares more equality rows than free columns (#2492): an
+    interior-point NLP solver refuses it for too few degrees of freedom. Counted on
+    the evaluator's flat rows and box (a row with equal finite bounds; a column with
+    ``lb < ub``). ``False`` when the model cannot be evaluated."""
+    from discopt import heuristics as _H
+    from discopt.solvers.nlp_ipopt import _infer_constraint_bounds as _row_bounds
+
+    try:
+        ev = _H._evaluator(model)
+        cl, cu = (np.asarray(a, dtype=np.float64) for a in _row_bounds(ev))
+        lb, ub = (np.asarray(a, dtype=np.float64) for a in ev.variable_bounds)
+    except Exception as exc:  # noqa: BLE001 - "not proven deficient": the schedule stays
+        logger.debug("heuristics-first: no DOF count (%s: %s)", type(exc).__name__, exc)
+        return False
+    n_eq = int(np.count_nonzero(np.isfinite(cl) & (cl == cu)))
+    return n_eq > int(np.count_nonzero(lb < ub))
+
+
 #: The schedule for a model with integer columns whose every constraint is linear
 #: (#2491): :func:`discopt.heuristics.linear_rounding` first, with whatever is left.
 #: Its MILP keeps every row, so its point is a feasible point of such a model by
@@ -18733,7 +18781,16 @@ def _heur_first_run(
     # probes, standalone at 15 s), and its points came at 2.0-3.5 s.
     if general and tuning.heuristic_runs("locks"):
         pre.append(("locks", _HEUR_FIRST_LOCKS_SHARE))
-    if general and tuning.heuristic_runs("undercover") and _uc_lp_ref_enabled():
+    if (
+        tuning.heuristic_runs("undercover")
+        and _uc_lp_ref_enabled()
+        and (
+            general
+            # #2492: a DOF-deficient model of a class schedule, where no NLP of the
+            # phase can run (``_heur_first_dof_first_enabled``).
+            or (_heur_first_dof_first_enabled() and _heur_first_dof_deficient(model))
+        )
+    ):
         pre.append(("undercover", _HEUR_FIRST_UC_LP_SHARE))
     if schedule and schedule[0][0] == "lp_feasibility_pump":
         pre.append(schedule[0])
