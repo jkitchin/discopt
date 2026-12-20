@@ -6,7 +6,7 @@ This document compares discopt to established optimization frameworks across sev
 
 | Framework | Language | Type | Scope | License |
 |-----------|----------|------|-------|---------|
-| **discopt** | Python/Rust/JAX | Solver + modeling API | MINLP (global) | Open source |
+| **discopt** | Python/Rust | Solver + modeling API | MINLP (global) | Open source |
 | **Pyomo** | Python | Modeling language | LP–MINLP (via solvers) | BSD |
 | **JuMP** | Julia | Modeling language | LP–MINLP (via solvers) | MPL-2.0 |
 | **BARON** | GAMS/AMPL | Solver | MINLP (global) | Commercial |
@@ -33,7 +33,7 @@ result = m.solve()
 print(result.value(x))
 ```
 
-discopt uses a lightweight algebraic API where operator overloading builds a lazy expression DAG. Variables are created with `m.continuous()`, `m.binary()`, or `m.integer()`, and constraints are formed by comparing expressions with `<=`, `>=`, or `==`. Mathematical functions live in the `dm` namespace (`dm.exp`, `dm.log`, `dm.sin`, etc.). The DAG is compiled to both JAX-traceable functions (for autodiff) and a Rust IR (for structure detection and B&B tree management).
+discopt uses a lightweight algebraic API where operator overloading builds a lazy expression DAG. Variables are created with `m.continuous()`, `m.binary()`, or `m.integer()`, and constraints are formed by comparing expressions with `<=`, `>=`, or `==`. Mathematical functions live in the `dm` namespace (`dm.exp`, `dm.log`, `dm.sin`, etc.). The DAG is compiled to a Rust IR (for structure detection and B&B tree management) and to a POUNCE AD tape in Rust (for derivatives). JAX is an optional extra (`discopt[jax]`), used only by the differentiable-layer and custom-function features and by a legacy evaluator fallback for the rare expression the tape cannot represent.
 
 Indexed summation uses a functional pattern:
 
@@ -125,11 +125,10 @@ Python modeling API
     │
     ├──→ Rust AD tape (POUNCE) → grad, Jacobian, Lagrangian Hessian
     │
-    ├──→ JAX relaxation layer
+    ├──→ numpy relaxation layer
     │        │
-    │        ├──→ McCormick / alphaBB / ICNN relaxations
-    │        ├──→ Convexity detection → bypass / per-constraint OA
-    │        └──→ vmap batching → parallel node evaluation
+    │        ├──→ McCormick / alphaBB relaxations
+    │        └──→ Convexity detection → bypass / per-constraint OA
     │
     └──→ Rust backend (PyO3)
              ├──→ B&B tree (node pool, branching, pruning)
@@ -138,7 +137,7 @@ Python modeling API
              └──→ Expression IR (structure detection)
 ```
 
-The solver owns the entire pipeline: the expression DAG, derivative computation, convex relaxations, bound tightening, branching, cutting planes, and primal heuristics. This tight integration enables features that are impossible when modeling and solving are separated (differentiable solving, learned relaxations, batch node evaluation).
+The solver owns the entire pipeline: the expression DAG, derivative computation, convex relaxations, bound tightening, branching, cutting planes, and primal heuristics. This tight integration enables features that are impossible when modeling and solving are separated (differentiable solving, solver-aware relaxations and cuts).
 
 ### Pyomo / JuMP: Modeling Layer + External Solver
 
@@ -161,20 +160,18 @@ The modeling layer constructs a problem representation and passes it to an exter
 
 **Pros of the integrated-solver approach (discopt):**
 - Differentiable solving — gradients flow through the solve
-- Batch evaluation — vmap across B&B nodes on GPU/TPU
-- Composable relaxations — swap McCormick for alphaBB or learned ICNN
+- Composable relaxations — swap McCormick for alphaBB
 - Full visibility — inspect/modify any solver component from Python
-- No external dependencies — pure Rust + JAX, no C/Fortran
+- No compiler toolchain needed — the solver core is Rust; its one native third-party dependency, HiGHS (`highspy`), installs as a prebuilt wheel
 
 ### BARON: Monolithic Global Solver
 
 BARON is the gold standard for deterministic global optimization of nonconvex MINLPs. It uses range reduction (FBBT/OBBT), convex relaxations (McCormick, alphaBB), and a branch-and-reduce algorithm. BARON is a closed-source commercial solver accessed through GAMS or AMPL.
 
 Key differences from discopt:
-- BARON uses Fortran/C internals; discopt uses Rust + JAX
+- BARON uses Fortran/C internals; discopt uses Rust (plus HiGHS for pure LP/MILP)
 - BARON has 25+ years of algorithmic refinement; discopt is newer
 - BARON provides no differentiability; discopt provides implicit KKT differentiation
-- BARON runs single-threaded on CPU; discopt can batch-evaluate on GPU via vmap
 - BARON requires a commercial license; discopt is open source
 
 ### SCIP: Open-Source Constraint Integer Programming
@@ -185,7 +182,7 @@ Key differences from discopt:
 - SCIP's plugin system requires C/C++ for performance-critical components
 - SCIP has no autodiff — uses finite differences or user-supplied derivatives for NLP
 - SCIP has a much larger community and broader validation
-- discopt's relaxation framework is more compositional (McCormick + alphaBB + piecewise + ICNN)
+- discopt's relaxation framework is more compositional (McCormick + alphaBB, with RLT and OA cuts)
 
 ## Feature Comparison Matrix
 
@@ -200,12 +197,9 @@ Key differences from discopt:
 | **Solver features** |
 | Global optimality | Yes | Yes | Yes | Partial | Yes (convex) | Yes (convex) |
 | Differentiable solve | Yes | No | No | No | Yes (convex) | No |
-| GPU/TPU acceleration | Yes (JAX) | No | No | No | No | No |
-| Batch node evaluation | Yes (vmap) | No | No | No | N/A | No |
-| Automatic derivatives | Yes (JAX AD) | Solver-dependent | Solver-dependent | Finite diff | N/A | N/A |
+| Automatic derivatives | Yes (Rust AD tape) | Solver-dependent | Solver-dependent | Finite diff | N/A | N/A |
 | McCormick relaxations | 19+ operations | BARON internal | BARON internal | Limited | N/A | N/A |
 | alphaBB relaxations | Yes | BARON internal | BARON internal | No | N/A | N/A |
-| Learned relaxations (ICNN) | Yes | No | No | No | No | No |
 | Cutting planes (OA/RLT) | Yes | Solver-dependent | Solver-dependent | Yes | N/A | Yes |
 | FBBT/OBBT | Yes (Rust+Python) | BARON internal | BARON internal | Yes | N/A | Yes |
 | Warm-start NLP | Yes | Solver-dependent | Solver-dependent | N/A | N/A | Yes |
@@ -218,7 +212,7 @@ Key differences from discopt:
 | **Practical** |
 | License | Open source | Commercial (BARON) | Commercial (BARON) | Apache 2.0 | Apache 2.0 | Commercial |
 | Language | Python | Python | Julia | C/Python | Python | Multi-language |
-| External C/Fortran deps | None | Yes (BARON) | Yes (BARON) | Yes (SCIP) | Solver-dependent | Yes |
+| External C/Fortran deps | HiGHS (prebuilt wheel) | Yes (BARON) | Yes (BARON) | Yes (SCIP) | Solver-dependent | Yes |
 | Maturity | Research | Production | Production | Production | Production | Production |
 
 ## Sweet Spots: When to Use What
@@ -227,11 +221,9 @@ Key differences from discopt:
 
 - **You need gradients through the solve.** If the optimization problem is a layer inside a larger differentiable pipeline (decision-focused learning, predict-then-optimize, bilevel optimization), discopt is the only framework that provides exact gradients through nonconvex MINLP via implicit KKT differentiation. CVXPY + cvxpylayers handles the convex case; discopt extends this to nonconvex problems.
 
-- **You want to batch-evaluate B&B nodes on GPU.** JAX's `vmap` lets discopt evaluate NLP relaxations at many B&B nodes simultaneously. This matters when the NLP subproblem is the bottleneck (large nonlinear models) and you have GPU/TPU hardware available.
+- **You want a self-contained, extensible solver.** Every component (relaxations, branching, cutting planes, NLP subsolves) is accessible from Python. You can swap McCormick for alphaBB, add custom cutting planes, or experiment with branching rules without writing C code. This makes discopt well-suited for optimization research.
 
-- **You want a self-contained, extensible solver.** Every component (relaxations, branching, cutting planes, IPM) is accessible from Python. You can swap McCormick for alphaBB, add custom cutting planes, or experiment with branching rules without writing C code. This makes discopt well-suited for optimization research.
-
-- **You want zero C/Fortran dependencies.** The solver stack is pure Rust + JAX + Python. No BLAS/LAPACK linking issues, no Fortran compiler needed. This simplifies deployment in containers, CI, and teaching environments.
+- **You want no compiler toolchain.** The solver core is Rust and Python; its only native third-party dependency, HiGHS, installs as a prebuilt `highspy` wheel. No BLAS/LAPACK linking, no Fortran compiler. This simplifies deployment in containers, CI, and teaching environments.
 
 - **You're solving small-to-medium nonconvex MINLPs** (up to a few hundred variables) where global optimality matters and you want an open-source solution.
 
@@ -298,6 +290,5 @@ Key differences from discopt:
 | MINLP (global) | **BARON** | SCIP, discopt | BARON is gold standard |
 | MINLP + ML pipeline | **discopt** | — | Only option for differentiable MINLP |
 | Differentiable optimization | **discopt** (nonconvex), **cvxpylayers** (convex) | — | Depends on convexity |
-| GPU-batched optimization | **discopt** | MPAX (LP/QP only) | JAX vmap for parallel evaluation |
 | Research / extensible solver | **discopt** or **SCIP** | — | Python-accessible vs. C plugins |
 | Teaching / prototyping | **CVXPY** (convex), **discopt** (nonconvex) | JuMP | Simplest APIs |

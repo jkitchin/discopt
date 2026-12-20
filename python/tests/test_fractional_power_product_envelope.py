@@ -18,11 +18,6 @@ known by hand, independent of the slow MINLPLib ``.nl`` solves and of the
 end-to-end bound-surfacing layer.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import discopt.modeling as dm
 
 

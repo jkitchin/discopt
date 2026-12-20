@@ -31,12 +31,8 @@ falsified by measurement — see ``docs/dev/c42-cut-inherit-fix-2026-07-07.md``.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from types import SimpleNamespace
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import numpy as np
 import pytest

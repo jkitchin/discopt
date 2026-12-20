@@ -6,7 +6,7 @@ heuristic (RINS 5, local branching 10, enumeration 12). On GDPlib batch_processi
 hull, 6 RINS calls took 54.8 s against 11 s for the tree's 159 nodes, yet were charged
 about 30 nodes' worth. ON keeps the formula and measures both sides:
 
-* one unit is the loop's node-processing wall (``rust_time + jax_time``, which excludes
+* one unit is the loop's node-processing wall (``rust_time + nlp_phase_time``, which excludes
   the root heuristics) per processed node;
 * a call costs its heuristic's mean measured wall, timed from
   ``_improver_clock_start`` at the call;

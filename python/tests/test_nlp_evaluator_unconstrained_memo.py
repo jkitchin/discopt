@@ -9,11 +9,6 @@ of 13 gradient calls repeated a point, each a full simulation. These tests count
 calls into the compiled functions, so they fail on an evaluator without the memo.
 """
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import pytest
 
 jax = pytest.importorskip("jax")

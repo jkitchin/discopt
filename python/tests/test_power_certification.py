@@ -18,11 +18,6 @@ fix alone; the isolated power term there is structurally identical to a
 synthetic case that certifies here.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import math
 from pathlib import Path
 

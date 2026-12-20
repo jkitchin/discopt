@@ -26,11 +26,6 @@ MINLPLib" item — needs network access to minlplib.org and is a follow-on; thes
 hand-constructed instances are the self-contained ground truth.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import math
 
 import discopt.modeling as dm

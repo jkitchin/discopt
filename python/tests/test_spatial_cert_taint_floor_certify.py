@@ -42,11 +42,8 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import pytest  # noqa: E402
-from discopt.modeling.core import from_nl  # noqa: E402
+import pytest
+from discopt.modeling.core import from_nl
 
 _DATA = os.path.join(os.path.dirname(__file__), "data")
 _NVS22_NL = os.path.join(_DATA, "minlplib", "nvs22.nl")

@@ -13,8 +13,8 @@
 //! basis of each node is stored back on the node so its children inherit it.
 //!
 //! No per-node Python round-trip: the whole search is one call, exposed to
-//! Python by a single PyO3 entry. MINLP/MIQP/NLP are untouched (they keep the
-//! POUNCE/JAX path); only linear MILP reaches here.
+//! Python by a single PyO3 entry. MINLP/MIQP/NLP are untouched (they keep their
+//! POUNCE-based paths); only linear MILP reaches here.
 
 use std::collections::{HashMap, HashSet};
 

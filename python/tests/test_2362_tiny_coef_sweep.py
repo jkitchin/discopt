@@ -19,10 +19,6 @@ A second adversary covers the activity: a dropped ``1e-13·y`` term with ``y`` i
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 from fractions import Fraction
 
 import discopt.modeling as dm

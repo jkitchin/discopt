@@ -38,10 +38,6 @@ stay a valid underestimator, incumbent must never beat the true optimum).
 """
 
 import math
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
 
 import discopt.modeling as dm
 import numpy as np

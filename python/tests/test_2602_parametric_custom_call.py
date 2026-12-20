@@ -9,11 +9,6 @@ and others missing. It now lowers through the NLP compiler's tape, so the two
 cannot drift again; the parity test below pins that for every intrinsic.
 """
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import pytest
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")

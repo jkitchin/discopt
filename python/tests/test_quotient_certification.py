@@ -26,11 +26,6 @@ is tracked as a separate solver soundness bug (#145); closing bucket-1 soundly
 waits on it plus tighter division-specific envelopes.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from pathlib import Path
 
 import discopt.modeling as dm

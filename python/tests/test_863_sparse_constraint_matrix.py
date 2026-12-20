@@ -25,18 +25,14 @@ round while c525f519 was being built.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt._relax.problem_classifier as pc  # noqa: E402
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-import scipy.sparse as sp  # noqa: E402
-from discopt._relax.problem_classifier import (  # noqa: E402
+import discopt._relax.problem_classifier as pc
+import discopt.modeling as dm
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from discopt._relax.problem_classifier import (
     ProblemClass,
     _extract_linear_coefficients,
     _extract_linear_coefficients_sparse,
@@ -47,7 +43,7 @@ from discopt._relax.problem_classifier import (  # noqa: E402
     extract_qcp_data,
     extract_qp_data,
 )
-from discopt.modeling.core import Constraint, from_nl  # noqa: E402
+from discopt.modeling.core import Constraint, from_nl
 
 NL_DIR = Path(__file__).parent / "data" / "minlplib_nl"
 

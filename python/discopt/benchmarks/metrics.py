@@ -19,6 +19,9 @@ class SolverMetrics:
     geomean_wall_time: float
     node_throughput: float
     mean_gap: float
+    #: Share of the summed wall per layer. ``rust`` and ``python`` partition it (they
+    #: sum to 1); ``jax`` is a SUBSET of ``python`` (JAX time is interpreted Python
+    #: time, :mod:`discopt._timing`), not a third peer.
     layer_fractions: dict[str, float]
 
 
@@ -118,11 +121,13 @@ def compute_solver_metrics(results: list[dict]) -> SolverMetrics:
     gaps = [r["gap"] for r in results if r["gap"] is not None and math.isfinite(r["gap"])]
     mean_gap = sum(gaps) / len(gaps) if gaps else 0.0
 
-    # Layer fractions
+    # Layer fractions. ``rust_time`` and ``python_time`` partition each solve's wall;
+    # ``jax_time`` is a subset of ``python_time``. Adding it as a third peer counted
+    # JAX time twice.
     total_rust = sum(r["rust_time"] for r in results)
     total_jax = sum(r["jax_time"] for r in results)
     total_python = sum(r["python_time"] for r in results)
-    total_layer = total_rust + total_jax + total_python
+    total_layer = total_rust + total_python
     if total_layer > 0:
         layer_fractions = {
             "rust": total_rust / total_layer,

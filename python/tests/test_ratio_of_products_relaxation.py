@@ -21,11 +21,6 @@ from the naive ``y·D = N`` route that produced a false-optimal on gear4 — see
 ``test_quotient_certification`` scope note and issue #145).
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from pathlib import Path
 
 import discopt.modeling as dm

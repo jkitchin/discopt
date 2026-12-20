@@ -15,9 +15,6 @@ inequalities are valid — they never cut a genuine 0/1 point).
 """
 
 import itertools
-import os
-
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 import numpy as np
 import pytest

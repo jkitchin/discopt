@@ -16,11 +16,6 @@ These tests pin the R2 soundness invariants (cert-gap-plan §14 T2.3):
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import time
 
 import discopt.modeling as dm

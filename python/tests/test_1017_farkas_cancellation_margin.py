@@ -32,11 +32,6 @@ never return is ``infeasible``. Measured on the pre-#1017 extension: ``infeasibl
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import numpy as np
 import pytest
 from discopt._rust import solve_lp_py

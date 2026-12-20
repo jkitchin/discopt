@@ -13,11 +13,6 @@ takes effect — pure-linear MILPs use the simplex driver, which is best-first.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import discopt.modeling.core as dm
 import pytest
 

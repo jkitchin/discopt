@@ -32,11 +32,6 @@ to CI. On ``main`` (pre-fix) the headline assertion fails (dual bound 3.6142 >
 ``optimal`` is certified.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from pathlib import Path
 
 from discopt.modeling.core import from_nl
