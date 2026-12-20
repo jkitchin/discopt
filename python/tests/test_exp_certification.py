@@ -17,11 +17,6 @@ argument (e.g. ``exp(x*z)``) still drops to a feasibility objective and is a
 documented follow-up, not covered here.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import math
 from pathlib import Path
 

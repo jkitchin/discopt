@@ -21,11 +21,6 @@ relaxation unsound; the test guards that the bounds stay finite, not their exact
 width.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from pathlib import Path
 
 import discopt.modeling as dm

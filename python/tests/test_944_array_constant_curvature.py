@@ -46,23 +46,18 @@ Python-side flat-slot resolvers) at the one site #941 did not reach.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt  # noqa: E402
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.convexity import classify_model  # noqa: E402
-from discopt._relax.convexity.lattice import Curvature  # noqa: E402
-from discopt._relax.convexity.rules import classify_expr  # noqa: E402
+import discopt
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax.convexity import classify_model
+from discopt._relax.convexity.lattice import Curvature
+from discopt._relax.convexity.rules import classify_expr
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")
 
-from discopt._relax.nlp_evaluator import cached_evaluator  # noqa: E402
-from discopt._rust import model_to_repr  # noqa: E402
+from discopt._relax.nlp_evaluator import cached_evaluator
+from discopt._rust import model_to_repr
 
 # Load gate (CLAUDE.md §8): assert both the file under test and a marker unique
 # to this version, so a stale install cannot pass this file vacuously.

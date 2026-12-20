@@ -15,15 +15,10 @@ multi-variable argument such as ``log(x1 - x2)`` is conservatively left alone.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax.nonlinear_bound_tightening import (  # noqa: E402
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax.nonlinear_bound_tightening import (
     FunctionDomainBoundRule,
     build_flat_variable_metadata,
 )

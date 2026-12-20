@@ -46,7 +46,9 @@ result = m.solve(
 
 ### `SolveResult` surface (python/discopt/modeling/core.py:813)
 - `status`, `objective`, `bound`, `gap`, `x: dict[str, np.ndarray]`
-- Profiling: `wall_time`, `node_count`, `rust_time`, `jax_time`, `python_time`
+- Profiling: `wall_time`, `node_count`, `rust_time`, `python_time` (these two
+  partition the wall), `pounce_time` (subset of Rust), `jax_time` (subset of
+  Python; 0 unless the legacy JAX evaluator fallback ran)
 - Flags: `convex_fast_path`, `nlp_bb`, `gap_certified`
 - Methods: `value(var)`, `explain(llm=False)`, `gradient(param)`
 

@@ -21,11 +21,6 @@ distinguishes the regression from ``test_minlplib_benchmark`` (that pre-caps
 infinite bounds and so never exercised the bug).
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from pathlib import Path
 
 import discopt.modeling as dm

@@ -20,11 +20,6 @@ large-coefficient trilinear equality with integer branching. The dual bound must
 never exceed the true optimum, and the solver must never certify a false one.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import discopt.modeling as dm
 import pytest
 

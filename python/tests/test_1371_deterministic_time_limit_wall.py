@@ -34,10 +34,8 @@ from __future__ import annotations
 import os
 import time
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-
-import pytest  # noqa: E402
-from discopt.modeling.core import from_nl  # noqa: E402
+import pytest
+from discopt.modeling.core import from_nl
 
 DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
 

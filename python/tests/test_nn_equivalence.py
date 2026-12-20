@@ -25,11 +25,6 @@ regression cases and belong to the fix PRs (T-N0.2 / T-N0.3).
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import itertools
 
 import numpy as np

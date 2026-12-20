@@ -30,11 +30,6 @@ non-rigorously must report "feasible", not "optimal".
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import discopt.solver as S
 import numpy as np
 import pytest

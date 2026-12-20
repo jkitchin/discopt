@@ -6,7 +6,7 @@ constraints, aggregation over sets, and the performance routing that maps these
 abstractions onto the existing flat model representation.
 **Bottom line:** this is a pure-Python **desugaring layer** on top of the current
 modeling API. By solve time only flat `Variable`/`Constraint` objects exist, so the Rust
-core, JAX compiler, `.nl` exporter, B&B, and every phase gate are untouched. Correctness
+core, POUNCE AD tape, `.nl` exporter, B&B, and every phase gate are untouched. Correctness
 rests on *equivalence to the existing positional API*.
 
 This realizes the Phase 7 roadmap item:
@@ -76,7 +76,7 @@ All new code in `python/discopt/modeling/`:
 
 An indexed variable is **backed by exactly one flat `Variable`** of shape `(len(index),)`
 plus an order-stable `key_tuple -> position` map. `IndexedVar.__getitem__(key)` returns the
-existing `IndexExpression(flat_var, position)` — which the JAX compiler and `.nl` exporter
+existing `IndexExpression(flat_var, position)` — which the POUNCE tape and `.nl` exporter
 already flatten. **Nothing downstream changes.** Per-key bounds map onto the flat
 `Variable.lb/ub` arrays (scalar, dict `{key: bound}`, or callable `key -> bound`).
 

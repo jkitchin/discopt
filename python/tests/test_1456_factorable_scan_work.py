@@ -17,19 +17,14 @@ out.
 
 from __future__ import annotations
 
-import os
+import logging
+import random
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import logging  # noqa: E402
-import random  # noqa: E402
-
-import discopt.modeling as dm  # noqa: E402
-import pytest  # noqa: E402
-from discopt._relax import factorable_reform as fr  # noqa: E402
-from discopt._relax import term_classifier as tc  # noqa: E402
-from discopt.modeling.core import BinaryOp, FunctionCall, UnaryOp  # noqa: E402
+import discopt.modeling as dm
+import pytest
+from discopt._relax import factorable_reform as fr
+from discopt._relax import term_classifier as tc
+from discopt.modeling.core import BinaryOp, FunctionCall, UnaryOp
 
 pytestmark = pytest.mark.unit
 

@@ -2147,6 +2147,119 @@ def _extract_qcp_data_from_repr(model: Model) -> QCPData:
     )
 
 
+def _extract_lp_data_builder_blocks(model: Model, *, for_qp: bool = False) -> LPData | None:
+    """LP standard form straight from the fast-API blocks, or ``None`` (#2684).
+
+    Applies only when every constraint row is in ``model._builder_linear_blocks``
+    (no expression constraints) and the objective is the builder's linear one
+    (``add_linear_objective``). Produces exactly what :func:`_extract_lp_data_from_repr`
+    produces for such a model -- the same rows in the same order (equalities, then
+    inequalities, each in block and row order), the same logical block, the same
+    ``A`` arm (:func:`_materialise_A`) -- but from the blocks' CSR arrays in O(nnz)
+    numpy work instead of one arena walk and one Python dict per row. Declines when a
+    block names one model column twice (the arena walk sums such terms in its own
+    order) or holds a non-finite entry.
+    """
+    from discopt.export._common import block_flat_columns, variable_flat_offsets
+
+    blocks = getattr(model, "_builder_linear_blocks", None)
+    lin_obj = getattr(model, "_builder_linear_objective", None)
+    obj = model._objective
+    if (
+        not blocks
+        or model._constraints
+        or lin_obj is None
+        or obj is None
+        or not getattr(obj, "_is_placeholder", False)
+    ):
+        return None
+    import scipy.sparse as _sp
+
+    offsets = variable_flat_offsets(model)
+    n_orig = int(sum(v.size for v in model._variables))
+    eq_parts: list = []
+    ineq_parts: list = []
+    eq_rhs: list = []
+    ineq_rhs: list = []
+    ineq_senses: list[str] = []
+    for A, x, sense, b, _name in blocks:
+        flat = block_flat_columns(x, offsets)
+        if np.unique(flat).size != flat.size:
+            return None
+        A = _sp.csr_matrix(A)
+        if not np.all(np.isfinite(A.data)):
+            return None
+        # Copies: ``eliminate_zeros`` works in place, and ``A`` is the model's own record.
+        M = _sp.csr_matrix(
+            (A.data.copy(), flat[A.indices], A.indptr.copy()),
+            shape=(A.shape[0], n_orig),
+            dtype=np.float64,
+        )
+        M.eliminate_zeros()
+        rhs = np.broadcast_to(np.asarray(b, dtype=np.float64), (A.shape[0],))
+        if sense == "==":
+            eq_parts.append(M)
+            eq_rhs.append(rhs)
+        elif sense in ("<=", ">="):
+            ineq_parts.append(M)
+            ineq_rhs.append(rhs)
+            ineq_senses += ["le" if sense == "<=" else "ge"] * A.shape[0]
+        else:
+            return None
+    n_eq = int(sum(p.shape[0] for p in eq_parts))
+    parts = eq_parts + ineq_parts
+    block = _logical_block(
+        ["eq"] * n_eq + ineq_senses,
+        n_orig,
+        eq_logicals=False if for_qp else None,
+        inf_value=np.inf,
+    )
+    n_slack = block.n_logical
+    S = _sp.vstack(parts, format="coo") if parts else None
+    m_total = 0 if S is None else int(S.shape[0])
+    _lrows, _lcols, _lvals = block.entries()
+    coo_rows = np.concatenate([[] if S is None else S.row, np.asarray(_lrows)])
+    coo_cols = np.concatenate([[] if S is None else S.col, np.asarray(_lcols)])
+    coo_vals = np.concatenate([[] if S is None else S.data, np.asarray(_lvals, dtype=float)])
+    # ndarray triples: ``_materialise_A`` only ``np.asarray``s them.
+    A_eq = _materialise_A(
+        cast(Any, coo_rows), cast(Any, coo_cols), cast(Any, coo_vals), m_total, n_orig + n_slack
+    )
+    b_eq = (
+        np.concatenate(eq_rhs + ineq_rhs).astype(np.float64)
+        if m_total
+        else np.zeros(0, dtype=np.float64)
+    )
+    if not _all_finite(b_eq):
+        return None
+
+    c_vec, x_obj, constant, sense = lin_obj
+    base = offsets.get(id(x_obj))
+    if base is None:
+        return None
+    c_vec = np.asarray(c_vec, dtype=np.float64).ravel()
+    c_vec = np.where(c_vec != 0.0, c_vec, 0.0)  # the arena walk drops (-)0.0 terms
+    c_full = np.zeros(n_orig + n_slack, dtype=np.float64)
+    c_full[base : base + c_vec.size] = c_vec
+    obj_at_zero = float(constant)
+    if sense == "maximize":
+        c_full = -c_full
+        obj_at_zero = -obj_at_zero
+    if not _all_finite(c_full):
+        return None
+
+    x_l_orig, x_u_orig = _get_variable_bounds(model)
+    return LPData(
+        c=c_full,  # type: ignore[arg-type]
+        A_eq=A_eq if _sp_issparse(A_eq) else np.asarray(A_eq),  # type: ignore[arg-type]
+        b_eq=b_eq,  # type: ignore[arg-type]
+        x_l=np.concatenate([x_l_orig, block.lb]),  # type: ignore[arg-type]
+        x_u=np.concatenate([x_u_orig, block.ub]),  # type: ignore[arg-type]
+        obj_const=obj_at_zero,
+        row_sense=block.row_sense,
+    )
+
+
 def extract_lp_data(model: Model, *, for_qp: bool = False) -> LPData:
     """Extract LP standard form from a model classified as LP.
 
@@ -2180,6 +2293,13 @@ def extract_lp_data(model: Model, *, for_qp: bool = False) -> LPData:
     # #1520: narrowed. Each rung raises one of ``_EXTRACTION_DECLINES`` when it
     # cannot represent the model (``model_to_repr``'s own refusals are re-raised as
     # one); any other exception is a defect in the rung and propagates.
+    # #2684: a model made only of ``add_linear_constraints`` blocks and an
+    # ``add_linear_objective`` already holds its rows as CSR matrices. The arena walk
+    # below reads the same rows back one Python dict per row: 35 s and +1.9 GB on a
+    # 145 x 1,053,137 set-partitioning LP. Same LPData, bit for bit.
+    _blk_lp = _extract_lp_data_builder_blocks(model, for_qp=for_qp)
+    if _blk_lp is not None:
+        return _blk_lp
     try:
         return _extract_lp_data_from_repr(model, for_qp=for_qp)
     except _EXTRACTION_DECLINES as exc:

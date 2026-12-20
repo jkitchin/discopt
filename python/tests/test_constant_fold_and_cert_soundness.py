@@ -28,11 +28,6 @@ the exact ``neg(3) * neg(3)`` AST the GAMS tokenizer emits (Python's own
 certification case stops B&B after the root node with ``max_nodes=1``.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 import discopt.modeling as dm
 import pytest
 from discopt.modeling.core import BinaryOp, Constant, UnaryOp, sqrt

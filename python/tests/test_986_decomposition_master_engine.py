@@ -26,11 +26,6 @@ So the tests below pin both halves: the masters are exact, *and* the classes tha
 stall when a master is exact still reach ``optimal``.
 """
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 from itertools import product
 
 import numpy as np
@@ -38,8 +33,8 @@ import pytest
 
 pytest.importorskip("pounce", reason="the decomposition solvers need an LP/MILP engine")
 
-import discopt.modeling as dm  # noqa: E402
-from discopt.solvers import SolveStatus, lp_backend  # noqa: E402
+import discopt.modeling as dm
+from discopt.solvers import SolveStatus, lp_backend
 
 pytestmark = pytest.mark.requires_pounce
 

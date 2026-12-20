@@ -27,7 +27,8 @@ python discopt_benchmarks/run_benchmarks.py --suite comparison --solvers discopt
 
 For a single instance, `discopt solve model.nl --json` writes a
 `<stub>.result.json` with the same `SolveResult` fields (status, objective,
-bound, gap, wall_time, and `rust_time`/`jax_time`/`python_time` layer profiling).
+bound, gap, wall_time, and `rust_time`/`python_time` layer profiling, which
+partition the wall, plus the subsets `pounce_time` and `jax_time`).
 The benchmark suites and phase gates are defined in
 `discopt_benchmarks/config/benchmarks.toml` (single source of truth). The
 correctness gate (`incorrect_count <= 0`) is non-negotiable — flag any
@@ -62,7 +63,8 @@ incorrect solutions prominently and never treat them as acceptable.
 - Incorrect solutions (objective disagrees with best known)
 
 ### Layer Profiling (discopt-specific)
-- Average rust_time_fraction, jax_time_fraction, python_time_fraction
+- Average rust_time_fraction and python_time_fraction (these sum to 1); report
+  jax_time as a share of python_time, not as a third layer
 - Identify bottleneck layer
 
 3. **If comparing multiple solvers**, produce:

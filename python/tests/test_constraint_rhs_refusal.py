@@ -69,14 +69,9 @@ reasoning about it — the sibling Card 4c guard failed in CI on exactly this.)
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from discopt.modeling import Constraint, Model  # noqa: E402
+import numpy as np
+import pytest
+from discopt.modeling import Constraint, Model
 
 pytestmark = pytest.mark.smoke
 

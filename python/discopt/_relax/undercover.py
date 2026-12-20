@@ -872,7 +872,7 @@ def undercover_sub_mip_engine_follows_switch() -> bool:
     fits by row slice, bit for bit the same rows, in 0.3 s.)
 
     Panel (with ``DISCOPT_HEUR_FIRST_DOF_UNDERCOVER``, ``performance-plan.md`` section
-    182): cert-clean, both-certified wall ratio ON/OFF 0.970; on the corpus the
+    183): cert-clean, both-certified wall ratio ON/OFF 0.970; on the corpus the
     sub-MIPs it reaches are small and both engines return the same point.
     """
     return os.environ.get("DISCOPT_UNDERCOVER_SUBMIP_ENGINE", "1").strip().lower() not in (

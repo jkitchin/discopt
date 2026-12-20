@@ -16,19 +16,14 @@ above the cap the raw dense path must not be touched; below it, it must be.
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import pytest
 
 pytest.importorskip("jax", reason="JAX is the optional discopt[jax] extra (#1873)")
 
-import discopt._relax.nlp_evaluator as NE  # noqa: E402
-import discopt.modeling as dm  # noqa: E402
-import numpy as np  # noqa: E402
-import scipy.sparse as sp  # noqa: E402
+import discopt._relax.nlp_evaluator as NE
+import discopt.modeling as dm
+import numpy as np
+import scipy.sparse as sp
 
 
 def _small_model() -> dm.Model:

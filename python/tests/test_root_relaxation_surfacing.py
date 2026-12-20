@@ -12,11 +12,6 @@ optimum. These pin both that the bound is now finite (no regression to ``None``)
 and that it stays sound.
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from pathlib import Path
 
 import discopt.modeling as dm

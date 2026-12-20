@@ -1,6 +1,6 @@
 //! PyO3 bindings for the Expression IR.
 //!
-//! Converts Python `jaxminlp_api.Model` objects to Rust `ModelRepr`,
+//! Converts Python `discopt.modeling.Model` objects to Rust `ModelRepr`,
 //! and exposes evaluation functions for round-trip verification.
 
 use pyo3::prelude::*;
@@ -1126,7 +1126,8 @@ impl PyModelRepr {
     ///
     /// Returns a dict with `linear_rows_sampled`, `worst_row_dynamic_range`,
     /// `worst_col_dynamic_range`, `worst_row_index`, `worst_col_index`,
-    /// `worst_row_name`, `worst_col_name`. The two ranges are the
+    /// `worst_row_name`, `worst_col_name` (`worst_col_index` is a flat column;
+    /// its name carries the element, `x[2]`). The two ranges are the
     /// single-number "is this model badly scaled?" answer; the indices and
     /// names say which row and column attain them.
     ///
@@ -1160,10 +1161,26 @@ impl PyModelRepr {
             .worst_row_index
             .and_then(|i| self.inner.constraints.get(i))
             .and_then(|c| c.name.clone());
-        let col_name = stats
-            .worst_col_index
-            .and_then(|j| self.inner.variables.get(j))
-            .map(|v| v.name.clone());
+        // `worst_col_index` is a flat column: name the element, `x[1, 2]`,
+        // so a vector variable's offending entry is identifiable.
+        let col_name = stats.worst_col_index.and_then(|j| {
+            let v = self
+                .inner
+                .variables
+                .iter()
+                .find(|v| v.offset <= j && j < v.offset + v.size)?;
+            if v.shape.is_empty() {
+                return Some(v.name.clone());
+            }
+            let mut rem = j - v.offset;
+            let mut idx = vec![0usize; v.shape.len()];
+            for (k, &d) in v.shape.iter().enumerate().rev() {
+                idx[k] = rem % d.max(1);
+                rem /= d.max(1);
+            }
+            let parts: Vec<String> = idx.iter().map(|i| i.to_string()).collect();
+            Some(format!("{}[{}]", v.name, parts.join(", ")))
+        });
         dict.set_item("worst_row_name", row_name)?;
         dict.set_item("worst_col_name", col_name)?;
         Ok(dict.into())
@@ -2535,6 +2552,11 @@ fn convert_expr<'py>(
 #[pyclass]
 pub struct PyModelBuilder {
     inner: ModelBuilder,
+    /// Bumped by every method that can change `inner` (#2684), *before* it
+    /// changes anything, so a call that fails half way still reads as a change.
+    /// `discopt._repr_cache` keys a builder model's repr on it: the builder's
+    /// arena, rows and objective live only here, outside any Python state.
+    generation: u64,
 }
 
 #[pymethods]
@@ -2544,7 +2566,14 @@ impl PyModelBuilder {
     fn new() -> Self {
         Self {
             inner: ModelBuilder::new(),
+            generation: 0,
         }
+    }
+
+    /// Mutation counter: changes whenever the builder may have (#2684).
+    #[getter]
+    fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Register a variable block. Returns the block index.
@@ -2556,6 +2585,7 @@ impl PyModelBuilder {
         lb: numpy::PyReadonlyArray1<f64>,
         ub: numpy::PyReadonlyArray1<f64>,
     ) -> PyResult<usize> {
+        self.generation += 1;
         let vt = match var_type {
             "continuous" => VarType::Continuous,
             "binary" => VarType::Binary,
@@ -2592,6 +2622,7 @@ impl PyModelBuilder {
         rhs: numpy::PyReadonlyArray1<f64>,
         name_prefix: Option<String>,
     ) -> PyResult<()> {
+        self.generation += 1;
         let cs = parse_constraint_sense(sense)?;
 
         let indptr_usize: Vec<usize> = indptr.as_array().iter().map(|&v| v as usize).collect();
@@ -2626,6 +2657,7 @@ impl PyModelBuilder {
         rhs: numpy::PyReadonlyArray1<f64>,
         name_prefix: Option<String>,
     ) -> PyResult<()> {
+        self.generation += 1;
         let cs = parse_constraint_sense(sense)?;
         let u = |a: &numpy::PyReadonlyArray1<i64>| -> Vec<usize> {
             a.as_array().iter().map(|&v| v as usize).collect()
@@ -2670,6 +2702,7 @@ impl PyModelBuilder {
         constant: f64,
         sense: &str,
     ) -> PyResult<()> {
+        self.generation += 1;
         let os = parse_objective_sense(sense)?;
         let c_vec: Vec<f64> = c.as_array().iter().copied().collect();
         self.inner
@@ -2691,6 +2724,7 @@ impl PyModelBuilder {
         constant: f64,
         sense: &str,
     ) -> PyResult<()> {
+        self.generation += 1;
         let os = parse_objective_sense(sense)?;
         let qi: Vec<usize> = q_indptr.as_array().iter().map(|&v| v as usize).collect();
         let qj: Vec<usize> = q_indices.as_array().iter().map(|&v| v as usize).collect();

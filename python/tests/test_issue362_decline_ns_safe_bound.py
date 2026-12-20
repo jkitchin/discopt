@@ -40,9 +40,6 @@ warm-fails/equilibrated-fails/generic-optimal chain without a 100 s solve.
 import math
 import os
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault("JAX_ENABLE_X64", "1")
-
 import numpy as np
 import pytest
 import scipy.sparse as sp

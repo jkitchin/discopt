@@ -12,9 +12,6 @@ usable for MAiNGO-style linearized lower-bounding cuts. These tests pin:
   - loud refusal outside the sound v1 scope (no silent invalid bound)
 """
 
-import os
-
-os.environ.setdefault("JAX_ENABLE_X64", "1")
 import discopt.modeling as dm
 import pytest
 

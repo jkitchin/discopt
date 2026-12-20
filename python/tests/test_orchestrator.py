@@ -378,12 +378,15 @@ class TestProfiling:
         assert result.python_time >= 0
 
     def test_times_sum_approximately(self):
-        """rust_time + jax_time + python_time should approximately equal wall_time."""
+        """rust_time + python_time equals wall_time; jax_time is a subset of python_time.
+
+        JAX time is interpreted Python time (discopt._timing), so adding jax_time as a
+        third peer would count it twice.
+        """
         m = example_simple_minlp()
         result = m.solve()
-        sum_times = result.rust_time + result.jax_time + result.python_time
-        # Allow some tolerance for measurement overhead
-        assert abs(sum_times - result.wall_time) < 0.5
+        assert result.rust_time + result.python_time == pytest.approx(result.wall_time, abs=1e-6)
+        assert result.jax_time <= result.python_time + 1e-9
 
 
 # ──────────────────────────────────────────────────────────

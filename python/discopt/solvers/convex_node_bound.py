@@ -52,6 +52,7 @@ module exists to remove -- not an interval-arithmetic proof.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Optional
 
 import numpy as np
@@ -129,7 +130,7 @@ def _as_csr(J, m: int, n: int) -> sp.csr_matrix:
     return out
 
 
-def _simplex_dual(J, xl, xu, s_lo, s_hi, grad):
+def _simplex_dual(J, xl, xu, s_lo, s_hi, grad, deadline=None):
     """The row dual of the linearised LP from the in-house Rust simplex, in the
     slack-form convention of :func:`_lp_dual`; ``(y, value)`` or ``(None, reason)``.
 
@@ -144,6 +145,15 @@ def _simplex_dual(J, xl, xu, s_lo, s_hi, grad):
 
     if not SIMPLEX_AVAILABLE:
         return None, "the Rust simplex binding is not available"
+    # #2709: the LP takes what is left before ``deadline``. Unbounded, one node LP of
+    # MINLPLib topopt-cantilever_60x40_50 (33,600 columns) ran on for minutes past a
+    # 600 s solve limit. A stopped LP returns no dual, so the node abstains: no
+    # bound, never a wrong one.
+    time_limit = None
+    if deadline is not None:
+        time_limit = deadline - time.perf_counter()
+        if time_limit <= 0.0:
+            return None, "deadline passed before the linearised node LP"
     Jr = sp.csr_matrix(J, dtype=np.float64)
     m = Jr.shape[0]
     lo_f = s_lo > -1e20
@@ -161,6 +171,7 @@ def _simplex_dual(J, xl, xu, s_lo, s_hi, grad):
         A_eq=Jr[ie] if ie.size else None,
         b_eq=s_lo[ie] if ie.size else None,
         bounds=list(zip(xl, xu)),
+        time_limit=time_limit,
     )
     if res.status != SolveStatus.OPTIMAL or res.objective is None or res.dual_values is None:
         return None, f"Rust simplex {res.status.value}"
@@ -174,7 +185,7 @@ def _simplex_dual(J, xl, xu, s_lo, s_hi, grad):
     return y, float(res.objective)
 
 
-def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad):
+def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad, deadline=None):
     """A candidate row dual of the linearised node LP: ``(y, value, "")`` or
     ``(None, None, reason)``, from the in-house Rust simplex.
 
@@ -190,7 +201,7 @@ def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad):
     produce the dual.
     """
     del sf
-    y, val = _simplex_dual(J, xl, xu, s_lo, s_hi, grad)
+    y, val = _simplex_dual(J, xl, xu, s_lo, s_hi, grad, deadline)
     if y is not None:
         return y, val, ""
     return None, None, "linearised node LP: " + str(val)
@@ -294,7 +305,7 @@ def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
         np.r_[grad, np.zeros(m)], A, np.zeros(m), np.r_[xl, s_lo], np.r_[xu, s_hi], obj_const
     )
 
-    y, lp_val, why = _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad)
+    y, lp_val, why = _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad, deadline)
     if y is None:
         return None, why
     if y.shape != (sf.m,) or not np.all(np.isfinite(y)):

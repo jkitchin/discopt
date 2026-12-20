@@ -151,7 +151,7 @@ pub struct PresolveDelta {
     /// LP/NLP solvers to consume; populating this field does not
     /// trigger orchestrator iteration on its own.
     pub row_scales: Option<Vec<f64>>,
-    /// Curtis–Reid column scale factors, one per variable block.
+    /// Curtis–Reid column scale factors, one per flat (scalar) variable.
     pub col_scales: Option<Vec<f64>>,
     /// Largest `max/min` coefficient ratio observed in any single row
     /// *before* scaling, and the same for any single column. `None` for

@@ -8,11 +8,6 @@ Strategies: B&B only, B&B + OA (cutting planes)
 Known optimal values sourced from MINLPLib (verified by BARON).
 """
 
-import os
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
-
 from dataclasses import dataclass
 from pathlib import Path
 

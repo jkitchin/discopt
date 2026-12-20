@@ -27,11 +27,7 @@ Sections:
 from __future__ import annotations
 
 import logging
-import os
 import warnings
-
-os.environ["JAX_PLATFORMS"] = "cpu"
-os.environ["JAX_ENABLE_X64"] = "1"
 
 import discopt.modeling as dm
 import numpy as np
@@ -421,7 +417,7 @@ class TestTermClassifier:
     @pytest.fixture(autouse=True)
     def _import(self):
         """Import the to-be-created module (expected to fail initially)."""
-        from discopt._relax.term_classifier import (  # noqa: F401
+        from discopt._relax.term_classifier import (
             NonlinearTerms,
             classify_nonlinear_terms,
         )
@@ -584,8 +580,8 @@ class TestPartitionSelection:
 
     @pytest.fixture(autouse=True)
     def _import(self):
-        from discopt._relax.partition_selection import pick_partition_vars  # noqa: F401
-        from discopt._relax.term_classifier import NonlinearTerms  # noqa: F401
+        from discopt._relax.partition_selection import pick_partition_vars
+        from discopt._relax.term_classifier import NonlinearTerms
 
         self.pick = pick_partition_vars
         self.NonlinearTerms = NonlinearTerms
@@ -826,7 +822,7 @@ class TestDiscretizationState:
 
     @pytest.fixture(autouse=True)
     def _import(self):
-        from discopt._relax.discretization import (  # noqa: F401
+        from discopt._relax.discretization import (
             DiscretizationState,
             add_adaptive_partition,
             add_uniform_partition,
@@ -3614,7 +3610,7 @@ class TestCurrentCodeWeaknesses:
         """A matrix-form MILP solver must be available for AMP to use (the
         self-hosted Rust simplex B&B; HiGHS was removed, issue #356)."""
         try:
-            from discopt.solvers.milp_simplex import solve_milp  # noqa: F401
+            from discopt.solvers.milp_simplex import solve_milp
 
             assert callable(solve_milp)
         except ImportError:

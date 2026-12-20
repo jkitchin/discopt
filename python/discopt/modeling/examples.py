@@ -1158,5 +1158,5 @@ if __name__ == "__main__":
 
     print(f"\n{'=' * 60}")
     print("All model-building examples completed.")
-    print("Solve requires the Rust+JAX backend (under development).")
+    print("Call model.solve() on any of these to solve it.")
     print("=" * 60)
