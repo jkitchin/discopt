@@ -67,9 +67,15 @@ COLLECT_PARTIALS = True
 
 # Competition tolerance (SOLUTION_FORMAT.md, "Certificates"). Judging uses it.
 CHECK_TOL = 1e-5
-# Cap on the checker-settings re-solve of the final answer (it runs after the
-# answer is written; an undecided result keeps the answer).
+# Cap on one checker-settings solve inside the add-back repair (_repair).
 CHECKER_SOLVE_CAP_S = 60.0
+# Cap on the checker-settings race on the final answer (_checked_answer). It binds
+# only when the engine finished early. Half of the 600 s verification limit in the
+# competition kit's example command: a set undecided here after 300 s is at risk there.
+CHECKER_RACE_CAP_S = 300.0
+# The answer is checked alone for this long; still undecided, its fallbacks and the
+# whole model are checked beside it. Most answers are decided well inside it.
+CHECKER_RACE_AFTER_S = 3.0
 # Our own acceptance is stricter on both sides, so a certificate at the edge of
 # the checker's tolerance -- where its arithmetic (summation order) and ours may
 # disagree -- is dropped rather than risked: one rejected certificate rejects
@@ -89,18 +95,19 @@ def budget(limit: float) -> tuple[float, float]:
     ``limit`` seconds. The margin covers container start-up before Python runs
     (unseen here), the final certificate check and write, and interpreter exit.
 
-    The checker-settings re-solve of the answer (:func:`_checked_answer`) gets
-    ``hard_stop - _EXIT_MARGIN_S - engine_budget = margin / 2 - 5`` seconds when the
-    engine uses its whole budget. With a 10 s floor on the margin that window was
-    0 s at every limit up to 200 s, so an answer the checker rejects was written
-    unchecked: measured on MIPcc27 ``dell`` at 120 s (#2225), the Rust engine ran to
-    its budget and its subsystem (797 elements) was one the checker's HiGHS solve
-    finds feasible within 1e-5. The 20 s floor keeps at least 5 s for it from 40 s
-    up; at the evaluation's 3600 s the budget is unchanged (55 s).
+    The checker-settings solves of the answer (:func:`_checked_answer`) get the
+    ``check`` seconds between the engine's end and ``hard_stop - _EXIT_MARGIN_S``
+    when the engine uses its whole budget: limit / 15, at least 5 s (#2225: with
+    none, MIPcc27 ``dell`` at 120 s was written unchecked and the checker rejects
+    it), at most 115 s. It was 10 s at a 600 s limit and 55 s at 3600 s. Measured at
+    600 s, four public instances timed out in it and their confirmed subsystems were
+    replaced by the whole model (5,592 elements by 213,672 on one); alone, their
+    solves took 16-33 s.
     """
     margin = min(max(20.0, 0.05 * limit), 120.0)
     hard = max(limit - margin / 2.0, 1.0)
-    return max(limit - margin, 0.5), hard
+    check = min(max(5.0, limit / 15.0), 115.0)
+    return max(min(limit - margin, hard - _EXIT_MARGIN_S - check), 0.5), hard
 
 
 def read_mps(path: str) -> dict:
@@ -315,8 +322,9 @@ def main(argv: Optional[list[str]] = None, t_launch: Optional[float] = None) -> 
         os._exit(0)
 
     threading.Thread(target=watchdog, daemon=True).start()
+    solvers: list[threading.Thread] = []
     try:
-        return _run(instance, solution, threads, engine_budget, t0, hard_stop, on_disk)
+        return _run(instance, solution, threads, engine_budget, t0, hard_stop, on_disk, solvers)
     except Exception:
         # A bug, not a verdict: report it in full. The file on disk is a valid
         # answer -- the whole model (valid by the competition's premise) or, when
@@ -328,6 +336,10 @@ def main(argv: Optional[list[str]] = None, t_launch: Optional[float] = None) -> 
         print(f"mipcc: run failed; answer is {on_disk['answer']}", flush=True)
         return 0
     finally:
+        # Checker solves told to stop: the answer is on disk, and the watchdog still
+        # stands guard in case one does not.
+        for t in solvers:
+            t.join()
         finished.set()
 
 
@@ -378,7 +390,9 @@ def _max_kept_violation(data: dict, masks: tuple, x: np.ndarray) -> float:
     )
 
 
-def checker_verdict(data: dict, sub, time_limit: float) -> tuple[str, Optional[np.ndarray]]:
+def checker_verdict(
+    data: dict, sub, time_limit: float, cancel: Optional[threading.Event] = None
+) -> tuple[str, Optional[np.ndarray]]:
     """The official checker's verdict on the kept subsystem ``sub``, predicted by
     making the checker's own solve (``mipcc_iis_checker``, HiGHS backend,
     ``BaseBackend.solve_subsystem``): a fresh ``HighsLp`` with every column, the
@@ -388,9 +402,11 @@ def checker_verdict(data: dict, sub, time_limit: float) -> tuple[str, Optional[n
     (absolute) is ``"feasible"``; one that misses earns one more solve at
     :data:`_CHECK_RETRY_TOL`, and a miss there too is ``"unknown"``; anything else
     -- a solve error (chinneck misc06inf: HiGHS's "untransformed violations" ends
-    the run in ``kError``), a time limit, no primal solution -- is ``"unknown"``.
-    The checker scores ``"unknown"`` as a failure, exactly as it does
-    ``"feasible"``: only ``"infeasible"`` passes.
+    the run in ``kError``), no primal solution -- is ``"unknown"``. The checker
+    scores ``"unknown"`` as a failure, exactly as it does ``"feasible"``: only
+    ``"infeasible"`` passes. Running out of ``time_limit`` (or ``cancel`` being set
+    from another thread) is ``"timeout"``: nothing is predicted, as the checker's
+    own time limit is not ours.
 
     Returns ``(verdict, point)``, the point being the last primal solution HiGHS
     reported (feasible or not; ``None`` when it reported none): the direction
@@ -416,8 +432,8 @@ def checker_verdict(data: dict, sub, time_limit: float) -> tuple[str, Optional[n
     point: Optional[np.ndarray] = None
     for tol in (CHECK_TOL, _CHECK_RETRY_TOL):
         left = stop - time.perf_counter()
-        if left <= 0.05:
-            return "unknown", point
+        if left <= 0.05 or (cancel is not None and cancel.is_set()):
+            return "timeout", point
         lp = highspy.HighsLp()
         lp.num_col_ = n
         lp.num_row_ = int(rows.sum())
@@ -443,7 +459,9 @@ def checker_verdict(data: dict, sub, time_limit: float) -> tuple[str, Optional[n
         guard_at = time.perf_counter() + float(left) + 1.0
 
         def _guard(event, guard_at=guard_at) -> None:
-            event.interrupt(time.perf_counter() > guard_at)
+            event.interrupt(
+                time.perf_counter() > guard_at or (cancel is not None and cancel.is_set())
+            )
 
         # #2221: wrapped so an exception in the guard is re-raised after ``run``.
         guard = wrap_callback(h, _guard)
@@ -455,13 +473,18 @@ def checker_verdict(data: dict, sub, time_limit: float) -> tuple[str, Optional[n
         # The run status is not consulted, as the checker does not consult it: a
         # solve error leaves a model status that is neither infeasible nor a point.
         run_checked(h)
-        if h.getModelStatus() == highspy.HighsModelStatus.kInfeasible:
+        status = h.getModelStatus()
+        if status == highspy.HighsModelStatus.kInfeasible:
             return "infeasible", point
+        stopped = status in (
+            highspy.HighsModelStatus.kTimeLimit,
+            highspy.HighsModelStatus.kInterrupt,
+        )
         sol = h.getSolution()
         if sol.value_valid:
             point = np.asarray(sol.col_value, dtype=np.float64)
         if h.getInfo().primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible:
-            return "unknown", point
+            return "timeout" if stopped else "unknown", point
         if point is not None and _max_kept_violation(data, masks, point) <= CHECK_TOL:
             return "feasible", point
     return "unknown", point
@@ -469,13 +492,13 @@ def checker_verdict(data: dict, sub, time_limit: float) -> tuple[str, Optional[n
 
 def checker_rejects(data: dict, res, time_limit: float) -> bool:
     """Whether the official checker is predicted to fail the kept subsystem:
-    :func:`checker_verdict` is anything but ``"infeasible"`` (an error or an
-    undecided solve is a predicted failure, as the checker scores it). With no
+    :func:`checker_verdict` is ``"feasible"`` or ``"unknown"`` (an error is a
+    predicted failure, as the checker scores it). A timeout predicts nothing. With no
     time to make the solve (``time_limit <= 0.5``) nothing is predicted and
     ``False`` is returned: the doubly proven answer stands."""
     if time_limit <= 0.5:
         return False
-    return checker_verdict(data, res, time_limit)[0] != "infeasible"
+    return checker_verdict(data, res, time_limit)[0] not in ("infeasible", "timeout")
 
 
 def _all_keys(data: dict) -> list[tuple]:
@@ -628,33 +651,151 @@ def _repair(data: dict, base, x: Optional[np.ndarray], deadline: float, log: dic
     return _Sub(keys, {k: c for k, c in certs.items() if k in keys})
 
 
-def _checked_answer(data: dict, res, deadline: float, log: dict, on_reject=None):
-    """The answer to write: the first of ``res`` and its confirmed ``fallbacks``
-    (ranked) that :func:`checker_verdict` finds infeasible, else a :func:`_repair`
-    of ``res``, else ``None`` (the whole model). Every candidate is infeasible by
-    the engine's two proofs; this only predicts the checker's looser judgement.
-    With no time to check ``res`` at all it is returned unchecked: nothing was
-    predicted. ``on_reject()`` is called once ``res`` is predicted to fail (the
-    entry then puts the whole model on disk while the search goes on)."""
+class _Race:
+    """:func:`checker_verdict` on several subsystems at once, one thread each (HiGHS
+    releases the interpreter lock while it solves). ``verdicts[k]`` is ``None`` until
+    candidate ``k`` is decided."""
+
+    def __init__(self, data: dict, cands: list, stop: float):
+        self.data, self.cands, self.stop = data, cands, stop
+        self.verdicts: list[Optional[str]] = [None] * len(cands)
+        self.points: list[Optional[np.ndarray]] = [None] * len(cands)
+        self.error: Optional[BaseException] = None
+        self.cancel = threading.Event()
+        self.changed = threading.Condition()
+        self.threads: dict[int, threading.Thread] = {}
+        self.seen = 0  # verdicts the caller has been told of
+
+    def _solve(self, k: int) -> None:
+        v, x, err = "timeout", None, None
+        try:
+            left = self.stop - time.perf_counter()
+            v, x = checker_verdict(self.data, self.cands[k], left, cancel=self.cancel)
+        except BaseException as exc:  # re-raised by wait() in the caller's thread
+            err = exc
+        with self.changed:
+            self.verdicts[k], self.points[k] = v, x
+            self.error = self.error or err
+            self.changed.notify_all()
+
+    def start(self, k: int) -> None:
+        t = threading.Thread(target=self._solve, args=(k,), daemon=True)
+        self.threads[k] = t
+        t.start()
+
+    def _decided(self) -> int:
+        return sum(v is not None for v in self.verdicts)
+
+    def running(self) -> int:
+        return sum(self.verdicts[k] is None for k in self.threads)
+
+    def wait(self, until: float) -> None:
+        """Until a verdict not yet reported by an earlier call, or ``until``; raises
+        a solve's exception."""
+        with self.changed:
+            self.changed.wait_for(
+                lambda: self._decided() > self.seen, max(until - time.perf_counter(), 0.0)
+            )
+            self.seen = self._decided()
+            if self.error is not None:
+                raise self.error
+
+
+_FAILS = ("feasible", "unknown")  # the verdicts that predict the checker's failure
+
+
+def _checked_answer(
+    data: dict,
+    res,
+    deadline: float,
+    log: dict,
+    on_reject=None,
+    threads: int = 2,
+    started: Optional[list] = None,
+):
+    """The answer to write, judged by :func:`checker_verdict`; ``None`` is the whole
+    model. The candidates are ``res``, its confirmed ``fallbacks`` (ranked) and the
+    whole model, all infeasible by the engine's proofs or the competition's premise;
+    this only predicts the checker's looser judgement.
+
+    ``res`` is checked alone first. Rejected, or undecided after
+    :data:`CHECKER_RACE_AFTER_S`, the others are checked beside it, ``threads`` at a
+    time (at least 2). The answer is then, in this order:
+
+    1. the best-ranked candidate found infeasible, once every better one is decided
+       or the time is up;
+    2. when ``res`` is rejected, a :func:`_repair` of it (half the time is kept for
+       that), else the whole model;
+    3. when ``res`` only ran out of time, the whole model if that was found
+       infeasible, else ``res`` itself: the whole model is then no better checked.
+
+    With no time to check ``res`` at all it is returned unchecked. ``on_reject()`` is
+    called once ``res`` is predicted to fail (the entry then puts the whole model on
+    disk while the search goes on). ``started`` receives the solver threads: they are
+    told to stop, not waited for, so the caller can write the answer first."""
+    t0 = time.perf_counter()
+    if deadline - t0 <= 0.5:
+        log["unchecked"] = True
+        return res
     cands = [res, *(getattr(res, "fallbacks", None) or [])]
-    point = None
-    for k, cand in enumerate(cands):
-        left = deadline - time.perf_counter()
-        if left <= 0.5:
-            if k == 0:
-                log["unchecked"] = True
-                return res
-            break
-        v, x = checker_verdict(data, cand, min(CHECKER_SOLVE_CAP_S, left))
-        log.setdefault("verdicts", []).append(v)
-        if v == "infeasible":
-            log["chosen"] = "answer" if k == 0 else f"fallback {k}"
-            return cand
-        if k == 0:
-            point = x
-            if on_reject is not None:
-                on_reject()
-    rep = _repair(data, res, point, deadline, log)
+    n_sub = len(cands)
+    whole = _Sub(_all_keys(data), {})
+    if all(_size(data, c) < _size(data, whole) for c in cands):
+        cands.append(whole)
+    # The whole model is started right after the first fallback: it is the last
+    # resort, and its verdict decides what an undecided answer is worth.
+    order = list(range(n_sub))
+    if len(cands) > n_sub:
+        order.insert(2, n_sub)
+    stop = min(deadline, t0 + CHECKER_RACE_CAP_S)
+    race = _Race(data, cands, stop)
+    slots = max(2, min(int(threads), 8))
+    rejected = False
+
+    def winner() -> Optional[int]:
+        return next((k for k in range(len(cands)) if race.verdicts[k] == "infeasible"), None)
+
+    try:
+        race.start(order.pop(0))
+        race.wait(min(stop, t0 + CHECKER_RACE_AFTER_S))
+        while True:
+            if race.verdicts[0] in _FAILS and not rejected:
+                rejected = True
+                # Short of a better subsystem the whole model is now the answer
+                # whatever its own verdict: no solve to spend on it.
+                order = [k for k in order if k < n_sub]
+                stop = min(stop, t0 + 0.5 * (deadline - t0))
+                if on_reject is not None:
+                    on_reject()
+            best = winner()
+            if best is not None and None not in race.verdicts[:best]:
+                break
+            if None not in race.verdicts[:n_sub] and (rejected or len(cands) == n_sub):
+                break  # every subsystem decided, none passes
+            if None not in race.verdicts or time.perf_counter() >= stop:
+                break
+            while order and race.running() < slots:
+                race.start(order.pop(0))
+            race.wait(stop)
+    finally:
+        race.cancel.set()
+        if started is not None:
+            started.extend(race.threads.values())
+    verdicts = list(race.verdicts)  # a thread still running may write after this
+    log["verdicts"] = [verdicts[k] or "timeout" for k in sorted(race.threads) if k < n_sub]
+    if n_sub in race.threads:
+        log["whole"] = verdicts[n_sub] or "timeout"
+    best = next((k for k in range(len(cands)) if verdicts[k] == "infeasible"), None)
+    if best is not None and best < n_sub:
+        log["chosen"] = "answer" if best == 0 else f"fallback {best}"
+        return cands[best]
+    if not rejected:
+        if best is not None:
+            return None
+        log["chosen"] = "answer"
+        log["undecided"] = True
+        return res
+    rep = _repair(data, res, race.points[0], deadline, log)
     if rep is not None:
         log["chosen"] = "repair"
     return rep
@@ -668,6 +809,7 @@ def _run(
     t0: float,
     hard_stop: float,
     on_disk: Optional[dict] = None,
+    solvers: Optional[list] = None,
 ) -> int:
     if on_disk is None:
         on_disk = {}
@@ -742,7 +884,9 @@ def _run(
         on_disk["answer"] = "the full model"
 
     try:
-        chosen = _checked_answer(data, res, deadline, log, on_reject=rejected)
+        chosen = _checked_answer(
+            data, res, deadline, log, on_reject=rejected, threads=threads, started=solvers
+        )
     except MissingHighsError:
         # The checker-settings re-solve imitates the competition's HiGHS-based
         # checker, so it needs HiGHS (the reader does not, since P6). Without it the
@@ -755,8 +899,9 @@ def _run(
         chosen = res
     if chosen is None:
         # Infeasible in truth (two proofs), but the checker's solve on every
-        # candidate errs, is undecided or finds a point within its 1e-5: submitting
-        # any of them would fail the run. The whole model (already written) stands.
+        # candidate errs or finds a point within its 1e-5, or is undecided where the
+        # whole model's is not: the whole model is the answer.
+        rejected()
         print(
             "mipcc: the checker's own settings do not find any confirmed subsystem "
             f"infeasible (tolerance {CHECK_TOL}; {json.dumps(log)}); answer is the full model",
@@ -769,7 +914,7 @@ def _run(
         write_atomic(solution, doc)
         on_disk["answer"] = "a subsystem the checker's settings find infeasible"
         print(
-            "mipcc: the checker's own settings reject the answer; "
+            "mipcc: the checker's own settings reject or do not decide the answer; "
             f"{log.get('chosen')} written instead ({json.dumps(log)})",
             flush=True,
         )
