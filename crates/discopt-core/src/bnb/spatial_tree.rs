@@ -166,6 +166,7 @@ impl FrontierBasis {
 
     fn unpack(&self) -> Basis {
         Basis {
+            dse: None,
             col_status: self.col_status.clone(),
             basic_vars: self.basic_vars.iter().map(|&j| j as usize).collect(),
         }
@@ -1182,8 +1183,6 @@ pub fn solve_spatial_tree_lns(
 ) -> SpatialTreeResult {
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
-    // A solve's DSE carry starts empty: nothing an earlier solve on this thread left.
-    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     let mut n_primal_hook_calls = 0usize;
     let mut n_primal_hook_improvements = 0usize;
     // #1990: the hook's integral-point schedule (`hook_integral_points_enabled`).
@@ -3475,6 +3474,7 @@ fn binding_cuts(
             .filter(|&c| c < first)
             .collect();
         Basis {
+            dse: None,
             col_status,
             basic_vars,
         }
@@ -3736,6 +3736,7 @@ mod tests {
     #[test]
     fn frontier_basis_round_trips_exactly() {
         let b = Basis {
+            dse: None,
             col_status: vec![1, 0, 2, 1, 0],
             basic_vars: vec![3, 0],
         };
@@ -5971,6 +5972,7 @@ mod gap_criterion_tests {
         let cuts = NodeCuts::new(vec![cut(1.0), cut(2.0), cut(3.0)], vec![false, true, false]);
         // n_cols = 2, two base rows (slacks 2, 3) and three cut rows (slacks 4..7).
         let basis = Basis {
+            dse: None,
             col_status: vec![BASIC, AT_LOWER, AT_LOWER, BASIC, BASIC, AT_UPPER, BASIC],
             basic_vars: vec![0, 3, 4, 6, 2],
         };
@@ -5993,6 +5995,7 @@ mod gap_criterion_tests {
         assert!(b2.is_none());
         // A basis that does not span the rows hands the cuts down unfiltered.
         let short = Basis {
+            dse: None,
             col_status: vec![BASIC; 3],
             basic_vars: vec![0],
         };
@@ -6002,6 +6005,7 @@ mod gap_criterion_tests {
         // Every cut binding (all slacks nonbasic): the basis passes through
         // unchanged. n_cols = 5, two base rows and the three cuts.
         let all = Basis {
+            dse: None,
             col_status: [vec![BASIC; 5], vec![AT_LOWER; 5]].concat(),
             basic_vars: vec![0, 1, 2, 3, 4],
         };

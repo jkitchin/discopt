@@ -267,6 +267,7 @@ pub fn gomory_cuts_py<'py>(
                 ));
             }
             Some(Basis {
+                dse: None,
                 col_status: cs,
                 basic_vars: basic,
             })
@@ -508,6 +509,7 @@ fn build_extended_basis(cs: &[i8], bv: &[i64], n: usize, m: usize) -> Option<Bas
         col_status[v] = BASIC;
     }
     Some(Basis {
+        dse: None,
         col_status,
         basic_vars,
     })

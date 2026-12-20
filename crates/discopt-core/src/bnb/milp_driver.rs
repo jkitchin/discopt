@@ -1923,6 +1923,7 @@ fn remap_basis_after_delete(b: &Basis, col_map: &[usize]) -> Option<Basis> {
         })
         .collect();
     Some(Basis {
+        dse: None,
         basic_vars,
         col_status,
     })
@@ -4432,7 +4433,6 @@ fn try_feasibility_pump(
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     let mut sol = solve_lp_root_csc(
         &base.csc, base.m, base.n, &base.c, &base.l, &base.u, &base.b, &simplex,
     );
@@ -4623,9 +4623,6 @@ fn fix_and_complete(
     opts: &MilpOptions,
     deadline: Option<std::time::Instant>,
 ) -> Result<(Vec<f64>, f64), FixFail> {
-    // A deadline-bounded heuristic: how far it gets depends on the clock, so the DSE
-    // weights it stores must not reach the solves after it (`DseCarryScope`).
-    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     // Its LP's infeasible verdict is only "no point": no exact certificate (#2225).
     let _no_exact = crate::lp::simplex::farkas_exact::ExactFarkasNotNeeded::enter();
     let nnz = base.csc.raw().2.len().max(1);
@@ -5244,9 +5241,6 @@ fn try_rens_highs(
         cutoff_min(upper_limit, inc.map(|(_, v)| v)),
         opts.objective_cutoff,
     );
-    // A deadline-bounded heuristic: how far it gets depends on the clock, so the DSE
-    // weights it stores must not reach the solves after it (`DseCarryScope`).
-    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     if node_x.len() < ns || inc.is_some_and(|(ix, _)| ix.len() < ns) {
         return None;
     }
@@ -5795,7 +5789,6 @@ fn try_root_reduced_cost(
     opts: &MilpOptions,
     deadline: Option<std::time::Instant>,
 ) -> Option<(Vec<f64>, f64)> {
-    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     crate::profile::incr(crate::profile::Ctr::RootRcRuns);
     let mut bounds = lk.bounds(&cut.l[..ns], &cut.u[..ns]);
     let n_int = (0..ns).filter(|&j| is_int[j]).count();
@@ -6771,8 +6764,6 @@ pub fn solve_milp_node_hooked(
     lazy: Option<&dyn MilpLazyHook>,
     node: Option<&dyn MilpNodeHook>,
 ) -> MilpResult {
-    // A solve's DSE carry starts empty: nothing an earlier solve on this thread left.
-    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     // The caller's wall-time budgets run from here: entry preparation and MILP presolve
     // spend them too (`clock_from`).
     let t0 = std::time::Instant::now();
@@ -11137,6 +11128,7 @@ fn solve_milp_node_search(
                         let new_rn = col_status.len();
                         root_basis = Some((
                             Basis {
+                                dse: None,
                                 col_status,
                                 basic_vars,
                             },
@@ -11406,6 +11398,7 @@ fn solve_milp_node_search(
                     let basic_count = col_status.iter().filter(|&&s| s == BASIC).count();
                     (basic_count == basic_vars.len()).then_some((
                         Basis {
+                            dse: None,
                             col_status,
                             basic_vars,
                         },
@@ -13911,8 +13904,6 @@ fn solve_node(
     dive_slot: bool,
     gmi_slot: bool,
 ) -> NodeOutput {
-    // The node may run on any rayon worker: it sees only the DSE weights it carries.
-    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     // Deadline guard BEFORE the expensive LP solve. The loop-top check only stops
     // *dispatching* new batches; a single batch of N nodes whose per-node LP costs
     // ~seconds (e.g. a dense lifted McCormick relaxation) would otherwise run the
@@ -15258,7 +15249,7 @@ fn strong_branch(
 
 /// `DISCOPT_DIVE_DSE_CARRY` (#2225; default on, `=0` opts out): the repair dive's LP
 /// solves carry their dual steepest-edge weights from step to step (`SimplexOptions::
-/// dual_dse_carry`, inside the dive's own `DseCarryScope`) instead of recomputing them
+/// dual_dse_carry`, the weights riding on each step's returned basis) instead of recomputing them
 /// exactly at every step. Pricing only: it changes which optimal vertex a step may land
 /// on, never a verdict, a bound or a certificate (every point the dive returns is
 /// re-validated). The general carry (`DISCOPT_LP_DUAL_DSE_CARRY`) stays off because a
@@ -16505,9 +16496,6 @@ fn try_dive_repair(
     improve: bool,
     pivots: &mut usize,
 ) -> Option<(Vec<f64>, f64)> {
-    // A deadline-bounded heuristic: how far it gets depends on the clock, so the DSE
-    // weights it stores must not reach the solves after it (`DseCarryScope`).
-    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     let ns = ctx.ns;
     // Improve mode (`DISCOPT_MILP_IMPROVE_DIVE`): the dive can only matter if it ends
     // below the incumbent, and its LP objective never decreases as columns are fixed,
@@ -16558,9 +16546,9 @@ fn try_dive_repair(
     };
     // #2225: each step re-solves from the previous step's optimal basis with one bound
     // changed, the case where HiGHS keeps its dual steepest-edge weights. Without the
-    // carry every step recomputed them exactly (one BTRAN per row). The carry is scoped
-    // to this dive (`_dse_carry` above starts it empty), so what a step reuses depends
-    // only on the dive's own earlier steps, never on the thread's history.
+    // carry every step recomputed them exactly (one BTRAN per row). The weights ride on
+    // the basis each step returns (`Basis::dse`), so a step reuses only the previous
+    // step's weights.
     if dive_dse_carry_enabled() {
         dive_simplex.dual_dse_carry = true;
     }
@@ -17230,6 +17218,7 @@ fn dual_slack_basis(
     }
     let basic_vars: Vec<usize> = row_basic.iter().map(|&j| j as usize).collect();
     Some(Basis {
+        dse: None,
         col_status,
         basic_vars,
     })
@@ -19364,6 +19353,7 @@ mod tests {
         // shorter than the matrix (slacks implicitly basic) -> kept.
         let cm = &d.col_map;
         let basis = Basis {
+            dse: None,
             basic_vars: vec![0, 3, 4, 5, 6],
             col_status: vec![BASIC, AT_LOWER, AT_LOWER, BASIC, BASIC, BASIC, BASIC],
         };
@@ -19371,11 +19361,13 @@ mod tests {
         assert_eq!(r.basic_vars, vec![0, 3, 4]);
         assert_eq!(r.col_status, vec![BASIC, AT_LOWER, AT_LOWER, BASIC, BASIC]);
         let bad = Basis {
+            dse: None,
             basic_vars: vec![0, 1, 4, 5, 6],
             col_status: vec![BASIC, BASIC, AT_LOWER, AT_LOWER, BASIC, BASIC, BASIC],
         };
         assert!(remap_basis_after_delete(&bad, cm).is_none());
         let short = Basis {
+            dse: None,
             basic_vars: vec![0],
             col_status: vec![BASIC, AT_LOWER, AT_LOWER],
         };
@@ -28803,6 +28795,7 @@ mod lazy_heur_2481 {
             first_root: Default::default(),
         };
         let root = Basis {
+            dse: None,
             col_status: vec![BASIC, AT_LOWER, AT_LOWER],
             basic_vars: vec![0],
         };

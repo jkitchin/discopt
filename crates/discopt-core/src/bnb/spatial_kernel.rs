@@ -1226,6 +1226,7 @@ fn cold_dual_start_basis(
         *status = BASIC;
     }
     Some(Basis {
+        dse: None,
         col_status,
         basic_vars: (n_struct..n_total).collect(),
     })
@@ -1815,6 +1816,7 @@ mod tests {
             x: vec![1.0, 0.0],
             obj: 1.0,
             basis: crate::lp::basis::Basis {
+                dse: None,
                 col_status: vec![crate::lp::basis::AT_UPPER, crate::lp::basis::BASIC],
                 basic_vars: vec![1],
             },
@@ -1907,6 +1909,7 @@ mod tests {
             x: vec![0.0; lp.n_total],
             obj: 0.0,
             basis: crate::lp::basis::Basis {
+                dse: None,
                 col_status: vec![
                     crate::lp::basis::AT_LOWER,
                     crate::lp::basis::AT_LOWER,
@@ -2350,6 +2353,7 @@ mod tests {
             u: nums(json, "u"),
             b: nums(json, "b"),
             start: crate::lp::basis::Basis {
+                dse: None,
                 col_status: nums(json, "col_status").iter().map(|&v| v as i8).collect(),
                 basic_vars: ints("basic_vars"),
             },

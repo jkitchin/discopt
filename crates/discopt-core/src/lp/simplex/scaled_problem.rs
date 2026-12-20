@@ -434,6 +434,7 @@ pub(crate) fn logical_basis_dual_csc(
     u_a.extend_from_slice(b);
     let b_a = vec![0.0; m];
     let start = Basis {
+        dse: None,
         col_status,
         basic_vars: (n..n + m).collect(),
     };
@@ -469,6 +470,7 @@ pub(crate) fn logical_basis_dual_csc(
     }
     crate::profile::incr(crate::profile::Ctr::LogicalBasisDualDecided);
     let basis = Basis {
+        dse: None,
         col_status: w.basis.col_status.iter().take(n).copied().collect(),
         basic_vars: w
             .basis
@@ -589,6 +591,7 @@ pub fn cold_dual_csc(
     let mut u_a = u.to_vec();
     u_a.resize(n_a, 0.0);
     let start = Basis {
+        dse: None,
         col_status,
         basic_vars: row_basic,
     };
@@ -637,11 +640,13 @@ pub fn cold_dual_csc(
     let complete = w.basis.basic_vars.iter().all(|&j| j < n);
     let basis = if complete {
         Basis {
+            dse: None,
             col_status: w.basis.col_status.iter().take(n).copied().collect(),
             basic_vars: w.basis.basic_vars.clone(),
         }
     } else {
         Basis {
+            dse: None,
             col_status: Vec::new(),
             basic_vars: Vec::new(),
         }
@@ -808,6 +813,7 @@ mod tests {
             b: arr(json, "b"),
         };
         let basis = Basis {
+            dse: None,
             col_status: arr(json, "col_status")
                 .into_iter()
                 .map(|v| v as i8)
@@ -1274,6 +1280,7 @@ mod tests {
                     col_status[j] = crate::lp::basis::BASIC;
                 }
                 Basis {
+                    dse: None,
                     col_status,
                     basic_vars,
                 }

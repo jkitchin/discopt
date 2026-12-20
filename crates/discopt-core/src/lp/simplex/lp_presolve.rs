@@ -1210,6 +1210,7 @@ impl LpPresolved {
         let basic_vars: Vec<usize> = (0..n + m).filter(|&k| col_status[k] == BASIC).collect();
         (
             Basis {
+                dse: None,
                 col_status,
                 basic_vars,
             },
@@ -1432,6 +1433,7 @@ pub fn solve_equality_presolved(
         return None;
     }
     let start = Basis {
+        dse: None,
         col_status,
         basic_vars,
     };
