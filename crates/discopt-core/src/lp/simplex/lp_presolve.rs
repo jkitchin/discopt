@@ -1391,7 +1391,13 @@ pub fn solve_equality_presolved(
     }
     let t = std::time::Instant::now();
     let (rsp, rm, rn, rc, rl, ru, rb) = equality_form(&p.lp);
-    let red = cold_dual_csc(&rsp, rm, rn, &rc, &rl, &ru, &rb, reduce_opts)?;
+    // #2722: anything but `Optimal` is declined just below and the given LP is solved
+    // from scratch, so an infeasible verdict on the reduced LP is never used: it gets
+    // no exact certificate and no rescue of an uncertified one (`ExactFarkasNotNeeded`).
+    let red = {
+        let _discarded = super::farkas_exact::ExactFarkasNotNeeded::enter();
+        cold_dual_csc(&rsp, rm, rn, &rc, &rl, &ru, &rb, reduce_opts)?
+    };
     run.secs[1] = t.elapsed().as_secs_f64();
     run.reduced_iters = red.iters;
     if red.status != LpStatus::Optimal || red.basis.col_status.len() != rn {
