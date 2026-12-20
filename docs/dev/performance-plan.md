@@ -24817,3 +24817,48 @@ components shrink the port's trees towards HiGHS's, and the port then pays more 
 and per SB probe than HiGHS does. The next measurement for #2700 is the cost of one root
 separation round and one SB probe, R vs HiGHS, on dcmulti and mik-250-20-75-2 (where
 nodes match within 2x and wall does not).
+
+**Per-category cost, R vs HiGHS, on dcmulti and mik-250-20-75-2 (2026-12-20).** Same timers
+on both sides, top-level search only (sub-MIPs excluded), one run each, load < 1.5:
+HiGHS 1.16.1 built from source with counters around `rootSeparationRound`,
+`HighsSeparation::separate`'s rounds, the strong-branching `playground.solveLp` and
+`evaluateNode`'s `resolveLp` (presolve on, 1 thread, `mip_rel_gap` 1e-4); the port with
+the matching four timers (temporary, not committed). "it" is simplex iterations.
+
+| | dcmulti R | dcmulti H | mik-2 R | mik-2 H |
+|---|---|---|---|---|
+| wall (s) | 2.6 | 1.0 | 7.2 | 2.5 |
+| nodes | 12 | 9 | 1,884 | 270 |
+| root rounds: n x ms, it/round | 44 x 12.8, 49 | 16 x 8.6, 31 | 40 x 9.2, 31 | 79 x 5.7, 15 |
+| SB probes: n x ms, it/probe | 88 x 1.95, 35 | 116 x 0.67, 15 | 168 x 0.34, 8.2 | 1,304 x 0.30, 10.5 |
+| node LPs: n x ms, it/LP | 26 x 1.7, 38 | 61 x 0.43, 7 | 2,778 x 0.78, 21.6 | 800 x 0.25, 6.0 |
+| node LP total (s) | 0.04 | 0.03 | 2.15 | 0.20 |
+| sub-MIPs (s, calls) | 1.8, 10 | 0.77, 11 | 1.3, 8 | 1.0, 45 |
+
+(R's sub-MIP time is the profile's inclusive `SubMip` timer; H's is its `subMIP time`.)
+
+1. **Per simplex iteration the engines are at parity**: node and SB LPs 36-56 us/it on R,
+   28-62 us/it on H. The gap is in how many iterations, rounds and nodes, not in the LP
+   engine (as the flag audit's NODE_BASIS row already found for neos-911970).
+2. **mik-250-20-75-2 is node-LP time**: 2.15 s against 0.20 s, from 3.5x the node LPs and
+   3.6x the iterations per LP. The split counters put it on node selection: 1,045 of R's
+   1,884 nodes are jumps (a queue pick or backtrack) at 49.6 it each, against 9.7 it for a
+   plunge. `DISCOPT_HIGHS_NODE_BASIS=1` (HiGHS's stored node basis; default OFF, its §5
+   panel owed) lowers R's iterations per node LP from 21.6 to 13.6 here (8.6 vs 9.3 s with
+   profiling on, nodes 1,884 -> 2,180). Strong branching is not the cost: H spends 0.39 s
+   on it, R 0.06 s.
+3. **dcmulti is root rounds and sub-MIPs.** R runs 2.75x HiGHS's root rounds, each 1.5x
+   as long (1.6x the iterations per round). The extra rounds are two port deviations,
+   seen in a per-round trace: after root RENS the port runs a second full stall-governed
+   loop (5 rounds here) where HiGHS runs one round, and only when the global domain
+   changed; and a restarted root's cap (5) applies to each pass, so it ran 4 + 5 rounds.
+   HiGHS ran 16 and stopped at its `2 sqrt(maxTreeSizeLog2)` cap (stall count 0
+   throughout). Sub-MIPs are the larger item: 1.8 s against 0.77 s for the same number
+   of calls, not yet broken down.
+4. One-run probes, not shipped: one separation round after root RENS (as HiGHS) took
+   dcmulti 2.56 -> 2.05 s but mik-250-20-75-2 7.2 -> 10.9 s (1,884 -> 4,228 nodes);
+   `DISCOPT_MILP_ROOT_SEPA_CAP=1` changes neither much (44 -> 40 rounds on dcmulti, the
+   cap only binds pass 0).
+
+Next for #2700: the NODE_BASIS §5 panel (a faithful HiGHS component, so neutral graduates
+it), then a breakdown of dcmulti's sub-MIP time.
