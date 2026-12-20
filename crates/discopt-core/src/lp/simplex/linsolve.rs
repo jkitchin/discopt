@@ -192,6 +192,62 @@ pub(crate) fn hfactor_engine_enabled() -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static PIVOTING_PINNED: std::cell::Cell<Option<LuPivoting>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Factor this thread's sparse feral LUs under `rule` from now on, whatever
+/// `DISCOPT_LU_PIVOTING` says: for tests that need one rule, either because their
+/// fixture pins a simplex path (a pivot count, an unstable pivot) measured on it or
+/// because they test that rule. Each test runs on its own thread, so this does not
+/// leak.
+#[cfg(test)]
+pub(crate) fn pin_pivoting_for_this_thread(rule: LuPivoting) {
+    PIVOTING_PINNED.set(Some(rule));
+}
+
+/// `DISCOPT_LU_PIVOTING`: the pivoting rule of feral's sparse LU in [`FeralLU`] (#2708).
+/// Unset, empty or `markowitz` (the default): `LuPivoting::Markowitz`, feral's
+/// threshold-Markowitz rule, whose pivot order feral holds bit-identical to 0.22.
+/// `suhl`: `LuPivoting::MarkowitzSuhl` (feral 0.27, jkitchin/feral#232), the same
+/// threshold, search budget, zero tolerance and singular handling organised as Suhl
+/// and Suhl (1990) do for LP bases, with a different pivot order. Garbage is refused.
+///
+/// **Kept as a documented opt-in, not the default** (CLAUDE.md §5). Measured
+/// 2026-12-20 with `DISCOPT_LU_ENGINE=feral` (the only place this rule acts; the
+/// default factor is the `HFactor` port): it is faster per factor on the same bases
+/// (dumped bases, median per in-place refactor: piperout-d27 1.43x, air04 1.26x;
+/// residuals as small or smaller), but its pivot order moves the simplex path, and on that path
+/// (1) the crate suite fails 2 tests that pass under `markowitz`: on the #2202/#2212
+/// nous1 node LP the engine returns `Optimal` at 1.21010 where HiGHS certifies
+/// 1.20608 (a false optimum; the Neumaier-Shcherbina bound from its duals, -0.170,
+/// stays valid), and (2) air04's cold root LP ends `Numerical` twice before the
+/// logical-basis rescue decides it, 13.7 s -> 41.6 s. What would change that: the
+/// engine's `Optimal` verdict on the nous1 fixture made independent of the LU's pivot
+/// order, then a §5 panel on the feral route. Row in `docs/dev/flag-retirement-audit.md`.
+///
+/// This governs only factorizations that run on feral: the numeric-focus and
+/// singular-perturb modes, the `engine_retry` fallback, and every basis under
+/// `DISCOPT_LU_ENGINE=feral`. Both rules feed `refactor_markowitz`, so the in-place
+/// refactor and the `natural` symbolic placeholder apply to either.
+pub(crate) fn lu_pivoting() -> LuPivoting {
+    #[cfg(test)]
+    if let Some(p) = PIVOTING_PINNED.get() {
+        return p;
+    }
+    static P: std::sync::OnceLock<LuPivoting> = std::sync::OnceLock::new();
+    *P.get_or_init(|| match std::env::var("DISCOPT_LU_PIVOTING") {
+        Err(_) => LuPivoting::Markowitz,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "markowitz" => LuPivoting::Markowitz,
+            "suhl" => LuPivoting::MarkowitzSuhl,
+            other => panic!("DISCOPT_LU_PIVOTING={other:?} is not recognized (markowitz|suhl)"),
+        },
+    })
+}
+
 /// Force-dense cutoff: at or below this `m`, a dense LU is always at least as
 /// fast as sparse (the O(m³) factor is cheap and there is no symbolic phase),
 /// regardless of density — so route there even when feral's density test, which
@@ -626,11 +682,13 @@ impl FeralLU {
     /// ≈50% of total LP wall and symbolic ≈11% (2.7%–25.5% across 18 captured
     /// QPLIB relaxation LPs) — see the #1008 record.
     ///
-    /// **In place when it can be** (feral 0.23, jkitchin/feral#232). Under the
-    /// default Markowitz pivoting, `SparseLu::factor` is `factor_markowitz`, and
-    /// `refactor_markowitz` on the factor this solver already holds returns
-    /// exactly what it would (same pivots, same `L`/`U` bits, pending updates
-    /// discarded) while reusing that factor's memory: 7.3 -> 5.65 ms per factor
+    /// **In place when it can be** (feral 0.23, jkitchin/feral#232). Under either
+    /// Markowitz rule (the default `Markowitz`, or `MarkowitzSuhl` since feral 0.27
+    /// under `DISCOPT_LU_PIVOTING=suhl`, #2708), `SparseLu::factor` is `factor_markowitz`, and `refactor_markowitz`
+    /// on the factor this solver already holds returns exactly what it would
+    /// (same pivots, same `L`/`U` bits, pending updates discarded; feral's
+    /// `tests/lu_refactor_inplace.rs` checks both rules) while reusing that
+    /// factor's memory: 7.3 -> 5.65 ms per factor
     /// on piperout-d27's basis (feral#234). On `Err` feral leaves the old factor
     /// intact and it is put back, so a failed factorization leaves `self.lu` as
     /// the fresh path does.
@@ -639,8 +697,7 @@ impl FeralLU {
         a: &SparseColMatrix,
         params: LuParams,
     ) -> Result<Box<SparseLu>, LinError> {
-        if params.pivoting == LuPivoting::Markowitz && matches!(self.lu, Some(Factored::Sparse(_)))
-        {
+        if params.pivoting.is_markowitz() && matches!(self.lu, Some(Factored::Sparse(_))) {
             if let Some(Factored::Sparse(mut prev)) = self.lu.take() {
                 // `refactor_markowitz` validates `params` first, as `factor`
                 // does before its Markowitz dispatch.
@@ -721,10 +778,11 @@ impl FeralLU {
 
     /// The [`LuParams`] for this solver's factorizations, carrying the configured
     /// refinement depth and, when hardening is on, the `PerturbToEps` singular
-    /// action. All other fields are feral's defaults (strict partial pivoting,
-    /// `zero_pivot_tol = 1e-13`, etc.).
+    /// action, under the sparse pivoting rule [`lu_pivoting`] selects. All other
+    /// fields are feral's defaults (`zero_pivot_tol = 1e-13`, etc.).
     fn params(&self) -> LuParams {
         LuParams {
+            pivoting: lu_pivoting(),
             refine_steps: self.refine_steps,
             on_singular: match self.singular_perturb {
                 Some(abs_floor) => LuSingularAction::PerturbToEps { abs_floor },
@@ -1062,7 +1120,7 @@ fn gather_nonzeros(v: &[f64], out: &mut Vec<(usize, f64)>) {
 
 /// The symbolic analysis `SparseLu::factor` needs under `params` (#1935).
 ///
-/// Since feral 0.16 the default `LuPivoting::Markowitz` chooses its own column
+/// Since feral 0.16 `LuPivoting::Markowitz` (and since 0.27 `MarkowitzSuhl`) chooses its own column
 /// order during factorization and reads the symbolic for its dimension only
 /// (`SparseLu::factor`, feral `src/lu/sparse_factor.rs`). AMD over `AᵀA` was still
 /// run on every refactorization and thrown away: on MINLPLib `pooling_bental5stp`'s
@@ -1072,7 +1130,7 @@ fn gather_nonzeros(v: &[f64], out: &mut Vec<(usize, f64)>) {
 /// on index overflow or a malformed pattern, never on a singular basis, so this
 /// cannot turn a refused factorization into an accepted one.
 fn symbolic_for(a: &SparseColMatrix, params: &LuParams) -> Result<SparseLuSymbolic, LinError> {
-    if params.pivoting == LuPivoting::Markowitz {
+    if params.pivoting.is_markowitz() {
         Ok(SparseLuSymbolic::natural(a.m))
     } else {
         SparseLuSymbolic::analyze(a).map_err(feral_err)
@@ -1477,6 +1535,65 @@ mod tests {
         assert_eq!(
             in_place, 3,
             "the held factor must refactor in place 3 times"
+        );
+        assert_eq!(checked, 2 * 3 * (512 + 512 + 300 + 700));
+    }
+
+    /// #2708: with `DISCOPT_LU_PIVOTING` unset the sparse rule is `Markowitz`.
+    #[test]
+    fn default_sparse_pivoting_is_markowitz() {
+        if std::env::var_os("DISCOPT_LU_PIVOTING").is_some() {
+            return;
+        }
+        assert_eq!(lu_pivoting(), LuPivoting::Markowitz);
+        assert_eq!(FeralLU::new().params().pivoting, LuPivoting::Markowitz);
+    }
+
+    /// #2708: under `MarkowitzSuhl` a held sparse factor still refactors in place
+    /// (the gate tests `is_markowitz()`, not `== Markowitz`), and the result is the
+    /// factor a fresh solver builds under the same rule, bit for bit. Before the gate
+    /// change every Suhl refactor fell back to a fresh factor: in-place count 0.
+    #[test]
+    fn suhl_pivoting_refactors_in_place_bit_identically() {
+        pin_pivoting_for_this_thread(LuPivoting::MarkowitzSuhl);
+        let _guard = crate::profile::test_guard();
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let mut checked = 0usize;
+        reset();
+        set_enabled(true);
+        let mut held = FeralLU::new().feral_only();
+        assert_eq!(held.params().pivoting, LuPivoting::MarkowitzSuhl);
+        for (m, bump) in [(512usize, 0.25), (512, 0.4), (300, 0.3), (700, 0.2)] {
+            let cols = tridiagonal_basis(m, bump);
+            held.factorize_sparse(m, &cols).unwrap();
+            let mut fresh = FeralLU::new().feral_only();
+            fresh.factorize_sparse(m, &cols).unwrap();
+            match held.lu.as_ref() {
+                Some(Factored::Sparse(f)) => assert!(f.used_markowitz(), "m = {m}"),
+                _ => panic!("m = {m} must take the sparse route"),
+            }
+            for seed in 0..3usize {
+                let rhs: Vec<f64> = (0..m)
+                    .map(|i| ((i * 31 + seed * 7) % 19) as f64 - 9.0)
+                    .collect();
+                let (mut x1, mut x2) = (rhs.clone(), rhs.clone());
+                held.ftran(&mut x1).unwrap();
+                fresh.ftran(&mut x2).unwrap();
+                let (mut y1, mut y2) = (rhs.clone(), rhs);
+                held.btran(&mut y1).unwrap();
+                fresh.btran(&mut y2).unwrap();
+                for i in 0..m {
+                    assert_eq!(x1[i].to_bits(), x2[i].to_bits(), "m {m} ftran row {i}");
+                    assert_eq!(y1[i].to_bits(), y2[i].to_bits(), "m {m} btran row {i}");
+                    checked += 2;
+                }
+            }
+        }
+        let in_place = counter(Ctr::LuInPlaceRefactors);
+        set_enabled(false);
+        assert_eq!(
+            in_place, 3,
+            "the held Suhl factor must refactor in place 3 times"
         );
         assert_eq!(checked, 2 * 3 * (512 + 512 + 300 + 700));
     }

@@ -7198,6 +7198,11 @@ mod tests {
     fn unstable_pivot_recovery_is_not_gated_on_a_deadline() {
         // Measured on feral's pivot path: exactly one near-zero pivot to recover.
         super::super::linsolve::pin_feral_for_this_thread();
+        // ... under feral's `Markowitz` pivot order, whatever `DISCOPT_LU_PIVOTING`
+        // says: `MarkowitzSuhl` (#2708) moves the dual path; measured, the legacy arm
+        // then bails on two unstable pivots, not one. This test pins the recovery
+        // option, not the LU rule, so it keeps the rule its fixture was measured on.
+        super::super::linsolve::pin_pivoting_for_this_thread(feral::LuPivoting::Markowitz);
         let _guard = crate::profile::test_guard();
         use crate::profile::{counter, reset, set_enabled, Ctr};
 
