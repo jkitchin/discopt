@@ -1384,6 +1384,7 @@ def try_convex_solve(
     *,
     time_limit: float = 3600.0,
     gap_tolerance: float = 1e-4,
+    abs_gap_tolerance: Optional[float] = None,
     defer_to: Optional[Callable[[Any], Optional[str]]] = None,
 ) -> Optional[SolveResult]:
     """Route `model` to the native convex kernel, or return ``None`` to fall back.
@@ -1453,7 +1454,11 @@ def try_convex_solve(
     _attempt_t0 = time.perf_counter()
     try:
         return _attempt_convex_solve(
-            model, time_limit=time_limit, gap_tolerance=gap_tolerance, defer_to=defer_to
+            model,
+            time_limit=time_limit,
+            gap_tolerance=gap_tolerance,
+            abs_gap_tolerance=abs_gap_tolerance,
+            defer_to=defer_to,
         )
     finally:
         _ATTEMPT.seconds = time.perf_counter() - _attempt_t0
@@ -1464,6 +1469,7 @@ def _attempt_convex_solve(
     *,
     time_limit: float,
     gap_tolerance: float,
+    abs_gap_tolerance: Optional[float] = None,
     defer_to: Optional[Callable[[Any], Optional[str]]] = None,
 ) -> Optional[SolveResult]:
     """The attempt itself; :func:`try_convex_solve` wraps it to clock every exit."""
@@ -1548,28 +1554,40 @@ def _attempt_convex_solve(
     if not _incumbent_is_feasible(model, x_flat):
         return None
 
-    gap = None
-    if incumbent not in (None, 0.0):
-        gap = abs(incumbent - r["bound"]) / max(1.0, abs(incumbent))
-    # The kernel's own termination test is relative, and it ran on the objective
-    # BEFORE the constant term was added back (see ``solve_convex_tree``). A
-    # shift leaves the absolute gap alone but changes the denominator, so a
-    # certificate earned on the shifted scale is not automatically one on the
-    # model's. Re-test it here on the values actually reported, and defer to the
-    # default path rather than certify a gap the caller did not ask for.
-    if gap is not None and gap > gap_tolerance:
+    # #2693: re-judge the certificate on the pair actually reported, with BOTH
+    # caller tolerances and the shared arithmetic (``solver._gap_criterion``,
+    # denominator floor 1e-10). The kernel's own test is relative with a unit
+    # floor and runs before the objective constant is restored, and this check
+    # used to skip a zero incumbent and divide by ``max(1, |obj|)``: a 0 on a
+    # maximum of 0.00195 (absolute gap 0.0078, relative gap 1) was certified.
+    from discopt.solver import _gap_criterion, _resolve_abs_gap_tolerance
+    from discopt.solvers._gap import reported_gap
+
+    abs_tol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
+    inc_f, bnd_f = float(incumbent), float(r["bound"])
+    sense_max = bool(spec.get("sense_max", False))
+    # Bound validity and direction: a MAXIMIZE bound sits at or above its
+    # incumbent, a MINIMIZE bound at or below.
+    ordered = np.isfinite(inc_f) and np.isfinite(bnd_f)
+    if ordered:
+        slack = abs_tol + 1e-9 * max(1.0, abs(inc_f))
+        ordered = (bnd_f >= inc_f - slack) if sense_max else (bnd_f <= inc_f + slack)
+    hi, lo = (inc_f, bnd_f) if inc_f >= bnd_f else (bnd_f, inc_f)
+    criterion = _gap_criterion(hi, lo, gap_tolerance, abs_tol) if ordered else None
+    if criterion is None:
         logger.debug(
-            "convex kernel: relative gap %.3g on the model's objective scale exceeds "
-            "the requested %.3g (the kernel converged on the pre-constant scale); "
-            "deferring to the default path",
-            gap,
+            "convex kernel: reported pair (%.12g, %.12g) does not close the requested "
+            "gap (rel %g, abs %g) or is mis-ordered; deferring to the default path",
+            inc_f,
+            bnd_f,
             gap_tolerance,
+            abs_tol,
         )
-        # #1440: this decline discards a point that ``_incumbent_is_feasible`` has
-        # ALREADY accepted six lines above -- the gap, not the point, is what failed
-        # the re-test. Recover it like any other declined incumbent.
+        # #1440: the point was already verified feasible above; the gap, not the
+        # point, failed. Recover it like any other declined incumbent.
         _publish_declined_incumbent(model, incumbent, inc_x)
         return None
+    gap = reported_gap(inc_f, bnd_f, abs_tol=abs_tol)
     return SolveResult(
         status=status,
         objective=float(incumbent),
