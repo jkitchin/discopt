@@ -24,6 +24,16 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **The native spatial kernel accepts a 1-D atom over a pinned base (#2679).**
+  `DISCOPT_KERNEL_PINNED_BASE` (default ON) claims the 4 empty slots the relaxation holds
+  for an atom whose base columns are all fixed, as #2423 did for monomials. GDPlib `cstr`
+  under the eps-perspective hull reaches the kernel again instead of declining to the
+  Python tree; its bound is unchanged at 300 s and 2,000 nodes take 440 s instead of
+  1,933 s. `=0` restores the decline.
+- **`test_2142_exact_hull`'s cstr 2,000-node test checks validity instead of a pinned
+  bound (#2679).** The bound it pinned (0.386) moved to 0.155 with
+  `DISCOPT_LP_PRIMAL_SKIP_FIXED` (#1953), a different path through the tree: neither arm
+  certifies, and at 20,000 nodes the default reaches 2.73 vs 2.93 in 43% of the wall.
 - **The hull GDP lowering homogenizes convex polynomial disjunct rows by default (#2614).**
   `DISCOPT_HULL_HOMOGENIZE_CONVEX` is now default ON. When a `gdp_method="hull"` lowering
   is not certified convex, a convex polynomial disjunct row gets the division-free

@@ -482,6 +482,27 @@ def _pinned_monomial_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_PINNED_MONOMIAL", default=True)
 
 
+def _pinned_base_enabled() -> bool:
+    """#2679: ``DISCOPT_KERNEL_PINNED_BASE`` -- accept the 4 empty slots ``_emit_1d``
+    held for a 1-D atom whose base columns are all pinned in the real box, when no
+    kernel term claims them.
+
+    The #2423 claim (``DISCOPT_KERNEL_PINNED_MONOMIAL``) covers monomials only. A ratio
+    factor over a pinned base (GDPlib cstr's eps-perspective ``yhat**-1`` on the
+    selector a model equality fixes to 1) registers no ``AffinePow`` term, because its
+    rows were not emitted on the probe box, and its held slots then declined the
+    model ("probe-build tangent placeholder outside the claimed rows"). The slots are
+    empty on every box inside the real box, so they are box-independent fixed rows.
+    Default ON since its section 5 panel in the PR that introduced it (bar 2(b): the
+    prerequisite of that model's kernel route, pinned by ``test_1917``'s
+    ``test_cstr_eps_hull_reaches_the_native_kernel``). ``=0`` restores the decline.
+    Row in ``docs/dev/flag-retirement-audit.md``.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_PINNED_BASE", default=True)
+
+
 def _square_rows_enabled() -> bool:
     """#2423: ``DISCOPT_KERNEL_SQUARE_ROWS`` -- claim a multi-column square's envelope
     by the build's record (``square_emit_rows``) when more than 4 rows share its
@@ -1649,6 +1670,33 @@ def build_spatial_kernel_spec(
         # emit its row, and a fixed row there is a row the cold build dropped. So
         # every one must sit in an ``AffinePow`` term's claimed rows, or the model
         # declines.
+        # ``DISCOPT_KERNEL_PINNED_BASE`` (#2679): an ``_emit_1d`` atom over a base whose
+        # columns are all pinned (``lb == ub``) in the real box -- a model equality
+        # collapsed in the probe build too, e.g. GDPlib cstr's first-reactor selector
+        # under the eps-perspective hull, whose ``((1 - eps) y + eps)**-1`` emits no
+        # row -- held the same 4 empty slots in both builds and registered no term.
+        # Every node box the kernel visits lies in the real box, so the base stays
+        # pinned and the slots stay empty there too: box-independent fixed rows, which
+        # is all the check below asks. The monomial case is claimed above with a term
+        # (#2423); this takes the rest, with no term (the aux keeps its bounds).
+        if _pinned_base_enabled():
+            _probe_fb = getattr(rel, "fixed_base_slots", {})
+            _real_fb = getattr(rel_real, "fixed_base_slots", {})
+            _fb_cols = getattr(rel, "fixed_base_cols", {})
+            for _w, _slots in _probe_fb.items():
+                _cols = _fb_cols.get(_w, ())
+                if (
+                    int(_w) not in claimed_aux
+                    and len(_slots) == 4
+                    and tuple(_real_fb.get(_w, ())) == tuple(_slots)
+                    and tuple(getattr(rel_real, "fixed_base_cols", {}).get(_w, ())) == _cols
+                    and _cols
+                    and all(
+                        0 <= c < n_orig and float(_real_col_box[c, 0]) == float(_real_col_box[c, 1])
+                        for c in _cols
+                    )
+                ):
+                    pinned_rows.update(int(r) for r in _slots)
         if not probe_tph <= uni_rows | blf_held | pinned_rows:
             why.append("probe")
             return _no(log, "probe-build tangent placeholder outside the claimed rows")
