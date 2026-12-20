@@ -706,14 +706,15 @@ def _build(model, bounds) -> dict:
     lin_a = np.asarray(ja @ xa, float).ravel()
     mag_a = np.abs(g_a) + np.asarray(abs(ja) @ np.abs(xa), float).ravel() + np.abs(const)
     _eps = np.finfo(float).eps
-    for i in np.flatnonzero(lin_rows):
-        nnz_i = int(ja.indptr[i + 1] - ja.indptr[i])
+    for r_i in np.flatnonzero(lin_rows):
+        ri = int(r_i)
+        nnz_i = int(ja.indptr[ri + 1] - ja.indptr[ri])
         if (
-            not (np.isfinite(const[i]) and np.isfinite(g_a[i]))
-            or abs(g_a[i] - lin_a[i] - const[i])
-            > 1e-9 * max(1.0, abs(const[i])) + (4 * nnz_i + 8) * _eps * mag_a[i]
+            not (np.isfinite(const[ri]) and np.isfinite(g_a[ri]))
+            or abs(g_a[ri] - lin_a[ri] - const[ri])
+            > 1e-9 * max(1.0, abs(const[ri])) + (4 * nnz_i + 8) * _eps * mag_a[ri]
         ):
-            raise NotConvexKernel(f"linear row {i} is not affine at the sample")
+            raise NotConvexKernel(f"linear row {ri} is not affine at the sample")
     offsets = _flat_offsets(m)
 
     le_rows, eq_rows = [], []  # each: (cols, coeffs, rhs)
