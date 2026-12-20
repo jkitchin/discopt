@@ -16629,8 +16629,10 @@ def _kernel_dual_proof_enabled() -> bool:
     tree before it bit for bit.
 
     On every certified-infeasible node LP the kernel aggregates the verified
-    Farkas ray over the GLOBAL rows only (the spec's fixed rows and the global cut
-    block; the node-local envelope rows are dropped) -- or, when that ray does not
+    Farkas ray over the GLOBAL rows only (the spec's fixed rows and the cuts valid
+    on the global box -- convex-form and norm cuts; the node-local envelope rows and
+    the univariate tangents, valid only on the box they were separated over, are
+    dropped, #2686) -- or, when that ray does not
     cut the node, the ray of the global-rows feasibility LP on the same box --
     cleans the row up as SCIP's ``tightenDualproof`` does, and keeps it in a
     tree-global pool if it cuts the node. The pool is propagated (never added to

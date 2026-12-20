@@ -762,8 +762,9 @@ pub fn assemble_node_lp(spec: &SpatialKernelSpec, lo: &[f64], hi: &[f64]) -> Ass
 }
 
 /// [`assemble_node_lp`] with `cuts` appended after the envelope rows (#1962). Each
-/// cut is a globally valid `<=` row over the structural columns, so it is the LAST
-/// block of rows: a node that adds cuts extends its parent's row layout instead of
+/// cut is a `<=` row over the structural columns valid on this box (a convex-form or
+/// norm cut holds on the global box; a univariate tangent only on the box it was
+/// separated over and its sub-boxes, #2686). They are the LAST block of rows: a node that adds cuts extends its parent's row layout instead of
 /// reordering it, which is what keeps the parent's basis a usable warm start.
 pub fn assemble_node_lp_with_cuts(
     spec: &SpatialKernelSpec,
@@ -776,7 +777,8 @@ pub fn assemble_node_lp_with_cuts(
 
 /// The node LP over the GLOBAL rows only (#2142): the fixed rows then `cuts`, no
 /// envelope rows, with the same column bounds as [`assemble_node_lp_with_cuts`].
-/// Its Farkas ray, when infeasible, aggregates globally valid rows only.
+/// The caller passes only globally valid cuts (no univariate tangent, #2686); its
+/// Farkas ray, when infeasible, then aggregates globally valid rows only.
 pub fn assemble_global_rows_lp(
     spec: &SpatialKernelSpec,
     lo: &[f64],
