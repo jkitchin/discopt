@@ -178,7 +178,7 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 93 -->
+<!-- live-solver-math-gates: 94 -->
 
 _93 -> 94 (2026-12-20, #2492): `DISCOPT_HEUR_START_WORKER` (the heuristics-first phase's shared start in a worker process) added default OFF, its section 5 panel running (row under "Rows added 2026-12-20 (#2492: start worker)")._
 
