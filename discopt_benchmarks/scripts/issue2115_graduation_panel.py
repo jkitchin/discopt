@@ -156,6 +156,16 @@ _FLAGS = {
         "leak": lambda off: off["LpDupColsReduced"],
         "show": ("LpDupColsReduced", "LpDupColsLifted"),
     },
+    # #2684: presolved ``HighsEngine`` LP runs switch off HiGHS's dependent-equations rule
+    # (``lp_std_engine.HIGHS_LP_STATS``). `HighsLpDepEqOff` ON counts the runs it applied
+    # to; any OFF is a leak. Every such run is "fired": whether it changed the answer is
+    # what the ON/OFF comparison measures.
+    "DISCOPT_LP_HIGHS_SKIP_DEPENDENT_EQ": {
+        "fired": lambda off, on: on["HighsLpDepEqOff"],
+        "ran": lambda off, on: on["HighsLpDepEqOff"] > 0,
+        "leak": lambda off: off["HighsLpDepEqOff"],
+        "show": ("HighsLpDepEqOff", "LpDupColsReduced"),
+    },
     # #2236: a cold primal solve refused by the final audit on a bounds excursion is
     # re-optimized warm by the dual from the refused basis (``DISCOPT_LP_PRIMAL_DUAL_CLEANUP``,
     # `lp/simplex/primal.rs` + `dual.rs::bounds_refusal_dual_cleanup`). Only a rescue
@@ -383,6 +393,8 @@ _CTRS = (
     "LpDupColsCalls",
     "LpDupColsReduced",
     "LpDupColsLifted",
+    # DISCOPT_LP_HIGHS_SKIP_DEPENDENT_EQ.
+    "HighsLpDepEqOff",
 )
 _FLAG = "DISCOPT_NS_PROJECT"  # set from --flag in main()
 
@@ -429,6 +441,9 @@ if _dcs is not None:
     ctrs["LpDupColsCalls"] = _dcs["calls"]
     ctrs["LpDupColsReduced"] = _dcs["reduced"]
     ctrs["LpDupColsLifted"] = _dcs["lifted"]
+_hls = getattr(_lse, "HIGHS_LP_STATS", None)
+if _hls is not None:
+    ctrs["HighsLpDepEqOff"] = _hls["dep_eq_rule_off"]
 
 verified = None
 if res.x:
