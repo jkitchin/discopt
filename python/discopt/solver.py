@@ -17554,6 +17554,7 @@ def _root_relaxation_lower_bound(
 
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+_T = TypeVar("_T")
 
 
 def _role2_budget(seconds):
@@ -18537,22 +18538,28 @@ def _heur_first_point(
             convex_checked,
         )
 
-    # #2492: the phase runs before ``solve_model``'s ``_scoped_deep_recursion``, and
-    # its sub-NLPs reach the same recursive walkers (node FBBT's nonlinear
-    # tightening in the sub-NLP's refutation), so a model with a deep expression
-    # gets the same headroom here, as the #2471 pass already does. On
-    # pedigree_ex1058 (depth 289441) ``linear_rounding`` raised ``RecursionError`` in
-    # the polynomial-root tightener and was skipped. Shallow models run inline,
-    # unchanged.
+    return _run_deep_if_needed(model, _run)
+
+
+def _run_deep_if_needed(model: Model, fn: Callable[[], _T]) -> _T:
+    """``fn()``, on the deep-recursion worker when ``model`` has an expression deeper
+    than :data:`_DEEP_SOLVE_DEPTH_GATE`; inline (unchanged) otherwise.
+
+    #2492: the heuristics-first phase and the LP dive after it run before
+    ``solve_model``'s ``_scoped_deep_recursion``, and reach the same recursive walkers
+    (node FBBT's nonlinear tightening in a sub-NLP's refutation, the dive's relaxation
+    build), so a model with a deep expression gets the same headroom here, as the
+    #2471 pass already does. On pedigree_ex1058 (depth 289441) ``linear_rounding``
+    raised ``RecursionError`` in the polynomial-root tightener and was skipped, and so
+    did the LP dive after the phase, on every solve (a model that deep never gets the
+    concurrent dive: a plain thread has the default stack)."""
     from discopt._relax.convexity.rules import _run_with_deep_recursion
     from discopt._relax.factorable_reform import _max_expr_node_count
 
     depth = _max_expr_node_count(model)
     if depth <= _DEEP_SOLVE_DEPTH_GATE:
-        return _run()
-    out: tuple[np.ndarray, float, str] | None = _run_with_deep_recursion(
-        _run, depth_need=min(4000 + 8 * depth, 1_000_000)
-    )
+        return fn()
+    out: _T = _run_with_deep_recursion(fn, depth_need=min(4000 + 8 * depth, 1_000_000))
     return out
 
 
@@ -19072,8 +19079,8 @@ def _lp_dive_point(
     if not np.isfinite(budget) or budget <= 1.0:
         return None
     t0 = time.perf_counter()
-    out: Optional[tuple[np.ndarray, float, str]] = contextvars.copy_context().run(
-        _lp_dive_scoped, model, budget, t0 + budget
+    out: Optional[tuple[np.ndarray, float, str]] = _run_deep_if_needed(
+        model, lambda: contextvars.copy_context().run(_lp_dive_scoped, model, budget, t0 + budget)
     )
     # #2668: charged to the solve's heuristics ledger like the phase's heuristics.
     _led = _heuristic_ledger.current()
@@ -19132,6 +19139,67 @@ _LP_DIVE_CONCURRENT_THREADS = 3
 #: the cap were on assignments SCIP proves infeasible.
 _LP_DIVE_CONCURRENT_KW = {"obbt_share": 0.5, "nlp_cap": 4.0}
 
+#: The interpreter's thread switch interval while a concurrent dive runs
+#: (:func:`_lp_dive_gil_handoff_enabled`, #2492). CPython's default is 5 ms.
+_LP_DIVE_SWITCH_INTERVAL_S = 1e-4
+
+
+def _lp_dive_gil_handoff_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_GIL_HANDOFF`` (#2492), read when a concurrent dive starts.
+    ON: while a dive runs beside the phase (:class:`_ConcurrentLpDive`), the
+    interpreter's switch interval is :data:`_LP_DIVE_SWITCH_INTERVAL_S` instead of
+    CPython's 5 ms, and it is restored when the last such dive's thread ends.
+
+    The cost it removes is the GIL convoy. The phase's NLPs run on POUNCE through
+    Python callbacks (``nlp_pounce._IpoptCallbacks``), so each evaluation re-takes the
+    GIL; while the dive's thread holds it, each re-take waits up to the switch
+    interval. Measured on deb8 (``performance-plan.md`` section 183): the shared
+    start's NLP took 2.9 s alone and 8.3-8.8 s beside the dive (5.8-6.7 s with one
+    OBBT thread, so not cores), 4.05 s at 1e-4 s. ``oa_rounding``, deb8's finder:
+    1.7 s alone, 5.2-5.9 s beside the dive, 3.8-3.9 s at 1e-4 s. What remains is two
+    Python-bound threads in one process, which no interval removes. ``=0`` keeps
+    the interpreter's interval.
+
+    Default ON since its section 5 panel (113 instances, 30 s): certified 58 -> 60,
+    0 lost; gastrans582_warm31 certified in 4 of 4 runs ON and 1 of 4 OFF; wall
+    ratio 1.002."""
+    return os.environ.get("DISCOPT_LP_DIVE_GIL_HANDOFF", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+_GIL_HANDOFF_LOCK = threading.Lock()
+#: ``[active dives, the interval before the first, the interval as set]``. The
+#: interpreter keeps whole microseconds, so the value read back is compared, not
+#: :data:`_LP_DIVE_SWITCH_INTERVAL_S` (1e-4 reads back as 9.999999999999999e-05).
+_GIL_HANDOFF_STATE: list = [0, None, None]
+
+
+def _gil_handoff_acquire() -> None:
+    """Shorten the switch interval for one more concurrent dive (the first saves the
+    interpreter's own)."""
+    with _GIL_HANDOFF_LOCK:
+        if _GIL_HANDOFF_STATE[0] == 0:
+            _GIL_HANDOFF_STATE[1] = sys.getswitchinterval()
+            sys.setswitchinterval(_LP_DIVE_SWITCH_INTERVAL_S)
+            _GIL_HANDOFF_STATE[2] = sys.getswitchinterval()
+        _GIL_HANDOFF_STATE[0] += 1
+
+
+def _gil_handoff_release() -> None:
+    """One concurrent dive ended; the last restores the saved interval, unless the
+    interval is no longer ours (someone set another while the dive ran: theirs
+    stands)."""
+    with _GIL_HANDOFF_LOCK:
+        _GIL_HANDOFF_STATE[0] -= 1
+        if _GIL_HANDOFF_STATE[0] == 0:
+            if sys.getswitchinterval() == _GIL_HANDOFF_STATE[2]:
+                sys.setswitchinterval(_GIL_HANDOFF_STATE[1])
+            _GIL_HANDOFF_STATE[1] = _GIL_HANDOFF_STATE[2] = None
+
 
 def _lp_dive_concurrent_enabled() -> bool:
     """``DISCOPT_LP_DIVE_CONCURRENT`` (#2595), read at call time. ON (the default):
@@ -19178,17 +19246,31 @@ class _ConcurrentLpDive:
             name="discopt-lp-dive",
             daemon=True,
         )
-        self.thread.start()
+        # #2492: released by the thread itself when it ends, so a cancelled dive
+        # still finishing its last call keeps the short interval until it does.
+        self._handoff = _lp_dive_gil_handoff_enabled()
+        if self._handoff:
+            _gil_handoff_acquire()
+        try:
+            self.thread.start()
+        except BaseException:
+            if self._handoff:
+                _gil_handoff_release()
+            raise
 
     def _run(self, budget: float, deadline: float) -> None:
-        self.out = _lp_dive_scoped(
-            self.clone,
-            budget,
-            deadline,
-            stop=self.stop,
-            threads=_LP_DIVE_CONCURRENT_THREADS,
-            **_LP_DIVE_CONCURRENT_KW,
-        )
+        try:
+            self.out = _lp_dive_scoped(
+                self.clone,
+                budget,
+                deadline,
+                stop=self.stop,
+                threads=_LP_DIVE_CONCURRENT_THREADS,
+                **_LP_DIVE_CONCURRENT_KW,
+            )
+        finally:
+            if self._handoff:
+                _gil_handoff_release()
 
     def _record(self, found: bool) -> None:
         """Charge the dive to the solve's heuristics ledger (#2668): one call, the
