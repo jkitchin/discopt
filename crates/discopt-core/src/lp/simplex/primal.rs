@@ -4521,6 +4521,7 @@ impl<'a> Simplex<'a> {
             iters: self.total_pivots,
             dual,
             ray,
+            obj_bound_exit: false,
         }
     }
 
@@ -4538,6 +4539,7 @@ impl<'a> Simplex<'a> {
             iters,
             dual: Vec::new(),
             ray: Vec::new(),
+            obj_bound_exit: false,
         }
     }
 }
@@ -4556,6 +4558,7 @@ mod tests {
             iters: 0,
             dual: Vec::new(),
             ray: Vec::new(),
+            obj_bound_exit: false,
         }
     }
 

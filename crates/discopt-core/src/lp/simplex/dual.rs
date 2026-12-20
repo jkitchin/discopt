@@ -1417,6 +1417,7 @@ fn solve_huge_active_fixed(
         iters: probe.iters + sol2.iters,
         dual: y,
         ray: Vec::new(),
+        obj_bound_exit: false,
     })
 }
 
@@ -1891,6 +1892,11 @@ fn cost_perturbed_warm_solve(
     let mut attempt = opts.clone();
     attempt.dual_cost_perturb = 0.0; // the attempt itself is never re-perturbed
     attempt.max_iter = (opts.max_iter / 2).max(1);
+    // `objective_bound` is tested on the true costs: only a loop that holds them as
+    // its clean costs (perturb-first) can test it.
+    if !opts.dual_perturb_first {
+        attempt.objective_bound = None;
+    }
     if let Some(d) = opts.deadline {
         let now = std::time::Instant::now();
         let left = d.checked_duration_since(now)?; // already expired: do not start
@@ -1956,6 +1962,11 @@ fn cost_perturbed_warm_solve(
             return Some(sol);
         }
         return reject();
+    }
+    if pert.status == LpStatus::IterLimit && pert.obj_bound_exit && in_loop_clean {
+        // `objective_bound` exit: the exported duals are on the true costs (the
+        // loop's clean costs), so the stop holds for the true LP.
+        return Some(pert);
     }
     if pert.status != LpStatus::Optimal {
         return reject();
@@ -2185,6 +2196,8 @@ fn dual_infeasible_start(
     o1.warm_flip_boxed = true; // every phase-1 column is boxed: flips repair all
     o1.subtol_repair = false;
     o1.dual_phase1 = false;
+    // Phase 1 runs on artificial bounds: its dual objective bounds another LP.
+    o1.objective_bound = None;
     let p1 = raw.repriced(c, &l1, &u1, &o1)?;
     let start1 = p1.prepared_basis();
     let s1 = warm_dual_armed(&p1, sp, m, n, c, &l1, &u1, &b1, &start1, &o1);
@@ -2288,9 +2301,25 @@ fn shifted_cost_solve(
     } else {
         ps
     };
+    // The objective bound is tested on the true costs, which the loop has only as
+    // its clean costs (`with_clean_costs`).
+    let no_bound;
+    let opts = if opts.objective_bound.is_some() && !opts.dual_perturb_first {
+        let mut o = opts.clone();
+        o.objective_bound = None;
+        no_bound = o;
+        &no_bound
+    } else {
+        opts
+    };
     let mut sol = ps.reoptimize(l, u, b, opts);
     let pivots = sol.iters.saturating_add(prior);
     match sol.status {
+        // `objective_bound`: the duals are the true costs' (the loop's clean costs).
+        LpStatus::IterLimit if sol.obj_bound_exit => {
+            sol.iters = pivots;
+            Some(sol)
+        }
         // Feasibility does not depend on the costs; the ray is re-verified on the
         // true data (and again by the caller before any fathom).
         LpStatus::Infeasible => {
@@ -3176,6 +3205,7 @@ impl<'a> PreparedDual<'a> {
         // The rows the leaving-row choice scans (`LeavingRows`): a superset of the
         // primal-infeasible slots, kept up to date from the rows each pivot changes.
         let mut rows = LeavingRows::new(m);
+        let mut obj_bound_next = 0usize;
         for pivots in 0..stall_cap {
             let bland = stall > bland_threshold;
             // Poll the wall-clock deadline (see SimplexOptions::deadline). On a
@@ -3222,6 +3252,64 @@ impl<'a> PreparedDual<'a> {
                 }
                 crate::profile::incr(crate::profile::Ctr::DualExitDeadline);
                 return None;
+            }
+            // HiGHS's `bailoutOnDualObjective` (`HEkkDual.cpp`): the basis is dual
+            // feasible, so the objective of the current basic solution is the dual
+            // objective, which only rises. Past `objective_bound` (on the loop's
+            // costs, every `OBJ_BOUND_POLL` pivots), confirm on the true costs: the
+            // dual objective of `y = B^-T c_B` over the box, `b.y + sum_j min(d_j l_j,
+            // d_j u_j)`, is a lower bound for the LP whatever `y` is. Above the bound,
+            // stop and export that `y`; the caller proves the cutoff from it with a
+            // safe bound before using it. A failed confirmation waits as HiGHS's
+            // `reachedExactObjectiveBound` frequency does.
+            if let Some(ob) = opts.objective_bound {
+                if pivots >= obj_bound_next && (pivots & (OBJ_BOUND_POLL - 1)) == 0 {
+                    let mut v = 0.0f64;
+                    for (slot, &j) in basis.iter().enumerate() {
+                        v += c[j] * xb[slot];
+                    }
+                    for j in 0..n {
+                        if stat[j] == BASIC || c[j] == 0.0 {
+                            continue;
+                        }
+                        let x = if stat[j] == AT_UPPER {
+                            u[j]
+                        } else if l[j] <= -INF {
+                            0.0
+                        } else {
+                            l[j]
+                        };
+                        v += c[j] * x;
+                    }
+                    if v > ob {
+                        crate::profile::incr(crate::profile::Ctr::DualObjBoundChecks);
+                        let cc = self.clean_c.unwrap_or(c);
+                        if let Some((lb, y)) = box_dual_objective(&mut lu, sp, cc, b, l, u, &basis)
+                        {
+                            if lb > ob {
+                                crate::profile::incr(crate::profile::Ctr::DualObjBoundExit);
+                                let mut sol = assemble(
+                                    n,
+                                    m,
+                                    &basis,
+                                    &slot_of,
+                                    &stat,
+                                    &xb,
+                                    cc,
+                                    l,
+                                    u,
+                                    LpStatus::IterLimit,
+                                    pivots,
+                                    y,
+                                    Vec::new(),
+                                );
+                                sol.obj_bound_exit = true;
+                                return Some(sol);
+                            }
+                        }
+                        obj_bound_next = pivots + OBJ_BOUND_RETRY;
+                    }
+                }
             }
             // Periodic exact refresh to bound increment roundoff.
             if since_refresh >= refresh {
@@ -4858,6 +4946,44 @@ fn dual_feasible(n: usize, stat: &[i8], l: &[f64], u: &[f64], dvec: &[f64], tol:
 /// btran failure the dual is left empty (the caller then banks nothing, exactly
 /// the pre-#928 outcome).
 #[allow(clippy::too_many_arguments)]
+/// Pivots between [`SimplexOptions::objective_bound`] polls (a power of two).
+const OBJ_BOUND_POLL: usize = 4;
+/// Pivots before a poll after an exact check that did not confirm the bound.
+const OBJ_BOUND_RETRY: usize = 16;
+
+/// The dual objective of `y = B^-T c_B` over the box: `b.y + sum_j min(d_j l_j,
+/// d_j u_j)` with `d = c - A^T y`, a lower bound on `min c.x` over `A x = b`,
+/// `l <= x <= u` for any `y` in exact arithmetic (`-inf` when a reduced cost faces
+/// an infinite bound). With the row duals; `None` if the BTRAN fails.
+fn box_dual_objective(
+    lu: &mut FeralLU,
+    sp: &SparseCols,
+    c: &[f64],
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+    basis: &[usize],
+) -> Option<(f64, Vec<f64>)> {
+    let mut y: Vec<f64> = basis.iter().map(|&j| c[j]).collect();
+    lu.btran(&mut y).ok()?;
+    let mut v: f64 = b.iter().zip(&y).map(|(bi, yi)| bi * yi).sum();
+    for j in 0..c.len() {
+        let d = c[j] - sp.dot(j, &y);
+        if d > 0.0 {
+            if l[j] <= -INF {
+                return Some((f64::NEG_INFINITY, y));
+            }
+            v += d * l[j];
+        } else if d < 0.0 {
+            if u[j] >= INF {
+                return Some((f64::NEG_INFINITY, y));
+            }
+            v += d * u[j];
+        }
+    }
+    Some((v, y))
+}
+
 fn banked_deadline_solve(
     lu: &mut FeralLU,
     basis: &[usize],
@@ -4936,6 +5062,7 @@ fn assemble(
         iters: pivots,
         dual,
         ray,
+        obj_bound_exit: false,
     }
 }
 
@@ -5140,6 +5267,65 @@ mod tests {
 
     fn opts() -> SimplexOptions {
         SimplexOptions::default()
+    }
+
+    /// HiGHS's `objective_bound`: twelve rows `x_i - s_i = 1` (`x_i` in [0, 10] at cost
+    /// 1, `s_i >= 0`) from the slack basis take one dual pivot each, the dual objective
+    /// rising by 1 per pivot to the optimum 12. Under a bound of 5.5 the loop stops
+    /// before the optimum and exports row duals whose box dual objective is above the
+    /// bound (a valid lower bound for any duals); under 20, or none, it solves to 12.
+    #[test]
+    fn objective_bound_stops_the_dual_loop_with_a_proving_dual() {
+        let k = 12usize;
+        let (m, n) = (k, 2 * k);
+        let mut a = vec![0.0; m * n];
+        for i in 0..k {
+            a[i * n + i] = 1.0;
+            a[i * n + k + i] = -1.0;
+        }
+        let b = vec![1.0; m];
+        let mut c = vec![1.0; k];
+        c.extend(vec![0.0; k]);
+        let l = vec![0.0; n];
+        let mut u = vec![10.0; k];
+        u.extend(vec![INF; k]);
+        let lp = LpView {
+            a: &a,
+            m,
+            n,
+            c: &c,
+            l: &l,
+            u: &u,
+        };
+        let start = Basis::from_basic(n, (k..n).collect());
+        let run = |bound: Option<f64>| {
+            let o = SimplexOptions {
+                objective_bound: bound,
+                cold_dual_start: false,
+                ..opts()
+            };
+            solve_lp_warm(&lp, &b, &start, &o)
+        };
+        let free = run(None);
+        assert_eq!(free.status, LpStatus::Optimal);
+        assert!((free.obj - 12.0).abs() <= 1e-9, "{}", free.obj);
+        assert!(!free.obj_bound_exit);
+        let above = run(Some(20.0));
+        assert_eq!(above.status, LpStatus::Optimal);
+        assert!(!above.obj_bound_exit);
+        let cut = run(Some(5.5));
+        assert!(cut.obj_bound_exit, "{cut:?}");
+        assert_eq!(cut.status, LpStatus::IterLimit);
+        assert!(cut.iters < k, "stopped before the optimum: {}", cut.iters);
+        assert_eq!(cut.dual.len(), m);
+        // b.y + sum_j min(d_j l_j, d_j u_j), d = c - A^T y: a lower bound for any y.
+        let y = &cut.dual;
+        let mut lb: f64 = b.iter().zip(y).map(|(bi, yi)| bi * yi).sum();
+        for j in 0..n {
+            let d = c[j] - (0..m).map(|i| a[i * n + j] * y[i]).sum::<f64>();
+            lb += if d >= 0.0 { d * l[j] } else { d * u[j] };
+        }
+        assert!(lb > 5.5 && lb <= 12.0 + 1e-9, "box dual objective {lb}");
     }
 
     /// The LP-level members of the HiGHS configuration (`DISCOPT_HIGHS_CONFIG`) on,

@@ -348,6 +348,14 @@ pub struct SimplexOptions {
     /// trip below `max_iter` still falls back cold. A member of the HiGHS
     /// configuration (`DISCOPT_LP_DUAL_ITER_LIMIT_EXIT`, else `DISCOPT_HIGHS_CONFIG`).
     pub dual_iter_limit_exit: bool,
+    /// HiGHS's `objective_bound` (`HEkkDual::bailoutOnDualObjective`): in a dual run
+    /// from a dual-feasible start, once the dual objective on the true costs exceeds
+    /// this value (the LP's objective, without any constant), stop with
+    /// [`LpSolve::obj_bound_exit`] set. The LP's optimum is then above it, so a branch
+    /// and bound node whose cutoff it is can be pruned without solving the LP to
+    /// optimality. The caller proves that from the exported duals (a safe bound);
+    /// the simplex's own test only decides when to stop. `None` (the default): off.
+    pub objective_bound: Option<f64>,
 }
 
 impl SimplexOptions {
@@ -406,6 +414,7 @@ impl Default for SimplexOptions {
             warm_flip_boxed: dual::warm_flip_boxed_default(),
             dual_phase1: dual::dual_phase1_default(),
             dual_iter_limit_exit: dual::dual_iter_limit_exit_default(),
+            objective_bound: None,
         }
     }
 }
@@ -445,4 +454,9 @@ pub struct LpSolve {
     /// `cᵀd < 0` along which the objective decreases without bound. Empty
     /// otherwise. Like [`Self::dual`] it is a candidate for the caller to verify.
     pub ray: Vec<f64>,
+    /// The dual loop stopped because the exact dual objective passed
+    /// [`SimplexOptions::objective_bound`] (HiGHS's `kObjectiveBound`). The status is
+    /// then [`LpStatus::IterLimit`] and `dual` holds the row duals on the true costs:
+    /// a candidate for the caller's safe bound, `x` not a primal point.
+    pub obj_bound_exit: bool,
 }

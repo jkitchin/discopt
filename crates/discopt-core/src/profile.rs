@@ -1345,6 +1345,14 @@ counters!(
     // `SimplexOptions::dual_iter_limit_exit`: a warm dual run that spent the solve's
     // whole `max_iter` returned `IterLimit` instead of a cold re-solve.
     DualIterLimitExit,
+    // `SimplexOptions::objective_bound`: exact dual-objective checks run (the loop's
+    // objective had passed the bound), and the dual runs they stopped.
+    DualObjBoundChecks,
+    DualObjBoundExit,
+    // A node LP stopped at the objective bound: proved above the cutoff by the safe
+    // bound (pruned), or not (re-solved without the bound).
+    NodeLpObjBoundProved,
+    NodeLpObjBoundRefused,
     // #2212: a start whose `col_status` and `basic_vars` disagree (a column marked
     // BASIC but unlisted, listed twice, or listed but not marked BASIC). Counted
     // apart from `DualPrepRejectShape` (which it also bumps) so a panel can show the

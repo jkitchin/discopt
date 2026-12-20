@@ -11992,6 +11992,7 @@ fn solve_milp_node_search(
                 simplex: &node_simplex,
                 sb_active,
                 inc_snapshot: tm.incumbent().map(|(_, inc)| inc),
+                prune_above: None,
                 improve_dive: improve_batch,
                 node_gmi: node_gmi_on,
                 gmi_pool: &gmi_pool,
@@ -13675,6 +13676,10 @@ struct NodeCtx<'a> {
     sb_active: bool,
     /// Incumbent value at batch start (for the strong-branch prunable check).
     inc_snapshot: Option<f64>,
+    /// The cutoff a node LP stopped at `simplex.objective_bound` must be proved
+    /// above (solve space, without `obj_const`): [`node_lp`] prunes only on a safe
+    /// bound strictly above it. `None` with no objective bound set.
+    prune_above: Option<f64>,
     /// This batch's dive slot is an improving dive (`DISCOPT_MILP_IMPROVE_DIVE`).
     improve_dive: bool,
     /// `DISCOPT_MILP_NODE_GMI` is on (the per-node slot is `solve_node`'s `gmi_slot`).
@@ -14171,6 +14176,20 @@ fn solve_node(
             out.unbounded = true;
             return out;
         }
+        // A safe bound over the box above the cutoff, with no point: the tree prunes
+        // the node on it against the incumbent.
+        NodeLpVerdict::CutoffProved { bound } => {
+            out.lp_bound = bound + ctx.obj_const;
+            out.result = NodeResult {
+                node_id: id,
+                lower_bound: bound + ctx.obj_const,
+                solution: vec![0.0; ctx.ns],
+                is_feasible: false,
+                certified_infeasible: false,
+                sentinel_is_exclusion: false,
+            };
+            return out;
+        }
     };
     #[allow(unused_mut)]
     let mut node_lp_bound = node_lp_bound;
@@ -14499,6 +14518,10 @@ enum NodeLpVerdict {
     Untrusted,
     /// The LP is unbounded.
     Unbounded,
+    /// The LP stopped at its objective bound (`SimplexOptions::objective_bound`) and
+    /// the safe bound from its duals is above the cutoff (`NodeCtx::prune_above`):
+    /// the node is pruned. No primal point.
+    CutoffProved { bound: f64 },
 }
 
 /// [`node_lp`]'s result: the solve (`x` unscaled, `dual` in the solve space), the
@@ -14660,6 +14683,43 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
         // duals instead, so it unscales its own copy at the call site.
     }
     drop(_t_node);
+    // HiGHS's `kObjectiveBound` (`HighsLpRelaxation::run`: the node is bound
+    // exceeding): the dual loop stopped once its dual objective passed the cutoff.
+    // Prune only on the safe bound from the exported duals over the node's box; when
+    // it does not clear the cutoff, solve the LP to the end without the bound.
+    if sol.obj_bound_exit {
+        let mut y = sol.dual.clone();
+        if let Some(s) = ctx.scaling {
+            s.unscale_dual(&mut y);
+        }
+        let g = (y.len() == ctx.m_w && bound_box.is_none())
+            .then(|| node_ns_bound(ctx, &y, &full_l, &full_u))
+            .flatten();
+        if let (Some(g), Some(p)) = (g, ctx.prune_above) {
+            if g > p {
+                crate::profile::incr(crate::profile::Ctr::NodeLpObjBoundProved);
+                #[cfg(test)]
+                highs_env::OBJ_BOUND_PRUNES.with(|c| c.set(c.get() + 1));
+                let rc_dual = if ctx.scaling.is_some() { y } else { Vec::new() };
+                return NodeLp {
+                    sol,
+                    rc_dual,
+                    verdict: NodeLpVerdict::CutoffProved { bound: g },
+                };
+            }
+        }
+        crate::profile::incr(crate::profile::Ctr::NodeLpObjBoundRefused);
+        let mut o = ctx.simplex.clone();
+        o.objective_bound = None;
+        let ctx2 = NodeCtx {
+            simplex: &o,
+            prune_above: None,
+            ..*ctx
+        };
+        let mut again = node_lp(&ctx2, start, &full_l, &full_u);
+        again.sol.iters += sol.iters;
+        return again;
+    }
     let sol = sol;
     let mut rc_dual: Vec<f64> = Vec::new();
     let full_l = &full_l[..];
@@ -19580,6 +19640,98 @@ mod tests {
             route_runs > 0,
             "no problem took the HiGHS-design route: the check above is vacuous"
         );
+    }
+
+    /// `DISCOPT_HIGHS_LP_OBJ_BOUND`: HiGHS's LP objective limit on the search's node
+    /// LPs changes how much of an over-cutoff node LP is solved, never the answer. Over
+    /// random packing MILPs the search reaches the same certified optimum with the
+    /// limit on as off, and the limit does prune node LPs (on the safe bound from the
+    /// duals the dual loop stopped with).
+    #[test]
+    fn lp_objective_bound_prunes_without_changing_the_optimum() {
+        let mut seed = 0x2674u64;
+        let mut rnd = |lo: i64, hi: i64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let mut prunes = 0usize;
+        for _ in 0..30 {
+            let ns = rnd(14, 22) as usize;
+            let m = rnd(8, 14) as usize;
+            let l = vec![0.0; ns];
+            let u: Vec<f64> = (0..ns).map(|_| rnd(3, 12) as f64).collect();
+            let c: Vec<f64> = (0..ns)
+                .map(|_| -(rnd(3, 19) as f64) - 0.5 * rnd(0, 1) as f64)
+                .collect();
+            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+            let mut b = Vec::new();
+            for i in 0..m {
+                for col in cols.iter_mut() {
+                    if rnd(0, 2) != 0 {
+                        col.push((i, rnd(1, 9) as f64));
+                    }
+                }
+                b.push(rnd(20, 60) as f64);
+            }
+            let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+            for i in 0..m {
+                cols.push(vec![(i, 1.0)]);
+                cf.push(0.0);
+                lf.push(0.0);
+                uf.push(INF);
+            }
+            let n = cols.len();
+            let mut cp = vec![0usize];
+            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+            for col in &cols {
+                for &(i, v) in col {
+                    rix.push(i);
+                    rvx.push(v);
+                }
+                cp.push(rix.len());
+            }
+            let csc = SparseCols::from_csc(cp, rix, rvx);
+            let o = opts(ns, (0..ns).collect());
+            let solve = |on: bool| {
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+                super::highs_env::FORCE_LP_OBJ_BOUND.with(|f| f.set(Some(on)));
+                let p0 = super::highs_env::OBJ_BOUND_PRUNES.with(|c| c.get());
+                let r = solve_milp_node_search(
+                    csc.clone(),
+                    m,
+                    n,
+                    &cf,
+                    &lf,
+                    &uf,
+                    &b,
+                    0.0,
+                    &o,
+                    None,
+                    None,
+                    None,
+                );
+                let p = super::highs_env::OBJ_BOUND_PRUNES.with(|c| c.get()) - p0;
+                super::highs_env::FORCE_LP_OBJ_BOUND.with(|f| f.set(None));
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+                (r, p)
+            };
+            let (off, p_off) = solve(false);
+            let (on, p_on) = solve(true);
+            assert_eq!(p_off, 0, "the limit is off");
+            assert_eq!(off.status, MilpStatus::Optimal);
+            assert_eq!(on.status, MilpStatus::Optimal, "{on:?}");
+            assert!(
+                (on.obj - off.obj).abs() <= 1e-6 * (1.0 + off.obj.abs()),
+                "{} vs {}",
+                on.obj,
+                off.obj
+            );
+            assert!(on.bound <= on.obj + 1e-6 * (1.0 + on.obj.abs()));
+            prunes += p_on;
+        }
+        assert!(prunes > 0, "the objective limit never pruned a node LP");
     }
 
     /// #2445 (`DISCOPT_HIGHS_DIVE_RELIABILITY_RESET`): HiGHS clears the strong-branching

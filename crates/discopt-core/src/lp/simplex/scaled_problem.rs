@@ -491,6 +491,7 @@ pub(crate) fn logical_basis_dual_csc(
         iters: w.iters,
         dual: w.dual,
         ray: w.ray,
+        obj_bound_exit: w.obj_bound_exit,
     })
 }
 
@@ -658,6 +659,7 @@ pub fn cold_dual_csc(
         iters: w.iters,
         dual: w.dual,
         ray: w.ray,
+        obj_bound_exit: w.obj_bound_exit,
     })
 }
 

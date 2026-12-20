@@ -77,6 +77,11 @@ thread_local! {
     /// Overrides `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` for this thread (#2445).
     pub(super) static FORCE_DIVE_RELIABILITY_RESET: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// Overrides `DISCOPT_HIGHS_LP_OBJ_BOUND` for this thread.
+    pub(super) static FORCE_LP_OBJ_BOUND: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Node LPs pruned at their objective bound on this thread (`super::node_lp`).
+    pub(super) static OBJ_BOUND_PRUNES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Limits and tolerances for [`run`].
@@ -1344,6 +1349,38 @@ fn node_basis_enabled() -> bool {
             }
         },
     }
+}
+
+/// `DISCOPT_HIGHS_LP_OBJ_BOUND`: HiGHS's LP objective limit on the search's node LPs
+/// (`HighsLpRelaxation::setObjectiveLimit(upper_limit)` before `evaluateNode`): the
+/// dual simplex stops once its dual objective passes the cutoff plus HiGHS's offset
+/// (`max(1000 feastol, |limit| 1e-14)`), and the node is pruned on the safe bound from
+/// the exported duals ([`super::node_lp`]); a bound that does not clear the cutoff
+/// re-solves the LP without the limit. Changes the pivot work and what a pruned node
+/// leaves behind (no LP objective, point or basis), never which nodes the cutoff
+/// prunes. Default OFF until its panel; `=1` turns it on.
+fn lp_obj_bound_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_LP_OBJ_BOUND.with(|f| f.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_LP_OBJ_BOUND") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_LP_OBJ_BOUND={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    })
+}
+
+/// HiGHS's `setObjectiveLimit` offset for a non-integral objective, over the solve-space
+/// cutoff `lim`: the dual loop stops above `lim + offset`.
+fn lp_obj_bound_offset(lim: f64) -> f64 {
+    (1000.0 * 1e-6f64).max(lim.abs() * 1e-14)
 }
 
 /// `DISCOPT_HIGHS_SYM_SB_CHILDREN`: symmetry reductions (orbital reduction,
@@ -3071,6 +3108,21 @@ impl SearchEnv for HighsEnv<'_, '_> {
         }
         let r = {
             let ctx = node_ctx!();
+            // `DISCOPT_HIGHS_LP_OBJ_BOUND`: the cutoff as the node LP's objective limit.
+            let lim = self.eval.cutoff - self.ctx.obj_const;
+            let ob_opts = (lp_obj_bound_enabled() && lim.is_finite() && lim < INF).then(|| {
+                let mut o = ctx.simplex.clone();
+                o.objective_bound = Some(lim + lp_obj_bound_offset(lim));
+                o
+            });
+            let ctx = match &ob_opts {
+                Some(o) => NodeCtx {
+                    simplex: o,
+                    prune_above: Some(lim),
+                    ..ctx
+                },
+                None => ctx,
+            };
             #[cfg(test)]
             NODE_MAX_ITER.with(|v| v.borrow_mut().push(ctx.simplex.max_iter));
             self.eval
