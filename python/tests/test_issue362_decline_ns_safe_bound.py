@@ -46,7 +46,7 @@ os.environ.setdefault("JAX_ENABLE_X64", "1")
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from conftest import LP_RESCUE_OFF, rerun_with_env, rerun_with_lp_rescue_off
+from conftest import LP_RESCUE_OFF, rerun_with_env
 
 _DATA = os.path.join(os.path.dirname(__file__), "data")
 _LP_NPZ = os.path.join(_DATA, "nvs05_node171_decline_lp.npz")
@@ -115,8 +115,29 @@ def test_default_pricing_decides_the_decline_lp_without_the_flag(monkeypatch, re
     """With the engine stages off but primal pricing skipping fixed columns (the default
     since #1953), the warm solve no longer breaks down on this LP: it is decided and
     certified with the flag disabled. Measured: safe bound 5.470728084009397 against
-    the LP optimum 5.470728084010654 (flag 0); ``None`` with ``DISCOPT_LP_PRIMAL_SKIP_FIXED=0``."""
-    if rerun_with_lp_rescue_off(request):
+    the LP optimum 5.470728084010654 (flag 0); ``None`` with ``DISCOPT_LP_PRIMAL_SKIP_FIXED=0``.
+
+    Pinned to the fixed 48-update refactorization path it was measured on: on HiGHS's
+    clock (#2705, default ON 2026-12-20) the warm solve without the engine rescues
+    returns no safe bound here, and the default (rescues on) certifies it, which
+    ``test_default_engine_certifies_the_decline_lp_on_the_clock`` pins."""
+    if rerun_with_env(request, {**LP_RESCUE_OFF, "DISCOPT_LP_REFAC_SYNTHETIC_CLOCK": "0"}):
+        return
+    monkeypatch.setenv(_FLAG, "0")
+    res = _solve_decline_lp()
+    assert res.status == "optimal"
+    assert res.safe_bound is not None and math.isfinite(res.safe_bound)
+    assert res.safe_bound <= _NODE_LP_OPT + 1e-9, (
+        f"UNSOUND: NS safe bound {res.safe_bound!r} exceeds the LP optimum {_NODE_LP_OPT}"
+    )
+    assert res.safe_bound >= 5.0, f"NS bound unexpectedly loose: {res.safe_bound!r}"
+
+
+def test_default_engine_certifies_the_decline_lp_on_the_clock(monkeypatch, request):
+    """The default engine (rescues on, HiGHS's refactorization clock) decides and
+    certifies the decline LP with the flag disabled. Measured 2026-12-20: safe bound
+    5.470728084009394 against the LP optimum 5.470728084010654."""
+    if rerun_with_env(request, {"DISCOPT_LP_REFAC_SYNTHETIC_CLOCK": "1"}):
         return
     monkeypatch.setenv(_FLAG, "0")
     res = _solve_decline_lp()
