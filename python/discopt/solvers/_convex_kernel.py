@@ -1589,9 +1589,14 @@ def _attempt_convex_solve(
     # (reformulation appends aux columns, so the original vars are a prefix), and
     # VERIFY feasibility against the pristine model — the #779 guard. Any violation
     # beyond tolerance ⇒ fall back rather than report an unsound incumbent.
-    x_dict, x_flat = _unflatten(model, inc_x)
-    if not _incumbent_is_feasible(model, x_flat):
+    # #2727: judge and REPORT the point at its integral realisation. The verifier
+    # rounds integer columns before it checks rows, so a tolerance-integral vertex
+    # used to pass with a fractional objective it cannot claim (a binary at 2^-17
+    # carrying 2^-9 of a 256*b term). The objective is the snapped point's own.
+    claimed = _claimed_incumbent(model, inc_x)
+    if claimed is None:
         return None
+    incumbent, x_dict, inc_x = claimed
 
     # #2693: re-judge the certificate on the pair actually reported, with BOTH
     # caller tolerances and the shared arithmetic (``solver._gap_criterion``,
@@ -1660,9 +1665,11 @@ def _publish_declined_incumbent(model, incumbent, inc_x) -> None:
     if inc_x.size == 0:
         return
     try:
-        x_dict, x_flat = _unflatten(model, inc_x)
-        if _incumbent_is_feasible(model, x_flat):
-            _ATTEMPT.declined_incumbent = (float(incumbent), x_dict)
+        claimed = _claimed_incumbent(model, inc_x)
+        if claimed is not None:
+            # #2727: the snapped point with its own objective, never the kernel's
+            # value at the fractional vertex.
+            _ATTEMPT.declined_incumbent = (claimed[0], claimed[1])
         else:
             logger.debug(
                 "convex kernel: a declined attempt's incumbent %.12g did not verify "
@@ -1691,6 +1698,31 @@ def _unflatten(model, inc_x):
         flat.extend(vals.tolist())
         x_dict[v.name] = vals.reshape(v.shape) if v.shape else vals.reshape(())
     return x_dict, np.asarray(flat, float)
+
+
+def _claimed_incumbent(model, inc_x):
+    """#2727: ``(objective, x_dict, structural_x)`` at the point ``inc_x`` CLAIMS.
+
+    Integer columns of the original variables are rounded (``snap_integers``, the
+    verifier's convention), the point is verified against the pristine model, and
+    the objective is evaluated there. ``None`` when the snapped point does not
+    verify or its objective cannot be evaluated. The structural vector keeps the
+    kernel's auxiliary columns after the snapped original prefix.
+    """
+    import numpy as np
+
+    from discopt.validation.feasibility import snap_integers, verify_point
+
+    inc_x = np.asarray(inc_x, float)
+    _, x_flat = _unflatten(model, inc_x)
+    x_snap = snap_integers(model, x_flat)
+    vr = verify_point(model, x_snap, with_objective=True)
+    if not vr.ok or vr.objective is None or not np.isfinite(vr.objective):
+        return None
+    struct = inc_x.copy()
+    struct[: x_snap.size] = x_snap
+    x_dict, _ = _unflatten(model, struct)
+    return float(vr.objective), x_dict, struct
 
 
 def _incumbent_is_feasible(model, x_flat, tol: float = 1e-5) -> bool:

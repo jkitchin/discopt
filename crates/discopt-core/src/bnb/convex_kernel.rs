@@ -1379,6 +1379,74 @@ impl ConvexKernelSpec {
         self.nl_rows.iter().all(|r| r.residual(x) <= oa_tol)
     }
 
+    /// `x` with every integer column rounded to its nearest integer -- the point a
+    /// tolerance-integral vertex actually CLAIMS (#2727). The objective and the
+    /// rows must be judged here, not at the fractional vertex: a binary at `2^-17`
+    /// on a `256·b` objective term carries `2^-9` of value the claim does not have.
+    fn snap_integers(&self, x: &[f64]) -> Vec<f64> {
+        x.iter()
+            .zip(self.integrality.iter())
+            .map(|(&xj, &is_int)| if is_int { xj.round() } else { xj })
+            .collect()
+    }
+
+    /// Is the snapped point `x` feasible for every row (linear `<=`, linear `=`,
+    /// convex) and inside the node box `[lo, hi]`? Linear rows use a tolerance
+    /// scaled by the row's activity; convex rows use `oa_tol` as the
+    /// tolerance-integral check does (#2727).
+    fn snapped_point_is_feasible(&self, x: &[f64], lo: &[f64], hi: &[f64], oa_tol: f64) -> bool {
+        const LIN_TOL: f64 = 1e-6;
+        let row_scale = |r: &LinRow| {
+            r.cols
+                .iter()
+                .zip(r.coeffs.iter())
+                .map(|(&c, a)| (a * x[c]).abs())
+                .fold(r.rhs.abs(), f64::max)
+                .max(1.0)
+        };
+        let act = |r: &LinRow| -> f64 {
+            r.cols
+                .iter()
+                .zip(r.coeffs.iter())
+                .map(|(&c, a)| a * x[c])
+                .sum()
+        };
+        for (j, &xj) in x.iter().enumerate() {
+            let tol = 1e-9 * (1.0 + xj.abs());
+            if xj < lo[j] - tol || xj > hi[j] + tol {
+                return false;
+            }
+        }
+        self.le_rows
+            .iter()
+            .all(|r| act(r) - r.rhs <= LIN_TOL * row_scale(r))
+            && self
+                .eq_rows
+                .iter()
+                .all(|r| (act(r) - r.rhs).abs() <= LIN_TOL * row_scale(r))
+            && self.nl_rows.iter().all(|r| r.residual(x) <= oa_tol)
+    }
+
+    /// The integer column whose value deviates most from its nearest integer,
+    /// counting deviations INSIDE `int_tol` (#2727). Used when a tolerance-integral
+    /// vertex's rounded point does not close its node: the remaining fractionality
+    /// is what the vertex's bound rests on, so it is what must be branched on.
+    /// `None` when every integer column is exactly integral.
+    fn most_deviating_integer(&self, x: &[f64]) -> Option<usize> {
+        let mut best = 0.0;
+        let mut bj = None;
+        for (j, (&is_int, &xj)) in self.integrality.iter().zip(x.iter()).enumerate() {
+            if is_int {
+                let d = (xj - xj.round()).abs();
+                if d > best {
+                    best = d;
+                    bj = Some(j);
+                }
+            }
+        }
+        bj
+    }
+
     /// The fractional integer column with the highest pseudocost score (SCIP
     /// product rule); falls back toward most-fractional for unobserved variables
     /// (their default pseudocost makes the score track fractionality). `None` if
@@ -1668,21 +1736,50 @@ impl ConvexKernelSpec {
             // Incumbent from an integer-feasible OA-tight vertex. The node's own
             // (rigorous) dual bound is a valid upper bound on this leaf and is
             // recorded so the reported bound never sits below the incumbent.
+            //
+            // #2727: the vertex is only tolerance-integral, so the incumbent is its
+            // ROUNDED point, judged (rows and objective) at that point. The node
+            // closes only when that incumbent closes the node's own bound; otherwise
+            // the bound rests on the sub-tolerance fractionality, and that column is
+            // branched on.
+            let mut branch_col: Option<usize> = None;
             if self.is_integer_feasible(&r.x, config.int_tol, config.oa_tol * 10.0) {
-                leaf_dual_sense = leaf_dual_sense.max(node_dual_sense);
-                let obj_sense = sense * self.objective(&r.x);
-                if obj_sense > inc_sense {
-                    inc_sense = obj_sense;
-                    incumbent_x = r.x.clone();
-                    if !seeded && first_inc.is_none() {
-                        first_inc = Some((node_count, start.elapsed().as_secs_f64()));
+                let Some(jdev) = self.most_deviating_integer(&r.x) else {
+                    // Exactly integral: the vertex IS its claimed point.
+                    leaf_dual_sense = leaf_dual_sense.max(node_dual_sense);
+                    let obj_sense = sense * self.objective(&r.x);
+                    if obj_sense > inc_sense {
+                        inc_sense = obj_sense;
+                        incumbent_x = r.x.clone();
+                        if !seeded && first_inc.is_none() {
+                            first_inc = Some((node_count, start.elapsed().as_secs_f64()));
+                        }
+                    }
+                    continue; // integral node → nothing to branch
+                };
+                let xr = self.snap_integers(&r.x);
+                if self.snapped_point_is_feasible(&xr, &lo, &hi, config.oa_tol * 10.0) {
+                    let obj_sense = sense * self.objective(&xr);
+                    if obj_sense > inc_sense {
+                        inc_sense = obj_sense;
+                        incumbent_x = xr;
+                        if !seeded && first_inc.is_none() {
+                            first_inc = Some((node_count, start.elapsed().as_secs_f64()));
+                        }
+                    }
+                    if node_dual_sense <= inc_sense + config.gap_tol * inc_sense.abs().max(1.0) {
+                        leaf_dual_sense = leaf_dual_sense.max(node_dual_sense);
+                        continue; // closed by its own rounded point
                     }
                 }
-                continue; // integral node → nothing to branch
+                // The rounded point violates a row or leaves this node's gap open:
+                // the bound rests on the sub-tolerance fractionality. Branch on it.
+                branch_col = Some(jdev);
             }
 
             // Branch on the highest pseudocost-score fractional integer.
-            let Some(j) = self.select_branch(&r.x, &pcosts, config.int_tol) else {
+            let Some(j) = branch_col.or_else(|| self.select_branch(&r.x, &pcosts, config.int_tol))
+            else {
                 leaf_dual_sense = leaf_dual_sense.max(node_dual_sense);
                 continue;
             };
@@ -2859,6 +2956,146 @@ mod tests {
             "bound {} vs inc {inc}",
             r.bound
         );
+    }
+
+    // ── #2727: a tolerance-integral vertex is judged at its rounded point ─────
+
+    /// `x0` continuous in `[0, xub]`, `x1` integer in `[0, kub]`, rows
+    /// `x1 − x0 ≤ e` and `x0² ≤ 30`, objective `256·x1 − (256 + 2^-10)·x0`
+    /// (negated when `!sense_max`). The LP vertex `(0, e)` with `e = 2^-17 < int_tol`
+    /// has value `256·e`; its rounded point `(0, 0)` has value 0; the true optimum
+    /// is `(1 − e, 1)` with value `2^-10 + 2^-27` (the issue's reproducer).
+    fn rounding_spec(sense_max: bool, kub: f64, xub: f64) -> ConvexKernelSpec {
+        let e = 2.0_f64.powi(-17);
+        let sgn = if sense_max { 1.0 } else { -1.0 };
+        ConvexKernelSpec {
+            n: 2,
+            c: vec![-sgn * (256.0 + 2.0_f64.powi(-10)), sgn * 256.0],
+            sense_max,
+            integrality: vec![false, true],
+            lb: vec![0.0, 0.0],
+            ub: vec![xub, kub],
+            le_rows: vec![LinRow {
+                cols: vec![1, 0],
+                coeffs: vec![1.0, -1.0],
+                rhs: e,
+            }],
+            eq_rows: vec![],
+            nl_rows: vec![ConvexRow {
+                lin: Affine::default(),
+                terms: vec![CompositeTerm {
+                    coeff: 1.0,
+                    func: ConvexFunc::Sqr,
+                    arg: Affine {
+                        cols: vec![0],
+                        coeffs: vec![1.0],
+                        cst: 0.0,
+                    },
+                    scale: None,
+                }],
+                rhs: 30.0,
+            }],
+        }
+    }
+
+    fn assert_rounded_certificate(spec: &ConvexKernelSpec) {
+        let e = 2.0_f64.powi(-17);
+        // Value of 256·k − (256+2^-10)·x at the optimum k = 1, x = 1 − e.
+        let truth = 256.0 * e - 2.0_f64.powi(-10) * (1.0 - e);
+        let sgn = if spec.sense_max { 1.0 } else { -1.0 };
+        let r = spec.solve_tree(&ConvexTreeConfig::default(), &opts());
+        assert_eq!(r.status, ConvexTreeStatus::Optimal, "status {:?}", r.status);
+        let inc = r.incumbent.expect("incumbent");
+        let k = r.incumbent_x[1];
+        assert_eq!(
+            k,
+            k.round(),
+            "returned integer coordinate {k} is fractional"
+        );
+        assert!(
+            (inc - spec.objective(&r.incumbent_x)).abs() <= 1e-12,
+            "objective {inc} is not the value of the returned point"
+        );
+        assert!(
+            (sgn * inc - truth).abs() < 1e-8,
+            "incumbent {} != true optimum {truth}",
+            sgn * inc
+        );
+        assert!(sgn * r.bound >= truth - 1e-9, "unsound bound {}", r.bound);
+    }
+
+    #[test]
+    fn tree_judges_a_tolerance_integral_vertex_at_its_rounded_point_max() {
+        assert_rounded_certificate(&rounding_spec(true, 1.0, 1.0));
+    }
+
+    #[test]
+    fn tree_judges_a_tolerance_integral_vertex_at_its_rounded_point_min() {
+        assert_rounded_certificate(&rounding_spec(false, 1.0, 1.0));
+    }
+
+    #[test]
+    fn tree_judges_a_tolerance_integral_vertex_at_its_rounded_point_general_int() {
+        assert_rounded_certificate(&rounding_spec(true, 5.0, 5.0));
+    }
+
+    /// Rounding UP violates a row that FBBT cannot see through:
+    /// `max 256·b + x1 + x2  s.t.  b ≤ x1 + x2,  x1 + x2 ≤ 1 − e,  x1, x2 ∈ [0, ½]`,
+    /// `x1² ≤ 2`. FBBT on `b ≤ x1 + x2` alone only gives `b ≤ 1`, so the LP vertex
+    /// has `b = 1 − e` (within `int_tol`), and `b = 1` violates the first row. The
+    /// claimable optimum has `b = 0`, value `1 − e`.
+    #[test]
+    fn tree_rejects_a_rounded_point_that_violates_a_row() {
+        let e = 2.0_f64.powi(-17);
+        let spec = ConvexKernelSpec {
+            n: 3,
+            c: vec![1.0, 1.0, 256.0],
+            sense_max: true,
+            integrality: vec![false, false, true],
+            lb: vec![0.0, 0.0, 0.0],
+            ub: vec![0.5, 0.5, 1.0],
+            le_rows: vec![
+                LinRow {
+                    cols: vec![2, 0, 1],
+                    coeffs: vec![1.0, -1.0, -1.0],
+                    rhs: 0.0,
+                },
+                LinRow {
+                    cols: vec![0, 1],
+                    coeffs: vec![1.0, 1.0],
+                    rhs: 1.0 - e,
+                },
+            ],
+            eq_rows: vec![],
+            nl_rows: vec![ConvexRow {
+                lin: Affine::default(),
+                terms: vec![CompositeTerm {
+                    coeff: 1.0,
+                    func: ConvexFunc::Sqr,
+                    arg: Affine {
+                        cols: vec![0],
+                        coeffs: vec![1.0],
+                        cst: 0.0,
+                    },
+                    scale: None,
+                }],
+                rhs: 2.0,
+            }],
+        };
+        let r = spec.solve_tree(&ConvexTreeConfig::default(), &opts());
+        assert_eq!(r.status, ConvexTreeStatus::Optimal, "status {:?}", r.status);
+        let inc = r.incumbent.expect("incumbent");
+        assert_eq!(
+            r.incumbent_x[2], 0.0,
+            "b must be 0, got {}",
+            r.incumbent_x[2]
+        );
+        assert!(
+            (inc - (1.0 - e)).abs() < 1e-8,
+            "incumbent {inc} != {}",
+            1.0 - e
+        );
+        assert!(r.bound >= 1.0 - e - 1e-9, "unsound bound {}", r.bound);
     }
 
     /// K2c: the tree certifies a small convex MINLP.
