@@ -207,3 +207,48 @@ def test_seam_arm_requires_the_rust_std_engine_on_the_verified_route(panel):
             panel.check_route("inst", "S", {**row, **bad})
     with pytest.raises(RuntimeError):  # H must not carry the Rust engine env
         panel.check_route("inst", "H", {**row, "route": "highs"})
+
+
+def test_arm_env_parses_a_derived_arm_and_refuses_malformed_specs(panel):
+    """#2700: ``--arm-env`` derives an arm from a base route plus env vars, so a flag ON vs
+    OFF A/B is one interleaved panel. Anything ambiguous is refused, never guessed."""
+    got = panel.parse_arm_env(["RN=R:DISCOPT_HIGHS_NODE_BASIS=1;DISCOPT_X=0"])
+    assert got == {"RN": ("R", {"DISCOPT_HIGHS_NODE_BASIS": "1", "DISCOPT_X": "0"})}
+    for bad in [
+        "RN",  # no base
+        "RN=R",  # no assignment
+        "RN=Q:A=1",  # unknown base
+        "R=R:A=1",  # shadows a built-in arm
+        "H0=R:A=1",
+        "RN=R:A",  # not VAR=VAL
+        "RN=R:DISCOPT_LP_MILP_BACKEND=highs",  # would contradict the base's route
+    ]:
+        with pytest.raises(SystemExit):
+            panel.parse_arm_env([bad])
+    with pytest.raises(SystemExit, match="taken"):
+        panel.parse_arm_env(["RN=R:A=1", "RN=H:A=1"])
+
+
+def test_derived_arm_runs_its_base_route_with_its_env(panel, monkeypatch):
+    seen = {}
+
+    class _P:
+        returncode = 0
+        stdout = 'RESULT {"route": "rust", "env_backend": "rust", "status": "optimal"}\n'
+        stderr = ""
+
+    def fake_run(cmd, env, **k):
+        seen["cmd"], seen["env"] = cmd, env
+        return _P()
+
+    monkeypatch.setattr(panel.subprocess, "run", fake_run)
+    monkeypatch.setitem(panel.DERIVED, "RN", ("R", {"DISCOPT_HIGHS_NODE_BASIS": "1"}))
+    a = type("A", (), {"time_limit": 1.0, "gap": 1e-4, "max_nodes": 10})()
+    res = panel._run_sub("x.mps", "RN", a)
+    assert seen["env"]["DISCOPT_HIGHS_NODE_BASIS"] == "1"
+    assert seen["env"]["DISCOPT_LP_MILP_BACKEND"] == "rust"
+    assert seen["cmd"][3:5] == ["x.mps", "R"]  # the worker runs the base arm
+    assert res["arm_env"] == {"DISCOPT_HIGHS_NODE_BASIS": "1"}
+    panel.check_route("inst", "RN", res)  # checked against R's route
+    with pytest.raises(RuntimeError, match="expects route"):
+        panel.check_route("inst", "RN", _row("highs", "highs"))
