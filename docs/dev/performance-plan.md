@@ -24780,3 +24780,40 @@ measured difference there is strong-branching volume and restarts (HiGHS restart
 times on mik-250-20-75-1, the port once), not the root bound (R -50,675.5 vs H -50,655.9
 after the root, 2 % of the root gap). Commands: `miplib_panel.py run` as above; replay and
 trace scripts in the session scratchpad.
+
+**The restart round cap, and what it rules out (2026-12-20, same session).** The port caps
+a restarted root's separation at `TOP_ROOT_SEPA_ROUNDS` (HiGHS: `maxSepaRounds =
+min(maxSepaRounds, nseparounds)` before a root restart). HiGHS's `nseparounds` counts every
+root round, the extra rounds after root RENS included. The port stores `round + 1` of the
+*last* pass, so on mik-250-20-75-1 a first root of 25 rounds followed by 3 rounds after
+RENS capped the restarted root at 3, and that root ended *weaker* than the first (-50,956
+against -50,675). Counting every round, as HiGHS does:
+
+- mik-250-20-75-1: the port now restarts twice (HiGHS: three times; the third is HiGHS's
+  restart before separation, falsified above), and the last root bound is -50,517
+  against HiGHS's -50,509. Yet the tree is still 6,000-12,000 nodes (HiGHS 461-734). So
+  the mik gap is **not** the root bound or the restart count: with both matched, the
+  tree is still an order of magnitude larger. That retracts the last paragraph's
+  "strong-branching volume and restarts" to "the in-tree search". The SB counter on
+  that run shows why SB is idle: 1,655 SB iterations, all in the first ~1,100 branchings,
+  then none for the remaining ~2,900 although each node had 22-43 unreliable candidates
+  and used 5 % of the SB budget. That is the never-cleared `reliableatnode` that
+  `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` addresses.
+- MIPLIB-38, R only, 3 x 20 s, against the FJ panel above: certified **102 -> 99**, total
+  wall 594 -> 658 s, geomean R/H 1.174 -> 1.186 (33 both-certify). It certifies
+  neos-911970 3/3 (423 nodes, 13.8 s; one of the issue's named losses) and loses
+  mik-250-20-75-1 and -3.
+- With `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET=1` and `DISCOPT_HIGHS_RESTART_INCUMBENT=1`
+  added (all three are HiGHS behaviour, so bar 2(a) would let a neutral result graduate):
+  certified **100**, total wall 677 s, geomean 1.274. Nodes fall on most rows
+  (mik-250-20-75-1 8,377 -> 3,208, -2 1,884 -> 156, p0201 118 -> 22, dcmulti 12 -> 2), but
+  wall rises on most of them (dcmulti 2.59 -> 4.91 s, neos-3610040-iskar 4.97 -> 11.21 s,
+  mik-250-20-75-3 certified -> not): the longer restarted roots and the SB volume cost
+  more than the smaller trees save. Harmful, not shipped. The deviation stays, with a
+  comment at the counter pointing here.
+
+So signature 1 is a per-node-cost problem as much as a tree-size one: the faithful
+components shrink the port's trees towards HiGHS's, and the port then pays more per round
+and per SB probe than HiGHS does. The next measurement for #2700 is the cost of one root
+separation round and one SB probe, R vs HiGHS, on dcmulti and mik-250-20-75-2 (where
+nodes match within 2x and wall does not).

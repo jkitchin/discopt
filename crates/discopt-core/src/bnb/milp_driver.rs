@@ -10124,6 +10124,14 @@ fn solve_milp_node_search(
                     }
                 }
                 crate::profile::incr(crate::profile::Ctr::RootCutRounds);
+                // A known deviation from HiGHS, kept on measurement (#2700,
+                // performance-plan §182): HiGHS's `nseparounds` counts every root round,
+                // the rounds after root RENS included, while this keeps the last pass's
+                // count, so a 25-round first root followed by 3 rounds after RENS caps a
+                // restarted root at 3. Counting every round, as HiGHS does, was measured
+                // harmful on MIPLIB-38 (Rust route, 3 x 20 s: 102 -> 99 certified, total
+                // wall 594 -> 658 s), although it lifts mik-250-20-75-1's last root bound
+                // from -50956 to -50517 (HiGHS: -50509).
                 if milp_depth == 0 && !in_sub_mip() {
                     TOP_ROOT_SEPA_ROUNDS.with(|r| r.set(round + 1));
                 }
