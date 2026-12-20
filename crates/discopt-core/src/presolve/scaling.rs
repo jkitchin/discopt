@@ -80,6 +80,7 @@
 
 use super::polynomial::{
     try_linear_terms_budgeted, try_polynomial_budgeted, LinearTerms, PolyBudget, PolyBudgetedError,
+    PolySpent,
 };
 use crate::expr::{index_spec_collect_flat, ExprId, ExprNode, IndexSpec, ModelRepr};
 
@@ -171,6 +172,21 @@ fn flat_column(model: &ModelRepr, leaf: ExprId) -> Option<usize> {
 /// Compute equilibration factors. Pure function; does not mutate the
 /// model. Returns the factors and a `ScalingStats` summary.
 pub fn compute_equilibration(model: &ModelRepr) -> (ScalingFactors, ScalingStats) {
+    let arena_len = model.arena.len() as u64;
+    let row_linear = LINEAR_ARENA_FACTOR
+        .saturating_mul(arena_len)
+        .saturating_add(LINEAR_BASE);
+    equilibration_impl(model, row_linear, true)
+}
+
+/// [`compute_equilibration`] with its per-row linear allowance given and the
+/// linear-row fast path switchable (#2706), so a test can compare the fast path
+/// with the general expansion at a budget small enough to bind.
+fn equilibration_impl(
+    model: &ModelRepr,
+    row_linear: u64,
+    fast_path: bool,
+) -> (ScalingFactors, ScalingStats) {
     let n_rows = model.constraints.len();
     // Columns are *flat* scalar variables (`VarInfo::offset + element`), not
     // variable blocks. Keying by block pooled every element of a vector
@@ -190,10 +206,6 @@ pub fn compute_equilibration(model: &ModelRepr) -> (ScalingFactors, ScalingStats
     let mut col_has_entry = vec![false; n_cols];
     let mut stats = ScalingStats::default();
 
-    let arena_len = model.arena.len() as u64;
-    let row_linear = LINEAR_ARENA_FACTOR
-        .saturating_mul(arena_len)
-        .saturating_add(LINEAR_BASE);
     let mut pass_linear = row_linear.saturating_mul(4);
     let mut pass_expansion = MODEL_EXPANSION_BUDGET;
     let mut entries: Vec<(usize, f64)> = Vec::new();
@@ -206,7 +218,11 @@ pub fn compute_equilibration(model: &ModelRepr) -> (ScalingFactors, ScalingStats
         // #2684: the linear-row fast path first. Within its class it returns the
         // same terms and spends the same units as the general expansion; outside
         // it, the general expansion runs with the original budget.
-        let (fast, fast_spent) = try_linear_terms_budgeted(&model.arena, c.body, budget);
+        let (fast, fast_spent) = if fast_path {
+            try_linear_terms_budgeted(&model.arena, c.body, budget)
+        } else {
+            (LinearTerms::Unsupported, PolySpent::default())
+        };
         entries.clear();
         match fast {
             LinearTerms::Terms(terms) => {
@@ -870,5 +886,202 @@ mod tests {
         assert_eq!(st.rows_over_budget, 0);
         assert_eq!(st.linear_rows_sampled, 1);
         assert!((f.row_scales[0] - 1.0 / 3.0).abs() < 1e-12);
+    }
+
+    /// #2706: the linear-row fast path (`try_linear_terms_budgeted`, #2684) gives
+    /// bit-identical factors and stats to the general polynomial walk, on random rows that mix qualifying
+    /// terms with ones that force the walk (non-linear terms, repeated leaves,
+    /// non-`SumOver` bodies), special coefficients (0, -0, NaN, inf, below the
+    /// 1e-15 floor), and per-row allowances small enough that the row and pass
+    /// budgets bind. Asserts the fast path was taken, declined, and that rows
+    /// went over budget, so the comparison covers each branch.
+    #[test]
+    fn flat_linear_fast_path_matches_polynomial_walk() {
+        let mut state: u64 = 0x2706_2706_2706_2706;
+        let mut rnd = move |m: u64| -> u64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        let specials = [
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            -f64::INFINITY,
+            1e-16,
+            1e-15,
+        ];
+        let (mut compared, mut taken, mut declined, mut over) = (0usize, 0usize, 0usize, 0usize);
+        for trial in 0..120 {
+            let mut arena = ExprArena::new();
+            let n = 1 + rnd(12) as usize;
+            let x = arena.add(ExprNode::Variable {
+                name: "x".into(),
+                index: 0,
+                size: n,
+                shape: vec![n],
+            });
+            let y = scalar_var(&mut arena, "y", 1);
+            let z = scalar_var(&mut arena, "z", 2);
+            let mut constraints = Vec::new();
+            for _ in 0..(1 + rnd(8)) {
+                let mut terms = Vec::new();
+                for _ in 0..(1 + rnd(14)) {
+                    let leaf = match rnd(5) {
+                        0 => y,
+                        1 => z,
+                        _ => arena.add(ExprNode::Index {
+                            base: x,
+                            index: crate::expr::IndexSpec::Scalar(rnd(n as u64) as usize),
+                        }),
+                    };
+                    let c = if rnd(6) == 0 {
+                        specials[rnd(specials.len() as u64) as usize]
+                    } else {
+                        (rnd(2000) as f64 - 1000.0) * 10f64.powi(rnd(9) as i32 - 4)
+                    };
+                    let cn = arena.add(ExprNode::Constant(c));
+                    let t = match rnd(20) {
+                        0..=9 => arena.add(ExprNode::BinaryOp {
+                            op: BinOp::Mul,
+                            left: cn,
+                            right: leaf,
+                        }),
+                        10..=12 => arena.add(ExprNode::BinaryOp {
+                            op: BinOp::Mul,
+                            left: leaf,
+                            right: cn,
+                        }),
+                        13..=15 => leaf,
+                        16 => cn,
+                        17 => arena.add(ExprNode::UnaryOp {
+                            op: crate::expr::UnOp::Neg,
+                            operand: leaf,
+                        }),
+                        18 => arena.add(ExprNode::BinaryOp {
+                            op: BinOp::Mul,
+                            left: leaf,
+                            right: y,
+                        }),
+                        _ => x,
+                    };
+                    terms.push(t);
+                }
+                let body = if rnd(10) == 0 {
+                    terms
+                        .iter()
+                        .copied()
+                        .reduce(|a, b| add(&mut arena, a, b))
+                        .unwrap()
+                } else {
+                    arena.add(ExprNode::SumOver { terms })
+                };
+                constraints.push(ConstraintRepr {
+                    body,
+                    sense: ConstraintSense::Le,
+                    rhs: 1.0,
+                    name: None,
+                });
+            }
+            let model = ModelRepr {
+                arena,
+                objective: y,
+                objective_sense: ObjectiveSense::Minimize,
+                constraints,
+                variables: vec![
+                    VarInfo {
+                        name: "x".into(),
+                        var_type: VarType::Continuous,
+                        offset: 0,
+                        size: n,
+                        shape: vec![n],
+                        lb: vec![0.0; n],
+                        ub: vec![1.0; n],
+                    },
+                    vinfo("y", n),
+                    vinfo("z", n + 1),
+                ],
+                n_vars: n + 2,
+            };
+            let unlimited = PolyBudget {
+                linear: u64::MAX / 8,
+                expansion: u64::MAX / 8,
+            };
+            for c in &model.constraints {
+                match try_linear_terms_budgeted(&model.arena, c.body, unlimited).0 {
+                    LinearTerms::Terms(_) => taken += 1,
+                    LinearTerms::Unsupported => declined += 1,
+                    LinearTerms::BudgetExhausted => unreachable!("unlimited budget"),
+                }
+            }
+            let row_linear = match trial % 4 {
+                0 => u64::MAX / 8,
+                1 => 4 + rnd(40),
+                2 => 20 + rnd(60),
+                _ => 60 + rnd(200),
+            };
+            let (ff, fs) = equilibration_impl(&model, row_linear, true);
+            let (sf, ss) = equilibration_impl(&model, row_linear, false);
+            let bits = |v: &[f64]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&ff.row_scales), bits(&sf.row_scales), "trial {trial}");
+            assert_eq!(bits(&ff.col_scales), bits(&sf.col_scales), "trial {trial}");
+            assert_eq!(
+                fs.linear_rows_sampled, ss.linear_rows_sampled,
+                "trial {trial}"
+            );
+            assert_eq!(
+                fs.worst_row_dynamic_range.to_bits(),
+                ss.worst_row_dynamic_range.to_bits(),
+                "trial {trial}"
+            );
+            assert_eq!(
+                fs.worst_col_dynamic_range.to_bits(),
+                ss.worst_col_dynamic_range.to_bits(),
+                "trial {trial}"
+            );
+            assert_eq!(fs.worst_row_index, ss.worst_row_index, "trial {trial}");
+            assert_eq!(fs.worst_col_index, ss.worst_col_index, "trial {trial}");
+            assert_eq!(fs.rows_over_budget, ss.rows_over_budget, "trial {trial}");
+            over += ss.rows_over_budget;
+            compared += 1;
+        }
+        eprintln!("compared={compared} taken={taken} declined={declined} over_budget={over}");
+        assert_eq!(compared, 120);
+        assert!(
+            taken > 100 && declined > 100 && over > 20,
+            "{taken} {declined} {over}"
+        );
+    }
+
+    /// The walk drops a NaN coefficient (`canonicalise` keeps `|c| > 0`), so a
+    /// row whose only coefficient is NaN samples nothing on either path.
+    #[test]
+    fn flat_linear_fast_path_drops_nan_row() {
+        let mut arena = ExprArena::new();
+        let y = scalar_var(&mut arena, "y", 0);
+        let t = lin(&mut arena, f64::NAN, y);
+        let u = lin(&mut arena, 2.0, y);
+        let nan_row = arena.add(ExprNode::SumOver { terms: vec![t] });
+        let ok_row = arena.add(ExprNode::SumOver { terms: vec![u] });
+        let row = |body| ConstraintRepr {
+            body,
+            sense: ConstraintSense::Le,
+            rhs: 1.0,
+            name: None,
+        };
+        let model = ModelRepr {
+            arena,
+            objective: y,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![row(nan_row), row(ok_row)],
+            variables: vec![vinfo("y", 0)],
+            n_vars: 1,
+        };
+        let (_, fast) = equilibration_impl(&model, u64::MAX / 8, true);
+        let (_, walk) = equilibration_impl(&model, u64::MAX / 8, false);
+        assert_eq!(walk.linear_rows_sampled, 1);
+        assert_eq!(fast.linear_rows_sampled, walk.linear_rows_sampled);
     }
 }
