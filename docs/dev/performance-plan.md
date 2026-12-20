@@ -24632,3 +24632,27 @@ the back-solve 131 ms, 8.9 M `findNonzero` splays.
 chimera_mis-01 at one node (8.6 s single thread); ours does not. That, not the root, is the
 remaining gap for the chimera rows. The cap needs its population panel (MIPLIB-38) before
 it can default ON.
+
+**Retraction (2026-12-20): the post-root gap is the cap, not the search.** The paragraph
+above is wrong for the Rust engine with the cap on. `chimera_mis-01` (captured MILP,
+`solve_milp_csc_py`, 120 s, main `7250a52`): cap ON proves -389.4 optimal (the HiGHS
+optimum) in 3 nodes in 33-41 s in 4 of 5 runs and in 2,232 nodes in 65-69 s in the other
+(wall-clock heuristic budgets: in the slow mode the depth-1 RENS sub-MIP runs nested
+sub-MIPs); cap OFF ends at 120 s unsolved, 1,642 nodes, bound -466.8. The 3-node runs:
+root 9.4 s, then 16 sub-MIPs with 4,413 node LPs (27.6 s of LP). HiGHS spends 12,652
+heuristic LP iterations in one sub-MIP; ours spend about 160,000 simplex pivots in all of
+them. `chimera_k64ising-02` closes in 4 nodes either way. `DISCOPT_HIGHS_LURKING_REDCOST`
+and `DISCOPT_HIGHS_ROOT_RC_CUTOFF` on top of the cap (60 s, 4 jobs): the cutoff alone
+changes nothing; lurking makes `chimera_mis-01` worse (197 vs 104 root cut rows, unsolved
+at 60 s).
+
+**The cap's §5 panel fails bar 2: it stays OFF.** `d2_flag_panel.py --flag
+DISCOPT_MILP_ROOT_SEPA_CAP --fired RootSepaCapApplied`, MIPLIB-38 (the M members' files were
+not in the checkout), 3 reps, 20 s, Rust route: bar 1 passes (0 problems, 228 checks, fired
+309 ON / 0 OFF); bar 1b fails (`enlight_hard` bound 37 -> 28, `gsvm2rl3` 0.337 -> 0.231,
+lost in every rep); certified 102 -> 96; nodes on the 32 always-certified rows 18,626 ->
+21,059; median primal gap on the 6 open rows 1.5e-9 -> 0.0069. In-repo corpus plus the 13
+MINLPLib MILPs on the Rust engine at 20 s: 0 problems, 166 checks, certified 60 -> 61. The
+round count is HiGHS's, but our rounds close less per round, so the count stops ours short.
+What remains for #2674: per-round separation strength on the `enlight`/`gsvm` class (so the
+cap stops harming it), and the sub-MIP cost after the root (about 10x HiGHS's LP work).

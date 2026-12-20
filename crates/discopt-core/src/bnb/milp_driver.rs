@@ -4190,7 +4190,14 @@ fn root_gap_exit_enabled() -> bool {
 /// loop ran to the caller's `cut_rounds` (150): on `chimera_mis-01` the root added
 /// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
 /// at its cap of 87, reaching the same bound (-489) at round 87.
-/// Default OFF until its §5 panel; garbage is refused.
+/// Kept default OFF as a documented opt-in: its §5 panel (MIPLIB-38, 3 reps, 20 s,
+/// 2026-12-20, performance-plan section 180) was cert-clean but harmful, certified
+/// 102 -> 96 with `enlight_hard` and `gsvm2rl3` lost in every rep (bound 37 -> 28 and
+/// 0.337 -> 0.231 at 20 s). Our rounds close less per round than HiGHS's, so HiGHS's
+/// round count stops ours short; on chimera_mis-01 (Rust engine) it is decisive the
+/// other way (3 nodes vs unsolved at 120 s). What would make it the default: a re-run
+/// of the same panel passing both bars once per-round separation strength matches
+/// HiGHS's. Garbage is refused.
 fn root_sepa_cap_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_ROOT_SEPA_CAP") {
         Err(_) => false,
