@@ -24923,3 +24923,88 @@ auto-route's pre-work (`_exact_binary_multilinear_milp`'s reformulation, then
 `classify_nonlinear_terms`) runs about 5 s with no deadline inside it; its only guard
 (`_budget_spent_result`) is before it. A time-limit adherence defect in that route, not a
 first-point one.
+
+## 184. #2595: the concurrent LP dive in its own process (2026-12-20)
+
+Section 183.4 left one cost of the concurrent dive standing: the dive and the
+heuristics-first phase share one interpreter, so each slows the other. Measured on
+`22551aa`, 4 vCPUs, one solve at a time unless stated. Scripts and run data in the session
+scratchpad, not committed.
+
+### 184.1 Entry experiment, and its retraction
+
+Hypothesis: the dive's front end (spec, OBBT) and the phase are slowed by the shared GIL,
+and a dive in its own process gets more gastrans582 points. Experiment: on the 10
+gastrans582 instances of #2595, 30 s, 2 reps, a solve with the dive off
+(`DISCOPT_HEUR_LP_DIVE=off`) and `lp_dive` with the concurrent settings (3 OBBT threads,
+OBBT share 0.5, 4 s per completion) in a second process started at the same time, with a
+25.5 s budget (the concurrent dive's 0.85 of the limit). Kill criterion: no more points
+than the default solve.
+
+Result: points on 13 of 20 runs (either process), against 7 of 20 for the default solve
+run just before it. The dive process alone found cold13_95, mild11, mild11_95, warm15 and
+warm15_95 in both reps, at 18.4-20.3 s; its import and parse took 0.32-0.35 s.
+
+**Retracted as evidence of an effect.** The interleaved panel of the built change (184.3)
+ran the unchanged thread code again and it found 13 of 20, not 7. The 7 of 20 was spread,
+so the entry experiment did not separate the change from noise; the panels below are what
+the change rests on.
+
+### 184.2 Change: `DISCOPT_LP_DIVE_PROCESS`
+
+`_ProcessLpDive` (default ON; `=0` keeps `_ConcurrentLpDive`) pickles the model and the
+ambient `SolverTuning` at the phase's start, writes them as a job file, and starts
+`sys.executable -c` with the parent's `sys.path` (the pattern of `_iis_milp`'s portfolio
+members). The child checks it imported the parent's discopt, runs `_lp_dive_scoped` to the
+solve's wall-clock deadline, and writes `(kind, out, outcome counts, log records)` whole
+and renames it into place. The parent re-emits the child's `discopt` log records, adds its
+outcome counts to `HEUR_FIRST_STATS`, and re-verifies the point on the declared model, as
+before. `cancel` kills the child; `result` waits to the dive's deadline plus 1 s, then
+kills it; a child that exits without a result is logged at WARNING with its stderr's
+tail. The child exits when its stdin reaches EOF (the parent died). A `from_nl` model
+pickles with its parse detached (`_DetachedNlRepr`); the dive does not need the parse.
+Pickling the gastrans582 model takes 0.04 s (1 MB), against 0.17 s for the clone the
+thread dive made.
+
+Falls back to the thread on Windows, in a frozen interpreter, for a model or tuning that
+does not pickle, and when `Popen` raises `OSError`. The GIL handoff (section 183.2) is
+taken only by the thread.
+
+Mechanism, one run each on cold17_95: as a thread, 1219 OBBT LPs in 8.2 s and 23 nodes
+(search exhausted at 15.5 s); as a process, 1520 OBBT LPs in 9.4 s and 76 nodes (time
+limit at 21.7 s). The dive does more in its own process. On this instance that cost a
+point: with the thread the dive ended early and the phase's `oa_rounding` found the point
+at 15.4 s; with the process the phase found none.
+
+### 184.3 Panels (30 s, arms interleaved, every point verified)
+
+gastrans582 x 10, 2 reps (`verify_point` on a fresh parse): ON 13, OFF 13 of 20.
+
+Graduation panel (`flag_onoff_corpus_panel.py --flag DISCOPT_LP_DIVE_PROCESS`, in-repo
+corpus plus the 10 gastrans582 instances and #2492's deb8, gams02, transswitch0039r,
+nuclear14a/14b/25a, crudeoil_li05; 91 instances x 2 reps, 2 jobs, load 3-7): 0 errors,
+311 incumbent checks; certified 126 -> 128 (+gastrans582_mild11, +warm15, +warm31_95;
+-warm15_95, a point in 2 of 2 OFF and 1 of 2 ON); points 154 -> 157 (also deb8 1 -> 2,
+nuclear14a 0 -> 1, gams02 2 -> 1); total wall 2121 vs 2101 s; both-certified wall
+geometric ratio ON/OFF 1.014 (sd of log 0.109, n 125). The two rows the panel flags are
+gams02's OFF incumbent on row 864 (the absolute 1e-5 check on terms of 4.5e7, section
+183.2) and the warm15_95 certificate above. No bound past a reference.
+
+Pooled over both panels, gastrans582: ON 21 of 40, OFF 19 of 40. Per instance OFF/ON:
+cold13_95 4/4, cold17_95 2/0, cool12 0/0, cool14_95 0/0, freezing30_95 0/1, mild11 3/4,
+mild11_95 3/3, warm15 1/3, warm15_95 4/3, warm31_95 2/3.
+
+Verdict: cert-clean, not harmful, slightly positive on both classes it reaches, within
+the spread. Graduated default ON: it is a schedule change, not solver math, and it removes
+the shared interpreter that section 183.4 left as #2492's remaining cost (deb8 needed the
+dive off). Audit row added.
+
+### 184.4 Where #2595 stands
+
+Not closed. The process dive does not move the gap: cool12 and cool14_95 had no point in
+any of 40 runs per arm, and cold17_95 and freezing30_95 are at 0-2 of 4. Ruled out this
+round: the shared interpreter as the cause. What 175.5 left untested still is: the main
+tree reaching integral nodes within 30 s (SCIP's points come from its sub-NLP at nodes 7-23
+of an ordinary tree, and from ALNS/RENS on cool12, MPEC on cool14_95, section 165.2). The
+issue's done-means 1 (a refuter node under about 15 ms; at 18-20 ms on the presolved spec,
+section 165.1) and 2 (the cool14_95 branching comparison) are open.
