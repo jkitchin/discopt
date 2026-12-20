@@ -24848,3 +24848,42 @@ change it: a node bound for this class (exact-zero reduced costs on open columns
 projection that puts the linking columns in the exactly solved block instead of freezing
 their rows), measured on swath1 at intervals 48/64 and with the clock, then the population
 panel again.
+
+**The fix: a basis-guided retry of the projection (`DISCOPT_NS_PROJECT_BASIS`, graduated
+2026-12-20).** When the #2115 projection fails `Singular`, the node ladder retries it with
+the node LP's final basis as a guide (`project_dual_closed_basic`):
+
+- step A (zeroing a single-entry row) and row freezing apply only to *basic* columns, so a
+  nonbasic degenerate slack no longer freezes a row the linking columns need;
+- the block is eliminated basic columns first, and a dependent column is deferred rather
+  than failing the solve;
+- a deferred column is claimed exactly zero only when it is an exact integer combination
+  of the solved ones (cost included) on every row where the enclosed dual can be nonzero.
+  The check is exact over the dyadic rationals (every f64 is odd * 2^e; the sums run in
+  `i128`, and a sum too wide for that is refused), which is needed because swath1's
+  working matrix is row-scaled by powers of two (entries +-0.0625).
+
+The basis only chooses; soundness does not depend on it. Every zero is exact and the
+enclosure is Rump-verified as before. New counters: `NodeNsProjectBasis{Try,Rescue}`.
+
+swath1 at 60 s, Rust engine, with the retry:
+
+| arm | before | after |
+|---|---|---|
+| interval 64 | feasible 348.20, abstains 1,724 | optimal, 571 nodes, abstains 10 (retry 368 tries, 345 rescues) |
+| 48 + clock | feasible 355.38, abstains 1,404 | optimal, 412 nodes, abstains 0 (210 / 210) |
+
+Graduation panel, OFF vs ON (`flag_onoff_corpus_panel.py`, and
+`issue2115_graduation_panel.py` for the #2115 class with counters, `pyscipopt` blocked):
+
+| panel | soundness | effect |
+|---|---|---|
+| MINLP corpus, 74, 20 s | 0 problems, 140 incumbent checks | certified 59 -> 60 (tspn10: run-to-run, see above); wall geomean 0.96 |
+| MIPLIB-38, Rust engine, 20 s | 0 problems, 76 checks | certified 32 -> 32; wall geomean 1.00 |
+| MIPLIB population, 112, Rust engine, 20 s | 0 problems, 178 checks | certified 21 -> 21; swath1 768 -> 463 nodes; differing final bounds better/worse 15/4; wall geomean 1.00 |
+| #2115 class, 17, 60 s | 194 checks, 0 violations | certified 11 -> 11; fired 63 times on 7 instances; final bound tighter on all 5 of them that ended uncertified (fo7, fo7_2, fo8, o7, o7_2), looser on none where it ran; wall where it fired 312.8 -> 312.4 s |
+
+The one population row that looked worse, neos-1067731 (an incumbent OFF, none ON at
+20 s), is timing: the retry never runs there (`NodeNsProjectBasisTry` 0 in both arms) and
+at 40 s both arms find one. Cert-clean on every panel and helpful where it runs: graduated
+default ON, `=0` restores the legacy ladder exactly.

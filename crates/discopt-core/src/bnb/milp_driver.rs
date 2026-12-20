@@ -6358,14 +6358,19 @@ fn ns_project_enabled() -> bool {
 /// retry it with only the LP's basic columns annihilated
 /// ([`crate::lp::simplex::project::project_dual_closed_basic`]). Bound-changing (a
 /// node can get a bound where it had none), sound either way: the retry's enclosure
-/// is verified like the first one. Default OFF pending its §5 panel; `1` opts in,
-/// unset / `0` keeps the legacy ladder exactly, anything else is refused. Read once
-/// per process.
+/// is verified like the first one. Default ON since its §5 panel (2026-12-20);
+/// unset / `1` retries, `0` keeps the legacy ladder exactly, anything else is
+/// refused. Read once per process.
 ///
 /// Measured (performance-plan §182): on swath1 the first projection failed on every
 /// call, so the leaves of the tree whose LP was optimal got no bound and pinned the
 /// search's dual bound below the optimum; how many depended on the pivot path's
-/// rounding noise.
+/// rounding noise. Graduation panel, OFF vs ON (MINLP corpus 74 at 20 s, MIPLIB-38
+/// and the 112-instance MIPLIB population on the Rust engine at 20 s, the #2115
+/// class of 17 at 60 s): no incorrect result, no certificate lost (59 -> 60, 32 ->
+/// 32, 21 -> 21, 11 -> 11); on the #2115 class it fired 63 times on 7 instances and
+/// tightened the final bound on all 5 of them that ended uncertified, wall where it
+/// fired 312.8 -> 312.4 s.
 fn ns_project_basis_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -6376,11 +6381,11 @@ fn ns_project_basis_enabled() -> bool {
 
 fn parse_ns_project_basis(raw: &str) -> Result<bool, String> {
     match raw.trim() {
-        "1" => Ok(true),
-        "" | "0" => Ok(false),
+        "" | "1" => Ok(true),
+        "0" => Ok(false),
         t => Err(format!(
             "DISCOPT_NS_PROJECT_BASIS={t:?}: use 1 (retry a singular NS projection over \
-             the basic columns) or 0 / unset."
+             the basic columns, the default) or 0 (the legacy ladder)."
         )),
     }
 }
@@ -17426,12 +17431,15 @@ mod tests {
     #[test]
     fn ns_project_basis_parses_or_refuses_2705() {
         let mut checks = 0;
-        for (raw, want) in [("", false), ("0", false), (" 1 ", true), ("1", true)] {
+        for (raw, want) in [("", true), ("0", false), (" 1 ", true), ("1", true)] {
             assert_eq!(parse_ns_project_basis(raw), Ok(want), "{raw:?}");
             checks += 1;
         }
         for raw in ["on", "true", "2", "yes"] {
-            assert!(parse_ns_project_basis(raw).is_err(), "{raw:?} must be refused");
+            assert!(
+                parse_ns_project_basis(raw).is_err(),
+                "{raw:?} must be refused"
+            );
             checks += 1;
         }
         assert_eq!(checks, 8);
