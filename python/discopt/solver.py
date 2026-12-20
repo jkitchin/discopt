@@ -94,6 +94,7 @@ from discopt.solvers import (
     pounce_option_defaults,
 )
 from discopt.solvers import _gap as _gap_mod
+from discopt.solvers._box_bounds import BoxBounds, bounds_arrays
 from discopt.solvers._pounce_report import report_in_model_sense as _report_in_model_sense
 from discopt.validation.feasibility import feasible_distance_cap as _feas_distance_cap
 from discopt.validation.feasibility import (
@@ -40584,7 +40585,9 @@ def _match_rows_vectorized(J, g0, cl, cu, A_ub_s, b_ub, A_eq_s, b_eq, n_ub, n_eq
     return row_value, bad_rows
 
 
-def _name_matched_row_duals(model: Model, row_map, row_value, bad_rows):
+def _name_matched_row_duals(
+    model: Model, row_map, row_value, bad_rows
+) -> Optional[dict[str, np.ndarray]]:
     """Name the matched row duals per source constraint (fails closed per constraint)."""
     con_index = {id(c): i for i, c in enumerate(model._constraints)}
     out: dict[str, np.ndarray] = {}
@@ -41278,6 +41281,48 @@ def _slack_row_orientation(
     return is_ub, sign
 
 
+def _diag_rows_matmul(s: np.ndarray, M: Any) -> Any:
+    """``scipy.sparse.diags(s) @ M`` for a CSR ``M``, without the sparse product.
+
+    The product is SpGEMM, and its output is what every consumer of ``A_ub`` has
+    been reading (row sums like ``A_ub @ x`` add in stored order, so the order is
+    part of the result): row ``i`` holds ``s_i * M_ij`` for each stored entry, in
+    the REVERSE of ``M``'s stored order, with every product equal to zero dropped.
+    When ``M`` has no duplicate in a row this builds exactly that (#2706: the
+    general product was ~0.3 ms of a 1,950-column LP's set-up); otherwise it runs
+    the reference. ``test_2706_small_lp_overhead`` holds the two equal bitwise
+    against the installed scipy, so a change in scipy's ordering fails there.
+    """
+    import scipy.sparse as _sp
+
+    M = M.tocsr()
+    m = int(M.shape[0])
+    s = np.asarray(s, dtype=np.float64).reshape(-1)
+    if s.shape[0] != m or M.dtype != np.float64:
+        return _sp.diags(s) @ M
+    indptr = M.indptr.astype(np.int64)
+    lens = np.diff(indptr)
+    row = np.repeat(np.arange(m, dtype=np.int64), lens)
+    cols = M.indices.astype(np.int64)
+    # Duplicate-free per row: sort (row, col) pairs and look for an equal neighbour.
+    key = row * int(M.shape[1]) + cols
+    srt = np.sort(key)
+    if srt.size > 1 and bool(np.any(srt[1:] == srt[:-1])):
+        return _sp.diags(s) @ M
+    pos = np.arange(row.size, dtype=np.int64)
+    rev = indptr[row] + indptr[row + 1] - 1 - pos
+    prod = s[row] * M.data
+    order = rev  # entry p of the result's (unfiltered) layout comes from rev[p]
+    out_vals = prod[order]
+    keep = out_vals != 0.0
+    out_rows = row[order][keep]
+    new_ptr = np.zeros(m + 1, dtype=np.int64)
+    np.cumsum(np.bincount(out_rows, minlength=m), out=new_ptr[1:])
+    return _sp.csr_matrix(
+        (out_vals[keep], cols[order][keep], new_ptr), shape=M.shape, dtype=np.float64
+    )
+
+
 def _decompose_eq_slack_form_sparse(
     A_eq_full: Any,
     b_eq_full: np.ndarray,
@@ -41303,8 +41348,6 @@ def _decompose_eq_slack_form_sparse(
     Returns sparse ``A_ub``/``A_eq``. Consumers use them only via ``@`` and
     ``.shape``, which behave identically on scipy sparse matrices.
     """
-    import scipy.sparse as _sp
-
     A = A_eq_full.tocsr()
     b = np.asarray(b_eq_full, dtype=np.float64)
     is_ub, sign = _slack_row_orientation(A, n_orig, n_slack, col_ub, row_sense)
@@ -41315,7 +41358,7 @@ def _decompose_eq_slack_form_sparse(
 
     A_ub = b_ub = A_eq = b_eq = None
     if ub_idx.size:
-        A_ub = _sp.diags(sign[ub_idx]) @ orig[ub_idx, :]
+        A_ub = _diag_rows_matmul(sign[ub_idx], orig[ub_idx, :])
         b_ub = sign[ub_idx] * b[ub_idx]
     if eq_idx.size:
         A_eq = orig[eq_idx, :]
@@ -41838,7 +41881,9 @@ def _solve_lp_matrix(
     _xu = np.array(lp_data.x_u[:n_orig], dtype=np.float64)
     _xl[_xl <= -_default_side] = -_CONSTRAINT_INF
     _xu[_xu >= _default_side] = _CONSTRAINT_INF
-    bounds = list(zip(_xl.tolist(), _xu.tolist()))
+    # #2706: still the ``[(lo, hi), ...]`` list every backend reads, carrying the
+    # two arrays so the readers below need not rebuild them from it.
+    bounds = BoxBounds(_xl, _xu)
 
     # A rung that cannot emit COO (the tape / autodiff fallbacks) still returns a
     # dense array; ``_dense_A`` validates it and CSR keeps the rest of this
@@ -42067,8 +42112,12 @@ def _native_lp_ns_certificate(c, A_ub, b_ub, A_eq, b_eq, bounds, x, y, obj_const
     m_eq = 0 if A_eq is None else A_eq.shape[0]
     if y is None or np.asarray(y).shape != (m_ub + m_eq,):
         return obj, None, "", ""
-    lo = np.array([bd[0] for bd in bounds], dtype=np.float64)
-    hi = np.array([bd[1] for bd in bounds], dtype=np.float64)
+    _arrs = bounds_arrays(bounds)
+    if _arrs is not None:
+        lo, hi = _arrs
+    else:
+        lo = np.array([bd[0] for bd in bounds], dtype=np.float64)
+        hi = np.array([bd[1] for bd in bounds], dtype=np.float64)
     lo = np.where(np.isnan(lo), -_CONSTRAINT_INF, lo)
     hi = np.where(np.isnan(hi), _CONSTRAINT_INF, hi)
     xl = np.concatenate([lo, np.zeros(m_ub)])
@@ -42954,7 +43003,12 @@ def _matrix_solution_feasible(x, A_ub, b_ub, A_eq, b_eq, bounds, tol=1e-6, rtol=
         # ``zip``-style truncation to the shorter of ``x``/``bounds`` — but O(n)
         # numpy instead of O(n) Python, because the MIQP B&B node gate now calls
         # this once per node rather than once per solve.
-        box = np.asarray(bounds, dtype=np.float64)
+        _arrs = bounds_arrays(bounds)
+        box = (
+            np.asarray(bounds, dtype=np.float64)
+            if _arrs is None
+            else np.stack(_arrs, axis=1).reshape(-1, 2)
+        )
         if box.size:
             k = min(x.shape[0], box.shape[0])
             # #1335: same three-part threshold as a row. A bound row is

@@ -2596,6 +2596,12 @@ fn convert_expr<'py>(
 #[pyclass]
 pub struct PyModelBuilder {
     inner: ModelBuilder,
+    /// Calls to a mutating method so far (#2706). Bumped on entry, so a call
+    /// that fails part-way still counts. A memo of a repr built from this
+    /// builder (`discopt._repr_cache`) is keyed on it: the builder object is
+    /// shared by shallow copies of a model, so the count lives here, with the
+    /// state it versions, not on any one model.
+    mutations: u64,
 }
 
 #[pymethods]
@@ -2605,6 +2611,7 @@ impl PyModelBuilder {
     fn new() -> Self {
         Self {
             inner: ModelBuilder::new(),
+            mutations: 0,
         }
     }
 
@@ -2617,6 +2624,7 @@ impl PyModelBuilder {
         lb: numpy::PyReadonlyArray1<f64>,
         ub: numpy::PyReadonlyArray1<f64>,
     ) -> PyResult<usize> {
+        self.mutations += 1;
         let vt = match var_type {
             "continuous" => VarType::Continuous,
             "binary" => VarType::Binary,
@@ -2653,6 +2661,7 @@ impl PyModelBuilder {
         rhs: numpy::PyReadonlyArray1<f64>,
         name_prefix: Option<String>,
     ) -> PyResult<()> {
+        self.mutations += 1;
         let cs = parse_constraint_sense(sense)?;
 
         let indptr_usize: Vec<usize> = indptr.as_array().iter().map(|&v| v as usize).collect();
@@ -2687,6 +2696,7 @@ impl PyModelBuilder {
         rhs: numpy::PyReadonlyArray1<f64>,
         name_prefix: Option<String>,
     ) -> PyResult<()> {
+        self.mutations += 1;
         let cs = parse_constraint_sense(sense)?;
         let u = |a: &numpy::PyReadonlyArray1<i64>| -> Vec<usize> {
             a.as_array().iter().map(|&v| v as usize).collect()
@@ -2731,6 +2741,7 @@ impl PyModelBuilder {
         constant: f64,
         sense: &str,
     ) -> PyResult<()> {
+        self.mutations += 1;
         let os = parse_objective_sense(sense)?;
         let c_vec: Vec<f64> = c.as_array().iter().copied().collect();
         self.inner
@@ -2752,6 +2763,7 @@ impl PyModelBuilder {
         constant: f64,
         sense: &str,
     ) -> PyResult<()> {
+        self.mutations += 1;
         let os = parse_objective_sense(sense)?;
         let qi: Vec<usize> = q_indptr.as_array().iter().map(|&v| v as usize).collect();
         let qj: Vec<usize> = q_indices.as_array().iter().map(|&v| v as usize).collect();
@@ -2760,6 +2772,13 @@ impl PyModelBuilder {
         self.inner
             .set_quadratic_objective(&qi, &qj, &qd, &cv, var_idx, constant, os);
         Ok(())
+    }
+
+    /// How many mutating calls this builder has taken (see the field). Equal
+    /// counts on the same builder object mean the same builder state.
+    #[getter]
+    fn mutation_count(&self) -> u64 {
+        self.mutations
     }
 
     /// Number of constraints built so far.

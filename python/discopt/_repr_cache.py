@@ -26,9 +26,12 @@ never mutated in place; every rewrite builds new nodes):
   ``rhs`` value and ``name``;
 * the objective: identity, ``expression`` identity, ``sense``.
 
-A model with a Rust builder, fast-API rows, or any constraint that is not a
-plain :class:`Constraint` (indicator, disjunction, logical) is never cached:
-those carry state outside this key.  A miss costs exactly what the call cost
+A model with any constraint that is not a plain :class:`Constraint`
+(indicator, disjunction, logical) is never cached: those carry state outside
+this key. A model with a Rust builder (fast-API rows and objectives) is cached
+since #2706, keyed also on the builder's identity and its ``mutation_count``,
+which every mutating builder method bumps; the builder is passed to
+``model_to_repr`` exactly as an uncached call passes it.  A miss costs exactly what the call cost
 before, so the only risk is a false hit, and the key is what rules that out.
 The entry pins every object whose ``id`` is in the key, so an id cannot be
 recycled onto a different object while the entry lives.
@@ -53,10 +56,14 @@ _ATTR = "_readonly_repr_cache"
 
 def _state_key(model: Model) -> tuple[tuple, tuple] | None:
     """``(key, pins)`` for *model*, or ``None`` when it must not be cached."""
-    if getattr(model, "_builder", None) is not None:
+    builder = getattr(model, "_builder", None)
+    if builder is None and getattr(model, "_builder_linear_blocks", None):
         return None
-    if getattr(model, "_builder_linear_blocks", None):
-        return None
+    # #2706: a fast-API model is cached too, keyed on its builder's identity and
+    # mutation count. The count lives on the builder (shallow copies of a model
+    # share it), and every mutating builder method bumps it on entry, so equal
+    # counts on the same builder object mean the same builder state.
+    builder_state = None if builder is None else (id(builder), int(builder.mutation_count))
     constraints = tuple(model._constraints)
     if not all(type(c) is Constraint for c in constraints):
         return None
@@ -101,6 +108,7 @@ def _state_key(model: Model) -> tuple[tuple, tuple] | None:
         None
         if objective is None
         else (id(objective), id(objective.expression), str(objective.sense)),
+        builder_state,
     )
     pins = (
         variables,
@@ -109,6 +117,7 @@ def _state_key(model: Model) -> tuple[tuple, tuple] | None:
         bodies,
         objective,
         None if objective is None else objective.expression,
+        builder,
     )
     return key, pins
 
@@ -129,7 +138,7 @@ def readonly_model_repr(model: Model) -> Any:
     entry = getattr(model, _ATTR, None)
     if entry is not None and entry[0] == key:
         return entry[2]
-    repr_ = model_to_repr(model, None)
+    repr_ = model_to_repr(model, getattr(model, "_builder", None))
     setattr(model, _ATTR, (key, pins, repr_))
     return repr_
 
@@ -158,7 +167,7 @@ def box_query_model_repr(model: Model) -> Any:
     entry = getattr(model, _BOX_ATTR, None)
     if entry is not None and entry[0] == key:
         return entry[2]
-    repr_ = model_to_repr(model, None)
+    repr_ = model_to_repr(model, getattr(model, "_builder", None))
     setattr(model, _BOX_ATTR, (key, pins, repr_))
     return repr_
 
