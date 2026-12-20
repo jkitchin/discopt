@@ -6275,6 +6275,22 @@ thread_local! {
     static SYM_SEEDED_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `DISCOPT_MILP_SYM_IMPLIED_INT` (`milp_symmetry::sym_implied_int_enabled`), with a
+/// per-thread override for tests.
+fn sym_implied_int() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SYM_IMPLIED_INT_TEST.with(|c| c.get()) {
+        return v;
+    }
+    crate::bnb::milp_symmetry::sym_implied_int_enabled()
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYM_IMPLIED_INT_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// `DISCOPT_HIGHS_RESTART_INCUMBENT`: a restarted search starts from the earlier
 /// incumbent, as HiGHS's does. `performRestart` clears the presolved-space incumbent but
 /// keeps `upper_bound` and `upper_limit`, then `runSetup` -> `checkAddSolution` maps the
@@ -6983,9 +6999,11 @@ fn solve_milp_node_search_sym(
     for &j in &opts.integer_cols {
         is_int[j] = true;
     }
-    for &j in &opts.implied_int_cols {
-        if j < n {
-            is_int[j] = false;
+    if !sym_implied_int() {
+        for &j in &opts.implied_int_cols {
+            if j < n {
+                is_int[j] = false;
+            }
         }
     }
     let f = crate::bnb::milp_symmetry::Form {
@@ -25216,6 +25234,133 @@ mod root_cut_budget_tests {
             (r.obj - opt).abs() <= 1e-6 * (1.0 + opt.abs()),
             "{} vs {opt}",
             r.obj
+        );
+    }
+
+    /// #2674, `DISCOPT_MILP_SYM_IMPLIED_INT`: a graph partition whose same-part edge
+    /// indicators `y[e,k] >= x[u,k] + x[v,k] - 1` are implied integers (continuous in
+    /// the model, integral at every optimum). The part swaps move them, so without the
+    /// flag no generator is all-integer and no orbitope forms (graphpart_clique-30's
+    /// case); with it the 3-part orbitope is found and the optimum is unchanged, with
+    /// the static propagator and with dynamic orbitopal fixing. Fails before the flag:
+    /// the orbitope count stays 0.
+    #[test]
+    fn implied_integer_columns_join_the_orbitope_2674() {
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        // 6 vertices, 3 parts of at most 2, edge weights w; x[v,k] at v*3+k.
+        let (nv, kp) = (6usize, 3usize);
+        let edges: Vec<(usize, usize, f64)> = vec![
+            (0, 1, 5.0),
+            (0, 2, 3.0),
+            (1, 2, 4.0),
+            (2, 3, 6.0),
+            (3, 4, 2.0),
+            (4, 5, 7.0),
+            (3, 5, 1.0),
+            (1, 4, 3.0),
+            (0, 5, 2.0),
+        ];
+        let nx = nv * kp;
+        let ns = nx + edges.len() * kp;
+        // Rows: assignment (=1) per vertex, capacity (<=2) per part, linking per (e,k).
+        let m = nv + kp + edges.len() * kp;
+        let n = ns + m;
+        let mut dense = vec![0.0; m * n];
+        let (mut lo, mut hi) = (vec![0.0; m], vec![0.0; m]);
+        let mut r = 0;
+        for v in 0..nv {
+            for k in 0..kp {
+                dense[r * n + v * kp + k] = 1.0;
+            }
+            (lo[r], hi[r]) = (1.0, 1.0);
+            r += 1;
+        }
+        for k in 0..kp {
+            for v in 0..nv {
+                dense[r * n + v * kp + k] = 1.0;
+            }
+            (lo[r], hi[r]) = (-INF, 2.0);
+            r += 1;
+        }
+        let mut c = vec![0.0; n];
+        for (e, &(a, bb, w)) in edges.iter().enumerate() {
+            for k in 0..kp {
+                let y = nx + e * kp + k;
+                c[y] = w;
+                dense[r * n + y] = 1.0;
+                dense[r * n + a * kp + k] = -1.0;
+                dense[r * n + bb * kp + k] = -1.0;
+                (lo[r], hi[r]) = (-1.0, INF);
+                r += 1;
+            }
+        }
+        for i in 0..m {
+            dense[i * n + ns + i] = -1.0;
+        }
+        let sp = SparseCols::from_dense(&dense, m, n);
+        let b = vec![0.0; m];
+        let mut l = vec![0.0; n];
+        let mut u = vec![1.0; n];
+        l[ns..].copy_from_slice(&lo);
+        u[ns..].copy_from_slice(&hi);
+        let ctr = |name: &str| {
+            crate::profile::counter_snapshot()
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| panic!("counter {name}"))
+        };
+        let run = |flag: bool| {
+            super::SYM_IMPLIED_INT_TEST.with(|f| f.set(Some(flag)));
+            crate::profile::reset_totals();
+            let mut o = budget_opts(ns, None);
+            o.implied_int_cols = (nx..ns).collect();
+            o.presolve = false;
+            o.heuristics = false;
+            let res = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
+            super::SYM_IMPLIED_INT_TEST.with(|f| f.set(None));
+            (res, ctr("MilpOrbitopes"))
+        };
+        let (off, orbs_off) = run(false);
+        let (on, orbs_on) = run(true);
+        crate::profile::set_enabled(false);
+        assert_eq!(off.status, MilpStatus::Optimal);
+        assert_eq!(on.status, MilpStatus::Optimal);
+        assert_eq!(orbs_off, 0, "without the flag no orbitope should form");
+        assert!(
+            orbs_on > 0,
+            "the implied-integer part swaps formed no orbitope"
+        );
+        assert!(
+            (on.obj - off.obj).abs() <= 1e-6,
+            "optimum changed: {} (flag on) vs {} (off)",
+            on.obj,
+            off.obj
+        );
+        // Independent oracle: every assignment of the 6 vertices to 3 parts of <= 2.
+        let mut best = f64::INFINITY;
+        for code in 0..kp.pow(nv as u32) {
+            let mut part = [0usize; 6];
+            let mut cc = code;
+            for p in part.iter_mut() {
+                *p = cc % kp;
+                cc /= kp;
+            }
+            if (0..kp).any(|k| part.iter().filter(|&&p| p == k).count() > 2) {
+                continue;
+            }
+            let cost: f64 = edges
+                .iter()
+                .filter(|e| part[e.0] == part[e.1])
+                .map(|e| e.2)
+                .sum();
+            best = best.min(cost);
+        }
+        assert!(
+            (on.obj - best).abs() <= 1e-6,
+            "{} vs enumerated {best}",
+            on.obj
         );
     }
 

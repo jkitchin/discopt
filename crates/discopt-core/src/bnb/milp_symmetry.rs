@@ -72,6 +72,37 @@ pub fn sym_lex_enabled() -> bool {
     }
 }
 
+/// `DISCOPT_MILP_SYM_IMPLIED_INT`: symmetry detection sees presolve-implied integer
+/// columns (`MilpOptions::implied_int_cols`) as integers, as HiGHS's does (its
+/// orbitopes take any non-continuous 0/1 column, `kImplicitInteger` included). Without
+/// it a generator that moves an implied-integer column is no orbitope generator, and an
+/// orbitope whose columns carry implied-integer entries is never formed.
+///
+/// Sound: the search already restricts these columns to integers (branching, node
+/// integrality, propagation), a restriction presolve proved keeps an optimum, so the
+/// problem it searches is the one with them integer, and an automorphism verified on
+/// that problem (integrality is one of the colours) maps its feasible points to
+/// feasible points of equal cost.
+///
+/// Measured 2026-12-20 on graphpart_clique-30 (#2674): presolve marks the 1,305 edge
+/// columns implied integer; without the flag the part-swap generators move 870
+/// non-integer columns each and no orbitope forms; HiGHS 1.16.1 finds the same 3
+/// generators and certifies in 7.9 s. Default OFF (bound-changing, section 5 panel
+/// owed); `=1` opts in, garbage is refused.
+pub fn sym_implied_int_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_SYM_IMPLIED_INT") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_MILP_SYM_IMPLIED_INT={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    })
+}
+
 /// `DISCOPT_MILP_ORBITOPE`: propagate the column-lex order of full integer orbitopes
 /// built from verified automorphisms (see [`crate::lp::highs_cutgen::orbitope`]).
 /// Default OFF (bound-changing). Panics on an unrecognized value.
