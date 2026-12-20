@@ -245,14 +245,13 @@ description = "Core MINLP solver: B&B engine, expression IR, presolve"
 # (jkitchin/feral#232): the same threshold-Markowitz rule organised as Suhl and Suhl
 # (1990) do for LP bases, faster per factorization with a different pivot order.
 # `Markowitz` itself is held bit-identical to 0.22 by feral, so the bump alone moves
-# no default path: crate suite green under both `DISCOPT_LU_ENGINE` values with the
-# default rule. discopt keeps `Markowitz` as the default and offers the new rule as
-# `DISCOPT_LU_PIVOTING=suhl`; the in-place gate and the `natural`-symbolic shortcut
-# test `is_markowitz()` so either rule keeps them. Why it is not the default (a false
-# `Optimal` on the nous1 node-LP fixture and air04 13.7 -> 41.6 s, both on the feral
-# route) is on `lu_pivoting` in lp/simplex/linsolve.rs. The `feral-ordering-core`
-# 0.3.0 move (new `OrderingError::Interrupted`) is on the ordering side discopt does
-# not match on.
+# nothing: under `Markowitz`, 0.23.0 and 0.27.0 give identical status, objective,
+# iterations, refactor count and factor nnz on 7 MIPLIB LP relaxations. `FeralLU` now
+# factors under `MarkowitzSuhl` by default (`DISCOPT_LU_PIVOTING=markowitz` opts out;
+# graduation measurements on `lu_pivoting` in lp/simplex/linsolve.rs), and the in-place
+# gate and the `natural`-symbolic shortcut test `is_markowitz()` so either rule keeps
+# them. The `feral-ordering-core` 0.3.0 move (new `OrderingError::Interrupted`) is on
+# the ordering side discopt does not match on.
 feral = "0.27.0"
 # rayon: data-parallel iterators. Used (behind the `parallel` feature) to solve
 # the independent per-node LP relaxations of a B&B batch concurrently. The `1.10`

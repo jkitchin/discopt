@@ -209,29 +209,30 @@ pub(crate) fn pin_pivoting_for_this_thread(rule: LuPivoting) {
 }
 
 /// `DISCOPT_LU_PIVOTING`: the pivoting rule of feral's sparse LU in [`FeralLU`] (#2708).
-/// Unset, empty or `markowitz` (the default): `LuPivoting::Markowitz`, feral's
-/// threshold-Markowitz rule, whose pivot order feral holds bit-identical to 0.22.
-/// `suhl`: `LuPivoting::MarkowitzSuhl` (feral 0.27, jkitchin/feral#232), the same
-/// threshold, search budget, zero tolerance and singular handling organised as Suhl
-/// and Suhl (1990) do for LP bases, with a different pivot order. Garbage is refused.
+/// Unset, empty or `suhl` (the default since #2708): `LuPivoting::MarkowitzSuhl` (feral
+/// 0.27, jkitchin/feral#232), threshold Markowitz organised as Suhl and Suhl (1990) do
+/// for LP bases (singletons peeled by counts, the kernel searched through count lists),
+/// the INVERT organisation of HiGHS's `HFactor`. Same threshold, search budget, zero
+/// tolerance and singular handling as `Markowitz`, a different pivot order.
+/// `markowitz`: feral's `LuPivoting::Markowitz` (pivot order held bit-identical to feral
+/// 0.22), the previous default, kept as the opt-out so the default can be A/B'd.
+/// Garbage is refused.
 ///
-/// **Kept as a documented opt-in, not the default** (CLAUDE.md §5). Measured
-/// 2026-12-20 with `DISCOPT_LU_ENGINE=feral` (the only place this rule acts; the
-/// default factor is the `HFactor` port): it is faster per factor on the same bases
-/// (dumped bases, median per in-place refactor: piperout-d27 1.43x, air04 1.26x;
-/// residuals as small or smaller), but its pivot order moves the simplex path, and on that path
-/// (1) the crate suite fails 2 tests that pass under `markowitz`: on the #2202/#2212
-/// nous1 node LP the engine returns `Optimal` at 1.21010 where HiGHS certifies
-/// 1.20608 (a false optimum; the Neumaier-Shcherbina bound from its duals, -0.170,
-/// stays valid), and (2) air04's cold root LP ends `Numerical` twice before the
-/// logical-basis rescue decides it, 13.7 s -> 41.6 s. What would change that: the
-/// engine's `Optimal` verdict on the nous1 fixture made independent of the LU's pivot
-/// order, then a §5 panel on the feral route. Row in `docs/dev/flag-retirement-audit.md`.
+/// Graduated on the CLAUDE.md §5 panels (2026-12-20; row in
+/// `docs/dev/flag-retirement-audit.md`): in-repo MINLP corpus, 74 instances, 20 s, on
+/// the default engine and under `DISCOPT_LU_ENGINE=feral`: 0 problems, certified 59 = 59
+/// and 58 = 58, geomean wall 0.99x and 0.93x; 47 MIPLIB LP relaxations: every verdict
+/// and objective equal, LU numeric time 1.63x lower. The first measurement found a
+/// false `Optimal` on the nous1 node LP under this rule; its cause was the dual's
+/// optimal exit certifying from a flagged factor whose fresh refactor was refused
+/// (fixed there, `flagged_factor_without_fresh_refactor_is_not_certified_2708`), not
+/// this rule.
 ///
 /// This governs only factorizations that run on feral: the numeric-focus and
 /// singular-perturb modes, the `engine_retry` fallback, and every basis under
-/// `DISCOPT_LU_ENGINE=feral`. Both rules feed `refactor_markowitz`, so the in-place
-/// refactor and the `natural` symbolic placeholder apply to either.
+/// `DISCOPT_LU_ENGINE=feral` (on the default engine, 19 of the 74 corpus instances
+/// reach one). Both rules feed `refactor_markowitz`, so the in-place refactor and the
+/// `natural` symbolic placeholder apply to either.
 pub(crate) fn lu_pivoting() -> LuPivoting {
     #[cfg(test)]
     if let Some(p) = PIVOTING_PINNED.get() {
@@ -239,11 +240,11 @@ pub(crate) fn lu_pivoting() -> LuPivoting {
     }
     static P: std::sync::OnceLock<LuPivoting> = std::sync::OnceLock::new();
     *P.get_or_init(|| match std::env::var("DISCOPT_LU_PIVOTING") {
-        Err(_) => LuPivoting::Markowitz,
+        Err(_) => LuPivoting::MarkowitzSuhl,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "" | "markowitz" => LuPivoting::Markowitz,
-            "suhl" => LuPivoting::MarkowitzSuhl,
-            other => panic!("DISCOPT_LU_PIVOTING={other:?} is not recognized (markowitz|suhl)"),
+            "" | "suhl" => LuPivoting::MarkowitzSuhl,
+            "markowitz" => LuPivoting::Markowitz,
+            other => panic!("DISCOPT_LU_PIVOTING={other:?} is not recognized (suhl|markowitz)"),
         },
     })
 }
@@ -683,8 +684,8 @@ impl FeralLU {
     /// QPLIB relaxation LPs) — see the #1008 record.
     ///
     /// **In place when it can be** (feral 0.23, jkitchin/feral#232). Under either
-    /// Markowitz rule (the default `Markowitz`, or `MarkowitzSuhl` since feral 0.27
-    /// under `DISCOPT_LU_PIVOTING=suhl`, #2708), `SparseLu::factor` is `factor_markowitz`, and `refactor_markowitz`
+    /// Markowitz rule (the default `MarkowitzSuhl` since feral 0.27 and #2708, or
+    /// `Markowitz` under `DISCOPT_LU_PIVOTING=markowitz`), `SparseLu::factor` is `factor_markowitz`, and `refactor_markowitz`
     /// on the factor this solver already holds returns exactly what it would
     /// (same pivots, same `L`/`U` bits, pending updates discarded; feral's
     /// `tests/lu_refactor_inplace.rs` checks both rules) while reusing that
@@ -1284,7 +1285,6 @@ impl LinearSolver for FeralLU {
                 .collect();
             return self.factorize_sparse(m, &canon);
         }
-        let params = self.params();
         // nnz is the sum of column lengths — O(m), not the O(m²) dense scan the
         // `Vec<Vec<f64>>` path pays.
         let nnz: usize = cols.iter().map(|c| c.len()).sum();
@@ -1292,6 +1292,9 @@ impl LinearSolver for FeralLU {
         if self.hfactor_route() {
             return self.factor_hfactor(m, cols.iter().map(|c| c.iter().copied()));
         }
+        // After the `HFactor` branch: feral's parameters (and with them
+        // `DISCOPT_LU_PIVOTING`) are read only by a factorization that runs on feral.
+        let params = self.params();
         // Densify only for the dense LU branch. Numeric-focus retention keeps the
         // sparse columns (#2153): densifying for it was `O(m²)` on every refined
         // recovery, the long mode of the #2153 overrun.
@@ -1539,14 +1542,14 @@ mod tests {
         assert_eq!(checked, 2 * 3 * (512 + 512 + 300 + 700));
     }
 
-    /// #2708: with `DISCOPT_LU_PIVOTING` unset the sparse rule is `Markowitz`.
+    /// #2708: with `DISCOPT_LU_PIVOTING` unset the sparse rule is `MarkowitzSuhl`.
     #[test]
-    fn default_sparse_pivoting_is_markowitz() {
+    fn default_sparse_pivoting_is_markowitz_suhl() {
         if std::env::var_os("DISCOPT_LU_PIVOTING").is_some() {
             return;
         }
-        assert_eq!(lu_pivoting(), LuPivoting::Markowitz);
-        assert_eq!(FeralLU::new().params().pivoting, LuPivoting::Markowitz);
+        assert_eq!(lu_pivoting(), LuPivoting::MarkowitzSuhl);
+        assert_eq!(FeralLU::new().params().pivoting, LuPivoting::MarkowitzSuhl);
     }
 
     /// #2708: under `MarkowitzSuhl` a held sparse factor still refactors in place
