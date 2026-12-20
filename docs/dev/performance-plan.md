@@ -24922,4 +24922,38 @@ pedigree_ex1058 ends 4-5 s past a 30 s limit: after the dive (28.7 s) the convex
 auto-route's pre-work (`_exact_binary_multilinear_milp`'s reformulation, then
 `classify_nonlinear_terms`) runs about 5 s with no deadline inside it; its only guard
 (`_budget_spent_result`) is before it. A time-limit adherence defect in that route, not a
-first-point one.
+first-point one. Fixed in section 184.
+
+## 184. #2492: the exact pure-MILP probe stops at the solve's deadline (2026-12-20)
+
+pedigree_ex1058 (183.4) ended 4-5 s past a 30 s limit. Measured step by step on the
+instance (one constraint of 289,441 nodes, the rest at most 1,999): `binary.multilinear`
+apply 2.17 s, then `classify_nonlinear_terms` of the result 1.97 s (expandable-square walk
+0.97 s, Rust classifier 0.74 s). Both run inside `_exact_binary_multilinear_milp`, which the
+convex-MINLP auto-route and the reformulation block call after their entry gates. A
+per-constraint check (`PresolveDeadline.abandon_hook`) cannot stop it: the time is inside
+one constraint. A stack sampler then placed the last second in `_reformulate`'s
+model-building loop (one aux `Variable` and its Fortet rows per monomial).
+
+Change: `presolve_deadline.WalkDeadline`, an abort deadline (`model._solve_deadline`) read
+on the first tick and then once per 4,096 counted operations, raising
+`WalkDeadlineReached`. It is ticked at the expansion's four `_MAX_EXPAND_OPS` charge
+sites, per monomial and per square in the build, per stack pop of the expandable-square
+walk, and checked between constraints and between the probe's steps. It does not reach
+the Rust classifier call (0.74 s). The probe produces no bound, only a verdict, so stopped
+it has none: nothing is cached, the auto-route declines ("not routed: the time limit ran
+out in the exact pure-MILP probe"), and the reformulation block adopts nothing and records
+the pass in `PresolveDeadline.abandoned` (new `record_abandoned`, so `deterministic`
+reads False). This is the convexity classifier's precedent (`ConvexityBudgetExceeded`
+read as UNKNOWN), not a truncated rewrite.
+
+Result, pedigree_ex1058 at 30 s, two runs, load about 2: the process ends 30.70 and 30.82 s
+after start, import included (was 33.6-35 s). The rest of the overrun is the LP dive's
+own 0.6 s past its budget (183.3), left for a later change.
+
+Bound-neutral: with a deadline that has not passed the walks only count, and
+`WalkDeadline(None)` (no solve deadline) neither counts nor reads the clock.
+`test_2492_walk_deadline.py` pins that a far deadline reforms identically to none, that a
+past one raises in the reform, the term classifier and the probe, that the probe then
+caches nothing and answers once given time, and that the route declines with its reason;
+7 of its 9 tests fail on the old code.
