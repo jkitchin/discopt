@@ -3057,7 +3057,7 @@ def _kernel_lift_agrees_at(spec: dict, x_orig, declared: float, sign: float, off
     return False
 
 
-def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
+def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None, deadline=None):
     """The kernel's incumbent pricing callback (#1656, ``incumbent_value=``).
 
     Returns ``price(x, lp_obj)`` for a McCormick-tight LP point ``x`` whose lifted
@@ -3130,6 +3130,9 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
     the certificate. Pricing and publication must accept the same points, or the
     kernel certifies against a value publication does not report.
 
+    ``deadline`` bounds every repair, as the solve's deadline bounds publication's
+    (#2492): past it the repair declines and the point is priced as it is.
+
     No ``except``: an evaluator failure is raised by the binding when the tree
     returns (CLAUDE.md §7).
     """
@@ -3164,7 +3167,7 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
         if not ok and not np.array_equal(snap_integers(model, x_orig), x_orig):
             # Reject only the #1938 class, where the snap moved an integer column.
             return None
-        rep = repair_point(model, x_orig, evaluator=model_ev)
+        rep = repair_point(model, x_orig, evaluator=model_ev, deadline=deadline)
         if not ok:
             # Every integer is already integral. A point that the publication
             # repair turns into a verified point NEARBY (no coordinate moved by
@@ -3204,7 +3207,7 @@ def _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=None):
         """``(internal value, point)`` of ``x_orig`` after the publication repair, or
         ``None`` when that repair would leave the point as it is (#2000, #2580)."""
         if rep is None:
-            rep = repair_point(model, x_orig, evaluator=model_ev)
+            rep = repair_point(model, x_orig, evaluator=model_ev, deadline=deadline)
         if rep.x is None:
             return None
         ok_rep, _ = _native_kernel_verify_point(model, rep.x, source=source)
@@ -5237,7 +5240,9 @@ def _try_native_spatial_kernel(
                 HEUR_FIRST_STATS["kernel_seed"] += 1
     # #1656: the pricing callback for every McCormick-tight point, built here so the
     # seed is priced by the same rule (its ``spec`` is updated before the tree runs).
-    _pricer = _native_kernel_incumbent_value(model, source, sign, off, n_orig, spec=spec)
+    _pricer = _native_kernel_incumbent_value(
+        model, source, sign, off, n_orig, spec=spec, deadline=outer_deadline
+    )
     if initial_incumbent is not None and seed_point is not None:
         # #2701: the tree stops against the seed's value, so it must be the value of
         # the point published; ``publication_priced`` returns the seed repaired the
