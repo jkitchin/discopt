@@ -22,8 +22,11 @@
 //!
 //! What this module does, per certified-empty node:
 //! 1. Take the ray's entries on the **global** rows only: the spec's fixed rows
-//!    and the tree's global cut block. The node-local envelope rows are dropped
-//!    (SCIP `conflict/uselocalrows = FALSE`, measured 2.375 vs 2.393).
+//!    and the cuts marked global (convex-form and norm cuts). The node-local
+//!    envelope rows are dropped (SCIP `conflict/uselocalrows = FALSE`, measured
+//!    2.375 vs 2.393), and so are the cuts marked local -- the univariate tangents,
+//!    valid only on the box they were separated over (#2686: aggregating one
+//!    learned a row that pruned the sibling holding the optimum).
 //! 2. For each sign of the ray, multipliers `λ_r = max(0, −σ·y_r) ≥ 0` on the
 //!    `≤` rows; the aggregation `Σ λ_r A_r x ≤ Σ λ_r b_r` is a nonnegative
 //!    combination of valid rows, hence **valid for every point of the global box**
@@ -85,22 +88,31 @@ pub enum ProofReject {
 /// Build a dual-proof row from a Farkas ray `y` (length `m`, one entry per node
 /// LP row) of a node LP whose first `spec.fixed_rows.len()` rows are the spec's
 /// fixed rows and whose last `cuts.len()` rows are `cuts` (the layout of
-/// [`crate::bnb::spatial_kernel::assemble_node_lp_with_cuts`]).
+/// [`crate::bnb::spatial_kernel::assemble_node_lp_with_cuts`]). `cut_local[k]`
+/// (same length as `cuts`) marks a cut valid only on the node's box (#2686); its
+/// ray entry is ignored, as an envelope row's is. Dropping a row's multiplier
+/// keeps the aggregation a nonnegative combination of global rows.
 ///
 /// `(lo, hi)` is the box the LP was solved over. Returns the normalised row
 /// (`max |a| = 1`) or the reason it was rejected. The returned row is valid for
-/// every point of the spec's global box regardless of `y`.
+/// every point of the spec's global box regardless of `y`, provided the fixed rows
+/// and every cut not marked local hold there.
 pub fn proof_from_farkas(
     spec: &SpatialKernelSpec,
     cuts: &[FixedRow],
+    cut_local: &[bool],
     y: &[f64],
     lo: &[f64],
     hi: &[f64],
 ) -> Result<FixedRow, ProofReject> {
+    assert_eq!(cuts.len(), cut_local.len(), "a cut without a scope");
     let n_fixed = spec.fixed_rows.len();
     if y.len() < n_fixed + cuts.len() || !y.iter().all(|v| v.is_finite()) {
         return Err(ProofReject::NoGlobalSupport);
     }
+    // The cut block is the last `cuts.len()` rows; the ray entry of cut `k` is
+    // paired with it BEFORE the local cuts are filtered out, so the offset stays
+    // that of the full block.
     let cut_off = y.len() - cuts.len();
     let global_rows = || {
         spec.fixed_rows
@@ -110,6 +122,7 @@ pub fn proof_from_farkas(
             .chain(
                 cuts.iter()
                     .enumerate()
+                    .filter(|&(k, _)| !cut_local[k])
                     .map(move |(k, c)| (c, y[cut_off + k])),
             )
     };
@@ -148,24 +161,37 @@ pub fn proof_from_farkas(
 }
 
 /// [`proof_from_farkas`] with a fallback (#2142): when the node LP's own ray,
-/// restricted to the global rows, does not cut the node (the envelope rows carried
-/// the infeasibility), solve the feasibility LP over the GLOBAL rows only on the
-/// same box ([`crate::bnb::spatial_kernel::assemble_global_rows_lp`]); if it is
-/// certified infeasible its ray aggregates global rows only. This is the offline
-/// construction of `docs/dev/data/2142-scip-expert/py/d2_proofs.py`. Returns the
-/// row (or the first attempt's rejection) and whether the fallback LP was solved.
+/// restricted to the global rows, does not cut the node (the envelope rows or the
+/// local cuts carried the infeasibility), solve the feasibility LP over the GLOBAL
+/// rows only on the same box
+/// ([`crate::bnb::spatial_kernel::assemble_global_rows_lp`]: the fixed rows and
+/// the cuts not marked local, in that order); if it is certified infeasible its
+/// own ray aggregates global rows only. This is the offline construction of
+/// `docs/dev/data/2142-scip-expert/py/d2_proofs.py`. Returns the row (or the first
+/// attempt's rejection) and whether the fallback LP was solved.
 pub fn proof_with_global_lp(
     spec: &SpatialKernelSpec,
     cuts: &[FixedRow],
+    cut_local: &[bool],
     y: &[f64],
     lo: &[f64],
     hi: &[f64],
     opts: &crate::lp::simplex::SimplexOptions,
 ) -> (Result<FixedRow, ProofReject>, bool) {
-    let first = proof_from_farkas(spec, cuts, y, lo, hi);
+    let first = proof_from_farkas(spec, cuts, cut_local, y, lo, hi);
     if !matches!(first, Err(ProofReject::NotViolated)) {
         return (first, false);
     }
+    // #2686: the fallback LP holds only the global cuts, and its ray is read in
+    // ITS row order.
+    let global_cuts: Vec<FixedRow> = cuts
+        .iter()
+        .zip(cut_local)
+        .filter(|&(_, &l)| !l)
+        .map(|(c, _)| c.clone())
+        .collect();
+    let all_global = vec![false; global_cuts.len()];
+    let cuts = &global_cuts[..];
     let lp = crate::bnb::spatial_kernel::assemble_global_rows_lp(spec, lo, hi, cuts);
     let c = vec![0.0; lp.n_total];
     let sol = crate::lp::simplex::primal::solve_lp_cols_scaled(
@@ -174,7 +200,10 @@ pub fn proof_with_global_lp(
     if sol.status != crate::lp::simplex::LpStatus::Infeasible {
         return (first, true);
     }
-    (proof_from_farkas(spec, cuts, &sol.dual, lo, hi), true)
+    (
+        proof_from_farkas(spec, cuts, &all_global, &sol.dual, lo, hi),
+        true,
+    )
 }
 
 /// Aggregate `Σ λ_r (A_r x ≤ b_r)` rigorously, clean it up, and test it against the
@@ -456,7 +485,7 @@ mod tests {
             &SimplexOptions::default(),
         );
         assert_eq!(sol.status, LpStatus::Infeasible);
-        let row = proof_from_farkas(&spec, &[], &sol.dual, &lo, &hi).expect("a proof");
+        let row = proof_from_farkas(&spec, &[], &[], &sol.dual, &lo, &hi).expect("a proof");
         // The middle columns cancel exactly (their coefficients sum to 0), leaving x0.
         assert_eq!(row.cols, vec![0], "row {row:?}");
         assert!(row.coeffs[0] > 0.0);
@@ -521,7 +550,7 @@ mod tests {
             if sol.status != LpStatus::Infeasible {
                 continue;
             }
-            let Ok(row) = proof_from_farkas(&spec, &[], &sol.dual, &lo, &hi) else {
+            let Ok(row) = proof_from_farkas(&spec, &[], &[], &sol.dual, &lo, &hi) else {
                 continue;
             };
             n_proofs += 1;
@@ -600,7 +629,7 @@ mod tests {
         let lo = vec![0.9, 0.0];
         let hi = vec![1.0, 1.0];
         let y = vec![-1.0, -1.0];
-        let row = proof_from_farkas(&spec, &[], &y, &lo, &hi).expect("violated aggregate");
+        let row = proof_from_farkas(&spec, &[], &[], &y, &lo, &hi).expect("violated aggregate");
         // Naive aggregate rhs, normalised the same way.
         let naive_rhs = 0.3 + 0.1 / 3.0;
         let naive_a0 = 0.1 + 0.7;
@@ -640,7 +669,7 @@ mod tests {
         let lo = vec![0.5, 0.0];
         let hi = vec![1.0, 1.0];
         assert_eq!(
-            proof_from_farkas(&spec, &[], &[-1.0, -1.0], &lo, &hi),
+            proof_from_farkas(&spec, &[], &[], &[-1.0, -1.0], &lo, &hi),
             Err(ProofReject::Unbounded)
         );
     }
@@ -691,11 +720,11 @@ mod tests {
         // the global row DOES carry the proof on the node box. Over the original
         // box (hi_w = 1) it does not.
         let hi_orig = vec![0.1, 1.0, 1.0];
-        let r = proof_from_farkas(&spec, &[], &sol.dual, &lp.l[..3], &lp.u[..3]);
+        let r = proof_from_farkas(&spec, &[], &[], &sol.dual, &lp.l[..3], &lp.u[..3]);
         assert!(r.is_ok(), "{r:?}");
         // (`w` sits at its global bound there, so it is cancelled and nothing is
         // left: either refusal is correct, a row is not.)
-        let r2 = proof_from_farkas(&spec, &[], &sol.dual, &lo, &hi_orig);
+        let r2 = proof_from_farkas(&spec, &[], &[], &sol.dual, &lo, &hi_orig);
         assert!(
             matches!(
                 r2,
@@ -727,5 +756,52 @@ mod tests {
         // Keys stay consistent after the swap-remove.
         assert_eq!(pool.insert(mk(0.25, 1.0), 7), PoolInsert::Duplicate);
         assert_eq!(pool.insert(mk(0.125, 1.0), 7), PoolInsert::Duplicate);
+    }
+    /// #2686: a cut marked local (a univariate tangent, valid only on the box it
+    /// was separated over) is never aggregated, by the node ray or by the fallback
+    /// LP; the same cut marked global is.
+    #[test]
+    fn local_cuts_are_excluded() {
+        // Fixed row x0 - x1 <= 0; cut x1 <= 0.5; node box x0 >= 0.9. The node LP
+        // (fixed row, then the cut) is infeasible only through the cut.
+        let spec = spec_with_rows(
+            2,
+            vec![FixedRow {
+                cols: vec![0, 1],
+                coeffs: vec![1.0, -1.0],
+                rhs: 0.0,
+            }],
+            vec![false, false],
+        );
+        let cut = vec![FixedRow {
+            cols: vec![1],
+            coeffs: vec![1.0],
+            rhs: 0.5,
+        }];
+        let lo = vec![0.9, 0.0];
+        let hi = vec![1.0, 1.0];
+        let y = vec![-1.0, -1.0];
+        let opts = crate::lp::simplex::SimplexOptions::default();
+        let mut checked = 0usize;
+        // Global: the aggregate x0 <= 0.5 proves the node empty.
+        let (row, solved) = proof_with_global_lp(&spec, &cut, &[false], &y, &lo, &hi, &opts);
+        let row = row.expect("a proof from the global cut");
+        assert!(!solved);
+        assert_eq!(row.cols, vec![0]);
+        assert!((row.rhs / row.coeffs[0] - 0.5).abs() < 1e-9, "{row:?}");
+        checked += 1;
+        // Local: the ray restricted to the fixed row does not cut the node ...
+        assert_eq!(
+            proof_from_farkas(&spec, &cut, &[true], &y, &lo, &hi),
+            Err(ProofReject::NotViolated)
+        );
+        checked += 1;
+        // ... and the fallback LP, built without the local cut, is feasible on the
+        // box, so nothing is learned.
+        let (row, solved) = proof_with_global_lp(&spec, &cut, &[true], &y, &lo, &hi, &opts);
+        assert!(solved);
+        assert_eq!(row, Err(ProofReject::NotViolated));
+        checked += 1;
+        assert_eq!(checked, 3);
     }
 }
