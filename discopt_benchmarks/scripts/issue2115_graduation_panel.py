@@ -638,11 +638,12 @@ def main() -> int:
         }
         with open(str(args.out) + ".partial.jsonl", "a") as fh:  # survives a crash
             fh.write(json.dumps(row) + "\n")
-        a, b = cfg["show"]
+        shown_off = " ".join(f"{k}={off[k]}" for k in cfg["show"])
+        shown_on = " ".join(f"{k}={on[k]}" for k in cfg["show"])
         print(
             f"{path.stem:22s} OFF {off['status']:22s} b={off['bound']} n={off['nodes']} "
-            f"{a}={off[a]} {b}={off[b]} | ON {on['status']:22s} b={on['bound']} "
-            f"n={on['nodes']} {a}={on[a]} {b}={on[b]} fired={cfg['fired'](off, on)} "
+            f"{shown_off} | ON {on['status']:22s} b={on['bound']} "
+            f"n={on['nodes']} {shown_on} fired={cfg['fired'](off, on)} "
             f"undecided {off.get('undecided')}/{on.get('undecided')} "
             f"wall {off['wall']:.1f}/{on['wall']:.1f} load {row['load1']:.2f}",
             flush=True,
