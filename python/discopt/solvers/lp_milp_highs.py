@@ -149,6 +149,7 @@ _LIMIT_STATUSES = ("kTimeLimit", "kIterationLimit", "kSolutionLimit", "kInterrup
 
 from discopt._optional_highs import MissingHighsError as HighsUnavailable  # noqa: E402, F401
 from discopt._optional_highs import run_checked, wrap_callback  # noqa: E402
+from discopt.solvers import lp_duplicate_columns as _lp_dup_cols  # noqa: E402
 
 
 def require_highspy():
@@ -1967,12 +1968,26 @@ def solve_lp_std(
         if rem is not None and rem <= 0.0:
             return done(HighsOutcome("time_limit", message="LP time budget exhausted"))
         sf_pass = _relax_huge_box(sf, huge_lo, huge_hi) if relaxed else sf
-        raw = eng.solve(
-            sf_pass,
-            time_limit=rem,
-            presolve=False if (presolve_off or relaxed) else None,
-            tight_tolerances=True,
-        )
+        if (
+            not presolve_off
+            and not relaxed
+            and _lp_dup_cols.enabled()
+            and not _primary_presolve_off()
+        ):
+            # #2684: the presolved pass runs without the dominated duplicate columns
+            # (HiGHS's own parallel-column rule is where a wide LP's solve went);
+            # the answer comes back lifted to ``sf`` and is checked below as usual.
+            raw = _lp_dup_cols.solve(
+                eng, sf_pass, time_limit=rem, presolve=None, tight_tolerances=True,
+                stats=stats,
+            )  # fmt: skip
+        else:
+            raw = eng.solve(
+                sf_pass,
+                time_limit=rem,
+                presolve=False if (presolve_off or relaxed) else None,
+                tight_tolerances=True,
+            )
         if raw.version is not None:
             stats["highs/version"] = raw.version
         if raw.pass_error:
@@ -2014,6 +2029,7 @@ def solve_lp_std(
 
         if raw.status == "optimal":
             x, y, rc = raw.x, raw.y, raw.rc
+            assert x is not None and y is not None  # every engine's optimal exit sets both
             why = readback_problem(x, sf, row_dual=y, col_dual=rc) or feasibility_problem(
                 x, sf, check_integrality=False
             )

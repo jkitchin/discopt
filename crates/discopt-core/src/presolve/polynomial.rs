@@ -513,27 +513,45 @@ fn canonicalise(p: &mut Polynomial) {
     for m in p.monomials.iter_mut() {
         m.factors.sort_by_key(|(id, _)| id.0);
     }
-    let mut combined: HashMap<Vec<(usize, u32)>, f64> = HashMap::new();
-    for m in p.monomials.drain(..) {
-        let key: Vec<(usize, u32)> = m.factors.iter().map(|(i, e)| (i.0, *e)).collect();
-        *combined.entry(key).or_insert(0.0) += m.coeff;
+    // Group equal factor keys and sum each group's coefficients, then order the
+    // result lexicographically on the `(leaf id, exponent)` sequence.
+    //
+    // #2684: this used a `HashMap<Vec<_>, f64>` (one key allocation per monomial) and
+    // a comparator that collected both keys into `Vec`s on every comparison. On a
+    // 145-row LP with ~94k terms per row that was the whole of the once-per-solve
+    // scaling check: 13.3 s. A *stable* sort puts each group's members next to each
+    // other in their original order, so summing adjacent runs from `0.0` adds the
+    // same values in the same order as the map's `or_insert(0.0) += c` did; the
+    // zero filter and the final order are unchanged, so the output is identical.
+    let mut ms = std::mem::take(&mut p.monomials);
+    ms.sort_by(|a, b| key_cmp(&a.factors, &b.factors));
+    let mut new_monomials: Vec<Monomial> = Vec::with_capacity(ms.len());
+    let mut it = ms.into_iter().peekable();
+    while let Some(first) = it.next() {
+        let mut coeff = 0.0_f64;
+        coeff += first.coeff;
+        while let Some(next) = it.peek() {
+            if key_cmp(&next.factors, &first.factors) != std::cmp::Ordering::Equal {
+                break;
+            }
+            coeff += next.coeff;
+            it.next();
+        }
+        if coeff.abs() > 0.0 {
+            new_monomials.push(Monomial {
+                coeff,
+                factors: first.factors,
+            });
+        }
     }
-    let mut new_monomials: Vec<Monomial> = combined
-        .into_iter()
-        .filter(|(_, c)| c.abs() > 0.0)
-        .map(|(key, coeff)| Monomial {
-            coeff,
-            factors: key.into_iter().map(|(i, e)| (ExprId(i), e)).collect(),
-        })
-        .collect();
-    new_monomials.sort_by(|a, b| {
-        a.factors
-            .iter()
-            .map(|(i, e)| (i.0, *e))
-            .collect::<Vec<_>>()
-            .cmp(&b.factors.iter().map(|(i, e)| (i.0, *e)).collect::<Vec<_>>())
-    });
     p.monomials = new_monomials;
+}
+
+/// Lexicographic order on two monomials' `(leaf id, exponent)` sequences.
+fn key_cmp(a: &[(ExprId, u32)], b: &[(ExprId, u32)]) -> std::cmp::Ordering {
+    a.iter()
+        .map(|(i, e)| (i.0, *e))
+        .cmp(b.iter().map(|(i, e)| (i.0, *e)))
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -826,6 +844,79 @@ fn sum_into_arena(arena: &mut ExprArena, terms: Vec<ExprId>, constant: f64) -> E
 mod tests {
     use super::*;
     use crate::expr::{ConstraintRepr, ExprNode, ObjectiveSense};
+
+    /// The `canonicalise` this file had before #2684 (a `HashMap` merge and a
+    /// collecting comparator), kept as the reference the rewrite must match bit for bit.
+    fn canonicalise_reference(p: &mut Polynomial) {
+        for m in p.monomials.iter_mut() {
+            m.factors.sort_by_key(|(id, _)| id.0);
+        }
+        let mut combined: HashMap<Vec<(usize, u32)>, f64> = HashMap::new();
+        for m in p.monomials.drain(..) {
+            let key: Vec<(usize, u32)> = m.factors.iter().map(|(i, e)| (i.0, *e)).collect();
+            *combined.entry(key).or_insert(0.0) += m.coeff;
+        }
+        let mut new_monomials: Vec<Monomial> = combined
+            .into_iter()
+            .filter(|(_, c)| c.abs() > 0.0)
+            .map(|(key, coeff)| Monomial {
+                coeff,
+                factors: key.into_iter().map(|(i, e)| (ExprId(i), e)).collect(),
+            })
+            .collect();
+        new_monomials.sort_by(|a, b| {
+            a.factors
+                .iter()
+                .map(|(i, e)| (i.0, *e))
+                .collect::<Vec<_>>()
+                .cmp(&b.factors.iter().map(|(i, e)| (i.0, *e)).collect::<Vec<_>>())
+        });
+        p.monomials = new_monomials;
+    }
+
+    #[test]
+    fn canonicalise_matches_reference_bit_for_bit() {
+        // xorshift64*, so the test needs no dependency and is reproducible.
+        let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let coeffs = [
+            1.0, -1.0, 0.1, 0.2, 0.3, -0.3, 1e16, -1e16, 1e-300, 0.0, -0.0, 3.5,
+        ];
+        let mut checks = 0usize;
+        for _ in 0..400 {
+            let n = (next() % 40) as usize;
+            let mut p = Polynomial::default();
+            for _ in 0..n {
+                let k = 1 + (next() % 3) as usize;
+                let mut factors: Vec<(ExprId, u32)> = (0..k)
+                    .map(|_| (ExprId((next() % 6) as usize), 1 + (next() % 2) as u32))
+                    .collect();
+                // Unsorted factors on purpose: both versions sort them first.
+                factors.reverse();
+                factors.dedup_by_key(|(i, _)| i.0);
+                p.monomials.push(Monomial {
+                    coeff: coeffs[(next() % coeffs.len() as u64) as usize],
+                    factors,
+                });
+            }
+            let mut a = p.clone();
+            let mut b = p;
+            canonicalise(&mut a);
+            canonicalise_reference(&mut b);
+            assert_eq!(a.monomials.len(), b.monomials.len());
+            for (x, y) in a.monomials.iter().zip(&b.monomials) {
+                assert_eq!(x.coeff.to_bits(), y.coeff.to_bits());
+                assert_eq!(x.factors, y.factors);
+                checks += 1;
+            }
+        }
+        assert!(checks > 1000, "only {checks} monomials compared");
+    }
 
     fn make_var(arena: &mut ExprArena, name: &str, idx: usize) -> ExprId {
         arena.add(ExprNode::Variable {
