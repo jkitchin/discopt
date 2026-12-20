@@ -17423,11 +17423,6 @@ mod tests {
         );
     }
 
-    /// 8.33: a root round's bare NS bound abstains on a basic surplus whose reduced
-    /// cost is rounding noise of the wrong sign (its box is open above, so the noise
-    /// times infinity sinks the bound); the node ladder certifies it. `min x + y`,
-    /// `x + y - s1 = 1`, `x - s2 = 2`, optimum 2 with duals (0, 1); noise of -1e-12 on
-    /// the first dual gives `s1` a reduced cost of -1e-12.
     #[test]
     fn ns_project_basis_parses_or_refuses_2705() {
         let mut checks = 0;
@@ -17445,6 +17440,11 @@ mod tests {
         assert_eq!(checks, 8);
     }
 
+    /// 8.33: a root round's bare NS bound abstains on a basic surplus whose reduced
+    /// cost is rounding noise of the wrong sign (its box is open above, so the noise
+    /// times infinity sinks the bound); the node ladder certifies it. `min x + y`,
+    /// `x + y - s1 = 1`, `x - s2 = 2`, optimum 2 with duals (0, 1); noise of -1e-12 on
+    /// the first dual gives `s1` a reduced cost of -1e-12.
     #[test]
     fn ns_ladder_certifies_what_the_bare_bound_abstains_on() {
         let a = [1.0, 1.0, -1.0, 0.0, 1.0, 0.0, 0.0, -1.0];
