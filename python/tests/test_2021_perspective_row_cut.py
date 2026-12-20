@@ -285,7 +285,9 @@ def test_flag_off_rows_are_byte_identical(monkeypatch):
     n = sum(v.size for v in m._variables)
     x_star = np.random.default_rng(3).random(n)
     d0, a0, b0 = _oa_rows(m, x_star, False, monkeypatch)
-    assert not hasattr(d0.evaluator, "_perspective_row_terms")
+    # #2694: assigned None (not left absent) so a reused evaluator cannot keep
+    # an earlier decomposition's terms; every reader uses getattr(..., None).
+    assert getattr(d0.evaluator, "_perspective_row_terms", None) is None
     _d1, a1, b1 = _oa_rows(_portfolio(), x_star, True, monkeypatch)
     assert len(a0) == len(a1) > 0
     for r0, r1 in zip(a0, a1):
