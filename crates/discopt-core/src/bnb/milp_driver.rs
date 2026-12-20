@@ -4836,6 +4836,51 @@ struct DiveState {
     fixtolpsol: bool,
 }
 
+/// The integral columns (`is_int`: integer and implied integer) not fixed in `l`/`u`.
+fn unfixed_integral_cols(is_int: &[bool], l: &[f64], u: &[f64]) -> Vec<usize> {
+    (0..is_int.len())
+        .filter(|&j| is_int[j] && l[j] < u[j])
+        .collect()
+}
+
+/// The share of `cols` fixed in `l`/`u` (0 for an empty set).
+fn fixed_share(cols: &[usize], l: &[f64], u: &[f64]) -> f64 {
+    if cols.is_empty() {
+        return 0.0;
+    }
+    cols.iter().filter(|&&j| l[j] >= u[j]).count() as f64 / cols.len() as f64
+}
+
+/// `DISCOPT_HIGHS_RENS_INTEGRAL_RATE` (#2674): a RENS/RINS dive measures its fixing
+/// rate as HiGHS's `HeuristicNeighbourhood::getFixingRate` does: integral columns
+/// (integer and implied integer, HiGHS's `integral_cols`) fixed in the dive's domain,
+/// propagation included, over those unfixed when the dive started. Ours counted only
+/// the true integer columns the dive branches on. Where presolve marks many implied
+/// integers the two differ by a large factor: on edgecross20-040 HiGHS's 0.304 is 332 of
+/// 1,091 integral columns, its sub-MIP presolves to 705 columns and solves in 1 node and
+/// 67 LP iterations; ours stopped at 0.305 of 380 integer columns, about 116 fixed, and
+/// its sub-MIP presolved to 875 columns and ran 8 nodes and 3,588 LP iterations (3.3 s).
+/// HiGHS's own presolve on our sub-MIP input leaves the same 875 (measured), so the gap
+/// is the dive's stopping point, not presolve. Primal only: the rate decides when a dive
+/// stops and hands over its sub-MIP. Default OFF pending its panel; garbage is refused.
+fn rens_integral_rate_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = RENS_INTEGRAL_RATE_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_RENS_INTEGRAL_RATE") {
+        Err(_) => false,
+        Ok(v) => parse_switch("DISCOPT_HIGHS_RENS_INTEGRAL_RATE", &v),
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`rens_integral_rate_enabled`].
+    static RENS_INTEGRAL_RATE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE` (#2674): a heuristic sub-MIP's root skips the
 /// legacy continuous-repair dive ([`try_dive_repair`]). HiGHS's sub-MIP root runs
 /// randomized rounding, shifting, the root reduced-cost heuristic and RENS
@@ -5345,9 +5390,20 @@ fn try_rens_highs(
     if n_total == 0 {
         return None;
     }
-    let rate = |l: &[f64], u: &[f64]| {
-        free_ints.iter().filter(|&&j| l[j] >= u[j]).count() as f64 / n_total as f64
+    // HiGHS's `HeuristicNeighbourhood`: the share of `integral_cols` (integer and
+    // implied-integer columns) unfixed when the dive starts that the dive's domain has
+    // fixed since, propagation included ([`rens_integral_rate_enabled`]).
+    let integral: Vec<usize> = if rens_integral_rate_enabled() {
+        unfixed_integral_cols(&cut.is_int_full[..ns], &l, &u)
+    } else {
+        Vec::new()
     };
+    let rate_cols: &[usize] = if integral.is_empty() {
+        &free_ints
+    } else {
+        &integral
+    };
+    let rate = |l: &[f64], u: &[f64]| fixed_share(rate_cols, l, u);
     // HiGHS's dive domain propagates the objective against `upper_limit` as well as the
     // rows (`HighsDomain::ObjectivePropagation`, set up in `runSetup`): near an
     // incumbent that is what fixes a neighbourhood infeasible before its sub-MIP
@@ -5670,11 +5726,12 @@ fn try_rens_highs(
         let rens_trace = std::env::var_os("DISCOPT_RENS_TRACE").is_some();
         if rens_trace {
             eprintln!(
-                "RENS depth={} rins={} upper={:?} free_ints={} fixing={:.3} dive_s={:.3}",
+                "RENS depth={} rins={} upper={:?} free_ints={} integral={} fixing={:.3} dive_s={:.3}",
                 MILP_DEPTH.with(|d| d.get()),
                 inc.is_some(),
                 upper_limit,
                 n_total,
+                integral.len(),
                 fixing,
                 t0.elapsed().as_secs_f64()
             );
@@ -23103,6 +23160,32 @@ mod tests {
         }
         assert!(kept >= 20, "only {kept} problems compared");
         assert!(cut_off >= 10, "the root cutoff fired on only {cut_off}");
+    }
+
+    /// `DISCOPT_HIGHS_RENS_INTEGRAL_RATE` (#2674): the dive's fixing rate counts
+    /// implied-integer columns, fixed by propagation, over every integral column unfixed
+    /// at the start, as HiGHS's `HeuristicNeighbourhood` does; the integer-only count
+    /// (the default) reads the same domain as a much lower rate.
+    #[test]
+    fn dive_fixing_rate_counts_implied_integers_2674() {
+        // Columns 0-1 integer, 2-5 implied integer, 6 continuous; 0 fixed globally.
+        let is_int = [true, true, true, true, true, true, false];
+        let l0 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let u0 = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 5.0];
+        let integral = unfixed_integral_cols(&is_int, &l0, &u0);
+        assert_eq!(integral, vec![1, 2, 3, 4, 5]);
+        // The dive fixes column 1; propagation fixes the implied columns 2 and 3 and
+        // the continuous column 6.
+        let l = [1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 2.0];
+        let u = [1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 2.0];
+        assert!((fixed_share(&integral, &l, &u) - 0.6).abs() < 1e-12);
+        let free_ints = [1usize];
+        assert!((fixed_share(&free_ints, &l, &u) - 1.0).abs() < 1e-12);
+        assert_eq!(fixed_share(&[], &l, &u), 0.0);
+        RENS_INTEGRAL_RATE_TEST.with(|c| c.set(Some(true)));
+        assert!(rens_integral_rate_enabled());
+        RENS_INTEGRAL_RATE_TEST.with(|c| c.set(None));
+        assert!(!rens_integral_rate_enabled(), "default OFF");
     }
 
     /// `DISCOPT_HIGHS_HEUR_TIME_CHARGE` (#2674): heuristic seconds become search LP

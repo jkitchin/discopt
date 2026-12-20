@@ -25015,3 +25015,20 @@ iterations. Ours at 30.5% presolves 4,544x1,091 to 3,431x875 (193 columns fixed)
 HiGHS's sub-MIPs are. Next for edgecross20-040: why the same fixing rate leaves 875
 columns after our presolve and 705 after HiGHS's (the dive's propagated fixings, or the
 sub-MIP presolve's reductions), which decides whether the sub-MIP is a 1-node solve.
+
+**The sub-MIP gap was the dive's fixing rate, not presolve (2026-12-20).** Dumping our
+RENS sub-MIP inputs and running HiGHS's presolve on them leaves the same column counts as
+ours (994, 843, 894), so presolve is at parity. Dumping HiGHS's own sub-MIP input shows
+where it differs: at rate 0.304 it has 332 of 1,091 integral columns fixed. HiGHS's rate
+(`HeuristicNeighbourhood::getFixingRate`) is integral columns (integer and implied
+integer) fixed since the dive started, propagation included, over those unfixed at the
+start; ours counted only the 380 true integers, so on a model whose presolve marks 711
+implied integers our dive stopped about 3x earlier. `DISCOPT_HIGHS_RENS_INTEGRAL_RATE`
+(default OFF) computes HiGHS's rate. edgecross20-040, 8-instance panel, 3 clean reps:
+311 nodes vs 189-196 at 30 s, bound 36 vs 31, the other 7 unchanged; at 60 s it certifies
+in 35.8 s (sub-MIP 6.2 s), and with `DISCOPT_HIGHS_DIVE_OBJ_LIMIT` too in 33.5 s (sub-MIP
+3.8 s). HiGHS: 11.2 s. What remains is node LPs: 83,822 node-LP iterations for 374 nodes
+(about 224 per node) against HiGHS's 55,955 LP iterations in all, 28,060 of them strong
+branching (about 71 per node outside it); our pivots cost about 180 us, so the gap is
+iterations per node, and 3.4 s of exact DSE weight starts (188).
+
