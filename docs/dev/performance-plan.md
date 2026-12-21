@@ -25414,7 +25414,105 @@ Without those two the INF totals are R 1.32 s, H 1.65 s.
   no exact correction of it certifies on either LP.
 - `DISCOPT_MILP_ROOT_SEPA_CAP` as the fix for `infeasible-mip1`: harmful on MIPLIB-38 (above).
 
-## 188. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
+## 188. #2747: gas11's slowdown under the clock was a refused unbounded ray (2026-12-21)
+
+**The issue's reading, checked.** #2747 reported gas11 (HiGHS `check/instances`,
+unbounded) at 3,456 phase-1 pivots and 68 refactorizations under
+`DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` against 846 and 20 without, with 8 FT-update failures
+and 32 `RefacCap` refactorizations that the clock should not produce. Its hypothesis was
+that the FT failures, or a loop mixing the interval and the clock, land the primal on a
+worse basis. Falsified: a per-solve trace (`main` at `af6baf4`, Rust engine) shows the
+first solve's phase 1 takes the *same* path length under the clock (5 clock
+refactorizations, no FT failure). What multiplies the totals is that the solve is run
+eight times. Phase 2 reached a ray at pivot 542 that `ray_certifies_unbounded` refused,
+found no #1597 rescue row, and exited `Numerical`. The dense retry re-ran it (same path,
+same refusal), and the feral `engine_retry` re-ran it twice more on feral, which keeps the
+fixed interval: those runs are the `RefacCap` 32 and the FT failures. The solver's second
+LP entry repeated all four. Without the clock the same refusal happened at pivot 552, but
+a sub-`tol` rescue pivot tripped the pivot-trouble check, which refactorized, and the ray
+then certified: the fixed interval was lucky, not right.
+
+**A second hypothesis, also falsified.** HiGHS declares primal unboundedness only from
+fresh data (`kRebuildReasonPossiblyPrimalUnbounded`, `HEkkPrimal::solvePhase2`), so the
+first candidate was "refactorize before trusting or rescuing a ray found on an updated
+factor". Prototyped: it fired 8 times and the ray was refused again on every fresh
+factor. Not shipped.
+
+**The cause.** The refused rays carried FTRAN roundoff on free columns: with
+max|d| = 82.7, entries of -1.07e-14, 2.4e-15 and 2.7e-17, each the only term in its row.
+The row test is relative to the row's own accumulation, so each read as a relative
+residual of 1. They are under `ε·max|d|` = 1.8e-14, the floor the #1597 rescue already
+treats as not real.
+
+**The change.** `ray_certifies_unbounded` zeroes ray entries at or below `ε·max|d|` before
+its checks, and every check then runs on the cleaned vector, which is also the ray
+exported. Not a looser certificate: the floor scales with the ray, and the vector that
+passes is the one returned. No flag: it only turns a refusal into a certified verdict.
+New counter `UnboundedRayRoundoffZeroed`.
+
+**Measurements (fresh process per solve).**
+
+- gas11, 9 interleaved reps, load ~1.9: main 0.192 s median, fix 0.117 s (sd 0.005),
+  HiGHS route 0.117 s (sd 0.014). The fix's profile: 808 phase-1 pivots, 12
+  refactorizations, 0 retries, 0 FT failures.
+- `lp_milp_panel.py run --panel L --panel M --panel INF --arms R,H --rounds 3
+  --time-limit 20`, main then fix (sequential): 390 comparisons each, `incorrect_count`
+  0 in both; R status, nodes and objective identical on all 65 instances; certified
+  192 = 192; R wall geomean fix/main 1.013 (sd log 0.072; the untouched H arm moved
+  +1.6% in total, so that is load); gas11 R 0.179 -> 0.112 s (H 0.102).
+- Neutrality probe (`DISCOPT_PROFILE=1`, Rust engine, 20 s): the zeroing never fired on
+  MIPLIB-38, so those solves are unchanged by construction. On the 74-instance MINLP
+  corpus it fired on prolog and wallfix. A/B, 3 interleaved reps each: prolog went from 24
+  refused rays and 24 `Numerical` LP verdicts per solve to 0, with status, objective and
+  nodes identical. wallfix's counters are identical in both arms, and its nodes vary
+  within the same time-limit spread (2,021-2,267 main, 2,057-2,303 fix).
+
+### 188.1 The rest of the gap to HiGHS: the cold dual threw its verdict away
+
+After the fix above, the panel still had gas11 ~10 ms over the HiGHS route (R 0.112 s,
+H 0.102 s). This gap predates #2705 (0.115 vs 0.095 before it). Warm, in one process,
+the R route took 37 ms and the H route 22 ms. Timing each step of the pure-LP binding
+(`solve_lp_warm_csc_py`, `cold_dual=True`):
+
+| step | time | result |
+|---|---|---|
+| LP presolve | 0.6 ms | declined |
+| dual phase 1 (`dual_infeasible_start`) | 3.8 ms | `None`: a free column keeps a dual infeasibility |
+| its fallback, the primal from the slack start | 9.5 ms | `Unbounded`, ray certified, 542 pivots |
+| `cold_dual_csc` | | refuses it: it kept only `Optimal` and `Infeasible` |
+| the binding's cold primal | 9.9 ms | the same `Unbounded`, 542 pivots again |
+
+**The change.** `cold_dual_csc` keeps an `Unbounded` verdict when its ray certifies on
+the original, unscaled columns, bounds and cost, as it already keeps a Farkas ray
+verified there. A logical column (fixed at `[0, 0]`) may not move. The certificate is
+the primal loop's own, refactored into `primal_ray_certifies_cols` so that both use one
+check. The presolve callers still decline anything but `Optimal`; every Python caller
+already handles `unbounded` from the cold primal, and verifies the ray exactly
+(`primal_ray_verified`). New counter `ColdDualUnboundedKept`.
+
+**Measured.** gas11, 11 interleaved fresh-process reps: previous commit 0.131 s median,
+this change 0.121 s (sd 0.007), HiGHS route 0.122 s (sd 0.009). Warm: 26 ms against
+HiGHS's 23 ms. L/M/INF panel (same command, against the previous commit's run): 390
+comparisons, `incorrect_count` 0; R status, nodes and objective identical on all 65;
+certified 192 = 192; R wall geomean 1.026 (sd log 0.066) against an H-arm drift of 1.027,
+so load. **gas11 R 0.099 s, H 0.100 s.** `ColdDualUnboundedKept` fired on none of
+MIPLIB-38 or the 74-instance MINLP corpus (20 s, Rust engine), so those solves are
+unchanged by construction.
+
+**Falsified on the way: the primal from phase 1's basis.** HiGHS, when dual phase 1 ends
+`kUnboundedOrInfeasible`, runs the primal from the current basis (`HEkk::solve`,
+1.15.1), not from the start. Prototyped by calling `solve_lp_cols_warm` from phase 1's
+basis: 542 pivots, the same as from the slack start, because discopt's warm primal
+needs a primal-feasible start and otherwise falls back to the cold two-phase solve. So
+the 3.8 ms phase 1 is still wasted on this class. Using its basis needs a primal phase 1
+from an arbitrary basis (HiGHS's composite phase 1), which discopt's primal (artificial
+basis) does not have. Not done here.
+
+What is left on gas11 is that phase 1 and the exact rational check of a larger ray
+(support 114 against HiGHS's 15; 3.9 ms against 0.4 ms in `_exact_ray`). Both are below
+the run-to-run spread of the panel's metric.
+
+## 189. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
 
 **A sub-MIP's cutoff fathomed improving points (fixed).** `TreeManager::cutoff_for(v)`
 assumed `v` is a value of the problem's own objective lattice and fathomed at `v - g`.

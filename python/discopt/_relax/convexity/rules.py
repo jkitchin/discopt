@@ -68,6 +68,7 @@ from typing import Any, Optional, TypeVar, cast
 
 import numpy as np
 
+from discopt import _timing
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -1985,11 +1986,16 @@ def _run_with_deep_recursion(fn: Callable[[], _T], *, depth_need: int) -> _T:
     def _worker() -> None:
         old = sys.getrecursionlimit()
         sys.setrecursionlimit(depth_need)
+        # #2750: the boundary-time totals are thread-local, so the native time
+        # ``fn`` spends here must be carried back, or the caller's profile
+        # reports it as Python.
+        before = _timing.snapshot()
         try:
             box["value"] = caller_ctx.run(fn)
         except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
             box["error"] = exc
         finally:
+            box["timing"] = _timing.since(before)
             sys.setrecursionlimit(old)
 
     def _inline() -> _T:
@@ -2022,6 +2028,8 @@ def _run_with_deep_recursion(fn: Callable[[], _T], *, depth_need: int) -> _T:
             threading.stack_size(old_stack)
         except (ValueError, RuntimeError, OverflowError):
             pass
+    if "timing" in box:
+        _timing.absorb(cast(dict, box["timing"]))
     if "error" in box:
         raise cast(BaseException, box["error"])
     return cast(_T, box["value"])
