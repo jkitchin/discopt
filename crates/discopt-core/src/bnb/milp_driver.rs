@@ -4222,7 +4222,14 @@ fn root_gap_exit_enabled() -> bool {
 /// loop ran to the caller's `cut_rounds` (150): on `chimera_mis-01` the root added
 /// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
 /// at its cap of 87, reaching the same bound (-489) at round 87.
-/// Default OFF until its §5 panel; garbage is refused.
+/// Default OFF; garbage is refused. Its §5 panel (#2722, 2026-12-20) measured it harmful
+/// on its own: on HiGHS's `infeasible-mip1` the cap takes the solve from 0.60 to 0.14 s
+/// (the uncapped loop runs about 143 rounds in each of the reduced and original solves,
+/// the bound rising every round so the stall rule never fires), but on MIPLIB-38 (Rust
+/// route, 20 s) it lost 2 certified instances (`enlight_hard`, `gsvm2rl3`) and took
+/// `enlight8` from 81 to 3073 nodes (1.5 -> 5.8 s). HiGHS pairs the cap with root
+/// restarts and a tree that closes `enlight8` in 247 nodes; ours needs the extra root
+/// rounds (#2700). Row in `docs/dev/flag-retirement-audit.md`.
 fn root_sepa_cap_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_ROOT_SEPA_CAP") {
         Err(_) => false,

@@ -322,14 +322,27 @@ def test_fraction_free_exact_check_is_bound_neutral_2720():
     fraction-free route (``DISCOPT_FARKAS_FRACTION_FREE``) are the rational reference's
     values in another representation. ``check`` runs the reference beside it on every
     solve and every exact reduced cost and panics on a disagreement; the search, its
-    exact rescues and the rays it exports are those of ``=0``."""
+    exact rescues and the rays it exports are those of ``=0``. The fraction-free
+    elimination serves the legacy pivots only (#2722's Markowitz pivots stay rational),
+    so both arms pin them with ``DISCOPT_FARKAS_SMALL_CORRECTION=0``."""
+    legacy = {"DISCOPT_FARKAS_SMALL_CORRECTION": "0"}
     chk = _probe(
-        "misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FRACTION_FREE="check"
+        "misc05inf_exact_farkas_probe.npz",
+        "choose",
+        400,
+        DISCOPT_FARKAS_FRACTION_FREE="check",
+        **legacy,
     )
     ref = _probe(
-        "misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FRACTION_FREE="0"
+        "misc05inf_exact_farkas_probe.npz",
+        "choose",
+        400,
+        DISCOPT_FARKAS_FRACTION_FREE="0",
+        **legacy,
     )
     assert chk["ctr"]["FarkasFfAttempt"] > 0
+    assert chk["ctr"]["FarkasFfSolve"] > 0
+    assert ref["ctr"]["FarkasFfSolve"] == 0
     assert chk["ctr"]["FarkasFfOverCap"] == 0
     assert ref["ctr"]["FarkasFfAttempt"] == 0
     assert (chk["status"], chk["nodes"]) == (ref["status"], ref["nodes"])
@@ -412,14 +425,29 @@ def test_claim_mode_reduced_search_falls_back_to_the_original_2720():
     unresolved (status ``other``; 94 nodes on the 2026-12-21 tree), and the engine's
     two-route rule then left the IIS incomplete. The reduced search now stops at its
     first unresolved floor without an incumbent and the driver solves the original,
-    which proves it."""
-    on = _probe("misc05inf_claim_undecided_probe.npz", "choose", 100000)
+    which proves it.
+
+    #2722: with the exact check's Markowitz pivots (``DISCOPT_FARKAS_SMALL_CORRECTION``,
+    the default) those node LPs are certified and the reduced search proves the probe
+    infeasible itself (14 nodes, fallback on or off), so the fallback arms run on the
+    legacy pivots, where the unresolved nodes remain."""
+    legacy = {"DISCOPT_FARKAS_SMALL_CORRECTION": "0"}
+    on = _probe("misc05inf_claim_undecided_probe.npz", "choose", 100000, **legacy)
     off = _probe(
         "misc05inf_claim_undecided_probe.npz",
         "choose",
         100000,
         DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK="0",
+        **legacy,
     )
+    default = _probe(
+        "misc05inf_claim_undecided_probe.npz",
+        "choose",
+        100000,
+        DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK="0",
+    )
+    assert default["status"] == "infeasible"
+    assert default["ctr"]["ClaimReducedUndecided"] == 0
     plain = _probe("misc05inf_claim_undecided_probe.npz", "off", 100000)
     assert on["ctr"]["ClaimReducedUndecided"] > 0
     assert on["status"] == "infeasible"
