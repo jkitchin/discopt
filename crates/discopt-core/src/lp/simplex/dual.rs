@@ -7099,6 +7099,7 @@ mod tests {
         let start = Basis {
             col_status,
             basic_vars,
+            dse: None,
         };
         reset();
         set_enabled(true);

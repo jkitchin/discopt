@@ -150,7 +150,24 @@ _BUDGET = 6
 # runner executes. Under it, budgets 1-24 reject at 11 (row 7 off by 1.871e-6, a
 # refusal that moves the answer) and 21-24 (row 5 off by 2.907e-6, a refusal that ends
 # identical); 12 verifies. (11, 12) covers both gate outcomes at the old cost.
-_CONTROL_BUDGETS = (11, 12)
+#
+# Re-measured with the #2674 HiGHS-stack bundle default ON (2026-12-21, same kernel):
+# budgets 1-24 hand the gate a rejected point at 7 (row 5 off by 2.725e-6), 13 and 14
+# (1.635e-6) and 18 (3.270e-6), each a repair that ends identical, and at 19-24 (row 6
+# off by 1.053e-6), each a refusal. At 19 the refusal keeps a verified 0.028294210 where
+# the stub returns 0.028292400, bound unchanged. At 20-24 the run goes on past the
+# refusal, finds a better verified point (0.028292250) and certifies it, with bound
+# 0.0282902119 against the stub's 0.0282902118 (both below MINLPLib's 0.0282902203):
+# sound, but it fails the "no better than the stub" and "bound unchanged" assertions
+# below, which assume the refusal ends the run. A refusal therefore needs budget 19,
+# and 18 and 19 cost 31 s each on this pinned route (22 s with the bundle off; 16 s
+# with only `DISCOPT_LP_DUAL_DSE_CARRY=0`, which moves this legacy-engine OA run onto a
+# different path: 242k against 161k dual pivots. The default route is unchanged,
+# 6,805 pivots either way). Too slow for this lane, so the control runs two repairs,
+# 2.4 s and 6.9 s; the refusal outcome is covered by the gate's unit tests below
+# (`test_gate_refuses_to_certify_a_point_it_cannot_repair`,
+# `test_a_refusal_downgrades_the_solve_result`).
+_CONTROL_BUDGETS = (7, 13)
 _TL = 300.0  # deliberately non-binding; see above
 
 
