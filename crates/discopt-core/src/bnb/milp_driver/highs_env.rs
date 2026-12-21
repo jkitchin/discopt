@@ -769,7 +769,7 @@ pub(super) fn node_iteration_limit(
 /// diverging node HiGHS's round adds 3 rows and raises the bound by 3,762 while
 /// discopt's adds 1 row and 164; downstream discopt is weaker on 1,349 of 1,727 boxes.
 ///
-/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 188); `=0` opts out. Its 2026-11-26 §5 panel alone (MIPLIB-38 + M,
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 192); `=0` opts out. Its 2026-11-26 §5 panel alone (MIPLIB-38 + M,
 /// 2,000 nodes) was bar-1 clean with -35 % nodes over the both-certified rows, but
 /// lost bell5's certificate at the node cap and failed bars 2a/2e; the #2674 bundle
 /// it graduated with passed both bars. The row is in `docs/dev/flag-retirement-audit.md`.
@@ -1336,7 +1336,7 @@ const NODE_BASIS_CAP: usize = 4096;
 /// (`NodeData::nodeBasis`): a node reached by a backtrack or a queue pick starts its LP
 /// from its parent's optimal basis, not from the last LP solved. Changes the pivot path
 /// only (every node LP is still solved to its own optimum). Default ON since 2026-12-21
-/// (graduated with the #2674 bundle, performance-plan section 188); `=0` opts out.
+/// (graduated with the #2674 bundle, performance-plan section 192); `=0` opts out.
 fn node_basis_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_NODE_BASIS") {
         Err(_) => true,
@@ -1357,7 +1357,7 @@ fn node_basis_enabled() -> bool {
 /// the exported duals ([`super::node_lp`]); a bound that does not clear the cutoff
 /// re-solves the LP without the limit. Changes the pivot work and what a pruned node
 /// leaves behind (no LP objective, point or basis), never which nodes the cutoff
-/// prunes. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 188); `=0` opts out.
+/// prunes. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 192); `=0` opts out.
 fn lp_obj_bound_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_LP_OBJ_BOUND.with(|f| f.get()) {
@@ -1387,7 +1387,7 @@ fn lp_obj_bound_offset(lim: f64) -> f64 {
 /// over the node's path plus the child's branching, as HiGHS's `strongBranch` calls
 /// `orbitalFixing` / `propagateOrbitopes`. Bound-changing: the child LP, its score and
 /// what it proves change.
-/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 188); `=0` opts out.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 192); `=0` opts out.
 fn sym_sb_children_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_SYM_SB_CHILDREN") {
         Err(_) => true,

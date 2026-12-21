@@ -24,8 +24,8 @@ use crate::bnb::convex_quad_cuts::{
 use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, ProofReject};
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::spatial_kernel::{
-    solve_spatial_node_tol, solve_spatial_node_with_cuts, EnvTerm, FixedRow, SpatialKernelSpec,
-    SpatialNodeResult, UniTerm,
+    farkas_robust_all_nodes_enabled, solve_spatial_node_tol, solve_spatial_node_with_cuts, EnvTerm,
+    FixedRow, SpatialKernelSpec, SpatialNodeResult, UniTerm,
 };
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
@@ -1546,8 +1546,9 @@ pub fn solve_spatial_tree_lns(
         // still cannot be interrupted. See `node_lp_opts`.
         let node_opts = node_lp_opts(opts, deadline);
         let t_node = Instant::now();
-        // #2649: the tolerance-robust Farkas verdict at the root only (see
-        // `solve_spatial_node_tol`).
+        // #2649: the tolerance-robust Farkas verdict at the root, and at every node
+        // (`farkas_robust_all_nodes_enabled`, see `solve_spatial_node_tol`).
+        let tol_robust_here = node_count == 1 || farkas_robust_all_nodes_enabled();
         let mut node = solve_spatial_node_tol(
             spec,
             &lo,
@@ -1557,7 +1558,7 @@ pub fn solve_spatial_tree_lns(
             parent_basis.as_ref(),
             &inherited_cuts,
             config.node_lp_slack_retry,
-            node_count == 1,
+            tol_robust_here,
         );
         if let Some(decided) = node.slack_retry {
             n_slack_retries += 1;
@@ -1605,7 +1606,7 @@ pub fn solve_spatial_tree_lns(
                 &inherited_cuts,
                 &mut n_lp_solves,
                 &mut n_node_pivots,
-                node_count == 1,
+                tol_robust_here,
             );
             node_cuts = sep.cuts;
             n_cut_rounds += sep.rounds;
@@ -1641,7 +1642,7 @@ pub fn solve_spatial_tree_lns(
                     parent_basis.as_ref(),
                     &inherited_cuts,
                     config.node_lp_slack_retry,
-                    node_count == 1,
+                    tol_robust_here,
                 );
                 if let Some(decided) = retry.slack_retry {
                     n_slack_retries += 1;

@@ -1293,8 +1293,9 @@ pub(crate) const FARKAS_ROBUST_TOL: f64 = 1e-8;
 /// same rule (#2581), so one opt-out restores exact-box verdicts on both. Default
 /// ON; `0`/`false`/`no`/`off` (case-insensitive) is off, as in Python. Read once.
 ///
-/// Kept as an opt-out for A/B only (CLAUDE.md §5). The kernel applies it at the
-/// root only (see [`solve_spatial_node_tol`]). The ON arm fathoms a root in
+/// Kept as an opt-out for A/B only (CLAUDE.md §5). The kernel applies it at every
+/// node, or at the root only with `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES=0` (see
+/// [`solve_spatial_node_tol`]). The ON arm fathoms a root in
 /// strictly fewer cases than the OFF arm (a ray that proves the widened box empty
 /// proves the exact box empty too), and the bound it gives a root it no longer
 /// fathoms comes from a relaxation of a superset of the root box, so it adds no
@@ -1308,6 +1309,50 @@ pub(crate) fn farkas_robust_margin_enabled() -> bool {
             "0" | "false" | "no" | "off"
         ),
     })
+}
+
+/// `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES` -- whether the tree applies the
+/// tolerance-robust Farkas verdict ([`tolerance_robust_verdict`]) at every node, not
+/// only at the root. Default ON; `0`/`false`/`no`/`off` (case-insensitive) restores
+/// the root-only rule. Read once. A correctness fix (performance-plan section 190):
+///
+/// An exact Farkas fathom below the root proves the node's EXACT polytope empty,
+/// which says nothing about the points the solver accepts as feasible (within the
+/// feasibility tolerance). With the root alone robust, MINLPLib `maxmineig2`
+/// (infeasible in exact arithmetic, optimal at 0.3955068972 to 1e-8) entered the
+/// kernel with a worse incumbent (0.40455, from the undercover sub-MIP since #2715),
+/// both children of the root were fathomed by exact rays, and the kernel exited
+/// `optimal` at 0.39737 with that bound. The same rule let `cstr_nt5_hull_0008`
+/// certify 3.008872066 to a 1e-6 gap with bound 3.0088691, while a point at 3.0088622
+/// passes `verify_point`. With every node robust both are sound: maxmineig2
+/// certifies 0.39551 and cstr_nt5_hull_0008 3.0088622.
+///
+/// A node it no longer fathoms is bounded by a relaxation of a superset of its box
+/// (see [`tolerance_robust_verdict`]), so the rule fathoms in strictly fewer cases
+/// and adds no false bound. Its cost is the nodes it keeps open: #2649 measured
+/// `cstr_nt5_bigm_0006` at `gap_tolerance=1e-6` going from certified in 7.2 s to the
+/// 120 s limit, which is the price of not certifying past points the tolerance
+/// admits. Kept as an opt-out for A/B only (CLAUDE.md section 5). A value it does
+/// not recognize panics ([`parse_farkas_robust_all_nodes`]) instead of picking an arm.
+pub(crate) fn farkas_robust_all_nodes_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES").unwrap_or_default();
+        parse_farkas_robust_all_nodes(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+/// The parse table behind [`farkas_robust_all_nodes_enabled`]; garbage is refused,
+/// not defaulted (as `milp_driver`'s flags do).
+fn parse_farkas_robust_all_nodes(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => Ok(false),
+        "" | "1" | "true" | "yes" | "on" => Ok(true),
+        other => Err(format!(
+            "DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES={other:?} is not recognized (expected \
+             1/true/yes/on or 0/false/no/off). Refusing rather than silently picking an arm."
+        )),
+    }
 }
 
 /// `v` moved outward by `tol * max(1, |v|)`, unless it is an open (`|v| >= 1e20`)
@@ -1545,15 +1590,18 @@ pub fn solve_spatial_node_with_cuts(
 /// ([`tolerance_robust_verdict`], #2649) applied when `tol_robust` is set and
 /// `DISCOPT_FARKAS_ROBUST_MARGIN` is on.
 ///
-/// The tree sets `tol_robust` at the ROOT only. There a Farkas fathom of a node
-/// empty only within the feasibility tolerance declares the whole problem
-/// infeasible: measured on maxmineig2, the kernel exited `root LP infeasible` and
-/// handed the solve to the Python tree. Below the root the rule was measured
-/// harmful: on `gdp_cstr/cstr_nt5_bigm_0006` at `gap_tolerance=1e-6`, 679 of 1393
-/// node LPs were empty only within 1e-8; bounding them over the widened box put
-/// their bounds ~2e-6 relative below the incumbent, and the solve went from
-/// certified in 7.2 s to the 120 s limit (still 374 such nodes with an absolute
-/// 1e-8 row pad). Exact verdicts below the root are the kernel's established rule.
+/// The tree sets `tol_robust` at every node (at the root only with
+/// `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES=0`, see
+/// [`farkas_robust_all_nodes_enabled`]). At the root a Farkas fathom of a node empty
+/// only within the feasibility tolerance declared the whole problem infeasible
+/// (maxmineig2: the kernel exited `root LP infeasible`). Below it, such a fathom
+/// certified a false optimum (maxmineig2 at 0.39737) and a false 1e-6 bound
+/// (`cstr_nt5_hull_0008`). #2649 had measured the rule below the root as harmful on
+/// `gdp_cstr/cstr_nt5_bigm_0006` at `gap_tolerance=1e-6`: 679 of 1393 node LPs were
+/// empty only within 1e-8, bounding them over the widened box put their bounds ~2e-6
+/// relative below the incumbent, and the solve went from certified in 7.2 s to the
+/// 120 s limit. Its sibling `cstr_nt5_hull_0008` shows those bounds are not slack: a
+/// point 3.3e-6 relative below its old certified optimum passes `verify_point`.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_spatial_node_tol(
     spec: &SpatialKernelSpec,
@@ -1956,6 +2004,21 @@ mod tests {
         let (res, _, solves, _, _) = tolerance_robust_verdict(&spec, &lo, &hi, &lp, sol, &opts);
         assert_eq!(res.status, LpStatus::Infeasible);
         assert_eq!(solves, 0);
+    }
+
+    /// The all-nodes switch refuses a value it does not recognize (a letter `O` for
+    /// `0` would otherwise keep it on silently).
+    #[test]
+    fn farkas_robust_all_nodes_parse_refuses_garbage() {
+        for on in ["", "1", "true", "YES", " on "] {
+            assert_eq!(parse_farkas_robust_all_nodes(on), Ok(true), "{on:?}");
+        }
+        for off in ["0", "false", "No", "OFF"] {
+            assert_eq!(parse_farkas_robust_all_nodes(off), Ok(false), "{off:?}");
+        }
+        for bad in ["O", "2", "maybe"] {
+            assert!(parse_farkas_robust_all_nodes(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// #2649: a node empty by a real margin is still fathomed.

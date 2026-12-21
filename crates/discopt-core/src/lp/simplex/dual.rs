@@ -777,7 +777,7 @@ fn dual_dse_exact_start_env() -> Option<bool> {
 /// only after the matrix changes. The weights ride on the returned optimal `Basis`
 /// (`Basis::dse`), so a warm start reuses them exactly when the basis it is handed came
 /// from that solve: a child warm-started from its parent's basis, a strong-branching
-/// probe or re-solve from the node's basis. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 188);
+/// probe or re-solve from the node's basis. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 192);
 /// `=0` opts out. Garbage is
 /// refused. See `DseCarry`.
 ///

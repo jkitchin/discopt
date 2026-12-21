@@ -25512,7 +25512,313 @@ What is left on gas11 is that phase 1 and the exact rational check of a larger r
 (support 114 against HiGHS's 15; 3.9 ms against 0.4 ms in `_exact_ray`). Both are below
 the run-to-run spread of the panel's metric.
 
-## 189. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
+## 189. #2721: the HiGHS-blocked whole-MINLPLib A/B, attributed; the late-restart gate (2026-12-21)
+
+**The issue.** #2721 asked for the A/B of #2676's comment re-run on current `main` over
+all of MINLPLib, every instance certified in one arm only listed in both directions, and
+each attributed to an open issue or root-caused (`batchs121208m` included).
+
+### 189.1 The A/B
+
+`main` `5830123`, 1,609 MINLPLib `.nl` instances (`minlplib.org`, oracle
+`minlplib.solu`), 30 s, 3 workers, load-gated at 4.0 on a 4-core machine, arms
+interleaved, `verify_point` on every incumbent. The blocked arm imports a
+`sitecustomize.py` that sets `sys.modules["highspy"] = None`:
+
+```
+python -u discopt_benchmarks/scripts/scip_parity_panel.py run --out <scratch>/ab \
+    --corpus <minlplib>/nl --arms highs,rust --env rust:PYTHONPATH=<scratch>/block \
+    --time-limit 30 --workers 3 --max-load 4.0 --rss-cap-mb 4000
+```
+
+3,218 rows. Certified: default 776, blocked 770. 0 unverified incumbents. Kills: 4
+timeouts and 1 RSS kill per arm. Total wall 30,064 s / 30,191 s. **One wrong result, in
+the default arm: `maxmineig2`** (189.4). The 20 instances certified in one arm only were
+re-run twice more on a clean tree (`solver_dirty` asserted false). The certification
+counts below are over the 3 runs:
+
+| instance | default / blocked | route (default) | cause |
+|---|---|---|---|
+| chimera_mis-01, edgecross10-050, edgecross20-040, graphpart_clique-30, maxcsp-geo50-20-d4-75-36, tls5 | 3/3 vs 0/3 | `highs-milp` vs `native-milp` | #2674 (all six listed there): the Rust MILP engine's bound |
+| graphpart_3pm-0344-0344 | 1/3 vs 0/3 | `highs-milp` | #2674 (listed), at the 30 s edge |
+| gastrans135 | 3/3 vs 0/3 | constant objective, heuristics-first point | #2676 (listed) |
+| gastrans582_warm15_95, gastrans582_warm31_95 | 2/3 vs 0/3 | as above | #2676 (listed) |
+| batchs121208m | 3/3 vs 2/3 (0/1 in the A/B) | LP/NLP-BB, in-house lazy master | late #2223 restarts (189.2); fixed |
+| squfl030-100persp | 1/3 vs 0/3 | LP/NLP-BB | late #2223 restarts (189.2); fixed |
+| tspn10 | 2/3 vs 1/3 | native spatial | noise: bimodal in both arms (section 182); undercover sub-MIP on Rust 1/2, default 1/2, blocked 2/2 |
+
+Blocked arm only:
+
+| instance | default / blocked | cause |
+|---|---|---|
+| rsyn0810m04m, rsyn0815m04m, rsyn0840m03m | 0/3 vs 3/3 | the big-M hull pass's option LPs on the Rust simplex find other facets (section 181) |
+| squfl020-050 | 0/3 vs 3/3 | the #2470 HiGHS primal phase (189.3) |
+| unitcommit1 | 2/3 vs 3/3 | noise at the 30 s edge |
+| kriging_peaks-red100 | 0/3 vs 1/3 | noise at the 30 s edge (30.4 s) |
+| maxmineig2 | wrong 3/3 vs certified 3/3 | a false bound in the default arm (189.4) |
+
+### 189.2 `batchs121208m` and `squfl030-100persp`: restarts the phase would have stopped
+
+Both run the LP/NLP-BB route on the in-house lazy master. With `highspy`, the #2470
+phase fires at the first check-in after 20% of the budget and switches #2223 restarts
+off; both instances run 2 restarts and certify. With `highspy` blocked the phase is
+never armed, so only the cap of 3 limits restarts, and the third restart throws away a
+tree that has run a fifth of the budget:
+
+- `squfl030-100persp`: its only HiGHS seam is the phase. With
+  `DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE=0` it fails exactly as when blocked (6 nodes,
+  3 restarts, bound 363.0219). Capping restarts at 0, 1 or 2 certifies it (18 / 20 /
+  25 s), at 3 it does not.
+- `batchs121208m`: default 101 nodes, deterministic. Blocked, it is not deterministic:
+  certified at 114-178 nodes, or 500-608 nodes stalled at bound 1236188.934 once the
+  500-row node-cut cap is spent with no early incumbent. Restart cap 0, 1 or 2 certifies
+  deterministically (179 / 370 / 137 nodes); at 3 it certifies in 1 of 4 runs. The
+  run-to-run spread comes from the lazy root-cut pass's wall-clock carve
+  (`_lazy_root_cut_kwargs`, `root_cut_time_s`): with the carve removed, 120 nodes, 3/3.
+
+**Change: `DISCOPT_LP_NLP_BB_LATE_RESTART_GATE`** (`solvers/oa.py`). When the phase is
+not armed (no `highspy`, or the phase opted out) and not under `deterministic`, the
+first check-in after `_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE` of the budget closes restarts,
+the trigger the phase uses, without the phase. With `highspy` the phase owns the hook
+and the gate changes nothing (`test_armed_phase_keeps_its_own_hook`: same objective and
+node count with the gate on or off).
+
+**First spelling, rejected.** `restart_allowed` returning false after 20% of the wall
+clock refused restarts between check-ins too, which the phase does not. On its panel
+(below) `ndcc13persp` lost its certificate 3/3 (1,025 nodes, bound 84.52; OFF certifies
+in 568 nodes, as does the default arm). With the check-in trigger it certifies 3/3.
+
+**Panel** (`main` `5830123` + the change, 323 instances: every instance the A/B's blocked
+arm sent to the LP/NLP-BB route, both arms blocked, OFF / ON interleaved, 30 s, 3
+workers, the A/B's blocked arm as OFF2):
+
+```
+python -u discopt_benchmarks/scripts/scip_parity_panel.py run --out <scratch>/gate2 \
+    --corpus <minlplib>/nl --names-file <scratch>/gate_names.txt --arms off,on \
+    --env off:PYTHONPATH=<scratch>/block --env on:PYTHONPATH=<scratch>/block \
+    --env on:DISCOPT_LP_NLP_BB_LATE_RESTART_GATE=1 --time-limit 30 --workers 3 \
+    --max-load 4.0 --rss-cap-mb 4000
+```
+
+| | OFF | ON | OFF2 |
+|---|---|---|---|
+| wrong / unverified | 0 / 0 | 0 / 0 | 0 / 0 |
+| certified | 231 | 233 | 230 |
+| bound better / worse than OFF | | 21 / 18 | 11 / 23 |
+| primal better / worse than OFF | | 4 / 8 | 3 / 5 |
+| total wall | 4,290 s | 4,271 s | |
+
+969 classified rows (`classify` marks a bound past the oracle as wrong). Gained:
+`batchs121208m` and `squfl030-100persp` (ON certifies both in all 4 runs of the final
+code and all 3 of the first spelling; OFF certifies them in 2 and 0 of those 7) and
+`squfl040-080persp` (32.5 s in both arms, the edge). Lost: `squfl015-080` (OFF certifies
+it at 29.5 s, ON at 27.7 s in the first panel; OFF2 also misses it). `fo8` gains or loses
+its incumbent in both arms across panels. On the 230 instances both arms certify, nodes
+are identical on 222, wall ratio ON/OFF geometric 0.993 (sd of log 0.060). No row
+exceeded 35 s.
+
+**Graduated** default ON. It is not harmful, and it is helpful on the 2 deterministic
+gains. `=0` keeps restarts capped by count only. Tests: `test_2721_late_restart_gate.py`;
+the trigger is a #912 residual (`test_912_wall_budget_inventory.py`, 33 -> 34).
+
+### 189.3 `squfl020-050`: the phase's cost on the default path
+
+Certified only with `highspy` blocked, and deterministic: 34 nodes, 20.7 s blocked;
+421-485 nodes, bound 159.37 against 230.20 by default. With `highspy` and
+`DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE=0` it certifies in 34 nodes 2/2, with the gate on
+or off, so the cause is the phase, not the gate. The phase keeps to its budget (4.48 s
+asked, 4.49 s taken, 2 HiGHS nodes, 1,700 rows separated). After it, the in-house tree
+reaches 6 nodes in the ~19 s left, against 34 without the phase. Both runs take 3
+restarts, all before the phase in the run that has it. Not fixed here: it is a default-path cost of #2470, not a
+HiGHS-only certificate.
+
+### 189.4 `maxmineig2`: a false bound on default `main` (not a HiGHS gap)
+
+Minimize, oracle optimum 0.3955069. Default `main` `5830123`: `feasible`, objective
+0.408593, bound 0.404555 marked valid, past the oracle (3/3). On `76a49ab` (this
+branch's merge of `main`) it is worse: a certified `optimal` at 0.397370 (2/2). With `DISCOPT_UNDERCOVER_SUBMIP_ENGINE=0` or
+`DISCOPT_LP_ENGINE=rust` it certifies the optimum. With `DISCOPT_KERNEL_CUTOFF_OBBT=0` it
+returns a false `optimal` 0.397370. The in-repo slow test
+`test_box_clip_exit_gate.py::test_maxmineig2_is_certified_at_its_optimum[kernel]` fails
+on `5830123` the same way. The root OBBT box keeps the optimum (400 checks). On the
+kernel's captured spec, the run is `infeasible` with no incumbent. Widening the box gives
+a false optimum 0.39856 at 1e-9, infeasible at 1e-8, correct at 1e-7. Either
+`spatial_midpull=0.75` or `warm_start_children=True` alone makes the pre-presolve spec
+infeasible. The model is exactly infeasible near the optimum and only feasible within
+tolerance, and #2649's tolerance-robust Farkas verdict applies at the root only, so
+children are fathomed by an exact Farkas test. #2715's undercover engine switch changed
+the incumbent and exposed it. Fixed in section 190.
+
+### 189.5 Falsified
+
+- **The early primal pass's MILP candidate on the Rust engine** (a flag, reverted before
+  commit). On `batchs121208m` the Rust point did not polish to the HiGHS candidate's
+  seed. On `crudeoil_lee2_09` Rust found no point in 2 s where HiGHS found one in
+  1.06 s. Kill criterion met.
+- **A wall-clock restart gate** (189.2, first spelling): it lost `ndcc13persp`.
+
+## 190. The kernel's tolerance-robust Farkas verdict at every node: maxmineig2's false optimum (2026-12-21)
+
+**The defect** (found by section 189's A/B). MINLPLib `maxmineig2` (minimize,
+`.solu` optimum 0.3955068972) is infeasible in exact arithmetic and optimal to 1e-8.
+Default `main` returned `feasible` with a bound 0.404555 marked valid on `5830123`,
+and a certified `optimal` at 0.397370 on `76a49ab` (2/2). The slow test
+`test_box_clip_exit_gate.py::test_maxmineig2_is_certified_at_its_optimum[kernel]`
+failed the same way.
+
+**Cause.** #2649 made a Farkas fathom of a node empty only within tolerance
+(`FARKAS_ROBUST_TOL = 1e-8`) bound the node over the widened box instead, at the root
+only. #2715 put undercover's sub-MIP on HiGHS, which seeds the kernel at 0.40455
+instead of the optimum (`DISCOPT_UNDERCOVER_SUBMIP_ENGINE=0`: seed 0.3955, root
+closes, certified). With the worse seed the root does not close, both children are
+fathomed by exact rays, and the kernel exits `optimal` at its incumbent. Replays of the
+captured kernel call: with no incumbent it returns `infeasible`. Widening the box by
+1e-9 gives a false optimum 0.39856, by 1e-8 `infeasible`, by 1e-7 a correct result.
+`spatial_midpull=0.75` or `warm_start_children=True` alone also flips it to
+`infeasible`. No other option has an effect.
+
+**The same rule gave a false bound elsewhere.** `gdp_cstr/cstr_nt5_hull_0008` at
+`gap_tolerance=1e-6` certified 3.008872066 with bound 3.0088691 on `main`. With the
+verdict at every node the kernel finds a point at 3.0088622196 that passes
+`verify_point`, 3.3e-6 relative below that bound. #2649 had kept exact verdicts below
+the root because the sibling `cstr_nt5_bigm_0006` lost its 1e-6 certificate (7.2 s
+-> the 120 s limit). That loss is the cost of a bound that covers every point the
+solver accepts, not slack.
+
+**Change: `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES`** (Rust,
+`spatial_kernel.rs` `farkas_robust_all_nodes_enabled`, read in `spatial_tree.rs`),
+default ON: the tree applies `tolerance_robust_verdict` at every node, the separation
+loop and the #1995 retry included. `=0` restores the root-only rule. A node it no
+longer fathoms is bounded by a relaxation of a superset of its box, so the rule
+fathoms in strictly fewer cases and adds no false bound.
+
+**Entry experiment** (the switch as a probe): maxmineig2 at 30 s goes from the false
+`optimal` to `time_limit` at 0.39562, bound 0.3955069. At 60 s it certifies 0.395518
+in 35 nodes (MINLPLib file) and 0.395509 in 45 nodes (in-repo fixture), 35-38 s.
+cstr_nt5 at `gap_tolerance=1e-6`, 120 s: bigm certified in 22.5 s -> `time_limit`,
+bound 2.7918790 (was 2.7918816); hull certified 3.008872 (5.3 s) -> certified
+3.0088622 (120 s). At 1e-5 both certify the reference objective with the rule on
+(5.3 s and 19.7 s), hull bound 3.0088437, below the verified point.
+
+**Panel** (`76a49ab` + the change, the 654 instances section 189's A/B sent to the
+native spatial kernel (653 pairs completed), default options with `highspy`, OFF / ON
+interleaved, 30 s, 3 workers):
+
+```
+python -u discopt_benchmarks/scripts/scip_parity_panel.py run --out <scratch>/kpanel \
+    --corpus <minlplib>/nl --names-file <scratch>/kern_names.txt --arms off,on \
+    --env off:DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES=0 \
+    --env on:DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES=1 \
+    --time-limit 30 --workers 3 --max-load 4.0 --rss-cap-mb 4000
+```
+
+| | OFF | ON |
+|---|---|---|
+| wrong | 1 (`maxmineig2`, `optimal` 0.39737) | 0 (`maxmineig2` `time_limit` 0.39591, bound 0.395504) |
+| unverified incumbents | 0 | 0 |
+| certified | 360 | 362 |
+| bound better / worse than OFF | | 67 / 70 |
+| primal better / worse than OFF | | 24 / 16 |
+| total wall | 10,485 s | 10,495 s |
+
+1,959 classified rows. Certified ON only: `kan_peaks_h1_n2_g3`, `nous1`,
+`wastewater15m1`; OFF only: `kriging_peaks-full100` (OFF at 29.3 s). All four were
+certified in both arms of section 189's A/B, so they are the 30 s edge. On the 359
+both certify, nodes are identical on 344, wall ratio ON/OFF geometric 0.997 (sd of log
+0.121). `watercontamination0202r` was killed at the timeout in both arms.
+
+**Kept default ON.** It is a soundness fix (bar 1 is the point), and on bar 2 it is
+neutral. Tests:
+- `test_kernel_farkas_robust_all_nodes.py` replays the kernel's main call of a solve of
+  `maxmineig2_box.nl` (fixture `maxmineig2_kernel_call.npz`, 14.7 kB, regenerated by
+  `scripts/capture_spatial_kernel_call.py`) under a node budget. With `=0`: `optimal` at
+  0.4045547 after 3 nodes. With the rule: 5 nodes reach `node_limit` with bound
+  0.3955038 (0.6 s, smoke); 200 nodes certify 0.3955044 in 43 nodes (7.5 s,
+  slow + correctness), bit-identical over 3 runs. Both tests fail with `=0`.
+- `test_maxmineig2_is_certified_at_its_optimum[kernel]` was dropped (the Python arm
+  stays). End to end it took 36 s here and passed with the rule, but about 30 s of that
+  is spent before the tree whatever the node cap, because the pre-tree budgets scale
+  with `time_limit` (5 nodes at `time_limit=300`: 31 s). `deterministic=True` does not
+  help: 175 s, 13 nodes, uncertified. On the 2026-12-19 release run the slow lane had
+  already skipped it at 60.4 s ("not certified in 60 s").
+- `test_cstr_certifies_on_the_repaired_incumbent` moves to `gap_tolerance=1e-5`, with
+  the hull bound pinned at or below the verified point and the objective to 1e-7 (the
+  repaired price, 1.8e-5 from the unrepaired one). 5.3 s and 19.7 s here; the same tests
+  took 6.0 s and 5.5 s on the 2026-12-19 slow-lane runner at 1e-6.
+- Both flags refuse a value they do not recognize (`=O` was read as ON): the Rust one
+  panics, the Python one raises `ValueError`.
+
+## 191. #2722: the INF panel's last gap was a re-decision paying for 135 root rounds (2026-12-21)
+
+**Where #2722 stood.** After #2744 (§187) and #2761 (§188, gas11) the INF panel's
+geomean was met, but its total wall was not, and `infeasible-mip1` was the remainder:
+0.62 s on the Rust route against 0.17 s on HiGHS (fresh process, `main` `8efddeb`).
+
+**Attribution.** A per-round trace of the root cut loop (a temporary `eprintln`, removed)
+shows two full root loops. The reduced search runs all 150 rounds (`cut_rounds`), its
+bound rising from -20.70 to -10.54. It ends `Infeasible`, and `solve_presolved` does not
+trust that verdict (rounding in presolve's shifts; the fac2 rule). So the original is
+solved again, and its root runs 135 rounds, 153.7 -> 157.6. The bound rises a little in
+every round, so HiGHS's stall rule (ported literally) never fires in either. HiGHS does
+not run this second search: with presolve it answers `Infeasible` from presolve, and
+without it the first-root cap (`2 sqrt(maxTreeSizeLog2)` = 6 here) closes it at the root
+in 1 node. A callgrind profile of the Rust run puts `RootSeparation::round` at 1.37G
+instructions over the two searches' 285 rounds, about 4.8M a round on 22 columns. That
+matches §187, which found no hotspot above 4 % and no per-round speed-up of the needed
+size. It was not pursued further here.
+
+**Hypothesis and kill criterion.** The cap's harm on MIPLIB-38 (§183; `enlight8` 81 ->
+3073 nodes, 2 certifications lost) comes from searches that look for an optimum. The
+re-decision search runs only after the reduced problem was proved infeasible, and only
+confirms that verdict. Under an objective cutoff, `Infeasible` means nothing beats the
+cutoff, an optimality proof, so that case is excluded. Hypothesis: capping only the
+re-decision search's root is cert-clean and changes no feasible instance. Kill: any
+certification lost, or any firing on MIPLIB-38, M or the MINLP corpus that moves a
+verdict.
+
+**The change.** `DISCOPT_MILP_REDECIDE_SEPA_CAP` (default ON, `=0` opts out): the top-level
+root of the search that re-decides a reduced `Infeasible` verdict (`ReDecideInfeasible`,
+armed only without an objective cutoff) uses `highs_max_sepa_rounds`, as
+`DISCOPT_MILP_ROOT_SEPA_CAP` would everywhere. New counter `RootSepaCapReDecide`. The
+global cap stays OFF.
+
+**Measured** (head `8efddeb` + this change, 4 cores, load about 2):
+
+- `infeasible-mip1`, fresh process, 3 reps: 0.62 -> 0.38 s (36 nodes; the reduced search
+  is unchanged and is now most of it).
+- Acceptance panel, the issue's protocol (`lp_milp_panel.py run --panel L --panel M
+  --panel INF --arms R,H --rounds 3 --time-limit 20`), 390 runs, `incorrect_count = 0`:
+
+  | panel | certified R / H | total wall R / H (s) | per-round totals R / H | geomean R/H |
+  |---|---|---|---|---|
+  | L | 75 / 75 | 5.24 / 5.04 | 5.41, 5.23, 5.27 / 5.08, 5.03, 5.10 | 0.991 |
+  | M | 72 / 72 | 12.59 / 11.71 | 12.59, 12.74, 12.59 / 11.63, 11.68, 11.77 | 0.922 |
+  | INF | 45 / 45 (of 48) | **1.73 / 1.88** | 1.79, 1.75, 1.72 / 1.89, 1.89, 1.89 | **0.872** |
+
+  INF per instance, R vs H: `infeasible-mip1` 0.354 vs 0.154, `vol1` 0.105 vs 0.102,
+  `refinery` 0.094 vs 0.110, `cplex1` 0.171 vs 0.183, `gas11` 0.101 vs 0.108. L and M are
+  at §187's figures (0.985, 0.924).
+- Where it fires, on the INF panel: `infeasible-mip0`, `infeasible-mip1`, `issue-2402`,
+  `issue-2874-3` (once each); none of the LPs.
+- Section 5 panel, MIPLIB-38 + M (`d2_flag_panel.py`, Rust route, 20 s, 1 rep, OFF `=0`
+  vs ON): 124 solves, bar 1 clean, certified 59 = 59, node total over the both-certified
+  rows 37,694 = 37,694; `RootSepaCapReDecide` fired 0 times in either arm. The 3 node
+  differences are runs stopped by the time limit. Bar 2b ("15 % fewer nodes") cannot pass
+  for a mechanism that does not run on the population; it is not the bar (§5 bar 2 is
+  "not harmful").
+- In-repo MINLP corpus (`flag_onoff_corpus_panel.py`, 74 `.nl`, 20 s, 2 jobs, oracle
+  `minlplib.solu`): 0 problems, certified 59 = 59, none gained or lost, 144 incumbent
+  feasibility checks. The 7 node differences (bchoco07/08, cvxnonsep_psig30,
+  heatexch_gen1, prolog, tspn10/12) are not the flag: re-run with `DISCOPT_PROFILE=1`, the
+  counter is 0 in every MILP solve of each (32 on prolog), and cvxnonsep_psig30 alone
+  gives 4553, 4937 and 5439 nodes on three runs of one arm.
+
+**What is left.** `infeasible-mip1` is still 0.35 vs 0.15 s: the reduced search's 150
+rounds. Capping it would need the global cap, which waits on #2700's tree work. The
+issue's criteria (INF total within the spread of HiGHS, geomean <= 1.0, 0 incorrect,
+certified unchanged, L and M not regressed) are met.
+
+## 192. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
 
 **A sub-MIP's cutoff fathomed improving points (fixed).** `TreeManager::cutoff_for(v)`
 assumed `v` is a value of the problem's own objective lattice and fathomed at `v - g`.
@@ -25744,7 +26050,7 @@ Two costs the aggregate hides, and one reconciliation:
   (`node_count <= 1`) correctly declines the retry. HiGHS fathoms it at its root on an
   absolute 1e-6. Not a defect of the retry or of the propagation.
 
-## 190. #2674 tls5: what single-threaded HiGHS does, and where our time goes (2026-12-21)
+## 193. #2674 tls5: what single-threaded HiGHS does, and where our time goes (2026-12-21)
 
 All measurements on tls5's captured MILP (1,130 rows, 1,811 columns, 136 integers; the
 Rust engine's own presolve output), replayed through `solve_milp_csc_py` with the 30 s
@@ -25756,7 +26062,7 @@ search on "up to 4 workers across 4 threads" by default, and the `highs` arm of 
 single-threaded. With `threads = 1`, HiGHS takes 34.3 s and 2,095 nodes (503,574 LP
 iterations); with `random_seed` 1, 2, 3 (three runs side by side, so the times are
 inflated) 3,000 nodes / 36.8 s, 2,099 / 29.4 s and 1,514 / 23.2 s. The "HiGHS 26 s,
-2,095 nodes" of section 189 was a single-threaded run on a quieter machine. So the 30 s
+2,095 nodes" of section 192 was a single-threaded run on a quieter machine. So the 30 s
 bar on tls5 is at or past single-threaded HiGHS's own time, and the seed alone moves
 HiGHS by 2x in nodes.
 
@@ -25820,7 +26126,7 @@ Where this leaves tls5: our seeded run is at single-threaded HiGHS's unseeded ti
 unseeded we need both a faster pivot (HiGHS's kernel is 1.4-1.7x ours) and earlier
 incumbents. Matching HiGHS's 4-worker time would also need a parallel search.
 
-## 191. #2674 tls5: the `HFactor` solve loops, and what the kernel gap is worth (2026-12-21)
+## 194. #2674 tls5: the `HFactor` solve loops, and what the kernel gap is worth (2026-12-21)
 
 Callgrind on one captured tls5 node basis (`m = 1141`; 34,230 unit BTRANs with the norm
 as the DSE weight start takes them, 11,410 `tau` FTRANs), our port against HiGHS's
