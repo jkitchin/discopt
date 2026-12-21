@@ -284,8 +284,12 @@ def test_roundoff_no_longer_breaks_the_orbits_of_a_presolve_off_probe_2225():
     """hole10, presolve off: propagation left an orbit's bounds a few ulps apart, every
     generator was dropped as symmetry-broken and orbital fixing never fired (the probe
     ran 59k nodes undecided at 60 s). The root box is now made exactly symmetric."""
-    on = _probe("hole10_off_probe.npz", "off", 300)
-    off = _probe("hole10_off_probe.npz", "off", 300, DISCOPT_MILP_SYM_ROOT_SYMMETRIZE="0")
+    # The orbitope (default ON since the #2674 bundle) replaces orbital fixing on this
+    # model, so the counters below would read 0; pinned off in both arms so the probe
+    # exercises the orbital fixing it was written for.
+    keep = {"DISCOPT_MILP_ORBITOPE": "0"}
+    on = _probe("hole10_off_probe.npz", "off", 300, **keep)
+    off = _probe("hole10_off_probe.npz", "off", 300, DISCOPT_MILP_SYM_ROOT_SYMMETRIZE="0", **keep)
     assert on["ctr"]["MilpSymOrbRootSymmetrized"] > 0
     assert on["ctr"]["MilpSymOrbBrokenCols"] == 0
     assert on["ctr"]["MilpSymOrbFixings"] > 0
@@ -371,8 +375,14 @@ def test_exact_farkas_exports_the_ray_it_proved_2225():
     re-solved twice over the tolerance-relaxed rows and left unresolved. The certified
     ray is now the one exported, and a system proved once is not proved again one
     frame up."""
-    on = _probe("jjliu_clique_off_probe.npz", "off", 400)
-    off = _probe("jjliu_clique_off_probe.npz", "off", 400, DISCOPT_FARKAS_EXPORT_CERTIFIED="0")
+    # The #2674 bundle's node-basis restore and DSE weight carry (both default ON since)
+    # each move this search off the nodes whose rays the old export refused; pinned off
+    # in both arms so the probe keeps the search it was captured on (measured 2026-12-21).
+    keep = {"DISCOPT_HIGHS_NODE_BASIS": "0", "DISCOPT_LP_DUAL_DSE_CARRY": "0"}
+    on = _probe("jjliu_clique_off_probe.npz", "off", 400, **keep)
+    off = _probe(
+        "jjliu_clique_off_probe.npz", "off", 400, DISCOPT_FARKAS_EXPORT_CERTIFIED="0", **keep
+    )
     assert on["ctr"]["FarkasExactRayExported"] > 0
     assert on["ctr"]["FarkasExactProvedAgain"] > 0
     assert on["ctr"]["TolRobustRelaxedSolves"] == 0
@@ -400,15 +410,20 @@ def test_generators_are_found_past_the_first_individualisation_2225():
     probe (9 tried) and 8 of 16 on the hole10 one, where HiGHS finds 16. It now keeps
     individualising until the pairing verifies (``DISCOPT_SYM_DEEP_FIND``, ``=0`` opts
     out); ``verify`` still decides every generator."""
-    on = _probe("vertexcover_heuristic_lp_probe.npz", "choose", 100_000)
-    off = _probe("vertexcover_heuristic_lp_probe.npz", "choose", 100_000, DISCOPT_SYM_DEEP_FIND="0")
+    # The orbitope (default ON since the #2674 bundle) stands in for orbital fixing, so
+    # ``MilpSymOrbGenerators`` would read 0; pinned off so orbital fixing is exercised.
+    keep = {"DISCOPT_MILP_ORBITOPE": "0"}
+    on = _probe("vertexcover_heuristic_lp_probe.npz", "choose", 100_000, **keep)
+    off = _probe(
+        "vertexcover_heuristic_lp_probe.npz", "choose", 100_000, DISCOPT_SYM_DEEP_FIND="0", **keep
+    )
     assert off["ctr"]["MilpSymLexTried"] > 0
     assert off["ctr"]["MilpSymLexGenerators"] == 0
     assert on["ctr"]["MilpSymOrbGenerators"] > 0
     assert on["status"] == off["status"] == "infeasible"
     assert on["nodes"] < off["nodes"]
-    hole_on = _probe("hole10_off_probe.npz", "choose", 100_000)
-    hole_off = _probe("hole10_off_probe.npz", "choose", 100_000, DISCOPT_SYM_DEEP_FIND="0")
+    hole_on = _probe("hole10_off_probe.npz", "choose", 100_000, **keep)
+    hole_off = _probe("hole10_off_probe.npz", "choose", 100_000, DISCOPT_SYM_DEEP_FIND="0", **keep)
     assert hole_on["ctr"]["MilpSymLexGenerators"] == hole_on["ctr"]["MilpSymLexTried"] > 0
     assert hole_off["ctr"]["MilpSymLexGenerators"] < hole_on["ctr"]["MilpSymLexGenerators"]
     assert hole_on["status"] == hole_off["status"] == "infeasible"

@@ -1316,6 +1316,7 @@ impl LpPresolved {
         let basic_vars: Vec<usize> = (0..n + m).filter(|&k| col_status[k] == BASIC).collect();
         (
             Basis {
+                dse: None,
                 col_status,
                 basic_vars,
             },
@@ -1815,10 +1816,12 @@ pub fn solve_equality_presolved(
             basis: Basis {
                 col_status: Vec::new(),
                 basic_vars: Vec::new(),
+                dse: None,
             },
             iters,
             dual,
             ray: Vec::new(),
+            obj_bound_exit: false,
         };
         let mut iters = red.iters;
         if let Some(y) = certify_mapped(&p, &lp, &red.dual, sp, n, m, b, l, u) {
@@ -1882,6 +1885,7 @@ pub fn solve_equality_presolved(
         return None;
     }
     let start = Basis {
+        dse: None,
         col_status,
         basic_vars,
     };

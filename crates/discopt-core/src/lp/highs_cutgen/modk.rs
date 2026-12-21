@@ -543,6 +543,12 @@ impl GfkSolve {
                 .ok()
                 .map(|p| seg[p].1)
         };
+        // #2674: the weight of each column in the solution built so far, dense, so
+        // row `i`'s sum is one pass over its entries instead of a search per solution
+        // entry. The sum is over the same products (`a_rc * w_c` for the columns in
+        // both), so `solval` and every solution are unchanged; only the work drops
+        // from O(|solution| log |row|) to O(|row|) per factor row.
+        let mut weight_of: Vec<u32> = vec![0; self.num_col + 1];
         let mut swap_pos = 0usize;
         loop {
             // One re-solve per basis swap: the long mode on reblock166.
@@ -550,34 +556,58 @@ impl GfkSolve {
             {
                 return;
             }
+            for se in &solution {
+                weight_of[se.index as usize] = 0;
+            }
             solution.clear();
             for i in (0..num_factor_rows).rev() {
                 let row = self.factor_row_perm[i] as usize;
-                let mut solval: u32 = 0;
                 #[cfg(test)]
                 let splay = self.splay_backsolve;
                 #[cfg(not(test))]
                 let splay = false;
-                let find = |g: &mut Self, c: i32| -> Option<u32> {
-                    if splay {
-                        let p = g.find_nonzero(row, c);
-                        (p != -1).then(|| g.avalue[p as usize])
-                    } else {
-                        lookup(i, c)
+                let mut solval: u64 = 0;
+                if splay {
+                    for e in 0..solution.len() {
+                        let se = solution[e];
+                        let p = self.find_nonzero(row, se.index);
+                        if p != -1 {
+                            solval += (self.avalue[p as usize] * se.weight) as u64;
+                        }
                     }
-                };
-                for e in 0..solution.len() {
-                    let se = solution[e];
-                    if let Some(v) = find(self, se.index) {
-                        solval += v * se.weight;
+                } else {
+                    // Whichever side is shorter: scan the row against the dense
+                    // weights, or search the row for each solution entry.
+                    let seg = &frow[frow_start[i]..frow_start[i + 1]];
+                    let log = usize::BITS - seg.len().leading_zeros();
+                    if solution.len() * (log as usize + 1) < seg.len() {
+                        for se in &solution {
+                            if let Ok(p) = seg.binary_search_by_key(&se.index, |e| e.0) {
+                                solval += (seg[p].1 * se.weight) as u64;
+                            }
+                        }
+                    } else {
+                        for &(c, v) in seg {
+                            let w = weight_of[c as usize];
+                            if w != 0 {
+                                solval += (v * w) as u64;
+                            }
+                        }
                     }
                 }
-                solval = self.rhs[row] + k - (solval % k);
+                let mut solval = self.rhs[row] + k - (solval % k as u64) as u32;
                 let col = self.factor_col_perm[i];
-                let a = find(self, col).expect("the basic column has a nonzero in its factor row");
+                let a = if splay {
+                    let p = self.find_nonzero(row, col);
+                    (p != -1).then(|| self.avalue[p as usize])
+                } else {
+                    lookup(i, col)
+                }
+                .expect("the basic column has a nonzero in its factor row");
                 let inv = gfk_inverse(k, a);
                 solval = (solval * inv) % k;
                 if solval != 0 {
+                    weight_of[col as usize] = solval;
                     solution.push(SolutionEntry {
                         index: col,
                         weight: solval,

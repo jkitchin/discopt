@@ -400,6 +400,7 @@ fn run() -> Result<(), String> {
             warm_flip_boxed: false,
             dual_phase1: false,
             dual_iter_limit_exit: false,
+            objective_bound: None,
         },
     };
 

@@ -41,7 +41,7 @@ use super::primal::{
 use super::scaling::{ScaledLp, Scaling};
 use super::sparse::SparseCols;
 use super::{LpSolve, LpStatus, SimplexOptions};
-use crate::lp::basis::{Basis, AT_LOWER, AT_UPPER, BASIC};
+use crate::lp::basis::{Basis, DseWeights, AT_LOWER, AT_UPPER, BASIC};
 use crate::lp::crossover::LpView;
 
 const INF: f64 = 1e20;
@@ -774,26 +774,25 @@ fn dual_dse_exact_start_env() -> Option<bool> {
 /// basis matrix is bit-identical to the one an earlier optimal DSE solve ended on reuses
 /// that solve's final weights instead of computing them (one BTRAN per row). HiGHS keeps
 /// its weights across bound changes (`HEkk::updateStatus`, `kNewBounds`) and recomputes
-/// only after the matrix changes; this implementation only reaches part of that: the
-/// carry lives inside one `DseCarryScope`, i.e. one node evaluation (its re-solves,
-/// strong-branching probes and dive) or one top-level solve's own sequence, and does not
-/// pass from a parent node to its children evaluated as separate tasks. Default OFF;
-/// `=1` opts in, garbage is refused. See `DseCarry`.
+/// only after the matrix changes. The weights ride on the returned optimal `Basis`
+/// (`Basis::dse`), so a warm start reuses them exactly when the basis it is handed came
+/// from that solve: a child warm-started from its parent's basis, a strong-branching
+/// probe or re-solve from the node's basis. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 193);
+/// `=0` opts out. Garbage is
+/// refused. See `DseCarry`.
 ///
-/// **Not graduated: it makes solves nondeterministic.** The carried weights live in a
-/// thread-local cache, so a solve's pivot path depends on the history of LP solves on
-/// its thread, and that history follows the scheduler (node batches on rayon) and the
-/// clock (deadline-bounded heuristics). `DseCarryScope` at every task boundary and
-/// heuristic removes the first and not the second. Measured 2026-12-02 on `test_1940`'s
-/// ex1264 lift race, 6 runs in parallel: the tree differed from the legacy one in 20 of
-/// 30 runs with the carry on (2962 or 3117 nodes vs 3177), 0 of 20 with it off, 0 of 10
-/// on Devex. What would graduate it: carrying the weights on the warm-start `Basis`
-/// itself (parent to child, as HiGHS's weights follow its basis), so a hit depends on
-/// the tree alone, then the bundle panels again.
+/// Deterministic since #2674: the weights used to live in a thread-local cache, so a
+/// solve's pivot path followed the history of LP solves on its thread, i.e. the rayon
+/// scheduler and the clock (measured 2026-12-02 on `test_1940`'s ex1264 lift race: 20
+/// of 30 trees differed with that cache on, 0 of 20 off). Carried on the basis, a hit
+/// depends on the tree alone. Measured 2026-12-20 on edgecross20-040 (Rust engine, 30 s):
+/// the carried weights agree with a fresh exact computation to three decimals in log
+/// ratio on all 158 hits checked; exact-weight time 6.2 -> 1.2 s, node-LP time per dual
+/// iteration 0.35 -> 0.26 ms.
 pub(super) fn dual_dse_carry_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE_CARRY") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
@@ -818,48 +817,6 @@ pub(super) fn dual_dse_carry_enabled() -> bool {
 /// colliding entry could make pricing worse, never a verdict or a certificate wrong.
 pub(super) struct DseCarry;
 
-/// Entries kept per thread (most recent first); each holds `m` weights.
-const DSE_CARRY_CAP: usize = 8;
-
-/// One carried weight set: the basis-matrix key and `(column, weight)` sorted by column.
-type DseCarryEntry = (u64, Vec<(usize, f64)>);
-
-thread_local! {
-    static DSE_CARRY: std::cell::RefCell<std::collections::VecDeque<DseCarryEntry>> =
-        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
-}
-
-/// A unit of work that sees only the DSE weights it carries itself
-/// (`DISCOPT_LP_DUAL_DSE_CARRY`). Entering takes this thread's carried weights and
-/// starts empty; dropping restores them.
-///
-/// The cache is thread-local, and a solve fans node evaluations and batched LPs out
-/// over rayon's pool, so without a scope whether a solve finds carried weights would
-/// depend on which worker ran what before it: a hit starts from the carried weights, a
-/// miss from freshly computed ones, which differ in rounding, so the pivot path and the
-/// tree would follow the scheduler. Measured on ex1264 (`test_1940`'s lift race, four
-/// concurrent runs): 3 of 4 trees differed from the legacy one by 1-2 nodes with the
-/// unscoped cache, 0 of 4 with the carry off. Every task boundary and every top-level
-/// solve enters one, so a solve's result depends on its own inputs only.
-pub struct DseCarryScope {
-    saved: std::collections::VecDeque<DseCarryEntry>,
-}
-
-impl DseCarryScope {
-    /// Set this thread's carried weights aside until the returned scope drops.
-    pub fn enter() -> Self {
-        let saved = DSE_CARRY.with(|c| std::mem::take(&mut *c.borrow_mut()));
-        Self { saved }
-    }
-}
-
-impl Drop for DseCarryScope {
-    fn drop(&mut self) {
-        let saved = std::mem::take(&mut self.saved);
-        DSE_CARRY.with(|c| *c.borrow_mut() = saved);
-    }
-}
-
 impl DseCarry {
     /// Fingerprint of the basis matrix: the basic columns in ascending column order.
     pub(super) fn key(sp: &SparseCols, basis: &[usize]) -> u64 {
@@ -879,44 +836,51 @@ impl DseCarry {
         h.finish()
     }
 
-    /// Store the weights `gamma` (by slot) of `basis` under `key`.
-    pub(super) fn store(key: u64, basis: &[usize], gamma: &[f64]) {
+    /// The weights `gamma` (by slot) of `basis`, keyed by its matrix, to ride on the
+    /// returned optimal basis.
+    pub(super) fn store(
+        sp: &SparseCols,
+        basis: &[usize],
+        gamma: &[f64],
+    ) -> std::sync::Arc<DseWeights> {
         let mut w: Vec<(usize, f64)> = basis.iter().copied().zip(gamma.iter().copied()).collect();
         w.sort_unstable_by_key(|e| e.0);
-        DSE_CARRY.with(|c| {
-            let mut c = c.borrow_mut();
-            c.retain(|e| e.0 != key);
-            c.push_front((key, w));
-            c.truncate(DSE_CARRY_CAP);
-        });
         crate::profile::incr(crate::profile::Ctr::DualDseCarryStores);
-    }
-
-    /// Fill `gamma` (by slot) from the entry stored under `key`; `false` if there is
-    /// none or it does not cover every basic column.
-    pub(super) fn load(key: u64, basis: &[usize], gamma: &mut [f64]) -> bool {
-        DSE_CARRY.with(|c| {
-            let c = c.borrow();
-            let Some((_, w)) = c.iter().find(|e| e.0 == key) else {
-                return false;
-            };
-            if w.len() != basis.len() {
-                return false;
-            }
-            for (slot, &j) in basis.iter().enumerate() {
-                match w.binary_search_by_key(&j, |e| e.0) {
-                    Ok(k) => gamma[slot] = w[k].1,
-                    Err(_) => return false,
-                }
-            }
-            true
+        std::sync::Arc::new(DseWeights {
+            key: Self::key(sp, basis),
+            w,
         })
     }
 
-    /// Drop every entry on this thread (tests).
-    #[cfg(test)]
-    pub(super) fn clear() {
-        DSE_CARRY.with(|c| c.borrow_mut().clear());
+    /// `sol` with `carry` attached to its basis (unchanged when `carry` is `None`).
+    pub(super) fn attach(carry: Option<std::sync::Arc<DseWeights>>, mut sol: LpSolve) -> LpSolve {
+        if carry.is_some() {
+            sol.basis.dse = carry;
+        }
+        sol
+    }
+
+    /// Fill `gamma` (by slot) from `carry` when it was stored under `key`; `false` if
+    /// there is none, the key differs, or it does not cover every basic column.
+    pub(super) fn load(
+        carry: Option<&DseWeights>,
+        key: u64,
+        basis: &[usize],
+        gamma: &mut [f64],
+    ) -> bool {
+        let Some(DseWeights { key: k, w }) = carry else {
+            return false;
+        };
+        if *k != key || w.len() != basis.len() {
+            return false;
+        }
+        for (slot, &j) in basis.iter().enumerate() {
+            match w.binary_search_by_key(&j, |e| e.0) {
+                Ok(i) => gamma[slot] = w[i].1,
+                Err(_) => return false,
+            }
+        }
+        true
     }
 }
 
@@ -1570,12 +1534,14 @@ fn solve_huge_active_fixed(
         x,
         obj,
         basis: Basis {
+            dse: None,
             col_status,
             basic_vars,
         },
         iters: probe.iters + sol2.iters,
         dual: y,
         ray: Vec::new(),
+        obj_bound_exit: false,
     })
 }
 
@@ -2050,6 +2016,11 @@ fn cost_perturbed_warm_solve(
     let mut attempt = opts.clone();
     attempt.dual_cost_perturb = 0.0; // the attempt itself is never re-perturbed
     attempt.max_iter = (opts.max_iter / 2).max(1);
+    // `objective_bound` is tested on the true costs: only a loop that holds them as
+    // its clean costs (perturb-first) can test it.
+    if !opts.dual_perturb_first {
+        attempt.objective_bound = None;
+    }
     if let Some(d) = opts.deadline {
         let now = std::time::Instant::now();
         let left = d.checked_duration_since(now)?; // already expired: do not start
@@ -2115,6 +2086,11 @@ fn cost_perturbed_warm_solve(
             return Some(sol);
         }
         return reject();
+    }
+    if pert.status == LpStatus::IterLimit && pert.obj_bound_exit && in_loop_clean {
+        // `objective_bound` exit: the exported duals are on the true costs (the
+        // loop's clean costs), so the stop holds for the true LP.
+        return Some(pert);
     }
     if pert.status != LpStatus::Optimal {
         return reject();
@@ -2344,6 +2320,8 @@ fn dual_infeasible_start(
     o1.warm_flip_boxed = true; // every phase-1 column is boxed: flips repair all
     o1.subtol_repair = false;
     o1.dual_phase1 = false;
+    // Phase 1 runs on artificial bounds: its dual objective bounds another LP.
+    o1.objective_bound = None;
     let p1 = raw.repriced(c, &l1, &u1, &o1)?;
     let start1 = p1.prepared_basis();
     let s1 = warm_dual_armed(&p1, sp, m, n, c, &l1, &u1, &b1, &start1, &o1);
@@ -2447,9 +2425,25 @@ fn shifted_cost_solve(
     } else {
         ps
     };
+    // The objective bound is tested on the true costs, which the loop has only as
+    // its clean costs (`with_clean_costs`).
+    let no_bound;
+    let opts = if opts.objective_bound.is_some() && !opts.dual_perturb_first {
+        let mut o = opts.clone();
+        o.objective_bound = None;
+        no_bound = o;
+        &no_bound
+    } else {
+        opts
+    };
     let mut sol = ps.reoptimize(l, u, b, opts);
     let pivots = sol.iters.saturating_add(prior);
     match sol.status {
+        // `objective_bound`: the duals are the true costs' (the loop's clean costs).
+        LpStatus::IterLimit if sol.obj_bound_exit => {
+            sol.iters = pivots;
+            Some(sol)
+        }
         // Feasibility does not depend on the costs; the ray is re-verified on the
         // true data (and again by the caller before any fathom).
         LpStatus::Infeasible => {
@@ -2791,6 +2785,8 @@ pub struct PreparedDual<'a> {
     /// Set by `run_dual` when it returned the optimum already re-priced on
     /// `clean_c` (so the caller's separate clean-up solve is not needed).
     cleaned: std::cell::Cell<bool>,
+    /// DSE weights the start basis carries (`Basis::dse`, `DISCOPT_LP_DUAL_DSE_CARRY`).
+    carry_in: Option<std::sync::Arc<crate::lp::basis::DseWeights>>,
 }
 
 impl<'a> PreparedDual<'a> {
@@ -2859,6 +2855,7 @@ impl<'a> PreparedDual<'a> {
             stat,
             clean_c: None,
             cleaned: std::cell::Cell::new(false),
+            carry_in: self.carry_in.clone(),
         })
     }
 
@@ -2884,6 +2881,7 @@ impl<'a> PreparedDual<'a> {
     /// The prepared basis (basic columns and nonbasic statuses, after any flips).
     pub(super) fn prepared_basis(&self) -> Basis {
         Basis {
+            dse: None,
             basic_vars: self.basis.clone(),
             col_status: self.stat.clone(),
         }
@@ -2997,6 +2995,7 @@ impl<'a> PreparedDual<'a> {
                     stat: given,
                     clean_c: None,
                     cleaned: std::cell::Cell::new(false),
+                    carry_in: start.dse.clone(),
                 });
             }
         }
@@ -3013,6 +3012,7 @@ impl<'a> PreparedDual<'a> {
             stat,
             clean_c: None,
             cleaned: std::cell::Cell::new(false),
+            carry_in: start.dse.clone(),
         })
     }
 
@@ -3086,10 +3086,12 @@ impl<'a> PreparedDual<'a> {
                     basis: Basis {
                         col_status: Vec::new(),
                         basic_vars: Vec::new(),
+                        dse: None,
                     },
                     iters: 0,
                     dual: Vec::new(),
                     ray: Vec::new(),
+                    obj_bound_exit: false,
                 }
             }
             None => {
@@ -3254,7 +3256,7 @@ impl<'a> PreparedDual<'a> {
             (opts.dual_dse && !logical_start && opts.dual_dse_exact_start && opts.dual_dse_carry)
                 .then(|| DseCarry::key(sp, &basis));
         let carried = match carry_key {
-            Some(k) if DseCarry::load(k, &basis, &mut gamma) => {
+            Some(k) if DseCarry::load(self.carry_in.as_deref(), k, &basis, &mut gamma) => {
                 crate::profile::incr(crate::profile::Ctr::DualDseCarryHits);
                 true
             }
@@ -3370,6 +3372,7 @@ impl<'a> PreparedDual<'a> {
         // The rows the leaving-row choice scans (`LeavingRows`): a superset of the
         // primal-infeasible slots, kept up to date from the rows each pivot changes.
         let mut rows = LeavingRows::new(m);
+        let mut obj_bound_next = 0usize;
         for pivots in 0..stall_cap {
             let bland = stall > bland_threshold;
             // Poll the wall-clock deadline (see SimplexOptions::deadline). On a
@@ -3416,6 +3419,64 @@ impl<'a> PreparedDual<'a> {
                 }
                 crate::profile::incr(crate::profile::Ctr::DualExitDeadline);
                 return None;
+            }
+            // HiGHS's `bailoutOnDualObjective` (`HEkkDual.cpp`): the basis is dual
+            // feasible, so the objective of the current basic solution is the dual
+            // objective, which only rises. Past `objective_bound` (on the loop's
+            // costs, every `OBJ_BOUND_POLL` pivots), confirm on the true costs: the
+            // dual objective of `y = B^-T c_B` over the box, `b.y + sum_j min(d_j l_j,
+            // d_j u_j)`, is a lower bound for the LP whatever `y` is. Above the bound,
+            // stop and export that `y`; the caller proves the cutoff from it with a
+            // safe bound before using it. A failed confirmation waits as HiGHS's
+            // `reachedExactObjectiveBound` frequency does.
+            if let Some(ob) = opts.objective_bound {
+                if pivots >= obj_bound_next && (pivots & (OBJ_BOUND_POLL - 1)) == 0 {
+                    let mut v = 0.0f64;
+                    for (slot, &j) in basis.iter().enumerate() {
+                        v += c[j] * xb[slot];
+                    }
+                    for j in 0..n {
+                        if stat[j] == BASIC || c[j] == 0.0 {
+                            continue;
+                        }
+                        let x = if stat[j] == AT_UPPER {
+                            u[j]
+                        } else if l[j] <= -INF {
+                            0.0
+                        } else {
+                            l[j]
+                        };
+                        v += c[j] * x;
+                    }
+                    if v > ob {
+                        crate::profile::incr(crate::profile::Ctr::DualObjBoundChecks);
+                        let cc = self.clean_c.unwrap_or(c);
+                        if let Some((lb, y)) = box_dual_objective(&mut lu, sp, cc, b, l, u, &basis)
+                        {
+                            if lb > ob {
+                                crate::profile::incr(crate::profile::Ctr::DualObjBoundExit);
+                                let mut sol = assemble(
+                                    n,
+                                    m,
+                                    &basis,
+                                    &slot_of,
+                                    &stat,
+                                    &xb,
+                                    cc,
+                                    l,
+                                    u,
+                                    LpStatus::IterLimit,
+                                    pivots,
+                                    y,
+                                    Vec::new(),
+                                );
+                                sol.obj_bound_exit = true;
+                                return Some(sol);
+                            }
+                        }
+                        obj_bound_next = pivots + OBJ_BOUND_RETRY;
+                    }
+                }
             }
             // Periodic exact refresh to bound increment roundoff.
             if since_refresh >= refresh {
@@ -3568,27 +3629,25 @@ impl<'a> PreparedDual<'a> {
                                                 crate::profile::Ctr::DualCostPerturbCleanInLoop,
                                             );
                                             self.cleaned.set(true);
-                                            if use_dse && opts.dual_dse_carry {
-                                                DseCarry::store(
-                                                    DseCarry::key(sp, &basis),
+                                            let carry_out = (use_dse && opts.dual_dse_carry)
+                                                .then(|| DseCarry::store(sp, &basis, &gamma));
+                                            return Some(DseCarry::attach(
+                                                carry_out,
+                                                assemble(
+                                                    n,
+                                                    m,
                                                     &basis,
-                                                    &gamma,
-                                                );
-                                            }
-                                            return Some(assemble(
-                                                n,
-                                                m,
-                                                &basis,
-                                                &slot_of,
-                                                &stat,
-                                                xb_final,
-                                                cc,
-                                                l,
-                                                u,
-                                                LpStatus::Optimal,
-                                                pivots,
-                                                y_clean,
-                                                Vec::new(),
+                                                    &slot_of,
+                                                    &stat,
+                                                    xb_final,
+                                                    cc,
+                                                    l,
+                                                    u,
+                                                    LpStatus::Optimal,
+                                                    pivots,
+                                                    y_clean,
+                                                    Vec::new(),
+                                                ),
                                             ));
                                         }
                                     }
@@ -3601,23 +3660,25 @@ impl<'a> PreparedDual<'a> {
                                 } else {
                                     Vec::new()
                                 };
-                                if use_dse && opts.dual_dse_carry {
-                                    DseCarry::store(DseCarry::key(sp, &basis), &basis, &gamma);
-                                }
-                                return Some(assemble(
-                                    n,
-                                    m,
-                                    &basis,
-                                    &slot_of,
-                                    &stat,
-                                    xb_final,
-                                    c,
-                                    l,
-                                    u,
-                                    LpStatus::Optimal,
-                                    pivots,
-                                    dual,
-                                    Vec::new(),
+                                let carry_out = (use_dse && opts.dual_dse_carry)
+                                    .then(|| DseCarry::store(sp, &basis, &gamma));
+                                return Some(DseCarry::attach(
+                                    carry_out,
+                                    assemble(
+                                        n,
+                                        m,
+                                        &basis,
+                                        &slot_of,
+                                        &stat,
+                                        xb_final,
+                                        c,
+                                        l,
+                                        u,
+                                        LpStatus::Optimal,
+                                        pivots,
+                                        dual,
+                                        Vec::new(),
+                                    ),
                                 ));
                             }
                             // Exact reduced costs reveal dual infeasibility (a drifted
@@ -3773,8 +3834,19 @@ impl<'a> PreparedDual<'a> {
                         mark[j] = false;
                     }
                     t.clear();
-                    touched_buf = t;
-                    alpha_r_dense = true;
+                    // HiGHS's `priceByRowDenseResult`: once the row has been
+                    // accumulated densely, one pass lists its entries (ascending),
+                    // and the ratio test and the reduced-cost update walk the list
+                    // instead of all `n` columns. Every entry the accumulation
+                    // wrote is listed (`-0.0` included, so the next pivot's clean
+                    // still reaches it); an unlisted column holds `+0.0`, which no
+                    // consumer distinguishes from absent.
+                    for (j, a) in alpha_r.iter().enumerate() {
+                        if a.to_bits() != 0 {
+                            t.push(j);
+                        }
+                    }
+                    touched = Some(t);
                     crate::profile::incr(crate::profile::Ctr::DualRowwisePriceDense);
                 } else {
                     t.sort_unstable();
@@ -4087,7 +4159,7 @@ impl<'a> PreparedDual<'a> {
                 if sparse_solves {
                     sp_rhs.clear();
                     sp_rhs.extend(rho_nz.iter().map(|&i| (i, rho[i])));
-                    if lu.ftran_sparse_unordered(m, &sp_rhs, &mut sp_out).is_err() {
+                    if lu.ftran_sparse_uncached(m, &sp_rhs, &mut sp_out).is_err() {
                         crate::profile::incr(crate::profile::Ctr::DualExitAlphaFtranFail);
                         return None;
                     }
@@ -4708,11 +4780,12 @@ fn exact_dse_weights(
     if sparse {
         let mut out: Vec<(usize, f64)> = Vec::new();
         for (i, g) in gamma.iter_mut().enumerate().take(m) {
-            if lu.btran_sparse(m, &[(i, 1.0)], &mut out).is_err() {
+            // The last row's solve stays the cached packed BTRAN an update can reuse, as
+            // it was when every row went through `btran_sparse`.
+            let Ok((sum, nz)) = lu.btran_unit_norm2(m, i, i + 1 == m, &mut out) else {
                 return false;
-            }
-            *g = out.iter().map(|&(_, v)| v * v).sum::<f64>().max(1e-4);
-            let nz = out.iter().filter(|&&(_, v)| v != 0.0).count();
+            };
+            *g = sum.max(1e-4);
             switch.record_row_ep_density(nz as f64 / mf);
         }
     } else {
@@ -5114,6 +5187,45 @@ fn dual_feasible(n: usize, stat: &[i8], l: &[f64], u: &[f64], dvec: &[f64], tol:
 /// btran failure the dual is left empty (the caller then banks nothing, exactly
 /// the pre-#928 outcome).
 #[allow(clippy::too_many_arguments)]
+/// Pivots between [`SimplexOptions::objective_bound`] polls (a power of two).
+const OBJ_BOUND_POLL: usize = 4;
+/// Pivots before a poll after an exact check that did not confirm the bound.
+const OBJ_BOUND_RETRY: usize = 16;
+
+/// The dual objective of `y = B^-T c_B` over the box: `b.y + sum_j min(d_j l_j,
+/// d_j u_j)` with `d = c - A^T y`, a lower bound on `min c.x` over `A x = b`,
+/// `l <= x <= u` for any `y` in exact arithmetic (`-inf` when a reduced cost faces
+/// an infinite bound). With the row duals; `None` if the BTRAN fails.
+fn box_dual_objective(
+    lu: &mut FeralLU,
+    sp: &SparseCols,
+    c: &[f64],
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+    basis: &[usize],
+) -> Option<(f64, Vec<f64>)> {
+    let mut y: Vec<f64> = basis.iter().map(|&j| c[j]).collect();
+    lu.btran(&mut y).ok()?;
+    let mut v: f64 = b.iter().zip(&y).map(|(bi, yi)| bi * yi).sum();
+    for j in 0..c.len() {
+        let d = c[j] - sp.dot(j, &y);
+        if d > 0.0 {
+            if l[j] <= -INF {
+                return Some((f64::NEG_INFINITY, y));
+            }
+            v += d * l[j];
+        } else if d < 0.0 {
+            if u[j] >= INF {
+                return Some((f64::NEG_INFINITY, y));
+            }
+            v += d * u[j];
+        }
+    }
+    Some((v, y))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn banked_deadline_solve(
     lu: &mut FeralLU,
     basis: &[usize],
@@ -5186,12 +5298,14 @@ fn assemble(
         x,
         obj,
         basis: Basis {
+            dse: None,
             col_status,
             basic_vars,
         },
         iters: pivots,
         dual,
         ray,
+        obj_bound_exit: false,
     }
 }
 
@@ -5394,8 +5508,76 @@ mod tests {
     use super::super::primal::solve_lp;
     use super::*;
 
+    /// #2674: the DSE weight carry defaults ON (graduated with the #2674 bundle).
+    #[test]
+    fn dse_carry_defaults_on_2674() {
+        if std::env::var_os("DISCOPT_LP_DUAL_DSE_CARRY").is_none() {
+            assert!(dual_dse_carry_enabled());
+            assert!(SimplexOptions::default().dual_dse_carry);
+        }
+    }
+
     fn opts() -> SimplexOptions {
         SimplexOptions::default()
+    }
+
+    /// HiGHS's `objective_bound`: twelve rows `x_i - s_i = 1` (`x_i` in [0, 10] at cost
+    /// 1, `s_i >= 0`) from the slack basis take one dual pivot each, the dual objective
+    /// rising by 1 per pivot to the optimum 12. Under a bound of 5.5 the loop stops
+    /// before the optimum and exports row duals whose box dual objective is above the
+    /// bound (a valid lower bound for any duals); under 20, or none, it solves to 12.
+    #[test]
+    fn objective_bound_stops_the_dual_loop_with_a_proving_dual() {
+        let k = 12usize;
+        let (m, n) = (k, 2 * k);
+        let mut a = vec![0.0; m * n];
+        for i in 0..k {
+            a[i * n + i] = 1.0;
+            a[i * n + k + i] = -1.0;
+        }
+        let b = vec![1.0; m];
+        let mut c = vec![1.0; k];
+        c.extend(vec![0.0; k]);
+        let l = vec![0.0; n];
+        let mut u = vec![10.0; k];
+        u.extend(vec![INF; k]);
+        let lp = LpView {
+            a: &a,
+            m,
+            n,
+            c: &c,
+            l: &l,
+            u: &u,
+        };
+        let start = Basis::from_basic(n, (k..n).collect());
+        let run = |bound: Option<f64>| {
+            let o = SimplexOptions {
+                objective_bound: bound,
+                cold_dual_start: false,
+                ..opts()
+            };
+            solve_lp_warm(&lp, &b, &start, &o)
+        };
+        let free = run(None);
+        assert_eq!(free.status, LpStatus::Optimal);
+        assert!((free.obj - 12.0).abs() <= 1e-9, "{}", free.obj);
+        assert!(!free.obj_bound_exit);
+        let above = run(Some(20.0));
+        assert_eq!(above.status, LpStatus::Optimal);
+        assert!(!above.obj_bound_exit);
+        let cut = run(Some(5.5));
+        assert!(cut.obj_bound_exit, "{cut:?}");
+        assert_eq!(cut.status, LpStatus::IterLimit);
+        assert!(cut.iters < k, "stopped before the optimum: {}", cut.iters);
+        assert_eq!(cut.dual.len(), m);
+        // b.y + sum_j min(d_j l_j, d_j u_j), d = c - A^T y: a lower bound for any y.
+        let y = &cut.dual;
+        let mut lb: f64 = b.iter().zip(y).map(|(bi, yi)| bi * yi).sum();
+        for j in 0..n {
+            let d = c[j] - (0..m).map(|i| a[i * n + j] * y[i]).sum::<f64>();
+            lb += if d >= 0.0 { d * l[j] } else { d * u[j] };
+        }
+        assert!(lb > 5.5 && lb <= 12.0 + 1e-9, "box dual objective {lb}");
     }
 
     /// The LP-level members of the HiGHS configuration (`DISCOPT_HIGHS_CONFIG`) on,
@@ -5445,6 +5627,7 @@ mod tests {
             vec![4.0, 10.0, INF],
         );
         let start = Basis {
+            dse: None,
             col_status: vec![AT_LOWER, AT_LOWER, BASIC],
             basic_vars: vec![2],
         };
@@ -5535,6 +5718,7 @@ mod tests {
         let start = Basis {
             col_status: vec![AT_LOWER, AT_LOWER, BASIC],
             basic_vars: vec![2],
+            dse: None,
         };
         let o = SimplexOptions {
             warm_flip_boxed: true,
@@ -5598,6 +5782,7 @@ mod tests {
             vec![1.5],
         );
         let start = Basis {
+            dse: None,
             col_status: vec![AT_LOWER, AT_LOWER, BASIC],
             basic_vars: vec![2],
         };
@@ -5668,6 +5853,7 @@ mod tests {
             vec![2.0, 5.0],
         );
         let start = Basis {
+            dse: None,
             col_status: vec![AT_LOWER, AT_LOWER, BASIC, BASIC],
             basic_vars: vec![2, 3],
         };
@@ -5718,6 +5904,7 @@ mod tests {
             vec![2.0, 5.0],
         );
         let start = Basis {
+            dse: None,
             col_status: vec![AT_LOWER, AT_LOWER, BASIC, BASIC],
             basic_vars: vec![2, 3],
         };
@@ -5760,6 +5947,7 @@ mod tests {
             vec![1.0; 3],
         );
         let start = Basis {
+            dse: None,
             col_status: vec![AT_LOWER, AT_LOWER, AT_LOWER, BASIC, BASIC, BASIC],
             basic_vars: vec![3, 4, 5],
         };
@@ -6473,6 +6661,7 @@ mod tests {
         // All-slack basis: slacks (cols 2,3) basic; structurals at their lower
         // bound. Primal-feasible (x=0, s=b) but dual-infeasible.
         let bad = Basis {
+            dse: None,
             basic_vars: vec![2, 3],
             col_status: vec![AT_LOWER, AT_LOWER, BASIC, BASIC],
         };
@@ -6737,6 +6926,7 @@ mod tests {
         checked += 2;
 
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -6828,6 +7018,7 @@ mod tests {
             parse_stall_fixture(json);
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -6959,6 +7150,7 @@ mod tests {
             parse_stall_fixture(json);
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -7023,6 +7215,7 @@ mod tests {
         assert_eq!(extra, vec![4], "the fixture is the inconsistent start");
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -7068,6 +7261,7 @@ mod tests {
         let start = Basis {
             col_status,
             basic_vars,
+            dse: None,
         };
         reset();
         set_enabled(true);
@@ -7155,6 +7349,7 @@ mod tests {
                 parse_stall_fixture(json);
             let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
             let start = Basis {
+                dse: None,
                 col_status,
                 basic_vars,
             };
@@ -7211,6 +7406,7 @@ mod tests {
                 parse_stall_fixture(json);
             let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
             let start = Basis {
+                dse: None,
                 col_status,
                 basic_vars,
             };
@@ -7306,6 +7502,7 @@ mod tests {
                     parse_stall_fixture(json);
                 let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
                 let start = Basis {
+                    dse: None,
                     col_status,
                     basic_vars,
                 };
@@ -7330,6 +7527,7 @@ mod tests {
                 }
                 let lg = if ok {
                     let lb = Basis {
+                        dse: None,
                         col_status: st,
                         basic_vars: (ns..n).collect(),
                     };
@@ -7384,6 +7582,7 @@ mod tests {
             parse_stall_fixture(json);
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -7443,6 +7642,7 @@ mod tests {
             parse_stall_fixture(json);
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -7498,6 +7698,7 @@ mod tests {
         }
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -7557,6 +7758,7 @@ mod tests {
             parse_stall_fixture(json);
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -7635,6 +7837,7 @@ mod tests {
             parse_stall_fixture(json);
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -7716,6 +7919,7 @@ mod tests {
             parse_stall_fixture(json);
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -7870,6 +8074,7 @@ mod tests {
             parse_stall_fixture(json);
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -8107,6 +8312,7 @@ mod tests {
         let l = [0.0, 0.0, 0.0, -1e30, 0.0];
         let u = [1.0, 1.0, 1.0, 1e30, 1.0];
         let basis = Basis {
+            dse: None,
             col_status: vec![AT_LOWER, AT_UPPER, BASIC, AT_LOWER, AT_UPPER],
             basic_vars: vec![2],
         };
@@ -8147,6 +8353,7 @@ mod tests {
             parse_stall_fixture(json);
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -8354,6 +8561,7 @@ mod tests {
                 parse_stall_fixture(json);
             let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
             let start = Basis {
+                dse: None,
                 col_status,
                 basic_vars,
             };
@@ -8418,6 +8626,7 @@ mod tests {
                 parse_stall_fixture(json);
             let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
             let start = Basis {
+                dse: None,
                 col_status,
                 basic_vars,
             };
@@ -8441,11 +8650,9 @@ mod tests {
                 sparse.dual_sparse_solves = true;
                 reset();
                 set_enabled(true);
-                DseCarry::clear(); // each arm prices from its own weights
                 let d = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &dense);
                 assert_eq!(counter(Ctr::DualSparseSolvePivots), 0, "{name}: dense arm");
                 reset();
-                DseCarry::clear();
                 let s = solve_lp_warm_csc(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &sparse);
                 sparse_pivots += counter(Ctr::DualSparseSolvePivots);
                 set_enabled(false);
@@ -8529,6 +8736,7 @@ mod tests {
             }
             let b: Vec<f64> = (0..m).map(|_| (next() * 14.0 - 6.0).round()).collect();
             let start = Basis {
+                dse: None,
                 basic_vars: (k..n).collect(),
                 col_status: (0..n)
                     .map(|j| if j < k { AT_LOWER } else { BASIC })
@@ -8803,11 +9011,14 @@ mod tests {
         devex.dual_dse = false;
         let (mut compared, mut optimal, mut hits, mut exact) = (0, 0, 0u64, 0u64);
         for p in slack_basis_lps(60) {
-            DseCarry::clear();
             let first = solve_slack_lp(&p, &carry);
             if first.status != LpStatus::Optimal {
                 continue;
             }
+            assert!(
+                first.basis.dse.is_some(),
+                "an optimal DSE solve returned no weights on its basis"
+            );
             let k = p.n - p.m;
             let Some(&j) = first
                 .basis
@@ -8850,7 +9061,6 @@ mod tests {
             }
             compared += 1;
         }
-        DseCarry::clear();
         assert!(compared >= 20, "only {compared} warm starts compared");
         assert!(
             optimal >= 10,
@@ -8876,60 +9086,85 @@ mod tests {
         assert_ne!(DseCarry::key(&sp, &[0, 1]), DseCarry::key(&sp2, &[0, 1]));
         assert_ne!(DseCarry::key(&sp, &[0, 1]), DseCarry::key(&sp, &[0, 2]));
         // Weights travel with their column, whatever the slot order.
-        DseCarry::clear();
-        DseCarry::store(DseCarry::key(&sp, &[0, 1]), &[0, 1], &[2.0, 5.0]);
+        let w = DseCarry::store(&sp, &[0, 1], &[2.0, 5.0]);
         let mut g = [0.0; 2];
-        assert!(DseCarry::load(DseCarry::key(&sp, &[1, 0]), &[1, 0], &mut g));
+        assert!(DseCarry::load(
+            Some(&w),
+            DseCarry::key(&sp, &[1, 0]),
+            &[1, 0],
+            &mut g
+        ));
         assert_eq!(g, [5.0, 2.0]);
         assert!(!DseCarry::load(
+            Some(&w),
             DseCarry::key(&sp2, &[0, 1]),
             &[0, 1],
             &mut g
         ));
-        DseCarry::clear();
+        assert!(!DseCarry::load(
+            None,
+            DseCarry::key(&sp, &[0, 1]),
+            &[0, 1],
+            &mut g
+        ));
     }
 
-    /// A `DseCarryScope` starts empty, keeps what is stored inside it to itself, and
-    /// gives the enclosing carry back untouched when it drops: a task sees only the
-    /// weights it carries, on whichever thread it runs.
+    /// The carry is a property of the start basis alone: the same warm start with its
+    /// weights stripped misses and pays the exact BTRANs, so whether a solve reuses
+    /// weights depends on the basis it is handed, never on what ran before it on the
+    /// thread (the nondeterminism the thread-local cache had).
     #[test]
-    fn dse_carry_scope_isolates_and_restores() {
-        let a = [1.0, 2.0, 0.0, 0.0, 3.0, 4.0];
-        let sp = SparseCols::from_dense(&a, 2, 3);
-        let (k01, k02) = (DseCarry::key(&sp, &[0, 1]), DseCarry::key(&sp, &[0, 2]));
-        let mut g = [0.0; 2];
-        DseCarry::clear();
-        DseCarry::store(k01, &[0, 1], &[2.0, 5.0]);
-        {
-            let _outer = DseCarryScope::enter();
-            assert!(
-                !DseCarry::load(k01, &[0, 1], &mut g),
-                "a scope must start empty"
-            );
-            DseCarry::store(k02, &[0, 2], &[7.0, 9.0]);
-            {
-                let _inner = DseCarryScope::enter();
-                assert!(
-                    !DseCarry::load(k02, &[0, 2], &mut g),
-                    "nested scopes isolate too"
-                );
+    fn dse_carry_follows_the_start_basis_only() {
+        let _guard = crate::profile::test_guard();
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let mut carry = dse_test_base();
+        carry.dual_dse = true;
+        carry.dual_dse_devex_switch = false;
+        carry.dual_dse_exact_start = true;
+        carry.dual_dse_carry = true;
+        let (mut tried, mut hit_with, mut hit_without) = (0, 0u64, 0u64);
+        for p in slack_basis_lps(40) {
+            let first = solve_slack_lp(&p, &carry);
+            if first.status != LpStatus::Optimal || first.basis.dse.is_none() {
+                continue;
             }
-            assert!(
-                DseCarry::load(k02, &[0, 2], &mut g),
-                "the inner drop restores"
-            );
-            assert_eq!(g, [7.0, 9.0]);
+            let with = SlackBasisLp {
+                start: first.basis.clone(),
+                sp: p.sp.clone(),
+                c: p.c.clone(),
+                l: p.l.clone(),
+                u: p.u.clone(),
+                b: p.b.clone(),
+                ..p
+            };
+            let mut stripped = first.basis.clone();
+            stripped.dse = None;
+            let without = SlackBasisLp {
+                start: stripped,
+                sp: with.sp.clone(),
+                c: with.c.clone(),
+                l: with.l.clone(),
+                u: with.u.clone(),
+                b: with.b.clone(),
+                m: with.m,
+                n: with.n,
+            };
+            reset();
+            set_enabled(true);
+            // Solve the carried start twice around the stripped one: thread history
+            // must not matter.
+            let _ = solve_slack_lp(&with, &carry);
+            let h1 = counter(Ctr::DualDseCarryHits);
+            let _ = solve_slack_lp(&without, &carry);
+            let h2 = counter(Ctr::DualDseCarryHits);
+            set_enabled(false);
+            hit_with += h1;
+            hit_without += h2 - h1;
+            tried += 1;
         }
-        assert!(
-            DseCarry::load(k01, &[0, 1], &mut g),
-            "the outer drop restores"
-        );
-        assert_eq!(g, [2.0, 5.0]);
-        assert!(
-            !DseCarry::load(k02, &[0, 2], &mut g),
-            "the scope's entries do not leak"
-        );
-        DseCarry::clear();
+        assert!(tried >= 10, "only {tried} starts tried");
+        assert_eq!(hit_with, tried as u64, "a carried start missed");
+        assert_eq!(hit_without, 0, "a stripped start found weights");
     }
 
     /// `DISCOPT_LP_DUAL_DSE=choose` (HiGHS's `choose` strategy, `dse_switch.rs`):
@@ -9034,6 +9269,7 @@ mod tests {
                 parse_stall_fixture(json);
             let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
             let start = Basis {
+                dse: None,
                 col_status,
                 basic_vars,
             };
@@ -9096,6 +9332,7 @@ mod tests {
             parse_stall_fixture(json);
         let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
         let start = Basis {
+            dse: None,
             col_status,
             basic_vars,
         };
@@ -9181,11 +9418,13 @@ mod tests {
             assert!((cold.obj + 2.07).abs() < 1e-9, "cold obj {}", cold.obj);
             // `w` nonbasic AT_LOWER on its -inf side; `s` basic.
             let bad_lower = Basis {
+                dse: None,
                 col_status: vec![AT_LOWER, AT_LOWER, AT_LOWER, BASIC],
                 basic_vars: vec![3],
             };
             // `s` nonbasic AT_UPPER on its +inf side; `w` basic.
             let bad_upper = Basis {
+                dse: None,
                 col_status: vec![AT_LOWER, AT_LOWER, BASIC, AT_UPPER],
                 basic_vars: vec![2],
             };
@@ -9278,6 +9517,7 @@ mod tests {
         for &(a, e) in &SUBTOL_WITNESSES {
             let (sp, c, l, u, b) = subtol_witness(a, e);
             let start = Basis {
+                dse: None,
                 col_status: vec![BASIC, AT_LOWER, AT_LOWER],
                 basic_vars: vec![0],
             };
@@ -9323,6 +9563,7 @@ mod tests {
         for &(a, e) in &SUBTOL_WITNESSES {
             let (sp, c, l, u, b) = subtol_witness(a, e);
             let start = Basis {
+                dse: None,
                 col_status: vec![BASIC, AT_LOWER, AT_LOWER],
                 basic_vars: vec![0],
             };
@@ -9395,6 +9636,7 @@ mod tests {
                             cold.obj
                         );
                         let start = Basis {
+                            dse: None,
                             col_status: vec![BASIC, AT_LOWER, AT_LOWER, AT_LOWER, BASIC],
                             basic_vars: vec![0, 4],
                         };

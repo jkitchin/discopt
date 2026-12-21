@@ -4590,12 +4590,14 @@ impl<'a> Simplex<'a> {
             x,
             obj,
             basis: Basis {
+                dse: None,
                 col_status,
                 basic_vars,
             },
             iters: self.total_pivots,
             dual,
             ray,
+            obj_bound_exit: false,
         }
     }
 
@@ -4607,12 +4609,14 @@ impl<'a> Simplex<'a> {
             x: vec![0.0; n],
             obj: 0.0,
             basis: Basis {
+                dse: None,
                 col_status: vec![AT_LOWER; n],
                 basic_vars: Vec::new(),
             },
             iters,
             dual: Vec::new(),
             ray: Vec::new(),
+            obj_bound_exit: false,
         }
     }
 }
@@ -4625,12 +4629,14 @@ mod tests {
             x: Vec::new(),
             obj: 0.0,
             basis: super::Basis {
+                dse: None,
                 col_status: Vec::new(),
                 basic_vars: Vec::new(),
             },
             iters: 0,
             dual: Vec::new(),
             ray: Vec::new(),
+            obj_bound_exit: false,
         }
     }
 
@@ -4727,6 +4733,7 @@ mod tests {
             super::SparseCols::from_csc(vec![0, 1, 2, 3], vec![0, 0, 0], vec![1.0, -1.0, 2.0]);
         let (c, l, u, b) = ([1.0, 1.0, -3.0], [0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0]);
         let start = Basis {
+            dse: None,
             col_status: vec![super::AT_LOWER, super::BASIC, super::AT_LOWER],
             basic_vars: vec![1],
         };

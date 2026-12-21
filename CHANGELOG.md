@@ -36,6 +36,24 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **The Rust MILP engine runs more of HiGHS's stack by default (#2674).** Twelve
+  default-OFF ports graduated on one section 5 panel (performance-plan section 193):
+  `DISCOPT_HIGHS_LP_OBJ_BOUND`, `DISCOPT_MILP_SYM_IMPLIED_INT`, `DISCOPT_MILP_ORBITOPE`,
+  `DISCOPT_LP_DUAL_DSE_CARRY`, `DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF`,
+  `DISCOPT_HIGHS_SEARCH_SEPA`, `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT`,
+  `DISCOPT_HIGHS_NODE_BASIS`, `DISCOPT_HIGHS_SYM_SB_CHILDREN`,
+  `DISCOPT_MILP_SYM_ORBITAL_CLOSURE`, `DISCOPT_HIGHS_RENS_INTEGRAL_RATE`,
+  `DISCOPT_HIGHS_DIVE_OBJ_LIMIT`; each keeps its `=0` opt-out. With the orbitope on, the
+  default orbital and orbitopal fixing stand aside for it. `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`
+  (one separation round after root RENS, as HiGHS) is new and default ON. The root
+  separation round cap (`DISCOPT_MILP_ROOT_SEPA_CAP`) stays an opt-in: inside the bundle it
+  still costs MIPLIB `enlight_hard` its certification (section 198). On the 12 #2674
+  MINLPLib MILP-route instances at 30 s the Rust engine certifies 4 by default (8 of 24
+  runs with the cap on) against the HiGHS route's 3 per run (6 of 24), and the
+  graphpart_clique-40/50/60 dual bounds moved from 47 / 34 / 0 at filing to 268 / 134 / 82
+  (262-346 / 216-232 / 74-382 with the cap). Faster dual simplex pivots (HiGHS's CHUZR,
+  DSE weights carried on the warm-start basis, slices hoisted out of the `HFactor` solves).
+
 - **`pounce-solver>=0.23` (core dependency and the `pounce` extra; was `>=0.22`).**
   POUNCE 0.23.0 fixes two false verdicts: contradictory constraints certified optimal
   when the iterate diverged (pounce#1394), and feasible models far from their start
@@ -69,6 +87,14 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The Rust MILP engine's HiGHS search could return a point at or above the objective
+  cutoff (#2674, found through #2722's test).** `HighsEnv::accept` did not check
+  `objective_cutoff`, so a search run under a cutoff (where `Infeasible` is read as "nothing
+  beats the cutoff", an optimality proof) could report a point that does not beat it; on the
+  #2722 instance the search returned `Optimal -28` under the cutoff -28.5. Found points at
+  or above the cutoff and seeds above it are now refused (counter
+  `HighsIncumbentAboveCutoff`); a seed at the cutoff, a restarted search's own incumbent,
+  is kept.
 - **Exact residuals are no longer forgiven as cancellation noise (#2773).**
   `verify_point` allowed `1e-9` times a row's term scale as floating-point noise. A row
   built from constants, variables, `+ - * /`, `abs` and integer powers is now re-judged

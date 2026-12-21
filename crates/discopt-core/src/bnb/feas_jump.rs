@@ -414,7 +414,9 @@ impl FeasJump {
             dt += self.vars.len();
             for (vi, var) in self.vars.iter().enumerate() {
                 let m = &mut self.moves[vi];
-                m.score += self.weight_update_increment * var.obj * (m.value - self.x[vi]);
+                // HiGHS: `move.score -= ...`, "to align objective minimization with
+                // score maximization" (`feasibilityjump.hh`, `updateWeights`).
+                m.score -= self.weight_update_increment * var.obj * (m.value - self.x[vi]);
             }
         } else {
             for k in 0..self.violated.len() {
@@ -522,7 +524,9 @@ impl FeasJump {
         let var = &self.vars[vi];
         let m = &mut self.moves[vi];
         m.score = 0.0;
-        m.score += self.objective_weight * var.obj * (m.value - self.x[vi]);
+        // HiGHS `resetMoves`: `-=`, so a move that raises a minimised objective scores
+        // lower (#2674: `+=` here steered every feasible point uphill).
+        m.score -= self.objective_weight * var.obj * (m.value - self.x[vi]);
         for &(ci, a) in &var.coeffs {
             let c = &self.cons[ci as usize];
             let cand = c.lhs + a * (m.value - self.x[vi]);
@@ -838,6 +842,41 @@ mod tests {
             assert!(act >= lo[i] - 1e-9, "row {i} violated: {act}");
         }
         assert!(x.iter().all(|&v| v == 0.0 || v == 1.0));
+    }
+
+    /// #2674: the objective term of a move's score is `-weight * c * delta`, as in
+    /// HiGHS (`resetMoves` and `updateWeights`, "-= to align objective minimization
+    /// with score maximization"). The port had `+=` at both sites, so at a feasible
+    /// local minimum every bump rewarded moves that raise the objective: on
+    /// maxcsp-geo50-20-d4-75-36 it walked 11, 12, 13, ... where HiGHS reaches 1.
+    #[test]
+    fn objective_weight_penalises_moves_that_raise_a_minimised_objective() {
+        // One integer column x in [0, 5], cost 3, row x >= 2, start x = 0: the jump
+        // move is x -> 2 (delta +2), which raises the objective by 6.
+        let mut fj = FeasJump::new(0, 1e-9, 1e-6);
+        fj.add_var(true, 0.0, 5.0, 3.0);
+        assert!(fj.add_constraint(false, 2.0, &[0], &[1.0]));
+        fj.init(&[0.0]);
+        assert_eq!(fj.moves[0].value, 2.0, "jump target");
+        fj.reset_moves(0);
+        let without = fj.moves[0].score;
+        fj.objective_weight = 1.0;
+        fj.reset_moves(0);
+        let with = fj.moves[0].score;
+        assert_eq!(with - without, -6.0, "resetMoves objective term");
+        // `updateWeights` at a feasible point adds `-increment * c * delta`.
+        fj.x[0] = 2.0;
+        fj.objective = 6.0;
+        fj.violated.clear();
+        fj.moves[0].value = 0.0;
+        fj.moves[0].score = 0.0;
+        let inc = fj.weight_update_increment;
+        fj.update_weights();
+        assert_eq!(
+            fj.moves[0].score,
+            inc * 3.0 * 2.0,
+            "moving x 2 -> 0 lowers the objective"
+        );
     }
 
     #[test]

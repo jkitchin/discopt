@@ -135,13 +135,27 @@ impl HVector {
         if self.count >= 0 && self.count as f64 <= self.size as f64 * 0.1 {
             return;
         }
-        self.count = 0;
-        for i in 0..self.size as usize {
-            if self.array[i] != 0.0 {
-                self.index[self.count as usize] = i as i32;
-                self.count += 1;
+        // A local count and a zipped walk: the same list as the indexed loop, without
+        // a store of `count` and two bounds checks per entry.
+        let size = self.size as usize;
+        let mut count = 0usize;
+        for (i, &x) in self.array[..size].iter().enumerate() {
+            if x != 0.0 {
+                self.index[count] = i as i32;
+                count += 1;
             }
         }
+        self.count = count as i32;
+    }
+}
+
+/// `array[index[k]] -= mult * value[k]` over the paired slices, in order: the inner
+/// loop of every triangular solve. Zipped so the two sequential reads carry no bounds
+/// checks (the arithmetic and its order are the indexed loop's).
+#[inline(always)]
+fn scatter_sub(array: &mut [f64], index: &[i32], value: &[f64], mult: f64) {
+    for (&i, &v) in index.iter().zip(value) {
+        array[i as usize] -= mult * v;
     }
 }
 
@@ -224,10 +238,13 @@ fn solve_hyper(h_size: i32, h: &Hyper<'_>, rhs: &mut HVector) {
             }
             rhs.index[count] = pivot_row as i32;
             count += 1;
-            for k in h.start[i]..h.end[i] {
-                let k = k as usize;
-                rhs.array[h.index[k] as usize] -= pivot_multiplier * h.value[k];
-            }
+            let (s, e) = (h.start[i] as usize, h.end[i] as usize);
+            scatter_sub(
+                &mut rhs.array,
+                &h.index[s..e],
+                &h.value[s..e],
+                pivot_multiplier,
+            );
         } else {
             rhs.array[pivot_row] = 0.0;
         }
@@ -269,18 +286,26 @@ impl HFactor {
             rhs.count < 0 || current_density > HYPER_CANCEL || expected_density > HYPER_FTRAN_L;
         if sparse_solve {
             let mut rhs_count = 0usize;
-            for i in 0..self.num_row as usize {
-                let pivot_row = self.l_pivot_index[i] as usize;
-                let pivot_multiplier = rhs.array[pivot_row];
+            let n = self.num_row as usize;
+            // Plain slices hoisted out of the loop and the pivot arrays walked by
+            // iterator: the same operations in the same order as indexing through
+            // `self`/`rhs`, without a `Vec` reload and bounds check per access.
+            let (array, index) = (&mut rhs.array[..], &mut rhs.index[..]);
+            let (l_index, l_value) = (&self.l_index[..], &self.l_value[..]);
+            let pivots = self.l_pivot_index[..n]
+                .iter()
+                .zip(&self.l_start[..n])
+                .zip(&self.l_start[1..=n]);
+            for ((&pivot_row, &s), &e) in pivots {
+                let pr = pivot_row as usize;
+                let pivot_multiplier = array[pr];
                 if pivot_multiplier.abs() > HIGHS_TINY {
-                    rhs.index[rhs_count] = pivot_row as i32;
+                    index[rhs_count] = pivot_row;
                     rhs_count += 1;
-                    for k in self.l_start[i]..self.l_start[i + 1] {
-                        let k = k as usize;
-                        rhs.array[self.l_index[k] as usize] -= pivot_multiplier * self.l_value[k];
-                    }
+                    let (s, e) = (s as usize, e as usize);
+                    scatter_sub(array, &l_index[s..e], &l_value[s..e], pivot_multiplier);
                 } else {
-                    rhs.array[pivot_row] = 0.0;
+                    array[pr] = 0.0;
                 }
             }
             rhs.count = rhs_count as i32;
@@ -305,19 +330,25 @@ impl HFactor {
             rhs.count < 0 || current_density > HYPER_CANCEL || expected_density > HYPER_BTRAN_L;
         if sparse_solve {
             let mut rhs_count = 0usize;
-            for i in (0..self.num_row as usize).rev() {
-                let pivot_row = self.l_pivot_index[i] as usize;
-                let pivot_multiplier = rhs.array[pivot_row];
+            let n = self.num_row as usize;
+            // Hoisted slices and an iterator walk; see `ftran_l`.
+            let (array, index) = (&mut rhs.array[..], &mut rhs.index[..]);
+            let (lr_index, lr_value) = (&self.lr_index[..], &self.lr_value[..]);
+            let pivots = self.l_pivot_index[..n]
+                .iter()
+                .zip(&self.lr_start[..n])
+                .zip(&self.lr_start[1..=n]);
+            for ((&pivot_row, &s), &e) in pivots.rev() {
+                let pr = pivot_row as usize;
+                let pivot_multiplier = array[pr];
                 if pivot_multiplier.abs() > HIGHS_TINY {
-                    rhs.index[rhs_count] = pivot_row as i32;
+                    index[rhs_count] = pivot_row;
                     rhs_count += 1;
-                    rhs.array[pivot_row] = pivot_multiplier;
-                    for k in self.lr_start[i]..self.lr_start[i + 1] {
-                        let k = k as usize;
-                        rhs.array[self.lr_index[k] as usize] -= pivot_multiplier * self.lr_value[k];
-                    }
+                    array[pr] = pivot_multiplier;
+                    let (s, e) = (s as usize, e as usize);
+                    scatter_sub(array, &lr_index[s..e], &lr_value[s..e], pivot_multiplier);
                 } else {
-                    rhs.array[pivot_row] = 0.0;
+                    array[pr] = 0.0;
                 }
             }
             rhs.count = rhs_count as i32;
@@ -351,29 +382,36 @@ impl HFactor {
             let mut rhs_synthetic_tick = 0.0f64;
             let mut rhs_count = 0usize;
             let u_pivot_count = self.u_pivot_index.len() as i32;
-            for i_logic in (0..u_pivot_count).rev() {
-                let il = i_logic as usize;
-                if self.u_pivot_index[il] == -1 {
+            let num_row = self.num_row as usize;
+            // Hoisted slices and an iterator walk; see `ftran_l`.
+            let (array, index) = (&mut rhs.array[..], &mut rhs.index[..]);
+            let (u_index, u_value) = (&self.u_index[..], &self.u_value[..]);
+            let np = self.u_pivot_index.len();
+            let pivots = self
+                .u_pivot_index
+                .iter()
+                .zip(&self.u_pivot_value[..np])
+                .zip(&self.u_start[..np])
+                .zip(&self.u_last_p[..np])
+                .enumerate();
+            for (il, (((&pivot_row, &pivot_value), &start), &end)) in pivots.rev() {
+                if pivot_row == -1 {
                     continue;
                 }
-                let pivot_row = self.u_pivot_index[il] as usize;
-                let mut pivot_multiplier = rhs.array[pivot_row];
+                let pr = pivot_row as usize;
+                let mut pivot_multiplier = array[pr];
                 if pivot_multiplier.abs() > HIGHS_TINY {
-                    pivot_multiplier /= self.u_pivot_value[il];
-                    rhs.index[rhs_count] = pivot_row as i32;
+                    pivot_multiplier /= pivot_value;
+                    index[rhs_count] = pivot_row;
                     rhs_count += 1;
-                    rhs.array[pivot_row] = pivot_multiplier;
-                    let start = self.u_start[il];
-                    let end = self.u_last_p[il];
-                    if i_logic >= self.num_row {
+                    array[pr] = pivot_multiplier;
+                    if il >= num_row {
                         rhs_synthetic_tick += (end - start) as f64;
                     }
-                    for k in start..end {
-                        let k = k as usize;
-                        rhs.array[self.u_index[k] as usize] -= pivot_multiplier * self.u_value[k];
-                    }
+                    let (s, e) = (start as usize, end as usize);
+                    scatter_sub(array, &u_index[s..e], &u_value[s..e], pivot_multiplier);
                 } else {
-                    rhs.array[pivot_row] = 0.0;
+                    array[pr] = 0.0;
                 }
             }
             rhs.count = rhs_count as i32;
@@ -402,29 +440,36 @@ impl HFactor {
             let mut rhs_synthetic_tick = 0.0f64;
             let mut rhs_count = 0usize;
             let u_pivot_count = self.u_pivot_index.len() as i32;
-            for i_logic in 0..u_pivot_count {
-                let il = i_logic as usize;
-                if self.u_pivot_index[il] == -1 {
+            let num_row = self.num_row as usize;
+            // Hoisted slices and an iterator walk; see `ftran_l`.
+            let (array, index) = (&mut rhs.array[..], &mut rhs.index[..]);
+            let (ur_index, ur_value) = (&self.ur_index[..], &self.ur_value[..]);
+            let np = self.u_pivot_index.len();
+            let pivots = self
+                .u_pivot_index
+                .iter()
+                .zip(&self.u_pivot_value[..np])
+                .zip(&self.ur_start[..np])
+                .zip(&self.ur_lastp[..np])
+                .enumerate();
+            for (il, (((&pivot_row, &pivot_value), &start), &end)) in pivots {
+                if pivot_row == -1 {
                     continue;
                 }
-                let pivot_row = self.u_pivot_index[il] as usize;
-                let mut pivot_multiplier = rhs.array[pivot_row];
+                let pr = pivot_row as usize;
+                let mut pivot_multiplier = array[pr];
                 if pivot_multiplier.abs() > HIGHS_TINY {
-                    pivot_multiplier /= self.u_pivot_value[il];
-                    rhs.index[rhs_count] = pivot_row as i32;
+                    pivot_multiplier /= pivot_value;
+                    index[rhs_count] = pivot_row;
                     rhs_count += 1;
-                    rhs.array[pivot_row] = pivot_multiplier;
-                    let start = self.ur_start[il];
-                    let end = self.ur_lastp[il];
-                    if i_logic >= self.num_row {
+                    array[pr] = pivot_multiplier;
+                    if il >= num_row {
                         rhs_synthetic_tick += (end - start) as f64;
                     }
-                    for k in start..end {
-                        let k = k as usize;
-                        rhs.array[self.ur_index[k] as usize] -= pivot_multiplier * self.ur_value[k];
-                    }
+                    let (s, e) = (start as usize, end as usize);
+                    scatter_sub(array, &ur_index[s..e], &ur_value[s..e], pivot_multiplier);
                 } else {
-                    rhs.array[pivot_row] = 0.0;
+                    array[pr] = 0.0;
                 }
             }
             rhs.count = rhs_count as i32;
