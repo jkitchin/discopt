@@ -2587,7 +2587,11 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         }
         if self.nodes as usize >= self.lim.max_nodes {
             self.stop = Some(Stop::Nodes);
-        } else if self.lim.max_work.is_some_and(|k| {
+        } else if super::reduced_abort_now(
+            // #2720: a claim-mode reduced search that can no longer prove infeasibility.
+            self.best.is_some(),
+            self.eval.unresolved_floor < f64::INFINITY,
+        ) || self.lim.max_work.is_some_and(|k| {
             let it = self.lim.iters_before + self.eval.lp_iters + self.eval.sb_iters;
             let nodes = self.lim.nodes_before + self.nodes.max(0) as usize;
             super::sub_mip_work(it.max(0) as usize, nodes, self.lim.work_size) >= k

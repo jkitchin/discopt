@@ -27,6 +27,7 @@ const _: () = assert!(DEADLINE_POLL_PIVOTS.is_power_of_two());
 pub mod batch;
 pub(crate) mod dse_switch;
 pub mod dual;
+pub(crate) mod exact_ff;
 pub(crate) mod farkas_exact;
 pub(crate) mod hfactor_lu;
 pub mod linsolve;

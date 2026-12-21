@@ -2313,6 +2313,99 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   The panels compared the bundle only all-off against all-on, so one flag that hurts on
   its own could hide inside it; the identical node counts on all 33 MIPLIB-38 instances
   make that unlikely, and each flag keeps its `=0` opt-out.
+- *#2720, fraction-free exact Farkas check (2026-12-20, on `5830123`, Linux, 4 cores).*
+  Contributes to #2720; leaves it open. On the captured `misc05inf` probe the exact
+  check was 6.4 s of an 8.2 s search (4,100 nodes); `py-spy --native` put ~55% of the
+  run in `num_bigint` gcd, shift and subtract, the reduction every `BigRational`
+  operation does (Stein's algorithm: 3.2 us for two 224-bit integers, 0.85 us at 64
+  bits, against 0.16 us for a 224-bit multiply and exact division).
+  `DISCOPT_FARKAS_FRACTION_FREE` (default 1, `=0` opts out, `=check` runs the rational
+  reference beside it and panics on a disagreement) computes the same exact values
+  without that gcd: the elimination over integers (`lp/simplex/exact_ff.rs`: a power of
+  two per equation, unknowns `z = Q x` with `Q` the right-hand sides' lcm, each row
+  divided by its content found with word-sized gcds), and a corrected ray as `Y / den`
+  with `Y` integer, so its exact reduced costs and the row-form final test are dyadic
+  sums. Bound-neutral by construction: same pivot sequence, solutions, verdicts and
+  exported rays. The reference's work caps are bounded from above (past a cap the
+  attempt reruns the reference way, `FarkasFfRerun`: 0 on the probe and ICB runs below), and the
+  route is not taken while a `crate::work` sink is metering, because a heuristic
+  sub-MIP's budget reads the reference's limb count.
+  Probe, two interleaved pairs: exact check 5.3 / 5.6 s -> 1.5 / 1.6 s, wall 6.7 / 7.0 s
+  -> 2.8 / 3.1 s, status, nodes, rescues (1,982) and exported rays (4,028) identical;
+  `=check` passes on it and on a 60 s ICB run of the instance (1,127 attempts on the
+  route). `python -m discopt.mipcc misc05inf` at 120 s, 4 threads, `=0` vs `=1`
+  interleaved, 2 rounds: size 151 in all four, incomplete; uncertified 43 / 42 -> 38 /
+  35; certificates 108 / 109 -> 113 / 116; every answer passes the checker.
+  *Falsified on the way:* (1) "the elimination's O(n^2) scans are the cost": indexing
+  the pivot choice and the rows holding the pivot unknown left the solve time
+  unchanged (~1.4 s before and after; kept, it is the same choice). (2) Bareiss (exact division
+  by the previous pivot, rows that skip a step kept lazily scaled) instead of content
+  division: its entries are minors, which keep every common factor a content division
+  strips (median largest pivot per solve ~2,000 bits); the probe's solves took 1.2 s
+  against 1.0 s. (3) Scaling the unknowns instead of the equations when that totals
+  fewer powers of two (the seven `0.8 = m 2^-52` entries sit on one unknown): basis
+  solves 1.03 -> 1.97 s on the Bareiss prototype, two interleaved pairs; that unknown
+  is in most bases.
+  *What still separates the engines on `misc05inf`* (ICB order alone, 90 s, profile on,
+  single runs): the route takes 412 -> 456 probe solves in the 90 s; HiGHS's ICB order
+  completes after 3,609 (33 s alone), so per probe Rust is still ~20x slower. Of the
+  remaining 40.5 s of exact checking, 24.7 s is in 2,958 attempts inside heuristic
+  sub-MIPs, which stay on the reference route; but a sub-MIP runs to a deterministic
+  work budget, so cheaper arithmetic there would mostly buy more sub-MIP work, not less
+  wall, and changes that budget (a bound-changing panel, not this change). Node LP solves
+  are 33.5 s. The gap is the per-node cost of #2700, as the issue anticipated.
+- *#2720, `misc05inf` completes on the Rust engine (2026-12-21, on `741f1ec`, Linux, 4
+  cores).* Two causes, both measured on per-probe traces of the ICB order (both engines
+  run the identical probe sequence; Rust took 384 probes in 60 s, HiGHS 2,112 in 26 s):
+  (1) **the incompleteness** was the final confirmation: it needs the probe infeasible
+  presolve-on *and* presolve-off (#1634), and the final set's presolve-on solve ended
+  `OTHER`. MILP presolve's aggregator leaves ~5.7e-14 cancellation leftovers on free
+  columns; the reduced problem's node LPs are then infeasible by ~2.6e-5 against
+  coefficients of 500, inside the exact Farkas test's margin (#2142, not loosened), so
+  they stay unresolved and the claim-mode reduced search ran to `node_limit`. The same
+  set presolve-off certifies in 16 nodes. `DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK`
+  (default ON): under `presolve_infeasible_claim` a reduced search that leaves a node
+  unresolved with no incumbent stops there and the original is solved instead, as every
+  reduced infeasible verdict is outside claim mode. Nothing is concluded from the
+  stopped search. Over the 526 probes of one captured ICB run, each solved presolve-on
+  and presolve-off with 20 s apiece: before, 36 presolve-on answers were `other` where
+  presolve-off proved infeasibility; with both switches, 0, and the two routes agree on
+  all 526 (presolve-on total 128 s -> 48.9 s, the second run under a concurrent `cargo
+  test`, so the time is rough). (2) **the per-probe cost** of the infeasible
+  probes (~350 ms, 14 nodes; HiGHS ~4 ms, 1 node) was mostly heuristic sub-MIPs paying
+  the metered exact rescue: a 6-node RENS sub-MIP 0.23 s, 0.21 s of it exact.
+  `DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE` (default ON): a heuristic sub-MIP's LPs take the
+  float infeasible verdict and prune on it, as HiGHS's sub-MIPs take their dual
+  simplex's; a sub-MIP issues no certificate and its point is re-validated on the
+  original rows (#2454), so a wrong prune loses only a heuristic point. 8 ms, same nodes
+  and verdict. Node tasks of a parallel batch carry their spawner's sub-MIP state
+  (`NestCarry`), so a rayon worker waiting inside a sub-MIP's batch cannot run a stolen
+  main-tree node under that trust.
+  `python -m discopt.mipcc misc05inf`, 120 s, 4 threads: before, size 151, incomplete, 35-43
+  uncertified; fallback alone 127, complete, first complete 58.7 s; both 127, complete,
+  127 certificates, first complete 37.9-39.6 s; HiGHS 127, complete, 17.0-17.6 s. Wall
+  96 s in every arm (the portfolio and the checker re-solve run their windows).
+  *Partial smallset* (the 7 smallset instances `miplib.zib.de` serves: dell, flugplinf,
+  misc05inf, mod008inf, neos859080, no-ip-65059, stein45inf; 120 s, 4 threads, arm order
+  rotated per instance): complete 3 / 2 / 3 (Rust new / Rust with both switches `=0` /
+  HiGHS), uncertified 1,325 / 1,360 / 1,160, total wall 605.4 / 605.6 / 604.7 s; every
+  answer passes `mipcc`'s re-solve under the checker's settings. The full 50-instance
+  smallset and the official checker are not on this host, so the issue's whole-panel
+  wall criterion (Rust 3,241 vs HiGHS 2,837 s) is not re-measured here.
+  Sub-MIP trust §5 panel (`d2_flag_panel.py --off-value 0`, MIPLIB-38+M, 62 rows x 3
+  reps, 20 s, before `NestCarry`): bar 1 and 1b clean on 372 checks, solved 174 = 174,
+  no incumbent lost, 0 dual losses, nodes over the 55 rows certified in both 34,674 vs
+  34,682 (iskar 1,770 -> 1,778, deterministic), fired on 5 rows (48 trusts ON, 0 OFF).
+  Bar 2b (nodes -15 %) is not met: neutral, graduated as a faithful port of HiGHS's
+  sub-MIP behaviour (bar 2 reason (a)).
+  *Falsified on the way:* (a) refusing an aggregation that leaves a <= 1e-9 leftover on
+  an unbounded column decided 4 of 5 `OTHER` probes but moved first-complete only 38.4
+  -> 37.7 s, while changing presolve for every MILP; dropped. (b) letting the engine
+  accept presolve-off alone when presolve-on is undecided completed the set (68 s) but
+  weakens the owner's #1634 two-route rule; dropped for (1), which keeps both routes.
+  (c) `ExactFarkasNotNeeded` in sub-MIPs (skip the rescue without trusting the ray)
+  left those nodes open and the sub-MIPs branched to their node cap: presolve-off probe
+  time 30.7 -> 45 s.
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route

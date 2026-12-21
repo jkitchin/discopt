@@ -177,21 +177,60 @@ def _probe_engine(npz: Path):
     return eng, cons, bounds, ints
 
 
+_ENGINE_PROBE = r"""
+import json, sys
+sys.path.insert(0, sys.argv[2])
+from test_2225_iis_rust_probes import _probe_engine
+from pathlib import Path
+eng, cons, bounds, ints = _probe_engine(Path(sys.argv[1]))
+eng._configure(cons, bounds, ints)
+out = {"choose": eng._solve("choose"), "off": eng._solve("off")}
+out["plain"] = list(eng._probe_plain(cons, bounds, ints))
+out["retries"] = eng.n_off_retries
+print(json.dumps(out))
+"""
+
+
+def _engine_probe(name: str, **env_set: str) -> dict:
+    env = dict(os.environ)
+    env.pop("DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK", None)
+    env.update(env_set)
+    out = subprocess.run(
+        [sys.executable, "-c", _ENGINE_PROBE, str(DATA / name), str(Path(__file__).parent)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=True,
+    )
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
 def test_undecided_presolve_on_probe_is_decided_presolve_off_2225():
     """A MIPcc27 ``dell`` probe (infeasible: HiGHS, presolve on or off) on which the
     Rust presolve-on search stops undecided (``OTHER``): its reduced problem's node
     LPs have no exact Farkas certificate (free columns whose float rank is 15 and exact
     rank 16). Before #2225 the probe answered "undecided" after about 10 s; the engine
-    now re-solves it presolve-off, which proves it infeasible."""
-    from discopt import _iis_backend as bk
-
-    eng, cons, bounds, ints = _probe_engine(DATA / "dell_uncertifiable_probe.npz")
-    eng._configure(cons, bounds, ints)
+    now re-solves it presolve-off, which proves it infeasible. Shown with the #2720
+    claim fallback opted out, which decides the presolve-on solve itself (next test)."""
+    r = _engine_probe("dell_uncertifiable_probe.npz", DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK="0")
     # The fixture still shows the situation: presolve-on undecided, presolve-off decides.
-    assert eng._solve("choose") == bk.OTHER
-    assert eng._solve("off") == bk.INFEASIBLE
-    assert eng._probe_plain(cons, bounds, ints) == (True, None)
-    assert eng.n_off_retries == 1
+    assert r["choose"] == "other"
+    assert r["off"] == "infeasible"
+    assert r["plain"] == [True, None]
+    assert r["retries"] == 1
+
+
+def test_claim_fallback_decides_the_presolve_on_solve_2720():
+    """The same ``dell`` probe by default: the claim-mode reduced search stops at its
+    first unresolved node and the original problem is solved instead, so the
+    presolve-on solve answers ``infeasible`` itself and no presolve-off retry is needed
+    (the engine's final confirmation requires both configurations)."""
+    r = _engine_probe("dell_uncertifiable_probe.npz")
+    assert r["choose"] == "infeasible"
+    assert r["off"] == "infeasible"
+    assert r["plain"] == [True, None]
+    assert r["retries"] == 0
 
 
 # --- #2225 round 3: hole10, misc05inf, vertex cover ------------------------------------
@@ -224,6 +263,9 @@ def _probe(name: str, mode: str, max_nodes: int, **env_set: str) -> dict:
             "DISCOPT_HEUR_SKIP_DRIVE_OUT",
             "DISCOPT_FARKAS_EXPORT_CERTIFIED",
             "DISCOPT_SYM_DEEP_FIND",
+            "DISCOPT_FARKAS_FRACTION_FREE",
+            "DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK",
+            "DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE",
         ):
             env.pop(k)
     env.update(env_set)
@@ -254,16 +296,45 @@ def test_roundoff_no_longer_breaks_the_orbits_of_a_presolve_off_probe_2225():
 def test_row_form_exact_farkas_agrees_with_the_column_form_2225():
     """misc05inf: the exact final Farkas inequality by rows, checked against the column
     form on every call (``check`` panics on a disagreement), with the same search."""
+    # This probe's refused rays are all in heuristic sub-MIPs, which since #2720 take the
+    # float verdict before the exact test runs; opted out so the row form is exercised.
+    keep = {"DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE": "0"}
     chk = _probe(
-        "misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FLOAT_CERT="check"
+        "misc05inf_exact_farkas_probe.npz",
+        "choose",
+        400,
+        DISCOPT_FARKAS_FLOAT_CERT="check",
+        **keep,
     )
-    col = _probe("misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FLOAT_CERT="0")
+    col = _probe(
+        "misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FLOAT_CERT="0", **keep
+    )
     assert chk["ctr"]["FarkasRowFormCertified"] > 0
     assert chk["ctr"]["FarkasRowFormRefused"] > 0
     assert col["ctr"]["FarkasRowFormCertified"] == 0
     # Bound-neutral: the same verdict, nodes and exact rescues either way.
     assert (chk["status"], chk["nodes"]) == (col["status"], col["nodes"])
     assert chk["ctr"]["FarkasExactRescue"] == col["ctr"]["FarkasExactRescue"]
+
+
+def test_fraction_free_exact_check_is_bound_neutral_2720():
+    """#2720, misc05inf: the exact Farkas check's elimination and reduced costs on the
+    fraction-free route (``DISCOPT_FARKAS_FRACTION_FREE``) are the rational reference's
+    values in another representation. ``check`` runs the reference beside it on every
+    solve and every exact reduced cost and panics on a disagreement; the search, its
+    exact rescues and the rays it exports are those of ``=0``."""
+    chk = _probe(
+        "misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FRACTION_FREE="check"
+    )
+    ref = _probe(
+        "misc05inf_exact_farkas_probe.npz", "choose", 400, DISCOPT_FARKAS_FRACTION_FREE="0"
+    )
+    assert chk["ctr"]["FarkasFfAttempt"] > 0
+    assert chk["ctr"]["FarkasFfOverCap"] == 0
+    assert ref["ctr"]["FarkasFfAttempt"] == 0
+    assert (chk["status"], chk["nodes"]) == (ref["status"], ref["nodes"])
+    for k in ("FarkasExactAttempt", "FarkasExactRescue", "FarkasExactRayExported"):
+        assert chk["ctr"][k] == ref["ctr"][k] > 0, k
 
 
 def test_heuristic_completion_lps_are_warm_and_take_the_dual_verdict_2225():
@@ -328,3 +399,46 @@ def test_generators_are_found_past_the_first_individualisation_2225():
     assert hole_on["ctr"]["MilpSymLexGenerators"] == hole_on["ctr"]["MilpSymLexTried"] > 0
     assert hole_off["ctr"]["MilpSymLexGenerators"] < hole_on["ctr"]["MilpSymLexGenerators"]
     assert hole_on["status"] == hole_off["status"] == "infeasible"
+
+
+# --- #2720: misc05inf presolve-on probes left undecided ---------------------------------
+
+
+def test_claim_mode_reduced_search_falls_back_to_the_original_2720():
+    """misc05inf probe 342 of the MIPcc27 ICB run: presolve's aggregator leaves
+    cancellation leftovers on free columns, so some reduced-problem node LPs are
+    infeasible only inside the #2142 exact-test margin and cannot be certified. Under the
+    infeasibility claim the reduced search used to stop ``node_limit`` with those nodes
+    unresolved (status ``other``; 94 nodes on the 2026-12-21 tree), and the engine's
+    two-route rule then left the IIS incomplete. The reduced search now stops at its
+    first unresolved floor without an incumbent and the driver solves the original,
+    which proves it."""
+    on = _probe("misc05inf_claim_undecided_probe.npz", "choose", 100000)
+    off = _probe(
+        "misc05inf_claim_undecided_probe.npz",
+        "choose",
+        100000,
+        DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK="0",
+    )
+    plain = _probe("misc05inf_claim_undecided_probe.npz", "off", 100000)
+    assert on["ctr"]["ClaimReducedUndecided"] > 0
+    assert on["status"] == "infeasible"
+    assert off["ctr"]["ClaimReducedUndecided"] == 0
+    assert off["status"] == "other"
+    assert plain["status"] == "infeasible"
+
+
+def test_sub_mip_takes_the_float_lp_infeasible_verdict_2720():
+    """Same probe: a heuristic sub-MIP issues no certificate, so its node LPs take the
+    float infeasible verdict instead of the exact Farkas rescue (``FarkasSubMipTrusted``).
+    The opt-out runs the rescue; the probe's verdict is the same either way."""
+    on = _probe("misc05inf_claim_undecided_probe.npz", "choose", 100000)
+    off = _probe(
+        "misc05inf_claim_undecided_probe.npz",
+        "choose",
+        100000,
+        DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE="0",
+    )
+    assert on["ctr"]["FarkasSubMipTrusted"] > 0
+    assert off["ctr"].get("FarkasSubMipTrusted", 0) == 0
+    assert on["status"] == off["status"] == "infeasible"

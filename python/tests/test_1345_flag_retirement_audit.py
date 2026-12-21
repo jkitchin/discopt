@@ -101,6 +101,11 @@ NOT_A_GATE = {
         "default) certifies in floating point first, `0` runs the exact test only, `check` "
         "runs both and asserts they agree; not a gate"
     ),
+    "DISCOPT_FARKAS_FRACTION_FREE": (
+        "a three-way selector for the exact Farkas check's arithmetic (#2720): `1` (the "
+        "default) the fraction-free integer route, `0` the rational reference, `check` "
+        "both, asserting they agree; the same values either way (bound-neutral); not a gate"
+    ),
     "DISCOPT_MILP_PRESOLVE_MIP_FEASTOL": (
         "a tolerance value for the MILP presolve's HiGHS-ported absolute slacks (#2225; "
         "default 1e-6, `1e-9` restores the earlier one); a number, not a gate"
@@ -125,6 +130,10 @@ NOT_A_GATE = {
         "DSE-to-Devex switch / `1` DSE / `0` Devex); its modes are judged on its own audit row"
     ),
     "DISCOPT_LU_DUMP_DIR": "a directory each factorized basis is dumped to (lu_bench input)",
+    "DISCOPT_LU_PIVOTING": (
+        "a pivoting-rule selector for feral's sparse LU (`suhl` default since #2708 / "
+        "`markowitz` opt-out); its graduation is recorded on its own audit row"
+    ),
     "DISCOPT_LLM_MODEL": "a litellm model identifier",
     "DISCOPT_LLM_TIMEOUT": "a request timeout in seconds; 0 would be a duration, not an off-switch",
     "DISCOPT_PROVENANCE_AUTHOR": "an author name stamped into a provenance block",
