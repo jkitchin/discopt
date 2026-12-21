@@ -25486,3 +25486,73 @@ basis) does not have. Not done here.
 What is left on gas11 is that phase 1 and the exact rational check of a larger ray
 (support 114 against HiGHS's 15; 3.9 ms against 0.4 ms in `_exact_ray`). Both are below
 the run-to-run spread of the panel's metric.
+
+## 189. #2722: the INF panel's last gap was a re-decision paying for 135 root rounds (2026-12-21)
+
+**Where #2722 stood.** After #2744 (§187) and #2761 (§188, gas11) the INF panel's
+geomean was met, but its total wall was not, and `infeasible-mip1` was the remainder:
+0.62 s on the Rust route against 0.17 s on HiGHS (fresh process, `main` `8efddeb`).
+
+**Attribution.** A per-round trace of the root cut loop (a temporary `eprintln`, removed)
+shows two full root loops. The reduced search runs all 150 rounds (`cut_rounds`), its
+bound rising from -20.70 to -10.54. It ends `Infeasible`, and `solve_presolved` does not
+trust that verdict (rounding in presolve's shifts; the fac2 rule). So the original is
+solved again, and its root runs 135 rounds, 153.7 -> 157.6. The bound rises a little in
+every round, so HiGHS's stall rule (ported literally) never fires in either. HiGHS does
+not run this second search: with presolve it answers `Infeasible` from presolve, and
+without it the first-root cap (`2 sqrt(maxTreeSizeLog2)` = 6 here) closes it at the root
+in 1 node. A callgrind profile of the Rust run puts `RootSeparation::round` at 1.37G
+instructions over the two searches' 285 rounds, about 4.8M a round on 22 columns. That
+matches §187, which found no hotspot above 4 % and no per-round speed-up of the needed
+size. It was not pursued further here.
+
+**Hypothesis and kill criterion.** The cap's harm on MIPLIB-38 (§183; `enlight8` 81 ->
+3073 nodes, 2 certifications lost) comes from searches that look for an optimum. The
+re-decision search runs only after the reduced problem was proved infeasible, and only
+confirms that verdict. Under an objective cutoff, `Infeasible` means nothing beats the
+cutoff, an optimality proof, so that case is excluded. Hypothesis: capping only the
+re-decision search's root is cert-clean and changes no feasible instance. Kill: any
+certification lost, or any firing on MIPLIB-38, M or the MINLP corpus that moves a
+verdict.
+
+**The change.** `DISCOPT_MILP_REDECIDE_SEPA_CAP` (default ON, `=0` opts out): the top-level
+root of the search that re-decides a reduced `Infeasible` verdict (`ReDecideInfeasible`,
+armed only without an objective cutoff) uses `highs_max_sepa_rounds`, as
+`DISCOPT_MILP_ROOT_SEPA_CAP` would everywhere. New counter `RootSepaCapReDecide`. The
+global cap stays OFF.
+
+**Measured** (head `8efddeb` + this change, 4 cores, load about 2):
+
+- `infeasible-mip1`, fresh process, 3 reps: 0.62 -> 0.38 s (36 nodes; the reduced search
+  is unchanged and is now most of it).
+- Acceptance panel, the issue's protocol (`lp_milp_panel.py run --panel L --panel M
+  --panel INF --arms R,H --rounds 3 --time-limit 20`), 390 runs, `incorrect_count = 0`:
+
+  | panel | certified R / H | total wall R / H (s) | per-round totals R / H | geomean R/H |
+  |---|---|---|---|---|
+  | L | 75 / 75 | 5.24 / 5.04 | 5.41, 5.23, 5.27 / 5.08, 5.03, 5.10 | 0.991 |
+  | M | 72 / 72 | 12.59 / 11.71 | 12.59, 12.74, 12.59 / 11.63, 11.68, 11.77 | 0.922 |
+  | INF | 45 / 45 (of 48) | **1.73 / 1.88** | 1.79, 1.75, 1.72 / 1.89, 1.89, 1.89 | **0.872** |
+
+  INF per instance, R vs H: `infeasible-mip1` 0.354 vs 0.154, `vol1` 0.105 vs 0.102,
+  `refinery` 0.094 vs 0.110, `cplex1` 0.171 vs 0.183, `gas11` 0.101 vs 0.108. L and M are
+  at §187's figures (0.985, 0.924).
+- Where it fires, on the INF panel: `infeasible-mip0`, `infeasible-mip1`, `issue-2402`,
+  `issue-2874-3` (once each); none of the LPs.
+- Section 5 panel, MIPLIB-38 + M (`d2_flag_panel.py`, Rust route, 20 s, 1 rep, OFF `=0`
+  vs ON): 124 solves, bar 1 clean, certified 59 = 59, node total over the both-certified
+  rows 37,694 = 37,694; `RootSepaCapReDecide` fired 0 times in either arm. The 3 node
+  differences are runs stopped by the time limit. Bar 2b ("15 % fewer nodes") cannot pass
+  for a mechanism that does not run on the population; it is not the bar (§5 bar 2 is
+  "not harmful").
+- In-repo MINLP corpus (`flag_onoff_corpus_panel.py`, 74 `.nl`, 20 s, 2 jobs, oracle
+  `minlplib.solu`): 0 problems, certified 59 = 59, none gained or lost, 144 incumbent
+  feasibility checks. The 7 node differences (bchoco07/08, cvxnonsep_psig30,
+  heatexch_gen1, prolog, tspn10/12) are not the flag: re-run with `DISCOPT_PROFILE=1`, the
+  counter is 0 in every MILP solve of each (32 on prolog), and cvxnonsep_psig30 alone
+  gives 4553, 4937 and 5439 nodes on three runs of one arm.
+
+**What is left.** `infeasible-mip1` is still 0.35 vs 0.15 s: the reduced search's 150
+rounds. Capping it would need the global cap, which waits on #2700's tree work. The
+issue's criteria (INF total within the spread of HiGHS, geomean <= 1.0, 0 incorrect,
+certified unchanged, L and M not regressed) are met.

@@ -4265,12 +4265,81 @@ fn root_gap_exit_enabled() -> bool {
 /// route, 20 s) it lost 2 certified instances (`enlight_hard`, `gsvm2rl3`) and took
 /// `enlight8` from 81 to 3073 nodes (1.5 -> 5.8 s). HiGHS pairs the cap with root
 /// restarts and a tree that closes `enlight8` in 247 nodes; ours needs the extra root
-/// rounds (#2700). Row in `docs/dev/flag-retirement-audit.md`.
+/// rounds (#2700). Row in `docs/dev/flag-retirement-audit.md`. The same cap on the
+/// re-decision search only is default ON: [`redecide_sepa_cap_enabled`].
 fn root_sepa_cap_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_ROOT_SEPA_CAP") {
         Err(_) => false,
         Ok(v) => parse_switch("DISCOPT_MILP_ROOT_SEPA_CAP", &v),
     }
+}
+
+/// `DISCOPT_MILP_REDECIDE_SEPA_CAP` (#2722): HiGHS's first-root round cap
+/// ([`highs_max_sepa_rounds`]) on the root of the search that re-decides a reduced
+/// problem's `Infeasible` verdict on the original ([`ReDecideInfeasible`]).
+/// **Default ON**; `=0` opts out, garbage is refused. Read per solve.
+///
+/// **Why only there.** `DISCOPT_MILP_ROOT_SEPA_CAP` (the cap everywhere) stays OFF: on
+/// feasible MIPLIB-38 instances our tree needs the extra root rounds (#2700). That harm
+/// is on searches that look for an optimum. This search runs only after the reduced
+/// search proved the reduced problem infeasible, a verdict presolve's rounding keeps
+/// from being a certificate ([`solve_presolved`]), so it confirms a verdict already
+/// reached rather than optimizes. HiGHS, which trusts its presolve, never runs it. On
+/// HiGHS's `infeasible-mip1` the uncapped loop ran about 135 rounds here, the bound
+/// rising a little every round so the stall rule never fired, where the cap stops at 6
+/// (measured in `performance-plan.md` §189).
+///
+/// Not armed under an objective cutoff: there `Infeasible` means nothing beats the
+/// cutoff, an optimality proof of a feasible problem, which is the class the cap was
+/// measured harmful on.
+///
+/// **Soundness.** Fewer root rounds add fewer valid cuts; no verdict depends on them.
+/// The search decides on the original rows exactly as before.
+fn redecide_sepa_cap_enabled() -> bool {
+    #[cfg(test)]
+    if REDECIDE_CAP_OFF.with(|c| c.get()) {
+        return false;
+    }
+    match std::env::var("DISCOPT_MILP_REDECIDE_SEPA_CAP") {
+        Err(_) => true,
+        Ok(v) => parse_switch("DISCOPT_MILP_REDECIDE_SEPA_CAP", &v),
+    }
+}
+
+thread_local! {
+    static REDECIDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread reads `DISCOPT_MILP_REDECIDE_SEPA_CAP` as `0` (the process
+    /// environment is untouched; tests run in parallel).
+    static REDECIDE_CAP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive (and armed), this thread's top-level MILP search re-decides on the
+/// original a reduced problem's `Infeasible` verdict (#2722).
+struct ReDecideInfeasible(bool);
+
+impl ReDecideInfeasible {
+    fn enter(armed: bool) -> Self {
+        if armed {
+            REDECIDING.with(|c| c.set(c.get() + 1));
+        }
+        Self(armed)
+    }
+}
+
+impl Drop for ReDecideInfeasible {
+    fn drop(&mut self) {
+        if self.0 {
+            REDECIDING.with(|c| c.set(c.get() - 1));
+        }
+    }
+}
+
+fn redeciding_infeasible() -> bool {
+    REDECIDING.with(|c| c.get() > 0)
 }
 
 /// HiGHS's `maxSepaRounds` for a search's first root: `2 sqrt(maxTreeSizeLog2)`
@@ -7161,9 +7230,16 @@ fn solve_milp_node_hooked_at(
     // Kept for the unbounded check below (the search consumes and extends the matrix).
     let top_level = MILP_DEPTH.with(|d| d.get()) == 0;
     let csc_orig = (top_level && !opts.integer_cols.is_empty()).then(|| prep.csc.clone());
-    let mut res = solve_milp_node_search_sym(
-        prep.csc, m, n, c, l, u, b, obj_const, opts, hook, lazy, node,
-    );
+    let mut res = {
+        // Without a cutoff only: under one, `Infeasible` means "nothing beats the
+        // cutoff", an optimality proof, the class the cap was measured harmful on.
+        let _g = ReDecideInfeasible::enter(
+            reduced_infeasible.is_some() && opts.objective_cutoff.is_none(),
+        );
+        solve_milp_node_search_sym(
+            prep.csc, m, n, c, l, u, b, obj_const, opts, hook, lazy, node,
+        )
+    };
     res.presolved_infeasible_nodes = reduced_infeasible;
     if res.status == MilpStatus::Unbounded && !opts.integer_cols.is_empty() {
         settle_unbounded(&mut res, csc_orig, m, n, l, u, b, opts, lazy, node, t0);
@@ -10391,16 +10467,22 @@ fn solve_milp_node_search(
         // (`search_with_restarts`), as HiGHS computes this cap only while
         // `numRestarts == 0`. The rounds of the second root pass (after root RENS) are
         // not counted against it; HiGHS runs single extra rounds there.
-        let root_round_cap =
-            if hs_stall_on && root_sepa_cap_enabled() && (!in_restarted_search() || in_sub_mip()) {
-                let cap = highs_max_sepa_rounds(&heur_is_int, &l_w[..ns], &u_w[..ns]);
-                if cap < opts.cut_rounds {
-                    crate::profile::incr(crate::profile::Ctr::RootSepaCapApplied);
-                }
-                opts.cut_rounds.min(cap)
-            } else {
-                opts.cut_rounds
-            };
+        let redecide_cap = top_root && redeciding_infeasible() && redecide_sepa_cap_enabled();
+        let root_round_cap = if hs_stall_on
+            && (redecide_cap || root_sepa_cap_enabled())
+            && (!in_restarted_search() || in_sub_mip())
+        {
+            let cap = highs_max_sepa_rounds(&heur_is_int, &l_w[..ns], &u_w[..ns]);
+            if cap < opts.cut_rounds {
+                crate::profile::incr(crate::profile::Ctr::RootSepaCapApplied);
+            }
+            if cap < opts.cut_rounds && redecide_cap {
+                crate::profile::incr(crate::profile::Ctr::RootSepaCapReDecide);
+            }
+            opts.cut_rounds.min(cap)
+        } else {
+            opts.cut_rounds
+        };
         for root_pass in 0..if root_rens_on { 2 } else { 1 } {
             if root_pass > 0 {
                 // Root RENS (HiGHS `evaluateRootNode`): on the root LP point, after the
@@ -20948,6 +21030,137 @@ mod tests {
         assert!(
             optima >= 20 && claimed >= 5,
             "optima {optima}, claimed {claimed}"
+        );
+    }
+
+    /// #2722 (`DISCOPT_MILP_REDECIDE_SEPA_CAP`): the search that re-decides a reduced
+    /// problem's `Infeasible` verdict on the original runs HiGHS's first-root round cap,
+    /// and nothing else changes. Random 0/1 programs with two equality rows of mixed
+    /// coefficients (plus a `<=` row, a singleton row and a fixed column, so presolve
+    /// reduces something), whose right-hand sides are either drawn at random (often
+    /// integer-infeasible while LP-feasible) or taken from a random 0/1 point
+    /// (feasible). With the cap on, off, and with presolve off, every arm returns the
+    /// same status and objective; only the capped arm records the cap, and only on a
+    /// search re-deciding an infeasible verdict. An objective cutoff below a feasible
+    /// program's optimum (`Infeasible` there is an optimality proof) never arms it.
+    /// Counts what it checked (CLAUDE.md §6).
+    #[test]
+    fn re_deciding_an_infeasible_reduced_verdict_caps_the_root_2722() {
+        let _guard = crate::profile::test_guard();
+        let mut seed = 0x2722_u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let ctr = |c| crate::profile::counter(c);
+        let (mut capped, mut infeasible, mut feasible, mut cutoffs) = (0usize, 0, 0, 0);
+        for trial in 0..60 {
+            let ns = rnd(9, 12) as usize;
+            // Rows 0, 1: equalities; row 2: `<=`; row 3: the singleton `x_0 <= 1`.
+            let m = 4;
+            let n = ns + m;
+            let mut a = vec![0.0; m * n];
+            for i in 0..3 {
+                for j in 0..ns {
+                    a[i * n + j] = rnd(if i < 2 { -6 } else { 0 }, 13) as f64;
+                }
+            }
+            a[3 * n] = 1.0;
+            for i in 0..m {
+                a[i * n + ns + i] = 1.0;
+            }
+            let mut l = vec![0.0; n];
+            let mut u = vec![1.0; ns];
+            u.extend([0.0, 0.0, INF, INF]);
+            l[ns - 1] = 1.0;
+            let point: Vec<f64> = (0..ns)
+                .map(|j| if j == ns - 1 { 1.0 } else { rnd(0, 1) as f64 })
+                .collect();
+            let row = |i: usize, x: &[f64]| (0..ns).map(|j| a[i * n + j] * x[j]).sum::<f64>();
+            let mut b = vec![0.0, 0.0, row(2, &point) + rnd(0, 6) as f64, 1.0];
+            let random_rhs = trial % 2 == 0;
+            for i in 0..2 {
+                b[i] = if random_rhs {
+                    // Inside the row's LP range (x_{ns-1} = 1 fixed): LP-feasible.
+                    let lo: f64 =
+                        (0..ns - 1).map(|j| a[i * n + j].min(0.0)).sum::<f64>() + a[i * n + ns - 1];
+                    let hi: f64 =
+                        (0..ns - 1).map(|j| a[i * n + j].max(0.0)).sum::<f64>() + a[i * n + ns - 1];
+                    rnd(lo.ceil() as i64, hi.floor() as i64) as f64
+                } else {
+                    row(i, &point)
+                };
+            }
+            let c: Vec<f64> = (0..ns)
+                .map(|_| -(rnd(1, 9) as f64))
+                .chain(std::iter::repeat_n(0.0, m))
+                .collect();
+            let mut o = opts(ns, (0..ns).collect());
+            o.heuristics = false;
+            o.cut_rounds = 150;
+            o.root_cuts = 10_000;
+            o.cmir_cuts = true;
+            let run = |o: &MilpOptions, cap: bool| {
+                let lp = LpView {
+                    a: &a,
+                    m,
+                    n,
+                    c: &c,
+                    l: &l,
+                    u: &u,
+                };
+                REDECIDE_CAP_OFF.with(|f| f.set(!cap));
+                crate::profile::set_enabled(true);
+                crate::profile::reset();
+                let r = solve_milp(&lp, &b, 0.0, o);
+                let k = ctr(crate::profile::Ctr::RootSepaCapReDecide);
+                crate::profile::set_enabled(false);
+                REDECIDE_CAP_OFF.with(|f| f.set(false));
+                (r, k)
+            };
+            let (on, k_on) = run(&o, true);
+            let (off, k_off) = run(&o, false);
+            let mut o_np = o.clone();
+            o_np.presolve = false;
+            let (np, k_np) = run(&o_np, true);
+            assert_eq!(k_off, 0, "capped with the cap off");
+            assert_eq!(k_np, 0, "capped with no reduced verdict to re-decide");
+            for (r, name) in [(&off, "cap off"), (&np, "presolve off")] {
+                assert_eq!(on.status, r.status, "cap on vs {name}: {on:?} vs {r:?}");
+                if on.status == MilpStatus::Optimal {
+                    assert!((on.obj - r.obj).abs() <= 1e-6, "{on:?} vs {r:?}");
+                }
+            }
+            if on.status == MilpStatus::Infeasible {
+                assert!(
+                    random_rhs,
+                    "a program with a 0/1 solution came back infeasible"
+                );
+                infeasible += 1;
+                if k_on >= 1 {
+                    capped += 1;
+                }
+                continue;
+            }
+            assert_eq!(k_on, 0, "capped a search that found a point");
+            if on.status != MilpStatus::Optimal {
+                continue;
+            }
+            feasible += 1;
+            // Nothing beats the optimum by 0.5 (integer data): `Infeasible` under the
+            // cutoff, an optimality proof, which is not armed.
+            let mut o_cut = o.clone();
+            o_cut.objective_cutoff = Some(on.obj - 0.5);
+            let (cut, k_cut) = run(&o_cut, true);
+            assert_eq!(cut.status, MilpStatus::Infeasible, "{cut:?}");
+            assert_eq!(k_cut, 0, "capped under an objective cutoff");
+            cutoffs += 1;
+        }
+        assert!(
+            capped >= 5 && infeasible >= 10 && feasible >= 20 && cutoffs >= 20,
+            "capped {capped}, infeasible {infeasible}, feasible {feasible}, cutoffs {cutoffs}"
         );
     }
 
