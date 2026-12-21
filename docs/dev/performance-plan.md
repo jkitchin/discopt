@@ -26486,5 +26486,5 @@ first point in each arm:
 | gastrans582_mild10 | certified 3/3 | certified 3/3 | the loss that held the dive worker (193.5) does not occur |
 
 On the merged tree, 7 of #2770's 10 instances get a first point in 3 of 3 runs with the flag
-ON (6 with it OFF counting nuclear14b's earlier 1/3), and the other three have a measured
+ON (4 with it OFF), and the other three have a measured
 reason they cannot within the 30 s budget. That is the issue's "Done means".
