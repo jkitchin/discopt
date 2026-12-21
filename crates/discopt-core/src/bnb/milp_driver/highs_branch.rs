@@ -299,7 +299,7 @@ pub(super) fn kkt_dual_infeasibility(at_upper: bool, lo: f64, hi: f64, d: f64, f
 /// branching off there by accident, which found the optimum sooner (node 656 against
 /// 2,287; HiGHS finds it in its first dive). What would change that: a search that finds
 /// enlight's optimum without relying on that accident (#2700). `performance-plan.md`
-/// section 195; row in `docs/dev/flag-retirement-audit.md`.
+/// section 196; row in `docs/dev/flag-retirement-audit.md`.
 pub(super) fn sb_degeneracy_kkt_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_SB_DEGENERACY_KKT.with(|f| f.get()) {

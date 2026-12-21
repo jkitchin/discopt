@@ -35,11 +35,13 @@ Measured on gastrans582_cool12 (``performance-plan.md`` sections 147.8-147.11):
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from typing import Any, Callable, Optional
 
 import numpy as np
+import scipy.sparse as _sp
 
 from discopt._optional_highs import run_highs
 
@@ -694,6 +696,92 @@ def _assignment_presolve_enabled() -> bool:
     return _env_flag("DISCOPT_LP_DIVE_ASSIGNMENT_PRESOLVE", default=True)
 
 
+#: The values :func:`strict_flag` reads as ON and as OFF.
+_FLAG_ON = ("", "1", "true", "yes", "on")
+_FLAG_OFF = ("0", "false", "no", "off")
+
+#: The #2595 dive flags, all default ON; :func:`check_dive_flags` reads each once.
+DIVE_FLAGS = (
+    "DISCOPT_LP_DIVE_PROCESS",
+    "DISCOPT_LP_DIVE_OBBT_PRESOLVE",
+    "DISCOPT_LP_DIVE_ASSIGNMENT_OBBT",
+)
+
+
+def strict_flag(name: str) -> bool:
+    """A default-ON flag: unset or ``1/true/yes/on`` is ON, ``0/false/no/off`` is OFF,
+    and any other value raises ``ValueError`` (``=O`` used to read as ON; #2769 made
+    its two flags refuse such a value, and these follow it)."""
+    raw = os.environ.get(name, "1").strip().lower()
+    if raw in _FLAG_ON:
+        return True
+    if raw in _FLAG_OFF:
+        return False
+    raise ValueError(
+        f"{name}={raw!r} is not recognized (expected 1/true/yes/on or 0/false/no/off). "
+        "Refusing rather than silently picking an arm."
+    )
+
+
+def check_dive_flags() -> None:
+    """Read every #2595 dive flag, so a value :func:`strict_flag` refuses raises in the
+    solve's own process when a dive is about to start, not inside the dive, whose
+    exceptions are logged and dropped (and, for the process dive, raised in the child)."""
+    for name in DIVE_FLAGS:
+        strict_flag(name)
+
+
+def _assignment_obbt_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_ASSIGNMENT_OBBT``: one OBBT round on each presolved
+    assignment spec before its refutation branches (default ON; ``=0`` branches at
+    once, as before #2595's branching comparison). Not a solver-math switch: like
+    the assignment presolve, it only decides which assignments the dive's completion
+    NLP is spent on, and the dive's points are verified on the declared model.
+
+    Why (performance-plan section 192.10): SCIP refutes gastrans582_freezing30_95's
+    assignments at the root, and with its root OBBT off needs 292 nodes. On the 43
+    assignments the dive handed the refuter on six gastrans582 instances, the round
+    (1.0-1.7 s) refuted all 40 that SCIP proves infeasible, against 35 without it
+    (1000-node cap), and left the 3 feasible ones open."""
+    return strict_flag("DISCOPT_LP_DIVE_ASSIGNMENT_OBBT")
+
+
+def _assignment_obbt(
+    eng: "_KernelNodeLP",
+    lo: np.ndarray,
+    hi: np.ndarray,
+    deadline: float,
+    threads: int,
+    stats: dict,
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """One OBBT round over ``eng``'s operand columns on ``(lo, hi)``, then its
+    propagation: the tightened box, or ``None`` when the node LP is infeasible or
+    the propagation empties the box (either proves the box holds no point: the
+    kernel's relaxation is a valid outer approximation). Half of the time left goes
+    to the round; bounds it proved before that are kept."""
+    t = time.perf_counter()
+    cols = eng.operand_columns()
+    cols = cols[(hi[cols] - lo[cols]) > 1e-6]
+    if cols.size:
+        obbt_deadline = t + 0.5 * max(deadline - t, 0.0)
+        rstats: dict = {}
+        ob = obbt_round(eng, lo, hi, cols, obbt_deadline, threads, rstats, None)
+        stats["assignment_obbt_lps"] = stats.get("assignment_obbt_lps", 0) + rstats.get(
+            "obbt_lps", 0
+        )
+        if ob is None:
+            stats["assignment_obbt_s"] = stats.get("assignment_obbt_s", 0.0) + (
+                time.perf_counter() - t
+            )
+            return None
+        lo, hi = ob
+    pr = eng.propagate(lo, hi, deadline)
+    stats["assignment_obbt_s"] = stats.get("assignment_obbt_s", 0.0) + (time.perf_counter() - t)
+    if pr is None:
+        return None
+    return np.asarray(pr[0], dtype=np.float64), np.asarray(pr[1], dtype=np.float64)
+
+
 def refute_assignment(
     refuter: "_KernelNodeLP",
     lo: np.ndarray,
@@ -701,6 +789,7 @@ def refute_assignment(
     deadline: float,
     max_nodes: int,
     stats: Optional[dict] = None,
+    threads: int = 1,
 ) -> tuple[str, int]:
     """:func:`refute_box` for one integer assignment's box ``(lo, hi)`` (lifted,
     integers fixed): ``(verdict, nodes)``.
@@ -722,6 +811,9 @@ def refute_assignment(
     When the presolve returns nothing (declined, nothing to remove, its deadline, or
     an inconsistency), the full spec is refuted as before: an inconsistency found by
     the presolve is not taken as a proof here.
+
+    On the presolved spec, one OBBT round (``threads`` HiGHS threads) runs before
+    the branching (:func:`_assignment_obbt_enabled`).
     """
     stats = {} if stats is None else stats
     if _assignment_presolve_enabled() and type(refuter) is _KernelNodeLP:
@@ -755,7 +847,14 @@ def refute_assignment(
             stats["assignment_presolved"] = stats.get("assignment_presolved", 0) + 1
             eng = _ReducedKernelNodeLP(refuter.lp_arg, out[0])
             cap = max(max_nodes, _REDUCED_REFUTE_NODES)
-            verdict, _, n = refute_box(eng, eng.lo0.copy(), eng.hi0.copy(), deadline, cap)
+            rlo, rhi = eng.lo0.copy(), eng.hi0.copy()
+            if _assignment_obbt_enabled():
+                box = _assignment_obbt(eng, rlo, rhi, deadline, threads, stats)
+                if box is None:
+                    stats["assignment_obbt_refuted"] = stats.get("assignment_obbt_refuted", 0) + 1
+                    return "refuted", n0
+                rlo, rhi = box
+            verdict, _, n = refute_box(eng, rlo, rhi, deadline, cap)
             return verdict, n0 + n
         key = f"assignment_presolve_{why[0] if why else 'none'}"
         stats[key] = stats.get(key, 0) + 1
@@ -849,6 +948,189 @@ def nonlinear_columns(model, rel) -> np.ndarray:
     return np.array(sorted(cols), dtype=np.int64)
 
 
+def _obbt_presolve_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_OBBT_PRESOLVE`` (#2595), read at call time. Default ON;
+    ``=0`` probes the unreduced LP.
+
+    Probe the OBBT round's LP (HiGHS engine) after a primal-only presolve
+    (:mod:`discopt._lp_primal_presolve`): the same minimum and maximum of every column,
+    on a smaller LP, and one probe for every original column the presolve maps onto the
+    same reduced column. On the gastrans582 kernel node LP: 15311 x 5243 -> about
+    10300 x 3100 in 0.17-0.21 s, probes 730 -> 469 and 783 -> 523 per round, the two
+    rounds 4.2 + 5.8 s -> 2.2 + 3.4 s, the same boxes. Not solver math: the dive's boxes
+    only steer a heuristic whose points are verified on the declared model. Graduated on
+    its CLAUDE.md section 5 panel (``performance-plan.md`` section 192.8,
+    ``docs/dev/flag-retirement-audit.md``).
+    """
+    return strict_flag("DISCOPT_LP_DIVE_OBBT_PRESOLVE")
+
+
+def _reduce_for_obbt(lp, hs, deadline: float, stats: dict):
+    """The primal presolve of the HiGHS LP ``lp``, or ``None`` (the caller probes the
+    LP as it is) when it finds the LP empty or runs past a quarter of what is left."""
+    from discopt._lp_primal_presolve import presolve
+
+    t = time.perf_counter()
+    inf = hs.kHighsInf
+    n, m = int(lp.num_col_), int(lp.num_row_)
+    parts = (
+        np.asarray(lp.a_matrix_.value_, dtype=np.float64),
+        np.asarray(lp.a_matrix_.index_, dtype=np.int64),
+        np.asarray(lp.a_matrix_.start_, dtype=np.int64),
+    )
+    # The kernel engine passes its matrix column-wise, the Python engine row-wise.
+    if lp.a_matrix_.format_ == hs.MatrixFormat.kRowwise:
+        A = _sp.csr_matrix(parts, shape=(m, n))
+    else:
+        A = _sp.csc_matrix(parts, shape=(m, n))
+
+    def _side(v):
+        v = np.asarray(v, dtype=np.float64)
+        return np.where(v <= -inf, -np.inf, np.where(v >= inf, np.inf, v))
+
+    budget = time.perf_counter() + 0.25 * max(0.0, deadline - time.perf_counter())
+    red = presolve(
+        A,
+        _side(lp.row_lower_),
+        _side(lp.row_upper_),
+        _side(lp.col_lower_),
+        _side(lp.col_upper_),
+        deadline=budget,
+    )
+    stats["obbt_presolve_s"] = round(time.perf_counter() - t, 3)
+    if red is None:
+        stats["obbt_presolve_declined"] = 1
+        return None
+    stats["obbt_presolve_rows"] = red.stats["rows"]
+    stats["obbt_presolve_cols"] = red.stats["cols"]
+    return red
+
+
+def _obbt_round_reduced(
+    hs, red, lb, ub, cols, deadline, threads, stats, stop
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """:func:`obbt_round` on the reduced LP ``red`` (``_lp_primal_presolve.ReducedLP``).
+
+    Every probed original column ``j`` is ``a[j] * xr[k[j]] + b[j]``: its minimum and
+    maximum are those of reduced column ``k[j]``, mapped. The probes run over the
+    distinct reduced columns, split statically over ``threads`` HiGHS models, with the
+    greedy order and the filtering of :func:`obbt_round` in reduced space; a reduced
+    column's own bounds (implied by the LP) stand where no probe ran.
+    """
+    Ar = red.A
+    nr = int(Ar.shape[1])
+    inf = hs.kHighsInf
+    lp = hs.HighsLp()
+    lp.num_col_ = nr
+    lp.num_row_ = int(Ar.shape[0])
+    lp.col_cost_ = np.zeros(nr)
+    lp.col_lower_ = np.where(np.isfinite(red.col_lo), red.col_lo, -inf)
+    lp.col_upper_ = np.where(np.isfinite(red.col_hi), red.col_hi, inf)
+    lp.row_lower_ = np.where(np.isfinite(red.row_lo), red.row_lo, -inf)
+    lp.row_upper_ = np.where(np.isfinite(red.row_hi), red.row_hi, inf)
+    lp.a_matrix_.format_ = hs.MatrixFormat.kColwise
+    lp.a_matrix_.start_ = Ar.indptr.astype(np.int32)
+    lp.a_matrix_.index_ = Ar.indices.astype(np.int32)
+    lp.a_matrix_.value_ = Ar.data
+    cols = np.asarray(cols, dtype=np.int64)
+    kj = red.k[cols]
+    ks = np.unique(kj[kj >= 0])
+    rlo = red.col_lo.copy()
+    rhi = red.col_hi.copy()
+    infeasible = [False]
+    counts = [0] * threads
+    unsolved = [0] * threads
+    idx = np.arange(nr, dtype=np.int32)
+
+    def work(t: int) -> None:
+        h = _new_highs(hs)
+        h.passModel(lp)
+        mine = ks[t::threads]
+        todo = np.ones((2, mine.size), dtype=bool)
+        cost = np.zeros(nr)
+        x: Optional[np.ndarray] = None
+        while todo.any():
+            if infeasible[0] or (stop is not None and stop.is_set()):
+                return
+            if x is None:
+                side, pos = np.argwhere(todo)[0]
+            else:
+                lo_m = np.maximum(rlo[mine], -_INF)
+                hi_m = np.minimum(rhi[mine], _INF)
+                xm = x[mine]
+                w = np.maximum(hi_m - lo_m, 1e-9)
+                d = np.stack(((xm - lo_m) / w, (hi_m - xm) / w))
+                d[~todo] = np.inf
+                side, pos = np.unravel_index(int(np.argmin(d)), d.shape)
+            todo[side, pos] = False
+            k = int(mine[pos])
+            sense = 1.0 if side == 0 else -1.0
+            left = deadline - time.perf_counter()
+            if left <= 0.0:
+                return
+            cost[:] = 0.0
+            cost[k] = sense
+            h.changeColsCost(nr, idx, cost)
+            h.setOptionValue("time_limit", h.getRunTime() + float(left))
+            run_highs(h)  # #2766
+            counts[t] += 1
+            st = h.getModelStatus()
+            if st == hs.HighsModelStatus.kInfeasible:
+                infeasible[0] = True
+                return
+            if st != hs.HighsModelStatus.kOptimal:
+                unsolved[t] += 1
+                continue
+            v = sense * h.getInfo().objective_function_value
+            if sense > 0:
+                rlo[k] = max(rlo[k], v)
+            else:
+                rhi[k] = min(rhi[k], v)
+            x = np.asarray(h.getSolution().col_value)
+            xm = x[mine]
+            todo[0] &= ~(xm <= rlo[mine] + 1e-9)
+            todo[1] &= ~(xm >= rhi[mine] - 1e-9)
+
+    workers = [threading.Thread(target=work, args=(t,)) for t in range(threads)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    stats["obbt_lps"] = int(sum(counts))
+    stats["obbt_unsolved"] = int(sum(unsolved))
+    stats["obbt_probe_targets"] = int(ks.size)
+    if infeasible[0]:
+        return None
+    nl, nu = lb.copy(), ub.copy()
+    a = red.a[cols]
+    b = red.b[cols]
+    const = kj < 0
+    if np.any(const):
+        cj, cb = cols[const], b[const]
+        pad = _OBBT_MARGIN * (1.0 + np.abs(cb))
+        nl[cj] = np.maximum(nl[cj], cb - pad)
+        nu[cj] = np.minimum(nu[cj], cb + pad)
+    var = ~const
+    if np.any(var):
+        vj, va, vb, vk = cols[var], a[var], b[var], kj[var]
+        r_lo, r_hi = rlo[vk], rhi[vk]
+        with np.errstate(invalid="ignore"):
+            m_lo = np.where(va > 0, va * r_lo, va * r_hi) + vb
+            m_hi = np.where(va > 0, va * r_hi, va * r_lo) + vb
+        # The same pad as the unreduced round, on the mapped value: the presolve's
+        # maps reproduce a column's extremes to a relative 1e-9 (section 192.8), well
+        # inside it. A larger pad here was enough to move the dive (192.8).
+        for vals, lower in ((m_lo, True), (m_hi, False)):
+            ok = np.isfinite(vals)
+            pad = _OBBT_MARGIN * (1.0 + np.abs(vals))
+            tgt = vj[ok]
+            if lower:
+                nl[tgt] = np.maximum(nl[tgt], (vals - pad)[ok])
+            else:
+                nu[tgt] = np.minimum(nu[tgt], (vals + pad)[ok])
+    return np.minimum(nl, nu), np.maximum(nl, nu)
+
+
 def obbt_round(
     node_lp: _NodeLP,
     lb: np.ndarray,
@@ -876,6 +1158,10 @@ def obbt_round(
         lp, N = None, rlp.n
     else:
         lp, N = node_lp.lp(lb, ub)
+        if _obbt_presolve_enabled():
+            red = _reduce_for_obbt(lp, hs, deadline, stats)
+            if red is not None:
+                return _obbt_round_reduced(hs, red, lb, ub, cols, deadline, threads, stats, stop)
     nl, nu = lb.copy(), ub.copy()
     infeasible = [False]
     counts = [0] * threads
@@ -1196,6 +1482,7 @@ def search(
                     time.perf_counter() + refute_share * max(left, 0.0),
                     refute_nodes,
                     stats,
+                    threads=threads,
                 )
                 stats["refute_nodes"] = stats.get("refute_nodes", 0) + rn
                 if verdict == "refuted":

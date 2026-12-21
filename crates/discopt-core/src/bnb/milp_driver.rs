@@ -4260,7 +4260,7 @@ fn root_gap_exit_enabled() -> bool {
 /// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
 /// at its cap of 87, reaching the same bound (-489) at round 87.
 /// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan
-/// section 192); `=0` opts out, garbage is refused. Alone it is harmful: its own §5
+/// section 193); `=0` opts out, garbage is refused. Alone it is harmful: its own §5
 /// panel (#2722, 2026-12-20, MIPLIB-38, Rust route, 20 s) lost 2 certified instances
 /// (`enlight_hard`, `gsvm2rl3`) and took `enlight8` from 81 to 3073 nodes (1.5 -> 5.8 s),
 /// though on HiGHS's `infeasible-mip1` it takes the solve from 0.60 to 0.14 s (the
@@ -5038,7 +5038,7 @@ fn fixed_share(cols: &[usize], l: &[f64], u: &[f64]) -> f64 {
 /// HiGHS's own presolve on our sub-MIP input leaves the same 875 (measured), so the gap
 /// is the dive's stopping point, not presolve. Primal only: the rate decides when a dive
 /// stops and hands over its sub-MIP.
-/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 192); `=0` opts out. Garbage is refused.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 193); `=0` opts out. Garbage is refused.
 fn rens_integral_rate_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = RENS_INTEGRAL_RATE_TEST.with(|c| c.get()) {
@@ -6850,7 +6850,7 @@ thread_local! {
 /// valid cuts), so nothing below the cutoff is lost; a sub-MIP issues no certificate,
 /// and its caller already reads "nothing below the cutoff" as infeasible
 /// ([`rens_limit_infeasible`]). Never consulted outside a sub-MIP. Default ON since 2026-12-21
-/// (graduated with the #2674 bundle, performance-plan section 192); `=0` opts out. Garbage is refused.
+/// (graduated with the #2674 bundle, performance-plan section 193); `=0` opts out. Garbage is refused.
 fn sub_mip_root_cutoff_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = SUBMIP_ROOT_CUTOFF_TEST.with(|c| c.get()) {
@@ -6868,7 +6868,7 @@ fn sub_mip_root_cutoff_enabled() -> bool {
 /// whose LP passes it is treated as infeasible and backtracked, as HiGHS's dive
 /// evaluates its nodes under `setObjectiveLimit(upper_limit)` and prunes them. Ours
 /// solved every dive LP to optimality. Primal only: a dive changes no bound. Default ON since 2026-12-21
-/// (graduated with the #2674 bundle, performance-plan section 192); `=0` opts out. Garbage is refused.
+/// (graduated with the #2674 bundle, performance-plan section 193); `=0` opts out. Garbage is refused.
 fn dive_obj_limit_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = DIVE_OBJ_LIMIT_TEST.with(|c| c.get()) {

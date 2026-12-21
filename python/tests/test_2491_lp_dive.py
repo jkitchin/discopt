@@ -79,6 +79,8 @@ def test_solve_runs_it_only_when_on_and_the_phase_found_nothing(on, monkeypatch)
 
     monkeypatch.setattr(heuristics, "lp_dive", spy)
     monkeypatch.setattr(S, "_heur_first_point", lambda *a, **k: None)
+    # The spy sees only an in-process dive (#2595: the default runs it in a child).
+    monkeypatch.setenv("DISCOPT_LP_DIVE_PROCESS", "0")
     # The #2471 early-primal pass finds this model's point first, and the
     # heuristics-first block (where lp_dive hooks in) is skipped when it does.
     monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")

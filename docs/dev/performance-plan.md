@@ -25818,7 +25818,468 @@ rounds. Capping it would need the global cap, which waits on #2700's tree work. 
 issue's criteria (INF total within the spread of HiGHS, geomean <= 1.0, 0 incorrect,
 certified unchanged, L and M not regressed) are met.
 
-## 192. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
+## 192. #2595: the concurrent LP dive in its own process (2026-12-20)
+
+Section 183.4 left one cost of the concurrent dive standing: the dive and the
+heuristics-first phase share one interpreter, so each slows the other. Measured on
+`22551aa`, 4 vCPUs, one solve at a time unless stated. Scripts and run data in the session
+scratchpad, not committed.
+
+### 192.1 Entry experiment, and its retraction
+
+Hypothesis: the dive's front end (spec, OBBT) and the phase are slowed by the shared GIL,
+and a dive in its own process gets more gastrans582 points. Experiment: on the 10
+gastrans582 instances of #2595, 30 s, 2 reps, a solve with the dive off
+(`DISCOPT_HEUR_LP_DIVE=off`) and `lp_dive` with the concurrent settings (3 OBBT threads,
+OBBT share 0.5, 4 s per completion) in a second process started at the same time, with a
+25.5 s budget (the concurrent dive's 0.85 of the limit). Kill criterion: no more points
+than the default solve.
+
+Result: points on 13 of 20 runs (either process), against 7 of 20 for the default solve
+run just before it. The dive process alone found cold13_95, mild11, mild11_95, warm15 and
+warm15_95 in both reps, at 18.4-20.3 s; its import and parse took 0.32-0.35 s.
+
+**Retracted as evidence of an effect.** The interleaved panel of the built change (192.3)
+ran the unchanged thread code again and it found 13 of 20, not 7. The 7 of 20 was spread,
+so the entry experiment did not separate the change from noise; the panels below are what
+the change rests on.
+
+### 192.2 Change: `DISCOPT_LP_DIVE_PROCESS`
+
+`_ProcessLpDive` (default ON; `=0` keeps `_ConcurrentLpDive`) pickles the model and the
+ambient `SolverTuning` at the phase's start, writes them as a job file, and starts
+`sys.executable -c` with the parent's `sys.path` (the pattern of `_iis_milp`'s portfolio
+members). The child checks it imported the parent's discopt, runs `_lp_dive_scoped` to the
+solve's wall-clock deadline, and writes `(kind, out, outcome counts, log records)` whole
+and renames it into place. The parent re-emits the child's `discopt` log records, adds its
+outcome counts to `HEUR_FIRST_STATS`, and re-verifies the point on the declared model, as
+before. `cancel` kills the child; `result` waits to the dive's deadline plus 1 s, then
+kills it; a child that exits without a result is logged at WARNING with its stderr's
+tail. The child exits when its stdin reaches EOF (the parent died). A `from_nl` model
+pickles with its parse detached (`_DetachedNlRepr`); the dive does not need the parse.
+Pickling the gastrans582 model takes 0.04 s (1 MB), against 0.17 s for the clone the
+thread dive made.
+
+Falls back to the thread on Windows, in a frozen interpreter, for a model or tuning that
+does not pickle, and when `Popen` raises `OSError`. The GIL handoff (section 183.2) is
+taken only by the thread.
+
+Mechanism, one run each on cold17_95: as a thread, 1219 OBBT LPs in 8.2 s and 23 nodes
+(search exhausted at 15.5 s); as a process, 1520 OBBT LPs in 9.4 s and 76 nodes (time
+limit at 21.7 s). The dive does more in its own process. On this instance that cost a
+point: with the thread the dive ended early and the phase's `oa_rounding` found the point
+at 15.4 s; with the process the phase found none.
+
+### 192.3 Panels (30 s, arms interleaved, every point verified)
+
+gastrans582 x 10, 2 reps (`verify_point` on a fresh parse): ON 13, OFF 13 of 20.
+
+Graduation panel (`flag_onoff_corpus_panel.py --flag DISCOPT_LP_DIVE_PROCESS`, in-repo
+corpus plus the 10 gastrans582 instances and #2492's deb8, gams02, transswitch0039r,
+nuclear14a/14b/25a, crudeoil_li05; 91 instances x 2 reps, 2 jobs, load 3-7): 0 errors,
+311 incumbent checks; certified 126 -> 128 (+gastrans582_mild11, +warm15, +warm31_95;
+-warm15_95, a point in 2 of 2 OFF and 1 of 2 ON); points 154 -> 157 (also deb8 1 -> 2,
+nuclear14a 0 -> 1, gams02 2 -> 1); total wall 2121 vs 2101 s; both-certified wall
+geometric ratio ON/OFF 1.014 (sd of log 0.109, n 125). The two rows the panel flags are
+gams02's OFF incumbent on row 864 (the absolute 1e-5 check on terms of 4.5e7, section
+183.2) and the warm15_95 certificate above. No bound past a reference.
+
+Pooled over both panels, gastrans582: ON 21 of 40, OFF 19 of 40. Per instance OFF/ON:
+cold13_95 4/4, cold17_95 2/0, cool12 0/0, cool14_95 0/0, freezing30_95 0/1, mild11 3/4,
+mild11_95 3/3, warm15 1/3, warm15_95 4/3, warm31_95 2/3.
+
+Verdict: cert-clean, not harmful, slightly positive on both classes it reaches, within
+the spread. Graduated default ON: it is a schedule change, not solver math, and it removes
+the shared interpreter that section 183.4 left as #2492's remaining cost (deb8 needed the
+dive off). Audit row added.
+
+### 192.4 Where #2595 stands
+
+Not closed. The process dive does not move the gap: cool12 and cool14_95 had no point in
+any of 40 runs per arm, and cold17_95 and freezing30_95 are at 0-2 of 4. Ruled out this
+round: the shared interpreter as the cause. What 175.5 left untested still is: the main
+tree reaching integral nodes within 30 s (SCIP's points come from its sub-NLP at nodes 7-23
+of an ordinary tree, and from ALNS/RENS on cool12, MPEC on cool14_95, section 165.2). The
+issue's done-means 1 (a refuter node under about 15 ms; at 18-20 ms on the presolved spec,
+section 165.1) and 2 (the cool14_95 branching comparison) are open.
+
+### 192.5 Where the remaining gap is, measured
+
+Measured after 192.2, one run per cell unless stated, on cool12, cool14_95, cold17_95 and
+freezing30_95 (the four with no or rare points). SCIP's feasible point for each (pyscipopt
+10, 7.8-17.1 s) was mapped to discopt's columns by `.nl` index and passes `verify_point`.
+
+1. **The NLP relaxation is the gate for every start-dependent heuristic, and it is
+   erratic.** From the clipped midpoint (primal infeasibility 1e4): default options,
+   cool12 and cool14_95 3000 iterations in 60 s (no convergence), cold17_95 54.8 s,
+   freezing30_95 5.3 s, mild11 17.6 s. `hessian_approximation=limited-memory`: 1.8, 19.3,
+   22.9-25.3, 18.5, 19.1 s. `mu_strategy=adaptive`: cool12 error, cold17_95 no
+   convergence, mild11 3.8 s. On the FBBT box, on the substituted model (192.2's
+   `_reduced_nlp`, 826-926 columns) and from the root LP point the picture is the same:
+   each configuration fails on some instance, a different one each time. The time is
+   inside POUNCE (18.0 of 19.3 s; callbacks 1.3 s), on a first attempt that wanders
+   before its internal re-solve converges. The phase's shared start gets 25 % of the
+   phase, so it returns an iterate on most of these. POUNCE releases the GIL (three
+   solves in threads 4.35 s, one 4.04 s), so racing configurations is possible; the best
+   of four per instance is 1.6-5.3 s.
+2. **From a converged start, only `oa_rounding` finds points**: freezing30_95 in 4.9 s,
+   cold17_95 in 16.1 s (30 s each, 10 phase heuristics). `mpec` spends its NLP cost
+   budget on its first regularized NLP (one solve, 9.6-30 s); `rens` declines (3 % of
+   the integers integral at an interior-point start); `nl_dive`, `nonconvex_pump` run to
+   the limit; `subnlp`, `locks`, `round_and_fix`, `undercover` end with nothing in
+   under 2.2 s. Nothing finds cool12 or cool14_95.
+3. **RENS from our root LP is empty.** The kernel's root LP fixes 69-77 % of the
+   integers (FBBT or two-round OBBT box), above SCIP's 0.5. SCIP proves each of those
+   four neighbourhoods infeasible in presolve, 0.06 s, 0 nodes. SCIP's own RENS, from
+   its LP, is where its points on cool12, cold17_95 and freezing30_95 come from
+   (section 165.2), so our root LP points where SCIP's does not. The Weymouth rows are
+   `c * q * |q| / (z1 (1 - b) + z2 b) - y = 0`; the kernel relaxes `q |q|` as McCormick
+   of `q` and an `|q|` aux (`AffineAbs`), then a quotient. SCIP relaxes `q |q|` as a
+   signpower with its convex and concave envelopes. The signed square is in our FBBT
+   (175.2, default OFF) but not in the LP relaxation.
+4. **Without a seed the solve leaves the kernel for a tree that cannot run here.**
+   Phase and dive off, 30 s, cool12: the seed search spends the kernel phases' slice and
+   the kernel declines ("no verified seed on an integer model and the kernel phases'
+   budget is spent", #2421/#2431); the Python tree declines its McCormick LP as too large
+   to solve densely (5203 x 16395) and runs 3 nodes in 60 s on all four. With the
+   decline patched out the kernel runs 20-226 nodes in 60 s and finds no point. On
+   cold17_95: 46 node LPs in 33.3 s (725 ms, 435 pivots each), `warm_shape_mismatch` 16
+   (a child's warm basis is dropped when its row count differs from the parent's: the
+   envelope rows are emitted per box and cuts are appended), and 0 primal-hook calls (the
+   hook waits for an LP point integral on every integer column, and none came).
+5. The standalone dive at 90 s finds cool12 (35.8 s) and nothing on the other three.
+
+So the class needs, in order of evidence: a signed-square (signpower) envelope in the
+kernel's LP relaxation (3), which steers both the dive and RENS and is what the refuter
+lacks against SCIP; and the kernel route kept on such models with its node LPs warm-started
+across row changes (4). A raced start NLP (1) is cheap but moves at most freezing30_95
+and cold17_95 through `oa_rounding` (2).
+
+### 192.6 Two more levers, measured and dropped
+
+**Signed-square envelope rows in the root LP (entry experiment, falsified).** The
+kernel spec of each gastrans582 instance has 278 products `(k |c q|) * q` (an `AffineAbs`
+aux times its own column). A probe added, at the root box, the signpower envelope of
+`q |q|` for each (tangents of the convex part from the tangency point
+`t = -l (sqrt 2 - 1)` to `u` below, the mirror above; 1.8M sampled points, 0 violated)
+to the kernel node LP and re-ran 192.5 (3): RENS from the LP point stays infeasible in
+SCIP on all four (0.05-0.06 s), the fixing rate moves 0.692-0.728 -> 0.708-0.740, and the
+largest violation of a signed square at the LP point halves (cool12 2.4e6 -> 1.1e6). The
+objective is identically 0, so the LP point is an arbitrary vertex and a tighter envelope
+does not steer it. Kill criterion (no RENS neighbourhood becomes feasible) met; nothing
+built.
+
+**A raced shared start (`DISCOPT_HEUR_START_RACE`, built, panelled, retired).** The shared
+start's NLP relaxation under three settings at once (default, limited-memory Hessian,
+adaptive barrier), one thread each, the first converged winning and a stop event ending
+the others. POUNCE runs them in parallel (192.5 (1)). Entry experiment, 40 s cap from the
+clipped midpoint, 10 instances: converged on 9 (first 2.0-6.2 s, median 2.6 s; cold17_95
+27.7 s) against 3 for the default alone. But the start's share is 25 % of a phase capped
+at 10 s, so 2.25-2.5 s at any time limit, and inside it the race converged on cool12 only,
+which has no finder from a converged start. Interleaved 30 s solves, 10 instances x 2:
+ON 11, OFF 11 points, every one but warm31_95's from the dive. Corpus panel (91 instances
+x 2, 30 s, 2 jobs): 0 errors, 318 incumbent checks, certified 130 -> 131, points 158 -> 160,
+geometric-mean wall ratio 0.98 (sd 0.15); every certification gained or lost is a
+gastrans582 row (gained mild11, mild11_95, warm15_95; lost cool12, warm31_95, each 1 of 2
+reps) plus crudeoil_li05 (0 -> 1 point, the native kernel's). Cert-clean and neutral; not a
+reference-solver component or a prerequisite, so retired under CLAUDE.md section 5 (the
+code never landed).
+
+**The dive's clock, in its own process.** Standalone at a 22 s budget with the solve's
+settings: spec 2.4 s, two OBBT rounds 9.2-9.5 s (1432-1520 LPs on 3 threads), then 44-76
+nodes refuting 5-23 assignments, the first completion at 17.2-21.6 s, and one completion
+per run (cool12 2.0 s, cool14_95 3.8 s, cold17_95 0.4 s, all unconverged; freezing30_95
+found in 0.9 s). The one-flip repair of 165.4 (about 3 s from a failed leaf) still has no
+time on these four. What would move them is a cheaper front end (OBBT is 40 % of the
+window) or a completion that converges, not another step after the completion.
+
+A cheaper front end by share alone does not work: at `obbt_share` 0.25 (OBBT 4.8 s) and
+0.1 (one round, 1.9 s), same probe, the tree reaches its first completion no sooner
+(19.2-21.8 s, or never on cool14_95) on the looser box, and freezing30_95, found at 0.5,
+is found at neither. The OBBT is earning its time; it would have to get faster per LP.
+
+### 192.7 Making the dive's OBBT faster: five probes, none shipped
+
+The probe: the kernel node LP of gastrans582_cool12 at the FBBT box (15311 x 5243 after
+the equality merge, 38788 nonzeros), `obbt_round` on HiGHS with 3 threads over the 562
+operand columns, two rounds, `highspy.Highs.run` timed per call. Load under 1.
+
+- **Where the time goes.** Round 0: 730 probe LPs, 4.3 s wall, 12.0 s of LP time over the
+  3 threads (2.8x parallel). Each thread's cold first solve is 0.1 s (2853 iterations),
+  so cold starts are not the cost. The median probe is 15 ms; the 301 probes over 200
+  iterations take 8.0 of the 12.0 s, about 190 iterations per probe at 80 us each. Round
+  1: 783 LPs, 5.7-5.9 s. Python overhead is about 10 % of LP time.
+- **Pushing tightened bounds into each thread's LP during the round** (own columns, or
+  all): bit-identical bounds and log-volume. A bound OBBT finds on an LP is implied by
+  that LP, so writing it back changes nothing. Round 1's gain (box log-volume 1584 ->
+  1539, against 2277 -> 1584 in round 0) comes from the envelopes rebuilt on the new box.
+- **Aggressive filtering** (Gleixner et al. 2017, SCIP's `prop/obbt`: LPs minimising the
+  scaled sum of the open lower, then upper, bounds; every column reaching its bound is
+  dropped): 17 and 16 filtering LPs drop 554 and 411 bounds, probes 730 -> 546 and
+  783 -> 691, wall 4.34 -> 3.88 s and 5.80 -> 5.32 s; round 0's bounds unchanged. About
+  1 s of the dive's 9.5 s: real but small, not shipped.
+- **A per-probe iteration cap** (HiGHS `simplex_iteration_limit`): harmful. At 100
+  iterations round 0 tightens 54 bounds by more than 1 % instead of 408 (log-volume 2277
+  -> 2075 instead of 1673) in the same 4.2 s; at 300, 315 bounds and 4.6 s. The long
+  probes are the ones that tighten, and a capped probe leaves a poor basis for the next.
+- **Probing a presolved LP**: HiGHS presolve takes it to 9217 x 2999 in 23 ms, but
+  highspy 1.16 does not expose the column map, and its dual reductions (dual fixing,
+  dominated columns) hold only for the objective it was presolved with, so probing other
+  objectives on it would be unsound. Not built. A primal-only presolve of our own is the
+  route if this is pursued.
+- **Running the rounds after the first beside the tree** (the tree starts on round 0's
+  box; each popped node is intersected with the newest root box, which is sound). Dive
+  standalone at 22 s, interleaved ON/OFF: first completion cool12 16.0 vs 19.8 s,
+  cold17_95 18.8 vs 21.7 s, cool14_95 21.7 vs 17.9 s, and freezing30_95 lost (found OFF at
+  17.0 s). The tree spends its first 5 s deep in subtrees chosen on the weak box. With a
+  restart from the root when the round lands, it matches OFF (no completion happens before
+  the restart in any run). Not shipped.
+
+So, for this LP and HiGHS, a probe costs about 190 iterations, and nothing cheap cuts the
+count of probes that matter or the cost of one. The remaining options are structural: a
+smaller LP (a primal-only presolve of the kernel spec, worth at most about 40 % of the
+iteration cost if the 23 ms presolve's size reduction carries over), or a persistent
+Rust LP that beats HiGHS per probe (today it is 18 ms against 3.2 ms; `lp_engine`).
+Neither is a 30 s fix for #2595 on its own: at 5.5 s of OBBT instead of 9.5 s the first
+completion would come about 4 s earlier, which is the one-flip repair's budget (165.4),
+not a measured point.
+
+### 192.8 A primal-only presolve for the dive's OBBT (built, graduated)
+
+192.7 left a smaller LP as the route. HiGHS's presolve cannot be used for it (its dual
+reductions hold for one objective), so `discopt/_lp_primal_presolve.py` does the
+reductions that keep every column's minimum and maximum: fixed columns, empty and
+singleton rows, rows the box implies, and doubleton equalities, each eliminated column
+kept as an affine function of a surviving one. `obbt_round` probes the reduced LP
+(`_obbt_round_reduced`), once per reduced column, and maps the result back with the same
+1e-6 pad (`DISCOPT_LP_DIVE_OBBT_PRESOLVE`, default ON).
+
+Entry experiment (gastrans582_cool12, kernel node LP at the FBBT box): the LP goes 15311 x
+5243 (38788 nonzeros) -> 10362 x 3110 (25382) in 0.18 s (1242 fixed columns, 2812 empty
+rows, 1081 singleton rows, 891 doubletons, 165 implied rows); the min and max of 120
+sampled columns agree with the original's to a relative 1e-9 (240 HiGHS solves), and the
+same probes take 2.45 s of LP time against 4.48 s. Kill criterion (under 25 % or bounds
+that differ) not met.
+
+In the round (3 threads): the 562 probed columns map onto 370 reduced ones, probes
+730 -> 469 and 783 -> 523; cool12 rounds 4.20 + 5.80 s -> 2.24 + 3.42 s, cold17_95
+4.31 + 4.62 s -> 2.18 + 3.22 s; box log-volume unchanged (1584.1, 1538.6 vs 1536.7).
+SCIP's feasible point (warm15, warm31_95, cool12) stays inside every box in both arms.
+
+A retraction on the way. The first build padded a mapped bound by an extra
+`1e-9 |a| (1 + |x|)`. Interleaved 30 s solves, 10 instances x 2: ON 10, OFF 14 points
+(warm15 and warm31_95 0 of 2 against 2 of 2). Not time: ON with its OBBT slept to OFF's
+length still lost both. The boxes: ON was looser by exactly that term (1.5e-7) on 13
+near-fixed columns of warm15, and the dive, steered by a zero-objective LP's vertex, took
+another path (214 nodes, no completion, against 46 nodes and a point). Without the term
+the boxes match OFF's to 1e-4 of every width, and the same panel gave ON 14, OFF 9
+(cool12 2 of 2 against 0). The dive is that sensitive to its box; a change to it is
+judged on solves, not on the box.
+
+A first corpus panel (91 x 2, 30 s) read certified 126 -> 130 and points 154 -> 161; it is
+**retracted**. `_reduce_for_obbt` read the HiGHS matrix as column-wise, and the Python
+engine's node LP (`_NodeLP`, the dive's engine when the kernel's producer declines a
+model) passes it row-wise: there the ON arm's dive raised (caught and logged by its
+caller) and did not run. Its gastrans582 rows stand (they use the kernel engine): ON 12,
+OFF 8 of 20.
+
+Graduation panel, on the fixed code (`flag_onoff_corpus_panel.py --flag
+DISCOPT_LP_DIVE_OBBT_PRESOLVE`, in-repo corpus plus gastrans582 x 10 and #2492's 7, 91 x
+2 reps, 30 s, 2 jobs): 0 errors, 317 incumbent checks, certified 127 -> 129
+(+gastrans582_cold17_95, +warm15, +warm15_95, +tspn10; -gastrans582_freezing30_95 and
+-warm31_95 in one rep each, gastrans582 feasibility instances that flip both ways from
+rep to rep); points 158 -> 159 (deb8 2 -> 1, gams02 1 -> 2, the gastrans582 rows); wall
+ratio ON/OFF 1.004 (sd of log 0.139), total 2099 vs 2100 s. The bound row is gams02's
+(its incumbent is flagged by the absolute check on terms of 4.5e7, in both arms, as in 183
+and 192.3). gastrans582 over the three 30 s runs of the code as shipped (the 10 x 2
+interleaved panel and both corpus panels' gastrans rows): ON 36 of 60, OFF 26 of 60.
+Cert-clean, not harmful elsewhere, helpful on the class it was built for: graduated.
+
+### 192.9 gastrans582_cool14_95: what finds SCIP's point, and what does not (no change shipped)
+
+cool14_95 is a feasibility problem (objective 0). Measured on the code of 192.8,
+cool14_95's `.nl`, Linux, 4 cores. Probes are in the scratchpad, not the repo.
+
+**The dive's leaves are near feasibility but not on it.** A 90 s standalone dive
+reaches 422 nodes and refutes 171 assignments. Its two completion NLPs both fail, and
+SCIP proves both assignments infeasible (1.5 s / 13 nodes and 0.24 s / 1 node), so our
+refuter misses them. SCIP proves that the nearest feasible assignment is 5 flips from
+each leaf (cool12's was 1). A one-flip repair therefore cannot reach cool14_95.
+
+**SCIP finds it with MPEC, but not at the root.** SCIP with every other heuristic off
+and MPEC at its default frequency (50) finds the point at its second call, at a
+depth-50 node, after 302 nodes in 7.3 s. Its root call fails. With separation off it
+fails at five depth-50 nodes and succeeds at the sixth (14497 nodes, 20 s). The two
+calls of the default run take 0.99 s in total.
+
+**Our MPEC is a faithful port, including its budget.** The NLP cost budget is charged
+`iterations * nlpcostperiter * nbinvars`, as `heur_mpec.c` line 394 does. On
+cool14_95 one regularized NLP spends it (cost per iteration 30959, 247 binaries).
+Both programs then round and call the sub-NLP. Our root call fails, as SCIP's does:
+SCIP proves the rounded assignment infeasible (0.01 s), from the relaxation start (111
+flips from SCIP's point) and from the root LP start (96). Lifting the budget to 1e14
+does not help: the second regularized NLP (theta 0.0625) ends neither solved nor
+feasible, which stops MPEC in both programs.
+
+**POUNCE's second-opinion ladder overrides MPEC's iteration cap.** SCIP caps each
+regularized NLP at 500 Ipopt iterations. With `max_iter = 500`, POUNCE answers an
+iteration limit by re-solving along another trajectory: 500 + 500 + 122 iterations,
+16.2 s, of which 8.8 s are the re-solve. `iterations` reports only the last
+trajectory's 122, so the cost budget undercounts. Per iteration POUNCE is fine: about
+15 ms on this 1974 x 3732 NLP (Jacobian 8.5k nonzeros). With `second_opinion = off`,
+MPEC calls from deep dive nodes took 0.8-3.6 s instead of 6-13 s. In the default solve
+MPEC runs once in the kernel's seed with at most 3 s, and its first regularized NLP
+needs about 7 s on gastrans582 even without the ladder. So the ladder costs nothing
+there, and turning it off is a fidelity change with no measured benefit. It is not
+shipped. solver.py's terminal polish turns the ladder off for the same reason.
+
+**MPEC from our dive's deep nodes: 0 of 26.** 6 nodes at 19-155 newly fixed integers
+(default ladder), then 20 nodes at depth 53-232 (ladder off): no point. 15 roundings
+were SCIP-checked, all infeasible. SCIP's point already lies outside the dive's box at
+depth 28. Every one of these nodes sits under the dive's early decisions, which leave
+SCIP's region. Replaying SCIP's depth-50 box was inconclusive: presolve leaves only
+614 of 2186 columns with a name to map back, so the rest start off SCIP's node.
+
+**Diversifying the dive with a random steering objective: 0 points.** The dive's LP
+objective is zero, so its vertex is arbitrary. A uniform [-1, 1] cost on the integer
+columns gives a different vertex at every node; OBBT resets the cost for each probe, so
+only steering and refutation change. Seeds 1, 2 and 5 at 30 s reached no leaf. At
+90 s, seed 3 reached 1 completion and seed 4 reached 6, and SCIP proves all 7
+assignments infeasible. Seed 4's refuter missed 6 of them, and each cost about 9 s of
+completion NLP.
+
+Where this leaves cool14_95: the point is reached by SCIP's tree (best-estimate node
+selection, reliability branching), then MPEC at a deep node of that tree. Neither our
+dive's depth-first path nor a randomized one reaches a node where MPEC or the
+completion succeeds. What would change it, in order of evidence: (1) a refuter that
+catches the assignments SCIP refutes in 13-31 nodes (seed 4 spent 55 of its 90 s on
+them); (2) MPEC inside the native kernel's tree at deep nodes, as SCIP calls it, which
+needs a per-call cost near SCIP's 0.5 s (the ladder off is part of that); (3) the
+branching comparison against SCIP's path that #2595 asks for.
+
+### 192.10 The cool14_95 branching comparison: the gap is root OBBT, not branching (built, graduated)
+
+This is #2595's done-means item 2. Probes are in the scratchpad; the commit measured is
+f852308 plus this change.
+
+**SCIP is insensitive to its split point.** The 4 unique assignments the dive (default
+and random-objective runs) handed the refuter on cool14_95 were fixed in SCIP:
+
+| SCIP setting | asg 0 | asg 1 | asg 2 | asg 3 |
+|---|---|---|---|---|
+| default | 13 | 1 | 1 | 31 |
+| split at the midpoint (`branching/midpull = 1`) | 13 | 1 | 1 | 27 |
+| node propagation off (`propagating/maxrounds = 0`) | 9 | 1 | 1 | 1697 |
+| separation off | 1 | 1 | 1 | 7 |
+
+Presolve off does not return on this model (100% CPU past a 30 s limit, killed).
+
+**Ours on the same 4, 2000-node cap:** midpoint split 38, 9, 4 and open; SCIP's rule
+(0.75 toward the midpoint from the LP value, clamped to the middle 60%) 37, 9, 5 and
+161; the kernel's own branch point open on asg 0. That looked like a lever, but the
+same comparison on all 43 assignments the dive handed the refuter on six gastrans582
+instances (cool12, cold17_95, freezing30_95, warm15, mild11, cool14_95; 60 s dives,
+1000-node cap) refutes 35 with the midpoint, 35 with SCIP's rule and 36 with a 0.5
+pull, total nodes within 7%. Asg 3 was a single case; the split point is not the lever.
+
+**The boxes the shipped refuter left open.** 8 of the 43. SCIP finds a point in 3
+(cool12 box 5, warm15 box 0, mild11 box 0; the dive found points there too). It
+refutes freezing30_95's 4 at the root, in 1 node, with or without node propagation;
+cool12 box 4 takes 37 nodes, 3205 with node propagation off. Knockouts on
+freezing30_95 box 0: root propagation off 308 nodes, root OBBT off
+(`propagating/obbt/freq = -1`) 292, dual reductions off 84, separation off or
+aggregation off still 1. So SCIP's root OBBT on each assignment is what we lack. Our
+dive runs OBBT once, at its own root, never on an assignment.
+
+**Change: `DISCOPT_LP_DIVE_ASSIGNMENT_OBBT`.** `refute_assignment` runs one OBBT
+round over the presolved assignment spec's operand columns before branching
+(`_lp_dive._assignment_obbt`, the dive's `threads`, half of the refutation's time).
+An infeasible LP or an empty propagated box refutes the assignment. This is the same
+outer-approximation argument `refute_box` rests on.
+
+On the 43 boxes with the real `refute_assignment` (3 threads, shipped caps), ON
+refutes 39, against 33 OFF. ON leaves open the 3 feasible controls and cool12 box 4,
+which needs 728 nodes. Total refuter time is 46.8 s, against 62.3 s OFF. The round
+costs 1.0-1.7 s. freezing30_95's 5 and cool14_95's open one are refuted by the round
+itself; cool14_95's boxes 0-4 now take 5 nodes instead of 62-89.
+
+Graduation panel (`flag_onoff_corpus_panel.py --flag DISCOPT_LP_DIVE_ASSIGNMENT_OBBT`,
+in-repo corpus plus gastrans582 x 10 and #2492's 7, 91 x 2 reps, 30 s, 2 jobs):
+0 errors, 318 incumbent checks, certified 128 -> 132 (+gastrans582_cold13_95,
++warm31_95, +warm15_95, +tspn10; none lost), points 157 -> 161, wall ratio ON/OFF
+0.982 (sd of log 0.183). The one flagged row is gams02's OFF incumbent (the absolute
+check on terms of 4.5e7, as in 183 and 192.3). gastrans582 x 10 x 2, interleaved, 30 s:
+ON 13 of 20, OFF 11 of 20, every incumbent verified. Pooled with the panel's gastrans
+rows, ON 25 of 40, OFF 20 of 40. Cert-clean, not harmful, helpful on the class:
+graduated default ON. `=0` branches at once, as before.
+
+**What it does not do.** cool14_95 and freezing30_95 still get no point at 30 s in
+either arm. freezing30_95's captured assignments are now refuted in about 2 s each,
+but its dive still reaches no feasible leaf in the window. cool14_95's are refuted too (192.9 recorded six
+completion NLPs of about 9 s each on assignments the refuter missed), but its dive's
+early decisions leave SCIP's region (192.9), which the refuter cannot fix.
+
+### 192.11 cool14_95 after 192.10: where the dive goes wrong, and three more levers measured (no change)
+
+Probes are in the scratchpad; the code is 2ced6f3.
+
+**The dive's subtree stays feasible until depth 128.** SCIP solves the partial
+assignment (the integers the dive has fixed, the rest free) of the dive's nodes saved
+in 192.9 (60 s each). Newly fixed 19, 28, 53 and 128 (twice): feasible, a point in
+19.6, 13.0, 8.6 and 3.6-3.8 s. Newly fixed 155: infeasible, 1 node. So the dive does
+not leave the feasible region early, as 192.9 read from SCIP's one point lying
+outside its box; it goes wrong between depth 128 and 155. Each leaf it reaches is 5
+flips from feasible.
+
+**What finds the point in those boxes, in SCIP:** sub-NLP after 14 nodes at depth 28,
+RENS (a sub-MIP) at the root at 53, MPEC at the root at 128. The depth-128 box with
+only MPEC on: SCIP's root call fails, and the point comes at depth 50 after 799 nodes.
+SCIP's MPEC is hit-and-miss on a fixed box, too.
+
+**Our MPEC on the depth-128 box: 0 of 6.** It started from the dive's LP vertex, from
+the NLP relaxation (computed with `bound_relax_factor = 0`, see below), and from
+SCIP's root LP point on all 2186 columns (read through `getSolVal` on the original
+variables), with and without the second-opinion ladder. SCIP proves every rounding
+infeasible. The run from SCIP's LP point ends at the second regularized NLP (neither
+solved nor feasible).
+
+**discopt's default solve on the depth-128 box, 30 s:** one run with no point and one
+with a point from `oa_rounding` at 21 s (second heuristics pass). `oa_rounding`
+alone, 60 s: no point on the full box or on this one.
+
+**The relaxation start depends on POUNCE's bound relaxation, both ways.**
+`heuristics._relaxation_start` solves with POUNCE's defaults (`bound_relax_factor`
+1e-8). On the depth-128 box (142 integers fixed) that runs out 3000 iterations in
+60 s; with `bound_relax_factor = 0` it converges in 57 iterations, 2.0 s. On the full
+boxes, 30 s cap, default vs 0:
+- cool14_95: TIME_LIMIT (1722 iterations) vs OPTIMAL in 4.3 s;
+- warm15: TIME_LIMIT vs 1.6 s;
+- mild11: 17.8 s vs 11.7 s;
+- freezing30_95: 5.8 s vs TIME_LIMIT;
+- cool12: TIME_LIMIT both.
+
+Not a lever: it helps three and breaks one, and a raced start was retired in 192.6.
+
+Where cool14_95 stands: the levers left are structural. One is a search that can
+leave a wrong decision between depth 128 and 155 without first exhausting the
+subtree below it (the dive is depth-first). The other is a sub-MINLP of a deep
+feasible box that finds its point reliably, as SCIP's RENS does at depth 53.
+Neither is built.
+
+### 192.12 What the panels did not measure: CPU contention under parallel solves
+
+All three graduation panels (192.3, 192.8, 192.10) ran 2 solves at a time (`2 jobs`) on a
+4-core machine, so each solve had about two cores. With the process dive, a solve runs
+the heuristics-first phase in one process and the dive, with up to
+`_LP_DIVE_CONCURRENT_THREADS` = 3 OBBT threads, in its child, until 0.85 of `time_limit`.
+The thread dive ran the same OBBT threads, but its Python share sat behind the phase's
+GIL; the child does not. So a runner that packs more solves per core (`-n 4` on 4 cores,
+or more panel workers) loads each core more than these panels did, and none of them
+measures that. Owner review on #2771 raised it. A panel at one solve per core is the
+measurement that would settle it; until one is run, the gains above hold at 2 solves on
+4 cores and are unmeasured at higher packing.
+
+## 193. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
 
 **A sub-MIP's cutoff fathomed improving points (fixed).** `TreeManager::cutoff_for(v)`
 assumed `v` is a value of the problem's own objective lattice and fathomed at `v - g`.
@@ -26050,7 +26511,7 @@ Two costs the aggregate hides, and one reconciliation:
   (`node_count <= 1`) correctly declines the retry. HiGHS fathoms it at its root on an
   absolute 1e-6. Not a defect of the retry or of the propagation.
 
-## 193. #2674 tls5: what single-threaded HiGHS does, and where our time goes (2026-12-21)
+## 194. #2674 tls5: what single-threaded HiGHS does, and where our time goes (2026-12-21)
 
 All measurements on tls5's captured MILP (1,130 rows, 1,811 columns, 136 integers; the
 Rust engine's own presolve output), replayed through `solve_milp_csc_py` with the 30 s
@@ -26062,7 +26523,7 @@ search on "up to 4 workers across 4 threads" by default, and the `highs` arm of 
 single-threaded. With `threads = 1`, HiGHS takes 34.3 s and 2,095 nodes (503,574 LP
 iterations); with `random_seed` 1, 2, 3 (three runs side by side, so the times are
 inflated) 3,000 nodes / 36.8 s, 2,099 / 29.4 s and 1,514 / 23.2 s. The "HiGHS 26 s,
-2,095 nodes" of section 192 was a single-threaded run on a quieter machine. So the 30 s
+2,095 nodes" of section 193 was a single-threaded run on a quieter machine. So the 30 s
 bar on tls5 is at or past single-threaded HiGHS's own time, and the seed alone moves
 HiGHS by 2x in nodes.
 
@@ -26126,7 +26587,7 @@ Where this leaves tls5: our seeded run is at single-threaded HiGHS's unseeded ti
 unseeded we need both a faster pivot (HiGHS's kernel is 1.4-1.7x ours) and earlier
 incumbents. Matching HiGHS's 4-worker time would also need a parallel search.
 
-## 194. #2674 tls5: the `HFactor` solve loops, and what the kernel gap is worth (2026-12-21)
+## 195. #2674 tls5: the `HFactor` solve loops, and what the kernel gap is worth (2026-12-21)
 
 Callgrind on one captured tls5 node basis (`m = 1141`; 34,230 unit BTRANs with the norm
 as the DSE weight start takes them, 11,410 `tau` FTRANs), our port against HiGHS's
@@ -26166,9 +26627,9 @@ closes it in about 2,100 nodes single-threaded, while we have 10,672 nodes open-
 150 s with the bound at 7.1. At 23 ms per node, certifying in 30 s needs a tree of
 under about 1,300 nodes, smaller than HiGHS's. Per-pivot work alone cannot close tls5.
 
-## 195. #2674 tls5: two port defects that shut strong branching off (2026-12-21)
+## 196. #2674 tls5: two port defects that shut strong branching off (2026-12-21)
 
-**What section 194 left.** tls5 does not certify because of tree size: at 400 nodes the
+**What section 195 left.** tls5 does not certify because of tree size: at 400 nodes the
 kernel is within 1.3x of HiGHS, but the full solve takes 5,185 nodes where single-threaded
 HiGHS takes 2,095. Following the first dive of both solvers side by side (HiGHS source
 build with node and strong-branching traces, our search with the same) found two places

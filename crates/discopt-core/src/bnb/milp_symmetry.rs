@@ -87,7 +87,7 @@ pub fn sym_lex_enabled() -> bool {
 /// Measured 2026-12-20 on graphpart_clique-30 (#2674): presolve marks the 1,305 edge
 /// columns implied integer; without the flag the part-swap generators move 870
 /// non-integer columns each and no orbitope forms; HiGHS 1.16.1 finds the same 3
-/// generators and certifies in 7.9 s. Bound-changing. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 192); `=0` opts out.
+/// generators and certifies in 7.9 s. Bound-changing. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 193); `=0` opts out.
 /// Garbage is refused.
 pub fn sym_implied_int_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -106,7 +106,7 @@ pub fn sym_implied_int_enabled() -> bool {
 /// `DISCOPT_MILP_ORBITOPE`: propagate the column-lex order of full integer orbitopes
 /// built from verified automorphisms (see [`crate::lp::highs_cutgen::orbitope`]).
 /// Bound-changing. Default ON since 2026-12-21 (#2674), `=0` opts out; garbage is
-/// refused. Graduated with the #2674 bundle (performance-plan section 192): with it on,
+/// refused. Graduated with the #2674 bundle (performance-plan section 193): with it on,
 /// the default-ON branching-order methods (`DISCOPT_MILP_SYM_ORBITAL`,
 /// `DISCOPT_MILP_ORBITOPAL`) stand aside, which is the configuration the panel ran.
 /// Left unset, it stands aside in turn when one of the branching-order methods
@@ -248,7 +248,7 @@ pub fn sym_orbital_enabled() -> bool {
 }
 
 /// `DISCOPT_MILP_SYM_ORBITAL_CLOSURE` (#2674; default ON since 2026-12-21, graduated
-/// with the #2674 bundle, performance-plan section 192; `=0` opts out): orbital
+/// with the #2674 bundle, performance-plan section 193; `=0` opts out): orbital
 /// reduction over every element of the group its generators generate, when that group
 /// is small
 /// (`OrbitalReduction::with_group_closure`), not over the generators alone. Its
