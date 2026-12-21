@@ -1128,7 +1128,80 @@ def _row_verdicts(
         feasible_distance_cap(grad_norms, scales, plain_norms),
     )
     failed[suspect] = viol[suspect] > allowed[suspect]
+    # #2773: a row that passes ONLY because of the cancellation-noise term
+    # (:data:`CANCELLATION_RTOL` times its term scale) is re-judged on its exact
+    # residual where the body is rational. The term exists for floating-point
+    # noise, and an exact value carries none: ``64 j + 63 x b >= 65536 + 2^-15`` at
+    # ``j = 1024, b = 0`` misses by exactly ``2^-15``, under the term's
+    # ``1e-9 * 65536``, and the point was certified optimal one below the true
+    # minimum. A row whose body is not rational keeps the float verdict.
+    noise_free = np.minimum(
+        ABS_TOL * np.maximum(anchor[suspect], scales),
+        feasible_distance_cap(grad_norms, None, plain_norms),
+    )
+    leaning = np.nonzero(~failed[suspect] & (viol[suspect] > noise_free))[0]
+    if leaning.size:
+        rows = suspect[leaning]
+        _rejudge_exactly(
+            model,
+            x_flat,
+            evaluator,
+            rows,
+            noise_free[leaning],
+            g[rows],
+            CANCELLATION_RTOL * np.abs(scales[leaning]),
+            failed,
+            viol,
+            allowed,
+        )
     return _RowVerdicts(failed, viol, allowed, scaled=True)
+
+
+def _rejudge_exactly(
+    model, x_flat, evaluator, rows, noise_free, g_rows, noise, failed, viol, allowed
+) -> None:
+    """Judge each of ``rows`` on its exact residual against ``noise_free`` (#2773).
+
+    Writes ``failed``, ``viol`` and ``allowed`` in place for every row whose body
+    :func:`~discopt.validation.exact.exact_row_residual` evaluates; leaves the rest
+    as they are. Only scalar constraints are re-judged (one row per constraint), so
+    the body IS the row -- and only when the exact value agrees with the evaluator's own float value
+    ``g_rows`` to within the row's noise allowance ``noise``: ``Model.solve`` hands
+    in an evaluator snapshotted before presolve, which may rewrite a body in place
+    (#1561), so a body that no longer matches the evaluated row is not judged.
+    """
+    from fractions import Fraction
+
+    from discopt.validation.exact import exact_row_residual
+
+    owner = {}
+    for start, stop, con in evaluator.constraint_row_map():
+        if stop - start == 1:
+            owner[start] = con
+    for r, cap, g_k, tol_k in zip(rows.tolist(), noise_free.tolist(), g_rows, noise):
+        con = owner.get(r)
+        body = getattr(con, "body", None)
+        if body is None:
+            continue
+        val = exact_row_residual(model, body, x_flat)
+        if val is None:
+            continue
+        if not abs(float(val) - float(g_k)) <= float(tol_k) + SMALL_ROW_ABS_FLOOR:
+            continue
+        rhs = float(getattr(con, "rhs", 0.0) or 0.0)
+        if not math.isfinite(rhs):
+            continue
+        val -= Fraction(rhs)
+        sense = _sense_str(con)
+        if sense == "<=":
+            v = max(val, Fraction(0))
+        elif sense == ">=":
+            v = max(-val, Fraction(0))
+        else:
+            v = abs(val)
+        viol[r] = float(v)
+        allowed[r] = cap
+        failed[r] = v > Fraction(cap)
 
 
 def max_constraint_violation(model, x_flat, evaluator=None) -> float:

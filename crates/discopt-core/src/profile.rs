@@ -1460,6 +1460,14 @@ counters!(
     DriverIncumbentSnapRefused,
     DriverPolishAttempts,
     DriverPolishVerified,
+    // #2774: integral vertices whose verified rounding costs more than the node's LP
+    // bound by more than the gap tolerance, handed back open with a branch hint
+    // instead of closing the node on the rounded incumbent.
+    DriverIncumbentRoundedGapOpen,
+    // #2773: undecided spatial nodes with every integer column fixed handed to the
+    // caller's exact box-emptiness proof, and how many it proved empty (fathomed).
+    SpatialBoxProofCalls,
+    SpatialBoxProofEmpty,
     // #1008 LU fill-in. Accumulated over every SPARSE `factorize_sparse` call:
     // the nonzero count of the basis handed in (`LuBasisNnz`), the nonzero count
     // of the `L`+`U` that came out (`LuFactorNnz`), and the call count

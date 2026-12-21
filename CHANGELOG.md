@@ -57,6 +57,29 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Exact residuals are no longer forgiven as cancellation noise (#2773).**
+  `verify_point` allowed `1e-9` times a row's term scale as floating-point noise. A row
+  built from constants, variables, `+ - * /`, `abs` and integer powers is now re-judged
+  on its exact rational residual whenever it passes only because of that allowance.
+  `64 j + 63 x b >= 65536 + 2^-15` at `j = 1024, b = 0` misses by exactly `2^-15`, and
+  two routes certified an objective one below the true minimum. Two exact proofs let
+  those routes close the search: the native spatial kernel fathoms an undecided node
+  whose integers are all fixed when a rational row is proved empty over its box, and
+  LP/NLP-BB adds a no-good for an integer assignment proved infeasible the same way.
+  Both now certify the true optima (1025 and -0.001953125).
+- **The native MILP search closed a node on a rounded incumbent that cost more than
+  the node's LP bound (#2774).** A vertex integral within `INT_TOL` rounds to a point
+  that may use slack the vertex did not. The node is now kept open with a branch hint
+  on the rounded column unless the rounded point closes the node's own gap. The
+  reported case certified 0 against a feasible -0.0156252.
+- **Integral-row side rounding required only near-integral coefficients (#2775).**
+  `DISCOPT_MILP_ROW_SIDE_ROUND` (and the cut separators' integral-row view) accepted a
+  coefficient within `1e-9` of an integer, an error that scales with the column value:
+  `(1 + 2^-30) z` at `z = 8192` is `7.6e-6` off, and the rounded side cut off the
+  optimum. Coefficients must now be exactly integral.
+- **A requested `constr_viol_tol` now also holds active indicator and disjunct rows
+  (#2776).** The #2584 check judged only the algebraic rows, so an active `if_then`
+  row violated by `2.98e-8` was certified against a requested `1e-9`.
 - **The native spatial kernel certified a false optimum on MINLPLib `maxmineig2`
   (default options).** #2649's tolerance-robust Farkas verdict (a node LP empty only
   within the feasibility tolerance is bounded over the widened box, not fathomed) ran
