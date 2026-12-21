@@ -25,6 +25,7 @@ arguments we fall back to the declared variable box.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -371,10 +372,14 @@ def _box_range(coeffs: np.ndarray, lb: np.ndarray, ub: np.ndarray) -> tuple[floa
     return lo, hi
 
 
-def build_linear_context(model: Model) -> Optional[LinearContext]:
+def build_linear_context(model: Model, deadline: Optional[float] = None) -> Optional[LinearContext]:
     """Assemble a :class:`LinearContext` from a model's linear rows.
 
-    Returns ``None`` when the model has no variables. Nonlinear
+    Returns ``None`` when the model has no variables, or when ``deadline`` (an
+    absolute ``time.perf_counter()``) passes during the build (#2723): the
+    classification it serves aborts at the same deadline, and "no context" is
+    the answer a model without one already gets. Measured without it: the build
+    ran 1.15 s past a solve's deadline on watercontamination0303. Nonlinear
     constraints are silently dropped; only constraints that reduce to
     ``coeffs · x + const  sense  0`` contribute rows. The rows are stored
     exactly; :meth:`LinearContext.affine_range` relaxes them by
@@ -383,21 +388,18 @@ def build_linear_context(model: Model) -> Optional[LinearContext]:
     if not model._variables:
         return None
 
-    n_vars = sum(v.size for v in model._variables)
-    lb = np.empty(n_vars, dtype=np.float64)
-    ub = np.empty(n_vars, dtype=np.float64)
-    offset = 0
-    for v in model._variables:
-        vlb = np.asarray(v.lb, dtype=np.float64).reshape(-1)
-        vub = np.asarray(v.ub, dtype=np.float64).reshape(-1)
-        lb[offset : offset + v.size] = vlb
-        ub[offset : offset + v.size] = vub
-        offset += v.size
+    from discopt._relax.model_utils import flat_bounds_of
+
+    # The shared flat reader: the same doubles as the per-variable copy it replaces.
+    lb, ub = flat_bounds_of(model._variables)
+    n_vars = int(lb.shape[0])
 
     ub_rows: list[tuple[dict[int, float], float]] = []
     eq_rows: list[tuple[dict[int, float], float]] = []
 
-    for c in model._constraints:
+    for k, c in enumerate(model._constraints):
+        if deadline is not None and not k & 255 and time.perf_counter() >= deadline:
+            return None
         if not isinstance(c, Constraint):
             continue
         aff = _affine_terms(c.body, model, n_vars)

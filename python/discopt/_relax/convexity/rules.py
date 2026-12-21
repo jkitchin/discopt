@@ -2213,7 +2213,7 @@ def _classify_model_inner(
     from .termwise import clear_proof_use
 
     clear_proof_use(model)
-    ctx = build_linear_context(model)
+    ctx = build_linear_context(model, deadline=deadline)
     if ctx is not None:
         cache[_LINEAR_CONTEXT_KEY] = ctx
     if deadline is not None:

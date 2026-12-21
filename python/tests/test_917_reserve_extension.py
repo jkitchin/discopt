@@ -276,7 +276,8 @@ def test_in_scope_solve_hands_the_reserve_back_when_enabled(ext, captured, forwa
     ext("1")
     _pure_integer_min().solve(time_limit=40)
     assert captured["time_limit"] == forwarded_budget(40.0, 0.65)  # 65% -- unchanged
-    assert captured["incumbent_time_extension"] == forwarded_budget(40.0, 0.35)  # the reserve
+    # the reserve, which the primary's kept-back time (#2723) does not reduce
+    assert captured["incumbent_time_extension"] == forwarded_budget(40.0, 0.35, kept_back=False)
 
 
 def test_in_scope_solve_forfeits_the_reserve_when_disabled(ext, captured, forwarded_budget):

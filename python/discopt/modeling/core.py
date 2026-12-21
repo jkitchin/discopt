@@ -2955,6 +2955,64 @@ def bulk_construction_gc() -> "Iterator[None]":
         gc.set_threshold(*old)
 
 
+#: Holders of the raised gen-0 threshold, and the thresholds to put back when the
+#: last one leaves (#2723). The threshold is process-wide, so the count is too: a
+#: nested solve raises it once rather than multiplying it again, and concurrent
+#: solves in two threads cannot restore each other's raised value as the "old"
+#: one. (:func:`bulk_construction_gc` keeps its own save/restore, which nests by
+#: multiplying; a bulk build inside a solve is raised again for its duration.)
+_GC_RAISE_LOCK = _threading.Lock()
+_GC_RAISE_HOLDERS = 0
+_GC_RAISE_SAVED: Optional[tuple[int, ...]] = None
+
+
+@_contextlib.contextmanager
+def _raised_gc_threshold() -> "Iterator[None]":
+    """Hold the gen-0 GC threshold at ``_BULK_GC_MULTIPLIER`` x its value, once.
+
+    The multiplier is :func:`bulk_construction_gc`'s; ``Model.solve`` holds it
+    (see :func:`_solve_under_raised_gc_threshold` for the measurements). Raising
+    a threshold changes when cyclic garbage is reclaimed, never what a program
+    computes; GC stays enabled.
+    """
+    global _GC_RAISE_HOLDERS, _GC_RAISE_SAVED
+    with _GC_RAISE_LOCK:
+        if _GC_RAISE_HOLDERS == 0:
+            _GC_RAISE_SAVED = gc.get_threshold()
+            gc.set_threshold(_GC_RAISE_SAVED[0] * _BULK_GC_MULTIPLIER, *_GC_RAISE_SAVED[1:])
+        _GC_RAISE_HOLDERS += 1
+    try:
+        yield
+    finally:
+        with _GC_RAISE_LOCK:
+            _GC_RAISE_HOLDERS -= 1
+            if _GC_RAISE_HOLDERS == 0 and _GC_RAISE_SAVED is not None:
+                gc.set_threshold(*_GC_RAISE_SAVED)
+                _GC_RAISE_SAVED = None
+
+
+def _solve_under_raised_gc_threshold(fn):
+    """Run ``Model.solve`` with the gen-0 GC threshold raised (#2723).
+
+    A solve allocates like a bulk build -- expression walks, per-row tuples,
+    evaluator tapes -- over a model whose objects are all reachable, so each
+    full collection traverses the whole model and frees little. Measured on
+    watercontamination0202 and 0303 (10^5 columns and rows, ``time_limit=30``,
+    interleaved, two repetitions each): 4.0-4.2 s of every solve was in GC,
+    0.3-0.5 s per full collection, and one landed after the search (0.41 s past
+    the limit); with the threshold raised 0.8-1.0 s, and none after the search.
+    deb9: 1.1 -> 0.8 s. Reclamation is deferred, not skipped, and the scope is
+    restored when the outermost solve returns.
+    """
+
+    @_functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _raised_gc_threshold():
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
 def _wrap(x) -> Expression:
     """Convert a Python scalar or numpy array to a Constant expression.
 
@@ -5912,6 +5970,10 @@ class SolveResult:
     # :meth:`Model._reconcile_objective_with_model` re-values the objective
     # exactly, ``min(this, objective)`` may be published instead. ``None`` elsewhere.
     _proved_bound: Optional[float] = None
+    # #2734: the ``(rel, abs)`` gap pair a GOA solve actually ran to, set by
+    # ``solve_goa`` so the final certificate check judges its result by that
+    # pair. ``abs`` is ``None`` when the solve's default applies. ``None`` elsewhere.
+    _effective_gap_tolerances: Optional[tuple[float, Optional[float]]] = None
 
     def declared_x(self, model: "Model") -> dict[str, np.ndarray]:
         """``x`` restricted to the variables *model* declares.
@@ -6512,6 +6574,7 @@ _MODEL_UNNAMED_CACHES = frozenset({"_uniform_relax_analysis"})
 
 class _PreworkClock(_threading.local):
     seconds: float = 0.0
+    kept_back: float = 0.0
 
 
 _PREWORK = _PreworkClock()
@@ -6522,8 +6585,18 @@ def last_solve_prework_seconds() -> float:
     ``solve_model`` -- the amount deducted from ``time_limit`` (the convex-kernel
     attempt, :func:`discopt.solvers._convex_kernel.last_attempt_seconds`, is part
     of it). Read it after a solve to compute exactly what the default path was
-    given; 0.0 on a thread that has not solved."""
+    given, less :func:`last_solve_kept_back_seconds`; 0.0 on a thread that has not
+    solved."""
     return _PREWORK.seconds
+
+
+def last_solve_kept_back_seconds() -> float:
+    """The rest of what ``Model.solve`` deducted from the primary's budget on this
+    thread (#2723): its work between reading the pre-work clock and calling
+    ``solve_model``, plus the time kept back for the work after the search. The
+    primary was given ``(time_limit - prework - fallback reserve) - kept_back``,
+    floored at 0."""
+    return _PREWORK.kept_back
 
 
 def _is_model_cache(key: str) -> bool:
@@ -6933,16 +7006,12 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
     box_token = None
     try:
         vars_entry = list(model._variables)
-        _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
-        _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
+        # #2723: the shared flat reader (bit-identical, one ``fromiter`` per side
+        # on an all-scalar model instead of an array op per variable).
+        from discopt._relax.model_utils import flat_bounds_of
+
         box_token = _SOLVE_ENTRY_BOXES.set(
-            {
-                **_SOLVE_ENTRY_BOXES.get(),
-                id(model): (
-                    np.concatenate(_lbs) if _lbs else np.zeros(0),
-                    np.concatenate(_ubs) if _ubs else np.zeros(0),
-                ),
-            }
+            {**_SOLVE_ENTRY_BOXES.get(), id(model): flat_bounds_of(vars_entry)}
         )
         cons_entry = list(model._constraints)
         objective_entry = model._objective
@@ -6977,6 +7046,39 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
         _SOLVE_OWNED_MODELS.reset(token)
 
 
+#: Time kept back from the search for the work after it, in units of one
+#: ``declared_variables`` pass over the model, timed at the solve's entry (#2723).
+#: Measured with ``time_limit=30``: the post-search work took 0.55-0.63 s on
+#: watercontamination0202/0303 (10^5 columns), whose declared pass takes 0.17 s,
+#: i.e. 3.3-3.7 passes; deb9 (813 columns) 0.9 ms a pass. 4 covers the measured
+#: ratio; the reserve is capped at a twentieth of ``time_limit``.
+_EPILOGUE_RESERVE_PASSES = 4.0
+
+
+#: ``id()`` of the model whose ``Model.solve`` on the stack is its owner and will
+#: re-stamp the result's ``_problem_fingerprint`` once the model is restored
+#: (#2723), else ``None``. The body then stamps :data:`_OWNER_RESTAMPS` instead of
+#: computing a fingerprint the owner overwrites (55 ms on a 10^5-column model). A
+#: nested solve of the same model is not the owner and sets ``None``, so it keeps
+#: stamping its own.
+_OWNER_RESTAMPS_MODEL: _contextvars.ContextVar[Optional[int]] = _contextvars.ContextVar(
+    "discopt_owner_restamps_model", default=None
+)
+#: The placeholder stamp; never compared, only replaced.
+_OWNER_RESTAMPS = object()
+
+
+def _stamp_problem_fingerprint(model: "Model", result: "SolveResult") -> None:
+    """Stamp ``result._problem_fingerprint`` for *model*'s current state, or the
+    placeholder when the owner re-stamps it after restoring the model."""
+    if _OWNER_RESTAMPS_MODEL.get() == id(model):
+        setattr(result, "_problem_fingerprint", _OWNER_RESTAMPS)
+        return
+    from discopt._evaluator_cache import solution_state_fingerprint
+
+    setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
+
+
 def _solve_leaves_model_unchanged(fn):
     """Run ``fn(model, ...)`` under :func:`_solve_owns_model` (#1610).
 
@@ -6989,7 +7091,11 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
+            token = _OWNER_RESTAMPS_MODEL.set(id(model) if owner else None)
+            try:
+                result = fn(model, *args, **kwargs)
+            finally:
+                _OWNER_RESTAMPS_MODEL.reset(token)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 
@@ -7170,16 +7276,17 @@ def _objective_at_point(model: "Model", x: dict) -> Optional[float]:
 
     if model._objective is None:
         return None
-    flat: list[float] = []
-    for v in model._variables:
-        if v.name not in x:
-            return None
-        flat.extend(np.atleast_1d(np.asarray(x[v.name], float)).ravel().tolist())
+    from discopt._relax.model_utils import flat_values
+
+    names = [v.name for v in model._variables]
+    if any(n not in x for n in names):
+        return None
+    flat = flat_values([x[n] for n in names])  # #2723: one fromiter for scalars
     try:
         from discopt._affine_evaluator import post_solve_evaluator
 
         ev = post_solve_evaluator(model)
-        f = float(ev.evaluate_objective(np.asarray(flat, float)))
+        f = float(ev.evaluate_objective(flat))
     except Exception as exc:  # evaluator robustness: the caller then refuses or trusts
         _logging.getLogger("discopt.solver").warning(
             "objective at an outside point not evaluated (%s: %s)", type(exc).__name__, exc
@@ -8756,6 +8863,7 @@ class Model:
         # #2281: the record of defaulted integer sides is part of the box state a
         # caller's write inside the block can change; the restore puts it back.
         records = [v._int_default_sides for v in vars_]
+        types = [v.var_type for v in vars_]
         completed = False
         try:
             yield self
@@ -8769,9 +8877,19 @@ class Model:
             # the boxes are back (the restore is this scope's contract, and a
             # half-restored model is worse than a loud one) (#1321).
             orphaned: list[str] = []
-            for v, (lb, ub, depth), record in zip(vars_, saved, records):
-                v.lb = lb
-                v.ub = ub
+            for v, (lb, ub, depth), record, vtype in zip(vars_, saved, records, types):
+                # #2723: the setter is skipped for a side it would leave exactly as
+                # it is: the box is still the saved array (so already frozen and
+                # validated for this type, and the fast path returns it as is), the
+                # type is the one it was saved under (``mark_implied_integers`` can
+                # make a column INTEGER, whose box the setter would then snap), and
+                # there is no raw bound to clear and no defaulted-integer record to
+                # update. On a 10^5-variable model the restore cost 0.19 s.
+                keep = v.var_type is vtype and not v._int_default_sides
+                if not (keep and v._lb is lb and v.__dict__.get("_raw_lb") is None):
+                    v.lb = lb
+                if not (keep and v._ub is ub and v.__dict__.get("_raw_ub") is None):
+                    v.ub = ub
                 del v._bound_stack[depth:]
                 if record or v._int_default_sides:
                     v._int_default_sides = record
@@ -10701,6 +10819,7 @@ class Model:
     # ── Solve ──
 
     @_starts_solve_clock
+    @_solve_under_raised_gc_threshold
     @_publishes_heuristic_stats
     @_runs_solve_result_checks
     @_counts_solve_depth
@@ -10757,7 +10876,8 @@ class Model:
             Use it when the optimum sits near zero, where a relative tolerance
             carries no information: a phase-stability certificate is the
             absolute test ``bound >= -eps`` on a quantity that is approximately
-            0 at the answer. Must be finite and strictly positive.
+            0 at the answer. Must be finite and ``>= 0``; ``0`` (GAMS's
+            ``optca=0``) asks for the bounds to meet (#1889).
 
             :attr:`SolveResult.solver_stats` then carries ``"gap_criterion"``,
             ``"absolute"`` or ``"relative"``, naming which arm stopped the
@@ -11418,7 +11538,7 @@ class Model:
                 # reports (switched off for the inner solve, so none of them can
                 # describe the recentred model).
                 if result.objective is not None and result.x is not None:
-                    self._reconcile_objective_with_model(result)
+                    self._reconcile_objective_with_model(result, gap_tolerance, abs_gap_tolerance)
                 # #1551 on THIS model too. The inner solve judged the recentred
                 # objective, which the solve door's exact pass (#2090/#2097) collects
                 # into exactly rounded coefficients -- resolvable to the ulp -- while
@@ -11448,9 +11568,7 @@ class Model:
                 self._withhold_user_big_m_certificate(result, _ubm_snapshot)
                 self._withhold_conservative_ro_certificate(result)
                 if result.x is not None:
-                    from discopt._evaluator_cache import solution_state_fingerprint
-
-                    setattr(result, "_problem_fingerprint", solution_state_fingerprint(self))
+                    _stamp_problem_fingerprint(self, result)
                     self._last_solve_result = result
                 if llm:
                     try:
@@ -11678,7 +11796,11 @@ class Model:
         # caller asked about, on the variables and bounds the caller declared.
         from discopt.validation.feasibility import declared_variables as _declared_variables
 
+        _t_declared0 = _time.perf_counter()
         _declared_vars_entry = _declared_variables(self)
+        # #2723: what one per-variable pass over this model costs, measured on it;
+        # it sizes the time kept back for the work after the search (below).
+        _declared_pass_s = _time.perf_counter() - _t_declared0
         # A constant objective, read before any route can rewrite the objective.
         _constant_objective_entry = _scalar_constant_objective(self)
         _declared_cons_entry = list(self._constraints)
@@ -11921,10 +12043,11 @@ class Model:
             # structure-cut aux) is the solver's internal column, not part of the
             # declared model; it is reported as the solver left it (see
             # ``SolveResult.declared_x``). Only declared columns are the claim.
-            _shapes = [_np.shape(res.x[n]) for n in _names]
-            _flat = _np.concatenate(
-                [_np.atleast_1d(_np.asarray(res.x[n], dtype=_np.float64)).ravel() for n in _names]
-            )
+            from discopt._relax.model_utils import flat_values
+
+            # #2723: one ``fromiter`` for scalar values; the shapes are read only on
+            # the write-back below, which most solves never reach.
+            _flat = flat_values([res.x[n] for n in _names])
             _rows_ev = evaluator
             if logic:
                 # #1659: repair against the declared rows plus the logic rows the
@@ -11973,6 +12096,7 @@ class Model:
             # §1): ``bound <= incumbent`` (min) is the certificate invariant. Decided
             # here, before anything is written, and acted on after the write-back.
             bound_refuted = has_bound and _bound_crosses_objective(float(bnd), new_obj, is_max)
+            _shapes = [_np.shape(res.x[n]) for n in _names]
             off = 0
             for n, shp in zip(_names, _shapes):
                 size = int(_np.prod(shp)) if shp else 1
@@ -12196,13 +12320,25 @@ class Model:
             # returned no incumbent, against 51/51 with the kernel off. The option
             # snapshot mirrors what ``solve_model`` consults before routing, so the
             # kernel defers exactly when the route would be taken.
+            # #2732: ``pounce_options`` and ``ipopt_options`` are one option
+            # (#1533). The router judges the RESOLVED dict, as ``solve_model``
+            # does, so both spellings take the same decision; resolving here
+            # also refuses two conflicting dicts before the kernel could return.
+            from discopt.solver import _resolve_pounce_options as _rpo
+
+            _nlp_opts_resolved = _rpo(kwargs.get("ipopt_options"), kwargs.get("pounce_options"))
+            _route_kwargs = {
+                k: v for k, v in kwargs.items() if k not in ("ipopt_options", "pounce_options")
+            }
+
             def _route_preempts_convex_kernel(model: "Model") -> Optional[str]:
                 from discopt.solver import _convex_route_preempts_kernel
 
                 return _convex_route_preempts_kernel(
                     model,
                     {
-                        **kwargs,
+                        **_route_kwargs,
+                        "ipopt_options": _nlp_opts_resolved,
                         "threads": threads,
                         "deterministic": deterministic,
                         "partitions": partitions,
@@ -12659,6 +12795,7 @@ class Model:
             _affine_evaluator(self)
         _prework_s = _time.perf_counter() - _t_solve0
         _PREWORK.seconds = _prework_s
+        _PREWORK.kept_back = 0.0
         _remaining_tl = max(0.0, time_limit - _prework_s)
         _fb_reserve = 0.0
         if (
@@ -12843,6 +12980,20 @@ class Model:
         _verified_caller_seed()
         _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
         from discopt.solver import _GP_FALLBACK_POINT
+
+        # #2723: ``_primary_tl`` was sized when ``_prework_s`` was read, and the
+        # work since (the fallback-scope test, the caller seed's ``verify_point``:
+        # 0.3 s on a 10^5-column model) was charged to nobody, so the search ran
+        # that much past the caller's limit. Charge it to the primary's budget.
+        # The work after the search (adopting and re-judging the point, restoring
+        # the model, fingerprinting the result) is part of the solve, so its time is
+        # kept back too: ``_EPILOGUE_RESERVE_PASSES`` per-variable passes, measured
+        # on this model, capped at a twentieth of the limit.
+        _kept_back = (_time.perf_counter() - _t_solve0 - _prework_s) + min(
+            _EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit)
+        )
+        _PREWORK.kept_back = _kept_back
+        _primary_tl = max(0.0, _primary_tl - _kept_back)
 
         _gp_fallback: list = []
         _gp_token = _GP_FALLBACK_POINT.set(_gp_fallback)
@@ -13853,7 +14004,7 @@ class Model:
             and result.objective is not None
             and result.x is not None
         ):
-            self._reconcile_objective_with_model(result)
+            self._reconcile_objective_with_model(result, gap_tolerance, abs_gap_tolerance)
 
         # --- #1313: remember the point this model was solved to ---------------- #
         # ``Model.sensitivity()`` runs its own local NLP, whose starting point
@@ -13879,9 +14030,7 @@ class Model:
             # would put the reference back to being unverifiable while still
             # reporting `matches_reference=True` -- the exact failure being
             # fixed.
-            from discopt._evaluator_cache import solution_state_fingerprint
-
-            setattr(result, "_problem_fingerprint", solution_state_fingerprint(self))
+            _stamp_problem_fingerprint(self, result)
             self._last_solve_result = result
 
         # #2042: an attached debugger must never be bypassed in silence. Routes with
@@ -14078,7 +14227,26 @@ class Model:
         # unbounded. ``None`` means "could not tell", and then every variable counts.
         used = self._referenced_variable_names()
         by_name = {v.name: v for v in self._variables if used is None or v.name in used}
-        for name, val in (result.x or {}).items():
+        point = result.x or {}
+        # #2723: only a variable with a coordinate past ``EFFECTIVE_INF`` or a
+        # defaulted integer side can be "on" a side, so the per-variable test below
+        # runs on those alone. It was the whole cost: 1.5 s after the search on
+        # watercontamination0202's 106,711 scalar variables, past ``time_limit``.
+        # When every value is a scalar one ``fromiter`` finds them; otherwise every
+        # variable is tested, as before.
+        from discopt._relax.model_utils import scalar_values
+
+        candidates = None
+        values = scalar_values(list(point.values()))
+        if values is not None:
+            with _np.errstate(invalid="ignore"):
+                big = _np.abs(values) >= _on_side
+            names = list(point)
+            candidates = {names[i] for i in _np.flatnonzero(big)}
+            candidates.update(n for n, v in by_name.items() if v._int_default_sides)
+        for name, val in point.items():
+            if candidates is not None and name not in candidates:
+                continue
             v = by_name.get(name)
             if v is None:
                 continue
@@ -14243,12 +14411,21 @@ class Model:
         # ``(3, 4)`` bound array cannot broadcast to the flat ``(12,)`` (#2506),
         # and the ValueError skipped the whole reconciliation for every N-D
         # variable (every DAE collocation state).
-        lbs, ubs = [], []
-        for v in self._variables:
-            lbs.append(_np.broadcast_to(_np.asarray(v.lb, float), v.shape).ravel())
-            ubs.append(_np.broadcast_to(_np.asarray(v.ub, float), v.shape).ravel())
-        lb = _np.concatenate(lbs) if lbs else _np.zeros(0)
-        ub = _np.concatenate(ubs) if ubs else _np.zeros(0)
+        # #2723: one pass. A bound is stored at its variable's shape
+        # (``_readonly_bound``), so its ravel is the broadcast's; a size that does
+        # not match goes through the broadcast as before.
+        from discopt.validation.feasibility import column_layout
+
+        layout = column_layout(self)
+        if layout.bounds_match:
+            lb, ub = layout.lb, layout.ub
+        else:
+            lbs, ubs = [], []
+            for v in self._variables:
+                lbs.append(_np.broadcast_to(_np.asarray(v.lb, float), v.shape).ravel())
+                ubs.append(_np.broadcast_to(_np.asarray(v.ub, float), v.shape).ravel())
+            lb = _np.concatenate(lbs) if lbs else _np.zeros(0)
+            ub = _np.concatenate(ubs) if ubs else _np.zeros(0)
         if lb.shape != flat.shape or not _np.all(_np.isfinite(flat)):
             return flat
         projected = _np.minimum(_np.maximum(flat, lb), ub)
@@ -14289,8 +14466,20 @@ class Model:
         )
         return projected
 
-    def _reconcile_objective_with_model(self, result: "SolveResult") -> None:
+    def _reconcile_objective_with_model(
+        self,
+        result: "SolveResult",
+        gap_tolerance: float = 1e-4,
+        abs_gap_tolerance: Optional[float] = None,
+    ) -> None:
         """Make ``result.objective`` this model's objective at ``result.x``.
+
+        #2729: the certificate is re-judged at the tolerances it was granted at
+        (``SolveResult._judged_gap_tolerances``), else the caller's
+        ``gap_tolerance``/``abs_gap_tolerance`` -- never at fixed defaults, which
+        let a pair 9.9e-9 apart stay certified under ``abs_gap_tolerance=1e-10``.
+        A certified pair is judged at this model's value even when the change is
+        below the logging threshold.
 
         See the call site for the measurement this exists for. Best-effort by
         design in ONE direction only: when the check cannot be made it leaves the
@@ -14319,7 +14508,7 @@ class Model:
             return
 
         try:
-            flat: list[float] = []
+            parts: list = []
             for v in self._variables:
                 if v.name not in point:
                     _log.warning(
@@ -14331,12 +14520,13 @@ class Model:
                         result.objective,
                     )
                     return
-                flat.extend(_np.atleast_1d(_np.asarray(point[v.name], float)).ravel().tolist())
+                parts.append(point[v.name])
             from discopt._affine_evaluator import post_solve_evaluator
+            from discopt._relax.model_utils import flat_values
 
             # #2483: the objective is judged at the point the user gets, and that
             # point is first placed in the declared box where it can be.
-            flat_in = _np.asarray(flat, float)
+            flat_in = flat_values(parts)  # #2723
             ev = post_solve_evaluator(self)  # #1743
             flat_x = self._project_result_onto_declared_box(result, flat_in, ev)
             _projected = flat_x is not flat_in
@@ -14362,11 +14552,46 @@ class Model:
             return
 
         reported = float(result.objective)
-        if abs(f_declared - reported) <= 1e-9 * (1.0 + abs(reported)):
-            return
         _is_max = self._objective is not None and self._objective.sense == ObjectiveSense.MAXIMIZE
+        _judged = getattr(result, "_judged_gap_tolerances", None)
+        if _judged is not None:
+            gtol, atol = float(_judged[0]), float(_judged[1])
+        else:
+            from discopt.solver import _resolve_abs_gap_tolerance
 
-        if _projected:
+            gtol = float(gap_tolerance)
+            atol = float(_resolve_abs_gap_tolerance(abs_gap_tolerance))
+        if f_declared == reported:
+            return
+        _small = abs(f_declared - reported) <= 1e-9 * (1.0 + abs(reported))
+        if _small:
+            # #2729: below the logging threshold the reported value stands --
+            # unless it carries a certificate this model's own value does not
+            # support at the judged tolerances.
+            _b = result.bound
+            if (
+                not bool(getattr(result, "gap_certified", False))
+                or _b is None
+                or not _np.isfinite(float(_b))
+            ):
+                return
+            from discopt.solver import _recertify_gap_closed
+
+            if _recertify_gap_closed(f_declared, float(_b), _is_max, gtol, atol):
+                return
+
+        if _small:
+            _log.info(
+                "%s: objective at the returned point %.12g (solver reported %.12g); "
+                "the difference %.3e decides the certificate at rel=%g, abs=%g.",
+                self.name,
+                f_declared,
+                reported,
+                f_declared - reported,
+                gtol,
+                atol,
+            )
+        elif _projected:
             # #2483: the point itself moved (onto the declared box), so the value
             # change is that move, already logged, not evidence of a lift.
             _log.info(
@@ -14411,11 +14636,18 @@ class Model:
             # Same tree, same proof: the validity claim and provenance carry over
             # (#1244 -- every bound write goes through ``_set_bound``).
             result._set_bound(_recapped, valid=result.bound_valid, source=result.bound_source)
-            result.gap = _gap_mod.reported_gap(f_declared, _recapped)
+            result.gap = _gap_mod.reported_gap(f_declared, _recapped, abs_tol=atol)
+        elif result.gap is not None and result.bound is not None:
+            # #2729: the objective changed and the bound did not; the stale gap
+            # described the replaced number. A ``None`` gap was left undefined on
+            # purpose and stays so.
+            from discopt.solvers import _gap as _gap_mod
+
+            result.gap = _gap_mod.reported_gap(f_declared, float(result.bound), abs_tol=atol)
 
         # The certificate was granted against the number just replaced. Re-test it
-        # with the same arbiter every other site uses.
-        from discopt.solver import _withhold_stale_certificate
+        # with the same arbiter every other site uses, at the judged tolerances.
+        from discopt.solver import _gap_criterion, _withhold_stale_certificate
 
         status, gap, certified, bound = _withhold_stale_certificate(
             result.status,
@@ -14424,8 +14656,8 @@ class Model:
             result.gap,
             bool(getattr(result, "gap_certified", False)),
             _is_max,
-            1e-4,
-            1e-6,
+            gtol,
+            atol,
             f"{self.name}: objective reconciliation",
         )
         result.status, result.gap, result.gap_certified, result.bound = (
@@ -14434,6 +14666,19 @@ class Model:
             certified,
             bound,
         )
+        # #1243's ``gap_criterion`` names the arm the published pair meets; it
+        # described the replaced objective.
+        stats = result.solver_stats
+        if isinstance(stats, dict) and "gap_criterion" in stats:
+            crit = None
+            if result.bound is not None and _np.isfinite(float(result.bound)):
+                _o, _bb = float(result.objective), float(result.bound)
+                _hi, _lo = (_o, _bb) if _o >= _bb else (_bb, _o)
+                crit = _gap_criterion(_hi, _lo, gtol, atol)
+            if crit is None:
+                stats.pop("gap_criterion", None)
+            else:
+                stats["gap_criterion"] = crit
 
     def sensitivity(
         self,

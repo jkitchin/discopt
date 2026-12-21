@@ -309,21 +309,19 @@ def _get_integer_mask(model: Model) -> np.ndarray:
     point a heuristic returns is still checked against every constraint, including
     the defining equality, so the aux is integral to the feasibility tolerance.
     """
-    parts: list[np.ndarray] = []
-    for v in model._variables:
-        is_int = _is_free_integer(v, model)
-        parts.append(np.full(v.size, is_int, dtype=bool))
-    return np.concatenate(parts) if parts else np.array([], dtype=bool)
+    from discopt._relax.model_utils import flat_column_flags
+
+    return flat_column_flags(model._variables, lambda v: _is_free_integer(v, model))
 
 
 def _get_variable_bounds(model: Model) -> tuple[np.ndarray, np.ndarray]:
-    """Return (lb, ub) flat arrays for all variables."""
-    lbs: list[np.ndarray] = []
-    ubs: list[np.ndarray] = []
-    for v in model._variables:
-        lbs.append(v.lb.flatten())
-        ubs.append(v.ub.flatten())
-    return np.concatenate(lbs), np.concatenate(ubs)
+    """Return (lb, ub) flat arrays for all variables (#2723: one shared helper)."""
+    from discopt._relax.model_utils import flat_bounds_of
+
+    if not model._variables:
+        # The concatenation this replaced raised on an empty model; keep it loud.
+        raise ValueError("need at least one array to concatenate")
+    return flat_bounds_of(model._variables)
 
 
 def _generate_starts(
@@ -2485,7 +2483,12 @@ def subnlp(
             # completion exists, so do not solve for one. Measured on the GDP
             # panel's big-M eight_process: integer_local_search spent 4.9 s on 24
             # sub-NLPs, every one breaking a ``sum_k y_k == 1`` row.
-            if _refuted_by_integer_rows(model, int_mask, x0, feas_tol):
+            # #2723: inside the phase the screen's one-time row extraction keeps to
+            # the refutation share too (0.9 s on watercontamination0202's 107,209
+            # rows, unbounded, ahead of the NLP). Elsewhere it is unbounded as before.
+            if _refuted_by_integer_rows(
+                model, int_mask, x0, feas_tol, _budget_deadline if _phase_split else None
+            ):
                 outcome["refuted"] = "integer_rows"
                 return None
 
@@ -5774,7 +5777,9 @@ class _IntegerRow:
     sense: str
 
 
-def _integer_linear_rows(model: Model, int_mask: np.ndarray) -> list[_IntegerRow]:
+def _integer_linear_rows(
+    model: Model, int_mask: np.ndarray, deadline: Optional[float] = None
+) -> list[_IntegerRow]:
     """The model's linear rows whose whole support is integer (#1775 G6.2).
 
     Once :func:`subnlp` fixes the integers, each such row is a constant, so the
@@ -5795,7 +5800,12 @@ def _integer_linear_rows(model: Model, int_mask: np.ndarray) -> list[_IntegerRow
         return hit[1]
     n_vars = int(int_mask.size)
     rows: list[_IntegerRow] = []
-    for c in model._constraints:
+    for k, c in enumerate(model._constraints):
+        if deadline is not None and k % 256 == 0 and _now() >= deadline:
+            # #2723: stopped at ``deadline`` -- the rows read so far, NOT cached. A
+            # subset is sound for the refutation screen (it only refutes less);
+            # the next call reads them all again.
+            return rows
         sense = getattr(c, "sense", None)
         if sense not in ("<=", ">=", "=="):
             continue
@@ -5901,7 +5911,11 @@ def _refuted_by_dag_fbbt(
 
 
 def _refuted_by_integer_rows(
-    model: Model, int_mask: np.ndarray, x: np.ndarray, feas_tol: float
+    model: Model,
+    int_mask: np.ndarray,
+    x: np.ndarray,
+    feas_tol: float,
+    deadline: Optional[float] = None,
 ) -> bool:
     """Whether the integer values in ``x`` violate an integer-only linear row.
 
@@ -5913,7 +5927,7 @@ def _refuted_by_integer_rows(
     ten times that, so a refused assignment is one that check rejects anyway and
     no point subnlp would have returned is lost.
     """
-    for row in _integer_linear_rows(model, int_mask):
+    for row in _integer_linear_rows(model, int_mask, deadline):
         vals = x[row.idx]
         body = float(row.coef @ vals) + row.const
         if row.sense == "<=":

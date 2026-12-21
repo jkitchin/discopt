@@ -21,13 +21,20 @@ def _model():
 
 
 @pytest.mark.parametrize("kw", [{"abs_gap_tolerance": 1e-6}, {}])
-def test_kernel_does_not_cut_off_the_optimum(kw):
+def test_kernel_does_not_cut_off_the_optimum(kw, monkeypatch):
+    # #2730: an explicit abs_gap_tolerance no longer diverts the #1059 route to the
+    # kernel; the route is switched off so these cases still exercise the kernel.
+    if "abs_gap_tolerance" in kw:
+        monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     r = _model().solve(threads=1, **kw)
     assert r.bound >= 3.0 - 1e-9, (r.algorithm_route, r.bound)
     if r.gap_certified:
         assert r.objective == pytest.approx(3.0, abs=1e-6)
 
 
-def test_the_kernel_route_is_the_one_exercised():
+def test_the_kernel_route_is_the_one_exercised(monkeypatch):
+    # #2730: an explicit abs_gap_tolerance no longer diverts the #1059 route to the
+    # kernel; switch the route off to pin the kernel.
+    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     r = _model().solve(threads=1, abs_gap_tolerance=1e-6)
     assert r.algorithm_route.startswith("convex-kernel")

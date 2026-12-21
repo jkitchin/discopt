@@ -2574,12 +2574,37 @@ fn batch_lineage(tm: &TreeManager, ids: &[NodeId]) -> Vec<NodeLineage> {
 }
 
 fn gap_closed(tm: &TreeManager, opts: &MilpOptions) -> bool {
-    let rel = if opts.rel_gap_max_abs {
-        tm.gap_max_abs()
+    let rel = if opts.gap_obj_offset == 0.0 {
+        if opts.rel_gap_max_abs {
+            tm.gap_max_abs()
+        } else {
+            tm.gap()
+        }
     } else {
-        tm.gap()
+        let (inc, lb) = tm.gap_pair();
+        if inc >= f64::INFINITY || lb <= f64::NEG_INFINITY {
+            f64::INFINITY
+        } else {
+            relative_gap(inc, lb, opts.rel_gap_max_abs, opts.gap_obj_offset)
+        }
     };
     rel <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| tm.absolute_gap() <= t)
+}
+
+/// Relative gap `(inc - lb) / denom`, clamped at zero, with the denominator taken
+/// on the objective the caller sees, `value + offset` (#2733,
+/// [`MilpOptions::gap_obj_offset`]). The difference is formed before the offset is
+/// added, so a large constant cannot cancel it. `offset = 0.0` is the historical
+/// test exactly: `max(|inc|, |lb|, 1e-10)` when `max_abs`, else `max(|inc|, 1)`.
+pub(crate) fn relative_gap(inc: f64, lb: f64, max_abs: bool, offset: f64) -> f64 {
+    let raw = inc - lb;
+    let (inc_pub, lb_pub) = (inc + offset, lb + offset);
+    let denom = if max_abs {
+        inc_pub.abs().max(lb_pub.abs()).max(1e-10)
+    } else {
+        inc_pub.abs().max(1.0)
+    };
+    (raw / denom).max(0.0)
 }
 
 /// Options for the MILP driver.
@@ -2662,6 +2687,13 @@ pub struct MilpOptions {
     /// (R4, Python-MILP-tree retirement step 6). Only the stopping test changes; no
     /// node bound does.
     pub rel_gap_max_abs: bool,
+    /// Constant added to this driver's objective to get the one the caller is
+    /// handed (#2733). It moves only the relative stopping test's denominator
+    /// ([`relative_gap`]); the absolute gap is translation-invariant and no node
+    /// bound, cutoff or incumbent value changes. `0.0` (every caller but the public
+    /// lazy-constraint route, which keeps the constant out of its master) is the
+    /// historical test exactly.
+    pub gap_obj_offset: f64,
     /// External per-node lower-bound source ([`MilpBoundHook`]); `None` = none
     /// (bound-neutral).
     pub bound_hook: Option<std::sync::Arc<dyn MilpBoundHook>>,
@@ -8409,12 +8441,8 @@ fn settle_postsolved(
     let keeps_verdict = |vr: f64, res: &MilpResult| -> (bool, bool) {
         let bound_ok = vr >= res.bound - 1e-9 * (1.0 + res.bound.abs());
         let gap = (vr - res.bound).max(0.0);
-        let denom = if opts.rel_gap_max_abs {
-            vr.abs().max(res.bound.abs()).max(1e-10)
-        } else {
-            vr.abs().max(1.0)
-        };
-        let closes = gap / denom <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| gap <= t);
+        let rel = relative_gap(vr, res.bound, opts.rel_gap_max_abs, opts.gap_obj_offset);
+        let closes = rel <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| gap <= t);
         (bound_ok, res.status != MilpStatus::Optimal || closes)
     };
     if row_form_feasible(rf, &x, PRESOLVE_VERIFY_TOL) {
@@ -12209,6 +12237,7 @@ fn solve_milp_node_search(
                     deadline,
                     gap_tol: opts.gap_tol,
                     rel_gap_max_abs: opts.rel_gap_max_abs,
+                    gap_obj_offset: opts.gap_obj_offset,
                     abs_gap_tol: opts.abs_gap_tol,
                     heuristics: opts.heuristics,
                     strong_branch: opts.strong_branch,
@@ -13619,12 +13648,7 @@ fn highs_search_result(
     };
     let gap_ok = has_inc && {
         let raw = tree_v - o.bound;
-        let denom = if opts.rel_gap_max_abs {
-            tree_v.abs().max(o.bound.abs()).max(1e-10)
-        } else {
-            tree_v.abs().max(1.0)
-        };
-        (raw / denom).max(0.0) <= opts.gap_tol
+        relative_gap(tree_v, o.bound, opts.rel_gap_max_abs, opts.gap_obj_offset) <= opts.gap_tol
             || opts.abs_gap_tol.is_some_and(|t| raw.max(0.0) <= t)
     };
     let status = decide_status(
@@ -17790,6 +17814,23 @@ mod tests {
 
     /// Driver options for the cover fixture: the engine's own defaults for every
     /// lever, so the test measures the lattice rule and not a bespoke configuration.
+    /// #2733: the relative gap is measured on `value + offset`, the difference is
+    /// formed before the offset is added, and offset 0 is the historical test.
+    #[test]
+    fn relative_gap_uses_the_published_objective() {
+        // 0 offset: max(|inc|, |lb|, 1e-10) and max(|inc|, 1).
+        assert_eq!(relative_gap(-748.0, -768.0, true, 0.0), 20.0 / 768.0);
+        assert_eq!(relative_gap(0.5, 0.25, false, 0.0), 0.25);
+        // The issue's shifted pair: internal (-748, -768) published (9, -11).
+        assert_eq!(relative_gap(-748.0, -768.0, true, 757.0), 20.0 / 11.0);
+        assert_eq!(relative_gap(-748.0, -768.0, false, 757.0), 20.0 / 9.0);
+        // A huge offset does not cancel a small difference.
+        let g = relative_gap(1.0, 1.0 - 1e-6, true, 1e12);
+        assert!((g * 1e12 - 1e-6).abs() < 1e-12, "{g}");
+        // Clamped at zero.
+        assert_eq!(relative_gap(1.0, 2.0, true, 5.0), 0.0);
+    }
+
     fn cover_opts(ns: usize) -> MilpOptions {
         MilpOptions {
             n_struct: ns,
@@ -17806,6 +17847,7 @@ mod tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -19511,6 +19553,7 @@ mod tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -23278,6 +23321,7 @@ mod tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -23434,6 +23478,7 @@ pub(crate) mod sparse_milp_diff {
                 selection: SelectionStrategy::BestFirst,
                 branch_rule: crate::bnb::branching::BranchRule::Reliability,
                 rel_gap_max_abs: false,
+                gap_obj_offset: 0.0,
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
@@ -23790,6 +23835,7 @@ pub(crate) mod sparse_milp_diff {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -24123,6 +24169,7 @@ mod lazy_separation {
                 selection: SelectionStrategy::BestFirst,
                 branch_rule: crate::bnb::branching::BranchRule::Reliability,
                 rel_gap_max_abs: false,
+                gap_obj_offset: 0.0,
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
@@ -24509,6 +24556,7 @@ mod node_separation {
                 selection: SelectionStrategy::BestFirst,
                 branch_rule: crate::bnb::branching::BranchRule::Reliability,
                 rel_gap_max_abs: false,
+                gap_obj_offset: 0.0,
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
@@ -24811,6 +24859,7 @@ mod lazy_infeasible_node {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -24969,6 +25018,7 @@ mod root_cut_budget_tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -26234,6 +26284,7 @@ mod tiny_entry_tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -27460,6 +27511,7 @@ mod hook_stop_2223 {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -27900,6 +27952,7 @@ mod relaxable_rows_2223 {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,

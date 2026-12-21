@@ -932,10 +932,12 @@ def test_solve_amp_convex_model_delegates_to_continuous_solver(monkeypatch):
         initial_point,
         gap_tolerance,
         certify_convex,
+        abs_gap_tol=None,
     ):
         del model, time_limit, ipopt_options, t_start, nlp_solver, gap_tolerance
         captured["initial_point"] = initial_point.copy()
         captured["certify_convex"] = certify_convex
+        captured["abs_gap_tol"] = abs_gap_tol
         return SolveResult(status="optimal", objective=0.0, x={"x": np.array(0.25)})
 
     monkeypatch.setattr(solver_mod, "_solve_continuous", fake_solve_continuous)
@@ -947,6 +949,8 @@ def test_solve_amp_convex_model_delegates_to_continuous_solver(monkeypatch):
     np.testing.assert_allclose(captured["initial_point"], np.array([1.0]))
     # #1499: AMP's delegation must run the convex certificate gate, not bypass it.
     assert captured["certify_convex"] is True
+    # #2735: the convex certificate refines towards AMP's own abs_tol.
+    assert captured["abs_gap_tol"] == 1e-6
 
 
 @pytest.mark.parametrize(

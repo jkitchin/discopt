@@ -25183,7 +25183,87 @@ clock cannot reach). Bar 2: neutral-to-helpful on MILP, a 0.883 wall geomean on 
 relaxations, and a faithful port of HiGHS's default rule. Graduated default ON; `=0`
 restores the fixed interval.
 
-## 186. #2722: proving LP infeasibility on the Rust engine; the exact certificate's cost (2026-12-20)
+## 186. #2492: the heuristics-first phase's shared start in a worker process (2026-12-21)
+
+### 186.1 Hypothesis and entry experiment
+
+The idea and the prototype came from a Fable research agent working from section 183's
+measurements. Its report and prototypes are not in the repo.
+
+The phase runs its pre-start heuristics (locks, LP-only undercover, the LP pump) and only
+then solves the NLP relaxation its scheduled heuristics start from. So the start gets what
+is left of its share. On deb8 at 30 s that was 0.4-0.8 s, and it returned an iterate; the
+same NLP converges in 2.96-3.83 s. A thread cannot overlap it with the pre-start
+heuristics: the NLP evaluates through Python callbacks (section 183's GIL finding). A
+process can.
+
+Kill criterion: deb8 and nuclear14a still find no point with the start solved in a child
+process that starts with the phase.
+
+The prototype found a point on deb8 and on nuclear14a in 5 of 5 runs each, against 0 of 6
+without. The same experiment found that a pickled `from_nl` model runs in the child
+without its Rust repr: `_nl_repr` is read only by `modeling/core.py` and `serialize.py`.
+
+### 186.2 Change: `DISCOPT_HEUR_START_WORKER`
+
+`discopt/_heur_worker.py` runs as `python -m discopt._heur_worker`, a `subprocess`, so a
+user script without a `__main__` guard is never re-imported.
+
+- **The job.** It takes one length-prefixed pickle: the model, the `SolverTuning`, and a
+  `time.time()` deadline (0.75 of the first pass). It answers `heuristics._relaxation_start`.
+- **Child hygiene.** The child's stdout is moved to stderr so a stray print cannot corrupt
+  the reply, and a watchdog exits the child when the parent closes stdin.
+- **Parent side.** `_heur_first_run` launches the worker before the pre-start loop and
+  kills it when the phase ends.
+- **Declines.** The worker is not started when there is no pre-start heuristic, when the
+  solve passes `ipopt_options`/`pounce_options` (the phase's backend is a closure), under 3
+  cores, or for a model that does not pickle.
+
+The first design waited for the worker until the start's deadline, then used the midpoint,
+upgrading when the answer arrived (the prototype's rule). Its panel lost waterno2_24
+(a point in 4 of 4 runs OFF, 1 of 4 ON). waterno2_24's relaxation does not converge, so the
+worker ran to its own later deadline, and the first pass ran from the midpoint where OFF
+had an iterate.
+
+The shipped rule: the phase takes the worker's answer only if it is already in. Otherwise
+it solves the start in-process exactly as without the worker. An answer that arrives later
+replaces the start for the heuristics not yet started only when it is strictly better
+(`_START_RANK`: converged over iterate over midpoint). Recheck, 2 reps: deb8 and nuclear14a
+2/2 ON vs 0/2 OFF, waterno2_24 2/2 in both arms.
+
+### 186.3 Panel and graduation
+
+Panel 2 is the shipped design: 113 instances, 30 s, 2 jobs, load 2-5.5.
+
+- **Cert-clean:** 0 errors and 186 incumbent checks; certified 59 -> 59, 0 gained, 0 lost.
+- **Points:** 93 -> 93 (+deb8, +nuclear14a, -nuclear14b, -waterno2_18).
+- **Nodes:** identical on 56 of 59; the three that differ (cvxnonsep_nsig30/psig30,
+  tspn08) are known spread.
+- **Wall:** ratio ON/OFF over the both-certified 1.038 (sd of log 0.165). The instances
+  behind it (ex8_5_3, clay0303hfsg) never start the worker; rerun twice per arm they took
+  2.71-2.84 s and 4.61-4.87 s in both.
+
+Rechecks, 3 reps per arm:
+
+| instance | ON | OFF |
+|---|---|---|
+| deb8 | 3/3 | 0/3 |
+| nuclear14a | 3/3 | 0/3 |
+| waterno2_18 | 3/3 | 1/3 |
+| nuclear14b | 0/3 | 0/3 |
+| pooling_sppb5stp | 3/3 | 3/3 |
+| portfol_robust200_03 | 3/3 | 3/3 |
+| pedigree_ex1058 | 1/3 | 0/3 |
+
+Every point found passed `verify_point`. Graduated default ON; `=0` keeps the start
+in-process.
+
+What it does not reach: transswitch0039r (0 of 2 in both arms; the prototype's gain there
+also needed the LP dive in a process), and the instances whose phase starts 5-10 s into
+the solve and never gets a second pass (gams02, sjup2, the nd_netgen pair,
+pooling_sppc3tp).
+
+## 187. #2722: proving LP infeasibility on the Rust engine; the exact certificate's cost (2026-12-20)
 
 **The issue.** On the INF panel of `lp_milp_panel.py` (HiGHS v1.15.1 `check/instances`) the
 Rust engine took 24-43x HiGHS's time to prove `vol1` and `refinery` infeasible (3.03 and
@@ -25191,7 +25271,7 @@ Rust engine took 24-43x HiGHS's time to prove `vol1` and `refinery` infeasible (
 which stays as it is). Done meant: INF total wall within HiGHS's run-to-run spread,
 geomean R/H <= 1.0, 0 incorrect, certified count unchanged, no L/M regression.
 
-### 186.1 Changes
+### 187.1 Changes
 
 1. `DISCOPT_FARKAS_SMALL_CORRECTION` (`farkas_exact.rs`, default ON, row in the flag
    audit): the exact open-column rung's correction `dy` is solved with threshold-Markowitz
@@ -25238,7 +25318,7 @@ geomean R/H <= 1.0, 0 incorrect, certified count unchanged, no L/M regression.
    certificates equal except no-ip-65059 19 vs 18 and stein45inf 101 vs 102 (incomplete
    answers), 1 vs 1 dropped by the re-check (mod008inf).
 
-### 186.2 Measurements
+### 187.2 Measurements
 
 Fresh process per solve (`DISCOPT_LP_ENGINE=rust`, 3 reps, median), merged tree `9e71a07`,
 flag ON vs OFF: `vol1` 0.115 vs 0.161 s, `refinery` 0.102 vs 0.123 s, `cplex1` 0.177 vs
@@ -25275,7 +25355,7 @@ checks; node differences only on runs stopped by the 20 s limit (casctanks, hda)
 the instances that differ between reps of one arm (cvxnonsep_nsig30/psig30, prolog,
 tspn10/12).
 
-### 186.3 What is left, and why
+### 187.3 What is left, and why
 
 The INF total is 0.23 s over HiGHS, and two instances account for it:
 
@@ -25296,7 +25376,7 @@ The INF total is 0.23 s over HiGHS, and two instances account for it:
 
 Without those two the INF totals are R 1.32 s, H 1.65 s.
 
-### 186.4 Falsified or retracted
+### 187.4 Falsified or retracted
 
 - **Retracted:** an in-process measurement during this work put `refinery` at 0.022 s.
   `farkas_exact`'s `proved_again` slot answers a repeat check of the same system at once,

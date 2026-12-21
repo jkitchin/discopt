@@ -48,6 +48,8 @@ remain the correct ones to deprioritize in the lifted/solved model.
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 
 # Reuse the conservative occurrence/constant analyzers proven in the
@@ -344,7 +346,9 @@ def _body_is_nonlinear(expr, index=None) -> bool:
     return False
 
 
-def find_functionally_dependent_names(model, work_budget: int | None = None) -> set:
+def find_functionally_dependent_names(
+    model, work_budget: int | None = None, deadline: float | None = None
+) -> set:
     """Names of continuous scalar variables pinned by a nonlinear equality.
 
     Returns the set of variable names ``x`` such that some ``==`` constraint has
@@ -369,6 +373,13 @@ def find_functionally_dependent_names(model, work_budget: int | None = None) -> 
     the result feeds a deprioritization with a completeness-preserving fallback,
     so a partial set only changes branch order (the module docstring's soundness
     argument holds for *any* subset, including the empty one).
+
+    ``deadline`` (an absolute ``time.perf_counter()``, #2723) is the *whole solve's*
+    deadline, never a slice of it. It is the one clock the #912 argument allows:
+    a scan it cuts short leaves the solve no time to search, so the set it
+    returns steers no tree. Measured without it: the scan started 0.5 s before a
+    30 s limit on ``watercontamination0202`` and ran 2.6 s past it, inside its
+    work allowance.
     """
     # Candidate names: scalar continuous variables only.
     candidates: set = set()
@@ -389,7 +400,7 @@ def find_functionally_dependent_names(model, work_budget: int | None = None) -> 
             continue
         if c.sense != "==":
             continue
-        if work.exhausted:
+        if work.exhausted or (deadline is not None and time.perf_counter() >= deadline):
             # Out of budget: return the (sound) partial set rather than overrun.
             break
         body = c.body
@@ -746,7 +757,9 @@ def _stream_rows(body, work):
     return n, rows()
 
 
-def find_defined_variables(model, work_budget: int | None = None) -> set:
+def find_defined_variables(
+    model, work_budget: int | None = None, deadline: float | None = None
+) -> set:
     """v2 detector: dependent variables per element, plus affine-defined outputs.
 
     Returns keys as described in :func:`dependent_columns_for_model`. Two rules:
@@ -765,6 +778,13 @@ def find_defined_variables(model, work_budget: int | None = None) -> set:
 
     Every refusal leaves a key unmarked, and a mark only reorders spatial
     branching (module docstring, *Soundness*), so any answer is sound.
+
+    ``deadline`` (an absolute ``time.perf_counter()``, #2723) is the *whole solve's*
+    deadline, never a slice of it. It is the one clock the #912 argument allows:
+    a scan it cuts short leaves the solve no time to search, so the set it
+    returns steers no tree. Measured without it: the scan started 0.5 s before a
+    30 s limit on ``watercontamination0202`` and ran 2.6 s past it, inside its
+    work allowance.
     """
     work = WorkCounter(_SCAN_WORK_BUDGET if work_budget is None else work_budget)
     continuous = {
@@ -810,6 +830,8 @@ def find_defined_variables(model, work_budget: int | None = None) -> set:
                     walker.forget()
                     if work.exhausted:
                         raise _OverBudget
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        raise _OverBudget  # the solve's time is spent; abstain
                     # One row's measured cost times the rows still to come:
                     # abstain now rather than build what cannot be paid for.
                     if k == 0 and (work.spent - before) * (n_rows - 1) > work.remaining:
