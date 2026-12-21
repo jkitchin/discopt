@@ -25200,3 +25200,65 @@ ratio ON/OFF 1.004 (sd of log 0.139), total 2099 vs 2100 s. The bound row is gam
 and 184.3). gastrans582 over the three 30 s runs of the code as shipped (the 10 x 2
 interleaved panel and both corpus panels' gastrans rows): ON 36 of 60, OFF 26 of 60.
 Cert-clean, not harmful elsewhere, helpful on the class it was built for: graduated.
+
+### 184.9 gastrans582_cool14_95: what finds SCIP's point, and what does not (no change shipped)
+
+cool14_95 is a feasibility problem (objective 0). Measured on the code of 184.8,
+cool14_95's `.nl`, Linux, 4 cores. Probes are in the scratchpad, not the repo.
+
+**The dive's leaves are near feasibility but not on it.** A 90 s standalone dive
+reaches 422 nodes and refutes 171 assignments. Its two completion NLPs both fail, and
+SCIP proves both assignments infeasible (1.5 s / 13 nodes and 0.24 s / 1 node), so our
+refuter misses them. SCIP proves that the nearest feasible assignment is 5 flips from
+each leaf (cool12's was 1). A one-flip repair therefore cannot reach cool14_95.
+
+**SCIP finds it with MPEC, but not at the root.** SCIP with every other heuristic off
+and MPEC at its default frequency (50) finds the point at its second call, at a
+depth-50 node, after 302 nodes in 7.3 s. Its root call fails. With separation off it
+fails at five depth-50 nodes and succeeds at the sixth (14497 nodes, 20 s). The two
+calls of the default run take 0.99 s in total.
+
+**Our MPEC is a faithful port, including its budget.** The NLP cost budget is charged
+`iterations * nlpcostperiter * nbinvars`, as `heur_mpec.c` line 394 does. On
+cool14_95 one regularized NLP spends it (cost per iteration 30959, 247 binaries).
+Both programs then round and call the sub-NLP. Our root call fails, as SCIP's does:
+SCIP proves the rounded assignment infeasible (0.01 s), from the relaxation start (111
+flips from SCIP's point) and from the root LP start (96). Lifting the budget to 1e14
+does not help: the second regularized NLP (theta 0.0625) ends neither solved nor
+feasible, which stops MPEC in both programs.
+
+**POUNCE's second-opinion ladder overrides MPEC's iteration cap.** SCIP caps each
+regularized NLP at 500 Ipopt iterations. With `max_iter = 500`, POUNCE answers an
+iteration limit by re-solving along another trajectory: 500 + 500 + 122 iterations,
+16.2 s, of which 8.8 s are the re-solve. `iterations` reports only the last
+trajectory's 122, so the cost budget undercounts. Per iteration POUNCE is fine: about
+15 ms on this 1974 x 3732 NLP (Jacobian 8.5k nonzeros). With `second_opinion = off`,
+MPEC calls from deep dive nodes took 0.8-3.6 s instead of 6-13 s. In the default solve
+MPEC runs once in the kernel's seed with at most 3 s, and its first regularized NLP
+needs about 7 s on gastrans582 even without the ladder. So the ladder costs nothing
+there, and turning it off is a fidelity change with no measured benefit. It is not
+shipped. solver.py's terminal polish turns the ladder off for the same reason.
+
+**MPEC from our dive's deep nodes: 0 of 26.** 6 nodes at 19-155 newly fixed integers
+(default ladder), then 20 nodes at depth 53-232 (ladder off): no point. 15 roundings
+were SCIP-checked, all infeasible. SCIP's point already lies outside the dive's box at
+depth 28. Every one of these nodes sits under the dive's early decisions, which leave
+SCIP's region. Replaying SCIP's depth-50 box was inconclusive: presolve leaves only
+614 of 2186 columns with a name to map back, so the rest start off SCIP's node.
+
+**Diversifying the dive with a random steering objective: 0 points.** The dive's LP
+objective is zero, so its vertex is arbitrary. A uniform [-1, 1] cost on the integer
+columns gives a different vertex at every node; OBBT resets the cost for each probe, so
+only steering and refutation change. Seeds 1, 2 and 5 at 30 s reached no leaf. At
+90 s, seed 3 reached 1 completion and seed 4 reached 6, and SCIP proves all 7
+assignments infeasible. Seed 4's refuter missed 6 of them, and each cost about 9 s of
+completion NLP.
+
+Where this leaves cool14_95: the point is reached by SCIP's tree (best-estimate node
+selection, reliability branching), then MPEC at a deep node of that tree. Neither our
+dive's depth-first path nor a randomized one reaches a node where MPEC or the
+completion succeeds. What would change it, in order of evidence: (1) a refuter that
+catches the assignments SCIP refutes in 13-31 nodes (seed 4 spent 55 of its 90 s on
+them); (2) MPEC inside the native kernel's tree at deep nodes, as SCIP calls it, which
+needs a per-call cost near SCIP's 0.5 s (the ladder off is part of that); (3) the
+branching comparison against SCIP's path that #2595 asks for.
