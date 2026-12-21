@@ -136,7 +136,9 @@ import ast
 import functools
 import os
 import re
+import sys
 from pathlib import Path
+from typing import Callable, NamedTuple, Optional
 
 import pytest
 
@@ -172,37 +174,126 @@ def _defs_by_name(trees: dict[Path, ast.Module]) -> dict[str, list[tuple[Path, a
     return out
 
 
-def _params_receiving_clock(call: ast.Call, defs: dict) -> tuple[set[str], list]:
-    """Parameter names of ``call``'s callee that are handed a clock read here."""
-    callee = None
+# How many calls deep ``_scan_via_argument`` follows a clock read that a function
+# forwards unchanged. One hop is the helper that does the arithmetic itself; the
+# rest are wrappers between the call site and that helper. A wrapper refactor
+# (#2735 put ``_solve_continuous(*args, **kwargs)`` in front of the function that
+# builds ``deadline=t_start + time_limit``) must not hide the gate, and a bound
+# keeps the walk finite on recursive call chains.
+_FORWARD_HOPS = 4
+
+
+class _Carry(NamedTuple):
+    """Which of a function's own names hold a clock read on entry.
+
+    ``names``: plain parameters. ``star``: indices into the ``*args`` tuple, keyed
+    by its name. ``dstar``: keys of the ``**kwargs`` dict, keyed by its name.
+    """
+
+    names: frozenset[str]
+    star: tuple[tuple[str, frozenset[int]], ...] = ()
+    dstar: tuple[tuple[str, frozenset[str]], ...] = ()
+
+
+def _callee_name(call: ast.Call) -> Optional[str]:
     if isinstance(call.func, ast.Name):
-        callee = call.func.id
-    elif isinstance(call.func, ast.Attribute):
-        callee = call.func.attr
-    if callee is None or callee not in defs:
-        return set(), []
-    names: set[str] = set()
-    for pos, arg in enumerate(call.args):
-        if not _is_clock_read(arg):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return None
+
+
+def _bind(
+    call: ast.Call, dnode: ast.AST, carried: Callable[[ast.AST], bool], caller: _Carry
+) -> _Carry:
+    """The :class:`_Carry` of ``dnode`` when ``call`` invokes it.
+
+    ``carried(expr)`` says whether an argument expression holds a clock read. A
+    ``*name`` argument expands to the indices the caller knows ``name`` carries;
+    a ``**name`` argument to the keys. Positions after a ``*name`` of unknown
+    length cannot be placed, so they are dropped (a miss, never a false gate).
+    """
+    assert isinstance(dnode, (ast.FunctionDef, ast.AsyncFunctionDef))
+    star_of = dict(caller.star)
+    dstar_of = dict(caller.dstar)
+    formal = dnode.args.posonlyargs + dnode.args.args
+    # ``obj.method(clock)`` binds argument 0 to formal 1: the receiver has
+    # already consumed ``self``. Without this the mapping is off by one on
+    # every method, which reads as "no budget built from it" — a silent
+    # false negative exactly where a gate is easiest to hide.
+    bound = 1 if isinstance(call.func, ast.Attribute) and formal else 0
+    if bound and formal[0].arg not in ("self", "cls"):
+        bound = 0
+    positions: set[int] = set()
+    pos = 0
+    for arg in call.args:
+        if isinstance(arg, ast.Starred):
+            v = arg.value
+            if not (isinstance(v, ast.Name) and v.id in star_of):
+                break
+            idx = star_of[v.id]
+            positions |= {pos + i for i in idx}
+            if arg is not call.args[-1]:
+                break
             continue
-        for _dpath, dnode in defs[callee]:
-            formal = dnode.args.posonlyargs + dnode.args.args
-            # ``obj.method(clock)`` binds argument 0 to formal 1: the receiver has
-            # already consumed ``self``. Without this the mapping is off by one on
-            # every method, which reads as "no budget built from it" — a silent
-            # false negative exactly where a gate is easiest to hide.
-            bound = 1 if isinstance(call.func, ast.Attribute) and formal else 0
-            if bound and formal[0].arg not in ("self", "cls"):
-                bound = 0
-            if pos + bound < len(formal):
-                names.add(formal[pos + bound].arg)
+        if carried(arg):
+            positions.add(pos)
+        pos += 1
+    names: set[str] = set()
+    star: set[int] = set()
+    for q in positions:
+        k = q + bound
+        if k < len(formal):
+            names.add(formal[k].arg)
+        elif dnode.args.vararg is not None:
+            star.add(k - len(formal))
+    keywords = {a.arg for a in formal + dnode.args.kwonlyargs}
+    dstar: set[str] = set()
+
+    def _key(key: str) -> None:
+        if key in keywords:
+            names.add(key)
+        elif dnode.args.kwarg is not None:
+            dstar.add(key)
+
     for kw in call.keywords:
-        if kw.arg is not None and _is_clock_read(kw.value):
-            names.add(kw.arg)
-    return names, defs[callee]
+        if kw.arg is not None:
+            if carried(kw.value):
+                _key(kw.arg)
+        elif isinstance(kw.value, ast.Name) and kw.value.id in dstar_of:
+            for key in dstar_of[kw.value.id]:
+                _key(key)
+    return _Carry(
+        frozenset(names),
+        ((dnode.args.vararg.arg, frozenset(star)),) if star and dnode.args.vararg else (),
+        ((dnode.args.kwarg.arg, frozenset(dstar)),) if dstar and dnode.args.kwarg else (),
+    )
 
 
-def _scan_via_argument() -> set[tuple[str, str]]:
+def _budgets_on(dnode: ast.AST, params: frozenset[str], lines: list[str]) -> set[str]:
+    """Lines of ``dnode`` that build a budget from one of ``params``."""
+    out: set[str] = set()
+    for inner in ast.walk(dnode):
+        hit = False
+        # ``param + <budget>`` — a locally invented deadline.
+        if (
+            isinstance(inner, ast.BinOp)
+            and isinstance(inner.op, ast.Add)
+            and isinstance(inner.left, ast.Name)
+            and inner.left.id in params
+        ):
+            hit = True
+        # ``<clock> - param > <budget>`` — elapsed against a budget.
+        if isinstance(inner, ast.Compare) and isinstance(inner.left, ast.BinOp):
+            b = inner.left
+            if isinstance(b.op, ast.Sub) and isinstance(b.right, ast.Name) and b.right.id in params:
+                hit = True
+        if hit:
+            out.add(lines[inner.lineno - 1].strip())
+    return out
+
+
+def _scan_via_argument(modules: Optional[dict[str, str]] = None) -> set[tuple[str, str]]:
     """Budgets built from a clock read that arrived as an ARGUMENT.
 
     The line-local patterns above see one line at a time, so they are blind to the
@@ -215,56 +306,71 @@ def _scan_via_argument() -> set[tuple[str, str]]:
     the same feature *was* caught — so coverage depended on nothing more than
     whether an author had refactored the arithmetic into a helper.
 
-    This does the one level of dataflow that closes it: find call sites handing a
-    clock read to a function defined in this package, map argument position to
-    parameter name, and look for the same two budget constructions on that
-    parameter inside the callee's body.
+    This follows that dataflow: find call sites handing a clock read to a function
+    defined in this package, map argument position to parameter name, and look for
+    the same two budget constructions on that parameter inside the callee's body.
+    A callee that forwards the parameter unchanged to another package function
+    (by name, by keyword, or through ``*args`` / ``**kwargs``) is followed up to
+    :data:`_FORWARD_HOPS` calls deep, so a wrapper put in front of the helper does
+    not hide the gate behind it (#2745 review: ``_solve_continuous`` briefly became
+    such a wrapper, and ``deadline=t_start + time_limit,`` dropped out of the scan).
+
+    ``modules`` (path relative to the package -> source text) lets a test run the
+    walk on synthetic code; the default is every module in the package.
     """
-    trees: dict[Path, ast.Module] = {}
-    for root, dirs, files in os.walk(_PKG):
-        dirs[:] = [d for d in dirs if d != "__pycache__"]
-        for f in sorted(files):
-            if not f.endswith(".py"):
-                continue
-            path = Path(root) / f
-            # Deliberately not wrapped: a file this cannot parse must fail the
-            # test loudly, not be skipped into an "all clear" (rule 7).
-            trees[path] = ast.parse(path.read_text(), filename=str(path))
+    if modules is None:
+        modules = {}
+        for root, dirs, files in os.walk(_PKG):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for f in sorted(files):
+                if f.endswith(".py"):
+                    path = Path(root) / f
+                    modules[str(path.relative_to(_PKG))] = path.read_text()
+    # Deliberately not wrapped: a file this cannot parse must fail the test
+    # loudly, not be skipped into an "all clear" (rule 7).
+    trees = {Path(rel): ast.parse(text, filename=rel) for rel, text in modules.items()}
+    sources = {Path(rel): text.splitlines() for rel, text in modules.items()}
 
     defs = _defs_by_name(trees)
-    src: dict[Path, list[str]] = {p: p.read_text().splitlines() for p in trees}
     found: set[tuple[str, str]] = set()
+    seen: set[tuple[int, _Carry]] = set()
+    work: list[tuple[Path, ast.AST, _Carry, int]] = []
 
-    for path, tree in trees.items():
+    def _enqueue(
+        call: ast.Call, carried: Callable[[ast.AST], bool], caller: _Carry, depth: int
+    ) -> None:
+        name = _callee_name(call)
+        if name is None or name not in defs:
+            return
+        for dpath, dnode in defs[name]:
+            carry = _bind(call, dnode, carried, caller)
+            if not (carry.names or carry.star or carry.dstar):
+                continue
+            if (id(dnode), carry) in seen:
+                continue
+            seen.add((id(dnode), carry))
+            work.append((dpath, dnode, carry, depth))
+
+    empty = _Carry(frozenset())
+    for tree in trees.values():
         for call in ast.walk(tree):
-            if not isinstance(call, ast.Call):
-                continue
-            params, targets = _params_receiving_clock(call, defs)
-            if not params:
-                continue
-            for dpath, dnode in targets:
-                rel = str(dpath.relative_to(_PKG))
-                for inner in ast.walk(dnode):
-                    hit = False
-                    # ``param + <budget>`` — a locally invented deadline.
-                    if (
-                        isinstance(inner, ast.BinOp)
-                        and isinstance(inner.op, ast.Add)
-                        and isinstance(inner.left, ast.Name)
-                        and inner.left.id in params
-                    ):
-                        hit = True
-                    # ``<clock> - param > <budget>`` — elapsed against a budget.
-                    if isinstance(inner, ast.Compare) and isinstance(inner.left, ast.BinOp):
-                        b = inner.left
-                        if (
-                            isinstance(b.op, ast.Sub)
-                            and isinstance(b.right, ast.Name)
-                            and b.right.id in params
-                        ):
-                            hit = True
-                    if hit:
-                        found.add((rel, src[dpath][inner.lineno - 1].strip()))
+            if isinstance(call, ast.Call):
+                _enqueue(call, _is_clock_read, empty, 1)
+
+    while work:
+        dpath, dnode, carry, depth = work.pop()
+        for line in _budgets_on(dnode, carry.names, sources[dpath]):
+            found.add((str(dpath), line))
+        if depth >= _FORWARD_HOPS:
+            continue
+        names = carry.names
+
+        def _forwards(expr: ast.AST, names: frozenset[str] = names) -> bool:
+            return isinstance(expr, ast.Name) and expr.id in names
+
+        for call in ast.walk(dnode):
+            if isinstance(call, ast.Call):
+                _enqueue(call, _forwards, carry, depth + 1)
     return found
 
 
@@ -648,6 +754,16 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     (
         "_iis_milp.py",
         "deadline = None if total_time_limit is None else t_start + float(total_time_limit)",
+        "contract",
+    ),
+    # The same deadline in the grown-subset order (flag ``g``, ``_grown_iis``): the
+    # caller's ``total_time_limit`` from the run's ``t_start``, whole. It reaches
+    # ``_grown_iis`` through a forwarded ``t_start``, so the one-hop argument scan
+    # missed it until the walk followed forwarded parameters (#2745 review).
+    # ``contract``, like the deadline above.
+    (
+        "_iis_milp.py",
+        "deadline = None if total is None else t_start + float(total)",
         "contract",
     ),
     # A post-pass run in a portfolio child process (``_polish_parallel``): the
@@ -1200,6 +1316,78 @@ def test_recorded_gates_still_exist():
     assert not stale, "KNOWN lists gate(s) that no longer exist — remove them:\n" + "\n".join(
         f"  {p}: {s}" for p, s in stale
     )
+
+
+# Synthetic call shapes for the argument walk (#2745 review). Each module calls a
+# function with ``time.perf_counter()``; ``_helper`` builds ``deadline = t0 + budget``
+# from the parameter that receives it. The gate must be found however many
+# forwarding wrappers stand between the clock read and the helper.
+_HELPER = """
+def _helper(model, budget, t0):
+    deadline = t0 + budget
+    return deadline
+"""
+_WRAPPER_SHAPES = {
+    "direct": "import time\n_helper(m, 5.0, time.perf_counter())\n",
+    # The #2735 shape: ``*args`` / ``**kwargs`` in front of the helper.
+    "star_args": (
+        "import time\n"
+        "def _wrap(*args, extra=None, **kwargs):\n"
+        "    return _helper(*args, **kwargs)\n"
+        "_wrap(m, 5.0, time.perf_counter())\n"
+    ),
+    "star_kwargs": (
+        "import time\n"
+        "def _wrap(*args, **kwargs):\n"
+        "    return _helper(*args, **kwargs)\n"
+        "_wrap(m, 5.0, t0=time.perf_counter())\n"
+    ),
+    "named_param": (
+        "import time\n"
+        "def _wrap(model, budget, start):\n"
+        "    return _helper(model, budget, t0=start)\n"
+        "_wrap(m, 5.0, time.perf_counter())\n"
+    ),
+    "two_wrappers": (
+        "import time\n"
+        "def _outer(model, start, budget=1.0):\n"
+        "    return _wrap(model, budget, start)\n"
+        "def _wrap(*args, **kwargs):\n"
+        "    return _helper(*args, **kwargs)\n"
+        "_outer(m, time.perf_counter())\n"
+    ),
+}
+_GATE = ("helper.py", "deadline = t0 + budget")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("shape", sorted(_WRAPPER_SHAPES))
+def test_argument_walk_sees_through_forwarding_wrappers(shape):
+    found = _scan_via_argument({"helper.py": _HELPER, "caller.py": _WRAPPER_SHAPES[shape]})
+    assert found == {_GATE}, (shape, found)
+
+
+@pytest.mark.unit
+def test_argument_walk_ignores_a_parameter_not_forwarded():
+    """Negative control: the wrapper hands the helper a constant, not the clock."""
+    caller = (
+        "import time\n"
+        "def _wrap(*args, **kwargs):\n"
+        "    return _helper(args[0], args[1], 0.0)\n"
+        "_wrap(m, 5.0, time.perf_counter())\n"
+    )
+    assert _scan_via_argument({"helper.py": _HELPER, "caller.py": caller}) == set()
+
+
+@pytest.mark.unit
+def test_one_hop_is_blind_to_the_star_args_wrapper(monkeypatch):
+    """The pre-#2745 walk stopped at the first callee, so the ``*args`` wrapper hid
+    the helper's gate. Pins that the extra hops are what find it."""
+    modules = {"helper.py": _HELPER, "caller.py": _WRAPPER_SHAPES["star_args"]}
+    monkeypatch.setattr(sys.modules[__name__], "_FORWARD_HOPS", 1)
+    assert _scan_via_argument(modules) == set()
+    monkeypatch.undo()
+    assert _scan_via_argument(modules) == {_GATE}
 
 
 @pytest.mark.unit
