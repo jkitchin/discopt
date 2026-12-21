@@ -25008,3 +25008,55 @@ tree reaching integral nodes within 30 s (SCIP's points come from its sub-NLP at
 of an ordinary tree, and from ALNS/RENS on cool12, MPEC on cool14_95, section 165.2). The
 issue's done-means 1 (a refuter node under about 15 ms; at 18-20 ms on the presolved spec,
 section 165.1) and 2 (the cool14_95 branching comparison) are open.
+
+### 184.5 Where the remaining gap is, measured
+
+Measured after 184.2, one run per cell unless stated, on cool12, cool14_95, cold17_95 and
+freezing30_95 (the four with no or rare points). SCIP's feasible point for each (pyscipopt
+10, 7.8-17.1 s) was mapped to discopt's columns by `.nl` index and passes `verify_point`.
+
+1. **The NLP relaxation is the gate for every start-dependent heuristic, and it is
+   erratic.** From the clipped midpoint (primal infeasibility 1e4): default options,
+   cool12 and cool14_95 3000 iterations in 60 s (no convergence), cold17_95 54.8 s,
+   freezing30_95 5.3 s, mild11 17.6 s. `hessian_approximation=limited-memory`: 1.8, 19.3,
+   22.9-25.3, 18.5, 19.1 s. `mu_strategy=adaptive`: cool12 error, cold17_95 no
+   convergence, mild11 3.8 s. On the FBBT box, on the substituted model (184.2's
+   `_reduced_nlp`, 826-926 columns) and from the root LP point the picture is the same:
+   each configuration fails on some instance, a different one each time. The time is
+   inside POUNCE (18.0 of 19.3 s; callbacks 1.3 s), on a first attempt that wanders
+   before its internal re-solve converges. The phase's shared start gets 25 % of the
+   phase, so it returns an iterate on most of these. POUNCE releases the GIL (three
+   solves in threads 4.35 s, one 4.04 s), so racing configurations is possible; the best
+   of four per instance is 1.6-5.3 s.
+2. **From a converged start, only `oa_rounding` finds points**: freezing30_95 in 4.9 s,
+   cold17_95 in 16.1 s (30 s each, 10 phase heuristics). `mpec` spends its NLP cost
+   budget on its first regularized NLP (one solve, 9.6-30 s); `rens` declines (3 % of
+   the integers integral at an interior-point start); `nl_dive`, `nonconvex_pump` run to
+   the limit; `subnlp`, `locks`, `round_and_fix`, `undercover` end with nothing in
+   under 2.2 s. Nothing finds cool12 or cool14_95.
+3. **RENS from our root LP is empty.** The kernel's root LP fixes 69-77 % of the
+   integers (FBBT or two-round OBBT box), above SCIP's 0.5. SCIP proves each of those
+   four neighbourhoods infeasible in presolve, 0.06 s, 0 nodes. SCIP's own RENS, from
+   its LP, is where its points on cool12, cold17_95 and freezing30_95 come from
+   (section 165.2), so our root LP points where SCIP's does not. The Weymouth rows are
+   `c * q * |q| / (z1 (1 - b) + z2 b) - y = 0`; the kernel relaxes `q |q|` as McCormick
+   of `q` and an `|q|` aux (`AffineAbs`), then a quotient. SCIP relaxes `q |q|` as a
+   signpower with its convex and concave envelopes. The signed square is in our FBBT
+   (175.2, default OFF) but not in the LP relaxation.
+4. **Without a seed the solve leaves the kernel for a tree that cannot run here.**
+   Phase and dive off, 30 s, cool12: the seed search spends the kernel phases' slice and
+   the kernel declines ("no verified seed on an integer model and the kernel phases'
+   budget is spent", #2421/#2431); the Python tree declines its McCormick LP as too large
+   to solve densely (5203 x 16395) and runs 3 nodes in 60 s on all four. With the
+   decline patched out the kernel runs 20-226 nodes in 60 s and finds no point. On
+   cold17_95: 46 node LPs in 33.3 s (725 ms, 435 pivots each), `warm_shape_mismatch` 16
+   (a child's warm basis is dropped when its row count differs from the parent's: the
+   envelope rows are emitted per box and cuts are appended), and 0 primal-hook calls (the
+   hook waits for an LP point integral on every integer column, and none came).
+5. The standalone dive at 90 s finds cool12 (35.8 s) and nothing on the other three.
+
+So the class needs, in order of evidence: a signed-square (signpower) envelope in the
+kernel's LP relaxation (3), which steers both the dive and RENS and is what the refuter
+lacks against SCIP; and the kernel route kept on such models with its node LPs warm-started
+across row changes (4). A raced start NLP (1) is cheap but moves at most freezing30_95
+and cold17_95 through `oa_rounding` (2).
