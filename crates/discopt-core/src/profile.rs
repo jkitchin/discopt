@@ -959,6 +959,9 @@ counters!(
     // #2747: ray entries at or below the ray's roundoff floor (`ε·max|d|`) zeroed
     // before the `A d = 0` check (`ray_certifies_unbounded`).
     UnboundedRayRoundoffZeroed,
+    // #2747: `cold_dual_csc` kept an `Unbounded` verdict whose ray certified on the
+    // original data, instead of handing the LP back for a cold primal re-solve.
+    ColdDualUnboundedKept,
     // #1597: an uncertified ray resolved by the exact ratio test — a basic column
     // moving toward a finite bound at a sub-`tol` rate is taken as the blocker and
     // pivoted on, instead of refusing the LP as `Numerical`.

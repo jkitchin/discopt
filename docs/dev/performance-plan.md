@@ -25316,9 +25316,47 @@ New counter `UnboundedRayRoundoffZeroed`.
   nodes identical. wallfix's counters are identical in both arms, and its nodes vary
   within the same time-limit spread (2,021-2,267 main, 2,057-2,303 fix).
 
-**What remains.** gas11 on the R route is back under its pre-#2705 time (0.115 s), but the
-panel still has it ~10 ms over the HiGHS route. That gap predates #2705 and has a
-different cause. The Rust route's simplex work is ~20 ms: a 402-pivot dual attempt that
-ends dual-infeasible, then the primal from the slack start with full pricing (`PriceSweep`
-6 ms). Raw HiGHS takes 11.6 ms (551 iterations). The rest of each arm's ~0.1 s is shared
-Python overhead.
+### 187.1 The rest of the gap to HiGHS: the cold dual threw its verdict away
+
+After the fix above, the panel still had gas11 ~10 ms over the HiGHS route (R 0.112 s,
+H 0.102 s). This gap predates #2705 (0.115 vs 0.095 before it). Warm, in one process,
+the R route took 37 ms and the H route 22 ms. Timing each step of the pure-LP binding
+(`solve_lp_warm_csc_py`, `cold_dual=True`):
+
+| step | time | result |
+|---|---|---|
+| LP presolve | 0.6 ms | declined |
+| dual phase 1 (`dual_infeasible_start`) | 3.8 ms | `None`: a free column keeps a dual infeasibility |
+| its fallback, the primal from the slack start | 9.5 ms | `Unbounded`, ray certified, 542 pivots |
+| `cold_dual_csc` | | refuses it: it kept only `Optimal` and `Infeasible` |
+| the binding's cold primal | 9.9 ms | the same `Unbounded`, 542 pivots again |
+
+**The change.** `cold_dual_csc` keeps an `Unbounded` verdict when its ray certifies on
+the original, unscaled columns, bounds and cost, as it already keeps a Farkas ray
+verified there. A logical column (fixed at `[0, 0]`) may not move. The certificate is
+the primal loop's own, refactored into `primal_ray_certifies_cols` so that both use one
+check. The presolve callers still decline anything but `Optimal`; every Python caller
+already handles `unbounded` from the cold primal, and verifies the ray exactly
+(`primal_ray_verified`). New counter `ColdDualUnboundedKept`.
+
+**Measured.** gas11, 11 interleaved fresh-process reps: previous commit 0.131 s median,
+this change 0.121 s (sd 0.007), HiGHS route 0.122 s (sd 0.009). Warm: 26 ms against
+HiGHS's 23 ms. L/M/INF panel (same command, against the previous commit's run): 390
+comparisons, `incorrect_count` 0; R status, nodes and objective identical on all 65;
+certified 192 = 192; R wall geomean 1.026 (sd log 0.066) against an H-arm drift of 1.027,
+so load. **gas11 R 0.099 s, H 0.100 s.** `ColdDualUnboundedKept` fired on none of
+MIPLIB-38 or the 74-instance MINLP corpus (20 s, Rust engine), so those solves are
+unchanged by construction.
+
+**Falsified on the way: the primal from phase 1's basis.** HiGHS, when dual phase 1 ends
+`kUnboundedOrInfeasible`, runs the primal from the current basis (`HEkk::solve`,
+1.15.1), not from the start. Prototyped by calling `solve_lp_cols_warm` from phase 1's
+basis: 542 pivots, the same as from the slack start, because discopt's warm primal
+needs a primal-feasible start and otherwise falls back to the cold two-phase solve. So
+the 3.8 ms phase 1 is still wasted on this class. Using its basis needs a primal phase 1
+from an arbitrary basis (HiGHS's composite phase 1), which discopt's primal (artificial
+basis) does not have. Not done here.
+
+What is left on gas11 is that phase 1 and the exact rational check of a larger ray
+(support 114 against HiGHS's 15; 3.9 ms against 0.4 ms in `_exact_ray`). Both are below
+the run-to-run spread of the panel's metric.

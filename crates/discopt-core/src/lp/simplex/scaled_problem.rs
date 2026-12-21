@@ -34,7 +34,7 @@
 
 use super::primal::{
     downgrade_false_optimal, farkas_ray_certifies_cols, point_fails_original_audit,
-    point_passes_original_audit, retry_decided,
+    point_passes_original_audit, primal_ray_certifies_cols, retry_decided,
 };
 use super::scaling::Scaling;
 use super::sparse::SparseCols;
@@ -514,9 +514,10 @@ thread_local! {
 /// the Rust engine, `DISCOPT_LP_STD_COLD_DUAL`).
 ///
 /// Accepted with the standing of any warm dual solve of the engine: an `Optimal`
-/// verdict whose point passes the original rows and bounds, or a Farkas ray verified
-/// on the original data; `None` otherwise (including unbounded, a stall or an
-/// iteration limit), and the caller runs its old route. Not the value certificate
+/// verdict whose point passes the original rows and bounds, a Farkas ray verified
+/// on the original data, or an `Unbounded` verdict whose primal ray certifies on the
+/// original data ([`primal_ray_certifies_cols`], #2747); `None` otherwise (a stall,
+/// an iteration limit, an unverified ray), and the caller runs its old route. Not the value certificate
 /// [`logical_basis_dual_csc`] adds (`dual_value_certifies_cols`): that one makes any
 /// reduced-cost infeasibility above rounding on an open side `-inf`, and a simplex
 /// optimum is dual feasible to its tolerance, not exactly; measured on mkc1's LP
@@ -627,6 +628,21 @@ pub fn cold_dual_csc(
             w.dual.len() == m && point_passes_original_audit(&x, original, m, n, b, l, u)
         }
         LpStatus::Infeasible => farkas_ray_certifies_cols(&w.dual, original, n, m, b, l, u),
+        // #2747: the dual's fallback (the primal from this start) can end with a ray
+        // it certified on the equilibrated LP. Re-certified here on the original
+        // columns, bounds and cost; a logical column (fixed at [0, 0]) may not move.
+        // Refusing it made the binding re-solve the whole LP by the cold primal only
+        // to reach the same verdict (gas11: 9.5 ms of a 25 ms solve).
+        LpStatus::Unbounded => {
+            let ok = w.ray.len() == n_a
+                && w.ray[n..].iter().all(|&v| v == 0.0)
+                && primal_ray_certifies_cols(&mut w.ray[..n], original, m, n, c, l, u, opts.tol);
+            if ok {
+                crate::profile::incr(crate::profile::Ctr::ColdDualUnboundedKept);
+                w.ray.truncate(n);
+            }
+            ok
+        }
         _ => false,
     };
     if !accepted {
@@ -750,6 +766,42 @@ mod tests {
         assert_eq!(d2.expect("dual decided").status, LpStatus::Infeasible);
         let p2 = solve_lp_cols_scaled(sp2, 1, 2, &[1.0, 1.0], &z, &inf2, &[-1.0], &opts);
         assert_eq!(p2.status, LpStatus::Infeasible);
+    }
+
+    /// #2747: an unbounded LP the dual cannot decide (a free column keeps a dual
+    /// infeasibility through dual phase 1) is decided by the primal fallback from
+    /// the start, and `cold_dual_csc` keeps that verdict once its ray certifies on
+    /// the original data. It used to return `None`, and the pure-LP binding re-solved
+    /// the whole LP by the cold primal to reach the same `Unbounded` (gas11).
+    /// Columns: x0 >= 0, x1 free, s2 >= 0 (row slack); x1 - x0 + s2 = 1; min -x1.
+    /// Unbounded along (1, 1, 0).
+    #[test]
+    fn cold_dual_keeps_a_certified_unbounded_verdict() {
+        let opts = SimplexOptions {
+            dual_phase1: true,
+            ..SimplexOptions::default()
+        };
+        let sp = SparseCols::from_dense(&[-1.0, 1.0, 1.0], 1, 3);
+        let c = [0.0, -1.0, 0.0];
+        let l = [0.0, -INF, 0.0];
+        let u = [INF, INF, INF];
+        let b = [1.0];
+        let d = cold_dual_csc(&sp, 1, 3, &c, &l, &u, &b, &opts).expect("the verdict is kept");
+        assert_eq!(d.status, LpStatus::Unbounded);
+        assert_eq!(d.ray.len(), 3, "the ray is over the original columns");
+        let ad = -d.ray[0] + d.ray[1] + d.ray[2];
+        let cd = -d.ray[1];
+        assert!(ad.abs() <= 1e-12, "A d = {ad}, ray {:?}", d.ray);
+        assert!(cd < 0.0, "c d = {cd}");
+        assert!(
+            d.ray[0] >= 0.0 && d.ray[2] >= 0.0,
+            "ray leaves the box: {:?}",
+            d.ray
+        );
+        let mut ray = d.ray.clone();
+        assert!(super::super::primal::primal_ray_certifies_cols(
+            &mut ray, &sp, 1, 3, &c, &l, &u, opts.tol
+        ));
     }
 
     const FIXTURE: &str = include_str!("testdata/adhya1stp_tiny_coef_false_optimal_lp.json");

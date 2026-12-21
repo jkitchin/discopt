@@ -10,6 +10,12 @@ solve four times per entry: 3,456 phase-1 pivots and 68 refactorizations instead
 20. ``ray_certifies_unbounded`` now zeroes entries at or below ``eps * max|d|`` before
 checking the cleaned ray.
 
+Second, the pure-LP route's cold dual (``cold_dual_csc``) leaves gas11 to its fallback, the
+primal from the slack start, which certifies the ray, and then refused that verdict
+(it kept only ``Optimal`` and ``Infeasible``), so the binding re-solved the LP by the cold
+primal to reach the same ``Unbounded``: 9.5 ms of a 25 ms solve. The verdict is now kept
+when its ray certifies on the original data.
+
 The verdict was ``unbounded`` before the fix too (a retry reached it); what the test pins is
 that no solve on the way is refused: no ray rejected, no ``Numerical`` verdict, no retry.
 The clock is read once per process, so the solve runs in a subprocess with it at its
@@ -69,3 +75,7 @@ def test_gas11_unbounded_ray_certifies_without_a_retry():
         assert ctr.get(name, 0) == 0, (name, ctr)
     # And the roundoff zeroing is what let the ray through.
     assert ctr.get("UnboundedRayRoundoffZeroed", 0) > 0, ctr
+    # The cold dual's fallback primal decides the LP, and the verdict is kept: no
+    # second, cold primal solve to reach the same `Unbounded` (one certified ray).
+    assert ctr.get("ColdDualUnboundedKept", 0) == 1, ctr
+    assert ctr.get("UnboundedRayCertified", 0) == 1, ctr
