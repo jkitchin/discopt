@@ -5912,6 +5912,10 @@ class SolveResult:
     # :meth:`Model._reconcile_objective_with_model` re-values the objective
     # exactly, ``min(this, objective)`` may be published instead. ``None`` elsewhere.
     _proved_bound: Optional[float] = None
+    # #2734: the ``(rel, abs)`` gap pair a GOA solve actually ran to, set by
+    # ``solve_goa`` so the final certificate check judges its result by that
+    # pair. ``abs`` is ``None`` when the solve's default applies. ``None`` elsewhere.
+    _effective_gap_tolerances: Optional[tuple[float, Optional[float]]] = None
 
     def declared_x(self, model: "Model") -> dict[str, np.ndarray]:
         """``x`` restricted to the variables *model* declares.
