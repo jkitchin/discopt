@@ -139,7 +139,13 @@ _BUDGET = 6
 # Every budget from 13 on refuses an in-loop candidate and still ends identical. The
 # test now classifies each budget by the gate's recorded outcome instead of relying on
 # the budget being a repair.
-_CONTROL_BUDGETS = (12, 13)
+#
+# Re-measured on #2674's branch (2026-12-21: feasibility jump's objective sign fixed, RENS
+# given the incumbent as its sub-MIP limit, and the #2674 HiGHS-stack bundle default ON):
+# the control rejects budgets 7, 11, 18, 19 and 20 of 1-24, every one a repair (row 5 off
+# by 2.73e-6 at 7, 5.45e-6 at 11, 1.27e-6 at 18-20) with objective, bound and status
+# unchanged; no budget refuses. 12 and 13 no longer hand the gate a rejected point.
+_CONTROL_BUDGETS = (7, 11)
 _TL = 300.0  # deliberately non-binding; see above
 
 

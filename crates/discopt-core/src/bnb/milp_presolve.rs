@@ -7183,8 +7183,8 @@ enum ImplIntSrc {
     Dual,
 }
 
-/// `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT` (#2674; default OFF until its section 5
-/// panel): implied-integer detection (`Work::detect_implied_integers`) before every
+/// `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT` (#2674; default ON since 2026-12-21, graduated
+/// with the #2674 bundle, performance-plan section 186; `=0` opts out): implied-integer detection (`Work::detect_implied_integers`) before every
 /// presolve pass as well as after the last, as HiGHS converts implied integers in
 /// `colPresolve` (initial sweep and each column's presolve), before `dominatedColumns`.
 /// Without it, a continuous column that only becomes integral at the end is a
@@ -7194,7 +7194,7 @@ enum ImplIntSrc {
 /// pairs (e.g. `y >= x0 + x4 - 1`, `c_y > 0`: `y = 0`), where ours fixes none.
 fn presolve_early_implint_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim() {
             "1" => true,
             "0" | "" => false,
@@ -7695,6 +7695,14 @@ pub fn row_form_feasible(f: &RowForm, x: &[f64], tol: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2674: early implied-integer detection defaults ON (graduated with the bundle).
+    #[test]
+    fn early_implint_defaults_on_2674() {
+        if std::env::var_os("DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT").is_none() {
+            assert!(presolve_early_implint_enabled());
+        }
+    }
 
     /// Everything a presolve result carries that the driver reads, for comparisons.
     fn fingerprint(p: &Presolved) -> String {

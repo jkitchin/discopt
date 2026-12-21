@@ -25361,3 +25361,58 @@ Not shipped: a round cap tuned to one instance is the kind of fix CLAUDE.md §2 
 and HiGHS has no rule that would stop a separation that keeps raising the bound. What a
 general rule would have to weigh is root bound against the cost of every LP after it.
 
+
+**Retracted: no cut-loop cost rule is needed (2026-12-21).** The paragraph above ends on
+a rule that would weigh root bound against later LP cost. Measured after merging main
+(`67c5bdd`, which brought #2705's synthetic refactorization clock and the NS projection
+basis): with the bundle below, edgecross20-040 certifies in 20.4 s at 134 nodes in 3 of
+3 runs (deterministic), with all 38 root rounds (bound 1 -> 29.5, cut rows 16,230 ->
+19,487 nonzeros). Without `DISCOPT_HIGHS_RENS_INTEGRAL_RATE` and
+`DISCOPT_HIGHS_DIVE_OBJ_LIMIT` it takes 46 s at 241 nodes. The root LP's cost no longer
+decides the instance, so the rule was not built.
+
+**The #2674 HiGHS-stack bundle graduates (2026-12-21).** Thirteen default-OFF gates, each
+a port of a HiGHS default or a prerequisite of one, toggled together:
+`DISCOPT_HIGHS_LP_OBJ_BOUND`, `DISCOPT_MILP_SYM_IMPLIED_INT`, `DISCOPT_MILP_ORBITOPE`,
+`DISCOPT_LP_DUAL_DSE_CARRY`, `DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF`,
+`DISCOPT_MILP_ROOT_SEPA_CAP`, `DISCOPT_HIGHS_SEARCH_SEPA`,
+`DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT`, `DISCOPT_HIGHS_NODE_BASIS`,
+`DISCOPT_HIGHS_SYM_SB_CHILDREN`, `DISCOPT_MILP_SYM_ORBITAL_CLOSURE`,
+`DISCOPT_HIGHS_RENS_INTEGRAL_RATE`, `DISCOPT_HIGHS_DIVE_OBJ_LIMIT`. With the orbitope on,
+the default-ON orbital and orbitopal fixing stand aside for it (as they already did for
+an explicit `DISCOPT_MILP_ORBITOPE=1`), so a seeded search runs without symmetry handling
+unless `DISCOPT_MILP_ORBITOPE=0`; that is the configuration measured.
+
+Panels, all on `67c5bdd` plus the flips, arms interleaved, fresh process per solve:
+
+- MIPLIB-38 + M (62 instances), `d2_flag_panel.py --time-limit 20 --jobs 2`, two
+  single-rep runs, then `--permute --reps 7` on every row bar 1b flagged and every open
+  row, rescored with `--merge`. Bar 1 clean in both runs (124 checks each). The single
+  reps flag only `gsvm2rl3` (OFF certified, ON not); over 7 orderings OFF certifies it 1
+  time, ON 3. Its leave-one-out on the original ordering points at
+  `DISCOPT_HIGHS_LP_OBJ_BOUND`, and that flag alone, over 5 orderings, gives OFF 2 and ON
+  1: an order-sensitive instance, not a defect of the port (every one of its 1,193
+  objective-bound exits was proved by the safe bound). Rescored: solved 57 = 57 and
+  56 = 56 outside the coin-flip rows (61 = 61 and 66 -> 67 with them), nodes over the
+  both-certified rows 34,549 -> 22,683 and 26,686 -> 21,058, no dual or incumbent loss,
+  median primal gap 0.044 -> 0.026 and 0.035 -> 0.018. `neos-911970` is coin-flip: OFF
+  certified it in 2 of 7 orderings, ON 0, with bounds within 2 % either way. Fired
+  (second run, ON > 0, OFF 0): `NodeLpObjBoundProved`, `HighsNodeBasisRecovered`,
+  `RootSepaCapApplied`, `SubMipRootCutoff`. (`DualDseCarryStores` also counts the
+  default-ON dive carry, so it is not a proof.) The first run's `--fired '.'` matched no
+  counter (the pattern must match a whole name), which is why the second run exists.
+- MINLP corpus, `flag_onoff_corpus_panel.py --time-limit 30 --jobs 2`, 74 in-repo `.nl`
+  plus 15 #2674 instances, oracle `minlplib.solu`. Rust engine
+  (`DISCOPT_LP_ENGINE=rust`): 0 problems, 174 incumbent checks, certified 66 -> 70
+  (chimera_mis-01, edgecross10-050, edgecross20-040, graphpart_clique-30 gained, none
+  lost), wall geomean ON/OFF 0.911 over the 66 both-certified; graphpart_clique-40/50/60
+  bounds 82/21/0 -> 408/540/482 (HiGHS: 585/403/597). Default engine: 0 problems, 172
+  checks, 72 -> 72, wall geomean 0.995.
+
+Graduated: cert-clean and not harmful on every population, and the members are faithful
+ports of HiGHS defaults (bar 2). With the flips and no `DISCOPT_*` variable but
+`DISCOPT_LP_ENGINE=rust`, the #2674 instances at 30 s: edgecross20-040 20.1 s,
+chimera_mis-01 16.2 s, chimera_mis-02 15.4 s, edgecross10-050 27.0 s,
+graphpart_clique-30 19.1 s, maxcsp-geo50-20-d4-75-36 28.4 s, all certified;
+graphpart_3pm-0344-0344 (bound -56, optimum -48) and tls5 (bound 3.5, optimum 10.3) are
+not.

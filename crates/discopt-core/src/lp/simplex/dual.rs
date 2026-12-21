@@ -720,7 +720,8 @@ fn dual_dse_exact_start_env() -> Option<bool> {
 /// only after the matrix changes. The weights ride on the returned optimal `Basis`
 /// (`Basis::dse`), so a warm start reuses them exactly when the basis it is handed came
 /// from that solve: a child warm-started from its parent's basis, a strong-branching
-/// probe or re-solve from the node's basis. Default OFF; `=1` opts in, garbage is
+/// probe or re-solve from the node's basis. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 186);
+/// `=0` opts out. Garbage is
 /// refused. See `DseCarry`.
 ///
 /// Deterministic since #2674: the weights used to live in a thread-local cache, so a
@@ -734,7 +735,7 @@ fn dual_dse_exact_start_env() -> Option<bool> {
 pub(super) fn dual_dse_carry_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE_CARRY") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
@@ -5351,6 +5352,15 @@ mod tests {
     }
     use super::super::primal::solve_lp;
     use super::*;
+
+    /// #2674: the DSE weight carry defaults ON (graduated with the #2674 bundle).
+    #[test]
+    fn dse_carry_defaults_on_2674() {
+        if std::env::var_os("DISCOPT_LP_DUAL_DSE_CARRY").is_none() {
+            assert!(dual_dse_carry_enabled());
+            assert!(SimplexOptions::default().dual_dse_carry);
+        }
+    }
 
     fn opts() -> SimplexOptions {
         SimplexOptions::default()

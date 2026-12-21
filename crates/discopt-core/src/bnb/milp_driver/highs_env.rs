@@ -769,16 +769,15 @@ pub(super) fn node_iteration_limit(
 /// diverging node HiGHS's round adds 3 rows and raises the bound by 3,762 while
 /// discopt's adds 1 row and 164; downstream discopt is weaker on 1,349 of 1,727 boxes.
 ///
-/// Default OFF: its 2026-11-26 §5 panel (MIPLIB-38 + M, 2,000 nodes) was bar-1 clean
-/// with -35 % nodes over the both-certified rows, but lost bell5's certificate at the
-/// node cap (one draw; four permutations all favour the flag) and failed bars 2a/2e.
-/// It graduates as a member of `DISCOPT_HIGHS_CONFIG` on a passing re-panel; the row
-/// is in `docs/dev/flag-retirement-audit.md`.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out. Its 2026-11-26 §5 panel alone (MIPLIB-38 + M,
+/// 2,000 nodes) was bar-1 clean with -35 % nodes over the both-certified rows, but
+/// lost bell5's certificate at the node cap and failed bars 2a/2e; the #2674 bundle
+/// it graduated with passed both bars. The row is in `docs/dev/flag-retirement-audit.md`.
 ///
 /// [`RootSeparation::begin_search`]: crate::lp::highs_cutgen::bridge::RootSeparation::begin_search
 pub(super) fn search_sepa_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_SEARCH_SEPA") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
@@ -1336,11 +1335,11 @@ const NODE_BASIS_CAP: usize = 4096;
 /// `DISCOPT_HIGHS_NODE_BASIS`: HiGHS's node basis storage in the HiGHS-design search
 /// (`NodeData::nodeBasis`): a node reached by a backtrack or a queue pick starts its LP
 /// from its parent's optimal basis, not from the last LP solved. Changes the pivot path
-/// only (every node LP is still solved to its own optimum). Default OFF until its
-/// panel; `=1` turns it on.
+/// only (every node LP is still solved to its own optimum). Default ON since 2026-12-21
+/// (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out.
 fn node_basis_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_NODE_BASIS") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
@@ -1358,7 +1357,7 @@ fn node_basis_enabled() -> bool {
 /// the exported duals ([`super::node_lp`]); a bound that does not clear the cutoff
 /// re-solves the LP without the limit. Changes the pivot work and what a pruned node
 /// leaves behind (no LP objective, point or basis), never which nodes the cutoff
-/// prunes. Default OFF until its panel; `=1` turns it on.
+/// prunes. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out.
 fn lp_obj_bound_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_LP_OBJ_BOUND.with(|f| f.get()) {
@@ -1366,7 +1365,7 @@ fn lp_obj_bound_enabled() -> bool {
     }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_LP_OBJ_BOUND") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
@@ -1387,10 +1386,11 @@ fn lp_obj_bound_offset(lim: f64) -> f64 {
 /// orbitopal and dynamic lex fixing, whichever are on) in each strong-branching child,
 /// over the node's path plus the child's branching, as HiGHS's `strongBranch` calls
 /// `orbitalFixing` / `propagateOrbitopes`. Bound-changing: the child LP, its score and
-/// what it proves change. Default OFF until its panel; `=1` turns it on.
+/// what it proves change.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out.
 fn sym_sb_children_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_SYM_SB_CHILDREN") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => {
             match v.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => true,
@@ -5167,4 +5167,30 @@ fn sym_root_symmetrize_enabled() -> bool {
             other => panic!("DISCOPT_MILP_SYM_ROOT_SYMMETRIZE={other:?} is not 1 or 0"),
         },
     })
+}
+
+#[cfg(test)]
+mod bundle_2674_tests {
+    use super::*;
+
+    /// #2674: the HiGHS search components of the graduated bundle default ON (an
+    /// unset variable), each with its `=0` opt-out still parsed.
+    #[test]
+    fn highs_search_bundle_defaults_on_2674() {
+        let gates: [(&str, fn() -> bool); 4] = [
+            ("DISCOPT_HIGHS_LP_OBJ_BOUND", lp_obj_bound_enabled),
+            ("DISCOPT_HIGHS_SEARCH_SEPA", search_sepa_enabled),
+            ("DISCOPT_HIGHS_NODE_BASIS", node_basis_enabled),
+            ("DISCOPT_HIGHS_SYM_SB_CHILDREN", sym_sb_children_enabled),
+        ];
+        let mut checked = 0;
+        for (name, gate) in gates {
+            if std::env::var_os(name).is_none() {
+                assert!(gate(), "{name} must default ON");
+                checked += 1;
+            }
+        }
+        // CI and a plain `cargo test` set none of them.
+        assert!(checked > 0, "every gate was overridden by the environment");
+    }
 }

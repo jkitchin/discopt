@@ -4191,17 +4191,16 @@ fn root_gap_exit_enabled() -> bool {
 /// loop ran to the caller's `cut_rounds` (150): on `chimera_mis-01` the root added
 /// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
 /// at its cap of 87, reaching the same bound (-489) at round 87.
-/// Kept default OFF as a documented opt-in: its §5 panel (MIPLIB-38, 3 reps, 20 s,
-/// 2026-12-20, performance-plan section 180) was cert-clean but harmful, certified
-/// 102 -> 96 with `enlight_hard` and `gsvm2rl3` lost in every rep (bound 37 -> 28 and
-/// 0.337 -> 0.231 at 20 s). Our rounds close less per round than HiGHS's, so HiGHS's
-/// round count stops ours short; on chimera_mis-01 (Rust engine) it is decisive the
-/// other way (3 nodes vs unsolved at 120 s). What would make it the default: a re-run
-/// of the same panel passing both bars once per-round separation strength matches
-/// HiGHS's. Garbage is refused.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan
+/// section 186); `=0` opts out, garbage is refused. Alone, its 2026-12-20 §5 panel
+/// (MIPLIB-38, 3 reps, 20 s, section 180) was cert-clean but harmful, `enlight_hard`
+/// and `gsvm2rl3` lost in every rep. On the bundle panel `enlight_hard` certified in
+/// both arms, and `gsvm2rl3` proved order-sensitive (OFF certified 1 of 7 row/column
+/// orderings, the bundle 3 of 7); on chimera_mis-01 (Rust engine) the cap is decisive
+/// (3 nodes vs unsolved at 120 s).
 fn root_sepa_cap_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_ROOT_SEPA_CAP") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_MILP_ROOT_SEPA_CAP", &v),
     }
 }
@@ -4862,7 +4861,8 @@ fn fixed_share(cols: &[usize], l: &[f64], u: &[f64]) -> f64 {
 /// its sub-MIP presolved to 875 columns and ran 8 nodes and 3,588 LP iterations (3.3 s).
 /// HiGHS's own presolve on our sub-MIP input leaves the same 875 (measured), so the gap
 /// is the dive's stopping point, not presolve. Primal only: the rate decides when a dive
-/// stops and hands over its sub-MIP. Default OFF pending its panel; garbage is refused.
+/// stops and hands over its sub-MIP.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out. Garbage is refused.
 fn rens_integral_rate_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = RENS_INTEGRAL_RATE_TEST.with(|c| c.get()) {
@@ -4870,7 +4870,7 @@ fn rens_integral_rate_enabled() -> bool {
     }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_RENS_INTEGRAL_RATE") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_HIGHS_RENS_INTEGRAL_RATE", &v),
     })
 }
@@ -6553,8 +6553,8 @@ thread_local! {
 /// and four nested RENS (~1.4 s). The root LP is a relaxation of the sub-MIP (its box,
 /// valid cuts), so nothing below the cutoff is lost; a sub-MIP issues no certificate,
 /// and its caller already reads "nothing below the cutoff" as infeasible
-/// ([`rens_limit_infeasible`]). Never consulted outside a sub-MIP. Default OFF pending
-/// the panel; garbage is refused.
+/// ([`rens_limit_infeasible`]). Never consulted outside a sub-MIP. Default ON since 2026-12-21
+/// (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out. Garbage is refused.
 fn sub_mip_root_cutoff_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = SUBMIP_ROOT_CUTOFF_TEST.with(|c| c.get()) {
@@ -6562,7 +6562,7 @@ fn sub_mip_root_cutoff_enabled() -> bool {
     }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF", &v),
     })
 }
@@ -6571,8 +6571,8 @@ fn sub_mip_root_cutoff_enabled() -> bool {
 /// caller's objective limit (the cutoff on the objective lattice), and a dive node
 /// whose LP passes it is treated as infeasible and backtracked, as HiGHS's dive
 /// evaluates its nodes under `setObjectiveLimit(upper_limit)` and prunes them. Ours
-/// solved every dive LP to optimality. Primal only: a dive changes no bound. Default
-/// OFF pending the panel; garbage is refused.
+/// solved every dive LP to optimality. Primal only: a dive changes no bound. Default ON since 2026-12-21
+/// (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out. Garbage is refused.
 fn dive_obj_limit_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = DIVE_OBJ_LIMIT_TEST.with(|c| c.get()) {
@@ -6580,7 +6580,7 @@ fn dive_obj_limit_enabled() -> bool {
     }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_DIVE_OBJ_LIMIT") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_HIGHS_DIVE_OBJ_LIMIT", &v),
     })
 }
@@ -6775,6 +6775,10 @@ thread_local! {
 /// masters that pass seeds also install hooks, which keep symmetry off), so no panel
 /// can measure it yet. What would change it: a population where seeded searches
 /// without hooks occur, and a panel there.
+/// Since `DISCOPT_MILP_ORBITOPE` became the default (2026-12-21, #2674), the in-tree
+/// methods stand aside for it and it refuses seeds, so a seeded search runs without
+/// symmetry handling unless `DISCOPT_MILP_ORBITOPE=0`; that is the configuration the
+/// #2674 bundle panel measured.
 pub(super) fn sym_seeded_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = SYM_SEEDED_TEST.with(|c| c.get()) {
@@ -23251,7 +23255,33 @@ mod tests {
     /// `DISCOPT_HIGHS_RENS_INTEGRAL_RATE` (#2674): the dive's fixing rate counts
     /// implied-integer columns, fixed by propagation, over every integral column unfixed
     /// at the start, as HiGHS's `HeuristicNeighbourhood` does; the integer-only count
-    /// (the default) reads the same domain as a much lower rate.
+    /// (`=0`) reads the same domain as a much lower rate.
+    /// #2674: the driver members of the graduated bundle default ON (an unset variable,
+    /// no test override).
+    #[test]
+    fn driver_bundle_defaults_on_2674() {
+        let gates: [(&str, fn() -> bool); 4] = [
+            (
+                "DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF",
+                sub_mip_root_cutoff_enabled,
+            ),
+            ("DISCOPT_MILP_ROOT_SEPA_CAP", root_sepa_cap_enabled),
+            (
+                "DISCOPT_HIGHS_RENS_INTEGRAL_RATE",
+                rens_integral_rate_enabled,
+            ),
+            ("DISCOPT_HIGHS_DIVE_OBJ_LIMIT", dive_obj_limit_enabled),
+        ];
+        let mut checked = 0;
+        for (name, gate) in gates {
+            if std::env::var_os(name).is_none() {
+                assert!(gate(), "{name} must default ON");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "every gate was overridden by the environment");
+    }
+
     #[test]
     fn dive_fixing_rate_counts_implied_integers_2674() {
         // Columns 0-1 integer, 2-5 implied integer, 6 continuous; 0 fixed globally.
@@ -23270,8 +23300,9 @@ mod tests {
         assert_eq!(fixed_share(&[], &l, &u), 0.0);
         RENS_INTEGRAL_RATE_TEST.with(|c| c.set(Some(true)));
         assert!(rens_integral_rate_enabled());
+        RENS_INTEGRAL_RATE_TEST.with(|c| c.set(Some(false)));
+        assert!(!rens_integral_rate_enabled());
         RENS_INTEGRAL_RATE_TEST.with(|c| c.set(None));
-        assert!(!rens_integral_rate_enabled(), "default OFF");
     }
 
     /// `DISCOPT_HIGHS_HEUR_TIME_CHARGE` (#2674): heuristic seconds become search LP
@@ -26564,6 +26595,9 @@ mod root_cut_budget_tests {
         assert!(seed_obj > full.obj + 1.0, "the seed must be strictly worse");
         // (flag, inside a restart with DISCOPT_HIGHS_RESTART_INCUMBENT): the restart
         // seed keeps symmetry without the flag, as HiGHS's does.
+        // The static orbitope (default ON since #2674) refuses a seed and the in-tree
+        // methods stand aside for it, so pin it off: this test is about the in-tree path.
+        crate::bnb::milp_symmetry::ORBITOPE_TEST.with(|c| c.set(Some(false)));
         for (flag, restart) in [(false, false), (true, false), (false, true)] {
             let on = flag || restart;
             super::SYM_SEEDED_TEST.with(|c| c.set(Some(flag)));
@@ -26594,6 +26628,7 @@ mod root_cut_budget_tests {
                 assert_eq!(g, 0, "the default (flag off) changed");
             }
         }
+        crate::bnb::milp_symmetry::ORBITOPE_TEST.with(|c| c.set(None));
         crate::profile::set_enabled(false);
     }
 
