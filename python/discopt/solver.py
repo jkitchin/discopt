@@ -5313,7 +5313,14 @@ def _try_native_spatial_kernel(
             float(initial_incumbent) + off,
             _probe_root_bound + off,
             gap_tolerance,
-            _native_kernel_abs_tol(gap_tolerance, abs_gap_tolerance),
+            # #2731: the search's own rule. Under the documented criterion the
+            # absolute arm is the caller's (or the default); the ``min`` mapping
+            # is the legacy opt-out's.
+            (
+                (_DEFAULT_ABS_GAP_TOL if abs_gap_tolerance is None else float(abs_gap_tolerance))
+                if _kernel_documented_gap_applies(abs_gap_tolerance)
+                else _native_kernel_abs_tol(gap_tolerance, abs_gap_tolerance)
+            ),
         )
     )
     if _cutoff_gap_closed:
@@ -11880,9 +11887,8 @@ def _kernel_documented_gap_enabled() -> bool:
     relative gap -- and still ran to its 120 s limit. ON, when the caller named no
     ``abs_gap_tolerance``, the absolute arm is lifted exactly as an explicit
     looser ``gap_tolerance`` already lifts it (#1615), which leaves the documented
-    criterion. An explicit ``abs_gap_tolerance`` at or below the default gets the
-    same criterion with its own absolute arm (#2000); a looser one keeps the #1243
-    ``min`` mapping.
+    criterion. An explicit ``abs_gap_tolerance`` gets the same criterion with its
+    own absolute arm (#2000 for a tighter one, #2731 for a looser one).
     """
     return os.environ.get("DISCOPT_KERNEL_DOCUMENTED_GAP", "1").strip().lower() not in (
         "0",
@@ -11960,8 +11966,8 @@ def _kernel_cutoff_obbt_enabled() -> bool:
 
 def _kernel_documented_gap_applies(abs_gap_tolerance: Optional[float]) -> bool:
     """Whether the kernel's absolute ``gap_tol`` arm is lifted for #1871: the gate is
-    on and the caller named no absolute tolerance, or one no looser than the
-    default ``_DEFAULT_ABS_GAP_TOL`` (#2000).
+    on, whatever absolute tolerance the caller named (#2000 for one no looser than
+    ``_DEFAULT_ABS_GAP_TOL``, #2731 for a looser one).
 
     With the arm lifted the kernel stops on the documented criterion, absolute
     ``abs_gap_tol`` OR relative ``gap_tolerance``. With no request that is
@@ -11970,12 +11976,18 @@ def _kernel_documented_gap_applies(abs_gap_tolerance: Optional[float]) -> bool:
     ``min`` mapping instead conjoined an absolute ``gap_tol = min(rel, a)``, which
     for small ``a`` switches the relative criterion off altogether: GAMS ``optca=0``
     (read as ``a = 1e-9``, see ``gams/link.py``) left cstr nt=5 at a relative gap of
-    6.6e-8 against ``optcr=1e-6`` branching until ``reslim``. A LOOSER request keeps
-    ``min``: that is the case #1243 declines and #1330 warns about.
+    6.6e-8 against ``optcr=1e-6`` branching until ``reslim``.
+
+    #2731: a LOOSER request gets the documented criterion too. It used to keep the
+    ``min`` mapping, whose conjoined absolute ceiling ``min(rel, a)`` made loosening
+    ``a`` from 1e-6 to 2e-6 cost the relative stop: a model certified in 5 nodes at
+    1e-6 ran to its node limit at 2e-6 with a relative gap of 2.45e-5 against
+    ``gap_tolerance=1e-4``, and nothing was warned in ``1e-6 < a <= gap_tolerance``.
+    The documented criterion is monotone in ``a``: for a fixed valid pair and
+    relative tolerance, loosening the absolute tolerance never turns a stop into a
+    continue. ``=0`` on the gate restores the #1243 mapping (and its #1330 warning).
     """
-    if not _kernel_documented_gap_enabled():
-        return False
-    return abs_gap_tolerance is None or float(abs_gap_tolerance) <= _DEFAULT_ABS_GAP_TOL
+    return _kernel_documented_gap_enabled()
 
 
 def _kernel_cutoff_slack_enabled() -> bool:

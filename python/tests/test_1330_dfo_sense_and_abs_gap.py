@@ -171,14 +171,19 @@ def _native_scope_model(name="i1330_native"):
 
 
 @pytest.mark.correctness
-def test_native_spatial_kernel_declares_an_abs_gap_it_declines_to_loosen():
+@pytest.mark.parametrize("documented", ["1", "0"])
+def test_native_spatial_kernel_declares_an_abs_gap_it_declines_to_loosen(documented, monkeypatch):
     """``min(gap_tolerance, abs_gap_tolerance)`` drops a looser absolute arm.
 
-    Declining to loosen is the sound direction and stays. What must not stay is
-    the silence: the caller asked for 1e6 and got the 1e-4 default, exploring
-    exactly as many nodes as with no tolerance at all.
+    Under the legacy ``DISCOPT_KERNEL_DOCUMENTED_GAP=0`` mapping the kernel declines
+    to loosen, and must say so: the caller asked for 1e6 and got the 1e-4 default,
+    exploring exactly as many nodes as with no tolerance at all. With the
+    documented criterion (the default; #2731 extends it to looser requests) the
+    looser arm is honoured, so nothing is declined and nothing is warned.
     """
     import discopt.solver as solver_mod
+
+    monkeypatch.setenv("DISCOPT_KERNEL_DOCUMENTED_GAP", documented)
 
     used_native = []
     original = solver_mod._try_native_spatial_kernel
@@ -210,7 +215,10 @@ def test_native_spatial_kernel_declares_an_abs_gap_it_declines_to_loosen():
     assert used_native and all(used_native), (
         "the model must reach the native kernel or this test proves nothing"
     )
-    assert loose, "a LOOSER abs_gap_tolerance was dropped silently"
+    if documented == "0":
+        assert loose, "a LOOSER abs_gap_tolerance was dropped silently"
+    else:
+        assert not loose, "the documented criterion honours a LOOSER request (#2731)"
     assert not tight, "a TIGHTER abs_gap_tolerance is honoured, so it must not warn"
     assert not unset, "an unset abs_gap_tolerance must not warn"
 
