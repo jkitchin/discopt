@@ -1496,16 +1496,16 @@ fn parse_lp_presolve(raw: &str) -> Result<bool, String> {
 /// LP the same way.
 pub fn lp_presolve_farkas_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("DISCOPT_LP_PRESOLVE_FARKAS").unwrap_or_default();
-        match raw.trim() {
-            "" | "1" => true,
+    *ON.get_or_init(|| match std::env::var("DISCOPT_LP_PRESOLVE_FARKAS") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "1" => true,
             "0" => false,
             other => panic!(
                 "DISCOPT_LP_PRESOLVE_FARKAS={other:?} is not recognized; use 1 / unset (map \
                  the reduced LP's Farkas ray back) or 0 (discard the reduced verdict)"
             ),
-        }
+        },
     })
 }
 

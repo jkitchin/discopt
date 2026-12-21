@@ -25182,3 +25182,92 @@ both arms at 60 s (a time-limit edge cutting both ways on the mik pair, not a bo
 clock cannot reach). Bar 2: neutral-to-helpful on MILP, a 0.883 wall geomean on the LP
 relaxations, and a faithful port of HiGHS's default rule. Graduated default ON; `=0`
 restores the fixed interval.
+
+## 186. #2722: proving LP infeasibility on the Rust engine; the exact certificate's cost (2026-12-20)
+
+**The issue.** On the INF panel of `lp_milp_panel.py` (HiGHS v1.15.1 `check/instances`) the
+Rust engine took 24-43x HiGHS's time to prove `vol1` and `refinery` infeasible (3.03 and
+1.65 s against 0.07 s), nearly all of it in the exact Farkas certificate (#2142's guard,
+which stays as it is). Done meant: INF total wall within HiGHS's run-to-run spread,
+geomean R/H <= 1.0, 0 incorrect, certified count unchanged, no L/M regression.
+
+### 186.1 Changes
+
+1. `DISCOPT_FARKAS_SMALL_CORRECTION` (`farkas_exact.rs`, default ON, row in the flag
+   audit): the exact open-column rung's correction `dy` is solved with threshold-Markowitz
+   rook pivots, and each orientation's seed holds only the noise-level open columns whose
+   reduced cost can select an open side. On `vol1` the legacy pivot (sparsest equation,
+   first entry) turned a correction right-hand side of `4e-11` into `|dy|` of `5e7` to
+   `1e19`, and 29 of 32 exact attempts were refuted.
+2. The Markowitz pivot keeps its column statistics incrementally (`Markowitz::pick`;
+   every test solve replays each pick against the recomputing reference, which stays as
+   `pivot_markowitz` under `cfg(test)`). The recomputing form had made `cplex1`'s one
+   exact solve 28 -> 137 ms (3,005 pivots, 120 ms of it choosing them); now 23 ms. The
+   elimination visits only the equations holding the pivot's unknown.
+3. `DISCOPT_LP_PRESOLVE_FARKAS` (`lp_presolve.rs`, default ON): the pure-LP route's
+   reduced LP is solved under `ExactFarkasNotNeeded`; an infeasible (or uncertified)
+   candidate ray is postsolved to the given LP (`LpPresolved::postsolve_farkas`: the dual
+   postsolve with `c = 0`, each singleton or doubleton rule choosing its side by which
+   bound the ray uses) and decided there by `farkas_ray_certifies_cols`, the gate of every
+   infeasible verdict. A candidate far from a certificate (`ray_score`) gets one re-solve
+   of the reduced LP with the exact rung on. The first attempt also runs under
+   `NoColdFallback` (`dual.rs`): a dual breakdown returns no answer instead of a cold
+   primal rescue, and the reduced LP is re-solved as before the scope. Only the pure-LP
+   binding calls this route; no MILP or MINLP search reaches it.
+
+### 186.2 Measurements
+
+Fresh process per solve (`DISCOPT_LP_ENGINE=rust`, 3 reps, median), merged tree `9e71a07`,
+flag ON vs OFF: `vol1` 0.115 vs 0.161 s, `refinery` 0.102 vs 0.123 s, `cplex1` 0.177 vs
+0.180 s; `infeasible-mip1` 0.62 s both.
+
+Acceptance panel, the issue's protocol (`--panel L --panel M --panel INF --arms R,H
+--rounds 3 --time-limit 20`, 390 runs, `9e71a07`, load about 2 on 4 cores):
+
+| panel | certified R / H | total wall R / H (s) | per-round totals R | geomean R/H |
+|---|---|---|---|---|
+| L | 75 / 75 | 5.33 / 5.14 | 5.27, 5.38, 5.35 | 0.984 |
+| M | 72 / 72 | 12.77 / 11.87 | 12.81, 12.82, 12.80 | 0.934 |
+| INF | 45 / 45 | 2.13 / 1.90 | 2.11, 2.11, 2.13 | **0.965** |
+
+`incorrect_count = 0`. INF per instance, R vs H: `vol1` 0.103 vs 0.112, `refinery` 0.097 vs
+0.105, `cplex1` 0.174 vs 0.187, `infeasible-mip1` 0.627 vs 0.157, `gas11` 0.182 vs 0.098.
+
+**Section 5 panels for `DISCOPT_LP_PRESOLVE_FARKAS`** (OFF vs ON, `9e71a07`): L/M/INF on the
+Rust route, 65 x 3 rounds: statuses, node counts and certification identical on every run,
+0 incorrect, certified 192 = 192. In-repo corpus (74 `.nl`, 20 s): 0 problems, certified 60 = 60,
+142 incumbent feasibility checks.
+
+### 186.3 What is left, and why
+
+The INF total is 0.23 s over HiGHS, and two instances account for it:
+
+- `infeasible-mip1` (+0.47 s) is a MILP. Its time is the root cut loop: about 143 rounds
+  in each of the reduced and the original solve (the reduced solve's infeasible verdict is
+  never trusted, the fac2 rule in `solve_presolved`). The bound rises a little every round,
+  so HiGHS's stall rule (ported literally) never fires. HiGHS without presolve stops at
+  its first-root cap (6 rounds here) and closes the root in one node. Our port of that cap
+  (`DISCOPT_MILP_ROOT_SEPA_CAP`) takes the instance to 0.14 s, but its panel lost two
+  certified MIPLIB-38 instances (`enlight_hard`, `gsvm2rl3`; `enlight8` 81 -> 3073 nodes), so
+  it stays OFF. It needs #2700's tree work. Each round is about 5.6M instructions on 22
+  columns, spread over the ported separators (callgrind: no hotspot above 4 %), so a
+  per-round speed-up of the needed 2-3x is not there either.
+- `gas11` (+0.08 s, unbounded) came in with #2705's synthetic refactorization clock
+  (default ON on `main`): phase 1 takes 3,456 pivots with it and 846 with
+  `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK=0` (0.19 vs 0.12 s); on the tree before that merge the
+  same panel had it at 0.115 s (HiGHS 0.095).
+
+Without those two the INF totals are R 1.32 s, H 1.65 s.
+
+### 186.4 Falsified or retracted
+
+- **Retracted:** an in-process measurement during this work put `refinery` at 0.022 s.
+  `farkas_exact`'s `proved_again` slot answers a repeat check of the same system at once,
+  so warm repeat solves in one process skip the exact work. Every timing above is one
+  solve per fresh process, as the panel runs.
+- Certifying the reduced LP exactly (no `ExactFarkasNotNeeded` scope) made `refinery`
+  slower (0.233 vs 0.114 s): its reduced exact attempts are refused.
+- Mapping back the scoped solve's candidate without the float gate (`ray_score`) made `vol1`
+  slower (0.377 vs 0.26 s): its scoped candidate has margin -9.7e6 on a scale of 2.1e7, and
+  no exact correction of it certifies on either LP.
+- `DISCOPT_MILP_ROOT_SEPA_CAP` as the fix for `infeasible-mip1`: harmful on MIPLIB-38 (above).
