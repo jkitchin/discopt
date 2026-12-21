@@ -26753,3 +26753,55 @@ passes at every commit before the bundle graduation, and fails from it on with
 `DISCOPT_MILP_ROOT_SEPA_CAP` alone (or other flags) on, so the flags exposed a route rather
 than causing the defect. The tls5 deterministic replay (400 nodes) is unchanged: 399
 nodes, 53,579 iterations, obj 10.8; the refusal fires once there, in a sub-MIP.
+
+## 197. #2674: root separation is not the enlight/tls5 gap (falsified, 2026-12-21)
+
+Section 196 named root separation, which diverges from HiGHS's in both directions, as the
+next place to look for enlight and tls5. Measured, it is not a defect. Retracted.
+
+**Hypothesis.** Our root cut loop is systematically weaker than HiGHS's on enlight (and is
+what makes the degeneracy port lose `enlight_hard`). Kill criterion: the root bound after
+separation is not lower than HiGHS's across row/column permutations.
+
+**Root bound across permutations.** `enlight8` and 4 permutations, HiGHS 1.16 source build
+(`threads=1`) against the Rust engine through `lp_milp_panel.worker`
+(`DISCOPT_LP_ENGINE=rust`). Both run 27 separation rounds (the round cap matches). Bound
+after 26 rounds, ours against HiGHS: p0 9.60 / 9.87, p1 7.98 / about 9.9, p2 9.93 / about
+9.6, p3 9.26 / about 10.2, p4 9.80 / about 8.4. Ours is higher on 2 of 5. The paths split
+before any cut: the first root LP lands on a different optimal vertex (5 of 128 columns
+differ, same objective 1.0), and the cut generators replay bit-identically from a given
+point (section 196), so the divergence is LP vertex choice, not a separator defect.
+
+**Where enlight's nodes go.** HiGHS finds the optimum 27 at node 0, 9, 120, 14 and 623 over
+the five orderings and needs 109 to 710 nodes in all; ours needs 361 to 1,410 (geomean 773
+against HiGHS's about 280), ahead of HiGHS on p2 and p4. The family is chaotic: seeded with
+the optimum, HiGHS proves `enlight8` p0 in 400 nodes with presolve and in 11 without. On
+the identical LP (presolve off, no root separation, optimum seeded) HiGHS needs 1,191 nodes
+and ours 1,249 with `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET=1` and
+`DISCOPT_HIGHS_SB_DEGENERACY_KKT=1` (1,901 with both off). With HiGHS's branching rules our
+search is at HiGHS's tree size; the gap on enlight is path divergence from the root, not
+a component.
+
+**What the strong-branching traces show.** By default, strong branching on `enlight8` p0
+stops after depth 3 (5,441 SB iterations in all; HiGHS 17,438, still probing at depth 13),
+and 1,400 of 1,676 candidate selections end on a candidate already marked reliable (HiGHS
+135 of 1,468). The cause is the reliable-at-node marks, which HiGHS clears at each dive
+(#2445, `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET`, default OFF since #2448). With the reset and
+the KKT measure on, our SB statistics match HiGHS's (1,301 probe observations against
+1,200; 19,755 SB iterations against 17,438), but on the full pipeline `enlight8` p0 then
+takes 5,143 nodes: the more faithful branching amplifies the root divergence there rather
+than closing it. On tls5 the reset doubles SB iterations (25k to 59k) for the same ~3,100
+nodes and costs wall (57 to 78 s, capture replay); it stays OFF.
+
+**enlight_hard with the KKT measure, 60 s, 5 orderings.** Wall OFF / ON: 15.7 / 25.2, 46.7 /
+45.0, 35.6 / 30.0, 34.5 / >60 (time limit), 20.6 / 38.3; geomean 28 s against at least
+38 s. A real cost on this family, so the flag stays OFF under section 5 bar 1 until the
+owner decides; HiGHS's geomean is about 15 s.
+
+**tls5 on the issue's route** (`Model.solve` of `tls5.nl`, 120 s, interleaved, 4 reps,
+load 1.1 to 1.5): HiGHS route 2,991 nodes, 33.5 / 29.3 / 27.9 / 32.7 s (mean 30.9); Rust
+with the KKT measure 2,248 nodes, 34.3 / 34.6 / 35.1 / 41.0 s (mean 36.2); Rust default
+3,263 nodes, 48.8 / 44.6 / 48.1 / 55.1 s (mean 49.2). With the port our tree is 25 %
+smaller than HiGHS's and our time per node is about 1.6x (16 ms against 10 ms). The HiGHS
+route itself is at the 30 s edge on this machine. What remains on tls5 is per-node cost
+(plus the KKT decision), not root separation.
