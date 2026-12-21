@@ -661,6 +661,9 @@ impl HighsEval {
             };
         }
         if cur.decision.col == -1 {
+            self.hinted_branching(&mut cur);
+        }
+        if cur.decision.col == -1 {
             self.fallback_branching(ctx, pc, &mut cur, bc);
         }
         if cur.decision.col == -1 {
@@ -761,6 +764,33 @@ impl HighsEval {
 
     /// The fallback of `branchImpl` when no candidate came out of selection (the LP
     /// has no trusted fractional point): any unfixed integer column by score.
+    /// #2163/#2774: a node handed back open on a near-integral vertex
+    /// ([`NodeLpVerdict::SnapRefused`]) carries the column whose rounding moved; no
+    /// column is fractional past `feastol`, so split that one at its LP value
+    /// (`x_j <= floor`, `x_j >= ceil`). Only a value strictly inside the column's
+    /// current domain is split, so both children shrink it; otherwise nothing is
+    /// decided and HiGHS's fallback rule picks a column.
+    fn hinted_branching(&mut self, cur: &mut NodeData) {
+        let (Some(j), Some(x)) = (self.branch_hint, self.point.as_ref()) else {
+            return;
+        };
+        let Some(&xj) = x.get(j) else { return };
+        let (lo, hi) = (self.dom.col_lower[j], self.dom.col_upper[j]);
+        if !(xj > lo && xj < hi) || xj == xj.floor() {
+            return;
+        }
+        let v = xj.ceil();
+        // As the fallback does: `branching_point == val` keeps a split on a value
+        // within `feastol` of an integer out of the pseudocosts (its distance is
+        // ~1e-6, so the per-unit cost would be meaningless).
+        cur.branching_point = v;
+        cur.decision = QDomainChange {
+            col: j as i32,
+            upper: false,
+            val: v,
+        };
+    }
+
     fn fallback_branching(
         &mut self,
         ctx: &NodeCtx<'_>,

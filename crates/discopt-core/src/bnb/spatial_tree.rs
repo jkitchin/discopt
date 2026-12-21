@@ -1176,10 +1176,38 @@ pub fn solve_spatial_tree_lns(
     spec: &SpatialKernelSpec,
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    observer: Option<&mut NodeObserver<'_>>,
+    lns_hook: Option<&mut LnsHook<'_>>,
+) -> SpatialTreeResult {
+    solve_spatial_tree_proved(spec, config, opts, hook, value_fn, observer, lns_hook, None)
+}
+
+/// A caller's exact emptiness proof for a node box (#2773), handed every column of
+/// the spec (`n_cols` each; the caller maps them to its model's columns): `true`
+/// only when no point of the caller's model lies in `[lo, hi]`, proved -- not when
+/// the caller merely failed to find one. A `false` costs nothing but the call.
+pub type BoxProofFn<'a> = dyn FnMut(&[f64], &[f64]) -> bool + 'a;
+
+/// [`solve_spatial_tree_lns`] with an optional [`BoxProofFn`] (#2773), asked at a
+/// node whose LP decided nothing (`Numerical` / `IterLimit`) once every integer
+/// original column is fixed. Such a node is otherwise split on its widest continuous
+/// column until the boxes reach `min_box_width`: on #2773's `64 j + 63 x b >= 65536 +
+/// 2^-15` the box `j = 1024, b = 0` is empty by `2^-15`, below the node LP's
+/// tolerance-robust Farkas widening (#2649), and the tree bisected `x` for the whole
+/// time limit. A proved box is fathomed as empty, exactly as a verified Farkas ray
+/// fathoms one. `None` is exactly [`solve_spatial_tree_lns`].
+#[allow(clippy::too_many_arguments)]
+pub fn solve_spatial_tree_proved(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
     mut hook: Option<&mut PrimalHook<'_>>,
     mut value_fn: Option<&mut IncumbentValueFn<'_>>,
     mut observer: Option<&mut NodeObserver<'_>>,
     mut lns_hook: Option<&mut LnsHook<'_>>,
+    mut box_proof: Option<&mut BoxProofFn<'_>>,
 ) -> SpatialTreeResult {
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
@@ -1779,6 +1807,24 @@ pub fn solve_spatial_tree_lns(
                         root_status = "bounded";
                     }
                     continue;
+                }
+            }
+            // #2773: every integer column fixed, so the integer split is spent and
+            // only the continuous columns are left to split. Ask the caller for an
+            // exact emptiness proof of the box first (see `solve_spatial_tree_proved`).
+            if let Some(f) = box_proof.as_mut() {
+                let ints_fixed = (0..spec.n_orig).all(|j| !spec.integrality[j] || lo[j] == hi[j]);
+                if ints_fixed {
+                    crate::profile::incr(crate::profile::Ctr::SpatialBoxProofCalls);
+                    if f(&lo[..spec.n_cols], &hi[..spec.n_cols]) {
+                        crate::profile::incr(crate::profile::Ctr::SpatialBoxProofEmpty);
+                        if node_count == 1 {
+                            root_bound = f64::INFINITY;
+                            root_time_s = t_tree_start.elapsed().as_secs_f64();
+                            root_status = "infeasible";
+                        }
+                        continue;
+                    }
                 }
             }
             if node_count == 1 {

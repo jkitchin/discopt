@@ -16143,9 +16143,69 @@ fn node_lp_optimal_verdict(
                     };
                 }
             }
+            // #2774: the integral realisation verifies, but rounding can RAISE its
+            // cost above the node's LP bound: `j = 1 - 2^-21` within `INT_TOL` rounds
+            // to `j = 1`, whose slack the vertex did not use, and cost 0 against an LP
+            // bound of -0.03125. Closing the node on the rounded incumbent then
+            // dropped the part of the box below it, and the native search certified 0
+            // as optimal over a feasible -0.0156. When the rounded point does not
+            // close the node's own gap, offer it as an incumbent and hand the node
+            // back with a branch hint on a column the rounding moved, exactly as for
+            // a refused snap above: the node keeps its own LP bound, and the split
+            // `x_j <= floor` / `x_j >= ceil` on a value strictly inside the box is a
+            // valid cover whose domains strictly shrink.
+            if let Some(verdict) = rounded_gap_verdict(ctx, sol, full_l, full_u, bound, &zs) {
+                return verdict;
+            }
         }
     }
     NodeLpVerdict::Bound { bound, integral }
+}
+
+/// #2774: [`NodeLpVerdict::SnapRefused`] for an integral vertex whose verified
+/// rounding `zs` costs more than the node's LP `bound` by more than the solve's gap
+/// tolerance, with a branch hint on the integer column whose rounding moved furthest
+/// among those with a value strictly inside the node's box; `None` when the rounding
+/// closes the node's gap (or no such column exists, i.e. nothing to split).
+fn rounded_gap_verdict(
+    ctx: &NodeCtx<'_>,
+    sol: &crate::lp::simplex::LpSolve,
+    full_l: &[f64],
+    full_u: &[f64],
+    bound: f64,
+    zs: &[f64],
+) -> Option<NodeLpVerdict> {
+    let oc = ctx.obj_const;
+    let v = zs.iter().zip(ctx.c_w).map(|(z, c)| z * c).sum::<f64>() + oc;
+    let lb = bound + oc;
+    if !(v.is_finite() && lb.is_finite()) || v <= lb {
+        return None;
+    }
+    let opts = ctx.opts;
+    let rel = relative_gap(v, lb, opts.rel_gap_max_abs, opts.gap_obj_offset);
+    if rel <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| v - lb <= t) {
+        return None;
+    }
+    let mut col = None;
+    let mut moved = 0.0f64;
+    for j in 0..ctx.ns.min(sol.x.len()) {
+        if !ctx.is_int[j] {
+            continue;
+        }
+        let xj = sol.x[j].max(full_l[j]).min(full_u[j]);
+        let d = (zs[j] - xj).abs();
+        if xj != xj.floor() && d > moved {
+            moved = d;
+            col = Some(j);
+        }
+    }
+    let col = col?;
+    crate::profile::incr(crate::profile::Ctr::DriverIncumbentRoundedGapOpen);
+    Some(NodeLpVerdict::SnapRefused {
+        bound,
+        col,
+        incumbent: Some((zs[..ctx.ns].to_vec(), v)),
+    })
 }
 
 /// Verify a Farkas infeasibility certificate for the LP `{ A x = b, l ≤ x ≤ u }`.
@@ -17986,8 +18046,8 @@ fn parse_row_side_round(raw: &str) -> Result<bool, String> {
 
 /// HiGHS's integral-row side rounding (`HighsMipSolverData::runSetup`,
 /// `HighsMipSolverData.cpp:964-971`, HiGHS v1.15.1, MIT; see `THIRD_PARTY_NOTICES.md`):
-/// a row whose columns are all integer with integral coefficients (fractionality
-/// <= `small_matrix_value`, 1e-9) has an integer activity, so its lower side becomes
+/// a row whose columns are all integer with integral coefficients has an integer
+/// activity, so its lower side becomes
 /// `ceil(lower - feastol)` and its upper side `floor(upper + feastol)`. HiGHS applies it
 /// to the presolved model the LP is loaded from; discopt had it only in the separators'
 /// view (`lp/highs_cutgen/bridge.rs`), so its root LP was weaker (neos-555001: 910,619
@@ -18001,6 +18061,10 @@ fn parse_row_side_round(raw: &str) -> Result<bool, String> {
 /// row side it implies is no tighter than the integer, so float division cannot cut
 /// an integer point either. Rows with no slack (equalities), with more than one
 /// slack, marked relaxable (#2223) or whose rounded sides would cross are left alone.
+/// Unlike HiGHS, which accepts a coefficient within `small_matrix_value` (1e-9) of an
+/// integer, a coefficient must be exactly integral (#2775): the per-coefficient error is
+/// multiplied by the column's value, so `(1 + 2^-30) z` at `z = 8192` sits `7.6e-6` off
+/// the integer and the rounded side excluded the optimum.
 /// Returns the number of sides tightened.
 #[allow(clippy::too_many_arguments)]
 fn round_integral_row_sides(
@@ -18015,7 +18079,6 @@ fn round_integral_row_sides(
     relaxable: Option<&[bool]>,
 ) -> usize {
     const FEASTOL: f64 = 1e-6; // HiGHS mip_feasibility_tolerance
-    const EPSILON: f64 = 1e-9; // HiGHS small_matrix_value
     let mut integral = vec![true; m];
     let mut nonempty = vec![false; m];
     for (j, &int_j) in is_int.iter().enumerate().take(ns) {
@@ -18025,7 +18088,13 @@ fn round_integral_row_sides(
                 continue;
             }
             nonempty[i] = true;
-            if !int_j || (v - v.round()).abs() > EPSILON {
+            // #2775: an exactly integral coefficient only. HiGHS accepts a
+            // fractionality up to `small_matrix_value`, but the error that admits is
+            // multiplied by the column's value: `(1 + 2^-30) z` at `z = 8192` is off
+            // the integer by `7.6e-6`, past `feastol`, and the rounded side cut the
+            // optimum off. Integer coefficients on integer columns give an exactly
+            // integral activity (to 2^53), so the rounding is a valid tightening.
+            if !int_j || v != v.round() {
                 integral[i] = false;
             }
         }
@@ -18670,6 +18739,9 @@ mod tests {
         for (a, is_int, sl) in [
             (vec![2.0, 3.0], vec![true, false], 7.5),
             (vec![2.0, 0.5], vec![true, true], 7.5),
+            // #2775: within HiGHS's 1e-9 of an integer is not integral; the error
+            // scales with the column value.
+            (vec![1.0 + 2f64.powi(-30), 1.0], vec![true, true], 7.5),
             (vec![2.0, 3.0], vec![true, true], 3.0 + 5e-7),
             (vec![2.0, 3.0], vec![true, true], 8.0),
         ] {
