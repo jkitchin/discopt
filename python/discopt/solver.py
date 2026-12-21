@@ -20465,6 +20465,32 @@ def _cyipopt_installed() -> bool:
         return False
 
 
+_SOLVE_MODEL_ENTRY_T0: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "discopt_solve_model_entry_t0", default=None
+)
+
+
+def _starts_solve_model_clock(fn):
+    """Start ``solve_model``'s ``time_limit`` clock at its caller's entry (#2723).
+
+    The body anchored ``_solve_t0`` some 700 lines in, after the decorators' scopes
+    and the body's own set-up; measured 0.11 s on a 10^5-column model, every one of
+    which ran past the caller's limit. The body reads this on its first line, so a
+    nested ``solve_model`` cannot overwrite it before it is read.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        token = _SOLVE_MODEL_ENTRY_T0.set(time.perf_counter())
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _SOLVE_MODEL_ENTRY_T0.reset(token)
+
+    return wrapper
+
+
+@_starts_solve_model_clock
 @_runs_solve_result_checks
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
@@ -21031,6 +21057,9 @@ def solve_model(
     # The lift race re-enters ``solve_model`` with these, so each of its arms is
     # the same solve the caller asked for, differing only in its time limit.
     _ipx_entry_args = dict(locals())
+    # #2723: the clock ``_starts_solve_model_clock`` started at entry (read after
+    # the line above, which must capture only the arguments).
+    _solve_entry_t0 = _SOLVE_MODEL_ENTRY_T0.get()
     # --- Complementarity relations must be lowered before we solve (#1147) ---
     # This is the boundary every solve passes through, including the callers
     # that never touch ``Model.solve`` (differentiable_solve, primal_heuristics).
@@ -21192,7 +21221,8 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _solve_t0 = time.perf_counter()
+    # #2723: from ``solve_model``'s entry, so its set-up above is charged too.
+    _solve_t0 = time.perf_counter() if _solve_entry_t0 is None else _solve_entry_t0
     _ROUTE_SETUP.seconds = 0.0
 
     def _remaining_budget() -> float:
@@ -23324,10 +23354,13 @@ def solve_model(
     # with the affine-output rule; its keys map through the same
     # ``dependent_columns_for_model`` below (``SolverTuning.defined_vars``).
     if _presolve_deadline.afford("find_functionally_dependent_names"):
+        # #2723: the whole-solve (role-1) deadline only; see the detectors' docstrings.
         if _tuning().defined_vars:
-            _dependent_var_names = find_defined_variables(model)
+            _dependent_var_names = find_defined_variables(model, deadline=_role1_deadline())
         else:
-            _dependent_var_names = find_functionally_dependent_names(model)
+            _dependent_var_names = find_functionally_dependent_names(
+                model, deadline=_role1_deadline()
+            )
 
     # --- Pure-binary multilinear exact linearization (issue #187) ---
     # A polynomial objective/constraint over binary-valued variables ({0,1}

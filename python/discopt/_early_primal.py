@@ -746,7 +746,11 @@ def seed_as_result_x(seed: EarlySeed, model) -> Optional[dict]:
     k = 0
     x = seed.x
     for v in model._variables:
-        shape = v.shape
+        # ``_shape`` is the stored declared shape; ``Variable.shape`` would run the
+        # expression-shape inference on every variable.
+        shape = getattr(v, "_shape", None)
+        if shape is None:
+            shape = v.shape
         if not shape:
             # A scalar: no ``np.prod``/slice per variable (#2723, 0.11 s on
             # watercontamination0202's 106,711 scalars, after the search).

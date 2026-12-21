@@ -228,3 +228,165 @@ def test_bounds_fingerprint_equality_matches_the_per_variable_tuple():
         new_equal = _bounds_bytes(a._variables) == _bounds_bytes(b._variables)
         assert new_equal == old_equal, edit.__name__
     assert _bounds_bytes(_scalar_model()._variables) != _bounds_bytes(_mixed_model()._variables)
+
+
+# ── epilogue helpers ─────────────────────────────────────────────────────────
+
+
+def test_built_bodies_equals_the_per_row_map():
+    from discopt._evaluator_cache import built_bodies, built_body
+
+    m = dm.Model("bodies")
+    x = m.continuous("x", shape=(3,), lb=0, ub=1)
+    m.subject_to(x[0] + x[1] <= 1)
+    m.subject_to(dm.exp(x[2]) <= 2)
+    rows = list(m._constraints) + [object()]
+    got, want = built_bodies(rows), tuple(map(built_body, rows))
+    assert len(got) == len(want) == 3
+    assert all(a is b for a, b in zip(got, want))
+
+
+def _restore_state(m):
+    return [
+        (
+            v.name,
+            v.var_type,
+            id(v._lb),
+            id(v._ub),
+            v.lb.tobytes(),
+            v.ub.tobytes(),
+            None if v.__dict__.get("_raw_lb") is None else v._raw_lb.tobytes(),
+            None if v.__dict__.get("_raw_ub") is None else v._raw_ub.tobytes(),
+            dict(v._int_default_sides)
+            if isinstance(v._int_default_sides, dict)
+            else v._int_default_sides,
+            v.lb.flags.writeable,
+        )
+        for v in m._variables
+    ]
+
+
+def _restore_model():
+    m = dm.Model("restore")
+    m.continuous("c", lb=-1.5, ub=2.5)
+    m.continuous("v", shape=(2,), lb=0.0, ub=1.0)
+    m.integer("k", lb=0.5, ub=3.5)  # raw bounds recorded: written fractional
+    with pytest.warns(UserWarning, match="default integer bound"):
+        m.integer("d")  # defaulted integer sides
+    m.binary("b")
+    m.continuous("p", lb=0.25, ub=2.75)  # made INTEGER inside the scope
+    m.continuous("t", lb=0.0, ub=9.0)  # rebound inside the scope
+    m.minimize(sum(v.sum() if v.shape else v for v in m._variables))
+    return m
+
+
+def test_saved_bounds_restore_skips_only_where_the_setter_is_a_no_op():
+    """The restore leaves exactly the state the plain setters leave: the same
+    arrays (by identity), raw bounds, records and types."""
+    from discopt.modeling.core import VarType
+
+    a, b = _restore_model(), _restore_model()
+    with a.saved_bounds():
+        a._variables[5].var_type = VarType.INTEGER
+        a._variables[6].lb = 3.0
+    # The reference: the restore as it was, every setter called, then the
+    # defaulted-integer record put back.
+    saved = [(v.lb, v.ub, v._int_default_sides) for v in b._variables]
+    b._variables[5].var_type = VarType.INTEGER
+    b._variables[6].lb = 3.0
+    for v, (lb, ub, record) in zip(b._variables, saved):
+        v.lb = lb
+        v.ub = ub
+        if record or v._int_default_sides:
+            v._int_default_sides = record
+    sa, sb = _restore_state(a), _restore_state(b)
+    # Identity is per model; compare it as "same as before the scope" instead.
+    strip = [s[:2] + s[4:] for s in sa], [s[:2] + s[4:] for s in sb]
+    assert strip[0] == strip[1]
+    # The INTEGER-promoted column went through the setter and was snapped.
+    assert (a._variables[5].lb[()], a._variables[5].ub[()]) == (1.0, 2.0)
+
+
+def test_saved_bounds_restore_calls_the_setter_only_for_changed_sides(monkeypatch):
+    """The probe behind the test above: the skip happens (the setter's fast path
+    keeps identity too, so equal state alone cannot show it)."""
+    import discopt.modeling.core as core
+    from discopt.modeling.core import VarType
+
+    m = _restore_model()
+    calls = []
+    orig = core._readonly_bound
+
+    def counting(*a, **k):
+        calls.append(k.get("name"))
+        return orig(*a, **k)
+
+    with m.saved_bounds():
+        m._variables[5].var_type = VarType.INTEGER
+        m._variables[6].lb = 3.0
+        monkeypatch.setattr(core, "_readonly_bound", counting)
+    # k (raw bounds), d (defaulted record), p (type changed): both sides; t: lb.
+    assert sorted(calls) == sorted(["k", "k", "d", "d", "p", "p", "t"])
+
+
+def test_owner_stamps_the_problem_fingerprint_once(monkeypatch):
+    """The body's stamp was overwritten by the owner's after the restore; it is
+    now a placeholder, so the solve fingerprints the model once, and the result
+    still carries the fingerprint of the restored model."""
+    import discopt._evaluator_cache as EC
+    from discopt.modeling.core import _OWNER_RESTAMPS
+
+    m = dm.Model("stamp")
+    x = m.continuous("x", lb=0, ub=4)
+    y = m.integer("y", lb=0, ub=3)
+    m.minimize((x - 1.3) ** 2 + (y - 1.6) ** 2)
+    calls = []
+    orig = EC.solution_state_fingerprint
+
+    def counting(model):
+        calls.append(id(model))
+        return orig(model)
+
+    monkeypatch.setattr(EC, "solution_state_fingerprint", counting)
+    r = m.solve(time_limit=10)
+    assert r.x is not None
+    assert calls.count(id(m)) == 1
+    assert r._problem_fingerprint is not _OWNER_RESTAMPS
+    assert r._problem_fingerprint == orig(m)
+
+
+def test_a_nested_solve_of_the_owned_model_stamps_its_own():
+    """Only the owner skips the body stamp; a solve nested in it is not restamped
+    by anyone, so it computes its own."""
+    from discopt.modeling.core import _OWNER_RESTAMPS, _solve_owns_model
+
+    m = dm.Model("nested")
+    x = m.continuous("x", lb=0, ub=4)
+    m.minimize((x - 1.3) ** 2)
+    with _solve_owns_model(m) as owner:
+        assert owner
+        r = m.solve(time_limit=10)
+    assert r._problem_fingerprint is not None
+    assert r._problem_fingerprint is not _OWNER_RESTAMPS
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1, 2.5, np.float64(-0.0), np.array(3.0), True],  # scalars: the fromiter path
+        [np.array([1.0, 2.0]), 3.0, np.array([[4.0], [5.0]])],  # arrays: fallback
+        [np.array([7.0]), 8.0],  # size-1, ndim 1: numpy's DeprecationWarning path
+        [np.array(np.inf), -np.inf, np.nan, 1e-320],
+    ],
+)
+def test_flat_values_is_the_concatenation_bit_for_bit(values):
+    want = np.concatenate([np.atleast_1d(np.asarray(v, dtype=np.float64)).ravel() for v in values])
+    got = MU.flat_values(values)
+    assert got.dtype == np.float64 and got.tobytes() == want.tobytes()
+
+
+def test_flat_values_empty_and_none():
+    assert MU.flat_values([]).shape == (0,)
+    # numpy reads ``None`` as nan in both paths; the helper keeps that, not a refusal.
+    want = np.concatenate([np.atleast_1d(np.asarray(v, dtype=np.float64)) for v in (1.0, None)])
+    assert MU.flat_values([1.0, None]).tobytes() == want.tobytes()

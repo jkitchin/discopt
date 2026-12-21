@@ -59,6 +59,31 @@ def flat_column_flags(variables, predicate) -> np.ndarray:
     return np.repeat(flags, sizes)
 
 
+def flat_values(values) -> np.ndarray:
+    """Concatenate ``values`` (scalars or arrays) into one flat float64 array, each
+    raveled in order -- ``np.concatenate([np.atleast_1d(np.asarray(v, float)).ravel()
+    ...])``, bit for bit.
+
+    #2723: when every value is a scalar (a Python number or a 0-d array, what a
+    ``SolveResult.x`` over scalar variables holds) one ``fromiter`` reads them.
+    A value that is not a scalar makes ``fromiter`` raise (``ValueError``, or the
+    ``DeprecationWarning`` a size-1 array of ``ndim > 0`` converts with, raised
+    here), and the per-value concatenation runs instead.
+    """
+    import warnings
+
+    values = values if isinstance(values, (list, tuple)) else list(values)
+    if not values:
+        return np.zeros(0, dtype=np.float64)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            return np.fromiter(values, dtype=np.float64, count=len(values))
+    except (TypeError, ValueError, DeprecationWarning):
+        pass
+    return np.concatenate([np.atleast_1d(np.asarray(v, dtype=np.float64)).ravel() for v in values])
+
+
 def flat_variable_bounds(model: Model) -> tuple[np.ndarray, np.ndarray]:
     """Return flattened lower and upper bounds for all model variables.
 
