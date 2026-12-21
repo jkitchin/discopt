@@ -30,6 +30,16 @@ Every node either has an exact SCIP spelling or is refused by name
   ``base >= 0``. discopt evaluates both to NaN on a negative base, so no point
   there is feasible, and the row is exact; without it SCIP returns such points.
 
+"Exact" is algebraic, not floating-point. ``expm1``, ``log1p``, ``sinh``, ``tanh``
+and ``softplus`` are spelled with ``exp`` and ``log`` and cancel: the first four
+lose relative accuracy near ``x = 0`` (about 1e-8 relative at ``|x| = 1e-8``,
+everything below ``|x| = 1e-16``), ``softplus`` for very negative ``x``. No better
+spelling is available: the equivalent product and ratio forms were measured to
+lose the same digits, and the accurate form ``(u - 1)*x/log(u)``, ``u = exp(x)``,
+is ``0/0`` at ``x = 0``. On a model that scales such a term up, a point SCIP wrongly
+accepts is caught by the re-check below, but a point it wrongly rejects is not, so
+its reported (uncertified) bound can be past the true optimum (#2780).
+
 SCIP's optimality claim is never certified (``solver._solve_scip``): its bound is
 reported as information under ``bound_source="external_solver"``, because SCIP's
 presolve was measured certifying a bound past the true optimum of MINLPLib
