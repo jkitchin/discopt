@@ -307,6 +307,42 @@ impl MilpDebugHook for UncertifiedHook<'_> {
     }
 }
 
+/// A hook adapter for a search run on rows relaxed over a seeded incumbent's
+/// cutoff box (`DISCOPT_MILP_NOISE_RELAX_CUTOFF`, #2591): the relaxation keeps
+/// only the original's points with `c x <= cutoff`, so its dual bound is a bound
+/// on the original only once an incumbent at or below the cutoff is held
+/// (`settle_cutoff`). Until then the inner hook sees no dual bound and no gap,
+/// as under [`UncertifiedHook`] (#2749: a lazy hook vetoed the seed, the
+/// check-in carried 524288 against a true optimum of 262144, and a caller's gap
+/// test stopped the search on it).
+struct CutoffHook<'h> {
+    inner: &'h dyn MilpDebugHook,
+    /// The cutoff `U`, structural objective (`obj_const` excluded).
+    cutoff_obj: f64,
+    obj_const: f64,
+}
+
+impl MilpDebugHook for CutoffHook<'_> {
+    fn checkpoint(&self, state: &MilpDebugState<'_>) -> MilpDebugControl {
+        if cutoff_confirmed(state.incumbent, self.cutoff_obj, self.obj_const) {
+            return self.inner.checkpoint(state);
+        }
+        let masked = MilpDebugState {
+            bound: f64::NEG_INFINITY,
+            gap: f64::INFINITY,
+            batch_best_bound: None,
+            ..*state
+        };
+        self.inner.checkpoint(&masked)
+    }
+}
+
+/// Whether an incumbent objective (`obj_const` included) lies at or below the
+/// cutoff `u` (`obj_const` excluded), with the tolerance `settle_cutoff` keeps.
+fn cutoff_confirmed(incumbent: Option<f64>, u: f64, obj_const: f64) -> bool {
+    incumbent.is_some_and(|v| v.is_finite() && v - obj_const <= add_up(u, 1e-9 * u.abs().max(1.0)))
+}
+
 /// What a debug hook tells the search to do after a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MilpDebugControl {
@@ -2574,12 +2610,37 @@ fn batch_lineage(tm: &TreeManager, ids: &[NodeId]) -> Vec<NodeLineage> {
 }
 
 fn gap_closed(tm: &TreeManager, opts: &MilpOptions) -> bool {
-    let rel = if opts.rel_gap_max_abs {
-        tm.gap_max_abs()
+    let rel = if opts.gap_obj_offset == 0.0 {
+        if opts.rel_gap_max_abs {
+            tm.gap_max_abs()
+        } else {
+            tm.gap()
+        }
     } else {
-        tm.gap()
+        let (inc, lb) = tm.gap_pair();
+        if inc >= f64::INFINITY || lb <= f64::NEG_INFINITY {
+            f64::INFINITY
+        } else {
+            relative_gap(inc, lb, opts.rel_gap_max_abs, opts.gap_obj_offset)
+        }
     };
     rel <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| tm.absolute_gap() <= t)
+}
+
+/// Relative gap `(inc - lb) / denom`, clamped at zero, with the denominator taken
+/// on the objective the caller sees, `value + offset` (#2733,
+/// [`MilpOptions::gap_obj_offset`]). The difference is formed before the offset is
+/// added, so a large constant cannot cancel it. `offset = 0.0` is the historical
+/// test exactly: `max(|inc|, |lb|, 1e-10)` when `max_abs`, else `max(|inc|, 1)`.
+pub(crate) fn relative_gap(inc: f64, lb: f64, max_abs: bool, offset: f64) -> f64 {
+    let raw = inc - lb;
+    let (inc_pub, lb_pub) = (inc + offset, lb + offset);
+    let denom = if max_abs {
+        inc_pub.abs().max(lb_pub.abs()).max(1e-10)
+    } else {
+        inc_pub.abs().max(1.0)
+    };
+    (raw / denom).max(0.0)
 }
 
 /// Options for the MILP driver.
@@ -2662,6 +2723,13 @@ pub struct MilpOptions {
     /// (R4, Python-MILP-tree retirement step 6). Only the stopping test changes; no
     /// node bound does.
     pub rel_gap_max_abs: bool,
+    /// Constant added to this driver's objective to get the one the caller is
+    /// handed (#2733). It moves only the relative stopping test's denominator
+    /// ([`relative_gap`]); the absolute gap is translation-invariant and no node
+    /// bound, cutoff or incumbent value changes. `0.0` (every caller but the public
+    /// lazy-constraint route, which keeps the constant out of its master) is the
+    /// historical test exactly.
+    pub gap_obj_offset: f64,
     /// External per-node lower-bound source ([`MilpBoundHook`]); `None` = none
     /// (bound-neutral).
     pub bound_hook: Option<std::sync::Arc<dyn MilpBoundHook>>,
@@ -4190,7 +4258,14 @@ fn root_gap_exit_enabled() -> bool {
 /// loop ran to the caller's `cut_rounds` (150): on `chimera_mis-01` the root added
 /// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
 /// at its cap of 87, reaching the same bound (-489) at round 87.
-/// Default OFF until its §5 panel; garbage is refused.
+/// Default OFF; garbage is refused. Its §5 panel (#2722, 2026-12-20) measured it harmful
+/// on its own: on HiGHS's `infeasible-mip1` the cap takes the solve from 0.60 to 0.14 s
+/// (the uncapped loop runs about 143 rounds in each of the reduced and original solves,
+/// the bound rising every round so the stall rule never fires), but on MIPLIB-38 (Rust
+/// route, 20 s) it lost 2 certified instances (`enlight_hard`, `gsvm2rl3`) and took
+/// `enlight8` from 81 to 3073 nodes (1.5 -> 5.8 s). HiGHS pairs the cap with root
+/// restarts and a tree that closes `enlight8` in 247 nodes; ours needs the extra root
+/// rounds (#2700). Row in `docs/dev/flag-retirement-audit.md`.
 fn root_sepa_cap_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_ROOT_SEPA_CAP") {
         Err(_) => false,
@@ -5971,19 +6046,139 @@ fn record_fixing_outcome(rate: f64, infeasible: bool, improved: bool) {
     });
 }
 
+thread_local! {
+    /// Set by [`solve_presolved`] around a claim-mode reduced search
+    /// ([`claim_undecided_fallback_enabled`]).
+    static REDUCED_ABORT_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by [`reduced_abort_now`] when it stopped that search.
+    static REDUCED_UNRESOLVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arms [`reduced_abort_now`] for the search it encloses, restoring the previous state.
+struct ArmReducedAbort(bool);
+
+impl ArmReducedAbort {
+    fn enter(on: bool) -> Self {
+        Self(REDUCED_ABORT_ARMED.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for ArmReducedAbort {
+    fn drop(&mut self) {
+        REDUCED_ABORT_ARMED.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether an armed search stops now: it is not a sub-MIP, holds no incumbent, and has
+/// left a node unresolved (an unproven removal), so it can no longer return
+/// `Infeasible`. Records the stop for [`solve_presolved`].
+pub(super) fn reduced_abort_now(has_incumbent: bool, unresolved: bool) -> bool {
+    if has_incumbent || !unresolved || in_sub_mip() || !REDUCED_ABORT_ARMED.with(|c| c.get()) {
+        return false;
+    }
+    REDUCED_UNRESOLVED.with(|c| c.set(true));
+    true
+}
+
+/// `DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK` (#2720; default ON, `=0` opts out, garbage
+/// refused): in a solve that asked for presolve's infeasible verdict as a claim
+/// ([`MilpOptions::presolve_infeasible_claim`], the IIS probes), a reduced search that
+/// leaves a node unresolved with no incumbent stops there, and the original problem is
+/// solved instead, as every reduced infeasible verdict is outside claim mode.
+///
+/// **Why.** Such a search can no longer prove infeasibility, so the rest of it only
+/// costs time, and it ended `node_limit` with budget left (`OTHER` to the IIS engine).
+/// The engine re-solves such a probe presolve-off, but its final confirmation needs
+/// both configurations, so a set whose presolve-on solve stays undecided is never
+/// confirmed. Measured on MIPcc27 `misc05inf` (#2720): the reduced problem's node LPs
+/// are infeasible by about 2.6e-5 against coefficients of 500 and values up to 200,
+/// inside the exact Farkas test's margin (the #2142 guard), so they stay unresolved;
+/// the original rows certify the same set in 16 nodes. With the opt-out the ICB
+/// order's final confirmation failed and the answer fell back to an older checkpoint
+/// (incomplete); with it the 120 s, 4-thread entry completes (127 elements, all
+/// certified, as HiGHS).
+///
+/// **Why it is sound.** Nothing is concluded from the stopped search: the answer is the
+/// original problem's, whose verdicts are certificates.
+fn claim_undecided_fallback_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK") {
+            Err(_) => true,
+            Ok(v) => parse_switch("DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK", &v),
+        },
+    )
+}
+
+/// `DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE` (#2720; default ON, `=0` opts out, garbage refused): a
+/// heuristic sub-MIP runs inside
+/// [`crate::lp::simplex::farkas_exact::TrustFloatInfeasible`], so its LPs take a
+/// refused Farkas ray as infeasible without the exact rescue and its nodes are pruned
+/// on it, as HiGHS's sub-MIPs are. See that type for the measurement and soundness.
+fn submip_trust_lp_infeasible_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE") {
+            Err(_) => true,
+            Ok(v) => parse_switch("DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE", &v),
+        },
+    )
+}
+
 /// RAII marker for [`SUB_MIP_NEST`] around a heuristic sub-MIP solve.
-struct SubMipNest;
+struct SubMipNest {
+    /// Held for its drop (#2720).
+    _trust: Option<crate::lp::simplex::farkas_exact::TrustFloatInfeasible>,
+}
 
 impl SubMipNest {
     fn enter() -> Self {
         SUB_MIP_NEST.with(|c| c.set(c.get() + 1));
-        SubMipNest
+        // #2720: no certificate is issued here, so the LPs take their float verdicts.
+        SubMipNest {
+            _trust: submip_trust_lp_infeasible_enabled()
+                .then(crate::lp::simplex::farkas_exact::TrustFloatInfeasible::enter),
+        }
     }
 }
 
 impl Drop for SubMipNest {
     fn drop(&mut self) {
         SUB_MIP_NEST.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// Runs a node task under its spawning thread's sub-MIP state ([`SUB_MIP_NEST`] and
+/// the LP trust scope), restoring this thread's own on drop (#2720). A rayon worker
+/// waiting inside a sub-MIP's batch can steal a main-tree node task; it must not run
+/// it as a sub-MIP, least of all prune it on a float LP verdict.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+struct NestCarry {
+    nest: u32,
+    /// Held for its drop.
+    _trust: crate::lp::simplex::farkas_exact::TrustFloatCarry,
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+impl NestCarry {
+    fn state() -> (u32, u32) {
+        (
+            SUB_MIP_NEST.with(|c| c.get()),
+            crate::lp::simplex::farkas_exact::trust_float_state(),
+        )
+    }
+
+    fn enter((nest, trust): (u32, u32)) -> Self {
+        NestCarry {
+            nest: SUB_MIP_NEST.with(|c| c.replace(nest)),
+            _trust: crate::lp::simplex::farkas_exact::TrustFloatCarry::enter(trust),
+        }
+    }
+}
+
+impl Drop for NestCarry {
+    fn drop(&mut self) {
+        SUB_MIP_NEST.with(|c| c.set(self.nest));
     }
 }
 
@@ -6354,6 +6549,42 @@ fn ns_project_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_NS_PROJECT_BASIS` (#2705): when the #2115 projection fails `Singular`,
+/// retry it with only the LP's basic columns annihilated
+/// ([`crate::lp::simplex::project::project_dual_closed_basic`]). Bound-changing (a
+/// node can get a bound where it had none), sound either way: the retry's enclosure
+/// is verified like the first one. Default ON since its §5 panel (2026-12-20);
+/// unset / `1` retries, `0` keeps the legacy ladder exactly, anything else is
+/// refused. Read once per process.
+///
+/// Measured (performance-plan §185): on swath1 the first projection failed on every
+/// call, so the leaves of the tree whose LP was optimal got no bound and pinned the
+/// search's dual bound below the optimum; how many depended on the pivot path's
+/// rounding noise. Graduation panel, OFF vs ON (MINLP corpus 74 at 20 s, MIPLIB-38
+/// and the 112-instance MIPLIB population on the Rust engine at 20 s, the #2115
+/// class of 17 at 60 s): no incorrect result, no certificate lost (59 -> 60, 32 ->
+/// 32, 21 -> 21, 11 -> 11); on the #2115 class it fired 63 times on 7 instances and
+/// tightened the final bound on all 5 of them that ended uncertified, wall where it
+/// fired 312.8 -> 312.4 s.
+fn ns_project_basis_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_NS_PROJECT_BASIS").unwrap_or_default();
+        parse_ns_project_basis(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_ns_project_basis(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "" | "1" => Ok(true),
+        "0" => Ok(false),
+        t => Err(format!(
+            "DISCOPT_NS_PROJECT_BASIS={t:?}: use 1 (retry a singular NS projection over \
+             the basic columns, the default) or 0 (the legacy ladder)."
+        )),
+    }
+}
+
 /// #2115: the NS bound from `y` projected so that every open column whose reduced
 /// cost rides its open side by rounding noise has reduced cost **exactly** zero
 /// (`crate::lp::simplex::project`), evaluated rigorously over the projection's
@@ -6367,7 +6598,9 @@ fn ns_project_enabled() -> bool {
 /// produce. Valid for any `y`: weak duality holds for the exact `y*`, and the
 /// evaluation is a lower bound over every point of its enclosure.
 fn node_ns_bound_projected(d: &NsData, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
-    use crate::lp::simplex::project::{ns_bound_enclosed, project_dual_closed, ProjectFail};
+    use crate::lp::simplex::project::{
+        ns_bound_enclosed, project_dual_closed, project_dual_closed_basic, ProjectFail,
+    };
     if !ns_project_enabled() {
         return None;
     }
@@ -6378,7 +6611,16 @@ fn node_ns_bound_projected(d: &NsData, y: &[f64], l: &[f64], u: &[f64]) -> Optio
         Err(ProjectFail::Singular) => {
             crate::profile::incr(crate::profile::Ctr::NodeNsProjectTry);
             crate::profile::incr(crate::profile::Ctr::NodeNsProjectSingular);
-            return None;
+            // #2705: the retry over the basic columns, when the basis is known.
+            let basic = d.basic.as_deref()?;
+            crate::profile::incr(crate::profile::Ctr::NodeNsProjectBasisTry);
+            let pd =
+                project_dual_closed_basic(y, d.c, d.csc, m, n, l, |j| u[j] >= INF, basic).ok()?;
+            let g = ns_bound_enclosed(&pd, d.c, d.csc, m, n, d.b, l, u);
+            if g.is_some() {
+                crate::profile::incr(crate::profile::Ctr::NodeNsProjectBasisRescue);
+            }
+            return g;
         }
         Err(ProjectFail::TooLarge) => {
             crate::profile::incr(crate::profile::Ctr::NodeNsProjectTry);
@@ -6406,10 +6648,25 @@ struct NsData<'a> {
     tol: f64,
     inc: Option<f64>,
     obj_const: f64,
+    /// The LP's final basis, as a per-column "basic" mask, when known: the
+    /// [`node_ns_bound_projected`] retry over basic columns (#2705) needs it.
+    basic: Option<Vec<bool>>,
 }
 
-/// [`ns_ladder`] over a tree node's LP.
-fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
+/// The per-column "basic" mask of `basis` over `n` columns, or `None` when its
+/// length does not match.
+fn basic_mask(basis: &Basis, n: usize) -> Option<Vec<bool>> {
+    (basis.col_status.len() == n).then(|| {
+        basis
+            .col_status
+            .iter()
+            .map(|&s| s == crate::lp::basis::BASIC)
+            .collect()
+    })
+}
+
+/// [`ns_ladder`] over a tree node's LP, `basis` its final basis.
+fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64], basis: &Basis) -> Option<f64> {
     let d = NsData {
         csc: ctx.csc_rc,
         c: ctx.c_w,
@@ -6420,6 +6677,9 @@ fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> 
         tol: ctx.opts.simplex.tol,
         inc: ctx.inc_snapshot,
         obj_const: ctx.obj_const,
+        basic: ns_project_basis_enabled()
+            .then(|| basic_mask(basis, ctx.n_w))
+            .flatten(),
     };
     ns_ladder(&d, y, l, u)
 }
@@ -6654,11 +6914,134 @@ pub fn solve_milp_node_hooked(
     lazy: Option<&dyn MilpLazyHook>,
     node: Option<&dyn MilpNodeHook>,
 ) -> MilpResult {
+    // The caller's wall-time budgets run from here: entry preparation and MILP presolve
+    // spend them too (`clock_from`), and so does a cutoff retry.
+    let t0 = std::time::Instant::now();
+    // A retry needs the caller's matrix after the first search consumed it. Only a
+    // top-level seeded solve with a lazy hook can end with the cutoff unconfirmed
+    // (without a lazy veto the validated seed stays the incumbent), so only it keeps
+    // a copy.
+    let retry_csc = (lazy.is_some()
+        && opts.initial_incumbent.is_some()
+        && MILP_DEPTH.with(|d| d.get()) == 0
+        && !in_cutoff_retry()
+        && noise_relax_enabled()
+        && noise_relax_cutoff_enabled())
+    .then(|| csc_w.clone());
+    let (res, retry) = solve_milp_node_hooked_at(
+        csc_w, m, n, c, l, u, b, obj_const, opts, hook, lazy, node, t0,
+    );
+    let Some(csc_w) = retry_csc.filter(|_| retry) else {
+        return res;
+    };
+    retry_without_cutoff(
+        res, csc_w, m, n, c, l, u, b, obj_const, opts, hook, lazy, node, t0,
+    )
+}
+
+thread_local! {
+    /// Set while [`retry_without_cutoff`] runs its second search: that search must
+    /// not reset the solve's profile counters, nor retry again.
+    static CUTOFF_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_cutoff_retry() -> bool {
+    CUTOFF_RETRY.with(|f| f.get())
+}
+
+/// #2749 follow-up: a search over the cutoff box (`DISCOPT_MILP_NOISE_RELAX_CUTOFF`)
+/// that ran to completion without an incumbent at or below the cutoff `U` searched
+/// only the original's points with `c x <= U`. A lazy hook vetoed the seed that set
+/// `U`, so the optimum may lie above it, outside everything that search looked at:
+/// on the #2749 witness it returned 524320 against a true minimum of 262144.
+/// `settle_cutoff` already withdrew its certificate; this searches the rest.
+///
+/// The second search is the same entry, seeded with the first one's incumbent (it
+/// is re-validated on the original rows and by the lazy hook like any seed), or
+/// unseeded when there is none. With a seed the hook accepts, a cutoff box may
+/// again clear the #1296 gate, and that seed stays the incumbent, so its
+/// certificate holds; otherwise the entry takes the rows' own box. It gets what
+/// is left of the wall clock and the node budget, never a second retry, and its
+/// result carries both searches' effort counters. Not taken after a budget or a
+/// caller stop: a stopped search has not shown that the cutoff box held nothing
+/// better, and a caller that stopped asked for no more search.
+#[allow(clippy::too_many_arguments)]
+fn retry_without_cutoff(
+    first: MilpResult,
+    csc_w: SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    obj_const: f64,
+    opts: &MilpOptions,
+    hook: Option<&dyn MilpDebugHook>,
+    lazy: Option<&dyn MilpLazyHook>,
+    node: Option<&dyn MilpNodeHook>,
+    t0: std::time::Instant,
+) -> MilpResult {
+    let nodes_left = opts.max_nodes.saturating_sub(first.nodes);
+    if nodes_left == 0 || clock_from(opts, t0).time_limit_s == Some(0.0) {
+        return first;
+    }
+    crate::profile::incr(crate::profile::Ctr::MilpNoiseRelaxCutoffRetry);
+    let mut o = opts.clone();
+    o.max_nodes = nodes_left;
+    o.initial_incumbent = (matches!(first.status, MilpStatus::Optimal | MilpStatus::Feasible)
+        && !first.x.is_empty()
+        && first.obj.is_finite())
+    .then(|| first.x.clone());
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            CUTOFF_RETRY.with(|f| f.set(false));
+        }
+    }
+    CUTOFF_RETRY.with(|f| f.set(true));
+    let _scope = Scope;
+    let (mut res, _) =
+        solve_milp_node_hooked_at(csc_w, m, n, c, l, u, b, obj_const, &o, hook, lazy, node, t0);
+    // The retry re-validates its seed on the original rows and with the lazy hook,
+    // so its incumbent is the first search's point or a better one. A point it
+    // refuses is not reported: the first search verified it only on rows relaxed
+    // over the cutoff box.
+    res.nodes += first.nodes;
+    res.lp_iters += first.lp_iters;
+    res.lazy_calls += first.lazy_calls;
+    res.lazy_requeues += first.lazy_requeues;
+    res.lazy_bound_pruned += first.lazy_bound_pruned;
+    res.lazy_heur_skipped += first.lazy_heur_skipped;
+    res.lazy_early_incumbents += first.lazy_early_incumbents;
+    res.node_calls += first.node_calls;
+    res.node_cuts_added += first.node_cuts_added;
+    res.strong_probe_lps += first.strong_probe_lps;
+    res.bound_hook_calls += first.bound_hook_calls;
+    res.bound_hook_raised += first.bound_hook_raised;
+    res
+}
+
+/// [`solve_milp_node_hooked`] without the cutoff retry; the flag says whether one is
+/// wanted (the search ran to completion over a cutoff box it did not confirm).
+#[allow(clippy::too_many_arguments)]
+fn solve_milp_node_hooked_at(
+    csc_w: SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    obj_const: f64,
+    opts: &MilpOptions,
+    hook: Option<&dyn MilpDebugHook>,
+    lazy: Option<&dyn MilpLazyHook>,
+    node: Option<&dyn MilpNodeHook>,
+    t0: std::time::Instant,
+) -> (MilpResult, bool) {
     // A solve's DSE carry starts empty: nothing an earlier solve on this thread left.
     let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
-    // The caller's wall-time budgets run from here: entry preparation and MILP presolve
-    // spend them too (`clock_from`).
-    let t0 = std::time::Instant::now();
     // Read the opt-in flags here, so a garbage value is refused on every model,
     // including one that presolve or the root closes before any search reads them.
     let _ = crate::bnb::milp_symmetry::sym_lex_enabled();
@@ -6695,8 +7078,18 @@ pub fn solve_milp_node_hooked(
     // the final result refuses: measured on an sssd15-06persp master, check-in
     // 539963.25 against the true optimum's 539635.54.
     let uncertified_hook = hook.map(|inner| UncertifiedHook { inner });
+    // #2749: over the cutoff box the bound holds only once an incumbent at or below
+    // the cutoff is held; `settle_cutoff` withdraws it on return otherwise, which is
+    // too late for a caller that stopped on a check-in.
+    let cutoff_hook = hook.zip(cutoff_obj).map(|(inner, cutoff_obj)| CutoffHook {
+        inner,
+        cutoff_obj,
+        obj_const,
+    });
     let hook: Option<&dyn MilpDebugHook> = if unscalable {
         uncertified_hook.as_ref().map(|h| h as &dyn MilpDebugHook)
+    } else if let Some(h) = cutoff_hook.as_ref() {
+        Some(h as &dyn MilpDebugHook)
     } else {
         hook
     };
@@ -6750,7 +7143,7 @@ pub fn solve_milp_node_hooked(
                 withdraw_certificate(&mut res);
             }
             settle_cutoff(&mut res, cutoff_obj, obj_const);
-            return res;
+            return (res, false);
         }
     }
     // Presolve may have run and declined (no reduction, a refused or unverified
@@ -6796,8 +7189,9 @@ pub fn solve_milp_node_hooked(
         }
         withdraw_certificate(&mut res);
     }
-    settle_cutoff(&mut res, cutoff_obj, obj_const);
-    res
+    let confirmed = settle_cutoff(&mut res, cutoff_obj, obj_const);
+    let retry = !confirmed && res.stop == MilpStop::None;
+    (res, retry)
 }
 
 /// Wall budget of formulation-symmetry detection: at most `SYMMETRY_DETECTION_CAP`,
@@ -7720,7 +8114,13 @@ fn solve_presolved(
         // branching pseudocost, so this matters only for those integer transforms.
         highs_env::map_pscost_init(&p.keep_cols);
     }
-    let res2 = search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2);
+    // #2720: a claim-mode reduced search stops once it cannot prove infeasibility.
+    let arm = claim_undecided_fallback_enabled() && opts.presolve_infeasible_claim && !in_sub_mip();
+    REDUCED_UNRESOLVED.with(|c| c.set(false));
+    let res2 = {
+        let _g = ArmReducedAbort::enter(arm);
+        search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2)
+    };
     // After the search: its `begin_solve` resets the counters.
     crate::profile::record_phase(crate::profile::Phase::MilpPresolve, presolve_dur);
     crate::profile::incr(crate::profile::Ctr::MilpPresolveRuns);
@@ -7778,6 +8178,17 @@ fn solve_presolved(
     // Keying on `Optimal | Feasible` returned such an incumbent's objective with the
     // zero vector as its point (measured: `max_nodes = 0` on a 6-column equality
     // knapsack, objective 5.0 with x = 0, which violates `sum x = 1`).
+    // #2720: the claim-mode reduced search stopped undecided
+    // (`claim_undecided_fallback_enabled`): the original decides.
+    if REDUCED_UNRESOLVED.with(|c| c.replace(false)) {
+        if std::env::var("DISCOPT_MILP_PRESOLVE_LOG").is_ok() {
+            eprintln!(
+                "MILP presolve: reduced search cannot prove infeasibility; solving the original"
+            );
+        }
+        crate::profile::incr(crate::profile::Ctr::ClaimReducedUndecided);
+        return None;
+    }
     let has_x = res2.obj.is_finite();
     let mut res = res2;
     if has_x {
@@ -8200,12 +8611,8 @@ fn settle_postsolved(
     let keeps_verdict = |vr: f64, res: &MilpResult| -> (bool, bool) {
         let bound_ok = vr >= res.bound - 1e-9 * (1.0 + res.bound.abs());
         let gap = (vr - res.bound).max(0.0);
-        let denom = if opts.rel_gap_max_abs {
-            vr.abs().max(res.bound.abs()).max(1e-10)
-        } else {
-            vr.abs().max(1.0)
-        };
-        let closes = gap / denom <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| gap <= t);
+        let rel = relative_gap(vr, res.bound, opts.rel_gap_max_abs, opts.gap_obj_offset);
+        let closes = rel <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| gap <= t);
         (bound_ok, res.status != MilpStatus::Optimal || closes)
     };
     if row_form_feasible(rf, &x, PRESOLVE_VERIFY_TOL) {
@@ -9096,8 +9503,10 @@ fn prepare_entry_over(
 /// seed, or a better point). The search may end without one when a lazy hook
 /// vetoes the seed: then the optimum may lie above `U`, outside the box, and the
 /// bound or an infeasible verdict says nothing about it.
-fn settle_cutoff(res: &mut MilpResult, cutoff_obj: Option<f64>, obj_const: f64) {
-    let Some(u) = cutoff_obj else { return };
+///
+/// Returns whether the cutoff box held: `true` when there was none.
+fn settle_cutoff(res: &mut MilpResult, cutoff_obj: Option<f64>, obj_const: f64) -> bool {
+    let Some(u) = cutoff_obj else { return true };
     // `cutoff_obj` is `Some` exactly when `prepare_entry` cleared the #1296 gate over
     // the cutoff box; counted here, after the search's `begin_solve` (#2591).
     if MILP_DEPTH.with(|d| d.get()) == 0 {
@@ -9105,14 +9514,14 @@ fn settle_cutoff(res: &mut MilpResult, cutoff_obj: Option<f64>, obj_const: f64) 
     }
     let kept = matches!(res.status, MilpStatus::Optimal | MilpStatus::Feasible)
         && !res.x.is_empty()
-        && res.obj.is_finite()
-        && res.obj - obj_const <= add_up(u, 1e-9 * u.abs().max(1.0));
+        && cutoff_confirmed(Some(res.obj), u, obj_const);
     if !kept {
         if MILP_DEPTH.with(|d| d.get()) == 0 {
             crate::profile::incr(crate::profile::Ctr::MilpNoiseRelaxCutoffWithdrawn);
         }
         withdraw_certificate(res);
     }
+    kept
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9174,7 +9583,11 @@ fn solve_milp_node_search(
     let (_milp_depth_guard, milp_depth) = MilpDepthGuard::enter();
     if milp_depth == 0 && !in_restarted_search() {
         RESTART_EFFORT_CARRY.with(|c| c.set((0, 0)));
-        crate::profile::begin_solve();
+        // A cutoff retry's search continues the solve: its counters add to the
+        // first search's rather than replace them.
+        if !in_cutoff_retry() {
+            crate::profile::begin_solve();
+        }
         // The search reads `DISCOPT_MILP_CLIQUE_DOMAIN` only when it starts, and a solve
         // that closes at the root (`DISCOPT_MILP_ROOT_GAP_EXIT`) or in presolve never
         // gets there. Read it here too, so a garbage value is refused on every solve.
@@ -10283,6 +10696,9 @@ fn solve_milp_node_search(
                                     tol: opts.simplex.tol,
                                     inc: tm.incumbent().map(|(_, v)| v),
                                     obj_const,
+                                    basic: ns_project_basis_enabled()
+                                        .then(|| basic_mask(&root.basis, n_w))
+                                        .flatten(),
                                 };
                                 let g = ns_ladder(&d, &root.dual, &l_w, &u_w);
                                 if g.is_some() {
@@ -11508,6 +11924,16 @@ fn solve_milp_node_search(
             stop = MilpStop::Nodes;
             break;
         }
+        // #2720: a claim-mode reduced search that can no longer prove infeasibility.
+        if reduced_abort_now(
+            tm.incumbent().is_some(),
+            tm.stats().unresolved_floor.is_finite() || tm.stats().bound_unresolved,
+        ) {
+            gap_certified = false;
+            search_incomplete = true;
+            stop = MilpStop::Work;
+            break;
+        }
         if opts
             .max_work
             .is_some_and(|k| sub_mip_work(lp_iters, tm.stats().total_nodes, m + n) >= k)
@@ -11918,10 +12344,12 @@ fn solve_milp_node_search(
                     if batch.node_ids.len() >= PAR_MIN_BATCH && crate::parallel::threads_available()
                     {
                         let sink = crate::work::current();
+                        let nest = NestCarry::state();
                         (0..batch.node_ids.len())
                             .into_par_iter()
                             .map(|k| {
                                 let _w = crate::work::Scope::enter(sink.clone());
+                                let _n = NestCarry::enter(nest);
                                 solve_node(
                                     batch.node_ids[k],
                                     &batch.lb[k],
@@ -11985,6 +12413,7 @@ fn solve_milp_node_search(
                     deadline,
                     gap_tol: opts.gap_tol,
                     rel_gap_max_abs: opts.rel_gap_max_abs,
+                    gap_obj_offset: opts.gap_obj_offset,
                     abs_gap_tol: opts.abs_gap_tol,
                     heuristics: opts.heuristics,
                     strong_branch: opts.strong_branch,
@@ -13395,12 +13824,7 @@ fn highs_search_result(
     };
     let gap_ok = has_inc && {
         let raw = tree_v - o.bound;
-        let denom = if opts.rel_gap_max_abs {
-            tree_v.abs().max(o.bound.abs()).max(1e-10)
-        } else {
-            tree_v.abs().max(1.0)
-        };
-        (raw / denom).max(0.0) <= opts.gap_tol
+        relative_gap(tree_v, o.bound, opts.rel_gap_max_abs, opts.gap_obj_offset) <= opts.gap_tol
             || opts.abs_gap_tol.is_some_and(|t| raw.max(0.0) <= t)
     };
     let status = decide_status(
@@ -14564,8 +14988,8 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
             // points, only its NS bound over `bound_box` is: require it.
             let node_lp_bound = if ns_node_bound_enabled() || bound_box.is_some() {
                 match &bound_box {
-                    Some((bl, bu)) => node_ns_bound(ctx, rc, bl, bu),
-                    None => node_ns_bound(ctx, rc, full_l, full_u),
+                    Some((bl, bu)) => node_ns_bound(ctx, rc, bl, bu, &sol.basis),
+                    None => node_ns_bound(ctx, rc, full_l, full_u, &sol.basis),
                 }
                 .map(|g| g.min(sol.obj))
             } else {
@@ -14653,6 +15077,14 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
                 r
             } else {
                 verify_farkas_infeasible_csc(&sol.dual, ctx.csc, ctx.sb, &sl, &su, ctx.m_w, ctx.n_w)
+            };
+            // #2720: a heuristic sub-MIP prunes on its LP's verdict (`TrustFloatInfeasible`).
+            let proved = proved || {
+                let t = crate::lp::simplex::farkas_exact::trust_float_infeasible();
+                if t {
+                    crate::profile::incr(crate::profile::Ctr::NodeLpSubMipTrusted);
+                }
+                t
             };
             if proved {
                 // highs-parity P4.7 entry (counters only): how many LOCAL bound
@@ -17205,6 +17637,27 @@ pub fn solve_milp_csc(
 #[cfg(test)]
 mod tests {
 
+    /// #2720: a node task carries the sub-MIP nest and the LP trust of the thread that
+    /// spawned its batch, so a worker waiting inside a sub-MIP does not run a stolen
+    /// main-tree node as a sub-MIP; the worker's own state comes back afterwards.
+    #[test]
+    fn node_task_carries_its_spawners_sub_mip_state_2720() {
+        let top = NestCarry::state();
+        assert!(!in_sub_mip());
+        let nest = SubMipNest::enter();
+        let inside = NestCarry::state();
+        assert!(in_sub_mip());
+        {
+            let _c = NestCarry::enter(top);
+            assert!(!in_sub_mip());
+            assert!(!crate::lp::simplex::farkas_exact::trust_float_infeasible());
+        }
+        assert!(in_sub_mip());
+        assert_eq!(NestCarry::state(), inside);
+        drop(nest);
+        assert_eq!(NestCarry::state(), top);
+    }
+
     /// One row `a x + sigma s = b` over integer `x` (bounds [-3, 3]) and slack box
     /// `[sl, su]`, in the driver's standard form.
     fn one_row(
@@ -17355,6 +17808,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ns_project_basis_parses_or_refuses_2705() {
+        let mut checks = 0;
+        for (raw, want) in [("", true), ("0", false), (" 1 ", true), ("1", true)] {
+            assert_eq!(parse_ns_project_basis(raw), Ok(want), "{raw:?}");
+            checks += 1;
+        }
+        for raw in ["on", "true", "2", "yes"] {
+            assert!(
+                parse_ns_project_basis(raw).is_err(),
+                "{raw:?} must be refused"
+            );
+            checks += 1;
+        }
+        assert_eq!(checks, 8);
+    }
+
     /// 8.33: a root round's bare NS bound abstains on a basic surplus whose reduced
     /// cost is rounding noise of the wrong sign (its box is open above, so the noise
     /// times infinity sinks the bound); the node ladder certifies it. `min x + y`,
@@ -17384,6 +17854,7 @@ mod tests {
             tol: 1e-9,
             inc: None,
             obj_const: 0.0,
+            basic: None,
         };
         let g = ns_ladder(&d, &y, &l, &u).expect("the ladder abstained too");
         assert!(
@@ -17519,6 +17990,23 @@ mod tests {
 
     /// Driver options for the cover fixture: the engine's own defaults for every
     /// lever, so the test measures the lattice rule and not a bespoke configuration.
+    /// #2733: the relative gap is measured on `value + offset`, the difference is
+    /// formed before the offset is added, and offset 0 is the historical test.
+    #[test]
+    fn relative_gap_uses_the_published_objective() {
+        // 0 offset: max(|inc|, |lb|, 1e-10) and max(|inc|, 1).
+        assert_eq!(relative_gap(-748.0, -768.0, true, 0.0), 20.0 / 768.0);
+        assert_eq!(relative_gap(0.5, 0.25, false, 0.0), 0.25);
+        // The issue's shifted pair: internal (-748, -768) published (9, -11).
+        assert_eq!(relative_gap(-748.0, -768.0, true, 757.0), 20.0 / 11.0);
+        assert_eq!(relative_gap(-748.0, -768.0, false, 757.0), 20.0 / 9.0);
+        // A huge offset does not cancel a small difference.
+        let g = relative_gap(1.0, 1.0 - 1e-6, true, 1e12);
+        assert!((g * 1e12 - 1e-6).abs() < 1e-12, "{g}");
+        // Clamped at zero.
+        assert_eq!(relative_gap(1.0, 2.0, true, 5.0), 0.0);
+    }
+
     fn cover_opts(ns: usize) -> MilpOptions {
         MilpOptions {
             n_struct: ns,
@@ -17535,6 +18023,7 @@ mod tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -19240,6 +19729,7 @@ mod tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -23007,6 +23497,7 @@ mod tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -23163,6 +23654,7 @@ pub(crate) mod sparse_milp_diff {
                 selection: SelectionStrategy::BestFirst,
                 branch_rule: crate::bnb::branching::BranchRule::Reliability,
                 rel_gap_max_abs: false,
+                gap_obj_offset: 0.0,
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
@@ -23519,6 +24011,7 @@ pub(crate) mod sparse_milp_diff {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -23852,6 +24345,7 @@ mod lazy_separation {
                 selection: SelectionStrategy::BestFirst,
                 branch_rule: crate::bnb::branching::BranchRule::Reliability,
                 rel_gap_max_abs: false,
+                gap_obj_offset: 0.0,
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
@@ -24238,6 +24732,7 @@ mod node_separation {
                 selection: SelectionStrategy::BestFirst,
                 branch_rule: crate::bnb::branching::BranchRule::Reliability,
                 rel_gap_max_abs: false,
+                gap_obj_offset: 0.0,
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
@@ -24540,6 +25035,7 @@ mod lazy_infeasible_node {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -24698,6 +25194,7 @@ mod root_cut_budget_tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -25963,6 +26460,7 @@ mod tiny_entry_tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -27189,6 +27687,7 @@ mod hook_stop_2223 {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -27629,6 +28128,7 @@ mod relaxable_rows_2223 {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -28003,7 +28503,10 @@ mod noise_relax_cutoff_2591 {
     /// #2598 review, note 1: the relaxation over the cutoff box assumes the seed
     /// stays the incumbent. A lazy hook that vetoes it (here: the true optimum is
     /// `s = 20`, above the seed's cutoff 10.5) leaves the box saying nothing
-    /// about the optimum, so the certificate is withdrawn.
+    /// about the optimum, so the first search's certificate is withdrawn. The
+    /// #2749 follow-up then searches again seeded with its incumbent `s = 20`,
+    /// which the hook accepts: that search's cutoff box keeps it, and it
+    /// certifies the true optimum.
     #[test]
     fn vetoed_seed_withdraws_the_cutoff_certificate() {
         use crate::profile::{counter, Ctr};
@@ -28036,16 +28539,20 @@ mod noise_relax_cutoff_2591 {
             None,
             Some(&NeedS20),
         );
-        let (relaxed, withdrawn) = (
+        let (relaxed, withdrawn, retried) = (
             counter(Ctr::MilpNoiseRelaxCutoff),
             counter(Ctr::MilpNoiseRelaxCutoffWithdrawn),
+            counter(Ctr::MilpNoiseRelaxCutoffRetry),
         );
         crate::profile::set_enabled(false);
-        assert_eq!(relaxed, 1, "the cutoff arm did not run: {r:?}");
+        // Both searches ran over a cutoff box; only the first one's was withdrawn.
+        assert_eq!(relaxed, 2, "the cutoff arm did not run twice: {r:?}");
         assert_eq!(withdrawn, 1, "{r:?}");
-        assert_ne!(r.status, MilpStatus::Optimal, "{r:?}");
-        assert_ne!(r.status, MilpStatus::Infeasible, "{r:?}");
-        assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+        assert_eq!(retried, 1, "{r:?}");
+        assert_eq!(r.status, MilpStatus::Optimal, "{r:?}");
+        assert!((r.obj - 20.0).abs() < 1e-6, "{r:?}");
+        assert!(r.bound <= 20.0 + 1e-6, "{r:?}");
+        assert!(r.bound >= 20.0 - 1e-4, "{r:?}");
     }
 
     struct Record(std::sync::Mutex<Vec<f64>>);
@@ -28099,6 +28606,234 @@ mod noise_relax_cutoff_2591 {
                 assert!(seen.iter().all(|b| *b == f64::NEG_INFINITY), "{seen:?}");
             }
         }
+    }
+
+    struct RecordInc(std::sync::Mutex<Vec<(Option<f64>, f64, Option<f64>)>>);
+    impl MilpDebugHook for RecordInc {
+        fn checkpoint(&self, state: &MilpDebugState<'_>) -> MilpDebugControl {
+            self.0
+                .lock()
+                .unwrap()
+                .push((state.incumbent, state.bound, state.batch_best_bound));
+            MilpDebugControl::Continue
+        }
+    }
+
+    /// #2749: the bound over the cutoff box holds only once an incumbent at or below
+    /// the cutoff is held. With the seed vetoed (true optimum `s = 20`, cutoff 10.5)
+    /// no check-in of the first search may carry a bound: `settle_cutoff` withdraws
+    /// it on return, too late for a caller that stopped on a check-in's gap. The
+    /// retry's cutoff is its seed's 20, which it keeps, so its check-ins may.
+    #[test]
+    fn checkins_after_a_vetoed_seed_carry_no_bound() {
+        use crate::profile::{counter, Ctr};
+        let (m, n, ns) = (2, 5, 3);
+        #[rustfmt::skip]
+        let dense = vec![
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
+        ];
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        let mut o = opts(ns, vec![0]);
+        o.initial_incumbent = Some(vec![1.0, 0.0, 0.5]);
+        let _pin = Pin::set(true);
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        crate::profile::reset();
+        let rec = RecordInc(std::sync::Mutex::new(Vec::new()));
+        let r = solve_milp_lazy_hooked(
+            SparseCols::from_dense(&dense, m, n),
+            m,
+            n,
+            &c,
+            &l,
+            &u,
+            &b,
+            0.0,
+            &o,
+            Some(&rec),
+            Some(&NeedS20),
+        );
+        let (relaxed, retried) = (
+            counter(Ctr::MilpNoiseRelaxCutoff),
+            counter(Ctr::MilpNoiseRelaxCutoffRetry),
+        );
+        crate::profile::set_enabled(false);
+        assert_eq!(
+            (relaxed, retried),
+            (2, 1),
+            "the cutoff arm did not run: {r:?}"
+        );
+        let seen = rec.0.into_inner().unwrap();
+        assert!(!seen.is_empty(), "the hook never ran");
+        // Every check-in without an incumbent is masked (the first search's are).
+        assert!(
+            seen.iter().any(|(inc, _, _)| inc.is_none()),
+            "no check-in of the first search: {seen:?}"
+        );
+        for (inc, bound, best) in &seen {
+            if inc.is_none() {
+                assert_eq!(*bound, f64::NEG_INFINITY, "{seen:?}");
+                assert!(best.is_none(), "{seen:?}");
+            }
+            // No check-in ever claims more than the true optimum.
+            assert!(*bound <= 20.0 + 1e-6, "{seen:?}");
+            assert!(best.is_none_or(|v| v <= 20.0 + 1e-6), "{seen:?}");
+        }
+        assert_eq!(r.status, MilpStatus::Optimal, "{r:?}");
+    }
+
+    struct StopAtOnce(std::sync::atomic::AtomicUsize);
+    impl MilpDebugHook for StopAtOnce {
+        fn checkpoint(&self, _state: &MilpDebugState<'_>) -> MilpDebugControl {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MilpDebugControl::Stop
+        }
+    }
+
+    /// A caller that stops the search asked for no more of it: the cutoff retry
+    /// runs only after a search that ended on its own.
+    #[test]
+    fn caller_stop_takes_no_cutoff_retry() {
+        use crate::profile::{counter, Ctr};
+        let (m, n, ns) = (2, 5, 3);
+        #[rustfmt::skip]
+        let dense = vec![
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
+        ];
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        let mut o = opts(ns, vec![0]);
+        o.initial_incumbent = Some(vec![1.0, 0.0, 0.5]);
+        let _pin = Pin::set(true);
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        crate::profile::reset();
+        let stop = StopAtOnce(std::sync::atomic::AtomicUsize::new(0));
+        let r = solve_milp_lazy_hooked(
+            SparseCols::from_dense(&dense, m, n),
+            m,
+            n,
+            &c,
+            &l,
+            &u,
+            &b,
+            0.0,
+            &o,
+            Some(&stop),
+            Some(&NeedS20),
+        );
+        let (relaxed, retried) = (
+            counter(Ctr::MilpNoiseRelaxCutoff),
+            counter(Ctr::MilpNoiseRelaxCutoffRetry),
+        );
+        crate::profile::set_enabled(false);
+        assert!(stop.0.into_inner() > 0, "the hook never ran: {r:?}");
+        assert_eq!(relaxed, 1, "the cutoff arm did not run: {r:?}");
+        assert_eq!(r.stop, MilpStop::Interrupted, "{r:?}");
+        assert_eq!(retried, 0, "{r:?}");
+        assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+    }
+
+    /// Accepts the first point with `s >= 20` (rejecting lower ones with `s >= 20`)
+    /// and refuses every point after that, with rows (`s >= 20`, `s <= 19`) that
+    /// leave nothing. Stands in for a separator whose verdict on a point changes
+    /// between the two searches of a cutoff retry.
+    struct AcceptOnce(std::sync::atomic::AtomicBool);
+    impl MilpLazyHook for AcceptOnce {
+        fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
+            use std::sync::atomic::Ordering;
+            let row = |coef: f64, rhs: f64| {
+                let mut coeffs = vec![0.0; x.len()];
+                coeffs[2] = coef;
+                GomoryCut { coeffs, rhs }
+            };
+            if !self.0.load(Ordering::SeqCst) {
+                if x[2] >= 20.0 - 1e-6 {
+                    self.0.store(true, Ordering::SeqCst);
+                    return MilpLazyVerdict::Accept;
+                }
+                return MilpLazyVerdict::Reject(vec![row(1.0, 20.0)]);
+            }
+            MilpLazyVerdict::Reject(vec![row(1.0, 20.0), row(-1.0, -19.0)])
+        }
+    }
+
+    /// #2764 review: the retry is seeded with the first search's incumbent, which
+    /// was verified only on rows relaxed over the cutoff box. When the retry refuses
+    /// it and finds nothing, the result reports no point: falling back to the first
+    /// search's would report one the original rows and the hook never accepted.
+    #[test]
+    fn refused_retry_seed_is_not_reported() {
+        use crate::profile::{counter, Ctr};
+        let (m, n, ns) = (2, 5, 3);
+        #[rustfmt::skip]
+        let dense = vec![
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
+        ];
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        let mut o = opts(ns, vec![0]);
+        o.initial_incumbent = Some(vec![1.0, 0.0, 0.5]);
+        let _pin = Pin::set(true);
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        crate::profile::reset();
+        let hook = AcceptOnce(std::sync::atomic::AtomicBool::new(false));
+        let r = solve_milp_lazy_hooked(
+            SparseCols::from_dense(&dense, m, n),
+            m,
+            n,
+            &c,
+            &l,
+            &u,
+            &b,
+            0.0,
+            &o,
+            None,
+            Some(&hook),
+        );
+        let (withdrawn, retried) = (
+            counter(Ctr::MilpNoiseRelaxCutoffWithdrawn),
+            counter(Ctr::MilpNoiseRelaxCutoffRetry),
+        );
+        crate::profile::set_enabled(false);
+        // The first search accepted a point (s = 20, above the cutoff 10.5), so it
+        // ended with an incumbent the cutoff box does not confirm, and retried.
+        assert!(
+            hook.0.into_inner(),
+            "the first search accepted no point: {r:?}"
+        );
+        assert!(withdrawn >= 1, "{r:?}");
+        assert_eq!(retried, 1, "the retry did not run: {r:?}");
+        assert_ne!(r.status, MilpStatus::Optimal, "{r:?}");
+        assert_ne!(r.status, MilpStatus::Feasible, "{r:?}");
+        // "No point" is `obj = inf`: `x` then holds a zero placeholder.
+        assert!(!r.obj.is_finite(), "a point was reported: {r:?}");
+        assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+    }
+
+    /// The other side of #2749: a check-in holding an incumbent at or below the
+    /// cutoff sees the bound, and one above it does not.
+    #[test]
+    fn cutoff_confirmed_tracks_the_incumbent() {
+        assert!(!cutoff_confirmed(None, 10.5, 0.0));
+        assert!(!cutoff_confirmed(Some(20.0), 10.5, 0.0));
+        assert!(!cutoff_confirmed(Some(f64::INFINITY), 10.5, 0.0));
+        assert!(cutoff_confirmed(Some(10.5), 10.5, 0.0));
+        assert!(cutoff_confirmed(Some(0.5), 10.5, 0.0));
+        // `obj_const` is in the incumbent, not in the cutoff.
+        assert!(cutoff_confirmed(Some(13.5), 10.5, 3.0));
+        assert!(!cutoff_confirmed(Some(13.6), 10.5, 3.0));
     }
 }
 

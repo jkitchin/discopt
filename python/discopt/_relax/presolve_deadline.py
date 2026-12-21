@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -173,18 +174,26 @@ class PresolveDeadline:
         def expired() -> bool:
             if self._deadline_exhausted is None or not self._deadline_exhausted():
                 return False
-            if pass_name not in self._abandoned:
-                self._abandoned.append(pass_name)
-                if self._stopped_on is None:
-                    self._stopped_on = "deadline"
-                logger.debug(
-                    "pre-solve pass %r abandoned mid-traversal: time limit spent "
-                    "while it ran; the model is left unchanged (#1456)",
-                    pass_name,
-                )
+            self.record_abandoned(pass_name)
             return True
 
         return expired
+
+    def record_abandoned(self, pass_name: str) -> None:
+        """Record that ``pass_name`` stopped mid-traversal on the time limit.
+
+        For a pass stopped by a finer clock than :meth:`abandon_hook` (a
+        :class:`WalkDeadline` inside one constraint, #2492): the abstention is
+        logged here all the same, and :attr:`deterministic` turns False."""
+        if pass_name not in self._abandoned:
+            self._abandoned.append(pass_name)
+            if self._stopped_on is None:
+                self._stopped_on = "deadline"
+            logger.debug(
+                "pre-solve pass %r abandoned mid-traversal: time limit spent "
+                "while it ran; the model is left unchanged (#1456)",
+                pass_name,
+            )
 
     @property
     def deterministic(self) -> bool:
@@ -217,3 +226,54 @@ class PresolveDeadline:
             return False
         self._ran.append(pass_name)
         return True
+
+
+class WalkDeadlineReached(Exception):
+    """A probe walk reached its abort deadline before it finished (#2492).
+
+    Distinct from every "found nothing" outcome on purpose: the caller must not
+    read an unfinished probe as an answer, nor cache it."""
+
+
+#: Counted operations between two clock reads of a :class:`WalkDeadline`; the
+#: convexity classifier samples every 2048 visits for the same reason.
+WALK_DEADLINE_STRIDE = 4096
+
+
+class WalkDeadline:
+    """An abort deadline (absolute ``time.perf_counter()`` time) for a walk that
+    produces no bound (#2492).
+
+    The passes :class:`PresolveDeadline` gates are checked at entry only, because a
+    truncated bound-producing pass would drop a valid bound. A *probe* whose only
+    output is a yes/no structural verdict can stop anywhere: stopped, it has no
+    verdict, and its caller falls back to the default route, as the convexity
+    classifier's deadline already does (``ConvexityBudgetExceeded``, read as
+    UNKNOWN). Measured on pedigree_ex1058 (depth 289441) at ``time_limit=30``: the
+    convex-MINLP route's exact-MILP probe started with 1.3 s left and ran 4-5 s
+    past the limit (``performance-plan.md`` section 184).
+
+    ``tick(n)`` charges ``n`` operations and reads the clock on the first tick and
+    then once per :data:`WALK_DEADLINE_STRIDE`; past the deadline it raises
+    :class:`WalkDeadlineReached`. ``WalkDeadline(None)`` never raises and never
+    reads the clock."""
+
+    __slots__ = ("deadline", "ops", "_next")
+
+    def __init__(self, deadline: Optional[float]) -> None:
+        self.deadline = None if deadline is None else float(deadline)
+        self.ops = 0
+        self._next = 0
+
+    def tick(self, n: int = 1) -> None:
+        if self.deadline is None:
+            return
+        self.ops += n
+        if self.ops >= self._next:
+            self._next = self.ops + WALK_DEADLINE_STRIDE
+            self.check()
+
+    def check(self) -> None:
+        """Read the clock now (a step boundary); raise past the deadline."""
+        if self.deadline is not None and time.perf_counter() > self.deadline:
+            raise WalkDeadlineReached(f"abort deadline passed after {self.ops} counted operations")

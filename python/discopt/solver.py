@@ -5313,7 +5313,14 @@ def _try_native_spatial_kernel(
             float(initial_incumbent) + off,
             _probe_root_bound + off,
             gap_tolerance,
-            _native_kernel_abs_tol(gap_tolerance, abs_gap_tolerance),
+            # #2731: the search's own rule. Under the documented criterion the
+            # absolute arm is the caller's (or the default); the ``min`` mapping
+            # is the legacy opt-out's.
+            (
+                (_DEFAULT_ABS_GAP_TOL if abs_gap_tolerance is None else float(abs_gap_tolerance))
+                if _kernel_documented_gap_applies(abs_gap_tolerance)
+                else _native_kernel_abs_tol(gap_tolerance, abs_gap_tolerance)
+            ),
         )
     )
     if _cutoff_gap_closed:
@@ -11880,9 +11887,8 @@ def _kernel_documented_gap_enabled() -> bool:
     relative gap -- and still ran to its 120 s limit. ON, when the caller named no
     ``abs_gap_tolerance``, the absolute arm is lifted exactly as an explicit
     looser ``gap_tolerance`` already lifts it (#1615), which leaves the documented
-    criterion. An explicit ``abs_gap_tolerance`` at or below the default gets the
-    same criterion with its own absolute arm (#2000); a looser one keeps the #1243
-    ``min`` mapping.
+    criterion. An explicit ``abs_gap_tolerance`` gets the same criterion with its
+    own absolute arm (#2000 for a tighter one, #2731 for a looser one).
     """
     return os.environ.get("DISCOPT_KERNEL_DOCUMENTED_GAP", "1").strip().lower() not in (
         "0",
@@ -11960,8 +11966,8 @@ def _kernel_cutoff_obbt_enabled() -> bool:
 
 def _kernel_documented_gap_applies(abs_gap_tolerance: Optional[float]) -> bool:
     """Whether the kernel's absolute ``gap_tol`` arm is lifted for #1871: the gate is
-    on and the caller named no absolute tolerance, or one no looser than the
-    default ``_DEFAULT_ABS_GAP_TOL`` (#2000).
+    on, whatever absolute tolerance the caller named (#2000 for one no looser than
+    ``_DEFAULT_ABS_GAP_TOL``, #2731 for a looser one).
 
     With the arm lifted the kernel stops on the documented criterion, absolute
     ``abs_gap_tol`` OR relative ``gap_tolerance``. With no request that is
@@ -11970,12 +11976,18 @@ def _kernel_documented_gap_applies(abs_gap_tolerance: Optional[float]) -> bool:
     ``min`` mapping instead conjoined an absolute ``gap_tol = min(rel, a)``, which
     for small ``a`` switches the relative criterion off altogether: GAMS ``optca=0``
     (read as ``a = 1e-9``, see ``gams/link.py``) left cstr nt=5 at a relative gap of
-    6.6e-8 against ``optcr=1e-6`` branching until ``reslim``. A LOOSER request keeps
-    ``min``: that is the case #1243 declines and #1330 warns about.
+    6.6e-8 against ``optcr=1e-6`` branching until ``reslim``.
+
+    #2731: a LOOSER request gets the documented criterion too. It used to keep the
+    ``min`` mapping, whose conjoined absolute ceiling ``min(rel, a)`` made loosening
+    ``a`` from 1e-6 to 2e-6 cost the relative stop: a model certified in 5 nodes at
+    1e-6 ran to its node limit at 2e-6 with a relative gap of 2.45e-5 against
+    ``gap_tolerance=1e-4``, and nothing was warned in ``1e-6 < a <= gap_tolerance``.
+    The documented criterion is monotone in ``a``: for a fixed valid pair and
+    relative tolerance, loosening the absolute tolerance never turns a stop into a
+    continue. ``=0`` on the gate restores the #1243 mapping (and its #1330 warning).
     """
-    if not _kernel_documented_gap_enabled():
-        return False
-    return abs_gap_tolerance is None or float(abs_gap_tolerance) <= _DEFAULT_ABS_GAP_TOL
+    return _kernel_documented_gap_enabled()
 
 
 def _kernel_cutoff_slack_enabled() -> bool:
@@ -13472,7 +13484,8 @@ _MIP_NLP_IGNORED_OPTIONS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
     ("deterministic", lambda v: bool(v)),
     ("batch_size", lambda v: v != 16),
     ("strategy", lambda v: v != "best_first"),
-    ("ipopt_options", lambda v: v is not None),
+    # #2732: an EMPTY dict requests nothing, under either spelling.
+    ("ipopt_options", lambda v: bool(v)),
     ("sparse", lambda v: v is not None),
     ("cutting_planes", lambda v: v is not False),
     ("psd_cuts", lambda v: v is not False),
@@ -13502,14 +13515,13 @@ _MIP_NLP_IGNORED_OPTIONS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
     ("subnlp_options", lambda v: v is not None),
     ("root_cut_rounds", lambda v: v is not None),
     ("root_cut_max", lambda v: v is not None),
-    # #1323: every method in this family converges on the RELATIVE gap alone.
-    # The option was neither honoured nor refused nor warned about, so a convex
-    # MINLP auto-routed to OA ran the baseline trace and stalled at an absolute
-    # gap of 186 under `abs_gap_tolerance=1e4`. Listed here, the auto-route
-    # declines and the spatial B&B path -- which does honour it -- takes the
-    # model (3 nodes against the route's 241 on the issue's repro); an explicit
-    # solver="mip-nlp" warns and proceeds, as with every other entry.
-    ("abs_gap_tolerance", lambda v: v is not None),
+    # ``abs_gap_tolerance`` is NOT listed (#2730). #1323 listed it because every
+    # method in the family converged on the relative gap alone; ``oa``, ``ecp``
+    # and ``lp_nlp_bb`` now read the request in every stopping test
+    # (``_gap.requested_abs_gap``), and the auto-route picks only those. The
+    # methods and masters that still cannot honour it are named by
+    # ``_mip_nlp_abs_gap_unhonoured``, which the explicit ``solver="mip-nlp"``
+    # path warns with, as #1323 requires.
     # A native GDP method (``gdp_method="loa"``, ...) names an engine, like
     # ``nlp_bb=``. The family refuses it outright (solve-routing §4 rule 1), so
     # auto-routing such a call raised a conflict the caller never created: every
@@ -13591,6 +13603,32 @@ def _refuse_retired_structure_cuts(structure_cuts: Any) -> None:
             "discopt._relax.symbolic.cut_recognizer.recognize_and_inject(model) "
             "before solve(). Omit the option otherwise."
         )
+
+
+def _mip_nlp_abs_gap_unhonoured(
+    abs_gap_tolerance: Optional[float], method: Any, mip_nlp_kwargs: Mapping[str, Any]
+) -> bool:
+    """Would the MIP-NLP call drop an ``abs_gap_tolerance`` the caller set (#2730)?
+
+    Honoured by ``oa``/``ecp``/``lp_nlp_bb`` on the in-house or HiGHS master under
+    the default profile, and by ``goa`` (#2734). A Gurobi master and the SHOT
+    profile's direct strategies stop on their own criteria, and ``fp`` never
+    reads it.
+    """
+    if abs_gap_tolerance is None:
+        return False
+    from discopt.solvers.mip_nlp import abs_gap_tolerance_honoured
+
+    try:
+        honoured = abs_gap_tolerance_honoured(method)
+    except ValueError:
+        return False  # an unknown method raises its own error downstream
+    if not honoured:
+        return True
+    if str(mip_nlp_kwargs.get("milp_solver", "auto")).strip().lower() == "gurobi":
+        return True
+    profile = mip_nlp_kwargs.get("mip_nlp_profile", "default")
+    return profile not in (None, "default")
 
 
 def _mip_nlp_ignored_options(values: Mapping[str, Any]) -> list[str]:
@@ -13786,18 +13824,29 @@ def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
         hit: Optional[Model] = cached[1]
         return hit
     result: Optional[Model] = None
+    # #2492: the solve's deadline (published by ``solve_model``; ``None`` outside a
+    # solve) stops the probe's walks. Past it ``WalkDeadlineReached`` propagates
+    # and nothing is cached: an unfinished probe is not an answer.
+    from discopt._relax.presolve_deadline import WalkDeadline
+
+    abort = getattr(model, "_solve_deadline", None)
+    walk = WalkDeadline(abort)
+    walk.check()
     # #2487: nonlinear terms of unary-defined discrete columns are tabulated as
     # polynomials in their binaries first; the substituted model is used only if
     # the multilinear pass then makes it a pure MILP.
     source = model
     if has_finite_domain_work(model):
         source = _get_transformation("discrete.finite_domain").apply(model)
-    reformed = _get_transformation("binary.multilinear").apply(source)
+        walk.check()
+    reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
     if reformed is not source:
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
         from discopt._relax.term_classifier import classify_nonlinear_terms
 
-        nl = classify_nonlinear_terms(reformed)
+        walk.check()
+        nl = classify_nonlinear_terms(reformed, abort_deadline=abort)
+        walk.check()
         pure_milp = not (
             nl.bilinear
             or nl.trilinear
@@ -14007,10 +14056,20 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     if _convex_route_exact_milp_first_enabled():
         from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
         from discopt._relax.finite_domain_substitution import has_finite_domain_work
+        from discopt._relax.presolve_deadline import WalkDeadlineReached
 
-        if (
-            has_binary_multilinear_work(model) or has_finite_domain_work(model)
-        ) and _exact_binary_multilinear_milp(model) is not None:
+        try:
+            exact = (
+                has_binary_multilinear_work(model) or has_finite_domain_work(model)
+            ) and _exact_binary_multilinear_milp(model) is not None
+        except WalkDeadlineReached:
+            return (
+                None,
+                "not routed: the time limit ran out in the exact pure-MILP probe "
+                "(binary multilinear, #187)",
+                {},
+            )
+        if exact:
             return (
                 None,
                 "not routed: the model has an exact pure-MILP linearization (binary "
@@ -18245,15 +18304,26 @@ def _declared_box_fbbt_refutes(model: Model, time_limit: float) -> bool:
     cap_s = min(_EARLY_FBBT_CAP_S, _EARLY_FBBT_FRAC * float(time_limit))
     if not cap_s > 0.0:
         return False
-    try:
-        rep = readonly_model_repr(model)
-    except Exception as exc:  # noqa: BLE001 -- the early pass declines the same way
-        logger.debug("early FBBT: declined; model_to_repr refused: %s: %s", type(exc).__name__, exc)
-        return False
-    lbs, ubs = rep.fbbt(max_iter=20, tol=1e-8, time_limit_ms=max(1, int(1000 * cap_s)))
-    # #1852's test: a proven-empty box comes back as ``[+inf, -inf]`` on every block.
-    gap = np.asarray(lbs, dtype=np.float64) - np.asarray(ubs, dtype=np.float64)
-    return bool(np.any(gap > 1e-8))
+
+    def _run() -> bool:
+        try:
+            rep = readonly_model_repr(model)
+        except Exception as exc:  # noqa: BLE001 -- the early pass declines the same way
+            logger.debug(
+                "early FBBT: declined; model_to_repr refused: %s: %s", type(exc).__name__, exc
+            )
+            return False
+        lbs, ubs = rep.fbbt(max_iter=20, tol=1e-8, time_limit_ms=max(1, int(1000 * cap_s)))
+        # #1852's test: a proven-empty box comes back as ``[+inf, -inf]`` on every block.
+        gap = np.asarray(lbs, dtype=np.float64) - np.asarray(ubs, dtype=np.float64)
+        return bool(np.any(gap > 1e-8))
+
+    # Rust FBBT recurses one native frame per expression node, with no guard: a
+    # left-deep chain of 40,000 bilinear terms (160,003 nodes) segfaulted here on the
+    # 8 MiB main-thread stack, before ``solve_model``'s deep worker was reached. It
+    # needs about 88 bytes a node (13.8 MiB on that chain), so it runs on the same
+    # worker as the other pre-solve phases.
+    return _run_deep_if_needed(model, _run)
 
 
 def _heur_first_enabled() -> bool:
@@ -18559,7 +18629,7 @@ def _run_deep_if_needed(model: Model, fn: Callable[[], _T]) -> _T:
     depth = _max_expr_node_count(model)
     if depth <= _DEEP_SOLVE_DEPTH_GATE:
         return fn()
-    out: _T = _run_with_deep_recursion(fn, depth_need=min(4000 + 8 * depth, 1_000_000))
+    out: _T = _run_with_deep_recursion(fn, depth_need=min(4000 + 8 * depth, 1_000_000), nodes=depth)
     return out
 
 
@@ -18673,6 +18743,74 @@ def _heur_first_prestart_rerun_enabled() -> bool:
     )
 
 
+#: The start worker's own deadline, as a share of the phase's first pass counted
+#: from its start (``_heur_start_worker_enabled``). Not tuned: the entry experiment's
+#: value (``performance-plan.md`` section 186).
+_HEUR_START_WORKER_FRAC = 0.75
+
+
+def _heur_start_worker_enabled() -> bool:
+    """``DISCOPT_HEUR_START_WORKER`` (#2492), read when the phase starts. Default ON
+    since its section 5 panel; ``=0`` keeps the start in-process.
+
+    ON: the heuristics-first phase's shared start (the NLP relaxation every scheduled
+    heuristic starts from) is solved in a child process
+    (:mod:`discopt._heur_worker`) that starts with the phase, beside the pre-start
+    heuristics, instead of after them in the phase's own process. When the start is
+    needed the phase takes the child's answer if it has one, else solves the start
+    in-process as without the worker; an answer that arrives later replaces the start
+    for every heuristic not yet started when it is strictly better (a converged
+    relaxation over an iterate; :class:`_HeurFirstPass`). Only where there is a pre-start
+    heuristic to overlap, the solve passes no ``ipopt_options``/``pounce_options``
+    (the phase's backend is a closure and does not travel), the machine has at least
+    3 cores and the model pickles; elsewhere the start is solved in-process as before.
+
+    Measured (``performance-plan.md`` section 186, 30 s solves, 3 reps per arm):
+    deb8 and nuclear14a a point in 3 of 3 runs ON, 0 of 3 OFF; waterno2_18 3 of 3 ON,
+    1 of 3 OFF. Panel (113 instances): cert-clean, certified 59 -> 59, no loss that
+    survived its recheck. Not solver math: the start is only a start and every point
+    is verified on the declared model.
+
+    The gate counts cores, not load. The panel ran 2 solves at a time on 4 cores;
+    more parallel solves than cores (each adding a child during its phase) is
+    unmeasured. The child runs with ``RAYON_NUM_THREADS=1``: it solves one NLP."""
+    return os.environ.get("DISCOPT_HEUR_START_WORKER", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _heur_start_worker_launch(
+    model: Model,
+    budget: float,
+    t0: float,
+    backend: Optional[Callable],
+    pre: list,
+    tuning: Any,
+):
+    """The phase's :class:`discopt._heur_worker.StartWorker`, or ``None`` when the
+    start stays in-process (see :func:`_heur_start_worker_enabled`)."""
+    if not pre or backend is not None or not _heur_start_worker_enabled():
+        return None
+    from discopt._heur_worker import StartWorker
+
+    child_deadline = t0 + _HEUR_START_WORKER_FRAC * budget
+    wall = time.time() + (child_deadline - time.perf_counter())
+    worker = StartWorker.launch(model, wall, tuning)
+    HEUR_START_WORKER_STATS["started" if worker else "declined"] += 1
+    return worker
+
+
+def _heur_start_worker_clip(model: Model, got: tuple[np.ndarray, str]) -> tuple[np.ndarray, str]:
+    """The worker's ``(x, src)`` clipped into the model's current box."""
+    from discopt import heuristics as _H
+
+    lb, ub = _H._box(model)
+    return np.clip(np.asarray(got[0], dtype=np.float64), lb, ub), got[1]
+
+
 def _heur_first_backend(nlp_options: Optional[dict]) -> Optional[Callable]:
     """The NLP backend for the phase's heuristics: the default one with the caller's
     ``ipopt_options`` / ``pounce_options`` merged over each solve's own, its wall cap
@@ -18750,7 +18888,6 @@ def _heur_first_run(
     convex_checked: bool = False,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The body of :func:`_heur_first_point`, under its published deadline."""
-    from discopt import heuristics as _H
 
     # #2490: not on a model the syntactic walker proves convex (``convex_checked``:
     # the caller, ``Model.solve``, already asked :func:`_heur_first_convex_skip`).
@@ -18802,6 +18939,47 @@ def _heur_first_run(
     if schedule and schedule[0][0] == "lp_feasibility_pump":
         pre.append(schedule[0])
         schedule = schedule[1:]
+    worker = _heur_start_worker_launch(model, budget, t0, backend, pre, tuning)
+    try:
+        return _heur_first_after_pre(
+            model,
+            budget,
+            t0,
+            deadline,
+            backend,
+            ext,
+            ext_until,
+            tuning,
+            schedule,
+            pre,
+            start_deadline,
+            uc_lp_tried,
+            worker,
+        )
+    finally:
+        if worker is not None:
+            worker.kill()
+
+
+def _heur_first_after_pre(
+    model: Model,
+    budget: float,
+    t0: float,
+    deadline: float,
+    backend: Optional[Callable],
+    ext: float,
+    ext_until: Optional[float],
+    tuning: Any,
+    schedule: list[tuple[str, float]],
+    pre: list[tuple[str, float]],
+    start_deadline: float,
+    uc_lp_tried: bool,
+    worker: Any,
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """:func:`_heur_first_run` from the pre-start heuristics on; ``worker`` is the
+    shared start's :class:`discopt._heur_worker.StartWorker`, or ``None``."""
+    from discopt import heuristics as _H
+
     # Parity phase 5 (``_heur_first_prestart_rerun_enabled``): a pre-start heuristic
     # stopped at its cap, with its cap. Only one the schedule below does not also run
     # (the pump, which left it above; LP-only undercover's heuristic has its own slot).
@@ -18840,16 +19018,45 @@ def _heur_first_run(
     # the midpoint is passed explicitly instead.
     start = None
     src = "midpoint"
-    try:
-        start, src = _H._relaxation_start(
-            model,
-            _H._evaluator(model),
-            _H._backend({} if backend is None else {"backend": backend}),
-            start_deadline,
-        )
-    except Exception as exc:  # noqa: BLE001 - logged at WARNING; the midpoint is used
-        logger.warning(
-            "heuristics-first (#2469): shared start failed (%s: %s)", type(exc).__name__, exc
+    late: Optional[Callable[[], Optional[tuple[np.ndarray, str]]]] = None
+    got = None
+    if worker is not None and worker.done.is_set() and worker.result is not None:
+        # #2492 (``_heur_start_worker_enabled``): the worker started with the phase
+        # and has answered: its start, with no in-process solve.
+        got = worker.result
+        start, src = _heur_start_worker_clip(model, got)
+        HEUR_START_WORKER_STATS[f"at_start:{src}"] += 1
+    else:
+        # Not answered yet (or no worker): the in-process start, as without the
+        # worker. Waiting for the worker instead lost waterno2_24, whose relaxation
+        # does not converge: the worker ran to its own later deadline and the first
+        # pass ran from the midpoint (``performance-plan.md`` section 186).
+        try:
+            start, src = _H._relaxation_start(
+                model,
+                _H._evaluator(model),
+                _H._backend({} if backend is None else {"backend": backend}),
+                start_deadline,
+            )
+        except Exception as exc:  # noqa: BLE001 - logged at WARNING; the midpoint is used
+            logger.warning(
+                "heuristics-first (#2469): shared start failed (%s: %s)",
+                type(exc).__name__,
+                exc,
+            )
+        if worker is not None:
+            HEUR_START_WORKER_STATS[f"in_process:{src}"] += 1
+            late = lambda: (  # noqa: E731
+                _heur_start_worker_clip(model, worker.result)
+                if worker.done.is_set() and worker.result is not None
+                else None
+            )
+    if worker is not None:
+        logger.info(
+            "heuristics-first (#2492): start worker %s (%s); start %s",
+            "answered" if got is not None else "not answered yet",
+            worker.error or worker.info,
+            src,
         )
     if start is None:
         start = _H._clipped_midpoint(model)
@@ -18858,7 +19065,7 @@ def _heur_first_run(
     # iterate here (``solvers._nlp_feasible_stop``); the shared start above did not.
     from discopt.solvers._nlp_feasible_stop import first_point_phase
 
-    ctx = _HeurFirstPass(start=start, src=src, uc_lp_tried=uc_lp_tried)
+    ctx = _HeurFirstPass(start=start, src=src, uc_lp_tried=uc_lp_tried, late=late)
     # The pre-start heuristics stopped on time head the second pass, in the order
     # they ran (dict order).
     starved: dict[str, float] = dict(pre_starved)
@@ -18908,15 +19115,93 @@ def _heur_first_run(
             model._solve_deadline = deadline
 
 
-@dataclasses.dataclass(frozen=True)
+#: How good a start ``heuristics._relaxation_start`` returned, by its ``src``: a
+#: converged relaxation over an iterate over the midpoint (``_HeurFirstPass``).
+_START_RANK = {"midpoint": 0, "nlp_relaxation_iterate": 1, "nlp_relaxation": 2}
+
+
 class _HeurFirstPass:
     """What a pass of the schedule shares: the start, where it came from (``rens``
     needs a relaxation solution, #2516) and whether LP-only undercover already ran
-    (the scheduled undercover then skips that reference, #2492)."""
+    (the scheduled undercover then skips that reference, #2492).
 
-    start: np.ndarray
-    src: str
-    uc_lp_tried: bool
+    ``late``, when given, is asked for a better start each time the start is read
+    while it is not a converged relaxation: the start worker's answer once it has
+    arrived (``_heur_start_worker_enabled``). It replaces the start only when it is
+    strictly better by :data:`_START_RANK` (a converged relaxation over an iterate,
+    either over the midpoint), and only once. A heuristic already running keeps its
+    start."""
+
+    __slots__ = ("_late", "_src", "_start", "uc_lp_tried")
+
+    def __init__(
+        self,
+        start: np.ndarray,
+        src: str,
+        uc_lp_tried: bool,
+        late: Optional[Callable[[], Optional[tuple[np.ndarray, str]]]] = None,
+    ) -> None:
+        self._start = start
+        self._src = src
+        self.uc_lp_tried = uc_lp_tried
+        self._late = late
+
+    def _upgrade(self) -> None:
+        if self._late is None or _START_RANK.get(self._src, 0) >= _START_RANK["nlp_relaxation"]:
+            return
+        got = self._late()
+        if got is None:
+            return
+        self._late = None  # the worker has answered: asked once
+        if _START_RANK.get(got[1], 0) > _START_RANK.get(self._src, 0):
+            self._start, self._src = got
+            HEUR_START_WORKER_STATS[f"late:{self._src}"] += 1
+            logger.info("heuristics-first (#2492): start worker answered late: %s", self._src)
+
+    @property
+    def start(self) -> np.ndarray:
+        self._upgrade()
+        return self._start
+
+    @property
+    def src(self) -> str:
+        self._upgrade()
+        return self._src
+
+
+#: Seconds one ``verify_point`` takes on a model, measured once per model object by
+#: :func:`_heur_first_verify_seconds` (#2723).
+_HEUR_FIRST_VERIFY_S: "weakref.WeakKeyDictionary[Model, float]" = weakref.WeakKeyDictionary()
+
+
+def _heur_first_verify_seconds(model: Model, start: Optional[np.ndarray]) -> float:
+    """Wall seconds of one ``verify_point`` on ``model``, measured the first time it
+    is asked for, then kept. The verdict is not used, only the time.
+
+    Measured on ``start`` (or the clipped midpoint) with its integer columns rounded
+    into their integer hull, so the point clears the bounds-and-integrality test and
+    the rows are evaluated, as they are for every point a heuristic returns. An
+    unsnapped midpoint stops at its first fractional integer column: 0.04 s on
+    watercontamination0202 against 0.24 s snapped and 0.25 s for the point
+    ``linear_rounding`` found there."""
+    hit = _HEUR_FIRST_VERIFY_S.get(model)
+    if hit is not None:
+        return hit
+    from discopt import heuristics as _H
+    from discopt.validation.feasibility import column_layout, snap_integers, verify_point
+
+    x = _H._clipped_midpoint(model) if start is None else np.asarray(start, dtype=np.float64)
+    layout = column_layout(model)
+    if x.shape == (layout.total,) and layout.bounds_match:
+        lo = np.where(layout.is_int, np.ceil(layout.lb - 1e-9), layout.lb)
+        hi = np.where(layout.is_int, np.floor(layout.ub + 1e-9), layout.ub)
+        with np.errstate(invalid="ignore"):
+            x = np.clip(snap_integers(model, x, layout=layout), lo, hi)
+    t = time.perf_counter()
+    verify_point(model, x, with_objective=True)
+    took = time.perf_counter() - t
+    _HEUR_FIRST_VERIFY_S[model] = took
+    return took
 
 
 def _heur_first_try(
@@ -18941,7 +19226,21 @@ def _heur_first_try(
     from discopt import heuristics as _H
 
     extra = {} if backend is None else {"backend": backend}
-    h_deadline = min(deadline, time.perf_counter() + cap)
+    # #2723: a point a heuristic returns is checked twice after the NLP that found
+    # it stopped at the cap -- by the heuristic's own row check and by
+    # ``verify_point`` in ``heuristics._finish`` -- and both evaluate every row of the
+    # model. That is kept back from the cap, measured on this model, as ``lp_dive``
+    # keeps back its own verification (#2491). Measured on watercontamination0202
+    # (107,209 rows) in the phase: the two checks ran 0.17 s and 0.38 s past the
+    # NLP's stop, and ``linear_rounding`` returned 0.7 s past its cap.
+    # The measurement (once per model) is charged to this heuristic's cap.
+    t_in = time.perf_counter()
+    reserve = 2.0 * _heur_first_verify_seconds(model, start)
+    cap = cap - reserve - (time.perf_counter() - t_in)
+    if cap <= 0.05:
+        HEUR_FIRST_STATS[f"{name}:cap_below_verify_reserve"] += 1
+        return None, "time_limit"
+    h_deadline = min(deadline - reserve, time.perf_counter() + cap)
     _phase_dl = model.__dict__.get("_solve_deadline")
     model._solve_deadline = h_deadline
     h_token = _ROLE1_DEADLINE.set(h_deadline)
@@ -19103,7 +19402,10 @@ def _lp_dive_scoped(
     model._solve_deadline = deadline
     _role1 = _ROLE1_DEADLINE.set(deadline)
     try:
-        r = _H.lp_dive(model, time_limit=budget, stop=stop, threads=threads, **dive_kw)
+        # The time left to the published deadline, not ``budget`` again: the call
+        # starts after the deep-recursion worker and the context copy (#2492).
+        left = max(0.0, deadline - time.perf_counter())
+        r = _H.lp_dive(model, time_limit=left, stop=stop, threads=threads, **dive_kw)
     except Exception as exc:  # noqa: BLE001 - logged at WARNING; the solve continues
         logger.warning("lp_dive (#2491) raised %s: %s", type(exc).__name__, exc)
         return None
@@ -19345,7 +19647,7 @@ def _lp_dive_process_enabled() -> bool:
     alone, 3.8-4.8 s in the solve, section 175.1), and a cancelled dive thread runs
     its call in flight to the end, beside the search; a process is killed.
 
-    Measured (section 184): the dive alone does more in its own process (gastrans582
+    Measured (section 191): the dive alone does more in its own process (gastrans582
     cold17_95: 1520 OBBT LPs and 76 nodes, against 1219 and 23 as a thread). Points:
     on the 10 gastrans582 instances of #2595, 30 s, pooled over two panels, 21 of 40
     runs against 19 of 40 (within the run-to-run spread: the same thread code found 7
@@ -19700,6 +20002,11 @@ HEUR_FIRST_STATS: collections.Counter = collections.Counter()
 #: Wall seconds per heuristic in :func:`_heur_first_point` (probes, #2490): the
 #: per-class cost record lead 3 of #2490 (order the phase by model class) needs.
 HEUR_FIRST_WALLS: collections.defaultdict[str, float] = collections.defaultdict(float)
+#: What the phase's start worker did (probes, #2492): ``started``/``declined``, then
+#: ``at_start:<src>`` (its answer was in) or ``in_process:<src>``, and ``late:<src>``
+#: when a later answer replaced the start. Kept apart from :data:`HEUR_FIRST_STATS`,
+#: whose keys are heuristics.
+HEUR_START_WORKER_STATS: collections.Counter = collections.Counter()
 
 #: ``(model, x_flat)`` of the heuristics-first point for the solve in progress
 #: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it
@@ -19869,7 +20176,7 @@ def _scoped_deep_recursion(fn: _F) -> _F:
                 worker_state["failures"] = list(_CALLBACK_FAILURES.failures)
 
         try:
-            return _run_with_deep_recursion(_run_and_capture, depth_need=depth_need)
+            return _run_with_deep_recursion(_run_and_capture, depth_need=depth_need, nodes=depth)
         finally:
             if worker_state.get("ran_on_worker"):
                 if worker_state.get("enforced"):
@@ -20290,9 +20597,12 @@ def _stamp_layer_timing(fn: _F) -> _F:
         # on a multi-solve call, which is the right way to be wrong here: a bucket
         # that quietly exceeds its own wall is the class of nonsense this whole
         # change exists to remove.
-        native = min(spent["rust"] + spent["pounce"], wall)
+        native = min(spent["rust"] + spent["pounce"] + spent["highs"], wall)
         result.rust_time = native
         result.pounce_time = min(spent["pounce"], native)
+        # #2766: HiGHS is native C++, so its time is part of ``rust_time`` (all
+        # native code) and reported on its own as a subset, like POUNCE.
+        result.highs_time = min(spent["highs"], native - result.pounce_time)
         # Everything that is not native Rust is interpreted Python.
         result.python_time = max(0.0, wall - native)
         result.jax_time = min(spent["jax"], result.python_time)
@@ -20735,6 +21045,32 @@ def _cyipopt_installed() -> bool:
         return False
 
 
+_SOLVE_MODEL_ENTRY_T0: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "discopt_solve_model_entry_t0", default=None
+)
+
+
+def _starts_solve_model_clock(fn):
+    """Start ``solve_model``'s ``time_limit`` clock at its caller's entry (#2723).
+
+    The body anchored ``_solve_t0`` some 700 lines in, after the decorators' scopes
+    and the body's own set-up; measured 0.11 s on a 10^5-column model, every one of
+    which ran past the caller's limit. The body reads this on its first line, so a
+    nested ``solve_model`` cannot overwrite it before it is read.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        token = _SOLVE_MODEL_ENTRY_T0.set(time.perf_counter())
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _SOLVE_MODEL_ENTRY_T0.reset(token)
+
+    return wrapper
+
+
+@_starts_solve_model_clock
 @_runs_solve_result_checks
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
@@ -21301,6 +21637,9 @@ def solve_model(
     # The lift race re-enters ``solve_model`` with these, so each of its arms is
     # the same solve the caller asked for, differing only in its time limit.
     _ipx_entry_args = dict(locals())
+    # #2723: the clock ``_starts_solve_model_clock`` started at entry (read after
+    # the line above, which must capture only the arguments).
+    _solve_entry_t0 = _SOLVE_MODEL_ENTRY_T0.get()
     # --- Complementarity relations must be lowered before we solve (#1147) ---
     # This is the boundary every solve passes through, including the callers
     # that never touch ``Model.solve`` (differentiable_solve, primal_heuristics).
@@ -21462,7 +21801,8 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _solve_t0 = time.perf_counter()
+    # #2723: from ``solve_model``'s entry, so its set-up above is charged too.
+    _solve_t0 = time.perf_counter() if _solve_entry_t0 is None else _solve_entry_t0
     _ROUTE_SETUP.seconds = 0.0
 
     def _remaining_budget() -> float:
@@ -22354,6 +22694,11 @@ def solve_model(
         # explicit solver='mip-nlp' that is the caller's own trade, so warn;
         # the #1059 auto-route consults the same table and refuses instead.
         ignored_mip_nlp_options = _mip_nlp_ignored_options(_mip_nlp_option_values)
+        _abs_gap_dropped = _mip_nlp_abs_gap_unhonoured(
+            abs_gap_tolerance, mip_nlp_method, {**(mip_nlp_options or {}), **mip_nlp_kwargs}
+        )
+        if _abs_gap_dropped:
+            ignored_mip_nlp_options.append("abs_gap_tolerance")
         if kwargs:
             ignored_mip_nlp_options.extend(sorted(kwargs))
         _declare_strategy_ignored(ignored_mip_nlp_options)
@@ -22438,6 +22783,7 @@ def solve_model(
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
                 initial_point=_mip_nlp_x0,
+                abs_gap_tolerance=None if _abs_gap_dropped else abs_gap_tolerance,
                 **mip_nlp_kwargs,
             )
         except Exception as _route_exc:  # noqa: BLE001 - see below
@@ -22543,6 +22889,15 @@ def solve_model(
             or _route_remaining < _CONVEX_ROUTE_FALLBACK_FLOOR_S
         ):
             assert _mip_nlp_result is not None  # only a raise leaves this None
+            # #2734: a method that resolved its own stopping pair (GOA: ``rel_gap``
+            # and ``abs_tol`` on AMP, ``rel_gap`` and the request on convex OA)
+            # is judged by it, as direct AMP is; ``None`` keeps this solve's abs.
+            _eff = getattr(_mip_nlp_result, "_effective_gap_tolerances", None)
+            if _eff is not None:
+                _GAP_TOLERANCES[-1] = (
+                    float(_eff[0]),
+                    _GAP_TOLERANCES[-1][1] if _eff[1] is None else float(_eff[1]),
+                )
             return _mip_nlp_result
         # A route that RAISED has no result to return, so the floor above cannot
         # apply to it -- returning ``None`` from ``solve_model`` would turn a
@@ -23280,7 +23635,11 @@ def solve_model(
         # takes ``gap_tolerance`` and nothing else -- exactly the GDPopt-LOA
         # route's situation below, and it was the one route in the family with
         # no declaration.
-        _warn_abs_gap_ignored("gdp_method='oa' (MINLP outer approximation)", abs_gap_tolerance)
+        # #2730: ``oa``/``ecp`` now honour it unless the master or profile cannot.
+        _oa_method = "ecp" if mip_nlp_kwargs.get("ecp_mode", False) else "oa"
+        _oa_abs_dropped = _mip_nlp_abs_gap_unhonoured(abs_gap_tolerance, _oa_method, mip_nlp_kwargs)
+        if _oa_abs_dropped:
+            _warn_abs_gap_ignored("gdp_method='oa' (MINLP outer approximation)", abs_gap_tolerance)
 
         from discopt.transformations import get as _get_transformation
 
@@ -23290,11 +23649,12 @@ def solve_model(
 
         return solve_mip_nlp(
             model,
-            method="ecp" if mip_nlp_kwargs.get("ecp_mode", False) else "oa",
+            method=_oa_method,
             time_limit=time_limit,
             gap_tolerance=gap_tolerance,
             max_iterations=max_nodes,
             nlp_solver=nlp_solver,
+            abs_gap_tolerance=None if _oa_abs_dropped else abs_gap_tolerance,
             **mip_nlp_kwargs,
         )
 
@@ -23594,10 +23954,13 @@ def solve_model(
     # with the affine-output rule; its keys map through the same
     # ``dependent_columns_for_model`` below (``SolverTuning.defined_vars``).
     if _presolve_deadline.afford("find_functionally_dependent_names"):
+        # #2723: the whole-solve (role-1) deadline only; see the detectors' docstrings.
         if _tuning().defined_vars:
-            _dependent_var_names = find_defined_variables(model)
+            _dependent_var_names = find_defined_variables(model, deadline=_role1_deadline())
         else:
-            _dependent_var_names = find_functionally_dependent_names(model)
+            _dependent_var_names = find_functionally_dependent_names(
+                model, deadline=_role1_deadline()
+            )
 
     # --- Pure-binary multilinear exact linearization (issue #187) ---
     # A polynomial objective/constraint over binary-valued variables ({0,1}
@@ -23636,7 +23999,19 @@ def solve_model(
         and _presolve_deadline.afford("binary_multilinear")
         and (has_binary_multilinear_work(model) or has_finite_domain_work(model))
     ):
-        _bml = _exact_binary_multilinear_milp(model)
+        from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+        try:
+            _bml = _exact_binary_multilinear_milp(model)
+        except WalkDeadlineReached:
+            # #2492: an unfinished probe adopts nothing (the pass is optional;
+            # skipping it only weakens structure recognition, as ``afford`` does).
+            _presolve_deadline.record_abandoned("binary_multilinear")
+            logger.info(
+                "binary-multilinear linearization: the time limit ran out in the "
+                "exact pure-MILP probe; not adopted"
+            )
+            _bml = None
         if _bml is not None:
             logger.info(
                 "binary-multilinear linearization: exact pure-MILP "
@@ -25122,7 +25497,12 @@ def solve_model(
                 and incumbent_callback is None
                 and not _observe_tree
                 and not lagrangian_bound
-                and not (abs_gap_tolerance is not None and abs_gap_tol < gap_tolerance)
+                # #2736: no comparison of ``abs_gap_tol`` with ``gap_tolerance``
+                # here. An absolute gap has objective units and a relative one is
+                # dimensionless, so comparing them says nothing about whether the
+                # separator is supported; both engines below take
+                # ``abs_gap_tolerance`` (HiGHS ``mip_abs_gap``, the Rust engine's
+                # ``abs_gap_tol``), as the ordinary MILP route already relies on.
             ):
                 _spec_fn = getattr(cut_callback, "native_milp_spec", None)
                 _relu_spec = _spec_fn(model) if callable(_spec_fn) else None
@@ -25361,6 +25741,7 @@ def solve_model(
             gap_tolerance=gap_tolerance,
             certify_convex=True,
             withheld_out=_withheld,
+            abs_gap_tol=abs_gap_tolerance,
         )
         result.convex_fast_path = True
         if result.status == "optimal":
@@ -25374,6 +25755,7 @@ def solve_model(
             nlp_solver,
             gap_tolerance,
             withheld_reason=_withheld[-1] if _withheld else None,
+            abs_gap_tol=abs_gap_tolerance,
         )
         if polished is not None:
             return polished
@@ -33115,6 +33497,25 @@ class _ConvexNLPCertificate(NamedTuple):
     bound: Optional[float] = None
     better_x: Optional[np.ndarray] = None
     better_obj: Optional[float] = None
+    #: #2735: ``False`` when ``bound`` is a valid lower bound that closes the gap at
+    #: the default absolute tolerance but not at the caller's tighter request: kept
+    #: for reporting, never a certificate.
+    gap_closed: bool = True
+
+
+#: #2735: the absolute gap the convex-NLP certificate's refinement must reach --
+#: the caller's ``abs_gap_tolerance``, set by :func:`_solve_continuous` for its
+#: duration (its polish and Gauss-Newton retries inherit it). ``None``: the
+#: default :data:`_DEFAULT_ABS_GAP_TOL`.
+_CERT_ABS_GAP_TOL: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "discopt_cert_abs_gap_tol", default=None
+)
+
+
+def _certificate_abs_gap_tol() -> float:
+    """The absolute gap :func:`_no_witness_certificate` refines towards (#2735)."""
+    v = _CERT_ABS_GAP_TOL.get()
+    return _DEFAULT_ABS_GAP_TOL if v is None else v
 
 
 def _convex_nlp_certificate_gap(
@@ -35354,7 +35755,15 @@ def _no_witness_certificate(
             better_obj=None if best_x is None else float(best_f),
         )
 
-    if _gap_values_converged(best_f, min(bound_r, best_f), gap_tolerance):
+    # #2735: refine towards the caller's absolute request, not the default: a
+    # tighter one must try the Newton and multiplier refinements below before
+    # giving up, and a looser one may stop sooner.
+    abs_tol = _certificate_abs_gap_tol()
+
+    def _closed(bound: float, tol: float = abs_tol) -> bool:
+        return _gap_values_converged(best_f, min(bound, best_f), gap_tolerance, tol)
+
+    if _closed(bound_r):
         return _cert(bound_r)
 
     # 2. The tangent bound is tightest at the minimizer of L_r; an IPM point is
@@ -35374,7 +35783,7 @@ def _no_witness_certificate(
         if bound_n > best_f + slack:
             return None  # a valid bound above a feasible point: the premises failed
         bound_r = max(bound_r, bound_n)
-        if _gap_values_converged(best_f, min(bound_r, best_f), gap_tolerance):
+        if _closed(bound_r):
             return _cert(bound_r)
 
     # 3. Dual repair. A coordinate with no curvature in L_r (an epigraph variable
@@ -35407,9 +35816,15 @@ def _no_witness_certificate(
         if bound_f > best_f + slack:
             return None  # a valid bound above a feasible point: the premises failed
         bound_r = max(bound_r, bound_f)
-        if _gap_values_converged(best_f, min(bound_r, best_f), gap_tolerance):
+        if _closed(bound_r):
             return _cert(bound_r)
 
+    # #2735: every refinement ran and the caller's tighter request is still open.
+    # A bound that closes at the default tolerance is still a valid, useful bound:
+    # keep it for reporting, marked open, so no caller publishes it as a
+    # certificate (before, the refinements were skipped and it was published).
+    if abs_tol < _DEFAULT_ABS_GAP_TOL and _closed(bound_r, _DEFAULT_ABS_GAP_TOL):
+        return _cert(bound_r)._replace(gap_closed=False)
     return unbounded
 
 
@@ -36004,6 +36419,7 @@ def _convex_polish_resolve(
     nlp_solver: str,
     gap_tolerance: float,
     withheld_reason: Optional[str] = None,
+    abs_gap_tol: Optional[float] = None,
 ) -> Optional[SolveResult]:
     """One tight re-solve of a convex NLP whose certificate was withheld (#2389).
 
@@ -36062,6 +36478,7 @@ def _convex_polish_resolve(
         initial_point=x0,
         gap_tolerance=gap_tolerance,
         certify_convex=True,
+        abs_gap_tol=abs_gap_tol,
     )
     if polished.status != "optimal":
         return None
@@ -36122,6 +36539,7 @@ def _solve_continuous(
     widen_columns: Optional[tuple[np.ndarray, np.ndarray]] = None,
     widened_out: Optional[list] = None,
     withheld_out: Optional[list] = None,
+    abs_gap_tol: Optional[float] = None,
 ) -> SolveResult:
     """Solve a purely continuous model directly with NLP solver (no B&B).
 
@@ -36160,7 +36578,42 @@ def _solve_continuous(
     "barrier_parameter"}``, with the primal half already delivered as
     ``initial_point``. It is honoured on the POUNCE backend and ignored (with a
     log line) elsewhere, since only POUNCE exposes a primal-dual start.
+
+    ``abs_gap_tol`` (#2735) is what the convex certificate refines its bound
+    towards (:data:`_CERT_ABS_GAP_TOL`); the polish and Gauss-Newton re-solves made
+    inside inherit it. ``None`` keeps any enclosing request, else the default
+    :data:`_DEFAULT_ABS_GAP_TOL`.
     """
+    if abs_gap_tol is not None:
+        # Re-enter with the request in force. Every parameter is passed by name
+        # (no ``*args`` wrapper): ``test_912_wall_budget_inventory`` maps a clock
+        # read handed in as ``t_start`` to the deadline gates in this body, and a
+        # signature it cannot read hides them.
+        token = _CERT_ABS_GAP_TOL.set(_resolve_abs_gap_tolerance(abs_gap_tol))
+        try:
+            return _solve_continuous(
+                model,
+                time_limit,
+                ipopt_options,
+                t_start,
+                nlp_solver=nlp_solver,
+                initial_point=initial_point,
+                warm_start=warm_start,
+                gap_tolerance=gap_tolerance,
+                certify_convex=certify_convex,
+                tighten_bounds=tighten_bounds,
+                raw_status_out=raw_status_out,
+                pounce_scaling=pounce_scaling,
+                equilibrate_rows=equilibrate_rows,
+                midpath_out=midpath_out,
+                withhold_diverging=withhold_diverging,
+                pinned_out=pinned_out,
+                widen_columns=widen_columns,
+                widened_out=widened_out,
+                withheld_out=withheld_out,
+            )
+        finally:
+            _CERT_ABS_GAP_TOL.reset(token)
     # Single-NLP solves need reliable KKT convergence. The pure-JAX IPM's
     # acceptable-tolerance check only covers bound complementarity, so on
     # problems with unbounded variables and inequality constraints it can
@@ -36630,6 +37083,22 @@ def _solve_continuous(
             _gap_certified = False
             _cert = None
 
+    # #2735: a bound kept open (valid, but short of the caller's tighter absolute
+    # request after every refinement) is published as a bound, never as the
+    # certificate: the point is feasible, the gap is not closed.
+    if _cert is not None and _cert.bound is not None and not _cert.gap_closed:
+        logger.info(
+            "Convex NLP: the first-order bound %.6g does not reach the requested "
+            "absolute gap %.3g after refinement; reporting the point feasible (#2735).",
+            _cert.bound,
+            _certificate_abs_gap_tol(),
+        )
+        status = "feasible"
+        _gap_certified = False
+        _open_bound = True
+    else:
+        _open_bound = False
+
     # #1499: the certificate rests on a rigorous first-order bound (an exhibited
     # point beat the NLP's), so publish THAT bound, and the better point if one was
     # found -- never f(x) of a point a feasible witness has already beaten.
@@ -36669,8 +37138,13 @@ def _solve_continuous(
     # bound/gap/time equal the reported ones.
     _c_bound = obj_val if status == "optimal" else None
     _c_gap = _optimal_relative_gap(obj_val) if status == "optimal" and obj_val is not None else None
-    if status == "optimal" and _rigorous_bound_internal is not None and obj_val is not None:
+    if (
+        (status == "optimal" or _open_bound)
+        and _rigorous_bound_internal is not None
+        and obj_val is not None
+    ):
         # Internal space is minimization; map the bound back to the model's sense.
+        # #2735: an open bound (feasible, short of the request) is published too.
         _c_bound = (
             -_rigorous_bound_internal
             if model._objective.sense == ObjectiveSense.MAXIMIZE
@@ -44216,7 +44690,12 @@ def _qp_convex_certificate(
     # the tangent bound already certifies it to a relative gap of 2e-13
     # (test_1537_recentre's ``cont_sq_loop``, #1605). Gating on it withheld a
     # certified answer and removed no false one.
-    if cert is None or cert.bound is None or cert.complementarity_rel > max(gap_tolerance, 1e-6):
+    if (
+        cert is None
+        or cert.bound is None
+        or not cert.gap_closed  # #2735: a bound kept for reporting only
+        or cert.complementarity_rel > max(gap_tolerance, 1e-6)
+    ):
         return None
     if projected and cert.better_x is None:
         # The certified point is the projected one, not the backend's: report it.
@@ -50024,6 +50503,8 @@ def _solve_milp_lazy_native(
                 time_limit=max(0.05, min(_MILP_LAZY_REPAIR_SUB_S, 0.1 * remaining)),
                 gap_tolerance=gap_tolerance,
                 lazy_callback=_separate_sub,
+                abs_gap_tolerance=abs_tol,
+                objective_offset=obj_const,
             )
             rep["seconds"] += time.perf_counter() - t0
             rep["attempts"] += 1
@@ -50066,6 +50547,13 @@ def _solve_milp_lazy_native(
         terminate_callback=_checkin,
         incumbent_callback=_repair if _repair_on else None,
         overruled_callback=_overruled,
+        # #2733: stop on the objective this route publishes, ``sign * (c @ x +
+        # obj_const)``, and on the absolute tolerance it judges that pair by. The
+        # engine's values stay constant-free (``obj_const`` is added below, once),
+        # so the repair's ``c @ x`` cutoffs and the restarts' saved incumbents keep
+        # their units; only the relative test's denominator moves.
+        abs_gap_tolerance=abs_tol,
+        objective_offset=obj_const,
     )
     _mark_callbacks_enforced()
     wall_time = time.perf_counter() - t_start

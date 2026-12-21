@@ -205,6 +205,11 @@ timed_phases!(
     FarkasExactSolve,
     FarkasExactReduced,
     FarkasExactFinal,
+    // #2720: the fraction-free solve's back-substitution, and its basis solves.
+    FarkasFfBacksub,
+    FarkasFfBasisSolve,
+    // #2720: exact attempts on the reference route because a work sink is metering.
+    FarkasExactMetered,
     DualFtran,
     DualUpdate,
     DualLuUpdate,
@@ -345,6 +350,8 @@ counters!(
     // rank-deficient or its enclosure did not verify.
     NodeNsProjectTry,
     NodeNsProjectRescue,
+    NodeNsProjectBasisTry,
+    NodeNsProjectBasisRescue,
     NodeNsProjectSingular,
     Phase1Pivots,
     // highs-parity P3.2: exact open-column Farkas checks run / that certified.
@@ -371,6 +378,13 @@ counters!(
     // Attempt still certified Optimal, but with the sharper x_B values.
     RefinedRecoveryAttemptsDual,
     RefinedRecoveryRescuesDual,
+    // #2708: of the dual Attempts, those whose fresh factorization of the final
+    // basis was refused (a numerically singular basis cannot certify optimality),
+    // and those whose reduced costs on the fresh refined factor were dual
+    // infeasible though the working factor's were not. Both return None -> cold
+    // solve instead of certifying "Optimal" from the flagged working factor.
+    RefinedRecoveryFactorFailDual,
+    RefinedRecoveryDualInfeasDual,
     // Dual-simplex anti-cycling (discopt#364): degenerate dual pivots (entering
     // reduced cost ≈ 0 → no dual-objective progress) that accumulate the stall
     // count, and how often that stall crossed the threshold and switched the dual
@@ -499,6 +513,17 @@ counters!(
     LpPresolveTaken,
     LpPresolveDeclined,
     LpPresolveCleanupPivots,
+    // #2722 DISCOPT_LP_PRESOLVE_FARKAS: a reduced LP's Farkas ray mapped back to the
+    // given LP that certified there (the from-scratch solve skipped), and one that did not.
+    LpPresolveFarkasCertified,
+    LpPresolveFarkasRefused,
+    // A mapped ray too far from a certificate in floating point to try exactly.
+    LpPresolveFarkasFar,
+    // #2722: a dual breakdown inside `NoColdFallback` returned no answer instead of
+    // cold-solving the LP; the LP presolve's scoped reduced attempt that broke down and
+    // re-solved the reduced LP unscoped.
+    DualColdFallbackSkipped,
+    LpPresolveReducedResolved,
     LazyNearIntegralBranch,
     // #2481 DISCOPT_MILP_LAZY_HEUR: heuristic points handed to a lazy separator, and
     // the ones it accepted that became the incumbent.
@@ -568,6 +593,17 @@ counters!(
     FarkasExactRayExported,
     FarkasExactProvedAgain,
     FarkasExactFloatRefuted,
+    // #2720: fraction-free solves whose work bound passed a reference cap, and the
+    // exact attempts redone the reference way because of one.
+    FarkasFfOverCap,
+    FarkasFfRerun,
+    // #2720: exact attempts on the fraction-free route, and those left on the
+    // reference route because a work sink (a heuristic sub-MIP's budget) is metering.
+    FarkasFfAttempt,
+    FarkasFfMetered,
+    // #2720/#2722: `solve_rect` calls that ran the fraction-free elimination (only
+    // the legacy pivots have that form; #2722's Markowitz pivots stay rational).
+    FarkasFfSolve,
     TolRobustFarkasRefused,
     // ...and FBBT emptiness verdicts confirmed over the relaxed rows / refused there.
     TolRobustFbbtConfirm,
@@ -587,6 +623,13 @@ counters!(
     // sub-MIP's answer instead of re-decided on the original
     // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).
     SubMipInfeasibleTrusted,
+    // #2720: a sub-MIP LP's refused Farkas ray taken as is (`TrustFloatInfeasible`),
+    // and the node LPs pruned on it.
+    FarkasSubMipTrusted,
+    NodeLpSubMipTrusted,
+    // #2720: a claim-mode reduced search stopped once it could no longer prove
+    // infeasibility; the original is solved instead.
+    ClaimReducedUndecided,
     // Top-level solves whose presolve/reduced infeasible verdict was returned as a
     // claim (`MilpOptions::presolve_infeasible_claim`, the IIS probes; #2225).
     PresolveInfeasibleClaimed,
@@ -927,6 +970,12 @@ counters!(
     UnboundedRejectRowResidual,
     UnboundedRejectObjective,
     UnboundedRejectBox,
+    // #2747: ray entries at or below the ray's roundoff floor (`ε·max|d|`) zeroed
+    // before the `A d = 0` check (`ray_certifies_unbounded`).
+    UnboundedRayRoundoffZeroed,
+    // #2747: `cold_dual_csc` kept an `Unbounded` verdict whose ray certified on the
+    // original data, instead of handing the LP back for a cold primal re-solve.
+    ColdDualUnboundedKept,
     // #1597: an uncertified ray resolved by the exact ratio test — a basic column
     // moving toward a finite bound at a sub-`tol` rate is taken as the blocker and
     // pivoted on, instead of refusing the LP as `Numerical`.
@@ -1082,6 +1131,9 @@ counters!(
     // ... and of those, solves whose certificate was then withdrawn because the
     // search ended without an incumbent at or below the cutoff (#2598 review).
     MilpNoiseRelaxCutoffWithdrawn,
+    // ... and of those, solves re-run without the cutoff box after a search that ran
+    // to completion (#2749 follow-up): the optimum may lie above the cutoff.
+    MilpNoiseRelaxCutoffRetry,
     MilpBoundContradictedDecert,
     // `DISCOPT_MILP_ROW_SIDE_ROUND` (default ON): row sides tightened to an integer at the root
     // because every column of the row is integer with an integral coefficient
@@ -1427,6 +1479,13 @@ counters!(
     DualRefactorizations,
     DualRefacCap,
     DualRefacFtFail,
+    // #2705: refactorizations due to HiGHS's synthetic clock (the solve ticks since
+    // the build reached the build's own; `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK`) and to its
+    // update limit (5000 updates), in the dual loop and in the primal loops.
+    DualRefacClock,
+    DualRefacUpdateLimit,
+    RefacClock,
+    RefacUpdateLimit,
     // Why GMI separation produced nothing. `separate_gomory_cols` had FIVE
     // uncounted early returns, so a panel that never once looked at a tableau row
     // reported "0 cuts" — indistinguishable from "looked and found none". That is

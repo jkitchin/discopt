@@ -123,9 +123,10 @@ def test_flag_off_deducts_exactly_zero(monkeypatch):
     # Exact equality, deliberately: `==`, not `approx`. The KERNEL deduction is
     # literally zero; what is forwarded is the limit less ``Model.solve``'s own
     # pre-work, which it reports exactly (charged since the post-#1929 sweep).
-    from discopt.modeling.core import last_solve_prework_seconds
+    from discopt.modeling.core import last_solve_kept_back_seconds, last_solve_prework_seconds
 
-    expected = _TIME_LIMIT - last_solve_prework_seconds()
+    # ... less what it keeps back after that (#2723), also reported exactly.
+    expected = (_TIME_LIMIT - last_solve_prework_seconds()) - last_solve_kept_back_seconds()
     assert forwarded == expected, f"flag-off budget drifted: {forwarded!r} != {expected!r}"
     assert last_solve_prework_seconds() < 1.0
     assert _ck.last_attempt_seconds() == 0.0, (
@@ -149,10 +150,10 @@ def test_flag_off_is_exact_on_the_fallback_reserve_path_too(monkeypatch):
         monkeypatch, kernel_on=False, attempt_s=0.0, model_fn=_reserve_model
     )
     assert attempts == 0
-    from discopt.modeling.core import last_solve_prework_seconds
+    from discopt.modeling.core import last_solve_kept_back_seconds, last_solve_prework_seconds
 
     remaining = _TIME_LIMIT - last_solve_prework_seconds()
-    expected = remaining - 0.35 * remaining
+    expected = (remaining - 0.35 * remaining) - last_solve_kept_back_seconds()
     assert forwarded == expected, f"reserve arithmetic drifted: {forwarded!r} != {expected!r}"
 
 

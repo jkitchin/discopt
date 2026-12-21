@@ -109,6 +109,7 @@ from typing import Optional
 
 import numpy as np
 
+from discopt._relax.presolve_deadline import WalkDeadline
 from discopt._relax.scalarize import scalar_matmul_contraction
 from discopt.modeling.core import (
     BinaryOp,
@@ -454,7 +455,12 @@ class _ExpandCtx:
     """Shared state of one reformulation attempt: the (var, elem) -> reference
     registry, the binary/integer-likeness caches, and the expansion-work budget."""
 
-    def __init__(self, max_monomials: int = _MAX_MONOMIALS) -> None:
+    def __init__(
+        self, max_monomials: int = _MAX_MONOMIALS, abort_deadline: Optional[float] = None
+    ) -> None:
+        # #2492: the caller's abort deadline (``reformulate_binary_multilinear``);
+        # charged with the same operations as the work budget below.
+        self.walk = WalkDeadline(abort_deadline)
         # The largest polynomial worth building: a body with more monomials than
         # this is refused as soon as it has them (see ``_poly_accumulate``).
         self.max_monomials = max_monomials
@@ -508,6 +514,7 @@ def _poly_accumulate(out: dict, q: dict, ctx: _ExpandCtx, sign: float) -> None:
     ctx.ops += len(q)
     if ctx.ops > _MAX_EXPAND_OPS:
         raise _Unsupported("expansion work budget exceeded")
+    ctx.walk.tick(len(q))
     for m, c in q.items():
         nc = out.get(m, 0.0) + sign * c
         if nc == 0.0:
@@ -528,6 +535,7 @@ def _poly_mul(p: dict, q: dict, ctx: _ExpandCtx) -> dict:
     ctx.ops += len(p) * len(q)
     if ctx.ops > _MAX_EXPAND_OPS:
         raise _Unsupported("expansion work budget exceeded")
+    ctx.walk.tick(len(p) * len(q))
     out: dict = {}
     for m1, c1 in p.items():
         for m2, c2 in q.items():
@@ -662,6 +670,7 @@ def _leaf_product_poly(node: Expression, ctx: _ExpandCtx) -> Optional[dict]:
     ctx.ops += visited
     if ctx.ops > _MAX_EXPAND_OPS:
         raise _Unsupported("expansion work budget exceeded")
+    ctx.walk.tick(visited)
     if coef == 0.0:
         return {}
     return {_Mono(tuple(keys)) if keys else _EMPTY: coef}
@@ -700,6 +709,7 @@ def _expand_to_multilinear(root: Expression, ctx: _ExpandCtx) -> dict:
         ctx.ops += 1
         if ctx.ops > _MAX_EXPAND_OPS:
             raise _Unsupported("expansion work budget exceeded")
+        ctx.walk.tick()
         memo[id(node)] = _expand_eval(node, memo, ctx)
     return memo[id(root)]
 
@@ -1226,21 +1236,27 @@ def _model_carries_unsupported_state(model: Model) -> bool:
     return False
 
 
-def reformulate_binary_multilinear(model: Model) -> Model:
+def reformulate_binary_multilinear(model: Model, abort_deadline: Optional[float] = None) -> Model:
     """Return an equivalent pure-MILP model with every binary multilinear
     monomial exactly Fortet/Glover-linearized (and objective squares of
     integer-valued forms secant-encoded), or *model* unchanged when the
     structure is out of scope or a budget is exceeded (both signalled by
     ``_Unsupported``). Any other exception -- a broken complementarity
     provenance chain (#1147) or a defect -- propagates: returning the input on an
-    arbitrary error made a crashed pass read as "nothing to do" (#1497)."""
+    arbitrary error made a crashed pass read as "nothing to do" (#1497).
+
+    ``abort_deadline`` (#2492; an absolute ``time.perf_counter()`` time, ``None``
+    for none): past it the expansion stops and
+    :class:`~discopt._relax.presolve_deadline.WalkDeadlineReached` propagates, so
+    an unfinished pass is never read as "out of scope". ``None`` is the pass as
+    before, operation for operation."""
     try:
-        return _reformulate(model)
+        return _reformulate(model, abort_deadline)
     except _Unsupported:
         return model
 
 
-def _reformulate(model: Model) -> Model:
+def _reformulate(model: Model, abort_deadline: Optional[float] = None) -> Model:
     obj = model._objective
     if obj is None:
         return model
@@ -1261,7 +1277,7 @@ def _reformulate(model: Model) -> Model:
     # after it is built (#2487: ``pb302095``'s objective has 165,900 products, and
     # expanding all of them took 4 s only to be refused at the row cap).
     n_flat = sum(v.size for v in model._variables)
-    ctx = _ExpandCtx(min(_MAX_MONOMIALS, _MAX_ROWS + n_flat + 1))
+    ctx = _ExpandCtx(min(_MAX_MONOMIALS, _MAX_ROWS + n_flat + 1), abort_deadline)
     if objvar_row is None:
         obj_body = _process_body(obj.expression, ctx, eff=mu)
     else:
@@ -1282,6 +1298,7 @@ def _reformulate(model: Model) -> Model:
         seen_products.update(m for m in con_bodies[-1].flat if len(m) >= 2)
         if len(model._constraints) + len(seen_products) > _MAX_ROWS:
             return model
+        ctx.walk.check()
 
     all_bodies = [obj_body, *con_bodies]
 
@@ -1348,6 +1365,7 @@ def _reformulate(model: Model) -> Model:
     aux: dict[frozenset, Variable] = {}
     aux_rows: list[Constraint] = []
     for i, mono in enumerate(sorted(monos, key=lambda m: tuple(sorted(m)))):
+        ctx.walk.tick()
         z = Variable(
             new_model._fresh_name(f"_bml_z{i}"), VarType.CONTINUOUS, (), 0.0, 1.0, new_model
         )
@@ -1378,6 +1396,7 @@ def _reformulate(model: Model) -> Model:
 
     def _encode_square(sq: _SquareTerm) -> Variable:
         nonlocal sq_counter
+        ctx.walk.tick()
         y = Variable(
             new_model._fresh_name(f"_bml_y{sq_counter}"),
             VarType.CONTINUOUS,
@@ -1420,6 +1439,7 @@ def _reformulate(model: Model) -> Model:
     new_obj_expr = _rebuild(obj_body)
     rebuilt: list[Constraint] = []
     for c, pbody in zip(model._constraints, con_bodies):
+        ctx.walk.check()
         # Rebuild EVERY body from its expansion, not only those that gained
         # aux terms: a body like ``b*b + x`` expands to the *linear* ``b + x``
         # (no aux, so no "work"), but keeping the original nonlinear

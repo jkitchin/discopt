@@ -1793,6 +1793,12 @@ impl TreeManager {
         ((self.incumbent_value - self.global_lower_bound) / denom).max(0.0)
     }
 
+    /// Incumbent objective (`+inf` while there is none) and global lower bound
+    /// (`-inf` while unknown), for a caller that forms its own gap (#2733).
+    pub fn gap_pair(&self) -> (f64, f64) {
+        (self.incumbent_value, self.global_lower_bound)
+    }
+
     /// Current **absolute** optimality gap, `incumbent - global_lb`.
     ///
     /// Infinite while either side is missing. Clamped at zero for the same

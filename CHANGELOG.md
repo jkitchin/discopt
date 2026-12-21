@@ -24,6 +24,16 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`pounce-solver>=0.23` (core dependency and the `pounce` extra; was `>=0.22`).**
+  POUNCE 0.23.0 fixes two false verdicts: contradictory constraints certified optimal
+  when the iterate diverged (pounce#1394), and feasible models far from their start
+  reported infeasible (pounce#1397). It also stops certifying mixed-scale objectives
+  that are still moving (pounce#1404), and moves its linear solver to FERAL 0.27.0,
+  where a factorization that overflows fails instead of reporting success. Its breaking
+  changes are in Rust structs (`FeralConfig`, `ConvCheckOptions`, `OptErrorConvCheck`)
+  that discopt does not use. The staged Pyodide wheel
+  (`crates/discopt-wasm/web/wheels/`) is POUNCE's own 0.23.0 build, copied from the
+  `v0.23.0` tag. The MIPcc27 image pins `pounce-solver==0.23.0`.
 - **The native spatial kernel accepts a 1-D atom over a pinned base (#2679).**
   `DISCOPT_KERNEL_PINNED_BASE` (default ON) claims the 4 empty slots the relaxation holds
   for an atom whose base columns are all fixed, as #2423 did for monomials. GDPlib `cstr`
@@ -47,6 +57,22 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The native spatial kernel certified a false optimum on MINLPLib `maxmineig2`
+  (default options).** #2649's tolerance-robust Farkas verdict (a node LP empty only
+  within the feasibility tolerance is bounded over the widened box, not fathomed) ran
+  at the root only. Since #2715 the kernel is seeded at 0.40455, both children of the
+  root were fathomed by exact rays, and the solve returned `optimal` at 0.39737 (the
+  optimum is 0.3955069). `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES` (default ON; `=0`
+  restores root-only) applies the verdict at every node. The same rule had let GDPlib
+  `cstr_nt5_hull_0008` certify 3.008872066 to a 1e-6 gap while a point at 3.0088622
+  passes `verify_point`. On 654 kernel-routed MINLPLib instances at 30 s: wrong 1 -> 0,
+  certified 360 -> 362, wall unchanged. A very tight gap on such models costs more: a
+  1e-6 certificate on `cstr_nt5_bigm_0006` is no longer reached in 120 s.
+- **The LP/NLP-BB route without `highspy` restarted its lazy master too late (#2721).**
+  `DISCOPT_LP_NLP_BB_LATE_RESTART_GATE` (default ON) turns off #2223 restarts at the
+  check-in where the #2470 HiGHS phase would have fired. With `highspy` blocked,
+  `batchs121208m` and `squfl030-100persp` certify again (231 -> 233 on the 323 routed
+  MINLPLib instances).
 - **`maxmineig2` certifies again (#2649).** Since #2593 root OBBT tightens the root box,
   and every local NLP the NLP-relaxation pump's seed solved over the tightened box landed
   in a worse basin (0.697 against the optimum 0.3955); the solve ended `feasible` at the

@@ -47,6 +47,18 @@ catastrophically (many large terms summing to a small value) can carry more, and
 open box side gets no width term. So the bound is rigorous up to the evaluator's
 accuracy at that scale -- ~1e-15 relative, eight orders below the 1.5e-7 crossings this
 module exists to remove -- not an interval-arithmetic proof.
+
+That assumption failed on a row that cancels catastrophically (#2752: ``C (1 - (C w +
+1)/(C w + 2))``, ``C = 2**53``, evaluates to 2 where it is ~1, and a bound of 2 was
+certified against a minimum of 1). So where the evaluator's expressions are known
+(:func:`_row_sources`), the objective and every row the LP dual reads are enclosed by
+outward-rounded interval AD at ``x̂`` (:func:`_rigorous_widening`) and widened by the
+enclosed value error plus the enclosed slope error times the distance across the box;
+a row whose error is unbounded is dropped, an objective whose error is unbounded makes
+the node abstain. Only an atom outside the interval-AD table (reported as the whole
+line, e.g. ``c @ x``), a builder row, or an evaluator without its model keeps the
+few-ulp charge alone. Measured cost: ~19 ms per node bound on cvxnonsep_nsig30 (143
+calls, +10-15% wall), nothing on instances whose nodes never reach this path.
 """
 
 from __future__ import annotations
@@ -207,6 +219,121 @@ def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad, deadline=None):
     return None, None, "linearised node LP: " + str(val)
 
 
+def _row_sources(evaluator):
+    """``(model, objective_expr, negate, row_exprs)`` behind ``evaluator``, or ``None``.
+
+    ``row_exprs[i]`` is the scalar expression of evaluator row ``i`` (its body, rows in
+    the evaluator's C-order fan-out of each constraint), or ``None`` where it cannot be
+    named (a builder row, an array body that cannot be indexed). Cached on the
+    evaluator. ``None`` when the evaluator exposes no model and source constraint list
+    (a wrapper or lifted evaluator): the rows keep the few-ulp charge then.
+    """
+    cached = getattr(evaluator, "_safe_bound_row_sources", _UNSET)
+    if cached is not _UNSET:
+        return cached
+    out = None
+    try:
+        out = _row_sources_uncached(evaluator)
+    finally:
+        try:
+            evaluator._safe_bound_row_sources = out
+        except AttributeError:
+            pass
+    return out
+
+
+_UNSET = object()
+
+
+def _row_sources_uncached(evaluator):
+    from discopt.modeling.core import builder_row_of
+
+    model = getattr(evaluator, "_model", None)
+    src = getattr(evaluator, "_source_constraints", None)
+    negate = getattr(evaluator, "_negate", None)
+    if model is None or src is None or negate is None or model._objective is None:
+        return None
+    if getattr(evaluator, "_holes", None):
+        return None  # numpy-evaluated holes: no expression to enclose
+    rows: list = []
+    for c in src:
+        body = c.body
+        shape = tuple(getattr(body, "shape", ()) or ())
+        size = int(np.prod(shape)) if shape else 1
+        if builder_row_of(c) is not None:
+            rows.extend([None] * size)
+            continue
+        if not shape:
+            rows.append(body)
+            continue
+        for k in range(size):
+            try:
+                rows.append(body[np.unravel_index(k, shape)])
+            except Exception:  # an array form the modeling layer cannot index
+                rows.append(None)
+    return model, model._objective_expression(), bool(negate), rows
+
+
+def _enclosure_error(expr, model, box, val, grad_row, dist, negate=False):
+    """Rigorous bound on ``|val - e(x̂)| + sum_j |grad_j - de/dx_j(x̂)| dist_j``.
+
+    ``e`` is ``expr`` (negated when ``negate``), enclosed by outward-rounded interval
+    forward AD on the degenerate box ``x̂``. ``val``/``grad_row`` are the evaluator's
+    value and dense gradient row there; ``dist`` the per-column distance from ``x̂``
+    to the far side of the node box (``inf`` on an open side). Returns ``inf`` when the
+    enclosure is not finite or a gradient error meets an open side, ``None`` when the
+    expression cannot be walked (an unsupported atom, which interval AD reports as the
+    whole line): the caller keeps the few-ulp charge.
+    """
+    from discopt._relax.convexity.interval_ad import IntervalHessianTooLarge, interval_hessian
+
+    try:
+        ad = interval_hessian(expr, model, box, compact=True)
+    except (IntervalHessianTooLarge, ValueError, RecursionError):
+        return None
+    vlo, vhi = float(ad.value.lo), float(ad.value.hi)
+    glo = np.asarray(ad.grad.lo, dtype=np.float64).ravel()
+    ghi = np.asarray(ad.grad.hi, dtype=np.float64).ravel()
+    if vlo == -np.inf and vhi == np.inf:
+        # The whole line at a degenerate box: the walk met an atom outside the
+        # interval-AD table (``interval_ad``'s unbounded sentinel, e.g. ``c @ x``),
+        # not a measured error. No enclosure; the few-ulp charge stands.
+        return None
+    if negate:
+        vlo, vhi = -vhi, -vlo
+        glo, ghi = -ghi, -glo
+    if not (np.isfinite(vlo) and np.isfinite(vhi)):
+        return np.inf
+    err = max(val - vlo, vhi - val, 0.0)
+    sup = ad.support if ad.support is not None else np.arange(glo.size)
+    g = np.asarray(grad_row, dtype=np.float64).copy()
+    gerr = np.abs(g)  # outside the support the true partial is exactly 0
+    if sup.size:
+        gs = g[sup]
+        if not (np.all(np.isfinite(glo)) and np.all(np.isfinite(ghi))):
+            return np.inf
+        gerr[sup] = np.maximum(np.maximum(gs - glo, ghi - gs), 0.0)
+    nz = gerr > 0.0
+    if np.any(nz & ~np.isfinite(dist)):
+        return np.inf
+    with np.errstate(over="ignore"):
+        e = err + float(gerr[nz] @ dist[nz])
+    # The sum itself rounds: a relative ulp margin, outward.
+    return e * (1.0 + 4.0 * FLOAT_EPS * (int(nz.sum()) + 2)) if np.isfinite(e) else np.inf
+
+
+def _point_box(model, xh):
+    from discopt._relax.convexity.interval import Interval
+
+    box = {}
+    off = 0
+    for v in model._variables:
+        vals = np.asarray(xh[off : off + v.size], dtype=np.float64).reshape(v.shape)
+        box[v] = Interval(vals.copy(), vals.copy())
+        off += v.size
+    return box if off == xh.size else None
+
+
 def convex_node_safe_bound(
     evaluator,
     x: np.ndarray,
@@ -235,6 +362,44 @@ def convex_node_safe_bound(
     if budget is not None:
         budget.record(bound is not None)
     return bound, why
+
+
+def _rigorous_widening(evaluator, xh, xl, xu, f, grad, g, J, y):
+    """``(objective_error, row_errors)`` from interval enclosures at ``xh`` (#2752), or
+    ``None`` when the evaluator's expressions are unknown (the few-ulp charge stands).
+
+    ``row_errors[i]`` is 0 for a row the dual ``y`` does not read and for a row that
+    cannot be walked (unsupported atom: few-ulp charge), ``inf`` for a row whose error
+    is unbounded. ``objective_error`` is ``inf`` when the objective's is.
+    """
+    src = _row_sources(evaluator)
+    if src is None:
+        return None
+    model, obj_expr, negate, rows = src
+    m = g.shape[0]
+    if len(rows) != m:
+        return None
+    box = _point_box(model, xh)
+    if box is None:
+        return None
+    dist = np.maximum(xh - xl, xu - xh)
+    dobj = _enclosure_error(obj_expr, model, box, f, grad, dist, negate=negate)
+    if dobj is None:
+        dobj = 0.0
+    drow = np.zeros(m)
+    if m:
+        Jr = sp.csr_matrix(J)
+        n = xh.size
+        for i in np.flatnonzero(np.asarray(y[:m]) != 0.0):
+            expr = rows[i]
+            if expr is None:
+                continue
+            row = np.zeros(n)
+            lo_, hi_ = Jr.indptr[i], Jr.indptr[i + 1]
+            row[Jr.indices[lo_:hi_]] = Jr.data[lo_:hi_]
+            e = _enclosure_error(expr, model, box, float(g[i]), row, dist)
+            drow[i] = 0.0 if e is None else e
+    return float(dobj), drow
 
 
 def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
@@ -310,6 +475,28 @@ def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
         return None, why
     if y.shape != (sf.m,) or not np.all(np.isfinite(y)):
         return None, "linearised node LP dual is not finite"
+    # #2752: the few-ulp charge above assumes the evaluator is accurate to a few ulps.
+    # A row that cancels catastrophically is not: ``C (1 - (C w + 1)/(C w + 2))`` with
+    # ``C = 2**53`` evaluates to 2 (slope -2) at ``w = 1`` against ~1 (slope ~-1), and
+    # the tangent rows certified 2 against a minimum of 1. Where the expressions are
+    # known, the objective and every row the bound reads (``y_i != 0``; a row with a
+    # zero multiplier does not enter it) are enclosed by interval AD at ``x̂`` and
+    # widened by the enclosed value error plus the enclosed slope error across the box.
+    # A row whose error is unbounded is dropped (sides opened: the LP only grows).
+    ext = _rigorous_widening(evaluator, xh, xl, xu, f, grad, g, J, y)
+    if ext is not None:
+        dobj, drow = ext
+        if not np.isfinite(dobj):
+            return None, "objective value or slope cannot be enclosed at the node point"
+        obj_const -= dobj
+        drop = ~np.isfinite(drow)
+        if np.any(drop) or np.any(drow > 0.0):
+            w = np.where(drop, 0.0, drow)
+            s_lo = np.where(drop, -INF, np.where(s_lo > -INF, s_lo - w, s_lo))
+            s_hi = np.where(drop, INF, np.where(s_hi < INF, s_hi + w, s_hi))
+        sf = StdForm.from_arrays(
+            np.r_[grad, np.zeros(m)], A, np.zeros(m), np.r_[xl, s_lo], np.r_[xu, s_hi], obj_const
+        )
     lp_obj = lp_val + sf.obj_const
     bound, _prov, reason = certify_lp_dual(y, sf, lp_obj, deadline=deadline, exact=False)
     # Every multiplier gives a valid bound (weak duality), so the zero vector is a second

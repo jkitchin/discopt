@@ -61,6 +61,12 @@ use std::collections::HashMap;
 
 const INF: f64 = f64::INFINITY;
 
+/// Exact rounding error of `v = fl(a + b)` (Knuth's two-sum), as a magnitude.
+fn two_sum_err(a: f64, b: f64, v: f64) -> f64 {
+    let bb = v - a;
+    ((a - (v - bb)) + (b - bb)).abs()
+}
+
 /// A coefficient at most this fraction of its row's largest is noise to the presolve
 /// rules ([`Work::is_noise`]); and a singleton row's lone coefficient at most this in
 /// absolute value is left alone.
@@ -1371,7 +1377,13 @@ impl Work {
         self.ops.push(PostOp::Subst { s, t, a, b, rhs });
         self.row_alive[r] = false;
         // x_s = rhs/a + f x_t, f = -b/a.
-        self.substitute_col(s, t, rhs / a, -b / a);
+        // x_s = rhs/a + f x_t, f = -b/a, both rounded: their exact errors (one fma
+        // residual each) go to `substitute_col`, which relaxes the rows it rewrites by
+        // what the rounding can move them (#2756).
+        let (c0, f) = (rhs / a, -b / a);
+        let ec0 = (c0.mul_add(a, -rhs) / a).abs();
+        let ef = (f.mul_add(a, b) / a).abs();
+        self.substitute_col_err(s, t, c0, f, ec0, ef);
         self.stats.doubleton_eqs += 1;
         true
     }
@@ -1380,6 +1392,20 @@ impl Work {
     /// mark `s` removed. The caller records the postsolve step and has made `x_t`'s
     /// bounds imply `x_s`'s.
     fn substitute_col(&mut self, s: usize, t: usize, c0: f64, f: f64) {
+        self.substitute_col_err(s, t, c0, f, 0.0, 0.0);
+    }
+
+    /// [`Self::substitute_col`] with `c0` and `f` known only to within `ec0` and `ef`
+    /// (absolute). Every rewritten row is relaxed by the most the rounding of the
+    /// substitution can move its activity over `x_t`'s box: the errors of `c0` and `f`
+    /// and the exact rounding errors (fma / two-sum) of the products and sums written.
+    /// An exact substitution relaxes nothing. Without it, `583000 * (9/11)` rounded one
+    /// ulp above 477000 left `(e + 2^-34) t + z <= e` (`e = 2^-16`), which cuts the
+    /// optimum `t = 1` once propagation or probing rounds `t <= 0.99999619` (#2756).
+    /// With `x_t` unbounded the row is left unrelaxed (no finite bound to scale by), and
+    /// so is an equation (see the comment at the relaxation).
+    fn substitute_col_err(&mut self, s: usize, t: usize, c0: f64, f: f64, ec0: f64, ef: f64) {
+        let tmax = self.l[t].abs().max(self.u[t].abs());
         self.col_alive[s] = false;
         self.offset += self.c[s] * c0;
         self.c[t] += self.c[s] * f;
@@ -1394,21 +1420,60 @@ impl Work {
             let coef = self.rows[q].1[p];
             self.rows[q].0.swap_remove(p);
             self.rows[q].1.swap_remove(p);
+            let sh = coef * c0;
+            // Error of the side shift: `c0`'s own, the product's, each side's sum.
+            let mut side_err = coef.abs() * ec0 + coef.mul_add(c0, -sh).abs();
+            let (mut e_lo, mut e_up) = (0.0f64, 0.0f64);
             if self.lo[q].is_finite() {
-                self.lo[q] -= coef * c0;
+                let v = self.lo[q] - sh;
+                e_lo = two_sum_err(self.lo[q], -sh, v);
+                self.lo[q] = v;
             }
             if self.up[q].is_finite() {
-                self.up[q] -= coef * c0;
+                let v = self.up[q] - sh;
+                e_up = two_sum_err(self.up[q], -sh, v);
+                self.up[q] = v;
             }
-            self.shift[q] += coef * c0;
+            side_err += e_lo.max(e_up);
+            self.shift[q] += sh;
             let add = coef * f;
+            // Error of the coefficient written on x_t: `f`'s own, the product's, the sum.
+            let mut coef_err = coef.abs() * ef + coef.mul_add(f, -add).abs();
             if let Some(pt) = self.rows[q].0.iter().position(|&k| k == t) {
-                self.rows[q].1[pt] += add;
+                let old = self.rows[q].1[pt];
+                let v = old + add;
+                coef_err += two_sum_err(old, add, v);
+                self.rows[q].1[pt] = v;
                 self.cancel_entry(q, pt);
             } else if add != 0.0 {
                 self.rows[q].0.push(t);
                 self.rows[q].1.push(add);
                 self.col_rows[t].push(q);
+            }
+            // With `x_t` unbounded a coefficient error has no finite reach to relax by;
+            // the row is left exact (main never relaxed it either). A known gap, listed
+            // on PR #2765 with the equation case below.
+            let slack = if coef_err == 0.0 {
+                side_err
+            } else if tmax.is_finite() {
+                side_err + coef_err * tmax
+            } else {
+                0.0
+            };
+            // Equations are left exact, as HiGHS leaves them: a range of width 1e-15
+            // would cost every equation-only rule downstream (doubleton substitution,
+            // equation probing) on any substitution with a non-dyadic ratio, and the
+            // rules that read an equation compare it with a tolerance.
+            if slack > 0.0 && slack.is_finite() && self.lo[q] != self.up[q] {
+                // Outward, with a few ulps of margin for the relaxation's own rounding.
+                let slack = slack * (1.0 + 8.0 * f64::EPSILON);
+                if self.lo[q].is_finite() {
+                    self.lo[q] -= slack + f64::EPSILON * self.lo[q].abs();
+                }
+                if self.up[q].is_finite() {
+                    self.up[q] += slack + f64::EPSILON * self.up[q].abs();
+                }
+                self.row_rewritten[q] = true;
             }
         }
     }
@@ -3808,6 +3873,24 @@ impl Work {
             }
             let (lo, up) = (self.lo[r], self.up[r]);
             let (ri, rv) = self.rows[r].clone();
+            // Round-off of the activity sums and of the residual subtraction (#2754):
+            // `65536 (-2^38) - 1` sums to `-2^54`, the residual of `-u` then reads 0
+            // instead of -1 and `t <= 65535/65536` rounded the optimum `t = 1` away.
+            // Each finite sum is within `g * sum |terms|` of its exact value; the
+            // implied bounds below are widened outward by that before any rounding.
+            let (mut smn, mut smx) = (0.0f64, 0.0f64);
+            for (&k, &b) in ri.iter().zip(&rv) {
+                let (p, q) = ((b * self.l[k]).abs(), (b * self.u[k]).abs());
+                if p.is_finite() {
+                    smn += p;
+                    smx += p;
+                }
+                if q.is_finite() {
+                    smn += q;
+                    smx += q;
+                }
+            }
+            let g = 4.0 * f64::EPSILON * (ri.len() as f64 + 4.0);
             for (&j, &a) in ri.iter().zip(&rv) {
                 if a.abs() < 1e-9 || self.is_noise(r, a) || !self.col_alive[j] {
                     continue;
@@ -3850,13 +3933,36 @@ impl Work {
                     Some(v) if lo.is_finite() => lo - v,
                     _ => -INF,
                 };
+                // Outward error of `hi_ax` / `lo_ax` (sums, subtraction) in row units.
+                let e_hi = g * (smn + up.abs()) + f64::EPSILON * hi_ax.abs();
+                let e_lo = g * (smx + lo.abs()) + f64::EPSILON * lo_ax.abs();
+                let (hi_ax, lo_ax) = (hi_ax + e_hi, lo_ax - e_lo);
                 let (bl, bu) = if a > 0.0 {
                     (lo_ax / a, hi_ax / a)
                 } else {
                     (hi_ax / a, lo_ax / a)
                 };
-                let bl = if bl.is_nan() { -INF } else { bl };
-                let bu = if bu.is_nan() { INF } else { bu };
+                let bl = if bl.is_nan() {
+                    -INF
+                } else {
+                    bl - 2.0 * f64::EPSILON * bl.abs()
+                };
+                let bu = if bu.is_nan() {
+                    INF
+                } else {
+                    bu + 2.0 * f64::EPSILON * bu.abs()
+                };
+                // An integer column through `|a| < 1`: the row tolerance in column
+                // units, as `singleton_row` does (#2498). Without it a coefficient left
+                // at `e + 2^-34` by a doubleton substitution (`e = 2^-16`) made
+                // `e t + z <= e` read `t <= 0.99999619` and floored the optimum `t = 1`
+                // away (#2756); the point violates the substituted row by `6e-11`.
+                let (bl, bu) = if self.is_int[j] && a.abs() < 1.0 {
+                    let w = self.mip_feastol / a.abs() - self.mip_feastol;
+                    (bl - w, bu + w)
+                } else {
+                    (bl, bu)
+                };
                 if self.is_int[j] {
                     let nl = if bl.is_finite() {
                         (bl - INT_SLACK * (1.0 + bl.abs())).ceil()
@@ -3935,6 +4041,61 @@ impl Work {
             });
         }
         (mn, mx)
+    }
+
+    /// Whether `x_col = v` satisfies every alive row of `col` (with `fixed` substituted)
+    /// whatever the other columns are: the residual taken at its least favourable end,
+    /// with a margin bounding the floating-point error of the sums, so a `true` is a
+    /// proof and not a rounding artifact. (#2758)
+    ///
+    /// Every alive row is checked, noise coefficients included, although
+    /// [`Self::col_range`] skips those when it computes `w`: a noise coefficient is
+    /// small relative to its row, not in effect, and the move it multiplies can be
+    /// large (`1e-10` times a raise of `1e9` moves the row by 0.1). The worst a noise
+    /// row can do here is refuse the tightening (PR #2765 review).
+    fn worst_move_safe(&self, col: usize, v: f64, fixed: Option<(usize, f64)>) -> bool {
+        if !v.is_finite() {
+            return false;
+        }
+        for &r in &self.col_rows[col] {
+            if !self.row_alive[r] {
+                continue;
+            }
+            let Some(p) = self.rows[r].0.iter().position(|&k| k == col) else {
+                continue;
+            };
+            let a = self.rows[r].1[p];
+            let (rmin, rmax) = self.residual(r, col, fixed);
+            // Magnitude of every term entering the sums, for the round-off margin.
+            let mut mag = (a * v).abs();
+            for (&k, &b) in self.rows[r].0.iter().zip(&self.rows[r].1) {
+                if k == col {
+                    continue;
+                }
+                let (lk, uk) = match fixed {
+                    Some((f, x)) if f == k => (x, x),
+                    _ => (self.l[k], self.u[k]),
+                };
+                mag += (b * lk).abs().max((b * uk).abs());
+            }
+            let n = self.rows[r].0.len() as f64 + 2.0;
+            let eps = 4.0 * f64::EPSILON * n;
+            if self.up[r].is_finite() {
+                let Some(mx) = rmax else { return false };
+                let act = a * v + mx;
+                if act + eps * (mag + self.up[r].abs()) > self.up[r] {
+                    return false;
+                }
+            }
+            if self.lo[r].is_finite() {
+                let Some(mn) = rmin else { return false };
+                let act = a * v + mn;
+                if act - eps * (mag + self.lo[r].abs()) < self.lo[r] {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Bounds on `x_col` from its rows with `fixed` substituted. `worst = false`: the
@@ -4488,10 +4649,18 @@ impl Work {
                         let (wl, wu) = self.col_range(j, Some((k, kstar)), true);
                         let w = if sj > 0.0 { wu } else { -wl };
                         // The value x_j can be raised to: for an integer column the
-                        // integer at or below it (rounding the other way would claim a
-                        // value the rows forbid).
+                        // integer at or below it, with no slack (#2758: `floor(w + 1e-6
+                        // (1 + |w|))` took `w = 1 - 2^-19` to 1, a value the row forbids,
+                        // and fixed away the optimum), and only if every row is proven to
+                        // hold there under its worst residual, so round-off in `w` cannot
+                        // claim a value the rows forbid.
                         let w = if self.is_int[j] && w.is_finite() {
-                            (w + INT_SLACK * (1.0 + w.abs())).floor()
+                            let v = w.floor();
+                            if self.worst_move_safe(j, sj * v, Some((k, kstar))) {
+                                v
+                            } else {
+                                -INF
+                            }
                         } else {
                             w
                         };
@@ -4507,8 +4676,14 @@ impl Work {
                     if sk * self.c[k] >= 0.0 {
                         let (wl, wu) = self.col_range(k, Some((j, jstar)), true);
                         let w = if sk > 0.0 { wl } else { -wu };
+                        // Mirror of the j side (#2758): no slack, and proven per row.
                         let w = if self.is_int[k] && w.is_finite() {
-                            (w - INT_SLACK * (1.0 + w.abs())).ceil()
+                            let v = w.ceil();
+                            if self.worst_move_safe(k, sk * v, Some((j, jstar))) {
+                                v
+                            } else {
+                                INF
+                            }
                         } else {
                             w
                         };
@@ -6268,7 +6443,7 @@ impl Work {
                     continue;
                 }
                 // Simple probing on the equation.
-                let (mut mn, mut mx) = (0.0f64, 0.0f64);
+                let (mut mn, mut mx, mut mag) = (0.0f64, 0.0f64, 0.0f64);
                 let mut finite = true;
                 for (&j, &a) in ri.iter().zip(&rv) {
                     let (l, u) = (self.l[j], self.u[j]);
@@ -6284,8 +6459,17 @@ impl Work {
                     }
                     mn += (a * l).min(a * u);
                     mx += (a * l).max(a * u);
+                    mag += (a * l).abs().max((a * u).abs());
                 }
-                if !finite || (mn + mx - 2.0 * up).abs() > SMALL {
+                // The equation forces every other column to a bound only if both tests
+                // hold exactly: a residual leaves the others that much play, which in
+                // column units is `residual / |a_j|`. An absolute `1e-9` let
+                // `h b + h y + h z = h` (`h = 2^-16`, `y <= 0.5 + h`) through on a
+                // residual `h^2`, pinned `y + z = 1 + h` at `b = 0` and cut the optimum
+                // (#2755). Accept only what the sums' own round-off can explain, never
+                // more than the old `SMALL`.
+                let tol = SMALL.min(4.0 * f64::EPSILON * (len as f64 + 4.0) * (mag + up.abs()));
+                if !finite || (mn + mx - 2.0 * up).abs() > 2.0 * tol {
                     continue;
                 }
                 let half = mx - up;
@@ -6293,7 +6477,7 @@ impl Work {
                     let j = ri[p];
                     self.is_int[j]
                         && (self.u[j] - self.l[j] - 1.0).abs() <= ft
-                        && (rv[p].abs() - half).abs() <= SMALL
+                        && (rv[p].abs() - half).abs() <= tol
                 }) else {
                     continue;
                 };
@@ -7948,6 +8132,196 @@ mod tests {
         );
     }
 
+    /// #2754: `65536 t - u <= 65535`, `t` integer in `[-2^38, 2]`, `u` binary. The row
+    /// admits `t = 1` (with `u = 1`). The minimum activity `-2^54 - 1` sums to `-2^54`
+    /// in binary64, so `u`'s residual read 0 and propagation gave `t <= 0`.
+    #[test]
+    fn propagation_keeps_a_unit_lost_in_the_activity_sum() {
+        for e in [36, 37, 38] {
+            let f = RowForm {
+                n: 2,
+                rows: vec![(vec![0, 1], vec![65536.0, -1.0])],
+                lo: vec![-INF],
+                up: vec![65535.0],
+                c: vec![-1.0, 0.0],
+                l: vec![-((1u64 << e) as f64), 0.0],
+                u: vec![2.0, 1.0],
+                is_int: vec![true, true],
+            };
+            assert!(row_form_feasible(&f, &[1.0, 1.0], 0.0));
+            let mut w = Work::new(&f, 1e-9);
+            w.propagate();
+            assert!(!w.infeasible);
+            assert!(w.u[0] >= 1.0, "e = {e}: propagation gave t <= {}", w.u[0]);
+            let p = presolve(&f, 1e-9, 20);
+            assert!(!p.infeasible);
+            if p.form.n == 0 {
+                assert_eq!(p.offset, -1.0, "e = {e}: presolve settled at {}", p.offset);
+            }
+        }
+    }
+
+    /// #2756: the row a doubleton substitution leaves, `(e + 2^-34) t + z <= e` with
+    /// `e = 2^-16`, `t` integer in `[0, 2]`, `z` in `[0, 1]`. The original model admits
+    /// `t = 1, z = 0`; here it violates the row by `2^-34`, inside the row tolerance,
+    /// and propagation must not floor `t <= 0.9999962` to 0.
+    #[test]
+    fn propagation_through_a_tiny_coefficient_keeps_the_row_tolerance() {
+        let e = 2f64.powi(-16);
+        let f = RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], vec![e + 2f64.powi(-34), 1.0])],
+            lo: vec![-INF],
+            up: vec![e],
+            c: vec![-1.0, 0.0],
+            l: vec![0.0, 0.0],
+            u: vec![2.0, 1.0],
+            is_int: vec![true, false],
+        };
+        let mut w = Work::new(&f, 1e-9);
+        w.propagate();
+        assert!(!w.infeasible);
+        assert!(w.u[0] >= 1.0, "propagation gave t <= {}", w.u[0]);
+    }
+
+    /// #2756: substituting `s` out of `11 s - 9 t = -3.5` into
+    /// `583000 s - (477000 - e) t + z <= -185500 + e` (`e = 2^-16`) leaves
+    /// `e t + z <= e` exactly, but `583000 * fl(9/11)` rounds one ulp off and the
+    /// rewritten row read `(e + 2^-34) t + z <= e`, cutting `t = 1, z = 0`. The
+    /// substitution must relax the row by its rounding so that point stays feasible.
+    #[test]
+    fn doubleton_substitution_relaxes_the_row_by_its_rounding() {
+        let e = 2f64.powi(-16);
+        // Columns: s (continuous), t (integer), z (continuous).
+        let f = RowForm {
+            n: 3,
+            rows: vec![
+                (vec![0, 1], vec![11.0, -9.0]),
+                (vec![0, 1, 2], vec![583000.0, -(477000.0 - e), 1.0]),
+            ],
+            lo: vec![-3.5, -INF],
+            up: vec![-3.5, -185500.0 + e],
+            c: vec![0.0, -1.0, 0.0],
+            l: vec![-1.0, 0.0, 0.0],
+            u: vec![1.0, 2.0, 1.0],
+            is_int: vec![false, true, false],
+        };
+        assert!(row_form_feasible(&f, &[0.5, 1.0, 0.0], 0.0));
+        let mut w = Work::new(&f, 1e-9);
+        assert!(w.doubleton_eq(0));
+        let (ri, rv) = &w.rows[1];
+        let act: f64 = ri
+            .iter()
+            .zip(rv)
+            .map(|(&k, &a)| a * [0.5, 1.0, 0.0][k])
+            .sum();
+        assert!(
+            act <= w.up[1],
+            "rewritten row {:?} <= {:e} cuts t = 1 (activity {:e})",
+            rv,
+            w.up[1],
+            act
+        );
+        let p = presolve(&f, 1e-9, 20);
+        assert!(!p.infeasible);
+        if p.form.n == 0 {
+            assert_eq!(p.offset, -1.0, "presolve settled at {}", p.offset);
+        }
+    }
+
+    /// #2755: `h b + h y + h z = h` (`h = 2^-16`), `b` binary, `y` in `[0, 0.5 + h]`,
+    /// `z` in `[0, 0.5]`, `min 65536 y - 65536 z + 0.5 b`: the minimum 0 is at
+    /// `(0, 0.5, 0.5)`. The equation misses the probing test by `h^2`, so `b = 0`
+    /// does not force `y` and `z` to their bounds; equality probing must not fire.
+    #[test]
+    fn equality_probing_needs_an_exact_forcing_equation() {
+        let h = 2f64.powi(-16);
+        let f = RowForm {
+            n: 3,
+            rows: vec![(vec![0, 1, 2], vec![h, h, h])],
+            lo: vec![h],
+            up: vec![h],
+            c: vec![0.5, 65536.0, -65536.0],
+            l: vec![0.0, 0.0, 0.0],
+            u: vec![1.0, 0.5 + h, 0.5],
+            is_int: vec![true, false, false],
+        };
+        assert!(row_form_feasible(&f, &[0.0, 0.5, 0.5], 0.0));
+        let mut w = Work::new(&f, 1e-9);
+        w.int_rows();
+        assert_eq!(w.stats.eq_probed_rows, 0, "{:?}", w.stats);
+        let p = presolve(&f, 1e-9, 20);
+        assert!(!p.infeasible);
+        if p.form.n == 0 {
+            assert_eq!(p.offset, 0.0, "presolve settled at {}", p.offset);
+        }
+    }
+
+    /// The exact forcing case still fires: `b + y + z = 1`, `y, z` in `[0, 0.5]`.
+    #[test]
+    fn equality_probing_still_fires_on_an_exact_forcing_equation() {
+        let f = RowForm {
+            n: 3,
+            rows: vec![(vec![0, 1, 2], vec![1.0, 1.0, 1.0])],
+            lo: vec![1.0],
+            up: vec![1.0],
+            c: vec![0.5, 1.0, -1.0],
+            l: vec![0.0, 0.0, 0.0],
+            u: vec![1.0, 0.5, 0.5],
+            is_int: vec![true, false, false],
+        };
+        let mut w = Work::new(&f, 1e-9);
+        w.int_rows();
+        assert_eq!(w.stats.eq_probed_rows, 1, "{:?}", w.stats);
+    }
+
+    /// #2758: `max 2j + k + 3t - 4z` over `A j + A k + t - z <= A`, all binary,
+    /// `A = 2^19`; the maximum is 3 at `(0, 0, 1, 0)`. `j` dominates `k`, and with `k`
+    /// at 0 the worst residual `max(t - z) = 1` caps the raise of `j` at `w = 1 - 2^-19`.
+    /// The old `floor(w + 1e-6 (1 + |w|)) = 1` fixed `j = 1`, which excludes the
+    /// optimum (row activity `A + 1`), and presolve then certified 2.
+    #[test]
+    fn dominated_pair_raise_of_an_integer_column_is_not_rounded_past_the_row() {
+        let a = (1u64 << 19) as f64;
+        let f = RowForm {
+            n: 4,
+            rows: vec![(vec![0, 1, 2, 3], vec![a, a, 1.0, -1.0])],
+            lo: vec![-INF],
+            up: vec![a],
+            c: vec![-2.0, -1.0, -3.0, 4.0],
+            l: vec![0.0; 4],
+            u: vec![1.0; 4],
+            is_int: vec![true; 4],
+        };
+        let opt = [0.0, 0.0, 1.0, 0.0];
+        assert!(
+            row_form_feasible(&f, &opt, 1e-12),
+            "the optimum must be feasible"
+        );
+        let mut w = Work::new(&f, 1e-9);
+        w.dominated_pairs();
+        assert!(!w.infeasible);
+        for (c, &x) in opt.iter().enumerate() {
+            assert!(
+                w.l[c] <= x && x <= w.u[c],
+                "dominated_pairs cut the optimum: x{c} = {x} outside [{}, {}] ({:?})",
+                w.l[c],
+                w.u[c],
+                w.stats
+            );
+        }
+        // The whole presolve: whatever it reduces, the optimum -3 must stay reachable.
+        let p = presolve(&f, 1e-9, 20);
+        assert!(!p.infeasible);
+        if p.form.n == 0 {
+            assert_eq!(
+                p.offset, -3.0,
+                "presolve settled at {} ({:?})",
+                p.offset, p.stats
+            );
+        }
+    }
+
     /// The exchange span is computed lazily (`DomSpan`), but a pair whose rows all match
     /// exactly is still refused when its span is infinite, as when the span was read at
     /// the first row. `min x_j + 2 x_k` over `x_j + x_k >= 1`, both in `[0, inf)`:
@@ -8744,9 +9118,11 @@ mod tests {
                 // exact it dual-fixes a column instead, and the substitution no
                 // longer fires here. The singleton rule #2498 fixed keeps direct
                 // coverage in `singleton_row_respects_the_row_tolerance`.
-                assert_eq!(
-                    p.stats.probing_substituted + p.stats.probing_dual_fixed,
-                    1,
+                // At least one: since #2754 propagation widens implied bounds by the
+                // activity sums' round-off (here from `eta >= -1e12`), and probing then
+                // dual-fixes 4 columns where it fixed 1; the optimum checks above hold.
+                assert!(
+                    p.stats.probing_substituted + p.stats.probing_dual_fixed >= 1,
                     "dfp arm: {:?}",
                     p.stats
                 );

@@ -52,6 +52,9 @@ lists those parts, and each is cited where it is implemented.
 
 The HiGHS patches under `docs/dev/data/highs-parity/gap-plan-p3/` are diffs of HiGHS source.
 
+The test fixture `python/tests/data/lp_2747_gas11.mps.gz` is HiGHS 1.15.1's
+`check/instances/gas11.mps`, gzipped and otherwise unchanged.
+
 ```
 MIT License
 

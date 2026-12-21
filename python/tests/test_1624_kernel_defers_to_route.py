@@ -82,7 +82,9 @@ def test_option_the_route_ignores_keeps_the_kernel(tree_calls, monkeypatch):
     """``solve_model`` refuses the route when the caller set an option the MIP-NLP
     family drops; the kernel must not defer to a route that will not be taken."""
     monkeypatch.delenv("DISCOPT_CONVEX_KERNEL_DEFER_TO_ROUTE", raising=False)
-    r = from_nl(_NL).solve(time_limit=2, abs_gap_tolerance=1e-6)
+    # #2730: abs_gap_tolerance is honoured by the route now; subnlp_frequency is
+    # still an option the family drops.
+    r = from_nl(_NL).solve(time_limit=2, subnlp_frequency=7)
     assert len(tree_calls) == 1
     assert ck.last_deferred_reason() is None
     assert "mip-nlp" not in (r.algorithm_route or "")

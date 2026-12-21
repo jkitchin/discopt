@@ -425,7 +425,8 @@ def forwarded_budget():
     Since the large-instance sweep after #1921-#1929, ``Model.solve`` deducts all of
     its pre-work measured from its entry (evaluator build, snapshot, recursion
     sizing), of which the kernel attempt is one part; ``last_solve_prework_seconds``
-    reports exactly what was deducted.
+    reports exactly what was deducted before the split, and (#2723)
+    ``last_solve_kept_back_seconds`` what was deducted after it.
 
     (An **explicit** ``solver=`` skips the kernel check, so those tests expect the
     whole limit less the pre-work alone, ``limit - last_solve_prework_seconds()``.)
@@ -436,8 +437,10 @@ def forwarded_budget():
         assert captured["time_limit"] == forwarded_budget(40.0, 0.65)
     """
 
-    def _expected(limit: float, fraction: float = 1.0):
-        from discopt.modeling.core import last_solve_prework_seconds
+    def _expected(limit: float, fraction: float = 1.0, *, kept_back: bool = True):
+        """``kept_back=False`` for a share the primary's deduction does not reach
+        (the #917 incumbent extension is the fallback's reserve)."""
+        from discopt.modeling.core import last_solve_kept_back_seconds, last_solve_prework_seconds
         from discopt.solvers._convex_kernel import last_attempt_seconds
 
         attempt = last_attempt_seconds()
@@ -449,7 +452,11 @@ def forwarded_budget():
         # measured from its entry, not only the attempt.
         spent = last_solve_prework_seconds()
         assert attempt <= spent < 0.10 * limit + attempt
-        return pytest.approx(fraction * (limit - spent), rel=1e-6)
+        # #2723: and what it keeps back after splitting (its later set-up, and the
+        # time for the work after the search), also reported exactly.
+        kept = last_solve_kept_back_seconds()
+        assert 0.0 <= kept < 0.10 * limit
+        return pytest.approx(fraction * (limit - spent) - (kept if kept_back else 0.0), rel=1e-6)
 
     return _expected
 
@@ -465,7 +472,7 @@ def route_budget():
     """
 
     def _expected(limit: float, fraction: float = 1.0, *, kernel_check: bool = True):
-        from discopt.modeling.core import last_solve_prework_seconds
+        from discopt.modeling.core import last_solve_kept_back_seconds, last_solve_prework_seconds
         from discopt.solver import last_route_setup_seconds
 
         setup = last_route_setup_seconds()
@@ -475,7 +482,8 @@ def route_budget():
             from discopt.solvers._convex_kernel import last_attempt_seconds
 
             assert last_attempt_seconds() <= spent
-        return pytest.approx(fraction * (limit - spent - setup), rel=1e-6)
+        kept = last_solve_kept_back_seconds()
+        return pytest.approx(fraction * (limit - spent - kept - setup), rel=1e-6)
 
     return _expected
 
@@ -504,8 +512,14 @@ def rerun_with_env(request, env: dict) -> bool:
     return True
 
 
-#: The opt-out basis factorization (``DISCOPT_LU_ENGINE``, default ``hfactor``).
-LU_FERAL = {"DISCOPT_LU_ENGINE": "feral"}
+#: The opt-out basis factorization (``DISCOPT_LU_ENGINE``, default ``hfactor``), with
+#: feral's ``Markowitz`` pivot order (``DISCOPT_LU_PIVOTING=markowitz``). Every premise
+#: these reruns pin (an LP that breaks down, a retry that fires) was measured on that
+#: order; #2708 made ``MarkowitzSuhl`` the default, whose different pivot order decides
+#: some of those LPs outright (measured: the hda root LP certifies -7062.85 without the
+#: row filter; the vendored nvs05 node LP certifies its optimum 5.470728 on the plain
+#: engine), so the path the test is about is no longer taken.
+LU_FERAL = {"DISCOPT_LU_ENGINE": "feral", "DISCOPT_LU_PIVOTING": "markowitz"}
 
 #: Devex dual pricing, the default before 2026-12-02 (``DISCOPT_LP_DUAL_DSE=0``).
 #: DSE (``choose``) takes a different pivot path, so a premise measured on Devex's

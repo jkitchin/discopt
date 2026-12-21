@@ -32,6 +32,7 @@ from typing import Any, Callable, Optional, Protocol
 import numpy as np
 
 from discopt import _timing
+from discopt._optional_highs import run_highs
 
 _HIGHS_STATUS = {
     "kOptimal": "optimal",
@@ -110,6 +111,10 @@ class HighsEngine:
             require_highspy,
         )
 
+        if time_limit is not None and float(time_limit) <= 0.0:
+            # A spent budget is a time limit, and no solve starts after the deadline;
+            # HiGHS rejects a negative ``time_limit`` with kError.
+            return LpRaw("time_limit", "kTimeLimit")
         highspy = require_highspy()
         t_entry = time.perf_counter()
         opts: list[tuple[str, Any]] = []
@@ -140,7 +145,7 @@ class HighsEngine:
                     "time_limit", "kTimeLimit", pass_warning=bool(pass_why), version=version
                 )
             _set_options(h, highspy, [("time_limit", rem)])
-        run_st = h.run()
+        run_st = run_highs(h)  # #2766: charged to the ``highs`` timing bucket
         name = _status_name(h)
         info = h.getInfo()
         raw = LpRaw(

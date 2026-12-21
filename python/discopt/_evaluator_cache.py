@@ -131,6 +131,30 @@ def built_body(c: Any) -> Any:
     return getattr(c, "__dict__", {}).get("body")
 
 
+def built_bodies(constraints: Any) -> tuple:
+    """``tuple(map(built_body, constraints))``, with the per-row work hoisted (#2723).
+
+    The same answer row for row (``test_2723_phase_tail.py`` checks it); the
+    import and the global lookups ran once per row there, which was 21 ms of the
+    37 ms fingerprint on a 107,209-row model, and the solve fingerprints the model
+    some ten times after the search.
+    """
+    from discopt.modeling.core import Constraint
+
+    get = _object_getattribute
+    out: list[Any] = []
+    append = out.append
+    for c in constraints:
+        if type(c) is Constraint:
+            try:
+                append(get(c, "body"))
+            except AttributeError:
+                append(None)
+        else:
+            append(getattr(c, "__dict__", {}).get("body"))
+    return tuple(out)
+
+
 def evaluator_fingerprint(model: "Model") -> Fingerprint:
     """Structural fingerprint of a model for evaluator-cache validity.
 
@@ -165,7 +189,7 @@ def evaluator_fingerprint(model: "Model") -> Fingerprint:
     # rounded objective: the solve reported an objective no feasible point has.
     # `built_body` does not force a lazy builder row's unbuilt body; building it
     # later changes the key once, which correctly triggers a rebuild.
-    bodies = tuple(map(built_body, constraints))
+    bodies = built_bodies(constraints)
     objective_expr = None if objective is None else objective.expression
     key = (
         id(objective),
@@ -215,9 +239,41 @@ def solution_state_fingerprint(model: "Model") -> tuple:
     """
     return (
         evaluator_fingerprint(model),
-        tuple((_value_bytes(v.lb), _value_bytes(v.ub)) for v in model._variables),
+        _bounds_bytes(model._variables),
         tuple(_value_bytes(p.value) for p in model._parameters),
         None if model._objective is None else str(model._objective.sense),
+    )
+
+
+def _bounds_bytes(variables) -> tuple:
+    """Every variable's ``(lb, ub)`` bit pattern, as :func:`_value_bytes` gives it.
+
+    Equal for two models exactly when the per-variable pairs
+    ``(_value_bytes(v.lb), _value_bytes(v.ub))`` are equal: the element counts say
+    where each variable's bytes start, and the concatenations are the same bytes
+    in the same order. One concatenation instead of 2n ``tobytes`` calls (#2723):
+    the per-variable tuple cost 0.4 s a call on watercontamination0202's 106,711
+    variables, and a solve takes it twice after its search.
+    """
+    from discopt._relax.model_utils import _all_scalar, flat_bounds_of
+
+    variables = variables if isinstance(variables, (list, tuple)) else list(variables)
+    if not variables:
+        return (b"", b"", b"", b"")
+    if _all_scalar(variables):
+        # One element per variable (a bound is stored at its variable's shape).
+        lb, ub = flat_bounds_of(variables)
+        counts = np.ones(len(variables), dtype=np.int64).tobytes()
+        return (counts, counts, (lb + 0.0).tobytes(), (ub + 0.0).tobytes())
+    lbs = [np.asarray(v.lb, dtype=np.float64).reshape(-1) for v in variables]
+    ubs = [np.asarray(v.ub, dtype=np.float64).reshape(-1) for v in variables]
+    lb_counts = np.fromiter((a.size for a in lbs), dtype=np.int64, count=len(lbs))
+    ub_counts = np.fromiter((a.size for a in ubs), dtype=np.int64, count=len(ubs))
+    return (
+        lb_counts.tobytes(),
+        ub_counts.tobytes(),
+        (np.concatenate(lbs) + 0.0).tobytes(),
+        (np.concatenate(ubs) + 0.0).tobytes(),
     )
 
 

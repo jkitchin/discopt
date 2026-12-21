@@ -43,6 +43,8 @@ from typing import Any, Callable, Optional
 import numpy as np
 import scipy.sparse as _sp
 
+from discopt._optional_highs import run_highs
+
 logger = logging.getLogger(__name__)
 
 _INF = 1e20
@@ -356,7 +358,7 @@ class _NodeLP:
         # an offset from the current total. A node LP solves in 0.04-0.13 s warm or
         # cold on gastrans; a stalled one is capped rather than allowed the rest.
         h.setOptionValue("time_limit", h.getRunTime() + min(float(left), _NODE_LP_CAP))
-        h.run()
+        run_highs(h)  # #2766: charged to the ``highs`` timing bucket
         st = h.getModelStatus()
         if st == hs.HighsModelStatus.kInfeasible:
             return "infeasible", None, None
@@ -701,7 +703,7 @@ def _assignment_obbt_enabled() -> bool:
     the assignment presolve, it only decides which assignments the dive's completion
     NLP is spent on, and the dive's points are verified on the declared model.
 
-    Why (performance-plan section 184.10): SCIP refutes gastrans582_freezing30_95's
+    Why (performance-plan section 191.10): SCIP refutes gastrans582_freezing30_95's
     assignments at the root, and with its root OBBT off needs 292 nodes. On the 43
     assignments the dive handed the refuter on six gastrans582 instances, the round
     (1.0-1.7 s) refuted all 40 that SCIP proves infeasible, against 35 without it
@@ -861,14 +863,18 @@ def make_node_lp(
     fub: np.ndarray,
     stats: dict,
     deadline: Optional[float] = None,
-) -> _NodeLP:
+) -> Optional[_NodeLP]:
     """The kernel engine when its producer takes ``model`` at the FBBT box, else the
     Python engine. ``stats["engine"]`` records which, and why not the kernel.
     ``highspy`` is the ``highspy`` module or :data:`RUST` (:func:`lp_engine_arg`).
 
     ``deadline`` bounds the producer's relaxation builds (#2491): on
     routingdelay_bigm the spec took 51.2 s inside a 20 s ``lp_dive``. Past it the
-    producer declines and the dive, which checks the same deadline, stops."""
+    producer declines and the dive, which checks the same deadline, stops.
+
+    ``None`` when ``deadline`` has passed before the Python engine is built (#2492):
+    the dive could not use it, and on pedigree_ex1058 building it took 0.52 s past
+    the dive's deadline, after the kernel spec build had reached it."""
     if _kernel_engine_enabled():
         from discopt._relax.spatial_producer import build_spatial_kernel_spec
 
@@ -883,6 +889,9 @@ def make_node_lp(
             if deadline is not None and time.perf_counter() >= deadline
             else "the kernel producer declined the model"
         )
+    if deadline is not None and time.perf_counter() >= deadline:
+        stats["engine_note"] = stats.get("engine_note", "") or "the deadline passed"
+        return None
     stats["engine"] = "python"
     return _NodeLP(model, highspy)
 
@@ -917,7 +926,7 @@ def _obbt_presolve_enabled() -> bool:
     10300 x 3100 in 0.17-0.21 s, probes 730 -> 469 and 783 -> 523 per round, the two
     rounds 4.2 + 5.8 s -> 2.2 + 3.4 s, the same boxes. Not solver math: the dive's boxes
     only steer a heuristic whose points are verified on the declared model. Graduated on
-    its CLAUDE.md section 5 panel (``performance-plan.md`` section 184.8,
+    its CLAUDE.md section 5 panel (``performance-plan.md`` section 191.8,
     ``docs/dev/flag-retirement-audit.md``).
     """
     return os.environ.get("DISCOPT_LP_DIVE_OBBT_PRESOLVE", "1").strip().lower() not in (
@@ -1081,8 +1090,8 @@ def _obbt_round_reduced(
             m_lo = np.where(va > 0, va * r_lo, va * r_hi) + vb
             m_hi = np.where(va > 0, va * r_hi, va * r_lo) + vb
         # The same pad as the unreduced round, on the mapped value: the presolve's
-        # maps reproduce a column's extremes to a relative 1e-9 (section 184.8), well
-        # inside it. A larger pad here was enough to move the dive (184.8).
+        # maps reproduce a column's extremes to a relative 1e-9 (section 191.8), well
+        # inside it. A larger pad here was enough to move the dive (191.8).
         for vals, lower in ((m_lo, True), (m_hi, False)):
             ok = np.isfinite(vals)
             pad = _OBBT_MARGIN * (1.0 + np.abs(vals))
@@ -1169,7 +1178,7 @@ def obbt_round(
             # ``time_limit = left`` every probe after this thread's total passed
             # ``left`` ended at once and was skipped.
             h.setOptionValue("time_limit", h.getRunTime() + float(left))
-            h.run()
+            run_highs(h)  # #2766
             counts[k] += 1
             st = h.getModelStatus()
             if st == hs.HighsModelStatus.kInfeasible:
@@ -1323,6 +1332,9 @@ def search(
         return None
 
     eng = make_node_lp(model, highspy, flb, fub, stats, deadline=deadline)
+    if eng is None:
+        stats["reason"] = "time limit"
+        return None
     refuter: Optional[_KernelNodeLP] = eng if isinstance(eng, _KernelNodeLP) else None
     if refuter is not None and not _steer_with_kernel():
         node_lp: _NodeLP = _NodeLP(model, highspy)

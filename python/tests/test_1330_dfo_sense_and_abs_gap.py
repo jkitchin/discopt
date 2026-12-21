@@ -136,8 +136,11 @@ def test_dfo_routes_declare_an_ignored_abs_gap_tolerance(kwargs):
 
 
 @pytest.mark.correctness
-def test_deprecated_gdp_oa_route_declares_an_ignored_abs_gap_tolerance():
-    """``gdp_method='oa'`` calls ``solve_mip_nlp``, which takes no absolute gap."""
+def test_deprecated_gdp_oa_route_honours_abs_gap_tolerance():
+    """``gdp_method='oa'`` calls ``solve_mip_nlp``, which honours the absolute gap
+    since #2730 (it used to take none, and this route declared it); a request the
+    route can honour is no longer warned about (one it cannot is covered by
+    ``test_2730_oa_abs_gap.test_unhonoured_combinations``)."""
 
     def gdp(name):
         m = dm.Model(name)
@@ -148,8 +151,9 @@ def test_deprecated_gdp_oa_route_declares_an_ignored_abs_gap_tolerance():
 
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
-        gdp("i1330_oa").solve(gdp_method="oa", abs_gap_tolerance=1e4)
-    assert _abs_gap_warnings(w), "gdp_method='oa' dropped abs_gap_tolerance silently"
+        r = gdp("i1330_oa").solve(gdp_method="oa", abs_gap_tolerance=1e4)
+    assert not _abs_gap_warnings(w), "gdp_method='oa' now honours abs_gap_tolerance"
+    assert r.status in ("optimal", "feasible")
 
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
@@ -167,14 +171,19 @@ def _native_scope_model(name="i1330_native"):
 
 
 @pytest.mark.correctness
-def test_native_spatial_kernel_declares_an_abs_gap_it_declines_to_loosen():
+@pytest.mark.parametrize("documented", ["1", "0"])
+def test_native_spatial_kernel_declares_an_abs_gap_it_declines_to_loosen(documented, monkeypatch):
     """``min(gap_tolerance, abs_gap_tolerance)`` drops a looser absolute arm.
 
-    Declining to loosen is the sound direction and stays. What must not stay is
-    the silence: the caller asked for 1e6 and got the 1e-4 default, exploring
-    exactly as many nodes as with no tolerance at all.
+    Under the legacy ``DISCOPT_KERNEL_DOCUMENTED_GAP=0`` mapping the kernel declines
+    to loosen, and must say so: the caller asked for 1e6 and got the 1e-4 default,
+    exploring exactly as many nodes as with no tolerance at all. With the
+    documented criterion (the default; #2731 extends it to looser requests) the
+    looser arm is honoured, so nothing is declined and nothing is warned.
     """
     import discopt.solver as solver_mod
+
+    monkeypatch.setenv("DISCOPT_KERNEL_DOCUMENTED_GAP", documented)
 
     used_native = []
     original = solver_mod._try_native_spatial_kernel
@@ -206,7 +215,10 @@ def test_native_spatial_kernel_declares_an_abs_gap_it_declines_to_loosen():
     assert used_native and all(used_native), (
         "the model must reach the native kernel or this test proves nothing"
     )
-    assert loose, "a LOOSER abs_gap_tolerance was dropped silently"
+    if documented == "0":
+        assert loose, "a LOOSER abs_gap_tolerance was dropped silently"
+    else:
+        assert not loose, "the documented criterion honours a LOOSER request (#2731)"
     assert not tight, "a TIGHTER abs_gap_tolerance is honoured, so it must not warn"
     assert not unset, "an unset abs_gap_tolerance must not warn"
 

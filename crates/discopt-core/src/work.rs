@@ -133,6 +133,13 @@ pub fn add(kind: Kind, units: u64) {
     });
 }
 
+/// Whether a sink is installed on this thread, i.e. whether [`add`] counts anything.
+/// Code with a cheaper route whose count would differ from the metered one takes it
+/// only when this is false (#2720, `lp::simplex::farkas_exact`).
+pub fn metered() -> bool {
+    CURRENT.with(|c| c.borrow().is_some())
+}
+
 /// The current solve's total of `kind` (0 outside any scope).
 pub fn current_total(kind: Kind) -> u64 {
     CURRENT.with(|c| c.borrow().as_ref().map_or(0, |s| s.get(kind)))

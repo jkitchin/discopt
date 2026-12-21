@@ -73,6 +73,7 @@ from typing import Any, Callable, Iterator, Optional
 import numpy as np
 
 from discopt import _heuristic_ledger
+from discopt._optional_highs import run_highs
 from discopt.constants import DEFAULT_VARIABLE_BOUND
 
 logger = logging.getLogger(__name__)
@@ -565,7 +566,7 @@ def milp_point(r: LinearRows, deadline: float) -> Optional[np.ndarray]:
     # HiGHS's ``time_limit`` counts from the object's creation, so the set-up above is
     # charged to it.
     h.setOptionValue("time_limit", max(1e-3, deadline - time.perf_counter() + h.getRunTime()))
-    h.run()
+    run_highs(h)  # #2766: charged to the ``highs`` timing bucket
     if h.getInfo().primal_solution_status != 2:  # kSolutionStatusFeasible
         return None
     x = np.asarray(h.getSolution().col_value, dtype=np.float64)
@@ -744,9 +745,20 @@ def seed_as_result_x(seed: EarlySeed, model) -> Optional[dict]:
         return None
     out: dict = {}
     k = 0
+    x = seed.x
     for v in model._variables:
-        sz = int(np.prod(v.shape)) if v.shape else 1
-        vals = seed.x[k : k + sz]
-        out[v.name] = vals.reshape(v.shape).copy() if v.shape else np.asarray(vals[0])
+        # ``_shape`` is the stored declared shape; ``Variable.shape`` would run the
+        # expression-shape inference on every variable.
+        shape = getattr(v, "_shape", None)
+        if shape is None:
+            shape = v.shape
+        if not shape:
+            # A scalar: no ``np.prod``/slice per variable (#2723, 0.11 s on
+            # watercontamination0202's 106,711 scalars, after the search).
+            out[v.name] = np.asarray(x[k])
+            k += 1
+            continue
+        sz = int(np.prod(shape))
+        out[v.name] = x[k : k + sz].reshape(shape).copy()
         k += sz
     return out

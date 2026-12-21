@@ -141,6 +141,63 @@ pub(super) fn stall_patience_default() -> usize {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the next this many dual loops on this thread break down (return no
+    /// answer) at once.
+    pub(crate) static FORCE_BREAKDOWNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Tests only: every dual loop inside a [`NoColdFallback`] scope breaks down.
+    pub(crate) static FORCE_BREAKDOWN_IN_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// [`NoColdFallback`]'s nesting depth and the fallbacks it has skipped.
+    static NO_COLD_FALLBACK: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// While alive, a dual re-optimization on this thread that breaks down
+/// ([`PreparedDual::reoptimize`]: the dual loop returned no answer, e.g. after repeated
+/// refactorization failures) returns `Numerical` with no dual instead of cold-solving
+/// the LP with the two-phase primal. For a caller that re-solves the same LP itself on
+/// such a breakdown, so the rescue is not paid twice.
+///
+/// #2722: `lp_presolve::solve_equality_presolved` enters it for its first, cheap
+/// attempt at the reduced LP (inside `ExactFarkasNotNeeded`); on a breakdown it
+/// re-solves the reduced LP as before that scope existed (exact rung and cold
+/// fallback on). Measured on HiGHS's `vol1` (Rust engine): the scoped attempt broke
+/// down three times and its cold fallbacks spent 2,724 phase-1 pivots on a result
+/// that was then discarded (solve 0.27 s; the re-solve alone 0.17 s).
+///
+/// **Why it is sound.** It only turns a rescued answer into "no answer"; every caller
+/// already reads `Numerical` as failure.
+pub(crate) struct NoColdFallback {
+    skipped_at_entry: u32,
+}
+
+impl NoColdFallback {
+    pub(crate) fn enter() -> Self {
+        let (depth, skipped) = NO_COLD_FALLBACK.with(|c| c.get());
+        NO_COLD_FALLBACK.with(|c| c.set((depth + 1, skipped)));
+        Self {
+            skipped_at_entry: skipped,
+        }
+    }
+
+    /// Whether a cold fallback was skipped while this scope was alive.
+    pub(crate) fn skipped(&self) -> bool {
+        NO_COLD_FALLBACK.with(|c| c.get().1) > self.skipped_at_entry
+    }
+}
+
+impl Drop for NoColdFallback {
+    fn drop(&mut self) {
+        NO_COLD_FALLBACK.with(|c| {
+            let (depth, skipped) = c.get();
+            c.set((depth - 1, skipped));
+        });
+    }
+}
+
 /// How many product-form updates may accumulate before the basis is refactorized
 /// from scratch, read once from `DISCOPT_LP_REFAC_INTERVAL` (#1008 D3).
 ///
@@ -160,12 +217,114 @@ pub(super) fn stall_patience_default() -> usize {
 /// Read once per process: the interval changes the pivot *path* (a refactorization
 /// reseeds `x_B` exactly), so flipping it mid-solve would make a measurement
 /// incomparable with itself.
+///
+/// #1008's sweep of this interval (100 / 200 / 500) never ran past 64 updates: feral's
+/// default `max_updates` of 64 cut every arm (`FeralLU::params` now raises it to the
+/// interval). Under [`refac_synthetic_clock`] the `HFactor` route refactorizes on cost
+/// instead and this interval applies only to the feral and dense routes (#2705).
 pub(super) fn refac_interval_default() -> usize {
     static INTERVAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *INTERVAL.get_or_init(|| {
         let raw = std::env::var("DISCOPT_LP_REFAC_INTERVAL").unwrap_or_default();
         parse_refac_interval(&raw).unwrap_or_else(|e| panic!("{e}"))
     })
+}
+
+/// HiGHS `kSyntheticTickReinversionMinUpdateCount` (`highs/util/HFactorConst.h`): the
+/// synthetic clock may call for a refactorization only after this many updates.
+pub(super) const SYNTHETIC_CLOCK_MIN_UPDATES: usize = 50;
+
+/// HiGHS's default `simplex_update_limit` (`highs/lp_data/HighsOptions.h`): the most
+/// updates a factor takes under the synthetic clock, whatever the clock says.
+pub(super) const SIMPLEX_UPDATE_LIMIT: usize = 5000;
+
+/// `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` (#2705): decide when to refactorize from cost,
+/// as HiGHS does, instead of after a fixed [`refac_interval_default`] updates.
+///
+/// HiGHS (`HEkk::updateFactor`, 1.15.1) refactorizes once the synthetic ticks of the
+/// solves made since the last build (`total_synthetic_tick_`: the entering column's
+/// FTRAN and the pivot row's BTRAN, plus the DSE FTRAN in the dual) reach the build's
+/// own ticks (`build_synthetic_tick_`), after at least
+/// [`SYNTHETIC_CLOCK_MIN_UPDATES`] updates, and at [`SIMPLEX_UPDATE_LIMIT`] updates in
+/// any case. A fixed count fits no basis: near-triangular bases whose solves are cheap
+/// refactorize far more often than they need to (piperout-d27's root LP spends ~7 of
+/// 16 s refactorizing), and bases whose solves grow expensive quickly refactorize too
+/// late. The ticks come from discopt's port of `HFactor` (`crate::lp::hfactor`), which
+/// counts them exactly as HiGHS does, so the rule applies only on that route; the feral
+/// and dense routes keep the fixed interval. With the clock on, the interval does not
+/// apply on the `HFactor` route. A failed or refused update still refactorizes at once.
+///
+/// HiGHS also halves the update limit after a rank-deficient build that it recovers by
+/// backtracking (`HEkk::getNonsingularInverse`); discopt's loops do not backtrack (a
+/// singular build ends the warm solve), so that half of the rule has nothing to act on.
+///
+/// Default ON since 2026-12-20 (a faithful HiGHS component, §5 bar 2): cert-clean and
+/// refactorizations 15,965 -> 2,220 on 57 MIPLIB LP relaxations (wall geomean 0.883).
+/// It was first held OFF because on the Rust MILP route it cost swath1 its
+/// certificate; the cause was the node bound, not the clock (any pivot-path change,
+/// e.g. a fixed interval of 56, 64 or 100, lost swath1 too), and the basis-guided
+/// projection retry (`DISCOPT_NS_PROJECT_BASIS`) fixed it. On that base: MIPLIB
+/// population certified 21 -> 22, MIPLIB-38 32 -> 33, MINLP corpus 60 -> 60, no
+/// soundness problem. The panels are in `docs/dev/performance-plan.md` §185 and the
+/// flag audit row.
+///
+/// Path-changing (the refactorization points reseed `x_B` and the duals exactly), so
+/// read once per process. Unset / `1` / `on` uses the clock, `0` / `off` restores the
+/// fixed interval; anything else is refused.
+pub(super) fn refac_synthetic_clock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_LP_REFAC_SYNTHETIC_CLOCK").unwrap_or_default();
+        parse_refac_synthetic_clock(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_refac_synthetic_clock(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Ok(false),
+        "" | "1" | "on" | "true" => Ok(true),
+        t => Err(format!(
+            "DISCOPT_LP_REFAC_SYNTHETIC_CLOCK={t:?}: use 1 (refactorize on HiGHS's \
+             synthetic clock, the default) or 0 (every DISCOPT_LP_REFAC_INTERVAL updates)."
+        )),
+    }
+}
+
+/// Why a factor is due for a refactorization after an update (see
+/// [`refac_synthetic_clock`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RefacDue {
+    No,
+    /// The fixed interval (`DISCOPT_LP_REFAC_INTERVAL`).
+    Interval,
+    /// The synthetic clock: the solve ticks since the build reached the build's.
+    Clock,
+    /// HiGHS's update limit under the synthetic clock.
+    UpdateLimit,
+}
+
+/// The refactorization rule after `updates` updates of the current factor: HiGHS's
+/// synthetic clock when `clock` is on and the factor keeps one (`HFactor` route), the
+/// fixed `interval` otherwise.
+pub(super) fn refac_due(
+    lu: &super::linsolve::FeralLU,
+    updates: usize,
+    interval: usize,
+    clock: bool,
+) -> RefacDue {
+    match lu.synthetic_clock().filter(|_| clock) {
+        Some((charged, build)) => {
+            if updates >= SIMPLEX_UPDATE_LIMIT {
+                RefacDue::UpdateLimit
+            } else if updates >= SYNTHETIC_CLOCK_MIN_UPDATES && charged >= build {
+                RefacDue::Clock
+            } else {
+                RefacDue::No
+            }
+        }
+        None if updates >= interval => RefacDue::Interval,
+        None => RefacDue::No,
+    }
 }
 
 /// `DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR`: recompute `x_B` and the reduced costs
@@ -2915,6 +3074,24 @@ impl<'a> PreparedDual<'a> {
             Some(sol) => sol,
             // Cold fallback from the prepared CSC matrix (clone is O(nnz), paid only
             // on the rare numerical-breakdown path) — no dense matrix is kept.
+            None if NO_COLD_FALLBACK.with(|c| c.get().0 > 0) => {
+                // #2722: the caller re-solves this LP itself on a breakdown (see
+                // `NoColdFallback`); no verdict, no dual.
+                NO_COLD_FALLBACK.with(|c| c.set((c.get().0, c.get().1 + 1)));
+                crate::profile::incr(crate::profile::Ctr::DualColdFallbackSkipped);
+                LpSolve {
+                    status: LpStatus::Numerical,
+                    x: vec![0.0; self.n],
+                    obj: f64::NAN,
+                    basis: Basis {
+                        col_status: Vec::new(),
+                        basic_vars: Vec::new(),
+                    },
+                    iters: 0,
+                    dual: Vec::new(),
+                    ray: Vec::new(),
+                }
+            }
             None => {
                 crate::profile::incr(crate::profile::Ctr::DualColdFallbacks);
                 let mut sol = solve_lp_cols(self.sp.clone(), self.m, self.n, self.c, l, u, b, opts);
@@ -2954,6 +3131,16 @@ impl<'a> PreparedDual<'a> {
         opts: &SimplexOptions,
         banked_out: &mut Vec<f64>,
     ) -> Option<LpSolve> {
+        #[cfg(test)]
+        if FORCE_BREAKDOWNS.with(|f| {
+            let k = f.get();
+            f.set(k.saturating_sub(1));
+            k > 0
+        }) || (FORCE_BREAKDOWN_IN_SCOPE.with(|f| f.get())
+            && NO_COLD_FALLBACK.with(|c| c.get().0 > 0))
+        {
+            return None;
+        }
         let (m, n, c, sp) = (self.m, self.n, self.c, &self.sp);
         let tol = opts.tol;
         // Clone the pristine prepared state; the loop mutates these in place.
@@ -3018,6 +3205,13 @@ impl<'a> PreparedDual<'a> {
 
         let mut updates = 0usize;
         let refac_interval = refac_interval_default();
+        let refac_clock = refac_synthetic_clock();
+        // #2705: the synthetic ticks of this pivot's solves HiGHS charges to its
+        // refactorization clock (`HEkkDual::updatePrimal`): the pivot row's BTRAN (the
+        // last one, when the DSE weight check re-chooses the row), the entering
+        // column's FTRAN and, under DSE, the FTRAN of the pivot row. Not the bound-flip
+        // FTRAN, and not the recomputes after a build.
+        let mut tau_tick = 0.0f64;
         // Dual Devex reference weights γ_i ≥ 1, one per basic slot. The leaving
         // variable maximizes (bound violation)²/γ_i — a cheap steepest-edge
         // approximation that cuts dual iterations versus plain largest-violation
@@ -3277,14 +3471,22 @@ impl<'a> PreparedDual<'a> {
                             if dual_feasible(n, &stat, l, u, &dvec, tol) {
                                 // In-engine refined recovery (discopt#364): if the
                                 // working factor's growth signal flags possible digit
-                                // loss, recompute x_B from a fresh, refinement-polished
-                                // factorization and re-verify primal feasibility on the
-                                // sharper values. If the sharper x_B reveals an
-                                // infeasibility the drifted one hid, hand to the robust
-                                // cold solve rather than certify a wrong optimum;
-                                // otherwise certify with the sharper x_B. Sound either
-                                // way — the decision is only ever made *more* accurate,
-                                // and the common (benign-growth) path is untouched.
+                                // loss, re-derive the optimality decision from a
+                                // fresh, refinement-polished factorization of the
+                                // same basis: x_B (a hidden primal infeasibility ->
+                                // cold solve) AND the reduced costs (#2708: a hidden
+                                // dual infeasibility -> cold solve), and certify with
+                                // the sharper values. If the fresh factorization is
+                                // refused, the basis is numerically singular and the
+                                // flagged working factor is the only evidence of
+                                // optimality: that is no certificate, so this also
+                                // hands to the cold solve. Measured (#2708): on the
+                                // nous1 node LP under feral's `MarkowitzSuhl`, growth
+                                // 2.9e7, the fresh factor refused the final basis
+                                // (rank 367 of 368), and certifying anyway returned
+                                // `Optimal` at 1.21010 against HiGHS's 1.20608 with
+                                // duals whose exact Lagrangian bound is -0.170. The
+                                // primal side already refuses there (`LpAuditRowsFail`).
                                 //
                                 // growth is one-sided (see KAPPA_REFINE_TRIGGER): it
                                 // cannot see a near-singular basis that elimination
@@ -3299,41 +3501,67 @@ impl<'a> PreparedDual<'a> {
                                             basis_condition(&mut lu, sp, m, &basis)
                                                 .is_some_and(|k| k > line)
                                         });
-                                let refined_xb: Option<Vec<f64>> = if unstable {
+                                let mut refined: Option<(Vec<f64>, FeralLU)> = None;
+                                if unstable {
                                     crate::profile::incr(
                                         crate::profile::Ctr::RefinedRecoveryAttemptsDual,
                                     );
-                                    match refined_basic_values(sp, b, n, m, l, u, &basis, &stat) {
-                                        Some(xb_r) => {
-                                            if select_leaving_slots(
-                                                m,
-                                                &basis,
-                                                &lb_b,
-                                                &ub_b,
-                                                &gamma,
-                                                &xb_r,
-                                                tol,
-                                                bland,
-                                                tolerated.as_deref(),
-                                            )
-                                            .is_some()
-                                            {
-                                                crate::profile::incr(
-                                                    crate::profile::Ctr::RefinedRecoveryRescuesDual,
-                                                );
-                                                return None; // sharper x_B infeasible → cold fallback
-                                            }
-                                            Some(xb_r)
-                                        }
-                                        None => None, // fresh factor failed; keep the exact x_B
+                                    let Some((xb_r, mut fresh)) =
+                                        refined_basic_values(sp, b, n, m, l, u, &basis, &stat)
+                                    else {
+                                        crate::profile::incr(
+                                            crate::profile::Ctr::RefinedRecoveryFactorFailDual,
+                                        );
+                                        return None; // no fresh factor of B → cold fallback
+                                    };
+                                    if select_leaving_slots(
+                                        m,
+                                        &basis,
+                                        &lb_b,
+                                        &ub_b,
+                                        &gamma,
+                                        &xb_r,
+                                        tol,
+                                        bland,
+                                        tolerated.as_deref(),
+                                    )
+                                    .is_some()
+                                    {
+                                        crate::profile::incr(
+                                            crate::profile::Ctr::RefinedRecoveryRescuesDual,
+                                        );
+                                        return None; // sharper x_B infeasible → cold fallback
                                     }
-                                } else {
-                                    None
+                                    let dual_ok =
+                                        refined_reduced_costs(&mut fresh, sp, c, n, &basis)
+                                            .is_some_and(|(d_r, _)| {
+                                                dual_feasible(n, &stat, l, u, &d_r, tol)
+                                            });
+                                    if !dual_ok {
+                                        crate::profile::incr(
+                                            crate::profile::Ctr::RefinedRecoveryDualInfeasDual,
+                                        );
+                                        return None; // sharper d infeasible → cold fallback
+                                    }
+                                    refined = Some((xb_r, fresh));
+                                }
+                                // Duals are exported from the fresh factor when there
+                                // is one: the flagged working factor's are no sharper
+                                // than its x_B.
+                                let (refined_xb, mut fresh_lu) = match refined {
+                                    Some((xb_r, f)) => (Some(xb_r), Some(f)),
+                                    None => (None, None),
                                 };
                                 let xb_final: &[f64] = refined_xb.as_deref().unwrap_or(&xb);
+                                // Unflagged: the working factor, whose refined solves
+                                // are its plain ones (no numeric focus), bit for bit.
+                                let cert_lu: &mut FeralLU = match fresh_lu.as_mut() {
+                                    Some(f) => f,
+                                    None => &mut lu,
+                                };
                                 if let Some(cc) = self.clean_c {
                                     if let Some((d_clean, y_clean)) =
-                                        recompute_reduced_costs(&mut lu, sp, cc, n, &basis)
+                                        refined_reduced_costs(cert_lu, sp, cc, n, &basis)
                                     {
                                         if dual_feasible(n, &stat, l, u, &d_clean, tol) {
                                             crate::profile::incr(
@@ -3368,7 +3596,7 @@ impl<'a> PreparedDual<'a> {
                                 // Row duals `y = B⁻ᵀ c_B` for the safe dual bound;
                                 // empty (caller falls back) if the btran fails.
                                 let mut y: Vec<f64> = basis.iter().map(|&j| c[j]).collect();
-                                let dual = if lu.btran(&mut y).is_ok() {
+                                let dual = if cert_lu.btran_refined(&mut y).is_ok() {
                                     y
                                 } else {
                                     Vec::new()
@@ -3452,6 +3680,7 @@ impl<'a> PreparedDual<'a> {
                     return None;
                 }
             }
+            let rho_tick = lu.last_solve_tick();
             drop(t_btran);
             // HiGHS's DSE weight check (`HEkkDual::chooseRow`,
             // `acceptDualSteepestEdgeWeight`): the pivot row gives the exact weight
@@ -3761,6 +3990,7 @@ impl<'a> PreparedDual<'a> {
                     return None;
                 }
             }
+            let alpha_tick = lu.last_solve_tick();
             drop(t_ftran);
             let piv = alpha[r];
             if piv.abs() <= tol {
@@ -3873,6 +4103,7 @@ impl<'a> PreparedDual<'a> {
                     }
                     tau_nz.extend(0..m);
                 }
+                tau_tick = lu.last_solve_tick();
                 let mut dse = |i: usize| {
                     if i != r && alpha[i] != 0.0 {
                         let ratio = alpha[i] / piv;
@@ -4077,16 +4308,20 @@ impl<'a> PreparedDual<'a> {
             stat[q] = BASIC;
             drop(t_update);
             let t_luup = crate::profile::Timer::new(crate::profile::Phase::DualLuUpdate);
+            lu.charge_solve_ticks(rho_tick + alpha_tick + tau_tick);
+            tau_tick = 0.0;
             let need_refac = lu.update(r, &raw_q).is_err();
             drop(t_luup);
             updates += 1;
-            if need_refac || updates >= refac_interval {
+            let due = refac_due(&lu, updates, refac_interval, refac_clock);
+            if need_refac || due != RefacDue::No {
                 // #1008 D3: attribute the trigger. Priority FT-fail > cap, matching
                 // the primal loop's convention so the two are comparable.
-                crate::profile::incr(if need_refac {
-                    crate::profile::Ctr::DualRefacFtFail
-                } else {
-                    crate::profile::Ctr::DualRefacCap
+                crate::profile::incr(match due {
+                    _ if need_refac => crate::profile::Ctr::DualRefacFtFail,
+                    RefacDue::Clock => crate::profile::Ctr::DualRefacClock,
+                    RefacDue::UpdateLimit => crate::profile::Ctr::DualRefacUpdateLimit,
+                    _ => crate::profile::Ctr::DualRefacCap,
                 });
                 crate::profile::incr(crate::profile::Ctr::DualRefactorizations);
                 let t_refac = crate::profile::Timer::new(crate::profile::Phase::DualRefactor);
@@ -4376,8 +4611,9 @@ fn basis_condition(lu: &mut FeralLU, sp: &SparseCols, m: usize, basis: &[usize])
 /// Forrest–Tomlin update error across pivots; a fresh factor of the same basis
 /// carries none of it, and refinement then polishes the residual `b − B·x`, so the
 /// optimality decision is made on the sharpest `x_B` available — recovered *inside*
-/// the engine rather than by handing off to another solver. Returns `None` if the
-/// fresh factorization or refined solve fails (the caller keeps its existing `x_B`).
+/// the engine rather than by handing off to another solver. Returns the fresh factor
+/// too, for the caller's refined duals (#2708). `None` if the fresh factorization or
+/// refined solve fails: the caller then has no certificate for this basis.
 #[allow(clippy::too_many_arguments)]
 fn refined_basic_values(
     sp: &SparseCols,
@@ -4388,7 +4624,7 @@ fn refined_basic_values(
     u: &[f64],
     basis: &[usize],
     stat: &[i8],
-) -> Option<Vec<f64>> {
+) -> Option<(Vec<f64>, FeralLU)> {
     // Sparse basis columns straight from the CSC view, in the canonical form
     // (sorted rows, exact zeros dropped) that `factorize` read off the dense
     // scatter this used to build -- so the route decision, the factor and the
@@ -4407,7 +4643,7 @@ fn refined_basic_values(
     lu.factorize_sparse(m, &cols).ok()?;
     let mut xb = reduced_rhs(sp, b, n, l, u, stat);
     lu.ftran_refined(&mut xb).ok()?;
-    Some(xb)
+    Some((xb, lu))
 }
 
 /// Exact reduced costs `d_j = c_j − yᵀA_j` (with `y = B⁻ᵀ c_B`) for every column,
@@ -4504,6 +4740,27 @@ fn recompute_reduced_costs(
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let mut y: Vec<f64> = basis.iter().map(|&j| c[j]).collect();
     if lu.btran(&mut y).is_err() {
+        return None;
+    }
+    let mut d = vec![0.0; n];
+    for (j, dj) in d.iter_mut().enumerate() {
+        *dj = c[j] - sp.dot(j, &y);
+    }
+    Some((d, y))
+}
+
+/// [`recompute_reduced_costs`] with the row duals from `btran_refined`: refined
+/// against the true basis on a numeric-focus factor (the fresh one of
+/// [`refined_basic_values`]), and the plain `btran`, bit for bit, on any other.
+fn refined_reduced_costs(
+    lu: &mut FeralLU,
+    sp: &SparseCols,
+    c: &[f64],
+    n: usize,
+    basis: &[usize],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let mut y: Vec<f64> = basis.iter().map(|&j| c[j]).collect();
+    if lu.btran_refined(&mut y).is_err() {
         return None;
     }
     let mut d = vec![0.0; n];
@@ -5263,6 +5520,68 @@ mod tests {
         assert_eq!(checked, 11);
     }
 
+    /// #2722 `NoColdFallback`: inside the scope a dual breakdown returns `Numerical`
+    /// with no dual and the scope reports it; outside, the same breakdown is rescued by
+    /// the cold primal and the LP is solved. Nested scopes and drops restore the state.
+    #[test]
+    fn no_cold_fallback_returns_no_answer_on_a_breakdown_2722() {
+        let sp = SparseCols::from_dense(&[1.0, 1.0, 1.0], 1, 3);
+        let (c, l, u, b) = (
+            vec![-1.0, -2.0, 0.0],
+            vec![0.0, 0.0, 0.0],
+            vec![1.0, 1.0, INF],
+            vec![1.5],
+        );
+        let start = Basis {
+            col_status: vec![AT_LOWER, AT_LOWER, BASIC],
+            basic_vars: vec![2],
+        };
+        let o = SimplexOptions {
+            warm_flip_boxed: true,
+            ..opts()
+        };
+        let prepared = PreparedDual::prepare_cols(&sp, 1, 3, &c, &l, &u, &start, &o)
+            .expect("a repairable start");
+        let mut checked = 0usize;
+        // Outside the scope: rescued.
+        FORCE_BREAKDOWNS.with(|f| f.set(1));
+        let rescued = prepared.reoptimize(&l, &u, &b, &o);
+        assert_eq!(rescued.status, LpStatus::Optimal);
+        assert!((rescued.obj - (-2.5)).abs() < 1e-9, "obj {}", rescued.obj);
+        checked += 2;
+        // Inside: no answer, and the scope saw it.
+        {
+            let scope = NoColdFallback::enter();
+            assert!(!scope.skipped());
+            FORCE_BREAKDOWNS.with(|f| f.set(1));
+            let none = prepared.reoptimize(&l, &u, &b, &o);
+            assert_eq!(none.status, LpStatus::Numerical);
+            assert!(none.dual.is_empty() && none.basis.basic_vars.is_empty());
+            assert!(scope.skipped());
+            // A nested scope entered after the skip has not seen one.
+            let inner = NoColdFallback::enter();
+            assert!(!inner.skipped());
+            drop(inner);
+            // Without a breakdown the scope changes nothing.
+            let solved = prepared.reoptimize(&l, &u, &b, &o);
+            assert_eq!(solved.status, LpStatus::Optimal);
+            checked += 6;
+        }
+        // Dropped: rescued again.
+        FORCE_BREAKDOWNS.with(|f| f.set(1));
+        assert_eq!(
+            prepared.reoptimize(&l, &u, &b, &o).status,
+            LpStatus::Optimal
+        );
+        assert_eq!(
+            FORCE_BREAKDOWNS.with(|f| f.get()),
+            0,
+            "the forced breakdowns ran"
+        );
+        checked += 2;
+        assert_eq!(checked, 10);
+    }
+
     /// #1935 `warm_flip_boxed`: a warm start whose only dual infeasibilities sit on
     /// BOXED nonbasic columns is repaired by moving them to their other bound, and
     /// reaches the cold optimum; with the option off the same start is refused, as
@@ -5600,6 +5919,137 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 13, "probe did not run every case it claims to");
+    }
+
+    /// `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` (#2705): unset is on (HiGHS's clock),
+    /// and anything that is neither on nor off is refused rather than read as off.
+    #[test]
+    fn refac_synthetic_clock_parses_or_refuses() {
+        let mut checked = 0;
+        for (raw, want) in [
+            ("", true),
+            ("0", false),
+            (" off ", false),
+            ("false", false),
+            ("1", true),
+            ("ON", true),
+            ("true", true),
+        ] {
+            assert_eq!(parse_refac_synthetic_clock(raw), Ok(want), "{raw:?}");
+            checked += 1;
+        }
+        for bad in ["2", "yes", "48", "clock"] {
+            assert!(
+                parse_refac_synthetic_clock(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 11, "probe did not run every case it claims to");
+    }
+
+    /// The #2705 rule on a real `HFactor`-route factor: the clock starts at zero at
+    /// each build and counts only what is charged; it calls for a refactorization once
+    /// the charged ticks reach the build's, but not before
+    /// [`SYNTHETIC_CLOCK_MIN_UPDATES`] updates, and at [`SIMPLEX_UPDATE_LIMIT`] updates
+    /// whatever the ticks; with the clock off, or on a route without ticks (feral), the
+    /// fixed interval decides.
+    #[test]
+    fn refac_due_follows_the_synthetic_clock() {
+        // A sparse, non-triangular 40x40 basis (diagonal plus a few off-diagonals), so
+        // the build and the solves both do some work.
+        let m = 40usize;
+        let mut a = vec![0.0f64; m * m];
+        for j in 0..m {
+            a[j * m + j] = 2.0 + j as f64 * 0.1;
+            a[j * m + (j * 7 + 3) % m] += 1.0;
+            a[j * m + (j * 13 + 5) % m] -= 0.5;
+        }
+        let sp = SparseCols::from_dense(&a, m, m);
+        let basis: Vec<usize> = (0..m).collect();
+        let mut checked = 0usize;
+
+        let mut lu = FeralLU::new();
+        lu.factorize_basis(m, &sp, &basis).expect("factor");
+        assert!(
+            super::super::linsolve::hfactor_active(),
+            "test needs the default HFactor route"
+        );
+        let (charged, build) = lu.synthetic_clock().expect("HFactor route keeps a clock");
+        assert_eq!(charged, 0.0);
+        assert!(build > 0.0, "build tick {build}");
+        checked += 2;
+
+        // HiGHS's solve tick prices the work the updates add (the U columns past `m`
+        // and the row etas), so a solve through a fresh factor's sparse path costs 0
+        // and one after an update costs more; solving never charges the clock itself.
+        let mut rhs = vec![1.0f64; m];
+        lu.ftran(&mut rhs).expect("ftran");
+        let fresh = lu.last_solve_tick();
+        let mut col = vec![0.0f64; m];
+        let (rows, vals) = sp.col(0);
+        for (k, &i) in rows.iter().enumerate() {
+            col[i] = 2.0 * vals[k];
+        }
+        col[(m / 2) % m] += 0.75;
+        lu.update(0, &col).expect("update");
+        let mut rhs = vec![1.0f64; m];
+        lu.ftran(&mut rhs).expect("ftran");
+        let updated = lu.last_solve_tick();
+        assert!(
+            updated > fresh,
+            "solve tick after an update {updated} vs fresh {fresh}"
+        );
+        assert_eq!(lu.synthetic_clock().unwrap().0, 0.0);
+        checked += 2;
+
+        // Clock off: the fixed interval.
+        assert_eq!(refac_due(&lu, 47, 48, false), RefacDue::No);
+        assert_eq!(refac_due(&lu, 48, 48, false), RefacDue::Interval);
+        // Clock on, nothing charged: no refactorization until the update limit.
+        assert_eq!(refac_due(&lu, 48, 48, true), RefacDue::No);
+        assert_eq!(
+            refac_due(&lu, SIMPLEX_UPDATE_LIMIT - 1, 48, true),
+            RefacDue::No
+        );
+        assert_eq!(
+            refac_due(&lu, SIMPLEX_UPDATE_LIMIT, 48, true),
+            RefacDue::UpdateLimit
+        );
+        checked += 5;
+
+        // Charged just below the build's ticks: not yet; at them: due, after the floor.
+        lu.charge_solve_ticks(build * 0.5);
+        lu.charge_solve_ticks(build * 0.5 - build * 1e-9);
+        assert_eq!(refac_due(&lu, 100, 48, true), RefacDue::No);
+        lu.charge_solve_ticks(build * 1e-9);
+        assert_eq!(
+            refac_due(&lu, SYNTHETIC_CLOCK_MIN_UPDATES - 1, 48, true),
+            RefacDue::No,
+            "the clock waits for HiGHS's minimum update count"
+        );
+        assert_eq!(
+            refac_due(&lu, SYNTHETIC_CLOCK_MIN_UPDATES, 48, true),
+            RefacDue::Clock
+        );
+        checked += 3;
+
+        // A new build resets the clock.
+        lu.factorize_basis(m, &sp, &basis).expect("refactor");
+        assert_eq!(lu.synthetic_clock().unwrap().0, 0.0);
+        assert_eq!(refac_due(&lu, 100, 48, true), RefacDue::No);
+        checked += 2;
+
+        // feral keeps no ticks: the interval applies even with the clock on.
+        let mut fl = FeralLU::new().feral_only();
+        fl.factorize_basis(m, &sp, &basis).expect("feral factor");
+        assert!(fl.synthetic_clock().is_none());
+        fl.charge_solve_ticks(1e30);
+        assert_eq!(refac_due(&fl, 47, 48, true), RefacDue::No);
+        assert_eq!(refac_due(&fl, 48, 48, true), RefacDue::Interval);
+        checked += 3;
+
+        assert_eq!(checked, 17, "probe did not run every case it claims to");
     }
 
     #[test]
@@ -6592,6 +7042,61 @@ mod tests {
         );
     }
 
+    /// #2708: the warm dual's optimal exit must not certify `Optimal` from a
+    /// working factor its growth signal flags when a fresh factorization of the
+    /// final basis is refused. Measured on the nous1 node LP with feral's
+    /// `MarkowitzSuhl` pivot order (pinned here; the default rule never reaches
+    /// this exit on it): growth 2.9e7, the final basis numerically singular (rank
+    /// 367 of 368), and the exit returned `Optimal` at 1.21010, HiGHS 1.20608, with
+    /// duals whose exact Lagrangian bound is -0.170. The exit now hands to the cold
+    /// solve; whatever decides the LP after that must match HiGHS. The counter
+    /// proves the refused-factor branch ran (CLAUDE.md §6).
+    #[test]
+    fn flagged_factor_without_fresh_refactor_is_not_certified_2708() {
+        super::super::linsolve::pin_feral_for_this_thread();
+        super::super::linsolve::pin_pivoting_for_this_thread(feral::LuPivoting::MarkowitzSuhl);
+        let _guard = crate::profile::test_guard();
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let o = SimplexOptions {
+            warm_flip_boxed: true,
+            ..legacy_lp_opts()
+        };
+        let json = include_str!("../../bnb/testdata/nous1_inherited_basis_numerical_lp.json");
+        let (m, n, col_ptr, row_idx, vals, c, l, u, b, basic_vars, col_status) =
+            parse_stall_fixture(json);
+        let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
+        let start = Basis {
+            col_status,
+            basic_vars,
+        };
+        reset();
+        set_enabled(true);
+        let sol = solve_lp_warm_csc_counted(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &o);
+        let refused = counter(Ctr::RefinedRecoveryFactorFailDual);
+        set_enabled(false);
+        assert!(
+            refused >= 1,
+            "the flagged exit with a refused fresh factor must have been reached"
+        );
+        let highs = 1.2060754564327338;
+        if sol.status == LpStatus::Optimal {
+            assert!(
+                (sol.obj - highs).abs() <= 1e-6 * (1.0 + highs),
+                "obj {} vs HiGHS {highs}",
+                sol.obj
+            );
+        } else {
+            // Undecided is sound; the engine's rescue stage then decides it.
+            let after = logical_dual_rescue(sol, &sp, m, n, &c, &l, &u, &b, &o);
+            assert_eq!(after.status, LpStatus::Optimal);
+            assert!(
+                (after.obj - highs).abs() <= 1e-6 * (1.0 + highs),
+                "obj {} vs HiGHS {highs}",
+                after.obj
+            );
+        }
+    }
+
     /// #2142: a GDPlib cstr big-M node LP the warm dual cannot decide. From the
     /// capture's start basis (the kernel's: `warm_flip_boxed`) the dual reaches the
     /// empty-ratio-test exit with the leaving row off its bound by ~1e-8, a fresh
@@ -7198,6 +7703,11 @@ mod tests {
     fn unstable_pivot_recovery_is_not_gated_on_a_deadline() {
         // Measured on feral's pivot path: exactly one near-zero pivot to recover.
         super::super::linsolve::pin_feral_for_this_thread();
+        // ... under feral's `Markowitz` pivot order, whatever `DISCOPT_LU_PIVOTING`
+        // says: `MarkowitzSuhl` (#2708) moves the dual path; measured, the legacy arm
+        // then bails on two unstable pivots, not one. This test pins the recovery
+        // option, not the LU rule, so it keeps the rule its fixture was measured on.
+        super::super::linsolve::pin_pivoting_for_this_thread(feral::LuPivoting::Markowitz);
         let _guard = crate::profile::test_guard();
         use crate::profile::{counter, reset, set_enabled, Ctr};
 

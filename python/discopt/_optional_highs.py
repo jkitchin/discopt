@@ -24,6 +24,8 @@ import sys
 from types import ModuleType
 from typing import Any, Callable
 
+from discopt import _timing
+
 HIGHS_EXTRA = "discopt[highs]"
 INSTALL_HINT = f"pip install '{HIGHS_EXTRA}'"
 
@@ -98,12 +100,16 @@ def wrap_callback(h: Any, fn: Callable[..., Any]) -> Callable[..., Any]:
         setattr(h, _CALLBACK_ERRORS_ATTR, errors)
 
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return fn(*args, **kwargs)
-        except BaseException as exc:
-            errors.append(exc)
-            raise
+        # #2766: interpreted Python inside the ``charge("highs")`` region of
+        # :func:`run_checked`, so the callback's time is not billed to HiGHS.
+        with _timing.interpreted():
+            try:
+                return fn(*args, **kwargs)
+            except BaseException as exc:
+                errors.append(exc)
+                raise
 
+    setattr(_wrapped, _timing.INTERPRETED_MARKER, True)
     return _wrapped
 
 
@@ -119,12 +125,15 @@ def run_checked(h: Any) -> Any:
     ``kInterrupt`` is not dropped either. On highspy <= 1.15 the exception leaves
     ``run`` itself and propagates unchanged; the record is cleared on the way out.
     Returns ``run``'s :class:`HighsStatus`.
+
+    The run is charged to the ``highs`` timing bucket (#2766), like :func:`run_highs`.
     """
     errors = getattr(h, _CALLBACK_ERRORS_ATTR, None)
     if errors is not None:
         errors.clear()
     try:
-        status = h.run()
+        with _timing.charge("highs"):
+            status = h.run()
     except BaseException:
         if errors is not None:
             errors.clear()
@@ -134,3 +143,31 @@ def run_checked(h: Any) -> Any:
         errors.clear()
         raise exc
     return status
+
+
+# ---------------------------------------------------------------------------
+# Time inside HiGHS (#2766)
+# ---------------------------------------------------------------------------
+# HiGHS is native C++, so the time a solve spends in it belongs to the native side of
+# the ``SolveResult`` partition (``rust_time``), with ``highs_time`` as its subset.
+# Before #2766 no HiGHS call was charged and all of it read as ``python_time``:
+# 21.5 s of a 30.3 s 800 x 20,000 LP solve, measured. Every ``Highs.run`` /
+# ``Highs.presolve`` call in discopt goes through :func:`run_checked`,
+# :func:`run_highs` or :func:`presolve_highs`;
+# ``test_2766_highs_time_charged.py`` fails on a bare call.
+
+
+def run_highs(h: Any) -> Any:
+    """``h.run()`` charged to the ``highs`` timing bucket; returns its ``HighsStatus``.
+
+    For a run that takes no Python callback. A run with a :func:`wrap_callback`
+    callback uses :func:`run_checked`, which is charged the same way.
+    """
+    with _timing.charge("highs"):
+        return h.run()
+
+
+def presolve_highs(h: Any) -> Any:
+    """``h.presolve()`` charged to the ``highs`` timing bucket; returns its status."""
+    with _timing.charge("highs"):
+        return h.presolve()

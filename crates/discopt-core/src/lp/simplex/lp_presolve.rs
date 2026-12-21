@@ -168,6 +168,18 @@ pub struct LpPresolved {
 thread_local! {
     static IMPLIED_FREE_CACHE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static IMPLIED_FREE_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FROZEN_COEF_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FROZEN_COEF_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FROZEN_COEF_STALE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn frozen_coef_off_for_test() -> bool {
+    FROZEN_COEF_OFF.with(|c| c.get())
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn frozen_coef_off_for_test() -> bool {
+    false
 }
 #[cfg(test)]
 fn implied_free_cache_off_for_test() -> bool {
@@ -223,6 +235,14 @@ struct Work {
     /// Every reduction records an op, so an entry is current while no op has been
     /// pushed since, and the cached answer is exactly the one a fresh test returns.
     implied_free_at: Vec<(usize, bool)>,
+    /// `col_coef[j][i]`: the coefficient of column `j` in row `col_rows[j][i]` (its
+    /// first entry there) when the pass started, for `i < col_coef[j].len()`. Within a
+    /// pass `col_rows[j]` only grows at the end, so that prefix still names the same
+    /// rows; [`Work::coef_in_row`] uses it while the row is not `row_dirty`.
+    col_coef: Vec<Vec<f64>>,
+    /// Row `q`'s entries changed since the pass started (`remove_entry`,
+    /// `cancel_entry`, `substitute`).
+    row_dirty: Vec<bool>,
 }
 
 impl Work {
@@ -263,6 +283,88 @@ impl Work {
             act: vec![(0.0, 0, 0.0, 0); m],
             act_ok: vec![false; m],
             implied_free_at: vec![(usize::MAX, false); lp.n],
+            col_coef: vec![Vec::new(); lp.n],
+            row_dirty: vec![true; m],
+        }
+    }
+
+    /// The coefficient of column `s` in row `q = col_rows[s][i]`: the first entry of
+    /// `s` in `rows[q]`, exactly what `rows[q].iter().find(|e| e.0 == s)` returns. Read
+    /// from `col_coef` while row `q` is unchanged since the pass started, else found by
+    /// a scan of the row. The scan alone made `implied_free` quadratic on long equality
+    /// rows: on OR-Library `sppnw05` (71 rows of ~28,000 entries, 288,507 columns) one
+    /// pass scanned ~7 rows of 28,000 for each column, 54 of the route's 55 s, while
+    /// the simplex took 0.34 s.
+    fn coef_in_row(&self, s: usize, i: usize, q: usize) -> Option<f64> {
+        if !self.row_dirty[q] && i < self.col_coef[s].len() && !frozen_coef_off_for_test() {
+            #[cfg(test)]
+            FROZEN_COEF_HITS.with(|c| c.set(c.get() + 1));
+            let a = self.col_coef[s][i];
+            // A row without an entry for `s` is recorded as NaN (never a coefficient).
+            let frozen = if a.is_nan() { None } else { Some(a) };
+            // Every frozen read in a test build is checked against the scan it replaces.
+            #[cfg(test)]
+            {
+                let scan = self.rows[q].iter().find(|e| e.0 == s).map(|e| e.1);
+                assert_eq!(
+                    frozen.map(f64::to_bits),
+                    scan.map(f64::to_bits),
+                    "col {s} row {q}"
+                );
+            }
+            return frozen;
+        }
+        let scan = self.rows[q].iter().find(|e| e.0 == s).map(|e| e.1);
+        // Count the reads where the frozen value would have been wrong: the dirty mark
+        // is what kept it out (the test asserts such reads happen).
+        #[cfg(test)]
+        if self.row_dirty[q] && i < self.col_coef[s].len() {
+            let a = self.col_coef[s][i];
+            let frozen = if a.is_nan() { None } else { Some(a) };
+            if frozen.map(f64::to_bits) != scan.map(f64::to_bits) {
+                FROZEN_COEF_STALE.with(|c| c.set(c.get() + 1));
+            }
+        }
+        scan
+    }
+
+    /// Record `col_coef` for the pass that starts now (after `col_rows` was cleaned:
+    /// alive rows only, sorted, no repeats). Rows are walked in index order, so each
+    /// column's coefficients arrive in `col_rows` order; a listed row with no entry for
+    /// the column (cancelled earlier) is recorded as NaN.
+    fn freeze_coefficients(&mut self) {
+        for j in 0..self.n {
+            self.col_coef[j].clear();
+        }
+        for q in 0..self.rows.len() {
+            if !self.row_alive[q] {
+                continue;
+            }
+            for &(k, a) in &self.rows[q] {
+                if !self.col_alive[k] {
+                    continue;
+                }
+                let (list, coef) = (&self.col_rows[k], &mut self.col_coef[k]);
+                // A repeat of `k` within row `q`: the first entry was recorded.
+                if coef.last().is_some() && list[coef.len() - 1] == q {
+                    continue;
+                }
+                while coef.len() < list.len() && list[coef.len()] < q {
+                    coef.push(f64::NAN);
+                }
+                if coef.len() < list.len() && list[coef.len()] == q {
+                    coef.push(a);
+                }
+            }
+        }
+        for j in 0..self.n {
+            let want = self.col_rows[j].len();
+            if self.col_alive[j] {
+                self.col_coef[j].resize(want, f64::NAN);
+            }
+        }
+        for d in self.row_dirty.iter_mut() {
+            *d = false;
         }
     }
 
@@ -309,6 +411,7 @@ impl Work {
 
     fn remove_entry(&mut self, q: usize, j: usize) -> Option<f64> {
         let p = self.rows[q].iter().position(|e| e.0 == j)?;
+        self.row_dirty[q] = true;
         self.col_count[j] -= 1;
         self.act_ok[q] = false;
         Some(self.rows[q].swap_remove(p).1)
@@ -367,6 +470,7 @@ impl Work {
             }
         }
         self.rows[q].swap_remove(pos);
+        self.row_dirty[q] = true;
         self.col_count[k] -= 1;
         self.act_ok[q] = false;
     }
@@ -456,7 +560,7 @@ impl Work {
             if !self.row_alive[q] {
                 continue;
             }
-            let Some(&(_, a)) = self.rows[q].iter().find(|e| e.0 == s) else {
+            let Some(a) = self.coef_in_row(s, i, q) else {
                 continue;
             };
             let (mn, nmn, mx, nmx) = self.residual(q, s, a);
@@ -502,6 +606,7 @@ impl Work {
             if self.up[q].is_finite() {
                 self.up[q] -= coef * c0;
             }
+            self.row_dirty[q] = true;
             for &(k, fk) in f {
                 let add = coef * fk;
                 if let Some(p) = self.rows[q].iter().position(|e| e.0 == k) {
@@ -789,6 +894,7 @@ impl Work {
             list.sort_unstable();
             list.dedup();
         }
+        self.freeze_coefficients();
         let mut changed = false;
         for j in 0..self.n {
             if self.col_alive[j] && self.l[j] == self.u[j] {
@@ -1219,6 +1325,183 @@ impl LpPresolved {
     }
 }
 
+/// How close `y` is to a Farkas certificate for `q` in floating point:
+/// `(open, margin, scale)`, where `margin = min_{r in [lo, up]} y^T r - max_{x in [l, u]}
+/// (A^T y)^T x` over the finite sides, `open` counts the terms that select an infinite
+/// side, and `scale` sums the absolute finite terms. A float ray's reduced cost on an open
+/// column is round-off where the exact value is zero (which is what the exact Farkas rung
+/// corrects), so an open term whose coefficient is at most `1e-9` of the largest is not
+/// counted. A heuristic for what is worth an exact attempt, never a test of validity.
+fn ray_score(q: &RowLp, y: &[f64]) -> (usize, f64, f64) {
+    const NOISE: f64 = 1e-9;
+    let fin = |v: f64| v.is_finite() && v.abs() < INF;
+    let mut w = vec![0.0; q.n];
+    for (i, row) in q.rows.iter().enumerate() {
+        for &(k, a) in row {
+            w[k] += a * y[i];
+        }
+    }
+    let wmax = w.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let ymax = y.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let (mut open, mut g, mut scale) = (0usize, 0.0f64, 0.0f64);
+    for (i, &yi) in y.iter().enumerate().take(q.rows.len()) {
+        if yi == 0.0 {
+            continue;
+        }
+        let side = if yi > 0.0 { q.lo[i] } else { q.up[i] };
+        if fin(side) {
+            g += yi * side;
+            scale += (yi * side).abs();
+        } else if yi.abs() > NOISE * ymax {
+            open += 1;
+        }
+    }
+    for (k, &wk) in w.iter().enumerate() {
+        if wk == 0.0 {
+            continue;
+        }
+        let side = if wk > 0.0 { q.u[k] } else { q.l[k] };
+        if fin(side) {
+            g -= wk * side;
+            scale += (wk * side).abs();
+        } else if wk.abs() > NOISE * wmax {
+            open += 1;
+        }
+    }
+    (open, g, scale)
+}
+
+impl LpPresolved {
+    /// #2722: carry a Farkas ray of the reduced LP back to the rows of the LP that was
+    /// presolved. Returns `y` over the original rows (the reduced rows' values, plus a
+    /// value for each removed row), oriented so that, if the reductions were applied
+    /// exactly, `min_{r in [lo, up]} y^T r - max_{x in [l, u]} (A^T y)^T x` is the
+    /// reduced certificate's own margin. `None` when `y_red` has the wrong length.
+    ///
+    /// **Not a proof.** The caller must verify the result on the original LP (the
+    /// exact Farkas test, `farkas_ray_certifies_cols`); a reduction applied with a
+    /// tolerance (a singleton or doubleton whose bounds crossed by less than the
+    /// feasibility tolerance and were set to their midpoint) can leave a mapped ray
+    /// that does not certify, which costs only the fallback solve.
+    ///
+    /// **The rules** (the dual postsolve of [`Self::postsolve`] with every cost zero;
+    /// `w = A^T y` over the rows alive when a column was removed). A ray uses, for a
+    /// column with `w_j > 0`, its upper bound and for `w_j < 0` its lower bound, so each
+    /// reduction that tightened a bound is undone by asking whether the side the ray uses
+    /// is the tightened one:
+    ///
+    /// * fixed column, empty or dependent row: `y_r = 0`; a fixed column's term moved
+    ///   into the row sides and moves back unchanged.
+    /// * row singleton `lo <= a x_j <= up` turned into `x_j`'s bounds: when the side
+    ///   the ray uses came from the row, `y_r = -w_j / a` and `w_j = 0` (the term
+    ///   `w_j x_j` at the row's bound becomes the row's term at the same value);
+    ///   otherwise `y_r = 0`.
+    /// * doubleton equation `a x_s + b x_t = rhs`, `x_s` substituted: when `x_t`'s side
+    ///   is its own, `y_r = -w_s / a` (so `w_s = 0` and `w_t` is the reduced value);
+    ///   when it came from `x_s`'s bound, `y_r = -(w_t + (b / a) w_s) / b`, which zeroes
+    ///   `w_t` and leaves `w_s + a y_r` on `x_s`'s own bound.
+    /// * implied-free column `x_s` substituted through equation `r`: `y_r = -w_s / a`.
+    ///
+    /// A noise entry the presolve cancelled (`cancel_entry`) widened its row's sides
+    /// by the most that entry can contribute, so the reduced LP is a relaxation there:
+    /// the mapped ray only gains margin, and no undo is needed.
+    pub fn postsolve_farkas(&self, y_red: &[f64]) -> Option<Vec<f64>> {
+        let (n, m) = (self.n_orig, self.m_orig);
+        let (nr, mr) = (self.lp.n, self.lp.rows.len());
+        if y_red.len() != mr {
+            return None;
+        }
+        // Which sign of `y_red` to map: the one whose reduced certificate is closer to
+        // valid ([`ray_score`]): the fewer open terms, then the larger finite margin. Only
+        // a choice of what to try: the caller's exact test decides.
+        let neg: Vec<f64> = y_red.iter().map(|v| -v).collect();
+        let (sp, sm) = (ray_score(&self.lp, y_red), ray_score(&self.lp, &neg));
+        let sign = if sm.0 < sp.0 || (sm.0 == sp.0 && sm.1 > sp.1) {
+            -1.0
+        } else {
+            1.0
+        };
+        let mut y = vec![0.0; m];
+        let mut w = vec![0.0; n];
+        let mut cl = vec![f64::NEG_INFINITY; n];
+        let mut cu = vec![f64::INFINITY; n];
+        let mut wr = vec![0.0; nr];
+        for (i, row) in self.lp.rows.iter().enumerate() {
+            for &(k, a) in row {
+                wr[k] += a * sign * y_red[i];
+            }
+        }
+        for (k, &j) in self.keep_cols.iter().enumerate() {
+            w[j] = wr[k];
+            cl[j] = self.lp.l[k];
+            cu[j] = self.lp.u[k];
+        }
+        for (i, &r) in self.keep_rows.iter().enumerate() {
+            y[r] = sign * y_red[i];
+        }
+        let wcol =
+            |col: &[(usize, f64)], y: &[f64]| col.iter().map(|&(q, a)| a * y[q]).sum::<f64>();
+        // The side the ray uses was tightened from `(ol, ou)` to the current bounds.
+        let tightened = |wj: f64, l: f64, u: f64, ol: f64, ou: f64| {
+            (wj > 0.0 && u < ou) || (wj < 0.0 && l > ol)
+        };
+        for op in self.ops.iter().rev() {
+            match op {
+                Op::EmptyRow { r } | Op::Dependent { r } => y[*r] = 0.0,
+                Op::Fix { j, v, col, .. } => {
+                    w[*j] = wcol(col, &y);
+                    cl[*j] = *v;
+                    cu[*j] = *v;
+                }
+                Op::Singleton {
+                    r, j, a, ol, ou, ..
+                } => {
+                    let j = *j;
+                    if tightened(w[j], cl[j], cu[j], *ol, *ou) {
+                        y[*r] = -w[j] / a;
+                        w[j] = 0.0;
+                    } else {
+                        y[*r] = 0.0;
+                    }
+                    cl[j] = *ol;
+                    cu[j] = *ou;
+                }
+                Op::Doubleton {
+                    r,
+                    s,
+                    t,
+                    a,
+                    b,
+                    ol,
+                    ou,
+                    col,
+                    ..
+                } => {
+                    let (s, t, a, b) = (*s, *t, *a, *b);
+                    let ws = wcol(col, &y);
+                    if tightened(w[t], cl[t], cu[t], *ol, *ou) {
+                        let yr = -(w[t] + (b / a) * ws) / b;
+                        y[*r] = yr;
+                        w[s] = ws + a * yr;
+                        w[t] = 0.0;
+                    } else {
+                        y[*r] = -ws / a;
+                        w[s] = 0.0;
+                    }
+                    cl[t] = *ol;
+                    cu[t] = *ou;
+                }
+                Op::Free { r, s, a, col, .. } => {
+                    let ws = wcol(col, &y);
+                    y[*r] = -ws / a;
+                    w[*s] = 0.0;
+                }
+            }
+        }
+        Some(y)
+    }
+}
+
 /// What [`solve_presolved`] did, for measurement.
 #[derive(Debug, Clone, Default)]
 pub struct PresolveRun {
@@ -1303,9 +1586,77 @@ fn parse_lp_presolve(raw: &str) -> Result<bool, String> {
     }
 }
 
+/// `DISCOPT_LP_PRESOLVE_FARKAS` (#2722): when the reduced LP of
+/// [`solve_equality_presolved`] is proved infeasible, map its Farkas ray back to the
+/// given LP ([`LpPresolved::postsolve_farkas`]) and, when the mapped ray certifies there
+/// (`farkas_ray_certifies_cols`, the exact test every infeasible verdict passes), return
+/// that verdict instead of solving the given LP from scratch. A ray that does not
+/// certify falls back to the from-scratch solve, as before. **Default ON**; `=0` restores
+/// the legacy route (the reduced LP's infeasible verdict is discarded unproved, under
+/// `ExactFarkasNotNeeded`). Read once per process; garbage panics.
+///
+/// Entry measurement (#2722, Rust engine, warm process): vol1 and refinery are
+/// numerically hard as given (HiGHS without presolve returns `Unknown` on vol1, and our
+/// dual hits refactorization failures there), while the reduced LPs (182x448 and
+/// 181x446) are proved infeasible in 392 and 388 pivots. HiGHS answers from its reduced
+/// LP the same way.
+pub fn lp_presolve_farkas_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DISCOPT_LP_PRESOLVE_FARKAS") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!(
+                "DISCOPT_LP_PRESOLVE_FARKAS={other:?} is not recognized; use 1 / unset (map \
+                 the reduced LP's Farkas ray back) or 0 (discard the reduced verdict)"
+            ),
+        },
+    })
+}
+
 /// A presolve that removes less than this fraction of `m + n` is not used: the
 /// reduced solve is then the original solve plus a cleanup.
 const MIN_REDUCTION: f64 = 0.01;
+
+/// #2722: map the reduced LP's Farkas candidate `y_red` back to the given LP
+/// (`sp`, `b`, `l`, `u`, whose rows are `lp`'s) and certify it there. `Some(y)` only when
+/// `farkas_ray_certifies_cols` proves the given LP empty with it (the exported exact ray
+/// when the exact rung certified). The exact rung is tried only on a mapped ray that is
+/// nearly a certificate in floating point ([`ray_score`]: no open side beyond round-off,
+/// a margin not below `-1e-9` of its scale): a ray far from one does not certify, and its
+/// exact attempt cost 0.12 s on vol1's given LP.
+///
+/// The verdict rests only on that test on the given data, so a wrong postsolve can lose a
+/// certificate but never forge one. That holds outside a `TrustFloatInfeasible` scope
+/// (#2720): inside one (a heuristic sub-MIP) `farkas_ray_certifies_cols` takes the float
+/// verdict without the exact test. The pure-LP route that calls this is not run inside
+/// such a scope; a caller that reaches it from one gets a heuristic verdict, not a proof.
+#[allow(clippy::too_many_arguments)]
+fn certify_mapped(
+    p: &LpPresolved,
+    lp: &RowLp,
+    y_red: &[f64],
+    sp: &SparseCols,
+    n: usize,
+    m: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+) -> Option<Vec<f64>> {
+    let mut y = p.postsolve_farkas(y_red)?;
+    let (open, margin, scale) = ray_score(lp, &y);
+    if open > 0 || margin < -1e-9 * scale {
+        crate::profile::incr(crate::profile::Ctr::LpPresolveFarkasFar);
+        return None;
+    }
+    if !super::primal::farkas_ray_certifies_cols(&y, sp, n, m, b, l, u) {
+        return None;
+    }
+    super::primal::adopt_certified_ray(&mut y);
+    crate::profile::incr(crate::profile::Ctr::LpPresolveFarkasCertified);
+    Some(y)
+}
 
 /// [`solve_presolved`] for an LP in the engine's equality form `A z = b`,
 /// `l <= z <= u` (the pure-LP binding's input): one zero-cost column singleton per
@@ -1391,10 +1742,109 @@ pub fn solve_equality_presolved(
     }
     let t = std::time::Instant::now();
     let (rsp, rm, rn, rc, rl, ru, rb) = equality_form(&p.lp);
-    let red = cold_dual_csc(&rsp, rm, rn, &rc, &rl, &ru, &rb, reduce_opts)?;
+    // #2722: anything but `Optimal` is declined just below and the given LP is solved
+    // from scratch, so an infeasible verdict on the reduced LP is never used: it gets
+    // no exact certificate and no rescue of an uncertified one (`ExactFarkasNotNeeded`).
+    // With `DISCOPT_LP_PRESOLVE_FARKAS=0`, anything but `Optimal` is declined just
+    // below and the given LP is solved from scratch, so an infeasible verdict on the
+    // reduced LP is never used: it gets no exact certificate and no rescue of an
+    // uncertified one (`ExactFarkasNotNeeded`). By default its ray is mapped back.
+    // The reduced LP's own infeasible verdict is never the answer either way, so its
+    // solve skips the exact certificate (`ExactFarkasNotNeeded`): by default its Farkas
+    // candidate (certified or not on the reduced LP) is mapped back and decided once,
+    // exactly, on the given LP below.
+    let farkas_back = lp_presolve_farkas_enabled();
+    let (first, broke_down) = {
+        let _discarded = super::farkas_exact::ExactFarkasNotNeeded::enter();
+        // A breakdown of this cheap attempt is re-solved below; its cold fallback would
+        // be paid twice (`NoColdFallback`).
+        let no_cold = farkas_back.then(super::dual::NoColdFallback::enter);
+        let r = super::scaled_problem::cold_dual_csc_unchecked(
+            &rsp,
+            rm,
+            rn,
+            &rc,
+            &rl,
+            &ru,
+            &rb,
+            reduce_opts,
+        );
+        (r, no_cold.is_some_and(|s| s.skipped()))
+    };
+    let (red, red_accepted) = {
+        let (sol, accepted) = first;
+        if broke_down {
+            // The reduced LP as solved before the scope existed: exact rung and cold
+            // fallback on. Its verdict is still only a proposal below.
+            crate::profile::incr(crate::profile::Ctr::LpPresolveReducedResolved);
+            #[cfg(test)]
+            tests::REDUCED_RESOLVED.with(|c| c.set(c.get() + 1));
+            let (sol2, accepted2) = super::scaled_problem::cold_dual_csc_unchecked(
+                &rsp,
+                rm,
+                rn,
+                &rc,
+                &rl,
+                &ru,
+                &rb,
+                reduce_opts,
+            );
+            (
+                LpSolve {
+                    iters: sol.iters + sol2.iters,
+                    ..sol2
+                },
+                accepted2,
+            )
+        } else {
+            (sol, accepted)
+        }
+    };
     run.secs[1] = t.elapsed().as_secs_f64();
     run.reduced_iters = red.iters;
-    if red.status != LpStatus::Optimal || red.basis.col_status.len() != rn {
+    let candidate = red.status == LpStatus::Infeasible
+        || (red.status == LpStatus::Numerical && red.dual.len() == rm);
+    if farkas_back && candidate {
+        // The verdict on the given LP rests only on `farkas_ray_certifies_cols` on the
+        // given data (`certify_mapped`): the reduced solves and the postsolve only
+        // propose `y`.
+        let infeasible = |dual: Vec<f64>, iters: usize| LpSolve {
+            status: LpStatus::Infeasible,
+            x: vec![0.0; n],
+            obj: f64::INFINITY,
+            basis: Basis {
+                col_status: Vec::new(),
+                basic_vars: Vec::new(),
+            },
+            iters,
+            dual,
+            ray: Vec::new(),
+        };
+        let mut iters = red.iters;
+        if let Some(y) = certify_mapped(&p, &lp, &red.dual, sp, n, m, b, l, u) {
+            return Some((infeasible(y, iters), run));
+        }
+        // The scoped solve's candidate was not near a certificate. Its exit had no exact
+        // rung, which is what turns a dual simplex exit ray into a certificate (from the
+        // basis, `BasisHint`) on an LP such as vol1's reduced one (182x448), where the
+        // candidate itself is far from valid (margin -9.7e6 on a scale of 2.1e7) and no
+        // exact correction of it certifies on either LP. One re-solve of the reduced LP
+        // with the exact rung on: measured on vol1, 0.15 s against 0.26 s for the
+        // from-scratch solve of the given LP.
+        if red.status != LpStatus::Infeasible {
+            if let Some(red2) = cold_dual_csc(&rsp, rm, rn, &rc, &rl, &ru, &rb, reduce_opts) {
+                iters += red2.iters;
+                if red2.status == LpStatus::Infeasible {
+                    if let Some(y) = certify_mapped(&p, &lp, &red2.dual, sp, n, m, b, l, u) {
+                        return Some((infeasible(y, iters), run));
+                    }
+                }
+            }
+        }
+        crate::profile::incr(crate::profile::Ctr::LpPresolveFarkasRefused);
+        return None;
+    }
+    if !red_accepted || red.status != LpStatus::Optimal || red.basis.col_status.len() != rn {
         return None;
     }
     let t = std::time::Instant::now();
@@ -1700,6 +2150,129 @@ mod tests {
         assert!(hits > 0, "the cache was never consulted");
     }
 
+    /// `coef_in_row` reading the pass-start coefficients is bound-neutral: every
+    /// presolve output is identical with the frozen lookup on and off.
+    #[test]
+    fn frozen_coefficients_leave_presolve_identical() {
+        let mut r = Lcg(0x7a6b_5c4d);
+        let (mut compared, mut hits) = (0, 0);
+        for _ in 0..600 {
+            let lp = random_lp(&mut r);
+            FROZEN_COEF_HITS.with(|c| c.set(0));
+            let on = presolve(&lp, 1e-9, 100);
+            hits += FROZEN_COEF_HITS.with(|c| c.get());
+            FROZEN_COEF_OFF.with(|c| c.set(true));
+            let off = presolve(&lp, 1e-9, 100);
+            FROZEN_COEF_OFF.with(|c| c.set(false));
+            let fmt = |p: &Option<LpPresolved>| {
+                p.as_ref().map(|p| {
+                    format!(
+                        "{:?} {:?} {:?} {:?} {:?} {}",
+                        p.lp,
+                        p.stats,
+                        p.ops,
+                        p.keep_cols,
+                        p.keep_rows,
+                        p.offset.to_bits()
+                    )
+                })
+            };
+            assert_eq!(fmt(&on), fmt(&off), "{lp:?}");
+            compared += 1;
+        }
+        assert_eq!(compared, 600);
+        assert!(hits > 0, "the frozen coefficients were never read");
+    }
+
+    /// LPs shaped to reach the case `row_dirty` exists for: long equality rows over
+    /// mostly free columns, so a substitution changes a column's coefficient in a row
+    /// and `implied_free` asks for that column later in the same pass.
+    fn random_free_eq_lp(r: &mut Lcg) -> RowLp {
+        let n = 6 + r.below(12);
+        let m = 3 + r.below(10);
+        let x0: Vec<f64> = (0..n).map(|_| r.below(7) as f64 - 3.0).collect();
+        let (mut l, mut u) = (Vec::new(), Vec::new());
+        for &v in &x0 {
+            if r.below(4) == 0 {
+                l.push(v - r.below(3) as f64);
+                u.push(v + r.below(3) as f64);
+            } else {
+                l.push(f64::NEG_INFINITY);
+                u.push(f64::INFINITY);
+            }
+        }
+        let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..m {
+            let len = 2 + r.below(5);
+            let mut row: Vec<(usize, f64)> = Vec::new();
+            for _ in 0..len {
+                let j = r.below(n as u64);
+                let a = r.below(7) as f64 - 3.0;
+                if a != 0.0 && !row.iter().any(|e| e.0 == j) {
+                    row.push((j, a));
+                }
+            }
+            let act: f64 = row.iter().map(|&(j, a)| a * x0[j]).sum();
+            if r.below(5) == 0 {
+                lo.push(act - 1.0);
+                up.push(act + 1.0);
+            } else {
+                lo.push(act);
+                up.push(act);
+            }
+            rows.push(row);
+        }
+        let c: Vec<f64> = (0..n).map(|_| r.below(5) as f64 - 2.0).collect();
+        RowLp {
+            n,
+            c,
+            l,
+            u,
+            rows,
+            lo,
+            up,
+        }
+    }
+
+    /// Every frozen read is checked against the row scan inside `coef_in_row` (test
+    /// builds), and the dirty-row fallback is shown to have kept stale values out.
+    #[test]
+    fn frozen_coefficients_are_exact_where_rows_change_mid_pass() {
+        let mut r = Lcg(0x3c2b_1a09);
+        let (mut runs, mut hits, mut stale) = (0, 0, 0);
+        for _ in 0..3000 {
+            let lp = random_free_eq_lp(&mut r);
+            FROZEN_COEF_HITS.with(|c| c.set(0));
+            FROZEN_COEF_STALE.with(|c| c.set(0));
+            let on = presolve(&lp, 1e-9, 100);
+            hits += FROZEN_COEF_HITS.with(|c| c.get());
+            stale += FROZEN_COEF_STALE.with(|c| c.get());
+            FROZEN_COEF_OFF.with(|c| c.set(true));
+            let off = presolve(&lp, 1e-9, 100);
+            FROZEN_COEF_OFF.with(|c| c.set(false));
+            let fmt = |p: &Option<LpPresolved>| {
+                p.as_ref().map(|p| {
+                    format!(
+                        "{:?} {:?} {:?} {}",
+                        p.lp,
+                        p.ops,
+                        p.keep_cols,
+                        p.offset.to_bits()
+                    )
+                })
+            };
+            assert_eq!(fmt(&on), fmt(&off), "{lp:?}");
+            runs += 1;
+        }
+        eprintln!("frozen reads {hits}, dirty-row reads that would have been stale {stale}");
+        assert_eq!(runs, 3000);
+        assert!(hits > 0, "the frozen coefficients were never read");
+        assert!(
+            stale > 0,
+            "no read reached a row changed mid-pass: the test proves nothing"
+        );
+    }
+
     #[test]
     fn presolved_route_matches_the_cold_solve_on_random_lps() {
         let mut r = Lcg(0x5eed_1234);
@@ -1960,6 +2533,223 @@ mod tests {
             solve_equality_presolved(&sp, 2, 4, &c, &l, &u, &[4.0, 5.0], &opts(), &opts())
                 .is_none()
         );
+    }
+
+    /// #2722: random LPs, about half made infeasible by moving one row's sides away from
+    /// the point the generator built them around, through the equality-form entry. The
+    /// route says `Infeasible` only where the cold solve of the row-form LP does, every
+    /// such verdict's ray certifies on the given LP, and the mapped-ray route decides a
+    /// real share of the infeasible ones (rather than declining them all to the
+    /// from-scratch solve). Counts are asserted so the probe cannot pass by doing nothing.
+    #[test]
+    fn presolve_maps_the_reduced_farkas_ray_back_2722() {
+        let mut r = Lcg(0x2722_f00d);
+        let (mut infeasible, mut feasible, mut via_map, mut checked) = (0, 0, 0, 0);
+        // Infeasible LPs the presolve reduces (most are declined by the presolve itself,
+        // whose bounds cross: the from-scratch solve decides those, as before).
+        let mut reduced_infeasible = 0;
+        for k in 0..2000 {
+            let mut lp = random_lp(&mut r);
+            if k % 2 == 0 {
+                let i = r.below(lp.rows.len() as u64);
+                let shift = 1.0 + r.below(400) as f64 * 5.0;
+                if lp.lo[i].is_finite() {
+                    lp.lo[i] += shift;
+                }
+                lp.up[i] = if lp.up[i].is_finite() {
+                    lp.up[i] + shift
+                } else {
+                    lp.up[i]
+                };
+                if lp.lo[i] > lp.up[i] {
+                    lp.up[i] = lp.lo[i];
+                }
+            }
+            let (cs, _) = cold(&lp);
+            if cs == LpStatus::Infeasible && presolve(&lp, 1e-9, 100).is_some() {
+                reduced_infeasible += 1;
+            }
+            match cs {
+                LpStatus::Infeasible => infeasible += 1,
+                LpStatus::Optimal => feasible += 1,
+                _ => continue,
+            }
+            let (sp, m, nt, c, l, u, b) = equality_form(&lp);
+            let Some((sol, _)) =
+                solve_equality_presolved(&sp, m, nt, &c, &l, &u, &b, &opts(), &opts())
+            else {
+                continue;
+            };
+            checked += 1;
+            if sol.status == LpStatus::Infeasible {
+                assert_eq!(
+                    cs,
+                    LpStatus::Infeasible,
+                    "infeasible verdict on a feasible LP: {lp:?}"
+                );
+                assert!(
+                    super::super::primal::farkas_ray_certifies_cols(
+                        &sol.dual, &sp, nt, m, &b, &l, &u
+                    ),
+                    "the returned ray does not certify on the given LP: {lp:?}"
+                );
+                via_map += 1;
+            } else {
+                assert_ne!(
+                    cs,
+                    LpStatus::Infeasible,
+                    "{:?} on an infeasible LP: {lp:?}",
+                    sol.status
+                );
+            }
+        }
+        eprintln!(
+            "#2722 random LPs: infeasible {infeasible} ({reduced_infeasible} reduced), feasible \
+             {feasible}, taken {checked}, infeasible via the mapped ray {via_map}"
+        );
+        assert!(
+            infeasible >= 300 && feasible >= 300,
+            "{infeasible} / {feasible}"
+        );
+        assert!(checked >= 300, "only {checked} taken");
+        assert!(
+            reduced_infeasible >= 50,
+            "only {reduced_infeasible} reduced infeasible LPs"
+        );
+        assert!(
+            via_map * 10 >= reduced_infeasible * 9,
+            "only {via_map} of {reduced_infeasible} via the mapped ray"
+        );
+    }
+
+    thread_local! {
+        /// The scoped reduced attempts that broke down and were re-solved (#2722).
+        pub(super) static REDUCED_RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// #2722 `NoColdFallback`: when the scoped first attempt at the reduced LP breaks
+    /// down, the reduced LP is re-solved as before the scope and the route's answer is
+    /// the same as without the breakdown. On random LPs (about half infeasible); every
+    /// verdict must match the cold solve
+    /// of the row form (infeasible rays certify on the given LP, optimal objectives
+    /// agree) and the re-solve branch must have run. Every dual loop inside the scope
+    /// breaks down (`FORCE_BREAKDOWN_IN_SCOPE`); the re-solve runs outside it.
+    #[test]
+    fn a_broken_down_reduced_attempt_is_re_solved_2722() {
+        let mut r = Lcg(0x2722_b4ea);
+        let (mut forced, mut infeasible, mut optimal) = (0, 0, 0);
+        REDUCED_RESOLVED.with(|c| c.set(0));
+        for k in 0..1500 {
+            let mut lp = random_lp(&mut r);
+            if k % 2 == 0 {
+                let i = r.below(lp.rows.len() as u64);
+                let shift = 1.0 + r.below(400) as f64 * 5.0;
+                if lp.lo[i].is_finite() {
+                    lp.lo[i] += shift;
+                }
+                if lp.up[i].is_finite() {
+                    lp.up[i] += shift;
+                }
+                if lp.lo[i] > lp.up[i] {
+                    lp.up[i] = lp.lo[i];
+                }
+            }
+            let (cs, cobj) = cold(&lp);
+            if !matches!(cs, LpStatus::Infeasible | LpStatus::Optimal) {
+                continue;
+            }
+            let (sp, m, nt, c, l, u, b) = equality_form(&lp);
+            let before = REDUCED_RESOLVED.with(|c| c.get());
+            super::super::dual::FORCE_BREAKDOWN_IN_SCOPE.with(|f| f.set(true));
+            let got = solve_equality_presolved(&sp, m, nt, &c, &l, &u, &b, &opts(), &opts());
+            super::super::dual::FORCE_BREAKDOWN_IN_SCOPE.with(|f| f.set(false));
+            if REDUCED_RESOLVED.with(|c| c.get()) > before {
+                forced += 1;
+            }
+            let Some((sol, _)) = got else { continue };
+            match sol.status {
+                LpStatus::Infeasible => {
+                    assert_eq!(
+                        cs,
+                        LpStatus::Infeasible,
+                        "infeasible on a feasible LP: {lp:?}"
+                    );
+                    assert!(
+                        super::super::primal::farkas_ray_certifies_cols(
+                            &sol.dual, &sp, nt, m, &b, &l, &u
+                        ),
+                        "the ray does not certify on the given LP: {lp:?}"
+                    );
+                    infeasible += 1;
+                }
+                LpStatus::Optimal => {
+                    assert_eq!(cs, LpStatus::Optimal, "optimal on an infeasible LP: {lp:?}");
+                    assert!(
+                        (sol.obj - cobj).abs() <= 1e-6 * (1.0 + cobj.abs()),
+                        "objective {} vs cold {cobj}: {lp:?}",
+                        sol.obj
+                    );
+                    optimal += 1;
+                }
+                other => panic!("{other:?} from the route: {lp:?}"),
+            }
+        }
+        eprintln!(
+            "#2722 forced breakdowns: re-solved {forced}, infeasible {infeasible}, optimal \
+             {optimal}"
+        );
+        assert!(forced >= 300, "only {forced} re-solves ran");
+        assert!(
+            infeasible >= 30 && optimal >= 300,
+            "{infeasible} / {optimal}"
+        );
+    }
+
+    /// #2722: the Farkas postsolve undoes each rule exactly. A doubleton equation whose
+    /// eliminated column's bound is what makes the LP infeasible, and a singleton row
+    /// whose bound is: the reduced LP's ray, mapped back, certifies on the original.
+    #[test]
+    fn postsolve_farkas_undoes_singletons_and_doubletons_2722() {
+        // x0 + x1 = 10 (doubleton; x0 in [0, 2] bounds x1 to [8, 10]),
+        // x1 + x2 <= 5 with x2 >= 0, and 2 x2 >= 0 as a singleton row: infeasible only
+        // through the bound x1 takes from x0.
+        let lp = RowLp {
+            n: 3,
+            rows: vec![
+                vec![(0, 1.0), (1, 1.0)],
+                vec![(1, 1.0), (2, 1.0)],
+                vec![(2, 2.0)],
+            ],
+            lo: vec![10.0, INFV.copysign(-1.0), 0.0],
+            up: vec![10.0, 5.0, INFV],
+            c: vec![0.0; 3],
+            l: vec![0.0, -INFV, -INFV],
+            u: vec![2.0, INFV, INFV],
+        };
+        assert_eq!(cold(&lp).0, LpStatus::Infeasible);
+        let p = presolve(&lp, 1e-9, 100).expect("presolve reduces it");
+        assert!(
+            p.stats.doubleton_eqs + p.stats.singleton_rows >= 2,
+            "{:?}",
+            p.stats
+        );
+        let (sp, m, nt, c, l, u, b) = equality_form(&lp);
+        let (sol, _) = solve_equality_presolved(&sp, m, nt, &c, &l, &u, &b, &opts(), &opts())
+            .expect("the mapped ray decides it");
+        assert_eq!(sol.status, LpStatus::Infeasible);
+        assert!(super::super::primal::farkas_ray_certifies_cols(
+            &sol.dual, &sp, nt, m, &b, &l, &u
+        ));
+        // The same LP with room (x1 + x2 <= 9): feasible, never called infeasible.
+        let mut ok = lp.clone();
+        ok.up[1] = 9.0;
+        assert_eq!(cold(&ok).0, LpStatus::Optimal);
+        let (sp, m, nt, c, l, u, b) = equality_form(&ok);
+        if let Some((sol, _)) =
+            solve_equality_presolved(&sp, m, nt, &c, &l, &u, &b, &opts(), &opts())
+        {
+            assert_ne!(sol.status, LpStatus::Infeasible);
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ References:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import logging
 import math
@@ -46,6 +47,8 @@ from discopt.solvers._gap import (
     bound_inversion_tolerance,
     master_gap_tolerance,
     optimality_gap,
+    requested_abs_gap,
+    requested_abs_gap_scope,
 )
 from discopt.solvers._gap import (
     reported_gap as _reported_gap,
@@ -6211,8 +6214,35 @@ def _compute_gap(lb: float, ub: float) -> float:
     0.02838 against a bound of 0.02829 (true optimum 0.02829, a 0.33% miss).
     The absolute ``1e-6`` criterion still closes a genuinely zero optimum
     (#1263).
+
+    #2730: the absolute arm is the caller's ``abs_gap_tolerance`` when one is in
+    force (:func:`~discopt.solvers._gap.requested_abs_gap`); the allowance for a
+    crossed pair stays at :data:`GAP_ABS_TOL` whatever was requested, so a loose
+    request stops earlier but never admits a materially crossed bound.
     """
-    return optimality_gap(lb, ub, denom_floor=1e-10)
+    return optimality_gap(
+        lb, ub, abs_tol=requested_abs_gap(), denom_floor=1e-10, inversion_abs_tol=GAP_ABS_TOL
+    )
+
+
+def _honours_abs_gap_tolerance(fn: Callable[..., SolveResult]) -> Callable[..., SolveResult]:
+    """Accept ``abs_gap_tolerance=`` on an OA-family entry point (#2730).
+
+    The value (finite, ``>= 0``; ``None`` keeps the default ``GAP_ABS_TOL``) is put
+    in force for the whole call with :func:`requested_abs_gap_scope`, so every
+    stopping test the method runs -- the loop's gap, the master's tolerance, the
+    lazy simplex master's absolute arm, the HiGHS confirmation window and the
+    final certificate -- judges the same requested accuracy.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(
+        *args: Any, abs_gap_tolerance: Optional[float] = None, **kwargs: Any
+    ) -> SolveResult:
+        with requested_abs_gap_scope(abs_gap_tolerance):
+            return fn(*args, **kwargs)
+
+    return wrapper
 
 
 def _lp_nlp_bb_exit_status(
@@ -6623,6 +6653,7 @@ def _integer_free_kkt_certificate(
     if (
         cert is None
         or cert.bound is None
+        or not cert.gap_closed  # #2735: a bound kept for reporting only
         or cert.stationarity_rel > _KKT_STATIONARITY_REL_TOL
         or cert.complementarity_rel > max(gap_tolerance, 1e-6)
     ):
@@ -6882,6 +6913,43 @@ def _lp_nlp_bb_highs_primal_phase_enabled() -> bool:
         "false",
         "no",
         "off",
+    )
+
+
+def _lp_nlp_bb_late_restart_gate_enabled() -> bool:
+    """``DISCOPT_LP_NLP_BB_LATE_RESTART_GATE`` (#2721): when the #2470 HiGHS primal
+    phase is not armed (no ``highspy``, or ``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE=0``),
+    the in-house lazy master stops restarting its tree (#2223) from the first check-in
+    after the route has run ``_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE`` of its budget. That is
+    the check-in at which the armed phase fires and switches restarts off on the default
+    path. (A first version refused every restart asked for after that instant, between
+    check-ins too, which the phase does not: ``ndcc13persp`` lost its certificate 3/3
+    with it and keeps it 3/3 with the check-in trigger.) Default ON since its CLAUDE.md
+    section 5 panel (``performance-plan.md`` section 189: 323 LP/NLP-BB-routed MINLPLib
+    instances, ``highspy`` blocked, 30 s, 969 checks, no wrong or unverified result,
+    certified 231 -> 233); ``=0`` keeps restarts capped by count only. Off under
+    ``deterministic`` (the trigger is a wall clock). Read per call; a value it does
+    not recognize raises ``ValueError``.
+
+    **Why.** A #2223 restart re-roots the tree to put the OA rows gathered so far into
+    the root LP. The reason #2470 (``m7``) and #2487 (``o8_ar4_1``) switch restarts off
+    after their phases holds without either phase: a late restart discards a tree that
+    has run a fifth of the budget, and pays a new root cut carve. With ``highspy``
+    blocked, the default arm's phase never fires, so restarts were gated only by the
+    cap of 3. Measured (#2721, ``main`` ``5830123``, 30 s, ``highspy`` blocked):
+    ``squfl030-100persp`` certifies with the restart cap at 0, 1 or 2 (18 / 20 / 25 s)
+    and not at 3; ``batchs121208m`` certifies deterministically at 0, 1 or 2 (179 / 370
+    / 137 nodes) and in 1 of 4 runs at 3. The default arm runs 2 restarts on both,
+    the phase stopping the third.
+    """
+    raw = os.environ.get("DISCOPT_LP_NLP_BB_LATE_RESTART_GATE", "1").strip().lower()
+    if raw in ("", "1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"DISCOPT_LP_NLP_BB_LATE_RESTART_GATE={raw!r} is not recognized (expected "
+        "1/true/yes/on or 0/false/no/off). Refusing rather than silently picking an arm."
     )
 
 
@@ -8049,6 +8117,7 @@ def _resolve_lp_nlp_bb_backend(milp_solver: str, *, shot_profile: bool) -> str:
     )
 
 
+@_honours_abs_gap_tolerance
 def solve_lp_nlp_bb(
     model: Model,
     time_limit: float = 3600.0,
@@ -8326,7 +8395,7 @@ def solve_lp_nlp_bb(
                 status="optimal" if certified else "feasible",
                 objective=obj_sign * obj,
                 bound=obj_sign * bound_internal if bound_internal is not None else None,
-                gap=_reported_gap(obj, bound_internal, abs_tol=GAP_ABS_TOL),
+                gap=_reported_gap(obj, bound_internal, abs_tol=requested_abs_gap()),
                 gap_certified=certified,
                 x=_build_x_dict(x_sol, model),
                 wall_time=wall_time,
@@ -9341,6 +9410,17 @@ def solve_lp_nlp_bb(
     )
     highs_phase_stats: dict[str, object] = {"enabled": highs_phase_armed, "ran": False}
     highs_phase_fired = [False]
+    # #2721: without the phase, stop restarting where the phase would have stopped it
+    # (wired below, around the final terminate callback).
+    late_restart_gate_armed = (
+        not highs_phase_armed
+        and lazy_backend == "simplex"
+        and not shot_profile
+        and time_limit is not None
+        and math.isfinite(float(time_limit))
+        and _lp_nlp_bb_late_restart_gate_enabled()
+        and not deterministic_active()
+    )
     if highs_phase_armed:
         master_primal_armed = False
         master_primal_stats["enabled"] = False
@@ -9431,6 +9511,29 @@ def solve_lp_nlp_bb(
             return False
 
         lazy_kwargs["terminate_callback"] = _terminate_or_trigger
+    if late_restart_gate_armed:
+        # #2721: the phase's own trigger without the phase. The first check-in after
+        # ``_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE`` of the budget closes restarts, as
+        # ``_terminate_or_phase`` does when the phase fires. A wall-clock test inside
+        # ``restart_allowed`` instead also refused restarts the phase lets through
+        # between check-ins, and cost ``ndcc13persp`` its certificate 3/3 (it
+        # certifies in 568 nodes with the phase and without the gate).
+        gate_inner_terminate = cast(
+            Callable[[dict[str, object]], Union[bool, str]], lazy_kwargs["terminate_callback"]
+        )
+        gate_limit = float(cast(float, time_limit))
+        late_restart_gate_closed = [False]
+
+        def _terminate_or_close_restarts(snapshot: dict[str, object]) -> Union[bool, str]:
+            verdict = gate_inner_terminate(snapshot)
+            if verdict or snapshot.get("context") == "final" or late_restart_gate_closed[0]:
+                return verdict
+            if time.perf_counter() - t_start >= _HIGHS_PRIMAL_PHASE_TRIGGER_SHARE * gate_limit:
+                late_restart_gate_closed[0] = True
+            return verdict
+
+        lazy_kwargs["terminate_callback"] = _terminate_or_close_restarts
+        lazy_kwargs["restart_allowed"] = lambda: not late_restart_gate_closed[0]
     master_result = solve_milp_with_lazy_cuts(**lazy_kwargs)  # type: ignore[arg-type]
     # The run any early-exit check-in stopped: the last one. Its own bound says
     # whether the tree that reported the check-in kept its certificate (#2591).
@@ -9887,8 +9990,11 @@ def solve_goa(
     AMP-only options are honored on the nonconvex path; if supplied for a model
     that certifies convex and is handed to OA, they are ignored with a warning.
     """
+    from discopt.solvers._gap import requested_abs_gap_or_none
+
     t_start = time.perf_counter()
     provided_option_keys = frozenset(amp_options)
+    requested_abs = requested_abs_gap_or_none()
 
     rel_gap = amp_options.pop("rel_gap", gap_tolerance)
     max_iter = amp_options.pop("max_iter", max_iterations)
@@ -9955,6 +10061,10 @@ def solve_goa(
             **fp_kwargs,
         )
         result.wall_time += elapsed
+        # #2734: OA ran to ``rel_gap`` and the caller's absolute request (the
+        # AMP-only ``abs_tol`` was ignored, with the warning above), so that is
+        # the pair its certificate is judged by. ``None``: the solve's default.
+        result._effective_gap_tolerances = (float(rel_gap), requested_abs)
         return result
 
     goa_initial_point = initial_point
@@ -10043,6 +10153,11 @@ def solve_goa(
     from discopt.solvers.amp import solve_amp
 
     amp_kwargs["use_start_as_incumbent"] = use_start_as_incumbent
+    # #2734: direct AMP's precedence (``solve_model``'s AMP branch, #1243): an
+    # explicit ``abs_tol`` wins; otherwise the caller's ``abs_gap_tolerance``
+    # (zero included); otherwise AMP's default.
+    if "abs_tol" not in provided_option_keys and requested_abs is not None:
+        amp_kwargs["abs_tol"] = requested_abs
     result = solve_amp(
         model,
         rel_gap=rel_gap,
@@ -10054,12 +10169,15 @@ def solve_goa(
     )
     result.wall_time += elapsed
     result.mip_count += pre_amp_mip_count
+    # #2734: AMP ran to this pair, so its certificate is judged by it.
+    result._effective_gap_tolerances = (float(rel_gap), float(amp_kwargs["abs_tol"]))
     return result
 
 
 # ── Main Algorithm ────────────────────────────────────────────
 
 
+@_honours_abs_gap_tolerance
 def solve_oa(
     model: Model,
     time_limit: float = 3600.0,
@@ -11119,7 +11237,7 @@ def solve_oa(
             return None
         if ub_now <= lb_c:
             return None
-        window = max(GAP_ABS_TOL, float(gap_tolerance) * max(abs(ub_now), abs(lb_c)))
+        window = max(requested_abs_gap(), float(gap_tolerance) * max(abs(ub_now), abs(lb_c)))
         threshold = min(lb_c + 0.5 * (ub_now - lb_c), ub_now - window)
         return _master_objective_from_evaluator(threshold)
 
@@ -11514,7 +11632,7 @@ def solve_oa(
                 status="optimal" if certified else "feasible",
                 objective=_obj_sign * obj,
                 bound=_obj_sign * bound_internal if bound_internal is not None else None,
-                gap=_reported_gap(obj, bound_internal, abs_tol=GAP_ABS_TOL),
+                gap=_reported_gap(obj, bound_internal, abs_tol=requested_abs_gap()),
                 gap_certified=certified,
                 x=_build_x_dict(x_sol, model),
                 wall_time=wall_time,
