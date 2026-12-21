@@ -25324,3 +25324,50 @@ either arm. freezing30_95's captured assignments are now refuted in about 2 s ea
 but its dive still reaches no feasible leaf in the window. cool14_95's are refuted too (184.9 recorded six
 completion NLPs of about 9 s each on assignments the refuter missed), but its dive's
 early decisions leave SCIP's region (184.9), which the refuter cannot fix.
+
+### 184.11 cool14_95 after 184.10: where the dive goes wrong, and three more levers measured (no change)
+
+Probes are in the scratchpad; the code is 2ced6f3.
+
+**The dive's subtree stays feasible until depth 128.** SCIP solves the partial
+assignment (the integers the dive has fixed, the rest free) of the dive's nodes saved
+in 184.9 (60 s each). Newly fixed 19, 28, 53 and 128 (twice): feasible, a point in
+19.6, 13.0, 8.6 and 3.6-3.8 s. Newly fixed 155: infeasible, 1 node. So the dive does
+not leave the feasible region early, as 184.9 read from SCIP's one point lying
+outside its box; it goes wrong between depth 128 and 155. Each leaf it reaches is 5
+flips from feasible.
+
+**What finds the point in those boxes, in SCIP:** sub-NLP after 14 nodes at depth 28,
+RENS (a sub-MIP) at the root at 53, MPEC at the root at 128. The depth-128 box with
+only MPEC on: SCIP's root call fails, and the point comes at depth 50 after 799 nodes.
+SCIP's MPEC is hit-and-miss on a fixed box, too.
+
+**Our MPEC on the depth-128 box: 0 of 6.** It started from the dive's LP vertex, from
+the NLP relaxation (computed with `bound_relax_factor = 0`, see below), and from
+SCIP's root LP point on all 2186 columns (read through `getSolVal` on the original
+variables), with and without the second-opinion ladder. SCIP proves every rounding
+infeasible. The run from SCIP's LP point ends at the second regularized NLP (neither
+solved nor feasible).
+
+**discopt's default solve on the depth-128 box, 30 s:** one run with no point and one
+with a point from `oa_rounding` at 21 s (second heuristics pass). `oa_rounding`
+alone, 60 s: no point on the full box or on this one.
+
+**The relaxation start depends on POUNCE's bound relaxation, both ways.**
+`heuristics._relaxation_start` solves with POUNCE's defaults (`bound_relax_factor`
+1e-8). On the depth-128 box (142 integers fixed) that runs out 3000 iterations in
+60 s; with `bound_relax_factor = 0` it converges in 57 iterations, 2.0 s. On the full
+boxes, 30 s cap, default vs 0:
+- cool14_95: TIME_LIMIT (1722 iterations) vs OPTIMAL in 4.3 s;
+- warm15: TIME_LIMIT vs 1.6 s;
+- mild11: 17.8 s vs 11.7 s;
+- freezing30_95: 5.8 s vs TIME_LIMIT;
+- cool12: TIME_LIMIT both.
+
+Not a lever: it helps three and breaks one, and a raced start was retired in 184.6.
+
+Where cool14_95 stands: the levers left are structural. One is a search that can
+leave a wrong decision between depth 128 and 155 without first exhausting the
+subtree below it (the dive is depth-first). The other is a sub-MINLP of a deep
+feasible box that finds its point reliably, as SCIP's RENS does at depth 53.
+Neither is built.
