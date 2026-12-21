@@ -909,6 +909,58 @@ _DENSE_CONDITION_MAX = 500
 
 _HESSIAN_MODES = ("gauss-newton", "observed")
 
+# Rank decision on the Jacobi-scaled free FIM (#2741): an eigenvalue of
+# ``S = D⁻¹ F D⁻¹`` (unit diagonal) at or below this fraction of the largest is
+# a null direction. ``S`` is unit-invariant, so the decision no longer depends
+# on parameter units. Measured on ``y = (a + r·b)·x`` (exactly unidentifiable),
+# the roundoff eigenvalue of ``S`` grows with the number of response rows:
+# 2.8e-17..8.9e-16 relative for 3..1000 rows and r in 1e-8..1e8. The 1000-row
+# figure already exceeds numpy's ``n·eps`` default (4.4e-16 at n = 2), hence
+# the wider margin. A cond(S) of 1e12 means a correlation within 1e-12 of ±1.
+_FIM_RANK_RTOL = 1e-12
+
+# A parameter whose squared loading on the discarded eigenvectors of ``S``
+# exceeds this is part of an unidentified combination; its covariance row and
+# column are ``nan`` rather than a pseudo-inverse artifact. A decoupled
+# parameter's loading is roundoff (~eps²..eps).
+_UNIDENTIFIED_LOADING_TOL = 1e-8
+
+
+def _free_fim_inverse(F_ff: np.ndarray) -> tuple[np.ndarray, int, np.ndarray]:
+    """Unit-invariant inverse of the free FIM block (#2741).
+
+    Returns ``(cov, rank, unidentified)``. The rank is decided and the inverse
+    taken on the Jacobi-scaled ``S = D⁻¹ F D⁻¹`` with ``D = sqrt|diag F|``, so
+    rescaling a parameter (a change of units) changes neither the rank nor the
+    relative standard errors. An unscaled ``matrix_rank`` read a well-posed
+    model with a 1e8 parameter spread as rank-deficient, and ``pinv`` then gave
+    standard errors ~17 orders of magnitude too small.
+
+    Full rank: ``cov`` equals ``inv(F)`` to round-off. Rank-deficient: every
+    parameter that loads on a discarded direction is flagged in
+    ``unidentified`` and its row and column of ``cov`` are ``nan``; the rest is
+    the scaled pseudo-inverse, which for a decoupled block is its exact inverse.
+    Eigenvalues are judged by magnitude, so an indefinite observed-Hessian FIM
+    keeps its signed inverse, as ``inv`` would give.
+    """
+    n = F_ff.shape[0]
+    d = np.sqrt(np.abs(np.diag(F_ff)))
+    Dinv = np.zeros(n, dtype=np.float64)
+    np.divide(1.0, d, out=Dinv, where=d > 0)
+    S = Dinv[:, None] * F_ff * Dinv[None, :]
+    S = 0.5 * (S + S.T)
+    w, V = np.linalg.eigh(S)
+    scale = float(np.max(np.abs(w))) if n else 0.0
+    keep = np.abs(w) > _FIM_RANK_RTOL * scale if scale > 0 else np.zeros(n, dtype=bool)
+    rank = int(keep.sum())
+    S_inv = (V[:, keep] / w[keep]) @ V[:, keep].T
+    cov = Dinv[:, None] * S_inv * Dinv[None, :]
+    loading = np.sum(V[:, ~keep] ** 2, axis=1)
+    unidentified = (loading > _UNIDENTIFIED_LOADING_TOL) | (d == 0)
+    cov[unidentified, :] = np.nan
+    cov[:, unidentified] = np.nan
+    return cov, rank, unidentified
+
 
 @dataclass
 class FisherInformation:
@@ -939,15 +991,20 @@ class FisherInformation:
     covariance : numpy.ndarray
         ``inv(fim)`` on the *free* parameters. Rows and columns of parameters in
         :attr:`active_bounds` are ``nan``: a Wald interval from the full
-        inverse is not valid for a parameter sitting on its bound.
+        inverse is not valid for a parameter sitting on its bound. When the
+        free block is singular, the rows and columns of the parameters in an
+        unidentified combination are ``nan`` too.
     active_bounds : dict[str, str]
         ``{name: "lower" | "upper" | "fixed"}`` for every parameter on a bound.
     free : numpy.ndarray
         Boolean mask, shape ``(p,)``: the parameters the covariance covers.
     rank : int
-        Numerical rank of the free block of the FIM. When it is below
-        ``free.sum()`` the free block is singular, a warning was raised, and the
-        covariance is the pseudo-inverse.
+        Numerical rank of the free block of the FIM, decided on its
+        Jacobi-scaled (unit-diagonal) form so that it does not depend on
+        parameter units. When it is below ``free.sum()`` the free block is
+        singular, a warning naming the unidentified parameters was raised, and
+        their covariance rows and columns are ``nan``; the rest is the scaled
+        pseudo-inverse.
     hessian : str
         ``"gauss-newton"`` or ``"observed"``.
     reduced_gradient : numpy.ndarray or None
@@ -1548,20 +1605,17 @@ def fisher(
     rank = 0
     if idx.size:
         F_ff = fim[np.ix_(idx, idx)]
-        rank = int(np.linalg.matrix_rank(F_ff, hermitian=True))
+        cov_ff, rank, unidentified = _free_fim_inverse(F_ff)
         if rank < idx.size:
+            names = [param_names[i] for i in idx[unidentified]]
             warnings.warn(
                 f"The Fisher information of the {idx.size} free parameter(s) is "
                 f"singular (numerical rank {rank}); some parameter combination is "
-                "not identifiable from these responses. The covariance is the "
-                "pseudo-inverse and its standard errors are not meaningful along "
-                "the unidentified directions.",
+                f"not identifiable from these responses. Unidentified: {names}; "
+                "their covariance rows and columns are nan.",
                 RuntimeWarning,
                 stacklevel=2,
             )
-            cov_ff = np.linalg.pinv(F_ff, hermitian=True)
-        else:
-            cov_ff = np.linalg.inv(F_ff)
         covariance[np.ix_(idx, idx)] = cov_ff
 
     return FisherInformation(
