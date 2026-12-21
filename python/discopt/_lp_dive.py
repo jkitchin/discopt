@@ -696,6 +696,41 @@ def _assignment_presolve_enabled() -> bool:
     return _env_flag("DISCOPT_LP_DIVE_ASSIGNMENT_PRESOLVE", default=True)
 
 
+#: The values :func:`strict_flag` reads as ON and as OFF.
+_FLAG_ON = ("", "1", "true", "yes", "on")
+_FLAG_OFF = ("0", "false", "no", "off")
+
+#: The #2595 dive flags, all default ON; :func:`check_dive_flags` reads each once.
+DIVE_FLAGS = (
+    "DISCOPT_LP_DIVE_PROCESS",
+    "DISCOPT_LP_DIVE_OBBT_PRESOLVE",
+    "DISCOPT_LP_DIVE_ASSIGNMENT_OBBT",
+)
+
+
+def strict_flag(name: str) -> bool:
+    """A default-ON flag: unset or ``1/true/yes/on`` is ON, ``0/false/no/off`` is OFF,
+    and any other value raises ``ValueError`` (``=O`` used to read as ON; #2769 made
+    its two flags refuse such a value, and these follow it)."""
+    raw = os.environ.get(name, "1").strip().lower()
+    if raw in _FLAG_ON:
+        return True
+    if raw in _FLAG_OFF:
+        return False
+    raise ValueError(
+        f"{name}={raw!r} is not recognized (expected 1/true/yes/on or 0/false/no/off). "
+        "Refusing rather than silently picking an arm."
+    )
+
+
+def check_dive_flags() -> None:
+    """Read every #2595 dive flag, so a value :func:`strict_flag` refuses raises in the
+    solve's own process when a dive is about to start, not inside the dive, whose
+    exceptions are logged and dropped (and, for the process dive, raised in the child)."""
+    for name in DIVE_FLAGS:
+        strict_flag(name)
+
+
 def _assignment_obbt_enabled() -> bool:
     """``DISCOPT_LP_DIVE_ASSIGNMENT_OBBT``: one OBBT round on each presolved
     assignment spec before its refutation branches (default ON; ``=0`` branches at
@@ -708,9 +743,7 @@ def _assignment_obbt_enabled() -> bool:
     assignments the dive handed the refuter on six gastrans582 instances, the round
     (1.0-1.7 s) refuted all 40 that SCIP proves infeasible, against 35 without it
     (1000-node cap), and left the 3 feasible ones open."""
-    from discopt.solver_tuning import _env_flag
-
-    return _env_flag("DISCOPT_LP_DIVE_ASSIGNMENT_OBBT", default=True)
+    return strict_flag("DISCOPT_LP_DIVE_ASSIGNMENT_OBBT")
 
 
 def _assignment_obbt(
@@ -929,12 +962,7 @@ def _obbt_presolve_enabled() -> bool:
     its CLAUDE.md section 5 panel (``performance-plan.md`` section 191.8,
     ``docs/dev/flag-retirement-audit.md``).
     """
-    return os.environ.get("DISCOPT_LP_DIVE_OBBT_PRESOLVE", "1").strip().lower() not in (
-        "0",
-        "off",
-        "false",
-        "no",
-    )
+    return strict_flag("DISCOPT_LP_DIVE_OBBT_PRESOLVE")
 
 
 def _reduce_for_obbt(lp, hs, deadline: float, stats: dict):

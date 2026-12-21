@@ -26170,3 +26170,16 @@ leave a wrong decision between depth 128 and 155 without first exhausting the
 subtree below it (the dive is depth-first). The other is a sub-MINLP of a deep
 feasible box that finds its point reliably, as SCIP's RENS does at depth 53.
 Neither is built.
+
+### 191.12 What the panels did not measure: CPU contention under parallel solves
+
+All three graduation panels (191.3, 191.8, 191.10) ran 2 solves at a time (`2 jobs`) on a
+4-core machine, so each solve had about two cores. With the process dive, a solve runs
+the heuristics-first phase in one process and the dive, with up to
+`_LP_DIVE_CONCURRENT_THREADS` = 3 OBBT threads, in its child, until 0.85 of `time_limit`.
+The thread dive ran the same OBBT threads, but its Python share sat behind the phase's
+GIL; the child does not. So a runner that packs more solves per core (`-n 4` on 4 cores,
+or more panel workers) loads each core more than these panels did, and none of them
+measures that. Owner review on #2771 raised it. A panel at one solve per core is the
+measurement that would settle it; until one is run, the gains above hold at 2 solves on
+4 cores and are unmeasured at higher packing.

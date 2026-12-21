@@ -217,3 +217,49 @@ def _blobs(m: Model) -> tuple[bytes, bytes]:
     from discopt import solver_tuning
 
     return pickle.dumps(m), pickle.dumps(solver_tuning.current())
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["DISCOPT_LP_DIVE_PROCESS", "DISCOPT_LP_DIVE_OBBT_PRESOLVE", "DISCOPT_LP_DIVE_ASSIGNMENT_OBBT"],
+)
+@pytest.mark.parametrize("raw", ["O", "2", "maybe"])
+def test_dive_flags_refuse_an_unrecognized_value(monkeypatch, name, raw):
+    """Review on #2771: ``=O`` was read as ON. Each dive flag refuses a value it does not
+    recognize, and the dive's entry points raise in the solve's own process (a raise
+    inside the dive would be logged and dropped, or happen in the child)."""
+    from discopt._lp_dive import check_dive_flags, strict_flag
+
+    for ok, want in (("1", True), ("on", True), ("0", False), ("No", False)):
+        monkeypatch.setenv(name, ok)
+        assert strict_flag(name) is want
+    monkeypatch.setenv(name, raw)
+    with pytest.raises(ValueError, match="not recognized"):
+        check_dive_flags()
+    monkeypatch.setenv("DISCOPT_HEUR_LP_DIVE", "on")
+    with pytest.raises(ValueError, match="not recognized"):
+        S._start_concurrent_lp_dive(_model(), 30.0, time.perf_counter())
+    with pytest.raises(ValueError, match="not recognized"):
+        S._lp_dive_point(_model(), 30.0, time.perf_counter())
+
+
+def test_a_from_nl_model_dives_in_the_child():
+    """Review on #2771: a ``from_nl`` model pickles with its parse detached
+    (``_DetachedNlRepr``, which refuses any use). The child must dive on it without
+    touching the parse: a regression there would only log a WARNING and find nothing."""
+    import pickle
+    from pathlib import Path
+
+    from discopt.modeling import from_nl
+    from discopt.modeling.core import _DetachedNlRepr
+    from discopt.validation.feasibility import verify_point
+
+    m = from_nl(str(Path(__file__).parent / "data" / "minlplib_nl" / "ex1221.nl"))
+    blob, tuning = _blobs(m)
+    assert isinstance(pickle.loads(blob)._nl_repr, _DetachedNlRepr)
+    d = S._ProcessLpDive(m, 20.0, blob, tuning)
+    out = d.result()
+    assert out is not None and out[2] == "lp_dive"
+    vr = verify_point(m, out[0], with_objective=True)
+    assert vr.ok and abs(vr.objective - out[1]) <= 1e-9
+    assert _gone(d)

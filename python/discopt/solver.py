@@ -19367,7 +19367,10 @@ def _lp_dive_point(
     deadline for its duration, as :func:`_heur_first_point` publishes the phase's. A point is
     returned only if it passed the heuristic's ``verify_point`` gate.
     """
+    from discopt._lp_dive import check_dive_flags
     from discopt.solver_tuning import current as _current_tuning
+
+    check_dive_flags()  # a value it refuses raises here, not in the dive
 
     if not _current_tuning().heuristic_runs("lp_dive"):
         return None
@@ -19663,12 +19666,9 @@ def _lp_dive_process_enabled() -> bool:
     pickled; and when the child cannot be started (``OSError``)."""
     if os.name == "nt" or getattr(sys, "frozen", False) or not sys.executable:
         return False
-    return os.environ.get("DISCOPT_LP_DIVE_PROCESS", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_LP_DIVE_PROCESS")
 
 
 #: Seconds past its deadline a dive process gets to hand back its result before the
@@ -19955,9 +19955,11 @@ def _start_concurrent_lp_dive(
     :func:`_lp_dive_point` after the phase, which re-checks the same gates). A model
     deep enough for the phase's deep-recursion thread runs the dive after the phase
     too: a plain thread has the default stack."""
+    from discopt._lp_dive import check_dive_flags
     from discopt._relax.factorable_reform import _max_expr_node_count
     from discopt.solver_tuning import current as _current_tuning
 
+    check_dive_flags()  # a value it refuses raises here, not in the dive
     if not _lp_dive_concurrent_enabled() or not _current_tuning().heuristic_runs("lp_dive"):
         return None
     if not any(v.var_type.name != "CONTINUOUS" for v in model._variables):
