@@ -893,6 +893,9 @@ class _GamsWriter:
             if fn == "log1p":
                 inner = self._expr_to_gams(expr.args[0])
                 return f"log(1 + {inner})"
+            if fn == "expm1":
+                inner = self._expr_to_gams(expr.args[0])
+                return f"(exp({inner}) - 1)"
             if fn == "softplus":
                 inner = self._expr_to_gams(expr.args[0])
                 return f"log(1 + exp({inner}))"

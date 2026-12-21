@@ -384,6 +384,7 @@ class _ScipBuilder:
         "log2": lambda ps, x: ps.log(x) * (1.0 / math.log(2.0)),
         "log10": lambda ps, x: ps.log(x) * (1.0 / math.log(10.0)),
         "log1p": lambda ps, x: ps.log(1.0 + x),
+        "expm1": lambda ps, x: ps.exp(x) - 1.0,
         "tan": lambda ps, x: ps.sin(x) / ps.cos(x),
         "sinh": lambda ps, x: 0.5 * (ps.exp(x) - ps.exp(-1.0 * x)),
         "cosh": lambda ps, x: 0.5 * (ps.exp(x) + ps.exp(-1.0 * x)),
@@ -402,6 +403,7 @@ class _ScipBuilder:
         "log2": math.log2,
         "log10": math.log10,
         "log1p": math.log1p,
+        "expm1": math.expm1,
         "tan": math.tan,
         "sinh": math.sinh,
         "cosh": math.cosh,
@@ -442,8 +444,8 @@ class _ScipBuilder:
         raise ScipUnsupportedError(
             f"Function {n.func_name!r} has no exact SCIP expression (SCIP supports "
             "exp, log, sqrt, sin, cos, abs and powers; discopt also rewrites log2, "
-            "log10, log1p, tan, sinh, cosh, tanh, sigmoid, softplus, xlogx, norm and "
-            "prod exactly). Refusing rather than approximating it."
+            "log10, log1p, expm1, tan, sinh, cosh, tanh, sigmoid, softplus, xlogx, norm "
+            "and prod exactly). Refusing rather than approximating it."
         )
 
 

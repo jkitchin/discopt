@@ -97,6 +97,7 @@ REWRITE_CASES = {
     "abs": lambda x, y: abs(x - y) + x,
     "sign": lambda x, y: dm.sign(x - y) + y,
     "log1p": lambda x, y: dm.log1p(x) + y,
+    "expm1": lambda x, y: dm.expm1(x) + y,
     "log2": lambda x, y: dm.log2(x) + y,
     "sigmoid": lambda x, y: dm.sigmoid(x) + y,
     "softplus": lambda x, y: dm.softplus(x) + y,
@@ -440,6 +441,7 @@ def test_flat_index_order_matches_the_jax_path():
 # so a non-finite result means an implementation defect and never a domain error.
 _TAIL_POINTS = {
     "log1p": [-0.9, -1e-17, 0.0, 1e-17, 1e-13, 1e-8, 1.0, 700.0, 1e300],
+    "expm1": [-1e300, -745.0, -1.0, -1e-17, 0.0, 1e-17, 1e-8, 1.0, 700.0],
     "sigmoid": [-1e300, -745.0, -300.0, -40.0, 0.0, 40.0, 300.0, 745.0, 1e300],
     "softplus": [-1e300, -745.0, -300.0, 0.0, 300.0, 710.0, 745.0, 1e300],
     "entropy": [0.0, 1e-300, 1e-30, 1e-5, 0.5, 1e300],
@@ -465,6 +467,7 @@ def test_rewrite_is_finite_wherever_the_authority_is(name):
     x = m.continuous("x", lb=-1e309, ub=1e309)
     expr = {
         "log1p": lambda v: dm.log1p(v),
+        "expm1": lambda v: dm.expm1(v),
         "sigmoid": lambda v: dm.sigmoid(v),
         "softplus": lambda v: dm.softplus(v),
         "entropy": lambda v: FunctionCall("entropy", v),

@@ -80,6 +80,7 @@ const FUNC_COS: i32 = 6;
 const FUNC_LOG1P: i32 = 15;
 const FUNC_SIGMOID: i32 = 16;
 const FUNC_SOFTPLUS: i32 = 17;
+const FUNC_EXPM1: i32 = 23;
 
 /// `expand.rs::func_code` value -> `.nl` opcode.
 ///
@@ -419,7 +420,10 @@ fn write_expr(
                 }
             }
             c if c >= OP_FUNC_BASE
-                && matches!(c - OP_FUNC_BASE, FUNC_LOG1P | FUNC_SIGMOID | FUNC_SOFTPLUS) =>
+                && matches!(
+                    c - OP_FUNC_BASE,
+                    FUNC_LOG1P | FUNC_SIGMOID | FUNC_SOFTPLUS | FUNC_EXPM1
+                ) =>
             {
                 // Each is prefix tokens followed by the single argument, so the
                 // argument subtree is simply pushed last -- no trailing text.
@@ -428,6 +432,8 @@ fn write_expr(
                     FUNC_LOG1P => "o43\no0\nn1\n",
                     // sigmoid(x) = 1 / (1 + exp(-x))
                     FUNC_SIGMOID => "o3\nn1\no0\nn1\no44\no16\n",
+                    // expm1(x) = -1 + exp(x)
+                    FUNC_EXPM1 => "o0\nn-1\no44\n",
                     // softplus(x) = log(1 + exp(x))
                     _ => "o43\no0\nn1\no44\n",
                 };
@@ -1057,6 +1063,7 @@ mod func_table_tests {
             | MathFunc::Tanh
             | MathFunc::Abs
             | MathFunc::Log1p
+            | MathFunc::Expm1
             | MathFunc::Sigmoid
             | MathFunc::Softplus => true,
             MathFunc::Sign
@@ -1102,6 +1109,7 @@ mod func_table_tests {
         MathFunc::Atanh,
         MathFunc::Erf,
         MathFunc::Log1p,
+        MathFunc::Expm1,
         MathFunc::Sigmoid,
         MathFunc::Softplus,
         MathFunc::Entropy,
@@ -1132,7 +1140,12 @@ mod func_table_tests {
                         nl_func_opcode(c).is_some()
                             || matches!(
                                 c,
-                                FUNC_LOG2 | FUNC_TAN | FUNC_LOG1P | FUNC_SIGMOID | FUNC_SOFTPLUS
+                                FUNC_LOG2
+                                    | FUNC_TAN
+                                    | FUNC_LOG1P
+                                    | FUNC_SIGMOID
+                                    | FUNC_SOFTPLUS
+                                    | FUNC_EXPM1
                             ),
                         "{f:?} (code {c}) reaches the writer with no .nl opcode \
                          and no rewrite -- this is the log2 panic all over again"
@@ -1142,8 +1155,8 @@ mod func_table_tests {
         }
         // Prove the loop ran: an empty ALL would pass every assertion above.
         assert_eq!(
-            admitted, 18,
-            "expected 18 expanded functions, saw {admitted}"
+            admitted, 19,
+            "expected 19 expanded functions, saw {admitted}"
         );
     }
 

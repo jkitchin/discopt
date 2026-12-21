@@ -489,6 +489,9 @@ pub(crate) fn func_code(f: MathFunc) -> Option<i32> {
         MathFunc::Log1p => 15,
         MathFunc::Sigmoid => 16,
         MathFunc::Softplus => 17,
+        // 18-22 are the FBBT-only functions below; `Expm1` (#2780) is written to
+        // `.nl` as `exp(x) - 1`, as `log1p` is written as `log(1 + x)`.
+        MathFunc::Expm1 => 23,
         _ => return None,
     })
 }
@@ -554,6 +557,7 @@ pub(crate) fn func_from_code(code: i32) -> Option<MathFunc> {
         20 => MathFunc::Atanh,
         21 => MathFunc::Erf,
         22 => MathFunc::Entropy,
+        23 => MathFunc::Expm1,
         _ => return None,
     })
 }
@@ -1072,6 +1076,7 @@ mod tests {
             MathFunc::Atanh,
             MathFunc::Erf,
             MathFunc::Log1p,
+            MathFunc::Expm1,
             MathFunc::Sigmoid,
             MathFunc::Softplus,
             MathFunc::Entropy,
@@ -1087,8 +1092,8 @@ mod tests {
                 covered += 1;
             }
         }
-        // The export set is unchanged: the `.nl` writer and the tape consume it.
-        assert_eq!(covered, 18);
+        // The export set, which the `.nl` writer and the tape consume.
+        assert_eq!(covered, 19);
         // The FBBT superset adds exactly the five pointwise functions, at codes
         // 18-22, and still decodes them back.
         let mut fbbt_only = Vec::new();
@@ -1106,7 +1111,7 @@ mod tests {
         }
         fbbt_only.sort();
         assert_eq!(fbbt_only, vec![18, 19, 20, 21, 22]);
-        for c in [-1, 23, 100] {
+        for c in [-1, 24, 100] {
             assert_eq!(func_from_code(c), None);
         }
     }

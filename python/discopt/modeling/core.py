@@ -2631,6 +2631,7 @@ _ELEMENTWISE_FUNCS: frozenset = frozenset(
         "log2",
         "log10",
         "log1p",
+        "expm1",
         "sqrt",
         "sin",
         "cos",
@@ -3483,6 +3484,16 @@ def erf(x: Union[Expression, float]) -> Expression:
 def log1p(x: Union[Expression, float]) -> Expression:
     """Numerically stable log(1 + x) (x > -1)."""
     return FunctionCall("log1p", _wrap(x))
+
+
+def expm1(x: Union[Expression, float]) -> Expression:
+    """Numerically stable exp(x) - 1.
+
+    ``exp(x) - 1`` loses the digits of ``x`` as ``x`` approaches zero, because
+    ``exp(x)`` is rounded near 1 before the subtraction. Use ``expm1`` where a
+    model scales or cancels that difference.
+    """
+    return FunctionCall("expm1", _wrap(x))
 
 
 def tanh(x: Union[Expression, float]) -> Expression:

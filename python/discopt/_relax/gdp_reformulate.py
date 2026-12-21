@@ -2273,6 +2273,10 @@ def _bound_expression(
             lo = np.exp(arg_lo) if np.isfinite(arg_lo) else 0.0
             hi = np.exp(arg_hi) if np.isfinite(arg_hi) else np.inf
             return memo.put_bound(expr, (lo, hi))
+        elif expr.func_name == "expm1":
+            lo = np.expm1(arg_lo) if np.isfinite(arg_lo) else -1.0
+            hi = np.expm1(arg_hi) if np.isfinite(arg_hi) else np.inf
+            return memo.put_bound(expr, (lo, hi))
         elif expr.func_name == "log":
             lo = np.log(max(arg_lo, 1e-300)) if arg_lo > 0 else -np.inf
             hi = np.log(max(arg_hi, 1e-300)) if arg_hi > 0 else -np.inf
@@ -2631,8 +2635,8 @@ def _bound_error(
             # ``_bound_expression`` returns the exact literal interval (-1, 1)
             # regardless of the argument, so no argument error reaches it.
             return memo.put_error(expr, (0.0, 0.0))
-        if name in ("exp", "log", "sqrt"):
-            # All three are monotone increasing, so endpoints map to endpoints and
+        if name in _MONOTONE_SLOPE:
+            # All of these are monotone increasing, so endpoints map to endpoints and
             # the local sensitivity is |f'| at that endpoint.
             d_lo, d_hi = _MONOTONE_SLOPE[name](a_lo, a_hi)
             return memo.put_error(
@@ -2679,7 +2683,7 @@ def _slope_sqrt(a_lo: float, a_hi: float) -> tuple[float, float]:
     return float(lo), float(hi)
 
 
-_MONOTONE_SLOPE = {"exp": _slope_exp, "log": _slope_log, "sqrt": _slope_sqrt}
+_MONOTONE_SLOPE = {"exp": _slope_exp, "expm1": _slope_exp, "log": _slope_log, "sqrt": _slope_sqrt}
 
 
 # ── Indicator constraint reformulation ──
@@ -4395,7 +4399,7 @@ def _parametric_body_at_zero(expr: Expression, all_vars: dict[str, Variable]):
         for name, v in all_vars.items()
     }
     g0 = _substitute_vars(expr, zeros)
-    safe_funcs = {"exp", "sin", "cos", "tanh", "abs"}
+    safe_funcs = {"exp", "expm1", "sin", "cos", "tanh", "abs"}
     stack = [g0]
     while stack:
         e = stack.pop()
@@ -4452,6 +4456,7 @@ def _body_at_zero(expr: Expression, all_vars: dict[str, Variable]) -> float:
         "-": lambda a: -a,
         "abs": abs,
         "exp": np.exp,
+        "expm1": np.expm1,
         "log": np.log,
         "sqrt": np.sqrt,
         "sin": np.sin,

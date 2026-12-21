@@ -184,7 +184,7 @@ def _lift_loose_products_enabled() -> bool:
 # always yields a finite aux interval; excludes ``abs``/``sign`` (non-smooth) and
 # n-ary ``min``/``max``/``prod``/``norm`` (not univariate).
 _LIFTABLE_CALL_POWER_FUNCS = frozenset(
-    {"log", "log2", "log10", "exp", "sqrt", "sin", "cos", "tan", "atan", "tanh", "log1p"}
+    {"log", "log2", "log10", "exp", "sqrt", "sin", "cos", "tan", "atan", "tanh", "log1p", "expm1"}
 )
 
 

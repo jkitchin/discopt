@@ -212,6 +212,7 @@ mod tests {
     fn tangent_cuts_are_valid_on_box_and_cut_the_point() {
         let cases: Vec<(Univariate, f64, f64, f64, f64)> = vec![
             (Univariate::Exp, 1.0, 0.0, -2.0, 3.0),
+            (Univariate::Expm1, 1.0, 0.0, -2.0, 3.0),
             (Univariate::Log, 2.0, 1.0, 0.1, 5.0),
             (Univariate::Sqrt, 1.0, 0.0, 0.0, 9.0),
             (Univariate::Pow(2.0), -1.5, 0.3, -4.0, 4.0),

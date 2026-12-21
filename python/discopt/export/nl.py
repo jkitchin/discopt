@@ -1655,6 +1655,9 @@ class _NLWriter:
         if fname == "log1p":
             # log1p(x) = log(1 + x)
             return [f"o{_OP_LOG}\n", f"o{_OP_ADD}\n", "n1\n", expr.args[0]]
+        if fname == "expm1":
+            # expm1(x) = -1 + exp(x): `.nl` has no expm1 opcode
+            return [f"o{_OP_ADD}\n", "n-1\n", f"o{_OP_EXP}\n", expr.args[0]]
         if fname == "sigmoid":
             # sigmoid(x) = 1 / (1 + exp(-x))
             return [

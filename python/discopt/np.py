@@ -17,8 +17,9 @@ the matching :mod:`discopt.modeling` function; otherwise it calls numpy itself, 
 the same ``f`` still evaluates on a plain ``ndarray``. Every name not defined here
 (``array``, ``zeros``, ``pi``, ``inf``, ``random``, ...) is numpy's own, unchanged.
 
-The functions are exact: each maps to an algebraic expression with the same value
-(``expm1(x)`` is ``exp(x) - 1``, ``hypot(a, b)`` is ``sqrt(a**2 + b**2)``). A numpy
+The functions are exact: each maps to an expression with the same mathematical value
+(``hypot(a, b)`` is ``sqrt(a**2 + b**2)``). ``expm1`` and ``log1p`` are intrinsics of
+their own, not ``exp(x) - 1`` and ``log(1 + x)``, which lose their digits near zero. A numpy
 function with no exact expression form is not wrapped and raises numpy's own
 ``TypeError`` on an expression, rather than being approximated.
 """
@@ -116,7 +117,7 @@ _UNARY: dict[str, Callable] = {
     "negative": lambda a: -a,
     "positive": lambda a: a,
     "reciprocal": lambda a: 1.0 / a,
-    "expm1": lambda a: _dm.exp(a) - 1.0,
+    "expm1": _dm.expm1,
     "exp2": lambda a: 2.0**a,
     "deg2rad": lambda a: a * _DEG,
     "radians": lambda a: a * _DEG,

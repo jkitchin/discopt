@@ -1659,8 +1659,8 @@ def _function_result_sign(name: str, arg_sign: Sign) -> Sign:
     if name == "tanh":
         return arg_sign
     # Monotone inverse atoms through the origin preserve the argument sign
-    # (each is increasing with f(0) = 0): atan, asin, asinh, atanh, erf, log1p.
-    if name in ("atan", "asin", "asinh", "atanh", "erf", "log1p"):
+    # (each is increasing with f(0) = 0): atan, asin, asinh, atanh, erf, log1p, expm1.
+    if name in ("atan", "asin", "asinh", "atanh", "erf", "log1p", "expm1"):
         return arg_sign
     # acos / acosh map into a nonnegative range on their domains.
     if name in ("acos", "acosh"):

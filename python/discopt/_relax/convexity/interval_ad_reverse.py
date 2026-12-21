@@ -349,6 +349,12 @@ def _propagate_function(node: FunctionCall, parent: Interval, tight: dict, forwa
         _update(tight, node.args[0], iv.log(positive))
         return
 
+    if name == "expm1":
+        # arg = log1p(parent); an endpoint at or below -1 (the range limit) maps to
+        # an unbounded one, as does an undefined upper endpoint.
+        _update(tight, node.args[0], iv.log1p(parent))
+        return
+
     if name == "log":
         # arg = exp(parent), intersect with (0, inf)
         e = iv.exp(parent)
