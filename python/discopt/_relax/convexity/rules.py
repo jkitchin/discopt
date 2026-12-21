@@ -64,6 +64,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any, Optional, TypeVar, cast
 
 import numpy as np
@@ -1385,27 +1386,28 @@ def _collinear_linear_fractional(
     the denominator's sign is PROVEN strict, and the numerator's coefficient
     vector equals ``alpha`` times the denominator's bit for bit.
     """
-    n_vars = sum(v.size for v in model._variables)
-    num = extract_affine(expr.left, model, n_vars)
-    den = extract_affine(expr.right, model, n_vars)
+    # Exact rational arithmetic (#2751): with floats, ``alpha*(C+1)`` for
+    # ``alpha = (C-1)/C``, ``C = 2**27`` rounded (ties-to-even) onto ``C`` and the
+    # remainder ``beta = 2**-27`` came out 0, so a strictly concave objective was
+    # classified AFFINE and certified convex. The decomposition is now proven:
+    # proportionality and the remainder are checked over the rationals.
+    from .termwise import _exact_affine
+
+    num = _exact_affine(expr.left, model)
+    den = _exact_affine(expr.right, model)
     if num is None or den is None:
         return None
     num_c, num_k = num
     den_c, den_k = den
-    if not (np.all(np.isfinite(num_c)) and np.all(np.isfinite(den_c))):
-        return None
-    if not (np.isfinite(num_k) and np.isfinite(den_k)):
-        return None
-    support = np.flatnonzero(den_c)
-    if support.size == 0:
+    if not den_c:
         return None  # constant denominator: the scaling rule's case, not this one
-    pivot = int(support[np.argmax(np.abs(den_c[support]))])
-    alpha = float(num_c[pivot] / den_c[pivot])
-    if not np.array_equal(num_c, alpha * den_c):
+    if set(num_c) - set(den_c):
         return None
-    beta = float(num_k - alpha * den_k)
-    if not np.isfinite(beta):
+    pivot = next(iter(den_c))
+    alpha = num_c.get(pivot, Fraction(0)) / den_c[pivot]
+    if any(num_c.get(j, Fraction(0)) != alpha * a for j, a in den_c.items()):
         return None
+    beta = num_k - alpha * den_k
     sign = den_sign if is_strict(den_sign) else _refine_sign(expr.right, model, cache, den_sign)
     if not is_strict(sign):
         return None
