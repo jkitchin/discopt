@@ -5682,6 +5682,7 @@ def _try_native_spatial_kernel(
     if _box_prover is not None:
         res["n_box_proof_calls"] = _box_prover.calls
         res["n_box_proof_empty"] = _box_prover.proved
+        res["box_proof_seconds"] = _box_prover.spent_s
     if _presolve_expand is not None:
         res["incumbent_x"] = _presolve_expand(res)
     res.update(meta)

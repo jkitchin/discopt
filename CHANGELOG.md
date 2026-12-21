@@ -66,7 +66,10 @@ The release procedure that produces these entries is documented in
   those routes close the search: the native spatial kernel fathoms an undecided node
   whose integers are all fixed when a rational row is proved empty over its box, and
   LP/NLP-BB adds a no-good for an integer assignment proved infeasible the same way.
-  Both now certify the true optima (1025 and -0.001953125).
+  A proof needs the row's exact enclosure to miss by more than the verifier's own
+  allowance plus a bound on the row's float rounding, so a decimal row such as
+  `0.1 x + 0.2 y <= 0.3`, exactly infeasible at `(1, 1)` by representation error, is
+  never proved empty. Both routes now certify the true optima (1025 and -0.001953125).
 - **The native MILP search closed a node on a rounded incumbent that cost more than
   the node's LP bound (#2774).** A vertex integral within `INT_TOL` rounds to a point
   that may use slack the vertex did not. The node is now kept open with a branch hint

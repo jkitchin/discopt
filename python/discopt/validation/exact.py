@@ -12,9 +12,12 @@ noise allowance get exact answers here:
   what it actually is.
 * :func:`assignment_proven_infeasible` -- whether some row excludes every point of
   the box with the integer columns fixed at a point's rounding. Interval
-  arithmetic over-encloses a range (``x - x`` is not 0), never under-encloses it,
-  so a row whose exact enclosure misses its feasible side proves the fixed-integer
-  box empty. That is a rigorous proof, not a solver verdict.
+  arithmetic over-encloses a range (``x - x`` is not 0), never under-encloses it.
+  The enclosure must miss the row's feasible side by more than the verifier's own
+  allowance plus the float rounding of the row (:func:`verifier_allowance_bound`),
+  not merely by more than zero: a decimal coefficient is a float, so a row the
+  modeller wrote as feasible can be exactly infeasible by its representation
+  error, and a proof must not drop a point ``verify_point`` accepts.
 
 Anything else -- a transcendental function, an array-valued node, an unbounded
 column, division by an interval holding zero, a body past :data:`MAX_NODES`
@@ -72,10 +75,62 @@ def _pow(a: _Interval, n: int) -> _Interval:
     return Fraction(0), max(lo**n, hi**n)
 
 
-def exact_interval(model, body, lo, hi) -> Optional[_Interval]:
-    """An exact rational enclosure ``(low, high)`` of the scalar ``body`` over the
-    flat box ``[lo, hi]`` of ``model``'s columns, or ``None`` when the body is not
-    rational (see the module note). With ``lo == hi`` it is the exact value."""
+class _Node:
+    """One evaluated node: its exact enclosure, its rounding-error data, and
+    (when asked) an enclosure of its partial derivative in every column it reads.
+
+    ``err`` and ``mag`` bound the difference between a float evaluation of the
+    node and its exact value, ``|fl - exact| <= err * UNIT_ROUNDOFF * mag`` to
+    first order (see :func:`_float_error_margin`).
+    """
+
+    __slots__ = ("iv", "err", "mag", "grad")
+
+    def __init__(self, iv: _Interval, err: int, mag: Fraction, grad) -> None:
+        self.iv = iv
+        self.err = err
+        self.mag = mag
+        self.grad = grad
+
+
+#: ``2^-53``, the unit roundoff of IEEE double precision.
+UNIT_ROUNDOFF = Fraction(1, 2**53)
+
+
+def _absmax(a: _Interval) -> Fraction:
+    return max(abs(a[0]), abs(a[1]))
+
+
+def _absmin(a: _Interval) -> Fraction:
+    if a[0] <= 0 <= a[1]:
+        return Fraction(0)
+    return min(abs(a[0]), abs(a[1]))
+
+
+def _add_grads(ga, gb, sign: int = 1):
+    if ga is None:
+        return None
+    out = dict(ga)
+    for k, v in gb.items():
+        if sign < 0:
+            v = (-v[1], -v[0])
+        if k in out:
+            o = out[k]
+            out[k] = (o[0] + v[0], o[1] + v[1])
+        else:
+            out[k] = v
+    return out
+
+
+def _scale_grads(g, f: _Interval):
+    if g is None:
+        return None
+    return {k: _mul(v, f) for k, v in g.items()}
+
+
+def _enclose(model, body, lo, hi, with_grad: bool) -> Optional[_Node]:
+    """The :class:`_Node` of the scalar ``body`` over the flat box ``[lo, hi]``,
+    or ``None`` when the body is not rational (see the module note)."""
     from discopt.modeling.core import (
         BinaryOp,
         Constant,
@@ -89,15 +144,16 @@ def exact_interval(model, body, lo, hi) -> Optional[_Interval]:
     lo = np.asarray(lo, dtype=np.float64)
     hi = np.asarray(hi, dtype=np.float64)
     budget = [MAX_NODES]
+    one = (Fraction(1), Fraction(1))
 
-    def scalar(arr) -> _Interval:
+    def scalar(arr) -> _Node:
         a = np.asarray(arr, dtype=np.float64)
         if a.size != 1:
             raise _NotExact
         v = _frac(float(a.reshape(-1)[0]))
-        return v, v
+        return _Node((v, v), 0, abs(v), {} if with_grad else None)
 
-    def column(var, k_in: int) -> _Interval:
+    def column(var, k_in: int) -> _Node:
         if not 0 <= k_in < int(var.size):
             raise _NotExact
         k = model._flat_var_offset(var) + k_in
@@ -106,9 +162,29 @@ def exact_interval(model, body, lo, hi) -> Optional[_Interval]:
         a, b = _frac(float(lo[k])), _frac(float(hi[k]))
         if a > b:
             raise _NotExact
-        return a, b
+        return _Node((a, b), 0, max(abs(a), abs(b)), {k: one} if with_grad else None)
 
-    def ev(e) -> _Interval:
+    def power(base: _Node, n: int) -> _Node:
+        iv = _pow(base.iv, n)
+        if n == 0:
+            return _Node(iv, 0, Fraction(1), {} if with_grad else None)
+        k = abs(n)
+        if n > 0:
+            mag = base.mag**k
+            err = k * base.err + k
+        else:
+            m = _absmin(base.iv)
+            if m == 0:
+                raise _NotExact
+            mag = base.mag / m ** (k + 1)
+            err = k * base.err + k + 1
+        grad = None
+        if with_grad:
+            d = _pow(base.iv, n - 1)
+            grad = _scale_grads(base.grad, (min(n * d[0], n * d[1]), max(n * d[0], n * d[1])))
+        return _Node(iv, err, mag, grad)
+
+    def ev(e) -> _Node:
         budget[0] -= 1
         if budget[0] < 0:
             raise _NotExact
@@ -140,45 +216,89 @@ def exact_interval(model, body, lo, hi) -> Optional[_Interval]:
             if op == "**":
                 base = ev(e.left)
                 p = ev(e.right)
-                if p[0] != p[1] or p[0].denominator != 1 or abs(p[0].numerator) > MAX_POW:
+                k = p.iv[0]
+                if p.iv[0] != p.iv[1] or k.denominator != 1 or abs(k.numerator) > MAX_POW:
                     raise _NotExact
-                return _pow(base, p[0].numerator)
+                return power(base, p.iv[0].numerator)
             a, b = ev(e.left), ev(e.right)
+            err = a.err + b.err + 1
             if op == "+":
-                return a[0] + b[0], a[1] + b[1]
+                return _Node(
+                    (a.iv[0] + b.iv[0], a.iv[1] + b.iv[1]),
+                    err,
+                    a.mag + b.mag,
+                    _add_grads(a.grad, b.grad),
+                )
             if op == "-":
-                return a[0] - b[1], a[1] - b[0]
+                return _Node(
+                    (a.iv[0] - b.iv[1], a.iv[1] - b.iv[0]),
+                    err,
+                    a.mag + b.mag,
+                    _add_grads(a.grad, b.grad, -1),
+                )
             if op == "*":
-                return _mul(a, b)
+                grad = None
+                if with_grad:
+                    grad = _add_grads(_scale_grads(a.grad, b.iv), _scale_grads(b.grad, a.iv))
+                return _Node(_mul(a.iv, b.iv), err, a.mag * b.mag, grad)
             if op == "/":
-                if b[0] <= 0 <= b[1]:
+                if b.iv[0] <= 0 <= b.iv[1]:
                     raise _NotExact
-                return _mul(a, (1 / b[1], 1 / b[0]))
+                inv = (1 / b.iv[1], 1 / b.iv[0])
+                m = _absmin(b.iv)
+                grad = None
+                if with_grad:
+                    inv2 = _mul(inv, inv)
+                    grad = _add_grads(
+                        _scale_grads(a.grad, inv),
+                        _scale_grads(b.grad, _mul(a.iv, inv2)),
+                        -1,
+                    )
+                return _Node(_mul(a.iv, inv), err, 2 * a.mag * b.mag / (m * m), grad)
             raise _NotExact
         if t is UnaryOp:
             a = ev(e.operand)
             if e.op == "neg":
-                return -a[1], -a[0]
+                g = _scale_grads(a.grad, (Fraction(-1), Fraction(-1)))
+                return _Node((-a.iv[1], -a.iv[0]), a.err, a.mag, g)
             if e.op == "abs":
-                if a[0] >= 0:
+                if a.iv[0] >= 0:
                     return a
-                if a[1] <= 0:
-                    return -a[1], -a[0]
-                return Fraction(0), max(-a[0], a[1])
+                if a.iv[1] <= 0:
+                    g = _scale_grads(a.grad, (Fraction(-1), Fraction(-1)))
+                    return _Node((-a.iv[1], -a.iv[0]), a.err, a.mag, g)
+                g = None
+                if a.grad is not None:
+                    g = {k: (-_absmax(v), _absmax(v)) for k, v in a.grad.items()}
+                return _Node((Fraction(0), max(-a.iv[0], a.iv[1])), a.err, a.mag, g)
             raise _NotExact
         if t is SumOverExpression:
             s_lo = s_hi = Fraction(0)
-            for term in e.terms:
+            err = 0
+            mag = Fraction(0)
+            grad = {} if with_grad else None
+            for i, term in enumerate(e.terms):
                 a = ev(term)
-                s_lo += a[0]
-                s_hi += a[1]
-            return s_lo, s_hi
+                s_lo += a.iv[0]
+                s_hi += a.iv[1]
+                err += a.err + (1 if i else 0)
+                mag += a.mag
+                grad = _add_grads(grad, a.grad) if with_grad else None
+            return _Node((s_lo, s_hi), err, mag, grad)
         raise _NotExact
 
     try:
         return ev(body)
     except (_NotExact, ZeroDivisionError, OverflowError):
         return None
+
+
+def exact_interval(model, body, lo, hi) -> Optional[_Interval]:
+    """An exact rational enclosure ``(low, high)`` of the scalar ``body`` over the
+    flat box ``[lo, hi]`` of ``model``'s columns, or ``None`` when the body is not
+    rational (see the module note). With ``lo == hi`` it is the exact value."""
+    node = _enclose(model, body, lo, hi, with_grad=False)
+    return None if node is None else node.iv
 
 
 def exact_row_residual(model, body, x_flat) -> Optional[Fraction]:
@@ -196,8 +316,78 @@ def _sense(con) -> Optional[str]:
     return s if s in ("<=", ">=", "==") else None
 
 
-def row_proven_infeasible(model, con, lo, hi) -> bool:
-    """Whether ``con`` holds at NO point of the box ``[lo, hi]``, proved exactly."""
+#: Safety factor on the first-order rounding-error bound (second-order terms, and
+#: an evaluator that distributes or reassociates the body differently).
+ROUNDING_SAFETY = 4
+
+
+def verifier_allowance_bound(model, body, rhs: float, lo, hi, is_int) -> Optional[Fraction]:
+    """An upper bound, over every point of the box ``[lo, hi]``, on how far a point
+    may miss the row ``body (sense) rhs`` and still pass
+    :func:`~discopt.validation.feasibility.verify_point` (#2773), or ``None`` when
+    the body is not rational.
+
+    A proof of emptiness must not exclude a point the verifier accepts: a solver
+    that drops such a point can certify a worse one, which is a false bound. The
+    verifier judges a row at a point ``x`` (integers snapped) on two things:
+
+    * its allowance ``min(ABS_TOL * max(anchor, scale(x)),
+      SMALL_ROW_ABS_FLOOR + FEASIBLE_DISTANCE_TOL * imp(x))``, the ``noise_free``
+      cap of ``_row_verdicts`` that ``_rejudge_exactly`` applies, where
+      ``scale(x) = max_j |dg/dx_j| |x_j|`` and ``imp(x)`` is the improving-move
+      gradient norm, a sum over the continuous columns of at most ``|dg/dx_j|``
+      (integer columns sit exactly on an integer after the snap, so they have no
+      room). Both are bounded over the box with an exact interval enclosure of
+      every partial derivative.
+    * the float value of the row, which can sit below the exact miss by its
+      rounding error. That error is bounded by ``ROUNDING_SAFETY * n * u * mag``,
+      the first-order forward-error bound of the body's ``n`` operations
+      (Higham, *Accuracy and Stability of Numerical Algorithms*, ch. 3), with
+      ``mag`` the body evaluated on magnitudes (and divisions on their
+      condition). A decimal coefficient is a float, so ``0.1 x + 0.2 y <= 0.3``
+      at ``(1, 1)``, whose exact miss ``5.6e-17`` is pure representation error, is
+      never proved infeasible.
+
+    Where the verifier's Jacobian is unavailable it falls back to the plain
+    ``ABS_TOL * anchor`` with no cap and no exact re-judgement; this bound does not
+    cover that fallback (see ``_row_scales_and_gradients``).
+    """
+    from discopt.validation.feasibility import (
+        ABS_TOL,
+        FEASIBLE_DISTANCE_TOL,
+        SMALL_ROW_ABS_FLOOR,
+    )
+
+    node = _enclose(model, body, lo, hi, with_grad=True)
+    if node is None or node.grad is None:
+        return None
+    lo = np.asarray(lo, dtype=np.float64)
+    hi = np.asarray(hi, dtype=np.float64)
+    mask = np.asarray(is_int, dtype=bool)
+    rhs_f = Fraction(rhs)
+    scale = Fraction(0)
+    imp = Fraction(0)
+    for k, d in node.grad.items():
+        dmax = _absmax(d)
+        xmax = max(abs(Fraction(float(lo[k]))), abs(Fraction(float(hi[k]))))
+        scale = max(scale, dmax * xmax)
+        if not (k < mask.size and mask[k]):
+            imp += dmax
+    anchor = max(Fraction(1), abs(rhs_f))
+    cap = min(
+        Fraction(ABS_TOL) * max(anchor, scale),
+        Fraction(SMALL_ROW_ABS_FLOOR) + Fraction(FEASIBLE_DISTANCE_TOL) * imp,
+    )
+    n_ops = node.err + 1  # the subtraction of the right-hand side
+    rounding = ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * (node.mag + abs(rhs_f))
+    return Fraction(cap + rounding)
+
+
+def row_proven_infeasible(model, con, lo, hi, is_int=None) -> bool:
+    """Whether no point of the box ``[lo, hi]`` passes ``verify_point`` on ``con``,
+    proved exactly: the exact enclosure of the row misses its feasible side by more
+    than :func:`verifier_allowance_bound`. ``is_int`` is the model's flat integer
+    mask (computed when omitted)."""
     body = getattr(con, "body", None)
     sense = _sense(con)
     if body is None or sense is None:
@@ -210,10 +400,19 @@ def row_proven_infeasible(model, con, lo, hi) -> bool:
         return False
     low, high = r[0] - Fraction(rhs), r[1] - Fraction(rhs)
     if sense == "<=":
-        return low > 0
-    if sense == ">=":
-        return high < 0
-    return low > 0 or high < 0
+        miss = low
+    elif sense == ">=":
+        miss = -high
+    else:
+        miss = max(low, -high)
+    if miss <= 0:
+        return False
+    if is_int is None:
+        from discopt.validation.feasibility import model_integer_mask
+
+        is_int = model_integer_mask(model)
+    allowance = verifier_allowance_bound(model, body, rhs, lo, hi, is_int)
+    return allowance is not None and miss > allowance
 
 
 def assignment_proven_infeasible(model, x_flat, lb, ub, is_int) -> bool:
@@ -244,7 +443,7 @@ def assignment_proven_infeasible(model, x_flat, lb, ub, is_int) -> bool:
     # Only unconditional rows: an indicator, a disjunction or an SOS set also lives
     # in ``_constraints``, and its inner rows bind only when it is active.
     for con in getattr(model, "_constraints", ()):
-        if type(con) is Constraint and row_proven_infeasible(model, con, lo, hi):
+        if type(con) is Constraint and row_proven_infeasible(model, con, lo, hi, mask):
             return True
     return False
 
@@ -300,7 +499,9 @@ class BoxProver:
     The rational rows are found once. ``budget_s`` caps the total time spent
     proving over the prover's life: past it every call answers ``False`` (no
     proof), which only costs the caller the fathom, never soundness. ``calls`` and
-    ``proved`` count the calls and the proofs (CLAUDE.md §6).
+    ``proved`` count the calls and the proofs, ``spent_s`` the time (CLAUDE.md §6).
+    A proof is against :func:`verifier_allowance_bound`, so it never excludes a
+    point the verifier accepts.
     """
 
     def __init__(self, model, budget_s: float = 2.0) -> None:
@@ -312,10 +513,20 @@ class BoxProver:
             for c in getattr(model, "_constraints", ())
             if type(c) is Constraint and _is_rational(c.body)
         ]
+        self._is_int = None
+        if self._rows:
+            from discopt.validation.feasibility import model_integer_mask
+
+            self._is_int = model_integer_mask(model)
         self._budget_s = float(budget_s)
         self._spent_s = 0.0
         self.calls = 0
         self.proved = 0
+
+    @property
+    def spent_s(self) -> float:
+        """Seconds spent proving so far (the budget binds at ``budget_s``)."""
+        return self._spent_s
 
     def __call__(self, lo, hi) -> bool:
         import time
@@ -326,7 +537,7 @@ class BoxProver:
         t0 = time.perf_counter()
         try:
             for con in self._rows:
-                if row_proven_infeasible(self._model, con, lo, hi):
+                if row_proven_infeasible(self._model, con, lo, hi, self._is_int):
                     self.proved += 1
                     return True
             return False
