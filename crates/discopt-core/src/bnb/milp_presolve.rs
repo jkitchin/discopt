@@ -12440,7 +12440,10 @@ mod tests {
             bad0.len(),
             bad1.len()
         );
-        assert!(c1 > 3000 && m1 > 10 && d1 > 1000, "probe fired too little");
+        // Fire floor only (the soundness checks follow). Measured at seed 2674: on
+        // checked 4,514, marked 44, dominated 893 since main's #2754-#2758 presolve
+        // fixes (1,000+ before them).
+        assert!(c1 > 3000 && m1 > 10 && d1 > 500, "probe fired too little");
         for (_, tightens, msg) in bad0.iter().chain(&bad1) {
             assert!(!tightens, "presolve cut the optimum off: {msg}");
         }

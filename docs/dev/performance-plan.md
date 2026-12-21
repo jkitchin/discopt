@@ -25819,3 +25819,43 @@ which the port does not have. Deleted with its implementation (CLAUDE.md section
 Where this leaves tls5: our seeded run is at single-threaded HiGHS's unseeded time, and
 unseeded we need both a faster pivot (HiGHS's kernel is 1.4-1.7x ours) and earlier
 incumbents. Matching HiGHS's 4-worker time would also need a parallel search.
+
+## 191. #2674 tls5: the `HFactor` solve loops, and what the kernel gap is worth (2026-12-21)
+
+Callgrind on one captured tls5 node basis (`m = 1141`; 34,230 unit BTRANs with the norm
+as the DSE weight start takes them, 11,410 `tau` FTRANs), our port against HiGHS's
+`HFactor` built from the same source, instructions per phase:
+
+| phase | ours before | ours after | HiGHS |
+|---|---|---|---|
+| BTRAN-U (DSE rows) | 1,289 M | 817 M | 383 M |
+| BTRAN-L (DSE rows) | 988 M | 822 M | 692 M |
+| FTRAN-U (`tau`) | 909 M | n/m | 587 M |
+| FTRAN-L (`tau`) | 410 M | n/m | 278 M |
+
+The sparse (non-hyper) loops indexed `self.u_pivot_index[il]`, `rhs.array[...]` and the
+start/end arrays through the struct fields on every pivot, so each access reloaded the
+`Vec` pointer and length and bounds-checked: about 33 instructions per BTRAN-U pivot
+against HiGHS's 9.6, on a loop that runs over every pivot and finds a nonzero in a few.
+Shipped: each of the four loops hoists plain slices once and walks the pivot arrays with
+zipped iterators. The operations and their order are unchanged. Natively (interleaved,
+three runs, three bases) the DSE bench went from 4.6-7.5 ms to 4.0-6.9 ms against HiGHS's
+3.0-5.4 ms, and `tau` from 10.0-16.0 to 8.7-14.1 against 7.7-14.2. That puts us at about
+1.3x on the DSE rows and 1.1x on `tau`, down from 1.45x and 1.2x. Two variants were
+measured and not kept: unchecked indexing in the inner scatter (3-5%, not worth
+`unsafe`), and one index loop over equal-length slices instead of the zip (no better
+within the noise). Bound-neutral: tls5 at 400 deterministic nodes is 399 nodes, 51,618
+LP iterations and objective 11.0 before and after. MIPLIB-38+M at 300 deterministic nodes
+(`bn_build.py`) is 58 of 58 identical in status, objective, bound, nodes and LP
+iterations.
+
+What closing the rest would buy. Single-threaded HiGHS run to 400 nodes on tls5 takes
+6.45 s and 94,095 LP iterations (16 ms per node). Ours takes 9.16 s and 51,618 (23 ms per
+node). py-spy puts all BTRANs and FTRANs together at about a third of our run, so kernel
+parity is worth at most about 10% of wall. The 594 exact DSE weight starts HiGHS takes
+cost it 1.5 ms each, against our 226 at 5.3 ms. That gap comes from denser rows on the
+bases our tree reaches (246 nonzeros per row on average), not from the solve: on one
+basis the solves are within 1.3x. tls5 does not certify because of tree size. HiGHS
+closes it in about 2,100 nodes single-threaded, while we have 10,672 nodes open-ended at
+150 s with the bound at 7.1. At 23 ms per node, certifying in 30 s needs a tree of
+under about 1,300 nodes, smaller than HiGHS's. Per-pivot work alone cannot close tls5.
