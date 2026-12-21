@@ -290,6 +290,76 @@ fn certify_from_basis(
     false
 }
 
+thread_local! {
+    static TRUST_FLOAT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, an LP solve on this thread takes a Farkas ray the floating-point
+/// verifier refused as infeasible, without the exact rescue, and a node LP so ended is
+/// pruned (#2720). Entered by a heuristic sub-MIP (`SubMipNest`, under
+/// `DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE`), as HiGHS's sub-MIPs take their dual simplex's
+/// infeasible verdict.
+///
+/// **Why it is sound.** A heuristic sub-MIP issues no certificate: its callers use only
+/// a point it finds, re-validated on the original rows, and read anything else as "no
+/// point" (#2454, `DISCOPT_SUBMIP_TRUST_INFEASIBLE`). A wrong prune here can only lose
+/// a heuristic solution. It must never be entered by a solve whose verdict prunes or
+/// certifies anything of the caller's.
+///
+/// **Why.** Without it a sub-MIP node LP on a model with free columns paid the exact
+/// rational rescue under the work meter (the reference rational path, since the
+/// fraction-free one is not used there): measured on a MIPcc27 `misc05inf` IIS probe,
+/// a 6-node RENS sub-MIP took 0.23 s, 0.21 s of it exact; 8 ms with this, same nodes and
+/// verdict. Skipping the rescue without trusting the ray (`ExactFarkasNotNeeded`) left
+/// those nodes untrusted, so the sub-MIP branched them to its node cap instead.
+pub(crate) struct TrustFloatInfeasible(());
+
+impl TrustFloatInfeasible {
+    pub(crate) fn enter() -> Self {
+        TRUST_FLOAT.with(|c| c.set(c.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for TrustFloatInfeasible {
+    fn drop(&mut self) {
+        TRUST_FLOAT.with(|c| c.set(c.get() - 1));
+    }
+}
+
+/// Runs a parallel task under its spawning thread's [`TrustFloatInfeasible`] state,
+/// restoring this thread's own on drop. A rayon worker that waits inside a heuristic
+/// sub-MIP's parallel batch may steal an unrelated task (a main-tree node LP); without
+/// this it would run that task under the sub-MIP's trust and prune a node on an
+/// uncertified ray. Every `par_iter` that can reach an LP solve enters it per task.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+pub(crate) struct TrustFloatCarry(u32);
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+impl TrustFloatCarry {
+    /// `state` is [`trust_float_state`] read on the spawning thread.
+    pub(crate) fn enter(state: u32) -> Self {
+        Self(TRUST_FLOAT.with(|c| c.replace(state)))
+    }
+}
+
+impl Drop for TrustFloatCarry {
+    fn drop(&mut self) {
+        TRUST_FLOAT.with(|c| c.set(self.0));
+    }
+}
+
+/// This thread's [`TrustFloatInfeasible`] depth, for [`TrustFloatCarry`].
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+pub(crate) fn trust_float_state() -> u32 {
+    TRUST_FLOAT.with(|c| c.get())
+}
+
+/// Whether this thread is inside [`TrustFloatInfeasible`].
+pub(crate) fn trust_float_infeasible() -> bool {
+    TRUST_FLOAT.with(|c| c.get() > 0)
+}
+
 /// Whether the caller on this thread has said it needs no exact certificate.
 pub(crate) fn exact_farkas_not_needed() -> bool {
     NOT_NEEDED.with(|c| c.get() > 0)
@@ -1796,6 +1866,28 @@ fn noise_open_columns(y: &[f64], cols: &SparseCols, n: usize, l: &[f64], u: &[f6
 
 #[cfg(test)]
 mod tests {
+
+    /// #2720: a task entered with its spawner's state runs under that state, whatever
+    /// scope the executing thread holds, and leaves that scope as it found it.
+    #[test]
+    fn trust_float_carry_runs_a_task_under_its_spawners_state_2720() {
+        let spawner = trust_float_state();
+        assert!(!trust_float_infeasible());
+        let held = TrustFloatInfeasible::enter();
+        assert!(trust_float_infeasible());
+        {
+            // A stolen task from a spawner outside any sub-MIP.
+            let _c = TrustFloatCarry::enter(spawner);
+            assert!(!trust_float_infeasible());
+            // A task spawned inside one.
+            let _d = TrustFloatCarry::enter(1);
+            assert!(trust_float_infeasible());
+        }
+        assert!(trust_float_infeasible());
+        drop(held);
+        assert!(!trust_float_infeasible());
+        assert_eq!(trust_float_state(), spawner);
+    }
 
     /// #2225: the backoff engages only after `BACKOFF_AFTER` consecutive refusals on
     /// one structure, lets every `BACKOFF_EVERY`-th attempt through, and resets on a

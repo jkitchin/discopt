@@ -600,6 +600,13 @@ counters!(
     // sub-MIP's answer instead of re-decided on the original
     // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).
     SubMipInfeasibleTrusted,
+    // #2720: a sub-MIP LP's refused Farkas ray taken as is (`TrustFloatInfeasible`),
+    // and the node LPs pruned on it.
+    FarkasSubMipTrusted,
+    NodeLpSubMipTrusted,
+    // #2720: a claim-mode reduced search stopped once it could no longer prove
+    // infeasibility; the original is solved instead.
+    ClaimReducedUndecided,
     // Top-level solves whose presolve/reduced infeasible verdict was returned as a
     // claim (`MilpOptions::presolve_infeasible_claim`, the IIS probes; #2225).
     PresolveInfeasibleClaimed,
