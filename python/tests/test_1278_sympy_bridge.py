@@ -47,6 +47,7 @@ ELEMENTARY = {
     "log2": (dm.log2, np.log2, (0.2, 3.0)),
     "log10": (dm.log10, np.log10, (0.2, 3.0)),
     "log1p": (dm.log1p, np.log1p, (-0.5, 3.0)),
+    "expm1": (dm.expm1, np.expm1, (-2.0, 2.0)),
     "sqrt": (dm.sqrt, np.sqrt, (0.2, 3.0)),
     "sin": (dm.sin, np.sin, (-2.0, 2.0)),
     "cos": (dm.cos, np.cos, (-2.0, 2.0)),
@@ -290,7 +291,7 @@ def test_the_six_added_functions_are_exactly_the_ones_sympy_lacks():
     """A guard on the table itself: if SymPy ever grows one of these, the
     hand-written subclass should go away rather than shadow it."""
     table = DISCOPT_FUNCTIONS()
-    assert set(table) == {"entropy", "sigmoid", "softplus", "log2", "log10", "log1p"}
+    assert set(table) == {"entropy", "sigmoid", "softplus", "log2", "log10", "log1p", "expm1"}
     for name in table:
         assert not hasattr(sp, name), (
             f"sympy now has {name!r}; drop the hand-written subclass and map to it"

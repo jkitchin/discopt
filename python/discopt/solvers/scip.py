@@ -30,6 +30,16 @@ Every node either has an exact SCIP spelling or is refused by name
   ``base >= 0``. discopt evaluates both to NaN on a negative base, so no point
   there is feasible, and the row is exact; without it SCIP returns such points.
 
+"Exact" is algebraic, not floating-point. ``expm1``, ``log1p``, ``sinh``, ``tanh``
+and ``softplus`` are spelled with ``exp`` and ``log`` and cancel: the first four
+lose relative accuracy near ``x = 0`` (about 1e-8 relative at ``|x| = 1e-8``,
+everything below ``|x| = 1e-16``), ``softplus`` for very negative ``x``. No better
+spelling is available: the equivalent product and ratio forms were measured to
+lose the same digits, and the accurate form ``(u - 1)*x/log(u)``, ``u = exp(x)``,
+is ``0/0`` at ``x = 0``. On a model that scales such a term up, a point SCIP wrongly
+accepts is caught by the re-check below, but a point it wrongly rejects is not, so
+its reported (uncertified) bound can be past the true optimum (#2780).
+
 SCIP's optimality claim is never certified (``solver._solve_scip``): its bound is
 reported as information under ``bound_source="external_solver"``, because SCIP's
 presolve was measured certifying a bound past the true optimum of MINLPLib
@@ -384,6 +394,7 @@ class _ScipBuilder:
         "log2": lambda ps, x: ps.log(x) * (1.0 / math.log(2.0)),
         "log10": lambda ps, x: ps.log(x) * (1.0 / math.log(10.0)),
         "log1p": lambda ps, x: ps.log(1.0 + x),
+        "expm1": lambda ps, x: ps.exp(x) - 1.0,
         "tan": lambda ps, x: ps.sin(x) / ps.cos(x),
         "sinh": lambda ps, x: 0.5 * (ps.exp(x) - ps.exp(-1.0 * x)),
         "cosh": lambda ps, x: 0.5 * (ps.exp(x) + ps.exp(-1.0 * x)),
@@ -402,6 +413,7 @@ class _ScipBuilder:
         "log2": math.log2,
         "log10": math.log10,
         "log1p": math.log1p,
+        "expm1": math.expm1,
         "tan": math.tan,
         "sinh": math.sinh,
         "cosh": math.cosh,
@@ -442,8 +454,8 @@ class _ScipBuilder:
         raise ScipUnsupportedError(
             f"Function {n.func_name!r} has no exact SCIP expression (SCIP supports "
             "exp, log, sqrt, sin, cos, abs and powers; discopt also rewrites log2, "
-            "log10, log1p, tan, sinh, cosh, tanh, sigmoid, softplus, xlogx, norm and "
-            "prod exactly). Refusing rather than approximating it."
+            "log10, log1p, expm1, tan, sinh, cosh, tanh, sigmoid, softplus, xlogx, norm "
+            "and prod exactly). Refusing rather than approximating it."
         )
 
 

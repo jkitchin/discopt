@@ -98,6 +98,7 @@ retired function, except `sign`, whose entry is the default engine's.
 | `atanh` | `relax_atanh` (envelopes) | sign-split |
 | `erf` | `relax_erf` (envelopes) | inflection at 0 |
 | `log1p` | `relax_log1p` (envelopes) | concave |
+| `expm1` | `uniform_relax._UNIVARIATE_FN` | convex |
 
 **IR/builder status (now complete).** The Rust `MathFunc` enum
 (`crates/discopt-core/src/expr.rs`) carries the full set — including `Asinh, Acosh,

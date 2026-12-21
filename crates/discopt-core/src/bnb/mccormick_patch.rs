@@ -641,6 +641,9 @@ pub enum Univariate {
     /// #2420: `f(t) = tanh(t)` -- concave on `t >= 0`, convex on `t <= 0`, no
     /// verdict on a box straddling 0 (`_curv_by_sign(False)`).
     Tanh,
+    /// #2780: `f(t) = exp(t) - 1`, convex everywhere, evaluated without the
+    /// cancellation near `t = 0` (`_UNIVARIATE_FN["expm1"]`).
+    Expm1,
 }
 
 /// Whether the exponent `p` is an integer (`float(p).is_integer()` in Python).
@@ -666,7 +669,9 @@ impl Univariate {
             Univariate::Sqrt | Univariate::Log | Univariate::Log10 | Univariate::Log2 => {
                 Some(Curv::Concave)
             }
-            Univariate::Exp | Univariate::XLogX | Univariate::Abs => Some(Curv::Convex),
+            Univariate::Exp | Univariate::Expm1 | Univariate::XLogX | Univariate::Abs => {
+                Some(Curv::Convex)
+            }
             Univariate::Tanh => {
                 if t_lo >= 0.0 {
                     Some(Curv::Concave)
@@ -768,6 +773,7 @@ impl Univariate {
             }
             Univariate::Abs => t.abs(),
             Univariate::Tanh => t.tanh(),
+            Univariate::Expm1 => t.exp_m1(),
         }
     }
 
@@ -790,7 +796,7 @@ impl Univariate {
                     p * t.powf(p - 1.0)
                 }
             }
-            Univariate::Exp => t.exp(),
+            Univariate::Exp | Univariate::Expm1 => t.exp(),
             // The band passes `f` as its own derivative.
             Univariate::ScaledExp(c) => c * t.exp(),
             // `1/t`, `1/(t ln 10)`, `1/(t ln 2)` -- the `_UNIVARIATE_FN` lambdas.
@@ -923,6 +929,7 @@ pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, 
         Univariate::ScaledExp(c) if c > 0.0 => (lo.max(0.0), hi),
         Univariate::ScaledExp(_) => (lo, hi.min(0.0)),
         Univariate::Tanh => (lo.max(-1.0), hi.min(1.0)),
+        Univariate::Expm1 => (lo.max(-1.0), hi),
         _ => (lo, hi),
     }
 }
@@ -2851,6 +2858,7 @@ mod tests {
         let (lo, hi) = ([1.0, 0.0, 0.0], [3.0, 2.0, 0.0]);
         let atoms = [
             Univariate::Exp,
+            Univariate::Expm1,
             Univariate::Log,
             Univariate::Log10,
             Univariate::Log2,

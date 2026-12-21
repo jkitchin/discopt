@@ -16,7 +16,7 @@ not be:
   continues and the recognizer simply matches nothing, which is right for a
   recognizer and silently wrong for a round trip;
 * it maps a call by ``getattr(sp, name)``, so discopt's own intrinsics
-  (``entropy``/``sigmoid``/``softplus``/``log2``/``log10``/``log1p``) raise
+  (``entropy``/``sigmoid``/``softplus``/``log2``/``log10``/``log1p``/``expm1``) raise
   ``AttributeError`` — and ``entropy`` is exactly what #1248's acceptance names;
 * every constant becomes ``sp.Float``, so ``x**2`` and ``x/3`` lose exactness.
 
@@ -24,10 +24,10 @@ This module refuses rather than guesses. Anything it cannot translate raises
 :class:`SymbolicTranslationError` naming the node — CLAUDE.md §3: a silent
 approximation in a translation layer is a wrong model that does not raise.
 
-The six intrinsics SymPy has no function for
---------------------------------------------
-``entropy`` (``dm.xlogx``), ``sigmoid``, ``softplus``, ``log2``, ``log10`` and
-``log1p`` are represented by :class:`sympy.Function` subclasses defined here,
+The seven intrinsics SymPy has no function for
+----------------------------------------------
+``entropy`` (``dm.xlogx``), ``sigmoid``, ``softplus``, ``log2``, ``log10``,
+``log1p`` and ``expm1`` are represented by :class:`sympy.Function` subclasses defined here,
 each carrying its own ``fdiff`` and numeric evaluation. Writing ``log2(x)`` as
 ``log(x)/log(2)`` would be mathematically equal and would not round-trip, and
 ``sigmoid``/``softplus``/``entropy`` have no closed sympy spelling at all. With
@@ -99,7 +99,7 @@ def _require_sympy():
 # The intrinsics SymPy has no function for
 # --------------------------------------------------------------------------- #
 def _build_discopt_functions() -> dict:
-    """``{discopt name: sympy.Function subclass}`` for the six SymPy lacks.
+    """``{discopt name: sympy.Function subclass}`` for the seven SymPy lacks.
 
     Built lazily so importing this module's *name* costs nothing; each class
     carries ``fdiff`` (so ``sp.diff`` is correct) and ``eval``/``_eval_evalf``
@@ -185,6 +185,18 @@ def _build_discopt_functions() -> dict:
             t = self.args[0]._eval_evalf(prec)
             return None if t is None else sp.log(1 + t)._eval_evalf(prec)
 
+    class expm1(sp.Function):  # type: ignore[name-defined]  # noqa: N801
+        """``exp(t)-1``, kept as its own node so it round-trips."""
+
+        def fdiff(self, argindex=1):
+            if argindex != 1:
+                raise sp.ArgumentIndexError(self, argindex)
+            return sp.exp(self.args[0])
+
+        def _eval_evalf(self, prec):
+            t = self.args[0]._eval_evalf(prec)
+            return None if t is None else (sp.exp(t) - 1)._eval_evalf(prec)
+
     return {
         "entropy": entropy,
         "sigmoid": sigmoid,
@@ -192,10 +204,11 @@ def _build_discopt_functions() -> dict:
         "log2": log2,
         "log10": log10,
         "log1p": log1p,
+        "expm1": expm1,
     }
 
 
-#: Numeric implementations of the six added functions, for :func:`sympy.lambdify`.
+#: Numeric implementations of the seven added functions, for :func:`sympy.lambdify`.
 #: A ``sympy.Function`` subclass has no numeric meaning to ``lambdify`` on its own
 #: -- the generated code calls ``entropy(x)`` and raises ``NameError`` -- so a
 #: caller who lambdifies a bridged expression needs this as a module dict:
@@ -205,7 +218,7 @@ def _build_discopt_functions() -> dict:
 #: Each entry is the same function the solver evaluates, on the same branch-free
 #: overflow-safe form (``logaddexp`` for softplus, the sign-split sigmoid).
 def numeric_modules() -> dict:
-    """``{name: callable}`` for :func:`sympy.lambdify`, covering the six added functions."""
+    """``{name: callable}`` for :func:`sympy.lambdify`, covering the seven added functions."""
 
     def _sigmoid(t):
         t = np.asarray(t, dtype=float)
@@ -222,6 +235,7 @@ def numeric_modules() -> dict:
         "log2": lambda t: np.log2(np.asarray(t, dtype=float)),
         "log10": lambda t: np.log10(np.asarray(t, dtype=float)),
         "log1p": lambda t: np.log1p(np.asarray(t, dtype=float)),
+        "expm1": lambda t: np.expm1(np.asarray(t, dtype=float)),
     }
 
 
@@ -229,7 +243,7 @@ _DISCOPT_FUNCTIONS: Optional[dict] = None
 
 
 def DISCOPT_FUNCTIONS() -> dict:  # noqa: N802 - a named table, built lazily
-    """``{discopt intrinsic name: sympy.Function subclass}`` for the six SymPy lacks."""
+    """``{discopt intrinsic name: sympy.Function subclass}`` for the seven SymPy lacks."""
     global _DISCOPT_FUNCTIONS
     if _DISCOPT_FUNCTIONS is None:
         _DISCOPT_FUNCTIONS = _build_discopt_functions()

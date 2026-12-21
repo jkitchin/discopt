@@ -180,7 +180,7 @@ _UNARY_CONST_FN = {
     "sin": np.sin, "cos": np.cos, "tan": np.tan, "atan": np.arctan, "asin": np.arcsin,
     "acos": np.arccos, "sinh": np.sinh, "cosh": np.cosh, "tanh": np.tanh,
     "asinh": np.arcsinh, "acosh": np.arccosh, "atanh": np.arctanh, "log1p": np.log1p,
-    "abs": np.abs,
+    "expm1": np.expm1, "abs": np.abs,
 }  # fmt: skip
 _NARY_CONST_FN = {"min": min, "max": max}
 

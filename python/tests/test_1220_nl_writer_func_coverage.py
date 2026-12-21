@@ -48,6 +48,7 @@ FUNCS = [
     "tanh",
     "abs",
     "log1p",
+    "expm1",
     "sigmoid",
     "softplus",
     "erf",
@@ -199,8 +200,8 @@ def test_no_function_falls_back_to_the_python_writer():
     """The set of functions only Python can write must be EMPTY.
 
     Stated as its own test so the gap is a single visible failure rather than
-    one failure per function, and so the count is pinned: 18 functions have a
-    `.nl` form and all 18 must reach the Rust writer.
+    one failure per function, and so the count is pinned: 19 functions have a
+    `.nl` form and all 19 must reach the Rust writer.
     """
     writable, python_only, no_nl_form = [], [], []
     for fname in FUNCS:
@@ -215,5 +216,5 @@ def test_no_function_falls_back_to_the_python_writer():
         (writable if rust is not None else python_only).append(fname)
 
     assert not python_only, f"only the Python writer can write: {python_only}"
-    assert len(writable) == 18, f"expected 18 writable functions, got {len(writable)}"
+    assert len(writable) == 19, f"expected 19 writable functions, got {len(writable)}"
     assert sorted(no_nl_form) == ["acosh", "asinh", "atanh", "erf", "sign"], no_nl_form

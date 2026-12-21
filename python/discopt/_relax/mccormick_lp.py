@@ -397,7 +397,8 @@ def reset_bound_provenance() -> None:
     BOUND_PROVENANCE.clear()
 
 
-_UNI_KIND = {"exp": 0, "log": 1, "sqrt": 2}
+# ``expm1`` is ``exp`` shifted by a constant, which leaves its secant gap unchanged.
+_UNI_KIND = {"exp": 0, "expm1": 0, "log": 1, "sqrt": 2}
 
 
 def spatial_score_univariate_enabled() -> bool:
