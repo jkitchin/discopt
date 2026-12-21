@@ -24,6 +24,16 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`pounce-solver>=0.23` (core dependency and the `pounce` extra; was `>=0.22`).**
+  POUNCE 0.23.0 fixes two false verdicts: contradictory constraints certified optimal
+  when the iterate diverged (pounce#1394), and feasible models far from their start
+  reported infeasible (pounce#1397). It also stops certifying mixed-scale objectives
+  that are still moving (pounce#1404), and moves its linear solver to FERAL 0.27.0,
+  where a factorization that overflows fails instead of reporting success. Its breaking
+  changes are in Rust structs (`FeralConfig`, `ConvCheckOptions`, `OptErrorConvCheck`)
+  that discopt does not use. The staged Pyodide wheel
+  (`crates/discopt-wasm/web/wheels/`) is POUNCE's own 0.23.0 build, copied from the
+  `v0.23.0` tag. The MIPcc27 image pins `pounce-solver==0.23.0`.
 - **The native spatial kernel accepts a 1-D atom over a pinned base (#2679).**
   `DISCOPT_KERNEL_PINNED_BASE` (default ON) claims the 4 empty slots the relaxation holds
   for an atom whose base columns are all fixed, as #2423 did for monomials. GDPlib `cstr`

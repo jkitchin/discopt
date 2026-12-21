@@ -343,6 +343,15 @@ def _finish(
     )
 
 
+class _StartSpentBudget(Exception):
+    """Raised by :meth:`_Run.x0` when preparing the start used the whole
+    ``time_limit`` (#2504); carries the ``time_limit`` result to return."""
+
+    def __init__(self, result: "HeuristicResult") -> None:
+        super().__init__(result.reason)
+        self.result = result
+
+
 class _Run:
     """Shared prologue of an NLP-based heuristic: clock, evaluator, backend, start."""
 
@@ -363,6 +372,7 @@ class _Run:
         self.backend = _backend(self.options)
         self.stats: dict = {}
         self.start: Optional[np.ndarray] = None
+        self._start_spent_budget = False
         if need_start:
             if start is not None:
                 self.start = _to_flat(model, start, "start")
@@ -371,9 +381,39 @@ class _Run:
                 self.start, self.stats["start"] = _relaxation_start(
                     model, self.evaluator, self.backend, self.deadline
                 )
+                # #2504: the start this prologue prepared used the whole time_limit.
+                self._start_spent_budget = (
+                    self.deadline is not None and time.perf_counter() >= self.deadline
+                )
 
     def x0(self) -> np.ndarray:
-        """The start point (only for heuristics built with ``need_start``)."""
+        """The start point (only for heuristics built with ``need_start``).
+
+        #2504: raises :class:`_StartSpentBudget` when preparing the start (the NLP
+        relaxation :func:`_relaxation_start` solves) used the whole ``time_limit``.
+        The heuristic then never starts, and :func:`_start_budget_guard` reports
+        ``time_limit``. Before this, the heuristic began after its deadline and ran
+        on: on watercontamination0303 at ``time_limit=10`` the relaxation returned
+        at 10.4 s, and ``round_and_fix`` (whose round 0 is not deadline-gated) and
+        ``integer_local_search`` each ran about 1 s more, to 11.4-11.5 s, and found
+        nothing. A start the caller passes (every call the heuristics-first phase of
+        ``Model.solve`` makes) is never refused here.
+        """
+        if self._start_spent_budget:
+            self.close()
+            raise _StartSpentBudget(
+                HeuristicResult(
+                    self.name,
+                    "time_limit",
+                    reason="time limit reached preparing the start point "
+                    "(the NLP relaxation used the whole time_limit)",
+                    stats={
+                        **self.stats,
+                        "start_spent_budget": 1,
+                        "wall": time.perf_counter() - self.t0,
+                    },
+                )
+            )
         if self.start is None:
             raise RuntimeError(f"{self.name}: no start point was prepared")
         return self.start
@@ -2875,8 +2915,25 @@ def _standalone_deadline(fn: Callable[..., HeuristicResult]) -> Callable[..., He
     return wrapper
 
 
+def _start_budget_guard(fn: Callable[..., HeuristicResult]) -> Callable[..., HeuristicResult]:
+    """``fn`` returning the ``time_limit`` result :meth:`_Run.x0` raised when the
+    start it prepared used the whole ``time_limit`` (#2504)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> HeuristicResult:
+        try:
+            return fn(*args, **kwargs)
+        except _StartSpentBudget as stop:
+            return stop.result
+
+    return wrapper
+
+
 for _name, _fn in list(_REGISTRY.items()):
-    _REGISTRY[_name] = globals()[_name] = _restoring_tuning(_standalone_deadline(_fn))
+    _REGISTRY[_name] = globals()[_name] = _restoring_tuning(
+        _standalone_deadline(_start_budget_guard(_fn))
+    )
 del _name, _fn
 
 

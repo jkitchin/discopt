@@ -125,6 +125,10 @@ NOT_A_GATE = {
         "DSE-to-Devex switch / `1` DSE / `0` Devex); its modes are judged on its own audit row"
     ),
     "DISCOPT_LU_DUMP_DIR": "a directory each factorized basis is dumped to (lu_bench input)",
+    "DISCOPT_LU_PIVOTING": (
+        "a pivoting-rule selector for feral's sparse LU (`suhl` default since #2708 / "
+        "`markowitz` opt-out); its graduation is recorded on its own audit row"
+    ),
     "DISCOPT_LLM_MODEL": "a litellm model identifier",
     "DISCOPT_LLM_TIMEOUT": "a request timeout in seconds; 0 would be a duration, not an off-switch",
     "DISCOPT_PROVENANCE_AUTHOR": "an author name stamped into a provenance block",
