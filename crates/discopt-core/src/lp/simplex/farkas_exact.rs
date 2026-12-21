@@ -304,7 +304,12 @@ thread_local! {
 /// a point it finds, re-validated on the original rows, and read anything else as "no
 /// point" (#2454, `DISCOPT_SUBMIP_TRUST_INFEASIBLE`). A wrong prune here can only lose
 /// a heuristic solution. It must never be entered by a solve whose verdict prunes or
-/// certifies anything of the caller's.
+/// certifies anything of the caller's. Nothing a sub-MIP learns reaches the main tree:
+/// its pseudocosts, clique table, conflict domain and cut pool belong to its own
+/// search, and every carrier across searches (restart cut pool, pseudocost
+/// initialization, restart arm) is written and read only at the top level outside any
+/// sub-MIP. What comes back is a re-validated point, the fixing-rate statistics
+/// (`record_fixing_outcome`) and the work charge.
 ///
 /// **Why.** Without it a sub-MIP node LP on a model with free columns paid the exact
 /// rational rescue under the work meter (the reference rational path, since the

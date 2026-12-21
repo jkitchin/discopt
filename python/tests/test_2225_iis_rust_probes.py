@@ -409,9 +409,10 @@ def test_claim_mode_reduced_search_falls_back_to_the_original_2720():
     cancellation leftovers on free columns, so some reduced-problem node LPs are
     infeasible only inside the #2142 exact-test margin and cannot be certified. Under the
     infeasibility claim the reduced search used to stop ``node_limit`` with those nodes
-    unresolved (status ``other`` after 80 nodes), and the engine's two-route rule then
-    left the IIS incomplete. The reduced search now stops at its first unresolved floor
-    without an incumbent and the driver solves the original, which proves it."""
+    unresolved (status ``other``; 94 nodes on the 2026-12-21 tree), and the engine's
+    two-route rule then left the IIS incomplete. The reduced search now stops at its
+    first unresolved floor without an incumbent and the driver solves the original,
+    which proves it."""
     on = _probe("misc05inf_claim_undecided_probe.npz", "choose", 100000)
     off = _probe(
         "misc05inf_claim_undecided_probe.npz",
