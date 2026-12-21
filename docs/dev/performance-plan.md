@@ -25149,3 +25149,54 @@ Rust LP that beats HiGHS per probe (today it is 18 ms against 3.2 ms; `lp_engine
 Neither is a 30 s fix for #2595 on its own: at 5.5 s of OBBT instead of 9.5 s the first
 completion would come about 4 s earlier, which is the one-flip repair's budget (165.4),
 not a measured point.
+
+### 184.8 A primal-only presolve for the dive's OBBT (built, graduated)
+
+184.7 left a smaller LP as the route. HiGHS's presolve cannot be used for it (its dual
+reductions hold for one objective), so `discopt/_lp_primal_presolve.py` does the
+reductions that keep every column's minimum and maximum: fixed columns, empty and
+singleton rows, rows the box implies, and doubleton equalities, each eliminated column
+kept as an affine function of a surviving one. `obbt_round` probes the reduced LP
+(`_obbt_round_reduced`), once per reduced column, and maps the result back with the same
+1e-6 pad (`DISCOPT_LP_DIVE_OBBT_PRESOLVE`, default ON).
+
+Entry experiment (gastrans582_cool12, kernel node LP at the FBBT box): the LP goes 15311 x
+5243 (38788 nonzeros) -> 10362 x 3110 (25382) in 0.18 s (1242 fixed columns, 2812 empty
+rows, 1081 singleton rows, 891 doubletons, 165 implied rows); the min and max of 120
+sampled columns agree with the original's to a relative 1e-9 (240 HiGHS solves), and the
+same probes take 2.45 s of LP time against 4.48 s. Kill criterion (under 25 % or bounds
+that differ) not met.
+
+In the round (3 threads): the 562 probed columns map onto 370 reduced ones, probes
+730 -> 469 and 783 -> 523; cool12 rounds 4.20 + 5.80 s -> 2.24 + 3.42 s, cold17_95
+4.31 + 4.62 s -> 2.18 + 3.22 s; box log-volume unchanged (1584.1, 1538.6 vs 1536.7).
+SCIP's feasible point (warm15, warm31_95, cool12) stays inside every box in both arms.
+
+A retraction on the way. The first build padded a mapped bound by an extra
+`1e-9 |a| (1 + |x|)`. Interleaved 30 s solves, 10 instances x 2: ON 10, OFF 14 points
+(warm15 and warm31_95 0 of 2 against 2 of 2). Not time: ON with its OBBT slept to OFF's
+length still lost both. The boxes: ON was looser by exactly that term (1.5e-7) on 13
+near-fixed columns of warm15, and the dive, steered by a zero-objective LP's vertex, took
+another path (214 nodes, no completion, against 46 nodes and a point). Without the term
+the boxes match OFF's to 1e-4 of every width, and the same panel gave ON 14, OFF 9
+(cool12 2 of 2 against 0). The dive is that sensitive to its box; a change to it is
+judged on solves, not on the box.
+
+A first corpus panel (91 x 2, 30 s) read certified 126 -> 130 and points 154 -> 161; it is
+**retracted**. `_reduce_for_obbt` read the HiGHS matrix as column-wise, and the Python
+engine's node LP (`_NodeLP`, the dive's engine when the kernel's producer declines a
+model) passes it row-wise: there the ON arm's dive raised (caught and logged by its
+caller) and did not run. Its gastrans582 rows stand (they use the kernel engine): ON 12,
+OFF 8 of 20.
+
+Graduation panel, on the fixed code (`flag_onoff_corpus_panel.py --flag
+DISCOPT_LP_DIVE_OBBT_PRESOLVE`, in-repo corpus plus gastrans582 x 10 and #2492's 7, 91 x
+2 reps, 30 s, 2 jobs): 0 errors, 317 incumbent checks, certified 127 -> 129
+(+gastrans582_cold17_95, +warm15, +warm15_95, +tspn10; -gastrans582_freezing30_95 and
+-warm31_95 in one rep each, gastrans582 feasibility instances that flip both ways from
+rep to rep); points 158 -> 159 (deb8 2 -> 1, gams02 1 -> 2, the gastrans582 rows); wall
+ratio ON/OFF 1.004 (sd of log 0.139), total 2099 vs 2100 s. The bound row is gams02's
+(its incumbent is flagged by the absolute check on terms of 4.5e7, in both arms, as in 183
+and 184.3). gastrans582 over the three 30 s runs of the code as shipped (the 10 x 2
+interleaved panel and both corpus panels' gastrans rows): ON 36 of 60, OFF 26 of 60.
+Cert-clean, not harmful elsewhere, helpful on the class it was built for: graduated.
