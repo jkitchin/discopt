@@ -26463,3 +26463,28 @@ needs about 3 s; 8/8 -> 5/8); wall ratio 1.006 and nodes identical on 58 of 60 c
 The `=0` opt-out restores the swapped caps and drops the rerun. What would cut the
 heatexch_gen3 cost: ordering the second pass by expected yield rather than putting a
 resuming pump first, which needs a yield estimate the phase does not keep.
+
+### 194.5 The #2770 instances on the merged tree (#2595's process dive default ON)
+
+Merge commit `a7ddbc4` (this branch on main `5314b9d`, where the concurrent LP dive runs in
+its own process, section 192). `flag_onoff_corpus_panel.py --flag
+DISCOPT_HEUR_FIRST_COMPLETION_CAP --reps 3 --jobs 1 --max-load 2`, 30 s, interleaved; a
+first point in each arm:
+
+| instance | OFF | ON | finder / reason |
+|---|---|---|---|
+| nuclear25a | 0/3 | **3/3** | LP pump (this flag) |
+| nuclear14b | 0/3 | **3/3** | LP pump (this flag) |
+| crudeoil_li05 | 1/3 | **3/3** | LP pump (this flag) |
+| sjup2 | 3/3 | 3/3 | the process dive (section 193.4 measured 0/3 with the dive as a thread) |
+| transswitch0039r, waterno2_18 | 3/3 | 3/3 | |
+| nd_netgen-2000-3-4 | 3/3 | 3/3 | the point passes `verify_point` and fails the absolute 1e-5 check (cone-row class, section 193.4) |
+| nd_netgen-3000-1-1 | 0/3 | 0/3 | `oa_rounding` needs 7.7 s after an 8 s start (section 193) |
+| pooling_sppc3tp | 0/3 | 0/3 | its only finder, `undercover`, needs 15.3 s; the phase starts at 7.8-10 s |
+| pedigree_ex1058 | 0/3 | 0/3 | SCIP's own first point is at 22.2 s; projection LPs ~5 s each (0 of 11 runs here and in section 194.1) |
+| heatexch_gen3 | 3/3 | 2/3 | the cost recorded in 194.4 |
+| gastrans582_mild10 | certified 3/3 | certified 3/3 | the loss that held the dive worker (193.5) does not occur |
+
+On the merged tree, 7 of #2770's 10 instances get a first point in 3 of 3 runs with the flag
+ON (6 with it OFF counting nuclear14b's earlier 1/3), and the other three have a measured
+reason they cannot within the 30 s budget. That is the issue's "Done means".
