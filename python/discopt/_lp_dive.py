@@ -1044,7 +1044,7 @@ def _obbt_round_reduced(
             cost[k] = sense
             h.changeColsCost(nr, idx, cost)
             h.setOptionValue("time_limit", h.getRunTime() + float(left))
-            h.run()
+            run_highs(h)  # #2766
             counts[t] += 1
             st = h.getModelStatus()
             if st == hs.HighsModelStatus.kInfeasible:
