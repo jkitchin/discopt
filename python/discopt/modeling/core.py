@@ -5970,6 +5970,10 @@ class SolveResult:
     # :meth:`Model._reconcile_objective_with_model` re-values the objective
     # exactly, ``min(this, objective)`` may be published instead. ``None`` elsewhere.
     _proved_bound: Optional[float] = None
+    # #2734: the ``(rel, abs)`` gap pair a GOA solve actually ran to, set by
+    # ``solve_goa`` so the final certificate check judges its result by that
+    # pair. ``abs`` is ``None`` when the solve's default applies. ``None`` elsewhere.
+    _effective_gap_tolerances: Optional[tuple[float, Optional[float]]] = None
 
     def declared_x(self, model: "Model") -> dict[str, np.ndarray]:
         """``x`` restricted to the variables *model* declares.
@@ -10872,7 +10876,8 @@ class Model:
             Use it when the optimum sits near zero, where a relative tolerance
             carries no information: a phase-stability certificate is the
             absolute test ``bound >= -eps`` on a quantity that is approximately
-            0 at the answer. Must be finite and strictly positive.
+            0 at the answer. Must be finite and ``>= 0``; ``0`` (GAMS's
+            ``optca=0``) asks for the bounds to meet (#1889).
 
             :attr:`SolveResult.solver_stats` then carries ``"gap_criterion"``,
             ``"absolute"`` or ``"relative"``, naming which arm stopped the
@@ -11533,7 +11538,7 @@ class Model:
                 # reports (switched off for the inner solve, so none of them can
                 # describe the recentred model).
                 if result.objective is not None and result.x is not None:
-                    self._reconcile_objective_with_model(result)
+                    self._reconcile_objective_with_model(result, gap_tolerance, abs_gap_tolerance)
                 # #1551 on THIS model too. The inner solve judged the recentred
                 # objective, which the solve door's exact pass (#2090/#2097) collects
                 # into exactly rounded coefficients -- resolvable to the ulp -- while
@@ -12315,13 +12320,25 @@ class Model:
             # returned no incumbent, against 51/51 with the kernel off. The option
             # snapshot mirrors what ``solve_model`` consults before routing, so the
             # kernel defers exactly when the route would be taken.
+            # #2732: ``pounce_options`` and ``ipopt_options`` are one option
+            # (#1533). The router judges the RESOLVED dict, as ``solve_model``
+            # does, so both spellings take the same decision; resolving here
+            # also refuses two conflicting dicts before the kernel could return.
+            from discopt.solver import _resolve_pounce_options as _rpo
+
+            _nlp_opts_resolved = _rpo(kwargs.get("ipopt_options"), kwargs.get("pounce_options"))
+            _route_kwargs = {
+                k: v for k, v in kwargs.items() if k not in ("ipopt_options", "pounce_options")
+            }
+
             def _route_preempts_convex_kernel(model: "Model") -> Optional[str]:
                 from discopt.solver import _convex_route_preempts_kernel
 
                 return _convex_route_preempts_kernel(
                     model,
                     {
-                        **kwargs,
+                        **_route_kwargs,
+                        "ipopt_options": _nlp_opts_resolved,
                         "threads": threads,
                         "deterministic": deterministic,
                         "partitions": partitions,
@@ -13987,7 +14004,7 @@ class Model:
             and result.objective is not None
             and result.x is not None
         ):
-            self._reconcile_objective_with_model(result)
+            self._reconcile_objective_with_model(result, gap_tolerance, abs_gap_tolerance)
 
         # --- #1313: remember the point this model was solved to ---------------- #
         # ``Model.sensitivity()`` runs its own local NLP, whose starting point
@@ -14449,8 +14466,20 @@ class Model:
         )
         return projected
 
-    def _reconcile_objective_with_model(self, result: "SolveResult") -> None:
+    def _reconcile_objective_with_model(
+        self,
+        result: "SolveResult",
+        gap_tolerance: float = 1e-4,
+        abs_gap_tolerance: Optional[float] = None,
+    ) -> None:
         """Make ``result.objective`` this model's objective at ``result.x``.
+
+        #2729: the certificate is re-judged at the tolerances it was granted at
+        (``SolveResult._judged_gap_tolerances``), else the caller's
+        ``gap_tolerance``/``abs_gap_tolerance`` -- never at fixed defaults, which
+        let a pair 9.9e-9 apart stay certified under ``abs_gap_tolerance=1e-10``.
+        A certified pair is judged at this model's value even when the change is
+        below the logging threshold.
 
         See the call site for the measurement this exists for. Best-effort by
         design in ONE direction only: when the check cannot be made it leaves the
@@ -14523,11 +14552,46 @@ class Model:
             return
 
         reported = float(result.objective)
-        if abs(f_declared - reported) <= 1e-9 * (1.0 + abs(reported)):
-            return
         _is_max = self._objective is not None and self._objective.sense == ObjectiveSense.MAXIMIZE
+        _judged = getattr(result, "_judged_gap_tolerances", None)
+        if _judged is not None:
+            gtol, atol = float(_judged[0]), float(_judged[1])
+        else:
+            from discopt.solver import _resolve_abs_gap_tolerance
 
-        if _projected:
+            gtol = float(gap_tolerance)
+            atol = float(_resolve_abs_gap_tolerance(abs_gap_tolerance))
+        if f_declared == reported:
+            return
+        _small = abs(f_declared - reported) <= 1e-9 * (1.0 + abs(reported))
+        if _small:
+            # #2729: below the logging threshold the reported value stands --
+            # unless it carries a certificate this model's own value does not
+            # support at the judged tolerances.
+            _b = result.bound
+            if (
+                not bool(getattr(result, "gap_certified", False))
+                or _b is None
+                or not _np.isfinite(float(_b))
+            ):
+                return
+            from discopt.solver import _recertify_gap_closed
+
+            if _recertify_gap_closed(f_declared, float(_b), _is_max, gtol, atol):
+                return
+
+        if _small:
+            _log.info(
+                "%s: objective at the returned point %.12g (solver reported %.12g); "
+                "the difference %.3e decides the certificate at rel=%g, abs=%g.",
+                self.name,
+                f_declared,
+                reported,
+                f_declared - reported,
+                gtol,
+                atol,
+            )
+        elif _projected:
             # #2483: the point itself moved (onto the declared box), so the value
             # change is that move, already logged, not evidence of a lift.
             _log.info(
@@ -14572,11 +14636,18 @@ class Model:
             # Same tree, same proof: the validity claim and provenance carry over
             # (#1244 -- every bound write goes through ``_set_bound``).
             result._set_bound(_recapped, valid=result.bound_valid, source=result.bound_source)
-            result.gap = _gap_mod.reported_gap(f_declared, _recapped)
+            result.gap = _gap_mod.reported_gap(f_declared, _recapped, abs_tol=atol)
+        elif result.gap is not None and result.bound is not None:
+            # #2729: the objective changed and the bound did not; the stale gap
+            # described the replaced number. A ``None`` gap was left undefined on
+            # purpose and stays so.
+            from discopt.solvers import _gap as _gap_mod
+
+            result.gap = _gap_mod.reported_gap(f_declared, float(result.bound), abs_tol=atol)
 
         # The certificate was granted against the number just replaced. Re-test it
-        # with the same arbiter every other site uses.
-        from discopt.solver import _withhold_stale_certificate
+        # with the same arbiter every other site uses, at the judged tolerances.
+        from discopt.solver import _gap_criterion, _withhold_stale_certificate
 
         status, gap, certified, bound = _withhold_stale_certificate(
             result.status,
@@ -14585,8 +14656,8 @@ class Model:
             result.gap,
             bool(getattr(result, "gap_certified", False)),
             _is_max,
-            1e-4,
-            1e-6,
+            gtol,
+            atol,
             f"{self.name}: objective reconciliation",
         )
         result.status, result.gap, result.gap_certified, result.bound = (
@@ -14595,6 +14666,19 @@ class Model:
             certified,
             bound,
         )
+        # #1243's ``gap_criterion`` names the arm the published pair meets; it
+        # described the replaced objective.
+        stats = result.solver_stats
+        if isinstance(stats, dict) and "gap_criterion" in stats:
+            crit = None
+            if result.bound is not None and _np.isfinite(float(result.bound)):
+                _o, _bb = float(result.objective), float(result.bound)
+                _hi, _lo = (_o, _bb) if _o >= _bb else (_bb, _o)
+                crit = _gap_criterion(_hi, _lo, gtol, atol)
+            if crit is None:
+                stats.pop("gap_criterion", None)
+            else:
+                stats["gap_criterion"] = crit
 
     def sensitivity(
         self,

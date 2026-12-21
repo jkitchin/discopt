@@ -34,8 +34,11 @@ def _model():
 
 def test_min_of_a_tiny_concave_square_counts_the_square():
     assert nbt._min_univariate_quadratic(-4e-13, 0.0, -1e6, 2e6) == pytest.approx(-1.6)
-    # a >= 0 tiny: dropping it is still the (valid) relaxation.
-    assert nbt._min_univariate_quadratic(4e-13, 1.0, -1e6, 2e6) == -1e6
+    # a >= 0 tiny: dropping it is still the (valid) relaxation. Since #2740 the
+    # minimum is widened downward by its own rounding error (an ulp or so here).
+    low = nbt._min_univariate_quadratic(4e-13, 1.0, -1e6, 2e6)
+    assert low <= -1e6
+    assert low == pytest.approx(-1e6, rel=1e-14)
 
 
 @pytest.mark.parametrize("b, lb, ub", [(0.0, 0.0, np.inf), (1.0, 0.0, np.inf), (0.0, -np.inf, 0.0)])

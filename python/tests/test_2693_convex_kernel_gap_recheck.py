@@ -37,7 +37,11 @@ CASES = [
 
 @pytest.mark.parametrize("maximize", [True, False])
 @pytest.mark.parametrize("scale,shift,opts,best", CASES)
-def test_certified_pair_closes_the_requested_gap(scale, shift, opts, best, maximize):
+def test_certified_pair_closes_the_requested_gap(scale, shift, opts, best, maximize, monkeypatch):
+    # #2730: an explicit abs_gap_tolerance no longer diverts the #1059 route to the
+    # kernel; the route is switched off so these cases still exercise the kernel.
+    if "abs_gap_tolerance" in opts:
+        monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     r = _model(scale, shift, maximize).solve(**opts)
     sign = 1.0 if maximize else -1.0
     if r.gap_certified:
@@ -50,7 +54,10 @@ def test_certified_pair_closes_the_requested_gap(scale, shift, opts, best, maxim
     assert sign * r.bound >= best - 1e-9
 
 
-def test_absolute_termination_is_kept_on_the_kernel():
+def test_absolute_termination_is_kept_on_the_kernel(monkeypatch):
+    # #2730: pin the kernel (an explicit abs_gap_tolerance no longer diverts the
+    # #1059 route to it).
+    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     r = _model(256, 1.0, True).solve(abs_gap_tolerance=1e-6, gap_tolerance=1e-9)
     assert r.gap_certified
     assert r.algorithm_route.startswith("convex-kernel")
