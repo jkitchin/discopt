@@ -110,6 +110,10 @@ class HighsEngine:
             require_highspy,
         )
 
+        if time_limit is not None and float(time_limit) <= 0.0:
+            # A spent budget is a time limit, and no solve starts after the deadline;
+            # HiGHS rejects a negative ``time_limit`` with kError.
+            return LpRaw("time_limit", "kTimeLimit")
         highspy = require_highspy()
         t_entry = time.perf_counter()
         opts: list[tuple[str, Any]] = []

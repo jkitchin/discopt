@@ -616,6 +616,16 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # #2492: the heuristics-first phase's start worker (``_heur_worker``) receives
+    # the phase's deadline for it as ``time.time()`` (perf_counter origins differ
+    # between processes) and turns it back into a ``perf_counter`` deadline: the
+    # parent's slice of the caller's ``time_limit``, answering "when does the child
+    # stop?" -- ``contract``. The phase does not run under ``deterministic``.
+    (
+        "_heur_worker.py",
+        'deadline = time.perf_counter() + (float(job["wall_deadline"]) - time.time())',
+        "contract",
+    ),
     # #2663: a ``gauss_newton="auto"`` continuous NLP that stalled is re-solved with
     # the exact Hessian only if at least the NLP's 0.1 s ``max_wall_time`` floor of
     # the caller's ``time_limit`` is left, so the retry cannot run past the deadline.

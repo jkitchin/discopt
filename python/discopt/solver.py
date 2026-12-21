@@ -18732,6 +18732,74 @@ def _heur_first_prestart_rerun_enabled() -> bool:
     )
 
 
+#: The start worker's own deadline, as a share of the phase's first pass counted
+#: from its start (``_heur_start_worker_enabled``). Not tuned: the entry experiment's
+#: value (``performance-plan.md`` section 186).
+_HEUR_START_WORKER_FRAC = 0.75
+
+
+def _heur_start_worker_enabled() -> bool:
+    """``DISCOPT_HEUR_START_WORKER`` (#2492), read when the phase starts. Default ON
+    since its section 5 panel; ``=0`` keeps the start in-process.
+
+    ON: the heuristics-first phase's shared start (the NLP relaxation every scheduled
+    heuristic starts from) is solved in a child process
+    (:mod:`discopt._heur_worker`) that starts with the phase, beside the pre-start
+    heuristics, instead of after them in the phase's own process. When the start is
+    needed the phase takes the child's answer if it has one, else solves the start
+    in-process as without the worker; an answer that arrives later replaces the start
+    for every heuristic not yet started when it is strictly better (a converged
+    relaxation over an iterate; :class:`_HeurFirstPass`). Only where there is a pre-start
+    heuristic to overlap, the solve passes no ``ipopt_options``/``pounce_options``
+    (the phase's backend is a closure and does not travel), the machine has at least
+    3 cores and the model pickles; elsewhere the start is solved in-process as before.
+
+    Measured (``performance-plan.md`` section 186, 30 s solves, 3 reps per arm):
+    deb8 and nuclear14a a point in 3 of 3 runs ON, 0 of 3 OFF; waterno2_18 3 of 3 ON,
+    1 of 3 OFF. Panel (113 instances): cert-clean, certified 59 -> 59, no loss that
+    survived its recheck. Not solver math: the start is only a start and every point
+    is verified on the declared model.
+
+    The gate counts cores, not load. The panel ran 2 solves at a time on 4 cores;
+    more parallel solves than cores (each adding a child during its phase) is
+    unmeasured. The child runs with ``RAYON_NUM_THREADS=1``: it solves one NLP."""
+    return os.environ.get("DISCOPT_HEUR_START_WORKER", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _heur_start_worker_launch(
+    model: Model,
+    budget: float,
+    t0: float,
+    backend: Optional[Callable],
+    pre: list,
+    tuning: Any,
+):
+    """The phase's :class:`discopt._heur_worker.StartWorker`, or ``None`` when the
+    start stays in-process (see :func:`_heur_start_worker_enabled`)."""
+    if not pre or backend is not None or not _heur_start_worker_enabled():
+        return None
+    from discopt._heur_worker import StartWorker
+
+    child_deadline = t0 + _HEUR_START_WORKER_FRAC * budget
+    wall = time.time() + (child_deadline - time.perf_counter())
+    worker = StartWorker.launch(model, wall, tuning)
+    HEUR_START_WORKER_STATS["started" if worker else "declined"] += 1
+    return worker
+
+
+def _heur_start_worker_clip(model: Model, got: tuple[np.ndarray, str]) -> tuple[np.ndarray, str]:
+    """The worker's ``(x, src)`` clipped into the model's current box."""
+    from discopt import heuristics as _H
+
+    lb, ub = _H._box(model)
+    return np.clip(np.asarray(got[0], dtype=np.float64), lb, ub), got[1]
+
+
 def _heur_first_backend(nlp_options: Optional[dict]) -> Optional[Callable]:
     """The NLP backend for the phase's heuristics: the default one with the caller's
     ``ipopt_options`` / ``pounce_options`` merged over each solve's own, its wall cap
@@ -18809,7 +18877,6 @@ def _heur_first_run(
     convex_checked: bool = False,
 ) -> Optional[tuple[np.ndarray, float, str]]:
     """The body of :func:`_heur_first_point`, under its published deadline."""
-    from discopt import heuristics as _H
 
     # #2490: not on a model the syntactic walker proves convex (``convex_checked``:
     # the caller, ``Model.solve``, already asked :func:`_heur_first_convex_skip`).
@@ -18861,6 +18928,47 @@ def _heur_first_run(
     if schedule and schedule[0][0] == "lp_feasibility_pump":
         pre.append(schedule[0])
         schedule = schedule[1:]
+    worker = _heur_start_worker_launch(model, budget, t0, backend, pre, tuning)
+    try:
+        return _heur_first_after_pre(
+            model,
+            budget,
+            t0,
+            deadline,
+            backend,
+            ext,
+            ext_until,
+            tuning,
+            schedule,
+            pre,
+            start_deadline,
+            uc_lp_tried,
+            worker,
+        )
+    finally:
+        if worker is not None:
+            worker.kill()
+
+
+def _heur_first_after_pre(
+    model: Model,
+    budget: float,
+    t0: float,
+    deadline: float,
+    backend: Optional[Callable],
+    ext: float,
+    ext_until: Optional[float],
+    tuning: Any,
+    schedule: list[tuple[str, float]],
+    pre: list[tuple[str, float]],
+    start_deadline: float,
+    uc_lp_tried: bool,
+    worker: Any,
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """:func:`_heur_first_run` from the pre-start heuristics on; ``worker`` is the
+    shared start's :class:`discopt._heur_worker.StartWorker`, or ``None``."""
+    from discopt import heuristics as _H
+
     # Parity phase 5 (``_heur_first_prestart_rerun_enabled``): a pre-start heuristic
     # stopped at its cap, with its cap. Only one the schedule below does not also run
     # (the pump, which left it above; LP-only undercover's heuristic has its own slot).
@@ -18899,16 +19007,45 @@ def _heur_first_run(
     # the midpoint is passed explicitly instead.
     start = None
     src = "midpoint"
-    try:
-        start, src = _H._relaxation_start(
-            model,
-            _H._evaluator(model),
-            _H._backend({} if backend is None else {"backend": backend}),
-            start_deadline,
-        )
-    except Exception as exc:  # noqa: BLE001 - logged at WARNING; the midpoint is used
-        logger.warning(
-            "heuristics-first (#2469): shared start failed (%s: %s)", type(exc).__name__, exc
+    late: Optional[Callable[[], Optional[tuple[np.ndarray, str]]]] = None
+    got = None
+    if worker is not None and worker.done.is_set() and worker.result is not None:
+        # #2492 (``_heur_start_worker_enabled``): the worker started with the phase
+        # and has answered: its start, with no in-process solve.
+        got = worker.result
+        start, src = _heur_start_worker_clip(model, got)
+        HEUR_START_WORKER_STATS[f"at_start:{src}"] += 1
+    else:
+        # Not answered yet (or no worker): the in-process start, as without the
+        # worker. Waiting for the worker instead lost waterno2_24, whose relaxation
+        # does not converge: the worker ran to its own later deadline and the first
+        # pass ran from the midpoint (``performance-plan.md`` section 186).
+        try:
+            start, src = _H._relaxation_start(
+                model,
+                _H._evaluator(model),
+                _H._backend({} if backend is None else {"backend": backend}),
+                start_deadline,
+            )
+        except Exception as exc:  # noqa: BLE001 - logged at WARNING; the midpoint is used
+            logger.warning(
+                "heuristics-first (#2469): shared start failed (%s: %s)",
+                type(exc).__name__,
+                exc,
+            )
+        if worker is not None:
+            HEUR_START_WORKER_STATS[f"in_process:{src}"] += 1
+            late = lambda: (  # noqa: E731
+                _heur_start_worker_clip(model, worker.result)
+                if worker.done.is_set() and worker.result is not None
+                else None
+            )
+    if worker is not None:
+        logger.info(
+            "heuristics-first (#2492): start worker %s (%s); start %s",
+            "answered" if got is not None else "not answered yet",
+            worker.error or worker.info,
+            src,
         )
     if start is None:
         start = _H._clipped_midpoint(model)
@@ -18917,7 +19054,7 @@ def _heur_first_run(
     # iterate here (``solvers._nlp_feasible_stop``); the shared start above did not.
     from discopt.solvers._nlp_feasible_stop import first_point_phase
 
-    ctx = _HeurFirstPass(start=start, src=src, uc_lp_tried=uc_lp_tried)
+    ctx = _HeurFirstPass(start=start, src=src, uc_lp_tried=uc_lp_tried, late=late)
     # The pre-start heuristics stopped on time head the second pass, in the order
     # they ran (dict order).
     starved: dict[str, float] = dict(pre_starved)
@@ -18967,15 +19104,58 @@ def _heur_first_run(
             model._solve_deadline = deadline
 
 
-@dataclasses.dataclass(frozen=True)
+#: How good a start ``heuristics._relaxation_start`` returned, by its ``src``: a
+#: converged relaxation over an iterate over the midpoint (``_HeurFirstPass``).
+_START_RANK = {"midpoint": 0, "nlp_relaxation_iterate": 1, "nlp_relaxation": 2}
+
+
 class _HeurFirstPass:
     """What a pass of the schedule shares: the start, where it came from (``rens``
     needs a relaxation solution, #2516) and whether LP-only undercover already ran
-    (the scheduled undercover then skips that reference, #2492)."""
+    (the scheduled undercover then skips that reference, #2492).
 
-    start: np.ndarray
-    src: str
-    uc_lp_tried: bool
+    ``late``, when given, is asked for a better start each time the start is read
+    while it is not a converged relaxation: the start worker's answer once it has
+    arrived (``_heur_start_worker_enabled``). It replaces the start only when it is
+    strictly better by :data:`_START_RANK` (a converged relaxation over an iterate,
+    either over the midpoint), and only once. A heuristic already running keeps its
+    start."""
+
+    __slots__ = ("_late", "_src", "_start", "uc_lp_tried")
+
+    def __init__(
+        self,
+        start: np.ndarray,
+        src: str,
+        uc_lp_tried: bool,
+        late: Optional[Callable[[], Optional[tuple[np.ndarray, str]]]] = None,
+    ) -> None:
+        self._start = start
+        self._src = src
+        self.uc_lp_tried = uc_lp_tried
+        self._late = late
+
+    def _upgrade(self) -> None:
+        if self._late is None or _START_RANK.get(self._src, 0) >= _START_RANK["nlp_relaxation"]:
+            return
+        got = self._late()
+        if got is None:
+            return
+        self._late = None  # the worker has answered: asked once
+        if _START_RANK.get(got[1], 0) > _START_RANK.get(self._src, 0):
+            self._start, self._src = got
+            HEUR_START_WORKER_STATS[f"late:{self._src}"] += 1
+            logger.info("heuristics-first (#2492): start worker answered late: %s", self._src)
+
+    @property
+    def start(self) -> np.ndarray:
+        self._upgrade()
+        return self._start
+
+    @property
+    def src(self) -> str:
+        self._upgrade()
+        return self._src
 
 
 #: Seconds one ``verify_point`` takes on a model, measured once per model object by
@@ -19492,6 +19672,11 @@ HEUR_FIRST_STATS: collections.Counter = collections.Counter()
 #: Wall seconds per heuristic in :func:`_heur_first_point` (probes, #2490): the
 #: per-class cost record lead 3 of #2490 (order the phase by model class) needs.
 HEUR_FIRST_WALLS: collections.defaultdict[str, float] = collections.defaultdict(float)
+#: What the phase's start worker did (probes, #2492): ``started``/``declined``, then
+#: ``at_start:<src>`` (its answer was in) or ``in_process:<src>``, and ``late:<src>``
+#: when a later answer replaced the start. Kept apart from :data:`HEUR_FIRST_STATS`,
+#: whose keys are heuristics.
+HEUR_START_WORKER_STATS: collections.Counter = collections.Counter()
 
 #: ``(model, x_flat)`` of the heuristics-first point for the solve in progress
 #: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it
