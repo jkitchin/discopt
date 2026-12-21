@@ -266,8 +266,15 @@ thread_local! {
 /// column or one whose interval is at most sqrt(`feastol`) long (its dual may take
 /// either sign), `|d|` for a free column, else the wrong-signed part of `d` for the
 /// bound it sits at.
-pub(super) fn kkt_dual_infeasibility(at_upper: bool, lo: f64, hi: f64, d: f64, feastol: f64) -> f64 {
-    if !(lo < hi) {
+pub(super) fn kkt_dual_infeasibility(
+    at_upper: bool,
+    lo: f64,
+    hi: f64,
+    d: f64,
+    feastol: f64,
+) -> f64 {
+    // Not `lo < hi`, NaN included: a fixed (or undefined) interval.
+    if lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
         0.0
     } else if lo <= -INF && hi >= INF {
         d.abs()
@@ -373,13 +380,7 @@ impl HighsEval {
     /// discopt's rows; a row's basis status is its slack's, a row is an equality when
     /// it has no slack or a fixed one; the dual tolerance is the LP's own maximum
     /// dual infeasibility).
-    pub fn lp_degeneracy(
-        &self,
-        ctx: &NodeCtx<'_>,
-        basis: &Basis,
-        y: &[f64],
-        feastol: f64,
-    ) -> f64 {
+    pub fn lp_degeneracy(&self, ctx: &NodeCtx<'_>, basis: &Basis, y: &[f64], feastol: f64) -> f64 {
         let (m, ns) = (ctx.m_w, ctx.ns);
         let mut slack_of: Vec<Option<usize>> = vec![None; m];
         for j in ns..ctx.n_w {
@@ -423,7 +424,7 @@ impl HighsEval {
                 None if j < ctx.ns => (self.dom.col_lower[j], self.dom.col_upper[j]),
                 None => (ctx.l_w[j], ctx.u_w[j]),
             };
-            if !(lo < hi) {
+            if lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
                 continue;
             }
             let inf = kkt_dual_infeasibility(st == AT_UPPER, lo, hi, dual_of(j), feastol);

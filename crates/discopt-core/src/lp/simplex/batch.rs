@@ -170,7 +170,7 @@ where
         }
     }
     // Serially too, so the result does not depend on which branch ran.
-    instances.iter().map(|i| solve_one(i)).collect()
+    instances.iter().map(solve_one).collect()
 }
 
 #[cfg(test)]

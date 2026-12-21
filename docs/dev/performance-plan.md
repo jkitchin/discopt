@@ -26805,3 +26805,62 @@ with the KKT measure 2,248 nodes, 34.3 / 34.6 / 35.1 / 41.0 s (mean 36.2); Rust 
 smaller than HiGHS's and our time per node is about 1.6x (16 ms against 10 ms). The HiGHS
 route itself is at the 30 s edge on this machine. What remains on tls5 is per-node cost
 (plus the KKT decision), not root separation.
+
+## 198. #2674 review: `DISCOPT_MILP_ROOT_SEPA_CAP` leaves the bundle, default OFF (2026-12-21)
+
+**Question (owner, PR #2782 review).** Section 192 measured the cap alone as harmful
+on MIPLIB-38 (`enlight_hard`, `gsvm2rl3` lost in every rep); section 193 then graduated
+it inside the 13-flag bundle, whose panel showed no dual loss. Either the rest of the
+stack made the cap harmless (bar 2's "components assume each other"), or another member
+hid its harm. The section 193 leave-one-out was run for `gsvm2rl3` and pointed at
+`DISCOPT_HIGHS_LP_OBJ_BOUND`, not at the cap.
+
+**Experiment.** Bundle against bundle-minus-cap: `d2_flag_panel.py --flag
+DISCOPT_MILP_ROOT_SEPA_CAP --on-value 1 --off-value 0 --fired RootSepaCapApplied
+--time-limit 20 --reps 5 --permute --jobs 2 --instances enlight_hard,gsvm2rl3,enlight8`,
+`DISCOPT_LP_ENGINE=rust`, head `d16ad78` (bundle default ON), load 0.1-2.2. Bar 1 clean
+(30 checks); fired 23 ON, 0 OFF.
+
+| instance | certified OFF / ON (of 5) | OFF | ON |
+|---|---|---|---|
+| `enlight_hard` | **5 / 1** | 120-1,942 nodes, bound 37 every rep | bound 30, 31, 32, 31 in the 4 lost reps (optimum 37) |
+| `enlight8` | 5 / 5 | 1-257 nodes | 361-1,410 nodes |
+| `gsvm2rl3` | 0 / 1 | bound 0.235-0.282 | bound 0.261-0.299, one rep certified (0.3365) |
+
+So inside the bundle the cap still costs `enlight_hard` its certification in 4 of 5
+orderings, a certification regression: the cap fails bar 1b and cannot graduate.
+Section 193's single reps had certified `enlight_hard` in both arms (345 -> 1,749
+nodes); over five orderings that was the one ordering in which the capped root still
+closes it.
+
+**What the cap buys, measured the same day.** `flag_onoff_corpus_panel.py --flag
+DISCOPT_MILP_ROOT_SEPA_CAP --time-limit 30 --jobs 2`, the 74 in-repo `.nl` plus the 15
+#2674 instances, `DISCOPT_LP_ENGINE=rust`, the rest of the bundle on in both arms: 0
+problems, 169 incumbent feasibility checks, certified 65 -> 68 (`edgecross20-040`,
+`maxcsp-geo50-20-d4-75-36`, `cvxnonsep_nsig30` gained, none lost); `chimera_mis-01/02`
+certify in both arms (the early implied-integer marking and search separation carry
+them). The load reached about 4 during that run (CI triage ran beside it), so its
+time-edge rows are soft; the cap is the reason edgecross20-040 and maxcsp certified in
+the #2674 re-check.
+
+**Decision.** Per the review's rule (if it still costs `enlight_hard`'s bound, it stays
+OFF with the rest of the bundle graduated): `DISCOPT_MILP_ROOT_SEPA_CAP` returns to
+default OFF, a documented opt-in (`=1`). It needs the enlight class to stop depending on
+the extra root rounds first, which is #2700 (HiGHS pairs the cap with root restarts and
+node separation). `DISCOPT_MILP_REDECIDE_SEPA_CAP` (section 191) is again the only cap
+armed by default. The other 12 bundle members keep their graduation; none of section
+193's bar-1 results depended on the cap being on, since bar 1 held with it.
+
+**Tests the bundle moved (CI on PR #2782).** Fixtures that reached their path only on
+the pre-bundle search, now pinned or re-selected by a measured property:
+`test_2225_iis_rust_probes.py` (orbitope off for the orbital-fixing probes; node basis
+and DSE carry off for the Farkas export probe), `test_2354_presolve_repair.py` (node
+basis off in the repair arm), `test_2225_clique_separator.py` (orbitope off, as the
+other symmetry routes already were), `test_2225_dive_dse_carry.py` (the general DSE
+carry off in both arms so the count isolates the dive's). The lazy-route seeds in
+`test_milp_lazy_veto_repair.py`, `test_2494_lazy_folded_rows.py` and
+`test_2669_lazy_integral_bound_prune.py` were re-measured: the feasibility jump's
+objective-sign fix (`1d943f8`) finds the incumbent earlier, leaving no vetoed point to
+repair or overrule on the old seeds. `test_1535_milp_backend_native.py` checked the
+relaxation of the last node callback; with the LP objective bound a batch can stop
+entirely on the bound, the `x_relaxation=None` case `NodeCallbackContext` documents.

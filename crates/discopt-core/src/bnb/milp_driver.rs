@@ -4259,8 +4259,16 @@ fn root_gap_exit_enabled() -> bool {
 /// loop ran to the caller's `cut_rounds` (150): on `chimera_mis-01` the root added
 /// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
 /// at its cap of 87, reaching the same bound (-489) at round 87.
-/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan
-/// section 193); `=0` opts out, garbage is refused. Alone it is harmful: its own §5
+/// **Default OFF**, a documented opt-in; `=1` arms it, garbage is refused. Graduated
+/// with the #2674 bundle (performance-plan section 193) and returned to OFF before that
+/// PR merged (section 198): inside the bundle, bundle against bundle-minus-cap on
+/// MIPLIB's `enlight_hard`, `gsvm2rl3` and `enlight8` (5 row/column orderings, 20 s,
+/// Rust route), `enlight_hard` certified in 5 of 5 orderings without the cap and 1 of 5
+/// with it, a certification regression (bar 1b). On the MINLP corpus plus the #2674
+/// instances (30 s, Rust engine) the cap gains `edgecross20-040`,
+/// `maxcsp-geo50-20-d4-75-36` and `cvxnonsep_nsig30` and loses none, so it is not the
+/// default until the enlight class stops needing the extra root rounds (#2700: HiGHS
+/// pairs the cap with root restarts and node separation). Alone it is harmful: its own §5
 /// panel (#2722, 2026-12-20, MIPLIB-38, Rust route, 20 s) lost 2 certified instances
 /// (`enlight_hard`, `gsvm2rl3`) and took `enlight8` from 81 to 3073 nodes (1.5 -> 5.8 s),
 /// though on HiGHS's `infeasible-mip1` it takes the solve from 0.60 to 0.14 s (the
@@ -4275,8 +4283,12 @@ fn root_gap_exit_enabled() -> bool {
 /// The same cap on the re-decision search alone (#2722, written while this one was
 /// still default OFF): [`redecide_sepa_cap_enabled`].
 fn root_sepa_cap_enabled() -> bool {
+    #[cfg(test)]
+    if ROOT_SEPA_CAP_ON.with(|c| c.get()) {
+        return true;
+    }
     match std::env::var("DISCOPT_MILP_ROOT_SEPA_CAP") {
-        Err(_) => true,
+        Err(_) => false,
         Ok(v) => parse_switch("DISCOPT_MILP_ROOT_SEPA_CAP", &v),
     }
 }
@@ -4288,9 +4300,10 @@ fn root_sepa_cap_enabled() -> bool {
 ///
 /// **Why only there.** When this was written `DISCOPT_MILP_ROOT_SEPA_CAP` (the cap
 /// everywhere) was OFF, measured harmful alone: on feasible MIPLIB-38 instances our tree
-/// needed the extra root rounds (#2700). It has since graduated default ON with the
-/// #2674 bundle, which this flag then duplicates; its `=0` still arms the cap here alone,
-/// and this one's `=0` alone changes nothing while the general cap is on. That harm
+/// needed the extra root rounds (#2700). It graduated with the #2674 bundle and was
+/// returned to OFF before that PR merged (it still costs `enlight_hard`), so this flag
+/// is again the only cap armed by default; with the general cap set on, this one's `=0`
+/// alone changes nothing. That harm
 /// is on searches that look for an optimum. This search runs only after the reduced
 /// search proved the reduced problem infeasible, a verdict presolve's rounding keeps
 /// from being a certificate ([`solve_presolved`]), so it confirms a verdict already
@@ -4325,6 +4338,8 @@ thread_local! {
     /// Tests: this thread reads `DISCOPT_MILP_REDECIDE_SEPA_CAP` as `0` (the process
     /// environment is untouched; tests run in parallel).
     static REDECIDE_CAP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: this thread reads `DISCOPT_MILP_ROOT_SEPA_CAP` as `1`.
+    static ROOT_SEPA_CAP_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While alive (and armed), this thread's top-level MILP search re-decides on the
@@ -6514,11 +6529,11 @@ fn complete_transferred_basis(
     };
     let mut st = vec![AT_LOWER; n];
     let mut cand: Vec<usize> = Vec::new();
-    for q in 0..n {
+    for (q, st_q) in st.iter_mut().enumerate() {
         match src_status(q) {
             Some(BASIC) | None => cand.push(q),
             Some(s) => {
-                st[q] = if flip(q) {
+                *st_q = if flip(q) {
                     if s == AT_LOWER {
                         AT_UPPER
                     } else {
@@ -20986,11 +21001,21 @@ mod tests {
         ns_range: (i64, i64),
         m_range: (i64, i64),
         u_range: (i64, i64),
-    ) -> (SparseCols, usize, usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, usize) {
+    ) -> (
+        SparseCols,
+        usize,
+        usize,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        usize,
+    ) {
         let ns = rnd(ns_range.0, ns_range.1) as usize;
         let m = rnd(m_range.0, m_range.1) as usize;
-        let mut cf: Vec<f64> =
-            (0..ns).map(|_| -(rnd(3, 19) as f64) - 0.5 * rnd(0, 1) as f64).collect();
+        let mut cf: Vec<f64> = (0..ns)
+            .map(|_| -(rnd(3, 19) as f64) - 0.5 * rnd(0, 1) as f64)
+            .collect();
         let mut lf = vec![0.0; ns];
         let mut uf: Vec<f64> = (0..ns).map(|_| rnd(u_range.0, u_range.1) as f64).collect();
         let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
@@ -21099,7 +21124,10 @@ mod tests {
             off_total += k_off;
             on_total += k_on;
         }
-        assert!(off_total > 0, "the legacy measure never switched strong branching off");
+        assert!(
+            off_total > 0,
+            "the legacy measure never switched strong branching off"
+        );
         assert!(
             on_total < off_total,
             "degenerate-off branchings: KKT {on_total}, legacy {off_total}"
@@ -21163,7 +21191,10 @@ mod tests {
             off_max = off_max.max(k_off);
             on_max = on_max.max(k_on);
         }
-        assert!(off_max > 1, "no solve ran more than one post-RENS round ({off_max})");
+        assert!(
+            off_max > 1,
+            "no solve ran more than one post-RENS round ({off_max})"
+        );
         assert!(on_max <= 1, "a post-RENS pass ran {on_max} rounds");
     }
 
@@ -22224,10 +22255,20 @@ mod tests {
     /// the search on the original then accepted its -28 root point as the incumbent
     /// (`HighsEnv::accept` tested only the search's own best). The cutoff 0.5 below the
     /// optimum (integer data) makes `Infeasible` the only right answer; with the cutoff
-    /// 0.5 above it the optimum is still found.
+    /// 0.5 above it the optimum is still found. The search reaches the -28 point with
+    /// `DISCOPT_MILP_ROOT_SEPA_CAP` on (the configuration the bug was found in; the cap
+    /// is a default-OFF opt-in), armed here for this thread only.
     #[test]
     fn highs_search_returns_no_point_above_the_cutoff_2722() {
         let _guard = crate::profile::test_guard();
+        struct CapOn;
+        impl Drop for CapOn {
+            fn drop(&mut self) {
+                ROOT_SEPA_CAP_ON.with(|c| c.set(false));
+            }
+        }
+        ROOT_SEPA_CAP_ON.with(|c| c.set(true));
+        let _cap = CapOn;
         let (n, m, ns) = (13, 4, 9);
         #[rustfmt::skip]
         let a = vec![
@@ -22237,12 +22278,21 @@ mod tests {
             1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
         let b = vec![14.0, -2.0, 43.0, 1.0];
-        let c = vec![-8.0, -8.0, -1.0, -6.0, -5.0, -6.0, -6.0, -5.0, -7.0, 0.0, 0.0, 0.0, 0.0];
+        let c = vec![
+            -8.0, -8.0, -1.0, -6.0, -5.0, -6.0, -6.0, -5.0, -7.0, 0.0, 0.0, 0.0, 0.0,
+        ];
         let mut l = vec![0.0; n];
         l[ns - 1] = 1.0;
         let mut u = vec![1.0; ns];
         u.extend([0.0, 0.0, INF, INF]);
-        let lp = LpView { a: &a, m, n, c: &c, l: &l, u: &u };
+        let lp = LpView {
+            a: &a,
+            m,
+            n,
+            c: &c,
+            l: &l,
+            u: &u,
+        };
         let mut o = opts(ns, (0..ns).collect());
         o.heuristics = false;
         o.cut_rounds = 150;
@@ -24169,12 +24219,11 @@ mod tests {
     /// no test override).
     #[test]
     fn driver_bundle_defaults_on_2674() {
-        let gates: [(&str, fn() -> bool); 4] = [
+        let gates: [(&str, fn() -> bool); 3] = [
             (
                 "DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF",
                 sub_mip_root_cutoff_enabled,
             ),
-            ("DISCOPT_MILP_ROOT_SEPA_CAP", root_sepa_cap_enabled),
             (
                 "DISCOPT_HIGHS_RENS_INTEGRAL_RATE",
                 rens_integral_rate_enabled,
@@ -24189,6 +24238,18 @@ mod tests {
             }
         }
         assert!(checked > 0, "every gate was overridden by the environment");
+    }
+
+    /// #2674 review: `DISCOPT_MILP_ROOT_SEPA_CAP` left the bundle and is default OFF
+    /// (performance-plan section 198: it costs `enlight_hard`'s certification).
+    #[test]
+    fn root_sepa_cap_defaults_off_2674() {
+        if std::env::var_os("DISCOPT_MILP_ROOT_SEPA_CAP").is_none() {
+            assert!(
+                !root_sepa_cap_enabled(),
+                "DISCOPT_MILP_ROOT_SEPA_CAP must default OFF"
+            );
+        }
     }
 
     #[test]

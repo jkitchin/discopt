@@ -5225,6 +5225,7 @@ fn box_dual_objective(
     Some((v, y))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn banked_deadline_solve(
     lu: &mut FeralLU,
     basis: &[usize],

@@ -154,7 +154,13 @@ def test_node_callback_fires_with_values_in_the_users_sense(maximize):
     counts = [c.node_count for c in seen]
     assert counts == sorted(counts) and counts[-1] <= res.node_count
     last = seen[-1]
-    assert last.x_relaxation.shape == (20,)
+    # A batch whose node LPs all stopped on the objective bound
+    # (``DISCOPT_HIGHS_LP_OBJ_BOUND``, default ON since #2674) has no relaxation to
+    # report, as the context documents; the payload is checked where there is one.
+    with_x = [c for c in seen if c.x_relaxation is not None]
+    assert with_x, "no callback carried a relaxation"
+    assert all(c.x_relaxation.shape == (20,) for c in with_x)
+    assert all((c.x_relaxation is None) == (c.node_bound is None) for c in seen)
     assert last.incumbent_obj == pytest.approx(res.objective, abs=1e-4)
     assert last.best_bound is not None
     for c in seen:

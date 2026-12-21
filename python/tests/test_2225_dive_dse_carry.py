@@ -44,8 +44,11 @@ def _run(extra):
 
 
 def test_repair_dive_carries_its_dse_weights_2225():
-    new = _run({})
-    old = _run({"DISCOPT_DIVE_DSE_CARRY": "0"})
+    # ``DISCOPT_LP_DUAL_DSE_CARRY`` (default ON since the #2674 bundle) carries weights
+    # outside the dive too and counts into the same ``DualDseCarryHits``; pinned off in
+    # both arms so the count isolates the dive's carry.
+    new = _run({"DISCOPT_LP_DUAL_DSE_CARRY": "0"})
+    old = _run({"DISCOPT_LP_DUAL_DSE_CARRY": "0", "DISCOPT_DIVE_DSE_CARRY": "0"})
     assert new["dives"] >= 1 and new["steps"] >= 2, new  # the dive ran and stepped
     assert new["hits"] >= 1, new
     assert old["hits"] == 0, old

@@ -65,8 +65,9 @@ class CallbackContext:
         Wall-clock seconds since solve started.
     x_relaxation : numpy.ndarray or None
         Current node's NLP relaxation solution (flat vector). ``None`` when no
-        node of the batch produced a relaxation (all infeasible or unsettled);
-        only the MILP tree reports that case so far.
+        node of the batch produced a relaxation (all infeasible, unsettled, or
+        stopped once their LP's dual objective proved them worse than the
+        incumbent); only the MILP tree reports that case so far.
     node_bound : float or None
         Current node's lower bound from the NLP relaxation; ``None`` in the same
         case as ``x_relaxation``.
