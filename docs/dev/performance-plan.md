@@ -25060,3 +25060,41 @@ kernel's LP relaxation (3), which steers both the dive and RENS and is what the 
 lacks against SCIP; and the kernel route kept on such models with its node LPs warm-started
 across row changes (4). A raced start NLP (1) is cheap but moves at most freezing30_95
 and cold17_95 through `oa_rounding` (2).
+
+### 184.6 Two more levers, measured and dropped
+
+**Signed-square envelope rows in the root LP (entry experiment, falsified).** The
+kernel spec of each gastrans582 instance has 278 products `(k |c q|) * q` (an `AffineAbs`
+aux times its own column). A probe added, at the root box, the signpower envelope of
+`q |q|` for each (tangents of the convex part from the tangency point
+`t = -l (sqrt 2 - 1)` to `u` below, the mirror above; 1.8M sampled points, 0 violated)
+to the kernel node LP and re-ran 184.5 (3): RENS from the LP point stays infeasible in
+SCIP on all four (0.05-0.06 s), the fixing rate moves 0.692-0.728 -> 0.708-0.740, and the
+largest violation of a signed square at the LP point halves (cool12 2.4e6 -> 1.1e6). The
+objective is identically 0, so the LP point is an arbitrary vertex and a tighter envelope
+does not steer it. Kill criterion (no RENS neighbourhood becomes feasible) met; nothing
+built.
+
+**A raced shared start (`DISCOPT_HEUR_START_RACE`, built, panelled, retired).** The shared
+start's NLP relaxation under three settings at once (default, limited-memory Hessian,
+adaptive barrier), one thread each, the first converged winning and a stop event ending
+the others. POUNCE runs them in parallel (184.5 (1)). Entry experiment, 40 s cap from the
+clipped midpoint, 10 instances: converged on 9 (first 2.0-6.2 s, median 2.6 s; cold17_95
+27.7 s) against 3 for the default alone. But the start's share is 25 % of a phase capped
+at 10 s, so 2.25-2.5 s at any time limit, and inside it the race converged on cool12 only,
+which has no finder from a converged start. Interleaved 30 s solves, 10 instances x 2:
+ON 11, OFF 11 points, every one but warm31_95's from the dive. Corpus panel (91 instances
+x 2, 30 s, 2 jobs): 0 errors, 318 incumbent checks, certified 130 -> 131, points 158 -> 160,
+geometric-mean wall ratio 0.98 (sd 0.15); every certification gained or lost is a
+gastrans582 row (gained mild11, mild11_95, warm15_95; lost cool12, warm31_95, each 1 of 2
+reps) plus crudeoil_li05 (0 -> 1 point, the native kernel's). Cert-clean and neutral; not a
+reference-solver component or a prerequisite, so retired under CLAUDE.md section 5 (the
+code never landed).
+
+**The dive's clock, in its own process.** Standalone at a 22 s budget with the solve's
+settings: spec 2.4 s, two OBBT rounds 9.2-9.5 s (1432-1520 LPs on 3 threads), then 44-76
+nodes refuting 5-23 assignments, the first completion at 17.2-21.6 s, and one completion
+per run (cool12 2.0 s, cool14_95 3.8 s, cold17_95 0.4 s, all unconverged; freezing30_95
+found in 0.9 s). The one-flip repair of 165.4 (about 3 s from a failed leaf) still has no
+time on these four. What would move them is a cheaper front end (OBBT is 40 % of the
+window) or a completion that converges, not another step after the completion.
