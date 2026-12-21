@@ -2467,6 +2467,28 @@ def _assignment_proven_infeasible(
     return bool(violations.size and float(np.max(violations)) > tol)
 
 
+def _assignment_exactly_infeasible(model, decomp, x_master) -> bool:
+    """Whether the master point's integer assignment is PROVED infeasible for
+    ``model`` by exact rational interval arithmetic (#2773), on the model's own
+    bounds with the integer columns fixed at their rounding. ``False`` when the
+    layouts disagree or no row is rational enough to decide it -- never a guess.
+    """
+    from discopt.validation.exact import assignment_proven_infeasible
+
+    if decomp.model is not None and decomp.model is not model:
+        return False
+    n = int(decomp.n_vars)
+    x = np.asarray(x_master, dtype=np.float64).reshape(-1)
+    is_int = np.asarray(decomp.integrality, dtype=bool).reshape(-1)
+    lb = np.asarray(decomp.lb, dtype=np.float64).reshape(-1)
+    ub = np.asarray(decomp.ub, dtype=np.float64).reshape(-1)
+    if x.size < n or is_int.size != n or lb.size != n or ub.size != n:
+        return False
+    if sum(int(v.size) for v in model._variables) != n:
+        return False
+    return assignment_proven_infeasible(model, x[:n], lb, ub, is_int)
+
+
 def _fixed_subproblem_rigorously_infeasible(
     evaluator,
     lb,
@@ -6916,6 +6938,43 @@ def _lp_nlp_bb_highs_primal_phase_enabled() -> bool:
     )
 
 
+def _lp_nlp_bb_late_restart_gate_enabled() -> bool:
+    """``DISCOPT_LP_NLP_BB_LATE_RESTART_GATE`` (#2721): when the #2470 HiGHS primal
+    phase is not armed (no ``highspy``, or ``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE=0``),
+    the in-house lazy master stops restarting its tree (#2223) from the first check-in
+    after the route has run ``_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE`` of its budget. That is
+    the check-in at which the armed phase fires and switches restarts off on the default
+    path. (A first version refused every restart asked for after that instant, between
+    check-ins too, which the phase does not: ``ndcc13persp`` lost its certificate 3/3
+    with it and keeps it 3/3 with the check-in trigger.) Default ON since its CLAUDE.md
+    section 5 panel (``performance-plan.md`` section 189: 323 LP/NLP-BB-routed MINLPLib
+    instances, ``highspy`` blocked, 30 s, 969 checks, no wrong or unverified result,
+    certified 231 -> 233); ``=0`` keeps restarts capped by count only. Off under
+    ``deterministic`` (the trigger is a wall clock). Read per call; a value it does
+    not recognize raises ``ValueError``.
+
+    **Why.** A #2223 restart re-roots the tree to put the OA rows gathered so far into
+    the root LP. The reason #2470 (``m7``) and #2487 (``o8_ar4_1``) switch restarts off
+    after their phases holds without either phase: a late restart discards a tree that
+    has run a fifth of the budget, and pays a new root cut carve. With ``highspy``
+    blocked, the default arm's phase never fires, so restarts were gated only by the
+    cap of 3. Measured (#2721, ``main`` ``5830123``, 30 s, ``highspy`` blocked):
+    ``squfl030-100persp`` certifies with the restart cap at 0, 1 or 2 (18 / 20 / 25 s)
+    and not at 3; ``batchs121208m`` certifies deterministically at 0, 1 or 2 (179 / 370
+    / 137 nodes) and in 1 of 4 runs at 3. The default arm runs 2 restarts on both,
+    the phase stopping the third.
+    """
+    raw = os.environ.get("DISCOPT_LP_NLP_BB_LATE_RESTART_GATE", "1").strip().lower()
+    if raw in ("", "1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"DISCOPT_LP_NLP_BB_LATE_RESTART_GATE={raw!r} is not recognized (expected "
+        "1/true/yes/on or 0/false/no/off). Refusing rather than silently picking an arm."
+    )
+
+
 def _run_highs_primal_phase(
     lazy_kwargs: dict[str, object],
     lazy_callback: Callable[[np.ndarray], list[tuple[np.ndarray, float]]],
@@ -8190,6 +8249,8 @@ def solve_lp_nlp_bb(
     #: anti-vacuity counter for the flag (§6): zero means it never fired, which is
     #: not the same as "there was nothing to exclude".
     proven_infeasible_count = [0]
+    #: Of those, the ones proved by exact rational interval arithmetic (#2773).
+    exact_infeasible_count = [0]
     decomp = _decompose_model(model)
     integer_binary_expansion = _build_integer_binary_expansion(
         decomp,
@@ -9040,6 +9101,17 @@ def solve_lp_nlp_bb(
             proven_infeasible = _oa_infeasible_nogood and _assignment_proven_infeasible(
                 fixed_attempt, evaluator, decomp.oa_constraint_mask
             )
+            # #2773: an EXACT proof needs no flag. §25.7 rejected the no-good because
+            # a local NLP verdict is not a proof; an exact rational interval
+            # enclosure of a row over the fixed-integer box that misses the row's
+            # feasible side is one (`assignment_proven_infeasible`). Measured on
+            # #2773's `x**2 <= 8192 (1 - b)`: at `b = 1` the master LP holds
+            # `b = 1 - 4.7e-10` under its tolerance, the cut at the fixed NLP's exit
+            # point never separates it, and the solve ran to its time limit once the
+            # verifier stopped accepting the `b = 1` point.
+            if not proven_infeasible and _assignment_exactly_infeasible(model, decomp, x_master):
+                proven_infeasible = True
+                exact_infeasible_count[0] += 1
             if proven_infeasible:
                 proven_infeasible_count[0] += 1
             if (add_no_good_cuts or proven_infeasible) and (
@@ -9373,6 +9445,17 @@ def solve_lp_nlp_bb(
     )
     highs_phase_stats: dict[str, object] = {"enabled": highs_phase_armed, "ran": False}
     highs_phase_fired = [False]
+    # #2721: without the phase, stop restarting where the phase would have stopped it
+    # (wired below, around the final terminate callback).
+    late_restart_gate_armed = (
+        not highs_phase_armed
+        and lazy_backend == "simplex"
+        and not shot_profile
+        and time_limit is not None
+        and math.isfinite(float(time_limit))
+        and _lp_nlp_bb_late_restart_gate_enabled()
+        and not deterministic_active()
+    )
     if highs_phase_armed:
         master_primal_armed = False
         master_primal_stats["enabled"] = False
@@ -9463,6 +9546,29 @@ def solve_lp_nlp_bb(
             return False
 
         lazy_kwargs["terminate_callback"] = _terminate_or_trigger
+    if late_restart_gate_armed:
+        # #2721: the phase's own trigger without the phase. The first check-in after
+        # ``_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE`` of the budget closes restarts, as
+        # ``_terminate_or_phase`` does when the phase fires. A wall-clock test inside
+        # ``restart_allowed`` instead also refused restarts the phase lets through
+        # between check-ins, and cost ``ndcc13persp`` its certificate 3/3 (it
+        # certifies in 568 nodes with the phase and without the gate).
+        gate_inner_terminate = cast(
+            Callable[[dict[str, object]], Union[bool, str]], lazy_kwargs["terminate_callback"]
+        )
+        gate_limit = float(cast(float, time_limit))
+        late_restart_gate_closed = [False]
+
+        def _terminate_or_close_restarts(snapshot: dict[str, object]) -> Union[bool, str]:
+            verdict = gate_inner_terminate(snapshot)
+            if verdict or snapshot.get("context") == "final" or late_restart_gate_closed[0]:
+                return verdict
+            if time.perf_counter() - t_start >= _HIGHS_PRIMAL_PHASE_TRIGGER_SHARE * gate_limit:
+                late_restart_gate_closed[0] = True
+            return verdict
+
+        lazy_kwargs["terminate_callback"] = _terminate_or_close_restarts
+        lazy_kwargs["restart_allowed"] = lambda: not late_restart_gate_closed[0]
     master_result = solve_milp_with_lazy_cuts(**lazy_kwargs)  # type: ignore[arg-type]
     # The run any early-exit check-in stopped: the last one. Its own bound says
     # whether the tree that reported the check-in kept its certificate (#2591).
@@ -9784,6 +9890,7 @@ def solve_lp_nlp_bb(
             # excluded by a no-good cut. Zero means the mechanism never fired --
             # not that there was nothing to exclude (CLAUDE.md §6).
             "proven_infeasible_assignments": int(proven_infeasible_count[0]),
+            "exact_infeasible_assignments": int(exact_infeasible_count[0]),
             # #2013: what the extremal support-point probe did; ``None`` when the
             # flag is off, so "0 points" and "did not run" stay distinguishable.
             "support_cuts": (None if support_report is None else support_report.as_dict()),

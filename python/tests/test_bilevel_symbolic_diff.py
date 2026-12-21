@@ -129,6 +129,7 @@ def test_symbolic_diff_matches_jax_fuzz():
         ("log2", 2.0),
         ("log10", 2.0),
         ("log1p", 0.5),
+        ("expm1", 0.5),
         ("sqrt", 4.0),
         ("sin", 0.6),
         ("cos", 0.6),

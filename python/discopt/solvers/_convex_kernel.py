@@ -114,13 +114,14 @@ _FUNC = {
     "log1p": (np.log1p, -1),
     "sqrt": (np.sqrt, -1),
     "exp": (np.exp, +1),
+    "expm1": (np.expm1, +1),
     # `sqr` has no FunctionCall spelling — it is how a `** 2` node is admitted
     # (see `_pow_as_sqr`). Its perspective `s·(a/s)² = a²/s` is
     # quadratic-over-linear, the `clay*hfsg` hull shape.
     "sqr": (np.square, +1),
 }
 # Rust term_func codes (must match ConvexFunc in convex_kernel.rs).
-_FUNC_CODE = {"log": 0, "exp": 1, "sqrt": 2, "log1p": 3, "sqr": 4}
+_FUNC_CODE = {"log": 0, "exp": 1, "sqrt": 2, "log1p": 3, "sqr": 4, "expm1": 5}
 
 
 logger = logging.getLogger(__name__)

@@ -5647,6 +5647,20 @@ def _try_native_spatial_kernel(
     # probe call; the callbacks and the returned point are mapped back by
     # ``_kernel_presolve_main``.
     _main_spec = spec
+    # #2773: an exact emptiness proof for undecided nodes whose integers are all
+    # fixed. The kernel hands it a box over every column of the spec it runs; the
+    # first ``n_orig`` of the ORIGINAL spec are ``model``'s own (the pricer's
+    # ``x_orig``). ``_kernel_presolve_main`` maps a compacted box back first.
+    _box_prover = None
+    if n_orig == sum(int(v.size) for v in model._variables):
+        from discopt.validation.exact import BoxProver
+
+        _box_prover = BoxProver(model)
+
+        def _box_proof(lo, hi, _p=_box_prover, _n=n_orig):
+            return bool(_p(np.asarray(lo)[:_n], np.asarray(hi)[:_n]))
+
+        solve_kwargs["box_proof"] = _timing.as_interpreted(_box_proof)
     _presolve_expand = None
     if _tuning().kernel_presolve:
         _main_spec, _presolve_expand = _kernel_presolve_main(
@@ -5661,9 +5675,14 @@ def _try_native_spatial_kernel(
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
         res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
+    solve_kwargs.pop("box_proof", None)
     _native_rust_s += time.perf_counter() - _t_phase
     if res is None:
         return None  # model outside the covered subset -> Python path
+    if _box_prover is not None:
+        res["n_box_proof_calls"] = _box_prover.calls
+        res["n_box_proof_empty"] = _box_prover.proved
+        res["box_proof_seconds"] = _box_prover.spent_s
     if _presolve_expand is not None:
         res["incumbent_x"] = _presolve_expand(res)
     res.update(meta)
@@ -16836,6 +16855,14 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict, deadline: Optional[flo
             return got
 
         solve_kwargs["lns_hook"] = _timing.as_interpreted(_lns)
+    box_proof = solve_kwargs.get("box_proof")
+    if box_proof is not None:
+        expand_box = info["expand_box"]
+
+        def _box(lo, hi):
+            return box_proof(*expand_box(lo, hi))
+
+        solve_kwargs["box_proof"] = _timing.as_interpreted(_box)
 
     def _expand_result(res):
         x = res.get("incumbent_x")
@@ -19326,14 +19353,14 @@ def _heur_first_completion_cap_enabled() -> bool:
     The phase runs every heuristic with ``deterministic=True`` under its own deadline,
     which swaps each sub-NLP's own cap (the pump's 5 s) for what is left of the
     heuristic (#2120), so one assignment that cannot be completed used the pump's
-    whole share. Measured (``performance-plan.md`` section 190): nuclear25a's pump
+    whole share. Measured (``performance-plan.md`` section 194): nuclear25a's pump
     tries 4 uncompletable assignments before one SCIP completes in 0.52 s and
     discopt's sub-NLP in 0.6-0.7 s. With it the pump records the assignments and
     projections of the phase (``lp_feasibility_pump.PHASE_TRIED`` /
     ``PHASE_PROJECTIONS``), and a pump that stopped on time after completing an
     assignment is rerun first in the second pass, resuming.
 
-    Default ON since its section 5 panel (``performance-plan.md`` section 190):
+    Default ON since its section 5 panel (``performance-plan.md`` section 194):
     nuclear25a and crudeoil_li05 a point 3/3 vs 0/3, certified unchanged (the panel's
     gastrans582 losses rechecked as spread; the pump completes nothing there); cost:
     heatexch_gen3, whose finder ``oa_rounding`` runs after the rerun, a point 5/8 vs
@@ -19442,7 +19469,10 @@ def _lp_dive_point(
     deadline for its duration, as :func:`_heur_first_point` publishes the phase's. A point is
     returned only if it passed the heuristic's ``verify_point`` gate.
     """
+    from discopt._lp_dive import check_dive_flags
     from discopt.solver_tuning import current as _current_tuning
+
+    check_dive_flags()  # a value it refuses raises here, not in the dive
 
     if not _current_tuning().heuristic_runs("lp_dive"):
         return None
@@ -19685,84 +19715,230 @@ class _ConcurrentLpDive:
         else:
             self.thread.join()
         self._record(self.out is not None)
-        if self.out is None:
-            return None
-        from discopt.validation.feasibility import verify_point
-
-        x = np.asarray(self.out[0], dtype=np.float64)
-        vr = verify_point(self.model, x, with_objective=True)
-        if not vr.ok or vr.objective is None:
-            logger.warning(
-                "lp_dive (#2595): the clone's point failed verify_point on the model (%s)",
-                getattr(vr, "reason", vr),
-            )
-            return None
-        return x, float(vr.objective), "lp_dive"
+        return _verified_dive_point(self.model, self.out)
 
 
-def _lp_dive_worker_enabled() -> bool:
-    """``DISCOPT_LP_DIVE_WORKER`` (#2770), read when a concurrent dive starts.
-    ON: the dive that runs beside the heuristics-first phase runs in a child process
-    (:class:`_ProcessLpDive`) instead of a thread of the solve's own process
-    (:class:`_ConcurrentLpDive`), which stays the fallback where the child cannot
-    start (under :data:`discopt._heur_worker.MIN_CORES` cores, a model that does not
-    pickle).
+def _verified_dive_point(
+    model: Model, out: Optional[tuple[np.ndarray, float, str]]
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """A concurrent dive's point re-verified on the declared ``model``, or ``None``.
+    The dive ran on a copy (a clone, or another process's unpickled model), so its own
+    verdict is not taken."""
+    if out is None:
+        return None
+    from discopt.validation.feasibility import verify_point
 
-    The cost it removes is the one :func:`_lp_dive_gil_handoff_enabled` leaves: two
-    Python-bound threads in one process. The phase's NLPs evaluate through Python
-    callbacks, so each evaluation needs the GIL the dive's thread also holds
-    (``performance-plan.md`` section 183: deb8's start NLP 2.9 s alone, 4.05 s beside
-    the dive at the short switch interval). The dive needs no Rust repr of a
-    ``from_nl`` model: on nuclear14b a pickled model's dive ran the same 287 OBBT
-    LPs, 9 nodes and 1 completion as the original's.
+    x = np.asarray(out[0], dtype=np.float64)
+    vr = verify_point(model, x, with_objective=True)
+    if not vr.ok or vr.objective is None:
+        logger.warning(
+            "lp_dive (#2595): the copy's point failed verify_point on the model (%s)",
+            getattr(vr, "reason", vr),
+        )
+        return None
+    return x, float(vr.objective), "lp_dive"
 
-    Default OFF: its section 5 panel (``performance-plan.md`` section 189) is cert-clean
-    and gains sjup2 (a point 3/3 vs 0/3), but loses gastrans582_mild10's certification
-    (0/9 runs ON, 6/12 OFF). That point is ``oa_rounding``'s, whose wall-capped MILP
-    finds a completable assignment more often when the thread dive slows the phase; a
-    solve with no dive at all certifies it 1/5. Row in
-    ``docs/dev/flag-retirement-audit.md``, with what would change the default."""
-    return os.environ.get("DISCOPT_LP_DIVE_WORKER", "0").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+
+def _lp_dive_process_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_PROCESS`` (#2595), read when a concurrent dive starts. ON (the
+    default): the dive that runs beside the heuristics-first phase runs in a child
+    process (:class:`_ProcessLpDive`) instead of a thread of this one
+    (:class:`_ConcurrentLpDive`). ``=0`` keeps the thread. Not a solver-math switch:
+    it moves a heuristic whose point is re-verified on the declared model.
+
+    Why: in one process the dive and the phase share the GIL. Measured
+    (``performance-plan.md`` section 183): the phase's NLPs ran 2-3x slower beside
+    the dive thread, and the dive's own front end slowed too (its kernel spec 2.4 s
+    alone, 3.8-4.8 s in the solve, section 175.1), and a cancelled dive thread runs
+    its call in flight to the end, beside the search; a process is killed.
+
+    Measured (section 192): the dive alone does more in its own process (gastrans582
+    cold17_95: 1520 OBBT LPs and 76 nodes, against 1219 and 23 as a thread). Points:
+    on the 10 gastrans582 instances of #2595, 30 s, pooled over two panels, 21 of 40
+    runs against 19 of 40 (within the run-to-run spread: the same thread code found 7
+    and 13 of 20 in two panels). Graduation panel (in-repo corpus plus gastrans582 and
+    #2492's instances, 91 x 2 reps, 30 s): 0 errors, certified 126 -> 128, points
+    154 -> 157, wall ratio 1.014 (sd of log 0.109). Default ON: cert-clean, not
+    harmful, and it removes the shared interpreter section 183.4 left as #2492's
+    remaining cost. ``=0`` restores the thread.
+
+    Declined (the thread is used) on Windows, where the child's result and orphan
+    channels are not built; in a frozen or embedded interpreter, whose
+    ``sys.executable`` is not a Python to start; for a model or tuning that cannot be
+    pickled; and when the child cannot be started (``OSError``)."""
+    if os.name == "nt" or getattr(sys, "frozen", False) or not sys.executable:
+        return False
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_LP_DIVE_PROCESS")
+
+
+#: Seconds past its deadline a dive process gets to hand back its result before the
+#: solve kills it: the child stops at its own deadline, read on its own clock from the
+#: same wall-clock instant, but one completion NLP or verification may end just past it.
+_LP_DIVE_PROCESS_GRACE_S = 1.0
+
+#: The parent's discopt package directory, which the dive process must load.
+_DISCOPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+class _ChildLogCollector(logging.Handler):
+    """In the dive process: keeps ``discopt`` log records for the parent to re-emit,
+    so a warning the dive logs (one raised inside ``lp_dive``, say) is not lost with
+    the child's stderr."""
+
+    def __init__(self, level: int) -> None:
+        super().__init__(level)
+        self.records: list[tuple[str, int, str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.records.append((record.name, record.levelno, record.getMessage()))
+        except Exception:  # noqa: BLE001 - a record that cannot format is reported as such
+            self.records.append((record.name, record.levelno, repr(record.msg)))
+
+
+def _lp_dive_child() -> None:
+    """Entry point of a dive process (:class:`_ProcessLpDive`).
+
+    Reads its pickled job from the file named on its command line, runs
+    :func:`_lp_dive_scoped` on the unpickled model under the parent's tuning, and
+    pickles ``("ok", out, status_counts, log_records)`` (``out`` as
+    :func:`_lp_dive_scoped` returns it) or ``("error", traceback, {}, log_records)``
+    to the job's result file, written whole and then renamed into place."""
+    import pickle
+    import traceback
+
+    with open(sys.argv[1], "rb") as f:
+        job = pickle.load(f)
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here != job["discopt_dir"]:
+        raise RuntimeError(
+            f"lp_dive process imported discopt from {here}, parent uses {job['discopt_dir']}"
+        )
+
+    def _orphan_watch() -> None:
+        # The parent keeps our stdin open until it is done with us; EOF means it
+        # closed it or died. Do not outlive it. Raw fd, not sys.stdin (see
+        # ``_iis_milp._portfolio_child``).
+        fd = sys.stdin.fileno()
+        while os.read(fd, 4096):
+            pass
+        os._exit(3)
+
+    threading.Thread(target=_orphan_watch, daemon=True).start()
+    collector = _ChildLogCollector(int(job["log_level"]))
+    root = logging.getLogger("discopt")
+    root.addHandler(collector)
+    if root.level == logging.NOTSET or root.level > collector.level:
+        root.setLevel(collector.level)
+    from discopt import solver_tuning
+
+    before = {k: v for k, v in HEUR_FIRST_STATS.items() if k.startswith("lp_dive:")}
+    try:
+        solver_tuning.set_current(job["tuning"])
+        model = pickle.loads(job["model"])
+        deadline = time.perf_counter() + max(0.0, job["deadline_wall"] - time.time())
+        out = _lp_dive_scoped(
+            model,
+            deadline - time.perf_counter(),
+            deadline,
+            threads=int(job["threads"]),
+            **job["dive_kw"],
+        )
+        counts = {
+            k: v - before.get(k, 0)
+            for k, v in HEUR_FIRST_STATS.items()
+            if k.startswith("lp_dive:") and v - before.get(k, 0)
+        }
+        res: tuple = ("ok", out, counts, collector.records)
+    except Exception:  # noqa: BLE001 - forwarded to the parent, which logs it
+        res = ("error", traceback.format_exc(), {}, collector.records)
+    tmp = job["result_path"] + ".part"
+    with open(tmp, "wb") as fw:
+        pickle.dump(res, fw, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, job["result_path"])
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # No interpreter shutdown: nothing is left to flush, and a library thread still
+    # alive (a solver's pool) must not hold the process open.
+    os._exit(0)
 
 
 class _ProcessLpDive:
-    """The concurrent LP dive in a child process (:func:`_lp_dive_worker_enabled`),
-    with :class:`_ConcurrentLpDive`'s interface.
+    """:func:`discopt.heuristics.lp_dive` on a pickled copy of the model, in a child
+    process (:func:`_lp_dive_process_enabled`); the interface of
+    :class:`_ConcurrentLpDive`.
 
-    The child (``python -m discopt._heur_worker``) gets a pickle of the model and
-    runs :func:`_lp_dive_scoped` with the same settings as the thread does; its point
-    is verified here on the declared model. ``cancel`` kills the child. Use
-    :meth:`launch`, which returns ``None`` when no child can start."""
+    The child gets the parent's ``sys.path`` and checks it imported the parent's
+    discopt; it receives the solve's wall-clock deadline and the ambient
+    :class:`~discopt.solver_tuning.SolverTuning`. ``cancel`` kills it. ``result``
+    waits for it (to its deadline plus :data:`_LP_DIVE_PROCESS_GRACE_S`, then kills
+    it) and re-verifies its point on the declared model. A child that ends without a
+    result is logged at WARNING with its stderr's tail.
+    """
 
-    def __init__(self, model: Model, worker: Any, budget: float, t0: float) -> None:
+    def __init__(self, model: Model, budget: float, blob: bytes, tuning: bytes) -> None:
+        import pickle
+        import subprocess
+        import tempfile
+
         self.model = model
-        self.worker = worker
+        t0 = time.perf_counter()
         self.t0 = t0
         self.deadline = t0 + budget
         self._ledger = _heuristic_ledger.current()
         self._recorded = False
-
-    @classmethod
-    def launch(cls, model: Model, budget: float) -> Optional["_ProcessLpDive"]:
-        from discopt._heur_worker import DiveWorker
-        from discopt.solver_tuning import current as _current_tuning
-
-        t0 = time.perf_counter()
-        wall = time.time() + budget
-        worker = DiveWorker.launch_dive(
-            model, wall, _current_tuning(), _LP_DIVE_CONCURRENT_THREADS, _LP_DIVE_CONCURRENT_KW
+        self._done = False
+        self._tmp = tempfile.mkdtemp(prefix="discopt_lp_dive_")
+        self._result_path = os.path.join(self._tmp, "out.pkl")
+        job_path = os.path.join(self._tmp, "job.pkl")
+        level = logging.getLogger("discopt").getEffectiveLevel()
+        job = dict(
+            model=blob,
+            tuning=pickle.loads(tuning),
+            deadline_wall=time.time() + budget,
+            threads=_LP_DIVE_CONCURRENT_THREADS,
+            dive_kw=dict(_LP_DIVE_CONCURRENT_KW),
+            discopt_dir=_DISCOPT_DIR,
+            result_path=self._result_path,
+            log_level=max(level, logging.INFO) if level != logging.NOTSET else logging.WARNING,
         )
-        LP_DIVE_STATS["worker_started" if worker is not None else "worker_declined"] += 1
-        if worker is None:
-            return None
-        return cls(model, worker, budget, t0)
+        with open(job_path, "wb") as f:
+            pickle.dump(job, f, protocol=pickle.HIGHEST_PROTOCOL)
+        boot = (
+            f"import sys; sys.path[:0] = {list(sys.path)!r}; "
+            "from discopt.solver import _lp_dive_child; _lp_dive_child()"
+        )
+        self._err = open(os.path.join(self._tmp, "err.txt"), "w+b")
+        try:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-c", boot, job_path],
+                stdin=subprocess.PIPE,  # kept open: the child exits on EOF
+                stdout=subprocess.DEVNULL,
+                stderr=self._err,
+            )
+        except BaseException:
+            self._cleanup()
+            raise
+
+    def _cleanup(self) -> None:
+        import shutil
+
+        self._done = True
+        proc = getattr(self, "proc", None)
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            if proc.stdin is not None:
+                proc.stdin.close()
+        if hasattr(self, "_err"):
+            self._err.close()
+        shutil.rmtree(self._tmp, ignore_errors=True)
 
     def _record(self, found: bool) -> None:
+        """As :meth:`_ConcurrentLpDive._record` (#2668)."""
         if self._recorded or self._ledger is None:
             return
         self._recorded = True
@@ -19771,44 +19947,76 @@ class _ProcessLpDive:
             self._ledger.record_counts("lp_dive", found=1)
 
     def cancel(self) -> None:
-        self.worker.kill()
+        if not self._done:
+            self._cleanup()
         self._record(False)
 
-    def result(self, deadline: Optional[float] = None) -> Optional[tuple[np.ndarray, float, str]]:
-        """As :meth:`_ConcurrentLpDive.result`. The child stops itself at its own
-        deadline; it gets a short grace past it to send its answer."""
-        until = self.deadline + 1.0 if deadline is None else min(deadline, self.deadline + 1.0)
-        got = self.worker.wait(until)
-        if not self.worker.done.is_set():
-            self.cancel()
-            LP_DIVE_STATS["stopped_early"] += 1
-            logger.info(
-                "lp_dive (#2770): worker stopped at %.2f s of its %.2f s",
-                time.perf_counter() - self.t0,
-                self.deadline - self.t0,
-            )
-            return None
-        logger.info(
-            "lp_dive (#2770): worker answered in %.2f s of %.2f s (%s)",
-            time.perf_counter() - self.t0,
-            self.deadline - self.t0,
-            self.worker.error or self.worker.info,
-        )
-        self.worker.kill()
-        self._record(got is not None)
-        if got is None:
-            return None
-        from discopt.validation.feasibility import verify_point
+    def _collect(self) -> Optional[tuple[np.ndarray, float, str]]:
+        """The child's ``out`` (it has exited), its logs re-emitted here."""
+        import pickle
 
-        x = np.asarray(got[0], dtype=np.float64)
-        vr = verify_point(self.model, x, with_objective=True)
-        if not vr.ok or vr.objective is None:
+        if self.proc.returncode != 0 or not os.path.exists(self._result_path):
+            self._err.seek(0)
+            tail = self._err.read().decode(errors="replace").strip()[-2000:]
             logger.warning(
-                "lp_dive (#2770): the worker's point failed verify_point on the model (%s)",
-                getattr(vr, "reason", vr),
+                "lp_dive (#2595): the dive process exited without a result (exit code %s):\n%s",
+                self.proc.returncode,
+                tail,
             )
             return None
-        return x, float(vr.objective), "lp_dive"
+        with open(self._result_path, "rb") as f:
+            kind, out, counts, records = pickle.load(f)
+        for name, levelno, msg in records:
+            logging.getLogger(name).log(levelno, "[lp_dive process] %s", msg)
+        for k, v in counts.items():
+            HEUR_FIRST_STATS[k] += v
+        if kind != "ok":
+            logger.warning("lp_dive (#2595): the dive process raised:\n%s", out)
+            return None
+        return cast(Optional[tuple[np.ndarray, float, str]], out)
+
+    def result(self, deadline: Optional[float] = None) -> Optional[tuple[np.ndarray, float, str]]:
+        """As :meth:`_ConcurrentLpDive.result`: wait for the dive and return its
+        re-verified point, or ``None``; a ``deadline`` earlier than the dive's own
+        ends the wait (#2668) and kills the child."""
+        import subprocess
+
+        if self._done:
+            return None
+        early = deadline is not None and deadline < self.deadline
+        until = deadline if early else self.deadline + _LP_DIVE_PROCESS_GRACE_S
+        assert until is not None
+        try:
+            self.proc.wait(timeout=max(0.0, until - time.perf_counter()))
+        except subprocess.TimeoutExpired:
+            self.cancel()
+            if early:
+                LP_DIVE_STATS["stopped_early"] += 1
+                logger.info(
+                    "lp_dive (#2668): stopped at %.2f s of its %.2f s: the "
+                    "heuristics-first phase ended early with no point, and the part "
+                    "of its slot it did not use goes to the search",
+                    time.perf_counter() - self.t0,
+                    self.deadline - self.t0,
+                )
+            else:
+                logger.warning(
+                    "lp_dive (#2595): the dive process ran %.1f s past its deadline and was killed",
+                    _LP_DIVE_PROCESS_GRACE_S,
+                )
+            return None
+        try:
+            out = self._collect()
+        finally:
+            self._cleanup()
+        self._record(out is not None)
+        return _verified_dive_point(self.model, out)
+
+    def __del__(self) -> None:
+        # A solve that neither waited for nor cancelled the dive (it raised past both)
+        # must not leave the child running to its deadline.
+        if not getattr(self, "_done", True):
+            self._cleanup()
 
 
 #: Probe counters of the concurrent dive (#2668): ``stopped_early`` counts dives the
@@ -19840,17 +20048,20 @@ def _lp_dive_wait_deadline(
 
 def _start_concurrent_lp_dive(
     model: Model, time_limit: float, t_solve0: float
-) -> Optional[Union[_ConcurrentLpDive, "_ProcessLpDive"]]:
-    """A :class:`_ConcurrentLpDive` (or, under :func:`_lp_dive_worker_enabled`, a
-    :class:`_ProcessLpDive`) when the LP dive runs, runs beside the phase
+) -> Optional[Union[_ConcurrentLpDive, _ProcessLpDive]]:
+    """A :class:`_ProcessLpDive` (or, under ``DISCOPT_LP_DIVE_PROCESS=0`` or for a
+    model that does not pickle, a :class:`_ConcurrentLpDive`) when the LP dive runs,
+    runs beside the phase
     (:func:`_lp_dive_concurrent_enabled`), the model has integer columns and a
     finite limit leaves it over a second; else ``None`` (the caller then runs
     :func:`_lp_dive_point` after the phase, which re-checks the same gates). A model
     deep enough for the phase's deep-recursion thread runs the dive after the phase
     too: a plain thread has the default stack."""
+    from discopt._lp_dive import check_dive_flags
     from discopt._relax.factorable_reform import _max_expr_node_count
     from discopt.solver_tuning import current as _current_tuning
 
+    check_dive_flags()  # a value it refuses raises here, not in the dive
     if not _lp_dive_concurrent_enabled() or not _current_tuning().heuristic_runs("lp_dive"):
         return None
     if not any(v.var_type.name != "CONTINUOUS" for v in model._variables):
@@ -19862,10 +20073,31 @@ def _start_concurrent_lp_dive(
     budget = float(t_solve0) + window - time.perf_counter()
     if not np.isfinite(budget) or budget <= 1.0:
         return None
-    if _lp_dive_worker_enabled():
-        proc = _ProcessLpDive.launch(model, budget)
-        if proc is not None:
-            return proc  # type: ignore[return-value]
+    if _lp_dive_process_enabled():
+        import pickle
+
+        try:
+            blob = pickle.dumps(model, protocol=pickle.HIGHEST_PROTOCOL)
+            tuning = pickle.dumps(_current_tuning(), protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception as exc:  # noqa: BLE001 - the thread dive needs no pickle
+            logger.info(
+                "lp_dive (#2595): the model or its tuning does not pickle (%s: %s); "
+                "the dive runs in a thread",
+                type(exc).__name__,
+                exc,
+            )
+        else:
+            try:
+                return _ProcessLpDive(
+                    model, float(t_solve0) + window - time.perf_counter(), blob, tuning
+                )
+            except OSError as exc:
+                logger.info(
+                    "lp_dive (#2595): the dive process did not start (%s); the dive "
+                    "runs in a thread",
+                    exc,
+                )
+        budget = float(t_solve0) + window - time.perf_counter()
     return _ConcurrentLpDive(model, budget)
 
 

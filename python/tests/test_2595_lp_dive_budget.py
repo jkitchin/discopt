@@ -238,6 +238,8 @@ def test_concurrent_dive_runs_on_a_clone_and_its_point_is_verified(monkeypatch):
 
     monkeypatch.setattr(heuristics, "lp_dive", spy)
     monkeypatch.setattr(S, "_heur_first_point", lambda *a, **k: None)
+    # The spy sees only an in-process dive (#2595: the default runs it in a child).
+    monkeypatch.setenv("DISCOPT_LP_DIVE_PROCESS", "0")
     monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
     monkeypatch.setenv("DISCOPT_HEUR_LP_DIVE", "on")
     m = _model()
@@ -263,6 +265,8 @@ def test_concurrent_dive_is_cancelled_when_the_phase_finds_a_point(monkeypatch):
         real_cancel(self)
 
     monkeypatch.setattr(S._ConcurrentLpDive, "cancel", spy)
+    # The thread dive's cancel; the process dive's is tested in test_2595_lp_dive_process.
+    monkeypatch.setenv("DISCOPT_LP_DIVE_PROCESS", "0")
     monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
     monkeypatch.setenv("DISCOPT_HEUR_LP_DIVE", "on")
     m = _model()

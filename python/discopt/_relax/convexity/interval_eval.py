@@ -886,6 +886,8 @@ def _eval_function_call(
         return iv.erf(arg)
     if name == "log1p":
         return iv.log1p(arg)
+    if name == "expm1":
+        return iv.expm1(arg)
     if name == "sigmoid":
         return iv.sigmoid(arg)
     if name == "softplus":

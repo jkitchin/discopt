@@ -1341,6 +1341,47 @@ def presolve_spec(
             y[j] = b + sum(a * y[k] for k, a in form.items())
         return y
 
+    def expand_box(lo, hi) -> tuple[np.ndarray, np.ndarray]:
+        """A full-space box enclosing ``expand`` of every point of the reduced box
+        ``[lo, hi]`` (#2773). Kept and fixed columns copy exactly; an aggregated
+        column's range is enclosed in exact rational arithmetic and rounded outward,
+        so the box never under-covers the reduced region (an emptiness proof over it
+        is a proof over the region)."""
+        import math
+        from fractions import Fraction
+
+        lr = np.asarray(lo, dtype=np.float64)
+        hr = np.asarray(hi, dtype=np.float64)
+        if lr.shape[0] < n_red or hr.shape[0] != lr.shape[0]:
+            raise ValueError(f"expand_box needs a box of length >= n_cols={n_red}")
+        extra = lr.shape[0] - n_red
+        L = np.zeros(n + extra, dtype=np.float64)
+        H = np.zeros(n + extra, dtype=np.float64)
+        L[keep] = lr[:n_red]
+        H[keep] = hr[:n_red]
+        L[n:] = lr[n_red:]
+        H[n:] = hr[n_red:]
+        L[fixed_idx] = fixed_val
+        H[fixed_idx] = fixed_val
+        for j, form, b in reversed(elim):
+            terms = [(a, L[k], H[k]) for k, a in form.items() if a != 0.0]
+            if not math.isfinite(b) or any(
+                not (math.isfinite(a) and math.isfinite(lk) and math.isfinite(hk))
+                for a, lk, hk in terms
+            ):
+                L[j], H[j] = -np.inf, np.inf
+                continue
+            s_lo = s_hi = Fraction(b)
+            for a, lk, hk in terms:
+                fa = Fraction(a)
+                p, q = fa * Fraction(lk), fa * Fraction(hk)
+                s_lo += min(p, q)
+                s_hi += max(p, q)
+            lo_f, hi_f = float(s_lo), float(s_hi)
+            L[j] = lo_f if Fraction(lo_f) <= s_lo else math.nextafter(lo_f, -math.inf)
+            H[j] = hi_f if Fraction(hi_f) >= s_hi else math.nextafter(hi_f, math.inf)
+        return L, H
+
     def compress(x) -> np.ndarray:
         y = np.asarray(x, dtype=np.float64)
         return np.concatenate([y[keep], y[n:]])
@@ -1354,6 +1395,7 @@ def presolve_spec(
         eliminated=dead,
         keep=keep,
         compress=compress,
+        expand_box=expand_box,
         n_cols_before=n,
         n_cols_after=n_red,
         n_rows_before=len(spec["fixed_rhs"]),

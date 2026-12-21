@@ -155,6 +155,7 @@ def _sq(u: Expression) -> Expression:
 
 _FUNC_DERIV = {
     "exp": lambda u: FunctionCall("exp", u),
+    "expm1": lambda u: FunctionCall("exp", u),
     "log": lambda u: _div(_const(1.0), u),
     "log2": lambda u: _div(_const(1.0), _mul(u, _const(math.log(2.0)))),
     "log10": lambda u: _div(_const(1.0), _mul(u, _const(math.log(10.0)))),

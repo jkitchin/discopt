@@ -731,6 +731,8 @@ def _uni_root_ok(
         # the aux open until a node box makes the base finite.
         return pole
     eps = 1e-9 * (1.0 + max(abs(t_lo), abs(t_hi)))
+    if atom == 12:  # expm1: exp's range and curvature, shifted by a constant
+        atom = 1
     if atom in (1, 6) and _exp_range_enabled():
         # ``DISCOPT_KERNEL_EXP_RANGE``: the value at ``t_hi`` a decade under the cold
         # build's ``_BIG`` (1e19). Both engines drop a row whose payload reaches
@@ -827,6 +829,7 @@ _ATOM_NAMES = {
     9: "xlogx",
     10: "abs",
     11: "tanh",
+    12: "expm1",
 }
 
 

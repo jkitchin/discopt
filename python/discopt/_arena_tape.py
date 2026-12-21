@@ -67,7 +67,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from discopt._nl_expr_compiler import _FLATTEN_MIN_TERMS, _pow, _sqrt
+from discopt._nl_expr_compiler import _FLATTEN_MIN_TERMS, _expm1, _pow, _sqrt
 from discopt.export._common import has_builder_only_constraint_rows
 
 # Opcodes -- must track `crates/discopt-python/src/expr_bindings.rs::tape_program`.
@@ -100,6 +100,8 @@ OP_FUNC_BASE = 20
 _FUNC_LOG2 = 2
 #: ``Sqrt`` is lowered through ``_nl_expr_compiler._sqrt``, not the bare method.
 _FUNC_SQRT = 4
+#: ``Expm1`` has no tape opcode: lowered through ``_nl_expr_compiler._expm1`` (#2780).
+_FUNC_EXPM1 = 23
 
 _FUNC_METHOD = {
     0: "exp",
@@ -526,6 +528,9 @@ def _lower_node(prog: _Program, i: int, chains: _Chains, cache: list, E: Any) ->
                 cache[i] = E.sqrt(arg)
             else:
                 cache[i] = _sqrt(E, arg)
+            return
+        if fidx == _FUNC_EXPM1:
+            cache[i] = _expm1(E, arg)
             return
         method = _FUNC_METHOD.get(fidx)
         if method is None:

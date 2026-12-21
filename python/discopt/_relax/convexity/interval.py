@@ -88,6 +88,7 @@ ATOM_ULPS: dict[str, float] = {
     "log1p": 0.0,
     "atan": 0.0,
     "asin": 0.0,
+    "expm1": LIB_ULPS,
     "sinh": LIB_ULPS,
     "cosh": LIB_ULPS,
     "acos": LIB_ULPS,
@@ -884,6 +885,12 @@ def log1p(x: Interval) -> Interval:
     return _monotonic_nondec_safe(x, np.log1p, ATOM_ULPS["log1p"])
 
 
+def expm1(x: Interval) -> Interval:
+    """``expm1`` is nondecreasing on all of R; image in ``(-1, ∞)``."""
+    out = _monotonic_nondec(x, np.expm1, ATOM_ULPS["expm1"])
+    return Interval(np.maximum(out.lo, -1.0), out.hi)
+
+
 def sigmoid(x: Interval) -> Interval:
     """``sigmoid`` is nondecreasing on all of R; image in ``(0, 1)``."""
     from scipy.special import expit as _expit
@@ -938,6 +945,7 @@ __all__ = [
     "atanh",
     "erf",
     "log1p",
+    "expm1",
     "sigmoid",
     "softplus",
 ]

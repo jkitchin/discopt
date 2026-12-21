@@ -59,6 +59,7 @@ UNARY_FUNCS = (
     "entropy",
     "erf",
     "exp",
+    "expm1",
     "log",
     "log10",
     "log1p",

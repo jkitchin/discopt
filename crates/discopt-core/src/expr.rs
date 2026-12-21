@@ -98,6 +98,9 @@ pub enum MathFunc {
     Erf,
     /// Natural log of one plus the argument (`log1p(x) = ln(1 + x)`).
     Log1p,
+    /// Exponential minus one (`expm1(x) = e^x - 1`), without the cancellation
+    /// near `x = 0` that `exp(x) - 1` suffers (#2780).
+    Expm1,
     /// Logistic sigmoid (`sigmoid(x) = 1 / (1 + e^{-x})`).
     Sigmoid,
     /// Softplus (`softplus(x) = ln(1 + e^x)`).
@@ -136,6 +139,18 @@ pub fn xlogx(x: f64) -> f64 {
         f64::NAN
     } else {
         x * x.max(XLOG_FLOOR).ln()
+    }
+}
+
+/// Logistic `1 / (1 + e^{-x})`, accurate in both tails. `0.5 + 0.5*tanh(x/2)`
+/// cancels for `x < 0`: it returned exactly 0 at `x = -40`, where the value is
+/// 4.2e-18 (#2780). The negative side is `e^x / (1 + e^x)`, as on the AD tape.
+pub fn sigmoid(x: f64) -> f64 {
+    if x < 0.0 {
+        let t = x.exp();
+        t / (1.0 + t)
+    } else {
+        0.5 + 0.5 * (0.5 * x).tanh()
     }
 }
 
@@ -1870,6 +1885,7 @@ impl ExprArena {
                     | MathFunc::Atanh
                     | MathFunc::Erf
                     | MathFunc::Log1p
+                    | MathFunc::Expm1
                     | MathFunc::Sigmoid
                     | MathFunc::Softplus
                     | MathFunc::Entropy
@@ -2040,8 +2056,8 @@ impl ExprArena {
                     MathFunc::Atanh => libm::atanh(a0), // std cancels near -1
                     MathFunc::Erf => libm::erf(a0),
                     MathFunc::Log1p => a0.ln_1p(),
-                    // Numerically stable logistic: 0.5 + 0.5*tanh(x/2).
-                    MathFunc::Sigmoid => 0.5 + 0.5 * (0.5 * a0).tanh(),
+                    MathFunc::Expm1 => a0.exp_m1(),
+                    MathFunc::Sigmoid => sigmoid(a0),
                     // Numerically stable softplus: max(x,0) + ln(1 + e^{-|x|}).
                     MathFunc::Softplus => a0.max(0.0) + (-a0.abs()).exp().ln_1p(),
                     MathFunc::Entropy => xlogx(a0),
@@ -2527,8 +2543,8 @@ impl ModelRepr {
                     MathFunc::Atanh => libm::atanh(a0), // std cancels near -1
                     MathFunc::Erf => libm::erf(a0),
                     MathFunc::Log1p => a0.ln_1p(),
-                    // Numerically stable logistic: 0.5 + 0.5*tanh(x/2).
-                    MathFunc::Sigmoid => 0.5 + 0.5 * (0.5 * a0).tanh(),
+                    MathFunc::Expm1 => a0.exp_m1(),
+                    MathFunc::Sigmoid => sigmoid(a0),
                     // Numerically stable softplus: max(x,0) + ln(1 + e^{-|x|}).
                     MathFunc::Softplus => a0.max(0.0) + (-a0.abs()).exp().ln_1p(),
                     MathFunc::Entropy => xlogx(a0),

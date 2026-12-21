@@ -306,6 +306,8 @@ def _function(node: FunctionCall, box: dict, cache: dict) -> tuple[Interval, dic
 def _func_value(name: str, u: Interval) -> Interval:
     if name == "exp":
         return iv.exp(u)
+    if name == "expm1":
+        return iv.expm1(u)
     if name == "log":
         return _log_or_abstain(u)
     if name == "log2":
@@ -355,7 +357,7 @@ def _inverse_trig_value(name: str, u: Interval) -> Interval:
 def _func_deriv(name: str, u: Interval) -> Interval:
     """Interval enclosure of ``g'(u)`` for a named unary atom ``g``."""
     one = Interval.point(1.0)
-    if name == "exp":
+    if name in ("exp", "expm1"):
         return iv.exp(u)
     if name == "log":
         return one / _positive(u)

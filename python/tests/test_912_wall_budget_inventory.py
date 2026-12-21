@@ -462,6 +462,12 @@ def _scan_carved_slice() -> frozenset[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # #2595: the dive's primal-only OBBT presolve gets a quarter of the OBBT round's
+    # time left. All-or-nothing: past it the presolve returns None and the round
+    # probes the unreduced LP, with the same column minima and maxima, so the slice
+    # decides when the presolve gives up, not what the round computes. The dive is
+    # not armed under ``deterministic``.
+    ("_lp_dive.py", "0.25 * max(0.0, deadline - time.perf_counter())", "contract"),
     # #2491: ``propagate_box``'s millisecond limit from a deadline -- a unit
     # conversion of the caller's own deadline.
     ("_lp_dive.py", "(deadline - time.perf_counter()) * 1000.0", "measurement"),
@@ -1052,6 +1058,18 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "residual",
     ),
     (
+        # #2721: when that phase is not armed (no ``highspy``, or the phase opted out),
+        # ``DISCOPT_LP_NLP_BB_LATE_RESTART_GATE`` stops the lazy master's #2223
+        # restarts at the check-in where the armed phase would have fired, the first
+        # after 20% of ``time_limit``. A residual for the same reason as the trigger it
+        # mirrors: the alternative node trigger runs at 150-900 nodes/s across the
+        # population. Off
+        # under ``deterministic``, where restarts stay capped by count only.
+        "solvers/oa.py",
+        "if time.perf_counter() - t_start >= _HIGHS_PRIMAL_PHASE_TRIGGER_SHARE * gate_limit:",
+        "residual",
+    ),
+    (
         # #2470: the same phase's stop: the HiGHS lazy master is abandoned (no #1634
         # cross-solve) once its budget is spent. Off under ``deterministic``.
         "solvers/oa.py",
@@ -1163,6 +1181,24 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     (
         "_lp_dive.py",
         "time.perf_counter() + refute_share * max(left, 0.0),",
+        "contract",
+    ),
+    # #2595: the dive's primal-only OBBT presolve stops at a quarter of the OBBT
+    # round's time left (its slice is recorded in ``KNOWN_SLICES``). It is
+    # all-or-nothing: past that deadline it returns None and the round probes the
+    # unreduced LP, whose column minima and maxima are the same. "When to stop", not
+    # how much it reduces; the dive is not armed under ``deterministic``.
+    (
+        "_lp_dive.py",
+        "budget = time.perf_counter() + 0.25 * max(0.0, deadline - time.perf_counter())",
+        "contract",
+    ),
+    # #2595: the process dive's child receives the dive's deadline as ``time.time()``
+    # (perf_counter origins differ between processes) and turns it back into a
+    # ``perf_counter`` deadline, as ``_heur_worker`` does above: when the child stops.
+    (
+        "solver.py",
+        'deadline = time.perf_counter() + max(0.0, job["deadline_wall"] - time.time())',
         "contract",
     ),
     # ``oa_rounding``: each round's MILP stops at 0.4 of the heuristic's time left,
@@ -1493,8 +1529,12 @@ def test_residual_count_is_visible():
     # rows are count-capped; the share only stops an LP too slow to finish in time
     # (faclay), and under ``deterministic`` it gives way to the role-1 wall
     # (``_role2_deadline``); see its KNOWN entry.
-    assert len(residual) == 33, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 33). "
+    # 33 -> 34: the #2721 late-restart gate (``DISCOPT_LP_NLP_BB_LATE_RESTART_GATE``),
+    # the #2470 phase's trigger without the phase: it closes the lazy master's #2223
+    # restarts where the phase would have. Off under ``deterministic``; see its KNOWN
+    # entry.
+    assert len(residual) == 34, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 34). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
