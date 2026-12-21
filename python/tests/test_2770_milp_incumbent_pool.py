@@ -210,3 +210,54 @@ def test_batched_search_records_its_incumbents():
         _check_pool(kw, res)
         sizes.append(len(res.solution_pool))
     assert max(sizes) >= 2, sizes
+
+
+# --- the consumer: DISCOPT_ROUNDING_INCUMBENT_POOL in linear_rounding (#2770) ---
+
+
+def _row_model():
+    """y integer in [0, 4]; the nonlinear row y**2 <= 4 holds at y <= 2 only."""
+    import discopt.modeling as dm
+
+    m = dm.Model("pool_consumer")
+    y = m.integer("y", lb=0, ub=4)
+    x = m.continuous("x", lb=0, ub=1)
+    m.subject_to(y * y <= 4)
+    m.subject_to(y + x >= 0)
+    m.minimize(x - y)
+    return m
+
+
+@pytest.mark.parametrize("flag", ["1", "0"])
+def test_linear_rounding_takes_an_earlier_incumbent_that_meets_the_rows(monkeypatch, flag):
+    """The MILP's last point (y = 4) breaks the nonlinear row; its earlier incumbent
+    (y = 1) meets it. ON: the heuristic returns a point from the pool; OFF: none."""
+    import numpy as np
+    from discopt._relax import primal_heuristics as ph
+
+    monkeypatch.setenv("DISCOPT_ROUNDING_INCUMBENT_POOL", flag)
+    calls = []
+
+    def fake_milp(model, ref, int_mask, deadline, *a, pool_out=None, **k):
+        calls.append(pool_out is not None)
+        if pool_out is not None and ph.rounding_incumbent_pool_enabled():
+            pool_out.append(np.array([1.0, 0.0]))
+        return np.array([4.0, 0.0])
+
+    monkeypatch.setattr(ph, "_linear_rounding_milp", fake_milp)
+    monkeypatch.setattr(ph, "subnlp", lambda *a, **k: None)
+    st: dict = {}
+    got = ph.linear_rounding(_row_model(), np.array([3.6, 0.0]), stats=st)
+    assert calls == [True]
+    if flag == "1":
+        assert got is not None and st.get("milp_pool_feasible") == 0, st
+        assert float(got[0][0]) == 1.0
+    else:
+        assert got is None and "milp_pool_feasible" not in st, st
+
+
+def test_rounding_pool_flag_default_off(monkeypatch):
+    from discopt._relax import primal_heuristics as ph
+
+    monkeypatch.delenv("DISCOPT_ROUNDING_INCUMBENT_POOL", raising=False)
+    assert ph.rounding_incumbent_pool_enabled() is False

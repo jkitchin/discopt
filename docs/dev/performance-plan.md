@@ -26376,3 +26376,8 @@ point (the integers fixed, the continuous columns cannot move the row). Killed: 
 rounding MILP with the quadratic row as lazy first-order cuts (0 of 8), and the solve's own
 binary-multilinear MILP standalone (no point in 15 s). The lever built for it is an
 incumbent pool from the Rust MILP, checked point by point by the rounding heuristics.
+Measured on `477a706` in 30 s solves, interleaved, load 0.7-1.3: with
+`DISCOPT_ROUNDING_INCUMBENT_POOL=1` `linear_rounding` finds pedigree_ex1058's point
+(-18985.23) in 3 of 3 solves, in its first slot (1.5 s of a 3.5 s cap), against 0 of 3
+off. The three ON solves ended at 31.6, 30.8 and 31.8 s: the tree that follows the
+point overran the limit, the section 192.13 overrun class, not the heuristic.
