@@ -3256,6 +3256,27 @@ impl<'a> Simplex<'a> {
             crate::profile::incr(crate::profile::Ctr::UnboundedRejectRowResidual);
             return false;
         }
+        // #2747: an entry at or below the ray's roundoff floor, `ε·max|d|`, is FTRAN
+        // noise, not a coordinate of the direction (the #1597 rescue below draws the
+        // same line for `α`). Left in, it fails the *relative* row test whenever it is
+        // the only term in its row: measured on `gas11` (HiGHS `check/instances`,
+        // unbounded), max|d| = 82.7, so the floor is 1.8e-14, and a free column
+        // carried d_j = -1.07e-14 alone in its row, a relative residual of 1. The ray
+        // was refused, the LP ended `Numerical`, and the dense and feral retries
+        // re-ran the whole solve four times per entry (3,456 phase-1 pivots instead
+        // of 846). Zeroing them is not a relaxation of the certificate: the vector
+        // checked below, and exported as the ray, is the cleaned one, and every
+        // remaining condition (`A d = 0` relative to each row's accumulation,
+        // `cᵀd < 0`, recession) is checked on it unchanged. The floor scales with
+        // the ray, so a ray's acceptance still does not depend on its length.
+        let dmax = d.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        let roundoff = f64::EPSILON * dmax;
+        for v in d.iter_mut() {
+            if *v != 0.0 && v.abs() <= roundoff {
+                *v = 0.0;
+                crate::profile::incr(crate::profile::Ctr::UnboundedRayRoundoffZeroed);
+            }
+        }
         // Recession first, and exactly (#1597 review): a coordinate that moves
         // against a finite bound — by any amount — is not a recession direction.
         // The ratio test ignores `|α_i| <= tol`, so a basic column with a finite
@@ -6022,6 +6043,45 @@ mod tests {
             &[1.0, 1.0 + 1e-3, 1e-3],
         );
         assert!(!ok2, "a direction leaving a finite box was certified");
+    }
+
+    /// #2747, the shape of `gas11`'s refused ray: an FTRAN roundoff entry on a free
+    /// column that is the only term in its row. Two rows, `x0 - x1 = 0` and
+    /// `0.25·x2 + x3 = 0`, all columns free, min -x0: unbounded along (1, 1, 0, 0).
+    /// The direction carries d2 = -1.07e-14 against max|d| = 82.7 (roundoff floor
+    /// `ε·82.7` = 1.8e-14), alone in row 1, a relative residual of 1. Before #2747 the
+    /// certificate refused it and the LP ended `Numerical`; the entry is noise, so
+    /// it is zeroed, the ray certifies, and the exported ray is the cleaned one.
+    #[test]
+    fn roundoff_entry_alone_in_its_row_does_not_refuse_a_ray() {
+        let a = [1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.25, 1.0];
+        let c = [-1.0, 0.0, 0.0, 0.0];
+        let l = [-CERT_INF; 4];
+        let u = [CERT_INF; 4];
+        let check = |d: &[f64]| {
+            let cols = SparseCols::from_dense(&a, 2, 4);
+            let opts = SimplexOptions::default();
+            let b = [0.0, 0.0];
+            let mut sx = Simplex::new_from_cols(cols, 2, 4, &c, &l, &u, &b, &opts);
+            sx.basis = vec![1, 3];
+            let mut dd = d.to_vec();
+            let ok = sx.ray_certifies_unbounded(&mut dd, &c, &[0.0, 0.0]);
+            (ok, dd)
+        };
+        let (ok, d) = check(&[82.7, 82.7, -1.0658141036401503e-14, 0.0]);
+        assert!(ok, "a genuine ray was refused over a roundoff entry");
+        assert_eq!(
+            d[2], 0.0,
+            "the roundoff entry must be zeroed in the exported ray"
+        );
+        assert_eq!(d[0], 82.7);
+        // The floor scales with the ray: the same entry on a ray of length ~1 is 50x
+        // above ε·max|d|, is kept, and is load-bearing in its row, so it is refused.
+        let (ok, _) = check(&[1.0, 1.0, -1.0658141036401503e-14, 0.0]);
+        assert!(
+            !ok,
+            "an entry above the roundoff floor was treated as noise"
+        );
     }
 
     #[test]

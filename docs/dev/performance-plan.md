@@ -25262,3 +25262,63 @@ What it does not reach: transswitch0039r (0 of 2 in both arms; the prototype's g
 also needed the LP dive in a process), and the instances whose phase starts 5-10 s into
 the solve and never gets a second pass (gams02, sjup2, the nd_netgen pair,
 pooling_sppc3tp).
+
+## 187. #2747: gas11's slowdown under the clock was a refused unbounded ray (2026-12-21)
+
+**The issue's reading, checked.** #2747 reported gas11 (HiGHS `check/instances`,
+unbounded) at 3,456 phase-1 pivots and 68 refactorizations under
+`DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` against 846 and 20 without, with 8 FT-update failures
+and 32 `RefacCap` refactorizations that the clock should not produce. Its hypothesis was
+that the FT failures, or a loop mixing the interval and the clock, land the primal on a
+worse basis. Falsified: a per-solve trace (`main` at `af6baf4`, Rust engine) shows the
+first solve's phase 1 takes the *same* path length under the clock (5 clock
+refactorizations, no FT failure). What multiplies the totals is that the solve is run
+eight times. Phase 2 reached a ray at pivot 542 that `ray_certifies_unbounded` refused,
+found no #1597 rescue row, and exited `Numerical`. The dense retry re-ran it (same path,
+same refusal), and the feral `engine_retry` re-ran it twice more on feral, which keeps the
+fixed interval: those runs are the `RefacCap` 32 and the FT failures. The solver's second
+LP entry repeated all four. Without the clock the same refusal happened at pivot 552, but
+a sub-`tol` rescue pivot tripped the pivot-trouble check, which refactorized, and the ray
+then certified: the fixed interval was lucky, not right.
+
+**A second hypothesis, also falsified.** HiGHS declares primal unboundedness only from
+fresh data (`kRebuildReasonPossiblyPrimalUnbounded`, `HEkkPrimal::solvePhase2`), so the
+first candidate was "refactorize before trusting or rescuing a ray found on an updated
+factor". Prototyped: it fired 8 times and the ray was refused again on every fresh
+factor. Not shipped.
+
+**The cause.** The refused rays carried FTRAN roundoff on free columns: with
+max|d| = 82.7, entries of -1.07e-14, 2.4e-15 and 2.7e-17, each the only term in its row.
+The row test is relative to the row's own accumulation, so each read as a relative
+residual of 1. They are under `ε·max|d|` = 1.8e-14, the floor the #1597 rescue already
+treats as not real.
+
+**The change.** `ray_certifies_unbounded` zeroes ray entries at or below `ε·max|d|` before
+its checks, and every check then runs on the cleaned vector, which is also the ray
+exported. Not a looser certificate: the floor scales with the ray, and the vector that
+passes is the one returned. No flag: it only turns a refusal into a certified verdict.
+New counter `UnboundedRayRoundoffZeroed`.
+
+**Measurements (fresh process per solve).**
+
+- gas11, 9 interleaved reps, load ~1.9: main 0.192 s median, fix 0.117 s (sd 0.005),
+  HiGHS route 0.117 s (sd 0.014). The fix's profile: 808 phase-1 pivots, 12
+  refactorizations, 0 retries, 0 FT failures.
+- `lp_milp_panel.py run --panel L --panel M --panel INF --arms R,H --rounds 3
+  --time-limit 20`, main then fix (sequential): 390 comparisons each, `incorrect_count`
+  0 in both; R status, nodes and objective identical on all 65 instances; certified
+  192 = 192; R wall geomean fix/main 1.013 (sd log 0.072; the untouched H arm moved
+  +1.6% in total, so that is load); gas11 R 0.179 -> 0.112 s (H 0.102).
+- Neutrality probe (`DISCOPT_PROFILE=1`, Rust engine, 20 s): the zeroing never fired on
+  MIPLIB-38, so those solves are unchanged by construction. On the 74-instance MINLP
+  corpus it fired on prolog and wallfix. A/B, 3 interleaved reps each: prolog went from 24
+  refused rays and 24 `Numerical` LP verdicts per solve to 0, with status, objective and
+  nodes identical. wallfix's counters are identical in both arms, and its nodes vary
+  within the same time-limit spread (2,021-2,267 main, 2,057-2,303 fix).
+
+**What remains.** gas11 on the R route is back under its pre-#2705 time (0.115 s), but the
+panel still has it ~10 ms over the HiGHS route. That gap predates #2705 and has a
+different cause. The Rust route's simplex work is ~20 ms: a 402-pivot dual attempt that
+ends dual-infeasible, then the primal from the slack start with full pricing (`PriceSweep`
+6 ms). Raw HiGHS takes 11.6 ms (551 iterations). The rest of each arm's ~0.1 s is shared
+Python overhead.

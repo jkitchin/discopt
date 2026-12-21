@@ -956,6 +956,9 @@ counters!(
     UnboundedRejectRowResidual,
     UnboundedRejectObjective,
     UnboundedRejectBox,
+    // #2747: ray entries at or below the ray's roundoff floor (`ε·max|d|`) zeroed
+    // before the `A d = 0` check (`ray_certifies_unbounded`).
+    UnboundedRayRoundoffZeroed,
     // #1597: an uncertified ray resolved by the exact ratio test — a basic column
     // moving toward a finite bound at a sub-`tol` rate is taken as the blocker and
     // pivoted on, instead of refusing the LP as `Numerical`.
