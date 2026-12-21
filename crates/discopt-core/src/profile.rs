@@ -970,6 +970,12 @@ counters!(
     UnboundedRejectRowResidual,
     UnboundedRejectObjective,
     UnboundedRejectBox,
+    // #2747: ray entries at or below the ray's roundoff floor (`ε·max|d|`) zeroed
+    // before the `A d = 0` check (`ray_certifies_unbounded`).
+    UnboundedRayRoundoffZeroed,
+    // #2747: `cold_dual_csc` kept an `Unbounded` verdict whose ray certified on the
+    // original data, instead of handing the LP back for a cold primal re-solve.
+    ColdDualUnboundedKept,
     // #1597: an uncertified ray resolved by the exact ratio test — a basic column
     // moving toward a finite bound at a sub-`tol` rate is taken as the blocker and
     // pivoted on, instead of refusing the LP as `Numerical`.
@@ -1125,6 +1131,9 @@ counters!(
     // ... and of those, solves whose certificate was then withdrawn because the
     // search ended without an incumbent at or below the cutoff (#2598 review).
     MilpNoiseRelaxCutoffWithdrawn,
+    // ... and of those, solves re-run without the cutoff box after a search that ran
+    // to completion (#2749 follow-up): the optimum may lie above the cutoff.
+    MilpNoiseRelaxCutoffRetry,
     MilpBoundContradictedDecert,
     // `DISCOPT_MILP_ROW_SIDE_ROUND` (default ON): row sides tightened to an integer at the root
     // because every column of the row is integer with an integral coefficient

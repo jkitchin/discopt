@@ -6,7 +6,7 @@ allowed until the first check-in after the route has run
 ``_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE`` of its budget. That is the check-in at which the
 armed phase fires and switches restarts off on the default path. Measured with
 ``highspy`` blocked, ``squfl030-100persp`` and ``batchs121208m`` certified only with this
-gate (performance-plan section 188).
+gate (performance-plan section 189).
 """
 
 from __future__ import annotations
@@ -95,7 +95,7 @@ def test_gate_stops_restarts_after_the_trigger_share(monkeypatch):
 
 @pytest.mark.smoke
 def test_gate_is_on_by_default(monkeypatch):
-    # Graduated on its section 5 panel (performance-plan section 188).
+    # Graduated on its section 5 panel (performance-plan section 189).
     _res, seen, after = _route_hooks(monkeypatch, gate=None, phase="0", share=0.0)
     assert seen[0] is True
     assert after, "the lazy master made no check-in (rule 6)"

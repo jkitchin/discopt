@@ -143,6 +143,7 @@ from typing import Any, List, Optional, Tuple, Union
 import numpy as np
 import scipy.sparse as sp
 
+from discopt import _timing
 from discopt._relax.convexity import eigenvalue as _eig
 from discopt._relax.convexity.eigenvalue import exact_psd as _exact_psd  # noqa: F401 (re-export)
 from discopt._relax.convexity.eigenvalue import psd_certified
@@ -825,27 +826,30 @@ def _solve(
 
     def _run(tol_eng, warm, budget):
         try:
-            return _pounce_solve_qp(
-                P=P_eng,
-                c=c_eng,
-                A=A,
-                b=b,
-                G=G,
-                h=h,
-                lb=lb_eng,
-                ub=ub_eng,
-                tol=tol_eng,
-                max_iter=opts.get("max_iter"),
-                time_limit=budget,
-                collect_iterates=print_level > 0 or solve_report,
-                method="ipm",
-                tau=opts.get("tau"),
-                tau_max=opts.get("tau_max"),
-                # #1615 B-01b: a primal start seeds the IPM; it does not change the
-                # solution (the objective scale touches only the duals, not ``x``).
-                warm_start=warm,
-                **engine_kw,
-            )
+            # #2750: native POUNCE time; without the charge the whole IPM solve
+            # was reported as ``python_time`` with ``rust_time = pounce_time = 0``.
+            with _timing.charge("pounce"):
+                return _pounce_solve_qp(
+                    P=P_eng,
+                    c=c_eng,
+                    A=A,
+                    b=b,
+                    G=G,
+                    h=h,
+                    lb=lb_eng,
+                    ub=ub_eng,
+                    tol=tol_eng,
+                    max_iter=opts.get("max_iter"),
+                    time_limit=budget,
+                    collect_iterates=print_level > 0 or solve_report,
+                    method="ipm",
+                    tau=opts.get("tau"),
+                    tau_max=opts.get("tau_max"),
+                    # #1615 B-01b: a primal start seeds the IPM; it does not change the
+                    # solution (the objective scale touches only the duals, not ``x``).
+                    warm_start=warm,
+                    **engine_kw,
+                )
         except ValueError as exc:
             # POUNCE's PSD guard: the convex engine refuses an indefinite P before
             # iterating. Re-raised as a distinct type so the route can tell it from

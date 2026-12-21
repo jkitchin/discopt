@@ -94,7 +94,7 @@ def test_gams_reports_a_decertified_gap_stop_as_terminated():
 )
 def test_cstr_certifies_on_the_repaired_incumbent(name, objective):
     """At ``optcr=1e-5``. This test ran at 1e-6 until the kernel's tolerance-robust
-    Farkas verdict applied below the root (performance-plan section 189): a 1e-6
+    Farkas verdict applied below the root (performance-plan section 190): a 1e-6
     certificate at 3.008872066 on the hull model is false, since a point at
     3.0088622196 passes ``verify_point`` (found by the kernel once no node empty only
     within tolerance is fathomed). The bound sound for every accepted point cannot

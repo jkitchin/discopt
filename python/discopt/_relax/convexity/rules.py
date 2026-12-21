@@ -68,6 +68,7 @@ from typing import Any, Optional, TypeVar, cast
 
 import numpy as np
 
+from discopt import _timing
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -1922,10 +1923,34 @@ class ConvexityBudgetExceeded(Exception):
 # common (shallow) case keeps running inline with the default limit.
 _DEEP_RECURSION_SIZE_GATE = 700
 _DEEP_RECURSION_LIMIT_CAP = 200_000
-# 512 MiB: large enough for the deepest MINLPLib expression graphs that drive the
-# headroom path (issue #271's whole-solve walk can need a recursion limit of a few
-# hundred thousand frames; 256 MiB grazed the C-stack ceiling at that depth).
-_DEEP_RECURSION_STACK_BYTES = 512 * 1024 * 1024
+# The worker's stack is sized from the depth it must carry (#2750 follow-up). It was a
+# fixed 512 MiB, an address-space reservation on every deep solve: under ``ulimit -v
+# 1000000`` a 100k x 200 LP that needs 0.5 GB aborted the process in glibc ("cannot
+# allocate memory for thread-local data"). Measured on CPython 3.12 and 3.13, what the
+# stack carries is native recursion: Python-to-Python calls use no C stack, and calls
+# through C (``lru_cache``, dunder slots, ``map``) are capped by CPython's own counter,
+# which raises ``RecursionError`` on an 8 MiB stack as on a 512 MiB one. Rust walkers
+# recurse one frame per expression node with no guard; the largest measured was root
+# FBBT at ~88 bytes a node (13.8 MiB on a 160,003-node chain). The rule below gives
+# 1 KiB a node (128 bytes per frame of a whole-solve ``depth_need`` of 8 a node),
+# never less than 32 MiB and never more than the old 512 MiB.
+_DEEP_RECURSION_STACK_BYTES = 512 * 1024 * 1024  # ceiling: the old fixed size
+_DEEP_RECURSION_STACK_FLOOR = 32 * 1024 * 1024
+_DEEP_STACK_BYTES_PER_NODE = 1024
+_DEEP_STACK_BYTES_PER_FRAME = 128
+
+
+def _deep_recursion_stack_bytes(depth_need: int, nodes: int | None = None) -> int:
+    """Stack size for a deep-recursion worker: ``_DEEP_STACK_BYTES_PER_NODE`` per
+    expression node when the caller knows the depth in nodes, else
+    ``_DEEP_STACK_BYTES_PER_FRAME`` per frame of ``depth_need``; clamped to
+    ``[_DEEP_RECURSION_STACK_FLOOR, _DEEP_RECURSION_STACK_BYTES]``."""
+    want = (
+        _DEEP_STACK_BYTES_PER_NODE * nodes
+        if nodes is not None
+        else _DEEP_STACK_BYTES_PER_FRAME * depth_need
+    )
+    return int(min(max(want, _DEEP_RECURSION_STACK_FLOOR), _DEEP_RECURSION_STACK_BYTES))
 
 
 def _recursion_headroom_need(model: Model) -> int:
@@ -1946,7 +1971,9 @@ def _recursion_headroom_need(model: Model) -> int:
     return min(2000 + 60 * size, _DEEP_RECURSION_LIMIT_CAP)
 
 
-def _run_with_deep_recursion(fn: Callable[[], _T], *, depth_need: int) -> _T:
+def _run_with_deep_recursion(
+    fn: Callable[[], _T], *, depth_need: int, nodes: int | None = None
+) -> _T:
     """Run ``fn`` with an enlarged recursion limit + C stack when ``fn`` may recurse
     deeper than the default limit allows.
 
@@ -1954,6 +1981,8 @@ def _run_with_deep_recursion(fn: Callable[[], _T], *, depth_need: int) -> _T:
     thread overhead). Otherwise it runs on a worker thread with a large stack so a
     raised Python recursion limit cannot overflow the C stack and crash the
     process. The recursion limit is restored afterward; exceptions propagate.
+    ``nodes``, when given, is the deepest expression's node count, which sizes the
+    stack (:func:`_deep_recursion_stack_bytes`); otherwise ``depth_need`` does.
 
     Where the platform refuses the large stack *or refuses the thread itself*,
     ``fn`` runs inline under the raised limit instead. The second case is a
@@ -1985,11 +2014,16 @@ def _run_with_deep_recursion(fn: Callable[[], _T], *, depth_need: int) -> _T:
     def _worker() -> None:
         old = sys.getrecursionlimit()
         sys.setrecursionlimit(depth_need)
+        # #2750: the boundary-time totals are thread-local, so the native time
+        # ``fn`` spends here must be carried back, or the caller's profile
+        # reports it as Python.
+        before = _timing.snapshot()
         try:
             box["value"] = caller_ctx.run(fn)
         except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
             box["error"] = exc
         finally:
+            box["timing"] = _timing.since(before)
             sys.setrecursionlimit(old)
 
     def _inline() -> _T:
@@ -2004,7 +2038,7 @@ def _run_with_deep_recursion(fn: Callable[[], _T], *, depth_need: int) -> _T:
 
     old_stack = threading.stack_size()
     try:
-        threading.stack_size(_DEEP_RECURSION_STACK_BYTES)
+        threading.stack_size(_deep_recursion_stack_bytes(depth_need, nodes))
     except (ValueError, RuntimeError, OverflowError):
         # Platform rejected the requested stack size.
         return _inline()
@@ -2022,6 +2056,8 @@ def _run_with_deep_recursion(fn: Callable[[], _T], *, depth_need: int) -> _T:
             threading.stack_size(old_stack)
         except (ValueError, RuntimeError, OverflowError):
             pass
+    if "timing" in box:
+        _timing.absorb(cast(dict, box["timing"]))
     if "error" in box:
         raise cast(BaseException, box["error"])
     return cast(_T, box["value"])

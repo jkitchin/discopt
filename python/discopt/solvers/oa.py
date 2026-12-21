@@ -6925,7 +6925,7 @@ def _lp_nlp_bb_late_restart_gate_enabled() -> bool:
     path. (A first version refused every restart asked for after that instant, between
     check-ins too, which the phase does not: ``ndcc13persp`` lost its certificate 3/3
     with it and keeps it 3/3 with the check-in trigger.) Default ON since its CLAUDE.md
-    section 5 panel (``performance-plan.md`` section 188: 323 LP/NLP-BB-routed MINLPLib
+    section 5 panel (``performance-plan.md`` section 189: 323 LP/NLP-BB-routed MINLPLib
     instances, ``highspy`` blocked, 30 s, 969 checks, no wrong or unverified result,
     certified 231 -> 233); ``=0`` keeps restarts capped by count only. Off under
     ``deterministic`` (the trigger is a wall clock). Read per call.

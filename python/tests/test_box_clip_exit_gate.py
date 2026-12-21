@@ -140,7 +140,7 @@ def test_maxmineig2_is_certified_at_its_optimum(route, caplog, monkeypatch):
       so the root no longer closes and the cutoff OBBT runs. Both children of the
       root were then fathomed by exact Farkas rays over boxes empty only within
       tolerance, and the kernel exited ``optimal`` at 0.39737 with that bound
-      (performance-plan section 189). The tolerance-robust verdict now applies at
+      (performance-plan section 190). The tolerance-robust verdict now applies at
       every node (``DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES``), and the kernel finds
       and certifies the optimum itself.
     * ``python`` (kernel off): every seed the NLP-relaxation pump solved over the

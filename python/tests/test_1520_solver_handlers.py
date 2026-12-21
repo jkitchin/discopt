@@ -281,7 +281,10 @@ def test_convexity_refresh_import_failure_fails_the_solve(monkeypatch):
     # #2420: the native kernel now takes this model; this test is about the Python
     # tree, so keep it on the pre-#2420 route.
     monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
-    import discopt._relax.convexity as conv
+    # #2757: the package resolves its names lazily from the submodules, so the name
+    # is removed where it is defined; ``from discopt._relax.convexity import
+    # refresh_convex_mask`` then raises ImportError as before.
+    import discopt._relax.convexity.certificate as conv
 
     monkeypatch.delattr(conv, "refresh_convex_mask")
     with pytest.raises(ImportError, match="refresh_convex_mask"):

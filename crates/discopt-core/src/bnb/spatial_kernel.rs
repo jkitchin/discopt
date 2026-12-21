@@ -1313,7 +1313,7 @@ pub(crate) fn farkas_robust_margin_enabled() -> bool {
 /// `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES` -- whether the tree applies the
 /// tolerance-robust Farkas verdict ([`tolerance_robust_verdict`]) at every node, not
 /// only at the root. Default ON; `0`/`false`/`no`/`off` (case-insensitive) restores
-/// the root-only rule. Read once. A correctness fix (performance-plan section 189):
+/// the root-only rule. Read once. A correctness fix (performance-plan section 190):
 ///
 /// An exact Farkas fathom below the root proves the node's EXACT polytope empty,
 /// which says nothing about the points the solver accepts as feasible (within the

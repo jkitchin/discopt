@@ -25389,13 +25389,111 @@ Without those two the INF totals are R 1.32 s, H 1.65 s.
   no exact correction of it certifies on either LP.
 - `DISCOPT_MILP_ROOT_SEPA_CAP` as the fix for `infeasible-mip1`: harmful on MIPLIB-38 (above).
 
-## 188. #2721: the HiGHS-blocked whole-MINLPLib A/B, attributed; the late-restart gate (2026-12-21)
+## 188. #2747: gas11's slowdown under the clock was a refused unbounded ray (2026-12-21)
+
+**The issue's reading, checked.** #2747 reported gas11 (HiGHS `check/instances`,
+unbounded) at 3,456 phase-1 pivots and 68 refactorizations under
+`DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` against 846 and 20 without, with 8 FT-update failures
+and 32 `RefacCap` refactorizations that the clock should not produce. Its hypothesis was
+that the FT failures, or a loop mixing the interval and the clock, land the primal on a
+worse basis. Falsified: a per-solve trace (`main` at `af6baf4`, Rust engine) shows the
+first solve's phase 1 takes the *same* path length under the clock (5 clock
+refactorizations, no FT failure). What multiplies the totals is that the solve is run
+eight times. Phase 2 reached a ray at pivot 542 that `ray_certifies_unbounded` refused,
+found no #1597 rescue row, and exited `Numerical`. The dense retry re-ran it (same path,
+same refusal), and the feral `engine_retry` re-ran it twice more on feral, which keeps the
+fixed interval: those runs are the `RefacCap` 32 and the FT failures. The solver's second
+LP entry repeated all four. Without the clock the same refusal happened at pivot 552, but
+a sub-`tol` rescue pivot tripped the pivot-trouble check, which refactorized, and the ray
+then certified: the fixed interval was lucky, not right.
+
+**A second hypothesis, also falsified.** HiGHS declares primal unboundedness only from
+fresh data (`kRebuildReasonPossiblyPrimalUnbounded`, `HEkkPrimal::solvePhase2`), so the
+first candidate was "refactorize before trusting or rescuing a ray found on an updated
+factor". Prototyped: it fired 8 times and the ray was refused again on every fresh
+factor. Not shipped.
+
+**The cause.** The refused rays carried FTRAN roundoff on free columns: with
+max|d| = 82.7, entries of -1.07e-14, 2.4e-15 and 2.7e-17, each the only term in its row.
+The row test is relative to the row's own accumulation, so each read as a relative
+residual of 1. They are under `ε·max|d|` = 1.8e-14, the floor the #1597 rescue already
+treats as not real.
+
+**The change.** `ray_certifies_unbounded` zeroes ray entries at or below `ε·max|d|` before
+its checks, and every check then runs on the cleaned vector, which is also the ray
+exported. Not a looser certificate: the floor scales with the ray, and the vector that
+passes is the one returned. No flag: it only turns a refusal into a certified verdict.
+New counter `UnboundedRayRoundoffZeroed`.
+
+**Measurements (fresh process per solve).**
+
+- gas11, 9 interleaved reps, load ~1.9: main 0.192 s median, fix 0.117 s (sd 0.005),
+  HiGHS route 0.117 s (sd 0.014). The fix's profile: 808 phase-1 pivots, 12
+  refactorizations, 0 retries, 0 FT failures.
+- `lp_milp_panel.py run --panel L --panel M --panel INF --arms R,H --rounds 3
+  --time-limit 20`, main then fix (sequential): 390 comparisons each, `incorrect_count`
+  0 in both; R status, nodes and objective identical on all 65 instances; certified
+  192 = 192; R wall geomean fix/main 1.013 (sd log 0.072; the untouched H arm moved
+  +1.6% in total, so that is load); gas11 R 0.179 -> 0.112 s (H 0.102).
+- Neutrality probe (`DISCOPT_PROFILE=1`, Rust engine, 20 s): the zeroing never fired on
+  MIPLIB-38, so those solves are unchanged by construction. On the 74-instance MINLP
+  corpus it fired on prolog and wallfix. A/B, 3 interleaved reps each: prolog went from 24
+  refused rays and 24 `Numerical` LP verdicts per solve to 0, with status, objective and
+  nodes identical. wallfix's counters are identical in both arms, and its nodes vary
+  within the same time-limit spread (2,021-2,267 main, 2,057-2,303 fix).
+
+### 188.1 The rest of the gap to HiGHS: the cold dual threw its verdict away
+
+After the fix above, the panel still had gas11 ~10 ms over the HiGHS route (R 0.112 s,
+H 0.102 s). This gap predates #2705 (0.115 vs 0.095 before it). Warm, in one process,
+the R route took 37 ms and the H route 22 ms. Timing each step of the pure-LP binding
+(`solve_lp_warm_csc_py`, `cold_dual=True`):
+
+| step | time | result |
+|---|---|---|
+| LP presolve | 0.6 ms | declined |
+| dual phase 1 (`dual_infeasible_start`) | 3.8 ms | `None`: a free column keeps a dual infeasibility |
+| its fallback, the primal from the slack start | 9.5 ms | `Unbounded`, ray certified, 542 pivots |
+| `cold_dual_csc` | | refuses it: it kept only `Optimal` and `Infeasible` |
+| the binding's cold primal | 9.9 ms | the same `Unbounded`, 542 pivots again |
+
+**The change.** `cold_dual_csc` keeps an `Unbounded` verdict when its ray certifies on
+the original, unscaled columns, bounds and cost, as it already keeps a Farkas ray
+verified there. A logical column (fixed at `[0, 0]`) may not move. The certificate is
+the primal loop's own, refactored into `primal_ray_certifies_cols` so that both use one
+check. The presolve callers still decline anything but `Optimal`; every Python caller
+already handles `unbounded` from the cold primal, and verifies the ray exactly
+(`primal_ray_verified`). New counter `ColdDualUnboundedKept`.
+
+**Measured.** gas11, 11 interleaved fresh-process reps: previous commit 0.131 s median,
+this change 0.121 s (sd 0.007), HiGHS route 0.122 s (sd 0.009). Warm: 26 ms against
+HiGHS's 23 ms. L/M/INF panel (same command, against the previous commit's run): 390
+comparisons, `incorrect_count` 0; R status, nodes and objective identical on all 65;
+certified 192 = 192; R wall geomean 1.026 (sd log 0.066) against an H-arm drift of 1.027,
+so load. **gas11 R 0.099 s, H 0.100 s.** `ColdDualUnboundedKept` fired on none of
+MIPLIB-38 or the 74-instance MINLP corpus (20 s, Rust engine), so those solves are
+unchanged by construction.
+
+**Falsified on the way: the primal from phase 1's basis.** HiGHS, when dual phase 1 ends
+`kUnboundedOrInfeasible`, runs the primal from the current basis (`HEkk::solve`,
+1.15.1), not from the start. Prototyped by calling `solve_lp_cols_warm` from phase 1's
+basis: 542 pivots, the same as from the slack start, because discopt's warm primal
+needs a primal-feasible start and otherwise falls back to the cold two-phase solve. So
+the 3.8 ms phase 1 is still wasted on this class. Using its basis needs a primal phase 1
+from an arbitrary basis (HiGHS's composite phase 1), which discopt's primal (artificial
+basis) does not have. Not done here.
+
+What is left on gas11 is that phase 1 and the exact rational check of a larger ray
+(support 114 against HiGHS's 15; 3.9 ms against 0.4 ms in `_exact_ray`). Both are below
+the run-to-run spread of the panel's metric.
+
+## 189. #2721: the HiGHS-blocked whole-MINLPLib A/B, attributed; the late-restart gate (2026-12-21)
 
 **The issue.** #2721 asked for the A/B of #2676's comment re-run on current `main` over
 all of MINLPLib, every instance certified in one arm only listed in both directions, and
 each attributed to an open issue or root-caused (`batchs121208m` included).
 
-### 188.1 The A/B
+### 189.1 The A/B
 
 `main` `5830123`, 1,609 MINLPLib `.nl` instances (`minlplib.org`, oracle
 `minlplib.solu`), 30 s, 3 workers, load-gated at 4.0 on a 4-core machine, arms
@@ -25410,7 +25508,7 @@ python -u discopt_benchmarks/scripts/scip_parity_panel.py run --out <scratch>/ab
 
 3,218 rows. Certified: default 776, blocked 770. 0 unverified incumbents. Kills: 4
 timeouts and 1 RSS kill per arm. Total wall 30,064 s / 30,191 s. **One wrong result, in
-the default arm: `maxmineig2`** (188.4). The 20 instances certified in one arm only were
+the default arm: `maxmineig2`** (189.4). The 20 instances certified in one arm only were
 re-run twice more on a clean tree (`solver_dirty` asserted false). The certification
 counts below are over the 3 runs:
 
@@ -25420,8 +25518,8 @@ counts below are over the 3 runs:
 | graphpart_3pm-0344-0344 | 1/3 vs 0/3 | `highs-milp` | #2674 (listed), at the 30 s edge |
 | gastrans135 | 3/3 vs 0/3 | constant objective, heuristics-first point | #2676 (listed) |
 | gastrans582_warm15_95, gastrans582_warm31_95 | 2/3 vs 0/3 | as above | #2676 (listed) |
-| batchs121208m | 3/3 vs 2/3 (0/1 in the A/B) | LP/NLP-BB, in-house lazy master | late #2223 restarts (188.2); fixed |
-| squfl030-100persp | 1/3 vs 0/3 | LP/NLP-BB | late #2223 restarts (188.2); fixed |
+| batchs121208m | 3/3 vs 2/3 (0/1 in the A/B) | LP/NLP-BB, in-house lazy master | late #2223 restarts (189.2); fixed |
+| squfl030-100persp | 1/3 vs 0/3 | LP/NLP-BB | late #2223 restarts (189.2); fixed |
 | tspn10 | 2/3 vs 1/3 | native spatial | noise: bimodal in both arms (section 182); undercover sub-MIP on Rust 1/2, default 1/2, blocked 2/2 |
 
 Blocked arm only:
@@ -25429,12 +25527,12 @@ Blocked arm only:
 | instance | default / blocked | cause |
 |---|---|---|
 | rsyn0810m04m, rsyn0815m04m, rsyn0840m03m | 0/3 vs 3/3 | the big-M hull pass's option LPs on the Rust simplex find other facets (section 181) |
-| squfl020-050 | 0/3 vs 3/3 | the #2470 HiGHS primal phase (188.3) |
+| squfl020-050 | 0/3 vs 3/3 | the #2470 HiGHS primal phase (189.3) |
 | unitcommit1 | 2/3 vs 3/3 | noise at the 30 s edge |
 | kriging_peaks-red100 | 0/3 vs 1/3 | noise at the 30 s edge (30.4 s) |
-| maxmineig2 | wrong 3/3 vs certified 3/3 | a false bound in the default arm (188.4) |
+| maxmineig2 | wrong 3/3 vs certified 3/3 | a false bound in the default arm (189.4) |
 
-### 188.2 `batchs121208m` and `squfl030-100persp`: restarts the phase would have stopped
+### 189.2 `batchs121208m` and `squfl030-100persp`: restarts the phase would have stopped
 
 Both run the LP/NLP-BB route on the in-house lazy master. With `highspy`, the #2470
 phase fires at the first check-in after 20% of the budget and switches #2223 restarts
@@ -25498,7 +25596,7 @@ exceeded 35 s.
 gains. `=0` keeps restarts capped by count only. Tests: `test_2721_late_restart_gate.py`;
 the trigger is a #912 residual (`test_912_wall_budget_inventory.py`, 33 -> 34).
 
-### 188.3 `squfl020-050`: the phase's cost on the default path
+### 189.3 `squfl020-050`: the phase's cost on the default path
 
 Certified only with `highspy` blocked, and deterministic: 34 nodes, 20.7 s blocked;
 421-485 nodes, bound 159.37 against 230.20 by default. With `highspy` and
@@ -25509,7 +25607,7 @@ reaches 6 nodes in the ~19 s left, against 34 without the phase. Both runs take 
 restarts, all before the phase in the run that has it. Not fixed here: it is a default-path cost of #2470, not a
 HiGHS-only certificate.
 
-### 188.4 `maxmineig2`: a false bound on default `main` (not a HiGHS gap)
+### 189.4 `maxmineig2`: a false bound on default `main` (not a HiGHS gap)
 
 Minimize, oracle optimum 0.3955069. Default `main` `5830123`: `feasible`, objective
 0.408593, bound 0.404555 marked valid, past the oracle (3/3). On `76a49ab` (this
@@ -25524,19 +25622,19 @@ a false optimum 0.39856 at 1e-9, infeasible at 1e-8, correct at 1e-7. Either
 infeasible. The model is exactly infeasible near the optimum and only feasible within
 tolerance, and #2649's tolerance-robust Farkas verdict applies at the root only, so
 children are fathomed by an exact Farkas test. #2715's undercover engine switch changed
-the incumbent and exposed it. Fixed in section 189.
+the incumbent and exposed it. Fixed in section 190.
 
-### 188.5 Falsified
+### 189.5 Falsified
 
 - **The early primal pass's MILP candidate on the Rust engine** (a flag, reverted before
   commit). On `batchs121208m` the Rust point did not polish to the HiGHS candidate's
   seed. On `crudeoil_lee2_09` Rust found no point in 2 s where HiGHS found one in
   1.06 s. Kill criterion met.
-- **A wall-clock restart gate** (188.2, first spelling): it lost `ndcc13persp`.
+- **A wall-clock restart gate** (189.2, first spelling): it lost `ndcc13persp`.
 
-## 189. The kernel's tolerance-robust Farkas verdict at every node: maxmineig2's false optimum (2026-12-21)
+## 190. The kernel's tolerance-robust Farkas verdict at every node: maxmineig2's false optimum (2026-12-21)
 
-**The defect** (found by section 188's A/B). MINLPLib `maxmineig2` (minimize,
+**The defect** (found by section 189's A/B). MINLPLib `maxmineig2` (minimize,
 `.solu` optimum 0.3955068972) is infeasible in exact arithmetic and optimal to 1e-8.
 Default `main` returned `feasible` with a bound 0.404555 marked valid on `5830123`,
 and a certified `optimal` at 0.397370 on `76a49ab` (2/2). The slow test
@@ -25577,7 +25675,7 @@ bound 2.7918790 (was 2.7918816); hull certified 3.008872 (5.3 s) -> certified
 3.0088622 (120 s). At 1e-5 both certify the reference objective with the rule on
 (5.3 s and 19.7 s), hull bound 3.0088437, below the verified point.
 
-**Panel** (`76a49ab` + the change, the 654 instances section 188's A/B sent to the
+**Panel** (`76a49ab` + the change, the 654 instances section 189's A/B sent to the
 native spatial kernel (653 pairs completed), default options with `highspy`, OFF / ON
 interleaved, 30 s, 3 workers):
 
@@ -25600,7 +25698,7 @@ python -u discopt_benchmarks/scripts/scip_parity_panel.py run --out <scratch>/kp
 
 1,959 classified rows. Certified ON only: `kan_peaks_h1_n2_g3`, `nous1`,
 `wastewater15m1`; OFF only: `kriging_peaks-full100` (OFF at 29.3 s). All four were
-certified in both arms of section 188's A/B, so they are the 30 s edge. On the 359
+certified in both arms of section 189's A/B, so they are the 30 s edge. On the 359
 both certify, nodes are identical on 344, wall ratio ON/OFF geometric 0.997 (sd of log
 0.121). `watercontamination0202r` was killed at the timeout in both arms.
 

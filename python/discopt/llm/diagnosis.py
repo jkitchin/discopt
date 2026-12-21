@@ -289,15 +289,19 @@ def _diagnose_limit(model: Model, result: SolveResult, llm_model: str | None) ->
     lines.append("")
     lines.append("## Timing Breakdown")
     if result.wall_time > 0:
-        # rust_time and python_time partition the wall; pounce_time and jax_time are
-        # subsets of them (discopt._timing), so they are listed under their parent.
+        # rust_time and python_time partition the wall; pounce_time, highs_time and
+        # jax_time are subsets of them (discopt._timing), listed under their parent.
         lines.append(
-            f"- Rust (native: B&B, LP, POUNCE NLP): {result.rust_time:.1f}s "
+            f"- Native (Rust B&B/LP, POUNCE, HiGHS): {result.rust_time:.1f}s "
             f"({100 * result.rust_time / result.wall_time:.0f}%)"
         )
         lines.append(
             f"  - of which POUNCE: {result.pounce_time:.1f}s "
             f"({100 * result.pounce_time / result.wall_time:.0f}%)"
+        )
+        lines.append(
+            f"  - of which HiGHS: {result.highs_time:.1f}s "
+            f"({100 * result.highs_time / result.wall_time:.0f}%)"
         )
         lines.append(
             f"- Python (interpreted): {result.python_time:.1f}s "

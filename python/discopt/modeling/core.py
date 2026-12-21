@@ -4430,6 +4430,18 @@ def stack(arrays: Sequence, axis: int = 0) -> np.ndarray:
     return np.stack(parts, axis=axis)
 
 
+def _is_linear_model(model: "Model") -> bool:
+    """Whether ``model`` is an LP or MILP, for the no-bound diagnostic (#2750).
+
+    :func:`~discopt._relax.problem_classifier.classify_problem` is memoised and
+    answers NLP/MINLP (never LP/MILP) when it cannot analyse a model, so a model
+    it cannot read keeps the generic diagnostic.
+    """
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+    return classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP)
+
+
 def _objective_poles_or_none(model: "Model") -> list:
     """Objective poles for the no-bound diagnostic (#1493); ``[]`` when none.
 
@@ -5455,8 +5467,9 @@ class SolveResult:
     mip_count : int
         Number of MIP/MILP solves performed by the algorithm, when tracked.
     rust_time : float
-        Time spent in native Rust — the discopt core (B&B tree, simplex, presolve)
-        **and** POUNCE. Together with ``python_time`` this partitions ``wall_time``.
+        Time spent in native code — the discopt core (B&B tree, simplex, presolve),
+        POUNCE **and** HiGHS. The name predates HiGHS becoming a default engine; it
+        means native. Together with ``python_time`` this partitions ``wall_time``.
     python_time : float
         Time spent in interpreted Python, including time inside the JAX library.
         Together with ``rust_time`` this partitions ``wall_time``.
@@ -5469,6 +5482,15 @@ class SolveResult:
     pounce_time : float
         Time inside POUNCE (NLP/LP/QP subsolves). **A SUBSET of** ``rust_time``;
         POUNCE is Rust.
+    highs_time : float
+        Time inside HiGHS (``Highs.run`` and ``Highs.presolve`` through
+        ``highspy``: the pure LP/MILP/IIS routes and every other HiGHS solve).
+        **A SUBSET of** ``rust_time``, disjoint from ``pounce_time``; HiGHS is
+        native C++. Python callbacks HiGHS makes during a run are not counted.
+        Solves through SciPy's bundled HiGHS (``scipy.optimize.linprog``/``milp``)
+        are not counted either, and neither is a HiGHS run on a concurrent thread
+        (the MILP route's presolve cross-check): like every bucket here, this one
+        measures the calling thread's wall (#2766).
     root_bound : float or None
         Strongest rigorous dual bound proved at the root box, in the reported
         objective sense. None if no root relaxation was built.
@@ -5696,11 +5718,13 @@ class SolveResult:
     # Layer profiling.
     #
     # ``rust_time`` and ``python_time`` are DISJOINT and partition ``wall_time``:
-    # native Rust (discopt core + POUNCE) versus interpreted Python.
+    # native code (discopt core + POUNCE + HiGHS) versus interpreted Python.
     #
-    # ``jax_time`` and ``pounce_time`` are diagnostic SUBSETS, not peers:
+    # ``jax_time``, ``pounce_time`` and ``highs_time`` are diagnostic SUBSETS:
     #     jax_time    <= python_time     (JAX is ~96% interpreted Python)
     #     pounce_time <= rust_time       (POUNCE is Rust)
+    #     highs_time  <= rust_time       (HiGHS is native C++; #2766)
+    #     pounce_time + highs_time <= rust_time
     #
     # The old model made ``jax_time`` a peer of ``python_time`` and derived
     # ``python_time = wall - rust - jax``. Because JAX time is overwhelmingly
@@ -5711,6 +5735,7 @@ class SolveResult:
     python_time: float = 0.0
     jax_time: float = 0.0
     pounce_time: float = 0.0
+    highs_time: float = 0.0
 
     # Root-node certification instrumentation (Phase 0 / cert:T0.1). These
     # describe the state of the search at the moment the root node is fathomed
@@ -13908,6 +13933,34 @@ class Model:
                     self.name,
                     result.status,
                     describe_poles(_poles),
+                )
+        elif (
+            isinstance(result, SolveResult)
+            and result.bound is None
+            and result.status not in ("infeasible", "unbounded")
+            and not _no_bound_by_design
+            and _is_linear_model(self)
+        ):
+            # #2750: a linear model has no nonlinear term, so the envelope/epigraph
+            # advice below cannot apply. Measured: an 800 x 20,000 LP stopped on
+            # ``time_limit=1`` was told a nonlinear term with no envelope was the
+            # usual cause. Say what stopped it instead.
+            if result.status in ("time_limit", "node_limit", "iteration_limit"):
+                _logging.getLogger("discopt.solver").warning(
+                    "No valid dual bound was produced for model %r: the solve stopped "
+                    "on its %s before producing one. The model is linear, so the "
+                    "limit is the cause; a larger limit gives the solve time to "
+                    "finish. The result cannot be certified globally optimal.",
+                    self.name,
+                    result.status.replace("_", " "),
+                )
+            else:
+                _logging.getLogger("discopt.solver").warning(
+                    "No valid dual bound was produced for model %r (status=%s). The "
+                    "model is linear, so no relaxation envelope is involved. The "
+                    "result cannot be certified globally optimal.",
+                    self.name,
+                    result.status,
                 )
         elif (
             isinstance(result, SolveResult)
