@@ -174,11 +174,16 @@ def test_fallback_keeps_its_reserve_after_a_primary_that_spent_its_budget(monkey
     assert attempt < 0.10 * 6.0, f"a DECLINED kernel attempt cost {attempt:.3f}s of a 6 s budget"
     # ``Model.solve`` deducts ALL of its pre-work (the attempt is one part), measured
     # from its entry, and reports the deduction exactly.
-    from discopt.modeling.core import last_solve_prework_seconds
+    from discopt.modeling.core import last_solve_kept_back_seconds, last_solve_prework_seconds
 
     spent = last_solve_prework_seconds()
     assert attempt <= spent < attempt + 1.0
-    assert primary_tl == [pytest.approx(0.65 * (6.0 - spent), rel=1e-6)], (primary_tl, spent)
+    kept = last_solve_kept_back_seconds()  # #2723: deducted after the split
+    assert primary_tl == [pytest.approx(0.65 * (6.0 - spent) - kept, rel=1e-6)], (
+        primary_tl,
+        spent,
+        kept,
+    )
 
     # The fallback gets what is LEFT, capped at the caller's limit. This primary
     # overran its share by 0.2 s, and the reserve used to be granted in full

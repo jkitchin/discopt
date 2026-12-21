@@ -417,6 +417,13 @@ class NonlinearBoundTighteningStats:
 _DEADLINE_POLL_STRIDE = 1
 
 
+class _ScanAbandonedAtDeadline(Exception):
+    """A non-anytime whole-model scan reached its deadline (#2723).
+
+    Raised from inside the ``build`` of :func:`_cached_model_structure`, so the memo
+    stores nothing, and caught by the rule, which then concludes nothing."""
+
+
 def _cached_model_structure(model: Model, key: str, metadata, build):
     """Memoize a rule's *bound-independent* scan of the whole model.
 
@@ -3930,11 +3937,15 @@ class PeriodicVariableBoundRule(NonlinearBoundTighteningRule):
     # row uses it outside ``sin``/``cos``. A scan cut short at a deadline could miss
     # exactly the disqualifying row and shrink a variable that is genuinely used
     # elsewhere to one period — cutting feasible points. Under a budget this rule is
-    # therefore skipped whole; ``deadline`` is accepted and deliberately unused.
+    # therefore never *concludes* from a partial scan.
     row_scan_is_anytime = False
+    # #2723: it may *abstain* at the deadline instead: the box comes back unchanged
+    # and the cut-short scan is not cached, which is sound (it concludes nothing)
+    # and lets a later, budgeted call scan in full. Measured without it: 0.35 s
+    # past a role-2 deadline on ``watercontamination0202`` (10^5 rows, no sin/cos).
+    abstains_at_deadline = True
 
     def tighten(self, model, flat_lb, flat_ub, metadata, deadline=None):
-        del deadline  # see row_scan_is_anytime above: this scan must be complete
         lb = np.asarray(flat_lb, dtype=np.float64).copy()
         ub = np.asarray(flat_ub, dtype=np.float64).copy()
         # #1520: no except. The scan abstains by value (an unrecognized node or a
@@ -4004,7 +4015,12 @@ class PeriodicVariableBoundRule(NonlinearBoundTighteningRule):
             # contributes nothing new the second time.
             seen: set[int] = set()
             stack = [root]
+            n_visited = 0
             while stack and complete[0]:
+                n_visited += 1
+                if deadline is not None and not n_visited & 4095:
+                    if time.perf_counter() >= deadline:
+                        raise _ScanAbandonedAtDeadline
                 expr = stack.pop()
                 if id(expr) in seen:
                     continue
@@ -4017,7 +4033,9 @@ class PeriodicVariableBoundRule(NonlinearBoundTighteningRule):
             conclusion. Depends on the expression graph, never on the box."""
             if model._objective is not None:
                 walk(model._objective.expression)
-            for c in model._constraints:  # must be complete; see row_scan_is_anytime
+            for k, c in enumerate(model._constraints):  # complete; see row_scan_is_anytime
+                if deadline is not None and not k & 255 and time.perf_counter() >= deadline:
+                    raise _ScanAbandonedAtDeadline
                 body = getattr(c, "body", None)
                 if body is None:
                     # A non-algebraic row (disjunction, logical, SOS) may use a
@@ -4032,7 +4050,11 @@ class PeriodicVariableBoundRule(NonlinearBoundTighteningRule):
                 return None
             return frozenset(periodic - disqualified)
 
-        periodic_only = _cached_model_structure(model, "periodic_only", metadata, _scan)
+        try:
+            periodic_only = _cached_model_structure(model, "periodic_only", metadata, _scan)
+        except _ScanAbandonedAtDeadline:
+            # Raised through the memo, so nothing is cached for the cut-short scan.
+            return lb, ub
         if periodic_only is None:
             return lb, ub  # saw an unrecognized node -> change nothing
 
@@ -5155,7 +5177,10 @@ def tighten_nonlinear_bounds(
             rule_kwargs = {}
             if (
                 deadline is not None
-                and getattr(rule, "row_scan_is_anytime", False)
+                and (
+                    getattr(rule, "row_scan_is_anytime", False)
+                    or getattr(rule, "abstains_at_deadline", False)
+                )
                 and _rule_accepts_deadline(rule)
             ):
                 rule_kwargs["deadline"] = deadline

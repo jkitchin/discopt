@@ -412,6 +412,14 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         "split",  # the #844 fallback's share of the caller's budget
     ),
     (
+        "modeling/core.py",
+        "_kept_back = (_time.perf_counter() - _t_solve0 - _prework_s) + min(",
+        1,
+        # #2723: the time kept back for the work after the search, min(4 measured
+        # per-variable passes, 5% of the limit) -- it stops growing at the measurement.
+        "split",
+    ),
+    (
         "solver.py",
         "deadline = min(deadline, now + _KERNEL_SEED_BUDGET_FRAC * (float(outer_deadline) - now))",
         1,

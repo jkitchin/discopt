@@ -18940,6 +18940,41 @@ class _HeurFirstPass:
     uc_lp_tried: bool
 
 
+#: Seconds one ``verify_point`` takes on a model, measured once per model object by
+#: :func:`_heur_first_verify_seconds` (#2723).
+_HEUR_FIRST_VERIFY_S: "weakref.WeakKeyDictionary[Model, float]" = weakref.WeakKeyDictionary()
+
+
+def _heur_first_verify_seconds(model: Model, start: Optional[np.ndarray]) -> float:
+    """Wall seconds of one ``verify_point`` on ``model``, measured the first time it
+    is asked for, then kept. The verdict is not used, only the time.
+
+    Measured on ``start`` (or the clipped midpoint) with its integer columns rounded
+    into their integer hull, so the point clears the bounds-and-integrality test and
+    the rows are evaluated, as they are for every point a heuristic returns. An
+    unsnapped midpoint stops at its first fractional integer column: 0.04 s on
+    watercontamination0202 against 0.24 s snapped and 0.25 s for the point
+    ``linear_rounding`` found there."""
+    hit = _HEUR_FIRST_VERIFY_S.get(model)
+    if hit is not None:
+        return hit
+    from discopt import heuristics as _H
+    from discopt.validation.feasibility import column_layout, snap_integers, verify_point
+
+    x = _H._clipped_midpoint(model) if start is None else np.asarray(start, dtype=np.float64)
+    layout = column_layout(model)
+    if x.shape == (layout.total,) and layout.bounds_match:
+        lo = np.where(layout.is_int, np.ceil(layout.lb - 1e-9), layout.lb)
+        hi = np.where(layout.is_int, np.floor(layout.ub + 1e-9), layout.ub)
+        with np.errstate(invalid="ignore"):
+            x = np.clip(snap_integers(model, x, layout=layout), lo, hi)
+    t = time.perf_counter()
+    verify_point(model, x, with_objective=True)
+    took = time.perf_counter() - t
+    _HEUR_FIRST_VERIFY_S[model] = took
+    return took
+
+
 def _heur_first_try(
     model: Model,
     name: str,
@@ -18962,7 +18997,21 @@ def _heur_first_try(
     from discopt import heuristics as _H
 
     extra = {} if backend is None else {"backend": backend}
-    h_deadline = min(deadline, time.perf_counter() + cap)
+    # #2723: a point a heuristic returns is checked twice after the NLP that found
+    # it stopped at the cap -- by the heuristic's own row check and by
+    # ``verify_point`` in ``heuristics._finish`` -- and both evaluate every row of the
+    # model. That is kept back from the cap, measured on this model, as ``lp_dive``
+    # keeps back its own verification (#2491). Measured on watercontamination0202
+    # (107,209 rows) in the phase: the two checks ran 0.17 s and 0.38 s past the
+    # NLP's stop, and ``linear_rounding`` returned 0.7 s past its cap.
+    # The measurement (once per model) is charged to this heuristic's cap.
+    t_in = time.perf_counter()
+    reserve = 2.0 * _heur_first_verify_seconds(model, start)
+    cap = cap - reserve - (time.perf_counter() - t_in)
+    if cap <= 0.05:
+        HEUR_FIRST_STATS[f"{name}:cap_below_verify_reserve"] += 1
+        return None, "time_limit"
+    h_deadline = min(deadline - reserve, time.perf_counter() + cap)
     _phase_dl = model.__dict__.get("_solve_deadline")
     model._solve_deadline = h_deadline
     h_token = _ROLE1_DEADLINE.set(h_deadline)
@@ -20440,6 +20489,32 @@ def _cyipopt_installed() -> bool:
         return False
 
 
+_SOLVE_MODEL_ENTRY_T0: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "discopt_solve_model_entry_t0", default=None
+)
+
+
+def _starts_solve_model_clock(fn):
+    """Start ``solve_model``'s ``time_limit`` clock at its caller's entry (#2723).
+
+    The body anchored ``_solve_t0`` some 700 lines in, after the decorators' scopes
+    and the body's own set-up; measured 0.11 s on a 10^5-column model, every one of
+    which ran past the caller's limit. The body reads this on its first line, so a
+    nested ``solve_model`` cannot overwrite it before it is read.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        token = _SOLVE_MODEL_ENTRY_T0.set(time.perf_counter())
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _SOLVE_MODEL_ENTRY_T0.reset(token)
+
+    return wrapper
+
+
+@_starts_solve_model_clock
 @_runs_solve_result_checks
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
@@ -21006,6 +21081,9 @@ def solve_model(
     # The lift race re-enters ``solve_model`` with these, so each of its arms is
     # the same solve the caller asked for, differing only in its time limit.
     _ipx_entry_args = dict(locals())
+    # #2723: the clock ``_starts_solve_model_clock`` started at entry (read after
+    # the line above, which must capture only the arguments).
+    _solve_entry_t0 = _SOLVE_MODEL_ENTRY_T0.get()
     # --- Complementarity relations must be lowered before we solve (#1147) ---
     # This is the boundary every solve passes through, including the callers
     # that never touch ``Model.solve`` (differentiable_solve, primal_heuristics).
@@ -21167,7 +21245,8 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _solve_t0 = time.perf_counter()
+    # #2723: from ``solve_model``'s entry, so its set-up above is charged too.
+    _solve_t0 = time.perf_counter() if _solve_entry_t0 is None else _solve_entry_t0
     _ROUTE_SETUP.seconds = 0.0
 
     def _remaining_budget() -> float:
@@ -23299,10 +23378,13 @@ def solve_model(
     # with the affine-output rule; its keys map through the same
     # ``dependent_columns_for_model`` below (``SolverTuning.defined_vars``).
     if _presolve_deadline.afford("find_functionally_dependent_names"):
+        # #2723: the whole-solve (role-1) deadline only; see the detectors' docstrings.
         if _tuning().defined_vars:
-            _dependent_var_names = find_defined_variables(model)
+            _dependent_var_names = find_defined_variables(model, deadline=_role1_deadline())
         else:
-            _dependent_var_names = find_functionally_dependent_names(model)
+            _dependent_var_names = find_functionally_dependent_names(
+                model, deadline=_role1_deadline()
+            )
 
     # --- Pure-binary multilinear exact linearization (issue #187) ---
     # A polynomial objective/constraint over binary-valued variables ({0,1}

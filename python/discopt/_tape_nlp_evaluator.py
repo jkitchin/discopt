@@ -941,13 +941,11 @@ class TapeNLPEvaluator:
 
     @property
     def variable_bounds(self) -> tuple[np.ndarray, np.ndarray]:
-        lbs, ubs = [], []
-        for v in self._model._variables:
-            lbs.append(np.asarray(v.lb).flatten())
-            ubs.append(np.asarray(v.ub).flatten())
-        if not lbs:
-            return np.zeros(0), np.zeros(0)
-        return np.concatenate(lbs), np.concatenate(ubs)
+        # #2723: one shared helper (bounds are stored as float64, so the cast in it
+        # changes nothing).
+        from discopt._relax.model_utils import flat_bounds_of
+
+        return flat_bounds_of(self._model._variables)
 
     def constraint_row_map(self) -> list[tuple[int, int, "Constraint"]]:
         """``(start, stop, constraint)`` per source constraint; see the JAX arm's

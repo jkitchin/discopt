@@ -1047,10 +1047,12 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "milp_deadline = None if left is None else _now() + 0.4 * left",
         "contract",
     ),
-    # Each phase heuristic's own deadline: its cap, within the phase's deadline.
+    # Each phase heuristic's own deadline: its cap, within the phase's deadline, less
+    # the time kept back for verifying its point (#2723: twice one measured
+    # ``verify_point``), so the call returns inside its cap.
     (
         "solver.py",
-        "h_deadline = min(deadline, time.perf_counter() + cap)",
+        "h_deadline = min(deadline - reserve, time.perf_counter() + cap)",
         "contract",
     ),
     # #2668: ``_heur_first_slot_end`` -- when the phase's slot (first pass plus its
