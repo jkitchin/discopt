@@ -1131,6 +1131,9 @@ counters!(
     // ... and of those, solves whose certificate was then withdrawn because the
     // search ended without an incumbent at or below the cutoff (#2598 review).
     MilpNoiseRelaxCutoffWithdrawn,
+    // ... and of those, solves re-run without the cutoff box after a search that ran
+    // to completion (#2749 follow-up): the optimum may lie above the cutoff.
+    MilpNoiseRelaxCutoffRetry,
     MilpBoundContradictedDecert,
     // `DISCOPT_MILP_ROW_SIDE_ROUND` (default ON): row sides tightened to an integer at the root
     // because every column of the row is integer with an integral coefficient
