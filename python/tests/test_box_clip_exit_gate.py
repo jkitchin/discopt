@@ -135,8 +135,14 @@ def test_maxmineig2_is_certified_at_its_optimum(route, caplog, monkeypatch):
     * ``kernel`` (the default): the native kernel's root LP is empty only within
       the feasibility tolerance, its Farkas ray certified, and the kernel reported
       the root infeasible and handed the solve to the Python tree. The kernel's
-      tolerance-robust Farkas rule bounds that root instead; the seed already meets
-      the gap against the probe's root bound, so the cutoff OBBT is not launched.
+      tolerance-robust Farkas rule bounds that root instead. Since #2715 the
+      undercover sub-MIP on HiGHS seeds the kernel at 0.40455, not at the optimum,
+      so the root no longer closes and the cutoff OBBT runs. Both children of the
+      root were then fathomed by exact Farkas rays over boxes empty only within
+      tolerance, and the kernel exited ``optimal`` at 0.39737 with that bound
+      (performance-plan section 189). The tolerance-robust verdict now applies at
+      every node (``DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES``), and the kernel finds
+      and certifies the optimum itself.
     * ``python`` (kernel off): every seed the NLP-relaxation pump solved over the
       tightened box ended at 0.697 or worse (``feasible`` at the 60 s limit). The
       pump's pre-OBBT seed supplies the optimum, the root gap closes, and the
@@ -173,7 +179,8 @@ def test_maxmineig2_is_certified_at_its_optimum(route, caplog, monkeypatch):
         # seed ended at 0.697 or 0.526 when OBBT got less far), and budgeted by
         # iterations, not a 3 s wall cap a loaded worker misses.
         assert S.PUMP_PRE_OBBT_STATS["pre_box_lp_start"] == 1, dict(S.PUMP_PRE_OBBT_STATS)
-    assert cutoff_calls == [], cutoff_calls
+    if route == "python":
+        assert cutoff_calls == [], cutoff_calls
     ref = 0.3955068972
     tol = 1e-6 + 1e-4 * abs(ref)
     # Soundness holds on every run: no bound above the optimum, no incumbent below it.

@@ -93,14 +93,26 @@ def test_gams_reports_a_decertified_gap_stop_as_terminated():
     [("cstr_nt5_hull_0008.gms", 3.008872066), ("cstr_nt5_bigm_0006.gms", 2.791883794)],
 )
 def test_cstr_certifies_on_the_repaired_incumbent(name, objective):
+    """At ``optcr=1e-5``. This test ran at 1e-6 until the kernel's tolerance-robust
+    Farkas verdict applied below the root (performance-plan section 189): a 1e-6
+    certificate at 3.008872066 on the hull model is false, since a point at
+    3.0088622196 passes ``verify_point`` (found by the kernel once no node empty only
+    within tolerance is fathomed). The bound sound for every accepted point cannot
+    reach a 1e-6 gap there; 1e-5 still exercises the relative criterion under an
+    explicit ``abs_gap_tolerance=1e-9`` (#2000 item 2)."""
     m = parse_gams_file(os.path.join(DATA, name))
-    r = m.solve(time_limit=120, gap_tolerance=1e-6, abs_gap_tolerance=1e-9, threads=1)
+    r = m.solve(time_limit=120, gap_tolerance=1e-5, abs_gap_tolerance=1e-9, threads=1)
     stats = r.solver_stats or {}
     assert "certificate/repair_decertified" not in stats
     assert r.status == "optimal" and r.gap_certified, (r.status, r.objective, r.bound)
     assert r.termination == "gap"
-    assert r.objective == pytest.approx(objective, abs=2e-9)
+    # The repaired price, not the unrepaired 3.00885387 (1.8e-5 away); at 1e-5 the
+    # tree stops at an incumbent 2.7e-9 from bigm's 1e-6 one.
+    assert r.objective == pytest.approx(objective, abs=1e-7)
     assert r.bound <= r.objective
-    assert (r.objective - r.bound) <= 1e-6 * abs(r.objective)
+    assert (r.objective - r.bound) <= 1e-5 * abs(r.objective)
+    if name.startswith("cstr_nt5_hull"):
+        # The verified point below the reference optimum (see the docstring).
+        assert r.bound <= 3.0088622196, r.bound
     x = np.concatenate([np.ravel(np.asarray(r.x[v.name], float)) for v in m._variables])
     assert verify_point(m, x).ok

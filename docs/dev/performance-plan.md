@@ -25524,8 +25524,7 @@ a false optimum 0.39856 at 1e-9, infeasible at 1e-8, correct at 1e-7. Either
 infeasible. The model is exactly infeasible near the optimum and only feasible within
 tolerance, and #2649's tolerance-robust Farkas verdict applies at the root only, so
 children are fathomed by an exact Farkas test. #2715's undercover engine switch changed
-the incumbent and exposed it. It is tracked separately because it is a correctness
-defect on the default path.
+the incumbent and exposed it. Fixed in section 189.
 
 ### 188.5 Falsified
 
@@ -25534,3 +25533,83 @@ defect on the default path.
   seed. On `crudeoil_lee2_09` Rust found no point in 2 s where HiGHS found one in
   1.06 s. Kill criterion met.
 - **A wall-clock restart gate** (188.2, first spelling): it lost `ndcc13persp`.
+
+## 189. The kernel's tolerance-robust Farkas verdict at every node: maxmineig2's false optimum (2026-12-21)
+
+**The defect** (found by section 188's A/B). MINLPLib `maxmineig2` (minimize,
+`.solu` optimum 0.3955068972) is infeasible in exact arithmetic and optimal to 1e-8.
+Default `main` returned `feasible` with a bound 0.404555 marked valid on `5830123`,
+and a certified `optimal` at 0.397370 on `76a49ab` (2/2). The slow test
+`test_box_clip_exit_gate.py::test_maxmineig2_is_certified_at_its_optimum[kernel]`
+failed the same way.
+
+**Cause.** #2649 made a Farkas fathom of a node empty only within tolerance
+(`FARKAS_ROBUST_TOL = 1e-8`) bound the node over the widened box instead, at the root
+only. #2715 put undercover's sub-MIP on HiGHS, which seeds the kernel at 0.40455
+instead of the optimum (`DISCOPT_UNDERCOVER_SUBMIP_ENGINE=0`: seed 0.3955, root
+closes, certified). With the worse seed the root does not close, both children are
+fathomed by exact rays, and the kernel exits `optimal` at its incumbent. Replays of the
+captured kernel call: with no incumbent it returns `infeasible`. Widening the box by
+1e-9 gives a false optimum 0.39856, by 1e-8 `infeasible`, by 1e-7 a correct result.
+`spatial_midpull=0.75` or `warm_start_children=True` alone also flips it to
+`infeasible`. No other option has an effect.
+
+**The same rule gave a false bound elsewhere.** `gdp_cstr/cstr_nt5_hull_0008` at
+`gap_tolerance=1e-6` certified 3.008872066 with bound 3.0088691 on `main`. With the
+verdict at every node the kernel finds a point at 3.0088622196 that passes
+`verify_point`, 3.3e-6 relative below that bound. #2649 had kept exact verdicts below
+the root because the sibling `cstr_nt5_bigm_0006` lost its 1e-6 certificate (7.2 s
+-> the 120 s limit). That loss is the cost of a bound that covers every point the
+solver accepts, not slack.
+
+**Change: `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES`** (Rust,
+`spatial_kernel.rs` `farkas_robust_all_nodes_enabled`, read in `spatial_tree.rs`),
+default ON: the tree applies `tolerance_robust_verdict` at every node, the separation
+loop and the #1995 retry included. `=0` restores the root-only rule. A node it no
+longer fathoms is bounded by a relaxation of a superset of its box, so the rule
+fathoms in strictly fewer cases and adds no false bound.
+
+**Entry experiment** (the switch as a probe): maxmineig2 at 30 s goes from the false
+`optimal` to `time_limit` at 0.39562, bound 0.3955069. At 60 s it certifies 0.395518
+in 35 nodes (MINLPLib file) and 0.395509 in 45 nodes (in-repo fixture), 35-38 s.
+cstr_nt5 at `gap_tolerance=1e-6`, 120 s: bigm certified in 22.5 s -> `time_limit`,
+bound 2.7918790 (was 2.7918816); hull certified 3.008872 (5.3 s) -> certified
+3.0088622 (120 s). At 1e-5 both certify the reference objective with the rule on
+(5.3 s and 19.7 s), hull bound 3.0088437, below the verified point.
+
+**Panel** (`76a49ab` + the change, the 654 instances section 188's A/B sent to the
+native spatial kernel (653 pairs completed), default options with `highspy`, OFF / ON
+interleaved, 30 s, 3 workers):
+
+```
+python -u discopt_benchmarks/scripts/scip_parity_panel.py run --out <scratch>/kpanel \
+    --corpus <minlplib>/nl --names-file <scratch>/kern_names.txt --arms off,on \
+    --env off:DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES=0 \
+    --env on:DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES=1 \
+    --time-limit 30 --workers 3 --max-load 4.0 --rss-cap-mb 4000
+```
+
+| | OFF | ON |
+|---|---|---|
+| wrong | 1 (`maxmineig2`, `optimal` 0.39737) | 0 (`maxmineig2` `time_limit` 0.39591, bound 0.395504) |
+| unverified incumbents | 0 | 0 |
+| certified | 360 | 362 |
+| bound better / worse than OFF | | 67 / 70 |
+| primal better / worse than OFF | | 24 / 16 |
+| total wall | 10,485 s | 10,495 s |
+
+1,959 classified rows. Certified ON only: `kan_peaks_h1_n2_g3`, `nous1`,
+`wastewater15m1`; OFF only: `kriging_peaks-full100` (OFF at 29.3 s). All four were
+certified in both arms of section 188's A/B, so they are the 30 s edge. On the 359
+both certify, nodes are identical on 344, wall ratio ON/OFF geometric 0.997 (sd of log
+0.121). `watercontamination0202r` was killed at the timeout in both arms.
+
+**Kept default ON.** It is a soundness fix (bar 1 is the point), and on bar 2 it is
+neutral. Tests:
+- `test_maxmineig2_is_certified_at_its_optimum[kernel]` fails with `=0` (bound 0.39737
+  above the optimum) and passes with the rule (36 s). Its assertion that the cutoff
+  OBBT never runs now applies to the Python route only: since #2715 the kernel's seed
+  is 0.40455, and the cutoff OBBT runs on it.
+- `test_cstr_certifies_on_the_repaired_incumbent` moves to `gap_tolerance=1e-5`, with
+  the hull bound pinned at or below the verified point and the objective to 1e-7 (the
+  repaired price, 1.8e-5 from the unrepaired one).
