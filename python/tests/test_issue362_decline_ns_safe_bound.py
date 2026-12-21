@@ -97,8 +97,12 @@ def test_decline_lp_flag_disabled_restores_legacy_baseline(monkeypatch, request)
     no certificate — the pre-#362 legacy search is reachable and unchanged. Run with
     the #2212 engine stage off and primal pricing of fixed columns restored
     (``DISCOPT_LP_PRIMAL_SKIP_FIXED=0``): each now decides this LP and certifies it, so
-    the legacy baseline is the engine without them (see the next test)."""
-    if rerun_with_env(request, {**LP_RESCUE_OFF, "DISCOPT_LP_PRIMAL_SKIP_FIXED": "0"}):
+    the legacy baseline is the engine without them (see the next test). On feral's
+    ``Markowitz`` pivot order too: under #2708's default ``MarkowitzSuhl`` the plain
+    engine decides this LP and certifies its optimum (5.470728084, sound), so the
+    legacy failure this test pins is a property of the older order."""
+    env = {**LP_RESCUE_OFF, "DISCOPT_LP_PRIMAL_SKIP_FIXED": "0", "DISCOPT_LU_PIVOTING": "markowitz"}
+    if rerun_with_env(request, env):
         return
     monkeypatch.setenv(_FLAG, "0")
     res = _solve_decline_lp()

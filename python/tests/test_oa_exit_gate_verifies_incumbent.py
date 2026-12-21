@@ -140,12 +140,17 @@ _BUDGET = 6
 # test now classifies each budget by the gate's recorded outcome instead of relying on
 # the budget being a repair.
 #
-# Re-measured on #2674's branch (2026-12-21: feasibility jump's objective sign fixed, RENS
-# given the incumbent as its sub-MIP limit, and the #2674 HiGHS-stack bundle default ON):
-# the control rejects budgets 7, 11, 18, 19 and 20 of 1-24, every one a repair (row 5 off
-# by 2.73e-6 at 7, 5.45e-6 at 11, 1.27e-6 at 18-20) with objective, bound and status
-# unchanged; no budget refuses. 12 and 13 no longer hand the gate a rejected point.
-_CONTROL_BUDGETS = (7, 11)
+# Pinned to one OpenBLAS kernel (2026-12-21, #2743's CI): the control's verdict depended
+# on which kernel OpenBLAS's DYNAMIC_ARCH picked for the runner's CPU. On main
+# `ad5cc04a2`, budget 13 was rejected (row 5 off by 1.635e-6, allowed 1e-6) under the
+# SkylakeX (AVX-512) kernel only; under Haswell, Zen and Sandybridge no budget in
+# (12, 13) was rejected, so the positive control failed on any runner without AVX-512
+# (fast shard 3 and "Python without HiGHS" on #2743, fast shard 3 on #2745) and passed
+# on one with it. The child now runs `OPENBLAS_CORETYPE=Haswell`, which every x86-64 CI
+# runner executes. Under it, budgets 1-24 reject at 11 (row 7 off by 1.871e-6, a
+# refusal that moves the answer) and 21-24 (row 5 off by 2.907e-6, a refusal that ends
+# identical); 12 verifies. (11, 12) covers both gate outcomes at the old cost.
+_CONTROL_BUDGETS = (11, 12)
 _TL = 300.0  # deliberately non-binding; see above
 
 
@@ -271,6 +276,8 @@ def _control(budget):
         DISCOPT_HIGHS_BASIS_FIT_MOVE="0",
         DISCOPT_HIGHS_SUBMIP_NODE_CHARGE="0",
         DISCOPT_MILP_FEASIBILITY_PUMP="0",
+        # One BLAS kernel on every x86-64 machine; see the note above `_CONTROL_BUDGETS`.
+        OPENBLAS_CORETYPE="Haswell",
     )
     p = subprocess.run(
         [sys.executable, "-c", _CONTROL_SCRIPT, _NL, str(budget), str(_TL)],

@@ -2575,12 +2575,37 @@ fn batch_lineage(tm: &TreeManager, ids: &[NodeId]) -> Vec<NodeLineage> {
 }
 
 fn gap_closed(tm: &TreeManager, opts: &MilpOptions) -> bool {
-    let rel = if opts.rel_gap_max_abs {
-        tm.gap_max_abs()
+    let rel = if opts.gap_obj_offset == 0.0 {
+        if opts.rel_gap_max_abs {
+            tm.gap_max_abs()
+        } else {
+            tm.gap()
+        }
     } else {
-        tm.gap()
+        let (inc, lb) = tm.gap_pair();
+        if inc >= f64::INFINITY || lb <= f64::NEG_INFINITY {
+            f64::INFINITY
+        } else {
+            relative_gap(inc, lb, opts.rel_gap_max_abs, opts.gap_obj_offset)
+        }
     };
     rel <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| tm.absolute_gap() <= t)
+}
+
+/// Relative gap `(inc - lb) / denom`, clamped at zero, with the denominator taken
+/// on the objective the caller sees, `value + offset` (#2733,
+/// [`MilpOptions::gap_obj_offset`]). The difference is formed before the offset is
+/// added, so a large constant cannot cancel it. `offset = 0.0` is the historical
+/// test exactly: `max(|inc|, |lb|, 1e-10)` when `max_abs`, else `max(|inc|, 1)`.
+pub(crate) fn relative_gap(inc: f64, lb: f64, max_abs: bool, offset: f64) -> f64 {
+    let raw = inc - lb;
+    let (inc_pub, lb_pub) = (inc + offset, lb + offset);
+    let denom = if max_abs {
+        inc_pub.abs().max(lb_pub.abs()).max(1e-10)
+    } else {
+        inc_pub.abs().max(1.0)
+    };
+    (raw / denom).max(0.0)
 }
 
 /// Options for the MILP driver.
@@ -2663,6 +2688,13 @@ pub struct MilpOptions {
     /// (R4, Python-MILP-tree retirement step 6). Only the stopping test changes; no
     /// node bound does.
     pub rel_gap_max_abs: bool,
+    /// Constant added to this driver's objective to get the one the caller is
+    /// handed (#2733). It moves only the relative stopping test's denominator
+    /// ([`relative_gap`]); the absolute gap is translation-invariant and no node
+    /// bound, cutoff or incumbent value changes. `0.0` (every caller but the public
+    /// lazy-constraint route, which keeps the constant out of its master) is the
+    /// historical test exactly.
+    pub gap_obj_offset: f64,
     /// External per-node lower-bound source ([`MilpBoundHook`]); `None` = none
     /// (bound-neutral).
     pub bound_hook: Option<std::sync::Arc<dyn MilpBoundHook>>,
@@ -4192,7 +4224,7 @@ fn root_gap_exit_enabled() -> bool {
 /// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
 /// at its cap of 87, reaching the same bound (-489) at round 87.
 /// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan
-/// section 186); `=0` opts out, garbage is refused. Alone, its 2026-12-20 §5 panel
+/// section 187); `=0` opts out, garbage is refused. Alone, its 2026-12-20 §5 panel
 /// (MIPLIB-38, 3 reps, 20 s, section 180) was cert-clean but harmful, `enlight_hard`
 /// and `gsvm2rl3` lost in every rep. On the bundle panel `enlight_hard` certified in
 /// both arms, and `gsvm2rl3` proved order-sensitive (OFF certified 1 of 7 row/column
@@ -4862,7 +4894,7 @@ fn fixed_share(cols: &[usize], l: &[f64], u: &[f64]) -> f64 {
 /// HiGHS's own presolve on our sub-MIP input leaves the same 875 (measured), so the gap
 /// is the dive's stopping point, not presolve. Primal only: the rate decides when a dive
 /// stops and hands over its sub-MIP.
-/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out. Garbage is refused.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 187); `=0` opts out. Garbage is refused.
 fn rens_integral_rate_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = RENS_INTEGRAL_RATE_TEST.with(|c| c.get()) {
@@ -6438,19 +6470,139 @@ fn complete_transferred_basis(
     })
 }
 
+thread_local! {
+    /// Set by [`solve_presolved`] around a claim-mode reduced search
+    /// ([`claim_undecided_fallback_enabled`]).
+    static REDUCED_ABORT_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by [`reduced_abort_now`] when it stopped that search.
+    static REDUCED_UNRESOLVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arms [`reduced_abort_now`] for the search it encloses, restoring the previous state.
+struct ArmReducedAbort(bool);
+
+impl ArmReducedAbort {
+    fn enter(on: bool) -> Self {
+        Self(REDUCED_ABORT_ARMED.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for ArmReducedAbort {
+    fn drop(&mut self) {
+        REDUCED_ABORT_ARMED.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether an armed search stops now: it is not a sub-MIP, holds no incumbent, and has
+/// left a node unresolved (an unproven removal), so it can no longer return
+/// `Infeasible`. Records the stop for [`solve_presolved`].
+pub(super) fn reduced_abort_now(has_incumbent: bool, unresolved: bool) -> bool {
+    if has_incumbent || !unresolved || in_sub_mip() || !REDUCED_ABORT_ARMED.with(|c| c.get()) {
+        return false;
+    }
+    REDUCED_UNRESOLVED.with(|c| c.set(true));
+    true
+}
+
+/// `DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK` (#2720; default ON, `=0` opts out, garbage
+/// refused): in a solve that asked for presolve's infeasible verdict as a claim
+/// ([`MilpOptions::presolve_infeasible_claim`], the IIS probes), a reduced search that
+/// leaves a node unresolved with no incumbent stops there, and the original problem is
+/// solved instead, as every reduced infeasible verdict is outside claim mode.
+///
+/// **Why.** Such a search can no longer prove infeasibility, so the rest of it only
+/// costs time, and it ended `node_limit` with budget left (`OTHER` to the IIS engine).
+/// The engine re-solves such a probe presolve-off, but its final confirmation needs
+/// both configurations, so a set whose presolve-on solve stays undecided is never
+/// confirmed. Measured on MIPcc27 `misc05inf` (#2720): the reduced problem's node LPs
+/// are infeasible by about 2.6e-5 against coefficients of 500 and values up to 200,
+/// inside the exact Farkas test's margin (the #2142 guard), so they stay unresolved;
+/// the original rows certify the same set in 16 nodes. With the opt-out the ICB
+/// order's final confirmation failed and the answer fell back to an older checkpoint
+/// (incomplete); with it the 120 s, 4-thread entry completes (127 elements, all
+/// certified, as HiGHS).
+///
+/// **Why it is sound.** Nothing is concluded from the stopped search: the answer is the
+/// original problem's, whose verdicts are certificates.
+fn claim_undecided_fallback_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK") {
+            Err(_) => true,
+            Ok(v) => parse_switch("DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK", &v),
+        },
+    )
+}
+
+/// `DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE` (#2720; default ON, `=0` opts out, garbage refused): a
+/// heuristic sub-MIP runs inside
+/// [`crate::lp::simplex::farkas_exact::TrustFloatInfeasible`], so its LPs take a
+/// refused Farkas ray as infeasible without the exact rescue and its nodes are pruned
+/// on it, as HiGHS's sub-MIPs are. See that type for the measurement and soundness.
+fn submip_trust_lp_infeasible_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE") {
+            Err(_) => true,
+            Ok(v) => parse_switch("DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE", &v),
+        },
+    )
+}
+
 /// RAII marker for [`SUB_MIP_NEST`] around a heuristic sub-MIP solve.
-struct SubMipNest;
+struct SubMipNest {
+    /// Held for its drop (#2720).
+    _trust: Option<crate::lp::simplex::farkas_exact::TrustFloatInfeasible>,
+}
 
 impl SubMipNest {
     fn enter() -> Self {
         SUB_MIP_NEST.with(|c| c.set(c.get() + 1));
-        SubMipNest
+        // #2720: no certificate is issued here, so the LPs take their float verdicts.
+        SubMipNest {
+            _trust: submip_trust_lp_infeasible_enabled()
+                .then(crate::lp::simplex::farkas_exact::TrustFloatInfeasible::enter),
+        }
     }
 }
 
 impl Drop for SubMipNest {
     fn drop(&mut self) {
         SUB_MIP_NEST.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// Runs a node task under its spawning thread's sub-MIP state ([`SUB_MIP_NEST`] and
+/// the LP trust scope), restoring this thread's own on drop (#2720). A rayon worker
+/// waiting inside a sub-MIP's batch can steal a main-tree node task; it must not run
+/// it as a sub-MIP, least of all prune it on a float LP verdict.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+struct NestCarry {
+    nest: u32,
+    /// Held for its drop.
+    _trust: crate::lp::simplex::farkas_exact::TrustFloatCarry,
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+impl NestCarry {
+    fn state() -> (u32, u32) {
+        (
+            SUB_MIP_NEST.with(|c| c.get()),
+            crate::lp::simplex::farkas_exact::trust_float_state(),
+        )
+    }
+
+    fn enter((nest, trust): (u32, u32)) -> Self {
+        NestCarry {
+            nest: SUB_MIP_NEST.with(|c| c.replace(nest)),
+            _trust: crate::lp::simplex::farkas_exact::TrustFloatCarry::enter(trust),
+        }
+    }
+}
+
+impl Drop for NestCarry {
+    fn drop(&mut self) {
+        SUB_MIP_NEST.with(|c| c.set(self.nest));
     }
 }
 
@@ -6554,7 +6706,7 @@ thread_local! {
 /// valid cuts), so nothing below the cutoff is lost; a sub-MIP issues no certificate,
 /// and its caller already reads "nothing below the cutoff" as infeasible
 /// ([`rens_limit_infeasible`]). Never consulted outside a sub-MIP. Default ON since 2026-12-21
-/// (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out. Garbage is refused.
+/// (graduated with the #2674 bundle, performance-plan section 187); `=0` opts out. Garbage is refused.
 fn sub_mip_root_cutoff_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = SUBMIP_ROOT_CUTOFF_TEST.with(|c| c.get()) {
@@ -6572,7 +6724,7 @@ fn sub_mip_root_cutoff_enabled() -> bool {
 /// whose LP passes it is treated as infeasible and backtracked, as HiGHS's dive
 /// evaluates its nodes under `setObjectiveLimit(upper_limit)` and prunes them. Ours
 /// solved every dive LP to optimality. Primal only: a dive changes no bound. Default ON since 2026-12-21
-/// (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out. Garbage is refused.
+/// (graduated with the #2674 bundle, performance-plan section 187); `=0` opts out. Garbage is refused.
 fn dive_obj_limit_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = DIVE_OBJ_LIMIT_TEST.with(|c| c.get()) {
@@ -8490,7 +8642,13 @@ fn solve_presolved(
             }
         }
     }
-    let res2 = search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2);
+    // #2720: a claim-mode reduced search stops once it cannot prove infeasibility.
+    let arm = claim_undecided_fallback_enabled() && opts.presolve_infeasible_claim && !in_sub_mip();
+    REDUCED_UNRESOLVED.with(|c| c.set(false));
+    let res2 = {
+        let _g = ArmReducedAbort::enter(arm);
+        search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2)
+    };
     // After the search: its `begin_solve` resets the counters.
     crate::profile::record_phase(crate::profile::Phase::MilpPresolve, presolve_dur);
     crate::profile::incr(crate::profile::Ctr::MilpPresolveRuns);
@@ -8548,6 +8706,17 @@ fn solve_presolved(
     // Keying on `Optimal | Feasible` returned such an incumbent's objective with the
     // zero vector as its point (measured: `max_nodes = 0` on a 6-column equality
     // knapsack, objective 5.0 with x = 0, which violates `sum x = 1`).
+    // #2720: the claim-mode reduced search stopped undecided
+    // (`claim_undecided_fallback_enabled`): the original decides.
+    if REDUCED_UNRESOLVED.with(|c| c.replace(false)) {
+        if std::env::var("DISCOPT_MILP_PRESOLVE_LOG").is_ok() {
+            eprintln!(
+                "MILP presolve: reduced search cannot prove infeasibility; solving the original"
+            );
+        }
+        crate::profile::incr(crate::profile::Ctr::ClaimReducedUndecided);
+        return None;
+    }
     let has_x = res2.obj.is_finite();
     let mut res = res2;
     if has_x {
@@ -8970,12 +9139,8 @@ fn settle_postsolved(
     let keeps_verdict = |vr: f64, res: &MilpResult| -> (bool, bool) {
         let bound_ok = vr >= res.bound - 1e-9 * (1.0 + res.bound.abs());
         let gap = (vr - res.bound).max(0.0);
-        let denom = if opts.rel_gap_max_abs {
-            vr.abs().max(res.bound.abs()).max(1e-10)
-        } else {
-            vr.abs().max(1.0)
-        };
-        let closes = gap / denom <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| gap <= t);
+        let rel = relative_gap(vr, res.bound, opts.rel_gap_max_abs, opts.gap_obj_offset);
+        let closes = rel <= opts.gap_tol || opts.abs_gap_tol.is_some_and(|t| gap <= t);
         (bound_ok, res.status != MilpStatus::Optimal || closes)
     };
     if row_form_feasible(rf, &x, PRESOLVE_VERIFY_TOL) {
@@ -12314,6 +12479,16 @@ fn solve_milp_node_search(
             stop = MilpStop::Nodes;
             break;
         }
+        // #2720: a claim-mode reduced search that can no longer prove infeasibility.
+        if reduced_abort_now(
+            tm.incumbent().is_some(),
+            tm.stats().unresolved_floor.is_finite() || tm.stats().bound_unresolved,
+        ) {
+            gap_certified = false;
+            search_incomplete = true;
+            stop = MilpStop::Work;
+            break;
+        }
         if opts
             .max_work
             .is_some_and(|k| sub_mip_work(lp_iters, tm.stats().total_nodes, m + n) >= k)
@@ -12725,10 +12900,12 @@ fn solve_milp_node_search(
                     if batch.node_ids.len() >= PAR_MIN_BATCH && crate::parallel::threads_available()
                     {
                         let sink = crate::work::current();
+                        let nest = NestCarry::state();
                         (0..batch.node_ids.len())
                             .into_par_iter()
                             .map(|k| {
                                 let _w = crate::work::Scope::enter(sink.clone());
+                                let _n = NestCarry::enter(nest);
                                 solve_node(
                                     batch.node_ids[k],
                                     &batch.lb[k],
@@ -12792,6 +12969,7 @@ fn solve_milp_node_search(
                     deadline,
                     gap_tol: opts.gap_tol,
                     rel_gap_max_abs: opts.rel_gap_max_abs,
+                    gap_obj_offset: opts.gap_obj_offset,
                     abs_gap_tol: opts.abs_gap_tol,
                     heuristics: opts.heuristics,
                     strong_branch: opts.strong_branch,
@@ -14208,12 +14386,7 @@ fn highs_search_result(
     };
     let gap_ok = has_inc && {
         let raw = tree_v - o.bound;
-        let denom = if opts.rel_gap_max_abs {
-            tree_v.abs().max(o.bound.abs()).max(1e-10)
-        } else {
-            tree_v.abs().max(1.0)
-        };
-        (raw / denom).max(0.0) <= opts.gap_tol
+        relative_gap(tree_v, o.bound, opts.rel_gap_max_abs, opts.gap_obj_offset) <= opts.gap_tol
             || opts.abs_gap_tol.is_some_and(|t| raw.max(0.0) <= t)
     };
     let status = decide_status(
@@ -15527,6 +15700,14 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
                 r
             } else {
                 verify_farkas_infeasible_csc(&sol.dual, ctx.csc, ctx.sb, &sl, &su, ctx.m_w, ctx.n_w)
+            };
+            // #2720: a heuristic sub-MIP prunes on its LP's verdict (`TrustFloatInfeasible`).
+            let proved = proved || {
+                let t = crate::lp::simplex::farkas_exact::trust_float_infeasible();
+                if t {
+                    crate::profile::incr(crate::profile::Ctr::NodeLpSubMipTrusted);
+                }
+                t
             };
             if proved {
                 // highs-parity P4.7 entry (counters only): how many LOCAL bound
@@ -18077,6 +18258,27 @@ pub fn solve_milp_csc(
 #[cfg(test)]
 mod tests {
 
+    /// #2720: a node task carries the sub-MIP nest and the LP trust of the thread that
+    /// spawned its batch, so a worker waiting inside a sub-MIP does not run a stolen
+    /// main-tree node as a sub-MIP; the worker's own state comes back afterwards.
+    #[test]
+    fn node_task_carries_its_spawners_sub_mip_state_2720() {
+        let top = NestCarry::state();
+        assert!(!in_sub_mip());
+        let nest = SubMipNest::enter();
+        let inside = NestCarry::state();
+        assert!(in_sub_mip());
+        {
+            let _c = NestCarry::enter(top);
+            assert!(!in_sub_mip());
+            assert!(!crate::lp::simplex::farkas_exact::trust_float_infeasible());
+        }
+        assert!(in_sub_mip());
+        assert_eq!(NestCarry::state(), inside);
+        drop(nest);
+        assert_eq!(NestCarry::state(), top);
+    }
+
     /// One row `a x + sigma s = b` over integer `x` (bounds [-3, 3]) and slack box
     /// `[sl, su]`, in the driver's standard form.
     fn one_row(
@@ -18409,6 +18611,23 @@ mod tests {
 
     /// Driver options for the cover fixture: the engine's own defaults for every
     /// lever, so the test measures the lattice rule and not a bespoke configuration.
+    /// #2733: the relative gap is measured on `value + offset`, the difference is
+    /// formed before the offset is added, and offset 0 is the historical test.
+    #[test]
+    fn relative_gap_uses_the_published_objective() {
+        // 0 offset: max(|inc|, |lb|, 1e-10) and max(|inc|, 1).
+        assert_eq!(relative_gap(-748.0, -768.0, true, 0.0), 20.0 / 768.0);
+        assert_eq!(relative_gap(0.5, 0.25, false, 0.0), 0.25);
+        // The issue's shifted pair: internal (-748, -768) published (9, -11).
+        assert_eq!(relative_gap(-748.0, -768.0, true, 757.0), 20.0 / 11.0);
+        assert_eq!(relative_gap(-748.0, -768.0, false, 757.0), 20.0 / 9.0);
+        // A huge offset does not cancel a small difference.
+        let g = relative_gap(1.0, 1.0 - 1e-6, true, 1e12);
+        assert!((g * 1e12 - 1e-6).abs() < 1e-12, "{g}");
+        // Clamped at zero.
+        assert_eq!(relative_gap(1.0, 2.0, true, 5.0), 0.0);
+    }
+
     fn cover_opts(ns: usize) -> MilpOptions {
         MilpOptions {
             n_struct: ns,
@@ -18425,6 +18644,7 @@ mod tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -20133,6 +20353,7 @@ mod tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -24513,6 +24734,7 @@ mod tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -24669,6 +24891,7 @@ pub(crate) mod sparse_milp_diff {
                 selection: SelectionStrategy::BestFirst,
                 branch_rule: crate::bnb::branching::BranchRule::Reliability,
                 rel_gap_max_abs: false,
+                gap_obj_offset: 0.0,
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
@@ -25030,6 +25253,7 @@ pub(crate) mod sparse_milp_diff {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -25363,6 +25587,7 @@ mod lazy_separation {
                 selection: SelectionStrategy::BestFirst,
                 branch_rule: crate::bnb::branching::BranchRule::Reliability,
                 rel_gap_max_abs: false,
+                gap_obj_offset: 0.0,
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
@@ -25749,6 +25974,7 @@ mod node_separation {
                 selection: SelectionStrategy::BestFirst,
                 branch_rule: crate::bnb::branching::BranchRule::Reliability,
                 rel_gap_max_abs: false,
+                gap_obj_offset: 0.0,
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
@@ -26051,6 +26277,7 @@ mod lazy_infeasible_node {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -26209,6 +26436,7 @@ mod root_cut_budget_tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -27610,6 +27838,7 @@ mod tiny_entry_tests {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -28886,6 +29115,7 @@ mod hook_stop_2223 {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
@@ -29326,6 +29556,7 @@ mod relaxable_rows_2223 {
             selection: SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,

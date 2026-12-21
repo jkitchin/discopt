@@ -9,10 +9,10 @@ option that says nothing is worse than one that refuses (CLAUDE.md §3).
 So every route now either honours it or says it cannot:
 
 * the #698 re-entry run of the Rust MILP engine honours it (run 1 always did);
-* the MIP-NLP family declares it in ``_MIP_NLP_IGNORED_OPTIONS``, which makes
-  the #1059 auto-route decline the model -- handing it to the spatial path,
-  which does honour the option -- and makes an explicit ``solver="mip-nlp"``
-  warn;
+* the MIP-NLP family: since #2730 ``oa``/``ecp``/``lp_nlp_bb`` honour it in
+  every stopping test, so the #1059 auto-route takes the model; the methods and
+  masters that still cannot (``fp``, ``goa``, a Gurobi master, the SHOT profile)
+  make an explicit ``solver="mip-nlp"`` warn;
 * lp_spatial, gp, gp-minlp, signomial, benders/lagrangian and GDPopt-LOA warn.
 """
 
@@ -88,14 +88,11 @@ def test_the_reentry_run_of_the_rust_milp_engine_gets_abs_gap_tol():
 
 
 @pytest.mark.smoke
-def test_abs_gap_tolerance_is_declared_unhonoured_by_the_mip_nlp_family():
-    """Every method in the family converges on the relative gap alone."""
+def test_abs_gap_tolerance_is_not_in_the_family_table():
+    """#2730: the routable methods honour it, so it no longer vetoes the route."""
     names = [name for name, _pred in _MIP_NLP_IGNORED_OPTIONS]
-    assert "abs_gap_tolerance" in names
-    # And the predicate treats "unset" as no preference, so a default solve is
-    # still routable.
-    assert _mip_nlp_ignored_options({"abs_gap_tolerance": None}) == []
-    assert _mip_nlp_ignored_options({"abs_gap_tolerance": 1e4}) == ["abs_gap_tolerance"]
+    assert "abs_gap_tolerance" not in names
+    assert _mip_nlp_ignored_options({"abs_gap_tolerance": 1e4}) == []
 
 
 def _convex_minlp():
@@ -111,33 +108,14 @@ def _convex_minlp():
 
 
 @pytest.mark.smoke
-def test_the_auto_route_declines_a_solve_that_set_abs_gap_tolerance(monkeypatch):
-    """The table drives two consumers; this pins the other one. The #1059
-    auto-route refuses to fire when the caller set anything the family drops, so
-    the model goes to the spatial path -- which honours the option (the issue
-    measured 3 nodes there against 241 on the route).
-
-    Asserted on the TOP-LEVEL call's decision: a solve makes nested
-    ``solve_model`` calls for its sub-problems, and those pass no
-    ``abs_gap_tolerance`` of their own.
-    """
-    import discopt.solver as solver_mod
-
-    seen: list[list[str]] = []
-    real = solver_mod._mip_nlp_ignored_options
-
-    def spy(values):
-        out = real(values)
-        seen.append(list(out))
-        return out
-
-    monkeypatch.setattr(solver_mod, "_mip_nlp_ignored_options", spy)
-    solve_model(_convex_minlp(), time_limit=20.0, abs_gap_tolerance=1e4)
-
-    assert seen, "the auto-route decision never ran"
-    assert seen[0] == ["abs_gap_tolerance"], (
-        f"the top-level auto-route did not see the option the caller set; decisions were {seen}"
-    )
+def test_the_auto_route_honours_a_loose_abs_gap_tolerance():
+    """#1323's measurement, now on the route: OA stalled at an absolute gap of 186
+    under ``abs_gap_tolerance=1e4``. The route now takes the model (#2730) and its
+    certificate is the absolute one the caller asked for."""
+    r = solve_model(_convex_minlp(), time_limit=20.0, abs_gap_tolerance=1e4)
+    assert (r.algorithm_route or "").startswith("mip-nlp"), r.algorithm_route
+    assert r.gap_certified
+    assert abs(float(r.objective) - float(r.bound)) <= 1e4
 
 
 @pytest.mark.smoke
@@ -155,11 +133,24 @@ def test_the_auto_route_still_fires_when_nothing_was_set(monkeypatch):
 
 
 @pytest.mark.smoke
-def test_an_explicit_mip_nlp_solve_warns_about_abs_gap_tolerance():
+def test_an_explicit_oa_solve_does_not_warn_about_abs_gap_tolerance():
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*abs_gap_tolerance.*")
+        solve_model(
+            _convex_minlp(),
+            solver="mip-nlp",
+            time_limit=20.0,
+            abs_gap_tolerance=1e4,
+        )
+
+
+@pytest.mark.smoke
+def test_an_explicit_mip_nlp_method_that_cannot_honour_it_warns():
     with pytest.warns(UserWarning, match="abs_gap_tolerance"):
         solve_model(
             _convex_minlp(),
             solver="mip-nlp",
+            mip_nlp_method="fp",
             time_limit=20.0,
             abs_gap_tolerance=1e4,
         )

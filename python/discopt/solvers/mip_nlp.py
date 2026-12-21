@@ -827,15 +827,62 @@ def solve_mip_nlp(
     max_iterations: int = 100,
     nlp_solver: str = "pounce",
     initial_point=None,
+    abs_gap_tolerance: Optional[float] = None,
     **kwargs: Any,
 ) -> SolveResult:
     """Solve a MINLP with a MIP-NLP decomposition method.
+
+    ``abs_gap_tolerance`` (#2730): the absolute stopping tolerance, honoured by the
+    ``oa``, ``ecp`` and ``lp_nlp_bb`` methods (every stopping test they run reads
+    it; ``None`` keeps :data:`~discopt.solvers._gap.GAP_ABS_TOL`). ``fp`` and
+    ``goa`` do not read it; :func:`abs_gap_tolerance_honoured` says which.
 
     Two model classes are handled before the method's own driver (#1501): a model
     with ``abs``/``max``/``min`` atoms in monotone positions is solved through its
     exact smooth epigraph lifting (``nonsmooth.epigraph``) and the result mapped
     back and re-verified; a pure LP is answered by the default route's LP engine.
     """
+    from discopt.solvers._gap import requested_abs_gap_scope
+
+    with requested_abs_gap_scope(abs_gap_tolerance):
+        return _solve_mip_nlp_body(
+            model,
+            method=method,
+            mip_nlp_options=mip_nlp_options,
+            time_limit=time_limit,
+            gap_tolerance=gap_tolerance,
+            max_iterations=max_iterations,
+            nlp_solver=nlp_solver,
+            initial_point=initial_point,
+            **kwargs,
+        )
+
+
+#: #2730: the methods whose every stopping test reads the requested absolute gap.
+#: ``goa`` since #2734: its convex-OA branch runs ``solve_oa`` in the request's
+#: scope and its AMP branch maps the request to ``abs_tol`` (an explicit
+#: ``abs_tol`` still wins), as direct AMP does.
+ABS_GAP_HONOURING_METHODS = frozenset({"oa", "ecp", "lp_nlp_bb", "goa"})
+
+
+def abs_gap_tolerance_honoured(method: str) -> bool:
+    """Does MIP-NLP ``method`` honour ``abs_gap_tolerance`` (#2730)?"""
+    return _normalize_method(method) in ABS_GAP_HONOURING_METHODS
+
+
+def _solve_mip_nlp_body(
+    model: Model,
+    *,
+    method: str,
+    mip_nlp_options: Optional[dict[str, Any]],
+    time_limit: float,
+    gap_tolerance: float,
+    max_iterations: int,
+    nlp_solver: str,
+    initial_point,
+    **kwargs: Any,
+) -> SolveResult:
+    """The body of :func:`solve_mip_nlp`, run inside its abs-gap scope."""
     method = _normalize_method(method)
     from discopt._relax.factorable_reform import canonicalize_entropy
 

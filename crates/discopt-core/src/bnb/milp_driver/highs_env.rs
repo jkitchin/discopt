@@ -95,6 +95,9 @@ pub(super) struct Limits {
     /// Relative gap tolerance and its denominator rule, absolute gap tolerance.
     pub gap_tol: f64,
     pub rel_gap_max_abs: bool,
+    /// `MilpOptions::gap_obj_offset` (#2733): the relative denominator is taken on
+    /// `value + gap_obj_offset`.
+    pub gap_obj_offset: f64,
     pub abs_gap_tol: Option<f64>,
     /// Run the rounding heuristic at nodes.
     pub heuristics: bool,
@@ -567,12 +570,8 @@ fn gap_closed(lim: &Limits, inc: f64, lb: f64) -> bool {
         return false;
     }
     let raw = inc - lb;
-    let denom = if lim.rel_gap_max_abs {
-        inc.abs().max(lb.abs()).max(1e-10)
-    } else {
-        inc.abs().max(1.0)
-    };
-    (raw / denom).max(0.0) <= lim.gap_tol || lim.abs_gap_tol.is_some_and(|t| raw.max(0.0) <= t)
+    super::relative_gap(inc, lb, lim.rel_gap_max_abs, lim.gap_obj_offset) <= lim.gap_tol
+        || lim.abs_gap_tol.is_some_and(|t| raw.max(0.0) <= t)
 }
 
 /// The largest bound at which the gap counts as closed against `inc` (HiGHS's
@@ -581,10 +580,11 @@ fn optimality_limit(lim: &Limits, inc: f64) -> f64 {
     if !inc.is_finite() {
         return f64::INFINITY;
     }
+    let inc_pub = inc + lim.gap_obj_offset;
     let rel = if lim.rel_gap_max_abs {
-        lim.gap_tol * inc.abs()
+        lim.gap_tol * inc_pub.abs()
     } else {
-        lim.gap_tol * inc.abs().max(1.0)
+        lim.gap_tol * inc_pub.abs().max(1.0)
     };
     let allow = rel.max(lim.abs_gap_tol.unwrap_or(0.0));
     inc - allow
@@ -769,7 +769,7 @@ pub(super) fn node_iteration_limit(
 /// diverging node HiGHS's round adds 3 rows and raises the bound by 3,762 while
 /// discopt's adds 1 row and 164; downstream discopt is weaker on 1,349 of 1,727 boxes.
 ///
-/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out. Its 2026-11-26 §5 panel alone (MIPLIB-38 + M,
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 187); `=0` opts out. Its 2026-11-26 §5 panel alone (MIPLIB-38 + M,
 /// 2,000 nodes) was bar-1 clean with -35 % nodes over the both-certified rows, but
 /// lost bell5's certificate at the node cap and failed bars 2a/2e; the #2674 bundle
 /// it graduated with passed both bars. The row is in `docs/dev/flag-retirement-audit.md`.
@@ -1336,7 +1336,7 @@ const NODE_BASIS_CAP: usize = 4096;
 /// (`NodeData::nodeBasis`): a node reached by a backtrack or a queue pick starts its LP
 /// from its parent's optimal basis, not from the last LP solved. Changes the pivot path
 /// only (every node LP is still solved to its own optimum). Default ON since 2026-12-21
-/// (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out.
+/// (graduated with the #2674 bundle, performance-plan section 187); `=0` opts out.
 fn node_basis_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_NODE_BASIS") {
         Err(_) => true,
@@ -1357,7 +1357,7 @@ fn node_basis_enabled() -> bool {
 /// the exported duals ([`super::node_lp`]); a bound that does not clear the cutoff
 /// re-solves the LP without the limit. Changes the pivot work and what a pruned node
 /// leaves behind (no LP objective, point or basis), never which nodes the cutoff
-/// prunes. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out.
+/// prunes. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 187); `=0` opts out.
 fn lp_obj_bound_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_LP_OBJ_BOUND.with(|f| f.get()) {
@@ -1387,7 +1387,7 @@ fn lp_obj_bound_offset(lim: f64) -> f64 {
 /// over the node's path plus the child's branching, as HiGHS's `strongBranch` calls
 /// `orbitalFixing` / `propagateOrbitopes`. Bound-changing: the child LP, its score and
 /// what it proves change.
-/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 186); `=0` opts out.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 187); `=0` opts out.
 fn sym_sb_children_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_SYM_SB_CHILDREN") {
         Err(_) => true,
@@ -2643,7 +2643,11 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         }
         if self.nodes as usize >= self.lim.max_nodes {
             self.stop = Some(Stop::Nodes);
-        } else if self.lim.max_work.is_some_and(|k| {
+        } else if super::reduced_abort_now(
+            // #2720: a claim-mode reduced search that can no longer prove infeasibility.
+            self.best.is_some(),
+            self.eval.unresolved_floor < f64::INFINITY,
+        ) || self.lim.max_work.is_some_and(|k| {
             let it = self.lim.iters_before + self.eval.lp_iters + self.eval.sb_iters;
             let nodes = self.lim.nodes_before + self.nodes.max(0) as usize;
             super::sub_mip_work(it.max(0) as usize, nodes, self.lim.work_size) >= k

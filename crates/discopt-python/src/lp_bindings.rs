@@ -1703,6 +1703,7 @@ pub fn solve_milp_csc_py<'py>(
             lazy_overruled: None,
             dual_dse: None,
             max_improving_sols,
+            gap_obj_offset: 0.0,
         },
     )?;
     Ok((status, x, obj, bound, nodes, lp_iters))
@@ -2089,6 +2090,7 @@ pub fn solve_milp_relu_csc_py<'py>(
             lazy_overruled: None,
             dual_dse: None,
             max_improving_sols: 0,
+            gap_obj_offset: 0.0,
         },
     )?;
     Ok((
@@ -2165,7 +2167,8 @@ pub fn solve_milp_relu_csc_py<'py>(
                     node_callback=None, node_hook_rounds=0, node_hook_cut_cap=0,
                     abs_gap_tol=None, rel_gap_max_abs=false, relaxable_rows=None,
                     lazy_incumbent_callback=None, dual_pricing=None,
-                    lazy_checkin_offers=false, lazy_overruled_callback=None))]
+                    lazy_checkin_offers=false, lazy_overruled_callback=None,
+                    gap_obj_offset=0.0))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_lazy_csc_py<'py>(
     py: Python<'py>,
@@ -2215,6 +2218,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
     dual_pricing: Option<&str>,
     lazy_checkin_offers: bool,
     lazy_overruled_callback: Option<Py<PyAny>>,
+    gap_obj_offset: f64,
 ) -> PyResult<(
     String,
     Bound<'py, PyArray1<f64>>,
@@ -2230,6 +2234,11 @@ pub fn solve_milp_lazy_csc_py<'py>(
     let dual_dse = parse_dual_pricing(dual_pricing)?;
     if !lazy_callback.bind(py).is_callable() {
         return Err(PyValueError::new_err("lazy_callback must be callable"));
+    }
+    if !gap_obj_offset.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "gap_obj_offset must be finite, got {gap_obj_offset}"
+        )));
     }
     if let Some(cb) = lazy_incumbent_callback.as_ref() {
         if !cb.bind(py).is_callable() {
@@ -2336,6 +2345,7 @@ pub fn solve_milp_lazy_csc_py<'py>(
             lazy_checkin_offers,
             lazy_overruled: lazy_overruled_callback,
             dual_dse,
+            gap_obj_offset,
             ..MilpExtra::default()
         },
     )
@@ -2368,6 +2378,8 @@ struct MilpExtra {
     dual_dse: Option<bool>,
     /// #2487: `MilpOptions::max_improving_sols` (plain CSC entry only; 0 = no limit).
     max_improving_sols: usize,
+    /// #2733: `MilpOptions::gap_obj_offset` (lazy entry only; 0.0 = none).
+    gap_obj_offset: f64,
 }
 
 impl Default for MilpExtra {
@@ -2381,6 +2393,7 @@ impl Default for MilpExtra {
             selection: None,
             branch_rule: None,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             relaxable_rows: None,
@@ -2507,6 +2520,7 @@ pub(crate) fn milp_options(
         selection: discopt_core::bnb::pool::SelectionStrategy::BestFirst,
         branch_rule: discopt_core::bnb::branching::BranchRule::Reliability,
         rel_gap_max_abs: false,
+        gap_obj_offset: 0.0,
         bound_hook: None,
         bound_hook_every: 1,
         orbitopes: None,
@@ -2696,6 +2710,7 @@ fn run_milp_hooked<'py>(
         presolve_infeasible_claim: false,
         batched_search: extra.batched_search,
         max_improving_sols: extra.max_improving_sols,
+        gap_obj_offset: extra.gap_obj_offset,
         ..opts
     };
     let mut opts = opts;

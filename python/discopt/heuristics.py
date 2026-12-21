@@ -321,7 +321,9 @@ def _finish(
             reason=f"returned point has {flat.size} entries, expected {_n_vars(model)}",
             stats=stats,
         )
+    t_verify = time.perf_counter()
     vr = verify_point(model, flat, with_objective=True)
+    stats["verify_wall"] = time.perf_counter() - t_verify
     if not vr.ok or vr.objective is None or not np.isfinite(vr.objective):
         return HeuristicResult(
             name,

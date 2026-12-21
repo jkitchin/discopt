@@ -88,12 +88,13 @@ def test_sizing_walk_is_charged(monkeypatch):
 
     monkeypatch.setattr(fr, "_max_expr_node_count", slow_count)
     monkeypatch.setattr(solver_mod, "solve_model", spy)
-    from discopt.modeling.core import last_solve_prework_seconds
+    from discopt.modeling.core import last_solve_kept_back_seconds, last_solve_prework_seconds
 
     _small_nonconvex().solve(time_limit=20)
     assert seen, "solve_model was never reached, so the assertion below is vacuous"
     assert seen[0] <= 19.0, seen
-    assert seen[0] == 20 - last_solve_prework_seconds()
+    # #2723: less what ``Model.solve`` keeps back after reading its pre-work clock.
+    assert seen[0] == max(0.0, (20 - last_solve_prework_seconds()) - last_solve_kept_back_seconds())
 
 
 def test_mandatory_phases_stop_once_the_budget_is_gone(monkeypatch):
