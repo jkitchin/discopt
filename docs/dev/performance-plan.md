@@ -25262,3 +25262,65 @@ catches the assignments SCIP refutes in 13-31 nodes (seed 4 spent 55 of its 90 s
 them); (2) MPEC inside the native kernel's tree at deep nodes, as SCIP calls it, which
 needs a per-call cost near SCIP's 0.5 s (the ladder off is part of that); (3) the
 branching comparison against SCIP's path that #2595 asks for.
+
+### 184.10 The cool14_95 branching comparison: the gap is root OBBT, not branching (built, graduated)
+
+This is #2595's done-means item 2. Probes are in the scratchpad; the commit measured is
+f852308 plus this change.
+
+**SCIP is insensitive to its split point.** The 4 unique assignments the dive (default
+and random-objective runs) handed the refuter on cool14_95 were fixed in SCIP:
+
+| SCIP setting | asg 0 | asg 1 | asg 2 | asg 3 |
+|---|---|---|---|---|
+| default | 13 | 1 | 1 | 31 |
+| split at the midpoint (`branching/midpull = 1`) | 13 | 1 | 1 | 27 |
+| node propagation off (`propagating/maxrounds = 0`) | 9 | 1 | 1 | 1697 |
+| separation off | 1 | 1 | 1 | 7 |
+
+Presolve off does not return on this model (100% CPU past a 30 s limit, killed).
+
+**Ours on the same 4, 2000-node cap:** midpoint split 38, 9, 4 and open; SCIP's rule
+(0.75 toward the midpoint from the LP value, clamped to the middle 60%) 37, 9, 5 and
+161; the kernel's own branch point open on asg 0. That looked like a lever, but the
+same comparison on all 43 assignments the dive handed the refuter on six gastrans582
+instances (cool12, cold17_95, freezing30_95, warm15, mild11, cool14_95; 60 s dives,
+1000-node cap) refutes 35 with the midpoint, 35 with SCIP's rule and 36 with a 0.5
+pull, total nodes within 7%. Asg 3 was a single case; the split point is not the lever.
+
+**The boxes the shipped refuter left open.** 8 of the 43. SCIP finds a point in 3
+(cool12 box 5, warm15 box 0, mild11 box 0; the dive found points there too). It
+refutes freezing30_95's 4 at the root, in 1 node, with or without node propagation;
+cool12 box 4 takes 37 nodes, 3205 with node propagation off. Knockouts on
+freezing30_95 box 0: root propagation off 308 nodes, root OBBT off
+(`propagating/obbt/freq = -1`) 292, dual reductions off 84, separation off or
+aggregation off still 1. So SCIP's root OBBT on each assignment is what we lack. Our
+dive runs OBBT once, at its own root, never on an assignment.
+
+**Change: `DISCOPT_LP_DIVE_ASSIGNMENT_OBBT`.** `refute_assignment` runs one OBBT
+round over the presolved assignment spec's operand columns before branching
+(`_lp_dive._assignment_obbt`, the dive's `threads`, half of the refutation's time).
+An infeasible LP or an empty propagated box refutes the assignment. This is the same
+outer-approximation argument `refute_box` rests on.
+
+On the 43 boxes with the real `refute_assignment` (3 threads, shipped caps), ON
+refutes 39, against 33 OFF. ON leaves open the 3 feasible controls and cool12 box 4,
+which needs 728 nodes. Total refuter time is 46.8 s, against 62.3 s OFF. The round
+costs 1.0-1.7 s. freezing30_95's 5 and cool14_95's open one are refuted by the round
+itself; cool14_95's boxes 0-4 now take 5 nodes instead of 62-89.
+
+Graduation panel (`flag_onoff_corpus_panel.py --flag DISCOPT_LP_DIVE_ASSIGNMENT_OBBT`,
+in-repo corpus plus gastrans582 x 10 and #2492's 7, 91 x 2 reps, 30 s, 2 jobs):
+0 errors, 318 incumbent checks, certified 128 -> 132 (+gastrans582_cold13_95,
++warm31_95, +warm15_95, +tspn10; none lost), points 157 -> 161, wall ratio ON/OFF
+0.982 (sd of log 0.183). The one flagged row is gams02's OFF incumbent (the absolute
+check on terms of 4.5e7, as in 183 and 184.3). gastrans582 x 10 x 2, interleaved, 30 s:
+ON 13 of 20, OFF 11 of 20, every incumbent verified. Pooled with the panel's gastrans
+rows, ON 25 of 40, OFF 20 of 40. Cert-clean, not harmful, helpful on the class:
+graduated default ON. `=0` branches at once, as before.
+
+**What it does not do.** cool14_95 and freezing30_95 still get no point at 30 s in
+either arm. freezing30_95's captured assignments are now refuted in about 2 s each,
+but its dive still reaches no feasible leaf in the window. cool14_95's are refuted too (184.9 recorded six
+completion NLPs of about 9 s each on assignments the refuter missed), but its dive's
+early decisions leave SCIP's region (184.9), which the refuter cannot fix.

@@ -694,6 +694,59 @@ def _assignment_presolve_enabled() -> bool:
     return _env_flag("DISCOPT_LP_DIVE_ASSIGNMENT_PRESOLVE", default=True)
 
 
+def _assignment_obbt_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_ASSIGNMENT_OBBT``: one OBBT round on each presolved
+    assignment spec before its refutation branches (default ON; ``=0`` branches at
+    once, as before #2595's branching comparison). Not a solver-math switch: like
+    the assignment presolve, it only decides which assignments the dive's completion
+    NLP is spent on, and the dive's points are verified on the declared model.
+
+    Why (performance-plan section 184.10): SCIP refutes gastrans582_freezing30_95's
+    assignments at the root, and with its root OBBT off needs 292 nodes. On the 43
+    assignments the dive handed the refuter on six gastrans582 instances, the round
+    (1.0-1.7 s) refuted all 40 that SCIP proves infeasible, against 35 without it
+    (1000-node cap), and left the 3 feasible ones open."""
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_LP_DIVE_ASSIGNMENT_OBBT", default=True)
+
+
+def _assignment_obbt(
+    eng: "_KernelNodeLP",
+    lo: np.ndarray,
+    hi: np.ndarray,
+    deadline: float,
+    threads: int,
+    stats: dict,
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """One OBBT round over ``eng``'s operand columns on ``(lo, hi)``, then its
+    propagation: the tightened box, or ``None`` when the node LP is infeasible or
+    the propagation empties the box (either proves the box holds no point: the
+    kernel's relaxation is a valid outer approximation). Half of the time left goes
+    to the round; bounds it proved before that are kept."""
+    t = time.perf_counter()
+    cols = eng.operand_columns()
+    cols = cols[(hi[cols] - lo[cols]) > 1e-6]
+    if cols.size:
+        obbt_deadline = t + 0.5 * max(deadline - t, 0.0)
+        rstats: dict = {}
+        ob = obbt_round(eng, lo, hi, cols, obbt_deadline, threads, rstats, None)
+        stats["assignment_obbt_lps"] = stats.get("assignment_obbt_lps", 0) + rstats.get(
+            "obbt_lps", 0
+        )
+        if ob is None:
+            stats["assignment_obbt_s"] = stats.get("assignment_obbt_s", 0.0) + (
+                time.perf_counter() - t
+            )
+            return None
+        lo, hi = ob
+    pr = eng.propagate(lo, hi, deadline)
+    stats["assignment_obbt_s"] = stats.get("assignment_obbt_s", 0.0) + (time.perf_counter() - t)
+    if pr is None:
+        return None
+    return np.asarray(pr[0], dtype=np.float64), np.asarray(pr[1], dtype=np.float64)
+
+
 def refute_assignment(
     refuter: "_KernelNodeLP",
     lo: np.ndarray,
@@ -701,6 +754,7 @@ def refute_assignment(
     deadline: float,
     max_nodes: int,
     stats: Optional[dict] = None,
+    threads: int = 1,
 ) -> tuple[str, int]:
     """:func:`refute_box` for one integer assignment's box ``(lo, hi)`` (lifted,
     integers fixed): ``(verdict, nodes)``.
@@ -722,6 +776,9 @@ def refute_assignment(
     When the presolve returns nothing (declined, nothing to remove, its deadline, or
     an inconsistency), the full spec is refuted as before: an inconsistency found by
     the presolve is not taken as a proof here.
+
+    On the presolved spec, one OBBT round (``threads`` HiGHS threads) runs before
+    the branching (:func:`_assignment_obbt_enabled`).
     """
     stats = {} if stats is None else stats
     if _assignment_presolve_enabled() and type(refuter) is _KernelNodeLP:
@@ -755,7 +812,14 @@ def refute_assignment(
             stats["assignment_presolved"] = stats.get("assignment_presolved", 0) + 1
             eng = _ReducedKernelNodeLP(refuter.lp_arg, out[0])
             cap = max(max_nodes, _REDUCED_REFUTE_NODES)
-            verdict, _, n = refute_box(eng, eng.lo0.copy(), eng.hi0.copy(), deadline, cap)
+            rlo, rhi = eng.lo0.copy(), eng.hi0.copy()
+            if _assignment_obbt_enabled():
+                box = _assignment_obbt(eng, rlo, rhi, deadline, threads, stats)
+                if box is None:
+                    stats["assignment_obbt_refuted"] = stats.get("assignment_obbt_refuted", 0) + 1
+                    return "refuted", n0
+                rlo, rhi = box
+            verdict, _, n = refute_box(eng, rlo, rhi, deadline, cap)
             return verdict, n0 + n
         key = f"assignment_presolve_{why[0] if why else 'none'}"
         stats[key] = stats.get(key, 0) + 1
@@ -1378,6 +1442,7 @@ def search(
                     time.perf_counter() + refute_share * max(left, 0.0),
                     refute_nodes,
                     stats,
+                    threads=threads,
                 )
                 stats["refute_nodes"] = stats.get("refute_nodes", 0) + rn
                 if verdict == "refuted":
