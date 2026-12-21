@@ -49789,6 +49789,8 @@ def _solve_milp_lazy_native(
                 time_limit=max(0.05, min(_MILP_LAZY_REPAIR_SUB_S, 0.1 * remaining)),
                 gap_tolerance=gap_tolerance,
                 lazy_callback=_separate_sub,
+                abs_gap_tolerance=abs_tol,
+                objective_offset=obj_const,
             )
             rep["seconds"] += time.perf_counter() - t0
             rep["attempts"] += 1
@@ -49831,6 +49833,13 @@ def _solve_milp_lazy_native(
         terminate_callback=_checkin,
         incumbent_callback=_repair if _repair_on else None,
         overruled_callback=_overruled,
+        # #2733: stop on the objective this route publishes, ``sign * (c @ x +
+        # obj_const)``, and on the absolute tolerance it judges that pair by. The
+        # engine's values stay constant-free (``obj_const`` is added below, once),
+        # so the repair's ``c @ x`` cutoffs and the restarts' saved incumbents keep
+        # their units; only the relative test's denominator moves.
+        abs_gap_tolerance=abs_tol,
+        objective_offset=obj_const,
     )
     _mark_callbacks_enforced()
     wall_time = time.perf_counter() - t_start

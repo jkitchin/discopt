@@ -1193,6 +1193,7 @@ pub(super) mod e2e {
             deadline: None,
             gap_tol: cfg_gap_tol.unwrap_or(1e-9),
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             abs_gap_tol: None,
             heuristics: false,
             strong_branch: true,

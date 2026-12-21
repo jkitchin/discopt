@@ -10757,7 +10757,8 @@ class Model:
             Use it when the optimum sits near zero, where a relative tolerance
             carries no information: a phase-stability certificate is the
             absolute test ``bound >= -eps`` on a quantity that is approximately
-            0 at the answer. Must be finite and strictly positive.
+            0 at the answer. Must be finite and ``>= 0``; ``0`` (GAMS's
+            ``optca=0``) asks for the bounds to meet (#1889).
 
             :attr:`SolveResult.solver_stats` then carries ``"gap_criterion"``,
             ``"absolute"`` or ``"relative"``, naming which arm stopped the

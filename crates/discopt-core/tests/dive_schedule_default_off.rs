@@ -47,6 +47,7 @@ fn stride_unset_never_dives_away_from_the_root() {
         selection: discopt_core::bnb::pool::SelectionStrategy::BestFirst,
         branch_rule: discopt_core::bnb::branching::BranchRule::Reliability,
         rel_gap_max_abs: false,
+        gap_obj_offset: 0.0,
         bound_hook: None,
         bound_hook_every: 1,
         orbitopes: None,

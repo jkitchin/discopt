@@ -90,6 +90,9 @@ pub(super) struct Limits {
     /// Relative gap tolerance and its denominator rule, absolute gap tolerance.
     pub gap_tol: f64,
     pub rel_gap_max_abs: bool,
+    /// `MilpOptions::gap_obj_offset` (#2733): the relative denominator is taken on
+    /// `value + gap_obj_offset`.
+    pub gap_obj_offset: f64,
     pub abs_gap_tol: Option<f64>,
     /// Run the rounding heuristic at nodes.
     pub heuristics: bool,
@@ -562,12 +565,8 @@ fn gap_closed(lim: &Limits, inc: f64, lb: f64) -> bool {
         return false;
     }
     let raw = inc - lb;
-    let denom = if lim.rel_gap_max_abs {
-        inc.abs().max(lb.abs()).max(1e-10)
-    } else {
-        inc.abs().max(1.0)
-    };
-    (raw / denom).max(0.0) <= lim.gap_tol || lim.abs_gap_tol.is_some_and(|t| raw.max(0.0) <= t)
+    super::relative_gap(inc, lb, lim.rel_gap_max_abs, lim.gap_obj_offset) <= lim.gap_tol
+        || lim.abs_gap_tol.is_some_and(|t| raw.max(0.0) <= t)
 }
 
 /// The largest bound at which the gap counts as closed against `inc` (HiGHS's
@@ -576,10 +575,11 @@ fn optimality_limit(lim: &Limits, inc: f64) -> f64 {
     if !inc.is_finite() {
         return f64::INFINITY;
     }
+    let inc_pub = inc + lim.gap_obj_offset;
     let rel = if lim.rel_gap_max_abs {
-        lim.gap_tol * inc.abs()
+        lim.gap_tol * inc_pub.abs()
     } else {
-        lim.gap_tol * inc.abs().max(1.0)
+        lim.gap_tol * inc_pub.abs().max(1.0)
     };
     let allow = rel.max(lim.abs_gap_tol.unwrap_or(0.0));
     inc - allow
