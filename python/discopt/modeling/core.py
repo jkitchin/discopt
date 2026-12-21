@@ -12196,13 +12196,25 @@ class Model:
             # returned no incumbent, against 51/51 with the kernel off. The option
             # snapshot mirrors what ``solve_model`` consults before routing, so the
             # kernel defers exactly when the route would be taken.
+            # #2732: ``pounce_options`` and ``ipopt_options`` are one option
+            # (#1533). The router judges the RESOLVED dict, as ``solve_model``
+            # does, so both spellings take the same decision; resolving here
+            # also refuses two conflicting dicts before the kernel could return.
+            from discopt.solver import _resolve_pounce_options as _rpo
+
+            _nlp_opts_resolved = _rpo(kwargs.get("ipopt_options"), kwargs.get("pounce_options"))
+            _route_kwargs = {
+                k: v for k, v in kwargs.items() if k not in ("ipopt_options", "pounce_options")
+            }
+
             def _route_preempts_convex_kernel(model: "Model") -> Optional[str]:
                 from discopt.solver import _convex_route_preempts_kernel
 
                 return _convex_route_preempts_kernel(
                     model,
                     {
-                        **kwargs,
+                        **_route_kwargs,
+                        "ipopt_options": _nlp_opts_resolved,
                         "threads": threads,
                         "deterministic": deterministic,
                         "partitions": partitions,

@@ -13484,7 +13484,8 @@ _MIP_NLP_IGNORED_OPTIONS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
     ("deterministic", lambda v: bool(v)),
     ("batch_size", lambda v: v != 16),
     ("strategy", lambda v: v != "best_first"),
-    ("ipopt_options", lambda v: v is not None),
+    # #2732: an EMPTY dict requests nothing, under either spelling.
+    ("ipopt_options", lambda v: bool(v)),
     ("sparse", lambda v: v is not None),
     ("cutting_planes", lambda v: v is not False),
     ("psd_cuts", lambda v: v is not False),
