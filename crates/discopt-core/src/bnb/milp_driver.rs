@@ -307,6 +307,42 @@ impl MilpDebugHook for UncertifiedHook<'_> {
     }
 }
 
+/// A hook adapter for a search run on rows relaxed over a seeded incumbent's
+/// cutoff box (`DISCOPT_MILP_NOISE_RELAX_CUTOFF`, #2591): the relaxation keeps
+/// only the original's points with `c x <= cutoff`, so its dual bound is a bound
+/// on the original only once an incumbent at or below the cutoff is held
+/// (`settle_cutoff`). Until then the inner hook sees no dual bound and no gap,
+/// as under [`UncertifiedHook`] (#2749: a lazy hook vetoed the seed, the
+/// check-in carried 524288 against a true optimum of 262144, and a caller's gap
+/// test stopped the search on it).
+struct CutoffHook<'h> {
+    inner: &'h dyn MilpDebugHook,
+    /// The cutoff `U`, structural objective (`obj_const` excluded).
+    cutoff_obj: f64,
+    obj_const: f64,
+}
+
+impl MilpDebugHook for CutoffHook<'_> {
+    fn checkpoint(&self, state: &MilpDebugState<'_>) -> MilpDebugControl {
+        if cutoff_confirmed(state.incumbent, self.cutoff_obj, self.obj_const) {
+            return self.inner.checkpoint(state);
+        }
+        let masked = MilpDebugState {
+            bound: f64::NEG_INFINITY,
+            gap: f64::INFINITY,
+            batch_best_bound: None,
+            ..*state
+        };
+        self.inner.checkpoint(&masked)
+    }
+}
+
+/// Whether an incumbent objective (`obj_const` included) lies at or below the
+/// cutoff `u` (`obj_const` excluded), with the tolerance `settle_cutoff` keeps.
+fn cutoff_confirmed(incumbent: Option<f64>, u: f64, obj_const: f64) -> bool {
+    incumbent.is_some_and(|v| v.is_finite() && v - obj_const <= add_up(u, 1e-9 * u.abs().max(1.0)))
+}
+
 /// What a debug hook tells the search to do after a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MilpDebugControl {
@@ -4222,7 +4258,14 @@ fn root_gap_exit_enabled() -> bool {
 /// loop ran to the caller's `cut_rounds` (150): on `chimera_mis-01` the root added
 /// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
 /// at its cap of 87, reaching the same bound (-489) at round 87.
-/// Default OFF until its §5 panel; garbage is refused.
+/// Default OFF; garbage is refused. Its §5 panel (#2722, 2026-12-20) measured it harmful
+/// on its own: on HiGHS's `infeasible-mip1` the cap takes the solve from 0.60 to 0.14 s
+/// (the uncapped loop runs about 143 rounds in each of the reduced and original solves,
+/// the bound rising every round so the stall rule never fires), but on MIPLIB-38 (Rust
+/// route, 20 s) it lost 2 certified instances (`enlight_hard`, `gsvm2rl3`) and took
+/// `enlight8` from 81 to 3073 nodes (1.5 -> 5.8 s). HiGHS pairs the cap with root
+/// restarts and a tree that closes `enlight8` in 247 nodes; ours needs the extra root
+/// rounds (#2700). Row in `docs/dev/flag-retirement-audit.md`.
 fn root_sepa_cap_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_ROOT_SEPA_CAP") {
         Err(_) => false,
@@ -6912,8 +6955,18 @@ pub fn solve_milp_node_hooked(
     // the final result refuses: measured on an sssd15-06persp master, check-in
     // 539963.25 against the true optimum's 539635.54.
     let uncertified_hook = hook.map(|inner| UncertifiedHook { inner });
+    // #2749: over the cutoff box the bound holds only once an incumbent at or below
+    // the cutoff is held; `settle_cutoff` withdraws it on return otherwise, which is
+    // too late for a caller that stopped on a check-in.
+    let cutoff_hook = hook.zip(cutoff_obj).map(|(inner, cutoff_obj)| CutoffHook {
+        inner,
+        cutoff_obj,
+        obj_const,
+    });
     let hook: Option<&dyn MilpDebugHook> = if unscalable {
         uncertified_hook.as_ref().map(|h| h as &dyn MilpDebugHook)
+    } else if let Some(h) = cutoff_hook.as_ref() {
+        Some(h as &dyn MilpDebugHook)
     } else {
         hook
     };
@@ -9335,8 +9388,7 @@ fn settle_cutoff(res: &mut MilpResult, cutoff_obj: Option<f64>, obj_const: f64) 
     }
     let kept = matches!(res.status, MilpStatus::Optimal | MilpStatus::Feasible)
         && !res.x.is_empty()
-        && res.obj.is_finite()
-        && res.obj - obj_const <= add_up(u, 1e-9 * u.abs().max(1.0));
+        && cutoff_confirmed(Some(res.obj), u, obj_const);
     if !kept {
         if MILP_DEPTH.with(|d| d.get()) == 0 {
             crate::profile::incr(crate::profile::Ctr::MilpNoiseRelaxCutoffWithdrawn);
@@ -28416,6 +28468,81 @@ mod noise_relax_cutoff_2591 {
                 assert!(seen.iter().all(|b| *b == f64::NEG_INFINITY), "{seen:?}");
             }
         }
+    }
+
+    struct RecordInc(std::sync::Mutex<Vec<(Option<f64>, f64, Option<f64>)>>);
+    impl MilpDebugHook for RecordInc {
+        fn checkpoint(&self, state: &MilpDebugState<'_>) -> MilpDebugControl {
+            self.0
+                .lock()
+                .unwrap()
+                .push((state.incumbent, state.bound, state.batch_best_bound));
+            MilpDebugControl::Continue
+        }
+    }
+
+    /// #2749: the bound over the cutoff box holds only once an incumbent at or below
+    /// the cutoff is held. With the seed vetoed (true optimum `s = 20`, cutoff 10.5)
+    /// no check-in may carry a bound: `settle_cutoff` withdraws it on return, too
+    /// late for a caller that stopped on a check-in's gap.
+    #[test]
+    fn checkins_after_a_vetoed_seed_carry_no_bound() {
+        use crate::profile::{counter, Ctr};
+        let (m, n, ns) = (2, 5, 3);
+        #[rustfmt::skip]
+        let dense = vec![
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
+        ];
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        let mut o = opts(ns, vec![0]);
+        o.initial_incumbent = Some(vec![1.0, 0.0, 0.5]);
+        let _pin = Pin::set(true);
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        crate::profile::reset();
+        let rec = RecordInc(std::sync::Mutex::new(Vec::new()));
+        let r = solve_milp_lazy_hooked(
+            SparseCols::from_dense(&dense, m, n),
+            m,
+            n,
+            &c,
+            &l,
+            &u,
+            &b,
+            0.0,
+            &o,
+            Some(&rec),
+            Some(&NeedS20),
+        );
+        let relaxed = counter(Ctr::MilpNoiseRelaxCutoff);
+        crate::profile::set_enabled(false);
+        assert_eq!(relaxed, 1, "the cutoff arm did not run: {r:?}");
+        let seen = rec.0.into_inner().unwrap();
+        assert!(!seen.is_empty(), "the hook never ran");
+        for (inc, bound, best) in &seen {
+            assert!(inc.is_none_or(|v| v > 10.5), "{seen:?}");
+            assert_eq!(*bound, f64::NEG_INFINITY, "{seen:?}");
+            assert!(best.is_none(), "{seen:?}");
+        }
+        assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+    }
+
+    /// The other side of #2749: a check-in holding an incumbent at or below the
+    /// cutoff sees the bound, and one above it does not.
+    #[test]
+    fn cutoff_confirmed_tracks_the_incumbent() {
+        assert!(!cutoff_confirmed(None, 10.5, 0.0));
+        assert!(!cutoff_confirmed(Some(20.0), 10.5, 0.0));
+        assert!(!cutoff_confirmed(Some(f64::INFINITY), 10.5, 0.0));
+        assert!(cutoff_confirmed(Some(10.5), 10.5, 0.0));
+        assert!(cutoff_confirmed(Some(0.5), 10.5, 0.0));
+        // `obj_const` is in the incumbent, not in the cutoff.
+        assert!(cutoff_confirmed(Some(13.5), 10.5, 3.0));
+        assert!(!cutoff_confirmed(Some(13.6), 10.5, 3.0));
     }
 }
 

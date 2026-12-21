@@ -55,7 +55,15 @@ import threading
 import time
 from typing import Any, Callable, Optional, TypeVar
 
-__all__ = ["charge", "interpreted", "as_interpreted", "snapshot", "since", "absorb", "BUCKETS"]
+__all__ = [
+    "charge",
+    "interpreted",
+    "as_interpreted",
+    "snapshot",
+    "since",
+    "absorb",
+    "BUCKETS",
+]
 
 
 _T = TypeVar("_T")
@@ -216,24 +224,25 @@ def since(before: dict[str, float]) -> dict[str, float]:
 
 
 def absorb(delta: dict[str, float]) -> None:
-    """Credit ``delta`` (a :func:`since` result taken on another thread) to this thread.
+    """Credit boundary time measured on **another thread** to this one.
 
-    The totals are per thread, so boundary time charged on a worker thread that this
-    thread waited for is invisible here unless it is carried back. ``solve_model``
-    runs a deep model on a worker with a large stack (``_scoped_deep_recursion``),
-    and a linear objective over 100k columns counts as deep: before this, such an LP
-    reported ``rust_time = 0`` with 9.8 s inside ``solve_lp_warm_csc_py``.
+    The totals are thread-local, so native time spent on a worker thread (the
+    deep-recursion worker that runs a model with a very deep expression, #2750)
+    is invisible to a :func:`snapshot`/:func:`since` pair on the caller: it was
+    reported as ``python_time``. The worker measures its own :func:`since` and
+    the caller passes it here after joining.
 
-    The absorbed time is also claimed from the innermost open region on this thread,
-    as a nested :func:`charge` would be, so an enclosing region does not count it a
-    second time as its own self time.
+    Handled like a nested :func:`charge` region that just closed: each bucket
+    gains its time, and the innermost active region on this thread (if any) is
+    told that much of its wall belongs to a child, so it does not also claim it.
     """
     totals = _totals()
     claimed = 0.0
-    for b in BUCKETS:
-        v = max(0.0, float(delta.get(b, 0.0)))
-        totals[b] += v
-        claimed += v
+    for bucket in BUCKETS:
+        t = float(delta.get(bucket, 0.0))
+        if t > 0.0:
+            totals[bucket] += t
+            claimed += t
     stack = _stack()
-    if stack:
+    if stack and claimed > 0.0:
         stack[-1].child += claimed

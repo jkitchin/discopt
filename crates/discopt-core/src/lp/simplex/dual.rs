@@ -141,6 +141,63 @@ pub(super) fn stall_patience_default() -> usize {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the next this many dual loops on this thread break down (return no
+    /// answer) at once.
+    pub(crate) static FORCE_BREAKDOWNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Tests only: every dual loop inside a [`NoColdFallback`] scope breaks down.
+    pub(crate) static FORCE_BREAKDOWN_IN_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// [`NoColdFallback`]'s nesting depth and the fallbacks it has skipped.
+    static NO_COLD_FALLBACK: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// While alive, a dual re-optimization on this thread that breaks down
+/// ([`PreparedDual::reoptimize`]: the dual loop returned no answer, e.g. after repeated
+/// refactorization failures) returns `Numerical` with no dual instead of cold-solving
+/// the LP with the two-phase primal. For a caller that re-solves the same LP itself on
+/// such a breakdown, so the rescue is not paid twice.
+///
+/// #2722: `lp_presolve::solve_equality_presolved` enters it for its first, cheap
+/// attempt at the reduced LP (inside `ExactFarkasNotNeeded`); on a breakdown it
+/// re-solves the reduced LP as before that scope existed (exact rung and cold
+/// fallback on). Measured on HiGHS's `vol1` (Rust engine): the scoped attempt broke
+/// down three times and its cold fallbacks spent 2,724 phase-1 pivots on a result
+/// that was then discarded (solve 0.27 s; the re-solve alone 0.17 s).
+///
+/// **Why it is sound.** It only turns a rescued answer into "no answer"; every caller
+/// already reads `Numerical` as failure.
+pub(crate) struct NoColdFallback {
+    skipped_at_entry: u32,
+}
+
+impl NoColdFallback {
+    pub(crate) fn enter() -> Self {
+        let (depth, skipped) = NO_COLD_FALLBACK.with(|c| c.get());
+        NO_COLD_FALLBACK.with(|c| c.set((depth + 1, skipped)));
+        Self {
+            skipped_at_entry: skipped,
+        }
+    }
+
+    /// Whether a cold fallback was skipped while this scope was alive.
+    pub(crate) fn skipped(&self) -> bool {
+        NO_COLD_FALLBACK.with(|c| c.get().1) > self.skipped_at_entry
+    }
+}
+
+impl Drop for NoColdFallback {
+    fn drop(&mut self) {
+        NO_COLD_FALLBACK.with(|c| {
+            let (depth, skipped) = c.get();
+            c.set((depth - 1, skipped));
+        });
+    }
+}
+
 /// How many product-form updates may accumulate before the basis is refactorized
 /// from scratch, read once from `DISCOPT_LP_REFAC_INTERVAL` (#1008 D3).
 ///
@@ -3017,6 +3074,24 @@ impl<'a> PreparedDual<'a> {
             Some(sol) => sol,
             // Cold fallback from the prepared CSC matrix (clone is O(nnz), paid only
             // on the rare numerical-breakdown path) — no dense matrix is kept.
+            None if NO_COLD_FALLBACK.with(|c| c.get().0 > 0) => {
+                // #2722: the caller re-solves this LP itself on a breakdown (see
+                // `NoColdFallback`); no verdict, no dual.
+                NO_COLD_FALLBACK.with(|c| c.set((c.get().0, c.get().1 + 1)));
+                crate::profile::incr(crate::profile::Ctr::DualColdFallbackSkipped);
+                LpSolve {
+                    status: LpStatus::Numerical,
+                    x: vec![0.0; self.n],
+                    obj: f64::NAN,
+                    basis: Basis {
+                        col_status: Vec::new(),
+                        basic_vars: Vec::new(),
+                    },
+                    iters: 0,
+                    dual: Vec::new(),
+                    ray: Vec::new(),
+                }
+            }
             None => {
                 crate::profile::incr(crate::profile::Ctr::DualColdFallbacks);
                 let mut sol = solve_lp_cols(self.sp.clone(), self.m, self.n, self.c, l, u, b, opts);
@@ -3056,6 +3131,16 @@ impl<'a> PreparedDual<'a> {
         opts: &SimplexOptions,
         banked_out: &mut Vec<f64>,
     ) -> Option<LpSolve> {
+        #[cfg(test)]
+        if FORCE_BREAKDOWNS.with(|f| {
+            let k = f.get();
+            f.set(k.saturating_sub(1));
+            k > 0
+        }) || (FORCE_BREAKDOWN_IN_SCOPE.with(|f| f.get())
+            && NO_COLD_FALLBACK.with(|c| c.get().0 > 0))
+        {
+            return None;
+        }
         let (m, n, c, sp) = (self.m, self.n, self.c, &self.sp);
         let tol = opts.tol;
         // Clone the pristine prepared state; the loop mutates these in place.
@@ -5433,6 +5518,68 @@ mod tests {
         checked += 5;
         crate::profile::set_enabled(false);
         assert_eq!(checked, 11);
+    }
+
+    /// #2722 `NoColdFallback`: inside the scope a dual breakdown returns `Numerical`
+    /// with no dual and the scope reports it; outside, the same breakdown is rescued by
+    /// the cold primal and the LP is solved. Nested scopes and drops restore the state.
+    #[test]
+    fn no_cold_fallback_returns_no_answer_on_a_breakdown_2722() {
+        let sp = SparseCols::from_dense(&[1.0, 1.0, 1.0], 1, 3);
+        let (c, l, u, b) = (
+            vec![-1.0, -2.0, 0.0],
+            vec![0.0, 0.0, 0.0],
+            vec![1.0, 1.0, INF],
+            vec![1.5],
+        );
+        let start = Basis {
+            col_status: vec![AT_LOWER, AT_LOWER, BASIC],
+            basic_vars: vec![2],
+        };
+        let o = SimplexOptions {
+            warm_flip_boxed: true,
+            ..opts()
+        };
+        let prepared = PreparedDual::prepare_cols(&sp, 1, 3, &c, &l, &u, &start, &o)
+            .expect("a repairable start");
+        let mut checked = 0usize;
+        // Outside the scope: rescued.
+        FORCE_BREAKDOWNS.with(|f| f.set(1));
+        let rescued = prepared.reoptimize(&l, &u, &b, &o);
+        assert_eq!(rescued.status, LpStatus::Optimal);
+        assert!((rescued.obj - (-2.5)).abs() < 1e-9, "obj {}", rescued.obj);
+        checked += 2;
+        // Inside: no answer, and the scope saw it.
+        {
+            let scope = NoColdFallback::enter();
+            assert!(!scope.skipped());
+            FORCE_BREAKDOWNS.with(|f| f.set(1));
+            let none = prepared.reoptimize(&l, &u, &b, &o);
+            assert_eq!(none.status, LpStatus::Numerical);
+            assert!(none.dual.is_empty() && none.basis.basic_vars.is_empty());
+            assert!(scope.skipped());
+            // A nested scope entered after the skip has not seen one.
+            let inner = NoColdFallback::enter();
+            assert!(!inner.skipped());
+            drop(inner);
+            // Without a breakdown the scope changes nothing.
+            let solved = prepared.reoptimize(&l, &u, &b, &o);
+            assert_eq!(solved.status, LpStatus::Optimal);
+            checked += 6;
+        }
+        // Dropped: rescued again.
+        FORCE_BREAKDOWNS.with(|f| f.set(1));
+        assert_eq!(
+            prepared.reoptimize(&l, &u, &b, &o).status,
+            LpStatus::Optimal
+        );
+        assert_eq!(
+            FORCE_BREAKDOWNS.with(|f| f.get()),
+            0,
+            "the forced breakdowns ran"
+        );
+        checked += 2;
+        assert_eq!(checked, 10);
     }
 
     /// #1935 `warm_flip_boxed`: a warm start whose only dual infeasibilities sit on

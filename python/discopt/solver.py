@@ -19850,13 +19850,11 @@ def _scoped_deep_recursion(fn: _F) -> _F:
             worker_state["ran_on_worker"] = True
             _CALLBACK_ENFORCEMENT.enforced = False
             _CALLBACK_FAILURES.failures = []
-            timing_before = _timing.snapshot()
             try:
                 return fn(model, *args, **kwargs)
             finally:
                 worker_state["enforced"] = _CALLBACK_ENFORCEMENT.enforced
                 worker_state["failures"] = list(_CALLBACK_FAILURES.failures)
-                worker_state["timing"] = _timing.since(timing_before)
 
         try:
             return _run_with_deep_recursion(_run_and_capture, depth_need=depth_need, nodes=depth)
@@ -19865,10 +19863,6 @@ def _scoped_deep_recursion(fn: _F) -> _F:
                 if worker_state.get("enforced"):
                     _CALLBACK_ENFORCEMENT.enforced = True
                 _CALLBACK_FAILURES.failures.extend(worker_state.get("failures", ()))
-                # The layer-timing totals are per thread too: the FFI time charged on
-                # the worker (the whole Rust simplex of a 100k-column LP) is carried
-                # back, or the stamp reports it as Python (rust_time = 0).
-                _timing.absorb(worker_state.get("timing", {}))
 
     return cast(_F, wrapper)
 

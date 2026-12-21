@@ -4430,8 +4430,13 @@ def stack(arrays: Sequence, axis: int = 0) -> np.ndarray:
     return np.stack(parts, axis=axis)
 
 
-def _model_is_linear(model) -> bool:
-    """Whether ``model`` is an LP or MILP (memoised classification; False when unsure)."""
+def _is_linear_model(model: "Model") -> bool:
+    """Whether ``model`` is an LP or MILP, for the no-bound diagnostic (#2750).
+
+    :func:`~discopt._relax.problem_classifier.classify_problem` is memoised and
+    answers NLP/MINLP (never LP/MILP) when it cannot analyse a model, so a model
+    it cannot read keeps the generic diagnostic.
+    """
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
 
     return classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP)
@@ -13919,22 +13924,31 @@ class Model:
         elif (
             isinstance(result, SolveResult)
             and result.bound is None
-            and result.status in ("time_limit", "node_limit", "iteration_limit")
+            and result.status not in ("infeasible", "unbounded")
             and not _no_bound_by_design
-            and _model_is_linear(self)
+            and _is_linear_model(self)
         ):
-            # An LP or MILP has no envelope to miss: the engine solves it as written,
-            # so a missing bound at a limit means the limit came first. The advice
-            # below (envelope, epigraph) misdirected exactly this case: a 800 x
-            # 250,000 LP stopped on its time limit and was told to reformulate a
-            # nonlinear term it does not have.
-            _logging.getLogger("discopt.solver").warning(
-                "No valid dual bound was produced for model %r: the solve stopped on "
-                "its %s before the LP/MILP engine proved a bound. The model is linear, "
-                "so no reformulation is needed; a larger limit is.",
-                self.name,
-                result.status,
-            )
+            # #2750: a linear model has no nonlinear term, so the envelope/epigraph
+            # advice below cannot apply. Measured: an 800 x 20,000 LP stopped on
+            # ``time_limit=1`` was told a nonlinear term with no envelope was the
+            # usual cause. Say what stopped it instead.
+            if result.status in ("time_limit", "node_limit", "iteration_limit"):
+                _logging.getLogger("discopt.solver").warning(
+                    "No valid dual bound was produced for model %r: the solve stopped "
+                    "on its %s before producing one. The model is linear, so the "
+                    "limit is the cause; a larger limit gives the solve time to "
+                    "finish. The result cannot be certified globally optimal.",
+                    self.name,
+                    result.status.replace("_", " "),
+                )
+            else:
+                _logging.getLogger("discopt.solver").warning(
+                    "No valid dual bound was produced for model %r (status=%s). The "
+                    "model is linear, so no relaxation envelope is involved. The "
+                    "result cannot be certified globally optimal.",
+                    self.name,
+                    result.status,
+                )
         elif (
             isinstance(result, SolveResult)
             and result.bound is None

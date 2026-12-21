@@ -81,6 +81,14 @@ thread_local! {
 /// refused at about 125 ms each); HiGHS, which has no exact check, decides it in
 /// 0.04 s.
 ///
+/// #2722: `lp_presolve::solve_equality_presolved` enters it for the reduced LP, whose
+/// every non-`Optimal` result it declines before solving the given LP from scratch.
+/// Measured with the Rust engine on HiGHS's `refinery` (infeasible): the reduced LP
+/// cost 18 refused exact attempts (about 1.5 s) before presolve declined it, and with
+/// those gone its uncertified exit still ran the cold re-solves (LP call 0.129 s ->
+/// 0.033 s without them); `vol1`'s reduced LP was proved infeasible, and the proof
+/// discarded.
+///
 /// **Why it is sound.** The check can only turn a refused float ray into a proof of
 /// infeasibility; skipping it can never make an LP report `Optimal`, and a point the
 /// heuristic does find is re-validated against the original rows either way. Callers
@@ -98,6 +106,29 @@ impl Drop for ExactFarkasNotNeeded {
     fn drop(&mut self) {
         NOT_NEEDED.with(|c| c.set(c.get() - 1));
     }
+}
+
+/// `DISCOPT_FARKAS_SMALL_CORRECTION` (read once; default ON, `=0` opts out to the
+/// legacy rules, garbage refused): keep the exact rung's correction `dy` at the size of
+/// the float ray's error (#2722). Two parts, one aim:
+/// * [`solve_rect`] picks its pivots by threshold Markowitz ([`Markowitz::pick`]) instead of the sparsest
+///   equation's first entry;
+/// * the seed of each orientation ([`orient_seed`]) holds only the noise-level open
+///   columns whose reduced cost can select an open side in that orientation.
+///
+/// Bound-changing only in which LPs the exact rung certifies: the arithmetic is exact
+/// and the final test is unchanged, so neither part can certify an LP that is not empty
+/// within tolerance.
+fn small_correction_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("DISCOPT_FARKAS_SMALL_CORRECTION") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_FARKAS_SMALL_CORRECTION must be 0 or 1, got {other:?}"),
+        },
+    })
 }
 
 thread_local! {
@@ -985,8 +1016,9 @@ fn selects_open(rc: &BigRational, l: f64, u: f64) -> bool {
 /// Solve `M dy = rhs` where row `k` of `M` is column `cols_s[k]` of `A` restricted to
 /// the rows it touches (unknowns: `dy_i` for every touched row; free unknowns are 0).
 /// `None` when an equation reduces to `0 = c ≠ 0` (no exact zero is reachable on this
-/// set) or the work caps are hit. On the fraction-free route ([`ff_active`]) by
-/// [`super::exact_ff::solve_rect_ff`], which returns the same solution; a work bound
+/// set) or the work caps are hit. With the legacy pivots on the fraction-free route
+/// ([`ff_active`]) by [`super::exact_ff::solve_rect_ff`], which returns the same
+/// solution as [`solve_rect_q`]; a work bound
 /// past a cap there marks the attempt for a rerun by the reference
 /// ([`farkas_exact_open_try`]).
 fn solve_rect(
@@ -995,10 +1027,30 @@ fn solve_rect(
     rhs: &[BigRational],
     spent: &mut u64,
 ) -> Option<BTreeMap<usize, BigRational>> {
+    #[cfg(test)]
+    let markowitz = PIVOT_OVERRIDE
+        .with(|c| c.get())
+        .unwrap_or_else(small_correction_enabled);
+    #[cfg(not(test))]
+    let markowitz = small_correction_enabled();
+    // #2722's threshold Markowitz pivots (`DISCOPT_FARKAS_SMALL_CORRECTION`) run on the
+    // rational elimination. The fraction-free route (#2720) replays the legacy
+    // fewest-nonzeros pivots, whose correction `dy` blew up on `vol1`, and its rows carry
+    // unreduced scalars, so the magnitudes the Markowitz test compares (`lg`, of the
+    // reduced rational) are not at hand there without a gcd per entry. Measured on the
+    // merged tree (fresh process, 3 reps): `vol1` 0.118 s here vs 0.598 s on the
+    // fraction-free legacy route, `refinery` 0.108 vs 0.456 s; the misc05inf exact probe
+    // (`test_2225_iis_rust_probes`, 400 nodes) 0.61 vs 0.52 s, same verdicts and counters.
+    if markowitz {
+        return solve_rect_with(cols, cols_s, rhs, spent, true);
+    }
     use super::exact_ff::{solve_rect_ff, FfSolve};
     if !ff_active() {
         return solve_rect_q(cols, cols_s, rhs, spent);
     }
+    crate::profile::incr(crate::profile::Ctr::FarkasFfSolve);
+    #[cfg(test)]
+    FF_SOLVES.with(|c| c.set(c.get() + 1));
     let out = solve_rect_ff(cols, cols_s, rhs, spent, MAX_WORK, MAX_TOTAL_WORK);
     if ff_mode() == FfMode::Check {
         // The reference on the same system, with a fresh total: the fast route's per-
@@ -1030,13 +1082,54 @@ fn solve_rect(
     }
 }
 
-/// The reference form of [`solve_rect`]: sparse rational Gaussian elimination,
-/// fewest-nonzeros pivots.
+/// The reference form of [`solve_rect`] on the fraction-free route: sparse rational
+/// Gaussian elimination, fewest-nonzeros pivots.
 fn solve_rect_q(
     cols: &SparseCols,
     cols_s: &[usize],
     rhs: &[BigRational],
     spent: &mut u64,
+) -> Option<BTreeMap<usize, BigRational>> {
+    solve_rect_with(cols, cols_s, rhs, spent, false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: replayed [`Markowitz::pick`] calls by branch (stopped at a `(0, 0)`
+    /// key, best key after a full scan, empty equation).
+    static PICK_BRANCHES: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+#[cfg(test)]
+fn note_pick_branch(i: usize) {
+    PICK_BRANCHES.with(|c| {
+        let mut a = c.get();
+        a[i] += 1;
+        c.set(a);
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: this thread's fraction-free [`solve_rect`] calls.
+    static FF_SOLVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the pivot rule of this thread's [`solve_rect`] calls (on the legacy
+    /// rule a fraction-free scope still takes the fraction-free elimination).
+    static PIVOT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`solve_rect`] with the pivot rule given: threshold Markowitz ([`Markowitz::pick`]) or
+/// the legacy one.
+fn solve_rect_with(
+    cols: &SparseCols,
+    cols_s: &[usize],
+    rhs: &[BigRational],
+    spent: &mut u64,
+    markowitz: bool,
 ) -> Option<BTreeMap<usize, BigRational>> {
     let _t = crate::profile::Timer::new(crate::profile::Phase::FarkasExactSolve);
     // Equations as maps row-unknown -> coefficient, with the rhs alongside.
@@ -1057,29 +1150,72 @@ fn solve_rect_q(
     let mut work = 0u64;
     let mut pivots: Vec<(usize, usize)> = Vec::new(); // (equation, unknown)
     let mut done = vec![false; eqs.len()];
+    let n_unknowns = eqs
+        .iter()
+        .filter_map(|(e, _)| e.keys().next_back())
+        .max()
+        .map_or(0, |&v| v + 1);
+    let mut mk = markowitz.then(|| Markowitz::new(&eqs, n_unknowns));
     loop {
-        // Pick the unfinished equation with the fewest nonzeros; pivot on its first.
-        let next = (0..eqs.len())
-            .filter(|&k| !done[k])
-            .min_by_key(|&k| (eqs[k].0.len(), k));
-        let Some(k) = next else { break };
-        done[k] = true;
-        if eqs[k].0.is_empty() {
-            if !eqs[k].1.is_zero() {
-                return None; // 0 = c, c ≠ 0
+        let pick = if let Some(mk) = mk.as_ref() {
+            let pick = mk.pick(&eqs);
+            // Every test that solves under the Markowitz rule replays the reference.
+            #[cfg(test)]
+            assert_eq!(
+                pick,
+                pivot_markowitz(&eqs, &done, n_unknowns, &mut Vec::new()),
+                "the incremental pick must equal the recomputed one"
+            );
+            pick
+        } else {
+            // Legacy: the unfinished equation with the fewest nonzeros, its first entry.
+            match (0..eqs.len())
+                .filter(|&k| !done[k])
+                .min_by_key(|&k| (eqs[k].0.len(), k))
+            {
+                None => Pick::Done,
+                Some(k) if eqs[k].0.is_empty() => Pick::Empty(k),
+                Some(k) => Pick::Pivot(k, *eqs[k].0.keys().next().expect("nonempty")),
             }
-            continue; // a dependent equation, consistent
+        };
+        let (k, var) = match pick {
+            Pick::Done => break,
+            Pick::Empty(k) => {
+                done[k] = true;
+                if let Some(mk) = mk.as_mut() {
+                    mk.finish(k, &eqs[k].0);
+                }
+                if !eqs[k].1.is_zero() {
+                    return None; // 0 = c, c ≠ 0
+                }
+                continue; // a dependent equation, consistent
+            }
+            Pick::Pivot(k, var) => (k, var),
+        };
+        done[k] = true;
+        if let Some(mk) = mk.as_mut() {
+            mk.finish(k, &eqs[k].0);
         }
-        let (&var, p) = eqs[k].0.iter().next().map(|(a, b)| (a, b.clone())).unwrap();
+        let p = eqs[k].0[&var].clone();
         let prow: Vec<(usize, BigRational)> =
             eqs[k].0.iter().map(|(a, b)| (*a, b.clone())).collect();
         let prhs = eqs[k].1.clone();
         let row_bits: u64 = prow.iter().map(|(_, v)| bits(v)).max().unwrap_or(1) + bits(&prhs);
-        for (r, eq) in eqs.iter_mut().enumerate() {
+        // Under the Markowitz state only the unfinished equations holding `var` (in
+        // ascending order, as the full scan meets them); otherwise every equation.
+        let targets: Vec<usize> = match mk.as_ref() {
+            Some(mk) => mk.rows_of[var].iter().copied().collect(),
+            None => (0..eqs.len()).collect(),
+        };
+        for r in targets {
             if r == k || done[r] {
                 continue;
             }
+            let eq = &mut eqs[r];
             let Some(c) = eq.0.remove(&var) else { continue };
+            if let Some(mk) = mk.as_mut() {
+                mk.remove(r, var, &c);
+            }
             let f = c / &p;
             let step = (prow.len() as u64 + 1) * (bits(&f) + row_bits);
             work += step;
@@ -1092,7 +1228,16 @@ fn solve_rect_q(
                 if *col == var {
                     continue;
                 }
-                let nv = eq.0.get(col).cloned().unwrap_or_else(BigRational::zero) - &f * v;
+                let old = eq.0.get(col);
+                let nv = old.cloned().unwrap_or_else(BigRational::zero) - &f * v;
+                if let Some(mk) = mk.as_mut() {
+                    if let Some(o) = old {
+                        mk.remove(r, *col, o);
+                    }
+                    if !nv.is_zero() {
+                        mk.add(r, *col, &nv);
+                    }
+                }
                 if nv.is_zero() {
                     eq.0.remove(col);
                 } else {
@@ -1100,6 +1245,11 @@ fn solve_rect_q(
                 }
             }
             eq.1 = &eq.1 - &f * &prhs;
+            if eq.0.is_empty() {
+                if let Some(mk) = mk.as_mut() {
+                    mk.empty.insert(r);
+                }
+            }
         }
         pivots.push((k, var));
     }
@@ -1119,6 +1269,217 @@ fn solve_rect_q(
         sol.insert(var, acc / piv);
     }
     Some(sol)
+}
+
+/// What [`solve_rect`] does next.
+#[derive(Debug, PartialEq, Eq)]
+enum Pick {
+    /// Every equation is pivoted or empty.
+    Done,
+    /// An unfinished equation with no unknown left: consistent iff its rhs is zero.
+    Empty(usize),
+    /// Eliminate unknown `.1` using equation `.0`.
+    Pivot(usize, usize),
+}
+
+/// `floor(log2 |v|)` to within one, for `v != 0`; only used to compare magnitudes.
+fn lg(v: &BigRational) -> i64 {
+    v.numer().bits() as i64 - v.denom().bits() as i64
+}
+
+/// How far below the largest entry of its equation, and of its unknown's column, a
+/// pivot may be (in powers of two) under [`Markowitz::pick`].
+const PIVOT_SLACK_LG: i64 = 4;
+
+/// The state the threshold Markowitz rule (`pivot_markowitz`, kept as the tests'
+/// reference) recomputed on every call, kept up to date by [`solve_rect`]'s elimination
+/// instead: each unknown's count of unfinished equations
+/// and the multiset of its entries' magnitudes (`lg`), the unfinished equations, and
+/// those of them left empty. [`Markowitz::pick`] returns exactly the reference's pivot
+/// (every test solve replays both), for the cost of the entries it
+/// scans before the first key no later entry can beat. Measured (#2722, `cplex1`, 3005
+/// pivots): the recomputing rule spent 120 ms choosing pivots, the legacy rule 8.5 ms.
+struct Markowitz {
+    /// The unfinished equations holding each unknown (its count is the set's size).
+    rows_of: Vec<BTreeSet<usize>>,
+    mags: Vec<BTreeMap<i64, u32>>,
+    unfinished: BTreeSet<usize>,
+    empty: BTreeSet<usize>,
+}
+
+impl Markowitz {
+    fn new(eqs: &[(BTreeMap<usize, BigRational>, BigRational)], n_unknowns: usize) -> Self {
+        let mut mk = Markowitz {
+            rows_of: vec![BTreeSet::new(); n_unknowns],
+            mags: vec![BTreeMap::new(); n_unknowns],
+            unfinished: (0..eqs.len()).collect(),
+            empty: BTreeSet::new(),
+        };
+        for (k, (e, _)) in eqs.iter().enumerate() {
+            if e.is_empty() {
+                mk.empty.insert(k);
+            }
+            for (&v, a) in e {
+                mk.add(k, v, a);
+            }
+        }
+        mk
+    }
+
+    fn add(&mut self, k: usize, v: usize, a: &BigRational) {
+        self.rows_of[v].insert(k);
+        *self.mags[v].entry(lg(a)).or_insert(0) += 1;
+    }
+
+    fn remove(&mut self, k: usize, v: usize, a: &BigRational) {
+        self.rows_of[v].remove(&k);
+        let l = lg(a);
+        let m = self.mags[v].get_mut(&l).expect("magnitude tracked");
+        *m -= 1;
+        if *m == 0 {
+            self.mags[v].remove(&l);
+        }
+    }
+
+    /// Equation `k` is pivoted or found empty: its entries leave the column counts.
+    fn finish(&mut self, k: usize, e: &BTreeMap<usize, BigRational>) {
+        self.unfinished.remove(&k);
+        self.empty.remove(&k);
+        for (&v, a) in e {
+            self.remove(k, v, a);
+        }
+    }
+
+    /// The reference rule's pick (`pivot_markowitz`, whose doc gives the rule and why).
+    /// Its keys are `>= (0, 0)` and it keeps the first
+    /// strict minimum in (equation, unknown) order, so the first `(0, 0)` key is its
+    /// answer and the scan stops there.
+    fn pick(&self, eqs: &[(BTreeMap<usize, BigRational>, BigRational)]) -> Pick {
+        if let Some(&k) = self.empty.first() {
+            #[cfg(test)]
+            note_pick_branch(2);
+            return Pick::Empty(k);
+        }
+        if self.unfinished.is_empty() {
+            return Pick::Done;
+        }
+        let mut best: Option<((usize, i64), usize, usize)> = None;
+        for &k in &self.unfinished {
+            let e = &eqs[k].0;
+            let r = e.len() - 1;
+            let row_max = e.values().map(lg).max().expect("nonempty");
+            for (&v, a) in e {
+                let col_max = *self.mags[v].last_key_value().expect("counted").0;
+                let c = self.rows_of[v].len();
+                let la = lg(a);
+                if la < col_max - PIVOT_SLACK_LG || la < row_max - PIVOT_SLACK_LG {
+                    continue;
+                }
+                let key = (r * (c - 1), col_max - la);
+                if best.as_ref().is_none_or(|(b, _, _)| key < *b) {
+                    if key == (0, 0) {
+                        #[cfg(test)]
+                        note_pick_branch(0);
+                        return Pick::Pivot(k, v);
+                    }
+                    best = Some((key, k, v));
+                }
+            }
+        }
+        // The entry of largest `lg` over the unfinished equations is the largest of its
+        // equation and of its unknown's column, so it passes both tests: `best` is set.
+        // (The reference's sparsest-equation fallback is unreachable for that reason.)
+        let (_, k, v) = best.expect("the largest entry passes both threshold tests");
+        #[cfg(test)]
+        note_pick_branch(1);
+        Pick::Pivot(k, v)
+    }
+}
+
+/// #2722: the next pivot of [`solve_rect`] by threshold Markowitz with a rook-style
+/// test: among the entries within `2^PIVOT_SLACK_LG` of the largest magnitude in BOTH
+/// their equation and their unknown's column (over the unfinished equations), the one
+/// of least Markowitz cost `(r - 1)(c - 1)`, then the largest relative to its column,
+/// then the first in (equation, unknown) order. When no entry passes both, the largest
+/// entry of the sparsest unfinished equation.
+///
+/// **Why.** The system is underdetermined (an unknown per row the held columns touch)
+/// and every unknown left unpivoted is set to zero, so the pivots choose WHICH exact
+/// solution `dy` is returned, and with it how far the correction moves `y`. The legacy
+/// rule (the sparsest equation's first entry, by row index) ignores magnitude. Measured
+/// on `vol1` (HiGHS `check/instances`, Rust engine): a correction right-hand side of
+/// `4e-11` came back as `|dy| = 5e7` to `1e19`, on rays whose float Farkas value was
+/// about 1000 times the final test's margin; every such ray was then refuted, and 29
+/// of 32 exact attempts failed (2.8 of a 3.0 s solve). A pivot that is small in its
+/// equation divides that equation's right-hand side by a small number; one small in
+/// its column makes large multipliers. Bounding both keeps the chosen basic solution
+/// near the size the data allows. The arithmetic stays exact, so this changes which
+/// certificate is FOUND, never whether one is valid: the final test decides that.
+///
+/// [`solve_rect`] runs it as [`Markowitz::pick`], which keeps this function's state
+/// incrementally; this recomputing form is the reference the tests replay it against.
+#[cfg(test)]
+fn pivot_markowitz(
+    eqs: &[(BTreeMap<usize, BigRational>, BigRational)],
+    done: &[bool],
+    n_unknowns: usize,
+    col: &mut Vec<(i64, usize)>,
+) -> Pick {
+    col.clear();
+    col.resize(n_unknowns, (i64::MIN, 0));
+    let mut any = false;
+    for (k, (e, _)) in eqs.iter().enumerate() {
+        if done[k] {
+            continue;
+        }
+        if e.is_empty() {
+            return Pick::Empty(k);
+        }
+        any = true;
+        for (&v, a) in e {
+            let c = &mut col[v];
+            c.0 = c.0.max(lg(a));
+            c.1 += 1;
+        }
+    }
+    if !any {
+        return Pick::Done;
+    }
+    let mut best: Option<((usize, i64), usize, usize)> = None;
+    let mut sparsest: Option<(usize, usize)> = None; // (length, equation)
+    for (k, (e, _)) in eqs.iter().enumerate() {
+        if done[k] {
+            continue;
+        }
+        if sparsest.is_none_or(|(len, _)| e.len() < len) {
+            sparsest = Some((e.len(), k));
+        }
+        let r = e.len() - 1;
+        let row_max = e.values().map(lg).max().expect("nonempty");
+        for (&v, a) in e {
+            let (col_max, c) = col[v];
+            let la = lg(a);
+            if la < col_max - PIVOT_SLACK_LG || la < row_max - PIVOT_SLACK_LG {
+                continue;
+            }
+            let key = (r * (c - 1), col_max - la);
+            if best.as_ref().is_none_or(|(b, _, _)| key < *b) {
+                best = Some((key, k, v));
+            }
+        }
+    }
+    if let Some((_, k, v)) = best {
+        return Pick::Pivot(k, v);
+    }
+    let (_, k) = sparsest.expect("an unfinished equation");
+    let mut v_best = None;
+    for (&v, a) in &eqs[k].0 {
+        let la = lg(a);
+        if v_best.is_none_or(|(l, _)| la > l) {
+            v_best = Some((la, v));
+        }
+    }
+    Pick::Pivot(k, v_best.expect("nonempty").1)
 }
 
 /// One orientation: try to turn `y` into an exact Farkas certificate. With `seed`,
@@ -1799,7 +2160,14 @@ fn farkas_exact_open_try_inner(
         // instead of a dozen growing ones); if that system is inconsistent, the
         // round-by-round correction decides, as before. Either way only the exact
         // inequality at the end certifies.
-        if !seed.is_empty() && certify_one(&ys, cols, n, b, l, u, &seed) {
+        let oriented;
+        let seed = if small_correction_enabled() {
+            oriented = orient_seed(&seed, &ys, cols, l, u);
+            &oriented
+        } else {
+            &seed
+        };
+        if !seed.is_empty() && certify_one(&ys, cols, n, b, l, u, seed) {
             crate::profile::incr(crate::profile::Ctr::FarkasExactRescue);
             crate::profile::incr(crate::profile::Ctr::FarkasExactSeeded);
             if sgn < 0.0 {
@@ -1816,6 +2184,31 @@ fn farkas_exact_open_try_inner(
         }
     }
     false
+}
+
+/// #2722: the columns of `seed` (from [`noise_open_columns`]) worth holding for the
+/// orientation `ys`: free columns, and a one-sided open column only when the float sign
+/// of `(Aᵀys)_j` does not already select its finite side (`u_j = INF`: `t >= 0`;
+/// `l_j = -INF`: `t <= 0`). Holding a column at an exact zero it does not need adds an
+/// equation to the correction, and with nearly dependent columns that forces a large
+/// `dy`. Only the starting set changes: a column left out whose exact reduced cost
+/// selects its open side is held by the first correction round. Measured on `vol1`
+/// (all 214 open columns are `[0, INF)`): the seeded attempt was refuted in both checks
+/// and the unseeded rounds certified (59 ms exact); oriented, the seeded attempt
+/// certifies (20 ms).
+fn orient_seed(seed: &[usize], ys: &[f64], cols: &SparseCols, l: &[f64], u: &[f64]) -> Vec<usize> {
+    seed.iter()
+        .copied()
+        .filter(|&j| {
+            let (lo_open, up_open) = (l[j] <= -INF, u[j] >= INF);
+            if lo_open && up_open {
+                return true;
+            }
+            let (rows, vals) = cols.col(j);
+            let t: f64 = rows.iter().zip(vals).map(|(&i, &a)| a * ys[i]).sum();
+            (up_open && t >= 0.0) || (lo_open && t <= 0.0)
+        })
+        .collect()
 }
 
 /// #2225: the open columns of `y`'s support whose float reduced cost `(Aᵀy)_j` is
@@ -2588,6 +2981,183 @@ mod tests {
         assert!(farkas_exact_open(&y, &c, n, m, &b, &l, &u));
     }
 
+    /// #2722: the pivot rule picks which exact solution of the underdetermined
+    /// correction is returned. One held column with a tiny entry on the lower row and
+    /// a unit entry on the upper one, right-hand side `1e-12`: the legacy rule pivots on
+    /// the first row and returns `dy ≈ 1.1`; the Markowitz rule pivots on the large
+    /// entry and returns `dy = 1e-12`. Both are exact solutions.
+    #[test]
+    fn markowitz_pivot_returns_the_small_correction_2722() {
+        // Column 0 touches rows 0 (coefficient 2^-40) and 1 (coefficient 1).
+        let c = SparseCols::from_csc(vec![0, 2], vec![0, 1], vec![2f64.powi(-40), 1.0]);
+        let rhs = vec![q(1e-12)];
+        for (markowitz, row) in [(false, 0usize), (true, 1usize)] {
+            let mut spent = 0;
+            let dy = solve_rect_with(&c, &[0], &rhs, &mut spent, markowitz).expect("consistent");
+            assert_eq!(dy.len(), 1, "one unknown pivoted, the other left at zero");
+            let (&i, v) = dy.iter().next().unwrap();
+            assert_eq!(i, row);
+            // The equation holds exactly whichever unknown carries it.
+            assert_eq!(q(c.col(0).1[i]) * v, rhs[0]);
+        }
+    }
+
+    /// #2722: the Markowitz rule solves what the legacy rule solves, on random sparse
+    /// consistent systems, and every returned `dy` satisfies every equation exactly;
+    /// an inconsistent system is refused by both.
+    #[test]
+    fn markowitz_pivot_solves_exactly_like_the_legacy_rule_2722() {
+        let mut state = 0x2722u64;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut checked = 0;
+        for _ in 0..200 {
+            let m = 2 + (rnd() % 7) as usize;
+            let k = 1 + (rnd() % 6) as usize;
+            let (mut ptr, mut idx, mut val) = (vec![0usize], Vec::new(), Vec::new());
+            for _ in 0..k {
+                for i in 0..m {
+                    if rnd() % 3 == 0 {
+                        idx.push(i);
+                        let e = (rnd() % 41) as i32 - 20;
+                        let s = if rnd() % 2 == 0 { 1.0 } else { -1.0 };
+                        val.push(s * (1 + rnd() % 7) as f64 * 2f64.powi(e));
+                    }
+                }
+                ptr.push(idx.len());
+            }
+            let c = SparseCols::from_csc(ptr, idx, val);
+            let set: Vec<usize> = (0..k).collect();
+            // A consistent right-hand side: A_Sᵀ z for a random z, sometimes perturbed.
+            let z: Vec<f64> = (0..m).map(|_| (rnd() % 9) as f64 - 4.0).collect();
+            let perturb = rnd() % 4 == 0;
+            let rhs: Vec<BigRational> = set
+                .iter()
+                .enumerate()
+                .map(|(t, &j)| {
+                    let (rows, vals) = c.col(j);
+                    let mut s = BigRational::zero();
+                    for (a, &i) in rows.iter().enumerate() {
+                        s += q(vals[a]) * q(z[i]);
+                    }
+                    if perturb && t == 0 {
+                        s += BigRational::one();
+                    }
+                    s
+                })
+                .collect();
+            let mut sp = 0;
+            let legacy = solve_rect_with(&c, &set, &rhs, &mut sp, false);
+            let mut sp = 0;
+            let new = solve_rect_with(&c, &set, &rhs, &mut sp, true);
+            assert_eq!(
+                legacy.is_some(),
+                new.is_some(),
+                "the rules agree on consistency"
+            );
+            if !perturb {
+                assert!(new.is_some(), "a consistent system is solved");
+            }
+            for dy in [legacy, new].into_iter().flatten() {
+                for (t, &j) in set.iter().enumerate() {
+                    let (rows, vals) = c.col(j);
+                    let mut s = BigRational::zero();
+                    for (a, &i) in rows.iter().enumerate() {
+                        if let Some(v) = dy.get(&i) {
+                            s += q(vals[a]) * v;
+                        }
+                    }
+                    assert_eq!(s, rhs[t], "every equation holds exactly");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 200, "the probe checked {checked} equations");
+        // Every Markowitz solve above replayed each incremental pick against the
+        // recomputing reference (`solve_rect_with`); each branch of the pick must have run.
+        let b = PICK_BRANCHES.with(|c| c.get());
+        assert!(b.iter().all(|&n| n > 0), "pick branches replayed: {b:?}");
+    }
+
+    /// #2722: a certificate the legacy pivot cannot find and the Markowitz pivot does.
+    /// Two copies of `{2^-60 x0 + x2 = 20, x0 + x1 = 0}`, `x0` free, `x1 ∈ [0, 1]`,
+    /// `x2 ∈ [0, 10]` (so `x2 ≈ 20 > 10`: empty). Its certificates have
+    /// `y1 = -2^-60 y0` per block. The float ray carries `±2^-50` of noise on `y1`, which
+    /// leaves a reduced cost on the free `x0`: no float rung certifies it. Holding `x0`
+    /// at zero, the legacy pivot (row 0, coefficient `2^-60`) moves `y0` by `∓1024`,
+    /// flipping one block's sign in each orientation of the ray, and both are refuted;
+    /// the Markowitz pivot moves `y1` by `∓2^-50`, and the ray certifies.
+    #[test]
+    fn markowitz_pivot_finds_the_certificate_the_legacy_pivot_misses_2722() {
+        let t = 2f64.powi(-60);
+        let block = |r: usize| {
+            vec![
+                (vec![r, r + 1], vec![t, 1.0]), // x0, free
+                (vec![r + 1], vec![1.0]),       // x1 in [0, 1]
+                (vec![r], vec![1.0]),           // x2 in [0, 10]
+            ]
+        };
+        let (mut ptr, mut idx, mut val) = (vec![0usize], Vec::new(), Vec::new());
+        for (rows, vals) in block(0).into_iter().chain(block(2)) {
+            idx.extend(rows);
+            val.extend(vals);
+            ptr.push(idx.len());
+        }
+        let c = SparseCols::from_csc(ptr, idx, val);
+        let (m, n) = (4, 6);
+        let b = vec![20.0, 0.0, 20.0, 0.0];
+        let l = vec![-INF, 0.0, 0.0, -INF, 0.0, 0.0];
+        let u = vec![INF, 1.0, 10.0, INF, 1.0, 10.0];
+        let e = 2f64.powi(-50);
+        let y = vec![1.0, -t + e, 1.0, -t - e];
+        assert!(!super::super::primal::farkas_ray_certifies_raw(
+            &y, &c, n, m, &b, &l, &u
+        ));
+        assert!(
+            noise_open_columns(&y, &c, n, &l, &u).is_empty(),
+            "no seed: the rounds decide"
+        );
+        let run = |markowitz: bool| {
+            PIVOT_OVERRIDE.with(|o| o.set(Some(markowitz)));
+            let ok = farkas_exact_open_try(&y, &c, n, &b, &l, &u);
+            PIVOT_OVERRIDE.with(|o| o.set(None));
+            ok
+        };
+        assert!(
+            !run(false),
+            "the legacy pivot's correction leaves the certificate cone"
+        );
+        assert!(
+            run(true),
+            "the Markowitz pivot's correction stays at noise size"
+        );
+        // A feasible variant (x2 up to 30) is refused by both rules.
+        let u_feas = vec![INF, 1.0, 30.0, INF, 1.0, 30.0];
+        for markowitz in [false, true] {
+            PIVOT_OVERRIDE.with(|o| o.set(Some(markowitz)));
+            assert!(!farkas_exact_open_try(&y, &c, n, &b, &l, &u_feas));
+            PIVOT_OVERRIDE.with(|o| o.set(None));
+        }
+    }
+
+    /// #2722: the oriented seed keeps a free column always, a `[l, INF)` column only
+    /// when its float reduced cost is `>= 0` in this orientation, and a `(-INF, u]`
+    /// column only when it is `<= 0`.
+    #[test]
+    fn orient_seed_keeps_columns_that_can_select_an_open_side_2722() {
+        // One row; columns: free, [0, INF), (-INF, 0], each with coefficient +1.
+        let c = SparseCols::from_csc(vec![0, 1, 2, 3], vec![0, 0, 0], vec![1.0, 1.0, 1.0]);
+        let (l, u) = (vec![-INF, 0.0, -INF], vec![INF, INF, 0.0]);
+        let seed = vec![0, 1, 2];
+        assert_eq!(orient_seed(&seed, &[1e-17], &c, &l, &u), vec![0, 1]);
+        assert_eq!(orient_seed(&seed, &[-1e-17], &c, &l, &u), vec![0, 2]);
+        assert_eq!(orient_seed(&seed, &[0.0], &c, &l, &u), vec![0, 1, 2]);
+    }
+
     /// #2225: inside `ExactFarkasNotNeeded` the verifier skips only the exact rescue.
     /// A ray only the exact check certifies is refused there and certified again once
     /// the (nested) scopes have dropped.
@@ -2917,6 +3487,10 @@ mod tests {
     /// verdict and hands back the same ray, on certifiable and feasible systems alike.
     #[test]
     fn fraction_free_route_matches_reference_2720() {
+        // The fraction-free elimination serves the legacy pivots only (#2722's Markowitz
+        // pivots stay rational), so pin them, and check the route ran.
+        PIVOT_OVERRIDE.with(|o| o.set(Some(false)));
+        FF_SOLVES.with(|c| c.set(0));
         let mut r = Lcg(0x2723);
         let (mut certified, mut refused) = (0usize, 0usize);
         for k in 0..3000 {
@@ -2937,7 +3511,38 @@ mod tests {
                 refused += 1;
             }
         }
+        PIVOT_OVERRIDE.with(|o| o.set(None));
         assert!(certified > 300 && refused > 1000, "{certified} / {refused}");
+        assert!(
+            FF_SOLVES.with(|c| c.get()) > 1000,
+            "the fraction-free route never ran"
+        );
+    }
+
+    /// #2722: on the default (Markowitz) pivots a fraction-free scope stays on the
+    /// rational elimination, with the same verdicts and rays as outside the scope.
+    #[test]
+    fn markowitz_pivots_stay_rational_in_a_fraction_free_scope_2722() {
+        PIVOT_OVERRIDE.with(|o| o.set(Some(true)));
+        FF_SOLVES.with(|c| c.set(0));
+        let mut r = Lcg(0x2724);
+        let mut certified = 0usize;
+        for k in 0..600 {
+            let (c, _m, n, b, l, u, y) = random_case(&mut r, k % 2 == 0);
+            clear_certified_ray();
+            let want = farkas_exact_open_try_inner(&y, &c, n, &b, &l, &u);
+            let want_ray = take_certified_ray();
+            let got = {
+                let _ff = FfScope::enter();
+                farkas_exact_open_try_inner(&y, &c, n, &b, &l, &u)
+            };
+            assert_eq!(got, want, "case {k}");
+            assert_eq!(take_certified_ray(), want_ray, "case {k}");
+            certified += want as usize;
+        }
+        PIVOT_OVERRIDE.with(|o| o.set(None));
+        assert!(certified > 50, "{certified}");
+        assert_eq!(FF_SOLVES.with(|c| c.get()), 0);
     }
 
     /// #2720: the route is not taken while a work sink is installed (a heuristic

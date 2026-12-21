@@ -826,9 +826,8 @@ def _solve(
 
     def _run(tol_eng, warm, budget):
         try:
-            # Charged at the FFI boundary like every other POUNCE call: without it
-            # the whole solver="pounce" LP/QP solve read as Python time
-            # (rust_time = pounce_time = 0 on a 2.3 s lp-ipm solve).
+            # #2750: native POUNCE time; without the charge the whole IPM solve
+            # was reported as ``python_time`` with ``rust_time = pounce_time = 0``.
             with _timing.charge("pounce"):
                 return _pounce_solve_qp(
                     P=P_eng,
