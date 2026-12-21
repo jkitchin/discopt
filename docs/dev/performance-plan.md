@@ -25270,7 +25270,7 @@ The INF total is 0.23 s over HiGHS, and two instances account for it:
 - `gas11` (+0.08 s, unbounded) came in with #2705's synthetic refactorization clock
   (default ON on `main`): phase 1 takes 3,456 pivots with it and 846 with
   `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK=0` (0.19 vs 0.12 s); on the tree before that merge the
-  same panel had it at 0.115 s (HiGHS 0.095).
+  same panel had it at 0.115 s (HiGHS 0.095). Tracked in #2747.
 
 Without those two the INF totals are R 1.32 s, H 1.65 s.
 

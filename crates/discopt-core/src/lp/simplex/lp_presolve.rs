@@ -1520,6 +1520,12 @@ const MIN_REDUCTION: f64 = 0.01;
 /// nearly a certificate in floating point ([`ray_score`]: no open side beyond round-off,
 /// a margin not below `-1e-9` of its scale): a ray far from one does not certify, and its
 /// exact attempt cost 0.12 s on vol1's given LP.
+///
+/// The verdict rests only on that test on the given data, so a wrong postsolve can lose a
+/// certificate but never forge one. That holds outside a `TrustFloatInfeasible` scope
+/// (#2720): inside one (a heuristic sub-MIP) `farkas_ray_certifies_cols` takes the float
+/// verdict without the exact test. The pure-LP route that calls this is not run inside
+/// such a scope; a caller that reaches it from one gets a heuristic verdict, not a proof.
 #[allow(clippy::too_many_arguments)]
 fn certify_mapped(
     p: &LpPresolved,
