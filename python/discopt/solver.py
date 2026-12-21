@@ -13611,8 +13611,9 @@ def _mip_nlp_abs_gap_unhonoured(
     """Would the MIP-NLP call drop an ``abs_gap_tolerance`` the caller set (#2730)?
 
     Honoured by ``oa``/``ecp``/``lp_nlp_bb`` on the in-house or HiGHS master under
-    the default profile. A Gurobi master and the SHOT profile's direct strategies
-    stop on their own criteria, and ``fp``/``goa`` never read it.
+    the default profile, and by ``goa`` (#2734). A Gurobi master and the SHOT
+    profile's direct strategies stop on their own criteria, and ``fp`` never
+    reads it.
     """
     if abs_gap_tolerance is None:
         return False
@@ -22291,6 +22292,15 @@ def solve_model(
             or _route_remaining < _CONVEX_ROUTE_FALLBACK_FLOOR_S
         ):
             assert _mip_nlp_result is not None  # only a raise leaves this None
+            # #2734: a method that resolved its own stopping pair (GOA: ``rel_gap``
+            # and ``abs_tol`` on AMP, ``rel_gap`` and the request on convex OA)
+            # is judged by it, as direct AMP is; ``None`` keeps this solve's abs.
+            _eff = getattr(_mip_nlp_result, "_effective_gap_tolerances", None)
+            if _eff is not None:
+                _GAP_TOLERANCES[-1] = (
+                    float(_eff[0]),
+                    _GAP_TOLERANCES[-1][1] if _eff[1] is None else float(_eff[1]),
+                )
             return _mip_nlp_result
         # A route that RAISED has no result to return, so the floor above cannot
         # apply to it -- returning ``None`` from ``solve_model`` would turn a

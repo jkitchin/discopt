@@ -9918,8 +9918,11 @@ def solve_goa(
     AMP-only options are honored on the nonconvex path; if supplied for a model
     that certifies convex and is handed to OA, they are ignored with a warning.
     """
+    from discopt.solvers._gap import requested_abs_gap_or_none
+
     t_start = time.perf_counter()
     provided_option_keys = frozenset(amp_options)
+    requested_abs = requested_abs_gap_or_none()
 
     rel_gap = amp_options.pop("rel_gap", gap_tolerance)
     max_iter = amp_options.pop("max_iter", max_iterations)
@@ -9986,6 +9989,10 @@ def solve_goa(
             **fp_kwargs,
         )
         result.wall_time += elapsed
+        # #2734: OA ran to ``rel_gap`` and the caller's absolute request (the
+        # AMP-only ``abs_tol`` was ignored, with the warning above), so that is
+        # the pair its certificate is judged by. ``None``: the solve's default.
+        result._effective_gap_tolerances = (float(rel_gap), requested_abs)
         return result
 
     goa_initial_point = initial_point
@@ -10074,6 +10081,11 @@ def solve_goa(
     from discopt.solvers.amp import solve_amp
 
     amp_kwargs["use_start_as_incumbent"] = use_start_as_incumbent
+    # #2734: direct AMP's precedence (``solve_model``'s AMP branch, #1243): an
+    # explicit ``abs_tol`` wins; otherwise the caller's ``abs_gap_tolerance``
+    # (zero included); otherwise AMP's default.
+    if "abs_tol" not in provided_option_keys and requested_abs is not None:
+        amp_kwargs["abs_tol"] = requested_abs
     result = solve_amp(
         model,
         rel_gap=rel_gap,
@@ -10085,6 +10097,8 @@ def solve_goa(
     )
     result.wall_time += elapsed
     result.mip_count += pre_amp_mip_count
+    # #2734: AMP ran to this pair, so its certificate is judged by it.
+    result._effective_gap_tolerances = (float(rel_gap), float(amp_kwargs["abs_tol"]))
     return result
 
 

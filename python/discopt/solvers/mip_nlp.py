@@ -859,7 +859,10 @@ def solve_mip_nlp(
 
 
 #: #2730: the methods whose every stopping test reads the requested absolute gap.
-ABS_GAP_HONOURING_METHODS = frozenset({"oa", "ecp", "lp_nlp_bb"})
+#: ``goa`` since #2734: its convex-OA branch runs ``solve_oa`` in the request's
+#: scope and its AMP branch maps the request to ``abs_tol`` (an explicit
+#: ``abs_tol`` still wins), as direct AMP does.
+ABS_GAP_HONOURING_METHODS = frozenset({"oa", "ecp", "lp_nlp_bb", "goa"})
 
 
 def abs_gap_tolerance_honoured(method: str) -> bool:

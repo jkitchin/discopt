@@ -92,6 +92,12 @@ def requested_abs_gap_scope(value: Optional[float]) -> Iterator[None]:
         _REQUESTED_ABS_GAP.reset(token)
 
 
+def requested_abs_gap_or_none() -> Optional[float]:
+    """The caller's absolute stopping tolerance, or ``None`` when none was
+    requested (#2734: a route with its own default keeps it)."""
+    return _REQUESTED_ABS_GAP.get()
+
+
 def requested_abs_gap() -> float:
     """The absolute STOPPING tolerance in force (#2730): the request, else
     :data:`GAP_ABS_TOL`. Proof validity (bound inversion) never reads this."""

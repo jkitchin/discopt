@@ -111,7 +111,7 @@ def test_an_explicit_value_selects_the_same_route_as_none(atol):
         (1e-3, "lp_nlp_bb", {"milp_solver": "highs"}, False),
         (0.0, "lp_nlp_bb", {}, False),
         (1e-3, "fp", {}, True),
-        (1e-3, "goa", {}, True),
+        (1e-3, "goa", {}, False),  # honoured since #2734
         (1e-3, "oa", {"milp_solver": "gurobi"}, True),
         (1e-3, "oa", {"mip_nlp_profile": "shot"}, True),
     ],
