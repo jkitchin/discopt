@@ -30353,6 +30353,87 @@ mod noise_relax_cutoff_2591 {
         assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
     }
 
+    /// Accepts the first point with `s >= 20` (rejecting lower ones with `s >= 20`)
+    /// and refuses every point after that, with rows (`s >= 20`, `s <= 19`) that
+    /// leave nothing. Stands in for a separator whose verdict on a point changes
+    /// between the two searches of a cutoff retry.
+    struct AcceptOnce(std::sync::atomic::AtomicBool);
+    impl MilpLazyHook for AcceptOnce {
+        fn separate(&self, x: &[f64]) -> MilpLazyVerdict {
+            use std::sync::atomic::Ordering;
+            let row = |coef: f64, rhs: f64| {
+                let mut coeffs = vec![0.0; x.len()];
+                coeffs[2] = coef;
+                GomoryCut { coeffs, rhs }
+            };
+            if !self.0.load(Ordering::SeqCst) {
+                if x[2] >= 20.0 - 1e-6 {
+                    self.0.store(true, Ordering::SeqCst);
+                    return MilpLazyVerdict::Accept;
+                }
+                return MilpLazyVerdict::Reject(vec![row(1.0, 20.0)]);
+            }
+            MilpLazyVerdict::Reject(vec![row(1.0, 20.0), row(-1.0, -19.0)])
+        }
+    }
+
+    /// #2764 review: the retry is seeded with the first search's incumbent, which
+    /// was verified only on rows relaxed over the cutoff box. When the retry refuses
+    /// it and finds nothing, the result reports no point: falling back to the first
+    /// search's would report one the original rows and the hook never accepted.
+    #[test]
+    fn refused_retry_seed_is_not_reported() {
+        use crate::profile::{counter, Ctr};
+        let (m, n, ns) = (2, 5, 3);
+        #[rustfmt::skip]
+        let dense = vec![
+            -1.0, 1.0, -5.55e-17, 1.0, 0.0,
+            0.0,  0.0, -1.0,      0.0, 1.0,
+        ];
+        let c = [10.0, 0.0, 1.0, 0.0, 0.0];
+        let l = [0.0; 5];
+        let u = [1.0, 1.0, INF, INF, INF];
+        let b = [-5.08e-17, -0.5];
+        let mut o = opts(ns, vec![0]);
+        o.initial_incumbent = Some(vec![1.0, 0.0, 0.5]);
+        let _pin = Pin::set(true);
+        let _guard = crate::profile::test_guard();
+        crate::profile::set_enabled(true);
+        crate::profile::reset();
+        let hook = AcceptOnce(std::sync::atomic::AtomicBool::new(false));
+        let r = solve_milp_lazy_hooked(
+            SparseCols::from_dense(&dense, m, n),
+            m,
+            n,
+            &c,
+            &l,
+            &u,
+            &b,
+            0.0,
+            &o,
+            None,
+            Some(&hook),
+        );
+        let (withdrawn, retried) = (
+            counter(Ctr::MilpNoiseRelaxCutoffWithdrawn),
+            counter(Ctr::MilpNoiseRelaxCutoffRetry),
+        );
+        crate::profile::set_enabled(false);
+        // The first search accepted a point (s = 20, above the cutoff 10.5), so it
+        // ended with an incumbent the cutoff box does not confirm, and retried.
+        assert!(
+            hook.0.into_inner(),
+            "the first search accepted no point: {r:?}"
+        );
+        assert!(withdrawn >= 1, "{r:?}");
+        assert_eq!(retried, 1, "the retry did not run: {r:?}");
+        assert_ne!(r.status, MilpStatus::Optimal, "{r:?}");
+        assert_ne!(r.status, MilpStatus::Feasible, "{r:?}");
+        // "No point" is `obj = inf`: `x` then holds a zero placeholder.
+        assert!(!r.obj.is_finite(), "a point was reported: {r:?}");
+        assert_eq!(r.bound, f64::NEG_INFINITY, "{r:?}");
+    }
+
     /// The other side of #2749: a check-in holding an incumbent at or below the
     /// cutoff sees the bound, and one above it does not.
     #[test]

@@ -12200,6 +12200,16 @@ class Model:
                 res.gap_certified = False
                 if res.status == "optimal":
                     res.status = "feasible"
+            if res.gap_certified:
+                # #2753: the recheck above clamps a crossed pair to gap 0 (the
+                # ``max(0, bound - objective)`` of a MAXIMIZE pair), so a repaired
+                # objective that moved PAST the bound -- by less than the crossing
+                # allowance, so not a refutation -- kept a certificate its own pair
+                # fails at both tolerances (|obj - bound| 6.1e-6 > 1e-6, gap 2e-4 >
+                # 1e-4). The #1536 test judges the published pair by its distance.
+                from discopt.solver import _refuse_unclosed_published_pair
+
+                _refuse_unclosed_published_pair(res, gtol, atol)
             if was_certified and not res.gap_certified:
                 stats["certificate/repair_decertified"] = 1.0
 
