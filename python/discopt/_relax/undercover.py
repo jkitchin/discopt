@@ -399,6 +399,10 @@ class Cover:
     clauses: list[Clause] = field(default_factory=list)
 
 
+class CoverTimeLimit(Exception):
+    """:func:`compute_cover`'s MILP stopped at its time limit with no cover yet."""
+
+
 def compute_cover(
     clauses: list[Clause],
     n: int,
@@ -416,7 +420,11 @@ def compute_cover(
     lets a caller make an already-fixed column (``lb == ub``) cost nothing. Solved on
     the Rust MILP engine. ``None`` when that solve finds no feasible cover (it
     always exists: fixing everything is one), which is reported, not hidden.
+    Raises :class:`CoverTimeLimit` when the solve stopped at ``time_limit`` before
+    it had a cover: that is a heuristic out of time, not one that does not apply
+    (#2770).
     """
+    from discopt.solvers import SolveStatus
     from discopt.solvers.milp_simplex import solve_milp
 
     forced: set[int] = set()
@@ -477,6 +485,10 @@ def compute_cover(
     )
     x = getattr(res, "x", None)
     if x is None:
+        # The Rust engine reports any budget stop as ``ITERATION_LIMIT``; this solve
+        # sets no node limit, so its only budget is ``time_limit``.
+        if getattr(res, "status", None) in (SolveStatus.TIME_LIMIT, SolveStatus.ITERATION_LIMIT):
+            raise CoverTimeLimit(f"the covering MIP stopped at its time limit ({time_limit} s)")
         return None
     y = np.asarray(x, dtype=np.float64)[:ny]
     chosen = {cols[k] for k in range(ny) if y[k] > 0.5}
@@ -1305,7 +1317,15 @@ def run_undercover(
     # node only, and the in-solve call runs once, at the root's relaxation point.
     cost = np.where(lb == ub, 0.0, 1.0)
     t_cov = time.perf_counter()
-    cov = compute_cover(clauses, n, free_cost=cost, time_limit=left())
+    try:
+        cov = compute_cover(clauses, n, free_cost=cost, time_limit=left())
+    except CoverTimeLimit as exc:
+        # #2770: out of time, not inapplicable. Reported as ``declined``, the
+        # heuristics-first phase's second pass never gave it more (sjup2: a 3.4-3.8 s
+        # cover MIP under a 4.8 s cap).
+        stats["cover_s"] = time.perf_counter() - t_cov
+        stats["time_limit"] = str(exc)
+        return UndercoverResult([], stats)
     stats["cover_s"] = time.perf_counter() - t_cov
     if cov is None:
         stats["declined"] = "the covering MIP found no cover"

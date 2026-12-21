@@ -18715,6 +18715,30 @@ def _heur_first_cut_first_enabled() -> bool:
     )
 
 
+def _heur_first_uc_lp_rerun_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_UC_LP_RERUN`` (#2770), read at call time. Default OFF
+    pending its section 5 panel (row in ``docs/dev/flag-retirement-audit.md``).
+
+    ON: when LP-only undercover, run ahead of the shared start, stops at its cap, the
+    #2491 second pass reruns undercover with the LP reference first and the start
+    after it (``lp_reference="first"``), cut-first, under the larger of its scheduled
+    share and ``_HEUR_FIRST_PRESTART_RERUN_GROWTH`` times that cap. OFF (the shipped
+    behaviour): LP-only undercover is excluded from
+    ``_heur_first_prestart_rerun_enabled`` because undercover also has a scheduled
+    slot, and that slot skips the LP reference once it was tried, so an LP-only
+    undercover cut short by its cap never gets a second try.
+
+    Measured (``performance-plan.md`` section 192.14): on sjup2 at ``time_limit=30``
+    LP-only undercover finds a point when given the whole phase (8.1-8.3 s, 2 of 2
+    runs) and gets 4.7-5.1 s in the default phase, after ``locks`` ran its 3.6 s cap;
+    its covering MIP alone takes 3.4-3.8 s there."""
+    return os.environ.get("DISCOPT_HEUR_FIRST_UC_LP_RERUN", "0").strip().lower() in (
+        "1",
+        "on",
+        "true",
+    )
+
+
 def _heur_first_prestart_rerun_enabled() -> bool:
     """``DISCOPT_HEUR_FIRST_PRESTART_RERUN`` (SCIP-parity phase 5), read at call time.
     Default OFF pending its section 5 panel (row in
@@ -18984,6 +19008,9 @@ def _heur_first_after_pre(
     # stopped at its cap, with its cap. Only one the schedule below does not also run
     # (the pump, which left it above; LP-only undercover's heuristic has its own slot).
     pre_starved: dict[str, float] = {}
+    # LP-only undercover stopped at its cap (``_heur_first_uc_lp_rerun_enabled``):
+    # that cap, else ``None``.
+    uc_lp_starved: Optional[float] = None
     for name, share in pre:
         if deadline - time.perf_counter() <= 0.05:
             break
@@ -19006,6 +19033,9 @@ def _heur_first_after_pre(
             and name not in dict(schedule)
             and _heur_first_prestart_rerun_enabled()
         ):
+            pre_starved[name] = cap
+        elif name == "undercover" and _status == "time_limit" and _heur_first_uc_lp_rerun_enabled():
+            uc_lp_starved = cap
             pre_starved[name] = cap
         now = time.perf_counter()
         start_deadline = min(deadline, now + _HEUR_FIRST_START_FRAC * (deadline - now))
@@ -19094,7 +19124,16 @@ def _heur_first_after_pre(
         # times the cap it stopped at, as a share of the extension (the ``floor``
         # skips it when the extension is too short for that to grow).
         for n, c in pre_starved.items():
-            shares[n] = min(1.0, _HEUR_FIRST_PRESTART_RERUN_GROWTH * c / ext)
+            grown = min(1.0, _HEUR_FIRST_PRESTART_RERUN_GROWTH * c / ext)
+            # LP-only undercover also has a scheduled slot: the larger share wins.
+            shares[n] = max(grown, shares.get(n, 0.0)) if n == "undercover" else grown
+        if uc_lp_starved is not None:
+            # #2770: the second pass's undercover tries the LP reference again, first
+            # (``lp_reference="first"``), and it ran on what the pass had left, so it
+            # is cut short like a heuristic the first pass's end stopped.
+            ctx.uc_lp_tried = False
+            cut.add("undercover")
+            starved["undercover"] = max(starved.get("undercover", 0.0), uc_lp_starved)
         second = [(n, shares[n]) for n in starved]
         if _heur_first_cut_first_enabled():
             # #2535: the heuristics that got less than their share (cut short by the
