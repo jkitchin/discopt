@@ -269,6 +269,7 @@ def _node_kernel(expr: Expression, model: Model, param_index: dict) -> tuple[tup
             "atanh": jnp.arctanh,
             "erf": lambda x: __import__("jax").scipy.special.erf(x),
             "log1p": jnp.log1p,
+            "expm1": jnp.expm1,
             "sigmoid": lambda x: __import__("jax").nn.sigmoid(x),
             "softplus": lambda x: jnp.logaddexp(x, 0.0),
             "abs": jnp.abs,

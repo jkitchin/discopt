@@ -4,6 +4,17 @@ GAMS (.gms) export for discopt models.
 Walks the discopt expression DAG and emits valid GAMS source text.
 Supports MINLP models with nonlinear expressions, binary/integer variables,
 and all standard math functions.
+
+Precision: this writer uses no native spelling for ``expm1``, ``log1p`` or
+``softplus``, so they are written as
+``exp(x) - 1``, ``log(1 + x)`` and ``log(1 + exp(x))``. These are exact
+algebraically but cancel in floating point: the first two lose relative accuracy
+near ``x = 0`` and the third for very negative ``x`` (about 1e-8 relative at
+``|x| = 1e-8``, everything below ``|x| = 1e-16``; softplus the same in
+``exp(x)``). A model that scales such a term up can get a different answer from
+the receiving solver than from ``Model.solve``, which evaluates the intrinsics
+directly (#2780). ``sinh``, ``cosh`` and ``tanh`` are written natively and are not
+affected.
 """
 
 from __future__ import annotations
@@ -893,6 +904,9 @@ class _GamsWriter:
             if fn == "log1p":
                 inner = self._expr_to_gams(expr.args[0])
                 return f"log(1 + {inner})"
+            if fn == "expm1":
+                inner = self._expr_to_gams(expr.args[0])
+                return f"(exp({inner}) - 1)"
             if fn == "softplus":
                 inner = self._expr_to_gams(expr.args[0])
                 return f"log(1 + exp({inner}))"

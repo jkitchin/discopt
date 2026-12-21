@@ -61,6 +61,7 @@ def test_monotone_function_value_all_functions():
         ("log2", 2.5),
         ("log10", 1.5),
         ("log1p", 0.7),
+        ("expm1", 0.7),
         ("sqrt", 3.0),
     ],
 )
@@ -79,6 +80,7 @@ def test_inverse_monotone_upper_is_true_inverse(func, rhs):
         ("log2", -1.5),
         ("log10", -0.5),
         ("log1p", -0.3),
+        ("expm1", -0.3),
         ("sqrt", 2.0),
     ],
 )

@@ -354,8 +354,8 @@ def unary_atom_profile(name: str, arg_sign: Sign) -> Optional[AtomProfile]:
     The table follows Boyd & Vandenberghe, *Convex Optimization*
     §3.1.5 (atoms) and CVX's atom library.
     """
-    if name == "exp":
-        # exp is convex and nondecreasing on all of R.
+    if name in ("exp", "expm1"):
+        # exp is convex and nondecreasing on all of R; expm1 is exp - 1.
         return AtomProfile(Curvature.CONVEX, Monotonicity.NONDEC)
 
     if name == "softplus":

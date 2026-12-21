@@ -477,6 +477,7 @@ impl PyModelRepr {
                         MathFunc::Atanh => "atanh",
                         MathFunc::Erf => "erf",
                         MathFunc::Log1p => "log1p",
+                        MathFunc::Expm1 => "expm1",
                         MathFunc::Sigmoid => "sigmoid",
                         MathFunc::Softplus => "softplus",
                         MathFunc::Entropy => "entropy",
@@ -2390,6 +2391,7 @@ fn parse_math_func(func_str: &str) -> PyResult<MathFunc> {
         "atanh" => MathFunc::Atanh,
         "erf" => MathFunc::Erf,
         "log1p" => MathFunc::Log1p,
+        "expm1" => MathFunc::Expm1,
         "sigmoid" => MathFunc::Sigmoid,
         "softplus" => MathFunc::Softplus,
         "entropy" => MathFunc::Entropy,
@@ -3058,6 +3060,8 @@ fn math_func_code(f: MathFunc) -> i32 {
         MathFunc::Log1p => 15,
         MathFunc::Sigmoid => 16,
         MathFunc::Softplus => 17,
+        // 18-22: `FuncSet::Fbbt`-only codes, never emitted here.
+        MathFunc::Expm1 => 23,
         _ => 99,
     }
 }

@@ -1299,6 +1299,12 @@ def _function_call(expr: FunctionCall, model: Model, box: dict, cache: dict, n: 
     name = expr.func_name
     if name == "exp":
         return _apply_exp(arg, n)
+    if name == "expm1":
+        # expm1' = expm1'' = exp: exp's derivatives with expm1's own value.
+        as_exp = _apply_exp(arg, n)
+        if as_exp.unbounded:
+            return as_exp
+        return _SparseAD(value=iv.expm1(arg.value), grad=as_exp.grad, hess=as_exp.hess, n=n)
     if name == "log":
         return _apply_log(arg, n)
     if name == "sin":

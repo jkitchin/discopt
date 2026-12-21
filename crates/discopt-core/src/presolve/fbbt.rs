@@ -1308,6 +1308,10 @@ fn eval_node_interval(
                     let hi = (a0.hi.max(-1.0)).ln_1p();
                     Interval::new(lib_down(lo), lib_up(hi))
                 }
+                MathFunc::Expm1 => {
+                    // expm1 is monotonically increasing, range (-1, inf).
+                    Interval::new(lib_down(a0.lo.exp_m1()).max(-1.0), lib_up(a0.hi.exp_m1()))
+                }
                 MathFunc::Sigmoid => {
                     // sigmoid is monotonically increasing, range (0, 1)
                     // `0.5 + 0.5*tanh` cancels for very negative x, so its error
@@ -2327,6 +2331,27 @@ fn backward_propagate_with(
                         lib_down(tightened.lo.exp_m1()),
                         lib_up(tightened.hi.exp_m1()),
                     );
+                    backward_propagate_with(
+                        arena,
+                        args[0],
+                        new,
+                        node_bounds,
+                        var_bounds,
+                        reduce_counts,
+                    );
+                }
+                MathFunc::Expm1 => {
+                    // expm1 increasing onto (-1, inf), inverse log1p. An output
+                    // bound at or below -1 is the range limit: a lower one says
+                    // nothing, an upper one leaves no preimage (as for `Exp`).
+                    let inv = |v: f64, widen: fn(f64) -> f64| {
+                        if v > -1.0 {
+                            widen(v.ln_1p())
+                        } else {
+                            f64::NEG_INFINITY
+                        }
+                    };
+                    let new = Interval::new(inv(tightened.lo, lib_down), inv(tightened.hi, lib_up));
                     backward_propagate_with(
                         arena,
                         args[0],
@@ -6574,7 +6599,8 @@ mod tests_1908 {
     #[test]
     fn increasing_inverses_never_cut_a_sampled_feasible_point() {
         type F = fn(f64) -> f64;
-        let cases: [(MathFunc, F, f64); 5] = [
+        let cases: [(MathFunc, F, f64); 6] = [
+            (MathFunc::Expm1, f64::exp_m1, 60.0),
             (MathFunc::Tanh, f64::tanh, 40.0),
             (MathFunc::Atan, f64::atan, 1e17),
             (MathFunc::Sigmoid, sigmoid, 60.0),
@@ -6611,7 +6637,29 @@ mod tests_1908 {
                 checks += 1;
             }
         }
-        assert_eq!(checks, 2000);
+        assert_eq!(checks, 2400);
+    }
+
+    #[test]
+    fn expm1_keeps_its_digits_near_zero() {
+        // #2780: `exp(1e-8) - 1` is off by 6e-9 relative; the image must be the
+        // correctly computed one, a few ulps wide, on either side of zero.
+        for x in [1e-8f64, -1e-8, 1e-17, -1e-17, 1e-300] {
+            let r = unary_image(MathFunc::Expm1, x, x);
+            let y = x.exp_m1();
+            assert!(r.lo <= y && y <= r.hi, "{x:e}: {r:?}");
+            assert!(r.hi - r.lo <= 1e-14 * x.abs(), "{x:e}: {r:?}");
+        }
+        // The range limit -1: attained by no x, so it cuts nothing from below.
+        let r = unary_image(MathFunc::Expm1, -1e3, 0.0);
+        assert_eq!(r.lo, -1.0);
+        let p = unary_preimage(
+            MathFunc::Expm1,
+            -50.0,
+            50.0,
+            Interval::new(-1.0, f64::INFINITY),
+        );
+        assert_eq!((p.lo, p.hi), (-50.0, 50.0));
     }
 
     #[test]

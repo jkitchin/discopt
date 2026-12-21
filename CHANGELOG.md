@@ -10,6 +10,18 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Fixed
+
+- **A symbolic `discopt.np.expm1` keeps its digits near zero (#2780).** It was built as
+  `exp(x) - 1`, which rounds `exp(x)` near 1 before subtracting, so a row that rescales
+  the difference could accept an infeasible point and certify it. `expm1` is now an
+  intrinsic of its own (`dm.expm1`, `discopt.expm1`) in the evaluators, relaxations,
+  bound propagation and both native kernels. `.nl`, GAMS and SCIP have no `expm1`, so
+  those paths still write `exp(x) - 1`; a point SCIP returns is checked against the
+  declared model.
+- **The Rust evaluator's `sigmoid` no longer returns 0 for arguments below about -37
+  (#2780).** The AD tape was already accurate there.
+
 ### Retracted
 
 - **The 0.17.0 known issue "MINLPLib `oil2` certifies about 5x slower than in 0.16.0"

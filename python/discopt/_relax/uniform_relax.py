@@ -804,6 +804,7 @@ _UNIVARIATE_FN: dict[str, tuple[Callable, Callable, Callable, Callable]] = {
         lambda lo: lo > 0.0,
     ),
     "log1p": (np.log1p, lambda t: 1.0 / (1.0 + t), _curv_const("concave"), lambda lo: lo > -1.0),
+    "expm1": (np.expm1, np.exp, _curv_const("convex"), lambda lo: True),
     "sqrt": (np.sqrt, _dsqrt, _curv_const("concave"), lambda lo: lo >= 0.0),
     "sin": (np.sin, np.cos, _curv_sin, lambda lo: True),
     "cos": (np.cos, lambda t: -np.sin(t), _curv_cos, lambda lo: True),
@@ -3302,6 +3303,7 @@ _KERNEL_UNI_ATOMS: dict[str, int] = {
     # #2420 (ported onto #2421's kernel atoms by the merge): concave on t >= 0,
     # convex on t <= 0, no verdict straddling 0 (``_curv_by_sign``).
     "tanh": 11,
+    "expm1": 12,
 }
 #: ``coef * exp(t)`` with ``p = coef`` (the log-space band's ``w = coef*exp(s)``).
 _KERNEL_UNI_ATOMS_SCALED_EXP = 6
