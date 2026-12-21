@@ -144,3 +144,27 @@ def test_deep_solve_runs_under_an_address_space_cap():
     # Before: the 512 MiB stack could not be mapped, so the deep path never started a
     # worker (``can't start new thread`` -> inline fallback on the 8 MiB main stack).
     assert int(workers) > 0
+
+
+def test_deep_solve_native_time_is_carried_back_once(monkeypatch):
+    """The solve's deep worker is the thread ``_run_with_deep_recursion`` starts, which
+    carries its timing back (#2750). A second carry-back in ``_scoped_deep_recursion``
+    (an earlier version of this branch) credited the caller twice: 3.02 s of Rust time
+    in a 2.21 s solve, against 1.54 s once."""
+    import time
+
+    from discopt import _timing
+
+    monkeypatch.setenv("DISCOPT_LP_ENGINE", "rust")
+    # Large enough that the simplex runs on the solve's worker (on 20k x 40 nearly all
+    # of the Rust time is spent before it, and a double count does not show).
+    m = _wide_lp(100_000, 200)
+    before = _timing.snapshot()
+    t0 = time.perf_counter()
+    res = m.solve(time_limit=60)
+    wall = time.perf_counter() - t0
+    caller = _timing.since(before)
+    assert res.status == "optimal"
+    assert res.rust_time > 0.5  # the simplex ran (and was measured)
+    assert caller.get("rust", 0.0) <= wall
+    assert caller.get("rust", 0.0) == pytest.approx(res.rust_time, rel=1e-6, abs=1e-6)
