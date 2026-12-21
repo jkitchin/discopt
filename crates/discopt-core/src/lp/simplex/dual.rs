@@ -633,7 +633,6 @@ fn parse_member(var: &str, raw: Option<&str>) -> Option<bool> {
 pub fn milp_lp_members(s: &mut SimplexOptions) {
     let on = crate::highs_config::enabled();
     s.dual_noise_rows = member_env("DISCOPT_LP_DUAL_NOISE_ROWS").unwrap_or(on);
-    s.dual_chuzr_noise = chuzr_noise_default();
     s.dual_perturb_first = member_env("DISCOPT_LP_DUAL_PERTURB_FIRST").unwrap_or(on);
     s.subtol_ladder = member_env("DISCOPT_LP_SUBTOL_LADDER").unwrap_or(on);
     s.warm_flip_boxed = member_env("DISCOPT_LP_WARM_FLIP_BOXED").unwrap_or(on);
@@ -714,24 +713,6 @@ pub(super) fn warm_flip_boxed_default() -> bool {
 
 pub(super) fn noise_rows_default() -> bool {
     member_env("DISCOPT_LP_DUAL_NOISE_ROWS").unwrap_or_else(crate::highs_config::lp_default)
-}
-
-/// Default for [`SimplexOptions::dual_chuzr_noise`] from `DISCOPT_LP_DUAL_CHUZR_NOISE`,
-/// in and outside the MILP engine alike. Garbage is refused.
-///
-/// HiGHS's dual CHUZR (`HEkkDualRHS::chooseNormal`) skips a row whose infeasibility
-/// is at most `primal_feasibility_tolerance` (1e-7 for an LP; HiGHS's MIP solver sets
-/// it to `mip_feasibility_tolerance`, 1e-6). discopt's loop scanned at `tol` (1e-9),
-/// so a row 1e-8 outside its bound was chosen, priced and ratio-tested; when the
-/// ratio test was empty it cost a `refresh_rc`, an `xb` recompute and Farkas checks
-/// before [`SimplexOptions::dual_noise_rows`] tolerated it. Measured on tls5's
-/// captured MILP (#2674, 400 deterministic nodes): 11% of the ratio tests were such
-/// rows; at `1e-7` the same 399 nodes take 10.5 -> 9.3 s. Sound: the bound taken
-/// from a node LP is the Neumaier-Shcherbina bound on its duals, valid whatever the
-/// primal residual, and every point the engine accepts is re-verified on the
-/// original rows. The tree path can change (a different vertex).
-pub(super) fn chuzr_noise_default() -> bool {
-    member_env("DISCOPT_LP_DUAL_CHUZR_NOISE").unwrap_or(false)
 }
 
 /// Sparse-in/sparse-out basis solves in the dual pivot loop (default on;
@@ -3361,16 +3342,6 @@ impl<'a> PreparedDual<'a> {
         // iteration's pivot), so `pivots` is exactly the number performed so far.
         // THRU-5: time the whole pivot loop (RAII, records on any return path).
         let _t_loop = crate::profile::Timer::new(crate::profile::Phase::DualPivotLoop);
-        // The leaving-row tolerance: HiGHS's primal feasibility tolerance under
-        // `dual_chuzr_noise` (rows inside it are the noise `dual_noise_rows` keeps).
-        let tol_p = if opts.dual_noise_rows && opts.dual_chuzr_noise {
-            tol.max(NOISE_ROW_TOL)
-        } else {
-            tol
-        };
-        if tol_p > tol {
-            crate::profile::incr(crate::profile::Ctr::DualChuzrNoiseLoops);
-        }
         // Per-pivot work vectors, allocated once per solve and cleaned between
         // pivots by the entries the last pivot wrote. Allocating them per pivot
         // (six `m`- or `n`-vectors, zero-filled) was ~1.8 s of malloc/memset in the
@@ -3530,7 +3501,7 @@ impl<'a> PreparedDual<'a> {
                 &ub_b,
                 &gamma,
                 &xb,
-                tol_p,
+                tol,
                 bland,
                 tolerated.as_deref(),
             );
@@ -3551,7 +3522,7 @@ impl<'a> PreparedDual<'a> {
                         &ub_b,
                         &gamma,
                         &xb,
-                        tol_p,
+                        tol,
                         bland,
                         tolerated.as_deref(),
                     ) {
@@ -3611,7 +3582,7 @@ impl<'a> PreparedDual<'a> {
                                         &ub_b,
                                         &gamma,
                                         &xb_r,
-                                        tol_p,
+                                        tol,
                                         bland,
                                         tolerated.as_deref(),
                                     )
@@ -5606,64 +5577,6 @@ mod tests {
             lb += if d >= 0.0 { d * l[j] } else { d * u[j] };
         }
         assert!(lb > 5.5 && lb <= 12.0 + 1e-9, "box dual objective {lb}");
-    }
-
-    /// `dual_chuzr_noise` (HiGHS's CHUZR tolerance): a warm start whose only primal
-    /// infeasibility is a basic column `5e-8` above its bound. At `tol` (1e-9) the
-    /// dual loop pivots it out; at HiGHS's `1e-7` it is noise, and the start basis is
-    /// optimal as it stands (HiGHS takes no pivot there either). Both answers are
-    /// within `1e-7` of the LP optimum, and the flag-on residual stays inside `1e-7`.
-    #[test]
-    fn chuzr_noise_tolerance_skips_a_noise_level_row() {
-        // min x + 2y  s.t.  x + y = 1 + 5e-8,  x in [0, 1], y in [0, 10];
-        // start: x basic (= 1 + 5e-8), y at its lower bound (reduced cost 1 >= 0).
-        let (m, n) = (1usize, 2usize);
-        let a = vec![1.0, 1.0];
-        let b = vec![1.0 + 5e-8];
-        let c = vec![1.0, 2.0];
-        let l = vec![0.0, 0.0];
-        let u = vec![1.0, 10.0];
-        let lp = LpView {
-            a: &a,
-            m,
-            n,
-            c: &c,
-            l: &l,
-            u: &u,
-        };
-        let start = Basis::from_basic(n, vec![0]);
-        let optimum = 1.0 + 2.0 * 5e-8;
-        let mut checked = 0usize;
-        for on in [false, true] {
-            let o = SimplexOptions {
-                dual_chuzr_noise: on,
-                dual_cost_perturb: 0.0,
-                dual_perturb_first: false,
-                cold_dual_start: false,
-                ..config_lp_opts()
-            };
-            let sol = solve_lp_warm(&lp, &b, &start, &o);
-            assert_eq!(sol.status, LpStatus::Optimal, "on={on}: {sol:?}");
-            assert!(
-                (sol.obj - optimum).abs() <= 1e-7,
-                "on={on}: obj {}",
-                sol.obj
-            );
-            let row = (sol.x[0] + sol.x[1] - b[0]).abs();
-            assert!(row <= 1e-12, "on={on}: row residual {row:e}");
-            let over = (sol.x[0] - u[0]).max(l[1] - sol.x[1]).max(0.0);
-            if on {
-                // No pivot: the noise-level row is left basic, inside 1e-7.
-                assert_eq!(sol.iters, 0, "flag on pivoted: {sol:?}");
-                assert!(over <= NOISE_ROW_TOL, "bound violation {over:e}");
-            } else {
-                // The 1e-9 scan picks the row and pivots it out to a feasible vertex.
-                assert!(sol.iters >= 1, "flag off took no pivot: {sol:?}");
-                assert!(over <= 1e-12, "bound violation {over:e}");
-            }
-            checked += 4;
-        }
-        assert_eq!(checked, 8, "probe did not run every assertion");
     }
 
     /// The LP-level members of the HiGHS configuration (`DISCOPT_HIGHS_CONFIG`) on,

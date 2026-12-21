@@ -280,14 +280,6 @@ pub struct SimplexOptions {
     /// does not certify, instead of sending the LP cold. Default from
     /// `DISCOPT_LP_DUAL_NOISE_ROWS` (OFF).
     pub dual_noise_rows: bool,
-    /// Choose the dual's leaving row (CHUZR) only among rows violated by more than
-    /// `max(tol, 1e-7)`, HiGHS's primal feasibility tolerance, as HiGHS does, instead
-    /// of `tol`. Rows violated by at most `1e-7` stay basic at the noise level that
-    /// [`Self::dual_noise_rows`] already tolerates at the loop's end, without the
-    /// pivots, `refresh_rc`s and Farkas checks each one cost. Needs
-    /// `dual_noise_rows`. Default from `DISCOPT_LP_DUAL_CHUZR_NOISE` (OFF; see
-    /// `docs/dev/flag-retirement-audit.md`).
-    pub dual_chuzr_noise: bool,
     /// Apply the #1013 cost perturbation from the first pivot of every warm dual
     /// solve, as HiGHS does, instead of after a degenerate run of `PERTURB_ARM_RUN`
     /// pivots. Default from `DISCOPT_LP_DUAL_PERTURB_FIRST` (OFF).
@@ -417,7 +409,6 @@ impl Default for SimplexOptions {
             dual_stall_patience: dual::stall_patience_default(),
             dual_cost_perturb: dual::cost_perturb_default(),
             dual_noise_rows: dual::noise_rows_default(),
-            dual_chuzr_noise: dual::chuzr_noise_default(),
             dual_perturb_first: dual::perturb_first_default(),
             subtol_ladder: dual::subtol_ladder_default(),
             cold_dual_start: false,

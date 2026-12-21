@@ -10128,7 +10128,6 @@ fn solve_milp_node_search(
         let mut s = opts.simplex.clone();
         crate::lp::simplex::dual::milp_lp_members(&mut s);
         let same = s.dual_noise_rows == opts.simplex.dual_noise_rows
-            && s.dual_chuzr_noise == opts.simplex.dual_chuzr_noise
             && s.dual_phase1 == opts.simplex.dual_phase1
             && s.dual_iter_limit_exit == opts.simplex.dual_iter_limit_exit
             && s.dual_perturb_first == opts.simplex.dual_perturb_first

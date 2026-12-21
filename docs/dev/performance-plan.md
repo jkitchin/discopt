@@ -25743,3 +25743,79 @@ Two costs the aggregate hides, and one reconciliation:
   does not fathom it. The sub-MIP branches to 8 nodes, and the HiGHS failure rule
   (`node_count <= 1`) correctly declines the retry. HiGHS fathoms it at its root on an
   absolute 1e-6. Not a defect of the retry or of the propagation.
+
+## 190. #2674 tls5: what single-threaded HiGHS does, and where our time goes (2026-12-21)
+
+All measurements on tls5's captured MILP (1,130 rows, 1,811 columns, 136 integers; the
+Rust engine's own presolve output), replayed through `solve_milp_csc_py` with the 30 s
+solve's options, and HiGHS 1.16.1 built from source on the same `.mps`. 4-core VM.
+
+**The issue's HiGHS time is a 4-worker parallel search.** HiGHS 1.16.1 runs the MIP
+search on "up to 4 workers across 4 threads" by default, and the `highs` arm of the
+#2674 panel (`highspy`, discopt sets no `threads`) does too. Our engine is
+single-threaded. With `threads = 1`, HiGHS takes 34.3 s and 2,095 nodes (503,574 LP
+iterations); with `random_seed` 1, 2, 3 (three runs side by side, so the times are
+inflated) 3,000 nodes / 36.8 s, 2,099 / 29.4 s and 1,514 / 23.2 s. The "HiGHS 26 s,
+2,095 nodes" of section 189 was a single-threaded run on a quieter machine. So the 30 s
+bar on tls5 is at or past single-threaded HiGHS's own time, and the seed alone moves
+HiGHS by 2x in nodes.
+
+**Given the optimum, the trees are comparable.** Seeded with the optimal point,
+single-threaded HiGHS certifies in 1,266 nodes and 20.1 s (268,695 LP iterations); we
+certify in 1,359 nodes / 28.0 s (1,643 nodes / 31.1 s with the retired CHUZR tolerance
+below). Per node we are at 19-21 ms against HiGHS's 15.9 ms.
+
+**Without it, the incumbent decides the tree.** Unseeded, at about 500 nodes HiGHS has
+pruned 63% of the tree weight with 19 open nodes; we have pruned 18% with 66 open, although
+our root bound is higher (2.9 against HiGHS's 2.25). Seeded with the optimum we have
+pruned 47% at 300 nodes, HiGHS's profile. The difference is when good points arrive:
+HiGHS's single-threaded run gets 11.2 from its root RENS, then 10.7 and 10.6 from integral
+node LPs at nodes 45 and 59, and 10.3 from a node LP at node 1,145. It runs RINS three
+times in the whole search and none improves. We get 11.0 from the root RINS and then 10.9
+(~node 450), 10.8, 10.6 (~node 1,500), 10.4 (~node 2,300), all from node LPs. Seeding our
+search with those intermediate points measures what each is worth: 10.6 from the start
+certifies in 3,907 nodes / 55.1 s, 10.4 in 2,231 nodes / 31.9 s; unseeded we reach 10.3
+late and are still at bound 7.1 after 150 s (10,672 nodes). Our child selection is
+HiGHS's `kRootSol` rule (`highs_branch.rs`), and node separation is the ported one; the
+two searches differ through the root (different cuts and LP vertex) and diverge from
+there, as HiGHS's own seeds do.
+
+**RINS on each new incumbent (measured, not shipped).** Our sub-MIP schedule waits 1,024
+nodes and doubles after each failure, so tls5's search runs RINS twice in 30 s (node 1:
+12 -> 11.0 in 0.35 s; node 1,030: nothing in 2.2 s). `DISCOPT_HIGHS_SUBMIP_SCHEDULE=1`
+(HiGHS's effort schedule) runs four calls by node 309, none improving, then the effort
+gate stops them. A prototype that also runs RINS whenever the incumbent improved, at least
+50 nodes after the last call, found 10.3 in one 30 s run (it did not certify); at 200 nodes
+it did not. One run each: not evidence, and not shipped.
+
+**Node LP cost.** Seeded, 77% of the search is node LPs (20.8 of 27.0 s): 212k dual
+pivots at 86 us each, against HiGHS's 25-35 us per iteration. Per pivot: BTRAN 12.4 us,
+PRICE 8.1, ratio test 7.0, FTRAN 11.6, the DSE `tau` FTRAN 27, exact DSE weights
+(amortized) 7.4, update 5.8, CHUZR 3.2. On five captured node bases HiGHS's `HFactor`
+solves are 1.4-1.7x faster than our port on the same matrices; bounds checks are not the
+cause (an `unsafe` build of the hot loops measured no difference) and neither are LTO or
+one codegen unit (11.3 vs 11.1 s, interleaved). Shipped here, each checked on 400
+deterministic tls5 nodes (399 nodes and the same LP iteration count before and after):
+
+- the row-wise PRICE that finishes dense lists its entries once (HiGHS's
+  `priceByRowDenseResult`), so the ratio test and the reduced-cost update walk the list
+  instead of all `n` columns: about 10% of wall;
+- the L/U inner loops of the `HFactor` solves go through one scatter helper (same
+  arithmetic): 10-15% of a DSE-weight bench;
+- the DSE `tau` FTRAN skips the packed copy and the update cache it never uses
+  (`ftran_sparse_uncached`): about 2%.
+
+Retired: `DISCOPT_LP_DUAL_CHUZR_NOISE`, HiGHS's CHUZR tolerance (leaving rows chosen only
+when violated by more than 1e-7, not 1e-9). On tls5 11% of the ratio tests were on such
+rows, and 400 deterministic nodes took 46,178 instead of 51,618 LP iterations (10.5 ->
+9.3 s). Its panel (`d2_flag_panel.py`, MIPLIB-38+M, 3 reps, 20 s, commit `f7d9b96`) was
+sound (372 checks) but lost `neos17` in every rep and gained `mik-250-20-75-5` in every
+rep. Run to completion, neos17 takes 3,616 nodes / 21.7 s with it against 2,394 / 17.2 s
+without; over the 52 both-certified rows nodes rose 16,310 -> 17,280 and the median primal
+gap 0.0075 -> 0.022; tls5 seeded with its optimum 1,359 -> 1,643 nodes. The cheaper pivot
+buys a larger tree. HiGHS pairs this tolerance with a MIP-wide feasibility tolerance of 1e-6,
+which the port does not have. Deleted with its implementation (CLAUDE.md section 5).
+
+Where this leaves tls5: our seeded run is at single-threaded HiGHS's unseeded time, and
+unseeded we need both a faster pivot (HiGHS's kernel is 1.4-1.7x ours) and earlier
+incumbents. Matching HiGHS's 4-worker time would also need a parallel search.
