@@ -40,9 +40,11 @@ now reported as *not closed* rather than as a certificate.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import math
 import os
-from typing import Optional
+from typing import Iterator, Optional
 
 # discopt's absolute optimality tolerance. Same value as
 # ``validation.feasibility.ABS_TOL`` and ``amp.solve``'s ``abs_tol`` default.
@@ -50,6 +52,51 @@ GAP_ABS_TOL = 1e-6
 
 # The ±1e20 sentinel the solvers use for "no bound yet" (never ``inf``).
 BOUND_INF = 1e19
+
+#: #2730: the caller's ``abs_gap_tolerance`` for the decomposition solve in
+#: progress (``None``: none requested, :data:`GAP_ABS_TOL` applies). Set by
+#: :func:`requested_abs_gap_scope` at the OA / LP-NLP-BB / MIP-NLP entry points
+#: and read by every stopping test of that family, so a master, a callback and
+#: the final certificate judge the same requested accuracy.
+_REQUESTED_ABS_GAP: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "discopt_requested_abs_gap", default=None
+)
+
+
+def validate_abs_gap_tolerance(value: Optional[float]) -> Optional[float]:
+    """``value`` as a float, or ``None``; raises on a non-finite or negative one."""
+    if value is None:
+        return None
+    v = float(value)
+    if not math.isfinite(v) or v < 0.0:
+        raise ValueError(f"abs_gap_tolerance must be finite and >= 0, got {value!r}")
+    return v
+
+
+@contextlib.contextmanager
+def requested_abs_gap_scope(value: Optional[float]) -> Iterator[None]:
+    """Run the enclosed solve with ``value`` as its absolute stopping tolerance.
+
+    ``None`` leaves any enclosing request in force (a nested call that was not
+    handed the option inherits the outer one) and otherwise means the default
+    :data:`GAP_ABS_TOL`.
+    """
+    v = validate_abs_gap_tolerance(value)
+    if v is None:
+        yield
+        return
+    token = _REQUESTED_ABS_GAP.set(v)
+    try:
+        yield
+    finally:
+        _REQUESTED_ABS_GAP.reset(token)
+
+
+def requested_abs_gap() -> float:
+    """The absolute STOPPING tolerance in force (#2730): the request, else
+    :data:`GAP_ABS_TOL`. Proof validity (bound inversion) never reads this."""
+    v = _REQUESTED_ABS_GAP.get()
+    return GAP_ABS_TOL if v is None else v
 
 
 def bound_inversion_tolerance(lb: float, ub: float, abs_tol: float = GAP_ABS_TOL) -> float:
@@ -69,6 +116,7 @@ def optimality_gap(
     *,
     abs_tol: float = GAP_ABS_TOL,
     denom_floor: float = 1.0,
+    inversion_abs_tol: Optional[float] = None,
 ) -> float:
     """Relative optimality gap between dual bound ``lb`` and incumbent ``ub``.
 
@@ -87,12 +135,18 @@ def optimality_gap(
             gap for sub-unit objectives and must not be used for convergence.
             Only reached once the absolute criterion above has declined to close
             the gap.
+        inversion_abs_tol: The absolute floor of the rounding allowance for a
+            CROSSED pair (:func:`bound_inversion_tolerance`); defaults to
+            ``abs_tol``. #2730: a caller that sets ``abs_tol`` from a requested
+            stopping accuracy passes :data:`GAP_ABS_TOL` here, so a loose request
+            cannot enlarge what counts as a valid bound ordering.
     """
     if ub >= BOUND_INF or lb <= -BOUND_INF:
         return 1.0
 
     raw_gap = ub - lb
-    if raw_gap < -bound_inversion_tolerance(lb, ub, abs_tol):
+    inv_tol = abs_tol if inversion_abs_tol is None else inversion_abs_tol
+    if raw_gap < -bound_inversion_tolerance(lb, ub, inv_tol):
         # The dual bound is above the incumbent by more than rounding. One of the
         # two is wrong; clamping to 0.0 here is what let a super-optimal incumbent
         # be certified (#945). Report "nothing proved" and let the caller's
@@ -154,9 +208,12 @@ def master_gap_tolerance(
     gap_tolerance: float,
     incumbent: Optional[float],
     *,
-    abs_tol: float = GAP_ABS_TOL,
+    abs_tol: Optional[float] = None,
 ) -> float:
     """The ``gap_tolerance`` to hand a decomposition master MILP (#1352).
+
+    ``abs_tol`` defaults to :func:`requested_abs_gap` (#2730): the loop's own
+    absolute arm, the caller's request when one is in force.
 
     The decomposition loop converges when ``ub - lb <= max(abs_tol,
     gap_tolerance * |ub|)`` (:func:`optimality_gap` with the ``1e-10`` floor). The
@@ -189,5 +246,7 @@ def master_gap_tolerance(
         return gap_tolerance
     if incumbent is None or not math.isfinite(incumbent) or abs(incumbent) >= BOUND_INF:
         return gap_tolerance
+    if abs_tol is None:
+        abs_tol = requested_abs_gap()
     scale = abs(float(incumbent))
     return min(gap_tolerance, max(abs_tol, gap_tolerance * scale) / max(scale, 1.0))

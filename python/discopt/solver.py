@@ -13502,14 +13502,13 @@ _MIP_NLP_IGNORED_OPTIONS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
     ("subnlp_options", lambda v: v is not None),
     ("root_cut_rounds", lambda v: v is not None),
     ("root_cut_max", lambda v: v is not None),
-    # #1323: every method in this family converges on the RELATIVE gap alone.
-    # The option was neither honoured nor refused nor warned about, so a convex
-    # MINLP auto-routed to OA ran the baseline trace and stalled at an absolute
-    # gap of 186 under `abs_gap_tolerance=1e4`. Listed here, the auto-route
-    # declines and the spatial B&B path -- which does honour it -- takes the
-    # model (3 nodes against the route's 241 on the issue's repro); an explicit
-    # solver="mip-nlp" warns and proceeds, as with every other entry.
-    ("abs_gap_tolerance", lambda v: v is not None),
+    # ``abs_gap_tolerance`` is NOT listed (#2730). #1323 listed it because every
+    # method in the family converged on the relative gap alone; ``oa``, ``ecp``
+    # and ``lp_nlp_bb`` now read the request in every stopping test
+    # (``_gap.requested_abs_gap``), and the auto-route picks only those. The
+    # methods and masters that still cannot honour it are named by
+    # ``_mip_nlp_abs_gap_unhonoured``, which the explicit ``solver="mip-nlp"``
+    # path warns with, as #1323 requires.
     # A native GDP method (``gdp_method="loa"``, ...) names an engine, like
     # ``nlp_bb=``. The family refuses it outright (solve-routing §4 rule 1), so
     # auto-routing such a call raised a conflict the caller never created: every
@@ -13591,6 +13590,31 @@ def _refuse_retired_structure_cuts(structure_cuts: Any) -> None:
             "discopt._relax.symbolic.cut_recognizer.recognize_and_inject(model) "
             "before solve(). Omit the option otherwise."
         )
+
+
+def _mip_nlp_abs_gap_unhonoured(
+    abs_gap_tolerance: Optional[float], method: Any, mip_nlp_kwargs: Mapping[str, Any]
+) -> bool:
+    """Would the MIP-NLP call drop an ``abs_gap_tolerance`` the caller set (#2730)?
+
+    Honoured by ``oa``/``ecp``/``lp_nlp_bb`` on the in-house or HiGHS master under
+    the default profile. A Gurobi master and the SHOT profile's direct strategies
+    stop on their own criteria, and ``fp``/``goa`` never read it.
+    """
+    if abs_gap_tolerance is None:
+        return False
+    from discopt.solvers.mip_nlp import abs_gap_tolerance_honoured
+
+    try:
+        honoured = abs_gap_tolerance_honoured(method)
+    except ValueError:
+        return False  # an unknown method raises its own error downstream
+    if not honoured:
+        return True
+    if str(mip_nlp_kwargs.get("milp_solver", "auto")).strip().lower() == "gurobi":
+        return True
+    profile = mip_nlp_kwargs.get("mip_nlp_profile", "default")
+    return profile not in (None, "default")
 
 
 def _mip_nlp_ignored_options(values: Mapping[str, Any]) -> list[str]:
@@ -22059,6 +22083,11 @@ def solve_model(
         # explicit solver='mip-nlp' that is the caller's own trade, so warn;
         # the #1059 auto-route consults the same table and refuses instead.
         ignored_mip_nlp_options = _mip_nlp_ignored_options(_mip_nlp_option_values)
+        _abs_gap_dropped = _mip_nlp_abs_gap_unhonoured(
+            abs_gap_tolerance, mip_nlp_method, {**(mip_nlp_options or {}), **mip_nlp_kwargs}
+        )
+        if _abs_gap_dropped:
+            ignored_mip_nlp_options.append("abs_gap_tolerance")
         if kwargs:
             ignored_mip_nlp_options.extend(sorted(kwargs))
         _declare_strategy_ignored(ignored_mip_nlp_options)
@@ -22143,6 +22172,7 @@ def solve_model(
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
                 initial_point=_mip_nlp_x0,
+                abs_gap_tolerance=None if _abs_gap_dropped else abs_gap_tolerance,
                 **mip_nlp_kwargs,
             )
         except Exception as _route_exc:  # noqa: BLE001 - see below
@@ -22985,7 +23015,11 @@ def solve_model(
         # takes ``gap_tolerance`` and nothing else -- exactly the GDPopt-LOA
         # route's situation below, and it was the one route in the family with
         # no declaration.
-        _warn_abs_gap_ignored("gdp_method='oa' (MINLP outer approximation)", abs_gap_tolerance)
+        # #2730: ``oa``/``ecp`` now honour it unless the master or profile cannot.
+        _oa_method = "ecp" if mip_nlp_kwargs.get("ecp_mode", False) else "oa"
+        _oa_abs_dropped = _mip_nlp_abs_gap_unhonoured(abs_gap_tolerance, _oa_method, mip_nlp_kwargs)
+        if _oa_abs_dropped:
+            _warn_abs_gap_ignored("gdp_method='oa' (MINLP outer approximation)", abs_gap_tolerance)
 
         from discopt.transformations import get as _get_transformation
 
@@ -22995,11 +23029,12 @@ def solve_model(
 
         return solve_mip_nlp(
             model,
-            method="ecp" if mip_nlp_kwargs.get("ecp_mode", False) else "oa",
+            method=_oa_method,
             time_limit=time_limit,
             gap_tolerance=gap_tolerance,
             max_iterations=max_nodes,
             nlp_solver=nlp_solver,
+            abs_gap_tolerance=None if _oa_abs_dropped else abs_gap_tolerance,
             **mip_nlp_kwargs,
         )
 

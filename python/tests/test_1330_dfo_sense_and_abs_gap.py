@@ -136,8 +136,11 @@ def test_dfo_routes_declare_an_ignored_abs_gap_tolerance(kwargs):
 
 
 @pytest.mark.correctness
-def test_deprecated_gdp_oa_route_declares_an_ignored_abs_gap_tolerance():
-    """``gdp_method='oa'`` calls ``solve_mip_nlp``, which takes no absolute gap."""
+def test_deprecated_gdp_oa_route_honours_abs_gap_tolerance():
+    """``gdp_method='oa'`` calls ``solve_mip_nlp``, which honours the absolute gap
+    since #2730 (it used to take none, and this route declared it); a request the
+    route can honour is no longer warned about (one it cannot is covered by
+    ``test_2730_oa_abs_gap.test_unhonoured_combinations``)."""
 
     def gdp(name):
         m = dm.Model(name)
@@ -148,8 +151,9 @@ def test_deprecated_gdp_oa_route_declares_an_ignored_abs_gap_tolerance():
 
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
-        gdp("i1330_oa").solve(gdp_method="oa", abs_gap_tolerance=1e4)
-    assert _abs_gap_warnings(w), "gdp_method='oa' dropped abs_gap_tolerance silently"
+        r = gdp("i1330_oa").solve(gdp_method="oa", abs_gap_tolerance=1e4)
+    assert not _abs_gap_warnings(w), "gdp_method='oa' now honours abs_gap_tolerance"
+    assert r.status in ("optimal", "feasible")
 
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")

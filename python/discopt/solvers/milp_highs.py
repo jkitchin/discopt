@@ -49,6 +49,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from discopt.solvers import MILPResult, SolveStatus
+from discopt.solvers._gap import requested_abs_gap as _requested_abs_gap
 from discopt.solvers.lp_milp_highs import _PRESOLVE_RULE_SPARSIFY, MILP_PRESOLVE_RULE_OFF
 from discopt.solvers.milp_simplex import _INF, BoundList, _marshal_col_bounds, _open_default_box
 
@@ -869,6 +870,11 @@ def _solve_milp_once(
     opts: list[tuple[str, object]] = [
         ("output_flag", False),
         ("mip_rel_gap", float(gap_tolerance)),
+        # #2730: the absolute arm of the decomposition loop the master serves --
+        # the caller's ``abs_gap_tolerance`` when one is in force, else
+        # ``GAP_ABS_TOL`` (1e-6, HiGHS's own default, so an unrequested solve is
+        # configured exactly as before).
+        ("mip_abs_gap", float(_requested_abs_gap())),
         # #1634: HiGHS's parallel-column presolve fixes integers on an absolute
         # cost-tie test that bad coefficient ratios defeat; see the constant.
         ("presolve_rule_off", int(MASTER_PRESOLVE_RULE_OFF)),
@@ -1796,6 +1802,7 @@ def solve_milp_with_lazy_cuts(
     for key, val in [
         ("output_flag", False),
         ("mip_rel_gap", float(gap_tolerance)),
+        ("mip_abs_gap", float(_requested_abs_gap())),  # #2730, as above
         ("presolve_rule_off", int(MASTER_PRESOLVE_RULE_OFF)),  # #1634
         # #2021: caller options (e.g. the sub-MIP switch of
         # ``oa._HIGHS_MASTER_NO_SUBMIP_OPTIONS``); the same object ``h`` is reused

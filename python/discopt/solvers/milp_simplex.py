@@ -137,7 +137,7 @@ def _lazy_gap_kwargs() -> dict:
     ``DISCOPT_OA_MASTER_GAP_SCALED=0`` restores the legacy test, the same opt-out
     as the OA master's.
     """
-    from discopt.solvers._gap import GAP_ABS_TOL
+    from discopt.solvers._gap import requested_abs_gap
 
     if os.environ.get("DISCOPT_OA_MASTER_GAP_SCALED", "1").strip().lower() in (
         "0",
@@ -146,7 +146,11 @@ def _lazy_gap_kwargs() -> dict:
         "off",
     ):
         return {}
-    return {"rel_gap_max_abs": True, "abs_gap_tol": GAP_ABS_TOL}
+    # #2730: the loop's absolute arm is the caller's ``abs_gap_tolerance`` when one
+    # is in force (``GAP_ABS_TOL`` otherwise), so the master stops where the loop
+    # would. The absolute gap is translation-invariant, so the objective constant
+    # the master omits (``obj_const=0.0``) does not move this arm.
+    return {"rel_gap_max_abs": True, "abs_gap_tol": requested_abs_gap()}
 
 
 def _lazy_root_cut_kwargs(base: dict, time_limit) -> dict:

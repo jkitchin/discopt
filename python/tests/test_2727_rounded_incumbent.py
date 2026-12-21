@@ -26,7 +26,9 @@ def _model():
 
 
 @pytest.mark.smoke
-def test_convex_kernel_reports_the_rounded_point_and_its_value():
+def test_convex_kernel_reports_the_rounded_point_and_its_value(monkeypatch):
+    # Pin the convex kernel: with the #1059 route off it takes this model.
+    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     m = _model()
     r = m.solve(threads=1, time_limit=30, gap_tolerance=1e-4, abs_gap_tolerance=1e-6)
     assert "convex-kernel" in (r.algorithm_route or "")
