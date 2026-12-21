@@ -4224,11 +4224,17 @@ fn root_gap_exit_enabled() -> bool {
 /// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
 /// at its cap of 87, reaching the same bound (-489) at round 87.
 /// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan
-/// section 187); `=0` opts out, garbage is refused. Alone, its 2026-12-20 §5 panel
-/// (MIPLIB-38, 3 reps, 20 s, section 180) was cert-clean but harmful, `enlight_hard`
-/// and `gsvm2rl3` lost in every rep. On the bundle panel `enlight_hard` certified in
-/// both arms, and `gsvm2rl3` proved order-sensitive (OFF certified 1 of 7 row/column
-/// orderings, the bundle 3 of 7); on chimera_mis-01 (Rust engine) the cap is decisive
+/// section 188); `=0` opts out, garbage is refused. Alone it is harmful: its own §5
+/// panel (#2722, 2026-12-20, MIPLIB-38, Rust route, 20 s) lost 2 certified instances
+/// (`enlight_hard`, `gsvm2rl3`) and took `enlight8` from 81 to 3073 nodes (1.5 -> 5.8 s),
+/// though on HiGHS's `infeasible-mip1` it takes the solve from 0.60 to 0.14 s (the
+/// uncapped loop runs about 143 rounds, the bound rising every round so the stall rule
+/// never fires). HiGHS pairs the cap with root restarts and a tree that closes
+/// `enlight8` in 247 nodes (#2700). On the bundle panel `enlight_hard` certified in
+/// both arms, at a cost (345 -> 1,749 nodes, 5.6 -> 10.0 s; `enlight8` 103 -> 725 nodes,
+/// 1.6 -> 2.3 s, both reps), `gsvm2rl3` proved order-sensitive (OFF certified 1 of 7
+/// row/column orderings, the bundle 3 of 7), and over the rows both arms certified the
+/// bundle took 21-34 % fewer nodes; on chimera_mis-01 (Rust engine) the cap is decisive
 /// (3 nodes vs unsolved at 120 s).
 fn root_sepa_cap_enabled() -> bool {
     match std::env::var("DISCOPT_MILP_ROOT_SEPA_CAP") {
@@ -4894,7 +4900,7 @@ fn fixed_share(cols: &[usize], l: &[f64], u: &[f64]) -> f64 {
 /// HiGHS's own presolve on our sub-MIP input leaves the same 875 (measured), so the gap
 /// is the dive's stopping point, not presolve. Primal only: the rate decides when a dive
 /// stops and hands over its sub-MIP.
-/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 187); `=0` opts out. Garbage is refused.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 188); `=0` opts out. Garbage is refused.
 fn rens_integral_rate_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = RENS_INTEGRAL_RATE_TEST.with(|c| c.get()) {
@@ -6706,7 +6712,7 @@ thread_local! {
 /// valid cuts), so nothing below the cutoff is lost; a sub-MIP issues no certificate,
 /// and its caller already reads "nothing below the cutoff" as infeasible
 /// ([`rens_limit_infeasible`]). Never consulted outside a sub-MIP. Default ON since 2026-12-21
-/// (graduated with the #2674 bundle, performance-plan section 187); `=0` opts out. Garbage is refused.
+/// (graduated with the #2674 bundle, performance-plan section 188); `=0` opts out. Garbage is refused.
 fn sub_mip_root_cutoff_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = SUBMIP_ROOT_CUTOFF_TEST.with(|c| c.get()) {
@@ -6724,7 +6730,7 @@ fn sub_mip_root_cutoff_enabled() -> bool {
 /// whose LP passes it is treated as infeasible and backtracked, as HiGHS's dive
 /// evaluates its nodes under `setObjectiveLimit(upper_limit)` and prunes them. Ours
 /// solved every dive LP to optimality. Primal only: a dive changes no bound. Default ON since 2026-12-21
-/// (graduated with the #2674 bundle, performance-plan section 187); `=0` opts out. Garbage is refused.
+/// (graduated with the #2674 bundle, performance-plan section 188); `=0` opts out. Garbage is refused.
 fn dive_obj_limit_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = DIVE_OBJ_LIMIT_TEST.with(|c| c.get()) {

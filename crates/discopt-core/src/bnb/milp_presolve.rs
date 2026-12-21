@@ -7184,7 +7184,7 @@ enum ImplIntSrc {
 }
 
 /// `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT` (#2674; default ON since 2026-12-21, graduated
-/// with the #2674 bundle, performance-plan section 187; `=0` opts out): implied-integer detection (`Work::detect_implied_integers`) before every
+/// with the #2674 bundle, performance-plan section 188; `=0` opts out): implied-integer detection (`Work::detect_implied_integers`) before every
 /// presolve pass as well as after the last, as HiGHS converts implied integers in
 /// `colPresolve` (initial sweep and each column's presolve), before `dominatedColumns`.
 /// Without it, a continuous column that only becomes integral at the end is a
