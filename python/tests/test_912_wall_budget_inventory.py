@@ -462,6 +462,12 @@ def _scan_carved_slice() -> frozenset[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # #2595: the dive's primal-only OBBT presolve gets a quarter of the OBBT round's
+    # time left. All-or-nothing: past it the presolve returns None and the round
+    # probes the unreduced LP, with the same column minima and maxima, so the slice
+    # decides when the presolve gives up, not what the round computes. The dive is
+    # not armed under ``deterministic``.
+    ("_lp_dive.py", "0.25 * max(0.0, deadline - time.perf_counter())", "contract"),
     # #2491: ``propagate_box``'s millisecond limit from a deadline -- a unit
     # conversion of the caller's own deadline.
     ("_lp_dive.py", "(deadline - time.perf_counter()) * 1000.0", "measurement"),
@@ -1175,6 +1181,24 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     (
         "_lp_dive.py",
         "time.perf_counter() + refute_share * max(left, 0.0),",
+        "contract",
+    ),
+    # #2595: the dive's primal-only OBBT presolve stops at a quarter of the OBBT
+    # round's time left (its slice is recorded in ``KNOWN_SLICES``). It is
+    # all-or-nothing: past that deadline it returns None and the round probes the
+    # unreduced LP, whose column minima and maxima are the same. "When to stop", not
+    # how much it reduces; the dive is not armed under ``deterministic``.
+    (
+        "_lp_dive.py",
+        "budget = time.perf_counter() + 0.25 * max(0.0, deadline - time.perf_counter())",
+        "contract",
+    ),
+    # #2595: the process dive's child receives the dive's deadline as ``time.time()``
+    # (perf_counter origins differ between processes) and turns it back into a
+    # ``perf_counter`` deadline, as ``_heur_worker`` does above: when the child stops.
+    (
+        "solver.py",
+        'deadline = time.perf_counter() + max(0.0, job["deadline_wall"] - time.time())',
         "contract",
     ),
     # ``oa_rounding``: each round's MILP stops at 0.4 of the heuristic's time left,

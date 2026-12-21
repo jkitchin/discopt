@@ -362,6 +362,23 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         "derived",  # #2491: ms conversion of lp_dive's deadline (_LP_DIVE_FRAC of the rest)
     ),
     (
+        "_lp_dive.py",
+        "budget = time.perf_counter() + 0.25 * max(0.0, deadline - time.perf_counter())",
+        1,
+        # #2595: the OBBT presolve's stop, a quarter of the OBBT round's deadline,
+        # itself inside the dive's (saturated concurrent window, or _LP_DIVE_FRAC);
+        # past it the round probes the unreduced LP, same column extremes.
+        "derived",
+    ),
+    (
+        "_lp_dive.py",
+        "obbt_deadline = t + 0.5 * max(deadline - t, 0.0)",
+        1,
+        # #2595: half of the refuter's deadline (its share of the dive's own
+        # deadline, above) for the assignment's OBBT round, the rest for branching.
+        "derived",
+    ),
+    (
         "_relax/primal_heuristics.py",
         "_t_entry + float(time_budget) * (0.25 if _phase_split else 1.0)",
         1,
