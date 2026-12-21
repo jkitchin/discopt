@@ -25136,6 +25136,7 @@ def solve_model(
             gap_tolerance=gap_tolerance,
             certify_convex=True,
             withheld_out=_withheld,
+            abs_gap_tol=abs_gap_tolerance,
         )
         result.convex_fast_path = True
         if result.status == "optimal":
@@ -25149,6 +25150,7 @@ def solve_model(
             nlp_solver,
             gap_tolerance,
             withheld_reason=_withheld[-1] if _withheld else None,
+            abs_gap_tol=abs_gap_tolerance,
         )
         if polished is not None:
             return polished
@@ -32890,6 +32892,25 @@ class _ConvexNLPCertificate(NamedTuple):
     bound: Optional[float] = None
     better_x: Optional[np.ndarray] = None
     better_obj: Optional[float] = None
+    #: #2735: ``False`` when ``bound`` is a valid lower bound that closes the gap at
+    #: the default absolute tolerance but not at the caller's tighter request: kept
+    #: for reporting, never a certificate.
+    gap_closed: bool = True
+
+
+#: #2735: the absolute gap the convex-NLP certificate's refinement must reach --
+#: the caller's ``abs_gap_tolerance``, set by :func:`_solve_continuous` for its
+#: duration (its polish and Gauss-Newton retries inherit it). ``None``: the
+#: default :data:`_DEFAULT_ABS_GAP_TOL`.
+_CERT_ABS_GAP_TOL: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "discopt_cert_abs_gap_tol", default=None
+)
+
+
+def _certificate_abs_gap_tol() -> float:
+    """The absolute gap :func:`_no_witness_certificate` refines towards (#2735)."""
+    v = _CERT_ABS_GAP_TOL.get()
+    return _DEFAULT_ABS_GAP_TOL if v is None else v
 
 
 def _convex_nlp_certificate_gap(
@@ -35129,7 +35150,15 @@ def _no_witness_certificate(
             better_obj=None if best_x is None else float(best_f),
         )
 
-    if _gap_values_converged(best_f, min(bound_r, best_f), gap_tolerance):
+    # #2735: refine towards the caller's absolute request, not the default: a
+    # tighter one must try the Newton and multiplier refinements below before
+    # giving up, and a looser one may stop sooner.
+    abs_tol = _certificate_abs_gap_tol()
+
+    def _closed(bound: float, tol: float = abs_tol) -> bool:
+        return _gap_values_converged(best_f, min(bound, best_f), gap_tolerance, tol)
+
+    if _closed(bound_r):
         return _cert(bound_r)
 
     # 2. The tangent bound is tightest at the minimizer of L_r; an IPM point is
@@ -35149,7 +35178,7 @@ def _no_witness_certificate(
         if bound_n > best_f + slack:
             return None  # a valid bound above a feasible point: the premises failed
         bound_r = max(bound_r, bound_n)
-        if _gap_values_converged(best_f, min(bound_r, best_f), gap_tolerance):
+        if _closed(bound_r):
             return _cert(bound_r)
 
     # 3. Dual repair. A coordinate with no curvature in L_r (an epigraph variable
@@ -35182,9 +35211,15 @@ def _no_witness_certificate(
         if bound_f > best_f + slack:
             return None  # a valid bound above a feasible point: the premises failed
         bound_r = max(bound_r, bound_f)
-        if _gap_values_converged(best_f, min(bound_r, best_f), gap_tolerance):
+        if _closed(bound_r):
             return _cert(bound_r)
 
+    # #2735: every refinement ran and the caller's tighter request is still open.
+    # A bound that closes at the default tolerance is still a valid, useful bound:
+    # keep it for reporting, marked open, so no caller publishes it as a
+    # certificate (before, the refinements were skipped and it was published).
+    if abs_tol < _DEFAULT_ABS_GAP_TOL and _closed(bound_r, _DEFAULT_ABS_GAP_TOL):
+        return _cert(bound_r)._replace(gap_closed=False)
     return unbounded
 
 
@@ -35779,6 +35814,7 @@ def _convex_polish_resolve(
     nlp_solver: str,
     gap_tolerance: float,
     withheld_reason: Optional[str] = None,
+    abs_gap_tol: Optional[float] = None,
 ) -> Optional[SolveResult]:
     """One tight re-solve of a convex NLP whose certificate was withheld (#2389).
 
@@ -35837,6 +35873,7 @@ def _convex_polish_resolve(
         initial_point=x0,
         gap_tolerance=gap_tolerance,
         certify_convex=True,
+        abs_gap_tol=abs_gap_tol,
     )
     if polished.status != "optimal":
         return None
@@ -35878,6 +35915,25 @@ def _gauss_newton_auto_stalled(
 
 
 def _solve_continuous(
+    *args: Any, abs_gap_tol: Optional[float] = None, **kwargs: Any
+) -> SolveResult:
+    """:func:`_solve_continuous_impl` with the caller's absolute gap request in force.
+
+    ``abs_gap_tol`` (#2735) is what the convex certificate refines its bound
+    towards (:data:`_CERT_ABS_GAP_TOL`); the polish and Gauss-Newton re-solves made
+    inside inherit it. ``None`` keeps any enclosing request, else the default
+    :data:`_DEFAULT_ABS_GAP_TOL`.
+    """
+    if abs_gap_tol is None:
+        return _solve_continuous_impl(*args, **kwargs)
+    token = _CERT_ABS_GAP_TOL.set(_resolve_abs_gap_tolerance(abs_gap_tol))
+    try:
+        return _solve_continuous_impl(*args, **kwargs)
+    finally:
+        _CERT_ABS_GAP_TOL.reset(token)
+
+
+def _solve_continuous_impl(
     model: Model,
     time_limit: float,
     ipopt_options: Optional[dict],
@@ -36405,6 +36461,22 @@ def _solve_continuous(
             _gap_certified = False
             _cert = None
 
+    # #2735: a bound kept open (valid, but short of the caller's tighter absolute
+    # request after every refinement) is published as a bound, never as the
+    # certificate: the point is feasible, the gap is not closed.
+    if _cert is not None and _cert.bound is not None and not _cert.gap_closed:
+        logger.info(
+            "Convex NLP: the first-order bound %.6g does not reach the requested "
+            "absolute gap %.3g after refinement; reporting the point feasible (#2735).",
+            _cert.bound,
+            _certificate_abs_gap_tol(),
+        )
+        status = "feasible"
+        _gap_certified = False
+        _open_bound = True
+    else:
+        _open_bound = False
+
     # #1499: the certificate rests on a rigorous first-order bound (an exhibited
     # point beat the NLP's), so publish THAT bound, and the better point if one was
     # found -- never f(x) of a point a feasible witness has already beaten.
@@ -36444,8 +36516,13 @@ def _solve_continuous(
     # bound/gap/time equal the reported ones.
     _c_bound = obj_val if status == "optimal" else None
     _c_gap = _optimal_relative_gap(obj_val) if status == "optimal" and obj_val is not None else None
-    if status == "optimal" and _rigorous_bound_internal is not None and obj_val is not None:
+    if (
+        (status == "optimal" or _open_bound)
+        and _rigorous_bound_internal is not None
+        and obj_val is not None
+    ):
         # Internal space is minimization; map the bound back to the model's sense.
+        # #2735: an open bound (feasible, short of the request) is published too.
         _c_bound = (
             -_rigorous_bound_internal
             if model._objective.sense == ObjectiveSense.MAXIMIZE
@@ -43991,7 +44068,12 @@ def _qp_convex_certificate(
     # the tangent bound already certifies it to a relative gap of 2e-13
     # (test_1537_recentre's ``cont_sq_loop``, #1605). Gating on it withheld a
     # certified answer and removed no false one.
-    if cert is None or cert.bound is None or cert.complementarity_rel > max(gap_tolerance, 1e-6):
+    if (
+        cert is None
+        or cert.bound is None
+        or not cert.gap_closed  # #2735: a bound kept for reporting only
+        or cert.complementarity_rel > max(gap_tolerance, 1e-6)
+    ):
         return None
     if projected and cert.better_x is None:
         # The certified point is the projected one, not the backend's: report it.

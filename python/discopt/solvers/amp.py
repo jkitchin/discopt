@@ -2479,6 +2479,9 @@ def _solve_amp_impl(
                     initial_point=initial_point_arr,
                     gap_tolerance=rel_gap,
                     certify_convex=True,
+                    # #2735: AMP's own absolute tolerance is what the convex
+                    # certificate refines towards.
+                    abs_gap_tol=abs_tol,
                 )
                 result.convex_fast_path = True
                 if result.status != "error" or result.x is not None:

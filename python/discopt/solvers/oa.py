@@ -6653,6 +6653,7 @@ def _integer_free_kkt_certificate(
     if (
         cert is None
         or cert.bound is None
+        or not cert.gap_closed  # #2735: a bound kept for reporting only
         or cert.stationarity_rel > _KKT_STATIONARITY_REL_TOL
         or cert.complementarity_rel > max(gap_tolerance, 1e-6)
     ):
