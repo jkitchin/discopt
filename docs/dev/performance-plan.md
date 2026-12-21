@@ -26857,10 +26857,31 @@ the pre-bundle search, now pinned or re-selected by a measured property:
 and DSE carry off for the Farkas export probe), `test_2354_presolve_repair.py` (node
 basis off in the repair arm), `test_2225_clique_separator.py` (orbitope off, as the
 other symmetry routes already were), `test_2225_dive_dse_carry.py` (the general DSE
-carry off in both arms so the count isolates the dive's). The lazy-route seeds in
+carry off in both arms so the count isolates the dive's), `test_2664_debug_sb_commit_boxes.py`
+(the cap on: with the bundle and an uncapped root the knapsack closes at the root and
+leaves no committed children). The lazy-route seeds in
 `test_milp_lazy_veto_repair.py`, `test_2494_lazy_folded_rows.py` and
 `test_2669_lazy_integral_bound_prune.py` were re-measured: the feasibility jump's
 objective-sign fix (`1d943f8`) finds the incumbent earlier, leaving no vetoed point to
-repair or overrule on the old seeds. `test_1535_milp_backend_native.py` checked the
-relaxation of the last node callback; with the LP objective bound a batch can stop
-entirely on the bound, the `x_relaxation=None` case `NodeCallbackContext` documents.
+repair or overrule on the old seeds. `test_1535_milp_backend_native.py` found a public-API break: with the LP objective
+bound a batch can stop entirely on the bound and the native MILP hook then called the
+user's `node_callback` with `x_relaxation=None`. The hook now skips a batch with no
+relaxation point, so every context on that route carries one (the test asserts it on
+every call, and fails before the change).
+
+**The lazy-route fixtures, traced (owner's question: path not reached, or a vetoed /
+above-cutoff point handled differently?).** Path not reached, in every case, and none
+of it from the cutoff fix `f388c80`:
+
+- With `f388c80`'s two refusals disabled (a build with them neutered), the old seeds
+  give identical repair attempts, adoptions, overrules and skips in every arm
+  (`test_milp_lazy_veto_repair` seeds 0/5/6, `test_2494` seeds 35/157,
+  `test_2669` (12, 40, 2)), all at the certified optimum.
+- With the feasibility jump off (`DISCOPT_MILP_FEAS_JUMP=0`) the old veto and overrule
+  seeds reach their paths again (veto 0 -> 1 attempt / 1 adopted, 5 -> 2 / 2;
+  overrules 35 -> 5, 157 -> 4).
+- `test_2669` (12, 40, 2): first-parent bisect from `7250a52` (skipped 1) to the head
+  (skipped 0) names `1d943f8`; on `7250a52` itself the one skipped heuristic point
+  disappears with the feasibility jump off, so it was the wrong-sign feasibility
+  jump's non-improving point. The test's real assertion, no separator call above the
+  incumbent, held (0) in every run.

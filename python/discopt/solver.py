@@ -50143,9 +50143,12 @@ def _milp_node_callback_hook(
     processed batch (the driver's AfterProcess checkpoint), with the CallbackContext
     the Python MILP tree built (:func:`_fire_milp_node_callback`): objective-valued
     fields in the user's sense, ``best_bound`` the driver's valid global bound (``None``
-    while it has none), ``node_bound`` / ``x_relaxation`` the batch's best relaxation
-    (``None`` when no node of the batch has one). A raising callback is logged and the
-    search continues. Never stops the search (returns False)."""
+    while it has none), ``node_bound`` / ``x_relaxation`` the batch's best relaxation.
+    A batch with no relaxation point (every node infeasible, unsettled, or stopped on
+    its LP's objective bound, ``DISCOPT_HIGHS_LP_OBJ_BOUND``) does not call the
+    callback: it has no node to report, and the context promises a point (#2782
+    review). A raising callback is logged and the search continues. Never stops the
+    search (returns False)."""
     from discopt.callbacks import CallbackContext
 
     sign = -1.0 if maximize else 1.0
@@ -50159,14 +50162,16 @@ def _milp_node_callback_hook(
         best = sign * float(gb) if gb is not None and np.isfinite(gb) else None
         nb = d.get("node_bound")
         xr = d.get("x_relaxation")
+        if xr is None or nb is None:
+            return False
         ctx = CallbackContext(
             node_count=int(d.get("nodes", 0)),
             incumbent_obj=inc_obj,
             best_bound=best,
             gap=(d.get("gap") if best is not None else None),
             elapsed_time=time.perf_counter() - t_start,
-            x_relaxation=(np.asarray(xr, dtype=np.float64) if xr is not None else None),
-            node_bound=(sign * float(nb) if nb is not None else None),
+            x_relaxation=np.asarray(xr, dtype=np.float64),
+            node_bound=sign * float(nb),
         )
         try:
             node_callback(ctx, model)
