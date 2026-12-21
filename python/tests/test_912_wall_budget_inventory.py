@@ -1195,10 +1195,11 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     ),
     # #2595: the process dive's child receives the dive's deadline as ``time.time()``
     # (perf_counter origins differ between processes) and turns it back into a
-    # ``perf_counter`` deadline, as ``_heur_worker`` does above: when the child stops.
+    # ``perf_counter`` deadline, as the start worker does above: when the child stops.
+    # Since #2770 the child is ``_heur_worker``'s ``"lp_dive"`` job.
     (
-        "solver.py",
-        'deadline = time.perf_counter() + max(0.0, job["deadline_wall"] - time.time())',
+        "_heur_worker.py",
+        'deadline = time.perf_counter() + max(0.0, job["wall_deadline"] - time.time())',
         "contract",
     ),
     # ``oa_rounding``: each round's MILP stops at 0.4 of the heuristic's time left,
