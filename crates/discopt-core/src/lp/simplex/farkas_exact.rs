@@ -286,7 +286,10 @@ fn certify_from_basis(
         })
         .collect();
     let mut spent = 0u64;
-    let Some(sol) = solve_rect(cols, &basis, &rhs, &mut spent) else {
+    let _tb = crate::profile::Timer::new(crate::profile::Phase::FarkasFfBasisSolve);
+    let sol = solve_rect(cols, &basis, &rhs, &mut spent);
+    drop(_tb);
+    let Some(sol) = sol else {
         crate::profile::incr(crate::profile::Ctr::FarkasBasisSolveFail);
         return false;
     };
@@ -316,6 +319,81 @@ fn certify_from_basis(
         }
     }
     false
+}
+
+thread_local! {
+    static TRUST_FLOAT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, an LP solve on this thread takes a Farkas ray the floating-point
+/// verifier refused as infeasible, without the exact rescue, and a node LP so ended is
+/// pruned (#2720). Entered by a heuristic sub-MIP (`SubMipNest`, under
+/// `DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE`), as HiGHS's sub-MIPs take their dual simplex's
+/// infeasible verdict.
+///
+/// **Why it is sound.** A heuristic sub-MIP issues no certificate: its callers use only
+/// a point it finds, re-validated on the original rows, and read anything else as "no
+/// point" (#2454, `DISCOPT_SUBMIP_TRUST_INFEASIBLE`). A wrong prune here can only lose
+/// a heuristic solution. It must never be entered by a solve whose verdict prunes or
+/// certifies anything of the caller's. Nothing a sub-MIP learns reaches the main tree:
+/// its pseudocosts, clique table, conflict domain and cut pool belong to its own
+/// search, and every carrier across searches (restart cut pool, pseudocost
+/// initialization, restart arm) is written and read only at the top level outside any
+/// sub-MIP. What comes back is a re-validated point, the fixing-rate statistics
+/// (`record_fixing_outcome`) and the work charge.
+///
+/// **Why.** Without it a sub-MIP node LP on a model with free columns paid the exact
+/// rational rescue under the work meter (the reference rational path, since the
+/// fraction-free one is not used there): measured on a MIPcc27 `misc05inf` IIS probe,
+/// a 6-node RENS sub-MIP took 0.23 s, 0.21 s of it exact; 8 ms with this, same nodes and
+/// verdict. Skipping the rescue without trusting the ray (`ExactFarkasNotNeeded`) left
+/// those nodes untrusted, so the sub-MIP branched them to its node cap instead.
+pub(crate) struct TrustFloatInfeasible(());
+
+impl TrustFloatInfeasible {
+    pub(crate) fn enter() -> Self {
+        TRUST_FLOAT.with(|c| c.set(c.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for TrustFloatInfeasible {
+    fn drop(&mut self) {
+        TRUST_FLOAT.with(|c| c.set(c.get() - 1));
+    }
+}
+
+/// Runs a parallel task under its spawning thread's [`TrustFloatInfeasible`] state,
+/// restoring this thread's own on drop. A rayon worker that waits inside a heuristic
+/// sub-MIP's parallel batch may steal an unrelated task (a main-tree node LP); without
+/// this it would run that task under the sub-MIP's trust and prune a node on an
+/// uncertified ray. Every `par_iter` that can reach an LP solve enters it per task.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+pub(crate) struct TrustFloatCarry(u32);
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+impl TrustFloatCarry {
+    /// `state` is [`trust_float_state`] read on the spawning thread.
+    pub(crate) fn enter(state: u32) -> Self {
+        Self(TRUST_FLOAT.with(|c| c.replace(state)))
+    }
+}
+
+impl Drop for TrustFloatCarry {
+    fn drop(&mut self) {
+        TRUST_FLOAT.with(|c| c.set(self.0));
+    }
+}
+
+/// This thread's [`TrustFloatInfeasible`] depth, for [`TrustFloatCarry`].
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+pub(crate) fn trust_float_state() -> u32 {
+    TRUST_FLOAT.with(|c| c.get())
+}
+
+/// Whether this thread is inside [`TrustFloatInfeasible`].
+pub(crate) fn trust_float_infeasible() -> bool {
+    TRUST_FLOAT.with(|c| c.get() > 0)
 }
 
 /// Whether the caller on this thread has said it needs no exact certificate.
@@ -529,16 +607,173 @@ fn reduced_dyadic(cols: &SparseCols, j: usize, yd: &[Dyadic]) -> BigRational {
     s.to_rational()
 }
 
-/// `(Aᵀy)_j` exactly, by [`reduced_dyadic`] when `yd` (the dyadic form of `y`) is given.
-fn reduced_with(
-    cols: &SparseCols,
-    j: usize,
-    y: &[BigRational],
-    yd: Option<&[Dyadic]>,
-) -> BigRational {
-    match yd {
-        Some(yd) => reduced_dyadic(cols, j, yd),
-        None => reduced(cols, j, y),
+/// #2720: `y = Y / den` with every `Y_i` an integer (kept as a [`Dyadic`]) and
+/// `den > 0` the least common denominator, so `(Aᵀy)_j = (Σ_i a_ij Y_i) / den` is a
+/// dyadic sum and one division: no gcd per term. A corrected ray is not dyadic (the
+/// exact solve divides by pivots), and [`reduced`] on it paid a gcd on every add;
+/// measured on the captured `misc05inf` probe, 103,830 exact reduced costs took 2.1 s of
+/// an 8.2 s search. Built only on the fraction-free route ([`ff_active`]), where
+/// [`crate::work`] is not metering; the value is the same exact rational.
+struct Common {
+    y: Vec<Dyadic>,
+    den: BigInt,
+}
+
+fn to_common(y: &[BigRational]) -> Common {
+    use num_integer::Integer;
+    let mut den = BigInt::one();
+    for v in y {
+        let d = v.denom();
+        if !v.is_zero() && !d.is_one() && !den.is_multiple_of(d) {
+            den = den.lcm(d);
+        }
+    }
+    let y = y
+        .iter()
+        .map(|v| {
+            if v.is_zero() {
+                Dyadic::zero()
+            } else {
+                Dyadic {
+                    m: v.numer() * (&den / v.denom()),
+                    e: 0,
+                }
+                .normalized()
+            }
+        })
+        .collect();
+    Common { y, den }
+}
+
+impl Common {
+    /// `s / den` for a dyadic `s`, as a reduced rational.
+    fn over_den(&self, s: &Dyadic) -> BigRational {
+        if s.is_zero() {
+            return BigRational::zero();
+        }
+        if s.e >= 0 {
+            BigRational::new(&s.m << (s.e as u64), self.den.clone())
+        } else {
+            BigRational::new(s.m.clone(), &self.den << ((-s.e) as u64))
+        }
+    }
+}
+
+/// `(Aᵀy)_j` from the [`Common`] form of `y`.
+fn reduced_common(cols: &SparseCols, j: usize, c: &Common) -> BigRational {
+    let _t = crate::profile::Timer::new(crate::profile::Phase::FarkasExactReduced);
+    let (rows, vals) = cols.col(j);
+    let mut s = Dyadic::zero();
+    for (k, &i) in rows.iter().enumerate() {
+        if !c.y[i].is_zero() && vals[k] != 0.0 {
+            s.add_assign(&Dyadic::from_f64(vals[k]).mul(&c.y[i]));
+        }
+    }
+    c.over_den(&s)
+}
+
+/// An exact form of `y` that [`reduced_form`] evaluates without a gcd per term when it
+/// can: dyadic when every entry is (#2648), else [`Common`] on the fraction-free route
+/// (#2720), else the rationals themselves.
+enum YForm {
+    Rational,
+    Dyadic(Vec<Dyadic>),
+    Common(Common),
+}
+
+fn y_form(y: &[BigRational]) -> YForm {
+    if let Some(d) = to_dyadics(y) {
+        YForm::Dyadic(d)
+    } else if ff_active() {
+        YForm::Common(to_common(y))
+    } else {
+        YForm::Rational
+    }
+}
+
+/// `(Aᵀy)_j` exactly, from `form` (built from this `y` by [`y_form`]). The dyadic and
+/// rational forms charge [`crate::work`] identically (#2648); the common form is only
+/// built where nothing is metered.
+fn reduced_form(cols: &SparseCols, j: usize, y: &[BigRational], form: &YForm) -> BigRational {
+    match form {
+        YForm::Rational => reduced(cols, j, y),
+        YForm::Dyadic(yd) => reduced_dyadic(cols, j, yd),
+        YForm::Common(c) => {
+            let v = reduced_common(cols, j, c);
+            if ff_mode() == FfMode::Check {
+                assert_eq!(
+                    v,
+                    reduced(cols, j, y),
+                    "#2720 common-denominator reduced cost"
+                );
+            }
+            v
+        }
+    }
+}
+
+/// `DISCOPT_FARKAS_FRACTION_FREE` (#2720; read once, garbage refused): `1` (default)
+/// takes the fraction-free route ([`super::exact_ff`], [`Common`]) wherever no
+/// [`crate::work`] sink is installed; `0` keeps the rational reference everywhere;
+/// `check` takes the route and also runs the reference on every solve and every exact
+/// reduced cost, panicking on a disagreement.
+///
+/// **Why it is not a bound change.** The route computes the same exact values in a
+/// different representation: the same solutions, reduced costs, verdicts and exported
+/// rays. Two things the reference computes from its representation are kept: the
+/// elimination's work caps (bounded from above; a bound past a cap reruns the attempt
+/// the reference way, `FarkasFfOverCap`), and the limb count charged to
+/// [`crate::work`], which a heuristic sub-MIP's deterministic budget reads -- so inside
+/// such a scope the reference runs, and the budget sees the same count.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FfMode {
+    Off,
+    On,
+    Check,
+}
+
+fn ff_mode() -> FfMode {
+    static M: std::sync::OnceLock<FfMode> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DISCOPT_FARKAS_FRACTION_FREE") {
+        Err(_) => FfMode::On,
+        Ok(v) => parse_ff_mode(&v),
+    })
+}
+
+fn parse_ff_mode(raw: &str) -> FfMode {
+    match raw.trim() {
+        "" | "1" => FfMode::On,
+        "0" => FfMode::Off,
+        "check" => FfMode::Check,
+        other => panic!("DISCOPT_FARKAS_FRACTION_FREE={other:?} is not 1, 0 or check"),
+    }
+}
+
+thread_local! {
+    /// Whether this thread's current exact attempt is on the fraction-free route.
+    static FF_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set when a fraction-free solve's work bound passed a cap in this attempt.
+    static FF_OVERCAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn ff_active() -> bool {
+    FF_ACTIVE.with(|c| c.get())
+}
+
+/// Scope of one attempt on the fraction-free route.
+struct FfScope;
+
+impl FfScope {
+    fn enter() -> Self {
+        FF_ACTIVE.with(|c| c.set(true));
+        FF_OVERCAP.with(|c| c.set(false));
+        Self
+    }
+}
+
+impl Drop for FfScope {
+    fn drop(&mut self) {
+        FF_ACTIVE.with(|c| c.set(false));
     }
 }
 
@@ -780,9 +1015,12 @@ fn selects_open(rc: &BigRational, l: f64, u: f64) -> bool {
 
 /// Solve `M dy = rhs` where row `k` of `M` is column `cols_s[k]` of `A` restricted to
 /// the rows it touches (unknowns: `dy_i` for every touched row; free unknowns are 0).
-/// Sparse rational Gaussian elimination, fewest-nonzeros pivots. `None` when an
-/// equation reduces to `0 = c ≠ 0` (no exact zero is reachable on this set) or the
-/// work caps are hit.
+/// `None` when an equation reduces to `0 = c ≠ 0` (no exact zero is reachable on this
+/// set) or the work caps are hit. With the legacy pivots on the fraction-free route
+/// ([`ff_active`]) by [`super::exact_ff::solve_rect_ff`], which returns the same
+/// solution as [`solve_rect_q`]; a work bound
+/// past a cap there marks the attempt for a rerun by the reference
+/// ([`farkas_exact_open_try`]).
 fn solve_rect(
     cols: &SparseCols,
     cols_s: &[usize],
@@ -790,10 +1028,69 @@ fn solve_rect(
     spent: &mut u64,
 ) -> Option<BTreeMap<usize, BigRational>> {
     #[cfg(test)]
-    if let Some(markowitz) = PIVOT_OVERRIDE.with(|c| c.get()) {
-        return solve_rect_with(cols, cols_s, rhs, spent, markowitz);
+    let markowitz = PIVOT_OVERRIDE
+        .with(|c| c.get())
+        .unwrap_or_else(small_correction_enabled);
+    #[cfg(not(test))]
+    let markowitz = small_correction_enabled();
+    // #2722's threshold Markowitz pivots (`DISCOPT_FARKAS_SMALL_CORRECTION`) run on the
+    // rational elimination. The fraction-free route (#2720) replays the legacy
+    // fewest-nonzeros pivots, whose correction `dy` blew up on `vol1`, and its rows carry
+    // unreduced scalars, so the magnitudes the Markowitz test compares (`lg`, of the
+    // reduced rational) are not at hand there without a gcd per entry. Measured on the
+    // merged tree (fresh process, 3 reps): `vol1` 0.118 s here vs 0.598 s on the
+    // fraction-free legacy route, `refinery` 0.108 vs 0.456 s; the misc05inf exact probe
+    // (`test_2225_iis_rust_probes`, 400 nodes) 0.61 vs 0.52 s, same verdicts and counters.
+    if markowitz {
+        return solve_rect_with(cols, cols_s, rhs, spent, true);
     }
-    solve_rect_with(cols, cols_s, rhs, spent, small_correction_enabled())
+    use super::exact_ff::{solve_rect_ff, FfSolve};
+    if !ff_active() {
+        return solve_rect_q(cols, cols_s, rhs, spent);
+    }
+    crate::profile::incr(crate::profile::Ctr::FarkasFfSolve);
+    #[cfg(test)]
+    FF_SOLVES.with(|c| c.set(c.get() + 1));
+    let out = solve_rect_ff(cols, cols_s, rhs, spent, MAX_WORK, MAX_TOTAL_WORK);
+    if ff_mode() == FfMode::Check {
+        // The reference on the same system, with a fresh total: the fast route's per-
+        // solve bound is under MAX_WORK < MAX_TOTAL_WORK whenever it answers, so the
+        // reference cannot hit a cap there either.
+        let mut tmp = 0u64;
+        let r = solve_rect_q(cols, cols_s, rhs, &mut tmp);
+        match &out {
+            FfSolve::Solved(sol) => assert_eq!(
+                r.as_ref(),
+                Some(sol),
+                "#2720 fraction-free solve disagrees with the rational one"
+            ),
+            FfSolve::Inconsistent => assert!(
+                r.is_none(),
+                "#2720 fraction-free solve found an inconsistency the rational one did not"
+            ),
+            FfSolve::OverCap => {}
+        }
+    }
+    match out {
+        FfSolve::Solved(sol) => Some(sol),
+        FfSolve::Inconsistent => None,
+        FfSolve::OverCap => {
+            crate::profile::incr(crate::profile::Ctr::FarkasFfOverCap);
+            FF_OVERCAP.with(|c| c.set(true));
+            None
+        }
+    }
+}
+
+/// The reference form of [`solve_rect`] on the fraction-free route: sparse rational
+/// Gaussian elimination, fewest-nonzeros pivots.
+fn solve_rect_q(
+    cols: &SparseCols,
+    cols_s: &[usize],
+    rhs: &[BigRational],
+    spent: &mut u64,
+) -> Option<BTreeMap<usize, BigRational>> {
+    solve_rect_with(cols, cols_s, rhs, spent, false)
 }
 
 #[cfg(test)]
@@ -814,7 +1111,14 @@ fn note_pick_branch(i: usize) {
 
 #[cfg(test)]
 thread_local! {
-    /// Tests only: the pivot rule of this thread's [`solve_rect`] calls.
+    /// Tests only: this thread's fraction-free [`solve_rect`] calls.
+    static FF_SOLVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the pivot rule of this thread's [`solve_rect`] calls (on the legacy
+    /// rule a fraction-free scope still takes the fraction-free elimination).
     static PIVOT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -1200,7 +1504,11 @@ fn certify_one(
             return false;
         }
         let set: Vec<usize> = held.iter().copied().collect();
-        let rhs: Vec<BigRational> = set.iter().map(|&j| -reduced(cols, j, &yq)).collect();
+        let form = y_form(&yq);
+        let rhs: Vec<BigRational> = set
+            .iter()
+            .map(|&j| -reduced_form(cols, j, &yq, &form))
+            .collect();
         let Some(dy) = solve_rect(cols, &set, &rhs, &mut spent) else {
             crate::profile::incr(crate::profile::Ctr::FarkasFailSeedSolve);
             return false;
@@ -1252,8 +1560,8 @@ fn certify_rounds_on(
         // screened in floating point; only a column the float value cannot sign goes
         // exact (`float_sign`).
         let yf = to_floats(yq);
-        // The dyadic form of `yq`, built the first time a column needs an exact value.
-        let yd: std::cell::OnceCell<Option<Vec<Dyadic>>> = std::cell::OnceCell::new();
+        // The exact form of `yq`, built the first time a column needs an exact value.
+        let form: std::cell::OnceCell<YForm> = std::cell::OnceCell::new();
         let wrong: Vec<usize> = open_cols
             .iter()
             .copied()
@@ -1262,8 +1570,8 @@ fn certify_rounds_on(
                 |&j| match yf.as_deref().and_then(|yf| float_sign(cols, j, yf)) {
                     Some(sg) => (sg > 0 && u[j] >= INF) || (sg < 0 && l[j] <= -INF),
                     None => {
-                        let yd = yd.get_or_init(|| to_dyadics(yq));
-                        selects_open(&reduced_with(cols, j, yq, yd.as_deref()), l[j], u[j])
+                        let form = form.get_or_init(|| y_form(yq));
+                        selects_open(&reduced_form(cols, j, yq, form), l[j], u[j])
                     }
                 },
             )
@@ -1290,7 +1598,7 @@ fn certify_rounds_on(
             .iter()
             .map(|&j| {
                 if fresh.contains(&j) {
-                    -reduced(cols, j, yq)
+                    -reduced_form(cols, j, yq, form.get_or_init(|| y_form(yq)))
                 } else {
                     BigRational::zero()
                 }
@@ -1389,7 +1697,7 @@ fn final_by_rows(
         return None;
     }
     let yf = to_floats(yq)?;
-    let yd = to_dyadics(yq);
+    let form = y_form(yq);
     let feas = super::primal::AUDIT_FEAS;
     // Each margin term is a product of at most four rounded factors; the outer sum of
     // n + m positive terms adds at most (n + m) eps relative. 8 (n + m + 8) ulps covers
@@ -1424,7 +1732,7 @@ fn final_by_rows(
                 (sg, (t.abs() - e).max(0.0), t.abs() + e)
             }
             None => {
-                let rc = reduced_with(cols, j, yq, yd.as_deref());
+                let rc = reduced_form(cols, j, yq, &form);
                 if rc.is_zero() {
                     continue;
                 }
@@ -1486,7 +1794,8 @@ fn final_by_rows(
         }
         c
     };
-    let (above, at_most) = if let Some(yd) = &yd {
+    // The dyadic sum `G = Σ c_i Y_i` of a dyadic `Y`; `g = G / den`.
+    let dyadic_sum = |yd: &[Dyadic]| {
         let mut g = Dyadic::zero();
         for (i, yi) in yd.iter().enumerate() {
             if yi.is_zero() {
@@ -1497,10 +1806,27 @@ fn final_by_rows(
                 g.add_assign(&c.mul(yi));
             }
         }
+        g
+    };
+    let (above, at_most) = if let YForm::Dyadic(yd) = &form {
+        let g = dyadic_sum(yd);
         let mut over = g.clone();
         over.add_assign(&Dyadic::from_f64(-mhi));
         let mut under = g;
         under.add_assign(&Dyadic::from_f64(-mlo.max(0.0)));
+        (over.sign() == Sign::Plus, under.sign() != Sign::Plus)
+    } else if let YForm::Common(c) = &form {
+        // #2720: `g > t` iff `G > t den` (den > 0), both dyadic.
+        let g = dyadic_sum(&c.y);
+        let den = Dyadic {
+            m: c.den.clone(),
+            e: 0,
+        }
+        .normalized();
+        let mut over = g.clone();
+        over.add_assign(&Dyadic::from_f64(-mhi).mul(&den));
+        let mut under = g;
+        under.add_assign(&Dyadic::from_f64(-mlo.max(0.0)).mul(&den));
         (over.sign() == Sign::Plus, under.sign() != Sign::Plus)
     } else {
         let mut g = BigRational::zero();
@@ -1547,9 +1873,9 @@ fn exact_final(
         }
         margin += yi.abs() * &feas * (&one + q(bi.abs()));
     }
-    let yd = to_dyadics(yq);
+    let form = y_form(yq);
     for j in 0..n {
-        let rc = reduced_with(cols, j, yq, yd.as_deref());
+        let rc = reduced_form(cols, j, yq, &form);
         if rc.is_zero() {
             continue;
         }
@@ -1777,8 +2103,42 @@ fn backoff_record(key: (usize, usize, usize), ok: bool) {
     });
 }
 
-/// The check itself, both orientations ([`farkas_exact_open`] adds the backoff).
+/// The check itself, both orientations ([`farkas_exact_open`] adds the backoff), on
+/// the fraction-free route when it applies (#2720, [`ff_mode`]): no [`crate::work`]
+/// sink is installed on this thread. If a fraction-free solve could not show it stayed
+/// under the reference's work caps, the attempt is redone the reference way from the
+/// same state, so the answer, and the ray handed back, are the reference's.
 fn farkas_exact_open_try(
+    y: &[f64],
+    cols: &SparseCols,
+    n: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+) -> bool {
+    if ff_mode() == FfMode::Off {
+        return farkas_exact_open_try_inner(y, cols, n, b, l, u);
+    }
+    if crate::work::metered() {
+        crate::profile::incr(crate::profile::Ctr::FarkasFfMetered);
+        let _t = crate::profile::Timer::new(crate::profile::Phase::FarkasExactMetered);
+        return farkas_exact_open_try_inner(y, cols, n, b, l, u);
+    }
+    crate::profile::incr(crate::profile::Ctr::FarkasFfAttempt);
+    let ray_before = CERT_RAY.with(|c| c.borrow().clone());
+    let ok = {
+        let _ff = FfScope::enter();
+        farkas_exact_open_try_inner(y, cols, n, b, l, u)
+    };
+    if !FF_OVERCAP.with(|c| c.get()) {
+        return ok;
+    }
+    crate::profile::incr(crate::profile::Ctr::FarkasFfRerun);
+    CERT_RAY.with(|c| *c.borrow_mut() = ray_before);
+    farkas_exact_open_try_inner(y, cols, n, b, l, u)
+}
+
+fn farkas_exact_open_try_inner(
     y: &[f64],
     cols: &SparseCols,
     n: usize,
@@ -1904,6 +2264,28 @@ fn noise_open_columns(y: &[f64], cols: &SparseCols, n: usize, l: &[f64], u: &[f6
 
 #[cfg(test)]
 mod tests {
+
+    /// #2720: a task entered with its spawner's state runs under that state, whatever
+    /// scope the executing thread holds, and leaves that scope as it found it.
+    #[test]
+    fn trust_float_carry_runs_a_task_under_its_spawners_state_2720() {
+        let spawner = trust_float_state();
+        assert!(!trust_float_infeasible());
+        let held = TrustFloatInfeasible::enter();
+        assert!(trust_float_infeasible());
+        {
+            // A stolen task from a spawner outside any sub-MIP.
+            let _c = TrustFloatCarry::enter(spawner);
+            assert!(!trust_float_infeasible());
+            // A task spawned inside one.
+            let _d = TrustFloatCarry::enter(1);
+            assert!(trust_float_infeasible());
+        }
+        assert!(trust_float_infeasible());
+        drop(held);
+        assert!(!trust_float_infeasible());
+        assert_eq!(trust_float_state(), spawner);
+    }
 
     /// #2225: the backoff engages only after `BACKOFF_AFTER` consecutive refusals on
     /// one structure, lets every `BACKOFF_EVERY`-th attempt through, and resets on a
@@ -2974,5 +3356,210 @@ mod tests {
         // Infeasible by a clear margin (0.5): certified.
         let b2 = vec![1.5];
         assert!(farkas_exact_open(&[1.0], &c, 2, 1, &b2, &l, &u));
+    }
+
+    /// A random sparse rectangular system for the #2720 solve tests: `ne` equations
+    /// (columns of a `m x n` matrix with integer, decimal and wild float entries, some
+    /// shared rows so the elimination fills in), and rational right-hand sides with odd
+    /// denominators (what a corrected ray's reduced costs look like).
+    fn ff_system(r: &mut Lcg) -> (SparseCols, Vec<usize>, Vec<BigRational>) {
+        let m = r.int(1, 9) as usize;
+        let n = r.int(1, 9) as usize;
+        let a: Vec<f64> = (0..m * n)
+            .map(|_| match r.int(0, 5) {
+                0 | 1 => 0.0,
+                2 => r.int(-3, 3) as f64,
+                3 => r.int(-9, 9) as f64 * 0.1,
+                4 => r.int(-5, 5) as f64 * 0.8,
+                _ => wild_float(r),
+            })
+            .collect();
+        let c = csc(&a, m, n);
+        let ne = r.int(1, n as i64) as usize;
+        let mut set: Vec<usize> = (0..n).collect();
+        // A deterministic shuffle, then the first `ne`.
+        for i in (1..n).rev() {
+            let k = r.int(0, i as i64) as usize;
+            set.swap(i, k);
+        }
+        set.truncate(ne);
+        let rhs = set
+            .iter()
+            .map(|_| match r.int(0, 3) {
+                0 => BigRational::zero(),
+                1 => q(wild_float(r)),
+                _ => BigRational::new(BigInt::from(r.int(-50, 50)), BigInt::from(r.int(1, 40))),
+            })
+            .collect();
+        (c, set, rhs)
+    }
+
+    /// #2720: the fraction-free elimination returns the rational reference's solution
+    /// value for value, refuses exactly the systems it refuses, and its work bound is at
+    /// least the reference's count on every solve.
+    #[test]
+    fn fraction_free_solve_matches_rational_2720() {
+        use super::super::exact_ff::{solve_rect_ff, FfSolve};
+        let mut r = Lcg(0x2720);
+        let (mut solved, mut refused) = (0usize, 0usize);
+        for _ in 0..4000 {
+            let (c, set, rhs) = ff_system(&mut r);
+            let mut sq = 0u64;
+            let want = solve_rect_q(&c, &set, &rhs, &mut sq);
+            let mut sf = 0u64;
+            match solve_rect_ff(&c, &set, &rhs, &mut sf, MAX_WORK, MAX_TOTAL_WORK) {
+                FfSolve::Solved(sol) => {
+                    assert_eq!(want.as_ref(), Some(&sol));
+                    assert!(sf >= sq, "work bound {sf} below the reference's {sq}");
+                    solved += 1;
+                }
+                FfSolve::Inconsistent => {
+                    assert!(want.is_none());
+                    refused += 1;
+                }
+                FfSolve::OverCap => panic!("caps reached on a 9 x 9 system"),
+            }
+        }
+        assert!(
+            solved > 1000 && refused > 100,
+            "{solved} solved, {refused} refused"
+        );
+    }
+
+    /// #2720: past a cap the fraction-free solve says so instead of answering.
+    #[test]
+    fn fraction_free_solve_reports_a_cap_2720() {
+        use super::super::exact_ff::{solve_rect_ff, FfSolve};
+        let mut r = Lcg(0x2721);
+        let mut capped = 0usize;
+        for _ in 0..500 {
+            let (c, set, rhs) = ff_system(&mut r);
+            let mut sf = 0u64;
+            if let FfSolve::OverCap = solve_rect_ff(&c, &set, &rhs, &mut sf, 0, 0) {
+                capped += 1;
+            }
+            let mut sf = 0u64;
+            assert!(!matches!(
+                solve_rect_ff(&c, &set, &rhs, &mut sf, u64::MAX, u64::MAX),
+                FfSolve::OverCap
+            ));
+        }
+        assert!(capped > 100, "{capped}");
+    }
+
+    /// #2720: the common-denominator reduced cost is the rational one.
+    #[test]
+    fn common_reduced_matches_rational_2720() {
+        let mut r = Lcg(0x2722);
+        let mut compared = 0usize;
+        for _ in 0..600 {
+            let m = r.int(1, 10) as usize;
+            let n = r.int(1, 8) as usize;
+            let a: Vec<f64> = (0..m * n)
+                .map(|_| {
+                    if r.int(0, 2) == 0 {
+                        0.0
+                    } else {
+                        wild_float(&mut r)
+                    }
+                })
+                .collect();
+            let c = csc(&a, m, n);
+            let y: Vec<BigRational> = (0..m)
+                .map(|_| match r.int(0, 2) {
+                    0 => q(wild_float(&mut r)),
+                    _ => BigRational::new(
+                        BigInt::from(r.int(-1000, 1000)),
+                        BigInt::from(r.int(1, 999)),
+                    ),
+                })
+                .collect();
+            let cm = to_common(&y);
+            for j in 0..n {
+                assert_eq!(reduced_common(&c, j, &cm), reduced(&c, j, &y));
+                compared += 1;
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+    }
+
+    /// #2720: the whole exact attempt on the fraction-free route gives the reference's
+    /// verdict and hands back the same ray, on certifiable and feasible systems alike.
+    #[test]
+    fn fraction_free_route_matches_reference_2720() {
+        // The fraction-free elimination serves the legacy pivots only (#2722's Markowitz
+        // pivots stay rational), so pin them, and check the route ran.
+        PIVOT_OVERRIDE.with(|o| o.set(Some(false)));
+        FF_SOLVES.with(|c| c.set(0));
+        let mut r = Lcg(0x2723);
+        let (mut certified, mut refused) = (0usize, 0usize);
+        for k in 0..3000 {
+            let (c, _m, n, b, l, u, y) = random_case(&mut r, k % 2 == 0);
+            clear_certified_ray();
+            let want = farkas_exact_open_try_inner(&y, &c, n, &b, &l, &u);
+            let want_ray = take_certified_ray();
+            let got = {
+                let _ff = FfScope::enter();
+                farkas_exact_open_try_inner(&y, &c, n, &b, &l, &u)
+            };
+            assert!(!FF_OVERCAP.with(|c| c.get()));
+            assert_eq!(got, want, "case {k}");
+            assert_eq!(take_certified_ray(), want_ray, "case {k}");
+            if want {
+                certified += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        PIVOT_OVERRIDE.with(|o| o.set(None));
+        assert!(certified > 300 && refused > 1000, "{certified} / {refused}");
+        assert!(
+            FF_SOLVES.with(|c| c.get()) > 1000,
+            "the fraction-free route never ran"
+        );
+    }
+
+    /// #2722: on the default (Markowitz) pivots a fraction-free scope stays on the
+    /// rational elimination, with the same verdicts and rays as outside the scope.
+    #[test]
+    fn markowitz_pivots_stay_rational_in_a_fraction_free_scope_2722() {
+        PIVOT_OVERRIDE.with(|o| o.set(Some(true)));
+        FF_SOLVES.with(|c| c.set(0));
+        let mut r = Lcg(0x2724);
+        let mut certified = 0usize;
+        for k in 0..600 {
+            let (c, _m, n, b, l, u, y) = random_case(&mut r, k % 2 == 0);
+            clear_certified_ray();
+            let want = farkas_exact_open_try_inner(&y, &c, n, &b, &l, &u);
+            let want_ray = take_certified_ray();
+            let got = {
+                let _ff = FfScope::enter();
+                farkas_exact_open_try_inner(&y, &c, n, &b, &l, &u)
+            };
+            assert_eq!(got, want, "case {k}");
+            assert_eq!(take_certified_ray(), want_ray, "case {k}");
+            certified += want as usize;
+        }
+        PIVOT_OVERRIDE.with(|o| o.set(None));
+        assert!(certified > 50, "{certified}");
+        assert_eq!(FF_SOLVES.with(|c| c.get()), 0);
+    }
+
+    /// #2720: the route is not taken while a work sink is installed (a heuristic
+    /// sub-MIP's budget reads the reference's limb count).
+    #[test]
+    fn fraction_free_route_is_off_under_a_work_meter_2720() {
+        assert!(!crate::work::metered());
+        let (_s, _w) = crate::work::Scope::new_solve(None);
+        assert!(crate::work::metered());
+    }
+
+    #[test]
+    fn fraction_free_switch_parses_and_refuses_garbage() {
+        assert_eq!(parse_ff_mode(""), FfMode::On);
+        assert_eq!(parse_ff_mode("1"), FfMode::On);
+        assert_eq!(parse_ff_mode("0"), FfMode::Off);
+        assert_eq!(parse_ff_mode("check"), FfMode::Check);
+        assert!(std::panic::catch_unwind(|| parse_ff_mode("yes")).is_err());
     }
 }

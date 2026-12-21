@@ -25214,6 +25214,21 @@ geomean R/H <= 1.0, 0 incorrect, certified count unchanged, no L/M regression.
    `NoColdFallback` (`dual.rs`): a dual breakdown returns no answer instead of a cold
    primal rescue, and the reduced LP is re-solved as before the scope. Only the pure-LP
    binding calls this route; no MILP or MINLP search reaches it.
+4. **Merge with #2720's fraction-free elimination** (`exact_ff.rs`,
+   `DISCOPT_FARKAS_FRACTION_FREE`). That route replays the legacy fewest-nonzeros pivots,
+   and its rows carry unreduced scalars, so the Markowitz test's magnitudes (`lg` of the
+   reduced rational) are not at hand there without a gcd per entry. With
+   `DISCOPT_FARKAS_SMALL_CORRECTION` on (the default) `solve_rect` stays on the rational
+   elimination; with it off the fraction-free route runs as on `main`
+   (`FarkasFfSolve` counts its solves). Fresh process, 3 reps, merged tree: `vol1` 0.118 s
+   vs 0.598 s on the fraction-free legacy route, `refinery` 0.108 vs 0.456 s, `cplex1`
+   0.191 vs 0.206 s; the misc05inf exact probe (`test_2225_iis_rust_probes`, 400 nodes,
+   3 reps) 0.61 s vs 0.52 s, rational legacy 0.74 s, with the same verdicts and exact
+   counters in all three. On the misc05inf claim probe the Markowitz pivots certify the
+   reduced node LPs #2720's claim fallback was written for: the reduced search proves it
+   infeasible in 14 nodes with the fallback on or off (legacy pivots: 16 nodes through the
+   fallback, `other` at 94 nodes without it). A fraction-free form of the Markowitz pivots
+   would recover the probe's 0.09 s.
 
 ### 186.2 Measurements
 
