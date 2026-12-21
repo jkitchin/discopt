@@ -1134,6 +1134,117 @@ fn row_residual_floor(grain: f64) -> f64 {
     }
 }
 
+/// True when `d` is a certified primal unbounded ray of `{A d = 0, l <= x <= u}`
+/// under `cost`: `A d = 0` relative to each row's accumulation, `cᵀd < 0`, and the
+/// box recedes on every coordinate `d` moves. Entries at or below the ray's roundoff
+/// floor and sub-`tol` entries against a finite bound are zeroed in place, so `d` is
+/// the vector checked. Increments a rejection counter naming the condition that
+/// failed. Used by the primal loop on the LP it solves
+/// ([`Simplex::ray_certifies_unbounded`]) and on original data by callers that take
+/// an `Unbounded` verdict from an equilibrated solve (`cold_dual_csc`, #2747).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn primal_ray_certifies_cols(
+    d: &mut [f64],
+    cols: &SparseCols,
+    m: usize,
+    n: usize,
+    cost: &[f64],
+    l: &[f64],
+    u: &[f64],
+    tol: f64,
+) -> bool {
+    if d.len() != n || !d.iter().all(|v| v.is_finite()) {
+        crate::profile::incr(crate::profile::Ctr::UnboundedRejectRowResidual);
+        return false;
+    }
+    // #2747: an entry at or below the ray's roundoff floor, `ε·max|d|`, is FTRAN
+    // noise, not a coordinate of the direction (the #1597 rescue below draws the
+    // same line for `α`). Left in, it fails the *relative* row test whenever it is
+    // the only term in its row: measured on `gas11` (HiGHS `check/instances`,
+    // unbounded), max|d| = 82.7, so the floor is 1.8e-14, and a free column
+    // carried d_j = -1.07e-14 alone in its row, a relative residual of 1. The ray
+    // was refused, the LP ended `Numerical`, and the dense and feral retries
+    // re-ran the whole solve four times per entry (3,456 phase-1 pivots instead
+    // of 846). Zeroing them is not a relaxation of the certificate: the vector
+    // checked below, and exported as the ray, is the cleaned one, and every
+    // remaining condition (`A d = 0` relative to each row's accumulation,
+    // `cᵀd < 0`, recession) is checked on it unchanged. The floor scales with
+    // the ray, so a ray's acceptance still does not depend on its length.
+    let dmax = d.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let roundoff = f64::EPSILON * dmax;
+    for v in d.iter_mut() {
+        if *v != 0.0 && v.abs() <= roundoff {
+            *v = 0.0;
+            crate::profile::incr(crate::profile::Ctr::UnboundedRayRoundoffZeroed);
+        }
+    }
+    // Recession first, and exactly (#1597 review): a coordinate that moves
+    // against a finite bound — by any amount — is not a recession direction.
+    // The ratio test ignores `|α_i| <= tol`, so a basic column with a finite
+    // bound can carry a sub-`tol` ray entry; the old check let it through with
+    // the same `tol`, and on the #1597 random-LP panel that certified 11
+    // bounded LPs as unbounded (exact-rational oracle), 5 of them reached
+    // through #1595's sub-tol pivots. Such an entry is set to zero; if the
+    // ray was only a ray *because of* it, the row residual below no longer
+    // closes and the ray is refused. An entry above `tol` is refused outright.
+    for j in 0..n {
+        let against = (d[j] > 0.0 && u[j] < INF) || (d[j] < 0.0 && l[j] > -INF);
+        if against {
+            if d[j].abs() > tol {
+                crate::profile::incr(crate::profile::Ctr::UnboundedRejectBox);
+                return false;
+            }
+            d[j] = 0.0;
+        }
+    }
+    // `A d` alongside the magnitude bounding its rounding. Per #1017 the
+    // *result* of a cancelling sum says nothing about that sum's error, so the
+    // margin is built from the accumulation, not from `r[i]`.
+    let mut r = vec![0.0f64; m];
+    let mut r_abs = vec![0.0f64; m];
+    for j in 0..n {
+        let dj = d[j];
+        if dj == 0.0 {
+            continue;
+        }
+        let (rows, vals) = cols.col(j);
+        for (&i, &a) in rows.iter().zip(vals) {
+            let t = a * dj;
+            r[i] += t;
+            r_abs[i] += t.abs();
+        }
+    }
+    for i in 0..m {
+        // Relative to the row's own accumulation only. The former `1 + r_abs`
+        // floor made the test absolute for a short ray: a residual of 1.6e-11
+        // against an accumulation of 3.2e-11 (relative 0.5) passed. A ray's
+        // scale is arbitrary, so its acceptance must not depend on it.
+        if r[i].abs() > RAY_CERT_REL * r_abs[i] {
+            crate::profile::incr(crate::profile::Ctr::UnboundedRejectRowResidual);
+            return false;
+        }
+    }
+    // In exact arithmetic `cᵀd = dir·d_q`, the entering reduced cost, which
+    // pricing already required to be `< −tol`. Recomputing it from `c` is
+    // therefore a cross-check of the btran that produced that reduced cost
+    // against the ftran that produced `α`. An all-zero `d` (no nonzero at all)
+    // lands here with `cd = 0` and is refused.
+    let mut cd = 0.0f64;
+    let mut cd_abs = 0.0f64;
+    for j in 0..n {
+        let t = cost[j] * d[j];
+        cd += t;
+        cd_abs += t.abs();
+    }
+    if !(cd < 0.0 && cd.abs() > RAY_CERT_REL * cd_abs) {
+        crate::profile::incr(crate::profile::Ctr::UnboundedRejectObjective);
+        return false;
+    }
+    // Recession was enforced exactly at the top (`INF` is the sentinel `1e20`,
+    // so the comparison there is against the *bound*, never a product).
+    true
+}
+
 /// Relative slack allowed when certifying a primal unbounded ray (`ray_certifies_unbounded`).
 ///
 /// Deliberately *not* `gamma(nnz)`: the residual `A d` carries the error of the LU
@@ -3254,29 +3365,6 @@ impl<'a> Simplex<'a> {
     /// minimizing infeasibility and `self.c` is not the objective being improved.
     fn ray_certifies_unbounded(&self, d: &mut [f64], cost: &[f64], alpha: &[f64]) -> bool {
         let (m, n) = (self.m, self.n);
-        if d.len() != n || !d.iter().all(|v| v.is_finite()) {
-            crate::profile::incr(crate::profile::Ctr::UnboundedRejectRowResidual);
-            return false;
-        }
-        // Recession first, and exactly (#1597 review): a coordinate that moves
-        // against a finite bound — by any amount — is not a recession direction.
-        // The ratio test ignores `|α_i| <= tol`, so a basic column with a finite
-        // bound can carry a sub-`tol` ray entry; the old check let it through with
-        // the same `tol`, and on the #1597 random-LP panel that certified 11
-        // bounded LPs as unbounded (exact-rational oracle), 5 of them reached
-        // through #1595's sub-tol pivots. Such an entry is set to zero; if the
-        // ray was only a ray *because of* it, the row residual below no longer
-        // closes and the ray is refused. An entry above `tol` is refused outright.
-        for j in 0..n {
-            let against = (d[j] > 0.0 && self.ub[j] < INF) || (d[j] < 0.0 && self.lb[j] > -INF);
-            if against {
-                if d[j].abs() > self.tol {
-                    crate::profile::incr(crate::profile::Ctr::UnboundedRejectBox);
-                    return false;
-                }
-                d[j] = 0.0;
-            }
-        }
         // A basic *artificial* moving along the ray puts the direction in the
         // extended space `[A | art]`; truncating it to the real columns silently
         // drops those entries, so `A d = 0` would be checked against an incomplete
@@ -3290,52 +3378,7 @@ impl<'a> Simplex<'a> {
                 return false;
             }
         }
-        // `A d` alongside the magnitude bounding its rounding. Per #1017 the
-        // *result* of a cancelling sum says nothing about that sum's error, so the
-        // margin is built from the accumulation, not from `r[i]`.
-        let mut r = vec![0.0f64; m];
-        let mut r_abs = vec![0.0f64; m];
-        for j in 0..n {
-            let dj = d[j];
-            if dj == 0.0 {
-                continue;
-            }
-            let (rows, vals) = self.cols.col(j);
-            for (&i, &a) in rows.iter().zip(vals) {
-                let t = a * dj;
-                r[i] += t;
-                r_abs[i] += t.abs();
-            }
-        }
-        for i in 0..m {
-            // Relative to the row's own accumulation only. The former `1 + r_abs`
-            // floor made the test absolute for a short ray: a residual of 1.6e-11
-            // against an accumulation of 3.2e-11 (relative 0.5) passed. A ray's
-            // scale is arbitrary, so its acceptance must not depend on it.
-            if r[i].abs() > RAY_CERT_REL * r_abs[i] {
-                crate::profile::incr(crate::profile::Ctr::UnboundedRejectRowResidual);
-                return false;
-            }
-        }
-        // In exact arithmetic `cᵀd = dir·d_q`, the entering reduced cost, which
-        // pricing already required to be `< −tol`. Recomputing it from `c` is
-        // therefore a cross-check of the btran that produced that reduced cost
-        // against the ftran that produced `α`. An all-zero `d` (no nonzero at all)
-        // lands here with `cd = 0` and is refused.
-        let mut cd = 0.0f64;
-        let mut cd_abs = 0.0f64;
-        for j in 0..n {
-            let t = cost[j] * d[j];
-            cd += t;
-            cd_abs += t.abs();
-        }
-        if !(cd < 0.0 && cd.abs() > RAY_CERT_REL * cd_abs) {
-            crate::profile::incr(crate::profile::Ctr::UnboundedRejectObjective);
-            return false;
-        }
-        // Recession was enforced exactly at the top (`INF` is the sentinel `1e20`,
-        // so the comparison there is against the *bound*, never a product).
-        true
+        primal_ray_certifies_cols(d, &self.cols, m, n, cost, &self.lb, &self.ub, self.tol)
     }
 
     /// The sub-`tol` column whose pivot would decrease the objective by the most,
@@ -6024,6 +6067,45 @@ mod tests {
             &[1.0, 1.0 + 1e-3, 1e-3],
         );
         assert!(!ok2, "a direction leaving a finite box was certified");
+    }
+
+    /// #2747, the shape of `gas11`'s refused ray: an FTRAN roundoff entry on a free
+    /// column that is the only term in its row. Two rows, `x0 - x1 = 0` and
+    /// `0.25·x2 + x3 = 0`, all columns free, min -x0: unbounded along (1, 1, 0, 0).
+    /// The direction carries d2 = -1.07e-14 against max|d| = 82.7 (roundoff floor
+    /// `ε·82.7` = 1.8e-14), alone in row 1, a relative residual of 1. Before #2747 the
+    /// certificate refused it and the LP ended `Numerical`; the entry is noise, so
+    /// it is zeroed, the ray certifies, and the exported ray is the cleaned one.
+    #[test]
+    fn roundoff_entry_alone_in_its_row_does_not_refuse_a_ray() {
+        let a = [1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.25, 1.0];
+        let c = [-1.0, 0.0, 0.0, 0.0];
+        let l = [-CERT_INF; 4];
+        let u = [CERT_INF; 4];
+        let check = |d: &[f64]| {
+            let cols = SparseCols::from_dense(&a, 2, 4);
+            let opts = SimplexOptions::default();
+            let b = [0.0, 0.0];
+            let mut sx = Simplex::new_from_cols(cols, 2, 4, &c, &l, &u, &b, &opts);
+            sx.basis = vec![1, 3];
+            let mut dd = d.to_vec();
+            let ok = sx.ray_certifies_unbounded(&mut dd, &c, &[0.0, 0.0]);
+            (ok, dd)
+        };
+        let (ok, d) = check(&[82.7, 82.7, -1.0658141036401503e-14, 0.0]);
+        assert!(ok, "a genuine ray was refused over a roundoff entry");
+        assert_eq!(
+            d[2], 0.0,
+            "the roundoff entry must be zeroed in the exported ray"
+        );
+        assert_eq!(d[0], 82.7);
+        // The floor scales with the ray: the same entry on a ray of length ~1 is 50x
+        // above ε·max|d|, is kept, and is load-bearing in its row, so it is refused.
+        let (ok, _) = check(&[1.0, 1.0, -1.0658141036401503e-14, 0.0]);
+        assert!(
+            !ok,
+            "an entry above the roundoff floor was treated as noise"
+        );
     }
 
     #[test]
