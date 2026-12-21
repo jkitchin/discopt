@@ -25229,6 +25229,14 @@ geomean R/H <= 1.0, 0 incorrect, certified count unchanged, no L/M regression.
    infeasible in 14 nodes with the fallback on or off (legacy pivots: 16 nodes through the
    fallback, `other` at 94 nodes without it). A fraction-free form of the Markowitz pivots
    would recover the probe's 0.09 s.
+   MIPcc27 partial smallset (the 7 instances `miplib.zib.de` serves: dell, flugplinf,
+   misc05inf, mod008inf, neos859080, no-ip-65059, stein45inf; `python -m discopt.mipcc`,
+   `MIPCC_TIME_LIMIT=120 MIPCC_THREADS=4`, arm order alternating per instance, head
+   `56e4dd1`): default vs `DISCOPT_FARKAS_SMALL_CORRECTION=0`, the same size and
+   completeness on all 7 (complete: dell 151, flugplinf 24, misc05inf 127), total wall
+   603.1 vs 603.7 s (misc05inf 94.8 vs 95.2 s; the portfolio windows set the wall),
+   certificates equal except no-ip-65059 19 vs 18 and stein45inf 101 vs 102 (incomplete
+   answers), 1 vs 1 dropped by the re-check (mod008inf).
 
 ### 186.2 Measurements
 
@@ -25252,6 +25260,20 @@ Acceptance panel, the issue's protocol (`--panel L --panel M --panel INF --arms 
 Rust route, 65 x 3 rounds: statuses, node counts and certification identical on every run,
 0 incorrect, certified 192 = 192. In-repo corpus (74 `.nl`, 20 s): 0 problems, certified 60 = 60,
 142 incumbent feasibility checks.
+
+**On the merged tree (`17ea033`, after #2720), the same protocols:** acceptance panel, 390
+runs, 0 incorrect: L 75 / 75 certified, total 5.47 / 5.26 s, geomean 0.985; M 72 / 72,
+12.77 / 11.74 s, 0.924; INF 45 / 45, 2.14 / 1.95 s (per-round R 2.15, 2.15, 2.10; H 1.94,
+1.95, 1.94), geomean 0.946. INF per instance R vs H: `infeasible-mip1` 0.63 vs 0.17,
+`gas11` 0.184 vs 0.108, `vol1` 0.104 vs 0.105, `cplex1` 0.178 vs 0.190. Rust arm, flag OFF
+vs the default, L/M/INF x 3 rounds: `DISCOPT_LP_PRESOLVE_FARKAS=0` statuses, node counts and
+certification identical on all 65 instances (INF 2.23 vs 2.14 s; `vol1` 0.133 vs 0.104);
+`DISCOPT_FARKAS_SMALL_CORRECTION=0` identical likewise (INF 2.92 vs 2.14 s; `vol1` 0.582 vs
+0.104, `refinery` 0.434 vs 0.090). In-repo corpus (74 `.nl`, 20 s, 2 jobs), each flag OFF vs
+ON: 0 problems, certified 59 = 59, none gained or lost, 141-142 incumbent feasibility
+checks; node differences only on runs stopped by the 20 s limit (casctanks, hda) and on
+the instances that differ between reps of one arm (cvxnonsep_nsig30/psig30, prolog,
+tspn10/12).
 
 ### 186.3 What is left, and why
 
