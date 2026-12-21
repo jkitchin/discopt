@@ -1160,7 +1160,9 @@ def _row_verdicts(
 def _rejudge_exactly(
     model, x_flat, evaluator, rows, noise_free, g_rows, noise, failed, viol, allowed
 ) -> None:
-    """Judge each of ``rows`` on its exact residual against ``noise_free`` (#2773).
+    """Judge each of ``rows`` on its exact residual against ``noise_free`` (#2773),
+    plus the row's own rounding bound (:func:`~discopt.validation.exact.rounding_bound`):
+    a residual of the order of the data's representation error is not evidence.
 
     Writes ``failed``, ``viol`` and ``allowed`` in place for every row whose body
     :func:`~discopt.validation.exact.exact_row_residual` evaluates; leaves the rest
@@ -1172,7 +1174,7 @@ def _rejudge_exactly(
     """
     from fractions import Fraction
 
-    from discopt.validation.exact import exact_row_residual
+    from discopt.validation.exact import exact_row_residual, rounding_bound
 
     owner = {}
     for start, stop, con in evaluator.constraint_row_map():
@@ -1191,6 +1193,10 @@ def _rejudge_exactly(
         rhs = float(getattr(con, "rhs", 0.0) or 0.0)
         if not math.isfinite(rhs):
             continue
+        x_pt = np.asarray(x_flat, dtype=np.float64)
+        rounding = rounding_bound(model, body, rhs, x_pt, x_pt)
+        if rounding is None:
+            continue
         val -= Fraction(rhs)
         sense = _sense_str(con)
         if sense == "<=":
@@ -1200,8 +1206,8 @@ def _rejudge_exactly(
         else:
             v = abs(val)
         viol[r] = float(v)
-        allowed[r] = cap
-        failed[r] = v > Fraction(cap)
+        allowed[r] = float(Fraction(cap) + rounding)
+        failed[r] = v > Fraction(cap) + rounding
 
 
 def max_constraint_violation(model, x_flat, evaluator=None) -> float:

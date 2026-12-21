@@ -321,6 +321,27 @@ def _sense(con) -> Optional[str]:
 ROUNDING_SAFETY = 4
 
 
+def rounding_bound(model, body, rhs: float, lo, hi) -> Optional[Fraction]:
+    """A bound on ``|fl(row) - row|`` over the box ``[lo, hi]`` for the row
+    ``body - rhs``: ``ROUNDING_SAFETY * n * u * mag``, the first-order forward-error
+    bound of the row's ``n`` operations (Higham, *Accuracy and Stability of
+    Numerical Algorithms*, ch. 3), with ``mag`` the row evaluated on magnitudes
+    (and each division on its condition). ``None`` when the body is not rational.
+
+    An exact residual inside this bound is not evidence about the point: the data
+    are floats, so a decimal coefficient or right-hand side already carries a
+    representation error of this order (``Fraction(0.1) + Fraction(0.2) >
+    Fraction(0.3)``), and no float point may satisfy a row exactly at all (at
+    ``5e15`` the float spacing is 1).
+    """
+    node = _enclose(model, body, lo, hi, with_grad=False)
+    if node is None:
+        return None
+    rhs_f = Fraction(rhs)
+    n_ops = node.err + 1  # the subtraction of the right-hand side
+    return Fraction(ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * (node.mag + abs(rhs_f)))
+
+
 def verifier_allowance_bound(model, body, rhs: float, lo, hi, is_int) -> Optional[Fraction]:
     """An upper bound, over every point of the box ``[lo, hi]``, on how far a point
     may miss the row ``body (sense) rhs`` and still pass
@@ -339,14 +360,11 @@ def verifier_allowance_bound(model, body, rhs: float, lo, hi, is_int) -> Optiona
       (integer columns sit exactly on an integer after the snap, so they have no
       room). Both are bounded over the box with an exact interval enclosure of
       every partial derivative.
-    * the float value of the row, which can sit below the exact miss by its
-      rounding error. That error is bounded by ``ROUNDING_SAFETY * n * u * mag``,
-      the first-order forward-error bound of the body's ``n`` operations
-      (Higham, *Accuracy and Stability of Numerical Algorithms*, ch. 3), with
-      ``mag`` the body evaluated on magnitudes (and divisions on their
-      condition). A decimal coefficient is a float, so ``0.1 x + 0.2 y <= 0.3``
-      at ``(1, 1)``, whose exact miss ``5.6e-17`` is pure representation error, is
-      never proved infeasible.
+    * the row's rounding, :func:`rounding_bound`: the verifier accepts an exact
+      residual up to the cap plus that bound, and a float residual up to the cap.
+      A decimal coefficient is a float, so ``0.1 x + 0.2 y <= 0.3`` at ``(1, 1)``,
+      whose exact miss ``5.6e-17`` is pure representation error, is never proved
+      infeasible.
 
     Where the verifier's Jacobian is unavailable it falls back to the plain
     ``ABS_TOL * anchor`` with no cap and no exact re-judgement; this bound does not
@@ -378,9 +396,8 @@ def verifier_allowance_bound(model, body, rhs: float, lo, hi, is_int) -> Optiona
         Fraction(ABS_TOL) * max(anchor, scale),
         Fraction(SMALL_ROW_ABS_FLOOR) + Fraction(FEASIBLE_DISTANCE_TOL) * imp,
     )
-    n_ops = node.err + 1  # the subtraction of the right-hand side
-    rounding = ROUNDING_SAFETY * n_ops * UNIT_ROUNDOFF * (node.mag + abs(rhs_f))
-    return Fraction(cap + rounding)
+    rounding = rounding_bound(model, body, rhs, lo, hi)
+    return None if rounding is None else Fraction(cap + rounding)
 
 
 def row_proven_infeasible(model, con, lo, hi, is_int=None) -> bool:
