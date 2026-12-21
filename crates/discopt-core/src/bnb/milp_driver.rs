@@ -4287,7 +4287,7 @@ fn root_sepa_cap_enabled() -> bool {
 /// reached rather than optimizes. HiGHS, which trusts its presolve, never runs it. On
 /// HiGHS's `infeasible-mip1` the uncapped loop ran about 135 rounds here, the bound
 /// rising a little every round so the stall rule never fired, where the cap stops at 6
-/// (measured in `performance-plan.md` §189).
+/// (measured in `performance-plan.md` §191).
 ///
 /// Not armed under an objective cutoff: there `Infeasible` means nothing beats the
 /// cutoff, an optimality proof of a feasible problem, which is the class the cap was
