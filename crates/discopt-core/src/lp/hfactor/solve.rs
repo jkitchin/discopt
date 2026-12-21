@@ -135,13 +135,27 @@ impl HVector {
         if self.count >= 0 && self.count as f64 <= self.size as f64 * 0.1 {
             return;
         }
-        self.count = 0;
-        for i in 0..self.size as usize {
-            if self.array[i] != 0.0 {
-                self.index[self.count as usize] = i as i32;
-                self.count += 1;
+        // A local count and a zipped walk: the same list as the indexed loop, without
+        // a store of `count` and two bounds checks per entry.
+        let size = self.size as usize;
+        let mut count = 0usize;
+        for (i, &x) in self.array[..size].iter().enumerate() {
+            if x != 0.0 {
+                self.index[count] = i as i32;
+                count += 1;
             }
         }
+        self.count = count as i32;
+    }
+}
+
+/// `array[index[k]] -= mult * value[k]` over the paired slices, in order: the inner
+/// loop of every triangular solve. Zipped so the two sequential reads carry no bounds
+/// checks (the arithmetic and its order are the indexed loop's).
+#[inline(always)]
+fn scatter_sub(array: &mut [f64], index: &[i32], value: &[f64], mult: f64) {
+    for (&i, &v) in index.iter().zip(value) {
+        array[i as usize] -= mult * v;
     }
 }
 
@@ -224,10 +238,13 @@ fn solve_hyper(h_size: i32, h: &Hyper<'_>, rhs: &mut HVector) {
             }
             rhs.index[count] = pivot_row as i32;
             count += 1;
-            for k in h.start[i]..h.end[i] {
-                let k = k as usize;
-                rhs.array[h.index[k] as usize] -= pivot_multiplier * h.value[k];
-            }
+            let (s, e) = (h.start[i] as usize, h.end[i] as usize);
+            scatter_sub(
+                &mut rhs.array,
+                &h.index[s..e],
+                &h.value[s..e],
+                pivot_multiplier,
+            );
         } else {
             rhs.array[pivot_row] = 0.0;
         }
@@ -275,10 +292,13 @@ impl HFactor {
                 if pivot_multiplier.abs() > HIGHS_TINY {
                     rhs.index[rhs_count] = pivot_row as i32;
                     rhs_count += 1;
-                    for k in self.l_start[i]..self.l_start[i + 1] {
-                        let k = k as usize;
-                        rhs.array[self.l_index[k] as usize] -= pivot_multiplier * self.l_value[k];
-                    }
+                    let (s, e) = (self.l_start[i] as usize, self.l_start[i + 1] as usize);
+                    scatter_sub(
+                        &mut rhs.array,
+                        &self.l_index[s..e],
+                        &self.l_value[s..e],
+                        pivot_multiplier,
+                    );
                 } else {
                     rhs.array[pivot_row] = 0.0;
                 }
@@ -312,10 +332,13 @@ impl HFactor {
                     rhs.index[rhs_count] = pivot_row as i32;
                     rhs_count += 1;
                     rhs.array[pivot_row] = pivot_multiplier;
-                    for k in self.lr_start[i]..self.lr_start[i + 1] {
-                        let k = k as usize;
-                        rhs.array[self.lr_index[k] as usize] -= pivot_multiplier * self.lr_value[k];
-                    }
+                    let (s, e) = (self.lr_start[i] as usize, self.lr_start[i + 1] as usize);
+                    scatter_sub(
+                        &mut rhs.array,
+                        &self.lr_index[s..e],
+                        &self.lr_value[s..e],
+                        pivot_multiplier,
+                    );
                 } else {
                     rhs.array[pivot_row] = 0.0;
                 }
@@ -368,10 +391,13 @@ impl HFactor {
                     if i_logic >= self.num_row {
                         rhs_synthetic_tick += (end - start) as f64;
                     }
-                    for k in start..end {
-                        let k = k as usize;
-                        rhs.array[self.u_index[k] as usize] -= pivot_multiplier * self.u_value[k];
-                    }
+                    let (s, e) = (start as usize, end as usize);
+                    scatter_sub(
+                        &mut rhs.array,
+                        &self.u_index[s..e],
+                        &self.u_value[s..e],
+                        pivot_multiplier,
+                    );
                 } else {
                     rhs.array[pivot_row] = 0.0;
                 }
@@ -419,10 +445,13 @@ impl HFactor {
                     if i_logic >= self.num_row {
                         rhs_synthetic_tick += (end - start) as f64;
                     }
-                    for k in start..end {
-                        let k = k as usize;
-                        rhs.array[self.ur_index[k] as usize] -= pivot_multiplier * self.ur_value[k];
-                    }
+                    let (s, e) = (start as usize, end as usize);
+                    scatter_sub(
+                        &mut rhs.array,
+                        &self.ur_index[s..e],
+                        &self.ur_value[s..e],
+                        pivot_multiplier,
+                    );
                 } else {
                     rhs.array[pivot_row] = 0.0;
                 }

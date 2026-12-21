@@ -1119,6 +1119,26 @@ impl FeralLU {
         }
     }
 
+    /// [`Self::ftran_sparse_unordered`] for a solve that no basis update will reuse
+    /// (the dual steepest-edge `τ`): on the `HFactor` route the solve skips the packed
+    /// copy and the update cache (`HFactorLu::ftran_sparse_uncached`), the same values
+    /// bit for bit; every other route is [`Self::ftran_sparse`].
+    pub fn ftran_sparse_uncached(
+        &mut self,
+        m: usize,
+        rhs: &[(usize, f64)],
+        out: &mut Vec<(usize, f64)>,
+    ) -> Result<(), LinError> {
+        match self.lu.as_mut().ok_or(LinError::NotFactorized)? {
+            Factored::HFactor(lu) => {
+                lu.ftran_sparse_uncached(rhs, out)?;
+                self.credit_sparse_solve(m, rhs.len(), out.len());
+                Ok(())
+            }
+            _ => self.ftran_sparse(m, rhs, out),
+        }
+    }
+
     /// The transpose twin of [`Self::ftran_sparse`]: `Bᵀ x = rhs`, sparse in and out.
     pub fn btran_sparse(
         &mut self,

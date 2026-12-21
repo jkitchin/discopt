@@ -896,6 +896,9 @@ counters!(
     HeurEffortRefused,
     // Leaving rows tolerated at the noise level (DISCOPT_LP_DUAL_NOISE_ROWS).
     DualNoiseRowTolerated,
+    // DISCOPT_LP_DUAL_CHUZR_NOISE: warm dual pivot loops that chose leaving rows at
+    // HiGHS's primal feasibility tolerance (1e-7) instead of `tol`.
+    DualChuzrNoiseLoops,
     // Objective lattices that needed the interval (inequality) rule.
     ObjLatticeInterval,
     // DISCOPT_LP_SUBTOL_LADDER: extra rungs tried / vertex certified by them.

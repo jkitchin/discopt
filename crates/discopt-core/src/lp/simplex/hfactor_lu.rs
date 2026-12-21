@@ -506,6 +506,35 @@ impl HFactorLu {
         Ok(())
     }
 
+    /// [`Self::ftran_sparse_ordered`] (unsorted) for a solve the update never reuses,
+    /// such as the dual steepest-edge `τ = B⁻¹ρᵀ`: no packed copy, no cache entry and
+    /// no sorted key. The solve itself, its density note and its tick are the same, so
+    /// the result is the same bit for bit; only the bookkeeping for
+    /// [`Self::update`]'s reuse is skipped, and the cache keeps the entries it had.
+    pub(crate) fn ftran_sparse_uncached(
+        &mut self,
+        rhs: &[(usize, f64)],
+        out: &mut Vec<(usize, f64)>,
+    ) -> Result<(), LinError> {
+        let m = self.m;
+        let v = &mut self.v;
+        debug_assert!(
+            v.array.iter().all(|x| x.to_bits() == 0),
+            "solve vector not clean"
+        );
+        v.clear_scalars();
+        Self::load(v, rhs.iter().copied());
+        v.pack_flag = false;
+        self.f.ftran_call(v, self.ftran_density);
+        self.last_solve_tick = v.synthetic_tick;
+        Self::note(&mut self.ftran_density, v.count, m);
+        out.clear();
+        let row_to_slot = &self.row_to_slot;
+        gather(v, m, |row| row_to_slot[row] as usize, out);
+        v.clear();
+        Ok(())
+    }
+
     /// Sparse `Bᵀ y = rhs` (`rhs` by slot): the nonzeros of `y` by constraint row,
     /// ascending, into `out`.
     pub(crate) fn btran_sparse(
