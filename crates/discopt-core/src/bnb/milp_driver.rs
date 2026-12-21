@@ -4368,6 +4368,35 @@ fn highs_max_sepa_rounds(is_true_int: &[bool], l: &[f64], u: &[f64]) -> usize {
     (2.0 * (log2 as f64).sqrt()) as usize
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Overrides `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND` for this thread.
+    static FORCE_ROOT_RENS_ONE_ROUND: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Separation rounds the top-level root ran after root RENS, on this thread.
+    static ROOT_RENS_PASS_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND` (#2674; default ON, `=0` restores the legacy
+/// pass): when root RENS improves the incumbent, the root runs ONE more separation
+/// round, as HiGHS's `evaluateRootNode` does after its root heuristics ("if there are
+/// new global bound changes we re-evaluate the LP and do one more separation round").
+/// The legacy second pass ran up to `maxSepaRounds` more rounds: on tls5 it ran 24 + 24
+/// rounds where HiGHS runs 15, left 82 cut rows in the root LP (HiGHS 32) and a root
+/// so fractional that strong branching spent the whole HiGHS budget at the root (25,970
+/// iterations against HiGHS's 10,690). Bound-changing: a weaker root, a different tree.
+/// Read per solve, refusing garbage.
+fn highs_root_rens_one_round() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_ROOT_RENS_ONE_ROUND.with(|f| f.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND") {
+        Err(_) => true,
+        Ok(v) => parse_switch("DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND", &v),
+    }
+}
+
 /// `DISCOPT_MILP_CENTRAL_ROUNDING`: HiGHS's central rounding at the root (default
 /// OFF until its population panel). Garbage is refused.
 fn central_rounding_enabled() -> bool {
@@ -11312,7 +11341,23 @@ fn solve_milp_node_search(
                 root_stalled = 0;
                 hs_stall = 0;
             }
-            for round in 0..root_round_cap {
+            // HiGHS's `evaluateRootNode` follows root RENS with ONE separation round
+            // ("if there are new global bound changes we re-evaluate the LP and do one
+            // more separation round"), not another pass of up to `maxSepaRounds`
+            // (`highs_root_rens_one_round`).
+            let pass_cap = if root_pass > 0 && highs_root_rens_one_round() {
+                if root_round_cap > 1 {
+                    crate::profile::incr(crate::profile::Ctr::RootRensOneRound);
+                }
+                root_round_cap.min(1)
+            } else {
+                root_round_cap
+            };
+            for round in 0..pass_cap {
+                #[cfg(test)]
+                if root_pass > 0 && top_root {
+                    ROOT_RENS_PASS_ROUNDS.with(|c| c.set(c.get() + 1));
+                }
                 if total_cuts >= opts.root_cuts {
                     break;
                 }
@@ -20931,6 +20976,195 @@ mod tests {
             prunes += p_on;
         }
         assert!(prunes > 0, "the objective limit never pruned a node LP");
+    }
+
+    /// A random packing MILP `max c x, A x <= b, 0 <= x <= u` integer, in the standard
+    /// form these tests solve (slack columns appended): `(csc, m, n, c, l, u, b, ns)`.
+    #[allow(clippy::type_complexity)]
+    fn random_packing_2674(
+        rnd: &mut dyn FnMut(i64, i64) -> i64,
+        ns_range: (i64, i64),
+        m_range: (i64, i64),
+        u_range: (i64, i64),
+    ) -> (SparseCols, usize, usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, usize) {
+        let ns = rnd(ns_range.0, ns_range.1) as usize;
+        let m = rnd(m_range.0, m_range.1) as usize;
+        let mut cf: Vec<f64> =
+            (0..ns).map(|_| -(rnd(3, 19) as f64) - 0.5 * rnd(0, 1) as f64).collect();
+        let mut lf = vec![0.0; ns];
+        let mut uf: Vec<f64> = (0..ns).map(|_| rnd(u_range.0, u_range.1) as f64).collect();
+        let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+        let mut b = Vec::new();
+        for i in 0..m {
+            for col in cols.iter_mut() {
+                if rnd(0, 2) != 0 {
+                    col.push((i, rnd(1, 9) as f64));
+                }
+            }
+            b.push(rnd(20, 60) as f64);
+        }
+        for i in 0..m {
+            cols.push(vec![(i, 1.0)]);
+            cf.push(0.0);
+            lf.push(0.0);
+            uf.push(INF);
+        }
+        let n = cols.len();
+        let mut cp = vec![0usize];
+        let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+        for col in &cols {
+            for &(i, v) in col {
+                rix.push(i);
+                rvx.push(v);
+            }
+            cp.push(rix.len());
+        }
+        (SparseCols::from_csc(cp, rix, rvx), m, n, cf, lf, uf, b, ns)
+    }
+
+    /// #2674 (`DISCOPT_HIGHS_SB_DEGENERACY_KKT`): HiGHS's per-column dual infeasibility
+    /// in `getVariableKktFailures`. A column fixed by a branching has none, whatever its
+    /// dual; the legacy degeneracy measure counted it, so its dual became the tolerance.
+    #[test]
+    fn kkt_dual_infeasibility_ignores_fixed_and_short_columns_2674() {
+        use super::highs_branch::kkt_dual_infeasibility as f;
+        let tol = 1e-6;
+        // Fixed (a branched binary) or shorter than sqrt(tol): no infeasibility.
+        assert_eq!(f(false, 1.0, 1.0, -7.5, tol), 0.0);
+        assert_eq!(f(true, 0.0, 0.0, 7.5, tol), 0.0);
+        assert_eq!(f(false, 0.0, 1e-4, -7.5, tol), 0.0);
+        // At a bound of a real interval: the wrong-signed part of the dual.
+        assert_eq!(f(false, 0.0, 1.0, -2.0, tol), 2.0);
+        assert_eq!(f(false, 0.0, 1.0, 2.0, tol), 0.0);
+        assert_eq!(f(true, 0.0, 1.0, 2.0, tol), 2.0);
+        assert_eq!(f(true, 0.0, 1.0, -2.0, tol), 0.0);
+        // Free: |d|.
+        assert_eq!(f(false, -INF, INF, -3.0, tol), 3.0);
+        assert_eq!(f(false, -INF, INF, 3.0, tol), 3.0);
+    }
+
+    /// #2674 (`DISCOPT_HIGHS_SB_DEGENERACY_KKT`): random packing MILPs through the
+    /// HiGHS-design search with the KKT measure off and on. Both arms reach the same
+    /// optimum (only branching changes), and the legacy measure, which reads a branched
+    /// column's dual as the LP's dual infeasibility, switches strong branching off at
+    /// more branchings. Without the fix the two arms are identical and the last
+    /// assertion fails.
+    #[test]
+    fn sb_degeneracy_ignores_branched_columns_2674() {
+        let mut seed = 0x2674_0001u64;
+        let mut rnd = |lo: i64, hi: i64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let (mut off_total, mut on_total) = (0usize, 0usize);
+        for _ in 0..20 {
+            let (csc, m, n, cf, lf, uf, b, ns) =
+                random_packing_2674(&mut rnd, (14, 22), (8, 14), (1, 3));
+            let o = opts(ns, (0..ns).collect());
+            let solve = |on: bool| {
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+                super::highs_branch::FORCE_SB_DEGENERACY_KKT.with(|f| f.set(Some(on)));
+                let c0 = super::highs_branch::SB_DEGENERATE_OFF.with(|c| c.get());
+                let r = solve_milp_node_search(
+                    csc.clone(),
+                    m,
+                    n,
+                    &cf,
+                    &lf,
+                    &uf,
+                    &b,
+                    0.0,
+                    &o,
+                    None,
+                    None,
+                    None,
+                );
+                let k = super::highs_branch::SB_DEGENERATE_OFF.with(|c| c.get()) - c0;
+                super::highs_branch::FORCE_SB_DEGENERACY_KKT.with(|f| f.set(None));
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+                (r, k)
+            };
+            let (off, k_off) = solve(false);
+            let (on, k_on) = solve(true);
+            assert_eq!(off.status, MilpStatus::Optimal);
+            assert_eq!(on.status, MilpStatus::Optimal, "{on:?}");
+            assert!(
+                (on.obj - off.obj).abs() <= 1e-6 * (1.0 + off.obj.abs()),
+                "{} vs {}",
+                on.obj,
+                off.obj
+            );
+            off_total += k_off;
+            on_total += k_on;
+        }
+        assert!(off_total > 0, "the legacy measure never switched strong branching off");
+        assert!(
+            on_total < off_total,
+            "degenerate-off branchings: KKT {on_total}, legacy {off_total}"
+        );
+    }
+
+    /// #2674 (`DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`): after root RENS improves the
+    /// incumbent HiGHS runs one more separation round, not another pass of up to
+    /// `maxSepaRounds`. Random packing MILPs, the flag off and on: the same optimum, at
+    /// most one post-RENS round per solve with the flag, and more than one in some solve
+    /// without it (so the post-RENS pass is reached here at all).
+    #[test]
+    fn root_rens_runs_one_more_separation_round_2674() {
+        let mut seed = 0x2674_0002u64;
+        let mut rnd = |lo: i64, hi: i64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let (mut off_max, mut on_max) = (0usize, 0usize);
+        for _ in 0..30 {
+            let (csc, m, n, cf, lf, uf, b, ns) =
+                random_packing_2674(&mut rnd, (20, 30), (10, 16), (1, 6));
+            let mut o = opts(ns, (0..ns).collect());
+            o.cut_rounds = 50;
+            o.root_cuts = 1000;
+            let solve = |on: bool| {
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+                FORCE_ROOT_RENS_ONE_ROUND.with(|f| f.set(Some(on)));
+                ROOT_RENS_PASS_ROUNDS.with(|c| c.set(0));
+                let r = solve_milp_node_search(
+                    csc.clone(),
+                    m,
+                    n,
+                    &cf,
+                    &lf,
+                    &uf,
+                    &b,
+                    0.0,
+                    &o,
+                    None,
+                    None,
+                    None,
+                );
+                let k = ROOT_RENS_PASS_ROUNDS.with(|c| c.get());
+                FORCE_ROOT_RENS_ONE_ROUND.with(|f| f.set(None));
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+                (r, k)
+            };
+            let (off, k_off) = solve(false);
+            let (on, k_on) = solve(true);
+            assert_eq!(off.status, MilpStatus::Optimal);
+            assert_eq!(on.status, MilpStatus::Optimal, "{on:?}");
+            assert!(
+                (on.obj - off.obj).abs() <= 1e-6 * (1.0 + off.obj.abs()),
+                "{} vs {}",
+                on.obj,
+                off.obj
+            );
+            off_max = off_max.max(k_off);
+            on_max = on_max.max(k_on);
+        }
+        assert!(off_max > 1, "no solve ran more than one post-RENS round ({off_max})");
+        assert!(on_max <= 1, "a post-RENS pass ran {on_max} rounds");
     }
 
     /// #2445 (`DISCOPT_HIGHS_DIVE_RELIABILITY_RESET`): HiGHS clears the strong-branching

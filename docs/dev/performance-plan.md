@@ -26165,3 +26165,111 @@ basis the solves are within 1.3x. tls5 does not certify because of tree size. Hi
 closes it in about 2,100 nodes single-threaded, while we have 10,672 nodes open-ended at
 150 s with the bound at 7.1. At 23 ms per node, certifying in 30 s needs a tree of
 under about 1,300 nodes, smaller than HiGHS's. Per-pivot work alone cannot close tls5.
+
+## 195. #2674 tls5: two port defects that shut strong branching off (2026-12-21)
+
+**What section 194 left.** tls5 does not certify because of tree size: at 400 nodes the
+kernel is within 1.3x of HiGHS, but the full solve takes 5,185 nodes where single-threaded
+HiGHS takes 2,095. Following the first dive of both solvers side by side (HiGHS source
+build with node and strong-branching traces, our search with the same) found two places
+where the port does something HiGHS does not. Each one ends with `minrel = 0`, which
+switches strong branching off for the rest of the search.
+
+**1. The degeneracy factor counted columns a branching had fixed.** `computeLPDegneracy`
+takes its dual tolerance from `max_dual_infeasibility`, which HiGHS computes in
+`getVariableKktFailures` on the node LP's own bounds. There a fixed column, or one whose
+interval is at most sqrt(feastol) long, has no dual infeasibility (its dual may take either
+sign), and a free column has `|d|`. Our port took the maximum wrong-signed dual over every
+nonbasic column. Below the root, a binary fixed at 1 by a branching sits at its lower bound
+with a negative reduced cost, so its dual became the tolerance. No nonbasic column then read
+as fixed, the degenerate share went to about 1, and the factor reached 692, 168, 52 at
+depths 2-4 of tls5's first dive. From depth 2 on, every branching had `minrel = 0`. HiGHS's
+factor on the same dive is 1. The port: `kkt_dual_infeasibility` (in `highs_branch.rs`)
+measures each nonbasic column on the node LP box (`last_box`), as HiGHS does. Gated by
+`DISCOPT_HIGHS_SB_DEGENERACY_KKT`, which stays **default OFF**: its panel lost a
+certification (below).
+
+**2. After root RENS, a second full pass of separation rounds.** When root RENS improves the
+incumbent, HiGHS's `evaluateRootNode` re-evaluates the LP and runs one more separation round
+("if there are new global bound changes we re-evaluate the LP and do one more separation
+round"). Our loop ran a second pass of up to `maxSepaRounds` rounds. On tls5 that was 24 +
+24 rounds where HiGHS stops at 15 (its stall rule). The root LP kept 82 cut rows (HiGHS 32)
+and had 109 fractional columns (HiGHS 69). Root strong branching then spent 25,970 LP
+iterations (79 probes, median 275 per probe) against HiGHS's 10,690 (67 probes, median 114).
+That is HiGHS's whole budget (`sbmaxiters` about 25,800 here, quartered while
+`numRestarts <= 2`), so `minrel = 0` from the first node below the root. Fix: the
+post-RENS pass runs one round. Gated by `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`, **graduated
+default ON** on the panel below (`=0` restores the full pass). With it, root strong branching costs 16,848 iterations
+(89 probes, median 128).
+
+**Falsified on the way.** The native cut switches (`gmi_cuts`, `cmir_cuts`, `cut_select`)
+do not reach the HiGHS-stack root on this route: turning each off leaves the root LP
+bit-identical. The root-cut prune of zero-dual cuts (`p3_prune_dual`) never runs on this
+route either. Before the fix, scaling the strong-branching budget by 2.5 gave 1,840 nodes,
+which is how the budget pointed at the root's strong-branching cost.
+
+**Measured.** tls5's captured MILP replay (120 s limit, one run each, load about 1.5):
+
+| arm | nodes | LP iterations | wall |
+|---|---|---|---|
+| both OFF | 5,185 | 598,528 | 97.3 s |
+| degeneracy fix only | 4,100 | 369,196 | 57.3 s |
+| one-round only | 3,051 | 272,565 | 46.2 s |
+| both ON | 2,250 | 216,655 | 34.9 s |
+| HiGHS 1.16.1, 1 thread | 2,095 | | 34.3 s |
+
+All four arms certify 10.3. Both flags OFF reproduce the previous build exactly at 400
+deterministic nodes (399 nodes, 51,618 LP iterations, objective 11.0). The shipped default
+is the third row (one-round on, degeneracy port off): 3,051 nodes, 46 s.
+
+The 8 #2674 instances through `Model.solve` (Rust engine, 30 s, 2 interleaved reps, two
+solves in parallel), both flags OFF -> both ON: tls5 bound 3.4 -> 7.9-8.0 (incumbent 10.3 in both, not
+certified in either at 30 s with two solves sharing the machine); chimera_mis-02
+20.2-21.1 -> 10.6-11.4 s; chimera_mis-01 16.9-17.3 -> 14.1-14.6 s; edgecross10-050 bound
+215-226 -> 227-229 (open in both); edgecross20-040, graphpart_clique-30,
+graphpart_3pm-0344 and maxcsp unchanged in outcome. No instance lost.
+
+**Panels.** Both on `d2_flag_panel.py` (MIPLIB-38 + M, 62 instances, Rust MILP route,
+20 s, 2 reps, 2 jobs, build `30410c7` + this change), each flag toggled alone with the
+other at its then-default ON, then the pair as a bundle:
+
+| flag(s) | bar 1 | certified OFF -> ON | gained / lost every rep | nodes, both-certified rows | median primal gap | verdict |
+|---|---|---|---|---|---|---|
+| `ROOT_RENS_ONE_ROUND` | clean, 248 checks | 114 -> 116 | `neos-2624317-amur` / none | 25,591 -> 23,725 (-7 %, 54 rows) | 0.025 -> 0.014 | graduates (every bar) |
+| `SB_DEGENERACY_KKT` | clean, 248 checks | 114 -> 116 | `gsvm2rl3`, `amur` / **`enlight_hard`** | 17,095 -> 21,002 (+23 %, 53 rows) | 0.047 -> 3.6e-8 | fails bar 1b; stays OFF |
+| both | clean, 248 checks | 112 -> 116 | `gsvm2rl3`, `amur` / none (`enlight_hard` OFF 1 of 2) | 20,685 -> 21,002 (+1.5 %) | 0.041 -> 3.6e-8 | (bundle; not used) |
+
+Fired: `RootRensOneRound` 0 OFF, 162 ON; `HighsSbDegeneracyKkt` 0 OFF, 63,583 ON. No dual
+or incumbent loss except `enlight_hard`'s under the degeneracy flag (bound 37 -> 32). Row
+and column permutations of the three moving rows (5 orderings, bundle): `enlight_hard`
+certified OFF 2 of 5 and ON 0 of 5, `gsvm2rl3` 1 -> 2 of 5, `amur` 0 -> 1 of 5. Per
+instance the one-round change moves nodes both ways (mik-250-20-75-5 3,985 -> 1,292, bell5
+2,916 -> 1,832, neos17 2,398 -> 1,581; neos-3610040-iskar 1,559 -> 3,676, blend2 2,374 ->
+3,401 under the bundle).
+
+MINLP corpus (`flag_onoff_corpus_panel.py`, 74 in-repo + 15 #2674 `.nl`, oracle
+`minlplib.solu`, 30 s, 2 jobs, `DISCOPT_LP_ENGINE=rust`), `ROOT_RENS_ONE_ROUND` alone:
+0 errors, 170 incumbent feasibility checks, certified 68 -> 67, no bound where OFF had none. The one row lost is `tspn10` (native spatial route), which the flag does not reach: `RootRensRuns` and `RootRensOneRound` are 0 on it. Re-run alone 3 times per arm, it certified OFF once (24.9 s) and timed out at 30.1 s in the other five solves, a coin flip at the time limit.
+
+**Why the degeneracy port loses enlight, and why that is not its defect.** enlight8 goes
+from 725 to 2,317 nodes (2.7 -> 4.4 s) with it; the one-round change does not fire there.
+HiGHS solves it in 247 nodes. With the fix our factor is 1.0 at every one of the 1,423
+branchings, as HiGHS's is at every one of its 314. The legacy measure switched strong
+branching off there by accident. The tree is not where the nodes go: we find the optimum
+27 at node 2,287 of 2,317 with the port and at node 656 of 725 without it, and prove it in
+about 30 and 70 nodes once found. HiGHS finds it in its first dive, at depth 3, where the
+node LP after branching columns 77 and 115 up is integral at 27. That is a vertex HiGHS's
+root cuts lead to (our search LP has 60 cut rows at that point, HiGHS's 24), not a rule
+the port lacks. So the enlight family's gap is primal, and #2700 (root restarts) is where
+it is tracked; the degeneracy port waits on it.
+
+On enlight8 our root LP after the same 27 separation rounds is 9.68 where HiGHS's is
+10.22, and the two first dives branch on different columns from the first node (ours 94,
+HiGHS 77). On tls5 ours is the stronger one (2.77 against 2.25 after pass 0). Root
+separation diverges from HiGHS's in both directions, so it is the next place to look for
+both instances.
+
+**Where tls5 stands.** With the shipped default the captured MILP certifies in 3,051 nodes
+(46 s on this machine), against HiGHS's 2,095 (34 s single-threaded on the same machine).
+With the degeneracy port too it is 2,250 nodes and 35 s, at HiGHS's pace, so the
+remaining gap is that port, which waits on enlight's first dive.

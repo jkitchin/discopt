@@ -757,6 +757,14 @@ counters!(
     PlungeStarts,
     RootRensRuns,
     RootRensImproved,
+    // Root rounds the post-RENS pass skipped under `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`
+    // (one per pass that would have run more than one round).
+    RootRensOneRound,
+    // Branchings whose LP degeneracy factor turned strong branching off (`minrel = 0`).
+    HighsSbDegenerateOff,
+    // Degeneracy factors measured with HiGHS's KKT dual tolerance
+    // (`DISCOPT_HIGHS_SB_DEGENERACY_KKT`).
+    HighsSbDegeneracyKkt,
     // HiGHS `rootReducedCost` (`DISCOPT_HIGHS_ROOT_REDCOST`): calls, calls the store
     // was too small for, dives that reached the sub-MIP's fixing rate, improvements.
     RootRcRuns,
