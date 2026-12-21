@@ -128,3 +128,13 @@ def test_armed_phase_keeps_its_own_hook(monkeypatch):
     assert seen_on[0] is True and seen_off[0] is True
     assert _res_on.objective == pytest.approx(_res_off.objective, rel=1e-9)
     assert _res_on.node_count == _res_off.node_count
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("raw", ["O", "2", "maybe"])
+def test_gate_refuses_an_unrecognized_value(monkeypatch, raw):
+    import discopt.solvers.oa as oa
+
+    monkeypatch.setenv(GATE, raw)
+    with pytest.raises(ValueError, match="not recognized"):
+        oa._lp_nlp_bb_late_restart_gate_enabled()

@@ -1331,18 +1331,27 @@ pub(crate) fn farkas_robust_margin_enabled() -> bool {
 /// and adds no false bound. Its cost is the nodes it keeps open: #2649 measured
 /// `cstr_nt5_bigm_0006` at `gap_tolerance=1e-6` going from certified in 7.2 s to the
 /// 120 s limit, which is the price of not certifying past points the tolerance
-/// admits. Kept as an opt-out for A/B only (CLAUDE.md section 5).
+/// admits. Kept as an opt-out for A/B only (CLAUDE.md section 5). A value it does
+/// not recognize panics ([`parse_farkas_robust_all_nodes`]) instead of picking an arm.
 pub(crate) fn farkas_robust_all_nodes_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(
-        || match std::env::var("DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES") {
-            Err(_) => true,
-            Ok(v) => !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            ),
-        },
-    )
+    *F.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES").unwrap_or_default();
+        parse_farkas_robust_all_nodes(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+/// The parse table behind [`farkas_robust_all_nodes_enabled`]; garbage is refused,
+/// not defaulted (as `milp_driver`'s flags do).
+fn parse_farkas_robust_all_nodes(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => Ok(false),
+        "" | "1" | "true" | "yes" | "on" => Ok(true),
+        other => Err(format!(
+            "DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES={other:?} is not recognized (expected \
+             1/true/yes/on or 0/false/no/off). Refusing rather than silently picking an arm."
+        )),
+    }
 }
 
 /// `v` moved outward by `tol * max(1, |v|)`, unless it is an open (`|v| >= 1e20`)
@@ -1990,6 +1999,21 @@ mod tests {
         let (res, _, solves, _, _) = tolerance_robust_verdict(&spec, &lo, &hi, &lp, sol, &opts);
         assert_eq!(res.status, LpStatus::Infeasible);
         assert_eq!(solves, 0);
+    }
+
+    /// The all-nodes switch refuses a value it does not recognize (a letter `O` for
+    /// `0` would otherwise keep it on silently).
+    #[test]
+    fn farkas_robust_all_nodes_parse_refuses_garbage() {
+        for on in ["", "1", "true", "YES", " on "] {
+            assert_eq!(parse_farkas_robust_all_nodes(on), Ok(true), "{on:?}");
+        }
+        for off in ["0", "false", "No", "OFF"] {
+            assert_eq!(parse_farkas_robust_all_nodes(off), Ok(false), "{off:?}");
+        }
+        for bad in ["O", "2", "maybe"] {
+            assert!(parse_farkas_robust_all_nodes(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// #2649: a node empty by a real margin is still fathomed.

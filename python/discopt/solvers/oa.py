@@ -6928,7 +6928,8 @@ def _lp_nlp_bb_late_restart_gate_enabled() -> bool:
     section 5 panel (``performance-plan.md`` section 189: 323 LP/NLP-BB-routed MINLPLib
     instances, ``highspy`` blocked, 30 s, 969 checks, no wrong or unverified result,
     certified 231 -> 233); ``=0`` keeps restarts capped by count only. Off under
-    ``deterministic`` (the trigger is a wall clock). Read per call.
+    ``deterministic`` (the trigger is a wall clock). Read per call; a value it does
+    not recognize raises ``ValueError``.
 
     **Why.** A #2223 restart re-roots the tree to put the OA rows gathered so far into
     the root LP. The reason #2470 (``m7``) and #2487 (``o8_ar4_1``) switch restarts off
@@ -6941,12 +6942,14 @@ def _lp_nlp_bb_late_restart_gate_enabled() -> bool:
     / 137 nodes) and in 1 of 4 runs at 3. The default arm runs 2 restarts on both,
     the phase stopping the third.
     """
-    return os.environ.get("DISCOPT_LP_NLP_BB_LATE_RESTART_GATE", "1").strip().lower() not in (
-        "0",
-        "",
-        "false",
-        "no",
-        "off",
+    raw = os.environ.get("DISCOPT_LP_NLP_BB_LATE_RESTART_GATE", "1").strip().lower()
+    if raw in ("", "1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"DISCOPT_LP_NLP_BB_LATE_RESTART_GATE={raw!r} is not recognized (expected "
+        "1/true/yes/on or 0/false/no/off). Refusing rather than silently picking an arm."
     )
 
 
