@@ -499,6 +499,17 @@ counters!(
     LpPresolveTaken,
     LpPresolveDeclined,
     LpPresolveCleanupPivots,
+    // #2722 DISCOPT_LP_PRESOLVE_FARKAS: a reduced LP's Farkas ray mapped back to the
+    // given LP that certified there (the from-scratch solve skipped), and one that did not.
+    LpPresolveFarkasCertified,
+    LpPresolveFarkasRefused,
+    // A mapped ray too far from a certificate in floating point to try exactly.
+    LpPresolveFarkasFar,
+    // #2722: a dual breakdown inside `NoColdFallback` returned no answer instead of
+    // cold-solving the LP; the LP presolve's scoped reduced attempt that broke down and
+    // re-solved the reduced LP unscoped.
+    DualColdFallbackSkipped,
+    LpPresolveReducedResolved,
     LazyNearIntegralBranch,
     // #2481 DISCOPT_MILP_LAZY_HEUR: heuristic points handed to a lazy separator, and
     // the ones it accepted that became the incumbent.

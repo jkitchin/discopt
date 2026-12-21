@@ -111,7 +111,7 @@ impl Drop for ExactFarkasNotNeeded {
 /// `DISCOPT_FARKAS_SMALL_CORRECTION` (read once; default ON, `=0` opts out to the
 /// legacy rules, garbage refused): keep the exact rung's correction `dy` at the size of
 /// the float ray's error (#2722). Two parts, one aim:
-/// * [`solve_rect`] picks its pivots by [`pivot_markowitz`] instead of the sparsest
+/// * [`solve_rect`] picks its pivots by threshold Markowitz ([`Markowitz::pick`]) instead of the sparsest
 ///   equation's first entry;
 /// * the seed of each orientation ([`orient_seed`]) holds only the noise-level open
 ///   columns whose reduced cost can select an open side in that orientation.
@@ -798,11 +798,28 @@ fn solve_rect(
 
 #[cfg(test)]
 thread_local! {
+    /// Tests only: replayed [`Markowitz::pick`] calls by branch (stopped at a `(0, 0)`
+    /// key, best key after a full scan, empty equation).
+    static PICK_BRANCHES: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+#[cfg(test)]
+fn note_pick_branch(i: usize) {
+    PICK_BRANCHES.with(|c| {
+        let mut a = c.get();
+        a[i] += 1;
+        c.set(a);
+    });
+}
+
+#[cfg(test)]
+thread_local! {
     /// Tests only: the pivot rule of this thread's [`solve_rect`] calls.
     static PIVOT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// [`solve_rect`] with the pivot rule given: [`pivot_markowitz`] or the legacy one.
+/// [`solve_rect`] with the pivot rule given: threshold Markowitz ([`Markowitz::pick`]) or
+/// the legacy one.
 fn solve_rect_with(
     cols: &SparseCols,
     cols_s: &[usize],
@@ -834,10 +851,18 @@ fn solve_rect_with(
         .filter_map(|(e, _)| e.keys().next_back())
         .max()
         .map_or(0, |&v| v + 1);
-    let mut col_buf: Vec<(i64, usize)> = Vec::new();
+    let mut mk = markowitz.then(|| Markowitz::new(&eqs, n_unknowns));
     loop {
-        let pick = if markowitz {
-            pivot_markowitz(&eqs, &done, n_unknowns, &mut col_buf)
+        let pick = if let Some(mk) = mk.as_ref() {
+            let pick = mk.pick(&eqs);
+            // Every test that solves under the Markowitz rule replays the reference.
+            #[cfg(test)]
+            assert_eq!(
+                pick,
+                pivot_markowitz(&eqs, &done, n_unknowns, &mut Vec::new()),
+                "the incremental pick must equal the recomputed one"
+            );
+            pick
         } else {
             // Legacy: the unfinished equation with the fewest nonzeros, its first entry.
             match (0..eqs.len())
@@ -853,6 +878,9 @@ fn solve_rect_with(
             Pick::Done => break,
             Pick::Empty(k) => {
                 done[k] = true;
+                if let Some(mk) = mk.as_mut() {
+                    mk.finish(k, &eqs[k].0);
+                }
                 if !eqs[k].1.is_zero() {
                     return None; // 0 = c, c ≠ 0
                 }
@@ -861,16 +889,29 @@ fn solve_rect_with(
             Pick::Pivot(k, var) => (k, var),
         };
         done[k] = true;
+        if let Some(mk) = mk.as_mut() {
+            mk.finish(k, &eqs[k].0);
+        }
         let p = eqs[k].0[&var].clone();
         let prow: Vec<(usize, BigRational)> =
             eqs[k].0.iter().map(|(a, b)| (*a, b.clone())).collect();
         let prhs = eqs[k].1.clone();
         let row_bits: u64 = prow.iter().map(|(_, v)| bits(v)).max().unwrap_or(1) + bits(&prhs);
-        for (r, eq) in eqs.iter_mut().enumerate() {
+        // Under the Markowitz state only the unfinished equations holding `var` (in
+        // ascending order, as the full scan meets them); otherwise every equation.
+        let targets: Vec<usize> = match mk.as_ref() {
+            Some(mk) => mk.rows_of[var].iter().copied().collect(),
+            None => (0..eqs.len()).collect(),
+        };
+        for r in targets {
             if r == k || done[r] {
                 continue;
             }
+            let eq = &mut eqs[r];
             let Some(c) = eq.0.remove(&var) else { continue };
+            if let Some(mk) = mk.as_mut() {
+                mk.remove(r, var, &c);
+            }
             let f = c / &p;
             let step = (prow.len() as u64 + 1) * (bits(&f) + row_bits);
             work += step;
@@ -883,7 +924,16 @@ fn solve_rect_with(
                 if *col == var {
                     continue;
                 }
-                let nv = eq.0.get(col).cloned().unwrap_or_else(BigRational::zero) - &f * v;
+                let old = eq.0.get(col);
+                let nv = old.cloned().unwrap_or_else(BigRational::zero) - &f * v;
+                if let Some(mk) = mk.as_mut() {
+                    if let Some(o) = old {
+                        mk.remove(r, *col, o);
+                    }
+                    if !nv.is_zero() {
+                        mk.add(r, *col, &nv);
+                    }
+                }
                 if nv.is_zero() {
                     eq.0.remove(col);
                 } else {
@@ -891,6 +941,11 @@ fn solve_rect_with(
                 }
             }
             eq.1 = &eq.1 - &f * &prhs;
+            if eq.0.is_empty() {
+                if let Some(mk) = mk.as_mut() {
+                    mk.empty.insert(r);
+                }
+            }
         }
         pivots.push((k, var));
     }
@@ -913,6 +968,7 @@ fn solve_rect_with(
 }
 
 /// What [`solve_rect`] does next.
+#[derive(Debug, PartialEq, Eq)]
 enum Pick {
     /// Every equation is pivoted or empty.
     Done,
@@ -928,8 +984,113 @@ fn lg(v: &BigRational) -> i64 {
 }
 
 /// How far below the largest entry of its equation, and of its unknown's column, a
-/// pivot may be (in powers of two) under [`pivot_markowitz`].
+/// pivot may be (in powers of two) under [`Markowitz::pick`].
 const PIVOT_SLACK_LG: i64 = 4;
+
+/// The state the threshold Markowitz rule (`pivot_markowitz`, kept as the tests'
+/// reference) recomputed on every call, kept up to date by [`solve_rect`]'s elimination
+/// instead: each unknown's count of unfinished equations
+/// and the multiset of its entries' magnitudes (`lg`), the unfinished equations, and
+/// those of them left empty. [`Markowitz::pick`] returns exactly the reference's pivot
+/// (every test solve replays both), for the cost of the entries it
+/// scans before the first key no later entry can beat. Measured (#2722, `cplex1`, 3005
+/// pivots): the recomputing rule spent 120 ms choosing pivots, the legacy rule 8.5 ms.
+struct Markowitz {
+    /// The unfinished equations holding each unknown (its count is the set's size).
+    rows_of: Vec<BTreeSet<usize>>,
+    mags: Vec<BTreeMap<i64, u32>>,
+    unfinished: BTreeSet<usize>,
+    empty: BTreeSet<usize>,
+}
+
+impl Markowitz {
+    fn new(eqs: &[(BTreeMap<usize, BigRational>, BigRational)], n_unknowns: usize) -> Self {
+        let mut mk = Markowitz {
+            rows_of: vec![BTreeSet::new(); n_unknowns],
+            mags: vec![BTreeMap::new(); n_unknowns],
+            unfinished: (0..eqs.len()).collect(),
+            empty: BTreeSet::new(),
+        };
+        for (k, (e, _)) in eqs.iter().enumerate() {
+            if e.is_empty() {
+                mk.empty.insert(k);
+            }
+            for (&v, a) in e {
+                mk.add(k, v, a);
+            }
+        }
+        mk
+    }
+
+    fn add(&mut self, k: usize, v: usize, a: &BigRational) {
+        self.rows_of[v].insert(k);
+        *self.mags[v].entry(lg(a)).or_insert(0) += 1;
+    }
+
+    fn remove(&mut self, k: usize, v: usize, a: &BigRational) {
+        self.rows_of[v].remove(&k);
+        let l = lg(a);
+        let m = self.mags[v].get_mut(&l).expect("magnitude tracked");
+        *m -= 1;
+        if *m == 0 {
+            self.mags[v].remove(&l);
+        }
+    }
+
+    /// Equation `k` is pivoted or found empty: its entries leave the column counts.
+    fn finish(&mut self, k: usize, e: &BTreeMap<usize, BigRational>) {
+        self.unfinished.remove(&k);
+        self.empty.remove(&k);
+        for (&v, a) in e {
+            self.remove(k, v, a);
+        }
+    }
+
+    /// The reference rule's pick (`pivot_markowitz`, whose doc gives the rule and why).
+    /// Its keys are `>= (0, 0)` and it keeps the first
+    /// strict minimum in (equation, unknown) order, so the first `(0, 0)` key is its
+    /// answer and the scan stops there.
+    fn pick(&self, eqs: &[(BTreeMap<usize, BigRational>, BigRational)]) -> Pick {
+        if let Some(&k) = self.empty.first() {
+            #[cfg(test)]
+            note_pick_branch(2);
+            return Pick::Empty(k);
+        }
+        if self.unfinished.is_empty() {
+            return Pick::Done;
+        }
+        let mut best: Option<((usize, i64), usize, usize)> = None;
+        for &k in &self.unfinished {
+            let e = &eqs[k].0;
+            let r = e.len() - 1;
+            let row_max = e.values().map(lg).max().expect("nonempty");
+            for (&v, a) in e {
+                let col_max = *self.mags[v].last_key_value().expect("counted").0;
+                let c = self.rows_of[v].len();
+                let la = lg(a);
+                if la < col_max - PIVOT_SLACK_LG || la < row_max - PIVOT_SLACK_LG {
+                    continue;
+                }
+                let key = (r * (c - 1), col_max - la);
+                if best.as_ref().is_none_or(|(b, _, _)| key < *b) {
+                    if key == (0, 0) {
+                        #[cfg(test)]
+                        note_pick_branch(0);
+                        return Pick::Pivot(k, v);
+                    }
+                    best = Some((key, k, v));
+                }
+            }
+        }
+        // The entry of largest `lg` over the unfinished equations is the largest of its
+        // equation and of its unknown's column, so it passes both tests: `best` is set.
+        // (The reference's sparsest-equation fallback is unreachable for that reason.)
+        let (_, k, v) = best.expect("the largest entry passes both threshold tests");
+        #[cfg(test)]
+        note_pick_branch(1);
+        Pick::Pivot(k, v)
+    }
+}
 
 /// #2722: the next pivot of [`solve_rect`] by threshold Markowitz with a rook-style
 /// test: among the entries within `2^PIVOT_SLACK_LG` of the largest magnitude in BOTH
@@ -950,6 +1111,10 @@ const PIVOT_SLACK_LG: i64 = 4;
 /// its column makes large multipliers. Bounding both keeps the chosen basic solution
 /// near the size the data allows. The arithmetic stays exact, so this changes which
 /// certificate is FOUND, never whether one is valid: the final test decides that.
+///
+/// [`solve_rect`] runs it as [`Markowitz::pick`], which keeps this function's state
+/// incrementally; this recomputing form is the reference the tests replay it against.
+#[cfg(test)]
 fn pivot_markowitz(
     eqs: &[(BTreeMap<usize, BigRational>, BigRational)],
     done: &[bool],
@@ -2530,6 +2695,10 @@ mod tests {
             }
         }
         assert!(checked > 200, "the probe checked {checked} equations");
+        // Every Markowitz solve above replayed each incremental pick against the
+        // recomputing reference (`solve_rect_with`); each branch of the pick must have run.
+        let b = PICK_BRANCHES.with(|c| c.get());
+        assert!(b.iter().all(|&n| n > 0), "pick branches replayed: {b:?}");
     }
 
     /// #2722: a certificate the legacy pivot cannot find and the Markowitz pivot does.
