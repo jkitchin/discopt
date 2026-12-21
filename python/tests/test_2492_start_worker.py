@@ -1,6 +1,6 @@
 """The heuristics-first phase's shared start in a worker process (#2492).
 
-``DISCOPT_HEUR_START_WORKER=1`` solves the phase's NLP-relaxation start in a child
+``DISCOPT_HEUR_START_WORKER`` (default ON) solves the phase's NLP-relaxation start in a child
 process (``discopt._heur_worker``) beside the pre-start heuristics. These tests pin
 the mechanism: the child's answer matches the in-process one, the child ends when
 it is killed or when the parent closes its pipe, an unpicklable model keeps the
@@ -102,12 +102,12 @@ def test_too_few_cores_declines(monkeypatch):
 
 def test_launch_gate(monkeypatch):
     _need_cores(monkeypatch)
-    monkeypatch.delenv("DISCOPT_HEUR_START_WORKER", raising=False)
+    monkeypatch.setenv("DISCOPT_HEUR_START_WORKER", "0")
     pre = [("locks", 0.4)]
     m = _model()
     t0 = time.perf_counter()
-    assert solver._heur_start_worker_launch(m, 9.0, t0, None, pre, None) is None  # default OFF
-    monkeypatch.setenv("DISCOPT_HEUR_START_WORKER", "1")
+    assert solver._heur_start_worker_launch(m, 9.0, t0, None, pre, None) is None  # opt-out
+    monkeypatch.delenv("DISCOPT_HEUR_START_WORKER")  # default ON
     # nothing to overlap
     assert solver._heur_start_worker_launch(m, 9.0, t0, None, [], None) is None
     assert solver._heur_start_worker_launch(m, 9.0, t0, lambda *a: None, pre, None) is None
@@ -189,13 +189,13 @@ def test_phase_runs_and_reaps_the_worker(monkeypatch):
         killed.append(self.proc.poll())
 
     monkeypatch.setattr(W.StartWorker, "kill", kill)
-    solver.HEUR_FIRST_STATS.clear()
+    solver.HEUR_START_WORKER_STATS.clear()
     m = _model()
     t0 = time.perf_counter()
     out = solver._heur_first_scoped(m, 10.0, t0, t0 + 10.0, convex_checked=True)
-    st = dict(solver.HEUR_FIRST_STATS)
-    assert st.get("start_worker:started") == 1, st
-    assert any(k.startswith(("start_worker:at_start", "start_worker:in_process")) for k in st)
+    st = dict(solver.HEUR_START_WORKER_STATS)
+    assert st.get("started") == 1, st
+    assert any(k.startswith(("at_start", "in_process")) for k in st)
     assert len(killed) == 1 and killed[0] is not None  # reaped
     if out is not None:
         from discopt.validation.feasibility import verify_point

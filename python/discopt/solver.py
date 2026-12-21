@@ -18701,8 +18701,8 @@ _HEUR_START_WORKER_FRAC = 0.75
 
 
 def _heur_start_worker_enabled() -> bool:
-    """``DISCOPT_HEUR_START_WORKER`` (#2492), read when the phase starts. Default OFF
-    until its section 5 panel; ``=1`` turns it on.
+    """``DISCOPT_HEUR_START_WORKER`` (#2492), read when the phase starts. Default ON
+    since its section 5 panel; ``=0`` keeps the start in-process.
 
     ON: the heuristics-first phase's shared start (the NLP relaxation every scheduled
     heuristic starts from) is solved in a child process
@@ -18716,15 +18716,16 @@ def _heur_start_worker_enabled() -> bool:
     (the phase's backend is a closure and does not travel), the machine has at least
     3 cores and the model pickles; elsewhere the start is solved in-process as before.
 
-    Entry experiment (``performance-plan.md`` section 185, 30 s solves): deb8 and
-    nuclear14a found a point in 5 of 5 runs each with the worker and 0 of 6 without;
-    transswitch0039r in 4 of 4. Not solver math: the start is only a start and every
-    point is verified on the declared model."""
-    return os.environ.get("DISCOPT_HEUR_START_WORKER", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    Measured (``performance-plan.md`` section 185, 30 s solves, 3 reps per arm):
+    deb8 and nuclear14a a point in 3 of 3 runs ON, 0 of 3 OFF; waterno2_18 3 of 3 ON,
+    1 of 3 OFF. Panel (113 instances): cert-clean, certified 59 -> 59, no loss that
+    survived its recheck. Not solver math: the start is only a start and every point
+    is verified on the declared model."""
+    return os.environ.get("DISCOPT_HEUR_START_WORKER", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 
@@ -18745,7 +18746,7 @@ def _heur_start_worker_launch(
     child_deadline = t0 + _HEUR_START_WORKER_FRAC * budget
     wall = time.time() + (child_deadline - time.perf_counter())
     worker = StartWorker.launch(model, wall, tuning)
-    HEUR_FIRST_STATS["start_worker:started" if worker else "start_worker:declined"] += 1
+    HEUR_START_WORKER_STATS["started" if worker else "declined"] += 1
     return worker
 
 
@@ -18971,7 +18972,7 @@ def _heur_first_after_pre(
         # and has answered: its start, with no in-process solve.
         got = worker.result
         start, src = _heur_start_worker_clip(model, got)
-        HEUR_FIRST_STATS[f"start_worker:at_start:{src}"] += 1
+        HEUR_START_WORKER_STATS[f"at_start:{src}"] += 1
     else:
         # Not answered yet (or no worker): the in-process start, as without the
         # worker. Waiting for the worker instead lost waterno2_24, whose relaxation
@@ -18991,7 +18992,7 @@ def _heur_first_after_pre(
                 exc,
             )
         if worker is not None:
-            HEUR_FIRST_STATS[f"start_worker:in_process:{src}"] += 1
+            HEUR_START_WORKER_STATS[f"in_process:{src}"] += 1
             late = lambda: (  # noqa: E731
                 _heur_start_worker_clip(model, worker.result)
                 if worker.done.is_set() and worker.result is not None
@@ -19101,7 +19102,7 @@ class _HeurFirstPass:
         self._late = None  # the worker has answered: asked once
         if _START_RANK.get(got[1], 0) > _START_RANK.get(self._src, 0):
             self._start, self._src = got
-            HEUR_FIRST_STATS[f"start_worker:late:{self._src}"] += 1
+            HEUR_START_WORKER_STATS[f"late:{self._src}"] += 1
             logger.info("heuristics-first (#2492): start worker answered late: %s", self._src)
 
     @property
@@ -19580,6 +19581,11 @@ HEUR_FIRST_STATS: collections.Counter = collections.Counter()
 #: Wall seconds per heuristic in :func:`_heur_first_point` (probes, #2490): the
 #: per-class cost record lead 3 of #2490 (order the phase by model class) needs.
 HEUR_FIRST_WALLS: collections.defaultdict[str, float] = collections.defaultdict(float)
+#: What the phase's start worker did (probes, #2492): ``started``/``declined``, then
+#: ``at_start:<src>`` (its answer was in) or ``in_process:<src>``, and ``late:<src>``
+#: when a later answer replaced the start. Kept apart from :data:`HEUR_FIRST_STATS`,
+#: whose keys are heuristics.
+HEUR_START_WORKER_STATS: collections.Counter = collections.Counter()
 
 #: ``(model, x_flat)`` of the heuristics-first point for the solve in progress
 #: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it
