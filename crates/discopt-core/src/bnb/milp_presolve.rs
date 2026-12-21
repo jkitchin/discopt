@@ -1450,6 +1450,9 @@ impl Work {
                 self.rows[q].1.push(add);
                 self.col_rows[t].push(q);
             }
+            // With `x_t` unbounded a coefficient error has no finite reach to relax by;
+            // the row is left exact (main never relaxed it either). A known gap, listed
+            // on PR #2765 with the equation case below.
             let slack = if coef_err == 0.0 {
                 side_err
             } else if tmax.is_finite() {
@@ -4043,8 +4046,13 @@ impl Work {
     /// Whether `x_col = v` satisfies every alive row of `col` (with `fixed` substituted)
     /// whatever the other columns are: the residual taken at its least favourable end,
     /// with a margin bounding the floating-point error of the sums, so a `true` is a
-    /// proof and not a rounding artifact. Rows skipped by [`Self::col_range`] (noise
-    /// coefficients) are skipped here too: they gave `w` no bound either. (#2758)
+    /// proof and not a rounding artifact. (#2758)
+    ///
+    /// Every alive row is checked, noise coefficients included, although
+    /// [`Self::col_range`] skips those when it computes `w`: a noise coefficient is
+    /// small relative to its row, not in effect, and the move it multiplies can be
+    /// large (`1e-10` times a raise of `1e9` moves the row by 0.1). The worst a noise
+    /// row can do here is refuse the tightening (PR #2765 review).
     fn worst_move_safe(&self, col: usize, v: f64, fixed: Option<(usize, f64)>) -> bool {
         if !v.is_finite() {
             return false;
@@ -4057,9 +4065,6 @@ impl Work {
                 continue;
             };
             let a = self.rows[r].1[p];
-            if self.is_noise(r, a) {
-                continue;
-            }
             let (rmin, rmax) = self.residual(r, col, fixed);
             // Magnitude of every term entering the sums, for the round-off margin.
             let mut mag = (a * v).abs();
