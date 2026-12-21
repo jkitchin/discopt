@@ -1696,6 +1696,11 @@ pub(super) fn farkas_ray_certifies_cols(
         crate::profile::incr(crate::profile::Ctr::FarkasExactSkipped);
         return false;
     }
+    // #2720: a heuristic sub-MIP takes the float verdict (`TrustFloatInfeasible`).
+    if super::farkas_exact::trust_float_infeasible() {
+        crate::profile::incr(crate::profile::Ctr::FarkasSubMipTrusted);
+        return true;
+    }
     super::farkas_exact::farkas_exact_open(y, cols, n, m, b, l, u)
 }
 

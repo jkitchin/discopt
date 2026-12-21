@@ -101,6 +101,11 @@ NOT_A_GATE = {
         "default) certifies in floating point first, `0` runs the exact test only, `check` "
         "runs both and asserts they agree; not a gate"
     ),
+    "DISCOPT_FARKAS_FRACTION_FREE": (
+        "a three-way selector for the exact Farkas check's arithmetic (#2720): `1` (the "
+        "default) the fraction-free integer route, `0` the rational reference, `check` "
+        "both, asserting they agree; the same values either way (bound-neutral); not a gate"
+    ),
     "DISCOPT_MILP_PRESOLVE_MIP_FEASTOL": (
         "a tolerance value for the MILP presolve's HiGHS-ported absolute slacks (#2225; "
         "default 1e-6, `1e-9` restores the earlier one); a number, not a gate"

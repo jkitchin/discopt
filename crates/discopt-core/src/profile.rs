@@ -205,6 +205,11 @@ timed_phases!(
     FarkasExactSolve,
     FarkasExactReduced,
     FarkasExactFinal,
+    // #2720: the fraction-free solve's back-substitution, and its basis solves.
+    FarkasFfBacksub,
+    FarkasFfBasisSolve,
+    // #2720: exact attempts on the reference route because a work sink is metering.
+    FarkasExactMetered,
     DualFtran,
     DualUpdate,
     DualLuUpdate,
@@ -577,6 +582,14 @@ counters!(
     FarkasExactRayExported,
     FarkasExactProvedAgain,
     FarkasExactFloatRefuted,
+    // #2720: fraction-free solves whose work bound passed a reference cap, and the
+    // exact attempts redone the reference way because of one.
+    FarkasFfOverCap,
+    FarkasFfRerun,
+    // #2720: exact attempts on the fraction-free route, and those left on the
+    // reference route because a work sink (a heuristic sub-MIP's budget) is metering.
+    FarkasFfAttempt,
+    FarkasFfMetered,
     TolRobustFarkasRefused,
     // ...and FBBT emptiness verdicts confirmed over the relaxed rows / refused there.
     TolRobustFbbtConfirm,
@@ -596,6 +609,13 @@ counters!(
     // sub-MIP's answer instead of re-decided on the original
     // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).
     SubMipInfeasibleTrusted,
+    // #2720: a sub-MIP LP's refused Farkas ray taken as is (`TrustFloatInfeasible`),
+    // and the node LPs pruned on it.
+    FarkasSubMipTrusted,
+    NodeLpSubMipTrusted,
+    // #2720: a claim-mode reduced search stopped once it could no longer prove
+    // infeasibility; the original is solved instead.
+    ClaimReducedUndecided,
     // Top-level solves whose presolve/reduced infeasible verdict was returned as a
     // claim (`MilpOptions::presolve_infeasible_claim`, the IIS probes; #2225).
     PresolveInfeasibleClaimed,
