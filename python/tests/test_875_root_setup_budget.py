@@ -298,7 +298,7 @@ def test_a_row_scan_that_needs_completeness_is_never_truncated():
     """``PeriodicVariableBoundRule`` concludes from what the model does NOT contain: a
     variable is restricted to one period only while no row uses it outside sin/cos. A
     truncated scan could miss the disqualifying row and cut feasible points, so the
-    rule must be skipped whole under a budget, never run on a prefix.
+    rule must never conclude from a prefix: under a spent budget it abstains (#2723).
 
     Guarded structurally (the flag) and behaviourally (a model whose disqualifying
     use sits in the LAST row).
@@ -328,25 +328,34 @@ def test_a_row_scan_that_needs_completeness_is_never_truncated():
     expired = time.perf_counter()
     rule = PeriodicVariableBoundRule()
 
-    # Positive control: with nothing disqualifying it, the rule DOES reduce ``t`` to
-    # one period even under an expired deadline — so the scan really did run whole.
+    # #2723: under an expired deadline the rule ABSTAINS (box unchanged) instead of
+    # scanning the whole model past it; it never concludes from a prefix.
     ok = _build(disqualify=False)
     lb, ub = flat_variable_bounds(ok)
     out_lb, out_ub = rule.tighten(
         ok, lb.copy(), ub.copy(), _cached_flat_metadata(ok), deadline=expired
     )
-    assert (out_lb[0], out_ub[0]) == pytest.approx((-np.pi, np.pi))
+    assert (out_lb[0], out_ub[0]) == (lb[0], ub[0])
+
+    # Positive control: the abstention was not cached, so an unbudgeted call (and one
+    # with time to spare) scans in full and DOES reduce ``t`` to one period.
+    for dl in (None, time.perf_counter() + 600.0):
+        out_lb, out_ub = rule.tighten(
+            ok, lb.copy(), ub.copy(), _cached_flat_metadata(ok), deadline=dl
+        )
+        assert (out_lb[0], out_ub[0]) == pytest.approx((-np.pi, np.pi))
 
     # The case that matters: the disqualifying use is the LAST row, so any truncation
     # would miss it and wrongly shrink ``t``.
     bad = _build(disqualify=True)
     lb, ub = flat_variable_bounds(bad)
-    out_lb, out_ub = rule.tighten(
-        bad, lb.copy(), ub.copy(), _cached_flat_metadata(bad), deadline=expired
-    )
-    assert (out_lb[0], out_ub[0]) == (lb[0], ub[0]), (
-        "t was restricted to one period despite a non-periodic use in the final row"
-    )
+    for dl in (expired, None):
+        out_lb, out_ub = rule.tighten(
+            bad, lb.copy(), ub.copy(), _cached_flat_metadata(bad), deadline=dl
+        )
+        assert (out_lb[0], out_ub[0]) == (lb[0], ub[0]), (
+            "t was restricted to one period despite a non-periodic use in the final row"
+        )
 
 
 def test_every_default_rule_declares_its_row_scan_contract():

@@ -2074,19 +2074,31 @@ def _compute_relative_gap(
     return abs(abs_gap) / abs(upper_bound)
 
 
+#: #2734: the ``abs_tol`` whose ``10x`` is the most bound-order slack AMP grants
+#: (AMP's own default ``abs_tol``); a looser stopping tolerance does not widen it.
+_AMP_INVERSION_ABS_TOL = 1e-6
+
+
 def _amp_abs_gap_with_bound_tolerance(
     lower_bound: float,
     upper_bound: float,
     abs_tol: float,
 ) -> tuple[Optional[float], bool]:
-    """Return a nonnegative gap unless the bound ordering is materially invalid."""
+    """Return a nonnegative gap unless the bound ordering is materially invalid.
+
+    #2734: ``abs_tol`` is a STOPPING tolerance and may be loose (``abs_tol=0.5``
+    asks to stop within 0.5); it must not widen what counts as rounding in the
+    bound's ORDER. The inversion slack is therefore capped at the one AMP's
+    default ``abs_tol`` (1e-6) gives, so a bound 0.5 above the incumbent is not
+    excused as noise and published with gap 0.
+    """
 
     raw_abs_gap = upper_bound - lower_bound
     if raw_abs_gap >= 0.0:
         return raw_abs_gap, True
 
     scale = max(1.0, abs(lower_bound), abs(upper_bound))
-    inversion_tol = max(10.0 * abs_tol, 1e-8 * scale)
+    inversion_tol = max(10.0 * min(abs_tol, _AMP_INVERSION_ABS_TOL), 1e-8 * scale)
     if raw_abs_gap >= -inversion_tol:
         return 0.0, True
     return None, False
@@ -2467,6 +2479,9 @@ def _solve_amp_impl(
                     initial_point=initial_point_arr,
                     gap_tolerance=rel_gap,
                     certify_convex=True,
+                    # #2735: AMP's own absolute tolerance is what the convex
+                    # certificate refines towards.
+                    abs_gap_tol=abs_tol,
                 )
                 result.convex_fast_path = True
                 if result.status != "error" or result.x is not None:

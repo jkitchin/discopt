@@ -116,7 +116,9 @@ def _equilibrate_rows(A_ub, b_ub, A_eq, b_eq):
 LAZY_ROOT_CUT_TIME_CAP_S = 15.0
 
 
-def _lazy_gap_kwargs() -> dict:
+def _lazy_gap_kwargs(
+    abs_gap_tolerance: Optional[float] = None, objective_offset: float = 0.0
+) -> dict:
     """Stop the lazy master on the decomposition loop's own gap criterion (#1352 class).
 
     The LP/NLP-BB loop converges when ``ub - lb <= max(GAP_ABS_TOL, gap_tolerance *
@@ -137,16 +139,31 @@ def _lazy_gap_kwargs() -> dict:
     ``DISCOPT_OA_MASTER_GAP_SCALED=0`` restores the legacy test, the same opt-out
     as the OA master's.
     """
-    from discopt.solvers._gap import GAP_ABS_TOL
+    from discopt.solvers._gap import requested_abs_gap
 
+    # #2733: a public caller (``Model.solve(lazy_constraints=...)``) states its own
+    # tolerances and the objective constant the master leaves out; the engine stops
+    # on the objective that caller is handed. ``None``/``0.0`` keep the decomposition
+    # master's criterion below exactly.
+    explicit = {} if abs_gap_tolerance is None else {"abs_gap_tol": float(abs_gap_tolerance)}
+    offset = {} if objective_offset == 0.0 else {"gap_obj_offset": float(objective_offset)}
     if os.environ.get("DISCOPT_OA_MASTER_GAP_SCALED", "1").strip().lower() in (
         "0",
         "false",
         "no",
         "off",
     ):
-        return {}
-    return {"rel_gap_max_abs": True, "abs_gap_tol": GAP_ABS_TOL}
+        return {**explicit, **offset}
+    # #2730: the loop's absolute arm is the caller's ``abs_gap_tolerance`` when one
+    # is in force (``GAP_ABS_TOL`` otherwise), so the master stops where the loop
+    # would. The absolute gap is translation-invariant, so the objective constant
+    # the master omits (``obj_const=0.0``) does not move this arm.
+    return {
+        "rel_gap_max_abs": True,
+        "abs_gap_tol": requested_abs_gap(),
+        **explicit,
+        **offset,
+    }
 
 
 def _lazy_root_cut_kwargs(base: dict, time_limit) -> dict:
@@ -1963,6 +1980,8 @@ def _solve_lazy_tree(
     dual_pricing: Optional[str] = None,
     incumbent_at_checkin: bool = False,
     overruled_callback: Optional[Callable[[np.ndarray], object]] = None,
+    abs_gap_tolerance: Optional[float] = None,
+    objective_offset: float = 0.0,
     _restarts_so_far: int = 0,
     _root_cut_time_cap: Optional[float] = None,
 ) -> MILPResult:
@@ -2204,7 +2223,7 @@ def _solve_lazy_tree(
             **_capped_root_cut_time(
                 _lazy_root_cut_kwargs(std.lp_kwargs, time_limit), _root_cut_time_cap
             ),
-            **_lazy_gap_kwargs(),
+            **_lazy_gap_kwargs(abs_gap_tolerance, objective_offset),
             **({} if relaxable_std is None else {"relaxable_rows": relaxable_std}),
             **(
                 {}
@@ -2380,6 +2399,8 @@ def solve_milp_with_lazy_cuts(
     incumbent_at_checkin: bool = False,
     restart_allowed: Optional[Callable[[], bool]] = None,
     overruled_callback: Optional[Callable[[np.ndarray], object]] = None,
+    abs_gap_tolerance: Optional[float] = None,
+    objective_offset: float = 0.0,
 ) -> MILPResult:
     """Single-tree MILP solve with a lazy-constraint separator, on the Rust simplex.
 
@@ -2489,6 +2510,13 @@ def solve_milp_with_lazy_cuts(
     LP/NLP-BB route uses it to keep a tree that has already run past its primal
     phase: a restart there discards that tree's progress (measured on ``m7``).
 
+    ``objective_offset`` and ``abs_gap_tolerance`` (#2733) state the caller's
+    stopping test: the engine works on ``c @ x`` and every value it returns (objective,
+    bound, incumbents across restarts) stays constant-free, but its relative gap is
+    measured on ``c @ x + objective_offset``, the objective the caller is handed, and
+    ``abs_gap_tolerance`` replaces its absolute arm. The defaults (``0.0``/``None``)
+    keep the decomposition master's criterion (:func:`_lazy_gap_kwargs`) exactly.
+
     ``dual_pricing`` (#2415) pins the dual simplex pricing of every LP this call
     solves: ``"devex"`` or ``"dse"``. ``None`` keeps the process-wide default
     (``DISCOPT_LP_DUAL_DSE``). It changes only the pivot path, and so, on a
@@ -2499,6 +2527,12 @@ def solve_milp_with_lazy_cuts(
     """
     if dual_pricing not in (None, "devex", "dse"):
         raise ValueError(f"dual_pricing={dual_pricing!r}: expected None, 'devex' or 'dse'")
+    if not np.isfinite(objective_offset):
+        raise ValueError(f"objective_offset={objective_offset!r} must be finite")
+    if abs_gap_tolerance is not None and not (
+        np.isfinite(abs_gap_tolerance) and abs_gap_tolerance >= 0.0
+    ):
+        raise ValueError(f"abs_gap_tolerance={abs_gap_tolerance!r} must be finite and >= 0")
     max_restarts = _lazy_restarts()
     common = dict(
         c=c,
@@ -2512,6 +2546,8 @@ def solve_milp_with_lazy_cuts(
         dual_pricing=dual_pricing,
         incumbent_at_checkin=incumbent_at_checkin,
         overruled_callback=overruled_callback,
+        abs_gap_tolerance=abs_gap_tolerance,
+        objective_offset=float(objective_offset),
     )
     if max_restarts == 0:
         # One true single tree: exactly the pre-#2223 call.

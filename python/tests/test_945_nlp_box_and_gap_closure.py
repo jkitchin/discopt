@@ -56,6 +56,7 @@ def test_incumbent_options_are_requested_by_point_consumers_only():
     pounce_incumbent_options()["bound_relax_factor"] = 999.0
     assert pounce_incumbent_options()["bound_relax_factor"] == 0.0
 
+    # #2735: `_solve_continuous` is a thin wrapper; the solve lives in `_impl`.
     for fn in (S._solve_continuous, oa._solve_nlp_attempt, gdpopt_loa._solve_nlp_subproblem):
         assert "pounce_incumbent_options()" in inspect.getsource(fn), (
             f"{fn.__name__} returns a point that becomes a solution, so it must "

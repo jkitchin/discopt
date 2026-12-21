@@ -22,6 +22,7 @@ References:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import logging
 import math
@@ -46,6 +47,8 @@ from discopt.solvers._gap import (
     bound_inversion_tolerance,
     master_gap_tolerance,
     optimality_gap,
+    requested_abs_gap,
+    requested_abs_gap_scope,
 )
 from discopt.solvers._gap import (
     reported_gap as _reported_gap,
@@ -6211,8 +6214,35 @@ def _compute_gap(lb: float, ub: float) -> float:
     0.02838 against a bound of 0.02829 (true optimum 0.02829, a 0.33% miss).
     The absolute ``1e-6`` criterion still closes a genuinely zero optimum
     (#1263).
+
+    #2730: the absolute arm is the caller's ``abs_gap_tolerance`` when one is in
+    force (:func:`~discopt.solvers._gap.requested_abs_gap`); the allowance for a
+    crossed pair stays at :data:`GAP_ABS_TOL` whatever was requested, so a loose
+    request stops earlier but never admits a materially crossed bound.
     """
-    return optimality_gap(lb, ub, denom_floor=1e-10)
+    return optimality_gap(
+        lb, ub, abs_tol=requested_abs_gap(), denom_floor=1e-10, inversion_abs_tol=GAP_ABS_TOL
+    )
+
+
+def _honours_abs_gap_tolerance(fn: Callable[..., SolveResult]) -> Callable[..., SolveResult]:
+    """Accept ``abs_gap_tolerance=`` on an OA-family entry point (#2730).
+
+    The value (finite, ``>= 0``; ``None`` keeps the default ``GAP_ABS_TOL``) is put
+    in force for the whole call with :func:`requested_abs_gap_scope`, so every
+    stopping test the method runs -- the loop's gap, the master's tolerance, the
+    lazy simplex master's absolute arm, the HiGHS confirmation window and the
+    final certificate -- judges the same requested accuracy.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(
+        *args: Any, abs_gap_tolerance: Optional[float] = None, **kwargs: Any
+    ) -> SolveResult:
+        with requested_abs_gap_scope(abs_gap_tolerance):
+            return fn(*args, **kwargs)
+
+    return wrapper
 
 
 def _lp_nlp_bb_exit_status(
@@ -6623,6 +6653,7 @@ def _integer_free_kkt_certificate(
     if (
         cert is None
         or cert.bound is None
+        or not cert.gap_closed  # #2735: a bound kept for reporting only
         or cert.stationarity_rel > _KKT_STATIONARITY_REL_TOL
         or cert.complementarity_rel > max(gap_tolerance, 1e-6)
     ):
@@ -8049,6 +8080,7 @@ def _resolve_lp_nlp_bb_backend(milp_solver: str, *, shot_profile: bool) -> str:
     )
 
 
+@_honours_abs_gap_tolerance
 def solve_lp_nlp_bb(
     model: Model,
     time_limit: float = 3600.0,
@@ -8326,7 +8358,7 @@ def solve_lp_nlp_bb(
                 status="optimal" if certified else "feasible",
                 objective=obj_sign * obj,
                 bound=obj_sign * bound_internal if bound_internal is not None else None,
-                gap=_reported_gap(obj, bound_internal, abs_tol=GAP_ABS_TOL),
+                gap=_reported_gap(obj, bound_internal, abs_tol=requested_abs_gap()),
                 gap_certified=certified,
                 x=_build_x_dict(x_sol, model),
                 wall_time=wall_time,
@@ -9887,8 +9919,11 @@ def solve_goa(
     AMP-only options are honored on the nonconvex path; if supplied for a model
     that certifies convex and is handed to OA, they are ignored with a warning.
     """
+    from discopt.solvers._gap import requested_abs_gap_or_none
+
     t_start = time.perf_counter()
     provided_option_keys = frozenset(amp_options)
+    requested_abs = requested_abs_gap_or_none()
 
     rel_gap = amp_options.pop("rel_gap", gap_tolerance)
     max_iter = amp_options.pop("max_iter", max_iterations)
@@ -9955,6 +9990,10 @@ def solve_goa(
             **fp_kwargs,
         )
         result.wall_time += elapsed
+        # #2734: OA ran to ``rel_gap`` and the caller's absolute request (the
+        # AMP-only ``abs_tol`` was ignored, with the warning above), so that is
+        # the pair its certificate is judged by. ``None``: the solve's default.
+        result._effective_gap_tolerances = (float(rel_gap), requested_abs)
         return result
 
     goa_initial_point = initial_point
@@ -10043,6 +10082,11 @@ def solve_goa(
     from discopt.solvers.amp import solve_amp
 
     amp_kwargs["use_start_as_incumbent"] = use_start_as_incumbent
+    # #2734: direct AMP's precedence (``solve_model``'s AMP branch, #1243): an
+    # explicit ``abs_tol`` wins; otherwise the caller's ``abs_gap_tolerance``
+    # (zero included); otherwise AMP's default.
+    if "abs_tol" not in provided_option_keys and requested_abs is not None:
+        amp_kwargs["abs_tol"] = requested_abs
     result = solve_amp(
         model,
         rel_gap=rel_gap,
@@ -10054,12 +10098,15 @@ def solve_goa(
     )
     result.wall_time += elapsed
     result.mip_count += pre_amp_mip_count
+    # #2734: AMP ran to this pair, so its certificate is judged by it.
+    result._effective_gap_tolerances = (float(rel_gap), float(amp_kwargs["abs_tol"]))
     return result
 
 
 # ── Main Algorithm ────────────────────────────────────────────
 
 
+@_honours_abs_gap_tolerance
 def solve_oa(
     model: Model,
     time_limit: float = 3600.0,
@@ -11119,7 +11166,7 @@ def solve_oa(
             return None
         if ub_now <= lb_c:
             return None
-        window = max(GAP_ABS_TOL, float(gap_tolerance) * max(abs(ub_now), abs(lb_c)))
+        window = max(requested_abs_gap(), float(gap_tolerance) * max(abs(ub_now), abs(lb_c)))
         threshold = min(lb_c + 0.5 * (ub_now - lb_c), ub_now - window)
         return _master_objective_from_evaluator(threshold)
 
@@ -11514,7 +11561,7 @@ def solve_oa(
                 status="optimal" if certified else "feasible",
                 objective=_obj_sign * obj,
                 bound=_obj_sign * bound_internal if bound_internal is not None else None,
-                gap=_reported_gap(obj, bound_internal, abs_tol=GAP_ABS_TOL),
+                gap=_reported_gap(obj, bound_internal, abs_tol=requested_abs_gap()),
                 gap_certified=certified,
                 x=_build_x_dict(x_sol, model),
                 wall_time=wall_time,

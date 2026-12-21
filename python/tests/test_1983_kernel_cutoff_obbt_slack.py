@@ -152,7 +152,11 @@ def test_slack_is_the_kernel_acceptance_gap(monkeypatch):
     # A caller-tightened absolute tolerance keeps the documented criterion with
     # its own absolute arm (#2000): max(1e-9, 1e-4 * 402).
     assert S._kernel_cutoff_slack(-402.0, 0.0, 1e-4, 1e-9) == pytest.approx(0.0402)
-    # A looser one keeps #1243's min mapping.
+    # A looser one gets the documented criterion too (#2731): max(1e-3, 0.0402) --
+    # the slack follows the search rule, which no longer conjoins min(rel, a).
+    assert S._kernel_cutoff_slack(-402.0, 0.0, 1e-4, 1e-3) == pytest.approx(0.0402)
+    # The legacy opt-out keeps #1243's min mapping.
+    monkeypatch.setenv("DISCOPT_KERNEL_DOCUMENTED_GAP", "0")
     assert S._kernel_cutoff_slack(-402.0, 0.0, 1e-4, 1e-3) == pytest.approx(1e-4)
 
 

@@ -94,7 +94,13 @@ def test_model_solve_gives_the_repair_its_deadline(monkeypatch):
     m.solve(time_limit=20.0)
     t1 = time.perf_counter()
     assert seen, "the solve never reached the incumbent repair"
+    from discopt.modeling.core import last_solve_kept_back_seconds
+
+    kept = last_solve_kept_back_seconds()
+    assert 0.0 <= kept < 1.0
     for _, deadline in seen:
         assert deadline is not None
-        # The solve's own deadline: start + time_limit.
-        assert t0 + 20.0 <= deadline <= t1 + 20.0
+        # The solve's own deadline, start + time_limit -- or, for a repair inside the
+        # search, the primary's, which ends the time ``Model.solve`` keeps back for
+        # the work after the search earlier (#2723).
+        assert t0 + 20.0 - kept <= deadline <= t1 + 20.0

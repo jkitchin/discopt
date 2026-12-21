@@ -13,6 +13,7 @@ import logging
 import math
 import operator
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -415,6 +416,13 @@ class NonlinearBoundTighteningStats:
 # interval evaluation per defined-variable row) ran 67 s against a 10 s deadline,
 # because the first poll came after row 64. One row is the unit of overrun now.
 _DEADLINE_POLL_STRIDE = 1
+
+
+class _ScanAbandonedAtDeadline(Exception):
+    """A non-anytime whole-model scan reached its deadline (#2723).
+
+    Raised from inside the ``build`` of :func:`_cached_model_structure`, so the memo
+    stores nothing, and caught by the rule, which then concludes nothing."""
 
 
 def _cached_model_structure(model: Model, key: str, metadata, build):
@@ -1136,8 +1144,55 @@ def _flatten_sum(expr, scale: float, out: list[tuple[float, object]]) -> None:
         out.append((node_scale, node))
 
 
+def _quad_value_lower(a: float, b: float, x: float) -> float:
+    """A lower bound on the EXACT ``a*x^2 + b*x`` at the float ``x`` (#2740).
+
+    Evaluated in binary64 the value can sit far above the exact one when the two
+    terms cancel: at ``x = k = 268435459`` with ``b = -(k+3)``, ``a*x*x`` rounds up
+    by 7 and ``b*x`` down by 2, so ``k**2 - (k+3)*k = -3k`` came out ``-3k + 9``.
+    Under round-to-nearest (unit roundoff ``u = eps/2``) the two roundings of
+    ``(a*x)*x`` cost at most ``2u(1+u)|a x^2|``, ``b*x`` at most ``u|b x|`` and the
+    sum at most ``u(|a x^2| + |b x|)``: about ``1.5 eps (|a x^2| + |b x|)`` in all.
+    ``2 eps`` of that magnitude (plus a subnormal floor) is subtracted, so the
+    result is a valid lower bound whatever the cancellation, and no looser than it
+    must be: a row that misses by more than that is still proved infeasible.
+    """
+    if not math.isfinite(x):
+        # An open endpoint (or a nan bound): the exact limit, never ``0 * inf``. The
+        # square dominates when ``a != 0``; otherwise the linear term decides. A nan
+        # here (from ``0 * inf``) was dropped by ``min`` and read a ``-inf``
+        # minimum as a finite one.
+        if math.isnan(x):
+            return -math.inf
+        if a > 0.0:
+            return math.inf
+        if a < 0.0:
+            return -math.inf
+        return 0.0 if b == 0.0 else b * x
+    if x == 0.0:
+        return 0.0  # exact: both terms vanish
+    quad = a * x * x if a != 0.0 else 0.0
+    lin = b * x if b != 0.0 else 0.0
+    value = quad + lin
+    if math.isnan(value):
+        return -math.inf
+    if math.isinf(value):
+        # Overflow: a positive value is at least the largest float, a negative one
+        # unbounded below as far as this bound can say.
+        return sys.float_info.max if value > 0.0 else -math.inf
+    # Plus three subnormal units for an underflowed product.
+    return value - (2.0 * _FLOAT_EPS * (abs(quad) + abs(lin)) + 1.5e-323)
+
+
 def _min_univariate_quadratic(a: float, b: float, lb: float, ub: float) -> float:
-    """Return min of a*x^2 + b*x over [lb, ub] for a >= 0."""
+    """Return a lower bound on min of a*x^2 + b*x over [lb, ub] for a >= 0.
+
+    #2740: a rigorous one. The candidate values are evaluated in floating point
+    and each is widened downward by a bound on its own rounding error
+    (:func:`_quad_value_lower`): the callers prove infeasibility and tighten boxes
+    from this minimum, and a cancelled value rounded up by a few units declared a
+    feasible row (exact minimum -1, binary64 +8) infeasible.
+    """
     if a < -1e-12:
         raise ValueError("nonconvex univariate quadratic is not supported")
 
@@ -1152,12 +1207,16 @@ def _min_univariate_quadratic(a: float, b: float, lb: float, ub: float) -> float
             # be nan and ``min`` would then return the finite endpoint.
             if not (math.isfinite(lb) and math.isfinite(ub)):
                 return -math.inf
-            return min(a * lb * lb + b * lb, a * ub * ub + b * ub)
-        return min(b * lb, b * ub)
+            return min(_quad_value_lower(a, b, lb), _quad_value_lower(a, b, ub))
+        return min(_quad_value_lower(0.0, b, lb), _quad_value_lower(0.0, b, ub))
 
     x_star = -b / (2.0 * a)
     x_eval = min(max(x_star, lb), ub)
-    return min(a * lb * lb + b * lb, a * x_eval * x_eval + b * x_eval, a * ub * ub + b * ub)
+    return min(
+        _quad_value_lower(a, b, lb),
+        _quad_value_lower(a, b, x_eval),
+        _quad_value_lower(a, b, ub),
+    )
 
 
 # #1867: the integrality tolerance a solution is accepted at. An integer column's
@@ -3930,11 +3989,15 @@ class PeriodicVariableBoundRule(NonlinearBoundTighteningRule):
     # row uses it outside ``sin``/``cos``. A scan cut short at a deadline could miss
     # exactly the disqualifying row and shrink a variable that is genuinely used
     # elsewhere to one period — cutting feasible points. Under a budget this rule is
-    # therefore skipped whole; ``deadline`` is accepted and deliberately unused.
+    # therefore never *concludes* from a partial scan.
     row_scan_is_anytime = False
+    # #2723: it may *abstain* at the deadline instead: the box comes back unchanged
+    # and the cut-short scan is not cached, which is sound (it concludes nothing)
+    # and lets a later, budgeted call scan in full. Measured without it: 0.35 s
+    # past a role-2 deadline on ``watercontamination0202`` (10^5 rows, no sin/cos).
+    abstains_at_deadline = True
 
     def tighten(self, model, flat_lb, flat_ub, metadata, deadline=None):
-        del deadline  # see row_scan_is_anytime above: this scan must be complete
         lb = np.asarray(flat_lb, dtype=np.float64).copy()
         ub = np.asarray(flat_ub, dtype=np.float64).copy()
         # #1520: no except. The scan abstains by value (an unrecognized node or a
@@ -4004,7 +4067,12 @@ class PeriodicVariableBoundRule(NonlinearBoundTighteningRule):
             # contributes nothing new the second time.
             seen: set[int] = set()
             stack = [root]
+            n_visited = 0
             while stack and complete[0]:
+                n_visited += 1
+                if deadline is not None and not n_visited & 4095:
+                    if time.perf_counter() >= deadline:
+                        raise _ScanAbandonedAtDeadline
                 expr = stack.pop()
                 if id(expr) in seen:
                     continue
@@ -4017,7 +4085,9 @@ class PeriodicVariableBoundRule(NonlinearBoundTighteningRule):
             conclusion. Depends on the expression graph, never on the box."""
             if model._objective is not None:
                 walk(model._objective.expression)
-            for c in model._constraints:  # must be complete; see row_scan_is_anytime
+            for k, c in enumerate(model._constraints):  # complete; see row_scan_is_anytime
+                if deadline is not None and not k & 255 and time.perf_counter() >= deadline:
+                    raise _ScanAbandonedAtDeadline
                 body = getattr(c, "body", None)
                 if body is None:
                     # A non-algebraic row (disjunction, logical, SOS) may use a
@@ -4032,7 +4102,11 @@ class PeriodicVariableBoundRule(NonlinearBoundTighteningRule):
                 return None
             return frozenset(periodic - disqualified)
 
-        periodic_only = _cached_model_structure(model, "periodic_only", metadata, _scan)
+        try:
+            periodic_only = _cached_model_structure(model, "periodic_only", metadata, _scan)
+        except _ScanAbandonedAtDeadline:
+            # Raised through the memo, so nothing is cached for the cut-short scan.
+            return lb, ub
         if periodic_only is None:
             return lb, ub  # saw an unrecognized node -> change nothing
 
@@ -5155,7 +5229,10 @@ def tighten_nonlinear_bounds(
             rule_kwargs = {}
             if (
                 deadline is not None
-                and getattr(rule, "row_scan_is_anytime", False)
+                and (
+                    getattr(rule, "row_scan_is_anytime", False)
+                    or getattr(rule, "abstains_at_deadline", False)
+                )
                 and _rule_accepts_deadline(rule)
             ):
                 rule_kwargs["deadline"] = deadline

@@ -1797,6 +1797,7 @@ mod tests {
             selection: crate::bnb::pool::SelectionStrategy::BestFirst,
             branch_rule: crate::bnb::branching::BranchRule::Reliability,
             rel_gap_max_abs: false,
+            gap_obj_offset: 0.0,
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
