@@ -157,3 +157,78 @@ def test_flag_default_off(monkeypatch):
 
     monkeypatch.delenv("DISCOPT_HEUR_FIRST_UC_LP_RERUN", raising=False)
     assert S._heur_first_uc_lp_rerun_enabled() is False
+
+
+# ------------------------------------------------- DISCOPT_UNDERCOVER_FAST_COVER
+
+
+def _rows_of_cover_mip(monkeypatch):
+    import discopt.solvers.milp_simplex as ms
+
+    shapes = []
+    real = ms.solve_milp
+
+    def spy(c, **kw):
+        shapes.append(kw["A_ub"].shape)
+        return real(c, **kw)
+
+    monkeypatch.setattr(ms, "solve_milp", spy)
+    return shapes
+
+
+@pytest.mark.parametrize("flag", ["1", "0"])
+def test_fast_cover_builds_one_row_per_bilinear_clause(monkeypatch, flag):
+    from discopt._relax import undercover as uc
+
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_FAST_COVER", flag)
+    shapes = _rows_of_cover_mip(monkeypatch)
+    cl = uc.cover_requirements(_bilinear_chain())
+    cov = uc.compute_cover(cl, 4)
+    assert uc.cover_is_valid(cl, set(cov.columns)) and len(cov.columns) == 2
+    n_choice = sum(1 for c in cl if len(c) > 1)
+    assert n_choice == 4 and len(shapes) == 1
+    if flag == "1":
+        assert shapes[0] == (4, 4)  # one row per clause, one y per column, no z
+    else:
+        assert shapes[0] == (4 * 2 + 4, 4 + 4 * 2)  # z <= y per set, sum z >= 1
+
+
+def test_fast_cover_reuses_a_cover_per_model_and_off_does_not(monkeypatch):
+    from discopt._relax import undercover as uc
+
+    m = _bilinear_chain()
+    cl = uc.cover_requirements(m)
+    cost = np.ones(4)
+    for flag, expect in (("0", [False, False]), ("1", [False, True])):
+        monkeypatch.setenv("DISCOPT_UNDERCOVER_FAST_COVER", flag)
+        uc._COVER_CACHE.clear()
+        shapes = _rows_of_cover_mip(monkeypatch)
+        got = [
+            uc.cached_cover(m, cl, 4, free_cost=cost, substitute=False, time_limit=None)
+            for _ in range(2)
+        ]
+        assert [r for _, r in got] == expect
+        assert len(shapes) == expect.count(False)
+        assert got[0][0].columns == got[1][0].columns
+
+
+def test_fast_cover_a_cached_entry_that_is_no_cover_raises(monkeypatch):
+    from discopt._relax import undercover as uc
+
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_FAST_COVER", "1")
+    m = _bilinear_chain()
+    cl = uc.cover_requirements(m)
+    cost = np.ones(4)
+    uc._COVER_CACHE.clear()
+    cov, _ = uc.cached_cover(m, cl, 4, free_cost=cost, substitute=False, time_limit=None)
+    key = next(iter(uc._COVER_CACHE[m]))
+    uc._COVER_CACHE[m][key] = uc.Cover(frozenset(), cov.candidates, cov.status, cl)
+    with pytest.raises(RuntimeError, match="does not cover"):
+        uc.cached_cover(m, cl, 4, free_cost=cost, substitute=False, time_limit=None)
+
+
+def test_fast_cover_flag_default_off(monkeypatch):
+    from discopt._relax import undercover as uc
+
+    monkeypatch.delenv("DISCOPT_UNDERCOVER_FAST_COVER", raising=False)
+    assert uc.undercover_fast_cover_enabled() is False

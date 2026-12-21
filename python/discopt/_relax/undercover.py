@@ -44,6 +44,7 @@ import itertools
 import math
 import os
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -163,6 +164,74 @@ def _expression_requirements(expr: Expression, model: Model, out: list[Clause]) 
 #: is a short linear combination of others, as in a rotated cone written with
 #: ``y = (s - b) / 2``, ``z = (s + b) / 2``) needs a handful.
 _MAX_DEFINITION_TERMS = 8
+
+
+def undercover_fast_cover_enabled() -> bool:
+    """``DISCOPT_UNDERCOVER_FAST_COVER`` (#2770), read at call time. Default OFF
+    pending its section 5 panel (row in ``docs/dev/flag-retirement-audit.md``).
+
+    ON, two changes to the covering MIP, both for the time it takes:
+
+    * **Compact rows** (:func:`compute_cover`). A clause whose every set is one column
+      (a bilinear ``x_i x_j``: fix i or fix j) is one row ``sum_j y_j >= 1`` instead
+      of one continuous ``z`` and one row per set. The feasible covers and the LP's
+      projection onto ``y`` are the same; ties can break differently (7 of 117 covers
+      on the in-repo corpus plus #2492's 33 differ in their columns, none in size).
+      sjup2's MIP shrinks from 129,960 x 87,368 to 43,320 x 728 and from 4.7 s to
+      3.1 s; 117 covers take 4.8 s instead of 8.2 s in all.
+    * **One cover per model** (:func:`cached_cover`). A later call on the same model,
+      rows and fixed columns reuses a cover the MIP proved optimal, re-checked with
+      :func:`cover_is_valid` (a stale entry raises). Three solves of sjup2's MIP
+      returned the same 360 columns, so the reused cover is the one a new solve gives.
+
+    Measured (``performance-plan.md`` section 192.14): sjup2 at ``time_limit=30``, ON
+    with ``DISCOPT_HEUR_FIRST_UC_LP_RERUN``: LP-only undercover finds the point inside
+    its first ~4.8 s cap in 2 of 3 runs, against 0 of 9 with the full MIP (3.4-3.8 s
+    of that cap went to the MIP).
+    """
+    return os.environ.get("DISCOPT_UNDERCOVER_FAST_COVER", "0").strip().lower() in (
+        "1",
+        "on",
+        "true",
+    )
+
+
+#: ``model -> {(substitute, cost bytes, clause digest): Cover}``
+#: (:func:`undercover_fast_cover_enabled`). Weak: a cover dies with its model.
+_COVER_CACHE: "weakref.WeakKeyDictionary[Any, dict[tuple, Cover]]" = weakref.WeakKeyDictionary()
+
+
+def cached_cover(
+    model: Any,
+    clauses: list[Clause],
+    n: int,
+    *,
+    free_cost: np.ndarray,
+    substitute: bool,
+    time_limit: Optional[float],
+) -> tuple[Optional[Cover], bool]:
+    """:func:`compute_cover`, kept per model under
+    :func:`undercover_fast_cover_enabled`: ``(cover, reused)``. The key is the
+    model, whether its rows were substituted, the cost vector (which columns the box
+    fixes) and a digest of the clauses; a hit is re-checked with
+    :func:`cover_is_valid` against these clauses and raises if it is not a cover."""
+    if not undercover_fast_cover_enabled():
+        return compute_cover(clauses, n, free_cost=free_cost, time_limit=time_limit), False
+    key = (
+        substitute,
+        np.asarray(free_cost, dtype=np.float64).tobytes(),
+        hash(tuple(map(tuple, clauses))),
+    )
+    per_model = _COVER_CACHE.setdefault(model, {})
+    hit = per_model.get(key)
+    if hit is not None:
+        if not cover_is_valid(clauses, set(hit.columns)):
+            raise RuntimeError("undercover: a cached cover does not cover this call's clauses")
+        return hit, True
+    cov = compute_cover(clauses, n, free_cost=free_cost, time_limit=time_limit)
+    if cov is not None and (cov.status == "trivial" or cov.status.endswith("OPTIMAL")):
+        per_model[key] = cov
+    return cov, False
 
 
 def undercover_substitute_enabled() -> bool:
@@ -427,6 +496,8 @@ def compute_cover(
     from discopt.solvers import SolveStatus
     from discopt.solvers.milp_simplex import solve_milp
 
+    compact = undercover_fast_cover_enabled()
+
     forced: set[int] = set()
     choice: list[Clause] = []
     for cl in clauses:
@@ -452,6 +523,22 @@ def compute_cover(
     nz = 0
     r = 0
     for cl in choice:
+        # A clause whose every set is one column once the forced ones are out (a
+        # bilinear ``x_i x_j``: fix i or fix j) is ``sum_j y_j >= 1``: the z block
+        # below is that row lifted, with the same feasible y and the same LP
+        # projection onto y, and one z and one row per set more. On sjup2's 43,320
+        # such clauses it built 129,960 rows over 87,368 columns instead of 43,320
+        # over 728, and solved in 3.1 s instead of 4.7 s (#2770). Under
+        # ``DISCOPT_UNDERCOVER_FAST_COVER`` (:func:`undercover_fast_cover_enabled`).
+        singles = [s - forced for s in cl]
+        if compact and all(len(t) == 1 for t in singles):
+            for j in sorted(set().union(*singles)):
+                rows_r.append(r)
+                rows_c.append(pos[j])
+                rows_v.append(-1.0)
+            b.append(-1.0)
+            r += 1
+            continue
         zs = []
         for s in cl:
             rest = [j for j in s if j not in forced]
@@ -1318,7 +1405,9 @@ def run_undercover(
     cost = np.where(lb == ub, 0.0, 1.0)
     t_cov = time.perf_counter()
     try:
-        cov = compute_cover(clauses, n, free_cost=cost, time_limit=left())
+        cov, stats["cover_reused"] = cached_cover(
+            model, clauses, n, free_cost=cost, substitute=substitute, time_limit=left()
+        )
     except CoverTimeLimit as exc:
         # #2770: out of time, not inapplicable. Reported as ``declined``, the
         # heuristics-first phase's second pass never gave it more (sjup2: a 3.4-3.8 s
