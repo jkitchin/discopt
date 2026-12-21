@@ -1052,6 +1052,18 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "residual",
     ),
     (
+        # #2721: when that phase is not armed (no ``highspy``, or the phase opted out),
+        # ``DISCOPT_LP_NLP_BB_LATE_RESTART_GATE`` stops the lazy master's #2223
+        # restarts at the check-in where the armed phase would have fired, the first
+        # after 20% of ``time_limit``. A residual for the same reason as the trigger it
+        # mirrors: the alternative node trigger runs at 150-900 nodes/s across the
+        # population. Off
+        # under ``deterministic``, where restarts stay capped by count only.
+        "solvers/oa.py",
+        "if time.perf_counter() - t_start >= _HIGHS_PRIMAL_PHASE_TRIGGER_SHARE * gate_limit:",
+        "residual",
+    ),
+    (
         # #2470: the same phase's stop: the HiGHS lazy master is abandoned (no #1634
         # cross-solve) once its budget is spent. Off under ``deterministic``.
         "solvers/oa.py",
@@ -1479,8 +1491,12 @@ def test_residual_count_is_visible():
     # rows are count-capped; the share only stops an LP too slow to finish in time
     # (faclay), and under ``deterministic`` it gives way to the role-1 wall
     # (``_role2_deadline``); see its KNOWN entry.
-    assert len(residual) == 33, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 33). "
+    # 33 -> 34: the #2721 late-restart gate (``DISCOPT_LP_NLP_BB_LATE_RESTART_GATE``),
+    # the #2470 phase's trigger without the phase: it closes the lazy master's #2223
+    # restarts where the phase would have. Off under ``deterministic``; see its KNOWN
+    # entry.
+    assert len(residual) == 34, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 34). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

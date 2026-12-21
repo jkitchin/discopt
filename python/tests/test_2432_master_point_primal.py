@@ -323,8 +323,9 @@ def test_tree_after_the_phase_folds_vetoes_instead_of_restarting(monkeypatch):
     monkeypatch.setattr(oa, "_MASTER_PRIMAL_TRIGGER_NODES", 0)
     on = _route(_convex_layout_like(), monkeypatch, "1")
     assert _primal_stats(on)["triggered"] is True
-    # First tree: restarts as before (no hook); the tree after the phase: none.
-    assert allowed == [None, False]
+    # First tree: restarts allowed (#2721's late-restart gate, default ON without the
+    # HiGHS phase, opens the call with restarts allowed); the tree after the phase: none.
+    assert allowed == [True, False]
     assert on.status == "optimal"
 
 
