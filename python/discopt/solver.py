@@ -19650,7 +19650,7 @@ def _lp_dive_process_enabled() -> bool:
     alone, 3.8-4.8 s in the solve, section 175.1), and a cancelled dive thread runs
     its call in flight to the end, beside the search; a process is killed.
 
-    Measured (section 191): the dive alone does more in its own process (gastrans582
+    Measured (section 192): the dive alone does more in its own process (gastrans582
     cold17_95: 1520 OBBT LPs and 76 nodes, against 1219 and 23 as a thread). Points:
     on the 10 gastrans582 instances of #2595, 30 s, pooled over two panels, 21 of 40
     runs against 19 of 40 (within the run-to-run spread: the same thread code found 7

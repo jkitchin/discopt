@@ -738,7 +738,7 @@ def _assignment_obbt_enabled() -> bool:
     the assignment presolve, it only decides which assignments the dive's completion
     NLP is spent on, and the dive's points are verified on the declared model.
 
-    Why (performance-plan section 191.10): SCIP refutes gastrans582_freezing30_95's
+    Why (performance-plan section 192.10): SCIP refutes gastrans582_freezing30_95's
     assignments at the root, and with its root OBBT off needs 292 nodes. On the 43
     assignments the dive handed the refuter on six gastrans582 instances, the round
     (1.0-1.7 s) refuted all 40 that SCIP proves infeasible, against 35 without it
@@ -959,7 +959,7 @@ def _obbt_presolve_enabled() -> bool:
     10300 x 3100 in 0.17-0.21 s, probes 730 -> 469 and 783 -> 523 per round, the two
     rounds 4.2 + 5.8 s -> 2.2 + 3.4 s, the same boxes. Not solver math: the dive's boxes
     only steer a heuristic whose points are verified on the declared model. Graduated on
-    its CLAUDE.md section 5 panel (``performance-plan.md`` section 191.8,
+    its CLAUDE.md section 5 panel (``performance-plan.md`` section 192.8,
     ``docs/dev/flag-retirement-audit.md``).
     """
     return strict_flag("DISCOPT_LP_DIVE_OBBT_PRESOLVE")
@@ -1118,8 +1118,8 @@ def _obbt_round_reduced(
             m_lo = np.where(va > 0, va * r_lo, va * r_hi) + vb
             m_hi = np.where(va > 0, va * r_hi, va * r_lo) + vb
         # The same pad as the unreduced round, on the mapped value: the presolve's
-        # maps reproduce a column's extremes to a relative 1e-9 (section 191.8), well
-        # inside it. A larger pad here was enough to move the dive (191.8).
+        # maps reproduce a column's extremes to a relative 1e-9 (section 192.8), well
+        # inside it. A larger pad here was enough to move the dive (192.8).
         for vals, lower in ((m_lo, True), (m_hi, False)):
             ok = np.isfinite(vals)
             pad = _OBBT_MARGIN * (1.0 + np.abs(vals))
