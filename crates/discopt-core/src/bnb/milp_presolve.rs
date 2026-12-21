@@ -3937,6 +3937,59 @@ impl Work {
         (mn, mx)
     }
 
+    /// Whether `x_col = v` satisfies every alive row of `col` (with `fixed` substituted)
+    /// whatever the other columns are: the residual taken at its least favourable end,
+    /// with a margin bounding the floating-point error of the sums, so a `true` is a
+    /// proof and not a rounding artifact. Rows skipped by [`Self::col_range`] (noise
+    /// coefficients) are skipped here too: they gave `w` no bound either. (#2758)
+    fn worst_move_safe(&self, col: usize, v: f64, fixed: Option<(usize, f64)>) -> bool {
+        if !v.is_finite() {
+            return false;
+        }
+        for &r in &self.col_rows[col] {
+            if !self.row_alive[r] {
+                continue;
+            }
+            let Some(p) = self.rows[r].0.iter().position(|&k| k == col) else {
+                continue;
+            };
+            let a = self.rows[r].1[p];
+            if self.is_noise(r, a) {
+                continue;
+            }
+            let (rmin, rmax) = self.residual(r, col, fixed);
+            // Magnitude of every term entering the sums, for the round-off margin.
+            let mut mag = (a * v).abs();
+            for (&k, &b) in self.rows[r].0.iter().zip(&self.rows[r].1) {
+                if k == col {
+                    continue;
+                }
+                let (lk, uk) = match fixed {
+                    Some((f, x)) if f == k => (x, x),
+                    _ => (self.l[k], self.u[k]),
+                };
+                mag += (b * lk).abs().max((b * uk).abs());
+            }
+            let n = self.rows[r].0.len() as f64 + 2.0;
+            let eps = 4.0 * f64::EPSILON * n;
+            if self.up[r].is_finite() {
+                let Some(mx) = rmax else { return false };
+                let act = a * v + mx;
+                if act + eps * (mag + self.up[r].abs()) > self.up[r] {
+                    return false;
+                }
+            }
+            if self.lo[r].is_finite() {
+                let Some(mn) = rmin else { return false };
+                let act = a * v + mn;
+                if act - eps * (mag + self.lo[r].abs()) < self.lo[r] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Bounds on `x_col` from its rows with `fixed` substituted. `worst = false`: the
     /// implied range (every feasible point lies in it). `worst = true`: the range in
     /// which every row holds whatever the other columns are (residual taken at its
@@ -4488,10 +4541,18 @@ impl Work {
                         let (wl, wu) = self.col_range(j, Some((k, kstar)), true);
                         let w = if sj > 0.0 { wu } else { -wl };
                         // The value x_j can be raised to: for an integer column the
-                        // integer at or below it (rounding the other way would claim a
-                        // value the rows forbid).
+                        // integer at or below it, with no slack (#2758: `floor(w + 1e-6
+                        // (1 + |w|))` took `w = 1 - 2^-19` to 1, a value the row forbids,
+                        // and fixed away the optimum), and only if every row is proven to
+                        // hold there under its worst residual, so round-off in `w` cannot
+                        // claim a value the rows forbid.
                         let w = if self.is_int[j] && w.is_finite() {
-                            (w + INT_SLACK * (1.0 + w.abs())).floor()
+                            let v = w.floor();
+                            if self.worst_move_safe(j, sj * v, Some((k, kstar))) {
+                                v
+                            } else {
+                                -INF
+                            }
                         } else {
                             w
                         };
@@ -4507,8 +4568,14 @@ impl Work {
                     if sk * self.c[k] >= 0.0 {
                         let (wl, wu) = self.col_range(k, Some((j, jstar)), true);
                         let w = if sk > 0.0 { wl } else { -wu };
+                        // Mirror of the j side (#2758): no slack, and proven per row.
                         let w = if self.is_int[k] && w.is_finite() {
-                            (w - INT_SLACK * (1.0 + w.abs())).ceil()
+                            let v = w.ceil();
+                            if self.worst_move_safe(k, sk * v, Some((j, jstar))) {
+                                v
+                            } else {
+                                INF
+                            }
                         } else {
                             w
                         };
@@ -7946,6 +8013,46 @@ mod tests {
             w.u[1],
             w.stats
         );
+    }
+
+    /// #2758: `max 2j + k + 3t - 4z` over `A j + A k + t - z <= A`, all binary,
+    /// `A = 2^19`; the maximum is 3 at `(0, 0, 1, 0)`. `j` dominates `k`, and with `k`
+    /// at 0 the worst residual `max(t - z) = 1` caps the raise of `j` at `w = 1 - 2^-19`.
+    /// The old `floor(w + 1e-6 (1 + |w|)) = 1` fixed `j = 1`, which excludes the
+    /// optimum (row activity `A + 1`), and presolve then certified 2.
+    #[test]
+    fn dominated_pair_raise_of_an_integer_column_is_not_rounded_past_the_row() {
+        let a = (1u64 << 19) as f64;
+        let f = RowForm {
+            n: 4,
+            rows: vec![(vec![0, 1, 2, 3], vec![a, a, 1.0, -1.0])],
+            lo: vec![-INF],
+            up: vec![a],
+            c: vec![-2.0, -1.0, -3.0, 4.0],
+            l: vec![0.0; 4],
+            u: vec![1.0; 4],
+            is_int: vec![true; 4],
+        };
+        let opt = [0.0, 0.0, 1.0, 0.0];
+        assert!(row_form_feasible(&f, &opt, 1e-12), "the optimum must be feasible");
+        let mut w = Work::new(&f, 1e-9);
+        w.dominated_pairs();
+        assert!(!w.infeasible);
+        for (c, &x) in opt.iter().enumerate() {
+            assert!(
+                w.l[c] <= x && x <= w.u[c],
+                "dominated_pairs cut the optimum: x{c} = {x} outside [{}, {}] ({:?})",
+                w.l[c],
+                w.u[c],
+                w.stats
+            );
+        }
+        // The whole presolve: whatever it reduces, the optimum -3 must stay reachable.
+        let p = presolve(&f, 1e-9, 20);
+        assert!(!p.infeasible);
+        if p.form.n == 0 {
+            assert_eq!(p.offset, -3.0, "presolve settled at {} ({:?})", p.offset, p.stats);
+        }
     }
 
     /// The exchange span is computed lazily (`DomSpan`), but a pair whose rows all match
