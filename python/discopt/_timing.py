@@ -25,9 +25,11 @@ independent ways, both measured:
 The model here instead measures at **FFI boundaries**, never around phases:
 
 * ``rust`` and ``python`` are disjoint and partition the wall clock —
-  native Rust (the discopt core *and* POUNCE) versus interpreted Python.
-* ``jax`` and ``pounce`` are diagnostic **subsets**: ``jax <= python`` because
-  JAX time is Python time, and ``pounce <= rust`` because POUNCE is Rust.
+  native code (the discopt core, POUNCE and HiGHS) versus interpreted Python.
+  The ``rust`` name predates HiGHS becoming a default engine; it means native.
+* ``jax``, ``pounce`` and ``highs`` are diagnostic **subsets**: ``jax <= python``
+  because JAX time is Python time, ``pounce <= rust`` because POUNCE is Rust, and
+  ``highs <= rust`` because HiGHS is native C++ (#2766).
 
 Usage
 =====
@@ -72,8 +74,10 @@ _T = TypeVar("_T")
 INTERPRETED_MARKER = "_discopt_interpreted"
 
 #: Boundary buckets. ``rust`` and ``python`` partition the wall clock; ``pounce``
-#: is a subset of ``rust`` and ``jax`` is a subset of ``python``.
-BUCKETS = ("rust", "pounce", "jax")
+#: and ``highs`` are subsets of ``rust`` (native) and ``jax`` is a subset of
+#: ``python``. Each bucket holds self time, so the native total is
+#: ``rust + pounce + highs``.
+BUCKETS = ("rust", "pounce", "jax", "highs")
 
 _state = threading.local()
 

@@ -41,6 +41,8 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
+from discopt._optional_highs import run_highs
+
 logger = logging.getLogger(__name__)
 
 _INF = 1e20
@@ -354,7 +356,7 @@ class _NodeLP:
         # an offset from the current total. A node LP solves in 0.04-0.13 s warm or
         # cold on gastrans; a stalled one is capped rather than allowed the rest.
         h.setOptionValue("time_limit", h.getRunTime() + min(float(left), _NODE_LP_CAP))
-        h.run()
+        run_highs(h)  # #2766: charged to the ``highs`` timing bucket
         st = h.getModelStatus()
         if st == hs.HighsModelStatus.kInfeasible:
             return "infeasible", None, None
@@ -918,7 +920,7 @@ def obbt_round(
             # ``time_limit = left`` every probe after this thread's total passed
             # ``left`` ended at once and was skipped.
             h.setOptionValue("time_limit", h.getRunTime() + float(left))
-            h.run()
+            run_highs(h)  # #2766
             counts[k] += 1
             st = h.getModelStatus()
             if st == hs.HighsModelStatus.kInfeasible:

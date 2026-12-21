@@ -20267,9 +20267,12 @@ def _stamp_layer_timing(fn: _F) -> _F:
         # on a multi-solve call, which is the right way to be wrong here: a bucket
         # that quietly exceeds its own wall is the class of nonsense this whole
         # change exists to remove.
-        native = min(spent["rust"] + spent["pounce"], wall)
+        native = min(spent["rust"] + spent["pounce"] + spent["highs"], wall)
         result.rust_time = native
         result.pounce_time = min(spent["pounce"], native)
+        # #2766: HiGHS is native C++, so its time is part of ``rust_time`` (all
+        # native code) and reported on its own as a subset, like POUNCE.
+        result.highs_time = min(spent["highs"], native - result.pounce_time)
         # Everything that is not native Rust is interpreted Python.
         result.python_time = max(0.0, wall - native)
         result.jax_time = min(spent["jax"], result.python_time)
