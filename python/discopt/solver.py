@@ -5647,6 +5647,20 @@ def _try_native_spatial_kernel(
     # probe call; the callbacks and the returned point are mapped back by
     # ``_kernel_presolve_main``.
     _main_spec = spec
+    # #2773: an exact emptiness proof for undecided nodes whose integers are all
+    # fixed. The kernel hands it a box over every column of the spec it runs; the
+    # first ``n_orig`` of the ORIGINAL spec are ``model``'s own (the pricer's
+    # ``x_orig``). ``_kernel_presolve_main`` maps a compacted box back first.
+    _box_prover = None
+    if n_orig == sum(int(v.size) for v in model._variables):
+        from discopt.validation.exact import BoxProver
+
+        _box_prover = BoxProver(model)
+
+        def _box_proof(lo, hi, _p=_box_prover, _n=n_orig):
+            return bool(_p(np.asarray(lo)[:_n], np.asarray(hi)[:_n]))
+
+        solve_kwargs["box_proof"] = _timing.as_interpreted(_box_proof)
     _presolve_expand = None
     if _tuning().kernel_presolve:
         _main_spec, _presolve_expand = _kernel_presolve_main(
@@ -5661,9 +5675,14 @@ def _try_native_spatial_kernel(
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
         res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
+    solve_kwargs.pop("box_proof", None)
     _native_rust_s += time.perf_counter() - _t_phase
     if res is None:
         return None  # model outside the covered subset -> Python path
+    if _box_prover is not None:
+        res["n_box_proof_calls"] = _box_prover.calls
+        res["n_box_proof_empty"] = _box_prover.proved
+        res["box_proof_seconds"] = _box_prover.spent_s
     if _presolve_expand is not None:
         res["incumbent_x"] = _presolve_expand(res)
     res.update(meta)
@@ -16836,6 +16855,14 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict, deadline: Optional[flo
             return got
 
         solve_kwargs["lns_hook"] = _timing.as_interpreted(_lns)
+    box_proof = solve_kwargs.get("box_proof")
+    if box_proof is not None:
+        expand_box = info["expand_box"]
+
+        def _box(lo, hi):
+            return box_proof(*expand_box(lo, hi))
+
+        solve_kwargs["box_proof"] = _timing.as_interpreted(_box)
 
     def _expand_result(res):
         x = res.get("incumbent_x")

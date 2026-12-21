@@ -2467,6 +2467,28 @@ def _assignment_proven_infeasible(
     return bool(violations.size and float(np.max(violations)) > tol)
 
 
+def _assignment_exactly_infeasible(model, decomp, x_master) -> bool:
+    """Whether the master point's integer assignment is PROVED infeasible for
+    ``model`` by exact rational interval arithmetic (#2773), on the model's own
+    bounds with the integer columns fixed at their rounding. ``False`` when the
+    layouts disagree or no row is rational enough to decide it -- never a guess.
+    """
+    from discopt.validation.exact import assignment_proven_infeasible
+
+    if decomp.model is not None and decomp.model is not model:
+        return False
+    n = int(decomp.n_vars)
+    x = np.asarray(x_master, dtype=np.float64).reshape(-1)
+    is_int = np.asarray(decomp.integrality, dtype=bool).reshape(-1)
+    lb = np.asarray(decomp.lb, dtype=np.float64).reshape(-1)
+    ub = np.asarray(decomp.ub, dtype=np.float64).reshape(-1)
+    if x.size < n or is_int.size != n or lb.size != n or ub.size != n:
+        return False
+    if sum(int(v.size) for v in model._variables) != n:
+        return False
+    return assignment_proven_infeasible(model, x[:n], lb, ub, is_int)
+
+
 def _fixed_subproblem_rigorously_infeasible(
     evaluator,
     lb,
@@ -8227,6 +8249,8 @@ def solve_lp_nlp_bb(
     #: anti-vacuity counter for the flag (§6): zero means it never fired, which is
     #: not the same as "there was nothing to exclude".
     proven_infeasible_count = [0]
+    #: Of those, the ones proved by exact rational interval arithmetic (#2773).
+    exact_infeasible_count = [0]
     decomp = _decompose_model(model)
     integer_binary_expansion = _build_integer_binary_expansion(
         decomp,
@@ -9077,6 +9101,17 @@ def solve_lp_nlp_bb(
             proven_infeasible = _oa_infeasible_nogood and _assignment_proven_infeasible(
                 fixed_attempt, evaluator, decomp.oa_constraint_mask
             )
+            # #2773: an EXACT proof needs no flag. §25.7 rejected the no-good because
+            # a local NLP verdict is not a proof; an exact rational interval
+            # enclosure of a row over the fixed-integer box that misses the row's
+            # feasible side is one (`assignment_proven_infeasible`). Measured on
+            # #2773's `x**2 <= 8192 (1 - b)`: at `b = 1` the master LP holds
+            # `b = 1 - 4.7e-10` under its tolerance, the cut at the fixed NLP's exit
+            # point never separates it, and the solve ran to its time limit once the
+            # verifier stopped accepting the `b = 1` point.
+            if not proven_infeasible and _assignment_exactly_infeasible(model, decomp, x_master):
+                proven_infeasible = True
+                exact_infeasible_count[0] += 1
             if proven_infeasible:
                 proven_infeasible_count[0] += 1
             if (add_no_good_cuts or proven_infeasible) and (
@@ -9855,6 +9890,7 @@ def solve_lp_nlp_bb(
             # excluded by a no-good cut. Zero means the mechanism never fired --
             # not that there was nothing to exclude (CLAUDE.md §6).
             "proven_infeasible_assignments": int(proven_infeasible_count[0]),
+            "exact_infeasible_assignments": int(exact_infeasible_count[0]),
             # #2013: what the extremal support-point probe did; ``None`` when the
             # flag is off, so "0 points" and "did not run" stay distinguishable.
             "support_cuts": (None if support_report is None else support_report.as_dict()),

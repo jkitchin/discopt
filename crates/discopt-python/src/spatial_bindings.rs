@@ -35,8 +35,8 @@ use discopt_core::bnb::spatial_kernel::{
 };
 use discopt_core::bnb::spatial_propagate::propagate_spec_fixpoint;
 use discopt_core::bnb::spatial_tree::{
-    solve_spatial_tree_lns, spatial_branch_pick, IncumbentPrice, IncumbentValueFn, LnsHook,
-    LnsHookCall, NodeObservation, NodeObserver, PrimalHook, SpatialTreeConfig, TreeStatus,
+    solve_spatial_tree_proved, spatial_branch_pick, BoxProofFn, IncumbentPrice, IncumbentValueFn,
+    LnsHook, LnsHookCall, NodeObservation, NodeObserver, PrimalHook, SpatialTreeConfig, TreeStatus,
 };
 use discopt_core::lp::simplex::LpStatus;
 use discopt_core::lp::simplex::SimplexOptions;
@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
     dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
     uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
-    lns_hook=None, lns_hook_every=0,
+    lns_hook=None, lns_hook_every=0, box_proof=None,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -189,6 +189,10 @@ pub fn solve_spatial_tree_py<'py>(
     // (`SpatialTreeConfig::lns_hook_every`; 0 = never).
     lns_hook: Option<PyObject>,
     lns_hook_every: usize,
+    // #2773: `box_proof(lo, hi) -> bool` over every spec column, asked at an
+    // undecided node with every integer column fixed; `True` only on an exact proof
+    // that no model point lies in the box (`BoxProofFn`).
+    box_proof: Option<PyObject>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut spec = build_spec(
         n_cols,
@@ -398,6 +402,7 @@ pub fn solve_spatial_tree_py<'py>(
     let mut observer_err: Option<PyErr> = None;
     // #2441 item 7: the LNS hook; same GIL and first-error rule as the primal hook.
     let mut lns_err: Option<PyErr> = None;
+    let mut proof_err: Option<PyErr> = None;
     // Release the GIL for the (potentially long) solve.
     let res = py.allow_threads(|| {
         let mut call = |x: &[f64], inc: Option<f64>| -> Option<(f64, Vec<f64>)> {
@@ -561,9 +566,36 @@ pub fn solve_spatial_tree_py<'py>(
         } else {
             None
         };
-        solve_spatial_tree_lns(&spec, &cfg, &opts, hook, value_fn, observer, lns)
+        let mut proof_call = |lo: &[f64], hi: &[f64]| -> bool {
+            if proof_err.is_some() {
+                return false;
+            }
+            let Some(cb) = box_proof.as_ref() else {
+                return false;
+            };
+            Python::with_gil(|py| {
+                let l = PyArray1::from_slice(py, lo);
+                let h = PyArray1::from_slice(py, hi);
+                match cb.call1(py, (l, h)).and_then(|r| r.extract::<bool>(py)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        proof_err = Some(e);
+                        false
+                    }
+                }
+            })
+        };
+        let proof: Option<&mut BoxProofFn<'_>> = if box_proof.is_some() {
+            Some(&mut proof_call)
+        } else {
+            None
+        };
+        solve_spatial_tree_proved(&spec, &cfg, &opts, hook, value_fn, observer, lns, proof)
     });
     if let Some(e) = lns_err {
+        return Err(e);
+    }
+    if let Some(e) = proof_err {
         return Err(e);
     }
     if let Some(e) = hook_err {

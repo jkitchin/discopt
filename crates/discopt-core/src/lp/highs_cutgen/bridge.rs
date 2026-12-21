@@ -224,7 +224,11 @@ impl<'a> View<'a> {
                 let c = c as usize;
                 act += v * colval[c];
                 maxabs[i] = maxabs[i].max(v.abs());
-                integral = integral && r.is_int[c] && (v - v.round()).abs() <= EPSILON;
+                // #2775: exactly integral coefficients only. HiGHS's
+                // `small_matrix_value` tolerance lets the error grow with the column
+                // value (`(1 + 2^-30) z` at `z = 8192` is `7.6e-6` off), and the
+                // rounded sides below would then cut a feasible point.
+                integral = integral && r.is_int[c] && v == v.round();
                 let (cl, cu) = (lo_bound(r.l[c]), up_bound(r.u[c]));
                 let (lo, hi) = if v > 0.0 {
                     (v * cl, v * cu)
