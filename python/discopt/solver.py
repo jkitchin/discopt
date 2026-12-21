@@ -19625,6 +19625,117 @@ class _ConcurrentLpDive:
         return x, float(vr.objective), "lp_dive"
 
 
+def _lp_dive_worker_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_WORKER`` (#2770), read when a concurrent dive starts.
+    ON: the dive that runs beside the heuristics-first phase runs in a child process
+    (:class:`_ProcessLpDive`) instead of a thread of the solve's own process
+    (:class:`_ConcurrentLpDive`), which stays the fallback where the child cannot
+    start (under :data:`discopt._heur_worker.MIN_CORES` cores, a model that does not
+    pickle).
+
+    The cost it removes is the one :func:`_lp_dive_gil_handoff_enabled` leaves: two
+    Python-bound threads in one process. The phase's NLPs evaluate through Python
+    callbacks, so each evaluation needs the GIL the dive's thread also holds
+    (``performance-plan.md`` section 183: deb8's start NLP 2.9 s alone, 4.05 s beside
+    the dive at the short switch interval). The dive needs no Rust repr of a
+    ``from_nl`` model: on nuclear14b a pickled model's dive ran the same 287 OBBT
+    LPs, 9 nodes and 1 completion as the original's.
+
+    Default OFF: its section 5 panel (``performance-plan.md`` section 189) is cert-clean
+    and gains sjup2 (a point 3/3 vs 0/3), but loses gastrans582_mild10's certification
+    (0/9 runs ON, 6/12 OFF). That point is ``oa_rounding``'s, whose wall-capped MILP
+    finds a completable assignment more often when the thread dive slows the phase; a
+    solve with no dive at all certifies it 1/5. Row in
+    ``docs/dev/flag-retirement-audit.md``, with what would change the default."""
+    return os.environ.get("DISCOPT_LP_DIVE_WORKER", "0").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+class _ProcessLpDive:
+    """The concurrent LP dive in a child process (:func:`_lp_dive_worker_enabled`),
+    with :class:`_ConcurrentLpDive`'s interface.
+
+    The child (``python -m discopt._heur_worker``) gets a pickle of the model and
+    runs :func:`_lp_dive_scoped` with the same settings as the thread does; its point
+    is verified here on the declared model. ``cancel`` kills the child. Use
+    :meth:`launch`, which returns ``None`` when no child can start."""
+
+    def __init__(self, model: Model, worker: Any, budget: float, t0: float) -> None:
+        self.model = model
+        self.worker = worker
+        self.t0 = t0
+        self.deadline = t0 + budget
+        self._ledger = _heuristic_ledger.current()
+        self._recorded = False
+
+    @classmethod
+    def launch(cls, model: Model, budget: float) -> Optional["_ProcessLpDive"]:
+        from discopt._heur_worker import DiveWorker
+        from discopt.solver_tuning import current as _current_tuning
+
+        t0 = time.perf_counter()
+        wall = time.time() + budget
+        worker = DiveWorker.launch_dive(
+            model, wall, _current_tuning(), _LP_DIVE_CONCURRENT_THREADS, _LP_DIVE_CONCURRENT_KW
+        )
+        LP_DIVE_STATS["worker_started" if worker is not None else "worker_declined"] += 1
+        if worker is None:
+            return None
+        return cls(model, worker, budget, t0)
+
+    def _record(self, found: bool) -> None:
+        if self._recorded or self._ledger is None:
+            return
+        self._recorded = True
+        self._ledger.record_call("lp_dive", time.perf_counter() - self.t0)
+        if found:
+            self._ledger.record_counts("lp_dive", found=1)
+
+    def cancel(self) -> None:
+        self.worker.kill()
+        self._record(False)
+
+    def result(self, deadline: Optional[float] = None) -> Optional[tuple[np.ndarray, float, str]]:
+        """As :meth:`_ConcurrentLpDive.result`. The child stops itself at its own
+        deadline; it gets a short grace past it to send its answer."""
+        until = self.deadline + 1.0 if deadline is None else min(deadline, self.deadline + 1.0)
+        got = self.worker.wait(until)
+        if not self.worker.done.is_set():
+            self.cancel()
+            LP_DIVE_STATS["stopped_early"] += 1
+            logger.info(
+                "lp_dive (#2770): worker stopped at %.2f s of its %.2f s",
+                time.perf_counter() - self.t0,
+                self.deadline - self.t0,
+            )
+            return None
+        logger.info(
+            "lp_dive (#2770): worker answered in %.2f s of %.2f s (%s)",
+            time.perf_counter() - self.t0,
+            self.deadline - self.t0,
+            self.worker.error or self.worker.info,
+        )
+        self.worker.kill()
+        self._record(got is not None)
+        if got is None:
+            return None
+        from discopt.validation.feasibility import verify_point
+
+        x = np.asarray(got[0], dtype=np.float64)
+        vr = verify_point(self.model, x, with_objective=True)
+        if not vr.ok or vr.objective is None:
+            logger.warning(
+                "lp_dive (#2770): the worker's point failed verify_point on the model (%s)",
+                getattr(vr, "reason", vr),
+            )
+            return None
+        return x, float(vr.objective), "lp_dive"
+
+
 #: Probe counters of the concurrent dive (#2668): ``stopped_early`` counts dives the
 #: solve stopped waiting for at :func:`_lp_dive_wait_deadline`.
 LP_DIVE_STATS: collections.Counter = collections.Counter()
@@ -19654,8 +19765,9 @@ def _lp_dive_wait_deadline(
 
 def _start_concurrent_lp_dive(
     model: Model, time_limit: float, t_solve0: float
-) -> Optional[_ConcurrentLpDive]:
-    """A :class:`_ConcurrentLpDive` when the LP dive runs, runs beside the phase
+) -> Optional[Union[_ConcurrentLpDive, "_ProcessLpDive"]]:
+    """A :class:`_ConcurrentLpDive` (or, under :func:`_lp_dive_worker_enabled`, a
+    :class:`_ProcessLpDive`) when the LP dive runs, runs beside the phase
     (:func:`_lp_dive_concurrent_enabled`), the model has integer columns and a
     finite limit leaves it over a second; else ``None`` (the caller then runs
     :func:`_lp_dive_point` after the phase, which re-checks the same gates). A model
@@ -19675,6 +19787,10 @@ def _start_concurrent_lp_dive(
     budget = float(t_solve0) + window - time.perf_counter()
     if not np.isfinite(budget) or budget <= 1.0:
         return None
+    if _lp_dive_worker_enabled():
+        proc = _ProcessLpDive.launch(model, budget)
+        if proc is not None:
+            return proc  # type: ignore[return-value]
     return _ConcurrentLpDive(model, budget)
 
 

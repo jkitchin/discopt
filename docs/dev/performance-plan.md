@@ -25486,3 +25486,109 @@ basis) does not have. Not done here.
 What is left on gas11 is that phase 1 and the exact rational check of a larger ray
 (support 114 against HiGHS's 15; 3.9 ms against 0.4 ms in `_exact_ray`). Both are below
 the run-to-run spread of the panel's metric.
+
+## 189. #2770: the concurrent LP dive in a worker process; lead 4 on nuclear25a and crudeoil_li05 (2026-12-21)
+
+### 189.1 Where the no-point instances stand at low load
+
+Main at `8efddeb`, each of #2770's 10 no-point instances traced in one 30 s solve (load
+1.1-2.5, a 4-core container), every phase heuristic's start, cap, wall and outcome logged:
+
+- `locks` ran to its 3.6 s cap with no point on 7 of the 10 (sjup2, both nd_netgen,
+  nuclear14b, nuclear25a, pedigree_ex1058, transswitch0039r). Standalone at 15 s, it found
+  transswitch0039r in 3.05 s and sjup2 in 15.06 s (its sub-NLP's first row-feasible
+  iterate), and nd_netgen-2000-3-4 / 3000-1-1 not at all (sub-NLP `TIME_LIMIT`). Its fixing
+  loop is cheap (0.03-0.06 s, 7.4 s on nuclear25a). The time goes to the completion NLP.
+- At load <= 2, OFF already finds transswitch0039r, waterno2_18 and nd_netgen-2000-3-4 in
+  3 of 3 runs (A/B below). The issue's table was taken at load up to 6.5.
+
+### 189.2 Hypothesis and entry experiment
+
+Section 183.4 left two Python-bound threads in one process, the phase and the dive, with
+no switch interval that removes the cost. Hypothesis: a dive in its own process gives
+the phase its single-thread speed back, and transswitch0039r's `locks` (3.05 s alone, a
+3.6 s cap) then fits. Kill criterion, from #2770: transswitch0039r and nuclear14b still
+find no point with the dive out of process.
+
+The obstacle #2770 named, a `from_nl` model needing its Rust repr in the child, does not
+exist: `lp_dive` on a pickled nuclear14b (`_DetachedNlRepr` in place of the repr) ran 287
+OBBT LPs, 9 nodes and 1 completion, the same as the original model.
+
+Entry: both kill-criterion instances found a point ON, transswitch0039r by `locks` in
+3.05 s (its standalone time), nuclear14b by the dive. Not killed.
+
+### 189.3 Change: `DISCOPT_LP_DIVE_WORKER` (default OFF)
+
+`_heur_worker.py` takes a job `kind`: `start` (the shared start, as before) or `lp_dive`
+(`solver._lp_dive_scoped` with the thread's settings). `DiveWorker` is the parent side,
+and `solver._ProcessLpDive` has `_ConcurrentLpDive`'s interface (`cancel`, `result`,
+`deadline`). `_start_concurrent_lp_dive` returns it when the flag is on and a child
+starts. Otherwise, or under 3 cores, or for a model that does not pickle, it returns the
+thread as before. The child's point is verified on the declared model in the parent.
+The child boots in 0.03 s on gastrans582.
+
+### 189.4 Measurements
+
+A/B, the 10 instances, 30 s, 3 reps per arm, interleaved, one solve at a time, load <= 2
+(`flag_onoff_corpus_panel.py --reps 3 --jobs 1 --max-load 2`):
+
+| instance | OFF | ON |
+|---|---|---|
+| sjup2 | 0/3 | **3/3** |
+| crudeoil_li05 | 0/3 | 1/3 |
+| nuclear14b | 1/3 | 1/3 |
+| transswitch0039r, waterno2_18, nd_netgen-2000-3-4 | 3/3 | 3/3 |
+| nd_netgen-3000-1-1, nuclear25a, pedigree_ex1058, pooling_sppc3tp | 0/3 | 0/3 |
+
+Panel (107 instances: corpus plus #2492's 33, 30 s, 2 jobs, load 1-3.7): 0 errors, 187
+incumbent checks, no incorrect objective or bound. Certified 61 -> 62 (+gastrans582_cold13,
++gastrans582_warm31, -gastrans582_mild10). Points 92 -> 95 (+sjup2, +nd_netgen-3000-1-1,
++cold13, +warm31, -mild10). Both-certified wall ratio ON/OFF 1.012 (sd of log 0.147); total
+wall 1562 vs 1566 s; nodes identical on 57 of 60 (cvxnonsep_nsig30/psig30, tspn08: known
+spread). The absolute 1e-5 check flags the same incumbents in both arms: gams02 row 864
+and nd_netgen-2000-2-5-a-a, as in sections 182-183, and nd_netgen-2000-3-4, whose
+undercover point passes `verify_point` and fails the absolute check by 1.2 on a row of the
+same class.
+
+Recheck, 3 reps per arm at load <= 2: warm31 3/3 both; cold13 2/4 both, counting the panel;
+nd_netgen-3000-1-1 0/3 both (its panel gain was spread). **mild10 certified 0/9 ON vs
+6/12 OFF**, counting the panel, the recheck and traced solves.
+
+### 189.5 Why mild10 is lost
+
+mild10's point is `oa_rounding`'s, in the phase's second pass. Its round-0 MILP returns
+the incumbent it holds at a `0.4 * left` wall cap (3-5 s). On most assignments the
+completion NLP ends POUNCE `ERROR`. Measured on `oa_rounding` alone, from the relaxation,
+15 s, after the dive had run 2 s:
+
+| beside | found |
+|---|---|
+| nothing | 0/5 |
+| the thread dive | 2/5 |
+| the child dive | 0/2 |
+
+Whole solves with no dive at all (`DISCOPT_HEUR_LP_DIVE=off`) certified 1/5. A child dive
+with 2 OBBT threads instead of 3 certified 1/4. So OFF wins mild10 because the thread
+slows the phase and the MILP's incumbent at its cap changes. This is a timing artifact,
+not a mechanism the worker breaks. It is still a certification regression, so bar 1 is
+not met and the flag stays OFF. The robust fix is gastrans582's completion-NLP `ERROR`,
+which #2770 leaves to #2595. Once that lands, rerun this panel.
+
+### 189.6 Lead 4 of #2492 (work item 3): the integer choice, not the NLP
+
+SCIP 10 (`pyscipopt` 6.3, `limits/solutions=1`) on nuclear25a and crudeoil_li05. Each
+SCIP point passes discopt's `verify_point`. Its integers fixed, discopt's `subnlp` with a
+15 s cap:
+
+| start (continuous part) | nuclear25a | crudeoil_li05 |
+|---|---|---|
+| SCIP's | found, 0.24 s | found, 5.90 s |
+| discopt's relaxation start | found, 0.16 s | found, 0.45 s |
+| clipped midpoint | found, 0.33 s | found, 1.26 s |
+| discopt's relaxation, its own rounding | not found | not found |
+
+On both, the NLP completes SCIP's assignment from any start. What is wrong is the integer
+assignment: rounding discopt's relaxation start differs from SCIP's in 48 of 650 integers
+(nuclear25a) and 22 of 132 (crudeoil_li05). crudeoil_li05's relaxation also returns an
+iterate after 30 s. The next step for these two is where SCIP's assignment comes from
+(#2492 names `subnlp` as SCIP's finder, which fixes the integers of an LP-feasible point).
