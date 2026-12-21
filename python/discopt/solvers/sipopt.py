@@ -334,7 +334,7 @@ def pounce_sensitivity(
             # ``jnp.linalg.solve``, which does not raise on a singular one: it
             # returns inf/nan or garbage. Refuse a degenerate point up front (#1749).
             kkt = _kkt_matrix(model, n, m_cons, x_star, lambda_star, active, at_bound)
-            if np.linalg.matrix_rank(kkt) < kkt.shape[0]:
+            if _equilibrated_rank(kkt) < kkt.shape[0]:
                 raise DegenerateSensitivityError(
                     "order=2 sensitivity is not available at a degenerate KKT point "
                     "(the active-set KKT matrix is singular: more constraints are "
@@ -400,6 +400,36 @@ def _kkt_matrix(model, n, m_cons, x_star, lambda_star, active, at_bound):
         ]
     )
     return np.vstack([top, bottom])
+
+
+#: Ruiz sweeps for :func:`_equilibrated_rank`; each one halves the log-distance of
+#: every row and column inf-norm from 1, so 30 sweeps bring a 1e16 spread to ~1.
+_RUIZ_SWEEPS = 30
+
+
+def _equilibrated_rank(kkt: np.ndarray) -> int:
+    """Numerical rank of the KKT matrix, independent of variable/constraint units.
+
+    The rank of ``D_r K D_c`` equals that of ``K`` for any positive diagonal
+    scalings, but ``numpy.linalg.matrix_rank`` cuts at ``n·eps`` relative to the
+    largest singular value, so on the raw matrix the decision depends on units: a
+    well-posed model with one variable in units 1e8 off has a Hessian spread of
+    1e16 and was refused as a degenerate KKT point (#2741). Ruiz equilibration
+    (two-sided, every row and column inf-norm driven to 1) removes that spread
+    before the rank is taken. A row or column that is exactly zero -- the
+    vanishing equality of a degenerate vertex (#1749) -- keeps scale 1 and stays
+    zero, so a genuinely singular matrix is still reported singular.
+    """
+    A = np.array(kkt, dtype=np.float64, copy=True)
+    if A.size == 0:
+        return 0
+    for _ in range(_RUIZ_SWEEPS):
+        r = np.max(np.abs(A), axis=1)
+        c = np.max(np.abs(A), axis=0)
+        r = np.where(r > 0.0, np.sqrt(r), 1.0)
+        c = np.where(c > 0.0, np.sqrt(c), 1.0)
+        A = A / r[:, None] / c[None, :]
+    return int(np.linalg.matrix_rank(A))
 
 
 #: Relative singular-value cutoff for the rank of a singular KKT matrix, and the
