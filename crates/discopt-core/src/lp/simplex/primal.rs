@@ -1848,8 +1848,10 @@ fn drive_out_monotone_enabled() -> bool {
 /// `DISCOPT_HEUR_SKIP_DRIVE_OUT` (read once; default ON, `=0` opts out, garbage
 /// refused): inside `ExactFarkasNotNeeded`, an uncertified infeasible verdict returns
 /// `Numerical` as is: in phase 1 without the C-39 drive-out (see its call), in the dual
-/// simplex without the cold primal re-solve. Only heuristic LPs enter that scope, so it
-/// changes which points a heuristic finds, never a bound.
+/// simplex without the cold primal re-solve. Only heuristic LPs and the LP presolve's
+/// reduced LP (#2722) enter that scope, and both read every non-`Optimal` status as "no
+/// answer", so it changes which points a heuristic finds and when presolve declines,
+/// never a bound.
 pub(super) fn heur_skip_drive_out_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();

@@ -4430,6 +4430,18 @@ def stack(arrays: Sequence, axis: int = 0) -> np.ndarray:
     return np.stack(parts, axis=axis)
 
 
+def _is_linear_model(model: "Model") -> bool:
+    """Whether ``model`` is an LP or MILP, for the no-bound diagnostic (#2750).
+
+    :func:`~discopt._relax.problem_classifier.classify_problem` is memoised and
+    answers NLP/MINLP (never LP/MILP) when it cannot analyse a model, so a model
+    it cannot read keeps the generic diagnostic.
+    """
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+    return classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP)
+
+
 def _objective_poles_or_none(model: "Model") -> list:
     """Objective poles for the no-bound diagnostic (#1493); ``[]`` when none.
 
@@ -13908,6 +13920,34 @@ class Model:
                     self.name,
                     result.status,
                     describe_poles(_poles),
+                )
+        elif (
+            isinstance(result, SolveResult)
+            and result.bound is None
+            and result.status not in ("infeasible", "unbounded")
+            and not _no_bound_by_design
+            and _is_linear_model(self)
+        ):
+            # #2750: a linear model has no nonlinear term, so the envelope/epigraph
+            # advice below cannot apply. Measured: an 800 x 20,000 LP stopped on
+            # ``time_limit=1`` was told a nonlinear term with no envelope was the
+            # usual cause. Say what stopped it instead.
+            if result.status in ("time_limit", "node_limit", "iteration_limit"):
+                _logging.getLogger("discopt.solver").warning(
+                    "No valid dual bound was produced for model %r: the solve stopped "
+                    "on its %s before producing one. The model is linear, so the "
+                    "limit is the cause; a larger limit gives the solve time to "
+                    "finish. The result cannot be certified globally optimal.",
+                    self.name,
+                    result.status.replace("_", " "),
+                )
+            else:
+                _logging.getLogger("discopt.solver").warning(
+                    "No valid dual bound was produced for model %r (status=%s). The "
+                    "model is linear, so no relaxation envelope is involved. The "
+                    "result cannot be certified globally optimal.",
+                    self.name,
+                    result.status,
                 )
         elif (
             isinstance(result, SolveResult)

@@ -55,7 +55,15 @@ import threading
 import time
 from typing import Any, Callable, Optional, TypeVar
 
-__all__ = ["charge", "interpreted", "as_interpreted", "snapshot", "since", "BUCKETS"]
+__all__ = [
+    "charge",
+    "interpreted",
+    "as_interpreted",
+    "snapshot",
+    "since",
+    "absorb",
+    "BUCKETS",
+]
 
 
 _T = TypeVar("_T")
@@ -213,3 +221,28 @@ def since(before: dict[str, float]) -> dict[str, float]:
     """
     now = _totals()
     return {b: max(0.0, now[b] - before.get(b, 0.0)) for b in BUCKETS}
+
+
+def absorb(delta: dict[str, float]) -> None:
+    """Credit boundary time measured on **another thread** to this one.
+
+    The totals are thread-local, so native time spent on a worker thread (the
+    deep-recursion worker that runs a model with a very deep expression, #2750)
+    is invisible to a :func:`snapshot`/:func:`since` pair on the caller: it was
+    reported as ``python_time``. The worker measures its own :func:`since` and
+    the caller passes it here after joining.
+
+    Handled like a nested :func:`charge` region that just closed: each bucket
+    gains its time, and the innermost active region on this thread (if any) is
+    told that much of its wall belongs to a child, so it does not also claim it.
+    """
+    totals = _totals()
+    claimed = 0.0
+    for bucket in BUCKETS:
+        t = float(delta.get(bucket, 0.0))
+        if t > 0.0:
+            totals[bucket] += t
+            claimed += t
+    stack = _stack()
+    if stack and claimed > 0.0:
+        stack[-1].child += claimed

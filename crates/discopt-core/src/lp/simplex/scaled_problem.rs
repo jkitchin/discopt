@@ -535,6 +535,28 @@ pub fn cold_dual_csc(
     b: &[f64],
     opts: &SimplexOptions,
 ) -> Option<LpSolve> {
+    let (sol, accepted) = cold_dual_csc_unchecked(original, m, n, c, l, u, b, opts);
+    accepted.then_some(sol)
+}
+
+/// [`cold_dual_csc`] that returns its solve whether or not it passed the audit, with
+/// the verdict (`true`: an `Optimal` point that passes the original-data audit, or an
+/// `Infeasible` whose ray certifies on the original data). For a caller that decides
+/// an unaccepted result itself: #2722's LP presolve route maps a reduced LP's Farkas
+/// candidate back to the LP it came from and certifies it there, so the candidate is
+/// wanted even when it does not certify on the reduced LP. Anything returned with
+/// `false` is a candidate, never an answer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cold_dual_csc_unchecked(
+    original: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &SimplexOptions,
+) -> (LpSolve, bool) {
     const INF: f64 = 1e20;
     crate::profile::incr(crate::profile::Ctr::ColdDualAttempts);
     // A zero-cost singleton per row, first come.
@@ -645,10 +667,9 @@ pub fn cold_dual_csc(
         }
         _ => false,
     };
-    if !accepted {
-        return None;
+    if accepted {
+        crate::profile::incr(crate::profile::Ctr::ColdDualDecided);
     }
-    crate::profile::incr(crate::profile::Ctr::ColdDualDecided);
     let complete = w.basis.basic_vars.iter().all(|&j| j < n);
     let basis = if complete {
         Basis {
@@ -666,15 +687,18 @@ pub fn cold_dual_csc(
     } else {
         w.obj
     };
-    Some(LpSolve {
-        status: w.status,
-        x,
-        obj,
-        basis,
-        iters: w.iters,
-        dual: w.dual,
-        ray: w.ray,
-    })
+    (
+        LpSolve {
+            status: w.status,
+            x,
+            obj,
+            basis,
+            iters: w.iters,
+            dual: w.dual,
+            ray: w.ray,
+        },
+        accepted,
+    )
 }
 
 #[cfg(test)]
