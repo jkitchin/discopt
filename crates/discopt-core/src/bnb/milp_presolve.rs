@@ -3939,8 +3939,16 @@ impl Work {
                 } else {
                     (hi_ax / a, lo_ax / a)
                 };
-                let bl = if bl.is_nan() { -INF } else { bl - 2.0 * f64::EPSILON * bl.abs() };
-                let bu = if bu.is_nan() { INF } else { bu + 2.0 * f64::EPSILON * bu.abs() };
+                let bl = if bl.is_nan() {
+                    -INF
+                } else {
+                    bl - 2.0 * f64::EPSILON * bl.abs()
+                };
+                let bu = if bu.is_nan() {
+                    INF
+                } else {
+                    bu + 2.0 * f64::EPSILON * bu.abs()
+                };
                 // An integer column through `|a| < 1`: the row tolerance in column
                 // units, as `singleton_row` does (#2498). Without it a coefficient left
                 // at `e + 2^-34` by a doubleton substitution (`e = 2^-16`) made
@@ -8281,7 +8289,10 @@ mod tests {
             is_int: vec![true; 4],
         };
         let opt = [0.0, 0.0, 1.0, 0.0];
-        assert!(row_form_feasible(&f, &opt, 1e-12), "the optimum must be feasible");
+        assert!(
+            row_form_feasible(&f, &opt, 1e-12),
+            "the optimum must be feasible"
+        );
         let mut w = Work::new(&f, 1e-9);
         w.dominated_pairs();
         assert!(!w.infeasible);
@@ -8298,7 +8309,11 @@ mod tests {
         let p = presolve(&f, 1e-9, 20);
         assert!(!p.infeasible);
         if p.form.n == 0 {
-            assert_eq!(p.offset, -3.0, "presolve settled at {} ({:?})", p.offset, p.stats);
+            assert_eq!(
+                p.offset, -3.0,
+                "presolve settled at {} ({:?})",
+                p.offset, p.stats
+            );
         }
     }
 
