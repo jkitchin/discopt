@@ -168,6 +168,18 @@ pub struct LpPresolved {
 thread_local! {
     static IMPLIED_FREE_CACHE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static IMPLIED_FREE_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FROZEN_COEF_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FROZEN_COEF_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FROZEN_COEF_STALE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn frozen_coef_off_for_test() -> bool {
+    FROZEN_COEF_OFF.with(|c| c.get())
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn frozen_coef_off_for_test() -> bool {
+    false
 }
 #[cfg(test)]
 fn implied_free_cache_off_for_test() -> bool {
@@ -223,6 +235,14 @@ struct Work {
     /// Every reduction records an op, so an entry is current while no op has been
     /// pushed since, and the cached answer is exactly the one a fresh test returns.
     implied_free_at: Vec<(usize, bool)>,
+    /// `col_coef[j][i]`: the coefficient of column `j` in row `col_rows[j][i]` (its
+    /// first entry there) when the pass started, for `i < col_coef[j].len()`. Within a
+    /// pass `col_rows[j]` only grows at the end, so that prefix still names the same
+    /// rows; [`Work::coef_in_row`] uses it while the row is not `row_dirty`.
+    col_coef: Vec<Vec<f64>>,
+    /// Row `q`'s entries changed since the pass started (`remove_entry`,
+    /// `cancel_entry`, `substitute`).
+    row_dirty: Vec<bool>,
 }
 
 impl Work {
@@ -263,6 +283,88 @@ impl Work {
             act: vec![(0.0, 0, 0.0, 0); m],
             act_ok: vec![false; m],
             implied_free_at: vec![(usize::MAX, false); lp.n],
+            col_coef: vec![Vec::new(); lp.n],
+            row_dirty: vec![true; m],
+        }
+    }
+
+    /// The coefficient of column `s` in row `q = col_rows[s][i]`: the first entry of
+    /// `s` in `rows[q]`, exactly what `rows[q].iter().find(|e| e.0 == s)` returns. Read
+    /// from `col_coef` while row `q` is unchanged since the pass started, else found by
+    /// a scan of the row. The scan alone made `implied_free` quadratic on long equality
+    /// rows: on OR-Library `sppnw05` (71 rows of ~28,000 entries, 288,507 columns) one
+    /// pass scanned ~7 rows of 28,000 for each column, 54 of the route's 55 s, while
+    /// the simplex took 0.34 s.
+    fn coef_in_row(&self, s: usize, i: usize, q: usize) -> Option<f64> {
+        if !self.row_dirty[q] && i < self.col_coef[s].len() && !frozen_coef_off_for_test() {
+            #[cfg(test)]
+            FROZEN_COEF_HITS.with(|c| c.set(c.get() + 1));
+            let a = self.col_coef[s][i];
+            // A row without an entry for `s` is recorded as NaN (never a coefficient).
+            let frozen = if a.is_nan() { None } else { Some(a) };
+            // Every frozen read in a test build is checked against the scan it replaces.
+            #[cfg(test)]
+            {
+                let scan = self.rows[q].iter().find(|e| e.0 == s).map(|e| e.1);
+                assert_eq!(
+                    frozen.map(f64::to_bits),
+                    scan.map(f64::to_bits),
+                    "col {s} row {q}"
+                );
+            }
+            return frozen;
+        }
+        let scan = self.rows[q].iter().find(|e| e.0 == s).map(|e| e.1);
+        // Count the reads where the frozen value would have been wrong: the dirty mark
+        // is what kept it out (the test asserts such reads happen).
+        #[cfg(test)]
+        if self.row_dirty[q] && i < self.col_coef[s].len() {
+            let a = self.col_coef[s][i];
+            let frozen = if a.is_nan() { None } else { Some(a) };
+            if frozen.map(f64::to_bits) != scan.map(f64::to_bits) {
+                FROZEN_COEF_STALE.with(|c| c.set(c.get() + 1));
+            }
+        }
+        scan
+    }
+
+    /// Record `col_coef` for the pass that starts now (after `col_rows` was cleaned:
+    /// alive rows only, sorted, no repeats). Rows are walked in index order, so each
+    /// column's coefficients arrive in `col_rows` order; a listed row with no entry for
+    /// the column (cancelled earlier) is recorded as NaN.
+    fn freeze_coefficients(&mut self) {
+        for j in 0..self.n {
+            self.col_coef[j].clear();
+        }
+        for q in 0..self.rows.len() {
+            if !self.row_alive[q] {
+                continue;
+            }
+            for &(k, a) in &self.rows[q] {
+                if !self.col_alive[k] {
+                    continue;
+                }
+                let (list, coef) = (&self.col_rows[k], &mut self.col_coef[k]);
+                // A repeat of `k` within row `q`: the first entry was recorded.
+                if coef.last().is_some() && list[coef.len() - 1] == q {
+                    continue;
+                }
+                while coef.len() < list.len() && list[coef.len()] < q {
+                    coef.push(f64::NAN);
+                }
+                if coef.len() < list.len() && list[coef.len()] == q {
+                    coef.push(a);
+                }
+            }
+        }
+        for j in 0..self.n {
+            let want = self.col_rows[j].len();
+            if self.col_alive[j] {
+                self.col_coef[j].resize(want, f64::NAN);
+            }
+        }
+        for d in self.row_dirty.iter_mut() {
+            *d = false;
         }
     }
 
@@ -309,6 +411,7 @@ impl Work {
 
     fn remove_entry(&mut self, q: usize, j: usize) -> Option<f64> {
         let p = self.rows[q].iter().position(|e| e.0 == j)?;
+        self.row_dirty[q] = true;
         self.col_count[j] -= 1;
         self.act_ok[q] = false;
         Some(self.rows[q].swap_remove(p).1)
@@ -367,6 +470,7 @@ impl Work {
             }
         }
         self.rows[q].swap_remove(pos);
+        self.row_dirty[q] = true;
         self.col_count[k] -= 1;
         self.act_ok[q] = false;
     }
@@ -456,7 +560,7 @@ impl Work {
             if !self.row_alive[q] {
                 continue;
             }
-            let Some(&(_, a)) = self.rows[q].iter().find(|e| e.0 == s) else {
+            let Some(a) = self.coef_in_row(s, i, q) else {
                 continue;
             };
             let (mn, nmn, mx, nmx) = self.residual(q, s, a);
@@ -502,6 +606,7 @@ impl Work {
             if self.up[q].is_finite() {
                 self.up[q] -= coef * c0;
             }
+            self.row_dirty[q] = true;
             for &(k, fk) in f {
                 let add = coef * fk;
                 if let Some(p) = self.rows[q].iter().position(|e| e.0 == k) {
@@ -789,6 +894,7 @@ impl Work {
             list.sort_unstable();
             list.dedup();
         }
+        self.freeze_coefficients();
         let mut changed = false;
         for j in 0..self.n {
             if self.col_alive[j] && self.l[j] == self.u[j] {
@@ -2046,6 +2152,129 @@ mod tests {
         }
         assert_eq!(compared, 600);
         assert!(hits > 0, "the cache was never consulted");
+    }
+
+    /// `coef_in_row` reading the pass-start coefficients is bound-neutral: every
+    /// presolve output is identical with the frozen lookup on and off.
+    #[test]
+    fn frozen_coefficients_leave_presolve_identical() {
+        let mut r = Lcg(0x7a6b_5c4d);
+        let (mut compared, mut hits) = (0, 0);
+        for _ in 0..600 {
+            let lp = random_lp(&mut r);
+            FROZEN_COEF_HITS.with(|c| c.set(0));
+            let on = presolve(&lp, 1e-9, 100);
+            hits += FROZEN_COEF_HITS.with(|c| c.get());
+            FROZEN_COEF_OFF.with(|c| c.set(true));
+            let off = presolve(&lp, 1e-9, 100);
+            FROZEN_COEF_OFF.with(|c| c.set(false));
+            let fmt = |p: &Option<LpPresolved>| {
+                p.as_ref().map(|p| {
+                    format!(
+                        "{:?} {:?} {:?} {:?} {:?} {}",
+                        p.lp,
+                        p.stats,
+                        p.ops,
+                        p.keep_cols,
+                        p.keep_rows,
+                        p.offset.to_bits()
+                    )
+                })
+            };
+            assert_eq!(fmt(&on), fmt(&off), "{lp:?}");
+            compared += 1;
+        }
+        assert_eq!(compared, 600);
+        assert!(hits > 0, "the frozen coefficients were never read");
+    }
+
+    /// LPs shaped to reach the case `row_dirty` exists for: long equality rows over
+    /// mostly free columns, so a substitution changes a column's coefficient in a row
+    /// and `implied_free` asks for that column later in the same pass.
+    fn random_free_eq_lp(r: &mut Lcg) -> RowLp {
+        let n = 6 + r.below(12);
+        let m = 3 + r.below(10);
+        let x0: Vec<f64> = (0..n).map(|_| r.below(7) as f64 - 3.0).collect();
+        let (mut l, mut u) = (Vec::new(), Vec::new());
+        for &v in &x0 {
+            if r.below(4) == 0 {
+                l.push(v - r.below(3) as f64);
+                u.push(v + r.below(3) as f64);
+            } else {
+                l.push(f64::NEG_INFINITY);
+                u.push(f64::INFINITY);
+            }
+        }
+        let (mut rows, mut lo, mut up) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..m {
+            let len = 2 + r.below(5);
+            let mut row: Vec<(usize, f64)> = Vec::new();
+            for _ in 0..len {
+                let j = r.below(n as u64);
+                let a = r.below(7) as f64 - 3.0;
+                if a != 0.0 && !row.iter().any(|e| e.0 == j) {
+                    row.push((j, a));
+                }
+            }
+            let act: f64 = row.iter().map(|&(j, a)| a * x0[j]).sum();
+            if r.below(5) == 0 {
+                lo.push(act - 1.0);
+                up.push(act + 1.0);
+            } else {
+                lo.push(act);
+                up.push(act);
+            }
+            rows.push(row);
+        }
+        let c: Vec<f64> = (0..n).map(|_| r.below(5) as f64 - 2.0).collect();
+        RowLp {
+            n,
+            c,
+            l,
+            u,
+            rows,
+            lo,
+            up,
+        }
+    }
+
+    /// Every frozen read is checked against the row scan inside `coef_in_row` (test
+    /// builds), and the dirty-row fallback is shown to have kept stale values out.
+    #[test]
+    fn frozen_coefficients_are_exact_where_rows_change_mid_pass() {
+        let mut r = Lcg(0x3c2b_1a09);
+        let (mut runs, mut hits, mut stale) = (0, 0, 0);
+        for _ in 0..3000 {
+            let lp = random_free_eq_lp(&mut r);
+            FROZEN_COEF_HITS.with(|c| c.set(0));
+            FROZEN_COEF_STALE.with(|c| c.set(0));
+            let on = presolve(&lp, 1e-9, 100);
+            hits += FROZEN_COEF_HITS.with(|c| c.get());
+            stale += FROZEN_COEF_STALE.with(|c| c.get());
+            FROZEN_COEF_OFF.with(|c| c.set(true));
+            let off = presolve(&lp, 1e-9, 100);
+            FROZEN_COEF_OFF.with(|c| c.set(false));
+            let fmt = |p: &Option<LpPresolved>| {
+                p.as_ref().map(|p| {
+                    format!(
+                        "{:?} {:?} {:?} {}",
+                        p.lp,
+                        p.ops,
+                        p.keep_cols,
+                        p.offset.to_bits()
+                    )
+                })
+            };
+            assert_eq!(fmt(&on), fmt(&off), "{lp:?}");
+            runs += 1;
+        }
+        eprintln!("frozen reads {hits}, dirty-row reads that would have been stale {stale}");
+        assert_eq!(runs, 3000);
+        assert!(hits > 0, "the frozen coefficients were never read");
+        assert!(
+            stale > 0,
+            "no read reached a row changed mid-pass: the test proves nothing"
+        );
     }
 
     #[test]

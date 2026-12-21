@@ -98,7 +98,7 @@ def _drop_negligible_enabled() -> bool:
 
 
 from discopt._optional_highs import MissingHighsError as HighsBackendUnavailable  # noqa: E402, F401
-from discopt._optional_highs import run_checked, wrap_callback  # noqa: E402
+from discopt._optional_highs import run_checked, run_highs, wrap_callback  # noqa: E402
 
 
 def _require_highspy():
@@ -909,7 +909,7 @@ def _solve_milp_once(
         # validates it itself -- but it must not pass unnoticed either.
         h.setSolution(sol)
 
-    h.run()
+    run_highs(h)  # #2766: charged to the ``highs`` timing bucket
     wall = time.time() - t0
 
     model_status = h.getModelStatus()
