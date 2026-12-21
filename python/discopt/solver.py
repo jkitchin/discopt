@@ -18707,10 +18707,11 @@ def _heur_start_worker_enabled() -> bool:
     ON: the heuristics-first phase's shared start (the NLP relaxation every scheduled
     heuristic starts from) is solved in a child process
     (:mod:`discopt._heur_worker`) that starts with the phase, beside the pre-start
-    heuristics, instead of after them in the phase's own process. At the start's
-    usual deadline the phase takes the child's answer if it has one, else the clipped
-    midpoint; an answer that arrives later replaces the midpoint for every heuristic
-    not yet started (:class:`_HeurFirstPass`). Only where there is a pre-start
+    heuristics, instead of after them in the phase's own process. When the start is
+    needed the phase takes the child's answer if it has one, else solves the start
+    in-process as without the worker; an answer that arrives later replaces the start
+    for every heuristic not yet started when it is strictly better (a converged
+    relaxation over an iterate; :class:`_HeurFirstPass`). Only where there is a pre-start
     heuristic to overlap, the solve passes no ``ipopt_options``/``pounce_options``
     (the phase's backend is a closure and does not travel), the machine has at least
     3 cores and the model pickles; elsewhere the start is solved in-process as before.
@@ -18964,31 +18965,18 @@ def _heur_first_after_pre(
     start = None
     src = "midpoint"
     late: Optional[Callable[[], Optional[tuple[np.ndarray, str]]]] = None
-    if worker is not None:
-        # #2492 (``_heur_start_worker_enabled``): the worker started with the phase.
-        # Not answered by the start's deadline: the midpoint, and the worker's
-        # answer, when it comes, replaces it for the heuristics not yet started.
-        got = worker.wait(start_deadline)
-        if got is not None:
-            start, src = _heur_start_worker_clip(model, got)
-            HEUR_FIRST_STATS[f"start_worker:at_start:{src}"] += 1
-        else:
-            from discopt._relax.primal_heuristics import _finite_start
-
-            start = _finite_start(_H._evaluator(model), _H._clipped_midpoint(model))
-            HEUR_FIRST_STATS["start_worker:midpoint"] += 1
-            late = lambda: (  # noqa: E731
-                _heur_start_worker_clip(model, worker.result)
-                if worker.done.is_set() and worker.result is not None
-                else None
-            )
-        logger.info(
-            "heuristics-first (#2492): start worker %s (%s); start %s",
-            "answered" if got is not None else "not answered by the start's deadline",
-            worker.error or worker.info,
-            src,
-        )
+    got = None
+    if worker is not None and worker.done.is_set() and worker.result is not None:
+        # #2492 (``_heur_start_worker_enabled``): the worker started with the phase
+        # and has answered: its start, with no in-process solve.
+        got = worker.result
+        start, src = _heur_start_worker_clip(model, got)
+        HEUR_FIRST_STATS[f"start_worker:at_start:{src}"] += 1
     else:
+        # Not answered yet (or no worker): the in-process start, as without the
+        # worker. Waiting for the worker instead lost waterno2_24, whose relaxation
+        # does not converge: the worker ran to its own later deadline and the first
+        # pass ran from the midpoint (``performance-plan.md`` section 185).
         try:
             start, src = _H._relaxation_start(
                 model,
@@ -19002,6 +18990,20 @@ def _heur_first_after_pre(
                 type(exc).__name__,
                 exc,
             )
+        if worker is not None:
+            HEUR_FIRST_STATS[f"start_worker:in_process:{src}"] += 1
+            late = lambda: (  # noqa: E731
+                _heur_start_worker_clip(model, worker.result)
+                if worker.done.is_set() and worker.result is not None
+                else None
+            )
+    if worker is not None:
+        logger.info(
+            "heuristics-first (#2492): start worker %s (%s); start %s",
+            "answered" if got is not None else "not answered yet",
+            worker.error or worker.info,
+            src,
+        )
     if start is None:
         start = _H._clipped_midpoint(model)
     after_start = max(0.0, deadline - time.perf_counter())
@@ -19059,14 +19061,22 @@ def _heur_first_after_pre(
             model._solve_deadline = deadline
 
 
+#: How good a start ``heuristics._relaxation_start`` returned, by its ``src``: a
+#: converged relaxation over an iterate over the midpoint (``_HeurFirstPass``).
+_START_RANK = {"midpoint": 0, "nlp_relaxation_iterate": 1, "nlp_relaxation": 2}
+
+
 class _HeurFirstPass:
     """What a pass of the schedule shares: the start, where it came from (``rens``
     needs a relaxation solution, #2516) and whether LP-only undercover already ran
     (the scheduled undercover then skips that reference, #2492).
 
     ``late``, when given, is asked for a better start each time the start is read
-    while it is still the midpoint: the start worker's answer once it has arrived
-    (``_heur_start_worker_enabled``). A heuristic already running keeps its start."""
+    while it is not a converged relaxation: the start worker's answer once it has
+    arrived (``_heur_start_worker_enabled``). It replaces the start only when it is
+    strictly better by :data:`_START_RANK` (a converged relaxation over an iterate,
+    either over the midpoint), and only once. A heuristic already running keeps its
+    start."""
 
     __slots__ = ("_late", "_src", "_start", "uc_lp_tried")
 
@@ -19083,12 +19093,14 @@ class _HeurFirstPass:
         self._late = late
 
     def _upgrade(self) -> None:
-        if self._late is None or self._src != "midpoint":
+        if self._late is None or _START_RANK.get(self._src, 0) >= _START_RANK["nlp_relaxation"]:
             return
         got = self._late()
-        if got is not None and got[1] != "midpoint":
+        if got is None:
+            return
+        self._late = None  # the worker has answered: asked once
+        if _START_RANK.get(got[1], 0) > _START_RANK.get(self._src, 0):
             self._start, self._src = got
-            self._late = None
             HEUR_FIRST_STATS[f"start_worker:late:{self._src}"] += 1
             logger.info("heuristics-first (#2492): start worker answered late: %s", self._src)
 

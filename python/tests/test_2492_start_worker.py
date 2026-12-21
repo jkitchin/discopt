@@ -132,15 +132,36 @@ def test_late_answer_replaces_the_midpoint_once():
     np.testing.assert_array_equal(ctx.start, np.ones(3))  # upgraded once, then fixed
 
 
-def test_late_midpoint_answer_is_not_an_upgrade():
+def test_converged_answer_replaces_an_iterate():
     ctx = solver._HeurFirstPass(
         start=np.zeros(2),
-        src="midpoint",
+        src="nlp_relaxation_iterate",
         uc_lp_tried=False,
-        late=lambda: (np.ones(2), "midpoint"),
+        late=lambda: (np.ones(2), "nlp_relaxation"),
     )
-    assert ctx.src == "midpoint"
-    np.testing.assert_array_equal(ctx.start, np.zeros(2))
+    assert ctx.src == "nlp_relaxation"
+    np.testing.assert_array_equal(ctx.start, np.ones(2))
+
+
+def test_no_upgrade_unless_strictly_better():
+    """waterno2_24 (section 185): the in-process iterate is kept over the worker's
+    own iterate, and nothing replaces a converged start or takes the midpoint."""
+    for cur, got in [
+        ("nlp_relaxation_iterate", "nlp_relaxation_iterate"),
+        ("nlp_relaxation_iterate", "midpoint"),
+        ("midpoint", "midpoint"),
+        ("nlp_relaxation", "nlp_relaxation"),
+    ]:
+        asked = []
+
+        def late(got=got):
+            asked.append(1)
+            return (np.ones(2), got)
+
+        ctx = solver._HeurFirstPass(start=np.zeros(2), src=cur, uc_lp_tried=False, late=late)
+        assert ctx.src == cur
+        np.testing.assert_array_equal(ctx.start, np.zeros(2))
+        assert len(asked) <= 1  # asked at most once
 
 
 def test_no_late_without_a_worker():
@@ -174,7 +195,7 @@ def test_phase_runs_and_reaps_the_worker(monkeypatch):
     out = solver._heur_first_scoped(m, 10.0, t0, t0 + 10.0, convex_checked=True)
     st = dict(solver.HEUR_FIRST_STATS)
     assert st.get("start_worker:started") == 1, st
-    assert any(k.startswith("start_worker:at_start") or k == "start_worker:midpoint" for k in st)
+    assert any(k.startswith(("start_worker:at_start", "start_worker:in_process")) for k in st)
     assert len(killed) == 1 and killed[0] is not None  # reaped
     if out is not None:
         from discopt.validation.feasibility import verify_point
