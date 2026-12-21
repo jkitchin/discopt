@@ -18304,15 +18304,26 @@ def _declared_box_fbbt_refutes(model: Model, time_limit: float) -> bool:
     cap_s = min(_EARLY_FBBT_CAP_S, _EARLY_FBBT_FRAC * float(time_limit))
     if not cap_s > 0.0:
         return False
-    try:
-        rep = readonly_model_repr(model)
-    except Exception as exc:  # noqa: BLE001 -- the early pass declines the same way
-        logger.debug("early FBBT: declined; model_to_repr refused: %s: %s", type(exc).__name__, exc)
-        return False
-    lbs, ubs = rep.fbbt(max_iter=20, tol=1e-8, time_limit_ms=max(1, int(1000 * cap_s)))
-    # #1852's test: a proven-empty box comes back as ``[+inf, -inf]`` on every block.
-    gap = np.asarray(lbs, dtype=np.float64) - np.asarray(ubs, dtype=np.float64)
-    return bool(np.any(gap > 1e-8))
+
+    def _run() -> bool:
+        try:
+            rep = readonly_model_repr(model)
+        except Exception as exc:  # noqa: BLE001 -- the early pass declines the same way
+            logger.debug(
+                "early FBBT: declined; model_to_repr refused: %s: %s", type(exc).__name__, exc
+            )
+            return False
+        lbs, ubs = rep.fbbt(max_iter=20, tol=1e-8, time_limit_ms=max(1, int(1000 * cap_s)))
+        # #1852's test: a proven-empty box comes back as ``[+inf, -inf]`` on every block.
+        gap = np.asarray(lbs, dtype=np.float64) - np.asarray(ubs, dtype=np.float64)
+        return bool(np.any(gap > 1e-8))
+
+    # Rust FBBT recurses one native frame per expression node, with no guard: a
+    # left-deep chain of 40,000 bilinear terms (160,003 nodes) segfaulted here on the
+    # 8 MiB main-thread stack, before ``solve_model``'s deep worker was reached. It
+    # needs about 88 bytes a node (13.8 MiB on that chain), so it runs on the same
+    # worker as the other pre-solve phases.
+    return _run_deep_if_needed(model, _run)
 
 
 def _heur_first_enabled() -> bool:
@@ -18618,7 +18629,7 @@ def _run_deep_if_needed(model: Model, fn: Callable[[], _T]) -> _T:
     depth = _max_expr_node_count(model)
     if depth <= _DEEP_SOLVE_DEPTH_GATE:
         return fn()
-    out: _T = _run_with_deep_recursion(fn, depth_need=min(4000 + 8 * depth, 1_000_000))
+    out: _T = _run_with_deep_recursion(fn, depth_need=min(4000 + 8 * depth, 1_000_000), nodes=depth)
     return out
 
 
@@ -19846,7 +19857,7 @@ def _scoped_deep_recursion(fn: _F) -> _F:
                 worker_state["failures"] = list(_CALLBACK_FAILURES.failures)
 
         try:
-            return _run_with_deep_recursion(_run_and_capture, depth_need=depth_need)
+            return _run_with_deep_recursion(_run_and_capture, depth_need=depth_need, nodes=depth)
         finally:
             if worker_state.get("ran_on_worker"):
                 if worker_state.get("enforced"):
