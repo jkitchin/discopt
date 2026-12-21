@@ -25592,3 +25592,100 @@ assignment: rounding discopt's relaxation start differs from SCIP's in 48 of 650
 (nuclear25a) and 22 of 132 (crudeoil_li05). crudeoil_li05's relaxation also returns an
 iterate after 30 s. The next step for these two is where SCIP's assignment comes from
 (#2492 names `subnlp` as SCIP's finder, which fixes the integers of an LP-feasible point).
+
+## 190. #2770: the LP pump's completions inside the heuristics-first phase (2026-12-21)
+
+The plan came from a Fable analysis agent working from section 189's measurements; its
+probes are not in the repo. The facts below were re-measured here unless marked as the
+agent's.
+
+### 190.1 What the agent found, and what it rests on
+
+- SCIP's first point on nuclear25a and crudeoil_li05 is "found by `<feaspump>`" at 1.22 s
+  and 0.31 s, with one `subnlp` call each (agent's probe, SCIP statistics). So the integer
+  assignment is an LP-pump projection, consistent with section 189.6.
+- discopt's own pump, run alone on the declared box, finds both: nuclear25a at 21.5 s,
+  crudeoil_li05 at 20.0 s. The time goes to completion NLPs on assignments nobody can
+  complete. On nuclear25a, of the pump's first 5 assignments, SCIP completes none of the
+  first 4 in 20 s and the 5th in 0.52 s. discopt's sub-NLP completes the 5th in 0.6-0.7 s
+  at any cap (agent's probes). With the pump's per-completion cap at 1 s instead of 5 s:
+  5.7 s and 8.3 s.
+- **Inside the phase the per-completion cap does not exist.** `_heur_first_try` runs every
+  heuristic with `deterministic=True` under its own deadline. Under that flag
+  `subsolve_wall_options` (#2120) swaps each sub-NLP's `max_wall_time` for the role-1
+  remainder, which is the heuristic's whole cap. Verified in `solver_tuning.py`. So one
+  uncompletable assignment takes the pump's whole 2.7 s share. `nl_dive` already narrows
+  the role-1 deadline around its leaf NLPs for the same reason (#2491).
+- The pump stopped on time is never rerun in the second pass. `DISCOPT_HEUR_FIRST_PRESTART_RERUN`
+  (held OFF) lists it, but the #2535 cut-first order puts it behind the share-1.0
+  heuristics, and it never ran in three traces.
+- §183.4's "nuclear25a, crudeoil_li05: nothing in 15 s per heuristic" was this cap
+  effect, not an absent finder.
+
+### 190.2 Change: `DISCOPT_HEUR_FIRST_COMPLETION_CAP` (graduated default ON, 190.4)
+
+1. `solver_tuning.PHASE_COMPLETION_CAP` is set by `_heur_first_try` (1.0 s,
+   `_HEUR_FIRST_COMPLETION_CAP_S`). `phase_completion_deadline(cap)` narrows the role-1
+   deadline to `now + min(cap, phase cap)` around one completion and never widens it. The
+   pump's two completion sites use it. Outside the phase it is a no-op, so a solve under
+   `deterministic` keeps #2120's contract.
+2. The pump records every assignment it completes (`lp_feasibility_pump.PHASE_TRIED`) and
+   every projection it solves (`PHASE_PROJECTIONS`) for the phase. A pump that stopped on
+   time **and completed at least one assignment** is rerun at the head of the second pass
+   (cap twice its first, as `PRESTART_RERUN`). The rerun replays the first run's
+   projections from the memo and skips its completions, so it resumes.
+3. Why "completed at least one": on gastrans582_mild10 the pump's 2.7 s went to 3
+   projection rounds (0.9 s each) and no completion. With the rerun unconditional, mild10
+   certified 0/3 ON vs 2/3 OFF (its finder, `oa_rounding`, lost its second-pass time). On
+   nuclear25a and crudeoil_li05 the first run had completed 3 and 2. `locks` is not
+   rerun: its one completion is on the same fixings (a rerun took 7.2 s of nuclear25a's
+   second pass).
+
+Entry traces: crudeoil_li05 found by the pump 4.4 s into its rerun, nuclear25a 2.0 s in
+(1.8 s with the memo, 5 projections replayed from it).
+
+### 190.3 Measurements
+
+A/B before the completion rule and the memo, 15 instances, 30 s, 3 reps per arm, one
+solve at a time, load <= 2: nuclear25a 0/3 -> 3/3, crudeoil_li05 0/3 -> 3/3,
+gastrans582_mild10 certified 2/3 -> 0/3 (fixed by the rule above), nuclear14b 3/3 -> 2/3
+(1/3 in both arms in section 189's A/B: spread). deb8, gabriel09, mpbp_46, portfol_robust200_03,
+transswitch0039r, waterno2_09/12 (the current pump and `locks` finds) unchanged.
+
+Panel 1 (with the rule, before the memo; 107 instances, 30 s, 2 jobs): 0 errors, 185
+incumbent checks, certified 60 -> 60 (0 gained, 0 lost), points 93 -> 92 (+nuclear25a,
++crudeoil_li05; -gams02, -heatexch_gen3, -nd_netgen-3000-1-1), wall ratio 0.964. Recheck,
+3 reps: gams02 3/3 both, mild10 certified 1/3 both, nd_netgen-3000-1-1 1/3 vs 0/3, heatexch_gen3
+3/3 vs 2/3. On gams02 and nd_netgen-3000-1-1 the pump does not finish its relaxation in
+2.7 s, so it completes nothing and the flag cannot act there.
+
+heatexch_gen3 is a real cost. Its finder is `oa_rounding` in the second pass, about 3 s.
+Its pump completes 2-3 assignments, so it is rerun first. The rerun finds nothing and uses
+its 5.4 s, which leaves `oa_rounding` 3.5 s; it found the point in 1 of 2 traces ON and
+1 of 1 OFF.
+
+Panel 2 (the final code; same settings): 0 errors, 186 incumbent checks, points 93 -> 93
+(+nuclear25a, +crudeoil_li05, +bchoco07; -gastrans582_cool12_95, -gastrans582_warm31,
+-nd_netgen-2000-3-4), certified 62 -> 60 (-cool12_95, -warm31), wall ratio 1.006 (sd of
+log 0.17), nodes identical on 58 of 60. On all three losses the pump completes nothing in
+its 2.7 s (2-3 gastrans582 projections; no relaxation on nd_netgen), so the flag's code
+path there differs only by the memo's bookkeeping.
+
+Recheck 2 (3 reps per arm, load <= 2, 1 job): gastrans582_cool12_95 certified 0/3 OFF and
+0/3 ON; gastrans582_warm31 a point and a certificate 2/3 OFF vs 3/3 ON; nd_netgen-2000-3-4 a
+point 3/3 both; heatexch_gen3 a point 3/3 OFF vs 2/3 ON. Panel 2's certification and point
+losses are spread. heatexch_gen3, across both rechecks and both panels and the traces, finds a
+point in 8 of 8 runs OFF and 5 of 8 ON.
+
+### 190.4 Decision: graduated default ON
+
+Bar 1 (cert-clean): no panel or recheck reported a wrong objective, a bound above the
+reference, or an infeasible incumbent (every incumbent is verified as before); the two
+certification losses in panel 2 are 0/3 in both arms (cool12_95) and better ON (warm31) on
+recheck. Bar 2 (not harmful): two instances gain robustly (nuclear25a, crudeoil_li05: 0/3 ->
+3/3, each a first-table instance of #2770), against one partial loss whose mechanism is known
+(heatexch_gen3: the pump's rerun takes 5.4 s of the second pass before `oa_rounding`, which
+needs about 3 s; 8/8 -> 5/8); wall ratio 1.006 and nodes identical on 58 of 60 certified.
+The `=0` opt-out restores the swapped caps and drops the rerun. What would cut the
+heatexch_gen3 cost: ordering the second pass by expected yield rather than putting a
+resuming pump first, which needs a yield estimate the phase does not keep.
