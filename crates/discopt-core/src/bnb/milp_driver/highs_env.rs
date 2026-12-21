@@ -2553,12 +2553,41 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     /// upper-bound refusal, which is for points this search finds (a restarted search's
     /// seed is the earlier incumbent, at exactly that value).
     fn accept_initial(&mut self, x: Vec<f64>, v: f64) {
+        // A seed strictly above the caller's cutoff is not a point this solve may
+        // return (see `accept`). A seed AT the cutoff is kept: a restarted search's
+        // cutoff is the earlier incumbent's value and its seed is that incumbent.
+        if let Some(c) = self.ctx.opts.objective_cutoff.filter(|c| c.is_finite()) {
+            if v > c + 1e-9 * (1.0 + c.abs()) {
+                crate::profile::incr(crate::profile::Ctr::HighsIncumbentAboveCutoff);
+                return;
+            }
+        }
         let held = super::RESTART_UB_SUSPEND.with(|c| c.replace(true));
-        self.accept(x, v);
+        self.accept_point(x, v);
         super::RESTART_UB_SUSPEND.with(|c| c.set(held));
     }
 
+    /// A point this search found. Under an `objective_cutoff` the solve's contract is
+    /// "a point below the cutoff, or `Infeasible`": a caller reads `Infeasible` under
+    /// its cutoff as "nothing beats it" (an optimality proof, or a sub-MIP's "no
+    /// improvement"). HiGHS's `addIncumbent` tests `solobj < upper_bound` only, and
+    /// `upper_bound` starts at infinity whatever `objective_bound` says, so a point
+    /// at or above the cutoff became the incumbent and the search returned it as
+    /// `Optimal` (#2722's test, trial 17: presolve reduced the program to its
+    /// objective offset -28, correctly infeasible under a cutoff of -28.5; the search
+    /// on the original then returned `Optimal -28`). The batched search never had
+    /// this: it prunes against the cutoff before a node can become its incumbent.
     fn accept(&mut self, x: Vec<f64>, v: f64) {
+        if let Some(c) = self.ctx.opts.objective_cutoff.filter(|c| c.is_finite()) {
+            if v >= c - 1e-9 * (1.0 + c.abs()) {
+                crate::profile::incr(crate::profile::Ctr::HighsIncumbentAboveCutoff);
+                return;
+            }
+        }
+        self.accept_point(x, v);
+    }
+
+    fn accept_point(&mut self, x: Vec<f64>, v: f64) {
         // `addIncumbent` after `performRestart`: `upper_bound` is the earlier
         // incumbent's. A point this search finds must be strictly better while it
         // holds none; once it holds one (the seed), `best` demands that already.

@@ -22217,6 +22217,58 @@ mod tests {
         );
     }
 
+    /// The HiGHS search under an `objective_cutoff` returns a point below the cutoff or
+    /// `Infeasible`, never a point at or above it as `Optimal`. Trial 17 of
+    /// `re_deciding_an_infeasible_reduced_verdict_caps_the_root_2722`: presolve reduces
+    /// the program to its objective offset -28, infeasible under a cutoff of -28.5, and
+    /// the search on the original then accepted its -28 root point as the incumbent
+    /// (`HighsEnv::accept` tested only the search's own best). The cutoff 0.5 below the
+    /// optimum (integer data) makes `Infeasible` the only right answer; with the cutoff
+    /// 0.5 above it the optimum is still found.
+    #[test]
+    fn highs_search_returns_no_point_above_the_cutoff_2722() {
+        let _guard = crate::profile::test_guard();
+        let (n, m, ns) = (13, 4, 9);
+        #[rustfmt::skip]
+        let a = vec![
+            -6.0, 2.0, 7.0, 8.0, 2.0, -5.0, 2.0, 5.0, 2.0, 1.0, 0.0, 0.0, 0.0,
+            9.0, -3.0, 0.0, -4.0, -4.0, 9.0, 3.0, -6.0, -4.0, 0.0, 1.0, 0.0, 0.0,
+            0.0, 13.0, 5.0, 13.0, 9.0, 0.0, 6.0, 5.0, 8.0, 0.0, 0.0, 1.0, 0.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let b = vec![14.0, -2.0, 43.0, 1.0];
+        let c = vec![-8.0, -8.0, -1.0, -6.0, -5.0, -6.0, -6.0, -5.0, -7.0, 0.0, 0.0, 0.0, 0.0];
+        let mut l = vec![0.0; n];
+        l[ns - 1] = 1.0;
+        let mut u = vec![1.0; ns];
+        u.extend([0.0, 0.0, INF, INF]);
+        let lp = LpView { a: &a, m, n, c: &c, l: &l, u: &u };
+        let mut o = opts(ns, (0..ns).collect());
+        o.heuristics = false;
+        o.cut_rounds = 150;
+        o.root_cuts = 10_000;
+        o.cmir_cuts = true;
+        let plain = solve_milp(&lp, &b, 0.0, &o);
+        assert_eq!(plain.status, MilpStatus::Optimal, "{plain:?}");
+        assert!((plain.obj + 28.0).abs() < 1e-9, "{plain:?}");
+        crate::profile::set_enabled(true);
+        crate::profile::reset();
+        let mut below = o.clone();
+        below.objective_cutoff = Some(plain.obj - 0.5);
+        let r = solve_milp(&lp, &b, 0.0, &below);
+        let refused = crate::profile::counter(crate::profile::Ctr::HighsIncumbentAboveCutoff);
+        crate::profile::set_enabled(false);
+        assert_eq!(r.status, MilpStatus::Infeasible, "{r:?}");
+        // The instance reaches the refusal (CLAUDE.md §6): without it, the point at
+        // -28 was the answer.
+        assert!(refused >= 1, "no point was refused");
+        let mut above = o.clone();
+        above.objective_cutoff = Some(plain.obj + 0.5);
+        let r = solve_milp(&lp, &b, 0.0, &above);
+        assert_eq!(r.status, MilpStatus::Optimal, "{r:?}");
+        assert!((r.obj - plain.obj).abs() < 1e-9, "{r:?}");
+    }
+
     /// #2722 (`DISCOPT_MILP_REDECIDE_SEPA_CAP`): the search that re-decides a reduced
     /// problem's `Infeasible` verdict on the original runs HiGHS's first-root round cap,
     /// and nothing else changes. Random 0/1 programs with two equality rows of mixed

@@ -757,6 +757,9 @@ counters!(
     PlungeStarts,
     RootRensRuns,
     RootRensImproved,
+    // A HiGHS-search point (or seed) refused for sitting at or above the caller's
+    // `objective_cutoff` (`HighsEnv::accept`).
+    HighsIncumbentAboveCutoff,
     // Root rounds the post-RENS pass skipped under `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`
     // (one per pass that would have run more than one round).
     RootRensOneRound,

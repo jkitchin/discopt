@@ -26734,3 +26734,22 @@ both instances.
 (46 s on this machine), against HiGHS's 2,095 (34 s single-threaded on the same machine).
 With the degeneracy port too it is 2,250 nodes and 35 s, at HiGHS's pace, so the
 remaining gap is that port, which waits on enlight's first dive.
+
+**A cutoff the HiGHS search did not enforce (found while verifying this section).** The
+graduated bundle (section 186) moved more solves onto the HiGHS-design search, and main's
+#2722 test then failed on this branch: trial 17, under an `objective_cutoff` 0.5 below the
+optimum, returned `Optimal -28` with a cutoff of -28.5. Presolve reduced the program to its
+objective offset (-28), correctly infeasible under the cutoff; the search on the original
+then accepted its -28 root point as the incumbent. `HighsEnv::accept` compared a point only
+against the search's own best, as HiGHS's `addIncumbent` compares against `upper_bound`,
+which starts at infinity whatever `objective_bound` says. The driver's contract under a
+cutoff is "a point below it, or `Infeasible`", which callers read as an optimality proof
+(or, for a sub-MIP, "no improvement"); the batched search kept it by pruning against the
+cutoff first. The fix refuses a found point at or above the cutoff, and a seed strictly
+above it (a restarted search's seed sits at its cutoff, the earlier incumbent's value).
+Counter `HighsIncumbentAboveCutoff`; regression test
+`highs_search_returns_no_point_above_the_cutoff_2722` fails without it. Bisected: the test
+passes at every commit before the bundle graduation, and fails from it on with
+`DISCOPT_MILP_ROOT_SEPA_CAP` alone (or other flags) on, so the flags exposed a route rather
+than causing the defect. The tls5 deterministic replay (400 nodes) is unchanged: 399
+nodes, 53,579 iterations, obj 10.8; the refusal fires once there, in a sub-MIP.
