@@ -13071,6 +13071,11 @@ class Model:
         )
         _PREWORK.kept_back = _kept_back
         _primary_tl = max(0.0, _primary_tl - _kept_back)
+        # The scopes entered below and the constant-objective check run before the
+        # primary starts (about 1.5 ms measured on PR #2782's CI, which overshot the
+        # test's 1 ms slack): the primary gets what is left of an absolute deadline
+        # fixed here, not ``_primary_tl`` as sized before that work.
+        _primary_deadline = _time.perf_counter() + _primary_tl
 
         _gp_fallback: list = []
         _gp_token = _GP_FALLBACK_POINT.set(_gp_fallback)
@@ -13092,7 +13097,7 @@ class Model:
                     if _const_pre is not None
                     else solve_model(
                         self,
-                        time_limit=_primary_tl,
+                        time_limit=max(0.0, _primary_deadline - _time.perf_counter()),
                         incumbent_time_extension=_fb_extension,
                         gap_tolerance=gap_tolerance,
                         abs_gap_tolerance=abs_gap_tolerance,

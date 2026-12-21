@@ -90,6 +90,38 @@ def test_model_solve_charges_work_after_prework_to_the_primary(monkeypatch):
     assert t_call + primary_tl <= t0 + tl + 1e-3
 
 
+def test_work_before_the_primary_starts_is_charged_to_it(monkeypatch):
+    """The scopes ``Model.solve`` enters between sizing the primary's limit and calling
+    it are charged too (PR #2782 CI: about 1.5 ms there overshot the 1 ms slack above).
+    A 50 ms delay on entering the deadline scope makes it deterministic."""
+    import discopt._relax.deadline as DL
+
+    orig_scope = DL.deadline_scope
+    entered = []
+
+    def slow_scope(*a, **k):
+        entered.append(1)
+        time.sleep(0.05)
+        return orig_scope(*a, **k)
+
+    seen = []
+    orig_sm = S.solve_model
+
+    def spy(*a, **k):
+        seen.append((time.perf_counter(), k["time_limit"]))
+        return orig_sm(*a, **k)
+
+    monkeypatch.setattr(DL, "deadline_scope", slow_scope)
+    monkeypatch.setattr(S, "solve_model", spy)
+    tl = 5.0
+    t0 = time.perf_counter()
+    _model().solve(time_limit=tl)
+    assert entered, "the injected delay never ran"
+    assert seen, "solve_model was never called"
+    t_call, primary_tl = seen[0]
+    assert t_call + primary_tl <= t0 + tl + 1e-3
+
+
 def _dependent_model() -> dm.Model:
     m = dm.Model("dep")
     x = m.continuous("x", lb=0.1, ub=4)
