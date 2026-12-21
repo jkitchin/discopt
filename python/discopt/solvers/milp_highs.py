@@ -818,6 +818,11 @@ def _solve_milp_once(
     ``refuse_scaling_hazard`` raises :class:`HighsRowRefusal`, before HiGHS sees the
     model, when :func:`_mip_row_scaling_hazard` flags a row.
     """
+    if time_limit is not None and float(time_limit) <= 0.0:
+        # A spent budget is a time limit, and no solve starts after the deadline. A
+        # caller's remainder arrived here a hair below zero (-1.8e-4 s in CI on 4stufen);
+        # HiGHS rejects a negative ``time_limit`` with kError, which raised out of the solve.
+        return MILPResult(status=SolveStatus.TIME_LIMIT, wall_time=0.0)
     highspy = _require_highspy()
     t0 = time.time()
 
@@ -876,10 +881,7 @@ def _solve_milp_once(
     if not presolve:
         opts.append(("presolve", "off"))
     if time_limit is not None:
-        # A caller's remainder can arrive a hair below zero (measured -1.8e-4 s in CI on
-        # 4stufen); HiGHS rejects a negative ``time_limit`` with kError, which raised out
-        # of the solve. A spent budget is a time limit, as the Rust engine reads it.
-        opts.append(("time_limit", max(0.0, float(time_limit))))
+        opts.append(("time_limit", float(time_limit)))
     if max_nodes is not None:
         opts.append(("mip_max_nodes", _clamp_nodes(max_nodes)))
     for key, val in opts:

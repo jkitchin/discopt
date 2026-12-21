@@ -110,6 +110,10 @@ class HighsEngine:
             require_highspy,
         )
 
+        if time_limit is not None and float(time_limit) <= 0.0:
+            # A spent budget is a time limit, and no solve starts after the deadline;
+            # HiGHS rejects a negative ``time_limit`` with kError.
+            return LpRaw("time_limit", "kTimeLimit")
         highspy = require_highspy()
         t_entry = time.perf_counter()
         opts: list[tuple[str, Any]] = []
@@ -117,9 +121,7 @@ class HighsEngine:
             opts += [("primal_feasibility_tolerance", 1e-7), ("dual_feasibility_tolerance", 1e-7)]
         opts.append(("run_crossover", "on"))
         if time_limit is not None:
-            # HiGHS rejects a negative ``time_limit``; a spent budget is a time limit
-            # (the rem <= 0 check below returns it), as the Rust engine reads it.
-            opts.append(("time_limit", max(0.0, float(time_limit))))
+            opts.append(("time_limit", float(time_limit)))
         if presolve is False:
             opts.append(("presolve", "off"))
         elif lp_dependent_equations_rule_off():
