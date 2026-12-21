@@ -226,7 +226,7 @@ description = "Core MINLP solver: B&B engine, expression IR, presolve"
 # cert panel, no captured-LP fill/nnz comparison -- so nothing here claims
 # bound-neutrality or net-positivity for 0.16.0 -> 0.18.0. The (a)/(b) split
 # stated above is what that measurement owes when it is taken.
-# 0.23.0 is the current pin (2026-11-14). It carries jkitchin/feral#234: the
+# 0.23.0 was the pin before 0.27.0 (2026-11-14). It carries jkitchin/feral#234: the
 # sparse Markowitz LU keeps its count heap only for the kernel, packs the active
 # submatrix, and adds `SparseLu::refactor_markowitz` (refactor in place, bit-
 # identical to a fresh factor). discopt calls it from
@@ -241,7 +241,18 @@ description = "Core MINLP solver: B&B engine, expression IR, presolve"
 #   (307 of 307 refactors in place);
 # - `cargo test -p discopt-core --lib` 1151 passed. The struct-literal break in
 #   0.23 (`NumericParams`, #231) is on the multifrontal side discopt does not use.
-feral = "0.23.0"
+# 0.27.0 is the current pin (2026-12-20, #2708). It adds `LuPivoting::MarkowitzSuhl`
+# (jkitchin/feral#232): the same threshold-Markowitz rule organised as Suhl and Suhl
+# (1990) do for LP bases, faster per factorization with a different pivot order.
+# `Markowitz` itself is held bit-identical to 0.22 by feral, so the bump alone moves
+# nothing: under `Markowitz`, 0.23.0 and 0.27.0 give identical status, objective,
+# iterations, refactor count and factor nnz on 7 MIPLIB LP relaxations. `FeralLU` now
+# factors under `MarkowitzSuhl` by default (`DISCOPT_LU_PIVOTING=markowitz` opts out;
+# graduation measurements on `lu_pivoting` in lp/simplex/linsolve.rs), and the in-place
+# gate and the `natural`-symbolic shortcut test `is_markowitz()` so either rule keeps
+# them. The `feral-ordering-core` 0.3.0 move (new `OrderingError::Interrupted`) is on
+# the ordering side discopt does not match on.
+feral = "0.27.0"
 # rayon: data-parallel iterators. Used (behind the `parallel` feature) to solve
 # the independent per-node LP relaxations of a B&B batch concurrently. The `1.10`
 # requirement is a caret range, so the lockfile resolves 1.12 and the old
@@ -253,6 +264,8 @@ rayon = { version = "1.10", optional = true }
 # a float ray cannot certify an LP's infeasibility when it must have an exactly-zero
 # reduced cost on a free column, so that check is done over the rationals.
 num-bigint = "0.4"
+# num-integer: gcd/lcm for the fraction-free exact solve (`lp/simplex/exact_ff.rs`, #2720).
+num-integer = "0.1"
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std"] }
 num-traits = "0.2"
 # libm: portable libm implementation. Provides erf() (and other special

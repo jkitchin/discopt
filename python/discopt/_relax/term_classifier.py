@@ -33,11 +33,12 @@ import math
 import threading
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 
 from discopt._flat_index import resolve_scalar_slot
+from discopt._relax.presolve_deadline import WalkDeadline
 from discopt._relax.scalarize import scalar_elements, scalar_matmul_contraction, static_shape
 from discopt._work_budget import WorkBudget
 from discopt.modeling.core import (
@@ -384,7 +385,7 @@ def _rebalance_additive(expr: Expression) -> Expression:
     return parts[0]
 
 
-def _contains_expandable_square(model: Model) -> bool:
+def _contains_expandable_square(model: Model, walk: Optional[WalkDeadline] = None) -> bool:
     """Return True if Python classification should distribute a non-leaf product.
 
     Covers two shapes the Rust arena classifier does NOT distribute, both of
@@ -483,6 +484,8 @@ def _contains_expandable_square(model: Model) -> bool:
         """
         stack: list[tuple[Expression, bool]] = [(root, False)]
         while stack:
+            if walk is not None:
+                walk.tick()
             expr, expanded = stack.pop()
             eid = id(expr)
             if eid in _seen:
@@ -1697,7 +1700,9 @@ def _classify_recursion_headroom(model: Model) -> int:
     return min(2000 + 6 * size, 600_000)
 
 
-def classify_nonlinear_terms(model: Model) -> NonlinearTerms:
+def classify_nonlinear_terms(
+    model: Model, abort_deadline: Optional[float] = None
+) -> NonlinearTerms:
     """Walk the model's expression DAG and catalog nonlinear term structure.
 
     Uses the Rust expression-arena classifier for polynomial/product models when
@@ -1718,13 +1723,24 @@ def classify_nonlinear_terms(model: Model) -> NonlinearTerms:
     factorable walks (issues #266/#271).
     """
 
+    # #2492: ``abort_deadline`` (an absolute ``time.perf_counter()`` time) bounds the
+    # Python walks; past it ``WalkDeadlineReached`` propagates and nothing is
+    # recorded. The Rust classifier is one uninterruptible call (0.74 s of 1.91 s on
+    # pedigree_ex1058's reformulation); the clock is read before it. ``None``: the
+    # walk as before.
+    walk = None if abort_deadline is None else WalkDeadline(abort_deadline)
+
     def _classify() -> tuple[NonlinearTerms, _RustAttempt]:
-        if _contains_expandable_square(model):
+        if _contains_expandable_square(model, walk):
             attempt = _RustAttempt(None, ROUTE_PY_EXPANDABLE_SQUARE)
         else:
+            if walk is not None:
+                walk.check()
             attempt = _classify_nonlinear_terms_rust(model)
             if attempt.terms is not None:
                 return attempt.terms, attempt
+        if walk is not None:
+            walk.check()
         return _classify_nonlinear_terms_python(model), attempt
 
     from .convexity.rules import _run_with_deep_recursion

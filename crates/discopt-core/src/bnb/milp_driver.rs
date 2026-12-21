@@ -5971,19 +5971,139 @@ fn record_fixing_outcome(rate: f64, infeasible: bool, improved: bool) {
     });
 }
 
+thread_local! {
+    /// Set by [`solve_presolved`] around a claim-mode reduced search
+    /// ([`claim_undecided_fallback_enabled`]).
+    static REDUCED_ABORT_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by [`reduced_abort_now`] when it stopped that search.
+    static REDUCED_UNRESOLVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arms [`reduced_abort_now`] for the search it encloses, restoring the previous state.
+struct ArmReducedAbort(bool);
+
+impl ArmReducedAbort {
+    fn enter(on: bool) -> Self {
+        Self(REDUCED_ABORT_ARMED.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for ArmReducedAbort {
+    fn drop(&mut self) {
+        REDUCED_ABORT_ARMED.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether an armed search stops now: it is not a sub-MIP, holds no incumbent, and has
+/// left a node unresolved (an unproven removal), so it can no longer return
+/// `Infeasible`. Records the stop for [`solve_presolved`].
+pub(super) fn reduced_abort_now(has_incumbent: bool, unresolved: bool) -> bool {
+    if has_incumbent || !unresolved || in_sub_mip() || !REDUCED_ABORT_ARMED.with(|c| c.get()) {
+        return false;
+    }
+    REDUCED_UNRESOLVED.with(|c| c.set(true));
+    true
+}
+
+/// `DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK` (#2720; default ON, `=0` opts out, garbage
+/// refused): in a solve that asked for presolve's infeasible verdict as a claim
+/// ([`MilpOptions::presolve_infeasible_claim`], the IIS probes), a reduced search that
+/// leaves a node unresolved with no incumbent stops there, and the original problem is
+/// solved instead, as every reduced infeasible verdict is outside claim mode.
+///
+/// **Why.** Such a search can no longer prove infeasibility, so the rest of it only
+/// costs time, and it ended `node_limit` with budget left (`OTHER` to the IIS engine).
+/// The engine re-solves such a probe presolve-off, but its final confirmation needs
+/// both configurations, so a set whose presolve-on solve stays undecided is never
+/// confirmed. Measured on MIPcc27 `misc05inf` (#2720): the reduced problem's node LPs
+/// are infeasible by about 2.6e-5 against coefficients of 500 and values up to 200,
+/// inside the exact Farkas test's margin (the #2142 guard), so they stay unresolved;
+/// the original rows certify the same set in 16 nodes. With the opt-out the ICB
+/// order's final confirmation failed and the answer fell back to an older checkpoint
+/// (incomplete); with it the 120 s, 4-thread entry completes (127 elements, all
+/// certified, as HiGHS).
+///
+/// **Why it is sound.** Nothing is concluded from the stopped search: the answer is the
+/// original problem's, whose verdicts are certificates.
+fn claim_undecided_fallback_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK") {
+            Err(_) => true,
+            Ok(v) => parse_switch("DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK", &v),
+        },
+    )
+}
+
+/// `DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE` (#2720; default ON, `=0` opts out, garbage refused): a
+/// heuristic sub-MIP runs inside
+/// [`crate::lp::simplex::farkas_exact::TrustFloatInfeasible`], so its LPs take a
+/// refused Farkas ray as infeasible without the exact rescue and its nodes are pruned
+/// on it, as HiGHS's sub-MIPs are. See that type for the measurement and soundness.
+fn submip_trust_lp_infeasible_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE") {
+            Err(_) => true,
+            Ok(v) => parse_switch("DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE", &v),
+        },
+    )
+}
+
 /// RAII marker for [`SUB_MIP_NEST`] around a heuristic sub-MIP solve.
-struct SubMipNest;
+struct SubMipNest {
+    /// Held for its drop (#2720).
+    _trust: Option<crate::lp::simplex::farkas_exact::TrustFloatInfeasible>,
+}
 
 impl SubMipNest {
     fn enter() -> Self {
         SUB_MIP_NEST.with(|c| c.set(c.get() + 1));
-        SubMipNest
+        // #2720: no certificate is issued here, so the LPs take their float verdicts.
+        SubMipNest {
+            _trust: submip_trust_lp_infeasible_enabled()
+                .then(crate::lp::simplex::farkas_exact::TrustFloatInfeasible::enter),
+        }
     }
 }
 
 impl Drop for SubMipNest {
     fn drop(&mut self) {
         SUB_MIP_NEST.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// Runs a node task under its spawning thread's sub-MIP state ([`SUB_MIP_NEST`] and
+/// the LP trust scope), restoring this thread's own on drop (#2720). A rayon worker
+/// waiting inside a sub-MIP's batch can steal a main-tree node task; it must not run
+/// it as a sub-MIP, least of all prune it on a float LP verdict.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+struct NestCarry {
+    nest: u32,
+    /// Held for its drop.
+    _trust: crate::lp::simplex::farkas_exact::TrustFloatCarry,
+}
+
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))] // used by the parallel batches
+impl NestCarry {
+    fn state() -> (u32, u32) {
+        (
+            SUB_MIP_NEST.with(|c| c.get()),
+            crate::lp::simplex::farkas_exact::trust_float_state(),
+        )
+    }
+
+    fn enter((nest, trust): (u32, u32)) -> Self {
+        NestCarry {
+            nest: SUB_MIP_NEST.with(|c| c.replace(nest)),
+            _trust: crate::lp::simplex::farkas_exact::TrustFloatCarry::enter(trust),
+        }
+    }
+}
+
+impl Drop for NestCarry {
+    fn drop(&mut self) {
+        SUB_MIP_NEST.with(|c| c.set(self.nest));
     }
 }
 
@@ -6354,6 +6474,42 @@ fn ns_project_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_NS_PROJECT_BASIS` (#2705): when the #2115 projection fails `Singular`,
+/// retry it with only the LP's basic columns annihilated
+/// ([`crate::lp::simplex::project::project_dual_closed_basic`]). Bound-changing (a
+/// node can get a bound where it had none), sound either way: the retry's enclosure
+/// is verified like the first one. Default ON since its §5 panel (2026-12-20);
+/// unset / `1` retries, `0` keeps the legacy ladder exactly, anything else is
+/// refused. Read once per process.
+///
+/// Measured (performance-plan §185): on swath1 the first projection failed on every
+/// call, so the leaves of the tree whose LP was optimal got no bound and pinned the
+/// search's dual bound below the optimum; how many depended on the pivot path's
+/// rounding noise. Graduation panel, OFF vs ON (MINLP corpus 74 at 20 s, MIPLIB-38
+/// and the 112-instance MIPLIB population on the Rust engine at 20 s, the #2115
+/// class of 17 at 60 s): no incorrect result, no certificate lost (59 -> 60, 32 ->
+/// 32, 21 -> 21, 11 -> 11); on the #2115 class it fired 63 times on 7 instances and
+/// tightened the final bound on all 5 of them that ended uncertified, wall where it
+/// fired 312.8 -> 312.4 s.
+fn ns_project_basis_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_NS_PROJECT_BASIS").unwrap_or_default();
+        parse_ns_project_basis(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn parse_ns_project_basis(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "" | "1" => Ok(true),
+        "0" => Ok(false),
+        t => Err(format!(
+            "DISCOPT_NS_PROJECT_BASIS={t:?}: use 1 (retry a singular NS projection over \
+             the basic columns, the default) or 0 (the legacy ladder)."
+        )),
+    }
+}
+
 /// #2115: the NS bound from `y` projected so that every open column whose reduced
 /// cost rides its open side by rounding noise has reduced cost **exactly** zero
 /// (`crate::lp::simplex::project`), evaluated rigorously over the projection's
@@ -6367,7 +6523,9 @@ fn ns_project_enabled() -> bool {
 /// produce. Valid for any `y`: weak duality holds for the exact `y*`, and the
 /// evaluation is a lower bound over every point of its enclosure.
 fn node_ns_bound_projected(d: &NsData, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
-    use crate::lp::simplex::project::{ns_bound_enclosed, project_dual_closed, ProjectFail};
+    use crate::lp::simplex::project::{
+        ns_bound_enclosed, project_dual_closed, project_dual_closed_basic, ProjectFail,
+    };
     if !ns_project_enabled() {
         return None;
     }
@@ -6378,7 +6536,16 @@ fn node_ns_bound_projected(d: &NsData, y: &[f64], l: &[f64], u: &[f64]) -> Optio
         Err(ProjectFail::Singular) => {
             crate::profile::incr(crate::profile::Ctr::NodeNsProjectTry);
             crate::profile::incr(crate::profile::Ctr::NodeNsProjectSingular);
-            return None;
+            // #2705: the retry over the basic columns, when the basis is known.
+            let basic = d.basic.as_deref()?;
+            crate::profile::incr(crate::profile::Ctr::NodeNsProjectBasisTry);
+            let pd =
+                project_dual_closed_basic(y, d.c, d.csc, m, n, l, |j| u[j] >= INF, basic).ok()?;
+            let g = ns_bound_enclosed(&pd, d.c, d.csc, m, n, d.b, l, u);
+            if g.is_some() {
+                crate::profile::incr(crate::profile::Ctr::NodeNsProjectBasisRescue);
+            }
+            return g;
         }
         Err(ProjectFail::TooLarge) => {
             crate::profile::incr(crate::profile::Ctr::NodeNsProjectTry);
@@ -6406,10 +6573,25 @@ struct NsData<'a> {
     tol: f64,
     inc: Option<f64>,
     obj_const: f64,
+    /// The LP's final basis, as a per-column "basic" mask, when known: the
+    /// [`node_ns_bound_projected`] retry over basic columns (#2705) needs it.
+    basic: Option<Vec<bool>>,
 }
 
-/// [`ns_ladder`] over a tree node's LP.
-fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
+/// The per-column "basic" mask of `basis` over `n` columns, or `None` when its
+/// length does not match.
+fn basic_mask(basis: &Basis, n: usize) -> Option<Vec<bool>> {
+    (basis.col_status.len() == n).then(|| {
+        basis
+            .col_status
+            .iter()
+            .map(|&s| s == crate::lp::basis::BASIC)
+            .collect()
+    })
+}
+
+/// [`ns_ladder`] over a tree node's LP, `basis` its final basis.
+fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64], basis: &Basis) -> Option<f64> {
     let d = NsData {
         csc: ctx.csc_rc,
         c: ctx.c_w,
@@ -6420,6 +6602,9 @@ fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> 
         tol: ctx.opts.simplex.tol,
         inc: ctx.inc_snapshot,
         obj_const: ctx.obj_const,
+        basic: ns_project_basis_enabled()
+            .then(|| basic_mask(basis, ctx.n_w))
+            .flatten(),
     };
     ns_ladder(&d, y, l, u)
 }
@@ -7720,7 +7905,13 @@ fn solve_presolved(
         // branching pseudocost, so this matters only for those integer transforms.
         highs_env::map_pscost_init(&p.keep_cols);
     }
-    let res2 = search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2);
+    // #2720: a claim-mode reduced search stops once it cannot prove infeasibility.
+    let arm = claim_undecided_fallback_enabled() && opts.presolve_infeasible_claim && !in_sub_mip();
+    REDUCED_UNRESOLVED.with(|c| c.set(false));
+    let res2 = {
+        let _g = ArmReducedAbort::enter(arm);
+        search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2)
+    };
     // After the search: its `begin_solve` resets the counters.
     crate::profile::record_phase(crate::profile::Phase::MilpPresolve, presolve_dur);
     crate::profile::incr(crate::profile::Ctr::MilpPresolveRuns);
@@ -7778,6 +7969,17 @@ fn solve_presolved(
     // Keying on `Optimal | Feasible` returned such an incumbent's objective with the
     // zero vector as its point (measured: `max_nodes = 0` on a 6-column equality
     // knapsack, objective 5.0 with x = 0, which violates `sum x = 1`).
+    // #2720: the claim-mode reduced search stopped undecided
+    // (`claim_undecided_fallback_enabled`): the original decides.
+    if REDUCED_UNRESOLVED.with(|c| c.replace(false)) {
+        if std::env::var("DISCOPT_MILP_PRESOLVE_LOG").is_ok() {
+            eprintln!(
+                "MILP presolve: reduced search cannot prove infeasibility; solving the original"
+            );
+        }
+        crate::profile::incr(crate::profile::Ctr::ClaimReducedUndecided);
+        return None;
+    }
     let has_x = res2.obj.is_finite();
     let mut res = res2;
     if has_x {
@@ -10283,6 +10485,9 @@ fn solve_milp_node_search(
                                     tol: opts.simplex.tol,
                                     inc: tm.incumbent().map(|(_, v)| v),
                                     obj_const,
+                                    basic: ns_project_basis_enabled()
+                                        .then(|| basic_mask(&root.basis, n_w))
+                                        .flatten(),
                                 };
                                 let g = ns_ladder(&d, &root.dual, &l_w, &u_w);
                                 if g.is_some() {
@@ -11508,6 +11713,16 @@ fn solve_milp_node_search(
             stop = MilpStop::Nodes;
             break;
         }
+        // #2720: a claim-mode reduced search that can no longer prove infeasibility.
+        if reduced_abort_now(
+            tm.incumbent().is_some(),
+            tm.stats().unresolved_floor.is_finite() || tm.stats().bound_unresolved,
+        ) {
+            gap_certified = false;
+            search_incomplete = true;
+            stop = MilpStop::Work;
+            break;
+        }
         if opts
             .max_work
             .is_some_and(|k| sub_mip_work(lp_iters, tm.stats().total_nodes, m + n) >= k)
@@ -11918,10 +12133,12 @@ fn solve_milp_node_search(
                     if batch.node_ids.len() >= PAR_MIN_BATCH && crate::parallel::threads_available()
                     {
                         let sink = crate::work::current();
+                        let nest = NestCarry::state();
                         (0..batch.node_ids.len())
                             .into_par_iter()
                             .map(|k| {
                                 let _w = crate::work::Scope::enter(sink.clone());
+                                let _n = NestCarry::enter(nest);
                                 solve_node(
                                     batch.node_ids[k],
                                     &batch.lb[k],
@@ -14564,8 +14781,8 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
             // points, only its NS bound over `bound_box` is: require it.
             let node_lp_bound = if ns_node_bound_enabled() || bound_box.is_some() {
                 match &bound_box {
-                    Some((bl, bu)) => node_ns_bound(ctx, rc, bl, bu),
-                    None => node_ns_bound(ctx, rc, full_l, full_u),
+                    Some((bl, bu)) => node_ns_bound(ctx, rc, bl, bu, &sol.basis),
+                    None => node_ns_bound(ctx, rc, full_l, full_u, &sol.basis),
                 }
                 .map(|g| g.min(sol.obj))
             } else {
@@ -14653,6 +14870,14 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
                 r
             } else {
                 verify_farkas_infeasible_csc(&sol.dual, ctx.csc, ctx.sb, &sl, &su, ctx.m_w, ctx.n_w)
+            };
+            // #2720: a heuristic sub-MIP prunes on its LP's verdict (`TrustFloatInfeasible`).
+            let proved = proved || {
+                let t = crate::lp::simplex::farkas_exact::trust_float_infeasible();
+                if t {
+                    crate::profile::incr(crate::profile::Ctr::NodeLpSubMipTrusted);
+                }
+                t
             };
             if proved {
                 // highs-parity P4.7 entry (counters only): how many LOCAL bound
@@ -17205,6 +17430,27 @@ pub fn solve_milp_csc(
 #[cfg(test)]
 mod tests {
 
+    /// #2720: a node task carries the sub-MIP nest and the LP trust of the thread that
+    /// spawned its batch, so a worker waiting inside a sub-MIP does not run a stolen
+    /// main-tree node as a sub-MIP; the worker's own state comes back afterwards.
+    #[test]
+    fn node_task_carries_its_spawners_sub_mip_state_2720() {
+        let top = NestCarry::state();
+        assert!(!in_sub_mip());
+        let nest = SubMipNest::enter();
+        let inside = NestCarry::state();
+        assert!(in_sub_mip());
+        {
+            let _c = NestCarry::enter(top);
+            assert!(!in_sub_mip());
+            assert!(!crate::lp::simplex::farkas_exact::trust_float_infeasible());
+        }
+        assert!(in_sub_mip());
+        assert_eq!(NestCarry::state(), inside);
+        drop(nest);
+        assert_eq!(NestCarry::state(), top);
+    }
+
     /// One row `a x + sigma s = b` over integer `x` (bounds [-3, 3]) and slack box
     /// `[sl, su]`, in the driver's standard form.
     fn one_row(
@@ -17355,6 +17601,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ns_project_basis_parses_or_refuses_2705() {
+        let mut checks = 0;
+        for (raw, want) in [("", true), ("0", false), (" 1 ", true), ("1", true)] {
+            assert_eq!(parse_ns_project_basis(raw), Ok(want), "{raw:?}");
+            checks += 1;
+        }
+        for raw in ["on", "true", "2", "yes"] {
+            assert!(
+                parse_ns_project_basis(raw).is_err(),
+                "{raw:?} must be refused"
+            );
+            checks += 1;
+        }
+        assert_eq!(checks, 8);
+    }
+
     /// 8.33: a root round's bare NS bound abstains on a basic surplus whose reduced
     /// cost is rounding noise of the wrong sign (its box is open above, so the noise
     /// times infinity sinks the bound); the node ladder certifies it. `min x + y`,
@@ -17384,6 +17647,7 @@ mod tests {
             tol: 1e-9,
             inc: None,
             obj_const: 0.0,
+            basic: None,
         };
         let g = ns_ladder(&d, &y, &l, &u).expect("the ladder abstained too");
         assert!(
