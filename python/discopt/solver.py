@@ -35920,25 +35920,6 @@ def _gauss_newton_auto_stalled(
 
 
 def _solve_continuous(
-    *args: Any, abs_gap_tol: Optional[float] = None, **kwargs: Any
-) -> SolveResult:
-    """:func:`_solve_continuous_impl` with the caller's absolute gap request in force.
-
-    ``abs_gap_tol`` (#2735) is what the convex certificate refines its bound
-    towards (:data:`_CERT_ABS_GAP_TOL`); the polish and Gauss-Newton re-solves made
-    inside inherit it. ``None`` keeps any enclosing request, else the default
-    :data:`_DEFAULT_ABS_GAP_TOL`.
-    """
-    if abs_gap_tol is None:
-        return _solve_continuous_impl(*args, **kwargs)
-    token = _CERT_ABS_GAP_TOL.set(_resolve_abs_gap_tolerance(abs_gap_tol))
-    try:
-        return _solve_continuous_impl(*args, **kwargs)
-    finally:
-        _CERT_ABS_GAP_TOL.reset(token)
-
-
-def _solve_continuous_impl(
     model: Model,
     time_limit: float,
     ipopt_options: Optional[dict],
@@ -35958,6 +35939,7 @@ def _solve_continuous_impl(
     widen_columns: Optional[tuple[np.ndarray, np.ndarray]] = None,
     widened_out: Optional[list] = None,
     withheld_out: Optional[list] = None,
+    abs_gap_tol: Optional[float] = None,
 ) -> SolveResult:
     """Solve a purely continuous model directly with NLP solver (no B&B).
 
@@ -35996,7 +35978,42 @@ def _solve_continuous_impl(
     "barrier_parameter"}``, with the primal half already delivered as
     ``initial_point``. It is honoured on the POUNCE backend and ignored (with a
     log line) elsewhere, since only POUNCE exposes a primal-dual start.
+
+    ``abs_gap_tol`` (#2735) is what the convex certificate refines its bound
+    towards (:data:`_CERT_ABS_GAP_TOL`); the polish and Gauss-Newton re-solves made
+    inside inherit it. ``None`` keeps any enclosing request, else the default
+    :data:`_DEFAULT_ABS_GAP_TOL`.
     """
+    if abs_gap_tol is not None:
+        # Re-enter with the request in force. Every parameter is passed by name
+        # (no ``*args`` wrapper): ``test_912_wall_budget_inventory`` maps a clock
+        # read handed in as ``t_start`` to the deadline gates in this body, and a
+        # signature it cannot read hides them.
+        token = _CERT_ABS_GAP_TOL.set(_resolve_abs_gap_tolerance(abs_gap_tol))
+        try:
+            return _solve_continuous(
+                model,
+                time_limit,
+                ipopt_options,
+                t_start,
+                nlp_solver=nlp_solver,
+                initial_point=initial_point,
+                warm_start=warm_start,
+                gap_tolerance=gap_tolerance,
+                certify_convex=certify_convex,
+                tighten_bounds=tighten_bounds,
+                raw_status_out=raw_status_out,
+                pounce_scaling=pounce_scaling,
+                equilibrate_rows=equilibrate_rows,
+                midpath_out=midpath_out,
+                withhold_diverging=withhold_diverging,
+                pinned_out=pinned_out,
+                widen_columns=widen_columns,
+                widened_out=widened_out,
+                withheld_out=withheld_out,
+            )
+        finally:
+            _CERT_ABS_GAP_TOL.reset(token)
     # Single-NLP solves need reliable KKT convergence. The pure-JAX IPM's
     # acceptable-tolerance check only covers bound complementarity, so on
     # problems with unbounded variables and inequality constraints it can
