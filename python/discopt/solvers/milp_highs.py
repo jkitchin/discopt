@@ -876,7 +876,10 @@ def _solve_milp_once(
     if not presolve:
         opts.append(("presolve", "off"))
     if time_limit is not None:
-        opts.append(("time_limit", float(time_limit)))
+        # A caller's remainder can arrive a hair below zero (measured -1.8e-4 s in CI on
+        # 4stufen); HiGHS rejects a negative ``time_limit`` with kError, which raised out
+        # of the solve. A spent budget is a time limit, as the Rust engine reads it.
+        opts.append(("time_limit", max(0.0, float(time_limit))))
     if max_nodes is not None:
         opts.append(("mip_max_nodes", _clamp_nodes(max_nodes)))
     for key, val in opts:
