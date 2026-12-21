@@ -3386,14 +3386,22 @@ impl<'a> PreparedDual<'a> {
                             if dual_feasible(n, &stat, l, u, &dvec, tol) {
                                 // In-engine refined recovery (discopt#364): if the
                                 // working factor's growth signal flags possible digit
-                                // loss, recompute x_B from a fresh, refinement-polished
-                                // factorization and re-verify primal feasibility on the
-                                // sharper values. If the sharper x_B reveals an
-                                // infeasibility the drifted one hid, hand to the robust
-                                // cold solve rather than certify a wrong optimum;
-                                // otherwise certify with the sharper x_B. Sound either
-                                // way — the decision is only ever made *more* accurate,
-                                // and the common (benign-growth) path is untouched.
+                                // loss, re-derive the optimality decision from a
+                                // fresh, refinement-polished factorization of the
+                                // same basis: x_B (a hidden primal infeasibility ->
+                                // cold solve) AND the reduced costs (#2708: a hidden
+                                // dual infeasibility -> cold solve), and certify with
+                                // the sharper values. If the fresh factorization is
+                                // refused, the basis is numerically singular and the
+                                // flagged working factor is the only evidence of
+                                // optimality: that is no certificate, so this also
+                                // hands to the cold solve. Measured (#2708): on the
+                                // nous1 node LP under feral's `MarkowitzSuhl`, growth
+                                // 2.9e7, the fresh factor refused the final basis
+                                // (rank 367 of 368), and certifying anyway returned
+                                // `Optimal` at 1.21010 against HiGHS's 1.20608 with
+                                // duals whose exact Lagrangian bound is -0.170. The
+                                // primal side already refuses there (`LpAuditRowsFail`).
                                 //
                                 // growth is one-sided (see KAPPA_REFINE_TRIGGER): it
                                 // cannot see a near-singular basis that elimination
@@ -3408,41 +3416,67 @@ impl<'a> PreparedDual<'a> {
                                             basis_condition(&mut lu, sp, m, &basis)
                                                 .is_some_and(|k| k > line)
                                         });
-                                let refined_xb: Option<Vec<f64>> = if unstable {
+                                let mut refined: Option<(Vec<f64>, FeralLU)> = None;
+                                if unstable {
                                     crate::profile::incr(
                                         crate::profile::Ctr::RefinedRecoveryAttemptsDual,
                                     );
-                                    match refined_basic_values(sp, b, n, m, l, u, &basis, &stat) {
-                                        Some(xb_r) => {
-                                            if select_leaving_slots(
-                                                m,
-                                                &basis,
-                                                &lb_b,
-                                                &ub_b,
-                                                &gamma,
-                                                &xb_r,
-                                                tol,
-                                                bland,
-                                                tolerated.as_deref(),
-                                            )
-                                            .is_some()
-                                            {
-                                                crate::profile::incr(
-                                                    crate::profile::Ctr::RefinedRecoveryRescuesDual,
-                                                );
-                                                return None; // sharper x_B infeasible → cold fallback
-                                            }
-                                            Some(xb_r)
-                                        }
-                                        None => None, // fresh factor failed; keep the exact x_B
+                                    let Some((xb_r, mut fresh)) =
+                                        refined_basic_values(sp, b, n, m, l, u, &basis, &stat)
+                                    else {
+                                        crate::profile::incr(
+                                            crate::profile::Ctr::RefinedRecoveryFactorFailDual,
+                                        );
+                                        return None; // no fresh factor of B → cold fallback
+                                    };
+                                    if select_leaving_slots(
+                                        m,
+                                        &basis,
+                                        &lb_b,
+                                        &ub_b,
+                                        &gamma,
+                                        &xb_r,
+                                        tol,
+                                        bland,
+                                        tolerated.as_deref(),
+                                    )
+                                    .is_some()
+                                    {
+                                        crate::profile::incr(
+                                            crate::profile::Ctr::RefinedRecoveryRescuesDual,
+                                        );
+                                        return None; // sharper x_B infeasible → cold fallback
                                     }
-                                } else {
-                                    None
+                                    let dual_ok =
+                                        refined_reduced_costs(&mut fresh, sp, c, n, &basis)
+                                            .is_some_and(|(d_r, _)| {
+                                                dual_feasible(n, &stat, l, u, &d_r, tol)
+                                            });
+                                    if !dual_ok {
+                                        crate::profile::incr(
+                                            crate::profile::Ctr::RefinedRecoveryDualInfeasDual,
+                                        );
+                                        return None; // sharper d infeasible → cold fallback
+                                    }
+                                    refined = Some((xb_r, fresh));
+                                }
+                                // Duals are exported from the fresh factor when there
+                                // is one: the flagged working factor's are no sharper
+                                // than its x_B.
+                                let (refined_xb, mut fresh_lu) = match refined {
+                                    Some((xb_r, f)) => (Some(xb_r), Some(f)),
+                                    None => (None, None),
                                 };
                                 let xb_final: &[f64] = refined_xb.as_deref().unwrap_or(&xb);
+                                // Unflagged: the working factor, whose refined solves
+                                // are its plain ones (no numeric focus), bit for bit.
+                                let cert_lu: &mut FeralLU = match fresh_lu.as_mut() {
+                                    Some(f) => f,
+                                    None => &mut lu,
+                                };
                                 if let Some(cc) = self.clean_c {
                                     if let Some((d_clean, y_clean)) =
-                                        recompute_reduced_costs(&mut lu, sp, cc, n, &basis)
+                                        refined_reduced_costs(cert_lu, sp, cc, n, &basis)
                                     {
                                         if dual_feasible(n, &stat, l, u, &d_clean, tol) {
                                             crate::profile::incr(
@@ -3477,7 +3511,7 @@ impl<'a> PreparedDual<'a> {
                                 // Row duals `y = B⁻ᵀ c_B` for the safe dual bound;
                                 // empty (caller falls back) if the btran fails.
                                 let mut y: Vec<f64> = basis.iter().map(|&j| c[j]).collect();
-                                let dual = if lu.btran(&mut y).is_ok() {
+                                let dual = if cert_lu.btran_refined(&mut y).is_ok() {
                                     y
                                 } else {
                                     Vec::new()
@@ -4492,8 +4526,9 @@ fn basis_condition(lu: &mut FeralLU, sp: &SparseCols, m: usize, basis: &[usize])
 /// Forrest–Tomlin update error across pivots; a fresh factor of the same basis
 /// carries none of it, and refinement then polishes the residual `b − B·x`, so the
 /// optimality decision is made on the sharpest `x_B` available — recovered *inside*
-/// the engine rather than by handing off to another solver. Returns `None` if the
-/// fresh factorization or refined solve fails (the caller keeps its existing `x_B`).
+/// the engine rather than by handing off to another solver. Returns the fresh factor
+/// too, for the caller's refined duals (#2708). `None` if the fresh factorization or
+/// refined solve fails: the caller then has no certificate for this basis.
 #[allow(clippy::too_many_arguments)]
 fn refined_basic_values(
     sp: &SparseCols,
@@ -4504,7 +4539,7 @@ fn refined_basic_values(
     u: &[f64],
     basis: &[usize],
     stat: &[i8],
-) -> Option<Vec<f64>> {
+) -> Option<(Vec<f64>, FeralLU)> {
     // Sparse basis columns straight from the CSC view, in the canonical form
     // (sorted rows, exact zeros dropped) that `factorize` read off the dense
     // scatter this used to build -- so the route decision, the factor and the
@@ -4523,7 +4558,7 @@ fn refined_basic_values(
     lu.factorize_sparse(m, &cols).ok()?;
     let mut xb = reduced_rhs(sp, b, n, l, u, stat);
     lu.ftran_refined(&mut xb).ok()?;
-    Some(xb)
+    Some((xb, lu))
 }
 
 /// Exact reduced costs `d_j = c_j − yᵀA_j` (with `y = B⁻ᵀ c_B`) for every column,
@@ -4620,6 +4655,27 @@ fn recompute_reduced_costs(
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let mut y: Vec<f64> = basis.iter().map(|&j| c[j]).collect();
     if lu.btran(&mut y).is_err() {
+        return None;
+    }
+    let mut d = vec![0.0; n];
+    for (j, dj) in d.iter_mut().enumerate() {
+        *dj = c[j] - sp.dot(j, &y);
+    }
+    Some((d, y))
+}
+
+/// [`recompute_reduced_costs`] with the row duals from `btran_refined`: refined
+/// against the true basis on a numeric-focus factor (the fresh one of
+/// [`refined_basic_values`]), and the plain `btran`, bit for bit, on any other.
+fn refined_reduced_costs(
+    lu: &mut FeralLU,
+    sp: &SparseCols,
+    c: &[f64],
+    n: usize,
+    basis: &[usize],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let mut y: Vec<f64> = basis.iter().map(|&j| c[j]).collect();
+    if lu.btran_refined(&mut y).is_err() {
         return None;
     }
     let mut d = vec![0.0; n];
@@ -6839,6 +6895,61 @@ mod tests {
         );
     }
 
+    /// #2708: the warm dual's optimal exit must not certify `Optimal` from a
+    /// working factor its growth signal flags when a fresh factorization of the
+    /// final basis is refused. Measured on the nous1 node LP with feral's
+    /// `MarkowitzSuhl` pivot order (pinned here; the default rule never reaches
+    /// this exit on it): growth 2.9e7, the final basis numerically singular (rank
+    /// 367 of 368), and the exit returned `Optimal` at 1.21010, HiGHS 1.20608, with
+    /// duals whose exact Lagrangian bound is -0.170. The exit now hands to the cold
+    /// solve; whatever decides the LP after that must match HiGHS. The counter
+    /// proves the refused-factor branch ran (CLAUDE.md §6).
+    #[test]
+    fn flagged_factor_without_fresh_refactor_is_not_certified_2708() {
+        super::super::linsolve::pin_feral_for_this_thread();
+        super::super::linsolve::pin_pivoting_for_this_thread(feral::LuPivoting::MarkowitzSuhl);
+        let _guard = crate::profile::test_guard();
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let o = SimplexOptions {
+            warm_flip_boxed: true,
+            ..legacy_lp_opts()
+        };
+        let json = include_str!("../../bnb/testdata/nous1_inherited_basis_numerical_lp.json");
+        let (m, n, col_ptr, row_idx, vals, c, l, u, b, basic_vars, col_status) =
+            parse_stall_fixture(json);
+        let sp = SparseCols::from_csc(col_ptr, row_idx, vals);
+        let start = Basis {
+            col_status,
+            basic_vars,
+        };
+        reset();
+        set_enabled(true);
+        let sol = solve_lp_warm_csc_counted(sp.clone(), m, n, &c, &l, &u, &b, Some(&start), &o);
+        let refused = counter(Ctr::RefinedRecoveryFactorFailDual);
+        set_enabled(false);
+        assert!(
+            refused >= 1,
+            "the flagged exit with a refused fresh factor must have been reached"
+        );
+        let highs = 1.2060754564327338;
+        if sol.status == LpStatus::Optimal {
+            assert!(
+                (sol.obj - highs).abs() <= 1e-6 * (1.0 + highs),
+                "obj {} vs HiGHS {highs}",
+                sol.obj
+            );
+        } else {
+            // Undecided is sound; the engine's rescue stage then decides it.
+            let after = logical_dual_rescue(sol, &sp, m, n, &c, &l, &u, &b, &o);
+            assert_eq!(after.status, LpStatus::Optimal);
+            assert!(
+                (after.obj - highs).abs() <= 1e-6 * (1.0 + highs),
+                "obj {} vs HiGHS {highs}",
+                after.obj
+            );
+        }
+    }
+
     /// #2142: a GDPlib cstr big-M node LP the warm dual cannot decide. From the
     /// capture's start basis (the kernel's: `warm_flip_boxed`) the dual reaches the
     /// empty-ratio-test exit with the leaving row off its bound by ~1e-8, a fresh
@@ -7445,6 +7556,11 @@ mod tests {
     fn unstable_pivot_recovery_is_not_gated_on_a_deadline() {
         // Measured on feral's pivot path: exactly one near-zero pivot to recover.
         super::super::linsolve::pin_feral_for_this_thread();
+        // ... under feral's `Markowitz` pivot order, whatever `DISCOPT_LU_PIVOTING`
+        // says: `MarkowitzSuhl` (#2708) moves the dual path; measured, the legacy arm
+        // then bails on two unstable pivots, not one. This test pins the recovery
+        // option, not the LU rule, so it keeps the rule its fixture was measured on.
+        super::super::linsolve::pin_pivoting_for_this_thread(feral::LuPivoting::Markowitz);
         let _guard = crate::profile::test_guard();
         use crate::profile::{counter, reset, set_enabled, Ctr};
 
