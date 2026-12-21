@@ -18691,6 +18691,14 @@ def _heur_first_extend_enabled() -> bool:
 #: Parity phase 5: the factor on a pre-start heuristic's first-pass cap that its
 #: second-pass cap gets (:func:`_heur_first_prestart_rerun_enabled`).
 _HEUR_FIRST_PRESTART_RERUN_GROWTH = 2.0
+#: The pre-start heuristics :func:`_heur_first_prestart_rerun_enabled` reruns: the LP
+#: pump, as that flag was measured (section 153). Not ``locks``, which joined the
+#: pre-start list later: its points came at 2.0-3.5 s of its 3.6 s cap (its
+#: ``_HEUR_FIRST_LOCKS_SHARE``), and rerun first it took 7.2 s of nuclear25a's 9 s
+#: second pass, after which the pump's rerun, which finds that point with the
+#: ``DISCOPT_LP_PUMP_GROWING_CAP`` memory in 5.2 s, was skipped (#2770). LP-only
+#: undercover has its own rerun (``_heur_first_uc_lp_rerun_enabled``).
+_HEUR_FIRST_PRESTART_RERUNNABLE = frozenset({"lp_feasibility_pump"})
 
 
 def _heur_first_cut_first_enabled() -> bool:
@@ -18964,22 +18972,27 @@ def _heur_first_run(
         pre.append(schedule[0])
         schedule = schedule[1:]
     worker = _heur_start_worker_launch(model, budget, t0, backend, pre, tuning)
+    from discopt._relax.lp_feasibility_pump import pump_memory_scope
+
     try:
-        return _heur_first_after_pre(
-            model,
-            budget,
-            t0,
-            deadline,
-            backend,
-            ext,
-            ext_until,
-            tuning,
-            schedule,
-            pre,
-            start_deadline,
-            uc_lp_tried,
-            worker,
-        )
+        # ``DISCOPT_LP_PUMP_GROWING_CAP``: a second-pass rerun of the LP pump continues
+        # the first pass's sequence, within this phase and no further.
+        with pump_memory_scope():
+            return _heur_first_after_pre(
+                model,
+                budget,
+                t0,
+                deadline,
+                backend,
+                ext,
+                ext_until,
+                tuning,
+                schedule,
+                pre,
+                start_deadline,
+                uc_lp_tried,
+                worker,
+            )
     finally:
         if worker is not None:
             worker.kill()
@@ -19030,6 +19043,7 @@ def _heur_first_after_pre(
             return got
         if (
             _status == "time_limit"
+            and name in _HEUR_FIRST_PRESTART_RERUNNABLE
             and name not in dict(schedule)
             and _heur_first_prestart_rerun_enabled()
         ):
@@ -19123,6 +19137,13 @@ def _heur_first_after_pre(
         # remainder; in the second pass it gets ``_HEUR_FIRST_PRESTART_RERUN_GROWTH``
         # times the cap it stopped at, as a share of the extension (the ``floor``
         # skips it when the extension is too short for that to grow).
+        # A pre-start heuristic stopped on its cap heads the second pass, as
+        # ``_heur_first_prestart_rerun_enabled`` documents: #2535's cut-first order
+        # below puts the heuristics in ``cut`` first, and a pre-start one was never in
+        # it, so it ran after them; on nuclear25a and crudeoil_li05 ``nonconvex_pump``
+        # (cut, share 1.0) then took the whole extension and the pump never reran
+        # (#2770). ``starved`` lists the pre-start ones first, in the order they ran.
+        cut.update(pre_starved)
         for n, c in pre_starved.items():
             grown = min(1.0, _HEUR_FIRST_PRESTART_RERUN_GROWTH * c / ext)
             # LP-only undercover also has a scheduled slot: the larger share wins.
