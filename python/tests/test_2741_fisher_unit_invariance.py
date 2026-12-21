@@ -96,3 +96,14 @@ def test_indefinite_block_keeps_signed_inverse():
     cov, rank, unident = _free_fim_inverse(F)
     assert rank == 3 and not unident.any()
     np.testing.assert_allclose(cov, np.linalg.inv(F), rtol=1e-9)
+
+
+def test_zero_diagonal_with_coupling_is_not_unidentified():
+    """[[0, 1], [1, 0]] is nonsingular (an indefinite observed Hessian off a minimum)."""
+    F = np.array([[0.0, 1e6], [1e6, 3.0]])
+    cov, rank, unident = _free_fim_inverse(F)
+    assert rank == 2 and not unident.any()
+    np.testing.assert_allclose(cov, np.linalg.inv(F), rtol=1e-12, atol=1e-20)
+    cov, rank, unident = _free_fim_inverse(np.array([[0.0, 1.0], [1.0, 0.0]]))
+    assert rank == 2 and not unident.any()
+    np.testing.assert_allclose(cov, [[0.0, 1.0], [1.0, 0.0]], atol=1e-15)

@@ -945,6 +945,12 @@ def _free_fim_inverse(F_ff: np.ndarray) -> tuple[np.ndarray, int, np.ndarray]:
     """
     n = F_ff.shape[0]
     d = np.sqrt(np.abs(np.diag(F_ff)))
+    # A zero diagonal entry with a nonzero off-diagonal (an indefinite observed
+    # Hessian away from a minimum, e.g. [[0, 1], [1, 0]]) is not an uninformed
+    # parameter: scale that row by its largest entry instead. Only an all-zero
+    # row keeps d = 0 and is reported unidentified.
+    row_max = np.max(np.abs(F_ff), axis=1) if n else np.zeros(0)
+    d = np.where((d == 0) & (row_max > 0), np.sqrt(row_max), d)
     Dinv = np.zeros(n, dtype=np.float64)
     np.divide(1.0, d, out=Dinv, where=d > 0)
     S = Dinv[:, None] * F_ff * Dinv[None, :]
