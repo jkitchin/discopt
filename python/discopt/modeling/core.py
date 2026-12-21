@@ -14217,15 +14217,10 @@ class Model:
         # watercontamination0202's 106,711 scalar variables, past ``time_limit``.
         # When every value is a scalar one ``fromiter`` finds them; otherwise every
         # variable is tested, as before.
+        from discopt._relax.model_utils import scalar_values
+
         candidates = None
-        try:
-            with _warnings.catch_warnings():
-                # A size-1 array that is not 0-d converts with a DeprecationWarning;
-                # such a point takes the full test.
-                _warnings.simplefilter("error", DeprecationWarning)
-                values = _np.fromiter(point.values(), dtype=_np.float64, count=len(point))
-        except (TypeError, ValueError, DeprecationWarning):
-            values = None
+        values = scalar_values(list(point.values()))
         if values is not None:
             with _np.errstate(invalid="ignore"):
                 big = _np.abs(values) >= _on_side

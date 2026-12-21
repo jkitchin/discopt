@@ -59,28 +59,40 @@ def flat_column_flags(variables, predicate) -> np.ndarray:
     return np.repeat(flags, sizes)
 
 
+def scalar_values(values) -> "np.ndarray | None":
+    """``values`` read as one float64 array when every one is a scalar (a Python
+    number, a numpy scalar or a 0-d array), else ``None``.
+
+    #2723. The test is by type, not by catching what ``np.fromiter`` does with a
+    size-1 array of ``ndim > 0`` (a ``DeprecationWarning``): catching it means
+    entering ``warnings.catch_warnings``, which resets every warning registry and
+    made a solve warning print at every solve under a ``"once"`` filter (#2665).
+    """
+    values = values if isinstance(values, (list, tuple)) else list(values)
+    for v in values:
+        if isinstance(v, np.ndarray) and v.ndim != 0:
+            return None
+    try:
+        return np.fromiter(values, dtype=np.float64, count=len(values))
+    except (TypeError, ValueError):
+        return None
+
+
 def flat_values(values) -> np.ndarray:
     """Concatenate ``values`` (scalars or arrays) into one flat float64 array, each
     raveled in order -- ``np.concatenate([np.atleast_1d(np.asarray(v, float)).ravel()
     ...])``, bit for bit.
 
     #2723: when every value is a scalar (a Python number or a 0-d array, what a
-    ``SolveResult.x`` over scalar variables holds) one ``fromiter`` reads them.
-    A value that is not a scalar makes ``fromiter`` raise (``ValueError``, or the
-    ``DeprecationWarning`` a size-1 array of ``ndim > 0`` converts with, raised
-    here), and the per-value concatenation runs instead.
+    ``SolveResult.x`` over scalar variables holds) one ``fromiter`` reads them
+    (:func:`scalar_values`); otherwise the per-value concatenation runs.
     """
-    import warnings
-
     values = values if isinstance(values, (list, tuple)) else list(values)
     if not values:
         return np.zeros(0, dtype=np.float64)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
-            return np.fromiter(values, dtype=np.float64, count=len(values))
-    except (TypeError, ValueError, DeprecationWarning):
-        pass
+    out = scalar_values(values)
+    if out is not None:
+        return out
     return np.concatenate([np.atleast_1d(np.asarray(v, dtype=np.float64)).ravel() for v in values])
 
 
