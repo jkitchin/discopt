@@ -26295,3 +26295,84 @@ seeded search), not the cause; overruns to 32-34 s occur without the flag on oth
 instances (nd_netgen-3000-1-1-b-b-ns_7 at 34.1 s).
 
 Scripts and run data are in the session scratchpad, not committed.
+
+### 192.14 #2770 work items 2-4: what the phase gives each heuristic, and three cheaper steps
+
+Measured on `cb39fc3`..`b02d544`, 4 vCPUs, 30 s solves one at a time unless stated,
+1-minute load 0.7-5 (printed with every run; the scratchpad keeps them). A probe wrapped
+`solver._heur_first_try` to log each phase heuristic's start, cap, wall and status.
+
+**Item 2: heuristics that need 8-15 s.** The phase starts 4-10 s into the solve and its
+second pass ends at 0.7 of the limit (21 s). On sjup2, nd_netgen-2000-3-4-b-a-ns_7 and
+nd_netgen-3000-1-1-b-b-ns_7, `locks` runs first and spends its whole 3.6 s cap without a
+point; LP-only undercover then gets 4.7-5.1 s. Given the phase alone (every other phase
+heuristic off), undercover finds sjup2 in 8.1-8.3 s (2 of 2) and nd_netgen-2000-3-4 in
+5.4-6.1 s (2 of 2). Three causes, each fixed behind a default-OFF flag or as a status fix:
+
+- *A cover MIP out of time read as `declined`.* The Rust MILP reports a time stop as
+  `ITERATION_LIMIT`; `compute_cover` read any missing cover as "no cover", so undercover
+  returned `declined` and the second pass, which reruns only heuristics stopped on time,
+  never reran it (sjup2 at caps 2-3.5 s: `declined`; now `time_limit`). Not flagged: a
+  status the phase reads, now the true one.
+- *LP-only undercover was never rerun* (`DISCOPT_HEUR_FIRST_UC_LP_RERUN`): the pre-start
+  rerun excluded a heuristic that also has a scheduled slot, and that slot skips the LP
+  reference once tried. Rerun first in the second pass with the LP reference:
+  nd_netgen-2000-3-4 a point in 3 of 3 runs ON, 0 of 3 OFF (cap 8.1-8.2 s).
+- *The cover MIP's size* (`DISCOPT_UNDERCOVER_FAST_COVER`): a clause of single-column
+  sets (a bilinear `x_i x_j`) was a continuous `z` and a row per set; it is one row
+  `sum y >= 1`. sjup2's MIP: 129,960 x 87,368 -> 43,320 x 728, 4.7 -> 3.1 s; 117 covers
+  over the in-repo corpus plus #2492's 33 take 4.8 s instead of 8.2 s; 7 of the 117
+  break a tie differently (same size). With the flag off all 117 are identical to before.
+  The same flag keeps a proven-optimal cover per model for reuse (three solves of
+  sjup2's MIP gave the same 360 columns). sjup2: a point in 2 of 3 runs ON, inside
+  undercover's first cap, against 0 of 9 before. HiGHS solves the same cover MIP in
+  64-67 s, so the engine stays.
+
+nd_netgen-3000-1-1-b-b-ns_7 and pooling_sppc3tp stay out of reach of the phase. On the
+first, undercover's sub-MIP is infeasible after its fixing (4.8 s of propagation) and
+`oa_rounding` finds nothing at 6.7 s (section 183.4: it needs 7.7 s after an 8 s start).
+On the second the phase starts at 10 s and undercover needs about 16 s (LP 2.8 s, fixing
+2.6 s, sub-MIP 0.4 s, completion about 10 s).
+
+**Item 3: nuclear25a and crudeoil_li05.** SCIP 10 (pyscipopt 6.3) finds each in 1.68 s and
+0.51 s, an assignment of its feasibility pump completed by subnlp; both points pass
+`verify_point`. With SCIP's integers fixed, discopt's subnlp completes in 0.07-0.47 s of
+NLP from SCIP's continuous values or from discopt's own start, so the NLP is not the
+gap. The integer assignments are: discopt's own rounding differs from SCIP's on 48 of
+650 (nuclear25a) and 22 of 132 (crudeoil_li05) integer columns, and SCIP cannot complete
+the first (30 s) and proves the second infeasible. discopt's LP pump finds nuclear25a on
+its fifth assignment, at 22.3 s standalone: the first four end in an NLP error at the 5 s
+per-completion cap, the fifth completes in 0.94 s. On crudeoil_li05 the pump's third
+assignment works (24.6 s); the first two cost about 5 s of node-FBBT refutation that
+refutes nothing plus the 5 s cap, and SCIP proves both infeasible in 0.01 s. nuclear25a
+is not nuclear14a's mechanism at a larger size: its start converges in 6.7-6.9 s, and
+from that start subnlp, `round_and_fix` and `linear_rounding` all find nothing, where on
+nuclear14a all three do.
+
+`DISCOPT_LP_PUMP_GROWING_CAP` gives the pump's first completion 1 s and grows each next
+cap by 1.25 after a completion without a point (a flat 1 s cap gives the same five
+assignments and the point at 6.2 s; a flat 0.5 s loses both instances), and keeps the
+assignments tried within the heuristics-first phase, so a second-pass rerun continues the
+sequence instead of repeating it. At the phase's budgets (a 2.7 s call, then a 5.4 s
+rerun) it finds nuclear25a in the rerun (5.22 s of 5.4); off, the rerun repeats the first
+assignment. `DISCOPT_HEUR_FIRST_PRESTART_RERUN` now reruns the pump only (as it was
+measured, section 153; `locks`, added to the pre-start list later, took 7.2 s of
+nuclear25a's 9 s second pass) and first, as its docstring says (#2535's cut-first order
+had put it behind `nonconvex_pump`, share 1.0, which then took the whole extension). In
+30 s solves this is still 0 of 3 on nuclear25a (the rerun runs 5.4 s and needs about 5.2
+of it alone) and 0 of 3 on crudeoil_li05. What would close it, not built: a sound check of
+a fixed assignment before its completion (SCIP's root LP refutes both bad crudeoil_li05
+assignments; discopt's integer-row screen catches neither).
+
+**Item 4: pedigree_ex1058.** In 17 solves, 2 found a point (both by `linear_rounding` in
+the second pass); no other component found one in any run (the model is deeper than the
+dive's gate, undercover's cover is all 1,058 columns, and the start is bit-identical
+across runs). `linear_rounding`'s rounding MILP adopts first the driver's starting
+incumbent (L1 76.695), which satisfies the one quadratic row (body 72.5 <= 75), then
+closer incumbents (L1 34.2-34.8) that violate it by 31.5-38, and returns only its last.
+Whether the heuristic finds the point depends on where the MILP's time limit falls: at a
+2.5 s cap 3 of 3, at 3, 3.5, 5 and 10 s 0 of 3 each. The sub-NLP cannot repair a violating
+point (the integers fixed, the continuous columns cannot move the row). Killed: the
+rounding MILP with the quadratic row as lazy first-order cuts (0 of 8), and the solve's own
+binary-multilinear MILP standalone (no point in 15 s). The lever built for it is an
+incumbent pool from the Rust MILP, checked point by point by the rounding heuristics.

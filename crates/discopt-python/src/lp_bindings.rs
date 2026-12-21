@@ -1558,7 +1558,7 @@ pub fn ns_safe_bound_csc_py(
                     stall_time_s=None, node_selection=None,
                     extend_no_incumbent_s=None, branching_rule=None,
                     rel_gap_max_abs=false, node_bound_hook=None, node_bound_every=1,
-                    batched_search=false, max_improving_sols=0))]
+                    batched_search=false, max_improving_sols=0, incumbent_pool=0))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_csc_py<'py>(
     py: Python<'py>,
@@ -1608,8 +1608,11 @@ pub fn solve_milp_csc_py<'py>(
     node_bound_every: usize,
     batched_search: bool,
     max_improving_sols: usize,
-) -> PyResult<(String, Bound<'py, PyArray1<f64>>, f64, f64, usize, usize)> {
+    incumbent_pool: usize,
+) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
     let selection = parse_node_selection(node_selection.as_deref())?;
+    // #2770: asked for, the solve's adopted incumbents come back as a 7th element.
+    let pool_out = (incumbent_pool > 0).then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
     let branch_rule = parse_branching_rule(branching_rule.as_deref())?;
     let col_ptr_v: Vec<usize> = col_ptr.as_slice()?.iter().map(|&x| x as usize).collect();
     check_box_not_nan(lb.as_slice()?, ub.as_slice()?)?;
@@ -1697,10 +1700,24 @@ pub fn solve_milp_csc_py<'py>(
             lazy_overruled: None,
             dual_dse: None,
             max_improving_sols,
+            incumbent_pool,
+            pool_out: pool_out.clone(),
             gap_obj_offset: 0.0,
         },
     )?;
-    Ok((status, x, obj, bound, nodes, lp_iters))
+    let Some(pool_out) = pool_out else {
+        // The historical 6-tuple, unchanged.
+        return (status, x, obj, bound, nodes, lp_iters).into_pyobject(py);
+    };
+    let (entries, dropped) = pool_out
+        .borrow_mut()
+        .take()
+        .expect("run_milp_hooked returned without filling the incumbent pool");
+    let pool: Vec<(Bound<'py, PyArray1<f64>>, f64)> = entries
+        .into_iter()
+        .map(|(xp, v)| (PyArray1::from_vec(py, xp), v))
+        .collect();
+    (status, x, obj, bound, nodes, lp_iters, (pool, dropped)).into_pyobject(py)
 }
 
 thread_local! {
@@ -2084,6 +2101,8 @@ pub fn solve_milp_relu_csc_py<'py>(
             lazy_overruled: None,
             dual_dse: None,
             max_improving_sols: 0,
+            incumbent_pool: 0,
+            pool_out: None,
             gap_obj_offset: 0.0,
         },
     )?;
@@ -2372,6 +2391,11 @@ struct MilpExtra {
     dual_dse: Option<bool>,
     /// #2487: `MilpOptions::max_improving_sols` (plain CSC entry only; 0 = no limit).
     max_improving_sols: usize,
+    /// #2770: `MilpOptions::incumbent_pool` (plain CSC entry only; 0 = off).
+    incumbent_pool: usize,
+    /// #2770: where [`run_milp_hooked`] leaves the solve's `(incumbent_pool,
+    /// incumbent_pool_dropped)` for an entry that asked for them (`None`: not asked).
+    pool_out: Option<std::rc::Rc<std::cell::RefCell<Option<IncumbentPoolOut>>>>,
     /// #2733: `MilpOptions::gap_obj_offset` (lazy entry only; 0.0 = none).
     gap_obj_offset: f64,
 }
@@ -2397,9 +2421,15 @@ impl Default for MilpExtra {
             lazy_overruled: None,
             dual_dse: None,
             max_improving_sols: 0,
+            incumbent_pool: 0,
+            pool_out: None,
         }
     }
 }
+
+/// #2770: a solve's adopted incumbents `(x, objective)`, oldest first, and the count
+/// its verification dropped ([`discopt_core::bnb::milp_driver::MilpResult::incumbent_pool`]).
+type IncumbentPoolOut = (Vec<(Vec<f64>, f64)>, usize);
 
 /// `dual_pricing=` on the lazy MILP entry (#2415): `"devex"` or `"dse"` pins the
 /// engine's dual pricing for that call; `None` keeps `DISCOPT_LP_DUAL_DSE`'s default.
@@ -2506,6 +2536,7 @@ pub(crate) fn milp_options(
         max_stall_nodes: 0,
         max_leaves: 0,
         max_improving_sols: 0,
+        incumbent_pool: 0,
         max_work: None,
         max_nodes,
         max_open_nodes,
@@ -2703,6 +2734,7 @@ fn run_milp_hooked<'py>(
         presolve_infeasible_claim: false,
         batched_search: extra.batched_search,
         max_improving_sols: extra.max_improving_sols,
+        incumbent_pool: extra.incumbent_pool,
         gap_obj_offset: extra.gap_obj_offset,
         ..opts
     };
@@ -2814,6 +2846,9 @@ fn run_milp_hooked<'py>(
         MilpStatus::NodeLimit => "node_limit",
     };
     record_last_milp_stats(&res);
+    if let Some(out) = extra.pool_out.as_ref() {
+        *out.borrow_mut() = Some((res.incumbent_pool, res.incumbent_pool_dropped));
+    }
     Ok((
         status.to_string(),
         PyArray1::from_vec(py, res.x),

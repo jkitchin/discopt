@@ -1140,6 +1140,8 @@ impl TreeManager {
                     }
                     if value < self.incumbent_value {
                         self.incumbent_value = value;
+                        // #2770: the MILP driver's incumbent pool (no-op unless armed).
+                        crate::bnb::milp_driver::incumbent_pool::record(&result.solution, value);
                         self.incumbent_solution = Some(result.solution.clone());
                         stats.incumbent_updates += 1;
                     }
@@ -1662,6 +1664,7 @@ impl TreeManager {
                 // not an objective achieved at a verified-feasible point (#598).
                 if result.bound_trusted && trusted && node_lb < self.incumbent_value {
                     self.incumbent_value = node_lb;
+                    crate::bnb::milp_driver::incumbent_pool::record(&result.solution, node_lb);
                     self.incumbent_solution = Some(result.solution.clone());
                     stats.incumbent_updates += 1;
                 }
@@ -2377,6 +2380,7 @@ impl TreeManager {
     pub fn inject_incumbent(&mut self, solution: Vec<f64>, obj_val: f64) -> bool {
         if obj_val < self.incumbent_value {
             self.incumbent_value = obj_val;
+            crate::bnb::milp_driver::incumbent_pool::record(&solution, obj_val);
             self.incumbent_solution = Some(solution);
             true
         } else {
