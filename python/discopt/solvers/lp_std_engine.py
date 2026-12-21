@@ -32,6 +32,7 @@ from typing import Any, Callable, Optional, Protocol
 import numpy as np
 
 from discopt import _timing
+from discopt._optional_highs import run_highs
 
 _HIGHS_STATUS = {
     "kOptimal": "optimal",
@@ -144,7 +145,7 @@ class HighsEngine:
                     "time_limit", "kTimeLimit", pass_warning=bool(pass_why), version=version
                 )
             _set_options(h, highspy, [("time_limit", rem)])
-        run_st = h.run()
+        run_st = run_highs(h)  # #2766: charged to the ``highs`` timing bucket
         name = _status_name(h)
         info = h.getInfo()
         raw = LpRaw(

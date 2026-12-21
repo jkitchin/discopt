@@ -102,14 +102,16 @@ def serialize_solve_result(result: SolveResult, model: Model | None = None) -> s
     # Timing
     lines.append("## Timing")
     lines.append(f"- Wall time: {result.wall_time:.3f}s")
-    # rust_time and python_time partition the wall; pounce_time and jax_time are
-    # subsets of them (discopt._timing), so each is listed under its parent.
+    # rust_time and python_time partition the wall; pounce_time, highs_time and
+    # jax_time are subsets of them (discopt._timing), so each is listed under its parent.
     rust_pct = _pct(result.rust_time, result.wall_time)
     pounce_pct = _pct(result.pounce_time, result.wall_time)
+    highs_pct = _pct(result.highs_time, result.wall_time)
     py_pct = _pct(result.python_time, result.wall_time)
     jax_pct = _pct(result.jax_time, result.wall_time)
-    lines.append(f"- Rust (native: B&B, LP, POUNCE NLP): {result.rust_time:.3f}s ({rust_pct})")
+    lines.append(f"- Native (Rust B&B/LP, POUNCE, HiGHS): {result.rust_time:.3f}s ({rust_pct})")
     lines.append(f"  - of which POUNCE: {result.pounce_time:.3f}s ({pounce_pct})")
+    lines.append(f"  - of which HiGHS: {result.highs_time:.3f}s ({highs_pct})")
     lines.append(f"- Python (interpreted): {result.python_time:.3f}s ({py_pct})")
     lines.append(
         f"  - of which JAX: {result.jax_time:.3f}s ({jax_pct}; 0 unless the legacy "

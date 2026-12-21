@@ -55,6 +55,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from discopt._optional_highs import run_highs
+
 logger = logging.getLogger(__name__)
 
 # Round cap. This is a runaway backstop, NOT the working terminator: the stage is
@@ -817,7 +819,7 @@ def _solve_lp(root: _RootLP, cuts_a, cuts_b, time_limit: float | None = None):
         # which would restore the very overrun this bounds.
         h.setOptionValue("time_limit", max(1e-3, float(time_limit)))
     h.passModel(lp)
-    h.run()
+    run_highs(h)  # #2766: charged to the ``highs`` timing bucket
     if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
         return None, None, None, None
     sol = h.getSolution()

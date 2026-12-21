@@ -31,7 +31,7 @@ from typing import Any, Iterator, Optional
 
 import numpy as np
 
-from discopt._optional_highs import run_checked, wrap_callback
+from discopt._optional_highs import presolve_highs, run_checked, wrap_callback
 
 OPTIMAL = "optimal"
 INFEASIBLE = "infeasible"
@@ -240,7 +240,7 @@ class HighsBackend:
         h.clearSolver()
         h.setOptionValue("time_limit", h.getRunTime() + (stop - now))
         h.setOptionValue("presolve", "choose")
-        h.presolve()
+        presolve_highs(h)  # #2766: charged to the ``highs`` timing bucket
         return bool(h.getModelPresolveStatus() == self.hs.HighsPresolveStatus.kInfeasible)
 
     def point(self) -> np.ndarray:

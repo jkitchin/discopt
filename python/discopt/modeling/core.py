@@ -5467,8 +5467,9 @@ class SolveResult:
     mip_count : int
         Number of MIP/MILP solves performed by the algorithm, when tracked.
     rust_time : float
-        Time spent in native Rust — the discopt core (B&B tree, simplex, presolve)
-        **and** POUNCE. Together with ``python_time`` this partitions ``wall_time``.
+        Time spent in native code — the discopt core (B&B tree, simplex, presolve),
+        POUNCE **and** HiGHS. The name predates HiGHS becoming a default engine; it
+        means native. Together with ``python_time`` this partitions ``wall_time``.
     python_time : float
         Time spent in interpreted Python, including time inside the JAX library.
         Together with ``rust_time`` this partitions ``wall_time``.
@@ -5481,6 +5482,15 @@ class SolveResult:
     pounce_time : float
         Time inside POUNCE (NLP/LP/QP subsolves). **A SUBSET of** ``rust_time``;
         POUNCE is Rust.
+    highs_time : float
+        Time inside HiGHS (``Highs.run`` and ``Highs.presolve`` through
+        ``highspy``: the pure LP/MILP/IIS routes and every other HiGHS solve).
+        **A SUBSET of** ``rust_time``, disjoint from ``pounce_time``; HiGHS is
+        native C++. Python callbacks HiGHS makes during a run are not counted.
+        Solves through SciPy's bundled HiGHS (``scipy.optimize.linprog``/``milp``)
+        are not counted either, and neither is a HiGHS run on a concurrent thread
+        (the MILP route's presolve cross-check): like every bucket here, this one
+        measures the calling thread's wall (#2766).
     root_bound : float or None
         Strongest rigorous dual bound proved at the root box, in the reported
         objective sense. None if no root relaxation was built.
@@ -5708,11 +5718,13 @@ class SolveResult:
     # Layer profiling.
     #
     # ``rust_time`` and ``python_time`` are DISJOINT and partition ``wall_time``:
-    # native Rust (discopt core + POUNCE) versus interpreted Python.
+    # native code (discopt core + POUNCE + HiGHS) versus interpreted Python.
     #
-    # ``jax_time`` and ``pounce_time`` are diagnostic SUBSETS, not peers:
+    # ``jax_time``, ``pounce_time`` and ``highs_time`` are diagnostic SUBSETS:
     #     jax_time    <= python_time     (JAX is ~96% interpreted Python)
     #     pounce_time <= rust_time       (POUNCE is Rust)
+    #     highs_time  <= rust_time       (HiGHS is native C++; #2766)
+    #     pounce_time + highs_time <= rust_time
     #
     # The old model made ``jax_time`` a peer of ``python_time`` and derived
     # ``python_time = wall - rust - jax``. Because JAX time is overwhelmingly
@@ -5723,6 +5735,7 @@ class SolveResult:
     python_time: float = 0.0
     jax_time: float = 0.0
     pounce_time: float = 0.0
+    highs_time: float = 0.0
 
     # Root-node certification instrumentation (Phase 0 / cert:T0.1). These
     # describe the state of the search at the moment the root node is fathomed

@@ -73,6 +73,7 @@ from typing import Any, Callable, Iterator, Optional
 import numpy as np
 
 from discopt import _heuristic_ledger
+from discopt._optional_highs import run_highs
 from discopt.constants import DEFAULT_VARIABLE_BOUND
 
 logger = logging.getLogger(__name__)
@@ -565,7 +566,7 @@ def milp_point(r: LinearRows, deadline: float) -> Optional[np.ndarray]:
     # HiGHS's ``time_limit`` counts from the object's creation, so the set-up above is
     # charged to it.
     h.setOptionValue("time_limit", max(1e-3, deadline - time.perf_counter() + h.getRunTime()))
-    h.run()
+    run_highs(h)  # #2766: charged to the ``highs`` timing bucket
     if h.getInfo().primal_solution_status != 2:  # kSolutionStatusFeasible
         return None
     x = np.asarray(h.getSolution().col_value, dtype=np.float64)
