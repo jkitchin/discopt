@@ -24897,7 +24897,12 @@ def solve_model(
                 and incumbent_callback is None
                 and not _observe_tree
                 and not lagrangian_bound
-                and not (abs_gap_tolerance is not None and abs_gap_tol < gap_tolerance)
+                # #2736: no comparison of ``abs_gap_tol`` with ``gap_tolerance``
+                # here. An absolute gap has objective units and a relative one is
+                # dimensionless, so comparing them says nothing about whether the
+                # separator is supported; both engines below take
+                # ``abs_gap_tolerance`` (HiGHS ``mip_abs_gap``, the Rust engine's
+                # ``abs_gap_tol``), as the ordinary MILP route already relies on.
             ):
                 _spec_fn = getattr(cut_callback, "native_milp_spec", None)
                 _relu_spec = _spec_fn(model) if callable(_spec_fn) else None
