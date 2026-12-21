@@ -25098,3 +25098,8 @@ per run (cool12 2.0 s, cool14_95 3.8 s, cold17_95 0.4 s, all unconverged; freezi
 found in 0.9 s). The one-flip repair of 165.4 (about 3 s from a failed leaf) still has no
 time on these four. What would move them is a cheaper front end (OBBT is 40 % of the
 window) or a completion that converges, not another step after the completion.
+
+A cheaper front end by share alone does not work: at `obbt_share` 0.25 (OBBT 4.8 s) and
+0.1 (one round, 1.9 s), same probe, the tree reaches its first completion no sooner
+(19.2-21.8 s, or never on cool14_95) on the looser box, and freezing30_95, found at 0.5,
+is found at neither. The OBBT is earning its time; it would have to get faster per LP.
