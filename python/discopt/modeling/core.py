@@ -4430,6 +4430,13 @@ def stack(arrays: Sequence, axis: int = 0) -> np.ndarray:
     return np.stack(parts, axis=axis)
 
 
+def _model_is_linear(model) -> bool:
+    """Whether ``model`` is an LP or MILP (memoised classification; False when unsure)."""
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+    return classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP)
+
+
 def _objective_poles_or_none(model: "Model") -> list:
     """Objective poles for the no-bound diagnostic (#1493); ``[]`` when none.
 
@@ -13909,6 +13916,25 @@ class Model:
                     result.status,
                     describe_poles(_poles),
                 )
+        elif (
+            isinstance(result, SolveResult)
+            and result.bound is None
+            and result.status in ("time_limit", "node_limit", "iteration_limit")
+            and not _no_bound_by_design
+            and _model_is_linear(self)
+        ):
+            # An LP or MILP has no envelope to miss: the engine solves it as written,
+            # so a missing bound at a limit means the limit came first. The advice
+            # below (envelope, epigraph) misdirected exactly this case: a 800 x
+            # 250,000 LP stopped on its time limit and was told to reformulate a
+            # nonlinear term it does not have.
+            _logging.getLogger("discopt.solver").warning(
+                "No valid dual bound was produced for model %r: the solve stopped on "
+                "its %s before the LP/MILP engine proved a bound. The model is linear, "
+                "so no reformulation is needed; a larger limit is.",
+                self.name,
+                result.status,
+            )
         elif (
             isinstance(result, SolveResult)
             and result.bound is None

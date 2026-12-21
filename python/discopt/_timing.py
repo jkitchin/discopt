@@ -55,7 +55,7 @@ import threading
 import time
 from typing import Any, Callable, Optional, TypeVar
 
-__all__ = ["charge", "interpreted", "as_interpreted", "snapshot", "since", "BUCKETS"]
+__all__ = ["charge", "interpreted", "as_interpreted", "snapshot", "since", "absorb", "BUCKETS"]
 
 
 _T = TypeVar("_T")
@@ -213,3 +213,27 @@ def since(before: dict[str, float]) -> dict[str, float]:
     """
     now = _totals()
     return {b: max(0.0, now[b] - before.get(b, 0.0)) for b in BUCKETS}
+
+
+def absorb(delta: dict[str, float]) -> None:
+    """Credit ``delta`` (a :func:`since` result taken on another thread) to this thread.
+
+    The totals are per thread, so boundary time charged on a worker thread that this
+    thread waited for is invisible here unless it is carried back. ``solve_model``
+    runs a deep model on a worker with a large stack (``_scoped_deep_recursion``),
+    and a linear objective over 100k columns counts as deep: before this, such an LP
+    reported ``rust_time = 0`` with 9.8 s inside ``solve_lp_warm_csc_py``.
+
+    The absorbed time is also claimed from the innermost open region on this thread,
+    as a nested :func:`charge` would be, so an enclosing region does not count it a
+    second time as its own self time.
+    """
+    totals = _totals()
+    claimed = 0.0
+    for b in BUCKETS:
+        v = max(0.0, float(delta.get(b, 0.0)))
+        totals[b] += v
+        claimed += v
+    stack = _stack()
+    if stack:
+        stack[-1].child += claimed
