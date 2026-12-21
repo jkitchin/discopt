@@ -183,6 +183,14 @@ _FLAGS = {
         "leak": lambda off: off["NodeNsProjectTry"],
         "show": ("NodeNsAbstain", "NodeNsProjectRescue"),
     },
+    # #2705: the basis-guided retry of a projection that failed `Singular`. It runs
+    # only where the first projection failed, so any try in the OFF arm is a leak.
+    "DISCOPT_NS_PROJECT_BASIS": {
+        "fired": lambda off, on: on["NodeNsProjectBasisRescue"],
+        "ran": lambda off, on: on["NodeNsProjectBasisTry"] > 0,
+        "leak": lambda off: off["NodeNsProjectBasisTry"],
+        "show": ("NodeNsAbstain", "NodeNsProjectSingular", "NodeNsProjectBasisRescue"),
+    },
     # #2115 follow-up: the sub-`tol` noise test measured against `‖a_j‖₁·‖y‖∞`.
     # Its effect is a noise-driven sub-`tol` pivot (and the `Numerical` verdict
     # it ends in) NOT taken, so it fires where the OFF arm's count exceeds ON's.
@@ -352,6 +360,8 @@ _CTRS = (
     "NodeNsProjectTry",
     "NodeNsProjectRescue",
     "NodeNsProjectSingular",
+    "NodeNsProjectBasisTry",
+    "NodeNsProjectBasisRescue",
     "NodeNsAbstain",
     "SubtolPivots",
     "LpVerdictNumerical",
@@ -663,11 +673,12 @@ def main() -> int:
         }
         with open(str(args.out) + ".partial.jsonl", "a") as fh:  # survives a crash
             fh.write(json.dumps(row) + "\n")
-        a, b = cfg["show"]
+        shown_off = " ".join(f"{k}={off[k]}" for k in cfg["show"])
+        shown_on = " ".join(f"{k}={on[k]}" for k in cfg["show"])
         print(
             f"{path.stem:22s} OFF {off['status']:22s} b={off['bound']} n={off['nodes']} "
-            f"{a}={off[a]} {b}={off[b]} | ON {on['status']:22s} b={on['bound']} "
-            f"n={on['nodes']} {a}={on[a]} {b}={on[b]} fired={cfg['fired'](off, on)} "
+            f"{shown_off} | ON {on['status']:22s} b={on['bound']} "
+            f"n={on['nodes']} {shown_on} fired={cfg['fired'](off, on)} "
             f"undecided {off.get('undecided')}/{on.get('undecided')} "
             f"wall {off['wall']:.1f}/{on['wall']:.1f} load {row['load1']:.2f}",
             flush=True,

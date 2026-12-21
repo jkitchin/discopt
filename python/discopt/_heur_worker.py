@@ -8,7 +8,7 @@ overlap it with them: the NLP evaluates through Python callbacks, so two Python
 threads share one GIL (``performance-plan.md`` section 183). Measured on deb8 at
 ``time_limit=30``: the in-process start got 0.4-0.8 s and returned an iterate,
 while the same NLP converged in 2.96-3.83 s. This module solves that NLP in a
-child process that starts with the phase (``performance-plan.md`` section 185).
+child process that starts with the phase (``performance-plan.md`` section 186).
 
 Run as ``python -m discopt._heur_worker``; :class:`StartWorker` is the parent
 side. Protocol: the parent writes one length-prefixed pickle,
@@ -96,11 +96,15 @@ class StartWorker:
                 exc,
             )
             return None
+        # One NLP in the child: one Rust thread, so N parallel solves on N cores add
+        # N single-threaded children, not N pools sized to every core.
+        env = {**os.environ, "RAYON_NUM_THREADS": "1"}
         proc = subprocess.Popen(
             [exe, "-m", "discopt._heur_worker"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             cwd=_package_root(),
+            env=env,
         )
         return cls(proc, blob)
 
@@ -118,12 +122,18 @@ class StartWorker:
         if data:
             try:
                 x, src, info = pickle.loads(data)
-                self.result = (np.asarray(x, dtype=np.float64), str(src))
                 self.info = dict(info)
+                if x is None:
+                    self.error = f"the child raised {self.info.get('error')}"
+                else:
+                    self.result = (np.asarray(x, dtype=np.float64), str(src))
             except Exception as exc:  # noqa: BLE001 - recorded; the parent keeps its start
                 self.error = f"bad reply ({type(exc).__name__}: {exc})"
+            if self.error is not None:
+                logger.warning("start worker (#2492): %s; the start stays in-process", self.error)
         elif self.error is None:
-            self.error = f"no reply (exit code {self.proc.poll()})"
+            # Every reply is a non-empty pickle, so this is a child that died.
+            self.error = f"no reply: the child died (exit code {self.proc.wait()})"
         self.info["arrived_s"] = round(time.perf_counter() - self._t0, 3)
         self.done.set()
 
@@ -185,9 +195,17 @@ def main() -> None:
     t_ready = time.time()
     deadline = time.perf_counter() + (float(job["wall_deadline"]) - time.time())
     t = time.perf_counter()
-    x, src = H._relaxation_start(model, H._evaluator(model), H._backend({}), deadline)
-    info = {"boot_s": round(t_ready - t_boot, 3), "nlp_s": round(time.perf_counter() - t, 3)}
-    pickle.dump((np.asarray(x, dtype=np.float64), src, info), reply)
+    info: dict[str, Any] = {"boot_s": round(t_ready - t_boot, 3)}
+    try:
+        x, src = H._relaxation_start(model, H._evaluator(model), H._backend({}), deadline)
+        out: tuple = (np.asarray(x, dtype=np.float64), src)
+    except Exception as exc:  # noqa: BLE001 - replied to the parent, which logs it
+        # A traceback on the user's console from a solve that then succeeds would
+        # mislead; the parent logs this one line at WARNING instead.
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        out = (None, "error")
+    info["nlp_s"] = round(time.perf_counter() - t, 3)
+    pickle.dump((*out, info), reply)
     reply.flush()
     os._exit(0)
 

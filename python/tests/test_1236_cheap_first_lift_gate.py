@@ -31,6 +31,7 @@ from __future__ import annotations
 import os
 
 import pytest
+from conftest import rerun_with_env
 from discopt.modeling.core import from_nl
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
@@ -100,7 +101,15 @@ def _solve(name, monkeypatch, gate, time_limit=60.0):
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("name,unlifted_nodes", sorted(LIFT_DECLINED.items()))
-def test_gate_declines_a_lift_the_unlifted_path_does_not_need(name, unlifted_nodes, monkeypatch):
+def test_gate_declines_a_lift_the_unlifted_path_does_not_need(
+    name, unlifted_nodes, monkeypatch, request
+):
+    # Pinned to the fixed 48-update refactorization path: on HiGHS's clock (#2705,
+    # default ON 2026-12-20) the lifted nvs14 certifies in 2 nodes against 3 un-lifted,
+    # same certified objective -40358.1547693, so the gate no longer wins there. The
+    # clock is a Rust ``OnceLock`` read once per process, hence a fresh interpreter.
+    if rerun_with_env(request, {"DISCOPT_LP_REFAC_SYNTHETIC_CLOCK": "0"}):
+        return
     off = _solve(name, monkeypatch, gate=False)
     on = _solve(name, monkeypatch, gate=True)
 

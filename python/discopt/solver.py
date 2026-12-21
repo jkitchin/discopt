@@ -18696,7 +18696,7 @@ def _heur_first_prestart_rerun_enabled() -> bool:
 
 #: The start worker's own deadline, as a share of the phase's first pass counted
 #: from its start (``_heur_start_worker_enabled``). Not tuned: the entry experiment's
-#: value (``performance-plan.md`` section 185).
+#: value (``performance-plan.md`` section 186).
 _HEUR_START_WORKER_FRAC = 0.75
 
 
@@ -18716,11 +18716,15 @@ def _heur_start_worker_enabled() -> bool:
     (the phase's backend is a closure and does not travel), the machine has at least
     3 cores and the model pickles; elsewhere the start is solved in-process as before.
 
-    Measured (``performance-plan.md`` section 185, 30 s solves, 3 reps per arm):
+    Measured (``performance-plan.md`` section 186, 30 s solves, 3 reps per arm):
     deb8 and nuclear14a a point in 3 of 3 runs ON, 0 of 3 OFF; waterno2_18 3 of 3 ON,
     1 of 3 OFF. Panel (113 instances): cert-clean, certified 59 -> 59, no loss that
     survived its recheck. Not solver math: the start is only a start and every point
-    is verified on the declared model."""
+    is verified on the declared model.
+
+    The gate counts cores, not load. The panel ran 2 solves at a time on 4 cores;
+    more parallel solves than cores (each adding a child during its phase) is
+    unmeasured. The child runs with ``RAYON_NUM_THREADS=1``: it solves one NLP."""
     return os.environ.get("DISCOPT_HEUR_START_WORKER", "1").strip().lower() not in (
         "0",
         "false",
@@ -18977,7 +18981,7 @@ def _heur_first_after_pre(
         # Not answered yet (or no worker): the in-process start, as without the
         # worker. Waiting for the worker instead lost waterno2_24, whose relaxation
         # does not converge: the worker ran to its own later deadline and the first
-        # pass ran from the midpoint (``performance-plan.md`` section 185).
+        # pass ran from the midpoint (``performance-plan.md`` section 186).
         try:
             start, src = _H._relaxation_start(
                 model,

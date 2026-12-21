@@ -10,6 +10,7 @@ heuristics not yet started.
 
 from __future__ import annotations
 
+import os
 import time
 
 import discopt.modeling as dm
@@ -144,7 +145,7 @@ def test_converged_answer_replaces_an_iterate():
 
 
 def test_no_upgrade_unless_strictly_better():
-    """waterno2_24 (section 185): the in-process iterate is kept over the worker's
+    """waterno2_24 (section 186): the in-process iterate is kept over the worker's
     own iterate, and nothing replaces a converged start or takes the midpoint."""
     for cur, got in [
         ("nlp_relaxation_iterate", "nlp_relaxation_iterate"),
@@ -210,3 +211,57 @@ def _spy_after_pre(fn):
         return fn(*a, **k)
 
     return run
+
+
+_NL = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
+
+
+@pytest.mark.parametrize("name", ["ex1225", "chance"])
+def test_from_nl_model_answers_in_the_child(monkeypatch, name):
+    """A pickled ``from_nl`` model carries a ``_DetachedNlRepr`` in place of its Rust
+    repr; the child's start must still run on it (the panel gains on deb8 and
+    nuclear14a were ``.nl`` models). Guards against it decaying into an error."""
+    _need_cores(monkeypatch)
+    m = dm.from_nl(os.path.join(_NL, f"{name}.nl"))
+    w = W.StartWorker.launch(m, time.time() + 60.0)
+    assert w is not None
+    try:
+        got = w.wait(time.perf_counter() + 60.0)
+        assert got is not None, (w.error, w.info)
+        assert w.error is None
+        assert got[1] in ("nlp_relaxation", "nlp_relaxation_iterate", "midpoint")
+        assert got[0].shape == H._clipped_midpoint(m).shape
+    finally:
+        w.kill()
+
+
+def test_child_error_is_a_reply_not_a_traceback(monkeypatch, caplog):
+    """A child that raises answers with the error; the parent logs one line."""
+    _need_cores(monkeypatch)
+    with caplog.at_level("WARNING", logger="discopt.solver"):
+        w = W.StartWorker.launch("not a model", time.time() + 60.0)
+        assert w is not None
+        try:
+            assert w.wait(time.perf_counter() + 60.0) is None
+            w.done.wait(60.0)
+        finally:
+            w.kill()
+    assert w.error is not None and w.error.startswith("the child raised")
+    assert "error" in w.info
+    assert "the child raised" in caplog.text
+
+
+def test_child_runs_single_threaded(monkeypatch):
+    _need_cores(monkeypatch)
+    seen = {}
+    real = W.subprocess.Popen
+
+    def spy(*a, **k):
+        seen.update(k.get("env") or {})
+        return real(*a, **k)
+
+    monkeypatch.setattr(W.subprocess, "Popen", spy)
+    w = W.StartWorker.launch(_model(), time.time() + 60.0)
+    assert w is not None
+    w.kill()
+    assert seen.get("RAYON_NUM_THREADS") == "1"

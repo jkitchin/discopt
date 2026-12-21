@@ -345,6 +345,8 @@ counters!(
     // rank-deficient or its enclosure did not verify.
     NodeNsProjectTry,
     NodeNsProjectRescue,
+    NodeNsProjectBasisTry,
+    NodeNsProjectBasisRescue,
     NodeNsProjectSingular,
     Phase1Pivots,
     // highs-parity P3.2: exact open-column Farkas checks run / that certified.
@@ -371,6 +373,13 @@ counters!(
     // Attempt still certified Optimal, but with the sharper x_B values.
     RefinedRecoveryAttemptsDual,
     RefinedRecoveryRescuesDual,
+    // #2708: of the dual Attempts, those whose fresh factorization of the final
+    // basis was refused (a numerically singular basis cannot certify optimality),
+    // and those whose reduced costs on the fresh refined factor were dual
+    // infeasible though the working factor's were not. Both return None -> cold
+    // solve instead of certifying "Optimal" from the flagged working factor.
+    RefinedRecoveryFactorFailDual,
+    RefinedRecoveryDualInfeasDual,
     // Dual-simplex anti-cycling (discopt#364): degenerate dual pivots (entering
     // reduced cost ≈ 0 → no dual-objective progress) that accumulate the stall
     // count, and how often that stall crossed the threshold and switched the dual
@@ -1427,6 +1436,13 @@ counters!(
     DualRefactorizations,
     DualRefacCap,
     DualRefacFtFail,
+    // #2705: refactorizations due to HiGHS's synthetic clock (the solve ticks since
+    // the build reached the build's own; `DISCOPT_LP_REFAC_SYNTHETIC_CLOCK`) and to its
+    // update limit (5000 updates), in the dual loop and in the primal loops.
+    DualRefacClock,
+    DualRefacUpdateLimit,
+    RefacClock,
+    RefacUpdateLimit,
     // Why GMI separation produced nothing. `separate_gomory_cols` had FIVE
     // uncounted early returns, so a panel that never once looked at a tableau row
     // reported "0 cuts" — indistinguishable from "looked and found none". That is
