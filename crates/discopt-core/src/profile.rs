@@ -268,6 +268,9 @@ counters!(
     // #2674: HiGHS's first-root separation cap (`DISCOPT_MILP_ROOT_SEPA_CAP`) lowered
     // the root loop's round budget below the caller's `cut_rounds`.
     RootSepaCapApplied,
+    // #2722: the cap applied on the root of a search re-deciding a reduced problem's
+    // `Infeasible` verdict (`DISCOPT_MILP_REDECIDE_SEPA_CAP`).
+    RootSepaCapReDecide,
     // Gap plan P3 option A (`DISCOPT_MILP_ROOT_CMIR=highs`): a root round's reduced-cost
     // fixing / FBBT over the LP rows (cuts included) tightened the root box.
     RootHighsPropagated,
