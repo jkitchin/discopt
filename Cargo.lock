@@ -82,9 +82,9 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
 name = "feral"
-version = "0.23.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9ec1bb8037f657457a3a541020885190f1ba4fe75e17ac4cb95d69ef56d6f31"
+checksum = "86ad2a5e6b18b3266668eec4c267892acb10fae3d093899a05c2e23bc2765b77"
 dependencies = [
  "feral-amd",
  "feral-amf",
@@ -100,27 +100,27 @@ dependencies = [
 
 [[package]]
 name = "feral-amd"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ead2f064dbcef0e0d3110202e9d6d7c293c1dffe6da5964513a20c5967e4d560"
+checksum = "59a1c1b8545f530f87934ce125e71087346903e17231ea5e66374619bfc89cd4"
 dependencies = [
  "feral-ordering-core",
 ]
 
 [[package]]
 name = "feral-amf"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3ea6dacabfa085e7f40080c894da245d9db60e9211f1f8ab08d715d6d0f5a29"
+checksum = "76eba1ce0581491568d3856cf1502c1eff0179a1ff26c2570876f9e9548285bf"
 dependencies = [
  "feral-ordering-core",
 ]
 
 [[package]]
 name = "feral-kahip"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56af3891422220fd19cbc24742cf4dfc41af3a960236560d2c9336172ae7b50c"
+checksum = "85573427763b86b10898ac8af503908021d1d3b1686615136c36a8888c70cae1"
 dependencies = [
  "feral-amd",
  "feral-metis",
@@ -129,9 +129,9 @@ dependencies = [
 
 [[package]]
 name = "feral-metis"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac16a644c7db39d3ed5ae1e2c30f40655fce47f969810a4b372edc53b605ca19"
+checksum = "ff01f05bc879abcad9c24b95261446b3ebf01ecf0115abe44e522be27bbce172"
 dependencies = [
  "feral-amd",
  "feral-ordering-core",
@@ -139,15 +139,15 @@ dependencies = [
 
 [[package]]
 name = "feral-ordering-core"
-version = "0.2.3"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32fc27cbe0ad60ce49dc1726a766e3daa3acb0de1dc656d12d8cb4ba09daa88e"
+checksum = "b9a85567f502089f42391c1745438892b4441a30ca79404a7cabc648a58155e6"
 
 [[package]]
 name = "feral-scotch"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ef565e9e3a0778360f8a9f84feda582da97b85b21a24585d0cf468f130d09b7"
+checksum = "8ef70f23b3a4526a54ec432f7192c5cd22f9930033d449ff2ae558e544d87f82"
 dependencies = [
  "feral-amd",
  "feral-metis",

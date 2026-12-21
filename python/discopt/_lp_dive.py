@@ -795,14 +795,18 @@ def make_node_lp(
     fub: np.ndarray,
     stats: dict,
     deadline: Optional[float] = None,
-) -> _NodeLP:
+) -> Optional[_NodeLP]:
     """The kernel engine when its producer takes ``model`` at the FBBT box, else the
     Python engine. ``stats["engine"]`` records which, and why not the kernel.
     ``highspy`` is the ``highspy`` module or :data:`RUST` (:func:`lp_engine_arg`).
 
     ``deadline`` bounds the producer's relaxation builds (#2491): on
     routingdelay_bigm the spec took 51.2 s inside a 20 s ``lp_dive``. Past it the
-    producer declines and the dive, which checks the same deadline, stops."""
+    producer declines and the dive, which checks the same deadline, stops.
+
+    ``None`` when ``deadline`` has passed before the Python engine is built (#2492):
+    the dive could not use it, and on pedigree_ex1058 building it took 0.52 s past
+    the dive's deadline, after the kernel spec build had reached it."""
     if _kernel_engine_enabled():
         from discopt._relax.spatial_producer import build_spatial_kernel_spec
 
@@ -817,6 +821,9 @@ def make_node_lp(
             if deadline is not None and time.perf_counter() >= deadline
             else "the kernel producer declined the model"
         )
+    if deadline is not None and time.perf_counter() >= deadline:
+        stats["engine_note"] = stats.get("engine_note", "") or "the deadline passed"
+        return None
     stats["engine"] = "python"
     return _NodeLP(model, highspy)
 
@@ -1065,6 +1072,9 @@ def search(
         return None
 
     eng = make_node_lp(model, highspy, flb, fub, stats, deadline=deadline)
+    if eng is None:
+        stats["reason"] = "time limit"
+        return None
     refuter: Optional[_KernelNodeLP] = eng if isinstance(eng, _KernelNodeLP) else None
     if refuter is not None and not _steer_with_kernel():
         node_lp: _NodeLP = _NodeLP(model, highspy)

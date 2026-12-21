@@ -13786,18 +13786,29 @@ def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
         hit: Optional[Model] = cached[1]
         return hit
     result: Optional[Model] = None
+    # #2492: the solve's deadline (published by ``solve_model``; ``None`` outside a
+    # solve) stops the probe's walks. Past it ``WalkDeadlineReached`` propagates
+    # and nothing is cached: an unfinished probe is not an answer.
+    from discopt._relax.presolve_deadline import WalkDeadline
+
+    abort = getattr(model, "_solve_deadline", None)
+    walk = WalkDeadline(abort)
+    walk.check()
     # #2487: nonlinear terms of unary-defined discrete columns are tabulated as
     # polynomials in their binaries first; the substituted model is used only if
     # the multilinear pass then makes it a pure MILP.
     source = model
     if has_finite_domain_work(model):
         source = _get_transformation("discrete.finite_domain").apply(model)
-    reformed = _get_transformation("binary.multilinear").apply(source)
+        walk.check()
+    reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
     if reformed is not source:
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
         from discopt._relax.term_classifier import classify_nonlinear_terms
 
-        nl = classify_nonlinear_terms(reformed)
+        walk.check()
+        nl = classify_nonlinear_terms(reformed, abort_deadline=abort)
+        walk.check()
         pure_milp = not (
             nl.bilinear
             or nl.trilinear
@@ -14007,10 +14018,20 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     if _convex_route_exact_milp_first_enabled():
         from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
         from discopt._relax.finite_domain_substitution import has_finite_domain_work
+        from discopt._relax.presolve_deadline import WalkDeadlineReached
 
-        if (
-            has_binary_multilinear_work(model) or has_finite_domain_work(model)
-        ) and _exact_binary_multilinear_milp(model) is not None:
+        try:
+            exact = (
+                has_binary_multilinear_work(model) or has_finite_domain_work(model)
+            ) and _exact_binary_multilinear_milp(model) is not None
+        except WalkDeadlineReached:
+            return (
+                None,
+                "not routed: the time limit ran out in the exact pure-MILP probe "
+                "(binary multilinear, #187)",
+                {},
+            )
+        if exact:
             return (
                 None,
                 "not routed: the model has an exact pure-MILP linearization (binary "
@@ -17554,6 +17575,7 @@ def _root_relaxation_lower_bound(
 
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+_T = TypeVar("_T")
 
 
 def _role2_budget(seconds):
@@ -18537,22 +18559,28 @@ def _heur_first_point(
             convex_checked,
         )
 
-    # #2492: the phase runs before ``solve_model``'s ``_scoped_deep_recursion``, and
-    # its sub-NLPs reach the same recursive walkers (node FBBT's nonlinear
-    # tightening in the sub-NLP's refutation), so a model with a deep expression
-    # gets the same headroom here, as the #2471 pass already does. On
-    # pedigree_ex1058 (depth 289441) ``linear_rounding`` raised ``RecursionError`` in
-    # the polynomial-root tightener and was skipped. Shallow models run inline,
-    # unchanged.
+    return _run_deep_if_needed(model, _run)
+
+
+def _run_deep_if_needed(model: Model, fn: Callable[[], _T]) -> _T:
+    """``fn()``, on the deep-recursion worker when ``model`` has an expression deeper
+    than :data:`_DEEP_SOLVE_DEPTH_GATE`; inline (unchanged) otherwise.
+
+    #2492: the heuristics-first phase and the LP dive after it run before
+    ``solve_model``'s ``_scoped_deep_recursion``, and reach the same recursive walkers
+    (node FBBT's nonlinear tightening in a sub-NLP's refutation, the dive's relaxation
+    build), so a model with a deep expression gets the same headroom here, as the
+    #2471 pass already does. On pedigree_ex1058 (depth 289441) ``linear_rounding``
+    raised ``RecursionError`` in the polynomial-root tightener and was skipped, and so
+    did the LP dive after the phase, on every solve (a model that deep never gets the
+    concurrent dive: a plain thread has the default stack)."""
     from discopt._relax.convexity.rules import _run_with_deep_recursion
     from discopt._relax.factorable_reform import _max_expr_node_count
 
     depth = _max_expr_node_count(model)
     if depth <= _DEEP_SOLVE_DEPTH_GATE:
-        return _run()
-    out: tuple[np.ndarray, float, str] | None = _run_with_deep_recursion(
-        _run, depth_need=min(4000 + 8 * depth, 1_000_000)
-    )
+        return fn()
+    out: _T = _run_with_deep_recursion(fn, depth_need=min(4000 + 8 * depth, 1_000_000))
     return out
 
 
@@ -19072,8 +19100,8 @@ def _lp_dive_point(
     if not np.isfinite(budget) or budget <= 1.0:
         return None
     t0 = time.perf_counter()
-    out: Optional[tuple[np.ndarray, float, str]] = contextvars.copy_context().run(
-        _lp_dive_scoped, model, budget, t0 + budget
+    out: Optional[tuple[np.ndarray, float, str]] = _run_deep_if_needed(
+        model, lambda: contextvars.copy_context().run(_lp_dive_scoped, model, budget, t0 + budget)
     )
     # #2668: charged to the solve's heuristics ledger like the phase's heuristics.
     _led = _heuristic_ledger.current()
@@ -19096,7 +19124,10 @@ def _lp_dive_scoped(
     model._solve_deadline = deadline
     _role1 = _ROLE1_DEADLINE.set(deadline)
     try:
-        r = _H.lp_dive(model, time_limit=budget, stop=stop, threads=threads, **dive_kw)
+        # The time left to the published deadline, not ``budget`` again: the call
+        # starts after the deep-recursion worker and the context copy (#2492).
+        left = max(0.0, deadline - time.perf_counter())
+        r = _H.lp_dive(model, time_limit=left, stop=stop, threads=threads, **dive_kw)
     except Exception as exc:  # noqa: BLE001 - logged at WARNING; the solve continues
         logger.warning("lp_dive (#2491) raised %s: %s", type(exc).__name__, exc)
         return None
@@ -19131,6 +19162,67 @@ _LP_DIVE_CONCURRENT_THREADS = 3
 #: completion that converged took 1-3 s per attempt there, and the ones that ran to
 #: the cap were on assignments SCIP proves infeasible.
 _LP_DIVE_CONCURRENT_KW = {"obbt_share": 0.5, "nlp_cap": 4.0}
+
+#: The interpreter's thread switch interval while a concurrent dive runs
+#: (:func:`_lp_dive_gil_handoff_enabled`, #2492). CPython's default is 5 ms.
+_LP_DIVE_SWITCH_INTERVAL_S = 1e-4
+
+
+def _lp_dive_gil_handoff_enabled() -> bool:
+    """``DISCOPT_LP_DIVE_GIL_HANDOFF`` (#2492), read when a concurrent dive starts.
+    ON: while a dive runs beside the phase (:class:`_ConcurrentLpDive`), the
+    interpreter's switch interval is :data:`_LP_DIVE_SWITCH_INTERVAL_S` instead of
+    CPython's 5 ms, and it is restored when the last such dive's thread ends.
+
+    The cost it removes is the GIL convoy. The phase's NLPs run on POUNCE through
+    Python callbacks (``nlp_pounce._IpoptCallbacks``), so each evaluation re-takes the
+    GIL; while the dive's thread holds it, each re-take waits up to the switch
+    interval. Measured on deb8 (``performance-plan.md`` section 183): the shared
+    start's NLP took 2.9 s alone and 8.3-8.8 s beside the dive (5.8-6.7 s with one
+    OBBT thread, so not cores), 4.05 s at 1e-4 s. ``oa_rounding``, deb8's finder:
+    1.7 s alone, 5.2-5.9 s beside the dive, 3.8-3.9 s at 1e-4 s. What remains is two
+    Python-bound threads in one process, which no interval removes. ``=0`` keeps
+    the interpreter's interval.
+
+    Default ON since its section 5 panel (113 instances, 30 s): certified 58 -> 60,
+    0 lost; gastrans582_warm31 certified in 4 of 4 runs ON and 1 of 4 OFF; wall
+    ratio 1.002."""
+    return os.environ.get("DISCOPT_LP_DIVE_GIL_HANDOFF", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+_GIL_HANDOFF_LOCK = threading.Lock()
+#: ``[active dives, the interval before the first, the interval as set]``. The
+#: interpreter keeps whole microseconds, so the value read back is compared, not
+#: :data:`_LP_DIVE_SWITCH_INTERVAL_S` (1e-4 reads back as 9.999999999999999e-05).
+_GIL_HANDOFF_STATE: list = [0, None, None]
+
+
+def _gil_handoff_acquire() -> None:
+    """Shorten the switch interval for one more concurrent dive (the first saves the
+    interpreter's own)."""
+    with _GIL_HANDOFF_LOCK:
+        if _GIL_HANDOFF_STATE[0] == 0:
+            _GIL_HANDOFF_STATE[1] = sys.getswitchinterval()
+            sys.setswitchinterval(_LP_DIVE_SWITCH_INTERVAL_S)
+            _GIL_HANDOFF_STATE[2] = sys.getswitchinterval()
+        _GIL_HANDOFF_STATE[0] += 1
+
+
+def _gil_handoff_release() -> None:
+    """One concurrent dive ended; the last restores the saved interval, unless the
+    interval is no longer ours (someone set another while the dive ran: theirs
+    stands)."""
+    with _GIL_HANDOFF_LOCK:
+        _GIL_HANDOFF_STATE[0] -= 1
+        if _GIL_HANDOFF_STATE[0] == 0:
+            if sys.getswitchinterval() == _GIL_HANDOFF_STATE[2]:
+                sys.setswitchinterval(_GIL_HANDOFF_STATE[1])
+            _GIL_HANDOFF_STATE[1] = _GIL_HANDOFF_STATE[2] = None
 
 
 def _lp_dive_concurrent_enabled() -> bool:
@@ -19178,17 +19270,31 @@ class _ConcurrentLpDive:
             name="discopt-lp-dive",
             daemon=True,
         )
-        self.thread.start()
+        # #2492: released by the thread itself when it ends, so a cancelled dive
+        # still finishing its last call keeps the short interval until it does.
+        self._handoff = _lp_dive_gil_handoff_enabled()
+        if self._handoff:
+            _gil_handoff_acquire()
+        try:
+            self.thread.start()
+        except BaseException:
+            if self._handoff:
+                _gil_handoff_release()
+            raise
 
     def _run(self, budget: float, deadline: float) -> None:
-        self.out = _lp_dive_scoped(
-            self.clone,
-            budget,
-            deadline,
-            stop=self.stop,
-            threads=_LP_DIVE_CONCURRENT_THREADS,
-            **_LP_DIVE_CONCURRENT_KW,
-        )
+        try:
+            self.out = _lp_dive_scoped(
+                self.clone,
+                budget,
+                deadline,
+                stop=self.stop,
+                threads=_LP_DIVE_CONCURRENT_THREADS,
+                **_LP_DIVE_CONCURRENT_KW,
+            )
+        finally:
+            if self._handoff:
+                _gil_handoff_release()
 
     def _record(self, found: bool) -> None:
         """Charge the dive to the solve's heuristics ledger (#2668): one call, the
@@ -23235,7 +23341,19 @@ def solve_model(
         and _presolve_deadline.afford("binary_multilinear")
         and (has_binary_multilinear_work(model) or has_finite_domain_work(model))
     ):
-        _bml = _exact_binary_multilinear_milp(model)
+        from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+        try:
+            _bml = _exact_binary_multilinear_milp(model)
+        except WalkDeadlineReached:
+            # #2492: an unfinished probe adopts nothing (the pass is optional;
+            # skipping it only weakens structure recognition, as ``afford`` does).
+            _presolve_deadline.record_abandoned("binary_multilinear")
+            logger.info(
+                "binary-multilinear linearization: the time limit ran out in the "
+                "exact pure-MILP probe; not adopted"
+            )
+            _bml = None
         if _bml is not None:
             logger.info(
                 "binary-multilinear linearization: exact pure-MILP "

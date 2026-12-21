@@ -3513,6 +3513,7 @@ impl<'a> Simplex<'a> {
         let m = self.m;
         let mut updates = 0usize;
         let refac_interval = super::dual::refac_interval_default();
+        let refac_clock = super::dual::refac_synthetic_clock();
         let mut stall = 0usize;
         // Adaptive refactorization budget (discopt#268 / feral#87): the FT basis
         // update is O(bump²) on non-localized spikes — on a wide lifted-McCormick
@@ -3592,6 +3593,11 @@ impl<'a> Simplex<'a> {
         let mut atouched: Vec<usize> = Vec::new();
         let mut rows_nz: Vec<usize> = Vec::new();
         for _iter in 0..self.max_iter {
+            // #2705: the ticks of this pivot's solves HiGHS's primal charges to its
+            // refactorization clock (`HEkkPrimal::update`): the entering column's
+            // FTRAN and the pivot row's BTRAN (the last one taken), not the pricing
+            // BTRAN (HiGHS maintains the duals instead).
+            let mut rho_tick = 0.0f64;
             // Poll the wall-clock deadline every 256 pivots (cheap relative to a
             // pricing+ftran iteration). A dense, degenerate lifted-McCormick LP
             // can otherwise grind toward `max_iter` and run uninterruptibly for
@@ -3753,6 +3759,7 @@ impl<'a> Simplex<'a> {
                     return Err(LpStatus::Numerical);
                 }
             }
+            let alpha_tick = self.lu.last_solve_tick();
             if use_incr {
                 // Check the entering price exactly from the column just FTRANed:
                 // d_q = c_q - c_Bᵀ(B⁻¹A_q). On a sign flip or a material disagreement
@@ -3974,6 +3981,7 @@ impl<'a> Simplex<'a> {
                     let mut rho = vec![0.0; m];
                     rho[slot] = 1.0;
                     if self.lu.btran(&mut rho).is_ok() {
+                        rho_tick = self.lu.last_solve_tick();
                         let arq = self.col_dot(q, &rho, art_sign);
                         if self.lu.pivot_in_trouble(alpha[slot], arq, updates) {
                             crate::profile::incr(crate::profile::Ctr::PrimalPivotTroubleRefactors);
@@ -4029,6 +4037,8 @@ impl<'a> Simplex<'a> {
             match leave_slot {
                 None => {
                     crate::profile::incr(crate::profile::Ctr::BoundFlips);
+                    // HiGHS charges a bound flip's FTRAN to the clock too.
+                    self.lu.charge_solve_ticks(alpha_tick);
                     // bound flip: entering goes to its other bound, no basis change
                     self.stat[q] = if self.stat[q] == AT_LOWER {
                         AT_UPPER
@@ -4053,6 +4063,7 @@ impl<'a> Simplex<'a> {
                         // A sub-`tol` pivot (the #1597 ray rescue) would make
                         // d_q/α_rq ill-conditioned: re-price exactly instead.
                         if pivot.abs() > self.tol && self.lu.btran(&mut rho).is_ok() {
+                            rho_tick = self.lu.last_solve_tick();
                             let d = dvec.as_mut().expect("checked");
                             let theta = d[q] / pivot;
                             let do_devex = !bland && pivot.abs() > self.tol;
@@ -4159,6 +4170,7 @@ impl<'a> Simplex<'a> {
                         let mut rho = vec![0.0; m];
                         rho[slot] = 1.0;
                         if self.lu.btran(&mut rho).is_ok() {
+                            rho_tick = self.lu.last_solve_tick();
                             for j in 0..self.na {
                                 if self.stat[j] != BASIC && j != q {
                                     let arj = self.col_dot(j, &rho, art_sign);
@@ -4199,7 +4211,16 @@ impl<'a> Simplex<'a> {
                     // the factor's nnz — the wide-McCormick-bump regime).
                     let work_gate =
                         refac_work_budget > 0 && self.lu.ft_update_work() > refac_work_budget;
-                    if need_refac || verify_refac || updates >= refac_interval || work_gate {
+                    // HiGHS checks the clock in `updateFactor`, before this pivot's
+                    // solves are charged (they are charged below when the factor stays).
+                    let due =
+                        super::dual::refac_due(&self.lu, updates, refac_interval, refac_clock);
+                    use super::dual::RefacDue;
+                    let refactor = need_refac || verify_refac || due != RefacDue::No || work_gate;
+                    if !refactor {
+                        self.lu.charge_solve_ticks(alpha_tick + rho_tick);
+                    }
+                    if refactor {
                         // THRU-5: attribute the trigger (priority: FT-fail > cap > gate).
                         crate::profile::incr(if need_refac {
                             // ENGINE-1 (#557): split the FT-fail by feral's own
@@ -4226,8 +4247,12 @@ impl<'a> Simplex<'a> {
                                 }
                             }
                             crate::profile::Ctr::RefacFtFail
-                        } else if updates >= refac_interval {
+                        } else if due == RefacDue::Interval {
                             crate::profile::Ctr::RefacCap
+                        } else if due == RefacDue::Clock {
+                            crate::profile::Ctr::RefacClock
+                        } else if due == RefacDue::UpdateLimit {
+                            crate::profile::Ctr::RefacUpdateLimit
                         } else {
                             crate::profile::Ctr::RefacWorkGate
                         });
