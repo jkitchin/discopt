@@ -25103,3 +25103,49 @@ A cheaper front end by share alone does not work: at `obbt_share` 0.25 (OBBT 4.8
 0.1 (one round, 1.9 s), same probe, the tree reaches its first completion no sooner
 (19.2-21.8 s, or never on cool14_95) on the looser box, and freezing30_95, found at 0.5,
 is found at neither. The OBBT is earning its time; it would have to get faster per LP.
+
+### 184.7 Making the dive's OBBT faster: five probes, none shipped
+
+The probe: the kernel node LP of gastrans582_cool12 at the FBBT box (15311 x 5243 after
+the equality merge, 38788 nonzeros), `obbt_round` on HiGHS with 3 threads over the 562
+operand columns, two rounds, `highspy.Highs.run` timed per call. Load under 1.
+
+- **Where the time goes.** Round 0: 730 probe LPs, 4.3 s wall, 12.0 s of LP time over the
+  3 threads (2.8x parallel). Each thread's cold first solve is 0.1 s (2853 iterations),
+  so cold starts are not the cost. The median probe is 15 ms; the 301 probes over 200
+  iterations take 8.0 of the 12.0 s, about 190 iterations per probe at 80 us each. Round
+  1: 783 LPs, 5.7-5.9 s. Python overhead is about 10 % of LP time.
+- **Pushing tightened bounds into each thread's LP during the round** (own columns, or
+  all): bit-identical bounds and log-volume. A bound OBBT finds on an LP is implied by
+  that LP, so writing it back changes nothing. Round 1's gain (box log-volume 1584 ->
+  1539, against 2277 -> 1584 in round 0) comes from the envelopes rebuilt on the new box.
+- **Aggressive filtering** (Gleixner et al. 2017, SCIP's `prop/obbt`: LPs minimising the
+  scaled sum of the open lower, then upper, bounds; every column reaching its bound is
+  dropped): 17 and 16 filtering LPs drop 554 and 411 bounds, probes 730 -> 546 and
+  783 -> 691, wall 4.34 -> 3.88 s and 5.80 -> 5.32 s; round 0's bounds unchanged. About
+  1 s of the dive's 9.5 s: real but small, not shipped.
+- **A per-probe iteration cap** (HiGHS `simplex_iteration_limit`): harmful. At 100
+  iterations round 0 tightens 54 bounds by more than 1 % instead of 408 (log-volume 2277
+  -> 2075 instead of 1673) in the same 4.2 s; at 300, 315 bounds and 4.6 s. The long
+  probes are the ones that tighten, and a capped probe leaves a poor basis for the next.
+- **Probing a presolved LP**: HiGHS presolve takes it to 9217 x 2999 in 23 ms, but
+  highspy 1.16 does not expose the column map, and its dual reductions (dual fixing,
+  dominated columns) hold only for the objective it was presolved with, so probing other
+  objectives on it would be unsound. Not built. A primal-only presolve of our own is the
+  route if this is pursued.
+- **Running the rounds after the first beside the tree** (the tree starts on round 0's
+  box; each popped node is intersected with the newest root box, which is sound). Dive
+  standalone at 22 s, interleaved ON/OFF: first completion cool12 16.0 vs 19.8 s,
+  cold17_95 18.8 vs 21.7 s, cool14_95 21.7 vs 17.9 s, and freezing30_95 lost (found OFF at
+  17.0 s). The tree spends its first 5 s deep in subtrees chosen on the weak box. With a
+  restart from the root when the round lands, it matches OFF (no completion happens before
+  the restart in any run). Not shipped.
+
+So, for this LP and HiGHS, a probe costs about 190 iterations, and nothing cheap cuts the
+count of probes that matter or the cost of one. The remaining options are structural: a
+smaller LP (a primal-only presolve of the kernel spec, worth at most about 40 % of the
+iteration cost if the 23 ms presolve's size reduction carries over), or a persistent
+Rust LP that beats HiGHS per probe (today it is 18 ms against 3.2 ms; `lp_engine`).
+Neither is a 30 s fix for #2595 on its own: at 5.5 s of OBBT instead of 9.5 s the first
+completion would come about 4 s earlier, which is the one-flip repair's budget (165.4),
+not a measured point.
