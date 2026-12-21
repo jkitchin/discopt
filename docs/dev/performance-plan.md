@@ -26253,3 +26253,45 @@ or more panel workers) loads each core more than these panels did, and none of t
 measures that. Owner review on #2771 raised it. A panel at one solve per core is the
 measurement that would settle it; until one is run, the gains above hold at 2 solves on
 4 cores and are unmeasured at higher packing.
+
+### 192.13 #2770's kill criterion, and a time-limit overrun under the process dive
+
+#2770 work item 1 (this section's change, reached from #2492's side) set a kill
+criterion: transswitch0039r and nuclear14b still find no point with the dive out of
+process. Measured with the change as built for #2777 before #2771 merged (`e8f0cd0`; same child,
+same `_lp_dive_scoped` call), then again on `main` `1377eb9` with
+`DISCOPT_LP_DIVE_PROCESS=0` vs default; 30 s, 3 reps per arm per round, arms interleaved,
+one solve at a time, 1-minute load 1.6-3.6, every incumbent checked with
+`check_feasibility`. Points per arm, process / thread:
+
+| round | transswitch0039r | nuclear14b |
+|---|---|---|
+| branch, load ~2 | 3/3 / 0/3 | 1/3 / 1/3 |
+| branch, load ~2.5 | 1/3 / 0/3 | 1/3 / 1/3 |
+| `main`, load 1.9-3.8 | 2/3 / 1/3 | 2/3 / 0/3 |
+| pooled | **6/9 / 1/9** | **4/9 / 2/9** |
+
+The kill criterion is not met: both find points with the dive out of process, and
+transswitch0039r goes from 1 in 9 to 6 in 9. nuclear14b is below #2770's 2-of-3 bar in
+either arm; it is the dive that finds its point (an entry run with the dive off,
+`DISCOPT_HEUR_LP_DIVE=off`, found it 0 of 3 times against 2 of 3 by default), so its
+budget, not the GIL, is what remains. The entry round that preceded this, dive off vs
+default, read the other way for transswitch0039r (2/3 off vs 0/3 default): with the
+dive in a thread the dive and the phase slow each other (section 183), and taking the
+dive out of the phase's process recovers what turning it off did, and keeps nuclear14b's
+dive.
+
+**A time-limit overrun.** In 4 of about 20 nuclear14b solves that found a point with the
+process dive, the solve returned 35.4, 35.6, 36.6 and 48.1 s into a 30 s limit (`main`
+and the branch alike; never in a run that found nothing; the thread arm's worst was
+30.9 s). In the 48.1 s run the native spatial kernel logged `rust tree 21.33s ... of
+27.05s wall` after 6 nodes, started about 21 s in; a `py-spy dump` during the overrun had
+the main thread in `num_bigint::BigUint::sub_assign` under `_try_native_spatial_kernel`.
+The likely culprit is the exact Farkas check (`lp/simplex/farkas_exact.rs`), bounded by a
+bit-operation count (`MAX_WORK`, `MAX_TOTAL_WORK`) and not by the solve's deadline; a
+gdb attach did not catch another overrun in 14 tries, so the full Rust stack is not
+confirmed. The process dive is how the kernel gets there (a point arms the kernel's
+seeded search), not the cause; overruns to 32-34 s occur without the flag on other
+instances (nd_netgen-3000-1-1-b-b-ns_7 at 34.1 s).
+
+Scripts and run data are in the session scratchpad, not committed.
