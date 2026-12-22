@@ -28227,4 +28227,13 @@ passes `verify_point`.
 **What ships against `main`**: 24 of 38 against 18. 9 pairs solved only by the branch, 3 only by `main`.
 That arm is `c440f97` based; the commits `main` got since are not in the panel.
 
+**Checks on what ships**, against `main` at `3b441af`. The spec is bit-identical on 97 of 97
+models (74 in-repo, 23 gastrans), built in 115 s against 156. In-repo corpus, 74 `minlplib_nl`
+instances, `time_limit=20`, `highspy` blocked, both arms side by side: 0 incorrect in 280
+checks against `minlplib.solu` (bchoco06/07/08 have no reference), all 143 incumbents pass
+`verify_point`, the same 58 certified, points 71 and 72, total wall 453 and 453 s, node counts
+equal on 56 of the 58. The other two vary on `main` alone: tspn08 between 87 and 99 from run to
+run (4 repetitions), and cvxnonsep_psig30, a convex model that skips the dive, 4301 or 4429
+with the same files under a different driver script.
+
 Never solved in any arm here: cold17_95, cool12_95, cool14, cool14_95, freezing30_95.
