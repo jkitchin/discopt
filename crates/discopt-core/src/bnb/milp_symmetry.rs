@@ -42,7 +42,7 @@
 //! uses one has the whole model as its support (closure under the permutations
 //! used). [`Symmetry::generators`] records them for that closure.
 
-use crate::lp::highs_cutgen::orbitope::Orbitopes;
+use crate::lp::highs_cutgen::orbitope::{Orbitope, Orbitopes};
 use crate::lp::highs_cutgen::sym_dynamic::DynamicLex;
 use crate::lp::highs_cutgen::sym_orbital::OrbitalReduction;
 use crate::lp::highs_cutgen::sym_orbitopal::DynamicOrbitopes;
@@ -110,22 +110,12 @@ pub fn sym_implied_int_enabled() -> bool {
 
 /// `DISCOPT_MILP_ORBITOPE`: propagate the column-lex order of full integer orbitopes
 /// built from verified automorphisms (see [`crate::lp::highs_cutgen::orbitope`]), in one
-/// static column order. Bound-changing. Kept as a documented opt-in (`=1`), default OFF;
-/// garbage is refused.
-///
-/// It was the default from 2026-12-21 (#2674 bundle) until #2720. The default is the
-/// branching-order pair it had turned off, `DISCOPT_MILP_ORBITOPAL` and
-/// `DISCOPT_MILP_SYM_ORBITAL`, because with the static order on
-///
-/// - those two stood aside for the *switch*, also on a model none of whose generators
-///   form an orbitope, which was then searched with its verified symmetry unused (the
-///   `hole10` presolve-off IIS probe: 16 generators, 0 orbitopes, undecided after
-///   45,502 nodes; orbital reduction proves it in 7,974);
-/// - one fixed representative of every orbit is imposed from the root, which hides the
-///   other solutions from the heuristics (40 `hole10` probes: 10,469 nodes against 984).
-///
-/// What would make it the default again: a panel where it beats the branching-order
-/// methods, with the first point fixed (generators outside every orbitope still used).
+/// static column order. Bound-changing. This is the explicit setting, garbage refused:
+/// `=1` forces the static order on every model (the branching-order methods then stand
+/// aside), `=0` forbids it. Left unset, the model decides
+/// ([`static_orbitope_first`]): the static order where an orbitope forms and there is an
+/// objective, the branching-order pair `DISCOPT_MILP_ORBITOPAL` and
+/// `DISCOPT_MILP_SYM_ORBITAL` everywhere else.
 pub fn orbitope_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = ORBITOPE_TEST.with(|c| c.get()) {
@@ -146,6 +136,34 @@ thread_local! {
     /// Test-only override of [`orbitope_enabled`] (per thread).
     pub(crate) static ORBITOPE_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Whether the model decides between the static orbitope and the branching-order
+/// methods (#2720): neither kind was asked for (or refused) by name, and the model has an
+/// objective over its `ns` structural columns. The static order is then used when a
+/// verified orbitope forms, and the branching-order methods otherwise.
+///
+/// Neither kind wins everywhere. With an objective and an orbitope, the static order is
+/// far stronger (`graphpart_clique-30`, 30 s: certified at 495 against bound 206;
+/// `graphpart_clique-40`: bound 328 against 65). Without an orbitope it has nothing to
+/// propagate, and switching the others off for it left verified symmetry unused (a
+/// `hole10` IIS probe: 16 generators, 0 orbitopes, undecided after 45,502 nodes; orbital
+/// reduction proves it in 7,974). In a zero-objective search any point ends the solve,
+/// and one imposed representative per orbit hides the others (40 `hole10` probes: 10,469
+/// nodes against 984).
+pub fn static_orbitope_first(ns: usize, c: &[f64]) -> bool {
+    let named = [
+        "DISCOPT_MILP_ORBITOPE",
+        "DISCOPT_MILP_SYM_LEX",
+        "DISCOPT_MILP_SYM_DYNAMIC",
+        SYM_ORBITAL_VAR,
+        ORBITOPAL_VAR,
+    ];
+    #[cfg(test)]
+    if ORBITOPE_TEST.with(|c| c.get()).is_some() {
+        return false;
+    }
+    !named.iter().any(|v| set_explicitly(v)) && c[..ns].iter().any(|&v| v != 0.0)
 }
 
 /// The parsed value of `DISCOPT_MILP_SYM_DYNAMIC` (default OFF; garbage refused).
@@ -185,10 +203,10 @@ pub fn sym_dynamic_enabled() -> bool {
 const SYM_ORBITAL_VAR: &str = "DISCOPT_MILP_SYM_ORBITAL";
 const ORBITOPAL_VAR: &str = "DISCOPT_MILP_ORBITOPAL";
 
-/// Whether the variable `name` is present in the environment at all, whatever its
-/// value: a default-ON gate uses it to tell an explicit request from its default.
+/// Whether the variable `name` has a value in the environment, whatever it is: a gate
+/// uses it to tell an explicit request from its default. An empty value is the default.
 fn set_explicitly(name: &str) -> bool {
-    std::env::var_os(name).is_some()
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
 
 /// The parsed value of `DISCOPT_MILP_SYM_ORBITAL` (default ON; garbage refused).
@@ -381,6 +399,8 @@ pub struct SymSource {
     want: SymWanted,
     /// The longest one detection may run, and the instant the solve's own time ends.
     budget: (std::time::Duration, Option<std::time::Instant>),
+    /// A detection the driver already ran on `model` ([`SymSource::found`]).
+    found: Mutex<Option<(Symmetry, Vec<Orbitope>)>>,
     ready: OnceLock<SymMethods>,
 }
 
@@ -412,8 +432,18 @@ impl SymSource {
             })),
             want,
             budget,
+            found: Mutex::new(None),
             ready: OnceLock::new(),
         })
+    }
+
+    /// The same source, holding what a detection on its model already found.
+    pub fn found(self: Arc<Self>, s: Symmetry, orbs: Vec<Orbitope>) -> Arc<Self> {
+        *self
+            .found
+            .lock()
+            .expect("the symmetry lock is never held across a panic") = Some((s, orbs));
+        self
     }
 
     /// The methods, running the detection the first time.
@@ -429,13 +459,23 @@ impl SymSource {
             if let Some(end) = self.budget.1 {
                 deadline = deadline.min(end);
             }
-            self.want.build(&model, deadline)
+            let found = self
+                .found
+                .lock()
+                .expect("the symmetry lock is never held across a panic")
+                .take();
+            self.want.build(&model, deadline, found)
         })
     }
 }
 
 impl SymWanted {
-    fn build(self, w: &OwnedForm, deadline: std::time::Instant) -> SymMethods {
+    fn build(
+        self,
+        w: &OwnedForm,
+        deadline: std::time::Instant,
+        found: Option<(Symmetry, Vec<Orbitope>)>,
+    ) -> SymMethods {
         let f = Form {
             csc: &w.csc,
             m: w.m,
@@ -447,12 +487,15 @@ impl SymWanted {
             b: &w.b,
             is_int: &w.is_int,
         };
-        let s = detect(&f, 1000, Some(deadline));
-        let orbs = if self.orbitopal {
-            orbitopes(&f, &s)
-        } else {
-            Vec::new()
-        };
+        let (s, orbs) = found.unwrap_or_else(|| {
+            let s = detect(&f, 1000, Some(deadline));
+            let orbs = if self.orbitopal {
+                orbitopes(&f, &s)
+            } else {
+                Vec::new()
+            };
+            (s, orbs)
+        });
         use crate::profile::{incr, incr_by, Ctr};
         incr(Ctr::MilpSymDetections);
         incr_by(Ctr::MilpSymLexGenerators, s.generators.len() as u64);
@@ -979,7 +1022,7 @@ fn assert_common_order(sym: &Symmetry) {
 /// `C_{j+1}` elementwise and moves no other structural column. Every entry is a bounded
 /// integer, the indices increase along each row, and every column is ascending in the
 /// one row order: the conditions [`crate::lp::highs_cutgen::orbitope`] rests on.
-pub fn orbitopes(f: &Form<'_>, sym: &Symmetry) -> Vec<crate::lp::highs_cutgen::orbitope::Orbitope> {
+pub fn orbitopes(f: &Form<'_>, sym: &Symmetry) -> Vec<Orbitope> {
     use crate::lp::highs_cutgen::orbitope::Orbitope;
     let ns = f.ns;
     let ok_col = |j: usize| f.is_int[j] && f.l[j] > -INF && f.u[j] < INF;
@@ -1133,8 +1176,8 @@ pub fn augment(
 mod tests {
     use super::*;
 
-    /// #2720: the default symmetry handling is the branching-order pair (orbital
-    /// reduction and dynamic orbitopal fixing); the static orbitope is an opt-in.
+    /// #2720: the branching-order pair is on by default, and the static orbitope is a
+    /// per-model choice, not a switch that turns the pair off.
     #[test]
     fn branching_order_symmetry_is_the_default_2720() {
         let quiet = [
@@ -1150,6 +1193,9 @@ mod tests {
             return; // the defaults are not observable under an explicit setting
         }
         assert!(!orbitope_enabled());
+        // The model decides: an objective is needed for the static order.
+        assert!(static_orbitope_first(2, &[0.0, 1.0, 0.0]));
+        assert!(!static_orbitope_first(2, &[0.0, 0.0, 1.0]));
         assert!(sym_implied_int_enabled());
         assert!(orbital_closure_enabled());
         assert!(sym_orbital_enabled());

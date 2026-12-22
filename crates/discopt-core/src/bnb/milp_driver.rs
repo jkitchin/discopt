@@ -7188,10 +7188,8 @@ thread_local! {
 /// masters that pass seeds also install hooks, which keep symmetry off), so no panel
 /// can measure it yet. What would change it: a population where seeded searches
 /// without hooks occur, and a panel there.
-/// Since `DISCOPT_MILP_ORBITOPE` became the default (2026-12-21, #2674), the in-tree
-/// methods stand aside for it and it refuses seeds, so a seeded search runs without
-/// symmetry handling unless `DISCOPT_MILP_ORBITOPE=0`; that is the configuration the
-/// #2674 bundle panel measured.
+/// The static orbitope refuses seeds, so a seeded search keeps the in-tree methods or
+/// none (#2720: the model's choice between the two kinds is made for unseeded searches).
 pub(super) fn sym_seeded_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = SYM_SEEDED_TEST.with(|c| c.get()) {
@@ -8203,17 +8201,20 @@ fn solve_milp_node_search_sym(
         orbital,
         orbitopal,
     };
-    if !lex && !orb {
-        // Only in-tree methods, which first act where the node search starts: detection
-        // waits for it (#2720). A solve the root closes never pays for it, and every
-        // other solve searches the same tree. Measured on a `warta` IIS probe: 450
-        // generators, about 75 % of a 0.5 s solve that ends at one node.
-        let solve_end = opts
-            .time_limit_s
-            .filter(|t| t.is_finite() && *t >= 0.0)
-            .and_then(|t| t_sym.checked_add(std::time::Duration::try_from_secs_f64(t).ok()?));
-        let mut opts_o = opts.clone();
-        opts_o.symmetry = Some(SymSource::deferred(
+    // #2720: neither kind asked for by name, so the model decides, which takes the
+    // detection up front. A seeded search never uses the static order (see above).
+    let choose = opts.initial_incumbent.is_none()
+        && crate::bnb::milp_symmetry::static_orbitope_first(opts.n_struct, c);
+    // The in-tree methods' source. They first act where the node search starts, so
+    // detection waits for it (#2720): a solve the root closes never pays for it, and every
+    // other solve searches the same tree. Measured on a `warta` IIS probe: 450
+    // generators, about 75 % of a 0.5 s solve that ends at one node.
+    let solve_end = opts
+        .time_limit_s
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .and_then(|t| t_sym.checked_add(std::time::Duration::try_from_secs_f64(t).ok()?));
+    let in_tree = |is_int: Vec<bool>| {
+        SymSource::deferred(
             csc_w.clone(),
             m,
             n,
@@ -8222,7 +8223,11 @@ fn solve_milp_node_search_sym(
             is_int,
             want,
             (SYMMETRY_DETECTION_CAP, solve_end),
-        ));
+        )
+    };
+    if !lex && !orb && !choose {
+        let mut opts_o = opts.clone();
+        opts_o.symmetry = Some(in_tree(is_int));
         let opts = clock_from(&opts_o, t_sym);
         return solve_milp_node_search(csc_w, m, n, c, l, u, b, obj_const, &opts, hook, lazy, node);
     }
@@ -8238,7 +8243,7 @@ fn solve_milp_node_search_sym(
         is_int: &is_int,
     };
     let mut s = crate::bnb::milp_symmetry::detect(&f, 1000, Some(deadline));
-    let orbs = if orb {
+    let orbs = if orb || choose {
         crate::bnb::milp_symmetry::orbitopes(&f, &s)
     } else {
         Vec::new()
@@ -8248,6 +8253,12 @@ fn solve_milp_node_search_sym(
     // The options copy that carries this model's orbitopes: it reaches only the search
     // below, on this model (the domain re-checks the fingerprint).
     let mut opts_o = opts.clone();
+    if choose && orbs.is_empty() {
+        // No orbitope: the branching-order methods, on the symmetry already found.
+        opts_o.symmetry = Some(in_tree(is_int.clone()).found(s, orbs));
+        let opts = clock_from(&opts_o, t_sym);
+        return solve_milp_node_search(csc_w, m, n, c, l, u, b, obj_const, &opts, hook, lazy, node);
+    }
     if !orbs.is_empty() {
         opts_o.orbitopes = Some(crate::lp::highs_cutgen::orbitope::Orbitopes::new(
             orbs,
