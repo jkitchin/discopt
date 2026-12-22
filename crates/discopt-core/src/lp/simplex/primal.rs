@@ -1778,7 +1778,11 @@ pub(crate) fn farkas_ray_certifies_cols_float(
             && farkas_ray_certifies_cleaned(y, cols, n, m, b, l, u, FARKAS_RAY_NOISE_REL))
 }
 
+/// `deadline` is the calling solve's: the exact rung refuses once it passes (#2676). The
+/// float checks, one pass over the matrix each, always run.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn farkas_ray_certifies_cols(
+    deadline: Option<std::time::Instant>,
     y: &[f64],
     cols: &SparseCols,
     n: usize,
@@ -1814,7 +1818,7 @@ pub(super) fn farkas_ray_certifies_cols(
         crate::profile::incr(crate::profile::Ctr::FarkasSubMipTrusted);
         return true;
     }
-    super::farkas_exact::farkas_exact_open(y, cols, n, m, b, l, u)
+    super::farkas_exact::farkas_exact_open_by(deadline, y, cols, n, m, b, l, u)
 }
 
 /// #2225: after a `true` from [`farkas_ray_certifies_cols`] on `dual`, replace it by
@@ -2803,6 +2807,13 @@ impl<'a> Simplex<'a> {
                 crate::profile::incr(crate::profile::Ctr::HeurDriveOutSkipped);
                 return self.assemble(LpStatus::Numerical, &art_sign);
             }
+            // The drive-out polls no deadline, and the ray may have been refused by it.
+            if self
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                return self.assemble(LpStatus::IterLimit, &art_sign);
+            }
             if self.drive_out_basic_artificials(&art_sign).is_err() {
                 return self.failed();
             }
@@ -3352,7 +3363,16 @@ impl<'a> Simplex<'a> {
     /// [`farkas_ray_certifies_cols`], considering only the `n` real columns (the
     /// artificials are not part of the LP whose emptiness is claimed).
     fn farkas_ray_certifies(&self, y: &[f64]) -> bool {
-        farkas_ray_certifies_cols(y, &self.cols, self.n, self.m, &self.b, &self.lb, &self.ub)
+        farkas_ray_certifies_cols(
+            self.deadline,
+            y,
+            &self.cols,
+            self.n,
+            self.m,
+            &self.b,
+            &self.lb,
+            &self.ub,
+        )
     }
 
     /// #2225: an `Infeasible` solve whose ray the exact rung certified exports that
@@ -5699,13 +5719,13 @@ mod tests {
         let u = vec![2e16; n];
 
         assert!(
-            !farkas_ray_certifies_cols(&y, &sp, n, m, &b, &l, &u),
+            !farkas_ray_certifies_cols(None, &y, &sp, n, m, &b, &l, &u),
             "a bᵀy that is exactly zero in exact arithmetic must never certify \
              infeasibility, whatever the naive sum reports"
         );
         let neg: Vec<f64> = y.iter().map(|v| -v).collect();
         assert!(
-            !farkas_ray_certifies_cols(&neg, &sp, n, m, &b, &l, &u),
+            !farkas_ray_certifies_cols(None, &neg, &sp, n, m, &b, &l, &u),
             "neither sign of the ray may certify"
         );
 
@@ -5824,7 +5844,7 @@ mod tests {
                     }
                     for ray in [y.clone(), y.iter().map(|v| -v).collect()] {
                         assert!(
-                            !farkas_ray_certifies_cols(&ray, &sp, n, m, &b, &l, &u),
+                            !farkas_ray_certifies_cols(None, &ray, &sp, n, m, &b, &l, &u),
                             "false certificate on a feasible LP: big=1e{big_exp} k={k} \
                              step={step} naive bᵀy={naive} (exact 0)"
                         );

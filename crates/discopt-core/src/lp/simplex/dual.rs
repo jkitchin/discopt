@@ -2077,7 +2077,16 @@ fn cost_perturbed_warm_solve(
         // same verdict: bppc8-02 with its load column integer spent 77 % of its dual
         // pivots there (7,680 zero-length pivots per such LP, 15 LPs in 1,500 nodes).
         if pert.dual.len() == m
-            && super::primal::farkas_ray_certifies_cols(&pert.dual, sp, n, m, b, l, u)
+            && super::primal::farkas_ray_certifies_cols(
+                opts.deadline,
+                &pert.dual,
+                sp,
+                n,
+                m,
+                b,
+                l,
+                u,
+            )
         {
             crate::profile::incr(crate::profile::Ctr::DualCostPerturbInfeasible);
             let mut sol = pert;
@@ -2448,7 +2457,16 @@ fn shifted_cost_solve(
         // true data (and again by the caller before any fathom).
         LpStatus::Infeasible => {
             if sol.dual.len() == m
-                && super::primal::farkas_ray_certifies_cols(&sol.dual, sp, n, m, b, l, u)
+                && super::primal::farkas_ray_certifies_cols(
+                    opts.deadline,
+                    &sol.dual,
+                    sp,
+                    n,
+                    m,
+                    b,
+                    l,
+                    u,
+                )
             {
                 crate::profile::incr(crate::profile::Ctr::DualInfStartShiftOk);
                 super::primal::adopt_certified_ray(&mut sol.dual);
@@ -3939,7 +3957,16 @@ impl<'a> PreparedDual<'a> {
                     } else {
                         // #2225: the exact rung may start from this basis's own ray.
                         let _hint = super::farkas_exact::BasisHint::set(&basis, r);
-                        super::primal::farkas_ray_certifies_cols(&rho, sp, n, m, b, l, u)
+                        super::primal::farkas_ray_certifies_cols(
+                            opts.deadline,
+                            &rho,
+                            sp,
+                            n,
+                            m,
+                            b,
+                            l,
+                            u,
+                        )
                     };
                     if certified {
                         // #2225: export the ray the exact rung proved, when it did.
@@ -4016,6 +4043,19 @@ impl<'a> PreparedDual<'a> {
                             rho.clone(),
                             Vec::new(),
                         ));
+                    }
+                    // #2676: the deadline passed, possibly inside the exact check: the
+                    // exit of the poll above.
+                    if opts
+                        .deadline
+                        .is_some_and(|d| std::time::Instant::now() >= d)
+                    {
+                        if opts.bank_deadline_duals {
+                            return Some(banked_deadline_solve(
+                                &mut lu, &basis, &slot_of, &stat, &xb, c, l, u, n, m, pivots,
+                            ));
+                        }
+                        crate::profile::incr(crate::profile::Ctr::DualExitDeadline);
                     }
                     return None;
                 }
@@ -7029,7 +7069,7 @@ mod tests {
             assert_eq!(sol.status, LpStatus::Infeasible);
             assert!(settled >= 1, "{counter_name} did not fire");
             assert!(super::super::primal::farkas_ray_certifies_cols(
-                &sol.dual, &sp, n, m, &b, &l, &u
+                None, &sol.dual, &sp, n, m, &b, &l, &u
             ));
             checked += 3;
         }

@@ -575,6 +575,8 @@ counters!(
     FarkasExactSkipped,
     // #2225: exact checks skipped by the consecutive-refusal work limit.
     FarkasExactBackoff,
+    // #2676: exact checks given up because the solve's deadline passed.
+    FarkasExactDeadline,
     FarkasExactFloatCertified,
     FixCompleteDirect,
     FixCompleteWarm,

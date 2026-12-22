@@ -27285,10 +27285,25 @@ are uncertified incumbents at the time limit: heatexch_gen3 1201926 -> 1210064 a
 225.13 -> 225.47. So the new default does no harm here, and no gain either: its gain is on
 the gastrans class.
 
-### 201.5 What is left
+### 201.5 The exact Farkas check stops at the deadline
+
+The rational rung behind an `infeasible` verdict polled no deadline. On the 11 captured
+gastrans582 node LPs, each by three routes of `solve_lp_warm_csc_py` with a 1 s limit, 4 of 33
+solves took 4.4-5.1 s, in one exact basis solve each (5.8 s in an earlier profile). The
+solve's deadline is now passed to the check and polled before each rational row operation,
+back-substitution step and exact reduced cost: 33 of 33 end within 1.1 s, with the same
+status. A check cut by the clock refuses, which decides nothing, and is not counted by the
+refusal backoff (that is a property of the matrix). After such a refusal the primal skips its
+artificial drive-out, which polls no deadline either, and the dual takes its deadline exit.
+
+Without a deadline hit nothing changes: 47 of 47 of the 48 smallest in-repo instances
+identical (status, objective, bound, node count; deterministic, `DISCOPT_LP_ENGINE=rust`;
+the other one timed out), with 793 exact checks run in both builds and none cut. None of
+those 793 certified, so the certifying path rests on the unit tests.
+
+### 201.6 What is left
 
 Without `highspy` the class is no longer lost, and the LPs now cost about what HiGHS's do. The
 Rust engine is still two points behind in 12 solves, which is within what two repetitions of
 the same arm vary by (HiGHS: 6, then 8). HiGHS stays the default where installed until a
-larger panel separates them. The exact Farkas basis solve still ignores deadlines for every
-other caller.
+larger panel separates them.

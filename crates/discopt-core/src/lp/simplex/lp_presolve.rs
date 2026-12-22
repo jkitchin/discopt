@@ -1635,6 +1635,7 @@ const MIN_REDUCTION: f64 = 0.01;
 /// such a scope; a caller that reaches it from one gets a heuristic verdict, not a proof.
 #[allow(clippy::too_many_arguments)]
 fn certify_mapped(
+    deadline: Option<std::time::Instant>,
     p: &LpPresolved,
     lp: &RowLp,
     y_red: &[f64],
@@ -1651,7 +1652,7 @@ fn certify_mapped(
         crate::profile::incr(crate::profile::Ctr::LpPresolveFarkasFar);
         return None;
     }
-    if !super::primal::farkas_ray_certifies_cols(&y, sp, n, m, b, l, u) {
+    if !super::primal::farkas_ray_certifies_cols(deadline, &y, sp, n, m, b, l, u) {
         return None;
     }
     super::primal::adopt_certified_ray(&mut y);
@@ -1824,7 +1825,8 @@ pub fn solve_equality_presolved(
             obj_bound_exit: false,
         };
         let mut iters = red.iters;
-        if let Some(y) = certify_mapped(&p, &lp, &red.dual, sp, n, m, b, l, u) {
+        if let Some(y) = certify_mapped(reduce_opts.deadline, &p, &lp, &red.dual, sp, n, m, b, l, u)
+        {
             return Some((infeasible(y, iters), run));
         }
         // The scoped solve's candidate was not near a certificate. Its exit had no exact
@@ -1838,7 +1840,9 @@ pub fn solve_equality_presolved(
             if let Some(red2) = cold_dual_csc(&rsp, rm, rn, &rc, &rl, &ru, &rb, reduce_opts) {
                 iters += red2.iters;
                 if red2.status == LpStatus::Infeasible {
-                    if let Some(y) = certify_mapped(&p, &lp, &red2.dual, sp, n, m, b, l, u) {
+                    if let Some(y) =
+                        certify_mapped(reduce_opts.deadline, &p, &lp, &red2.dual, sp, n, m, b, l, u)
+                    {
                         return Some((infeasible(y, iters), run));
                     }
                 }
@@ -2593,7 +2597,7 @@ mod tests {
                 );
                 assert!(
                     super::super::primal::farkas_ray_certifies_cols(
-                        &sol.dual, &sp, nt, m, &b, &l, &u
+                        None, &sol.dual, &sp, nt, m, &b, &l, &u
                     ),
                     "the returned ray does not certify on the given LP: {lp:?}"
                 );
@@ -2680,7 +2684,7 @@ mod tests {
                     );
                     assert!(
                         super::super::primal::farkas_ray_certifies_cols(
-                            &sol.dual, &sp, nt, m, &b, &l, &u
+                            None, &sol.dual, &sp, nt, m, &b, &l, &u
                         ),
                         "the ray does not certify on the given LP: {lp:?}"
                     );
@@ -2742,7 +2746,7 @@ mod tests {
             .expect("the mapped ray decides it");
         assert_eq!(sol.status, LpStatus::Infeasible);
         assert!(super::super::primal::farkas_ray_certifies_cols(
-            &sol.dual, &sp, nt, m, &b, &l, &u
+            None, &sol.dual, &sp, nt, m, &b, &l, &u
         ));
         // The same LP with room (x1 + x2 <= 9): feasible, never called infeasible.
         let mut ok = lp.clone();

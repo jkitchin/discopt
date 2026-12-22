@@ -1013,10 +1013,51 @@ fn selects_open(rc: &BigRational, l: f64, u: f64) -> bool {
     (rc.is_positive() && u >= INF) || (rc.is_negative() && l <= -INF)
 }
 
+thread_local! {
+    /// The deadline of the exact check running on this thread, and whether it has
+    /// been seen to pass ([`deadline_passed`]).
+    static CHECK_DEADLINE: std::cell::Cell<(Option<std::time::Instant>, bool)> =
+        const { std::cell::Cell::new((None, false)) };
+}
+
+/// Sets [`CHECK_DEADLINE`] for one exact check; the previous value returns on drop.
+/// Entered only by [`farkas_exact_open_by`], whose work never leaves this thread.
+struct CheckDeadline((Option<std::time::Instant>, bool));
+
+impl CheckDeadline {
+    fn enter(deadline: Option<std::time::Instant>) -> Self {
+        Self(CHECK_DEADLINE.with(|c| c.replace((deadline, false))))
+    }
+}
+
+impl Drop for CheckDeadline {
+    fn drop(&mut self) {
+        CHECK_DEADLINE.with(|c| c.set(self.0));
+    }
+}
+
+/// #2676: whether the running check's deadline has passed. It stays `true` for the rest
+/// of the check once it was seen, so a loop cut short can never be read as complete:
+/// every stage that polls refuses, and a refusal decides nothing. One exact elimination
+/// can take seconds (measured: 3.4-4.1 s past a 1 s limit on gastrans582 node LPs with
+/// 10,000 rows, all in [`certify_from_basis`]), and one clock read is tens of ns against
+/// the rational row operation it precedes.
+pub(super) fn deadline_passed() -> bool {
+    CHECK_DEADLINE.with(|c| match c.get() {
+        (None, _) => false,
+        (_, true) => true,
+        (Some(d), false) => {
+            let hit = std::time::Instant::now() >= d;
+            c.set((Some(d), hit));
+            hit
+        }
+    })
+}
+
 /// Solve `M dy = rhs` where row `k` of `M` is column `cols_s[k]` of `A` restricted to
 /// the rows it touches (unknowns: `dy_i` for every touched row; free unknowns are 0).
 /// `None` when an equation reduces to `0 = c ≠ 0` (no exact zero is reachable on this
-/// set) or the work caps are hit. With the legacy pivots on the fraction-free route
+/// set), the work caps are hit or the check's deadline passes ([`deadline_passed`]). With the legacy pivots on the fraction-free route
 /// ([`ff_active`]) by [`super::exact_ff::solve_rect_ff`], which returns the same
 /// solution as [`solve_rect_q`]; a work bound
 /// past a cap there marks the attempt for a rerun by the reference
@@ -1068,12 +1109,12 @@ fn solve_rect(
                 r.is_none(),
                 "#2720 fraction-free solve found an inconsistency the rational one did not"
             ),
-            FfSolve::OverCap => {}
+            FfSolve::OverCap | FfSolve::Expired => {}
         }
     }
     match out {
         FfSolve::Solved(sol) => Some(sol),
-        FfSolve::Inconsistent => None,
+        FfSolve::Inconsistent | FfSolve::Expired => None,
         FfSolve::OverCap => {
             crate::profile::incr(crate::profile::Ctr::FarkasFfOverCap);
             FF_OVERCAP.with(|c| c.set(true));
@@ -1157,6 +1198,9 @@ fn solve_rect_with(
         .map_or(0, |&v| v + 1);
     let mut mk = markowitz.then(|| Markowitz::new(&eqs, n_unknowns));
     loop {
+        if deadline_passed() {
+            return None;
+        }
         let pick = if let Some(mk) = mk.as_ref() {
             let pick = mk.pick(&eqs);
             // Every test that solves under the Markowitz rule replays the reference.
@@ -1213,6 +1257,9 @@ fn solve_rect_with(
             }
             let eq = &mut eqs[r];
             let Some(c) = eq.0.remove(&var) else { continue };
+            if deadline_passed() {
+                return None;
+            }
             if let Some(mk) = mk.as_mut() {
                 mk.remove(r, var, &c);
             }
@@ -1256,6 +1303,9 @@ fn solve_rect_with(
     // Back-substitute in reverse pivot order; unknowns never pivoted stay 0.
     let mut sol: BTreeMap<usize, BigRational> = BTreeMap::new();
     for &(k, var) in pivots.iter().rev() {
+        if deadline_passed() {
+            return None;
+        }
         let (m, r) = &eqs[k];
         let mut acc = r.clone();
         for (col, v) in m {
@@ -1569,6 +1619,8 @@ fn certify_rounds_on(
             .filter(
                 |&j| match yf.as_deref().and_then(|yf| float_sign(cols, j, yf)) {
                     Some(sg) => (sg > 0 && u[j] >= INF) || (sg < 0 && l[j] <= -INF),
+                    // Past the deadline the answer is not used (checked below).
+                    None if deadline_passed() => false,
                     None => {
                         let form = form.get_or_init(|| y_form(yq));
                         selects_open(&reduced_form(cols, j, yq, form), l[j], u[j])
@@ -1576,6 +1628,9 @@ fn certify_rounds_on(
                 },
             )
             .collect();
+        if deadline_passed() {
+            return false;
+        }
         if wrong.is_empty() {
             break;
         }
@@ -1732,6 +1787,9 @@ fn final_by_rows(
                 (sg, (t.abs() - e).max(0.0), t.abs() + e)
             }
             None => {
+                if deadline_passed() {
+                    return Some(false); // refused, not decided
+                }
                 let rc = reduced_form(cols, j, yq, &form);
                 if rc.is_zero() {
                     continue;
@@ -1834,6 +1892,9 @@ fn final_by_rows(
             if yi.is_zero() {
                 continue;
             }
+            if deadline_passed() {
+                return Some(false); // refused, not decided
+            }
             let c = c_of(i);
             if !c.is_zero() {
                 g += c.to_rational() * yi;
@@ -1875,6 +1936,9 @@ fn exact_final(
     }
     let form = y_form(yq);
     for j in 0..n {
+        if deadline_passed() {
+            return false;
+        }
         let rc = reduced_form(cols, j, yq, &form);
         if rc.is_zero() {
             continue;
@@ -1897,8 +1961,11 @@ fn exact_final(
 }
 
 /// Is `y` (in either orientation), corrected exactly on its open columns, a Farkas
-/// certificate that `{A x = b, l ≤ x ≤ u}` is empty? `false` decides nothing.
-pub(crate) fn farkas_exact_open(
+/// certificate that `{A x = b, l ≤ x ≤ u}` is empty? `false` decides nothing, and is the
+/// answer once `deadline`, the calling solve's, passes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn farkas_exact_open_by(
+    deadline: Option<std::time::Instant>,
     y: &[f64],
     cols: &SparseCols,
     n: usize,
@@ -1929,12 +1996,35 @@ pub(crate) fn farkas_exact_open(
     }
     crate::profile::incr(crate::profile::Ctr::FarkasExactAttempt);
     let _t = crate::profile::Timer::new(crate::profile::Phase::FarkasExactOpen);
-    let ok = farkas_exact_open_try(y, cols, n, b, l, u);
+    // The `check` modes compare two routes, which a deadline could cut at different
+    // places, so they run without one.
+    let checking = ff_mode() == FfMode::Check || float_cert_mode() == FloatCert::Check;
+    let _dl = CheckDeadline::enter(if checking { None } else { deadline });
+    let ok = !deadline_passed() && farkas_exact_open_try(y, cols, n, b, l, u);
+    if !ok && deadline_passed() {
+        // Not a refusal of this structure, which is what the backoff counts.
+        crate::profile::incr(crate::profile::Ctr::FarkasExactDeadline);
+        return false;
+    }
     backoff_record(key, ok);
     if ok {
         remember_proved(cols, n, b, l, u);
     }
     ok
+}
+
+/// [`farkas_exact_open_by`] without a deadline.
+#[cfg(test)]
+pub(crate) fn farkas_exact_open(
+    y: &[f64],
+    cols: &SparseCols,
+    n: usize,
+    m: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+) -> bool {
+    farkas_exact_open_by(None, y, cols, n, m, b, l, u)
 }
 
 /// The last system this thread's exact check proved empty, and the ray that did it.
@@ -2103,7 +2193,7 @@ fn backoff_record(key: (usize, usize, usize), ok: bool) {
     });
 }
 
-/// The check itself, both orientations ([`farkas_exact_open`] adds the backoff), on
+/// The check itself, both orientations ([`farkas_exact_open_by`] adds the backoff), on
 /// the fraction-free route when it applies (#2720, [`ff_mode`]): no [`crate::work`]
 /// sink is installed on this thread. If a fraction-free solve could not show it stayed
 /// under the reference's work caps, the attempt is redone the reference way from the
@@ -3169,20 +3259,21 @@ mod tests {
         }
         let (c, m, n, b, l, u) = probe();
         let y = vec![0.333_333_333_333_333_3, 0.666_666_666_666_666_7];
-        assert!(farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &u));
+        assert!(farkas_ray_certifies_cols(None, &y, &c, n, m, &b, &l, &u));
         {
             let _a = ExactFarkasNotNeeded::enter();
             let _b = ExactFarkasNotNeeded::enter();
             assert!(exact_farkas_not_needed());
-            assert!(!farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &u));
+            assert!(!farkas_ray_certifies_cols(None, &y, &c, n, m, &b, &l, &u));
         }
         assert!(!exact_farkas_not_needed());
-        assert!(farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &u));
+        assert!(farkas_ray_certifies_cols(None, &y, &c, n, m, &b, &l, &u));
         // The scope is per thread: another thread still certifies.
         let _held = ExactFarkasNotNeeded::enter();
         let (c2, b2, l2, u2, y2) = (c.clone(), b.clone(), l.clone(), u.clone(), y.clone());
-        let other =
-            std::thread::spawn(move || farkas_ray_certifies_cols(&y2, &c2, n, m, &b2, &l2, &u2));
+        let other = std::thread::spawn(move || {
+            farkas_ray_certifies_cols(None, &y2, &c2, n, m, &b2, &l2, &u2)
+        });
         assert!(other.join().unwrap());
     }
 
@@ -3203,7 +3294,7 @@ mod tests {
         assert!(!super::super::primal::farkas_ray_certifies_raw(
             &y, &c, n, m, &b, &l, &u
         ));
-        assert!(farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &u));
+        assert!(farkas_ray_certifies_cols(None, &y, &c, n, m, &b, &l, &u));
         let mut exported = y.clone();
         adopt_certified_ray(&mut exported);
         assert_ne!(exported, y, "the corrected ray replaces the candidate");
@@ -3215,20 +3306,22 @@ mod tests {
 
         // A ray the float rung certifies (x1 boxed, so no exact zero is needed) is
         // exported as it is, and clears whatever an earlier call left behind.
-        assert!(farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &u));
+        assert!(farkas_ray_certifies_cols(None, &y, &c, n, m, &b, &l, &u));
         let (mut lb, mut ub) = (l.clone(), u.clone());
         (lb[1], ub[1]) = (-1.0, 1.0);
         let good = vec![1.0, 2.0];
         assert!(super::super::primal::farkas_ray_certifies_raw(
             &good, &c, n, m, &b, &lb, &ub
         ));
-        assert!(farkas_ray_certifies_cols(&good, &c, n, m, &b, &lb, &ub));
+        assert!(farkas_ray_certifies_cols(
+            None, &good, &c, n, m, &b, &lb, &ub
+        ));
         assert!(take_certified_ray().is_none());
 
         // A refusal (the feasible variant of the system) leaves nothing either.
         let mut uf = u.clone();
         uf[5] = 2.5;
-        assert!(!farkas_ray_certifies_cols(&y, &c, n, m, &b, &l, &uf));
+        assert!(!farkas_ray_certifies_cols(None, &y, &c, n, m, &b, &l, &uf));
         assert!(take_certified_ray().is_none());
     }
 
@@ -3408,6 +3501,7 @@ mod tests {
             let want = solve_rect_q(&c, &set, &rhs, &mut sq);
             let mut sf = 0u64;
             match solve_rect_ff(&c, &set, &rhs, &mut sf, MAX_WORK, MAX_TOTAL_WORK) {
+                FfSolve::Expired => unreachable!("no deadline is set"),
                 FfSolve::Solved(sol) => {
                     assert_eq!(want.as_ref(), Some(&sol));
                     assert!(sf >= sq, "work bound {sf} below the reference's {sq}");
@@ -3561,5 +3655,74 @@ mod tests {
         assert_eq!(parse_ff_mode("0"), FfMode::Off);
         assert_eq!(parse_ff_mode("check"), FfMode::Check);
         assert!(std::panic::catch_unwind(|| parse_ff_mode("yes")).is_err());
+    }
+
+    /// #2676: past its deadline the check refuses a ray it otherwise certifies, without
+    /// counting that as a refusal of the structure, and a system already proved is still
+    /// proved.
+    #[test]
+    fn a_passed_deadline_refuses_and_is_not_a_backoff_refusal_2676() {
+        let (c, m, n, b, l, u) = probe();
+        let y = vec![0.333_333_333_333_333_3, 0.666_666_666_666_666_7];
+        let past = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        for _ in 0..=BACKOFF_AFTER {
+            assert!(!farkas_exact_open_by(past, &y, &c, n, m, &b, &l, &u));
+        }
+        assert!(!deadline_passed(), "the scope ends with the check");
+        assert!(BACKOFF.with(|k| k.borrow().is_empty()));
+        assert!(farkas_exact_open(&y, &c, n, m, &b, &l, &u));
+        assert!(farkas_exact_open_by(past, &y, &c, n, m, &b, &l, &u));
+    }
+
+    /// #2676: each elimination route stops inside a solve that its deadline cuts, and
+    /// the fraction-free one does not report it as a work cap (which re-runs the
+    /// attempt on the reference route).
+    #[test]
+    fn an_exact_elimination_stops_at_its_deadline_2676() {
+        use std::time::{Duration, Instant};
+        // Dense, 53-bit entries: over the work caps after far longer than the deadline.
+        let k = 120usize;
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let vals: Vec<f64> = (0..k * k)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                0.5 + (s >> 12) as f64 / (1u64 << 52) as f64
+            })
+            .collect();
+        let c = SparseCols::from_csc(
+            (0..=k).map(|j| j * k).collect(),
+            (0..k * k).map(|t| t % k).collect(),
+            vals,
+        );
+        let set: Vec<usize> = (0..k).collect();
+        let rhs = vec![BigRational::one(); k];
+        for route in 0..3 {
+            let limit = Duration::from_millis(30);
+            let t = Instant::now();
+            let _dl = CheckDeadline::enter(Some(t + limit));
+            let _ff = (route == 2).then(FfScope::enter);
+            let mut spent = 0u64;
+            let none = match route {
+                0 | 1 => solve_rect_with(&c, &set, &rhs, &mut spent, route == 0).is_none(),
+                _ => matches!(
+                    super::super::exact_ff::solve_rect_ff(
+                        &c,
+                        &set,
+                        &rhs,
+                        &mut spent,
+                        MAX_WORK,
+                        MAX_TOTAL_WORK
+                    ),
+                    super::super::exact_ff::FfSolve::Expired
+                ),
+            };
+            let dt = t.elapsed();
+            assert!(none, "route {route} finished in {dt:?}");
+            assert!(spent < MAX_WORK, "route {route}: stopped by the clock");
+            assert!(CHECK_DEADLINE.with(|d| d.get().1), "route {route}");
+            assert!(dt < Duration::from_secs(2), "route {route}: {dt:?}");
+        }
     }
 }
