@@ -44,7 +44,7 @@
 //! Not faithful, recorded:
 //! - Iteration order. HiGHS keeps each literal's cliques in a `HighsHashTree`, whose
 //!   `for_each` and `find_common` orders are those of its hash layout. Here they are
-//!   `BTreeMap`/`BTreeSet`s, iterated in ascending clique id, and `find_common` returns
+//!   sorted id lists and `BTreeSet`s, iterated in ascending clique id, and `find_common` returns
 //!   the smallest common clique id. This changes the order of fixings and removals in
 //!   `processInfeasibleVertices`, `collectCliques` (hence subsumption removals),
 //!   `addImplications`, `runCliqueMerging`'s candidate order, and which common clique
@@ -71,8 +71,7 @@
 //!   [`super::objective::partition_two_ended`] (libstdc++'s order); the VUB/VLB half
 //!   keeps `vbound.rs`'s own partition, as before.
 
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use super::cdouble::CDouble;
 use super::domain::{BoundType, Domain, DomainChange, Reason};
@@ -326,37 +325,81 @@ fn sorted_edge(v1: CliqueVar, v2: CliqueVar) -> (usize, usize) {
     }
 }
 
-/// The smallest key two clique lists share, or -1: the clique id `findCommonCliqueId`
-/// returns from the lists of size three or more. A merge of the two ascending key
-/// sequences when their sizes are within a factor of 8, else a lookup of each key of
-/// the shorter one in the longer. Both give the smallest common key, the one the
-/// earlier "first key of the shorter list found in the longer" loop returned (#2674:
-/// that loop was ~0.5 us a query, 2.8 s of maxcsp-geo50-20-d4-75-36's solve).
-fn smallest_common_key(h1: &BTreeMap<i32, i32>, h2: &BTreeMap<i32, i32>) -> i32 {
+/// The cliques of size three or more that hold one literal: clique id -> position in
+/// `cliqueentries`, ascending by id. Two flat arrays instead of a `BTreeMap`: the
+/// iteration order is the same, and the clique separator's inner loop intersects two of
+/// these lists millions of times, where walking tree nodes was 14 % of
+/// maxcsp-geo50-20-d4-75-36's solve (#2795). An insertion or removal shifts the tail,
+/// which is short beside the queries made between two of them.
+#[derive(Default, Clone, Debug)]
+struct CliqueList {
+    ids: Vec<i32>,
+    pos: Vec<i32>,
+}
+
+impl CliqueList {
+    fn contains(&self, id: i32) -> bool {
+        self.ids.binary_search(&id).is_ok()
+    }
+    /// Add `id` at `pos` unless it is present; whether it was added.
+    fn insert_new(&mut self, id: i32, pos: i32) -> bool {
+        // Ids are mostly handed out in ascending order: append without a search.
+        if self.ids.last().is_none_or(|&l| l < id) {
+            self.ids.push(id);
+            self.pos.push(pos);
+            return true;
+        }
+        match self.ids.binary_search(&id) {
+            Ok(_) => false,
+            Err(k) => {
+                self.ids.insert(k, id);
+                self.pos.insert(k, pos);
+                true
+            }
+        }
+    }
+    fn remove(&mut self, id: i32) {
+        if let Ok(k) = self.ids.binary_search(&id) {
+            self.ids.remove(k);
+            self.pos.remove(k);
+        }
+    }
+}
+
+/// The smallest key two ascending clique-id lists share, or -1: the clique id
+/// `findCommonCliqueId` returns from the lists of size three or more. A merge when the
+/// sizes are within a factor of 8, else a lookup of each id of the shorter one in what
+/// is left of the longer.
+fn smallest_common_key(h1: &[i32], h2: &[i32]) -> i32 {
     let (small, large) = if h1.len() <= h2.len() {
         (h1, h2)
     } else {
         (h2, h1)
     };
-    if small.is_empty() {
+    let (Some(&s0), Some(&s1)) = (small.first(), small.last()) else {
+        return -1;
+    };
+    if s0 > large[large.len() - 1] || s1 < large[0] {
         return -1;
     }
     if large.len() > 8 * small.len() {
-        for &k in small.keys() {
-            if large.contains_key(&k) {
-                return k;
+        let mut rest = large;
+        for &k in small {
+            match rest.binary_search(&k) {
+                Ok(_) => return k,
+                Err(at) => rest = &rest[at..],
             }
         }
         return -1;
     }
-    let (mut a, mut b) = (small.keys(), large.keys());
-    let (mut x, mut y) = (a.next(), b.next());
-    while let (Some(&p), Some(&q)) = (x, y) {
-        match p.cmp(&q) {
-            std::cmp::Ordering::Equal => return p,
-            std::cmp::Ordering::Less => x = a.next(),
-            std::cmp::Ordering::Greater => y = b.next(),
+    let (mut a, mut b) = (0, 0);
+    while a < small.len() && b < large.len() {
+        let (p, q) = (small[a], large[b]);
+        if p == q {
+            return p;
         }
+        a += (p < q) as usize;
+        b += (q < p) as usize;
     }
     -1
 }
@@ -452,13 +495,21 @@ impl<'a> BkData<'a> {
     }
 }
 
+thread_local! {
+    /// Scratch of `CliqueTable::query_neighbourhood`: the epoch, and per literal the epoch
+    /// in which it was last seen in a clique of the queried literal. Per thread, not per
+    /// table, which keeps the table `Sync`; every query takes a new epoch, so a mark
+    /// another table left is never current.
+    static SEEN: std::cell::RefCell<(u32, Vec<u32>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
 /// `HighsCliqueTable`.
 #[derive(Clone, Debug)]
 pub struct CliqueTable {
     cliqueentries: Vec<CliqueVar>,
     /// `invertedHashList`: per literal, clique id -> entry position (cliques of size
     /// three or more).
-    inverted: Vec<BTreeMap<i32, i32>>,
+    inverted: Vec<CliqueList>,
     /// `invertedHashListSizeTwo`: per literal, its cliques of size two.
     inverted_size_two: Vec<BTreeSet<i32>>,
     /// `sizeTwoCliques`: sorted edge -> clique id.
@@ -499,7 +550,7 @@ impl CliqueTable {
     pub fn new(ncols: usize) -> Self {
         CliqueTable {
             cliqueentries: Vec::new(),
-            inverted: vec![BTreeMap::new(); 2 * ncols],
+            inverted: vec![CliqueList::default(); 2 * ncols],
             inverted_size_two: vec![BTreeSet::new(); 2 * ncols],
             size_two_cliques: HashMap::default(),
             freespaces: BTreeSet::new(),
@@ -624,7 +675,7 @@ impl CliqueTable {
         if c.end - c.start == 2 {
             self.inverted_size_two[v.index()].remove(&cliqueid);
         } else {
-            self.inverted[v.index()].remove(&cliqueid);
+            self.inverted[v.index()].remove(cliqueid);
         }
     }
 
@@ -637,9 +688,7 @@ impl CliqueTable {
         if c.end - c.start == 2 {
             self.inverted_size_two[v.index()].insert(cliqueid);
         } else {
-            self.inverted[v.index()]
-                .entry(cliqueid)
-                .or_insert(pos as i32);
+            self.inverted[v.index()].insert_new(cliqueid, pos as i32);
         }
     }
 
@@ -664,7 +713,10 @@ impl CliqueTable {
                 return id;
             }
         }
-        smallest_common_key(&self.inverted[v1.index()], &self.inverted[v2.index()])
+        smallest_common_key(
+            &self.inverted[v1.index()].ids,
+            &self.inverted[v2.index()].ids,
+        )
     }
 
     /// `findCommonCliqueId(v1, v2)` (counts in `numNeighbourhoodQueries`).
@@ -783,7 +835,7 @@ impl CliqueTable {
             let clq_has_v_compl = if numcliquevars == 2 {
                 self.inverted_size_two[vc].contains(&cliqueid)
             } else {
-                self.inverted[vc].contains_key(&cliqueid)
+                self.inverted[vc].contains(cliqueid)
             };
             if clq_has_v_compl {
                 fixtozero = true;
@@ -801,13 +853,7 @@ impl CliqueTable {
             let inserted = if numcliquevars == 2 {
                 self.inverted_size_two[v.index()].insert(cliqueid)
             } else {
-                match self.inverted[v.index()].entry(cliqueid) {
-                    Entry::Vacant(e) => {
-                        e.insert(k);
-                        true
-                    }
-                    Entry::Occupied(_) => false,
-                }
+                self.inverted[v.index()].insert_new(cliqueid, k)
             };
             if !inserted {
                 self.infeasvertexstack.push(v);
@@ -904,11 +950,61 @@ impl CliqueTable {
         if self.numcliquesvar[v.index()] == 0 {
             return;
         }
-        for (i, &qi) in q.iter().enumerate() {
-            if self.have_common_clique_q(num_queries, v, qi) {
-                neighbourhood_inds.push(i);
+        // Many literals against one: mark every member of `v`'s cliques once, and only ask
+        // the pairwise question of the marked ones. An unmarked literal shares no clique
+        // with `v`, so the answer is that of the pairwise loop, and so is the query count.
+        SEEN.with_borrow_mut(|seen| {
+            let marked = self.mark_clique_members(v, q.len(), seen);
+            let (epoch, stamp) = (seen.0, &seen.1);
+            for (i, &qi) in q.iter().enumerate() {
+                if marked && stamp[qi.index()] != epoch {
+                    debug_assert!(!self.have_common_clique_q(&mut 0, v, qi));
+                    *num_queries += (v.col != qi.col) as i64;
+                    continue;
+                }
+                if self.have_common_clique_q(num_queries, v, qi) {
+                    neighbourhood_inds.push(i);
+                }
+            }
+        });
+    }
+
+    /// Stamp the literals of `v`'s cliques in `seen` with a new epoch, unless `nq`
+    /// pairwise queries (about one pass over `v`'s clique list each) are cheaper.
+    fn mark_clique_members(&self, v: CliqueVar, nq: usize, seen: &mut (u32, Vec<u32>)) -> bool {
+        if nq < 8 {
+            return false;
+        }
+        let ids = &self.inverted[v.index()].ids;
+        let two = &self.inverted_size_two[v.index()];
+        let mut budget = nq * (ids.len() + 1);
+        let members = |id: i32| {
+            let c = self.cliques[id as usize];
+            &self.cliqueentries[c.start as usize..c.end as usize]
+        };
+        for &id in ids {
+            match budget.checked_sub(members(id).len()) {
+                Some(left) => budget = left,
+                None => return false,
             }
         }
+        if two.len() > budget {
+            return false;
+        }
+        if seen.1.len() < self.inverted.len() {
+            seen.1.resize(self.inverted.len(), 0);
+        }
+        if seen.0 == u32::MAX {
+            seen.1.fill(0);
+            seen.0 = 0;
+        }
+        seen.0 += 1;
+        for &id in ids.iter().chain(two) {
+            for w in members(id) {
+                seen.1[w.index()] = seen.0;
+            }
+        }
+        true
     }
 
     /// `partitionNeighbourhood`: moves `v`'s neighbours in `q` to the front; returns
@@ -973,8 +1069,8 @@ impl CliqueTable {
         self.numcliquesvar[ri] += self.numcliquesvar[si];
         self.numcliquesvar[si] = 0;
         let subst_list = std::mem::take(&mut self.inverted[si]);
-        for (&cliqueid, &location) in &subst_list {
-            self.inverted[ri].entry(cliqueid).or_insert(location);
+        for (&cliqueid, &location) in subst_list.ids.iter().zip(&subst_list.pos) {
+            self.inverted[ri].insert_new(cliqueid, location);
             self.cliqueentries[location as usize] = repl;
         }
         let subst_list2 = std::mem::take(&mut self.inverted_size_two[si]);
@@ -1239,7 +1335,7 @@ impl CliqueTable {
             // literal v is 1: the other members of its cliques are 0
             let lists = std::mem::take(&mut self.inverted[v.index()]);
             let lists2 = std::mem::take(&mut self.inverted_size_two[v.index()]);
-            for &cliqueid in lists.keys() {
+            for &cliqueid in &lists.ids {
                 if self.fix_others_in_clique(dom, cliqueid, v.col) {
                     return;
                 }
@@ -1255,7 +1351,7 @@ impl CliqueTable {
             let lists = std::mem::take(&mut self.inverted[vc]);
             let lists2 = std::mem::take(&mut self.inverted_size_two[vc]);
             if self.in_presolve {
-                for &cliqueid in lists.keys() {
+                for &cliqueid in &lists.ids {
                     self.cliques[cliqueid as usize].num_zero_fixed += 1;
                     if self.cliques[cliqueid as usize].num_active() <= 1 {
                         self.remove_clique(cliqueid);
@@ -1267,7 +1363,7 @@ impl CliqueTable {
                 self.remove_clique(cliqueid);
             }
             debug_assert!(self.cliquehitinds.is_empty());
-            for &cliqueid in lists.keys() {
+            for &cliqueid in &lists.ids {
                 let cid = cliqueid as usize;
                 self.cliques[cid].num_zero_fixed += 1;
                 let c = self.cliques[cid];
@@ -1416,7 +1512,7 @@ impl CliqueTable {
             }
             false
         };
-        for &cliqueid in self.inverted[v.index()].keys() {
+        for &cliqueid in &self.inverted[v.index()].ids {
             if do_fixings(dom, cliqueid) {
                 return;
             }
@@ -1434,7 +1530,7 @@ impl CliqueTable {
         let i1 = CliqueVar::new(col, 1).index();
         let mut numimplics = self.numcliquesvar[i0] + self.numcliquesvar[i1];
         for i in [i0, i1] {
-            for &cliqueid in self.inverted[i].keys() {
+            for &cliqueid in &self.inverted[i].ids {
                 let c = self.cliques[cliqueid as usize];
                 let nimplics = (c.end - c.start - 1) * (1 + c.equality as i32);
                 numimplics += nimplics - 1;
@@ -1447,7 +1543,7 @@ impl CliqueTable {
     pub fn num_implications_val(&self, col: usize, val: bool) -> i32 {
         let ival = CliqueVar::new(col, val as u8).index();
         let mut numimplics = self.numcliquesvar[ival];
-        for &cliqueid in self.inverted[ival].keys() {
+        for &cliqueid in &self.inverted[ival].ids {
             let c = self.cliques[cliqueid as usize];
             let nimplics = (c.end - c.start - 1) * (1 + c.equality as i32);
             numimplics += nimplics - 1;
@@ -1998,7 +2094,7 @@ impl CliqueTable {
             self.cliquehits.resize(self.cliques.len(), 0);
         }
         for &v in clique {
-            for &cliqueid in self.inverted[v.index()].keys() {
+            for &cliqueid in &self.inverted[v.index()].ids {
                 if self.cliquehits[cliqueid as usize] == 0 {
                     self.cliquehitinds.push(cliqueid);
                 }
@@ -2041,7 +2137,7 @@ impl CliqueTable {
                         let has = if size_two {
                             self.inverted_size_two[v.index()].contains(&cliqueid)
                         } else {
-                            self.inverted[v.index()].contains_key(&cliqueid)
+                            self.inverted[v.index()].contains(cliqueid)
                         };
                         if !has {
                             self.infeasvertexstack.push(v);
@@ -2092,7 +2188,8 @@ impl CliqueTable {
         out: &mut Vec<CliqueVar>,
     ) {
         let ids: Vec<i32> = self.inverted[extensionstart.index()]
-            .keys()
+            .ids
+            .iter()
             .copied()
             .chain(
                 self.inverted_size_two[extensionstart.index()]
@@ -2942,23 +3039,41 @@ mod tests {
                 if case % 3 == 0 { next(400) } else { next(30) } as usize,
             );
             let range = 1 + next(200);
-            let h1: BTreeMap<i32, i32> = (0..n1).map(|k| (next(range) as i32, k as i32)).collect();
-            let h2: BTreeMap<i32, i32> = (0..n2).map(|k| (next(range) as i32, k as i32)).collect();
-            let (small, large) = if h1.len() <= h2.len() {
-                (&h1, &h2)
-            } else {
-                (&h2, &h1)
+            let mut draw = |n: usize| -> Vec<i32> {
+                let set: BTreeSet<i32> = (0..n).map(|_| next(range) as i32).collect();
+                set.into_iter().collect()
             };
-            let old = small
-                .keys()
-                .copied()
-                .find(|k| large.contains_key(k))
-                .unwrap_or(-1);
-            assert_eq!(smallest_common_key(&h1, &h2), old, "case {case}");
-            assert_eq!(smallest_common_key(&h2, &h1), old, "case {case} swapped");
+            let (h1, h2) = (draw(n1), draw(n2));
+            let want = h1.iter().copied().find(|k| h2.contains(k)).unwrap_or(-1);
+            assert_eq!(smallest_common_key(&h1, &h2), want, "case {case}");
+            assert_eq!(smallest_common_key(&h2, &h1), want, "case {case} swapped");
             checked += 1;
         }
         assert_eq!(checked, 4000);
+    }
+
+    /// The flat clique list keeps the map semantics it replaced: ascending ids, first
+    /// insertion wins, removal of an absent id is a no-op (#2795).
+    #[test]
+    fn clique_list_matches_an_ordered_map() {
+        use std::collections::BTreeMap;
+        let mut rng = super::super::random::HighsRandom::new(2795);
+        let (mut list, mut map) = (CliqueList::default(), BTreeMap::<i32, i32>::new());
+        for step in 0..5000 {
+            let id = rng.integer_below(300);
+            if rng.integer_below(3) < 2 {
+                let fresh = !map.contains_key(&id);
+                map.entry(id).or_insert(step);
+                assert_eq!(list.insert_new(id, step), fresh);
+            } else {
+                map.remove(&id);
+                list.remove(id);
+            }
+            assert_eq!(list.contains(id), map.contains_key(&id));
+        }
+        assert!(map.len() > 50);
+        assert_eq!(list.ids, map.keys().copied().collect::<Vec<_>>());
+        assert_eq!(list.pos, map.values().copied().collect::<Vec<_>>());
     }
 
     #[test]
@@ -3525,5 +3640,48 @@ mod tests {
         assert_eq!(cl.len(), 1);
         assert_eq!(cl[0].1.len(), 4);
         assert_eq!(cl[0].3, -1);
+    }
+
+    /// Marking the queried literal's cliques answers what the pairwise queries answer, and
+    /// counts the same number of them (#2795).
+    #[test]
+    fn neighbourhood_marking_matches_the_pairwise_queries() {
+        let mut rng = super::super::random::HighsRandom::new(2795);
+        let (mut asked, mut found) = (0usize, 0usize);
+        for _ in 0..60 {
+            let n = 12 + rng.integer_below(30) as usize;
+            let mut dom = BoxDomain::binaries(n);
+            let mut table = CliqueTable::new(n);
+            for _ in 0..n {
+                let k = 2 + rng.integer_below(6) as usize;
+                let cols: BTreeSet<usize> = (0..k)
+                    .map(|_| rng.integer_below(n as i32) as usize)
+                    .collect();
+                if cols.len() < 2 {
+                    continue;
+                }
+                let c: Vec<CliqueVar> = cols
+                    .into_iter()
+                    .map(|c| lit(c, rng.integer_below(2) as u8))
+                    .collect();
+                table.add_clique(&mut dom, &c, false, -1);
+            }
+            let q: Vec<CliqueVar> = (0..2 * n).map(|k| lit(k / 2, (k % 2) as u8)).collect();
+            for &v in &q {
+                let (mut got, mut got_n) = (vec![7], 0i64);
+                table.query_neighbourhood(&mut got, &mut got_n, v, &q);
+                let mut want_n = 0i64;
+                let want: Vec<usize> = (0..q.len())
+                    .filter(|&i| table.have_common_clique_q(&mut want_n, v, q[i]))
+                    .collect();
+                assert_eq!(got, want);
+                if table.numcliquesvar[v.index()] > 0 {
+                    assert_eq!(got_n, want_n);
+                    asked += 1;
+                }
+                found += want.len();
+            }
+        }
+        assert!(asked > 500 && found > 1000, "asked {asked}, found {found}");
     }
 }

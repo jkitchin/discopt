@@ -61,8 +61,9 @@ def native_milp(monkeypatch):
 def test_committed_children_report_their_own_box(native_milp, monkeypatch):
     # With the #2674 stack and an uncapped root cut loop the knapsack closes at the
     # root, leaving no committed children to check (0 against the 10 below). HiGHS's
-    # first-root round cap (``DISCOPT_MILP_ROOT_SEPA_CAP``, a default-OFF opt-in) keeps
-    # a strong-branching tree; ``milp_cuts=False`` cannot be combined with ``debug=``.
+    # first-root round cap in its hard form (``DISCOPT_MILP_ROOT_SEPA_CAP=1``; the
+    # default is the adaptive one, #2795) keeps a strong-branching tree;
+    # ``milp_cuts=False`` cannot be combined with ``debug=``.
     monkeypatch.setenv("DISCOPT_MILP_ROOT_SEPA_CAP", "1")
     rec = _Boxes()
     res = _knapsack().solve(debug=DebugSession(rec), time_limit=60)

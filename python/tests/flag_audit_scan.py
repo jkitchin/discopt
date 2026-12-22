@@ -566,6 +566,13 @@ def _rust_polarity(text: str, start: int, end: int, os_form: bool) -> tuple[str,
         m = re.search(r"Err\(_\)=>(true|false)\b", flat)
         if m:
             return "rust_match", "on" if m.group(1) == "true" else "off"
+        # `Err(_) => 16`: a tuning value. `Err(_) => Mode::Adaptive`: one of several
+        # settings. A variant that says "off" is a gate in disguise and stays unknown.
+        if re.search(r"Err\(_\)=>-?[0-9][0-9_.]*(?:e-?[0-9]+)?,", flat):
+            return "rust_match", "selector"
+        m = re.search(r"Err\(_\)=>(?:[A-Z]\w*|Self)::([A-Z]\w*),", flat)
+        if m and m.group(1).lower() not in ("off", "no", "none", "never", "disabled"):
+            return "rust_match", "selector"
         # `Err(_) => crate::highs_config::enabled()` / `=> None` / a guarded arm: the
         # unset value comes from another switch (a configuration member, or the
         # umbrella's own `Option`): delegated, like `.unwrap_or(on)`.

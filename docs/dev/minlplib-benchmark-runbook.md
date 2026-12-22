@@ -155,3 +155,30 @@ On 2026-12-13 this turned a "+9" (13 in, 4 out) into 1 gained and 0 lost.
 - Keep `results.jsonl`, logs and analyze output out of the repo (CLAUDE.md,
   "Do not add run data to the repo"). Put the numbers and the commands in
   the plan or the PR.
+
+## 5. Two discopt arms on a short list
+
+To compare two discopt configurations (two LP engines, a flag on and off), use
+repetitions on permuted copies and one core per worker:
+
+```bash
+python -u discopt_benchmarks/scripts/scip_parity_panel.py run --out <out> \
+    --corpus $M/minlplib/nl --names-file names.txt --arms highs,rust \
+    --env rust:DISCOPT_LP_ENGINE=rust --reps 4 --permute --pin \
+    --workers 3 --max-load 6 --time-limit 30
+```
+
+```bash
+python discopt_benchmarks/scripts/scip_parity_panel.py compare --out <out> \
+    --solu $M/minlplib.solu --base highs --cand rust
+```
+
+- Repetition 0 is the file as given. Repetition `r` is a copy with rows and columns
+  reordered by seed `r`, the same copy for every arm. A deterministic solve gives the
+  same path twice, so repeating it unpermuted measures machine noise only.
+- `--pin` matters when one arm uses HiGHS, whose worker threads ignore
+  `OMP_NUM_THREADS`. Rows from pinned and unpinned runs are not comparable.
+- Keep `--max-load` above the worker count, or the run spends most of its time waiting
+  for its own load to fall. Leave one core free.
+- Read the interval, not only the geometric mean. Under "certified less often", an
+  instance one repetition apart is within the noise.
