@@ -37,9 +37,13 @@ A cut whose error cannot be bounded gets ``inf`` and the caller must omit it.
 Two cases keep only the few-ulp charge of :mod:`discopt._relax.convex_tangent_rows`
 (``ROUNDOFF_OPS * eps`` of the magnitudes in the linearization) and are not rigorous: a
 body with an atom that interval AD does not cover, and an evaluator without its source
-expressions. On an open box side the slope error is charged over ``max(1, |p_j|)``, not
-over an infinite distance: any slope error would otherwise void every tangent of a model
-with an unbounded nonlinear variable.
+expressions.
+
+The distance is taken over the box, and a tangent only has to hold on the feasible set, so
+an open side is first replaced by the bound the rows imply (:func:`close_open_sides`).
+Where they imply none, the slope error is charged over ``max(1, |p_j|)`` and the tangent is
+not rigorous farther out: an infinite distance would void every tangent of a model with an
+unbounded nonlinear variable.
 """
 
 from __future__ import annotations
@@ -68,8 +72,10 @@ from discopt.modeling.core import (
 )
 
 __all__ = [
+    "close_open_sides",
     "exact_affine_objective",
     "exact_affine_rows",
+    "implied_box",
     "is_affine_expression",
     "tangent_rhs",
     "tangent_slack",
@@ -77,6 +83,11 @@ __all__ = [
 
 #: A box side at or beyond this is open (``convex_node_bound._OPEN_SIDE``).
 _OPEN_SIDE = 1e15
+
+#: Columns plus rows past which :func:`implied_box` gives up and an open side stays open.
+#: FBBT took at most 12 ms on the in-repo corpus but over 10 minutes at 200,000 (#863). A
+#: size, not a clock, so that the cuts do not depend on the machine's speed (#912).
+_IMPLIED_BOX_MAX_SIZE = 20_000
 
 #: The a priori bound is accepted as the slack while it is below this fraction of the
 #: cut's largest coefficient, i.e. while it moves the cut by at most this distance. That
@@ -571,6 +582,34 @@ class _RunningError:
         return _RUNNING_SAFETY * (e + h + len(vals) * eps * d)
 
 
+def implied_box(evaluator: Any) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """The FBBT box of the evaluator's model, which holds every feasible point, or ``None``.
+
+    Computed once per evaluator and only when asked for, i.e. when a side is open.
+    """
+    return _row_errors(_base_evaluator(evaluator)).implied()
+
+
+def close_open_sides(
+    evaluator: Any, lb: np.ndarray, ub: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(lb, ub)`` with each open side replaced by the one the model's rows imply.
+
+    A finite side is returned as it is, and a box without an open side costs nothing.
+    Valid for whatever only has to hold at feasible points, such as a cut.
+    """
+    open_lo, open_hi = ~(lb > -_OPEN_SIDE), ~(ub < _OPEN_SIDE)
+    if not (open_lo.any() or open_hi.any()):
+        return lb, ub
+    box = implied_box(evaluator)
+    if box is None or box[0].size != lb.size:
+        return lb, ub
+    return (
+        np.where(open_lo, np.maximum(lb, box[0]), lb),
+        np.where(open_hi, np.minimum(ub, box[1]), ub),
+    )
+
+
 class _RowErrors:
     """Per-evaluator state of :func:`tangent_slack`: source expressions and majorants."""
 
@@ -582,8 +621,23 @@ class _RowErrors:
             src = _row_sources(evaluator)
             if src is not None and len(src[3]) == int(evaluator.n_constraints):
                 self.sources = src
+        self._model = getattr(evaluator, "_model", None)
+        self._n_rows = int(evaluator.n_constraints)
+        self._implied: Any = False  # not computed yet
         self._majorants: dict[Optional[int], Optional[tuple[_Growth, np.ndarray]]] = {}
         self._running: dict[Optional[int], Optional[_RunningError]] = {}
+
+    def implied(self) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        if self._implied is False:
+            from discopt.solver import _fbbt_implied_box
+
+            self._implied = None
+            if self._model is not None:
+                n = sum(v.size for v in self._model._variables)
+                if n + self._n_rows <= _IMPLIED_BOX_MAX_SIZE:
+                    self._implied = _fbbt_implied_box(self._model, n)
+        box: Optional[tuple[np.ndarray, np.ndarray]] = self._implied
+        return box
 
     def expression(self, row: Optional[int]) -> Optional[Expression]:
         if self.sources is None:
@@ -617,19 +671,24 @@ def _base_evaluator(evaluator: Any) -> Any:
     return evaluator
 
 
+def _row_errors(base: Any) -> _RowErrors:
+    """The cached state of ``base`` (an evaluator without proxies around it)."""
+    state = getattr(base, "_tangent_row_errors", None)
+    if not isinstance(state, _RowErrors):
+        state = _RowErrors(base)
+        try:
+            base._tangent_row_errors = state
+        except AttributeError:  # a slotted evaluator: recomputed next time
+            pass
+    return state
+
+
 class TangentErrors:
     """:func:`tangent_slack` for several rows at one point: shares the per-point work."""
 
     def __init__(self, evaluator: Any, x: np.ndarray, bounds: Optional[tuple] = None):
         base = _base_evaluator(evaluator)
-        state = getattr(base, "_tangent_row_errors", None)
-        if not isinstance(state, _RowErrors):
-            state = _RowErrors(base)
-            try:
-                base._tangent_row_errors = state
-            except AttributeError:  # a slotted evaluator: recomputed next time
-                pass
-        self._state = state
+        self._state = _row_errors(base)
         self._x = np.asarray(x, dtype=np.float64).ravel()
         n = self._x.size
         if bounds is None:
@@ -640,6 +699,7 @@ class TangentErrors:
             lo = np.asarray(bounds[0], dtype=np.float64).ravel()
             hi = np.asarray(bounds[1], dtype=np.float64).ravel()
             if lo.size == n and hi.size == n:
+                lo, hi = close_open_sides(base, lo, hi)
                 down = np.where(lo > -_OPEN_SIDE, np.abs(self._x - lo), reach)
                 up = np.where(hi < _OPEN_SIDE, np.abs(hi - self._x), reach)
                 self._dist = np.maximum(down, up)

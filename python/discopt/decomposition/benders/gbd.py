@@ -405,7 +405,9 @@ def solve_gbd(
     A_m = np.array(A_m_rows) if A_m_rows else np.zeros((0, n_master))
     b_m = np.array(b_m_rows) if b_m_rows else np.zeros(0)
 
-    master_bounds = [(float(lb_all[i]), float(ub_all[i])) for i in mcols]
+    # A declared-open side is closed by the bound the rows imply, if any: every feasible
+    # point is inside, and an unbounded master may have no optimum to report.
+    master_bounds = [(float(bounder.lb[i]), float(bounder.ub[i])) for i in mcols]
 
     # Accumulated cuts on (x, eta): coeff_x (n_master,), coeff_eta, rhs (<=).
     cut_x: list[np.ndarray] = []
@@ -530,21 +532,25 @@ def solve_gbd(
         #
         # m_y = min over the recourse box of grad_y L^T (y - y*) (closed form). When a
         # recourse variable is unbounded in the active descent direction it is -inf, and
-        # when a rounding error has no bound there is no valid constant either. We then
+        # when a rounding error has no bound (a free master column with an inexact slope
+        # among them) there is no valid constant either. We then
         # fall back to the primal value to keep the search progressing and flag
         # ``rigorous=False`` — the reported bound is withheld (heuristic mode), never an
         # unsound one.
         #
-        # ``floor`` is a rigorous lower bound on the objective over the *whole declared
-        # box*, i.e. on v_true(x) at every master point x (#946). Same convexity argument
-        # as the anchor, applied over all columns instead of the recourse ones: for a
-        # convex h, h(z) >= h(z*) + grad h^T (z - z*) everywhere, so the closed-form box
-        # minimum of the right-hand side underestimates h on the box. Two candidates, both
-        # valid, best wins: the objective itself (needs only f convex), and the Lagrangian
-        # (valid on the feasible set because the projected mu makes mu^T g_raw <= 0 there
-        # — the same weak-duality step the anchor already relies on).
+        # ``floor`` is a rigorous lower bound on the objective over the *whole box* (an
+        # open side replaced by the bound the rows imply, if any), i.e. on v_true(x) at
+        # every master point x (#946). Same convexity argument as the anchor, applied over
+        # all columns instead of the recourse ones: for a convex h, h(z) >= h(z*) +
+        # grad h^T (z - z*) everywhere, so the closed-form box minimum of the right-hand
+        # side underestimates h on the box. Two candidates, both valid, best wins: the
+        # objective itself (needs only f convex), and the Lagrangian (valid on the feasible
+        # set because the projected mu makes mu^T g_raw <= 0 there — the same weak-duality
+        # step the anchor already relies on).
         try:
-            low = bounder.bound(x_full, v, grad, mu_p, g_raw, jac, s)
+            low = bounder.bound(x_full, v, grad, mu_p, g_raw, jac)
+            if low.slope is not None:
+                s = low.slope  # the double slope ``const`` was charged for
             rigorous = low.const is not None
             const = low.const if low.const is not None else Fraction(v) - exact_dot(s, x_hat)
             anchor = round_down(const + exact_dot(s, x_hat))
