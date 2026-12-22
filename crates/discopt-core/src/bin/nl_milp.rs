@@ -396,7 +396,6 @@ fn run() -> Result<(), String> {
             dual_stall_patience: SimplexOptions::default().dual_stall_patience,
             dual_cost_perturb: SimplexOptions::default().dual_cost_perturb,
             dual_noise_rows: SimplexOptions::default().dual_noise_rows,
-            dual_noise_row_tol: SimplexOptions::default().dual_noise_row_tol,
             dual_perturb_first: SimplexOptions::default().dual_perturb_first,
             subtol_ladder: SimplexOptions::default().subtol_ladder,
             cold_dual_start: false,

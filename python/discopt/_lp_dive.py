@@ -256,8 +256,7 @@ class _RustLp:
         """``(status, x, obj, basis)``: ``status`` ``"optimal"``, ``"infeasible"`` or
         the engine's other status (``iter_limit`` at the time limit, ``numerical``,
         ``unbounded``); ``x`` (structural columns) and ``basis`` only at
-        ``"optimal"`` and ``"near_optimal"`` (a point that misses the LP by rounding,
-        good for steering only). ``basis`` is a ``(col_status, basic_vars)`` pair of this LP's
+        ``"optimal"``. ``basis`` is a ``(col_status, basic_vars)`` pair of this LP's
         shape, else ignored (a cold solve); with ``basic_vars`` ``None`` it may mark any
         number of columns basic, and the engine completes it to a basis (#2796)."""
         if self.empty:
@@ -271,7 +270,7 @@ class _RustLp:
         st, x, obj, _ = p.solve(
             np.concatenate((self.c, np.zeros(self.m))), max(0.0, float(time_limit_s))
         )
-        if st not in ("optimal", "near_optimal"):
+        if st != "optimal":
             return st, None, None, None
         return st, x[: self.n], float(obj), p.basis()
 
@@ -415,12 +414,7 @@ class _NodeLP:
         """:meth:`solve` on the Rust engine: the same node cap, warm-started from
         ``basis``, the parent's ``((col_status, basic_vars), row_keys)``. A box on which a
         term emits another number of rows gets the parent's statuses row by row
-        (:func:`_carry_statuses`).
-
-        A ``near_optimal`` point is returned as ``"optimal"``: the box propagation left
-        is consistent only to rounding, and HiGHS solves the same LP to its 1e-7. The
-        search only branches from the point and hands it to the NLP as a start; nothing
-        is refuted by it. Counted in ``other_status``."""
+        (:func:`_carry_statuses`)."""
         rlp = self.rust_lp(lb, ub)
         start = None
         if basis is not None:
@@ -435,7 +429,6 @@ class _NodeLP:
             return "infeasible", None, None
         if st != "optimal":
             self.other_status[st] = self.other_status.get(st, 0) + 1
-        if st not in ("optimal", "near_optimal"):
             return "unknown", None, None
         return "optimal", x[: lb.size], (b2, rlp.row_keys)
 

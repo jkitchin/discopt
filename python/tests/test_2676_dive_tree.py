@@ -1,5 +1,5 @@
-"""#2676: the LP dive's parallel tree, its near-feasible node LPs, and the spec's lift
-certificates (``performance-plan.md`` section 206)."""
+"""#2676: the LP dive's parallel tree and the spec's lift certificates
+(``performance-plan.md`` sections 206 and 209)."""
 
 import threading
 import time
@@ -7,7 +7,6 @@ import time
 import discopt._lp_dive as LD
 import numpy as np
 import pytest
-import scipy.sparse as sp
 from discopt import Model
 
 
@@ -117,44 +116,6 @@ def test_the_search_ends_on_stop_deadline_and_node_limit(why):
     assert t.unfinished()
     if why == "nodes":
         assert 50 <= t.nodes <= 51
-
-
-def _chain(d):
-    """Three rows ``a_i x_i = b_i x_{i+1}`` whose fixed ends are ``d`` off (as in the
-    core's test): no point satisfies them, and rounding hides the proof."""
-    a, b = np.array([4 / 3, 8 / 7, 9 / 7]), np.array([8 / 7, 14 / 11, 5 / 3])
-    A = np.zeros((3, 4))
-    A[[0, 1, 2], [0, 1, 2]], A[[0, 1, 2], [1, 2, 3]] = a, -b
-    end = float(np.prod(a / b)) + d
-    lo, hi = np.array([1.0, -1e10, -1e10, end]), np.array([1.0, 1e10, 1e10, end])
-    return LD._RustLp(sp.csc_matrix(A), np.zeros(3), np.zeros(3), np.zeros(4), lo, hi)
-
-
-def test_a_near_point_steers_the_dive_and_is_counted():
-    st, x, _obj, basis = _chain(3e-6).solve(None, 5.0)
-    assert st == "near_optimal" and x.size == 4 and basis is not None
-    assert _chain(8e-6).solve(None, 5.0) == ("numerical", None, None, None)
-    assert _chain(1e-4).solve(None, 5.0)[0] == "infeasible"
-
-    class Node:
-        other_status: dict = {}
-
-        def rust_lp(self, lb, ub):
-            return _chain(self.d)
-
-    node, box = Node(), np.zeros(4)
-    node.d = 3e-6
-    st, x, _ = LD._NodeLP._solve_rust(node, box, box, None, time.perf_counter() + 5)
-    assert st == "optimal" and x.size == 4
-    node.d = 8e-6
-    st, x, _ = LD._NodeLP._solve_rust(node, box, box, None, time.perf_counter() + 5)
-    assert st == "unknown" and x is None
-    assert node.other_status == {"near_optimal": 1, "numerical": 1}
-
-
-def test_an_obbt_probe_takes_no_bound_from_a_near_point():
-    probe = LD._RustProbe(_chain(3e-6))
-    assert probe.minimize(np.zeros(4), 5.0) == ("other", None, None)
 
 
 def _dive_model():

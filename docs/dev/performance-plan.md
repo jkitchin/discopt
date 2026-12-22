@@ -28005,7 +28005,7 @@ optimal at its 1e-7.
 
 ### 206.3 Change
 
-1. `PersistentLp`, used only by the dive, tolerates such a row up to the audit's 1e-6. A
+1. (Removed again in 209.) `PersistentLp`, used only by the dive, tolerates such a row up to the audit's 1e-6. A
    point that then misses the audit on the original data by at most ten times its tolerance
    is not `Optimal`: the status is `near_optimal`, and only the dive's steering takes it. It
    refutes nothing, OBBT takes no bound from it, and the dive's points are verified on the
@@ -28188,3 +28188,43 @@ not show restarts to be worse either, only that nothing here supports shipping t
 For the next attempt: compare search rules over several boxes per instance (vary the OBBT
 thread count or the column order), and count an instance once. The sensitivity itself
 suggests a direction, untested: searching from several slightly different boxes at once.
+
+## 209. #2676: sections 206 and 207 re-measured on `main` with #2796 (2026-12-23)
+
+206-208 were measured against `d87ceb8`. `main` then got #2796 (203): the parent's basis is
+carried to every child, and the dive jumps to the shallowest open node after 60 nodes. Each
+change of 206 and 207 was therefore measured again on top of it.
+
+**The merge.** The tree counts the jump per worker, and a jump takes the oldest node of the
+longest list. #2796 kept the row keys of the last LP on the shared `SpatialNodeLp`; with
+several workers that failed with "Already borrowed", and one LP's keys could have been read
+for another's. `assemble` now returns them with the LP.
+
+**Panel.** `Model.solve(time_limit=30)`, `highspy` blocked, 19 gastrans instances with a known
+point (18 gastrans582 and gastrans135), one solve at a time on 4 cores, the four arms of an
+instance one after the other in rotating order, 2 passes, `main` at `c440f97`. Every point
+passes `verify_point`.
+
+| arm | solved | after the old window's end |
+|---|---|---|
+| `main` | 18/38 | 0 |
+| all of 206 and 207 | 24/38 | 0 |
+| without the parallel tree | 20/38 | 3 |
+| without near points | 24/38 | 2 |
+
+- **Parallel tree: kept.** 7 pairs solved only with it and 3 only without. It gains cool12 and
+  warm31 in both passes and loses freezing30 in both; it expands
+  2.6 times the nodes (median). Over the 17 pairs where both found a point it came 0.6 s
+  earlier (sd 1.2).
+- **Near points (206.3, item 1): removed.** 2 pairs each way, and 0.4 s on the find time (sd
+  1.9). The stalls it was built for were cold solves, which #2796 made rare. Neutral and not
+  part of a reference solver, so the engine option, the status and the dive's use of it are
+  gone.
+- **Later window (207): kept.** In the arm that ships, the one without near points, 2 of the
+  24 points came after the old end, both on warm15 (25.8 and 26.9 s). It has no other effect
+  on a solve with a point.
+
+**What ships against `main`**: 24 of 38 against 18. 9 pairs solved only by the branch, 3 only by `main`.
+That arm is `c440f97` based; the commits `main` got since are not in the panel.
+
+Never solved in any arm here: cold17_95, cool12_95, cool14, cool14_95, freezing30_95.
