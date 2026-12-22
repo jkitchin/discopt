@@ -2566,17 +2566,20 @@ def _bound_error(
             p = float(expr.right.value)
             if p == int(p) and p > 0:
                 p_int = int(p)
+                # As in ``_bound_expression``: overflow to inf, not OverflowError.
+                with np.errstate(over="ignore"):
+                    slope_lo = float(p_int * abs(np.float64(l_lo)) ** (p_int - 1))
+                    slope_hi = float(p_int * abs(np.float64(l_hi)) ** (p_int - 1))
+                    pow_lo = float(np.float64(l_lo) ** p_int)
+                    pow_hi = float(np.float64(l_hi) ** p_int)
                 if p_int % 2 == 0 and l_lo < 0 < l_hi:
                     # ``(0.0, max(lb**p, ub**p))``: the lower endpoint is the exact
                     # literal 0.0, so only the upper one carries error.
-                    e_up = max(
-                        _mul0(p_int * abs(l_lo) ** (p_int - 1), el_lo),
-                        _mul0(p_int * abs(l_hi) ** (p_int - 1), el_hi),
-                    )
+                    e_up = max(_mul0(slope_lo, el_lo), _mul0(slope_hi, el_hi))
                     return memo.put_error(expr, (0.0, _corner_err(hi, e_up)))
                 vals = (
-                    (l_lo**p_int, _mul0(p_int * abs(l_lo) ** (p_int - 1), el_lo)),
-                    (l_hi**p_int, _mul0(p_int * abs(l_hi) ** (p_int - 1), el_hi)),
+                    (pow_lo, _mul0(slope_lo, el_lo)),
+                    (pow_hi, _mul0(slope_hi, el_hi)),
                 )
                 return memo.put_error(
                     expr,
