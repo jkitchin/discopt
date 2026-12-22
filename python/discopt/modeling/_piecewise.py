@@ -120,6 +120,10 @@ DOMAINS_ATTR = "_piecewise_domains"
 #: Label prefix of a P-split enclosure record in :data:`DOMAINS_ATTR`.
 PSPLIT_GUARD_PREFIX = "gdp.partition_disjuncts:"
 
+#: Label prefix of a record holding the Parameter value a GDP lowering used
+#: (``lo == hi ==`` the value): see :func:`record_parameter_value`.
+PARAMETER_GUARD_PREFIX = "gdp parameter value:"
+
 #: Slack for a *composite* input's interval enclosure only. Interval arithmetic
 #: rounds outward, so ``2*s`` with ``s in [0, 1]`` encloses as
 #: ``[-1e-16, 2 + 4e-16]``: refusing that against a span ``[0, 2]`` would reject a
@@ -294,9 +298,46 @@ def check_domains(model: "Model") -> None:
     for expr, lo, hi, label in getattr(model, DOMAINS_ATTR, ()):
         detail = _domain_violation(expr, model, lo, hi)
         if detail is not None:
+            if label.startswith(PARAMETER_GUARD_PREFIX):
+                raise _parameter_error(label, lo)
             if label.startswith(PSPLIT_GUARD_PREFIX):
                 raise _psplit_error(label, expr, model, lo, hi)
             raise _domain_error(label, detail + "; a bound was widened after declaration")
+
+
+def record_parameter_value(model: "Model", parameter: Any) -> None:
+    """Record that rows of ``model`` hold only at ``parameter``'s current value.
+
+    One record per element, under :data:`DOMAINS_ATTR`, so :meth:`Model.validate`
+    refuses a solve once the value changes. Recording it again is a no-op.
+    """
+    records = getattr(model, DOMAINS_ATTR, None)
+    if records is None:
+        records = []
+        setattr(model, DOMAINS_ATTR, records)
+    prefix = f"{PARAMETER_GUARD_PREFIX} {parameter.name}"
+    if any(label == prefix or label.startswith(prefix + "[") for *_, label in records):
+        return
+    value = np.asarray(parameter.value, dtype=np.float64)
+    for idx in np.ndindex(value.shape):
+        v = float(value[idx])
+        if idx:
+            at = ", ".join(map(str, idx))
+            records.append((parameter[idx], v, v, f"{prefix}[{at}]"))
+        else:
+            records.append((parameter, v, v, prefix))
+
+
+def _parameter_error(label: str, used: float) -> ValueError:
+    name = label[len(PARAMETER_GUARD_PREFIX) :].strip()
+    return ValueError(
+        f"parameter {name!r} has changed since this model's disjunctions were lowered "
+        f"(it was {used:.12g}). The lowering computed big-M values or bound rows from "
+        "it, and with another value they could cut feasible points and certify a wrong "
+        "answer. Set the value on the original model and apply the transformation "
+        "again, or call Model.solve on the original model, which lowers it on every "
+        "solve."
+    )
 
 
 def _psplit_error(label: str, expr: "Expression", model: "Model", lo: float, hi: float):

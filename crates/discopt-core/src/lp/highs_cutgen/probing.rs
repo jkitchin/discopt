@@ -864,8 +864,6 @@ impl Prober<'_> {
     /// rows removed are the same.
     pub fn presolve_enumeration(&mut self, random_seed: u32, num_probes: &[u32]) -> EnumStats {
         const MAX_ROW_SIZE: usize = 8;
-        const MAX_NUM_ROWS_CHECKED: usize = 400;
-        const MAX_PERCENTAGE_ROW_OVERLAP: usize = 50;
         const MAX_NUM_FAILS: i64 = 6;
         let mut st = EnumStats::default();
         let old_flag = self.table.presolve_flag();
@@ -898,6 +896,7 @@ impl Prober<'_> {
             Some(v)
         };
         // compileRows.
+        let mut binary: Vec<Vec<usize>> = vec![Vec::new(); nrows];
         let mut random = super::random::HighsRandom::new(random_seed);
         let mut rows: Vec<(f64, f64, i32, usize)> = Vec::new();
         for i in 0..nrows {
@@ -917,50 +916,20 @@ impl Prober<'_> {
             }
             let k = b.len() as f64;
             rows.push((-(s1 as f64 / k), -(s2 as f64 / k), random.integer(), i));
+            binary[i] = b;
         }
         rows.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        // removeSimilarRows.
-        let mut keep: Vec<Option<usize>> = rows.iter().map(|r| Some(r.3)).collect();
-        if keep.len() > 1 {
-            let mut accepted = 0usize;
-            let mut removed = 0i64;
-            for i in 0..keep.len() - 1 {
-                let Some(r) = keep[i] else { continue };
-                accepted += 1;
-                if accepted >= MAX_NUM_ROWS_CHECKED {
-                    break;
-                }
-                let b1 = binary_row(self.dom, r).unwrap_or_default();
-                let mut active = 0i64;
-                let old_removed = removed;
-                for ii in i + 1..keep.len() {
-                    let Some(r2) = keep[ii] else { continue };
-                    active += 1;
-                    let b2 = binary_row(self.dom, r2).unwrap_or_default();
-                    let (mut a, mut c, mut overlap) = (0, 0, 0usize);
-                    while a < b1.len() && c < b2.len() {
-                        if b1[a] < b2[c] {
-                            a += 1;
-                        } else if b1[a] > b2[c] {
-                            c += 1;
-                        } else {
-                            a += 1;
-                            c += 1;
-                            overlap += 1;
-                        }
-                    }
-                    let m = b1.len().min(b2.len());
-                    if m > 0 && 100 * overlap / m > MAX_PERCENTAGE_ROW_OVERLAP {
-                        removed += 1;
-                        keep[ii] = None;
-                    }
-                }
-                if active - removed + old_removed <= 1 {
-                    break;
-                }
-            }
-        }
-        let mut cand: Vec<usize> = keep.into_iter().flatten().collect();
+        // The rows' supports in sorted order (the domain does not change until the
+        // enumeration below).
+        let supports: Vec<Vec<usize>> = rows
+            .iter()
+            .map(|r| std::mem::take(&mut binary[r.3]))
+            .collect();
+        let keep = keep_dissimilar_rows(&supports, ncols);
+        let mut cand: Vec<usize> = (0..rows.len())
+            .filter(|&k| keep[k])
+            .map(|k| rows[k].3)
+            .collect();
         cand.truncate(MAX_NUM_ROWS_CHECKED);
 
         let mut col_lower = self.dom.col_lower.clone();
@@ -1607,6 +1576,63 @@ pub fn implied_bound_cuts(
         }
     }
     cuts
+}
+
+/// `presolve_enumeration`'s row limit.
+const MAX_NUM_ROWS_CHECKED: usize = 400;
+
+/// `removeSimilarRows`: which of the rows (their sorted supports, best first) stay after
+/// every accepted row, up to [`MAX_NUM_ROWS_CHECKED`], has removed the later ones that
+/// share more than half of the shorter support with it.
+///
+/// HiGHS compares each accepted row with every later one. Only rows that share a column can
+/// overlap, so the shared columns are counted through a column -> rows index instead
+/// (#2795); the rows removed are the same.
+fn keep_dissimilar_rows(supports: &[Vec<usize>], ncols: usize) -> Vec<bool> {
+    const MAX_PERCENTAGE_ROW_OVERLAP: usize = 50;
+    let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+    for (ii, b) in supports.iter().enumerate() {
+        for &c in b {
+            col_rows[c].push(ii);
+        }
+    }
+    let mut keep = vec![true; supports.len()];
+    let mut accepted = 0usize;
+    // Rows after `i` still kept.
+    let mut active = keep.len();
+    let mut overlap = vec![0usize; keep.len()];
+    let mut touched: Vec<usize> = Vec::new();
+    for i in 0..keep.len().saturating_sub(1) {
+        if !keep[i] {
+            continue;
+        }
+        active -= 1;
+        accepted += 1;
+        if accepted >= MAX_NUM_ROWS_CHECKED {
+            break;
+        }
+        for &c in &supports[i] {
+            for &ii in &col_rows[c] {
+                if ii > i && keep[ii] {
+                    if overlap[ii] == 0 {
+                        touched.push(ii);
+                    }
+                    overlap[ii] += 1;
+                }
+            }
+        }
+        for ii in touched.drain(..) {
+            let m = supports[i].len().min(supports[ii].len());
+            if 100 * std::mem::take(&mut overlap[ii]) / m > MAX_PERCENTAGE_ROW_OVERLAP {
+                keep[ii] = false;
+                active -= 1;
+            }
+        }
+        if active <= 1 {
+            break;
+        }
+    }
+    keep
 }
 
 #[cfg(test)]
@@ -2278,5 +2304,56 @@ mod tests {
         }
         eprintln!("instances={instances} cuts={cuts_found} cut_checks={cut_checks}");
         assert!(instances > 1000 && cuts_found > 100 && cut_checks > 5000);
+    }
+
+    /// The column index removes the rows HiGHS's all-pairs comparison removes (#2795).
+    #[test]
+    fn similar_row_index_matches_the_all_pairs_comparison() {
+        let mut rng = super::super::random::HighsRandom::new(2795);
+        let mut removed = 0usize;
+        for case in 0..300 {
+            let nrows = 1 + rng.integer_below(if case % 10 == 0 { 900 } else { 60 }) as usize;
+            let ncols = 4 + rng.integer_below(if case % 10 == 0 { 400 } else { 30 }) as usize;
+            let supports: Vec<Vec<usize>> = (0..nrows)
+                .map(|_| {
+                    let k = 1 + rng.integer_below(8);
+                    let set: std::collections::BTreeSet<usize> = (0..k)
+                        .map(|_| rng.integer_below(ncols as i32) as usize)
+                        .collect();
+                    set.into_iter().collect()
+                })
+                .collect();
+            // The loop of HiGHS, with its exits.
+            let mut want = vec![true; nrows];
+            let mut accepted = 0;
+            for i in 0..nrows - 1 {
+                if !want[i] {
+                    continue;
+                }
+                accepted += 1;
+                if accepted >= MAX_NUM_ROWS_CHECKED {
+                    break;
+                }
+                let mut left = 0;
+                for ii in i + 1..nrows {
+                    if !want[ii] {
+                        continue;
+                    }
+                    let both = supports[i].iter().filter(|c| supports[ii].contains(c));
+                    let m = supports[i].len().min(supports[ii].len());
+                    if 100 * both.count() / m > 50 {
+                        want[ii] = false;
+                    } else {
+                        left += 1;
+                    }
+                }
+                if left <= 1 {
+                    break;
+                }
+            }
+            assert_eq!(keep_dissimilar_rows(&supports, ncols), want, "case {case}");
+            removed += want.iter().filter(|k| !**k).count();
+        }
+        assert!(removed > 1000, "only {removed} rows removed");
     }
 }

@@ -10,8 +10,10 @@ the whole corpus under the plan's measurement rules:
   order shuffled per instance (seeded by its name), so the arms interleave;
 * ``--workers`` instances run at once, and a new one starts only while the
   1-minute load average is at most ``--max-load``;
-* every child runs single-threaded (``OMP/OPENBLAS/MKL/RAYON_NUM_THREADS=1``;
-  SCIP ``parallel/maxnthreads=1``) with ``gap = 1e-4``, ``absgap = 1e-6``;
+* every child gets ``OMP/OPENBLAS/MKL/RAYON_NUM_THREADS=1`` and SCIP
+  ``parallel/maxnthreads=1``, but a discopt solve on HiGHS still runs several threads
+  unless ``--pin`` is given (tls4: 14.6 CPU seconds in 4.8 s of wall);
+* every solve runs at ``gap = 1e-4``, ``absgap = 1e-6``;
 * a child is killed at ``time_limit + 60`` s or when its RSS exceeds
   ``--rss-cap-mb`` (default 4.5 GB), and the row records which;
 * every discopt incumbent is ``verify_point``-ed on a fresh parse, at any status;
@@ -41,6 +43,29 @@ Usage::
 
 A flag A/B uses the same driver: ``--arms base,cand --env cand:DISCOPT_X=1``.
 Arm names other than ``scip`` run discopt.
+
+Two discopt arms, measured with repetitions (#2795)::
+
+    python -u discopt_benchmarks/scripts/scip_parity_panel.py run --out <dir> \\
+        --corpus <nl dir> --names-file <names> --arms highs,rust \\
+        --env rust:PYTHONPATH=<dir whose sitecustomize.py blocks highspy> \\
+        --reps 4 --permute --pin --workers 2
+    python discopt_benchmarks/scripts/scip_parity_panel.py compare --out <dir> \\
+        --solu <minlplib>/minlplib.solu --base highs --cand rust
+
+* ``--reps N`` solves every instance N times per arm. With ``--permute``, repetition
+  ``r >= 1`` solves a copy with rows and columns permuted by seed ``r``
+  (``permute_nl``), the same copy in every arm: a deterministic solve repeats itself, so
+  only a reordering shows how much of a result is the path.
+* ``--pin`` gives each worker one core of its own (Linux). ``OMP_NUM_THREADS=1`` does not
+  reach HiGHS, which runs a worker thread per second core it may use; how much that is
+  worth depends on the model (one core against two: edgecross10-040 6.5 against 6.3 s,
+  toroidal2g20_5555 20 against 8 s). Pinned, an arm that uses HiGHS and one that does not
+  get the same hardware; unpinned, the comparison is of what a user gets. Say which one a
+  number comes from. Every row records ``cpu_s``.
+* ``compare`` prints certified counts, the wall ratio over the solves both arms certified
+  (geometric mean over instances, 95 % bootstrap interval over instances), and the
+  instances where ``cand`` certified less often.
 """
 
 from __future__ import annotations
@@ -51,7 +76,9 @@ import csv
 import json
 import math
 import os
+import queue
 import random
+import resource
 import statistics
 import subprocess
 import sys
@@ -71,6 +98,7 @@ THREAD_ENV = {
     "RAYON_NUM_THREADS": "1",
 }
 MARK = "@@RESULT@@"
+CORE_VAR = "SCIP_PARITY_PANEL_CORE"
 
 # --------------------------------------------------------------------------- #
 # Children: one solve, one JSON line on stdout.
@@ -118,7 +146,7 @@ def _provenance(discopt_file: str) -> dict:
 
 def child_discopt(nl: str, tl: float) -> dict:
     import discopt
-    from discopt.modeling.core import from_nl
+    from discopt.modeling.core import ObjectiveSense, from_nl
 
     out: dict[str, Any] = {
         "discopt_file": discopt.__file__,
@@ -128,6 +156,7 @@ def child_discopt(nl: str, tl: float) -> dict:
     t = time.perf_counter()
     m = from_nl(nl)
     out["parse_s"] = time.perf_counter() - t
+    out["maximize"] = m._objective is not None and m._objective.sense == ObjectiveSense.MAXIMIZE
     r = m.solve(time_limit=tl)
     out.update(
         status=str(r.status),
@@ -179,8 +208,13 @@ def child_scip(nl: str, tl: float) -> dict:
 
 
 def child_main(kind: str, nl: str, tl: float) -> None:
+    core = os.environ.get(CORE_VAR)
+    if core is not None:  # before any solver import: HiGHS sizes its thread pool from it
+        os.sched_setaffinity(0, {int(core)})
     # No except here: a crash is the parent's to record (non-zero rc, stderr kept).
     out = child_scip(nl, tl) if kind == "scip" else child_discopt(nl, tl)
+    use = resource.getrusage(resource.RUSAGE_SELF)
+    out["cpu_s"] = round(use.ru_utime + use.ru_stime, 3)
     print(MARK + json.dumps(out, default=str), flush=True)
 
 
@@ -246,10 +280,41 @@ def _parse_env(specs: list[str]) -> dict[str, dict[str, str]]:
     return per
 
 
-def _done(path: Path) -> set[tuple[str, str]]:
+def _done(path: Path) -> set[tuple[str, str, int]]:
     if not path.exists():
         return set()
-    return {(r["name"], r["arm"]) for r in map(json.loads, path.read_text().splitlines())}
+    rows = map(json.loads, path.read_text().splitlines())
+    return {(r["name"], r["arm"], r.get("rep", 0)) for r in rows}
+
+
+def _physical_cores() -> list[int]:
+    """One allowed CPU per physical core (hyperthread siblings share one)."""
+    if not hasattr(os, "sched_getaffinity"):
+        raise SystemExit("--pin needs sched_setaffinity (Linux)")
+    seen: set[str] = set()
+    out = []
+    for c in sorted(os.sched_getaffinity(0)):
+        f = Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list")
+        sib = f.read_text().strip() if f.is_file() else str(c)
+        if sib not in seen:
+            seen.add(sib)
+            out.append(c)
+    return out
+
+
+def _copy_of(corpus: Path, name: str, rep: int, permute: bool, out: Path) -> Path:
+    """The ``.nl`` repetition ``rep`` solves: the original, or its seed-``rep`` permutation."""
+    src = corpus / f"{name}.nl"
+    if rep == 0 or not permute:
+        return src
+    dst = out / "permuted" / f"{name}_p{rep}.nl"
+    if not dst.is_file():
+        from discopt.validation.nl_invariance import permute_nl
+
+        dst.parent.mkdir(exist_ok=True)
+        text = permute_nl(src.read_text(encoding="latin-1"), rep)[0]
+        dst.write_text(text, encoding="latin-1")
+    return dst
 
 
 def cmd_run(a: argparse.Namespace) -> int:
@@ -268,30 +333,57 @@ def cmd_run(a: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     res = out / "results.jsonl"
     done = _done(res)
-    todo = [n for n in names if any((n, arm) not in done for arm in arms)]
-    print(f"{len(names)} instances, {len(todo)} to run, arms {arms}", flush=True)
+    todo = [
+        (n, rep)
+        for rep in range(a.reps)
+        for n in names
+        if any((n, arm, rep) not in done for arm in arms)
+    ]
+    cores: queue.SimpleQueue[int] = queue.SimpleQueue()
+    if a.pin:
+        have = _physical_cores()
+        if len(have) < a.workers:
+            raise SystemExit(f"--pin: {a.workers} workers but {len(have)} cores")
+        for c in have[: a.workers]:
+            cores.put(c)
+    print(f"{len(names)} instances x {a.reps}, {len(todo)} to run, arms {arms}", flush=True)
+    if a.permute:  # before the first timed solve, and a model it cannot permute stops here
+        for n, rep in todo:
+            _copy_of(corpus, n, rep, True, out)
     lock = threading.Lock()
     count = [0]
 
-    def one(name: str) -> None:
+    def one(job: tuple[str, int]) -> None:
+        name, rep = job
+        core = cores.get() if a.pin else None
+        try:
+            _one(name, rep, core)
+        finally:
+            if core is not None:
+                cores.put(core)
+
+    def _one(name: str, rep: int, core: int | None) -> None:
+        nl = str(_copy_of(corpus, name, rep, a.permute, out))
+        pin = {} if core is None else {CORE_VAR: str(core)}
         while os.getloadavg()[0] > a.max_load:
             time.sleep(5.0)
         order = list(arms)
-        random.Random(name).shuffle(order)
+        random.Random(f"{name}/{rep}" if rep else name).shuffle(order)
         for arm in order:
-            if (name, arm) in done:
+            if (name, arm, rep) in done:
                 continue
-            env = {**os.environ, **THREAD_ENV, **envs.get(arm, {})}
+            env = {**os.environ, **THREAD_ENV, **envs.get(arm, {}), **pin}
             kind = "scip" if arm == "scip" else "discopt"
             py = pythons.get(arm, sys.executable)
-            row = _run_child(py, kind, str(corpus / f"{name}.nl"), a.time_limit, env, a.rss_cap_mb)
+            row = _run_child(py, kind, nl, a.time_limit, env, a.rss_cap_mb)
             row.update(name=name, arm=arm, time_limit=a.time_limit, env=envs.get(arm, {}))
+            row.update(rep=rep, permuted=bool(a.permute and rep), core=core)
             with lock:
                 with res.open("a") as fh:
                     fh.write(json.dumps(row, default=str) + "\n")
                 count[0] += 1
                 print(
-                    f"[{count[0]}] {name} {arm} {row.get('status')} wall={row['wall']}"
+                    f"[{count[0]}] {name} r{rep} {arm} {row.get('status')} wall={row['wall']}"
                     + (f" KILLED={row['killed']}" if row.get("killed") else "")
                     + (f" ERROR={row.get('error')}" if row.get("error") else ""),
                     flush=True,
@@ -423,7 +515,12 @@ def cmd_analyze(a: argparse.Namespace) -> int:
         prior = [json.loads(ln) for ln in Path(a.scip_from).read_text().splitlines()]
         rows = [r for r in rows if r["arm"] != "scip"] + [r for r in prior if r["arm"] == "scip"]
     by: dict[str, dict[str, dict]] = collections.defaultdict(dict)
+    extra = sum(bool(r.get("rep")) for r in rows)
+    if extra:
+        print(f"repetition 0 only: {extra} later rows are for compare")
     for r in rows:
+        if r.get("rep"):
+            continue
         by[r["name"]][r["arm"]] = r
     arm = a.arm
     names = sorted(n for n in by if arm in by[n] and "scip" in by[n])
@@ -522,6 +619,96 @@ def cmd_analyze(a: argparse.Namespace) -> int:
     return 1 if wrong or unverified or crashed else 0
 
 
+def _wall(r: dict) -> float:
+    """The solve's own wall time; the child's, with its start-up, for a row without one."""
+    w = r.get("solve_wall")
+    return max(float(r["wall"] if w is None else w), 0.1)
+
+
+def _geo_interval(logs: list[float], draws: int = 10000) -> tuple[float, float, float]:
+    """Geometric mean of ``exp(logs)`` with its 95 % bootstrap interval (seeded)."""
+    rng = random.Random(0)
+    n = len(logs)
+    means = sorted(sum(rng.choices(logs, k=n)) / n for _ in range(draws))
+    lo, hi = means[int(0.025 * draws)], means[int(0.975 * draws) - 1]
+    return math.exp(sum(logs) / n), math.exp(lo), math.exp(hi)
+
+
+def cmd_compare(a: argparse.Namespace) -> int:
+    """``--cand`` against ``--base`` over every repetition both arms ran."""
+    ref = load_reference(Path(a.solu))
+    arms = (a.base, a.cand)
+    by: dict[tuple[str, int], dict[str, dict]] = collections.defaultdict(dict)
+    for ln in Path(a.out, "results.jsonl").read_text().splitlines():
+        r = json.loads(ln)
+        if r["arm"] in arms:
+            by[r["name"], r.get("rep", 0)][r["arm"]] = r
+    pairs = {k: v for k, v in sorted(by.items()) if len(v) == 2}
+    print(f"EXECUTED pairs: {len(pairs)} ({len(by) - len(pairs)} with one arm only, left out)")
+    if not pairs:
+        return 2
+    wrong, no_ref, unverified = [], set(), []
+    cert: dict[tuple[str, int], dict[str, bool]] = {}
+    for (n, rep), v in pairs.items():
+        cert[n, rep] = {}
+        if not ref.get(n):
+            no_ref.add(n)
+        for arm, r in v.items():
+            c = classify(r, ref.get(n, {}), bool(r.get("maximize")))
+            if c == "wrong":
+                wrong.append(f"{n} r{rep} {arm} obj={r.get('objective')} bound={r.get('bound')}")
+            if r.get("objective") is not None and r.get("verified") is not True:
+                unverified.append(f"{n} r{rep} {arm}")
+            cert[n, rep][arm] = c == "solved" and r.get("gap_certified") is not False
+    names = sorted({n for n, _ in pairs})
+    ratios, fewer = [], []
+    print(f"{'instance':28s} {a.base + ' cert, wall':>22s} {a.cand + ' cert, wall':>22s}  ratio")
+    for n in names:
+        keys = [k for k in pairs if k[0] == n]
+        got = {arm: sum(cert[k][arm] for k in keys) for arm in arms}
+        logs = [
+            math.log(_wall(pairs[k][a.cand]) / _wall(pairs[k][a.base]))
+            for k in keys
+            if all(cert[k].values())
+        ]
+        if logs:
+            ratios.append(sum(logs) / len(logs))
+        if got[a.cand] < got[a.base]:
+            fewer.append(n)
+        cells = [
+            f"{got[arm]}/{len(keys)} {statistics.median(_wall(pairs[k][arm]) for k in keys):6.1f}"
+            for arm in arms
+        ]
+        ratio = f"{math.exp(ratios[-1]):.2f}" if logs else "-"
+        print(f"{n:28s} {cells[0]:>22s} {cells[1]:>22s}  {ratio}")
+    for arm in arms:
+        rows = [v[arm] for v in pairs.values()]
+        cpu = [r["cpu_s"] / _wall(r) for r in rows if r.get("cpu_s")]
+        print(
+            f"{arm}: certified {sum(c[arm] for c in cert.values())}/{len(pairs)}, "
+            f"total wall {sum(map(_wall, rows)):.0f} s"
+            + (f", median cpu/wall {statistics.median(cpu):.2f}" if cpu else "")
+        )
+    reps = sorted({rep for _, rep in pairs})
+    for rep in reps:
+        ks = [k for k in pairs if k[1] == rep]
+        print(f"  rep {rep}: " + ", ".join(f"{x} {sum(cert[k][x] for k in ks)}" for x in arms))
+    if ratios:
+        g, lo, hi = _geo_interval(ratios)
+        print(
+            f"wall {a.cand}/{a.base}, both certified: geomean {g:.3f} "
+            f"[{lo:.3f}, {hi:.3f}] over {len(ratios)} instances"
+        )
+    print(f"{a.cand} certified less often: {len(fewer)} {fewer}")
+    if no_ref:
+        print(f"no oracle in solu: {sorted(no_ref)}")
+    for w in wrong:
+        print("WRONG", w)
+    for u in unverified:
+        print("UNVERIFIED", u)
+    return 1 if wrong or unverified else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "_child":
@@ -540,6 +727,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--workers", type=int, default=3)
     r.add_argument("--max-load", type=float, default=3.5)
     r.add_argument("--rss-cap-mb", type=float, default=4500.0)
+    r.add_argument("--reps", type=int, default=1, help="solves per instance and arm")
+    r.add_argument("--permute", action="store_true", help="permute repetitions 1, 2, ...")
+    r.add_argument("--pin", action="store_true", help="one core per worker (Linux)")
     i = sub.add_parser("import-scip-csv")
     i.add_argument("--out", required=True)
     i.add_argument("--csv", required=True)
@@ -551,10 +741,19 @@ def main(argv: list[str] | None = None) -> int:
     z.add_argument("--sense-csv", required=True, help="MINLPLib instancedata.csv (objsense)")
     z.add_argument("--scip-from", help="results.jsonl whose SCIP rows to reuse")
     z.add_argument("--arm", default="discopt", help="the discopt arm compared with scip")
+    c = sub.add_parser("compare")
+    c.add_argument("--out", required=True)
+    c.add_argument("--solu", required=True)
+    c.add_argument("--base", required=True)
+    c.add_argument("--cand", required=True)
     a = ap.parse_args(argv)
-    return {"run": cmd_run, "import-scip-csv": cmd_import_scip_csv, "analyze": cmd_analyze}[a.cmd](
-        a
-    )
+    commands = {
+        "run": cmd_run,
+        "import-scip-csv": cmd_import_scip_csv,
+        "analyze": cmd_analyze,
+        "compare": cmd_compare,
+    }
+    return commands[a.cmd](a)
 
 
 if __name__ == "__main__":

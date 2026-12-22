@@ -27,11 +27,13 @@ objective-independent and applies to QPs unchanged.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from typing import Any, List, Optional, Tuple, Union
 
 import numpy as np
+import scipy.linalg
 import scipy.sparse as sp
 
 from discopt import _timing
@@ -56,6 +58,16 @@ from discopt.solvers.lp_pounce import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: :func:`_independent_rows`: a unit-norm row whose pivoted-QR diagonal is below this
+#: fraction of the largest one depends on the rows already chosen.
+_RANK_TOL = 1e-9
+#: Largest violation of a left-out dependent row, relative to its activity. The kept
+#: rows are held to ``constr_viol_tol = 1e-8``, so a consistent row is met to about that.
+_LEFT_OUT_ROW_TOL = 1e-7
+#: The row choice factors a dense matrix; past this many entries (200 MB) it is not
+#: attempted and the engine reports the problem as it did before.
+_RANK_MAX_ENTRIES = 25_000_000
 
 
 class _QPCallbacks:
@@ -188,7 +200,18 @@ def solve_qp(
     if time_limit is not None:
         opts.setdefault("max_wall_time", float(time_limit))
 
-    result = _solve_qp_core(Q_arr, c_arr, A, cl, cu, lb, ub, x0, opts, solve_report=solve_report)
+    # POUNCE refuses more equality rows than free variables outright
+    # (``Not_Enough_Degrees_Of_Freedom``), although such rows can be consistent.
+    kept = _independent_rows(A, cl, cu, lb, ub)
+    if kept is None:
+        result = _solve_qp_core(
+            Q_arr, c_arr, A, cl, cu, lb, ub, x0, opts, solve_report=solve_report
+        )
+    else:
+        result = _solve_qp_core(
+            Q_arr, c_arr, A[kept], cl[kept], cu[kept], lb, ub, x0, opts, solve_report=solve_report
+        )
+        result = _restore_rows(result, A, cl, cu, kept)
 
     # ---- infeasibility certificate (roadmap P0.2; same logic as lp_pounce) ---
     # Constraints are linear, so the elastic Phase-1 LP is a Farkas disambiguation
@@ -286,6 +309,60 @@ def solve_qp(
         )
 
     return result
+
+
+def _independent_rows(
+    A: sp.spmatrix, cl: np.ndarray, cu: np.ndarray, lb: np.ndarray, ub: np.ndarray
+) -> Optional[np.ndarray]:
+    """Row indices to solve with when the equality rows outnumber the free variables.
+
+    Every inequality row, and a maximal set of equality rows that is linearly
+    independent over the free variables (pivoted QR). ``None`` when the equality rows
+    do not outnumber them: the engine takes the problem as it is.
+    """
+    equality = np.flatnonzero(cl == cu)
+    free = np.flatnonzero(lb < ub)
+    if equality.size <= free.size or equality.size * free.size > _RANK_MAX_ENTRIES:
+        return None
+    rank = 0
+    pivots = np.zeros(0, dtype=np.int64)
+    if free.size:
+        dense = sp.csr_matrix(A)[equality][:, free].toarray()
+        norms = np.linalg.norm(dense, axis=1)
+        dense /= np.where(norms > 0.0, norms, 1.0)[:, None]
+        _, R, pivots = scipy.linalg.qr(dense.T, mode="economic", pivoting=True)
+        diag = np.abs(np.diag(R))
+        rank = int(np.sum(diag > _RANK_TOL * diag[0])) if diag.size and diag[0] > 0 else 0
+    return np.sort(np.concatenate([np.flatnonzero(cl != cu), equality[pivots[:rank]]]))
+
+
+def _restore_rows(
+    result: QPResult, A: sp.spmatrix, cl: np.ndarray, cu: np.ndarray, kept: np.ndarray
+) -> QPResult:
+    """``result`` of the problem on the ``kept`` rows, as a result for all of them.
+
+    A left-out row gets multiplier 0, which keeps the point stationary, and the point
+    must satisfy it: if it does not, the rows are inconsistent and the result is an
+    ``ERROR``, which the caller settles with its infeasibility check.
+    """
+    if result.status != SolveStatus.OPTIMAL or result.x is None:
+        return result
+    rows = sp.csr_matrix(A)
+    activity = np.asarray(rows @ result.x).ravel()
+    scale = 1.0 + np.asarray(abs(rows) @ np.abs(result.x)).ravel()
+    left_out = np.ones(rows.shape[0], dtype=bool)
+    left_out[kept] = False
+    if np.any((np.abs(activity - cl) > _LEFT_OUT_ROW_TOL * scale)[left_out]):
+        return QPResult(
+            status=SolveStatus.ERROR,
+            iterations=result.iterations,
+            wall_time=result.wall_time,
+            solve_report=result.solve_report,
+        )
+    duals = np.zeros(rows.shape[0], dtype=np.float64)
+    if result.dual_values is not None:
+        duals[kept] = result.dual_values
+    return dataclasses.replace(result, dual_values=duals)
 
 
 def solve_qp_kkt(

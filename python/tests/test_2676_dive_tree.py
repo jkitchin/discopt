@@ -1,5 +1,5 @@
 """#2676: the LP dive's parallel tree and the spec's lift certificates
-(``performance-plan.md`` sections 206 and 209)."""
+(``performance-plan.md`` sections 207 and 210)."""
 
 import threading
 import time
@@ -184,7 +184,7 @@ def test_the_spec_asks_for_a_lift_certificate_only_of_its_1d_atoms(monkeypatch):
 
 
 def test_an_assignment_left_at_the_deadline_is_not_taken():
-    """It counted as tried: 46 completions on gastrans582_cold13 where one ran (section 208)."""
+    """It counted as tried: 46 completions on gastrans582_cold13 where one ran (section 209)."""
     t = _tree([], seconds=-1.0)
     t.push(0, [], assignment="a")
     assert t._take(0) == (None, None) and t.unfinished()

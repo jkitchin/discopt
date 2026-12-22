@@ -138,7 +138,7 @@ def scalarize_reduction(expr: FunctionCall) -> Expression:
 
     ``norminf`` is refused rather than rewritten: it is a max-chain, and the
     writer already refuses ``min``/``max`` because they need the DNLP model
-    type. A 2-D argument is refused too -- ``jnp.linalg.norm`` of a matrix is
+    type. A norm of a 2-D argument is refused too -- ``jnp.linalg.norm`` of a matrix is
     the induced/spectral norm, which is not a fold over elements, so
     expanding it entrywise would export different mathematics (the same
     refusal ``_nl_expr_compiler._lower_norm`` makes on the tape path).
@@ -148,6 +148,9 @@ def scalarize_reduction(expr: FunctionCall) -> Expression:
             f"{expr.func_name}() takes one argument in .nl export, got {len(expr.args)}"
         )
     arr = scalarize(expr.args[0])
+    if expr.func_name == "prod":
+        # The product of all entries, whatever the shape.
+        arr = arr.reshape(-1)
     if arr.ndim > 1:
         raise ValueError(
             f"{expr.func_name}() of a {arr.ndim}-D argument is the induced "

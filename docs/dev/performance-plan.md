@@ -27969,13 +27969,203 @@ Bar 1 is clean and bar 2 neutral, which keeps a faithful HiGHS component. For th
 one solve per arm cannot tell a lost certificate from a changed path. Draw several perturbed
 solves per arm before calling a mover a regression.
 
-## 206. #2676: time to the dive's first point (2026-12-22)
+## 206. #2795: the Rust MILP route against HiGHS, and orbitopes in any column order (2026-12-22)
+
+**Question.** After #2782 the Rust MILP route certified 34 of 44 solves of 22 MINLPLib binary
+quadratic and assignment models at 30 s, HiGHS 42, with a both-certified wall geomean of 1.49.
+Where does the time go, and which certificates can be reached?
+
+**Protocol.** `scip_parity_panel.py run --arms highs,rust`, 30 s, 2 workers, 2 repetitions,
+`highspy` blocked in the Rust arm. HiGHS may use up to 4 threads, the Rust engine uses one.
+
+### 206.1 Result
+
+| | issue baseline | this branch before merging #2700 | merged tree, final code |
+|---|---|---|---|
+| Rust certified | 34/44 | 40/44 | **36/44** |
+| HiGHS certified | 42/44 | 43/44 | 43/44 |
+| wall geomean Rust/HiGHS, both certified | 1.49 (16) | 1.198 (19) | **1.269** (17) |
+
+0 wrong answers against `minlplib.solu` (44 Rust solves of the last column). Two more
+two-repetition runs of the merged tree, before the size limit of the weight carry below, read
+36/44 with 1.185 (16) and 39/44 with 1.217 (18), so one run's certified count moves by 3 and
+its geomean by about 0.05. The host was 10-15 % slower for both solvers in the merged runs.
+
+The issue's target (every instance HiGHS certifies, geomean at or below about 1.2) is
+**not met**:
+
+| target | Rust certified, last run | all merged runs |
+|---|---|---|
+| maxcsp-geo50-20-d4-75-36 | 2/2 (21.2, 29.1 s) | 5/6 |
+| edgecross20-040 | 0/2 (bound 51 of 57) | 3/6, all at 27.8-30.0 s |
+| graphpart_3pm-0344-0344 | 0/2 (bound 50, optimum 48) | 1/6 |
+| edgecross10-050 | 0/2 (bound 226 of 276) | 0/6 |
+| tls5 | 0/2 (bound 4.2 of 10.3) | 0/6 |
+
+maxcsp takes 16-20 s alone or through the harness by itself; the 26-30 s of the full runs is
+not explained beyond load. #2700's factorization carry changes paths on this class both ways;
+turned off, the harness read 34 certified of 43 Rust solves, so it is not what separates the
+columns.
+
+### 206.2 What was found
+
+Time outside the search (no effect on it):
+
+- **Reported duals.** After a certified solve the fixed-integer LP behind `constraint_duals`
+  went to the interior point, because `prefer_pounce` is the default NLP solver's name. 6.1 s
+  against 0.006 s with the simplex on graphpart_clique-20 (a 1.0 s search), 2.5 against 0.017
+  on graphpart_clique-30, 1.95 against 0.048 on maxcsp. The route now asks the simplex first
+  and the interior point only when it does not finish.
+- **The #844 reserve.** `Model.solve` held 35 % of the budget back for a fallback that branches
+  on integer products, also on models that are solved as an exact pure MILP
+  (graphpart_3pm-0344-0344 stopped at 19.5 s holding the optimum).
+  `DISCOPT_EXACT_MILP_FULL_BUDGET`.
+- **Python set-up**: product scans repeated on a model already proven a pure MILP, and a row
+  loop in `coefficient_tightened`. maxcsp 6.3 -> 5.1 s, edgecross20-040 2.14 -> 1.79 s.
+
+Same path, less work (node counts unchanged): clique lists as flat arrays and neighbourhood
+queries by marking, the similar-row pass through a column index, the sparse residual of the
+Gomory BTRAN, Farkas checks over the ray's support, one LU copy per node LP.
+
+Path-changing, each with an opt-out:
+
+- **`DISCOPT_MILP_ROOT_SEPA_CAP=adaptive`** (default, was off). Section 198's hard cap cost
+  `enlight_hard`. What separates the classes is the cost of the rounds past HiGHS's cap:
+  1.8-2.9 times the LP iterations of the rounds before it on edgecross, 0.6-1.3 times on
+  `enlight_hard`. The loop goes on while they stay below 1.5 times.
+- **`DISCOPT_LP_NOISE_ROW_RUN`**: 33,667 of maxcsp's 45,421 dual iterations looked at rows
+  violated by at most 1e-7 that nothing can repair, one BTRAN, PRICE and certificate check each.
+  After 16 in a row the rest are left out together.
+- **`DISCOPT_MILP_RENS_BOTH_RATES`**: on maxcsp 33,837 implied integers made an LP point with
+  all 1,000 binaries free count as "97 % fixed", so root RENS handed over the whole problem. The
+  dive must now fix enough of the branching columns too: native 27 -> 9.2 s, 31 -> 1 nodes.
+- **`DISCOPT_LP_DUAL_DSE_CARRY_ROWS`**: steepest-edge weights survive added and dropped cut rows
+  whose slacks are basic. 257 -> 2 exact-weight starts on an edgecross20-040 permutation, about
+  0.15 s each at 5,000 rows. On 36 native solves of the class certified 29 -> 30, wall 0.86 over
+  the 29 both-certified pairs. **From 500 rows only.** Without a limit `enlight_hard` (300 rows)
+  certified 17 = 17 of 20 orderings before the merge and **16 against 20** after it, with 1.5-2
+  times the nodes. The carried weights are right (at the root they match recomputed ones to
+  1e-6); they break the ties of a very degenerate LP differently. Rounding them to single
+  precision helped in part (17 of 20). A limit of 1,000 rows was 8 % slower on 33 graph and tls4
+  solves of 390-1,335 rows (29 against 30 certified). 500 was chosen on these data; with it
+  `enlight_hard` certifies 20 of 20.
+
+When merging with #2700 the solve's final factorization was copied onto the returned basis; it is
+now moved (same nodes and LP iterations on 5 instances, about 6 % less wall).
+
+With all six flags off and before the merge, nodes, objective and bound equal the old engine's on
+7 models under node limits; LP iterations differ by 31 and 16 on two of them.
+
+### 206.3 Orbitopes in any column order
+
+graphpart_clique-20 certified in 1.0 s, and in none of three row/column permutations within
+28 s, before and after the changes above; HiGHS (one thread) takes 2.1 s on two of them. The
+detector accepted a chain only if the column indices ascend along its rows and columns.
+
+- The common order the lex argument needs is one order of the columns, not the index. List every
+  orbitope row by row in chain order, then the other columns: the swap of two adjacent orbitope
+  columns moves no other structural column and the orbitopes are disjoint, so the first
+  difference is always at `C_j[alpha]` (`Symmetry::align_order`, which derives the lex rows of
+  `DISCOPT_MILP_SYM_LEX` again in that order).
+- A swap does not say which end of a transposition belongs to which column. A second swap does.
+- Swaps that form any tree generate the full symmetric group, not only a path.
+- The widest orbitope first: with a second symmetry (the mirror image of the vertices) some
+  generators are products, and one of those taken first hid the 3-part orbitope (2 columns on
+  permutation 1).
+- Rows of implied integers last. Without this, permutation 2 took 19.6 s instead of 1.4.
+
+`DISCOPT_MILP_ORBITOPE_ANY_ORDER` (default ON). The joint soundness test (every orbit of feasible
+points keeps its lex maximum under the chains and the lex rows, exhaustively) runs on 8 column
+orders of each model, with both detectors.
+
+| panel, `=0` vs default | result |
+|---|---|
+| 12 symmetric models of the class, 2 permutations each, 28 s native | certified 18 -> **21** of 24; clique-20 28+ -> 1.6-1.7 s twice, clique-30 28+ -> 20.6 s; node counts identical on the 18 both certify |
+| MIPLIB-38, 3 orderings, 20 s | 0 problems in 228 checks, certified 100 = 100, nodes 16,350 = 16,350 on the 33 always-certified rows; fired on p0201, b-ball and neos-3118745-obra |
+
+The panel's own bar (a net gain on MIPLIB) and its 2e median (0.019 -> 0.025 over 5 open rows, on
+one of which the flag acts) do not pass; it is neutral there and graduates on the class it is
+for.
+
+### 206.4 Section 5 panels
+
+- **MIPLIB-38, all six flags together, merged tree and final code**, 3 orderings, 20 s (228
+  checks): 0 problems, certified 100 = 100, 0 dual losses, no incumbent lost, median primal gap
+  over 5 open rows 0.027 -> 0.014, nodes on the 33 always-certified rows 13,660 -> 14,347. The
+  panel's own 2b (15 % fewer nodes or 2 more solved) does not pass: neutral here, and the class
+  is where the gain is.
+- **In-repo corpus** (all six flags, 74 `.nl`, 20 s, before the merge): 0 wrong bounds, 143
+  incumbent checks, certified 59 -> 58. The one lost, `tspn10`, sits at the limit: over 3
+  interleaved repetitions at 40 s both arms certify, 22.9, 21.0, 24.8 s with the flags off and
+  22.1, 22.9, 21.2 on.
+
+### 206.5 One core each, and the cost of a pivot
+
+**The panel compared one thread with several.** HiGHS sizes its thread pool from the CPU
+affinity, so an unpinned HiGHS solve used 1.5 to 3 cores (tls4 14.6 CPU s in 4.8 s of wall,
+toroidal2g20_5555 20.5 in 8.2) where the Rust engine uses one. `scip_parity_panel.py` now has
+`--pin` (one core per worker), `--reps` and `--permute` (row and column permutations, so that
+repetitions sample the path), and `compare` (certified counts, wall geomean with a bootstrap
+interval). The 22 instances, 4 orderings, 30 s, 3 workers, pinned, before the change below:
+
+| | certified | both certified, wall Rust/HiGHS |
+|---|---|---|
+| HiGHS, one core | 70/88 | |
+| Rust | 73/88 | 0.823 [0.693, 0.975], 17 instances |
+
+0 wrong. Rust is behind on edgecross10-050 (0/4 against 4/4), edgecross20-040 (2/4, 3/4),
+maxcsp (3/4, 4/4) and edgecross10-040 (1.86 times the wall), ahead on both chimera_mis (4/4
+against 0/4) and tls4. This does not change 206.1: against HiGHS as it runs by default the
+target is not met.
+
+**Replay.** `DISCOPT_LP_DUMP_WARM=<dir>` writes every `DISCOPT_LP_DUMP_WARM_EVERY`-th warm node
+LP with its starting basis; `issue2795_milp_lp_replay.py` solves each in both engines from that
+basis and prints microseconds per pivot by stage. All optima agree. Pivots, Rust/HiGHS:
+edgecross10-040 1.06, edgecross10-050 1.09, edgecross20-040 0.98, tls5 0.93, graphpart_3pm-0344
+1.13, graphpart_2pm-0077 0.95. So on the same LPs the engines take about the same number of
+pivots, and what differed was the cost of one: 1.15-1.35 times HiGHS's on edgecross10-040 and
+1.26-1.31 on edgecross20-040, mostly in the three solves with the factor and in PRICE.
+
+**Change** (bit-identical, so no flag): the pivot row, the entering column and the
+steepest-edge solve write into the dual loop's own vectors instead of through a sorted list of
+pairs; PRICE keeps each row's nonbasic entries in front (HiGHS's partitioned row matrix) and
+sorts only the eligible columns; the leaving-row test has one branch instead of three.
+
+Status, objective, pivots, point and duals are bit-identical on 534 captured LPs, and 91 of 91 search
+trees (this panel's models and permutations, 40-node limit, no clock) are the same. LP time
+fell 13 % on edgecross20-040 (6.53 +/- 0.36 to 5.66 +/- 0.40 s, interleaved) and, over the two
+steps measured one after the other, about 12-21 % on the other five sets, with a spread of
+10-15 % per arm. A pivot then costs 1.02 times HiGHS's on edgecross20-040 (measured after the
+first step), 1.20 times on edgecross10-040 and 1.50 times on tls5, where the ratio test stands
+out (12.6 against 3.6 microseconds) and has not been looked at.
+
+Whole searches, old and new build interleaved on one core each, same tree and objective:
+edgecross10-040 to the end 13.04 +/- 0.34 to 11.63 +/- 1.20 s (0.89), edgecross10-050 to 400
+nodes 12.35 +/- 0.74 to 10.90 +/- 0.55 (0.88), edgecross20-040 to 60 nodes 18.57 +/- 1.73 to
+17.20 +/- 0.17 (0.93).
+
+**No new certificates.** The four instances where Rust trailed, solved again with the new code
+as in the pinned panel (4 orderings): edgecross10-040 4/4, edgecross10-050 0/4,
+edgecross20-040 2/4, maxcsp 3/4, the counts of the table above. That run was hours after the
+baseline, so its walls are not compared. The other 18 instances were not run again.
+
+### 206.6 What is left
+
+- edgecross10-050 (0/4, one-core HiGHS 4/4 at about 27 s). Not explained by pivots: the
+  replayed LPs take 1.09 times HiGHS's count. The next comparison is the root bound after cuts
+  and the bound by node, component by component.
+- tls5 and graphpart_3pm-0344-0344: neither engine certifies them on one core in 30 s.
+- An earlier version of this section said the edgecross tree "needs more" pivots than HiGHS's,
+  from whole-search rates. That is retracted for the LPs themselves: see the replay.
+- The hard cap does not close it either (0 more certificates over 15 instances and orderings).
+
+## 207. #2676: time to the dive's first point (2026-12-22)
 
 After 201 the LPs cost about what HiGHS's do, and what decides a 30 s gastrans582 solve is
 when `lp_dive` finds its first point. All measurements here are on the Rust engine
 (`highspy` blocked), 4 cores, against main at `d87ceb8a`.
 
-### 206.1 Where the time went
+### 207.1 Where the time went
 
 `warm31_95`, dive alone, 25 s, 3 threads: the kernel spec 3.8 s, two OBBT rounds 5.9 s, then
 15 s of tree search for 82 nodes. Two things stood out in the search.
@@ -27990,7 +28180,7 @@ optimal at its 1e-7.
 
 *One thread.* The dive has 3 threads, and only OBBT used them.
 
-### 206.2 Falsified on the way
+### 207.2 Falsified on the way
 
 - **A tolerance.** `tol` from 1e-9 to 1e-6 changes nothing on the three LPs: the row
   tolerance above is a constant.
@@ -28003,9 +28193,9 @@ optimal at its 1e-7.
 - **Parallel node LPs on HiGHS.** Several `Highs` node LPs at once in one process ended in a
   segmentation fault, so that engine keeps the serial search.
 
-### 206.3 Change
+### 207.3 Change
 
-1. (Removed again in 209.) `PersistentLp`, used only by the dive, tolerates such a row up to the audit's 1e-6. A
+1. (Removed again in 210.) `PersistentLp`, used only by the dive, tolerates such a row up to the audit's 1e-6. A
    point that then misses the audit on the original data by at most ten times its tolerance
    is not `Optimal`: the status is `near_optimal`, and only the dive's steering takes it. It
    refutes nothing, OBBT takes no bound from it, and the dive's points are verified on the
@@ -28020,7 +28210,7 @@ optimal at its 1e-7.
    gastrans; 47 have a spec, the others decline for the same reasons), and building them all
    takes 19.6 s instead of 35.6. This helps every native-kernel solve, on either LP engine.
 
-### 206.4 Measurements
+### 207.4 Measurements
 
 `Model.solve(time_limit=30)`, arms interleaved, 2 repetitions; a point found is also a
 certificate here (constant objective), and each passes `verify_point`.
@@ -28048,18 +28238,18 @@ Node counts are equal on 55 of the 57 certified by both; the other two, tspn05 a
 clay0303hfsg, vary from run to run on main as well (5 repetitions each: the same counts in
 both arms).
 
-### 206.5 What is left
+### 207.5 What is left
 
 A 30 s solve of `cold13_95`, by the clock: the dive starts at 3.1 s, after the early primal
 (1.7 s without a point here); its point is in at about 20.2 s; the phase runs beside it to its
 own end at 21.0 s; the solve ends at 25.9 s. So the dive's window (3.1 to 25.5 s) can grow at
 both ends without a faster dive: start it before the early primal, and find what the 5 s
-after the point are spent on. Both were tried in 207: the later end is
+after the point are spent on. Both were tried in 208: the later end is
 kept, the earlier start is not.
 
-## 207. #2676: a later end for the dive's window on feasibility problems (2026-12-22)
+## 208. #2676: a later end for the dive's window on feasibility problems (2026-12-22)
 
-206.5 left the dive's window (3.1 to 25.5 s of a 30 s solve) as the next lever. Profiled on
+207.5 left the dive's window (3.1 to 25.5 s of a 30 s solve) as the next lever. Profiled on
 `cold13_95`: before the dive start, the early primal pass (1.7 s) and the convexity check;
 after its point, `repair_point`, 2.8 s in 8 LSQR solves that each run to about their
 iteration cap, on a point already within 5e-9 of its rows. The repair stops at the solve's
@@ -28077,7 +28267,7 @@ gastrans; all were run, plus the small `gastrans`. No in-repo corpus instance is
 (`st_e06` has a constant objective and no integer column). `time_limit=30`, one solve at a
 time on 4 cores; every point below passes `verify_point`.
 
-### 207.1 Both ends, by solved count: inconclusive
+### 208.1 Both ends, by solved count: inconclusive
 
 Arms interleaved, both ends widened against neither:
 
@@ -28093,16 +28283,16 @@ The change was reverted on this, then tested again by a less noisy measure: when
 finds its point, against when the old window would have stopped it. The criterion, set
 before the run, was at least 3 of the 23.
 
-### 207.2 The early start slows the dive
+### 208.2 The early start slows the dive
 
 With both ends widened 7 of the dive's 10 points were late, but the old window had solved
-most of those instances in 207.1. A control on those 7 (2 repetitions, interleaved) found 11
+most of those instances in 208.1. A control on those 7 (2 repetitions, interleaved) found 11
 of 14 against 10. Over the 9 pairs where both arms found a point, the dive started early
 needed 1.3 s more dive time on average (-0.5 to 2.4): it shares the cores with the early
 primal pass. That is most of its 2 s head start, and it made points late that would not have
 been. So the 7 is not evidence, and the early start was dropped.
 
-### 207.3 The later end alone
+### 208.3 The later end alone
 
 Up to the old cutoff the dive is started and run as before, so a point after 25.5 s is one
 the old window did not have.
@@ -28112,28 +28302,28 @@ the old window did not have.
   within 0.2 s of the cutoff; the other four meet the criterion without them.
 - **HiGHS**: points on 8 of 23, none late. Neutral there.
 
-One pass each. The machine was slower than in 207.1 (a restart in between; `cold13` 27.0 s
+One pass each. The machine was slower than in 208.1 (a restart in between; `cold13` 27.0 s
 against 25.2), and a faster one has fewer points left to find after the old cutoff.
 
 What it costs is time to prove a feasibility problem infeasible after the dive. None of the
 23 was proven infeasible in any run of either arm, so that cost is not measured.
 
-### 207.4 What is left
+### 208.4 What is left
 
 Nine instances had no point in any Rust solve of this section (4 to 8 each), whatever the
 window: `cold17_95`, `cool12_95`, `cool14`, `freezing27`, `freezing27_95`, `freezing30_95`,
 `mild10`, `mild10_95` and `warm31_95` (MINLPLib lists no point for the two `freezing27`
 either). More time does not reach them, so the lever for those is which nodes the dive visits.
 
-## 208. #2676: node choice and assignment checking in the dive - nothing kept (2026-12-23)
+## 209. #2676: node choice and assignment checking in the dive - nothing kept (2026-12-23)
 
-207.4 named node choice as the lever for the gastrans582 instances the Rust dive never
+208.4 named node choice as the lever for the gastrans582 instances the Rust dive never
 solves. Two ideas were tested on 18 of them (all but the two `freezing27`, which have no
 known point), `highspy` blocked. The trials ran the dive alone from an OBBT box cached once
 per instance, so that arms differ only in the search. That turned out to be their flaw
-(208.3).
+(209.3).
 
-### 208.1 Branching rules
+### 209.1 Branching rules
 
 One worker, 45 s, solved of 18:
 
@@ -28153,7 +28343,7 @@ workers and about 16 s of tree (18 s in all, two passes): shipped 9 and 9, resta
 tree per worker 7 and 6, one shared tree 1 (one pass), one shipped worker beside two that
 restart 9 (one pass). Restarts reach a point later on the instances the shipped rule solves.
 
-### 208.2 Assignments queue for the calling thread
+### 209.2 Assignments queue for the calling thread
 
 With three workers only the calling thread refutes and completes integer assignments, and
 they queue. In 18 s, on the four instances with the longest queues:
@@ -28174,26 +28364,26 @@ found a point it took 0.46 s more on average (sd 1.40). Not kept.
 Kept: an assignment still queued at the deadline is no longer taken. It could not be tried,
 but it counted as a completion (46 on `cold13`, where one ran), which hid the queue.
 
-### 208.3 Why the trials misled
+### 209.3 Why the trials misled
 
 The outcome depends on the starting box to a degree one box per instance hides. OBBT with 2
 or 3 threads instead of 4 moves 4 to 7 columns of the box on `mild10_95` and `warm31_95`,
 by about 0.001 at most, and on `mild10_95` that alone turns a point at 15 s into none at
-18 s, with or without the change of 208.2. In 208.2's full solves neither version solved
+18 s, with or without the change of 209.2. In 209.2's full solves neither version solved
 either instance, though every trial of these two arms did. So repeated passes over one cached
 box are not independent samples, and "7 pairs better, 1 worse" was a statement about 18
-boxes. The branching comparison of 208.1 has the same limit: its three-worker result does
+boxes. The branching comparison of 209.1 has the same limit: its three-worker result does
 not show restarts to be worse either, only that nothing here supports shipping them.
 
 For the next attempt: compare search rules over several boxes per instance (vary the OBBT
 thread count or the column order), and count an instance once. The sensitivity itself
 suggests a direction, untested: searching from several slightly different boxes at once.
 
-## 209. #2676: sections 206 and 207 re-measured on `main` with #2796 (2026-12-23)
+## 210. #2676: sections 207 and 208 re-measured on `main` with #2796 (2026-12-23)
 
-206-208 were measured against `d87ceb8`. `main` then got #2796 (203): the parent's basis is
+207-209 were measured against `d87ceb8`. `main` then got #2796 (203): the parent's basis is
 carried to every child, and the dive jumps to the shallowest open node after 60 nodes. Each
-change of 206 and 207 was therefore measured again on top of it.
+change of 207 and 208 was therefore measured again on top of it.
 
 **The merge.** The tree counts the jump per worker, and a jump takes the oldest node of the
 longest list. #2796 kept the row keys of the last LP on the shared `SpatialNodeLp`; with
@@ -28208,7 +28398,7 @@ passes `verify_point`.
 | arm | solved | after the old window's end |
 |---|---|---|
 | `main` | 18/38 | 0 |
-| all of 206 and 207 | 24/38 | 0 |
+| all of 207 and 208 | 24/38 | 0 |
 | without the parallel tree | 20/38 | 3 |
 | without near points | 24/38 | 2 |
 
@@ -28216,11 +28406,11 @@ passes `verify_point`.
   warm31 in both passes and loses freezing30 in both; it expands
   2.6 times the nodes (median). Over the 17 pairs where both found a point it came 0.6 s
   earlier (sd 1.2).
-- **Near points (206.3, item 1): removed.** 2 pairs each way, and 0.4 s on the find time (sd
+- **Near points (207.3, item 1): removed.** 2 pairs each way, and 0.4 s on the find time (sd
   1.9). The stalls it was built for were cold solves, which #2796 made rare. Neutral and not
   part of a reference solver, so the engine option, the status and the dive's use of it are
   gone.
-- **Later window (207): kept.** In the arm that ships, the one without near points, 2 of the
+- **Later window (208): kept.** In the arm that ships, the one without near points, 2 of the
   24 points came after the old end, both on warm15 (25.8 and 26.9 s). It has no other effect
   on a solve with a point.
 

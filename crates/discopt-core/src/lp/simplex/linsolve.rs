@@ -1170,6 +1170,126 @@ impl FeralLU {
         }
     }
 
+    /// The dual loop's pivot row `ρ = e_slotᵀB⁻¹`: [`Self::btran_sparse`]'s result,
+    /// written to `rho` (all zero on entry) with its nonzeros ascending in `nz`.
+    /// `buf` is scratch.
+    pub fn btran_pivot_row(
+        &mut self,
+        m: usize,
+        slot: usize,
+        rho: &mut Vec<f64>,
+        nz: &mut Vec<usize>,
+        buf: &mut Vec<(usize, f64)>,
+    ) -> Result<(), LinError> {
+        if let Some(Factored::HFactor(lu)) = self.lu.as_mut() {
+            lu.btran_pivot_row(slot, rho, nz);
+            self.credit_sparse_solve(m, 1, nz.len());
+            return Ok(());
+        }
+        self.btran_sparse(m, &[(slot, 1.0)], buf)?;
+        scatter_nonzeros(buf, rho, nz);
+        Ok(())
+    }
+
+    /// The dual loop's entering column `B⁻¹ a_q`: [`Self::ftran_sparse_unordered`]'s
+    /// result, written to `x` (all zero on entry) with its nonzero slots in `nz`.
+    pub fn ftran_pivot_col(
+        &mut self,
+        m: usize,
+        (rows, vals): (&[usize], &[f64]),
+        x: &mut [f64],
+        nz: &mut Vec<usize>,
+        buf: &mut Vec<(usize, f64)>,
+    ) -> Result<(), LinError> {
+        if let Some(Factored::HFactor(lu)) = self.lu.as_mut() {
+            lu.ftran_pivot_col(rows, vals, x, nz);
+            self.credit_sparse_solve(m, rows.len(), nz.len());
+            return Ok(());
+        }
+        let rhs: Vec<(usize, f64)> = rows.iter().copied().zip(vals.iter().copied()).collect();
+        self.ftran_sparse(m, &rhs, buf)?;
+        scatter_nonzeros(buf, x, nz);
+        Ok(())
+    }
+
+    /// The steepest-edge solve `τ = B⁻¹ρ` at the slots the weight update reads:
+    /// `out[k] = τ[slots[k]]`; returns the nonzeros of `τ`. `tau` is a zero scratch
+    /// vector (zero again on return), `buf` scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ftran_dse(
+        &mut self,
+        m: usize,
+        rho: &[f64],
+        rho_nz: &[usize],
+        slots: &[usize],
+        out: &mut Vec<f64>,
+        tau: &mut [f64],
+        buf: &mut Vec<(usize, f64)>,
+    ) -> Result<usize, LinError> {
+        if let Some(Factored::HFactor(lu)) = self.lu.as_mut() {
+            let nnz = lu.ftran_dse(rho, rho_nz, slots, out);
+            self.credit_sparse_solve(m, rho_nz.len(), nnz);
+            return Ok(nnz);
+        }
+        let rhs: Vec<(usize, f64)> = rho_nz.iter().map(|&i| (i, rho[i])).collect();
+        self.ftran_sparse(m, &rhs, buf)?;
+        for &(i, v) in buf.iter() {
+            tau[i] = v;
+        }
+        out.clear();
+        out.extend(slots.iter().map(|&s| tau[s]));
+        for &(i, _) in buf.iter() {
+            tau[i] = 0.0;
+        }
+        Ok(buf.len())
+    }
+
+    /// [`LinearSolver::update`] for the pivot the last [`Self::btran_pivot_row`] and
+    /// [`Self::ftran_pivot_col`] solved, `alpha` its pivot element, already passed by
+    /// [`Self::pivot_in_trouble`].
+    pub fn update_pivot(
+        &mut self,
+        leaving_slot: usize,
+        entering_col: &[f64],
+        alpha: f64,
+    ) -> Result<(), LinError> {
+        let done = match self.lu.as_mut() {
+            Some(Factored::HFactor(lu)) => lu.update_pivot(leaving_slot, alpha),
+            _ => None,
+        };
+        match done {
+            Some(res) => self.finish_update(leaving_slot, entering_col, res),
+            None => self.update(leaving_slot, entering_col),
+        }
+    }
+
+    /// The bookkeeping after an update attempt that ended in `res`.
+    fn finish_update(
+        &mut self,
+        leaving_slot: usize,
+        entering_col: &[f64],
+        res: Result<(), LinError>,
+    ) -> Result<(), LinError> {
+        // Keep the retained basis in lock-step with the factor: only on a
+        // successful update (a failed one rolls the factor back and the caller
+        // refactorizes, which rebuilds `retained` from scratch). Without this the
+        // residual `b − B·x` in a refined solve would be formed against the stale
+        // pre-update basis and silently corrupt the correction.
+        if res.is_ok() {
+            if let Some(rb) = self.retained.as_mut() {
+                rb.cols[leaving_slot] = sparse_of_dense(entering_col);
+            }
+        }
+        // The update's own work is the growth of the eta file (or `m²` dense).
+        let before = self.solve_cost;
+        self.refresh_solve_cost();
+        lu_work(match &self.lu {
+            Some(Factored::Dense(_)) => self.solve_cost,
+            _ => self.solve_cost.saturating_sub(before).max(1),
+        });
+        res
+    }
+
     /// `(||e_slotᵀB⁻¹||², nonzeros)` for exact DSE weights: on `HFactor`, a bare BTRAN
     /// of the unit vector (`HFactorLu::btran_unit_norm2`); elsewhere, and when `keep`
     /// asks for the update's packed copy of this row, through [`Self::btran_sparse`].
@@ -1211,6 +1331,17 @@ impl FeralLU {
             Factored::Sparse(lu) => lu.btran(rhs).map_err(feral_err),
             Factored::Dense(lu) => lu.btran(rhs).map_err(feral_err),
             Factored::HFactor(lu) => lu.btran(rhs),
+        }
+    }
+}
+
+/// Write the pairs `from` into `x`, and the indices of the nonzero ones into `nz`.
+fn scatter_nonzeros(from: &[(usize, f64)], x: &mut [f64], nz: &mut Vec<usize>) {
+    nz.clear();
+    for &(i, v) in from {
+        if v != 0.0 {
+            x[i] = v;
+            nz.push(i);
         }
     }
 }
@@ -1469,24 +1600,7 @@ impl LinearSolver for FeralLU {
                 r
             }
         };
-        // Keep the retained basis in lock-step with the factor: only on a
-        // successful update (a failed one rolls the factor back and the caller
-        // refactorizes, which rebuilds `retained` from scratch). Without this the
-        // residual `b − B·x` in a refined solve would be formed against the stale
-        // pre-update basis and silently corrupt the correction.
-        if res.is_ok() {
-            if let Some(rb) = self.retained.as_mut() {
-                rb.cols[leaving_slot] = sparse_of_dense(entering_col);
-            }
-        }
-        // The update's own work is the growth of the eta file (or `m²` dense).
-        let before = self.solve_cost;
-        self.refresh_solve_cost();
-        lu_work(match &self.lu {
-            Some(Factored::Dense(_)) => self.solve_cost,
-            _ => self.solve_cost.saturating_sub(before).max(1),
-        });
-        res
+        self.finish_update(leaving_slot, entering_col, res)
     }
 
     fn ftran_refined(&mut self, rhs: &mut [f64]) -> Result<(), LinError> {
