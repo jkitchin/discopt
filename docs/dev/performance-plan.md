@@ -27702,3 +27702,67 @@ Nine instances had no point in any Rust solve of this section (4 to 8 each), wha
 window: `cold17_95`, `cool12_95`, `cool14`, `freezing27`, `freezing27_95`, `freezing30_95`,
 `mild10`, `mild10_95` and `warm31_95` (MINLPLib lists no point for the two `freezing27`
 either). More time does not reach them, so the lever for those is which nodes the dive visits.
+
+## 204. #2676: node choice and assignment checking in the dive - nothing kept (2026-12-23)
+
+203.4 named node choice as the lever for the gastrans582 instances the Rust dive never
+solves. Two ideas were tested on 18 of them (all but the two `freezing27`, which have no
+known point), `highspy` blocked. The trials ran the dive alone from an OBBT box cached once
+per instance, so that arms differ only in the search. That turned out to be their flaw
+(204.3).
+
+### 204.1 Branching rules
+
+One worker, 45 s, solved of 18:
+
+| rule | solved |
+|---|---|
+| shipped: most fractional, after a child that fixes every integral integer | 10 |
+| weighted by the failures under each integer | 11 |
+| the same, with Luby restarts every 30 failures | 14 |
+| shipped without the fixing child | 6 |
+| least fractional | 6 |
+| failure weights without the fixing child, without / with restarts | 5 / 5 |
+| failure weights, fixing only half of the integral integers | 3 |
+
+With branching scores perturbed by up to 5% the restarts solved 13 and the shipped rule 6;
+restarts every 10 or 60 failures, 10 each. The lead did not carry to what a solve has, three
+workers and about 16 s of tree (18 s in all, two passes): shipped 9 and 9, restarts with a
+tree per worker 7 and 6, one shared tree 1 (one pass), one shipped worker beside two that
+restart 9 (one pass). Restarts reach a point later on the instances the shipped rule solves.
+
+### 204.2 Assignments queue for the calling thread
+
+With three workers only the calling thread refutes and completes integer assignments, and
+they queue. In 18 s, on the four instances with the longest queues:
+
+| instance | reached | checked | the time went to |
+|---|---|---|---|
+| cold13 | 34 | 1 | refuting 2.5 s, one failed completion 7.4 s |
+| warm15_95 | 34 | 3 | refuting 4.7 s, one failed completion 4.2 s |
+| freezing30_95 | 30 | 1 | refuting 1.9 s, one failed completion 5.5 s |
+| cool14_95 | 14 | 2 | refuting 1.1 s, one failed completion 1.9 s |
+
+Built (commit `85152a0`): each worker refutes the assignments it finds, and a completion
+skips its two fallback NLPs while another assignment waits. In the trials 12 and 12 of 18
+against 9 and 9; the first half alone 10. In full solves, `time_limit=30`, two interleaved
+passes: **21 of 36 against 21 of 36**, one pair each way, and over the 20 pairs where both
+found a point it took 0.46 s more on average (sd 1.40). Not kept.
+
+Kept: an assignment still queued at the deadline is no longer taken. It could not be tried,
+but it counted as a completion (46 on `cold13`, where one ran), which hid the queue.
+
+### 204.3 Why the trials misled
+
+The outcome depends on the starting box to a degree one box per instance hides. OBBT with 2
+or 3 threads instead of 4 moves 4 to 7 columns of the box on `mild10_95` and `warm31_95`,
+by about 0.001 at most, and on `mild10_95` that alone turns a point at 15 s into none at
+18 s, with or without the change of 204.2. In 204.2's full solves neither version solved
+either instance, though every trial of these two arms did. So repeated passes over one cached
+box are not independent samples, and "7 pairs better, 1 worse" was a statement about 18
+boxes. The branching comparison of 204.1 has the same limit: its three-worker result does
+not show restarts to be worse either, only that nothing here supports shipping them.
+
+For the next attempt: compare search rules over several boxes per instance (vary the OBBT
+thread count or the column order), and count an instance once. The sensitivity itself
+suggests a direction, untested: searching from several slightly different boxes at once.
