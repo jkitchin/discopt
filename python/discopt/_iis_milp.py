@@ -838,7 +838,11 @@ class _Engine:
                     # general-integer sets the raw presolve-free solve could not
                     # in 60-300 s (MIPcc27 dijle / dingo / dives).
                     continue
-            st = self._solve(p, stop_at)
+            self.backend.proof_only = p == "off"
+            try:
+                st = self._solve(p, stop_at)
+            finally:
+                self.backend.proof_only = False
             if st == _bk.OPTIMAL and self._witness(stop_at) is not None:
                 return False
             ok = st == _bk.INFEASIBLE

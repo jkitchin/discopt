@@ -3940,7 +3940,8 @@ fn pre_root_heuristic_seed(
     deadline: Option<std::time::Instant>,
 ) -> Option<(Vec<f64>, &'static str)> {
     let (trivial_on, fj_on) = (trivial_heur_enabled(), feas_jump_enabled());
-    if !(trivial_on || fj_on) || ns == 0 {
+    // An LP is decided by its own simplex solve; a point first only delays it (#2720).
+    if !(trivial_on || fj_on) || ns == 0 || !is_int_full.contains(&true) {
         return None;
     }
     let _t = crate::profile::Timer::new(crate::profile::Phase::PreRootHeur);
@@ -6738,6 +6739,19 @@ impl Drop for ArmReducedAbort {
     fn drop(&mut self) {
         REDUCED_ABORT_ARMED.with(|c| c.set(self.0));
     }
+}
+
+/// Runs `f` (a top-level solve) with [`reduced_abort_now`] armed: for a caller that wants
+/// a proof of infeasibility and nothing else (#2720, the IIS engine's presolve-off
+/// confirmation). Once a fully branched node's LP is refused as infeasible *and* as
+/// feasible there is no such proof left in the tree, and the solve ends undecided
+/// (`NodeLimit`) instead of running to its time limit. It concludes nothing, so it cannot
+/// make a verdict wrong; it can miss a feasible point a longer search would have found.
+/// Measured: a MIPcc27 `sumineqArity4houseP016` confirmation ran 29 s to "undecided"
+/// after its first unresolved node.
+pub fn stop_when_unprovable<T>(f: impl FnOnce() -> T) -> T {
+    let _g = ArmReducedAbort::enter(true);
+    f()
 }
 
 /// Whether an armed search stops now: it is not a sub-MIP, holds no incumbent, and has
@@ -11788,6 +11802,13 @@ fn solve_milp_node_search(
                 // the loop. The clone is cheap next to the solve it came from.
                 root_basis = Some((root.basis.clone(), n_w));
                 root_duals = root.dual.clone();
+                // #2720: with no integer column every cut the separators can derive is
+                // implied by the rows, so an LP (an IIS probe over continuous columns)
+                // stops at its first solve; lazy rows still need the rounds. Measured on
+                // MIPcc27 `stargod` probes: separation was 104 of 194 ms.
+                if opts.integer_cols.is_empty() && lazy.is_none() {
+                    break;
+                }
                 if prune_base.is_some() {
                     last_root_x = Some(root.x.clone());
                 }

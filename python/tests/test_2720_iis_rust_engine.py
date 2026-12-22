@@ -6,6 +6,10 @@
   LP's basis and the HiGHS-design search does not solve the same LP again.
 * A probe near the last feasible ones is decided by completing one of their points
   (``RustBackend._complete``) instead of a search.
+* A model with no objective skips the root pump and repair dive, one with no integer
+  column the pre-root heuristics and cuts; a proof-only probe stops once its tree cannot
+  prove infeasibility; a returned point is snapped onto the integers it is a rounding
+  error away from.
 """
 
 from __future__ import annotations
@@ -175,3 +179,116 @@ def test_point_reuse_opt_out(monkeypatch):
     monkeypatch.setenv("DISCOPT_IIS_RUST_REUSE", "yes")
     with pytest.raises(ValueError, match="DISCOPT_IIS_RUST_REUSE"):
         _mixed_backend()
+
+
+def _solve_counted(code: str, **env_extra: str) -> tuple:
+    """``code`` (which sets ``out``) in a process of its own, with the profile counters."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
+    env.update(DISCOPT_PROFILE="1", DISCOPT_PROFILE_QUIET="1", **env_extra)
+    head = "import json, time, numpy as np, scipy.sparse as sp\nfrom discopt import _rust\n"
+    tail = "\nprint(json.dumps([out, _rust.profile_counters_py()]))"
+    p = subprocess.run(
+        [sys.executable, "-c", head + code + tail],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=100,
+        check=True,
+    )
+    out, ctr = json.loads(p.stdout.strip().splitlines()[-1])
+    return out, ctr
+
+
+# An equality knapsack system with a planted point: the root LP is fractional.
+_FEASIBILITY = r"""
+from discopt.solvers.milp_handle import MilpHandle
+rng = np.random.default_rng(SEED)
+A = rng.integers(1, 30, (4, 24)).astype(float)
+b = A @ rng.integers(0, 2, 24)
+one = np.ones(24)
+h = MilpHandle(COST * one, sp.csc_matrix(A), b, b, 0 * one, one, np.ones(24, bool))
+r = h.solve(time_limit=60)
+out = [r.status, float(np.abs(A @ r.x - b).max()) if r.status == "optimal" else None]
+"""
+
+
+def _root_heuristics(ctr) -> int:
+    return ctr["FeasPumpRuns"] + ctr["DiveRuns"]
+
+
+def test_a_model_with_no_objective_goes_straight_to_the_search():
+    controls = 0
+    for seed in range(3):
+        code = _FEASIBILITY.replace("SEED", str(seed))
+        zero, cost = code.replace("COST", "0.0"), code.replace("COST", "1.0")
+        out, ctr = _solve_counted(zero)
+        assert out[0] == "optimal" and out[1] <= 1e-6
+        assert ctr["FeasibilitySearchFirst"] == 1
+        off, ctr_off = _solve_counted(zero, DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST="0")
+        assert off[0] == "optimal" and ctr_off["FeasibilitySearchFirst"] == 0
+        assert _root_heuristics(ctr) <= _root_heuristics(ctr_off)
+        controls += _root_heuristics(ctr) < _root_heuristics(ctr_off)
+        _, ctr_cost = _solve_counted(cost)
+        assert ctr_cost["FeasibilitySearchFirst"] == 0
+    assert controls > 0, "the opt-out never ran the heuristics the rule skips"
+
+
+def test_a_model_with_no_integer_column_runs_no_pre_root_heuristic():
+    code = _FEASIBILITY.replace("SEED", "0").replace("COST", "1.0")
+    lp, ctr = _solve_counted(code.replace("np.ones(24, bool)", "np.zeros(24, bool)"))
+    assert lp[0] == "optimal"
+    assert ctr["PreRootHeurRuns"] == 0
+    _, ctr_mip = _solve_counted(code)
+    assert ctr_mip["PreRootHeurRuns"] >= 1  # the control
+
+
+# Empty by 1.5e-6 whatever the binaries are: too much for a point, too little for a proof
+# (the #2142 margin), so no leaf of the tree over the binaries is ever decided.
+_UNPROVABLE = r"""
+from discopt.solvers.milp_handle import MilpHandle
+k = 6
+A = np.zeros((2, k + 2)); A[0, :2] = [1, -1]; A[1, 2:] = 2.0
+lo = np.array([1 + 1.5e-6, k - 0.5]); hi = np.array([1 + 1.5e-6, k + 0.5])
+lb = np.zeros(k + 2); ub = np.r_[1.0, 0.0, np.ones(k)]
+isint = np.r_[False, False, np.ones(k, bool)]
+h = MilpHandle(np.zeros(k + 2), sp.csc_matrix(A), lo, hi, lb, ub, isint)
+r = h.solve(time_limit=30, presolve=False, stop_when_unprovable=STOP)
+out = [r.status, r.nodes]
+"""
+
+
+def test_a_proof_only_search_stops_once_nothing_can_be_proved():
+    full, _ = _solve_counted(_UNPROVABLE.replace("STOP", "False"))
+    cut, _ = _solve_counted(_UNPROVABLE.replace("STOP", "True"))
+    # Undecided either way: stopping early may not turn into a verdict.
+    assert full[0] not in ("infeasible", "optimal")
+    assert cut[0] == full[0]
+    assert cut[1] < full[1]
+
+
+def test_only_the_presolve_off_confirmation_asks_for_a_proof_only_search():
+    b, *_ = _mixed_backend()
+    asked = []
+    solve = b.handle.solve
+    b._compact_on = False
+
+    class Handle:
+        def solve(self, **kw):
+            asked.append(kw.pop("stop_when_unprovable", False))
+            return solve(**kw)
+
+    b.handle = Handle()
+    b._reuse_on = False
+    for proof_only, presolve in ((False, "off"), (True, "choose"), (True, "off")):
+        b.proof_only = proof_only
+        assert b.run(presolve, _stop()) == backend.OPTIMAL
+    assert asked == [False, False, True]
+
+
+def test_a_point_is_snapped_only_when_no_row_gets_worse():
+    b, A, lo, hi, *_ = _mixed_backend()
+    x = np.array([3.0, 2.0 - 5e-10, 3.0 + 5e-10])
+    assert b._snap(x).tolist() == [3.0, 2.0, 3.0]
+    # ``x0 + y >= 4.5`` holds with equality here and rounding ``x0`` down would break it.
+    x = np.array([2.0 + 5e-7, 2.0, 2.5 - 5e-7])
+    assert b._snap(x) is x

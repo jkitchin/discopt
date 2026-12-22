@@ -55,6 +55,10 @@ _REUSE_LP_S = 1.0
 _REUSE_WORTH = 5.0
 
 
+#: How near an integer an entry must be for :meth:`RustBackend._snap` to round it.
+_SNAP_TOL = 1e-6
+
+
 def _rust_reuse_enabled() -> bool:
     """``DISCOPT_IIS_RUST_REUSE`` (#2720): try the last probes' points on a new probe
     before searching for one (:meth:`RustBackend._complete`). Default ON; ``=0`` opts
@@ -65,6 +69,19 @@ def _rust_reuse_enabled() -> bool:
     v = os.environ.get("DISCOPT_IIS_RUST_REUSE", "1").strip()
     if v not in ("0", "1"):
         raise ValueError(f"DISCOPT_IIS_RUST_REUSE must be 0 or 1, got {v!r}")
+    return v == "1"
+
+
+def _rust_proof_only_enabled() -> bool:
+    """``DISCOPT_IIS_RUST_PROOF_ONLY`` (#2720): a confirmation that wants only a proof of
+    infeasibility stops when the search can no longer give one
+    (:attr:`RustBackend.proof_only`). Default ON; ``=0`` searches to the budget. Sound
+    either way: a stopped search is undecided, never infeasible."""
+    import os
+
+    v = os.environ.get("DISCOPT_IIS_RUST_PROOF_ONLY", "1").strip()
+    if v not in ("0", "1"):
+        raise ValueError(f"DISCOPT_IIS_RUST_PROOF_ONLY must be 0 or 1, got {v!r}")
     return v == "1"
 
 
@@ -220,6 +237,8 @@ class HighsBackend:
     """One ``Highs`` object (the engine's pre-P3.2 code, unchanged in behaviour)."""
 
     name = "highs"
+    #: As :attr:`RustBackend.proof_only`; HiGHS ignores it.
+    proof_only = False
 
     def __init__(self, A, row_lo, row_hi, col_lb, col_ub, is_int) -> None:
         from discopt._optional_highs import require_highspy
@@ -386,6 +405,10 @@ class RustBackend:
     """
 
     name = "rust"
+    #: The caller wants a proof of infeasibility or nothing (#2720): a presolve-off
+    #: search stops once a node it could not decide has ruled that proof out.
+    #: ``DISCOPT_IIS_RUST_PROOF_ONLY=0`` ignores it.
+    proof_only = False
 
     def __init__(self, A, row_lo, row_hi, col_lb, col_ub, is_int) -> None:
         from discopt.solvers.milp_handle import MilpHandle
@@ -411,6 +434,7 @@ class RustBackend:
         self._xc: Any = None
         self._xc_map: Any = None
         self._reuse_on = _rust_reuse_enabled()
+        self._proof_only_on = _rust_proof_only_enabled()
         self._points: list[np.ndarray] = []
         # Running costs: a feasible probe's search, and a reuse attempt.
         self._feas_s = 0.0
@@ -602,6 +626,8 @@ class RustBackend:
         }
         if max_nodes is not None:
             kw["max_nodes"] = int(max_nodes)
+        if self.proof_only and not on and self._proof_only_on:
+            kw["stop_when_unprovable"] = True
         if xc is None:
             r = self.handle.solve(**kw)
             self._xc_map = None
@@ -659,8 +685,31 @@ class RustBackend:
             keep, val = self._xc_map
             full = val.copy()
             full[keep] = x
-            return np.asarray(full, dtype=np.float64)
-        return x
+            x = np.asarray(full, dtype=np.float64)
+        return self._snap(x)
+
+    def _snap(self, x: np.ndarray) -> np.ndarray:
+        """``x`` with its nearly integral entries made integral, when no row or bound of
+        the set is violated by more than before; else ``x`` (#2720).
+
+        The simplex meets a bound to its tolerance, so a vertex on integral data comes
+        back about 5e-10 off. The block swaps carry a certificate to another block's
+        element only through a check at 1e-9 (``BlockMaster.verify``), which such a point
+        fails by the sum over a row: on MIPcc27 ``hole9`` 64 of 360 carries passed
+        against 344 with HiGHS's points, and each refusal is one more probe."""
+        r = np.round(x)
+        y = np.where(np.abs(x - r) <= _SNAP_TOL, r, x)
+        if np.array_equal(x, y):
+            return x
+        rlo, rhi, lb, ub, _ = self._cfg
+
+        def violation(v: np.ndarray) -> float:
+            act = np.asarray(self._A @ v)
+            return max(
+                float(np.max(part, initial=0.0)) for part in (rlo - act, act - rhi, lb - v, v - ub)
+            )
+
+        return y if violation(y) <= violation(x) else x
 
     def last_nodes(self) -> int:
         return 0 if self._last is None else int(self._last.nodes)

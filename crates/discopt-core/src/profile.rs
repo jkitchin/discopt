@@ -272,6 +272,8 @@ counters!(
     HighsRouteRootInfeasible,
     // #2720: a zero-objective model went to the search without the root pump and dive.
     FeasibilitySearchFirst,
+    // #2720: LU-policy re-solves not run after an uncertifiable phase-1 infeasibility.
+    LpUncertifiedRetrySkipped,
     // #2720: a repair LP solved by the dual simplex from its logical basis.
     MilpPresolveRepairWarm,
     // Gap plan P3: the root loop's c-MIR phase handed over to GMI.

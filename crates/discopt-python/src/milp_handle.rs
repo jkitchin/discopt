@@ -166,7 +166,8 @@ impl PyMilpHandle {
                         strong_branch=true, node_propagation=true, reduced_cost_fixing=true,
                         sb_max_cands=6, sb_node_budget=48, time_limit_s=None,
                         root_cut_time_s=None, root_cut_prune=true, abs_gap_tol=None,
-                        max_open_nodes=None, presolve_infeasible_claim=false))]
+                        max_open_nodes=None, presolve_infeasible_claim=false,
+                        stop_when_unprovable=false))]
     #[allow(clippy::too_many_arguments)]
     fn solve<'py>(
         &self,
@@ -194,6 +195,7 @@ impl PyMilpHandle {
         abs_gap_tol: Option<f64>,
         max_open_nodes: Option<usize>,
         presolve_infeasible_claim: bool,
+        stop_when_unprovable: bool,
     ) -> PyResult<SolveTuple<'py>> {
         // n_struct, integer columns and the seed are the handle's; `options` fills
         // them in over these.
@@ -231,7 +233,12 @@ impl PyMilpHandle {
         base.presolve_infeasible_claim = presolve_infeasible_claim;
         let inner = &self.inner;
         let res = py.allow_threads(|| {
-            let r = inner.solve(&base);
+            // #2720: see `milp_driver::stop_when_unprovable`.
+            let r = if stop_when_unprovable {
+                discopt_core::bnb::milp_driver::stop_when_unprovable(|| inner.solve(&base))
+            } else {
+                inner.solve(&base)
+            };
             discopt_core::profile::dump();
             r
         });
