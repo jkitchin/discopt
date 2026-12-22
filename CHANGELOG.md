@@ -22,6 +22,14 @@ The release procedure that produces these entries is documented in
 - **The Rust evaluator's `sigmoid` no longer returns 0 for arguments below about -37
   (#2780).** The AD tape was already accurate there.
 
+- **More time no longer buys a worse answer on `heatexch_gen2` (#2566).** The root pump
+  could run to the deadline even when the solve already held a feasible point, so integer
+  local search and the tree never ran. Once a point is held it now gets a quarter of the
+  time left, at least 2 s (`DISCOPT_ROOT_PUMP_IMPROVER_SHARE`, default on, `=0` opts
+  out). At 10 s `heatexch_gen2` returns 750019 instead of 1032993, and `heatexch_spec3`,
+  `deb6` and `var_con10` also find better points; bounds are unaffected.
+  `DISCOPT_HEUR_ENTRY_SHARE` is retired.
+
 ### Retracted
 
 - **The 0.17.0 known issue "MINLPLib `oil2` certifies about 5x slower than in 0.16.0"
