@@ -22,6 +22,17 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **No certificate at a hidden division by 0.** An outer `maximum`, `minimum`, `sign` or
+  `** 0` also hid `1/x` and `x/x` at `x = 0`: `min x` subject to `max(1/x, 0.3) <= 1e4`
+  over integer `x` in `[0, 3]` certified 0 instead of 1. A zero denominator, or a zero
+  base of a negative power, now makes a point undefined there too, as it already did with
+  no such function around it. The same holds for an argument of integer variables at an
+  infinite end, `log(0)`, `log1p(-1)` or `atanh(1)`. Where the values such an argument can
+  take are known, the solve gets the exact row and finds the right point; otherwise the
+  point is withheld.
+- **`f(x) ** 0` in an all-integer model solves.** `exp(x) ** 0 + x` in a row or the
+  objective raised `RuntimeError: the Rust MILP engine declined a model routed as a pure
+  MILP`. It is 1 wherever `f(x)` is defined.
 - **No certificate at a point where the model is undefined.** An outer `maximum`,
   `minimum`, `sign` or `** 0` hid the NaN of the function inside it, and `xlogx` returns a
   number below 0, so `min x` subject to `max(acos(x), 0.3) <= 100` on `[-3, 3]` certified

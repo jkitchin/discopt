@@ -1839,6 +1839,78 @@ def _terms_from_rust_payload(payload: dict[str, Any]) -> NonlinearTerms:
     )
 
 
+def _zero_powers_as_ones(root: Expression) -> Expression:
+    """``root`` with every ``e ** 0`` of known shape replaced by ones; ``root`` itself
+    when it holds none.
+
+    ``e ** 0`` is 1 wherever ``e`` is defined, whatever ``e`` is. Where ``e`` is not
+    defined is a matter for :mod:`discopt.validation.domains`, not for this rewrite.
+    """
+
+    def is_zero(node: Expression) -> bool:
+        return isinstance(node, Constant) and not np.any(np.asarray(node.value))
+
+    done: dict[int, Expression] = {}
+    stack: list[tuple[Expression, bool]] = [(root, False)]
+    while stack:
+        node, ready = stack.pop()
+        if id(node) in done:
+            continue
+        if isinstance(node, BinaryOp) and node.op == "**" and is_zero(node.right):
+            shape = static_shape(node)
+            done[id(node)] = node if shape is None else Constant(np.ones(shape))
+            continue
+        children = _structural_children(node) or ()
+        if not ready:
+            stack.append((node, True))
+            stack.extend((c, False) for c in children)
+            continue
+        new = [done[id(c)] for c in children]
+        if all(a is b for a, b in zip(new, children)):
+            done[id(node)] = node
+        elif isinstance(node, BinaryOp):
+            done[id(node)] = BinaryOp(node.op, *new)
+        elif isinstance(node, UnaryOp):
+            done[id(node)] = UnaryOp(node.op, *new)
+        elif isinstance(node, FunctionCall):
+            done[id(node)] = FunctionCall(node.func_name, *new)
+        elif isinstance(node, IndexExpression):
+            done[id(node)] = IndexExpression(new[0], node.index)
+        elif isinstance(node, SumExpression):
+            done[id(node)] = SumExpression(new[0], node.axis)
+        elif isinstance(node, SumOverExpression):
+            done[id(node)] = SumOverExpression(new)
+        elif isinstance(node, MatMulExpression):
+            done[id(node)] = MatMulExpression(*new)
+        else:
+            done[id(node)] = node
+    return done[id(root)]
+
+
+def model_with_zero_powers_as_ones(model: Model) -> Model | None:
+    """A stand-in for ``model``, for structure queries only, whose bodies went through
+    :func:`_zero_powers_as_ones`; ``None`` when no body changed.
+
+    ``None`` too when a row is not a plain :class:`Constraint`: its rows are inside it.
+    """
+    if model._objective is None or any(type(c) is not Constraint for c in model._constraints):
+        return None
+    bodies = [_zero_powers_as_ones(c.body) for c in model._constraints]
+    objective = _zero_powers_as_ones(model._objective.expression)
+    if objective is model._objective.expression and all(
+        b is c.body for b, c in zip(bodies, model._constraints)
+    ):
+        return None
+    view = Model(f"{model.name}__zero_powers")
+    view._variables = list(model._variables)
+    view._parameters = list(model._parameters)
+    view._constraints = [
+        Constraint(b, c.sense, c.rhs, name=c.name) for b, c in zip(bodies, model._constraints)
+    ]
+    view.minimize(objective)
+    return view
+
+
 def _algebraic_bodies(constraints) -> list[Expression]:
     """The algebraic row bodies among ``constraints`` (#2469).
 
