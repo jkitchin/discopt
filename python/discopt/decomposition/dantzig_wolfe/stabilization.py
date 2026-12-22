@@ -8,8 +8,8 @@ prices out nothing at the master's own duals ends the loop, so stabilization can
 the number of rounds and nothing else.
 
 - ``wentges``: ``pi_sep = alpha * center + (1 - alpha) * pi_out`` (Wentges 1997), with
-  ``alpha`` adjusted from the sign of the subgradient along ``pi_out - center`` and the
-  mis-pricing sequence of Pessoa et al. (2018).
+  ``alpha`` lowered and raised again (up to its starting value) from the sign of the
+  subgradient along ``pi_out - center``, and the mis-pricing sequence in the spirit of Pessoa et al. (2018).
 - ``in_out``: the same segment with a fixed ``alpha``; after a mis-pricing round the
   center moves to the separation point (Ben-Ameur & Neto 2007).
 - ``box_step``: the master itself is penalized for leaving a box around the center (du
@@ -61,7 +61,9 @@ class Stabilizer:
             return out
         a = self.alpha
         if self.method == "wentges":
-            a = max(0.0, 1.0 - (self.mispriced + 1) * (1.0 - self.alpha))
+            # Doubling, not adding, the step to the master duals bounds the sequence by
+            # log2(1 / (1 - alpha)) pricings.
+            a = max(0.0, 1.0 - 2.0**self.mispriced * (1.0 - self.alpha))
         elif self.mispriced >= 10:
             a = 0.0
         if a <= 0.0 or np.array_equal(self.center, out):
@@ -92,7 +94,9 @@ class Stabilizer:
             a = self.alpha
             self.alpha = a / 1.1 if a > 0.5 else max(0.0, a - 0.1 * (1.0 - a))
         else:
-            self.alpha = min(0.99, self.alpha + 0.1 * (1.0 - self.alpha))
+            # Not above the starting weight. Uncapped it ratchets up while the master duals
+            # are far off (GAP 5x100: 1066 rounds without converging, 450 with the cap).
+            self.alpha = min(self.alpha0, self.alpha + 0.1 * (1.0 - self.alpha))
 
     def add_rows(self, k: int) -> None:
         """``k`` rows were appended to the master; zero is a valid dual for each. The

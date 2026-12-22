@@ -36,7 +36,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from discopt.decomposition._linear import extract_linear, relative_gap, solution_dict
+from discopt.decomposition._linear import (
+    extract_linear,
+    refuse_bulk_rows,
+    relative_gap,
+    solution_dict,
+)
 from discopt.decomposition.graph import kernels
 from discopt.decomposition.structure import (
     DecompositionStructure,
@@ -191,6 +196,7 @@ def solve_lagrangian(
     # coefficient extraction below walks an un-canonicalized shared sum
     # (``r = r + r`` repeated, #2100) as a tree -- exponential, a hang.
     model.validate()
+    refuse_bulk_rows(model, "Lagrangian relaxation")
     if structure is None:
         structure = detect_decomposition(model)
 

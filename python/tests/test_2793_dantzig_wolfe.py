@@ -524,3 +524,18 @@ def test_artificial_columns_replace_the_farkas_start():
     assert stats[0]["farkas_rounds"] > 0 and stats[1]["farkas_rounds"] == 0
     assert stats[1]["root_rounds"] < stats[0]["root_rounds"]
     assert stats[0]["root_bound"] == pytest.approx(stats[1]["root_bound"], abs=1e-6)
+
+
+def test_detection_prefers_blocks_that_can_tighten_the_bound():
+    """Many jobs per agent: the assignment blocks leave a small border but reach only the
+    LP bound. The knapsacks must win."""
+    m = dm.Model("wide")
+    A, J = 3, 40
+    x = m.binary("x", shape=(A, J))
+    for j in range(J):
+        m.subject_to(dm.sum(x[:, j]) == 1)
+    for a in range(A):
+        m.subject_to(sum((3 + (a * j) % 7) * x[a, j] for j in range(J)) <= 90)
+    m.minimize(dm.sum(x))
+    best = detect_dw_structures(read_rows(m))[0]
+    assert best.num_blocks == A and len(best.coupling_rows) == J

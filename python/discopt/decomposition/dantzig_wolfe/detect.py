@@ -2,11 +2,12 @@
 
 Every detector proposes a set of coupling rows; :func:`evaluate` counts the blocks that
 are left and scores the partition by its *white area* (Bergner et al. 2015): the share of
-the constraint matrix covered by neither the border nor a block, discounted by the share
-of blocks that have the *integrality property* (Geoffrion 1974): when a block's LP
-already has integral vertices, convexifying it gains nothing over the LP. On the
-generalized assignment problem the plain white area prefers exactly that border (dualize
-the capacities, keep the assignment rows). Detectors:
+the constraint matrix covered by neither the border nor a block. Blocks with the
+*integrality property* (Geoffrion 1974) come after every border that leaves harder ones, whatever the white
+area: when a block's LP already has integral vertices, convexifying it gains nothing over
+the LP. On the generalized assignment problem the plain white area prefers exactly that
+border (dualize the capacities, keep the assignment rows): 0.94 against 0.04 on 5 agents
+and 100 jobs. Detectors:
 
 - ``annotated`` / ``dec``: ``model.mark_coupling`` or a GCG ``.dec`` file. Used as given.
 - ``set-partitioning``: rows ``sum x (=, >=, <=) 1`` with unit coefficients, the classical
@@ -86,7 +87,8 @@ def evaluate(rows: RowModel, coupling: Iterable[int], detector: str) -> DWStruct
     area = float(np.sum(ncols[nrows > 0] * nrows[nrows > 0])) / (m * max(1, rows.n))
     sizes = tuple(sorted(ncols[keep].tolist(), reverse=True))
     gain = float(np.mean(hard[keep])) if sizes else 0.0
-    score = max(0.0, 1.0 - frac - area) * (0.2 + 0.8 * gain)
+    white = max(0.0, 1.0 - frac - area)
+    score = gain * (0.3 + 0.7 * white) + (1.0 - gain) * 0.2 * white
     return DWStructure(tuple(coup), len(sizes), frac, score, detector, sizes)
 
 
@@ -157,8 +159,10 @@ def _groups(rows: RowModel) -> list[dict]:
     by_pattern: dict = defaultdict(list)
     named = 0
     for i, r in enumerate(rows.rows):
-        con = rows.model._constraints[r.source]
-        name = getattr(con, "name", None)
+        if r.source < 0:  # "eq"/"le"/"ge" of a file: the sense, already in the pattern
+            name = None
+        else:
+            name = getattr(rows.model._constraints[r.source], "name", None)
         if name:
             named += 1
             by_name[re.sub(r"[\d_\[\](),.\-]+", "#", str(name))].append(i)

@@ -78,10 +78,25 @@ class RowModel:
     def linear(self) -> bool:
         return not self.nl_terms and all(r.linear for r in self.rows)
 
+    def name_of(self, r: "Row") -> str:
+        """Name of the constraint, or of the bulk block, that row ``r`` belongs to."""
+        if r.source < 0:
+            return self.model._builder_linear_blocks[-1 - r.source][4] or f"bulk{-1 - r.source}"
+        return getattr(self.model._constraints[r.source], "name", None) or f"c{r.source}"
+
     def row_name(self, i: int) -> str:
         r = self.rows[i]
-        name = getattr(self.model._constraints[r.source], "name", None) or f"c{r.source}"
+        name = self.name_of(r)
         return f"{name}[{r.element}]" if r.element >= 0 else str(name)
+
+
+def _flat_columns(x, offsets: dict[str, int]) -> np.ndarray:
+    """Flat column of each column of a bulk block over ``x`` (a variable or VarBlock)."""
+    if hasattr(x, "vars"):
+        pos, local = x.columns()
+        start = np.array([offsets[v.name] for v in x.vars], dtype=np.int64)
+        return np.asarray(start[pos] + local, dtype=np.int64)
+    return offsets[x.name] + np.arange(int(x.size), dtype=np.int64)
 
 
 def _offsets(model: Model) -> dict[str, int]:
@@ -206,6 +221,16 @@ def read_rows(model: Model) -> RowModel:
                 cols, vals, off = got
                 rows.append(Row(i, k, cols, vals, con.sense, -off))
 
+    # Rows that live only in the Rust builder. Row.source is -1 - (block number).
+    for q, (A, x, sense, b, _) in enumerate(model._builder_linear_blocks):
+        A, col = A.tocsr(), _flat_columns(x, offsets)
+        for i in range(A.shape[0]):
+            at = slice(A.indptr[i], A.indptr[i + 1])
+            on = A.data[at] != 0.0
+            cols, vals = col[A.indices[at]][on], A.data[at][on]
+            order = np.argsort(cols)
+            rows.append(Row(-1 - q, i, cols[order], vals[order].copy(), sense, float(b[i])))
+
     lb, ub = flat_bounds(model)
     integer = np.zeros(n, dtype=bool)
     for v in model._variables:
@@ -221,7 +246,14 @@ def read_rows(model: Model) -> RowModel:
         minimize = model._objective.sense == ObjectiveSense.MINIMIZE
         sign = 1.0 if minimize else -1.0
         expr = model._objective.expression
-        got = linear(expr, "obj")
+        bulk = model._builder_linear_objective
+        if bulk is not None and getattr(model._objective, "_is_placeholder", False):
+            dense = np.zeros(n)
+            dense[_flat_columns(bulk[1], offsets)] = bulk[0]
+            nz = np.flatnonzero(dense)
+            got = nz, dense[nz], float(bulk[2])
+        else:
+            got = linear(expr, "obj")
         if got is not None:
             cols, vals, off = got
             c[cols], c0 = sign * vals, sign * off

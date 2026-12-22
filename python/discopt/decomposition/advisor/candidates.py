@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
+from discopt.decomposition._linear import bulk_row_count
 from discopt.decomposition.advisor.analyzer import StructureReport
 from discopt.decomposition.advisor.types import Candidate, ElementView, MethodKind, Soundness
 from discopt.decomposition.structure import DecompositionStructure, detect_decomposition
@@ -538,7 +539,12 @@ def generate_candidates(
     """
     out: list[Candidate] = []
     seen: set[tuple] = set()
+    # The analysis sees `model._constraints` only: with bulk rows any partition it finds is
+    # wrong, so only the baseline is left.
+    blind = bulk_row_count(model) > 0
     for gen in generators:
+        if blind and not isinstance(gen, MonolithicGenerator):
+            continue
         if not gen.applicable(report):
             continue
         for cand in gen.generate(model, report):

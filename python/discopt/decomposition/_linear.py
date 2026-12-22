@@ -139,6 +139,7 @@ class _ArenaRows:
         self._n = n
         self._repr: Any = None
         self._tried = False
+        self._skip = 0
 
     def _get(self):
         if self._tried:
@@ -161,10 +162,12 @@ class _ArenaRows:
         except _MODEL_TO_REPR_DECLINES:
             return None
         cons = model._constraints
-        if repr_.n_vars != self._n or repr_.n_constraints != len(cons):
+        # The builder's rows come first in the arena.
+        self._skip = bulk_row_count(model)
+        if repr_.n_vars != self._n or repr_.n_constraints != self._skip + len(cons):
             return None
         for i, c in enumerate(cons):
-            if not isinstance(c, Constraint) or repr_.constraint_sense(i) != c.sense:
+            if not isinstance(c, Constraint) or repr_.constraint_sense(self._skip + i) != c.sense:
                 return None
         self._repr = repr_
         return repr_
@@ -178,6 +181,8 @@ class _ArenaRows:
         repr_ = self._get()
         if repr_ is None:
             return None
+        if index is not None:
+            index += self._skip
         try:
             terms, at_zero = _linear_terms_from_repr(repr_, self._n, index)
         except _EXTRACTION_DECLINES:
@@ -211,6 +216,26 @@ def first_nonlinear_reason(model: Model, *, algebraic_only: bool = False) -> str
     return None
 
 
+def bulk_row_count(model: Model) -> int:
+    """Rows held only in the Rust builder: ``add_linear_constraints``, ``from_mps``,
+    ``from_lp``. They are not in ``model._constraints``."""
+    return sum(int(b[0].shape[0]) for b in getattr(model, "_builder_linear_blocks", ()) or ())
+
+
+def refuse_bulk_rows(model: Model, route: str) -> None:
+    """Raise when ``model`` has rows a driver over ``model._constraints`` would drop.
+
+    Dropping them is a false certificate, not a weaker answer: Benders certified 2.0 on a
+    model whose optimum is 11.0 (#2793)."""
+    k = bulk_row_count(model)
+    if k:
+        raise NotImplementedError(
+            f"{route} reads constraints added with subject_to() only, and this model has {k} "
+            "bulk row(s) from add_linear_constraints(), from_mps() or from_lp(). Use "
+            "solve(decomposition='dantzig_wolfe'), or solve() without a decomposition."
+        )
+
+
 def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel:
     """Extract the native linear rows and a linear objective.
 
@@ -221,6 +246,7 @@ def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel
     """
     from discopt._relax.gdp_reformulate import _extract_body_coeffs, _is_linear
 
+    refuse_bulk_rows(model, "This decomposition")
     n = sum(v.size for v in model._variables)
     arena = _ArenaRows(model, n)
 

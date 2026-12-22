@@ -111,7 +111,7 @@ from typing import NamedTuple
 import numpy as np
 
 from discopt._openmp_guard import OpenMPRuntimeConflictError
-from discopt.decomposition._linear import relative_gap, solution_dict
+from discopt.decomposition._linear import refuse_bulk_rows, relative_gap, solution_dict
 from discopt.decomposition.benders._feasibility import certify_recourse_feasibility
 from discopt.decomposition.structure import (
     DecompositionStructure,
@@ -325,6 +325,7 @@ def solve_gbd(
     # coefficient extraction below walks an un-canonicalized shared sum
     # (``r = r + r`` repeated, #2100) as a tree -- exponential, a hang.
     model.validate()
+    refuse_bulk_rows(model, "Generalized Benders")
     if structure is None:
         structure = detect_decomposition(model)
     mcols, scols, master_int = _master_columns(model, structure)

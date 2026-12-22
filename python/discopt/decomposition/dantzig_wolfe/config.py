@@ -70,7 +70,7 @@ class DantzigWolfeConfig:
         nothing prices out is made dearer, and Farkas pricing takes over in the end, so
         infeasibility is still proven the same way.
     smoothing_alpha, box_width, box_penalty
-        Initial smoothing weight; box half-width relative to ``max(1, |pi|)`` and the
+        Largest (and initial) smoothing weight; box half-width relative to ``max(1, |pi|)`` and the
         penalty ``eps`` of the box step.
     max_master_columns, column_age_limit
         Restricted-master size cap, and the number of consecutive rounds a column may
