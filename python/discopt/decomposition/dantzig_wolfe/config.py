@@ -108,6 +108,9 @@ class DantzigWolfeConfig:
         Where an oracle can list a block's points (routing): once the gap of a node is small
         enough, list every column that could still be in a better solution and settle the
         node with one MILP (Baldacci et al. 2008).
+    probing
+        Where an oracle knows the pricing minimum for both values of its binaries (lot
+        sizing), fix those of which only one value can still improve on the incumbent.
     integral_objective_rounding
         Round a bound up when the objective can only take integer values.
     """
@@ -144,6 +147,7 @@ class DantzigWolfeConfig:
     branching: str = "auto"
     node_selection: str = "hybrid"
     strong_branching: int = 5
+    probing: bool = True
     early_branching_rounds: int = 0
 
     restricted_master_heuristic: bool = True

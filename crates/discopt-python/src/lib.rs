@@ -81,6 +81,10 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         lot_sizing_bindings::price_lot_sizing_py,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(
+        lot_sizing_bindings::probe_lot_sizing_py,
+        m
+    )?)?;
     m.add_class::<expr_bindings::PyModelRepr>()?;
     m.add_class::<expr_bindings::PySubstitutionChain>()?;
     m.add_class::<expr_bindings::PyModelBuilder>()?;

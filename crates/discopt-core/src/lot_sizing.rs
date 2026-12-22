@@ -126,6 +126,108 @@ pub fn cheapest(ps: &[Period]) -> Option<Plan> {
     Some(Plan { cost, periods })
 }
 
+/// `min v[k]` over `k` in `[at + lo, at + hi]` for `at = 0..size`, `INFINITY` when empty.
+fn window_min(v: &[f64], lo: i64, hi: i64, size: usize) -> Vec<f64> {
+    let mut queue: Vec<usize> = Vec::new();
+    let (mut front, mut next) = (0usize, 0i64);
+    (0..size as i64)
+        .map(|at| {
+            while next <= (at + hi).min(v.len() as i64 - 1) {
+                while queue.len() > front && v[queue[queue.len() - 1]] > v[next as usize] {
+                    queue.pop();
+                }
+                queue.push(next as usize);
+                next += 1;
+            }
+            while front < queue.len() && (queue[front] as i64) < at + lo {
+                front += 1;
+            }
+            queue.get(front).map_or(f64::INFINITY, |&k| v[k])
+        })
+        .collect()
+}
+
+/// Per period the least cost of a plan that stands idle in it and of one that produces in
+/// it (`INFINITY` without one): one pass forwards, one backwards.
+pub fn choices(ps: &[Period]) -> Vec<(f64, f64)> {
+    if ps.iter().any(|p| p.hi < p.lo) {
+        return vec![(f64::INFINITY, f64::INFINITY); ps.len()];
+    }
+    let size = |p: &Period| (p.hi - p.lo + 1) as usize;
+    let base = |t: usize| if t > 0 { ps[t - 1].lo } else { 0 };
+    // after[t][s]: least cost of the periods after t from level lo + s.
+    let mut after: Vec<Vec<f64>> = ps.iter().map(|p| vec![0.0; size(p)]).collect();
+    for t in (1..ps.len()).rev() {
+        let p = &ps[t];
+        // From level `base + k` before, level `lo + e` after: production is
+        // lo + e + demand - base - k.
+        let rest: Vec<f64> = after[t]
+            .iter()
+            .enumerate()
+            .map(|(e, v)| v + p.stock * (p.lo + e as i64) as f64)
+            .collect();
+        let shift = base(t) - p.lo - p.demand;
+        let before = size(&ps[t - 1]);
+        let mut cur = vec![f64::INFINITY; before];
+        if p.open && p.most >= p.least {
+            let key: Vec<f64> = rest
+                .iter()
+                .enumerate()
+                .map(|(e, v)| v + p.make * e as f64)
+                .collect();
+            let win = window_min(&key, shift + p.least, shift + p.most, before);
+            for (k, (c, w)) in cur.iter_mut().zip(win).enumerate() {
+                *c = w - p.make * (shift + k as i64) as f64 + p.setup;
+            }
+        }
+        if p.idle {
+            for (k, c) in cur.iter_mut().enumerate() {
+                let e = shift + k as i64;
+                if e >= 0 && (e as usize) < rest.len() {
+                    *c = c.min(rest[e as usize]);
+                }
+            }
+        }
+        after[t - 1] = cur;
+    }
+    let mut prev = vec![0.0f64];
+    let mut out = Vec::with_capacity(ps.len());
+    for (t, p) in ps.iter().enumerate() {
+        let shift = p.lo + p.demand - base(t);
+        let n = size(p);
+        let mut idle = vec![f64::INFINITY; n];
+        let mut made = vec![f64::INFINITY; n];
+        if p.idle {
+            for (e, v) in idle.iter_mut().enumerate() {
+                let k = shift + e as i64;
+                if k >= 0 && (k as usize) < prev.len() {
+                    *v = prev[k as usize];
+                }
+            }
+        }
+        if p.open && p.most >= p.least {
+            let key: Vec<f64> = prev
+                .iter()
+                .enumerate()
+                .map(|(k, v)| v - p.make * k as f64)
+                .collect();
+            let win = window_min(&key, shift - p.most, shift - p.least, n);
+            for (e, (v, w)) in made.iter_mut().zip(win).enumerate() {
+                *v = w + p.make * (shift + e as i64) as f64 + p.setup;
+            }
+        }
+        let stock = |e: usize| p.stock * (p.lo + e as i64) as f64;
+        let total = |v: &[f64]| {
+            (0..n)
+                .map(|e| v[e] + stock(e) + after[t][e])
+                .fold(f64::INFINITY, f64::min)
+        };
+        out.push((total(&idle), total(&made)));
+        prev = (0..n).map(|e| idle[e].min(made[e]) + stock(e)).collect();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +290,14 @@ mod tests {
                 .collect();
             let best = cost_of(&ps, 0, 0);
             let got = cheapest(&ps);
+            for (t, (idle, made)) in choices(&ps).into_iter().enumerate() {
+                let mut one = ps.clone();
+                one[t].open = false;
+                assert_eq!(idle, cost_of(&one, 0, 0));
+                one[t].open = ps[t].open;
+                one[t].idle = false;
+                assert_eq!(made, cost_of(&one, 0, 0));
+            }
             if best == f64::INFINITY {
                 empty += 1;
                 assert_eq!(got, None);

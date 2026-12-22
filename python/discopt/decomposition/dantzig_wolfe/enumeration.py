@@ -114,12 +114,8 @@ class Enumeration:
         return c0 + (k - 1) * step, c0 + k * step
 
     def _list(self, node: "Node", master, sol, top: float) -> tuple[list[Column], float] | None:
-        from discopt.decomposition.dantzig_wolfe.bounds import clip_duals
-
         bpc = self.bpc
-        keys = [*range(master.m0), *(id(r) for r in master.extra)]
-        y = np.array([node.center.get(k, 0.0) for k in keys]) if node.center else sol.y
-        y = bpc._repair(node, master, clip_duals(y, master.sense))
+        y = bpc.best_prices(node, master, sol)
         reqs, res, losses = bpc._price(node, master, y, sol.mu, farkas=False, exact=True)
         low = bpc._bound(node, master, y, reqs, res, losses, farkas=False, farley=False)
         if not math.isfinite(low):

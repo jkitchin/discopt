@@ -133,6 +133,9 @@ class PricingOracle(Protocol):
     become coupling rows of the master, so they change pricing only in its costs. Like
     the bound, their validity is the oracle's responsibility.
 
+    ``probe(request)``, also optional, returns for some binaries ``j`` of the block lower
+    bounds of the pricing problem with ``x_j = 0`` and with ``x_j = 1``: ``{j: (z0, z1)}``.
+
     ``enumerate(request, limit, most)``, also optional, returns points of the block such
     that every point of value at most ``limit`` has one with the same coupling
     coefficients, cost and column rows among them; ``None`` when there are more than ``most``.

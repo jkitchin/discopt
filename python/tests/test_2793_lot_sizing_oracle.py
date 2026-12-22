@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import discopt.modeling as dm
 import numpy as np
@@ -215,3 +216,58 @@ def test_the_option_turns_it_off():
     assert res.gap_certified
     assert "lot_sizing" not in res.solver_stats["dantzig_wolfe"]["pricing_calls"]
     assert isinstance(m, dm.Model)
+
+
+def test_probe_gives_the_minimum_for_both_values_of_every_setup():
+    r = np.random.default_rng(3)
+    oracle, finite, empty = LotSizingOracle(), 0, 0
+    for _ in range(80):
+        req = _request(_block(r, int(r.integers(2, 6))), r)
+        if not oracle.supports(req):
+            continue
+        for j, ends in oracle.probe(req).items():
+            for v, low in enumerate(ends):
+                one = replace(req, lb=req.lb.copy(), ub=req.ub.copy())
+                if not req.lb[j] <= v <= req.ub[j]:
+                    assert low == math.inf
+                    continue
+                one.lb[j] = one.ub[j] = v
+                ref = _reference(one)
+                if ref.status == 2:
+                    assert low == math.inf
+                    empty += 1
+                    continue
+                best = req.value(np.round(ref.x))
+                assert best - 1e-9 <= low + 1e-9 and low <= best
+                finite += 1
+    assert finite > 100 and empty > 20, (finite, empty)
+
+
+def _tight(seed, P=4, T=6):
+    """Capacitated lot sizing in which the capacity rows bind."""
+    r = np.random.default_rng(seed)
+    d, st = r.integers(5, 40, (P, T)).astype(float), r.integers(50, 300, P).astype(float)
+    h, need = r.integers(1, 5, P).astype(float), np.cumsum(d.sum(0)) / np.arange(1, T + 1)
+    cap = float(np.ceil(1.15 * need.max()))
+    m = dm.Model(f"clsp{seed}")
+    q = m.continuous("q", shape=(P, T), lb=0, ub=cap)
+    s = m.continuous("s", shape=(P, T), lb=0, ub=float(d.sum()))
+    y = m.binary("y", shape=(P, T))
+    for t in range(T):
+        m.subject_to(dm.sum(q[:, t]) <= cap, name=f"cap_{t}")
+        for p in range(P):
+            m.subject_to((s[p, t - 1] if t else 0) + q[p, t] - s[p, t] == d[p, t])
+            m.subject_to(q[p, t] <= cap * y[p, t])
+    m.minimize(sum(st[p] * y[p, t] + h[p] * s[p, t] for p in range(P) for t in range(T)))
+    return m
+
+
+def test_fixing_setups_keeps_the_optimum():
+    fixed = 0
+    for seed in range(4):
+        got = [solve_dantzig_wolfe(_tight(seed), time_limit=60, probing=on) for on in (False, True)]
+        assert all(q.gap_certified for q in got)
+        assert got[1].objective == pytest.approx(got[0].objective, rel=2e-4)
+        assert got[0].solver_stats["dantzig_wolfe"]["fixings"] == 0
+        fixed += got[1].solver_stats["dantzig_wolfe"]["fixings"]
+    assert fixed > 20

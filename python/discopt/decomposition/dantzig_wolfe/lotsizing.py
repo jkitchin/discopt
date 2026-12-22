@@ -218,10 +218,7 @@ class LotSizingOracle:
         B = [int(min(b, max(0, h - low + d))) for b, h, low, d in zip(B, H, [0, *L[:-1]], D)]
         return _Grid(scale, D, [int(v) for v in L], [int(v) for v in H], [int(a) for a in A], B)
 
-    def solve(self, request: PricingRequest) -> PricingResult:
-        """The recursion (in Rust), and its plan as a block point."""
-        from discopt._rust import price_lot_sizing_py
-
+    def _periods(self, request: PricingRequest) -> tuple[list[_Period], _Grid, list[tuple]]:
         ps = self._form(request.block)
         assert ps is not None
         hit = self._last  # one read: blocks may be priced in several threads
@@ -239,19 +236,13 @@ class LotSizingOracle:
             periods.append(
                 (g.demand[t], g.lo[t], g.hi[t], g.least[t], g.most[t], *costs, idle, open_)
             )
-        got = price_lot_sizing_py(periods)
-        if got is None:
-            return PricingResult([], math.inf, oracle=self.name)
-        best, plan = got
-        x = np.zeros(request.block.n)
-        for p, (made, level) in zip(ps, plan):
-            if p.stock >= 0:
-                x[p.stock] = level * unit
-            if made >= 0:
-                x[p.make] = made * unit
-                if p.setup >= 0:
-                    x[p.setup] = 1.0
-        # Per period a handful of rounded operations on terms no larger than these.
+        return ps, g, periods
+
+    @staticmethod
+    def _loss(ps: list[_Period], g: _Grid, request: PricingRequest) -> float:
+        """Rounding of the recursion: per period a handful of operations on terms no larger
+        than these."""
+        d, unit = request.d, 1.0 / g.scale
         top = np.maximum(np.abs(request.lb), np.minimum(np.abs(request.ub), INF))
         for t, p in enumerate(ps):
             span = max(abs(g.lo[t]), abs(g.hi[t]), g.most[t]) * unit
@@ -260,8 +251,38 @@ class LotSizingOracle:
                     top[j] = min(top[j], span)
         reach = 1.0 + max(max(abs(a), abs(b)) for a, b in zip(g.lo, g.hi)) * unit
         mag = float(np.abs(d) @ top) + reach * float(np.sum(np.abs(d)))
-        loss = 16.0 * (len(ps) + 2) * _EPS * mag
-        return PricingResult([x], best - loss, oracle=self.name)
+        return 16.0 * (len(ps) + 2) * _EPS * mag
+
+    def solve(self, request: PricingRequest) -> PricingResult:
+        """The recursion (in Rust), and its plan as a block point."""
+        from discopt._rust import price_lot_sizing_py
+
+        ps, g, periods = self._periods(request)
+        got = price_lot_sizing_py(periods)
+        if got is None:
+            return PricingResult([], math.inf, oracle=self.name)
+        best, plan = got
+        x, unit = np.zeros(request.block.n), 1.0 / g.scale
+        for p, (made, level) in zip(ps, plan):
+            if p.stock >= 0:
+                x[p.stock] = level * unit
+            if made >= 0:
+                x[p.make] = made * unit
+                if p.setup >= 0:
+                    x[p.setup] = 1.0
+        return PricingResult([x], best - self._loss(ps, g, request), oracle=self.name)
+
+    def probe(self, request: PricingRequest) -> dict[int, tuple[float, float]]:
+        """The minimum with each setup off and on."""
+        from discopt._rust import probe_lot_sizing_py
+
+        ps, g, periods = self._periods(request)
+        loss = 2.0 * self._loss(ps, g, request)  # two passes
+        return {
+            p.setup: (idle - loss, made - loss)
+            for p, (idle, made) in zip(ps, probe_lot_sizing_py(periods))
+            if p.setup >= 0
+        }
 
     @staticmethod
     def _choices(p: _Period, req: PricingRequest, least: int) -> tuple[bool, bool]:

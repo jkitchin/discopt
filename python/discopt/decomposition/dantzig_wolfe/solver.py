@@ -61,6 +61,7 @@ from discopt.decomposition.dantzig_wolfe.pricing import (
     PricingResult,
     block_functions,
 )
+from discopt.decomposition.dantzig_wolfe.probing import fix_binaries
 from discopt.decomposition.dantzig_wolfe.problem import (
     INF,
     Block,
@@ -117,6 +118,7 @@ class DantzigWolfeStats:
     oracle_cuts: int = 0
     rank1_cuts: int = 0
     enumerations: int = 0
+    fixings: int = 0
     root_bound: float | None = None
     root_bound_before_cuts: float | None = None
     root_seconds: float = 0.0
@@ -213,6 +215,12 @@ class BranchPriceAndCut:
     def _column_cost(self, g: int, x: np.ndarray) -> float:
         blk = self.ref.classes[g].block
         return float(blk.c @ x) + self.fns.nonlinear_cost(blk, x)
+
+    def best_prices(self, node: Node, master, sol) -> np.ndarray:
+        """The prices of the best bound at ``node``."""
+        keys = [*range(master.m0), *(id(r) for r in master.extra)]
+        y = np.array([node.center.get(k, 0.0) for k in keys]) if node.center else sol.y
+        return self._repair(node, master, bd.clip_duals(y, master.sense))
 
     def _round(self, bound: float) -> float:
         if self.step > 0:
@@ -1092,6 +1100,8 @@ class BranchPriceAndCut:
                 status = "time_limit"
                 break
             listing.at_node(node, master, sol)
+            if cfg.probing and not self._prunable(node.bound):
+                self.stats.fixings += fix_binaries(self, node, master, sol)
             if self._prunable(node.bound):
                 self.closed = min(self.closed, node.bound)
                 continue
