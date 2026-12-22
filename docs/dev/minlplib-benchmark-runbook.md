@@ -155,3 +155,15 @@ On 2026-12-13 this turned a "+9" (13 in, 4 out) into 1 gained and 0 lost.
 - Keep `results.jsonl`, logs and analyze output out of the repo (CLAUDE.md,
   "Do not add run data to the repo"). Put the numbers and the commands in
   the plan or the PR.
+
+## Per-instance settings: is there anything to learn?
+
+`discopt_benchmarks/scripts/config_headroom.py` uses the same driver to measure how much
+a per-instance settings recommender (random forest, GNN, ...) could gain at most over the
+best single configuration. Run it before building one. `select` draws a family-balanced
+sample, `run --dry-run` prints the configurations and the cost, `run` appends and resumes,
+and `analyze` prints the headroom with a 95% interval and a GO / STOP / INCONCLUSIVE
+verdict. Its docstring explains why each configuration runs twice.
+
+Read the `changed search` column first: a configuration at 0 never reached the solver's
+route on the sampled instances, so its row says nothing about the setting.
