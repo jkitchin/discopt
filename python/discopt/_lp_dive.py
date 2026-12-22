@@ -198,9 +198,8 @@ def lp_engine_arg():
 
 class _RustLp:
     """``min c x  s.t.  row_lo <= A x <= row_hi,  col_lo <= x <= col_hi`` in the
-    standard form of ``discopt._rust.solve_lp_warm_csc_py`` (#2676): one logical
-    column per row (:mod:`discopt._relax.std_form`), row ``r``'s logical is column
-    ``n + r``.
+    standard form of ``discopt._rust.PersistentLp`` (#2676): one logical column per
+    row (:mod:`discopt._relax.std_form`), row ``r``'s logical is column ``n + r``.
 
     A row with a finite upper side is ``a x + s = row_hi`` with ``s`` in
     ``[0, row_hi - row_lo]`` (a ranged or ``<=`` row); one with only a lower side is
@@ -213,6 +212,8 @@ class _RustLp:
         m, n = A_csc.shape
         row_lo = np.asarray(row_lo, dtype=np.float64)
         row_hi = np.asarray(row_hi, dtype=np.float64)
+        #: The LP as stated, for :func:`_reduce_for_obbt`.
+        self.stated = (A_csc, row_lo, row_hi, col_lo, col_hi)
         has_hi = row_hi < _INF
         has_lo = row_lo > -_INF
         coef = np.where(has_hi | ~has_lo, 1.0, -1.0)
@@ -236,50 +237,77 @@ class _RustLp:
         self.hi = np.ascontiguousarray(np.concatenate((col_hi, s_hi)), dtype=np.float64)
         self.c = np.asarray(c, dtype=np.float64)
 
-    def solve(self, basis, time_limit_s: float, c: Optional[np.ndarray] = None):
+    def open(self):
+        """A new ``PersistentLp`` over this LP (one per thread: a solve mutates it)."""
+        from discopt._rust import PersistentLp
+
+        return PersistentLp(
+            self.m, self.n + self.m, self.indptr, self.indices, self.data, self.b, self.lo, self.hi
+        )
+
+    def solve(self, basis, time_limit_s: float):
         """``(status, x, obj, basis)``: ``status`` ``"optimal"``, ``"infeasible"`` or
         the engine's other status (``iter_limit`` at the time limit, ``numerical``,
         ``unbounded``); ``x`` (structural columns) and ``basis`` only at
         ``"optimal"``. ``basis`` is a ``(col_status, basic_vars)`` pair of this LP's
-        shape, else ignored (a cold solve). ``c`` replaces the objective."""
-        from discopt._rust import solve_lp_warm_csc_py
-
+        shape, else ignored (a cold solve)."""
         if self.empty:
             return "infeasible", None, None, None
-        n, m = self.n, self.m
-        cs0 = bv0 = None
-        if basis is not None and basis[0].size == n + m and basis[1].size == m:
-            cs0, bv0 = basis
-        cost = self.c if c is None else np.asarray(c, dtype=np.float64)
-        c_std = np.ascontiguousarray(np.concatenate((cost, np.zeros(m))), dtype=np.float64)
-        st, x, obj, _it, cs, bv, _dual, _ray = solve_lp_warm_csc_py(
-            c_std,
-            m,
-            n + m,
-            self.indptr,
-            self.indices,
-            self.data,
-            self.b,
-            self.lo,
-            self.hi,
-            cs0,
-            bv0,
-            1e-9,
-            100_000,
-            max(0.0, float(time_limit_s)),
-            False,
-            # A solve with no start basis by the dual simplex from the slack basis
-            # (with the LP presolve), as the MILP engine's LPs are. Measured on the
-            # gastrans582_warm15 root node LP (15311 x 5243): 0.20 s, against 3.18 s
-            # by the default cold route, which made every root LP overrun the 2 s
-            # node cap (HiGHS: 0.09 s). Ignored when a start basis is given.
-            True,
+        p = self.open()
+        if basis is not None:
+            p.set_basis(*basis)
+        st, x, obj, _ = p.solve(
+            np.concatenate((self.c, np.zeros(self.m))), max(0.0, float(time_limit_s))
         )
         if st != "optimal":
             return st, None, None, None
-        bv = np.asarray(bv, dtype=np.int64)
-        out_basis = (np.asarray(cs, dtype=np.int8), bv) if bv.size == m else None
-        return "optimal", np.asarray(x, dtype=np.float64)[:n], float(obj), out_basis
+        return "optimal", x[: self.n], float(obj), p.basis()
+
+
+class _HighsProbe:
+    """One thread's HiGHS model of an OBBT round: the LP re-solved for each cost."""
+
+    def __init__(self, hs, lp) -> None:
+        self.hs = hs
+        self.h = _new_highs(hs)
+        self.h.passModel(lp)
+        self.idx = np.arange(int(lp.num_col_), dtype=np.int32)
+
+    def minimize(self, cost: np.ndarray, left: float):
+        """``(status, objective, x)``: ``"optimal"``, ``"infeasible"`` or ``"other"``."""
+        hs, h = self.hs, self.h
+        h.changeColsCost(self.idx.size, self.idx, cost)
+        # Offset from the accumulated run time (see ``_NodeLP.solve``): with
+        # ``time_limit = left`` every probe after this thread's total passed
+        # ``left`` ended at once and was skipped.
+        h.setOptionValue("time_limit", h.getRunTime() + float(left))
+        run_highs(h)  # #2766
+        st = h.getModelStatus()
+        if st == hs.HighsModelStatus.kInfeasible:
+            return "infeasible", None, None
+        if st != hs.HighsModelStatus.kOptimal:
+            return "other", None, None
+        x = np.asarray(h.getSolution().col_value)
+        return "optimal", h.getInfo().objective_function_value, x
+
+
+class _RustProbe:
+    """:class:`_HighsProbe` on the Rust engine: a ``PersistentLp`` keeps the scaled
+    matrix, the basis and its factorization from one cost to the next (#2676)."""
+
+    def __init__(self, rlp: _RustLp) -> None:
+        self.n = rlp.n
+        self.p = None if rlp.empty else rlp.open()
+        self.c = np.zeros(rlp.n + rlp.m)
+
+    def minimize(self, cost: np.ndarray, left: float):
+        if self.p is None:
+            return "infeasible", None, None
+        self.c[: self.n] = cost
+        st, x, obj, _ = self.p.solve(self.c, float(left))
+        if st == "optimal":
+            return st, float(obj), x[: self.n]
+        return ("infeasible" if st == "infeasible" else "other"), None, None
 
 
 class _NodeLP:
@@ -965,12 +993,8 @@ def _obbt_presolve_enabled() -> bool:
     return strict_flag("DISCOPT_LP_DIVE_OBBT_PRESOLVE")
 
 
-def _reduce_for_obbt(lp, hs, deadline: float, stats: dict):
-    """The primal presolve of the HiGHS LP ``lp``, or ``None`` (the caller probes the
-    LP as it is) when it finds the LP empty or runs past a quarter of what is left."""
-    from discopt._lp_primal_presolve import presolve
-
-    t = time.perf_counter()
+def _highs_stated(lp, hs):
+    """``(A, row_lo, row_hi, col_lo, col_hi)`` of a HiGHS LP, ``inf`` for infinity."""
     inf = hs.kHighsInf
     n, m = int(lp.num_col_), int(lp.num_row_)
     parts = (
@@ -983,20 +1007,27 @@ def _reduce_for_obbt(lp, hs, deadline: float, stats: dict):
         A = _sp.csr_matrix(parts, shape=(m, n))
     else:
         A = _sp.csc_matrix(parts, shape=(m, n))
-
-    def _side(v):
-        v = np.asarray(v, dtype=np.float64)
-        return np.where(v <= -inf, -np.inf, np.where(v >= inf, np.inf, v))
-
-    budget = time.perf_counter() + 0.25 * max(0.0, deadline - time.perf_counter())
-    red = presolve(
-        A,
-        _side(lp.row_lower_),
-        _side(lp.row_upper_),
-        _side(lp.col_lower_),
-        _side(lp.col_upper_),
-        deadline=budget,
+    return A, *(
+        _open_sides(v, inf) for v in (lp.row_lower_, lp.row_upper_, lp.col_lower_, lp.col_upper_)
     )
+
+
+def _open_sides(v, inf: float) -> np.ndarray:
+    """``v`` with every entry at or past ``inf`` in magnitude infinite."""
+    v = np.asarray(v, dtype=np.float64)
+    return np.where(v <= -inf, -np.inf, np.where(v >= inf, np.inf, v))
+
+
+def _reduce_for_obbt(stated, deadline: float, stats: dict):
+    """The primal presolve of the LP ``stated`` (``(A, row_lo, row_hi, col_lo,
+    col_hi)``), or ``None`` (the caller probes the LP as it is) when it finds the LP
+    empty or runs past a quarter of what is left."""
+    from discopt._lp_primal_presolve import presolve
+
+    t = time.perf_counter()
+    budget = time.perf_counter() + 0.25 * max(0.0, deadline - time.perf_counter())
+    A, row_lo, row_hi, col_lo, col_hi = stated
+    red = presolve(A, row_lo, row_hi, col_lo, col_hi, deadline=budget)
     stats["obbt_presolve_s"] = round(time.perf_counter() - t, 3)
     if red is None:
         stats["obbt_presolve_declined"] = 1
@@ -1013,25 +1044,31 @@ def _obbt_round_reduced(
 
     Every probed original column ``j`` is ``a[j] * xr[k[j]] + b[j]``: its minimum and
     maximum are those of reduced column ``k[j]``, mapped. The probes run over the
-    distinct reduced columns, split statically over ``threads`` HiGHS models, with the
+    distinct reduced columns, split statically over ``threads`` LP models (HiGHS, or
+    the Rust engine's when ``hs`` is ``None``), with the
     greedy order and the filtering of :func:`obbt_round` in reduced space; a reduced
     column's own bounds (implied by the LP) stand where no probe ran.
     """
     Ar = red.A
     nr = int(Ar.shape[1])
-    inf = hs.kHighsInf
-    lp = hs.HighsLp()
-    lp.num_col_ = nr
-    lp.num_row_ = int(Ar.shape[0])
-    lp.col_cost_ = np.zeros(nr)
-    lp.col_lower_ = np.where(np.isfinite(red.col_lo), red.col_lo, -inf)
-    lp.col_upper_ = np.where(np.isfinite(red.col_hi), red.col_hi, inf)
-    lp.row_lower_ = np.where(np.isfinite(red.row_lo), red.row_lo, -inf)
-    lp.row_upper_ = np.where(np.isfinite(red.row_hi), red.row_hi, inf)
-    lp.a_matrix_.format_ = hs.MatrixFormat.kColwise
-    lp.a_matrix_.start_ = Ar.indptr.astype(np.int32)
-    lp.a_matrix_.index_ = Ar.indices.astype(np.int32)
-    lp.a_matrix_.value_ = Ar.data
+    if hs is None:
+        rlp = _RustLp(
+            _sp.csc_matrix(Ar), red.row_lo, red.row_hi, np.zeros(nr), red.col_lo, red.col_hi
+        )
+    else:
+        inf = hs.kHighsInf
+        lp = hs.HighsLp()
+        lp.num_col_ = nr
+        lp.num_row_ = int(Ar.shape[0])
+        lp.col_cost_ = np.zeros(nr)
+        lp.col_lower_ = np.where(np.isfinite(red.col_lo), red.col_lo, -inf)
+        lp.col_upper_ = np.where(np.isfinite(red.col_hi), red.col_hi, inf)
+        lp.row_lower_ = np.where(np.isfinite(red.row_lo), red.row_lo, -inf)
+        lp.row_upper_ = np.where(np.isfinite(red.row_hi), red.row_hi, inf)
+        lp.a_matrix_.format_ = hs.MatrixFormat.kColwise
+        lp.a_matrix_.start_ = Ar.indptr.astype(np.int32)
+        lp.a_matrix_.index_ = Ar.indices.astype(np.int32)
+        lp.a_matrix_.value_ = Ar.data
     cols = np.asarray(cols, dtype=np.int64)
     kj = red.k[cols]
     ks = np.unique(kj[kj >= 0])
@@ -1040,11 +1077,9 @@ def _obbt_round_reduced(
     infeasible = [False]
     counts = [0] * threads
     unsolved = [0] * threads
-    idx = np.arange(nr, dtype=np.int32)
 
     def work(t: int) -> None:
-        h = _new_highs(hs)
-        h.passModel(lp)
+        probe = _RustProbe(rlp) if hs is None else _HighsProbe(hs, lp)
         mine = ks[t::threads]
         todo = np.ones((2, mine.size), dtype=bool)
         cost = np.zeros(nr)
@@ -1070,23 +1105,20 @@ def _obbt_round_reduced(
                 return
             cost[:] = 0.0
             cost[k] = sense
-            h.changeColsCost(nr, idx, cost)
-            h.setOptionValue("time_limit", h.getRunTime() + float(left))
-            run_highs(h)  # #2766
+            st, obj, xs = probe.minimize(cost, left)
             counts[t] += 1
-            st = h.getModelStatus()
-            if st == hs.HighsModelStatus.kInfeasible:
+            if st == "infeasible":
                 infeasible[0] = True
                 return
-            if st != hs.HighsModelStatus.kOptimal:
+            if st != "optimal":
                 unsolved[t] += 1
                 continue
-            v = sense * h.getInfo().objective_function_value
+            x = xs
+            v = sense * obj
             if sense > 0:
                 rlo[k] = max(rlo[k], v)
             else:
                 rhi[k] = min(rhi[k], v)
-            x = np.asarray(h.getSolution().col_value)
             xm = x[mine]
             todo[0] &= ~(xm <= rlo[mine] + 1e-9)
             todo[1] &= ~(xm >= rhi[mine] - 1e-9)
@@ -1148,35 +1180,30 @@ def obbt_round(
 
     Columns are split statically (``cols[k::threads]``), each thread on its own LP
     model, and each thread filters only by its own LP points, so the result does not
-    depend on thread timing, only on how far each thread got by ``deadline``. On the
-    Rust engine (#2676) each thread warm-starts every probe from its own last optimal
-    basis, as a HiGHS model does from its own.
+    depend on thread timing, only on how far each thread got by ``deadline``.
     """
     hs = node_lp.highspy
     if hs is None:
         rlp = node_lp.rust_lp(lb, ub)
-        lp, N = None, rlp.n
+        N = rlp.n
     else:
         lp, N = node_lp.lp(lb, ub)
-        if _obbt_presolve_enabled():
-            red = _reduce_for_obbt(lp, hs, deadline, stats)
-            if red is not None:
-                return _obbt_round_reduced(hs, red, lb, ub, cols, deadline, threads, stats, stop)
+    if _obbt_presolve_enabled():
+        stated = rlp.stated if hs is None else _highs_stated(lp, hs)
+        red = _reduce_for_obbt(stated, deadline, stats)
+        if red is not None:
+            return _obbt_round_reduced(hs, red, lb, ub, cols, deadline, threads, stats, stop)
     nl, nu = lb.copy(), ub.copy()
     infeasible = [False]
     counts = [0] * threads
     unsolved = [0] * threads
 
     def work(k: int) -> None:
-        if hs is None:
-            return _work_rust(k)
-        h = _new_highs(hs)
-        h.passModel(lp)
+        probe = _RustProbe(rlp) if hs is None else _HighsProbe(hs, lp)
         mine = np.asarray(cols[k::threads], dtype=np.int64)
         # Open bounds of this thread's columns: [0] the lower, [1] the upper.
         todo = np.ones((2, mine.size), dtype=bool)
         cost = np.zeros(N)
-        idx = np.arange(N, dtype=np.int32)
         x: Optional[np.ndarray] = None
         while todo.any():
             if infeasible[0] or (stop is not None and stop.is_set()):
@@ -1201,61 +1228,7 @@ def obbt_round(
                 return
             cost[:] = 0.0
             cost[j] = sense
-            h.changeColsCost(N, idx, cost)
-            # Offset from the accumulated run time (see ``_NodeLP.solve``): with
-            # ``time_limit = left`` every probe after this thread's total passed
-            # ``left`` ended at once and was skipped.
-            h.setOptionValue("time_limit", h.getRunTime() + float(left))
-            run_highs(h)  # #2766
-            counts[k] += 1
-            st = h.getModelStatus()
-            if st == hs.HighsModelStatus.kInfeasible:
-                infeasible[0] = True
-                return
-            if st != hs.HighsModelStatus.kOptimal:
-                unsolved[k] += 1
-                continue
-            v = sense * h.getInfo().objective_function_value
-            pad = _OBBT_MARGIN * (1.0 + abs(v))
-            if sense > 0:
-                nl[j] = max(nl[j], v - pad)
-            else:
-                nu[j] = min(nu[j], v + pad)
-            # Filtering: a column at its bound in this LP point cannot move
-            # that bound further.
-            x = np.asarray(h.getSolution().col_value)[: lb.size]
-            xm = x[mine]
-            todo[0] &= ~(xm <= nl[mine] + 1e-9)
-            todo[1] &= ~(xm >= nu[mine] - 1e-9)
-
-    def _work_rust(k: int) -> None:
-        """:func:`work` on the Rust engine: the same greedy order, filtering and
-        padding; the probe's cost is passed per solve and its basis carried."""
-        mine = np.asarray(cols[k::threads], dtype=np.int64)
-        todo = np.ones((2, mine.size), dtype=bool)
-        cost = np.zeros(N)
-        basis = None
-        x: Optional[np.ndarray] = None
-        while todo.any():
-            if infeasible[0] or (stop is not None and stop.is_set()):
-                return
-            if x is None:
-                side, pos = np.argwhere(todo)[0]
-            else:
-                xm = x[mine]
-                w = np.maximum(nu[mine] - nl[mine], 1e-9)
-                d = np.stack(((xm - nl[mine]) / w, (nu[mine] - xm) / w))
-                d[~todo] = np.inf
-                side, pos = np.unravel_index(int(np.argmin(d)), d.shape)
-            todo[side, pos] = False
-            j = int(mine[pos])
-            sense = 1.0 if side == 0 else -1.0
-            left = deadline - time.perf_counter()
-            if left <= 0.0:
-                return
-            cost[:] = 0.0
-            cost[j] = sense
-            st, xs, obj, b2 = rlp.solve(basis, left, c=cost)
+            st, obj, xs = probe.minimize(cost, left)
             counts[k] += 1
             if st == "infeasible":
                 infeasible[0] = True
@@ -1263,13 +1236,14 @@ def obbt_round(
             if st != "optimal":
                 unsolved[k] += 1
                 continue
-            basis = b2
             v = sense * obj
             pad = _OBBT_MARGIN * (1.0 + abs(v))
             if sense > 0:
                 nl[j] = max(nl[j], v - pad)
             else:
                 nu[j] = min(nu[j], v + pad)
+            # Filtering: a column at its bound in this LP point cannot move
+            # that bound further.
             x = xs[: lb.size]
             xm = x[mine]
             todo[0] &= ~(xm <= nl[mine] + 1e-9)

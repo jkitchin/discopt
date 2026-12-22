@@ -84,6 +84,16 @@ impl ScaledProblem {
         }
     }
 
+    /// Replace the objective (length `n`). The equilibration depends on the matrix
+    /// alone, so it is kept.
+    pub fn set_c(&mut self, c: &[f64]) {
+        assert_eq!(c.len(), self.n, "ScaledProblem::set_c: wrong length");
+        self.c.copy_from_slice(c);
+        if let Some(s) = &self.scaling {
+            self.c_s = s.scale_c(c);
+        }
+    }
+
     /// The equilibration, or `None` when solves run on the original data.
     pub fn scaling(&self) -> Option<&Scaling> {
         self.scaling.as_ref()

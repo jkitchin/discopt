@@ -2639,6 +2639,43 @@ pub fn solve_lp_warm_scaled_csc(
     }
 }
 
+/// The warm routes of [`solve_lp_warm_scaled_csc`] without its cold fallback: the dual
+/// from `start`, dual phase 1 when `start` is dual infeasible, or primal phase 2 when it
+/// is primal feasible; `None` when `start` serves none of them (#2676). For a caller
+/// with a cold route of its own ([`super::persistent`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_lp_warm_or_none(
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    start: &Basis,
+    opts: &SimplexOptions,
+) -> Option<LpSolve> {
+    let lp = LpView {
+        a: &[],
+        m,
+        n,
+        c,
+        l,
+        u,
+    };
+    match PreparedDual::prepare_classified(&lp, start, opts, sp) {
+        Prep::Ready(p) => Some(warm_dual_armed(&p, sp, m, n, c, l, u, b, start, opts)),
+        Prep::DualInfeasible(raw) => opts
+            .dual_phase1
+            .then(|| dual_infeasible_start(&raw, sp, m, n, c, l, u, b, opts))
+            .flatten()
+            .or_else(|| {
+                super::primal::solve_lp_cols_warm_only(sp.clone(), m, n, c, l, u, b, start, opts)
+            }),
+        Prep::Refused => None,
+    }
+}
+
 /// The first nonbasic, non-fixed, non-free column of a warm-start basis that sits
 /// on an INFINITE side of its box (`AT_UPPER` with `u = +inf`, or `AT_LOWER` with
 /// `l = -inf` while `u` is finite), or `None` (#1510).

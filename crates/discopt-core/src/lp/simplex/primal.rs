@@ -21,6 +21,8 @@
 // range loop is clearer than zipping multiple slices.
 #![allow(clippy::needless_range_loop)]
 
+use std::borrow::Cow;
+
 use super::linsolve::{node_feral_lu, FeralLU, LinearSolver};
 use super::scaling::{ScaledLp, Scaling};
 use super::sparse::SparseCols;
@@ -2186,11 +2188,11 @@ impl RowCopy {
     }
 }
 
-struct Simplex<'a> {
+pub(super) struct Simplex<'a> {
     cols: SparseCols, // CSC of the constraint matrix; the sole matrix view (pricing,
     // residual, audit all go through it — no dense `m×n` copy is kept)
-    b: &'a [f64], // length m
-    c: &'a [f64], // length n
+    b: Cow<'a, [f64]>, // length m
+    c: Cow<'a, [f64]>, // length n
     m: usize,
     n: usize,  // real columns
     na: usize, // n + m (with artificials appended)
@@ -2249,6 +2251,11 @@ struct Simplex<'a> {
     /// 212 iterations — an instrument that measured nothing and was believed
     /// (CLAUDE.md §6). Purely observational: nothing reads it back.
     total_pivots: usize,
+    /// Set for a solver kept between solves ([`Self::resolve`], #2676): `Some(k)` is the
+    /// number of updates the factorization already holds when a loop starts, so the
+    /// refactorization triggers count across solves. `None` (every one-shot solve):
+    /// each loop starts its count at 0, as before.
+    live_updates: Option<usize>,
 }
 
 impl<'a> Simplex<'a> {
@@ -2274,8 +2281,8 @@ impl<'a> Simplex<'a> {
         m: usize,
         n: usize,
         c: &'a [f64],
-        l: &'a [f64],
-        u: &'a [f64],
+        l: &[f64],
+        u: &[f64],
         b: &'a [f64],
         opts: &SimplexOptions,
     ) -> Self {
@@ -2287,8 +2294,8 @@ impl<'a> Simplex<'a> {
         // Artificials: bounds set per phase (Phase 1 [0,inf], Phase 2 [0,0]).
         Self {
             cols,
-            b,
-            c,
+            b: Cow::Borrowed(b),
+            c: Cow::Borrowed(c),
             m,
             n,
             na,
@@ -2309,6 +2316,7 @@ impl<'a> Simplex<'a> {
             last_xb: Vec::new(),
             xb_refresh: xb_refresh_cadence(),
             total_pivots: 0,
+            live_updates: None,
         }
     }
 
@@ -2747,7 +2755,7 @@ impl<'a> Simplex<'a> {
             self.ub[self.n + i] = 0.0; // fix artificials at 0
         }
         let mut cost2 = vec![0.0; self.na];
-        cost2[..self.n].copy_from_slice(self.c);
+        cost2[..self.n].copy_from_slice(&self.c);
         let st = match self.simplex_loop(&cost2, &art_sign, false) {
             Ok(()) => LpStatus::Optimal,
             Err(s) => s,
@@ -3250,7 +3258,7 @@ impl<'a> Simplex<'a> {
     /// [`farkas_ray_certifies_cols`], considering only the `n` real columns (the
     /// artificials are not part of the LP whose emptiness is claimed).
     fn farkas_ray_certifies(&self, y: &[f64]) -> bool {
-        farkas_ray_certifies_cols(y, &self.cols, self.n, self.m, self.b, &self.lb, &self.ub)
+        farkas_ray_certifies_cols(y, &self.cols, self.n, self.m, &self.b, &self.lb, &self.ub)
     }
 
     /// #2225: an `Infeasible` solve whose ray the exact rung certified exports that
@@ -3272,6 +3280,63 @@ impl<'a> Simplex<'a> {
     /// phase 1 is left entirely to the cold fallback, so the result is always the
     /// true LP optimum (or the cold path's verdict).
     fn run_warm(mut self, start: &Basis) -> Result<LpSolve, SparseCols> {
+        if !self.install_warm(start) {
+            return Err(self.cols);
+        }
+        // Warm basis is nonsingular + primal-feasible → primal phase 2 only.
+        Ok(self.phase_two())
+    }
+
+    /// A solver that outlives one solve (#2676): it owns its data, holds `start`
+    /// factorized, and each [`Self::resolve`] continues from the basis and the factor the
+    /// previous one ended on. `None` when `start` is not a nonsingular primal-feasible
+    /// basis of this LP ([`Self::install_warm`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_live(
+        cols: SparseCols,
+        m: usize,
+        n: usize,
+        l: &[f64],
+        u: &[f64],
+        b: &[f64],
+        start: &Basis,
+        opts: &SimplexOptions,
+    ) -> Option<Simplex<'static>> {
+        let mut s = Simplex::<'static>::new_from_cols(cols, m, n, &[], l, u, &[], opts);
+        s.b = Cow::Owned(b.to_vec());
+        s.c = Cow::Owned(vec![0.0; n]);
+        s.live_updates = Some(0);
+        s.install_warm(start).then_some(s)
+    }
+
+    /// Primal phase 2 on costs `c` from the basis this live solver holds. A cost change
+    /// leaves the basis primal feasible, so nothing is re-marshalled, rescaled or
+    /// refactorized. The answer passes the same audits as any other solve's
+    /// ([`Self::assemble`]); after anything but `Optimal` the caller drops the solver.
+    pub(super) fn resolve(&mut self, c: &[f64], opts: &SimplexOptions) -> LpSolve {
+        debug_assert_eq!(c.len(), self.n);
+        self.c.to_mut().copy_from_slice(c);
+        self.deadline = opts.deadline;
+        self.max_iter = opts.max_iter;
+        self.total_pivots = 0;
+        self.phase_two()
+    }
+
+    /// Phase 2 on the true costs from the installed basis (artificials pinned at 0).
+    fn phase_two(&mut self) -> LpSolve {
+        let art_sign = vec![1.0; self.m];
+        let mut cost2 = vec![0.0; self.na];
+        cost2[..self.n].copy_from_slice(&self.c);
+        let st = match self.simplex_loop(&cost2, &art_sign, false) {
+            Ok(()) => LpStatus::Optimal,
+            Err(s) => s,
+        };
+        self.assemble(st, &art_sign)
+    }
+
+    /// Install `start` as this solver's basis: factorized, artificials pinned at 0.
+    /// `false` when it is malformed, singular or not primal feasible.
+    fn install_warm(&mut self, start: &Basis) -> bool {
         let (m, n) = (self.m, self.n);
         // Reject a malformed or non-structural warm basis → cold. A warm basic
         // column must be a real column (an artificial can never be inherited).
@@ -3279,7 +3344,7 @@ impl<'a> Simplex<'a> {
             || start.col_status.len() != n
             || start.basic_vars.iter().any(|&j| j >= n)
         {
-            return Err(self.cols);
+            return false;
         }
         // #1510: a nonbasic column on an infinite side of its box is not a vertex
         // of this LP (see `dual::nonbasic_at_infinite_bound`); the primal prices
@@ -3293,7 +3358,7 @@ impl<'a> Simplex<'a> {
         .is_some()
         {
             crate::profile::incr(crate::profile::Ctr::PrimalWarmRejectInfBound);
-            return Err(self.cols);
+            return false;
         }
         // Ingest nonbasic status for the real columns; pin every artificial to 0
         // (phase-2 config) and nonbasic.
@@ -3318,13 +3383,13 @@ impl<'a> Simplex<'a> {
         let art_sign = vec![1.0; m];
         // Nonsingular? A singular inherited basis → cold.
         if self.refactorize(&art_sign).is_err() {
-            return Err(self.cols);
+            return false;
         }
         // Primal-feasible? Compute x_B and check every basic value lies within its
         // column's bounds. If not, phase 1 is required — hand back to the cold path.
         let xb = match self.basic_values(&art_sign) {
             Ok(v) => v,
-            Err(()) => return Err(self.cols),
+            Err(()) => return false,
         };
         let ftol = 1e-7;
         let feasible = self.basis.iter().enumerate().all(|(slot, &j)| {
@@ -3335,19 +3400,12 @@ impl<'a> Simplex<'a> {
             if std::env::var("DISCOPT_T14_DBG").is_ok() {
                 eprintln!("T14 REJECT primal-infeasible");
             }
-            return Err(self.cols);
+            return false;
         }
         if std::env::var("DISCOPT_T14_DBG").is_ok() {
             eprintln!("T14 ACCEPT");
         }
-        // Warm basis is nonsingular + primal-feasible → primal phase 2 only.
-        let mut cost2 = vec![0.0; self.na];
-        cost2[..n].copy_from_slice(self.c);
-        let st = match self.simplex_loop(&cost2, &art_sign, false) {
-            Ok(()) => LpStatus::Optimal,
-            Err(s) => s,
-        };
-        Ok(self.assemble(st, &art_sign))
+        true
     }
 
     /// True when `d` is a certified primal unbounded ray for the LP as currently
@@ -3430,7 +3488,7 @@ impl<'a> Simplex<'a> {
                 cost,
                 &self.lb,
                 &self.ub,
-                self.b,
+                &self.b,
                 y,
                 obj,
                 floor,
@@ -3556,7 +3614,7 @@ impl<'a> Simplex<'a> {
         is_phase1: bool,
     ) -> Result<(), LpStatus> {
         let m = self.m;
-        let mut updates = 0usize;
+        let mut updates = self.live_updates.unwrap_or(0);
         let refac_interval = super::dual::refac_interval_default();
         let refac_clock = super::dual::refac_synthetic_clock();
         let mut stall = 0usize;
@@ -3774,6 +3832,9 @@ impl<'a> Simplex<'a> {
                     // (#956 T2'); profiling-gated, so production never clones.
                     if crate::profile::enabled() {
                         self.last_xb = xb.clone();
+                    }
+                    if let Some(k) = self.live_updates.as_mut() {
+                        *k = updates;
                     }
                     return Ok(()); // optimal
                 }
@@ -4339,7 +4400,7 @@ impl<'a> Simplex<'a> {
         Err(LpStatus::IterLimit)
     }
 
-    fn assemble(mut self, status: LpStatus, art_sign: &[f64]) -> LpSolve {
+    fn assemble(&mut self, status: LpStatus, art_sign: &[f64]) -> LpSolve {
         let xb = self
             .basic_values(art_sign)
             .unwrap_or_else(|_| vec![0.0; self.m]);
@@ -4365,10 +4426,10 @@ impl<'a> Simplex<'a> {
         // Either way a genuine Numerical flows to the caller as before (the warm
         // path's cold fallback, or the MILP driver decertifying the gap and branching).
         let audit = |slf: &Simplex, x: &[f64]| {
-            audit_feasibility(&slf.cols, slf.m, slf.n, slf.b, &slf.lb, &slf.ub, x)
+            audit_feasibility(&slf.cols, slf.m, slf.n, &slf.b, &slf.lb, &slf.ub, x)
         };
         let status = if status == LpStatus::Optimal {
-            match audit(&self, &x) {
+            match audit(self, &x) {
                 Feasibility::Ok => LpStatus::Optimal,
                 // Bound excursion: refinement can't help — downgrade directly.
                 Feasibility::Bounds => {
@@ -4392,7 +4453,7 @@ impl<'a> Simplex<'a> {
                             });
                         }
                         let fixed = match self.refined_basic_values(art_sign) {
-                            Some(xb_r) => audit(&self, &self.assemble_x(&xb_r)) == Feasibility::Ok,
+                            Some(xb_r) => audit(self, &self.assemble_x(&xb_r)) == Feasibility::Ok,
                             None => false,
                         };
                         crate::profile::incr(if fixed {
@@ -4409,7 +4470,7 @@ impl<'a> Simplex<'a> {
                     match self.refined_basic_values(art_sign) {
                         Some(xb_r) => {
                             let x_r = self.assemble_x(&xb_r);
-                            if audit(&self, &x_r) == Feasibility::Ok {
+                            if audit(self, &x_r) == Feasibility::Ok {
                                 crate::profile::incr(
                                     crate::profile::Ctr::RefinedRecoveryRescuesPrimal,
                                 );
