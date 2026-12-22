@@ -27560,7 +27560,7 @@ Four cores, `highspy` and SCIP installed, 2026-12-22. Scripts:
 |---|---:|---:|---:|
 | MINLPLib, `analyze_decomposition()` | 1609 | 1577 | 137 (8.5%) |
 | QPLIB, `analyze_decomposition()` | 453 | 432 | 18 (4.0%) |
-| MIPLIB 2017 benchmark set, `detect_dw_structures()` | 240 | @@MA@@ | @@MH@@ |
+| MIPLIB 2017 benchmark set, `detect_dw_structures()` | 240 | 216 | 134 (55.8%) |
 
 The advisor's coupling scan was cut short on 608 MINLPLib and 254 QPLIB files, so those two
 counts are lower bounds. MIPLIB replaces the MIPLIB-38 subset the issue names; it has a 45 s
