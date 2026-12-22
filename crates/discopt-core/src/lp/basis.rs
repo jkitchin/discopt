@@ -97,6 +97,24 @@ impl PartialEq for Basis {
 impl Eq for Basis {}
 
 impl Basis {
+    /// This basis without a carried factorization (`DseWeights::lu`); the DSE weights stay.
+    /// For a basis that is stored rather than solved from next (the MILP search's node
+    /// bases, #2700): HiGHS stores a node's basis, never its factor, and a factor on each
+    /// stored basis would keep up to one factorization per stored node alive.
+    pub fn without_lu(&self) -> Basis {
+        let mut b = self.clone();
+        if let Some(d) = b.dse.as_ref().filter(|d| d.lu.is_some()) {
+            b.dse = (!d.w.is_empty()).then(|| {
+                std::sync::Arc::new(DseWeights {
+                    key: d.key,
+                    w: d.w.clone(),
+                    lu: None,
+                })
+            });
+        }
+        b
+    }
+
     /// Build a basis from an explicit set of `basic` column indices over `n`
     /// variables, with every other column nonbasic at its lower bound. For a
     /// standard-form LP with one slack per row this gives the all-slack starting

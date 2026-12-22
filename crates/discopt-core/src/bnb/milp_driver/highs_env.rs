@@ -3251,11 +3251,17 @@ impl SearchEnv for HighsEnv<'_, '_> {
         self.dual_fresh = self.eval.dual_epoch != dual_epoch0;
         if node_basis_enabled() && self.dual_fresh {
             // `lp->storeBasis(); currnode.nodeBasis = lp->getStoredBasis()` after an
-            // optimal node LP.
+            // optimal node LP. The stored basis drops its carried factorization
+            // (`DISCOPT_HIGHS_LP_LU_CARRY`): HiGHS stores the basis only, and a factor
+            // on each of up to `NODE_BASIS_CAP` entries would stay alive all search.
             if let Some(b) = self.eval.basis.as_ref() {
                 self.node_bases.insert(
                     node.ident.id,
-                    (b.clone(), self.eval.basis_d.clone(), self.cut_rows_deleted),
+                    (
+                        b.without_lu(),
+                        self.eval.basis_d.clone(),
+                        self.cut_rows_deleted,
+                    ),
                 );
                 while self.node_bases.len() > NODE_BASIS_CAP {
                     self.node_bases.pop_first();

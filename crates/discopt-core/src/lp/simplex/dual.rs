@@ -9358,6 +9358,95 @@ mod tests {
         assert_eq!(hit_without, 0, "a stripped start found weights");
     }
 
+    /// `dual_lu_carry` (#2700): a carried factor brings its update count with it, so a
+    /// factor carried in at its refactorization limit is refactorized on the child's first
+    /// update, not run on past the limit, and the child's answer is the fresh-start one.
+    #[test]
+    fn lu_carry_seeds_the_update_count_2700() {
+        let _guard = crate::profile::test_guard();
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let mut carry = dse_test_base();
+        carry.dual_lu_carry = true;
+        let limit = refac_interval_default().max(SIMPLEX_UPDATE_LIMIT);
+        let (mut tried, mut refacs) = (0usize, 0u64);
+        for p in slack_basis_lps(60) {
+            let first = solve_slack_lp(&p, &carry);
+            if first.status != LpStatus::Optimal {
+                continue;
+            }
+            let Some(d) = first.basis.dse.as_ref() else {
+                continue;
+            };
+            let Some(clu) = d.lu.as_ref() else { continue };
+            // A stored node basis drops the factor and keeps the weights.
+            let stored = first.basis.without_lu();
+            assert!(stored
+                .dse
+                .as_ref()
+                .is_none_or(|e| e.lu.is_none() && e.w == d.w));
+            assert_eq!(stored.dse.is_some(), !d.w.is_empty());
+            // A bound change the parent's basis violates: halve the room of a structural
+            // above its lower bound, so the child must pivot.
+            let Some(j) = (0..p.n).find(|&j| first.x[j] > p.l[j] + 1e-3) else {
+                continue;
+            };
+            let mut u = p.u.clone();
+            u[j] = 0.5 * (p.l[j] + first.x[j]);
+            let child = |start: Basis| SlackBasisLp {
+                start,
+                sp: p.sp.clone(),
+                c: p.c.clone(),
+                l: p.l.clone(),
+                u: u.clone(),
+                b: p.b.clone(),
+                m: p.m,
+                n: p.n,
+            };
+            let mut seeded = first.basis.clone();
+            seeded.dse = Some(std::sync::Arc::new(crate::lp::basis::DseWeights {
+                key: d.key,
+                w: d.w.clone(),
+                lu: Some(crate::lp::basis::CarriedLu {
+                    updates: limit - 1,
+                    ..clu.clone()
+                }),
+            }));
+            let mut fresh = first.basis.clone();
+            fresh.dse = None;
+            reset();
+            set_enabled(true);
+            let hits0 = LU_CARRY_HITS.with(|h| h.get());
+            let r0 = counter(Ctr::DualRefactorizations);
+            let s = solve_slack_lp(&child(seeded), &carry);
+            let r1 = counter(Ctr::DualRefactorizations);
+            let hit = LU_CARRY_HITS.with(|h| h.get()) - hits0;
+            set_enabled(false);
+            let f = solve_slack_lp(&child(fresh), &carry);
+            assert_eq!(hit, 1, "the seeded factor was not reused");
+            assert_eq!(
+                s.status, f.status,
+                "seeded {:?} vs fresh {:?}",
+                s.status, f.status
+            );
+            if f.status == LpStatus::Optimal {
+                let tol = 1e-9 * (1.0 + f.obj.abs());
+                assert!(
+                    (s.obj - f.obj).abs() <= tol,
+                    "seeded {} vs fresh {}",
+                    s.obj,
+                    f.obj
+                );
+            }
+            if s.iters > 0 {
+                assert!(r1 > r0, "a factor carried at its limit was updated past it");
+                refacs += r1 - r0;
+                tried += 1;
+            }
+        }
+        assert!(tried >= 10, "only {tried} children pivoted");
+        assert!(refacs >= tried as u64);
+    }
+
     /// `DISCOPT_LP_DUAL_DSE=choose` (HiGHS's `choose` strategy, `dse_switch.rs`):
     ///
     /// - with HiGHS's thresholds, none of these small LPs (m <= 15) can switch (the cost
