@@ -35,10 +35,9 @@ def dantzig_wolfe_auto_enabled() -> bool:
     """``DISCOPT_DW_AUTO``: may the advisor *recommend* Dantzig-Wolfe? Default OFF.
 
     The candidate is always listed and ``decomposition="dantzig_wolfe"`` always works; the
-    flag only governs what ``decomposition="auto"`` picks. It is off because the corpus
-    panel in ``docs/dev/performance-plan.md`` (#2793) is cert-clean and not faster than the
-    default solve; a panel that is would flip it. Row in
-    ``docs/dev/flag-retirement-audit.md``.
+    flag only governs what ``decomposition="auto"`` picks. It is off because no corpus panel
+    has compared the two yet (#2793); one that is cert-clean and not harmful would flip it.
+    Row in ``docs/dev/flag-retirement-audit.md``.
     """
     return os.environ.get("DISCOPT_DW_AUTO", "0") == "1"
 

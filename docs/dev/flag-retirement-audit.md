@@ -1903,7 +1903,7 @@ later scan does not mistake them for unclassified gates.
 
 | flag | what | evidence | state |
 |---|---|---|---|
-| `DISCOPT_DW_AUTO` (`decomposition/advisor/selection.py` `dantzig_wolfe_auto_enabled`, read in `RuleBasedPolicy._pick`) | Lets `solve(decomposition="auto")` recommend the Dantzig-Wolfe branch-price-and-cut route. The candidate is always listed, `decomposition="dantzig_wolfe"` always works, and a solve without `decomposition=` never reads the flag. Every bound is a safe Lagrangian bound whatever the flag says. | PENDING_DW_AUTO_EVIDENCE | **Kept as a documented opt-out.** |
+| `DISCOPT_DW_AUTO` (`decomposition/advisor/selection.py` `dantzig_wolfe_auto_enabled`, read in `RuleBasedPolicy._pick`) | Lets `solve(decomposition="auto")` recommend the Dantzig-Wolfe branch-price-and-cut route. The candidate is always listed, `decomposition="dantzig_wolfe"` always works, and a solve without `decomposition=` never reads the flag. Every bound is a safe Lagrangian bound whatever the flag says. | No corpus panel has been run yet. | **Kept as a documented opt-out.** |
 
 ### Rows added 2026-12-22 (#2770: heuristics-first phase, undercover cover, rounding incumbent pool)
 
