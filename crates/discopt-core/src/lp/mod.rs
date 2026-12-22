@@ -22,4 +22,5 @@ pub mod gomory;
 pub mod hfactor;
 pub mod highs_cutgen;
 pub mod mir;
+pub(crate) mod roundoff;
 pub mod simplex;

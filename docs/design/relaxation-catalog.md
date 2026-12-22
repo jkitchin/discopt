@@ -250,7 +250,13 @@ dual bound**, not merely a feasible value. Two guards enforce this:
 - **GBD cuts (issue #2798).** `decomposition/benders/_lagrangian_bound.py` forms the
   Lagrangian cut and the objective floor in rational arithmetic, uses affine rows as written,
   and charges the evaluator's error in the nonlinear ones through `tangent_rounding.py`, so it
-  inherits that module's two limits above.
+  inherits that module's two limits above. A master slope is rounded towards the finite side
+  of its column; a column open on both sides with an inexact slope withholds the bound.
+- **Open sides in tangents.** `tangent_rounding.close_open_sides` replaces an open side by
+  the FBBT bound, so the unit distance above applies only where the rows imply none. On the
+  in-repo `.nl` corpus (181 instances classified) 19 have a convex nonlinear part on an open
+  side, and FBBT closes every such side on 17. The exceptions are `portfol_roundlot` (1 of 9
+  left) and `cvxnonsep_psig40r` (42 of 83). FBBT is skipped above 20,000 columns plus rows.
 
 **Practical rule:** the rigorous dual-bound paths are **LP** (default for relaxable
 nonlinearity), **α-BB**, and the **spatial B&B** that branches on them; the convex-NLP

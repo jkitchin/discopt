@@ -22,6 +22,7 @@ import pytest
 
 _TLS2 = Path(__file__).parent / "data" / "minlplib_nl" / "tls2.nl"
 _TLS2_OPT = 5.3  # minlplib.solu
+_FLAY02M = _TLS2.with_name("flay02m.nl")
 
 # The route under test is the convex single tree. Since #2487 ``tls2`` is solved as
 # its exact pure MILP by default (it has one); the documented opt-out keeps it here.
@@ -47,7 +48,7 @@ print("RESULT " + json.dumps(dict(
 """
 
 
-def _solve_tls2(flag: str | None, cut_lp_lazy: str | None = None) -> dict:
+def _solve_tls2(flag: str | None, cut_lp_lazy: str | None = None, instance: Path = _TLS2) -> dict:
     env = dict(
         os.environ,
         DISCOPT_PROFILE="1",
@@ -62,7 +63,7 @@ def _solve_tls2(flag: str | None, cut_lp_lazy: str | None = None) -> dict:
     if cut_lp_lazy is not None:
         env["DISCOPT_MILP_CUT_LP_LAZY"] = cut_lp_lazy
     p = subprocess.run(
-        [sys.executable, "-c", _PROBE, str(_TLS2)],
+        [sys.executable, "-c", _PROBE, str(instance)],
         env=env,
         capture_output=True,
         text=True,
@@ -94,10 +95,25 @@ def test_tls2_certifies_with_a_verified_point_every_arm(tls2_runs, flag):
 
 def test_heuristic_points_reach_the_separator_only_under_the_flag(tls2_runs):
     on, off = tls2_runs["1"], tls2_runs["0"]
-    # Section 6: the counters fired, and a heuristic point became the incumbent.
+    # Section 6: the counters fired.
     assert on["separated"] > 0
+    assert on["accepted"] <= on["separated"]
+    assert off["separated"] == 0 and off["accepted"] == 0
+
+
+def test_a_heuristic_point_becomes_the_incumbent_only_under_the_flag():
+    """Whether a separated point *wins* depends on the search path, so it is asked of an
+    instance whose path is stable. ``tls2`` accepted 2 of 10 until its unbounded columns
+    got implied bounds (#2803), which moved its cuts slightly: 0 of 8 since, same optimum.
+    ``flay02m`` has no unbounded column and accepts 1 of 3 before and after.
+    """
+    on = _solve_tls2("1", instance=_FLAY02M)
+    off = _solve_tls2("0", instance=_FLAY02M)
     assert 0 < on["accepted"] <= on["separated"]
     assert off["separated"] == 0 and off["accepted"] == 0
+    assert on["status"] == off["status"] == "optimal"
+    assert on["feas"] is True
+    assert on["obj"] == pytest.approx(off["obj"], abs=1e-4)
 
 
 def test_the_flag_is_on_by_default(tls2_runs):

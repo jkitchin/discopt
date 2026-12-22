@@ -405,7 +405,12 @@ def solve_gbd(
     A_m = np.array(A_m_rows) if A_m_rows else np.zeros((0, n_master))
     b_m = np.array(b_m_rows) if b_m_rows else np.zeros(0)
 
-    master_bounds = [(float(lb_all[i]), float(ub_all[i])) for i in mcols]
+    # A declared-open side is closed by the bound the rows imply, if any: every feasible
+    # point is inside, and an unbounded master may have no optimum to report.
+    # The starting point, which has no objective, keeps the declared box: a side the rows
+    # imply is where a recourse tends to be infeasible, and there is no incumbent yet.
+    master_bounds = [(float(bounder.lb[i]), float(bounder.ub[i])) for i in mcols]
+    declared_bounds = [(float(lb_all[i]), float(ub_all[i])) for i in mcols]
 
     # Accumulated cuts on (x, eta): coeff_x (n_master,), coeff_eta, rhs (<=).
     cut_x: list[np.ndarray] = []
@@ -433,7 +438,7 @@ def solve_gbd(
             rhs.append(np.array(cut_rhs))
         A_ub = np.vstack(rows) if rows else None
         b_ub = np.concatenate(rhs) if rhs else None
-        bounds = list(master_bounds)
+        bounds = list(master_bounds if with_eta else declared_bounds)
         integrality = np.zeros(ncol, dtype=np.int32)
         integrality[:n_master] = master_int.astype(np.int32)
         if with_eta:
@@ -530,21 +535,25 @@ def solve_gbd(
         #
         # m_y = min over the recourse box of grad_y L^T (y - y*) (closed form). When a
         # recourse variable is unbounded in the active descent direction it is -inf, and
-        # when a rounding error has no bound there is no valid constant either. We then
+        # when a rounding error has no bound (a free master column with an inexact slope
+        # among them) there is no valid constant either. We then
         # fall back to the primal value to keep the search progressing and flag
         # ``rigorous=False`` — the reported bound is withheld (heuristic mode), never an
         # unsound one.
         #
-        # ``floor`` is a rigorous lower bound on the objective over the *whole declared
-        # box*, i.e. on v_true(x) at every master point x (#946). Same convexity argument
-        # as the anchor, applied over all columns instead of the recourse ones: for a
-        # convex h, h(z) >= h(z*) + grad h^T (z - z*) everywhere, so the closed-form box
-        # minimum of the right-hand side underestimates h on the box. Two candidates, both
-        # valid, best wins: the objective itself (needs only f convex), and the Lagrangian
-        # (valid on the feasible set because the projected mu makes mu^T g_raw <= 0 there
-        # — the same weak-duality step the anchor already relies on).
+        # ``floor`` is a rigorous lower bound on the objective over the *whole box* (an
+        # open side replaced by the bound the rows imply, if any), i.e. on v_true(x) at
+        # every master point x (#946). Same convexity argument as the anchor, applied over
+        # all columns instead of the recourse ones: for a convex h, h(z) >= h(z*) +
+        # grad h^T (z - z*) everywhere, so the closed-form box minimum of the right-hand
+        # side underestimates h on the box. Two candidates, both valid, best wins: the
+        # objective itself (needs only f convex), and the Lagrangian (valid on the feasible
+        # set because the projected mu makes mu^T g_raw <= 0 there — the same weak-duality
+        # step the anchor already relies on).
         try:
-            low = bounder.bound(x_full, v, grad, mu_p, g_raw, jac, s)
+            low = bounder.bound(x_full, v, grad, mu_p, g_raw, jac)
+            if low.slope is not None:
+                s = low.slope  # the double slope ``const`` was charged for
             rigorous = low.const is not None
             const = low.const if low.const is not None else Fraction(v) - exact_dot(s, x_hat)
             anchor = round_down(const + exact_dot(s, x_hat))
@@ -741,6 +750,7 @@ def solve_gbd(
     # compensate. Used only to explain a non-certifying exit.
     degenerate_seen = False
     lshaped_added = 0
+    solver_stats: dict[str, float | str] | None = None
     visited: list[np.ndarray] = []
 
     rec = _recourse(x_hat)
@@ -805,10 +815,20 @@ def solve_gbd(
             visited.append(x_hat.copy())
         elif rec.kind == "infeas_certified":
             if not _add_nogood_cut(x_hat):
-                raise NotImplementedError(
-                    "GBD recourse certified infeasible at a non-binary first-stage "
-                    "point; no feasibility cut available (GBD v1)."
+                if incumbent_full is None:
+                    raise NotImplementedError(
+                        "GBD recourse certified infeasible at a non-binary first-stage "
+                        "point; no feasibility cut available (GBD v1)."
+                    )
+                # The master would propose this point again, so the search ends here. The
+                # incumbent stays feasible and every cut so far stays valid: return both.
+                logger.warning(
+                    "GBD recourse is certified infeasible at a non-binary first-stage "
+                    "point and GBD v1 has no cut to exclude it; stopping with the best "
+                    "point found."
                 )
+                solver_stats = {"gbd/uncut_infeasible_recourse": 1.0}
+                break
         else:  # "fail": do not exclude x̂; stop and report heuristically.
             logger.warning(
                 "GBD recourse solve failed at a master point without certifying "
@@ -911,6 +931,7 @@ def solve_gbd(
         wall_time=time.time() - t0,
         node_count=0,
         gap_certified=(status == "optimal" and is_convex),
+        solver_stats=solver_stats,
     )
 
 

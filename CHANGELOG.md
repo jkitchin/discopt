@@ -12,19 +12,22 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
-- **The LP dive finds the gastrans points without `highspy` (#2796).** On the Rust engine
-  a node whose envelopes have more or fewer rows than its parent's lost the parent's basis
-  and was solved cold, some to the 2 s node cap. The basis is now carried over row by row
-  and completed with logicals, and a singular one is completed too. On either engine the
-  dive also moves to its shallowest open node after 60 nodes instead of staying under a
-  wrong early decision. On the 23 gastrans instances at 30 s, two repetitions, discopt
-  without `highspy` certifies 29 of 46 (8 of 23 before, in one repetition) and has a point
-  on every instance where discopt with `highspy` has one.
+- **The convex kernel no longer certifies a wrong optimum on rows with large cancelling
+  terms.** #2797 fixed this for the other routes. The kernel (reached with
+  `DISCOPT_CONVEX_MINLP_ROUTE=0`) still rewrote its cuts from slacks to variables in plain
+  floats, which on terms near `1e8` could move a cut past the optimum. That rewrite, the
+  native MILP engine's copy of it and the Rust MIR separator now relax the cut by a bound on
+  the rounding, once it can matter. Cuts on well-scaled rows are unchanged.
+- **The GP route keeps terms with a coefficient below 1e-12.** They were dropped, and a
+  solvable model such as `9e-13*x**1.5*y**1.7 + x/y <= 1.009` returned `error`.
 - **GBD bounds carry their rounding (#2798).** Generalized Benders built its optimality
   cuts and objective floor in plain doubles, so terms that cancel in the Lagrangian could
   lift the reported `bound` above the optimum. The cuts are now formed in exact arithmetic
   and lowered by the evaluator's error, and the bound is withheld when that error has no
-  finite limit.
+  finite limit. A variable declared without a bound now uses the one the constraints
+  imply, here and in the rounding slack of outer-approximation tangents, which was charged
+  over a unit distance. GBD also uses it in its master, so some models with an unbounded
+  first stage now solve where they stopped without a bound.
 - **Large cancelling terms no longer certify a wrong optimum (#2788).** On a row whose
   1e8-sized terms cancel to about 3, rounding was enough to force a free binary to 0, and
   the solve certified 1 where the maximum is 2. Outer approximation now keeps every
@@ -57,6 +60,14 @@ The release procedure that produces these entries is documented in
   row past its feasible point and certify `infeasible`. Folded numbers are now exact and
   rounded once; if that rounding moves a row or a multiplied term by more than 1e-8,
   the model is solved without recentring.
+- **The LP dive finds the gastrans points without `highspy` (#2796).** On the Rust engine
+  a node whose envelopes have more or fewer rows than its parent's lost the parent's basis
+  and was solved cold, some to the 2 s node cap. The basis is now carried over row by row
+  and completed with logicals, and a singular one is completed too. On either engine the
+  dive also moves to its shallowest open node after 60 nodes instead of staying under a
+  wrong early decision. On the 23 gastrans instances at 30 s, two repetitions, discopt
+  without `highspy` certifies 29 of 46 (8 of 23 before, in one repetition) and has a point
+  on every instance where discopt with `highspy` has one.
 - **Native MILP presolve no longer cuts the optimum through an equation (#2756).** The
   earlier fix relaxed an inequality by the rounding of a doubleton substitution but left
   an equation exact. An equation is now relaxed too, once that rounding could move a
