@@ -26518,6 +26518,36 @@ above. The three flags graduated here were paneled without it; on the merged tre
 pump rerun goes first and the `UC_LP_RERUN` undercover rerun second, a combination not
 yet re-paneled.
 
+**Re-panels on the merged tree (#2777 review: "graduated" must rest on the tree that
+ships).** Same settings as the graduation panel (107 instances, 30 s, 2 reps, 2 jobs, load
+gate 4.5; every arm sets each flag explicitly, `=1` / `=0`).
+
+- *The three flags, on `b63a8e8`* (merged with `main`, so with section 200's
+  `DISCOPT_HEUR_FIRST_COMPLETION_CAP` in both arms): 0 incorrect, certified 121 -> 121,
+  points 173 -> 180 (+sjup2 0 -> 2, nd_netgen-2000-3-4 0 -> 2, nuclear25a 0 -> 2,
+  crudeoil_li05 0 -> 1), none lost, wall geomean 0.987 (sd of the log 0.102). Flagged rows:
+  only the absolute-check rows of the table above (gams02 OFF, nd_netgen-2000-3-4 ON).
+  pedigree_ex1058: 0 of 2 in both arms, and 0 of 3 at load below 2 with the defaults.
+- *Why pedigree_ex1058 is lost.* A probe of `linear_rounding`'s MILP inside a real solve
+  on the merged tree: its pool has 4 and 5 entries over two calls, from L1 35.0 down,
+  and none meets the quadratic row. With #2674's MILP changes from `main` the first
+  incumbent is no longer the driver's starting point (L1 76.7), so the earlier incumbent
+  that met the row is not produced at all.
+- *The pool alone on the merged tree* (`DISCOPT_ROUNDING_INCUMBENT_POOL` `=1` / `=0`, the
+  other two ON, 11 rounding instances, 2 reps, load about 4): points 10 vs 17 of 22,
+  lower ON on crudeoil_li05, deb8, heatexch_gen3, nd_netgen-2000-3-4, nuclear25a, sjup2
+  and waterno2_18, higher on gams02. **Retired** (`4a90e1c`): the flag and the rounding
+  heuristics' use of the pool are removed; the Rust `MilpOptions::incumbent_pool` and
+  `solve_milp(..., incumbent_pool=k)` stay, opt-in, default 0 and bit-identical.
+- *The two remaining flags, on `4a90e1c` (the tree that ships)*: 0 incorrect, no bound
+  beyond its reference, no infeasibility claimed; certified 119 -> 122, points 173 -> 179
+  (gained gams02 0 -> 2, gastrans582_cold13, _mild10_95 and _warm31 0 -> 1 each,
+  heatexch_gen3 1 -> 2, nd_netgen-2000-2-5 0 -> 1, nd_netgen-2000-3-4; lost deb8 1 -> 0,
+  hda 2 -> 1, nuclear25a 2 -> 1), wall geomean 0.999 (sd of the log 0.110). Flagged: the
+  absolute-check rows of the table above, and cvxnonsep_psig30's certificate, which is
+  spread (certified 1 of 2 in each arm by the same solve, 2929 nodes, on the convex route
+  these flags do not reach). Both stay graduated on this panel.
+
 ## 193. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
 
 **A sub-MIP's cutoff fathomed improving points (fixed).** `TreeManager::cutoff_for(v)`
