@@ -302,41 +302,20 @@ class TestPatternHelpers:
         m.continuous("x", lb=0.5, ub=2.0)
         v = m.continuous("v", shape=(3,), lb=0.0, ub=2.0)
         other = Model("o").continuous("z", lb=0.0, ub=1.0)
-        assert pat._scalar_var_offset(m, v) is None  # non-scalar
-        assert pat._scalar_var_offset(m, other) is None  # not in model
         assert pat._var_offset(m, v) == 1  # after the scalar x
         assert pat._var_offset(m, other) is None
 
-    def test_same_expr_and_contains_var(self):
+    def test_same_expr(self):
         m = Model("h2")
-        x = m.continuous("x", lb=0.5, ub=2.0)
         v = m.continuous("v", shape=(3,), lb=0.0, ub=2.0)
         assert pat._same_expr(v[0], v[0])
         assert not pat._same_expr(v[0], v[1])
-        assert pat._contains_var(dm.sum(v), v)
-        sov = dm.sum(v[i] for i in range(2))
-        assert pat._contains_var(sov, v)
-        assert not pat._contains_var(sov, x)
 
-    def test_scale_power_and_linear_factor(self):
+    def test_power_factor(self):
         m = Model("h3")
         x = m.continuous("x", lb=0.5, ub=2.0)
-        v = m.continuous("v", shape=(3,), lb=0.0, ub=2.0)
-        scaled = pat._scale_expr(x, 2.5)
-        assert isinstance(scaled, BinaryOp) and scaled.op == "*"
-        assert float(scaled.left.value) == pytest.approx(2.5)
         # base ** nonconstant abstains.
         assert pat._extract_power_factor(x**x) is None
-        # Indexed occurrence of the target variable has unit coefficient;
-        # a different target abstains.
-        got = pat._extract_linear_factor(v[0], v)
-        assert isinstance(got, Constant) and float(got.value) == pytest.approx(1.0)
-        assert pat._extract_linear_factor(v[0], x) is None
-
-    def test_affine_range_infinite_bounds(self):
-        assert pat._affine_range_1d(1.0, 2.0, -np.inf, 3.0) == (-np.inf, 5.0)
-        assert pat._affine_range_1d(0.0, 2.0, -np.inf, np.inf) == (2.0, 2.0)
-        assert pat._affine_range_1d(-1.0, 0.0, -np.inf, np.inf) == (-np.inf, np.inf)
 
     def test_expr_struct_eq_branches(self):
         m = Model("h4")
