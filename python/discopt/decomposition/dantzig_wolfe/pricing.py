@@ -322,16 +322,32 @@ class KnapsackOracle:
 # ── linear blocks ─────────────────────────────────────────────
 
 
-def _engine(name: str):
+def _finds_columns_on_highs(name: str) -> bool:
+    """Whether the option (``auto``: the decomposition master selector) names HiGHS."""
     from discopt.solvers import lp_backend
 
     if name == "auto":
-        return lp_backend.get_decomposition_master_solver()[0]
-    return lp_backend.get_milp_solver(backend={"rust": "simplex", "highs": "highs"}[name])
+        return lp_backend.get_decomposition_master_solver()[1] == "HiGHS"
+    return name == "highs"
+
+
+#: Allowance for the Rust engine's bound, relative to ``sum |d_j x_j|`` at its best point.
+#: Every node it prunes is pruned on a Neumaier-Shcherbina bound, but once the tree is
+#: empty it reports the value of its incumbent, whose own node was closed on an LP optimal
+#: within the simplex tolerances. That last step is not a proof. Measured on 8175 random
+#: 5-column MILPs (costs to 1e9, coefficients to 1e5) against the optimum in rationals:
+#: at most 4.6e-10 above it, relative to ``max(1, |optimum|)``.
+MILP_BOUND_SLACK = 1e-9
 
 
 class MILPOracle:
-    """A linear block as a MILP, with the branching restrictions as extra rows."""
+    """A linear block as a MILP, with the branching restrictions as extra rows.
+
+    Bounds, and "this block is empty", come from the Rust engine only. HiGHS's
+    ``mip_dual_bound`` and ``infeasible`` are floating-point results without a proof (the
+    ``min`` of two HiGHS configurations, :mod:`discopt.solvers.milp_highs`), so HiGHS only
+    ever contributes columns.
+    """
 
     name = "milp"
 
@@ -343,21 +359,27 @@ class MILPOracle:
         return request.block.linear and features_encodable(request)
 
     def solve(self, request: PricingRequest) -> PricingResult:
-        """Solve; a failed exact solve is retried on HiGHS when it is installed."""
+        """Solve. HiGHS, when chosen, answers the heuristic rounds. An exact solve that
+        fails on the Rust engine asks HiGHS, when installed, for columns without a bound."""
         from discopt._optional_highs import highs_available
 
-        res = self._solve(request, _engine(self.engine), pool=self.engine != "highs")
+        if not request.exact and _finds_columns_on_highs(self.engine):
+            return self._solve(request, highs=True)
+        res = self._solve(request, highs=False)
         bad = res.status == "error" or (request.exact and res.bound is None and res.ray is None)
         if bad and self.engine == "auto" and request.exact and highs_available():
-            logger.debug("pricing class %d: retry on HiGHS (%s)", request.cls, res.status)
-            res = self._solve(request, _engine("highs"), pool=False)
+            logger.debug("pricing class %d: columns from HiGHS (%s)", request.cls, res.status)
+            res.points += self._solve(request, highs=True).points
         return res
 
-    def _solve(self, req: PricingRequest, milp, *, pool: bool) -> PricingResult:
+    def _solve(self, req: PricingRequest, *, highs: bool) -> PricingResult:
+        from discopt.solvers import lp_backend
+
+        milp = lp_backend.get_milp_solver(backend="highs" if highs else "simplex")
         blk, n = req.block, req.block.n
         sys = linear_system(req)
         kw: dict[str, Any] = {}
-        if pool and req.max_columns > 1 and _accepts_pool(milp):
+        if not highs and req.max_columns > 1 and _accepts_pool(milp):
             kw["incumbent_pool"] = req.max_columns
         limit = None if math.isinf(req.time_limit) else max(0.05, req.time_limit)
         res = milp(
@@ -373,7 +395,8 @@ class MILPOracle:
             **kw,
         )
         if res.status == SolveStatus.INFEASIBLE:
-            return PricingResult([], math.inf, "infeasible", oracle=self.name)
+            bound = None if highs else math.inf
+            return PricingResult([], bound, "infeasible", oracle=self.name)
         if res.status == SolveStatus.UNBOUNDED:
             ray = recession_ray(req)
             return PricingResult([], None, "unbounded", ray=ray, oracle=self.name)
@@ -386,9 +409,11 @@ class MILPOracle:
             if p is not None and req.admits(p):
                 points.append(p)
         status = "error" if res.status == SolveStatus.ERROR else "ok"
-        bound = None if status == "error" or res.bound is None else float(res.bound)
-        if bound is not None and not math.isfinite(bound):
-            bound = None
+        if highs or status == "error" or res.bound is None or not math.isfinite(res.bound):
+            return PricingResult(points, None, status, oracle=self.name)
+        bound = float(res.bound)
+        if res.x is not None:
+            bound -= MILP_BOUND_SLACK * float(np.abs(sys.c) @ np.abs(np.asarray(res.x)))
         return PricingResult(points, bound, status, oracle=self.name)
 
 
@@ -894,7 +919,8 @@ class Pricer:
         return res
 
     def check_bound(self, request: PricingRequest, res: PricingResult, value: float, o=None):
-        """Withhold a bound that a known point contradicts (raise for a custom oracle)."""
+        """Lower a bound to the value of a known point below it. Past the tolerances of a
+        point it is a contradiction: withhold it (raise for a custom oracle)."""
         if res.bound is None:
             return
         mag = (
@@ -906,6 +932,7 @@ class Pricer:
             )
         )
         if res.bound <= value + 1e-6 * mag:
+            res.bound = min(res.bound, value)
             return
         if any(c.name == res.oracle for c in self.custom):
             raise PricingContradiction(

@@ -18,7 +18,7 @@ Every bound is the Lagrangian bound at some price vector `pi`:
 
     L(pi) = c0 + pi b + sum_g K_g (r_g(pi) - loss_g) + static part
 
-`r_g` is a **proven** lower bound on the pricing problem of block class `g`, `K_g` its
+`r_g` is a lower bound on the pricing problem of block class `g`, `K_g` its
 multiplicity, `loss_g` the rounding of the reduced costs, and the static part the minimum over
 columns outside the blocks. It holds for every `pi` of the right sign. So stabilization,
 heuristic pricing, artificial columns, early branching and an unconverged node can make a bound
@@ -29,6 +29,10 @@ Rules the code keeps:
 - a pricing answer without a proof contributes no bound (`bounds.lagrangian_bound` is `-inf`);
 - a point found anywhere that beats a claimed pricing bound withholds that bound, or raises
   `PricingContradiction` for a custom oracle;
+- MILP pricing takes bounds and "empty block" from the Rust engine only, which prunes on
+  Neumaier-Shcherbina bounds; HiGHS only supplies columns. The Rust engine's one unproven step,
+  the LP that closed its incumbent's node, is charged `MILP_BOUND_SLACK`;
+- a bound above a known point is lowered to that point's value;
 - a node is infeasible only on a Farkas certificate: a phase-one bound above zero with exact
   pricing;
 - every incumbent passes `verify_point` on the declared model;

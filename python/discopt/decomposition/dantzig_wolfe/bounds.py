@@ -30,8 +30,12 @@ import numpy as np
 from discopt.decomposition.dantzig_wolfe.problem import INF
 
 _U = 2.0**-53
-#: Relative slack left for the pricing engine's own LP tolerances: its dual bound is a
-#: floating-point number, not a proof in exact arithmetic.
+#: Relative slack for the last bits of a pricing bound. It does not make an unproven bound
+#: safe; that is the oracle's job. The knapsack and route oracles enumerate, so only the
+#: rounding of their sums is at stake. The MILP oracle takes bounds from the Rust engine
+#: only, never from HiGHS, and charges what that engine leaves unproven itself
+#: (``pricing.MILP_BOUND_SLACK``). The MINLP oracle passes on the bound ``Model.solve``
+#: certifies.
 PRICING_BOUND_SLACK = 1e-9
 
 

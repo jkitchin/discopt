@@ -539,3 +539,48 @@ def test_detection_prefers_blocks_that_can_tighten_the_bound():
     m.minimize(dm.sum(x))
     best = detect_dw_structures(read_rows(m))[0]
     assert best.num_blocks == A and len(best.coupling_rows) == J
+
+
+@pytest.mark.requires_highs
+@pytest.mark.parametrize("claim", ["bound", "infeasible"])
+def test_highs_supplies_pricing_columns_but_never_a_bound(monkeypatch, claim):
+    """HiGHS's MIP bound and ``infeasible`` have no proof: a wrong one must not certify."""
+    from discopt.solvers import SolveStatus, lp_backend
+
+    real, calls = lp_backend.get_milp_solver, []
+
+    def lying(*a, **k):
+        res = real(backend="highs")(*a, **k)
+        calls.append(1)
+        if claim == "infeasible":
+            res.status, res.x, res.bound = SolveStatus.INFEASIBLE, None, None
+        elif res.bound is not None:
+            res.bound += 5.0
+        return res
+
+    monkeypatch.setattr(
+        lp_backend,
+        "get_milp_solver",
+        lambda *a, backend="auto", **k: lying if backend == "highs" else real(*a, backend=backend),
+    )
+    m = gap(3, 3, 9)
+    ref = m.solve(time_limit=30)
+    res = m.solve(
+        decomposition="dantzig_wolfe",
+        time_limit=30,
+        dantzig_wolfe_options=dict(pricing_engine="highs", knapsack_oracle=False),
+    )
+    assert calls
+    assert res.gap_certified
+    assert res.objective == pytest.approx(ref.objective, abs=1e-6)
+
+
+def test_a_pricing_bound_is_lowered_to_a_known_point_below_it():
+    from types import SimpleNamespace
+
+    from discopt.decomposition.dantzig_wolfe.pricing import Pricer, PricingResult
+
+    req = SimpleNamespace(d=np.array([1e6]), lb=np.zeros(1), ub=np.ones(1), cls=0)
+    res = PricingResult([], 2.5, oracle="milp")
+    Pricer.check_bound(SimpleNamespace(custom=[]), req, res, 2.0)
+    assert res.bound == 2.0

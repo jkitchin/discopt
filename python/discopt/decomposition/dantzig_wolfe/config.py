@@ -43,9 +43,10 @@ class DantzigWolfeConfig:
         ``"rust"``: the in-house simplex with in-place column addition; ``"highs"``:
         ``Highs.addCols``; ``"auto"``: Rust, re-solved on HiGHS when it breaks down.
     pricing_engine
-        MILP engine for pricing. ``"auto"`` follows the decomposition master selector
-        (the Rust engine unless ``DISCOPT_DECOMP_MASTER=highs``) and retries a failed
-        subproblem on HiGHS when it is installed.
+        MILP engine that searches for columns. ``"auto"`` follows the decomposition master
+        selector (the Rust engine unless ``DISCOPT_DECOMP_MASTER=highs``) and asks HiGHS,
+        when it is installed, for columns where the Rust engine fails. Exact pricing, whose
+        bound is certified, always runs on the Rust engine: HiGHS's bound has no proof.
     oracles
         Custom pricing oracles, tried in order before the built-in ones
         (:class:`~discopt.decomposition.dantzig_wolfe.pricing.PricingOracle`).
