@@ -132,6 +132,19 @@ def _constraint_id(model, i: int) -> str:
     return name if name else f"c{i}"
 
 
+def _bulk_rows(model) -> list[tuple[int, str, list[str]]]:
+    """``(number, name, variable names)`` of every bulk row, see ``bulk_row_id``."""
+    from discopt.decomposition._linear import bulk_row_id
+    from discopt.export._common import iter_builder_linear_matrices
+
+    owner = [v.name for v in model._variables for _ in range(int(v.size))]
+    out: list[tuple[int, str, list[str]]] = []
+    for M, _sense, _rhs, names in iter_builder_linear_matrices(model, len(owner)):
+        for name, lo, hi in zip(names, M.indptr, M.indptr[1:]):
+            out.append((bulk_row_id(len(out)), name, [owner[j] for j in M.indices[lo:hi]]))
+    return out
+
+
 def write_dec(structure, model, path: str) -> None:
     """Write a GCG-style ``.dec`` file for *structure* over *model*.
 
@@ -152,6 +165,11 @@ def write_dec(structure, model, path: str) -> None:
         b = block_of_constraint[i]
         if b is not None and b >= 0:
             per_block[b].append(_constraint_id(model, i))
+    for number, name, used in _bulk_rows(model):
+        if number in coupling:
+            master.append(name)
+        elif used:
+            per_block[structure.block_of_var[used[0]]].append(name)
     lines = ["NBLOCKS", str(n_blocks)]
     for b in range(n_blocks):
         lines.append(f"BLOCK {b + 1}")
@@ -171,7 +189,8 @@ def read_dec(path: str, model) -> "DecompositionStructure":
     """
     from discopt.decomposition.structure import detect_decomposition
 
-    id_to_index = {_constraint_id(model, i): i for i in range(len(model._constraints))}
+    id_to_index = {name: number for number, name, _ in _bulk_rows(model)}
+    id_to_index.update({_constraint_id(model, i): i for i in range(len(model._constraints))})
     master_ids: list[str] = []
     section = None
     with open(path) as fh:

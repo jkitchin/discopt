@@ -47904,7 +47904,13 @@ def _milp_is_exactly_linear_uncached(model: Model) -> bool:
         or _nl.ratio_of_products
         or _nl.general_nl
     ):
-        return False
+        # The classifier also reports what is under a zero power, ``exp(x) ** 0``, which
+        # the degree analysis and ``extract_lp_data`` read as the constant 1. Ask the
+        # same question of the model with those written as 1.
+        from discopt._relax.term_classifier import model_with_zero_powers_as_ones
+
+        _view = model_with_zero_powers_as_ones(model)
+        return _view is not None and _milp_is_exactly_linear_uncached(_view)
 
     # Authoritative linearity backstop (defense-in-depth). The term classifier
     # above can have blind spots: a power/product over a *non-variable* base —

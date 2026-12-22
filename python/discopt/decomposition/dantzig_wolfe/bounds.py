@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 
@@ -60,9 +61,13 @@ def clip_duals(pi: np.ndarray, sense: list[str]) -> np.ndarray:
 def reduced_cost(c, A, pi, lb, ub) -> PricingCost:
     """Rounded reduced cost over a box, with its rounding charged to ``loss``.
 
-    A column with an infinite side cannot be charged; its cost is moved down (``lb >= 0``)
-    or up (``ub <= 0``) by the error instead, which only lowers the minimum. A free column
-    with a nonzero error leaves ``loss = inf``: no bound.
+    A column with one infinite side has its cost moved towards that side's finite minimum
+    by the error instead (down for ``ub = inf``, up for ``lb = -inf``). That only lowers
+    ``d x`` where ``x`` lies on the infinite side of zero; the finite rest of the box is
+    charged. Neither works for a free column: an inexact cost leaves ``loss = inf`` (no
+    bound). So the cost of a free column, and of one whose sign the error decides, is
+    first recomputed exactly and used as it is when it is a float: a true zero must not
+    become ``-1e-16``.
     """
     At = A.T.tocsr() if hasattr(A, "tocsr") else np.asarray(A).T
     d = np.asarray(c - At @ pi, dtype=np.float64).ravel()
@@ -73,14 +78,39 @@ def reduced_cost(c, A, pi, lb, ub) -> PricingCost:
     box = np.maximum(np.abs(lb), np.abs(ub))
     finite = box < INF
     loss = float(np.sum(err[finite] * box[finite])) * (1 + 1e-9)
-    for j in np.flatnonzero(~finite & (err > 0.0)):
-        if lb[j] >= 0.0:
+    for j in np.flatnonzero(~finite & (err > 0.0)).tolist():
+        free = lb[j] <= -INF and ub[j] >= INF
+        if free or abs(d[j]) <= 2.0 * err[j]:
+            exact = _exact_cost(c[j], At, pi, j)
+            if exact is not None and exact == Fraction(float(exact)):
+                d[j] = float(exact)
+                continue
+        if lb[j] > -INF:
             d[j] = np.nextafter(d[j] - err[j], -np.inf)
-        elif ub[j] <= 0.0:
+            # The moved cost is within 2 err and an ulp (< err) of the exact one.
+            loss += 3.0 * err[j] * max(0.0, -float(lb[j]))
+        elif ub[j] < INF:
             d[j] = np.nextafter(d[j] + err[j], np.inf)
+            loss += 3.0 * err[j] * max(0.0, float(ub[j]))
         else:
             loss = math.inf
     return PricingCost(d, loss)
+
+
+def _exact_cost(cj, At, pi, j: int) -> Fraction | None:
+    """``c_j - A_j' pi`` in exact arithmetic; ``None`` when a term is not finite."""
+    if hasattr(At, "indptr"):
+        s, e = At.indptr[j], At.indptr[j + 1]
+        rows, vals = At.indices[s:e], At.data[s:e]
+    else:
+        rows = np.flatnonzero(At[j])
+        vals = At[j, rows]
+    if not (math.isfinite(cj) and np.all(np.isfinite(pi[rows]))):
+        return None
+    total = Fraction(float(cj))
+    for a, y in zip(vals.tolist(), pi[rows].tolist()):
+        total -= Fraction(a) * Fraction(y)
+    return total
 
 
 def static_minimum(cost: PricingCost, lb: np.ndarray, ub: np.ndarray) -> tuple[float, int]:
@@ -108,21 +138,33 @@ def down_sum(terms) -> float:
     return math.nextafter(s - slack, -math.inf)
 
 
-def repair_static(c, A, sense, duals, lb, ub, passes: int = 3) -> np.ndarray:
-    """Move ``duals`` a little so that static columns with an infinite side have a finite
+def repair_static(
+    c, A, sense, duals, lb, ub, passes: int = 3, *, mag=None, reach: float = math.inf
+) -> np.ndarray:
+    """Move ``duals`` a little so that columns with an infinite side have a finite
     minimum. A column still wrong afterwards leaves the bound at ``-inf``; never unsound,
-    because any sign-correct ``pi`` gives a valid bound."""
+    because any sign-correct ``pi`` gives a valid bound.
+
+    ``mag = (|c|, |A|)`` overrides the magnitudes the rounding is measured against, for a
+    column whose entries are themselves sums (a block ray). A column off by more than
+    ``reach`` times its magnitude is left alone.
+    """
     pi: np.ndarray = np.array(duals, dtype=np.float64)
     if A.shape[1] == 0:
         return pi
     A = A.tocsc()
+    cabs, Aabs = (np.abs(c), abs(A)) if mag is None else (mag[0], mag[1].tocsc())
     for _ in range(passes):
         cost = reduced_cost(c, A, pi, lb, ub)
-        bad = [
-            j
-            for j in range(A.shape[1])
-            if (cost.d[j] < 0 and ub[j] >= INF) or (cost.d[j] > 0 and lb[j] <= -INF)
-        ]
+        # The rounding :func:`reduced_cost` charges, with room to spare.
+        scale = cabs + np.asarray(Aabs.T @ np.abs(pi)).ravel() + 1e-300
+        room = np.maximum(1e-14, 4.0 * _U * (np.diff(Aabs.indptr) + 3)) * scale
+        # A ray's own cost must clear the rounding of the columns it is a sum of.
+        need = 0.0 if mag is None else 0.5 * room
+        up, down = ub >= INF, lb <= -INF
+        wrong = (up & (cost.d < need)) | (down & (cost.d > -need))
+        wrong &= (cost.d != 0.0) & (np.abs(cost.d) <= reach * scale)
+        bad = np.flatnonzero(wrong).tolist()
         if not bad:
             return pi
         for j in bad:
@@ -130,10 +172,10 @@ def repair_static(c, A, sense, duals, lb, ub, passes: int = 3) -> np.ndarray:
             if s == e:
                 return pi
             dj = float(c[j] - A.data[s:e] @ pi[A.indices[s:e]])
-            scale = abs(c[j]) + float(np.abs(A.data[s:e]) @ np.abs(pi[A.indices[s:e]])) + 1e-300
-            free_sided = ub[j] >= INF and lb[j] <= -INF
-            # Overshoot by a few ulps so the recomputed cost lands on the right side.
-            over = 0.0 if free_sided else 1e-14 * scale * (1.0 if dj < 0 else -1.0)
+            # Positive for ``ub = inf``, negative for ``lb = -inf``, zero for a free one.
+            over = float(room[j])
+            if lb[j] <= -INF:
+                over = 0.0 if ub[j] >= INF else -over
             for t in np.argsort(-np.abs(A.data[s:e])):
                 i, a = int(A.indices[s + t]), float(A.data[s + t])
                 new = pi[i] + (dj - over) / a

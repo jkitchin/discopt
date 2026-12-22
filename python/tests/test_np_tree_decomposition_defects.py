@@ -113,6 +113,179 @@ def test_np_min_of_a_matvec_is_not_every_entry():
     assert r.gap_certified and r.objective == pytest.approx(4.0)  # was 2: all entries <= 1
 
 
+_NUMPY_FUNCTIONS = {
+    "cumsum": lambda q, a: q.cumsum(a),
+    "cumsum_axis": lambda q, a: q.cumsum(a, axis=0),
+    "cumprod": lambda q, a: q.cumprod(a),
+    "ravel": lambda q, a: q.ravel(a),
+    "transpose": lambda q, a: q.transpose(a),
+    "flip": lambda q, a: q.flip(a),
+    "roll": lambda q, a: q.roll(a, 1),
+    "tile": lambda q, a: q.tile(a, 2),
+    "repeat": lambda q, a: q.repeat(a, 2),
+    "outer": lambda q, a: q.outer(a, _C),
+    "kron": lambda q, a: q.kron(a, _C),
+    "convolve": lambda q, a: q.convolve(q.ravel(a), [1.0, 2.0]),
+    "atleast_2d": lambda q, a: q.atleast_2d(a),
+    "array": lambda q, a: q.array(a),
+    "array_of_list": lambda q, a: q.array([a, 2.0 * a]),
+    "sum_of_list": lambda q, a: q.sum([a, 2.0 * a]),
+    "mean_of_list": lambda q, a: q.mean([a, 2.0 * a]),
+    "exp_of_list": lambda q, a: q.exp([0.1 * a, 0.2 * a]),
+    "concatenate": lambda q, a: q.concatenate([q.ravel(a), q.ravel(a)]),
+    "stack": lambda q, a: q.stack([a, a]),
+    "linalg_outer": lambda q, a: q.linalg.outer(q.ravel(a), [1.0, 2.0]),
+}
+
+
+@pytest.mark.parametrize("fn", _NUMPY_FUNCTIONS)
+@pytest.mark.parametrize("operand", _OPERANDS)
+def test_numpy_own_functions_see_the_entries(operand, fn):
+    """numpy read ``A @ x`` as one scalar: ``cumsum(A @ x)`` had shape ``(1,)``."""
+    m = Model()
+    x = m.continuous("x", shape=(2, 2), lb=0, ub=9)
+    want = np.asarray(_NUMPY_FUNCTIONS[fn](np, _OPERANDS[operand](np, _V)))
+    got = _value(_NUMPY_FUNCTIONS[fn](dnp, _OPERANDS[operand](dnp, x)), m, _V)
+    assert got.shape == want.shape
+    np.testing.assert_allclose(got, want, rtol=1e-12)
+
+
+def test_numpy_shape_queries_on_a_matvec():
+    m = Model()
+    x = m.continuous("x", shape=(2,), lb=0, ub=9)
+    e = np.ones((3, 2)) @ x
+    assert dnp.size(e) == 3 and dnp.shape(e) == (3,) and dnp.ndim(e) == 1
+    for like in (dnp.zeros_like(e), dnp.ones_like(e), dnp.full_like(e, 2.0)):
+        assert like.shape == (3,)
+    for undecidable in (dnp.argmax, dnp.argmin, dnp.argsort, dnp.median, dnp.unique):
+        with pytest.raises(TypeError):
+            undecidable(e)  # used to answer for "the" entry
+    # Plain data, classes, constants and ufuncs are numpy's own.
+    assert dnp.cumsum([1, 2]).tolist() == [1, 3]
+    assert dnp.ndarray is np.ndarray and dnp.pi == np.pi and dnp.cbrt is np.cbrt
+    assert dnp.cumsum is dnp.cumsum
+
+
+# ─────────────────────────── Dantzig-Wolfe ───────────────────────────
+
+
+@pytest.mark.parametrize("setup_weight", [9.0, 0.0, -4.0])
+def test_dw_knapsack_pricing_counts_the_capacity_of_the_setup(setup_weight):
+    """Two bins, items 6/7/8, capacity 16 of which opening the bin takes
+    ``setup_weight``. The setup is named only by the rows ``x <= y``."""
+    from itertools import product
+
+    from discopt.decomposition.dantzig_wolfe import solve_dantzig_wolfe
+
+    w, profit = np.array([6.0, 7.0, 8.0]), np.array([3.0, 3.5, 4.5])
+    m = Model()
+    x = [[m.binary(f"x{k}{j}") for j in range(3)] for k in range(2)]
+    y = [m.binary(f"y{k}") for k in range(2)]
+    for k in range(2):
+        m.subject_to(sum(w[j] * x[k][j] for j in range(3)) + setup_weight * y[k] <= 16)
+        for j in range(3):
+            m.subject_to(x[k][j] <= y[k])
+    for j in range(3):
+        m.subject_to(x[0][j] + x[1][j] <= 1, name=f"once{j}")
+        m.mark_coupling(f"once{j}")
+    m.maximize(sum(profit[j] * x[k][j] for k in range(2) for j in range(3)) - y[0] - y[1])
+
+    def bin_value(items):
+        items = np.array(items, dtype=float)
+        if not items.any():
+            return 0.0
+        return profit @ items - 1 if w @ items + setup_weight <= 16 else -np.inf
+
+    want = max(
+        bin_value([a == 1 for a in at]) + bin_value([a == 2 for a in at])
+        for at in product(range(3), repeat=3)
+    )
+    r = solve_dantzig_wolfe(m)
+    assert r.gap_certified and r.objective == pytest.approx(want)
+
+
+@pytest.mark.parametrize("lb,ub,cost", [(-1.0, None, 3.0), (None, 1.0, -3.0), (0.0, None, 3.0)])
+def test_dw_bounds_a_static_column_with_one_infinite_side(lb, ub, cost):
+    """The bound was ``None`` for a column in no block with ``lb < 0`` and no upper bound."""
+    from discopt.decomposition.dantzig_wolfe import solve_dantzig_wolfe
+
+    m = Model()
+    a = m.integer("a", lb=0, ub=2)
+    kw = {k: v for k, v in (("lb", lb), ("ub", ub)) if v is not None}
+    v = m.continuous("v", **kw)
+    m.subject_to(2.5 * a <= 6)
+    m.subject_to(a + np.sign(cost) * v >= -3, name="link")
+    m.mark_coupling("link")
+    m.minimize(a / 3 + cost * v)
+    r = solve_dantzig_wolfe(m)
+    ref = m.solve()
+    assert r.gap_certified and r.objective == pytest.approx(ref.objective, abs=1e-7)
+
+
+@pytest.mark.parametrize("stabilization", ["wentges", "in_out", "box_step", "bundle", "none"])
+@pytest.mark.parametrize("cost,rhs", [(-5.0, 5.0), (-1.0, 7.0), (-0.1, 1.0)])
+def test_dw_bounds_blocks_with_unbounded_columns(cost, rhs, stabilization):
+    """The dual ``cost / 3`` leaves a reduced cost of ``-1e-16`` along the ray ``x``, and
+    pricing then had no bound at all."""
+    m = Model()
+    x = [m.continuous(f"x{k}", lb=-2) for k in range(3)]
+    y = [m.continuous(f"y{k}", lb=0) for k in range(3)]
+    for k in range(3):
+        m.subject_to(4 * x[k] + 4 * y[k] >= 1)
+        m.subject_to(x[k] - y[k] >= -1)
+    m.subject_to(sum(3 * x[k] + 2 * y[k] for k in range(3)) <= rhs, name="link")
+    m.mark_coupling("link")
+    m.minimize(sum(cost * x[k] + y[k] / 3 for k in range(3)))
+    ref = m.solve()
+    r = m.solve(
+        decomposition="dantzig_wolfe", dantzig_wolfe_options={"stabilization": stabilization}
+    )
+    assert r.gap_certified and r.objective == pytest.approx(ref.objective, rel=1e-6)
+
+
+def test_dw_reduced_cost_loss_covers_the_exact_minimum():
+    """Exact arithmetic over random one-sided boxes: ``d' x - loss <= d x`` everywhere."""
+    from fractions import Fraction as F
+
+    import scipy.sparse as sp
+    from discopt.decomposition.dantzig_wolfe import bounds as bd
+
+    rng = np.random.default_rng(0)
+    checks = 0
+    for _ in range(300):
+        A = rng.choice([0.0, 0.1, -1 / 3, 7.7, 1e5], size=(4, 1))
+        c, pi = np.array([rng.normal()]), rng.normal(size=4) * 10.0 ** rng.integers(-3, 4)
+        side = float(rng.choice([-1e6, -2.0, 0.0, 3.0]))
+        lb, ub = [(side, 1e20), (-1e20, side)][rng.integers(2)]
+        cost = bd.reduced_cost(c, sp.csr_matrix(A), pi, np.array([lb]), np.array([ub]))
+        assert np.isfinite(cost.loss)
+        exact = F(c[0]) - sum(F(a) * F(p) for a, p in zip(A[:, 0], pi))
+        step = 1 if lb == side else -1
+        for x in (F(side), F(0), F(side) + step, F(side) + step * F(10**9)):
+            if F(lb) <= x <= F(ub):
+                assert F(cost.d[0]) * x - F(cost.loss) <= exact * x
+                checks += 1
+    assert checks > 800
+
+
+def test_dw_free_column_needs_an_exact_cost():
+    import scipy.sparse as sp
+    from discopt.decomposition.dantzig_wolfe import bounds as bd
+
+    free = np.array([-1e20]), np.array([1e20])
+    A = sp.csr_matrix([[2.0], [1.0]])
+    zero = bd.reduced_cost(np.array([5.0]), A, np.array([2.0, 1.0]), *free)
+    assert zero.d[0] == 0.0 and zero.loss == 0.0
+    exact = bd.reduced_cost(np.array([-1.0]), A, np.array([0.0, 0.5]), *free)
+    assert exact.d[0] == -1.5 and exact.loss == 0.0  # a block row may bound the column
+    # Rounds to 0 but is not: no minimum, and no bound claimed.
+    off = bd.reduced_cost(np.array([0.3]), sp.csr_matrix([[3.0]]), np.array([0.1]), *free)
+    assert off.d[0] != 0.0 and bd.static_minimum(off, *free)[0] == -np.inf
+    # Not a float at all: nothing to charge the rounding to.
+    off = bd.reduced_cost(np.array([0.3]), sp.csr_matrix([[1 / 3]]), np.array([0.7]), *free)
+    assert off.loss == np.inf
+
+
 # ──────────────────────────── tree embeddings ─────────────────────────
 
 
