@@ -117,12 +117,48 @@ def test_solve_two_variable_argument():
     assert r.objective is not None and r.objective >= -1e-6
 
 
-def test_undefined_point_is_withheld():
+def test_solve_function_hidden_by_a_zero_power():
     m, x = _x()
     m.minimize(x + dm.log(x) ** 0)
     r = m.solve(time_limit=30)
-    assert not r.gap_certified
-    assert r.x is None or np.ravel(r.x["x"])[0] >= -1e-3
+    assert r.status == "optimal" and r.objective == pytest.approx(1.0, abs=1e-5)
+
+
+@pytest.mark.parametrize(
+    "outer, inner, lo, hi",
+    [
+        (lambda e: dm.maximum(e, 0.3), dm.acos, -1.0, 1.0),
+        (lambda e: dm.minimum(e, 0.3), dm.atanh, -1.0, 1.0),
+        (lambda e: dm.minimum(e, 0.3), dm.sqrt, 0.0, None),
+        (lambda e: dm.maximum(-e, 0.3), dm.acosh, 1.0, None),
+        (lambda e: dm.minimum(e, 0.3), dm.xlogx, 0.0, None),
+    ],
+)
+def test_solve_reaches_the_edge_of_a_two_variable_domain(outer, inner, lo, hi):
+    """The argument is no single variable's bound, so the solve needs it as a row."""
+    m = Model()
+    x, y = m.continuous("x", lb=-3, ub=3), m.continuous("y", lb=-3, ub=3)
+    t = 2 * x + y
+    m.subject_to(outer(inner(t)) <= 100)
+    n_rows = len(m._constraints)
+    m.minimize(t)
+    r = m.solve(time_limit=30)
+    assert r.status == "optimal" and r.objective == pytest.approx(lo, abs=1e-5)
+    if hi is not None:
+        m.maximize(t)
+        r = m.solve(time_limit=30)
+        assert r.status == "optimal" and r.objective == pytest.approx(hi, abs=1e-5)
+    assert len(m._constraints) == n_rows
+
+
+def test_undefined_point_in_a_result_is_withheld(monkeypatch):
+    """The backstop, with the domain rows removed so that a route returns such a point."""
+    monkeypatch.setattr("discopt.validation.domains.hidden_domain_rows", lambda model: [])
+    m, x = _x()
+    m.minimize(x + dm.log(x) ** 0)
+    r = m.solve(time_limit=30)
+    assert r.status == "error" and r.x is None and not r.gap_certified
+    assert "domain of log" in r.error
 
 
 def test_two_sided_domain_rows():

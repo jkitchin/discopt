@@ -192,6 +192,26 @@ def domain_guards(roots: list, *, by_root: bool = False) -> list[DomainGuard]:
     return out
 
 
+def hidden_domain_rows(model: Any) -> list:
+    """The guards of ``model``'s plain rows and objective, as constraints.
+
+    Each holds wherever the model is defined, so adding them changes no solution.
+    A disjunct's rows are left out: its domains bind only where it is selected.
+    """
+    from discopt.modeling.core import Constraint
+
+    roots = [c.body for c in model._constraints if type(c) is Constraint]
+    if model._objective is not None:
+        roots.append(model._objective.expression)
+    rows = []
+    for g in domain_guards(roots):
+        if np.isfinite(g.lo):
+            rows.append(g.expr >= g.lo)
+        if np.isfinite(g.hi):
+            rows.append(g.expr <= g.hi)
+    return rows
+
+
 class DomainCheck:
     """The guards of a model's rows and objective, compiled for evaluation.
 

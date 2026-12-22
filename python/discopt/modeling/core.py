@@ -7133,11 +7133,20 @@ def _solve_leaves_model_unchanged(fn):
     a stored solution against -- is stamped inside the solve, on the working
     state. Once the caller's model is restored the result is about *that*
     problem, so the owner re-stamps it there.
+
+    The owner also poses the function domains an outer ``maximum``/``sign`` hides as
+    rows (:func:`~discopt.validation.domains.hidden_domain_rows`). No route sees
+    them otherwise: the NaN never surfaces, so a search leaves the domain and its
+    point has to be withheld. The restore on exit drops the rows again.
     """
 
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
+            if owner:
+                from discopt.validation.domains import hidden_domain_rows
+
+                model._constraints.extend(hidden_domain_rows(model))
             token = _OWNER_RESTAMPS_MODEL.set(id(model) if owner else None)
             try:
                 result = fn(model, *args, **kwargs)

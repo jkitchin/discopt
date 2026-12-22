@@ -16,9 +16,9 @@ The release procedure that produces these entries is documented in
   `minimum`, `sign` or `** 0` hid the NaN of the function inside it, and `xlogx` returns a
   number below 0, so `min x` subject to `max(acos(x), 0.3) <= 100` on `[-3, 3]` certified
   -3 instead of -1. The feasibility check now tests each such argument against its domain,
-  and a point outside one is withheld. The bound tightening that already read the domains of
-  `log` and `sqrt` also reads those of `asin`, `acos`, `acosh`, `atanh`, `xlogx` and
-  `centropy`, so most of these models now reach their true optimum.
+  the solve treats those domains as constraints, and a point outside one is withheld. The
+  bound tightening that already read the domains of `log` and `sqrt` also reads those of
+  `asin`, `acos`, `acosh`, `atanh`, `xlogx` and `centropy`.
 - **An embedded tree ensemble no longer claims a leaf no input reaches.** With a split
   threshold on the edge of the input box, the far leaf was infeasible by only `split_eps`,
   within the slack a large bound is allowed: a tree whose reachable value is 1 certified
