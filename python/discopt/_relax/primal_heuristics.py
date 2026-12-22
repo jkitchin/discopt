@@ -54,6 +54,7 @@ from discopt.validation.feasibility import (
     feasible_distance_cap,
     improving_gradient_norms,
     jacobian_row_gradient_norms,
+    recentred_rows_hold,
     screen_jacobian,
 )
 
@@ -2039,7 +2040,13 @@ def _check_constraint_feasibility(
         # False. Same answer, same direction, no Jacobian.
         return bool(np.all(viol <= tol))
     n = viol.size
-    return bool(np.all(viol <= combined_tolerance(scale[:n], tol, rtol, grad[:n], plain[:n])))
+    refused = np.nonzero(~(viol <= combined_tolerance(scale[:n], tol, rtol, grad[:n], plain[:n])))[
+        0
+    ]
+    if refused.size == 0:
+        return True
+    # A recentred row's own rounding is no violation of the declared row.
+    return recentred_rows_hold(evaluator, x, refused, viol[refused], plain[refused])
 
 
 def row_violations(

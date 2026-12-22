@@ -76,8 +76,7 @@ class DisjunctNode:
     parent: Optional[DisjunctionNode] = None
 
     def __repr__(self) -> str:
-        ind = self.indicator.variable.name if self.indicator is not None else None
-        return f"DisjunctNode(id={self.id}, name={self.name!r}, indicator={ind!r})"
+        return f"DisjunctNode(id={self.id}, name={self.name!r}, indicator={self.indicator!r})"
 
 
 @dataclass(eq=False)

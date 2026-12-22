@@ -12,6 +12,21 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **An optimum with an integer far from zero is certified again.** With an integer near
+  50000 and decimal coefficients, a row that holds in doubles missed by `2.5e-12` once the
+  solver shifted the variable to the origin, and the correct optimum came back as `feasible`
+  or without a point. A shifted row that narrowly misses is now judged on the row as
+  declared, including `add_linear_constraints` blocks.
+- **`gdp_method="hull"` no longer raises `TypeError`** on a fractional power whose base is
+  negative at the origin, such as `(3*x - 1.7)**0.5`.
+- **`gdp_method="loa"`, `"gloa"` and `"ric"` accept an array element as an indicator**
+  (`m.if_then(b[1], ...)`); they raised `AttributeError`, as did `repr` of one.
+- **Disjunctions accept every bounded elementwise function.** `tanh`, `atan`, `log10`,
+  `sigmoid`, `cosh`, `x**-2`, `2.0**x`, `max`, `min` and others were refused with "its
+  interval enclosure is unbounded".
+- **`solver="sgo"` returns values in the declared shape** (a scalar came back as `(1,)`) and
+  holds its incumbents to the model's own feasibility check, so a row with small terms no
+  longer ends in `error`.
 - **A certificate no longer survives a feasible point that refutes it.** When a verified
   point crossed the proved bound, or the result said `infeasible`, the contradiction was
   logged and the certificate kept. The certificate and bound are now withdrawn and the
