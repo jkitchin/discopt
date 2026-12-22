@@ -27632,4 +27632,38 @@ A 30 s solve of `cold13_95`, by the clock: the dive starts at 3.1 s, after the e
 (1.7 s without a point here); its point is in at about 20.2 s; the phase runs beside it to its
 own end at 21.0 s; the solve ends at 25.9 s. So the dive's window (3.1 to 25.5 s) can grow at
 both ends without a faster dive: start it before the early primal, and find what the 5 s
-after the point are spent on. Neither is measured on a panel.
+after the point are spent on. Both were tried in 203, without a clear gain.
+
+## 203. #2676: a wider window for the dive - tried, not kept (2026-12-22)
+
+202.5 left the dive's window (3.1 to 25.5 s of a 30 s solve) as the next lever. Profiled on
+`cold13_95`: before the dive start, the early primal pass (1.7 s) and the convexity check;
+after its point, `repair_point`, 2.8 s in 8 LSQR solves that each run to about their
+iteration cap, on a point already within 5e-9 of its rows. The repair stops at the solve's
+deadline and the verified point is then published unrepaired, so the dive can use that time.
+
+**Tried** (commit `1ebc889`, reverted): on a model with a constant objective, where the first
+verified point ends the solve, start the dive before the early pass and the convexity check,
+and end its window at 0.95 of the limit instead of 0.85. That is 22.1 -> 26.8 s of dive, all
+of it tree search (OBBT takes its two rounds, 5-6 s, either way); on `warm31_95` 369 -> 475
+nodes, no integer assignment reached in either.
+
+**Panel**: MINLPLib has 22 instances with a constant objective and integer columns, all
+gastrans; all were run, plus the small `gastrans`. `time_limit=30`, arms interleaved with
+alternating order, one solve at a time on 4 cores. Solves with a point:
+
+| engine, instances | 0.85 window | wider window |
+|---|---|---|
+| Rust (`highspy` blocked), all 23 | 11 | 12 |
+| HiGHS, all 23 | 9 | 10 |
+| Rust, 12 of them, 2 more repetitions | 13/24 | 15/24 |
+| total | 33/70 | 37/70 |
+
+Every point passes `verify_point`. Of the 70 pairs 62 agree, 6 favour the wider window and 2
+the old one (HiGHS `warm31_95`, Rust `mild11_95`); a two-sided sign test gives p = 0.29. That
+is not measurably helpful, and it is neither a port nor a prerequisite, so section 5's bar for
+a default is not met. The panel would not resolve a true gain of this size (4 in 70) either.
+
+What the pairs do show: `cool12_95`, `cool14`, `mild10` and `warm31_95` have no point in any
+of their 6 Rust solves here. 20% more search does not reach them, so the lever for those is
+which nodes the dive visits, not how long it runs.
