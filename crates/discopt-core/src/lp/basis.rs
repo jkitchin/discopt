@@ -48,15 +48,30 @@ pub struct Basis {
     pub dse: Option<std::sync::Arc<DseWeights>>,
 }
 
-/// Dual steepest-edge weights of a basis: `key` fingerprints the basis matrix (the
-/// basic columns' entries, `dual::DseCarry::key`), `w` the weight of each basic
-/// column, sorted by column.
+/// Dual steepest-edge weights of a basis, with the fingerprints that say which of them
+/// still hold in another basis (`dual::DseCarry`).
 #[derive(Debug)]
 pub struct DseWeights {
-    /// Fingerprint of the basis matrix the weights belong to.
-    pub key: u64,
-    /// `(column, weight)` for every basic column, sorted by column.
-    pub w: Vec<(usize, f64)>,
+    /// Fingerprint of the basis core (the rows without a basic singleton column).
+    pub core: u64,
+    /// `(column, weight, row)` for every basic column, sorted by column: `row` is the
+    /// fingerprint of a basic singleton's row, 0 for a core column.
+    pub w: Vec<(usize, f64, u64)>,
+}
+
+impl DseWeights {
+    /// The weights under new column numbers: `map(j)` is column `j`'s, `None` when it was
+    /// deleted. For a deletion of rows together with their basic slacks, which leaves
+    /// every other weight as it was.
+    pub fn remap(&self, map: impl Fn(usize) -> Option<usize>) -> std::sync::Arc<Self> {
+        let mut w: Vec<_> = self
+            .w
+            .iter()
+            .filter_map(|&(j, x, r)| map(j).map(|nj| (nj, x, r)))
+            .collect();
+        w.sort_unstable_by_key(|e| e.0);
+        std::sync::Arc::new(DseWeights { core: self.core, w })
+    }
 }
 
 impl PartialEq for Basis {

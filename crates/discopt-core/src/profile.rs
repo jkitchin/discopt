@@ -273,6 +273,9 @@ counters!(
     // #2674: HiGHS's first-root separation cap (`DISCOPT_MILP_ROOT_SEPA_CAP`) lowered
     // the root loop's round budget below the caller's `cut_rounds`.
     RootSepaCapApplied,
+    // #2795: the adaptive cap stopped the root loop past HiGHS's cap, its rounds having
+    // become dearer than the ones before it.
+    RootSepaExtraStop,
     // #2722: the cap applied on the root of a search re-deciding a reduced problem's
     // `Infeasible` verdict (`DISCOPT_MILP_REDECIDE_SEPA_CAP`).
     RootSepaCapReDecide,
@@ -912,6 +915,8 @@ counters!(
     HeurEffortRefused,
     // Leaving rows tolerated at the noise level (DISCOPT_LP_DUAL_NOISE_ROWS).
     DualNoiseRowTolerated,
+    // Runs of noise rows after which the rest were left out together (`noise_row_run`).
+    DualNoiseRowsLeftOut,
     // Objective lattices that needed the interval (inequality) rule.
     ObjLatticeInterval,
     // DISCOPT_LP_SUBTOL_LADDER: extra rungs tried / vertex certified by them.
@@ -1323,6 +1328,9 @@ counters!(
     MilpOrbitopes,
     MilpOrbitopeColumns,
     MilpOrbitopeFixings,
+    // Orbitopes whose column indices do not ascend: only `DISCOPT_MILP_ORBITOPE_ANY_ORDER`
+    // finds them (#2795).
+    MilpOrbitopesReordered,
     MilpSymDynGenerators,
     MilpSymDynFixings,
     MilpSymDynNodes,

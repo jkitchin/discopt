@@ -27546,3 +27546,119 @@ Without `highspy` the class is no longer lost, and the LPs now cost about what H
 Rust engine is still two points behind in 12 solves, which is within what two repetitions of
 the same arm vary by (HiGHS: 6, then 8). HiGHS stays the default where installed until a
 larger panel separates them.
+
+## 202. #2795: the Rust MILP route against HiGHS, and orbitopes in any column order (2026-12-22)
+
+**Question.** After #2782 the Rust MILP route certified 34 of 44 solves of 22 MINLPLib binary
+quadratic and assignment models at 30 s, HiGHS 42, with a both-certified wall geomean of 1.49.
+Where does the time go, and which certificates can be reached?
+
+**Protocol.** `scip_parity_panel.py run --arms highs,rust`, 30 s, 2 workers, 2 repetitions,
+`highspy` blocked in the Rust arm. HiGHS may use up to 4 threads, the Rust engine uses one.
+
+### 202.1 Result
+
+| | issue baseline | now |
+|---|---|---|
+| Rust certified | 34/44 | **40/44** |
+| HiGHS certified | 42/44 | 43/44 |
+| wall geomean Rust/HiGHS, both certified | 1.49 (16) | **1.198** (19) |
+
+0 wrong answers. Reached at 30 s in both repetitions: edgecross20-040 (28.4 and 29.4 s, no
+margin), maxcsp-geo50-20-d4-75-36 (18.3, 18.8), graphpart_3pm-0344-0344 (24.2, 29.1). **Not
+reached: edgecross10-050 (bound 216-276 of 276) and tls5 (bound 5.3-6.1 of 10.3), 0 of 2 each.**
+The chimera_mis pair is faster than HiGHS (0.49, 0.33); the worst ratio is
+graphpart_2pm-0077-0777 (2.55, 3.4 s against 1.3 s).
+
+### 202.2 What was found
+
+Time outside the search (no effect on it):
+
+- **Reported duals.** After a certified solve the fixed-integer LP behind `constraint_duals`
+  went to the interior point, because `prefer_pounce` is the default NLP solver's name. 6.1 s
+  against 0.006 s with the simplex on graphpart_clique-20 (a 1.0 s search), 2.5 against 0.017
+  on graphpart_clique-30, 1.95 against 0.048 on maxcsp. The route now asks the simplex first
+  and the interior point only when it does not finish.
+- **The #844 reserve.** `Model.solve` held 35 % of the budget back for a fallback that branches
+  on integer products, also on models that are solved as an exact pure MILP
+  (graphpart_3pm-0344-0344 stopped at 19.5 s holding the optimum).
+  `DISCOPT_EXACT_MILP_FULL_BUDGET`.
+- **Python set-up**: product scans repeated on a model already proven a pure MILP, and a row
+  loop in `coefficient_tightened`. maxcsp 6.3 -> 5.1 s, edgecross20-040 2.14 -> 1.79 s.
+
+Same path, less work (node counts unchanged): clique lists as flat arrays and neighbourhood
+queries by marking, the similar-row pass through a column index, the sparse residual of the
+Gomory BTRAN, Farkas checks over the ray's support, one LU copy per node LP.
+
+Path-changing, each with an opt-out:
+
+- **`DISCOPT_MILP_ROOT_SEPA_CAP=adaptive`** (default, was off). Section 198's hard cap cost
+  `enlight_hard`. What separates the classes is the cost of the rounds past HiGHS's cap:
+  1.8-2.9 times the LP iterations of the rounds before it on edgecross, 0.6-1.3 times on
+  `enlight_hard`. The loop goes on while they stay below 1.5 times.
+- **`DISCOPT_LP_NOISE_ROW_RUN`**: 33,667 of maxcsp's 45,421 dual iterations looked at rows
+  violated by at most 1e-7 that nothing can repair, one BTRAN, PRICE and certificate check each.
+  After 16 in a row the rest are left out together.
+- **`DISCOPT_MILP_RENS_BOTH_RATES`**: on maxcsp 33,837 implied integers made an LP point with
+  all 1,000 binaries free count as "97 % fixed", so root RENS handed over the whole problem. The
+  dive must now fix enough of the branching columns too: native 27 -> 9.2 s, 31 -> 1 nodes.
+- **`DISCOPT_LP_DUAL_DSE_CARRY_ROWS`**: steepest-edge weights survive added and dropped cut rows
+  whose slacks are basic. 257 -> 2 exact-weight starts on an edgecross20-040 permutation, about
+  0.15 s each at 5,000 rows; pivots per second +9 to +30 % on edgecross20-040, about +7 % on
+  edgecross10-050. On the 36 native solves of the class outside the targets (originals and one
+  permutation) certified 32 -> 33 of 36 and wall 0.86 over the first 29 both-certified pairs.
+
+### 202.3 Orbitopes in any column order
+
+graphpart_clique-20 certified in 1.0 s, and in none of three row/column permutations within
+28 s, before and after the changes above; HiGHS (one thread) takes 2.1 s on two of them. The
+detector accepted a chain only if the column indices ascend along its rows and columns.
+
+- The common order the lex argument needs is one order of the columns, not the index. List every
+  orbitope row by row in chain order, then the other columns: the swap of two adjacent orbitope
+  columns moves no other structural column and the orbitopes are disjoint, so the first
+  difference is always at `C_j[alpha]` (`Symmetry::align_order`, which derives the lex rows of
+  `DISCOPT_MILP_SYM_LEX` again in that order).
+- A swap does not say which end of a transposition belongs to which column. A second swap does.
+- Swaps that form any tree generate the full symmetric group, not only a path.
+- The widest orbitope first: with a second symmetry (the mirror image of the vertices) some
+  generators are products, and one of those taken first hid the 3-part orbitope (2 columns on
+  permutation 1).
+- Rows of implied integers last. Without this, permutation 2 took 19.6 s instead of 1.4.
+
+`DISCOPT_MILP_ORBITOPE_ANY_ORDER` (default ON). The joint soundness test (every orbit of feasible
+points keeps its lex maximum under the chains and the lex rows, exhaustively) runs on 8 column
+orders of each model, with both detectors.
+
+| panel, `=0` vs default | result |
+|---|---|
+| 12 symmetric models of the class, 2 permutations each, 28 s native | certified 18 -> **21** of 24; clique-20 28+ -> 1.6-1.7 s twice, clique-30 28+ -> 20.6 s; node counts identical on the 18 both certify |
+| MIPLIB-38, 3 orderings, 20 s | 0 problems in 228 checks, certified 99 = 99, nodes 16,350 = 16,350 on the 33 always-certified rows; fired on p0201, b-ball and neos-3118745-obra |
+
+The panel's own bar (a net gain on MIPLIB) and its 2e median (0.019 -> 0.025 over 5 open rows, on
+one of which the flag acts) do not pass; it graduates as neutral there and helpful on its class.
+
+### 202.4 Section 5 panels of the other five, toggled together
+
+- **MIPLIB-38**, 3 orderings, 20 s (228 checks): 0 problems, no instance lost or gained in every
+  repetition, certified 99 = 99 counting coin-flip rows (96 -> 95 without them), 0 dual losses,
+  no incumbent lost, wall geomean 1.006 over 97 both-certified solves. The median primal gap over
+  7 open rows is worse (1e-9 -> 0.016).
+- **`enlight_hard`** lost one ordering of three and needed more nodes in all three. Attributed
+  over 8 orderings to the weight carry (8/8 without it, 7/8 with it), then over **20 orderings:
+  17 = 17 certified, wall geomean 9.8 -> 10.1 s, nodes 429 -> 864**. So it costs nodes but neither
+  certificates nor, beyond 3 %, time. Keeping exact weights in the root loop only was tried and
+  rejected: the nodes come back, and so do the 113 exact starts that the change removes
+  (edgecross20-040 then misses 28 s).
+- **In-repo corpus** (all six flags, 74 `.nl`, 20 s): 0 wrong bounds, 143 incumbent checks,
+  certified 59 -> 58. The one lost, `tspn10`, sits at the limit: over 3 interleaved repetitions at
+  40 s both arms certify, 22.9, 21.0, 24.8 s with the flags off and 22.1, 22.9, 21.2 on.
+
+### 202.5 What is left
+
+On row and column permutations at 28 s the Rust engine certifies tls5 in 0 of 3, edgecross20-040
+in 0 of 3 and edgecross10-050 in at most 1 of 3, where one-thread HiGHS certifies edgecross20-040
+and edgecross10-050 in 4 of 4 orderings (11-24 s) and tls5 in 2 of 4. So the edgecross20-040
+certificate above depends on the ordering, and a real gap remains: 86 % of that search is dual
+simplex pivots at about 4,000 a second against HiGHS's 4,900, and the tree needs more of them.
+The hard cap does not close it either (0 more certificates over 15 instances and orderings).

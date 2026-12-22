@@ -12920,7 +12920,18 @@ class Model:
                 # on the model's 420-term rows) and its reserve cut the engine to 65 % of
                 # the budget -- solves stopping at 8.6-17.7 s of a 20 s limit.
                 if _is_in_scope(self) and classify_problem(self) != ProblemClass.MILP:
-                    _fb_reserve = 0.35 * _remaining_tl
+                    # #2795: a binary-product model that linearizes exactly IS solved
+                    # by the MILP engine, so it is the linear case above.
+                    from discopt.solver import _exact_milp_full_budget
+
+                    _exact_milp = _exact_milp_full_budget(
+                        self, None if time_limit is None else _t_solve0 + float(time_limit)
+                    )
+                    # The probe's walk ran after ``_prework_s`` was read: charge it.
+                    _prework_s = _time.perf_counter() - _t_solve0
+                    _PREWORK.seconds = _prework_s
+                    _remaining_tl = max(0.0, time_limit - _prework_s)
+                    _fb_reserve = 0.0 if _exact_milp else 0.35 * _remaining_tl
                     # NOTE: scope is checked here, but whether the engine can actually
                     # build its incremental structure is only known once it runs (see
                     # ``require_incremental`` below). A model that is in scope yet

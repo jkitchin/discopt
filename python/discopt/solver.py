@@ -13813,7 +13813,67 @@ def _objective_syntactically_convex(model: Model) -> bool:
         return False
 
 
-def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
+def _exact_milp_full_budget(model: Model, deadline: Optional[float]) -> bool:
+    """Whether *model* is solved as an exact pure MILP (#187), so ``Model.solve`` must
+    not withhold the #844 no-incumbent reserve from it (#2795).
+
+    The reserve pays for an LP-per-node B&B that branches on integer products. A linear
+    integer model was already exempt, because that fallback is weaker than the MILP
+    engine it takes 35 % of the budget from; a model whose products all linearize
+    exactly is the same case, one reformulation later. Measured at ``time_limit=30``:
+    graphpart_3pm-0344-0344 stopped at 19.5 s holding the optimum and bound -53, and the
+    re-entry that spent the rest restarted from the root and reached only -55.
+
+    The probe is the one ``solve_model`` asks (cached on the model), so this moves its
+    cost rather than adding to it. ``deadline`` is an absolute ``perf_counter`` time; a
+    probe it stops answers "no". ``DISCOPT_EXACT_MILP_FULL_BUDGET=0`` restores the
+    reserve on these models, for an A/B."""
+    raw = os.environ.get("DISCOPT_EXACT_MILP_FULL_BUDGET", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw not in ("1", "true", "yes", "on", ""):
+        raise ValueError(
+            f"DISCOPT_EXACT_MILP_FULL_BUDGET={raw!r} is not recognized (expected 1 or 0)"
+        )
+    from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
+    from discopt._relax.finite_domain_substitution import has_finite_domain_work
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+    if not (has_binary_multilinear_work(model) or has_finite_domain_work(model)):
+        return False
+    try:
+        return _exact_binary_multilinear_milp(model, deadline=deadline) is not None
+    except WalkDeadlineReached:
+        return False
+
+
+def _no_nonlinear_terms(model: Model, abort_deadline: Optional[float] = None) -> bool:
+    """Whether the DAG-walking term classifier finds no nonlinear term in *model*,
+    memoised on the model's structure (``discopt._structure_memo``): the exact-MILP probe
+    and the MILP engine's entry check ask it of the same reformulation (#2795). A walk
+    ``abort_deadline`` stops raises ``WalkDeadlineReached`` and is not recorded."""
+    from discopt._relax.term_classifier import classify_nonlinear_terms
+    from discopt._structure_memo import structure_memo
+
+    def compute(m: Model) -> bool:
+        nl = classify_nonlinear_terms(m, abort_deadline=abort_deadline)
+        return not (
+            nl.bilinear
+            or nl.trilinear
+            or nl.multilinear
+            or nl.monomial
+            or nl.fractional_power
+            or nl.bilinear_with_fp
+            or nl.ratio_of_products
+            or nl.general_nl
+        )
+
+    return structure_memo(model, "no_nonlinear_terms", compute)
+
+
+def _exact_binary_multilinear_milp(
+    model: Model, deadline: Optional[float] = None
+) -> Optional[Model]:
     """The exact pure-MILP linearization of *model* (#187), or ``None``.
 
     ``binary.multilinear`` returns the model itself when it abstains; a reformed
@@ -13848,7 +13908,7 @@ def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
     # and nothing is cached: an unfinished probe is not an answer.
     from discopt._relax.presolve_deadline import WalkDeadline
 
-    abort = getattr(model, "_solve_deadline", None)
+    abort = deadline if deadline is not None else getattr(model, "_solve_deadline", None)
     walk = WalkDeadline(abort)
     walk.check()
     # #2487: nonlinear terms of unary-defined discrete columns are tabulated as
@@ -13861,21 +13921,10 @@ def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
     reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
     if reformed is not source:
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
-        from discopt._relax.term_classifier import classify_nonlinear_terms
 
         walk.check()
-        nl = classify_nonlinear_terms(reformed, abort_deadline=abort)
+        pure_milp = _no_nonlinear_terms(reformed, abort)
         walk.check()
-        pure_milp = not (
-            nl.bilinear
-            or nl.trilinear
-            or nl.multilinear
-            or nl.monomial
-            or nl.fractional_power
-            or nl.bilinear_with_fp
-            or nl.ratio_of_products
-            or nl.general_nl
-        )
         if pure_milp and classify_problem(reformed) == ProblemClass.MILP:
             result = reformed
             # Whether the finite-domain tabulation built it (read by the
@@ -24074,6 +24123,7 @@ def solve_model(
     # ``classify_problem`` reads the exact quadratic form, so it is the gate.
     # (``_already_linear`` is computed before the convexity rewrites; #1712.)
 
+    _exact_milp_adopted = False
     if (
         not _already_linear
         and _presolve_deadline.afford("binary_multilinear")
@@ -24181,6 +24231,10 @@ def solve_model(
                     _cyc.get("bound"),
                 )
             model = _bml
+            # Proven a pure MILP by both classifiers (rows added above are linear), so
+            # the product and factorable scans below have nothing to find (#2795: 1 s
+            # on a 34k-row reform).
+            _already_linear = _exact_milp_adopted = True
             model._convexity_classification_cache = None
             model._convexity_time_budget = _convexity_time_budget
             # Carry the absolute deadline onto the reformulated model too,
@@ -24240,8 +24294,10 @@ def solve_model(
     # nothing.
     _factorable_expired = _presolve_deadline.abandon_hook("factorable")
 
-    if _presolve_deadline.afford("factorable") and has_factorable_work(
-        model, deadline=_factorable_expired
+    if (
+        not _exact_milp_adopted
+        and _presolve_deadline.afford("factorable")
+        and has_factorable_work(model, deadline=_factorable_expired)
     ):
         # Tighten variable bounds with FBBT *before* the reform so its interval
         # checks see finite bounds. A fractional-power-of-product lift (issue
@@ -42106,9 +42162,10 @@ def _mip_recover_relaxation_duals(
     Pass ``Q_orig`` for QP-style relaxations; omit it for LP-style. QP/MIQP
     recovery is HiGHS-free and always uses POUNCE (issue #359); LP/MILP recovery
     uses POUNCE under ``prefer_pounce`` and the pure-Rust simplex otherwise
-    (issue #356) — both expose HiGHS-convention duals. This is reporting only:
-    the recovered duals populate SolveResult sensitivity, they are not consumed
-    for bound tightening. Returns ``(None, None, None)`` if recovery is
+    (issue #356); ``backend`` names the engine to use first. All expose
+    HiGHS-convention duals. This is reporting only: the recovered duals populate
+    SolveResult sensitivity, they are not consumed for bound tightening. Returns
+    ``(None, None, None)`` if recovery is
     unavailable (no time left in ``time_limit``, solver missing, the
     fix-and-resolve LP/QP itself fails, or layout mismatch).
 
@@ -42116,7 +42173,7 @@ def _mip_recover_relaxation_duals(
     the returned dicts — they reflect the act of fixing, not feasibility of
     the original integer-feasible point.
     """
-    if backend not in (None, "highs"):
+    if backend not in (None, "highs", "simplex"):
         raise ValueError(f"unknown dual-recovery backend {backend!r}")
     if time_limit is not None and time_limit <= 0.0:
         # The caller's time limit is spent. Duals are reporting only, so recovering
@@ -42124,6 +42181,30 @@ def _mip_recover_relaxation_duals(
         # 125k-column stochastic facility-location MILP that used its whole limit).
         logger.info("MIP dual recovery skipped: no time left in the solve's time limit")
         return None, None, None
+    if backend == "simplex" and Q_orig is None:
+        # The Rust MILP route recovers with the engine that solved the MILP, as the
+        # HiGHS route does (#2795). ``prefer_pounce`` is the default NLP solver's name, so
+        # it used to send this LP to the interior point: with the integers fixed that took
+        # 6.0 s on graphpart_clique-20 after a 1.0 s search, against 6 ms here. The caller's
+        # preference stands only when the simplex does not finish.
+        t_rec = time.perf_counter()
+        duals = _mip_recover_relaxation_duals(
+            model,
+            lp_data=lp_data,
+            x_flat=x_flat,
+            n_orig=n_orig,
+            A_ub=A_ub,
+            b_ub=b_ub,
+            A_eq=A_eq,
+            b_eq=b_eq,
+            time_limit=time_limit,
+        )
+        if duals[0] is not None or not prefer_pounce:
+            return duals
+        if time_limit is not None:
+            time_limit -= time.perf_counter() - t_rec
+            if time_limit <= 0.0:
+                return duals
     try:
         if Q_orig is not None:
             # QP/MIQP dual recovery is HiGHS-free (issue #359): always POUNCE.
@@ -47661,8 +47742,6 @@ def _milp_is_exactly_linear_uncached(model: Model) -> bool:
     ``unbounded`` at the root. A pure-MILP engine must defer any model carrying
     nonlinear terms to the spatial / NLP path (which keeps those constraints).
     """
-    from discopt._relax.term_classifier import classify_nonlinear_terms
-
     _degree_linear, _zero_q_linear = _repr_linearity(model)
     if not _degree_linear:
         # #1614 A-21: not linear by degree, but every degree-2 piece has an exactly
@@ -47671,17 +47750,7 @@ def _milp_is_exactly_linear_uncached(model: Model) -> bool:
         # below would count the zero-coefficient product as bilinear.
         return _zero_q_linear
 
-    _nl = classify_nonlinear_terms(model)
-    if (
-        _nl.bilinear
-        or _nl.trilinear
-        or _nl.multilinear
-        or _nl.monomial
-        or _nl.fractional_power
-        or _nl.bilinear_with_fp
-        or _nl.ratio_of_products
-        or _nl.general_nl
-    ):
+    if not _no_nonlinear_terms(model):
         return False
 
     # Authoritative linearity backstop (defense-in-depth). The term classifier
@@ -50035,6 +50104,7 @@ def _solve_milp_simplex(
                 b_eq=_b_eq_m,
                 time_limit=time_limit - (time.perf_counter() - t_start),
                 prefer_pounce=prefer_pounce,
+                backend="simplex",
             )
         except Exception as _exc:  # pragma: no cover - defensive
             logger.debug("simplex MILP dual recovery failed: %s", _exc)

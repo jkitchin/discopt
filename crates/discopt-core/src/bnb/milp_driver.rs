@@ -34,6 +34,7 @@ use crate::lp::cover::separate_cover_csc;
 use crate::lp::crossover::LpView;
 use crate::lp::cut_select::select_cuts;
 use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
+use crate::lp::simplex::dual::dse_after_row_deletion;
 use crate::lp::simplex::linsolve::{FeralLU, LinearSolver};
 use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::scaling::MAX_LINE_RANGE;
@@ -1968,8 +1969,9 @@ fn remap_basis_after_delete(b: &Basis, col_map: &[usize]) -> Option<Basis> {
             (nj != usize::MAX).then_some(nj)
         })
         .collect();
+    let dse = dse_after_row_deletion(b, |j| (col_map[j] != usize::MAX).then_some(col_map[j]));
     Some(Basis {
-        dse: None,
+        dse,
         basic_vars,
         col_status,
     })
@@ -4270,45 +4272,86 @@ fn root_gap_exit_enabled() -> bool {
     }
 }
 
-/// `DISCOPT_MILP_ROOT_SEPA_CAP` (#2674): HiGHS's first-root separation round cap,
+/// What `DISCOPT_MILP_ROOT_SEPA_CAP` asks of the root separation loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootSepaCap {
+    /// `0`: run to the caller's `cut_rounds`.
+    Off,
+    /// `1`: stop at HiGHS's cap ([`highs_max_sepa_rounds`]).
+    Hard,
+    /// `adaptive`: past HiGHS's cap, go on while rounds stay cheap ([`ExtraRounds`]).
+    Adaptive,
+}
+
+/// `DISCOPT_MILP_ROOT_SEPA_CAP` (#2674, #2795): HiGHS's first-root separation round cap,
 /// `maxSepaRounds = 2 sqrt(maxTreeSizeLog2)` (`HighsMipSolverData.cpp`,
 /// `evaluateRootNode`, applied when `numRestarts == 0`), on the root loop of the
 /// HiGHS stack (`DISCOPT_MILP_ROOT_CMIR` on). Bound-changing: fewer rounds can leave a
-/// weaker root, and the time they would have cost goes to the search. Before it the
-/// loop ran to the caller's `cut_rounds` (150): on `chimera_mis-01` the root added
-/// about one cut a round for all 150 rounds (26 s of a 30 s solve) where HiGHS stops
-/// at its cap of 87, reaching the same bound (-489) at round 87.
-/// **Default OFF**, a documented opt-in; `=1` arms it, garbage is refused. Graduated
-/// with the #2674 bundle (performance-plan section 193) and returned to OFF before that
-/// PR merged (section 198): inside the bundle, bundle against bundle-minus-cap on
-/// MIPLIB's `enlight_hard`, `gsvm2rl3` and `enlight8` (5 row/column orderings, 20 s,
-/// Rust route), `enlight_hard` certified in 5 of 5 orderings without the cap and 1 of 5
-/// with it, a certification regression (bar 1b). On the MINLP corpus plus the #2674
-/// instances (30 s, Rust engine) the cap gains `edgecross20-040`,
-/// `maxcsp-geo50-20-d4-75-36` and `cvxnonsep_nsig30` and loses none, so it is not the
-/// default until the enlight class stops needing the extra root rounds (#2700: HiGHS
-/// pairs the cap with root restarts and node separation). Alone it is harmful: its own §5
-/// panel (#2722, 2026-12-20, MIPLIB-38, Rust route, 20 s) lost 2 certified instances
-/// (`enlight_hard`, `gsvm2rl3`) and took `enlight8` from 81 to 3073 nodes (1.5 -> 5.8 s),
-/// though on HiGHS's `infeasible-mip1` it takes the solve from 0.60 to 0.14 s (the
-/// uncapped loop runs about 143 rounds, the bound rising every round so the stall rule
-/// never fires). HiGHS pairs the cap with root restarts and a tree that closes
-/// `enlight8` in 247 nodes (#2700). On the bundle panel `enlight_hard` certified in
-/// both arms, at a cost (345 -> 1,749 nodes, 5.6 -> 10.0 s; `enlight8` 103 -> 725 nodes,
-/// 1.6 -> 2.3 s, both reps), `gsvm2rl3` proved order-sensitive (OFF certified 1 of 7
-/// row/column orderings, the bundle 3 of 7), and over the rows both arms certified the
-/// bundle took 21-34 % fewer nodes; on chimera_mis-01 (Rust engine) the cap is decisive
-/// (3 nodes vs unsolved at 120 s).
-/// The same cap on the re-decision search alone (#2722, written while this one was
-/// still default OFF): [`redecide_sepa_cap_enabled`].
-fn root_sepa_cap_enabled() -> bool {
+/// weaker root, and the time they would have cost goes to the search.
+///
+/// The hard cap (`1`) gains `edgecross10-050` and `edgecross20-040` at 30 s but costs
+/// MIPLIB's `enlight_hard` its certification in 4 of 5 row/column orderings
+/// (performance-plan section 198). What separates the two is the cost of the rounds past
+/// the cap: on the edgecross pair they take 1.8-2.9x the LP iterations of the rounds
+/// before it, and every node LP then inherits that dearer LP; on `enlight_hard` 0.6-1.3x
+/// in all five orderings. `adaptive` stops on that measurement.
+///
+/// Garbage is refused.
+fn root_sepa_cap() -> RootSepaCap {
     #[cfg(test)]
-    if ROOT_SEPA_CAP_ON.with(|c| c.get()) {
-        return true;
+    if let Some(c) = ROOT_SEPA_CAP_TEST.with(|c| c.get()) {
+        return c;
     }
     match std::env::var("DISCOPT_MILP_ROOT_SEPA_CAP") {
-        Err(_) => false,
-        Ok(v) => parse_switch("DISCOPT_MILP_ROOT_SEPA_CAP", &v),
+        Err(_) => RootSepaCap::Adaptive,
+        Ok(v) if v.trim().eq_ignore_ascii_case("adaptive") => RootSepaCap::Adaptive,
+        Ok(v) if parse_switch("DISCOPT_MILP_ROOT_SEPA_CAP", &v) => RootSepaCap::Hard,
+        Ok(_) => RootSepaCap::Off,
+    }
+}
+
+/// The adaptive root round budget: whether separation may go on past HiGHS's cap.
+///
+/// A round past the cap is worth running only while it is as cheap as the rounds the cap
+/// allows. Its LP re-solve is the measure, and a deterministic one: when the re-solves
+/// get dearer the added rows are making the root LP harder, and that cost is paid again
+/// at every node. The loop stops once the rounds past the cap have taken, on average,
+/// more than [`EXTRA_ROUND_COST`] times the simplex iterations of a round before it. The
+/// first LP is a cold solve and is not counted.
+#[derive(Default, Debug)]
+struct ExtraRounds {
+    within: (usize, usize),
+    past: (usize, usize),
+}
+
+/// See [`ExtraRounds`]. Between the largest ratio measured on `enlight_hard` (1.26) and
+/// the smallest on the edgecross pair (1.77).
+const EXTRA_ROUND_COST: f64 = 1.5;
+/// Rounds past the cap before their average is read: one dear re-solve is not a trend.
+const EXTRA_ROUND_MIN: usize = 5;
+
+impl ExtraRounds {
+    /// Record round `round`'s LP and answer whether the loop may go on after it.
+    fn go_on(&mut self, round: usize, cap: usize, iters: usize) -> bool {
+        if round == 0 {
+            return true;
+        }
+        let side = if round < cap {
+            &mut self.within
+        } else {
+            &mut self.past
+        };
+        side.0 += 1;
+        side.1 += iters;
+        if self.past.0 < EXTRA_ROUND_MIN {
+            return true;
+        }
+        // With no round before the cap there is nothing to compare against: HiGHS's cap.
+        if self.within.0 == 0 {
+            return false;
+        }
+        let mean = |(n, it): (usize, usize)| it as f64 / n as f64;
+        mean(self.past) <= EXTRA_ROUND_COST * mean(self.within).max(1.0)
     }
 }
 
@@ -4317,13 +4360,10 @@ fn root_sepa_cap_enabled() -> bool {
 /// problem's `Infeasible` verdict on the original ([`ReDecideInfeasible`]).
 /// **Default ON**; `=0` opts out, garbage is refused. Read per solve.
 ///
-/// **Why only there.** When this was written `DISCOPT_MILP_ROOT_SEPA_CAP` (the cap
-/// everywhere) was OFF, measured harmful alone: on feasible MIPLIB-38 instances our tree
-/// needed the extra root rounds (#2700). It graduated with the #2674 bundle and was
-/// returned to OFF before that PR merged (it still costs `enlight_hard`), so this flag
-/// is again the only cap armed by default; with the general cap set on, this one's `=0`
-/// alone changes nothing. That harm
-/// is on searches that look for an optimum. This search runs only after the reduced
+/// **Why only there.** The same hard cap everywhere (`DISCOPT_MILP_ROOT_SEPA_CAP=1`) is
+/// harmful: on feasible MIPLIB-38 instances our tree needs the extra root rounds (#2700),
+/// so the general default is the adaptive form ([`ExtraRounds`]). With the general cap
+/// at `1`, this one's `=0` alone changes nothing. That harm is on searches that look for an optimum. This search runs only after the reduced
 /// search proved the reduced problem infeasible, a verdict presolve's rounding keeps
 /// from being a certificate ([`solve_presolved`]), so it confirms a verdict already
 /// reached rather than optimizes. HiGHS, which trusts its presolve, never runs it. On
@@ -4357,8 +4397,9 @@ thread_local! {
     /// Tests: this thread reads `DISCOPT_MILP_REDECIDE_SEPA_CAP` as `0` (the process
     /// environment is untouched; tests run in parallel).
     static REDECIDE_CAP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Tests: this thread reads `DISCOPT_MILP_ROOT_SEPA_CAP` as `1`.
-    static ROOT_SEPA_CAP_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: this thread's `DISCOPT_MILP_ROOT_SEPA_CAP`.
+    static ROOT_SEPA_CAP_TEST: std::cell::Cell<Option<RootSepaCap>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// While alive (and armed), this thread's top-level MILP search re-decides on the
@@ -5091,6 +5132,48 @@ thread_local! {
     static RENS_INTEGRAL_RATE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// The fixing rate of a RENS/RINS dive's box: the fixed share of `integral` (empty when
+/// [`rens_integral_rate_enabled`] is off), of the dive's own columns `free_ints`, or, under
+/// `both`, the smaller of the two ([`rens_both_rates_enabled`]).
+fn dive_fixing_rate(
+    integral: &[usize],
+    free_ints: &[usize],
+    both: bool,
+    l: &[f64],
+    u: &[f64],
+) -> f64 {
+    if integral.is_empty() {
+        return fixed_share(free_ints, l, u);
+    }
+    let r = fixed_share(integral, l, u);
+    if both {
+        r.min(fixed_share(free_ints, l, u))
+    } else {
+        r
+    }
+}
+
+/// `DISCOPT_MILP_RENS_BOTH_RATES` (#2795): a RENS/RINS dive must reach its target fixing
+/// rate among the columns it branches on as well as among HiGHS's integral columns
+/// ([`rens_integral_rate_enabled`]). An implied integer is determined by the others, so
+/// where presolve marks many of them the integral share says little about the size of the
+/// neighbourhood: on maxcsp-geo50-20-d4-75-36 (1,000 binaries, 33,837 products of two of
+/// them) an LP point with every product at 0 is "97 % fixed" with all 1,000 binaries free,
+/// so the root RENS handed over the whole problem, spent its budget (5.4 s) and found
+/// nothing, and the root RINS repeated it (4 s). Asking for both, the dive goes on to fix
+/// 60 % of the binaries, and the second retry finds the optimum: the whole search is 1 node
+/// and 9.9 s against 31 nodes and 27 s. Where the integral share is the smaller one
+/// (edgecross20-040) nothing changes. Primal only: the rate decides when a dive stops and
+/// hands over its sub-MIP. Default ON (panel: performance-plan section 202); `=0` restores
+/// the integral share alone. Garbage is refused.
+fn rens_both_rates_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_RENS_BOTH_RATES") {
+        Err(_) => true,
+        Ok(v) => parse_switch("DISCOPT_MILP_RENS_BOTH_RATES", &v),
+    })
+}
+
 /// `DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE` (#2674): a heuristic sub-MIP's root skips the
 /// legacy continuous-repair dive ([`try_dive_repair`]). HiGHS's sub-MIP root runs
 /// randomized rounding, shifting, the root reduced-cost heuristic and RENS
@@ -5608,12 +5691,8 @@ fn try_rens_highs(
     } else {
         Vec::new()
     };
-    let rate_cols: &[usize] = if integral.is_empty() {
-        &free_ints
-    } else {
-        &integral
-    };
-    let rate = |l: &[f64], u: &[f64]| fixed_share(rate_cols, l, u);
+    let both_rates = rens_both_rates_enabled();
+    let rate = |l: &[f64], u: &[f64]| dive_fixing_rate(&integral, &free_ints, both_rates, l, u);
     // HiGHS's dive domain propagates the objective against `upper_limit` as well as the
     // rows (`HighsDomain::ObjectivePropagation`, set up in `runSetup`): near an
     // incumbent that is what fixes a neighbourhood infeasible before its sub-MIP
@@ -8127,12 +8206,20 @@ fn solve_milp_node_search_sym(
     let deadline = std::time::Instant::now() + symmetry_detection_budget(opts.time_limit_s);
     let mut s = crate::bnb::milp_symmetry::detect(&f, 1000, Some(deadline));
     let orbs = if orb || orbitopal {
-        crate::bnb::milp_symmetry::orbitopes(&f, &s)
+        // Rows the search never branches on go last.
+        let mut implied = vec![false; opts.n_struct];
+        for &j in &opts.implied_int_cols {
+            if j < opts.n_struct {
+                implied[j] = true;
+            }
+        }
+        crate::bnb::milp_symmetry::orbitopes(&f, &mut s, &implied)
     } else {
         Vec::new()
     };
     let n_orbs = orbs.len();
     let n_orb_cols: usize = orbs.iter().map(|o| o.cols.len()).sum();
+    let n_reordered = orbs.iter().filter(|o| !o.in_index_order()).count();
     // The options copy that carries this model's orbitopes and automorphisms: it
     // reaches only the search below, on this model (both re-check the fingerprint).
     // With dynamic orbitopal fixing, the branching-order methods get only the
@@ -8210,6 +8297,7 @@ fn solve_milp_node_search_sym(
     incr_by(Ctr::MilpSymLexRows, s.rows.len() as u64);
     incr_by(Ctr::MilpOrbitopes, n_orbs as u64);
     incr_by(Ctr::MilpOrbitopeColumns, n_orb_cols as u64);
+    incr_by(Ctr::MilpOrbitopesReordered, n_reordered as u64);
     if dynamic {
         incr_by(Ctr::MilpSymDynGenerators, rest.len() as u64);
     }
@@ -11288,29 +11376,35 @@ fn solve_milp_node_search(
             (None, Some(rc)) => Some(t_start + std::time::Duration::from_secs_f64(rc.max(0.0))),
             (None, None) => None,
         };
-        // #2674: HiGHS's first-root round cap, `2 sqrt(maxTreeSizeLog2)`
-        // (`highs_max_sepa_rounds`), under `DISCOPT_MILP_ROOT_SEPA_CAP`. This comment
-        // used to say the cap was ported when it was not; the loop ran to `cut_rounds`.
+        // #2674, #2795: HiGHS's first-root round cap, `2 sqrt(maxTreeSizeLog2)`
+        // (`highs_max_sepa_rounds`), under `DISCOPT_MILP_ROOT_SEPA_CAP`: hard, or (the
+        // default) extended while rounds stay cheap (`ExtraRounds`).
         // A restarted search is already capped at the first root's rounds
         // (`search_with_restarts`), as HiGHS computes this cap only while
         // `numRestarts == 0`. The rounds of the second root pass (after root RENS) are
         // not counted against it; HiGHS runs a single extra round there, and so does
         // this loop under `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND` (`pass_cap` below).
         let redecide_cap = top_root && redeciding_infeasible() && redecide_sepa_cap_enabled();
-        let root_round_cap = if hs_stall_on
-            && (redecide_cap || root_sepa_cap_enabled())
-            && (!in_restarted_search() || in_sub_mip())
-        {
-            let cap = highs_max_sepa_rounds(&heur_is_int, &l_w[..ns], &u_w[..ns]);
-            if cap < opts.cut_rounds {
+        let cap_mode = root_sepa_cap();
+        let highs_round_cap = (hs_stall_on
+            && (redecide_cap || cap_mode != RootSepaCap::Off)
+            && (!in_restarted_search() || in_sub_mip()))
+        .then(|| highs_max_sepa_rounds(&heur_is_int, &l_w[..ns], &u_w[..ns]))
+        .filter(|&cap| cap < opts.cut_rounds);
+        let mut extra_rounds = None;
+        let root_round_cap = match highs_round_cap {
+            Some(_) if !redecide_cap && cap_mode == RootSepaCap::Adaptive => {
+                extra_rounds = Some(ExtraRounds::default());
+                opts.cut_rounds
+            }
+            Some(cap) => {
                 crate::profile::incr(crate::profile::Ctr::RootSepaCapApplied);
+                if redecide_cap {
+                    crate::profile::incr(crate::profile::Ctr::RootSepaCapReDecide);
+                }
+                cap
             }
-            if cap < opts.cut_rounds && redecide_cap {
-                crate::profile::incr(crate::profile::Ctr::RootSepaCapReDecide);
-            }
-            opts.cut_rounds.min(cap)
-        } else {
-            opts.cut_rounds
+            None => opts.cut_rounds,
         };
         for root_pass in 0..if root_rens_on { 2 } else { 1 } {
             if sub_root_cut_off {
@@ -11683,6 +11777,13 @@ fn solve_milp_node_search(
                 root_duals = root.dual.clone();
                 if prune_base.is_some() {
                     last_root_x = Some(root.x.clone());
+                }
+                if let (0, Some(e), Some(cap)) = (root_pass, extra_rounds.as_mut(), highs_round_cap)
+                {
+                    if !e.go_on(round, cap, root.iters) {
+                        crate::profile::incr(crate::profile::Ctr::RootSepaExtraStop);
+                        break;
+                    }
                 }
                 if hs_stall_on {
                     // HiGHS's root stall rule (`HighsMipSolverData.cpp:2215-2245`), ported
@@ -12377,9 +12478,16 @@ fn solve_milp_node_search(
                             })
                             .collect();
                         let new_rn = col_status.len();
+                        let dse = dse_after_row_deletion(rb, |j| {
+                            if j < n_base {
+                                Some(j)
+                            } else {
+                                keep[j - n_base].then(|| n_base + newidx[j - n_base])
+                            }
+                        });
                         root_basis = Some((
                             Basis {
-                                dse: None,
+                                dse,
                                 col_status,
                                 basic_vars,
                             },
@@ -12655,9 +12763,17 @@ fn solve_milp_node_search(
                         .collect();
                     let n_new = col_status.len();
                     let basic_count = col_status.iter().filter(|&&s| s == BASIC).count();
+                    let dse = dse_after_row_deletion(rb, |j| {
+                        if j < n_base {
+                            Some(j)
+                        } else {
+                            (j - n_base < n_old && keep[j - n_base])
+                                .then(|| n_base + newidx[j - n_base])
+                        }
+                    });
                     (basic_count == basic_vars.len()).then_some((
                         Basis {
-                            dse: None,
+                            dse,
                             col_status,
                             basic_vars,
                         },
@@ -22407,17 +22523,17 @@ mod tests {
     /// optimum (integer data) makes `Infeasible` the only right answer; with the cutoff
     /// 0.5 above it the optimum is still found. The search reaches the -28 point with
     /// `DISCOPT_MILP_ROOT_SEPA_CAP` on (the configuration the bug was found in; the cap
-    /// is a default-OFF opt-in), armed here for this thread only.
+    /// is adaptive by default), armed here for this thread only.
     #[test]
     fn highs_search_returns_no_point_above_the_cutoff_2722() {
         let _guard = crate::profile::test_guard();
         struct CapOn;
         impl Drop for CapOn {
             fn drop(&mut self) {
-                ROOT_SEPA_CAP_ON.with(|c| c.set(false));
+                ROOT_SEPA_CAP_TEST.with(|c| c.set(None));
             }
         }
-        ROOT_SEPA_CAP_ON.with(|c| c.set(true));
+        ROOT_SEPA_CAP_TEST.with(|c| c.set(Some(RootSepaCap::Hard)));
         let _cap = CapOn;
         let (n, m, ns) = (13, 4, 9);
         #[rustfmt::skip]
@@ -24361,6 +24477,26 @@ mod tests {
         assert!(cut_off >= 10, "the root cutoff fired on only {cut_off}");
     }
 
+    /// #2795: with many implied integers fixed by the LP point's box and every branching
+    /// column free, the integral share alone calls the whole problem a neighbourhood.
+    #[test]
+    fn dive_rate_needs_the_branching_columns_fixed_too_2795() {
+        // Columns 0..2 are branched on; 2..10 are implied integers, all fixed.
+        let l = vec![0.0; 10];
+        let mut u = vec![0.0; 10];
+        u[0] = 1.0;
+        u[1] = 1.0;
+        let (integral, free): (Vec<usize>, Vec<usize>) = ((0..10).collect(), vec![0, 1]);
+        assert_eq!(dive_fixing_rate(&integral, &free, false, &l, &u), 0.8);
+        assert_eq!(dive_fixing_rate(&integral, &free, true, &l, &u), 0.0);
+        // The integral share stays the binding one where it is the smaller.
+        let (mut l2, mut u2) = (vec![0.0; 10], vec![1.0; 10]);
+        (l2[0], u2[1]) = (1.0, 0.0);
+        assert_eq!(dive_fixing_rate(&integral, &free, true, &l2, &u2), 0.2);
+        assert_eq!(dive_fixing_rate(&[], &free, true, &l2, &u2), 1.0);
+        assert!(rens_both_rates_enabled(), "the default");
+    }
+
     /// `DISCOPT_HIGHS_RENS_INTEGRAL_RATE` (#2674): the dive's fixing rate counts
     /// implied-integer columns, fixed by propagation, over every integral column unfixed
     /// at the start, as HiGHS's `HeuristicNeighbourhood` does; the integer-only count
@@ -24390,15 +24526,35 @@ mod tests {
         assert!(checked > 0, "every gate was overridden by the environment");
     }
 
-    /// #2674 review: `DISCOPT_MILP_ROOT_SEPA_CAP` left the bundle and is default OFF
-    /// (performance-plan section 198: it costs `enlight_hard`'s certification).
+    /// #2795: past HiGHS's cap the root loop goes on exactly while a round costs no more
+    /// than 1.5 of the rounds before the cap, read from the fifth extra round on.
     #[test]
-    fn root_sepa_cap_defaults_off_2674() {
+    fn extra_root_rounds_stop_when_their_lps_get_dearer_2795() {
+        let run = |cap: usize, iters: &dyn Fn(usize) -> usize| {
+            let mut e = ExtraRounds::default();
+            (0..150)
+                .find(|&r| !e.go_on(r, cap, iters(r)))
+                .map_or(150, |r| r + 1)
+        };
+        // The cold first LP does not count, on either side.
+        assert_eq!(run(10, &|r| if r == 0 { 1000 } else { 40 }), 150);
+        // Up to 1.5x runs on; above it stops at the fifth extra round.
+        assert_eq!(run(10, &|r| if r < 10 { 40 } else { 60 }), 150);
+        assert_eq!(run(10, &|r| if r < 10 { 40 } else { 61 }), 15);
+        // One dear re-solve among cheap ones is not a trend.
+        assert_eq!(run(10, &|r| if r == 11 { 120 } else { 40 }), 150);
+        // Costs that climb later stop the loop later.
+        let climb = run(10, &|r| if r < 30 { 40 } else { 200 });
+        assert!((30..50).contains(&climb), "{climb}");
+        // Nothing to compare with: HiGHS's cap plus the five rounds of evidence.
+        assert_eq!(run(1, &|_| 40), 6);
+    }
+
+    /// #2795: the variable's three settings, and the adaptive default.
+    #[test]
+    fn root_sepa_cap_defaults_adaptive_2795() {
         if std::env::var_os("DISCOPT_MILP_ROOT_SEPA_CAP").is_none() {
-            assert!(
-                !root_sepa_cap_enabled(),
-                "DISCOPT_MILP_ROOT_SEPA_CAP must default OFF"
-            );
+            assert_eq!(root_sepa_cap(), RootSepaCap::Adaptive);
         }
     }
 

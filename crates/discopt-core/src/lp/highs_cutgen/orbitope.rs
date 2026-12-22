@@ -12,13 +12,13 @@
 //!
 //! An [`Orbitope`] is a `p x k` matrix of distinct integer structural columns with
 //! finite bounds. The detector (`bnb::milp_symmetry::orbitopes`) builds it only from
-//! **verified** formulation automorphisms `g_0, ..., g_{k-2}`, where `g_j` maps column
-//! `C_j` of the matrix elementwise onto `C_{j+1}` and back, and moves no other
-//! structural column. It also requires that the indices increase along every row,
-//! and that every column is ascending in the one common row order.
+//! formulation automorphisms `g_0, ..., g_{k-2}`, **verified** ones or products of
+//! them, where `g_j` maps column `C_j` of the matrix elementwise onto `C_{j+1}` and back,
+//! and moves no other structural column.
 //!
-//! For such `g_j`, in the global column-index order that the lex rows of
-//! `DISCOPT_MILP_SYM_LEX` also use, the first position where `x` and `g_j(x)` differ
+//! For such `g_j`, in the one column order that the lex rows of `DISCOPT_MILP_SYM_LEX`
+//! also use (`Symmetry::align_order`: every orbitope row by row, then the rest), the
+//! first position where `x` and `g_j(x)` differ
 //! is `C_j[alpha]`, with `alpha` the first row where `x_{C_j} != x_{C_{j+1}}`. So
 //! `x >=_lex g_j(x)` is exactly `x_{C_j} >=_lex x_{C_{j+1}}` in row order. The
 //! lexicographic maximum of every orbit of feasible points satisfies
@@ -47,6 +47,18 @@ use std::sync::Arc;
 pub struct Orbitope {
     /// The columns, in chain order (`cols[j] >=_lex cols[j+1]`).
     pub cols: Vec<Vec<usize>>,
+}
+
+impl Orbitope {
+    /// Whether the column indices ascend along every row and every column, so that the
+    /// column-index order is one the chain holds in.
+    pub fn in_index_order(&self) -> bool {
+        self.cols.iter().all(|c| c.windows(2).all(|w| w[0] < w[1]))
+            && self
+                .cols
+                .windows(2)
+                .all(|w| w[0].iter().zip(&w[1]).all(|(a, b)| a < b))
+    }
 }
 
 /// The orbitopes of one model, with what the domain checks before it uses them.
