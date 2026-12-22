@@ -194,7 +194,7 @@ def test_separation_report_skips_and_keeps_row_attribution():
 
 
 def test_gbd_box_min_linear_refuses_non_finite():
-    from discopt.decomposition.benders.gbd import _box_min_linear
+    from discopt.decomposition.benders._lagrangian_bound import _box_min_linear
 
     lb, ub = np.zeros(2), np.full(2, 10.0)
     _, finite = _box_min_linear(np.array([-math.inf, 1.0]), np.zeros(2), range(2), lb, ub)
