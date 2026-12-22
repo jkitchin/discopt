@@ -24,7 +24,10 @@ The release procedure that produces these entries is documented in
   cuts and objective floor in plain doubles, so terms that cancel in the Lagrangian could
   lift the reported `bound` above the optimum. The cuts are now formed in exact arithmetic
   and lowered by the evaluator's error, and the bound is withheld when that error has no
-  finite limit.
+  finite limit. A variable declared without a bound now uses the one the constraints
+  imply, here and in the rounding slack of outer-approximation tangents, which was charged
+  over a unit distance. GBD also uses it in its master, so some models with an unbounded
+  first stage now solve where they stopped without a bound.
 - **Large cancelling terms no longer certify a wrong optimum (#2788).** On a row whose
   1e8-sized terms cancel to about 3, rounding was enough to force a free binary to 0, and
   the solve certified 1 where the maximum is 2. Outer approximation now keeps every

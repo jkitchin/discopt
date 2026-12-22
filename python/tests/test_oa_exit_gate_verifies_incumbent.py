@@ -167,7 +167,12 @@ _BUDGET = 6
 # 2.4 s and 6.9 s; the refusal outcome is covered by the gate's unit tests below
 # (`test_gate_refuses_to_certify_a_point_it_cannot_repair`,
 # `test_a_refusal_downgrades_the_solve_result`).
-_CONTROL_BUDGETS = (7, 13)
+#
+# Re-measured when tangents took the rows' bounds for declared-open sides (2026-12-22,
+# follow-up to #2798): 8 of this instance's 9 open sides are closed, so the slacks and the
+# path change. Budgets 1-20 hand the gate a rejected point at 8 and 14, each a repair that
+# ends identical, and at 17 and 18, each a refusal with the bound unchanged.
+_CONTROL_BUDGETS = (8, 14)
 _TL = 300.0  # deliberately non-binding; see above
 
 

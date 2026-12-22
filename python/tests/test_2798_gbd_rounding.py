@@ -91,11 +91,11 @@ def test_the_constant_and_the_floor_hold_in_exact_arithmetic():
         jac = np.asarray(ev.evaluate_jacobian(p))
         grad = np.asarray(ev.evaluate_gradient(p))
         g = np.asarray(ev.evaluate_constraints(p))
-        s = (grad + jac.T @ mu)[mcols]
         low = LagrangianBounder(ev, m._objective.expression, mcols, scols, lb, ub).bound(
-            p, float(ev.evaluate_objective(p)), grad, mu, g, jac, s
+            p, float(ev.evaluate_objective(p)), grad, mu, g, jac
         )
-        assert low.const is not None and low.floor is not None
+        assert low.const is not None and low.floor is not None and low.slope is not None
+        s = low.slope
 
         def objective(z):
             z = [F(float(v)) for v in z]
@@ -150,3 +150,183 @@ def test_directed_rounding():
     third = F(1, 3)
     assert F(round_down(third)) < third < F(round_up(third))
     assert round_down(F(0.1)) == round_up(F(0.1)) == 0.1
+
+
+# ── open sides ───────────────────────────────────────────────────────────────
+
+
+def _open_bound(lo, hi, mu, rows=False):
+    """The bound of ``min 0.1 (z + w) + (y - 1)^2`` with ``0.3 (z + s w) <= y`` at one
+    point. The slopes are ``0.1 +- 0.3 mu``. ``s`` keeps the row from implying a bound on
+    either open column."""
+    s = -1.0 if (lo > -1e19) != (hi < 1e19) else 1.0
+    m = Model()
+    z = m.integer("z", lb=lo, ub=hi)
+    w = m.integer("w", lb=lo, ub=hi)
+    y = m.continuous("y", lb=-50, ub=50)
+    m.minimize(0.1 * z + 0.1 * w + (y - 1) ** 2)
+    m.subject_to(0.3 * z + 0.3 * s * w - y <= 0)
+    if rows:
+        for v in (z, w):
+            m.subject_to(v + y <= 40)
+            m.subject_to(v - y >= -90)
+    ev = make_evaluator(m)
+    p = np.array([3.0, 2.0, 0.9])
+    low = LagrangianBounder(
+        ev, m._objective.expression, np.array([0, 1]), np.array([2]), *ev.variable_bounds
+    ).bound(
+        p,
+        float(ev.evaluate_objective(p)),
+        np.asarray(ev.evaluate_gradient(p)),
+        np.r_[mu, np.zeros(ev.n_constraints - 1)],
+        np.asarray(ev.evaluate_constraints(p)),
+        np.asarray(ev.evaluate_jacobian(p)),
+    )
+    exact = [F(0.1) + F(mu) * F(0.3), F(0.1) + F(mu) * F(0.3 * s)]
+    return low, exact
+
+
+@pytest.mark.parametrize("lo, hi", [(0, 1e20), (-1e20, 10)])
+def test_a_one_sided_master_slope_is_rounded_towards_the_finite_side(lo, hi):
+    """The rounding of the slope times the distance had no bound on the open side."""
+    inexact = 0
+    for mu in (0.7, 1.1, 1.3, 1.9, 2.3, 3.7):
+        low, exact = _open_bound(lo, hi, mu)
+        assert low.const is not None and low.slope is not None
+        for s, h in zip(low.slope.tolist(), exact):
+            # In the open direction the cut never rises above the exact one.
+            assert F(s) <= h if hi >= 1e19 else F(s) >= h
+            assert abs(F(s) - h) <= F(1, 10**15)
+            inexact += F(s) != h
+    assert inexact > 0
+
+
+def test_a_free_master_column_with_an_inexact_slope_has_no_constant():
+    low, exact = _open_bound(-1e20, 1e20, 1.1)
+    assert F(float(exact[0])) != exact[0]
+    assert low.const is None and low.slope is None
+    # mu = 0 leaves the slope 0.1, which is the double itself: nothing to charge.
+    assert _open_bound(-1e20, 1e20, 0.0)[0].const is not None
+    # Rows that bound the columns give the rounding a finite charge.
+    assert _open_bound(-1e20, 1e20, 1.1, rows=True)[0].const is not None
+
+
+def test_rows_close_an_open_first_stage():
+    """``z + y <= 40`` and ``z - y >= -90`` with ``|y| <= 50`` bound the free ``z``,
+    and ``y = -50`` is a recourse at every such ``z``."""
+    m = Model()
+    z = m.integer("z", lb=-1e20, ub=1e20)
+    y = m.continuous("y", lb=-50, ub=50)
+    m.minimize(0.1 * z + 0.7 * y + (y - 1) ** 2)
+    m.subject_to(z + y <= 40)
+    m.subject_to(z - y >= -90)
+    r = gbd.solve_gbd(m, max_iterations=100)
+    best = None
+    for zi in range(-140, 91):
+        lo, hi = F(-50), min(F(50), F(40 - zi), F(zi + 90))
+        if lo <= hi:
+            yi = min(max(1 - F(0.7) / 2, lo), hi)
+            val = F(0.1) * zi + F(0.7) * yi + (yi - 1) ** 2
+            best = val if best is None else min(best, val)
+    assert r.gap_certified and r.bound is not None
+    assert F(r.bound) <= best + F(1, 10**6)
+    assert abs(r.objective - float(best)) <= 1e-4 * max(1.0, abs(float(best)))
+
+
+def test_a_tangent_is_charged_over_the_distance_the_rows_allow():
+    """Shared with outer approximation: the slope error of a tangent on a declared-open
+    variable is charged to the implied bound, not over a unit distance."""
+    from discopt._relax.tangent_rounding import TangentErrors, close_open_sides
+
+    def errors(row):
+        m = Model()
+        x = m.continuous("x", lb=0, ub=1e20)
+        m.minimize(dm.exp(x))
+        m.subject_to(2 * x <= row)
+        return TangentErrors(make_evaluator(m), np.array([1.5]))
+
+    assert errors(2000.0)._dist[0] == pytest.approx(998.5)
+    assert errors(20.0)._dist[0] == pytest.approx(8.5)
+    # A finite side is left alone, whatever the rows imply.
+    m = Model()
+    x = m.continuous("x", lb=0, ub=30)
+    m.minimize(dm.exp(x))
+    m.subject_to(2 * x <= 20)
+    ev = make_evaluator(m)
+    lb, ub = close_open_sides(ev, *ev.variable_bounds)
+    assert (lb[0], ub[0]) == (0.0, 30.0)
+
+
+@pytest.mark.parametrize("change", ["bound", "parameter"])
+def test_a_re_solve_does_not_reuse_the_old_implied_box(change):
+    """The evaluator is cached across solves; the box it implied for ``z`` must not be."""
+    m = Model()
+    z = m.integer("z", lb=0, ub=1e20)
+    y = m.continuous("y", lb=0, ub=10 if change == "bound" else 200)
+    cap = m.parameter("cap", value=10.0)
+    m.minimize((z - 50) ** 2 + 0.1 * y)
+    m.subject_to(z - (y if change == "bound" else cap + 0 * y) <= 0)
+    first = gbd.solve_gbd(m)
+    assert first.objective == pytest.approx(1601 if change == "bound" else 1600, abs=1e-3)
+    if change == "bound":
+        y.ub = np.asarray(100.0)
+    else:
+        cap.value = 100.0
+    again = gbd.solve_gbd(m)
+    best = 5.0 if change == "bound" else 0.0
+    # z = 50 is feasible now, so a bound above its value is false.
+    assert again.bound is None or again.bound <= best + 1e-5
+    if again.gap_certified:
+        assert again.objective == pytest.approx(best, abs=1e-3)
+
+
+@pytest.mark.parametrize("lo, hi", [(0, 90), (-1e20, 1e20)])
+def test_infeasible_recourse_without_a_cut_keeps_the_incumbent(lo, hi):
+    """An integer first stage has no no-good cut; the point already found is returned,
+    whether its box was declared or implied by the rows."""
+    m = Model()
+    z = m.integer("z", lb=lo, ub=hi)
+    y = m.continuous("y", lb=-50, ub=50)
+    m.minimize(-0.1 * z + 0.7 * y + (y - 1) ** 2)
+    m.subject_to(0.3 * z - y <= 0)
+    m.subject_to(z + y <= 40)
+    m.subject_to(z - y >= -90)
+    r = gbd.solve_gbd(m, max_iterations=100)
+    assert r.x is not None and not r.gap_certified
+    assert r.solver_stats == {"gbd/uncut_infeasible_recourse": 1.0}
+    zv, yv = float(r.x["z"]), float(r.x["y"])
+    assert 0.3 * zv - yv <= 1e-6 and zv + yv <= 40 + 1e-6 and zv - yv >= -90 - 1e-6
+    # z = 0, y = 0.65 is feasible, so the bound may not exceed its value.
+    assert r.bound is None or r.bound <= 0.5775 + 1e-5
+
+
+def test_the_implied_box_follows_a_row_changed_in_place_or_replaced():
+    from discopt._relax.tangent_rounding import implied_box
+
+    def model(ub):
+        m = Model()
+        z = m.continuous("z", lb=-1e20, ub=1e20)
+        m.minimize((z - 50) ** 2)
+        m.subject_to(z <= ub)
+        return m, z
+
+    m, _ = model(10)
+    assert implied_box(make_evaluator(m))[1][0] == pytest.approx(10)
+    m._constraints[0].sense = ">="
+    lo, hi = implied_box(make_evaluator(m))
+    assert lo[0] == pytest.approx(10) and hi[0] >= 1e19
+
+    # A row freed and replaced: the new one often lands on the old one's address.
+    reused = 0
+    for _ in range(200):
+        m, z = model(1000)
+        ev = make_evaluator(m)
+        m.subject_to(z <= 10)
+        old = id(m._constraints[-1])
+        assert implied_box(ev)[1][0] == pytest.approx(10)
+        m._constraints.pop()
+        m.subject_to(z <= 500)
+        reused += id(m._constraints[-1]) == old
+        assert implied_box(ev)[1][0] == pytest.approx(500)
+    # The key pins the old row, so its address cannot be taken while the box is cached.
+    assert reused == 0
