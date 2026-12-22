@@ -7,7 +7,7 @@ import sys
 
 import discopt.modeling as dm
 import pytest
-from _dw_models import bin_packing, gap, random_mip
+from _dw_models import bin_packing, gap, lot_sizing, random_mip
 from discopt.decomposition import (
     DantzigWolfeConfig,
     MethodKind,
@@ -49,24 +49,64 @@ def test_unknown_decomposition_names_the_method():
         gap(0).solve(decomposition="dw")
 
 
-def test_the_advisor_lists_a_candidate_and_does_not_pick_it(monkeypatch):
+def _alternative(m):
+    rec = analyze_decomposition(m).recommendation()
+    return next(a for a in rec.alternatives if a.method is MethodKind.DANTZIG_WOLFE)
+
+
+def test_auto_picks_interchangeable_knapsacks(monkeypatch):
     monkeypatch.delenv("DISCOPT_DW_AUTO", raising=False)
     m = bin_packing(n=6)
     cand = _dw(m)
-    assert cand.num_blocks == 6 and cand.est_soundness is Soundness.PROVEN_EQUIVALENT
-    advisor = analyze_decomposition(m)
-    assert advisor.recommendation().recommendation is not MethodKind.DANTZIG_WOLFE
-    alt = [a for a in advisor.recommendation().alternatives if a.method is MethodKind.DANTZIG_WOLFE]
-    assert alt and "DISCOPT_DW_AUTO" in alt[0].reason
-
-
-def test_the_flag_lets_auto_pick_it(monkeypatch):
-    monkeypatch.setenv("DISCOPT_DW_AUTO", "1")
-    m = bin_packing(n=6)
+    assert cand.expected_to_pay and cand.num_blocks == 6
+    assert cand.est_soundness is Soundness.PROVEN_EQUIVALENT
     assert analyze_decomposition(m).recommendation().recommendation is MethodKind.DANTZIG_WOLFE
     res = m.solve(decomposition="auto", max_nodes=50)
     assert res.algorithm_route.startswith("dantzig_wolfe") and res.gap_certified
     assert res.objective == pytest.approx(bin_packing(n=6).solve().objective)
+
+
+def test_the_flag_turns_the_automatic_choice_off(monkeypatch):
+    monkeypatch.setenv("DISCOPT_DW_AUTO", "0")
+    m = bin_packing(n=6)
+    assert analyze_decomposition(m).recommendation().recommendation is not MethodKind.DANTZIG_WOLFE
+    assert "DISCOPT_DW_AUTO" in _alternative(m).reason
+
+
+def _equal_weights():
+    """Copies of "at most three items": interchangeable, but with integral corners."""
+    m = dm.Model()
+    x, y = m.binary("x", shape=(6, 4)), m.binary("y", shape=(4,))
+    for i in range(6):
+        m.subject_to(dm.sum(x[i, :]) == 1)
+    for k in range(4):
+        m.subject_to(dm.sum(x[:, k]) <= 3 * y[k])
+    m.minimize(dm.sum(y))
+    return m
+
+
+def _two_sizes():
+    """Bins of two sizes at different costs: two kinds of copies."""
+    m, w = dm.Model(), [20, 35, 45, 50, 30, 25]
+    cap, cost = [100, 100, 100, 150, 150], [10, 10, 10, 14, 14]
+    x, y = m.binary("x", shape=(6, 5)), m.binary("y", shape=(5,))
+    for i in range(6):
+        m.subject_to(dm.sum(x[i, :]) == 1)
+    for k in range(5):
+        m.subject_to(sum(w[i] * x[i, k] for i in range(6)) <= cap[k] * y[k])
+    m.minimize(sum(cost[k] * y[k] for k in range(5)))
+    return m
+
+
+@pytest.mark.parametrize(
+    "build", [lambda: gap(0), lambda: lot_sizing(0), _equal_weights, _two_sizes]
+)
+def test_auto_leaves_other_blocks_to_the_default(build, monkeypatch):
+    """Other kinds of blocks were measured not to pay."""
+    monkeypatch.delenv("DISCOPT_DW_AUTO", raising=False)
+    m = build()
+    rec = analyze_decomposition(m).recommendation()
+    assert rec.recommendation is not MethodKind.DANTZIG_WOLFE
 
 
 def test_decomposed_model_solves_and_records_the_pricing():

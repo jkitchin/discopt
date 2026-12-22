@@ -23,6 +23,7 @@ pub mod parallel;
 pub mod presolve;
 pub mod profile;
 pub mod routing;
+pub mod routing_ng;
 pub mod sat;
 pub mod tape_plan;
 pub mod term_classifier;

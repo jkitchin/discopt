@@ -181,6 +181,29 @@ class MasterSolution:
     artificial: float = 0.0
 
 
+def _side_by_side(parts: Sequence[Any], rows: int) -> sp.csc_matrix:
+    """``hstack`` of CSC matrices without scipy's block machinery, which cost more than
+    the LP of a small master."""
+    ptr, at = [np.zeros(1, dtype=np.int64)], 0
+    for p in parts:
+        ptr.append(p.indptr[1:].astype(np.int64) + at)
+        at += int(p.indptr[-1])
+    return sp.csc_matrix(
+        (
+            np.concatenate([p.data for p in parts]),
+            np.concatenate([p.indices for p in parts]),
+            np.concatenate(ptr),
+        ),
+        shape=(rows, sum(p.shape[1] for p in parts)),
+    )
+
+
+def _diagonal(values: np.ndarray, rows: int) -> sp.csc_matrix:
+    """``values`` on the diagonal of a matrix with ``rows >= len(values)`` rows."""
+    k = values.size
+    return sp.csc_matrix((values, np.arange(k), np.arange(k + 1)), shape=(rows, k))
+
+
 class RestrictedMaster:
     """The restricted master of one node."""
 
@@ -222,24 +245,25 @@ class RestrictedMaster:
         self._build(warm)
 
     # layout of LP columns: static | logicals (one per row) | box-step pairs | artificials | lambda
-    def _column_vector(self, col: Column) -> tuple[np.ndarray, np.ndarray]:
-        v = np.zeros(self.rows_total)
-        v[: self.m0] = col.a
-        for k, r in enumerate(self.extra):
-            v[self.m0 + k] = r.value(col)
-        if not col.ray:
-            v[self.b.size + col.cls] = 1.0
-        idx = np.flatnonzero(v)
-        return idx, v[idx]
-
     def _columns_matrix(self, cols: Sequence[Column]) -> sp.csc_matrix:
-        parts = [self._column_vector(c) for c in cols]
-        ptr = np.concatenate([[0], np.cumsum([p[0].size for p in parts])]).astype(np.int64)
-        idx = np.concatenate([p[0] for p in parts]) if parts else np.zeros(0, np.int64)
-        val = np.concatenate([p[1] for p in parts]) if parts else np.zeros(0)
-        return sp.csc_matrix((val, idx, ptr), shape=(self.rows_total, len(parts)))
+        parts = []
+        for s in range(0, len(cols), 1000):  # dense in between, so a few at a time
+            some = cols[s : s + 1000]
+            v = np.zeros((self.rows_total, len(some)))
+            v[: self.m0] = np.array([c.a for c in some]).T
+            for k, r in enumerate(self.extra):
+                v[self.m0 + k] = r.values(some)
+            for t, c in enumerate(some):
+                if not c.ray:
+                    v[self.b.size + c.cls, t] = 1.0
+            parts.append(sp.csc_matrix(v))
+        if not parts:
+            return sp.csc_matrix((self.rows_total, 0))
+        return parts[0] if len(parts) == 1 else _side_by_side(parts, self.rows_total)
 
     def _static_matrix(self) -> sp.csc_matrix:
+        if self.static_lb.size == 0:
+            return sp.csc_matrix((self.rows_total, 0))
         S = [self.ref.A_static]
         if self.extra:
             S.append(
@@ -260,12 +284,12 @@ class RestrictedMaster:
         self.A_static = self._static_matrix()
         sign = np.array([-1.0 if s == ">=" else 1.0 for s in self.sense] + [1.0] * self.K.size)
         slack_ub = np.array([0.0 if s == "==" else INF for s in self.sense] + [0.0] * self.K.size)
-        parts = [self.A_static, sp.diags(sign)]
+        parts = [self.A_static, _diagonal(sign, m)]
         c_box = u_box = np.zeros(0)
         if self.box is not None:
             # y_i <= center + width and y_i >= center - width, at a price of eps per unit.
             nb = self.b.size
-            e = sp.vstack([sp.identity(nb), sp.csr_matrix((self.K.size, nb))])
+            e = _diagonal(np.ones(nb), m)
             parts += [e, -e]
             c_box = np.concatenate(
                 [self.box.center + self.box.width, -(self.box.center - self.box.width)]
@@ -279,12 +303,12 @@ class RestrictedMaster:
                 if M.shape[1]:
                     top = np.asarray(abs(sp.csr_matrix(M)).max(axis=1).todense()).ravel()
                     big[: self.m0] = np.maximum(big[: self.m0], top)
-            e = sp.identity(m)
+            e = _diagonal(np.ones(m), m)
             parts += [e, -e]
             c_box = np.concatenate([c_box, self.artificial / big, self.artificial / big])
             u_box = np.concatenate([u_box, np.full(2 * m, INF)])
         parts.append(self._columns_matrix(self.columns))
-        A = sp.hstack(parts, format="csc")
+        A = _side_by_side(parts, m)
         c = np.concatenate(
             [
                 self.ref.rows.c[self.ref.static_cols],

@@ -81,7 +81,7 @@ def test_kernel_lp_states_each_equality_once_with_the_same_bounds():
     hs = eng.highspy
     lo, hi = eng.lo0.copy(), eng.hi0.copy()
     lp, n = eng.lp(lo, hi)
-    cp, ri, vv, b, col_lo, col_hi = eng.k.assemble(lo, hi)
+    cp, ri, vv, b, col_lo, col_hi, _keys = eng.k.assemble(lo, hi)
     assert (~eng._fixed_keep).sum() >= 2, "the two equalities must each be one ranged row"
     assert lp.num_row_ == b.size - int((~eng._fixed_keep).sum())
 

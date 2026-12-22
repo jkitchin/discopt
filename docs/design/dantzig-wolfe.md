@@ -1,8 +1,9 @@
 # Dantzig-Wolfe reformulation and branch-price-and-cut
 
 **Status:** shipped, opt-in (#2793). `Model.solve(decomposition="dantzig_wolfe")`.
-Automatic selection by the advisor is behind `DISCOPT_DW_AUTO` (default off).
-**Code:** `python/discopt/decomposition/dantzig_wolfe/`, `crates/discopt-core/src/routing.rs`,
+`decomposition="auto"` picks it only for models measured to gain from it (§5a); `DISCOPT_DW_AUTO=0`
+turns that off.
+**Code:** `python/discopt/decomposition/dantzig_wolfe/`, `crates/discopt-core/src/routing.rs`, `routing_ng.rs`,
 persistent LP columns in `crates/discopt-core/src/lp/simplex/`.
 **User guide:** `docs/notebooks/dantzig_wolfe.ipynb`.
 
@@ -55,12 +56,14 @@ tighter than the model's rows gives wrong bounds. That is the caller's contract.
 | `columns` | column pool, master rows that depend on columns |
 | `master` | restricted master on the in-house simplex or HiGHS, columns added in place |
 | `pricing` | oracles: knapsack DP, MILP, global MINLP; dispatch and checks |
-| `routing` | `RouteOracle`, elementary labelling in Rust |
+| `lotsizing` | single-item lot sizing by dynamic programming over inventory levels |
+| `routing` | `RouteOracle`: labelling in Rust, rounded capacity cuts |
 | `stabilization` | Wentges, in-out, box step, level bundle |
 | `cuts` | cuts on the original variables; subset-row and other rank-1 cuts |
 | `branching` | original variables, Ryan-Foster, Vanderbeck component bounds |
 | `heuristics` | recovery, rounding, restricted master, neighborhood, diving |
 | `solver` | the node loop and the tree |
+| `payoff` | the rule by which the advisor recommends this route |
 
 ## 4. Choosing the coupling rows
 
@@ -72,11 +75,38 @@ LP bound; one block per agent has a white area of 0.04 and a root bound of 6350.
 
 A poor border costs time, never correctness.
 
+### Structured pricing
+
+Two block shapes are recognized and priced without a MILP: integer knapsacks and single-item lot
+sizing. A recognizer must account for every row and column of the block; anything else is
+declined, because the oracle's answer is used as a proof.
+
+Routes are priced exactly over the *ng-route* relaxation: each customer has a memory, and what a
+label forgets it may visit again. The relaxed optimum is a valid bound. The search stops when it
+reaches the cutoff, or when an elementary improving route turned up; otherwise the memories grow
+along the cycles found. Labels are extended from both ends and joined in the middle. Only
+elementary routes become columns.
+
+An oracle may define `separate(ref, x, limit)` and return cuts in the original variables.
+`RouteOracle` returns rounded capacity cuts, and only for customers that the coupling rows force
+some vehicle to visit.
+
+An exact oracle may stop with a bound below its best point only when that point is below
+`cutoff - improvement`. Otherwise the master gets neither a column nor a tight bound, and the
+node ends without a certificate.
+
 ## 5. Starting the root
 
 The root starts with penalized slack on every row. Prices then carry the objective from the
 first round. Slack still in use when nothing prices out is made ten times dearer, up to three
 times; after that Farkas pricing takes over, so infeasibility is proven as in any other node.
+
+## 5a. When `decomposition="auto"` picks it
+
+When all blocks are copies of one knapsack with unequal weights (bin packing, cutting stock).
+The rule is read off measurements, see `payoff.py`: that is the only group where the route gained
+certificates over the default solve and lost none. Models with blocks of several kinds,
+nonlinear blocks, or blocks priced by a MILP are left to the default; ask for the route by name.
 
 ## 6. Measurements
 
@@ -85,8 +115,11 @@ stabilization experiment, the classical test set and the limits of each.
 
 ## 7. Limits
 
-- Elementary routes only: no ng-route relaxation, no bucket graph, no bidirectional labelling.
-  Routing models much above 25 customers are out of reach.
-- Lot sizing is slower than the default solve: pricing is a MILP per product and round.
+- Routing: at most 128 nodes per oracle, and the model itself (three-index arcs, one block per
+  vehicle) is the first thing to run out. 30 to 50 customers solve in seconds; a 40-customer
+  capacitated instance with short routes was still 0.65% open after 45 s.
+- Lot sizing: pricing is cheap when the data are integral at some power of ten up to 10^4.
+  Other data fall back to a MILP per product and round. Tight capacities leave a root gap that
+  only branching closes, and the default solve is still faster on the test set.
 - SOS, indicator and disjunctive constraints must be reformulated first (`gdp_method`).
 - The advisor does not look at bulk rows, so a model from `from_mps` needs the route by name.

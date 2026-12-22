@@ -61,8 +61,6 @@ pub struct RouteProblem {
 pub struct RouteResult {
     /// Customer sequences, cheapest first, with their costs.
     pub routes: Vec<(f64, Vec<usize>)>,
-    /// Whether the cheapest route is proven the cheapest.
-    pub complete: bool,
     /// Labels created.
     pub labels: usize,
 }
@@ -133,49 +131,27 @@ impl RouteProblem {
     }
 }
 
-/// Whether `a` makes `b` useless: every completion of `b` is one of `a`, not dearer.
-/// `tracked` holds the customers whose visit decides whether a route is allowed at all
-/// (required or paired); two labels are comparable only when they agree on them.
-fn dominates(a: &Label, b: &Label, cuts: &[RouteCut], tracked: u128, exact: bool) -> bool {
-    if a.cost > b.cost || a.load > b.load || a.time > b.time {
-        return false;
-    }
-    if (a.visited ^ b.visited) & tracked != 0 {
-        return false;
-    }
-    if exact && (a.closed & !b.closed) != 0 {
-        return false;
-    }
-    if cuts.is_empty() || !exact {
-        return true;
-    }
-    let mut owed = a.cost;
-    for (k, c) in cuts.iter().enumerate() {
-        if a.sums[k] > b.sums[k] {
-            owed += c.penalty;
-            if owed > b.cost {
-                return false;
-            }
-        }
-    }
-    true
+/// Whether `a` beats `b` on cost and resources, whichever customers they visited: a
+/// heuristic. `tracked` holds the customers whose visit decides whether a route is allowed
+/// at all (required or paired); two labels are comparable only when they agree on them.
+fn dominates(a: &Label, b: &Label, tracked: u128) -> bool {
+    a.cost <= b.cost
+        && a.load <= b.load
+        && a.time <= b.time
+        && (a.visited ^ b.visited) & tracked == 0
 }
 
-/// The cheapest routes. With `exact` false, dominance ignores which customers were
-/// visited: fast, no proof. `max_labels` and `stop` (polled every 1024 labels) end the
-/// search early, which also leaves `complete` false.
+/// Cheap elementary routes, without proof: dominance ignores which customers were
+/// visited. `max_labels` and `stop` (polled every 1024 labels) end the search early.
+/// [`crate::routing_ng::price_exact`] is the exact search.
 pub fn price_routes(
     p: &RouteProblem,
     keep: usize,
-    exact: bool,
     max_labels: usize,
     stop: &dyn Fn() -> bool,
 ) -> RouteResult {
     let n = p.n;
-    let mut out = RouteResult {
-        complete: exact,
-        ..Default::default()
-    };
+    let mut out = RouteResult::default();
     let mut labels: Vec<Label> = Vec::new();
     let mut at: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut heap = BinaryHeap::new();
@@ -208,7 +184,6 @@ pub fn price_routes(
         }
         polled += 1;
         if labels.len() >= max_labels || (polled % 1024 == 0 && stop()) {
-            out.complete = false;
             break;
         }
         let i = labels[id].node;
@@ -283,14 +258,11 @@ pub fn price_routes(
                 sums,
                 alive: true,
             };
-            if at_j
-                .iter()
-                .any(|&q| dominates(&labels[q], &new, &p.cuts, tracked, exact))
-            {
+            if at_j.iter().any(|&q| dominates(&labels[q], &new, tracked)) {
                 continue;
             }
             at_j.retain(|&q| {
-                let gone = dominates(&new, &labels[q], &p.cuts, tracked, exact);
+                let gone = dominates(&new, &labels[q], tracked);
                 if gone {
                     labels[q].alive = false;
                 }
@@ -322,6 +294,7 @@ pub fn price_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routing_ng::price_exact;
 
     /// xorshift, so the test needs no dependency.
     struct Rng(u64);
@@ -466,40 +439,55 @@ mod tests {
     }
 
     #[test]
-    fn matches_enumeration() {
-        let mut routes = 0;
-        for seed in 0..240 {
-            let p = random(seed, 7, (seed % 4) as usize);
+    fn exact_pricing_matches_enumeration() {
+        let (mut routes, mut grown, mut bounded) = (0, 0, 0);
+        for seed in 0..400 {
+            let mut p = random(seed, 7, (seed % 4) as usize);
+            if seed % 3 == 0 {
+                // Capacity alone limits the route.
+                p.open = vec![0.0; 7];
+                p.close = vec![1e9; 7];
+                p.capacity = 14.0;
+            }
             assert!(p.valid());
             let mut best = f64::INFINITY;
             brute(&p, &mut Vec::new(), &mut best);
-            let got = price_routes(&p, 5, true, usize::MAX, &|| false);
-            assert!(got.complete);
-            match got.routes.first() {
-                None => assert!(best.is_infinite(), "seed {seed}"),
-                Some((c, path)) => {
-                    assert!((c - best).abs() < 1e-9, "seed {seed}: {c} vs {best}");
+            for cutoff in [f64::INFINITY, best - 1.0, best + 2.0, -4.0] {
+                let got = price_exact(&p, 5, cutoff, &mut [0; 7], usize::MAX, &|| false);
+                let bound = got.bound.unwrap();
+                assert!(bound <= best + 1e-9, "seed {seed}: {bound} vs {best}");
+                grown += (got.passes > 1) as usize;
+                match got.routes.first() {
+                    // Nothing below the cutoff: the bound must say so.
+                    None => {
+                        assert!(best >= cutoff - 1e-9 || best.is_infinite(), "seed {seed}");
+                        assert!(bound >= cutoff.min(best) - 1e-9, "seed {seed}");
+                        bounded += 1;
+                    }
+                    Some(_) => routes += 1,
+                }
+                if cutoff.is_infinite() && best.is_finite() {
+                    assert!((got.routes[0].0 - best).abs() < 1e-9, "seed {seed}");
+                    assert!((bound - best).abs() < 1e-9, "seed {seed}");
+                }
+                for (c, path) in &got.routes {
                     assert!((route_cost(&p, path).unwrap() - c).abs() < 1e-9);
-                    routes += 1;
+                    assert!(*c < cutoff);
                 }
             }
-            for (c, path) in &got.routes {
-                assert!(
-                    (route_cost(&p, path).unwrap() - c).abs() < 1e-9,
-                    "seed {seed}"
-                );
-            }
         }
-        assert!(routes > 120, "only {routes} instances had a route");
+        assert!(
+            routes > 400 && grown > 60 && bounded > 200,
+            "{routes} {grown} {bounded}"
+        );
     }
 
     #[test]
     fn a_limit_gives_no_proof() {
         let p = random(3, 7, 0);
-        assert!(!price_routes(&p, 5, true, 3, &|| false).complete);
-        let h = price_routes(&p, 5, false, usize::MAX, &|| false);
-        assert!(!h.complete);
-        for (c, path) in &h.routes {
+        let got = price_exact(&p, 5, f64::INFINITY, &mut [0; 7], 3, &|| false);
+        assert!(got.bound.is_none());
+        for (c, path) in &price_routes(&p, 5, usize::MAX, &|| false).routes {
             assert!((route_cost(&p, path).unwrap() - c).abs() < 1e-9);
         }
     }

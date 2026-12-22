@@ -17,8 +17,15 @@ The release procedure that produces these entries is documented in
   linking rows, prices the pieces and branches. Pieces may be linear or nonlinear; custom
   pricing algorithms plug in, and a route-pricing one ships for vehicle routing. Every bound
   is a safe Lagrangian bound. New tutorial `docs/notebooks/dantzig_wolfe.ipynb`, design note
-  `docs/design/dantzig-wolfe.md`. `decomposition="auto"` recommends it only with
-  `DISCOPT_DW_AUTO=1`.
+  `docs/design/dantzig-wolfe.md`. `decomposition="auto"` picks it when all pieces
+  are copies of one knapsack, as in bin packing and cutting stock, where it was measured to
+  win; `DISCOPT_DW_AUTO=0` turns that off.
+- **Dantzig-Wolfe solves larger routing and lot-sizing models.** `RouteOracle` prices over
+  a dynamic ng-route relaxation from both ends and adds rounded capacity cuts: CVRPLIB
+  A-n32-k5 and B-n31-k5, open after 30 s before, now solve in 11 s and 5 s. Lot-sizing
+  blocks are priced by a dynamic program instead of a MILP, though the default solve is
+  still faster on them. Custom oracles may add cuts
+  through an optional `separate` method.
 
 ### Fixed
 
@@ -290,6 +297,11 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
+  with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
+  model with a constant objective it may run until 95% of the time limit instead of 85%
+  (`DISCOPT_LP_DIVE_FEASIBILITY_WINDOW=0` restores the old end). Setting up the native spatial
+  kernel is also faster, with the same result.
 - **Breaking for Pyomo users who read `dual` or `rc`: some signs change.** The Suffixes now
   follow Pyomo's own convention. Values flip for `<=` and `==` rows of a minimize, and for
   `>=` rows and reduced costs of a maximize. Remove any sign correction made for discopt.

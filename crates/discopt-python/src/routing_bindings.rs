@@ -1,8 +1,9 @@
-//! `price_routes_py`: marshals `discopt_core::routing::price_routes` (#2793).
+//! `price_routes_py`: marshals `discopt_core::routing` and `routing_ng` (#2793).
 
 use std::time::{Duration, Instant};
 
 use discopt_core::routing::{price_routes, RouteCut, RouteProblem};
+use discopt_core::routing_ng::price_exact;
 use numpy::PyReadonlyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -23,15 +24,21 @@ fn mask(nodes: &[usize], n: usize) -> PyResult<u128> {
     Ok(m)
 }
 
-/// The cheapest elementary routes `0 -> ... -> 0` under capacity and time windows:
-/// `(routes, complete, labels)` with `routes` a list of `(cost, customers)`, cheapest
+/// `(routes, bound, labels, near)`: `routes` as `(cost, customers)`, cheapest first.
+type PyRoutes = (Vec<(f64, Vec<usize>)>, Option<f64>, usize, Vec<Vec<usize>>);
+
+/// Cheap elementary routes `0 -> ... -> 0` under capacity and time windows:
+/// `(routes, bound, labels, near)` with `routes` a list of `(cost, customers)`, cheapest
 /// first. Every route visits all of `required`, and both or neither customer of each pair
-/// in `together`. `complete` says the first one is proven the cheapest. Released GIL.
+/// in `together`. With `exact`, only routes cheaper than `cutoff` are returned, and no
+/// elementary route is cheaper than `bound` (`None` when a limit was hit); with an infinite
+/// `cutoff` the first route is the cheapest. `near` gives each node's starting memory for
+/// the ng-route relaxation; the enlarged memories come back. Released GIL.
 #[pyfunction]
 #[pyo3(signature = (n, cost, time, demand, capacity, open, close, conflicts, cuts, keep=5,
                     exact=true, max_labels=20_000_000, time_limit_s=None, required=Vec::new(),
-                    together=Vec::new()))]
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+                    together=Vec::new(), cutoff=f64::INFINITY, near=Vec::new()))]
+#[allow(clippy::too_many_arguments)]
 pub fn price_routes_py(
     py: Python<'_>,
     n: usize,
@@ -49,7 +56,9 @@ pub fn price_routes_py(
     time_limit_s: Option<f64>,
     required: Vec<usize>,
     together: Vec<(usize, usize)>,
-) -> PyResult<(Vec<(f64, Vec<usize>)>, bool, usize)> {
+    cutoff: f64,
+    near: Vec<Vec<usize>>,
+) -> PyResult<PyRoutes> {
     if n == 0 || n > 128 {
         return Err(PyValueError::new_err("price_routes: 1 to 128 nodes"));
     }
@@ -95,13 +104,31 @@ pub fn price_routes_py(
              times, demands and penalties must be >= 0",
         ));
     }
+    if cutoff.is_nan() || !(near.is_empty() || near.len() == n) {
+        return Err(PyValueError::new_err(
+            "price_routes: cutoff may not be NaN, and near must be empty or have n entries",
+        ));
+    }
+    let mut memory = vec![0u128; n];
+    for (m, v) in memory.iter_mut().zip(&near) {
+        *m = mask(v, n)?;
+    }
     let end = time_limit_s
         .filter(|t| t.is_finite())
         .map(|t| Instant::now() + Duration::from_secs_f64(t.clamp(0.0, 1e9)));
-    let res = py.allow_threads(|| {
-        price_routes(&p, keep.max(1), exact, max_labels, &|| {
-            end.is_some_and(|e| Instant::now() >= e)
-        })
+    let stop = || end.is_some_and(|e| Instant::now() >= e);
+    let (routes, bound, labels) = py.allow_threads(|| {
+        if exact {
+            let r = price_exact(&p, keep, cutoff, &mut memory, max_labels, &stop);
+            (r.routes, r.bound, r.labels)
+        } else {
+            let r = price_routes(&p, keep.max(1), max_labels, &stop);
+            (r.routes, None, r.labels)
+        }
     });
-    Ok((res.routes, res.complete, res.labels))
+    let near = memory
+        .iter()
+        .map(|m| (0..n).filter(|&v| m >> v & 1 == 1).collect())
+        .collect();
+    Ok((routes, bound, labels, near))
 }

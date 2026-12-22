@@ -19657,6 +19657,9 @@ def _lp_dive_scoped(
 #: When the LP dive runs beside the heuristics-first phase (#2595), it ends by this
 #: share of the solve's ``time_limit``, counted from the solve's start.
 _LP_DIVE_CONCURRENT_END = 0.85
+#: The same share for a feasibility problem (:func:`_lp_dive_feasibility_window`,
+#: #2676): its first verified point is the solve's answer.
+_LP_DIVE_FEASIBILITY_END = 0.95
 #: OBBT threads of a dive that runs beside the phase: one core is left to the phase.
 _LP_DIVE_CONCURRENT_THREADS = 3
 #: ``lp_dive`` settings of a dive that runs beside the phase. Measured on the 10
@@ -20073,6 +20076,27 @@ def _lp_dive_wait_deadline(
     return max(float(phase_end), float(dive_deadline) - unused)
 
 
+def _lp_dive_feasibility_window(model: Model) -> bool:
+    """Whether ``model`` gets the wider LP-dive window of a feasibility problem (#2676):
+    a constant objective, under ``DISCOPT_LP_DIVE_FEASIBILITY_WINDOW`` (default ON;
+    ``=0`` gives it the window of any other model).
+
+    ON, the dive beside the phase may run to :data:`_LP_DIVE_FEASIBILITY_END` of the
+    limit instead of :data:`_LP_DIVE_CONCURRENT_END`. Only for a constant objective:
+    there the first verified point ends the solve, so no search needs the time to
+    improve it. What it costs is time to prove such a model infeasible. The incumbent
+    repair, which had that time, stops at the solve's own deadline and then publishes
+    the verified point as it is. Not a solver-math switch: the dive's point is verified
+    on the declared model. Measurements: ``performance-plan.md`` section 208."""
+    from discopt._lp_dive import strict_flag
+    from discopt.modeling.core import _scalar_constant_objective
+
+    return (
+        strict_flag("DISCOPT_LP_DIVE_FEASIBILITY_WINDOW")
+        and _scalar_constant_objective(model) is not None
+    )
+
+
 def _start_concurrent_lp_dive(
     model: Model, time_limit: float, t_solve0: float
 ) -> Optional[Union[_ConcurrentLpDive, _ProcessLpDive]]:
@@ -20098,7 +20122,10 @@ def _start_concurrent_lp_dive(
     if not _os_threads_available():
         return None  # Pyodide: starting the dive raised "can't start new thread" (#2676)
     # A role-2 carve (#1153): saturated, so a larger time limit goes to the search.
-    window = _role2_saturate(_LP_DIVE_CONCURRENT_END * float(time_limit), _LP_DIVE_CONCURRENT_END)
+    end = (
+        _LP_DIVE_FEASIBILITY_END if _lp_dive_feasibility_window(model) else _LP_DIVE_CONCURRENT_END
+    )
+    window = _role2_saturate(end * float(time_limit), end)
     budget = float(t_solve0) + window - time.perf_counter()
     if not np.isfinite(budget) or budget <= 1.0:
         return None
