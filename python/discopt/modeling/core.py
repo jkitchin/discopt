@@ -7770,6 +7770,35 @@ class _IfElseAux:
             setattr(self, k, v)
 
 
+def _reads_parameter(expr: Expression) -> bool:
+    from discopt.validation.domains import _children
+
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Parameter):
+            return True
+        stack.extend(_children(node))
+    return False
+
+
+def _condition_fails(condition: Constraint) -> Constraint:
+    """The row an :meth:`Model.if_else` ``condition`` fails by.
+
+    The closed complement ``body >= 0`` of ``body <= 0`` shares the boundary with it.
+    For a body in integer variables only the boundary is a point like any other, so
+    the row starts at the next value the body can take: ``x >= 3`` fails by ``x <= 2``.
+    """
+    from discopt.validation.domains import _next_values
+
+    body = condition.body
+    near = _next_values(body, 0.0, parameters=True)
+    if near is None or len(near) != 1:
+        return Constraint(-body, sense=condition.sense, rhs=0.0)
+    _elem, below, above = near[0]
+    return Constraint((above if condition.sense == "<=" else below) - body, condition.sense, 0.0)
+
+
 _IF_ELSE_DISJ_NAME = re.compile(r"^_(.+)_(\d+)_disj$")
 
 
@@ -10430,6 +10459,9 @@ class Model:
         persistent = id(self) not in _SOLVE_OWNED_MODELS.get()
         changed = 0
         for a in getattr(self, "_if_else_auxes", ()):
+            if _reads_parameter(a.cond.body):
+                # The next value past the condition moves with the parameter.
+                a.complement.body = _condition_fails(a.cond).body
             lo, hi = self._branch_bounds(a.then_expr, a.else_expr, a.cond, a.complement)
             cur = (float(np.asarray(a.w.lb)), float(np.asarray(a.w.ub)))
             if a.last is None:
@@ -10496,7 +10528,9 @@ class Model:
         On the boundary where the condition holds with equality, *both*
         disjuncts are feasible, so the relaxed graph includes both branch
         values at that single point. This is a sound over-approximation for a
-        global solver — it never excludes a true optimum.
+        global solver — it never excludes a true optimum. A condition that is a
+        polynomial in integer variables only has no such point: ``x >= 3`` fails
+        by ``x <= 2``.
 
         Examples
         --------
@@ -10526,7 +10560,7 @@ class Model:
         # its sense, and its complement is ``-body >= 0``: negating the body under
         # the *same* sense covers both (#1858; a hardcoded ``"<="`` made the
         # complement of a raw ``>=`` row identical to the row itself).
-        complement = Constraint(-condition.body, sense=condition.sense, rhs=0.0)
+        complement = _condition_fails(condition)
         lb, ub = self._branch_bounds(then_expr, else_expr, condition, complement)
         self._aux_counter += 1
         base = name or "ifelse"

@@ -219,16 +219,23 @@ def is_log_convex(model: Model) -> bool:
     return classify_gp(model) is not None
 
 
+def _has_builder_objective(model: Model) -> bool:
+    """Whether the objective was given by ``add_linear_objective`` or its like."""
+    return model._has_builder_only_rows() and (
+        getattr(model, "_builder_linear_objective", None) is not None
+        or getattr(model, "_builder_quadratic_objective", None) is not None
+    )
+
+
 def _classify_gp_body(model: Model) -> Optional[GPStructure]:
     """Recognise the posynomial/monomial structure, sans variable-type gate.
 
     Shared by :func:`classify_gp` (which additionally requires every
     variable to be continuous) and :func:`classify_gp_minlp` (which admits
     strictly-positive integer variables). Both callers must have already
-    checked :meth:`Model._has_builder_only_rows` and the strict-positivity
-    of every variable's lower bound before calling this — those gates are
-    the soundness preconditions of the posynomial recogniser, and this body
-    does not re-check them.
+    checked the strict-positivity of every variable's lower bound before
+    calling this — that gate is the soundness precondition of the posynomial
+    recogniser, and this body does not re-check it.
     """
     # Callers guarantee a non-None objective (both check it before delegating);
     # assert it so the type narrows and the contract is explicit.
@@ -236,6 +243,10 @@ def _classify_gp_body(model: Model) -> Optional[GPStructure]:
     # Reject models carrying non-algebraic constraint kinds (indicator,
     # disjunctive, SOS, logical) — only plain Constraint objects are GP.
     if any(not isinstance(c, Constraint) for c in model._constraints):
+        return None
+    # The fast-API objective lives only in the Rust builder: this recogniser would
+    # read a placeholder.
+    if _has_builder_objective(model):
         return None
 
     obj_expr = model._objective.expression
@@ -248,7 +259,8 @@ def _classify_gp_body(model: Model) -> Optional[GPStructure]:
         return None
 
     gp_constraints: list[GPConstraint] = []
-    for constraint in model._constraints:
+    # The bulk rows too: a GP solved without them is a wrong certificate (GP-1).
+    for constraint in (*model._constraints, *model._builder_linear_constraints(lazy=True)):
         gp_c = _classify_constraint(constraint, model)
         if gp_c is None:
             return None
@@ -266,15 +278,6 @@ def classify_gp(model: Model) -> Optional[GPStructure]:
     monomial inequality or a monomial ``==`` monomial equality.
     """
     if model._objective is None:
-        return None
-    # X-1: fast-API (`m.constraint(...)` linear fast path / `add_linear_constraints`)
-    # rows and `add_linear_objective`/`add_quadratic_objective` live only in the Rust
-    # builder, invisible to the posynomial recogniser below. Recognising the model as
-    # a GP here would solve the log-space reformulation WITHOUT those rows/objective —
-    # a wrong certificate on the default solve path (GP-1). A general linear row is
-    # GP-representable only in special sign patterns, so refuse (return None) and let
-    # the model fall back to spatial B&B, which sees the builder rows.
-    if model._has_builder_only_rows():
         return None
     if not _all_variables_positive_continuous(model):
         return None
@@ -328,7 +331,7 @@ def implied_positive_gp(model: Model) -> Optional[Model]:
     """
     if not gp_implied_positivity_enabled():
         return None
-    if model._objective is None or model._has_builder_only_rows():
+    if model._objective is None or _has_builder_objective(model):
         return None
     if any(v.var_type != VarType.CONTINUOUS for v in model._variables):
         return None
@@ -570,7 +573,7 @@ def model_log_curvature(model: Model) -> ModelLogCurvature:
         objective = ObjectiveLogCurvature(curvature=curv, minimize=minimize, log_convex=obj_ok)
 
     constraints: list[ConstraintLogCurvature] = []
-    for constraint in model._constraints:
+    for constraint in (*model._constraints, *model._builder_linear_constraints()):
         if not isinstance(constraint, Constraint):
             constraints.append(
                 ConstraintLogCurvature(
@@ -960,11 +963,6 @@ def classify_gp_minlp(model: Model) -> Optional[GPMinlpStructure]:
     """
     if model._objective is None:
         return None
-    # X-1: builder-only linear rows/objective are invisible to the posynomial
-    # recogniser; recognising here would drop them from the reformulation.
-    if model._has_builder_only_rows():
-        return None
-
     has_discrete = False
     for v in model._variables:
         if float(np.asarray(v.lb).min()) <= 0.0:

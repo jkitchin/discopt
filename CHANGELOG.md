@@ -29,6 +29,33 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **No certificate at a pole that an outer function makes finite.** `exp(log(x))`,
+  `tanh(1/x)` and `x / (1/x)` evaluate to an ordinary number at `x = 0`, because
+  `exp(-inf)` and `1/inf` are 0. `min exp(log(x))` over integer `x` in `[0, 3]` certified 0
+  instead of 1. Such a point is now undefined. A continuous variable whose pole is at the end of
+  its box, as in `exp(-E/T)` with `T >= 0`, keeps its limit there. An undefined constant or
+  `Parameter` under `maximum`, such as `maximum(sqrt(-1), x)`, is undefined too, and
+  `x / (y - y)` no longer raises `ZeroDivisionError`.
+- **`if_else` on an integer condition has no shared boundary point.** `if_else(x >= 3, 10, x)`
+  could return the else value at `x = 3`, which certified a wrong optimum for integer `x`. The
+  condition now fails by `x <= 2`. Conditions in continuous variables are unchanged.
+- **Transformations keep rows added with `add_linear_constraints`.** `integer.bilinear`,
+  `integer.multilinear` and `nonsmooth.epigraph`, applied through `discopt.transformations`,
+  dropped them. `Model.solve` was not affected. `argmin_kkt` dropped the follower's.
+- **`BilevelProblem` refuses a nonlinear follower that may have no KKT multipliers.** With the
+  follower row `y**2 <= 0` a feasible problem was certified infeasible. The follower must now
+  provably have a strictly feasible point or a common descent direction for every leader
+  decision; `assume_constraint_qualification=True` asserts it instead. Followers whose rows are
+  linear in their own variables are unaffected.
+- **`build_extensive_form(minimize=False)` works with `CVaR` and `MeanCVaR`.** The model was
+  unbounded. The risk measure now applies to the worst tail of profit.
+- **`Model.solve` no longer raises `KeyError`** on a model with a choose-one row, an on/off link
+  and a row such as `x*x + x*z - x*y <= 0`.
+- **`to_sympy` keeps `x[1]` and a variable named `x_1` apart.** They became one symbol, so
+  their difference was 0.
+- **Geometric programs and `Model.sensitivity` accept rows added with
+  `add_linear_constraints`.** Such a program was solved without its certificate, and
+  `sensitivity` raised an error.
 - **A GDP lowered once no longer certifies a wrong answer after a `Parameter` changes.** The big-M
   values and pretransformed bound rows written by `discopt.transformations` (`gdp` with `big-m`,
   `mbigm` or `auto`, and `gdp.bound_pretransformation`) hold only at the parameter values they were
