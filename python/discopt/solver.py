@@ -8165,7 +8165,13 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
         return True
     if grad.size != n_check or scale.size != n_check or plain.size != n_check:
         return True
-    return bool(np.all(viol <= _feas_distance_cap(grad, scale, plain)))
+    refused = np.nonzero(~(viol <= _feas_distance_cap(grad, scale, plain)))[0]
+    if refused.size == 0:
+        return True
+    from discopt.validation.feasibility import recentred_rows_hold
+
+    # A recentred row's own rounding is no violation of the declared row.
+    return recentred_rows_hold(evaluator, x, refused, viol[refused], plain[refused])
 
 
 def _feas_improving_row_norms(evaluator, jac, x, cons, cl, cu, n_check):
