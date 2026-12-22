@@ -63,6 +63,9 @@ class RowSource:
     ``inner`` is the rewritten body the record belongs to. A pass that replaces the
     body again leaves a record for a different row, which :func:`_resolve` ignores.
     ``model``'s flat columns are the twin's leading ones, in order.
+
+    The record refers to the declared model, so pickling a twin pickles that model too
+    (about 1.8 times the size). ``deepcopy`` keeps the reference instead.
     """
 
     __slots__ = ("model", "body", "shift", "inner")

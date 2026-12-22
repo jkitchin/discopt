@@ -36,6 +36,14 @@ The release procedure that produces these entries is documented in
   diagonal, which could move the robust optimum when the counterpart has no interior.
 - **Dividing by a constant that underflows to 0** no longer raises `ZeroDivisionError` in
   the problem classifier.
+- **The convex kernel no longer certifies a wrong optimum on rows with large cancelling
+  terms.** #2797 fixed this for the other routes. The kernel (reached with
+  `DISCOPT_CONVEX_MINLP_ROUTE=0`) still rewrote its cuts from slacks to variables in plain
+  floats, which on terms near `1e8` could move a cut past the optimum. That rewrite, the
+  native MILP engine's copy of it and the Rust MIR separator now relax the cut by a bound on
+  the rounding, once it can matter. Cuts on well-scaled rows are unchanged.
+- **The GP route keeps terms with a coefficient below 1e-12.** They were dropped, and a
+  solvable model such as `9e-13*x**1.5*y**1.7 + x/y <= 1.009` returned `error`.
 - **GBD bounds carry their rounding (#2798).** Generalized Benders built its optimality
   cuts and objective floor in plain doubles, so terms that cancel in the Lagrangian could
   lift the reported `bound` above the optimum. The cuts are now formed in exact arithmetic
