@@ -49,9 +49,16 @@ Selection = list[DisjunctNode]
 
 
 def _materialize_indicators(model: Model) -> None:
-    """Read every top-level ``either_or``'s indicators, so each is a column."""
+    """Read every top-level disjunction's indicators, so each is a column.
+
+    ``model`` is the working clone, which owns every row it carries. Only
+    ``Model.either_or`` records that owner; ``Model.if_else``, a basic step and a
+    deserialized model build the row without it, and are claimed here.
+    """
     for con in list(model._constraints):
         if isinstance(con, _DisjunctiveConstraint) and con.parent_indicator is None:
+            if con._model is None:
+                con._model = model
             con.indicators  # noqa: B018 - allocation on first read is the point
 
 
