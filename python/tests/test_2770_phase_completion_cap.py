@@ -109,9 +109,7 @@ def test_phase_caps_each_pump_completion(monkeypatch):
         monkeypatch.setenv("DISCOPT_HEUR_FIRST_COMPLETION_CAP", flag)
         seen.clear()
         t0 = time.perf_counter()
-        solver._heur_first_try(
-            m, "lp_feasibility_pump", None, 20.0, t0 + 20.0, 20.0, None
-        )
+        solver._heur_first_try(m, "lp_feasibility_pump", None, 20.0, t0 + 20.0, 20.0, None)
         assert seen, "the pump completed no assignment: the probe measured nothing"
         lefts = [s[0] for s in seen if s[0] is not None]
         assert lefts, "no role-1 deadline reached the sub-NLP"
@@ -145,3 +143,16 @@ def test_second_run_resumes(monkeypatch):
         assert not (first & again)
     finally:
         P.PHASE_TRIED.reset(tok)
+
+
+def test_unrecognized_value_is_refused(monkeypatch):
+    """A value that is neither ON nor OFF raises out of the phase instead of reading as
+    ON (review of #2783; the #2769 / #2771 rule for the dive flags)."""
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_COMPLETION_CAP", "O")
+    with pytest.raises(ValueError, match="DISCOPT_HEUR_FIRST_COMPLETION_CAP"):
+        solver._heur_first_point(
+            _model(), 10.0, None, solve_t0=time.perf_counter(), convex_checked=True
+        )
+    for raw, want in (("0", False), ("off", False), ("1", True), ("yes", True)):
+        monkeypatch.setenv("DISCOPT_HEUR_FIRST_COMPLETION_CAP", raw)
+        assert solver._heur_first_completion_cap_enabled() is want

@@ -26488,3 +26488,34 @@ first point in each arm:
 On the merged tree, 7 of #2770's 10 instances get a first point in 3 of 3 runs with the flag
 ON (4 with it OFF), and the other three have a measured
 reason they cannot within the 30 s budget. That is the issue's "Done means".
+
+### 194.6 The corpus panel on the merged head (review of #2783)
+
+The section 5 panel of 194.3 ran before main's #2595 process dive was merged in; the dive
+runs inside the same window as the phase and shares the CPU with it. Re-run on the merged
+head (`a7ddbc4` plus this section's strict flag parsing), same settings (107 instances:
+the in-repo corpus plus #2492's 33, 30 s, 2 jobs, one rep, load 2.6-3.9):
+
+- 0 errors, 193 incumbent checks. Flags in both arms or OFF only: gams02 row 864 (OFF only,
+  as in 182-183), nd_netgen-2000-2-5-a-a and nd_netgen-2000-3-4 (both arms; the cone-row
+  class of 193.4). No wrong objective, no bound above a reference.
+- Certified 62 -> 63 (+gastrans582_cold13), none lost. Panel 2's two losses
+  (gastrans582_cool12_95, gastrans582_warm31) do not recur: cool12_95 is uncertified in both
+  arms, warm31 certified in both. The "spread" reading of 194.3 holds.
+- Points 96 -> 97 (+gastrans582_cold13, +nuclear14b; -bchoco07, which panel 2 had as a
+  gain ON: spread). Both-certified wall ratio ON/OFF 0.991 (sd of log 0.171); total wall
+  1551 vs 1546 s; nodes identical on 59 of 62 (cvxnonsep_nsig30/psig30, tspn08: known
+  spread).
+- nuclear25a and crudeoil_li05 found no point in either arm here. At 2 solves in parallel
+  and load up to 3.9 the pump's first pass does not reach a completion in its 2.7 s share;
+  194.5 measured 3/3 ON vs 0/3 and 1/3 OFF at one solve and load <= 2, the issue's protocol.
+  The gain is load-sensitive, as section 192.12 found for the dive.
+
+`DISCOPT_HEUR_FIRST_COMPLETION_CAP` now reads its value strictly (`_lp_dive.strict_flag`): a
+value other than `1/true/yes/on` or `0/false/no/off` raises at the phase's start instead of
+reading as ON (the #2769 / #2771 rule).
+
+Open cost, for a follow-up: heatexch_gen3 (194.4). The resumed pump heads the second pass
+and takes 5.4 s before `oa_rounding`, which needs about 3 s. Two ways to cut it: give the
+rerun a deadline of its own (a fraction of the second pass, not its whole cap), or schedule
+it after a heuristic whose expected time is short.

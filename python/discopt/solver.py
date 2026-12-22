@@ -19364,13 +19364,12 @@ def _heur_first_completion_cap_enabled() -> bool:
     nuclear25a and crudeoil_li05 a point 3/3 vs 0/3, certified unchanged (the panel's
     gastrans582 losses rechecked as spread; the pump completes nothing there); cost:
     heatexch_gen3, whose finder ``oa_rounding`` runs after the rerun, a point 5/8 vs
-    8/8. ``=0`` restores the swapped caps and no rerun."""
-    return os.environ.get("DISCOPT_HEUR_FIRST_COMPLETION_CAP", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    8/8. ``=0`` restores the swapped caps and no rerun. A value other than
+    ``1/true/yes/on`` or ``0/false/no/off`` raises (``_lp_dive.strict_flag``); it is
+    read at the phase's start, outside any heuristic's ``try``."""
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_HEUR_FIRST_COMPLETION_CAP")
 
 
 #: A second-pass heuristic runs only if its cap is above this multiple of the cap
