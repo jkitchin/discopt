@@ -605,10 +605,11 @@ def test_a_wrong_or_missing_root_bound_certifies_nothing(monkeypatch, error):
     assert res.bound is None
 
 
-def test_a_false_infeasible_master_certifies_nothing(monkeypatch):
-    """``PersistentLp``'s ``infeasible`` has no certificate. It may only offer a ray, whose
-    safe bound decides, so a wrong label never reports a feasible model infeasible."""
-    from discopt.decomposition.dantzig_wolfe.master import RustLP
+@pytest.mark.parametrize("ray_check", [True, False])
+def test_a_false_infeasible_master_certifies_nothing(monkeypatch, ray_check):
+    """``PersistentLp``'s ``infeasible`` has no certificate. It may only offer a ray: the
+    master checks the ray, and past it (``ray_check=False``) a safe bound decides."""
+    from discopt.decomposition.dantzig_wolfe.master import RestrictedMaster, RustLP
     from discopt.decomposition.dantzig_wolfe.solver import BranchPriceAndCut
 
     calls, verdicts = [], []
@@ -625,12 +626,15 @@ def test_a_false_infeasible_master_certifies_nothing(monkeypatch):
 
     monkeypatch.setattr(RustLP, "solve", lying)
     monkeypatch.setattr(BranchPriceAndCut, "_farkas_round", spy)
+    if not ray_check:
+        monkeypatch.setattr(RestrictedMaster, "_checked_ray", lambda self, y: y)
     res = gap(3, 3, 9).solve(
         decomposition="dantzig_wolfe",
         time_limit=5,
         dantzig_wolfe_options=dict(master_engine="rust"),
     )
-    assert verdicts and "infeasible" not in verdicts
+    assert calls and bool(verdicts) != ray_check
+    assert "infeasible" not in verdicts
     assert res.status != "infeasible"
     assert not res.gap_certified or res.objective == pytest.approx(202.0)
 
