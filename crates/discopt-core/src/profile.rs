@@ -903,6 +903,9 @@ counters!(
     DualDseCarryHits,
     DualDseCarryMisses,
     DualDseCarryStores,
+    // `SimplexOptions::dual_lu_carry` (`DISCOPT_HIGHS_LP_LU_CARRY`): starts that reused the
+    // factorization carried on their basis instead of factorizing.
+    DualLuCarryHits,
     // Prepared warm starts re-priced on new costs without a new LU (perturb-first).
     DualPrepRepriced,
     // Node-heuristic slots the HiGHS effort budget (DISCOPT_HIGHS_HEUR_EFFORT) allowed / refused.
@@ -1265,6 +1268,10 @@ counters!(
     HighsTopEvalPlungeIters,
     HighsTopEvalJump,
     HighsTopEvalJumpIters,
+    // Node evaluations that re-evaluate the node evaluated last (`processNode`'s
+    // second `evaluateNode`), and their LP iterations.
+    HighsTopEvalReeval,
+    HighsTopEvalReevalIters,
     // `DISCOPT_HIGHS_NODE_BASIS`: node LPs started from the parent's stored basis.
     HighsNodeBasisRecovered,
     // `DISCOPT_HIGHS_SEARCH_SEPA`: `separationRound`s the search ran on the root's
