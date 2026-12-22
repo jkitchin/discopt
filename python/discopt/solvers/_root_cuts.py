@@ -355,6 +355,10 @@ def _linear_rows_sparse(ja, jb, g0: np.ndarray) -> np.ndarray:
     with np.errstate(invalid="ignore"):
         union = (abs(a) + abs(b)).tocoo()
     r, c = union.row, union.col
+    if r.size == 0:
+        # Every slope is 0 at both points. scipy returns a SPARSE matrix for an
+        # empty fancy index, which ``np.asarray`` wraps instead of converting.
+        return finite
     va = np.asarray(a[r, c]).ravel()
     vb = np.asarray(b[r, c]).ravel()
     with np.errstate(invalid="ignore"):

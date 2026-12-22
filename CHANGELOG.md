@@ -12,6 +12,24 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A convex certificate no longer rests on a slope that is only rounding noise.** On
+  `sqrt((70*x)**2 + (168*x)**2) <= 182*x`, true with equality for every `x >= 0`, the row's
+  computed slope is `3e-14` and the multiplier `2e13`; their product passed for a
+  stationary point and `max 0.5*x` on `[0, 5]` certified 2.11 instead of 2.5. The bound now
+  pays for the cancellation between a row's terms, and drops such a multiplier.
+- **`solve_gbd` no longer certifies infeasible models.** It took the recourse NLP's
+  `optimal` status as proof of feasibility, and a bound far above the incumbent as a closed
+  gap. The point is now checked on the declared rows, and the gap test is two-sided in
+  `solve_gbd`, `solve_benders` and `solve_lagrangian`.
+- **An infeasible NLP-BB incumbent is withheld instead of raising.** `Model.solve` could
+  raise `RuntimeError: NLP-BB returned an infeasible point` on small models with a square
+  root at its kink. It now logs the refusal and returns an uncertified result.
+- **`nlp_bb=True` no longer fails in root cuts** with `adding a nonzero scalar to a sparse
+  array` when every constraint slope is 0 at both sample points.
+- **`EllipsoidalUncertaintySet` uses the covariance it is given.** It added `1e-14` to the
+  diagonal, which could move the robust optimum when the counterpart has no interior.
+- **Dividing by a constant that underflows to 0** no longer raises `ZeroDivisionError` in
+  the problem classifier.
 - **A nonconvex row with small coefficients is no longer called convex.** The
   two-variable quadratic-over-affine recognizer compared a discriminant cubic in the
   row's coefficients with `-1e-10`, so `1e-4*(x**2+x-1) <= 1e-4*(x+1)*y` passed as
