@@ -46,7 +46,8 @@
 //! The numeric-focus (refined solves against a retained basis) and singular-perturb
 //! modes stay on feral, and a rank-deficient basis is reported as
 //! [`LinError::Singular`] (HiGHS would complete it with logicals, which the simplex's
-//! slot basis has no place for).
+//! slot basis has no place for). A caller that can use the completed basis asks for it
+//! with [`complete_basis`].
 
 use super::linsolve::LinError;
 use crate::lp::hfactor::solve::HVector;
@@ -189,6 +190,68 @@ pub(crate) struct HFactorLu {
     /// `HEkk::total_synthetic_tick_`, reset by `resetSyntheticClock` at each build):
     /// a fresh factor starts at zero, so every rebuild path resets it.
     charged_ticks: f64,
+}
+
+/// How a set of columns that is not a basis becomes one (see [`complete_basis`]).
+pub(crate) struct BasisCompletion {
+    /// Positions of the given columns left without a pivot: they leave.
+    pub(crate) dropped: Vec<usize>,
+    /// Rows left without a pivot: a logical of each enters.
+    pub(crate) rows: Vec<usize>,
+}
+
+/// Which of the columns `cols` to drop, and which rows to give a logical, so that the
+/// rest is a nonsingular `m x m` basis: HiGHS's rank-deficiency handling
+/// (`HFactor::buildHandleRankDeficiency`), which also takes fewer or more than `m`
+/// columns (`num_basic != num_row`). Both lists are empty for a nonsingular basis.
+/// `None` on an entry out of range or not finite.
+pub(crate) fn complete_basis<I, C>(m: usize, cols: I) -> Option<BasisCompletion>
+where
+    I: Iterator<Item = C>,
+    C: Iterator<Item = (usize, f64)>,
+{
+    let mut a = ColMatrix {
+        num_col: 0,
+        num_row: m as i32,
+        start: vec![0],
+        index: Vec::new(),
+        value: Vec::new(),
+    };
+    for col in cols {
+        for (r, v) in col {
+            if r >= m || !v.is_finite() {
+                return None;
+            }
+            if v != 0.0 {
+                a.index.push(r as i32);
+                a.value.push(v);
+            }
+        }
+        a.start.push(a.index.len() as i32);
+        a.num_col += 1;
+    }
+    let nb = a.num_col as usize;
+    let mut f = HFactor::setup(
+        &a,
+        a.num_col,
+        DEFAULT_PIVOT_THRESHOLD,
+        DEFAULT_PIVOT_TOLERANCE,
+    );
+    let mut basic: Vec<i32> = (0..a.num_col).collect();
+    f.build(&a, &mut basic);
+    if f.rank_deficiency == 0 && nb == m {
+        return Some(BasisCompletion {
+            dropped: Vec::new(),
+            rows: Vec::new(),
+        });
+    }
+    // Entries past the given columns (or rows) are the padding of a non-square set.
+    let below = |v: &[i32], n: usize| v.iter().map(|&k| k as usize).filter(|&k| k < n).collect();
+    let out = BasisCompletion {
+        dropped: below(&f.col_with_no_pivot, nb),
+        rows: below(&f.row_with_no_pivot, m),
+    };
+    (nb - out.dropped.len() + out.rows.len() == m).then_some(out)
 }
 
 impl HFactorLu {
@@ -819,7 +882,7 @@ fn gather(v: &HVector, m: usize, map: impl Fn(usize) -> usize, out: &mut Vec<(us
 #[cfg(test)]
 mod tests {
     use super::super::linsolve::{FeralLU, LinearSolver};
-    use super::HFactorLu;
+    use super::{complete_basis, HFactorLu};
 
     /// The csched008 root basis (m = 276) from the `HFactor` fixtures, as slot columns.
     fn fixture_cols() -> (usize, Vec<Vec<(usize, f64)>>) {
@@ -1007,6 +1070,39 @@ mod tests {
         }
         assert!(updates >= 20, "only {updates} updates applied");
         assert!(compared > 100_000, "only {compared} entries compared");
+    }
+
+    /// [`complete_basis`] on square, wide and narrow column sets with dependent
+    /// columns: what is kept plus the logicals factors, a nonsingular basis is left
+    /// alone, and no more is dropped than the dependences put in.
+    #[test]
+    fn completion_makes_a_basis_of_any_column_set_2796() {
+        let (m, cols) = fixture_cols();
+        let done = |set: &[Vec<(usize, f64)>]| {
+            let c = complete_basis(m, set.iter().map(|c| c.iter().copied())).unwrap();
+            let mut kept: Vec<_> = (0..set.len())
+                .filter(|k| !c.dropped.contains(k))
+                .map(|k| set[k].clone())
+                .collect();
+            kept.extend(c.rows.iter().map(|&r| vec![(r, 1.0)]));
+            assert_eq!(kept.len(), m);
+            assert!(HFactorLu::factor(m, &kept, 0.1).is_ok(), "still singular");
+            (c.dropped.len(), c.rows.len())
+        };
+        assert_eq!(done(&cols), (0, 0));
+        let mut singular = cols.clone();
+        singular[5] = singular[7].clone();
+        singular[9] = Vec::new();
+        assert_eq!(done(&singular), (2, 2));
+        let mut wide = cols.clone();
+        wide.push(cols[3].clone());
+        wide.push(vec![(0, 1.0)]);
+        assert_eq!(done(&wide), (2, 0));
+        assert_eq!(done(&cols[4..]), (0, 4));
+        let mut narrow = cols[4..].to_vec();
+        narrow[0] = narrow[1].clone();
+        assert_eq!(done(&narrow), (1, 5));
+        assert_eq!(done(&[]), (0, m));
     }
 
     /// A singular basis is refused (`Singular`), not completed with logicals.

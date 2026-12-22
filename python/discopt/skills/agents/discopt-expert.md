@@ -84,6 +84,11 @@ usually goes:
     cuts, convexity detection, `problem_classifier.py` (`classify_problem`) and
     `presolve_pipeline.py` (`run_root_presolve`).
   - `module_status.py` declares every module production-imported or incubating.
+- **Dantzig-Wolfe** (`decomposition/dantzig_wolfe/`): branch-price-and-cut, opt-in with
+  `decomposition="dantzig_wolfe"` and `dantzig_wolfe_options`.
+  - Every bound is the Lagrangian bound of `bounds.py` at some prices, built from proven
+    pricing bounds. The master LP value is never a bound.
+  - `docs/design/dantzig-wolfe.md` has the module map and the rules a change must keep.
 - **Algorithm families**, each with its own `solve_*` entry: `gdp/`, `gp/`, `decomposition/`,
   `mpec.py`, `mipcc.py`, `bilevel/`, `stochastic/`, `ro/`, `mo/`, `ml/`, `dae/`.
 - **Evaluation**:
@@ -146,7 +151,7 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
       (`_convex_minlp_auto_route` → `mip-nlp`). The named arms `mip-nlp`, `surrogate`,
       `direct`, `amp`, `gp`, `sgo` and `gp-minlp`.
    3. **Structure detection:** automatic GP detection. `decomposition=` (Benders,
-      Lagrangian). The GDP algorithms (`gdp_method="oa"` → `solve_mip_nlp`; loa/gloa/lbb/…
+      Lagrangian, Dantzig-Wolfe). The GDP algorithms (`gdp_method="oa"` → `solve_mip_nlp`; loa/gloa/lbb/…
       → `solve_gdpopt_loa`).
    4. **Root presolve** (`run_root_presolve`) and classification (`classify_problem`,
       `_is_pure_continuous`).
@@ -189,7 +194,7 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
   - `_declare_route` sets it, and `_stamp_layer_timing` fills it only if nothing else did.
   - Its prefix points at the arm: `native-spatial:`, `spatial-bb:`, `nlp-bb:`, `convex-nlp:`,
     `local-nlp:`, `convex-qp:`, `miqp-bb:`, `native-lp:`, `native-milp:`, `milp-tree:`,
-    `amp:`, `gdpopt-loa:`, `benders:`, `lagrangian:`, `scip:`, `gp-minlp:`, the HiGHS and
+    `amp:`, `gdpopt-loa:`, `benders:`, `lagrangian:`, `dantzig_wolfe:`, `scip:`, `gp-minlp:`, the HiGHS and
     POUNCE routes, and the convex kernel's `_ROUTE`.
   - Grep the prefix to land on the arm.
 - **`gap_certified`** on the spatial path starts `True`. It is cleared at every taint site

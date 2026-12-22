@@ -3395,47 +3395,111 @@ def _near_integral(a: np.ndarray, reach: np.ndarray) -> bool:
     return False
 
 
+def _slack_columns(sf: StdForm, A: sp.csr_matrix) -> np.ndarray:
+    """Mask of continuous columns with one entry: the slack of an inequality, or a column
+    that plays the same part."""
+    slack: np.ndarray = np.bincount(A.indices, minlength=sf.n) == 1
+    slack[sf.int_idx] = False
+    return slack
+
+
 def near_integral_rows(sf: StdForm) -> int:
-    """Equations over integer columns that are integral only after a rounding that
-    matters: some scale takes every coefficient to within :data:`_NEAR_INTEGRAL_TOL` of
-    an integer, and the differences can move the row by more than a tenth of
-    ``HIGHS_MIP_FEAS_TOL`` over the box.
+    """Rows over integer columns that are integral only after a rounding that matters:
+    some scale takes every coefficient to within :data:`_NEAR_INTEGRAL_TOL` of an integer,
+    and the differences can move the row by more than a tenth of ``HIGHS_MIP_FEAS_TOL``
+    over the box.
 
     ``2 x + (4 + 2**-30) y = 8192 + 2**-19`` with ``y <= 2048`` is one. ``0.1 x + 0.3 y``
-    is not: its coefficients miss 1 : 3 by round-off, which moves nothing.
+    is not: its coefficients miss 1 : 3 by round-off, which moves nothing. An inequality
+    counts too, its slack aside: HiGHS merges ``<=`` and ``>=`` copies of a row back into
+    the equation.
     """
     if not sf.int_idx.size:
         return 0
-    is_int = np.zeros(sf.n, dtype=bool)
-    is_int[sf.int_idx] = True
     A = sf.A.tocsr()
+    slack = _slack_columns(sf, A)
+    other = ~slack
+    other[sf.int_idx] = False
     reach = np.maximum(np.abs(sf.xl), np.abs(sf.xu))
-    # Only an all-integer-column row with a coefficient that is not an integer can qualify.
+    # Only a row whose columns are all integer, slacks aside, and with a coefficient that
+    # is not an integer can qualify.
     row_of = np.repeat(np.arange(sf.m), np.diff(A.indptr))
     maybe = np.zeros(sf.m, dtype=bool)
-    maybe[row_of[A.data != np.rint(A.data)]] = True
-    maybe[row_of[~is_int[A.indices]]] = False
+    maybe[row_of[(A.data != np.rint(A.data)) & ~slack[A.indices]]] = True
+    maybe[row_of[other[A.indices]]] = False
     count = 0
     for i in np.nonzero(maybe)[0]:
         lo, hi = int(A.indptr[i]), int(A.indptr[i + 1])
-        cols = A.indices[lo:hi]
-        if hi - lo < 2:
+        keep = ~slack[A.indices[lo:hi]]
+        cols = A.indices[lo:hi][keep]
+        if cols.size < 2:
             continue
-        a = np.abs(A.data[lo:hi])
-        if _near_integral(a, reach[cols]):
+        if _near_integral(np.abs(A.data[lo:hi][keep]), reach[cols]):
             count += 1
     return count
 
 
+#: A coefficient that a two-column equation cancels to at most this fraction of itself
+#: (:func:`cancelling_doubleton_rows`).
+_CANCEL_REL = 1e-6
+
+
+def cancelling_doubleton_rows(sf: StdForm) -> int:
+    """Rows in which substituting a two-column equation nearly cancels a coefficient.
+
+    ``3 x - 7 y = d`` with ``29997 x - 69992.9999961853 y + ... = e``: eliminating ``x``
+    leaves ``3.8e-6 y``, whose rounding in HiGHS's presolve moves ``y`` by more than its
+    tolerance, and it labelled a model with an exact feasible point infeasible. An exact
+    cancellation (parallel entries), or a remainder too small to move the row over the
+    box, does not count.
+    """
+    if not sf.int_idx.size:
+        return 0
+    A = sf.A.tocsr()
+    slack = _slack_columns(sf, A)
+    real = ~slack[A.indices]
+    row_of = np.repeat(np.arange(sf.m), np.diff(A.indptr))
+    n_real = np.bincount(row_of[real], minlength=sf.m)
+    doubletons = np.nonzero((n_real == 2) & (np.diff(A.indptr) == 2))[0]
+    if not doubletons.size:
+        return 0
+    reach = np.maximum(np.abs(sf.xl), np.abs(sf.xu))
+    csc = sf.A
+    hit: set[int] = set()
+    for d in doubletons:
+        k = int(A.indptr[d])
+        (s, t), (a, b) = A.indices[k : k + 2], A.data[k : k + 2]
+        ls, hs = int(csc.indptr[s]), int(csc.indptr[s + 1])
+        lt, ht = int(csc.indptr[t]), int(csc.indptr[t + 1])
+        rows, ps, pt = np.intersect1d(
+            csc.indices[ls:hs], csc.indices[lt:ht], assume_unique=True, return_indices=True
+        )
+        cs, ct = csc.data[ls:hs][ps], csc.data[lt:ht][pt]
+        # Screen in floats, decide exactly.
+        near = np.abs(ct * a - cs * b) <= 2.0 * _CANCEL_REL * np.abs(ct * a)
+        for i, c_s, c_t in zip(rows[near], cs[near], ct[near]):
+            if i == d:
+                continue
+            left = abs(Fraction(float(c_t)) - Fraction(float(c_s)) * Fraction(b) / Fraction(a))
+            if not 0 < left <= Fraction(_CANCEL_REL) * abs(Fraction(float(c_t))):
+                continue
+            if float(left) * float(reach[t]) > 0.1 * HIGHS_MIP_FEAS_TOL:
+                hit.add(int(i))
+    return len(hit)
+
+
 def _near_integral_infeasible_guard(sf: StdForm, out: HighsOutcome) -> HighsOutcome:
-    """Withdraw a HiGHS-only ``infeasible`` on a model with near-integral equations.
+    """Withdraw a HiGHS-only ``infeasible`` on a model with near-integral rows
+    (:func:`near_integral_rows`) or a cancelling substitution
+    (:func:`cancelling_doubleton_rows`).
 
     HiGHS answers ``kInfeasible``, with presolve on and off, on
     ``2 x + (4 + 2**-30) y = 8192 + 2**-19`` over integers in ``[0, 2048]``, which
     ``(0, 2048)`` satisfies exactly (highspy 1.16.1). The route's cross-checks rerun the
     same MIP code and agree. Measured against exact enumeration on random three-column
-    rows of this kind: 16 false ``infeasible`` in 1,239 solves, all on equations, and no
-    false ``optimal`` (the #1509 checks refute those); the Rust engine had none in 769.
+    equations of this kind: 16 false ``infeasible`` in 1,239 solves, and no false
+    ``optimal`` (the #1509 checks refute those); the Rust engine had none in 769. Written
+    as two inequalities, or as a range, such a row had 6 more in 207.
 
     Declining to ``error`` hands the model to the Rust engine under
     ``DISCOPT_LP_ENGINE=auto``. A Farkas proof of the root relaxation stands.
@@ -3450,13 +3514,22 @@ def _near_integral_infeasible_guard(sf: StdForm, out: HighsOutcome) -> HighsOutc
         return out
     k = near_integral_rows(sf)
     out.stats["milp/near_integral_rows"] = float(k)
-    if k == 0:
-        return out
-    why = (
-        f"{k} equation(s) over integer columns have coefficients integral only after a "
-        "rounding that can move the row past HiGHS's feasibility tolerance"
-    )
-    return _decline_infeasible_label(out, why, "near_integral")
+    if k:
+        why = (
+            f"{k} row(s) over integer columns have coefficients integral only after a "
+            "rounding that can move the row past HiGHS's feasibility tolerance"
+        )
+        return _decline_infeasible_label(out, why, "near_integral")
+    k = cancelling_doubleton_rows(sf)
+    out.stats["milp/cancelling_doubleton_rows"] = float(k)
+    if k:
+        why = (
+            f"substituting a two-column equation nearly cancels a coefficient in {k} "
+            "row(s), and the rounding of what is left can move the row past HiGHS's "
+            "feasibility tolerance"
+        )
+        return _decline_infeasible_label(out, why, "cancelling_doubleton")
+    return out
 
 
 def _concurrent_cross_enabled() -> bool:

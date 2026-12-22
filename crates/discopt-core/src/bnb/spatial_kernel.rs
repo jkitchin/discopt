@@ -701,6 +701,11 @@ pub struct AssembledLp {
     pub l: Vec<f64>,
     /// Column upper bounds, length `n_total`.
     pub u: Vec<f64>,
+    /// First row of each block, in row order: the fixed rows, then one block per lifted
+    /// term, then the cuts. The number of blocks depends only on the spec, while a
+    /// term's row count depends on the box, so `(block, position in block)` names the
+    /// same row at two boxes where the row index does not (#2796).
+    pub block_start: Vec<usize>,
 }
 
 /// Result of one native spatial node.
@@ -881,13 +886,19 @@ fn assemble_lp_rows(
             + spec.blf_terms.len() * 4
             + spec.uni_terms.len() * 4,
     );
+    let mut block_start = Vec::with_capacity(
+        2 + spec.terms.len() + spec.blf_terms.len() + spec.uni_terms.len() + spec.norm_terms.len(),
+    );
+    block_start.push(0);
     for fr in &spec.fixed_rows {
         rows.push((fr.cols.clone(), fr.coeffs.clone(), fr.rhs));
     }
     for t in spec.terms.iter().filter(|_| envelopes) {
+        block_start.push(rows.len());
         t.push_rows(lo, hi, &mut rows);
     }
     for t in spec.blf_terms.iter().filter(|_| envelopes) {
+        block_start.push(rows.len());
         let [ia, ib] = t.form_intervals(lo, hi);
         if t.form_ranges != [mc::NO_FORM_RANGE; 2] || t.clip_by_aux {
             // #2472: a clipped enclosure is also stated as rows on the form, so it
@@ -917,14 +928,17 @@ fn assemble_lp_rows(
         );
     }
     for t in spec.uni_terms.iter().filter(|_| envelopes) {
+        block_start.push(rows.len());
         let (t_lo, t_hi) = t.t_interval(lo, hi);
         mc::univariate_form_rows(
             &t.cols, &t.coeffs, t.cst, t.w, t_lo, t_hi, t.atom, &mut rows,
         );
     }
     for t in spec.norm_terms.iter().filter(|_| envelopes) {
+        block_start.push(rows.len());
         t.push_rows(lo, hi, &mut rows);
     }
+    block_start.push(rows.len());
     for cut in cuts {
         rows.push((cut.cols.clone(), cut.coeffs.clone(), cut.rhs));
     }
@@ -1006,6 +1020,7 @@ fn assemble_lp_rows(
         b,
         l: lfull,
         u: ufull,
+        block_start,
     }
 }
 
@@ -2042,6 +2057,7 @@ mod tests {
             b: vec![-300.0],
             l: vec![0.0, -1e20, 50.0, 0.0],
             u: vec![2.0, 4.0, 1e20, 7.0],
+            block_start: vec![0, 1],
         };
         let (wl, wu) = farkas_widened_std_box(&lp, 1e-8);
         assert_eq!(wl[0], -1e-8);

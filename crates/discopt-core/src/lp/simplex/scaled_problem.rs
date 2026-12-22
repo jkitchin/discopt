@@ -94,6 +94,31 @@ impl ScaledProblem {
         }
     }
 
+    /// Append the columns of `more` with zero cost (#2793). Returns `true` when the
+    /// solve-space data of the existing columns is unchanged, so a basis factorized from
+    /// them is still factorized. `false`: the grown matrix now warrants an equilibration
+    /// this problem did not have, and everything was rescaled.
+    pub fn append_cols(&mut self, more: &SparseCols) -> bool {
+        let k = more.ncols();
+        self.original.append(more);
+        self.n += k;
+        self.c.resize(self.n, 0.0);
+        if let (Some(s), Some(a)) = (&mut self.scaling, &mut self.scaled) {
+            let mut fresh = more.clone();
+            s.append_cols(&mut fresh);
+            a.append(&fresh);
+            self.c_s.resize(self.n, 0.0);
+            return true;
+        }
+        if !Scaling::wanted(self.original.value_range()) {
+            return true;
+        }
+        let empty = SparseCols::from_csc(vec![0], Vec::new(), Vec::new());
+        let original = std::mem::replace(&mut self.original, empty);
+        *self = ScaledProblem::new(original, self.m, self.n, &self.c, &self.b);
+        false
+    }
+
     /// The equilibration, or `None` when solves run on the original data.
     pub fn scaling(&self) -> Option<&Scaling> {
         self.scaling.as_ref()

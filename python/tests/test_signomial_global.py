@@ -340,8 +340,8 @@ def test_constrained_incumbent_is_genuinely_feasible():
     m = _constrained_2d()
     res = solve_signomial_global(m, gap_tolerance=1e-4, max_nodes=20000, time_limit=60)
     assert res is not None and res.x is not None
-    xv = float(res.x["x"][0])
-    yv = float(res.x["y"][0])
+    xv = float(res.x["x"])
+    yv = float(res.x["y"])
     assert xv * yv >= 1.0 - 1e-5  # true constraint honoured
     true_min = _constrained_grid_min(m)
     assert res.bound <= true_min + 1e-3  # sound dual bound
@@ -361,7 +361,7 @@ def test_constrained_explicit_solver_route_certifies():
     assert res.objective == pytest.approx(true_min, abs=5e-3)
     assert res.bound <= res.objective + 1e-6
     # incumbent honours the true constraint x*y >= 1
-    assert float(res.x["x"][0]) * float(res.x["y"][0]) >= 1.0 - 1e-5
+    assert float(res.x["x"]) * float(res.x["y"]) >= 1.0 - 1e-5
 
 
 def test_constrained_node_bound_underestimates_feasible_samples():
@@ -681,7 +681,7 @@ def test_integer_minlp_certifies_bruteforce_optimum():
     assert res.objective == pytest.approx(best, abs=1e-4)
     assert res.bound <= best + 1e-4  # certificate invariant vs true integer opt
     # incumbent is genuinely integer-feasible and honours the true constraint
-    xv, yv = float(res.x["x"][0]), float(res.x["y"][0])
+    xv, yv = float(res.x["x"]), float(res.x["y"])
     assert xv == pytest.approx(round(xv), abs=1e-6)
     assert yv == pytest.approx(round(yv), abs=1e-6)
     assert xv * yv >= 6.0 - 1e-6
@@ -784,5 +784,5 @@ def test_nsig30_family_admitted_sound_incumbent():
     assert res.objective >= oracle - 1e-2
     # every integer variable in the incumbent is genuinely integral
     for name in list(res.x)[15:30]:
-        xv = float(res.x[name][0])
+        xv = float(res.x[name])
         assert xv == pytest.approx(round(xv), abs=1e-6)

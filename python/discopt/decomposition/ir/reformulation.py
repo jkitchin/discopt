@@ -17,13 +17,14 @@ dispatch uniform.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from discopt.decomposition.advisor.types import Candidate, MethodKind, Soundness
 
 # Import drivers at module scope so they dispatch uniformly (and so tests can
 # monkeypatch the dispatch without a built solver backend).
 from discopt.decomposition.benders import solve_benders, solve_gbd
+from discopt.decomposition.dantzig_wolfe import solve_dantzig_wolfe
 from discopt.decomposition.graph import kernels
 from discopt.decomposition.graph.base import ModelGraph
 from discopt.decomposition.ir.certificate import SoundnessCertificate, VariableMapping
@@ -64,6 +65,11 @@ _CERTIFICATE = {
         "Lagrangian relaxation yields a valid dual bound",
         ("primal recovery may require additional work",),
     ),
+    MethodKind.DANTZIG_WOLFE: (
+        Soundness.PROVEN_EQUIVALENT,
+        "convexifying the blocks and branching reproduces the monolithic optimum",
+        ("a nonlinear block is priced to its solver's global tolerance",),
+    ),
 }
 
 
@@ -88,6 +94,8 @@ class DecomposedModel:
     # surface the *authoritative* soundness (the driver may resolve an UNKNOWN
     # certificate to exact — #391 item 1). ``None`` until solved.
     last_result: object = field(repr=False, default=None, compare=False)
+    # Coupling *rows* of a Dantzig-Wolfe candidate (part of an array constraint, possibly).
+    dw_structure: object = field(repr=False, default=None, compare=False)
 
     @property
     def num_blocks(self) -> int:
@@ -120,6 +128,13 @@ class DecomposedModel:
             return solve_oa(model, **config)
         if self.method is MethodKind.LAGRANGIAN:
             return solve_lagrangian(model, structure=self.structure, **config)
+        if self.method is MethodKind.DANTZIG_WOLFE:
+            # The other drivers' names for the node budget and the NLP engine.
+            dw = dict(config)
+            dw.pop("nlp_solver", None)
+            if dw.pop("max_iterations", None) is not None:
+                dw["max_nodes"] = config["max_iterations"]
+            return solve_dantzig_wolfe(model, structure=self.dw_structure or self.structure, **dw)
         raise NotImplementedError(f"no reformulation driver for {self.method.label}")
 
     def solve(self, **config):
@@ -142,6 +157,8 @@ class DecomposedModel:
         # Contract check: the advisory certificate must not be out-claimed by the
         # driver. Raises on an unearned certified gap.
         self.certificate.check_result(result)
+        if self.method is MethodKind.DANTZIG_WOLFE:
+            self.certificate = _with_pricing_caveat(self.certificate, result)
         self.last_result = result
         return result
 
@@ -215,6 +232,20 @@ class DecomposedModel:
         return "\n".join(lines)
 
 
+def _with_pricing_caveat(cert: SoundnessCertificate, result) -> SoundnessCertificate:
+    """Record how the run priced its blocks: to optimality, or by a dual bound of an
+    unfinished pricing solve (the reported bound is valid either way)."""
+    stats = (getattr(result, "solver_stats", None) or {}).get("dantzig_wolfe", {})
+    how = {
+        "exact": "every pricing problem behind the bound was solved to optimality",
+        "dual_bound": "some pricing problems entered the bound through their dual bound, "
+        "not an optimum",
+    }.get(stats.get("pricing_certificate"))
+    if how is None:
+        return cert
+    return replace(cert, caveats=(*cert.caveats, how))
+
+
 def _recourse_blocks(model, complicating: list[str]) -> tuple[list[list[str]], dict[str, int]]:
     """Independent recourse blocks left after removing the complicating vars.
 
@@ -286,6 +317,7 @@ def build_decomposition(model, candidate: Candidate) -> DecomposedModel:
         MethodKind.GENERALIZED_BENDERS,
         MethodKind.LAGRANGIAN,
         MethodKind.INDEPENDENT_BLOCKS,
+        MethodKind.DANTZIG_WOLFE,
     ):
         # Element-level candidate: its blocks share array variables, so the
         # array-name mapping below would describe one block. Describe the
@@ -343,6 +375,7 @@ def build_decomposition(model, candidate: Candidate) -> DecomposedModel:
         var_map=var_map,
         certificate=certificate,
         source_model=model,
+        dw_structure=candidate.dw_structure,
     )
 
 

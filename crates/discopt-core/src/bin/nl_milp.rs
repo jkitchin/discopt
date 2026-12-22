@@ -391,6 +391,7 @@ fn run() -> Result<(), String> {
             dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
             dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
             dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+            dual_lu_carry: false,
             dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
             dual_stall_patience: SimplexOptions::default().dual_stall_patience,
             dual_cost_perturb: SimplexOptions::default().dual_cost_perturb,

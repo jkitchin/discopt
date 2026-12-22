@@ -74,6 +74,10 @@ def _solve_with_injected_point(monkeypatch, x_val: float, y_val: float):
             gap_certified=True,
         )
 
+    # The finders would refute the stub's false bound before the guard under test runs.
+    for finder in ("HEUR_FIRST", "TRIVIAL_PRIMAL_EARLY"):
+        monkeypatch.setenv(f"DISCOPT_{finder}", "0")
+    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
     monkeypatch.setattr(solver_mod, "solve_model", _fake_solve_model)
     m = _cubic_model()
     return m.solve(time_limit=5), calls

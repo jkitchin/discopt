@@ -54,6 +54,7 @@ from discopt.validation.feasibility import (
     feasible_distance_cap,
     improving_gradient_norms,
     jacobian_row_gradient_norms,
+    recentred_rows_hold,
     screen_jacobian,
 )
 
@@ -2039,7 +2040,13 @@ def _check_constraint_feasibility(
         # False. Same answer, same direction, no Jacobian.
         return bool(np.all(viol <= tol))
     n = viol.size
-    return bool(np.all(viol <= combined_tolerance(scale[:n], tol, rtol, grad[:n], plain[:n])))
+    refused = np.nonzero(~(viol <= combined_tolerance(scale[:n], tol, rtol, grad[:n], plain[:n])))[
+        0
+    ]
+    if refused.size == 0:
+        return True
+    # A recentred row's own rounding is no violation of the declared row.
+    return recentred_rows_hold(evaluator, x, refused, viol[refused], plain[refused])
 
 
 def row_violations(
@@ -6289,7 +6296,6 @@ def _linear_rounding_milp(
     engine: str = "rust",
     all_linear_deadline=None,
     n_rows: Optional[int] = None,
-    pool_out: Optional[list] = None,
 ):
     """The integer-feasible point of the model's linear rows nearest ``ref`` in the
     integer columns (L1), from a node- and time-capped MILP, or ``None``.
@@ -6310,9 +6316,6 @@ def _linear_rounding_milp(
     modelled with one binary per member (``lb y <= x <= ub y``, ``sum y <= 1``).
     ``box``: column bounds to use instead of the declared ones (a valid tightening,
     such as the implied box). ``engine``: ``"rust"`` (discopt's MILP) or ``"highs"``.
-    ``pool_out``: under :func:`rounding_incumbent_pool_enabled` and the Rust engine,
-    filled with the MILP's earlier incumbents (oldest first, integers rounded, the
-    returned point excluded), for the caller to check against the nonlinear rows.
     """
     import scipy.sparse as sp
 
@@ -6384,9 +6387,6 @@ def _linear_rounding_milp(
     if all_linear_deadline is not None and n_rows is not None and n_linear == n_rows:
         deadline = all_linear_deadline
     left = None if deadline is None else max(1e-3, float(deadline) - _now())
-    pool_kw = {}
-    if pool_out is not None and engine == "rust" and rounding_incumbent_pool_enabled():
-        pool_kw["incumbent_pool"] = ROUNDING_INCUMBENT_POOL_SIZE
     res = solve_milp(
         np.concatenate([np.zeros(n), np.ones(k), np.full(n_cut, _OA_CUT_PENALTY), np.zeros(n_y)]),
         A_ub,
@@ -6403,55 +6403,12 @@ def _linear_rounding_milp(
         ),
         time_limit=left,
         max_nodes=LINEAR_ROUNDING_MAX_NODES,
-        **pool_kw,
     )
     if res.x is None:
         return None
     x = np.asarray(res.x, dtype=np.float64)[:n].copy()
     x[ints] = np.round(x[ints])
-    if pool_kw and pool_out is not None and res.solution_pool:
-        # The pool's last entry is ``res.x`` itself.
-        for entry in res.solution_pool[:-1]:
-            xp = np.asarray(entry, dtype=np.float64)[:n].copy()
-            xp[ints] = np.round(xp[ints])
-            pool_out.append(xp)
     return x
-
-
-def rounding_incumbent_pool_enabled() -> bool:
-    """``DISCOPT_ROUNDING_INCUMBENT_POOL`` (#2770), read at call time; default ON.
-
-    :func:`linear_rounding` and :func:`oa_rounding` take every incumbent their
-    rounding MILP adopted, not only its last, and use the first that passes the full
-    model's check when the last does not. The MILP minimises the integer distance to
-    the reference over the linear rows only, so a closer incumbent can break a
-    nonlinear row an earlier one satisfied. Measured on pedigree_ex1058: the driver's
-    starting incumbent (L1 76.7) satisfies its quadratic row, every later one (L1
-    34.2-34.8) violates it by 31.5-38, and the heuristic found the point only when the
-    MILP's time limit stopped it before the second incumbent (2 of 17 solves;
-    ``performance-plan.md`` section 192.14). Default ON:
-    graduated default ON 2026-12-22 on its section 5 panel
-    (``performance-plan.md`` section 192.14; row in ``docs/dev/flag-retirement-audit.md``);
-    ``=0`` opts out.
-    """
-    from discopt._lp_dive import strict_flag
-
-    return strict_flag("DISCOPT_ROUNDING_INCUMBENT_POOL")
-
-
-#: Incumbents kept by the rounding MILP under :func:`rounding_incumbent_pool_enabled`
-#: (the Rust engine keeps the first ``k - 1`` and the last).
-ROUNDING_INCUMBENT_POOL_SIZE = 16
-
-
-def _first_feasible_in_pool(evaluator, pool, int_mask):
-    """The first of ``pool`` (oldest first) that passes :func:`_finalize_candidate`,
-    with its index, or ``(None, -1)``."""
-    for i, q in enumerate(pool):
-        pt = _finalize_candidate(evaluator, q, int_mask[: q.size], 1e-5, 1e-6)
-        if pt is not None:
-            return pt, i
-    return None, -1
 
 
 #: Node cap of :func:`linear_rounding`'s MILP (#2469). The rounding wants a feasible
@@ -6510,7 +6467,6 @@ def linear_rounding(
     # watercontamination0202's MILP needs 2.3 s, and at 40% of a 4.7 s cap (#2491,
     # after #2490/#2492 moved 1 s of set-up in front of it) it returned nothing.
     full = None if left is None else t0 + 0.9 * max(left, 0.0)
-    pool: list = []
     xm = _linear_rounding_milp(
         model,
         x_ref,
@@ -6518,7 +6474,6 @@ def linear_rounding(
         milp_deadline,
         all_linear_deadline=full,
         n_rows=int(evaluator.n_constraints),
-        pool_out=pool,
     )
     st["milp_wall"] = _now() - t0
     if xm is None:
@@ -6526,15 +6481,6 @@ def linear_rounding(
         return None
     milp_point = _finalize_candidate(evaluator, xm, int_mask[: xm.size], 1e-5, 1e-6)
     st["milp_point_feasible"] = milp_point is not None
-    if pool:
-        st["milp_pool"] = len(pool)
-    if milp_point is None and pool:
-        # ``DISCOPT_ROUNDING_INCUMBENT_POOL``: an earlier incumbent of the MILP that
-        # meets the nonlinear rows; polished from itself, as a feasible MILP point is.
-        milp_point, i = _first_feasible_in_pool(evaluator, pool, int_mask)
-        if milp_point is not None:
-            st["milp_pool_feasible"] = i
-            xm = pool[i]
     ref = np.asarray(x_ref, dtype=np.float64)[: xm.size]
     starts: tuple[tuple[str, np.ndarray], ...] = (
         ("ref_continuous", np.where(int_mask[: xm.size], xm, ref)),
@@ -6792,7 +6738,6 @@ def oa_rounding(
         rounds_left = _OA_ROUNDS - k
         milp_deadline = None if left is None else _now() + 0.4 * left
         t_m = _now()
-        pool: list = []
         xm = _linear_rounding_milp(
             model,
             ref,
@@ -6802,17 +6747,12 @@ def oa_rounding(
             sos1=sos1,
             box=(box_lb, box_ub),
             engine=engine,
-            pool_out=pool,
         )
         st[f"milp_{k}_wall"] = round(_now() - t_m, 3)
         if xm is None:
             st["stop"] = f"round {k}: the MILP returned no point"
             break
         point = _finalize_candidate(evaluator, xm, int_mask[: xm.size], 1e-5, 1e-6)
-        if point is None and pool and best_feasible is None:
-            point, i = _first_feasible_in_pool(evaluator, pool, int_mask)
-            if point is not None:
-                st[f"milp_{k}_pool_feasible"] = i
         if point is not None and best_feasible is None:
             best_feasible = point
         budget = None

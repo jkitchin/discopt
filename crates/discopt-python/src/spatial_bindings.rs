@@ -1395,6 +1395,16 @@ pub struct PySpatialNodeLp {
     spec: SpatialKernelSpec,
 }
 
+/// `(block, position in block)` of each of `m` rows as one increasing integer.
+fn row_keys(block_start: &[usize], m: usize) -> Vec<i64> {
+    let ends = block_start.iter().skip(1).copied().chain([m]);
+    let mut keys = Vec::with_capacity(m);
+    for (k, (&start, end)) in block_start.iter().zip(ends).enumerate() {
+        keys.extend((0..end - start).map(|i| ((k as i64) << 32) | i as i64));
+    }
+    keys
+}
+
 #[pymethods]
 impl PySpatialNodeLp {
     #[new]
@@ -1498,11 +1508,16 @@ impl PySpatialNodeLp {
     }
 
     /// The node LP over the box `(lo, hi)` (length `n_cols`, `1e20` sentinel for an
-    /// open bound): `(col_ptr, row_idx, vals, b, l, u)`. The matrix is the CSC of the
+    /// open bound): `(col_ptr, row_idx, vals, b, l, u, keys)`. The matrix is the CSC of the
     /// structural columns only (`n_cols` columns, `m` rows); every row reads
     /// `A[r, :] @ x <= b[r]`; `l`/`u` are the structural column bounds, with the aux
     /// columns already tightened to their box-derived range. The kernel's slack
     /// block is omitted: its bounds restate `-inf <= A x <= b`.
+    ///
+    /// `keys` is one key per row, strictly increasing: its term and its position among
+    /// that term's rows. A term emits a different number of rows on different boxes, so a
+    /// row's key, not its index, identifies it from one box to another (#2796). Returned
+    /// with the LP, not kept here: the dive's workers assemble from several threads.
     #[allow(clippy::type_complexity)]
     fn assemble<'py>(
         &self,
@@ -1516,6 +1531,7 @@ impl PySpatialNodeLp {
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<i64>>,
     )> {
         let n = self.spec.n_cols;
         let (lo, hi) = (lo.as_slice()?, hi.as_slice()?);
@@ -1523,6 +1539,7 @@ impl PySpatialNodeLp {
             return Err(PyValueError::new_err("lo / hi must have length n_cols"));
         }
         let lp = py.allow_threads(|| assemble_node_lp(&self.spec, lo, hi));
+        let keys = row_keys(&lp.block_start, lp.m);
         let (cp, ri, vv) = lp.sp.raw();
         let nnz = cp[n];
         Ok((
@@ -1532,6 +1549,7 @@ impl PySpatialNodeLp {
             PyArray1::from_vec(py, lp.b),
             PyArray1::from_vec(py, lp.l[..n].to_vec()),
             PyArray1::from_vec(py, lp.u[..n].to_vec()),
+            PyArray1::from_vec(py, keys),
         ))
     }
 

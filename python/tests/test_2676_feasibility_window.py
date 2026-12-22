@@ -1,4 +1,4 @@
-"""#2676: the LP dive's window on a feasibility problem (``performance-plan.md`` section 203).
+"""#2676: the LP dive's window on a feasibility problem (``performance-plan.md`` section 207).
 
 A model with a constant objective is solved by its first verified point, so the dive beside
 the heuristics-first phase may run to ``_LP_DIVE_FEASIBILITY_END`` of the limit instead of

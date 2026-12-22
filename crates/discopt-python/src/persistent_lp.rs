@@ -1,8 +1,9 @@
-//! `PersistentLp` pyclass: one LP re-solved for a sequence of objectives (#2676). The
+//! `PersistentLp` pyclass: one LP re-solved for a sequence of objectives (#2676), with
+//! columns added in place between solves (#2793). The
 //! logic, and the contract on its `infeasible` verdict, are in
 //! `discopt_core::lp::simplex::persistent`; this file only marshals.
 
-use discopt_core::lp::simplex::{LpStatus, PersistentLp as CoreLp, SparseCols};
+use discopt_core::lp::simplex::{AddColsError, LpStatus, PersistentLp as CoreLp, SparseCols};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -16,6 +17,9 @@ pub struct PyPersistentLp {
     m: usize,
     n: usize,
     inner: CoreLp,
+    /// Row duals of the last optimal solve, or its unverified Farkas ray candidate when
+    /// that solve was infeasible; empty otherwise.
+    dual: Vec<f64>,
 }
 
 #[pymethods]
@@ -67,6 +71,7 @@ impl PyPersistentLp {
             m,
             n,
             inner: CoreLp::new(a, m, n, b, lb, ub),
+            dual: Vec::new(),
         })
     }
 
@@ -91,6 +96,7 @@ impl PyPersistentLp {
         let opts = warm_lp_options(tol, max_iter, parse_deadline(time_limit_s)?, false);
         let inner = &mut self.inner;
         let sol = py.allow_threads(move || inner.solve(c, &opts));
+        self.dual = sol.dual;
         let status = match sol.status {
             LpStatus::Optimal => "optimal",
             LpStatus::Infeasible => "infeasible",
@@ -100,6 +106,60 @@ impl PyPersistentLp {
             LpStatus::Numerical => "numerical",
         };
         Ok((status, PyArray1::from_vec(py, sol.x), sol.obj, sol.iters))
+    }
+
+    /// Append columns (CSC over this LP's rows) after the existing ones. Each must have a
+    /// zero bound: it enters nonbasic there, the kept basis and factorization stay valid,
+    /// and the next `solve` continues with the primal simplex. `ValueError`, and nothing
+    /// changes, for a column that cannot.
+    fn add_cols(
+        &mut self,
+        col_ptr: PyReadonlyArray1<'_, i64>,
+        row_idx: PyReadonlyArray1<'_, i64>,
+        vals: PyReadonlyArray1<'_, f64>,
+        lb: PyReadonlyArray1<'_, f64>,
+        ub: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<()> {
+        let (cp, ri, v) = (col_ptr.as_slice()?, row_idx.as_slice()?, vals.as_slice()?);
+        let (lb, ub) = (lb.as_slice()?, ub.as_slice()?);
+        if cp.first() != Some(&0)
+            || cp.windows(2).any(|w| w[1] < w[0])
+            || cp[cp.len() - 1] as usize != v.len()
+            || ri.len() != v.len()
+            || ri.iter().any(|&r| r < 0)
+            || v.iter().any(|x| !x.is_finite())
+        {
+            return Err(PyValueError::new_err(
+                "PersistentLp.add_cols: malformed CSC (col_ptr from 0 to len(vals), \
+                 row indices >= 0, finite values)",
+            ));
+        }
+        check_box_not_nan(lb, ub)?;
+        let more = SparseCols::from_csc(
+            cp.iter().map(|&x| x as usize).collect(),
+            ri.iter().map(|&x| x as usize).collect(),
+            v.to_vec(),
+        );
+        self.inner.add_cols(&more, lb, ub).map_err(|e| {
+            PyValueError::new_err(match e {
+                AddColsError::Shape => {
+                    "PersistentLp.add_cols: lengths disagree or a row index is out of range"
+                        .to_string()
+                }
+                AddColsError::NoZeroBound(j) => format!(
+                    "PersistentLp.add_cols: column {j} of the batch has no bound at zero, so \
+                     it cannot enter nonbasic"
+                ),
+            })
+        })?;
+        self.n += lb.len();
+        Ok(())
+    }
+
+    /// The row duals of the last optimal solve (`c - A'y` are its reduced costs). After
+    /// an infeasible solve, a Farkas ray candidate the caller must verify. Else empty.
+    fn dual<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.dual)
     }
 
     /// Start the next solve from `(col_status, basic_vars)`. `False`, and nothing
@@ -120,6 +180,13 @@ impl PyPersistentLp {
             }
             None => false,
         })
+    }
+
+    /// Start the next solve from column statuses alone (length `n`; 1 = basic), which
+    /// need not mark `m` columns basic: the set is completed to a basis. `False`, and
+    /// nothing changes, when that fails.
+    fn set_start_statuses(&mut self, col_status: PyReadonlyArray1<'_, i8>) -> PyResult<bool> {
+        Ok(self.inner.set_start_statuses(col_status.as_slice()?))
     }
 
     /// `(col_status, basic_vars)` of the last optimal basis, or `None`.

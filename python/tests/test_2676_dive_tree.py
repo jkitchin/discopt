@@ -1,5 +1,5 @@
 """#2676: the LP dive's parallel tree, its near-feasible node LPs, and the spec's lift
-certificates (``performance-plan.md`` section 202)."""
+certificates (``performance-plan.md`` section 206)."""
 
 import threading
 import time
@@ -223,7 +223,20 @@ def test_the_spec_asks_for_a_lift_certificate_only_of_its_1d_atoms(monkeypatch):
 
 
 def test_an_assignment_left_at_the_deadline_is_not_taken():
-    """It counted as tried: 46 completions on gastrans582_cold13 where one ran (section 204)."""
+    """It counted as tried: 46 completions on gastrans582_cold13 where one ran (section 208)."""
     t = _tree([], seconds=-1.0)
     t.push(0, [], assignment="a")
     assert t._take(0) == (None, None) and t.unfinished()
+
+
+def test_a_worker_jumps_to_the_node_nearest_the_root(monkeypatch):
+    """#2796's jump, counted per worker: another one's nodes do not make it leave."""
+    monkeypatch.setattr(LD, "_JUMP_NODES", 2)
+    t = _tree([], workers=2)
+    t.push(0, ["shallow", "mid", "deep", "deepest"])
+    t.push(1, ["own"], nodes=2)
+    assert t._take(0) == ("deepest", None)
+    t.push(0, [], nodes=2)
+    assert t._take(0) == ("shallow", None) and t.jumps == 1
+    assert t._take(0) == ("deep", None)
+    assert t._take(1) == ("mid", None) and t.jumps == 2

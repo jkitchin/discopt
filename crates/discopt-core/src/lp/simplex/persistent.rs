@@ -1,4 +1,5 @@
-//! An LP kept between solves that differ only in the objective (#2676).
+//! An LP kept between solves that differ only in the objective (#2676) or in columns
+//! added at the end (#2793, column generation's restricted master).
 //!
 //! The LP dive's OBBT (`discopt._lp_dive.obbt_round`) minimizes and maximizes hundreds
 //! of columns over one feasible set. Through the stateless entry
@@ -15,6 +16,14 @@
 //! the gastrans582 dive, a parent basis that the child's envelope coefficients made
 //! singular went to that primal, which ran past the dive's 2 s node cap on LPs the cold
 //! dual decides in 0.03-0.2 s.
+//!
+//! A start taken from *another* LP ([`PersistentLp::set_basis`],
+//! [`PersistentLp::set_start_statuses`]: a dive's parent node) is given to the dual, not to
+//! the kept-factorization primal, since a changed box leaves it primal infeasible. When it
+//! is singular or does not have `m` basic columns, it is completed with logicals first
+//! ([`super::hfactor_lu::complete_basis`], #2796): most of the parent's basis still holds,
+//! and the cold solve that the refusal cost took 2,500 pivots where the parent's basis
+//! needs about 15 (gastrans582).
 //!
 //! **Contract: an `Infeasible` verdict here is not for certificates.** Solves skip the
 //! exact-arithmetic Farkas rung ([`ExactFarkasNotNeeded`]), whose basis solve does not
@@ -34,13 +43,17 @@
 
 use super::dual::milp_lp_members;
 use super::farkas_exact::ExactFarkasNotNeeded;
+use super::hfactor_lu::complete_basis;
 use super::primal::{point_passes_original_audit, Simplex, AUDIT_FEAS};
 use super::scaled_problem::cold_dual_csc_unchecked;
 use super::{
     dual, lp_presolve, solve_lp_warm_csc, LpSolve, LpStatus, ScaledProblem, SimplexOptions,
     SparseCols,
 };
-use crate::lp::basis::Basis;
+use crate::lp::basis::{Basis, AT_LOWER, AT_UPPER, BASIC};
+
+/// The engine's infinity.
+const INF: f64 = 1e20;
 
 /// The leaving-row violation the cold dual tolerates here
 /// ([`SimplexOptions::dual_noise_row_tol`]): the audit's tolerance.
@@ -63,8 +76,20 @@ pub struct PersistentLp {
     basis: Option<Basis>,
     /// The last solve ended on a near point; see [`PersistentLp::ended_near`].
     near: bool,
+    /// `basis` was set by the caller, not left by a solve of this LP.
+    foreign: bool,
     live_solves: usize,
     general_solves: usize,
+}
+
+/// Why [`PersistentLp::add_cols`] refused the columns. Nothing was changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddColsError {
+    /// Lengths do not match, or a row index is out of range.
+    Shape,
+    /// A column (its position in the batch) has neither bound at zero, so it cannot
+    /// enter nonbasic without moving the basic variables.
+    NoZeroBound(usize),
 }
 
 /// Where the general route starts; see [`PersistentLp::solve_live`].
@@ -99,15 +124,138 @@ impl PersistentLp {
             live: None,
             basis: None,
             near: false,
+            foreign: false,
             live_solves: 0,
             general_solves: 0,
         }
+    }
+
+    /// Append columns after the existing ones. Each enters nonbasic at a zero bound, so
+    /// the last optimal point stays feasible: the kept basis and its factorization carry
+    /// over and the next [`Self::solve`] (whose `c` covers the new columns too) is a warm
+    /// primal phase 2, as HiGHS's `addCols` gives. When the new entries make the matrix
+    /// ill-scaled for the first time, it is equilibrated and only the basis is kept.
+    pub fn add_cols(
+        &mut self,
+        more: &SparseCols,
+        l: &[f64],
+        u: &[f64],
+    ) -> Result<(), AddColsError> {
+        let k = more.ncols();
+        if l.len() != k || u.len() != k || more.raw().1.iter().any(|&i| i >= self.m) {
+            return Err(AddColsError::Shape);
+        }
+        let mut at = Vec::with_capacity(k);
+        for j in 0..k {
+            at.push(if l[j] == 0.0 && u[j] >= 0.0 {
+                AT_LOWER
+            } else if u[j] == 0.0 && l[j] <= 0.0 {
+                AT_UPPER
+            } else {
+                return Err(AddColsError::NoZeroBound(j));
+            });
+        }
+        let n0 = self.n;
+        let same_scale = self.prob.append_cols(more);
+        self.n += k;
+        self.l.extend_from_slice(l);
+        self.u.extend_from_slice(u);
+        if let Some(b) = &mut self.basis {
+            b.col_status.extend_from_slice(&at);
+        }
+        if !same_scale {
+            self.live = None;
+        } else if let Some(live) = &mut self.live {
+            let (ls, us) = self.prob.solve_bounds(&self.l, &self.u);
+            let a = self.prob.solve_matrix();
+            let (cp, ri, v) = a.raw();
+            let from = cp[n0];
+            let fresh = SparseCols::from_csc(
+                cp[n0..].iter().map(|p| p - from).collect(),
+                ri[from..].to_vec(),
+                v[from..].to_vec(),
+            );
+            live.append_cols(&fresh, &ls[n0..], &us[n0..], &at);
+        }
+        Ok(())
     }
 
     /// Start the next solve from `start` instead of the last optimal basis.
     pub fn set_basis(&mut self, start: Basis) {
         self.live = None;
         self.basis = Some(start);
+        self.foreign = true;
+    }
+
+    /// Start the next solve from column statuses alone (length `n`), typically those of
+    /// an LP with some rows more or fewer. Any number of columns may be marked basic; a
+    /// set that is not `m` columns is completed to a basis here. `false`, and nothing
+    /// changes, when it cannot be.
+    pub fn set_start_statuses(&mut self, col_status: &[i8]) -> bool {
+        if col_status.len() != self.n {
+            return false;
+        }
+        let start = Basis {
+            dse: None,
+            col_status: col_status.to_vec(),
+            basic_vars: (0..self.n).filter(|&j| col_status[j] == BASIC).collect(),
+        };
+        let start = if start.basic_vars.len() == self.m {
+            Some(self.on_finite_bounds(start))
+        } else {
+            self.completed(&start)
+        };
+        start.map(|s| self.set_basis(s)).is_some()
+    }
+
+    /// `start` with every nonbasic column on a finite bound where it has one.
+    fn on_finite_bounds(&self, mut start: Basis) -> Basis {
+        for (j, s) in start.col_status.iter_mut().enumerate() {
+            let (lo, hi) = (self.l[j] > -INF, self.u[j] < INF);
+            if *s != BASIC && !(if *s == AT_UPPER { hi } else { lo }) {
+                *s = if hi { AT_UPPER } else { AT_LOWER };
+            }
+        }
+        start
+    }
+
+    /// `start` made a nonsingular basis: its dependent columns leave to a bound, and a
+    /// logical (a column with one entry) enters on every row left without a pivot.
+    /// `None` when a row that needs a logical has none outside the basis.
+    fn completed(&self, start: &Basis) -> Option<Basis> {
+        // The equilibrated matrix: the one the solve will factorize.
+        let sp = self.prob.solve_matrix();
+        let done = complete_basis(
+            self.m,
+            start.basic_vars.iter().map(|&j| {
+                let (rows, vals) = sp.col(j);
+                rows.iter().copied().zip(vals.iter().copied())
+            }),
+        )?;
+        crate::profile::incr(crate::profile::Ctr::WarmBasisCompletions);
+        let mut col_status = start.col_status.clone();
+        for &k in &done.dropped {
+            col_status[start.basic_vars[k]] = AT_LOWER;
+        }
+        if !done.rows.is_empty() {
+            let mut logical = vec![usize::MAX; self.m];
+            for j in (0..self.n).filter(|&j| col_status[j] != BASIC) {
+                if let ([r], [v]) = sp.col(j) {
+                    if *v != 0.0 {
+                        logical[*r] = j;
+                    }
+                }
+            }
+            for &r in &done.rows {
+                *col_status.get_mut(logical[r])? = BASIC;
+            }
+        }
+        let basic_vars = (0..self.n).filter(|&j| col_status[j] == BASIC).collect();
+        Some(self.on_finite_bounds(Basis {
+            dse: None,
+            col_status,
+            basic_vars,
+        }))
     }
 
     /// The basis the next solve starts from.
@@ -132,8 +280,10 @@ impl PersistentLp {
         self.prob.set_c(c);
         self.near = false;
         let mut start = Start::Kept;
-        if let Some(sol) = self.solve_live(c, opts, &mut start) {
-            return sol;
+        if !std::mem::take(&mut self.foreign) {
+            if let Some(sol) = self.solve_live(c, opts, &mut start) {
+                return sol;
+            }
         }
         self.general_solves += 1;
         let sol = self.solve_general(c, opts, start);
@@ -209,6 +359,19 @@ impl PersistentLp {
             if past(opts) {
                 return self.out_of_time();
             }
+            // Refused as a basis, or the solve from it broke down: once more from its
+            // completion, when that is a different basis (it was singular).
+            if let Some(done) = self
+                .completed(&start)
+                .filter(|d| d.col_status != start.col_status)
+            {
+                if let Some(sol) = self.solve_warm(c, &done, &o) {
+                    return sol;
+                }
+                if past(opts) {
+                    return self.out_of_time();
+                }
+            }
         }
         let a = self.prob.original_matrix();
         let (m, n) = (self.m, self.n);
@@ -239,6 +402,11 @@ impl PersistentLp {
     fn solve_warm(&self, c: &[f64], start: &Basis, o: &SimplexOptions) -> Option<LpSolve> {
         // A breakdown is re-solved by the cold dual, not by the cold primal in here.
         let _own_cold_route = dual::NoColdFallback::enter();
+        // Devex, not exact steepest-edge start weights: those are one BTRAN per row, half
+        // of a gastrans582 node solve (11 of 22 ms, 15,000 rows), to price the 15 or so
+        // pivots a warm start needs (#2796).
+        let mut o = o.clone();
+        o.dual_dse_exact_start = false;
         let (ls, us) = self.prob.solve_bounds(&self.l, &self.u);
         let sol = dual::solve_lp_warm_or_none(
             self.prob.solve_matrix(),
@@ -249,7 +417,7 @@ impl PersistentLp {
             &us,
             self.prob.solve_b(),
             start,
-            o,
+            &o,
         )?;
         let sol = self.to_original(sol, c);
         let ok =
@@ -422,6 +590,154 @@ mod tests {
         sweep(&p, 40);
     }
 
+    /// Column generation's use: columns arrive in batches between solves. Every solve
+    /// must equal a solve of the grown LP from scratch, and only the first may leave the
+    /// kept factorization.
+    fn grow(p: &Lp, ns: usize, first: usize, batch: usize, want_scaled: bool) {
+        let opts = SimplexOptions::default();
+        let (cp, ri, v) = p.a.raw();
+        let cols = |js: &[usize]| {
+            let (mut c, mut r, mut x) = (vec![0usize], Vec::new(), Vec::new());
+            for &j in js {
+                r.extend_from_slice(&ri[cp[j]..cp[j + 1]]);
+                x.extend_from_slice(&v[cp[j]..cp[j + 1]]);
+                c.push(r.len());
+            }
+            SparseCols::from_csc(c, r, x)
+        };
+        let at = |b: &[f64], js: &[usize]| js.iter().map(|&j| b[j]).collect::<Vec<_>>();
+        let cost: Vec<f64> = (0..p.n)
+            .map(|j| {
+                if j < ns {
+                    ((7 * j) % 11) as f64 - 7.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        // Logicals first, then `first` structurals; the rest arrive in batches.
+        let mut order: Vec<usize> = (ns..p.n).chain(0..first).collect();
+        let mut h = PersistentLp::new(
+            cols(&order),
+            p.m,
+            order.len(),
+            &p.b,
+            &at(&p.l, &order),
+            &at(&p.u, &order),
+        );
+        let (mut solves, mut improved, mut last) = (0, 0, f64::INFINITY);
+        let mut next = first;
+        loop {
+            let c = at(&cost, &order);
+            let got = h.solve(&c, &opts);
+            solves += 1;
+            let want = solve_lp_warm_csc(
+                cols(&order),
+                p.m,
+                order.len(),
+                &c,
+                &at(&p.l, &order),
+                &at(&p.u, &order),
+                &p.b,
+                None,
+                &opts,
+            );
+            assert_eq!(want.status, LpStatus::Optimal);
+            assert_eq!(got.status, LpStatus::Optimal, "{} columns", order.len());
+            assert!((got.obj - want.obj).abs() <= 1e-7 * (1.0 + want.obj.abs()));
+            assert_eq!(got.x.len(), order.len());
+            improved += usize::from(got.obj < last - 1e-9);
+            last = got.obj;
+            if next == ns {
+                break;
+            }
+            let more: Vec<usize> = (next..(next + batch).min(ns)).collect();
+            next += more.len();
+            h.add_cols(&cols(&more), &at(&p.l, &more), &at(&p.u, &more))
+                .unwrap();
+            order.extend(more);
+        }
+        assert_eq!(h.prob.scaling().is_some(), want_scaled);
+        let (live, general) = h.counts();
+        assert_eq!(live + general, solves);
+        assert!(improved >= 3, "the added columns must matter: {improved}");
+        assert!(general <= 2, "{general} of {solves} solves were not warm");
+    }
+
+    /// `x = 0` feasible, so the LP over any subset of the columns is feasible.
+    fn growable(rs: impl Fn(usize) -> f64) -> Lp {
+        let mut p = build(20, 60, &rs);
+        for i in 0..20 {
+            p.l[60 + i] = -4.0 * rs(i);
+            p.u[60 + i] = 5.0 * rs(i);
+        }
+        p
+    }
+
+    #[test]
+    fn added_columns_equal_a_solve_from_scratch_2793() {
+        grow(&growable(|_| 1.0), 60, 5, 6, false);
+    }
+
+    #[test]
+    fn added_columns_on_a_scaled_matrix_2793() {
+        grow(
+            &growable(|i| if i % 3 == 0 { 1e5 } else { 1e-2 }),
+            60,
+            20,
+            5,
+            true,
+        );
+    }
+
+    #[test]
+    fn a_column_that_makes_the_matrix_ill_scaled_2793() {
+        // max x0 + 2e9 x1 with x0 + 1e9 x1 <= 4: x1 = 4e-9, objective 8.
+        let a = SparseCols::from_csc(vec![0, 1, 2], vec![0, 0], vec![1.0, 1.0]);
+        let mut h = PersistentLp::new(a, 1, 2, &[4.0], &[0.0, 0.0], &[1e20, 3.0]);
+        let o = SimplexOptions::default();
+        assert!((h.solve(&[0.0, -1.0], &o).obj + 3.0).abs() < 1e-9);
+        let more = SparseCols::from_csc(vec![0, 1], vec![0], vec![1e9]);
+        h.add_cols(&more, &[0.0], &[1e20]).unwrap();
+        assert!(h.prob.scaling().is_some(), "the case must rescale");
+        let s = h.solve(&[0.0, -1.0, -2e9], &o);
+        assert_eq!(s.status, LpStatus::Optimal);
+        assert!((s.obj + 8.0).abs() < 1e-7, "{}", s.obj);
+    }
+
+    #[test]
+    fn columns_that_cannot_enter_at_zero_are_refused_2793() {
+        let p = build(5, 8, |_| 1.0);
+        let mut h = handle(&p);
+        let col = || SparseCols::from_csc(vec![0, 1], vec![0], vec![1.0]);
+        let inf = 1e20;
+        assert_eq!(
+            h.add_cols(&col(), &[-inf], &[inf]),
+            Err(AddColsError::NoZeroBound(0))
+        );
+        assert_eq!(
+            h.add_cols(&col(), &[1.0], &[2.0]),
+            Err(AddColsError::NoZeroBound(0))
+        );
+        let bad = SparseCols::from_csc(vec![0, 1], vec![5], vec![1.0]);
+        assert_eq!(h.add_cols(&bad, &[0.0], &[1.0]), Err(AddColsError::Shape));
+        assert_eq!(h.add_cols(&col(), &[], &[]), Err(AddColsError::Shape));
+        let c = vec![1.0; p.n];
+        assert_eq!(
+            h.solve(&c, &SimplexOptions::default()).status,
+            LpStatus::Optimal
+        );
+        // Nonbasic at the upper bound is the other way in.
+        h.add_cols(&col(), &[-inf], &[0.0]).unwrap();
+        let mut c = vec![1.0; p.n];
+        c.push(0.0);
+        assert_eq!(
+            h.solve(&c, &SimplexOptions::default()).status,
+            LpStatus::Optimal
+        );
+        assert_eq!(h.counts().1, 1);
+    }
+
     #[test]
     fn a_singular_start_basis_still_reaches_the_optimum_2676() {
         // Columns 0 and 1 are parallel, so the basis {0, 1} is singular.
@@ -440,6 +756,139 @@ mod tests {
         let s = h.solve(&[-1.0, -1.0, 0.0, 0.0], &SimplexOptions::default());
         assert_eq!(s.status, LpStatus::Optimal);
         assert!((s.obj + 3.0).abs() <= 1e-9);
+    }
+
+    /// `p` restricted to the rows `keep` (structural columns first, then those rows'
+    /// logicals).
+    fn with_rows(p: &Lp, ns: usize, keep: &[usize]) -> Lp {
+        let mut new = vec![usize::MAX; p.m];
+        keep.iter().enumerate().for_each(|(k, &r)| new[r] = k);
+        let (mut cp, mut ri, mut v) = (vec![0usize], Vec::new(), Vec::new());
+        let cols: Vec<usize> = (0..ns).chain(keep.iter().map(|r| ns + r)).collect();
+        for &j in &cols {
+            let (rows, vals) = p.a.col(j);
+            for (&r, &x) in rows.iter().zip(vals).filter(|(&r, _)| new[r] != usize::MAX) {
+                ri.push(new[r]);
+                v.push(x);
+            }
+            cp.push(ri.len());
+        }
+        Lp {
+            a: SparseCols::from_csc(cp, ri, v),
+            m: keep.len(),
+            n: cols.len(),
+            b: keep.iter().map(|&r| p.b[r]).collect(),
+            l: cols.iter().map(|&j| p.l[j]).collect(),
+            u: cols.iter().map(|&j| p.u[j]).collect(),
+        }
+    }
+
+    /// Solve `child` for the costs `c` from `status`, by the warm route only, and check
+    /// it against a fresh solve; the completions counted.
+    fn from_statuses(child: &Lp, status: &[i8], c: &[f64]) -> u64 {
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let opts = SimplexOptions::default();
+        let want = solve_lp_warm_csc(
+            child.a.clone(),
+            child.m,
+            child.n,
+            c,
+            &child.l,
+            &child.u,
+            &child.b,
+            None,
+            &opts,
+        );
+        reset();
+        set_enabled(true);
+        let mut h = handle(child);
+        assert!(h.set_start_statuses(status));
+        let got = h.solve(c, &opts);
+        let (done, cold) = (
+            counter(Ctr::WarmBasisCompletions),
+            counter(Ctr::ColdDualAttempts),
+        );
+        set_enabled(false);
+        assert_eq!(cold, 0, "the start was given up for a cold solve");
+        assert_eq!(
+            (got.status, want.status),
+            (LpStatus::Optimal, LpStatus::Optimal)
+        );
+        assert!((got.obj - want.obj).abs() <= 1e-7 * (1.0 + want.obj.abs()));
+        done
+    }
+
+    #[test]
+    fn a_start_from_an_lp_with_other_rows_is_completed_2796() {
+        let _guard = crate::profile::test_guard();
+        let ns = 40;
+        let full = build(25, ns, |_| 1.0);
+        let cost = |n: usize| -> Vec<f64> {
+            let mut c = vec![0.0; n];
+            (0..ns).for_each(|j| c[j] = ((7 * j) % 11) as f64 - 5.0);
+            c
+        };
+        let s = handle(&full).solve(&cost(full.n), &SimplexOptions::default());
+        assert_eq!(s.status, LpStatus::Optimal);
+        let st = &s.basis.col_status;
+        let tight: Vec<usize> = (0..full.m).filter(|r| st[ns + r] != BASIC).collect();
+        assert!(tight.len() >= 3, "the case needs tight rows");
+
+        // Three tight rows gone: three basic columns too many.
+        let keep: Vec<usize> = (0..full.m).filter(|r| !tight[..3].contains(r)).collect();
+        let small = with_rows(&full, ns, &keep);
+        let mut status = st[..ns].to_vec();
+        status.extend(keep.iter().map(|r| st[ns + r]));
+        assert_eq!(from_statuses(&small, &status, &cost(small.n)), 1);
+
+        // The same rows back, their logicals marked nonbasic: too few basic columns.
+        let s = handle(&small).solve(&cost(small.n), &SimplexOptions::default());
+        let mut status = s.basis.col_status[..ns].to_vec();
+        status.resize(full.n, AT_LOWER);
+        for (k, r) in keep.iter().enumerate() {
+            status[ns + r] = s.basis.col_status[ns + k];
+        }
+        assert_eq!(from_statuses(&full, &status, &cost(full.n)), 1);
+
+        // As the dive does it, new logicals basic: a basis, nothing to complete.
+        (0..3).for_each(|k| status[ns + tight[k]] = BASIC);
+        assert_eq!(from_statuses(&full, &status, &cost(full.n)), 0);
+
+        assert!(!handle(&full).set_start_statuses(&status[1..]));
+    }
+
+    #[test]
+    fn a_singular_start_is_completed_not_dropped_2796() {
+        let _guard = crate::profile::test_guard();
+        let ns = 40;
+        let mut p = build(25, ns, |_| 1.0);
+        // Column 1 a copy of column 0, both basic.
+        let (cp, ri, v) = p.a.raw();
+        let (r0, v0) = (ri[..cp[1]].to_vec(), v[..cp[1]].to_vec());
+        let mut cols: Vec<(Vec<usize>, Vec<f64>)> = (0..p.n)
+            .map(|j| (ri[cp[j]..cp[j + 1]].to_vec(), v[cp[j]..cp[j + 1]].to_vec()))
+            .collect();
+        cols[1] = (r0, v0);
+        let mut cp = vec![0];
+        cols.iter()
+            .for_each(|c| cp.push(cp[cp.len() - 1] + c.0.len()));
+        p.a = SparseCols::from_csc(
+            cp,
+            cols.iter().flat_map(|c| c.0.clone()).collect(),
+            cols.iter().flat_map(|c| c.1.clone()).collect(),
+        );
+        (0..p.m).for_each(|r| {
+            // Column 1 moved, so give every row room for the point it had.
+            p.l[ns + r] -= 10.0;
+            p.u[ns + r] += 10.0;
+        });
+        let mut status = vec![AT_LOWER; p.n];
+        status[0] = BASIC;
+        status[1] = BASIC;
+        (2..p.m).for_each(|r| status[ns + r] = BASIC);
+        let mut c = vec![0.0; p.n];
+        (0..ns).for_each(|j| c[j] = ((7 * j) % 11) as f64 - 5.0);
+        assert_eq!(from_statuses(&p, &status, &c), 1);
     }
 
     #[test]
