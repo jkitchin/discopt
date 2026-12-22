@@ -7175,10 +7175,6 @@ def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
         cd[name] = np.array([float(np.asarray(cd[k]).reshape(())) for k in keys], dtype=float)
 
 
-#: Wall seconds each repair in :func:`_judge_contradiction` may spend.
-_CONTRADICTION_REPAIR_S = 2.0
-
-
 class _TightenedRows:
     """``ev`` with every inequality row tightened by ``margin`` (``>= 0`` per row)."""
 
@@ -7207,16 +7203,18 @@ def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, 
     * ``"refuted"``: the contradiction survives both.
     * ``"tolerance"``: it does not, or the claim is ``infeasible`` and the point cannot
       be moved onto its rows, which is what a correct proof predicts.
-    * ``"unresolved"``: neither could be shown (a repair failed or ran out of time, or
-      the tightened rows have no point near). A correct bound predicts that the repair
+    * ``"unresolved"``: neither could be shown (a repair failed, or the tightened rows
+      have no point near). A correct bound predicts that the repair
       succeeds and stops crossing, so a failure supports neither side.
+
+    The repairs run without a clock, on ``repair_point``'s own iteration caps: a
+    deadline would let machine speed decide whether a certificate stands (#912).
 
     ``x`` and ``obj`` come back moved only on ``"refuted"``. ``declared`` is the
     ``(evaluator, variables, logic)`` snapshot of the declared model, or ``None`` to
     read ``model`` as it stands.
     """
     import logging as _logging
-    import time as _time
 
     from discopt._relax.model_utils import flat_values
     from discopt.validation import feasibility as _fz
@@ -7243,8 +7241,7 @@ def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, 
             )
             if excess <= 0.0:
                 return p, False
-            deadline = _time.perf_counter() + _CONTRADICTION_REPAIR_S
-            rep = _fz.repair_point(model, p, evaluator=rows, variables=variables, deadline=deadline)
+            rep = _fz.repair_point(model, p, evaluator=rows, variables=variables)
             if (
                 rep.x is not None
                 and rep.excess_after <= 0.0
@@ -7252,7 +7249,7 @@ def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, 
                 and np.all(rep.x <= ub)
             ):
                 return rep.x, False
-            return None, _time.perf_counter() >= deadline or not math.isfinite(rep.excess_before)
+            return None, not math.isfinite(rep.excess_before)
 
         def value(p) -> Optional[float]:
             res = _fz.verify_point(

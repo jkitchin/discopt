@@ -186,7 +186,7 @@ def test_gdp_rows_never_yield_a_false_infeasibility(build_name):
     assert result.objective == pytest.approx(expected, abs=1e-6)
 
 
-def test_an_infeasibility_proof_still_short_circuits_from_the_new_position():
+def test_an_infeasibility_proof_still_short_circuits_from_the_new_position(monkeypatch):
     """The early-``infeasible`` return must survive the move.
 
     The real pass proves infeasibility only on models too large for a unit test,
@@ -204,6 +204,10 @@ def test_an_infeasibility_proof_still_short_circuits_from_the_new_position():
         n_tightened = 0
         applied_rules = ()
 
+    # The model is feasible, so a pre-setup finder would refute the injected proof.
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
+    monkeypatch.setenv("DISCOPT_TRIVIAL_PRIMAL_EARLY", "0")
+    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
     real = _solver._declared_box_tightening
 
     def _infeasible(model, *a, **kw):
