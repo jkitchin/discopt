@@ -432,7 +432,13 @@ def test_every_option_gives_the_same_optimum(options):
 
 
 def test_heuristics_off_still_solves():
-    _check(lambda: gap(2), diving="none", rounding=False, restricted_master_heuristic=False)
+    _check(
+        lambda: gap(2),
+        diving="none",
+        rounding=False,
+        restricted_master_heuristic=False,
+        neighborhood=False,
+    )
 
 
 def test_unknown_option_is_refused():
@@ -485,3 +491,13 @@ def test_nonconvex_blocks_match_the_default_solve():
     stats = res.solver_stats["dantzig_wolfe"]
     assert stats["pricing_calls"].get("minlp", 0) > 0
     assert stats["pricing_certificate"] in ("exact", "dual_bound")
+
+
+def test_neighborhood_heuristic_completes_a_mixed_integer_point():
+    """Lot sizing: the optimum is no combination of single columns per product, so the other
+    heuristics miss it at the root; fixing the settled setups finds a better point."""
+    off = dict(diving="none", rounding=False, max_nodes=1)
+    base = solve_dantzig_wolfe(lot_sizing(2, P=4, T=6), neighborhood=False, **off)
+    res = solve_dantzig_wolfe(lot_sizing(2, P=4, T=6), **off)
+    assert res.objective < base.objective - 1.0
+    assert res.solver_stats["dantzig_wolfe"]["incumbents"].get("neighborhood", 0) >= 1

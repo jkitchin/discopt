@@ -7,6 +7,10 @@ declared model; nothing here can affect a bound.
   over the continuous variables with the integers fixed;
 - *rounding*: columns taken greedily by weight while the coupling rows allow it;
 - *restricted master*: the master over the present columns as a MILP;
+- *neighborhood* (the idea of RENS, Berthold 2014): integers the master point already
+  agrees on are fixed and the rest is solved as a small MILP over the original rows. A
+  mixed-integer block needs it: its optimum is rarely a single generated column, so the
+  restricted master alone misses it;
 - *diving* (Sadykov et al. 2019): fix a column, price the residual problem, repeat; with
   ``limited_discrepancy`` a failed or finished dive restarts with its first choices
   forbidden, with ``strong`` the column to fix is chosen by solving the master LP of a few
@@ -65,11 +69,13 @@ class Heuristics:
         if not rec.integral and (root or bpc.stats.nodes % every == 0):
             if cfg.rounding:
                 self._round(master, sol)
-            for name in ("restricted_master", "dive"):
+            for name in ("restricted_master", "neighborhood", "dive"):
                 if bpc._prunable(node.bound) or bpc.remaining() <= 0:
                     break
                 if name == "restricted_master" and cfg.restricted_master_heuristic:
                     self._restricted_master(node, master)
+                if name == "neighborhood" and cfg.neighborhood:
+                    self._neighborhood(rec.x)
                 if name == "dive" and cfg.diving != "none":
                     self._dives(node, master, sol)
         bpc.stats.heuristic_seconds += time.monotonic() - t0
@@ -91,9 +97,8 @@ class Heuristics:
         y = self._fixed_lp(x) if rows.linear else self._fixed_nlp(x)
         return (y is not None and bpc.try_point(y, source)) or done
 
-    def _fixed_lp(self, x: np.ndarray) -> np.ndarray | None:
-        from discopt.solvers.lp_backend import get_lp_solver
-
+    def _linear_rows(self) -> tuple:
+        """``(A_ub, b_ub, A_eq, b_eq)`` of the original (linear) model."""
         rows = self.bpc.ref.rows
         if not hasattr(self, "_lp_rows"):
             r, c, v = [], [], []
@@ -112,7 +117,41 @@ class Heuristics:
                 A[eq] if eq.size else None,
                 b[eq] if eq.size else None,
             )
-        A_ub, b_ub, A_eq, b_eq = self._lp_rows
+        return self._lp_rows
+
+    def _neighborhood(self, x: np.ndarray, min_fixed: float = 0.3) -> None:
+        """The original MILP with the integral part of the master point fixed."""
+        from discopt.solvers.lp_backend import get_decomposition_master_solver
+
+        bpc, rows = self.bpc, self.bpc.ref.rows
+        if not rows.linear or not rows.integer.any() or bpc.remaining() <= 0:
+            return
+        fixed = rows.integer & (np.abs(x - np.round(x)) <= 1e-6)
+        if fixed.sum() < min_fixed * rows.integer.sum():
+            return
+        A_ub, b_ub, A_eq, b_eq = self._linear_rows()
+        at = np.clip(np.round(x), rows.lb, rows.ub)
+        lb, ub = np.where(fixed, at, rows.lb), np.where(fixed, at, rows.ub)
+        milp, _ = get_decomposition_master_solver()
+        res = milp(
+            rows.c,
+            A_ub=A_ub,
+            b_ub=b_ub,
+            A_eq=A_eq,
+            b_eq=b_eq,
+            bounds=list(zip(lb.tolist(), ub.tolist())),
+            integrality=rows.integer.astype(np.int32),
+            time_limit=max(0.1, min(10.0, 0.05 * bpc.cfg.time_limit, bpc.remaining())),
+            gap_tolerance=max(1e-6, bpc.cfg.gap_tolerance),
+        )
+        if res.x is not None:
+            self._complete(np.asarray(res.x, dtype=np.float64), "neighborhood")
+
+    def _fixed_lp(self, x: np.ndarray) -> np.ndarray | None:
+        from discopt.solvers.lp_backend import get_lp_solver
+
+        rows = self.bpc.ref.rows
+        A_ub, b_ub, A_eq, b_eq = self._linear_rows()
         fix = np.round(x)
         lb = np.where(rows.integer, np.clip(fix, rows.lb, rows.ub), rows.lb)
         ub = np.where(rows.integer, lb, rows.ub)

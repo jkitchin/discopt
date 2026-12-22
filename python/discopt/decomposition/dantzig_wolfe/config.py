@@ -81,7 +81,7 @@ class DantzigWolfeConfig:
     early_branching_rounds
         Stop column generation at a non-root node whose bound has not moved for this
         many rounds and branch on what is there (0: off). The bound stays valid.
-    restricted_master_heuristic, diving, rounding, heuristic_frequency
+    restricted_master_heuristic, neighborhood, diving, rounding, heuristic_frequency
         Primal heuristics and how often (in nodes) they run after the root.
     cuts, max_cut_rounds, max_cuts_per_round
         Robust cuts on the original variables (c-MIR, cover, clique).
@@ -127,6 +127,7 @@ class DantzigWolfeConfig:
     early_branching_rounds: int = 0
 
     restricted_master_heuristic: bool = True
+    neighborhood: bool = True
     diving: str = "limited_discrepancy"
     rounding: bool = True
     heuristic_frequency: int = 10
