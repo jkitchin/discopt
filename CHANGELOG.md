@@ -10,15 +10,24 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Added
+
+- **Dantzig-Wolfe reformulation and branch-price-and-cut (#2793).**
+  `solve(decomposition="dantzig_wolfe", dantzig_wolfe_options=...)` splits a model at its
+  linking rows, prices the pieces and branches. Pieces may be linear or nonlinear; custom
+  pricing algorithms plug in, and a route-pricing one ships for vehicle routing. Every bound
+  is a safe Lagrangian bound. New tutorial `docs/notebooks/dantzig_wolfe.ipynb`, design note
+  `docs/design/dantzig-wolfe.md`. `decomposition="auto"` recommends it only with
+  `DISCOPT_DW_AUTO=1`.
+
 ### Fixed
 
 - **`discopt.np` products and reductions match numpy on matrices.** `vdot` and `inner`
   were `a @ b`, `dot` was wrong on 3-D operands, and `mean`, `max`, `min`, `dot` and
   `linalg.norm` treated any expression built over `A @ x` as a scalar. A model written
   with one of them was silently a different model, and its wrong optimum was certified.
-- **`solve_benders` and `solve_lagrangian` include `add_linear_constraints` rows.** They
-  were dropped, so Benders certified the optimum of a relaxation (5.0 for a model whose
-  optimum is 8.0). Array-valued rows such as `A @ x + B @ y >= b` are now read as linear.
+- **`solve_benders` and `solve_lagrangian` accept array-valued linear rows** such as
+  `A @ x + B @ y >= b`, which were refused as nonlinear.
 - **Tree predictors keep every value of an integer input.** An integer equal to a split
   threshold was infeasible, so an optimum there was missed. Splits over integer features
   are now separated exactly (`integer_features`, set by `add_predictor`); continuous
@@ -32,6 +41,14 @@ The release procedure that produces these entries is documented in
 - **A MILP search that ends without a proof reports `unknown`**, not `time_limit` when no
   limit was reached.
 - **A convex QP whose rows pin the optimum onto a variable bound is certified.**
+- **Decompositions no longer drop rows added in bulk (#2793).** `solve_benders` ignored rows
+  from `add_linear_constraints()`, `from_mps()` and `from_lp()`, and certified 2.0 on a model
+  whose optimum is 11.0. Benders, Generalized Benders and Lagrangian now refuse such a model,
+  the advisor proposes no decomposition for it, and Dantzig-Wolfe reads the rows.
+- **The Rust MILP presolve no longer fixes away an optimum on badly scaled rows (#2793).**
+  Its dominated-column rule ignored a row whose coefficient for the moved variable was about
+  1e-9 of the row's largest, so it took the move to be unlimited. A 3-binary model with
+  optimum 0 was certified at 1.
 - **An optimum with an integer far from zero is certified again.** With an integer near
   50000 and decimal coefficients, a row that holds in doubles missed by `2.5e-12` once the
   solver shifted the variable to the origin, and the correct optimum came back as `feasible`

@@ -127,6 +127,8 @@ _CUT_STRENGTH: dict[MethodKind, float] = {
     MethodKind.OUTER_APPROXIMATION: 0.85,
     MethodKind.GENERALIZED_BENDERS: 0.6,
     MethodKind.LAGRANGIAN: 0.5,
+    # The Lagrangian bound plus the search that closes it.
+    MethodKind.DANTZIG_WOLFE: 0.7,
 }
 _BASE_CONFIDENCE: dict[MethodKind, float] = {
     MethodKind.NONE: 1.0,
@@ -135,6 +137,7 @@ _BASE_CONFIDENCE: dict[MethodKind, float] = {
     MethodKind.OUTER_APPROXIMATION: 0.8,
     MethodKind.GENERALIZED_BENDERS: 0.55,
     MethodKind.LAGRANGIAN: 0.6,
+    MethodKind.DANTZIG_WOLFE: 0.6,
 }
 _FIXES_COMPLICATING = (
     MethodKind.BENDERS,
@@ -178,7 +181,10 @@ def _coupling_density(cand: Candidate, report: StructureReport) -> float:
     An element-level Lagrangian candidate dualizes rows the array-level scan
     did not find, so ``report.coupling_density`` (array level) reads 0 for it.
     """
-    if cand.element_view is not None and cand.method is MethodKind.LAGRANGIAN:
+    if cand.element_view is not None and cand.method in (
+        MethodKind.LAGRANGIAN,
+        MethodKind.DANTZIG_WOLFE,
+    ):
         return cand.element_view.coupling_density
     return report.coupling_density
 
@@ -219,7 +225,7 @@ def _performance_estimate(
     elif cand.method in _FIXES_COMPLICATING:
         n_comp = len(cand.structure.complicating_vars) if cand.structure else 0
         iters = min(200, 5 + 2 * n_comp)
-    else:  # Lagrangian / other coordination
+    else:  # Lagrangian / Dantzig-Wolfe
         iters = 50
 
     # Extrapolation lowers confidence when blocks are very imbalanced.
@@ -312,7 +318,9 @@ class Scorer:
         }
 
         # Dense coupling ⇒ decomposition does not pay: drop below the baseline.
-        if density > w.tau_couple:
+        # (Not for Dantzig-Wolfe: its master LP keeps every coupling row, and the row count
+        # says nothing about the bound.)
+        if density > w.tau_couple and cand.method is not MethodKind.DANTZIG_WOLFE:
             return ScoreVector(
                 metrics=metrics,
                 aggregate=-w.penalty,

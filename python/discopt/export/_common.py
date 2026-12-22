@@ -18,7 +18,6 @@ The builder-block decomposition mirrors ``export/nl.py:_decompose_builder_blocks
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 import numpy as np
 
@@ -218,30 +217,6 @@ def iter_builder_linear_rows(model: Model) -> list[LinearRow]:
             row_name = f"{name}_{r}" if name else f"blk{len(rows)}"
             rows.append(BuilderLinearRow(blk, r, sense, float(rhs[r]), row_name))
     return rows
-
-
-def iter_builder_linear_matrices(model: Model, n: int) -> list[tuple[Any, str, np.ndarray]]:
-    """``(M, sense, rhs)`` per ``add_linear_constraints`` block: ``M @ x_flat sense rhs``.
-
-    The matrix form of :func:`iter_builder_linear_rows`, in the same coordinates;
-    ``M`` is a scipy CSR matrix with ``n`` columns.
-    """
-    import scipy.sparse as sp
-
-    blocks = getattr(model, "_builder_linear_blocks", None)
-    if not blocks:
-        return []
-    offsets = variable_flat_offsets(model)
-    out: list[tuple[Any, str, np.ndarray]] = []
-    for A, x, sense, b, _name in blocks:
-        blk = _BuilderBlockRows(A, x, offsets)
-        M = sp.csr_matrix(
-            (blk.data, np.asarray(blk.flat)[blk.indices], blk.indptr), shape=(A.shape[0], n)
-        )
-        M.sum_duplicates()
-        rhs = np.broadcast_to(np.asarray(b, dtype=np.float64), (A.shape[0],))
-        out.append((M, sense, rhs))
-    return out
 
 
 def builder_objective(model: Model):

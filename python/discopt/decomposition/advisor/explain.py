@@ -20,6 +20,7 @@ from discopt.decomposition.advisor.selection import (
     Ranked,
     RuleBasedPolicy,
     SelectionContext,
+    dantzig_wolfe_auto_enabled,
 )
 from discopt.decomposition.advisor.types import Candidate, MethodKind, Soundness
 
@@ -261,6 +262,15 @@ class Explainer:
                     {"coupling_density": round(report.coupling_density, 3)},
                 )
             )
+        elif cand.method is MethodKind.DANTZIG_WOLFE and cand.dw_structure is not None:
+            dw = cand.dw_structure
+            reasons.append(
+                Rationale(
+                    f"{len(dw.coupling_rows)} coupling row(s) link {cand.num_blocks} blocks "
+                    "whose integer hull is priced exactly.",
+                    {"coupling_density": round(dw.coupling_fraction, 3)},
+                )
+            )
         if report.coupling_density <= 0.1:
             reasons.append(
                 Rationale(
@@ -312,6 +322,8 @@ class Explainer:
                 reason = "baseline (solve as written)"
             elif sv.aggregate <= 0.0:
                 reason = "does not beat the baseline here"
+            elif c.method is MethodKind.DANTZIG_WOLFE and not dantzig_wolfe_auto_enabled():
+                reason = "not picked automatically (DISCOPT_DW_AUTO=1 allows it)"
             elif c.est_soundness is not Soundness.PROVEN_EQUIVALENT:
                 reason = f"feasible but {c.est_soundness.value}; ranked lower"
             else:
@@ -360,6 +372,11 @@ def _missing_precondition(method: MethodKind, report: StructureReport) -> str:
         )
     if method is MethodKind.LAGRANGIAN:
         return "no coupling constraints were detected or annotated (mark_coupling)"
+    if method is MethodKind.DANTZIG_WOLFE:
+        return (
+            "no set of linear coupling rows (at most a fifth of the rows) leaves two or more "
+            "blocks with integer variables"
+        )
     return "this method has no generator yet (planned in a later phase)"
 
 

@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 93 -->
+<!-- live-solver-math-gates: 94 -->
+
+_93 -> 94 (2026-12-22, #2793): `DISCOPT_DW_AUTO` added default OFF as a documented opt-out; row under "Row added 2026-12-22 (#2793"._
 
 _93 -> 93 (2026-12-22, #2700): `DISCOPT_HIGHS_LP_LU_CARRY` added default OFF and graduated default ON in the same PR on its section 5 panel, so it never counted (its row). `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` re-measured on `main`, harmful, stays OFF (its row)._
 
@@ -1899,6 +1901,12 @@ later scan does not mistake them for unclassified gates.
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES` (Rust, `bnb/spatial_kernel.rs` `farkas_robust_all_nodes_enabled`; read in `bnb/spatial_tree.rs` for the node solve, the separation loop and the #1995 retry) | The native spatial kernel applies #2649's tolerance-robust Farkas verdict (`tolerance_robust_verdict`) at every node, not only at the root: a node LP whose ray proves only the exact box empty, not the box widened by `FARKAS_ROBUST_TOL`, is bounded over the widened box instead of fathomed. | `performance-plan.md` section 190. Root-only, MINLPLib `maxmineig2` (seeded at 0.40455 since #2715) exited `optimal` at 0.39737 against the optimum 0.3955069, and `cstr_nt5_hull_0008` certified 3.008872066 to 1e-6 with bound 3.0088691 while a point at 3.0088622 passes `verify_point`. Panel (654 kernel-routed MINLPLib instances, 653 pairs, 30 s, OFF / ON interleaved): 1,959 checks, wrong 1 / 0 (OFF's is `maxmineig2`), 0 unverified, certified 360 / 362 (the 4 flips are 30 s-edge instances both A/B arms certify), bound better / worse 67 / 70, nodes identical on 344 of 359, wall ratio 0.997 (sd of log 0.121). | **Default ON** (a correctness fix) in the PR that introduced it; `=0` restores the root-only rule, kept for A/B only. |
+
+### Row added 2026-12-22 (#2793: Dantzig-Wolfe as an automatic choice)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_DW_AUTO` (`decomposition/advisor/selection.py` `dantzig_wolfe_auto_enabled`, read in `RuleBasedPolicy._pick`) | Lets `solve(decomposition="auto")` recommend the Dantzig-Wolfe branch-price-and-cut route. The candidate is always listed, `decomposition="dantzig_wolfe"` always works, and a solve without `decomposition=` never reads the flag. Every bound is a safe Lagrangian bound whatever the flag says. | Panel 2026-12-22, all 74 `minlplib_nl` instances, `decomposition="auto"`, 8 s, both arms back to back (`dw_auto_panel.py`): 72 solved in both arms, 0 incorrect, every incumbent passes `verify_point`, the certified objectives agree. The other two end in the same Generalized Benders refusal in both arms. The flag changes the solve on 7. One certificate gained (ex1221), **one lost (cvxnonsep_psig40r: 0.8 s to certified without it, uncertified at the limit with it)**, total wall 200 -> 228 s. Sound, not helpful: it fails the second bar. What would change that: a cost model that proposes the route only where pricing is cheap. | **Kept as a documented opt-out.** |
 
 ### Rows added 2026-12-22 (#2770: heuristics-first phase, undercover cover, rounding incumbent pool)
 

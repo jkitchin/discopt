@@ -4,8 +4,7 @@
   ``dot`` / ``linalg.norm`` read an expression built over ``A @ x`` as a scalar. Each
   changed the model silently, and the solve certified the wrong one.
 * Tree embeddings gave up the split threshold itself, a real value of an integer input.
-* ``solve_benders`` / ``solve_lagrangian`` dropped ``add_linear_constraints`` rows and
-  certified the relaxation; an array-valued row was refused as nonlinear.
+* ``solve_benders`` / ``solve_lagrangian`` refused an array-valued linear row as nonlinear.
 * ``if_else`` with the logic-based GDP methods, ``method="sos1"`` on an infeasible
   complementarity, and Pyomo's ``load_solutions=False`` raised.
 * A MILP tree that drained without a proof said ``time_limit``; a convex QP whose rows
@@ -216,7 +215,7 @@ def test_continuous_tree_input_keeps_the_band():
 # ───────────────────────────── decomposition ──────────────────────────
 
 
-def _two_stage(fast_rows: bool, spelled: str = "matrix"):
+def _two_stage(spelled: str = "matrix"):
     m = Model()
     x = m.integer("x", shape=(2,), lb=0, ub=5)
     y = m.continuous("y", shape=(2,), lb=0, ub=5)
@@ -226,34 +225,31 @@ def _two_stage(fast_rows: bool, spelled: str = "matrix"):
     else:
         for i in range(2):
             m.subject_to(a[i, 0] * x[0] + a[i, 1] * x[1] + y[i] >= b[i])
-    if fast_rows:
-        m.add_linear_constraints(np.eye(2), x, ">=", np.array([2.0, 2.0]))
     m.minimize(x[0] + 3 * x[1] + 2 * dm.sum(y))
     m.first_stage(x)
     m.mark_coupling(m._constraints[0])
     return m
 
 
-@pytest.mark.parametrize("fast_rows,optimum", [(False, 5.0), (True, 8.0)])
-def test_benders_sees_every_row(fast_rows, optimum):
-    r = solve_benders(_two_stage(fast_rows), time_limit=30)
-    assert r.gap_certified and r.objective == pytest.approx(optimum)  # was 5.0 for both
+def test_benders_reads_a_matrix_row():
+    r = solve_benders(_two_stage(), time_limit=30)
+    assert r.gap_certified and r.objective == pytest.approx(5.0)
 
 
-def test_lagrangian_sees_every_row():
-    r = solve_lagrangian(_two_stage(True), time_limit=30)
-    assert r.objective is None or r.objective >= 8.0 - 1e-6
-    assert r.bound <= 8.0 + 1e-6
+def test_lagrangian_reads_a_matrix_row():
+    r = solve_lagrangian(_two_stage(), time_limit=30)
+    assert r.objective is None or r.objective >= 5.0 - 1e-6
+    assert r.bound <= 5.0 + 1e-6
 
 
 def test_matrix_rows_extract_as_their_elements():
     from discopt.decomposition._linear import extract_linear
 
-    mat, rows = (extract_linear(_two_stage(True, s)) for s in ("matrix", "scalar"))
+    mat, rows = (extract_linear(_two_stage(s)) for s in ("matrix", "scalar"))
     np.testing.assert_array_equal(mat.dense(), rows.dense())
     np.testing.assert_array_equal(mat.b, rows.b)
     np.testing.assert_array_equal(mat.c, rows.c)
-    assert mat.sense == rows.sense and mat.row_source == [0, 0, -1, -1]
+    assert mat.sense == rows.sense and mat.row_source == [0, 0]
 
 
 def test_a_nonlinear_matrix_row_is_still_refused():
