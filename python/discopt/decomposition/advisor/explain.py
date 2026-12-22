@@ -271,7 +271,7 @@ class Explainer:
                     {"coupling_density": round(dw.coupling_fraction, 3)},
                 )
             )
-        if report.coupling_density <= 0.1:
+        if cand.method is not MethodKind.DANTZIG_WOLFE and report.coupling_density <= 0.1:
             reasons.append(
                 Rationale(
                     f"Coupling density is only {report.coupling_density:.1%}.",

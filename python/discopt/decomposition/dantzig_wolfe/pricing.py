@@ -10,6 +10,9 @@ Built in, tried in this order after the user's own oracles:
 
 - :class:`KnapsackOracle`: integer knapsack blocks (with or without a setup binary) by
   dynamic programming.
+- :class:`BranchedKnapsackOracle`: the same blocks under Ryan-Foster pairs and rank-1 cuts.
+- :class:`~discopt.decomposition.dantzig_wolfe.lotsizing.LotSizingOracle`: single-item lot
+  sizing.
 - :class:`MILPOracle`: any linear block, on the in-house MILP engine or HiGHS.
 - :class:`MINLPOracle`: a block with nonlinear rows or objective terms, solved to global
   optimality by the spatial branch and bound (:meth:`discopt.Model.solve`).
@@ -330,6 +333,176 @@ class KnapsackOracle:
                 x[j] += q
                 c -= w
         return x
+
+
+class BranchedKnapsackOracle:
+    """Knapsack blocks under Ryan-Foster pairs and rank-1 cuts, by labelling in Rust.
+
+    Both speak about coupling rows, so each row they name must meet the block in at most
+    one column, a binary one with coefficient 1. Items that belong together are merged.
+    A request beyond the label limit is handed to ``fallback``.
+    """
+
+    name = "branched_knapsack"
+
+    def __init__(self, forms: KnapsackOracle, fallback: Any) -> None:
+        self._forms, self.fallback = forms, fallback
+        self._columns: dict[int, tuple[Block, np.ndarray]] = {}
+
+    def _row_columns(self, blk: Block) -> np.ndarray:
+        """Per coupling row: the block column it meets, -1 for none, -2 for no single one."""
+        hit = self._columns.get(id(blk))
+        if hit is None or hit[0] is not blk:
+            C = blk.coupling.tocsr()
+            out = np.full(C.shape[0], -1, dtype=np.int64)
+            for i in range(C.shape[0]):
+                a, e = C.indptr[i], C.indptr[i + 1]
+                cols, vals = C.indices[a:e][C.data[a:e] != 0], C.data[a:e][C.data[a:e] != 0]
+                if cols.size == 1 and vals[0] == 1.0 and blk.lb[cols[0]] >= 0:
+                    out[i] = cols[0] if blk.ub[cols[0]] <= 1 else -2
+                elif cols.size:
+                    out[i] = -2
+            hit = (blk, out)
+            self._columns[id(blk)] = hit
+        return hit[1]
+
+    def supports(self, request: PricingRequest) -> bool:
+        """Pairs and rank-1 cuts over rows that name single items."""
+        f = self._forms._form(request.block)
+        if f is None or not (request.pairs or request.features):
+            return False
+        named = [i for p in request.pairs for i in p[:2]]
+        for c, s in request.features:
+            if not isinstance(c, RankOneCut) or c.path_value is not None or s > 0.0:
+                return False
+            named += c.rows
+        at = self._row_columns(request.block)[named]
+        return bool(np.all(at >= -1) and (f.setup < 0 or np.all(at != f.setup)))
+
+    def solve(self, request: PricingRequest) -> PricingResult:
+        """The cheapest packings with and without the setup."""
+        f = self._forms._form(request.block)
+        assert f is not None
+        found: list[tuple[float, np.ndarray]] = []
+        for y in (None,) if f.setup < 0 else (0.0, 1.0):
+            if y is not None and not request.lb[f.setup] <= y <= request.ub[f.setup]:
+                continue
+            got = self._pack(f, request, y)
+            if got is None:
+                res: PricingResult = self.fallback.solve(request)
+                return res
+            found += got
+        if not found:
+            return PricingResult([], math.inf, oracle=self.name)
+        found = sorted(((request.value(x), x) for _, x in found), key=lambda q: q[0])
+        # As in KnapsackOracle, plus one rounded penalty per cut and the pruning slack.
+        n = request.block.n
+        top = np.maximum(np.abs(request.lb), np.abs(request.ub))
+        size = float(np.abs(request.d) @ top)
+        size += sum(abs(s) * sum(c.num) for c, s in request.features if isinstance(c, RankOneCut))
+        loss = 4.0 * (n + len(request.features) + 2) * 2.0**-53 * size + 2e-12 * (1.0 + size)
+        points = [x for _, x in found[: max(1, request.max_columns)]]
+        return PricingResult(points, found[0][0] - loss, oracle=self.name)
+
+    def _pack(self, f: _Knapsack, req: PricingRequest, y: float | None):
+        """``(cost, point)`` pairs, the first one optimal; ``None`` at a limit."""
+        from discopt._rust import price_knapsack_py
+
+        lb, ub = req.lb.copy(), req.ub.copy()
+        cap = f.capacity
+        if y is not None:
+            lb[f.setup] = ub[f.setup] = y
+            cap += f.setup_cap * y
+            if y == 0.0:
+                ub[f.linked] = 0.0
+        at = self._row_columns(req.block)
+        # Merge items that belong together.
+        root = np.arange(req.block.n)
+
+        def find(j: int) -> int:
+            while root[j] != j:
+                j = int(root[j])
+            return j
+
+        for i, j, together in req.pairs:
+            a, b = int(at[i]), int(at[j])
+            if together and a >= 0 and b >= 0:
+                root[find(a)] = find(b)
+            elif together and max(a, b) >= 0:
+                ub[max(a, b)] = 0.0  # its partner is not in this block
+        group = np.array([find(j) for j in range(req.block.n)])
+        apart = []
+        for i, j, together in req.pairs:
+            a, b = int(at[i]), int(at[j])
+            if not together and a >= 0 and b >= 0:
+                if group[a] == group[b]:
+                    ub[a] = 0.0
+                else:
+                    apart.append((int(group[a]), int(group[b])))
+        for j in np.flatnonzero(group != np.arange(req.block.n)).tolist():
+            g = group[j]
+            lb[g], ub[g] = max(lb[g], lb[j]), min(ub[g], ub[j])
+        lb, ub = lb[group], ub[group]
+        if np.any(lb > ub):
+            return []
+
+        # One 0-1 item per group, or per binary digit of an integer column.
+        items: list[tuple[int, float, bool, list[int], float]] = []
+        first: dict[int, int] = {}
+        base = np.zeros(req.block.n)
+        for g in np.unique(group).tolist():
+            cols = np.flatnonzero(group == g)
+            w, c = int(f.weights[cols].sum()), float(req.d[cols].sum())
+            if ub[g] <= 0.0:
+                continue
+            if g == f.setup:
+                base[g] = 1.0
+                continue
+            if ub[g] == 1.0:
+                first[g] = len(items)
+                items.append((w, c, lb[g] >= 1.0, cols.tolist(), 1.0))
+                continue
+            base[g] = lb[g]
+            cap -= w * float(lb[g])
+            room, k = int(ub[g] - lb[g]), 1
+            if w > 0:
+                room = min(room, max(0, int(cap)) // w)
+            while room > 0:
+                q = min(k, room)
+                items.append((w * q, c * q, False, [g], float(q)))
+                room -= q
+                k *= 2
+        if cap < 0:
+            return []
+        cuts = []
+        for cut, s in req.features:
+            assert isinstance(cut, RankOneCut)
+            mult: dict[int, int] = {}
+            for i, a in zip(cut.rows, cut.num):
+                j = int(at[i])
+                if j >= 0 and int(group[j]) in first:
+                    t = first[int(group[j])]
+                    mult[t] = mult.get(t, 0) + int(a)
+            if sum(mult.values()) >= cut.den:
+                cuts.append((sorted(mult.items()), cut.den, -s))
+        got = price_knapsack_py(
+            [q[0] for q in items],
+            [q[1] for q in items],
+            [q[2] for q in items],
+            int(cap),
+            [(first[a], first[b]) for a, b in apart if a in first and b in first],
+            cuts,
+            max(1, req.max_columns),
+        )
+        if got is None:
+            return None
+        out = []
+        for v, chosen in got:
+            x = base.copy()
+            for t in chosen:
+                x[items[t][3]] += items[t][4]
+            out.append((v, x))
+        return out
 
 
 # ── linear blocks ─────────────────────────────────────────────
@@ -882,11 +1055,13 @@ class Pricer:
 
         self.rows = rows
         self.custom = list(custom)
+        packing = KnapsackOracle()
+        milp = MILPOracle(engine)
         self.oracles: list[Any] = [
             *self.custom,
-            *([KnapsackOracle()] if knapsack else []),
+            *([packing, BranchedKnapsackOracle(packing, milp)] if knapsack else []),
             *([LotSizingOracle()] if lot_sizing else []),
-            MILPOracle(engine),
+            milp,
             MINLPOracle(),
         ]
         self.calls: dict[str, int] = {}
@@ -968,6 +1143,7 @@ class Pricer:
 
 
 __all__ = [
+    "BranchedKnapsackOracle",
     "BlockFunctions",
     "KnapsackOracle",
     "MILPOracle",

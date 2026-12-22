@@ -31,23 +31,28 @@ import numpy as np
 
 from discopt.decomposition.dantzig_wolfe.detect import DWStructure
 from discopt.decomposition.dantzig_wolfe.pricing import KnapsackOracle, PricingRequest
-from discopt.decomposition.dantzig_wolfe.problem import RowModel, build_reformulation
+from discopt.decomposition.dantzig_wolfe.problem import Block, RowModel, build_reformulation
 
 
 def expected_to_pay(rows: RowModel, structure: DWStructure) -> bool:
-    """Whether the blocks are copies of one proper knapsack."""
+    """Whether every block is a proper knapsack that occurs in identical copies."""
     # One row per block; counting first saves building the blocks of a large model.
     if len(rows.rows) - len(structure.coupling_rows) != structure.num_blocks:
         return False
     if not rows.linear or not all(rows.rows[i].linear for i in structure.coupling_rows):
         return False
     ref = build_reformulation(rows, list(structure.coupling_rows))
-    if len(ref.classes) != 1 or ref.classes[0].multiplicity < 2 or ref.static_cols.size:
+    if not ref.classes or ref.static_cols.size:
         return False
-    blk, oracle = ref.classes[0].block, KnapsackOracle()
+    oracle = KnapsackOracle()
+    return all(cls.multiplicity >= 2 and _proper(oracle, rows, cls.block) for cls in ref.classes)
+
+
+def _proper(oracle: KnapsackOracle, rows: RowModel, blk: Block) -> bool:
+    """A knapsack the oracle prices, with unequal weights: with equal ones the block has
+    integral corners already."""
     if not oracle.supports(PricingRequest(0, blk, rows, np.zeros(blk.n), blk.lb, blk.ub, 0.0)):
         return False
-    # With equal weights the block has integral corners already.
     form = oracle._form(blk)
     assert form is not None
     used = form.weights[form.weights > 0]

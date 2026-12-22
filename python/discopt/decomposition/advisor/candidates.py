@@ -418,14 +418,15 @@ class DantzigWolfeGenerator:
     min_score = 0.4
 
     def applicable(self, report: StructureReport) -> bool:
-        return (
-            report.num_integer > 0
-            and not report.is_block_diagonal
-            and report.num_constraints <= self.max_rows
-        )
+        return report.num_integer > 0 and report.num_constraints <= self.max_rows
 
     def generate(self, model, report: StructureReport) -> list[Candidate]:
         import numpy as np
+
+        # The report does not see bulk rows; the rows read below include them.
+        bulk = bulk_row_count(model)
+        if report.num_constraints + bulk > self.max_rows or (not bulk and report.is_block_diagonal):
+            return []
 
         from discopt.decomposition.dantzig_wolfe.detect import (
             detect_dw_structures,
@@ -443,6 +444,12 @@ class DantzigWolfeGenerator:
             return []  # SOS, indicator or disjunctive constraints
         if len(rows.rows) > self.max_rows:
             return []
+        if bulk:
+            linked = [r.cols for r in rows.rows if r.cols.size]
+            linked += [cols for _, _, cols in rows.nl_terms if cols.size]
+            label = _components(rows.n, linked)
+            if len({int(label[c[0]]) for c in linked}) != 1:
+                return []  # independent blocks need no coupling rows
         marked = _annotated_coupling(model)
         if marked:
             found = [evaluate(rows, rows_of_constraints(rows, marked), "annotated")]
@@ -558,10 +565,10 @@ def generate_candidates(
     out: list[Candidate] = []
     seen: set[tuple] = set()
     # The analysis sees `model._constraints` only: with bulk rows any partition it finds is
-    # wrong, so only the baseline is left.
+    # wrong. The Dantzig-Wolfe generator reads the rows itself.
     blind = bulk_row_count(model) > 0
     for gen in generators:
-        if blind and not isinstance(gen, MonolithicGenerator):
+        if blind and not isinstance(gen, (MonolithicGenerator, DantzigWolfeGenerator)):
             continue
         if not gen.applicable(report):
             continue
