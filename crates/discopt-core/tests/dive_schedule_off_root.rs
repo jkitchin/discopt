@@ -52,6 +52,7 @@ fn options() -> MilpOptions {
         max_stall_nodes: 0,
         max_leaves: 0,
         max_improving_sols: 0,
+        incumbent_pool: 0,
         max_work: None,
         // Bounded so the test is fast: parity infeasibility needs full enumeration,
         // and the assertions below are about the schedule, not the certificate.

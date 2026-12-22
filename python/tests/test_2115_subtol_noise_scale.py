@@ -88,12 +88,14 @@ def _solve(flag: str, lu_engine: str) -> dict:
 @pytest.mark.correctness
 @pytest.mark.parametrize("lu_engine", ["hfactor", "feral"])
 def test_m6_master_certifies_cleanly(lu_engine):
-    """With the flag OFF and ON alike the m6 master ends with no ``Numerical`` LP, no
-    sub-``tol`` pivot and no refused ray, and certifies with the bound never above the
-    optimum. The sub-``tol`` re-pricing still ran in both (anti-vacuity, §6).
+    """With the flag ON (the default) the m6 master ends with no ``Numerical`` LP, no
+    sub-``tol`` pivot and no refused ray. Both arms certify with the bound never above
+    the optimum, and the sub-``tol`` re-pricing ran in both (anti-vacuity, §6).
 
-    History of the premise (OFF arm pivoting on noise), which this master no longer
-    shows on either factorization, so it is recorded here rather than asserted:
+    The OFF arm must be clean on ``hfactor`` only. On feral it pivots on noise or not
+    depending on the vertices the path visits, which any LP or search change moves.
+    That is the defect the flag fixes, so neither its presence nor its absence is
+    asserted. Its history:
 
     - Captured (2026-11-03, feral): OFF 13 ``Numerical`` / 13 sub-``tol`` pivots / 8
       refused rays; ON 0 / 0 / 0; both ``optimal`` (25 406 vs 25 392 nodes).
@@ -106,6 +108,10 @@ def test_m6_master_certifies_cleanly(lu_engine):
       0 with that flag, ``DISCOPT_LP_PERTURB_PRIMAL_CLEANUP`` and
       ``DISCOPT_LP_COLD_DUAL_REPAIR`` opted out singly or together, so no opt-out
       restores it. Both arms certify 82.2568769.
+    - #2787 (2026-12-22): OFF 7 / 7 / 7 again on feral, ON 0 / 0 / 0. #2708's
+      ``MarkowitzSuhl`` pivoting and #2674's HiGHS-stack defaults moved the path; undoing
+      either (``DISCOPT_LU_PIVOTING=markowitz``, ``DISCOPT_HIGHS_LP_OBJ_BOUND=0``) puts
+      OFF back at 0.
 
     The mechanism itself, premise and fix, stays pinned on a 2x2 LP by the Rust unit
     test ``subtol_noise_is_measured_against_y_scale_2115`` (``lp/simplex/primal.rs``).
@@ -113,6 +119,8 @@ def test_m6_master_certifies_cleanly(lu_engine):
     for flag in ("0", "1"):
         r = _solve(flag, lu_engine)
         assert r["repairs"] > 0, (flag, r)  # the sub-tol re-pricing ran
-        assert (r["numerical"], r["subtol_pivots"], r["ray_obj_reject"]) == (0, 0, 0), (flag, r)
+        if flag == "1" or lu_engine == "hfactor":
+            noise = (r["numerical"], r["subtol_pivots"], r["ray_obj_reject"])
+            assert noise == (0, 0, 0), (flag, r)
         assert r["status"] == "optimal", (flag, r)
         assert r["bound"] <= M6_OPTIMUM + 1e-6 * (1.0 + M6_OPTIMUM), (flag, r)
