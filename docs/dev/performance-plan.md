@@ -27969,3 +27969,67 @@ therefore default ON. It only matters under `decomposition="auto"`.
 
 Bucket graphs for routes with many customers, stronger branching when the blocks are of several
 kinds, a tighter capacity row for lot sizing, and an advisor that reads rows added in bulk.
+
+## 205. #2792: the refactorization clock over MINLPLib, and two lost certificates (2026-12-22)
+
+`DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` went default ON (section 185) on MIPLIB and the in-repo
+corpus. On MINLPLib, kall_congruentcircles_c61 and kall_diffcircles_9 then stopped certifying in
+60 s on the native spatial kernel, and certify with `=0` (reproduced on `21f94c7`). All
+measurements here are on that commit; nothing in the solver changed.
+
+**Result: the clock stays ON.** The panel is neutral, and the two losses are path variance.
+
+### 205.1 The two reported instances
+
+- Other fixed intervals with the clock OFF, 60 s. c61 certifies at 40, 44, 47, 48, 49, 52, 64 and
+  100 and fails at 56 (nodes 9.5k to 92k). diffcircles_9 certifies at 40, 48, 56, 64 and 100 and
+  fails at 44, 47, 49 and 52. The default 48 is a good draw for both.
+- Shift control: both arms at the same random shifts (1e-12 to 1e-8) of the cutoff that the
+  kernel's root box is tightened with, 14 shifts, 30 s.
+
+| instance | OFF certified | ON certified |
+|---|---|---|
+| kall_congruentcircles_c61 | 8/14 | 10/14 |
+| kall_diffcircles_9 | 11/14 | 10/14 |
+
+- An earlier hand-picked set (0, +-1e-12, +-1e-9, 1e-7, 1e-6, 1e-5; 60 s) read OFF 15/16, ON 8/16.
+  It includes the unshifted runs that got the instances reported, and its larger shifts repeat
+  trees, so the random set replaced it. It is recorded because it points the other way.
+
+### 205.2 The panel
+
+`discopt_benchmarks/scripts/refac_clock_corpus_panel.py run`, MINLPLib `.nl` in seeded random
+order, 30 s, 3 solves in parallel on 4 cores, fresh process per solve. **Stopped at 1,184 of 1,609
+instances (74%)**: the order is random, so this is an unbiased sample, but it is not the whole
+library. 410 of the 1,184 never reach the fixed interval, so their ON solve is the same solve and
+was not run (checked on the pairs certified in both arms that were run both ways, in a
+48-instance pilot at 10 s and an 8-instance trial: same nodes and bound on all).
+
+| | OFF | ON |
+|---|---|---|
+| solved | 529 | 524 |
+| wrong | 0 | 0 |
+| incumbents verified | 1,043 | 1,046 |
+
+- 11 lost, 6 gained (sign test p = 0.33). Both solved and run (284): wall geomean ON/OFF 1.003 (sd
+  log 0.178), nodes 1.033. Uncertified in both: bound better with ON on 83, worse on 88.
+- The 17 movers, two more interleaved repetitions: 12 do not repeat. Lost in 3 of 3:
+  kall_congruentcircles_c61, m7_ar4_1, clay0304hfsg, sssd20-08. Gained in 3 of 3: sssd22-08.
+- A path that is the same in each repetition loses each time, so repeating does not show a clock
+  effect. Control (`perturb --kind objective`): the objective times `1 + shift`, 12 random
+  shifts of 1e-12 to 1e-8, 30 s:
+
+| instance | plain runs | OFF certified | ON certified |
+|---|---|---|---|
+| m7_ar4_1 | lost 3/3 | 10/12 | 11/12 |
+| clay0304hfsg | lost 3/3 | 10/12 | 6/12 |
+| sssd20-08 | lost 3/3 | 8/12 | 8/12 |
+| sssd22-08 | gained 3/3 | 4/12 | 6/12 |
+| total | | 32/48 | 31/48 |
+
+With 205.1's two, 51/76 in each arm. clay0304hfsg is the only one that leans against the clock
+(Fisher p = 0.19), which 12 shifts do not separate from chance. Watch it in later panels.
+
+Bar 1 is clean and bar 2 neutral, which keeps a faithful HiGHS component. For the next flag panel:
+one solve per arm cannot tell a lost certificate from a changed path. Draw several perturbed
+solves per arm before calling a mover a regression.

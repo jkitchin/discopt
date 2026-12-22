@@ -29,6 +29,31 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **No certificate at a point where the model is undefined.** An outer `maximum`,
+  `minimum`, `sign` or `** 0` hid the NaN of the function inside it, and `xlogx` returns a
+  number below 0, so `min x` subject to `max(acos(x), 0.3) <= 100` on `[-3, 3]` certified
+  -3 instead of -1. The feasibility check now tests each such argument against its domain,
+  the solve treats those domains as constraints, and a point outside one is withheld. The
+  bound tightening that already read the domains of `log` and `sqrt` also reads those of
+  `asin`, `acos`, `acosh`, `atanh`, `xlogx` and `centropy`.
+- **An embedded tree ensemble no longer claims a leaf no input reaches.** With a split
+  threshold on the edge of the input box, the far leaf was infeasible by only `split_eps`,
+  within the slack a large bound is allowed: a tree whose reachable value is 1 certified
+  999.9. Such a leaf is now fixed off, and the band around a split of a continuous feature
+  grows with the threshold.
+- **Pyomo duals have the right sign, and are no longer missing.** The `dual` and `rc`
+  Suffixes held discopt's own multipliers. They now follow Pyomo's convention (the change
+  of the objective per unit of the bound, in the model's sense), as its HiGHS plugin does:
+  the sign flips for `<=` and `==` rows of a minimize, and for `>=` rows and reduced costs
+  of a maximize. An LP, and any model with a two-sided row, loaded no row duals at all.
+- **numpy's own functions work on `A @ x` through `discopt.np`.** `cumsum`, `ravel`,
+  `outer`, `size`, `zeros_like` and the rest read such an expression as one scalar and
+  silently built another model.
+- **Dantzig-Wolfe pricing counts the capacity a setup variable uses.** A knapsack block
+  whose setup was named only by its `x <= y` rows was priced without the setup's own
+  weight, so a solve ended uncertified with a poor point or none.
+- **Dantzig-Wolfe keeps its bound with unbounded variables.** Rounding of the duals could
+  leave a reduced cost of `-1e-16` along an unbounded direction and discard the bound.
 - **`discopt.np` products and reductions match numpy on matrices.** `vdot` and `inner`
   were `a @ b`, `dot` was wrong on 3-D operands, and `mean`, `max`, `min`, `dot` and
   `linalg.norm` treated any expression built over `A @ x` as a scalar. A model written
@@ -50,8 +75,12 @@ The release procedure that produces these entries is documented in
 - **A convex QP whose rows pin the optimum onto a variable bound is certified.**
 - **Decompositions no longer drop rows added in bulk (#2793).** `solve_benders` ignored rows
   from `add_linear_constraints()`, `from_mps()` and `from_lp()`, and certified 2.0 on a model
-  whose optimum is 11.0. Benders, Generalized Benders and Lagrangian now refuse such a model,
-  the advisor proposes no decomposition for it, and Dantzig-Wolfe reads the rows.
+  whose optimum is 11.0. Benders, Lagrangian and Dantzig-Wolfe now read the rows; Generalized
+  Benders refuses such a model and the advisor proposes no decomposition for it.
+- **`solve_lagrangian` finds the coupling rows of a model written as one array constraint.**
+  With no coupling marked it raised "no coupling constraints"; it now looks row by row.
+- **`weighted_tchebycheff` finishes when objective terms cancel at one weight**, instead of
+  ending the sweep with `ParameterCancellationError`.
 - **The Rust MILP presolve no longer fixes away an optimum on badly scaled rows (#2793).**
   Its dominated-column rule ignored a row whose coefficient for the moved variable was about
   1e-9 of the row's largest, so it took the move to be unlimited. A 3-binary model with
@@ -203,6 +232,9 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Breaking for Pyomo users who read `dual` or `rc`: some signs change.** The Suffixes now
+  follow Pyomo's own convention. Values flip for `<=` and `==` rows of a minimize, and for
+  `>=` rows and reduced costs of a maximize. Remove any sign correction made for discopt.
 - **`pounce-solver>=0.24` (core dependency and the `pounce` extra; was `>=0.23`).**
   POUNCE 0.24.0 fixes wrong verdicts on its LP and QP routes:
   - infeasible models were reported unbounded (pounce#1410) or optimal, when presolve

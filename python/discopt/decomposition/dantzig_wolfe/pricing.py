@@ -150,7 +150,7 @@ class _Knapsack:
     weights: np.ndarray  # integer, zero for the setup column
     capacity: float
     setup: int  # local column of the setup variable or -1
-    setup_cap: float
+    setup_cap: float  # capacity the setup adds; negative when it uses some itself
     linked: np.ndarray  # x_j <= ub_j * setup
 
 
@@ -166,6 +166,7 @@ def _integer_scale(vals: np.ndarray) -> int | None:
 def knapsack_form(blk: Block) -> _Knapsack | None:
     """Read ``blk`` as ``w x <= C + D y`` with nonnegative bounded integers, or ``None``.
 
+    ``D`` is negative when the setup itself takes up capacity.
     Extra rows ``x_j <= u_j y`` are accepted when ``u_j`` is at least the bound of
     ``x_j``: they only say that nothing is packed without the setup.
     """
@@ -195,7 +196,7 @@ def knapsack_form(blk: Block) -> _Knapsack | None:
     if neg.size > 1:
         return None
     if neg.size == 1:
-        setup, setup_cap = int(cols[neg[0]]), -float(vals[neg[0]])
+        setup = int(cols[neg[0]])
         if blk.ub[setup] > 1 or blk.lb[setup] < 0:
             return None
     linked = np.zeros(blk.n, dtype=bool)
@@ -207,7 +208,9 @@ def knapsack_form(blk: Block) -> _Knapsack | None:
         linked[x] = True
     w = np.zeros(blk.n)
     w[cols] = vals
-    w[setup] = 0.0 if setup >= 0 else w[setup]
+    if setup >= 0:
+        # Also when only the link rows named the setup: its own weight is then positive.
+        setup_cap, w[setup] = -float(w[setup]), 0.0
     scale = _integer_scale(np.concatenate([w, [rhs, setup_cap]]))
     if scale is None:
         return None
@@ -244,7 +247,7 @@ class KnapsackOracle:
         if f is None:
             return False
         items = float(np.sum(np.ceil(np.log2(np.maximum(1.0, request.ub - request.lb) + 1))))
-        return max(1.0, f.capacity + f.setup_cap) * items <= self.max_work
+        return max(1.0, f.capacity + max(0.0, f.setup_cap)) * items <= self.max_work
 
     def solve(self, request: PricingRequest) -> PricingResult:
         """The best point, then points that avoid the items of the previous ones."""

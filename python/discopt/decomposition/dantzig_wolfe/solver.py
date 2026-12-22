@@ -73,6 +73,10 @@ from discopt.modeling.core import Model, SolveResult
 
 logger = logging.getLogger(__name__)
 
+#: A ray priced further below zero than this, relative to its magnitudes, is a column to
+#: add, not rounding to repair.
+RAY_REACH = 1e-6
+
 
 @dataclass
 class Node:
@@ -499,11 +503,8 @@ class BranchPriceAndCut:
         """``("infeasible" | "columns" | "stuck", columns)`` for an infeasible master."""
         self.stats.farkas_rounds += 1
         y = bd.clip_duals(sol.y, master.sense)
-        # Rows of static columns with an infinite side must stay satisfied by the ray.
-        S = self._class_matrices(master.extra)[1]
-        y = bd.repair_static(
-            np.zeros(S.shape[1]), S, master.sense, y, node.static_lb, node.static_ub
-        )
+        # Unbounded static columns and block rays must stay satisfied by the ray.
+        y = self._repair(node, master, y, farkas=True)
         ray = MasterSolution("infeasible", y=y, mu=sol.mu)
         got = self._pool_columns(node, master, ray, 1e-7)
         if got:
@@ -597,8 +598,7 @@ class BranchPriceAndCut:
                 if cfg.stabilization == "bundle" and stab.mispriced == 0 and not slack:
                     sep = self._level(master, sol, stab, y_out)
                 at_out = sep is y_out
-                if self.ref.static_cols.size:
-                    sep = self._repair(node, master, sep)
+                sep = self._repair(node, master, sep)
                 rounds += 1
                 self.stats.rounds += 1
                 improved = False
@@ -700,10 +700,39 @@ class BranchPriceAndCut:
                 return False
         return True
 
-    def _repair(self, node: Node, master: RestrictedMaster, y: np.ndarray) -> np.ndarray:
-        S = self._class_matrices(master.extra)[1]
-        c = self.ref.rows.c[self.ref.static_cols]
-        return bd.repair_static(c, S, master.sense, y, node.static_lb, node.static_ub)
+    def _repair(
+        self, node: Node, master: RestrictedMaster, y: np.ndarray, *, farkas: bool = False
+    ) -> np.ndarray:
+        """``y`` moved off the wrong side of unbounded directions, where the rounding of a
+        dual would otherwise cost the whole bound: the static columns, and the rays found
+        so far. A ray that is truly attractive is left for pricing to return."""
+        mats, S = self._class_matrices(master.extra)
+        c = np.zeros(S.shape[1]) if farkas else self.ref.rows.c[self.ref.static_cols]
+        if self.ref.static_cols.size:
+            y = bd.repair_static(c, S, master.sense, y, node.static_lb, node.static_ub)
+        rays = [p for p in self.pool.columns if p.ray and respects(p, *self._box(node, p.cls))]
+        if not rays:
+            return y
+        cost, cabs, cols, mags = [], [], [], []
+        for p in rays:
+            size = np.abs(p.x)
+            cb = np.zeros(p.x.size) if farkas else self.ref.classes[p.cls].block.c
+            cost.append(float(cb @ p.x))
+            cabs.append(float(np.abs(cb) @ size))
+            cols.append(np.asarray(mats[p.cls] @ p.x, dtype=np.float64).ravel())
+            mags.append(np.asarray(abs(mats[p.cls]) @ size, dtype=np.float64).ravel())
+        A = sp.hstack([S, sp.csc_matrix(np.array(cols).T)], format="csc")
+        M = sp.hstack([abs(S), sp.csc_matrix(np.array(mags).T)], format="csc")
+        return bd.repair_static(
+            np.concatenate([c, cost]),
+            A,
+            master.sense,
+            y,
+            np.concatenate([node.static_lb, np.zeros(len(rays))]),
+            np.concatenate([node.static_ub, np.full(len(rays), INF)]),
+            mag=(np.concatenate([np.abs(c), cabs]), M),
+            reach=RAY_REACH,
+        )
 
     def _subgradient(self, node, master, y, reqs, res) -> np.ndarray:
         g = master.b.copy()

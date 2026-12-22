@@ -43,15 +43,16 @@ class LinearModel:
     per-row right-hand side and sense; ``row_source`` maps each row back to a
     ``model._constraints`` index (an array-valued constraint such as
     ``A @ x <= b`` is one entry there and one row per element here, so an index
-    may repeat). Rows of the fast-construction API have no entry there, and
-    :func:`extract_linear` refuses a model that has them.
+    may repeat). A bulk row (``add_linear_constraints``, ``from_mps``, ``from_lp``)
+    has no entry there and gets a negative number, :func:`bulk_row_id`: check the
+    sign before indexing ``model._constraints``.
     """
 
     n: int
     A: Any  # csr_matrix (m, n) or dense ndarray fallback
     b: np.ndarray  # (m,) right-hand side: A x <sense> b
     sense: list[str]  # per row: "<=", ">=", "=="
-    row_source: list[int]  # index into model._constraints
+    row_source: list[int]  # index into model._constraints, or bulk_row_id (negative)
     c: np.ndarray  # objective coefficients (minimization), shape (n,)
     c_offset: float
     minimize: bool  # False -> objective was maximize (c already negated)
@@ -81,6 +82,15 @@ class LinearModel:
         if rows.size == 0 or cols.size == 0:
             return np.zeros((rows.size, cols.size), dtype=np.float64)
         return A[np.ix_(rows, cols)]
+
+    def row_supports(self) -> list[np.ndarray]:
+        """The columns with a nonzero coefficient, per row."""
+        if _HAVE_SCIPY and _sp.issparse(self.A):
+            A = self.A.tocsr()
+            return [
+                A.indices[lo:hi][A.data[lo:hi] != 0.0] for lo, hi in zip(A.indptr, A.indptr[1:])
+            ]
+        return [np.flatnonzero(row) for row in np.asarray(self.A)]
 
     def rows_leq(self) -> tuple[np.ndarray, np.ndarray, list[int]]:
         """``<=``-canonical dense view ``(A_leq, b_leq, source_leq)``.
@@ -225,6 +235,12 @@ def bulk_row_count(model: Model) -> int:
     return sum(int(b[0].shape[0]) for b in getattr(model, "_builder_linear_blocks", ()) or ())
 
 
+def bulk_row_id(r: int) -> int:
+    """The number of bulk row ``r`` (counted over all blocks) wherever constraints are
+    otherwise numbered by their ``model._constraints`` index."""
+    return -1 - r
+
+
 def refuse_bulk_rows(model: Model, route: str) -> None:
     """Raise when ``model`` has rows a driver over ``model._constraints`` would drop.
 
@@ -249,7 +265,6 @@ def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel
     """
     from discopt._relax.gdp_reformulate import _extract_body_coeffs, _is_linear
 
-    refuse_bulk_rows(model, "This decomposition")
     n = sum(v.size for v in model._variables)
     arena = _ArenaRows(model, n)
 
@@ -329,6 +344,18 @@ def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel
         b_vals.extend(-float(o) for o in off)
         senses.extend([c.sense] * len(off))
         row_source.extend([src] * len(off))
+
+    # Bulk rows live in the Rust builder. Leaving them out would make this the linear
+    # model of a relaxation, whose optimum Benders would certify as the model's (#2793).
+    from discopt.export._common import iter_builder_linear_matrices
+
+    n_bulk = 0
+    for M, sense, rhs, _names in iter_builder_linear_matrices(model, n):
+        rows.append(M if _HAVE_SCIPY else M.toarray())
+        b_vals.extend(float(r) for r in rhs)
+        senses.extend([sense] * len(rhs))
+        row_source.extend(bulk_row_id(n_bulk + r) for r in range(len(rhs)))
+        n_bulk += len(rhs)
 
     if rows:
         if _HAVE_SCIPY:

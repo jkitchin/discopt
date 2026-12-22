@@ -187,12 +187,16 @@ class EllipsoidalUncertaintySet(UncertaintySet):
 
 
 class PolyhedralUncertaintySet(UncertaintySet):
-    """Polyhedral uncertainty: the parameter lies in a convex polytope.
+    """Polyhedral uncertainty: the parameter's deviation lies in a convex polytope.
 
-    The uncertainty set is
+    The parameter takes the values :math:`\\bar{p} + \\xi`, with :math:`\\bar{p}` its
+    nominal value (``parameter.value``) and the perturbation :math:`\\xi` in
 
     .. math::
         \\mathcal{U} = \\{\\xi : A\\xi \\le b\\}
+
+    So for a polytope :math:`Ap \\le h` on the parameter itself, pass
+    ``b = h - A @ parameter.value.ravel()``.
 
     The robust counterpart is obtained by LP duality, introducing auxiliary
     dual variables per constraint.
@@ -202,9 +206,9 @@ class PolyhedralUncertaintySet(UncertaintySet):
     parameter : Parameter
         The uncertain parameter (flattened to a vector of length k).
     A : array-like, shape (m, k)
-        Constraint matrix of the polytope.
+        Constraint matrix of the polytope of perturbations.
     b : array-like, shape (m,)
-        RHS vector of the polytope.
+        RHS vector of the polytope of perturbations.
 
     Examples
     --------
