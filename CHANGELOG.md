@@ -43,8 +43,12 @@ The release procedure that produces these entries is documented in
 - **A convex QP whose rows pin the optimum onto a variable bound is certified.**
 - **Decompositions no longer drop rows added in bulk (#2793).** `solve_benders` ignored rows
   from `add_linear_constraints()`, `from_mps()` and `from_lp()`, and certified 2.0 on a model
-  whose optimum is 11.0. Benders, Generalized Benders and Lagrangian now refuse such a model,
-  the advisor proposes no decomposition for it, and Dantzig-Wolfe reads the rows.
+  whose optimum is 11.0. Benders, Lagrangian and Dantzig-Wolfe now read the rows; Generalized
+  Benders refuses such a model and the advisor proposes no decomposition for it.
+- **`solve_lagrangian` finds the coupling rows of a model written as one array constraint.**
+  With no coupling marked it raised "no coupling constraints"; it now looks row by row.
+- **`weighted_tchebycheff` finishes when objective terms cancel at one weight**, instead of
+  ending the sweep with `ParameterCancellationError`.
 - **The Rust MILP presolve no longer fixes away an optimum on badly scaled rows (#2793).**
   Its dominated-column rule ignored a row whose coefficient for the moved variable was about
   1e-9 of the row's largest, so it took the move to be unlimited. A 3-binary model with

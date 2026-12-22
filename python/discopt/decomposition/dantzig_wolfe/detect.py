@@ -41,6 +41,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from discopt._work_budget import WorkBudget
+from discopt.decomposition._linear import bulk_row_id
 from discopt.decomposition.dantzig_wolfe.problem import RowModel, _components, read_rows
 
 logger = logging.getLogger(__name__)
@@ -494,9 +495,18 @@ def detect_dw_structures(
 
 
 def rows_of_constraints(rows: RowModel, constraints: Iterable[int]) -> tuple[int, ...]:
-    """Row indices of the given ``model._constraints`` indices."""
+    """Row indices of the given constraints: ``model._constraints`` indices, and
+    :func:`~discopt.decomposition._linear.bulk_row_id` numbers for bulk rows."""
     want = set(int(i) for i in constraints)
-    return tuple(i for i, r in enumerate(rows.rows) if r.source in want)
+    out, bulk = [], 0
+    for i, r in enumerate(rows.rows):
+        key = r.source
+        if key < 0:  # numbered per block there, per row here
+            key = bulk_row_id(bulk)
+            bulk += 1
+        if key in want:
+            out.append(i)
+    return tuple(out)
 
 
 def resolve_coupling(
