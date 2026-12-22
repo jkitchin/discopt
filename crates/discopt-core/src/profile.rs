@@ -1263,6 +1263,10 @@ counters!(
     HighsTopEvalPlungeIters,
     HighsTopEvalJump,
     HighsTopEvalJumpIters,
+    // Node evaluations that re-evaluate the node evaluated last (`processNode`'s
+    // second `evaluateNode`), and their LP iterations.
+    HighsTopEvalReeval,
+    HighsTopEvalReevalIters,
     // `DISCOPT_HIGHS_NODE_BASIS`: node LPs started from the parent's stored basis.
     HighsNodeBasisRecovered,
     // `DISCOPT_HIGHS_SEARCH_SEPA`: `separationRound`s the search ran on the root's

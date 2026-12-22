@@ -3122,7 +3122,11 @@ impl SearchEnv for HighsEnv<'_, '_> {
         // HiGHS installs a node reached by a backtrack or from the queue with its
         // parent's stored basis (`lp->setStoredBasis(nodeBasis); lp->recoverBasis()`)
         // instead of the basis the LP last ended on, which belongs to another subtree.
-        if node_basis_enabled() && node.ident.parent != self.last_eval {
+        // A re-evaluation of the node last evaluated (`processNode` evaluates the node,
+        // separates, then evaluates it again before the heuristics) keeps the LP's own
+        // basis, as HiGHS's LP does: only a node reached from elsewhere gets the stored one.
+        let reeval = self.last_eval == Some(node.ident.id);
+        if node_basis_enabled() && !reeval && node.ident.parent != self.last_eval {
             let n_w = node_ctx!().n_w;
             let deleted = self.cut_rows_deleted;
             if let Some((b, d, _)) = node
@@ -3171,7 +3175,10 @@ impl SearchEnv for HighsEnv<'_, '_> {
             use crate::profile::{incr, incr_by, Ctr};
             let it = (self.eval.lp_iters - iters0).max(0) as u64;
             let plunge = node.ident.parent.is_some() && node.ident.parent == self.last_eval;
-            if plunge {
+            if reeval {
+                incr(Ctr::HighsTopEvalReeval);
+                incr_by(Ctr::HighsTopEvalReevalIters, it);
+            } else if plunge {
                 incr(Ctr::HighsTopEvalPlunge);
                 incr_by(Ctr::HighsTopEvalPlungeIters, it);
             } else {
