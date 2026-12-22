@@ -37,9 +37,9 @@ def test_an_affine_chain_is_canonicalised_once(monkeypatch):
     calls = []
     real = _recentre._canonical
 
-    def spy(aff):
+    def spy(aff, *args):
         calls.append(len(aff[0]))
-        return real(aff)
+        return real(aff, *args)
 
     monkeypatch.setattr(_recentre, "_canonical", spy)
     n = 400

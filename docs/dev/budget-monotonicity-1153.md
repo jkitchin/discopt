@@ -24,6 +24,11 @@ violation), and the reported `nvs19` reproduction **does not reproduce here** at
 any budget. What does reproduce is the *throughput* half, diagnosed to a single
 heuristic call.
 
+**Update 2026-12-22 (#2566): section 6.9.** The family verdict below holds for a cap
+applied whether or not the solve has a point. A cap applied only once a point is held
+does separate cost from value, passed its panel, and is default ON
+(`DISCOPT_ROOT_PUMP_IMPROVER_SHARE`). `DISCOPT_HEUR_ENTRY_SHARE` is retired.
+
 ## 1. The defect
 
 Reported on `nvs19` (known optimum `-1098.4`):
@@ -112,7 +117,7 @@ flag can only change which valid answer path is walked.
 This is the hypothesis §6.1 falsifies. It ships default OFF and is not proposed
 for graduation; the inventory and ratchet it came with are what survive.
 
-### 3.2 Bounded finder STAGE (`DISCOPT_HEUR_ENTRY_SHARE`, default OFF)
+### 3.2 Bounded finder STAGE (`DISCOPT_HEUR_ENTRY_SHARE`, retired 2026-12-22, see section 6.9)
 
 **The flag caps; it does not refuse.** That is the opposite of what it did in
 earlier revisions of this PR, and the change is the result of §6.6c rather than a
@@ -832,3 +837,81 @@ run cannot distinguish a real conversion from a timing flip. Repeat the
 instances that move, in both arms, before believing either direction — or budget
 by work (node limit) rather than wall. Neither of the two signals here would
 have been interpretable without the repetitions above.
+
+### 6.9 #2566 - cap the root pump only when a point is already held (default ON)
+
+**What the trace showed.** `heatexch_gen2`, `time_limit=10`, main `5e36e0b`, 4-core
+2.3 GHz Xeon: the heuristics-first phase (#2469) had a verified point at 3.7 s. The root
+pump stage then ran from 4.7 s to the deadline and returned nothing, so integer local
+search and the tree never ran, and the phase's point (1032993) was the answer.
+
+The stage is exempt from the improver contingent because a first incumbent comes before
+everything else. That reason was gone: the solve already had a point. The stage could not
+know, because the early seed (#2471) and the heuristics-first point are kept off the
+Python tree on purpose, so `tree.incumbent()` is `None`.
+
+**The rule.** When the tree has an incumbent or `Model.solve` holds a verified point of
+the same model (`_holds_presolve_point`), the stage gets a quarter of what is left, and
+never less than 2.0 s, the default NLP cost estimate. Without a point it
+keeps the whole budget, so a first incumbent cannot be lost to the cap, which is how
+panel D failed. Inert under `deterministic`.
+
+**Why this does not contradict section 6.6c.** Panel D ruled out bounding the pump by
+wall budget, and this is a wall bound. Panel D's cap applied with or without a point,
+and its losses were `tanksize` at 5 s, which lost its incumbent outright, and `tspn10`
+at 5 s. A solve that holds no point is not capped here, so the first kind of loss cannot
+happen; holding a point is the condition that changes the verdict. Neither instance
+tests it today: at 5 s both now finish on a route that never reaches this stage.
+
+**Three versions were falsified on the way.**
+
+- Testing `tree.incumbent()` alone, and then also the early seed, never fired on
+  `heatexch_gen2`. The probe's fired-count showed it; the objectives alone read as "no
+  effect".
+- A bare quarter, without the 2.0 s floor, won at 10 s and 30 s but lost at 5 s: under a
+  second is less than one pump NLP needs. `launch` certified 2/3 OFF and 0/3 ON,
+  `multiplants_mtg1c` and `watersym1` were worse in 2 of 3, and `kan_peaks_h1_n2_g24`
+  was worse at 10 s in 4 of 4. With the floor none of these reproduces.
+- A floor of the observed worst NLP cost, as the entry gate uses (PR #2785 review).
+  Taken alone it would shrink the floor where only cheap NLPs had run (0.43 s on
+  `multiplants_mtg1c`). `max(2.0, observed)` differs from 2.0 only on `heatexch_spec3`
+  (3.1 s) among the instances that reach the stage at 30 s. There, on the merged tree
+  with 3 interleaved reps, the 2.0 s floor returned 489510 in 3 of 3 at 10 s and the
+  larger one in 1 of 3 (1358874 in the others); at 30 s both returned 489510.
+
+**Panel.** The 74 vendored instances plus 80 drawn from MINLPLib (nonconvex `MB*`/`MI*`,
+at most 1500 columns, `random.Random(2566)`) were screened at 10 s. 23 reach the stage
+holding a point; elsewhere the deadline is unchanged. Those 23 (plus `heatexch_gen3` and
+`hda` at 30 s) ran ON vs OFF, back to back with the order alternating, two jobs at a time.
+
+| budget | reps | solves | consistently better ON | consistently worse ON |
+|---|---|---|---|---|
+| 5 s | 4 | 184 | none | none |
+| 10 s | 3 | 138 | `heatexch_gen2` 1032993 -> 750019, `heatexch_spec3` 1358874 -> 489510 | none |
+| 30 s | 2 | 100 | `heatexch_spec3` 736996 -> 489510, `var_con10` 454.2 -> 444.2 (best known), `deb6` 231.3 / 361.7 -> 215.7 | none |
+
+"Consistently" means every ON run is better (or worse) than every OFF run. Bar 1: 0
+bounds past a reference primal bound, 0 incumbents failing `verify_point`, and no
+instance certified less often ON. `launch` at 5 s sits on the wall in both arms (OFF
+1/4, ON 2/4). One row is unsettled: `hda` at 30 s lands on -5019.8 or on -4513.1 in both
+arms, the worse value in 2 of 6 OFF runs and 4 of 6 ON runs.
+
+**After merging main (#2770 changed the heuristics-first phase).** A short interleaved
+recheck, one solve at a time: `heatexch_gen2` is 1032993 in both arms at 5 s (2 reps),
+better ON in 3 of 3 at 10 s (750019, 750019, 803344 against 1032993) and in 2 of 2 at
+20 s (652339 against 699070 and 750019). `heatexch_spec3` at 10 s improves in 1 of 3, not
+3 of 3 as in the table; three more ON runs without an OFF control all improved. The
+`heatexch_spec3` gain is therefore not established on the merged tree, and the full
+panel was not repeated there.
+
+**The gate on a slower machine.** `heatexch_gen2` pinned to two cores shared with a busy
+loop, three interleaved ladders at 5/10/20 s: ON is monotone 3/3 and ends at the best
+known 635839 each time; OFF ends at 699070. OFF inverted in 1 of 3 ladders of an earlier
+run of the same setup (678155 -> 860665) and in none of this one. This emulates a slow
+runner; it is not a measurement on the CI runner types #2566 lists.
+
+**The tests.** `test_finder_entry_share_stops_the_throughput_collapse` compared node
+counts under two wall clocks on a 3-to-7-node tree, so it answered for the machine. It
+went with the flag. The mechanism is now checked on a frozen clock and on the deadline a
+real solve hands the pump. The 5/10/20 s ladder stays, unloosened, on the shipped
+defaults.

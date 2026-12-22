@@ -29,6 +29,19 @@ The release procedure that produces these entries is documented in
 - **A HiGHS "optimal" point holding NaN is treated as an engine error.** The nonconvex
   pump fixed a binary at such a value and `Model.solve` raised
   `ValueError: ... contains NaN`; it now falls back to the Rust engine.
+- **Recentring folds constants exactly (#2740).** A model with a variable far from the
+  origin was rebuilt with constants rounded in binary64, which near `2**28` could move a
+  row past its feasible point and certify `infeasible`. Folded numbers are now exact and
+  rounded once; if that rounding moves a row or a multiplied term by more than 1e-8,
+  the model is solved without recentring.
+- **Native MILP presolve no longer cuts the optimum through an equation (#2756).** The
+  earlier fix relaxed an inequality by the rounding of a doubleton substitution but left
+  an equation exact. An equation is now relaxed too, once that rounding could move a
+  bound derived from it by more than 1e-9.
+- **The HiGHS MILP route no longer certifies `infeasible` on equations with near-integral
+  coefficients.** HiGHS labels some feasible models of this kind infeasible (for example
+  `2 x + (4 + 2**-30) y = 8192 + 2**-19`, exact at `(0, 2048)`), with presolve on and
+  off. The label is now declined and, by default, the Rust engine solves the model.
 - **A symbolic `discopt.np.expm1` keeps its digits near zero (#2780).** It was built as
   `exp(x) - 1`, which rounds `exp(x)` near 1 before subtracting, so a row that rescales
   the difference could accept an infeasible point and certify it. `expm1` is now an
@@ -38,6 +51,14 @@ The release procedure that produces these entries is documented in
   declared model.
 - **The Rust evaluator's `sigmoid` no longer returns 0 for arguments below about -37
   (#2780).** The AD tape was already accurate there.
+
+- **More time no longer buys a worse answer on `heatexch_gen2` (#2566).** The root pump
+  could run to the deadline even when the solve already held a feasible point, so integer
+  local search and the tree never ran. Once a point is held it now gets a quarter of the
+  time left, at least 2 s (`DISCOPT_ROOT_PUMP_IMPROVER_SHARE`, default on, `=0` opts
+  out). At 10 s `heatexch_gen2` returns 750019 instead of 1032993, and `heatexch_spec3`,
+  `deb6` and `var_con10` also find better points; bounds are unaffected.
+  `DISCOPT_HEUR_ENTRY_SHARE` is retired.
 
 ### Retracted
 

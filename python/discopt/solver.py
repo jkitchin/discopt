@@ -81,8 +81,8 @@ from discopt.solver_tuning import ROLE1_DEADLINE as _ROLE1_DEADLINE_VAR
 from discopt.solver_tuning import _env_flag
 from discopt.solver_tuning import current as _tuning
 from discopt.solver_tuning import enter_scope as _enter_tuning_scope
-from discopt.solver_tuning import heuristic_entry_share as _heuristic_entry_share
 from discopt.solver_tuning import reset_current as _reset_tuning
+from discopt.solver_tuning import root_pump_share as _root_pump_share
 from discopt.solver_tuning import saturate_role2 as _role2_saturate
 from discopt.solver_tuning import set_current as _set_tuning
 from discopt.solver_tuning import subsolve_wall_seconds as _subsolve_wall_seconds
@@ -17686,7 +17686,27 @@ def _role2_budget(seconds):
     return _role1_remaining()
 
 
-def _finder_stage_deadline(outer_deadline: float) -> float:
+def _holds_presolve_point(model: Model) -> bool:
+    """Whether ``Model.solve`` already holds a verified point of ``model`` (#2566).
+
+    The early primal seed (#2471) and the heuristics-first point (#2469) are kept off
+    the Python tree on purpose, so that they do not demote its finders, and are
+    adopted when the search ends with nothing better. ``tree.incumbent()`` is
+    therefore ``None`` in a solve that already has a point to return. A nested solve
+    of another model does not hold the outer solve's point.
+    """
+    from discopt._early_primal import current_seed
+
+    seed = current_seed()
+    if seed is not None and tuple(v.name for v in model._variables) == seed.names:
+        return True
+    first = _HEUR_FIRST_SEED.get()
+    return first is not None and first[0] is model
+
+
+def _finder_stage_deadline(
+    outer_deadline: float, has_incumbent: bool = False, min_grant: float = 0.0
+) -> float:
     """Bound a finder-role primal-heuristic STAGE to a share of what is left (#1153).
 
     ``outer_deadline`` is the role-1 deadline the stage would otherwise inherit.
@@ -17700,16 +17720,24 @@ def _finder_stage_deadline(outer_deadline: float) -> float:
     moment, and the total is never bounded (measured: per-call grants fell
     3.0 s -> 1.75 s while total stage wall did not move, 7.08 s -> 7.47 s).
 
-    Returns ``outer_deadline`` unchanged when the share is 1.0 (flag off), so the
-    legacy path is byte-identical.
+    ``has_incumbent`` (#2566): the stage is exempt from the improver contingent
+    because securing a FIRST incumbent comes before everything else. When the solve
+    already holds one, the stage can only improve it, so that reason is gone and the
+    share applies; without one the stage keeps the whole remaining budget. See
+    ``SolverTuning.root_pump_improver_share``. ``min_grant`` (seconds) is the least the
+    share may leave: at ``time_limit=5`` a bare quarter is under a second, which one
+    pump NLP cannot finish in, and measured as a loss.
+
+    Returns ``outer_deadline`` unchanged when the share is 1.0, and under
+    ``deterministic``, where no share of a wall clock may decide how much work runs.
     """
-    share = _heuristic_entry_share()
-    if share >= 1.0:
+    share = _root_pump_share(has_incumbent)
+    if share >= 1.0 or _tuning().deterministic:
         return float(outer_deadline)
     now = time.perf_counter()
     return min(
         float(outer_deadline),
-        now + max(_DEADLINE_NODE_FLOOR_S, share * (float(outer_deadline) - now)),
+        now + max(_DEADLINE_NODE_FLOOR_S, min_grant, share * (float(outer_deadline) - now)),
     )
 
 
@@ -21906,6 +21934,8 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     # #2723: from ``solve_model``'s entry, so its set-up above is charged too.
     _solve_t0 = time.perf_counter() if _solve_entry_t0 is None else _solve_entry_t0
+    # #2566: read before any reformulation rebinds ``model``.
+    _held_point = _holds_presolve_point(model)
     _ROUTE_SETUP.seconds = 0.0
 
     def _remaining_budget() -> float:
@@ -28181,35 +28211,10 @@ def solve_model(
         _remaining = _deadline - time.perf_counter()
         # No budget left to absorb even one typical (already-compiled) solve.
         #
-        # #1153: "absorb" meant 100 % of what is left, so a heuristic costing the
-        # whole remainder was still admitted — and crossing that threshold then
-        # costs more than the budget increment that unlocked it. Measured on
-        # heatexch_gen2 (3 reps, zero spread): at 5 s the feasibility pump is
-        # refused here and the tree explores 7 nodes; at 10 s it is admitted, its
-        # sub-NLPs spend 6.4 s of the 10 s budget, return NO incumbent, and the
-        # tree explores 3. Dividing by the admitted share turns "does it fit at
-        # all?" into "does it fit the way an optional stage should?".
-        #
-        # Bounding the stage's own CLOCK instead was tried first, MEASURED INERT,
-        # and removed: the pump's sub-NLPs overrun their own ``max_wall_time``
-        # grant (3.27 s against 3.0 s) and the pump polls its deadline only
-        # between rounds, so a share-sized deadline never binds on round one —
-        # heatexch_gen2 at 10 s stayed at 3 nodes in both arms. Its one apparent
-        # gain (an incumbent at 20 s) was later shown to be the legacy arm's own
-        # bimodality, so it bought nothing and is gone. Entry is the lever.
-        #
-        # The share is 1.0 (this exact rule, byte-identical) with the flag off.
-        # #1153 applies the share ONLY to a finder-role caller. This gate is
-        # shared by 13 root-heuristic entries, several of them improver-role
-        # (the enumerate/integer_box_search/node-diving sites, which already
-        # answer to ``_improver_allowed``'s success-weighted, node-proportional
-        # contingent). Dividing here unconditionally double-gated those — their
-        # own contingent AND a 4x-stricter entry test — which is the shape of the
-        # three lost incumbents in the §6.6 panel.
-        # #1153: this flag CAPS a finder stage's clock (``_heur_stage_deadline``)
-        # rather than refusing its entry. Refusing was measured and rejected: it
-        # costs nvs05 its incumbent outright (1269.7 -> none) and degrades tspn12,
-        # because a productive pump never runs. So the entry rule stays legacy.
+        # #1153/#2566: ``_heur_stage_deadline`` CAPS the stage's clock (when a point
+        # is already held) rather than refusing its entry. Refusing was measured and
+        # rejected: it costs nvs05 its incumbent outright (1269.7 -> none) and degrades
+        # tspn12, because a productive pump never runs. So the entry rule stays legacy.
         if _remaining <= max(_DEADLINE_NODE_FLOOR_S, _worst_heur_nlp_cost()):
             return False
         # First-time compile risk: an uninterruptible XLA compile can dwarf the
@@ -28237,7 +28242,15 @@ def solve_model(
         degrades tspn12, because a productive pump never runs. A productive pump
         usually succeeds early, so bounding its clock keeps the win.
         """
-        return _finder_stage_deadline(_deadline)
+        return _finder_stage_deadline(
+            _deadline,
+            tree.incumbent() is not None or _held_point,
+            # The 2.0 s seed on purpose, not ``_worst_heur_nlp_cost()``, the running max
+            # the entry gate uses. One expensive NLP would hand the stage most of what
+            # is left, and a cheap one would shrink the floor below a pump NLP. Measured
+            # in docs/dev/budget-monotonicity-1153.md section 6.9.
+            min_grant=_heur_nlp_cost["default"],
+        )
 
     def _hess_compile_refuses(_ev) -> bool:
         """#966 (``DISCOPT_HESS_COMPILE_GATE``, default OFF): whether a NONCONVEX
@@ -39329,11 +39342,9 @@ def _solve_nlp_bb(
                             max_rounds=5,
                             backend=_resolve_heuristic_backend(nlp_solver),
                             evaluator=evaluator,
-                            # #1153: same class as the ``solve_model`` finder
-                            # stage — this pump was handed the whole SOLVE
-                            # deadline, so what it costs was set by the caller's
-                            # time_limit rather than by the stage.
-                            deadline=_finder_stage_deadline(t_start + time_limit),
+                            # Runs only while no point is held, so the stage cap
+                            # (``_finder_stage_deadline``, #2566) does not apply.
+                            deadline=t_start + time_limit,
                         )
                         if fp_sol is not None:
                             fp_obj = float(evaluator.evaluate_objective(fp_sol))
