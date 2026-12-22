@@ -33,6 +33,7 @@ use crate::lp::crossover::LpView;
 use crate::lp::cut_select::select_cuts;
 use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
 use crate::lp::mir::separate_mir;
+use crate::lp::roundoff::{add_prod_err, finite_reach, two_prod, two_sum, NEGLIGIBLE};
 use crate::lp::simplex::refine::ns_safe_bound_csc;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
@@ -389,21 +390,6 @@ impl ConvexRow {
         }
         Some(LinCut { cols, coeffs, rhs })
     }
-}
-
-/// `(p, e)` with `p = fl(a·b)` and `a·b = p + e` exactly (FMA).
-#[inline]
-fn two_prod(a: f64, b: f64) -> (f64, f64) {
-    let p = a * b;
-    (p, a.mul_add(b, -p))
-}
-
-/// `(s, e)` with `s = fl(a+b)` and `a+b = s + e` exactly (Knuth TwoSum).
-#[inline]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let bb = s - a;
-    (s, (a - (s - bb)) + (b - bb))
 }
 
 /// The intercept `h(ŝ) = f(a*) − ŝ·a*` of the supporting line of slope `ŝ` to
@@ -916,7 +902,7 @@ impl ConvexKernelSpec {
             }
             let mut added_cuts = 0usize;
             for gc in &selected {
-                if let Some(lin) = substitute_slacks(gc, &rows, self.n) {
+                if let Some(lin) = substitute_slacks(gc, &rows, self.n, lo, hi) {
                     rows.push(AsmRow {
                         cols: lin.cols,
                         coeffs: lin.coeffs,
@@ -983,7 +969,20 @@ fn extend_basis(mut basis: Basis, n_total: usize) -> Basis {
 /// row is empty or non-finite. Sound: `s_r = b_r − A_r·x` is an identity on the
 /// feasible region, so the substituted structural cut holds for every
 /// integer-feasible `x` the original cut was valid for.
-fn substitute_slacks(gc: &GomoryCut, rows: &[AsmRow], n_struct: usize) -> Option<LinRow> {
+///
+/// `lo`/`hi` is the structural box the cut is used in. The substitution cancels: with
+/// row entries near `1e10` the coefficients and the right-hand side round by `1e-6` of
+/// the cut's own scale, which excluded a feasible point. Once that error can exceed
+/// [`NEGLIGIBLE`] over the box, the right-hand side is relaxed by its bound. On a column
+/// with no finite bound a coefficient's error has no bound over the box either, so the
+/// cut is dropped once that coefficient is off by more than [`NEGLIGIBLE`].
+fn substitute_slacks(
+    gc: &GomoryCut,
+    rows: &[AsmRow],
+    n_struct: usize,
+    lo: &[f64],
+    hi: &[f64],
+) -> Option<LinRow> {
     use std::collections::BTreeMap;
     let mut acc: BTreeMap<usize, f64> = BTreeMap::new();
     // Structural part (≥ form).
@@ -993,6 +992,10 @@ fn substitute_slacks(gc: &GomoryCut, rows: &[AsmRow], n_struct: usize) -> Option
         }
     }
     let mut rhs_ge = gc.rhs;
+    // Magnitude of everything summed, over the box, and the number of sums.
+    let (mut mag, mut n_sub) = (gc.rhs.abs(), 0usize);
+    // Rounding committed so far in the coefficient of each open column.
+    let mut open_err: BTreeMap<usize, f64> = BTreeMap::new();
     // Slack part: column n_struct + r corresponds to rows[r].
     for (r, row) in rows.iter().enumerate() {
         let cs = gc.coeffs.get(n_struct + r).copied().unwrap_or(0.0);
@@ -1000,8 +1003,29 @@ fn substitute_slacks(gc: &GomoryCut, rows: &[AsmRow], n_struct: usize) -> Option
             continue;
         }
         rhs_ge -= cs * row.rhs;
+        mag += (cs * row.rhs).abs();
+        n_sub += 1;
         for (c, v) in row.cols.iter().zip(row.coeffs.iter()) {
-            *acc.entry(*c).or_insert(0.0) -= cs * v;
+            let e = add_prod_err(acc.entry(*c).or_insert(0.0), -cs, *v);
+            match finite_reach(lo[*c], hi[*c]) {
+                Some(reach) => mag += (cs * v).abs() * reach,
+                None => *open_err.entry(*c).or_insert(0.0) += e,
+            }
+        }
+    }
+    if open_err.values().any(|&e| e > NEGLIGIBLE) {
+        crate::profile::incr(crate::profile::Ctr::KernelSubstRoundingDropped);
+        return None;
+    }
+    if n_sub > 0 {
+        // The structural terms enter each coefficient's sum too.
+        for (j, &v) in gc.coeffs.iter().take(n_struct).enumerate() {
+            mag += v.abs() * finite_reach(lo[j], hi[j]).unwrap_or(0.0);
+        }
+        let err = f64::EPSILON * (n_sub + 2) as f64 * mag;
+        if err > NEGLIGIBLE {
+            crate::profile::incr(crate::profile::Ctr::KernelSubstRoundingRelaxed);
+            rhs_ge -= err;
         }
     }
     // acc·x ≥ rhs_ge  →  (−acc)·x ≤ −rhs_ge.
@@ -2304,7 +2328,9 @@ impl W0WarmLp {
             }
             let mut added_cuts = 0usize;
             for gc in &selected {
-                if let Some(lin) = substitute_slacks(gc, &self.rows, self.n) {
+                if let Some(lin) =
+                    substitute_slacks(gc, &self.rows, self.n, &l[..self.n], &u[..self.n])
+                {
                     self.b.push(lin.rhs);
                     self.rows.push(AsmRow {
                         cols: lin.cols,
@@ -2505,6 +2531,7 @@ impl ConvexKernelSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lp::roundoff::Sum;
     /// A finite box wide enough for every hand-built test row (#2687).
     const WIDE_LB: [f64; 16] = [-1e6; 16];
     const WIDE_UB: [f64; 16] = [1e6; 16];
@@ -2530,6 +2557,109 @@ mod tests {
             eq_rows: vec![],
             nl_rows: vec![],
         }
+    }
+
+    /// On a column with no finite bound a coefficient's rounding has no bound, so the cut
+    /// is dropped. It is kept when the arithmetic is exact, or the column is bounded.
+    #[test]
+    fn substituting_slacks_drops_a_cut_that_rounds_on_an_open_column() {
+        let cut = GomoryCut {
+            coeffs: vec![0.1, 0.5, 0.7],
+            rhs: 0.3,
+        };
+        let sub = |v: f64, hi: f64| {
+            let row = AsmRow {
+                cols: vec![0, 1],
+                coeffs: vec![v, 2.0],
+                rhs: 1.0,
+                is_eq: false,
+            };
+            substitute_slacks(&cut, &[row], 2, &[0.0, 0.0], &[hi, 1.0])
+        };
+        assert!(sub(1e7 / 3.0, 1e20).is_none(), "rounded, open");
+        assert!(sub(1e7 / 3.0, 10.0).is_some(), "rounded, bounded");
+        assert!(sub(3.0, 1e20).is_some(), "negligible rounding, open");
+        let exact = GomoryCut {
+            coeffs: vec![1.0, 1.0, 2.0],
+            rhs: 1.0,
+        };
+        let row = AsmRow {
+            cols: vec![0, 1],
+            coeffs: vec![1e9, 2.0],
+            rhs: 1.0,
+            is_eq: false,
+        };
+        assert!(
+            substitute_slacks(&exact, &[row], 2, &[0.0; 2], &[1e20, 1.0]).is_some(),
+            "exact, open"
+        );
+    }
+
+    /// Rewriting a cut from slacks to variables must not tighten it at any point, also
+    /// when the row entries are so large that the rewritten coefficients round.
+    #[test]
+    fn substituting_slacks_never_tightens_a_cut_that_rounds() {
+        // Column `j` of row `r`, and a multiplier, with full mantissas; deterministic.
+        let frac = |k: usize| (k as f64 * 0.618_033_988_749_894_9).fract();
+        let (ns, nr) = (12usize, 3usize);
+        let mut plain_is_tighter = 0;
+        for t in 0..400usize {
+            let a = |r: usize, j: usize| 1e5 * (1.0 + frac(t * 37 + r * 13 + j));
+            let x: Vec<f64> = (0..ns)
+                .map(|j| (1.0 + frac(t * 5 + j)) * if j % 2 == 0 { 1e5 } else { -1e5 })
+                .collect();
+            let lo: Vec<f64> = x.iter().map(|v| v - 10.0).collect();
+            let hi: Vec<f64> = x.iter().map(|v| v + 10.0).collect();
+            let b: Vec<f64> = (0..nr).map(|r| 1e3 * frac(t + r * 7)).collect();
+            let mut coeffs: Vec<f64> = (0..ns).map(|j| frac(t * 3 + j)).collect();
+            coeffs.extend((0..nr).map(|r| 0.1 + frac(t * 11 + r)));
+            let cut = GomoryCut { coeffs, rhs: 0.3 };
+            let rows: Vec<AsmRow> = (0..nr)
+                .map(|r| AsmRow {
+                    cols: (0..ns).collect(),
+                    coeffs: (0..ns).map(|j| a(r, j)).collect(),
+                    rhs: b[r],
+                    is_eq: false,
+                })
+                .collect();
+            let lin = substitute_slacks(&cut, &rows, ns, &lo, &hi).expect("kept");
+            assert_eq!(lin.cols, (0..ns).collect::<Vec<_>>());
+            let out_coeffs: Vec<f64> = lin.coeffs.iter().map(|v| -v).collect();
+            let out_rhs = -lin.rhs;
+            // `coeffs . (x, s) - rhs` with `s_r = b_r - a_r x`, without rounding.
+            let mut orig = Sum::new(-cut.rhs);
+            for j in 0..ns {
+                orig.add_prod(cut.coeffs[j], x[j]);
+            }
+            for r in 0..nr {
+                let cs = cut.coeffs[ns + r];
+                orig.add_prod(cs, b[r]);
+                for (j, xj) in x.iter().enumerate() {
+                    let (p, e) = two_prod(cs, a(r, j));
+                    orig.add_prod(-p, *xj);
+                    orig.add_prod(-e, *xj);
+                }
+            }
+            // The rewritten cut may only be slacker at `x`.
+            let slacker = |rhs: f64| {
+                let mut new = Sum::new(-rhs);
+                for (c, v) in out_coeffs.iter().zip(&x) {
+                    new.add_prod(*c, *v);
+                }
+                new.hi - orig.hi
+            };
+            assert!(slacker(out_rhs) >= -NEGLIGIBLE, "{t}: {}", slacker(out_rhs));
+            // The same cut with the plainly computed side, which the relaxation replaced.
+            let mut plain = cut.rhs;
+            for r in 0..nr {
+                plain -= cut.coeffs[ns + r] * b[r];
+            }
+            plain_is_tighter += usize::from(slacker(plain) < -1e-7);
+        }
+        assert!(
+            plain_is_tighter >= 100,
+            "only {plain_is_tighter} rows round"
+        );
     }
 
     #[test]

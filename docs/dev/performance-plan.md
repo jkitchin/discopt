@@ -27547,12 +27547,91 @@ Rust engine is still two points behind in 12 solves, which is within what two re
 the same arm vary by (HiGHS: 6, then 8). HiGHS stays the default where installed until a
 larger panel separates them.
 
-## 202. Dantzig-Wolfe reformulation and branch-price-and-cut (#2793)
+## 202. #2700: the Rust MILP route on current `main`; the factorization carry; what neos-911970 is not (2026-12-22)
+
+#2700 asked for the Rust MILP route at geomean wall R/H <= 1.04 against HiGHS on MIPLIB-38
+with R certified >= H and 0 incorrect. It was closed by the owner on 2026-12-22 with the
+certification half recorded as a known miss (neos-911970). PR #2714, the first round of
+this work, merged on 2026-12-20 and was reverted the same day (#2717: 9 fast-lane tests
+failed). So `main` carries none of it, and this section is the record on `main`.
+
+All panels: `lp_milp_panel.py run --rounds 1 --time-limit 20 --load-gate 2.0` on a
+row-permuted MIPLIB-38 manifest (3 row orders x 38 = 114 rows), 4 cores, highspy 1.16.1,
+`perm_ana2`-style pooling over rows timed in every arm (bootstrap CI over instances).
+
+### 202.1 `main` alone is at par
+
+`main` at `6db67dd`, arms R,H: 0 incorrect of 228; certified R 102 / H 107; wall R/H 0.917
+(48 timed rows, CI 0.756-1.116; 66 rows over the load gate). The reverted branch, same
+manifest: R/H 1.002 (89 rows, CI 0.869-1.162), certified 102 / 107. The speed half of
+the bar holds on `main` without the branch.
+
+### 202.2 What was ported, and what was not
+
+- **`DISCOPT_HIGHS_LP_LU_CARRY`, graduated default ON.** The factorization an optimal
+  solve ended on rides on its returned basis (`DseWeights::lu`, `CarriedLu`), next to
+  the DSE weights `main` already carries, and the search's next solve from that basis
+  reuses it on an exact basis-matrix match instead of factorizing. Panel R / R+carry / H:
+  0 incorrect of 342, certified 101 OFF vs 102 ON, wall ON/OFF 0.993 (79 rows, CI
+  0.953-1.035). With the dive reset on (202.3): 0.984 (CI 0.923-1.048), 102 vs 103.
+- **The strong-branching iterate restore was not ported.** On `main` a probe's start
+  basis already carries its DSE weights, so the restore's weight half never fired (0
+  restores in its own test), and its factorization half is what the carry does.
+- **`DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` stays OFF.** On `main` ON is harmful: wall
+  OFF/ON 0.923 (77 rows, CI 0.867-0.975), certified 101 OFF vs 102 ON. The branch's
+  neutral 0.999 relied on the strong-branching restore keeping the extra probes cheap.
+- Also ported: an O(1) pre-check before presolve's domination scans, and the search keeps
+  a node's own LP basis when it re-evaluates the node.
+- Not ported, each measured neutral or harmful on the branch: `DISCOPT_HIGHS_NODE_OBJLIM`
+  (node LPs stop at the cutoff; wall 1.034, CI 0.995-1.074; `main` also has its own
+  `objective_bound` exit), `DISCOPT_HIGHS_ROOT_CUT_AGING`,
+  `DISCOPT_HIGHS_RESTART_UNREDUCED`, `DISCOPT_HIGHS_RESTART_ROUNDS_ALL`,
+  `DISCOPT_HIGHS_RESTART_LP_CUTS` (wall 1.070, CI 1.014-1.132 with the objective limit).
+
+### 202.3 neos-911970: hypotheses falsified (binding)
+
+HiGHS certifies all three row orders in 7.8-11.1 s; no Rust arm certifies any in 20 s.
+neos-3118745-obra is the other gap row, and HiGHS itself needs 16.5-18.8 s of 20 there.
+Measured on the instance and on a lab copy of its restarted model (4 row orders):
+
+- **LP engine speed: not the gap.** The lab LP relaxation solved cold: HiGHS 904
+  iterations in ~20 ms, Rust 994 pivots in 24 ms. Node LPs cost more per iteration
+  (78 vs 60 us) only because they are larger: 414 vs 326 rows.
+- **Root cut aging: not the source of the extra rows.** The aging rule is HiGHS's
+  `performAging(true)`; its one structural difference (a later cut referencing an
+  earlier cut's slack pinning that row) fired on 0 of 183 aged-out cuts.
+- **Cut selection: same code, different input.** Candidates per round are at parity
+  (40 rounds: tableau 1,799 vs 1,776, path 1,079 vs 886), and `pool.rs` `separate`
+  matches `HighsCutPool::separate` line by line, yet the pool keeps 88 vs 51 cuts in 10
+  rounds. Round 1 holds `x174 + 3 x219 + x273 <= x711` (violation 2.5, score 0.395;
+  verified valid, max of lhs - x711 over the model is 0), which HiGHS's round 1 lacks
+  (best 0.118); `bestObservedScore` only grows, so the threshold shifts for every later
+  round. Path dependence from the root vertex, not a port defect.
+- **Root RENS on the pre-cut point: falsified.** Passing the first root LP point instead
+  of the last gave identical node counts on all four orders. The root incumbent (HiGHS
+  55.64, ours 55.4-58.2 across orders) depends on which vertex of the degenerate root LP
+  each engine lands on.
+- **Restarts.** The lab compared HiGHS with a root restart against ours without one (an
+  unreduced presolve skips the wrapper); armed (`DISCOPT_HIGHS_RESTART_UNREDUCED`) ours
+  still does not fire (0 inactive integers). The real instance's restarts were armed
+  all along. The in-tree restart (`checkRestart`) is ported and never fires in 20 s;
+  HiGHS certifies orders p1 and p3 without one.
+- **Sub-MIPs and nested sub-MIPs: not the gap.** The `SubMip` profile phase counts
+  nested calls twice; top-level sub-MIP time is 3.2 s over 4 calls vs HiGHS 3.3 s over 57.
+  Disabling nested sub-MIPs made the lab slower (22.7 -> 39.5 s).
+- **Node objective limit, root-cut aging, and aging with search separation**: each
+  certified 0-2 of 7 orders at 20 s; aging plus `DISCOPT_HIGHS_SEARCH_SEPA` certified
+  0/7 with lower bounds (52.1-54.7).
+
+What would change this: fewer node-LP rows at the same root bound, or a root vertex that
+yields a better RENS neighbourhood. Neither is a faithful-port fix; both are new work.
+
+## 203. Dantzig-Wolfe reformulation and branch-price-and-cut (#2793)
 
 Four cores, `highspy` and SCIP installed, 2026-12-22. Scripts:
 `discopt_benchmarks/scripts/dw_{entry_detect,entry_gap,classical_panel,auto_panel}.py`.
 
-### 202.1 Entry experiment
+### 203.1 Entry experiment
 
 **Detection.** Best structure with at least 2 blocks and at most 20% coupling rows.
 
@@ -27590,9 +27669,9 @@ near 5e5 (QPLIB_3662: -1.2e10 against 5.6e5, and 9.9e4 with Dantzig-Wolfe).
 **Decision.** The kill criterion needs under 2% detected *and* under 10% closed. Detection is
 above 2% everywhere, so it does not fire. The gap figures still say that the gain is
 concentrated: large on a few instances (neos-3381206-awhea 100%, graph20-20-1rand 94%, gkocis
-99%, much of QPLIB), zero on the median MINLPLib and MIPLIB one. That is the case for an opt-in route, and 202.4 agrees.
+99%, much of QPLIB), zero on the median MINLPLib and MIPLIB one. That is the case for an opt-in route, and 203.4 agrees.
 
-### 202.2 Stabilization
+### 203.2 Stabilization
 
 Root only, 24 classical instances, geometric mean of pricing rounds:
 
@@ -27614,7 +27693,7 @@ the default: about 10% dearer on easy roots, up to twice as cheap on hard ones.
 The first Wentges version let `alpha` climb to 0.99 and spent 5022 rounds on gapc0, 4724 of them
 mis-prices. `alpha` is now capped at its start value and backs off after a mis-price.
 
-### 202.3 Classical test set
+### 203.3 Classical test set
 
 Four instances per family, 15 s, two repetitions, arms rotated, one process per solve. A
 one-core detection sweep ran beside it (load 2.9 to 3.9 on four cores). Counts are solves
@@ -27655,7 +27734,7 @@ of the standard deviation between repetitions. 144 solves, 0 contradictions betw
   15 and first 16 to 21 nodes; full-size ones are out of reach (elementary labelling only).
 - GCG was not run: only plain SCIP was available.
 
-### 202.4 `DISCOPT_DW_AUTO` panel
+### 203.4 `DISCOPT_DW_AUTO` panel
 
 All 74 in-repo `minlplib_nl` instances with `decomposition="auto"`, 8 s, both arms back to back.
 72 solved in both arms (two end in the same Generalized Benders refusal in both). 0 incorrect,
@@ -27663,7 +27742,7 @@ all incumbents pass `verify_point`, no objective drift. The solve differs on 7: 
 certificate, **cvxnonsep_psig40r loses one** (0.8 s to certified without the flag). Total wall
 200 -> 228 s. Sound but not helpful, so the flag stays off as a documented opt-out.
 
-### 202.5 A wrong certificate in the native MILP engine
+### 203.5 A wrong certificate in the native MILP engine
 
 Fuzzing blocks whose large terms cancel found a wrong Dantzig-Wolfe certificate (1 of 240), and
 the fault was the pricing engine: `min -1.9x + 8y - 7z`, `4000000002x - 4000000003y + 4z <= 2`,
@@ -27673,7 +27752,7 @@ move and was fixed at 1. The worst-case range now keeps every row. After the fix
 3 to 6 variable MILPs of this kind against exact enumeration, 0 wrong; 240 Dantzig-Wolfe solves, the
 failing one included, 0 wrong.
 
-### 202.6 What is left
+### 203.6 What is left
 
 Dynamic ng-route relaxation and bucket graphs for routing at scale, cheaper lot-sizing pricing
 (a dynamic program instead of a MILP), and a cost model for the advisor.
