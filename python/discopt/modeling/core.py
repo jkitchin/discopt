@@ -7342,6 +7342,7 @@ def _adopt_verified_incumbent(
     whether the point was installed. ``declared`` is passed to the judge.
     """
     import logging as _logging
+    import time as _time
 
     from discopt.solvers._gap import bound_inversion_tolerance as _ci_inv_tol_fn
     from discopt.solvers._gap import reported_gap as _ci_gap_fn
@@ -7402,9 +7403,16 @@ def _adopt_verified_incumbent(
         return _ci_ref - _s * value > _ci_inv_tol_fn(_ci_ref, _s * value)
 
     if _ci_claim and _ci_crosses(float(obj)):
+        _ci_t0 = _time.perf_counter()
         verdict, x, moved_obj = _judge_contradiction(
             model, x, _ci_crosses, infeasible=result.status == "infeasible", declared=declared
         )
+        # Reported, never read back: the judge has no clock of its own.
+        _ci_stats = dict(result.solver_stats or {})
+        _ci_stats["certificate/judge_seconds"] = (
+            float(_ci_stats.get("certificate/judge_seconds", 0.0)) + _time.perf_counter() - _ci_t0
+        )
+        result.solver_stats = _ci_stats
         if verdict == "tolerance":
             _ci_log.warning(
                 "%s %.12g: %s, but only within the feasibility tolerance, which does not "

@@ -83,6 +83,7 @@ def _assert_withdrawn(r, verdict):
     assert r.status == "feasible" and not r.gap_certified
     assert r.bound is None and not r.bound_valid and r.gap is None
     assert r.solver_stats[f"certificate/{verdict}_by_point"] == 1.0
+    assert r.solver_stats["certificate/judge_seconds"] > 0.0
 
 
 def _tolerance_model():
@@ -101,6 +102,7 @@ def test_a_crossing_bought_by_the_row_tolerance_keeps_the_certificate(caplog):
         assert _adopt(m, r, 0.99991) is False
     assert "only within the feasibility tolerance" in caplog.text
     assert r.objective == 1.0 and r.bound == 1.0 and r.gap_certified and r.status == "optimal"
+    assert r.solver_stats["certificate/judge_seconds"] > 0.0
 
 
 def test_a_wrong_bound_is_refuted_at_the_repaired_point():
