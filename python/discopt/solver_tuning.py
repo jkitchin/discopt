@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import math
 import os
+import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
 from typing import Mapping, Optional, Union
@@ -3000,6 +3002,41 @@ def reset_current(token) -> None:
 #: concurrent solves never read each other's wall (see the note at its use in
 #: ``solver.py``). ``perf_counter``, not ``monotonic``.
 ROLE1_DEADLINE: ContextVar[Optional[float]] = ContextVar("_ROLE1_DEADLINE", default=None)
+
+
+#: The heuristics-first phase's per-completion wall cap (#2770), or ``None``.
+#: ``solver._heur_first_try`` runs each phase heuristic with ``deterministic=True``
+#: and its own deadline published as :data:`ROLE1_DEADLINE`, so every sub-NLP's own
+#: ``max_wall_time`` is swapped for what is left of the heuristic (#2120, #2491). A
+#: heuristic that completes many assignments, one sub-NLP each (the LP feasibility
+#: pump), then spends its whole share on the first one that cannot be completed. Set
+#: only by the phase (``DISCOPT_HEUR_FIRST_COMPLETION_CAP``), and read only through
+#: :func:`phase_completion_deadline`, so a solve under ``deterministic`` never sees it.
+PHASE_COMPLETION_CAP: ContextVar[Optional[float]] = ContextVar(
+    "_PHASE_COMPLETION_CAP", default=None
+)
+
+
+@contextmanager
+def phase_completion_deadline(cap: Optional[float]):
+    """Narrow :data:`ROLE1_DEADLINE` to ``now + min(cap, PHASE_COMPLETION_CAP)`` for one
+    completion sub-NLP, when the heuristics-first phase set a cap (#2770). Never widens
+    it; a no-op outside the phase, so a solve under ``deterministic`` keeps #2120's
+    contract. ``cap`` is the call site's own per-completion cap (``None``: none)."""
+    phase = PHASE_COMPLETION_CAP.get()
+    if phase is None:
+        yield
+        return
+    c = phase if cap is None else min(float(cap), phase)
+    until = time.perf_counter() + max(0.0, c)
+    outer = ROLE1_DEADLINE.get()
+    if outer is not None and outer < until:
+        until = outer
+    tok = ROLE1_DEADLINE.set(until)
+    try:
+        yield
+    finally:
+        ROLE1_DEADLINE.reset(tok)
 
 
 def deterministic_active() -> bool:

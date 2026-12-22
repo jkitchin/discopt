@@ -1241,6 +1241,20 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "self._not_before = time.perf_counter() + float(after_s)",
         "contract",
     ),
+    # #2770: ``solver_tuning.phase_completion_deadline`` -- inside the heuristics-first
+    # phase, each LP-pump completion sub-NLP stops at the pump's own per-completion cap
+    # (``_SUBNLP_MAX_S``, at most ``_HEUR_FIRST_COMPLETION_CAP_S``), which the phase's
+    # ``deterministic=True`` call had swapped for the heuristic's whole remainder
+    # (#2120). It narrows ``ROLE1_DEADLINE`` and never widens it. The same contract as
+    # the phase heuristic's own ``h_deadline`` above, one level down: a slice of the
+    # phase's slot (a fixed fraction of the caller's ``time_limit``), and only the phase
+    # sets it, which is not armed under the solve's ``deterministic``, so a
+    # deterministic solve keeps #2120's contract.
+    (
+        "solver_tuning.py",
+        "until = time.perf_counter() + max(0.0, c)",
+        "contract",
+    ),
     # #2441 item 3: the nonconvex pump's in-solve entry stops at the caller's slice
     # (``_fp_budget`` in the native seed, ``_role2_budget``-wrapped at its origin;
     # under ``deterministic`` that is the root's remaining time, not ``None``, and
