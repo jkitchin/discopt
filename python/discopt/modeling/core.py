@@ -12102,15 +12102,13 @@ class Model:
             import numpy as _np
 
             from discopt._relax.primal_heuristics import FALSE_PRIMAL_ATOL
-            from discopt.validation.domains import DomainCheck, domain_check
+            from discopt.validation.domains import DomainCheck, domain_check, domain_roots
 
             if evaluator is not None and declared is not None:
                 _check, _names = domain_check(self, evaluator), [d.name for d in declared]
             elif _model_unchanged_since_entry():
-                _roots = [c.body for c in self._constraints if type(c) is Constraint]
-                if self._objective is not None:
-                    _roots.append(self._objective.expression)
-                _check, _names = DomainCheck(self, _roots), [v.name for v in self._variables]
+                _check = DomainCheck(self, domain_roots(self, self._constraints))
+                _names = [v.name for v in self._variables]
             else:
                 return
             if not _check.guards or not set(_names) <= set(res.x):

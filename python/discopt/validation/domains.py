@@ -192,19 +192,28 @@ def domain_guards(roots: list, *, by_root: bool = False) -> list[DomainGuard]:
     return out
 
 
+def domain_roots(model: Any, constraints: Any) -> list:
+    """The bodies of the plain rows in ``constraints``, and ``model``'s objective.
+
+    A pending builder row (``add_linear_constraints``) is linear, so it has no
+    domain, and reading its ``body`` would build the expression it exists to avoid.
+    """
+    from discopt.modeling.core import Constraint, builder_row_of
+
+    roots = [c.body for c in constraints if type(c) is Constraint and builder_row_of(c) is None]
+    if getattr(model, "_objective", None) is not None:
+        roots.append(model._objective.expression)
+    return roots
+
+
 def hidden_domain_rows(model: Any) -> list:
     """The guards of ``model``'s plain rows and objective, as constraints.
 
     Each holds wherever the model is defined, so adding them changes no solution.
     A disjunct's rows are left out: its domains bind only where it is selected.
     """
-    from discopt.modeling.core import Constraint
-
-    roots = [c.body for c in model._constraints if type(c) is Constraint]
-    if model._objective is not None:
-        roots.append(model._objective.expression)
     rows = []
-    for g in domain_guards(roots):
+    for g in domain_guards(domain_roots(model, model._constraints)):
         if np.isfinite(g.lo):
             rows.append(g.expr >= g.lo)
         if np.isfinite(g.hi):
@@ -264,10 +273,7 @@ def domain_check(model: Any, evaluator: Any) -> DomainCheck:
     cached = getattr(evaluator, "_domain_check", None)
     if cached is not None:
         return cached  # type: ignore[no-any-return]
-    roots = [con.body for _s, _e, con in evaluator.constraint_row_map() if hasattr(con, "body")]
-    objective = getattr(model, "_objective", None)
-    if objective is not None:
-        roots.append(objective.expression)
-    check = DomainCheck(model, roots)
+    rows = [con for _start, _stop, con in evaluator.constraint_row_map()]
+    check = DomainCheck(model, domain_roots(model, rows))
     evaluator._domain_check = check
     return check
