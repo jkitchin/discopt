@@ -49,6 +49,7 @@ def _run_scripted(monkeypatch, flag: str | None):
     def scripted_lp(root, cuts_a, cuts_b, time_limit=None):
         k = calls["lp"]
         calls["lp"] += 1
+        root.last_obj = _bound(k)
         return _bound(k), x_fixed.copy(), np.zeros(root.A_le.shape[0] + len(cuts_a)), None
 
     # One cut violated at ``x_fixed``: the pool keeps it, so every round CHOOSES a
@@ -57,6 +58,8 @@ def _run_scripted(monkeypatch, flag: str | None):
         return [(np.array([-1.0, 0.0]), -1.0)]
 
     monkeypatch.setattr(RC, "_solve_lp", scripted_lp)
+    # The published bound is the LP's dual value (#2788); a scripted LP has no dual.
+    monkeypatch.setattr(RC, "_safe_lp_bound", lambda root, *_cuts: root.last_obj)
     monkeypatch.setattr(cmir_cuts, "separate_cmir", one_cut)
     monkeypatch.setattr(cover_cuts, "separate_cover_cuts", lambda *a, **k: [])
     m = _linear_milp()

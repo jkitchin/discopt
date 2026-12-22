@@ -239,6 +239,14 @@ dual bound**, not merely a feasible value. Two guards enforce this:
   Measured cost: 2.7 ms/node median on QPLIB_8153; on a 48-instance convex panel, 0
   certificate changes and +0.3% to +5.8% nodes where it fired. The opt-out
   `DISCOPT_CONVEX_NODE_SAFE_BOUND=0` restores the unsound import, for A/B only.
+- **Cut and FBBT rounding charges are not all enclosures (issue #2788).** Outer
+  approximation, the root cuts and the Rust GMI separator relax a cut by its own rounding.
+  Four of those charges are a fixed constant times eps and the row's magnitude, not directed
+  rounding: `ROUNDOFF_OPS = 16` in GMI, `ROW_ROUNDOFF_OPS = 16` with its `nz/16` growth in
+  FBBT, the few-ulp fallback of `tangent_rounding.py`, and the unit distance it assumes on an
+  open box side. The Rust GMI separator also skips a charge below 1e-9
+  (`ROUNDOFF_CHARGE_MIN`) and leaves it to the LP feasibility tolerance. Do not cite these as
+  a rigorous enclosure.
 
 **Practical rule:** the rigorous dual-bound paths are **LP** (default for relaxable
 nonlinearity), **α-BB**, and the **spatial B&B** that branches on them; the convex-NLP

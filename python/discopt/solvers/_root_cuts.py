@@ -412,21 +412,22 @@ class _RootLP:
         # optimum of -40358.155, with the true optimum feasible for this very LP
         # (max row violation 5.7e-14). The constant is a property of the model,
         # not of the instance -- any objective with a nonzero constant is hit.
-        _fa = float(evaluator.evaluate_objective(xa))
-        _fb = float(evaluator.evaluate_objective(xb))
-        _c0a = _fa - float(ga @ xa)
-        _c0b = _fb - float(gb @ xb)
-        # Equal constants at two points is the affine check the gradient
-        # comparison alone cannot make: two sampled gradients can coincide on a
-        # nonlinear objective, and then ``c @ x + c0`` would not be the
-        # objective at all. Refuse rather than publish a bound we cannot stand
-        # behind (CLAUDE.md #3); the caller degrades to the no-cuts path.
-        if not (np.isfinite(_c0a) and np.isfinite(_c0b)) or abs(_c0a - _c0b) > 1e-9 * max(
-            1.0, abs(_c0a), abs(_c0b)
-        ):
+        #
+        # #2788: the constant is read at the ORIGIN, not as ``f(xa) - ga.xa``, which
+        # loses it to cancellation when the sampled terms are large (the convex
+        # kernel's #2697), and affinity is proved from the expression. The gradients
+        # at two sampled points can coincide on a nonlinear objective, and then
+        # ``c @ x + c0`` would not be the objective at all: refuse rather than
+        # publish a bound we cannot stand behind (CLAUDE.md #3); the caller
+        # degrades to the no-cuts path.
+        from discopt._relax.tangent_rounding import exact_affine_objective, exact_affine_rows
+
+        affine = exact_affine_objective(evaluator, model._objective_expression())
+        if affine is None:
             raise RootCutsNotApplicable(
                 "objective is not affine - root-cut LP bound would be invalid"
             )
+        _c0a = affine[1]
         self.c0 = -_c0a if negate else _c0a
         self.c0_negate = negate
 
@@ -472,7 +473,7 @@ class _RootLP:
                 np.isfinite(g0) & np.all(np.isfinite(ja), axis=1) & np.all(np.isfinite(jb), axis=1)
             )
             lin_rows = finite & np.all(np.isclose(ja, jb, atol=1e-9), axis=1)
-            del jb
+            del ja, jb
         lin_idx = np.flatnonzero(lin_rows)
         self.nl_rows = [i for i in range(m) if not lin_rows[i]]
         # #2709: every later stage is dense over the linear rows (the separators,
@@ -485,11 +486,21 @@ class _RootLP:
                 f"{len(self.nl_rows)} nonlinear rows, {self.n} columns), over the stage's "
                 f"{ROOT_CUTS_DENSE_MAX_BYTES / 2**30:.2f} GiB budget (#2709)"
             )
-        # The linear rows as one C-ordered dense block: ``a_lin @ xa`` is then the
-        # same product, on the same values, as the former ``ja[lin_rows] @ xa``.
-        a_lin = ja_csr[lin_idx].toarray() if sparse_jac is not None else ja[lin_idx]
+        # #2788: the sampled test above only nominates rows. A row is written as linear
+        # when its expression PROVES it affine, with the constant read at the origin.
+        # ``g(xa) - a.xa`` differences two numbers of the terms' magnitude: with terms
+        # of 1e10 around a side of 3, the side came back 6e-5 low and the stage
+        # published a bound of 1.0000033 on a maximum of 2. A nominated row without a
+        # proof stays in ``nl_rows``: tangents if it is an inequality, no row if it is
+        # an equality, and the LP only grows.
+        exact = exact_affine_rows(evaluator, skip=set(self.nl_rows))
+        self.nl_rows = [i for i in range(m) if i not in exact]
+        lin_idx = np.array(sorted(exact), dtype=np.intp)
+        a_lin = np.zeros((len(lin_idx), self.n))
         const = np.zeros(m)
-        const[lin_idx] = g0[lin_idx] - a_lin @ xa
+        for k, i in enumerate(lin_idx):
+            cols, vals, const[i] = exact[int(i)]
+            a_lin[k, cols] = vals
 
         a_le, b_le, a_eq, b_eq = [], [], [], []
         for k, i in enumerate(lin_idx):
@@ -510,9 +521,15 @@ class _RootLP:
         self.A_eq = np.array(a_eq) if a_eq else np.zeros((0, self.n))
         self.b_eq = np.array(b_eq) if b_eq else np.zeros(0)
         self._fbbt_separation_bounds()
+        #: Row duals (``<=`` rows, ``==`` rows) and minimize-sense objective of the last
+        #: LP that closed, for :func:`_safe_lp_bound`.
+        self.row_dual: tuple[np.ndarray, np.ndarray] | None = None
+        self.last_obj = 0.0
 
     def _fbbt_separation_bounds(self):
         """Interval FBBT over the linear rows for the separators' activity bounds."""
+        from discopt._relax._numeric import row_roundoff_slack
+
         lb = self.lb.copy()
         ub = self.ub.copy()
         rows_a = list(self.A_le) + list(self.A_eq) + list(-self.A_eq)
@@ -531,6 +548,7 @@ class _RootLP:
                     if abs(aj) <= 1e-9:
                         continue
                     rest = 0.0
+                    mag = abs(b)
                     ok = True
                     for k in nz:
                         if k == j:
@@ -541,9 +559,16 @@ class _RootLP:
                             ok = False
                             break
                         rest += ak * v
+                        mag += abs(ak * v)
                     if not ok:
                         continue
+                    # #2788: outward by the rounding of ``b - rest``. At activities of
+                    # 1e10 that is ~1e-5, and dividing by 0.03 turned a residual of
+                    # 0.03001 into ``z <= 0`` for a binary ``z`` that may be 1. The sum
+                    # is sequential, so its error grows with the number of terms.
+                    err = float(row_roundoff_slack(mag)) * max(1.0, nz.size / 16.0)
                     bound = (b - rest) / aj
+                    bound += err / aj  # up for aj > 0, down for aj < 0: both outward
                     if aj > 0:
                         if bound < ub[j] - 1e-9:
                             ub[j] = bound
@@ -579,7 +604,12 @@ class _RootLP:
         each call evaluated the constraints and the WHOLE dense ``(m, n)``
         Jacobian to read one row (#2709).
         """
-        from discopt._relax.cutting_planes import anchor_outside_proof_region, jacobian_row_reader
+        from discopt._relax.cutting_planes import (
+            anchor_outside_proof_region,
+            generate_oa_cut,
+            jacobian_row_reader,
+        )
+        from discopt._relax.tangent_rounding import tangent_slack
 
         if anchor_outside_proof_region(self.ev, x):
             # #2388 (PR #2390 review): no tangent outside the region the row's
@@ -595,11 +625,13 @@ class _RootLP:
             # #1491: an infinite/undefined slope (sqrt at 0) has no tangent.
             return None
         s = self.senses[row_idx]
-        if s == "<=":
-            return np.asarray(jrow, float).copy(), float(jrow @ x - g)
-        if s == ">=":
-            return -np.asarray(jrow, float), float(-(jrow @ x) + g)
-        return None  # nonlinear equality: model would not be convex-certified
+        if s not in ("<=", ">="):
+            return None  # nonlinear equality: model would not be convex-certified
+        # #2788: relaxed by the rounding in ``g``, ``jrow`` and the side itself.
+        slack = tangent_slack(self.ev, row_idx, x, float(g), jrow, (self.lb, self.ub))
+        if not np.isfinite(slack):
+            return None
+        return generate_oa_cut(jrow, float(g), x, sense=s, slack=slack).le_rows()[0]
 
     def nonlinear_violations(self, x, g_all=None):
         g = self.ev.evaluate_constraints(x) if g_all is None else g_all
@@ -762,6 +794,7 @@ def _solve_lp_rust(root: _RootLP, a_ub, b_ub, time_limit):
     )  # fmt: skip
     if raw.status != "optimal":
         return None
+    root.row_dual = (np.asarray(raw.y, float)[:n_le], np.asarray(raw.y, float)[n_le:])
     z = np.asarray(raw.x, float)
     is_int_std = np.concatenate([np.asarray(root.is_int, bool), np.zeros(n_le, bool)])
     basis = _RustRootBasis(
@@ -828,8 +861,56 @@ def _solve_lp(root: _RootLP, cuts_a, cuts_b, time_limit: float | None = None):
         return None, None, None, None
     sol = h.getSolution()
     x = np.array(sol.col_value, float)
-    duals = np.abs(np.array(sol.row_dual, float))[:n_le]
+    row_dual = np.array(sol.row_dual, float)
+    root.row_dual = (row_dual[:n_le], row_dual[n_le:])
+    duals = np.abs(row_dual)[:n_le]
     return _finish_root_lp(root, x, duals, h)
+
+
+def _safe_lp_bound(root: _RootLP, cuts_a, cuts_b) -> float | None:
+    """The bound the stage may publish: the last LP's dual, evaluated safely (#2788).
+
+    The LP objective is a *primal* value, met only to the engine's feasibility tolerance.
+    On the issue's model (row terms of 1e8, a 0.03 coefficient on the binary) that vertex
+    read 1.998 for an LP whose optimum is 2, i.e. an upper bound below a feasible point.
+    The Neumaier-Shcherbina value of any row dual is a valid bound whatever its accuracy,
+    so rows added after that LP simply take a zero multiplier. ``None``: nothing is proved.
+    """
+    import scipy.sparse as sp
+
+    from discopt.solvers.lp_milp_highs import INF, StdForm, certify_lp_dual
+
+    if root.row_dual is None:
+        return None
+    a_ub = np.vstack([root.A_le] + ([np.array(cuts_a)] if cuts_a else []))
+    b_ub = np.concatenate([root.b_le] + ([np.array(cuts_b)] if cuts_b else []))
+    n_le, n_eq = a_ub.shape[0], root.A_eq.shape[0]
+    y_le, y_eq = root.row_dual
+    k = min(len(y_le), n_le)
+    y = np.zeros(n_le + n_eq)
+    y[:k] = y_le[:k]
+    y[n_le:] = y_eq
+    a_std = sp.vstack(
+        [
+            sp.hstack([sp.csr_matrix(a_ub), sp.identity(n_le, format="csr")]),
+            sp.hstack([sp.csr_matrix(root.A_eq), sp.csr_matrix((n_eq, n_le))]),
+        ]
+    ).tocsc()
+    c = -root.c if root.sense_max else root.c
+    c0 = -root.c0 if root.sense_max else root.c0
+    sf = StdForm.from_arrays(
+        np.concatenate([c, np.zeros(n_le)]),
+        a_std,
+        np.concatenate([b_ub, root.b_eq]),
+        np.concatenate([np.where(np.isfinite(root.lb), root.lb, -INF), np.zeros(n_le)]),
+        np.concatenate([np.where(np.isfinite(root.ub), root.ub, INF), np.full(n_le, INF)]),
+    )
+    # ``obj`` only decides when the ladder stops looking for a tighter value.
+    bound, _prov, _why = certify_lp_dual(y, sf, float(root.last_obj) - c0, exact=False)
+    if bound is None or not np.isfinite(bound):
+        return None
+    low = float(np.nextafter(bound + c0, -np.inf))
+    return -low if root.sense_max else low
 
 
 def _finish_root_lp(root: _RootLP, x, duals, h):
@@ -866,6 +947,7 @@ def _finish_root_lp(root: _RootLP, x, duals, h):
             _f_declared,
         )
         return None, None, None, None
+    root.last_obj = -obj if root.sense_max else obj
     return obj, x, duals, h
 
 
@@ -914,6 +996,7 @@ def separate_gmi(root: _RootLP, h, x, a_all, b_all, max_cuts=MAX_CUTS_PER_FAMILY
     if isinstance(h, _RustRootBasis):
         return _separate_gmi_rust(h, x, a_all, b_all, max_cuts)
     from discopt._optional_highs import require_highspy
+    from discopt._relax._numeric import box_magnitude, row_roundoff_slack
 
     highspy = require_highspy("the HiGHS NLP-BB root-cut LP")
     # ``h``'s rows are [<= rows..., == rows...] and the row loop below pairs
@@ -949,6 +1032,11 @@ def separate_gmi(root: _RootLP, h, x, a_all, b_all, max_cuts=MAX_CUTS_PER_FAMILY
     k_upper = int(highspy.HighsBasisStatus.kUpper)
     k_basic = int(highspy.HighsBasisStatus.kBasic)
     n = root.n
+    a_rows = np.vstack([a_all, root.A_eq])
+    b_rows = np.concatenate([np.asarray(b_all, float), root.b_eq])
+    box = np.maximum(box_magnitude(root.lb, root.ub), np.abs(x))
+    row_mag = np.abs(b_rows) + np.abs(a_rows) @ box
+    z_rows = np.where(row_st == k_basic, 0.0, b_rows)  # activity of a nonbasic row
 
     order = []
     for i, bv in enumerate(basic):
@@ -1027,7 +1115,14 @@ def separate_gmi(root: _RootLP, h, x, a_all, b_all, max_cuts=MAX_CUTS_PER_FAMILY
             maxc = max(maxc, abs(g))
             minc = min(minc, abs(g))
 
-        rhs = beta - f0
+        # #2788: the tableau identity's own rounding ``e`` acts as an extra continuous
+        # column of that size, whose coefficient here is at most ``1/(1-f0)``. ``d0`` is
+        # HiGHS's value, so its distance from the refactorized one counts too.
+        e_row = float(row_roundoff_slack(float(np.abs(binv) @ row_mag))) + abs(
+            d0 - (float(binv @ z_rows) - float(red @ np.where(col_st == k_basic, 0.0, x)))
+        )
+        rhs = beta - f0 + e_row / one_mf
+        rhs += row_roundoff_slack(float(np.abs(alpha) @ box) + float(np.abs(binv) @ row_mag))
         nrm = float(np.linalg.norm(alpha))
         if nrm < 1e-10 or not np.isfinite(rhs):
             continue
@@ -1058,6 +1153,7 @@ def _separate_gmi_rust(h: _RustRootBasis, x, a_all, b_all, max_cuts):
     ``<=`` row ``-(c_x - c_s A_le) x <= -(rhs - c_s b_le)``. Then, as for HiGHS: the
     norm and dynamism checks, the relative rhs safety relaxation, and the violation test.
     """
+    from discopt._relax._numeric import box_magnitude, row_roundoff_slack
     from discopt._rust import gomory_cuts_py
 
     basis_kw = {}
@@ -1090,10 +1186,17 @@ def _separate_gmi_rust(h: _RustRootBasis, x, a_all, b_all, max_cuts):
     coeffs, rhs_all = np.asarray(out[0], float), np.asarray(out[1], float)
     n = h.n
     cuts = []
+    lo_box, hi_box = h.lo[:n], h.hi[:n]
+    box = box_magnitude(lo_box, hi_box)
+    # The scale each ``<=`` row's slack substitution works at (#2788).
+    row_mag = np.abs(h.b_le) + np.abs(h.a_le) @ box
     for k in range(coeffs.shape[0]):
         c_x, c_s = coeffs[k, :n], coeffs[k, n:]
         alpha = -(c_x - c_s @ h.a_le)
         rhs = -(float(rhs_all[k]) - float(c_s @ h.b_le))
+        rhs += row_roundoff_slack(
+            abs(float(rhs_all[k])) + float(np.abs(c_x) @ box) + float(np.abs(c_s) @ row_mag)
+        )
         # Substituting the slacks back (``c_s A_le``) cancels: entries that are zero in
         # exact arithmetic come back at round-off size next to O(1) ones, and the
         # dynamism filter below then rejects a good cut (measured on the #1617 GDP-hull
@@ -1457,7 +1560,7 @@ def generate_root_cuts(
 
     return RootCutResult(
         cuts=applied,
-        lp_bound=obj,
+        lp_bound=_safe_lp_bound(root, cuts_a, cuts_b),
         rounds_run=rounds,
         productive_rounds=productive,
         bound_trace=trace,

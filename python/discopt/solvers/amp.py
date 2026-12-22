@@ -2837,17 +2837,11 @@ def _solve_amp_impl(
         for cut in cuts:
             if np.linalg.norm(cut.coeffs) < 1e-12:
                 continue
-            if cut.sense == ">=":
-                # Convert to <= form for milp_relaxation.py
-                oa_cuts.append((-cut.coeffs, -cut.rhs))
-            elif cut.sense == "==":
-                oa_cuts.append((cut.coeffs, cut.rhs))
-                oa_cuts.append((-cut.coeffs, -cut.rhs))
-                appended += 2
-                continue
-            else:
-                oa_cuts.append((cut.coeffs, cut.rhs))
-            appended += 1
+            # <= form for milp_relaxation.py; an equality is two rows, each relaxed
+            # by the tangent's rounding error (#2788).
+            le_rows = cut.le_rows()
+            oa_cuts.extend(le_rows)
+            appended += len(le_rows)
         return appended
 
     def _add_incumbent_oa_cuts_after_cutoff_tightening(
