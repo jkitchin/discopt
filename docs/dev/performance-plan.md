@@ -26492,6 +26492,17 @@ nd_netgen-3000-1-1-b-b-ns_7 (item 2 above), nuclear25a and crudeoil_li05 (item 3
 integer assignments, not the NLP; the retired lever above), transswitch0039r (1 of 3; with
 the process dive 6 of 9 against 1 of 9, section 192.13; its point comes at the budget edge).
 
+**Superseded in part by section 200 (merged from `main` on 2026-12-22).** The item-3
+conclusion above ("nuclear25a and crudeoil_li05 stay out of reach") and the retired
+`DISCOPT_LP_PUMP_GROWING_CAP` were measured on a tree without `main`'s
+`DISCOPT_HEUR_FIRST_COMPLETION_CAP` (section 200), which caps each pump completion at
+1 s inside the phase and reruns the pump at the head of the second pass only when it
+completed an assignment (the gastrans582_mild10 fix). It graduated with nuclear25a and
+crudeoil_li05 0/3 -> 3/3 at load <= 2 and records the same heatexch_gen3 cost measured
+above. The three flags graduated here were paneled without it; on the merged tree the
+pump rerun goes first and the `UC_LP_RERUN` undercover rerun second, a combination not
+yet re-paneled.
+
 ## 193. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
 
 **A sub-MIP's cutoff fathomed improving points (fixed).** `TreeManager::cutoff_for(v)`
