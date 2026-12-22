@@ -79,6 +79,7 @@ from discopt.modeling.core import (
     exactly,
     # Mathematical functions
     exp,
+    expm1,
     floor,
     from_description,
     from_gams,
@@ -148,6 +149,7 @@ __all__ = [
     "exp",
     "log",
     "log1p",
+    "expm1",
     "log2",
     "log10",
     "sqrt",

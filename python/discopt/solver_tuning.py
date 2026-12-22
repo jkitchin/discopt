@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import math
 import os
+import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
 from typing import Mapping, Optional, Union
@@ -2001,56 +2003,28 @@ class SolverTuning:
     invalid one, so no bound can rise above its true value and no certificate can
     be fabricated. The flag can only change *which* valid answer path is walked."""
 
-    heuristic_entry_share: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_HEUR_ENTRY_SHARE", default=False)
+    root_pump_improver_share: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_ROOT_PUMP_IMPROVER_SHARE", default=True)
     )
-    """Require an optional root primal heuristic to fit a bounded SHARE of the
-    remaining budget, not merely to fit inside it. ``DISCOPT_HEUR_ENTRY_SHARE``,
-    default **OFF** (heuristic-policy, CLAUDE.md §5).
+    """Bound the root pump stage's clock when the solve already holds a feasible point
+    (#2566). ``DISCOPT_ROOT_PUMP_IMPROVER_SHARE``, default **ON**; ``=0`` restores the
+    rule that the stage may run to the solve's deadline.
 
-    The measured #1153 mechanism. ``heatexch_gen2``, three repetitions, zero
-    spread: a 5 s budget explores **7** nodes and a 10 s budget explores **3**.
-    The layer profile says where the extra five seconds went — ``root_time`` is
-    3.5 s of 5.1 s at the small budget and *the entire* 10.1 s at the large one —
-    and the NLP probe names the consumer: at 5 s the feasibility pump never
-    starts, at 10 s it starts and its two sub-NLPs spend 6.4 s of the 10 s budget
-    and return **no incumbent** (identical ``obj=None``, identical bound, in both
-    arms). Doubling the budget bought one extra heuristic that consumed 64 % of it
-    and produced nothing, and the tree paid for it.
+    The stage (``round_and_fix`` from the root LP point, then from NLP relaxation
+    points) is exempt from the improver contingent because securing a first incumbent
+    comes before everything else. Since the heuristics-first phase (#2469) most solves
+    reach it already holding a verified point, so it can only improve one, and the
+    exemption let it hold the whole budget while integer local search and the tree
+    waited: on ``heatexch_gen2`` at 10 s it ran from 4.7 s to the deadline and returned
+    nothing, and the answer was worse than at 5 s. With a point in hand the stage gets
+    :data:`ROOT_PUMP_IMPROVER_SHARE` of what is left, and never less than 2.0 s,
+    the default NLP cost estimate (a smaller grant is spent before one NLP can finish).
+    Without a point its budget is unchanged.
 
-    The entry gate is what admits that. It refuses a heuristic only when the time
-    left cannot absorb *one whole* solve of the largest size seen so far — so a
-    heuristic may consume up to 100 % of the remaining budget and still be
-    admitted. Crossing that threshold therefore costs more than the budget
-    increment that unlocked it, which is precisely a non-monotone step.
-
-    The repository already applies the right doctrine one role over: an
-    *improver*-role heuristic must fit a success-weighted, node-proportional
-    contingent (``_improver_allowed``). The *finder* role is deliberately exempt,
-    because securing a first incumbent takes priority — but priority should mean
-    *runs first*, not *may consume everything*. This flag keeps the exemption and
-    bounds it: a finder may start when its measured cost fits
-    :data:`HEURISTIC_ENTRY_SHARE` of what is left. A large budget still admits it;
-    a budget that would be eaten by it does not.
-
-    **Scope.** The share is applied only where the caller passes ``finder=True``
-    — the two feasibility-pump entries. ``_root_heur_nlp_entry_ok`` is the shared
-    gate for thirteen root-heuristic entries, several of them improver-role
-    (enumerate, ``integer_box_search``, node diving), and those already answer to
-    their own contingent; dividing there unconditionally double-gated them.
-
-    **Known structural limit, and why it cannot graduate as written.**
-    ``_mean_heur_nlp_cost()`` returns its 2.0 s *default* until a heuristic NLP
-    has actually been observed, so at the FIRST call this gate reduces to "is
-    more than ``2.0 / share`` seconds left?" — on any model, independent of the
-    pump's real cost, which was measured at 6.4 s. That first call is the whole
-    effect on the 5-10 s rungs where #1153's harm lives, so the rule is acting on
-    a 3x-wrong estimate exactly where it matters most.
-
-    Sound: every gated call is a primal heuristic, so refusing one can change
-    which incumbent is found and when, never the dual bound or the certificate
-    (§0.3 heuristic-policy). ``DISCOPT_ROOT_BUDGET_GATE=0`` still disables the
-    whole gate, flag or no flag."""
+    Replaces ``DISCOPT_HEUR_ENTRY_SHARE`` (#1153), which capped the stage whether or not
+    a point was held and lost first incumbents that way; retired in the same change.
+    Measurement: ``docs/dev/budget-monotonicity-1153.md`` section 6.9. Sound: a primal
+    heuristic's clock can change which incumbent is found, never a bound."""
 
     # --- branch-and-reduce (cert:T2.3 / T2.4) ---------------------------------
     root_fixpoint: bool = field(
@@ -3030,6 +3004,41 @@ def reset_current(token) -> None:
 ROLE1_DEADLINE: ContextVar[Optional[float]] = ContextVar("_ROLE1_DEADLINE", default=None)
 
 
+#: The heuristics-first phase's per-completion wall cap (#2770), or ``None``.
+#: ``solver._heur_first_try`` runs each phase heuristic with ``deterministic=True``
+#: and its own deadline published as :data:`ROLE1_DEADLINE`, so every sub-NLP's own
+#: ``max_wall_time`` is swapped for what is left of the heuristic (#2120, #2491). A
+#: heuristic that completes many assignments, one sub-NLP each (the LP feasibility
+#: pump), then spends its whole share on the first one that cannot be completed. Set
+#: only by the phase (``DISCOPT_HEUR_FIRST_COMPLETION_CAP``), and read only through
+#: :func:`phase_completion_deadline`, so a solve under ``deterministic`` never sees it.
+PHASE_COMPLETION_CAP: ContextVar[Optional[float]] = ContextVar(
+    "_PHASE_COMPLETION_CAP", default=None
+)
+
+
+@contextmanager
+def phase_completion_deadline(cap: Optional[float]):
+    """Narrow :data:`ROLE1_DEADLINE` to ``now + min(cap, PHASE_COMPLETION_CAP)`` for one
+    completion sub-NLP, when the heuristics-first phase set a cap (#2770). Never widens
+    it; a no-op outside the phase, so a solve under ``deterministic`` keeps #2120's
+    contract. ``cap`` is the call site's own per-completion cap (``None``: none)."""
+    phase = PHASE_COMPLETION_CAP.get()
+    if phase is None:
+        yield
+        return
+    c = phase if cap is None else min(float(cap), phase)
+    until = time.perf_counter() + max(0.0, c)
+    outer = ROLE1_DEADLINE.get()
+    if outer is not None and outer < until:
+        until = outer
+    tok = ROLE1_DEADLINE.set(until)
+    try:
+        yield
+    finally:
+        ROLE1_DEADLINE.reset(tok)
+
+
 def deterministic_active() -> bool:
     """Whether ``deterministic`` is on for the active scope.
 
@@ -3142,18 +3151,14 @@ def saturate_role2(seconds: float, frac: float) -> float:
     return min(float(seconds), float(frac) * ROLE2_SATURATION_S)
 
 
-#: The share of the REMAINING budget an optional root primal heuristic must fit
-#: inside before it may start, under ``SolverTuning.heuristic_entry_share``
-#: (#1153). 1.0 is the legacy rule — "it may consume everything" — which is what
-#: lets a 6.4 s feasibility pump be admitted into an 8 s remainder and collapse
-#: the tree from 7 nodes to 3.
-HEURISTIC_ENTRY_SHARE = 0.25
+#: Share of the remaining budget the root pump stage may use when the solve already
+#: holds a feasible point (:attr:`SolverTuning.root_pump_improver_share`, #2566).
+ROOT_PUMP_IMPROVER_SHARE = 0.25
 
 
-def heuristic_entry_share() -> float:
-    """The budget share a finder-role heuristic must fit in (#1153).
-
-    Returns ``1.0`` — the legacy rule, byte-identical — unless
-    ``SolverTuning.heuristic_entry_share`` is on.
-    """
-    return HEURISTIC_ENTRY_SHARE if current().heuristic_entry_share else 1.0
+def root_pump_share(has_incumbent: bool) -> float:
+    """The share of the remaining budget the root pump stage may use (#2566): all of
+    it (``1.0``) while the solve holds no point."""
+    if has_incumbent and current().root_pump_improver_share:
+        return ROOT_PUMP_IMPROVER_SHARE
+    return 1.0

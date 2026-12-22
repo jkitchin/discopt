@@ -228,8 +228,13 @@ def test_lazy_constraints_route_forgets_overruled_accepts(monkeypatch):
 #: and fails. Seed 21's overruled points never beat the incumbent, and since #2669 such
 #: points are no longer separated (0 overrules), so it was replaced by 157: re-measured
 #: over seeds 0..199, 18 overrule (35 -> 5, 157 -> 4), and with the restore disabled
-#: 35, 53, 157, 175 and 186 all fail.
-_ROUTE_SEEDS = (35, 157)
+#: 35, 53, 157, 175 and 186 all fail. Re-measured 2026-12-21 (#2674) after the
+#: feasibility jump's objective sign was fixed: its earlier incumbent leaves 35 and 157
+#: with 0 overrules. Over seeds 0..199, 9 overrule, and with the restore disabled
+#: (``overruled_callback`` replaced by a no-op) 18, 32, 34 and 134 fail; 18 -> 2 and
+#: 32 -> 2 overrules. 18 and 32 were identical over 3 repetitions both with and without
+#: ``DISCOPT_MILP_ROOT_SEPA_CAP``, which moves 96 and 184.
+_ROUTE_SEEDS = (18, 32)
 
 
 @pytest.mark.parametrize("seed", _ROUTE_SEEDS)

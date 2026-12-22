@@ -64,12 +64,14 @@ class CallbackContext:
     elapsed_time : float
         Wall-clock seconds since solve started.
     x_relaxation : numpy.ndarray or None
-        Current node's NLP relaxation solution (flat vector). ``None`` when no
-        node of the batch produced a relaxation (all infeasible or unsettled);
-        only the MILP tree reports that case so far.
+        Current node's relaxation solution (flat vector). Every route reports
+        one; the native MILP tree does not call the callback for a batch whose
+        nodes produced none (all infeasible, unsettled, or stopped once their
+        LP's dual objective proved them worse than the incumbent). The type
+        keeps ``None`` for compatibility.
     node_bound : float or None
-        Current node's lower bound from the NLP relaxation; ``None`` in the same
-        case as ``x_relaxation``.
+        Current node's lower bound from the relaxation; present whenever
+        ``x_relaxation`` is.
     """
 
     node_count: int

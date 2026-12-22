@@ -267,6 +267,7 @@ pub fn gomory_cuts_py<'py>(
                 ));
             }
             Some(Basis {
+                dse: None,
                 col_status: cs,
                 basic_vars: basic,
             })
@@ -448,6 +449,7 @@ pub fn solve_lp_py<'py>(
         warm_flip_boxed: false,
         dual_phase1: false,
         dual_iter_limit_exit: false,
+        objective_bound: None,
     };
     let sol = simplex_solve_lp(&lp, b.as_slice()?, &opts);
     let status = match sol.status {
@@ -507,6 +509,7 @@ fn build_extended_basis(cs: &[i8], bv: &[i64], n: usize, m: usize) -> Option<Bas
         col_status[v] = BASIC;
     }
     Some(Basis {
+        dse: None,
         col_status,
         basic_vars,
     })
@@ -601,6 +604,7 @@ pub fn solve_lp_warm_py<'py>(
         warm_flip_boxed: false,
         dual_phase1: false,
         dual_iter_limit_exit: false,
+        objective_bound: None,
     };
     let b_slice = b.as_slice()?;
 
@@ -745,6 +749,7 @@ pub fn solve_lp_warm_csc_py<'py>(
         warm_flip_boxed,
         dual_phase1: false,
         dual_iter_limit_exit: false,
+        objective_bound: None,
     };
     let start = match (start_col_status, start_basic_vars) {
         (Some(cs), Some(bv)) => build_extended_basis(cs.as_slice()?, bv.as_slice()?, n, m),
@@ -922,6 +927,7 @@ pub fn solve_lp_batch_py<'py>(
         warm_flip_boxed: false,
         dual_phase1: false,
         dual_iter_limit_exit: false,
+        objective_bound: None,
     };
     // The solve touches no Python objects, so release the GIL to let the core's
     // rayon workers run the batch concurrently without contending on it.
@@ -2620,6 +2626,7 @@ pub(crate) fn milp_options(
             warm_flip_boxed: SimplexOptions::default().warm_flip_boxed,
             dual_phase1: SimplexOptions::default().dual_phase1,
             dual_iter_limit_exit: SimplexOptions::default().dual_iter_limit_exit,
+            objective_bound: None,
         },
     })
 }

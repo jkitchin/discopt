@@ -57,6 +57,8 @@ pub enum ConvexFunc {
     /// `t²` (convex). Its perspective `s·(a/s)² = a²/s` is quadratic-over-linear,
     /// jointly convex on `s > 0` — the `clay*hfsg` hull shape.
     Sqr,
+    /// `e^t - 1` (convex), accurate near `t = 0` (#2780).
+    Expm1,
 }
 
 impl ConvexFunc {
@@ -69,6 +71,7 @@ impl ConvexFunc {
             ConvexFunc::Sqrt => t.sqrt(),
             ConvexFunc::Log1p => t.ln_1p(),
             ConvexFunc::Sqr => t * t,
+            ConvexFunc::Expm1 => t.exp_m1(),
         }
     }
 
@@ -87,6 +90,7 @@ impl ConvexFunc {
             }
             ConvexFunc::Log1p => (t.ln_1p(), 1.0 / (1.0 + t)),
             ConvexFunc::Sqr => (t * t, 2.0 * t),
+            ConvexFunc::Expm1 => (t.exp_m1(), t.exp()),
         }
     }
 }
@@ -427,6 +431,19 @@ fn conj_intercept(func: ConvexFunc, s: f64) -> Option<(f64, f64, f64)> {
                 let l = s.ln();
                 let h = s - s * l;
                 (h, 8.0 * U * (s.abs() + (s * l).abs() + h.abs()), l)
+            }
+        }
+        // f = eᵃ − 1: a* = ln s, h = (s − 1) − s·ln s (h(0) = −1, the infimum).
+        ConvexFunc::Expm1 => {
+            if s < 0.0 {
+                return None;
+            }
+            if s == 0.0 {
+                (-1.0, 0.0, 0.0)
+            } else {
+                let l = s.ln();
+                let h = (s - 1.0) - s * l;
+                (h, 8.0 * U * (s.abs() + 1.0 + (s * l).abs() + h.abs()), l)
             }
         }
         // f = ln a: a* = 1/s, h = −ln s − 1.
@@ -2547,6 +2564,8 @@ mod tests {
             (ConvexFunc::Exp, 0.7),
             (ConvexFunc::Sqrt, 3.1),
             (ConvexFunc::Log1p, 1.4),
+            (ConvexFunc::Expm1, 0.7),
+            (ConvexFunc::Expm1, -1e-9),
             (ConvexFunc::Sqr, -2.5),
             (ConvexFunc::Sqr, 1.75),
         ];
@@ -2567,6 +2586,7 @@ mod tests {
         assert!((ConvexFunc::Exp.eval(0.0) - 1.0).abs() < 1e-15);
         assert!((ConvexFunc::Sqrt.eval(4.0) - 2.0).abs() < 1e-15);
         assert!((ConvexFunc::Log1p.eval(0.0)).abs() < 1e-15);
+        assert_eq!(ConvexFunc::Expm1.eval(1e-17), 1e-17);
     }
 
     /// The panel's row shape: `−c·ln(1 + x0) + x1 + x2 − 1 ≤ 0`.

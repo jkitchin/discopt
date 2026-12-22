@@ -81,8 +81,8 @@ from discopt.solver_tuning import ROLE1_DEADLINE as _ROLE1_DEADLINE_VAR
 from discopt.solver_tuning import _env_flag
 from discopt.solver_tuning import current as _tuning
 from discopt.solver_tuning import enter_scope as _enter_tuning_scope
-from discopt.solver_tuning import heuristic_entry_share as _heuristic_entry_share
 from discopt.solver_tuning import reset_current as _reset_tuning
+from discopt.solver_tuning import root_pump_share as _root_pump_share
 from discopt.solver_tuning import saturate_role2 as _role2_saturate
 from discopt.solver_tuning import set_current as _set_tuning
 from discopt.solver_tuning import subsolve_wall_seconds as _subsolve_wall_seconds
@@ -5647,6 +5647,20 @@ def _try_native_spatial_kernel(
     # probe call; the callbacks and the returned point are mapped back by
     # ``_kernel_presolve_main``.
     _main_spec = spec
+    # #2773: an exact emptiness proof for undecided nodes whose integers are all
+    # fixed. The kernel hands it a box over every column of the spec it runs; the
+    # first ``n_orig`` of the ORIGINAL spec are ``model``'s own (the pricer's
+    # ``x_orig``). ``_kernel_presolve_main`` maps a compacted box back first.
+    _box_prover = None
+    if n_orig == sum(int(v.size) for v in model._variables):
+        from discopt.validation.exact import BoxProver
+
+        _box_prover = BoxProver(model)
+
+        def _box_proof(lo, hi, _p=_box_prover, _n=n_orig):
+            return bool(_p(np.asarray(lo)[:_n], np.asarray(hi)[:_n]))
+
+        solve_kwargs["box_proof"] = _timing.as_interpreted(_box_proof)
     _presolve_expand = None
     if _tuning().kernel_presolve:
         _main_spec, _presolve_expand = _kernel_presolve_main(
@@ -5661,9 +5675,14 @@ def _try_native_spatial_kernel(
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
         res = _rust.solve_spatial_tree_py(**_main_spec, **solve_kwargs)
+    solve_kwargs.pop("box_proof", None)
     _native_rust_s += time.perf_counter() - _t_phase
     if res is None:
         return None  # model outside the covered subset -> Python path
+    if _box_prover is not None:
+        res["n_box_proof_calls"] = _box_prover.calls
+        res["n_box_proof_empty"] = _box_prover.proved
+        res["box_proof_seconds"] = _box_prover.spent_s
     if _presolve_expand is not None:
         res["incumbent_x"] = _presolve_expand(res)
     res.update(meta)
@@ -16836,6 +16855,14 @@ def _kernel_presolve_main(spec: dict, solve_kwargs: dict, deadline: Optional[flo
             return got
 
         solve_kwargs["lns_hook"] = _timing.as_interpreted(_lns)
+    box_proof = solve_kwargs.get("box_proof")
+    if box_proof is not None:
+        expand_box = info["expand_box"]
+
+        def _box(lo, hi):
+            return box_proof(*expand_box(lo, hi))
+
+        solve_kwargs["box_proof"] = _timing.as_interpreted(_box)
 
     def _expand_result(res):
         x = res.get("incumbent_x")
@@ -17659,7 +17686,27 @@ def _role2_budget(seconds):
     return _role1_remaining()
 
 
-def _finder_stage_deadline(outer_deadline: float) -> float:
+def _holds_presolve_point(model: Model) -> bool:
+    """Whether ``Model.solve`` already holds a verified point of ``model`` (#2566).
+
+    The early primal seed (#2471) and the heuristics-first point (#2469) are kept off
+    the Python tree on purpose, so that they do not demote its finders, and are
+    adopted when the search ends with nothing better. ``tree.incumbent()`` is
+    therefore ``None`` in a solve that already has a point to return. A nested solve
+    of another model does not hold the outer solve's point.
+    """
+    from discopt._early_primal import current_seed
+
+    seed = current_seed()
+    if seed is not None and tuple(v.name for v in model._variables) == seed.names:
+        return True
+    first = _HEUR_FIRST_SEED.get()
+    return first is not None and first[0] is model
+
+
+def _finder_stage_deadline(
+    outer_deadline: float, has_incumbent: bool = False, min_grant: float = 0.0
+) -> float:
     """Bound a finder-role primal-heuristic STAGE to a share of what is left (#1153).
 
     ``outer_deadline`` is the role-1 deadline the stage would otherwise inherit.
@@ -17673,16 +17720,24 @@ def _finder_stage_deadline(outer_deadline: float) -> float:
     moment, and the total is never bounded (measured: per-call grants fell
     3.0 s -> 1.75 s while total stage wall did not move, 7.08 s -> 7.47 s).
 
-    Returns ``outer_deadline`` unchanged when the share is 1.0 (flag off), so the
-    legacy path is byte-identical.
+    ``has_incumbent`` (#2566): the stage is exempt from the improver contingent
+    because securing a FIRST incumbent comes before everything else. When the solve
+    already holds one, the stage can only improve it, so that reason is gone and the
+    share applies; without one the stage keeps the whole remaining budget. See
+    ``SolverTuning.root_pump_improver_share``. ``min_grant`` (seconds) is the least the
+    share may leave: at ``time_limit=5`` a bare quarter is under a second, which one
+    pump NLP cannot finish in, and measured as a loss.
+
+    Returns ``outer_deadline`` unchanged when the share is 1.0, and under
+    ``deterministic``, where no share of a wall clock may decide how much work runs.
     """
-    share = _heuristic_entry_share()
-    if share >= 1.0:
+    share = _root_pump_share(has_incumbent)
+    if share >= 1.0 or _tuning().deterministic:
         return float(outer_deadline)
     now = time.perf_counter()
     return min(
         float(outer_deadline),
-        now + max(_DEADLINE_NODE_FLOOR_S, share * (float(outer_deadline) - now)),
+        now + max(_DEADLINE_NODE_FLOOR_S, min_grant, share * (float(outer_deadline) - now)),
     )
 
 
@@ -18967,6 +19022,11 @@ def _heur_first_run(
         pre.append(schedule[0])
         schedule = schedule[1:]
     worker = _heur_start_worker_launch(model, budget, t0, backend, pre, tuning)
+    from discopt._relax.lp_feasibility_pump import PHASE_PROJECTIONS, PHASE_TRIED
+
+    _cap_on = _heur_first_completion_cap_enabled()
+    tried_token = PHASE_TRIED.set(set() if _cap_on else None)
+    proj_token = PHASE_PROJECTIONS.set({} if _cap_on else None)
     try:
         return _heur_first_after_pre(
             model,
@@ -18984,6 +19044,8 @@ def _heur_first_run(
             worker,
         )
     finally:
+        PHASE_PROJECTIONS.reset(proj_token)
+        PHASE_TRIED.reset(tried_token)
         if worker is not None:
             worker.kill()
 
@@ -19034,7 +19096,21 @@ def _heur_first_after_pre(
         if (
             _status == "time_limit"
             and name not in dict(schedule)
-            and _heur_first_prestart_rerun_enabled()
+            and (
+                _heur_first_prestart_rerun_enabled()
+                # #2770: the pump resumes (``PHASE_TRIED``); a rerun of ``locks``
+                # repeats its one completion on the same fixings. Only a pump that
+                # completed an assignment in its first run: on gastrans582_mild10 it
+                # spent its 2.7 s on 3 projection rounds (0.9 s each) and no
+                # completion, and its rerun took the time ``oa_rounding``, that
+                # instance's finder, needs (certified 0/3 vs 2/3); on nuclear25a and
+                # crudeoil_li05 it had completed 3 and 2, and its rerun found the point.
+                or (
+                    name == "lp_feasibility_pump"
+                    and _heur_first_completion_cap_enabled()
+                    and bool(_pump_phase_tried())
+                )
+            )
         ):
             pre_starved[name] = cap
         elif name == "undercover" and _status == "time_limit" and _heur_first_uc_lp_rerun_enabled():
@@ -19143,6 +19219,13 @@ def _heur_first_after_pre(
             # first pass's end, or never started) go first, in schedule order; those
             # that already had their whole share follow, in the order they ran.
             second = [e for e in second if e[0] in cut] + [e for e in second if e[0] not in cut]
+        if _heur_first_completion_cap_enabled():
+            # #2770: the LP pump, stopped on time in the first pass, heads the second.
+            # It resumes: the assignments it already completed are skipped
+            # (``lp_feasibility_pump.PHASE_TRIED``), and behind the share-1.0
+            # heuristics it never ran (three traces of nuclear25a / crudeoil_li05).
+            head = [e for e in second if e[0] == "lp_feasibility_pump"]
+            second = head + [e for e in second if e[0] != "lp_feasibility_pump"]
         model._solve_deadline = deadline2
         token = _ROLE1_DEADLINE.set(deadline2)
         try:
@@ -19286,6 +19369,11 @@ def _heur_first_try(
     _phase_dl = model.__dict__.get("_solve_deadline")
     model._solve_deadline = h_deadline
     h_token = _ROLE1_DEADLINE.set(h_deadline)
+    from discopt.solver_tuning import PHASE_COMPLETION_CAP
+
+    cap_token = PHASE_COMPLETION_CAP.set(
+        _HEUR_FIRST_COMPLETION_CAP_S if _heur_first_completion_cap_enabled() else None
+    )
     _t_h = time.perf_counter()
     try:
         r = getattr(_H, name)(
@@ -19299,6 +19387,7 @@ def _heur_first_try(
         return None, None
     finally:
         HEUR_FIRST_WALLS[name] += time.perf_counter() - _t_h
+        PHASE_COMPLETION_CAP.reset(cap_token)
         _ROLE1_DEADLINE.reset(h_token)
         model._solve_deadline = _phase_dl
     HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
@@ -19311,6 +19400,46 @@ def _heur_first_try(
         )
         return (np.asarray(r.x_flat, dtype=np.float64), float(r.objective), name), r.status
     return None, r.status
+
+
+#: The per-completion wall cap inside the phase (#2770,
+#: :func:`_heur_first_completion_cap_enabled`), seconds.
+_HEUR_FIRST_COMPLETION_CAP_S = 1.0
+
+
+def _pump_phase_tried() -> Optional[set]:
+    """The assignments the phase's LP pump completed so far (#2770), or ``None``."""
+    from discopt._relax.lp_feasibility_pump import PHASE_TRIED
+
+    return PHASE_TRIED.get()
+
+
+def _heur_first_completion_cap_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_COMPLETION_CAP`` (#2770), read per phase heuristic.
+
+    ON: inside the heuristics-first phase, a heuristic that completes many integer
+    assignments one sub-NLP each (the LP feasibility pump) gives each completion at
+    most :data:`_HEUR_FIRST_COMPLETION_CAP_S` (``solver_tuning.PHASE_COMPLETION_CAP``).
+    The phase runs every heuristic with ``deterministic=True`` under its own deadline,
+    which swaps each sub-NLP's own cap (the pump's 5 s) for what is left of the
+    heuristic (#2120), so one assignment that cannot be completed used the pump's
+    whole share. Measured (``performance-plan.md`` section 200): nuclear25a's pump
+    tries 4 uncompletable assignments before one SCIP completes in 0.52 s and
+    discopt's sub-NLP in 0.6-0.7 s. With it the pump records the assignments and
+    projections of the phase (``lp_feasibility_pump.PHASE_TRIED`` /
+    ``PHASE_PROJECTIONS``), and a pump that stopped on time after completing an
+    assignment is rerun first in the second pass, resuming.
+
+    Default ON since its section 5 panel (``performance-plan.md`` section 200):
+    nuclear25a and crudeoil_li05 a point 3/3 vs 0/3, certified unchanged (the panel's
+    gastrans582 losses rechecked as spread; the pump completes nothing there); cost:
+    heatexch_gen3, whose finder ``oa_rounding`` runs after the rerun, a point 5/8 vs
+    8/8. ``=0`` restores the swapped caps and no rerun. A value other than
+    ``1/true/yes/on`` or ``0/false/no/off`` raises (``_lp_dive.strict_flag``); it is
+    read at the phase's start, outside any heuristic's ``try``."""
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_HEUR_FIRST_COMPLETION_CAP")
 
 
 #: A second-pass heuristic runs only if its cap is above this multiple of the cap
@@ -21753,6 +21882,8 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     # #2723: from ``solve_model``'s entry, so its set-up above is charged too.
     _solve_t0 = time.perf_counter() if _solve_entry_t0 is None else _solve_entry_t0
+    # #2566: read before any reformulation rebinds ``model``.
+    _held_point = _holds_presolve_point(model)
     _ROUTE_SETUP.seconds = 0.0
 
     def _remaining_budget() -> float:
@@ -28028,35 +28159,10 @@ def solve_model(
         _remaining = _deadline - time.perf_counter()
         # No budget left to absorb even one typical (already-compiled) solve.
         #
-        # #1153: "absorb" meant 100 % of what is left, so a heuristic costing the
-        # whole remainder was still admitted — and crossing that threshold then
-        # costs more than the budget increment that unlocked it. Measured on
-        # heatexch_gen2 (3 reps, zero spread): at 5 s the feasibility pump is
-        # refused here and the tree explores 7 nodes; at 10 s it is admitted, its
-        # sub-NLPs spend 6.4 s of the 10 s budget, return NO incumbent, and the
-        # tree explores 3. Dividing by the admitted share turns "does it fit at
-        # all?" into "does it fit the way an optional stage should?".
-        #
-        # Bounding the stage's own CLOCK instead was tried first, MEASURED INERT,
-        # and removed: the pump's sub-NLPs overrun their own ``max_wall_time``
-        # grant (3.27 s against 3.0 s) and the pump polls its deadline only
-        # between rounds, so a share-sized deadline never binds on round one —
-        # heatexch_gen2 at 10 s stayed at 3 nodes in both arms. Its one apparent
-        # gain (an incumbent at 20 s) was later shown to be the legacy arm's own
-        # bimodality, so it bought nothing and is gone. Entry is the lever.
-        #
-        # The share is 1.0 (this exact rule, byte-identical) with the flag off.
-        # #1153 applies the share ONLY to a finder-role caller. This gate is
-        # shared by 13 root-heuristic entries, several of them improver-role
-        # (the enumerate/integer_box_search/node-diving sites, which already
-        # answer to ``_improver_allowed``'s success-weighted, node-proportional
-        # contingent). Dividing here unconditionally double-gated those — their
-        # own contingent AND a 4x-stricter entry test — which is the shape of the
-        # three lost incumbents in the §6.6 panel.
-        # #1153: this flag CAPS a finder stage's clock (``_heur_stage_deadline``)
-        # rather than refusing its entry. Refusing was measured and rejected: it
-        # costs nvs05 its incumbent outright (1269.7 -> none) and degrades tspn12,
-        # because a productive pump never runs. So the entry rule stays legacy.
+        # #1153/#2566: ``_heur_stage_deadline`` CAPS the stage's clock (when a point
+        # is already held) rather than refusing its entry. Refusing was measured and
+        # rejected: it costs nvs05 its incumbent outright (1269.7 -> none) and degrades
+        # tspn12, because a productive pump never runs. So the entry rule stays legacy.
         if _remaining <= max(_DEADLINE_NODE_FLOOR_S, _worst_heur_nlp_cost()):
             return False
         # First-time compile risk: an uninterruptible XLA compile can dwarf the
@@ -28084,7 +28190,15 @@ def solve_model(
         degrades tspn12, because a productive pump never runs. A productive pump
         usually succeeds early, so bounding its clock keeps the win.
         """
-        return _finder_stage_deadline(_deadline)
+        return _finder_stage_deadline(
+            _deadline,
+            tree.incumbent() is not None or _held_point,
+            # The 2.0 s seed on purpose, not ``_worst_heur_nlp_cost()``, the running max
+            # the entry gate uses. One expensive NLP would hand the stage most of what
+            # is left, and a cheap one would shrink the floor below a pump NLP. Measured
+            # in docs/dev/budget-monotonicity-1153.md section 6.9.
+            min_grant=_heur_nlp_cost["default"],
+        )
 
     def _hess_compile_refuses(_ev) -> bool:
         """#966 (``DISCOPT_HESS_COMPILE_GATE``, default OFF): whether a NONCONVEX
@@ -39176,11 +39290,9 @@ def _solve_nlp_bb(
                             max_rounds=5,
                             backend=_resolve_heuristic_backend(nlp_solver),
                             evaluator=evaluator,
-                            # #1153: same class as the ``solve_model`` finder
-                            # stage — this pump was handed the whole SOLVE
-                            # deadline, so what it costs was set by the caller's
-                            # time_limit rather than by the stage.
-                            deadline=_finder_stage_deadline(t_start + time_limit),
+                            # Runs only while no point is held, so the stage cap
+                            # (``_finder_stage_deadline``, #2566) does not apply.
+                            deadline=t_start + time_limit,
                         )
                         if fp_sol is not None:
                             fp_obj = float(evaluator.evaluate_objective(fp_sol))
@@ -50064,9 +50176,12 @@ def _milp_node_callback_hook(
     processed batch (the driver's AfterProcess checkpoint), with the CallbackContext
     the Python MILP tree built (:func:`_fire_milp_node_callback`): objective-valued
     fields in the user's sense, ``best_bound`` the driver's valid global bound (``None``
-    while it has none), ``node_bound`` / ``x_relaxation`` the batch's best relaxation
-    (``None`` when no node of the batch has one). A raising callback is logged and the
-    search continues. Never stops the search (returns False)."""
+    while it has none), ``node_bound`` / ``x_relaxation`` the batch's best relaxation.
+    A batch with no relaxation point (every node infeasible, unsettled, or stopped on
+    its LP's objective bound, ``DISCOPT_HIGHS_LP_OBJ_BOUND``) does not call the
+    callback: it has no node to report, and the context promises a point (#2782
+    review). A raising callback is logged and the search continues. Never stops the
+    search (returns False)."""
     from discopt.callbacks import CallbackContext
 
     sign = -1.0 if maximize else 1.0
@@ -50080,14 +50195,16 @@ def _milp_node_callback_hook(
         best = sign * float(gb) if gb is not None and np.isfinite(gb) else None
         nb = d.get("node_bound")
         xr = d.get("x_relaxation")
+        if xr is None or nb is None:
+            return False
         ctx = CallbackContext(
             node_count=int(d.get("nodes", 0)),
             incumbent_obj=inc_obj,
             best_bound=best,
             gap=(d.get("gap") if best is not None else None),
             elapsed_time=time.perf_counter() - t_start,
-            x_relaxation=(np.asarray(xr, dtype=np.float64) if xr is not None else None),
-            node_bound=(sign * float(nb) if nb is not None else None),
+            x_relaxation=np.asarray(xr, dtype=np.float64),
+            node_bound=sign * float(nb),
         )
         try:
             node_callback(ctx, model)

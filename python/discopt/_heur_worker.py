@@ -53,10 +53,15 @@ MIN_CORES = 3
 
 
 def _cores() -> int:
-    try:
-        return len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        return os.cpu_count() or 1
+    # ``getattr``: macOS has no ``sched_getaffinity``, and mypy run there rejects
+    # the plain attribute even though the ``AttributeError`` arm covers it.
+    affinity = getattr(os, "sched_getaffinity", None)
+    if affinity is not None:
+        try:
+            return len(affinity(0))
+        except OSError:
+            pass
+    return os.cpu_count() or 1
 
 
 def _package_root() -> str:

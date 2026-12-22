@@ -164,20 +164,13 @@ where
                     let _w = crate::work::Scope::enter(sink.clone());
                     // #2720: the spawner's sub-MIP trust, never a stolen task's thread's.
                     let _t = super::farkas_exact::TrustFloatCarry::enter(trust);
-                    let _dse_carry = super::dual::DseCarryScope::enter();
                     solve_one(i)
                 })
                 .collect();
         }
     }
     // Serially too, so the result does not depend on which branch ran.
-    instances
-        .iter()
-        .map(|i| {
-            let _dse_carry = super::dual::DseCarryScope::enter();
-            solve_one(i)
-        })
-        .collect()
+    instances.iter().map(solve_one).collect()
 }
 
 #[cfg(test)]

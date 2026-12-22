@@ -10,6 +10,39 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Fixed
+
+- **Recentring folds constants exactly (#2740).** A model with a variable far from the
+  origin was rebuilt with constants rounded in binary64, which near `2**28` could move a
+  row past its feasible point and certify `infeasible`. Folded numbers are now exact and
+  rounded once; if that rounding moves a row or a multiplied term by more than 1e-8,
+  the model is solved without recentring.
+- **Native MILP presolve no longer cuts the optimum through an equation (#2756).** The
+  earlier fix relaxed an inequality by the rounding of a doubleton substitution but left
+  an equation exact. An equation is now relaxed too, once that rounding could move a
+  bound derived from it by more than 1e-9.
+- **The HiGHS MILP route no longer certifies `infeasible` on equations with near-integral
+  coefficients.** HiGHS labels some feasible models of this kind infeasible (for example
+  `2 x + (4 + 2**-30) y = 8192 + 2**-19`, exact at `(0, 2048)`), with presolve on and
+  off. The label is now declined and, by default, the Rust engine solves the model.
+- **A symbolic `discopt.np.expm1` keeps its digits near zero (#2780).** It was built as
+  `exp(x) - 1`, which rounds `exp(x)` near 1 before subtracting, so a row that rescales
+  the difference could accept an infeasible point and certify it. `expm1` is now an
+  intrinsic of its own (`dm.expm1`, `discopt.expm1`) in the evaluators, relaxations,
+  bound propagation and both native kernels. `.nl`, GAMS and SCIP have no `expm1`, so
+  those paths still write `exp(x) - 1`; a point SCIP returns is checked against the
+  declared model.
+- **The Rust evaluator's `sigmoid` no longer returns 0 for arguments below about -37
+  (#2780).** The AD tape was already accurate there.
+
+- **More time no longer buys a worse answer on `heatexch_gen2` (#2566).** The root pump
+  could run to the deadline even when the solve already held a feasible point, so integer
+  local search and the tree never ran. Once a point is held it now gets a quarter of the
+  time left, at least 2 s (`DISCOPT_ROOT_PUMP_IMPROVER_SHARE`, default on, `=0` opts
+  out). At 10 s `heatexch_gen2` returns 750019 instead of 1032993, and `heatexch_spec3`,
+  `deb6` and `var_con10` also find better points; bounds are unaffected.
+  `DISCOPT_HEUR_ENTRY_SHARE` is retired.
+
 ### Retracted
 
 - **The 0.17.0 known issue "MINLPLib `oil2` certifies about 5x slower than in 0.16.0"
@@ -23,6 +56,40 @@ The release procedure that produces these entries is documented in
   its node time in cheaper, with node counts and bounds unchanged.
 
 ### Changed
+
+- **`pounce-solver>=0.24` (core dependency and the `pounce` extra; was `>=0.23`).**
+  POUNCE 0.24.0 fixes wrong verdicts on its LP and QP routes:
+  - infeasible models were reported unbounded (pounce#1410) or optimal, when presolve
+    dropped a violated row;
+  - a `primal_infeasible` verdict could carry a Farkas ray that did not verify
+    (pounce#1411).
+
+  It also stops ending mixed-scale objectives at a saddle (pounce#1405), through a new
+  `hessian_diagonal_scaling` (default `auto`), and factors wide LPs and separable QPs
+  on the rows alone (pounce#1407). Its convexity test now judges each variable at its
+  own scale, so `solve_qp` refuses a Hessian with a tiny negative diagonal entry.
+  discopt already maps that refusal to `IndefiniteQPError`, and the QP then goes to
+  the NLP route. FERAL stays at 0.27.0. The breaking changes are in Rust APIs
+  (`QpOptions.kkt_col_elim`, an `FnMut` closure for `solve_with_presolve`) that
+  discopt does not use. The staged Pyodide wheel is POUNCE's own 0.24.0 build, from
+  the `v0.24.0` tag. The MIPcc27 image pins `pounce-solver==0.24.0`.
+- **The Rust MILP engine runs more of HiGHS's stack by default (#2674).** Twelve
+  default-OFF ports graduated on one section 5 panel (performance-plan section 193):
+  `DISCOPT_HIGHS_LP_OBJ_BOUND`, `DISCOPT_MILP_SYM_IMPLIED_INT`, `DISCOPT_MILP_ORBITOPE`,
+  `DISCOPT_LP_DUAL_DSE_CARRY`, `DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF`,
+  `DISCOPT_HIGHS_SEARCH_SEPA`, `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT`,
+  `DISCOPT_HIGHS_NODE_BASIS`, `DISCOPT_HIGHS_SYM_SB_CHILDREN`,
+  `DISCOPT_MILP_SYM_ORBITAL_CLOSURE`, `DISCOPT_HIGHS_RENS_INTEGRAL_RATE`,
+  `DISCOPT_HIGHS_DIVE_OBJ_LIMIT`; each keeps its `=0` opt-out. With the orbitope on, the
+  default orbital and orbitopal fixing stand aside for it. `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`
+  (one separation round after root RENS, as HiGHS) is new and default ON. The root
+  separation round cap (`DISCOPT_MILP_ROOT_SEPA_CAP`) stays an opt-in: inside the bundle it
+  still costs MIPLIB `enlight_hard` its certification (section 198). On the 12 #2674
+  MINLPLib MILP-route instances at 30 s the Rust engine certifies 4 by default (8 of 24
+  runs with the cap on) against the HiGHS route's 3 per run (6 of 24), and the
+  graphpart_clique-40/50/60 dual bounds moved from 47 / 34 / 0 at filing to 268 / 134 / 82
+  (262-346 / 216-232 / 74-382 with the cap). Faster dual simplex pivots (HiGHS's CHUZR,
+  DSE weights carried on the warm-start basis, slices hoisted out of the `HFactor` solves).
 
 - **`pounce-solver>=0.23` (core dependency and the `pounce` extra; was `>=0.22`).**
   POUNCE 0.23.0 fixes two false verdicts: contradictory constraints certified optimal
@@ -57,6 +124,40 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The Rust MILP engine's HiGHS search could return a point at or above the objective
+  cutoff (#2674, found through #2722's test).** `HighsEnv::accept` did not check
+  `objective_cutoff`, so a search run under a cutoff (where `Infeasible` is read as "nothing
+  beats the cutoff", an optimality proof) could report a point that does not beat it; on the
+  #2722 instance the search returned `Optimal -28` under the cutoff -28.5. Found points at
+  or above the cutoff and seeds above it are now refused (counter
+  `HighsIncumbentAboveCutoff`); a seed at the cutoff, a restarted search's own incumbent,
+  is kept.
+- **Exact residuals are no longer forgiven as cancellation noise (#2773).**
+  `verify_point` allowed `1e-9` times a row's term scale as floating-point noise. A row
+  built from constants, variables, `+ - * /`, `abs` and integer powers is now re-judged
+  on its exact rational residual whenever it passes only because of that allowance.
+  `64 j + 63 x b >= 65536 + 2^-15` at `j = 1024, b = 0` misses by exactly `2^-15`, and
+  two routes certified an objective one below the true minimum. Two exact proofs let
+  those routes close the search: the native spatial kernel fathoms an undecided node
+  whose integers are all fixed when a rational row is proved empty over its box, and
+  LP/NLP-BB adds a no-good for an integer assignment proved infeasible the same way.
+  A proof needs the row's exact enclosure to miss by more than the verifier's own
+  allowance plus a bound on the row's float rounding, so a decimal row such as
+  `0.1 x + 0.2 y <= 0.3`, exactly infeasible at `(1, 1)` by representation error, is
+  never proved empty. Both routes now certify the true optima (1025 and -0.001953125).
+- **The native MILP search closed a node on a rounded incumbent that cost more than
+  the node's LP bound (#2774).** A vertex integral within `INT_TOL` rounds to a point
+  that may use slack the vertex did not. The node is now kept open with a branch hint
+  on the rounded column unless the rounded point closes the node's own gap. The
+  reported case certified 0 against a feasible -0.0156252.
+- **Integral-row side rounding required only near-integral coefficients (#2775).**
+  `DISCOPT_MILP_ROW_SIDE_ROUND` (and the cut separators' integral-row view) accepted a
+  coefficient within `1e-9` of an integer, an error that scales with the column value:
+  `(1 + 2^-30) z` at `z = 8192` is `7.6e-6` off, and the rounded side cut off the
+  optimum. Coefficients must now be exactly integral.
+- **A requested `constr_viol_tol` now also holds active indicator and disjunct rows
+  (#2776).** The #2584 check judged only the algebraic rows, so an active `if_then`
+  row violated by `2.98e-8` was certified against a requested `1e-9`.
 - **The native spatial kernel certified a false optimum on MINLPLib `maxmineig2`
   (default options).** #2649's tolerance-robust Farkas verdict (a node LP empty only
   within the feasibility tolerance is bounded over the widened box, not fathomed) ran

@@ -1404,6 +1404,27 @@ def _log1p(E: Any, a: Any) -> Any:
     return E.select(E.compare("<", _abs(E, a), E.const_(_LOG1P_TAYLOR)), taylor, kahan_or_naive)
 
 
+def _expm1(E: Any, a: Any) -> Any:
+    """``exp(a) - 1`` accurately for small ``|a|``; the tape has no ``expm1`` opcode.
+
+    ``exp(a) - 1`` rounds ``exp(a)`` near 1 before subtracting, so its absolute
+    error is about ``eps`` however small ``a`` is: a row that rescales the result
+    accepted points it should reject (#2780). For ``|a| < 1`` the identity
+    ``expm1(a) = 2 exp(a/2) sinh(a/2)`` has no subtraction, and its derivatives
+    combine ``exp``, ``sinh`` and ``cosh`` of an argument within ``[-1/2, 1/2]``.
+    Outside that range ``exp(a) - 1`` is accurate, and the identity is not usable:
+    it forms ``0 * -inf`` for very negative ``a`` and its derivative cancels.
+
+    As in :func:`_log1p`, ``select`` evaluates both arms, so each is fed an
+    argument in its own safe range.
+    """
+    small = E.compare("<", _abs(E, a), E.const_(1.0))
+    half = E.const_(0.5) * E.select(small, a, E.const_(0.0))
+    near = E.const_(2.0) * E.exp(half) * E.sinh(half)
+    far = E.exp(E.select(small, E.const_(1.0), a)) - E.const_(1.0)
+    return E.select(small, near, far)
+
+
 def _sign(E: Any, a: Any) -> Any:
     """``sign(a)`` via nested selects; zero maps to 0.0 as in ``jnp.sign``.
 
@@ -1475,6 +1496,9 @@ def _lower_function(expr: FunctionCall, E: Any, args: list, budget: _Budget) -> 
     if name == "log1p":
         _require(args, 1, name)
         return _map(lambda a: _log1p(E, a), arg0())
+    if name == "expm1":
+        _require(args, 1, name)
+        return _map(lambda a: _expm1(E, a), arg0())
     if name == "atanh":
         _require(args, 1, name)
         return _map(lambda a: _atanh(E, a), arg0())

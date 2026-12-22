@@ -180,6 +180,7 @@ def _atom_sweep(rng, n):
     return {
         "exp": (np.exp, mp.exp, np.concatenate([rng.uniform(-745, 709, n), logu(-20, 2.5)])),
         "log1p": (np.log1p, mp.log1p, logu(-300, 300, signed=False)),
+        "expm1": (np.expm1, mp.expm1, logu(-300, 2.85)),
         "sinh": (np.sinh, mp.sinh, logu(-20, 2.85)),
         "cosh": (np.cosh, mp.cosh, logu(-20, 2.85)),
         "atan": (np.arctan, mp.atan, logu(-300, 300)),

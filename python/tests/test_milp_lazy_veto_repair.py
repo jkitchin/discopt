@@ -102,10 +102,12 @@ def model(D, prize, budget):
     return m, lazy
 
 
-# Seeds the repair fires on and whose repaired point the tree adopts (measured:
-# adopted on seeds 0, 4, 5, 6 of 0-7; on 7 it ran and found nothing better; on
-# 1, 2, 3 no vetoed point beat the incumbent).
-@pytest.mark.parametrize("seed", [0, 5, 6])
+# Seeds the repair fires on and whose repaired point the tree adopts. Re-measured
+# 2026-12-21 (#2674) after the feasibility jump's objective sign was fixed: its
+# earlier incumbent now leaves no vetoed point to repair on seeds 0, 4, 5, 6. Of
+# seeds 0-23 the repair runs and is adopted on 1, 2, 3, 7-10, 12-15, 17, 20, 23,
+# identically over 3 repetitions on 1, 2, 3, 8, 10, 13.
+@pytest.mark.parametrize("seed", [1, 2, 8])
 def test_repair_fires_is_adopted_and_keeps_the_optimum(seed):
     D, prize, budget = op(seed=seed)
     opt = hk(D, prize, budget)
@@ -122,7 +124,7 @@ def test_repair_fires_is_adopted_and_keeps_the_optimum(seed):
 
 def test_opt_out_runs_no_repair_and_reaches_the_same_optimum(monkeypatch):
     monkeypatch.setenv("DISCOPT_MILP_LAZY_REPAIR", "0")
-    D, prize, budget = op(seed=0)
+    D, prize, budget = op(seed=1)  # a seed the repair fires on (see above)
     m, lazy = model(D, prize, budget)
     r = m.solve(lazy_constraints=lazy, time_limit=60)
     assert r.solver_stats["milp_lazy/repair_attempts"] == 0
@@ -151,7 +153,7 @@ def test_an_offer_the_tree_rejects_is_not_counted_as_adopted(monkeypatch):
         return MILPResult(status=SolveStatus.OPTIMAL, x=bad, objective=-1e9, bound=-1e9)
 
     monkeypatch.setattr(ms, "solve_milp_with_lazy_cuts", fake)
-    D, prize, budget = op(seed=0)
+    D, prize, budget = op(seed=1)  # a seed the repair fires on (see above)
     m, lazy = model(D, prize, budget)
     r = m.solve(lazy_constraints=lazy, time_limit=60)
     st = r.solver_stats

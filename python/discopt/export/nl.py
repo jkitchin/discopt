@@ -17,6 +17,16 @@ opcodes. Key sections:
   G sections:         linear terms in objective (gradient)
   x section:          initial point (written when one is supplied)
 
+Precision: ``.nl`` has no ``expm1``, ``log1p`` or ``softplus``, so they are written as
+``exp(x) - 1``, ``log(1 + x)`` and ``log(1 + exp(x))``. These are exact
+algebraically but cancel in floating point: the first two lose relative accuracy
+near ``x = 0`` and the third for very negative ``x`` (about 1e-8 relative at
+``|x| = 1e-8``, everything below ``|x| = 1e-16``; softplus the same in
+``exp(x)``). A model that scales such a term up can get a different answer from
+the receiving solver than from ``Model.solve``, which evaluates the intrinsics
+directly (#2780). ``sinh``, ``cosh`` and ``tanh`` are written natively and are not
+affected.
+
 Reference: Gay, D.M. "Hooking Your Solver to AMPL" (2003).
 Inspired by Pyomo's NLv2Writer (pyomo/repn/plugins/nl_writer.py).
 """
@@ -1655,6 +1665,9 @@ class _NLWriter:
         if fname == "log1p":
             # log1p(x) = log(1 + x)
             return [f"o{_OP_LOG}\n", f"o{_OP_ADD}\n", "n1\n", expr.args[0]]
+        if fname == "expm1":
+            # expm1(x) = -1 + exp(x): `.nl` has no expm1 opcode
+            return [f"o{_OP_ADD}\n", "n-1\n", f"o{_OP_EXP}\n", expr.args[0]]
         if fname == "sigmoid":
             # sigmoid(x) = 1 / (1 + exp(-x))
             return [

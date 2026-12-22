@@ -224,7 +224,11 @@ impl<'a> View<'a> {
                 let c = c as usize;
                 act += v * colval[c];
                 maxabs[i] = maxabs[i].max(v.abs());
-                integral = integral && r.is_int[c] && (v - v.round()).abs() <= EPSILON;
+                // #2775: exactly integral coefficients only. HiGHS's
+                // `small_matrix_value` tolerance lets the error grow with the column
+                // value (`(1 + 2^-30) z` at `z = 8192` is `7.6e-6` off), and the
+                // rounded sides below would then cut a feasible point.
+                integral = integral && r.is_int[c] && v == v.round();
                 let (cl, cu) = (lo_bound(r.l[c]), up_bound(r.u[c]));
                 let (lo, hi) = if v > 0.0 {
                     (v * cl, v * cu)
@@ -641,8 +645,6 @@ pub struct RootSeparation {
     /// The clique table and the box it reads (#2225); `None` until the first round,
     /// or always under `DISCOPT_HIGHS_SEPA_CLIQUE=0`.
     cliques: Option<(CliqueTable, CliqueBox)>,
-    /// `localNumNeighbourhoodQueries` of `HighsSeparation`'s clique calls.
-    clique_queries: i64,
     /// Nonzeros of the model rows (`numNonzeros`, which bounds the neighbourhood work).
     model_nnz: usize,
     /// Cuts added to the pool across rounds.
@@ -801,7 +803,6 @@ impl RootSeparation {
             top_level,
             vbounds: None,
             cliques: None,
-            clique_queries: 0,
             model_nnz,
             cuts_generated: 0,
             ns,
@@ -1082,11 +1083,16 @@ impl RootSeparation {
             self.cliques = Some((table, cbox));
         }
         if let Some((table, cbox)) = self.cliques.as_mut() {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::SepHsClique);
             if !cbox.infeasible {
                 // `HighsSeparation::separationRound`: the clique separator runs before
                 // the LP separators, into the same pool (`addCut(..., integral=true)`).
                 let intcols: Vec<usize> = (0..r.ns).filter(|&j| r.is_int[j]).collect();
-                let found = table.separate_cliques(
+                // Serial HiGHS passes the table's own `numNeighbourhoodQueries` as the
+                // local count (`HighsSeparation.cpp`), so the query cap of
+                // `separateCliques` holds over the whole solve. A counter of the bridge's
+                // own, read by nothing, reset the cap on every call (#2674).
+                let found = table.separate_cliques_serial(
                     cbox,
                     &view.colval,
                     &intcols,
@@ -1094,7 +1100,6 @@ impl RootSeparation {
                     self.model_nnz as i64,
                     self.lp_iterations,
                     None,
-                    &mut self.clique_queries,
                 );
                 let mut sink = PoolSink {
                     pool: &mut self.pool,
@@ -1125,6 +1130,7 @@ impl RootSeparation {
             }
         }
         {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::SepHsTableau);
             self.tableau.num_calls += 1;
             let seed = self.random_seed as i64 + self.lp_iterations + self.pool.num_cuts();
             let mut sink = PoolSink {
@@ -1145,6 +1151,7 @@ impl RootSeparation {
             }
         }
         {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::SepHsPath);
             self.path.num_calls += 1;
             let seed = self.random_seed as i64 + self.lp_iterations + self.pool.num_cuts();
             let mut sink = PoolSink {
@@ -1165,6 +1172,7 @@ impl RootSeparation {
             }
         }
         if modk_enabled() {
+            let _t = crate::profile::Timer::new(crate::profile::Phase::SepHsModk);
             let seed = self.random_seed as i64 + self.lp_iterations + self.pool.num_cuts();
             let mut sink = PoolSink {
                 pool: &mut self.pool,

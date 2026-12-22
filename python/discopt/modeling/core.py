@@ -2631,6 +2631,7 @@ _ELEMENTWISE_FUNCS: frozenset = frozenset(
         "log2",
         "log10",
         "log1p",
+        "expm1",
         "sqrt",
         "sin",
         "cos",
@@ -3483,6 +3484,16 @@ def erf(x: Union[Expression, float]) -> Expression:
 def log1p(x: Union[Expression, float]) -> Expression:
     """Numerically stable log(1 + x) (x > -1)."""
     return FunctionCall("log1p", _wrap(x))
+
+
+def expm1(x: Union[Expression, float]) -> Expression:
+    """Numerically stable exp(x) - 1.
+
+    ``exp(x) - 1`` loses the digits of ``x`` as ``x`` approaches zero, because
+    ``exp(x)`` is rounded near 1 before the subtraction. Use ``expm1`` where a
+    model scales or cancels that difference.
+    """
+    return FunctionCall("expm1", _wrap(x))
 
 
 def tanh(x: Union[Expression, float]) -> Expression:
@@ -12232,7 +12243,7 @@ class Model:
             return tol if 0.0 < tol < ABS_TOL else None
 
         def _withhold_requested_feasibility_certificate(
-            res: "SolveResult", evaluator=None, declared=None
+            res: "SolveResult", evaluator=None, declared=None, logic=None
         ) -> None:
             """#2584: no certificate on a point outside the caller's ``constr_viol_tol``.
 
@@ -12252,6 +12263,13 @@ class Model:
             still published, ``feasible`` and uncertified; ``bound`` is untouched.
             ``solver_stats["certificate/requested_feasibility_excess"]`` records
             the measured excess (clamped at 0) whenever the check runs.
+
+            #2776: the rows judged include the declared logic's rows that must hold
+            at the point -- each active indicator's row, each disjunction's closest
+            disjunct -- as the #1537 E repair already judges them. With the base rows
+            alone an active ``if_then`` row violated by 2.98e-8 was certified against
+            a requested 1e-9 (``excess = 0.0``). Only the choice of active rows reads
+            the snapped integers; every row is measured at the published point.
             """
             tol = _requested_feasibility_tol()
             if tol is None or not res.x or res.objective is None:
@@ -12271,7 +12289,12 @@ class Model:
                 from discopt._affine_evaluator import post_solve_evaluator
 
                 evaluator = post_solve_evaluator(self)
-                declared = _declared_vars_entry if _model_unchanged_since_entry() else None
+                if _model_unchanged_since_entry():
+                    declared = _declared_vars_entry
+                    logic = _declared_logic_now()
+                else:
+                    declared = None
+                    logic = None
             _names = [d.name for d in (declared or self._variables)]
             if not set(_names) <= set(res.x):
                 excess, where, n_cmp = _np.inf, "the result lacks a column", 0
@@ -12282,9 +12305,28 @@ class Model:
                         for n in _names
                     ]
                 )
-                excess, where, n_cmp = absolute_feasibility_excess(
-                    self, _flat, evaluator=evaluator, variables=declared
-                )
+                _rows_ev = evaluator
+                if logic is None and any(
+                    type(c) is not Constraint for c in (_declared_cons_entry or ())
+                ):
+                    # Logic rows exist but none were frozen with the evaluator
+                    # (the post-solve model changed): they cannot be judged, so the
+                    # requested tolerance cannot be confirmed.
+                    excess, where, n_cmp = _np.inf, "non-algebraic rows not judged", 0
+                else:
+                    if logic:
+                        from discopt.validation.feasibility import (
+                            _DeclaredModelView,
+                            snap_integers,
+                        )
+
+                        _view = _DeclaredModelView(self, declared) if declared is not None else self
+                        _rows_ev = logic.realised_evaluator(
+                            _view, snap_integers(_view, _flat), evaluator
+                        )
+                    excess, where, n_cmp = absolute_feasibility_excess(
+                        self, _flat, evaluator=_rows_ev, variables=declared
+                    )
             stats = res.solver_stats = dict(res.solver_stats or {})
             stats["certificate/requested_feasibility_excess"] = float(max(excess, 0.0))
             if excess <= tol:
@@ -13028,7 +13070,19 @@ class Model:
             _EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit)
         )
         _PREWORK.kept_back = _kept_back
+        _primary_base = _primary_tl
         _primary_tl = max(0.0, _primary_tl - _kept_back)
+        # The scopes entered below and the constant-objective check run before the
+        # primary starts (about 1.5 ms measured on PR #2782's CI, which overshot the
+        # test's 1 ms slack): the primary gets what is left of an absolute deadline
+        # fixed here, and that work joins ``kept_back`` so
+        # ``last_solve_kept_back_seconds()`` still reports the deduction exactly.
+        _primary_deadline = _time.perf_counter() + _primary_tl
+
+        def _primary_time_limit() -> float:
+            left = max(0.0, _primary_deadline - _time.perf_counter())
+            _PREWORK.kept_back = max(_PREWORK.kept_back, _primary_base - left)
+            return max(0.0, _primary_base - _PREWORK.kept_back)
 
         _gp_fallback: list = []
         _gp_token = _GP_FALLBACK_POINT.set(_gp_fallback)
@@ -13050,7 +13104,7 @@ class Model:
                     if _const_pre is not None
                     else solve_model(
                         self,
-                        time_limit=_primary_tl,
+                        time_limit=_primary_time_limit(),
                         incumbent_time_extension=_fb_extension,
                         gap_tolerance=gap_tolerance,
                         abs_gap_tolerance=abs_gap_tolerance,
@@ -13771,7 +13825,7 @@ class Model:
             # #2584: after the repair, so the published point is the one judged.
             if _verify_snap is not None and _verify_snap_vars is not None:
                 _withhold_requested_feasibility_certificate(
-                    result, _verify_snap[0], _verify_snap_vars
+                    result, _verify_snap[0], _verify_snap_vars, _verify_snap_logic
                 )
             else:
                 _withhold_requested_feasibility_certificate(result)

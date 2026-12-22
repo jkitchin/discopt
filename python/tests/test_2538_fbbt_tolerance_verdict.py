@@ -2,8 +2,9 @@
 
 The row ``5*y*y - 0.53*y >= rhs + d``, with ``y`` in ``[0.76, 3.83]`` and ``rhs`` the
 double value of the body at ``y = 3.83``, is tight at that corner. For ``0 < d <= 1e-6``
-the model is infeasible in exact arithmetic but ``y = 3.83`` is feasible within
-tolerance, and ``verify_point`` accepts it.
+the model is infeasible in exact arithmetic but feasible within tolerance:
+``verify_point`` accepts ``y = 3.83`` for ``d`` within its exact-residual allowance
+(``d = 1e-12``) and a point just past the bound, inside the bounds tolerance, beyond it.
 
 Measured on ``6e641f2`` before the fix: with an unused integer ``z`` in the model (which
 sends it to the root-FBBT path), ``d = 1e-9`` was certified ``infeasible`` by root FBBT
@@ -53,10 +54,15 @@ def test_root_fbbt_still_refutes_a_miss_beyond_tolerance(d):
     assert any(lo - hi > FEAS_TOL for lo, hi in zip(lb, ub)), (lb, ub)
 
 
-@pytest.mark.parametrize("d", [1e-12, 1e-9])
-def test_solve_does_not_certify_infeasible(d):
+@pytest.mark.parametrize(("d", "past_bound"), [(1e-12, 0.0), (1e-9, 1e-10)])
+def test_solve_does_not_certify_infeasible(d, past_bound):
+    # The witness that the model is not infeasible. At d = 1e-9 it is no longer
+    # y = U itself: the row misses there by exactly 1e-9 with y on its bound (no
+    # move absorbs it, #1254), which only the cancellation-noise allowance forgave
+    # until #2773 re-judged rational rows exactly. y = U + 1e-10, inside the
+    # bounds tolerance, satisfies the row.
     m = _model(d)
-    assert verify_point(m, [U, 0.0], with_objective=True).ok
+    assert verify_point(m, [U + past_bound, 0.0], with_objective=True).ok
     r = m.solve(time_limit=20)
     assert r.status != "infeasible", (r.status, r.algorithm_route)
     if r.status == "optimal":

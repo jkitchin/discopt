@@ -251,6 +251,79 @@ pub(super) fn clamp_to_box(v: f64, lo: f64, hi: f64) -> f64 {
     v.min(hi).max(lo)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Overrides `DISCOPT_HIGHS_SB_DEGENERACY_KKT` for this thread.
+    pub(super) static FORCE_SB_DEGENERACY_KKT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Branchings on this thread whose degeneracy factor turned strong branching off.
+    pub(super) static SB_DEGENERATE_OFF: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// HiGHS's dual infeasibility of one nonbasic column in `getVariableKktFailures`, as
+/// `computeLPDegneracy` reads it through `max_dual_infeasibility`: none for a fixed
+/// column or one whose interval is at most sqrt(`feastol`) long (its dual may take
+/// either sign), `|d|` for a free column, else the wrong-signed part of `d` for the
+/// bound it sits at.
+pub(super) fn kkt_dual_infeasibility(
+    at_upper: bool,
+    lo: f64,
+    hi: f64,
+    d: f64,
+    feastol: f64,
+) -> f64 {
+    // Not `lo < hi`, NaN included: a fixed (or undefined) interval.
+    if lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
+        0.0
+    } else if lo <= -INF && hi >= INF {
+        d.abs()
+    } else if (hi - lo) * (hi - lo) > feastol {
+        if at_upper {
+            d.max(0.0)
+        } else {
+            (-d).max(0.0)
+        }
+    } else {
+        0.0
+    }
+}
+
+/// `DISCOPT_HIGHS_SB_DEGENERACY_KKT` (#2674; default OFF, `=1` turns it on): [`HighsEval::lp_degeneracy`] takes its dual tolerance as HiGHS's
+/// `getVariableKktFailures` does, on the node LP's own bounds -- a fixed column, or one
+/// whose interval is shorter than sqrt(feastol), has no dual infeasibility, and a free
+/// column has `|d|`. The legacy measure counted every nonbasic column, so a column a
+/// branching had fixed (its dual of either sign) became the tolerance, no column then
+/// read as fixed, and the factor reached 10^3 below the root: `minrel = 0` for the rest
+/// of the search (tls5: 692, 168, 52, ... from depth 2). Bound-changing through
+/// branching only. Read per call, refusing garbage.
+///
+/// **Why it is not the default.** Its §5 panel (MIPLIB-38 + M, 2 reps, 20 s) was
+/// cert-clean on bar 1 and gained `gsvm2rl3` and `neos-2624317-amur` in every rep, but
+/// lost `enlight_hard` in every rep (certified at 1,749 nodes OFF, open at 20 s ON), and
+/// nodes over the both-certified rows rose 17,095 -> 21,002. With the fix the factor is
+/// 1.0 at every enlight8 branching, as HiGHS's is: the legacy measure switched strong
+/// branching off there by accident, which found the optimum sooner (node 656 against
+/// 2,287; HiGHS finds it in its first dive). What would change that: a search that finds
+/// enlight's optimum without relying on that accident (#2700). `performance-plan.md`
+/// section 196; row in `docs/dev/flag-retirement-audit.md`.
+pub(super) fn sb_degeneracy_kkt_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_SB_DEGENERACY_KKT.with(|f| f.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_HIGHS_SB_DEGENERACY_KKT") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!(
+                "DISCOPT_HIGHS_SB_DEGENERACY_KKT={other:?} is not recognized (expected 1 or 0)"
+            ),
+        },
+    }
+}
+
 /// The strong-branching budget of HiGHS 1.16.1's `HighsSearch::branch` (#2454):
 /// `(getStrongBranchingLpIterations(), sbmaxiters)`. The counts are the solve's
 /// (`getTotalLpIterations` and `getStrongBranchingLpIterations` add `mipdata_`'s, which
@@ -307,7 +380,7 @@ impl HighsEval {
     /// discopt's rows; a row's basis status is its slack's, a row is an equality when
     /// it has no slack or a fixed one; the dual tolerance is the LP's own maximum
     /// dual infeasibility).
-    pub fn lp_degeneracy(&self, ctx: &NodeCtx<'_>, basis: &Basis, y: &[f64]) -> f64 {
+    pub fn lp_degeneracy(&self, ctx: &NodeCtx<'_>, basis: &Basis, y: &[f64], feastol: f64) -> f64 {
         let (m, ns) = (ctx.m_w, ctx.ns);
         let mut slack_of: Vec<Option<usize>> = vec![None; m];
         for j in ns..ctx.n_w {
@@ -317,16 +390,45 @@ impl HighsEval {
             }
         }
         let dual_of = |j: usize| ctx.c_w[j] - ctx.csc_rc.dot(j, y);
-        // `max_dual_infeasibility` over the nonbasic columns.
+        // `max_dual_infeasibility` over the nonbasic columns. Under
+        // `DISCOPT_HIGHS_SB_DEGENERACY_KKT`, as HiGHS's `getVariableKktFailures`
+        // measures it on the node LP's bounds ([`kkt_dual_infeasibility`]): a fixed column,
+        // or one whose interval is shorter than sqrt(feastol), has none (its dual may
+        // take either sign), and a free one has `|d|`. Counting a column a branching
+        // fixed made its dual the tolerance, so no nonbasic column read as fixed and the
+        // factor reached 10^3 at every node below the root, which turned strong
+        // branching off for the whole search (measured on tls5: 692, 168, 52, ...).
         let mut dualtol = 0.0f64;
+        let kkt = sb_degeneracy_kkt_enabled();
+        if kkt {
+            crate::profile::incr(crate::profile::Ctr::HighsSbDegeneracyKkt);
+        }
         for j in 0..ctx.n_w {
             let st = basis.col_status.get(j).copied().unwrap_or(BASIC);
-            let d = dual_of(j);
-            if st == AT_LOWER {
-                dualtol = dualtol.max(-d);
-            } else if st == AT_UPPER {
-                dualtol = dualtol.max(d);
+            if !kkt {
+                // Legacy (the default; `DISCOPT_HIGHS_SB_DEGENERACY_KKT` unset or `=0`): every
+                // nonbasic column.
+                let d = dual_of(j);
+                if st == AT_LOWER {
+                    dualtol = dualtol.max(-d);
+                } else if st == AT_UPPER {
+                    dualtol = dualtol.max(d);
+                }
+                continue;
             }
+            if st == BASIC {
+                continue;
+            }
+            let (lo, hi) = match &self.last_box {
+                Some((bl, bu)) => (bl[j], bu[j]),
+                None if j < ctx.ns => (self.dom.col_lower[j], self.dom.col_upper[j]),
+                None => (ctx.l_w[j], ctx.u_w[j]),
+            };
+            if lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
+                continue;
+            }
+            let inf = kkt_dual_infeasibility(st == AT_UPPER, lo, hi, dual_of(j), feastol);
+            dualtol = dualtol.max(inf);
         }
         let (mut fixed_rows, mut inequalities, mut basic_equalities) = (0i64, 0i64, 0i64);
         for i in 0..m {
@@ -480,12 +582,15 @@ impl HighsEval {
                 }
             }
             let degeneracy = match (&self.basis, &self.last_dual) {
-                (Some(b), Some(y)) => self.lp_degeneracy(ctx, &b.clone(), &y.clone()),
+                (Some(b), Some(y)) => self.lp_degeneracy(ctx, &b.clone(), &y.clone(), bc.feastol),
                 _ => 1.0,
             };
             pc.set_degeneracy_factor(degeneracy);
             if degeneracy >= 10.0 {
                 pc.set_min_reliable(0);
+                crate::profile::incr(crate::profile::Ctr::HighsSbDegenerateOff);
+                #[cfg(test)]
+                SB_DEGENERATE_OFF.with(|c| c.set(c.get() + 1));
             }
             down_lb = cur.lower_bound;
             up_lb = cur.lower_bound;
@@ -554,6 +659,9 @@ impl HighsEval {
                     cur.decision.col,
                 )),
             };
+        }
+        if cur.decision.col == -1 {
+            self.hinted_branching(&mut cur);
         }
         if cur.decision.col == -1 {
             self.fallback_branching(ctx, pc, &mut cur, bc);
@@ -656,6 +764,33 @@ impl HighsEval {
 
     /// The fallback of `branchImpl` when no candidate came out of selection (the LP
     /// has no trusted fractional point): any unfixed integer column by score.
+    /// #2163/#2774: a node handed back open on a near-integral vertex
+    /// ([`NodeLpVerdict::SnapRefused`]) carries the column whose rounding moved; no
+    /// column is fractional past `feastol`, so split that one at its LP value
+    /// (`x_j <= floor`, `x_j >= ceil`). Only a value strictly inside the column's
+    /// current domain is split, so both children shrink it; otherwise nothing is
+    /// decided and HiGHS's fallback rule picks a column.
+    fn hinted_branching(&mut self, cur: &mut NodeData) {
+        let (Some(j), Some(x)) = (self.branch_hint, self.point.as_ref()) else {
+            return;
+        };
+        let Some(&xj) = x.get(j) else { return };
+        let (lo, hi) = (self.dom.col_lower[j], self.dom.col_upper[j]);
+        if !(xj > lo && xj < hi) || xj == xj.floor() {
+            return;
+        }
+        let v = xj.ceil();
+        // As the fallback does: `branching_point == val` keeps a split on a value
+        // within `feastol` of an integer out of the pseudocosts (its distance is
+        // ~1e-6, so the per-unit cost would be meaningless).
+        cur.branching_point = v;
+        cur.decision = QDomainChange {
+            col: j as i32,
+            upper: false,
+            val: v,
+        };
+    }
+
     fn fallback_branching(
         &mut self,
         ctx: &NodeCtx<'_>,
@@ -1062,6 +1197,19 @@ impl HighsEval {
                         );
                         return None;
                     }
+                }
+                // HiGHS's `kObjectiveBound` probe (`HighsLpRelaxation::run` returns
+                // `kInfeasible`): the infeasible-probe arm, with the dual bound proof
+                // for conflict analysis.
+                NodeLpVerdict::CutoffProved { .. } => {
+                    pc.conflict(ctx, &mut self.dom, BranchConflict::Bound(nl.rc_dual()));
+                    pc.add_cutoff_observation(col, upbranch);
+                    self.dom.backtrack();
+                    self.dom.clear_changed_cols();
+                    self.restore(&parent_basis, &parent_point, &parent_redcost, &parent_dual);
+                    self.basis_d = parent_basis_d.clone();
+                    self.commit_child(cur, under, steps, col, oupper, oval, fracval, 0, None);
+                    return None;
                 }
                 NodeLpVerdict::InfeasibleProved => {
                     pc.conflict(ctx, &mut self.dom, BranchConflict::Farkas(&nl.sol.dual));

@@ -96,6 +96,11 @@ def _solve(name, monkeypatch, gate, time_limit=60.0):
     # lifted nvs14 at the root (1 node, same certified objective), so the gate no
     # longer wins there.
     monkeypatch.setenv("DISCOPT_HIGHS_RESTART", "0")
+    # And DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT (graduated 2026-12-21 with the #2674
+    # bundle): the lifted nvs14 then certifies in 2 nodes (7 with only this one off, 8
+    # with the whole bundle off; un-lifted 3), same certified objective -40358.1547693,
+    # so the gate no longer wins there.
+    monkeypatch.setenv("DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT", "0")
     return from_nl(_path(name)).solve(time_limit=time_limit)
 
 

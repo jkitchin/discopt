@@ -1947,6 +1947,8 @@ def _monotone_function_value(func_name: str, value: float) -> float:
         if value <= -1.0:
             return -float("inf")
         return float(np.log1p(value))
+    if func_name == "expm1":
+        return float("inf") if value > 709.0 else float(np.expm1(value))
     if func_name == "sqrt":
         if value < 0.0:
             return float("nan")
@@ -1965,6 +1967,7 @@ _MONOTONE_EXACT_VALUES: dict[str, dict[float, float]] = {
     "log2": {1.0: 0.0},
     "log10": {1.0: 0.0},
     "log1p": {0.0: 0.0},
+    "expm1": {0.0: 0.0},
 }
 
 
@@ -1989,7 +1992,10 @@ def _monotone_value_directed(func_name: str, value: float, *, lower: bool) -> fl
     out = lib_down(raw)
     # exp is positive everywhere: an underflowed ``exp(-800) = 0`` widened down to
     # ``-5e-324`` is a valid but needlessly negative bound; 0 is exact and sound.
-    return max(out, 0.0) if func_name == "exp" else out
+    if func_name == "exp":
+        return max(out, 0.0)
+    # Likewise expm1 > -1 everywhere.
+    return max(out, -1.0) if func_name == "expm1" else out
 
 
 def _affine_value_directed(coeff: float, offset: float, value: float, *, lower: bool) -> float:
@@ -2017,6 +2023,8 @@ def _inverse_monotone_upper(func_name: str, rhs: float) -> Optional[float]:
         return float("inf") if rhs > 308.0 else lib_up(float(10.0**rhs))
     if func_name == "log1p":
         return sub_up(lib_up(_safe_exp(rhs)), 1.0)
+    if func_name == "expm1":
+        return None if rhs <= -1.0 else lib_up(float(np.log1p(rhs)))
     if func_name == "sqrt":
         if rhs < 0.0:
             return None
@@ -2041,6 +2049,8 @@ def _inverse_monotone_lower(func_name: str, rhs: float) -> Optional[float]:
         return 0.0 if rhs < -324.0 else lib_down(float(10.0**rhs))
     if func_name == "log1p":
         return sub_down(lib_down(_safe_exp(rhs)), 1.0)
+    if func_name == "expm1":
+        return None if rhs <= -1.0 else lib_down(float(np.log1p(rhs)))
     if func_name == "sqrt":
         if rhs <= 0.0:
             return None
@@ -2054,6 +2064,7 @@ _MONOTONE_DOMAINS: dict[str, tuple[Optional[float], Optional[float]]] = {
     "log2": (0.0, None),
     "log10": (0.0, None),
     "log1p": (-1.0, None),
+    "expm1": (None, None),
     "sqrt": (0.0, None),
 }
 

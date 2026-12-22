@@ -99,7 +99,7 @@ def test_custom_call_parameter_derivative():
 
 # Every FunctionCall name the NLP compiler lowers, with a point inside its domain.
 _UNARY = [
-    "exp", "log", "log2", "log10", "sqrt", "sin", "cos", "tan", "atan", "sinh",
+    "exp", "expm1", "log", "log2", "log10", "sqrt", "sin", "cos", "tan", "atan", "sinh",
     "cosh", "asin", "acos", "tanh", "asinh", "acosh", "atanh", "erf", "log1p",
     "sigmoid", "softplus", "abs", "sign", "entropy",
 ]  # fmt: skip

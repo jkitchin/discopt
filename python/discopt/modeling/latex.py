@@ -881,6 +881,8 @@ class _Renderer:
         if name == "log1p" and len(args) == 1:
             one_plus = self._join([(False, Constant(1.0), False), (False, args[0], False)])
             return rf"\ln{_delim(one_plus)}", _P_ATOM
+        if name == "expm1" and len(args) == 1:
+            return rf"\mathrm{{e}}^{{{self.render(args[0])}}} - 1", _P_ADD
         if name == "softplus" and len(args) == 1:
             return rf"\ln{_delim(r'1 + \mathrm{e}^{' + self.render(args[0]) + '}')}", _P_ATOM
         if name == "sigmoid" and len(args) == 1:

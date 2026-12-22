@@ -257,6 +257,9 @@ from discopt.modeling import (
     exp as exp,
 )
 from discopt.modeling import (
+    expm1 as expm1,
+)
+from discopt.modeling import (
     floor as floor,
 )
 from discopt.modeling import (

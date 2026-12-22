@@ -55,17 +55,15 @@ from __future__ import annotations
 
 import ast
 import os
-import statistics
 from pathlib import Path
 
 import pytest
 from discopt import solver_tuning
 from discopt.modeling.core import ObjectiveSense, from_nl
 from discopt.solver_tuning import (
-    HEURISTIC_ENTRY_SHARE,
     ROLE2_SATURATION_S,
+    ROOT_PUMP_IMPROVER_SHARE,
     SolverTuning,
-    heuristic_entry_share,
     saturate_role2,
 )
 
@@ -112,33 +110,87 @@ def test_carve_is_inert_when_flag_off():
 
 
 # --------------------------------------------------------------------------- #
-# The finder-entry share                                                      #
+# The root pump's share once a point is held (#2566)                          #
 # --------------------------------------------------------------------------- #
 
 
-def _with_entry_share(on: bool):
-    return solver_tuning.enter_scope(SolverTuning(heuristic_entry_share=on))
-
-
 @pytest.mark.unit
-def test_finder_entry_share_is_bounded_when_on():
-    """A finder heuristic must fit a SHARE of the remainder, not all of it."""
-    token = _with_entry_share(True)
+@pytest.mark.parametrize(
+    "left, held, tuning, granted",
+    [
+        # A point is held: a quarter of what is left...
+        (100.0, True, {}, ROOT_PUMP_IMPROVER_SHARE * 100.0),
+        # ...but never less than the NLP estimate the entry gate admitted it on...
+        (5.0, True, {}, 2.0),
+        # ...and never past the solve's own deadline.
+        (1.5, True, {}, 1.5),
+        # No point held: the stage is a finder and keeps the whole budget.
+        (100.0, False, {}, 100.0),
+        (100.0, True, {"root_pump_improver_share": False}, 100.0),
+        # No share of a wall clock may decide the work of a deterministic solve.
+        (100.0, True, {"deterministic": True}, 100.0),
+    ],
+)
+def test_root_pump_stage_grant(monkeypatch, left, held, tuning, granted):
+    """The stage's grant, on a frozen clock: no machine speed enters."""
+    import discopt.solver as S
+
+    monkeypatch.setattr(S.time, "perf_counter", lambda: 1000.0)
+    token = solver_tuning.enter_scope(SolverTuning(**tuning))
     try:
-        assert heuristic_entry_share() == pytest.approx(HEURISTIC_ENTRY_SHARE)
-        assert 0.0 < HEURISTIC_ENTRY_SHARE < 1.0
+        deadline = S._finder_stage_deadline(1000.0 + left, held, min_grant=2.0)
     finally:
         solver_tuning.reset_current(token)
+    assert deadline - 1000.0 == pytest.approx(granted)
 
 
-@pytest.mark.unit
-def test_finder_entry_share_is_the_legacy_rule_when_off():
-    """Flag off must reproduce "it may consume everything" exactly."""
-    token = _with_entry_share(False)
-    try:
-        assert heuristic_entry_share() == 1.0
-    finally:
-        solver_tuning.reset_current(token)
+class _AtThePump(BaseException):
+    """Ends the solve at the root pump's first call (no handler swallows it)."""
+
+
+@pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
+@pytest.mark.parametrize("on", [True, False], ids=["default", "opt_out"])
+def test_root_pump_is_capped_in_a_solve_that_already_holds_a_point(monkeypatch, on):
+    """#2566 end to end: the heuristics-first point, which is kept off the tree, still
+    counts as held, so the root pump gets the capped deadline.
+
+    ``wallfix`` reaches the stage in a fraction of a second holding such a point and
+    with no incumbent in the tree (measured), which is the case the tree alone cannot
+    see. The solve is stopped at the pump: the assertion is on the deadline the pump is
+    handed, not on what a wall-clock budget let the solve reach.
+    """
+    import discopt._relax.primal_heuristics as ph
+    import discopt.solver as S
+
+    monkeypatch.setenv("DISCOPT_ROOT_PUMP_IMPROVER_SHARE", "1" if on else "0")
+    monkeypatch.setattr(S, "_root_pump_skip_enabled", lambda: False)
+    stages: list[tuple[float, bool, float]] = []
+    pumps: list[float] = []
+    real_stage = S._finder_stage_deadline
+
+    def stage(outer, held=False, **kw):
+        got = real_stage(outer, held, **kw)
+        stages.append((outer, held, got))
+        return got
+
+    def pump(*args, **kw):
+        pumps.append(kw["deadline"])
+        raise _AtThePump
+
+    monkeypatch.setattr(S, "_finder_stage_deadline", stage)
+    monkeypatch.setattr(ph, "round_and_fix", pump)
+    with pytest.raises(_AtThePump):
+        from_nl(str(_DATA / "wallfix.nl")).solve(time_limit=100.0, gap_tolerance=1e-4)
+
+    assert len(stages) == 1 and len(pumps) == 1
+    outer, held, got = stages[0]
+    assert held, "the solve held a heuristics-first point and the stage did not know"
+    assert pumps[0] == got, "the pump ran on another deadline than the stage's"
+    if on:
+        # The share is of what was left at the stage, so well over half is withheld.
+        assert outer - got > 50.0
+    else:
+        assert got == outer
 
 
 # --------------------------------------------------------------------------- #
@@ -482,7 +534,7 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         "solver.py",
         "return min(",
         1,
-        # ``_finder_stage_deadline``: the #1153 stage cap itself. A share of the
+        # ``_finder_stage_deadline``: the stage cap itself (#1153, #2566). A share of the
         # caller's remaining budget, and therefore a carve — but one that is
         # min'd against the role-1 deadline, so it can only ever REDUCE a stage's
         # clock, never grant work that grows with ``time_limit``. Recorded rather
@@ -622,25 +674,12 @@ def test_the_saturated_sites_stay_saturated():
 # The behavioural gate                                                        #
 # --------------------------------------------------------------------------- #
 
-#: The budgets the throughput collapse was measured at. 5 s refuses the
-#: feasibility pump and 10 s admits it; see the plan doc §6.2.
-_SMALL, _LARGE = 5.0, 10.0
-
-#: Instances where the collapse reproduced with ZERO spread over three
-#: repetitions (7 -> 3 and 7 -> 3 nodes). Selected by that measured property, not
-#: by name (CLAUDE.md §2) — the selection run is
-#: ``scratchpad/i1153/reps.py``. ``tspn12`` is deliberately excluded: the pump is
-#: PRODUCTIVE there (it finds 262.647 against 282.244), so it is the case the
-#: share rule should *not* be judged on, and §6.3 records that it loses that
-#: incumbent.
+#: Instances whose root pump took the budget the search needed (#1153, #2566).
+#: Selected by that measured property (CLAUDE.md §2).
 _COLLAPSE_PANEL = ("heatexch_gen2", "tspn10")
 
 #: A ladder for the general property, over the budgets where #1153's harm lives.
 _LADDER = (5.0, 10.0, 20.0)
-
-
-def _nodes(path: Path, tl: float) -> int:
-    return int(from_nl(str(path)).solve(time_limit=tl, gap_tolerance=1e-4).node_count or 0)
 
 
 def _solve(path: Path, tl: float):
@@ -669,94 +708,30 @@ def _worse(a: float | None, b: float | None, minimize: bool) -> bool:
 @pytest.mark.slow
 @pytest.mark.correctness
 @pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
-def test_finder_entry_share_stops_the_throughput_collapse():
-    """Doubling the budget must not HALVE the tree (#1153's throughput half).
+def test_incumbent_quality_is_monotone_in_time_limit():
+    """More budget must never yield a worse incumbent (#1153's gate), on the shipped
+    defaults.
 
-    The legacy arm is run as a **control**: without it, an arm that collapsed for
-    some unrelated reason — or a panel where the pump stopped being admitted at
-    all — would read as a pass (CLAUDE.md §6). When the control does not
-    reproduce the collapse this **skips** rather than fails, because the absence
-    of the defect on a machine is not a regression in the code.
-
-    Arms are interleaved within each repetition and the comparison is over the
-    per-cell **median**, because a single OFF/ON draw is not a measurement here:
-    `heatexch_gen2` is bimodal at these budgets on some machines (measured
-    ``[7, 3]``, sd 2.0), and a sequential one-shot pair would redden the build on
-    an unlucky draw with no defect present (CLAUDE.md §9).
+    A statement about wall-clock budgets, so it is measured on them. The mechanism it
+    guards is checked without a clock by ``test_root_pump_stage_grant`` and
+    ``test_root_pump_is_capped_in_a_solve_that_already_holds_a_point``. A ``share``
+    arm and a node-count test ran beside this one while #1153's
+    ``DISCOPT_HEUR_ENTRY_SHARE`` existed; #2566 retired that flag, and the node count
+    under a 5 s and a 10 s wall answered for the machine as much as for the code.
     """
-    reps = 2
-    samples: dict[tuple[str, str, float], list[int]] = {}
-    for _rep in range(reps):
-        for name in _COLLAPSE_PANEL:
-            path = _DATA / f"{name}.nl"
-            if not path.exists():
-                continue
-            for tl in (_SMALL, _LARGE):
-                for arm, on in (("legacy", False), ("share", True)):
-                    token = _with_entry_share(on)
-                    try:
-                        samples.setdefault((name, arm, tl), []).append(_nodes(path, tl))
-                    finally:
-                        solver_tuning.reset_current(token)
-
-    def med(name: str, arm: str, tl: float) -> float:
-        return statistics.median(samples[(name, arm, tl)])
-
-    compared = 0
-    control_collapsed = 0
-    failures: list[str] = []
-    for name in _COLLAPSE_PANEL:
-        if (name, "legacy", _SMALL) not in samples:
-            continue
-        compared += 1
-        if med(name, "legacy", _LARGE) < med(name, "legacy", _SMALL):
-            control_collapsed += 1
-        if med(name, "share", _LARGE) < med(name, "share", _SMALL):
-            failures.append(
-                f"{name}: share ON still collapses {med(name, 'share', _SMALL)} -> "
-                f"{med(name, 'share', _LARGE)} nodes ({_SMALL}s -> {_LARGE}s); "
-                f"control {med(name, 'legacy', _SMALL)} -> {med(name, 'legacy', _LARGE)}; "
-                f"raw {samples[(name, 'share', _SMALL)]} / {samples[(name, 'share', _LARGE)]}"
-            )
-
-    assert compared > 0, "no panel instance was vendored — this test measured nothing"
-    if control_collapsed == 0:
-        pytest.skip(
-            "the legacy arm did not reproduce the throughput collapse on this "
-            "machine, so the treatment arm is unfalsifiable here (CLAUDE.md §6); "
-            "re-derive the panel with scratchpad/i1153/reps.py"
-        )
-    assert not failures, "\n".join(failures)
-
-
-@pytest.mark.slow
-@pytest.mark.correctness
-@pytest.mark.skipif(not _DATA.is_dir(), reason="MINLPLib corpus not vendored")
-@pytest.mark.parametrize("share_on", [False, True], ids=["legacy", "share"])
-def test_incumbent_quality_is_monotone_in_time_limit(share_on):
-    """More budget must never yield a worse incumbent (#1153's gate).
-
-    Parametrised over BOTH arms on purpose. Gating only the flag-on arm would
-    leave the **shipped default path** — the flag is default-off — with no
-    monotonicity gate at all, which is the one configuration every user gets.
-    """
-    token = _with_entry_share(share_on)
     comparisons = 0
     violations: list[str] = []
-    try:
-        for name in _COLLAPSE_PANEL + ("tspn12",):
-            path = _DATA / f"{name}.nl"
-            if not path.exists():
-                continue
-            rung = [(tl, *_solve(path, tl)) for tl in _LADDER]
-            for (tl_a, obj_a, minimize), (tl_b, obj_b, _) in zip(rung, rung[1:]):
-                if obj_a is None:
-                    continue  # nothing to be monotone about yet
-                comparisons += 1
-                if _worse(obj_a, obj_b, minimize):
-                    violations.append(f"{name}: {tl_a}s -> {obj_a}, {tl_b}s -> {obj_b}")
-    finally:
-        solver_tuning.reset_current(token)
+    for name in _COLLAPSE_PANEL + ("tspn12",):
+        path = _DATA / f"{name}.nl"
+        if not path.exists():
+            continue
+        rung = [(tl, *_solve(path, tl)) for tl in _LADDER]
+        for (tl_a, obj_a, minimize), (tl_b, obj_b, _) in zip(rung, rung[1:]):
+            if obj_a is None:
+                continue  # nothing to be monotone about yet
+            comparisons += 1
+            if _worse(obj_a, obj_b, minimize):
+                violations.append(f"{name}: {tl_a}s -> {obj_a}, {tl_b}s -> {obj_b}")
 
     assert comparisons > 0, (
         "no instance produced an incumbent at two budgets — this test measured "

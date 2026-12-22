@@ -24646,6 +24646,30 @@ chimera_mis-01 at one node (8.6 s single thread); ours does not. That, not the r
 remaining gap for the chimera rows. The cap needs its population panel (MIPLIB-38) before
 it can default ON.
 
+**Retraction (2026-12-20): the post-root gap is the cap, not the search.** The paragraph
+above is wrong for the Rust engine with the cap on. `chimera_mis-01` (captured MILP,
+`solve_milp_csc_py`, 120 s, main `7250a52`): cap ON proves -389.4 optimal (the HiGHS
+optimum) in 3 nodes in 33-41 s in 4 of 5 runs and in 2,232 nodes in 65-69 s in the other
+(wall-clock heuristic budgets: in the slow mode the depth-1 RENS sub-MIP runs nested
+sub-MIPs); cap OFF ends at 120 s unsolved, 1,642 nodes, bound -466.8. The 3-node runs:
+root 9.4 s, then 16 sub-MIPs with 4,413 node LPs (27.6 s of LP). HiGHS spends 12,652
+heuristic LP iterations in one sub-MIP; ours spend about 160,000 simplex pivots in all of
+them. `chimera_k64ising-02` closes in 4 nodes either way. `DISCOPT_HIGHS_LURKING_REDCOST`
+and `DISCOPT_HIGHS_ROOT_RC_CUTOFF` on top of the cap (60 s, 4 jobs): the cutoff alone
+changes nothing; lurking makes `chimera_mis-01` worse (197 vs 104 root cut rows, unsolved
+at 60 s).
+
+**The cap's §5 panel fails bar 2: it stays OFF.** `d2_flag_panel.py --flag
+DISCOPT_MILP_ROOT_SEPA_CAP --fired RootSepaCapApplied`, MIPLIB-38 (the M members' files were
+not in the checkout), 3 reps, 20 s, Rust route: bar 1 passes (0 problems, 228 checks, fired
+309 ON / 0 OFF); bar 1b fails (`enlight_hard` bound 37 -> 28, `gsvm2rl3` 0.337 -> 0.231,
+lost in every rep); certified 102 -> 96; nodes on the 32 always-certified rows 18,626 ->
+21,059; median primal gap on the 6 open rows 1.5e-9 -> 0.0069. In-repo corpus plus the 13
+MINLPLib MILPs on the Rust engine at 20 s: 0 problems, 166 checks, certified 60 -> 61. The
+round count is HiGHS's, but our rounds close less per round, so the count stops ours short.
+What remains for #2674: per-round separation strength on the `enlight`/`gsvm` class (so the
+cap stops harming it), and the sub-MIP cost after the root (about 10x HiGHS's LP work).
+
 ## 181. The big-M hull pass without HiGHS: its option LPs on the Rust simplex (2026-12-20)
 
 **Found by** a whole-MINLPLib A/B of the shipped default against a run with
@@ -24721,6 +24745,7 @@ with `--python <arm>=<venv>` per arm and `--env rust_old:PYTHONPATH=<dir>`,
 `--env rust_new:PYTHONPATH=<dir>`, where `<dir>/sitecustomize.py` sets
 `sys.modules["highspy"] = None`; pool comparison and attribution scripts in the session
 scratchpad. Tests: `python/tests/test_bigm_hull_rust_lp.py`.
+
 ## 182. #2492: undercover's sub-MIP on the engine switch; DOF-deficient models; row fitting by slice (2026-12-20)
 
 Measured on `main` `d33b161`, 4 vCPU, instances from minlplib.org. Scripts and run data
@@ -26466,3 +26491,876 @@ further here). Recorded reasons for the rest: pooling_sppc3tp and
 nd_netgen-3000-1-1-b-b-ns_7 (item 2 above), nuclear25a and crudeoil_li05 (item 3: the
 integer assignments, not the NLP; the retired lever above), transswitch0039r (1 of 3; with
 the process dive 6 of 9 against 1 of 9, section 192.13; its point comes at the budget edge).
+
+## 193. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
+
+**A sub-MIP's cutoff fathomed improving points (fixed).** `TreeManager::cutoff_for(v)`
+assumed `v` is a value of the problem's own objective lattice and fathomed at `v - g`.
+A heuristic sub-MIP receives its parent's incumbent as `objective_cutoff`, and its
+fixings shift and can coarsen its lattice: with sub-MIP spacing 2 and a parent cutoff of
+-15, the rule fathomed at -17 and dropped the sub-MIP's -16, which is strictly better
+than the cutoff. The same holds for a restarted search whose presolve moved the lattice
+offset. Found by `sub_mip_stops_at_a_root_above_its_cutoff_2674`: with cutoff
+`optimum + 1` the sub-MIP, the nested solve and the top-level solve all answered
+infeasible. `cutoff_for` now applies the floor rule it already used for `optimum_only`
+lattices to every value: when `v` is not within the drift window of a lattice point, the
+cutoff is the largest lattice point below `v` (plus the drift). For a value attained on a
+lattice that holds at every feasible point nothing changes; otherwise the cutoff only
+rises, so nothing more is pruned. Test
+`off_lattice_cutoff_keeps_the_largest_lattice_point_below_it_2674`. The #2454 test that
+asserted every arm infeasible at `optimum - 0.5` had relied on the over-pruning; it now
+accepts "infeasible or a point at or above the cutoff", which is what the caller reads
+(`rens_limit_infeasible`; HiGHS's `solveSubMip` caller drops such a point the same way).
+8 #2674 instances, base flags, 30 s, 2 interleaved reps, before vs after: 6/8 certified
+in every run, identical objectives, nodes within the spread (edgecross20-040 189/148 vs
+191/189, graphpart_3pm-0344 7,322/7,438 vs 7,305/7,144).
+
+**Four sub-MIP / dive ports, measured harmful together (default OFF).**
+`DISCOPT_HIGHS_SUBMIP_BASIS_TRANSFER` (HiGHS's `basisTransfer` + `accommodateAlienBasis`
+for a RENS sub-MIP's root), `DISCOPT_HIGHS_RINS_FIX_RESET` (HiGHS's per-iteration
+`fixtolpsol`), `DISCOPT_HIGHS_DIVE_OBJ_LIMIT` (the objective limit on dive LPs) and
+`DISCOPT_HIGHS_DIVE_ITER_CHARGE` (dive iterations in the heuristic effort count). Each does
+what it ports: on edgecross20-040 all 9 basis transfers were used (sub-MIP root LP
+iterations 1,637 -> 231, 3,484 -> 585), and the first RINS dive took 944 iterations to fix
+30% (was 2,219 to fix 43%; HiGHS 490-1,146). Falsified: that the sub-MIP's LP start was
+its cost. With the transfer each large sub-MIP still took about 2.4 s; the time is root
+separation (`SepCmir`, `SepHsTableau`), the legacy `DiveRepair` at the sub-MIP root
+(~280 ms each, no HiGHS counterpart), exact DSE weights and nested sub-MIPs. On the 8
+instances (2 interleaved reps, 30 s) base certified 6/8 in both reps, the bundle 5/8 in
+both: edgecross10-050 lost each time (about 1,910 nodes, bound 264-271). Single flags on
+edgecross10-050 (one run each): base 28.2 s, `DIVE_ITER_CHARGE` 26.6 s, the other three
+lost it. edgecross10-050 certifies at 27-28 s of 30, so this is the instance most exposed
+to any shift of the tree; the measurement says "not helpful here", not "unsound".
+`DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF` (a sub-MIP stops at a root above its cutoff, as
+HiGHS's root LP under `setObjectiveLimit`) is in the base configuration of these panels.
+Rows in `flag-retirement-audit.md`.
+
+Where #2674 stands on these 8 (Rust engine, 30 s): certified chimera_mis-01/02,
+edgecross10-050, graphpart_clique-30, graphpart_3pm-0344, maxcsp; open edgecross20-040
+(57 found, bound 31-35; HiGHS certifies at 11 s) and tls5 (10.4, bound 4.2; HiGHS 26 s,
+2,095 nodes). With sub-MIPs off (`DISCOPT_MILP_SUBMIP=0`) edgecross20-040 certifies at
+about 20 s in 209 nodes, so its gap is sub-MIP cost; tls5 with the optimum given as a
+cutoff still takes 58.7 s and 2,866 nodes, so its gap is node throughput and tree size.
+
+**Sub-MIPs run to their budget; what they cost is how hard they are.** Two more levers,
+both default OFF and neutral (8 instances, 2 interleaved reps, 30 s, same verdicts):
+`DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE` (no legacy repair dive at a sub-MIP root, as in
+HiGHS) skipped 4 dives on edgecross20-040, about 0.6 s, and total sub-MIP time stayed at
+9.9-10.0 s: the time moved into the sub-MIPs' own search. `DISCOPT_HIGHS_HEUR_TIME_CHARGE`
+(the effort gate reads a RENS/RINS call at its wall time in search LP iterations) raised
+the charge once in 7 checks, all allowed, because the expensive calls are the root RENS
+and nested sub-MIPs. The measurement that locates the gap (`DISCOPT_MILP_PRESOLVE_LOG`,
+`DISCOPT_RENS_TRACE`, HiGHS `HS_SUB_TRACE`): HiGHS's root RENS on edgecross20-040 fixes
+30.4% and its presolve leaves 705 columns; the sub-MIP solves in 1 node and 67 LP
+iterations. Ours at 30.5% presolves 4,544x1,091 to 3,431x875 (193 columns fixed) and runs
+8 nodes, 3,588 iterations, bound 49 against a cutoff of 73, plus 5 nested RENS/RINS
+(3.3 s). Its first attempt at 60.3% presolves to 1,390x335 and is infeasible in 0.05 s, as
+HiGHS's sub-MIPs are. Next for edgecross20-040: why the same fixing rate leaves 875
+columns after our presolve and 705 after HiGHS's (the dive's propagated fixings, or the
+sub-MIP presolve's reductions), which decides whether the sub-MIP is a 1-node solve.
+
+**The sub-MIP gap was the dive's fixing rate, not presolve (2026-12-20).** Dumping our
+RENS sub-MIP inputs and running HiGHS's presolve on them leaves the same column counts as
+ours (994, 843, 894), so presolve is at parity. Dumping HiGHS's own sub-MIP input shows
+where it differs: at rate 0.304 it has 332 of 1,091 integral columns fixed. HiGHS's rate
+(`HeuristicNeighbourhood::getFixingRate`) is integral columns (integer and implied
+integer) fixed since the dive started, propagation included, over those unfixed at the
+start; ours counted only the 380 true integers, so on a model whose presolve marks 711
+implied integers our dive stopped about 3x earlier. `DISCOPT_HIGHS_RENS_INTEGRAL_RATE`
+(default OFF) computes HiGHS's rate. edgecross20-040, 8-instance panel, 3 clean reps:
+311 nodes vs 189-196 at 30 s, bound 36 vs 31, the other 7 unchanged; at 60 s it certifies
+in 35.8 s (sub-MIP 6.2 s), and with `DISCOPT_HIGHS_DIVE_OBJ_LIMIT` too in 33.5 s (sub-MIP
+3.8 s). HiGHS: 11.2 s. What remains is node LPs: 83,822 node-LP iterations for 374 nodes
+(about 224 per node) against HiGHS's 55,955 LP iterations in all, 28,060 of them strong
+branching (about 71 per node outside it); our pivots cost about 180 us, so the gap is
+iterations per node, and 3.4 s of exact DSE weight starts (188).
+
+**The node-LP machinery is at parity; the per-node gap is which nodes are visited
+(2026-12-20).** The paragraph above read the iteration gap as a node-LP cost. Measured
+directly on edgecross20-040 (base flags plus `RENS_INTEGRAL_RATE` and `DIVE_OBJ_LIMIT`,
+which certifies in 33-36 s here), that reading is falsified on every axis we could
+isolate:
+
+- *Per-evaluation split.* HiGHS (`HighsSearch::evaluateNode`, instrumented in a scratch
+  build): 424 node LP solves, 22,806 iterations; jumps (a node installed from the queue
+  or after a backtrack) 167 at 84 each, plunges and re-evaluations 257 at 34. Ours: 374
+  evaluations, 578 LP solves, 56,095 iterations; recovered-basis jumps 129 per LP solve,
+  plunges 98, and 27 jumps with no stored parent basis at 395. Strong branching is at
+  parity (32,903 vs 28,060).
+- *Simplex given the start.* 270 of our node-evaluation LPs (optimal ones, 134 jumps and
+  136 plunges) dumped with the start basis we gave them and re-solved in HiGHS from that
+  basis: HiGHS 45,036 iterations, ours 43,219. Same on 160 other dumped node LPs, mostly
+  root strong-branching probes (HiGHS 40,378, ours 34,014). Our dual simplex pivots no
+  more than HiGHS's from the same start.
+- *The start is the parent's.* Each plunge LP re-solved in HiGHS from the final basis
+  HiGHS reaches on the parent LP: 16,693 iterations against 16,462 from our start. A
+  child's box differs from its parent's in 10 to 500 columns (branching, propagation,
+  reduced-cost fixing), which is what the iterations pay for.
+- *Cost per pivot.* HiGHS on the same replayed LPs: 170 us per iteration, factorization
+  and exact DSE weights included; ours about 180 us.
+- *DSE weights.* Our carry misses on 192 solves: 104 starts with no stored weights and
+  about 90 whose basis matrix grew by a few cut rows since the weights were stored. HiGHS
+  loses its weights in both cases too (`HEkk::updateStatus(kNewRows)` clears the Ekk data,
+  `setBasis` invalidates them) and computes them again unless the start is near-optimal,
+  as ours does.
+- *Conflicts and objective limit.* HiGHS runs 214 conflict analyses here (182 bound
+  exceeding, 32 infeasible, 1 domain), ours 174; its node objective limit is the cutoff
+  plus 0.5 on an integral objective, ours the cutoff plus 1e-3, which can only stop sooner.
+
+So the 2.4x is the tree: both searches see about 340-370 nodes, but HiGHS's children
+move less from their parents. Next for edgecross20-040 is search order and branching
+(which nodes the tree visits), not the LP. The 27 jumps with no stored basis (11,453
+iterations, a fifth of the node-LP work) are the one machinery item left: their parent
+bases were dropped by a cut-row deletion (`node_bases.clear()`) or never stored, which
+HiGHS does the same way when the row count changes.
+
+**The tree gap is the root LP, not search order (2026-12-20).** Traced per node in both
+engines (scratch builds; HiGHS `HighsSearch::branch`/`selectBranchingCandidate`, ours the
+search environment). HiGHS's first dive raises the node bound about 7.5 per branching
+(13.5, 21, 26.5, 34, 41.5, 51, 64.5) and reaches the cutoff at depth 7; ours 1 to 3 per
+level (27, 30.8, 33.8, ..., 62.5), depth 18. HiGHS branches on implied integers in 76 of
+171 decisions, ours in 7 of 184. The reason is strong-branching coverage: at the root
+HiGHS probes 619 candidates (286 integer, 333 implied integer) at about 40 iterations
+each within its 25,177-iteration budget; ours probes 84, all integer (probes go in column
+order, and our true integers have the low indices), at 311 iterations each. The probe
+cost is the root LP's: re-solving our probes in HiGHS from our bases costs as much, and
+every LP in the tree is dearer on it (152 iterations per node evaluation against 85
+when the root stops at 12 rounds).
+
+Our root LP is not HiGHS's. Its separation runs all 38 rounds the cap allows and raises
+the bound from 1 to 27 with 82-126 cut rows (mean 29 nonzeros, model rows have at most
+3); HiGHS's stalls after 24 rounds at 13.5 with 36 cuts in the LP. All our cut rows are
+binding at the root, so this is not stale cuts. Per round the generators do the same
+amount of work: in round 1 both turn 309 tableau candidates into 618 cuts, but HiGHS's
+collapse onto 3 distinct cuts (615 pool duplicates) and ours onto 56. Over the root our
+pool keeps about 2,500 distinct cuts (tableau 2,644 added, 11,064 duplicates), HiGHS's
+30 to 200. Tableau cuts are read off the optimal basis of a highly degenerate LP, and the
+two simplex codes end on different optimal bases, so the separators (replay-verified
+against HiGHS on the same LP state) see different rows. Entry experiment on the cost
+side: stopping our root at 12 rounds (bound 9) gives 753 root probes at 33.5 iterations,
+85 iterations per node evaluation, certified in 19.2 s at 242 nodes (one run, load
+about 2); 24 rounds does not help (the second root pass after root RENS climbs back to
+27; 43.1 s). Falsified: that branching order or child selection loses this instance.
+Not shipped: a round cap tuned to one instance is the kind of fix CLAUDE.md §2 rejects,
+and HiGHS has no rule that would stop a separation that keeps raising the bound. What a
+general rule would have to weigh is root bound against the cost of every LP after it.
+
+
+**Retracted: no cut-loop cost rule is needed (2026-12-21).** The paragraph above ends on
+a rule that would weigh root bound against later LP cost. Measured after merging main
+(`67c5bdd`, which brought #2705's synthetic refactorization clock and the NS projection
+basis): with the bundle below, edgecross20-040 certifies in 20.4 s at 134 nodes in 3 of
+3 runs (deterministic), with all 38 root rounds (bound 1 -> 29.5, cut rows 16,230 ->
+19,487 nonzeros). Without `DISCOPT_HIGHS_RENS_INTEGRAL_RATE` and
+`DISCOPT_HIGHS_DIVE_OBJ_LIMIT` it takes 46 s at 241 nodes. The root LP's cost no longer
+decides the instance, so the rule was not built.
+
+**The #2674 HiGHS-stack bundle graduates (2026-12-21).** Thirteen default-OFF gates, each
+a port of a HiGHS default or a prerequisite of one, toggled together:
+`DISCOPT_HIGHS_LP_OBJ_BOUND`, `DISCOPT_MILP_SYM_IMPLIED_INT`, `DISCOPT_MILP_ORBITOPE`,
+`DISCOPT_LP_DUAL_DSE_CARRY`, `DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF`,
+`DISCOPT_MILP_ROOT_SEPA_CAP`, `DISCOPT_HIGHS_SEARCH_SEPA`,
+`DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT`, `DISCOPT_HIGHS_NODE_BASIS`,
+`DISCOPT_HIGHS_SYM_SB_CHILDREN`, `DISCOPT_MILP_SYM_ORBITAL_CLOSURE`,
+`DISCOPT_HIGHS_RENS_INTEGRAL_RATE`, `DISCOPT_HIGHS_DIVE_OBJ_LIMIT`. With the orbitope on,
+the default-ON orbital and orbitopal fixing stand aside for it (as they already did for
+an explicit `DISCOPT_MILP_ORBITOPE=1`), so a seeded search runs without symmetry handling
+unless `DISCOPT_MILP_ORBITOPE=0`; that is the configuration measured.
+
+Panels, all on `67c5bdd` plus the flips, arms interleaved, fresh process per solve:
+
+- MIPLIB-38 + M (62 instances), `d2_flag_panel.py --time-limit 20 --jobs 2`, two
+  single-rep runs, then `--permute --reps 7` on every row bar 1b flagged and every open
+  row, rescored with `--merge`. Bar 1 clean in both runs (124 checks each). The single
+  reps flag only `gsvm2rl3` (OFF certified, ON not); over 7 orderings OFF certifies it 1
+  time, ON 3. Its leave-one-out on the original ordering points at
+  `DISCOPT_HIGHS_LP_OBJ_BOUND`, and that flag alone, over 5 orderings, gives OFF 2 and ON
+  1: an order-sensitive instance, not a defect of the port (every one of its 1,193
+  objective-bound exits was proved by the safe bound). Rescored: solved 57 = 57 and
+  56 = 56 outside the coin-flip rows (61 = 61 and 66 -> 67 with them), nodes over the
+  both-certified rows 34,549 -> 22,683 and 26,686 -> 21,058, no dual or incumbent loss,
+  median primal gap 0.044 -> 0.026 and 0.035 -> 0.018. `neos-911970` is coin-flip: OFF
+  certified it in 2 of 7 orderings, ON 0, with bounds within 2 % either way. Fired
+  (second run, ON > 0, OFF 0): `NodeLpObjBoundProved`, `HighsNodeBasisRecovered`,
+  `RootSepaCapApplied`, `SubMipRootCutoff`. (`DualDseCarryStores` also counts the
+  default-ON dive carry, so it is not a proof.) The first run's `--fired '.'` matched no
+  counter (the pattern must match a whole name), which is why the second run exists.
+- MINLP corpus, `flag_onoff_corpus_panel.py --time-limit 30 --jobs 2`, 74 in-repo `.nl`
+  plus 15 #2674 instances, oracle `minlplib.solu`. Rust engine
+  (`DISCOPT_LP_ENGINE=rust`): 0 problems, 174 incumbent checks, certified 66 -> 70
+  (chimera_mis-01, edgecross10-050, edgecross20-040, graphpart_clique-30 gained, none
+  lost), wall geomean ON/OFF 0.911 over the 66 both-certified; graphpart_clique-40/50/60
+  bounds 82/21/0 -> 408/540/482 (HiGHS: 585/403/597). Default engine: 0 problems, 172
+  checks, 72 -> 72, wall geomean 0.995.
+
+Graduated: cert-clean and not harmful on every population, and the members are faithful
+ports of HiGHS defaults (bar 2). With the flips and no `DISCOPT_*` variable but
+`DISCOPT_LP_ENGINE=rust`, the #2674 instances at 30 s: edgecross20-040 20.1 s,
+chimera_mis-01 16.2 s, chimera_mis-02 15.4 s, edgecross10-050 27.0 s,
+graphpart_clique-30 19.1 s, maxcsp-geo50-20-d4-75-36 28.4 s, all certified;
+graphpart_3pm-0344-0344 (bound -56, optimum -48) and tls5 (bound 3.5, optimum 10.3) are
+not.
+
+Two costs the aggregate hides, and one reconciliation:
+
+- `DISCOPT_MILP_ROOT_SEPA_CAP` alone is harmful, as #2722 measured independently
+  (section 187: `enlight_hard` and `gsvm2rl3` lost, `enlight8` 81 -> 3,073 nodes). With
+  the bundle it loses no certification, which is the condition #2722 set for making it
+  the default, but the enlight family still pays in nodes: `enlight_hard` 345 -> 1,749
+  (5.6 -> 10.0 s) and `enlight8` 103 -> 725 (1.6 -> 2.3 s), in both single reps. HiGHS
+  pairs the cap with root restarts and node separation (#2700).
+- `DISCOPT_LP_DUAL_DSE_CARRY` moves one OA run on the legacy MILP engine
+  (`DISCOPT_HIGHS_CONFIG=0`, presolve off; `test_oa_exit_gate_verifies_incumbent.py`'s
+  control) onto a costlier path: `portfol_roundlot` at 18 OA iterations, 242k against
+  161k dual pivots, 15.8 against 8.3 s. On the default route the same run is unchanged
+  (6,805 pivots either way).
+- `test_2451_rens_retry.py` now pins `DISCOPT_HIGHS_SUBMIP_CUTOFF=0`. Since `1d943f8`
+  the RENS dive propagates the objective against the upper limit, which tightens the
+  continuous columns of the box its sub-MIP gets. In that box the fixture's first
+  neighbourhood is infeasible only by 0.22 on a row of magnitude 7.1e4 (the sub-MIP's
+  LP plus its first path cut, measured with HiGHS). That is inside the relative row
+  tolerance our acceptance uses (`relax_row_slacks`: 0.071 on that row), so the root
+  does not fathom it. The sub-MIP branches to 8 nodes, and the HiGHS failure rule
+  (`node_count <= 1`) correctly declines the retry. HiGHS fathoms it at its root on an
+  absolute 1e-6. Not a defect of the retry or of the propagation.
+
+## 194. #2674 tls5: what single-threaded HiGHS does, and where our time goes (2026-12-21)
+
+All measurements on tls5's captured MILP (1,130 rows, 1,811 columns, 136 integers; the
+Rust engine's own presolve output), replayed through `solve_milp_csc_py` with the 30 s
+solve's options, and HiGHS 1.16.1 built from source on the same `.mps`. 4-core VM.
+
+**The issue's HiGHS time is a 4-worker parallel search.** HiGHS 1.16.1 runs the MIP
+search on "up to 4 workers across 4 threads" by default, and the `highs` arm of the
+#2674 panel (`highspy`, discopt sets no `threads`) does too. Our engine is
+single-threaded. With `threads = 1`, HiGHS takes 34.3 s and 2,095 nodes (503,574 LP
+iterations); with `random_seed` 1, 2, 3 (three runs side by side, so the times are
+inflated) 3,000 nodes / 36.8 s, 2,099 / 29.4 s and 1,514 / 23.2 s. The "HiGHS 26 s,
+2,095 nodes" of section 193 was a single-threaded run on a quieter machine. So the 30 s
+bar on tls5 is at or past single-threaded HiGHS's own time, and the seed alone moves
+HiGHS by 2x in nodes.
+
+**Given the optimum, the trees are comparable.** Seeded with the optimal point,
+single-threaded HiGHS certifies in 1,266 nodes and 20.1 s (268,695 LP iterations); we
+certify in 1,359 nodes / 28.0 s (1,643 nodes / 31.1 s with the retired CHUZR tolerance
+below). Per node we are at 19-21 ms against HiGHS's 15.9 ms.
+
+**Without it, the incumbent decides the tree.** Unseeded, at about 500 nodes HiGHS has
+pruned 63% of the tree weight with 19 open nodes; we have pruned 18% with 66 open, although
+our root bound is higher (2.9 against HiGHS's 2.25). Seeded with the optimum we have
+pruned 47% at 300 nodes, HiGHS's profile. The difference is when good points arrive:
+HiGHS's single-threaded run gets 11.2 from its root RENS, then 10.7 and 10.6 from integral
+node LPs at nodes 45 and 59, and 10.3 from a node LP at node 1,145. It runs RINS three
+times in the whole search and none improves. We get 11.0 from the root RINS and then 10.9
+(~node 450), 10.8, 10.6 (~node 1,500), 10.4 (~node 2,300), all from node LPs. Seeding our
+search with those intermediate points measures what each is worth: 10.6 from the start
+certifies in 3,907 nodes / 55.1 s, 10.4 in 2,231 nodes / 31.9 s; unseeded we reach 10.3
+late and are still at bound 7.1 after 150 s (10,672 nodes). Our child selection is
+HiGHS's `kRootSol` rule (`highs_branch.rs`), and node separation is the ported one; the
+two searches differ through the root (different cuts and LP vertex) and diverge from
+there, as HiGHS's own seeds do.
+
+**RINS on each new incumbent (measured, not shipped).** Our sub-MIP schedule waits 1,024
+nodes and doubles after each failure, so tls5's search runs RINS twice in 30 s (node 1:
+12 -> 11.0 in 0.35 s; node 1,030: nothing in 2.2 s). `DISCOPT_HIGHS_SUBMIP_SCHEDULE=1`
+(HiGHS's effort schedule) runs four calls by node 309, none improving, then the effort
+gate stops them. A prototype that also runs RINS whenever the incumbent improved, at least
+50 nodes after the last call, found 10.3 in one 30 s run (it did not certify); at 200 nodes
+it did not. One run each: not evidence, and not shipped.
+
+**Node LP cost.** Seeded, 77% of the search is node LPs (20.8 of 27.0 s): 212k dual
+pivots at 86 us each, against HiGHS's 25-35 us per iteration. Per pivot: BTRAN 12.4 us,
+PRICE 8.1, ratio test 7.0, FTRAN 11.6, the DSE `tau` FTRAN 27, exact DSE weights
+(amortized) 7.4, update 5.8, CHUZR 3.2. On five captured node bases HiGHS's `HFactor`
+solves are 1.4-1.7x faster than our port on the same matrices; bounds checks are not the
+cause (an `unsafe` build of the hot loops measured no difference) and neither are LTO or
+one codegen unit (11.3 vs 11.1 s, interleaved). Shipped here, each checked on 400
+deterministic tls5 nodes (399 nodes and the same LP iteration count before and after):
+
+- the row-wise PRICE that finishes dense lists its entries once (HiGHS's
+  `priceByRowDenseResult`), so the ratio test and the reduced-cost update walk the list
+  instead of all `n` columns: about 10% of wall;
+- the L/U inner loops of the `HFactor` solves go through one scatter helper (same
+  arithmetic): 10-15% of a DSE-weight bench;
+- the DSE `tau` FTRAN skips the packed copy and the update cache it never uses
+  (`ftran_sparse_uncached`): about 2%.
+
+Retired: `DISCOPT_LP_DUAL_CHUZR_NOISE`, HiGHS's CHUZR tolerance (leaving rows chosen only
+when violated by more than 1e-7, not 1e-9). On tls5 11% of the ratio tests were on such
+rows, and 400 deterministic nodes took 46,178 instead of 51,618 LP iterations (10.5 ->
+9.3 s). Its panel (`d2_flag_panel.py`, MIPLIB-38+M, 3 reps, 20 s, commit `f7d9b96`) was
+sound (372 checks) but lost `neos17` in every rep and gained `mik-250-20-75-5` in every
+rep. Run to completion, neos17 takes 3,616 nodes / 21.7 s with it against 2,394 / 17.2 s
+without; over the 52 both-certified rows nodes rose 16,310 -> 17,280 and the median primal
+gap 0.0075 -> 0.022; tls5 seeded with its optimum 1,359 -> 1,643 nodes. The cheaper pivot
+buys a larger tree. HiGHS pairs this tolerance with a MIP-wide feasibility tolerance of 1e-6,
+which the port does not have. Deleted with its implementation (CLAUDE.md section 5).
+
+Where this leaves tls5: our seeded run is at single-threaded HiGHS's unseeded time, and
+unseeded we need both a faster pivot (HiGHS's kernel is 1.4-1.7x ours) and earlier
+incumbents. Matching HiGHS's 4-worker time would also need a parallel search.
+
+## 195. #2674 tls5: the `HFactor` solve loops, and what the kernel gap is worth (2026-12-21)
+
+Callgrind on one captured tls5 node basis (`m = 1141`; 34,230 unit BTRANs with the norm
+as the DSE weight start takes them, 11,410 `tau` FTRANs), our port against HiGHS's
+`HFactor` built from the same source, instructions per phase:
+
+| phase | ours before | ours after | HiGHS |
+|---|---|---|---|
+| BTRAN-U (DSE rows) | 1,289 M | 817 M | 383 M |
+| BTRAN-L (DSE rows) | 988 M | 822 M | 692 M |
+| FTRAN-U (`tau`) | 909 M | n/m | 587 M |
+| FTRAN-L (`tau`) | 410 M | n/m | 278 M |
+
+The sparse (non-hyper) loops indexed `self.u_pivot_index[il]`, `rhs.array[...]` and the
+start/end arrays through the struct fields on every pivot, so each access reloaded the
+`Vec` pointer and length and bounds-checked: about 33 instructions per BTRAN-U pivot
+against HiGHS's 9.6, on a loop that runs over every pivot and finds a nonzero in a few.
+Shipped: each of the four loops hoists plain slices once and walks the pivot arrays with
+zipped iterators. The operations and their order are unchanged. Natively (interleaved,
+three runs, three bases) the DSE bench went from 4.6-7.5 ms to 4.0-6.9 ms against HiGHS's
+3.0-5.4 ms, and `tau` from 10.0-16.0 to 8.7-14.1 against 7.7-14.2. That puts us at about
+1.3x on the DSE rows and 1.1x on `tau`, down from 1.45x and 1.2x. Two variants were
+measured and not kept: unchecked indexing in the inner scatter (3-5%, not worth
+`unsafe`), and one index loop over equal-length slices instead of the zip (no better
+within the noise). Bound-neutral: tls5 at 400 deterministic nodes is 399 nodes, 51,618
+LP iterations and objective 11.0 before and after. MIPLIB-38+M at 300 deterministic nodes
+(`bn_build.py`) is 58 of 58 identical in status, objective, bound, nodes and LP
+iterations.
+
+What closing the rest would buy. Single-threaded HiGHS run to 400 nodes on tls5 takes
+6.45 s and 94,095 LP iterations (16 ms per node). Ours takes 9.16 s and 51,618 (23 ms per
+node). py-spy puts all BTRANs and FTRANs together at about a third of our run, so kernel
+parity is worth at most about 10% of wall. The 594 exact DSE weight starts HiGHS takes
+cost it 1.5 ms each, against our 226 at 5.3 ms. That gap comes from denser rows on the
+bases our tree reaches (246 nonzeros per row on average), not from the solve: on one
+basis the solves are within 1.3x. tls5 does not certify because of tree size. HiGHS
+closes it in about 2,100 nodes single-threaded, while we have 10,672 nodes open-ended at
+150 s with the bound at 7.1. At 23 ms per node, certifying in 30 s needs a tree of
+under about 1,300 nodes, smaller than HiGHS's. Per-pivot work alone cannot close tls5.
+
+## 196. #2674 tls5: two port defects that shut strong branching off (2026-12-21)
+
+**What section 195 left.** tls5 does not certify because of tree size: at 400 nodes the
+kernel is within 1.3x of HiGHS, but the full solve takes 5,185 nodes where single-threaded
+HiGHS takes 2,095. Following the first dive of both solvers side by side (HiGHS source
+build with node and strong-branching traces, our search with the same) found two places
+where the port does something HiGHS does not. Each one ends with `minrel = 0`, which
+switches strong branching off for the rest of the search.
+
+**1. The degeneracy factor counted columns a branching had fixed.** `computeLPDegneracy`
+takes its dual tolerance from `max_dual_infeasibility`, which HiGHS computes in
+`getVariableKktFailures` on the node LP's own bounds. There a fixed column, or one whose
+interval is at most sqrt(feastol) long, has no dual infeasibility (its dual may take either
+sign), and a free column has `|d|`. Our port took the maximum wrong-signed dual over every
+nonbasic column. Below the root, a binary fixed at 1 by a branching sits at its lower bound
+with a negative reduced cost, so its dual became the tolerance. No nonbasic column then read
+as fixed, the degenerate share went to about 1, and the factor reached 692, 168, 52 at
+depths 2-4 of tls5's first dive. From depth 2 on, every branching had `minrel = 0`. HiGHS's
+factor on the same dive is 1. The port: `kkt_dual_infeasibility` (in `highs_branch.rs`)
+measures each nonbasic column on the node LP box (`last_box`), as HiGHS does. Gated by
+`DISCOPT_HIGHS_SB_DEGENERACY_KKT`, which stays **default OFF**: its panel lost a
+certification (below).
+
+**2. After root RENS, a second full pass of separation rounds.** When root RENS improves the
+incumbent, HiGHS's `evaluateRootNode` re-evaluates the LP and runs one more separation round
+("if there are new global bound changes we re-evaluate the LP and do one more separation
+round"). Our loop ran a second pass of up to `maxSepaRounds` rounds. On tls5 that was 24 +
+24 rounds where HiGHS stops at 15 (its stall rule). The root LP kept 82 cut rows (HiGHS 32)
+and had 109 fractional columns (HiGHS 69). Root strong branching then spent 25,970 LP
+iterations (79 probes, median 275 per probe) against HiGHS's 10,690 (67 probes, median 114).
+That is HiGHS's whole budget (`sbmaxiters` about 25,800 here, quartered while
+`numRestarts <= 2`), so `minrel = 0` from the first node below the root. Fix: the
+post-RENS pass runs one round. Gated by `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`, **graduated
+default ON** on the panel below (`=0` restores the full pass). With it, root strong branching costs 16,848 iterations
+(89 probes, median 128).
+
+**Falsified on the way.** The native cut switches (`gmi_cuts`, `cmir_cuts`, `cut_select`)
+do not reach the HiGHS-stack root on this route: turning each off leaves the root LP
+bit-identical. The root-cut prune of zero-dual cuts (`p3_prune_dual`) never runs on this
+route either. Before the fix, scaling the strong-branching budget by 2.5 gave 1,840 nodes,
+which is how the budget pointed at the root's strong-branching cost.
+
+**Measured.** tls5's captured MILP replay (120 s limit, one run each, load about 1.5):
+
+| arm | nodes | LP iterations | wall |
+|---|---|---|---|
+| both OFF | 5,185 | 598,528 | 97.3 s |
+| degeneracy fix only | 4,100 | 369,196 | 57.3 s |
+| one-round only | 3,051 | 272,565 | 46.2 s |
+| both ON | 2,250 | 216,655 | 34.9 s |
+| HiGHS 1.16.1, 1 thread | 2,095 | | 34.3 s |
+
+All four arms certify 10.3. Both flags OFF reproduce the previous build exactly at 400
+deterministic nodes (399 nodes, 51,618 LP iterations, objective 11.0). The shipped default
+is the third row (one-round on, degeneracy port off): 3,051 nodes, 46 s.
+
+The 8 #2674 instances through `Model.solve` (Rust engine, 30 s, 2 interleaved reps, two
+solves in parallel), both flags OFF -> both ON: tls5 bound 3.4 -> 7.9-8.0 (incumbent 10.3 in both, not
+certified in either at 30 s with two solves sharing the machine); chimera_mis-02
+20.2-21.1 -> 10.6-11.4 s; chimera_mis-01 16.9-17.3 -> 14.1-14.6 s; edgecross10-050 bound
+215-226 -> 227-229 (open in both); edgecross20-040, graphpart_clique-30,
+graphpart_3pm-0344 and maxcsp unchanged in outcome. No instance lost.
+
+**Panels.** Both on `d2_flag_panel.py` (MIPLIB-38 + M, 62 instances, Rust MILP route,
+20 s, 2 reps, 2 jobs, build `30410c7` + this change), each flag toggled alone with the
+other at its then-default ON, then the pair as a bundle:
+
+| flag(s) | bar 1 | certified OFF -> ON | gained / lost every rep | nodes, both-certified rows | median primal gap | verdict |
+|---|---|---|---|---|---|---|
+| `ROOT_RENS_ONE_ROUND` | clean, 248 checks | 114 -> 116 | `neos-2624317-amur` / none | 25,591 -> 23,725 (-7 %, 54 rows) | 0.025 -> 0.014 | graduates (every bar) |
+| `SB_DEGENERACY_KKT` | clean, 248 checks | 114 -> 116 | `gsvm2rl3`, `amur` / **`enlight_hard`** | 17,095 -> 21,002 (+23 %, 53 rows) | 0.047 -> 3.6e-8 | fails bar 1b; stays OFF |
+| both | clean, 248 checks | 112 -> 116 | `gsvm2rl3`, `amur` / none (`enlight_hard` OFF 1 of 2) | 20,685 -> 21,002 (+1.5 %) | 0.041 -> 3.6e-8 | (bundle; not used) |
+
+Fired: `RootRensOneRound` 0 OFF, 162 ON; `HighsSbDegeneracyKkt` 0 OFF, 63,583 ON. No dual
+or incumbent loss except `enlight_hard`'s under the degeneracy flag (bound 37 -> 32). Row
+and column permutations of the three moving rows (5 orderings, bundle): `enlight_hard`
+certified OFF 2 of 5 and ON 0 of 5, `gsvm2rl3` 1 -> 2 of 5, `amur` 0 -> 1 of 5. Per
+instance the one-round change moves nodes both ways (mik-250-20-75-5 3,985 -> 1,292, bell5
+2,916 -> 1,832, neos17 2,398 -> 1,581; neos-3610040-iskar 1,559 -> 3,676, blend2 2,374 ->
+3,401 under the bundle).
+
+MINLP corpus (`flag_onoff_corpus_panel.py`, 74 in-repo + 15 #2674 `.nl`, oracle
+`minlplib.solu`, 30 s, 2 jobs, `DISCOPT_LP_ENGINE=rust`), `ROOT_RENS_ONE_ROUND` alone:
+0 errors, 170 incumbent feasibility checks, certified 68 -> 67, no bound where OFF had none. The one row lost is `tspn10` (native spatial route), which the flag does not reach: `RootRensRuns` and `RootRensOneRound` are 0 on it. Re-run alone 3 times per arm, it certified OFF once (24.9 s) and timed out at 30.1 s in the other five solves, a coin flip at the time limit.
+
+**Why the degeneracy port loses enlight, and why that is not its defect.** enlight8 goes
+from 725 to 2,317 nodes (2.7 -> 4.4 s) with it; the one-round change does not fire there.
+HiGHS solves it in 247 nodes. With the fix our factor is 1.0 at every one of the 1,423
+branchings, as HiGHS's is at every one of its 314. The legacy measure switched strong
+branching off there by accident. The tree is not where the nodes go: we find the optimum
+27 at node 2,287 of 2,317 with the port and at node 656 of 725 without it, and prove it in
+about 30 and 70 nodes once found. HiGHS finds it in its first dive, at depth 3, where the
+node LP after branching columns 77 and 115 up is integral at 27. That is a vertex HiGHS's
+root cuts lead to (our search LP has 60 cut rows at that point, HiGHS's 24), not a rule
+the port lacks. So the enlight family's gap is primal, and #2700 (root restarts) is where
+it is tracked; the degeneracy port waits on it.
+
+On enlight8 our root LP after the same 27 separation rounds is 9.68 where HiGHS's is
+10.22, and the two first dives branch on different columns from the first node (ours 94,
+HiGHS 77). On tls5 ours is the stronger one (2.77 against 2.25 after pass 0). Root
+separation diverges from HiGHS's in both directions, so it is the next place to look for
+both instances.
+
+**Where tls5 stands.** With the shipped default the captured MILP certifies in 3,051 nodes
+(46 s on this machine), against HiGHS's 2,095 (34 s single-threaded on the same machine).
+With the degeneracy port too it is 2,250 nodes and 35 s, at HiGHS's pace, so the
+remaining gap is that port, which waits on enlight's first dive.
+
+**A cutoff the HiGHS search did not enforce (found while verifying this section).** The
+graduated bundle (section 186) moved more solves onto the HiGHS-design search, and main's
+#2722 test then failed on this branch: trial 17, under an `objective_cutoff` 0.5 below the
+optimum, returned `Optimal -28` with a cutoff of -28.5. Presolve reduced the program to its
+objective offset (-28), correctly infeasible under the cutoff; the search on the original
+then accepted its -28 root point as the incumbent. `HighsEnv::accept` compared a point only
+against the search's own best, as HiGHS's `addIncumbent` compares against `upper_bound`,
+which starts at infinity whatever `objective_bound` says. The driver's contract under a
+cutoff is "a point below it, or `Infeasible`", which callers read as an optimality proof
+(or, for a sub-MIP, "no improvement"); the batched search kept it by pruning against the
+cutoff first. The fix refuses a found point at or above the cutoff, and a seed strictly
+above it (a restarted search's seed sits at its cutoff, the earlier incumbent's value).
+Counter `HighsIncumbentAboveCutoff`; regression test
+`highs_search_returns_no_point_above_the_cutoff_2722` fails without it. Bisected: the test
+passes at every commit before the bundle graduation, and fails from it on with
+`DISCOPT_MILP_ROOT_SEPA_CAP` alone (or other flags) on, so the flags exposed a route rather
+than causing the defect. The tls5 deterministic replay (400 nodes) is unchanged: 399
+nodes, 53,579 iterations, obj 10.8; the refusal fires once there, in a sub-MIP.
+
+## 197. #2674: root separation is not the enlight/tls5 gap (falsified, 2026-12-21)
+
+Section 196 named root separation, which diverges from HiGHS's in both directions, as the
+next place to look for enlight and tls5. Measured, it is not a defect. Retracted.
+
+**Hypothesis.** Our root cut loop is systematically weaker than HiGHS's on enlight (and is
+what makes the degeneracy port lose `enlight_hard`). Kill criterion: the root bound after
+separation is not lower than HiGHS's across row/column permutations.
+
+**Root bound across permutations.** `enlight8` and 4 permutations, HiGHS 1.16 source build
+(`threads=1`) against the Rust engine through `lp_milp_panel.worker`
+(`DISCOPT_LP_ENGINE=rust`). Both run 27 separation rounds (the round cap matches). Bound
+after 26 rounds, ours against HiGHS: p0 9.60 / 9.87, p1 7.98 / about 9.9, p2 9.93 / about
+9.6, p3 9.26 / about 10.2, p4 9.80 / about 8.4. Ours is higher on 2 of 5. The paths split
+before any cut: the first root LP lands on a different optimal vertex (5 of 128 columns
+differ, same objective 1.0), and the cut generators replay bit-identically from a given
+point (section 196), so the divergence is LP vertex choice, not a separator defect.
+
+**Where enlight's nodes go.** HiGHS finds the optimum 27 at node 0, 9, 120, 14 and 623 over
+the five orderings and needs 109 to 710 nodes in all; ours needs 361 to 1,410 (geomean 773
+against HiGHS's about 280), ahead of HiGHS on p2 and p4. The family is chaotic: seeded with
+the optimum, HiGHS proves `enlight8` p0 in 400 nodes with presolve and in 11 without. On
+the identical LP (presolve off, no root separation, optimum seeded) HiGHS needs 1,191 nodes
+and ours 1,249 with `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET=1` and
+`DISCOPT_HIGHS_SB_DEGENERACY_KKT=1` (1,901 with both off). With HiGHS's branching rules our
+search is at HiGHS's tree size; the gap on enlight is path divergence from the root, not
+a component.
+
+**What the strong-branching traces show.** By default, strong branching on `enlight8` p0
+stops after depth 3 (5,441 SB iterations in all; HiGHS 17,438, still probing at depth 13),
+and 1,400 of 1,676 candidate selections end on a candidate already marked reliable (HiGHS
+135 of 1,468). The cause is the reliable-at-node marks, which HiGHS clears at each dive
+(#2445, `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET`, default OFF since #2448). With the reset and
+the KKT measure on, our SB statistics match HiGHS's (1,301 probe observations against
+1,200; 19,755 SB iterations against 17,438), but on the full pipeline `enlight8` p0 then
+takes 5,143 nodes: the more faithful branching amplifies the root divergence there rather
+than closing it. On tls5 the reset doubles SB iterations (25k to 59k) for the same ~3,100
+nodes and costs wall (57 to 78 s, capture replay); it stays OFF.
+
+**enlight_hard with the KKT measure, 60 s, 5 orderings.** Wall OFF / ON: 15.7 / 25.2, 46.7 /
+45.0, 35.6 / 30.0, 34.5 / >60 (time limit), 20.6 / 38.3; geomean 28 s against at least
+38 s. A real cost on this family, so the flag stays OFF under section 5 bar 1 until the
+owner decides; HiGHS's geomean is about 15 s.
+
+**tls5 on the issue's route** (`Model.solve` of `tls5.nl`, 120 s, interleaved, 4 reps,
+load 1.1 to 1.5): HiGHS route 2,991 nodes, 33.5 / 29.3 / 27.9 / 32.7 s (mean 30.9); Rust
+with the KKT measure 2,248 nodes, 34.3 / 34.6 / 35.1 / 41.0 s (mean 36.2); Rust default
+3,263 nodes, 48.8 / 44.6 / 48.1 / 55.1 s (mean 49.2). With the port our tree is 25 %
+smaller than HiGHS's and our time per node is about 1.6x (16 ms against 10 ms). The HiGHS
+route itself is at the 30 s edge on this machine. What remains on tls5 is per-node cost
+(plus the KKT decision), not root separation.
+
+## 198. #2674 review: `DISCOPT_MILP_ROOT_SEPA_CAP` leaves the bundle, default OFF (2026-12-21)
+
+**Question (owner, PR #2782 review).** Section 192 measured the cap alone as harmful
+on MIPLIB-38 (`enlight_hard`, `gsvm2rl3` lost in every rep); section 193 then graduated
+it inside the 13-flag bundle, whose panel showed no dual loss. Either the rest of the
+stack made the cap harmless (bar 2's "components assume each other"), or another member
+hid its harm. The section 193 leave-one-out was run for `gsvm2rl3` and pointed at
+`DISCOPT_HIGHS_LP_OBJ_BOUND`, not at the cap.
+
+**Experiment.** Bundle against bundle-minus-cap: `d2_flag_panel.py --flag
+DISCOPT_MILP_ROOT_SEPA_CAP --on-value 1 --off-value 0 --fired RootSepaCapApplied
+--time-limit 20 --reps 5 --permute --jobs 2 --instances enlight_hard,gsvm2rl3,enlight8`,
+`DISCOPT_LP_ENGINE=rust`, head `d16ad78` (bundle default ON), load 0.1-2.2. Bar 1 clean
+(30 checks); fired 23 ON, 0 OFF.
+
+| instance | certified OFF / ON (of 5) | OFF | ON |
+|---|---|---|---|
+| `enlight_hard` | **5 / 1** | 120-1,942 nodes, bound 37 every rep | bound 30, 31, 32, 31 in the 4 lost reps (optimum 37) |
+| `enlight8` | 5 / 5 | 1-257 nodes | 361-1,410 nodes |
+| `gsvm2rl3` | 0 / 1 | bound 0.235-0.282 | bound 0.261-0.299, one rep certified (0.3365) |
+
+So inside the bundle the cap still costs `enlight_hard` its certification in 4 of 5
+orderings, a certification regression: the cap fails bar 1b and cannot graduate.
+Section 193's single reps had certified `enlight_hard` in both arms (345 -> 1,749
+nodes); over five orderings that was the one ordering in which the capped root still
+closes it.
+
+**What the cap buys, measured the same day.** `flag_onoff_corpus_panel.py --flag
+DISCOPT_MILP_ROOT_SEPA_CAP --time-limit 30 --jobs 2`, the 74 in-repo `.nl` plus the 15
+#2674 instances, `DISCOPT_LP_ENGINE=rust`, the rest of the bundle on in both arms: 0
+problems, 169 incumbent feasibility checks, certified 65 -> 68 (`edgecross20-040`,
+`maxcsp-geo50-20-d4-75-36`, `cvxnonsep_nsig30` gained, none lost); `chimera_mis-01/02`
+certify in both arms (the early implied-integer marking and search separation carry
+them). The load reached about 4 during that run (CI triage ran beside it), so its
+time-edge rows are soft; the cap is the reason edgecross20-040 and maxcsp certified in
+the #2674 re-check.
+
+**Decision.** Per the review's rule (if it still costs `enlight_hard`'s bound, it stays
+OFF with the rest of the bundle graduated): `DISCOPT_MILP_ROOT_SEPA_CAP` returns to
+default OFF, a documented opt-in (`=1`). It needs the enlight class to stop depending on
+the extra root rounds first, which is #2700 (HiGHS pairs the cap with root restarts and
+node separation). `DISCOPT_MILP_REDECIDE_SEPA_CAP` (section 191) is again the only cap
+armed by default. The other 12 bundle members keep their graduation; none of section
+193's bar-1 results depended on the cap being on, since bar 1 held with it.
+
+**Tests the bundle moved (CI on PR #2782).** Fixtures that reached their path only on
+the pre-bundle search, now pinned or re-selected by a measured property:
+`test_2225_iis_rust_probes.py` (orbitope off for the orbital-fixing probes; node basis
+and DSE carry off for the Farkas export probe), `test_2354_presolve_repair.py` (node
+basis off in the repair arm), `test_2225_clique_separator.py` (orbitope off, as the
+other symmetry routes already were), `test_2225_dive_dse_carry.py` (the general DSE
+carry off in both arms so the count isolates the dive's), `test_2664_debug_sb_commit_boxes.py`
+(the cap on: with the bundle and an uncapped root the knapsack closes at the root and
+leaves no committed children). The lazy-route seeds in
+`test_milp_lazy_veto_repair.py`, `test_2494_lazy_folded_rows.py` and
+`test_2669_lazy_integral_bound_prune.py` were re-measured: the feasibility jump's
+objective-sign fix (`1d943f8`) finds the incumbent earlier, leaving no vetoed point to
+repair or overrule on the old seeds. `test_1535_milp_backend_native.py` found a public-API break: with the LP objective
+bound a batch can stop entirely on the bound and the native MILP hook then called the
+user's `node_callback` with `x_relaxation=None`. The hook now skips a batch with no
+relaxation point, so every context on that route carries one (the test asserts it on
+every call, and fails before the change).
+
+**The lazy-route fixtures, traced (owner's question: path not reached, or a vetoed /
+above-cutoff point handled differently?).** Path not reached, in every case, and none
+of it from the cutoff fix `f388c80`:
+
+- With `f388c80`'s two refusals disabled (a build with them neutered), the old seeds
+  give identical repair attempts, adoptions, overrules and skips in every arm
+  (`test_milp_lazy_veto_repair` seeds 0/5/6, `test_2494` seeds 35/157,
+  `test_2669` (12, 40, 2)), all at the certified optimum.
+- With the feasibility jump off (`DISCOPT_MILP_FEAS_JUMP=0`) the old veto and overrule
+  seeds reach their paths again (veto 0 -> 1 attempt / 1 adopted, 5 -> 2 / 2;
+  overrules 35 -> 5, 157 -> 4).
+- `test_2669` (12, 40, 2): first-parent bisect from `7250a52` (skipped 1) to the head
+  (skipped 0) names `1d943f8`; on `7250a52` itself the one skipped heuristic point
+  disappears with the feasibility jump off, so it was the wrong-sign feasibility
+  jump's non-improving point. The test's real assertion, no separator call above the
+  incumbent, held (0) in every run.
+
+## 199. #2770: the concurrent LP dive in a worker process; lead 4 on nuclear25a and crudeoil_li05 (2026-12-21)
+
+### 199.1 Where the no-point instances stand at low load
+
+Main at `8efddeb`, each of #2770's 10 no-point instances traced in one 30 s solve (load
+1.1-2.5, a 4-core container), every phase heuristic's start, cap, wall and outcome logged:
+
+- `locks` ran to its 3.6 s cap with no point on 7 of the 10 (sjup2, both nd_netgen,
+  nuclear14b, nuclear25a, pedigree_ex1058, transswitch0039r). Standalone at 15 s, it found
+  transswitch0039r in 3.05 s and sjup2 in 15.06 s (its sub-NLP's first row-feasible
+  iterate), and nd_netgen-2000-3-4 / 3000-1-1 not at all (sub-NLP `TIME_LIMIT`). Its fixing
+  loop is cheap (0.03-0.06 s, 7.4 s on nuclear25a). The time goes to the completion NLP.
+- At load <= 2, OFF already finds transswitch0039r, waterno2_18 and nd_netgen-2000-3-4 in
+  3 of 3 runs (A/B below). The issue's table was taken at load up to 6.5.
+
+### 199.2 Hypothesis and entry experiment
+
+Section 183.4 left two Python-bound threads in one process, the phase and the dive, with
+no switch interval that removes the cost. Hypothesis: a dive in its own process gives
+the phase its single-thread speed back, and transswitch0039r's `locks` (3.05 s alone, a
+3.6 s cap) then fits. Kill criterion, from #2770: transswitch0039r and nuclear14b still
+find no point with the dive out of process.
+
+The obstacle #2770 named, a `from_nl` model needing its Rust repr in the child, does not
+exist: `lp_dive` on a pickled nuclear14b (`_DetachedNlRepr` in place of the repr) ran 287
+OBBT LPs, 9 nodes and 1 completion, the same as the original model.
+
+Entry: both kill-criterion instances found a point ON, transswitch0039r by `locks` in
+3.05 s (its standalone time), nuclear14b by the dive. Not killed.
+
+### 199.3 Change: `DISCOPT_LP_DIVE_WORKER` (dropped in the merge with #2595)
+
+#2595 landed the same idea first, as `DISCOPT_LP_DIVE_PROCESS` (default ON, section 192),
+so this branch's worker flag and its `DiveWorker` were removed when main was merged in,
+and the measurements below are kept as a record of it. Section 200.5 re-measures the #2770
+instances on the merged tree, where the dive runs in #2595's process.
+
+What the worker did:
+
+`_heur_worker.py` takes a job `kind`: `start` (the shared start, as before) or `lp_dive`
+(`solver._lp_dive_scoped` with the thread's settings). `DiveWorker` is the parent side,
+and `solver._ProcessLpDive` has `_ConcurrentLpDive`'s interface (`cancel`, `result`,
+`deadline`). `_start_concurrent_lp_dive` returns it when the flag is on and a child
+starts. Otherwise, or under 3 cores, or for a model that does not pickle, it returns the
+thread as before. The child's point is verified on the declared model in the parent.
+The child boots in 0.03 s on gastrans582.
+
+### 199.4 Measurements
+
+A/B, the 10 instances, 30 s, 3 reps per arm, interleaved, one solve at a time, load <= 2
+(`flag_onoff_corpus_panel.py --reps 3 --jobs 1 --max-load 2`):
+
+| instance | OFF | ON |
+|---|---|---|
+| sjup2 | 0/3 | **3/3** |
+| crudeoil_li05 | 0/3 | 1/3 |
+| nuclear14b | 1/3 | 1/3 |
+| transswitch0039r, waterno2_18, nd_netgen-2000-3-4 | 3/3 | 3/3 |
+| nd_netgen-3000-1-1, nuclear25a, pedigree_ex1058, pooling_sppc3tp | 0/3 | 0/3 |
+
+Panel (107 instances: corpus plus #2492's 33, 30 s, 2 jobs, load 1-3.7): 0 errors, 187
+incumbent checks, no incorrect objective or bound. Certified 61 -> 62 (+gastrans582_cold13,
++gastrans582_warm31, -gastrans582_mild10). Points 92 -> 95 (+sjup2, +nd_netgen-3000-1-1,
++cold13, +warm31, -mild10). Both-certified wall ratio ON/OFF 1.012 (sd of log 0.147); total
+wall 1562 vs 1566 s; nodes identical on 57 of 60 (cvxnonsep_nsig30/psig30, tspn08: known
+spread). The absolute 1e-5 check flags the same incumbents in both arms: gams02 row 864
+and nd_netgen-2000-2-5-a-a, as in sections 182-183, and nd_netgen-2000-3-4, whose
+undercover point passes `verify_point` and fails the absolute check by 1.2 on a row of the
+same class.
+
+Recheck, 3 reps per arm at load <= 2: warm31 3/3 both; cold13 2/4 both, counting the panel;
+nd_netgen-3000-1-1 0/3 both (its panel gain was spread). **mild10 certified 0/9 ON vs
+6/12 OFF**, counting the panel, the recheck and traced solves.
+
+### 199.5 Why mild10 is lost
+
+mild10's point is `oa_rounding`'s, in the phase's second pass. Its round-0 MILP returns
+the incumbent it holds at a `0.4 * left` wall cap (3-5 s). On most assignments the
+completion NLP ends POUNCE `ERROR`. Measured on `oa_rounding` alone, from the relaxation,
+15 s, after the dive had run 2 s:
+
+| beside | found |
+|---|---|
+| nothing | 0/5 |
+| the thread dive | 2/5 |
+| the child dive | 0/2 |
+
+Whole solves with no dive at all (`DISCOPT_HEUR_LP_DIVE=off`) certified 1/5. A child dive
+with 2 OBBT threads instead of 3 certified 1/4. So OFF wins mild10 because the thread
+slows the phase and the MILP's incumbent at its cap changes. This is a timing artifact,
+not a mechanism the worker breaks. It is still a certification regression, so bar 1 is
+not met and the flag stays OFF. The robust fix is gastrans582's completion-NLP `ERROR`,
+which #2770 leaves to #2595. Once that lands, rerun this panel.
+
+### 199.6 Lead 4 of #2492 (work item 3): the integer choice, not the NLP
+
+SCIP 10 (`pyscipopt` 6.3, `limits/solutions=1`) on nuclear25a and crudeoil_li05. Each
+SCIP point passes discopt's `verify_point`. Its integers fixed, discopt's `subnlp` with a
+15 s cap:
+
+| start (continuous part) | nuclear25a | crudeoil_li05 |
+|---|---|---|
+| SCIP's | found, 0.24 s | found, 5.90 s |
+| discopt's relaxation start | found, 0.16 s | found, 0.45 s |
+| clipped midpoint | found, 0.33 s | found, 1.26 s |
+| discopt's relaxation, its own rounding | not found | not found |
+
+On both, the NLP completes SCIP's assignment from any start. What is wrong is the integer
+assignment: rounding discopt's relaxation start differs from SCIP's in 48 of 650 integers
+(nuclear25a) and 22 of 132 (crudeoil_li05). crudeoil_li05's relaxation also returns an
+iterate after 30 s. The next step for these two is where SCIP's assignment comes from
+(#2492 names `subnlp` as SCIP's finder, which fixes the integers of an LP-feasible point).
+
+## 200. #2770: the LP pump's completions inside the heuristics-first phase (2026-12-21)
+
+The plan came from a Fable analysis agent working from section 199's measurements; its
+probes are not in the repo. The facts below were re-measured here unless marked as the
+agent's.
+
+### 200.1 What the agent found, and what it rests on
+
+- SCIP's first point on nuclear25a and crudeoil_li05 is "found by `<feaspump>`" at 1.22 s
+  and 0.31 s, with one `subnlp` call each (agent's probe, SCIP statistics). So the integer
+  assignment is an LP-pump projection, consistent with section 199.6.
+- discopt's own pump, run alone on the declared box, finds both: nuclear25a at 21.5 s,
+  crudeoil_li05 at 20.0 s. The time goes to completion NLPs on assignments nobody can
+  complete. On nuclear25a, of the pump's first 5 assignments, SCIP completes none of the
+  first 4 in 20 s and the 5th in 0.52 s. discopt's sub-NLP completes the 5th in 0.6-0.7 s
+  at any cap (agent's probes). With the pump's per-completion cap at 1 s instead of 5 s:
+  5.7 s and 8.3 s.
+- **Inside the phase the per-completion cap does not exist.** `_heur_first_try` runs every
+  heuristic with `deterministic=True` under its own deadline. Under that flag
+  `subsolve_wall_options` (#2120) swaps each sub-NLP's `max_wall_time` for the role-1
+  remainder, which is the heuristic's whole cap. Verified in `solver_tuning.py`. So one
+  uncompletable assignment takes the pump's whole 2.7 s share. `nl_dive` already narrows
+  the role-1 deadline around its leaf NLPs for the same reason (#2491).
+- The pump stopped on time is never rerun in the second pass. `DISCOPT_HEUR_FIRST_PRESTART_RERUN`
+  (held OFF) lists it, but the #2535 cut-first order puts it behind the share-1.0
+  heuristics, and it never ran in three traces.
+- §183.4's "nuclear25a, crudeoil_li05: nothing in 15 s per heuristic" was this cap
+  effect, not an absent finder.
+
+### 200.2 Change: `DISCOPT_HEUR_FIRST_COMPLETION_CAP` (graduated default ON, 200.4)
+
+1. `solver_tuning.PHASE_COMPLETION_CAP` is set by `_heur_first_try` (1.0 s,
+   `_HEUR_FIRST_COMPLETION_CAP_S`). `phase_completion_deadline(cap)` narrows the role-1
+   deadline to `now + min(cap, phase cap)` around one completion and never widens it. The
+   pump's two completion sites use it. Outside the phase it is a no-op, so a solve under
+   `deterministic` keeps #2120's contract.
+2. The pump records every assignment it completes (`lp_feasibility_pump.PHASE_TRIED`) and
+   every projection it solves (`PHASE_PROJECTIONS`) for the phase. A pump that stopped on
+   time **and completed at least one assignment** is rerun at the head of the second pass
+   (cap twice its first, as `PRESTART_RERUN`). The rerun replays the first run's
+   projections from the memo and skips its completions, so it resumes.
+3. Why "completed at least one": on gastrans582_mild10 the pump's 2.7 s went to 3
+   projection rounds (0.9 s each) and no completion. With the rerun unconditional, mild10
+   certified 0/3 ON vs 2/3 OFF (its finder, `oa_rounding`, lost its second-pass time). On
+   nuclear25a and crudeoil_li05 the first run had completed 3 and 2. `locks` is not
+   rerun: its one completion is on the same fixings (a rerun took 7.2 s of nuclear25a's
+   second pass).
+
+Entry traces: crudeoil_li05 found by the pump 4.4 s into its rerun, nuclear25a 2.0 s in
+(1.8 s with the memo, 5 projections replayed from it).
+
+### 200.3 Measurements
+
+A/B before the completion rule and the memo, 15 instances, 30 s, 3 reps per arm, one
+solve at a time, load <= 2: nuclear25a 0/3 -> 3/3, crudeoil_li05 0/3 -> 3/3,
+gastrans582_mild10 certified 2/3 -> 0/3 (fixed by the rule above), nuclear14b 3/3 -> 2/3
+(1/3 in both arms in section 199's A/B: spread). deb8, gabriel09, mpbp_46, portfol_robust200_03,
+transswitch0039r, waterno2_09/12 (the current pump and `locks` finds) unchanged.
+
+Panel 1 (with the rule, before the memo; 107 instances, 30 s, 2 jobs): 0 errors, 185
+incumbent checks, certified 60 -> 60 (0 gained, 0 lost), points 93 -> 92 (+nuclear25a,
++crudeoil_li05; -gams02, -heatexch_gen3, -nd_netgen-3000-1-1), wall ratio 0.964. Recheck,
+3 reps: gams02 3/3 both, mild10 certified 1/3 both, nd_netgen-3000-1-1 1/3 vs 0/3, heatexch_gen3
+3/3 vs 2/3. On gams02 and nd_netgen-3000-1-1 the pump does not finish its relaxation in
+2.7 s, so it completes nothing and the flag cannot act there.
+
+heatexch_gen3 is a real cost. Its finder is `oa_rounding` in the second pass, about 3 s.
+Its pump completes 2-3 assignments, so it is rerun first. The rerun finds nothing and uses
+its 5.4 s, which leaves `oa_rounding` 3.5 s; it found the point in 1 of 2 traces ON and
+1 of 1 OFF.
+
+Panel 2 (the final code; same settings): 0 errors, 186 incumbent checks, points 93 -> 93
+(+nuclear25a, +crudeoil_li05, +bchoco07; -gastrans582_cool12_95, -gastrans582_warm31,
+-nd_netgen-2000-3-4), certified 62 -> 60 (-cool12_95, -warm31), wall ratio 1.006 (sd of
+log 0.17), nodes identical on 58 of 60. On all three losses the pump completes nothing in
+its 2.7 s (2-3 gastrans582 projections; no relaxation on nd_netgen), so the flag's code
+path there differs only by the memo's bookkeeping.
+
+Recheck 2 (3 reps per arm, load <= 2, 1 job): gastrans582_cool12_95 certified 0/3 OFF and
+0/3 ON; gastrans582_warm31 a point and a certificate 2/3 OFF vs 3/3 ON; nd_netgen-2000-3-4 a
+point 3/3 both; heatexch_gen3 a point 3/3 OFF vs 2/3 ON. Panel 2's certification and point
+losses are spread. heatexch_gen3, across both rechecks and both panels and the traces, finds a
+point in 8 of 8 runs OFF and 5 of 8 ON.
+
+### 200.4 Decision: graduated default ON
+
+Bar 1 (cert-clean): no panel or recheck reported a wrong objective, a bound above the
+reference, or an infeasible incumbent (every incumbent is verified as before); the two
+certification losses in panel 2 are 0/3 in both arms (cool12_95) and better ON (warm31) on
+recheck. Bar 2 (not harmful): two instances gain robustly (nuclear25a, crudeoil_li05: 0/3 ->
+3/3, each a first-table instance of #2770), against one partial loss whose mechanism is known
+(heatexch_gen3: the pump's rerun takes 5.4 s of the second pass before `oa_rounding`, which
+needs about 3 s; 8/8 -> 5/8); wall ratio 1.006 and nodes identical on 58 of 60 certified.
+The `=0` opt-out restores the swapped caps and drops the rerun. What would cut the
+heatexch_gen3 cost: ordering the second pass by expected yield rather than putting a
+resuming pump first, which needs a yield estimate the phase does not keep.
+
+### 200.5 The #2770 instances on the merged tree (#2595's process dive default ON)
+
+Merge commit `a7ddbc4` (this branch on main `5314b9d`, where the concurrent LP dive runs in
+its own process, section 192). `flag_onoff_corpus_panel.py --flag
+DISCOPT_HEUR_FIRST_COMPLETION_CAP --reps 3 --jobs 1 --max-load 2`, 30 s, interleaved; a
+first point in each arm:
+
+| instance | OFF | ON | finder / reason |
+|---|---|---|---|
+| nuclear25a | 0/3 | **3/3** | LP pump (this flag) |
+| nuclear14b | 0/3 | **3/3** | LP pump (this flag) |
+| crudeoil_li05 | 1/3 | **3/3** | LP pump (this flag) |
+| sjup2 | 3/3 | 3/3 | the process dive (section 199.4 measured 0/3 with the dive as a thread) |
+| transswitch0039r, waterno2_18 | 3/3 | 3/3 | |
+| nd_netgen-2000-3-4 | 3/3 | 3/3 | the point passes `verify_point` and fails the absolute 1e-5 check (cone-row class, section 199.4) |
+| nd_netgen-3000-1-1 | 0/3 | 0/3 | `oa_rounding` needs 7.7 s after an 8 s start (section 199) |
+| pooling_sppc3tp | 0/3 | 0/3 | its only finder, `undercover`, needs 15.3 s; the phase starts at 7.8-10 s |
+| pedigree_ex1058 | 0/3 | 0/3 | SCIP's own first point is at 22.2 s; projection LPs ~5 s each (0 of 11 runs here and in section 200.1) |
+| heatexch_gen3 | 3/3 | 2/3 | the cost recorded in 200.4 |
+| gastrans582_mild10 | certified 3/3 | certified 3/3 | the loss that held the dive worker (199.5) does not occur |
+
+On the merged tree, 7 of #2770's 10 instances get a first point in 3 of 3 runs with the flag
+ON (4 with it OFF), and the other three have a measured
+reason they cannot within the 30 s budget. That is the issue's "Done means".
+
+### 200.6 The corpus panel on the merged head (review of #2783)
+
+The section 5 panel of 200.3 ran before main's #2595 process dive was merged in; the dive
+runs inside the same window as the phase and shares the CPU with it. Re-run on the merged
+head (`a7ddbc4` plus this section's strict flag parsing), same settings (107 instances:
+the in-repo corpus plus #2492's 33, 30 s, 2 jobs, one rep, load 2.6-3.9):
+
+- 0 errors, 199 incumbent checks. Flags in both arms or OFF only: gams02 row 864 (OFF only,
+  as in 182-183), nd_netgen-2000-2-5-a-a and nd_netgen-2000-3-4 (both arms; the cone-row
+  class of 199.4). No wrong objective, no bound above a reference.
+- Certified 62 -> 63 (+gastrans582_cold13), none lost. Panel 2's two losses
+  (gastrans582_cool12_95, gastrans582_warm31) do not recur: cool12_95 is uncertified in both
+  arms, warm31 certified in both. The "spread" reading of 200.3 holds.
+- Points 96 -> 97 (+gastrans582_cold13, +nuclear14b; -bchoco07, which panel 2 had as a
+  gain ON: spread). Both-certified wall ratio ON/OFF 0.991 (sd of log 0.171); total wall
+  1551 vs 1546 s; nodes identical on 59 of 62 (cvxnonsep_nsig30/psig30, tspn08: known
+  spread).
+- nuclear25a and crudeoil_li05 found no point in either arm here. At 2 solves in parallel
+  and load up to 3.9 the pump's first pass does not reach a completion in its 2.7 s share;
+  200.5 measured 3/3 ON vs 0/3 and 1/3 OFF at one solve and load <= 2, the issue's protocol.
+  The gain is load-sensitive, as section 192.12 found for the dive.
+
+`DISCOPT_HEUR_FIRST_COMPLETION_CAP` now reads its value strictly (`_lp_dive.strict_flag`): a
+value other than `1/true/yes/on` or `0/false/no/off` raises at the phase's start instead of
+reading as ON (the #2769 / #2771 rule).
+
+Open cost, for a follow-up: heatexch_gen3 (200.4). The resumed pump heads the second pass
+and takes 5.4 s before `oa_rounding`, which needs about 3 s. Two ways to cut it: give the
+rerun a deadline of its own (a fraction of the second pass, not its whole cap), or schedule
+it after a heuristic whose expected time is short.

@@ -241,6 +241,9 @@ def _power(u: Jet, p: float) -> Jet:
 def _function(name: str, u: Jet) -> Jet:
     if name == "exp":
         return _exp(u)
+    if name == "expm1":
+        # Every derivative is exp's; only the value differs.
+        return (iv.expm1(u[0]),) + tuple(_exp(u)[1:])
     if name == "log":
         return _log(u)
     if name == "sqrt":

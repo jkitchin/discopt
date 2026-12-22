@@ -61,6 +61,7 @@ _OPERATORS = [
     ("atanh", dm.atanh, np.arctanh, -0.9, 0.9),
     ("erf", dm.erf, lambda x: np.vectorize(__import__("math").erf)(x), -2.0, 2.0),
     ("log1p", dm.log1p, np.log1p, -0.5, 3.0),
+    ("expm1", dm.expm1, np.expm1, -2.0, 2.0),
     ("sigmoid", dm.sigmoid, lambda x: 1.0 / (1.0 + np.exp(-x)), -3.0, 3.0),
     ("softplus", dm.softplus, lambda x: np.log1p(np.exp(x)), -3.0, 3.0),
     # abs certifies via the exact piecewise spatial B&B, which is ~15 s (kink at

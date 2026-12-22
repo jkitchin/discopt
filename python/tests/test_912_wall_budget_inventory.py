@@ -672,6 +672,15 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "_ep_deadline = _time.perf_counter() + _ep_budget",
         "residual",
     ),
+    # #2723 (PR #2782): the primary's own deadline, fixed when its limit is sized
+    # from the caller's ``time_limit``, so the scopes entered before ``solve_model``
+    # are charged to it. The caller's limit, answering "when does the primary
+    # stop?" -- ``contract``.
+    (
+        "modeling/core.py",
+        "_primary_deadline = _time.perf_counter() + _primary_tl",
+        "contract",
+    ),
     # #2493: the early pass's last-resort MILP stops HiGHS at the pass's own
     # deadline (HiGHS times ``time_limit`` from object creation, hence the run time
     # added back). Same pass, same category: it does not run under
@@ -1231,6 +1240,20 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     (
         "solvers/_nlp_feasible_stop.py",
         "self._not_before = time.perf_counter() + float(after_s)",
+        "contract",
+    ),
+    # #2770: ``solver_tuning.phase_completion_deadline`` -- inside the heuristics-first
+    # phase, each LP-pump completion sub-NLP stops at the pump's own per-completion cap
+    # (``_SUBNLP_MAX_S``, at most ``_HEUR_FIRST_COMPLETION_CAP_S``), which the phase's
+    # ``deterministic=True`` call had swapped for the heuristic's whole remainder
+    # (#2120). It narrows ``ROLE1_DEADLINE`` and never widens it. The same contract as
+    # the phase heuristic's own ``h_deadline`` above, one level down: a slice of the
+    # phase's slot (a fixed fraction of the caller's ``time_limit``), and only the phase
+    # sets it, which is not armed under the solve's ``deterministic``, so a
+    # deterministic solve keeps #2120's contract.
+    (
+        "solver_tuning.py",
+        "until = time.perf_counter() + max(0.0, c)",
         "contract",
     ),
     # #2441 item 3: the nonconvex pump's in-solve entry stops at the caller's slice

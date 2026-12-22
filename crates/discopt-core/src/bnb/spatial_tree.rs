@@ -166,6 +166,7 @@ impl FrontierBasis {
 
     fn unpack(&self) -> Basis {
         Basis {
+            dse: None,
             col_status: self.col_status.clone(),
             basic_vars: self.basic_vars.iter().map(|&j| j as usize).collect(),
         }
@@ -1175,15 +1176,41 @@ pub fn solve_spatial_tree_lns(
     spec: &SpatialKernelSpec,
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    observer: Option<&mut NodeObserver<'_>>,
+    lns_hook: Option<&mut LnsHook<'_>>,
+) -> SpatialTreeResult {
+    solve_spatial_tree_proved(spec, config, opts, hook, value_fn, observer, lns_hook, None)
+}
+
+/// A caller's exact emptiness proof for a node box (#2773), handed every column of
+/// the spec (`n_cols` each; the caller maps them to its model's columns): `true`
+/// only when no point of the caller's model lies in `[lo, hi]`, proved -- not when
+/// the caller merely failed to find one. A `false` costs nothing but the call.
+pub type BoxProofFn<'a> = dyn FnMut(&[f64], &[f64]) -> bool + 'a;
+
+/// [`solve_spatial_tree_lns`] with an optional [`BoxProofFn`] (#2773), asked at a
+/// node whose LP decided nothing (`Numerical` / `IterLimit`) once every integer
+/// original column is fixed. Such a node is otherwise split on its widest continuous
+/// column until the boxes reach `min_box_width`: on #2773's `64 j + 63 x b >= 65536 +
+/// 2^-15` the box `j = 1024, b = 0` is empty by `2^-15`, below the node LP's
+/// tolerance-robust Farkas widening (#2649), and the tree bisected `x` for the whole
+/// time limit. A proved box is fathomed as empty, exactly as a verified Farkas ray
+/// fathoms one. `None` is exactly [`solve_spatial_tree_lns`].
+#[allow(clippy::too_many_arguments)]
+pub fn solve_spatial_tree_proved(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
     mut hook: Option<&mut PrimalHook<'_>>,
     mut value_fn: Option<&mut IncumbentValueFn<'_>>,
     mut observer: Option<&mut NodeObserver<'_>>,
     mut lns_hook: Option<&mut LnsHook<'_>>,
+    mut box_proof: Option<&mut BoxProofFn<'_>>,
 ) -> SpatialTreeResult {
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
-    // A solve's DSE carry starts empty: nothing an earlier solve on this thread left.
-    let _dse_carry = crate::lp::simplex::dual::DseCarryScope::enter();
     let mut n_primal_hook_calls = 0usize;
     let mut n_primal_hook_improvements = 0usize;
     // #1990: the hook's integral-point schedule (`hook_integral_points_enabled`).
@@ -1780,6 +1807,24 @@ pub fn solve_spatial_tree_lns(
                         root_status = "bounded";
                     }
                     continue;
+                }
+            }
+            // #2773: every integer column fixed, so the integer split is spent and
+            // only the continuous columns are left to split. Ask the caller for an
+            // exact emptiness proof of the box first (see `solve_spatial_tree_proved`).
+            if let Some(f) = box_proof.as_mut() {
+                let ints_fixed = (0..spec.n_orig).all(|j| !spec.integrality[j] || lo[j] == hi[j]);
+                if ints_fixed {
+                    crate::profile::incr(crate::profile::Ctr::SpatialBoxProofCalls);
+                    if f(&lo[..spec.n_cols], &hi[..spec.n_cols]) {
+                        crate::profile::incr(crate::profile::Ctr::SpatialBoxProofEmpty);
+                        if node_count == 1 {
+                            root_bound = f64::INFINITY;
+                            root_time_s = t_tree_start.elapsed().as_secs_f64();
+                            root_status = "infeasible";
+                        }
+                        continue;
+                    }
                 }
             }
             if node_count == 1 {
@@ -3476,6 +3521,7 @@ fn binding_cuts(
             .filter(|&c| c < first)
             .collect();
         Basis {
+            dse: None,
             col_status,
             basic_vars,
         }
@@ -3737,6 +3783,7 @@ mod tests {
     #[test]
     fn frontier_basis_round_trips_exactly() {
         let b = Basis {
+            dse: None,
             col_status: vec![1, 0, 2, 1, 0],
             basic_vars: vec![3, 0],
         };
@@ -5972,6 +6019,7 @@ mod gap_criterion_tests {
         let cuts = NodeCuts::new(vec![cut(1.0), cut(2.0), cut(3.0)], vec![false, true, false]);
         // n_cols = 2, two base rows (slacks 2, 3) and three cut rows (slacks 4..7).
         let basis = Basis {
+            dse: None,
             col_status: vec![BASIC, AT_LOWER, AT_LOWER, BASIC, BASIC, AT_UPPER, BASIC],
             basic_vars: vec![0, 3, 4, 6, 2],
         };
@@ -5994,6 +6042,7 @@ mod gap_criterion_tests {
         assert!(b2.is_none());
         // A basis that does not span the rows hands the cuts down unfiltered.
         let short = Basis {
+            dse: None,
             col_status: vec![BASIC; 3],
             basic_vars: vec![0],
         };
@@ -6003,6 +6052,7 @@ mod gap_criterion_tests {
         // Every cut binding (all slacks nonbasic): the basis passes through
         // unchanged. n_cols = 5, two base rows and the three cuts.
         let all = Basis {
+            dse: None,
             col_status: [vec![BASIC; 5], vec![AT_LOWER; 5]].concat(),
             basic_vars: vec![0, 1, 2, 3, 4],
         };

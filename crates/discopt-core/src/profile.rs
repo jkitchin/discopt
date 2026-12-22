@@ -148,6 +148,11 @@ timed_phases!(
     // #2107: the aggregated c-MIR separator in the root cut loop.
     SepCmir,
     SepGomory,
+    // #2674: the HiGHS separation round's separators, inside `SepCmir`.
+    SepHsClique,
+    SepHsTableau,
+    SepHsPath,
+    SepHsModk,
     Augment,
     DiveRepair,
     // D2 sub-MIP heuristic (`DISCOPT_MILP_SUBMIP`).
@@ -622,6 +627,26 @@ counters!(
     SubMipPropInfeas,
     SubMipRensRun,
     SubMipRensRetries,
+    // RENS sub-MIPs that finished `Optimal` at or above the caller's upper limit, read as
+    // HiGHS's infeasible-below-the-limit (#2674).
+    SubMipRensLimitInfeasible,
+    // Heuristic sub-MIPs whose root LP reached their objective cutoff and stopped there
+    // (`DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF`, #2674).
+    SubMipRootCutoff,
+    // RENS/RINS dive LPs that stopped at the objective limit and were backtracked
+    // (`DISCOPT_HIGHS_DIVE_OBJ_LIMIT`, #2674).
+    SubMipDiveObjLimit,
+    // Sub-MIP root bases transferred through presolve, refused (could not be completed),
+    // and taken up by the root LP (`DISCOPT_HIGHS_SUBMIP_BASIS_TRANSFER`, #2674).
+    SubMipBasisTransfer,
+    SubMipBasisTransferRefused,
+    SubMipBasisTransferUsed,
+    // Sub-MIP roots that skipped the legacy repair dive
+    // (`DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE`, #2674).
+    SubMipRepairDiveSkipped,
+    // Effort-gate checks whose heuristic count was raised to the heuristics' wall time
+    // in search LP iterations (`DISCOPT_HIGHS_HEUR_TIME_CHARGE`, #2674).
+    HeurTimeChargeRaised,
     // Heuristic sub-MIPs whose presolve/reduced infeasible verdict was taken as the
     // sub-MIP's answer instead of re-decided on the original
     // (`DISCOPT_SUBMIP_TRUST_INFEASIBLE`, #2454).
@@ -732,6 +757,17 @@ counters!(
     PlungeStarts,
     RootRensRuns,
     RootRensImproved,
+    // A HiGHS-search point (or seed) refused for sitting at or above the caller's
+    // `objective_cutoff` (`HighsEnv::accept`).
+    HighsIncumbentAboveCutoff,
+    // Root rounds the post-RENS pass skipped under `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`
+    // (one per pass that would have run more than one round).
+    RootRensOneRound,
+    // Branchings whose LP degeneracy factor turned strong branching off (`minrel = 0`).
+    HighsSbDegenerateOff,
+    // Degeneracy factors measured with HiGHS's KKT dual tolerance
+    // (`DISCOPT_HIGHS_SB_DEGENERACY_KKT`).
+    HighsSbDegeneracyKkt,
     // HiGHS `rootReducedCost` (`DISCOPT_HIGHS_ROOT_REDCOST`): calls, calls the store
     // was too small for, dives that reached the sub-MIP's fixing rate, improvements.
     RootRcRuns,
@@ -1293,6 +1329,10 @@ counters!(
     MilpSymOrbGenerators,
     MilpSymOrbNodes,
     MilpSymOrbFixings,
+    // `DISCOPT_MILP_SYM_ORBITAL_CLOSURE` (#2674): group elements the orbital reduction
+    // took in place of its generators, and groups over the cap (generators kept).
+    MilpSymOrbClosureElements,
+    MilpSymOrbClosureTooLarge,
     // Structural columns marked symmetry-broken by the search's root box (their
     // generators are not used by orbital reduction).
     MilpSymOrbBrokenCols,
@@ -1388,6 +1428,14 @@ counters!(
     // `SimplexOptions::dual_iter_limit_exit`: a warm dual run that spent the solve's
     // whole `max_iter` returned `IterLimit` instead of a cold re-solve.
     DualIterLimitExit,
+    // `SimplexOptions::objective_bound`: exact dual-objective checks run (the loop's
+    // objective had passed the bound), and the dual runs they stopped.
+    DualObjBoundChecks,
+    DualObjBoundExit,
+    // A node LP stopped at the objective bound: proved above the cutoff by the safe
+    // bound (pruned), or not (re-solved without the bound).
+    NodeLpObjBoundProved,
+    NodeLpObjBoundRefused,
     // #2212: a start whose `col_status` and `basic_vars` disagree (a column marked
     // BASIC but unlisted, listed twice, or listed but not marked BASIC). Counted
     // apart from `DualPrepRejectShape` (which it also bumps) so a panel can show the
@@ -1460,6 +1508,14 @@ counters!(
     DriverIncumbentSnapRefused,
     DriverPolishAttempts,
     DriverPolishVerified,
+    // #2774: integral vertices whose verified rounding costs more than the node's LP
+    // bound by more than the gap tolerance, handed back open with a branch hint
+    // instead of closing the node on the rounded incumbent.
+    DriverIncumbentRoundedGapOpen,
+    // #2773: undecided spatial nodes with every integer column fixed handed to the
+    // caller's exact box-emptiness proof, and how many it proved empty (fathomed).
+    SpatialBoxProofCalls,
+    SpatialBoxProofEmpty,
     // #1008 LU fill-in. Accumulated over every SPARSE `factorize_sparse` call:
     // the nonzero count of the basis handed in (`LuBasisNnz`), the nonzero count
     // of the `L`+`U` that came out (`LuFactorNnz`), and the call count
