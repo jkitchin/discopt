@@ -3025,6 +3025,7 @@ def _coefficient_tightening_rescue(
     ct = _certified_milp(sf_ct, kw2)
     # #2156: the tightened solve's infeasible label is a HiGHS label too.
     ct = _sub_tolerance_infeasible_guard(sf_ct, ct)
+    ct = _near_integral_infeasible_guard(sf_ct, ct)
     if ct.gap_certified and ct.status == "optimal":
         ct = _tighten_feasibility_artefact(sf_ct, ct, kw2, time.monotonic())
     out.stats["milp/coef_tighten_ran"] = 1.0
@@ -3198,6 +3199,7 @@ def _solve_milp_std_route(
     ):
         out = _cross_form_infeasible_check(sf, out, kw, t0)
     out = _sub_tolerance_infeasible_guard(sf, out)
+    out = _near_integral_infeasible_guard(sf, out)
     if out.gap_certified and out.status == "optimal":
         out = _tighten_feasibility_artefact(sf, out, kw, t0)
     if (
@@ -3343,6 +3345,11 @@ def _sub_tolerance_infeasible_guard(sf: StdForm, out: HighsOutcome) -> HighsOutc
         f"{k} continuous column(s) have 0 < xu - xl < {HIGHS_MIP_FEAS_TOL:g}, where "
         "HiGHS's MIP has labelled feasible models infeasible (#2156)"
     )
+    return _decline_infeasible_label(out, why, "sub_tolerance")
+
+
+def _decline_infeasible_label(out: HighsOutcome, why: str, stat: str) -> HighsOutcome:
+    """Turn a HiGHS-only certified ``infeasible`` into an uncertified ``error`` (#1295)."""
     logger.warning("HiGHS MILP route: infeasible label not certified: %s", why)
     labels = dict(out.labels)
     labels.pop("milp/infeasible_provenance", None)
@@ -3351,8 +3358,105 @@ def _sub_tolerance_infeasible_guard(sf: StdForm, out: HighsOutcome) -> HighsOutc
     out.status, out.gap_certified, out.bound = "error", False, None
     out.message = f"HiGHS reported infeasible, unverified: {why}"
     out.labels = labels
-    out.stats["milp/infeasible_label_declined_sub_tolerance"] = 1.0
+    out.stats[f"milp/infeasible_label_declined_{stat}"] = 1.0
     return out
+
+
+#: Largest distance from an integer, per unit of the scale, at which :func:`near_integral_rows`
+#: takes a coefficient for one that HiGHS's integral-scale test (1e-9) may round.
+_NEAR_INTEGRAL_TOL = 1e-8
+
+
+def _near_integral(a: np.ndarray, reach: np.ndarray) -> bool:
+    """Whether the coefficients ``a > 0`` of one row are integral only after a rounding
+    that matters (:func:`near_integral_rows`).
+
+    Any coefficient may be the inexact one, so each is tried as the unit of the scale,
+    and so is 1 (only the extremes on a long row): measured in units of its middle
+    coefficient, ``5, 1 - 2**-30, 53`` is not near-integral.
+    """
+    units = [1.0, *a] if a.size <= 8 else [1.0, a.min(), a.max()]
+    for unit in units:
+        ratio = a / unit
+        # The scale: the common denominator (HiGHS tries denominators up to 1000).
+        scale = 1
+        for r in ratio:
+            if abs(scale * r - round(scale * r)) > _NEAR_INTEGRAL_TOL * scale:
+                scale *= Fraction(scale * float(r)).limit_denominator(1000).denominator
+            if scale > 1_000_000:
+                break
+        scaled = ratio * scale
+        dev = np.abs(scaled - np.rint(scaled))
+        if (dev > _NEAR_INTEGRAL_TOL * scale).any():
+            continue  # no integral scale in this unit: nothing for HiGHS to round
+        moved = dev > 0.0
+        if float(dev[moved] @ reach[moved]) > 0.1 * HIGHS_MIP_FEAS_TOL:
+            return True
+    return False
+
+
+def near_integral_rows(sf: StdForm) -> int:
+    """Equations over integer columns that are integral only after a rounding that
+    matters: some scale takes every coefficient to within :data:`_NEAR_INTEGRAL_TOL` of
+    an integer, and the differences can move the row by more than a tenth of
+    ``HIGHS_MIP_FEAS_TOL`` over the box.
+
+    ``2 x + (4 + 2**-30) y = 8192 + 2**-19`` with ``y <= 2048`` is one. ``0.1 x + 0.3 y``
+    is not: its coefficients miss 1 : 3 by round-off, which moves nothing.
+    """
+    if not sf.int_idx.size:
+        return 0
+    is_int = np.zeros(sf.n, dtype=bool)
+    is_int[sf.int_idx] = True
+    A = sf.A.tocsr()
+    reach = np.maximum(np.abs(sf.xl), np.abs(sf.xu))
+    # Only an all-integer-column row with a coefficient that is not an integer can qualify.
+    row_of = np.repeat(np.arange(sf.m), np.diff(A.indptr))
+    maybe = np.zeros(sf.m, dtype=bool)
+    maybe[row_of[A.data != np.rint(A.data)]] = True
+    maybe[row_of[~is_int[A.indices]]] = False
+    count = 0
+    for i in np.nonzero(maybe)[0]:
+        lo, hi = int(A.indptr[i]), int(A.indptr[i + 1])
+        cols = A.indices[lo:hi]
+        if hi - lo < 2:
+            continue
+        a = np.abs(A.data[lo:hi])
+        if _near_integral(a, reach[cols]):
+            count += 1
+    return count
+
+
+def _near_integral_infeasible_guard(sf: StdForm, out: HighsOutcome) -> HighsOutcome:
+    """Withdraw a HiGHS-only ``infeasible`` on a model with near-integral equations.
+
+    HiGHS answers ``kInfeasible``, with presolve on and off, on
+    ``2 x + (4 + 2**-30) y = 8192 + 2**-19`` over integers in ``[0, 2048]``, which
+    ``(0, 2048)`` satisfies exactly (highspy 1.16.1). The route's cross-checks rerun the
+    same MIP code and agree. Measured against exact enumeration on random three-column
+    rows of this kind: 16 false ``infeasible`` in 1,239 solves, all on equations, and no
+    false ``optimal`` (the #1509 checks refute those); the Rust engine had none in 769.
+
+    Declining to ``error`` hands the model to the Rust engine under
+    ``DISCOPT_LP_ENGINE=auto``. A Farkas proof of the root relaxation stands.
+    """
+    if not (out.status == "infeasible" and out.gap_certified):
+        return out
+    if out.labels.get("milp/infeasible_provenance") not in (
+        "highs",
+        "highs-root-feasible",
+        "integer-feasibility-probe",
+    ):
+        return out
+    k = near_integral_rows(sf)
+    out.stats["milp/near_integral_rows"] = float(k)
+    if k == 0:
+        return out
+    why = (
+        f"{k} equation(s) over integer columns have coefficients integral only after a "
+        "rounding that can move the row past HiGHS's feasibility tolerance"
+    )
+    return _decline_infeasible_label(out, why, "near_integral")
 
 
 def _concurrent_cross_enabled() -> bool:

@@ -84,6 +84,12 @@ const SMALL_MATRIX_VALUE: f64 = 1e-9;
 /// rows the search sees move by less than any point is judged on.
 const CANCEL_MAX_RELAX: f64 = 1e-9;
 
+/// The most the rounding of substitutions may move a bound derived from an equation, in
+/// units of the bounded column (the rounding over the row's smallest coefficient), for
+/// the equation to stay one: a thousandth of the 1e-6 a bound on an integer column is
+/// rounded with. Past it the equation becomes a range as wide as the rounding (#2756).
+const EQ_ERR_MAX_REACH: f64 = 1e-9;
+
 /// The tolerance a presolve infeasibility verdict needs: HiGHS 1.16's
 /// `HPresolve::primal_feastol`, which is `mip_feasibility_tolerance` (1e-6) for a MIP
 /// (`HPresolve::setInput`) and is what `emptyRow`, `rowPresolve`'s
@@ -1017,6 +1023,9 @@ struct Work {
     row_agg: Vec<Option<RowAgg>>,
     /// Per row: rewritten past its shift ([`Presolved::row_rewritten`]).
     row_rewritten: Vec<bool>,
+    /// Per row: rounding a substitution left in an equation without relaxing it
+    /// ([`EQ_ERR_MAX_REACH`]), summed over the substitutions.
+    eq_err: Vec<f64>,
     /// Run the aggregator after the pass's row sweep instead of inside it
     /// ([`doubletons_first_enabled`]).
     doubletons_first: bool,
@@ -1092,6 +1101,7 @@ impl Work {
             implied_integral_seen: vec![(u64::MAX, false); f.n],
             row_agg: vec![None; f.rows.len()],
             row_rewritten: vec![false; f.rows.len()],
+            eq_err: vec![0.0; f.rows.len()],
             doubletons_first: doubletons_first_enabled(),
         }
     }
@@ -1419,8 +1429,9 @@ impl Work {
     /// An exact substitution relaxes nothing. Without it, `583000 * (9/11)` rounded one
     /// ulp above 477000 left `(e + 2^-34) t + z <= e` (`e = 2^-16`), which cuts the
     /// optimum `t = 1` once propagation or probing rounds `t <= 0.99999619` (#2756).
-    /// With `x_t` unbounded the row is left unrelaxed (no finite bound to scale by), and
-    /// so is an equation (see the comment at the relaxation).
+    /// With `x_t` unbounded the row is left unrelaxed (no finite bound to scale by). An
+    /// equation is relaxed, to a range, only once its rounding matters
+    /// ([`EQ_ERR_MAX_REACH`]; see the comment at the relaxation).
     fn substitute_col_err(&mut self, s: usize, t: usize, c0: f64, f: f64, ec0: f64, ef: f64) {
         let tmax = self.l[t].abs().max(self.u[t].abs());
         self.col_alive[s] = false;
@@ -1477,11 +1488,28 @@ impl Work {
             } else {
                 0.0
             };
-            // Equations are left exact, as HiGHS leaves them: a range of width 1e-15
-            // would cost every equation-only rule downstream (doubleton substitution,
-            // equation probing) on any substitution with a non-dyadic ratio, and the
-            // rules that read an equation compare it with a tolerance.
-            if slack > 0.0 && slack.is_finite() && self.lo[q] != self.up[q] {
+            // An equation is left as HiGHS leaves it while its rounding is negligible: a
+            // range of width 1e-15 would cost every equation-only rule downstream
+            // (doubleton substitution, equation probing) on any substitution with a
+            // non-dyadic ratio. It is not negligible when the substitution cancelled a
+            // coefficient: `(e + 2^-34) t + z = e` (`e = 2^-16`) for `e t + z = e` bounds
+            // `t <= 0.9999962` and cuts the optimum `t = 1` (#2756).
+            let mut slack = slack;
+            if slack > 0.0 && slack.is_finite() && self.lo[q] == self.up[q] {
+                slack += self.eq_err[q];
+                let amin = self.rows[q]
+                    .1
+                    .iter()
+                    .map(|a| a.abs())
+                    .filter(|&a| a > SMALL_MATRIX_VALUE)
+                    .fold(f64::INFINITY, f64::min);
+                if slack <= EQ_ERR_MAX_REACH * amin {
+                    self.eq_err[q] = slack;
+                    continue;
+                }
+                self.eq_err[q] = 0.0;
+            }
+            if slack > 0.0 && slack.is_finite() {
                 // Outward, with a few ulps of margin for the relaxation's own rounding.
                 let slack = slack * (1.0 + 8.0 * f64::EPSILON);
                 if self.lo[q].is_finite() {
@@ -1726,6 +1754,7 @@ impl Work {
         self.row_relax.push(0.0);
         self.row_agg.push(None);
         self.row_rewritten.push(false);
+        self.eq_err.push(0.0);
         r
     }
 
@@ -8350,6 +8379,74 @@ mod tests {
         if p.form.n == 0 {
             assert_eq!(p.offset, -1.0, "presolve settled at {}", p.offset);
         }
+    }
+
+    /// #2756, the second row an equation: `583000 s - (477000 - e) t + z = -185500 + e`.
+    /// The substitution cancels `t`'s coefficient to `e + 2^-34`, so the row must become
+    /// a range that keeps `t = 1, z = 0`, and presolve must not lose the optimum -1.
+    #[test]
+    fn doubleton_substitution_relaxes_an_equation_its_rounding_moves() {
+        let e = 2f64.powi(-16);
+        // Columns: s (continuous), t (integer), z (continuous).
+        let f = RowForm {
+            n: 3,
+            rows: vec![
+                (vec![0, 1], vec![11.0, -9.0]),
+                (vec![0, 1, 2], vec![583000.0, -(477000.0 - e), 1.0]),
+            ],
+            lo: vec![-3.5, -185500.0 + e],
+            up: vec![-3.5, -185500.0 + e],
+            c: vec![0.0, -1.0, 0.0],
+            l: vec![-1.0, 0.0, 0.0],
+            u: vec![1.0, 2.0, 1.0],
+            is_int: vec![false, true, false],
+        };
+        assert!(row_form_feasible(&f, &[0.5, 1.0, 0.0], 0.0));
+        let mut w = Work::new(&f, 1e-9);
+        assert!(w.doubleton_eq(0));
+        let (ri, rv) = &w.rows[1];
+        let act: f64 = ri
+            .iter()
+            .zip(rv)
+            .map(|(&k, &a)| a * [0.5, 1.0, 0.0][k])
+            .sum();
+        assert!(
+            w.lo[1] <= act && act <= w.up[1],
+            "rewritten row {:e} <= {:?} <= {:e} cuts t = 1 (activity {:e})",
+            w.lo[1],
+            rv,
+            w.up[1],
+            act
+        );
+        assert!(w.row_rewritten[1]);
+        let p = presolve(&f, 1e-9, 20);
+        assert!(!p.infeasible);
+        if p.form.n == 0 {
+            assert_eq!(p.offset, -1.0, "presolve settled at {}", p.offset);
+        }
+    }
+
+    /// A non-dyadic ratio whose rounding moves no bound (nothing cancels) leaves the
+    /// equation an equation, so the equation-only rules still apply to it.
+    #[test]
+    fn doubleton_substitution_keeps_an_equation_with_negligible_rounding() {
+        let f = RowForm {
+            n: 3,
+            rows: vec![
+                (vec![0, 1], vec![11.0, -9.0]),
+                (vec![0, 1, 2], vec![1.0, 1.0, 1.0]),
+            ],
+            lo: vec![1.0, 2.0],
+            up: vec![1.0, 2.0],
+            c: vec![1.0, 1.0, 1.0],
+            l: vec![0.0; 3],
+            u: vec![5.0; 3],
+            is_int: vec![false; 3],
+        };
+        let mut w = Work::new(&f, 1e-9);
+        assert!(w.doubleton_eq(0));
+        assert_eq!(w.lo[1], w.up[1]);
+        assert!(w.eq_err[1] > 0.0 && !w.row_rewritten[1]);
     }
 
     /// #2755: `h b + h y + h z = h` (`h = 2^-16`), `b` binary, `y` in `[0, 0.5 + h]`,
