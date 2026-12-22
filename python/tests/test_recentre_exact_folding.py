@@ -106,6 +106,39 @@ def test_an_objective_offset_is_rounded_but_the_same_product_is_refused():
             R.recentre(model(kind))
 
 
+def test_the_fold_tolerance_is_on_the_whole_row():
+    """Each rounded coefficient moves the row by less than :data:`FOLD_TOL`; enough of
+    them together move it by more, and the model is refused."""
+
+    def model(n: int) -> Model:
+        m = Model("long")
+        x = m.continuous("x", lb=1e6, ub=1e6 + 1)
+        y = m.continuous("y", shape=(n,), lb=0, ub=1e8)
+        m.subject_to(sum((0.1 * y[i] + 0.7 * y[i] for i in range(n)), x) <= 2e6)
+        m.minimize(x)
+        return m
+
+    one = abs(Fraction(0.1) + Fraction(0.7) - Fraction(float(Fraction(0.1) + Fraction(0.7))))
+    assert 0 < one * 10**8 < R.FOLD_TOL < 50 * one * 10**8
+    assert R.recentre(model(1)) is not None
+    with pytest.raises(R.RecentreUnsupported, match="not representable"):
+        R.recentre(model(50))
+
+
+def test_a_rounded_coefficient_on_an_open_variable_is_refused():
+    def model(ub: float) -> Model:
+        m = Model("open")
+        x = m.continuous("x", lb=1e6, ub=1e6 + 1)
+        y = m.continuous("y", lb=0, ub=ub)
+        m.subject_to(x + 0.1 * y + 0.7 * y <= 2e6)
+        m.minimize(x)
+        return m
+
+    assert R.recentre(model(10.0)) is not None
+    with pytest.raises(R.RecentreUnsupported, match="not representable"):
+        R.recentre(model(np.inf))
+
+
 def test_exact_operations_agree_with_rationals():
     rng = np.random.default_rng(0)
     vals = [float(v) for v in rng.integers(-50, 50, 12)]

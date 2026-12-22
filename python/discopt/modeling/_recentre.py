@@ -72,8 +72,8 @@ RATIO_ENV = "DISCOPT_RECENTRE_RATIO"
 DEFAULT_RATIO = 100.0
 
 
-#: The most a folded constant or coefficient may move its affine form when it is
-#: rounded to a double on emission; more refuses the model. A hundredth of the 1e-6
+#: The most the folded constant and coefficients of an affine form may together move it
+#: when they are rounded to doubles on emission; more refuses the model. A hundredth of the 1e-6
 #: feasibility tolerance. Refusing every inexact fold instead switches the pass off for
 #: most models with a decimal coefficient (``0.1 * 1e6`` is not exact over the double
 #: ``0.1``): on the in-repo ``minlplib_nl`` corpus as written and shifted by 1e3 and
@@ -248,33 +248,27 @@ def _div(a: _Num, b: _Num) -> _Num:
     return Fraction(a) / Fraction(b)
 
 
-def _rounded(value: _Num, reach: float, what: str) -> float:
-    """``value`` as the nearest double, or :class:`RecentreUnsupported` when that
-    rounding, times ``reach``, exceeds :data:`FOLD_TOL`."""
+def _rounded(value: _Num) -> tuple[float, float]:
+    """``value`` as the nearest double, and the error of that rounding."""
     if isinstance(value, float):
-        return value
+        return value, 0.0
     try:
         f = float(value)
     except OverflowError as err:
-        raise RecentreUnsupported(f"a folded {what} overflows a double") from err
-    err_abs = float(abs(Fraction(f) - value))
-    if err_abs * reach > FOLD_TOL:
-        raise RecentreUnsupported(
-            f"a folded {what} is not representable after the shift: the nearest double "
-            f"{f!r} moves its expression by {err_abs * reach:.3g}"
-        )
-    return f
+        raise RecentreUnsupported("a folded number overflows a double") from err
+    return f, float(abs(Fraction(f) - value))
 
 
 def _leaf_reach(leaf: Expression) -> float:
-    """The largest finite ``|bound|`` of a (recentred) leaf, at least 1. An open side
-    has no reach to scale by and is not counted."""
+    """The largest ``|bound|`` of a (recentred) leaf; infinite with an open side, over
+    which no coefficient rounding is bounded."""
     var = leaf.base if isinstance(leaf, IndexExpression) else leaf
     assert isinstance(var, Variable)
     lb, ub = np.asarray(var.lb), np.asarray(var.ub)
     if isinstance(leaf, IndexExpression):
         lb, ub = lb[leaf.index], ub[leaf.index]
-    return max([1.0] + [abs(float(v)) for v in (lb, ub) if abs(float(v)) < _OPEN])
+    reach = max(abs(float(lb)), abs(float(ub)))
+    return reach if reach < _OPEN else math.inf
 
 
 def _scalar_index_key(node: IndexExpression) -> Optional[tuple]:
@@ -314,15 +308,25 @@ def _canonical(aff: _Aff, offset_only: bool = False) -> Expression:
     double, as the objective value itself is, and never refuses the model."""
     coefs, const, leaves = aff
     terms: list[Expression] = []
+    moved = 0.0  # the most all the roundings together can move the expression
     for key, exact in coefs.items():
         if exact == 0:
             continue
         leaf = leaves[key]
-        reach = 1.0 if isinstance(exact, float) else _leaf_reach(leaf)
-        a = _rounded(exact, reach, "coefficient")
+        a, err = _rounded(exact)
+        if err:
+            moved += err * _leaf_reach(leaf)
         terms.append(leaf if a == 1.0 else Constant(a) * leaf)
     if const != 0 or not terms:
-        terms.append(Constant(_rounded(const, 0.0 if offset_only else 1.0, "constant")))
+        k, err = _rounded(const)
+        if not offset_only:
+            moved += err
+        terms.append(Constant(k))
+    if moved > FOLD_TOL:
+        raise RecentreUnsupported(
+            f"a folded constant or coefficient is not representable after the shift: "
+            f"rounding moves its expression by {moved:.3g}"
+        )
     return terms[0] if len(terms) == 1 else SumOverExpression(terms)
 
 
