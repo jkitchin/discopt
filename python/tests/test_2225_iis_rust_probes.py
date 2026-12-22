@@ -359,7 +359,14 @@ def test_heuristic_completion_lps_are_warm_and_take_the_dual_verdict_2225():
     pivots, 14 s, measured with ``DISCOPT_MILP_COMPLETION_WARM=0
     DISCOPT_HEUR_SKIP_DRIVE_OUT=0``). HiGHS starts them from the first root basis and
     takes its dual simplex's verdict: 4,769 pivots, 2.3 s, same 136 nodes."""
-    on = _probe("vertexcover_heuristic_lp_probe.npz", "choose", 100_000)
+    # #2720: a zero-objective probe now skips the root heuristics, the feasibility pump
+    # included; pinned off so the probe still runs the completion LPs this test is about.
+    on = _probe(
+        "vertexcover_heuristic_lp_probe.npz",
+        "choose",
+        100_000,
+        DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST="0",
+    )
     assert on["ctr"]["FixCompleteWarm"] > 0
     assert on["ctr"]["HeurDualUncertifiedKept"] > 0
     assert on["ctr"]["Phase1Pivots"] < 50_000
