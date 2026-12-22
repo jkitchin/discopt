@@ -27546,3 +27546,90 @@ Without `highspy` the class is no longer lost, and the LPs now cost about what H
 Rust engine is still two points behind in 12 solves, which is within what two repetitions of
 the same arm vary by (HiGHS: 6, then 8). HiGHS stays the default where installed until a
 larger panel separates them.
+
+## 202. #2676: time to the dive's first point (2026-12-22)
+
+After 201 the LPs cost about what HiGHS's do, and what decides a 30 s gastrans582 solve is
+when `lp_dive` finds its first point. All measurements here are on the Rust engine
+(`highspy` blocked), 4 cores, against main at `d87ceb8a`.
+
+### 202.1 Where the time went
+
+`warm31_95`, dive alone, 25 s, 3 threads: the kernel spec 3.8 s, two OBBT rounds 5.9 s, then
+15 s of tree search for 82 nodes. Two things stood out in the search.
+
+*Stalled node LPs.* 4 of those nodes ran to the 2 s node cap and were dropped with their
+subtrees, half of the search time. Three such LPs, captured, are infeasible by about 1e-10
+and feasible with every bound moved out by 1e-9: propagation leaves 3,000 fixed columns that
+agree only to rounding. On each the cold dual ends on one equality row 5.0e-7 (scaled) off,
+which no column can repair and whose Farkas ray certifies nothing. The engine tolerates such
+a row up to 1e-7, so it gave up, and the cold primal ran to the cap. HiGHS returns them as
+optimal at its 1e-7.
+
+*One thread.* The dive has 3 threads, and only OBBT used them.
+
+### 202.2 Falsified on the way
+
+- **A tolerance.** `tol` from 1e-9 to 1e-6 changes nothing on the three LPs: the row
+  tolerance above is a constant.
+- **A margin on the node box.** Moving every bound out by 1e-9 to 1e-7 was meant to make the
+  LPs consistent. It turns thousands of fixed columns into slivers and the engine then stalls
+  on nodes it solves in 50 ms: at 1e-9, 23 of the 26 sampled nodes that were optimal hit the cap.
+- **More workers on one stack.** 3 workers taking the newest node of a shared stack expanded
+  622 nodes on `warm15_95` in 30 s and reached no integer assignment: they crowd into the
+  subtree the serial search is in.
+- **Parallel node LPs on HiGHS.** Several `Highs` node LPs at once in one process ended in a
+  segmentation fault, so that engine keeps the serial search.
+
+### 202.3 Change
+
+1. `PersistentLp`, used only by the dive, tolerates such a row up to the audit's 1e-6. A
+   point that then misses the audit on the original data by at most ten times its tolerance
+   is not `Optimal`: the status is `near_optimal`, and only the dive's steering takes it. It
+   refutes nothing, OBBT takes no bound from it, and the dive's points are verified on the
+   declared model as before. The three LPs take 0.3-0.4 s instead of 2 s, and their subtrees
+   stay in the search.
+2. The tree is searched by the dive's threads with work stealing (`_lp_dive._Tree`): each
+   worker dives in its own subtree and an idle one takes the node nearest the root. Integer
+   assignments (refutation, NLP) stay on the calling thread. One worker is the serial search;
+   `deterministic=True`, HiGHS and the Python node engine use one.
+3. The spec asks for a convex-lift certificate only for the columns whose answer it reads.
+   Bound-neutral: the spec is bit-identical on 81 of 81 models (the in-repo corpus and 7
+   gastrans; 47 have a spec, the others decline for the same reasons), and building them all
+   takes 19.6 s instead of 35.6. This helps every native-kernel solve, on either LP engine.
+
+### 202.4 Measurements
+
+`Model.solve(time_limit=30)`, arms interleaved, 2 repetitions; a point found is also a
+certificate here (constant objective), and each passes `verify_point`.
+
+| instance | main | this change |
+|---|---|---|
+| gastrans582_cold13_95 | 0/2 | 2/2 |
+| gastrans582_warm15_95 | 0/2 | 1/2 |
+| gastrans582_warm31_95 | 0/2 | 0/2 |
+| gastrans582_warm15 | 2/2 | 2/2 |
+| gastrans582_cool12 | 2/2 | 2/2 |
+| gastrans582_mild11 | 2/2 | 2/2 |
+| total | 6/12 | **9/12** |
+
+The dive alone (30 s, 3 threads, before item 3) found `warm15_95` at 26.3 s and `warm31_95`
+at 28.7 s, one run each.
+
+In-repo corpus: all 74 `minlplib_nl` instances, `time_limit=20`, `highspy` blocked, both arms
+of an instance side by side. 0 incorrect in 278 checks against `minlplib.solu` (bchoco06/07/08
+have no reference), all 141 incumbents pass `verify_point`, points 70 and 71, total wall 436
+and 437 s. Certified 58 and 57: `cvxnonsep_psig30`, a convex model that skips the dive, took
+18.4 s on main and ran out of time here. Re-run alone at 40 s, 3 repetitions each, both arms
+certify it at 3,183 nodes (main 32.7-38.1 s, this change 34.4-37.1 s), so that is the clock.
+Node counts are equal on 55 of the 57 certified by both; the other two, tspn05 and
+clay0303hfsg, vary from run to run on main as well (5 repetitions each: the same counts in
+both arms).
+
+### 202.5 What is left
+
+A 30 s solve of `cold13_95`, by the clock: the dive starts at 3.1 s, after the early primal
+(1.7 s without a point here); its point is in at about 20.2 s; the phase runs beside it to its
+own end at 21.0 s; the solve ends at 25.9 s. So the dive's window (3.1 to 25.5 s) can grow at
+both ends without a faster dive: start it before the early primal, and find what the 5 s
+after the point are spent on. Neither is measured on a panel.

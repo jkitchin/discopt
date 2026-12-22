@@ -71,6 +71,8 @@ impl PyPersistentLp {
     }
 
     /// Solve for the costs `c`: `(status, x, obj, iters)`, with the GIL released.
+    /// `"near_optimal"` is no verdict: `x` misses the LP's rows or bounds by up to ten
+    /// times the audit's tolerance (`PersistentLp::ended_near` in the core).
     #[pyo3(signature = (c, time_limit_s=None, tol=1e-9, max_iter=100_000))]
     fn solve<'py>(
         &mut self,
@@ -94,6 +96,7 @@ impl PyPersistentLp {
             LpStatus::Infeasible => "infeasible",
             LpStatus::Unbounded => "unbounded",
             LpStatus::IterLimit => "iter_limit",
+            LpStatus::Numerical if self.inner.ended_near() => "near_optimal",
             LpStatus::Numerical => "numerical",
         };
         Ok((status, PyArray1::from_vec(py, sol.x), sol.obj, sol.iters))

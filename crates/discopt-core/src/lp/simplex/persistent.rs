@@ -22,16 +22,31 @@
 //! passes the float check, so what is lost is only an infeasibility that rung alone could
 //! prove, which comes back `Numerical`. Use it where the LP steers a heuristic. An
 //! `Optimal` passes the audit on the original data, as from every other entry.
+//!
+//! **A near point** ([`PersistentLp::ended_near`]). Bound propagation leaves boxes that are
+//! consistent only to rounding: on the gastrans582 dive, node LPs with 3,000 fixed columns
+//! were infeasible by 1e-10 and feasible with every bound moved by 1e-9. The cold dual ends
+//! such an LP on one equality row 5e-7 (scaled) off that no column can repair, which is
+//! above the noise level the engine tolerates, and the cold primal then ran to the node cap
+//! without a verdict. Here that row is tolerated up to [`NEAR_ROW_TOL`]. The point it leads
+//! to can miss the audit (by 3e-13 in the case above), so it is not `Optimal`: the status
+//! stays `Numerical`, with the point and its basis, for a caller that only steers by it.
 
 use super::dual::milp_lp_members;
 use super::farkas_exact::ExactFarkasNotNeeded;
-use super::primal::{point_passes_original_audit, Simplex};
-use super::scaled_problem::cold_dual_csc;
+use super::primal::{point_passes_original_audit, Simplex, AUDIT_FEAS};
+use super::scaled_problem::cold_dual_csc_unchecked;
 use super::{
     dual, lp_presolve, solve_lp_warm_csc, LpSolve, LpStatus, ScaledProblem, SimplexOptions,
     SparseCols,
 };
 use crate::lp::basis::Basis;
+
+/// The leaving-row violation the cold dual tolerates here
+/// ([`SimplexOptions::dual_noise_row_tol`]): the audit's tolerance.
+const NEAR_ROW_TOL: f64 = AUDIT_FEAS;
+/// How far a near point may miss the audit: this many times its tolerance.
+const NEAR_AUDIT_FACTOR: f64 = 10.0;
 
 /// `min cᵀx, A x = b, l <= x <= u`, re-solved for a sequence of `c`. See the module
 /// documentation.
@@ -46,6 +61,8 @@ pub struct PersistentLp {
     live: Option<Simplex<'static>>,
     /// The last optimal basis, when it is a full basis of real columns.
     basis: Option<Basis>,
+    /// The last solve ended on a near point; see [`PersistentLp::ended_near`].
+    near: bool,
     live_solves: usize,
     general_solves: usize,
 }
@@ -81,6 +98,7 @@ impl PersistentLp {
             u: u.to_vec(),
             live: None,
             basis: None,
+            near: false,
             live_solves: 0,
             general_solves: 0,
         }
@@ -97,6 +115,13 @@ impl PersistentLp {
         self.basis.as_ref()
     }
 
+    /// Whether the last solve, whose status is `Numerical`, returned a point that misses
+    /// the original LP's rows and bounds by at most [`NEAR_AUDIT_FACTOR`] times the audit's
+    /// tolerance. Such a point proves nothing: not feasibility, not a bound.
+    pub fn ended_near(&self) -> bool {
+        self.near
+    }
+
     /// `(solves decided from the kept factorization, solves by the general route)`.
     pub fn counts(&self) -> (usize, usize) {
         (self.live_solves, self.general_solves)
@@ -105,13 +130,15 @@ impl PersistentLp {
     /// Solve for the costs `c` (length `n`). The result is in original coordinates.
     pub fn solve(&mut self, c: &[f64], opts: &SimplexOptions) -> LpSolve {
         self.prob.set_c(c);
+        self.near = false;
         let mut start = Start::Kept;
         if let Some(sol) = self.solve_live(c, opts, &mut start) {
             return sol;
         }
         self.general_solves += 1;
         let sol = self.solve_general(c, opts, start);
-        if sol.status == LpStatus::Optimal && sol.basis.basic_vars.len() == self.m {
+        self.near = sol.status == LpStatus::Numerical && self.is_near(&sol.x);
+        if (self.near || sol.status == LpStatus::Optimal) && sol.basis.basic_vars.len() == self.m {
             self.basis = Some(sol.basis.clone());
         }
         sol
@@ -192,7 +219,14 @@ impl PersistentLp {
                 return sol;
             }
         }
-        if let Some(sol) = cold_dual_csc(a, m, n, c, &self.l, &self.u, &self.b, &o) {
+        o.dual_noise_row_tol = NEAR_ROW_TOL;
+        let (mut sol, accepted) =
+            cold_dual_csc_unchecked(a, m, n, c, &self.l, &self.u, &self.b, &o);
+        if accepted {
+            return sol;
+        }
+        if sol.status == LpStatus::Optimal && self.is_near(&sol.x) {
+            sol.status = LpStatus::Numerical;
             return sol;
         }
         if past(opts) {
@@ -233,6 +267,36 @@ impl PersistentLp {
             &self.l,
             &self.u,
         )
+    }
+
+    /// Every bound and row of the original LP within `NEAR_AUDIT_FACTOR` audit
+    /// tolerances at `x` (absolute, relative above 1).
+    fn is_near(&self, x: &[f64]) -> bool {
+        const INF: f64 = 1e20;
+        let tol = NEAR_AUDIT_FACTOR * AUDIT_FEAS;
+        if x.len() != self.n || !x.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let in_box = x
+            .iter()
+            .zip(self.l.iter().zip(&self.u))
+            .all(|(&x, (&l, &u))| {
+                (l <= -INF || x >= l - tol * (1.0 + l.abs()))
+                    && (u >= INF || x <= u + tol * (1.0 + u.abs()))
+            });
+        if !in_box {
+            return false;
+        }
+        let mut res: Vec<f64> = self.b.iter().map(|b| -b).collect();
+        for (j, &xj) in x.iter().enumerate() {
+            let (rows, vals) = self.prob.original_matrix().col(j);
+            for (&i, &v) in rows.iter().zip(vals) {
+                res[i] += v * xj;
+            }
+        }
+        res.iter()
+            .zip(&self.b)
+            .all(|(r, b)| r.abs() <= tol * (1.0 + b.abs()))
     }
 
     fn to_original(&self, mut sol: LpSolve, c: &[f64]) -> LpSolve {
@@ -426,5 +490,75 @@ mod tests {
         p.u[40] = 2e6;
         let s = handle(&p).solve(&c, &SimplexOptions::default());
         assert_eq!(s.status, LpStatus::Infeasible);
+    }
+
+    /// Three rows `a_i x_i - b_i x_{i+1} = 0` with both ends fixed `d` apart from what the
+    /// rows allow. Inexact coefficients over columns as wide as 1e10 drown the Farkas
+    /// margin in rounding, so no verdict is provable.
+    fn inconsistent_chain(d: f64) -> PersistentLp {
+        let (a, b) = (
+            [4.0 / 3.0, 8.0 / 7.0, 9.0 / 7.0],
+            [8.0 / 7.0, 14.0 / 11.0, 5.0 / 3.0],
+        );
+        let ratio: f64 = a.iter().zip(&b).map(|(a, b)| a / b).product();
+        let (mut cp, mut ri, mut v) = (vec![0usize], Vec::new(), Vec::new());
+        for j in 0..4 {
+            if j > 0 {
+                ri.push(j - 1);
+                v.push(-b[j - 1]);
+            }
+            if j < 3 {
+                ri.push(j);
+                v.push(a[j]);
+            }
+            cp.push(ri.len());
+        }
+        for i in 0..3 {
+            ri.push(i);
+            v.push(1.0);
+            cp.push(ri.len());
+        }
+        let w = 1e10;
+        let end = ratio + d;
+        let l = [1.0, -w, -w, end, 0.0, 0.0, 0.0];
+        let u = [1.0, w, w, end, 0.0, 0.0, 0.0];
+        PersistentLp::new(SparseCols::from_csc(cp, ri, v), 3, 7, &[0.0; 3], &l, &u)
+    }
+
+    #[test]
+    fn a_point_that_misses_the_audit_by_rounding_is_near_not_optimal_2676() {
+        let opts = SimplexOptions::default();
+        let mut h = inconsistent_chain(3e-6);
+        let s = h.solve(&[0.0; 7], &opts);
+        assert_eq!(s.status, LpStatus::Numerical, "never a verdict");
+        assert!(h.ended_near() && !h.passes_audit(&s));
+
+        for (d, status) in [
+            (3e-7, LpStatus::Optimal),
+            (8e-6, LpStatus::Numerical),
+            (1e-4, LpStatus::Infeasible),
+        ] {
+            let mut h = inconsistent_chain(d);
+            let s = h.solve(&[0.0; 7], &opts);
+            assert_eq!(s.status, status, "d = {d}");
+            assert!(!h.ended_near(), "d = {d}");
+        }
+    }
+
+    #[test]
+    fn near_covers_bounds_rows_and_non_finite_points_2676() {
+        // x0 + x1 = 0, x0 in [0, 1], x1 unbounded.
+        let a = SparseCols::from_csc(vec![0, 1, 2], vec![0, 0], vec![1.0, 1.0]);
+        let h = PersistentLp::new(a, 1, 2, &[0.0], &[0.0, -1e20], &[1.0, 1e20]);
+        assert!(h.is_near(&[0.5, -0.5]));
+        assert!(
+            h.is_near(&[-9e-6, 9e-6]) && !h.is_near(&[-2e-5, 2e-5]),
+            "bound"
+        );
+        assert!(
+            h.is_near(&[0.5, -0.500009]) && !h.is_near(&[0.5, -0.50002]),
+            "row"
+        );
+        assert!(!h.is_near(&[f64::NAN, 0.0]) && !h.is_near(&[0.0]));
     }
 }

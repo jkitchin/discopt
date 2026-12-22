@@ -1070,7 +1070,18 @@ def build_spatial_kernel_spec(
             ):
                 why.append("probe")
                 return _no(log, "probe build: a row dropped to a placeholder")
-            rel_real = _build(lb, ub, record_lift_cols=_linform_uni)
+            # The certificate is read below for the probe build's 1-D atoms alone; asked
+            # of every one-aux node it was a third of the spec build on gastrans582
+            # (#2676). Both builds share the column layout or the shape check declines.
+            rel_real = _build(
+                lb,
+                ub,
+                record_lift_cols=(
+                    frozenset(int(t[0]) for t in rel.linform_uni_kernel_specs)
+                    if _linform_uni
+                    else False
+                ),
+            )
         except RelaxationBuildAborted:
             return _no(log, "relaxation build aborted (deadline)")
         if rel_real.model._A_ub is None:

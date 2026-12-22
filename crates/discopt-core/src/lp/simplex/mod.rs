@@ -282,6 +282,10 @@ pub struct SimplexOptions {
     /// does not certify, instead of sending the LP cold. Default from
     /// `DISCOPT_LP_DUAL_NOISE_ROWS` (OFF).
     pub dual_noise_rows: bool,
+    /// The largest leaving-row violation [`Self::dual_noise_rows`] tolerates (scaled
+    /// units). `1e-7`, HiGHS's primal feasibility tolerance, everywhere except
+    /// [`PersistentLp`], whose LPs steer a heuristic.
+    pub dual_noise_row_tol: f64,
     /// Apply the #1013 cost perturbation from the first pivot of every warm dual
     /// solve, as HiGHS does, instead of after a degenerate run of `PERTURB_ARM_RUN`
     /// pivots. Default from `DISCOPT_LP_DUAL_PERTURB_FIRST` (OFF).
@@ -411,6 +415,7 @@ impl Default for SimplexOptions {
             dual_stall_patience: dual::stall_patience_default(),
             dual_cost_perturb: dual::cost_perturb_default(),
             dual_noise_rows: dual::noise_rows_default(),
+            dual_noise_row_tol: dual::NOISE_ROW_TOL,
             dual_perturb_first: dual::perturb_first_default(),
             subtol_ladder: dual::subtol_ladder_default(),
             cold_dual_start: false,

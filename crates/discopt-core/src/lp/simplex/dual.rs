@@ -572,7 +572,7 @@ fn dump_uncertified_lp(
 
 /// HiGHS's `primal_feasibility_tolerance` default: the largest leaving-row violation
 /// `DISCOPT_LP_DUAL_NOISE_ROWS` tolerates when nothing can repair it.
-const NOISE_ROW_TOL: f64 = 1e-7;
+pub(super) const NOISE_ROW_TOL: f64 = 1e-7;
 
 /// Default for [`SimplexOptions::dual_noise_rows`] from `DISCOPT_LP_DUAL_NOISE_ROWS`
 /// (default OFF): see the empty-ratio-test arm of the warm dual loop. Garbage is
@@ -3366,7 +3366,7 @@ impl<'a> PreparedDual<'a> {
         let mut stall = 0usize;
         // Basic variables tolerated at the noise level (`DISCOPT_LP_DUAL_NOISE_ROWS`);
         // allocated on first use.
-        let mut tolerated: Option<Vec<bool>> = None;
+        let mut tolerated: Option<Vec<f64>> = None;
         let bland_threshold = 2 * (n + 1);
         let trace = dual_trace_enabled();
         // #928: in-place recoveries from a near-zero pivot, attempted only on a
@@ -3951,7 +3951,7 @@ impl<'a> PreparedDual<'a> {
                     // false `Infeasible`.
                     // A noise-level row (`dual_noise_rows`) is tolerated when its ray does
                     // not certify, so only the floating-point rungs are worth paying for.
-                    let noise_row = opts.dual_noise_rows && delta <= NOISE_ROW_TOL;
+                    let noise_row = opts.dual_noise_rows && delta <= opts.dual_noise_row_tol;
                     let certified = if noise_row {
                         super::primal::farkas_ray_certifies_cols_float(&rho, sp, n, m, b, l, u)
                     } else {
@@ -3988,7 +3988,7 @@ impl<'a> PreparedDual<'a> {
                             Vec::new(),
                         ));
                     }
-                    if opts.dual_noise_rows && delta <= NOISE_ROW_TOL {
+                    if opts.dual_noise_rows && delta <= opts.dual_noise_row_tol {
                         // The leaving row is violated by no more than HiGHS's primal
                         // feasibility tolerance, no column can repair it (empty ratio
                         // test) and its ray proves nothing: the LP is feasible to that
@@ -3999,7 +3999,8 @@ impl<'a> PreparedDual<'a> {
                         // caller takes is the Neumaier-Shcherbina bound on the duals,
                         // valid whatever the primal residual.
                         crate::profile::incr(crate::profile::Ctr::DualNoiseRowTolerated);
-                        tolerated.get_or_insert_with(|| vec![false; n])[basis[r]] = true;
+                        tolerated.get_or_insert_with(|| vec![0.0; n])[basis[r]] =
+                            opts.dual_noise_row_tol;
                         continue;
                     }
                     crate::profile::incr(crate::profile::Ctr::DualExitFarkasUncertified);
@@ -4935,7 +4936,7 @@ fn select_leaving(
     xb: &[f64],
     tol: f64,
     bland: bool,
-    tolerated: Option<&[bool]>,
+    tolerated: Option<&[f64]>,
 ) -> Option<(usize, bool, f64)> {
     let lb: Vec<f64> = basis.iter().map(|&j| l[j]).collect();
     let ub: Vec<f64> = basis.iter().map(|&j| u[j]).collect();
@@ -5006,7 +5007,7 @@ impl LeavingRows {
         xb: &[f64],
         tol: f64,
         bland: bool,
-        tolerated: Option<&[bool]>,
+        tolerated: Option<&[f64]>,
     ) -> Option<(usize, bool, f64)> {
         if !self.valid {
             for &i in &self.list {
@@ -5038,8 +5039,7 @@ impl LeavingRows {
             };
             k += 1;
             let bi = basis[i];
-            if v <= NOISE_ROW_TOL && tolerated.is_some_and(|t| t.get(bi).copied().unwrap_or(false))
-            {
+            if tolerated.is_some_and(|t| t.get(bi).is_some_and(|&tol| v <= tol)) {
                 continue;
             }
             let score = v * v / gamma[i];
@@ -5075,7 +5075,7 @@ fn select_leaving_slots(
     xb: &[f64],
     tol: f64,
     bland: bool,
-    tolerated: Option<&[bool]>,
+    tolerated: Option<&[f64]>,
 ) -> Option<(usize, bool, f64)> {
     let mut r = None;
     let mut best_score = 0.0f64;
@@ -5096,11 +5096,10 @@ fn select_leaving_slots(
             continue;
         };
         let bi = basis[i];
-        // A row tolerated at the noise level (`NOISE_ROW_TOL`, see the empty-ratio-test
+        // A row tolerated at the noise level (`dual_noise_row_tol`, see the empty-ratio-test
         // arm of the loop) stays out while its violation stays that small.
-        let viol = viol.filter(|&(v, _)| {
-            !(v <= NOISE_ROW_TOL && tolerated.is_some_and(|t| t.get(bi).copied().unwrap_or(false)))
-        });
+        let viol = viol
+            .filter(|&(v, _)| !tolerated.is_some_and(|t| t.get(bi).is_some_and(|&tol| v <= tol)));
         if let Some((v, lo)) = viol {
             // Bland (anti-cycling): smallest variable index. Devex (default):
             // largest bound-violation steepest-edge score. Either choice is a
@@ -5496,7 +5495,9 @@ mod tests {
             let mut xb: Vec<f64> = (0..m)
                 .map(|_| ((unit() * 8.0).floor() - 4.0) * 0.5)
                 .collect();
-            let tolerated: Vec<bool> = (0..3 * m).map(|_| unit() < 0.1).collect();
+            let tolerated: Vec<f64> = (0..3 * m)
+                .map(|_| if unit() < 0.1 { NOISE_ROW_TOL } else { 0.0 })
+                .collect();
             let bland = trial % 5 == 0;
             let tol_opt = if trial % 3 == 0 {
                 Some(&tolerated[..])

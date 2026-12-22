@@ -240,7 +240,8 @@ class _RustLp:
         """``(status, x, obj, basis)``: ``status`` ``"optimal"``, ``"infeasible"`` or
         the engine's other status (``iter_limit`` at the time limit, ``numerical``,
         ``unbounded``); ``x`` (structural columns) and ``basis`` only at
-        ``"optimal"``. ``basis`` is a ``(col_status, basic_vars)`` pair of this LP's
+        ``"optimal"`` and ``"near_optimal"`` (a point that misses the LP by rounding,
+        good for steering only). ``basis`` is a ``(col_status, basic_vars)`` pair of this LP's
         shape, else ignored (a cold solve)."""
         if self.empty:
             return "infeasible", None, None, None
@@ -250,9 +251,9 @@ class _RustLp:
         st, x, obj, _ = p.solve(
             np.concatenate((self.c, np.zeros(self.m))), max(0.0, float(time_limit_s))
         )
-        if st != "optimal":
+        if st not in ("optimal", "near_optimal"):
             return st, None, None, None
-        return "optimal", x[: self.n], float(obj), p.basis()
+        return st, x[: self.n], float(obj), p.basis()
 
 
 class _HighsProbe:
@@ -392,7 +393,12 @@ class _NodeLP:
 
     def _solve_rust(self, lb, ub, basis, deadline: float):
         """:meth:`solve` on the Rust engine: the same node cap, warm-started from
-        ``basis`` when it has this LP's shape."""
+        ``basis`` when it has this LP's shape.
+
+        A ``near_optimal`` point is returned as ``"optimal"``: the box propagation left
+        is consistent only to rounding, and HiGHS solves the same LP to its 1e-7. The
+        search only branches from the point and hands it to the NLP as a start; nothing
+        is refuted by it. Counted in ``other_status``."""
         rlp = self.rust_lp(lb, ub)
         left = deadline - time.perf_counter()
         if left <= 0.0:
@@ -402,6 +408,7 @@ class _NodeLP:
             return "infeasible", None, None
         if st != "optimal":
             self.other_status[st] = self.other_status.get(st, 0) + 1
+        if st not in ("optimal", "near_optimal"):
             return "unknown", None, None
         return "optimal", x[: lb.size], b2
 
@@ -1291,6 +1298,127 @@ def _branch_integral(stack, lo, hi, basis, ints, free, v) -> None:
         stack.append((up, hi, basis))
 
 
+class _Tree:
+    """The dive's open nodes, expanded depth first by several workers.
+
+    Each worker dives in its own subtree: it takes the newest node it opened, and when
+    it has none, the oldest node of another worker, the alternative nearest the root.
+    With all workers on one stack they crowd into the subtree the serial search is in:
+    on gastrans582_warm15_95 that took 2.7 times the nodes and no assignment.
+
+    The calling thread is a worker too, and the only one that takes integer assignments
+    (refutation, then the completion NLP), which go before any node: so the evaluator
+    and the caller's callbacks stay on one thread, and with one worker the order is that
+    of the serial depth-first search.
+    """
+
+    def __init__(self, nodes: list, workers: int, max_nodes: int, deadline: float, stop) -> None:
+        self.open: list[list] = [nodes] + [[] for _ in range(workers - 1)]
+        self.assignments: list = []
+        self.cv = threading.Condition()
+        self.max_nodes, self.deadline, self.stop = max_nodes, deadline, stop
+        self.nodes = self.refuted = self.dropped = self.completions = 0
+        self.busy = 0
+        self.done = False
+        self.error: Optional[BaseException] = None
+
+    def push(self, w: int, children: list, nodes=0, refuted=0, dropped=0, assignment=None) -> None:
+        """Record one step's outcome and its children, which worker ``w`` dives into (the
+        last first)."""
+        with self.cv:
+            self.nodes += nodes
+            self.refuted += refuted
+            self.dropped += dropped
+            self.open[w].extend(children)
+            if assignment is not None:
+                self.assignments.append(assignment)
+            self.cv.notify_all()
+
+    def unfinished(self) -> bool:
+        return bool(any(self.open) or self.assignments)
+
+    def _over(self) -> bool:
+        return (
+            self.done
+            or self.nodes >= self.max_nodes
+            or time.perf_counter() >= self.deadline
+            or _stopped(self.stop)
+        )
+
+    def _take(self, w: int):
+        """``(node, assignment)``, one of them ``None``; both at the end of the search."""
+        with self.cv:
+            while True:
+                if w == 0 and self.assignments and not self.done:
+                    self.busy += 1
+                    return None, self.assignments.pop()
+                if self._over() or not (self.unfinished() or self.busy):
+                    self.cv.notify_all()
+                    return None, None
+                if self.open[w]:
+                    self.busy += 1
+                    return self.open[w].pop(), None
+                other = max(self.open, key=len)
+                if other:
+                    self.busy += 1
+                    return other.pop(0), None
+                # A timeout only for the deadline and the stop event, which notify nobody.
+                self.cv.wait(0.05)
+
+    def _work(self, w: int, expand, try_assignment) -> Optional[np.ndarray]:
+        while True:
+            node, assignment = self._take(w)
+            if node is None and assignment is None:
+                return None
+            try:
+                if node is not None:
+                    expand(w, node)
+                else:
+                    pt = try_assignment(assignment)
+                    if pt is not None:
+                        self.finish()
+                        return np.asarray(pt)
+            finally:
+                with self.cv:
+                    self.busy -= 1
+                    self.cv.notify_all()
+
+    def finish(self, error: Optional[BaseException] = None) -> None:
+        with self.cv:
+            self.done = True
+            self.error = self.error or error
+            self.cv.notify_all()
+
+    def search(self, expand, try_assignment) -> Optional[np.ndarray]:
+        """The first point ``try_assignment`` returns, or ``None`` when the tree, the
+        nodes or the time run out. A helper's exception is raised here."""
+        from discopt.solver import _os_threads_available
+
+        def helper(w: int) -> None:
+            try:
+                self._work(w, expand, None)
+            except BaseException as e:  # re-raised below, on the calling thread
+                self.finish(e)
+
+        helpers = []
+        if _os_threads_available():
+            helpers = [
+                threading.Thread(target=helper, args=(w,), daemon=True)
+                for w in range(1, len(self.open))
+            ]
+        for h in helpers:
+            h.start()
+        try:
+            pt = self._work(0, expand, try_assignment)
+        finally:
+            self.finish()
+            for h in helpers:
+                h.join()
+        if self.error is not None:
+            raise self.error
+        return pt
+
+
 def search(
     model,
     deadline: float,
@@ -1304,6 +1432,7 @@ def search(
     refute_nodes: int = 60,
     refute_share: float = 0.25,
     stop: Optional[threading.Event] = None,
+    tree_threads: int = 1,
 ) -> Optional[np.ndarray]:
     """Run FBBT, OBBT and the dive; return the first point ``complete`` accepts.
 
@@ -1312,6 +1441,10 @@ def search(
     ``stop``, when set, ends the search at its next OBBT LP or node, with
     ``stats["reason"] = "stopped"``; a call already running (the spec build, one
     refutation, one completion) finishes first.
+
+    ``threads`` runs OBBT and the refuter's OBBT. ``tree_threads`` nodes are expanded at
+    once where the kernel's node LP is solved by the Rust engine (see :class:`_Tree`);
+    elsewhere, and with 1, the search is the serial depth-first one.
     """
     from discopt._repr_cache import readonly_model_repr
     from discopt.heuristics import _box, _int_mask
@@ -1393,94 +1526,41 @@ def search(
     w = (ub - lb)[:n0]
     stats["box_logvol"] = round(float(np.sum(np.log(np.clip(w, 1e-9, 1e6)[cont]))), 1)
 
-    nodes = refuted = completions = dropped = 0
+    # Only on the Rust engine: several ``Highs`` node LPs at once in one process ended in
+    # a segmentation fault, and the Python engine's relaxer is one mutable object.
+    parallel = isinstance(node_lp, _KernelNodeLP) and highspy == RUST
+    workers = max(1, int(tree_threads)) if parallel else 1
+    stats["tree_threads"] = workers
+    run = _Tree([(lb, ub, None)], workers, max_nodes, deadline, stop)
 
-    stack: list = [(lb, ub, None)]
-    while stack and nodes < max_nodes and time.perf_counter() < deadline:
-        if _stopped(stop):
-            stats["reason"] = "stopped"
-            break
-        lo, hi, basis = stack.pop()
+    def branch_rest(w, lo, hi, basis, free, v, refuted=1) -> None:
+        children: list = []
+        _branch_integral(children, lo, hi, basis, ints, free, v)
+        run.push(w, children, refuted=refuted)
+
+    def expand(w: int, node: tuple) -> None:
+        """One node: propagate, solve its LP, and push its children, or the integer
+        assignment its LP point rounds to."""
+        lo, hi, basis = node
         rr = node_lp.propagate(lo, hi, deadline)
         if rr is None:
-            refuted += 1
-            continue
+            run.push(w, [], refuted=1)
+            return
         lo, hi = rr
         st, x, basis2 = node_lp.solve(lo, hi, basis, deadline)
-        nodes += 1
         if st != "optimal":
-            if st == "infeasible":
-                refuted += 1
-            else:
-                # Not proved empty: the subtree is dropped, so the search is no
-                # longer exhaustive.
-                dropped += 1
-            continue
+            # Unless proved empty, the subtree is dropped, so the search is no longer
+            # exhaustive.
+            bad = st == "infeasible"
+            run.push(w, [], nodes=1, refuted=int(bad), dropped=int(not bad))
+            return
         xi = x[ints]
         frac = np.abs(xi - np.round(xi))
         free = (hi[ints] - lo[ints]) > 0.5
         if not np.any(free & (frac > _INT_TOL)):
             v = np.clip(np.round(xi), lo[ints], hi[ints])
-            fl, fu = flb.copy(), fub.copy()
-            fl[ints] = v
-            fu[ints] = v
-            rc = _propagate(rep, sizes, fl, fu, _ms_left(deadline))
-            if rc is None:
-                refuted += 1
-                _branch_integral(stack, lo, hi, basis2, ints, free, v)
-                continue
-            # Refute the assignment on the steering box before paying for an NLP: the
-            # node box with the integers fixed, propagated, and its LP rebuilt. On
-            # gastrans this refuted all 6 assignments SCIP proves infeasible, at
-            # 0.25-1.6 s each, and passed the feasible one; the NLP spent up to
-            # 3 x nlp_cap failing on each (section 147.12).
-            sl, su = lo.copy(), hi.copy()
-            sl[ints] = v
-            su[ints] = v
-            rs = node_lp.propagate(sl, su, deadline)
-            if rs is None:
-                refuted += 1
-                _branch_integral(stack, lo, hi, basis2, ints, free, v)
-                continue
-            if refuter is not None:
-                # Refute by spatial branch and bound on the kernel's relaxation
-                # before paying for an NLP (up to 3 x ``nlp_cap`` per failure).
-                if refuter is node_lp:
-                    ra, rb = rs
-                else:
-                    ra, rb = refuter.lo0.copy(), refuter.hi0.copy()
-                    ra[:n0] = np.maximum(ra[:n0], rs[0][:n0])
-                    rb[:n0] = np.minimum(rb[:n0], rs[1][:n0])
-                left = deadline - time.perf_counter()
-                verdict, rn = refute_assignment(
-                    refuter,
-                    ra,
-                    rb,
-                    time.perf_counter() + refute_share * max(left, 0.0),
-                    refute_nodes,
-                    stats,
-                    threads=threads,
-                )
-                stats["refute_nodes"] = stats.get("refute_nodes", 0) + rn
-                if verdict == "refuted":
-                    refuted += 1
-                    stats["assignments_refuted"] = stats.get("assignments_refuted", 0) + 1
-                    _branch_integral(stack, lo, hi, basis2, ints, free, v)
-                    continue
-            else:
-                st2, _, _ = node_lp.solve(rs[0], rs[1], None, deadline)
-                if st2 == "infeasible":
-                    refuted += 1
-                    stats["assignments_refuted"] = stats.get("assignments_refuted", 0) + 1
-                    _branch_integral(stack, lo, hi, basis2, ints, free, v)
-                    continue
-            completions += 1
-            pt = complete(np.asarray(rc[0], float), np.asarray(rc[1], float), x[:n0])
-            if pt is not None:
-                stats.update(nodes=nodes, refuted=refuted, completions=completions)
-                return pt
-            _branch_integral(stack, lo, hi, basis2, ints, free, v)
-            continue
+            run.push(w, [], nodes=1, assignment=(w, lo, hi, basis2, x, free, v))
+            return
         j = int(ints[int(np.argmax(np.where(free, frac, -1.0)))])
         xj = float(x[j])
         down_u = hi.copy()
@@ -1490,22 +1570,86 @@ def search(
         down = (lo, down_u, basis2)
         up = (up_l, hi, basis2)
         near, far = (down, up) if xj - np.floor(xj) < 0.5 else (up, down)
-        stack.append(far)
-        stack.append(near)
+        children = [far, near]
         batch = free & (frac <= _INT_TOL)
         if np.any(batch):
             bl, bu = lo.copy(), hi.copy()
             vals = np.round(xi[batch])
             bl[ints[batch]] = vals
             bu[ints[batch]] = vals
-            stack.append((bl, bu, basis2))
-    stats.update(nodes=nodes, refuted=refuted, completions=completions, dropped=dropped)
+            children.append((bl, bu, basis2))
+        run.push(w, children, nodes=1)
+
+    def try_assignment(a: tuple) -> Optional[np.ndarray]:
+        """Refute one integer assignment, or complete it by NLP: the verified point,
+        or ``None`` with the rest of its node's box pushed."""
+        w, lo, hi, basis, x, free, v = a
+        fl, fu = flb.copy(), fub.copy()
+        fl[ints] = v
+        fu[ints] = v
+        rc = _propagate(rep, sizes, fl, fu, _ms_left(deadline))
+        if rc is None:
+            branch_rest(w, lo, hi, basis, free, v)
+            return None
+        # Refute the assignment on the steering box before paying for an NLP: the
+        # node box with the integers fixed, propagated, and its LP rebuilt. On
+        # gastrans this refuted all 6 assignments SCIP proves infeasible, at
+        # 0.25-1.6 s each, and passed the feasible one; the NLP spent up to
+        # 3 x nlp_cap failing on each (section 147.12).
+        sl, su = lo.copy(), hi.copy()
+        sl[ints] = v
+        su[ints] = v
+        rs = node_lp.propagate(sl, su, deadline)
+        if rs is None:
+            branch_rest(w, lo, hi, basis, free, v)
+            return None
+        if refuter is not None:
+            # Refute by spatial branch and bound on the kernel's relaxation
+            # before paying for an NLP (up to 3 x ``nlp_cap`` per failure).
+            if refuter is node_lp:
+                ra, rb = rs
+            else:
+                ra, rb = refuter.lo0.copy(), refuter.hi0.copy()
+                ra[:n0] = np.maximum(ra[:n0], rs[0][:n0])
+                rb[:n0] = np.minimum(rb[:n0], rs[1][:n0])
+            left = deadline - time.perf_counter()
+            verdict, rn = refute_assignment(
+                refuter,
+                ra,
+                rb,
+                time.perf_counter() + refute_share * max(left, 0.0),
+                refute_nodes,
+                stats,
+                threads=threads,
+            )
+            stats["refute_nodes"] = stats.get("refute_nodes", 0) + rn
+            dead = verdict == "refuted"
+        else:
+            dead = node_lp.solve(rs[0], rs[1], None, deadline)[0] == "infeasible"
+        if dead:
+            stats["assignments_refuted"] = stats.get("assignments_refuted", 0) + 1
+            branch_rest(w, lo, hi, basis, free, v)
+            return None
+        run.completions += 1
+        pt = complete(np.asarray(rc[0], float), np.asarray(rc[1], float), x[:n0])
+        if pt is None:
+            branch_rest(w, lo, hi, basis, free, v, refuted=0)
+        return pt
+
+    pt = run.search(expand, try_assignment)
+    stats.update(nodes=run.nodes, refuted=run.refuted, completions=run.completions)
+    if pt is not None:
+        return pt
+    dropped = run.dropped
+    stats["dropped"] = dropped
     if node_lp.other_status:
         stats["lp_other_status"] = dict(node_lp.other_status)
+    if _stopped(stop) and run.unfinished():
+        stats["reason"] = "stopped"
     if "reason" not in stats:
         if time.perf_counter() >= deadline:
             stats["reason"] = "time limit"
-        elif nodes >= max_nodes:
+        elif run.nodes >= max_nodes:
             stats["reason"] = "node limit"
         elif dropped:
             stats["reason"] = f"tree done, {dropped} unsolved node LPs dropped"
