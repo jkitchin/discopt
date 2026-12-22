@@ -480,12 +480,14 @@ def _widen_x(model, ub=6.0):
 def test_gdp_copy_of_a_piecewise_model_still_refuses_a_widened_bound(name):
     """Pre-#1498 the lowered copy had no ``_piecewise_domains`` and solved a
     widened ``x <= 6`` to 4.0, the breakpoint span, instead of refusing."""
-    from discopt.modeling._piecewise import PiecewiseDomainError
+    from discopt.modeling._piecewise import BOX_GUARD_PREFIX, PiecewiseDomainError
 
     m = _piecewise_sos2_model()
     out = dt.create_using(name, m)
     assert out is not m
-    assert len(out._piecewise_domains) == len(m._piecewise_domains) == 1
+    # The lowering adds its own box record next to the piecewise one it carries.
+    spans = [r for r in out._piecewise_domains if not r[-1].startswith(BOX_GUARD_PREFIX)]
+    assert len(spans) == len(m._piecewise_domains) == 1
     _widen_x(out)
     with pytest.raises(PiecewiseDomainError):
         out.validate()

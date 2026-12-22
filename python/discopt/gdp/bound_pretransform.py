@@ -41,6 +41,7 @@ from typing import Any
 
 import numpy as np
 
+from discopt.modeling._piecewise import record_variable_box, variable_box
 from discopt.modeling.core import (
     BinaryOp,
     Constraint,
@@ -227,9 +228,11 @@ def _transform_one(
     box: dict[int, tuple[float, float]],
     report: PretransformReport,
     out_rows: list[Constraint],
+    read: set[int] | None = None,
 ) -> list[set[int]]:
     """Append the bound rows of one disjunction to ``out_rows``; return, per
-    disjunct, the ``id`` of each row the appended rows replace."""
+    disjunct, the ``id`` of each row the appended rows replace. ``read`` collects the
+    positions of the variables whose global bounds the rows contain."""
     # per slot: leaf, and per disjunct the tightest bound each side
     found: dict[int, dict[str, Any]] = {}
     parsed: dict[int, tuple[list, bool]] = {}
@@ -262,6 +265,8 @@ def _transform_one(
             if not all(np.isfinite(v) and abs(v) < _INF for v in vals):
                 continue  # a disjunct would contribute an infinite bound: keep the rows
             emitted.add((slot, side))
+            if read is not None and len(per) < len(disjuncts):
+                read.add(_slot_var(slot, model)[0])
             if rec["array"]:
                 vi, pos = _slot_var(slot, model)
                 grouped.setdefault((vi, side), {})[pos] = vals
@@ -342,6 +347,7 @@ def bound_pretransform(model: Model) -> PretransformReport:
     # extraction of the model's linear rows (#1917).
     n_vars = sum(v.size for v in model._variables)
     box = _slot_box(model)
+    read: set[int] = set()
 
     # either_or disjunctions (top level, no nesting).
     for c in list(model._constraints):
@@ -357,7 +363,7 @@ def bound_pretransform(model: Model) -> PretransformReport:
             continue
         selectors = [b.variable for b in c.indicators]  # allocates them + exactly(1)
         drop = _transform_one(
-            c.disjuncts, selectors, model, n_vars, box, report, model._constraints
+            c.disjuncts, selectors, model, n_vars, box, report, model._constraints, read
         )
         if any(drop):
             report.disjunctions += 1
@@ -376,7 +382,9 @@ def bound_pretransform(model: Model) -> PretransformReport:
         if any(isinstance(it, _DisjunctiveConstraint) for d in dc.disjuncts for it in d):
             report.skipped.append(f"{key}: contains a nested disjunction")
             continue
-        drop = _transform_one(dc.disjuncts, sels, model, n_vars, box, report, model._constraints)
+        drop = _transform_one(
+            dc.disjuncts, sels, model, n_vars, box, report, model._constraints, read
+        )
         if not any(drop):
             continue
         report.disjunctions += 1
@@ -396,6 +404,8 @@ def bound_pretransform(model: Model) -> PretransformReport:
             )
         ]
         report.rows_removed += before - len(model._constraints)
+    # A model pretransformed once is refused after one of those bounds is widened.
+    record_variable_box(model, variable_box(model._variables[i] for i in sorted(read)))
     return report
 
 

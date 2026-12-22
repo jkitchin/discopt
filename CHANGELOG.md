@@ -36,6 +36,21 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **No wrong certificate after widening a bound of a transformed model.** The output of
+  `discopt.transformations` for the `gdp` lowerings, `gdp.bound_pretransformation`,
+  `gdp.cuttingplane`, `gdp.bilinear`, `integer.*`, `binary.multilinear`,
+  `discrete.finite_domain` and `nonsmooth.epigraph` keeps numbers computed from the variable
+  bounds. Raising a bound on it afterwards could certify a wrong optimum. The box used is now
+  recorded, and solving outside it raises an error saying to transform again. Narrowing a bound
+  is still fine, and `Model.solve` on the original model was correct already.
+- **`nonsmooth.epigraph` output refuses a changed `Parameter`.** Its auxiliary bounds were computed
+  from the old value, so `max min(p*x, 3*x)` could certify the old optimum.
+- **`compute_iis` works on models with `atan2` or `piecewise`.** Relaxing a bound in a probe tripped
+  those functions' own domain checks and raised. A bound an `atan2` row still needs is kept, and
+  `proven_irreducible` is then `False`.
+- **Small integer models no longer end `unknown` when a local solve fails.** The spatial search
+  dropped such a node without a proof although it had integers left to branch on. It now splits the
+  node. `DISCOPT_FAILED_NODE_INT_SPLIT=0` restores the old behaviour.
 - **A GDP lowered once no longer certifies a wrong answer after a `Parameter` changes.** The big-M
   values and pretransformed bound rows written by `discopt.transformations` (`gdp` with `big-m`,
   `mbigm` or `auto`, and `gdp.bound_pretransformation`) hold only at the parameter values they were

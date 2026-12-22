@@ -24,12 +24,14 @@ solve was conclusive (always the case for LP/MILP/convex models). See
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING, Iterator, Optional, Sequence
 
 import numpy as np
 
 from discopt.modeling.core import (
+    Atan2BranchCutError,
     Constant,
     Constraint,
     Objective,
@@ -194,6 +196,53 @@ def _bound_candidates(model: "Model") -> list[tuple[int, str]]:
     return items
 
 
+def _atan2_guards_in_use(model: "Model", rows: list[Constraint]) -> list[tuple]:
+    """The ``atan2`` sign records that a row of ``rows`` still relies on.
+
+    ``atan2`` is rewritten to ``atan(num / den)`` for a ``den`` of proven sign. A row
+    dividing by an expression in the record's variables needs that sign.
+    """
+    from discopt._relax.gdp_reformulate import _row_bodies
+    from discopt._relax.poles import denominators
+    from discopt.modeling._atan2 import PRECONDITIONS_ATTR
+    from discopt.modeling.core import Variable, _iter_model_leaves
+
+    records = getattr(model, PRECONDITIONS_ATTR, None) or []
+    if not records:
+        return []
+
+    def variables(expr) -> frozenset[int]:
+        return frozenset(id(v) for v in _iter_model_leaves(expr) if isinstance(v, Variable))
+
+    used = {variables(den) for body in _row_bodies(rows) for _, den in denominators(body)}
+    return [r for r in records if variables(r[0]) in used]
+
+
+@contextmanager
+def _guards_for_probe(model: "Model", rows: list[Constraint]) -> Iterator[None]:
+    """Keep only the validation guards a probe over ``rows`` must respect.
+
+    ``Model.validate`` refuses a bound widened past what a construction-time rewrite
+    assumed, which is what a probe does to every bound it relaxes. An IIS is a
+    statement about the rows as they stand, and the rows of a ``piecewise``
+    table, a transformation or a robust counterpart are complete as written, so
+    their guards do not apply. An ``atan2`` row is different: without its sign it
+    is another function than the one written, so its guard stays while the row does.
+    """
+    from discopt.modeling._atan2 import PRECONDITIONS_ATTR
+    from discopt.modeling.core import VALIDATION_GUARD_ATTRS
+
+    saved = {a: getattr(model, a) for a in VALIDATION_GUARD_ATTRS if getattr(model, a, None)}
+    in_use = _atan2_guards_in_use(model, rows)
+    try:
+        for attr in saved:
+            setattr(model, attr, in_use if attr == PRECONDITIONS_ATTR else [])
+        yield
+    finally:
+        for attr, records in saved.items():
+            setattr(model, attr, records)
+
+
 def _solve_is_infeasible(
     model: "Model",
     active_constraints: list[Constraint],
@@ -210,6 +259,7 @@ def _solve_is_infeasible(
     """
     # Deferred: ``import discopt`` loads this module eagerly and must not pull in
     # the solver with it.
+    from discopt.modeling._atan2 import check_preconditions
     from discopt.solver import probe_relaxed_bounds
 
     saved_cons = model._constraints
@@ -238,7 +288,14 @@ def _solve_is_infeasible(
     try:
         # ``solve`` is typed ``SolveResult | Iterator`` (streaming overload); the
         # non-streaming call returns a SolveResult with ``.status``.
-        with probe_relaxed_bounds(model, marked):
+        with _guards_for_probe(model, active_constraints), probe_relaxed_bounds(model, marked):
+            if relaxed_bounds:
+                try:
+                    check_preconditions(model)
+                except Atan2BranchCutError:
+                    # Without this bound an ``atan2`` row is not the row written:
+                    # undecidable, so the bound is kept and minimality not claimed.
+                    return False, False
             status = getattr(model.solve(time_limit=time_limit), "status", "error")
     # No ``except``: a probe that RAISES is a defect, not an inconclusive solve.
     # Swallowing it turned a tape-lowering bug (MissingJaxError) into "could not
