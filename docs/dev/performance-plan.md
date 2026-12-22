@@ -26402,3 +26402,39 @@ alternating), 2 jobs, a solve started only below load 4.5 (two solves alone reac
   waterno2_24 (2 -> 0), the three gastrans582 (1 -> 0), nd_netgen-3000-1-1 (1 -> 0). On the
   55 instances certified in both arms with a wall over 1 s, ON/OFF wall geomean 1.015
   (sd of the log 0.075).
+
+*Attribution.* Each flag alone, ON against all OFF, on the 11 instances the bundle moved
+(30 s, 2 reps; the six runs' OFF arms are one configuration, so each instance has 12 OFF
+runs). Points found, OFF of 12 -> ON of 2:
+
+| instance | OFF | bundle | PRESTART | UC_LP | GROWING_CAP | POOL | FAST_COVER |
+|---|---|---|---|---|---|---|---|
+| waterno2_24 | 12 | 0 | 2 | 2 | 2 | 2 | 2 |
+| heatexch_gen3 | 11 | 0 | 2 | 2 | 2 | 1 | 2 |
+| waterno2_18 | 8 | 2 | 2 | 0 | 1 | 1 | 2 |
+| gams02 | 6 | 1 | 2 | 1 | 1 | 1 | 2 |
+| gastrans582_mild10_95 | 5 | 0 | 0 | 1 | 1 | 0 | 1 |
+| gastrans582_warm31 | 5 | 0 | 1 | 2 | 1 | 0 | 2 |
+| gastrans582_cool12_95 | 4 | 0 | 0 | 2 | 0 | 2 | 1 |
+| nd_netgen-2000-3-4-b-a-ns_7 | 3 | 2 | 1 | 2 | 0 | 0 | 1 |
+| nd_netgen-3000-1-1-b-b-ns_7 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| bchoco08 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| sjup2 | 0 | 2 | 0 | 1 | 0 | 0 | 1 |
+
+(PRESTART is `DISCOPT_HEUR_FIRST_PRESTART_RERUN` as `b02d544` changed it, the pump rerun
+first.) The bundle's two clear losses, waterno2_24 and heatexch_gen3, are no single
+flag's. Traced: OFF, `oa_rounding` stops at its 1.2 s first cap and finds waterno2_24's
+point in 6.1 s of its 8.2 s second-pass slot; with the bundle the pump's rerun runs first
+for 5.3 s without a point and `oa_rounding` gets 2.8 s. On heatexch_gen3 the same order
+(pump 5.4 s, then `oa_rounding` 3.4 s), and on pedigree_ex1058 the extra pump call moves
+`linear_rounding` from a 3.1 s cap to 2.3 s, its MILP returns nothing, and the pool's point
+is lost (0 of 2 in the bundle, 3 of 3 with the pool alone). Every point the panel's
+absolute check rejected (gams02, both nd_netgen-2000 instances, OFF and ON) passes
+`verify_point`, whose row-scaled tolerance (`validation/feasibility.py`, "Tolerance") is
+the solver's standard; the panel's check is scale-blind on rows of magnitude 1e8-1e10.
+
+**Retired: `DISCOPT_LP_PUMP_GROWING_CAP` and `b02d544`'s change to
+`DISCOPT_HEUR_FIRST_PRESTART_RERUN`** (the pump rerun only, and first). Its targets
+gained nothing in solves (nuclear25a 0 of 3 and 0 of 2, crudeoil_li05 0 of 3 and 0 of 2)
+and the rerun's time is taken from the heuristic the second pass would have extended
+(above). Reverted in full; `PRESTART_RERUN` is as it was before #2770.

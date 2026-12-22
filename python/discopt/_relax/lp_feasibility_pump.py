@@ -43,8 +43,6 @@ import math
 import os
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import Callable, Optional
 
 import numpy as np
@@ -63,13 +61,6 @@ _FLIPS = (10, 30)
 _SUBNLP_DISTANCE = 1.0
 #: Per sub-NLP wall cap (seconds), a role-2 budget (``solver._role2_budget``).
 _SUBNLP_MAX_S = 5.0
-#: ``DISCOPT_LP_PUMP_GROWING_CAP`` (:func:`lp_pump_growing_cap_enabled`): the first
-#: completion's cap, and the factor each completion that ends without a point grows
-#: the next one's by, up to :data:`_SUBNLP_MAX_S`. Completions that found a point on
-#: #2770's nuclear25a and crudeoil_li05 took 0.87-0.98 s of NLP; the ones that did not
-#: ran to whatever cap they had.
-_SUBNLP_FIRST_S = 1.0
-_SUBNLP_GROWTH = 1.25
 #: Projection rounds before the pump gives up, so it ends under ``deterministic=True``
 #: (where its deadline can be infinite) and does the same work on any machine. The
 #: prototype's points on #2436's 16 instances came by round 453 (SCIP's
@@ -120,55 +111,6 @@ def lp_feasibility_pump_enabled() -> bool:
     """``DISCOPT_LP_FEASIBILITY_PUMP`` (#2436), read at call time. Default ON;
     ``=0`` opts out. See the module docstring."""
     return os.environ.get("DISCOPT_LP_FEASIBILITY_PUMP", "1").strip() != "0"
-
-
-def lp_pump_growing_cap_enabled() -> bool:
-    """``DISCOPT_LP_PUMP_GROWING_CAP`` (#2770), read at call time. Default OFF pending
-    its section 5 panel (row in ``docs/dev/flag-retirement-audit.md``).
-
-    ON, two changes to the cycle loop's completions (:func:`_cycle_loop`):
-
-    * **A growing cap.** The first completion gets :data:`_SUBNLP_FIRST_S`, and each
-      one that ends without a point multiplies the next one's cap by
-      :data:`_SUBNLP_GROWTH`, up to :data:`_SUBNLP_MAX_S` (OFF: every completion
-      gets :data:`_SUBNLP_MAX_S`).
-    * **A rerun continues.** The assignments a pump call completed without a point,
-      and the cap it had reached, are kept per model and box inside a
-      :func:`pump_memory_scope` (the heuristics-first phase opens one), so a later
-      call there on the same model and box (the second pass,
-      ``DISCOPT_HEUR_FIRST_PRESTART_RERUN``) skips those assignments instead of
-      spending its cap repeating them: the pump's sequence is the same on every call
-      (its seed is fixed). An assignment that gave a point is not remembered.
-
-    Measured (``performance-plan.md`` section 192.14), the pump standalone at 30 s:
-    nuclear25a's first four assignments end in an NLP error at the 5 s cap and the
-    fifth completes in 0.94 s, so the point comes at 22.3 s; with a 1 s cap the same
-    five assignments give it at 6.2 s. crudeoil_li05: 24.6 s with 5 s, 9.6 s with 1 s.
-    A flat 0.5 s cap loses both (their good completions need 0.87-0.98 s), hence the
-    growth rather than a smaller constant.
-    """
-    return os.environ.get("DISCOPT_LP_PUMP_GROWING_CAP", "0").strip().lower() in (
-        "1",
-        "on",
-        "true",
-    )
-
-
-#: The completions a scope's pump calls have made (:func:`pump_memory_scope`):
-#: ``{(id(model), lb bytes, ub bytes): {"tried": assignment keys, "failed": n}}``, or
-#: ``None`` outside a scope, where each call starts afresh. The heuristics-first phase
-#: opens one for its own duration, so a rerun continues and two solves never share it.
-_SCOPE_MEMORY: ContextVar[Optional[dict]] = ContextVar("discopt_lp_pump_memory", default=None)
-
-
-@contextmanager
-def pump_memory_scope() -> Iterator[None]:
-    """Pump calls inside share their completions (:func:`lp_pump_growing_cap_enabled`)."""
-    token = _SCOPE_MEMORY.set({})
-    try:
-        yield
-    finally:
-        _SCOPE_MEMORY.reset(token)
 
 
 def lp_pump_cycle_loop_enabled() -> bool:
@@ -329,36 +271,14 @@ def lp_feasibility_pump(
     if x_lp is None:
         return
 
-    # ``DISCOPT_LP_PUMP_GROWING_CAP``: this model and box's memory, shared with any
-    # earlier call (``None`` with the flag off).
-    memory: Optional[dict] = None
-    if lp_pump_growing_cap_enabled():
-        fresh: dict = {"tried": set(), "failed": 0}
-        scope = _SCOPE_MEMORY.get()
-        memory = (
-            fresh
-            if scope is None
-            else scope.setdefault((id(model), lb.tobytes(), ub.tobytes()), fresh)
-        )
-
     def _complete(x_proj: np.ndarray, target: np.ndarray) -> Optional[np.ndarray]:
         """The fixed-integer sub-NLP from the projection, ``target`` on the integers
         (the #2436 loop's completion below, as a callable for :func:`_cycle_loop`)."""
-        cap = _SUBNLP_MAX_S
-        if memory is not None:
-            key = target.tobytes()
-            if key in memory["tried"]:
-                st["subnlps_skipped"] = st.get("subnlps_skipped", 0) + 1
-                return None
-            memory["tried"].add(key)
-            cap = min(_SUBNLP_MAX_S, _SUBNLP_FIRST_S * _SUBNLP_GROWTH ** memory["failed"])
         st["subnlps"] = st.get("subnlps", 0) + 1
         x0 = np.clip(x_proj[:n], lb, ub)
         x0[idx] = target
         left = deadline - time.perf_counter()
         if left <= 0.0:
-            if memory is not None:
-                memory["tried"].discard(target.tobytes())  # not tried after all
             return None
         cand = subnlp(
             model,
@@ -366,7 +286,7 @@ def lp_feasibility_pump(
             evaluator=evaluator,
             backend=backend,
             nlp_options=nlp_options,
-            time_budget=_role2_budget(min(cap, left)),
+            time_budget=_role2_budget(min(_SUBNLP_MAX_S, left)),
             # The cap must hold the refutation pass too, as in the kernel seed
             # (#2431): without it one ``crudeoil_pooling_ct4`` sub-NLP took
             # 12.1 s of a 5 s cap and ended the pump 7 s past its deadline.
@@ -374,11 +294,7 @@ def lp_feasibility_pump(
         )
         if cand is not None and cand[0] is not None:
             st["yielded"] = st.get("yielded", 0) + 1
-            if memory is not None:
-                memory["tried"].discard(target.tobytes())
             return np.asarray(cand[0], dtype=np.float64)
-        if memory is not None:
-            memory["failed"] += 1
         return None
 
     if revised:
