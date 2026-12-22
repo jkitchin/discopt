@@ -63,6 +63,9 @@ class RowSource:
     ``inner`` is the rewritten body the record belongs to. A pass that replaces the
     body again leaves a record for a different row, which :func:`_resolve` ignores.
     ``model``'s flat columns are the twin's leading ones, in order.
+
+    The record refers to the declared model, so pickling a twin pickles that model too
+    (about 1.8 times the size). ``deepcopy`` keeps the reference instead.
     """
 
     __slots__ = ("model", "body", "shift", "inner")
@@ -78,6 +81,35 @@ class RowSource:
         import copy
 
         return RowSource(self.model, self.body, self.shift, copy.deepcopy(self.inner, memo))
+
+
+class BuilderRowSources:
+    """The :class:`RowSource` of every row in a twin's ``add_linear_constraints`` blocks.
+
+    ``blocks`` are the twin's blocks when it was built, row for row those of
+    ``model``. If either model's blocks were replaced since, the record no longer
+    describes the rows, and gives none.
+    """
+
+    def __init__(self, model, shift, blocks) -> None:
+        self.model = model
+        self.shift = np.asarray(shift, dtype=np.float64)
+        self.blocks = tuple(blocks)
+        self.origin_blocks = tuple(model._builder_linear_blocks)
+
+    def __deepcopy__(self, memo) -> "BuilderRowSources":
+        return self  # the copied blocks are other objects, so the copy gets no records
+
+    def declared_rows(self, blocks) -> Optional[list]:
+        """The declared model's rows in the order of ``blocks``, or ``None``."""
+        for now, then in (
+            (blocks, self.blocks),
+            (self.model._builder_linear_blocks, self.origin_blocks),
+        ):
+            if len(now) != len(then) or any(a is not b for a, b in zip(now, then)):
+                return None
+        rows: list = self.model._builder_linear_constraints(lazy=True)
+        return rows
 
 
 def _resolve(model, con) -> tuple:

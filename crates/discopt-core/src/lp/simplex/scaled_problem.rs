@@ -84,6 +84,16 @@ impl ScaledProblem {
         }
     }
 
+    /// Replace the objective (length `n`). The equilibration depends on the matrix
+    /// alone, so it is kept.
+    pub fn set_c(&mut self, c: &[f64]) {
+        assert_eq!(c.len(), self.n, "ScaledProblem::set_c: wrong length");
+        self.c.copy_from_slice(c);
+        if let Some(s) = &self.scaling {
+            self.c_s = s.scale_c(c);
+        }
+    }
+
     /// The equilibration, or `None` when solves run on the original data.
     pub fn scaling(&self) -> Option<&Scaling> {
         self.scaling.as_ref()
@@ -462,7 +472,9 @@ pub(crate) fn logical_basis_dual_csc(
                     &w.dual, original, n, m, c, b, l, u, obj_x, 1e-6,
                 )
         }
-        LpStatus::Infeasible => farkas_ray_certifies_cols(&w.dual, original, n, m, b, l, u),
+        LpStatus::Infeasible => {
+            farkas_ray_certifies_cols(opts.deadline, &w.dual, original, n, m, b, l, u)
+        }
         _ => false,
     };
     if !accepted {
@@ -653,7 +665,9 @@ pub(crate) fn cold_dual_csc_unchecked(
         LpStatus::Optimal => {
             w.dual.len() == m && point_passes_original_audit(&x, original, m, n, b, l, u)
         }
-        LpStatus::Infeasible => farkas_ray_certifies_cols(&w.dual, original, n, m, b, l, u),
+        LpStatus::Infeasible => {
+            farkas_ray_certifies_cols(opts.deadline, &w.dual, original, n, m, b, l, u)
+        }
         // #2747: the dual's fallback (the primal from this start) can end with a ray
         // it certified on the equilibrated LP. Re-certified here on the original
         // columns, bounds and cost; a logical column (fixed at [0, 0]) may not move.
@@ -975,6 +989,7 @@ mod tests {
                     assert_eq!(s.status, LpStatus::Infeasible, "scaled {label}");
                     assert!(
                         super::super::primal::farkas_ray_certifies_cols(
+                            None,
                             &s.dual,
                             p.solve_matrix(),
                             lp.n,
@@ -1007,6 +1022,7 @@ mod tests {
                     assert_eq!(sol.status, LpStatus::Infeasible, "{label}");
                     assert!(
                         super::super::primal::farkas_ray_certifies_cols(
+                            None,
                             &sol.dual,
                             p.solve_matrix(),
                             lp.n,
@@ -1135,7 +1151,7 @@ mod tests {
             .expect("decides the infeasible fixture");
         assert_eq!(inf.status, LpStatus::Infeasible);
         assert!(super::super::primal::farkas_ray_certifies_cols(
-            &inf.dual, &lp.sp, lp.n, lp.m, &lp.b, &lp.l, &lp.u
+            None, &inf.dual, &lp.sp, lp.n, lp.m, &lp.b, &lp.l, &lp.u
         ));
 
         let (lp, _) = fixture_from(include_str!(

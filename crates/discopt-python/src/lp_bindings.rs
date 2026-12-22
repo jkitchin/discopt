@@ -44,7 +44,7 @@ use pyo3::types::{PyDict, PyList};
 /// is an already-elapsed deadline, i.e. "my budget is spent, return immediately",
 /// which is exactly what a caller whose outer deadline has passed means. Mirrors the
 /// validation in `spatial_bindings.rs`.
-fn parse_deadline(time_limit_s: Option<f64>) -> PyResult<Option<std::time::Instant>> {
+pub(crate) fn parse_deadline(time_limit_s: Option<f64>) -> PyResult<Option<std::time::Instant>> {
     match time_limit_s {
         None => Ok(None),
         Some(seconds) if seconds == f64::INFINITY => Ok(None),
@@ -112,7 +112,7 @@ fn parse_budget_secs(time_limit_s: Option<f64>) -> PyResult<Option<f64>> {
 /// this refuses loudly rather than let an untranslated box reach the simplex and
 /// be read two ways. `±inf` is *not* rejected: it satisfies `>= INF` and fails
 /// `< INF`, so both readings agree it is open.
-fn check_box_not_nan(lb: &[f64], ub: &[f64]) -> PyResult<()> {
+pub(crate) fn check_box_not_nan(lb: &[f64], ub: &[f64]) -> PyResult<()> {
     for (name, v) in [("lb", lb), ("ub", ub)] {
         if let Some(j) = v.iter().position(|x| x.is_nan()) {
             return Err(PyValueError::new_err(format!(
@@ -437,6 +437,7 @@ pub fn solve_lp_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_lu_carry: false,
         dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
@@ -478,7 +479,7 @@ pub fn solve_lp_py<'py>(
 /// slacks, which we make basic (the previous vertex stays a basis of the larger
 /// system, dual-feasible, so the dual simplex re-optimizes). Any inconsistency
 /// returns `None`, and the caller cold-starts — so this only affects speed.
-fn build_extended_basis(cs: &[i8], bv: &[i64], n: usize, m: usize) -> Option<Basis> {
+pub(crate) fn build_extended_basis(cs: &[i8], bv: &[i64], n: usize, m: usize) -> Option<Basis> {
     let n_old = cs.len();
     let m_old = bv.len();
     if n_old > n || m_old > m {
@@ -592,6 +593,7 @@ pub fn solve_lp_warm_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_lu_carry: false,
         dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
@@ -634,6 +636,63 @@ pub fn solve_lp_warm_py<'py>(
         PyArray1::from_vec(py, sol.dual),
         PyArray1::from_vec(py, sol.ray),
     ))
+}
+
+/// The simplex options of the warm LP entry points ([`solve_lp_warm_csc_py`] and
+/// `PersistentLp`).
+pub(crate) fn warm_lp_options(
+    tol: f64,
+    max_iter: usize,
+    deadline: Option<std::time::Instant>,
+    warm_flip_boxed: bool,
+) -> SimplexOptions {
+    SimplexOptions {
+        tol,
+        max_iter,
+        deadline,
+        // F2: warm dual-simplex stall guard on by default (size-derived cap →
+        // cold fallback on trip; bound-neutral). Cold-only entry points ignore it.
+        warm_stall_guard: true,
+        warm_stall_cap_override: None,
+        expel_zero_artificials: false,
+        subtol_repair: true,
+        // #928: this is the one entry point whose deadline-cut solves bank the
+        // dual loop's anytime floor (see `SimplexOptions::bank_deadline_duals`).
+        // Engaged exactly when the caller bounded this LP in time; the MILP
+        // driver's own deadline route keeps the default `false`, so the default
+        // B&B pivot path is untouched.
+        bank_deadline_duals: deadline.is_some(),
+        // #1008 R1: the near-zero-pivot recovery used to ride on the line above,
+        // so a caller who passed no `time_limit` lost it — measured on
+        // QPLIB_2170, that is the difference between `optimal 0` and no bound at
+        // all. It now has its own gate. `deadline.is_some()` keeps the deadline
+        // path bit-identical to what its own graduation panel judged. The env
+        // opt-in that extended it to deadline-free callers
+        // (`DISCOPT_LP_UNSTABLE_PIVOT_RECOVERY`) was retired by #2211 on its §5
+        // panel: cert-clean, 0 bounds recovered (performance-plan §18e).
+        recover_unstable_pivot: deadline.is_some(),
+        dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
+        perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
+        dual_dse: SimplexOptions::default().dual_dse,
+        dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
+        dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
+        dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_lu_carry: false,
+        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
+        // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
+        // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
+        dual_stall_patience: SimplexOptions::default().dual_stall_patience,
+        dual_cost_perturb: SimplexOptions::default().dual_cost_perturb,
+        dual_noise_rows: SimplexOptions::default().dual_noise_rows,
+        dual_perturb_first: SimplexOptions::default().dual_perturb_first,
+        subtol_ladder: SimplexOptions::default().subtol_ladder,
+        cold_dual_start: false,
+        // #1935: see `SimplexOptions::warm_flip_boxed` (default off).
+        warm_flip_boxed,
+        dual_phase1: false,
+        dual_iter_limit_exit: false,
+        objective_bound: None,
+    }
 }
 
 /// Sparse-native counterpart of [`solve_lp_warm_py`]: the constraint matrix is
@@ -705,52 +764,7 @@ pub fn solve_lp_warm_csc_py<'py>(
     let vals_v: Vec<f64> = vals.as_slice()?.to_vec();
     let sp = SparseCols::from_csc(col_ptr, row_idx, vals_v);
     let deadline = parse_deadline(time_limit_s)?;
-    let opts = SimplexOptions {
-        tol,
-        max_iter,
-        deadline,
-        // F2: warm dual-simplex stall guard on by default (size-derived cap →
-        // cold fallback on trip; bound-neutral). Cold-only entry points ignore it.
-        warm_stall_guard: true,
-        warm_stall_cap_override: None,
-        expel_zero_artificials: false,
-        subtol_repair: true,
-        // #928: this is the one entry point whose deadline-cut solves bank the
-        // dual loop's anytime floor (see `SimplexOptions::bank_deadline_duals`).
-        // Engaged exactly when the caller bounded this LP in time; the MILP
-        // driver's own deadline route keeps the default `false`, so the default
-        // B&B pivot path is untouched.
-        bank_deadline_duals: deadline.is_some(),
-        // #1008 R1: the near-zero-pivot recovery used to ride on the line above,
-        // so a caller who passed no `time_limit` lost it — measured on
-        // QPLIB_2170, that is the difference between `optimal 0` and no bound at
-        // all. It now has its own gate. `deadline.is_some()` keeps the deadline
-        // path bit-identical to what its own graduation panel judged. The env
-        // opt-in that extended it to deadline-free callers
-        // (`DISCOPT_LP_UNSTABLE_PIVOT_RECOVERY`) was retired by #2211 on its §5
-        // panel: cert-clean, 0 bounds recovered (performance-plan §18e).
-        recover_unstable_pivot: deadline.is_some(),
-        dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
-        perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
-        dual_dse: SimplexOptions::default().dual_dse,
-        dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
-        dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
-        dual_dse_carry: SimplexOptions::default().dual_dse_carry,
-        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
-        // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
-        // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
-        dual_stall_patience: SimplexOptions::default().dual_stall_patience,
-        dual_cost_perturb: SimplexOptions::default().dual_cost_perturb,
-        dual_noise_rows: SimplexOptions::default().dual_noise_rows,
-        dual_perturb_first: SimplexOptions::default().dual_perturb_first,
-        subtol_ladder: SimplexOptions::default().subtol_ladder,
-        cold_dual_start: false,
-        // #1935: see `SimplexOptions::warm_flip_boxed` (default off).
-        warm_flip_boxed,
-        dual_phase1: false,
-        dual_iter_limit_exit: false,
-        objective_bound: None,
-    };
+    let opts = warm_lp_options(tol, max_iter, deadline, warm_flip_boxed);
     let start = match (start_col_status, start_basic_vars) {
         (Some(cs), Some(bv)) => build_extended_basis(cs.as_slice()?, bv.as_slice()?, n, m),
         _ => None,
@@ -915,6 +929,7 @@ pub fn solve_lp_batch_py<'py>(
         dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
         dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
         dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_lu_carry: false,
         dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
         // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
         // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
@@ -1564,7 +1579,7 @@ pub fn ns_safe_bound_csc_py(
                     stall_time_s=None, node_selection=None,
                     extend_no_incumbent_s=None, branching_rule=None,
                     rel_gap_max_abs=false, node_bound_hook=None, node_bound_every=1,
-                    batched_search=false, max_improving_sols=0))]
+                    batched_search=false, max_improving_sols=0, incumbent_pool=0))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_csc_py<'py>(
     py: Python<'py>,
@@ -1614,8 +1629,11 @@ pub fn solve_milp_csc_py<'py>(
     node_bound_every: usize,
     batched_search: bool,
     max_improving_sols: usize,
-) -> PyResult<(String, Bound<'py, PyArray1<f64>>, f64, f64, usize, usize)> {
+    incumbent_pool: usize,
+) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
     let selection = parse_node_selection(node_selection.as_deref())?;
+    // #2770: asked for, the solve's adopted incumbents come back as a 7th element.
+    let pool_out = (incumbent_pool > 0).then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
     let branch_rule = parse_branching_rule(branching_rule.as_deref())?;
     let col_ptr_v: Vec<usize> = col_ptr.as_slice()?.iter().map(|&x| x as usize).collect();
     check_box_not_nan(lb.as_slice()?, ub.as_slice()?)?;
@@ -1703,10 +1721,24 @@ pub fn solve_milp_csc_py<'py>(
             lazy_overruled: None,
             dual_dse: None,
             max_improving_sols,
+            incumbent_pool,
+            pool_out: pool_out.clone(),
             gap_obj_offset: 0.0,
         },
     )?;
-    Ok((status, x, obj, bound, nodes, lp_iters))
+    let Some(pool_out) = pool_out else {
+        // The historical 6-tuple, unchanged.
+        return (status, x, obj, bound, nodes, lp_iters).into_pyobject(py);
+    };
+    let (entries, dropped) = pool_out
+        .borrow_mut()
+        .take()
+        .expect("run_milp_hooked returned without filling the incumbent pool");
+    let pool: Vec<(Bound<'py, PyArray1<f64>>, f64)> = entries
+        .into_iter()
+        .map(|(xp, v)| (PyArray1::from_vec(py, xp), v))
+        .collect();
+    (status, x, obj, bound, nodes, lp_iters, (pool, dropped)).into_pyobject(py)
 }
 
 thread_local! {
@@ -2090,6 +2122,8 @@ pub fn solve_milp_relu_csc_py<'py>(
             lazy_overruled: None,
             dual_dse: None,
             max_improving_sols: 0,
+            incumbent_pool: 0,
+            pool_out: None,
             gap_obj_offset: 0.0,
         },
     )?;
@@ -2378,6 +2412,11 @@ struct MilpExtra {
     dual_dse: Option<bool>,
     /// #2487: `MilpOptions::max_improving_sols` (plain CSC entry only; 0 = no limit).
     max_improving_sols: usize,
+    /// #2770: `MilpOptions::incumbent_pool` (plain CSC entry only; 0 = off).
+    incumbent_pool: usize,
+    /// #2770: where [`run_milp_hooked`] leaves the solve's `(incumbent_pool,
+    /// incumbent_pool_dropped)` for an entry that asked for them (`None`: not asked).
+    pool_out: Option<std::rc::Rc<std::cell::RefCell<Option<IncumbentPoolOut>>>>,
     /// #2733: `MilpOptions::gap_obj_offset` (lazy entry only; 0.0 = none).
     gap_obj_offset: f64,
 }
@@ -2403,9 +2442,15 @@ impl Default for MilpExtra {
             lazy_overruled: None,
             dual_dse: None,
             max_improving_sols: 0,
+            incumbent_pool: 0,
+            pool_out: None,
         }
     }
 }
+
+/// #2770: a solve's adopted incumbents `(x, objective)`, oldest first, and the count
+/// its verification dropped ([`discopt_core::bnb::milp_driver::MilpResult::incumbent_pool`]).
+type IncumbentPoolOut = (Vec<(Vec<f64>, f64)>, usize);
 
 /// `dual_pricing=` on the lazy MILP entry (#2415): `"devex"` or `"dse"` pins the
 /// engine's dual pricing for that call; `None` keeps `DISCOPT_LP_DUAL_DSE`'s default.
@@ -2512,6 +2557,7 @@ pub(crate) fn milp_options(
         max_stall_nodes: 0,
         max_leaves: 0,
         max_improving_sols: 0,
+        incumbent_pool: 0,
         max_work: None,
         max_nodes,
         max_open_nodes,
@@ -2583,6 +2629,7 @@ pub(crate) fn milp_options(
             dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
             dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
             dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+            dual_lu_carry: false,
             dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
             // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
             // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
@@ -2710,6 +2757,7 @@ fn run_milp_hooked<'py>(
         presolve_infeasible_claim: false,
         batched_search: extra.batched_search,
         max_improving_sols: extra.max_improving_sols,
+        incumbent_pool: extra.incumbent_pool,
         gap_obj_offset: extra.gap_obj_offset,
         ..opts
     };
@@ -2821,6 +2869,9 @@ fn run_milp_hooked<'py>(
         MilpStatus::NodeLimit => "node_limit",
     };
     record_last_milp_stats(&res);
+    if let Some(out) = extra.pool_out.as_ref() {
+        *out.borrow_mut() = Some((res.incumbent_pool, res.incumbent_pool_dropped));
+    }
     Ok((
         status.to_string(),
         PyArray1::from_vec(py, res.x),

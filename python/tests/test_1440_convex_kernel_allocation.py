@@ -361,13 +361,13 @@ class TestTheAdoptionGuards:
             "a maximize model with no incumbent should still adopt the recovered point"
         )
 
-    def test_a_point_that_beats_a_certified_optimum_is_refused_loudly(self, monkeypatch, caplog):
-        """Two claims that cannot both be right: report neither, say so (§3)."""
+    def test_a_point_past_a_certified_bound_withdraws_the_certificate(self, monkeypatch, caplog):
+        """A certificate does not outlive a feasible point that refutes it (§1, §3)."""
         # The published CLAIM (2.9995) sits between the certified objective and its
         # bound, which since #2490 is a within-gap improvement and would be adopted.
         # But the point's objective in this model is 2.0, past the certified bound
         # 2.999: the adoption judges the point by that evaluated value, so this is a
-        # bound crossing and must be refused loudly. Before #2490 it was refused by
+        # bound crossing and must withdraw the certificate loudly. Before #2490 it was refused by
         # the blanket "improves on a certified optimum" rule; trusting the claim in
         # the #2490 change installed it under the certificate (caught by this test).
         self._stub(
@@ -383,30 +383,27 @@ class TestTheAdoptionGuards:
         )
         with caplog.at_level(logging.ERROR, logger="discopt.solver"):
             r = _bilinear("min").solve(time_limit=2.0, gap_tolerance=1e-4)
-        assert r.objective == pytest.approx(3.0), "a certified result was overwritten"
-        assert r.gap_certified is True
-        assert any("DISCARDING" in rec.getMessage() for rec in caplog.records), (
-            "the contradiction was resolved SILENTLY -- CLAUDE.md §3 requires a "
-            "loud refusal, not a quiet preference"
+        assert r.objective == pytest.approx(2.0) and r.status == "feasible"
+        assert r.gap_certified is False and r.bound is None and not r.bound_valid
+        assert any("contradicts this solve" in rec.getMessage() for rec in caplog.records), (
+            "the contradiction was resolved SILENTLY -- CLAUDE.md §3 requires it to be loud"
         )
 
-    def test_an_infeasibility_proof_is_not_overwritten_by_a_point(self, monkeypatch, caplog):
+    def test_a_feasible_point_refutes_an_infeasibility_claim(self, monkeypatch, caplog):
         self._stub(monkeypatch, (2.0, POINT), fake=self._fake(status="infeasible"))
         with caplog.at_level(logging.ERROR, logger="discopt.solver"):
             r = _bilinear("min").solve(time_limit=2.0, gap_tolerance=1e-4)
-        assert r.status == "infeasible"
-        assert r.objective is None
-        assert any("DISCARDING" in rec.getMessage() for rec in caplog.records)
+        assert r.status == "feasible" and not r.gap_certified
+        assert r.objective == pytest.approx(2.0)
+        assert any("contradicts this solve" in rec.getMessage() for rec in caplog.records)
 
-    def test_a_point_below_a_proven_dual_bound_is_refused_loudly(self, monkeypatch, caplog):
+    def test_a_point_below_a_claimed_dual_bound_withdraws_the_bound(self, monkeypatch, caplog):
         self._stub(monkeypatch, (2.0, POINT), fake=self._fake(bound=5.0))
         with caplog.at_level(logging.ERROR, logger="discopt.solver"):
             r = _bilinear("min").solve(time_limit=2.0, gap_tolerance=1e-4)
-        assert r.objective is None, (
-            "a point BELOW a dual bound the solve proved was adopted; one of the two "
-            "is unsound and neither may be reported"
-        )
-        assert any("DISCARDING" in rec.getMessage() for rec in caplog.records)
+        assert r.objective == pytest.approx(2.0) and r.status == "time_limit"
+        assert r.bound is None and not r.bound_valid, "the refuted bound is still reported"
+        assert any("contradicts this solve" in rec.getMessage() for rec in caplog.records)
 
     def test_the_opt_out_disables_adoption(self, monkeypatch):
         monkeypatch.setenv("DISCOPT_CONVEX_KERNEL_KEEP_INCUMBENT", "0")

@@ -300,7 +300,7 @@ def _portfolio_seeded(n, seed, perspective=False):
     return _portfolio(n=n, seed=seed, perspective=perspective)
 
 
-@pytest.mark.parametrize("n, seed", [(18, 22), (22, 23), (30, 23)])
+@pytest.mark.parametrize("n, seed", [(18, 24), (22, 23), (30, 23)])
 def test_lazy_master_does_not_judge_offers_from_a_stale_tree(monkeypatch, n, seed):
     """HiGHS keeps offering improving solutions of a tree whose cut is already
     pending. Judged there, an offer that violates a pending row looked clean to a
@@ -315,7 +315,11 @@ def test_lazy_master_does_not_judge_offers_from_a_stale_tree(monkeypatch, n, see
     family) return ``feasible`` with the bound capped, 2/2 runs each; a macOS run
     certified the n=20 seed-21 case on ``main`` (review of #1673). The status
     assertions catch the defect where it shows; the ``stale_offers`` counter is
-    the probe that the guard fired on every platform (CLAUDE.md §6)."""
+    the probe that the guard fired on every platform (CLAUDE.md §6).
+
+    (18, 24) replaced (18, 22) in #2788: that instance met one stale offer, and none
+    once the OA cuts carried their rounding. Of n in 18/20/22/30 x seeds 20-27 the guard
+    still fires on the other 31; (18, 24) meets 13 before and 11 after."""
     from discopt.solvers.mip_nlp import solve_mip_nlp
 
     seen = []

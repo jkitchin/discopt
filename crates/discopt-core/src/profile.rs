@@ -575,6 +575,8 @@ counters!(
     FarkasExactSkipped,
     // #2225: exact checks skipped by the consecutive-refusal work limit.
     FarkasExactBackoff,
+    // #2676: exact checks given up because the solve's deadline passed.
+    FarkasExactDeadline,
     FarkasExactFloatCertified,
     FixCompleteDirect,
     FixCompleteWarm,
@@ -901,6 +903,9 @@ counters!(
     DualDseCarryHits,
     DualDseCarryMisses,
     DualDseCarryStores,
+    // `SimplexOptions::dual_lu_carry` (`DISCOPT_HIGHS_LP_LU_CARRY`): starts that reused the
+    // factorization carried on their basis instead of factorizing.
+    DualLuCarryHits,
     // Prepared warm starts re-priced on new costs without a new LU (perturb-first).
     DualPrepRepriced,
     // Node-heuristic slots the HiGHS effort budget (DISCOPT_HIGHS_HEUR_EFFORT) allowed / refused.
@@ -1040,8 +1045,8 @@ counters!(
     // reduced cost survived one dual-refinement step with margin over its measured
     // error, and so was admitted to the sub-tolerance ratio test.
     SubtolSuspectConfirmed,
-    // A fixed nonbasic column (`lb == ub`) whose reduced cost had an improving sign,
-    // left out of primal pricing (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); 0 with the flag off.
+    // Fixed columns (`lb == ub`) left out of primal pricing, once per primal loop
+    // (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); 0 with the flag off.
     PrimalFixedNotPriced,
     // #1008 R1: the warm dual's unstable- (near-zero-) pivot exit, split by which
     // way it went. `Recoveries` counts in-place refactorize+recompute+re-select,
@@ -1263,6 +1268,10 @@ counters!(
     HighsTopEvalPlungeIters,
     HighsTopEvalJump,
     HighsTopEvalJumpIters,
+    // Node evaluations that re-evaluate the node evaluated last (`processNode`'s
+    // second `evaluateNode`), and their LP iterations.
+    HighsTopEvalReeval,
+    HighsTopEvalReevalIters,
     // `DISCOPT_HIGHS_NODE_BASIS`: node LPs started from the parent's stored basis.
     HighsNodeBasisRecovered,
     // `DISCOPT_HIGHS_SEARCH_SEPA`: `separationRound`s the search ran on the root's
@@ -1409,6 +1418,9 @@ counters!(
     // "the basis is singular" from "the basis is dual-infeasible".
     DualPrepRejectShape,
     DualPrepRejectSingular,
+    // #2796: a warm start the LP dive's solver completed to a basis with logicals (its columns
+    // were dependent, or not one per row).
+    WarmBasisCompletions,
     DualPrepRejectDualInf,
     // #1510: a nonbasic column parked at an INFINITE bound (no vertex value).
     DualPrepRejectInfBound,
@@ -1563,6 +1575,16 @@ counters!(
     SepGomoryRejectTiny,
     SepGomoryRejectMagnitude,
     SepGomoryRejectDynamism,
+    // #2788: the rounding of the tableau row is as large as the cut itself.
+    SepGomoryRejectRounding,
+    // #2788: cuts whose side was relaxed for the rounding of large cancelling terms, by
+    // site (convex kernel rewrite, native MILP rewrite, MIR), and cuts dropped because
+    // that rounding sat on a column with no finite bound, which no relaxation covers.
+    KernelSubstRoundingRelaxed,
+    SubstRoundingRelaxed,
+    SepMirRoundingRelaxed,
+    KernelSubstRoundingDropped,
+    SubstRoundingDropped,
     // highs-parity P4.4: a cut's slack coefficient rewritten through the row its
     // slack column actually sits in, where `ns + r` is not row `r`'s own slack.
     SubstSlackByColumn,

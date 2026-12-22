@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from discopt._relax._numeric import row_roundoff_slack
+
 #: The unbounded sentinel of the LP layer (CLAUDE.md, INF note). A bound at or
 #: beyond it is "no bound"; the test is on the BOUND, never on a product.
 _COVER_INF = 1e20
@@ -59,11 +61,13 @@ def _knapsack_support(a: np.ndarray, b: float, is_binary: np.ndarray, tol: float
         return None
     items = []
     cap = float(b)
+    mag = abs(cap)  # what the capacity and weight sums work at (#2788)
     for j in nz_all:
         aj = float(a[j])
         if abs(aj) > tol:
             if not is_binary[j] or aj <= tol:
                 return None
+            mag += aj
             items.append(int(j))
             continue
         # A tiny nonzero: charge its minimum over the box to the capacity.
@@ -72,6 +76,10 @@ def _knapsack_support(a: np.ndarray, b: float, is_binary: np.ndarray, tol: float
         if not np.isfinite(pin) or abs(pin) >= _COVER_INF:
             return None
         cap -= aj * pin
+        mag += abs(aj * pin)
+    # ``weight > cap`` must be decided by the data, not by the rounding of the two sums:
+    # ``tol`` is absolute and an item weight may be 1e10 (#2788).
+    cap += float(row_roundoff_slack(mag))
     if not items or not np.isfinite(cap) or cap <= tol:
         return None
     return np.asarray(items, dtype=np.int64), cap

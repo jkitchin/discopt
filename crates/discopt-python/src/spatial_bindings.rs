@@ -1393,6 +1393,18 @@ fn build_spec(
 #[pyclass(name = "SpatialNodeLp", module = "discopt._rust")]
 pub struct PySpatialNodeLp {
     spec: SpatialKernelSpec,
+    /// [`row_keys`] of the last LP `assemble` built.
+    last_row_keys: Vec<i64>,
+}
+
+/// `(block, position in block)` of each of `m` rows as one increasing integer.
+fn row_keys(block_start: &[usize], m: usize) -> Vec<i64> {
+    let ends = block_start.iter().skip(1).copied().chain([m]);
+    let mut keys = Vec::with_capacity(m);
+    for (k, (&start, end)) in block_start.iter().zip(ends).enumerate() {
+        keys.extend((0..end - start).map(|i| ((k as i64) << 32) | i as i64));
+    }
+    keys
 }
 
 #[pymethods]
@@ -1488,7 +1500,10 @@ impl PySpatialNodeLp {
                 monomial_hold_big,
             },
         )?;
-        Ok(Self { spec })
+        Ok(Self {
+            spec,
+            last_row_keys: Vec::new(),
+        })
     }
 
     /// Columns of the lifted LP (original then auxiliary).
@@ -1505,7 +1520,7 @@ impl PySpatialNodeLp {
     /// block is omitted: its bounds restate `-inf <= A x <= b`.
     #[allow(clippy::type_complexity)]
     fn assemble<'py>(
-        &self,
+        &mut self,
         py: Python<'py>,
         lo: PyReadonlyArray1<'py, f64>,
         hi: PyReadonlyArray1<'py, f64>,
@@ -1523,6 +1538,7 @@ impl PySpatialNodeLp {
             return Err(PyValueError::new_err("lo / hi must have length n_cols"));
         }
         let lp = py.allow_threads(|| assemble_node_lp(&self.spec, lo, hi));
+        self.last_row_keys = row_keys(&lp.block_start, lp.m);
         let (cp, ri, vv) = lp.sp.raw();
         let nnz = cp[n];
         Ok((
@@ -1533,6 +1549,14 @@ impl PySpatialNodeLp {
             PyArray1::from_vec(py, lp.l[..n].to_vec()),
             PyArray1::from_vec(py, lp.u[..n].to_vec()),
         ))
+    }
+
+    /// One key per row of the last `assemble`d LP, strictly increasing: its term and its
+    /// position among that term's rows. A term emits a different number of rows on
+    /// different boxes, so a row's key, not its index, identifies it from one box to
+    /// another (#2796).
+    fn row_keys<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+        PyArray1::from_slice(py, &self.last_row_keys)
     }
 
     /// The tree's default spatial branch at the lifted LP point `x` over `(lo, hi)`

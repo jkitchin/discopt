@@ -130,11 +130,14 @@ def _resolve(tree: GDPTree, selected: DisjunctNode) -> DisjunctNode:
     """``selected``'s counterpart on ``tree``, refused unless the structure matches."""
     address = _address(selected)
     expected = _path(selected)
-    stale = ValueError(
-        f"{selected!r} is not a disjunct of this model's current GDP tree (it comes from "
-        "another model, or from a tree taken before the model was changed); take the "
-        "selection from gdp_tree(model)"
-    )
+
+    def stale() -> ValueError:
+        return ValueError(
+            f"{selected!r} is not a disjunct of this model's current GDP tree (it comes from "
+            "another model, or from a tree taken before the model was changed); take the "
+            "selection from gdp_tree(model)"
+        )
+
     # A row-less block disjunction (#1790) starts where its first nested row does,
     # so two roots can share an index: pick the one whose structure matches, and
     # refuse when that is still ambiguous (#1794 S3).
@@ -145,7 +148,7 @@ def _resolve(tree: GDPTree, selected: DisjunctNode) -> DisjunctNode:
         if r.origin is not None and r.origin.index == address[0] and _signature(r) == want
     ]
     if not candidates:
-        raise stale
+        raise stale()
     if len(candidates) > 1:
         raise ValueError(
             f"{len(candidates)} identical disjunctions start at model row {address[0]}; "
@@ -156,16 +159,16 @@ def _resolve(tree: GDPTree, selected: DisjunctNode) -> DisjunctNode:
     depth = 0
     while True:
         if _signature(node) != _signature(expected[depth]):
-            raise stale
+            raise stale()
         k = steps.pop(0)
         if k >= len(node.disjuncts):
-            raise stale
+            raise stale()
         d: DisjunctNode = node.disjuncts[k]
         if not steps:
             return d
         j = steps.pop(0)
         if j >= len(d.children):
-            raise stale
+            raise stale()
         node = d.children[j]
         depth += 1
 

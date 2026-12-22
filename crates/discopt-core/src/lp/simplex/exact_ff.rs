@@ -62,6 +62,8 @@ pub(super) enum FfSolve {
     Inconsistent,
     /// The work bound passed a cap; the reference may or may not have refused.
     OverCap,
+    /// The check's deadline passed (`farkas_exact::deadline_passed`).
+    Expired,
 }
 
 /// One equation of the scaled system, `Σ a[t].1 z_{a[t].0} = r` (sorted by unknown, no
@@ -301,6 +303,9 @@ pub(super) fn solve_rect_ff(
         }
     }
     while let Some((_, k)) = queue.pop_first() {
+        if super::farkas_exact::deadline_passed() {
+            return FfSolve::Expired;
+        }
         done[k] = true;
         if eqs[k].a.is_empty() {
             if !eqs[k].r.is_zero() {
@@ -329,6 +334,9 @@ pub(super) fn solve_rect_ff(
             let Ok(pos) = eq.a.binary_search_by_key(&var, |e| e.0) else {
                 continue;
             };
+            if super::farkas_exact::deadline_passed() {
+                return FfSolve::Expired;
+            }
             let before = eq.a.len();
             let (_, c) = eq.a.remove(pos);
             // The reference's `f = (c / d_r) / (p / d_k)`.
@@ -387,6 +395,9 @@ pub(super) fn solve_rect_ff(
     let _tb = crate::profile::Timer::new(crate::profile::Phase::FarkasFfBacksub);
     let mut sol: BTreeMap<usize, BigRational> = BTreeMap::new();
     for &(k, var) in pivots.iter().rev() {
+        if super::farkas_exact::deadline_passed() {
+            return FfSolve::Expired;
+        }
         let eq = &eqs[k];
         let (mut num, mut den) = (eq.r.clone(), q.clone());
         let mut p: Option<&BigInt> = None;

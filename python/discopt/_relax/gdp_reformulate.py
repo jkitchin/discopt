@@ -2116,7 +2116,9 @@ class _BoundMemo:
         self.bounds: dict[int, tuple[Expression, tuple[float, float]]] = {}
         self.errors: dict[int, tuple[Expression, tuple[float, float]]] = {}
         # #1855: enclose ``dm.sum`` (``SumExpression``) and ``@``
-        # (``MatMulExpression``) instead of answering ``(-inf, inf)``. Opt-in, set
+        # (``MatMulExpression``) instead of answering ``(-inf, inf)``. Opt-in.
+        # Also the functions and powers :func:`_bound_expression` has no rule of its
+        # own for (:func:`_gdp_function_bounds`, :func:`_gdp_power_bounds`). Set
         # only by the GDP lowerings (:func:`_gdp_body_bounds`, :func:`_domain_gap`),
         # so the other callers of :func:`_bound_expression` (factorable
         # reformulation, OBBT) stay bound-neutral.
@@ -2254,6 +2256,10 @@ def _bound_expression(
                 frac = _fractional_power_bounds(left_lo, left_hi, p)
                 if frac is not None:
                     return memo.put_bound(expr, frac)
+            if memo.array_reductions:
+                return memo.put_bound(
+                    expr, _gdp_power_bounds(expr, (left_lo, left_hi), (right_lo, right_hi))
+                )
             return memo.put_bound(expr, (-np.inf, np.inf))
 
     if isinstance(expr, UnaryOp):
@@ -2296,6 +2302,10 @@ def _bound_expression(
         elif expr.func_name == "neg":
             return memo.put_bound(expr, (-arg_hi, -arg_lo))
 
+        if memo.array_reductions:
+            boxes = [_bound_expression(a, model, memo) for a in expr.args]
+            return memo.put_bound(expr, _gdp_function_bounds(expr, boxes))
+
     if memo.array_reductions and isinstance(expr, (SumExpression, MatMulExpression)):
         return memo.put_bound(expr, _bound_array_reduction(expr, model, memo))
 
@@ -2308,6 +2318,57 @@ def _gdp_body_bounds(body: Expression, model: Model) -> tuple[float, float]:
     ``dm.sum`` / matmul rules on (#1855). Used by :func:`_compute_big_m` and by the
     user-M validation that must agree with it."""
     return _bound_expression(body, model, _BoundMemo(array_reductions=True))
+
+
+def _outward(box) -> tuple[float, float]:
+    """An :class:`Interval` as a pair, with an undefined end read as unbounded."""
+    lo, hi = float(np.min(box.lo)), float(np.max(box.hi))
+    return (-np.inf if np.isnan(lo) else lo, np.inf if np.isnan(hi) else hi)
+
+
+def _gdp_function_bounds(
+    expr: FunctionCall, boxes: list[tuple[float, float]]
+) -> tuple[float, float]:
+    """The range of a function with no rule in :func:`_bound_expression`, from the
+    outward-rounded interval library the convexity certificates use.
+
+    ``boxes`` holds one interval per argument, enclosing every entry of an array
+    argument. That is enough for a function applied entry by entry; a reduction
+    (``prod``, a norm) also needs its entry count and stays unbounded, as does an
+    argument box that is empty or not a number.
+    """
+    from discopt._relax.convexity.interval import Interval
+    from discopt._relax.convexity.interval_eval import function_interval
+
+    if any(not lo <= hi for lo, hi in boxes):
+        return (-np.inf, np.inf)
+    box = function_interval(expr.func_name, [Interval.from_bounds(lo, hi) for lo, hi in boxes])
+    return (-np.inf, np.inf) if box is None else _outward(box)
+
+
+def _gdp_power_bounds(
+    expr: BinaryOp, base: tuple[float, float], exponent: tuple[float, float]
+) -> tuple[float, float]:
+    """``b ** p`` where :func:`_bound_expression` has no rule: a negative integer
+    exponent on a base that keeps clear of 0, or any exponent on a positive base
+    (``b ** p = exp(p log b)``). Unbounded otherwise."""
+    from discopt._relax.convexity import interval as iv
+
+    unbounded = (-np.inf, np.inf)
+    if not (base[0] <= base[1] and exponent[0] <= exponent[1]):
+        return unbounded
+    b = iv.Interval.from_bounds(*base)
+    if isinstance(expr.right, Constant) and np.size(expr.right.value) == 1:
+        p = exponent[0]
+        if np.isfinite(p) and p == int(p) and p <= 0:
+            if p == 0:
+                return (1.0, 1.0)
+            if base[0] <= 0.0 <= base[1]:
+                return unbounded
+            return _outward(iv.Interval.point(1.0) / b ** int(-p))
+    if base[0] > 0.0:
+        return _outward(iv.exp(iv.Interval.from_bounds(*exponent) * iv.log(b)))
+    return unbounded
 
 
 def _interval_mul(a_lo: float, a_hi: float, b_lo: float, b_hi: float) -> tuple[float, float]:
@@ -2566,17 +2627,20 @@ def _bound_error(
             p = float(expr.right.value)
             if p == int(p) and p > 0:
                 p_int = int(p)
+                # As in ``_bound_expression``: overflow to inf, not OverflowError.
+                with np.errstate(over="ignore"):
+                    slope_lo = float(p_int * abs(np.float64(l_lo)) ** (p_int - 1))
+                    slope_hi = float(p_int * abs(np.float64(l_hi)) ** (p_int - 1))
+                    pow_lo = float(np.float64(l_lo) ** p_int)
+                    pow_hi = float(np.float64(l_hi) ** p_int)
                 if p_int % 2 == 0 and l_lo < 0 < l_hi:
                     # ``(0.0, max(lb**p, ub**p))``: the lower endpoint is the exact
                     # literal 0.0, so only the upper one carries error.
-                    e_up = max(
-                        _mul0(p_int * abs(l_lo) ** (p_int - 1), el_lo),
-                        _mul0(p_int * abs(l_hi) ** (p_int - 1), el_hi),
-                    )
+                    e_up = max(_mul0(slope_lo, el_lo), _mul0(slope_hi, el_hi))
                     return memo.put_error(expr, (0.0, _corner_err(hi, e_up)))
                 vals = (
-                    (l_lo**p_int, _mul0(p_int * abs(l_lo) ** (p_int - 1), el_lo)),
-                    (l_hi**p_int, _mul0(p_int * abs(l_hi) ** (p_int - 1), el_hi)),
+                    (pow_lo, _mul0(slope_lo, el_lo)),
+                    (pow_hi, _mul0(slope_hi, el_hi)),
                 )
                 return memo.put_error(
                     expr,
@@ -4516,7 +4580,16 @@ def _body_at_zero(expr: Expression, all_vars: dict[str, Variable]) -> float:
         if isinstance(e, BinaryOp):
             if e.op not in _BIN:
                 raise HullPerspectiveOriginError(f"unsupported binary op {e.op!r}")
-            return float(_BIN[e.op](_walk(e.left), _walk(e.right)))
+            val = _BIN[e.op](_walk(e.left), _walk(e.right))
+            if isinstance(val, complex):
+                # Python answers ``(-1.7) ** 0.5`` with a complex number: not real there.
+                raise HullPerspectiveOriginError(
+                    "the disjunct body takes a non-integer power of a negative number at "
+                    "the origin; the hull perspective needs a finite g(0) to cancel the "
+                    "eps residual on a de-selected disjunct. Reformulate this disjunction "
+                    "with method='big-m'."
+                )
+            return float(val)
         sum_terms = _sumover_terms(e)
         if sum_terms is not None:
             # g(0) of a sum is the sum of the terms' g(0); left-folded to match

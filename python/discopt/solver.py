@@ -8165,7 +8165,13 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
         return True
     if grad.size != n_check or scale.size != n_check or plain.size != n_check:
         return True
-    return bool(np.all(viol <= _feas_distance_cap(grad, scale, plain)))
+    refused = np.nonzero(~(viol <= _feas_distance_cap(grad, scale, plain)))[0]
+    if refused.size == 0:
+        return True
+    from discopt.validation.feasibility import recentred_rows_hold
+
+    # A recentred row's own rounding is no violation of the declared row.
+    return recentred_rows_hold(evaluator, x, refused, viol[refused], plain[refused])
 
 
 def _feas_improving_row_norms(evaluator, jac, x, cons, cl, cu, n_check):
@@ -18770,6 +18776,30 @@ def _heur_first_cut_first_enabled() -> bool:
     )
 
 
+def _heur_first_uc_lp_rerun_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_UC_LP_RERUN`` (#2770), read at call time. Default ON:
+    graduated default ON 2026-12-22 on its section 5 panel
+    (``performance-plan.md`` section 192.14; row in ``docs/dev/flag-retirement-audit.md``);
+    ``=0`` opts out.
+
+    ON: when LP-only undercover, run ahead of the shared start, stops at its cap, the
+    #2491 second pass reruns undercover with the LP reference first and the start
+    after it (``lp_reference="first"``), cut-first, under the larger of its scheduled
+    share and ``_HEUR_FIRST_PRESTART_RERUN_GROWTH`` times that cap. OFF (the behaviour
+    before #2770): LP-only undercover is excluded from
+    ``_heur_first_prestart_rerun_enabled`` because undercover also has a scheduled
+    slot, and that slot skips the LP reference once it was tried, so an LP-only
+    undercover cut short by its cap never gets a second try.
+
+    Measured (``performance-plan.md`` section 192.14): on sjup2 at ``time_limit=30``
+    LP-only undercover finds a point when given the whole phase (8.1-8.3 s, 2 of 2
+    runs) and gets 4.7-5.1 s in the default phase, after ``locks`` ran its 3.6 s cap;
+    its covering MIP alone takes 3.4-3.8 s there."""
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_HEUR_FIRST_UC_LP_RERUN")
+
+
 def _heur_first_prestart_rerun_enabled() -> bool:
     """``DISCOPT_HEUR_FIRST_PRESTART_RERUN`` (SCIP-parity phase 5), read at call time.
     Default OFF pending its section 5 panel (row in
@@ -19046,6 +19076,9 @@ def _heur_first_after_pre(
     # stopped at its cap, with its cap. Only one the schedule below does not also run
     # (the pump, which left it above; LP-only undercover's heuristic has its own slot).
     pre_starved: dict[str, float] = {}
+    # LP-only undercover stopped at its cap (``_heur_first_uc_lp_rerun_enabled``):
+    # that cap, else ``None``.
+    uc_lp_starved: Optional[float] = None
     for name, share in pre:
         if deadline - time.perf_counter() <= 0.05:
             break
@@ -19082,6 +19115,9 @@ def _heur_first_after_pre(
                 )
             )
         ):
+            pre_starved[name] = cap
+        elif name == "undercover" and _status == "time_limit" and _heur_first_uc_lp_rerun_enabled():
+            uc_lp_starved = cap
             pre_starved[name] = cap
         now = time.perf_counter()
         start_deadline = min(deadline, now + _HEUR_FIRST_START_FRAC * (deadline - now))
@@ -19170,7 +19206,16 @@ def _heur_first_after_pre(
         # times the cap it stopped at, as a share of the extension (the ``floor``
         # skips it when the extension is too short for that to grow).
         for n, c in pre_starved.items():
-            shares[n] = min(1.0, _HEUR_FIRST_PRESTART_RERUN_GROWTH * c / ext)
+            grown = min(1.0, _HEUR_FIRST_PRESTART_RERUN_GROWTH * c / ext)
+            # LP-only undercover also has a scheduled slot: the larger share wins.
+            shares[n] = max(grown, shares.get(n, 0.0)) if n == "undercover" else grown
+        if uc_lp_starved is not None:
+            # #2770: the second pass's undercover tries the LP reference again, first
+            # (``lp_reference="first"``), and it ran on what the pass had left, so it
+            # is cut short like a heuristic the first pass's end stopped.
+            ctx.uc_lp_tried = False
+            cut.add("undercover")
+            starved["undercover"] = max(starved.get("undercover", 0.0), uc_lp_starved)
         second = [(n, shares[n]) for n in starved]
         if _heur_first_cut_first_enabled():
             # #2535: the heuristics that got less than their share (cut short by the
@@ -19809,106 +19854,27 @@ _LP_DIVE_PROCESS_GRACE_S = 1.0
 _DISCOPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-class _ChildLogCollector(logging.Handler):
-    """In the dive process: keeps ``discopt`` log records for the parent to re-emit,
-    so a warning the dive logs (one raised inside ``lp_dive``, say) is not lost with
-    the child's stderr."""
-
-    def __init__(self, level: int) -> None:
-        super().__init__(level)
-        self.records: list[tuple[str, int, str]] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            self.records.append((record.name, record.levelno, record.getMessage()))
-        except Exception:  # noqa: BLE001 - a record that cannot format is reported as such
-            self.records.append((record.name, record.levelno, repr(record.msg)))
-
-
-def _lp_dive_child() -> None:
-    """Entry point of a dive process (:class:`_ProcessLpDive`).
-
-    Reads its pickled job from the file named on its command line, runs
-    :func:`_lp_dive_scoped` on the unpickled model under the parent's tuning, and
-    pickles ``("ok", out, status_counts, log_records)`` (``out`` as
-    :func:`_lp_dive_scoped` returns it) or ``("error", traceback, {}, log_records)``
-    to the job's result file, written whole and then renamed into place."""
-    import pickle
-    import traceback
-
-    with open(sys.argv[1], "rb") as f:
-        job = pickle.load(f)
-    here = os.path.dirname(os.path.abspath(__file__))
-    if here != job["discopt_dir"]:
-        raise RuntimeError(
-            f"lp_dive process imported discopt from {here}, parent uses {job['discopt_dir']}"
-        )
-
-    def _orphan_watch() -> None:
-        # The parent keeps our stdin open until it is done with us; EOF means it
-        # closed it or died. Do not outlive it. Raw fd, not sys.stdin (see
-        # ``_iis_milp._portfolio_child``).
-        fd = sys.stdin.fileno()
-        while os.read(fd, 4096):
-            pass
-        os._exit(3)
-
-    threading.Thread(target=_orphan_watch, daemon=True).start()
-    collector = _ChildLogCollector(int(job["log_level"]))
-    root = logging.getLogger("discopt")
-    root.addHandler(collector)
-    if root.level == logging.NOTSET or root.level > collector.level:
-        root.setLevel(collector.level)
-    from discopt import solver_tuning
-
-    before = {k: v for k, v in HEUR_FIRST_STATS.items() if k.startswith("lp_dive:")}
-    try:
-        solver_tuning.set_current(job["tuning"])
-        model = pickle.loads(job["model"])
-        deadline = time.perf_counter() + max(0.0, job["deadline_wall"] - time.time())
-        out = _lp_dive_scoped(
-            model,
-            deadline - time.perf_counter(),
-            deadline,
-            threads=int(job["threads"]),
-            **job["dive_kw"],
-        )
-        counts = {
-            k: v - before.get(k, 0)
-            for k, v in HEUR_FIRST_STATS.items()
-            if k.startswith("lp_dive:") and v - before.get(k, 0)
-        }
-        res: tuple = ("ok", out, counts, collector.records)
-    except Exception:  # noqa: BLE001 - forwarded to the parent, which logs it
-        res = ("error", traceback.format_exc(), {}, collector.records)
-    tmp = job["result_path"] + ".part"
-    with open(tmp, "wb") as fw:
-        pickle.dump(res, fw, protocol=pickle.HIGHEST_PROTOCOL)
-    os.replace(tmp, job["result_path"])
-    sys.stdout.flush()
-    sys.stderr.flush()
-    # No interpreter shutdown: nothing is left to flush, and a library thread still
-    # alive (a solver's pool) must not hold the process open.
-    os._exit(0)
-
-
 class _ProcessLpDive:
     """:func:`discopt.heuristics.lp_dive` on a pickled copy of the model, in a child
     process (:func:`_lp_dive_process_enabled`); the interface of
     :class:`_ConcurrentLpDive`.
 
-    The child gets the parent's ``sys.path`` and checks it imported the parent's
-    discopt; it receives the solve's wall-clock deadline and the ambient
+    The child is a ``"lp_dive"`` job of :mod:`discopt._heur_worker`
+    (:class:`~discopt._heur_worker.LpDiveWorker`, #2770), on the launcher, pipe
+    protocol and stdin watchdog the heuristics-first start worker uses. It gets the
+    parent's ``sys.path`` and checks it imported the parent's discopt; it receives the
+    solve's wall-clock deadline and the ambient
     :class:`~discopt.solver_tuning.SolverTuning`. ``cancel`` kills it. ``result``
     waits for it (to its deadline plus :data:`_LP_DIVE_PROCESS_GRACE_S`, then kills
     it) and re-verifies its point on the declared model. A child that ends without a
-    result is logged at WARNING with its stderr's tail.
+    result is logged at WARNING with its stderr's tail, kept in a temporary directory
+    for the child's life.
     """
 
     def __init__(self, model: Model, budget: float, blob: bytes, tuning: bytes) -> None:
-        import pickle
-        import subprocess
         import tempfile
+
+        from discopt._heur_worker import LpDiveWorker
 
         self.model = model
         t0 = time.perf_counter()
@@ -19918,48 +19884,33 @@ class _ProcessLpDive:
         self._recorded = False
         self._done = False
         self._tmp = tempfile.mkdtemp(prefix="discopt_lp_dive_")
-        self._result_path = os.path.join(self._tmp, "out.pkl")
-        job_path = os.path.join(self._tmp, "job.pkl")
         level = logging.getLogger("discopt").getEffectiveLevel()
-        job = dict(
-            model=blob,
-            tuning=pickle.loads(tuning),
-            deadline_wall=time.time() + budget,
-            threads=_LP_DIVE_CONCURRENT_THREADS,
-            dive_kw=dict(_LP_DIVE_CONCURRENT_KW),
-            discopt_dir=_DISCOPT_DIR,
-            result_path=self._result_path,
-            log_level=max(level, logging.INFO) if level != logging.NOTSET else logging.WARNING,
-        )
-        with open(job_path, "wb") as f:
-            pickle.dump(job, f, protocol=pickle.HIGHEST_PROTOCOL)
-        boot = (
-            f"import sys; sys.path[:0] = {list(sys.path)!r}; "
-            "from discopt.solver import _lp_dive_child; _lp_dive_child()"
-        )
         self._err = open(os.path.join(self._tmp, "err.txt"), "w+b")
         try:
-            self.proc = subprocess.Popen(
-                [sys.executable, "-c", boot, job_path],
-                stdin=subprocess.PIPE,  # kept open: the child exits on EOF
-                stdout=subprocess.DEVNULL,
+            self.worker = LpDiveWorker.start(
+                model_blob=blob,
+                tuning_blob=tuning,
+                wall_deadline=time.time() + budget,
+                threads=_LP_DIVE_CONCURRENT_THREADS,
+                dive_kw=_LP_DIVE_CONCURRENT_KW,
+                discopt_dir=_DISCOPT_DIR,
+                log_level=(
+                    max(level, logging.INFO) if level != logging.NOTSET else logging.WARNING
+                ),
                 stderr=self._err,
             )
         except BaseException:
             self._cleanup()
             raise
+        self.proc = self.worker.proc
 
     def _cleanup(self) -> None:
         import shutil
 
         self._done = True
-        proc = getattr(self, "proc", None)
-        if proc is not None:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
-            if proc.stdin is not None:
-                proc.stdin.close()
+        worker = getattr(self, "worker", None)
+        if worker is not None:
+            worker.kill()
         if hasattr(self, "_err"):
             self._err.close()
         shutil.rmtree(self._tmp, ignore_errors=True)
@@ -19979,20 +19930,24 @@ class _ProcessLpDive:
         self._record(False)
 
     def _collect(self) -> Optional[tuple[np.ndarray, float, str]]:
-        """The child's ``out`` (it has exited), its logs re-emitted here."""
-        import pickle
+        """The child's ``out`` (it has answered or died), its logs re-emitted here."""
+        import subprocess
 
-        if self.proc.returncode != 0 or not os.path.exists(self._result_path):
+        reply = self.worker.reply
+        if reply is None:
+            try:
+                code: Optional[int] = self.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                code = None
             self._err.seek(0)
             tail = self._err.read().decode(errors="replace").strip()[-2000:]
             logger.warning(
                 "lp_dive (#2595): the dive process exited without a result (exit code %s):\n%s",
-                self.proc.returncode,
-                tail,
+                code,
+                tail or self.worker.error,
             )
             return None
-        with open(self._result_path, "rb") as f:
-            kind, out, counts, records = pickle.load(f)
+        kind, out, counts, records = reply
         for name, levelno, msg in records:
             logging.getLogger(name).log(levelno, "[lp_dive process] %s", msg)
         for k, v in counts.items():
@@ -20006,16 +19961,12 @@ class _ProcessLpDive:
         """As :meth:`_ConcurrentLpDive.result`: wait for the dive and return its
         re-verified point, or ``None``; a ``deadline`` earlier than the dive's own
         ends the wait (#2668) and kills the child."""
-        import subprocess
-
         if self._done:
             return None
         early = deadline is not None and deadline < self.deadline
         until = deadline if early else self.deadline + _LP_DIVE_PROCESS_GRACE_S
         assert until is not None
-        try:
-            self.proc.wait(timeout=max(0.0, until - time.perf_counter()))
-        except subprocess.TimeoutExpired:
+        if not self.worker.done.wait(max(0.0, until - time.perf_counter())):
             self.cancel()
             if early:
                 LP_DIVE_STATS["stopped_early"] += 1
@@ -20083,7 +20034,7 @@ def _start_concurrent_lp_dive(
     finite limit leaves it over a second; else ``None`` (the caller then runs
     :func:`_lp_dive_point` after the phase, which re-checks the same gates). A model
     deep enough for the phase's deep-recursion thread runs the dive after the phase
-    too: a plain thread has the default stack."""
+    too: a plain thread has the default stack. So does an interpreter without threads."""
     from discopt._lp_dive import check_dive_flags
     from discopt._relax.factorable_reform import _max_expr_node_count
     from discopt.solver_tuning import current as _current_tuning
@@ -20095,6 +20046,8 @@ def _start_concurrent_lp_dive(
         return None
     if _max_expr_node_count(model) > _DEEP_SOLVE_DEPTH_GATE:
         return None
+    if not _os_threads_available():
+        return None  # Pyodide: starting the dive raised "can't start new thread" (#2676)
     # A role-2 carve (#1153): saturated, so a larger time limit goes to the search.
     window = _role2_saturate(_LP_DIVE_CONCURRENT_END * float(time_limit), _LP_DIVE_CONCURRENT_END)
     budget = float(t_solve0) + window - time.perf_counter()
@@ -35640,6 +35593,90 @@ def _relaxed_lagrangian_setup(evaluator, x, lam, cons, lb, ub, cl, cu, obj_inter
     return lam_r, shift, lo, hi, _viol, viol_tol, f_x
 
 
+#: A row's slope noise is charged when it exceeds this fraction of the objective's
+#: largest slope. At an ordinary KKT point ``|lam_r| |dt_k/dx_j|`` is comparable to
+#: ``|df/dx_j|`` and the ratio is ~1e-15; reaching 1e-10 takes a multiplier ~1e4
+#: times too large for its row, held in check only by the row's terms cancelling.
+_SLOPE_NOISE_REL = 1e-10
+
+
+def _cancelled_slope_charge(
+    evaluator, s: np.ndarray, lam_r: np.ndarray, grad_f: np.ndarray, m: int
+) -> Optional["_SlopeNoise"]:
+    """``(slope error per column, value magnitude, rows)`` of rows whose slope is noise.
+
+    :func:`_outward_tangent_bound` models an evaluation as exact at a point within
+    ``O(eps)`` of ``s``. That covers a slope that vanishes through curvature, not
+    one that vanishes identically: ``sqrt((70x)^2 + (168x)^2) - 182 x`` is 0 on the
+    whole half-line, its computed slope is ``2.8e-14``, and the multiplier ``1.8e13``
+    an IPM returns there (no Slater point, so none is bounded) made ``lam J = 0.5``
+    cancel ``df/dx`` exactly. The tangent bound then certified 2.11 where 2.5 is
+    attained. Here such a row pays ``c eps |lam_r| sum_k |dt_k/dx_j|`` over its
+    additive terms ``t_k`` (:mod:`discopt._row_term_scale`), and its value terms
+    likewise. ``None`` when no row's noise reaches :data:`_SLOPE_NOISE_REL` of the
+    objective's slope, which leaves every other certificate's arithmetic unchanged.
+    """
+    if m == 0:
+        return None
+    scale = float(np.max(np.abs(grad_f), initial=0.0))
+    if not np.isfinite(scale):
+        return None
+    lam_a = np.abs(np.asarray(lam_r, dtype=np.float64))
+    take = lam_a > 1e-6 * scale
+    if not np.any(take) or getattr(evaluator, "rows_are_affine", False):
+        return None
+    has_model = getattr(evaluator, "_model", None) is not None
+    linear = _cached_structural_linear_mask(evaluator, m) if has_model else None
+    if linear is not None:
+        take &= ~linear  # an affine row's slope is its stored coefficients
+    rows = np.flatnonzero(take)
+    if rows.size == 0:
+        return None
+    from discopt._row_term_scale import row_term_sizes
+
+    sizes = row_term_sizes(evaluator, rows, s)
+    if sizes is None or not (np.all(np.isfinite(sizes[0])) and np.all(np.isfinite(sizes[1].data))):
+        return _unsized_slope_charge(evaluator, s, lam_a, rows, scale, m)
+    vals, slopes = sizes
+    noise = 16.0 * np.finfo(np.float64).eps * lam_a[rows]
+    peak = np.asarray(abs(slopes).max(axis=1).todense(), dtype=np.float64).ravel()
+    hit = noise * peak > _SLOPE_NOISE_REL * scale
+    if not np.any(hit):
+        return None
+    noise = np.where(hit, noise, 0.0)
+    err = np.asarray(slopes.T @ noise, dtype=np.float64).ravel()
+    return _SlopeNoise(err, float(np.sum(lam_a[rows][hit] * vals[hit])), rows[hit])
+
+
+def _unsized_slope_charge(
+    evaluator, s: np.ndarray, lam_a: np.ndarray, rows: np.ndarray, scale: float, m: int
+) -> Optional["_SlopeNoise"]:
+    """:func:`_cancelled_slope_charge` when the rows' terms cannot be sized.
+
+    Fails closed: a row whose multiplier would trip the charge gets an infinite one,
+    so no bound rests on it and only the retry without that multiplier can certify.
+    The term sizes are stood in for by the largest of 1 and the row's slopes at
+    ``s`` and ``-s`` (a cone's slope cancels on one side of its apex only).
+    """
+    peak = np.ones(rows.size, dtype=np.float64)
+    for p in (s, -s):
+        jac = _cert_jacobian(evaluator, p, m, s.size)[rows]
+        jac = np.asarray(jac.toarray() if _sp_issparse(jac) else jac, dtype=np.float64)
+        peak = np.maximum(peak, np.max(np.where(np.isfinite(jac), np.abs(jac), 0.0), axis=1))
+    hit = 16.0 * np.finfo(np.float64).eps * lam_a[rows] * peak > _SLOPE_NOISE_REL * scale
+    if not np.any(hit):
+        return None
+    return _SlopeNoise(np.zeros(s.size, dtype=np.float64), float(np.inf), rows[hit])
+
+
+class _SlopeNoise(NamedTuple):
+    """See :func:`_cancelled_slope_charge`."""
+
+    slope_err: np.ndarray
+    value_mag: float
+    rows: np.ndarray
+
+
 def _rigorous_bound_parts(
     evaluator,
     x: np.ndarray,
@@ -35699,8 +35736,12 @@ def _rigorous_bound_parts(
             gf_s, j_s = g_s, None
             g_s, s_err, s_mag = _lagrangian_slope(g_s, None, None)
         e_mag = float(np.abs(s).ravel() @ s_mag)
+        noise = _cancelled_slope_charge(evaluator, s, lam_r, gf_s, m)
+        if noise is not None:
+            s_err, e_mag = s_err + noise.slope_err, e_mag + noise.value_mag
         b_s = _outward_tangent_bound(val, mag, n_val, g_s, s, lo, hi, e_mag, s_err)
-        b_s = _with_free_repair(b_s, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag)
+        if noise is None:  # the repair trusts the Jacobian's entries as exact
+            b_s = _with_free_repair(b_s, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag)
         return b_s, f_s, c_s
 
     def _probe(p: np.ndarray):
@@ -35751,8 +35792,11 @@ def _rigorous_bound_parts(
         val_x, mag_x = f_x, abs(f_x)
         g_x, s_err_x, s_mag_x = _lagrangian_slope(grad, None, None)
     e_mag_x = float(np.abs(np.asarray(x, dtype=np.float64)).ravel() @ s_mag_x)
+    noise_x = _cancelled_slope_charge(evaluator, x, lam_r, np.asarray(grad), m)
+    if noise_x is not None:
+        s_err_x, e_mag_x = s_err_x + noise_x.slope_err, e_mag_x + noise_x.value_mag
     bound = _outward_tangent_bound(val_x, mag_x, n_val, g_x, x, lo, hi, e_mag_x, s_err_x)
-    if m > 0:
+    if m > 0 and noise_x is None:
         bound = _with_free_repair(bound, f_x, cons, grad, jac_x, x, g_x, s_err_x, s_mag_x)
     best_x: Optional[np.ndarray] = None
     best_f = f_x
@@ -35919,10 +35963,28 @@ def _no_witness_certificate(
     candidates = [c for c in (lam_fix, lam_act) if c is not None]
     if lam_fix is not None and lam_act is not None and np.array_equal(lam_fix, lam_act):
         candidates = [lam_fix]
-    for lam_c in candidates:
-        newton_c = _newton_support_points(
-            evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal
+    # 5. Without the rows whose slope at ``x`` is rounding noise. Such a multiplier
+    # supports no bound, and zero is as valid as any. The support is the corner the
+    # objective's own slope points to, which the noise had cancelled.
+    noise = _cancelled_slope_charge(evaluator, x, lam, np.asarray(grad), cons.size)
+    corner: list[np.ndarray] = []
+    if noise is not None:
+        lam_z = np.asarray(lam, dtype=np.float64).copy()
+        lam_z[noise.rows] = 0.0
+        slope = (
+            np.asarray(grad, dtype=np.float64)
+            + np.asarray(
+                _cert_jacobian(evaluator, x, cons.size, x.size).T @ lam_z, dtype=np.float64
+            ).ravel()
         )
+        vertex = np.where(slope > 0.0, lb, np.where(slope < 0.0, ub, x))
+        corner = [np.where(np.abs(vertex) < _FREE_REPAIR_FAR, vertex, x)]
+        candidates.append(lam_z)
+    for lam_c in candidates:
+        newton_c = [
+            *_newton_support_points(evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal),
+            *corner,
+        ]
         bound_f, best_x_f, best_f_f = _rigorous_bound_parts(
             evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal, polish, newton_c
         )
@@ -39825,6 +39887,7 @@ def _solve_nlp_bb(
     bound_duals_lower = None
     bound_duals_upper = None
     _integral_unverified = False  # #1561: set by the integral-realisation gate below
+    _exit_refused = False  # set when the #954 exit gate refuses the incumbent
 
     if incumbent is not None:
         sol_flat = np.array(sol_array)
@@ -40261,11 +40324,21 @@ def _solve_nlp_bb(
                     x_dict = _unpack_solution(model, sol_flat)
                     _exit_excess, _exit_where, _exit_cmp = _proj
         if _exit_excess > _NLPBB_EXIT_ABS_TOL:
-            raise RuntimeError(
-                "NLP-BB returned an infeasible point labeled feasible/optimal: "
-                f"{_exit_where} violated by {_exit_excess:.6e} beyond the "
-                f"term-scaled tolerance (declared abs tol {_NLPBB_EXIT_ABS_TOL:.0e}, "
-                f"{_exit_cmp} comparisons over {_declared_rows} declared rows)"
+            # A refusal: the point is dropped, not relabeled, and what the solve knows
+            # without it is reported below, uncertified. It used to raise, which threw
+            # away a valid root bound and crashed ``Model.solve`` on small models with
+            # a kink (``sqrt(u^2)`` at 0), where POUNCE stops ~1e-5 outside the row
+            # whatever its scaling.
+            _exit_refused = True
+            logger.error(
+                "NLP-BB: withholding its incumbent, which is infeasible: %s violated by "
+                "%.6e beyond the term-scaled tolerance (declared abs tol %.0e, %d "
+                "comparisons over %d declared rows).",
+                _exit_where,
+                _exit_excess,
+                _NLPBB_EXIT_ABS_TOL,
+                _exit_cmp,
+                _declared_rows,
             )
 
         # #1561: the gate above judges the point AS RETURNED. When the C-3 snap
@@ -40405,6 +40478,16 @@ def _solve_nlp_bb(
             # certificate (FBBT-empty box or SolveStatus.INFEASIBLE): infeasibility
             # *is* a certified conclusion, so leave _gap_certified untouched.
             status = "infeasible"
+
+    if _exit_refused:
+        # The refused point pruned the tree, so neither an exhausted tree nor its
+        # bound proves anything: only the independently proved root bound is kept.
+        x_dict = None
+        obj_val = None
+        constraint_duals = bound_duals_lower = bound_duals_upper = None
+        status = "time_limit" if wall_time >= time_limit else "unknown"
+        _gap_certified = False
+        _tree_bound_valid = False
 
     # Interactive debugger: terminal checkpoint. Fired after the status
     # decision so ``debug="on-error"`` sessions can key on the outcome:
@@ -40589,6 +40672,9 @@ def _solve_nlp_bb(
         _gap_certified = False
         _ext_stats = dict(_ext_stats or {})
         _ext_stats["nlpbb/integral_incumbent_unverified"] = 1.0
+    if _exit_refused:
+        _ext_stats = dict(_ext_stats or {})
+        _ext_stats["nlpbb/exit_gate_refused_incumbent"] = 1.0
 
     # #1296, last: a contradicted tree certifies nothing.
     status, bound_val, gap_val, _gap_certified, _bound_source, _ext_stats = (
@@ -44566,6 +44652,10 @@ class _QPCertEvaluator:
     value at the solution to rounding; otherwise from the expanded form itself.
     Rows are the matrix rows the QP backend solved: ``A_ub`` then ``A_eq``.
     """
+
+    #: The Jacobian is the stored matrix, so its entries carry no evaluation error
+    #: (:func:`_cancelled_slope_charge`).
+    rows_are_affine = True
 
     def __init__(self, obj_fn, grad_fn, A, n: int, Q=None):  # noqa: N803
         self._obj = obj_fn
