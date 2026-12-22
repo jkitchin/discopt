@@ -234,6 +234,24 @@ def test_interior_threshold_matches_predict(monkeypatch, engine, thr):
     assert float(np.ravel(ens.predict(np.asarray(r.x["x"]).reshape(1, -1)))[0]) == 1000.0
 
 
+def _leaf_rows_off(m):
+    return [c.name for c in m._constraints if "_off_" in (c.name or "")]
+
+
+@pytest.mark.parametrize("thr,n_off", [(4.0, 1), (4.5, 1), (3.0, 0), (3.5, 0), (-1.0, 1), (0.0, 0)])
+def test_integer_split_reachability_uses_the_exact_sides(thr, n_off):
+    """Over integers 0..4 the sides are floor(thr) and floor(thr) + 1, not a band."""
+    ens = _stump(thr)
+    m = Model()
+    x = m.integer("x", shape=(1,), lb=0, ub=4)
+    y, _ = add_predictor(m, x, ens)
+    assert len(_leaf_rows_off(m)) == n_off
+    m.maximize(y[0])
+    r = m.solve(time_limit=30)
+    best = max(float(np.ravel(ens.predict(np.array([[float(k)]])))[0]) for k in range(5))
+    assert r.status == "optimal" and r.objective == pytest.approx(best)
+
+
 @pytest.mark.parametrize("method", ["sos1", "gdp"])
 def test_negative_complementarity_operand_is_infeasible(method):
     m = Model()

@@ -80,7 +80,10 @@ class TreeEnsembleFormulation:
         the direction that admits values the tree never attains. A tree is
         piecewise constant, so this costs no attainable leaf value in an
         unconstrained optimization; it can only bite a model whose other
-        constraints pin an input onto a threshold, and then it says so.
+        constraints pin an input onto a threshold, and then it says so. The one
+        exception is a leaf reached at a single value: with ``thr`` equal to the
+        input's lower bound, only ``x[j] == thr`` goes left, so that leaf is given
+        up and the optimum is over the others.
 
         ``split_eps`` is the half-width at a threshold of magnitude up to 1e3. The
         band applied at ``thr`` is ``split_eps * max(1, 1e-3 * |thr|)``, because the
