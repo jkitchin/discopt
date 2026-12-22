@@ -98,7 +98,13 @@ def solution_flat(discopt_model: Any, result: Any) -> np.ndarray:
 
 
 def load_solution(pyomo_vars: list, flat: np.ndarray) -> None:
-    """Load *flat* (``.nl`` column order) into *pyomo_vars* (same order).
+    """Load *flat* (``.nl`` column order) into *pyomo_vars* (same order)."""
+    for vdata, val in zip(pyomo_vars, loadable_values(pyomo_vars, flat)):
+        vdata.set_value(val, skip_validation=True)
+
+
+def loadable_values(pyomo_vars: list, flat: np.ndarray) -> list[float]:
+    """The value each of *pyomo_vars* takes from *flat* (``.nl`` column order).
 
     Integer/binary variables are rounded to defeat ~1e-5 integrality drift and
     clamped to their declared bounds so ``set_value`` validation cannot trip.
@@ -108,6 +114,7 @@ def load_solution(pyomo_vars: list, flat: np.ndarray) -> None:
             f"discopt/pyomo column-order mismatch: {len(flat)} solution values vs "
             f"{len(pyomo_vars)} .nl columns — refusing to load a misaligned solution"
         )
+    values: list[float] = []
     for vdata, raw in zip(pyomo_vars, flat):
         val = float(raw)
         if vdata.is_integer() or vdata.is_binary():
@@ -117,7 +124,8 @@ def load_solution(pyomo_vars: list, flat: np.ndarray) -> None:
             val = lb
         if ub is not None and val > ub:
             val = ub
-        vdata.set_value(val, skip_validation=True)
+        values.append(float(val))
+    return values
 
 
 def load_duals(
@@ -139,8 +147,27 @@ def load_duals(
     we rebuild those keys in row order; ``bound_duals_*`` is keyed by discopt's
     variable name, aligned to ``pyomo_vars[i]`` by column index.
     """
-    dual_suf = _importable_suffix(model, "dual")
-    if dual_suf is not None and result.constraint_duals is not None:
+    duals, rcs = dual_values(model, discopt_model, result, pyomo_vars, pyomo_cons)
+    dual_suf, rc_suf = _importable_suffix(model, "dual"), _importable_suffix(model, "rc")
+    for cdata, mu in duals:
+        dual_suf[cdata] = mu
+    for vdata, rc in rcs:
+        rc_suf[vdata] = rc
+
+
+def dual_values(
+    model: Any,
+    discopt_model: Any,
+    result: Any,
+    pyomo_vars: list,
+    pyomo_cons: list,
+) -> tuple[list[tuple[Any, float]], list[tuple[Any, float]]]:
+    """``([(constraint, dual)], [(variable, reduced cost)])`` for the Suffixes the
+    model imports; a list is empty when its Suffix or the multipliers are absent.
+    See :func:`load_duals` for the alignment rules."""
+    duals: list[tuple[Any, float]] = []
+    rcs: list[tuple[Any, float]] = []
+    if _importable_suffix(model, "dual") is not None and result.constraint_duals is not None:
         flat_duals: list[float] = []
         ok = True
         for idx, con in enumerate(discopt_model._constraints):
@@ -151,11 +178,9 @@ def load_duals(
                 break
             flat_duals.extend(np.asarray(mult, dtype=np.float64).ravel().tolist())
         if ok and len(flat_duals) == len(pyomo_cons):
-            for cdata, mu in zip(pyomo_cons, flat_duals):
-                dual_suf[cdata] = float(mu)
+            duals = [(cdata, float(mu)) for cdata, mu in zip(pyomo_cons, flat_duals)]
 
-    rc_suf = _importable_suffix(model, "rc")
-    if rc_suf is not None and (
+    if _importable_suffix(model, "rc") is not None and (
         result.bound_duals_lower is not None or result.bound_duals_upper is not None
     ):
         lower = result.bound_duals_lower or {}
@@ -165,7 +190,8 @@ def load_duals(
             lo = np.asarray(lower.get(dvar.name, 0.0), dtype=np.float64).ravel()
             hi = np.asarray(upper.get(dvar.name, 0.0), dtype=np.float64).ravel()
             if lo.size == 1 and hi.size == 1:
-                rc_suf[vdata] = float(lo[0]) - float(hi[0])
+                rcs.append((vdata, float(lo[0]) - float(hi[0])))
+    return duals, rcs
 
 
 def _importable_suffix(model: Any, name: str):

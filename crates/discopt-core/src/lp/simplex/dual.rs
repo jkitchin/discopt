@@ -989,7 +989,7 @@ impl DseCarry {
 /// of 4,600 BTRANs in 28 s. HiGHS recomputes them all. The weights are the ones a
 /// recomputation gives, up to the drift of their updates; they rank leaving rows and
 /// decide nothing else. Applies from [`DSE_CARRY_ROWS_MIN`] rows. Default ON (panel:
-/// performance-plan section 204); `=0` carries weights only between identical matrices.
+/// performance-plan section 205); `=0` carries weights only between identical matrices.
 /// Garbage is refused.
 pub(crate) fn dual_dse_carry_rows_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1008,7 +1008,7 @@ pub(crate) fn dual_dse_carry_rows_enabled() -> bool {
 /// at 5,000 rows, a millisecond or two at 300, where there is little to save and HiGHS's
 /// way is kept. Carried weights equal recomputed ones up to rounding, but they break the
 /// ties of a degenerate LP differently: `enlight_hard` (300 rows) certified in 33 of 40
-/// runs with the carry and 37 without. performance-plan section 204.
+/// runs with the carry and 37 without. performance-plan section 205.
 const DSE_CARRY_ROWS_MIN: usize = 500;
 
 /// Whether an LP of `m` rows keeps its weights across a change of rows.

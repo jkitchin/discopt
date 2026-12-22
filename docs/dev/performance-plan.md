@@ -27766,7 +27766,146 @@ and freezing30_95 in these runs (freezing30: 1 of 4 solves). freezing27 and free
 infeasible, so they need a proof and not a point. cool12 and cool12_95 were found once each in
 earlier runs of this section. This is #2595's subject, and no engine difference.
 
-## 204. #2795: the Rust MILP route against HiGHS, and orbitopes in any column order (2026-12-22)
+## 204. Dantzig-Wolfe reformulation and branch-price-and-cut (#2793)
+
+Four cores, `highspy` and SCIP installed, 2026-12-22. Scripts:
+`discopt_benchmarks/scripts/dw_{entry_detect,entry_gap,classical_panel,auto_panel}.py`.
+
+### 204.1 Entry experiment
+
+**Detection.** Best structure with at least 2 blocks and at most 20% coupling rows.
+
+| corpus | files | analysed | hits |
+|---|---:|---:|---:|
+| MINLPLib, `analyze_decomposition()` | 1609 | 1577 | 137 (8.5%) |
+| QPLIB, `analyze_decomposition()` | 453 | 432 | 18 (4.0%) |
+| MIPLIB 2017 benchmark set, `detect_dw_structures()` | 240 | 216 | 134 (55.8%) |
+
+The advisor's coupling scan was cut short on 608 MINLPLib and 254 QPLIB files, so those two
+counts are lower bounds. MIPLIB replaces the MIPLIB-38 subset the issue names; it has a 45 s
+cap per file.
+
+**A sweep that measured nothing.** The first MIPLIB run of the advisor reported 0 hits. Every
+row had `m = 0`: `from_mps` adds rows in bulk, and the advisor did not see them. That result is
+void, and the detector's own sweep replaces it. The same blindness was a wrong answer in
+`solve_benders` (2.0 certified, 11.0 true), fixed in the same change.
+
+**Gap closed**, `(z_DW - z_root) / (z* - z_root)`, one node each, on hits with a known optimum.
+
+| corpus | limit | instances | vs discopt root | vs SCIP root | bounds past the optimum |
+|---|---:|---:|---|---|---:|
+| MINLPLib | 12 s | 91 | mean 6.1%, median 0, 8 of 77 above 1% | mean 4.4%, median 0, 5 of 71 | 0 |
+| QPLIB (gap to the best known value) | 12 s | 18 | mean 73.3%, median 99.99%, 11 of 15 | not run: SCIP cannot read `.qplib` | 0 |
+| MIPLIB, at most 2400 columns | 20 s | 21 | mean 13.8%, median 0, 5 of 20 | mean 12.2%, median 0, 3 of 18 | 0 |
+
+The MIPLIB row covers the hits of the first 139 files of the sweep, smallest first. The issue
+asked for the shipped Lagrangian bundle here. All MINLPLib and QPLIB hits are nonlinear and that
+route takes linear models only, so the new route computed the same bound at its root. A root
+that did not converge in the limit gives a valid but looser bound, so these figures understate
+the converged bound. The QPLIB figure says more about the default root than about this route:
+on that family the default solve's one-node bound is of the order of -1e10 against best values
+near 5e5 (QPLIB_3662: -1.2e10 against 5.6e5, and 9.9e4 with Dantzig-Wolfe).
+
+**Decision.** The kill criterion needs under 2% detected *and* under 10% closed. Detection is
+above 2% everywhere, so it does not fire. The gap figures still say that the gain is
+concentrated: large on a few instances (neos-3381206-awhea 100%, graph20-20-1rand 94%, gkocis
+99%, much of QPLIB), zero on the median MINLPLib and MIPLIB one. That is the case for an opt-in route, and 204.4 agrees.
+
+### 204.2 Stabilization
+
+Root only, 24 classical instances, geometric mean of pricing rounds:
+
+| family | none | wentges | in-out | box step | bundle |
+|---|---:|---:|---:|---:|---:|
+| gap | 25.1 | 21.7 | 22.5 | 25.6 | 45.5 |
+| binpack | 14.6 | 15.3 | 18.3 | 15.4 | 21.9 |
+| cutstock | 5.4 | 7.4 | 7.8 | 7.2 | 7.9 |
+| lotsize | 7.7 | 9.7 | 17.2 | 9.0 | 13.2 |
+| cvrp | 21.9 | 22.8 | 23.7 | 22.5 | 25.1 |
+| vrptw | 14.5 | 14.9 | 16.0 | 14.6 | 16.5 |
+| all | 13.0 | 14.2 | 16.6 | 14.2 | 18.7 |
+
+On these small instances every method costs rounds overall. On 5 x 100 generalized assignment,
+where the duals do oscillate, it pays: gapc0 682 rounds without, 350 Wentges, 336 in-out, 415
+box step, 1175 bundle; gapd0 632, 450, 494, 664, and the bundle did not converge. Wentges stays
+the default: about 10% dearer on easy roots, up to twice as cheap on hard ones.
+
+The first Wentges version let `alpha` climb to 0.99 and spent 5022 rounds on gapc0, 4724 of them
+mis-prices. `alpha` is now capped at its start value and backs off after a mis-price.
+
+### 204.3 Classical test set
+
+Four instances per family, 15 s, two repetitions, arms rotated, one process per solve. A
+one-core detection sweep ran beside it (load 2.9 to 3.9 on four cores). Counts are solves
+certified out of 8; the median is over certified solves; the spread is the mean over instances
+of the standard deviation between repetitions. 144 solves, 0 contradictions between arms.
+
+| family | arm | certified | median s | wall s | spread s |
+|---|---|---:|---:|---:|---:|
+| binpack | default | 6/8 | 0.52 | 37.3 | 0.08 |
+| binpack | dw | 8/8 | 0.46 | 4.7 | 0.02 |
+| binpack | scip | 6/8 | 0.03 | 36.4 | 0.03 |
+| cutstock | default | 6/8 | 0.26 | 31.7 | 0.05 |
+| cutstock | dw | 8/8 | 0.43 | 3.4 | 0.05 |
+| cutstock | scip | 8/8 | 0.10 | 8.3 | 0.30 |
+| cvrp | default | 0/8 | - | 120.9 | 0.04 |
+| cvrp | dw | 4/8 | 4.93 | 82.6 | 0.39 |
+| cvrp | scip | 0/8 | - | 120.0 | 0.00 |
+| gap | default | 8/8 | 0.43 | 3.9 | 0.04 |
+| gap | dw | 8/8 | 0.61 | 7.3 | 0.05 |
+| gap | scip | 8/8 | 0.17 | 1.3 | 0.01 |
+| lotsize | default | 8/8 | 0.89 | 7.1 | 0.06 |
+| lotsize | dw | 2/8 | 5.15 | 101.0 | 0.08 |
+| lotsize | scip | 8/8 | 0.97 | 7.8 | 0.09 |
+| vrptw | default | 6/8 | 1.72 | 40.2 | 0.08 |
+| vrptw | dw | 8/8 | 1.67 | 13.5 | 0.25 |
+| vrptw | scip | 6/8 | 0.38 | 32.3 | 0.09 |
+| all | default | 34/48 | 0.58 | 241.2 | 0.06 |
+| all | dw | 38/48 | 0.76 | 212.4 | 0.14 |
+| all | scip | 36/48 | 0.22 | 206.1 | 0.09 |
+
+- Dantzig-Wolfe certifies more than the default solve on bin packing, cutting stock and both
+  routing families, and more than SCIP on bin packing and routing. It alone certifies a CVRP:
+  P-n16-k8 (450) and X-n101-k25 cut to 21 nodes (7308). On the two it leaves open the bound is
+  far tighter, e.g. A-n32-k5 (first 16) 472 against 323 for the default solve and 317.5 for SCIP.
+- On the 14 instances both certify in both repetitions it is slower: median 0.63 s against 0.44 s.
+- It is behind on lot sizing: pricing is a MILP per product and round.
+- These are small members of each family. Solomon and Uchoa instances were cut to their first
+  15 and first 16 to 21 nodes; full-size ones are out of reach (elementary labelling only).
+- GCG was not run: only plain SCIP was available.
+
+### 204.4 `DISCOPT_DW_AUTO` panel
+
+All 74 in-repo `minlplib_nl` instances with `decomposition="auto"`, 8 s, both arms back to back.
+72 solved in both arms (two end in the same Generalized Benders refusal in both). 0 incorrect,
+all incumbents pass `verify_point`, no objective drift. The solve differs on 7: ex1221 gains a
+certificate, **cvxnonsep_psig40r loses one** (0.8 s to certified without the flag). Total wall
+200 -> 228 s. Sound but not helpful, so the flag stays off as a documented opt-out.
+
+### 204.5 A wrong certificate in the native MILP engine
+
+Fuzzing blocks whose large terms cancel found a wrong Dantzig-Wolfe certificate (1 of 240), and
+the fault was the pricing engine: `min -1.9x + 8y - 7z`, `4000000002x - 4000000003y + 4z <= 2`,
+binaries, was certified at 1.0; the optimum is 0. The presolve's worst-case column range
+skipped rows where the column's coefficient is noise (1e-9 of the row), so `z` looked free to
+move and was fixed at 1. The worst-case range now keeps every row. After the fix: 95,330 random
+3 to 6 variable MILPs of this kind against exact enumeration, 0 wrong; 240 Dantzig-Wolfe solves, the
+failing one included, 0 wrong.
+
+### 204.6 Structure detection counts work, not seconds
+
+Detection stopped on a 10 s clock, so the machine's speed could pick the decomposition (#912).
+It now stops on counts of rows scored and entries touched. Where a detection takes over a
+second, a row costs 4.5-18 us (41 MIPLIB instances) and an entry 0.35-1.04 us (12), so the two
+limits are about 10 s each. Counting exposed a quadratic start in the partitioner: `ns1952667`
+24 s to 1.6 s, `irp` 28 s to 5 s (single runs, four at a time).
+
+### 204.7 What is left
+
+Dynamic ng-route relaxation and bucket graphs for routing at scale, cheaper lot-sizing pricing
+(a dynamic program instead of a MILP), and a cost model for the advisor.
+
+## 205. #2795: the Rust MILP route against HiGHS, and orbitopes in any column order (2026-12-22)
 
 **Question.** After #2782 the Rust MILP route certified 34 of 44 solves of 22 MINLPLib binary
 quadratic and assignment models at 30 s, HiGHS 42, with a both-certified wall geomean of 1.49.
@@ -27775,7 +27914,7 @@ Where does the time go, and which certificates can be reached?
 **Protocol.** `scip_parity_panel.py run --arms highs,rust`, 30 s, 2 workers, 2 repetitions,
 `highspy` blocked in the Rust arm. HiGHS may use up to 4 threads, the Rust engine uses one.
 
-### 204.1 Result
+### 205.1 Result
 
 | | issue baseline | this branch before merging #2700 | merged tree, final code |
 |---|---|---|---|
@@ -27804,7 +27943,7 @@ not explained beyond load. #2700's factorization carry changes paths on this cla
 turned off, the harness read 34 certified of 43 Rust solves, so it is not what separates the
 columns.
 
-### 204.2 What was found
+### 205.2 What was found
 
 Time outside the search (no effect on it):
 
@@ -27853,7 +27992,7 @@ now moved (same nodes and LP iterations on 5 instances, about 6 % less wall).
 With all six flags off and before the merge, nodes, objective and bound equal the old engine's on
 7 models under node limits; LP iterations differ by 31 and 16 on two of them.
 
-### 204.3 Orbitopes in any column order
+### 205.3 Orbitopes in any column order
 
 graphpart_clique-20 certified in 1.0 s, and in none of three row/column permutations within
 28 s, before and after the changes above; HiGHS (one thread) takes 2.1 s on two of them. The
@@ -27884,7 +28023,7 @@ The panel's own bar (a net gain on MIPLIB) and its 2e median (0.019 -> 0.025 ove
 one of which the flag acts) do not pass; it is neutral there and graduates on the class it is
 for.
 
-### 204.4 Section 5 panels
+### 205.4 Section 5 panels
 
 - **MIPLIB-38, all six flags together, merged tree and final code**, 3 orderings, 20 s (228
   checks): 0 problems, certified 100 = 100, 0 dual losses, no incumbent lost, median primal gap
@@ -27896,7 +28035,7 @@ for.
   interleaved repetitions at 40 s both arms certify, 22.9, 21.0, 24.8 s with the flags off and
   22.1, 22.9, 21.2 on.
 
-### 204.5 What is left
+### 205.5 What is left
 
 On row and column permutations at 28 s the Rust engine certifies tls5 in 0 of 3, edgecross20-040
 in 0 of 3 and edgecross10-050 in at most 1 of 3, where one-thread HiGHS certifies edgecross20-040

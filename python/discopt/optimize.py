@@ -124,6 +124,7 @@ _MESSAGE = {
     "infeasible": "The problem is infeasible (certified).",
     "local_infeasible": "The local solver did not find a feasible point (no proof).",
     "unbounded": "The problem is unbounded.",
+    "unknown": "The search ended without a feasible point and without a proof of infeasibility.",
 }
 
 

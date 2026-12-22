@@ -3475,6 +3475,27 @@ impl<'a> Simplex<'a> {
         s.install_warm(start).then_some(s)
     }
 
+    /// Append real columns (#2793), nonbasic at the bound `at` names (`AT_LOWER` /
+    /// `AT_UPPER`), which must be zero so the basic values do not move. The basis and
+    /// its factorization are indexed by slot, so both are kept; only the artificials,
+    /// numbered after the real columns, are renumbered.
+    pub(super) fn append_cols(&mut self, more: &SparseCols, l: &[f64], u: &[f64], at: &[i8]) {
+        let (n, k) = (self.n, more.ncols());
+        debug_assert!(l.len() == k && u.len() == k && at.len() == k);
+        self.cols.append(more);
+        self.c.to_mut().resize(n + k, 0.0);
+        self.lb.splice(n..n, l.iter().copied());
+        self.ub.splice(n..n, u.iter().copied());
+        self.stat.splice(n..n, at.iter().copied());
+        self.slot_of.splice(n..n, std::iter::repeat_n(-1, k));
+        for j in self.basis.iter_mut().filter(|j| **j >= n) {
+            *j += k;
+        }
+        self.n += k;
+        self.na += k;
+        self.row_copy = None;
+    }
+
     /// Primal phase 2 on costs `c` from the basis this live solver holds. A cost change
     /// leaves the basis primal feasible, so nothing is re-marshalled, rescaled or
     /// refactorized. The answer passes the same audits as any other solve's

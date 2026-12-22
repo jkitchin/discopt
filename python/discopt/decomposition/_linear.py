@@ -41,7 +41,10 @@ class LinearModel:
     original sense preserved), a ``scipy.sparse.csr_matrix`` when SciPy is
     available and a dense ``np.ndarray`` otherwise. ``b`` and ``sense`` are the
     per-row right-hand side and sense; ``row_source`` maps each row back to a
-    ``model._constraints`` index.
+    ``model._constraints`` index (an array-valued constraint such as
+    ``A @ x <= b`` is one entry there and one row per element here, so an index
+    may repeat). Rows of the fast-construction API have no entry there, and
+    :func:`extract_linear` refuses a model that has them.
     """
 
     n: int
@@ -139,6 +142,7 @@ class _ArenaRows:
         self._n = n
         self._repr: Any = None
         self._tried = False
+        self._skip = 0
 
     def _get(self):
         if self._tried:
@@ -161,10 +165,12 @@ class _ArenaRows:
         except _MODEL_TO_REPR_DECLINES:
             return None
         cons = model._constraints
-        if repr_.n_vars != self._n or repr_.n_constraints != len(cons):
+        # The builder's rows come first in the arena.
+        self._skip = bulk_row_count(model)
+        if repr_.n_vars != self._n or repr_.n_constraints != self._skip + len(cons):
             return None
         for i, c in enumerate(cons):
-            if not isinstance(c, Constraint) or repr_.constraint_sense(i) != c.sense:
+            if not isinstance(c, Constraint) or repr_.constraint_sense(self._skip + i) != c.sense:
                 return None
         self._repr = repr_
         return repr_
@@ -178,6 +184,8 @@ class _ArenaRows:
         repr_ = self._get()
         if repr_ is None:
             return None
+        if index is not None:
+            index += self._skip
         try:
             terms, at_zero = _linear_terms_from_repr(repr_, self._n, index)
         except _EXTRACTION_DECLINES:
@@ -211,6 +219,26 @@ def first_nonlinear_reason(model: Model, *, algebraic_only: bool = False) -> str
     return None
 
 
+def bulk_row_count(model: Model) -> int:
+    """Rows held only in the Rust builder: ``add_linear_constraints``, ``from_mps``,
+    ``from_lp``. They are not in ``model._constraints``."""
+    return sum(int(b[0].shape[0]) for b in getattr(model, "_builder_linear_blocks", ()) or ())
+
+
+def refuse_bulk_rows(model: Model, route: str) -> None:
+    """Raise when ``model`` has rows a driver over ``model._constraints`` would drop.
+
+    Dropping them is a false certificate, not a weaker answer: Benders certified 2.0 on a
+    model whose optimum is 11.0 (#2793)."""
+    k = bulk_row_count(model)
+    if k:
+        raise NotImplementedError(
+            f"{route} reads constraints added with subject_to() only, and this model has {k} "
+            "bulk row(s) from add_linear_constraints(), from_mps() or from_lp(). Use "
+            "solve(decomposition='dantzig_wolfe'), or solve() without a decomposition."
+        )
+
+
 def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel:
     """Extract the native linear rows and a linear objective.
 
@@ -221,13 +249,35 @@ def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel
     """
     from discopt._relax.gdp_reformulate import _extract_body_coeffs, _is_linear
 
+    refuse_bulk_rows(model, "This decomposition")
     n = sum(v.size for v in model._variables)
     arena = _ArenaRows(model, n)
 
-    rows: list[np.ndarray] = []
+    rows: list[Any] = []
     b_vals: list[float] = []
     senses: list[str] = []
     row_source: list[int] = []
+    affine_memo: dict = {}
+
+    def _affine_rows(expr):
+        """``expr`` as ``(M, off)``, one CSR row per element, or ``None`` if not affine.
+
+        The last reader: it is the only one that represents an array-valued body
+        (``A @ x + B @ y >= b``), which the two scalar readers decline. Its map is
+        exact -- it refuses a product of two variable-carrying operands rather than
+        linearizing it -- so a result is a proof that the body is linear.
+        """
+        from discopt._relax.affine_array import NotAffineError, affine_of
+        from discopt._relax.problem_classifier import _compute_var_offset
+
+        try:
+            aff = affine_of(expr, lambda v: _compute_var_offset(v, model), n, memo=affine_memo)
+        except NotAffineError:
+            return None
+        M = _sp.csr_matrix((aff.size, n)) if aff.M is None else _sp.csr_matrix(aff.M)
+        if not (np.all(np.isfinite(M.data)) and np.all(np.isfinite(aff.b))):
+            return None
+        return M, aff.b
 
     def _coeffs(expr, what: str, index: int | None):
         # The Python walker goes first, so every model it already handled keeps
@@ -248,7 +298,16 @@ def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel
         if res is None:
             res = arena.row(index)
         if res is not None:
-            return res
+            vec, off = res
+            # Sparsify per row: stacking dense rows first held an O(m*n) array at
+            # peak (gigabytes on a 10k x 10k MPS instance) for a matrix that is
+            # typically < 1% dense. The CSR result is identical.
+            vec = np.asarray(vec, dtype=np.float64).reshape(1, -1)
+            return (_sp.csr_matrix(vec) if _HAVE_SCIPY else vec), np.array([float(off)])
+        if _HAVE_SCIPY:
+            block = _affine_rows(expr)
+            if block is not None and (index is not None or block[1].size == 1):
+                return block
         where = what if index is None else f"{what} (model._constraints[{index}]: {expr!r:.80})"
         raise NotImplementedError(
             f"Decomposition v1 requires a linear {where}; could not extract its "
@@ -263,23 +322,19 @@ def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel
                 "Decomposition v1 supports only algebraic linear constraints "
                 f"(got {type(c).__name__})."
             )
-        vec, off = _coeffs(c.body, "constraint", src)
-        # Constraint is ``body <sense> 0`` with ``body = vec·x + off``, i.e.
-        # ``vec·x <sense> -off``. Keep one row with the original sense.
-        vec = np.asarray(vec, dtype=np.float64)
-        # Sparsify per row: stacking dense rows first held an O(m*n) array at
-        # peak (gigabytes on a 10k x 10k MPS instance) for a matrix that is
-        # typically < 1% dense. The CSR result is identical.
-        rows.append(_sp.csr_matrix(vec.reshape(1, -1)) if _HAVE_SCIPY else vec)
-        b_vals.append(-float(off))
-        senses.append(c.sense)
-        row_source.append(src)
+        block, off = _coeffs(c.body, "constraint", src)
+        # Constraint is ``body <sense> 0`` with ``body = M·x + off``, i.e.
+        # ``M·x <sense> -off``. Keep each row with the original sense.
+        rows.append(block)
+        b_vals.extend(-float(o) for o in off)
+        senses.extend([c.sense] * len(off))
+        row_source.extend([src] * len(off))
 
     if rows:
         if _HAVE_SCIPY:
             A: object = _sp.vstack(rows, format="csr")
         else:
-            A = np.array(rows, dtype=np.float64)
+            A = np.vstack(rows)
     else:
         A = _sp.csr_matrix((0, n)) if _HAVE_SCIPY else np.zeros((0, n))
     b = np.array(b_vals, dtype=np.float64) if b_vals else np.zeros(0)
@@ -291,8 +346,8 @@ def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel
         minimize = True
     else:
         oc = _coeffs(obj.expression, "objective", None)
-        c_vec = np.asarray(oc[0], dtype=np.float64)
-        c_off = float(oc[1])
+        c_vec = np.asarray(oc[0].toarray() if _HAVE_SCIPY else oc[0], dtype=np.float64).ravel()
+        c_off = float(oc[1][0])
         minimize = obj.sense == ObjectiveSense.MINIMIZE
     if not minimize:
         c_vec = -c_vec

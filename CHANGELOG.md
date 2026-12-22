@@ -10,8 +10,60 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Added
+
+- **Dantzig-Wolfe reformulation and branch-price-and-cut (#2793).**
+  `solve(decomposition="dantzig_wolfe", dantzig_wolfe_options=...)` splits a model at its
+  linking rows, prices the pieces and branches. Pieces may be linear or nonlinear; custom
+  pricing algorithms plug in, and a route-pricing one ships for vehicle routing. Every bound
+  is a safe Lagrangian bound. New tutorial `docs/notebooks/dantzig_wolfe.ipynb`, design note
+  `docs/design/dantzig-wolfe.md`. `decomposition="auto"` recommends it only with
+  `DISCOPT_DW_AUTO=1`.
+
 ### Fixed
 
+- **`discopt.np` products and reductions match numpy on matrices.** `vdot` and `inner`
+  were `a @ b`, `dot` was wrong on 3-D operands, and `mean`, `max`, `min`, `dot` and
+  `linalg.norm` treated any expression built over `A @ x` as a scalar. A model written
+  with one of them was silently a different model, and its wrong optimum was certified.
+- **`solve_benders` and `solve_lagrangian` accept array-valued linear rows** such as
+  `A @ x + B @ y >= b`, which were refused as nonlinear.
+- **Tree predictors keep every value of an integer input.** An integer equal to a split
+  threshold was infeasible, so an optimum there was missed. Splits over integer features
+  are now separated exactly (`integer_features`, set by `add_predictor`); continuous
+  features keep the `split_eps` band.
+- **`Model.if_else` works with `gdp_method="loa"`, `"gloa"` and `"ric"`**, which raised
+  `ValueError`.
+- **`complementarity(..., method="sos1")` reports `infeasible`** when an operand is
+  negative over its whole range, instead of raising `lb > ub`.
+- **Pyomo's `solve(load_solutions=False)` results load** with `model.solutions.load_from`,
+  duals and reduced costs included; it raised `AttributeError: _cuid`.
+- **A MILP search that ends without a proof reports `unknown`**, not `time_limit` when no
+  limit was reached.
+- **A convex QP whose rows pin the optimum onto a variable bound is certified.**
+- **Decompositions no longer drop rows added in bulk (#2793).** `solve_benders` ignored rows
+  from `add_linear_constraints()`, `from_mps()` and `from_lp()`, and certified 2.0 on a model
+  whose optimum is 11.0. Benders, Generalized Benders and Lagrangian now refuse such a model,
+  the advisor proposes no decomposition for it, and Dantzig-Wolfe reads the rows.
+- **The Rust MILP presolve no longer fixes away an optimum on badly scaled rows (#2793).**
+  Its dominated-column rule ignored a row whose coefficient for the moved variable was about
+  1e-9 of the row's largest, so it took the move to be unlimited. A 3-binary model with
+  optimum 0 was certified at 1.
+- **An optimum with an integer far from zero is certified again.** With an integer near
+  50000 and decimal coefficients, a row that holds in doubles missed by `2.5e-12` once the
+  solver shifted the variable to the origin, and the correct optimum came back as `feasible`
+  or without a point. A shifted row that narrowly misses is now judged on the row as
+  declared, including `add_linear_constraints` blocks.
+- **`gdp_method="hull"` no longer raises `TypeError`** on a fractional power whose base is
+  negative at the origin, such as `(3*x - 1.7)**0.5`.
+- **`gdp_method="loa"`, `"gloa"` and `"ric"` accept an array element as an indicator**
+  (`m.if_then(b[1], ...)`); they raised `AttributeError`, as did `repr` of one.
+- **Disjunctions accept every bounded elementwise function.** `tanh`, `atan`, `log10`,
+  `sigmoid`, `cosh`, `x**-2`, `2.0**x`, `max`, `min` and others were refused with "its
+  interval enclosure is unbounded".
+- **`solver="sgo"` returns values in the declared shape** (a scalar came back as `(1,)`) and
+  holds its incumbents to the model's own feasibility check, so a row with small terms no
+  longer ends in `error`.
 - **A certificate no longer survives a feasible point that refutes it.** When a verified
   point crossed the proved bound, or the result said `infeasible`, the contradiction was
   logged and the certificate kept. The certificate and bound are now withdrawn and the

@@ -8165,7 +8165,13 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
         return True
     if grad.size != n_check or scale.size != n_check or plain.size != n_check:
         return True
-    return bool(np.all(viol <= _feas_distance_cap(grad, scale, plain)))
+    refused = np.nonzero(~(viol <= _feas_distance_cap(grad, scale, plain)))[0]
+    if refused.size == 0:
+        return True
+    from discopt.validation.feasibility import recentred_rows_hold
+
+    # A recentred row's own rounding is no violation of the declared row.
+    return recentred_rows_hold(evaluator, x, refused, viol[refused], plain[refused])
 
 
 def _feas_improving_row_norms(evaluator, jac, x, cons, cl, cu, n_check):
@@ -21242,6 +21248,7 @@ def solve_model(
     lagrangian_bound: bool = False,
     lagrangian_frequency: int = 1,
     lagrangian_method: str = "subgradient",
+    dantzig_wolfe_options: Any = None,
     initial_point: Optional[np.ndarray] = None,
     warm_start: Optional[dict] = None,
     skip_convex_check: bool = False,
@@ -23647,7 +23654,8 @@ def solve_model(
 
     # --- Benders / Lagrangian decomposition: opt-in, structure-exploiting ---
     if decomposition is not None:
-        _warn_abs_gap_ignored(f"decomposition={decomposition!r}", abs_gap_tolerance)
+        if decomposition != "dantzig_wolfe":  # it honours the option
+            _warn_abs_gap_ignored(f"decomposition={decomposition!r}", abs_gap_tolerance)
         if decomposition == "benders":
             from discopt.decomposition.benders import solve_benders
 
@@ -23674,6 +23682,23 @@ def solve_model(
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
                 method=lagrangian_method,
+            )
+        if decomposition == "dantzig_wolfe":
+            from discopt.decomposition.dantzig_wolfe import solve_dantzig_wolfe
+
+            _declare_route(
+                "dantzig_wolfe: discopt branch-price-and-cut (decomposition='dantzig_wolfe')"
+            )
+            _dw_defaults: dict[str, Any] = dict(
+                time_limit=time_limit, gap_tolerance=gap_tolerance, max_nodes=max_nodes
+            )
+            if abs_gap_tolerance is not None:
+                _dw_defaults["abs_gap_tolerance"] = abs_gap_tolerance
+            return solve_dantzig_wolfe(
+                model,
+                structure=decomposition_structure,
+                config=dantzig_wolfe_options,
+                **_dw_defaults,
             )
         if decomposition == "auto":
             # Consult the advisor, log its reasoning, and dispatch its
@@ -23710,7 +23735,7 @@ def solve_model(
         elif decomposition not in ("benders", "lagrangian"):
             raise ValueError(
                 f"Unknown decomposition={decomposition!r}; choose 'benders', "
-                "'lagrangian', or 'auto'."
+                "'lagrangian', 'dantzig_wolfe', or 'auto'."
             )
 
     # --- Deprecated compatibility route: OA is a MINLP solver strategy, not a GDP method. ---
@@ -24733,6 +24758,7 @@ def solve_model(
                     lagrangian_bound=lagrangian_bound,
                     lagrangian_frequency=lagrangian_frequency,
                     lagrangian_method=lagrangian_method,
+                    dantzig_wolfe_options=dantzig_wolfe_options,
                     initial_point=initial_point,
                     warm_start=warm_start,
                     skip_convex_check=skip_convex_check,
@@ -45010,12 +45036,16 @@ def _project_onto_rows(
     when it does not leave every row -- equalities and inequalities alike -- at
     least as satisfied as ``x`` left it. So a returned point is never less
     feasible than ``x``.
+
+    Where the rows cannot be met over those columns, the columns resting on a bound
+    are allowed to move too: rows that pin a point onto a bound leave the backend a
+    hair inside it (``y = -1 + 6e-10`` for ``x + y == -1``, ``y - 0.55 x == -1``,
+    ``y >= -1``), and holding ``y`` there makes the system inconsistent.
     """
     m = int(A.shape[0])
     if m == 0:
         return None
     import scipy.sparse as _sps
-    from scipy.sparse.linalg import lsmr
 
     As = _sps.csr_matrix(A, dtype=np.float64)
     x = np.asarray(x, dtype=np.float64)
@@ -45043,9 +45073,37 @@ def _project_onto_rows(
     target = np.where(is_eq[rows] | (g0[rows] < cl[rows]), cl[rows], cu[rows])
     span = np.where(np.isfinite(ub - lb), ub - lb, np.inf)
     margin = 1e-9 * (1.0 + np.minimum(ax, span))
-    free = np.flatnonzero((x - lb > margin) & (ub - x > margin))
+    interior = np.flatnonzero((x - lb > margin) & (ub - x > margin))
+    movable = np.flatnonzero(ub > lb)
+
+    def attempt(free: np.ndarray) -> Optional[np.ndarray]:
+        return _row_repair_step(As, x, lb, ub, rows, target, noise, v0, free, residuals)
+
+    z = attempt(interior)
+    if z is None and movable.size > interior.size:
+        z = attempt(movable)
+    return z
+
+
+def _row_repair_step(
+    As,  # noqa: N803
+    x: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    rows: np.ndarray,
+    target: np.ndarray,
+    noise: np.ndarray,
+    v0: np.ndarray,
+    free: np.ndarray,
+    residuals: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]],
+) -> Optional[np.ndarray]:
+    """One minimum-norm step of :func:`_project_onto_rows` over the columns ``free``,
+    or ``None`` when its point fails that function's acceptance tests."""
+    from scipy.sparse.linalg import lsmr
+
     if free.size == 0:
         return None
+    ax = np.abs(x)
     AR = As[rows][:, free]  # noqa: N806
     z = x.copy()
     for _ in range(2):  # one refinement pass recovers the digits lsmr leaves
@@ -50342,15 +50400,21 @@ def _solve_milp_simplex(
             # frontier cap is a node budget; the clock or the #291 stall slice is
             # time; a deterministic work budget is an iteration budget. Only run 1
             # reaches here (run 2 needs an incumbent), so ``_last_stop`` is its stop.
-            # A stop with no budget name (an unresolved drain, a user stop) keeps the
-            # pre-#2239 status ``time_limit``; ``termination`` says what happened.
+            # A stop with no budget name (an unresolved drain, a user stop) is
+            # ``unknown``: ``time_limit`` sent the caller after a limit that never
+            # bound, and no larger one changes the answer.
             _ns_term = _MILP_STOP_TERMINATION.get(_last_stop[0] or "")
             return SolveResult(
-                status=_ns_term if _ns_term in _MILP_STOP_STATUSES else "time_limit",
+                status=_ns_term if _ns_term in _MILP_STOP_STATUSES else "unknown",
                 termination=_ns_term,
                 algorithm_route=(
-                    "native-milp: discopt monolithic Rust MILP engine (no incumbent; searched "
-                    "the whole budget, no Python MILP tree)"
+                    "native-milp: discopt monolithic Rust MILP engine (no incumbent; "
+                    + (
+                        "searched the whole budget"
+                        if _ns_term in _MILP_STOP_STATUSES
+                        else f"stopped before the budget: {_ns_term}"
+                    )
+                    + ", no Python MILP tree)"
                 ),
                 bound=_bv_ns,
                 wall_time=time.perf_counter() - t_start,

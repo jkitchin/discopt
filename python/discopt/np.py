@@ -150,16 +150,45 @@ if hasattr(_np, "pow"):  # numpy >= 2 alias
 __all__ += [*_UNARY, *_BINARY]
 
 
+def _shape(a: Any) -> tuple[int, ...]:
+    """The numpy shape of an operand.
+
+    Not ``getattr(a, "shape", ())``: an ``A @ x`` node, and everything built over
+    one, carries no ``shape``, and reading that as "scalar" returned ``A @ x``
+    itself from ``mean`` / ``max`` / ``min`` and turned ``dot`` into an elementwise
+    product. An expression whose shape cannot be determined is refused.
+    """
+    if not isinstance(a, _Expression):
+        return _np.shape(a)
+    from discopt._relax.scalarize import static_shape
+
+    shape = static_shape(a)
+    if shape is None:
+        raise TypeError(
+            f"discopt.np cannot determine the shape of {a!r:.120}, so it cannot tell a "
+            "reduction or product over it from the scalar case; build this expression "
+            "with discopt.modeling instead"
+        )
+    return shape
+
+
+def _entries(a: Any) -> _np.ndarray:
+    """*a* as an ndarray: an object array of scalar entries for an expression."""
+    if not isinstance(a, _Expression):
+        return _np.asarray(a)
+    shape = _shape(a)
+    out = _np.empty(shape, dtype=object)
+    if shape == ():
+        out[()] = a
+        return out
+    for i in _np.ndindex(*shape):
+        out[i] = a[i]
+    return out
+
+
 def _flat_terms(a: Any) -> list:
     """The scalar entries of a symbolic operand, flat, for a reduction."""
-    a = _as_operand(a)
-    if isinstance(a, _Expression):
-        shape = getattr(a, "shape", ())
-        if shape == ():
-            return [a]
-        idx = _np.ndindex(*shape)
-        return [a[i] for i in idx]
-    return list(_np.asarray(a, dtype=object).flat)
+    return list(_entries(_as_operand(a)).flat)
 
 
 def _no_axis(name: str, axis: Any, kwargs: dict) -> None:
@@ -222,11 +251,15 @@ amin = _reduce_max("amin", _dm.minimum, _np.min)
 
 
 def dot(a: Any, b: Any) -> Any:
-    """numpy.dot, or ``a @ b`` when an operand is symbolic."""
+    """numpy.dot: ``a @ b`` for the operands where the two agree (*b* at most 2-D, or
+    *a* 1-D), and the sum over *b*'s second-to-last axis otherwise."""
     if is_symbolic(a) or is_symbolic(b):
         a, b = _as_operand(a), _as_operand(b)
-        if _np.ndim(a) == 0 or _np.ndim(b) == 0:
+        sa, sb = _shape(a), _shape(b)
+        if sa == () or sb == ():
             return a * b
+        if len(sb) >= 3 and len(sa) >= 2:
+            return _contract_last(_entries(a), _np.moveaxis(_entries(b), -2, -1))
         return a @ b
     return _np.dot(a, b)
 
@@ -238,14 +271,52 @@ def matmul(a: Any, b: Any) -> Any:
     return _np.matmul(a, b)
 
 
+def _contract_last(a: _np.ndarray, b: _np.ndarray) -> _np.ndarray:
+    """Sum of products over the last axes of two entry arrays (numpy.inner's rule)."""
+    if a.shape[-1] != b.shape[-1]:
+        raise ValueError(f"shapes {a.shape} and {b.shape} not aligned on the summed axis")
+    k = a.shape[-1]
+    flat: _np.ndarray = a.reshape(-1, k) @ b.reshape(-1, k).T
+    out: _np.ndarray = flat.reshape(a.shape[:-1] + b.shape[:-1])
+    return out
+
+
 def inner(a: Any, b: Any) -> Any:
-    """numpy.inner for 1-D operands, or ``a @ b`` when an operand is symbolic."""
+    """numpy.inner: the sum of products over the *last* axis of each operand (not
+    ``a @ b``, which sums over *b*'s second-to-last)."""
     if is_symbolic(a) or is_symbolic(b):
-        return dot(a, b)
+        a, b = _as_operand(a), _as_operand(b)
+        sa, sb = _shape(a), _shape(b)
+        if sa == () or sb == ():
+            return a * b
+        if sa[-1] != sb[-1]:
+            raise ValueError(f"shapes {sa} and {sb} not aligned: {sa[-1]} != {sb[-1]}")
+        if len(sb) == 1:
+            return a @ b
+        if len(sa) == 1:
+            return b @ a
+        if len(sb) == 2 and not is_symbolic(b):
+            return a @ _np.asarray(b).T  # stays one array-valued expression
+        return _contract_last(_entries(a), _entries(b))
     return _np.inner(a, b)
 
 
-vdot = inner
+def vdot(a: Any, b: Any) -> Any:
+    """numpy.vdot: the sum of products of the flattened operands, a scalar."""
+    if is_symbolic(a) or is_symbolic(b):
+        a, b = _as_operand(a), _as_operand(b)
+        sa, sb = _shape(a), _shape(b)
+        if _np.prod(sa, dtype=int) != _np.prod(sb, dtype=int):
+            raise ValueError(f"cannot take vdot of shapes {sa} and {sb}: sizes differ")
+        if sa == sb == ():
+            return a * b
+        if len(sa) == len(sb) == 1:
+            return a @ b
+        ta, tb = _entries(a).ravel(), _entries(b).ravel()
+        return _dm.sum([p * q for p, q in zip(ta, tb)])
+    return _np.vdot(a, b)
+
+
 concatenate = functools.wraps(_np.concatenate)(
     lambda arrays, axis=0, **kw: (
         _dm.concatenate(arrays, axis=axis)
@@ -282,7 +353,7 @@ class _Linalg:
             )
         x = _as_operand(x)
         if isinstance(x, _Expression):
-            if len(getattr(x, "shape", ())) >= 2:
+            if len(_shape(x)) >= 2:
                 # numpy's default for a matrix is Frobenius, not dm.norm(X, 2)'s
                 # spectral norm (5.4772 vs 5.4650 on [[1, 2], [3, 4]]): spell it out.
                 if ord in (None, "fro"):

@@ -785,21 +785,17 @@ def _eval_power(expr: BinaryOp, left: Interval, right: Interval) -> Interval:
     return iv.exp(Interval.point(n) * iv.log(left))
 
 
-def _eval_function_call(
-    expr: FunctionCall, model: Optional[Model], box: dict, cache: dict
-) -> Interval:
-    if not expr.args:
-        return _no_rule((), f"function {expr.func_name!r} with no arguments")
-    args = [_eval(a, model, box, cache) for a in expr.args]
-
-    if expr.func_name == "max" and len(args) >= 2:
+def function_interval(name: str, args: list[Interval]) -> Optional[Interval]:
+    """Enclosure of an **elementwise** function over its argument intervals, or
+    ``None`` when ``name`` is not one of them (a reduction, a registered operator)."""
+    if name == "max" and len(args) >= 2:
         lo = args[0].lo
         hi = args[0].hi
         for a in args[1:]:
             lo = np.maximum(lo, a.lo)
             hi = np.maximum(hi, a.hi)
         return Interval(lo, hi)
-    if expr.func_name == "min" and len(args) >= 2:
+    if name == "min" and len(args) >= 2:
         lo = args[0].lo
         hi = args[0].hi
         for a in args[1:]:
@@ -807,10 +803,10 @@ def _eval_function_call(
             hi = np.minimum(hi, a.hi)
         return Interval(lo, hi)
 
-    if expr.func_name == "centropy" and len(args) == 2:
+    if name == "centropy" and len(args) == 2:
         return iv.centropy(args[0], args[1])
 
-    if expr.func_name == "atan2" and len(args) == 2:
+    if name == "atan2" and len(args) == 2:
         # atan2 maps EVERY argument pair into (-pi, pi], so this enclosure is
         # unconditionally sound and needs no sign analysis of the arguments.
         #
@@ -825,25 +821,9 @@ def _eval_function_call(
         shape = np.broadcast_shapes(args[0].lo.shape, args[1].lo.shape)
         return Interval(np.full(shape, -np.pi), np.full(shape, np.pi))
 
-    if expr.func_name.startswith("specnorm:"):
-        # #1903: the canonical spectral-norm node, one scalar argument per element.
-        m_str, n_str = expr.func_name[len("specnorm:") :].split("x")
-        shape2 = (int(m_str), int(n_str))
-        lo_m = np.array([float(np.asarray(a.lo).reshape(())) for a in args]).reshape(shape2)
-        hi_m = np.array([float(np.asarray(a.hi).reshape(())) for a in args]).reshape(shape2)
-        return _matrix_norm_interval("norm2", Interval(lo_m, hi_m))
-
     if len(args) != 1:
-        return _no_rule(
-            _broadcast_shape(*(a.lo.shape for a in args)), f"function {expr.func_name!r}"
-        )
-
+        return None
     arg = args[0]
-    name = expr.func_name
-    if name.startswith("norm"):
-        return _norm_interval(name, arg)
-    if name == "prod":
-        return _prod_interval(arg)
     if name == "exp":
         return iv.exp(arg)
     if name == "log":
@@ -901,6 +881,39 @@ def _eval_function_call(
         if np.any(np.isnan(arg.lo)) or np.any(np.isnan(arg.hi)):
             return _unbounded(arg.lo.shape)
         return Interval(np.sign(arg.lo).astype(np.float64), np.sign(arg.hi).astype(np.float64))
+    return None
+
+
+def _eval_function_call(
+    expr: FunctionCall, model: Optional[Model], box: dict, cache: dict
+) -> Interval:
+    if not expr.args:
+        return _no_rule((), f"function {expr.func_name!r} with no arguments")
+    args = [_eval(a, model, box, cache) for a in expr.args]
+
+    known = function_interval(expr.func_name, args)
+    if known is not None:
+        return known
+
+    if expr.func_name.startswith("specnorm:"):
+        # #1903: the canonical spectral-norm node, one scalar argument per element.
+        m_str, n_str = expr.func_name[len("specnorm:") :].split("x")
+        shape2 = (int(m_str), int(n_str))
+        lo_m = np.array([float(np.asarray(a.lo).reshape(())) for a in args]).reshape(shape2)
+        hi_m = np.array([float(np.asarray(a.hi).reshape(())) for a in args]).reshape(shape2)
+        return _matrix_norm_interval("norm2", Interval(lo_m, hi_m))
+
+    if len(args) != 1:
+        return _no_rule(
+            _broadcast_shape(*(a.lo.shape for a in args)), f"function {expr.func_name!r}"
+        )
+
+    arg = args[0]
+    name = expr.func_name
+    if name.startswith("norm"):
+        return _norm_interval(name, arg)
+    if name == "prod":
+        return _prod_interval(arg)
     # A registered domain operator (#1248 A). Its enclosure is, by definition,
     # the enclosure of its lowering — the expression the model actually carries —
     # so this is sound by construction and never looser than the term-by-term

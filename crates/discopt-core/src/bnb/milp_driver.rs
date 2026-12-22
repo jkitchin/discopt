@@ -5165,7 +5165,7 @@ fn dive_fixing_rate(
 /// 60 % of the binaries, and the second retry finds the optimum: the whole search is 1 node
 /// and 9.9 s against 31 nodes and 27 s. Where the integral share is the smaller one
 /// (edgecross20-040) nothing changes. Primal only: the rate decides when a dive stops and
-/// hands over its sub-MIP. Default ON (panel: performance-plan section 204); `=0` restores
+/// hands over its sub-MIP. Default ON (panel: performance-plan section 205); `=0` restores
 /// the integral share alone. Garbage is refused.
 fn rens_both_rates_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
