@@ -585,7 +585,8 @@ class _RunningError:
 def implied_box(evaluator: Any) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """The FBBT box of the evaluator's model, which holds every feasible point, or ``None``.
 
-    Computed once per evaluator and only when asked for, i.e. when a side is open.
+    Computed only when asked for, i.e. when a side is open, and again when the model's
+    bounds, parameters or rows have changed.
     """
     return _row_errors(_base_evaluator(evaluator)).implied()
 
@@ -623,20 +624,37 @@ class _RowErrors:
                 self.sources = src
         self._model = getattr(evaluator, "_model", None)
         self._n_rows = int(evaluator.n_constraints)
-        self._implied: Any = False  # not computed yet
+        self._implied: Any = None  # (key, box), see ``implied``
         self._majorants: dict[Optional[int], Optional[tuple[_Growth, np.ndarray]]] = {}
         self._running: dict[Optional[int], Optional[_RunningError]] = {}
 
     def implied(self) -> Optional[tuple[np.ndarray, np.ndarray]]:
-        if self._implied is False:
+        """The FBBT box for the model as it is now.
+
+        The evaluator outlives a solve: it is cached on the model's structure and reads
+        bounds and parameter values live. The box depends on both, so it is kept only
+        while they are unchanged; a stale one would cut off points a relaxed bound admits.
+        """
+        model = self._model
+        if model is None:
+            return None
+        n = sum(v.size for v in model._variables)
+        if n + self._n_rows > _IMPLIED_BOX_MAX_SIZE:
+            return None
+        key = (
+            tuple(
+                np.asarray(b, dtype=np.float64).tobytes()
+                for v in model._variables
+                for b in (v.lb, v.ub)
+            ),
+            tuple(np.asarray(q.value, dtype=np.float64).tobytes() for q in model._parameters),
+            tuple(id(c) for c in model._constraints),
+        )
+        if self._implied is None or self._implied[0] != key:
             from discopt.solver import _fbbt_implied_box
 
-            self._implied = None
-            if self._model is not None:
-                n = sum(v.size for v in self._model._variables)
-                if n + self._n_rows <= _IMPLIED_BOX_MAX_SIZE:
-                    self._implied = _fbbt_implied_box(self._model, n)
-        box: Optional[tuple[np.ndarray, np.ndarray]] = self._implied
+            self._implied = (key, _fbbt_implied_box(model, n))
+        box: Optional[tuple[np.ndarray, np.ndarray]] = self._implied[1]
         return box
 
     def expression(self, row: Optional[int]) -> Optional[Expression]:

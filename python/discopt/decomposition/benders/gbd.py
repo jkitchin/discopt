@@ -407,7 +407,10 @@ def solve_gbd(
 
     # A declared-open side is closed by the bound the rows imply, if any: every feasible
     # point is inside, and an unbounded master may have no optimum to report.
+    # The starting point, which has no objective, keeps the declared box: a side the rows
+    # imply is where a recourse tends to be infeasible, and there is no incumbent yet.
     master_bounds = [(float(bounder.lb[i]), float(bounder.ub[i])) for i in mcols]
+    declared_bounds = [(float(lb_all[i]), float(ub_all[i])) for i in mcols]
 
     # Accumulated cuts on (x, eta): coeff_x (n_master,), coeff_eta, rhs (<=).
     cut_x: list[np.ndarray] = []
@@ -435,7 +438,7 @@ def solve_gbd(
             rhs.append(np.array(cut_rhs))
         A_ub = np.vstack(rows) if rows else None
         b_ub = np.concatenate(rhs) if rhs else None
-        bounds = list(master_bounds)
+        bounds = list(master_bounds if with_eta else declared_bounds)
         integrality = np.zeros(ncol, dtype=np.int32)
         integrality[:n_master] = master_int.astype(np.int32)
         if with_eta:
@@ -747,6 +750,7 @@ def solve_gbd(
     # compensate. Used only to explain a non-certifying exit.
     degenerate_seen = False
     lshaped_added = 0
+    solver_stats: dict[str, float | str] | None = None
     visited: list[np.ndarray] = []
 
     rec = _recourse(x_hat)
@@ -811,10 +815,20 @@ def solve_gbd(
             visited.append(x_hat.copy())
         elif rec.kind == "infeas_certified":
             if not _add_nogood_cut(x_hat):
-                raise NotImplementedError(
-                    "GBD recourse certified infeasible at a non-binary first-stage "
-                    "point; no feasibility cut available (GBD v1)."
+                if incumbent_full is None:
+                    raise NotImplementedError(
+                        "GBD recourse certified infeasible at a non-binary first-stage "
+                        "point; no feasibility cut available (GBD v1)."
+                    )
+                # The master would propose this point again, so the search ends here. The
+                # incumbent stays feasible and every cut so far stays valid: return both.
+                logger.warning(
+                    "GBD recourse is certified infeasible at a non-binary first-stage "
+                    "point and GBD v1 has no cut to exclude it; stopping with the best "
+                    "point found."
                 )
+                solver_stats = {"gbd/uncut_infeasible_recourse": 1.0}
+                break
         else:  # "fail": do not exclude x̂; stop and report heuristically.
             logger.warning(
                 "GBD recourse solve failed at a master point without certifying "
@@ -917,6 +931,7 @@ def solve_gbd(
         wall_time=time.time() - t0,
         node_count=0,
         gap_certified=(status == "optimal" and is_convex),
+        solver_stats=solver_stats,
     )
 
 

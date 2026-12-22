@@ -255,3 +255,46 @@ def test_a_tangent_is_charged_over_the_distance_the_rows_allow():
     ev = make_evaluator(m)
     lb, ub = close_open_sides(ev, *ev.variable_bounds)
     assert (lb[0], ub[0]) == (0.0, 30.0)
+
+
+@pytest.mark.parametrize("change", ["bound", "parameter"])
+def test_a_re_solve_does_not_reuse_the_old_implied_box(change):
+    """The evaluator is cached across solves; the box it implied for ``z`` must not be."""
+    m = Model()
+    z = m.integer("z", lb=0, ub=1e20)
+    y = m.continuous("y", lb=0, ub=10 if change == "bound" else 200)
+    cap = m.parameter("cap", value=10.0)
+    m.minimize((z - 50) ** 2 + 0.1 * y)
+    m.subject_to(z - (y if change == "bound" else cap + 0 * y) <= 0)
+    first = gbd.solve_gbd(m)
+    assert first.objective == pytest.approx(1601 if change == "bound" else 1600, abs=1e-3)
+    if change == "bound":
+        y.ub = np.asarray(100.0)
+    else:
+        cap.value = 100.0
+    again = gbd.solve_gbd(m)
+    best = 5.0 if change == "bound" else 0.0
+    # z = 50 is feasible now, so a bound above its value is false.
+    assert again.bound is None or again.bound <= best + 1e-5
+    if again.gap_certified:
+        assert again.objective == pytest.approx(best, abs=1e-3)
+
+
+@pytest.mark.parametrize("lo, hi", [(0, 90), (-1e20, 1e20)])
+def test_infeasible_recourse_without_a_cut_keeps_the_incumbent(lo, hi):
+    """An integer first stage has no no-good cut; the point already found is returned,
+    whether its box was declared or implied by the rows."""
+    m = Model()
+    z = m.integer("z", lb=lo, ub=hi)
+    y = m.continuous("y", lb=-50, ub=50)
+    m.minimize(-0.1 * z + 0.7 * y + (y - 1) ** 2)
+    m.subject_to(0.3 * z - y <= 0)
+    m.subject_to(z + y <= 40)
+    m.subject_to(z - y >= -90)
+    r = gbd.solve_gbd(m, max_iterations=100)
+    assert r.x is not None and not r.gap_certified
+    assert r.solver_stats == {"gbd/uncut_infeasible_recourse": 1.0}
+    zv, yv = float(r.x["z"]), float(r.x["y"])
+    assert 0.3 * zv - yv <= 1e-6 and zv + yv <= 40 + 1e-6 and zv - yv >= -90 - 1e-6
+    # z = 0, y = 0.65 is feasible, so the bound may not exceed its value.
+    assert r.bound is None or r.bound <= 0.5775 + 1e-5
