@@ -635,20 +635,19 @@ class _RowErrors:
         bounds and parameter values live. The box depends on both, so it is kept only
         while they are unchanged; a stale one would cut off points a relaxed bound admits.
         """
+        from discopt._evaluator_cache import solution_state_fingerprint
+
         model = self._model
         if model is None:
             return None
         n = sum(v.size for v in model._variables)
         if n + self._n_rows > _IMPLIED_BOX_MAX_SIZE:
             return None
+        # The fingerprint pins the rows, so a new row cannot pass for a freed one by taking
+        # its address (#1329). It leaves out a row's sense, which is writable in place.
         key = (
-            tuple(
-                np.asarray(b, dtype=np.float64).tobytes()
-                for v in model._variables
-                for b in (v.lb, v.ub)
-            ),
-            tuple(np.asarray(q.value, dtype=np.float64).tobytes() for q in model._parameters),
-            tuple(id(c) for c in model._constraints),
+            solution_state_fingerprint(model),
+            tuple((c.sense, float(c.rhs)) for c in model._constraints),
         )
         if self._implied is None or self._implied[0] != key:
             from discopt.solver import _fbbt_implied_box

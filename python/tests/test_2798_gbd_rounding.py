@@ -298,3 +298,35 @@ def test_infeasible_recourse_without_a_cut_keeps_the_incumbent(lo, hi):
     assert 0.3 * zv - yv <= 1e-6 and zv + yv <= 40 + 1e-6 and zv - yv >= -90 - 1e-6
     # z = 0, y = 0.65 is feasible, so the bound may not exceed its value.
     assert r.bound is None or r.bound <= 0.5775 + 1e-5
+
+
+def test_the_implied_box_follows_a_row_changed_in_place_or_replaced():
+    from discopt._relax.tangent_rounding import implied_box
+
+    def model(ub):
+        m = Model()
+        z = m.continuous("z", lb=-1e20, ub=1e20)
+        m.minimize((z - 50) ** 2)
+        m.subject_to(z <= ub)
+        return m, z
+
+    m, _ = model(10)
+    assert implied_box(make_evaluator(m))[1][0] == pytest.approx(10)
+    m._constraints[0].sense = ">="
+    lo, hi = implied_box(make_evaluator(m))
+    assert lo[0] == pytest.approx(10) and hi[0] >= 1e19
+
+    # A row freed and replaced: the new one often lands on the old one's address.
+    reused = 0
+    for _ in range(200):
+        m, z = model(1000)
+        ev = make_evaluator(m)
+        m.subject_to(z <= 10)
+        old = id(m._constraints[-1])
+        assert implied_box(ev)[1][0] == pytest.approx(10)
+        m._constraints.pop()
+        m.subject_to(z <= 500)
+        reused += id(m._constraints[-1]) == old
+        assert implied_box(ev)[1][0] == pytest.approx(500)
+    # The key pins the old row, so its address cannot be taken while the box is cached.
+    assert reused == 0
