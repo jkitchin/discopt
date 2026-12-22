@@ -105,6 +105,23 @@ If no model is given, ask the user to paste their model code or provide a file p
   GBD) or `m.solve(decomposition="lagrangian")` for a dual bound. `m.solve(
   lagrangian_bound=True)` adds a per-node Lagrangian bound to ordinary B&B.
   Use `discopt.detect_decomposition(m)` to check whether structure is present.
+- **Many similar pieces under a few linking rows** (bins, rolls, machines, vehicles,
+  agents, plants sharing a resource), or a stalled gap caused by interchangeable copies:
+  try Dantzig-Wolfe branch-price-and-cut, `m.solve(decomposition="dantzig_wolfe")`.
+  - Preview the candidate splits first:
+    `from discopt.decomposition.dantzig_wolfe import detect_dw_structures`, then
+    `print(s.summary())` for each result. Override with `m.mark_coupling("row_name")`.
+  - The rows to mark are the *linking* rows (assign each item once, meet each demand).
+    Each remaining piece should be a hard integer or nonconvex problem on its own. If the
+    pieces are easy LPs (network flow, pick-one), the bound equals the LP bound and
+    nothing is gained: say so and do not recommend it.
+  - Coupling rows must be linear; blocks may be nonlinear.
+  - Vehicle routing: pass a `RouteOracle`
+    (`discopt.decomposition.dantzig_wolfe.routing`) in
+    `dantzig_wolfe_options={"oracles": [oracle]}`. Its data must match the model exactly;
+    tighter data gives a wrong bound that nothing can detect.
+  - Compare with the default solve under the same `time_limit` before recommending it. On
+    small models and lot sizing the default is usually faster.
 
 ### Redundant Constraints
 - Check for constraints implied by variable bounds

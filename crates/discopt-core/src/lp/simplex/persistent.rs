@@ -1,4 +1,5 @@
-//! An LP kept between solves that differ only in the objective (#2676).
+//! An LP kept between solves that differ only in the objective (#2676) or in columns
+//! added at the end (#2793, column generation's restricted master).
 //!
 //! The LP dive's OBBT (`discopt._lp_dive.obbt_round`) minimizes and maximizes hundreds
 //! of columns over one feasible set. Through the stateless entry
@@ -64,6 +65,16 @@ pub struct PersistentLp {
     general_solves: usize,
 }
 
+/// Why [`PersistentLp::add_cols`] refused the columns. Nothing was changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddColsError {
+    /// Lengths do not match, or a row index is out of range.
+    Shape,
+    /// A column (its position in the batch) has neither bound at zero, so it cannot
+    /// enter nonbasic without moving the basic variables.
+    NoZeroBound(usize),
+}
+
 /// Where the general route starts; see [`PersistentLp::solve_live`].
 enum Start {
     Kept,
@@ -99,6 +110,56 @@ impl PersistentLp {
             live_solves: 0,
             general_solves: 0,
         }
+    }
+
+    /// Append columns after the existing ones. Each enters nonbasic at a zero bound, so
+    /// the last optimal point stays feasible: the kept basis and its factorization carry
+    /// over and the next [`Self::solve`] (whose `c` covers the new columns too) is a warm
+    /// primal phase 2, as HiGHS's `addCols` gives. When the new entries make the matrix
+    /// ill-scaled for the first time, it is equilibrated and only the basis is kept.
+    pub fn add_cols(
+        &mut self,
+        more: &SparseCols,
+        l: &[f64],
+        u: &[f64],
+    ) -> Result<(), AddColsError> {
+        let k = more.ncols();
+        if l.len() != k || u.len() != k || more.raw().1.iter().any(|&i| i >= self.m) {
+            return Err(AddColsError::Shape);
+        }
+        let mut at = Vec::with_capacity(k);
+        for j in 0..k {
+            at.push(if l[j] == 0.0 && u[j] >= 0.0 {
+                AT_LOWER
+            } else if u[j] == 0.0 && l[j] <= 0.0 {
+                AT_UPPER
+            } else {
+                return Err(AddColsError::NoZeroBound(j));
+            });
+        }
+        let n0 = self.n;
+        let same_scale = self.prob.append_cols(more);
+        self.n += k;
+        self.l.extend_from_slice(l);
+        self.u.extend_from_slice(u);
+        if let Some(b) = &mut self.basis {
+            b.col_status.extend_from_slice(&at);
+        }
+        if !same_scale {
+            self.live = None;
+        } else if let Some(live) = &mut self.live {
+            let (ls, us) = self.prob.solve_bounds(&self.l, &self.u);
+            let a = self.prob.solve_matrix();
+            let (cp, ri, v) = a.raw();
+            let from = cp[n0];
+            let fresh = SparseCols::from_csc(
+                cp[n0..].iter().map(|p| p - from).collect(),
+                ri[from..].to_vec(),
+                v[from..].to_vec(),
+            );
+            live.append_cols(&fresh, &ls[n0..], &us[n0..], &at);
+        }
+        Ok(())
     }
 
     /// Start the next solve from `start` instead of the last optimal basis.
@@ -463,6 +524,154 @@ mod tests {
         let p = build(25, 40, |i| if i % 3 == 0 { 1e5 } else { 1e-2 });
         assert!(handle(&p).prob.scaling().is_some(), "the case must scale");
         sweep(&p, 40);
+    }
+
+    /// Column generation's use: columns arrive in batches between solves. Every solve
+    /// must equal a solve of the grown LP from scratch, and only the first may leave the
+    /// kept factorization.
+    fn grow(p: &Lp, ns: usize, first: usize, batch: usize, want_scaled: bool) {
+        let opts = SimplexOptions::default();
+        let (cp, ri, v) = p.a.raw();
+        let cols = |js: &[usize]| {
+            let (mut c, mut r, mut x) = (vec![0usize], Vec::new(), Vec::new());
+            for &j in js {
+                r.extend_from_slice(&ri[cp[j]..cp[j + 1]]);
+                x.extend_from_slice(&v[cp[j]..cp[j + 1]]);
+                c.push(r.len());
+            }
+            SparseCols::from_csc(c, r, x)
+        };
+        let at = |b: &[f64], js: &[usize]| js.iter().map(|&j| b[j]).collect::<Vec<_>>();
+        let cost: Vec<f64> = (0..p.n)
+            .map(|j| {
+                if j < ns {
+                    ((7 * j) % 11) as f64 - 7.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        // Logicals first, then `first` structurals; the rest arrive in batches.
+        let mut order: Vec<usize> = (ns..p.n).chain(0..first).collect();
+        let mut h = PersistentLp::new(
+            cols(&order),
+            p.m,
+            order.len(),
+            &p.b,
+            &at(&p.l, &order),
+            &at(&p.u, &order),
+        );
+        let (mut solves, mut improved, mut last) = (0, 0, f64::INFINITY);
+        let mut next = first;
+        loop {
+            let c = at(&cost, &order);
+            let got = h.solve(&c, &opts);
+            solves += 1;
+            let want = solve_lp_warm_csc(
+                cols(&order),
+                p.m,
+                order.len(),
+                &c,
+                &at(&p.l, &order),
+                &at(&p.u, &order),
+                &p.b,
+                None,
+                &opts,
+            );
+            assert_eq!(want.status, LpStatus::Optimal);
+            assert_eq!(got.status, LpStatus::Optimal, "{} columns", order.len());
+            assert!((got.obj - want.obj).abs() <= 1e-7 * (1.0 + want.obj.abs()));
+            assert_eq!(got.x.len(), order.len());
+            improved += usize::from(got.obj < last - 1e-9);
+            last = got.obj;
+            if next == ns {
+                break;
+            }
+            let more: Vec<usize> = (next..(next + batch).min(ns)).collect();
+            next += more.len();
+            h.add_cols(&cols(&more), &at(&p.l, &more), &at(&p.u, &more))
+                .unwrap();
+            order.extend(more);
+        }
+        assert_eq!(h.prob.scaling().is_some(), want_scaled);
+        let (live, general) = h.counts();
+        assert_eq!(live + general, solves);
+        assert!(improved >= 3, "the added columns must matter: {improved}");
+        assert!(general <= 2, "{general} of {solves} solves were not warm");
+    }
+
+    /// `x = 0` feasible, so the LP over any subset of the columns is feasible.
+    fn growable(rs: impl Fn(usize) -> f64) -> Lp {
+        let mut p = build(20, 60, &rs);
+        for i in 0..20 {
+            p.l[60 + i] = -4.0 * rs(i);
+            p.u[60 + i] = 5.0 * rs(i);
+        }
+        p
+    }
+
+    #[test]
+    fn added_columns_equal_a_solve_from_scratch_2793() {
+        grow(&growable(|_| 1.0), 60, 5, 6, false);
+    }
+
+    #[test]
+    fn added_columns_on_a_scaled_matrix_2793() {
+        grow(
+            &growable(|i| if i % 3 == 0 { 1e5 } else { 1e-2 }),
+            60,
+            20,
+            5,
+            true,
+        );
+    }
+
+    #[test]
+    fn a_column_that_makes_the_matrix_ill_scaled_2793() {
+        // max x0 + 2e9 x1 with x0 + 1e9 x1 <= 4: x1 = 4e-9, objective 8.
+        let a = SparseCols::from_csc(vec![0, 1, 2], vec![0, 0], vec![1.0, 1.0]);
+        let mut h = PersistentLp::new(a, 1, 2, &[4.0], &[0.0, 0.0], &[1e20, 3.0]);
+        let o = SimplexOptions::default();
+        assert!((h.solve(&[0.0, -1.0], &o).obj + 3.0).abs() < 1e-9);
+        let more = SparseCols::from_csc(vec![0, 1], vec![0], vec![1e9]);
+        h.add_cols(&more, &[0.0], &[1e20]).unwrap();
+        assert!(h.prob.scaling().is_some(), "the case must rescale");
+        let s = h.solve(&[0.0, -1.0, -2e9], &o);
+        assert_eq!(s.status, LpStatus::Optimal);
+        assert!((s.obj + 8.0).abs() < 1e-7, "{}", s.obj);
+    }
+
+    #[test]
+    fn columns_that_cannot_enter_at_zero_are_refused_2793() {
+        let p = build(5, 8, |_| 1.0);
+        let mut h = handle(&p);
+        let col = || SparseCols::from_csc(vec![0, 1], vec![0], vec![1.0]);
+        let inf = 1e20;
+        assert_eq!(
+            h.add_cols(&col(), &[-inf], &[inf]),
+            Err(AddColsError::NoZeroBound(0))
+        );
+        assert_eq!(
+            h.add_cols(&col(), &[1.0], &[2.0]),
+            Err(AddColsError::NoZeroBound(0))
+        );
+        let bad = SparseCols::from_csc(vec![0, 1], vec![5], vec![1.0]);
+        assert_eq!(h.add_cols(&bad, &[0.0], &[1.0]), Err(AddColsError::Shape));
+        assert_eq!(h.add_cols(&col(), &[], &[]), Err(AddColsError::Shape));
+        let c = vec![1.0; p.n];
+        assert_eq!(
+            h.solve(&c, &SimplexOptions::default()).status,
+            LpStatus::Optimal
+        );
+        // Nonbasic at the upper bound is the other way in.
+        h.add_cols(&col(), &[-inf], &[0.0]).unwrap();
+        let mut c = vec![1.0; p.n];
+        c.push(0.0);
+        assert_eq!(
+            h.solve(&c, &SimplexOptions::default()).status,
+            LpStatus::Optimal
+        );
+        assert_eq!(h.counts().1, 1);
     }
 
     #[test]
