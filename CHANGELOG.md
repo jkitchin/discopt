@@ -36,6 +36,22 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **`pounce-solver>=0.24` (core dependency and the `pounce` extra; was `>=0.23`).**
+  POUNCE 0.24.0 fixes wrong verdicts on its LP and QP routes:
+  - infeasible models were reported unbounded (pounce#1410) or optimal, when presolve
+    dropped a violated row;
+  - a `primal_infeasible` verdict could carry a Farkas ray that did not verify
+    (pounce#1411).
+
+  It also stops ending mixed-scale objectives at a saddle (pounce#1405), through a new
+  `hessian_diagonal_scaling` (default `auto`), and factors wide LPs and separable QPs
+  on the rows alone (pounce#1407). Its convexity test now judges each variable at its
+  own scale, so `solve_qp` refuses a Hessian with a tiny negative diagonal entry.
+  discopt already maps that refusal to `IndefiniteQPError`, and the QP then goes to
+  the NLP route. FERAL stays at 0.27.0. The breaking changes are in Rust APIs
+  (`QpOptions.kkt_col_elim`, an `FnMut` closure for `solve_with_presolve`) that
+  discopt does not use. The staged Pyodide wheel is POUNCE's own 0.24.0 build, from
+  the `v0.24.0` tag. The MIPcc27 image pins `pounce-solver==0.24.0`.
 - **The Rust MILP engine runs more of HiGHS's stack by default (#2674).** Twelve
   default-OFF ports graduated on one section 5 panel (performance-plan section 193):
   `DISCOPT_HIGHS_LP_OBJ_BOUND`, `DISCOPT_MILP_SYM_IMPLIED_INT`, `DISCOPT_MILP_ORBITOPE`,
