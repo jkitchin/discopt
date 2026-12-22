@@ -12,6 +12,23 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A nonconvex row with small coefficients is no longer called convex.** The
+  two-variable quadratic-over-affine recognizer compared a discriminant cubic in the
+  row's coefficients with `-1e-10`, so `1e-4*(x**2+x-1) <= 1e-4*(x+1)*y` passed as
+  convex and the convex route certified -1.0 on a model with a feasible point at -1.15.
+  The test is now exact rational arithmetic, and it reads the row's right-hand side.
+  The perspective-product recognizer likewise accepted a square's weight down to
+  `-1e-10`; it now needs a positive one.
+- **The exact row check of #2773 covers array rows and function calls.** It only judged
+  scalar rational rows, so the issue's own models still certified a false optimum with
+  `x` of shape `(2,)`, or with `sqrt(x)`, `sin(x)`, `expm1(x)` or `log(1 - x)`. Rows of
+  array bodies are now judged one by one and function calls through outward-rounded
+  enclosures, in the verifier and in the infeasibility proofs. In a model solved in shifted
+  coordinates (a variable with a large offset), the row judged is the declared one, not
+  its copy with a rounded constant, which withheld some valid certificates.
+- **A HiGHS "optimal" point holding NaN is treated as an engine error.** The nonconvex
+  pump fixed a binary at such a value and `Model.solve` raised
+  `ValueError: ... contains NaN`; it now falls back to the Rust engine.
 - **Recentring folds constants exactly (#2740).** A model with a variable far from the
   origin was rebuilt with constants rounded in binary64, which near `2**28` could move a
   row past its feasible point and certify `infeasible`. Folded numbers are now exact and
