@@ -732,6 +732,54 @@ const FEASTOL_SEPA: f64 = 1e-6;
 /// cap; neos-911970 unchanged (713,488 -> 715,507 iterations, 41.6 -> 40.5 s).
 ///
 /// Default OFF until its §5 panel; the row is in `docs/dev/flag-retirement-audit.md`.
+/// `DISCOPT_HIGHS_LP_LU_CARRY` (#2700, default OFF): the search's own LP solves (node
+/// LPs, their re-solves after separation, strong-branching probes) reuse the
+/// factorization the solve that returned their start basis ended on, when the start's
+/// basis matrix is exactly that one (`SimplexOptions::dual_lu_carry`). HiGHS's search
+/// runs on one persistent LP whose factor survives bound changes (`HEkk::updateStatus`,
+/// `kNewBounds`), so a child solved straight after its parent does not refactorize.
+/// The factorization rides on the returned basis (`Basis::dse`), as the DSE weights do
+/// (`DISCOPT_LP_DUAL_DSE_CARRY`), so a hit depends on the solve's own inputs alone.
+/// The LU it starts from carries the parent's product-form updates rather than a fresh
+/// factorization, so the pivot path can differ; verdicts, safe bounds and certificates
+/// are computed as before. Off until its MIPLIB-38 panel on this code (an earlier
+/// version, on a thread-scoped cache with the weights, measured geomean 0.972 against
+/// off, CI 0.937-1.007, before `main` carried the weights on the basis).
+pub(super) fn search_lu_carry_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(v) = FORCE_SEARCH_LU_CARRY.with(|c| c.get()) {
+        return v;
+    }
+    *ON.get_or_init(|| match std::env::var("DISCOPT_HIGHS_LP_LU_CARRY") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_LP_LU_CARRY={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test override for [`search_lu_carry_enabled`].
+    pub(crate) static FORCE_SEARCH_LU_CARRY: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The search's base simplex options: the driver's with the factorization carry
+/// ([`search_lu_carry_enabled`]) when it is on; `None` when they are the driver's.
+fn search_simplex_base(base: &SimplexOptions) -> Option<SimplexOptions> {
+    search_lu_carry_enabled().then(|| {
+        let mut o = base.clone();
+        o.dual_lu_carry = true;
+        o
+    })
+}
+
 pub(super) fn node_iter_limit_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_NODE_ITER_LIMIT") {
         Err(_) => false,
@@ -2652,10 +2700,11 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     /// [`node_iter_limit_enabled`]); a no-op when the flag is off.
     fn set_iteration_limit(&mut self, limit: usize) {
         if !self.lim.node_iter_limit {
-            self.node_simplex = None;
+            self.node_simplex = search_simplex_base(self.ctx.simplex);
             return;
         }
-        let mut o = self.ctx.simplex.clone();
+        let mut o =
+            search_simplex_base(self.ctx.simplex).unwrap_or_else(|| self.ctx.simplex.clone());
         o.max_iter = o.max_iter.min(limit);
         crate::profile::incr(crate::profile::Ctr::HighsMipSearchIterLimitSet);
         self.node_simplex = Some(o);
@@ -2715,6 +2764,13 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
 /// (4,416 / 3,613 / 2,050); with `DISCOPT_MILP_DIVE_BACKTRACK` also OFF the panel
 /// certifies 110/114 against 96/114 with both ON. Follow-up: #2454 (root-cause the
 /// interaction, then re-graduate).
+///
+/// Re-measured on `main` (2026-12-22, #2700; MIPLIB-38, 3 row orders x 38, Rust engine,
+/// 20 s, 456 solves over four arms, 0 incorrect): ON is harmful here, wall OFF/ON 0.923
+/// (bootstrap 95% CI 0.867-0.975, 77 timed rows), certified 101 OFF vs 102 ON (one
+/// mik-250-20-75-2 order). An earlier branch measured it neutral (0.999) with a
+/// strong-branching iterate restore keeping the extra probes cheap; `main` has no such
+/// restore. Stays OFF: what would change that is a cheaper strong-branching probe.
 fn dive_reliability_reset() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_DIVE_RELIABILITY_RESET.with(|f| f.get()) {
@@ -3960,7 +4016,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             selected_box: None,
             node_bases: std::collections::BTreeMap::new(),
             hsep: None,
-            node_simplex: None,
+            node_simplex: search_simplex_base(ctx.simplex),
             avg_root_iters: if lim.root_solves > 0 {
                 lim.iters_before as f64 / lim.root_solves as f64
             } else {

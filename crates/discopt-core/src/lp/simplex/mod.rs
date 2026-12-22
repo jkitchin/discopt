@@ -205,6 +205,11 @@ pub struct SimplexOptions {
     /// basis matrix is identical to this start's instead of recomputing them
     /// (`DISCOPT_LP_DUAL_DSE_CARRY`; see `dual::DseCarry`).
     pub dual_dse_carry: bool,
+    /// Carry the factorization (with its product-form updates) an optimal solve ended
+    /// on, on its returned basis, and reuse it when a start's basis matrix is exactly
+    /// that one instead of factorizing (HiGHS keeps its factor across bound changes).
+    /// Set by the MILP search (`DISCOPT_HIGHS_LP_LU_CARRY`); off by default.
+    pub dual_lu_carry: bool,
     /// Recompute `x_B` and the reduced costs exactly only at refactorizations (and the
     /// loop's other exact anchors), as HiGHS does at `reinvert`, instead of also every
     /// 32 pivots (`DISCOPT_LP_DUAL_REFRESH_AT_REFACTOR`, default ON; see
@@ -405,6 +410,7 @@ impl Default for SimplexOptions {
             dual_dse_devex_switch: dual::dual_dse_switch_enabled(),
             dual_dse_exact_start: dual::dual_dse_exact_start_enabled(),
             dual_dse_carry: dual::dual_dse_carry_enabled(),
+            dual_lu_carry: false,
             dual_refresh_at_refactor: dual::dual_refresh_at_refactor(),
             dual_stall_patience: dual::stall_patience_default(),
             dual_cost_perturb: dual::cost_perturb_default(),

@@ -838,17 +838,51 @@ impl DseCarry {
 
     /// The weights `gamma` (by slot) of `basis`, keyed by its matrix, to ride on the
     /// returned optimal basis.
+    #[cfg(test)]
     pub(super) fn store(
         sp: &SparseCols,
         basis: &[usize],
         gamma: &[f64],
     ) -> std::sync::Arc<DseWeights> {
-        let mut w: Vec<(usize, f64)> = basis.iter().copied().zip(gamma.iter().copied()).collect();
+        Self::store_with(sp, basis, Some(gamma), None)
+    }
+
+    /// As [`Self::store`], with the weights optional and the solve's final
+    /// factorization (`SimplexOptions::dual_lu_carry`) alongside; `None` when there
+    /// is neither.
+    pub(super) fn store_opt(
+        sp: &SparseCols,
+        basis: &[usize],
+        gamma: Option<&[f64]>,
+        lu: Option<(&FeralLU, usize)>,
+    ) -> Option<std::sync::Arc<DseWeights>> {
+        (gamma.is_some() || lu.is_some()).then(|| Self::store_with(sp, basis, gamma, lu))
+    }
+
+    fn store_with(
+        sp: &SparseCols,
+        basis: &[usize],
+        gamma: Option<&[f64]>,
+        lu: Option<(&FeralLU, usize)>,
+    ) -> std::sync::Arc<DseWeights> {
+        let mut w: Vec<(usize, f64)> = match gamma {
+            Some(g) => basis.iter().copied().zip(g.iter().copied()).collect(),
+            None => Vec::new(),
+        };
         w.sort_unstable_by_key(|e| e.0);
-        crate::profile::incr(crate::profile::Ctr::DualDseCarryStores);
+        if gamma.is_some() {
+            crate::profile::incr(crate::profile::Ctr::DualDseCarryStores);
+        }
+        let lu = lu.map(|(lu, updates)| crate::lp::basis::CarriedLu {
+            basis: basis.to_vec(),
+            bmat: basis_matrix_bits(sp, basis),
+            lu: lu.clone(),
+            updates,
+        });
         std::sync::Arc::new(DseWeights {
             key: Self::key(sp, basis),
             w,
+            lu,
         })
     }
 
@@ -868,7 +902,7 @@ impl DseCarry {
         basis: &[usize],
         gamma: &mut [f64],
     ) -> bool {
-        let Some(DseWeights { key: k, w }) = carry else {
+        let Some(DseWeights { key: k, w, .. }) = carry else {
             return false;
         };
         if *k != key || w.len() != basis.len() {
@@ -882,6 +916,53 @@ impl DseCarry {
         }
         true
     }
+}
+
+/// The basis matrix of `basis` on `sp`, entry for entry: per basic column (in slot
+/// order) its length, then `(row, value bits)` of each entry.
+fn basis_matrix_bits(sp: &SparseCols, basis: &[usize]) -> Vec<(usize, u64)> {
+    let mut out = Vec::new();
+    for &j in basis {
+        let (rows, vals) = sp.col(j);
+        out.push((rows.len(), 0));
+        out.extend(rows.iter().zip(vals).map(|(&r, v)| (r, v.to_bits())));
+    }
+    out
+}
+
+/// Whether `bmat` ([`basis_matrix_bits`]) is the basis matrix of `basis` on `sp`.
+fn basis_matrix_eq(bmat: &[(usize, u64)], sp: &SparseCols, basis: &[usize]) -> bool {
+    let mut it = bmat.iter();
+    for &j in basis {
+        let (rows, vals) = sp.col(j);
+        if it.next() != Some(&(rows.len(), 0)) {
+            return false;
+        }
+        for (&r, v) in rows.iter().zip(vals) {
+            if it.next() != Some(&(r, v.to_bits())) {
+                return false;
+            }
+        }
+    }
+    it.next().is_none()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Carried-factorization starts on this thread (a test proves its comparison used them).
+    pub(crate) static LU_CARRY_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The factorization `carry` holds when `basis` on `sp` is exactly its basis (the same
+/// columns in the same slots, the matrix entry for entry), with its update count.
+fn lu_carry_load(
+    carry: Option<&DseWeights>,
+    sp: &SparseCols,
+    basis: &[usize],
+) -> Option<(FeralLU, usize)> {
+    let e = carry?.lu.as_ref()?;
+    (e.basis.as_slice() == basis && basis_matrix_eq(&e.bmat, sp, basis))
+        .then(|| (e.lu.clone(), e.updates))
 }
 
 /// Whether the DSE-to-Devex switch is armed (`DISCOPT_LP_DUAL_DSE=choose`).
@@ -2776,6 +2857,10 @@ pub struct PreparedDual<'a> {
     c: &'a [f64],
     sp: &'a SparseCols,
     lu: FeralLU, // pristine factorization of `basis`
+    /// Product-form updates `lu` already carries (non-zero only for a factorization
+    /// carried on the start basis, `SimplexOptions::dual_lu_carry`): the loop's
+    /// refactorization count starts here.
+    lu_updates: usize,
     basis: Vec<usize>,
     slot_of: Vec<i64>,
     stat: Vec<i8>,
@@ -2850,6 +2935,7 @@ impl<'a> PreparedDual<'a> {
             c,
             sp: self.sp,
             lu,
+            lu_updates: self.lu_updates,
             basis: self.basis.clone(),
             slot_of: self.slot_of.clone(),
             stat,
@@ -2965,13 +3051,30 @@ impl<'a> PreparedDual<'a> {
             return Prep::Refused;
         }
 
-        let mut lu = node_feral_lu();
-        // Sparse basis columns straight from the CSC view — O(nnz) factorize, no
-        // dense m×m basis (discopt#268 / feral#87). Bit-identical to `col()`.
-        if lu.factorize_basis(m, sp, &basis).is_err() {
-            crate::profile::incr(crate::profile::Ctr::DualPrepRejectSingular);
-            return Prep::Refused; // singular warm basis → fall back to cold
-        }
+        // `SimplexOptions::dual_lu_carry`: the factorization the solve that returned this
+        // basis ended on, when this start's basis matrix is exactly that one.
+        let carried_lu = if opts.dual_lu_carry {
+            lu_carry_load(start.dse.as_deref(), sp, &basis)
+        } else {
+            None
+        };
+        let mut lu_updates = 0usize;
+        let mut lu = if let Some((lu, updates)) = carried_lu {
+            crate::profile::incr(crate::profile::Ctr::DualLuCarryHits);
+            #[cfg(test)]
+            LU_CARRY_HITS.with(|h| h.set(h.get() + 1));
+            lu_updates = updates;
+            lu
+        } else {
+            let mut lu = node_feral_lu();
+            // Sparse basis columns straight from the CSC view — O(nnz) factorize, no
+            // dense m×m basis (discopt#268 / feral#87). Bit-identical to `col()`.
+            if lu.factorize_basis(m, sp, &basis).is_err() {
+                crate::profile::incr(crate::profile::Ctr::DualPrepRejectSingular);
+                return Prep::Refused; // singular warm basis → fall back to cold
+            }
+            lu
+        };
 
         // Verify the starting basis is actually dual-feasible — the precondition
         // the dual simplex *maintains* but does not *establish*. With y = B⁻ᵀc_B
@@ -2990,6 +3093,7 @@ impl<'a> PreparedDual<'a> {
                     c,
                     sp,
                     lu,
+                    lu_updates,
                     basis,
                     slot_of,
                     stat: given,
@@ -3007,6 +3111,7 @@ impl<'a> PreparedDual<'a> {
             c,
             sp,
             lu,
+            lu_updates,
             basis,
             slot_of,
             stat,
@@ -3205,7 +3310,7 @@ impl<'a> PreparedDual<'a> {
         };
         let mut since_refresh = 0usize;
 
-        let mut updates = 0usize;
+        let mut updates = self.lu_updates;
         let refac_interval = refac_interval_default();
         let refac_clock = refac_synthetic_clock();
         // #2705: the synthetic ticks of this pivot's solves HiGHS charges to its
@@ -3629,8 +3734,13 @@ impl<'a> PreparedDual<'a> {
                                                 crate::profile::Ctr::DualCostPerturbCleanInLoop,
                                             );
                                             self.cleaned.set(true);
-                                            let carry_out = (use_dse && opts.dual_dse_carry)
-                                                .then(|| DseCarry::store(sp, &basis, &gamma));
+                                            let carry_out = DseCarry::store_opt(
+                                                sp,
+                                                &basis,
+                                                (use_dse && opts.dual_dse_carry)
+                                                    .then_some(&gamma[..]),
+                                                opts.dual_lu_carry.then_some((&lu, updates)),
+                                            );
                                             return Some(DseCarry::attach(
                                                 carry_out,
                                                 assemble(
@@ -3660,8 +3770,12 @@ impl<'a> PreparedDual<'a> {
                                 } else {
                                     Vec::new()
                                 };
-                                let carry_out = (use_dse && opts.dual_dse_carry)
-                                    .then(|| DseCarry::store(sp, &basis, &gamma));
+                                let carry_out = DseCarry::store_opt(
+                                    sp,
+                                    &basis,
+                                    (use_dse && opts.dual_dse_carry).then_some(&gamma[..]),
+                                    opts.dual_lu_carry.then_some((&lu, updates)),
+                                );
                                 return Some(DseCarry::attach(
                                     carry_out,
                                     assemble(

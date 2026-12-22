@@ -21774,6 +21774,109 @@ mod tests {
         assert_eq!(lim(1_234.56, 0.0, 0), 12_345);
     }
 
+    /// `DISCOPT_HIGHS_LP_LU_CARRY` (#2700): the search's LP solves reuse the factorization
+    /// carried on their start basis. Pricing and factorization only, so every MILP
+    /// certifies the same optimum with it on and off; and the carry rides on the basis,
+    /// so two runs with it on are identical.
+    #[test]
+    fn highs_search_lu_carry_keeps_optima_and_determinism_2700() {
+        let mut seed = 27001u64;
+        let mut rnd = |lo: i64, hi: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((seed >> 33) % ((hi - lo + 1) as u64)) as i64
+        };
+        let (mut compared, mut nodes) = (0usize, 0usize);
+        let lu0 = crate::lp::simplex::dual::LU_CARRY_HITS.with(|h| h.get());
+        for _ in 0..10 {
+            let ns = rnd(30, 60) as usize;
+            let m = rnd(15, 30) as usize;
+            let l = vec![0.0; ns];
+            let u: Vec<f64> = (0..ns).map(|_| rnd(1, 5) as f64).collect();
+            let c: Vec<f64> = (0..ns)
+                .map(|_| -(rnd(3, 19) as f64) - 0.5 * rnd(0, 1) as f64)
+                .collect();
+            let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ns];
+            let mut b = Vec::new();
+            for i in 0..m {
+                for col in cols.iter_mut() {
+                    if rnd(0, 7) == 0 {
+                        col.push((i, rnd(1, 9) as f64));
+                    }
+                }
+                b.push(rnd(10, 40) as f64);
+            }
+            let (mut cf, mut lf, mut uf) = (c.clone(), l.clone(), u.clone());
+            for i in 0..m {
+                cols.push(vec![(i, 1.0)]);
+                cf.push(0.0);
+                lf.push(0.0);
+                uf.push(INF);
+            }
+            let n = cols.len();
+            let mut cp = vec![0usize];
+            let (mut rix, mut rvx) = (Vec::new(), Vec::new());
+            for col in &cols {
+                for &(i, v) in col {
+                    rix.push(i);
+                    rvx.push(v);
+                }
+                cp.push(rix.len());
+            }
+            let csc = SparseCols::from_csc(cp, rix, rvx);
+            let mut o = opts(ns, (0..ns).collect());
+            o.max_nodes = 100_000;
+            let solve = |carry: bool| {
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(Some(true)));
+                super::highs_env::FORCE_SEARCH_LU_CARRY.with(|f| f.set(Some(carry)));
+                let r = solve_milp_node_search(
+                    csc.clone(),
+                    m,
+                    n,
+                    &cf,
+                    &lf,
+                    &uf,
+                    &b,
+                    0.0,
+                    &o,
+                    None,
+                    None,
+                    None,
+                );
+                super::highs_env::FORCE_SEARCH_LU_CARRY.with(|f| f.set(None));
+                FORCE_HIGHS_MIP_SEARCH.with(|f| f.set(None));
+                r
+            };
+            let off = solve(false);
+            let on = solve(true);
+            let again = solve(true);
+            assert_eq!(off.status, MilpStatus::Optimal);
+            assert_eq!(on.status, MilpStatus::Optimal);
+            assert!(
+                (off.obj - on.obj).abs() <= 1e-6 * (1.0 + off.obj.abs()),
+                "optimum {} with the carry off, {} on",
+                off.obj,
+                on.obj
+            );
+            assert_eq!(
+                on.obj.to_bits(),
+                again.obj.to_bits(),
+                "carry run not repeatable"
+            );
+            assert_eq!(on.nodes, again.nodes, "carry run not repeatable");
+            nodes += off.nodes;
+            compared += 1;
+        }
+        let lu = crate::lp::simplex::dual::LU_CARRY_HITS.with(|h| h.get()) - lu0;
+        eprintln!("compared {compared}: nodes {nodes}, carried-factorization starts {lu}");
+        assert_eq!(compared, 10);
+        assert!(
+            lu > 0,
+            "no solve took a carried factorization: the comparison is vacuous"
+        );
+    }
+
     /// The search starts its separators fresh, as HiGHS's does: `HighsMipWorker`
     /// separates the tree's nodes with its own `HighsSeparation`, so tableau
     /// `numCalls`/`numTries` restart at 0 and the path separator's generator at
