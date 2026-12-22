@@ -765,8 +765,9 @@ def weighted_tchebycheff(
 
     where ``z*`` is the ideal point (or user-supplied reference). The small
     positive ``rho`` restores strict Pareto-optimality of the returned
-    points. Unlike weighted sum, Tchebycheff is complete on **nonconvex**
-    fronts.
+    points, up to the solver's gap: a point dominated by less than that in
+    one objective can still be returned. Unlike weighted sum, Tchebycheff is
+    complete on **nonconvex** fronts.
 
     Supports ``total_time_limit`` (overall wall-clock budget; on expiry the
     sweep returns the partial front tagged ``"weighted_tchebycheff/truncated"``)

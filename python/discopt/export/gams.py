@@ -48,6 +48,23 @@ from discopt.modeling.core import (
     VarType,
 )
 
+#: The longest identifier GAMS accepts.
+_GAMS_NAME_LENGTH = 63
+#: Words GAMS does not accept as the name of a symbol (its reserved words, and the
+#: functions this writer and the reader use).
+_GAMS_RESERVED = frozenset(
+    """
+    abort acronym acronyms alias all and binary break card continue diag display do else elseif
+    endfor endif endloop endwhile eps eq equation equations execute execute_load execute_unload
+    file files for free ge gt if inf integer le loop lt maximizing minimizing model models na ne
+    negative no nonnegative not option options or ord parameter parameters positive procedure prod
+    puthd putpage puttl repeat sameas scalar scalars semicont semiint set sets smax smin solve sos1
+    sos2 sum system table tables then to undf until using variable variables while xor yes
+    abs arccos arcsin arctan ceil cos cosh errorf exp floor log log10 log2 max min mod normal power
+    round rpower sigmoid sign signpower sin sinh sqr sqrt tan tanh uniform
+    """.split()
+)
+
 
 def _starting_level(lb: float, ub: float) -> float:
     """A strictly-interior starting level for a GAMS variable.
@@ -247,10 +264,34 @@ class _GamsWriter:
         self._set_counter = 0
         # Map Variable -> (set_names, set_elements) for indexed variables
         self._var_sets: dict[str, list[tuple[str, list[str]]]] = {}
+        # GAMS names are case-insensitive and share one namespace, so every symbol
+        # is given a name here: ``x`` and ``X`` written as they stand are one symbol.
+        self._taken = {"obj_var", "obj_eq", *_GAMS_RESERVED}
+        self._gams_names = {v.name: self._new_name(v.name, "v") for v in model._variables}
+
+    def _new_name(self, name: str, letter: str) -> str:
+        """A legal GAMS identifier for *name* that no other symbol of the file has."""
+        base = re.sub(r"[^A-Za-z0-9_]", "_", name)
+        if not re.match(r"[A-Za-z]", base):
+            base = f"{letter}_{base}"
+        base = base[:_GAMS_NAME_LENGTH]
+        new, k = base, 1
+        while new.lower() in self._taken:
+            k += 1
+            tail = f"_{k}"
+            new = base[: _GAMS_NAME_LENGTH - len(tail)] + tail
+        self._taken.add(new.lower())
+        return new
+
+    def _gname(self, var: Variable) -> str:
+        return self._gams_names[var.name]
 
     def write(self) -> str:
         lines: list[str] = []
         lines.append(f"* GAMS export of discopt model: {self.model.name}")
+        for name, written in self._gams_names.items():
+            if name != written:
+                lines.append(f"* {written} is the model's variable {name!r}")
         lines.append("")
 
         # Generate sets from variable shapes
@@ -283,7 +324,7 @@ class _GamsWriter:
                     elems = [str(k + 1) for k in range(dim_size)]
                 else:
                     self._set_counter += 1
-                    set_name = f"s{self._set_counter}"
+                    set_name = self._new_name(f"s{self._set_counter}", "s")
                     elems = [str(k + 1) for k in range(dim_size)]
                     dim_sets[dim_size] = set_name
                     elem_str = ", ".join(elems)
@@ -332,9 +373,9 @@ class _GamsWriter:
             for var in vars_list:
                 if var.name in self._var_sets:
                     dom = ", ".join(s[0] for s in self._var_sets[var.name])
-                    names.append(f"{var.name}({dom})")
+                    names.append(f"{self._gname(var)}({dom})")
                 else:
-                    names.append(var.name)
+                    names.append(self._gname(var))
             if names:
                 lines.extend(_declaration(type_kw[gtype], names))
 
@@ -364,13 +405,13 @@ class _GamsWriter:
                 lb_val = float(np.ravel(lb_arr)[0])
                 ub_val = float(np.ravel(ub_arr)[0])
                 if not bound_is_open(lb_val):
-                    lines.append(f"{var.name}.lo = {lb_val};")
+                    lines.append(f"{self._gname(var)}.lo = {lb_val};")
                 if not bound_is_open(ub_val):
-                    lines.append(f"{var.name}.up = {ub_val};")
+                    lines.append(f"{self._gname(var)}.up = {ub_val};")
                 given = self._initial_point.get((var.name, 0))
                 lvl = float(given) if given is not None else _starting_level(lb_val, ub_val)
                 if lvl != 0.0 or given is not None:
-                    lines.append(f"{var.name}.l = {lvl!r};")
+                    lines.append(f"{self._gname(var)}.l = {lvl!r};")
             else:
                 # X-2 (#413) / EX-4: an array-variable block is NOT a scalar.
                 # The previous code only emitted a bound when it was UNIFORM
@@ -394,9 +435,11 @@ class _GamsWriter:
             if given is None:
                 continue
             if var.name in self._var_sets:
-                lines.append(f"{var.name}.l({self._element_label(var, k)}) = {float(given)!r};")
+                lines.append(
+                    f"{self._gname(var)}.l({self._element_label(var, k)}) = {float(given)!r};"
+                )
             else:
-                lines.append(f"{var.name}.l = {float(given)!r};")
+                lines.append(f"{self._gname(var)}.l = {float(given)!r};")
 
     def _element_label(self, var: Variable, k: int) -> str:
         """1-based, quoted GAMS label(s) for flat element ``k`` of ``var``.
@@ -426,7 +469,9 @@ class _GamsWriter:
         if np.all(flat == flat[0]):
             val = float(flat[0])
             if not bound_is_open(val):
-                target = f"{var.name}.{kind}({dom})" if has_dom else f"{var.name}.{kind}"
+                target = (
+                    f"{self._gname(var)}.{kind}({dom})" if has_dom else f"{self._gname(var)}.{kind}"
+                )
                 lines.append(f"{target} = {val};")
             return
 
@@ -439,9 +484,9 @@ class _GamsWriter:
             if bound_is_open(val):
                 continue
             if has_dom:
-                lines.append(f"{var.name}.{kind}({self._element_label(var, k)}) = {val};")
+                lines.append(f"{self._gname(var)}.{kind}({self._element_label(var, k)}) = {val};")
             else:
-                lines.append(f"{var.name}.{kind} = {val};")
+                lines.append(f"{self._gname(var)}.{kind} = {val};")
 
     def _write_equations(self, lines: list[str]):
         """Write equation declarations and definitions."""
@@ -499,6 +544,9 @@ class _GamsWriter:
             eq_names.append(nm)
         for j, brow in enumerate(builder_rows):
             eq_names.append(self._sanitize_eq_name(brow.name) or f"blk{j + 1}")
+        eq_names = ["obj_eq", *(self._new_name(nm, "e") for nm in eq_names[1:])]
+        row_names = eq_names[1 : 1 + len(rows)]
+        builder_names = eq_names[1 + len(rows) :]
         lines.extend(_declaration("Equations", eq_names))
         lines.append("")
 
@@ -524,7 +572,7 @@ class _GamsWriter:
 
         # Constraint equations
         gams_sense = {"<=": "=l=", ">=": "=g=", "==": "=e="}
-        for name, body, sense, rhs in rows:
+        for name, (_, body, sense, rhs) in zip(row_names, rows):
             op = gams_sense.get(sense)
             if op is not None:
                 lines.append(f"{name}.. {self._expr_to_gams(body)} {op} {rhs};")
@@ -533,7 +581,7 @@ class _GamsWriter:
         # element references (matching the GAMS index convention above).
         gams_op = {"<=": "=l=", ">=": "=g=", "==": "=e="}
         for j, brow in enumerate(builder_rows):
-            name = self._sanitize_eq_name(brow.name) or f"blk{j + 1}"
+            name = builder_names[j]
             lhs = self._builder_row_lhs(brow.terms)
             lines.append(f"{name}.. {lhs} {gams_op[brow.sense]} {self._fmt_num(brow.rhs)};")
 
@@ -580,10 +628,10 @@ class _GamsWriter:
             if offset <= gidx < offset + n:
                 local = gidx - offset
                 if var.shape == () or var.shape == (1,):
-                    return var.name
+                    return self._gname(var)
                 idx = np.unravel_index(local, var.shape)
                 idx_str = ", ".join(f"'{i + 1}'" for i in idx)
-                return f"{var.name}({idx_str})"
+                return f"{self._gname(var)}({idx_str})"
             offset += n
         raise ValueError(f"Flat variable index {gidx} out of range for GAMS export.")
 
@@ -615,11 +663,11 @@ class _GamsWriter:
         parts: list[str] = []
         for var, local, coeff in terms:
             if var.shape == () or var.shape == (1,):
-                ref = var.name
+                ref = self._gname(var)
             else:
                 idx = np.unravel_index(local, var.shape)
                 idx_str = ", ".join(f"'{i + 1}'" for i in idx)
-                ref = f"{var.name}({idx_str})"
+                ref = f"{self._gname(var)}({idx_str})"
             sign = "+" if coeff >= 0 else "-"
             mag = abs(coeff)
             term = ref if mag == 1.0 else f"{self._fmt_num(mag)}*{ref}"
@@ -675,7 +723,7 @@ class _GamsWriter:
             )
         sense = "minimizing" if is_min else "maximizing"
 
-        mname = self._sanitize_model_name(self.model.name)
+        mname = self._new_name(self._sanitize_model_name(self.model.name), "m")
         lines.append(f"Model {mname} / all /;")
         lines.append(f"Solve {mname} using {mtype} {sense} obj_var;")
 
@@ -828,7 +876,7 @@ class _GamsWriter:
             return self._num_to_gams(self._parameter_element(expr, None))
 
         if isinstance(expr, Variable):
-            return expr.name
+            return self._gname(expr)
 
         if isinstance(expr, IndexExpression) and isinstance(expr.base, Parameter):
             return self._num_to_gams(self._parameter_element(expr.base, expr.index))

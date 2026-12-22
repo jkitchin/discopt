@@ -473,12 +473,7 @@ class MOLBuilder:
         bc_val = bc.eval(t) if not callable(bc.value) else bc.value(t)
         if bc.type == "dirichlet":
             return bc_val
-        # Neumann: bc_val = du/dn = outward normal derivative at the left
-        # boundary. The outward normal points in -z, so du/dz|_boundary = -bc_val.
-        # First-order Taylor from the first interior point u[0] (at z0 + dz):
-        #   u(z0) ≈ u[0] - dz * (du/dz) = u[0] - dz * (-bc_val) = u[0] + dz * bc_val
-        # Symmetric with the right boundary (_get_right_value, also `+`). (C1)
-        return u[0] + dz * bc_val
+        return self._neumann_boundary_value(u, 0, 1, bc_val, dz)
 
     def _get_right_value(self, fv: FieldVar, t, k: int, n: int, u, dz: float):
         """Get the field value to the right of interior point k.
@@ -493,6 +488,18 @@ class MOLBuilder:
         bc_val = bc.eval(t) if not callable(bc.value) else bc.value(t)
         if bc.type == "dirichlet":
             return bc_val
-        # Neumann: du/dz = bc_val at right boundary (outward normal)
-        # Ghost point: u_ghost = u[n-1] + dz * bc_val
-        return u[n - 1] + dz * bc_val
+        return self._neumann_boundary_value(u, n - 1, n - 2, bc_val, dz)
+
+    @staticmethod
+    def _neumann_boundary_value(u, near: int, far: int, outward: float, dz: float):
+        """Boundary value from the outward normal derivative *outward*.
+
+        The one-sided second-order difference over the boundary and the two
+        interior points next to it, ``(3*u_b - 4*u_near + u_far) / (2*dz) = outward``.
+        It is the same on both sides because the derivative is the outward one (C1).
+        The two-point form ``u_near + dz*outward`` made every Neumann problem first
+        order in ``dz``; it is left only for a grid of one interior point.
+        """
+        if near == far or far < 0 or far >= len(u):
+            return u[near] + dz * outward
+        return (4.0 * u[near] - u[far] + 2.0 * dz * outward) / 3.0

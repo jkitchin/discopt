@@ -274,3 +274,18 @@ def test_trf_refuses_model_solve_options():
 def test_unknown_method_is_refused():
     with pytest.raises(ValueError, match="method must be one of"):
         estimate_parameters(Decay(), DATA, method="lm")
+
+
+@pytest.mark.parametrize("method", ["nlp", "trf"])
+def test_array_valued_response_is_refused_before_the_solve(method):
+    """``method="nlp"`` built an array objective and died in the solver with a ``TypeError``."""
+
+    class ArrayResponse(Experiment):
+        def create_model(self, **kwargs):
+            m = dm.Model()
+            k = m.continuous("k", lb=0.0, ub=5.0)
+            t = np.array([1.0, 2.0, 3.0])
+            return ExperimentModel(m, {"k": k}, {}, {"y": k * t}, {"y": 0.1})
+
+    with pytest.raises(ValueError, match=r"needs scalar responses; 'y' has shape \(3,\)"):
+        estimate_parameters(ArrayResponse(), {"y": np.array([1.0, 2.0, 3.0])}, method=method)
