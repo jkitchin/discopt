@@ -26382,3 +26382,23 @@ Measured on `477a706` in 30 s solves, interleaved, load 0.7-1.3: with
 off. The three ON solves ended at 31.6, 30.8 and 31.8 s (OFF: 30.1-30.3 s); the point
 came at about 18.7 s, so the overrun is after the phase. Its cause was not measured here
 (section 192.13 records the same overrun on other instances).
+
+**The bundled section 5 panel (#2770's five flags together).** Measured on `138ac78`,
+`flag_onoff_corpus_panel.py` with all five of `DISCOPT_HEUR_FIRST_UC_LP_RERUN`,
+`DISCOPT_UNDERCOVER_FAST_COVER`, `DISCOPT_HEUR_FIRST_PRESTART_RERUN`,
+`DISCOPT_LP_PUMP_GROWING_CAP` and `DISCOPT_ROUNDING_INCUMBENT_POOL` ON against all OFF:
+the 107 instances of the in-repo corpus and #2492's set, 30 s, 2 reps (OFF/ON order
+alternating), 2 jobs, a solve started only below load 4.5 (two solves alone reach 3-4.5 on
+4 vCPUs). It fails both bars, so no flag graduates on it.
+
+- *Bar 1.* Certification lost ON on gastrans582_cool12_95, _mild10_95 and _warm31 (each
+  certified in 1 of 2 OFF runs, at 22-28 s, and 0 of 2 ON). Incumbents failing the panel's
+  absolute 1e-5 check ON: gams02 (an equality row by 0.002, objective about 1e8) and
+  nd_netgen-2000-3-4-b-a-ns_7 (up to 0.0094; this is the point `UC_LP_RERUN` gains, and
+  `verify_point` accepts it). nd_netgen-2000-2-5-a-a-ns_7 fails the same check in both
+  arms (a row by 2128), so that one is not the flags'.
+- *Bar 2.* Instances with a point in more runs ON: sjup2 (0 -> 2 of 2), nd_netgen-2000-3-4
+  (0 -> 2), waterno2_18 (1 -> 2), bchoco08 (0 -> 1). Fewer: heatexch_gen3 (2 -> 0),
+  waterno2_24 (2 -> 0), the three gastrans582 (1 -> 0), nd_netgen-3000-1-1 (1 -> 0). On the
+  55 instances certified in both arms with a wall over 1 s, ON/OFF wall geomean 1.015
+  (sd of the log 0.075).
