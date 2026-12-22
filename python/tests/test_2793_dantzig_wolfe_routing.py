@@ -9,7 +9,12 @@ import pytest
 from _dw_models import routing
 from discopt._rust import price_routes_py
 from discopt.decomposition import solve_dantzig_wolfe
-from discopt.decomposition.dantzig_wolfe import PricingContradiction
+from discopt.decomposition.dantzig_wolfe import (
+    PricingContradiction,
+    PricingRequest,
+    build_reformulation,
+    read_rows,
+)
 
 
 def _brute(n, cost, time, dem, cap, op, cl, conflicts, cuts):
@@ -100,3 +105,50 @@ def test_oracle_data_that_disagrees_with_the_model_raises():
     oracle.capacity = 1e6  # the model's vehicles are smaller
     with pytest.raises(PricingContradiction):
         solve_dantzig_wolfe(m, oracles=[oracle], time_limit=10)
+
+
+def test_a_block_without_all_usable_arcs_is_declined():
+    """With flow rows in the border a block is not a set of tours. Pricing it as one made
+    Solomon C101 (15 customers, optimum 141.6) come back certified infeasible."""
+    m, oracle = routing(1, n=7)
+    rows = read_rows(m)
+    visits = [i for i, r in enumerate(rows.rows) if rows.row_name(i).startswith("visit")]
+    flows = [i for i in range(len(rows.rows)) if rows.row_name(i).startswith("f")]
+    declined = accepted = 0
+    for border in (visits, visits + flows):
+        ref = build_reformulation(rows, border)
+        for g, cls in enumerate(ref.classes):
+            blk = cls.block
+            req = PricingRequest(g, blk, rows, np.zeros(blk.n), blk.lb, blk.ub, np.inf)
+            ok = oracle.supports(req)
+            has = set(blk.cols.tolist())
+            free = [c for k in range(3) for c in oracle.arcs[k].ravel() if rows.ub[c] > 0]
+            vehicles = [k for k in range(3) if has & set(oracle.arcs[k].ravel().tolist())]
+            whole = all(
+                c in has for k in vehicles for c in oracle.arcs[k].ravel() if rows.ub[c] > 0
+            )
+            assert free and ok == (whole and bool(vehicles))
+            declined += not ok
+            accepted += ok
+    assert declined and accepted
+
+
+@pytest.mark.parametrize("aggregate", [True, False])
+def test_a_border_that_splits_the_tours_keeps_the_optimum(aggregate):
+    """The user's border puts flow rows in the master: no oracle, still the right answer."""
+    want = routing(1, n=6, K=2, windows=True)[0].solve(time_limit=60)
+    m, oracle = routing(1, n=6, K=2, windows=True)
+    for c in m._constraints:
+        if c.name and c.name.startswith(("visit", "f0_1", "f1_1")):
+            m.mark_coupling(c.name)
+    res = solve_dantzig_wolfe(m, time_limit=30, oracles=[oracle], aggregate_identical=aggregate)
+    assert res.status == want.status and res.gap_certified
+    assert res.objective == pytest.approx(want.objective, abs=1e-5)
+
+
+def test_limited_memory_cuts_without_aggregation():
+    m, oracle = routing(5, n=12, K=4)
+    res = solve_dantzig_wolfe(
+        m, time_limit=60, oracles=[oracle], rank1_cuts=True, aggregate_identical=False
+    )
+    assert res.gap_certified and res.objective == pytest.approx(568.0)

@@ -31,7 +31,7 @@ import logging
 import re
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations
 from typing import Iterable, Sequence
 
@@ -53,6 +53,8 @@ class DWStructure:
     score: float
     detector: str
     block_sizes: tuple[int, ...] = ()
+    #: Proposed by a detector, not given by the user.
+    detected: bool = False
 
     def summary(self) -> str:
         """One-line summary."""
@@ -488,7 +490,7 @@ def resolve_coupling(
             "Mark them with model.mark_coupling(...), pass a .dec file, or use Model.solve()."
         )
     logger.info("Dantzig-Wolfe structure: %s", found[0].summary())
-    return found[0]
+    return replace(found[0], detected=True)
 
 
 __all__ = [

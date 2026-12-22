@@ -7,8 +7,10 @@ from the depot, :class:`RouteOracle` prices the block by labelling
 rank-1 cuts, and is exact unless it hits its label or time limit.
 
 The solver treats it like any user oracle: every route is checked against the rows the
-model declares for the block, so a mismatch between the oracle's data and the model raises
-instead of producing a wrong answer.
+model declares for the block, so a route the model forbids raises. The converse cannot be
+checked: data *tighter* than the model (a smaller capacity, an earlier due date) hides
+routes and makes bounds wrong. The oracle declines a block that
+lacks a usable arc, or whose own rows do not make its arcs one tour from the depot.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import math
 from typing import Any, Sequence
 
 import numpy as np
+import scipy.sparse as sp
 
 from discopt.decomposition.dantzig_wolfe.columns import Column, RankOneCut
 from discopt.decomposition.dantzig_wolfe.pricing import PricingRequest, PricingResult
@@ -81,14 +84,14 @@ class RouteOracle:
 
     # ── reading the block ─────────────────────────────────────
 
-    def _map(self, blk: Block) -> dict[str, Any] | None:
+    def _map(self, blk: Block, model_ub: np.ndarray) -> dict[str, Any] | None:
         hit = self._maps.get(id(blk))
         if hit is None or hit[0] is not blk:
-            hit = (blk, self._read(blk))
+            hit = (blk, self._read(blk, model_ub))
             self._maps[id(blk)] = hit
         return hit[1]
 
-    def _read(self, blk: Block) -> dict[str, Any] | None:
+    def _read(self, blk: Block, model_ub: np.ndarray) -> dict[str, Any] | None:
         local = {int(j): t for t, j in enumerate(blk.cols)}
         for k in range(self.arcs.shape[0]):
             flat = self.arcs[k]
@@ -96,11 +99,18 @@ class RouteOracle:
             if not np.any(arc >= 0):
                 continue
             np.fill_diagonal(arc, -1)
-            # An arc outside the block (fixed, or in no row) stays at -1: no route here
-            # can use it.
+            # Every arc that can be used must be in the block. If one is not, some of the
+            # tour's rows are coupling rows: the block is then not a set of depot-to-depot
+            # tours, and pricing it as one would "prove" bounds that are false (#2793:
+            # Solomon C101 was certified infeasible this way).
+            free = (flat >= 0) & ~np.eye(self.n, dtype=bool) & (arc < 0)
+            if np.any(model_ub[flat[free]] > 0.0):
+                return None
             tail, head = np.full(blk.n, -1), np.full(blk.n, -1)
             i, j = np.nonzero(arc >= 0)
             tail[arc[i, j]], head[arc[i, j]] = i, j
+            if not _is_tour(blk, tail, head, self.n):
+                return None
             # Coupling rows that count the visits to one customer.
             customer: dict[int, int] = {}
             C = blk.coupling
@@ -131,7 +141,7 @@ class RouteOracle:
 
     def supports(self, request: PricingRequest) -> bool:
         """This vehicle's block, costs on arcs only, no forced arcs or forced pairs."""
-        m = self._map(request.block)
+        m = self._map(request.block, request.rows.ub)
         if m is None:
             return False
         off = m["tail"] < 0
@@ -155,7 +165,7 @@ class RouteOracle:
         """Label; heuristic dominance unless ``request.exact``."""
         from discopt._rust import price_routes_py
 
-        m = self._map(request.block)
+        m = self._map(request.block, request.rows.ub)
         assert m is not None
         n, arc = self.n, m["arc"]
         cost = np.full((n, n), np.inf)
@@ -243,16 +253,24 @@ class RouteOracle:
 
     def limit_memory(self, cut: RankOneCut, columns: Sequence[Column]) -> RankOneCut | None:
         """The cut with the smallest memory that keeps its coefficient on ``columns``."""
-        maps = {}
+        # Per block class: the classes differ in column order. A later block of the same
+        # index belongs to a newer reformulation and replaces the earlier one.
+        maps: dict[int, dict[str, Any]] = {}
         for blk, m in self._maps.values():
             if m is not None and all(r in m["customer"] for r in cut.rows):
                 maps[blk.index] = m
         if not maps:
             return None
-        m = next(iter(maps.values()))
-        num = {m["customer"][r]: k for r, k in zip(cut.rows, cut.num)}
-        memory = set(num)
+
+        def multipliers(m) -> dict[int, int]:
+            return {m["customer"][r]: k for r, k in zip(cut.rows, cut.num)}
+
+        memory = set(multipliers(next(iter(maps.values()))))
         for p in columns:
+            if p.cls not in maps:
+                continue
+            m = maps[p.cls]
+            num = multipliers(m)
             total, span = 0, set()
             for v in self.route(m, p.x):
                 if v in num:
@@ -266,6 +284,10 @@ class RouteOracle:
                     span.add(v)
 
         def value(c: RankOneCut, col: Column) -> float:
+            if col.cls not in maps:
+                return cut.value(col)  # full memory: at least as large, still valid
+            m = maps[col.cls]
+            num = multipliers(m)
             total, coef = 0, 0
             for v in self.route(m, col.x):
                 if c.memory is not None and v not in c.memory:
@@ -278,6 +300,45 @@ class RouteOracle:
             return float(coef)
 
         return RankOneCut(cut.rows, cut.num, cut.den, cut.rhs, frozenset(memory), value)
+
+
+def _is_tour(blk: Block, tail: np.ndarray, head: np.ndarray, n: int) -> bool:
+    """Whether the block's own rows make its arcs one tour from the depot: flow balance at
+    every node (a combination of its equality rows) and at most one departure.
+
+    Without them the block has points that are not routes; other pricers may generate
+    those, and the oracle's bound would not hold for them.
+    """
+    A = sp.csr_matrix(blk.A)
+    eq = np.array([s == "==" for s in blk.sense], dtype=bool) & (np.asarray(blk.b) == 0.0)
+    want = np.zeros((n, blk.n))
+    on = np.flatnonzero(tail >= 0)
+    want[head[on], on] += 1.0
+    want[tail[on], on] -= 1.0
+    # Arcs fixed at zero carry no flow, so their coefficients do not matter.
+    live = (blk.ub > 0.0) | (blk.lb < 0.0)
+    E = A[eq][:, live].toarray()
+    F = want[:, live]
+    if E.shape[0] == 0:
+        return False
+    y = np.linalg.lstsq(E.T, F.T, rcond=None)[0]
+    if float(np.max(np.abs(E.T @ y - F.T), initial=0.0)) > 1e-7:
+        return False
+    out, back = (tail == 0) & live, (head == 0) & live
+    for i in range(A.shape[0]):
+        if blk.sense[i] == ">=" or blk.b[i] > 1.0:
+            continue
+        row = np.zeros(blk.n)
+        row[A.indices[A.indptr[i] : A.indptr[i + 1]]] = A.data[A.indptr[i] : A.indptr[i + 1]]
+        row[~live] = 0.0
+        # Nonnegative terms adding to at most 1, each departure (or return) counting fully.
+        if (
+            np.all(row >= 0.0)
+            and np.all(blk.lb[row > 0.0] >= 0.0)
+            and (np.all(row[out] >= 1.0) or np.all(row[back] >= 1.0))
+        ):
+            return True
+    return False
 
 
 def flat_columns(variable) -> np.ndarray:

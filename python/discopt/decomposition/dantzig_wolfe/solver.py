@@ -50,7 +50,7 @@ from discopt.decomposition.dantzig_wolfe.cuts import (
     packing_rows,
     separate_rank1,
 )
-from discopt.decomposition.dantzig_wolfe.detect import resolve_coupling
+from discopt.decomposition.dantzig_wolfe.detect import detect_dw_structures, resolve_coupling
 from discopt.decomposition.dantzig_wolfe.master import MasterSolution, RestrictedMaster
 from discopt.decomposition.dantzig_wolfe.pricing import (
     Pricer,
@@ -1036,6 +1036,17 @@ class BranchPriceAndCut:
         )
 
 
+def _oracle_fits(ref: Reformulation, oracles) -> bool:
+    """Whether a custom oracle can price some block class at the root."""
+    for g, cls in enumerate(ref.classes):
+        blk = cls.block
+        d = np.where(np.diff(blk.coupling.tocsc().indptr) > 0, 1.0, 0.0)
+        req = PricingRequest(g, blk, ref.rows, d, blk.lb, blk.ub, math.inf)
+        if any(o.supports(req) for o in oracles):
+            return True
+    return False
+
+
 def solve_dantzig_wolfe(
     model: Model,
     *,
@@ -1074,6 +1085,20 @@ def solve_dantzig_wolfe(
             time_limit=min(10.0, 0.2 * cfg.time_limit),
         )
         ref = build_reformulation(rows, dw.coupling_rows, aggregate=cfg.aggregate_identical)
+        if cfg.oracles and dw.detected and not _oracle_fits(ref, cfg.oracles):
+            # A custom oracle knows its blocks: prefer a structure it can price.
+            for other in detect_dw_structures(rows, time_limit=2.0, partitioning=False):
+                alt = build_reformulation(
+                    rows, other.coupling_rows, aggregate=cfg.aggregate_identical
+                )
+                if _oracle_fits(alt, cfg.oracles):
+                    dw, ref = other, alt
+                    break
+            else:
+                logger.warning(
+                    "no detected structure has blocks the custom pricing oracle(s) support; "
+                    "mark the coupling rows with model.mark_coupling(...)"
+                )
     except InfeasibleRow as err:
         logger.info("infeasible: constant row %s", err)
         return SolveResult(
