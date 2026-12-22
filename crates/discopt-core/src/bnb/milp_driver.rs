@@ -33,6 +33,7 @@ use crate::lp::cover::separate_cover_csc;
 use crate::lp::crossover::LpView;
 use crate::lp::cut_select::select_cuts;
 use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
+use crate::lp::roundoff::{finite_reach, NEGLIGIBLE};
 use crate::lp::simplex::linsolve::{FeralLU, LinearSolver};
 use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::scaling::MAX_LINE_RANGE;
@@ -8648,6 +8649,8 @@ fn solve_presolved(
         let mut it = keep.iter();
         p.row_shift.retain(|_| *it.next().unwrap());
         let mut it = keep.iter();
+        p.row_shift_lo.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
         p.row_rewritten.retain(|_| *it.next().unwrap());
         let mut it = keep.iter();
         p.row_scale.retain(|_| *it.next().unwrap());
@@ -8685,7 +8688,7 @@ fn solve_presolved(
             if i < m {
                 // `Presolved::row_scale`: `scaleMIP` scaled the reduced row, sides
                 // included, by a power of 2 (exact).
-                p.row_scale[r2] * (b[i] - p.row_shift[r2])
+                p.row_scale[r2] * ((b[i] - p.row_shift[r2]) - p.row_shift_lo[r2])
             } else {
                 0.0
             }
@@ -17133,6 +17136,10 @@ fn substitute_slacks_to_structural(
     let head = ns.min(cut.coeffs.len());
     coeffs[..head].copy_from_slice(&cut.coeffs[..head]);
     let mut rhs = cut.rhs;
+    // Magnitude of everything the substitution sums, over the box, and the number of
+    // sums: the rounding it can commit (see the relaxation after the loop).
+    let reach = |k: usize| finite_reach(l[k], u[k]).unwrap_or(0.0);
+    let (mut mag, mut n_sub) = (cut.rhs.abs(), 0usize);
     for j in ns..cut.coeffs.len() {
         let a = cut.coeffs[j];
         if a == 0.0 {
@@ -17145,6 +17152,8 @@ fn substitute_slacks_to_structural(
         if j < n_base && j < l.len() && j < u.len() && l[j] == u[j] && l[j].is_finite() {
             crate::profile::incr(crate::profile::Ctr::SubstFixedSlack);
             rhs -= a * l[j];
+            mag += (a * l[j]).abs();
+            n_sub += 1;
             continue;
         }
         if j < n_base {
@@ -17168,8 +17177,11 @@ fn substitute_slacks_to_structural(
             let f = a / alpha;
             for k in base.ptr[r]..base.ptr[r + 1] {
                 coeffs[base.idx[k]] -= f * base.val[k];
+                mag += (f * base.val[k]).abs() * reach(base.idx[k]);
             }
             rhs -= f * base.rhs[r];
+            mag += (f * base.rhs[r]).abs();
+            n_sub += 1;
         } else {
             // A prior cut, already structural by induction: this pass runs on every
             // cut before it is appended, so `prior` never carries slack references.
@@ -17178,10 +17190,29 @@ fn substitute_slacks_to_structural(
                 return None;
             };
             let w = ns.min(c_i.coeffs.len());
-            for (dst, src) in coeffs.iter_mut().zip(c_i.coeffs.iter()).take(w) {
-                *dst += a * src;
+            for (k, (dst, src)) in coeffs.iter_mut().zip(c_i.coeffs.iter()).take(w).enumerate() {
+                if *src != 0.0 {
+                    *dst += a * src;
+                    mag += (a * src).abs() * reach(k);
+                }
             }
             rhs += a * c_i.rhs;
+            mag += (a * c_i.rhs).abs();
+            n_sub += 1;
+        }
+    }
+    // The rewrite is exact only in exact arithmetic. With row entries near `1e10` its
+    // sums cancel and leave an error of `1e-6`, enough for the cut to exclude a feasible
+    // point; relax the right-hand side by the bound on it once it is not negligible.
+    if n_sub > 0 {
+        for (k, &v) in cut.coeffs.iter().take(head).enumerate() {
+            if v != 0.0 {
+                mag += v.abs() * reach(k);
+            }
+        }
+        let err = f64::EPSILON * (n_sub + 2) as f64 * mag;
+        if err > NEGLIGIBLE {
+            rhs -= err;
         }
     }
     if !rhs.is_finite() {

@@ -35,6 +35,9 @@ _F0_LO, _F0_HI = 1e-4, 1 - 1e-4
 _VIOL = 1e-5
 _MAX_COEF = 1e7
 _INT_BOUND_TOL = 1e-6
+#: Absolute rounding error (or snapping) of a row below which it is left uncharged.
+_NEGLIGIBLE = 1e-10
+_EPS = float(np.finfo(np.float64).eps)
 
 
 def _snap(v: np.ndarray) -> np.ndarray:
@@ -56,11 +59,20 @@ def _cmir_row(a, b, xstar, lb, ub, is_int) -> Optional[tuple[np.ndarray, float, 
     ``separate_cmir`` runs the Rust translation of this function,
     ``discopt._rust.cmir_rows_py`` (``crates/discopt-core/src/lp/cmir_row.rs``, #2303),
     which returns the same bits. This one is the reference it is tested against
-    (``test_2303_cmir_rust_parity.py``): change both together."""
-    a = _snap(np.asarray(a, dtype=np.float64))
-    nz = np.abs(a) > 0.0
+    (``test_2303_cmir_rust_parity.py``): change both together.
+
+    Whatever is rounded is charged to the right-hand side, and MIR of a row with a
+    larger right-hand side is valid for the row itself. Two things need it once a
+    column reaches ``1e10``: snapping a coefficient by ``1e-9`` moves the row by 10, and
+    the sum of shifts is off by ``1e-6``, which the division by ``1 - f0`` magnifies."""
+    raw = np.asarray(a, dtype=np.float64)
     has_lb = np.isfinite(lb)
     has_ub = np.isfinite(ub)
+    # Snapping has a finite charge only on a column bounded on both sides; any other
+    # keeps its coefficient as it is.
+    boxed = has_lb & has_ub
+    a = np.where(boxed, _snap(raw), raw)
+    nz = np.abs(a) > 0.0
     if np.any(nz & ~has_lb & ~has_ub):
         return None
     # complement variables sitting nearer their upper bound -> y_j = u_j - x_j >= 0,
@@ -72,6 +84,15 @@ def _cmir_row(a, b, xstar, lb, ub, is_int) -> Optional[tuple[np.ndarray, float, 
     lbz = np.where(has_lb, lb, 0.0)  # read only where ``~comp & nz`` (finite there)
     ubz = np.where(has_ub, ub, 0.0)  # read only where ``comp`` (finite there)
     atil = np.where(comp, -a, a)
+    reach = np.maximum(np.abs(np.where(has_lb, lb, 0.0)), np.abs(np.where(has_ub, ub, 0.0)))
+    snapped = np.abs(a - raw)
+    n_ops = float(np.count_nonzero(nz) + 2)
+    slip = float(np.sum(snapped * reach)) + 4.0 * _EPS * n_ops * (
+        abs(b) + float(np.sum(np.abs(a) * reach))
+    )
+    if slip > _NEGLIGIBLE:
+        b = b + slip
+    width = np.where(boxed, ubz - lbz, 0.0)
     btil = float(b - np.sum(np.where(comp, a * ubz, np.where(nz, a * lbz, 0.0))))
     ystar = np.where(comp, ubz - xstar, np.where(nz, xstar - lbz, 0.0))
 
@@ -83,8 +104,15 @@ def _cmir_row(a, b, xstar, lb, ub, is_int) -> Optional[tuple[np.ndarray, float, 
     for d in deltas:
         if d < _SNAP:
             continue
-        ar = _snap(atil / d)
+        ratio = atil / d
+        ar = np.where(boxed, _snap(ratio), ratio)
         br = btil / d
+        # A coefficient snapped UP strengthens the row: charge it over the column's
+        # width. (Down is a relaxation, the distances ``y`` being nonnegative.)
+        up = ar - ratio
+        lift = float(np.sum(np.where(up > 0.0, up * width, 0.0)))
+        if lift > _NEGLIGIBLE:
+            br = br + lift
         f0 = br - floor(br)
         if f0 < _F0_LO or f0 > _F0_HI:
             continue
@@ -117,6 +145,9 @@ def _cmir_row(a, b, xstar, lb, ub, is_int) -> Optional[tuple[np.ndarray, float, 
     crhs = rhs - const
     # margin so floating-point error can't cut a feasible integer point
     margin = 1e-7 * (1.0 + float(np.abs(cx).sum()))
+    slip = 4.0 * _EPS * n_ops * (abs(rhs) + float(np.sum(np.abs(gamma) * reach)))
+    if slip > _NEGLIGIBLE:
+        margin = margin + slip
     return cx, crhs + margin, viol
 
 

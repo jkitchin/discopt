@@ -484,8 +484,16 @@ class _RootLP:
         # The linear rows as one C-ordered dense block: ``a_lin @ xa`` is then the
         # same product, on the same values, as the former ``ja[lin_rows] @ xa``.
         a_lin = ja_csr[lin_idx].toarray() if sparse_jac is not None else ja[lin_idx]
+        # A linear row's constant is its value at the origin. Recovering it as
+        # ``g(xa) - a . xa`` loses it to cancellation: with entries near 1e10 a side of
+        # 3.00001 came back 3.0000098, tighter than the row (same defect as #2697).
         const = np.zeros(m)
-        const[lin_idx] = g0[lin_idx] - a_lin @ xa
+        if lin_idx.size:
+            with np.errstate(all="ignore"):
+                g_origin = np.asarray(evaluator.evaluate_constraints(np.zeros(self.n)), float)
+            at_origin = g_origin[lin_idx]
+            ok = np.isfinite(at_origin)
+            const[lin_idx] = np.where(ok, at_origin, g0[lin_idx] - a_lin @ xa)
 
         a_le, b_le, a_eq, b_eq = [], [], [], []
         for k, i in enumerate(lin_idx):
@@ -527,6 +535,7 @@ class _RootLP:
                     if abs(aj) <= 1e-9:
                         continue
                     rest = 0.0
+                    mag = abs(b)
                     ok = True
                     for k in nz:
                         if k == j:
@@ -537,9 +546,13 @@ class _RootLP:
                             ok = False
                             break
                         rest += ak * v
+                        mag += abs(ak * v)
                     if not ok:
                         continue
-                    bound = (b - rest) / aj
+                    # Outward by the rounding of the sum once it can matter: an integer
+                    # column's bound is rounded from it below.
+                    slip = np.finfo(float).eps * (nz.size + 2) * mag
+                    bound = (b - rest + (slip if slip > 1e-10 else 0.0)) / aj
                     if aj > 0:
                         if bound < ub[j] - 1e-9:
                             ub[j] = bound
@@ -576,6 +589,7 @@ class _RootLP:
         Jacobian to read one row (#2709).
         """
         from discopt._relax.cutting_planes import anchor_outside_proof_region, jacobian_row_reader
+        from discopt._relax.sound_tangent import tangent_rhs
 
         if anchor_outside_proof_region(self.ev, x):
             # #2388 (PR #2390 review): no tangent outside the region the row's
@@ -592,9 +606,9 @@ class _RootLP:
             return None
         s = self.senses[row_idx]
         if s == "<=":
-            return np.asarray(jrow, float).copy(), float(jrow @ x - g)
+            return np.asarray(jrow, float).copy(), tangent_rhs(jrow, g, x, s, self.ev, row_idx)
         if s == ">=":
-            return -np.asarray(jrow, float), float(-(jrow @ x) + g)
+            return -np.asarray(jrow, float), -tangent_rhs(jrow, g, x, s, self.ev, row_idx)
         return None  # nonlinear equality: model would not be convex-certified
 
     def nonlinear_violations(self, x, g_all=None):
@@ -1085,11 +1099,21 @@ def _separate_gmi_rust(h: _RustRootBasis, x, a_all, b_all, max_cuts):
         return []
     coeffs, rhs_all = np.asarray(out[0], float), np.asarray(out[1], float)
     n = h.n
+    reach_x = np.maximum(np.abs(np.asarray(h.lo[:n], float)), np.abs(np.asarray(h.hi[:n], float)))
+    reach_x = np.where(reach_x < 1e19, reach_x, 0.0)
     cuts = []
     for k in range(coeffs.shape[0]):
         c_x, c_s = coeffs[k, :n], coeffs[k, n:]
         alpha = -(c_x - c_s @ h.a_le)
         rhs = -(float(rhs_all[k]) - float(c_s @ h.b_le))
+        # The substitution cancels like any other sum: relax the rhs by the bound on its
+        # rounding over the box once that can matter. (An unbounded column has no finite
+        # charge; its coefficient is kept as computed.)
+        mag = (np.abs(c_x) + np.abs(c_s) @ np.abs(h.a_le)) @ reach_x
+        mag += abs(float(rhs_all[k])) + float(np.abs(c_s) @ np.abs(h.b_le))
+        slip = np.finfo(float).eps * (np.count_nonzero(c_s) + 2) * float(mag)
+        if slip > 1e-10:
+            rhs += slip
         # Substituting the slacks back (``c_s A_le``) cancels: entries that are zero in
         # exact arithmetic come back at round-off size next to O(1) ones, and the
         # dynamism filter below then rejects a good cut (measured on the #1617 GDP-hull

@@ -33,6 +33,7 @@ use crate::lp::crossover::LpView;
 use crate::lp::cut_select::select_cuts;
 use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
 use crate::lp::mir::separate_mir;
+use crate::lp::roundoff::{finite_reach, two_prod, two_sum, NEGLIGIBLE};
 use crate::lp::simplex::refine::ns_safe_bound_csc;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
@@ -389,21 +390,6 @@ impl ConvexRow {
         }
         Some(LinCut { cols, coeffs, rhs })
     }
-}
-
-/// `(p, e)` with `p = fl(a·b)` and `a·b = p + e` exactly (FMA).
-#[inline]
-fn two_prod(a: f64, b: f64) -> (f64, f64) {
-    let p = a * b;
-    (p, a.mul_add(b, -p))
-}
-
-/// `(s, e)` with `s = fl(a+b)` and `a+b = s + e` exactly (Knuth TwoSum).
-#[inline]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let bb = s - a;
-    (s, (a - (s - bb)) + (b - bb))
 }
 
 /// The intercept `h(ŝ) = f(a*) − ŝ·a*` of the supporting line of slope `ŝ` to
@@ -916,7 +902,7 @@ impl ConvexKernelSpec {
             }
             let mut added_cuts = 0usize;
             for gc in &selected {
-                if let Some(lin) = substitute_slacks(gc, &rows, self.n) {
+                if let Some(lin) = substitute_slacks(gc, &rows, self.n, lo, hi) {
                     rows.push(AsmRow {
                         cols: lin.cols,
                         coeffs: lin.coeffs,
@@ -983,7 +969,18 @@ fn extend_basis(mut basis: Basis, n_total: usize) -> Basis {
 /// row is empty or non-finite. Sound: `s_r = b_r − A_r·x` is an identity on the
 /// feasible region, so the substituted structural cut holds for every
 /// integer-feasible `x` the original cut was valid for.
-fn substitute_slacks(gc: &GomoryCut, rows: &[AsmRow], n_struct: usize) -> Option<LinRow> {
+///
+/// `lo`/`hi` is the structural box the cut is used in. The substitution cancels: with
+/// row entries near `1e10` the coefficients and the right-hand side round by `1e-6` of
+/// the cut's own scale, which excluded a feasible point. Once that error can exceed
+/// [`NEGLIGIBLE`] over the box, the right-hand side is relaxed by its bound.
+fn substitute_slacks(
+    gc: &GomoryCut,
+    rows: &[AsmRow],
+    n_struct: usize,
+    lo: &[f64],
+    hi: &[f64],
+) -> Option<LinRow> {
     use std::collections::BTreeMap;
     let mut acc: BTreeMap<usize, f64> = BTreeMap::new();
     // Structural part (≥ form).
@@ -993,6 +990,8 @@ fn substitute_slacks(gc: &GomoryCut, rows: &[AsmRow], n_struct: usize) -> Option
         }
     }
     let mut rhs_ge = gc.rhs;
+    // Magnitude of everything summed, over the box, and the number of sums.
+    let (mut mag, mut n_sub) = (gc.rhs.abs(), 0usize);
     // Slack part: column n_struct + r corresponds to rows[r].
     for (r, row) in rows.iter().enumerate() {
         let cs = gc.coeffs.get(n_struct + r).copied().unwrap_or(0.0);
@@ -1000,8 +999,21 @@ fn substitute_slacks(gc: &GomoryCut, rows: &[AsmRow], n_struct: usize) -> Option
             continue;
         }
         rhs_ge -= cs * row.rhs;
+        mag += (cs * row.rhs).abs();
+        n_sub += 1;
         for (c, v) in row.cols.iter().zip(row.coeffs.iter()) {
             *acc.entry(*c).or_insert(0.0) -= cs * v;
+            mag += (cs * v).abs() * finite_reach(lo[*c], hi[*c]).unwrap_or(0.0);
+        }
+    }
+    if n_sub > 0 {
+        // The structural terms enter each coefficient's sum too.
+        for (j, &v) in gc.coeffs.iter().take(n_struct).enumerate() {
+            mag += v.abs() * finite_reach(lo[j], hi[j]).unwrap_or(0.0);
+        }
+        let err = f64::EPSILON * (n_sub + 2) as f64 * mag;
+        if err > NEGLIGIBLE {
+            rhs_ge -= err;
         }
     }
     // acc·x ≥ rhs_ge  →  (−acc)·x ≤ −rhs_ge.
@@ -2304,7 +2316,9 @@ impl W0WarmLp {
             }
             let mut added_cuts = 0usize;
             for gc in &selected {
-                if let Some(lin) = substitute_slacks(gc, &self.rows, self.n) {
+                if let Some(lin) =
+                    substitute_slacks(gc, &self.rows, self.n, &l[..self.n], &u[..self.n])
+                {
                     self.b.push(lin.rhs);
                     self.rows.push(AsmRow {
                         cols: lin.cols,

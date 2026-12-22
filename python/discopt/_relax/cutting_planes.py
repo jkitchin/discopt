@@ -23,6 +23,7 @@ import numpy as np
 from discopt._flat_index import resolve_scalar_slot
 from discopt._relax.convexity.eigenvalue import psd_decision_slack
 from discopt._relax.nonlinear_bound_tightening import is_effectively_finite
+from discopt._relax.sound_tangent import tangent_rhs
 from discopt.constants import ALPHABB_EPS, ALPHABB_SAFETY
 from discopt.modeling.core import (
     BinaryOp,
@@ -395,6 +396,8 @@ def generate_oa_cut(
     func_val: float,
     x_star: np.ndarray,
     sense: str = "<=",
+    evaluator=None,
+    row: Optional[int] = None,
 ) -> LinearCut:
     """Generate an OA cut from gradient information at a point.
 
@@ -406,6 +409,9 @@ def generate_oa_cut(
         func_val: value of the constraint/objective at x*.
         x_star: point where the linearization is taken, shape (n,).
         sense: constraint sense ("<=", ">=", "==").
+        evaluator: the evaluator ``grad`` and ``func_val`` came from, and
+        row: its constraint row, for a right-hand side that stays valid when its terms
+            cancel (:func:`~discopt._relax.sound_tangent.tangent_rhs`, #2788).
 
     Returns:
         A LinearCut representing the tangent hyperplane.
@@ -422,7 +428,7 @@ def generate_oa_cut(
             "undefined slope is not a supporting hyperplane; #1491)"
         )
     coeffs = np.asarray(grad, dtype=np.float64).copy()
-    rhs = float(np.dot(grad, x_star)) - func_val
+    rhs = tangent_rhs(coeffs, func_val, x_star, sense, evaluator if row is not None else None, row)
     return LinearCut(coeffs=coeffs, rhs=rhs, sense=sense)
 
 
@@ -573,7 +579,7 @@ def generate_oa_cuts_from_evaluator_report(
         if not linearization_is_finite(grad_k, g_k, x_sol):
             skipped.append(OACutSkip(constraint_index=k, reason=NON_FINITE_LINEARIZATION))
             continue
-        cut = generate_oa_cut(grad_k, g_k, x_sol, sense=sense)
+        cut = generate_oa_cut(grad_k, g_k, x_sol, sense=sense, evaluator=evaluator, row=k)
         cuts.append(cut)
         cut_rows.append(k)
         if jac_nonzeros is not None:
@@ -955,7 +961,7 @@ def generate_objective_oa_cut(
     coeffs = np.zeros(n_vars, dtype=np.float64)
     coeffs[:n_orig] = grad
 
-    rhs_val = float(np.dot(grad, x_sol)) - obj_val
+    rhs_val = tangent_rhs(grad, obj_val, np.asarray(x_sol)[:n_orig], "<=", evaluator, None)
 
     if z_index is not None:
         coeffs[z_index] = -1.0
@@ -1050,7 +1056,7 @@ def separate_oa_cuts_report(
             if not linearization_is_finite(grad_k, g_k, x_sol):
                 skipped.append(OACutSkip(constraint_index=k, reason=NON_FINITE_LINEARIZATION))
                 continue
-            cut = generate_oa_cut(grad_k, g_k, x_sol, sense=sense)
+            cut = generate_oa_cut(grad_k, g_k, x_sol, sense=sense, evaluator=evaluator, row=k)
             cuts.append(cut)
             rows.append(k)
 

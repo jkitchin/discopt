@@ -57,6 +57,7 @@
 //! point): 18 false bounds from forcing rows, column stuffing and the implied-bound
 //! domination fixing before, 0 after; cases in `python/tests/test_presolve_exact_fixings.py`.
 
+use crate::lp::roundoff::{two_prod, two_sum};
 use std::collections::HashMap;
 
 const INF: f64 = f64::INFINITY;
@@ -65,6 +66,33 @@ const INF: f64 = f64::INFINITY;
 fn two_sum_err(a: f64, b: f64, v: f64) -> f64 {
     let bb = v - a;
     ((a - (v - bb)) + (b - bb)).abs()
+}
+
+/// The rounding a running value lost so far: `(value, residual)`, meaning the exact
+/// value is `value + residual`. It applies only while the running value still equals
+/// `value`; a rule that assigns the value directly starts over with no residual.
+type Residual = (f64, f64);
+
+/// `*v -= a * x`, with the rounding carried from one call to the next in `res`.
+///
+/// A row side takes one such update per column fixed or substituted. In plain `f64`
+/// every update rounds at the size of the side at that moment: 299 fixings through
+/// `~1e10` left a side of `2` off by `2e-5`, a singleton row then rounded an integer
+/// bound from it, and presolve certified 1 where the optimum was 2. With the residual
+/// the side is the exact one, rounded once, however many columns are removed.
+fn sub_prod(v: &mut f64, res: &mut Residual, a: f64, x: f64) {
+    let carry = if res.0 == *v { res.1 } else { 0.0 };
+    let (p, pe) = two_prod(a, x);
+    let (s, t) = two_sum(*v, -p);
+    if !s.is_finite() {
+        // An overflowed product: nothing to carry.
+        *v = s;
+        *res = (0.0, 0.0);
+        return;
+    }
+    let (h, l) = two_sum(s, t + (carry - pe));
+    *v = h;
+    *res = (h, l);
 }
 
 /// A coefficient at most this fraction of its row's largest is noise to the presolve
@@ -460,6 +488,9 @@ pub struct Presolved {
     /// substitutions): reduced `lo/up` = original `lo/up` minus this, unless a merge or
     /// tightening also changed the range.
     pub row_shift: Vec<f64>,
+    /// Per reduced row, what `row_shift` rounded off: the exact shift is
+    /// `row_shift + row_shift_lo`. A shift of `1e10` alone is known to `1e-6` only.
+    pub row_shift_lo: Vec<f64>,
     /// Per reduced row: the row no longer equals the original row minus its shift
     /// (`row_shift`), because a rule rewrote its coefficients or sides in a way the
     /// shift does not carry: a zero-cost singleton projected out of it (sides widened),
@@ -903,6 +934,11 @@ struct Work {
     lo: Vec<f64>,
     up: Vec<f64>,
     shift: Vec<f64>,
+    /// Rounding residuals of `lo`, `up`, `shift` and `offset` ([`sub_prod`]).
+    lo_res: Vec<Residual>,
+    up_res: Vec<Residual>,
+    shift_res: Vec<Residual>,
+    offset_res: Residual,
     row_alive: Vec<bool>,
     c: Vec<f64>,
     l: Vec<f64>,
@@ -1051,6 +1087,10 @@ impl Work {
             lo: f.lo.clone(),
             up: f.up.clone(),
             shift: vec![0.0; f.rows.len()],
+            lo_res: vec![(0.0, 0.0); f.rows.len()],
+            up_res: vec![(0.0, 0.0); f.rows.len()],
+            shift_res: vec![(0.0, 0.0); f.rows.len()],
+            offset_res: (0.0, 0.0),
             row_alive: vec![true; f.rows.len()],
             c: f.c.clone(),
             l: f.l.clone(),
@@ -1134,7 +1174,68 @@ impl Work {
         act
     }
 
+    /// Move the constant `a * x` out of row `r`'s activity: both finite sides and the
+    /// row's shift, without accumulating rounding ([`sub_prod`]).
+    fn shift_row(&mut self, r: usize, a: f64, x: f64) {
+        self.widen_row(r, a, x, -x);
+        let mut neg = -self.shift[r];
+        let mut res = (-self.shift_res[r].0, -self.shift_res[r].1);
+        sub_prod(&mut neg, &mut res, a, x);
+        self.shift[r] = -neg;
+        self.shift_res[r] = (-res.0, -res.1);
+    }
+
+    /// `lo -= a * dlo` and `up += a * dup` on row `r`'s finite sides, without
+    /// accumulating rounding ([`sub_prod`]).
+    fn widen_row(&mut self, r: usize, a: f64, dlo: f64, dup: f64) {
+        if self.lo[r].is_finite() {
+            sub_prod(&mut self.lo[r], &mut self.lo_res[r], a, dlo);
+        }
+        if self.up[r].is_finite() {
+            sub_prod(&mut self.up[r], &mut self.up_res[r], a, -dup);
+        }
+    }
+
+    /// Add `a * x` to the objective constant ([`sub_prod`]).
+    fn add_offset(&mut self, a: f64, x: f64) {
+        sub_prod(&mut self.offset, &mut self.offset_res, a, -x);
+    }
+
+    /// Row `r`'s activity range over the column bounds, `(min, #infinite, max,
+    /// #infinite)`. The sums are redone in compensated arithmetic when their terms are
+    /// so large that the plain sums could be off by more than
+    /// `ACTIVITY_ERR_MAX`: `1e10` against `-1e10` says nothing at `1e-6`.
     fn activity(&self, r: usize) -> (f64, usize, f64, usize) {
+        const ACTIVITY_ERR_MAX: f64 = 1e-10;
+        let (mn, nmn, mx, nmx) = self.activity_plain(r);
+        let (ri, rv) = &self.rows[r];
+        let mag: f64 = ri
+            .iter()
+            .zip(rv)
+            .flat_map(|(&j, &a)| [(a * self.l[j]).abs(), (a * self.u[j]).abs()])
+            .filter(|v| v.is_finite())
+            .sum();
+        if f64::EPSILON * ri.len() as f64 * mag <= ACTIVITY_ERR_MAX {
+            return (mn, nmn, mx, nmx);
+        }
+        let end = |max: bool| {
+            let (mut v, mut res) = (0.0f64, (0.0, 0.0));
+            for (&j, &a) in ri.iter().zip(rv) {
+                let x = if (a > 0.0) == max {
+                    self.u[j]
+                } else {
+                    self.l[j]
+                };
+                if (a * x).is_finite() {
+                    sub_prod(&mut v, &mut res, a, -x);
+                }
+            }
+            v
+        };
+        (end(false), nmn, end(true), nmx)
+    }
+
+    fn activity_plain(&self, r: usize) -> (f64, usize, f64, usize) {
         let (ri, rv) = &self.rows[r];
         let (mut mn, mut nmn, mut mx, mut nmx) = (0.0, 0usize, 0.0, 0usize);
         for (&j, &a) in ri.iter().zip(rv) {
@@ -1183,8 +1284,9 @@ impl Work {
         let v = if self.is_int[j] { v.round() } else { v };
         self.col_alive[j] = false;
         self.ops.push(PostOp::Fix(j, v));
-        self.offset += self.c[j] * v;
-        for &r in &self.col_rows[j] {
+        self.add_offset(self.c[j], v);
+        for k in 0..self.col_rows[j].len() {
+            let r = self.col_rows[j][k];
             if !self.row_alive[r] {
                 continue;
             }
@@ -1193,13 +1295,7 @@ impl Work {
                 let a = rv[p];
                 ri.swap_remove(p);
                 rv.swap_remove(p);
-                if self.lo[r].is_finite() {
-                    self.lo[r] -= a * v;
-                }
-                if self.up[r].is_finite() {
-                    self.up[r] -= a * v;
-                }
-                self.shift[r] += a * v;
+                self.shift_row(r, a, v);
             }
         }
     }
@@ -1326,12 +1422,7 @@ impl Work {
                 return;
             }
             let slack = v.abs() * reach * (1.0 + 1e-12) + f64::MIN_POSITIVE;
-            if self.lo[q].is_finite() {
-                self.lo[q] -= slack;
-            }
-            if self.up[q].is_finite() {
-                self.up[q] += slack;
-            }
+            self.widen_row(q, 1.0, slack, slack);
             self.row_rewritten[q] = true;
         }
         self.rows[q].0.swap_remove(pos);
@@ -1435,7 +1526,7 @@ impl Work {
     fn substitute_col_err(&mut self, s: usize, t: usize, c0: f64, f: f64, ec0: f64, ef: f64) {
         let tmax = self.l[t].abs().max(self.u[t].abs());
         self.col_alive[s] = false;
-        self.offset += self.c[s] * c0;
+        self.add_offset(self.c[s], c0);
         self.c[t] += self.c[s] * f;
         let srows = self.col_rows[s].clone();
         for q in srows {
@@ -1452,18 +1543,14 @@ impl Work {
             // Error of the side shift: `c0`'s own, the product's, each side's sum.
             let mut side_err = coef.abs() * ec0 + coef.mul_add(c0, -sh).abs();
             let (mut e_lo, mut e_up) = (0.0f64, 0.0f64);
+            self.shift_row(q, coef, c0);
             if self.lo[q].is_finite() {
-                let v = self.lo[q] - sh;
-                e_lo = two_sum_err(self.lo[q], -sh, v);
-                self.lo[q] = v;
+                e_lo = self.lo_res[q].1.abs();
             }
             if self.up[q].is_finite() {
-                let v = self.up[q] - sh;
-                e_up = two_sum_err(self.up[q], -sh, v);
-                self.up[q] = v;
+                e_up = self.up_res[q].1.abs();
             }
             side_err += e_lo.max(e_up);
-            self.shift[q] += sh;
             let add = coef * f;
             // Error of the coefficient written on x_t: `f`'s own, the product's, the sum.
             let mut coef_err = coef.abs() * ef + coef.mul_add(f, -add).abs();
@@ -1547,7 +1634,7 @@ impl Work {
         self.ops.push(PostOp::Affine { j, s, b });
         let (s0, b0) = self.col_aff[j];
         self.col_aff[j] = (s0 * s, s0 * b + b0);
-        self.offset += self.c[j] * b;
+        self.add_offset(self.c[j], b);
         self.c[j] *= s;
         // `col_rows` can list a row more than once (the aggregator appends the rows it
         // fills into without checking); each row is transformed once. Measured: a
@@ -1565,13 +1652,7 @@ impl Work {
             };
             let a = self.rows[q].1[p];
             if b != 0.0 {
-                if self.lo[q].is_finite() {
-                    self.lo[q] -= a * b;
-                }
-                if self.up[q].is_finite() {
-                    self.up[q] -= a * b;
-                }
-                self.shift[q] += a * b;
+                self.shift_row(q, a, b);
             }
             self.rows[q].1[p] = a * s;
         }
@@ -1750,6 +1831,9 @@ impl Work {
         self.lo.push(lo);
         self.up.push(up);
         self.shift.push(0.0);
+        self.lo_res.push((0.0, 0.0));
+        self.up_res.push((0.0, 0.0));
+        self.shift_res.push((0.0, 0.0));
         self.row_alive.push(true);
         self.row_relax.push(0.0);
         self.row_agg.push(None);
@@ -3391,7 +3475,7 @@ impl Work {
             self.col_alive[s] = false;
             self.row_alive[r] = false;
             let c0 = rhs / a;
-            self.offset += self.c[s] * c0;
+            self.add_offset(self.c[s], c0);
             for &(k, v) in &terms {
                 self.c[k] -= self.c[s] * v / a;
             }
@@ -3413,13 +3497,7 @@ impl Work {
                 for (i, &k) in self.rows[q].0.iter().enumerate().rev() {
                     self.agg_pos[k] = i;
                 }
-                if self.lo[q].is_finite() {
-                    self.lo[q] -= coef * c0;
-                }
-                if self.up[q].is_finite() {
-                    self.up[q] -= coef * c0;
-                }
-                self.shift[q] += coef * c0;
+                self.shift_row(q, coef, c0);
                 for &(k, v) in &terms {
                     let add = -coef * v / a;
                     let pk = self.agg_pos[k];
@@ -4661,8 +4739,7 @@ impl Work {
                         })
                         .collect();
                     for &(r, add_up, sub_lo) in relax.iter() {
-                        self.up[r] += add_up;
-                        self.lo[r] -= sub_lo;
+                        self.widen_row(r, 1.0, sub_lo, add_up);
                         self.row_relax[r] += add_up.max(sub_lo);
                         self.row_rewritten[r] = true;
                     }
@@ -4938,12 +5015,7 @@ impl Work {
                 // its dropped term `d_r x_k` lives in the widening, which the driver's
                 // rebuild must keep rather than intersect away with the original side.
                 for (r, w) in widen {
-                    if self.lo[r].is_finite() {
-                        self.lo[r] -= w;
-                    }
-                    if self.up[r].is_finite() {
-                        self.up[r] += w;
-                    }
+                    self.widen_row(r, 1.0, w, w);
                     self.row_rewritten[r] = true;
                 }
                 self.ops.push(PostOp::Split {
@@ -5361,8 +5433,19 @@ impl Work {
                 u,
                 terms,
             });
-            self.lo[r] = lo - mm;
-            self.up[r] = up - m;
+            // `lo - max(a x_j)` and `up - min(a x_j)`; every bound involved is finite or
+            // the subtraction gives the infinite side it always did.
+            let (at_m, at_mm) = if a > 0.0 { (l, u) } else { (u, l) };
+            if mm.is_finite() {
+                sub_prod(&mut self.lo[r], &mut self.lo_res[r], a, at_mm);
+            } else {
+                self.lo[r] = lo - mm;
+            }
+            if m.is_finite() {
+                sub_prod(&mut self.up[r], &mut self.up_res[r], a, at_m);
+            } else {
+                self.up[r] = up - m;
+            }
             self.row_rewritten[r] = true;
             self.rows[r].0.swap_remove(p);
             self.rows[r].1.swap_remove(p);
@@ -6070,15 +6153,9 @@ impl Work {
             adds.retain(|&(q, scale)| leftover_ok(self, q, scale));
             self.stats.sparsify_refused_roundoff += n_adds - adds.len();
             for &(q, scale) in &adds {
-                if self.lo[q].is_finite() {
-                    self.lo[q] += scale * rhs;
-                }
-                if self.up[q].is_finite() {
-                    self.up[q] += scale * rhs;
-                }
-                // The constant moved out of the row's activity changes by the opposite
-                // amount (see `Presolved::row_shift`).
-                self.shift[q] -= scale * rhs;
+                // The sides move by `scale * rhs`, the constant moved out of the row's
+                // activity by the opposite amount (see `Presolved::row_shift`).
+                self.shift_row(q, -scale, rhs);
                 for &(j, a_eq) in &stored {
                     let add = scale * a_eq;
                     if let Some(p) = self.rows[q].0.iter().position(|&k| k == j) {
@@ -7632,6 +7709,7 @@ fn presolve_impl(
     let mut rows = Vec::new();
     let (mut lo, mut up) = (Vec::new(), Vec::new());
     let (mut keep_rows, mut row_shift) = (Vec::new(), Vec::new());
+    let mut row_shift_lo = Vec::new();
     let mut row_rewritten = Vec::new();
     for r in 0..w.rows.len() {
         if !w.row_alive[r] {
@@ -7640,6 +7718,11 @@ fn presolve_impl(
         keep_rows.push(r);
         row_rewritten.push(w.row_rewritten[r]);
         row_shift.push(w.shift[r]);
+        row_shift_lo.push(if w.shift_res[r].0 == w.shift[r] {
+            w.shift_res[r].1
+        } else {
+            0.0
+        });
         let (ri, rv) = &w.rows[r];
         rows.push((ri.iter().map(|&j| newidx[j]).collect(), rv.clone()));
         lo.push(w.lo[r]);
@@ -7698,6 +7781,7 @@ fn presolve_impl(
         keep_cols,
         keep_rows,
         row_shift,
+        row_shift_lo,
         row_rewritten,
         row_scale,
         col_scale,
@@ -10594,6 +10678,7 @@ mod tests {
                 keep_cols: keep.clone(),
                 keep_rows: (0..g.rows.len()).collect(),
                 row_shift: vec![0.0; g.rows.len()],
+                row_shift_lo: vec![0.0; g.rows.len()],
                 row_rewritten: vec![false; g.rows.len()],
                 row_scale: row_scale.clone(),
                 col_scale: col_scale.clone(),
@@ -10787,6 +10872,7 @@ mod tests {
                     keep_cols: (0..n).collect(),
                     keep_rows: Vec::new(),
                     row_shift: Vec::new(),
+                    row_shift_lo: Vec::new(),
                     row_rewritten: Vec::new(),
                     row_scale: Vec::new(),
                     col_scale: vec![1.0; n],
@@ -11005,6 +11091,7 @@ mod tests {
                     keep_cols: (0..n).collect(),
                     keep_rows: Vec::new(),
                     row_shift: Vec::new(),
+                    row_shift_lo: Vec::new(),
                     row_rewritten: Vec::new(),
                     row_scale: Vec::new(),
                     col_scale: vec![1.0; n],
@@ -12820,6 +12907,64 @@ mod tests {
             gv + p.offset
         );
         assert!(row_form_feasible(&f, &p.postsolve(&gx, f.n), 1e-9));
+    }
+
+    /// Fixing columns one at a time must leave the row's side exact: 299 fixings through
+    /// terms of 1e8 left the side of `0.03 z <= 0.03001` 2e-5 short, and the binary's
+    /// bound was then rounded to 0 (a certified 1 for an optimum of 2).
+    #[test]
+    fn fixing_many_large_columns_does_not_move_the_side() {
+        let (k, d) = (100usize, 0.03);
+        let mut plain_was_wrong = 0;
+        for step in 0..200 {
+            let big = 1e4 + step as f64 * 0.37;
+            let n = 3 * k + 1;
+            let mut coef = vec![big; n];
+            let mut l = vec![big; n];
+            let mut u = vec![big * 1.125; n];
+            for i in 0..k {
+                coef[k + i] = d;
+                l[k + i] = 1.0;
+                u[k + i] = 2.0;
+                l[2 * k + i] = -big;
+                u[2 * k + i] = -big * 0.875;
+            }
+            coef[n - 1] = d;
+            l[n - 1] = 0.0;
+            u[n - 1] = 1.0;
+            let mut c = vec![0.0; n];
+            c[n - 1] = -1.0;
+            let side = d * (k as f64 + 1.0) + 1e-7;
+            let plain = (0..n - 1).fold(side, |s, j| s - coef[j] * l[j]);
+            plain_was_wrong += usize::from(plain < d * (1.0 - 1e-6));
+            let f = RowForm {
+                n,
+                rows: vec![((0..n).collect(), coef)],
+                lo: vec![f64::NEG_INFINITY],
+                up: vec![side],
+                c,
+                l,
+                u,
+                is_int: (0..n).map(|j| j == n - 1).collect(),
+            };
+            let p = presolve(&f, 1e-9, 20);
+            assert!(!p.infeasible, "step {step}");
+            // `z = 1` is optimal: presolve either solves the problem to -1 or leaves `z`.
+            if p.form.n == 0 {
+                assert_eq!(p.offset, -1.0, "step {step}");
+            } else {
+                let z = p
+                    .keep_cols
+                    .iter()
+                    .position(|&j| j == n - 1)
+                    .expect("z kept");
+                assert!(p.form.u[z] >= 1.0, "step {step}");
+            }
+        }
+        assert!(
+            plain_was_wrong >= 20,
+            "the rows must be ones plain sums get wrong"
+        );
     }
 
     /// Presolve never divides by a noise coefficient (`Work::is_noise`). Random

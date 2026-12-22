@@ -38,6 +38,8 @@
 //! of the scaling, the complementation choice, or the (interior) point it was
 //! separated at, so soundness is independent of the relaxation solver.
 
+use super::roundoff::{finite_reach, Sum, NEGLIGIBLE};
+
 /// A separated MIR cut `coeffs · x ≤ rhs` over the structural variables.
 pub struct MirCut {
     /// Dense length-`n` coefficient vector.
@@ -137,6 +139,9 @@ fn mir_under_substitution(
     let mut a_ref = vec![0.0_f64; n];
     let mut int_shift = vec![false; n];
     let mut b_ref = b;
+    // Largest total of the terms over the box: what the rounding below scales with.
+    let mut mag = b.abs();
+    let reach = |j: usize| finite_reach(l[j], u[j]).unwrap_or(0.0);
     for j in 0..n {
         let pinned = if comp[j] {
             a_ref[j] = -row[j];
@@ -148,6 +153,22 @@ fn mir_under_substitution(
             l[j]
         };
         int_shift[j] = integrality[j] && (pinned - pinned.round()).abs() <= INT_BOUND_TOL;
+        if row[j] != 0.0 {
+            mag += row[j].abs() * reach(j).max(pinned.abs());
+        }
+    }
+    // A shift through bounds near `1e10` cancels: the plain `b_ref` is then off by about
+    // `1e-6`, and so is the fraction the MIR function divides by. Redo it without
+    // accumulated rounding, and round it, and the scaling below, outward: MIR of a row
+    // with a LARGER right-hand side is valid for the row itself.
+    let err = f64::EPSILON * (n as f64 + 2.0) * mag;
+    let exact = err * d.max(1.0) > NEGLIGIBLE;
+    if exact {
+        let mut s = Sum::new(b);
+        for j in 0..n {
+            s.add_prod(-row[j], if comp[j] { u[j] } else { l[j] });
+        }
+        b_ref = s.hi + 2.0 * f64::EPSILON * mag;
     }
     // Scale, then apply the MIR function in the nonnegative y-space.
     let a_scaled: Vec<f64> = a_ref.iter().map(|&aj| aj * d).collect();
@@ -174,6 +195,16 @@ fn mir_under_substitution(
             coeffs[j] = g[j];
             rhs += g[j] * l[j];
         }
+    }
+    if exact {
+        let mut s = Sum::new(r);
+        let mut gmag = r.abs();
+        for j in 0..n {
+            let at = if comp[j] { u[j] } else { l[j] };
+            s.add_prod(if comp[j] { -g[j] } else { g[j] }, at);
+            gmag += g[j].abs() * reach(j).max(at.abs());
+        }
+        rhs = s.hi + 4.0 * f64::EPSILON * gmag;
     }
 
     let max_c = coeffs.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
@@ -277,6 +308,46 @@ pub fn separate_mir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_from_a_cancelling_row_keeps_the_feasible_point() {
+        // sum B x_i + sum B y_i + d t_i + d z <= r at x = B, y = -B, t = 1, z = 1.
+        let mut separated = 0;
+        for step in 1..200 {
+            let k = 30usize;
+            let (big, d) = (1e4 + step as f64 * 0.37, 0.03);
+            let n = 3 * k + 1;
+            let mut a = vec![big; n];
+            let mut l = vec![big; n];
+            let mut u = vec![big * 1.125; n];
+            for i in 0..k {
+                a[k + i] = d;
+                l[k + i] = 1.0;
+                u[k + i] = 2.0;
+                l[2 * k + i] = -big;
+                u[2 * k + i] = -big * 0.875;
+            }
+            a[n - 1] = d;
+            l[n - 1] = 0.0;
+            u[n - 1] = 3.0;
+            let b = d * (k as f64 + 1.0) + d * 0.004 * step as f64;
+            let mut integ = vec![false; n];
+            integ[n - 1] = true;
+            let mut x = l.clone();
+            x[n - 1] = 1.0 + 0.004 * step as f64;
+            let mut p = l.clone();
+            p[n - 1] = 1.0;
+            for c in separate_mir(&a, &[b], &l, &u, &integ, &x, 1e-7, 1e12) {
+                separated += 1;
+                let mut lhs = Sum::new(-c.rhs);
+                for (cj, pj) in c.coeffs.iter().zip(&p) {
+                    lhs.add_prod(*cj, *pj);
+                }
+                assert!(lhs.hi <= 1e-12, "step {step}: cut off by {}", lhs.hi);
+            }
+        }
+        assert!(separated >= 50, "only {separated} cuts separated");
+    }
 
     fn dot(a: &[f64], b: &[f64]) -> f64 {
         a.iter().zip(b).map(|(x, y)| x * y).sum()

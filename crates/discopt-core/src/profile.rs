@@ -473,6 +473,9 @@ counters!(
     // Globally complemented GMI rows refused because `Σ|ᾱ_j x̃_j|` exceeded
     // `GLOBAL_BETA_MAG_MAX`, so f0 was not resolved (PR #2196 review, item 3).
     SepGomoryGlobalBetaUnresolved,
+    // GMI rows refused because the rounding error of the aggregated row could not be
+    // bounded, or was too large for a useful cut (`lp::gomory::exact_row`).
+    SepGomoryBetaUnresolved,
     // The global GMI pool: cuts admitted, dropped (age/cap), and appended at nodes.
     NodeGmiPoolAdded,
     NodeGmiPoolDropped,
