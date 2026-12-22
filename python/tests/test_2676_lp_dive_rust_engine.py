@@ -1,9 +1,8 @@
 """The LP dive's Rust-simplex engine (#2676).
 
 ``lp_dive`` found the gastrans582 points only with ``highspy`` installed: it declined
-outright without it. ``DISCOPT_LP_DIVE_ENGINE=rust`` now solves its node, OBBT and
-refutation LPs on discopt's own simplex. It is an opt-in, not the default (measured;
-see ``discopt._lp_dive.lp_engine``), so the default still declines without ``highspy``.
+outright without it. Its node, OBBT and refutation LPs now run on discopt's own simplex
+there (``discopt._rust.PersistentLp``; see ``discopt._lp_dive.lp_engine``).
 
 The Rust engine's LPs must be the LPs the HiGHS engine solves: same optimum on the same
 box (node LP, both relaxation builds), same OBBT bounds. The point the dive returns is
@@ -17,6 +16,7 @@ import os
 import subprocess
 import sys
 import time
+import types
 
 import numpy as np
 import pytest
@@ -81,30 +81,106 @@ def _run_without_highs(engine: str | None) -> dict:
 
 
 @pytest.mark.smoke
-def test_rust_engine_runs_the_dive_without_highspy():
+@pytest.mark.parametrize("engine", [None, "rust"])
+def test_the_dive_runs_without_highspy(engine):
     """Before #2676 the dive declined here ("highspy is not installed")."""
-    res = _run_without_highs("rust")
+    res = _run_without_highs(engine)
     assert res["status"] == "found", res
     assert res["engine"] == "rust", res
     xv, yv, zv = res["x"]
     assert abs(xv * xv - yv) <= 1e-6 and 3 <= round(yv) <= 6 and xv + zv <= 3.0 + 1e-9
 
 
-@pytest.mark.smoke
-def test_default_still_declines_without_highspy_and_names_the_opt_in():
-    res = _run_without_highs(None)
-    assert res["status"] == "declined", res
-    assert "DISCOPT_LP_DIVE_ENGINE=rust" in (res["reason"] or ""), res
+def test_highs_asked_for_by_name_declines_without_highspy():
+    res = _run_without_highs("highs")
+    assert res["status"] == "declined" and "highspy" in (res["reason"] or ""), res
 
 
 def test_engine_selector(monkeypatch):
     monkeypatch.delenv("DISCOPT_LP_DIVE_ENGINE", raising=False)
+    monkeypatch.setitem(sys.modules, "highspy", None)
+    assert LD.lp_engine() == "rust"
+    monkeypatch.setitem(sys.modules, "highspy", types.ModuleType("highspy"))
     assert LD.lp_engine() == "highs"
     monkeypatch.setenv("DISCOPT_LP_DIVE_ENGINE", " Rust ")
     assert LD.lp_engine() == "rust" and LD.lp_engine_arg() == LD.RUST
     monkeypatch.setenv("DISCOPT_LP_DIVE_ENGINE", "glpk")
     with pytest.raises(ValueError, match="DISCOPT_LP_DIVE_ENGINE"):
         LD.lp_engine()
+
+
+def _persistent(lp):
+    p = lp.open()
+    return p, lambda c: p.solve(np.concatenate((np.asarray(c, float), np.zeros(lp.m))), 10.0)
+
+
+def test_persistent_lp_matches_fresh_solves_over_a_cost_sweep():
+    """Hundreds of costs over one feasible set: every optimum equals a fresh solve's,
+    and all but the first come from the kept factorization."""
+    rng = np.random.default_rng(2676)
+    m, n = 30, 45
+    A = sp.random(m, n, 0.15, random_state=7, data_rvs=lambda k: rng.uniform(-3, 3, k)).tocsc()
+    x0 = rng.uniform(0.0, 2.0, n)
+    act = A @ x0
+    lp = LD._RustLp(A, act - rng.uniform(0, 1, m), act + rng.uniform(0, 1, m), np.zeros(n),
+                    np.zeros(n), np.full(n, 4.0))  # fmt: skip
+    p, solve = _persistent(lp)
+    compared = 0
+    for k in range(200):
+        c = np.zeros(n)
+        c[k % n] = 1.0 if k % 2 else -1.0
+        c += 0.1 * rng.normal(size=n) * (k % 3 == 0)
+        st, x, obj, _ = solve(c)
+        _, fresh = _persistent(lp)
+        sf, _, of, _ = fresh(c)
+        assert st == sf == "optimal"
+        assert abs(obj - of) <= 1e-7 * (1 + abs(of))
+        ax = A @ x[:n]
+        assert np.all(ax >= act - 1.0 - 1e-6) and np.all(ax <= act + 1.0 + 1e-6)
+        compared += 1
+    live, general = p.counts()
+    assert compared == 200 and live + general == 200
+    assert general <= 2, (live, general)
+
+
+def test_persistent_lp_solves_from_a_singular_or_wrong_basis():
+    """A child node's coefficients can make its parent's basis singular: the solve goes
+    to the cold dual and still reaches the optimum. A basis of another shape is refused."""
+    A = sp.csc_matrix(np.array([[1.0, 1.0], [1.0, 1.0]]))
+    lp = LD._RustLp(A, [-np.inf, -np.inf], [3.0, 5.0], [-1.0, -1.0], [0.0, 0.0], [5.0, 5.0])
+    p = lp.open()
+    singular = (np.array([1, 1, 0, 0], dtype=np.int8), np.array([0, 1], dtype=np.int64))
+    assert p.set_basis(*singular)
+    st, _, obj, _ = p.solve(np.array([-1.0, -1.0, 0.0, 0.0]), 10.0)
+    assert st == "optimal" and abs(obj + 3.0) <= 1e-9
+    assert not p.set_basis(singular[0][:3], singular[1])
+
+
+def test_persistent_lp_reports_unbounded_and_the_time_limit():
+    A = sp.csc_matrix(np.array([[1.0, -1.0]]))
+    lp = LD._RustLp(A, [-np.inf], [1.0], [0.0, 0.0], [0.0, 0.0], [np.inf, np.inf])
+    _, solve = _persistent(lp)
+    assert solve([1.0, 1.0])[0] == "optimal"
+    assert solve([-1.0, -1.0])[0] == "unbounded"
+    assert solve([1.0, 1.0])[0] == "optimal"  # and the object is still usable
+
+
+def test_persistent_lp_refuses_malformed_input():
+    from discopt._rust import PersistentLp
+
+    i, f = np.int64, np.float64
+    ok = (1, 2, np.array([0, 1, 2], i), np.array([0, 0], i), np.ones(2), np.ones(1),
+          np.zeros(2), np.ones(2))  # fmt: skip
+    p = PersistentLp(*ok)
+    with pytest.raises(ValueError, match="length n"):
+        p.solve(np.ones(3), 1.0)
+    with pytest.raises(ValueError, match="finite"):
+        p.solve(np.array([np.nan, 0.0]), 1.0)
+    for k, bad in ((2, np.array([0, 2, 1], i)), (3, np.array([0, 5], i)), (5, np.ones(2, f))):
+        args = list(ok)
+        args[k] = bad
+        with pytest.raises(ValueError, match="PersistentLp"):
+            PersistentLp(*args)
 
 
 def test_rust_lp_states_ranged_lower_only_and_empty_rows():
@@ -115,7 +191,9 @@ def test_rust_lp_states_ranged_lower_only_and_empty_rows():
     st, x, obj, basis = lp.solve(None, 10.0)
     assert st == "optimal" and abs(obj + 3.0) <= 1e-9 and abs(x.sum() - 3.0) <= 1e-9
     assert basis is not None and basis[1].size == 2
-    st, x, obj, _ = lp.solve(basis, 10.0, c=np.array([1.0, 1.0]))
+    p, solve = _persistent(lp)
+    assert p.set_basis(*basis)
+    st, x, obj, _ = solve([1.0, 1.0])
     assert st == "optimal" and abs(obj - 1.0) <= 1e-9  # the ranged row's lower side
     lo_only = LD._RustLp(A, [2.0, -np.inf], [np.inf, np.inf], [1.0, 1.0], [0.0, 0.0], [5, 5])
     st, _, obj, _ = lo_only.solve(None, 10.0)
@@ -196,3 +274,43 @@ def test_rust_obbt_round_gives_the_highs_bounds():
     pad = 4 * LD._OBBT_MARGIN * (1 + np.abs(lo) + np.abs(hi))
     assert np.all(np.abs(out[0][0] - out[1][0]) <= pad)
     assert np.all(np.abs(out[0][1] - out[1][1]) <= pad)
+
+
+def test_obbt_round_without_threads_gives_the_same_bounds(monkeypatch):
+    """Pyodide has neither ``highspy`` nor threads: the shares run one after the other."""
+    from discopt import solver
+    from discopt._repr_cache import readonly_model_repr
+    from discopt.heuristics import _box
+
+    m = _model()
+    lb, ub = (np.asarray(v, float) for v in _box(m))
+    lo, hi = (np.asarray(v, float) for v in readonly_model_repr(m).propagate_box(lb, ub, 10_000))
+    cols = np.flatnonzero(hi - lo > 1e-6)
+    out = []
+    for threads_ok in (True, False):
+        monkeypatch.setattr(solver, "_os_threads_available", lambda ok=threads_ok: ok)
+        if not threads_ok:
+
+            def refuse(self):
+                raise RuntimeError("can't start new thread")
+
+            monkeypatch.setattr(LD.threading.Thread, "start", refuse)
+        st: dict = {}
+        eng = LD._NodeLP(m, LD.RUST)
+        out.append(LD.obbt_round(eng, lo, hi, cols, time.perf_counter() + 30, 2, st))
+        assert st["obbt_lps"] >= 1 and st["obbt_unsolved"] == 0
+    assert np.array_equal(out[0][0], out[1][0]) and np.array_equal(out[0][1], out[1][1])
+
+
+def test_concurrent_dive_declines_without_threads(monkeypatch):
+    """It raised "can't start new thread" out of ``Model.solve``; the caller runs the
+    dive after the heuristics-first phase instead."""
+    from discopt import solver
+
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(solver, "_os_threads_available", lambda: False)
+    monkeypatch.setattr(LD.threading.Thread, "start", refuse)
+    monkeypatch.setenv("DISCOPT_LP_DIVE_PROCESS", "0")
+    assert solver._start_concurrent_lp_dive(_model(), 20.0, time.perf_counter()) is None

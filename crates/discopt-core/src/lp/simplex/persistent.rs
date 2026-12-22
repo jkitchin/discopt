@@ -99,11 +99,12 @@ impl PersistentLp {
     /// Solve for the costs `c` (length `n`). The result is in original coordinates.
     pub fn solve(&mut self, c: &[f64], opts: &SimplexOptions) -> LpSolve {
         self.prob.set_c(c);
-        if let Some(sol) = self.solve_live(c, opts) {
+        let mut from_basis = true;
+        if let Some(sol) = self.solve_live(c, opts, &mut from_basis) {
             return sol;
         }
         self.general_solves += 1;
-        let sol = self.solve_general(c, opts);
+        let sol = self.solve_general(c, opts, from_basis);
         if sol.status == LpStatus::Optimal && sol.basis.basic_vars.len() == self.m {
             self.basis = Some(sol.basis.clone());
         }
@@ -111,7 +112,16 @@ impl PersistentLp {
     }
 
     /// The solve from the kept factorization; `None` hands the LP to the general route.
-    fn solve_live(&mut self, c: &[f64], opts: &SimplexOptions) -> Option<LpSolve> {
+    /// `from_basis` turns false when phase 2 ran from the basis and broke down: the
+    /// general route then starts cold. Measured on a gastrans582 OBBT probe whose optimum
+    /// failed the audit: the warm dual from the same basis broke down as well and cost
+    /// 3.9 s, against 0.13 s for the cold dual.
+    fn solve_live(
+        &mut self,
+        c: &[f64],
+        opts: &SimplexOptions,
+        from_basis: &mut bool,
+    ) -> Option<LpSolve> {
         let mut live = match self.live.take() {
             Some(s) => s,
             None => {
@@ -140,15 +150,18 @@ impl PersistentLp {
             }
             // Out of time: the general route would only start over.
             LpStatus::IterLimit if past(opts) => Some(sol),
-            _ => None,
+            _ => {
+                *from_basis = false;
+                None
+            }
         }
     }
 
-    fn solve_general(&self, c: &[f64], opts: &SimplexOptions) -> LpSolve {
+    fn solve_general(&self, c: &[f64], opts: &SimplexOptions, from_basis: bool) -> LpSolve {
         let _steering_only = ExactFarkasNotNeeded::enter();
         let mut o = opts.clone();
         milp_lp_members(&mut o);
-        if let Some(start) = &self.basis {
+        if let Some(start) = self.basis.as_ref().filter(|_| from_basis) {
             if let Some(sol) = self.solve_warm(c, start, &o) {
                 return sol;
             }
@@ -176,6 +189,8 @@ impl PersistentLp {
 
     /// The warm solve from `start`, `None` when it decides nothing.
     fn solve_warm(&self, c: &[f64], start: &Basis, o: &SimplexOptions) -> Option<LpSolve> {
+        // A breakdown is re-solved by the cold dual, not by the cold primal in here.
+        let _own_cold_route = dual::NoColdFallback::enter();
         let (ls, us) = self.prob.solve_bounds(&self.l, &self.u);
         let sol = dual::solve_lp_warm_or_none(
             self.prob.solve_matrix(),
@@ -233,5 +248,140 @@ impl PersistentLp {
             ray: Vec::new(),
             obj_bound_exit: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// `lo <= A x <= hi` as `A x - s = 0`, `lo <= s <= hi`, with
+    /// deterministic data around a known feasible point; row `i` is scaled by `rs(i)`.
+    struct Lp {
+        a: SparseCols,
+        m: usize,
+        n: usize,
+        b: Vec<f64>,
+        l: Vec<f64>,
+        u: Vec<f64>,
+    }
+
+    fn build(m: usize, ns: usize, rs: impl Fn(usize) -> f64) -> Lp {
+        let mut seed = 0x2676_u64;
+        let mut rnd = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let (mut cp, mut ri, mut v) = (vec![0usize], Vec::new(), Vec::new());
+        let mut act = vec![0.0; m];
+        for _ in 0..ns {
+            let x0 = 2.0 * rnd();
+            for (i, act) in act.iter_mut().enumerate() {
+                if rnd() < 0.2 {
+                    let e = (6.0 * rnd() - 3.0) * rs(i);
+                    ri.push(i);
+                    v.push(e);
+                    *act += e * x0;
+                }
+            }
+            cp.push(ri.len());
+        }
+        let (mut l, mut u) = (vec![0.0; ns], vec![4.0; ns]);
+        for (i, act) in act.iter().enumerate() {
+            ri.push(i);
+            v.push(-1.0);
+            cp.push(ri.len());
+            l.push(act - rs(i) * rnd());
+            u.push(act + rs(i) * rnd());
+        }
+        Lp {
+            a: SparseCols::from_csc(cp, ri, v),
+            m,
+            n: ns + m,
+            b: vec![0.0; m],
+            l,
+            u,
+        }
+    }
+
+    fn handle(p: &Lp) -> PersistentLp {
+        PersistentLp::new(p.a.clone(), p.m, p.n, &p.b, &p.l, &p.u)
+    }
+
+    fn sweep(p: &Lp, ns: usize) {
+        let opts = SimplexOptions::default();
+        let mut h = handle(p);
+        for k in 0..2 * ns {
+            let mut c = vec![0.0; p.n];
+            c[k % ns] = if k % 2 == 0 { 1.0 } else { -1.0 };
+            c[(3 * k + 1) % ns] += 0.5;
+            let got = h.solve(&c, &opts);
+            let want = solve_lp_warm_csc(p.a.clone(), p.m, p.n, &c, &p.l, &p.u, &p.b, None, &opts);
+            assert_eq!(want.status, LpStatus::Optimal);
+            assert_eq!(got.status, LpStatus::Optimal, "cost {k}");
+            assert!((got.obj - want.obj).abs() <= 1e-7 * (1.0 + want.obj.abs()));
+            assert!(point_passes_original_audit(
+                &got.x, &p.a, p.m, p.n, &p.b, &p.l, &p.u
+            ));
+        }
+        let (live, general) = h.counts();
+        assert_eq!(live + general, 2 * ns);
+        assert!(general <= 2, "{general} solves left the kept factorization");
+    }
+
+    #[test]
+    fn cost_sweep_equals_fresh_solves_2676() {
+        sweep(&build(25, 40, |_| 1.0), 40);
+    }
+
+    #[test]
+    fn cost_sweep_on_a_scaled_matrix_2676() {
+        let p = build(25, 40, |i| if i % 3 == 0 { 1e5 } else { 1e-2 });
+        assert!(handle(&p).prob.scaling().is_some(), "the case must scale");
+        sweep(&p, 40);
+    }
+
+    #[test]
+    fn a_singular_start_basis_still_reaches_the_optimum_2676() {
+        // Columns 0 and 1 are parallel, so the basis {0, 1} is singular.
+        let a = SparseCols::from_csc(
+            vec![0, 2, 4, 5, 6],
+            vec![0, 1, 0, 1, 0, 1],
+            vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        let (l, u) = (vec![0.0; 4], vec![5.0, 5.0, 1e20, 1e20]);
+        let mut h = PersistentLp::new(a, 2, 4, &[3.0, 5.0], &l, &u);
+        h.set_basis(Basis {
+            col_status: vec![1, 1, 0, 0],
+            basic_vars: vec![0, 1],
+            dse: None,
+        });
+        let s = h.solve(&[-1.0, -1.0, 0.0, 0.0], &SimplexOptions::default());
+        assert_eq!(s.status, LpStatus::Optimal);
+        assert!((s.obj + 3.0).abs() <= 1e-9);
+    }
+
+    #[test]
+    fn infeasible_and_past_deadline_2676() {
+        let mut p = build(25, 40, |_| 1.0);
+        let c = vec![1.0; p.n];
+        let late = SimplexOptions {
+            deadline: Some(Instant::now() - Duration::from_millis(1)),
+            ..SimplexOptions::default()
+        };
+        let mut h = handle(&p);
+        assert_eq!(h.solve(&c, &late).status, LpStatus::IterLimit);
+        assert_eq!(
+            h.solve(&c, &SimplexOptions::default()).status,
+            LpStatus::Optimal,
+            "usable after a timeout"
+        );
+        p.l[40] = 1e6; // row 0's activity cannot reach this
+        p.u[40] = 2e6;
+        let s = handle(&p).solve(&c, &SimplexOptions::default());
+        assert_eq!(s.status, LpStatus::Infeasible);
     }
 }

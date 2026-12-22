@@ -16,10 +16,8 @@ a sub-solve heuristic), as one primal heuristic:
    are fixed on the FBBT box (not the OBBT box), the box is propagated, and the
    continuous NLP is solved there.
 
-The LPs are solved on HiGHS, or on discopt's own Rust simplex under the opt-in
-``DISCOPT_LP_DIVE_ENGINE=rust`` (:func:`lp_engine`, #2676). Without ``highspy`` and
-without the opt-in the dive declines, as before #2676: the Rust path does not yet
-find the points HiGHS finds (see :func:`lp_engine`).
+The LPs are solved on HiGHS where ``highspy`` is installed and on discopt's own Rust
+simplex where it is not; ``DISCOPT_LP_DIVE_ENGINE`` picks one (:func:`lp_engine`, #2676).
 
 The OBBT and node boxes only steer the search. The completion NLP is posed on the
 FBBT box with the integers fixed, and the caller's gate verifies every returned
@@ -149,37 +147,30 @@ RUST = "rust"
 
 
 def lp_engine() -> str:
-    """The dive's LP engine, ``"highs"`` (default) or ``"rust"`` (#2676), read at call
-    time from ``DISCOPT_LP_DIVE_ENGINE``.
+    """The dive's LP engine, ``"highs"`` or ``"rust"`` (#2676), read at call time from
+    ``DISCOPT_LP_DIVE_ENGINE``; unset, HiGHS where ``highspy`` is installed and the Rust
+    simplex where it is not.
 
-    A documented opt-in, not a stalled graduation. The dive's LPs only steer a
-    heuristic whose points are verified on the declared model; nothing it computes is
-    published as a bound, so no certificate depends on the choice.
+    The dive's LPs only steer a heuristic whose points are verified on the declared
+    model; nothing it computes is published as a bound, so no certificate depends on
+    the choice.
 
-    Why the Rust engine is not the default, even without ``highspy`` (measured
-    2026-12-19 on ``ce352c8`` + this change, standalone ``lp_dive`` at 45 s with the
-    concurrent settings, Linux, 4 cores, load 2-4): HiGHS found a verified point on 5 of
-    6 gastrans582 instances (warm15 at 22 s; cold13_95, warm15_95, cool12, mild11 at 45
-    s; not warm31_95); the Rust engine found none in 9 runs over the same 6, and started
-    no completion NLP in any of them. Two causes, each measured on gastrans582_warm15's
-    15311 x 5243 kernel node LP: (1) ``solve_lp_warm_csc_py`` is stateless, so every
-    solve re-marshals, rescales and refactorizes: a warm re-solve with nothing changed
-    costs 16 ms, an OBBT probe 18 ms median against HiGHS's 3.2 ms (160 probes,
-    objectives equal), and the dive's OBBT rounds take about twice HiGHS's wall; and
-    some warm node solves run to the 2 s node cap (5-6 dropped subtrees per dive). (2)
-    The node LP of a constant objective is a feasibility LP, so the vertex steers the
-    dive; the Rust vertices are more fractional (gastrans582_mild11 root: 88 of 234 free
-    integers fractional, HiGHS 57). What would change it: a persistent Rust LP
-    (factorization kept across cost and bound changes, as a ``Highs`` object keeps it),
-    then a re-run of the same 45 s comparison and a 30 s solve panel on the gastrans582
-    family with ``highspy`` blocked. Without ``highspy`` the default declines, as before
-    #2676.
+    The Rust engine used to find none of the gastrans582 points (0 in 9 runs), so the
+    dive declined without ``highspy``. Three measured causes, all on that family's
+    15311 x 5243 node LP: the stateless binding rescaled and factorized twice per OBBT
+    probe (27-44 ms of fixed cost; 1-6 ms on ``PersistentLp``); the OBBT round skipped the
+    LP presolve HiGHS's round had; and a parent basis made singular by the child's
+    envelope coefficients sent the node LP to the two-phase cold primal, which ran to
+    the 2 s cap (now the cold dual, under 0.2 s). HiGHS stays the default where it is
+    installed: over 14 solves of the gastrans class at 30 s it found 8 points and the
+    Rust engine 5. A panel with the Rust engine level or ahead would change that
+    (``performance-plan.md`` section 201).
     """
-    import os
+    from discopt._optional_highs import highs_available
 
     raw = os.environ.get("DISCOPT_LP_DIVE_ENGINE", "").strip().lower()
     if not raw:
-        return "highs"
+        return "highs" if highs_available() else RUST
     if raw not in ("highs", RUST):
         raise ValueError(f"DISCOPT_LP_DIVE_ENGINE={raw!r}: expected 'highs' or 'rust'")
     return raw
@@ -304,7 +295,10 @@ class _RustProbe:
         if self.p is None:
             return "infeasible", None, None
         self.c[: self.n] = cost
-        st, x, obj, _ = self.p.solve(self.c, float(left))
+        # Capped as a node LP is: about one probe in 700 on gastrans582 is numerically
+        # hard for this engine (2-10 s against a 4 ms median), and a skipped probe costs
+        # one bound where an uncapped one cost the rest of the round.
+        st, x, obj, _ = self.p.solve(self.c, min(float(left), _NODE_LP_CAP))
         if st == "optimal":
             return st, float(obj), x[: self.n]
         return ("infeasible" if st == "infeasible" else "other"), None, None
@@ -993,6 +987,23 @@ def _obbt_presolve_enabled() -> bool:
     return strict_flag("DISCOPT_LP_DIVE_OBBT_PRESOLVE")
 
 
+def _run_shares(work, threads: int) -> None:
+    """``work(k)`` for each ``k < threads``, on a thread each; one after the other where
+    the interpreter cannot start a thread. Pyodide cannot, and it has no ``highspy``
+    either, so the dive reaches this there since the Rust engine is its default (#2676)."""
+    from discopt.solver import _os_threads_available
+
+    if not _os_threads_available():
+        for k in range(threads):
+            work(k)
+        return
+    workers = [threading.Thread(target=work, args=(k,)) for k in range(threads)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+
+
 def _highs_stated(lp, hs):
     """``(A, row_lo, row_hi, col_lo, col_hi)`` of a HiGHS LP, ``inf`` for infinity."""
     inf = hs.kHighsInf
@@ -1123,11 +1134,7 @@ def _obbt_round_reduced(
             todo[0] &= ~(xm <= rlo[mine] + 1e-9)
             todo[1] &= ~(xm >= rhi[mine] - 1e-9)
 
-    workers = [threading.Thread(target=work, args=(t,)) for t in range(threads)]
-    for w in workers:
-        w.start()
-    for w in workers:
-        w.join()
+    _run_shares(work, threads)
     stats["obbt_lps"] = int(sum(counts))
     stats["obbt_unsolved"] = int(sum(unsolved))
     stats["obbt_probe_targets"] = int(ks.size)
@@ -1249,11 +1256,7 @@ def obbt_round(
             todo[0] &= ~(xm <= nl[mine] + 1e-9)
             todo[1] &= ~(xm >= nu[mine] - 1e-9)
 
-    workers = [threading.Thread(target=work, args=(k,)) for k in range(threads)]
-    for w in workers:
-        w.start()
-    for w in workers:
-        w.join()
+    _run_shares(work, threads)
     stats["obbt_lps"] = int(sum(counts))
     stats["obbt_unsolved"] = int(sum(unsolved))
     if infeasible[0]:
