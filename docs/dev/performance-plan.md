@@ -27151,3 +27151,82 @@ Open cost, for a follow-up: heatexch_gen3 (200.4). The resumed pump heads the se
 and takes 5.4 s before `oa_rounding`, which needs about 3 s. Two ways to cut it: give the
 rerun a deadline of its own (a fraction of the second pass, not its whole cap), or schedule
 it after a heuristic whose expected time is short.
+
+## 201. #2700: the Rust MILP route on current `main`; the factorization carry; what neos-911970 is not (2026-12-22)
+
+#2700 asked for the Rust MILP route at geomean wall R/H <= 1.04 against HiGHS on MIPLIB-38
+with R certified >= H and 0 incorrect. It was closed by the owner on 2026-12-22 with the
+certification half recorded as a known miss (neos-911970). PR #2714, the first round of
+this work, merged on 2026-12-20 and was reverted the same day (#2717: 9 fast-lane tests
+failed). So `main` carries none of it, and this section is the record on `main`.
+
+All panels: `lp_milp_panel.py run --rounds 1 --time-limit 20 --load-gate 2.0` on a
+row-permuted MIPLIB-38 manifest (3 row orders x 38 = 114 rows), 4 cores, highspy 1.16.1,
+`perm_ana2`-style pooling over rows timed in every arm (bootstrap CI over instances).
+
+### 201.1 `main` alone is at par
+
+`main` at `6db67dd`, arms R,H: 0 incorrect of 228; certified R 102 / H 107; wall R/H 0.917
+(48 timed rows, CI 0.756-1.116; 66 rows over the load gate). The reverted branch, same
+manifest: R/H 1.002 (89 rows, CI 0.869-1.162), certified 102 / 107. The speed half of
+the bar holds on `main` without the branch.
+
+### 201.2 What was ported, and what was not
+
+- **`DISCOPT_HIGHS_LP_LU_CARRY`, graduated default ON.** The factorization an optimal
+  solve ended on rides on its returned basis (`DseWeights::lu`, `CarriedLu`), next to
+  the DSE weights `main` already carries, and the search's next solve from that basis
+  reuses it on an exact basis-matrix match instead of factorizing. Panel R / R+carry / H:
+  0 incorrect of 342, certified 101 OFF vs 102 ON, wall ON/OFF 0.993 (79 rows, CI
+  0.953-1.035). With the dive reset on (201.3): 0.984 (CI 0.923-1.048), 102 vs 103.
+- **The strong-branching iterate restore was not ported.** On `main` a probe's start
+  basis already carries its DSE weights, so the restore's weight half never fired (0
+  restores in its own test), and its factorization half is what the carry does.
+- **`DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` stays OFF.** On `main` ON is harmful: wall
+  OFF/ON 0.923 (77 rows, CI 0.867-0.975), certified 101 OFF vs 102 ON. The branch's
+  neutral 0.999 relied on the strong-branching restore keeping the extra probes cheap.
+- Also ported: an O(1) pre-check before presolve's domination scans, and the search keeps
+  a node's own LP basis when it re-evaluates the node.
+- Not ported, each measured neutral or harmful on the branch: `DISCOPT_HIGHS_NODE_OBJLIM`
+  (node LPs stop at the cutoff; wall 1.034, CI 0.995-1.074; `main` also has its own
+  `objective_bound` exit), `DISCOPT_HIGHS_ROOT_CUT_AGING`,
+  `DISCOPT_HIGHS_RESTART_UNREDUCED`, `DISCOPT_HIGHS_RESTART_ROUNDS_ALL`,
+  `DISCOPT_HIGHS_RESTART_LP_CUTS` (wall 1.070, CI 1.014-1.132 with the objective limit).
+
+### 201.3 neos-911970: hypotheses falsified (binding)
+
+HiGHS certifies all three row orders in 7.8-11.1 s; no Rust arm certifies any in 20 s.
+neos-3118745-obra is the other gap row, and HiGHS itself needs 16.5-18.8 s of 20 there.
+Measured on the instance and on a lab copy of its restarted model (4 row orders):
+
+- **LP engine speed: not the gap.** The lab LP relaxation solved cold: HiGHS 904
+  iterations in ~20 ms, Rust 994 pivots in 24 ms. Node LPs cost more per iteration
+  (78 vs 60 us) only because they are larger: 414 vs 326 rows.
+- **Root cut aging: not the source of the extra rows.** The aging rule is HiGHS's
+  `performAging(true)`; its one structural difference (a later cut referencing an
+  earlier cut's slack pinning that row) fired on 0 of 183 aged-out cuts.
+- **Cut selection: same code, different input.** Candidates per round are at parity
+  (40 rounds: tableau 1,799 vs 1,776, path 1,079 vs 886), and `pool.rs` `separate`
+  matches `HighsCutPool::separate` line by line, yet the pool keeps 88 vs 51 cuts in 10
+  rounds. Round 1 holds `x174 + 3 x219 + x273 <= x711` (violation 2.5, score 0.395;
+  verified valid, max of lhs - x711 over the model is 0), which HiGHS's round 1 lacks
+  (best 0.118); `bestObservedScore` only grows, so the threshold shifts for every later
+  round. Path dependence from the root vertex, not a port defect.
+- **Root RENS on the pre-cut point: falsified.** Passing the first root LP point instead
+  of the last gave identical node counts on all four orders. The root incumbent (HiGHS
+  55.64, ours 55.4-58.2 across orders) depends on which vertex of the degenerate root LP
+  each engine lands on.
+- **Restarts.** The lab compared HiGHS with a root restart against ours without one (an
+  unreduced presolve skips the wrapper); armed (`DISCOPT_HIGHS_RESTART_UNREDUCED`) ours
+  still does not fire (0 inactive integers). The real instance's restarts were armed
+  all along. The in-tree restart (`checkRestart`) is ported and never fires in 20 s;
+  HiGHS certifies orders p1 and p3 without one.
+- **Sub-MIPs and nested sub-MIPs: not the gap.** The `SubMip` profile phase counts
+  nested calls twice; top-level sub-MIP time is 3.2 s over 4 calls vs HiGHS 3.3 s over 57.
+  Disabling nested sub-MIPs made the lab slower (22.7 -> 39.5 s).
+- **Node objective limit, root-cut aging, and aging with search separation**: each
+  certified 0-2 of 7 orders at 20 s; aging plus `DISCOPT_HIGHS_SEARCH_SEPA` certified
+  0/7 with lower bounds (52.1-54.7).
+
+What would change this: fewer node-LP rows at the same root bound, or a root vertex that
+yields a better RENS neighbourhood. Neither is a faithful-port fix; both are new work.

@@ -732,7 +732,7 @@ const FEASTOL_SEPA: f64 = 1e-6;
 /// cap; neos-911970 unchanged (713,488 -> 715,507 iterations, 41.6 -> 40.5 s).
 ///
 /// Default OFF until its §5 panel; the row is in `docs/dev/flag-retirement-audit.md`.
-/// `DISCOPT_HIGHS_LP_LU_CARRY` (#2700, default OFF): the search's own LP solves (node
+/// `DISCOPT_HIGHS_LP_LU_CARRY` (#2700, default ON; `=0` opts out): the search's own LP solves (node
 /// LPs, their re-solves after separation, strong-branching probes) reuse the
 /// factorization the solve that returned their start basis ended on, when the start's
 /// basis matrix is exactly that one (`SimplexOptions::dual_lu_carry`). HiGHS's search
@@ -742,9 +742,11 @@ const FEASTOL_SEPA: f64 = 1e-6;
 /// (`DISCOPT_LP_DUAL_DSE_CARRY`), so a hit depends on the solve's own inputs alone.
 /// The LU it starts from carries the parent's product-form updates rather than a fresh
 /// factorization, so the pivot path can differ; verdicts, safe bounds and certificates
-/// are computed as before. Off until its MIPLIB-38 panel on this code (an earlier
-/// version, on a thread-scoped cache with the weights, measured geomean 0.972 against
-/// off, CI 0.937-1.007, before `main` carried the weights on the basis).
+/// are computed as before. Graduated 2026-12-22 on MIPLIB-38 (3 row orders x 38, Rust
+/// engine, 20 s, 0 incorrect): wall ON/OFF 0.993 (bootstrap 95% CI 0.953-1.035, 79
+/// timed rows), certified 102 vs 101; an earlier run with the dive reliability reset on
+/// read 0.984 (CI 0.923-1.048), 103 vs 102. Cert-clean and not harmful, and HiGHS's own
+/// behaviour (section 5 bar 2 reason (a)).
 pub(super) fn search_lu_carry_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
@@ -752,7 +754,7 @@ pub(super) fn search_lu_carry_enabled() -> bool {
         return v;
     }
     *ON.get_or_init(|| match std::env::var("DISCOPT_HIGHS_LP_LU_CARRY") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,

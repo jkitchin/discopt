@@ -208,7 +208,7 @@ pub struct SimplexOptions {
     /// Carry the factorization (with its product-form updates) an optimal solve ended
     /// on, on its returned basis, and reuse it when a start's basis matrix is exactly
     /// that one instead of factorizing (HiGHS keeps its factor across bound changes).
-    /// Set by the MILP search (`DISCOPT_HIGHS_LP_LU_CARRY`); off by default.
+    /// Off here; the MILP search sets it (`DISCOPT_HIGHS_LP_LU_CARRY`, default ON there).
     pub dual_lu_carry: bool,
     /// Recompute `x_B` and the reduced costs exactly only at refactorizations (and the
     /// loop's other exact anchors), as HiGHS does at `reinvert`, instead of also every
