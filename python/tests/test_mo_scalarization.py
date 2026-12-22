@@ -174,3 +174,19 @@ class TestNonconvexFront:
         obj = front.objectives()
         interior = ((obj[:, 0] > 0.05) & (obj[:, 1] > 0.05)).sum()
         assert interior >= 2
+
+
+def test_tchebycheff_objective_terms_that_cancel_at_some_weight():
+    """The two quadratics have opposite signs, so at one weight their ``x0`` terms cancel to
+    round-off. The weights were Parameters, and the exact-coefficient guard (#2090) refused
+    the model there, ending the whole sweep with ``ParameterCancellationError``."""
+    m = dm.Model("tcheb_cancel")
+    x = m.integer("x", shape=(2,), lb=0, ub=3)
+    m.subject_to(3 * x[0] + 3 * x[1] <= 8)
+    m.minimize(x[0])
+    square = 2 * (x[0] - 1) * (x[0] - 1)
+    objs = [-2 * x[0] + x[1] + square, 2 * x[0] + x[1] - square]
+    front = weighted_tchebycheff(m, objs, senses=["max", "max"], n_weights=9)
+    # The nondominated points, by enumeration of the 6 feasible ones.
+    got = sorted(map(tuple, np.round(front.objectives(), 5)))
+    assert got == [(-1.0, 3.0), (4.0, 0.0)]

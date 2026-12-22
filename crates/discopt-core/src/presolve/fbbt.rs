@@ -1833,15 +1833,36 @@ pub(crate) fn expr_children(node: &ExprNode) -> Vec<ExprId> {
     }
 }
 
-/// The argument domain a node imposes, `(argument, interval)`: `log` / `log2` /
-/// `log10` / `sqrt` need a nonnegative argument, `log1p` one `>= -1`, and a power
-/// with a constant non-integer exponent a nonnegative base (#1982 / #1979).
+/// The argument domains a node imposes, `(argument, interval)`: `log` / `log2` /
+/// `log10` / `sqrt` / `entropy` and both arguments of `centropy` need a nonnegative
+/// argument, `log1p` one `>= -1`, `asin` / `acos` / `atanh` one in `[-1, 1]`, `acosh`
+/// one `>= 1`, and a power with a constant non-integer exponent a nonnegative base
+/// (#1982 / #1979). `_relax/function_domains.py` `CLOSED_DOMAINS` is the same table.
+fn node_domains(arena: &ExprArena, node: &ExprNode) -> [Option<(ExprId, Interval)>; 2] {
+    if let ExprNode::FunctionCall {
+        func: MathFunc::Centropy,
+        args,
+    } = node
+    {
+        let nonneg = |a: &ExprId| (*a, Interval::new(0.0, f64::INFINITY));
+        return [args.first().map(nonneg), args.get(1).map(nonneg)];
+    }
+    [node_domain(arena, node), None]
+}
+
+/// [`node_domains`] for the nodes that restrict one argument.
 fn node_domain(arena: &ExprArena, node: &ExprNode) -> Option<(ExprId, Interval)> {
     match node {
         ExprNode::FunctionCall { func, args } if !args.is_empty() => match func {
-            MathFunc::Log | MathFunc::Log2 | MathFunc::Log10 | MathFunc::Sqrt => {
-                Some((args[0], Interval::new(0.0, f64::INFINITY)))
+            MathFunc::Log
+            | MathFunc::Log2
+            | MathFunc::Log10
+            | MathFunc::Sqrt
+            | MathFunc::Entropy => Some((args[0], Interval::new(0.0, f64::INFINITY))),
+            MathFunc::Asin | MathFunc::Acos | MathFunc::Atanh => {
+                Some((args[0], Interval::new(-1.0, 1.0)))
             }
+            MathFunc::Acosh => Some((args[0], Interval::new(1.0, f64::INFINITY))),
             MathFunc::Log1p => Some((args[0], Interval::new(-1.0, f64::INFINITY))),
             _ => None,
         },
@@ -1866,7 +1887,7 @@ pub fn has_function_domain(arena: &ExprArena, root: ExprId) -> bool {
             continue;
         }
         let node = arena.get(id);
-        if node_domain(arena, node).is_some() {
+        if node_domains(arena, node)[0].is_some() {
             return true;
         }
         stack.extend(expr_children(node));
@@ -1911,7 +1932,7 @@ pub fn impose_function_domains_counted(
             continue;
         }
         let node = arena.get(id);
-        if let Some((arg, dom)) = node_domain(arena, node) {
+        for (arg, dom) in node_domains(arena, node).into_iter().flatten() {
             backward_propagate_counted(arena, arg, dom, node_bounds, var_bounds, reduce_counts);
         }
         stack.extend(expr_children(node));

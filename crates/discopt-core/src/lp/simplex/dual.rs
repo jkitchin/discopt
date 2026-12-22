@@ -266,7 +266,8 @@ pub(super) const SIMPLEX_UPDATE_LIMIT: usize = 5000;
 /// projection retry (`DISCOPT_NS_PROJECT_BASIS`) fixed it. On that base: MIPLIB
 /// population certified 21 -> 22, MIPLIB-38 32 -> 33, MINLP corpus 60 -> 60, no
 /// soundness problem. The panels are in `docs/dev/performance-plan.md` §185 and the
-/// flag audit row.
+/// flag audit row. On a random 1,184 of MINLPLib's 1,609 instances (#2792, §205) it is
+/// neutral, and the certificates it moves are path variance.
 ///
 /// Path-changing (the refactorization points reseed `x_B` and the duals exactly), so
 /// read once per process. Unset / `1` / `on` uses the clock, `0` / `off` restores the
@@ -1067,7 +1068,7 @@ impl DseCarry {
 /// of 4,600 BTRANs in 28 s. HiGHS recomputes them all. The weights are the ones a
 /// recomputation gives, up to the drift of their updates; they rank leaving rows and
 /// decide nothing else. Applies from [`DSE_CARRY_ROWS_MIN`] rows. Default ON (panel:
-/// performance-plan section 205); `=0` carries weights only between identical matrices.
+/// performance-plan section 206); `=0` carries weights only between identical matrices.
 /// Garbage is refused.
 pub(crate) fn dual_dse_carry_rows_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1086,7 +1087,7 @@ pub(crate) fn dual_dse_carry_rows_enabled() -> bool {
 /// at 5,000 rows, a millisecond or two at 300, where there is little to save and HiGHS's
 /// way is kept. Carried weights equal recomputed ones up to rounding, but they break the
 /// ties of a degenerate LP differently: `enlight_hard` (300 rows) certified in 33 of 40
-/// runs with the carry and 37 without. performance-plan section 205.
+/// runs with the carry and 37 without. performance-plan section 206.
 const DSE_CARRY_ROWS_MIN: usize = 500;
 
 /// Whether an LP of `m` rows keeps its weights across a change of rows.

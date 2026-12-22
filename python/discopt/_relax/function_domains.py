@@ -1,18 +1,18 @@
 """Linear rows implied by the domains of a model's functions (#1979).
 
 ``log(t)``, ``log2``, ``log10`` and ``sqrt(t)`` are real only for ``t >= 0`` (``log``
-for ``t > 0``), ``log1p(t)`` for ``t >= -1``, and ``t ** p`` with a constant
-non-integer ``p`` for ``t >= 0``. A model is evaluable -- and a point can be its
-optimum -- only where those hold, the same semantics the interval rules already
-assume (``interval_pow`` clamps the base; the backward ``log`` rule maps ``(-inf, hi]``
-to ``[0, e^hi]``). When the argument ``t`` is AFFINE in the model's variables, the
-domain is a linear row ``t >= lo``, and handing it to the LP relaxation and to OBBT
-lets them use it: on ``ex8_5_*`` the objective's ``log(x3 - x5)`` gives
-``x3 - x5 >= 0``, which with the model's linear rows (``x5 = 0.14998 * (x0 + x1 + x2)``,
-``x0 + x1 + x2 = 1``) puts ``x3 >= 0.14998`` -- the bound that moves the objective's
-``x4 / x3`` pole off the box. A single-variable argument is a plain bound, which the
-FBBT domain pass (``presolve/fbbt.rs`` ``impose_function_domains``) already applies,
-so only arguments over two or more variables are returned.
+for ``t > 0``), ``log1p(t)`` for ``t >= -1``, and ``t ** p`` with a constant non-integer
+``p`` for ``t >= 0``; :data:`CLOSED_DOMAINS` lists the rest. A model is evaluable -- and
+a point can be its optimum -- only where those hold, the same semantics the interval
+rules already assume (``interval_pow`` clamps the base; the backward ``log`` rule maps
+``(-inf, hi]`` to ``[0, e^hi]``). When the argument ``t`` is AFFINE in the model's
+variables, the domain is a linear row ``t >= lo``, and handing it to the LP relaxation
+and to OBBT lets them use it: on ``ex8_5_*`` the objective's ``log(x3 - x5)`` gives ``x3
+- x5 >= 0``, which with the model's linear rows (``x5 = 0.14998 * (x0 + x1 + x2)``, ``x0
++ x1 + x2 = 1``) puts ``x3 >= 0.14998`` -- the bound that moves the objective's ``x4 /
+x3`` pole off the box. A single-variable argument is a plain bound, which the FBBT
+domain pass (``presolve/fbbt.rs`` ``impose_function_domains``) already applies, so only
+arguments over two or more variables are returned.
 
 Gated, with the FBBT sign/domain rules, by ``DISCOPT_FBBT_SIGN_DOMAIN`` (default ON
 since its bundle graduation; ``=0`` opts out).
@@ -26,8 +26,21 @@ import numpy as np
 
 from discopt.modeling.core import BinaryOp, Constant, Expression, FunctionCall, Model
 
-#: Lower edge of each function's argument domain.
-_DOMAIN_LO = {"log": 0.0, "log2": 0.0, "log10": 0.0, "sqrt": 0.0, "log1p": -1.0}
+#: The closed domain ``[lo, hi]`` of each restricted function's arguments, in order.
+#: The Rust FBBT domain pass (``presolve/fbbt.rs`` ``node_domains``) holds the same table.
+CLOSED_DOMAINS: dict[str, tuple[tuple[float, float], ...]] = {
+    "sqrt": ((0.0, np.inf),),
+    "log": ((0.0, np.inf),),
+    "log2": ((0.0, np.inf),),
+    "log10": ((0.0, np.inf),),
+    "log1p": ((-1.0, np.inf),),
+    "entropy": ((0.0, np.inf),),
+    "centropy": ((0.0, np.inf), (0.0, np.inf)),
+    "asin": ((-1.0, 1.0),),
+    "acos": ((-1.0, 1.0),),
+    "acosh": ((1.0, np.inf),),
+    "atanh": ((-1.0, 1.0),),
+}
 
 
 def function_domains_enabled() -> bool:
@@ -41,10 +54,11 @@ def function_domains_enabled() -> bool:
     )
 
 
-def _domain_arg(node: Expression):
-    """``(argument, lo)`` when ``node`` requires ``argument >= lo``, else ``None``."""
-    if isinstance(node, FunctionCall) and node.func_name in _DOMAIN_LO and node.args:
-        return node.args[0], _DOMAIN_LO[node.func_name]
+def _domain_args(node: Expression) -> list[tuple[Expression, float, float]]:
+    """``(argument, lo, hi)`` for each argument ``node`` requires in ``[lo, hi]``."""
+    if isinstance(node, FunctionCall):
+        doms = CLOSED_DOMAINS.get(node.func_name, ())
+        return [(a, lo, hi) for a, (lo, hi) in zip(node.args, doms)]
     if isinstance(node, BinaryOp) and node.op == "**" and isinstance(node.right, Constant):
         p = np.asarray(node.right.value)
         # The 1e-12 tolerance is deliberate here, unlike the FBBT sites made exact in #2194/#2195:
@@ -52,8 +66,8 @@ def _domain_arg(node: Expression):
         # `base >= 0` domain row, which can loosen a relaxation but never cut a
         # feasible point.
         if p.ndim == 0 and np.isfinite(float(p)) and abs(float(p) - round(float(p))) >= 1e-12:
-            return node.left, 0.0
-    return None
+            return [(node.left, 0.0, np.inf)]
+    return []
 
 
 def affine_domain_rows(model: Model) -> list[tuple[dict[int, float], float, float]]:
@@ -94,9 +108,7 @@ def _affine_domain_rows(model: Model) -> list[tuple[dict[int, float], float, flo
         if id(node) in seen:
             continue
         seen.add(id(node))
-        dom = _domain_arg(node)
-        if dom is not None:
-            arg, lo = dom
+        for arg, dlo, dhi in _domain_args(node):
             try:
                 terms, const = _extract_linear_coefficients_sparse(arg, model, n)
             except (_NotLinearError, ValueError, TypeError):
@@ -105,7 +117,10 @@ def _affine_domain_rows(model: Model) -> list[tuple[dict[int, float], float, flo
                 terms = {int(j): float(a) for j, a in terms.items() if a != 0.0}
                 ok = len(terms) >= 2 and np.isfinite(const)
                 if ok and all(np.isfinite(a) for a in terms.values()):
-                    key = (tuple(sorted(terms.items())), float(const), float(lo))
-                    rows[key] = (terms, float(const), float(lo))
+                    sides = [(terms, float(const), dlo)]
+                    if np.isfinite(dhi):  # ``t <= hi`` is ``-t >= -hi``
+                        sides.append(({j: -a for j, a in terms.items()}, -float(const), -dhi))
+                    for row in sides:
+                        rows[(tuple(sorted(row[0].items())), row[1], row[2])] = row
         stack.extend(_children(node))
     return list(rows.values())

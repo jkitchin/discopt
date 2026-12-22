@@ -27905,7 +27905,71 @@ limits are about 10 s each. Counting exposed a quadratic start in the partitione
 Dynamic ng-route relaxation and bucket graphs for routing at scale, cheaper lot-sizing pricing
 (a dynamic program instead of a MILP), and a cost model for the advisor.
 
-## 205. #2795: the Rust MILP route against HiGHS, and orbitopes in any column order (2026-12-22)
+## 205. #2792: the refactorization clock over MINLPLib, and two lost certificates (2026-12-22)
+
+`DISCOPT_LP_REFAC_SYNTHETIC_CLOCK` went default ON (section 185) on MIPLIB and the in-repo
+corpus. On MINLPLib, kall_congruentcircles_c61 and kall_diffcircles_9 then stopped certifying in
+60 s on the native spatial kernel, and certify with `=0` (reproduced on `21f94c7`). All
+measurements here are on that commit; nothing in the solver changed.
+
+**Result: the clock stays ON.** The panel is neutral, and the two losses are path variance.
+
+### 205.1 The two reported instances
+
+- Other fixed intervals with the clock OFF, 60 s. c61 certifies at 40, 44, 47, 48, 49, 52, 64 and
+  100 and fails at 56 (nodes 9.5k to 92k). diffcircles_9 certifies at 40, 48, 56, 64 and 100 and
+  fails at 44, 47, 49 and 52. The default 48 is a good draw for both.
+- Shift control: both arms at the same random shifts (1e-12 to 1e-8) of the cutoff that the
+  kernel's root box is tightened with, 14 shifts, 30 s.
+
+| instance | OFF certified | ON certified |
+|---|---|---|
+| kall_congruentcircles_c61 | 8/14 | 10/14 |
+| kall_diffcircles_9 | 11/14 | 10/14 |
+
+- An earlier hand-picked set (0, +-1e-12, +-1e-9, 1e-7, 1e-6, 1e-5; 60 s) read OFF 15/16, ON 8/16.
+  It includes the unshifted runs that got the instances reported, and its larger shifts repeat
+  trees, so the random set replaced it. It is recorded because it points the other way.
+
+### 205.2 The panel
+
+`discopt_benchmarks/scripts/refac_clock_corpus_panel.py run`, MINLPLib `.nl` in seeded random
+order, 30 s, 3 solves in parallel on 4 cores, fresh process per solve. **Stopped at 1,184 of 1,609
+instances (74%)**: the order is random, so this is an unbiased sample, but it is not the whole
+library. 410 of the 1,184 never reach the fixed interval, so their ON solve is the same solve and
+was not run (checked on the pairs certified in both arms that were run both ways, in a
+48-instance pilot at 10 s and an 8-instance trial: same nodes and bound on all).
+
+| | OFF | ON |
+|---|---|---|
+| solved | 529 | 524 |
+| wrong | 0 | 0 |
+| incumbents verified | 1,043 | 1,046 |
+
+- 11 lost, 6 gained (sign test p = 0.33). Both solved and run (284): wall geomean ON/OFF 1.003 (sd
+  log 0.178), nodes 1.033. Uncertified in both: bound better with ON on 83, worse on 88.
+- The 17 movers, two more interleaved repetitions: 12 do not repeat. Lost in 3 of 3:
+  kall_congruentcircles_c61, m7_ar4_1, clay0304hfsg, sssd20-08. Gained in 3 of 3: sssd22-08.
+- A path that is the same in each repetition loses each time, so repeating does not show a clock
+  effect. Control (`perturb --kind objective`): the objective times `1 + shift`, 12 random
+  shifts of 1e-12 to 1e-8, 30 s:
+
+| instance | plain runs | OFF certified | ON certified |
+|---|---|---|---|
+| m7_ar4_1 | lost 3/3 | 10/12 | 11/12 |
+| clay0304hfsg | lost 3/3 | 10/12 | 6/12 |
+| sssd20-08 | lost 3/3 | 8/12 | 8/12 |
+| sssd22-08 | gained 3/3 | 4/12 | 6/12 |
+| total | | 32/48 | 31/48 |
+
+With 205.1's two, 51/76 in each arm. clay0304hfsg is the only one that leans against the clock
+(Fisher p = 0.19), which 12 shifts do not separate from chance. Watch it in later panels.
+
+Bar 1 is clean and bar 2 neutral, which keeps a faithful HiGHS component. For the next flag panel:
+one solve per arm cannot tell a lost certificate from a changed path. Draw several perturbed
+solves per arm before calling a mover a regression.
+
+## 206. #2795: the Rust MILP route against HiGHS, and orbitopes in any column order (2026-12-22)
 
 **Question.** After #2782 the Rust MILP route certified 34 of 44 solves of 22 MINLPLib binary
 quadratic and assignment models at 30 s, HiGHS 42, with a both-certified wall geomean of 1.49.
@@ -27914,7 +27978,7 @@ Where does the time go, and which certificates can be reached?
 **Protocol.** `scip_parity_panel.py run --arms highs,rust`, 30 s, 2 workers, 2 repetitions,
 `highspy` blocked in the Rust arm. HiGHS may use up to 4 threads, the Rust engine uses one.
 
-### 205.1 Result
+### 206.1 Result
 
 | | issue baseline | this branch before merging #2700 | merged tree, final code |
 |---|---|---|---|
@@ -27943,7 +28007,7 @@ not explained beyond load. #2700's factorization carry changes paths on this cla
 turned off, the harness read 34 certified of 43 Rust solves, so it is not what separates the
 columns.
 
-### 205.2 What was found
+### 206.2 What was found
 
 Time outside the search (no effect on it):
 
@@ -27992,7 +28056,7 @@ now moved (same nodes and LP iterations on 5 instances, about 6 % less wall).
 With all six flags off and before the merge, nodes, objective and bound equal the old engine's on
 7 models under node limits; LP iterations differ by 31 and 16 on two of them.
 
-### 205.3 Orbitopes in any column order
+### 206.3 Orbitopes in any column order
 
 graphpart_clique-20 certified in 1.0 s, and in none of three row/column permutations within
 28 s, before and after the changes above; HiGHS (one thread) takes 2.1 s on two of them. The
@@ -28023,7 +28087,7 @@ The panel's own bar (a net gain on MIPLIB) and its 2e median (0.019 -> 0.025 ove
 one of which the flag acts) do not pass; it is neutral there and graduates on the class it is
 for.
 
-### 205.4 Section 5 panels
+### 206.4 Section 5 panels
 
 - **MIPLIB-38, all six flags together, merged tree and final code**, 3 orderings, 20 s (228
   checks): 0 problems, certified 100 = 100, 0 dual losses, no incumbent lost, median primal gap
@@ -28035,7 +28099,7 @@ for.
   interleaved repetitions at 40 s both arms certify, 22.9, 21.0, 24.8 s with the flags off and
   22.1, 22.9, 21.2 on.
 
-### 205.5 What is left
+### 206.5 What is left
 
 On row and column permutations at 28 s the Rust engine certifies tls5 in 0 of 3, edgecross20-040
 in 0 of 3 and edgecross10-050 in at most 1 of 3, where one-thread HiGHS certifies edgecross20-040

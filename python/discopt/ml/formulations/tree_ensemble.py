@@ -20,6 +20,11 @@ if TYPE_CHECKING:
     from discopt.modeling.core import Model, Variable
 
 
+#: Growth of the separation band with the threshold: ``split_eps * 1e-3`` is 1e-8 per
+#: unit of ``|thr|``, ten times the 1e-9 relative slack a row check allows for noise.
+_BAND_GROWTH = 1e-3
+
+
 class TreeEnsembleFormulation:
     """Embed a tree ensemble as MILP constraints.
 
@@ -75,7 +80,21 @@ class TreeEnsembleFormulation:
         the direction that admits values the tree never attains. A tree is
         piecewise constant, so this costs no attainable leaf value in an
         unconstrained optimization; it can only bite a model whose other
-        constraints pin an input onto a threshold, and then it says so.
+        constraints pin an input onto a threshold, and then it says so. The one
+        exception is a leaf reached at a single value: with ``thr`` equal to the
+        input's lower bound, only ``x[j] == thr`` goes left, so that leaf is given
+        up and the optimum is over the others.
+
+        ``split_eps`` is the half-width at a threshold of magnitude up to 1e3. The
+        band applied at ``thr`` is ``split_eps * max(1, 1e-3 * |thr|)``, because the
+        slack a solver may leave in a row grows with the row's terms and a fixed
+        1e-5 is inside it at ``thr = 1e5``. ``split_eps=0`` still means no band.
+
+        A leaf whose separated path leaves no input inside ``input_bounds`` is
+        fixed off. Its rows alone say the same thing, but only to within the
+        tolerance: with a threshold on the box edge they miss by exactly
+        ``split_eps``, less than the slack a bound of 100 is allowed, and the
+        unreachable leaf could be claimed.
 
         None of this applies to an integer feature (``integer_features``), whose
         two sides are separated exactly.
@@ -148,10 +167,12 @@ class TreeEnsembleFormulation:
 
             # Split constraints for each leaf's root-to-leaf path
             for l_idx, leaf in enumerate(leaves):
+                box_lo, box_hi = lb_arr.copy(), ub_arr.copy()
                 for node, direction in tree.leaf_ancestors(leaf):
                     j = int(tree.feature[node])
                     thr = float(tree.threshold[node])
-                    side_lo, side_hi = thr - self._split_eps, thr + self._split_eps
+                    eps = self._split_eps * max(1.0, _BAND_GROWTH * abs(thr))
+                    side_lo, side_hi = thr - eps, thr + eps
                     if self._integer[j]:
                         axis = np.zeros(ens.n_features)
                         axis[j] = 1.0
@@ -175,6 +196,7 @@ class TreeEnsembleFormulation:
                         # thresholds, so a non-selected leaf's row never cuts a
                         # feasible point (F2).
                         rhs_thr = side_lo
+                        box_hi[j] = min(box_hi[j], rhs_thr)
                         M_j = max(float(ub_arr[j]) - rhs_thr, 0.0)
                         m.subject_to(
                             inputs[j] <= rhs_thr + M_j * (1 - z[l_idx]),
@@ -186,11 +208,14 @@ class TreeEnsembleFormulation:
                         # lower bound when z=0 and clamps to 0 for out-of-box
                         # thresholds (F2).
                         rhs_thr = side_hi
+                        box_lo[j] = max(box_lo[j], rhs_thr)
                         M_j = max(rhs_thr - float(lb_arr[j]), 0.0)
                         m.subject_to(
                             inputs[j] >= rhs_thr - M_j * (1 - z[l_idx]),
                             name=f"{pfx}_t{t}_sR_{node}_{l_idx}",
                         )
+                if np.any(box_lo > box_hi):
+                    m.subject_to(z[l_idx] == 0, name=f"{pfx}_t{t}_off_{l_idx}")
 
             # Tree output: sum of z[l] * leaf_value[l]
             leaf_vals = np.array(

@@ -25,6 +25,7 @@ from typing import Any, NamedTuple, Optional, Union, cast
 import numpy as np
 
 from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS, is_effectively_finite
+from discopt._relax.function_domains import CLOSED_DOMAINS
 from discopt.modeling.core import (
     _BLOCK_ROWS,
     _SELECT_ONE_ROWS,
@@ -921,6 +922,7 @@ _RESTRICTED_DOMAINS: dict[str, tuple[Callable[[float, float], bool], str]] = {
     "log10": (lambda lo, hi: lo < 0.0, "x > 0"),
     "log1p": (lambda lo, hi: lo < -1.0, "x > -1"),
     "entropy": (lambda lo, hi: lo < 0.0, "x >= 0"),
+    "centropy": (lambda lo, hi: lo < 0.0, "x >= 0"),
     "asin": (lambda lo, hi: lo < -1.0 or hi > 1.0, "-1 <= x <= 1"),
     "acos": (lambda lo, hi: lo < -1.0 or hi > 1.0, "-1 <= x <= 1"),
     "acosh": (lambda lo, hi: lo < 1.0, "x >= 1"),
@@ -1194,18 +1196,7 @@ def _big_m_unavailable(constraint: Constraint, model: Model) -> bool:
 
 #: The closed domain of each :data:`_RESTRICTED_DOMAINS` function's argument: a
 #: row using the function is undefined at an argument outside it.
-_CLOSED_DOMAINS: dict[str, tuple[float, float]] = {
-    "sqrt": (0.0, np.inf),
-    "log": (0.0, np.inf),
-    "log2": (0.0, np.inf),
-    "log10": (0.0, np.inf),
-    "log1p": (-1.0, np.inf),
-    "entropy": (0.0, np.inf),
-    "asin": (-1.0, 1.0),
-    "acos": (-1.0, 1.0),
-    "acosh": (1.0, np.inf),
-    "atanh": (-1.0, 1.0),
-}
+_CLOSED_DOMAINS: dict[str, tuple[float, float]] = {n: d[0] for n, d in CLOSED_DOMAINS.items()}
 
 
 def _restricted_arguments(expr: Expression) -> list[tuple[Expression, tuple[float, float]]]:
