@@ -533,12 +533,57 @@ fn h<T: Hash>(t: T) -> u64 {
     s.finish()
 }
 
+/// The splitmix64 finaliser: a bijection of `u64` that mixes every input bit.
+fn mix(x: u64) -> u64 {
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// The new colour of a vertex: its own, and the multiset of its incident
+/// `(coefficient, neighbour colour)` pairs as a sum of mixed terms, so the neighbours
+/// need no sorting (#2720). A collision only merges two cells: the partition is a
+/// guide, and `verify` checks every candidate exactly.
+fn recolour(own: u64, adj: &[(usize, u64)], nbr: &[u64]) -> u64 {
+    let sum = adj.iter().fold(0u64, |s, &(k, v)| {
+        s.wrapping_add(mix(v.wrapping_add(nbr[k])))
+    });
+    mix(mix(own.wrapping_add(0x9e37_79b9_7f4a_7c15)) ^ sum)
+}
+
+/// A sparse matrix's nonzeros by row or by column: `(index, mixed coefficient)`.
+struct Adjacency {
+    start: Vec<usize>,
+    entry: Vec<(usize, u64)>,
+}
+
+impl Adjacency {
+    fn new(lists: impl Iterator<Item = Vec<(usize, u64)>>) -> Self {
+        let (mut start, mut entry) = (vec![0], Vec::new());
+        for list in lists {
+            entry.extend(list.into_iter().map(|(k, v)| (k, mix(v))));
+            start.push(entry.len());
+        }
+        Adjacency { start, entry }
+    }
+
+    fn recolour(&self, own: &[u64], nbr: &[u64]) -> Vec<u64> {
+        own.iter()
+            .enumerate()
+            .map(|(i, &c)| recolour(c, &self.entry[self.start[i]..self.start[i + 1]], nbr))
+            .collect()
+    }
+}
+
 type ColKey = (bool, bool, u64, u64, u64);
 
 struct Graph<'a> {
     f: &'a Form<'a>,
     /// CSR of the rows: `(col, coef bits)`.
     rows: Vec<Vec<(usize, u64)>>,
+    /// The same nonzeros by row and by column, for [`Graph::refine`].
+    by_row: Adjacency,
+    by_col: Adjacency,
     colkey: Vec<ColKey>,
     /// Row signature (sorted `(col, coef)`, `b`) -> multiplicity.
     sigs: HashMap<(Vec<(usize, u64)>, u64), usize>,
@@ -579,9 +624,20 @@ impl<'a> Graph<'a> {
             s.sort_unstable();
             *sigs.entry((s, bits(f.b[i]))).or_insert(0) += 1;
         }
+        let by_row = Adjacency::new(rows.iter().cloned());
+        let by_col = Adjacency::new((0..f.n).map(|j| {
+            let (ri, vs) = f.csc.col(j);
+            ri.iter()
+                .zip(vs)
+                .filter(|(_, &v)| v != 0.0)
+                .map(|(&i, &v)| (i, bits(v)))
+                .collect()
+        }));
         Graph {
             f,
             rows,
+            by_row,
+            by_col,
             colkey,
             sigs,
             deadline: None,
@@ -590,9 +646,7 @@ impl<'a> Graph<'a> {
 
     /// Colour refinement to a fixpoint: `(column colours, row colours, rounds)`.
     fn refine(&self, mut cc: Vec<u64>, mut rc: Vec<u64>) -> (Vec<u64>, Vec<u64>, usize) {
-        let f = self.f;
         let mut ncls = usize::MAX;
-        let mut buf: Vec<(u64, u64)> = Vec::new();
         for it in 0..1000 {
             if self
                 .deadline
@@ -600,28 +654,8 @@ impl<'a> Graph<'a> {
             {
                 return (cc, rc, REFINE_STOPPED);
             }
-            let nr: Vec<u64> = (0..f.m)
-                .map(|i| {
-                    buf.clear();
-                    buf.extend(self.rows[i].iter().map(|&(j, v)| (v, cc[j])));
-                    buf.sort_unstable();
-                    h((rc[i], &buf))
-                })
-                .collect();
-            let nc: Vec<u64> = (0..f.n)
-                .map(|j| {
-                    let (ri, vs) = f.csc.col(j);
-                    buf.clear();
-                    buf.extend(
-                        ri.iter()
-                            .zip(vs)
-                            .filter(|(_, &v)| v != 0.0)
-                            .map(|(&i, &v)| (bits(v), nr[i])),
-                    );
-                    buf.sort_unstable();
-                    h((cc[j], &buf))
-                })
-                .collect();
+            let nr = self.by_row.recolour(&rc, &cc);
+            let nc = self.by_col.recolour(&cc, &nr);
             let k = distinct(&nc) + distinct(&nr);
             cc = nc;
             rc = nr;

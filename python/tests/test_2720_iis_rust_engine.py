@@ -4,6 +4,8 @@
   finishing it (``_iis_backend._CutWorker``).
 * A MILP whose root LP is infeasible is settled there: the root node reuses the root
   LP's basis and the HiGHS-design search does not solve the same LP again.
+* A probe near the last feasible ones is decided by completing one of their points
+  (``RustBackend._complete``) instead of a search.
 """
 
 from __future__ import annotations
@@ -17,7 +19,9 @@ import threading
 import time
 
 import discopt._iis_backend as backend
+import numpy as np
 import pytest
+import scipy.sparse as sp
 
 
 @pytest.fixture
@@ -102,3 +106,72 @@ print(json.dumps([st, _rust.profile_counters_py()]))
     assert status == "infeasible"
     assert ctr["HighsRouteRootInfeasible"] == 1
     assert ctr["HighsMipSearchRuns"] == 0
+
+
+def _mixed_backend():
+    """``x0, x1`` integer in [0, 3], ``y`` continuous in [0, 10]; rows ``x0 + y >= 4.5``,
+    ``x1 - y >= -2.5`` and ``x0 + x1 + y <= 8``."""
+    A = sp.csc_matrix(np.array([[1.0, 0, 1], [0, 1, -1], [1, 1, 1]]))
+    lo, hi = np.array([4.5, -2.5, -np.inf]), np.array([np.inf, np.inf, 8.0])
+    lb, ub = np.zeros(3), np.array([3.0, 3.0, 10.0])
+    isint = np.array([True, True, False])
+    b = backend.make_backend("rust", A, lo, hi, lb, ub, isint)
+    b._try_s = 0.0  # an attempt is always worth it here
+    return b, A, lo, hi, lb, ub, isint
+
+
+def _stop():
+    return time.perf_counter() + 30
+
+
+def test_a_probe_is_decided_from_a_recent_probes_point():
+    b, A, lo, hi, lb, ub, isint = _mixed_backend()
+    relaxed = np.array([-np.inf, -2.5, -np.inf])
+    b.configure(relaxed, hi, lb, ub, isint)
+    assert b.run("choose", _stop()) == backend.OPTIMAL
+    # A point of the relaxed set that violates the restored row, and whose integers
+    # admit a completion in ``y`` alone (3 + y >= 4.5, y <= 4.5, 5 + y <= 8).
+    b._points = [np.array([3.0, 2.0, 0.0])]
+    b._search = lambda *a: pytest.fail("searched although a recent point completes")
+    b.configure(lo, hi, lb, ub, isint)
+    assert b.run("choose", _stop()) == backend.OPTIMAL
+    assert (b.n_reuse_tries, b.n_reuse_hits) == (1, 1)
+    x = b.point()
+    assert x[:2].tolist() == [3.0, 2.0]
+    ax = A @ x
+    assert np.all(ax >= lo - 1e-6) and np.all(ax <= hi + 1e-6)
+    assert np.all(x >= lb) and np.all(x <= ub)
+
+
+def test_a_recent_point_that_does_not_complete_decides_nothing():
+    b, _, lo, hi, lb, ub, isint = _mixed_backend()
+    b._feas_s = 1.0
+    b._points = [np.array([0.0, 0.0, 0.0])]  # 0 + y >= 4.5 and y <= 2.5: no completion
+    assert b.run("choose", _stop()) == backend.OPTIMAL
+    assert (b.n_reuse_tries, b.n_reuse_hits) == (1, 0)
+    # An infeasible set stays infeasible, whatever points are at hand.
+    b._feas_s = 1.0
+    b.configure(np.array([15.0, -2.5, -np.inf]), hi, lb, ub, isint)
+    assert b.run("choose", _stop()) == backend.INFEASIBLE
+    assert (b.n_reuse_tries, b.n_reuse_hits) == (2, 0)
+
+
+def test_the_presolve_free_probe_never_reuses_a_point():
+    """It is the strict route a presolve-on claim is checked against (#1634)."""
+    b, *_ = _mixed_backend()
+    b._feas_s = 1.0
+    b._points = [np.array([3.0, 2.0, 1.5])]
+    assert b.run("off", _stop()) == backend.OPTIMAL
+    assert b.n_reuse_tries == 0
+
+
+def test_point_reuse_opt_out(monkeypatch):
+    monkeypatch.setenv("DISCOPT_IIS_RUST_REUSE", "0")
+    b, *_ = _mixed_backend()
+    b._feas_s = 1.0
+    b._points = [np.array([3.0, 2.0, 1.5])]
+    assert b.run("choose", _stop()) == backend.OPTIMAL
+    assert b.n_reuse_tries == 0
+    monkeypatch.setenv("DISCOPT_IIS_RUST_REUSE", "yes")
+    with pytest.raises(ValueError, match="DISCOPT_IIS_RUST_REUSE"):
+        _mixed_backend()

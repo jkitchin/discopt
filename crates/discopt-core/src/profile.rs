@@ -270,6 +270,8 @@ counters!(
     HighsRouteRootSbSkipped,
     // #2720: the root node's LP was proved infeasible, so the HiGHS search did not run.
     HighsRouteRootInfeasible,
+    // #2720: a zero-objective model went to the search without the root pump and dive.
+    FeasibilitySearchFirst,
     // #2720: a repair LP solved by the dual simplex from its logical basis.
     MilpPresolveRepairWarm,
     // Gap plan P3: the root loop's c-MIR phase handed over to GMI.

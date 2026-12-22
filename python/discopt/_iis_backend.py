@@ -45,6 +45,29 @@ OTHER = "other"
 _INF = 1e20
 
 
+#: Point reuse (``RustBackend._complete``): how many recent points are kept, how many
+#: completion LPs one attempt may solve and for how long, and how many times the cost of
+#: an attempt a feasible probe's search must take for an attempt to be worth it (an
+#: attempt also runs, for nothing, on the infeasible probes).
+_REUSE_POINTS = 6
+_REUSE_LPS = 2
+_REUSE_LP_S = 1.0
+_REUSE_WORTH = 5.0
+
+
+def _rust_reuse_enabled() -> bool:
+    """``DISCOPT_IIS_RUST_REUSE`` (#2720): try the last probes' points on a new probe
+    before searching for one (:meth:`RustBackend._complete`). Default ON; ``=0`` opts
+    out. A reused point is held to the check every probe point gets, so this changes how
+    a feasible probe is decided, never what may be claimed infeasible."""
+    import os
+
+    v = os.environ.get("DISCOPT_IIS_RUST_REUSE", "1").strip()
+    if v not in ("0", "1"):
+        raise ValueError(f"DISCOPT_IIS_RUST_REUSE must be 0 or 1, got {v!r}")
+    return v == "1"
+
+
 def _rust_compact_enabled() -> bool:
     """``DISCOPT_IIS_RUST_COMPACT``: solve each Rust probe on its own rows and columns
     (:meth:`RustBackend._compact`, #2225). Default on; ``=0`` solves the whole model,
@@ -387,6 +410,13 @@ class RustBackend:
         self._xc_key: Any = None
         self._xc: Any = None
         self._xc_map: Any = None
+        self._reuse_on = _rust_reuse_enabled()
+        self._points: list[np.ndarray] = []
+        # Running costs: a feasible probe's search, and a reuse attempt.
+        self._feas_s = 0.0
+        self._try_s = 0.01
+        self.n_reuse_tries = 0
+        self.n_reuse_hits = 0
 
     def configure(self, rlo, rhi, lb, ub, integ) -> None:
         self._cfg = [
@@ -469,6 +499,99 @@ class RustBackend:
         return str(interruptible(lambda: self._run(presolve, stop, max_nodes), INTERRUPTED))
 
     def _run(self, presolve: str, stop: float, max_nodes: Optional[int]) -> str:
+        if not (self._reuse_on and presolve != "off" and self._cfg[4].any()):
+            return self._search(presolve, stop, max_nodes)
+        t0 = time.perf_counter()
+        if self._points and self._feas_s > _REUSE_WORTH * self._try_s:
+            self.n_reuse_tries += 1
+            y = self._complete(self._points, stop)
+            t1 = time.perf_counter()
+            self._try_s += 0.2 * (t1 - t0 - self._try_s)
+            t0 = t1
+            if y is not None:
+                self.n_reuse_hits += 1
+                self._last, self._ladder_x = None, y
+                self._remember(y)
+                return OPTIMAL
+        status = self._search(presolve, stop, max_nodes)
+        if status == OPTIMAL:
+            took = time.perf_counter() - t0
+            self._feas_s += (0.2 if self._points else 1.0) * (took - self._feas_s)
+            self._remember(self.point())
+        return status
+
+    def _remember(self, x: np.ndarray) -> None:
+        self._points.append(x)
+        del self._points[:-_REUSE_POINTS]
+
+    def _complete(self, points: list[np.ndarray], stop: float) -> Optional[np.ndarray]:
+        """A point of the configured set near one of ``points`` (the last one first), or
+        ``None``.
+
+        A deletion filter's consecutive sets differ by a few elements, so a point of one
+        is close to a point of the next. Each point's integer columns are kept at their
+        rounded values. A row the continuous columns cannot meet at those values, by its
+        activity range, rejects the point; what is left is an LP in the continuous
+        columns alone. The result is returned only when
+        it meets every row and bound of the set to the MIP tolerance with exact integers,
+        the test ``_Engine._witness`` applies to any point, so a miss decides nothing."""
+        from discopt.solvers.milp_handle import MilpHandle
+
+        rlo, rhi, lb, ub, integ = self._cfg
+        if self._Acsr is None:
+            self._Acsr = self._A.tocsr()
+        tol = self.mip_tol()
+        rows = np.flatnonzero((rlo > -_INF) | (rhi < _INF))
+        A = self._Acsr[rows]
+        lo, hi = rlo[rows], rhi[rows]
+        cont = np.flatnonzero(~integ)
+        lbc = np.where(lb[cont] <= -_INF, -np.inf, lb[cont])
+        ubc = np.where(ub[cont] >= _INF, np.inf, ub[cont])
+        Ac = A.tocsc()[:, cont]
+        pos, neg = Ac.maximum(0), Ac.minimum(0)
+        fl, fu = np.isfinite(lbc), np.isfinite(ubc)
+        l0, u0 = np.where(fl, lbc, 0.0), np.where(fu, ubc, 0.0)
+        open_lo = pos @ (~fl).astype(float) - neg @ (~fu).astype(float) > 0
+        open_hi = pos @ (~fu).astype(float) - neg @ (~fl).astype(float) > 0
+        # The integer part of each row must lie in [need_lo, need_hi].
+        need_lo = np.where(open_hi, -np.inf, lo - (pos @ u0 + neg @ l0)) - tol
+        need_hi = np.where(open_lo, np.inf, hi - (pos @ l0 + neg @ u0)) + tol
+        lps = 0
+        for x0 in reversed(points):
+            y = np.where(integ, np.round(x0), np.clip(x0, lb, ub))
+            if ((y < lb) | (y > ub))[integ].any():
+                continue
+            act = A @ y
+            if ((act >= lo - tol) & (act <= hi + tol)).all():
+                return np.asarray(y, float)
+            base = act - Ac @ y[cont]
+            if ((base < need_lo) | (base > need_hi)).any() or lps >= _REUSE_LPS:
+                continue
+            if cont.size:
+                has = np.diff(Ac.tocsr().indptr) > 0
+                left = min(stop - time.perf_counter(), _REUSE_LP_S)
+                if left <= 0:
+                    return None
+                lps += 1
+                h = MilpHandle(
+                    np.zeros(cont.size),
+                    Ac.tocsr()[has].tocsc(),
+                    (lo - base)[has],
+                    (hi - base)[has],
+                    lbc,
+                    ubc,
+                    np.zeros(cont.size, dtype=bool),
+                )
+                r = h.solve(time_limit=left, presolve=True, presolve_infeasible_claim=True)
+                if r.status not in ("optimal", "feasible") or r.x is None:
+                    continue
+                y[cont] = np.clip(np.asarray(r.x, float), lbc, ubc)
+            act = A @ y
+            if ((act >= lo - tol) & (act <= hi + tol)).all():
+                return np.asarray(y, float)
+        return None
+
+    def _search(self, presolve: str, stop: float, max_nodes: Optional[int]) -> str:
         on = presolve != "off"
         xc = self._compact() if self._compact_on else None
         left = max(stop - time.perf_counter(), 1e-3)

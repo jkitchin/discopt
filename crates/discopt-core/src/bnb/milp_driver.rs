@@ -5113,6 +5113,53 @@ thread_local! {
     static RENS_INTEGRAL_RATE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether this solve's tree search is the HiGHS-design one.
+///
+/// The route implements HiGHS's branching and node selection; a caller's other
+/// branching rule or selection keeps the batched search, which implements them.
+/// Likewise `node_propagation = false`: the route always propagates its local
+/// domain (HiGHS's design), so a caller who turned propagation off gets the search
+/// that honours it rather than a silently ignored option. And the off-root repair
+/// dive (`DISCOPT_MILP_DIVE_STRIDE`, opt-in), which only the batched search runs.
+fn highs_route_applies(opts: &MilpOptions, lazy: bool, node_hook: bool) -> bool {
+    !opts.batched_search
+        && highs_mip_search()
+        && !lazy
+        && !node_hook
+        && opts.node_propagation
+        && dive_stride() == DIVE_STRIDE_DEFAULT
+        && opts.branch_rule == crate::bnb::branching::BranchRule::Reliability
+        && opts.selection == SelectionStrategy::BestFirst
+}
+
+/// `DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST` (#2720): a model with no objective goes to the
+/// HiGHS-design search without the root feasibility pump and the root repair dive.
+///
+/// Both look for a first point so that the search can prune against its value. With no
+/// objective there is nothing to prune: the search ends at its own first point, and an
+/// infeasible model has none, so they only delay the answer. The search keeps its own
+/// heuristics (rounding, RENS). Primal only: never a bound or a verdict. Default ON;
+/// `=0` opts out. Read once, refusing garbage.
+fn feasibility_search_first_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SEARCH_FIRST_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST") {
+            Err(_) => true,
+            Ok(v) => parse_switch("DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST", &v),
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`feasibility_search_first_enabled`].
+    static SEARCH_FIRST_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `DISCOPT_HIGHS_SUBMIP_NO_REPAIR_DIVE` (#2674): a heuristic sub-MIP's root skips the
 /// legacy continuous-repair dive ([`try_dive_repair`]). HiGHS's sub-MIP root runs
 /// randomized rounding, shifting, the root reduced-cost heuristic and RENS
@@ -12513,9 +12560,20 @@ fn solve_milp_node_search(
         }
     }
 
+    // Not in a sub-MIP: a heuristic's neighbourhood is there to give a point quickly
+    // (measured on MIPcc27 kedron probes: 4.4 s with the rule in sub-MIPs, 1.9 without).
+    let search_first = !in_sub_mip()
+        && c.iter().all(|&v| v == 0.0)
+        && highs_route_applies(opts, lazy.is_some(), node.is_some())
+        && feasibility_search_first_enabled();
+    if search_first {
+        crate::profile::incr(crate::profile::Ctr::FeasibilitySearchFirst);
+    }
+
     // HiGHS's feasibility pump (#2231): at the end of the root, while there is no
     // incumbent (`HighsMipSolverData::evaluateRootNode`, `upper_limit == inf && !submip`).
     if feasibility_pump_enabled()
+        && !search_first
         && milp_depth == 0
         && opts.heuristics
         && !past(deadline)
@@ -12907,20 +12965,7 @@ fn solve_milp_node_search(
 
     // Stage 1d-5: the HiGHS-design search runs once, at the first batch, from the
     // root working LP; its outcome replaces the batched search's.
-    // The route implements HiGHS's branching and node selection; a caller's other
-    // branching rule or selection keeps the batched search, which implements them.
-    // Likewise `node_propagation = false`: the route always propagates its local
-    // domain (HiGHS's design), so a caller who turned propagation off gets the search
-    // that honours it rather than a silently ignored option. And the off-root repair
-    // dive (`DISCOPT_MILP_DIVE_STRIDE`, opt-in), which only the batched search runs.
-    let mut highs_route = !opts.batched_search
-        && highs_mip_search()
-        && lazy.is_none()
-        && node.is_none()
-        && opts.node_propagation
-        && dive_stride() == DIVE_STRIDE_DEFAULT
-        && opts.branch_rule == crate::bnb::branching::BranchRule::Reliability
-        && opts.selection == SelectionStrategy::BestFirst;
+    let mut highs_route = highs_route_applies(opts, lazy.is_some(), node.is_some());
     let mut highs_outcome: Option<highs_env::Outcome> = None;
     'search: loop {
         if fire_dbg!(MilpCheckpoint::IterStart) {
@@ -13316,6 +13361,7 @@ fn solve_milp_node_search(
                 inc_snapshot: tm.incumbent().map(|(_, inc)| inc),
                 prune_above: None,
                 improve_dive: improve_batch,
+                search_first,
                 node_gmi: node_gmi_on,
                 gmi_pool: &gmi_pool,
                 cut_lp: cut_lp_on,
@@ -15017,6 +15063,9 @@ struct NodeCtx<'a> {
     prune_above: Option<f64>,
     /// This batch's dive slot is an improving dive (`DISCOPT_MILP_IMPROVE_DIVE`).
     improve_dive: bool,
+    /// The search looks for the first point itself: no root repair dive
+    /// ([`feasibility_search_first_enabled`]).
+    search_first: bool,
     /// `DISCOPT_MILP_NODE_GMI` is on (the per-node slot is `solve_node`'s `gmi_slot`).
     node_gmi: bool,
     /// The global GMI pool (`DISCOPT_MILP_NODE_GMI`), over the working columns at the
@@ -15623,7 +15672,11 @@ fn solve_node(
                 if skip_repair && out.incumbent.is_none() && (is_root || dive_slot) {
                     crate::profile::incr(crate::profile::Ctr::SubMipRepairDiveSkipped);
                 }
-                if out.incumbent.is_none() && (is_root || dive_slot) && !skip_repair {
+                if out.incumbent.is_none()
+                    && (is_root || dive_slot)
+                    && !skip_repair
+                    && !ctx.search_first
+                {
                     let _t = crate::profile::Timer::new(crate::profile::Phase::DiveRepair);
                     let improve = ctx.improve_dive && !is_root;
                     let mut piv = 0usize;
