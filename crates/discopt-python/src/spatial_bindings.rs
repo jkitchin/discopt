@@ -1393,8 +1393,6 @@ fn build_spec(
 #[pyclass(name = "SpatialNodeLp", module = "discopt._rust")]
 pub struct PySpatialNodeLp {
     spec: SpatialKernelSpec,
-    /// [`row_keys`] of the last LP `assemble` built.
-    last_row_keys: Vec<i64>,
 }
 
 /// `(block, position in block)` of each of `m` rows as one increasing integer.
@@ -1500,10 +1498,7 @@ impl PySpatialNodeLp {
                 monomial_hold_big,
             },
         )?;
-        Ok(Self {
-            spec,
-            last_row_keys: Vec::new(),
-        })
+        Ok(Self { spec })
     }
 
     /// Columns of the lifted LP (original then auxiliary).
@@ -1513,14 +1508,19 @@ impl PySpatialNodeLp {
     }
 
     /// The node LP over the box `(lo, hi)` (length `n_cols`, `1e20` sentinel for an
-    /// open bound): `(col_ptr, row_idx, vals, b, l, u)`. The matrix is the CSC of the
+    /// open bound): `(col_ptr, row_idx, vals, b, l, u, keys)`. The matrix is the CSC of the
     /// structural columns only (`n_cols` columns, `m` rows); every row reads
     /// `A[r, :] @ x <= b[r]`; `l`/`u` are the structural column bounds, with the aux
     /// columns already tightened to their box-derived range. The kernel's slack
     /// block is omitted: its bounds restate `-inf <= A x <= b`.
+    ///
+    /// `keys` is one key per row, strictly increasing: its term and its position among
+    /// that term's rows. A term emits a different number of rows on different boxes, so a
+    /// row's key, not its index, identifies it from one box to another (#2796). Returned
+    /// with the LP, not kept here: the dive's workers assemble from several threads.
     #[allow(clippy::type_complexity)]
     fn assemble<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         lo: PyReadonlyArray1<'py, f64>,
         hi: PyReadonlyArray1<'py, f64>,
@@ -1531,6 +1531,7 @@ impl PySpatialNodeLp {
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<i64>>,
     )> {
         let n = self.spec.n_cols;
         let (lo, hi) = (lo.as_slice()?, hi.as_slice()?);
@@ -1538,7 +1539,7 @@ impl PySpatialNodeLp {
             return Err(PyValueError::new_err("lo / hi must have length n_cols"));
         }
         let lp = py.allow_threads(|| assemble_node_lp(&self.spec, lo, hi));
-        self.last_row_keys = row_keys(&lp.block_start, lp.m);
+        let keys = row_keys(&lp.block_start, lp.m);
         let (cp, ri, vv) = lp.sp.raw();
         let nnz = cp[n];
         Ok((
@@ -1548,15 +1549,8 @@ impl PySpatialNodeLp {
             PyArray1::from_vec(py, lp.b),
             PyArray1::from_vec(py, lp.l[..n].to_vec()),
             PyArray1::from_vec(py, lp.u[..n].to_vec()),
+            PyArray1::from_vec(py, keys),
         ))
-    }
-
-    /// One key per row of the last `assemble`d LP, strictly increasing: its term and its
-    /// position among that term's rows. A term emits a different number of rows on
-    /// different boxes, so a row's key, not its index, identifies it from one box to
-    /// another (#2796).
-    fn row_keys<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
-        PyArray1::from_slice(py, &self.last_row_keys)
     }
 
     /// The tree's default spatial branch at the lifted LP point `x` over `(lo, hi)`

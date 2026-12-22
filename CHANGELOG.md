@@ -275,6 +275,11 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
+  with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
+  model with a constant objective it may run until 95% of the time limit instead of 85%
+  (`DISCOPT_LP_DIVE_FEASIBILITY_WINDOW=0` restores the old end). Setting up the native spatial
+  kernel is also faster, with the same result.
 - **Breaking for Pyomo users who read `dual` or `rc`: some signs change.** The Suffixes now
   follow Pyomo's own convention. Values flip for `<=` and `==` rows of a minimize, and for
   `>=` rows and reduced costs of a maximize. Remove any sign correction made for discopt.

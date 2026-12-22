@@ -85,6 +85,23 @@ def test_row_keys_name_each_row(engine):
     assert len(counts) > 1, "every box gave the same number of rows: nothing is tested"
 
 
+@pytest.mark.smoke
+def test_row_keys_belong_to_the_lp_they_came_with(engine):
+    """The dive's workers build node LPs at the same time (#2676). Kept on the shared
+    builder, one LP's keys could be read for another's, or the build failed with
+    "Already borrowed"."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    boxes = _boxes(engine)
+    want = [engine.rust_lp(lo, hi).row_keys for lo, hi in boxes]
+    jobs = [i % len(boxes) for i in range(600)]
+    with ThreadPoolExecutor(4) as ex:
+        got = list(ex.map(lambda i: engine.rust_lp(*boxes[i]).row_keys, jobs))
+    assert len(got) == 600 and len({w.size for w in want}) > 1
+    for i, k in zip(jobs, got):
+        np.testing.assert_array_equal(k, want[i])
+
+
 def _probe() -> dict:
     """The box sequence, each LP solved fresh and from its predecessor's basis: how many
     changed their row count, and how many of those were solved cold."""
