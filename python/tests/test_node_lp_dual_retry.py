@@ -18,6 +18,11 @@ tighten ``x**3 - 2x**2 + x`` enough that the tree no longer visits that box: mea
 retries, so neither test below could reach the defect. Both arms therefore pin the
 cuts off, which restores the measured premise; the retry is still the default and
 still guards any node that inherits such a basis.
+
+The per-block convex cuts of #2651 (``DISCOPT_KERNEL_CONVEX_CUT_SPLIT``, default ON) did
+the same (#2787): with them both arms certify with 0 retries. Pinned off as well,
+measured 2026-12-22: retry off ends ``node_limit`` at -2.34e-6, retry on certifies with
+1 retry that improved the bound.
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ def _solve(retry: str) -> dict:
         DISCOPT_LP_DUAL_DSE="0",
         DISCOPT_PROFILE="1",
         DISCOPT_KERNEL_UNI_TANGENT_CUTS="0",  # see the module docstring
+        DISCOPT_KERNEL_CONVEX_CUT_SPLIT="0",  # likewise
     )
     env.pop("DISCOPT_LU_ENGINE", None)  # the default LU, hfactor
     out = subprocess.run(
@@ -76,6 +82,7 @@ def test_weak_warm_dual_bound_is_retried_cold_and_certifies():
 
 
 @pytest.mark.slow
+@pytest.mark.correctness  # in the lane that runs the test above, or its premise goes stale unseen
 def test_without_the_retry_the_tree_cannot_close():
     """The premise: on Devex + hfactor the defect still reproduces, so the test
     above is exercising it rather than passing vacuously."""
