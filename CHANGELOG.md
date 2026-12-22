@@ -20,6 +20,21 @@ The release procedure that produces these entries is documented in
   wrong early decision. On the 23 gastrans instances at 30 s, two repetitions, discopt
   without `highspy` certifies 29 of 46 (8 of 23 before, in one repetition) and has a point
   on every instance where discopt with `highspy` has one.
+- **GBD bounds carry their rounding (#2798).** Generalized Benders built its optimality
+  cuts and objective floor in plain doubles, so terms that cancel in the Lagrangian could
+  lift the reported `bound` above the optimum. The cuts are now formed in exact arithmetic
+  and lowered by the evaluator's error, and the bound is withheld when that error has no
+  finite limit.
+- **Large cancelling terms no longer certify a wrong optimum (#2788).** On a row whose
+  1e8-sized terms cancel to about 3, rounding was enough to force a free binary to 0, and
+  the solve certified 1 where the maximum is 2. Outer approximation now keeps every
+  affine row (`dm.sum`, array-valued constraints) exactly as written, and relaxes the
+  other tangents by their rounding error. The NLP-BB root stage charges the same error in
+  bound propagation and in its c-MIR, cover and Gomory cuts, and publishes the root LP's
+  safe dual bound instead of its primal objective. The Rust MILP presolve folds fixed
+  columns into a row without accumulating rounding, and the Rust Gomory separator relaxes
+  or drops a cut its arithmetic cannot support; both also affected plain MILPs on the
+  native engine.
 - **A nonconvex row with small coefficients is no longer called convex.** The
   two-variable quadratic-over-affine recognizer compared a discriminant cubic in the
   row's coefficients with `-1e-10`, so `1e-4*(x**2+x-1) <= 1e-4*(x+1)*y` passed as

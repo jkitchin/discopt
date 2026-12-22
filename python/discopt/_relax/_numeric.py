@@ -12,6 +12,7 @@ question; see :func:`roundoff_slack`.
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 
@@ -118,3 +119,35 @@ def roundoff_slack_arr(lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
 
     out: np.ndarray = ROUNDOFF_OPS * FLOAT_EPS * (_mag(lo) + _mag(hi))
     return out
+
+
+#: Round-off units charged for one long, possibly cancelling row computation: numpy's
+#: pairwise sum is within ``n/8 + log2(n/128) + 3`` roundings for blocks of up to 128
+#: terms, and each term carries one or two roundings of its own (#2788).
+ROW_ROUNDOFF_OPS = 16.0
+
+
+def box_magnitude(lb, ub) -> np.ndarray:
+    """``max(|x_j|)`` over each column's box; an open side contributes nothing.
+
+    The magnitude a term ``a_j x_j`` can reach, for :func:`row_roundoff_slack`. An open
+    side has no magnitude to charge, as in :func:`roundoff_slack`.
+    """
+
+    def _mag(v: np.ndarray) -> np.ndarray:
+        absv = np.abs(np.asarray(v, dtype=np.float64))
+        return np.where(np.isfinite(absv) & (absv < EFFECTIVE_INF), absv, 0.0)
+
+    out: np.ndarray = np.maximum(_mag(lb), _mag(ub))
+    return out
+
+
+def row_roundoff_slack(magnitude: Any) -> Any:
+    """Round-off of a row computation whose operands sum to ``magnitude`` in absolute value.
+
+    #2788: ``b - sum(a_j l_j)`` at ``a_j l_j ~ 1e8`` over 200 terms leaves an error near
+    1e-6 whatever the size of the *result*, so a margin relative to the result (or to the
+    cut's coefficients) does not cover it. Adding this to a ``<=`` right-hand side is
+    always a relaxation.
+    """
+    return ROW_ROUNDOFF_OPS * FLOAT_EPS * magnitude

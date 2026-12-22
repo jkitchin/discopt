@@ -60,7 +60,7 @@ _NODE_LP_CAP = 2.0
 #: time there is: over 21 gastrans582 dives of 25 s, each run with and without this from
 #: the same OBBT box, those that found a point nearly all had it within 100 nodes and the
 #: others ran 100-430 nodes without one. 12 found a point without the jump and 18 with
-#: it, no dive losing its point (section 202).
+#: it, no dive losing its point (section 203).
 _JUMP_NODES = 60
 
 
@@ -175,7 +175,7 @@ def lp_engine() -> str:
     cold (:func:`_carry_statuses`).
 
     On the 23 gastrans instances at 30 s, 2 repetitions, ``Model.solve`` certified 29 of
-    46 without ``highspy`` and 21 of 46 with it (``performance-plan.md`` section 202).
+    46 without ``highspy`` and 21 of 46 with it (``performance-plan.md`` section 203).
     That compares the installations, not this choice alone: other parts of the solve use
     ``highspy`` too. HiGHS stays the default where it is installed until a panel that
     changes only this variable shows the Rust engine level or ahead.
