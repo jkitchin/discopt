@@ -20,7 +20,12 @@ Two requirements came out of the entry experiment, both binding:
   *infeasible* on a feasible model (#1542). Every scalar affine subtree is
   therefore rebuilt as ``sum_i a_i z_i + k`` with the constants folded, so
   ``(z + c) - c`` becomes exactly ``z``. With folding the same experiment showed
-  0 false certificates and 0 crashes (69 models).
+  0 false certificates and 0 crashes (69 models). The folding itself is exact:
+  coefficients and constants are carried as doubles while every operation on them is
+  exact and as :class:`~fractions.Fraction` otherwise, and each is rounded once, when
+  emitted. A rounding that could matter (:data:`FOLD_TOL`) refuses the model. Folding
+  in binary64 moved the constant of ``-(k + 3) x + 3 k - 1`` at ``k = 2**28 + 3`` by
+  2, which certified *infeasible* a model feasible at ``x = k`` (#2740).
 * **Selectivity.** Only a variable whose |anchor| is at least ``ratio`` times its
   box width (and at least ``ratio``) is moved: recentring a well-scaled model is
   not free (st_e36: 89 -> 93 nodes, 11 -> 19 s), and a model with nothing to move
@@ -33,10 +38,11 @@ threshold by ``DISCOPT_RECENTRE_RATIO`` (default 100).
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 import numpy as np
 
@@ -64,6 +70,15 @@ logger = logging.getLogger(__name__)
 FLAG = "DISCOPT_RECENTRE"
 RATIO_ENV = "DISCOPT_RECENTRE_RATIO"
 DEFAULT_RATIO = 100.0
+
+
+#: The most a folded constant or coefficient may move its affine form when it is
+#: rounded to a double on emission; more refuses the model. A hundredth of the 1e-6
+#: feasibility tolerance. Refusing every inexact fold instead switches the pass off for
+#: most models with a decimal coefficient (``0.1 * 1e6`` is not exact over the double
+#: ``0.1``): on the in-repo ``minlplib_nl`` corpus as written and shifted by 1e3 and
+#: 1e6, 56 of the 133 models that qualify, against 1 here (beuster at 1e6, 9.5e-8).
+FOLD_TOL = 1e-8
 
 
 class RecentreUnsupported(ValueError):
@@ -193,8 +208,73 @@ def plan_shifts(model: Model, ratio: float) -> dict[int, np.ndarray]:
 
 # ── affine canonicalisation ───────────────────────────────────────────────────
 
+# A folded number: a float when every operation that produced it was exact (or
+# non-finite), a Fraction otherwise. Floats keep large linear rows cheap.
+_Num = Union[float, Fraction]
+
 # An affine form: ({leaf_key: coef}, const, {leaf_key: leaf_node}).
-_Aff = tuple[dict, float, dict]
+_Aff = tuple[dict, _Num, dict]
+
+
+def _add(a: _Num, b: _Num) -> _Num:
+    """``a + b`` exactly."""
+    if isinstance(a, float) and isinstance(b, float):
+        s = a + b
+        if not math.isfinite(s):
+            return s
+        bp = s - a  # Knuth's TwoSum, as in ``_two_sum_error``
+        if (a - (s - bp)) + (b - bp) == 0.0:
+            return s
+    return Fraction(a) + Fraction(b)
+
+
+def _mul(a: _Num, b: _Num) -> _Num:
+    """``a * b`` exactly."""
+    if isinstance(a, float) and isinstance(b, float):
+        p = a * b
+        if not math.isfinite(p) or abs(a) == 1.0 or abs(b) == 1.0 or a == 0.0 or b == 0.0:
+            return p
+        if abs(p) < 2.0**53 and a.is_integer() and b.is_integer():
+            return p
+    return Fraction(a) * Fraction(b)
+
+
+def _div(a: _Num, b: _Num) -> _Num:
+    """``a / b`` exactly (``b != 0``)."""
+    if isinstance(a, float) and isinstance(b, float):
+        q = a / b
+        if not math.isfinite(q) or not math.isfinite(b) or a == 0.0 or abs(b) == 1.0:
+            return q
+    return Fraction(a) / Fraction(b)
+
+
+def _rounded(value: _Num, reach: float, what: str) -> float:
+    """``value`` as the nearest double, or :class:`RecentreUnsupported` when that
+    rounding, times ``reach``, exceeds :data:`FOLD_TOL`."""
+    if isinstance(value, float):
+        return value
+    try:
+        f = float(value)
+    except OverflowError as err:
+        raise RecentreUnsupported(f"a folded {what} overflows a double") from err
+    err_abs = float(abs(Fraction(f) - value))
+    if err_abs * reach > FOLD_TOL:
+        raise RecentreUnsupported(
+            f"a folded {what} is not representable after the shift: the nearest double "
+            f"{f!r} moves its expression by {err_abs * reach:.3g}"
+        )
+    return f
+
+
+def _leaf_reach(leaf: Expression) -> float:
+    """The largest finite ``|bound|`` of a (recentred) leaf, at least 1. An open side
+    has no reach to scale by and is not counted."""
+    var = leaf.base if isinstance(leaf, IndexExpression) else leaf
+    assert isinstance(var, Variable)
+    lb, ub = np.asarray(var.lb), np.asarray(var.ub)
+    if isinstance(leaf, IndexExpression):
+        lb, ub = lb[leaf.index], ub[leaf.index]
+    return max([1.0] + [abs(float(v)) for v in (lb, ub) if abs(float(v)) < _OPEN])
 
 
 def _scalar_index_key(node: IndexExpression) -> Optional[tuple]:
@@ -228,16 +308,21 @@ def _const_value(node) -> Optional[float]:
     return None
 
 
-def _canonical(aff: _Aff) -> Expression:
+def _canonical(aff: _Aff, offset_only: bool = False) -> Expression:
+    """The folded expression of ``aff``. With ``offset_only`` its constant is an additive
+    offset of the objective, which moves no optimal point: it is rounded to the nearest
+    double, as the objective value itself is, and never refuses the model."""
     coefs, const, leaves = aff
     terms: list[Expression] = []
-    for key, a in coefs.items():
-        if a == 0.0:
+    for key, exact in coefs.items():
+        if exact == 0:
             continue
         leaf = leaves[key]
+        reach = 1.0 if isinstance(exact, float) else _leaf_reach(leaf)
+        a = _rounded(exact, reach, "coefficient")
         terms.append(leaf if a == 1.0 else Constant(a) * leaf)
-    if const != 0.0 or not terms:
-        terms.append(Constant(const))
+    if const != 0 or not terms:
+        terms.append(Constant(_rounded(const, 0.0 if offset_only else 1.0, "constant")))
     return terms[0] if len(terms) == 1 else SumOverExpression(terms)
 
 
@@ -286,7 +371,8 @@ class _Rewriter:
         # them keeps its structure (``selective_enabled``).
         self.selective = selective_enabled()
         self.moved_new = {id(var_map[k]) for k in shifts}
-        self.memo: dict[int, tuple[Expression, Optional[_Aff]]] = {}
+        # Keyed by (id(node), offset_only); see ``objective``.
+        self.memo: dict[tuple[int, bool], tuple[Expression, Optional[_Aff]]] = {}
         # One folded node per source node. ``_canonical`` builds a fresh node, so
         # without this a shared subexpression is DE-shared: ``y * y`` (one
         # Variable node on both sides) became ``(z + c) * (z + c)`` with two
@@ -301,11 +387,21 @@ class _Rewriter:
         node, aff = self._rw(expr)
         return self._emit(node, aff)
 
-    def _rw(self, expr: Expression) -> tuple[Expression, Optional[_Aff]]:
-        key = id(expr)
+    def objective(self, expr: Expression) -> Expression:
+        """``expr`` as an objective: a constant that is only added to it (reached from
+        the root through sums, differences and negations) is an offset
+        (:func:`_canonical`'s ``offset_only``)."""
+        node, aff = self._rw(expr, True)
+        return self._emit(node, aff, True)
+
+    def _rw(self, expr: Expression, offset_only: bool = False) -> tuple[Any, Optional[_Aff]]:
+        hit = self.memo.get((id(expr), False))  # strict: valid in either position
+        if hit is not None:
+            return hit
+        key = (id(expr), offset_only)
         hit = self.memo.get(key)
         if hit is None:
-            hit = self._rw_impl(expr)
+            hit = self._rw_impl(expr, offset_only)
             self.memo[key] = hit
         return hit
 
@@ -324,7 +420,7 @@ class _Rewriter:
                 return False
         return True
 
-    def _rw_impl(self, expr: Expression) -> tuple[Expression, Optional[_Aff]]:
+    def _rw_impl(self, expr: Expression, offset_only: bool) -> tuple[Expression, Optional[_Aff]]:
         if isinstance(expr, Constant):
             v = _const_value(expr)
             return expr, (None if v is None else ({}, v, {}))
@@ -360,7 +456,8 @@ class _Rewriter:
         # every prefix, O(n^2) nodes (48.7 s of a 60 s limit on gams04, 4.1M
         # products for 122k nonzeros). ``_AFFINE_ONLY`` marks such a node.
         if isinstance(expr, UnaryOp):
-            child, caff = self._rw(expr.operand)
+            offset_only = offset_only and expr.op == "neg"
+            child, caff = self._rw(expr.operand, offset_only)
             if expr.op == "neg" and caff is not None:
                 coefs, const, leaves = caff
                 naff: _Aff = ({k: -a for k, a in coefs.items()}, -const, leaves)
@@ -369,10 +466,11 @@ class _Rewriter:
                         raise AssertionError("recentre: a kept subtree has a folded child")
                     return UnaryOp("neg", child), naff
                 return _AFFINE_ONLY, naff
-            return UnaryOp(expr.op, self._emit(child, caff)), None
+            return UnaryOp(expr.op, self._emit(child, caff, offset_only)), None
         if isinstance(expr, BinaryOp):
-            left, laff = self._rw(expr.left)
-            right, raff = self._rw(expr.right)
+            offset_only = offset_only and expr.op in ("+", "-")
+            left, laff = self._rw(expr.left, offset_only)
+            right, raff = self._rw(expr.right, offset_only)
             aff = _combine(expr.op, laff, raff)
             if aff is not None:
                 if self._kept(aff):
@@ -382,7 +480,8 @@ class _Rewriter:
                         raise AssertionError("recentre: a kept subtree has a folded child")
                     return BinaryOp(expr.op, left, right), aff
                 return _AFFINE_ONLY, aff
-            return BinaryOp(expr.op, self._emit(left, laff), self._emit(right, raff)), None
+            lhs = self._emit(left, laff, offset_only)
+            return BinaryOp(expr.op, lhs, self._emit(right, raff, offset_only)), None
         if type(expr) is FunctionCall:
             return FunctionCall(expr.func_name, *(self(a) for a in expr.args)), None
         if isinstance(expr, MatMulExpression):
@@ -390,7 +489,7 @@ class _Rewriter:
         if isinstance(expr, SumExpression):
             return SumExpression(self(expr.operand), axis=expr.axis), None
         if isinstance(expr, SumOverExpression):
-            parts = [self._rw(t) for t in expr.terms]
+            parts = [self._rw(t, offset_only) for t in expr.terms]
             if all(a is not None for _, a in parts):
                 acc: _Aff = ({}, 0.0, {})
                 for _, a in parts:
@@ -400,10 +499,10 @@ class _Rewriter:
                         raise AssertionError("recentre: a kept subtree has a folded child")
                     return SumOverExpression([n for n, _ in parts]), acc
                 return _AFFINE_ONLY, acc
-            return SumOverExpression([self._emit(n, a) for n, a in parts]), None
+            return SumOverExpression([self._emit(n, a, offset_only) for n, a in parts]), None
         raise RecentreUnsupported(f"no rewrite rule for {type(expr).__name__}")
 
-    def _emit(self, node: Expression, aff: Optional[_Aff]) -> Expression:
+    def _emit(self, node: Expression, aff: Optional[_Aff], offset_only: bool = False) -> Expression:
         """A child as it appears under a NON-affine parent: folded if affine.
 
         The same source node always emits the same object (``self.emitted``), so
@@ -414,8 +513,9 @@ class _Rewriter:
             return node  # no moved variable: the subtree as written (selective)
         out = self.emitted.get(id(aff))
         if out is None:
-            out = _canonical(aff)
-            self.emitted[id(aff)] = out
+            out = _canonical(aff, offset_only)
+            if not offset_only:  # a strict use of the same node must still be checked
+                self.emitted[id(aff)] = out
         return out
 
 
@@ -426,23 +526,24 @@ def _is_leaf(node: Expression) -> bool:
 
 
 def _combine(op: str, a: Optional[_Aff], b: Optional[_Aff]) -> Optional[_Aff]:
+    """``a op b`` as an affine form in exact arithmetic, or ``None`` if not affine."""
     if a is None or b is None:
         return None
     (ca, ka, la), (cb, kb, lb) = a, b
     if op in ("+", "-"):
-        sign = 1.0 if op == "+" else -1.0
         coefs = dict(ca)
         for k, v in cb.items():
-            coefs[k] = coefs.get(k, 0.0) + sign * v
-        return coefs, ka + sign * kb, {**la, **lb}
+            w = v if op == "+" else -v
+            coefs[k] = _add(coefs[k], w) if k in coefs else w
+        return coefs, _add(ka, kb if op == "+" else -kb), {**la, **lb}
     if op == "*":
         if not ca:  # constant * affine
-            return {k: ka * v for k, v in cb.items()}, ka * kb, lb
+            return {k: _mul(ka, v) for k, v in cb.items()}, _mul(ka, kb), lb
         if not cb:
-            return {k: kb * v for k, v in ca.items()}, ka * kb, la
+            return {k: _mul(kb, v) for k, v in ca.items()}, _mul(ka, kb), la
         return None
-    if op == "/" and not cb and kb != 0.0:
-        return {k: v / kb for k, v in ca.items()}, ka / kb, la
+    if op == "/" and not cb and kb != 0:
+        return {k: _div(v, kb) for k, v in ca.items()}, _div(ka, kb), la
     return None
 
 
@@ -642,7 +743,9 @@ def recentre(
     unrecentred and says so at WARNING):
 
     * variables -- bounds shifted, rounded outward when inexact (:func:`shift_bounds`);
-    * expression rows and objective -- rewritten with constant folding;
+    * expression rows and objective -- rewritten with exact constant folding, each
+      folded number rounded once within :data:`FOLD_TOL` (an additive constant of the
+      objective, which no optimal point depends on, to the nearest double);
     * builder-resident rows (``add_linear_constraints``, ``Model.constraint(...,
       fast=True)``) -- ``b - A c``, exactly (:func:`_translate_rows`);
     * builder-resident objective (``add_linear_objective`` /
@@ -758,7 +861,7 @@ def _build(model: Model, plan: dict[int, np.ndarray]) -> Recentring:
     if placeholder:
         _translate_builder_objective(model, var_map, shifts_by_id, new)
     else:
-        new._objective = Objective(expression=rw(obj.expression), sense=obj.sense)
+        new._objective = Objective(expression=rw.objective(obj.expression), sense=obj.sense)
 
     # ``_initial_point`` is keyed ``(var name, flat element) -> value`` (set by
     # ``set_initial_point`` / ``from_nl``); move each entry into the new coordinates.
