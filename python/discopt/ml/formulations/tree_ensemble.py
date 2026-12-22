@@ -19,6 +19,11 @@ if TYPE_CHECKING:
     from discopt.modeling.core import Model, Variable
 
 
+#: Growth of the separation band with the threshold: ``split_eps * 1e-3`` is 1e-8 per
+#: unit of ``|thr|``, ten times the 1e-9 relative slack a row check allows for noise.
+_BAND_GROWTH = 1e-3
+
+
 class TreeEnsembleFormulation:
     """Embed a tree ensemble as MILP constraints.
 
@@ -75,6 +80,17 @@ class TreeEnsembleFormulation:
         piecewise constant, so this costs no attainable leaf value in an
         unconstrained optimization; it can only bite a model whose other
         constraints pin an input onto a threshold, and then it says so.
+
+        ``split_eps`` is the half-width at a threshold of magnitude up to 1e3. The
+        band applied at ``thr`` is ``split_eps * max(1, 1e-3 * |thr|)``, because the
+        slack a solver may leave in a row grows with the row's terms and a fixed
+        1e-5 is inside it at ``thr = 1e5``. ``split_eps=0`` still means no band.
+
+        A leaf whose band-shifted path leaves no input inside ``input_bounds`` is
+        fixed off. Its rows alone say the same thing, but only to within the
+        tolerance: with a threshold on the box edge they miss by exactly
+        ``split_eps``, less than the slack a bound of 100 is allowed, and the
+        unreachable leaf could be claimed.
     """
 
     def __init__(
@@ -135,9 +151,11 @@ class TreeEnsembleFormulation:
 
             # Split constraints for each leaf's root-to-leaf path
             for l_idx, leaf in enumerate(leaves):
+                box_lo, box_hi = lb_arr.copy(), ub_arr.copy()
                 for node, direction in tree.leaf_ancestors(leaf):
                     j = int(tree.feature[node])
                     thr = float(tree.threshold[node])
+                    eps = self._split_eps * max(1.0, _BAND_GROWTH * abs(thr))
 
                     if direction == "left":
                         # x[j] <= threshold - eps when this leaf is selected.
@@ -154,7 +172,8 @@ class TreeEnsembleFormulation:
                         # bound when z=0, and inert (clamped to 0) for out-of-box
                         # thresholds, so a non-selected leaf's row never cuts a
                         # feasible point (F2).
-                        rhs_thr = thr - self._split_eps
+                        rhs_thr = thr - eps
+                        box_hi[j] = min(box_hi[j], rhs_thr)
                         M_j = max(float(ub_arr[j]) - rhs_thr, 0.0)
                         m.subject_to(
                             inputs[j] <= rhs_thr + M_j * (1 - z[l_idx]),
@@ -165,12 +184,15 @@ class TreeEnsembleFormulation:
                         # Big-M `max(thr + eps - lb_j, 0)` reaches the feature's
                         # lower bound when z=0 and clamps to 0 for out-of-box
                         # thresholds (F2).
-                        rhs_thr = thr + self._split_eps
+                        rhs_thr = thr + eps
+                        box_lo[j] = max(box_lo[j], rhs_thr)
                         M_j = max(rhs_thr - float(lb_arr[j]), 0.0)
                         m.subject_to(
                             inputs[j] >= rhs_thr - M_j * (1 - z[l_idx]),
                             name=f"{pfx}_t{t}_sR_{node}_{l_idx}",
                         )
+                if np.any(box_lo > box_hi):
+                    m.subject_to(z[l_idx] == 0, name=f"{pfx}_t{t}_off_{l_idx}")
 
             # Tree output: sum of z[l] * leaf_value[l]
             leaf_vals = np.array(

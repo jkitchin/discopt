@@ -12067,6 +12067,48 @@ class Model:
                 _ok, _reason = False, f"verification raised {type(_vexc).__name__}: {_vexc}"
             return _ok, _reason
 
+        def _withhold_undefined_point(res: "SolveResult", evaluator=None, declared=None) -> None:
+            """Withhold a point where a function of the model is undefined.
+
+            Certified or not: the model has no value there, so the point is not a
+            ``feasible`` one. Reached where an outer ``maximum``/``sign``/``** 0``
+            hides the NaN from the route that produced the point
+            (:mod:`~discopt.validation.domains`). The tolerance is the #772 screen's,
+            loose for the same reason: it must never withhold a point that is on the
+            boundary to within a solver's accuracy.
+            """
+            if not res.x:
+                return
+            import numpy as _np
+
+            from discopt._relax.primal_heuristics import FALSE_PRIMAL_ATOL
+            from discopt.validation.domains import DomainCheck, domain_check
+
+            if evaluator is not None and declared is not None:
+                _check, _names = domain_check(self, evaluator), [d.name for d in declared]
+            elif _model_unchanged_since_entry():
+                _roots = [c.body for c in self._constraints if type(c) is Constraint]
+                if self._objective is not None:
+                    _roots.append(self._objective.expression)
+                _check, _names = DomainCheck(self, _roots), [v.name for v in self._variables]
+            else:
+                return
+            if not _check.guards or not set(_names) <= set(res.x):
+                return
+            _outside = _check.violated(
+                _np.concatenate(
+                    [_np.asarray(res.x[_n], dtype=_np.float64).ravel() for _n in _names]
+                ),
+                FALSE_PRIMAL_ATOL,
+            )
+            if _outside:
+                _withhold_false_primal(
+                    res,
+                    f"the solver's point is outside the domain of {_outside[0].what}, where "
+                    "the model is undefined; it was withheld. Bound the function's argument "
+                    "to its domain in the model",
+                )
+
         def _withhold_unverified_certificate(
             res: "SolveResult", evaluator=None, declared=None, logic=None
         ) -> None:
@@ -12100,6 +12142,7 @@ class Model:
             ["certificate/incumbent_unverified"]`` set. ``bound`` is untouched; it
             is a dual bound and does not depend on the incumbent.
             """
+            _withhold_undefined_point(res, evaluator, declared)
             if not res.x or not (res.status == "optimal" or res.gap_certified):
                 return
             import logging as _vlogging
@@ -12725,6 +12768,11 @@ class Model:
                     build_evaluator(self, lambda: jax_fallback_evaluator(self)),
                     [v.name for v in self._variables],
                 )
+                # And the function domains its rows do not report, compiled now for
+                # the same reason: presolve may rewrite the expressions in place.
+                from discopt.validation.domains import domain_check
+
+                domain_check(self, _verify_snap[0])
                 # #1561: the same columns, frozen, for the certificate backstop.
                 _verify_snap_vars = (
                     _declared_vars_entry

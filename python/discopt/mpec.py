@@ -1010,9 +1010,13 @@ def _aux_upper_bound(model: Model, expr: Expression) -> float:
     raises its clear "add a finite upper bound" error instead of silently
     fabricating a huge M. The evaluator's exception is not lost: that downstream
     refusal is the loud outcome it maps to.
+
+    An operand that is negative over the whole box gives 0, not its negative upper
+    bound: the aux keeps a valid ``[0, 0]`` box and its link row ``aux == expr``
+    states the infeasibility, which the solver then proves.
     """
     try:
-        return _enclosure_of(model, expr)[1]
+        return max(0.0, _enclosure_of(model, expr)[1])
     except Exception:
         return _INF
 
