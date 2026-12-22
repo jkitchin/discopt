@@ -383,6 +383,7 @@ fn run() -> Result<(), String> {
             subtol_repair: true,
             bank_deadline_duals: false,
             recover_unstable_pivot: false,
+            skip_uncertified_retry: false,
             dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
             perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
             dual_dse: SimplexOptions::default().dual_dse,

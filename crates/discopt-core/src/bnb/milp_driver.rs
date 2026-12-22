@@ -10563,7 +10563,8 @@ fn solve_milp_node_search(
             && s.dual_iter_limit_exit == opts.simplex.dual_iter_limit_exit
             && s.dual_perturb_first == opts.simplex.dual_perturb_first
             && s.subtol_ladder == opts.simplex.subtol_ladder
-            && s.warm_flip_boxed == opts.simplex.warm_flip_boxed;
+            && s.warm_flip_boxed == opts.simplex.warm_flip_boxed
+            && s.skip_uncertified_retry == opts.simplex.skip_uncertified_retry;
         if same {
             opts
         } else {
