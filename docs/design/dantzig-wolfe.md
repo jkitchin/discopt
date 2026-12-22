@@ -55,12 +55,14 @@ tighter than the model's rows gives wrong bounds. That is the caller's contract.
 | `bounds` | the safe bound, Farley's bound, dual repair for unbounded static columns |
 | `columns` | column pool, master rows that depend on columns |
 | `master` | restricted master on the in-house simplex or HiGHS, columns added in place |
-| `pricing` | oracles: knapsack DP, MILP, global MINLP; dispatch and checks |
+| `pricing` | oracles: knapsack DP, knapsack labelling under branching, MILP, global MINLP; dispatch and checks |
 | `lotsizing` | single-item lot sizing by dynamic programming over inventory levels |
-| `routing` | `RouteOracle`: labelling in Rust, rounded capacity cuts |
+| `routing` | `RouteOracle`: labelling in Rust, rounded capacity cuts, route enumeration |
+| `enumeration` | settles a node with one MILP over every column that can still matter |
+| `probing` | fixes binaries whose value cannot improve on the incumbent (lot sizing) |
 | `stabilization` | Wentges, in-out, box step, level bundle |
 | `cuts` | cuts on the original variables; subset-row and other rank-1 cuts |
-| `branching` | original variables, Ryan-Foster, Vanderbeck component bounds |
+| `branching` | original variables and totals with a cost, Ryan-Foster, other totals, Vanderbeck component bounds |
 | `heuristics` | recovery, rounding, restricted master, neighborhood, diving |
 | `solver` | the node loop and the tree |
 | `payoff` | the rule by which the advisor recommends this route |
@@ -78,7 +80,8 @@ A poor border costs time, never correctness.
 ### Structured pricing
 
 Two block shapes are recognized and priced without a MILP: integer knapsacks and single-item lot
-sizing. A recognizer must account for every row and column of the block; anything else is
+sizing. Knapsacks keep a structured pricer under Ryan-Foster pairs and rank-1 cuts (labelling with
+completion bounds). A recognizer must account for every row and column of the block; anything else is
 declined, because the oracle's answer is used as a proof.
 
 Routes are priced exactly over the *ng-route* relaxation: each customer has a memory, and what a
@@ -87,9 +90,23 @@ reaches the cutoff, or when an elementary improving route turned up; otherwise t
 along the cycles found. Labels are extended from both ends and joined in the middle. Only
 elementary routes become columns.
 
+**Enumeration.** At prices `y` a solution that uses a column of pricing value `v` in class `g`
+costs at least `L(y) + v - z_g`, with `z_g` the pricing minimum of the class. Columns for which that
+is no better than a target can be left out. `RouteOracle.enumerate` lists the others, and one MILP on
+the Rust engine settles the node: its bound counts up to the target, never beyond. At the root the
+target is a guess, 0.5% above the bound and doubled while the list stays short, so no incumbent is
+needed; below the root it is the incumbent. Branching rows are in the MILP. Cuts are not, because
+every integral solution satisfies them.
+
+**Probing.** The lot-sizing recursion run once forwards and once backwards gives the pricing minimum
+with each setup off and on. A value `v'` for one of them bounds the node by `L(y) + v' - z_g`; when
+that is no better than the incumbent, the setup is fixed in the subtree.
+
 An oracle may define `separate(ref, x, limit)` and return cuts in the original variables.
 `RouteOracle` returns rounded capacity cuts, and only for customers that the coupling rows force
 some vehicle to visit.
+
+`enumerate` and `probe` are optional oracle methods too, so a custom oracle can offer them.
 
 An exact oracle may stop with a bound below its best point only when that point is below
 `cutoff - improvement`. Otherwise the master gets neither a column nor a tight bound, and the
@@ -103,10 +120,11 @@ times; after that Farkas pricing takes over, so infeasibility is proven as in an
 
 ## 5a. When `decomposition="auto"` picks it
 
-When all blocks are copies of one knapsack with unequal weights (bin packing, cutting stock).
-The rule is read off measurements, see `payoff.py`: that is the only group where the route gained
-certificates over the default solve and lost none. Models with blocks of several kinds,
-nonlinear blocks, or blocks priced by a MILP are left to the default; ask for the route by name.
+When every block is a knapsack with unequal weights that occurs in identical copies (bin packing
+with one or several bin sizes, cutting stock). The rule is read off measurements, see `payoff.py`:
+that is the only group where the route gained certificates over the default solve and lost none.
+Rows added in bulk, or read by `from_mps` and `from_lp`, count. Nonlinear blocks, lot sizing and
+blocks priced by a MILP are left to the default; ask for the route by name.
 
 ## 6. Measurements
 
@@ -116,10 +134,11 @@ stabilization experiment, the classical test set and the limits of each.
 ## 7. Limits
 
 - Routing: at most 128 nodes per oracle, and the model itself (three-index arcs, one block per
-  vehicle) is the first thing to run out. 30 to 50 customers solve in seconds; a 40-customer
-  capacitated instance with short routes was still 0.65% open after 45 s.
+  vehicle) is the first thing to run out: reading it takes longer than solving it at 50 or more
+  customers. The largest instance tried, 60 customers and 18 vehicles, took 74 s. Long routes with
+  many customers would need bucket graphs.
 - Lot sizing: pricing is cheap when the data are integral at some power of ten up to 10^4.
-  Other data fall back to a MILP per product and round. Tight capacities leave a root gap that
-  only branching closes, and the default solve is still faster on the test set.
+  Other data fall back to a MILP per product and round. Tight capacities leave a root gap
+  that no cut tried so far closes. The default solve is faster below about 40 products and
+  usually has the better bound there; from about 80 products this route usually has the better one.
 - SOS, indicator and disjunctive constraints must be reformulated first (`gdp_method`).
-- The advisor does not look at bulk rows, so a model from `from_mps` needs the route by name.

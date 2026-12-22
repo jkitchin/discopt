@@ -324,7 +324,7 @@ class Explainer:
                 reason = "does not beat the baseline here"
             elif c.method is MethodKind.DANTZIG_WOLFE and not c.expected_to_pay:
                 reason = (
-                    "not picked automatically: its blocks are not copies of one knapsack "
+                    "not picked automatically: its blocks are not knapsacks in identical copies "
                     '(try decomposition="dantzig_wolfe")'
                 )
             elif c.method is MethodKind.DANTZIG_WOLFE and not dantzig_wolfe_auto_enabled():

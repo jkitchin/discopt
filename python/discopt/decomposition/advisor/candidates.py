@@ -405,8 +405,8 @@ class DantzigWolfeGenerator:
     partitioning, whose cost grows with the model) and proposes the best border that is
     at most a fifth of the rows, or made of set-partitioning/packing/covering rows: those
     outnumber the block rows in the classical cases (assignment, cutting stock, routing),
-    where a block is one knapsack row. A border whose blocks are copies of one
-    knapsack comes first and passes whatever its size: that is the case measured to pay
+    where a block is one knapsack row. A border whose blocks are all knapsacks
+    in identical copies comes first and passes whatever its size: that is the case measured to pay
     (:mod:`~discopt.decomposition.dantzig_wolfe.payoff`), and the only one
     :class:`RuleBasedPolicy` recommends.
     """

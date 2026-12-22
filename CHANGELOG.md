@@ -18,14 +18,21 @@ The release procedure that produces these entries is documented in
   pricing algorithms plug in, and a route-pricing one ships for vehicle routing. Every bound
   is a safe Lagrangian bound. New tutorial `docs/notebooks/dantzig_wolfe.ipynb`, design note
   `docs/design/dantzig-wolfe.md`. `decomposition="auto"` picks it when all pieces
-  are copies of one knapsack, as in bin packing and cutting stock, where it was measured to
-  win; `DISCOPT_DW_AUTO=0` turns that off.
+  are knapsacks in identical copies, as in bin packing (one or several bin sizes) and cutting
+  stock, where it was measured to win, also when the rows were added in bulk or read from a file; `DISCOPT_DW_AUTO=0` turns that off.
 - **Dantzig-Wolfe solves larger routing and lot-sizing models.** `RouteOracle` prices over
   a dynamic ng-route relaxation from both ends and adds rounded capacity cuts: CVRPLIB
   A-n32-k5 and B-n31-k5, open after 30 s before, now solve in 11 s and 5 s. Lot-sizing
-  blocks are priced by a dynamic program instead of a MILP, though the default solve is
-  still faster on them. Custom oracles may add cuts
+  blocks are priced by a dynamic program instead of a MILP. Custom oracles may add cuts
   through an optional `separate` method.
+- **Dantzig-Wolfe proves optimality for routing with 40 to 75 customers.** Once the gap is
+  small, every route that can still matter is listed and one MILP finishes the node (option
+  `enumeration`), and rank-1 cuts are on by default for routing (`rank1_cuts="auto"`,
+  `max_rank1_rounds`). X-n101-k25 cut to 40 customers, open after 45 s before, is proven optimal in
+  22 s, and cut to 60 customers in 74 s; Solomon instances with 50 customers finish at the
+  root. Models with several bin sizes, open after 300 nodes before, solve in under a second. Lot
+  sizing visits about twice the nodes per second and fixes setups by their bound (`probing`); the
+  default solve is still faster below about 40 products.
 
 ### Fixed
 

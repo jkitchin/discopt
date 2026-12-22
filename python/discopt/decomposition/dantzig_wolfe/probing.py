@@ -9,7 +9,7 @@ It needs an oracle that knows ``z'`` for both values of many binaries at little 
 (``probe``; the lot-sizing recursion gets all of them from one more pass).
 
 Branching on the variable whose two values raise this bound most was tried as well and was
-worse than strong branching on the restricted master (``docs/dev/performance-plan.md`` §205).
+worse than strong branching on the restricted master (``docs/dev/performance-plan.md`` §211).
 """
 
 from __future__ import annotations

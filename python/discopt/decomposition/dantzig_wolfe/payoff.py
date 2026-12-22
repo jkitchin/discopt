@@ -18,11 +18,11 @@ So the gain is the symmetry of interchangeable blocks, which branch and bound ex
 by copy and the master never sees, and it needs pricing that costs next to nothing. The
 different knapsacks were solved either way, usually faster by the default.
 
-The copies must all be of one kind. On 40 fresh models the rule above lost two certificates,
-both with two bin sizes at different costs: which mix to use stays open after the root and
-branching hardly moves the bound. With one kind the cost is a count of blocks, and the root
-bound rounded up is nearly always the optimum. The counts and the commands are in
-``docs/dev/performance-plan.md`` §204.
+The copies may be of several kinds, such as two bin sizes at different costs. An earlier version
+lost two certificates there, because branching started with which item goes into which kind.
+Branching on how many blocks of each kind are used comes first now, and 36 fresh models with
+several kinds, assignment and larger packing models gained 3 certificates and lost none. The
+counts and the commands are in ``docs/dev/performance-plan.md`` §204 and §211.
 """
 
 from __future__ import annotations

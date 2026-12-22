@@ -27968,7 +27968,8 @@ therefore default ON. It only matters under `decomposition="auto"`.
 ### 204.9 What is left
 
 Bucket graphs for routes with many customers, stronger branching when the blocks are of several
-kinds, a tighter capacity row for lot sizing, and an advisor that reads rows added in bulk.
+kinds, a tighter capacity row for lot sizing, and an advisor that reads rows added in bulk. All four
+were taken up in section 211.
 
 ## 205. #2792: the refactorization clock over MINLPLib, and two lost certificates (2026-12-22)
 
