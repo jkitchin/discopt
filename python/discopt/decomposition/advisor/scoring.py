@@ -318,7 +318,9 @@ class Scorer:
         }
 
         # Dense coupling ⇒ decomposition does not pay: drop below the baseline.
-        if density > w.tau_couple:
+        # (Not for Dantzig-Wolfe: its master LP keeps every coupling row, and the row count
+        # says nothing about the bound.)
+        if density > w.tau_couple and cand.method is not MethodKind.DANTZIG_WOLFE:
             return ScoreVector(
                 metrics=metrics,
                 aggregate=-w.penalty,

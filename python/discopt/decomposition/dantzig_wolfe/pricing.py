@@ -485,7 +485,8 @@ def linear_system(req: PricingRequest) -> LinearSystem:
             continue
         if isinstance(f, ComponentBounds):
             y = var(-s, 0.0, 1.0)
-            zs = []
+            zs: list[int] = []
+            impossible = False
             for j, d, v in f.bounds:
                 lo, hi = float(req.lb[j]), float(req.ub[j])
                 holds = (d > 0 and lo >= v) or (d < 0 and hi <= v)
@@ -493,7 +494,7 @@ def linear_system(req: PricingRequest) -> LinearSystem:
                 if holds:
                     continue
                 if never:
-                    zs = None
+                    impossible = True
                     break
                 if s > 0:
                     if d > 0:  # x >= lo + (v - lo) y
@@ -507,7 +508,7 @@ def linear_system(req: PricingRequest) -> LinearSystem:
                     else:
                         row([(j, 1.0), (z, v + 1 - lo)], ">=", v + 1)
                     zs.append(z)
-            if zs is None:
+            if impossible:
                 ub[_slot(ub, y)] = np.array([0.0])
             elif s < 0:
                 row([(y, 1.0)] + [(z, -1.0) for z in zs], ">=", 1.0 - len(zs))
@@ -756,7 +757,9 @@ def objective_terms(rows: RowModel, blk: Block, xs) -> list[Any]:
         return []
     from discopt.ro.formulations._common import additive_terms
 
-    pairs = additive_terms(rows.model._objective.expression)[1]
+    objective = rows.model._objective
+    assert objective is not None
+    pairs = additive_terms(objective.expression)[1]
     col_of = _column_of(rows, blk)
     out = []
     for coef, pos in blk.nl_terms:
@@ -860,7 +863,7 @@ class Pricer:
         if o is None:
             return PricingResult([], None, "unsupported")
         t0 = time.monotonic()
-        res = o.solve(request)
+        res: PricingResult = o.solve(request)
         res.oracle = o.name
         self.calls[o.name] = self.calls.get(o.name, 0) + 1
         self.seconds[o.name] = self.seconds.get(o.name, 0.0) + time.monotonic() - t0

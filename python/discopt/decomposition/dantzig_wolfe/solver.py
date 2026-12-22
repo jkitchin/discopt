@@ -186,7 +186,7 @@ class BranchPriceAndCut:
         self._rank1_seen: set = set()
         self._pack_rows = packing_rows(ref)
         self._mat_key: tuple | None = None
-        self._mat_val: Any = None
+        self._mat_val: tuple[list[sp.csr_matrix], sp.csc_matrix] = ([], sp.csc_matrix((0, 0)))
         self.uncertified = ""
 
     # ── small helpers ─────────────────────────────────────────
@@ -423,7 +423,7 @@ class BranchPriceAndCut:
             blocked=frozenset(blocked),
             static_lb=node.static_lb,
             static_ub=node.static_ub,
-            multiplicity=self.K,
+            multiplicity=self.K.tolist(),
             engine=self.cfg.master_engine,
             warm=node.warm,
         )
@@ -548,7 +548,7 @@ class BranchPriceAndCut:
             y_out = bd.clip_duals(sol.y, master.sense)
             eps = 1e-7 * max(1.0, abs(sol.value))
             stab.start_round()
-            new: list[Column] = []
+            new = []
             improved = closed = False
             while True:  # one round, repeated while the stabilized point mis-prices
                 if self.remaining() <= 0:
@@ -676,11 +676,11 @@ class BranchPriceAndCut:
             at = np.where(d > 0, node.static_lb, node.static_ub)
             at = np.where((np.abs(at) >= INF) | (d == 0), 0.0, at)
             g -= S @ at
-        return g
+        return np.asarray(g)
 
     def _level(self, master, sol, stab: Stabilizer, y_out) -> np.ndarray:
         if stab.center is None or not math.isfinite(stab.best) or sol.value <= stab.best:
-            return y_out
+            return np.asarray(y_out)
         A, _, c, _, _ = master.data
         nb = master.b.size
         ns = self.ref.static_cols.size
@@ -876,7 +876,7 @@ class BranchPriceAndCut:
         paid = sum(w * p.cost for q in point.groups for w, p in q[2])
         total = sum(w for q in point.groups for w, _ in q[2]) or 1.0
         cost = self._column_cost(g, x)
-        return cost <= paid / total + 1e-6 * max(1.0, abs(cost))
+        return bool(cost <= paid / total + 1e-6 * max(1.0, abs(cost)))
 
     def _branch(self, node: Node, master, sol) -> list[Node] | None:
         """Children of a converged node; ``None`` when there is nothing to branch on."""
@@ -1017,6 +1017,8 @@ class BranchPriceAndCut:
         bound = sign * lower if math.isfinite(lower) else None
         rows = self.ref.rows
         stats = dict(vars(st))
+        if self.uncertified:
+            stats["uncertified"] = self.uncertified
         for k in ("root_bound", "root_bound_before_cuts"):
             v = stats[k]
             stats[k] = sign * v if v is not None and math.isfinite(v) else None
@@ -1025,7 +1027,7 @@ class BranchPriceAndCut:
             objective=obj,
             bound=bound,
             gap=reported_gap(obj, bound, abs_tol=self.cfg.abs_gap_tolerance),
-            x=solution_dict(rows.model, self.incumbent) if have else None,
+            x=solution_dict(rows.model, self.incumbent) if self.incumbent is not None else None,
             wall_time=time.monotonic() - self.t0,
             node_count=st.nodes,
             root_bound=stats["root_bound"],

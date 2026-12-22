@@ -104,11 +104,11 @@ def down_sum(terms) -> float:
     return math.nextafter(s - slack, -math.inf)
 
 
-def repair_static(c, A, sense, pi, lb, ub, passes: int = 3) -> np.ndarray:
-    """Move ``pi`` a little so that static columns with an infinite side have a finite
+def repair_static(c, A, sense, duals, lb, ub, passes: int = 3) -> np.ndarray:
+    """Move ``duals`` a little so that static columns with an infinite side have a finite
     minimum. A column still wrong afterwards leaves the bound at ``-inf``; never unsound,
     because any sign-correct ``pi`` gives a valid bound."""
-    pi = pi.copy()
+    pi: np.ndarray = np.array(duals, dtype=np.float64)
     if A.shape[1] == 0:
         return pi
     A = A.tocsc()

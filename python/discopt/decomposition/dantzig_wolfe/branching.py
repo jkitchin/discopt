@@ -86,11 +86,11 @@ def recover(
         buckets: dict[bytes, list[tuple[float, Column]]] = {}
         for w, p in pts:
             buckets.setdefault(p.x[blk.integer].tobytes(), []).append((w, p))
-        groups = []
+        groups: list[Any] = []
         for items in buckets.values():
             tw = sum(w for w, _ in items)
             groups.append((tw * K / total, sum(w / tw * p.x for w, p in items), items))
-        members = None
+        members: list[Any] | None = None
         if K == 1:
             frac = np.abs(mean - np.round(mean))[blk.integer]
             if pts and (frac.size == 0 or frac.max() <= INT_TOL):

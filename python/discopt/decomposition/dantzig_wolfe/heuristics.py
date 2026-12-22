@@ -100,7 +100,7 @@ class Heuristics:
             for i, row in enumerate(rows.rows):
                 r += [i] * row.cols.size
                 c += row.cols.tolist()
-                v += row.vals.tolist()
+                v += np.asarray(row.vals).tolist()
             A = sp.csr_matrix((v, (r, c)), shape=(len(rows.rows), rows.n))
             le = np.array([i for i, q in enumerate(rows.rows) if q.sense != "=="], dtype=int)
             eq = np.array([i for i, q in enumerate(rows.rows) if q.sense == "=="], dtype=int)
@@ -167,8 +167,8 @@ class Heuristics:
                 if not cls.block.linear or cls.block.linear_violation(zero) > 0:
                     return None
                 pts.append(zero)
-            for cols, p in zip(cls.members, pts):
-                x[cols] = p
+            for cols, pt in zip(cls.members, pts):
+                x[cols] = pt
         return x
 
     # ── rounding ──────────────────────────────────────────────
@@ -393,7 +393,7 @@ class Heuristics:
             s = m.solve(max(0.05, min(5.0, bpc.remaining())))
             if s.status == "optimal" and s.value + p.cost < best_val:
                 best, best_val = t, s.value + p.cost
-        return best
+        return int(best)
 
 
 __all__ = ["Heuristics"]

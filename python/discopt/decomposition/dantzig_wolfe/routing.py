@@ -89,7 +89,6 @@ class RouteOracle:
         return hit[1]
 
     def _read(self, blk: Block) -> dict[str, Any] | None:
-        n = self.n
         local = {int(j): t for t, j in enumerate(blk.cols)}
         for k in range(self.arcs.shape[0]):
             flat = self.arcs[k]
@@ -235,7 +234,8 @@ class RouteOracle:
         succ = {}
         for c in np.flatnonzero((block_map["tail"] >= 0) & (x > 0.5)).tolist():
             succ[int(block_map["tail"][c])] = int(block_map["head"][c])
-        out, at = [], succ.get(0, 0)
+        out: list[int] = []
+        at = succ.get(0, 0)
         while at != 0 and len(out) <= arc.shape[0]:
             out.append(at)
             at = succ.get(at, 0)
@@ -268,7 +268,7 @@ class RouteOracle:
         def value(c: RankOneCut, col: Column) -> float:
             total, coef = 0, 0
             for v in self.route(m, col.x):
-                if v not in c.memory:
+                if c.memory is not None and v not in c.memory:
                     total = 0
                     continue
                 total += num.get(v, 0)

@@ -21,8 +21,9 @@ class MethodKind(Enum):
 
     ``NONE``, ``INDEPENDENT_BLOCKS``, ``BENDERS``, ``GENERALIZED_BENDERS``,
     ``OUTER_APPROXIMATION``, ``LAGRANGIAN`` and ``DANTZIG_WOLFE`` are *generated*
-    today (they map to shipping solvers). The remaining members are registered so downstream code (scoring, selection,
-    reformulation) has stable identifiers as those methods come online.
+    today (they map to shipping solvers). The remaining members are registered so
+    downstream code (scoring, selection, reformulation) has stable identifiers as those
+    methods come online.
     """
 
     NONE = "none"

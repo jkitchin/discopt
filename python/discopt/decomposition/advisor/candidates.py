@@ -399,8 +399,10 @@ class DantzigWolfeGenerator:
     """Coupling rows whose removal leaves blocks worth convexifying → Dantzig-Wolfe.
 
     Uses the row-level detectors of the Dantzig-Wolfe route (without its hypergraph
-    partitioning, whose cost grows with the model) and proposes the best border with at
-    most a fifth of the rows. The candidate is always listed; :class:`RuleBasedPolicy`
+    partitioning, whose cost grows with the model) and proposes the best border that is
+    at most a fifth of the rows, or made of set-partitioning/packing/covering rows: those
+    outnumber the block rows in the classical cases (assignment, cutting stock, routing),
+    where a block is one knapsack row. The candidate is always listed; :class:`RuleBasedPolicy`
     recommends it only under ``DISCOPT_DW_AUTO=1``.
     """
 
@@ -445,7 +447,11 @@ class DantzigWolfeGenerator:
             for s in found
             if s.num_blocks >= 2
             and s.coupling_rows
-            and (marked or s.coupling_fraction <= self.max_coupling_fraction)
+            and (
+                marked
+                or s.coupling_fraction <= self.max_coupling_fraction
+                or s.detector.startswith("set-")
+            )
             and s.score >= (0.0 if marked else self.min_score)
             and all(rows.rows[i].linear for i in s.coupling_rows)
         ]

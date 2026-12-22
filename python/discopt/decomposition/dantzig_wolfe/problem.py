@@ -326,7 +326,7 @@ def _components(n: int, cliques: Sequence[np.ndarray]) -> np.ndarray:
     m = len(cliques)
     g = sp.coo_matrix((np.ones(r.size), (c, n + r)), shape=(n + m, n + m))
     _, lab = sp.csgraph.connected_components(g, directed=False)
-    return lab[:n]
+    return np.asarray(lab[:n])
 
 
 def _canonical(block: Block) -> tuple[np.ndarray, tuple]:

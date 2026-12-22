@@ -220,7 +220,8 @@ def _fm_bisect(nets: list[np.ndarray], verts: np.ndarray, deadline: float) -> np
         for v in p:
             of[v].append(e)
     side = np.ones(n, dtype=bool)
-    seen, queue, taken = np.zeros(n, bool), [], 0
+    queue: list[int] = []
+    seen, taken = np.zeros(n, bool), 0
     start = 0
     while taken < n // 2:
         if not queue:
@@ -266,7 +267,7 @@ def _fm_bisect(nets: list[np.ndarray], verts: np.ndarray, deadline: float) -> np
             size[1 - s] += 1
             total += g[v]
             moves.append(v)
-            touched = set()
+            touched: set[int] = set()
             for e in of[v]:
                 before = tuple(count[e])
                 count[e, s] -= 1

@@ -173,9 +173,12 @@ class RobustSeparator:
 
 def packing_rows(ref: Reformulation) -> list[int]:
     """Coupling rows ``sum x (==, <=) 1`` with unit coefficients on nonnegative integers:
-    in any integral master solution a column covers each at most once in total."""
+    in any integral master solution a column covers each at most once in total. Columns
+    outside the blocks may appear with a nonnegative contribution: it only takes from the
+    right-hand side."""
     out = []
     stat = ref.A_static.tocsr()
+    lb, ub = ref.rows.lb[ref.static_cols], ref.rows.ub[ref.static_cols]
     for i, s in enumerate(ref.sense):
         lo, hi = ref.A.indptr[i], ref.A.indptr[i + 1]
         cols = ref.A.indices[lo:hi]
@@ -184,7 +187,13 @@ def packing_rows(ref: Reformulation) -> list[int]:
             and ref.b[i] == 1.0
             and hi > lo
             and np.all(ref.A.data[lo:hi] == 1.0)
-            and stat.indptr[i] == stat.indptr[i + 1]
+            and all(
+                (a >= 0 and lb[j] >= 0) or (a <= 0 and ub[j] <= 0)
+                for a, j in zip(
+                    stat.data[stat.indptr[i] : stat.indptr[i + 1]],
+                    stat.indices[stat.indptr[i] : stat.indptr[i + 1]],
+                )
+            )
             and np.all(ref.rows.integer[cols] & (ref.rows.lb[cols] >= 0))
         ):
             out.append(i)
@@ -208,9 +217,10 @@ def separate_rank1(
         return []
 
     def viol(idx, num, den) -> float:
-        return float(w @ np.floor(M[:, list(idx)] @ np.array(num) / den + 1e-9)) - (sum(num) // den)
+        used = float(w @ np.floor(M[:, list(idx)] @ np.array(num) / den + 1e-9))
+        return used - float(sum(num) // den)
 
-    found = []
+    found: list[tuple[float, tuple[int, ...], tuple[int, ...], int]] = []
     for a in range(act.size - 2):
         ia = act[a]
         rest = act[a + 1 :]
@@ -231,15 +241,15 @@ def separate_rank1(
             idx = (*tri, extra)
             for h in range(4):
                 num = tuple(2 if k == h else 1 for k in range(4))
-                v = viol(idx, num, 3)
-                if v > 0.02:
-                    grown.append((v, idx, num, 3))
-        for two in combinations([e for e in act.tolist() if e not in tri][:12], 2):
-            idx = (*tri, *two)
+                gv = viol(idx, num, 3)
+                if gv > 0.02:
+                    grown.append((gv, idx, num, 3))
+        for duo in combinations([e for e in act.tolist() if e not in tri][:12], 2):
+            idx = (*tri, *duo)
             for num, den in (((1, 1, 1, 1, 1), 2), ((1, 1, 1, 1, 1), 3)):
-                v = viol(idx, num, den)
-                if v > 0.02:
-                    grown.append((v, idx, num, den))
+                gv = viol(idx, num, den)
+                if gv > 0.02:
+                    grown.append((gv, idx, num, den))
     found += grown
     found.sort(key=lambda q: (-q[0], q[1]))
     out: list[FeatureRow] = []

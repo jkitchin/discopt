@@ -171,10 +171,10 @@ class MasterSolution:
 
     status: str
     value: float = math.inf
-    lam: np.ndarray | None = None
-    static: np.ndarray | None = None
-    y: np.ndarray | None = None
-    mu: np.ndarray | None = None
+    lam: Any = None
+    static: Any = None
+    y: Any = None
+    mu: Any = None
     #: Total use of box-step columns.
     box: float = 0.0
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, fields
-from typing import Any, Sequence
+from typing import Any, Sequence, cast
 
 STABILIZATIONS = ("none", "wentges", "in_out", "box_step", "bundle")
 BRANCHINGS = ("auto", "original", "ryan_foster", "vanderbeck")
@@ -161,7 +161,7 @@ class DantzigWolfeConfig:
         """``options`` over ``defaults``; an unknown option name raises."""
         if isinstance(options, cls):
             return options
-        merged = {**defaults, **(options or {})}
+        merged = {**defaults, **cast(dict, options or {})}
         known = {f.name for f in fields(cls)}
         bad = sorted(set(merged) - known)
         if bad:
