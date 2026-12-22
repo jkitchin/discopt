@@ -266,7 +266,8 @@ pub(super) const SIMPLEX_UPDATE_LIMIT: usize = 5000;
 /// projection retry (`DISCOPT_NS_PROJECT_BASIS`) fixed it. On that base: MIPLIB
 /// population certified 21 -> 22, MIPLIB-38 32 -> 33, MINLP corpus 60 -> 60, no
 /// soundness problem. The panels are in `docs/dev/performance-plan.md` §185 and the
-/// flag audit row.
+/// flag audit row. On a random 1,184 of MINLPLib's 1,609 instances (#2792, §204) it is
+/// neutral, and the certificates it moves are path variance.
 ///
 /// Path-changing (the refactorization points reseed `x_B` and the duals exactly), so
 /// read once per process. Unset / `1` / `on` uses the clock, `0` / `off` restores the
