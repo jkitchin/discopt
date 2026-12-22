@@ -12,10 +12,12 @@ then checks that claim on every pair certified in both arms.
 Names are taken in a seeded random order, so a stopped run is an unbiased sample of the
 corpus. Rows are appended as they finish; rerunning the command resumes.
 
-``cutoffs`` is the per-instance control for path variance: both arms are solved at the
-same randomly drawn shifts (1e-12 to 1e-8) of the cutoff that the native kernel's root box
-is tightened with (#1871). None of the shifts matters to the answer, so the certified
-rates over them are what the arms can be compared on, where one solve per arm cannot.
+``perturb`` is the per-instance control for path variance: both arms are solved at the
+same randomly drawn shifts (1e-12 to 1e-8). ``--kind objective`` multiplies the objective
+by ``1 + shift`` (any route); ``--kind cutoff`` adds it to the cutoff that the native
+kernel's root box is tightened with (#1871). None of the shifts matters to the answer, so
+the certified rates over them are what the arms can be compared on, where one solve per
+arm cannot.
 
 Usage::
 
@@ -23,8 +25,8 @@ Usage::
         --time-limit 30 --workers 3 [--names-file f] [--both] [--rep r2]
     python refac_clock_corpus_panel.py report --out <dir> --solu minlplib.solu \\
         --sense-csv instancedata.csv [--rep r2]
-    python -u refac_clock_corpus_panel.py cutoffs --corpus <nl dir> --names a,b \\
-        --shifts 14 --time-limit 30 --workers 4
+    python -u refac_clock_corpus_panel.py perturb --corpus <nl dir> --names a,b \\
+        --kind objective --shifts 14 --time-limit 30 --workers 4
 
 Every command exits non-zero when it compared nothing, and ``report`` also on a wrong
 answer or an incumbent that fails verification.
@@ -51,8 +53,9 @@ ARMS = {"OFF": "0", "ON": "1"}
 COUNTERS = ("DualRefacCap", "RefacCap", "DualRefacClock", "RefacClock", "DualPivots")
 
 
-def child(nl: str, tl: float, shift: float | None) -> None:
+def child(nl: str, tl: float, kind: str | None, shift: float) -> None:
     import discopt._rust as _rust
+    import discopt.modeling.core as core
     import discopt.solver as solver
 
     with open(_rust.__file__, "rb") as f:
@@ -68,7 +71,7 @@ def child(nl: str, tl: float, shift: float | None) -> None:
 
     subprocess.Popen.__init__ = counting_init  # type: ignore[method-assign]
     fired = [0]
-    if shift is not None:
+    if kind == "cutoff":
         box = solver._kernel_cutoff_obbt_box
 
         def shifted(model, lb, ub, cutoff, deadline):
@@ -76,6 +79,19 @@ def child(nl: str, tl: float, shift: float | None) -> None:
             return box(model, lb, ub, cutoff + shift, deadline)
 
         solver._kernel_cutoff_obbt_box = shifted
+    elif kind == "objective":
+        parse = core.from_nl
+
+        def scaled(path):
+            m = parse(path)
+            obj = m._objective
+            (m.minimize if obj.sense.name == "MINIMIZE" else m.maximize)(
+                obj.expression * (1.0 + shift)
+            )
+            fired[0] += 1
+            return m
+
+        core.from_nl = scaled
     _rust.profile_reset_py()
     out = spp.child_discopt(nl, tl)
     ctr = _rust.profile_counters_py()
@@ -84,11 +100,11 @@ def child(nl: str, tl: float, shift: float | None) -> None:
     print(spp.MARK + json.dumps(out, default=str), flush=True)
 
 
-def solve(nl: Path, arm: str, tl: float, shift: float | None = None) -> dict:
+def solve(nl: Path, arm: str, tl: float, kind: str | None = None, shift: float = 0.0) -> dict:
     env = dict(os.environ, DISCOPT_PROFILE="1", **spp.THREAD_ENV, **{FLAG: ARMS[arm]})
     cmd = [sys.executable, "-u", str(HERE), "_child", str(nl), str(tl)]
-    if shift is not None:
-        cmd.append(repr(shift))
+    if kind is not None:
+        cmd += [kind, repr(shift)]
     t0 = time.perf_counter()
     try:
         p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=tl + 60)
@@ -237,19 +253,22 @@ def cmd_report(a: argparse.Namespace) -> int:
     return 0 if pairs and not bad and not drift else 1
 
 
-def cmd_cutoffs(a: argparse.Namespace) -> int:
+def cmd_perturb(a: argparse.Namespace) -> int:
     rng = random.Random(a.seed)
     shifts = [rng.choice((-1, 1)) * 10 ** rng.uniform(-12, -8) for _ in range(a.shifts)]
     jobs = [(n, s, arm) for s in shifts for n in a.names.split(",") for arm in ARMS]
     with ThreadPoolExecutor(a.workers) as ex:
         rows = list(
-            ex.map(lambda j: solve(Path(a.corpus) / f"{j[0]}.nl", j[2], a.time_limit, j[1]), jobs)
+            ex.map(
+                lambda j: solve(Path(a.corpus) / f"{j[0]}.nl", j[2], a.time_limit, a.kind, j[1]),
+                jobs,
+            )
         )
     compared = 0
     for n in a.names.split(","):
         for arm in ARMS:
             got = [(s, r) for (m, s, k), r in zip(jobs, rows, strict=True) if (m, k) == (n, arm)]
-            assert all(r["shift_fired"] for _, r in got), f"{n}: the cutoff pass never ran"
+            assert all(r["shift_fired"] for _, r in got), f"{n}: the perturbation never ran"
             compared += len(got)
             cert = sum(r["status"] == "optimal" for _, r in got)
             print(
@@ -262,7 +281,8 @@ def cmd_cutoffs(a: argparse.Namespace) -> int:
 
 def main() -> int:
     if sys.argv[1:2] == ["_child"]:
-        child(sys.argv[2], float(sys.argv[3]), float(sys.argv[4]) if len(sys.argv) > 4 else None)
+        kind = sys.argv[4] if len(sys.argv) > 4 else None
+        child(sys.argv[2], float(sys.argv[3]), kind, float(sys.argv[5]) if kind else 0.0)
         return 0
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(required=True)
@@ -274,11 +294,12 @@ def main() -> int:
     z.add_argument("--solu", required=True)
     z.add_argument("--sense-csv", required=True)
     z.set_defaults(fn=cmd_report)
-    c = sub.add_parser("cutoffs")
+    c = sub.add_parser("perturb")
     c.add_argument("--names", required=True)
+    c.add_argument("--kind", choices=("objective", "cutoff"), default="objective")
     c.add_argument("--shifts", type=int, default=14)
     c.add_argument("--seed", type=int, default=2792)
-    c.set_defaults(fn=cmd_cutoffs)
+    c.set_defaults(fn=cmd_perturb)
     for p in (r, z):
         p.add_argument("--out", required=True)
         p.add_argument("--rep", default="r1")
