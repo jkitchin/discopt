@@ -191,12 +191,9 @@ def undercover_fast_cover_enabled() -> bool:
     its first ~4.8 s cap in 2 of 3 runs, against 0 of 9 with the full MIP (3.4-3.8 s
     of that cap went to the MIP).
     """
-    return os.environ.get("DISCOPT_UNDERCOVER_FAST_COVER", "1").strip().lower() not in (
-        "0",
-        "off",
-        "false",
-        "no",
-    )
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_UNDERCOVER_FAST_COVER")
 
 
 #: ``model -> {(substitute, cost bytes, clause digest): Cover}``
@@ -216,14 +213,15 @@ def cached_cover(
     """:func:`compute_cover`, kept per model under
     :func:`undercover_fast_cover_enabled`: ``(cover, reused)``. The key is the
     model, whether its rows were substituted, the cost vector (which columns the box
-    fixes) and a digest of the clauses; a hit is re-checked with
-    :func:`cover_is_valid` against these clauses and raises if it is not a cover."""
+    fixes) and the clauses themselves (not a hash of them, so two clause lists never
+    share an entry); a hit is still re-checked with :func:`cover_is_valid` and raises
+    if it is not a cover."""
     if not undercover_fast_cover_enabled():
         return compute_cover(clauses, n, free_cost=free_cost, time_limit=time_limit), False
     key = (
         substitute,
         np.asarray(free_cost, dtype=np.float64).tobytes(),
-        hash(tuple(map(tuple, clauses))),
+        tuple(map(tuple, clauses)),
     )
     per_model = _COVER_CACHE.setdefault(model, {})
     hit = per_model.get(key)

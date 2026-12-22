@@ -26492,6 +26492,21 @@ nd_netgen-3000-1-1-b-b-ns_7 (item 2 above), nuclear25a and crudeoil_li05 (item 3
 integer assignments, not the NLP; the retired lever above), transswitch0039r (1 of 3; with
 the process dive 6 of 9 against 1 of 9, section 192.13; its point comes at the budget edge).
 
+**The incumbents the panel's absolute check rejects (#2777 review).** The panel's
+`check_feasibility(tol=1e-5)` is absolute; the solver's standard is `verify_point`'s
+row-scaled tolerance (`validation/feasibility.py`, "Tolerance"). Every rejection in the
+bundle, attribution and graduation panels above is one of these three, none of them an
+infeasible incumbent under that standard:
+
+| instance | arms | rows and violation (absolute) | scale | `verify_point` |
+|---|---|---|---|---|
+| nd_netgen-2000-2-5-a-a-ns_7 | OFF and ON | `constraint_0` 2128.24 (OFF), `constraint_22` 54.9 (ON) | objective 5.46e10 (OFF), 9.83e9 (ON) | OFF point re-solved and checked: passes |
+| nd_netgen-2000-3-4-b-a-ns_7 | ON (and OFF where found) | `constraint_313` 1.3e-4, `constraint_800` 2.1e-4, `constraint_917` 9.4e-3 | objective 1.26e8 | re-solved with `UC_LP_RERUN` alone and with `FAST_COVER`: passes |
+| gams02 | OFF and ON | `constraint_864` 2.0e-3 (sense ==) | terms 1e7-1e14 | passes, re-checked on `main` in #2770's report and in section 183; not re-solved here (no point in that probe) |
+
+An incumbent the panel rejects on any other instance, or one `verify_point` rejects, is
+a real failure and is not covered by this table.
+
 **Superseded in part by section 200 (merged from `main` on 2026-12-22).** The item-3
 conclusion above ("nuclear25a and crudeoil_li05 stay out of reach") and the retired
 `DISCOPT_LP_PUMP_GROWING_CAP` were measured on a tree without `main`'s

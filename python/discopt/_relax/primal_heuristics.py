@@ -6434,12 +6434,9 @@ def rounding_incumbent_pool_enabled() -> bool:
     (``performance-plan.md`` section 192.14; row in ``docs/dev/flag-retirement-audit.md``);
     ``=0`` opts out.
     """
-    return os.environ.get("DISCOPT_ROUNDING_INCUMBENT_POOL", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_ROUNDING_INCUMBENT_POOL")
 
 
 #: Incumbents kept by the rounding MILP under :func:`rounding_incumbent_pool_enabled`

@@ -263,3 +263,8 @@ def test_rounding_pool_flag_default_on(monkeypatch):
     assert ph.rounding_incumbent_pool_enabled() is True
     monkeypatch.setenv("DISCOPT_ROUNDING_INCUMBENT_POOL", "0")
     assert ph.rounding_incumbent_pool_enabled() is False
+    monkeypatch.setenv(
+        "DISCOPT_ROUNDING_INCUMBENT_POOL", "O"
+    )  # a typo for 0 is refused, not read as ON
+    with pytest.raises(ValueError):
+        ph.rounding_incumbent_pool_enabled()

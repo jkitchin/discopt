@@ -18789,12 +18789,9 @@ def _heur_first_uc_lp_rerun_enabled() -> bool:
     LP-only undercover finds a point when given the whole phase (8.1-8.3 s, 2 of 2
     runs) and gets 4.7-5.1 s in the default phase, after ``locks`` ran its 3.6 s cap;
     its covering MIP alone takes 3.4-3.8 s there."""
-    return os.environ.get("DISCOPT_HEUR_FIRST_UC_LP_RERUN", "1").strip().lower() not in (
-        "0",
-        "off",
-        "false",
-        "no",
-    )
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_HEUR_FIRST_UC_LP_RERUN")
 
 
 def _heur_first_prestart_rerun_enabled() -> bool:
