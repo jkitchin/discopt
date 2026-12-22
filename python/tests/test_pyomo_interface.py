@@ -204,6 +204,55 @@ def test_duals_when_exposed(opt):
     assert d == pytest.approx(2.0, abs=1e-3)
 
 
+@pytest.mark.parametrize("load_solutions", [True, False])
+@pytest.mark.parametrize("kind", ["lp", "qp", "nlp"])
+@pytest.mark.parametrize("sense", [pyo.minimize, pyo.maximize])
+@pytest.mark.parametrize("row", ["<=", ">=", "==", "range", "bound"])
+def test_duals_are_the_sensitivity_of_the_objective(opt, row, sense, kind, load_solutions):
+    """``dual`` / ``rc`` are d(objective)/d(bound) in the model's sense, Pyomo's
+    convention. ``<=`` and ``==`` rows, and everything in a maximize, had discopt's own
+    sign; an LP and a two-sided row loaded no duals at all."""
+
+    def solve(rhs):
+        m = pyo.ConcreteModel()
+        m.x = pyo.Var(bounds=(0, rhs if row == "bound" else 20))
+        m.y = pyo.Var(bounds=(0, 20))
+        e = m.x + 2 * m.y
+        lo, hi = 1.0, 9.0  # unconstrained optimum pulled below / above the row
+        pull = hi if row in ("<=", "bound") else lo
+        if kind == "lp":
+            f = (m.x + 3 * m.y) * (-1 if pull == hi else 1)
+        else:
+            f = (m.x - pull) ** 2 + (m.y - pull) ** 2
+            if kind == "nlp":
+                f = f + pyo.exp(0.1 * m.x)
+        m.o = pyo.Objective(expr=f if sense == pyo.minimize else -f, sense=sense)
+        m.spare = pyo.Constraint(expr=(-50, m.x - m.y, 50))
+        m.c = pyo.Constraint(
+            expr={
+                "<=": e <= rhs,
+                ">=": e >= rhs,
+                "==": e == rhs,
+                "range": (rhs, e, 60),
+                "bound": e <= 60,
+            }[row]
+        )
+        m.dual = pyo.Suffix(direction=pyo.Suffix.IMPORT)
+        m.rc = pyo.Suffix(direction=pyo.Suffix.IMPORT)
+        res = opt.solve(m, load_solutions=load_solutions)
+        if not load_solutions:
+            m.solutions.load_from(res)
+        return m
+
+    h = 1e-2
+    want = (pyo.value(solve(5 + h).o) - pyo.value(solve(5 - h).o)) / (2 * h)
+    m = solve(5.0)
+    got = m.rc[m.x] if row == "bound" else m.dual[m.c]
+    assert abs(want) > 0.1
+    assert got == pytest.approx(want, abs=1e-3)
+    assert m.dual[m.spare] == pytest.approx(0.0, abs=1e-5)
+
+
 def test_from_pyomo_matches_solver_plugin(opt):
     """`from_pyomo(m).solve()` must reach the same optimum as `SolverFactory('discopt')`
     on the same model (the issue #381 round-trip acceptance test)."""

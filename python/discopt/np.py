@@ -15,7 +15,9 @@ Each function here dispatches on its arguments: when any argument is a discopt
 expression (or an object array / list holding one) it builds the expression with
 the matching :mod:`discopt.modeling` function; otherwise it calls numpy itself, so
 the same ``f`` still evaluates on a plain ``ndarray``. Every name not defined here
-(``array``, ``zeros``, ``pi``, ``inf``, ``random``, ...) is numpy's own, unchanged.
+(``array``, ``zeros``, ``pi``, ``inf``, ``random``, ...) is numpy's own; a function
+among them (``cumsum``, ``ravel``, ``outer``, ...) receives an expression as the object
+array of its scalar entries, because numpy reads ``A @ x`` itself as one scalar.
 
 The functions are exact: each maps to an expression with the same mathematical value
 (``hypot(a, b)`` is ``sqrt(a**2 + b**2)``). ``expm1`` and ``log1p`` are intrinsics of
@@ -54,8 +56,30 @@ def _as_operand(a: Any) -> Any:
     """A list/tuple of expressions becomes an object array, so ``exp([x0, x1])``
     acts elementwise as numpy would."""
     if isinstance(a, (list, tuple)):
-        return _np.array(a, dtype=object)
+        return _np.array(_expand(a), dtype=object)
     return a
+
+
+def _expand(a: Any) -> Any:
+    """*a* with every array-valued expression, also inside lists and tuples, replaced by
+    the object array of its entries.
+
+    An expression of unknown shape is refused on its own; inside a sequence it stays one
+    element, which is what a scalar custom call (the usual case) is.
+    """
+    if isinstance(a, _Expression):
+        return a if _shape(a) == () else _entries(a)
+    if isinstance(a, (list, tuple)) and is_symbolic(a):
+        items = [v if _unknown_shape(v) else _expand(v) for v in a]
+        # A namedtuple takes its fields one by one.
+        return type(a)(*items) if hasattr(a, "_fields") else type(a)(items)
+    return a
+
+
+def _unknown_shape(a: Any) -> bool:
+    from discopt._relax.scalarize import static_shape
+
+    return isinstance(a, _Expression) and static_shape(a) is None
 
 
 def _elementwise(fn: Callable, *args: Any) -> Any:
@@ -319,27 +343,50 @@ def vdot(a: Any, b: Any) -> Any:
 
 concatenate = functools.wraps(_np.concatenate)(
     lambda arrays, axis=0, **kw: (
-        _dm.concatenate(arrays, axis=axis)
+        _dm.concatenate(_expand(list(arrays)), axis=axis)
         if is_symbolic(list(arrays)) and not kw
-        else _np.concatenate(arrays, axis=axis, **kw)
+        else _np.concatenate(_expand(arrays), axis=axis, **kw)
     )
 )
 stack = functools.wraps(_np.stack)(
     lambda arrays, axis=0, **kw: (
-        _dm.stack(arrays, axis=axis)
+        _dm.stack(_expand(list(arrays)), axis=axis)
         if is_symbolic(list(arrays)) and not kw
-        else _np.stack(arrays, axis=axis, **kw)
+        else _np.stack(_expand(arrays), axis=axis, **kw)
     )
 )
 __all__ += ["sum", "prod", "mean", "max", "min", "amax", "amin", "dot", "matmul", "inner"]
 __all__ += ["vdot", "concatenate", "stack"]
 
 
+#: Functions of a shape, a count or a dtype: no argument is an array to expand.
+_CREATION = frozenset({"zeros", "ones", "empty", "eye", "identity", "arange", "tri", "indices"})
+
+
+def _numpy_function(fn: Any) -> Any:
+    """numpy's *fn*, given the entries of its expression arguments.
+
+    Only functions are wrapped. A ufunc refuses an expression itself, and classes,
+    constants and submodules pass through.
+    """
+    if isinstance(fn, (type, _np.ufunc)) or not callable(fn):
+        return fn
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        if builtins.any(is_symbolic(a) for a in (*args, *kwargs.values())):
+            args = tuple(_expand(a) for a in args)
+            kwargs = {k: _expand(v) for k, v in kwargs.items()}
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
 class _Linalg:
     """``discopt.np.linalg``: numpy.linalg with a symbolic ``norm``."""
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(_np.linalg, name)
+        return _numpy_function(getattr(_np.linalg, name))
 
     @staticmethod
     def norm(x: Any, ord: Any = None, axis: Any = None, keepdims: bool = False) -> Any:
@@ -384,8 +431,13 @@ linalg = _Linalg()
 
 
 def __getattr__(name: str) -> Any:
-    """Every other name is numpy's own."""
-    return getattr(_np, name)
+    """Every other name is numpy's own (see :func:`_numpy_function`)."""
+    value = getattr(_np, name)
+    if name not in _CREATION:
+        value = _numpy_function(value)
+    if not name.startswith("__"):
+        globals()[name] = value  # one object per name, so ``np.cumsum is np.cumsum``
+    return value
 
 
 def __dir__() -> list[str]:
