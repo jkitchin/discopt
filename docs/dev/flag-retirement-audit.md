@@ -178,7 +178,7 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 93 -->
+<!-- live-solver-math-gates: 94 -->
 
 _93 -> 93 (2026-12-22, #2700): `DISCOPT_HIGHS_LP_LU_CARRY` added default OFF and graduated default ON in the same PR on its section 5 panel, so it never counted (its row). `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` re-measured on `main`, harmful, stays OFF (its row)._
 

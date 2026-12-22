@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import contextlib
 import math
+import queue
+import threading
 import time
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
 
@@ -108,6 +110,77 @@ def pin_highs_threads(n: int) -> bool:
             "a HiGHS run in this process had already sized it differently"
         )
     return True
+
+
+class _CutWorker:
+    """Runs Rust solves on a second thread, so a portfolio member can be cut while one
+    is in flight (#2720).
+
+    A Rust solve releases the GIL but not the thread it was called on, and Python runs
+    signal handlers only on the main thread, between bytecodes: a member told to stop
+    (SIGUSR1) used to finish its solve first, up to the parent's
+    30 s collection wait, after which it was killed and its answer lost. HiGHS polls a
+    Python guard during the solve. Here the main thread waits on a queue instead, which
+    signals do interrupt; a cut abandons the solve in flight. Its thread keeps running,
+    so a cut process must do no further solve on that model and end with
+    ``os._exit`` (:func:`discopt._iis_milp._portfolio_child`).
+    """
+
+    def __init__(self) -> None:
+        self.cut = False
+        # SimpleQueue: its ``put`` is reentrant, so the signal handler may call it
+        # while the main thread is inside ``get`` (an Event's lock could deadlock).
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self._replies: queue.SimpleQueue = queue.SimpleQueue()
+        threading.Thread(target=self._loop, name="iis-solve", daemon=True).start()
+
+    def _loop(self) -> None:
+        while True:
+            fn = self._jobs.get()
+            try:
+                out = ("ok", fn())
+            except BaseException as e:  # re-raised on the main thread
+                out = ("error", e)
+            self._replies.put(out)
+
+    def stop(self) -> None:
+        """Cut now. Called from the signal handler."""
+        self.cut = True
+        self._replies.put(("cut", None))
+
+    def call(self, fn: Callable[[], Any], on_cut: Any) -> Any:
+        if self.cut:
+            return on_cut
+        self._jobs.put(fn)
+        kind, value = self._replies.get()
+        if kind == "cut":
+            return on_cut
+        if kind == "error":
+            raise value
+        return value
+
+
+#: Set in a portfolio member that can be cut (:func:`arm_cut`); ``None`` elsewhere,
+#: where a solve runs on the calling thread as always.
+_cut_worker: Optional[_CutWorker] = None
+
+
+def arm_cut() -> Callable[[], None]:
+    """Make this process's Rust IIS solves interruptible; returns the function that
+    cuts them, safe to call from a signal handler."""
+    global _cut_worker
+    _cut_worker = _CutWorker()
+    return _cut_worker.stop
+
+
+def was_cut() -> bool:
+    """Whether this process was told to stop (a solve may still be in flight)."""
+    return _cut_worker is not None and _cut_worker.cut
+
+
+def interruptible(fn: Callable[[], Any], on_cut: Any) -> Any:
+    """``fn()``, or ``on_cut`` (a non-proof answer) if this process is cut meanwhile."""
+    return fn() if _cut_worker is None else _cut_worker.call(fn, on_cut)
 
 
 def make_backend(engine: str, A: Any, row_lo, row_hi, col_lb, col_ub, is_int) -> Any:
@@ -323,14 +396,19 @@ class RustBackend:
             np.asarray(ub, float).copy(),
             np.asarray(integ, dtype=bool).copy(),
         ]
-        self.handle.configure(*self._cfg)
+        self._load()
 
     def set_cols(self, idx: np.ndarray, lo, hi, integer: bool) -> None:
         idx = np.asarray(idx, dtype=np.int64)
         self._cfg[2][idx] = lo
         self._cfg[3][idx] = hi
         self._cfg[4][idx] = integer
-        self.handle.configure(*self._cfg)
+        self._load()
+
+    def _load(self) -> None:
+        # An abandoned solve still borrows the handle; a cut process solves no more.
+        if not was_cut():
+            self.handle.configure(*self._cfg)
 
     def _compact(self) -> Any:
         """The probe's own model, or ``None`` when it is the whole one (#2225).
@@ -388,6 +466,9 @@ class RustBackend:
         return self._xc
 
     def run(self, presolve: str, stop: float, max_nodes: Optional[int] = None) -> str:
+        return str(interruptible(lambda: self._run(presolve, stop, max_nodes), INTERRUPTED))
+
+    def _run(self, presolve: str, stop: float, max_nodes: Optional[int]) -> str:
         on = presolve != "off"
         xc = self._compact() if self._compact_on else None
         left = max(stop - time.perf_counter(), 1e-3)
@@ -445,7 +526,7 @@ class RustBackend:
         return OTHER
 
     def presolve_only(self, stop: float) -> bool:
-        return self.handle.presolve_only()
+        return bool(interruptible(self.handle.presolve_only, False))
 
     def point(self) -> np.ndarray:
         if self._ladder_x is not None:

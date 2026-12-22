@@ -1124,6 +1124,8 @@ struct Work {
     /// column reads only the problem's state, never the row being aggregated, so a
     /// rejection recorded at the current epoch still holds.
     epoch: u64,
+    /// `(epoch, answer)` of the last [`Work::some_col_crossed`] scan.
+    crossed_seen: (u64, bool),
     /// Per column: the epoch at which its implied-free test last failed (`u64::MAX`:
     /// never). Without it a column in hundreds of equality rows was re-tested from each
     /// of them, scanning all its rows every time: 54 of 58 s of presolve on
@@ -1260,6 +1262,7 @@ impl Work {
             mip_feastol: presolve_mip_feastol(),
             stats: PresolveStats::default(),
             epoch: 0,
+            crossed_seen: (u64::MAX, false),
             implied_free_rejected: vec![u64::MAX; f.n],
             agg_pos: vec![usize::MAX; f.n],
             deadline: None,
@@ -2037,8 +2040,21 @@ impl Work {
             if !w.col_alive[col] || w.is_int[col] || w.c[col] != 0.0 {
                 return false;
             }
-            let e = w.col_entries_alive(col);
-            !e.is_empty() && e.iter().all(|&(q, a)| w.lo[q] != w.up[q] && accept(a))
+            // The first entry of `col` in each of its live rows (`col_entries_alive`),
+            // stopping at the first that rules it out.
+            let mut any = false;
+            for &q in &w.col_rows[col] {
+                if !w.row_alive[q] {
+                    continue;
+                }
+                if let Some(p) = w.rows[q].0.iter().position(|&t| t == col) {
+                    if w.lo[q] == w.up[q] || !accept(w.rows[q].1[p]) {
+                        return false;
+                    }
+                    any = true;
+                }
+            }
+            any
         };
         // HiGHS `checkRows` + `checkNonZeros`: (I+, I-, neRed, mrRed), or None.
         let check = |w: &Work,
@@ -2308,6 +2324,7 @@ impl Work {
             self.stats.fm_cols += 1;
             changed = true;
             let mut affected: Vec<usize> = Vec::new();
+            // `mark` is all `usize::MAX` again here; it now flags the listed columns.
             for &q in ip.iter().chain(&im) {
                 if q >= self.rows.len() || !self.row_alive[q] {
                     continue;
@@ -2315,7 +2332,8 @@ impl Work {
                 originals.remove(&q);
                 self.row_alive[q] = false;
                 for &k in &self.rows[q].0 {
-                    if k != col && !affected.contains(&k) {
+                    if k != col && mark[k] == usize::MAX {
+                        mark[k] = 0;
                         affected.push(k);
                     }
                 }
@@ -3595,7 +3613,7 @@ impl Work {
             // nothing: measured (#2674), it let a fixed column be substituted out, its
             // bound lost, and an infeasible MILP presolved to a feasible empty problem
             // (`crossed_implied_bounds_block_aggregation`). Refuse the substitution.
-            if self.crossed_eff_bounds(s) {
+            if self.some_col_crossed() && self.crossed_eff_bounds(s) {
                 self.stats.agg_crossed_refused += 1;
                 continue;
             }
@@ -3924,6 +3942,33 @@ impl Work {
                     lk > uk + self.tol(uk)
                 })
         })
+    }
+
+    /// Whether some live column's bounds cross once every implied bound is applied to
+    /// them, scanned once per epoch (an aggregation, which keeps the epoch, writes no
+    /// bound). `false` proves [`Self::crossed_eff_bounds`] false for every column:
+    /// `eff_bounds` only leaves some of those implied bounds out, so it is no tighter.
+    /// Without it the full row scan ran per aggregation candidate, 17 % of presolve on
+    /// `karun` IIS probes (#2720).
+    fn some_col_crossed(&mut self) -> bool {
+        if self.crossed_seen.0 != self.epoch {
+            let any = (0..self.n).any(|k| {
+                let (lk, uk) = (
+                    self.l[k].max(self.impl_l[k].0),
+                    self.u[k].min(self.impl_u[k].0),
+                );
+                self.col_alive[k] && lk > uk + self.tol(uk)
+            });
+            self.crossed_seen = (self.epoch, any);
+        }
+        #[cfg(test)]
+        if !self.crossed_seen.1 {
+            assert!(
+                (0..self.n).all(|s| !self.col_alive[s] || !self.crossed_eff_bounds(s)),
+                "stale crossed-bounds scan"
+            );
+        }
+        self.crossed_seen.1
     }
 
     /// The effective bounds the implied-free test uses for column `k` in row `q`.
@@ -4890,12 +4935,13 @@ impl Work {
         relax: &mut Vec<(usize, f64, f64)>,
     ) -> bool {
         relax.clear();
+        // The signature test first: it is a few word operations and rejects most pairs.
+        if !idx.may_dominate(j, sj, k, sk) {
+            return false;
+        }
         let range = self.dom_range(j, k);
         let mut span = DomSpan::default();
         if sj * self.c[j] > sk * self.c[k] + Self::dom_cost_tol(range) {
-            return false;
-        }
-        if !idx.may_dominate(j, sj, k, sk) {
             return false;
         }
         // k's coefficients by row in the scratch, cleared on every exit.
@@ -5094,26 +5140,29 @@ impl Work {
                                 && t.num_cliques_of(lit(j, sj > 0.0)) > 0
                                 && t.num_cliques_of(lit(k, sk > 0.0)) > 0
                         });
-                    let implied_pre = self.domcol_fix_on && {
-                        // Exact, where HiGHS allows `mip_feastol` (#2539 class): the
-                        // fixing of `x_k` below assumes `x_j` may move past `J` freely,
-                        // but `J` stays. Within the tolerance the move needs `x_j` up to
-                        // 1e-6 past `J`, the optimum is lost, and the measured cost was
-                        // 0.0 against an exactly feasible -0.005
-                        // (`test_presolve_exact_fixings.py`, `domcol_implied_fix_fuzz_1663`).
-                        let (il, iu) = self.col_range_cached(j);
-                        if sj > 0.0 {
-                            self.u[j].is_finite() && iu <= self.u[j]
-                        } else {
-                            self.l[j].is_finite() && il >= self.l[j]
+                    let implied_pre = |w: &Self| {
+                        w.domcol_fix_on && {
+                            // Exact, where HiGHS allows `mip_feastol` (#2539 class): the
+                            // fixing of `x_k` below assumes `x_j` may move past `J` freely,
+                            // but `J` stays. Within the tolerance the move needs `x_j` up to
+                            // 1e-6 past `J`, the optimum is lost, and the measured cost was
+                            // 0.0 against an exactly feasible -0.005
+                            // (`test_presolve_exact_fixings.py`, `domcol_implied_fix_fuzz_1663`).
+                            let (il, iu) = w.col_range_cached(j);
+                            if sj > 0.0 {
+                                w.u[j].is_finite() && iu <= w.u[j]
+                            } else {
+                                w.l[j].is_finite() && il >= w.l[j]
+                            }
                         }
                     };
-                    if mixed && !cliques_usable && !implied_pre {
+                    if mixed && !cliques_usable && !implied_pre(self) {
                         continue;
                     }
                     if !self.dominates_indexed(idx, j, sj, k, sk, relax) {
                         continue;
                     }
+                    let implied_pre = implied_pre(self);
                     // `dirty` is set where a reduction is kept, not here: every exit
                     // that keeps nothing runs `undo`, which restores the row sides
                     // exactly, so the cached ranges (and `act`) still hold.

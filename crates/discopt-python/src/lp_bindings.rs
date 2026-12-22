@@ -2570,9 +2570,7 @@ pub(crate) fn milp_options(
         bound_hook: None,
         bound_hook_every: 1,
         orbitopes: None,
-        sym_dynamic: None,
-        sym_orbital: None,
-        sym_orbitopal: None,
+        symmetry: None,
         extend_no_incumbent_s: None,
         gap_tol,
         // #1315: `None` -- what a caller who named no absolute tolerance sends --
@@ -2780,9 +2778,7 @@ fn run_milp_hooked<'py>(
             .map(|h| h as std::sync::Arc<dyn MilpBoundHook>),
         bound_hook_every: extra.bound_hook_every,
         orbitopes: None,
-        sym_dynamic: None,
-        sym_orbital: None,
-        sym_orbitopal: None,
+        symmetry: None,
         ..opts
     };
     // Wrap an attached Python debugger (if any) as a core hook. It is created
