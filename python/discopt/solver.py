@@ -20026,15 +20026,13 @@ def _lp_dive_feasibility_window(model: Model) -> bool:
     a constant objective, under ``DISCOPT_LP_DIVE_FEASIBILITY_WINDOW`` (default ON;
     ``=0`` gives it the window of any other model).
 
-    ON, the dive starts before the early primal pass and the convexity check, instead
-    of after them, and may run to :data:`_LP_DIVE_FEASIBILITY_END` of the limit instead
-    of :data:`_LP_DIVE_CONCURRENT_END`. Only for a constant objective: there the first
-    verified point ends the solve, so no search needs the time to improve it. What it
-    costs is time to prove such a model infeasible, and a process start when the early
-    pass finds the point first. The incumbent repair, which had that time, stops at the
-    solve's own deadline and then publishes the verified point as it is. Not a
-    solver-math switch: the dive's point is verified on the declared model.
-    Measurements: ``performance-plan.md`` section 203."""
+    ON, the dive beside the phase may run to :data:`_LP_DIVE_FEASIBILITY_END` of the
+    limit instead of :data:`_LP_DIVE_CONCURRENT_END`. Only for a constant objective:
+    there the first verified point ends the solve, so no search needs the time to
+    improve it. What it costs is time to prove such a model infeasible. The incumbent
+    repair, which had that time, stops at the solve's own deadline and then publishes
+    the verified point as it is. Not a solver-math switch: the dive's point is verified
+    on the declared model. Measurements: ``performance-plan.md`` section 203."""
     from discopt._lp_dive import strict_flag
     from discopt.modeling.core import _scalar_constant_objective
 
@@ -20045,7 +20043,7 @@ def _lp_dive_feasibility_window(model: Model) -> bool:
 
 
 def _start_concurrent_lp_dive(
-    model: Model, time_limit: float, t_solve0: float, process_only: bool = False
+    model: Model, time_limit: float, t_solve0: float
 ) -> Optional[Union[_ConcurrentLpDive, _ProcessLpDive]]:
     """A :class:`_ProcessLpDive` (or, under ``DISCOPT_LP_DIVE_PROCESS=0`` or for a
     model that does not pickle, a :class:`_ConcurrentLpDive`) when the LP dive runs,
@@ -20054,9 +20052,7 @@ def _start_concurrent_lp_dive(
     finite limit leaves it over a second; else ``None`` (the caller then runs
     :func:`_lp_dive_point` after the phase, which re-checks the same gates). A model
     deep enough for the phase's deep-recursion thread runs the dive after the phase
-    too: a plain thread has the default stack. So does an interpreter without threads.
-    ``process_only``: ``None`` instead of a thread dive (a start before the early primal
-    pass, which a dive in this process would slow down)."""
+    too: a plain thread has the default stack. So does an interpreter without threads."""
     from discopt._lp_dive import check_dive_flags
     from discopt._relax.factorable_reform import _max_expr_node_count
     from discopt.solver_tuning import current as _current_tuning
@@ -20103,8 +20099,6 @@ def _start_concurrent_lp_dive(
                     exc,
                 )
         budget = float(t_solve0) + window - time.perf_counter()
-    if process_only:
-        return None
     return _ConcurrentLpDive(model, budget)
 
 
