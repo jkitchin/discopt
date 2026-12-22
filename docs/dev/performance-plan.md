@@ -27576,18 +27576,21 @@ void, and the detector's own sweep replaces it. The same blindness was a wrong a
 | corpus | limit | instances | vs discopt root | vs SCIP root | bounds past the optimum |
 |---|---:|---:|---|---|---:|
 | MINLPLib | 12 s | 91 | mean 6.1%, median 0, 8 of 77 above 1% | mean 4.4%, median 0, 5 of 71 | 0 |
+| QPLIB (gap to the best known value) | 12 s | 18 | mean 73.3%, median 99.99%, 11 of 15 | not run: SCIP cannot read `.qplib` | 0 |
 | MIPLIB, at most 2400 columns | 20 s | 21 | mean 13.8%, median 0, 5 of 20 | mean 12.2%, median 0, 3 of 18 | 0 |
 
 The MIPLIB row covers the hits of the first 139 files of the sweep, smallest first. The issue
 asked for the shipped Lagrangian bundle here. All MINLPLib and QPLIB hits are nonlinear and that
 route takes linear models only, so the new route computed the same bound at its root. A root
 that did not converge in the limit gives a valid but looser bound, so these figures understate
-the converged bound. QPLIB gaps were not measured.
+the converged bound. The QPLIB figure says more about the default root than about this route:
+on that family the default solve's one-node bound is of the order of -1e10 against best values
+near 5e5 (QPLIB_3662: -1.2e10 against 5.6e5, and 9.9e4 with Dantzig-Wolfe).
 
 **Decision.** The kill criterion needs under 2% detected *and* under 10% closed. Detection is
 above 2% everywhere, so it does not fire. The gap figures still say that the gain is
 concentrated: large on a few instances (neos-3381206-awhea 100%, graph20-20-1rand 94%, gkocis
-99%), zero on the median one. That is the case for an opt-in route, and 202.4 agrees.
+99%, much of QPLIB), zero on the median MINLPLib and MIPLIB one. That is the case for an opt-in route, and 202.4 agrees.
 
 ### 202.2 Stabilization
 
@@ -27660,7 +27663,17 @@ all incumbents pass `verify_point`, no objective drift. The solve differs on 7: 
 certificate, **cvxnonsep_psig40r loses one** (0.8 s to certified without the flag). Total wall
 200 -> 228 s. Sound but not helpful, so the flag stays off as a documented opt-out.
 
-### 202.5 What is left
+### 202.5 A wrong certificate in the native MILP engine
+
+Fuzzing blocks whose large terms cancel found a wrong Dantzig-Wolfe certificate (1 of 240), and
+the fault was the pricing engine: `min -1.9x + 8y - 7z`, `4000000002x - 4000000003y + 4z <= 2`,
+binaries, was certified at 1.0; the optimum is 0. The presolve's worst-case column range
+skipped rows where the column's coefficient is noise (1e-9 of the row), so `z` looked free to
+move and was fixed at 1. The worst-case range now keeps every row. After the fix: 95,330 random
+3 to 6 variable MILPs of this kind against exact enumeration, 0 wrong; 240 Dantzig-Wolfe solves, the
+failing one included, 0 wrong.
+
+### 202.6 What is left
 
 Dynamic ng-route relaxation and bucket graphs for routing at scale, cheaper lot-sizing pricing
 (a dynamic program instead of a MILP), and a cost model for the advisor.

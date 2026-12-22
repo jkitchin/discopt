@@ -42,12 +42,12 @@ def scip_root(path, limit):
     return m.getDualbound()
 
 
-def _work(path, limit, q):
+def _work(path, limit, arms, q):
     try:
         from discopt.decomposition import solve_dantzig_wolfe
 
         out = {}
-        for arm in ("dw", "root", "scip"):
+        for arm in arms:
             t = time.time()
             try:
                 if arm == "dw":
@@ -70,9 +70,9 @@ def _work(path, limit, q):
 
 
 def one(job):
-    path, limit = job
+    path, limit, arms = job
     q = mp.Queue()
-    p = mp.Process(target=_work, args=(path, limit, q))
+    p = mp.Process(target=_work, args=(path, limit, arms, q))
     p.start()
     try:
         out = q.get(timeout=4 * limit + 30)
@@ -92,6 +92,7 @@ def main():
     ap.add_argument("--which", default="advisor")
     ap.add_argument("--max-vars", type=int, default=300)
     ap.add_argument("--time-limit", type=float, default=15.0)
+    ap.add_argument("--arms", default="dw,root,scip", help="SCIP cannot read .qplib")
     ap.add_argument("--jobs", type=int, default=2)
     a = ap.parse_args()
     opt = read_solu(a.solu)
@@ -107,7 +108,7 @@ def main():
 
     closed, versus, wrong, n = [], [], 0, 0
     with open(a.out, "w") as fh, ThreadPoolExecutor(a.jobs) as ex:
-        todo = [(p, a.time_limit) for p, _ in jobs]
+        todo = [(p, a.time_limit, a.arms.split(",")) for p, _ in jobs]
         for (path, stem), row in zip(jobs, ex.map(one, todo)):
             row["name"], row["opt"] = stem, opt[stem]
             sense = 1.0

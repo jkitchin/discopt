@@ -104,3 +104,21 @@ def test_dual_bound_never_above_an_exactly_feasible_point(case):
     assert r.bound is not None
     # Min sense: a dual bound above a feasible objective is a false certificate.
     assert r.bound <= opt_ub + 1e-6 * (1.0 + abs(opt_ub)), (r.bound, opt_ub)
+
+
+def test_a_worst_case_range_keeps_rows_with_a_relatively_tiny_coefficient():
+    """#2793: the dominated-column rule skipped the only row of ``z``, whose coefficient is
+    1e-9 of the row's largest, read "no limit" and fixed ``z = 1``. The engine certified
+    1.0; ``x = y = z = 0`` is feasible with objective 0."""
+    from discopt.solvers import lp_backend
+
+    res = lp_backend.get_milp_solver(backend="simplex")(
+        np.array([-1.9, 8.0, -7.0]),
+        A_ub=np.array([[4000000002.0, -4000000003.0, 4.0]]),
+        b_ub=np.array([2.0]),
+        bounds=[(0, 1)] * 3,
+        integrality=np.ones(3, dtype=int),
+        gap_tolerance=0.0,
+    )
+    assert res.objective == 0.0
+    assert res.bound <= 1e-9

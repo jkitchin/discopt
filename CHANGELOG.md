@@ -26,6 +26,10 @@ The release procedure that produces these entries is documented in
   from `add_linear_constraints()`, `from_mps()` and `from_lp()`, and certified 2.0 on a model
   whose optimum is 11.0. Benders, Generalized Benders and Lagrangian now refuse such a model,
   the advisor proposes no decomposition for it, and Dantzig-Wolfe reads the rows.
+- **The Rust MILP presolve no longer fixes away an optimum on badly scaled rows (#2793).**
+  Its dominated-column rule ignored a row whose coefficient for the moved variable was about
+  1e-9 of the row's largest, so it took the move to be unlimited. A 3-binary model with
+  optimum 0 was certified at 1.
 - **GBD bounds carry their rounding (#2798).** Generalized Benders built its optimality
   cuts and objective floor in plain doubles, so terms that cancel in the Lagrangian could
   lift the reported `bound` above the optimum. The cuts are now formed in exact arithmetic
