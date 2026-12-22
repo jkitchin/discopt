@@ -76,6 +76,21 @@ inspect the returned `SolveResult`. When the result points to a deeper problem
   for a tighter (larger) relaxation than the default `"big-m"`.
 - For block/two-stage structure, consider `decomposition="benders"` or
   `"lagrangian"` (annotate stages/coupling first) — see `/reformulate`.
+- For many interchangeable or similar pieces under a few linking rows (packing, assignment,
+  cutting, routing), consider `decomposition="dantzig_wolfe"` — see `/reformulate`.
+
+### If the solve used `decomposition="dantzig_wolfe"`:
+- Read `result.solver_stats["dantzig_wolfe"]`:
+  - `uncertified`: why there is no certificate. Missing with `status="feasible"`: a limit was hit.
+  - `detector`, `blocks`, `coupling_rows`: is this the split you expected? If not, use
+    `m.mark_coupling(...)`.
+  - `root_bound` equal to the LP bound: the blocks add nothing; mark other rows or use the
+    default solve.
+  - `pricing_calls` mostly `milp` or `minlp` with a large `pricing_seconds`: pricing is the
+    bottleneck. Try `{"backend": "threads"}`, or a custom oracle.
+- `PricingContradiction` means a custom oracle claimed a bound that a known point beats, or
+  returned an infeasible point. The oracle is wrong; do not work around it.
+- `NotImplementedError ... no coupling rows`: nothing separates the model. Use the default solve.
 - For large gaps, the root relaxation may be fundamentally weak — recommend
   reformulation (`/reformulate`).
 - Consider `gap_tolerance=0.01` if a 1% gap is acceptable.

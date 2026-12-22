@@ -10,8 +10,22 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Added
+
+- **Dantzig-Wolfe reformulation and branch-price-and-cut (#2793).**
+  `solve(decomposition="dantzig_wolfe", dantzig_wolfe_options=...)` splits a model at its
+  linking rows, prices the pieces and branches. Pieces may be linear or nonlinear; custom
+  pricing algorithms plug in, and a route-pricing one ships for vehicle routing. Every bound
+  is a safe Lagrangian bound. New tutorial `docs/notebooks/dantzig_wolfe.ipynb`, design note
+  `docs/design/dantzig-wolfe.md`. `decomposition="auto"` recommends it only with
+  `DISCOPT_DW_AUTO=1`.
+
 ### Fixed
 
+- **Decompositions no longer drop rows added in bulk (#2793).** `solve_benders` ignored rows
+  from `add_linear_constraints()`, `from_mps()` and `from_lp()`, and certified 2.0 on a model
+  whose optimum is 11.0. Benders, Generalized Benders and Lagrangian now refuse such a model,
+  the advisor proposes no decomposition for it, and Dantzig-Wolfe reads the rows.
 - **A nonconvex row with small coefficients is no longer called convex.** The
   two-variable quadratic-over-affine recognizer compared a discriminant cubic in the
   row's coefficients with `-1e-10`, so `1e-4*(x**2+x-1) <= 1e-4*(x+1)*y` passed as

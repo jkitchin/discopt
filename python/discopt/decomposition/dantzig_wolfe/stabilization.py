@@ -9,7 +9,8 @@ the number of rounds and nothing else.
 
 - ``wentges``: ``pi_sep = alpha * center + (1 - alpha) * pi_out`` (Wentges 1997), with
   ``alpha`` lowered and raised again (up to its starting value) from the sign of the
-  subgradient along ``pi_out - center``, and the mis-pricing sequence in the spirit of Pessoa et al. (2018).
+  subgradient along ``pi_out - center``, and the mis-pricing sequence
+  in the spirit of Pessoa et al. (2018).
 - ``in_out``: the same segment with a fixed ``alpha``; after a mis-pricing round the
   center moves to the separation point (Ben-Ameur & Neto 2007).
 - ``box_step``: the master itself is penalized for leaving a box around the center (du

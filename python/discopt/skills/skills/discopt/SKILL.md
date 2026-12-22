@@ -105,6 +105,25 @@ Interpretation rules:
 - If no bound is reported, part of the model could not be relaxed (for example an
   opaque external function). Say so rather than presenting the point as optimal.
 
+## Models made of pieces
+
+When a model is several hard pieces tied by a few linear rows (bins, cutting patterns,
+machines, vehicles, plants sharing a feed) and the default solve stalls, try
+branch-price-and-cut:
+
+```python
+from discopt.decomposition.dantzig_wolfe import detect_dw_structures
+
+for s in detect_dw_structures(m)[:3]:   # which rows could link the pieces?
+    print(s.summary())
+m.mark_coupling("demand")               # optional: choose the linking row(s) by name
+result = m.solve(decomposition="dantzig_wolfe", time_limit=60)
+print(result.solver_stats["dantzig_wolfe"])
+```
+
+The result means the same as for any other solve. Compare with the plain `m.solve()`: it is
+often faster on small models. Two-stage models fit `decomposition="benders"` instead.
+
 ## Files and other formats
 
 ```python

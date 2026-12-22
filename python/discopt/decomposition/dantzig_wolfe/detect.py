@@ -3,7 +3,8 @@
 Every detector proposes a set of coupling rows; :func:`evaluate` counts the blocks that
 are left and scores the partition by its *white area* (Bergner et al. 2015): the share of
 the constraint matrix covered by neither the border nor a block. Blocks with the
-*integrality property* (Geoffrion 1974) come after every border that leaves harder ones, whatever the white
+*integrality property* (Geoffrion 1974) come after every border that leaves
+harder ones, whatever the white
 area: when a block's LP already has integral vertices, convexifying it gains nothing over
 the LP. On the generalized assignment problem the plain white area prefers exactly that
 border (dualize the capacities, keep the assignment rows): 0.94 against 0.04 on 5 agents
