@@ -1130,11 +1130,12 @@ def _row_verdicts(
     failed[suspect] = viol[suspect] > allowed[suspect]
     # #2773: a row that passes ONLY because of the cancellation-noise term
     # (:data:`CANCELLATION_RTOL` times its term scale) is re-judged on its exact
-    # residual where the body is rational. The term exists for floating-point
-    # noise, and an exact value carries none: ``64 j + 63 x b >= 65536 + 2^-15`` at
+    # residual, or a rigorous enclosure of it where the body holds a function call.
+    # The term exists for floating-point noise, and an exact value carries none:
+    # ``64 j + 63 x b >= 65536 + 2^-15`` at
     # ``j = 1024, b = 0`` misses by exactly ``2^-15``, under the term's
     # ``1e-9 * 65536``, and the point was certified optimal one below the true
-    # minimum. A row whose body is not rational keeps the float verdict.
+    # minimum. A row :mod:`~discopt.validation.exact` cannot evaluate keeps the float verdict.
     noise_free = np.minimum(
         ABS_TOL * np.maximum(anchor[suspect], scales),
         feasible_distance_cap(grad_norms, None, plain_norms),
@@ -1164,47 +1165,55 @@ def _rejudge_exactly(
     plus the row's own rounding bound (:func:`~discopt.validation.exact.rounding_bound`):
     a residual of the order of the data's representation error is not evidence.
 
-    Writes ``failed``, ``viol`` and ``allowed`` in place for every row whose body
-    :func:`~discopt.validation.exact.exact_row_residual` evaluates; leaves the rest
-    as they are. Only scalar constraints are re-judged (one row per constraint), so
-    the body IS the row -- and only when the exact value agrees with the evaluator's own float value
+    Writes ``failed``, ``viol`` and ``allowed`` in place for every row
+    :func:`~discopt.validation.exact.exact_interval` evaluates; leaves the rest as they
+    are. A row holding a function call is known as an interval, and is judged on the
+    end that favours the point: it fails only when every value in the interval does.
+    A row is re-judged only when that value agrees with the evaluator's own float value
     ``g_rows`` to within the row's noise allowance ``noise``: ``Model.solve`` hands
     in an evaluator snapshotted before presolve, which may rewrite a body in place
     (#1561), so a body that no longer matches the evaluated row is not judged.
     """
+    from bisect import bisect_right
     from fractions import Fraction
 
-    from discopt.validation.exact import exact_row_residual, rounding_bound
+    from discopt.validation.exact import _resolve, exact_interval, rounding_bound, row_count
 
-    owner = {}
-    for start, stop, con in evaluator.constraint_row_map():
-        if stop - start == 1:
-            owner[start] = con
+    row_map = [entry for entry in evaluator.constraint_row_map() if entry[1] > entry[0]]
+    starts = [entry[0] for entry in row_map]
+    x_pt = np.asarray(x_flat, dtype=np.float64)
+    zero = Fraction(0)
     for r, cap, g_k, tol_k in zip(rows.tolist(), noise_free.tolist(), g_rows, noise):
-        con = owner.get(r)
+        at = bisect_right(starts, r) - 1
+        if at < 0 or r >= row_map[at][1]:
+            continue
+        start, stop, con = row_map[at]
         body = getattr(con, "body", None)
-        if body is None:
+        if body is None or row_count(body) != stop - start:
             continue
-        val = exact_row_residual(model, body, x_flat)
-        if val is None:
+        src = _resolve(model, con)  # the declared row, when ``con`` is a rewrite of one
+        enclosure = exact_interval(src[0], src[1], x_pt, x_pt, r - start, src[2])
+        if enclosure is None:
             continue
-        if not abs(float(val) - float(g_k)) <= float(tol_k) + SMALL_ROW_ABS_FLOOR:
+        low, high = enclosure
+        tol = Fraction(float(tol_k) + SMALL_ROW_ABS_FLOOR)
+        if not low - tol <= Fraction(float(g_k)) <= high + tol:
             continue
         rhs = float(getattr(con, "rhs", 0.0) or 0.0)
         if not math.isfinite(rhs):
             continue
-        x_pt = np.asarray(x_flat, dtype=np.float64)
-        rounding = rounding_bound(model, body, rhs, x_pt, x_pt)
+        rounding = rounding_bound(src[0], src[1], rhs, x_pt, x_pt, r - start, src[2])
         if rounding is None:
             continue
-        val -= Fraction(rhs)
+        low -= Fraction(rhs)
+        high -= Fraction(rhs)
         sense = _sense_str(con)
         if sense == "<=":
-            v = max(val, Fraction(0))
+            v = max(low, zero)
         elif sense == ">=":
-            v = max(-val, Fraction(0))
+            v = max(-high, zero)
         else:
-            v = abs(val)
+            v = max(low, -high, zero)
         viol[r] = float(v)
         allowed[r] = float(Fraction(cap) + rounding)
         failed[r] = v > Fraction(cap) + rounding

@@ -26279,6 +26279,245 @@ measures that. Owner review on #2771 raised it. A panel at one solve per core is
 measurement that would settle it; until one is run, the gains above hold at 2 solves on
 4 cores and are unmeasured at higher packing.
 
+### 192.13 #2770's kill criterion, and a time-limit overrun under the process dive
+
+#2770 work item 1 (this section's change, reached from #2492's side) set a kill
+criterion: transswitch0039r and nuclear14b still find no point with the dive out of
+process. Measured with the change as built for #2777 before #2771 merged (`e8f0cd0`; same child,
+same `_lp_dive_scoped` call), then again on `main` `1377eb9` with
+`DISCOPT_LP_DIVE_PROCESS=0` vs default; 30 s, 3 reps per arm per round, arms interleaved,
+one solve at a time, 1-minute load 1.6-3.6, every incumbent checked with
+`check_feasibility`. Points per arm, process / thread:
+
+| round | transswitch0039r | nuclear14b |
+|---|---|---|
+| branch, load ~2 | 3/3 / 0/3 | 1/3 / 1/3 |
+| branch, load ~2.5 | 1/3 / 0/3 | 1/3 / 1/3 |
+| `main`, load 1.9-3.8 | 2/3 / 1/3 | 2/3 / 0/3 |
+| pooled | **6/9 / 1/9** | **4/9 / 2/9** |
+
+The kill criterion is not met: both find points with the dive out of process, and
+transswitch0039r goes from 1 in 9 to 6 in 9. nuclear14b is below #2770's 2-of-3 bar in
+either arm; it is the dive that finds its point (an entry run with the dive off,
+`DISCOPT_HEUR_LP_DIVE=off`, found it 0 of 3 times against 2 of 3 by default), so its
+budget, not the GIL, is what remains. The entry round that preceded this, dive off vs
+default, read the other way for transswitch0039r (2/3 off vs 0/3 default): with the
+dive in a thread the dive and the phase slow each other (section 183), and taking the
+dive out of the phase's process recovers what turning it off did, and keeps nuclear14b's
+dive.
+
+**A time-limit overrun.** In 4 of about 20 nuclear14b solves that found a point with the
+process dive, the solve returned 35.4, 35.6, 36.6 and 48.1 s into a 30 s limit (`main`
+and the branch alike; never in a run that found nothing; the thread arm's worst was
+30.9 s). In the 48.1 s run the native spatial kernel logged `rust tree 21.33s ... of
+27.05s wall` after 6 nodes, started about 21 s in; a `py-spy dump` during the overrun had
+the main thread in `num_bigint::BigUint::sub_assign` under `_try_native_spatial_kernel`.
+The likely culprit is the exact Farkas check (`lp/simplex/farkas_exact.rs`), bounded by a
+bit-operation count (`MAX_WORK`, `MAX_TOTAL_WORK`) and not by the solve's deadline; a
+gdb attach did not catch another overrun in 14 tries, so the full Rust stack is not
+confirmed. The process dive is how the kernel gets there (a point arms the kernel's
+seeded search), not the cause; overruns to 32-34 s occur without the flag on other
+instances (nd_netgen-3000-1-1-b-b-ns_7 at 34.1 s).
+
+Scripts and run data are in the session scratchpad, not committed.
+
+### 192.14 #2770 work items 2-4: what the phase gives each heuristic, and three cheaper steps
+
+Measured on `cb39fc3`..`b02d544`, 4 vCPUs, 30 s solves one at a time unless stated,
+1-minute load 0.7-5 (printed with every run; the scratchpad keeps them). A probe wrapped
+`solver._heur_first_try` to log each phase heuristic's start, cap, wall and status.
+
+**Item 2: heuristics that need 8-15 s.** The phase starts 4-10 s into the solve and its
+second pass ends at 0.7 of the limit (21 s). On sjup2, nd_netgen-2000-3-4-b-a-ns_7 and
+nd_netgen-3000-1-1-b-b-ns_7, `locks` runs first and spends its whole 3.6 s cap without a
+point; LP-only undercover then gets 4.7-5.1 s. Given the phase alone (every other phase
+heuristic off), undercover finds sjup2 in 8.1-8.3 s (2 of 2) and nd_netgen-2000-3-4 in
+5.4-6.1 s (2 of 2). Three causes, each fixed behind a default-OFF flag or as a status fix:
+
+- *A cover MIP out of time read as `declined`.* The Rust MILP reports a time stop as
+  `ITERATION_LIMIT`; `compute_cover` read any missing cover as "no cover", so undercover
+  returned `declined` and the second pass, which reruns only heuristics stopped on time,
+  never reran it (sjup2 at caps 2-3.5 s: `declined`; now `time_limit`). Not flagged: a
+  status the phase reads, now the true one.
+- *LP-only undercover was never rerun* (`DISCOPT_HEUR_FIRST_UC_LP_RERUN`): the pre-start
+  rerun excluded a heuristic that also has a scheduled slot, and that slot skips the LP
+  reference once tried. Rerun first in the second pass with the LP reference:
+  nd_netgen-2000-3-4 a point in 3 of 3 runs ON, 0 of 3 OFF (cap 8.1-8.2 s).
+- *The cover MIP's size* (`DISCOPT_UNDERCOVER_FAST_COVER`): a clause of single-column
+  sets (a bilinear `x_i x_j`) was a continuous `z` and a row per set; it is one row
+  `sum y >= 1`. sjup2's MIP: 129,960 x 87,368 -> 43,320 x 728, 4.7 -> 3.1 s; 117 covers
+  over the in-repo corpus plus #2492's 33 take 4.8 s instead of 8.2 s; 7 of the 117
+  break a tie differently (same size). With the flag off all 117 are identical to before.
+  The same flag keeps a proven-optimal cover per model for reuse (three solves of
+  sjup2's MIP gave the same 360 columns). sjup2: a point in 2 of 3 runs ON, inside
+  undercover's first cap, against 0 of 9 before. HiGHS solves the same cover MIP in
+  64-67 s, so the engine stays.
+
+nd_netgen-3000-1-1-b-b-ns_7 and pooling_sppc3tp stay out of reach of the phase. On the
+first, undercover's sub-MIP is infeasible after its fixing (4.8 s of propagation) and
+`oa_rounding` finds nothing at 6.7 s (section 183.4: it needs 7.7 s after an 8 s start).
+On the second the phase starts at 10 s and undercover needs about 16 s (LP 2.8 s, fixing
+2.6 s, sub-MIP 0.4 s, completion about 10 s).
+
+**Item 3: nuclear25a and crudeoil_li05.** SCIP 10 (pyscipopt 6.3) finds each in 1.68 s and
+0.51 s, an assignment of its feasibility pump completed by subnlp; both points pass
+`verify_point`. With SCIP's integers fixed, discopt's subnlp completes in 0.07-0.47 s of
+NLP from SCIP's continuous values or from discopt's own start, so the NLP is not the
+gap. The integer assignments are: discopt's own rounding differs from SCIP's on 48 of
+650 (nuclear25a) and 22 of 132 (crudeoil_li05) integer columns, and SCIP cannot complete
+the first (30 s) and proves the second infeasible. discopt's LP pump finds nuclear25a on
+its fifth assignment, at 22.3 s standalone: the first four end in an NLP error at the 5 s
+per-completion cap, the fifth completes in 0.94 s. On crudeoil_li05 the pump's third
+assignment works (24.6 s); the first two cost about 5 s of node-FBBT refutation that
+refutes nothing plus the 5 s cap, and SCIP proves both infeasible in 0.01 s. nuclear25a
+is not nuclear14a's mechanism at a larger size: its start converges in 6.7-6.9 s, and
+from that start subnlp, `round_and_fix` and `linear_rounding` all find nothing, where on
+nuclear14a all three do.
+
+`DISCOPT_LP_PUMP_GROWING_CAP` gives the pump's first completion 1 s and grows each next
+cap by 1.25 after a completion without a point (a flat 1 s cap gives the same five
+assignments and the point at 6.2 s; a flat 0.5 s loses both instances), and keeps the
+assignments tried within the heuristics-first phase, so a second-pass rerun continues the
+sequence instead of repeating it. At the phase's budgets (a 2.7 s call, then a 5.4 s
+rerun) it finds nuclear25a in the rerun (5.22 s of 5.4); off, the rerun repeats the first
+assignment. `DISCOPT_HEUR_FIRST_PRESTART_RERUN` now reruns the pump only (as it was
+measured, section 153; `locks`, added to the pre-start list later, took 7.2 s of
+nuclear25a's 9 s second pass) and first, as its docstring says (#2535's cut-first order
+had put it behind `nonconvex_pump`, share 1.0, which then took the whole extension). In
+30 s solves this is still 0 of 3 on nuclear25a (the rerun runs 5.4 s and needs about 5.2
+of it alone) and 0 of 3 on crudeoil_li05. What would close it, not built: a sound check of
+a fixed assignment before its completion (SCIP's root LP refutes both bad crudeoil_li05
+assignments; discopt's integer-row screen catches neither).
+
+**Item 4: pedigree_ex1058.** In 17 solves, 2 found a point (both by `linear_rounding` in
+the second pass); no other component found one in any run (the model is deeper than the
+dive's gate, undercover's cover is all 1,058 columns, and the start is bit-identical
+across runs). `linear_rounding`'s rounding MILP adopts first the driver's starting
+incumbent (L1 76.695), which satisfies the one quadratic row (body 72.5 <= 75), then
+closer incumbents (L1 34.2-34.8) that violate it by 31.5-38, and returns only its last.
+Whether the heuristic finds the point depends on where the MILP's time limit falls: at a
+2.5 s cap 3 of 3, at 3, 3.5, 5 and 10 s 0 of 3 each. The sub-NLP cannot repair a violating
+point (the integers fixed, the continuous columns cannot move the row). Killed: the
+rounding MILP with the quadratic row as lazy first-order cuts (0 of 8), and the solve's own
+binary-multilinear MILP standalone (no point in 15 s). The lever built for it is an
+incumbent pool from the Rust MILP, checked point by point by the rounding heuristics.
+Measured on `477a706` in 30 s solves, interleaved, load 0.7-1.3: with
+`DISCOPT_ROUNDING_INCUMBENT_POOL=1` `linear_rounding` finds pedigree_ex1058's point
+(-18985.23) in 3 of 3 solves, in its first slot (1.5 s of a 3.5 s cap), against 0 of 3
+off. The three ON solves ended at 31.6, 30.8 and 31.8 s (OFF: 30.1-30.3 s); the point
+came at about 18.7 s, so the overrun is after the phase. Its cause was not measured here
+(section 192.13 records the same overrun on other instances).
+
+**The bundled section 5 panel (#2770's five flags together).** Measured on `138ac78`,
+`flag_onoff_corpus_panel.py` with all five of `DISCOPT_HEUR_FIRST_UC_LP_RERUN`,
+`DISCOPT_UNDERCOVER_FAST_COVER`, `DISCOPT_HEUR_FIRST_PRESTART_RERUN`,
+`DISCOPT_LP_PUMP_GROWING_CAP` and `DISCOPT_ROUNDING_INCUMBENT_POOL` ON against all OFF:
+the 107 instances of the in-repo corpus and #2492's set, 30 s, 2 reps (OFF/ON order
+alternating), 2 jobs, a solve started only below load 4.5 (two solves alone reach 3-4.5 on
+4 vCPUs). It fails both bars, so no flag graduates on it.
+
+- *Bar 1.* Certification lost ON on gastrans582_cool12_95, _mild10_95 and _warm31 (each
+  certified in 1 of 2 OFF runs, at 22-28 s, and 0 of 2 ON). Incumbents failing the panel's
+  absolute 1e-5 check ON: gams02 (an equality row by 0.002, objective about 1e8) and
+  nd_netgen-2000-3-4-b-a-ns_7 (up to 0.0094; this is the point `UC_LP_RERUN` gains, and
+  `verify_point` accepts it). nd_netgen-2000-2-5-a-a-ns_7 fails the same check in both
+  arms (a row by 2128), so that one is not the flags'.
+- *Bar 2.* Instances with a point in more runs ON: sjup2 (0 -> 2 of 2), nd_netgen-2000-3-4
+  (0 -> 2), waterno2_18 (1 -> 2), bchoco08 (0 -> 1). Fewer: heatexch_gen3 (2 -> 0),
+  waterno2_24 (2 -> 0), the three gastrans582 (1 -> 0), nd_netgen-3000-1-1 (1 -> 0). On the
+  55 instances certified in both arms with a wall over 1 s, ON/OFF wall geomean 1.015
+  (sd of the log 0.075).
+
+*Attribution.* Each flag alone, ON against all OFF, on the 11 instances the bundle moved
+(30 s, 2 reps; the six runs' OFF arms are one configuration, so each instance has 12 OFF
+runs). Points found, OFF of 12 -> ON of 2:
+
+| instance | OFF | bundle | PRESTART | UC_LP | GROWING_CAP | POOL | FAST_COVER |
+|---|---|---|---|---|---|---|---|
+| waterno2_24 | 12 | 0 | 2 | 2 | 2 | 2 | 2 |
+| heatexch_gen3 | 11 | 0 | 2 | 2 | 2 | 1 | 2 |
+| waterno2_18 | 8 | 2 | 2 | 0 | 1 | 1 | 2 |
+| gams02 | 6 | 1 | 2 | 1 | 1 | 1 | 2 |
+| gastrans582_mild10_95 | 5 | 0 | 0 | 1 | 1 | 0 | 1 |
+| gastrans582_warm31 | 5 | 0 | 1 | 2 | 1 | 0 | 2 |
+| gastrans582_cool12_95 | 4 | 0 | 0 | 2 | 0 | 2 | 1 |
+| nd_netgen-2000-3-4-b-a-ns_7 | 3 | 2 | 1 | 2 | 0 | 0 | 1 |
+| nd_netgen-3000-1-1-b-b-ns_7 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| bchoco08 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| sjup2 | 0 | 2 | 0 | 1 | 0 | 0 | 1 |
+
+(PRESTART is `DISCOPT_HEUR_FIRST_PRESTART_RERUN` as `b02d544` changed it, the pump rerun
+first.) The bundle's two clear losses, waterno2_24 and heatexch_gen3, are no single
+flag's. Traced: OFF, `oa_rounding` stops at its 1.2 s first cap and finds waterno2_24's
+point in 6.1 s of its 8.2 s second-pass slot; with the bundle the pump's rerun runs first
+for 5.3 s without a point and `oa_rounding` gets 2.8 s. On heatexch_gen3 the same order
+(pump 5.4 s, then `oa_rounding` 3.4 s), and on pedigree_ex1058 the extra pump call moves
+`linear_rounding` from a 3.1 s cap to 2.3 s, its MILP returns nothing, and the pool's point
+is lost (0 of 2 in the bundle, 3 of 3 with the pool alone). Every point the panel's
+absolute check rejected (gams02, both nd_netgen-2000 instances, OFF and ON) passes
+`verify_point`, whose row-scaled tolerance (`validation/feasibility.py`, "Tolerance") is
+the solver's standard; the panel's check is scale-blind on rows of magnitude 1e8-1e10.
+
+**Retired: `DISCOPT_LP_PUMP_GROWING_CAP` and `b02d544`'s change to
+`DISCOPT_HEUR_FIRST_PRESTART_RERUN`** (the pump rerun only, and first). Its targets
+gained nothing in solves (nuclear25a 0 of 3 and 0 of 2, crudeoil_li05 0 of 3 and 0 of 2)
+and the rerun's time is taken from the heuristic the second pass would have extended
+(above). Reverted in full; `PRESTART_RERUN` is as it was before #2770.
+
+**Graduation panel (the three remaining flags).** `DISCOPT_HEUR_FIRST_UC_LP_RERUN`,
+`DISCOPT_UNDERCOVER_FAST_COVER` and `DISCOPT_ROUNDING_INCUMBENT_POOL` together ON against
+OFF, on `332500f`, same 107 instances, 30 s, 2 reps, 2 jobs, load gate 4.5. Bar 1: no
+incorrect certified objective, no bound beyond its reference, no infeasibility claimed.
+The panel flags four rows. Three are lost certificates within run-to-run spread at the
+limit: cvxnonsep_nsig30 certified in 1 of 2 runs in each arm (the same solve, 29.5 s,
+crossing arms; the convex route, which these flags do not reach), gastrans582_warm31 1 of
+2 in each arm, gastrans582_cold13 2 -> 1 (one OFF certificate at 30.1 s; 4-5 of 12 OFF
+runs certify across the family in the attribution runs). The fourth is
+nd_netgen-2000-2-5's ON incumbent under the panel's absolute check, which `verify_point`
+passes, as it does that instance's OFF incumbent. Bar 2: points 172 -> 178 (gained
+sjup2 0 -> 2, pedigree_ex1058 0 -> 1, deb8 1 -> 2, hda 1 -> 2, heatexch_gen3 0 -> 1,
+waterno2_24 1 -> 2, nd_netgen-2000-2-5 0 -> 1; lost gams02 1 -> 0, gastrans582_cold13
+2 -> 1), certified 123 -> 122, both-certified wall geomean ON/OFF 1.015. All three
+graduate default ON; `=0` opts out of each.
+
+**#2770's done criterion, on `347d773` (the three flags default ON).** Each first-table
+instance without a recorded reason, one solve at a time, started only at 1-minute load
+below 2, `time_limit=30`, 3 runs: sjup2 3 of 3 (undercover), nd_netgen-2000-3-4-b-a-ns_7
+3 of 3 (undercover), pedigree_ex1058 3 of 3 (`linear_rounding`, the pool), waterno2_18
+3 of 3 (`oa_rounding`), nuclear14b 2 of 3 (a point from the tree, after the phase),
+transswitch0039r 1 of 3 (`nl_dive`). The pedigree_ex1058 solves end at 32.9-33.5 s and one
+sjup2 and one nd_netgen at 32.3 and 33.1 s (the overrun of section 192.13, not measured
+further here). Recorded reasons for the rest: pooling_sppc3tp and
+nd_netgen-3000-1-1-b-b-ns_7 (item 2 above), nuclear25a and crudeoil_li05 (item 3: the
+integer assignments, not the NLP; the retired lever above), transswitch0039r (1 of 3; with
+the process dive 6 of 9 against 1 of 9, section 192.13; its point comes at the budget edge).
+
+**The incumbents the panel's absolute check rejects (#2777 review).** The panel's
+`check_feasibility(tol=1e-5)` is absolute; the solver's standard is `verify_point`'s
+row-scaled tolerance (`validation/feasibility.py`, "Tolerance"). Every rejection in the
+bundle, attribution and graduation panels above is one of these three, none of them an
+infeasible incumbent under that standard:
+
+| instance | arms | rows and violation (absolute) | scale | `verify_point` |
+|---|---|---|---|---|
+| nd_netgen-2000-2-5-a-a-ns_7 | OFF and ON | `constraint_0` 2128.24 (OFF), `constraint_22` 54.9 (ON) | objective 5.46e10 (OFF), 9.83e9 (ON) | OFF point re-solved and checked: passes |
+| nd_netgen-2000-3-4-b-a-ns_7 | ON (and OFF where found) | `constraint_313` 1.3e-4, `constraint_800` 2.1e-4, `constraint_917` 9.4e-3 | objective 1.26e8 | re-solved with `UC_LP_RERUN` alone and with `FAST_COVER`: passes |
+| gams02 | OFF and ON | `constraint_864` 2.0e-3 (sense ==) | terms 1e7-1e14 | passes, re-checked on `main` in #2770's report and in section 183; not re-solved here (no point in that probe) |
+
+An incumbent the panel rejects on any other instance, or one `verify_point` rejects, is
+a real failure and is not covered by this table.
+
+**Superseded in part by section 200 (merged from `main` on 2026-12-22).** The item-3
+conclusion above ("nuclear25a and crudeoil_li05 stay out of reach") and the retired
+`DISCOPT_LP_PUMP_GROWING_CAP` were measured on a tree without `main`'s
+`DISCOPT_HEUR_FIRST_COMPLETION_CAP` (section 200), which caps each pump completion at
+1 s inside the phase and reruns the pump at the head of the second pass only when it
+completed an assignment (the gastrans582_mild10 fix). It graduated with nuclear25a and
+crudeoil_li05 0/3 -> 3/3 at load <= 2 and records the same heatexch_gen3 cost measured
+above. The three flags graduated here were paneled without it; on the merged tree the
+pump rerun goes first and the `UC_LP_RERUN` undercover rerun second, a combination not
+yet re-paneled.
+
 ## 193. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
 
 **A sub-MIP's cutoff fathomed improving points (fixed).** `TreeManager::cutoff_for(v)`
@@ -27151,3 +27390,159 @@ Open cost, for a follow-up: heatexch_gen3 (200.4). The resumed pump heads the se
 and takes 5.4 s before `oa_rounding`, which needs about 3 s. Two ways to cut it: give the
 rerun a deadline of its own (a fraction of the second pass, not its whole cap), or schedule
 it after a heuristic whose expected time is short.
+
+## 201. #2676: the LP dive on the Rust simplex, without `highspy` (2026-12-22)
+
+**The issue.** The gastrans heuristics-first points were found only with `highspy`
+installed: the LP dive declined without it, and its opt-in Rust engine
+(`DISCOPT_LP_DIVE_ENGINE=rust`) had found 0 points in 9 runs. The recorded explanation was
+fractional vertices and the node cap. All measurements here: a 4-core container, `aa4a530`
+plus this change.
+
+### 201.1 Entry experiment: why the Rust dive failed
+
+On the gastrans582 root node LP (15311 x 5243 in standard form, 562 OBBT columns), 160 OBBT
+probes per instance, HiGHS and the stateless Rust binding interleaved on the same costs. All
+objectives agree. Median per probe: HiGHS 34-36 ms, Rust 67-73 ms; the Rust solve has
+27-44 ms of cost that does not depend on the pivot count. Three causes, none of them vertex
+choice:
+
+1. **Two factorizations per probe.** Each call copied and equilibrated the matrix, factorized
+   for the dual (which refuses a basis the new cost made dual infeasible) and again for the
+   primal.
+2. **No LP presolve in the Rust OBBT round.** HiGHS's round had it.
+3. **A cold two-phase primal behind a singular warm start.** A child node's envelope
+   coefficients can make the parent's basis singular. The warm entry then ran over 2,000
+   phase-1 pivots, to the 2 s node cap, on LPs the cold dual decides in 0.03-0.2 s. 11 of 130
+   warm node solves took 2-5 s. In one replayed LP the time went to the exact Farkas basis
+   solve instead: 5.8 s under a 1 s limit, since it does not poll the deadline (not fixed
+   here for other callers; the dive skips that rung).
+
+### 201.2 Change
+
+`discopt_core::lp::simplex::PersistentLp` keeps the equilibrated matrix, the primal simplex,
+its basis and its factorization between objectives. What the kept state cannot decide goes to
+the warm dual, then the cold dual; when phase 2 itself broke down from the basis, straight to
+the cold dual (one such probe: 0.28 s against 4.0 s). The dive's node LPs use the same route.
+Both engines share one OBBT loop and the LP presolve. A Rust OBBT probe is capped at 2 s, as
+node LPs are: about one in 700 is numerically hard for this engine (2-10 s).
+
+Without `highspy` the dive now runs on this engine instead of declining. HiGHS stays the
+default where it is installed. An interpreter without threads (Pyodide, which has no
+`highspy` either) runs the OBBT shares one after the other, and no longer raises "can't start
+new thread" when the concurrent dive starts.
+
+### 201.3 Measurements
+
+- 160 OBBT probes, unreduced LP: median 27-31 ms against HiGHS's 30-31 ms, mean 47 against
+  33-34 ms (heavier tail); 0 objective mismatches in 320. The cost left is 0.53-0.56 ms per
+  pivot. On the presolved LP inside a dive the median is 4 ms.
+- The 11 captured node LPs that took 2-5 s: 0.04-0.17 s, all decided.
+- Dive alone, 45 s, 2 threads, both engines side by side, before the last two fixes of 201.2:
+  Rust 4 of 6 gastrans582 instances, HiGHS 4 of 6 (different ones). It was 0 of 9.
+- `Model.solve(time_limit=30)`, one solve at a time, every point re-verified with
+  `verify_point`, repetition 1 + repetition 2:
+
+| instance | Rust, no `highspy` | HiGHS installed |
+|---|---|---|
+| gastrans582_warm15 | 1 + 1 | 1 + 0 |
+| gastrans582_cold13_95 | 0 + 1 | 1 + 1 |
+| gastrans582_warm15_95 | 0 + 0 | 0 + 1 |
+| gastrans582_cool12 | 0 + 0 | 0 + 0 |
+| gastrans582_mild11 | 0 + 0 | 1 + 1 |
+| gastrans582_warm31_95 | 0 + 0 | 0 + 0 |
+| gastrans135 | 1 + 1 | 0 + 1 |
+| total | **5/14** | 7/14 |
+
+  With the dive declining (the old behaviour without `highspy`): 0/7 in one repetition. The
+  points arrive at 25-30 s of the 30 on this machine in both columns, so a single cell is
+  near the time limit's edge and only the totals say much.
+- Existing solves are unchanged: 48 smallest in-repo instances, `deterministic=True`,
+  `DISCOPT_LP_ENGINE=rust`, base build against this one: status, objective, bound and node
+  count identical on 47 of 47 compared (45 certified; one ran into the time limit and is
+  also identical).
+
+### 201.4 Pivot cost and drifted optima
+
+**Where the time was.** On two captured presolved OBBT LPs (about 10,000 x 3,000), 80 costs
+each, the kept solver took 388 and 422 us per pivot. The BTRAN of the pivot row was solved
+twice per pivot (once to verify the pivot, once for the reduced costs), both it and the FTRAN
+ran dense, and the ratio test and update looped over all rows. The larger cost was elsewhere:
+5-6 of 80 solves left the kept path and took 6.2 and 6.5 s in total, against 3.1 and 3.8 s
+for all the others, because one in 80 ran to its 5 s limit. Nearly all of these had reached
+an optimum whose basic values had drifted past a bound, which the audit refuses; the ended
+basis was then thrown away for a cold solve.
+
+**Change.** A kept solver solves its pivot FTRAN and BTRAN hyper-sparse and the pivot row
+once. Every primal loop now visits only the entering column's nonzeros and leaves fixed
+columns out of the sweep, which is bit-identical. A drifted optimum still has optimal prices,
+so the dual simplex repairs it from the ended basis.
+
+| per 80 solves | mild11 before | after | HiGHS | warm31_95 before | after | HiGHS |
+|---|---|---|---|---|---|---|
+| us per kept pivot | 388 | 179-229 | | 422 | 158-218 | |
+| kept solves, s | 3.13 | 1.29-1.65 | | 3.82 | 1.59-2.20 | |
+| other solves, s | 6.22 | 0.82-0.98 | | 6.48 | 0.18-0.24 | |
+| total, s | 9.35 | 2.1-2.6 | 1.9-2.4 | 10.30 | 1.8-2.4 | 1.65-2.3 |
+
+(Ranges: the same run before and after a restart of the container.) So on these LPs the
+engine is within about 10% of HiGHS. One solve in 400 (four more cost sequences) still hits a
+5 s limit.
+
+**Disagreements.** 11 of those 400 differ from default-tolerance HiGHS. The build before this
+change disagrees on the same columns with the same objectives, apart from one limit case each.
+Against HiGHS at 1e-10 tolerances: the `unbounded` verdict and 6 objectives are the Rust
+engine's, and on 3 ill-conditioned LPs the Rust point (feasible to 3e-7) is slightly below
+both HiGHS values, up to 0.06, which only loosens an OBBT bound.
+
+**Whole solves** (`Model.solve`, 30 s, two repetitions, points re-verified; the first
+repetition started while an earlier job's load was draining):
+
+| instance | Rust, no `highspy` | HiGHS installed |
+|---|---|---|
+| gastrans582_warm15 | 2/2 | 2/2 |
+| gastrans582_cold13_95 | 0/2 | 1/2 |
+| gastrans582_warm15_95 | 0/2 | 2/2 |
+| gastrans582_cool12 | 2/2 | 0/2 |
+| gastrans582_mild11 | 2/2 | 2/2 |
+| gastrans582_warm31_95 | 0/2 | 1/2 |
+| total | **6/12** (3/12 in 201.3) | 8/12 (6/12 in 201.3) |
+
+gastrans135 is left out: it was 0/4 in both columns, and the build of 201.3, which had found
+it 2/2, found it 0/3 when re-run beside this one after the restart. Its cells in 201.3 depend
+on the machine's state and support no claim about either engine.
+
+Neutrality panel of 201.3 repeated on this build: 47 of 47 identical.
+
+**In-repo corpus without `highspy`** (review of #2789): all 74 `minlplib_nl` instances,
+`Model.solve(time_limit=20)` with `highspy` blocked, the dive declining (the old behaviour,
+`DISCOPT_LP_DIVE_ENGINE=highs`) against the new default, both arms of an instance side by
+side. 0 incorrect in 280 checks against the `minlplib.solu` references (bchoco06/07/08 have
+none), all 142 incumbents pass `verify_point`. Certified 58 and 58, none lost or gained, node
+counts identical on all 58; points 71 and 71; total wall 442 and 441 s. The only differences
+are uncertified incumbents at the time limit: heatexch_gen3 1201926 -> 1210064 and tspn10
+225.13 -> 225.47. So the new default does no harm here, and no gain either: its gain is on
+the gastrans class.
+
+### 201.5 The exact Farkas check stops at the deadline
+
+The rational rung behind an `infeasible` verdict polled no deadline. On the 11 captured
+gastrans582 node LPs, each by three routes of `solve_lp_warm_csc_py` with a 1 s limit, 4 of 33
+solves took 4.4-5.1 s, in one exact basis solve each (5.8 s in an earlier profile). The
+solve's deadline is now passed to the check and polled before each rational row operation,
+back-substitution step and exact reduced cost: 33 of 33 end within 1.1 s, with the same
+status. A check cut by the clock refuses, which decides nothing, and is not counted by the
+refusal backoff (that is a property of the matrix). After such a refusal the primal skips its
+artificial drive-out, which polls no deadline either, and the dual takes its deadline exit.
+
+Without a deadline hit nothing changes: 47 of 47 of the 48 smallest in-repo instances
+identical (status, objective, bound, node count; deterministic, `DISCOPT_LP_ENGINE=rust`;
+the other one timed out), with 793 exact checks run in both builds and none cut. None of
+those 793 certified, so the certifying path rests on the unit tests.
+
+### 201.6 What is left
+
+Without `highspy` the class is no longer lost, and the LPs now cost about what HiGHS's do. The
+Rust engine is still two points behind in 12 solves, which is within what two repetitions of
+the same arm vary by (HiGHS: 6, then 8). HiGHS stays the default where installed until a
+larger panel separates them.

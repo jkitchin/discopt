@@ -39,7 +39,7 @@ from discopt._relax.convexity import certificate as cert_mod
 from discopt._relax.convexity import g_convex_inject as gci
 from discopt._relax.convexity import interval_eval as ie
 from discopt._relax.convexity import patterns as pat
-from discopt._relax.convexity import rules
+from discopt._relax.convexity import rules, termwise
 from discopt._relax.convexity import signomial_global as sg
 from discopt._relax.convexity.lattice import Curvature
 
@@ -315,7 +315,7 @@ def test_fractional_epigraph_extraction_narrowed(monkeypatch):
     m.subject_to(x**2 + 1.0 - x * y <= 0.0)
     c = m._constraints[0]
     calls: list[int] = []
-    monkeypatch.setattr(pc, "_extract_linear_coefficients", _raiser(calls))
+    monkeypatch.setattr(termwise, "to_rational", _raiser(calls))
     with pytest.raises(_Boom):
         pat.classify_fractional_epigraph_constraint(c, m)
     assert calls
@@ -331,9 +331,9 @@ def test_fractional_epigraph_decline_still_absorbed(monkeypatch):
 
     def _decline(*_a, **_k):
         calls.append(1)
-        raise pc._NotLinearError("declined")
+        raise termwise._Abstain("declined")
 
-    monkeypatch.setattr(pc, "_extract_linear_coefficients", _decline)
+    monkeypatch.setattr(termwise, "to_rational", _decline)
     assert pat.classify_fractional_epigraph_constraint(m._constraints[0], m) is None
     assert calls
 

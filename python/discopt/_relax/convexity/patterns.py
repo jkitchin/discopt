@@ -44,6 +44,8 @@ convex families without regressing soundness.
 from __future__ import annotations
 
 import logging
+import math
+from fractions import Fraction
 from typing import Optional
 
 import numpy as np
@@ -134,15 +136,6 @@ def _total_scalar_variables(model: Model) -> int:
     return sum(v.size for v in model._variables)
 
 
-def _scalar_var_offset(model: Model, target: Variable) -> Optional[int]:
-    offset = 0
-    for v in model._variables:
-        if v is target or v.name == target.name:
-            return offset if v.size == 1 else None
-        offset += v.size
-    return None
-
-
 def _var_offset(model: Model, target: Variable) -> Optional[int]:
     offset = 0
     for v in model._variables:
@@ -161,44 +154,6 @@ def _same_expr(lhs: Expression, rhs: Expression) -> bool:
     if isinstance(lhs, IndexExpression) and isinstance(rhs, IndexExpression):
         return _same_expr(lhs.base, rhs.base) and lhs.index == rhs.index
     return False
-
-
-def _contains_var(expr: Expression, target: Variable) -> bool:
-    if isinstance(expr, Variable):
-        return expr is target or expr.name == target.name
-    if isinstance(expr, IndexExpression):
-        return isinstance(expr.base, Variable) and (
-            expr.base is target or expr.base.name == target.name
-        )
-    if isinstance(expr, BinaryOp):
-        return _contains_var(expr.left, target) or _contains_var(expr.right, target)
-    if isinstance(expr, UnaryOp):
-        return _contains_var(expr.operand, target)
-    if isinstance(expr, FunctionCall):
-        return any(_contains_var(arg, target) for arg in expr.args)
-    if isinstance(expr, SumExpression):
-        return _contains_var(expr.operand, target)
-    if isinstance(expr, SumOverExpression):
-        return any(_contains_var(term, target) for term in expr.terms)
-    return False
-
-
-def _constant_expr(value: float) -> Constant:
-    return Constant(np.array(float(value), dtype=np.float64))
-
-
-def _add_expr(lhs: Optional[Expression], rhs: Expression) -> Expression:
-    if lhs is None:
-        return rhs
-    return BinaryOp("+", lhs, rhs)
-
-
-def _scale_expr(expr: Expression, scale: float) -> Expression:
-    if abs(scale - 1.0) <= 1e-12:
-        return expr
-    if abs(scale + 1.0) <= 1e-12:
-        return UnaryOp("neg", expr)
-    return BinaryOp("*", _constant_expr(scale), expr)
 
 
 def _flatten_sum_terms(expr: Expression, scale: float, out: list[tuple[float, Expression]]) -> None:
@@ -240,48 +195,6 @@ def _extract_power_factor(expr: Expression) -> Optional[tuple[Expression, float]
                 return expr.left, float(val)
         return None
     return expr, 1.0
-
-
-def _extract_linear_factor(expr: Expression, target: Variable) -> Optional[Expression]:
-    """Extract the coefficient expression of ``target`` if ``expr`` is linear in it.
-
-    Returns ``None`` when ``expr`` has a nonlinear (or zero) dependence on
-    ``target``. ``Constant(1.0)`` is returned for the variable itself.
-    """
-    if isinstance(expr, Variable) and (expr is target or expr.name == target.name):
-        return _constant_expr(1.0)
-    if isinstance(expr, IndexExpression):
-        if isinstance(expr.base, Variable) and (
-            expr.base is target or expr.base.name == target.name
-        ):
-            return _constant_expr(1.0)
-        return None
-    if isinstance(expr, UnaryOp) and expr.op == "neg":
-        inner = _extract_linear_factor(expr.operand, target)
-        return None if inner is None else UnaryOp("neg", inner)
-    if isinstance(expr, BinaryOp) and expr.op == "*":
-        left_has = _contains_var(expr.left, target)
-        right_has = _contains_var(expr.right, target)
-        if left_has and right_has:
-            return None
-        if left_has:
-            inner = _extract_linear_factor(expr.left, target)
-            return None if inner is None else BinaryOp("*", inner, expr.right)
-        if right_has:
-            inner = _extract_linear_factor(expr.right, target)
-            return None if inner is None else BinaryOp("*", expr.left, inner)
-    return None
-
-
-def _affine_range_1d(alpha: float, beta: float, lb: float, ub: float) -> tuple[float, float]:
-    """Range of ``alpha * x + beta`` for ``x in [lb, ub]``."""
-    if alpha >= 0.0:
-        lo = alpha * lb + beta if np.isfinite(lb) else (-np.inf if alpha > 0.0 else beta)
-        hi = alpha * ub + beta if np.isfinite(ub) else (np.inf if alpha > 0.0 else beta)
-    else:
-        lo = alpha * ub + beta if np.isfinite(ub) else (-np.inf)
-        hi = alpha * lb + beta if np.isfinite(lb) else (np.inf)
-    return float(lo), float(hi)
 
 
 def _box_bounds(model: Model) -> tuple[np.ndarray, np.ndarray]:
@@ -1506,7 +1419,10 @@ def classify_perspective_product(
                     and _expr_struct_eq(inner.right, l_expr)
                     and classify_expr(inner.left, model, cache) == Curvature.AFFINE
                 ):
-                    if scale_i * const >= -1e-10:
+                    # Strictly positive, never "at least -1e-10": a weight of
+                    # -5e-11 on a square of size 1e12 is a real concave term, and
+                    # a product that underflowed to (-)0.0 has lost its sign.
+                    if scale_i * const > 0.0:
                         saw_square = True
                         continue
             all_ok = False
@@ -1551,7 +1467,12 @@ def classify_fractional_epigraph_constraint(
     bilinear + quadratic, but algebraically an epigraph of a convex
     quadratic-over-linear).
     """
-    from discopt._relax.problem_classifier import _extract_linear_coefficients, _NotLinearError
+    # Exact rational arithmetic, as in :mod:`termwise`. The discriminant is cubic in
+    # the row's coefficients, so the absolute ``-1e-10`` it was compared with
+    # accepted any nonconvex row scaled small enough: ``s*(x**2 + x - 1) <=
+    # s*(x + 1)*y`` at ``s = 1e-4`` was "convex" and the convex route certified -1.0
+    # on a model with a feasible point at -1.15.
+    from .termwise import _Abstain, _p_const_value, to_rational
 
     if constraint.sense != "<=":
         return None
@@ -1569,100 +1490,62 @@ def classify_fractional_epigraph_constraint(
     if len(scalar_targets) != 2:
         return None
 
-    n = _total_scalar_variables(model)
-    for target in scalar_targets:
-        terms: list[tuple[float, Expression]] = []
-        _flatten_sum_terms(constraint.body, 1.0, terms)
+    rhs = float(getattr(constraint, "rhs", 0.0) or 0.0)
+    if not math.isfinite(rhs):
+        return None
+    terms: list[tuple[float, Expression]] = []
+    _flatten_sum_terms(constraint.body, 1.0, terms)
+    body: dict[tuple, Fraction] = {(): -Fraction(rhs)}
+    try:
+        for sign, term in terms:  # ``sign`` is +1 or -1
+            num, den = to_rational(term, model)
+            scale = _p_const_value(den)
+            if not scale:
+                return None  # a variable denominator: not a polynomial row
+            for mono, coef in num.items():
+                body[mono] = body.get(mono, Fraction(0)) + Fraction(sign) * coef / scale
+    except _Abstain:
+        return None
+    body = {mono: coef for mono, coef in body.items() if coef}
 
-        coeff_expr: Optional[Expression] = None
-        remainder_expr: Optional[Expression] = None
-        valid = True
-        for term_scale, term in terms:
-            factor = _extract_linear_factor(term, target)
-            if factor is None:
-                if _contains_var(term, target):
-                    valid = False
-                    break
-                remainder_expr = _add_expr(remainder_expr, _scale_expr(term, term_scale))
-                continue
-            coeff_expr = _add_expr(coeff_expr, _scale_expr(factor, term_scale))
-
-        if not valid or coeff_expr is None or remainder_expr is None:
+    offsets = {id(v): model._flat_var_offset(v) for v in scalar_targets}
+    for target, other in (scalar_targets, scalar_targets[::-1]):
+        y, x = offsets[id(target)], offsets[id(other)]
+        # body == (d x + e) y + (a x^2 + b x + c0)
+        shape = {
+            tuple(sorted(((x, 1), (y, 1)))): "d",
+            ((y, 1),): "e",
+            ((x, 2),): "a",
+            ((x, 1),): "b",
+            (): "c0",
+        }
+        if not set(body) <= set(shape):
             continue
-
-        # #1520: narrowed to the extractor's documented decline ("not affine"): this
-        # constraint keeps its UNKNOWN verdict. Any other exception propagates.
-        try:
-            coeff_vec, coeff_const = _extract_linear_coefficients(coeff_expr, model, n)
-        except _NotLinearError as exc:
-            logger.debug(
-                "fractional-epigraph coefficient extraction failed: %s: %s",
-                type(exc).__name__,
-                exc,
-            )
-            continue
-
-        nonzero_coeff = np.flatnonzero(np.abs(coeff_vec) > 1e-10)
-        target_idx = _scalar_var_offset(model, target)
-        if target_idx is None:
-            continue
-        if target_idx in nonzero_coeff:
-            continue
-        if len(nonzero_coeff) != 1:
-            continue
-        other_idx = int(nonzero_coeff[0])
-
-        data = _quadratic_data(remainder_expr, model)
-        if data is None:
-            continue
-        Q, c, const = data
-        remainder_support: set[int] = {int(i) for i in np.flatnonzero(np.abs(np.diag(Q)) > 1e-10)}
-        remainder_support |= {int(i) for i in np.flatnonzero(np.abs(c) > 1e-10)}
-        if remainder_support - {other_idx}:
-            continue
-        row_mask = np.arange(Q.shape[0]) != other_idx
-        if np.any(np.abs(Q[row_mask, :]) > 1e-10):
-            continue
-        if np.any(np.abs(Q[:, row_mask]) > 1e-10):
+        coefs = dict.fromkeys(shape.values(), Fraction(0))
+        for mono, coef in body.items():
+            coefs[shape[mono]] = coef
+        a, b, c0, d, e = (coefs[k] for k in ("a", "b", "c0", "d", "e"))
+        if a == 0 or d == 0:
             continue
 
-        other_var = None
-        running = 0
-        for var in model._variables:
-            if running == other_idx and var.size == 1:
-                other_var = var
-                break
-            running += var.size
-        if other_var is None:
+        # The sign of ``L(x) = d x + e`` on the declared box.
+        ends: list = []  # Fractions, or +/-inf
+        for bound in (
+            float(np.asarray(other.lb).min()),
+            float(np.asarray(other.ub).max()),
+        ):
+            if math.isfinite(bound):
+                ends.append(d * Fraction(bound) + e)
+            else:
+                ends.append(math.copysign(math.inf, bound) * (1 if d > 0 else -1))
+        if not (min(ends) > 0 or max(ends) < 0):
             continue
 
-        a = 0.5 * float(Q[other_idx, other_idx])
-        b = float(c[other_idx])
-        c0 = float(const)
-        d = float(coeff_vec[other_idx])
-        e = float(coeff_const)
-        if abs(a) <= 1e-10:
-            continue
-        lb = float(np.asarray(other_var.lb).min())
-        ub = float(np.asarray(other_var.ub).max())
-        coeff_lo, coeff_hi = _affine_range_1d(d, e, lb, ub)
-
-        # Schur-complement discriminant for the quadratic-over-affine
-        # q(x) / L(x): the epigraph { (x, y) : q(x)/L(x) <= y } with L>0
-        # is convex iff a e^2 - b d e + c d^2 >= 0 (equivalently, the
-        # 2x2 matrix [[a, (b d - a e)/... ]] has the right PSD profile).
-        curvature_numerator = a * e * e - b * d * e + c0 * d * d
-        if coeff_hi < -1e-10:
-            # coeff(x) * y + r(x) <= 0 with coeff < 0 ⇒ y >= r(x) / (-coeff).
-            return curvature_numerator >= -1e-10
-        if coeff_lo > 1e-10:
-            # coeff(x) * y + r(x) <= 0 with coeff > 0 ⇒ y <= -r(x) / coeff, a
-            # hypograph { y <= -q(x)/L(x) }; it is convex iff -q/L is concave,
-            # i.e. q/L is convex over the positive denominator L>0. That is the
-            # SAME discriminant as the coeff_hi<0 branch: a e^2 - b d e + c d^2
-            # >= 0. (The earlier `<= 1e-10` inverted this, classifying the
-            # nonconvex hypograph of a convex ratio as convex — see #757.)
-            return curvature_numerator >= -1e-10
+        # L < 0: y >= q / (-L).  L > 0: y <= -q / L, a hypograph, convex iff q / L is
+        # convex. Dividing, q / L = affine + R / L with R = q(-e/d), and both cases
+        # are convex iff R >= 0, i.e. iff ``a e^2 - b d e + c0 d^2 >= 0`` (#757: the
+        # test is the same on both branches).
+        return a * e * e - b * d * e + c0 * d * d >= 0
 
     return None
 

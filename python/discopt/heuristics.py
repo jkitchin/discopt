@@ -440,14 +440,19 @@ class _Run:
         reruns only heuristics that stopped on time, never gave it more (#2535:
         crudeoil_lee4_08's pump, whose build its first-pass cap aborted)."""
         if self.deadline is not None and time.perf_counter() >= self.deadline:
-            self.close()
-            return HeuristicResult(
-                self.name,
-                "time_limit",
-                reason=f"time limit reached ({reason})",
-                stats={**self.stats, "wall": time.perf_counter() - self.t0},
-            )
+            return self.timed_out(reason)
         return self.declined(reason)
+
+    def timed_out(self, reason: str) -> HeuristicResult:
+        """``time_limit``: a step of the heuristic stopped at its share of the deadline
+        before the heuristic had anything (the second pass reruns it, #2535)."""
+        self.close()
+        return HeuristicResult(
+            self.name,
+            "time_limit",
+            reason=f"time limit reached ({reason})",
+            stats={**self.stats, "wall": time.perf_counter() - self.t0},
+        )
 
     def declined(self, reason: str) -> HeuristicResult:
         self.close()
@@ -971,8 +976,8 @@ def lp_dive(
     from discopt._optional_highs import highs_available
     from discopt._relax.primal_heuristics import _is_nlp_feasible
 
-    # #2676: ``DISCOPT_LP_DIVE_ENGINE=rust`` solves the dive's LPs on the Rust
-    # simplex (an opt-in: ``_lp_dive.lp_engine`` records why it is not the default).
+    # #2676: without ``highspy`` the dive runs on the Rust simplex unless HiGHS was asked
+    # for by name.
     if _lp_dive.lp_engine() == "highs" and not highs_available():
         return run.declined(
             "highspy is not installed (DISCOPT_LP_DIVE_ENGINE=rust runs the dive on the "
@@ -1640,6 +1645,8 @@ def undercover(
     run.stats.update(out.stats)
     if "declined" in out.stats:
         return run.declined(str(out.stats["declined"]))
+    if "time_limit" in out.stats:
+        return run.timed_out(str(out.stats["time_limit"]))
     if not out.candidates:
         return run.finish(None, "no fixing alternative left a feasible sub-MIP")
     try:

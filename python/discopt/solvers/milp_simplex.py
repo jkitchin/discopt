@@ -1695,6 +1695,7 @@ def solve_milp(
     mip_start: Optional[np.ndarray] = None,
     batched_search: bool = False,
     max_improving_sols: int = 0,
+    incumbent_pool: int = 0,
 ) -> MILPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds, integrality``
     with the Rust warm-started-simplex B&B.
@@ -1722,9 +1723,25 @@ def solve_milp(
     budget stop (``ITERATION_LIMIT``) carrying the last of them, with no certificate.
     It is honoured by the HiGHS-design search only (not by ``batched_search``), and a
     cut-budget escalation (#1066) is not started once the probe holds a point.
+
+    ``incumbent_pool`` (#2770; ``0``, the default, is off and changes nothing) asks for
+    the incumbents the solve adopted, not only the last: ``solution_pool`` holds them
+    oldest first (the driver's starting incumbent, a ``mip_start`` or a pre-root
+    heuristic's point, included) and ``solution_pool_objectives`` their objectives,
+    strictly decreasing, the last entry being ``x`` / ``objective``. At most
+    ``incumbent_pool`` points are kept: the first ``incumbent_pool - 1`` and the last.
+    Each is a point of these rows, bounds and integrality, mapped back through MILP
+    presolve as ``x`` is and verified on the original rows at the driver's relative
+    tolerance (a point that fails is left out, not repaired). Empty when the solve
+    holds no incumbent. It is for a caller whose MILP relaxes its real problem and
+    who checks each point against the rest (``linear_rounding``'s nearest-point MILP).
     """
     if max_improving_sols < 0:
         raise ValueError(f"max_improving_sols must be >= 0, got {max_improving_sols}")
+    if incumbent_pool < 0:
+        raise ValueError(f"incumbent_pool must be >= 0, got {incumbent_pool}")
+    # Passed only when asked for: the binding then returns a 7th element.
+    pool_kwargs = {"incumbent_pool": int(incumbent_pool)} if incumbent_pool > 0 else {}
     t_enter = time.perf_counter()
     try:
         from discopt._rust import solve_milp_csc_py
@@ -1757,7 +1774,7 @@ def solve_milp(
     ) -> MILPResult:
         """One call into the Rust driver, decoded into a :class:`MILPResult`."""
         with _timing.charge("rust"):
-            status, x_full, obj, bound, nodes, _iters = solve_milp_csc_py(
+            out = solve_milp_csc_py(
                 std.c,
                 m,
                 n + m,  # total columns: structural + one slack per row
@@ -1787,13 +1804,37 @@ def solve_milp(
                 debug_hook=_timing.as_interpreted(_debug.rust_hook()),
                 batched_search=bool(batched_search),
                 max_improving_sols=int(max_improving_sols),
+                **pool_kwargs,
                 **cut_kwargs,
             )
+        status, x_full, obj, bound, nodes, _iters = out[:6]
+        pool: Optional[list[np.ndarray]] = None
+        pool_obj: Optional[list[float]] = None
+        if pool_kwargs:
+            entries, dropped = out[6]
+            pool = [np.asarray(px, dtype=np.float64)[:n] for px, _ in entries]
+            pool_obj = [float(pv) for _, pv in entries]
+            if dropped:
+                logger.debug(
+                    "#2770 incumbent pool: %d adopted point(s) failed postsolve "
+                    "verification and were left out",
+                    dropped,
+                )
 
         if status == "infeasible":
-            return MILPResult(status=SolveStatus.INFEASIBLE, node_count=int(nodes))
+            return MILPResult(
+                status=SolveStatus.INFEASIBLE,
+                node_count=int(nodes),
+                solution_pool=None if pool is None else [],
+                solution_pool_objectives=None if pool_obj is None else [],
+            )
         if status == "unbounded":
-            return MILPResult(status=SolveStatus.UNBOUNDED, node_count=int(nodes))
+            return MILPResult(
+                status=SolveStatus.UNBOUNDED,
+                node_count=int(nodes),
+                solution_pool=None if pool is None else [],
+                solution_pool_objectives=None if pool_obj is None else [],
+            )
 
         x_struct = np.asarray(x_full, dtype=np.float64)[:n]
         if status == "optimal":
@@ -1805,6 +1846,8 @@ def solve_milp(
                 objective=float(obj),
                 bound=_certified_bound(obj, bound),
                 node_count=int(nodes),
+                solution_pool=pool,
+                solution_pool_objectives=pool_obj,
             )
 
         if status == "feasible" and std.int_cols.size == 0 and np.isfinite(obj):
@@ -1821,6 +1864,8 @@ def solve_milp(
                 objective=float(obj),
                 bound=None,
                 node_count=int(nodes),
+                solution_pool=pool,
+                solution_pool_objectives=pool_obj,
             )
 
         # node_limit / feasible: ``objective`` is the incumbent (upper bound) and
@@ -1835,6 +1880,8 @@ def solve_milp(
             objective=float(obj) if np.isfinite(obj) else None,
             bound=float(bound) if np.isfinite(bound) else None,
             node_count=int(nodes),
+            solution_pool=pool,
+            solution_pool_objectives=pool_obj,
         )
 
     seed0 = None
@@ -1896,7 +1943,46 @@ def solve_milp(
         # manufacture a certificate.
         seed=probe.x if probe.x is not None else seed0,
     )
-    return _merge_escalation(probe, second)
+    merged = _merge_escalation(probe, second)
+    if incumbent_pool > 0:
+        merged = _merge_incumbent_pools(probe, second, merged, int(incumbent_pool))
+    return merged
+
+
+def _merge_incumbent_pools(
+    probe: MILPResult, second: MILPResult, merged: MILPResult, cap: int
+) -> MILPResult:
+    """#2770: the incumbent pool of a #1066 escalated solve: the probe's points, then
+    the strong attempt's that improve on them (it starts from the probe's incumbent),
+    with ``merged``'s returned point last, at most ``cap`` points (the first
+    ``cap - 1`` and the last), as one driver call reports them."""
+    if merged.x is None or merged.objective is None:
+        return replace(merged, solution_pool=[], solution_pool_objectives=[])
+    xs: list[np.ndarray] = []
+    vs: list[float] = []
+
+    def _push(x: np.ndarray, v: float) -> None:
+        if vs and (not v < vs[-1] or np.array_equal(xs[-1], x)):
+            return
+        if len(xs) < cap:
+            xs.append(x)
+            vs.append(v)
+        else:
+            xs[-1], vs[-1] = x, v
+
+    for part in (probe, second):
+        for x, v in zip(part.solution_pool or [], part.solution_pool_objectives or []):
+            _push(x, v)
+    final_x, final_v = merged.x, float(merged.objective)
+    keep = [
+        (x, v)
+        for x, v in zip(xs, vs)
+        if v > final_v and not np.allclose(x, final_x, rtol=1e-9, atol=1e-9)
+    ]
+    xs = [x for x, _ in keep]
+    vs = [v for _, v in keep]
+    _push(final_x, final_v)
+    return replace(merged, solution_pool=xs, solution_pool_objectives=vs)
 
 
 def _merge_escalation(probe: MILPResult, second: MILPResult) -> MILPResult:

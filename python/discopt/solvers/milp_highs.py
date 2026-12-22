@@ -920,6 +920,19 @@ def _solve_milp_once(
     objective = None
     if info.primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible:
         x = np.asarray(h.getSolution().col_value, dtype=np.float64).ravel()[:n]
+        if not np.all(np.isfinite(x)):
+            # HiGHS 1.16 can report kOptimal / "feasible" with NaN in the point (a
+            # pump projection with a free-choice binary read back as NaN). A
+            # postsolve that produced NaN is no evidence for its status or bound
+            # either, so the whole solve is an error: ``solve_milp`` then re-solves
+            # presolve-free, and ``solve_milp_point``'s callers use their fallback.
+            return MILPResult(
+                status=SolveStatus.ERROR,
+                node_count=int(info.mip_node_count),
+                iterations=int(info.simplex_iteration_count),
+                wall_time=wall,
+                callback_stats={"highs_nonfinite_point": int(np.sum(~np.isfinite(x)))},
+            )
         objective = float(c_arr @ x)
 
     # SOUNDNESS: the dual bound comes from HiGHS and is never synthesized from the
@@ -1973,6 +1986,8 @@ def solve_milp_with_lazy_cuts(
             if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
                 return
             x_lp = np.asarray(h.getSolution().col_value, dtype=np.float64).ravel()[:n]
+            if not np.all(np.isfinite(x_lp)):
+                return  # no point to separate; these rounds are optional
             raw = node_callback(x_lp)
             rows = (
                 []
@@ -2060,6 +2075,12 @@ def solve_milp_with_lazy_cuts(
             final_info = h.getInfo()
             if final_info.primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible:
                 x_fin = np.asarray(h.getSolution().col_value, dtype=np.float64).ravel()[:n]
+                if not np.all(np.isfinite(x_fin)):
+                    # As in ``_solve_milp_once``: a NaN point voids this tree's
+                    # verdict and bound. An incumbent the separator accepted stays.
+                    status, bound = SolveStatus.ERROR, None
+                    counts["nonfinite_points"] = counts.get("nonfinite_points", 0) + 1
+                    break
                 obj_fin = float(c_arr @ x_fin)
                 if best_obj[0] is None or obj_fin < best_obj[0] - 1e-9 * max(1.0, abs(best_obj[0])):
                     counts["final_offers"] += 1
