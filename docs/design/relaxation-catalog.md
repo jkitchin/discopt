@@ -247,6 +247,10 @@ dual bound**, not merely a feasible value. Two guards enforce this:
   open box side. The Rust GMI separator also skips a charge below 1e-9
   (`ROUNDOFF_CHARGE_MIN`) and leaves it to the LP feasibility tolerance. Do not cite these as
   a rigorous enclosure.
+- **GBD cuts (issue #2798).** `decomposition/benders/_lagrangian_bound.py` forms the
+  Lagrangian cut and the objective floor in rational arithmetic, uses affine rows as written,
+  and charges the evaluator's error in the nonlinear ones through `tangent_rounding.py`, so it
+  inherits that module's two limits above.
 
 **Practical rule:** the rigorous dual-bound paths are **LP** (default for relaxable
 nonlinearity), **α-BB**, and the **spatial B&B** that branches on them; the convex-NLP
