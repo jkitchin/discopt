@@ -1563,6 +1563,8 @@ counters!(
     SepGomoryRejectTiny,
     SepGomoryRejectMagnitude,
     SepGomoryRejectDynamism,
+    // #2788: the rounding of the tableau row is as large as the cut itself.
+    SepGomoryRejectRounding,
     // highs-parity P4.4: a cut's slack coefficient rewritten through the row its
     // slack column actually sits in, where `ns + r` is not row `r`'s own slack.
     SubstSlackByColumn,

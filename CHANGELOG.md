@@ -12,6 +12,16 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Large cancelling terms no longer certify a wrong optimum (#2788).** On a row whose
+  1e8-sized terms cancel to about 3, rounding was enough to force a free binary to 0, and
+  the solve certified 1 where the maximum is 2. Outer approximation now keeps every
+  affine row (`dm.sum`, array-valued constraints) exactly as written, and relaxes the
+  other tangents by their rounding error. The NLP-BB root stage charges the same error in
+  bound propagation and in its c-MIR, cover and Gomory cuts, and publishes the root LP's
+  safe dual bound instead of its primal objective. The Rust MILP presolve folds fixed
+  columns into a row without accumulating rounding, and the Rust Gomory separator relaxes
+  or drops a cut its arithmetic cannot support; both also affected plain MILPs on the
+  native engine.
 - **Recentring folds constants exactly (#2740).** A model with a variable far from the
   origin was rebuilt with constants rounded in binary64, which near `2**28` could move a
   row past its feasible point and certify `infeasible`. Folded numbers are now exact and

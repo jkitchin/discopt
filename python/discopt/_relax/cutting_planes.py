@@ -21,8 +21,10 @@ from typing import Any, NamedTuple, Optional
 import numpy as np
 
 from discopt._flat_index import resolve_scalar_slot
+from discopt._relax._numeric import roundoff_slack
 from discopt._relax.convexity.eigenvalue import psd_decision_slack
 from discopt._relax.nonlinear_bound_tightening import is_effectively_finite
+from discopt._relax.tangent_rounding import TangentErrors, tangent_rhs
 from discopt.constants import ALPHABB_EPS, ALPHABB_SAFETY
 from discopt.modeling.core import (
     BinaryOp,
@@ -43,11 +45,26 @@ class LinearCut(NamedTuple):
         coeffs: coefficient vector of length n_vars (dense).
         rhs: right-hand side scalar.
         sense: one of "<=", ">=", "==".
+        rhs_error: how far the exact ``rhs`` of an ``"=="`` cut can be from ``rhs``
+            (#2788). A tangent's side is computed from cancelling quantities, so an
+            equality must be written as ``coeffs @ x <= rhs + rhs_error`` and
+            ``coeffs @ x >= rhs - rhs_error``; :meth:`le_rows` does. An inequality
+            from the tangent generators already has the error in ``rhs``, and 0 here.
     """
 
     coeffs: np.ndarray
     rhs: float
     sense: str
+    rhs_error: float = 0.0
+
+    def le_rows(self) -> list[tuple[np.ndarray, float]]:
+        """The cut as ``a @ x <= b`` rows: one for an inequality, two for ``"=="``."""
+        rows = []
+        if self.sense in ("<=", "=="):
+            rows.append((self.coeffs, self.rhs + self.rhs_error))
+        if self.sense in (">=", "=="):
+            rows.append((-self.coeffs, -self.rhs + self.rhs_error))
+        return rows
 
 
 class OACutSkip(NamedTuple):
@@ -84,6 +101,10 @@ NON_FINITE_LINEARIZATION = "non_finite_linearization"
 #: Skip reason for a row whose tangent would be anchored outside the box its
 #: termwise convexity proof covers (#2388, PR #2390 review).
 ANCHOR_OUTSIDE_PROOF_REGION = "anchor_outside_proof_region"
+
+#: Skip reason for a row whose value or slope error at the point has no finite bound
+#: (#2788): no amount of relaxation is known to make the tangent valid.
+UNBOUNDED_ROUNDING = "unbounded_rounding"
 
 
 def _evaluator_model(evaluator: Any) -> Any:
@@ -395,17 +416,23 @@ def generate_oa_cut(
     func_val: float,
     x_star: np.ndarray,
     sense: str = "<=",
+    slack: float = 0.0,
 ) -> LinearCut:
     """Generate an OA cut from gradient information at a point.
 
     For a constraint g(x) <= 0, the OA cut at x* is:
         grad^T x <= grad^T x* - g(x*)
 
+    The side is relaxed outward by ``slack`` and by the rounding error of forming it
+    (#2788), so no point satisfying the exact tangent is cut off.
+
     Args:
         grad: gradient of the constraint/objective at x*, shape (n,).
         func_val: value of the constraint/objective at x*.
         x_star: point where the linearization is taken, shape (n,).
         sense: constraint sense ("<=", ">=", "==").
+        slack: bound on the error of ``func_val`` and ``grad`` themselves
+            (:func:`~discopt._relax.tangent_rounding.tangent_slack`).
 
     Returns:
         A LinearCut representing the tangent hyperplane.
@@ -422,8 +449,13 @@ def generate_oa_cut(
             "undefined slope is not a supporting hyperplane; #1491)"
         )
     coeffs = np.asarray(grad, dtype=np.float64).copy()
-    rhs = float(np.dot(grad, x_star)) - func_val
-    return LinearCut(coeffs=coeffs, rhs=rhs, sense=sense)
+    rhs, err = tangent_rhs(coeffs, func_val, x_star)
+    err += slack
+    if sense == "<=":
+        return LinearCut(coeffs=coeffs, rhs=rhs + err, sense=sense)
+    if sense == ">=":
+        return LinearCut(coeffs=coeffs, rhs=rhs - err, sense=sense)
+    return LinearCut(coeffs=coeffs, rhs=rhs, sense=sense, rhs_error=err)
 
 
 def generate_oa_cuts_from_evaluator(
@@ -534,6 +566,9 @@ def generate_oa_cuts_from_evaluator_report(
     row is convex over a box may replace it with tangents at
     :func:`interior_support_points`.
 
+    Every cut is relaxed by a bound on its own rounding error; a row for which there
+    is no finite bound is skipped with :data:`UNBOUNDED_ROUNDING` (#2788).
+
     ``rows`` restricts the work to those row indices: other rows are neither cut
     nor reported. ``None`` (the default) considers every row.
     """
@@ -552,6 +587,7 @@ def generate_oa_cuts_from_evaluator_report(
 
     cons_vals = evaluator.evaluate_constraints(x_sol)
     jac_row, jac_nonzeros = _jacobian_row_readers(evaluator, x_sol)
+    errors = TangentErrors(evaluator, x_sol)
 
     if constraint_senses is None:
         constraint_senses = ["<="] * m
@@ -573,7 +609,11 @@ def generate_oa_cuts_from_evaluator_report(
         if not linearization_is_finite(grad_k, g_k, x_sol):
             skipped.append(OACutSkip(constraint_index=k, reason=NON_FINITE_LINEARIZATION))
             continue
-        cut = generate_oa_cut(grad_k, g_k, x_sol, sense=sense)
+        slack = errors.slack(k, g_k, grad_k)
+        if not np.isfinite(slack):
+            skipped.append(OACutSkip(constraint_index=k, reason=UNBOUNDED_ROUNDING))
+            continue
+        cut = generate_oa_cut(grad_k, g_k, x_sol, sense=sense, slack=slack)
         cuts.append(cut)
         cut_rows.append(k)
         if jac_nonzeros is not None:
@@ -803,6 +843,7 @@ def generate_alphabb_quadratic_oa_cuts_from_evaluator(
 
     cons_vals = evaluator.evaluate_constraints(x_sol)
     jac = evaluator.evaluate_jacobian(x_sol)
+    errors = TangentErrors(evaluator, x_sol, (x_lb, x_ub))
 
     cuts: list[LinearCut] = []
     for k in range(m):
@@ -905,7 +946,14 @@ def generate_alphabb_quadratic_oa_cuts_from_evaluator(
         under_grad[curved] -= alpha[curved] * (x_lb[curved] + x_ub[curved] - 2.0 * x_sol[curved])
         if not linearization_is_finite(under_grad, under_val, x_sol):
             continue  # #1491: no tangent from a non-finite slope
-        cuts.append(generate_oa_cut(under_grad, under_val, x_sol, sense="<="))
+        # #2788: the row's own rounding, plus the few operations that shifted it.
+        shift = float(np.abs(alpha[curved]).max()) * float(
+            np.sum((np.abs(x_sol[curved]) + np.abs(x_lb[curved]) + np.abs(x_ub[curved])) ** 2)
+        )
+        slack = errors.slack(k, float(cons_vals[k]), jac[k, :]) + roundoff_slack(shift)
+        if not np.isfinite(slack):
+            continue
+        cuts.append(generate_oa_cut(under_grad, under_val, x_sol, sense="<=", slack=slack))
 
     return cuts
 
@@ -935,8 +983,9 @@ def generate_objective_oa_cut(
 
     Returns:
         A LinearCut for the objective linearization, or ``None`` when the
-        objective's value or gradient at ``x_sol`` is not finite (#1491), or
-        ``x_sol`` lies outside the region its convexity proof covers (#2388). An
+        objective's value or gradient at ``x_sol`` is not finite (#1491), its
+        rounding error has no finite bound (#2788), or ``x_sol`` lies outside the
+        region its convexity proof covers (#2388). An
         infinite slope (``sqrt`` at 0) has no supporting hyperplane, so the caller
         must add no cut there rather than any finite stand-in for one.
     """
@@ -955,7 +1004,12 @@ def generate_objective_oa_cut(
     coeffs = np.zeros(n_vars, dtype=np.float64)
     coeffs[:n_orig] = grad
 
-    rhs_val = float(np.dot(grad, x_sol)) - obj_val
+    # #2788: relaxed by the rounding in ``f``, its gradient and this difference.
+    slack = TangentErrors(evaluator, x_sol).slack(None, float(obj_val), grad)
+    if not np.isfinite(slack):
+        return None
+    rhs_val, rhs_err = tangent_rhs(grad, float(obj_val), x_sol)
+    rhs_val += rhs_err + slack
 
     if z_index is not None:
         coeffs[z_index] = -1.0
@@ -1023,6 +1077,7 @@ def separate_oa_cuts_report(
     # #2709: rows off the CSR when the evaluator's sparse Jacobian is exact, not
     # the dense (m, n) scatter, which this loop reads only at violated rows.
     jac_row = jacobian_row_reader(evaluator, x_sol)
+    errors = TangentErrors(evaluator, x_sol)
 
     if constraint_senses is None:
         constraint_senses = ["<="] * m
@@ -1050,7 +1105,11 @@ def separate_oa_cuts_report(
             if not linearization_is_finite(grad_k, g_k, x_sol):
                 skipped.append(OACutSkip(constraint_index=k, reason=NON_FINITE_LINEARIZATION))
                 continue
-            cut = generate_oa_cut(grad_k, g_k, x_sol, sense=sense)
+            slack = errors.slack(k, g_k, grad_k)
+            if not np.isfinite(slack):
+                skipped.append(OACutSkip(constraint_index=k, reason=UNBOUNDED_ROUNDING))
+                continue
+            cut = generate_oa_cut(grad_k, g_k, x_sol, sense=sense, slack=slack)
             cuts.append(cut)
             rows.append(k)
 

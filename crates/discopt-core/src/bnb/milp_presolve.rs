@@ -67,6 +67,35 @@ fn two_sum_err(a: f64, b: f64, v: f64) -> f64 {
     ((a - (v - bb)) + (b - bb)).abs()
 }
 
+/// `*v -= a * x`, carrying what the rounding loses into the next such update (#2788).
+///
+/// Presolve folds a fixed column into its rows' sides one column at a time. On 200 columns
+/// with `a x = 1e8` each fold rounds at 1e-8 or worse, and the errors stay after the large
+/// terms have cancelled: `3.00001 - 2.97` came out below 0.03, the singleton row
+/// `0.03 z <= side` fixed the binary `z` at 0, and the search certified 1 for a maximum
+/// of 2. `carry` is `(value, rest)`, the exact running side being `value + rest`; it is
+/// used only while the stored value is still the one it belongs to, so any other rule that
+/// rewrites `v` simply starts a new carry. A fold that rounds nothing gives the plain
+/// result, bit for bit.
+fn sub_product(v: &mut f64, carry: &mut (f64, f64), a: f64, x: f64) {
+    fn two_sum(a: f64, b: f64) -> (f64, f64) {
+        let s = a + b;
+        let bb = s - a;
+        (s, (a - (s - bb)) + (b - bb))
+    }
+    let rest = if carry.0 == *v { carry.1 } else { 0.0 };
+    let p = a * x;
+    let (s, e) = two_sum(*v, -p);
+    let low = (e - a.mul_add(x, -p)) + rest;
+    if !low.is_finite() {
+        *v = s;
+        *carry = (s, 0.0);
+        return;
+    }
+    *carry = two_sum(s, low);
+    *v = carry.0;
+}
+
 /// A coefficient at most this fraction of its row's largest is noise to the presolve
 /// rules ([`Work::is_noise`]); and a singleton row's lone coefficient at most this in
 /// absolute value is left alone.
@@ -1026,6 +1055,8 @@ struct Work {
     /// Per row: rounding a substitution left in an equation without relaxing it
     /// ([`EQ_ERR_MAX_REACH`]), summed over the substitutions.
     eq_err: Vec<f64>,
+    /// Per row: what rounding has left out of `lo`, `up` and `shift` ([`sub_product`]).
+    carry: Vec<[(f64, f64); 3]>,
     /// Run the aggregator after the pass's row sweep instead of inside it
     /// ([`doubletons_first_enabled`]).
     doubletons_first: bool,
@@ -1102,6 +1133,7 @@ impl Work {
             row_agg: vec![None; f.rows.len()],
             row_rewritten: vec![false; f.rows.len()],
             eq_err: vec![0.0; f.rows.len()],
+            carry: vec![[(0.0, 0.0); 3]; f.rows.len()],
             doubletons_first: doubletons_first_enabled(),
         }
     }
@@ -1176,6 +1208,19 @@ impl Work {
         self.tol(v).max(VERDICT_FEASTOL)
     }
 
+    /// Move the constant `a * v` of row `r` out of its activity: off both finite sides and
+    /// onto its shift, without accumulating rounding ([`sub_product`], #2788).
+    fn fold_constant(&mut self, r: usize, a: f64, v: f64) {
+        let [clo, cup, csh] = &mut self.carry[r];
+        if self.lo[r].is_finite() {
+            sub_product(&mut self.lo[r], clo, a, v);
+        }
+        if self.up[r].is_finite() {
+            sub_product(&mut self.up[r], cup, a, v);
+        }
+        sub_product(&mut self.shift[r], csh, -a, v);
+    }
+
     fn fix_col(&mut self, j: usize, v: f64) {
         if !self.col_alive[j] {
             return;
@@ -1184,7 +1229,8 @@ impl Work {
         self.col_alive[j] = false;
         self.ops.push(PostOp::Fix(j, v));
         self.offset += self.c[j] * v;
-        for &r in &self.col_rows[j] {
+        for i in 0..self.col_rows[j].len() {
+            let r = self.col_rows[j][i];
             if !self.row_alive[r] {
                 continue;
             }
@@ -1193,13 +1239,7 @@ impl Work {
                 let a = rv[p];
                 ri.swap_remove(p);
                 rv.swap_remove(p);
-                if self.lo[r].is_finite() {
-                    self.lo[r] -= a * v;
-                }
-                if self.up[r].is_finite() {
-                    self.up[r] -= a * v;
-                }
-                self.shift[r] += a * v;
+                self.fold_constant(r, a, v);
             }
         }
     }
@@ -1565,13 +1605,7 @@ impl Work {
             };
             let a = self.rows[q].1[p];
             if b != 0.0 {
-                if self.lo[q].is_finite() {
-                    self.lo[q] -= a * b;
-                }
-                if self.up[q].is_finite() {
-                    self.up[q] -= a * b;
-                }
-                self.shift[q] += a * b;
+                self.fold_constant(q, a, b);
             }
             self.rows[q].1[p] = a * s;
         }
@@ -1755,6 +1789,7 @@ impl Work {
         self.row_agg.push(None);
         self.row_rewritten.push(false);
         self.eq_err.push(0.0);
+        self.carry.push([(0.0, 0.0); 3]);
         r
     }
 
@@ -3413,13 +3448,7 @@ impl Work {
                 for (i, &k) in self.rows[q].0.iter().enumerate().rev() {
                     self.agg_pos[k] = i;
                 }
-                if self.lo[q].is_finite() {
-                    self.lo[q] -= coef * c0;
-                }
-                if self.up[q].is_finite() {
-                    self.up[q] -= coef * c0;
-                }
-                self.shift[q] += coef * c0;
+                self.fold_constant(q, coef, c0);
                 for &(k, v) in &terms {
                     let add = -coef * v / a;
                     let pk = self.agg_pos[k];
@@ -8185,6 +8214,67 @@ mod tests {
         assert!(!cancel_removable(1.7e-10, 1e5));
         assert!(!cancel_removable(2e-9, 1e-3));
         assert!(!cancel_removable(5e-13, INF));
+    }
+
+    /// #2788: fixing 200 columns with `a x = +-1e8` out of a row left its side ~1e-6
+    /// short after they had cancelled, and the singleton row `0.03 z <= side` that
+    /// remained fixed the binary `z` at 0, so presolve removed the optimum.
+    #[test]
+    fn folding_large_fixed_columns_keeps_the_side_that_is_left() {
+        let n = 300;
+        let coef = |j: usize| {
+            if (100..199).contains(&j) || j == 299 {
+                0.03
+            } else {
+                1e4
+            }
+        };
+        let (mut l, mut u) = (vec![1e4; n], vec![11250.0; n]);
+        for j in 100..199 {
+            (l[j], u[j]) = (1.0, 2.0);
+        }
+        for j in 199..299 {
+            (l[j], u[j]) = (-1e4, -8750.0);
+        }
+        (l[299], u[299]) = (0.0, 1.0);
+        let mut c = vec![0.0; n];
+        c[299] = -1.0;
+        let mut is_int = vec![false; n];
+        is_int[299] = true;
+        let f = RowForm {
+            n,
+            c,
+            l,
+            u,
+            is_int,
+            rows: vec![((0..n).collect(), (0..n).map(coef).collect())],
+            lo: vec![-INF],
+            up: vec![3.00001],
+        };
+        let p = presolve(&f, 1e-9, 10);
+        assert!(!p.infeasible);
+        assert_eq!(p.form.n, 0, "every column is decided by presolve");
+        let x = p.postsolve(&[], n);
+        assert_eq!((p.offset, x[299]), (-1.0, 1.0));
+    }
+
+    /// The folded side is the exact one to within a rounding of its own size, and an update that rounds nothing
+    /// is the plain subtraction.
+    #[test]
+    fn sub_product_carries_what_each_step_rounds_away() {
+        let (mut v, mut carry) = (0.1, (0.0, 0.0));
+        for x in [1e16, 3.0, -1e16, -3.0] {
+            sub_product(&mut v, &mut carry, 1.0, x);
+        }
+        assert!((v - 0.1).abs() <= 4.0 * f64::EPSILON, "{v}"); // plain folding gives -1
+        let (mut v, mut carry) = (7.0, (0.0, 0.0));
+        sub_product(&mut v, &mut carry, 2.0, 1.5);
+        assert_eq!((v, carry), (4.0, (4.0, 0.0)));
+        // A carry belonging to another value is not used.
+        v = 1.0;
+        carry = (2.0, 1e-17);
+        sub_product(&mut v, &mut carry, 1.0, 0.0);
+        assert_eq!((v, carry.1), (1.0, 0.0));
     }
 
     /// A substitution whose coefficients cancel to round-off on a large column must not
