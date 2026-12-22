@@ -12,6 +12,14 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The LP dive finds the gastrans points without `highspy` (#2796).** On the Rust engine
+  a node whose envelopes have more or fewer rows than its parent's lost the parent's basis
+  and was solved cold, some to the 2 s node cap. The basis is now carried over row by row
+  and completed with logicals, and a singular one is completed too. On either engine the
+  dive also moves to its shallowest open node after 60 nodes instead of staying under a
+  wrong early decision. On the 23 gastrans instances at 30 s, two repetitions, discopt
+  without `highspy` certifies 29 of 46 (8 of 23 before, in one repetition) and has a point
+  on every instance where discopt with `highspy` has one.
 - **A nonconvex row with small coefficients is no longer called convex.** The
   two-variable quadratic-over-affine recognizer compared a discriminant cubic in the
   row's coefficients with `-1e-10`, so `1e-4*(x**2+x-1) <= 1e-4*(x+1)*y` passed as
