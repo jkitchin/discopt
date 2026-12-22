@@ -1568,6 +1568,9 @@ class DeclaredLogic:
                 e[2] is not c for e, c in zip(entries, self._leaves)
             ):
                 raise RuntimeError("declared-logic row map does not follow its constraints")
+            from discopt.validation.domains import DomainCheck
+
+            self._domain = DomainCheck(sub, [c.body for c in self._leaves], by_root=True)
 
     def __bool__(self) -> bool:
         return bool(self._nodes)
@@ -1688,6 +1691,9 @@ class DeclaredLogic:
         for k, (start, stop, _con) in enumerate(self._evaluator.constraint_row_map()):
             if stop > start:
                 out[k] = float(np.max(ratio[start:stop]))
+        # The same for a leaf whose NaN an outer max/min/sign hides.
+        for guard in self._domain.violated(x, ABS_TOL):
+            out[guard.root] = np.inf
         return out
 
     def _score(self, node, scores, x) -> float:
@@ -1801,7 +1807,9 @@ def verify_point(
     certificate: this returns ``ok=True`` ONLY when the evaluator successfully
     evaluated every constraint row and every residual, bound and integrality
     condition is within tolerance. Any evaluator failure, shape mismatch or
-    non-finite value yields ``ok=False`` — never an optimistic pass.
+    non-finite value yields ``ok=False`` — never an optimistic pass. So does a point
+    outside the domain of a function in a row or the objective, even where an outer
+    ``maximum`` or ``sign`` hides the NaN (:mod:`~discopt.validation.domains`).
 
     ``evaluator`` (#1561) supplies the rows instead of compiling them from
     ``model`` now. ``Model.solve`` passes the evaluator it snapshotted BEFORE the
@@ -1866,6 +1874,13 @@ def verify_point(
         res = check_constraints(model, x_flat, evaluator=evaluator, layout=layout)
         if not res.ok:
             return res
+        from discopt.validation.domains import domain_check
+
+        outside = domain_check(model, evaluator).violated(x_flat, ABS_TOL)
+        if outside:
+            return VerifyResult(
+                False, None, f"the argument of {outside[0].what} is outside its domain"
+            )
         if logic is None and has_declared_logic(model):
             if variables is not None:
                 raise ValueError(
