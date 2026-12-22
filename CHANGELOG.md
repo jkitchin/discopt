@@ -22,6 +22,22 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A GDP lowered once no longer certifies a wrong answer after a `Parameter` changes.** The big-M
+  values and pretransformed bound rows written by `discopt.transformations` (`gdp` with `big-m`,
+  `mbigm` or `auto`, and `gdp.bound_pretransformation`) hold only at the parameter values they were
+  computed from. Re-solving the lowered model after `p.value = ...` could report a wrong optimum, or
+  `infeasible` for a feasible model, as certified. The values used are now recorded, and solving
+  after a change raises an error saying to lower again. `Model.solve` on the original model was
+  never affected, since it lowers on every solve.
+- **`Parameter`s work in big-M disjunct and indicator rows.** `m.if_then(b, [x <= p])` and
+  `m.either_or([[x + y <= p], ...])` failed with a message about unbounded variables, because the
+  big-M enclosure did not read the parameter's value.
+- **Convex QPs with redundant equality rows solve.** A QP with more equality rows than free
+  variables returned `error` even when the rows were consistent. It is now solved on a linearly
+  independent subset, and the point is checked against every row.
+- **`atleast`, `atmost` and `exactly` accept compound operands**, such as
+  `dm.atleast(2, a & b, ~c, d)`, as documented. They raised `TypeError`.
+- **`from_sympy` reads `Max` and `Min` back**, which `to_sympy` writes for `maximum` and `minimum`.
 - **No certificate at a hidden division by 0.** An outer `maximum`, `minimum`, `sign` or
   `** 0` also hid `1/x` and `x/x` at `x = 0`: `min x` subject to `max(1/x, 0.3) <= 1e4`
   over integer `x` in `[0, 3]` certified 0 instead of 1. A zero denominator, or a zero

@@ -281,6 +281,22 @@ def _transform_one(
                 leaf = var[np.unravel_index(pos, var.shape)]
                 _emit(leaf, vals, selectors, sense, out_rows, report)
 
+    # The bounds were read at the Parameters' current values, so the rows hold only
+    # there: a model lowered once is refused after a change instead of solved wrong.
+    from discopt._relax.gdp_reformulate import _pin_parameters
+
+    _pin_parameters(
+        model,
+        [
+            con.body
+            for rows in disjuncts
+            for con in rows
+            if any(
+                (slot, side) in emitted for slot, *_ in parsed[id(con)][0] for side in ("lo", "hi")
+            )
+        ],
+    )
+
     # A row goes only when every side it bounds was emitted (an equality bounds both).
     drop: list[set[int]] = [set() for _ in disjuncts]
     for k, rows in enumerate(disjuncts):
