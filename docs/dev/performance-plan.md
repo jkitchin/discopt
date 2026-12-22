@@ -26454,3 +26454,15 @@ sjup2 0 -> 2, pedigree_ex1058 0 -> 1, deb8 1 -> 2, hda 1 -> 2, heatexch_gen3 0 -
 waterno2_24 1 -> 2, nd_netgen-2000-2-5 0 -> 1; lost gams02 1 -> 0, gastrans582_cold13
 2 -> 1), certified 123 -> 122, both-certified wall geomean ON/OFF 1.015. All three
 graduate default ON; `=0` opts out of each.
+
+**#2770's done criterion, on `347d773` (the three flags default ON).** Each first-table
+instance without a recorded reason, one solve at a time, started only at 1-minute load
+below 2, `time_limit=30`, 3 runs: sjup2 3 of 3 (undercover), nd_netgen-2000-3-4-b-a-ns_7
+3 of 3 (undercover), pedigree_ex1058 3 of 3 (`linear_rounding`, the pool), waterno2_18
+3 of 3 (`oa_rounding`), nuclear14b 2 of 3 (a point from the tree, after the phase),
+transswitch0039r 1 of 3 (`nl_dive`). The pedigree_ex1058 solves end at 32.9-33.5 s and one
+sjup2 and one nd_netgen at 32.3 and 33.1 s (the overrun of section 192.13, not measured
+further here). Recorded reasons for the rest: pooling_sppc3tp and
+nd_netgen-3000-1-1-b-b-ns_7 (item 2 above), nuclear25a and crudeoil_li05 (item 3: the
+integer assignments, not the NLP; the retired lever above), transswitch0039r (1 of 3; with
+the process dive 6 of 9 against 1 of 9, section 192.13; its point comes at the budget edge).
