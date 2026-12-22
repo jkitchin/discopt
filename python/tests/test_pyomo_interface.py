@@ -253,6 +253,29 @@ def test_duals_are_the_sensitivity_of_the_objective(opt, row, sense, kind, load_
     assert m.dual[m.spare] == pytest.approx(0.0, abs=1e-5)
 
 
+def test_duals_of_mixed_linear_and_nonlinear_rows_keep_their_rows(opt):
+    """The ``.nl`` writer puts nonlinear rows first, whatever the declaration order."""
+
+    def solve(a, b):
+        m = pyo.ConcreteModel()
+        m.x = pyo.Var(bounds=(0, 10), initialize=1)
+        m.y = pyo.Var(bounds=(0, 10), initialize=1)
+        m.lin = pyo.Constraint(expr=m.x + 3 * m.y <= a)
+        m.nonlin = pyo.Constraint(expr=m.x**2 + m.y <= b)
+        m.o = pyo.Objective(expr=(m.x - 5) ** 2 + (m.y - 6) ** 2)
+        m.dual = pyo.Suffix(direction=pyo.Suffix.IMPORT)
+        opt.solve(m)
+        return m
+
+    h = 1e-2
+    m = solve(6.0, 4.0)
+    lin = (pyo.value(solve(6 + h, 4).o) - pyo.value(solve(6 - h, 4).o)) / (2 * h)
+    nonlin = (pyo.value(solve(6, 4 + h).o) - pyo.value(solve(6, 4 - h).o)) / (2 * h)
+    assert min(abs(lin), abs(nonlin), abs(lin - nonlin)) > 0.1
+    assert m.dual[m.lin] == pytest.approx(lin, abs=1e-2)
+    assert m.dual[m.nonlin] == pytest.approx(nonlin, abs=1e-2)
+
+
 def test_from_pyomo_matches_solver_plugin(opt):
     """`from_pyomo(m).solve()` must reach the same optimum as `SolverFactory('discopt')`
     on the same model (the issue #381 round-trip acceptance test)."""

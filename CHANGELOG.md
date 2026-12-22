@@ -221,6 +221,9 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Breaking for Pyomo users who read `dual` or `rc`: some signs change.** The Suffixes now
+  follow Pyomo's own convention. Values flip for `<=` and `==` rows of a minimize, and for
+  `>=` rows and reduced costs of a maximize. Remove any sign correction made for discopt.
 - **`pounce-solver>=0.24` (core dependency and the `pounce` extra; was `>=0.23`).**
   POUNCE 0.24.0 fixes wrong verdicts on its LP and QP routes:
   - infeasible models were reported unbounded (pounce#1410) or optimal, when presolve
