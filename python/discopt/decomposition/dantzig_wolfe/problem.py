@@ -501,7 +501,9 @@ def build_reformulation(
 def _check_constant_row(rows: RowModel, i: int) -> None:
     r = rows.rows[i]
     tol = 1e-9 * max(1.0, abs(r.rhs))
-    ok = (r.sense in ("<=", "==") and 0.0 <= r.rhs + tol) or (r.sense == ">=" and 0.0 >= r.rhs - tol)
+    ok = (r.sense in ("<=", "==") and 0.0 <= r.rhs + tol) or (
+        r.sense == ">=" and 0.0 >= r.rhs - tol
+    )
     if r.sense == "==":
         ok = abs(r.rhs) <= tol
     if not r.linear or not ok:

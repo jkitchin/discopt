@@ -395,6 +395,93 @@ class ElementCouplingGenerator:
         ]
 
 
+class DantzigWolfeGenerator:
+    """Coupling rows whose removal leaves blocks worth convexifying → Dantzig-Wolfe.
+
+    Uses the row-level detectors of the Dantzig-Wolfe route (without its hypergraph
+    partitioning, whose cost grows with the model) and proposes the best border with at
+    most a fifth of the rows. The candidate is always listed; :class:`RuleBasedPolicy`
+    recommends it only under ``DISCOPT_DW_AUTO=1``.
+    """
+
+    name = "dantzig-wolfe"
+    #: Larger models are not scanned here; ``solve(decomposition="dantzig_wolfe")`` does.
+    max_rows = 20_000
+    max_coupling_fraction = 0.2
+    min_score = 0.4
+
+    def applicable(self, report: StructureReport) -> bool:
+        return (
+            report.num_integer > 0
+            and not report.is_block_diagonal
+            and report.num_constraints <= self.max_rows
+        )
+
+    def generate(self, model, report: StructureReport) -> list[Candidate]:
+        import numpy as np
+
+        from discopt.decomposition.dantzig_wolfe.detect import (
+            detect_dw_structures,
+            evaluate,
+            rows_of_constraints,
+        )
+        from discopt.decomposition.dantzig_wolfe.problem import _components, read_rows
+        from discopt.decomposition.graph.element import ElementGraph
+        from discopt.decomposition.structure import _annotated_coupling
+
+        try:
+            rows = read_rows(model)
+        except NotImplementedError:
+            return []  # SOS, indicator or disjunctive constraints
+        if len(rows.rows) > self.max_rows:
+            return []
+        marked = _annotated_coupling(model)
+        if marked:
+            found = [evaluate(rows, rows_of_constraints(rows, marked), "annotated")]
+        else:
+            found = detect_dw_structures(rows, time_limit=2.0, partitioning=False)
+        found = [
+            s
+            for s in found
+            if s.num_blocks >= 2
+            and s.coupling_rows
+            and (marked or s.coupling_fraction <= self.max_coupling_fraction)
+            and s.score >= (0.0 if marked else self.min_score)
+            and all(rows.rows[i].linear for i in s.coupling_rows)
+        ]
+        if not found:
+            return []
+        best = found[0]
+        held = set(best.coupling_rows)
+        inner = [r.cols for i, r in enumerate(rows.rows) if i not in held and r.cols.size]
+        inner += [cols for _, _, cols in rows.nl_terms if cols.size]
+        label = _components(rows.n, inner)
+        bearing = {int(label[c[0]]) for c in inner}
+        blocks = [tuple(np.flatnonzero(label == b).tolist()) for b in sorted(bearing)]
+        graph = ElementGraph.from_model(model)
+        view = ElementView(
+            block_columns=tuple(blocks),
+            block_labels=tuple(tuple(graph.col_label(j) for j in blk) for blk in blocks),
+            coupling_density=best.coupling_fraction,
+        )
+        sources = sorted({rows.rows[i].source for i in best.coupling_rows})
+        return [
+            Candidate(
+                method=MethodKind.DANTZIG_WOLFE,
+                structure=detect_decomposition(model, coupling=sources),
+                provenance=f"{best.detector} rows as the border",
+                est_soundness=Soundness.PROVEN_EQUIVALENT,
+                notes=(
+                    f"{len(best.coupling_rows)} coupling row(s); {view.num_blocks} blocks "
+                    "convexified by column generation",
+                    "branch-price-and-cut; exact for linear coupling",
+                ),
+                element_view=view,
+                dw_structure=best,
+            )
+        ]
+
+
 #: Default generator cascade, cheap-first (design doc §5.1).
 DEFAULT_GENERATORS: tuple[CandidateGenerator, ...] = (
     MonolithicGenerator(),
@@ -405,6 +492,7 @@ DEFAULT_GENERATORS: tuple[CandidateGenerator, ...] = (
     ElementIndependentBlockGenerator(),
     ElementIntegerProjectionGenerator(),
     ElementCouplingGenerator(),
+    DantzigWolfeGenerator(),
 )
 """The cascade every advisor runs.
 
@@ -460,6 +548,7 @@ __all__ = [
     "DEFAULT_GENERATORS",
     "CandidateGenerator",
     "CouplingGenerator",
+    "DantzigWolfeGenerator",
     "ElementCouplingGenerator",
     "ElementIndependentBlockGenerator",
     "ElementIntegerProjectionGenerator",

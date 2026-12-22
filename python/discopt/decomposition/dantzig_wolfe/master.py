@@ -77,9 +77,7 @@ class RustLP:
 
     def set_basis(self, status, basic) -> bool:
         """Start from this basis; ``False`` when it does not fit."""
-        return bool(
-            self._lp.set_basis(np.asarray(status, np.int8), np.asarray(basic, np.int64))
-        )
+        return bool(self._lp.set_basis(np.asarray(status, np.int8), np.asarray(basic, np.int64)))
 
 
 class HighsLP:
@@ -137,7 +135,9 @@ class HighsLP:
         from discopt._optional_highs import run_highs
 
         h, ms = self._h, self._hs.HighsModelStatus
-        h.setOptionValue("time_limit", 1e9 if time_limit is None else float(time_limit) + h.getRunTime())
+        h.setOptionValue(
+            "time_limit", 1e9 if time_limit is None else float(time_limit) + h.getRunTime()
+        )
         run_highs(h)
         st = h.getModelStatus()
         if st == ms.kOptimal:
@@ -349,9 +349,7 @@ class RestrictedMaster:
             self.box = box
             warm = {k: v for k, v in warm.items() if k[0] != "b"}
         if keep is not None:
-            self.columns = [
-                p for p in self.columns if warm.get(("p", id(p)), 1) == 1 or keep(p)
-            ]
+            self.columns = [p for p in self.columns if warm.get(("p", id(p)), 1) == 1 or keep(p)]
         if extra:
             self.extra += list(extra)
             self.sense += [r.sense for r in extra]

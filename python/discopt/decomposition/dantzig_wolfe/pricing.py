@@ -146,7 +146,9 @@ class _Knapsack:
 
 def _integer_scale(vals: np.ndarray) -> int | None:
     for s in (1, 10, 100, 1000, 10000):
-        if np.all(np.abs(vals * s - np.round(vals * s)) <= 1e-9 * np.maximum(1.0, np.abs(vals * s))):
+        if np.all(
+            np.abs(vals * s - np.round(vals * s)) <= 1e-9 * np.maximum(1.0, np.abs(vals * s))
+        ):
             return s
     return None
 
@@ -826,8 +828,14 @@ def block_feasible(rows: RowModel, blk: Block, x: np.ndarray) -> bool:
 class Pricer:
     """Sends each request to the first oracle that supports it and checks the answer."""
 
-    def __init__(self, rows: RowModel, custom: Sequence[PricingOracle], *, knapsack: bool = True,
-                 engine: str = "auto") -> None:
+    def __init__(
+        self,
+        rows: RowModel,
+        custom: Sequence[PricingOracle],
+        *,
+        knapsack: bool = True,
+        engine: str = "auto",
+    ) -> None:
         self.rows = rows
         self.custom = list(custom)
         self.oracles: list[Any] = [
@@ -860,8 +868,10 @@ class Pricer:
         kept = []
         for x in res.points:
             x = np.asarray(x, dtype=np.float64)
-            if x.shape == (request.block.n,) and request.admits(x) and (
-                request.block.linear or fns.feasible(request.block, x)
+            if (
+                x.shape == (request.block.n,)
+                and request.admits(x)
+                and (request.block.linear or fns.feasible(request.block, x))
             ):
                 kept.append(x)
             elif o in self.custom:
@@ -883,8 +893,14 @@ class Pricer:
         """Withhold a bound that a known point contradicts (raise for a custom oracle)."""
         if res.bound is None:
             return
-        mag = 1.0 + abs(value) + float(np.abs(request.d) @ np.minimum(
-            np.maximum(np.abs(request.lb), np.abs(request.ub)), 1e6))
+        mag = (
+            1.0
+            + abs(value)
+            + float(
+                np.abs(request.d)
+                @ np.minimum(np.maximum(np.abs(request.lb), np.abs(request.ub)), 1e6)
+            )
+        )
         if res.bound <= value + 1e-6 * mag:
             return
         if any(c.name == res.oracle for c in self.custom):
@@ -894,7 +910,11 @@ class Pricer:
             )
         logger.warning(
             "pricing bound %.12g of class %d (%s) is above the value %.12g of a known "
-            "column; the bound is withheld", res.bound, request.cls, res.oracle, value,
+            "column; the bound is withheld",
+            res.bound,
+            request.cls,
+            res.oracle,
+            value,
         )
         res.bound = None
 

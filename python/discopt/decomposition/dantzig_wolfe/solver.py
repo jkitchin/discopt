@@ -31,7 +31,6 @@ from discopt.decomposition._linear import solution_dict
 from discopt.decomposition.dantzig_wolfe import bounds as bd
 from discopt.decomposition.dantzig_wolfe.branching import (
     Candidate,
-    Recovered,
     Restriction,
     candidates,
     partition_rows,
@@ -43,7 +42,6 @@ from discopt.decomposition.dantzig_wolfe.columns import (
     ComponentBounds,
     FeatureRow,
     LinearRow,
-    RankOneCut,
     respects,
 )
 from discopt.decomposition.dantzig_wolfe.config import DantzigWolfeConfig
@@ -211,7 +209,9 @@ class BranchPriceAndCut:
         if not math.isfinite(self.upper):
             return False
         gap = self.upper - bound
-        tol = max(self.cfg.abs_gap_tolerance, self.cfg.gap_tolerance * max(abs(self.upper), abs(bound)))
+        tol = max(
+            self.cfg.abs_gap_tolerance, self.cfg.gap_tolerance * max(abs(self.upper), abs(bound))
+        )
         return gap <= tol
 
     def _box(self, node: Node, g: int) -> tuple[np.ndarray, np.ndarray]:
@@ -387,8 +387,15 @@ class BranchPriceAndCut:
                     coupling=blk.coupling,
                 )
                 req = PricingRequest(
-                    g, some, self.ref.rows, blk.c, blk.lb, blk.ub, math.inf,
-                    time_limit=max(0.05, min(10.0, self.remaining())), max_columns=1,
+                    g,
+                    some,
+                    self.ref.rows,
+                    blk.c,
+                    blk.lb,
+                    blk.ub,
+                    math.inf,
+                    time_limit=max(0.05, min(10.0, self.remaining())),
+                    max_columns=1,
                 )
                 r = self.pricer.solve(req)
                 f = r.bound
@@ -447,9 +454,7 @@ class BranchPriceAndCut:
     def _improving(self, master: RestrictedMaster, sol: MasterSolution, cols, eps: float) -> list:
         out = []
         for p in cols:
-            v = (0.0 if sol.status == "infeasible" else p.cost) - float(
-                sol.y[: master.m0] @ p.a
-            )
+            v = (0.0 if sol.status == "infeasible" else p.cost) - float(sol.y[: master.m0] @ p.a)
             for k, r in enumerate(master.extra):
                 yk = sol.y[master.m0 + k]
                 if yk:
@@ -544,6 +549,7 @@ class BranchPriceAndCut:
             eps = 1e-7 * max(1.0, abs(sol.value))
             stab.start_round()
             new: list[Column] = []
+            improved = closed = False
             while True:  # one round, repeated while the stabilized point mis-prices
                 if self.remaining() <= 0:
                     return finish("stopped")
@@ -577,12 +583,23 @@ class BranchPriceAndCut:
                     if self._prunable(node_bound) and not dive:
                         return finish("pruned")
                     got = self._collect(res)
+                    # The tail of column generation: the master value is within a tenth of
+                    # the gap tolerance of the bound, so more columns cannot close more
+                    # than branching has to anyway.
+                    closed = not boxed and sol.value - node_bound <= 0.1 * cfg.gap_tolerance * max(
+                        1.0, abs(sol.value)
+                    )
+                    if closed:
+                        break
                     new = self._improving(master, sol, got, eps)
                     if cfg.stabilization == "bundle":
                         have = {id(p) for p in master.columns}
                         new += [p for p in got if p not in new and id(p) not in have]
                     if new or (L > -math.inf and self._tight(reqs, res)):
                         break
+                if closed:
+                    new = []
+                    break
                 if not at_out:
                     stab.adapt(self._subgradient(node, master, sep, reqs, res), y_out)
                 if new:
@@ -591,11 +608,6 @@ class BranchPriceAndCut:
                     break
                 self.stats.misprices += 1
                 stab.misprice(sep)
-                gap = sol.value - node_bound
-                if not boxed and gap <= 1e-9 * max(1.0, abs(sol.value)):
-                    break
-                if cfg.stabilization == "bundle" and not improved:
-                    stab.mispriced = max(stab.mispriced, 1)
             if new:
                 self._age(master, sol)
                 before = len(master.columns)
@@ -673,9 +685,7 @@ class BranchPriceAndCut:
         nb = master.b.size
         ns = self.ref.static_cols.size
         keep = np.r_[0:ns, ns + master.rows_total : ns + master.rows_total + len(master.columns)]
-        cls = np.array(
-            [-1] * ns + [-1 if p.ray else p.cls for p in master.columns], dtype=np.int64
-        )
+        cls = np.array([-1] * ns + [-1 if p.ray else p.cls for p in master.columns], dtype=np.int64)
         # A static column with finite bounds is not a constraint of the dual; leave it out.
         ok = np.ones(keep.size, dtype=bool)
         ok[:ns] = (master.static_ub >= INF) & (master.static_lb >= 0)
@@ -931,7 +941,12 @@ class BranchPriceAndCut:
                 self._record(node.branch, sol.value)
             logger.debug(
                 "node %d depth %d %s: %s bound %.10g upper %.10g",
-                self.stats.nodes, node.depth, node.text, st, node.bound, self.upper,
+                self.stats.nodes,
+                node.depth,
+                node.text,
+                st,
+                node.bound,
+                self.upper,
             )
             if st == "infeasible":
                 continue
@@ -1083,4 +1098,10 @@ def solve_dantzig_wolfe(
     return res
 
 
-__all__ = ["BranchPriceAndCut", "DantzigWolfeStats", "Node", "objective_step", "solve_dantzig_wolfe"]
+__all__ = [
+    "BranchPriceAndCut",
+    "DantzigWolfeStats",
+    "Node",
+    "objective_step",
+    "solve_dantzig_wolfe",
+]

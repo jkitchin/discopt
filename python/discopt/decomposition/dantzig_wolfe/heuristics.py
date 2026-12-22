@@ -26,7 +26,6 @@ import scipy.sparse as sp
 
 from discopt.decomposition.dantzig_wolfe.branching import recover
 from discopt.decomposition.dantzig_wolfe.columns import Column, FeatureRow, LinearRow
-from discopt.decomposition.dantzig_wolfe.problem import INF
 from discopt.solvers import SolveStatus
 
 if TYPE_CHECKING:
@@ -118,7 +117,11 @@ class Heuristics:
         lb = np.where(rows.integer, np.clip(fix, rows.lb, rows.ub), rows.lb)
         ub = np.where(rows.integer, lb, rows.ub)
         res = get_lp_solver()(
-            rows.c, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq,
+            rows.c,
+            A_ub=A_ub,
+            b_ub=b_ub,
+            A_eq=A_eq,
+            b_eq=b_eq,
             bounds=list(zip(lb.tolist(), ub.tolist())),
         )
         if res.status != SolveStatus.OPTIMAL or res.x is None:
@@ -134,7 +137,9 @@ class Heuristics:
             k = int(v.size)
             at = rows.integer[off : off + k]
             if at.any():
-                val = np.clip(np.round(x[off : off + k]), rows.lb[off : off + k], rows.ub[off : off + k])
+                val = np.clip(
+                    np.round(x[off : off + k]), rows.lb[off : off + k], rows.ub[off : off + k]
+                )
                 shape = v.shape or ()
                 v.lb = np.where(at, val, np.ravel(v.lb)).reshape(shape)
                 v.ub = np.where(at, val, np.ravel(v.ub)).reshape(shape)
@@ -142,7 +147,9 @@ class Heuristics:
         res = m.solve(time_limit=max(0.1, min(5.0, 0.1 * bpc.remaining())))
         if res.x is None:
             return None
-        return np.concatenate([np.ravel(res.x[v.name]) for v in rows.model._variables]).astype(float)
+        return np.concatenate([np.ravel(res.x[v.name]) for v in rows.model._variables]).astype(
+            float
+        )
 
     def _assemble(self, chosen: list[tuple[Column, int]], static: np.ndarray) -> np.ndarray | None:
         """Hand columns with multiplicities to the members of their classes."""
@@ -258,8 +265,16 @@ class Heuristics:
         chosen: list[tuple[Column, int]] = []
         first: Column | None = None
         cur = NodeType(
-            node.bound, 1, dict(node.box), node.static_lb, node.static_ub, node.pairs, node.rows,
-            list(master.columns), {}, {},
+            node.bound,
+            1,
+            dict(node.box),
+            node.static_lb,
+            node.static_ub,
+            node.pairs,
+            node.rows,
+            list(master.columns),
+            {},
+            {},
         )
         b, K = ref0.b.copy(), K0.copy()
         extra = {id(r): r.rhs for r in (*bpc.cuts, *node.rows)}
@@ -271,7 +286,8 @@ class Heuristics:
                 rec = recover(bpc.ref, master.columns, sol.lam, sol.static)
                 lam = sol.lam
                 live = [
-                    t for t in range(len(master.columns))
+                    t
+                    for t in range(len(master.columns))
                     if lam[t] > 1e-7 and not master.columns[t].ray
                 ]
                 if not live:
@@ -368,10 +384,7 @@ class Heuristics:
                     else FeatureRow(r.feature, r.sense, r.rhs - r.value(p), r.name)
                     for r in master.extra
                 ],
-                [
-                    q for q in master.columns
-                    if not np.any((q.a > b - p.a + 1e-6)[self._monotone])
-                ],
+                [q for q in master.columns if not np.any((q.a > b - p.a + 1e-6)[self._monotone])],
                 static_lb=cur.static_lb,
                 static_ub=cur.static_ub,
                 multiplicity=K1,

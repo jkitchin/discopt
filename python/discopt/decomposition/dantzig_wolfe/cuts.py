@@ -219,7 +219,9 @@ def separate_rank1(
             s = np.floor((two[:, [t]] + M[:, rest[t + 1 :]]) / 2.0 + 1e-9)
             v = w @ s - 1.0
             for q in np.flatnonzero(v > 0.02):
-                found.append((float(v[q]), (int(ia), int(rest[t]), int(rest[t + 1 + q])), (1, 1, 1), 2))
+                found.append(
+                    (float(v[q]), (int(ia), int(rest[t]), int(rest[t + 1 + q])), (1, 1, 1), 2)
+                )
     found.sort(key=lambda q: (-q[0], q[1]))
     grown = []
     for _, tri, _, _ in found[:20]:

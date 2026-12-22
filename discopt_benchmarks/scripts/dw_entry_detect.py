@@ -43,9 +43,7 @@ def advisor_row(model):
         row = dict(blocks=c.num_blocks, frac=frac, prov=c.provenance)
         if best is None or (row["blocks"] >= 2 and frac < best["frac"]):
             best = row
-    return dict(
-        nonlinear=rep.model_is_nonlinear, truncated=rep.coupling_scan_truncated, best=best
-    )
+    return dict(nonlinear=rep.model_is_nonlinear, truncated=rep.coupling_scan_truncated, best=best)
 
 
 def dw_row(model):
@@ -65,8 +63,11 @@ def _work(path, which, q):
     t0 = time.time()
     try:
         model = load(path)
-        out = dict(t_load=time.time() - t0, n=int(sum(v.size for v in model._variables)),
-                   m=len(model._constraints))
+        out = dict(
+            t_load=time.time() - t0,
+            n=int(sum(v.size for v in model._variables)),
+            m=len(model._constraints),
+        )
         for w in which:
             t = time.time()
             out[w] = advisor_row(model) if w == "advisor" else dw_row(model)
@@ -114,10 +115,15 @@ def main():
     rows = [json.loads(line) for line in open(a.out)]
     for w in which:
         done = [r for r in rows if w in r]
-        hit = [r for r in done if r[w]["best"] and r[w]["best"]["blocks"] >= 2
-               and r[w]["best"]["frac"] <= 0.2]
-        print(f"{w}: {len(rows)} instances, {len(done)} analyzed, {len(hit)} block-angular "
-              f"({100 * len(hit) / max(1, len(rows)):.1f}%)")
+        hit = [
+            r
+            for r in done
+            if r[w]["best"] and r[w]["best"]["blocks"] >= 2 and r[w]["best"]["frac"] <= 0.2
+        ]
+        print(
+            f"{w}: {len(rows)} instances, {len(done)} analyzed, {len(hit)} block-angular "
+            f"({100 * len(hit) / max(1, len(rows)):.1f}%)"
+        )
     print("executed comparisons:", n)
     sys.exit(0 if n else 1)
 

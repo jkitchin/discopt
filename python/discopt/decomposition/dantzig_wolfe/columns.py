@@ -52,9 +52,7 @@ class ComponentBounds:
         """1 when every bound holds, else 0."""
         if col.cls != self.cls or col.ray:
             return 0.0
-        ok = all(
-            col.x[j] >= v - 0.5 if s > 0 else col.x[j] <= v + 0.5 for j, s, v in self.bounds
-        )
+        ok = all(col.x[j] >= v - 0.5 if s > 0 else col.x[j] <= v + 0.5 for j, s, v in self.bounds)
         return 1.0 if ok else 0.0
 
 

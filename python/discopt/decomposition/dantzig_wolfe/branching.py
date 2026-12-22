@@ -188,8 +188,12 @@ def _original(ref: Reformulation, rec: Recovered) -> list[Candidate]:
                         "aggregate",
                         ("sum", g, j),
                         v - lo,
-                        Restriction(row=LinearRow({g: e}, zero, "<=", lo), text=f"S{g},{j}<={lo:g}"),
-                        Restriction(row=LinearRow({g: e}, zero, ">=", hi), text=f"S{g},{j}>={hi:g}"),
+                        Restriction(
+                            row=LinearRow({g: e}, zero, "<=", lo), text=f"S{g},{j}<={lo:g}"
+                        ),
+                        Restriction(
+                            row=LinearRow({g: e}, zero, ">=", hi), text=f"S{g},{j}>={hi:g}"
+                        ),
                     )
                 )
     return out

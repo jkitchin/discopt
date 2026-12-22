@@ -21193,6 +21193,7 @@ def solve_model(
     lagrangian_bound: bool = False,
     lagrangian_frequency: int = 1,
     lagrangian_method: str = "subgradient",
+    dantzig_wolfe_options: Any = None,
     initial_point: Optional[np.ndarray] = None,
     warm_start: Optional[dict] = None,
     skip_convex_check: bool = False,
@@ -23598,7 +23599,8 @@ def solve_model(
 
     # --- Benders / Lagrangian decomposition: opt-in, structure-exploiting ---
     if decomposition is not None:
-        _warn_abs_gap_ignored(f"decomposition={decomposition!r}", abs_gap_tolerance)
+        if decomposition != "dantzig_wolfe":  # it honours the option
+            _warn_abs_gap_ignored(f"decomposition={decomposition!r}", abs_gap_tolerance)
         if decomposition == "benders":
             from discopt.decomposition.benders import solve_benders
 
@@ -23625,6 +23627,23 @@ def solve_model(
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
                 method=lagrangian_method,
+            )
+        if decomposition == "dantzig_wolfe":
+            from discopt.decomposition.dantzig_wolfe import solve_dantzig_wolfe
+
+            _declare_route(
+                "dantzig_wolfe: discopt branch-price-and-cut (decomposition='dantzig_wolfe')"
+            )
+            _dw_defaults: dict[str, Any] = dict(
+                time_limit=time_limit, gap_tolerance=gap_tolerance, max_nodes=max_nodes
+            )
+            if abs_gap_tolerance is not None:
+                _dw_defaults["abs_gap_tolerance"] = abs_gap_tolerance
+            return solve_dantzig_wolfe(
+                model,
+                structure=decomposition_structure,
+                config=dantzig_wolfe_options,
+                **_dw_defaults,
             )
         if decomposition == "auto":
             # Consult the advisor, log its reasoning, and dispatch its
@@ -23661,7 +23680,7 @@ def solve_model(
         elif decomposition not in ("benders", "lagrangian"):
             raise ValueError(
                 f"Unknown decomposition={decomposition!r}; choose 'benders', "
-                "'lagrangian', or 'auto'."
+                "'lagrangian', 'dantzig_wolfe', or 'auto'."
             )
 
     # --- Deprecated compatibility route: OA is a MINLP solver strategy, not a GDP method. ---
@@ -24677,6 +24696,7 @@ def solve_model(
                     lagrangian_bound=lagrangian_bound,
                     lagrangian_frequency=lagrangian_frequency,
                     lagrangian_method=lagrangian_method,
+                    dantzig_wolfe_options=dantzig_wolfe_options,
                     initial_point=initial_point,
                     warm_start=warm_start,
                     skip_convex_check=skip_convex_check,
