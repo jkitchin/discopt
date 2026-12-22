@@ -322,8 +322,13 @@ class Explainer:
                 reason = "baseline (solve as written)"
             elif sv.aggregate <= 0.0:
                 reason = "does not beat the baseline here"
+            elif c.method is MethodKind.DANTZIG_WOLFE and not c.expected_to_pay:
+                reason = (
+                    "not picked automatically: its blocks are not copies of one knapsack "
+                    '(try decomposition="dantzig_wolfe")'
+                )
             elif c.method is MethodKind.DANTZIG_WOLFE and not dantzig_wolfe_auto_enabled():
-                reason = "not picked automatically (DISCOPT_DW_AUTO=1 allows it)"
+                reason = "turned off by DISCOPT_DW_AUTO=0"
             elif c.est_soundness is not Soundness.PROVEN_EQUIVALENT:
                 reason = f"feasible but {c.est_soundness.value}; ranked lower"
             else:

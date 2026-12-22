@@ -405,8 +405,10 @@ class DantzigWolfeGenerator:
     partitioning, whose cost grows with the model) and proposes the best border that is
     at most a fifth of the rows, or made of set-partitioning/packing/covering rows: those
     outnumber the block rows in the classical cases (assignment, cutting stock, routing),
-    where a block is one knapsack row. The candidate is always listed; :class:`RuleBasedPolicy`
-    recommends it only under ``DISCOPT_DW_AUTO=1``.
+    where a block is one knapsack row. A border whose blocks are copies of one
+    knapsack comes first and passes whatever its size: that is the case measured to pay
+    (:mod:`~discopt.decomposition.dantzig_wolfe.payoff`), and the only one
+    :class:`RuleBasedPolicy` recommends.
     """
 
     name = "dantzig-wolfe"
@@ -430,6 +432,7 @@ class DantzigWolfeGenerator:
             evaluate,
             rows_of_constraints,
         )
+        from discopt.decomposition.dantzig_wolfe.payoff import expected_to_pay
         from discopt.decomposition.dantzig_wolfe.problem import _components, read_rows
         from discopt.decomposition.graph.element import ElementGraph
         from discopt.decomposition.structure import _annotated_coupling
@@ -445,19 +448,26 @@ class DantzigWolfeGenerator:
             found = [evaluate(rows, rows_of_constraints(rows, marked), "annotated")]
         else:
             found = detect_dw_structures(rows, partitioning=False, effort=0.2)
-        found = [
-            s
-            for s in found
-            if s.num_blocks >= 2
-            and s.coupling_rows
-            and (
-                marked
-                or s.coupling_fraction <= self.max_coupling_fraction
-                or s.detector.startswith("set-")
-            )
-            and s.score >= (0.0 if marked else self.min_score)
-            and all(rows.rows[i].linear for i in s.coupling_rows)
-        ]
+        paying = next(
+            (s for s in found[:5] if s.num_blocks >= 2 and expected_to_pay(rows, s)), None
+        )
+        found = (
+            [paying]
+            if paying is not None
+            else [
+                s
+                for s in found
+                if s.num_blocks >= 2
+                and s.coupling_rows
+                and (
+                    marked
+                    or s.coupling_fraction <= self.max_coupling_fraction
+                    or s.detector.startswith("set-")
+                )
+                and s.score >= (0.0 if marked else self.min_score)
+                and all(rows.rows[i].linear for i in s.coupling_rows)
+            ]
+        )
         if not found:
             return []
         best = found[0]
@@ -484,9 +494,15 @@ class DantzigWolfeGenerator:
                     f"{len(best.coupling_rows)} coupling row(s); {view.num_blocks} blocks "
                     "convexified by column generation",
                     "branch-price-and-cut; exact for linear coupling",
+                )
+                + (
+                    ("the blocks are interchangeable copies with cheap pricing",)
+                    if paying is not None
+                    else ()
                 ),
                 element_view=view,
                 dw_structure=best,
+                expected_to_pay=paying is not None,
             )
         ]
 

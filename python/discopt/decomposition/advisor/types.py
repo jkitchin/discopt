@@ -146,6 +146,10 @@ class Candidate:
         The coupling *rows* of a Dantzig-Wolfe candidate
         (:class:`~discopt.decomposition.dantzig_wolfe.detect.DWStructure`), which can be
         part of an array-valued constraint; ``None`` for every other method.
+    expected_to_pay : bool
+        Whether measurements say this candidate beats the default solve. Only the
+        Dantzig-Wolfe generator sets it
+        (:func:`~discopt.decomposition.dantzig_wolfe.payoff.expected_to_pay`).
     """
 
     method: MethodKind
@@ -155,6 +159,7 @@ class Candidate:
     notes: tuple[str, ...] = field(default_factory=tuple)
     element_view: ElementView | None = None
     dw_structure: Any = None
+    expected_to_pay: bool = False
 
     @property
     def num_blocks(self) -> int:
