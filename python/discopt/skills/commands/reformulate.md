@@ -120,8 +120,13 @@ If no model is given, ask the user to paste their model code or provide a file p
     (`discopt.decomposition.dantzig_wolfe.routing`) in
     `dantzig_wolfe_options={"oracles": [oracle]}`. Its data must match the model exactly;
     tighter data gives a wrong bound that nothing can detect.
+  - Lot sizing (inventory balance plus setup binaries per product, a shared capacity):
+    supported, and priced by a dynamic program when the data are integers or short decimals,
+    but the default solve was still faster on the test set. Do not recommend it unmeasured.
+  - `m.solve(decomposition="auto")` picks this route by itself when all pieces are copies of
+    one knapsack (bin packing, cutting stock), where it was measured to win.
   - Compare with the default solve under the same `time_limit` before recommending it. On
-    small models and lot sizing the default is usually faster.
+    small models the default is usually faster.
 
 ### Redundant Constraints
 - Check for constraints implied by variable bounds

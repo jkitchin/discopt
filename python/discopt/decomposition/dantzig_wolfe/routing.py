@@ -23,7 +23,7 @@ import scipy.sparse as sp
 
 from discopt.decomposition.dantzig_wolfe.columns import Column, RankOneCut
 from discopt.decomposition.dantzig_wolfe.pricing import PricingRequest, PricingResult
-from discopt.decomposition.dantzig_wolfe.problem import Block
+from discopt.decomposition.dantzig_wolfe.problem import Block, Reformulation
 
 
 class RouteOracle:
@@ -132,6 +132,7 @@ class RouteOracle:
                 tail=tail,
                 head=head,
                 customer=customer,
+                near=None,
                 time=pick(self.time_columns),
                 load=pick(self.load_columns),
             )
@@ -189,7 +190,13 @@ class RouteOracle:
             for r, k in zip(f.rows, f.num):
                 num[cust[r]] += k
             cuts.append((num, f.den, -float(s), None if f.memory is None else sorted(f.memory)))
-        found, complete, _ = price_routes_py(
+        idle = np.where(request.block.lb > 0, request.block.lb, np.minimum(0.0, request.ub))
+        idle_ok = request.admits(idle)
+        # A route dearer than staying home neither improves nor lowers the bound.
+        cutoff = request.cutoff - request.improvement
+        cutoff = min(cutoff, 0.0) if idle_ok else cutoff
+        near = m["near"] or self._neighbours(request.block, arc)
+        found, low, _, near = price_routes_py(
             n,
             cost.ravel(),
             np.asarray(self.time, dtype=np.float64).ravel(),
@@ -205,21 +212,33 @@ class RouteOracle:
             time_limit_s=None if math.isinf(request.time_limit) else request.time_limit,
             required=sorted(required),
             together=[(cust[i], cust[j]) for i, j, both in request.pairs if both],
+            cutoff=cutoff,
+            near=near,
         )
+        if request.exact:
+            m["near"] = near
         points = [self._point(request.block, m, route) for _, route in found]
-        idle = np.where(request.block.lb > 0, request.block.lb, np.minimum(0.0, request.ub))
-        idle_ok = request.admits(idle)
         if idle_ok:
             points.append(idle)
         bound = None
-        if complete:
-            best = min([v for v, _ in found] + ([0.0] if idle_ok else []), default=math.inf)
+        if low is not None:
+            best = min(low, 0.0) if idle_ok else low
             if math.isfinite(best):
                 mag = float(np.sum(np.abs(c[np.isfinite(c)]), initial=0.0))
                 bound = best - 2.0**-50 * (n + len(cuts) + 2) * (mag + sum(q[2] for q in cuts))
             else:
                 bound = math.inf
         return PricingResult(points, bound, oracle=self.name)
+
+    def _neighbours(self, blk: Block, arc: np.ndarray, size: int = 8) -> list[list[int]]:
+        """Starting ng-route memories: the customers nearest each node, by arc cost."""
+        c = np.where(arc >= 0, blk.c[arc], np.inf)
+        c[:, 0] = np.inf
+        order = np.argsort(c, axis=1, kind="stable")[:, :size]
+        return [
+            [int(j) for j in row if np.isfinite(c[i, j]) and j != i] if i else []
+            for i, row in enumerate(order)
+        ]
 
     def _point(self, blk: Block, m: dict, route: list[int]) -> np.ndarray:
         x = np.where(blk.lb > 0, blk.lb, np.minimum(0.0, blk.ub))
@@ -246,6 +265,82 @@ class RouteOracle:
                 if cols[j] >= 0:
                     x[cols[j]] = at
         return x
+
+    # ── capacity cuts ─────────────────────────────────────────
+
+    def separate(self, ref: Reformulation, x: np.ndarray, limit: int) -> list[tuple]:
+        """Rounded capacity cuts: at least ``ceil(demand(S) / capacity)`` vehicles enter a
+        set ``S`` of customers (Laporte & Nobert 1983).
+
+        Every customer of ``S`` must be one that the coupling rows make some vehicle
+        visit, and every block one this oracle reads as a tour. The sets are grown
+        greedily from each customer by the flow they capture.
+        """
+        must = self._must_visit(ref)
+        if must.size < 2 or not np.any(self.demand > 0.0) or self.capacity >= 1e17:
+            return []
+        n = self.n
+        flow = np.zeros((n, n))
+        for flat in self.arcs:
+            on = (flat >= 0) & ~np.eye(n, dtype=bool)
+            flow[on] += x[flat[on]]
+        inside = flow[np.ix_(must, must)]
+        pair, dem = inside + inside.T, self.demand[must]
+        into = flow[:, must].sum(axis=0)
+        found: dict[frozenset[int], float] = {}
+        for seed in range(must.size):
+            chosen = np.zeros(must.size, dtype=bool)
+            chosen[seed] = True
+            gain, need, enter = pair[seed].copy(), float(dem[seed]), float(into[seed])
+            for _ in range(must.size - 1):
+                gain[chosen] = -np.inf
+                j = int(np.argmax(gain + 1e-9 * dem))
+                if gain[j] <= 1e-9:
+                    break  # nothing in the set's neighbourhood is left
+                enter += float(into[j]) - float(gain[j])
+                need += float(dem[j])
+                chosen[j] = True
+                gain += pair[j]
+                short = self._vehicles(need) - enter
+                if short > 1e-3:
+                    found[frozenset(np.flatnonzero(chosen).tolist())] = short
+        out = []
+        for s in sorted(found, key=lambda s: (-found[s], sorted(s)))[:limit]:
+            members = must[sorted(s)]
+            enters = np.ones((n, n), dtype=bool)
+            enters[:, np.setdiff1d(np.arange(n), members)] = False
+            enters[members] = False
+            coef = np.zeros(ref.rows.n)
+            for flat in self.arcs:
+                coef[flat[enters & (flat >= 0)]] = -1.0
+            out.append((coef, -float(self._vehicles(float(self.demand[members].sum()))), "rcc"))
+        return out
+
+    def _vehicles(self, demand: float) -> int:
+        """A lower bound on the vehicles that carry ``demand``."""
+        return math.ceil(demand / self.capacity - 1e-7)
+
+    def _must_visit(self, ref: Reformulation) -> np.ndarray:
+        """Customers some vehicle has to visit, by the coupling rows of ``ref``."""
+        maps = [self._map(cls.block, ref.rows.ub) for cls in ref.classes]
+        covered = {int(j) for cls in ref.classes for cols in cls.members for j in cols}
+        rows = ref.rows
+        live = (rows.ub > 0.0) | (rows.lb < 0.0)  # a column fixed at zero carries no flow
+        used = self.arcs[self.arcs >= 0]
+        used = used[live[used]]
+        if not maps or any(m is None for m in maps) or not covered.issuperset(used.tolist()):
+            return np.zeros(0, dtype=int)
+        fixed = np.diff(sp.csr_matrix(ref.A_static[:, live[ref.static_cols]]).indptr)
+        out = []
+        for r, v in maps[0]["customer"].items():  # type: ignore[index]
+            if (
+                ref.sense[r] in ("==", ">=")
+                and ref.b[r] >= 1.0
+                and fixed[r] == 0
+                and all(m["customer"].get(r) == v for m in maps if m is not None)
+            ):
+                out.append(v)
+        return np.unique(np.array(out, dtype=int))
 
     # ── limited-memory rank-1 cuts ────────────────────────────
 

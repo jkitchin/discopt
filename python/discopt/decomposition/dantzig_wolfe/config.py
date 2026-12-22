@@ -52,6 +52,9 @@ class DantzigWolfeConfig:
         (:class:`~discopt.decomposition.dantzig_wolfe.pricing.PricingOracle`).
     knapsack_oracle
         Price blocks that are integer knapsacks by dynamic programming.
+    lot_sizing_oracle
+        Price single-item lot-sizing blocks (inventory balance, setup binaries, any
+        capacities and bounds, integral data) by dynamic programming.
     heuristic_pricing, heuristic_gap, heuristic_time_limit
         Price with a loose gap and a time limit first; exact pricing runs only when
         that finds no improving column.
@@ -113,6 +116,7 @@ class DantzigWolfeConfig:
     pricing_engine: str = "auto"
     oracles: Sequence[Any] = ()
     knapsack_oracle: bool = True
+    lot_sizing_oracle: bool = True
     heuristic_pricing: bool = True
     heuristic_gap: float = 0.05
     heuristic_time_limit: float = 2.0

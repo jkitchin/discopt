@@ -418,9 +418,9 @@ class Heuristics:
             m = type(master)(
                 replace(bpc.ref, b=b - p.a),
                 [
-                    LinearRow(r.coef, r.static, r.sense, r.rhs - r.value(p), r.name)
+                    replace(r, rhs=r.rhs - r.value(p))
                     if isinstance(r, LinearRow)
-                    else FeatureRow(r.feature, r.sense, r.rhs - r.value(p), r.name)
+                    else replace(r, rhs=r.rhs - r.value(p))
                     for r in master.extra
                 ],
                 [q for q in master.columns if not np.any((q.a > b - p.a + 1e-6)[self._monotone])],

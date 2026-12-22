@@ -178,7 +178,9 @@ in the audit.
 
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
-<!-- live-solver-math-gates: 93 -->
+<!-- live-solver-math-gates: 92 -->
+
+_93 -> 92 (2026-12-22, #2793): `DISCOPT_DW_AUTO` graduated default ON behind a rule for when the route pays (its row)._
 
 _94 -> 93 (2026-12-22, #2795): `DISCOPT_MILP_ROOT_SEPA_CAP` is default ON again, in an adaptive form that keeps `enlight_hard`. `DISCOPT_LP_NOISE_ROW_RUN`, `DISCOPT_LP_DUAL_DSE_CARRY_ROWS`, `DISCOPT_MILP_RENS_BOTH_RATES`, `DISCOPT_EXACT_MILP_FULL_BUDGET` and `DISCOPT_MILP_ORBITOPE_ANY_ORDER` were added and graduated default ON in the same PR on their section 5 panels, so they never counted. Rows under "Rows added 2026-12-22 (#2795)"._
 
@@ -1908,7 +1910,7 @@ later scan does not mistake them for unclassified gates.
 
 | flag | what | evidence | state |
 |---|---|---|---|
-| `DISCOPT_DW_AUTO` (`decomposition/advisor/selection.py` `dantzig_wolfe_auto_enabled`, read in `RuleBasedPolicy._pick`) | Lets `solve(decomposition="auto")` recommend the Dantzig-Wolfe branch-price-and-cut route. The candidate is always listed, `decomposition="dantzig_wolfe"` always works, and a solve without `decomposition=` never reads the flag. Every bound is a safe Lagrangian bound whatever the flag says. | Panel 2026-12-22, all 74 `minlplib_nl` instances, `decomposition="auto"`, 8 s, both arms back to back (`dw_auto_panel.py`): 72 solved in both arms, 0 incorrect, every incumbent passes `verify_point`, the certified objectives agree. The other two end in the same Generalized Benders refusal in both arms. The flag changes the solve on 7. One certificate gained (ex1221), **one lost (cvxnonsep_psig40r: 0.8 s to certified without it, uncertified at the limit with it)**, total wall 200 -> 228 s. Sound, not helpful: it fails the second bar. What would change that: a cost model that proposes the route only where pricing is cheap. | **Kept as a documented opt-out.** |
+| `DISCOPT_DW_AUTO` (`decomposition/advisor/selection.py` `dantzig_wolfe_auto_enabled`, read in `RuleBasedPolicy._pick`) | Lets `solve(decomposition="auto")` recommend the Dantzig-Wolfe branch-price-and-cut route. The candidate is always listed, `decomposition="dantzig_wolfe"` always works, and a solve without `decomposition=` never reads the flag. Every bound is a safe Lagrangian bound whatever the flag says. | Panel 2026-12-22, all 74 `minlplib_nl` instances, `decomposition="auto"`, 8 s, both arms back to back (`dw_auto_panel.py`): 72 solved in both arms, 0 incorrect, every incumbent passes `verify_point`, the certified objectives agree. The other two end in the same Generalized Benders refusal in both arms. The flag changes the solve on 7. One certificate gained (ex1221), **one lost (cvxnonsep_psig40r: 0.8 s to certified without it, uncertified at the limit with it)**, total wall 200 -> 228 s. Sound, not helpful: it fails the second bar. What would change that: a cost model. **Added the same day** (`dantzig_wolfe/payoff.py`, `performance-plan.md` section 204.8): the flag now acts only when all blocks are copies of one knapsack. The rule fires on 0 of the 74 `minlplib_nl` instances and on 1 of 718 MINLPLib, MIPLIB and QPLIB models (`neos-3381206-awhea`, certified either way), so on the corpora nothing is lost. On 39 fresh bin packing and cutting stock models, 10 s: certified 27 -> 39, 0 lost, 0 contradictions, every incumbent passes `verify_point`. | **GRADUATED 2026-12-22** default ON; `=0` keeps the route out of `"auto"`. |
 
 ### Rows added 2026-12-22 (#2770: heuristics-first phase, undercover cover, rounding incumbent pool)
 

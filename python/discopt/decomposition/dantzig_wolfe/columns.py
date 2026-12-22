@@ -28,6 +28,8 @@ class Column:
     #: Consecutive rounds it priced out while nonbasic.
     age: int = 0
     key: bytes = b""
+    #: Position in the pool; -1 for a column that is not in one.
+    index: int = -1
 
 
 class Feature(Protocol):
@@ -85,8 +87,40 @@ class RankOneCut:
         return float(s // self.den)
 
 
+class _Cached:
+    """Coefficients of a master row on pool columns, each computed once.
+
+    A row is asked for the same columns in every round of every node. The array is
+    indexed by :attr:`Column.index`, so a row serves the columns of one pool.
+    """
+
+    memo: list[np.ndarray]
+
+    def value(self, col: Column) -> float:
+        """The column's coefficient."""
+        raise NotImplementedError
+
+    def values(self, cols: Sequence[Column]) -> np.ndarray:
+        """The coefficients of ``cols``."""
+        at = np.fromiter((c.index for c in cols), dtype=np.int64, count=len(cols))
+        if np.any(at < 0):
+            return np.array([self.value(c) for c in cols], dtype=np.float64)
+        got = self.memo[0]
+        top = int(at.max(initial=-1)) + 1
+        if top > got.size:
+            got = np.concatenate([got, np.full(max(top, 2 * got.size) - got.size, np.nan)])
+            self.memo[0] = got
+        for t in np.flatnonzero(np.isnan(got[at])).tolist():
+            got[at[t]] = self.value(cols[t])
+        return got[at]
+
+
+def _memo() -> list[np.ndarray]:
+    return [np.zeros(0)]
+
+
 @dataclass(eq=False)
-class LinearRow:
+class LinearRow(_Cached):
     """A row on the original variables added to the master (robust cut or branch).
 
     ``coef[g]`` holds block-local coefficients of class ``g``; for identical blocks they
@@ -98,6 +132,7 @@ class LinearRow:
     sense: str
     rhs: float
     name: str = ""
+    memo: list[np.ndarray] = field(default_factory=_memo, repr=False)
 
     def value(self, col: Column) -> float:
         """The column's coefficient."""
@@ -106,13 +141,14 @@ class LinearRow:
 
 
 @dataclass(eq=False)
-class FeatureRow:
+class FeatureRow(_Cached):
     """``sum_p phi(p) lambda_p <sense> rhs``."""
 
     feature: ComponentBounds | RankOneCut
     sense: str
     rhs: float
     name: str = ""
+    memo: list[np.ndarray] = field(default_factory=_memo, repr=False)
 
     def value(self, col: Column) -> float:
         """The column's coefficient."""
@@ -147,7 +183,7 @@ class ColumnPool:
             return hit, False
         a = np.asarray(blk.coupling @ x, dtype=np.float64).ravel()
         cost = float(blk.c @ x) if ray else self.cost_of(g, x)
-        col = Column(g, x, cost, a, ray, key=key[2])
+        col = Column(g, x, cost, a, ray, key=key[2], index=len(self.columns))
         self._seen[key] = col
         self.columns.append(col)
         return col, True

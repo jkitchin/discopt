@@ -32,14 +32,13 @@ _SOUNDNESS_RANK: dict[Soundness, int] = {
 
 
 def dantzig_wolfe_auto_enabled() -> bool:
-    """``DISCOPT_DW_AUTO``: may the advisor *recommend* Dantzig-Wolfe? Default OFF.
+    """``DISCOPT_DW_AUTO``: may ``decomposition="auto"`` pick Dantzig-Wolfe? Default ON.
 
-    The candidate is always listed and ``decomposition="dantzig_wolfe"`` always works; the
-    flag only governs what ``decomposition="auto"`` picks. It is off because no corpus panel
-    has compared the two yet (#2793); one that is cert-clean and not harmful would flip it.
-    Row in ``docs/dev/flag-retirement-audit.md``.
+    It is picked only for a candidate that is ``expected_to_pay`` (copies of one
+    knapsack). ``=0`` turns that off; the candidate is still listed, and
+    ``decomposition="dantzig_wolfe"`` always works.
     """
-    return os.environ.get("DISCOPT_DW_AUTO", "0") == "1"
+    return os.environ.get("DISCOPT_DW_AUTO", "1") != "0"
 
 
 # Candidates whose aggregate scores are within this band are treated as a tie and
@@ -83,7 +82,8 @@ class RuleBasedPolicy:
     Rules, in order:
 
     1. Discard vetoed candidates (score ``-inf``).
-       Dantzig-Wolfe is set aside unless ``DISCOPT_DW_AUTO=1``.
+       Dantzig-Wolfe is recommended when, and only when, its candidate is
+       ``expected_to_pay``: that rests on measurements, so it goes before the scores.
     2. The recommendation must *beat the no-decomposition baseline* (aggregate
        ``> 0``); otherwise recommend ``NONE``.
     3. Among candidates within a small score band of the best, prefer the one
@@ -110,13 +110,16 @@ class RuleBasedPolicy:
 
     def _pick(self, ordered: list[tuple[Candidate, ScoreVector]]) -> int:
         """Index of the recommended candidate in *ordered* (score-descending)."""
-        allow_dw = dantzig_wolfe_auto_enabled()
+        if dantzig_wolfe_auto_enabled():
+            for i, (c, sv) in enumerate(ordered):
+                if c.expected_to_pay and sv.aggregate != float("-inf"):
+                    return i
         # Non-baseline candidates that beat the monolith and are not vetoed.
         viable = [
             (i, c, sv)
             for i, (c, sv) in enumerate(ordered)
             if c.method is not MethodKind.NONE
-            and (c.method is not MethodKind.DANTZIG_WOLFE or allow_dw)
+            and c.method is not MethodKind.DANTZIG_WOLFE
             and sv.aggregate > 0.0
             and sv.aggregate != float("-inf")
         ]

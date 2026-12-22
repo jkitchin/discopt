@@ -52,9 +52,9 @@ def test_labelling_matches_enumeration():
         num = [0, 1, 1, 1, 0, 0]
         cuts = [(num, 2, float(r.uniform(0, 8)), None)] if r.random() < 0.6 else []
         args = (n, cost.ravel(), time.ravel(), dem, 12.0, op, cl, conflicts, cuts)
-        routes, complete, _ = price_routes_py(*args)
+        routes, bound, _, _ = price_routes_py(*args)
         want = _brute(n, cost, time, dem, 12.0, op, cl, conflicts, cuts)
-        assert complete
+        assert bound == pytest.approx(want, abs=1e-8)
         got = min((c for c, _ in routes), default=np.inf)
         assert got == pytest.approx(want, abs=1e-8)
         checked += 1
@@ -65,10 +65,10 @@ def test_a_label_limit_gives_no_proof():
     n = 9
     cost = -np.ones(n * n)
     zero, wide = np.zeros(n), np.full(n, 1e9)
-    _, complete, _ = price_routes_py(
+    _, bound, _, _ = price_routes_py(
         n, cost, np.ones(n * n), zero, 1.0, zero, wide, [], [], max_labels=20
     )
-    assert not complete
+    assert bound is None
 
 
 @pytest.mark.parametrize("windows", [False, True], ids=["cvrp", "vrptw"])
@@ -89,7 +89,12 @@ def test_rank_one_cuts_raise_the_root_bound_and_keep_the_optimum(memory):
     for cuts in (False, True):
         m, oracle = routing(5, n=12, K=4)
         res = solve_dantzig_wolfe(
-            m, time_limit=60, oracles=[oracle], rank1_cuts=cuts, rank1_memory=memory
+            m,
+            time_limit=60,
+            oracles=[oracle],
+            cuts=False,  # capacity cuts alone close this gap
+            rank1_cuts=cuts,
+            rank1_memory=memory,
         )
         out[cuts] = res, res.solver_stats["dantzig_wolfe"]
     (plain, s0), (cut, s1) = out[False], out[True]
@@ -152,3 +157,87 @@ def test_limited_memory_cuts_without_aggregation():
         m, time_limit=60, oracles=[oracle], rank1_cuts=True, aggregate_identical=False
     )
     assert res.gap_certified and res.objective == pytest.approx(568.0)
+
+
+def _feasible_points(m, oracle, rng, count):
+    """Random feasible tours of the capacitated model as flat points of its arc columns."""
+    K, n, _ = oracle.arcs.shape
+    size = sum(int(v.size) for v in m._variables)
+    out = []
+    while len(out) < count:
+        order = rng.permutation(np.arange(1, n)).tolist()
+        routes = [[] for _ in range(K)]
+        for j in order:
+            fits = [
+                r for r in routes if sum(oracle.demand[r]) + oracle.demand[j] <= oracle.capacity
+            ]
+            if not fits:
+                break
+            fits[int(rng.integers(len(fits)))].append(j)
+        else:
+            x = np.zeros(size)
+            for k, r in enumerate(routes):
+                for i, j in zip([0, *r], [*r, 0]):
+                    if i != j:
+                        x[oracle.arcs[k, i, j]] = 1.0
+            out.append(x)
+    return out
+
+
+def test_capacity_cuts_hold_at_every_feasible_point():
+    """Cuts separated at random fractional points never cut off a feasible one."""
+    rng = np.random.default_rng(3)
+    cuts = 0
+    for seed in range(4):
+        m, oracle = routing(seed, n=9, K=4)
+        ref = build_reformulation(read_rows(m), np.arange(8))
+        pts = _feasible_points(m, oracle, rng, 60)
+        for _ in range(15):
+            # A mixture of feasible points, blurred so that sets are entered too rarely.
+            x = sum(w * p for w, p in zip(rng.dirichlet(np.ones(6)), rng.permutation(pts)[:6]))
+            got = oracle.separate(ref, x * rng.uniform(0.5, 1.0), 20)
+            for coef, rhs, _ in got:
+                assert all(float(coef @ p) <= rhs + 1e-9 for p in pts)
+            cuts += len(got)
+    assert cuts > 100
+
+
+def test_capacity_cuts_raise_the_root_bound_and_keep_the_optimum():
+    out = {}
+    for on in (False, True):
+        m, oracle = routing(5, n=12, K=4)
+        res = solve_dantzig_wolfe(m, time_limit=60, oracles=[oracle], cuts=on)
+        out[on] = res, res.solver_stats["dantzig_wolfe"]
+    (plain, s0), (cut, s1) = out[False], out[True]
+    assert plain.gap_certified and cut.gap_certified
+    assert cut.objective == pytest.approx(plain.objective, abs=1e-6)
+    assert s1["oracle_cuts"] > 0
+    assert s1["root_bound"] > s0["root_bound"] + 1e-6
+
+
+def test_capacity_cuts_need_rows_that_force_the_visits():
+    """With ``<= 1`` visits a set may be skipped, so no number of vehicles must enter it."""
+    m, oracle = routing(1, n=7)
+    ref = build_reformulation(read_rows(m), np.arange(6))
+    x = np.zeros(ref.rows.n)
+    x[oracle.arcs[0, [1, 2], [2, 1]]] = 1.0  # a tour that no vehicle enters
+    assert oracle.separate(ref, x, 5)
+    ref.sense = ["<=" for _ in ref.sense]
+    assert oracle.separate(ref, x, 5) == []
+
+
+def test_a_cutoff_stops_with_a_bound_and_no_route():
+    """The relaxation may prove "nothing below the cutoff" without an elementary route."""
+    rng = np.random.default_rng(5)
+    n = 14
+    cost = rng.uniform(1, 10, (n, n)) - rng.uniform(0, 9, n)
+    dem = rng.integers(1, 4, n).astype(float)
+    args = (n, cost.ravel(), np.zeros(n * n), dem, 9.0, np.zeros(n), np.full(n, 1e9), [], [])
+    routes, bound, _, _ = price_routes_py(*args)
+    best = routes[0][0]
+    assert bound == pytest.approx(best)
+    none, low, _, near = price_routes_py(*args, cutoff=best - 1.0)
+    assert none == [] and best - 1.0 - 1e-9 <= low <= best + 1e-9
+    assert len(near) == n
+    some, low, _, _ = price_routes_py(*args, cutoff=best + 1.0)
+    assert some and low <= best + 1e-9 and all(c < best + 1.0 for c, _ in some)

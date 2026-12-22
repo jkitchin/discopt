@@ -87,3 +87,35 @@ def test_scalar_lp_rows_never_reach_affine_of(monkeypatch):
     # Each body is ``lhs - rhs`` in its sense; check the values directly.
     assert np.allclose(g, [1.0 + 4.0 - 0.5 - 4.0, -1.0 - (-(-1.0) + 0.5), 1.0 - 0.5 - 0.5])
     assert ev.evaluate_objective(pt) == pytest.approx(3.0 + 2.0 - 2.0)
+
+
+def test_element_rows_agree_with_affine_of_and_skip_it(monkeypatch):
+    """#2793: rows over ``x[i, j]`` and ``sum(x[i, :])`` take the one-walk path too."""
+    import discopt._relax.affine_array as AA
+    from discopt._affine_evaluator import AffineEvaluator
+
+    m = dm.Model("elements")
+    y = m.continuous("y", shape=(3, 4), lb=-1, ub=1)
+    z = m.continuous("z", shape=(5,), lb=0, ub=1)
+    exprs = [
+        2.0 * y[1, 2] - z[-1] / 4.0 + 1.0,
+        dm.sum(y[1, :]) - 3.0 * z[0],
+        dm.sum(y) + dm.sum(z[1:4]) - 2.0 * dm.sum(y[:, -2]),
+        dm.sum([y[0, 0], 2.0 * z[1], z[1]]),
+    ]
+    n = 17
+    for e in exprs:
+        cols, vals, b = scalar_linear_of(e, m._flat_var_offset, n, elements=True)
+        got = np.zeros(n)
+        got[cols] = vals
+        aff = affine_of(e, m._flat_var_offset, n)
+        assert np.allclose(got, aff.M.toarray().ravel(), rtol=1e-15, atol=0)
+        assert b == float(aff.b[0])
+        m.subject_to(e <= 1.0)
+    for e in (y[1, :], dm.sum(y, axis=0), y[0, 0] * z[0], dm.sum(y[1, :] * z[0])):
+        assert scalar_linear_of(e, m._flat_var_offset, n, elements=True) is None
+    m.minimize(dm.sum(y))
+    calls = []
+    real = AA.affine_of
+    monkeypatch.setattr(AA, "affine_of", lambda *a, **k: calls.append(1) or real(*a, **k))
+    assert AffineEvaluator.try_build(m) is not None and calls == []

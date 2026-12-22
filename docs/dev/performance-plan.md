@@ -27869,7 +27869,7 @@ of the standard deviation between repetitions. 144 solves, 0 contradictions betw
   P-n16-k8 (450) and X-n101-k25 cut to 21 nodes (7308). On the two it leaves open the bound is
   far tighter, e.g. A-n32-k5 (first 16) 472 against 323 for the default solve and 317.5 for SCIP.
 - On the 14 instances both certify in both repetitions it is slower: median 0.63 s against 0.44 s.
-- It is behind on lot sizing: pricing is a MILP per product and round.
+- It is behind on lot sizing: pricing is a MILP per product and round (204.7).
 - These are small members of each family. Solomon and Uchoa instances were cut to their first
   15 and first 16 to 21 nodes; full-size ones are out of reach (elementary labelling only).
 - GCG was not run: only plain SCIP was available.
@@ -27880,7 +27880,7 @@ All 74 in-repo `minlplib_nl` instances with `decomposition="auto"`, 8 s, both ar
 72 solved in both arms (two end in the same Generalized Benders refusal in both). 0 incorrect,
 all incumbents pass `verify_point`, no objective drift. The solve differs on 7: ex1221 gains a
 certificate, **cvxnonsep_psig40r loses one** (0.8 s to certified without the flag). Total wall
-200 -> 228 s. Sound but not helpful, so the flag stays off as a documented opt-out.
+200 -> 228 s. Sound but not helpful, so the flag stayed off until 204.8.
 
 ### 204.5 A wrong certificate in the native MILP engine
 
@@ -27900,10 +27900,75 @@ second, a row costs 4.5-18 us (41 MIPLIB instances) and an entry 0.35-1.04 us (1
 limits are about 10 s each. Counting exposed a quadratic start in the partitioner: `ns1952667`
 24 s to 1.6 s, `irp` 28 s to 5 s (single runs, four at a time).
 
-### 204.7 What is left
+### 204.7 Routing and lot sizing
 
-Dynamic ng-route relaxation and bucket graphs for routing at scale, cheaper lot-sizing pricing
-(a dynamic program instead of a MILP), and a cost model for the advisor.
+Superseding 204.3 for the Dantzig-Wolfe arm. What changed: routes are priced over a dynamic
+ng-route relaxation from both ends, `RouteOracle` separates rounded capacity cuts, lot-sizing
+blocks are priced by a dynamic program, and reading array-valued rows no longer walks the
+expression once per element (54 of 65 s on R101 with 50 customers).
+
+Same command, 15 s, two repetitions, idle machine, 96 solves, 0 contradictions between arms:
+
+| family | default certified | median s | dw certified before | dw certified now | median s |
+|---|---:|---:|---:|---:|---:|
+| binpack | 6/8 | 0.37 | 8/8 | 8/8 | 0.34 |
+| cutstock | 6/8 | 0.17 | 8/8 | 8/8 | 0.29 |
+| cvrp | 0/8 | - | 4/8 | 8/8 | 1.32 |
+| gap | 8/8 | 0.28 | 8/8 | 8/8 | 0.41 |
+| lotsize | 8/8 | 0.69 | 2/8 | 6/8 | 2.90 |
+| vrptw | 6/8 | 0.95 | 8/8 | 8/8 | 0.74 |
+| all | 34/48 | 0.36 | 38/48 | 46/48 | 0.66 |
+
+Larger routing models, single runs, all optima equal to the published ones:
+
+| instance | before | now |
+|---|---|---|
+| A-n32-k5 | no solution, bound 741 at 30 s | 784 in 11.3 s |
+| B-n31-k5 | root unfinished at 30 s | 672 in 4.8 s |
+| R101, 50 customers | open at 35 s | 1044.0 in 16-21 s |
+| R101, 25 customers | 8.8 s | 2.5 s |
+| RC101, 25 customers | 16.9 s | 9.7 s |
+
+The capacity cuts carry the CVRP result: the root bound of A-n32-k5 goes from 759 to 784, the
+optimum, where rank-1 cuts alone reach 776. X-n101-k25 cut to 40 customers stays open: 11780
+against 11704 (0.65%) at 45 s.
+
+**Falsified: flow-cover cuts for lot sizing.** Hypothesis: the root gap comes from setup times
+the capacity row ignores, so flow-cover cuts on it close most of the gap. They closed 5 to 28% and
+gave no reliable speedup. The code was dropped. Lot sizing remains slower than the default solve.
+
+### 204.8 When does it pay? The advisor's rule
+
+158 models with a candidate border (126 from the 718 MINLPLib, MIPLIB and QPLIB models
+scanned, 32 classical), default against Dantzig-Wolfe, 10 s, three at a time, plus 18 larger
+packing and assignment models at 15 s. Certificates, by what prices the blocks:
+
+| blocks | models | both | gained | lost |
+|---|---:|---:|---:|---:|
+| nonlinear | 109 | 17 | 0 | 35 |
+| linear, priced by a MILP | 16 | 0 | 0 | 2 |
+| lot sizing | 8 | 3 | 0 | 5 |
+| knapsacks, all different | 14 | 14 | 0 | 0 |
+| knapsacks in identical copies | 29 | 19 | 10 | 0 |
+
+The rest are open in both arms, but for two nonlinear ones that hit the process cap. No two
+certified optima disagree. The working hypothesis, "it pays when pricing is
+combinatorial", is half wrong: lot sizing and different knapsacks have cheap pricing and gain
+nothing. What pays is symmetry plus cheap pricing.
+
+The first rule, copies of any number of knapsacks, was tried on 40 fresh models: 3 certificates
+gained and **2 lost**, both with two bin sizes at different costs, where 300 nodes did not move
+the root bound (116 against 120). The rule was narrowed to one kind of block and tried on 39
+other fresh models (13 small, 13 bin packing, 13 cutting stock; 10 s): certified 27 -> 39, 0
+lost, 0 contradictions, every incumbent passes `verify_point`. In the library scan it fires on one
+model, `neos-3381206-awhea` (2.8 s to 0.6 s), and costs 0.7 s over all 718. On the 74 in-repo
+instances the flag changes no recommendation, so the loss in 204.4 is gone. `DISCOPT_DW_AUTO` is
+therefore default ON. It only matters under `decomposition="auto"`.
+
+### 204.9 What is left
+
+Bucket graphs for routes with many customers, stronger branching when the blocks are of several
+kinds, a tighter capacity row for lot sizing, and an advisor that reads rows added in bulk.
 
 ## 205. #2792: the refactorization clock over MINLPLib, and two lost certificates (2026-12-22)
 
