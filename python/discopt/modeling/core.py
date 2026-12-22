@@ -7175,6 +7175,103 @@ def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
         cd[name] = np.array([float(np.asarray(cd[k]).reshape(())) for k in keys], dtype=float)
 
 
+#: Wall seconds :func:`_judge_contradiction` may spend repairing the point.
+_CONTRADICTION_REPAIR_S = 2.0
+
+
+def _judge_contradiction(model: "Model", result: "SolveResult", x: dict, crosses, declared):
+    """Does the verified point ``x`` refute what ``result`` proved? ``(verdict, x, obj)``.
+
+    ``verify_point`` accepts a row up to ~1e-6 out, so a point it accepts can lie
+    past a CORRECT bound, or satisfy a model that is exactly infeasible (#2538: a
+    violation of 1e-12). Only a point feasible to float noise is evidence against an
+    exact proof, so the point is first moved onto its rows and box
+    (:func:`~discopt.validation.feasibility.repair_point`) and judged there:
+
+    * ``"refuted"``: feasible to float noise and ``crosses(obj)`` still holds.
+    * ``"tolerance"``: the contradiction is the row allowance. Either the repaired
+      point no longer crosses, or the claim is ``infeasible`` and no repair exists,
+      which is what a correct proof predicts.
+    * ``"unresolved"``: neither could be shown. A correct bound predicts that the
+      repair succeeds and stops crossing, so a failed repair supports neither side.
+
+    ``x`` and ``obj`` come back moved only on ``"refuted"``. ``declared`` is the
+    ``(evaluator, variables, logic)`` snapshot of the declared model, or ``None`` to
+    read ``model`` as it stands.
+    """
+    import logging as _logging
+    import time as _time
+
+    from discopt._relax.model_utils import flat_values
+    from discopt.validation import feasibility as _fz
+
+    try:
+        if declared is None:
+            from discopt._affine_evaluator import post_solve_evaluator
+
+            ev, variables = post_solve_evaluator(model), _fz.declared_variables(model)
+            logic = _fz.DeclaredLogic(model) if _fz.has_declared_logic(model) else None
+        else:
+            ev, variables, logic = declared
+        view = _fz._DeclaredModelView(model, variables)
+        flat = flat_values([x[v.name] for v in variables])
+        lb = np.concatenate([np.ravel(np.asarray(v.lb, dtype=np.float64)) for v in variables])
+        ub = np.concatenate([np.ravel(np.asarray(v.ub, dtype=np.float64)) for v in variables])
+        pt = np.clip(_fz.snap_integers(view, flat), lb, ub)
+        rows_ev = logic.realised_evaluator(view, pt, ev) if logic else ev
+        excess, _where, _n = _fz.absolute_feasibility_excess(
+            model, pt, evaluator=rows_ev, variables=variables
+        )
+        if excess > 0.0:
+            deadline = _time.perf_counter() + _CONTRADICTION_REPAIR_S
+            rep = _fz.repair_point(
+                model, pt, evaluator=rows_ev, variables=variables, deadline=deadline
+            )
+            settled = rep.x is not None and rep.excess_after <= 0.0
+            if not settled or np.any(rep.x < lb) or np.any(rep.x > ub):
+                ran_out = _time.perf_counter() >= deadline or not math.isfinite(rep.excess_before)
+                if result.status == "infeasible" and not ran_out:
+                    return "tolerance", x, None
+                return "unresolved", x, None
+            pt = rep.x
+        verdict = _fz.verify_point(
+            model, pt, with_objective=True, evaluator=ev, variables=variables, logic=logic
+        )
+    except Exception as exc:  # the judge failed: say so, and vouch for neither side
+        _logging.getLogger("discopt.solver").warning(
+            "a verified point contradicting the result could not be judged (%s: %s)",
+            type(exc).__name__,
+            exc,
+        )
+        return "unresolved", x, None
+    if not verdict.ok or verdict.objective is None:
+        return "unresolved", x, None
+    if not crosses(float(verdict.objective)):
+        return "tolerance", x, None
+    moved, off = {}, 0
+    for v in variables:
+        moved[v.name] = pt[off : off + int(v.size)].reshape(np.shape(x[v.name]))
+        off += int(v.size)
+    return "refuted", moved, float(verdict.objective)
+
+
+def _withdraw_contradicted_proof(result: "SolveResult", verdict: str) -> None:
+    """Drop every claim ``result`` proved, keeping its limit status if it has one."""
+    if result.status in ("optimal", "infeasible"):
+        result.status = "feasible"  # the caller installs the verified point
+    result._set_bound(None, valid=False)
+    result.gap = None
+    result.gap_certified = False
+    result.root_bound = None
+    result.root_gap = None
+    result.infeasibility_certificate = None
+    # Multipliers of the proof and of the point being replaced.
+    result.constraint_duals = None
+    result.bound_duals_lower = None
+    result.bound_duals_upper = None
+    result.solver_stats = {**(result.solver_stats or {}), f"certificate/{verdict}_by_point": 1.0}
+
+
 def _adopt_verified_incumbent(
     model: "Model",
     result: "SolveResult",
@@ -7185,20 +7282,25 @@ def _adopt_verified_incumbent(
     what: str,
     issue: str,
     adopted_log: str,
+    declared: Optional[tuple] = None,
 ) -> bool:
     """Install a verified feasible point ``(obj, x)`` found outside the route on
     ``result`` when it improves on the route's incumbent (#1440, reused by #2471).
 
-    Refuses, loudly, a point that contradicts the result: a status of
-    ``"infeasible"``, a proved bound it crosses, or a certified optimum it improves
-    on when there is no proved bound to check it against. One of the two is then
-    unsound and nothing here can tell which, so the route's result stands (§3). A
-    point that improves on a certified optimum without crossing its bound is
+    A point can contradict the result: a status of ``"infeasible"``, a proved bound
+    it crosses, or a certified optimum it improves on with no proved bound to check
+    it against. :func:`_judge_contradiction` then decides. A contradiction that is
+    only the verifier's row tolerance leaves the result unchanged. Otherwise the
+    proof is refuted, or cannot be told from a wrong one, and a certificate may not
+    outlive that (CLAUDE.md §1): the bound and certificate are withdrawn, loudly, and
+    the point is installed as an uncertified incumbent.
+
+    A point that improves on a certified optimum without crossing its bound is
     within the certified gap and is installed (#2490). The point is judged by the
     model's objective evaluated at ``x``, not by ``obj``, whenever that evaluates;
-    a certified result refuses a point it cannot evaluate. The status is never
-    upgraded and ``gap_certified`` never set; ``gap`` moves with the (bound,
-    objective) pair (#1386). Returns whether the point was installed.
+    a certified result refuses a point it cannot evaluate. ``gap_certified`` is
+    never set; ``gap`` moves with the (bound, objective) pair (#1386). Returns
+    whether the point was installed. ``declared`` is passed to the judge.
     """
     import logging as _logging
 
@@ -7236,49 +7338,60 @@ def _adopt_verified_incumbent(
     if _ci_cur is not None and _ci_cand >= _ci_cur:
         # Nothing to buy: the route already found this point or better.
         return False
-    if result.status == "infeasible":
-        _ci_log.error(
-            "%s %.12g — this solve returned status='infeasible', so one of the two is "
-            "unsound. Keeping the default path's result unchanged. Please report this "
-            "against %s with the model.",
-            what,
-            float(obj),
-            issue,
-        )
-        return False
     _ci_bound_ok = result.bound is not None and result.bound_valid
-    if result.gap_certified and not _ci_bound_ok:
-        # A certificate with no proved bound to check the point against: the point
-        # improves on what was certified optimal and nothing here can say which of
-        # the two is wrong.
-        _ci_log.error(
-            "%s %.12g — it improves on the CERTIFIED optimum %.12g this solve reported, "
-            "so one of the two is unsound. Keeping the default path's result unchanged. "
-            "Please report this against %s with the model.",
-            what,
-            float(obj),
-            float(result.objective) if result.objective is not None else float("nan"),
-            issue,
-        )
-        return False
     # A certified optimum is optimal to within its gap tolerance, not exactly: a
     # verified point may improve on it by up to that gap without contradicting it
     # (measured: a convex MIQCP certified at -0.999999997963 with the bound below
     # it, the heuristics-first point at -0.999999998362, 4e-10 better, was discarded
     # with an ERROR). What a sound certificate rules out is a point past the proved
     # bound, checked here for certified and uncertified results alike.
-    if _ci_bound_ok and _s * float(result.bound) - _ci_cand > _ci_inv_tol_fn(
-        _s * float(result.bound), _ci_cand
-    ):
+    _ci_ref: Optional[float] = None
+    if result.status == "infeasible":
+        _ci_claim = "this solve returned status='infeasible'"
+    elif _ci_bound_ok:
+        _ci_ref = _s * float(result.bound)
+        _ci_claim = f"it crosses the dual bound {float(result.bound):.12g} this solve proved"
+    elif result.gap_certified and _ci_cur is not None:
+        _ci_ref = _ci_cur
+        _ci_claim = f"it improves on the CERTIFIED optimum {float(result.objective):.12g}"
+    else:
+        _ci_claim = ""
+
+    def _ci_crosses(value: float) -> bool:
+        if _ci_ref is None:
+            return True  # any feasible point contradicts ``infeasible``
+        return _ci_ref - _s * value > _ci_inv_tol_fn(_ci_ref, _s * value)
+
+    if _ci_claim and _ci_crosses(float(obj)):
+        verdict, x, moved_obj = _judge_contradiction(model, result, x, _ci_crosses, declared)
+        if verdict == "tolerance":
+            _ci_log.warning(
+                "%s %.12g: %s, but only within the feasibility tolerance, which does not "
+                "contradict the proof. Keeping the result unchanged (%s).",
+                what,
+                float(obj),
+                _ci_claim,
+                issue,
+            )
+            return False
+        if moved_obj is not None:
+            obj = moved_obj
         _ci_log.error(
-            "%s %.12g — it crosses the dual bound %.12g this solve proved, so one of the "
-            "two is unsound. Keeping the default path's result unchanged. Please report "
-            "this against %s with the model.",
-            what,
+            "%s: a verified feasible point with objective %.12g contradicts this solve: %s. "
+            "%s Withdrawing the certificate and bound, and reporting the point uncertified. "
+            "Please report this against %s with the model.",
+            adopted_log,
             float(obj),
-            float(result.bound),
+            _ci_claim,
+            "The point is feasible to rounding, so the proof is wrong."
+            if verdict == "refuted"
+            else "Which of the two is wrong could not be settled.",
             issue,
         )
+        _withdraw_contradicted_proof(result, verdict)
+    elif result.gap_certified and not _ci_bound_ok:
+        # Better than a certified optimum by no more than rounding, and no bound to
+        # re-judge the gap with: nothing to buy.
         return False
     result.objective = float(obj)
     result.x = dict(x)
@@ -13481,6 +13594,11 @@ class Model:
         # certificate either way: ``gap_certified`` is never set here, and the status
         # is never upgraded -- a recovered incumbent turns "time limit, nothing found"
         # into "time limit, here is a feasible point", which is exactly what it is.
+        _declared_snap = (
+            None
+            if _verify_snap is None or _verify_snap_vars is None
+            else (_verify_snap[0], _verify_snap_vars, _verify_snap_logic)
+        )
         if _ck_declined_incumbent is not None:
             _ci_obj, _ci_x = _ck_declined_incumbent
             _adopt_verified_incumbent(
@@ -13492,6 +13610,7 @@ class Model:
                 what="convex kernel: DISCARDING the declined attempt's verified incumbent",
                 issue="#1440",
                 adopted_log="convex kernel: adopted the declined attempt's verified incumbent",
+                declared=_declared_snap,
             )
 
         # --- Adopt the early primal seed over no incumbent or a worse one (#2471) #
@@ -13527,6 +13646,7 @@ class Model:
                 what="early primal: DISCARDING the verified seed",
                 issue="#2471",
                 adopted_log="early primal: adopted the verified seed",
+                declared=_declared_snap,
             ):
                 _ep_mod.STATS["result_adopted"] += 1
                 _ep_led = _ep_mod._heuristic_ledger.current()
@@ -13562,6 +13682,7 @@ class Model:
                         what="GP fast path: DISCARDING its verified point",
                         issue="#2589",
                         adopted_log="GP fast path: adopted its verified point",
+                        declared=_declared_snap,
                     )
 
         # --- Adopt a DECLINED convex-kernel attempt's dual bound (#1422) ------ #
@@ -13679,6 +13800,7 @@ class Model:
                     what=f"#2469 {_pre_issue}: DISCARDING the verified point",
                     issue="#2469",
                     adopted_log=f"#2469 {_pre_issue}: adopted the verified point",
+                    declared=_declared_snap,
                 ):
                     _tag = (
                         f"heuristics-first {_pre_name}"
@@ -13703,6 +13825,7 @@ class Model:
                     what="caller's initial point: DISCARDING the verified point",
                     issue="initial point",
                     adopted_log="caller's initial point: adopted the verified point",
+                    declared=_declared_snap,
                 ):
                     result.algorithm_route = (
                         f"{result.algorithm_route or 'unknown'} [verified initial point]"
@@ -13937,6 +14060,9 @@ class Model:
             # #1678 (b): withdrawn because it rested on the default box, with its
             # own warning naming the variables.
             or bool((result.solver_stats or {}).get("certificate/default_box_withheld"))
+            # A verified point contradicted the bound; logged at ERROR when withdrawn.
+            or bool((result.solver_stats or {}).get("certificate/refuted_by_point"))
+            or bool((result.solver_stats or {}).get("certificate/unresolved_by_point"))
         )
         if isinstance(result, SolveResult) and result.bound is None and result.status == "error":
             # #1507: the envelope/epigraph advice below describes a relaxation that

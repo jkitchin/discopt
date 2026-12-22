@@ -12,6 +12,12 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A certificate no longer survives a feasible point that refutes it.** When a verified
+  point crossed the proved bound, or the result said `infeasible`, the contradiction was
+  logged and the certificate kept. The certificate and bound are now withdrawn and the
+  point is reported uncertified (`solver_stats["certificate/refuted_by_point"]`, or
+  `unresolved_by_point` when the two cannot be told apart). A point that contradicts the
+  proof only through the row tolerance still leaves it alone.
 - **A convex certificate no longer rests on a slope that is only rounding noise.** On
   `sqrt((70*x)**2 + (168*x)**2) <= 182*x`, true with equality for every `x >= 0`, the row's
   computed slope is `3e-14` and the multiplier `2e13`; their product passed for a
