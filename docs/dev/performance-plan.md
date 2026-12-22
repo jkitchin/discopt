@@ -27573,7 +27573,16 @@ the bar holds on `main` without the branch.
   the DSE weights `main` already carries, and the search's next solve from that basis
   reuses it on an exact basis-matrix match instead of factorizing. Panel R / R+carry / H:
   0 incorrect of 342, certified 101 OFF vs 102 ON, wall ON/OFF 0.993 (79 rows, CI
-  0.953-1.035). With the dive reset on (202.3): 0.984 (CI 0.923-1.048), 102 vs 103.
+  0.953-1.035). With the dive reset on (below): 0.984 (CI 0.923-1.048), 102 vs 103.
+  Review on #2801: stored node bases kept their factor alive (up to `NODE_BASIS_CAP` =
+  4,096 factorizations), which HiGHS never does; they now drop it
+  (`Basis::without_lu`). Re-measured, R / R with the carry off, 228 solves: 0 incorrect,
+  wall ON/OFF 1.022 (91 rows, CI 0.991-1.056), certified 100 vs 101 (one order of
+  mik-250-20-75-5). The carry hits per warm start with carried weights fell from
+  0.48-0.91 to 0.29-0.77 on six instances (deterministic, `max_nodes` 3000), and
+  refactorizations per node fell with them (mik-250-20-75-5 0.60 -> 0.36): a carried
+  factor brings its update count and reaches the refactorization limit sooner. Neutral;
+  it stays ON as HiGHS's own behaviour (section 5 bar 2 reason a).
 - **The strong-branching iterate restore was not ported.** On `main` a probe's start
   basis already carries its DSE weights, so the restore's weight half never fired (0
   restores in its own test), and its factorization half is what the carry does.

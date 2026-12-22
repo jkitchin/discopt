@@ -745,8 +745,11 @@ const FEASTOL_SEPA: f64 = 1e-6;
 /// are computed as before. Graduated 2026-12-22 on MIPLIB-38 (3 row orders x 38, Rust
 /// engine, 20 s, 0 incorrect): wall ON/OFF 0.993 (bootstrap 95% CI 0.953-1.035, 79
 /// timed rows), certified 102 vs 101; an earlier run with the dive reliability reset on
-/// read 0.984 (CI 0.923-1.048), 103 vs 102. Cert-clean and not harmful, and HiGHS's own
-/// behaviour (section 5 bar 2 reason (a)).
+/// read 0.984 (CI 0.923-1.048), 103 vs 102. Since the search's stored node bases drop
+/// the factor (`Basis::without_lu`, HiGHS stores the basis only), re-measured: 0
+/// incorrect of 228, wall ON/OFF 1.022 (CI 0.991-1.056, 91 timed rows), certified 100
+/// vs 101 (one mik-250-20-75-5 order). Neutral, and HiGHS's own behaviour (section 5
+/// bar 2 reason (a)).
 pub(super) fn search_lu_carry_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
