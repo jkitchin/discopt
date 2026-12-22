@@ -128,6 +128,16 @@ impl SparseCols {
         }
     }
 
+    /// Append the columns of `more` (same row space) after the existing ones, whose
+    /// storage is not touched.
+    pub fn append(&mut self, more: &SparseCols) {
+        let base = self.row_idx.len();
+        self.col_ptr
+            .extend(more.col_ptr[1..].iter().map(|p| p + base));
+        self.row_idx.extend_from_slice(&more.row_idx);
+        self.vals.extend_from_slice(&more.vals);
+    }
+
     /// Number of columns.
     #[inline]
     pub fn ncols(&self) -> usize {

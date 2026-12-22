@@ -318,10 +318,14 @@ def test_concurrent_dive_declines_without_threads(monkeypatch):
     assert solver._start_concurrent_lp_dive(_model(), 20.0, time.perf_counter()) is None
 
 
-def test_persistent_lp_is_used_only_by_the_dive():
+def test_persistent_lp_is_used_only_where_its_verdict_proves_nothing():
     """``PersistentLp``'s ``infeasible`` skips the exact Farkas check, so it may steer a
     heuristic but never fathom a node or certify a model. A new user must take its
-    verdicts from another entry, or give this one a certificate first."""
+    verdicts from another entry, or give this one a certificate first.
+
+    The Dantzig-Wolfe master does the latter: its ``infeasible`` only supplies a ray, and a
+    node is closed when the safe Lagrangian bound at that ray is positive
+    (``test_2793_dantzig_wolfe.py::test_a_false_infeasible_master_certifies_nothing``)."""
     pkg = pathlib.Path(LD.__file__).resolve().parent
     files = [p for p in pkg.rglob("*.py") if "__pycache__" not in p.parts]
     users = set()
@@ -335,7 +339,7 @@ def test_persistent_lp_is_used_only_by_the_dive():
             if any(isinstance(n, str) and n == "PersistentLp" for n in names):
                 users.add(path.relative_to(pkg).as_posix())
     assert len(files) > 100
-    assert users == {"_lp_dive.py"}, users
+    assert users == {"_lp_dive.py", "decomposition/dantzig_wolfe/master.py"}, users
     crates = pkg.parents[1] / "crates"
     rs = [p for p in crates.rglob("*.rs") if "target" not in p.parts]
     if rs:  # a source checkout

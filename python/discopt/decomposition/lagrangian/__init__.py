@@ -7,7 +7,8 @@ maximized by a subgradient method or a cutting-plane (bundle-style) method, and
 a Lagrangian heuristic recovers a feasible primal incumbent.
 
 v1 targets linear (mixed-integer) models; the recovered ``bound`` is a rigorous
-lower bound. Dantzig-Wolfe / column generation / branch-and-price are planned.
+lower bound. The primal counterpart, column generation with branching and cuts, is
+:mod:`discopt.decomposition.dantzig_wolfe`.
 """
 
 from __future__ import annotations
