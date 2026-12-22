@@ -66,8 +66,6 @@ from discopt.modeling.core import (
     VarType,
 )
 
-_TOL = 1e-12
-
 # An affine form over the log-variables: (coeff_by_offset, constant).
 Affine = tuple[dict[int, float], float]
 
@@ -128,7 +126,10 @@ def _split_signed_monomials(
         if mono is None:
             return None
         coeff = mono.coeff * scale
-        if abs(coeff) <= _TOL:
+        # Only an exact zero is no term. A small coefficient says nothing about the
+        # term's size: ``9e-13 * x**1.5 * y**1.7`` is 9 at ``x = y = 1e4``, and without it
+        # the log-space optimum violated the row, so a solvable model returned ``error``.
+        if coeff == 0.0:
             continue
         if coeff > 0:
             plus.append(Monomial(coeff, mono.exponents))
@@ -628,7 +629,7 @@ def _affine_expr(affine: Affine, y) -> Expression:
     expr: Expression = Constant(np.asarray(const, dtype=np.float64))
     for off in sorted(coeffs):
         c = coeffs[off]
-        if abs(c) > _TOL:
+        if c != 0.0:
             expr = expr + c * y[off]
     return expr
 
