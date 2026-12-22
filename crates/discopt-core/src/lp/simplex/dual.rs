@@ -911,12 +911,12 @@ impl DseCarry {
 
     /// As [`Self::store`], with the weights optional and the solve's final
     /// factorization (`SimplexOptions::dual_lu_carry`) alongside; `None` when there
-    /// is neither.
+    /// is neither. The factorization is taken over, not copied: the solve is returning.
     pub(super) fn store_opt(
         sp: &SparseCols,
         basis: &[usize],
         gamma: Option<&[f64]>,
-        lu: Option<(&FeralLU, usize)>,
+        lu: Option<(FeralLU, usize)>,
     ) -> Option<std::sync::Arc<DseWeights>> {
         (gamma.is_some() || lu.is_some()).then(|| Self::store_with(sp, basis, gamma, lu))
     }
@@ -925,7 +925,7 @@ impl DseCarry {
         sp: &SparseCols,
         basis: &[usize],
         gamma: Option<&[f64]>,
-        lu: Option<(&FeralLU, usize)>,
+        lu: Option<(FeralLU, usize)>,
     ) -> std::sync::Arc<DseWeights> {
         let sig = Self::sign(sp, basis.len(), basis);
         let mut w: Vec<(usize, f64, u64)> = match gamma {
@@ -941,7 +941,7 @@ impl DseCarry {
         let lu = lu.map(|(lu, updates)| crate::lp::basis::CarriedLu {
             basis: basis.to_vec(),
             bmat: basis_matrix_bits(sp, basis),
-            lu: lu.clone(),
+            lu,
             updates,
         });
         std::sync::Arc::new(DseWeights {
@@ -988,8 +988,9 @@ impl DseCarry {
 /// used to cost one per row; on a row permutation of edgecross20-040 that was 263 starts
 /// of 4,600 BTRANs in 28 s. HiGHS recomputes them all. The weights are the ones a
 /// recomputation gives, up to the drift of their updates; they rank leaving rows and
-/// decide nothing else. Default ON (panel: performance-plan section 204); `=0` carries
-/// weights only between identical matrices. Garbage is refused.
+/// decide nothing else. Applies from [`DSE_CARRY_ROWS_MIN`] rows. Default ON (panel:
+/// performance-plan section 204); `=0` carries weights only between identical matrices.
+/// Garbage is refused.
 pub(crate) fn dual_dse_carry_rows_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_DSE_CARRY_ROWS") {
@@ -1002,6 +1003,19 @@ pub(crate) fn dual_dse_carry_rows_enabled() -> bool {
     })
 }
 
+/// The rows an LP needs before its weights are carried across a change of rows
+/// ([`dual_dse_carry_rows_enabled`]). Computing them afresh costs one BTRAN per row: 0.15 s
+/// at 5,000 rows, a millisecond or two at 300, where there is little to save and HiGHS's
+/// way is kept. Carried weights equal recomputed ones up to rounding, but they break the
+/// ties of a degenerate LP differently: `enlight_hard` (300 rows) certified in 33 of 40
+/// runs with the carry and 37 without. performance-plan section 204.
+const DSE_CARRY_ROWS_MIN: usize = 500;
+
+/// Whether an LP of `m` rows keeps its weights across a change of rows.
+fn dual_dse_carry_rows(m: usize) -> bool {
+    m >= DSE_CARRY_ROWS_MIN && dual_dse_carry_rows_enabled()
+}
+
 /// The weights of a basis whose rows were deleted together with their basic slacks, under
 /// the new column numbers ([`dual_dse_carry_rows_enabled`]; `None` when it is off).
 pub(crate) fn dse_after_row_deletion(
@@ -1009,7 +1023,7 @@ pub(crate) fn dse_after_row_deletion(
     map: impl Fn(usize) -> Option<usize>,
 ) -> Option<std::sync::Arc<DseWeights>> {
     let w = basis.dse.as_ref()?;
-    dual_dse_carry_rows_enabled().then(|| w.remap(map))
+    dual_dse_carry_rows(basis.basic_vars.len()).then(|| w.remap(map))
 }
 
 /// The basis matrix of `basis` on `sp`, entry for entry: per basic column (in slot
@@ -3543,7 +3557,7 @@ impl<'a> PreparedDual<'a> {
                 DseCarry::load(Some(c), &sig, &basis, &mut gamma)
             });
             carried = missing.is_some_and(|slots| {
-                (slots.is_empty() || dual_dse_carry_rows_enabled())
+                (slots.is_empty() || dual_dse_carry_rows(m))
                     && exact_dse_weights_at(
                         &mut lu,
                         m,
@@ -3938,7 +3952,12 @@ impl<'a> PreparedDual<'a> {
                                                 &basis,
                                                 (use_dse && opts.dual_dse_carry)
                                                     .then_some(&gamma[..]),
-                                                opts.dual_lu_carry.then_some((&lu, updates)),
+                                                opts.dual_lu_carry.then(|| {
+                                                    (
+                                                        std::mem::replace(&mut lu, FeralLU::new()),
+                                                        updates,
+                                                    )
+                                                }),
                                             );
                                             return Some(DseCarry::attach(
                                                 carry_out,
@@ -3973,7 +3992,9 @@ impl<'a> PreparedDual<'a> {
                                     sp,
                                     &basis,
                                     (use_dse && opts.dual_dse_carry).then_some(&gamma[..]),
-                                    opts.dual_lu_carry.then_some((&lu, updates)),
+                                    opts.dual_lu_carry.then(|| {
+                                        (std::mem::replace(&mut lu, FeralLU::new()), updates)
+                                    }),
                                 );
                                 return Some(DseCarry::attach(
                                     carry_out,
@@ -9562,6 +9583,15 @@ mod tests {
             DseCarry::load(Some(&carry), &sig, &b3, &mut g),
             Some(vec![2])
         );
+
+        // A small LP recomputes its weights when its rows change.
+        if dual_dse_carry_rows_enabled() {
+            assert!(!dual_dse_carry_rows(DSE_CARRY_ROWS_MIN - 1));
+            assert!(dual_dse_carry_rows(DSE_CARRY_ROWS_MIN));
+        }
+        let mut small = Basis::from_basic(b3.len() + 3, b3.clone());
+        small.dse = Some(DseCarry::store(&sp3, &b3, &w3));
+        assert!(dse_after_row_deletion(&small, Some).is_none());
     }
 
     /// The carry is a property of the start basis alone: the same warm start with its

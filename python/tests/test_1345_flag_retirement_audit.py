@@ -424,6 +424,8 @@ RUST_EXPECTED = {
     "DISCOPT_LP_DUAL_STALL_BAIL": ("rust_parse_table", "off"),  # "" | "0" | .. => Ok(0)
     "DISCOPT_LP_KAPPA_RECOVERY": ("rust_parse_table", "off"),  # "" | "0" | .. => Ok(None)
     "DISCOPT_LP_REFAC_INTERVAL": ("rust_parse_table", "selector"),  # is_empty() -> Ok(48)
+    "DISCOPT_LP_NOISE_ROW_RUN": ("rust_match", "selector"),  # Err(_) => 16
+    "DISCOPT_MILP_ROOT_SEPA_CAP": ("rust_match", "selector"),  # Err(_) => Enum::Variant
 }
 
 
@@ -444,6 +446,22 @@ def test_the_rust_scan_classifies_every_shape_on_the_live_tree(rust_sites):
 #: (snippet, form, polarity). Independent of the live tree, so retiring the last flag
 #: of a shape cannot silently take that shape's coverage with it.
 RUST_SNIPPETS = [
+    (
+        'fn f() -> usize { match std::env::var("DISCOPT_X") { Err(_) => 16, Ok(v) => p(v), } }',
+        "rust_match",
+        "selector",
+    ),
+    (
+        'fn f() -> M { match std::env::var("DISCOPT_X") { Err(_) => M::Auto, Ok(v) => p(v), } }',
+        "rust_match",
+        "selector",
+    ),
+    # A default-OFF gate spelled as a variant must not pass as a selector.
+    (
+        'fn f() -> M { match std::env::var("DISCOPT_X") { Err(_) => M::Off, Ok(v) => p(v), } }',
+        "rust_match",
+        "unknown:match-err-arm-not-literal",
+    ),
     (
         'fn f() -> bool { std::env::var("DISCOPT_X").map(|v| v != "0").unwrap_or(true) }',
         "rust_unwrap_or",

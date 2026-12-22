@@ -27777,17 +27777,32 @@ Where does the time go, and which certificates can be reached?
 
 ### 204.1 Result
 
-| | issue baseline | now |
-|---|---|---|
-| Rust certified | 34/44 | **40/44** |
-| HiGHS certified | 42/44 | 43/44 |
-| wall geomean Rust/HiGHS, both certified | 1.49 (16) | **1.198** (19) |
+| | issue baseline | this branch before merging #2700 | merged tree, final code |
+|---|---|---|---|
+| Rust certified | 34/44 | 40/44 | **36/44** |
+| HiGHS certified | 42/44 | 43/44 | 43/44 |
+| wall geomean Rust/HiGHS, both certified | 1.49 (16) | 1.198 (19) | **1.269** (17) |
 
-0 wrong answers. Reached at 30 s in both repetitions: edgecross20-040 (28.4 and 29.4 s, no
-margin), maxcsp-geo50-20-d4-75-36 (18.3, 18.8), graphpart_3pm-0344-0344 (24.2, 29.1). **Not
-reached: edgecross10-050 (bound 216-276 of 276) and tls5 (bound 5.3-6.1 of 10.3), 0 of 2 each.**
-The chimera_mis pair is faster than HiGHS (0.49, 0.33); the worst ratio is
-graphpart_2pm-0077-0777 (2.55, 3.4 s against 1.3 s).
+0 wrong answers against `minlplib.solu` (44 Rust solves of the last column). Two more
+two-repetition runs of the merged tree, before the size limit of the weight carry below, read
+36/44 with 1.185 (16) and 39/44 with 1.217 (18), so one run's certified count moves by 3 and
+its geomean by about 0.05. The host was 10-15 % slower for both solvers in the merged runs.
+
+The issue's target (every instance HiGHS certifies, geomean at or below about 1.2) is
+**not met**:
+
+| target | Rust certified, last run | all merged runs |
+|---|---|---|
+| maxcsp-geo50-20-d4-75-36 | 2/2 (21.2, 29.1 s) | 5/6 |
+| edgecross20-040 | 0/2 (bound 51 of 57) | 3/6, all at 27.8-30.0 s |
+| graphpart_3pm-0344-0344 | 0/2 (bound 50, optimum 48) | 1/6 |
+| edgecross10-050 | 0/2 (bound 226 of 276) | 0/6 |
+| tls5 | 0/2 (bound 4.2 of 10.3) | 0/6 |
+
+maxcsp takes 16-20 s alone or through the harness by itself; the 26-30 s of the full runs is
+not explained beyond load. #2700's factorization carry changes paths on this class both ways;
+turned off, the harness read 34 certified of 43 Rust solves, so it is not what separates the
+columns.
 
 ### 204.2 What was found
 
@@ -27823,9 +27838,20 @@ Path-changing, each with an opt-out:
   dive must now fix enough of the branching columns too: native 27 -> 9.2 s, 31 -> 1 nodes.
 - **`DISCOPT_LP_DUAL_DSE_CARRY_ROWS`**: steepest-edge weights survive added and dropped cut rows
   whose slacks are basic. 257 -> 2 exact-weight starts on an edgecross20-040 permutation, about
-  0.15 s each at 5,000 rows; pivots per second +9 to +30 % on edgecross20-040, about +7 % on
-  edgecross10-050. On the 36 native solves of the class outside the targets (originals and one
-  permutation) certified 32 -> 33 of 36 and wall 0.86 over the first 29 both-certified pairs.
+  0.15 s each at 5,000 rows. On 36 native solves of the class certified 29 -> 30, wall 0.86 over
+  the 29 both-certified pairs. **From 500 rows only.** Without a limit `enlight_hard` (300 rows)
+  certified 17 = 17 of 20 orderings before the merge and **16 against 20** after it, with 1.5-2
+  times the nodes. The carried weights are right (at the root they match recomputed ones to
+  1e-6); they break the ties of a very degenerate LP differently. Rounding them to single
+  precision helped in part (17 of 20). A limit of 1,000 rows was 8 % slower on 33 graph and tls4
+  solves of 390-1,335 rows (29 against 30 certified). 500 was chosen on these data; with it
+  `enlight_hard` certifies 20 of 20.
+
+When merging with #2700 the solve's final factorization was copied onto the returned basis; it is
+now moved (same nodes and LP iterations on 5 instances, about 6 % less wall).
+
+With all six flags off and before the merge, nodes, objective and bound equal the old engine's on
+7 models under node limits; LP iterations differ by 31 and 16 on two of them.
 
 ### 204.3 Orbitopes in any column order
 
@@ -27852,32 +27878,29 @@ orders of each model, with both detectors.
 | panel, `=0` vs default | result |
 |---|---|
 | 12 symmetric models of the class, 2 permutations each, 28 s native | certified 18 -> **21** of 24; clique-20 28+ -> 1.6-1.7 s twice, clique-30 28+ -> 20.6 s; node counts identical on the 18 both certify |
-| MIPLIB-38, 3 orderings, 20 s | 0 problems in 228 checks, certified 99 = 99, nodes 16,350 = 16,350 on the 33 always-certified rows; fired on p0201, b-ball and neos-3118745-obra |
+| MIPLIB-38, 3 orderings, 20 s | 0 problems in 228 checks, certified 100 = 100, nodes 16,350 = 16,350 on the 33 always-certified rows; fired on p0201, b-ball and neos-3118745-obra |
 
 The panel's own bar (a net gain on MIPLIB) and its 2e median (0.019 -> 0.025 over 5 open rows, on
-one of which the flag acts) do not pass; it graduates as neutral there and helpful on its class.
+one of which the flag acts) do not pass; it is neutral there and graduates on the class it is
+for.
 
-### 204.4 Section 5 panels of the other five, toggled together
+### 204.4 Section 5 panels
 
-- **MIPLIB-38**, 3 orderings, 20 s (228 checks): 0 problems, no instance lost or gained in every
-  repetition, certified 99 = 99 counting coin-flip rows (96 -> 95 without them), 0 dual losses,
-  no incumbent lost, wall geomean 1.006 over 97 both-certified solves. The median primal gap over
-  7 open rows is worse (1e-9 -> 0.016).
-- **`enlight_hard`** lost one ordering of three and needed more nodes in all three. Attributed
-  over 8 orderings to the weight carry (8/8 without it, 7/8 with it), then over **20 orderings:
-  17 = 17 certified, wall geomean 9.8 -> 10.1 s, nodes 429 -> 864**. So it costs nodes but neither
-  certificates nor, beyond 3 %, time. Keeping exact weights in the root loop only was tried and
-  rejected: the nodes come back, and so do the 113 exact starts that the change removes
-  (edgecross20-040 then misses 28 s).
-- **In-repo corpus** (all six flags, 74 `.nl`, 20 s): 0 wrong bounds, 143 incumbent checks,
-  certified 59 -> 58. The one lost, `tspn10`, sits at the limit: over 3 interleaved repetitions at
-  40 s both arms certify, 22.9, 21.0, 24.8 s with the flags off and 22.1, 22.9, 21.2 on.
+- **MIPLIB-38, all six flags together, merged tree and final code**, 3 orderings, 20 s (228
+  checks): 0 problems, certified 100 = 100, 0 dual losses, no incumbent lost, median primal gap
+  over 5 open rows 0.027 -> 0.014, nodes on the 33 always-certified rows 13,660 -> 14,347. The
+  panel's own 2b (15 % fewer nodes or 2 more solved) does not pass: neutral here, and the class
+  is where the gain is.
+- **In-repo corpus** (all six flags, 74 `.nl`, 20 s, before the merge): 0 wrong bounds, 143
+  incumbent checks, certified 59 -> 58. The one lost, `tspn10`, sits at the limit: over 3
+  interleaved repetitions at 40 s both arms certify, 22.9, 21.0, 24.8 s with the flags off and
+  22.1, 22.9, 21.2 on.
 
 ### 204.5 What is left
 
 On row and column permutations at 28 s the Rust engine certifies tls5 in 0 of 3, edgecross20-040
 in 0 of 3 and edgecross10-050 in at most 1 of 3, where one-thread HiGHS certifies edgecross20-040
-and edgecross10-050 in 4 of 4 orderings (11-24 s) and tls5 in 2 of 4. So the edgecross20-040
-certificate above depends on the ordering, and a real gap remains: 86 % of that search is dual
+and edgecross10-050 in 4 of 4 orderings (11-24 s) and tls5 in 2 of 4. (Measured before the merge.) So a real gap
+remains on edgecross: 86 % of that search is dual
 simplex pivots at about 4,000 a second against HiGHS's 4,900, and the tree needs more of them.
 The hard cap does not close it either (0 more certificates over 15 instances and orderings).
