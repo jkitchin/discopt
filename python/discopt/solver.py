@@ -28134,6 +28134,14 @@ def solve_model(
         "yes",
         "on",
     )
+    # A failed node whose box still holds more than one value of some integer column
+    # is split on that column instead of fathomed without a proof (round 7: an
+    # infeasible model with 8 integer points ended ``unknown``). The split goes
+    # through the tree's hint arm, which never fathoms an off-integer hinted column
+    # and whose two children cover the box, so the #467 dead end cannot occur; each
+    # split shrinks the integer box, so it ends. ``DISCOPT_FAILED_NODE_INT_SPLIT=0``
+    # restores the unproven fathom.
+    _failed_int_split = _env_flag("DISCOPT_FAILED_NODE_INT_SPLIT", default=True)
     _nbb_root_width = _root_ub_snapshot - _root_lb_snapshot
     _nbb_int_mask = np.zeros(n_vars, dtype=bool)
     for _off, _sz in zip(int_offsets, int_sizes):
@@ -30138,6 +30146,7 @@ def solve_model(
         # "decertify-and-discard"). Fetched lazily — zero Rust calls on a clean
         # batch — and read-only, so node processing is byte-identical.
         _taint_pop_lbs = None
+        _failed_splits: list[tuple[int, int]] = []
         for i in range(n_batch):
             if result_lbs[i] >= _SENTINEL_THRESHOLD and not node_infeasible_mask[i]:
                 # #732 Stage 1-A: keep a branchable failed node OPEN (rigorous
@@ -30161,6 +30170,22 @@ def solve_model(
                     )
                     result_sols[i] = 0.5 * (_lbc + _ubc)
                     continue
+                if _failed_int_split:
+                    _lbc, _ubc = _clip_start_box(
+                        np.asarray(batch_lb[i], dtype=np.float64),
+                        np.asarray(batch_ub[i], dtype=np.float64),
+                    )
+                    _mid = 0.5 * (_lbc + _ubc)
+                    _split = _veto_split_column(
+                        _mid, batch_lb[i], batch_ub[i], int_offsets, int_sizes
+                    )
+                    if _split is not None:
+                        _j, _mid[_j] = _split
+                        result_lbs[i] = -np.inf
+                        result_feas[i] = False
+                        result_sols[i] = _mid
+                        _failed_splits.append((i, _j))
+                        continue
                 _nonrigorous_fathom = True
                 if _taint_pop_lbs is None:
                     _taint_pop_lbs = np.asarray(
@@ -31649,6 +31674,12 @@ def solve_model(
         # not acceptable, #1038/#748 -- sets it True, which is exactly the pruning
         # behaviour those issues specify, preserved unchanged.
         _requeue_mask = None
+        if _failed_splits:
+            # Set last, so no ordering hint chosen above replaces the split.
+            tree.set_branch_hints(
+                np.array([int(result_ids[i]) for i, _ in _failed_splits], dtype=np.int64),
+                np.array([j for _, j in _failed_splits], dtype=np.int64),
+            )
         if lazy_constraints is not None or incumbent_callback is not None:
             # #1365: a node whose integer point a lazy cut vetoed is returned to
             # the frontier and re-solved against the cut, not fathomed. The cap

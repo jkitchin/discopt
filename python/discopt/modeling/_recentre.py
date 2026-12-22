@@ -784,6 +784,8 @@ def recentre(
 
 
 def _build(model: Model, plan: dict[int, np.ndarray]) -> Recentring:
+    from discopt.modeling._piecewise import PIN_GUARD_PREFIXES
+
     obj = model._objective
     if obj is None:
         raise RecentreUnsupported("model has no objective")
@@ -798,7 +800,12 @@ def _build(model: Model, plan: dict[int, np.ndarray]) -> Recentring:
         if type(con) is not Constraint:
             raise RecentreUnsupported(f"a {type(con).__name__} row")
     for attr in _REFUSED_FIELDS:
-        if getattr(model, attr, None):
+        held = getattr(model, attr, None)
+        if held and attr == "_piecewise_domains":
+            # Records that only pin the Parameter values / box a transformation read
+            # change no feasible set, and ``validate()`` checked them on ``model``.
+            held = [r for r in held if not r[-1].startswith(PIN_GUARD_PREFIXES)]
+        if held:
             raise RecentreUnsupported(f"model carries {attr}")
 
     new = Model(f"{model.name}")
