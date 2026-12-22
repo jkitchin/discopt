@@ -322,18 +322,19 @@ def test_seed_replaces_a_worse_route_incumbent(monkeypatch):
     assert r.solver_stats["heuristics"]["incumbent_source"] == "early_primal"
 
 
-def test_seed_past_a_certified_bound_is_refused_loudly(monkeypatch, caplog):
+def test_seed_past_a_certified_bound_withdraws_the_certificate(monkeypatch, caplog):
     """A certified 28 with bound 28 and a verified seed below it cannot both be
-    right: the route's result stands and the contradiction is logged (#2490: a
-    certified result is offered the seed, and the helper judges it)."""
+    right: the seed is feasible to rounding, so the certificate is withdrawn, loudly,
+    and the seed reported."""
     m = _seed_model()
     monkeypatch.setattr(S, "solve_model", _worse_incumbent_route(certified=True))
     before = ep.STATS["result_adopted"]
     with caplog.at_level(logging.ERROR, logger="discopt.solver"):
         r = m.solve(time_limit=20, heuristics=ON)
-    assert ep.STATS["result_adopted"] == before
-    assert r.objective == pytest.approx(28.0) and r.gap_certified
-    assert "early primal: DISCARDING the verified seed" in caplog.text
+    assert ep.STATS["result_adopted"] == before + 1
+    assert r.objective < 28.0 - 1e-6 and r.status == "feasible"
+    assert not r.gap_certified and r.bound is None and not r.bound_valid
+    assert r.solver_stats["certificate/refuted_by_point"] == 1.0
     assert "crosses the dual bound" in caplog.text
 
 
@@ -365,7 +366,7 @@ def test_seed_within_a_certified_gap_is_adopted(monkeypatch, caplog):
     assert r.objective < 1.7 - 1e-6 and r.status == "optimal" and r.gap_certified
 
 
-def test_seed_is_not_adopted_over_an_infeasibility_proof(monkeypatch, caplog):
+def test_seed_refutes_a_wrong_infeasibility_claim(monkeypatch, caplog):
     m = _seed_model()
 
     def fake(model, **kwargs):
@@ -376,8 +377,8 @@ def test_seed_is_not_adopted_over_an_infeasibility_proof(monkeypatch, caplog):
     monkeypatch.setattr(S, "solve_model", fake)
     with caplog.at_level(logging.ERROR, logger="discopt.solver"):
         r = m.solve(time_limit=20, heuristics=ON)
-    assert r.x is None
-    assert "early primal: DISCARDING the verified seed" in caplog.text
+    assert r.x is not None and r.status == "feasible" and not r.gap_certified
+    assert "status='infeasible'" in caplog.text
 
 
 @pytest.mark.parametrize(

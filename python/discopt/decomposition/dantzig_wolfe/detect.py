@@ -40,6 +40,7 @@ from typing import Iterable, Sequence
 import numpy as np
 import scipy.sparse as sp
 
+from discopt._work_budget import WorkBudget
 from discopt.decomposition.dantzig_wolfe.problem import RowModel, _components, read_rows
 
 logger = logging.getLogger(__name__)
@@ -213,13 +214,14 @@ def _staircase(rows: RowModel, stages: int) -> list[int]:
     return [idx[k] for k in np.flatnonzero(hit)]
 
 
-def _fm_bisect(nets: list[np.ndarray], verts: np.ndarray, deadline: float) -> np.ndarray:
+def _fm_bisect(nets: list[np.ndarray], verts: np.ndarray, budget: WorkBudget) -> np.ndarray:
     """Side (bool per position in ``verts``) of a balanced bisection with few cut nets.
 
     Fiduccia-Mattheyses passes from a breadth-first start, balance 0.4-0.6.
     """
     n = verts.size
     loc = {int(v): t for t, v in enumerate(verts)}
+    budget.charge(PIN, sum(net.size for net in nets))
     pins = [np.array([loc[int(v)] for v in net if int(v) in loc]) for net in nets]
     pins = [p for p in pins if p.size >= 2]
     of: list[list[int]] = [[] for _ in range(n)]
@@ -229,6 +231,7 @@ def _fm_bisect(nets: list[np.ndarray], verts: np.ndarray, deadline: float) -> np
     side = np.ones(n, dtype=bool)
     queue: list[int] = []
     seen, taken = np.zeros(n, bool), 0
+    scanned = np.zeros(len(pins), bool)
     start = 0
     while taken < n // 2:
         if not queue:
@@ -242,13 +245,18 @@ def _fm_bisect(nets: list[np.ndarray], verts: np.ndarray, deadline: float) -> np
             side[v] = False
             taken += 1
             for e in of[v]:
+                if scanned[e]:
+                    continue
+                scanned[e] = True
                 for w in pins[e]:
                     if not seen[w]:
                         seen[w] = True
                         nxt.append(int(w))
         queue = nxt
     lo, hi = int(np.floor(0.4 * n)), int(np.ceil(0.6 * n))
+    npins = sum(p.size for p in pins)
     for _ in range(8):
+        budget.charge(PIN, npins + n)
         count = np.array([[np.sum(~side[p]), np.sum(side[p])] for p in pins]).reshape(-1, 2)
 
         def gain(v: int) -> int:
@@ -261,7 +269,7 @@ def _fm_bisect(nets: list[np.ndarray], verts: np.ndarray, deadline: float) -> np
         locked = np.zeros(n, bool)
         size = [int(np.sum(~side)), int(np.sum(side))]
         moves, total, best, best_at = [], 0, 0, 0
-        while heap and time.monotonic() < deadline:
+        while heap and not budget.exhausted():
             neg, v = heapq.heappop(heap)
             if locked[v] or -neg != g[v]:
                 continue
@@ -275,12 +283,15 @@ def _fm_bisect(nets: list[np.ndarray], verts: np.ndarray, deadline: float) -> np
             total += g[v]
             moves.append(v)
             touched: set[int] = set()
+            work = 1
             for e in of[v]:
                 before = tuple(count[e])
                 count[e, s] -= 1
                 count[e, 1 - s] += 1
                 if min(before) <= 2:  # only then can a pin's gain change
                     touched.update(int(w) for w in pins[e])
+                    work += pins[e].size
+            budget.charge(PIN, work + sum(len(of[w]) for w in touched))
             for w in touched:
                 if not locked[w]:
                     ng = gain(w)
@@ -291,7 +302,7 @@ def _fm_bisect(nets: list[np.ndarray], verts: np.ndarray, deadline: float) -> np
                 best, best_at = total, len(moves)
         for v in moves[best_at:]:
             side[v] = not side[v]
-        if best <= 0 or time.monotonic() >= deadline:
+        if best <= 0 or budget.exhausted():
             break
     return side
 
@@ -366,7 +377,7 @@ def _kahypar_cut(nets: list[np.ndarray], n: int, k: int) -> np.ndarray | None:
 
 
 def partition_columns(
-    rows: RowModel, k: int, deadline: float, *, use_kahypar: bool | None = None
+    rows: RowModel, k: int, budget: WorkBudget, *, use_kahypar: bool | None = None
 ) -> list[int]:
     """Coupling rows of a ``k``-way column partition: the rows it cuts."""
     # A row over most columns is cut by any partition; leaving it out of the hypergraph
@@ -382,7 +393,7 @@ def partition_columns(
             raise ImportError("kahypar is not installed")
         part = np.zeros(rows.n, dtype=np.int64)
         groups = [np.arange(rows.n)]
-        while len(groups) < k and time.monotonic() < deadline:
+        while len(groups) < k and not budget.exhausted():
             groups.sort(key=lambda g: g.size)
             g = groups.pop()
             if g.size < 4:
@@ -390,12 +401,22 @@ def partition_columns(
                 break
             inside = np.zeros(rows.n, bool)
             inside[g] = True
-            side = _fm_bisect([p for p in nets if inside[p].sum() >= 2], g, deadline)
+            side = _fm_bisect([p for p in nets if inside[p].sum() >= 2], g, budget)
             groups += [g[~side], g[side]]
         for t, g in enumerate(groups):
             part[g] = t
     cut = [i for i in range(len(rows.rows)) if np.unique(part[rows.rows[i].cols]).size > 1]
     return cut
+
+
+#: One row looked at while scoring a structure.
+ROW = "row"
+#: One matrix entry touched by a partitioning pass.
+PIN = "pin"
+#: What one detection may spend (#912: a count, not a clock).
+#: Measured on MIPLIB where a detection takes over a second: 4.5-18 us per row (41
+#: instances), 0.35-1.04 us per entry (12 instances); about 10 s of each kind.
+DETECT_WORK = {ROW: 1_500_000, PIN: 15_000_000}
 
 
 # ── driver ────────────────────────────────────────────────────
@@ -404,18 +425,27 @@ def partition_columns(
 def detect_dw_structures(
     model_or_rows,
     *,
-    time_limit: float = 10.0,
     max_candidates: int = 10,
     partitioning: bool = True,
+    effort: float = 1.0,
+    deadline: float | None = None,
 ) -> list[DWStructure]:
     """Structures with at least two blocks, best first.
 
     ``partitioning=False`` skips the ordering and hypergraph detectors, whose cost grows
     with the model; they otherwise run only when the row-class detectors found nothing
     whose border is at most a fifth of the rows.
+
+    The search stops on a count of operations, so the result does not depend on the
+    machine's speed; ``effort`` scales that count. ``deadline`` (``time.monotonic()``) is
+    the caller's own time limit.
     """
     rows = model_or_rows if isinstance(model_or_rows, RowModel) else read_rows(model_or_rows)
-    deadline = time.monotonic() + time_limit
+    budget = WorkBudget(
+        {k: max(1, int(effort * v)) for k, v in DETECT_WORK.items()},
+        deadline=deadline,
+        clock=time.monotonic,
+    )
     found: dict[tuple[int, ...], DWStructure] = {}
     nonlinear = {i for i, r in enumerate(rows.rows) if not r.linear}
 
@@ -423,6 +453,7 @@ def detect_dw_structures(
         key = tuple(sorted(set(int(i) for i in coup)))
         if not key or key in found or len(key) == len(rows.rows) or nonlinear.intersection(key):
             return
+        budget.charge(ROW, len(rows.rows))
         s = evaluate(rows, key, name)
         if s.num_blocks >= 2:
             found[key] = s
@@ -439,20 +470,20 @@ def detect_dw_structures(
         for q in keys:
             propose(groups[q], "row-class")
         for p, q in combinations(keys, 2):
-            if time.monotonic() > deadline:
+            if budget.exhausted():
                 break
             propose(groups[p] + groups[q], "row-class")
     sizes = np.array([r.cols.size for r in rows.rows])
     for t in sorted(set(sizes.tolist()), reverse=True)[:8]:
         propose(np.flatnonzero(sizes >= t).tolist(), "dense-rows")
     cheap = [s for s in found.values() if s.coupling_fraction <= 0.2]
-    if partitioning and not cheap and rows.n >= 4 and time.monotonic() < deadline:
+    if partitioning and not cheap and rows.n >= 4:
         for stages in (2, 4, 8):
             propose(_staircase(rows, stages), "staircase")
         for k in (2, 4, 8, 16):
-            if k > rows.n // 4 or time.monotonic() > deadline:
+            if k > rows.n // 4 or budget.exhausted():
                 break
-            propose(partition_columns(rows, k, deadline), "hypergraph")
+            propose(partition_columns(rows, k, budget), "hypergraph")
     # The set-partitioning border is the one branch-and-price is built for; it breaks a
     # near tie.
     out = sorted(
@@ -469,7 +500,7 @@ def rows_of_constraints(rows: RowModel, constraints: Iterable[int]) -> tuple[int
 
 
 def resolve_coupling(
-    rows: RowModel, *, structure=None, dec_file: str | None = None, time_limit: float = 10.0
+    rows: RowModel, *, structure=None, dec_file: str | None = None, deadline: float | None = None
 ) -> DWStructure:
     """The coupling rows to use: ``dec_file``, else ``structure``, else annotations, else
     the best detected one. ``NotImplementedError`` when there is none."""
@@ -488,7 +519,7 @@ def resolve_coupling(
     marked = _annotated_coupling(model)
     if marked:
         return evaluate(rows, rows_of_constraints(rows, marked), "annotated")
-    found = detect_dw_structures(rows, time_limit=time_limit)
+    found = detect_dw_structures(rows, deadline=deadline)
     if not found:
         raise NotImplementedError(
             "Dantzig-Wolfe found no coupling rows whose removal leaves two or more blocks. "

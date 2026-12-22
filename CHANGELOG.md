@@ -30,6 +30,30 @@ The release procedure that produces these entries is documented in
   Its dominated-column rule ignored a row whose coefficient for the moved variable was about
   1e-9 of the row's largest, so it took the move to be unlimited. A 3-binary model with
   optimum 0 was certified at 1.
+- **A certificate no longer survives a feasible point that refutes it.** When a verified
+  point crossed the proved bound, or the result said `infeasible`, the contradiction was
+  logged and the certificate kept. The certificate and bound are now withdrawn and the
+  point is reported uncertified (`solver_stats["certificate/refuted_by_point"]`, or
+  `unresolved_by_point` when the two cannot be told apart). A point that contradicts the
+  proof only through the row tolerance still leaves it alone.
+- **A convex certificate no longer rests on a slope that is only rounding noise.** On
+  `sqrt((70*x)**2 + (168*x)**2) <= 182*x`, true with equality for every `x >= 0`, the row's
+  computed slope is `3e-14` and the multiplier `2e13`; their product passed for a
+  stationary point and `max 0.5*x` on `[0, 5]` certified 2.11 instead of 2.5. The bound now
+  pays for the cancellation between a row's terms, and drops such a multiplier.
+- **`solve_gbd` no longer certifies infeasible models.** It took the recourse NLP's
+  `optimal` status as proof of feasibility, and a bound far above the incumbent as a closed
+  gap. The point is now checked on the declared rows, and the gap test is two-sided in
+  `solve_gbd`, `solve_benders` and `solve_lagrangian`.
+- **An infeasible NLP-BB incumbent is withheld instead of raising.** `Model.solve` could
+  raise `RuntimeError: NLP-BB returned an infeasible point` on small models with a square
+  root at its kink. It now logs the refusal and returns an uncertified result.
+- **`nlp_bb=True` no longer fails in root cuts** with `adding a nonzero scalar to a sparse
+  array` when every constraint slope is 0 at both sample points.
+- **`EllipsoidalUncertaintySet` uses the covariance it is given.** It added `1e-14` to the
+  diagonal, which could move the robust optimum when the counterpart has no interior.
+- **Dividing by a constant that underflows to 0** no longer raises `ZeroDivisionError` in
+  the problem classifier.
 - **The convex kernel no longer certifies a wrong optimum on rows with large cancelling
   terms.** #2797 fixed this for the other routes. The kernel (reached with
   `DISCOPT_CONVEX_MINLP_ROUTE=0`) still rewrote its cuts from slacks to variables in plain
@@ -42,7 +66,10 @@ The release procedure that produces these entries is documented in
   cuts and objective floor in plain doubles, so terms that cancel in the Lagrangian could
   lift the reported `bound` above the optimum. The cuts are now formed in exact arithmetic
   and lowered by the evaluator's error, and the bound is withheld when that error has no
-  finite limit.
+  finite limit. A variable declared without a bound now uses the one the constraints
+  imply, here and in the rounding slack of outer-approximation tangents, which was charged
+  over a unit distance. GBD also uses it in its master, so some models with an unbounded
+  first stage now solve where they stopped without a bound.
 - **Large cancelling terms no longer certify a wrong optimum (#2788).** On a row whose
   1e8-sized terms cancel to about 3, rounding was enough to force a free binary to 0, and
   the solve certified 1 where the maximum is 2. Outer approximation now keeps every

@@ -163,9 +163,11 @@ class EllipsoidalUncertaintySet(UncertaintySet):
             self.Sigma = np.asarray(Sigma, dtype=np.float64)
             if self.Sigma.shape != (k, k):
                 raise ValueError(f"Sigma must be ({k},{k}), got {self.Sigma.shape}")
-        # Precompute Sigma^{1/2} via Cholesky (falls back to eig for PSD).
+        # Precompute Sigma^{1/2} via Cholesky (falls back to eig for PSD). No jitter
+        # on the diagonal: it changed the caller's set, and on a counterpart without
+        # an interior 1e-14 is enough to move the robust optimum (6 became 0.003).
         try:
-            self._Sigma_sqrt = np.linalg.cholesky(self.Sigma + 1e-14 * np.eye(k))
+            self._Sigma_sqrt = np.linalg.cholesky(self.Sigma)
         except np.linalg.LinAlgError:
             eigvals, eigvecs = np.linalg.eigh(self.Sigma)
             eigvals = np.maximum(eigvals, 0.0)

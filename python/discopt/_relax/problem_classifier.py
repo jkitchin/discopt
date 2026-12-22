@@ -707,6 +707,8 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
                 if node.op == "/":
                     if _is_const_expr(node.right):
                         cval = _eval_const(node.right)
+                        if cval == 0.0:
+                            raise _NotLinearError("Division by a constant that evaluates to 0")
                         stack.append((node.left, scale / cval, allow_array))
                         continue
                     raise _NotLinearError("Division by variable expression")
@@ -1017,6 +1019,8 @@ def _extract_quadratic_terms(expr, model: Model, n: int):
                 if node.op == "/":
                     if _is_const_expr(node.right):
                         cval = _eval_const(node.right)
+                        if cval == 0.0:
+                            raise _NotQuadraticError("Division by a constant that evaluates to 0")
                         stack.append((node.left, scale / cval, allow_array))
                         continue
                     raise _NotQuadraticError("Division by variable expression")

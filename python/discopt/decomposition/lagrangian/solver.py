@@ -38,6 +38,7 @@ import numpy as np
 
 from discopt.decomposition._linear import (
     extract_linear,
+    gap_closed,
     refuse_bulk_rows,
     relative_gap,
     solution_dict,
@@ -444,8 +445,7 @@ def solve_lagrangian(
                 incumbent = z_full
 
         if np.isfinite(best_UB) and best_L > -np.inf:
-            gap = relative_gap(best_UB, best_L)
-            if gap <= cfg.gap_tolerance:
+            if gap_closed(best_UB, best_L, cfg.gap_tolerance):
                 status = "optimal"
                 break
 
@@ -489,7 +489,7 @@ def solve_lagrangian(
 
     # Promote to optimal if bounds already met.
     if status == "iteration_limit" and np.isfinite(best_UB) and best_L > -np.inf:
-        if relative_gap(best_UB, best_L) <= cfg.gap_tolerance:
+        if gap_closed(best_UB, best_L, cfg.gap_tolerance):
             status = "optimal"
 
     sense_flip = 1.0 if lin.minimize else -1.0

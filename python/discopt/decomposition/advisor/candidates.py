@@ -444,7 +444,7 @@ class DantzigWolfeGenerator:
         if marked:
             found = [evaluate(rows, rows_of_constraints(rows, marked), "annotated")]
         else:
-            found = detect_dw_structures(rows, time_limit=2.0, partitioning=False)
+            found = detect_dw_structures(rows, partitioning=False, effort=0.2)
         found = [
             s
             for s in found

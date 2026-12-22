@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 import scipy.sparse as sp
 
-from discopt.decomposition._linear import solution_dict
+from discopt.decomposition._linear import bound_crosses, solution_dict
 from discopt.decomposition.dantzig_wolfe import bounds as bd
 from discopt.decomposition.dantzig_wolfe.branching import (
     Candidate,
@@ -188,6 +188,7 @@ class BranchPriceAndCut:
         self._mat_key: tuple | None = None
         self._mat_val: tuple[list[sp.csr_matrix], sp.csc_matrix] = ([], sp.csc_matrix((0, 0)))
         self.uncertified = ""
+        self.root_bound = -math.inf
 
     # ── small helpers ─────────────────────────────────────────
 
@@ -206,8 +207,8 @@ class BranchPriceAndCut:
 
     def _prunable(self, bound: float) -> bool:
         """Whether a node with this bound cannot matter within the gap tolerance."""
-        if not math.isfinite(self.upper):
-            return False
+        if not math.isfinite(self.upper) or bound == -math.inf:
+            return False  # no bound: the relative tolerance below would be infinite
         gap = self.upper - bound
         tol = max(
             self.cfg.abs_gap_tolerance, self.cfg.gap_tolerance * max(abs(self.upper), abs(bound))
@@ -965,6 +966,7 @@ class BranchPriceAndCut:
             st, master, sol = self._solve_node(node)
             if node.depth == 0:
                 self.stats.root_rounds = self.stats.rounds
+                self.root_bound = math.inf if st == "infeasible" else node.bound
                 self.stats.root_bound = node.bound if math.isfinite(node.bound) else None
                 self.stats.root_seconds = time.monotonic() - self.t0
             if st == "converged":
@@ -1031,8 +1033,20 @@ class BranchPriceAndCut:
         st.columns = len(self.pool.columns)
         st.duplicates = self.pool.duplicates
         st.pricing_calls = dict(self.pricer.calls)
-        lower = min(lower, self.upper)
         have = self.incumbent is not None
+        # Deeper nodes may lie above the incumbent; the root holds every point, so there
+        # it is a contradiction. One of the two is wrong and neither certifies the other.
+        refuted = have and bound_crosses(self.upper, self.root_bound, self.cfg.gap_tolerance)
+        if refuted:
+            lower = -math.inf
+            self.uncertified = "a feasible point lies below the root bound"
+            logger.error(
+                "Dantzig-Wolfe root bound %.12g is above the value %.12g of a feasible "
+                "point; nothing is certified",
+                self.root_bound,
+                self.upper,
+            )
+        lower = min(lower, self.upper)
         certified = False
         if not have and lower == math.inf:
             status, certified = "infeasible", True
@@ -1106,18 +1120,21 @@ def solve_dantzig_wolfe(
     """
     t0 = time.monotonic()
     cfg = DantzigWolfeConfig.from_options(config, **options)
+    deadline = t0 + cfg.time_limit
     try:
         rows = read_rows(model)
         dw = resolve_coupling(
             rows,
             structure=structure,
             dec_file=cfg.dec_file,
-            time_limit=min(10.0, 0.2 * cfg.time_limit),
+            deadline=deadline,
         )
         ref = build_reformulation(rows, dw.coupling_rows, aggregate=cfg.aggregate_identical)
         if cfg.oracles and dw.detected and not _oracle_fits(ref, cfg.oracles):
             # A custom oracle knows its blocks: prefer a structure it can price.
-            for other in detect_dw_structures(rows, time_limit=2.0, partitioning=False):
+            for other in detect_dw_structures(
+                rows, partitioning=False, effort=0.2, deadline=deadline
+            ):
                 alt = build_reformulation(
                     rows, other.coupling_rows, aggregate=cfg.aggregate_identical
                 )

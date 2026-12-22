@@ -584,3 +584,78 @@ def test_a_pricing_bound_is_lowered_to_a_known_point_below_it():
     res = PricingResult([], 2.5, oracle="milp")
     Pricer.check_bound(SimpleNamespace(custom=[]), req, res, 2.0)
     assert res.bound == 2.0
+
+
+@pytest.mark.parametrize("error", [5.0, -math.inf], ids=["above a point", "no bound"])
+def test_a_wrong_or_missing_root_bound_certifies_nothing(monkeypatch, error):
+    from discopt.decomposition.dantzig_wolfe import bounds
+
+    real, calls = bounds.lagrangian_bound, []
+
+    def lying(*a):
+        calls.append(1)
+        return real(*a) + error
+
+    monkeypatch.setattr(bounds, "lagrangian_bound", lying)
+    monkeypatch.setattr(bounds, "farley_bound", lambda *a: -math.inf)
+    res = gap(3, 3, 9).solve(decomposition="dantzig_wolfe", time_limit=5)
+    assert calls and res.objective is not None
+    assert not res.gap_certified
+    assert res.status in ("feasible", "time_limit")
+    assert res.bound is None
+
+
+def test_a_false_infeasible_master_certifies_nothing(monkeypatch):
+    """``PersistentLp``'s ``infeasible`` has no certificate. It may only offer a ray, whose
+    safe bound decides, so a wrong label never reports a feasible model infeasible."""
+    from discopt.decomposition.dantzig_wolfe.master import RustLP
+    from discopt.decomposition.dantzig_wolfe.solver import BranchPriceAndCut
+
+    calls, verdicts = [], []
+    farkas = BranchPriceAndCut._farkas_round
+
+    def spy(self, *a):
+        out = farkas(self, *a)
+        verdicts.append(out[0])
+        return out
+
+    def lying(self, time_limit):
+        calls.append(1)
+        return "infeasible", np.zeros(self.n), np.random.default_rng(len(calls)).normal(size=self.m)
+
+    monkeypatch.setattr(RustLP, "solve", lying)
+    monkeypatch.setattr(BranchPriceAndCut, "_farkas_round", spy)
+    res = gap(3, 3, 9).solve(
+        decomposition="dantzig_wolfe",
+        time_limit=5,
+        dantzig_wolfe_options=dict(master_engine="rust"),
+    )
+    assert verdicts and "infeasible" not in verdicts
+    assert res.status != "infeasible"
+    assert not res.gap_certified or res.objective == pytest.approx(202.0)
+
+
+def test_detection_does_not_depend_on_the_clock(monkeypatch):
+    """#912: a slow machine must not pick another decomposition."""
+    from discopt.decomposition.dantzig_wolfe import detect
+
+    rows = read_rows(gap(3, 3, 9))
+    want = [(s.detector, s.coupling_rows) for s in detect_dw_structures(rows)]
+    ticks = iter(range(0, 10**9, 1000))
+    monkeypatch.setattr(detect.time, "monotonic", lambda: float(next(ticks)))
+    assert [(s.detector, s.coupling_rows) for s in detect_dw_structures(rows)] == want
+    # The count does stop it.
+    monkeypatch.setattr(detect, "DETECT_WORK", {detect.ROW: 1, detect.PIN: 1})
+    assert len(detect_dw_structures(rows)) <= len(want)
+
+
+def test_the_partitioner_stops_on_its_work_count():
+    from discopt._work_budget import WorkBudget
+    from discopt.decomposition.dantzig_wolfe import detect
+
+    rows = read_rows(gap(3, 4, 20))
+    full, cut = WorkBudget({}), WorkBudget({detect.PIN: 50})
+    detect.partition_columns(rows, 4, full, use_kahypar=False)
+    detect.partition_columns(rows, 4, cut, use_kahypar=False)
+    assert cut.stopped_on == "work:pin"
+    assert cut.spent(detect.PIN) < full.spent(detect.PIN)
