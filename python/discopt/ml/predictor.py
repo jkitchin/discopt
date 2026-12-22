@@ -12,6 +12,7 @@ from discopt.ml.formulations.linear_tree import LinearTreeFormulation
 from discopt.ml.linear_tree import LinearTreeDefinition
 from discopt.ml.network import Activation, NetworkDefinition
 from discopt.ml.tree import TreeEnsembleDefinition
+from discopt.modeling.core import VarType
 
 if TYPE_CHECKING:
     from discopt.modeling.core import Model, Variable
@@ -144,7 +145,13 @@ def add_predictor(
             )
         if method == "auto":
             method = "hull"
-        form_l = LinearTreeFormulation(model, definition, prefix=prefix, encoding=method)
+        form_l = LinearTreeFormulation(
+            model,
+            definition,
+            prefix=prefix,
+            encoding=method,
+            integer_features=_integer_features(inputs, n_features),
+        )
         form_l.formulate()
         _link_inputs(model, inputs, form_l.inputs, prefix)
         return form_l.outputs, form_l
@@ -157,7 +164,9 @@ def add_predictor(
             base_score=definition.base_score,
             input_bounds=input_bounds,
         )
-    form_t = TreeFormulation(model, definition, prefix=prefix)
+    form_t = TreeFormulation(
+        model, definition, prefix=prefix, integer_features=_integer_features(inputs, n_features)
+    )
     form_t.formulate()
     _link_inputs(model, inputs, form_t.inputs, prefix)
     return form_t.outputs, form_t
@@ -181,6 +190,12 @@ def _validate_input_length(inputs: Variable, n_features: int) -> None:
             f"{n_features} features. Pass an inputs variable with shape "
             f"({n_features},)."
         )
+
+
+def _integer_features(inputs: Variable, n_features: int) -> np.ndarray:
+    """Per feature, whether ``inputs`` is integer-valued, so a tree split on it needs
+    no separation band (:mod:`discopt.ml.formulations._splits`)."""
+    return np.full(n_features, inputs.var_type in (VarType.BINARY, VarType.INTEGER))
 
 
 def _harvest_input_bounds(inputs: Variable, n_features: int) -> tuple[np.ndarray, np.ndarray]:

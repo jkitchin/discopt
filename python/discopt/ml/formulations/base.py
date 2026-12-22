@@ -290,6 +290,10 @@ class TreeFormulation:
         tolerance-sized slack becomes an O(1) prediction error. The default
         matches :class:`~discopt.ml.formulations.tree_ensemble.TreeEnsembleFormulation`
         (#1447, #1620); see that class for the measured rationale.
+    integer_features : array of bool, optional
+        Features the caller links to integer variables. Their splits are separated
+        exactly instead of by the band, so an integer equal to a threshold stays
+        feasible; see the same class.
 
     Example
     -------
@@ -305,12 +309,14 @@ class TreeFormulation:
         prefix: str = "tree",
         scaling: OffsetScaling | None = None,
         split_eps: float = 1e-5,
+        integer_features: np.ndarray | None = None,
     ) -> None:
         self._model = model
         self._ensemble = ensemble
         self._prefix = prefix
         self._scaling = scaling
         self._split_eps = split_eps
+        self._integer_features = integer_features
         self._inputs: Variable | None = None
         self._outputs: Variable | None = None
         self._formulated = False
@@ -337,7 +343,12 @@ class TreeFormulation:
         from discopt.ml.formulations.tree_ensemble import TreeEnsembleFormulation
 
         strategy = TreeEnsembleFormulation(
-            self._model, self._ensemble, self._prefix, self._scaling, self._split_eps
+            self._model,
+            self._ensemble,
+            self._prefix,
+            self._scaling,
+            self._split_eps,
+            self._integer_features,
         )
         self._inputs, self._outputs = strategy.build()
         self._formulated = True

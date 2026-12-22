@@ -49,7 +49,9 @@ leaf ``predict`` does not route it to. ``split_eps`` must exceed the solver's
 feasibility tolerance (1e-6); the cost is that the open band of half-width
 ``eps`` around each split is excluded. Set ``split_eps=0`` only for a tree
 that is continuous across its splits (e.g. difftree with tied splits), where
-either leaf gives the same prediction on the facet.
+either leaf gives the same prediction on the facet. A split over integer
+features only (``integer_features``) needs no band and excludes nothing; see
+:mod:`discopt.ml.formulations._splits`.
 """
 
 from __future__ import annotations
@@ -59,6 +61,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import numpy as np
 
 import discopt.modeling as dm
+from discopt.ml.formulations._splits import integer_feature_mask, integer_split
 from discopt.ml.linear_tree import LinearTreeDefinition
 
 if TYPE_CHECKING:
@@ -103,13 +106,24 @@ def _check_active(active, model) -> None:
         raise ValueError("active must index a single element of the binary variable")
 
 
-def _shifted_rows(leaf, split_eps: float) -> tuple[np.ndarray, np.ndarray]:
-    """``(G, h)`` with each split row tightened by ``split_eps * ||a||``."""
+def _shifted_rows(
+    leaf, split_eps: float, integer: np.ndarray, lb: np.ndarray, ub: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(G, h)`` with each split row tightened by ``split_eps * ||a||``, or moved
+    onto the lattice of ``a . x`` when every feature it reads is integer."""
     G = leaf.G
     h = leaf.h.astype(np.float64).copy()
     if split_eps > 0.0 and leaf.n_split_rows:
         norms = np.linalg.norm(G[: leaf.n_split_rows], axis=1)
         h[: leaf.n_split_rows] -= split_eps * norms
+        for r, side in enumerate(leaf.split_sides[: leaf.n_split_rows]):
+            # A right row is stored as ``-a . x <= -t``.
+            s = 1.0 if side == "left" else -1.0
+            exact = integer_split(
+                s * G[r], s * float(leaf.h[r]), integer, lb, ub, 2.0 * split_eps * norms[r]
+            )
+            if exact is not None:
+                h[r] = exact[0] if side == "left" else -exact[1]
     return G, h
 
 
@@ -141,6 +155,9 @@ class LinearTreeFormulation:
         a binary ``{prefix}_active`` that switches the unit on and off. A
         binary variable or element of one (e.g. ``on[t]``): use it as the
         on/off indicator. See "On/off units" in the module docstring.
+    integer_features : array of bool, optional
+        Features the caller links to integer variables. A split over such features
+        only is separated exactly instead of by ``split_eps``.
     """
 
     def __init__(
@@ -151,6 +168,7 @@ class LinearTreeFormulation:
         encoding: str = "hull",
         split_eps: float = 1e-5,
         active=None,
+        integer_features: np.ndarray | None = None,
     ) -> None:
         if encoding not in _ENCODINGS:
             raise ValueError(f"Unknown encoding '{encoding}'. Choose from: {list(_ENCODINGS)}")
@@ -161,6 +179,7 @@ class LinearTreeFormulation:
         self._prefix = prefix
         self._encoding = encoding
         self._split_eps = float(split_eps)
+        self._integer = integer_feature_mask(integer_features, definition.n_features)
         _check_active(active, model)
         self._active_arg = active
         self._active: Any = None
@@ -274,7 +293,7 @@ class LinearTreeFormulation:
                 name=f"{pfx}_xsum_{j}",
             )
         for l_idx, leaf in enumerate(d.leaves):
-            G, h = _shifted_rows(leaf, self._split_eps)
+            G, h = _shifted_rows(leaf, self._split_eps, self._integer, lb, ub)
             m.subject_to(G @ xl[l_idx] <= h * z[l_idx], name=f"{pfx}_poly_{l_idx}")
         for k in range(q):
             m.subject_to(
@@ -309,7 +328,7 @@ class LinearTreeFormulation:
                 m.subject_to(y[k] <= float(y_hi[k]) * a, name=f"{pfx}_yon_hi_{k}")
 
         for l_idx, leaf in enumerate(d.leaves):
-            G, h = _shifted_rows(leaf, self._split_eps)
+            G, h = _shifted_rows(leaf, self._split_eps, self._integer, lb, ub)
             # Split rows only: the box rows hold for every x already (or are
             # imposed through ``active`` above). Constants are taken over the
             # box extended to the origin, which is the box itself without

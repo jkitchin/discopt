@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 import discopt.modeling as dm
+from discopt.ml.formulations._splits import integer_feature_mask, integer_split
 from discopt.ml.scaling import OffsetScaling
 from discopt.ml.tree import TreeEnsembleDefinition
 
@@ -86,11 +87,21 @@ class TreeEnsembleFormulation:
         slack a solver may leave in a row grows with the row's terms and a fixed
         1e-5 is inside it at ``thr = 1e5``. ``split_eps=0`` still means no band.
 
-        A leaf whose band-shifted path leaves no input inside ``input_bounds`` is
+        A leaf whose separated path leaves no input inside ``input_bounds`` is
         fixed off. Its rows alone say the same thing, but only to within the
         tolerance: with a threshold on the box edge they miss by exactly
         ``split_eps``, less than the slack a bound of 100 is allowed, and the
         unreachable leaf could be claimed.
+
+        None of this applies to an integer feature (``integer_features``), whose
+        two sides are separated exactly.
+    integer_features : array of bool, optional
+        Which features the caller links to integer variables
+        (:func:`~discopt.ml.predictor.add_predictor` sets it from its ``inputs``).
+        A split of such a feature is written ``x[j] <= floor(thr)`` /
+        ``x[j] >= floor(thr) + 1``: every integer keeps the leaf ``predict`` gives
+        it, the threshold value included. The formulation's own input variables stay
+        continuous, so set this only for features that are linked.
     """
 
     def __init__(
@@ -100,6 +111,7 @@ class TreeEnsembleFormulation:
         prefix: str,
         scaling: OffsetScaling | None = None,
         split_eps: float = 1e-5,
+        integer_features: np.ndarray | None = None,
     ):
         if ensemble.input_bounds is None:
             raise ValueError("TreeEnsembleDefinition.input_bounds is required for MILP formulation")
@@ -108,6 +120,7 @@ class TreeEnsembleFormulation:
         self._prefix = prefix
         self._scaling = scaling
         self._split_eps = split_eps
+        self._integer = integer_feature_mask(integer_features, ensemble.n_features)
 
     def build(self) -> tuple[Variable, Variable]:
         """Create all variables and constraints.
@@ -156,6 +169,13 @@ class TreeEnsembleFormulation:
                     j = int(tree.feature[node])
                     thr = float(tree.threshold[node])
                     eps = self._split_eps * max(1.0, _BAND_GROWTH * abs(thr))
+                    side_lo, side_hi = thr - eps, thr + eps
+                    if self._integer[j]:
+                        axis = np.zeros(ens.n_features)
+                        axis[j] = 1.0
+                        exact = integer_split(axis, thr, self._integer, lb_arr, ub_arr, 0.0)
+                        if exact is not None:
+                            side_lo, side_hi = exact
 
                     if direction == "left":
                         # x[j] <= threshold - eps when this leaf is selected.
@@ -172,7 +192,7 @@ class TreeEnsembleFormulation:
                         # bound when z=0, and inert (clamped to 0) for out-of-box
                         # thresholds, so a non-selected leaf's row never cuts a
                         # feasible point (F2).
-                        rhs_thr = thr - eps
+                        rhs_thr = side_lo
                         box_hi[j] = min(box_hi[j], rhs_thr)
                         M_j = max(float(ub_arr[j]) - rhs_thr, 0.0)
                         m.subject_to(
@@ -184,7 +204,7 @@ class TreeEnsembleFormulation:
                         # Big-M `max(thr + eps - lb_j, 0)` reaches the feature's
                         # lower bound when z=0 and clamps to 0 for out-of-box
                         # thresholds (F2).
-                        rhs_thr = thr + eps
+                        rhs_thr = side_hi
                         box_lo[j] = max(box_lo[j], rhs_thr)
                         M_j = max(rhs_thr - float(lb_arr[j]), 0.0)
                         m.subject_to(

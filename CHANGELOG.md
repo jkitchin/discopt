@@ -32,10 +32,27 @@ The release procedure that produces these entries is documented in
 - **An embedded tree ensemble no longer claims a leaf no input reaches.** With a split
   threshold on the edge of the input box, the far leaf was infeasible by only `split_eps`,
   within the slack a large bound is allowed: a tree whose reachable value is 1 certified
-  999.9. Such a leaf is now fixed off, and the separation band grows with the threshold.
-- **`complementarity(..., method="sos1")` no longer raises when an operand is negative over
-  the whole box.** It failed with `Variable 'compl0_f_aux' has lb > ub`; the solve now
-  reports `infeasible`, as `method="gdp"` does.
+  999.9. Such a leaf is now fixed off, and the band around a split of a continuous feature
+  grows with the threshold.
+- **`discopt.np` products and reductions match numpy on matrices.** `vdot` and `inner`
+  were `a @ b`, `dot` was wrong on 3-D operands, and `mean`, `max`, `min`, `dot` and
+  `linalg.norm` treated any expression built over `A @ x` as a scalar. A model written
+  with one of them was silently a different model, and its wrong optimum was certified.
+- **`solve_benders` and `solve_lagrangian` accept array-valued linear rows** such as
+  `A @ x + B @ y >= b`, which were refused as nonlinear.
+- **Tree predictors keep every value of an integer input.** An integer equal to a split
+  threshold was infeasible, so an optimum there was missed. Splits over integer features
+  are now separated exactly (`integer_features`, set by `add_predictor`); continuous
+  features keep the `split_eps` band.
+- **`Model.if_else` works with `gdp_method="loa"`, `"gloa"` and `"ric"`**, which raised
+  `ValueError`.
+- **`complementarity(..., method="sos1")` reports `infeasible`** when an operand is
+  negative over its whole range, instead of raising `lb > ub`.
+- **Pyomo's `solve(load_solutions=False)` results load** with `model.solutions.load_from`,
+  duals and reduced costs included; it raised `AttributeError: _cuid`.
+- **A MILP search that ends without a proof reports `unknown`**, not `time_limit` when no
+  limit was reached.
+- **A convex QP whose rows pin the optimum onto a variable bound is certified.**
 - **Decompositions no longer drop rows added in bulk (#2793).** `solve_benders` ignored rows
   from `add_linear_constraints()`, `from_mps()` and `from_lp()`, and certified 2.0 on a model
   whose optimum is 11.0. Benders, Generalized Benders and Lagrangian now refuse such a model,

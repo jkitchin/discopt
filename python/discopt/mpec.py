@@ -1005,15 +1005,15 @@ def _enclosure_of(
 def _aux_upper_bound(model: Model, expr: Expression) -> float:
     """Finite upper bound for an SOS1 aux mirroring a nonnegative operand.
 
+    Never below 0, the aux's lower bound: an operand that is negative over the
+    whole box makes the relation infeasible, and the ``aux == expr`` link row is
+    what states that. A negative bound here was refused as ``lb > ub`` instead.
+
     Uses the static interval enclosure of ``expr``; returns ``+inf`` when the
     enclosure is non-finite -- or cannot be computed -- so the SOS1→big-M lowering
     raises its clear "add a finite upper bound" error instead of silently
     fabricating a huge M. The evaluator's exception is not lost: that downstream
     refusal is the loud outcome it maps to.
-
-    An operand that is negative over the whole box gives 0, not its negative upper
-    bound: the aux keeps a valid ``[0, 0]`` box and its link row ``aux == expr``
-    states the infeasibility, which the solver then proves.
     """
     try:
         return max(0.0, _enclosure_of(model, expr)[1])
