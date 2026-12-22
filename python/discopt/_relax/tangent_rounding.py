@@ -645,13 +645,26 @@ class TangentErrors:
                 self._dist = np.maximum(down, up)
         self._box: Any = None
 
-    def slack(self, row: Optional[int], func_val: float, grad: np.ndarray) -> float:
-        """See :func:`tangent_slack`."""
+    def slack(
+        self,
+        row: Optional[int],
+        func_val: float,
+        grad: np.ndarray,
+        tol: Optional[float] = None,
+    ) -> float:
+        """See :func:`tangent_slack`.
+
+        ``tol`` replaces the largest cheap bound accepted, for a caller whose tangent is
+        not a cut of its own but one term of a weighted sum (a Lagrangian, #2798). The
+        value error is then charged at a zero gradient too, where a cut would be dropped.
+        """
         g = np.asarray(grad, dtype=np.float64).ravel()
         nz = np.flatnonzero(g)
-        if nz.size == 0 or g.size != self._x.size:
-            return 0.0 if nz.size == 0 else self._few_ulps(func_val, g, nz)
-        negligible = _NEGLIGIBLE_SHIFT * float(np.max(np.abs(g[nz])))
+        if nz.size == 0 and tol is None:
+            return 0.0
+        if g.size != self._x.size:
+            return self._few_ulps(func_val, g, nz)
+        negligible = _NEGLIGIBLE_SHIFT * float(np.max(np.abs(g[nz]))) if tol is None else tol
         maj = self._state.majorant(row)
         if maj is not None:
             (norm, degree, ops), cols = maj

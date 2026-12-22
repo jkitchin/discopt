@@ -1,0 +1,152 @@
+"""GBD optimality cuts and the objective floor carry their rounding (#2798).
+
+``f`` and ``mu.g`` cancel in the Lagrangian a cut is built from. Formed in binary64, the
+cut's constant could exceed the value function by the rounding of the large terms, and the
+master bound, which is reported as valid and can certify, exceeded the optimum with it.
+Oracles here are exact rationals.
+"""
+
+from __future__ import annotations
+
+from fractions import Fraction as F
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt import Model
+from discopt._tape_nlp_evaluator import make_evaluator
+from discopt.decomposition.benders import gbd
+from discopt.decomposition.benders._lagrangian_bound import (
+    LagrangianBounder,
+    _box_min_linear,
+    exact_dot,
+    round_down,
+    round_up,
+)
+
+pytest.importorskip("pounce")
+
+
+def _cancelling(where: str, seed: int, k: float = 1e6, n: int = 40):
+    """``K sum(p) - K sum(q) - const`` around 0 with fixed ``p, q ~ 1e4``; returns the
+    model and its exact optimum (at ``b = 0``, ``y = 1``)."""
+    rng = np.random.default_rng(seed)
+    p, q = rng.uniform(1e4, 1.1e4, n), rng.uniform(1e4, 1.1e4, n)
+    exact = F(k) * (sum(map(F, p.tolist())) - sum(map(F, q.tolist())))
+    shift = float(exact)
+    m = Model()
+    b = m.binary("b", shape=(2,))
+    u = m.continuous("u", shape=(n,), lb=p, ub=p)
+    w = m.continuous("w", shape=(n,), lb=q, ub=q)
+    y = m.continuous("y", lb=-4, ub=4)
+    big = k * dm.sum(u) - k * dm.sum(w) - shift
+    base = (y - 1) ** 2 + b[0] + 2 * b[1]
+    if where == "objective":
+        m.minimize(base + big)
+    else:
+        t = m.continuous("t", lb=-100, ub=100)
+        m.minimize(base + t)
+        m.subject_to((big if where == "affine row" else big + (y - 1) ** 2) <= t)
+    m.subject_to(b[0] + b[1] <= 2)
+    return m, exact - F(shift)
+
+
+@pytest.mark.parametrize("where", ["objective", "affine row", "nonlinear row"])
+def test_gbd_bound_does_not_exceed_the_exact_optimum(where):
+    checked = 0
+    for seed in range(4):
+        m, opt = _cancelling(where, seed)
+        r = gbd.solve_gbd(m, max_iterations=10)
+        assert r.bound is not None
+        assert F(r.bound) <= opt + F(1, 10**6), (seed, float(F(r.bound) - opt))
+        checked += 1
+    assert checked == 4
+
+
+def _random_case(rng, n=6, rows=4):
+    """A convex model with cancelling rows, a point, and multipliers of either size."""
+    m = Model()
+    b = m.binary("b", shape=(2,))
+    y = m.continuous("y", shape=(n,), lb=-1e4, ub=1e4)
+    m.minimize(dm.sum(y) * 1e5 + (y[0] - 1) ** 2 - b[0])
+    a = rng.uniform(-1e5, 1e5, (rows, n))
+    for i in range(rows):
+        body = dm.sum([float(a[i, j]) * y[j] for j in range(n)]) + float(a[i, 0]) * b[1]
+        m.subject_to(body <= 3.0 if i % 2 else body + 0.3 * y[1] ** 2 <= 3.0)
+    point = np.concatenate([rng.integers(0, 2, 2).astype(float), rng.uniform(-1e4, 1e4, n)])
+    return m, a, point, rng.uniform(0, 1e6, rows)
+
+
+def test_the_constant_and_the_floor_hold_in_exact_arithmetic():
+    """``const + s.x <= L(z)`` and ``floor <= max(f(z), L(z))`` at box points, minimizers
+    included. The floor is the better of a bound on ``f`` and one on ``L``, and on the
+    feasible set, where it is used, ``L <= f``."""
+    rng = np.random.default_rng(2798)
+    checked = 0
+    for _ in range(20):
+        m, a, p, mu = _random_case(rng)
+        ev = make_evaluator(m)
+        lb, ub = np.r_[0.0, 0.0, [-1e4] * 6], np.r_[1.0, 1.0, [1e4] * 6]
+        mcols, scols = np.array([0, 1]), np.arange(2, 8)
+        jac = np.asarray(ev.evaluate_jacobian(p))
+        grad = np.asarray(ev.evaluate_gradient(p))
+        g = np.asarray(ev.evaluate_constraints(p))
+        s = (grad + jac.T @ mu)[mcols]
+        low = LagrangianBounder(ev, m._objective.expression, mcols, scols, lb, ub).bound(
+            p, float(ev.evaluate_objective(p)), grad, mu, g, jac, s
+        )
+        assert low.const is not None and low.floor is not None
+
+        def objective(z):
+            z = [F(float(v)) for v in z]
+            return F(10**5) * sum(z[2:]) + (z[2] - 1) ** 2 - z[0]
+
+        def lagrangian(z):
+            total = objective(z)
+            z = [F(float(v)) for v in z]
+            y = z[2:]
+            for i in range(len(mu)):
+                gi = sum(F(float(a[i, j])) * y[j] for j in range(6))
+                gi += F(float(a[i, 0])) * z[1] - 3
+                gi += 0 if i % 2 else F(0.3) * y[1] ** 2
+                total += F(float(mu[i])) * gi
+            return total
+
+        slope = grad + jac.T @ mu
+        corner = np.where(slope > 0, lb, ub)
+        for z in (p, corner, np.r_[p[:2], corner[2:]], rng.uniform(lb, ub)):
+            assert low.const + exact_dot(s, z[:2]) <= lagrangian(z)
+            assert low.floor <= max(objective(z), lagrangian(z))
+            checked += 1
+        # Not vacuous: at p the only gap is the recourse box minimum.
+        m_y, finite = _box_min_linear(slope, p, scols, lb, ub)
+        assert finite
+        gap = lagrangian(p) + m_y - (low.const + exact_dot(s, p[:2]))
+        assert float(gap) <= 1e-6 * float(abs(m_y))
+    assert checked == 80
+
+
+def test_an_unbounded_rounding_error_withholds_the_bound(monkeypatch):
+    from discopt._relax.tangent_rounding import TangentErrors
+
+    m, _ = _cancelling("nonlinear row", 0, k=1.0)
+    assert gbd.solve_gbd(m, max_iterations=5).bound is not None
+    monkeypatch.setattr(TangentErrors, "slack", lambda *a, **k: float("inf"))
+    r = gbd.solve_gbd(m, max_iterations=5)
+    assert r.bound is None and not r.gap_certified
+
+
+def test_box_minimum_is_exact_and_charges_small_slopes_on_finite_sides():
+    lb, ub = np.array([-1e12, -1e20]), np.array([1e12, 1e20])
+    # 1e-10 is "stationary" only where the side is open; on a finite one it moves the
+    # minimum by 1e-10 * 1e12.
+    val, finite = _box_min_linear(np.array([1e-10, 1e-10]), np.zeros(2), range(2), lb, ub)
+    assert finite and val == F(1e-10) * F(-1e12)
+    _, finite = _box_min_linear(np.array([0.0, 1.0]), np.zeros(2), range(2), lb, ub)
+    assert not finite
+
+
+def test_directed_rounding():
+    third = F(1, 3)
+    assert F(round_down(third)) < third < F(round_up(third))
+    assert round_down(F(0.1)) == round_up(F(0.1)) == 0.1
