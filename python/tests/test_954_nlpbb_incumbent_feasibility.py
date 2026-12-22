@@ -228,6 +228,7 @@ def test_exit_gate_refuses_an_off_row_incumbent(monkeypatch, caplog):
     with caplog.at_level("ERROR", logger="discopt.solver"):
         r = m.solve(time_limit=60, nlp_bb=True)
     assert "withholding its incumbent, which is infeasible" in caplog.text
+    assert r.solver_stats["nlpbb/exit_gate_refused_incumbent"] == 1.0
     assert not r.gap_certified
     assert r.status not in ("optimal", "infeasible")
     if r.x is not None:  # another source's point, judged on the declared model

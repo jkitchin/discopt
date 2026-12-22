@@ -35617,9 +35617,10 @@ def _cancelled_slope_charge(
         return None
     lam_a = np.abs(np.asarray(lam_r, dtype=np.float64))
     take = lam_a > 1e-6 * scale
-    if not np.any(take) or getattr(evaluator, "_model", None) is None:
+    if not np.any(take) or getattr(evaluator, "rows_are_affine", False):
         return None
-    linear = _cached_structural_linear_mask(evaluator, m)
+    has_model = getattr(evaluator, "_model", None) is not None
+    linear = _cached_structural_linear_mask(evaluator, m) if has_model else None
     if linear is not None:
         take &= ~linear  # an affine row's slope is its stored coefficients
     rows = np.flatnonzero(take)
@@ -35628,11 +35629,9 @@ def _cancelled_slope_charge(
     from discopt._row_term_scale import row_term_sizes
 
     sizes = row_term_sizes(evaluator, rows, s)
-    if sizes is None:
-        return None
+    if sizes is None or not (np.all(np.isfinite(sizes[0])) and np.all(np.isfinite(sizes[1].data))):
+        return _unsized_slope_charge(evaluator, s, lam_a, rows, scale, m)
     vals, slopes = sizes
-    if not (np.all(np.isfinite(vals)) and np.all(np.isfinite(slopes.data))):
-        return None  # the row's own slope is then non-finite too: no bound is claimed
     noise = 16.0 * np.finfo(np.float64).eps * lam_a[rows]
     peak = np.asarray(abs(slopes).max(axis=1).todense(), dtype=np.float64).ravel()
     hit = noise * peak > _SLOPE_NOISE_REL * scale
@@ -35641,6 +35640,27 @@ def _cancelled_slope_charge(
     noise = np.where(hit, noise, 0.0)
     err = np.asarray(slopes.T @ noise, dtype=np.float64).ravel()
     return _SlopeNoise(err, float(np.sum(lam_a[rows][hit] * vals[hit])), rows[hit])
+
+
+def _unsized_slope_charge(
+    evaluator, s: np.ndarray, lam_a: np.ndarray, rows: np.ndarray, scale: float, m: int
+) -> Optional["_SlopeNoise"]:
+    """:func:`_cancelled_slope_charge` when the rows' terms cannot be sized.
+
+    Fails closed: a row whose multiplier would trip the charge gets an infinite one,
+    so no bound rests on it and only the retry without that multiplier can certify.
+    The term sizes are stood in for by the largest of 1 and the row's slopes at
+    ``s`` and ``-s`` (a cone's slope cancels on one side of its apex only).
+    """
+    peak = np.ones(rows.size, dtype=np.float64)
+    for p in (s, -s):
+        jac = _cert_jacobian(evaluator, p, m, s.size)[rows]
+        jac = np.asarray(jac.toarray() if _sp_issparse(jac) else jac, dtype=np.float64)
+        peak = np.maximum(peak, np.max(np.where(np.isfinite(jac), np.abs(jac), 0.0), axis=1))
+    hit = 16.0 * np.finfo(np.float64).eps * lam_a[rows] * peak > _SLOPE_NOISE_REL * scale
+    if not np.any(hit):
+        return None
+    return _SlopeNoise(np.zeros(s.size, dtype=np.float64), float(np.inf), rows[hit])
 
 
 class _SlopeNoise(NamedTuple):
@@ -40646,6 +40666,9 @@ def _solve_nlp_bb(
         _gap_certified = False
         _ext_stats = dict(_ext_stats or {})
         _ext_stats["nlpbb/integral_incumbent_unverified"] = 1.0
+    if _exit_refused:
+        _ext_stats = dict(_ext_stats or {})
+        _ext_stats["nlpbb/exit_gate_refused_incumbent"] = 1.0
 
     # #1296, last: a contradicted tree certifies nothing.
     status, bound_val, gap_val, _gap_certified, _bound_source, _ext_stats = (
@@ -44623,6 +44646,10 @@ class _QPCertEvaluator:
     value at the solution to rounding; otherwise from the expanded form itself.
     Rows are the matrix rows the QP backend solved: ``A_ub`` then ``A_eq``.
     """
+
+    #: The Jacobian is the stored matrix, so its entries carry no evaluation error
+    #: (:func:`_cancelled_slope_charge`).
+    rows_are_affine = True
 
     def __init__(self, obj_fn, grad_fn, A, n: int, Q=None):  # noqa: N803
         self._obj = obj_fn

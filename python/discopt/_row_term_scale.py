@@ -145,7 +145,8 @@ def row_term_sizes(
     """``(value sizes, CSR of slope sizes)`` of the flat ``rows`` at ``x``.
 
     ``None`` when the evaluator carries no model to read the terms from, or the
-    rows cannot be split or taped (logged). The tape is memoized per row set.
+    rows cannot be split or taped (logged); the caller must then fail closed. The
+    tape is memoized per row set.
     """
     if getattr(evaluator, "_model", None) is None or not hasattr(evaluator, "constraint_row_map"):
         return None
@@ -155,16 +156,13 @@ def row_term_sizes(
         from discopt._tape_nlp_evaluator import pounce_usable
 
         tape: Optional[_TermTape] = None
-        if pounce_usable():
+        if not pounce_usable():
+            logger.info("row term sizes unavailable: POUNCE is not usable")
+        else:
             try:
                 tape = _TermTape(evaluator._model, _row_bodies(evaluator, rows))
             except Exception as exc:  # an expression the tape or the split declines
-                logger.warning(
-                    "row term sizes unavailable (%s: %s); a cancellation in a row's "
-                    "slope is not charged to the certificate",
-                    type(exc).__name__,
-                    exc,
-                )
+                logger.info("row term sizes unavailable (%s: %s)", type(exc).__name__, exc)
         cached = (key, tape)
         evaluator._row_term_tape = cached
     return None if cached[1] is None else cached[1].sizes(np.asarray(x, dtype=np.float64))
