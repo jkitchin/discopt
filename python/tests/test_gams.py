@@ -722,7 +722,7 @@ class TestGamsParseErrors:
 
 
 class TestGamsParseWarnings:
-    def test_unsupported_while_warns(self):
+    def test_endless_while_is_refused(self):
         src = textwrap.dedent("""\
             Free Variable x ;
             Equations eq1 ;
@@ -731,7 +731,7 @@ class TestGamsParseWarnings:
             Model m / all / ;
             Solve m using NLP minimizing x ;
         """)
-        with pytest.warns(UserWarning, match="'while'.*not.*supported.*skipped"):
+        with pytest.raises(GamsParseError, match="did not end"):
             parse_gams(src)
 
     def test_unsupported_execute_warns(self):
@@ -746,7 +746,7 @@ class TestGamsParseWarnings:
         with pytest.warns(UserWarning, match="'execute'.*not supported.*skipped"):
             parse_gams(src)
 
-    def test_unrecognized_ident_warns(self):
+    def test_unrecognized_statement_is_refused(self):
         src = textwrap.dedent("""\
             Free Variable x ;
             Equations eq1 ;
@@ -755,7 +755,7 @@ class TestGamsParseWarnings:
             Model m / all / ;
             Solve m using NLP minimizing x ;
         """)
-        with pytest.warns(UserWarning, match="Unrecognized.*somethingWeird.*skipped"):
+        with pytest.raises(GamsParseError, match="Unrecognized.*somethingWeird"):
             parse_gams(src)
 
     def test_no_warning_for_valid_model(self):

@@ -113,11 +113,76 @@ _STRING_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
 
 
 _SET_DIRECTIVE_RE = re.compile(
-    r"^\$(?:if\s+not\s+set\s+(?P<guard>\w+)\s+\$)?"
-    r"(?:set|setglobal|setlocal)\s+(?P<name>\w+)\s*(?P<value>.*?)\s*$",
+    r"^\$(?:set|setglobal|setlocal)\s+(?P<name>\w+)\s*(?P<value>.*?)\s*$",
     re.I,
 )
+#: ``$if [not] set NAME action`` and ``$if [not] 'text' == 'text' action``.
+_IF_DIRECTIVE_RE = re.compile(
+    r"^\$ifi?\s+(?P<not>not\s+)?(?:set\s+(?P<name>\w+)|"
+    r"(?P<a>'[^']*'|\"[^\"]*\"|\S+)\s*==\s*(?P<b>'[^']*'|\"[^\"]*\"|\S+))\s+(?P<action>.*)$",
+    re.I,
+)
+#: Control lines that bring in, or choose between, pieces of the model's text.
+_MODEL_TEXT_DIRECTIVES = frozenset(
+    "include batinclude sysinclude libinclude load loaddc loadm loadr ifthen iftheni ifthene "
+    "elseif elseifi elseife else goto onembeddedcode".split()
+)
 _COMPILE_VAR_RE = re.compile(r"%([A-Za-z_][\w.]*)%")
+
+
+def _conditional_action(line: str, lineno: int, defined: dict[str, str]) -> str:
+    """The control line a ``$if`` line leaves to run, or ``""`` when it leaves none.
+
+    A ``$if`` that would put text in the model, or whose condition this reader
+    cannot decide, is refused. ``%gams.u1%`` and the like are empty here: there is
+    no GAMS command line.
+    """
+    m = _IF_DIRECTIVE_RE.match(line)
+    action = m.group("action") if m else line[1:].partition("$")[1] + line[1:].partition("$")[2]
+    if m:
+        if m.group("name"):
+            holds = m.group("name").lower() in defined
+        else:
+
+            def text(side: str) -> str:
+                sub = _COMPILE_VAR_RE.sub(lambda v: _compile_var(v, lineno, defined), side)
+                return sub[1:-1] if sub[:1] in ("'", '"') else sub
+
+            a, b = text(m.group("a")), text(m.group("b"))
+            holds = a.lower() == b.lower() if line[3:4] in ("i", "I") else a == b
+        if holds == bool(m.group("not")):
+            return ""
+    word = re.match(r"\$\s*([A-Za-z]+)", action)
+    known = word.group(1).lower() if word else ""
+    if m and _SET_DIRECTIVE_RE.match(action):
+        return action
+    if known not in ("abort", "error", "exit", "stop", "terminate", "log", "title", "show"):
+        raise GamsParseError(f"The $if at line {lineno} is not supported by the GAMS reader")
+    return ""
+
+
+def _compile_var(m: re.Match, lineno: int, defined: dict[str, str]) -> str:
+    name = m.group(1).lower()
+    if name in defined:
+        return defined[name]
+    if name.startswith("gams."):
+        return ""
+    if name.startswith(("modelstat.", "solvestat.", "solprint.")):
+        return str(m.group(1))  # a status or listing code; refused if a model reads it
+    raise GamsParseError(f"Undefined compile-time variable %{m.group(1)}% at line {lineno}")
+
+
+def _cut_line_comment(line: str, mark: str) -> str:
+    """*line* without the end-of-line comment that starts at an unquoted *mark*."""
+    quote = ""
+    for i, ch in enumerate(line):
+        if quote:
+            quote = "" if ch == quote else quote
+        elif line.startswith(mark, i):
+            return line[:i]
+        elif ch in "'\"":
+            quote = ch
+    return line
 
 
 def _substitute_compile_vars(src: str) -> str:
@@ -126,13 +191,16 @@ def _substitute_compile_vars(src: str) -> str:
     MINLPLib writes ``$if not set NLP $set NLP NLP`` and then ``Solve m using
     %NLP% ...``. The tokenizer used to drop every ``%`` it met, which read that
     as ``NLP`` only by accident; it now refuses unknown characters (#1666), so
-    the substitution GAMS performs is done here. Control lines are left for the
+    the substitution GAMS performs is done here, as are ``$if`` conditions and
+    ``$eolcom`` comments. Control lines are left for the
     tokenizer to skip, and so is a ``$ontext`` block. A reference to a variable
     no ``$set`` defined is refused.
     """
     defined: dict[str, str] = {}
     out: list[str] = []
     in_text = False
+    eol_mark = "!!"
+    eol_on = False
     for line in src.split("\n"):
         head = line.lstrip().lower()
         if line.startswith("$"):
@@ -140,27 +208,34 @@ def _substitute_compile_vars(src: str) -> str:
                 in_text = True
             elif head.startswith("$offtext"):
                 in_text = False
-            m = _SET_DIRECTIVE_RE.match(line)
+            elif not in_text and head.startswith("$eolcom"):
+                eol_mark, eol_on = head[len("$eolcom") :].strip() or eol_mark, True
+            elif not in_text and head.startswith(("$oneolcom", "$offeolcom")):
+                eol_on = head.startswith("$on")
+            elif not in_text and head.startswith(("$inlinecom", "$oninline")):
+                raise GamsParseError(
+                    f"Inline comments ({line.split()[0]}) at line {len(out) + 1} are not "
+                    "supported by the GAMS reader"
+                )
+            control = line
+            if not in_text and re.match(r"\$if[ie]?\s", head):
+                control = _conditional_action(line, len(out) + 1, defined)
+            m = _SET_DIRECTIVE_RE.match(control)
             if m and not in_text:
-                guard = m.group("guard")
-                if guard is None or guard.lower() not in defined:
-                    value = m.group("value")
-                    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                        value = value[1:-1]
-                    defined[m.group("name").lower()] = value
+                value = m.group("value")
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                    value = value[1:-1]
+                defined[m.group("name").lower()] = value
             out.append(line)
             continue
+        if eol_on and not in_text and not line.startswith("*"):
+            line = _cut_line_comment(line, eol_mark)
         if in_text or "%" not in line:
             out.append(line)
             continue
 
         def sub(m: re.Match, lineno: int = len(out) + 1) -> str:
-            name = m.group(1).lower()
-            if name not in defined:
-                raise GamsParseError(
-                    f"Undefined compile-time variable %{m.group(1)}% at line {lineno}"
-                )
-            return defined[name]
+            return _compile_var(m, lineno, defined)
 
         out.append(_COMPILE_VAR_RE.sub(sub, line))
     return "\n".join(out)
@@ -211,6 +286,12 @@ def _tokenize(src: str) -> list[Token]:
                     line += src.count("\n", i, end.end())
                     i = end.end()
                     continue
+                if directive and directive.group().lower() in _MODEL_TEXT_DIRECTIVES:
+                    # Skipping one of these changes the model text itself: data is
+                    # missing, or both arms of a conditional are read.
+                    raise GamsParseError(
+                        f"${directive.group()} at line {line} is not supported by the GAMS reader"
+                    )
                 while i < n and src[i] != "\n":
                     i += 1
                 continue
@@ -231,6 +312,12 @@ def _tokenize(src: str) -> list[Token]:
             tokens.append(Token(_Tok.SYMBOL, src[i : i + 3].lower(), line, col))
             i += 3
             col += 3
+            continue
+        # Relations, and the circular lag/lead ``++`` / ``--`` (index positions only).
+        if src[i : i + 2] in ("<=", ">=", "<>", "++", "--"):
+            tokens.append(Token(_Tok.SYMBOL, src[i : i + 2], line, col))
+            i += 2
+            col += 2
             continue
         if i + 1 < n and src[i : i + 2] == "**":
             tokens.append(Token(_Tok.SYMBOL, "**", line, col))
@@ -259,7 +346,9 @@ def _tokenize(src: str) -> list[Token]:
                 i = m.end()
                 continue
         # single char symbols
-        if ch in "()[]{},.;:+-*/=<>":
+        if ch in "[]{}":  # GAMS's other spellings of parentheses
+            ch = "(" if ch in "[{" else ")"
+        if ch in "(),.;:+-*/=<>":
             tokens.append(Token(_Tok.SYMBOL, ch, line, col))
             i += 1
             col += 1
@@ -284,6 +373,7 @@ class GamsSet:
     elements: list[str]
     description: str = ""
     domain: list[str] = field(default_factory=list)
+    tuples: list[tuple[str, ...]] = field(default_factory=list)  # of a multi-dimensional set
 
 
 @dataclass
@@ -347,6 +437,8 @@ class GamsBound:
 class GamsModel:
     name: str
     equations: list[str] = field(default_factory=list)  # or ["all"]
+    #: For ``/all/``: the equations declared before the Model statement.
+    declared: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -400,6 +492,37 @@ class ExprLabel:
     """
 
     value: str
+
+
+class _Label(str):
+    """A quoted element label in a domain list, never the name of a set."""
+
+
+class _SetIndex(str):
+    """An index inside ``s(i)`` of a domain: it may already be under control."""
+
+
+@dataclass
+class ExprLag:
+    """``i-1``, ``i+2`` or the circular ``i++1`` / ``i--1`` in an index position."""
+
+    name: str
+    sign: int
+    offset: object
+    circular: bool
+
+
+@dataclass
+class ExprDollar:
+    """``value$cond``: the value where the condition holds, 0 elsewhere."""
+
+    value: object
+    cond: object
+
+
+@dataclass
+class ExprNot:
+    operand: object
 
 
 @dataclass
@@ -464,6 +587,57 @@ class ExprOrd:
     set_name: str
 
 
+# Executable statements, in source order. ``GamsBound`` and ``GamsSolve`` are the
+# other two kinds a program holds.
+@dataclass
+class StmtAssign:
+    name: str
+    domain: list
+    dollar_cond: object
+    expr: object
+    is_set: bool = False
+
+
+@dataclass
+class StmtLoop:
+    index_names: list
+    dollar_cond: object
+    body: list
+
+
+@dataclass
+class StmtIf:
+    branches: list[tuple]  # (condition or None for ``else``, body)
+
+
+@dataclass
+class StmtWhile:
+    cond: object
+    body: list
+    until: bool  # ``repeat(body until cond)``
+
+
+@dataclass
+class StmtFor:
+    name: str
+    start: object
+    stop: object
+    step: object
+    down: bool
+    body: list
+
+
+#: Statements a ``while``/``for``/``repeat`` may run before it is refused.
+_MAX_LOOP_PASSES = 100_000
+
+
+class _SolveReached(Exception):
+    """Control flow: the program ran into its first ``Solve``."""
+
+    def __init__(self, solve: GamsSolve):
+        self.solve = solve
+
+
 # ── Recursive-descent parser ──────────────────────────────────
 class GamsParseError(Exception):
     pass
@@ -495,6 +669,13 @@ def _references_name(node, name: str) -> bool:
         isinstance(n, ExprRef | ExprIndex | ExprAttr) and n.name.lower() == key
         for n in _iter_ast(node)
     )
+
+
+def _conjunction(a, b):
+    """The condition ``a and b``, where ``None`` means no condition."""
+    if a is None or b is None:
+        return b if a is None else a
+    return ExprBinOp("and", a, b)
 
 
 def _attr_error(node: "ExprAttr") -> "GamsParseError":
@@ -533,13 +714,17 @@ class _Parser:
         self.variables: dict[str, GamsVariable] = {}
         self.equations: dict[str, GamsEquation] = {}
         self.equation_defs: list[GamsEquationDef] = []
-        self.bounds: list[GamsBound] = []
         self.models: dict[str, GamsModel] = {}
         self.solves: list[GamsSolve] = []
         self.post_solve_reports: list = []
         self.options: dict[str, str] = {}
-        self.param_assigns: list[tuple] = []  # (name, domain, dollar, expr)
-        self.loop_stmts: list[tuple] = []  # (kind, index_names, body_tokens)
+        #: Executable statements in source order. GAMS runs them one after
+        #: another, so a bound or parameter read before a later assignment keeps
+        #: the earlier value, and nothing after a ``Solve`` can change its model.
+        self.program: list = []
+        self._depth = 0  # nesting of loop/if bodies
+        self._symbols: dict[str, str] = {}  # lower-case name -> declared spelling
+        self._kinds: dict[str, str] = {}  # lower-case name -> kind of symbol
 
     # ── Helpers ──
 
@@ -582,6 +767,40 @@ class _Parser:
     def _skip_semi(self):
         if self._match_sym(";"):
             self._advance()
+
+    def _end_statement(self):
+        """Require the statement to end here.
+
+        Leftover text used to be skipped token by token, which read
+        ``a = 1 + 9$(0);`` as ``a = 10``.
+        """
+        t = self._cur()
+        if self._match_sym(";"):
+            self._advance()
+        elif self._at_end() or (self._depth and self._match_sym(")")):
+            pass
+        elif t.line > self.tokens[self.pos - 1].line and self._cur_kw() in self._STATEMENT_KW:
+            pass  # GAMS lets a keyword on a new line end the statement before it
+        else:
+            raise GamsParseError(
+                f"Unexpected {t.value!r} at line {t.line}, column {t.col}: "
+                "expected ';' at the end of the statement"
+            )
+
+    def _declare(self, name: str, kind: str, *, again: bool = False) -> str:
+        """Record a declared name and return its first spelling (GAMS ignores case).
+
+        One name is one symbol, so a second declaration is refused unless *again*
+        allows it for the same *kind*.
+        """
+        known = self._kinds.setdefault(name.lower(), kind)
+        spelled = self._symbols.get(name.lower())
+        if spelled is not None and (known != kind or not again):
+            raise GamsParseError(f"{name!r} is declared again, as a {kind}; it is a {known}")
+        return self._symbols.setdefault(name.lower(), name)
+
+    def _symbol(self, name: str) -> str:
+        return self._symbols.get(name.lower(), name)
 
     # ── Labels and explanatory text (#1666) ──
 
@@ -631,7 +850,7 @@ class _Parser:
                 raise GamsParseError(
                     f"Expected a label at line {t.line}, column {t.col}, got {t.value!r}"
                 )
-            if self._match_sym("."):
+            if self._match_sym(".") and self._peek(1).value != "(":
                 self._advance()
                 continue
             return parts
@@ -676,6 +895,7 @@ class _Parser:
     _ALIAS_KW = {"alias"}
     _VARTYPE_KW = {
         "positive",
+        "nonnegative",
         "negative",
         "free",
         "binary",
@@ -692,7 +912,26 @@ class _Parser:
         "system",
         "acronym",
         "acronyms",
+        "putclose",
+        "execute_unload",
     }
+
+    _STATEMENT_KW = (
+        _SET_KW
+        | _SCALAR_KW
+        | _PARAM_KW
+        | _TABLE_KW
+        | _VAR_KW
+        | _EQ_KW
+        | _MODEL_KW
+        | _SOLVE_KW
+        | _OPTION_KW
+        | _DISPLAY_KW
+        | _ABORT_KW
+        | _ALIAS_KW
+        | _VARTYPE_KW
+        | {"loop", "if", "for", "while", "repeat"}
+    )
 
     def _cur_kw(self) -> str | None:
         t = self._cur()
@@ -704,155 +943,171 @@ class _Parser:
 
     def parse(self):
         while not self._at_end():
-            kw = self._cur_kw()
-            if kw in self._SET_KW:
-                self._parse_set_decl()
-            elif kw in self._ALIAS_KW:
-                self._parse_alias()
-            elif kw in self._SCALAR_KW:
-                self._parse_scalar_decl()
-            elif kw in self._PARAM_KW:
-                self._parse_param_decl()
-            elif kw in self._TABLE_KW:
-                self._parse_table_decl()
-            elif kw in self._VARTYPE_KW:
-                self._parse_variable_decl()
-            elif kw in self._VAR_KW:
-                self._parse_variable_decl()
-            elif kw in self._EQ_KW:
-                self._parse_equation_decl()
-            elif kw in self._MODEL_KW:
-                self._parse_model_decl()
-            elif kw in self._SOLVE_KW:
-                self._parse_solve_stmt()
-            elif kw in self._OPTION_KW:
-                self._parse_option_stmt()
-            elif kw in self._DISPLAY_KW:
+            if not any(isinstance(stmt, GamsSolve) for stmt in self.program):
+                self._parse_statement()
+                continue
+            # The model is fixed at the first Solve. What follows is reporting or
+            # another solve; text this reader does not know there cannot change it.
+            start = self.pos
+            try:
+                self._parse_statement()
+            except GamsParseError:
+                self._depth = 0
+                self.pos = max(self.pos, start + 1)
                 self._skip_to_semi()
-            elif kw in self._ABORT_KW:
-                self._skip_to_semi()
-            elif kw == "loop":
-                self._parse_loop_stmt()
-            elif kw == "for":
-                self._parse_loop_stmt()  # for has same structure as loop
-            elif kw == "while":
-                self._parse_while_stmt()
-            elif kw == "repeat":
-                self._parse_repeat_stmt()
-            elif kw in ("if", "ifthen"):
-                self._parse_if_stmt()
-            elif kw in self._UNSUPPORTED_KW:
-                t = self._cur()
-                warnings.warn(
-                    f"GAMS '{t.value}' statement at line {t.line} is not supported "
-                    f"and was skipped. The resulting model may be incomplete.",
-                    stacklevel=2,
-                )
-                self._skip_to_semi()
-            elif self._is_equation_def():
-                self._parse_equation_def()
-            elif self._is_bound_assign():
-                self._parse_bound_assign()
-            elif self._is_param_assign():
-                self._parse_param_assign_stmt()
-            else:
-                t = self._cur()
-                if t.kind == _Tok.IDENT:
-                    warnings.warn(
-                        f"Unrecognized GAMS statement '{t.value}' at line {t.line} "
-                        f"was skipped. The resulting model may be incomplete.",
-                        stacklevel=2,
-                    )
-                self._advance()
+
+    def _parse_statement(self):
+        kw = self._cur_kw()
+        t = self._cur()
+        if self._match_sym(";"):
+            self._advance()
+        elif self._is_equation_def():
+            self._parse_equation_def()
+        elif self._is_bound_assign():
+            self._parse_bound_assign()
+        elif self._is_assign():
+            self._parse_assign_stmt()
+        elif kw in self._SET_KW:
+            self._parse_set_decl()
+        elif kw in self._ALIAS_KW:
+            self._parse_alias()
+        elif kw in self._SCALAR_KW:
+            self._parse_scalar_decl()
+        elif kw in self._PARAM_KW:
+            self._parse_param_decl()
+        elif kw in self._TABLE_KW:
+            self._parse_table_decl()
+        elif kw in self._VARTYPE_KW or kw in self._VAR_KW:
+            self._parse_variable_decl()
+        elif kw in self._EQ_KW:
+            self._parse_equation_decl()
+        elif kw in self._MODEL_KW:
+            self._parse_model_decl()
+        elif kw in self._SOLVE_KW:
+            self._parse_solve_stmt()
+        elif kw in self._OPTION_KW:
+            self._parse_option_stmt()
+        elif kw in self._DISPLAY_KW or kw in self._ABORT_KW:
+            self._skip_to_semi()
+        elif kw == "loop":
+            self._parse_loop_stmt()
+        elif kw == "for":
+            self._parse_for_stmt()
+        elif kw == "while":
+            self._parse_while_stmt()
+        elif kw == "repeat":
+            self._parse_repeat_stmt()
+        elif kw == "if":
+            self._parse_if_stmt()
+        elif kw in self._UNSUPPORTED_KW:
+            warnings.warn(
+                f"GAMS '{t.value}' statement at line {t.line} is not supported "
+                f"and was skipped. The resulting model may be incomplete.",
+                stacklevel=2,
+            )
+            self._skip_to_semi()
+        elif self._is_option_attribute():
+            self._skip_to_semi()
+        else:
+            # Skipping it would build a different model with no more than a warning.
+            raise GamsParseError(f"Unrecognized GAMS statement {t.value!r} at line {t.line}")
+
+    def _is_option_attribute(self) -> bool:
+        """``m.limrow = 0;`` or ``e.scale(i) = 2;``: does not change the model."""
+        owned = {k.lower() for k in (*self.models, *self.equations)}
+        return self._cur_kw() in owned and self._peek(1).value == "."
 
     def _skip_to_semi(self):
+        depth = 0
         while not self._at_end() and not self._match_sym(";"):
+            if self._match_sym("("):
+                depth += 1
+            elif self._match_sym(")"):
+                if depth == 0 and self._depth:
+                    return  # the end of the enclosing loop/if body
+                depth -= 1
             self._advance()
         self._skip_semi()
 
     # ── Flow control (loop, if, for, while, repeat) ──
 
-    def _parse_loop_stmt(self):
-        """Parse: loop(set_name, body_statements) ;
+    def _parse_body(self, *stops: str) -> list:
+        """Statements up to the closing ``)`` (or a keyword in *stops*)."""
+        outer, self.program = self.program, []
+        self._depth += 1
+        try:
+            while not self._match_sym(")") and self._cur_kw() not in stops:
+                if self._at_end():
+                    raise GamsParseError("Unclosed '(' of a loop or if statement")
+                self._parse_statement()
+            return self.program
+        finally:
+            self.program = outer
+            self._depth -= 1
 
-        Executes body_statements for each element in the set.  The body
-        may contain parameter assignments or bound assignments.
-        """
-        self._advance()  # skip 'loop' / 'for'
-        self._expect(_Tok.SYMBOL, "(")
-        # Parse index set(s)
-        index_names = self._parse_index_list_for_loop()
-        self._expect(_Tok.SYMBOL, ",")
-        # Parse body statements until closing paren
-        body_tokens = self._collect_balanced_tokens("(", ")")
+    def _close_block(self, stmt) -> None:
         self._expect(_Tok.SYMBOL, ")")
-        self._skip_semi()
-        # Store for later execution during model build
-        self.loop_stmts.append(("loop", index_names, body_tokens))
+        self.program.append(stmt)
+        self._end_statement()
+
+    def _parse_loop_stmt(self):
+        """``loop(i$cond, statements);``"""
+        self._advance()
+        self._expect(_Tok.SYMBOL, "(")
+        names, cond = self._parse_index_list()
+        self._expect(_Tok.SYMBOL, ",")
+        self._close_block(StmtLoop(names, cond, self._parse_body()))
 
     def _parse_if_stmt(self):
-        """Parse: if(condition, true_body [, else_body]) ;"""
-        self._advance()  # skip 'if'
+        """``if(cond, statements elseif cond, statements else statements);``"""
+        self._advance()
         self._expect(_Tok.SYMBOL, "(")
-        # Collect entire if body until matching close paren
-        body_tokens = self._collect_balanced_tokens("(", ")")
-        self._expect(_Tok.SYMBOL, ")")
-        self._skip_semi()
-        self.loop_stmts.append(("if", [], body_tokens))
+        branches: list[tuple] = []
+        while True:
+            cond = self._parse_expr()
+            self._expect(_Tok.SYMBOL, ",")
+            branches.append((cond, self._parse_body("elseif", "else")))
+            if self._match_ident("elseif"):
+                self._advance()
+                continue
+            if self._match_ident("else"):
+                self._advance()
+                branches.append((None, self._parse_body()))
+            break
+        self._close_block(StmtIf(branches))
 
     def _parse_while_stmt(self):
-        """Parse: while(condition, body) ; — skip with warning."""
-        t = self._cur()
-        warnings.warn(
-            f"GAMS 'while' statement at line {t.line} is not fully supported "
-            f"and was skipped. The resulting model may be incomplete.",
-            stacklevel=2,
-        )
+        """``while(cond, statements);``"""
         self._advance()
-        self._skip_to_semi()
+        self._expect(_Tok.SYMBOL, "(")
+        cond = self._parse_expr()
+        self._expect(_Tok.SYMBOL, ",")
+        self._close_block(StmtWhile(cond, self._parse_body(), until=False))
 
     def _parse_repeat_stmt(self):
-        """Parse: repeat(body, condition) ; — skip with warning."""
-        t = self._cur()
-        warnings.warn(
-            f"GAMS 'repeat' statement at line {t.line} is not fully supported "
-            f"and was skipped. The resulting model may be incomplete.",
-            stacklevel=2,
-        )
+        """``repeat(statements until cond);``"""
         self._advance()
-        self._skip_to_semi()
+        self._expect(_Tok.SYMBOL, "(")
+        body = self._parse_body("until")
+        self._expect(_Tok.IDENT, "until")
+        self._close_block(StmtWhile(self._parse_expr(), body, until=True))
 
-    def _parse_index_list_for_loop(self) -> list[str]:
-        """Parse index names in a loop header, handling (i,j) or just i."""
-        names: list[str] = []
-        if self._match_sym("("):
+    def _parse_for_stmt(self):
+        """``for(k = a to|downto b by c, statements);``"""
+        self._advance()
+        self._expect(_Tok.SYMBOL, "(")
+        name = self._symbol(self._expect(_Tok.IDENT).value)
+        self._expect(_Tok.SYMBOL, "=")
+        start = self._parse_expr()
+        down = self._match_ident("downto")
+        self._expect(_Tok.IDENT, "downto" if down else "to")
+        stop = self._parse_expr()
+        step: object = ExprNum(1.0)
+        if self._match_ident("by"):
             self._advance()
-            while not self._match_sym(")"):
-                if self._cur().kind == _Tok.IDENT:
-                    names.append(self._advance().value)
-                elif self._match_sym(","):
-                    self._advance()
-                else:
-                    self._advance()
-            self._expect(_Tok.SYMBOL, ")")
-        else:
-            names.append(self._expect(_Tok.IDENT).value)
-        return names
-
-    def _collect_balanced_tokens(self, open_ch: str, close_ch: str) -> list[Token]:
-        """Collect tokens until matching close, respecting nesting."""
-        depth = 0
-        collected: list[Token] = []
-        while not self._at_end():
-            t = self._cur()
-            if t.kind == _Tok.SYMBOL and t.value == open_ch:
-                depth += 1
-            elif t.kind == _Tok.SYMBOL and t.value == close_ch:
-                if depth == 0:
-                    break
-                depth -= 1
-            collected.append(self._advance())
-        return collected
+            step = self._parse_expr()
+        self._expect(_Tok.SYMBOL, ",")
+        self._close_block(StmtFor(name, start, stop, step, down, self._parse_body()))
 
     # ── Lookahead helpers ──
 
@@ -862,7 +1117,7 @@ class _Parser:
             return False
         # scan ahead for ".."
         j = self.pos + 1
-        while j < len(self.tokens) and j < self.pos + 30:
+        while j < len(self.tokens):
             t = self.tokens[j]
             if t.kind == _Tok.SYMBOL and t.value == "..":
                 return True
@@ -890,116 +1145,141 @@ class _Parser:
                 return True
         return False
 
-    def _is_param_assign(self) -> bool:
-        """name(...) = expr ; where name is a known param or scalar."""
-        if self._cur().kind != _Tok.IDENT:
-            return False
-        name = self._cur().value.lower()
-        if name in {k.lower() for k in self.scalars} | {k.lower() for k in self.parameters}:
-            return True
-        return False
+    def _is_assign(self) -> bool:
+        """``name(...) = expr ;`` where name is a declared set, parameter or scalar."""
+        name = self._cur_kw()
+        owners = (*self.scalars, *self.parameters, *self.tables, *self.sets)
+        return name is not None and name in {k.lower() for k in owners}
 
     # ── Set declarations ──
 
     def _parse_set_decl(self):
         self._advance()  # skip 'set'/'sets'
         while not self._at_end() and not self._match_sym(";"):
-            name_tok = self._expect(_Tok.IDENT)
-            name = name_tok.value
+            name = self._declare(self._expect(_Tok.IDENT).value, "set", again=True)
             # optional domain
             domain: list[str] = []
             if self._match_sym("("):
                 domain = self._parse_domain()
+            old = self.sets.get(name)
+            domain = self._merge_domain(name, domain, old, old and (old.elements or old.tuples))
             desc = self._parse_decl_text()
             # data in /.../
-            elements: list[str] = []
+            elements: list[tuple[str, ...]] = []
             if self._match_sym("/"):
                 self._advance()  # skip /
                 elements = self._parse_set_elements()
                 self._expect(_Tok.SYMBOL, "/")
-            self.sets[name] = GamsSet(name, elements, desc, domain)
+            if len(domain) > 1 or any(len(e) > 1 for e in elements):
+                self.sets[name] = GamsSet(name, [], desc, domain, elements)
+            else:
+                self.sets[name] = GamsSet(name, [e[0] for e in elements], desc, domain)
             # optional comma between items
             if self._match_sym(","):
                 self._advance()
 
         self._skip_semi()
 
-    def _parse_set_elements(self) -> list[str]:
-        elements: list[str] = []
+    @staticmethod
+    def _merge_domain(name: str, domain: list[str], old, has_data) -> list[str]:
+        """The domain of a set or parameter that may have been declared before.
+
+        ``Set i 'resources'; ... Set i / r1*r5 /;`` declares once and fills in the
+        data later. A second set of data, or another domain, is refused.
+        """
+        if old is None:
+            return domain
+        if has_data or (domain and old.domain and domain != old.domain):
+            raise GamsParseError(f"{name!r} is declared again with other data or another domain")
+        return domain or old.domain
+
+    def _parse_set_elements(self) -> list[tuple[str, ...]]:
+        elements: list[tuple[str, ...]] = []
         while not self._at_end() and not self._match_sym("/"):
-            tok = self._cur()
-            parts = self._read_label_parts()
-            if len(parts) != 1:
-                raise GamsParseError(
-                    f"Multi-dimensional set element {'.'.join(parts)!r} at line "
-                    f"{tok.line} is not supported"
-                )
-            if self._match_sym("*"):  # range  a1*a5
-                self._advance()
-                end = self._read_label_parts()
-                if len(end) != 1:
-                    raise GamsParseError(f"Malformed set range at line {tok.line}")
-                elements.extend(self._expand_range(parts[0], end[0]))
-            else:
-                elements.append(parts[0])
+            elements.extend(self._read_label_keys())
             # The rest of the line up to ',' or '/' is the element's text.
             self._parse_decl_text()
             if self._match_sym(","):
                 self._advance()
-        return elements
+        return list(dict.fromkeys(elements))
+
+    def _read_label_keys(self) -> list[tuple[str, ...]]:
+        """The keys one data label stands for.
+
+        ``a``, ``a.b``, ``i1*i3``, ``(a,b).c`` and ``a.(b,c)``, with or without
+        blanks around the dots.
+        """
+        keys: list[tuple[str, ...]] = [()]
+        while True:
+            if self._match_sym("("):
+                self._advance()
+                choices: list[tuple[str, ...]] = []
+                while not self._match_sym(")"):
+                    choices.extend(self._read_label_keys())
+                    if self._match_sym(","):
+                        self._advance()
+                self._advance()
+            else:
+                parts = self._read_label_parts()
+                choices = [tuple(parts)]
+                if self._match_sym("*"):  # range  a1*a5
+                    line = self._advance().line
+                    end = self._read_label_parts()
+                    if len(end) != 1:
+                        raise GamsParseError(f"Malformed set range at line {line}")
+                    last = self._expand_range(parts[-1], end[0])
+                    choices = [(*parts[:-1], label) for label in last]
+            keys = [key + choice for key in keys for choice in choices]
+            if not self._match_sym("."):
+                return keys
+            self._advance()
 
     def _expand_range(self, start: str, end: str) -> list[str]:
-        """Expand 1*5 or i1*i5 style ranges."""
-        try:
-            return [str(x) for x in range(int(start), int(end) + 1)]
-        except ValueError:
-            pass
-        # try prefix+number pattern
-        m1 = re.match(r"([A-Za-z_]*)(\d+)$", start)
-        m2 = re.match(r"([A-Za-z_]*)(\d+)$", end)
-        if m1 and m2 and m1.group(1) == m2.group(1):
-            prefix = m1.group(1)
-            return [f"{prefix}{x}" for x in range(int(m1.group(2)), int(m2.group(2)) + 1)]
+        """Expand ``1*5``, ``i01*i12``, ``type-1*type-3`` or ``a*e``."""
+        m1 = re.fullmatch(r"(.*?)(\d+)", start)
+        m2 = re.fullmatch(r"(.*?)(\d+)", end)
+        if m1 and m2 and m1.group(1).lower() == m2.group(1).lower():
+            (prefix, first), last = m1.groups(), m2.group(2)
+            # Leading zeros are part of the label.
+            width = len(first) if first[0] == "0" else 0
+            labels = [f"{prefix}{k:0{width}d}" for k in range(int(first), int(last) + 1)]
+            if labels and labels[-1].lower() == end.lower():
+                return labels
+        elif len(start) == len(end) == 1 and start.isalpha() and end.isalpha():
+            if start <= end and start.isupper() == end.isupper():
+                return [chr(k) for k in range(ord(start), ord(end) + 1)]
         raise GamsParseError(f"Cannot expand set range {start}*{end}")
 
     # ── Alias ──
 
     def _parse_alias(self):
+        """``Alias (i,j,k), (a,b);`` -- the declared set may stand anywhere in its list."""
         self._advance()  # skip 'alias'
-        self._expect(_Tok.SYMBOL, "(")
-        names: list[str] = []
-        while not self._match_sym(")"):
-            if self._cur().kind == _Tok.IDENT:
-                names.append(self._advance().value)
-            elif self._match_sym(","):
-                self._advance()
-            else:
-                self._advance()
-        self._expect(_Tok.SYMBOL, ")")
-        self._skip_semi()
-        if len(names) >= 2:
-            original = names[0]
-            for alias_name in names[1:]:
-                self.aliases[alias_name] = original
+        while True:
+            names = self._parse_domain()
+            known = [n for n in names if n in self.sets or n in self.aliases]
+            if len(known) != 1:
+                raise GamsParseError(f"Alias ({', '.join(names)}) must name exactly one known set")
+            original = self.aliases.get(known[0], known[0])
+            for name in names:
+                if name != known[0]:
+                    self.aliases[self._declare(name, "set")] = original
+            if not self._match_sym(","):
+                break
+            self._advance()
+        self._end_statement()
 
     # ── Scalars ──
 
     def _parse_scalar_decl(self):
         self._advance()  # skip 'scalar'/'scalars'
         while not self._at_end() and not self._match_sym(";"):
-            name = self._expect(_Tok.IDENT).value
+            name = self._declare(self._expect(_Tok.IDENT).value, "parameter")
             desc = self._parse_decl_text()
             val = 0.0
             if self._match_sym("/"):
                 self._advance()
-                if self._cur().kind == _Tok.NUMBER:
-                    val = float(self._advance().value)
-                elif self._match_sym("-"):
-                    self._advance()
-                    val = -float(self._expect(_Tok.NUMBER).value)
-                elif self._match_sym("+"):
-                    self._advance()
-                    val = float(self._expect(_Tok.NUMBER).value)
+                val = 0.0 if self._match_sym("/") else self._read_signed_value()
                 self._expect(_Tok.SYMBOL, "/")
             self.scalars[name] = GamsScalar(name, val, desc)
             if self._match_sym(","):
@@ -1009,48 +1289,112 @@ class _Parser:
     # ── Domain parsing ──
 
     def _parse_domain(self) -> list[str]:
-        """Parse (i, j, k) domain list, consuming parens.
-
-        Entries may be set/alias names (``x.lo(s1)``) or concrete quoted
-        element labels (``x.lo('1')`` / ``x.lo('1', '2')``). A quoted label is
-        captured verbatim; downstream (`_apply_bounds`) treats any entry that is
-        not a known set name as a literal single element, which is how
-        heterogeneous per-element bounds emitted by `to_gams` round-trip (X-2,
-        #413).
-        """
+        """The plain ``(i, j, *)`` domain of a declaration."""
         self._expect(_Tok.SYMBOL, "(")
         names: list[str] = []
-        while not self._match_sym(")"):
-            if self._cur().kind in (_Tok.IDENT, _Tok.STRING):
+        while True:
+            if self._match_sym("*"):
                 names.append(self._advance().value)
-            elif self._match_sym(","):
-                self._advance()
             else:
-                self._advance()
+                names.append(self._symbol(self._expect(_Tok.IDENT).value))
+            if not self._match_sym(","):
+                break
+            self._advance()
         self._expect(_Tok.SYMBOL, ")")
         return names
+
+    # ── Controlling indices ──
+
+    _LAG_OPS = {"+": (1, False), "-": (-1, False), "++": (1, True), "--": (-1, True)}
+
+    def _parse_controlled(self) -> tuple[list, object]:
+        """``( item, item, ... )`` as ``(entries, condition or None)``.
+
+        An item is a set or alias, a quoted label (kept as :class:`_Label`, so a
+        label spelled like a set is not mistaken for it), a lag ``i+1``, or a
+        set-conditioned index ``s(i)``, which ranges over ``i`` where ``s`` holds.
+        """
+        self._expect(_Tok.SYMBOL, "(")
+        entries: list = []
+        cond: object = None
+        while True:
+            t = self._cur()
+            if t.kind in (_Tok.STRING, _Tok.NUMBER):
+                entries.append(_Label(self._advance().value))
+            else:
+                name = self._symbol(self._expect(_Tok.IDENT).value)
+                nxt = self._cur()
+                if self._match_sym("("):
+                    inner, more = self._parse_controlled()
+                    refs = [self._as_index(e) for e in inner]
+                    entries.extend(self._set_index(e) for e in inner)
+                    cond = _conjunction(cond, _conjunction(ExprIndex(name, refs), more))
+                elif nxt.kind == _Tok.SYMBOL and nxt.value in self._LAG_OPS:
+                    entries.append(self._parse_lag(name))
+                else:
+                    entries.append(name)
+            if not self._match_sym(","):
+                break
+            self._advance()
+        self._expect(_Tok.SYMBOL, ")")
+        return entries, cond
+
+    @staticmethod
+    def _set_index(entry):
+        plain = isinstance(entry, str) and not isinstance(entry, _Label)
+        return _SetIndex(entry) if plain else entry
+
+    @staticmethod
+    def _as_index(entry):
+        if isinstance(entry, _Label):
+            return ExprLabel(str(entry))
+        return ExprRef(entry) if isinstance(entry, str) else entry
+
+    def _parse_lag(self, name: str) -> ExprLag:
+        op = self._advance()
+        sign, circular = self._LAG_OPS[op.value]
+        offset = self._parse_atom()
+        if not (self._match_sym(",") or self._match_sym(")")):
+            raise GamsParseError(
+                f"The lag or lead of {name!r} at line {op.line} needs parentheses around its offset"
+            )
+        return ExprLag(name, sign, offset, circular)
+
+    def _parse_statement_target(self) -> tuple[list, object]:
+        """The ``(domain)$cond`` after the name an equation or assignment writes."""
+        entries: list = []
+        cond: object = None
+        if self._match_sym("("):
+            entries, cond = self._parse_controlled()
+        while self._match_sym("$"):
+            cond = _conjunction(cond, self._parse_dollar_cond())
+        return entries, cond
 
     # ── Parameters ──
 
     def _parse_param_decl(self):
         self._advance()  # skip 'parameter'/'parameters'
         while not self._at_end() and not self._match_sym(";"):
-            name = self._expect(_Tok.IDENT).value
+            name = self._declare(self._expect(_Tok.IDENT).value, "parameter", again=True)
+            if name in self.scalars or name in self.tables:
+                raise GamsParseError(f"{name!r} is declared again, as a parameter")
             domain: list[str] = []
             if self._match_sym("("):
                 domain = self._parse_domain()
+            old = self.parameters.get(name)
+            domain = self._merge_domain(name, domain, old, old and old.data)
             desc = self._parse_decl_text()
             data: dict = {}
             if self._match_sym("/"):
                 self._advance()
-                data = self._parse_param_data()
+                data = self._parse_param_data(indexed=bool(domain))
                 self._expect(_Tok.SYMBOL, "/")
             self.parameters[name] = GamsParameter(name, domain, data, desc)
             if self._match_sym(","):
                 self._advance()
         self._skip_semi()
 
-    def _parse_param_data(self) -> dict:
+    def _parse_param_data(self, *, indexed: bool = False) -> dict:
         """``label[.label] value`` records between the slashes of a Parameter.
 
         #1333: the label/value split used to be a one-token lookahead --
@@ -1072,11 +1416,14 @@ class _Parser:
         data: dict = {}
         while not self._at_end() and not self._match_sym("/"):
             start = self.pos
-            keys: list[str] = []
-            if self._cur().kind in (_Tok.IDENT, _Tok.NUMBER, _Tok.STRING) and not (
-                self._cur_is_inf()
+            keys: list[tuple[str, ...]] = []
+            if (
+                self._cur().kind in (_Tok.IDENT, _Tok.NUMBER, _Tok.STRING) or self._match_sym("(")
+            ) and not (
+                # ``inf`` is a value, unless a value follows it: then it is a label.
+                self._cur_is_inf() and not (indexed and self._peek(1).kind == _Tok.NUMBER)
             ):
-                keys = self._read_label_parts()
+                keys = self._read_label_keys()
             if keys and not self._value_follows():
                 # No value after the label. An IDENT label keeps GAMS's
                 # value-less form (``/a, b, c/`` -> 0.0); a lone NUMBER was the
@@ -1086,8 +1433,11 @@ class _Parser:
                     keys = []
             val_line = self._cur().line
             val = self._read_signed_value() if self._value_follows() else 0.0
-            key = tuple(keys) if len(keys) > 1 else (keys[0] if keys else ("",))
-            data[key] = val
+            for label in keys or [("",)]:
+                key = label if len(label) > 1 or not keys else label[0]
+                if key in data:
+                    raise GamsParseError(f"The data key {key!r} at line {val_line} is given twice")
+                data[key] = val
             if self._match_sym(","):
                 self._advance()
             elif not self._match_sym("/") and self._cur().line == val_line:
@@ -1139,10 +1489,15 @@ class _Parser:
         is refused.
         """
         self._advance()  # skip 'table'
-        name = self._expect(_Tok.IDENT).value
+        name = self._declare(self._expect(_Tok.IDENT).value, "parameter", again=True)
+        if name in self.scalars or name in self.tables:
+            raise GamsParseError(f"{name!r} is declared again, as a table")
         domain: list[str] = []
         if self._match_sym("("):
             domain = self._parse_domain()
+        old = self.parameters.get(name)
+        domain = self._merge_domain(name, domain, old, old and old.data)
+        self.parameters.pop(name, None)
         desc = self._parse_decl_text(whole_line=True)
         lines: list[list[Token]] = []
         while not self._at_end() and not self._match_sym(";"):
@@ -1243,14 +1598,14 @@ class _Parser:
         explicit_type = False
         kw = self._cur_kw()
         if kw in self._VARTYPE_KW:
-            var_type = kw
+            var_type = "positive" if kw == "nonnegative" else kw
             explicit_type = True
             self._advance()
         # optional 'variable'/'variables' keyword
         if self._cur_kw() in self._VAR_KW:
             self._advance()
         while not self._at_end() and not self._match_sym(";"):
-            name = self._expect(_Tok.IDENT).value
+            name = self._declare(self._expect(_Tok.IDENT).value, "variable", again=True)
             domain: list[str] = []
             if self._match_sym("("):
                 domain = self._parse_domain()
@@ -1303,7 +1658,7 @@ class _Parser:
     def _parse_equation_decl(self):
         self._advance()  # skip 'equation'/'equations'
         while not self._at_end() and not self._match_sym(";"):
-            name = self._expect(_Tok.IDENT).value
+            name = self._declare(self._expect(_Tok.IDENT).value, "equation", again=True)
             domain: list[str] = []
             if self._match_sym("("):
                 domain = self._parse_domain()
@@ -1316,111 +1671,131 @@ class _Parser:
     # ── Equation definitions ──
 
     def _parse_equation_def(self):
-        name = self._expect(_Tok.IDENT).value
-        domain: list[str] = []
-        if self._match_sym("("):
-            domain = self._parse_domain()
-        dollar_cond = None
-        if self._match_sym("$"):
-            dollar_cond = self._parse_dollar_cond()
+        name = self._symbol(self._expect(_Tok.IDENT).value)
+        domain, dollar_cond = self._parse_statement_target()
         self._expect(_Tok.SYMBOL, "..")
         lhs = self._parse_expr()
         sense_tok = self._advance()
         sense = sense_tok.value.lower()
+        if sense not in ("=e=", "=l=", "=g="):
+            raise GamsParseError(
+                f"Expected =e=, =l= or =g= in equation {name!r} at line {sense_tok.line}, "
+                f"got {sense_tok.value!r}"
+            )
         rhs = self._parse_expr()
-        self._skip_semi()
+        self._end_statement()
         self.equation_defs.append(GamsEquationDef(name, domain, dollar_cond, lhs, sense, rhs))
 
     # ── Bound assignments ──
 
     def _parse_bound_assign(self):
-        var_name = self._expect(_Tok.IDENT).value
+        var_name = self._symbol(self._expect(_Tok.IDENT).value)
         self._expect(_Tok.SYMBOL, ".")
         suffix = self._expect(_Tok.IDENT).value.lower()
-        domain: list[str] = []
-        if self._match_sym("("):
-            domain = self._parse_domain()
-        dollar_cond = None
-        if self._match_sym("$"):
-            dollar_cond = self._parse_dollar_cond()
+        domain, dollar_cond = self._parse_statement_target()
         self._expect(_Tok.SYMBOL, "=")
         expr = self._parse_expr()
-        self._skip_semi()
-        self.bounds.append(GamsBound(var_name, suffix, domain, dollar_cond, expr))
+        self._end_statement()
+        self.program.append(GamsBound(var_name, suffix, domain, dollar_cond, expr))
 
-    # ── Parameter assignment ──
+    # ── Set, parameter and scalar assignment ──
 
-    def _parse_param_assign_stmt(self):
-        name = self._expect(_Tok.IDENT).value
-        domain: list[str] = []
-        if self._match_sym("("):
-            domain = self._parse_domain()
-        dollar_cond = None
-        if self._match_sym("$"):
-            dollar_cond = self._parse_dollar_cond()
+    def _parse_assign_stmt(self):
+        name = self._symbol(self._expect(_Tok.IDENT).value)
+        domain, dollar_cond = self._parse_statement_target()
         self._expect(_Tok.SYMBOL, "=")
         expr = self._parse_expr()
-        self._skip_semi()
+        self._end_statement()
         if self.solves and (_contains_attr(expr) or _contains_attr(dollar_cond)):
             # Post-solve reporting (``MODELSTAT = m.modelstat;``, #2002): it
             # reads the solve's results, and GAMS executes it after the model
             # is generated, so it cannot change the model this reader builds.
-            # Kept for inspection, never evaluated.
             self.post_solve_reports.append((name, domain, dollar_cond, expr))
-            return
-        self.param_assigns.append((name, domain, dollar_cond, expr))
+        self.program.append(StmtAssign(name, domain, dollar_cond, expr, is_set=name in self.sets))
 
     # ── Model / Solve / Option ──
 
     def _parse_model_decl(self):
+        """``Model m "text" / e1, e2 /, n / all - e3 /, k / m + e4 /;``"""
         self._advance()  # skip 'model'
-        name = self._expect(_Tok.IDENT).value
-        self._parse_decl_text()  # explanatory text
-        self._expect(_Tok.SYMBOL, "/")
-        eqs: list[str] = []
-        if self._match_ident("all"):
-            eqs = ["all"]
-            self._advance()
-        else:
-            while not self._match_sym("/"):
-                if self._cur().kind == _Tok.IDENT:
-                    eqs.append(self._advance().value)
-                elif self._match_sym(","):
-                    self._advance()
-                else:
-                    self._advance()
-        self._expect(_Tok.SYMBOL, "/")
+        while not self._at_end() and not self._match_sym(";"):
+            name = self._declare(self._expect(_Tok.IDENT).value, "model")
+            self._parse_decl_text()  # explanatory text
+            self._expect(_Tok.SYMBOL, "/")
+            self.models[name] = self._parse_model_equations()
+            self.models[name].name = name
+            self._expect(_Tok.SYMBOL, "/")
+            if self._match_sym(","):
+                self._advance()
         self._skip_semi()
-        self.models[name] = GamsModel(name, eqs)
+
+    def _parse_model_equations(self) -> GamsModel:
+        declared = list(self.equations)
+        eqs: list[str] = []
+        only_all = False
+        remove = False
+        while not self._match_sym("/"):
+            if self._match_sym(",") or self._match_sym("+") or self._match_sym("-"):
+                remove = self._advance().value == "-"
+                continue
+            item = self._symbol(self._expect(_Tok.IDENT).value)
+            if item.lower() == "all":
+                names = declared
+            elif item in self.models:
+                other = self.models[item]
+                names = other.declared if other.equations == ["all"] else other.equations
+            elif item in self.equations:
+                names = [item]
+            else:
+                raise GamsParseError(f"Model statement names the unknown equation {item!r}")
+            if self._match_sym("."):  # MCP pair ``equation.variable``
+                self._advance()
+                self._expect(_Tok.IDENT)
+            only_all = item.lower() == "all" and not eqs and not remove
+            if remove:
+                eqs = [e for e in eqs if e not in names]
+            else:
+                eqs += [e for e in names if e not in eqs]
+            remove = False
+        return GamsModel("", ["all"] if only_all else eqs, declared)
 
     def _parse_solve_stmt(self):
+        """``Solve m using lp minimizing z;`` with the two clauses in either order.
+
+        Objectiveless model types (CNS, MCP) have no sense keyword and no
+        objective variable; they are feasibility / square-system solves.
+        """
         self._advance()  # skip 'solve'
-        model_name = self._expect(_Tok.IDENT).value
-        self._expect(_Tok.IDENT, "using")
-        model_type = self._expect(_Tok.IDENT).value.lower()
-        # Optimization solves carry a sense keyword + objective variable
-        # ("... minimizing z"). Objectiveless model types — CNS (Constrained
-        # Nonlinear System) and MCP (Mixed Complementarity Problem) — have
-        # neither; they are pure feasibility / square-system solves. Only consume
-        # the sense + objective when a sense keyword actually follows, so an
-        # objectiveless solve parses as a feasibility problem (no objective set)
-        # instead of failing on the missing "minimizing"/"maximizing" token.
-        sense = "minimizing"
-        obj_var = ""
-        cur = self._cur()
-        if cur.kind == _Tok.IDENT and cur.value.lower() in ("minimizing", "maximizing"):
-            sense = self._advance().value.lower()
-            obj_var = self._expect(_Tok.IDENT).value
-        self._skip_semi()
-        self.solves.append(GamsSolve(model_name, model_type, sense, obj_var))
+        solve = GamsSolve(self._symbol(self._expect(_Tok.IDENT).value))
+        while self._cur().kind == _Tok.IDENT:
+            clause = self._cur_kw() or ""
+            if clause == "using":
+                self._advance()
+                solve.model_type = self._expect(_Tok.IDENT).value.lower()
+            elif clause in self._SENSES:
+                self._advance()
+                solve.sense = self._SENSES[clause]
+                solve.objective_var = self._symbol(self._expect(_Tok.IDENT).value)
+            else:
+                break
+        self._end_statement()
+        self.solves.append(solve)
+        self.program.append(solve)
+
+    _SENSES = {
+        **dict.fromkeys(("minimizing", "minimising", "min"), "minimizing"),
+        **dict.fromkeys(("maximizing", "maximising", "max"), "maximizing"),
+    }
 
     def _parse_option_stmt(self):
+        """``option optcr = 0, limrow = 0;`` -- solver and listing options only."""
         self._advance()  # skip 'option'
-        key = self._expect(_Tok.IDENT).value
-        self._expect(_Tok.SYMBOL, "=")
-        val = self._advance().value
+        while not self._at_end() and not self._match_sym(";"):
+            t = self._advance()
+            if t.kind == _Tok.IDENT and self._match_sym("="):
+                self._advance()
+                self.options[t.value] = self._cur().value
         self._skip_semi()
-        self.options[key] = val
 
     # ── Dollar condition ──
 
@@ -1435,13 +1810,17 @@ class _Parser:
 
     # ── Expression parser (operator precedence, explicit stack) ──
     #
-    # Grammar (unchanged from the recursive-descent version this replaces):
+    # Grammar:
     #
-    #     expr  := add [cmp add]           cmp: < > <= >= = <>
+    #     expr  := conj (('or'|'xor') conj)*
+    #     conj  := neg ('and' neg)*
+    #     neg   := 'not' neg | rel
+    #     rel   := add [cmp add]           cmp: < > <= >= = <> (or lt gt le ge eq ne)
     #     add   := mul (('+'|'-') mul)*
     #     mul   := unary (('*'|'/') unary)*
     #     unary := ('-'|'+') power | power
-    #     power := atom ['**' unary]
+    #     power := cond ['**' unary]
+    #     cond  := atom ('$' condition)*
     #     atom  := number | '(' expr ')' | name | name(...) | func(...) | sum(...)
     #
     # It was written as one Python function per level, so every parenthesis
@@ -1458,22 +1837,32 @@ class _Parser:
     # tighter than ``*`` and looser than ``**`` (``-a**b`` is ``-(a**b)``,
     # ``-a*b`` is ``(-a)*b``).
     _BIN_PREC = {"+": 2, "-": 2, "*": 3, "/": 3, "**": 5, **{op: 1 for op in _CMP_OPS}}
+    _BIN_PREC.update({"and": -1, "or": -2, "xor": -2})
     _NEG_PREC = 4
+    _NOT_PREC = 0
+    _WORD_OPS = {
+        **{w: w for w in ("and", "or", "xor")},
+        **{"lt": "<", "gt": ">", "le": "<=", "ge": ">=", "eq": "=", "ne": "<>"},
+    }
 
     def _parse_expr(self):
         vals: list = []
-        # ("(", "") | ("neg", "") | ("bin", op)
+        # ("(", "") | ("neg", "") | ("not", "") | ("bin", op)
         ops: list[tuple[str, str]] = []
         cmp_seen = [False]  # one entry per open parenthesis, plus the outer level
 
         def prec(entry) -> int:
             kind, op = entry
-            return self._NEG_PREC if kind == "neg" else self._BIN_PREC[op]
+            if kind == "bin":
+                return self._BIN_PREC[op]
+            return self._NEG_PREC if kind == "neg" else self._NOT_PREC
 
         def reduce_top() -> None:
             kind, op = ops.pop()
             if kind == "neg":
                 vals.append(ExprUnaryMinus(vals.pop()))
+            elif kind == "not":
+                vals.append(ExprNot(vals.pop()))
             else:
                 right = vals.pop()
                 vals.append(ExprBinOp(op, vals.pop(), right))
@@ -1499,6 +1888,11 @@ class _Parser:
                     if t.value == "-":
                         ops.append(("neg", ""))
                     sign_ok = False
+                elif t.kind == _Tok.IDENT and t.value.lower() == "not":
+                    self._advance()
+                    ops.append(("not", ""))
+                    cmp_seen[-1] = False
+                    sign_ok = True
                 elif t.kind == _Tok.SYMBOL and t.value == "(":
                     self._advance()
                     ops.append(("(", ""))
@@ -1512,6 +1906,18 @@ class _Parser:
             while True:
                 t = self._cur()
                 v = t.value if t.kind == _Tok.SYMBOL else None
+                if t.kind == _Tok.IDENT:
+                    v = self._WORD_OPS.get(t.value.lower())
+                if v == "$":
+                    # Binds tighter than any other operator. With an adjacent
+                    # ``**`` the two readings differ, so parentheses are required.
+                    cond = self._parse_dollar_cond()
+                    if (ops and ops[-1] == ("bin", "**")) or self._match_sym("**"):
+                        raise GamsParseError(
+                            f"'$' next to '**' at line {t.line} is ambiguous; add parentheses"
+                        )
+                    vals[-1] = ExprDollar(vals[-1], cond)
+                    continue
                 if v == ")" and len(cmp_seen) > 1:
                     self._advance()
                     while ops[-1][0] != "(":
@@ -1524,6 +1930,9 @@ class _Parser:
                 elif v in ("*", "/") and not (v == "*" and self._peek(1).value == "*"):
                     push_binary(v)
                 elif v in ("+", "-"):
+                    push_binary(v)
+                elif v in ("and", "or", "xor"):
+                    cmp_seen[-1] = False
                     push_binary(v)
                 elif v in self._CMP_OPS and not cmp_seen[-1]:
                     cmp_seen[-1] = True
@@ -1600,13 +2009,13 @@ class _Parser:
             if name_lower == "card":
                 self._advance()
                 self._expect(_Tok.SYMBOL, "(")
-                sname = self._expect(_Tok.IDENT).value
+                sname = self._symbol(self._expect(_Tok.IDENT).value)
                 self._expect(_Tok.SYMBOL, ")")
                 return ExprCard(sname)
             if name_lower == "ord":
                 self._advance()
                 self._expect(_Tok.SYMBOL, "(")
-                sname = self._expect(_Tok.IDENT).value
+                sname = self._symbol(self._expect(_Tok.IDENT).value)
                 self._expect(_Tok.SYMBOL, ")")
                 return ExprOrd(sname)
 
@@ -1626,7 +2035,7 @@ class _Parser:
                 indices: list = []
                 if self._match_sym("("):
                     indices = self._parse_indexed_ref_indices()
-                return ExprAttr(t.value, attr, indices)
+                return ExprAttr(self._symbol(t.value), attr, indices)
 
             # indexed reference: name(i,j)
             if self._peek(1).value == "(":
@@ -1637,7 +2046,7 @@ class _Parser:
 
             # simple name reference
             self._advance()
-            return ExprRef(t.value)
+            return ExprRef(self._symbol(t.value))
 
         raise GamsParseError(f"Unexpected token {t.kind}({t.value!r}) at line {t.line}")
 
@@ -1645,11 +2054,7 @@ class _Parser:
         self._advance()  # skip sum/prod/smin/smax
         self._expect(_Tok.SYMBOL, "(")
         # parse index list
-        index_names = self._parse_index_list()
-        # optional dollar condition
-        dollar_cond = None
-        if self._match_sym("$"):
-            dollar_cond = self._parse_dollar_cond()
+        index_names, dollar_cond = self._parse_index_list()
         self._expect(_Tok.SYMBOL, ",")
         body = self._parse_expr()
         self._expect(_Tok.SYMBOL, ")")
@@ -1663,21 +2068,23 @@ class _Parser:
             # the construct unfoldable and let it fail open in a condition.
             return ExprSMinMax(op_name, index_names, dollar_cond, body)
 
-    def _parse_index_list(self) -> list[str]:
-        names: list[str] = []
-        if self._match_sym("("):
-            self._advance()
-            while not self._match_sym(")"):
-                if self._cur().kind == _Tok.IDENT:
-                    names.append(self._advance().value)
-                elif self._match_sym(","):
-                    self._advance()
-                else:
-                    self._advance()
-            self._expect(_Tok.SYMBOL, ")")
+    def _parse_index_list(self) -> tuple[list, object]:
+        """The controlling indices of ``sum``/``loop``: ``i``, ``s(i)`` or ``(i,j)``, then ``$``."""
+        if self._match_sym("(") or self._peek(1).value == "(":
+            wrapped = self._match_sym("(")
+            name = "" if wrapped else self._symbol(self._expect(_Tok.IDENT).value)
+            entries, cond = self._parse_controlled()
+            if not wrapped:
+                refs = [self._as_index(e) for e in entries]
+                cond = _conjunction(ExprIndex(name, refs), cond)
+                entries = [self._set_index(e) for e in entries]
         else:
-            names.append(self._expect(_Tok.IDENT).value)
-        return names
+            entries, cond = [self._symbol(self._expect(_Tok.IDENT).value)], None
+        if any(isinstance(e, ExprLag) for e in entries):
+            raise GamsParseError("A lag or lead cannot control a sum or a loop")
+        while self._match_sym("$"):
+            cond = _conjunction(cond, self._parse_dollar_cond())
+        return entries, cond
 
     def _parse_func_call(self):
         func_name = self._advance().value.lower()
@@ -1691,7 +2098,7 @@ class _Parser:
         return ExprFunc(func_name, args)
 
     def _parse_indexed_ref(self):
-        name = self._advance().value
+        name = self._symbol(self._advance().value)
         return ExprIndex(name, self._parse_indexed_ref_indices())
 
     def _parse_indexed_ref_indices(self) -> list:
@@ -1703,12 +2110,25 @@ class _Parser:
             # index position only; a label is never an arithmetic operand.
             if self._cur().kind == _Tok.STRING and self._peek(1).value in (",", ")"):
                 indices.append(ExprLabel(self._advance().value))
+            elif self._cur().kind == _Tok.NUMBER and self._peek(1).value in (",", ")"):
+                # ``y(1)``: an unquoted numeric label
+                indices.append(ExprLabel(self._advance().value))
+            elif self._cur().kind == _Tok.IDENT and self._peek(1).value in self._LAG_OPS:
+                indices.append(self._parse_lag(self._symbol(self._advance().value)))
             else:
                 indices.append(self._parse_expr())
             if self._match_sym(","):
                 self._advance()
         self._expect(_Tok.SYMBOL, ")")
         return indices
+
+
+_DEFAULT_LOWER = {"free": -math.inf, "negative": -math.inf, "semicont": 1.0, "semiint": 1.0}
+_DEFAULT_UPPER = {"negative": 0.0, "binary": 1.0}
+#: discopt's own "no bound" value for a variable side.
+_GAMS_INF = 9.999e19
+_GAMS_CONSTANTS = {"yes": 1.0, "no": 0.0, "inf": math.inf, "eps": 0.0}
+_LOGICAL_OPS = _Parser._CMP_OPS | {"and", "or", "xor"}
 
 
 # ── Model builder: parsed GAMS AST → discopt Model ────────────
@@ -1718,7 +2138,11 @@ class _ModelBuilder:
     def __init__(self, parser: _Parser):
         self.p = parser
         # resolved set elements as ordered lists
-        self.set_elements: dict[str, list[str]] = {}
+        self.set_elements: dict[str, list[str]] = {}  # one-dimensional sets
+        self.set_tuples: dict[str, set[tuple[str, ...]]] = {}  # multi-dimensional sets
+        self._spelling: dict[str, str] = {}  # lower-case label -> spelling
+        #: Values assigned so far to ``(variable, lo|up|l, element key or None)``.
+        self._attributes: dict[tuple, float | None] = {}
         # resolved parameter values: name -> {tuple_key: float}
         self.param_values: dict[str, dict] = {}
         # scalar values: name -> float
@@ -1729,6 +2153,9 @@ class _ModelBuilder:
         self.dvar_map: dict[str, Variable] = {}
         self.model: Model | None = None
         self._initial_values: dict = {}  # var_name -> {flat_idx: float} or float
+        #: ``(variable, suffix, element key or None, value)`` in execution order.
+        self._bound_values: list[tuple] = []
+        self._label_cache: dict[tuple, dict[str, tuple[str, int]]] = {}
 
     def build(self) -> Model:
         from discopt.modeling.core import Model
@@ -1737,13 +2164,13 @@ class _ModelBuilder:
         self._resolve_sets()
         # 1b. Every data label must lie in its declared domain (#1666)
         self._check_data_domains()
-        # 2. Resolve scalars and parameters
+        # 2. Declared scalar and parameter data
         self._resolve_scalars()
         self._resolve_parameters()
-        # 3. Execute loop/if statements (may modify params, scalars, bounds)
-        self._execute_loops()
+        # 3. Run the statements, in order, up to the first Solve
+        solve = self._execute_program()
+        self._equation_defs = self._model_equations(solve)
         # 4. Create discopt model
-        solve = self.p.solves[0] if self.p.solves else None
         model_name = solve.model_name if solve else "gams_model"
         m = Model(model_name)
         self.model = m
@@ -1763,11 +2190,20 @@ class _ModelBuilder:
 
     def _resolve_sets(self):
         for name, gs in self.p.sets.items():
-            self.set_elements[name] = gs.elements
+            if gs.tuples or len(gs.domain) > 1:
+                self.set_tuples[name] = set()
+            else:
+                self.set_elements[name] = gs.elements
+            for label in (*gs.elements, *(part for key in gs.tuples for part in key)):
+                self._universal(label)
         # aliases point to the same elements
         for alias, original in self.p.aliases.items():
             if original in self.set_elements:
                 self.set_elements[alias] = self.set_elements[original]
+
+    def _universal(self, label: str) -> str:
+        """One spelling per label for a position without a declared set."""
+        return self._spelling.setdefault(label.lower(), label)
 
     def _check_data_domains(self):
         """Refuse data whose labels are not members of the declared domain.
@@ -1783,6 +2219,8 @@ class _ModelBuilder:
 
         def canon(owner: str, domain: list[str], key) -> tuple[str, ...]:
             parts = key if isinstance(key, tuple) else (key,)
+            if not domain:
+                return tuple(self._universal(part) if part else part for part in parts)
             if parts == ("",) or len(parts) != len(domain):
                 raise GamsParseError(
                     f"'{owner}' is declared over ({', '.join(domain)}) but has the data "
@@ -1791,7 +2229,7 @@ class _ModelBuilder:
             out = []
             for part, dom in zip(parts, domain):
                 if dom == "*":
-                    out.append(part)
+                    out.append(self._universal(part))
                     continue
                 elems = self._lookup_set_elements(dom)
                 if elems is None:
@@ -1818,12 +2256,12 @@ class _ModelBuilder:
             if gs.domain:
                 elems = [canon(gs.name, gs.domain, e)[0] for e in gs.elements]
                 gs.elements[:] = elems
+            if gs.name in self.set_tuples:
+                self.set_tuples[gs.name] = {canon(gs.name, gs.domain, t) for t in gs.tuples}
         for gp in self.p.parameters.values():
-            if gp.domain:
-                gp.data = fix(gp.name, gp.domain, gp.data)
+            gp.data = fix(gp.name, gp.domain, gp.data)
         for gt in self.p.tables.values():
-            if gt.domain:
-                gt.data = fix(gt.name, gt.domain, gt.data)
+            gt.data = fix(gt.name, gt.domain, gt.data)
 
     def _resolve_scalars(self):
         for name, gs in self.p.scalars.items():
@@ -1834,9 +2272,6 @@ class _ModelBuilder:
             self.param_values[name] = dict(gp.data)
         for name, gt in self.p.tables.items():
             self.param_values[name] = dict(gt.data)
-        # Process assignment statements for known params/scalars
-        for pname, domain, dollar, expr in self.p.param_assigns:
-            self._apply_param_assign(pname, domain, dollar, expr, {})
 
     def _lookup_set_elements(self, name: str) -> list[str] | None:
         """Resolve a set/alias name to its element list, or None if unknown."""
@@ -1848,134 +2283,350 @@ class _ModelBuilder:
                 return v
         return None
 
-    def _apply_param_assign(self, pname: str, domain: list[str], dollar, expr, env: dict):
-        """Execute one parameter/scalar assignment statement.
+    # ── Indices ──
 
-        Handles scalar targets (``s = expr``) and indexed targets
-        (``p(i) = expr``, ``p('a') = expr``), iterating free domain positions
-        over their set elements; loop indices arrive pre-bound in ``env``.
-        An assignment whose $-condition or right-hand side cannot be
-        evaluated raises :class:`GamsParseError` — silently dropping it
-        would build a wrong model with no diagnostic (#745).
+    def _index_envs(self, entries: list, cond, env: dict, *, control: bool = False):
+        """Yield *env* extended by each element tuple the entries range over.
+
+        A name already in *env* stays fixed, and a name used twice (``x(i,i)``)
+        takes one value. *control* is for ``sum``/``prod``/``loop``, which may not
+        reuse a controlled index. A condition that cannot be evaluated is refused:
+        reading it as true summed over the elements ``s(i)`` was meant to exclude.
         """
         import itertools
 
-        if not domain:
-            if dollar is not None:
-                cond = self._eval_dollar_cond(dollar, env)
-                if cond is None:
-                    raise GamsParseError(f"Cannot evaluate $-condition on assignment to '{pname}'")
-                if cond == 0.0:
-                    return
-            val = self._eval_const_expr_with_env(expr, env)
-            if val is None:
-                raise GamsParseError(
-                    f"Cannot evaluate right-hand side of assignment to '{pname}'; "
-                    f"refusing to silently drop the assignment"
-                )
-            if pname in self.scalar_values:
-                self.scalar_values[pname] = val
-                return
-            gp = self.p.parameters.get(pname)
-            if gp is not None and gp.domain:
-                raise GamsParseError(f"Assignment to indexed parameter '{pname}' without a domain")
-            # scalar (0-dim) parameter declared via Parameter
-            self.scalar_values[pname] = val
-            self.param_values[pname] = {("",): val}
-            return
-
-        # Indexed target: fix loop-bound positions, iterate free set positions,
-        # and treat non-set entries as concrete element labels (p('a') = ...).
-        index_sets: list[list[str]] = []
-        for d in domain:
-            if d in env:
-                index_sets.append([env[d]])
-            else:
-                elems = self._lookup_set_elements(d)
-                if elems is not None:
-                    index_sets.append(list(elems))
-                else:
-                    index_sets.append([d])
+        names: list[str] = []
+        for entry in entries:
+            name = entry.name if isinstance(entry, ExprLag) else entry
+            if isinstance(name, _Label) or name in names:
+                continue
+            if name in env:
+                if control and not isinstance(name, _SetIndex):
+                    raise GamsParseError(f"The index {name!r} is already under control")
+                continue
+            if self._lookup_set_elements(name) is not None:
+                names.append(name)
+            elif control or isinstance(entry, ExprLag):
+                raise GamsParseError(f"Unknown set '{name}'")
+        index_sets = [list(self._lookup_set_elements(name) or []) for name in names]
         for combo in itertools.product(*index_sets):
-            local_env = dict(env)
-            for d, elem in zip(domain, combo):
-                local_env[d] = elem
-            if dollar is not None:
-                cond = self._eval_dollar_cond(dollar, local_env)
-                if cond is None:
-                    raise GamsParseError(f"Cannot evaluate $-condition on assignment to '{pname}'")
-                if cond == 0.0:
-                    continue
-            val = self._eval_const_expr_with_env(expr, local_env)
-            if val is None:
+            local = {**env, **dict(zip(names, combo))}
+            if cond is None or self._truth(cond, local):
+                yield local
+
+    def _truth(self, cond, env: dict) -> bool:
+        val = self._eval_const_expr_with_env(cond, env)
+        if val is None:
+            raise GamsParseError("a $-condition or index condition could not be evaluated")
+        return val != 0.0
+
+    def _owner_domain(self, owner: str) -> list[str]:
+        for table in (
+            self.p.variables,
+            self.p.parameters,
+            self.p.tables,
+            self.p.sets,
+            self.p.equations,
+        ):
+            if owner in table:
+                return list(table[owner].domain)  # type: ignore[attr-defined]
+        return []
+
+    def _domain_labels(self, owner: str, dim: int) -> dict[str, tuple[str, int]] | None:
+        """``{lower-case label: (spelling, position)}`` of one dimension of *owner*.
+
+        ``None`` for a universe (``*``) or undeclared domain.
+        """
+        key = (owner, dim)
+        if key not in self._label_cache:
+            domain = self._owner_domain(owner)
+            elems = self._lookup_set_elements(domain[dim]) if dim < len(domain) else None
+            if elems is None:
+                return None
+            self._label_cache[key] = {e.lower(): (e, k) for k, e in enumerate(elems)}
+        return self._label_cache[key]
+
+    def _element(self, entry, env: dict, owner: str, dim: int) -> str | None:
+        """The element an index entry names, or ``None`` for a lag past the end."""
+        if isinstance(entry, ExprLag):
+            found = self._lagged(entry, env, owner, dim)
+            if found is None:
+                return None
+            label = found
+        elif isinstance(entry, ExprLabel):
+            label = entry.value
+        else:
+            name = entry.name if isinstance(entry, ExprRef) else entry
+            if not isinstance(name, str):
+                raise GamsParseError(f"Unsupported index expression in a reference to {owner!r}")
+            if isinstance(name, _Label) or name not in env:
+                if isinstance(entry, ExprRef):
+                    raise GamsParseError(
+                        f"The index {name!r} of {owner!r} is not under the control of a set"
+                    )
+                label = str(name)
+            else:
+                label = env[name]
+        labels = self._domain_labels(owner, dim)
+        if labels is None:
+            return self._universal(label)
+        if label.lower() not in labels:
+            raise GamsParseError(
+                f"The label {label!r} is not an element of dimension {dim + 1} of {owner!r}"
+            )
+        return labels[label.lower()][0]
+
+    def _lagged(self, lag: ExprLag, env: dict, owner: str, dim: int) -> str | None:
+        if lag.name not in env:
+            raise GamsParseError(
+                f"The index {lag.name!r} of {owner!r} is not under the control of a set"
+            )
+        offset = self._eval_const_expr_with_env(lag.offset, env)
+        if offset is None or offset != int(offset):
+            raise GamsParseError(f"The lag or lead of {lag.name!r} is not a constant integer")
+        step = lag.sign * int(offset)
+
+        def move(labels: list[str]) -> str | None:
+            pos = labels.index(env[lag.name].lower()) + step
+            if lag.circular:
+                pos %= len(labels)
+            return labels[pos] if 0 <= pos < len(labels) else None
+
+        own = [e.lower() for e in self._lookup_set_elements(lag.name) or []]
+        target = move(own)
+        labels = self._domain_labels(owner, dim)
+        if labels is not None and list(labels) != own and env[lag.name].lower() in labels:
+            # Over a subset, a step in the subset and one in the declared domain
+            # can land on different elements.
+            if move(list(labels)) != target:
                 raise GamsParseError(
-                    f"Cannot evaluate right-hand side of assignment to "
-                    f"'{pname}({', '.join(combo)})'; refusing to silently drop "
-                    f"the assignment"
+                    f"A lag or lead of {lag.name!r}, a subset of the domain of {owner!r}, "
+                    "is not supported"
                 )
-            key: object = tuple(combo) if len(combo) > 1 else combo[0]
-            self.param_values.setdefault(pname, {})[key] = val
+        return target
 
-    def _execute_loops(self):
-        """Execute loop/if statements, modifying scalars, params, and bounds."""
-        import itertools
+    def _element_key(self, entries: list, env: dict, owner: str) -> tuple[str, ...] | None:
+        """The element tuple of a reference; ``None`` when a lag runs off the set."""
+        domain = self._owner_domain(owner)
+        undeclared = not domain and (
+            owner in self.p.parameters
+            or owner in self.p.tables
+            or owner in self.set_tuples
+            or owner in self.p.equations
+        )
+        if undeclared:  # ``Parameter load / t1 5 /``: the data or first use decides
+            known = {*self.param_values.get(owner, ()), *self.set_tuples.get(owner, ())}
+            sizes = {len(k) if isinstance(k, tuple) else 1 for k in known if k and k != ("",)}
+            bad = known & {"", ("",)} or sizes - {len(entries)} or owner in self.scalar_values
+        else:
+            bad = len(domain) != len(entries)
+        if bad:
+            raise GamsParseError(
+                f"{owner!r} is declared with {len(domain)} dimension(s) "
+                f"but is used with {len(entries)}"
+            )
+        key = [self._element(e, env, owner, k) for k, e in enumerate(entries)]
+        if any(e is None for e in key):
+            return None
+        return tuple(e for e in key if e is not None)
 
-        for kind, index_names, body_tokens in self.p.loop_stmts:
-            if kind == "loop":
-                # Resolve index sets
-                index_sets = []
-                for iname in index_names:
-                    resolved = iname
-                    if iname in self.p.aliases:
-                        resolved = self.p.aliases[iname]
-                    if resolved in self.set_elements:
-                        index_sets.append(self.set_elements[resolved])
-                    elif iname in self.set_elements:
-                        index_sets.append(self.set_elements[iname])
-                    else:
-                        warnings.warn(
-                            f"Unknown set '{iname}' in loop — skipping loop body.",
-                            stacklevel=2,
-                        )
+    # ── Statement execution ──
+
+    def _execute_program(self) -> "GamsSolve | None":
+        """Run the program up to its first Solve, which fixes the model."""
+        try:
+            self._run(self.p.program, {})
+        except _SolveReached as reached:
+            if len(self.p.solves) > 1:
+                warnings.warn(
+                    f"The GAMS file has {len(self.p.solves)} Solve statements; the model "
+                    "read is the one the first of them solves.",
+                    stacklevel=2,
+                )
+            return reached.solve
+        if self.p.solves:
+            raise GamsParseError("No Solve statement of the file is ever executed")
+        return None
+
+    def _run(self, statements: list, env: dict) -> None:
+        for stmt in statements:
+            if isinstance(stmt, GamsSolve):
+                raise _SolveReached(stmt)
+            if isinstance(stmt, GamsBound):
+                self._run_bound(stmt, env)
+            elif isinstance(stmt, StmtAssign):
+                self._run_assign(stmt, env)
+            elif isinstance(stmt, StmtLoop):
+                # The elements are fixed on entry: the body may change the set.
+                envs = list(self._index_envs(stmt.index_names, stmt.dollar_cond, env, control=True))
+                for local in envs:
+                    self._run(stmt.body, local)
+            elif isinstance(stmt, StmtIf):
+                for cond, body in stmt.branches:
+                    if cond is None or self._truth(cond, env):
+                        self._run(body, env)
+                        break
+            elif isinstance(stmt, StmtWhile):
+                for _ in range(_MAX_LOOP_PASSES):
+                    if not stmt.until and not self._truth(stmt.cond, env):
+                        break
+                    self._run(stmt.body, env)
+                    if stmt.until and self._truth(stmt.cond, env):
                         break
                 else:
-                    for combo in itertools.product(*index_sets):
-                        env = {}
-                        for iname, val in zip(index_names, combo):
-                            env[iname] = val
-                        self._execute_body(body_tokens, env)
-            elif kind == "if":
-                # Simple if: parse condition from first part of body,
-                # evaluate, and execute remainder if true.
-                # For now, execute body unconditionally and let
-                # individual assignments handle correctness.
-                self._execute_body(body_tokens, {})
+                    raise GamsParseError(f"A loop did not end after {_MAX_LOOP_PASSES} passes")
+            elif isinstance(stmt, StmtFor):
+                self._run_for(stmt, env)
 
-    def _execute_body(self, tokens: list, env: dict):
-        """Execute body tokens from a loop, processing assignments and bounds."""
-        # Re-parse the body tokens as a mini-program
-        body_parser = _Parser(tokens + [Token(_Tok.EOF, "", 0, 0)])
-        body_parser.sets = dict(self.p.sets)
-        body_parser.aliases = dict(self.p.aliases)
-        body_parser.scalars = dict(self.p.scalars)
-        body_parser.parameters = dict(self.p.parameters)
-        body_parser.tables = dict(self.p.tables)
-        body_parser.variables = dict(self.p.variables)
-        body_parser.equations = dict(self.p.equations)
-        body_parser.parse()
+    def _run_for(self, stmt: StmtFor, env: dict) -> None:
+        ends = [self._eval_const_expr_with_env(e, env) for e in (stmt.start, stmt.stop, stmt.step)]
+        if stmt.name not in self.scalar_values or None in ends:
+            raise GamsParseError(f"Cannot evaluate the range of the for loop over {stmt.name!r}")
+        value, stop, step = (float(e) for e in ends if e is not None)
+        if step <= 0:
+            raise GamsParseError(f"The step of the for loop over {stmt.name!r} must be positive")
+        sign = -1.0 if stmt.down else 1.0
+        self.scalar_values[stmt.name] = value
+        for _ in range(_MAX_LOOP_PASSES):
+            if sign * (stop - self.scalar_values[stmt.name]) < -1e-9 * step:
+                return
+            self._run(stmt.body, env)
+            self.scalar_values[stmt.name] += sign * step
+        raise GamsParseError(f"A loop did not end after {_MAX_LOOP_PASSES} passes")
 
-        # Process any param assignments from the body
-        for pname, domain, dollar, expr in body_parser.param_assigns:
-            self._apply_param_assign(pname, domain, dollar, expr, env)
-
-        # Process any bound assignments from the body
-        for b in body_parser.bounds:
-            val = self._eval_const_expr_with_env(b.expr, env)
-            if val is not None:
-                # Store for later application after variables are created
-                self.p.bounds.append(
-                    GamsBound(b.var_name, b.suffix, b.domain, b.dollar_cond, ExprNum(val))
+    def _run_bound(self, b: GamsBound, env: dict) -> None:
+        """Evaluate a ``.lo``/``.up``/``.fx``/``.l`` assignment with the values of now."""
+        # .m (marginal), .prior and .scale, and attributes of an equation, do not
+        # change the model.
+        if b.suffix in ("m", "prior", "scale") or b.var_name in self.p.equations:
+            return
+        if b.var_name not in self.p.variables:
+            raise GamsParseError(f"Attribute assignment to the unknown symbol {b.var_name!r}")
+        for local in self._index_envs(b.domain, b.dollar_cond, env):
+            key = self._element_key(b.domain, local, b.var_name) if b.domain else None
+            if b.domain and key is None:
+                continue  # a lag past the end assigns nothing
+            val = self._eval_const_expr_with_env(b.expr, local)
+            if val is None:
+                if b.suffix == "l":  # a starting value only
+                    self._attributes[b.var_name, "l", key] = None
+                    continue
+                where = f"({', '.join(key)})" if key else ""
+                raise GamsParseError(
+                    f"Cannot evaluate bound {b.var_name}.{b.suffix}{where} to a constant; "
+                    "refusing to drop it silently."
                 )
+            self._bound_values.append((b.var_name, b.suffix, key, val))
+            for suffix in ("lo", "up", "l") if b.suffix == "fx" else (b.suffix,):
+                self._attributes[b.var_name, suffix, key] = val
+
+    def _run_assign(self, stmt: StmtAssign, env: dict) -> None:
+        """Execute one set, parameter or scalar assignment.
+
+        An assignment whose $-condition or right-hand side cannot be evaluated is
+        refused: dropping it would build a wrong model with no diagnostic (#745).
+        """
+        name = stmt.name
+        if stmt.is_set:
+            self._run_set_assign(stmt, env)
+            return
+        if not stmt.domain and self._owner_domain(name):
+            raise GamsParseError(f"Assignment to indexed parameter '{name}' without a domain")
+        self_reference = bool(stmt.domain) and _references_name(stmt.expr, name)
+        data = self.param_values.setdefault(name, {}) if stmt.domain else {}
+        before = dict(data)
+
+        def values():
+            for local in self._assign_envs(stmt, env):
+                key = self._element_key(stmt.domain, local, name) if stmt.domain else ()
+                if key is None:
+                    continue
+                val = self._eval_const_expr_with_env(stmt.expr, local)
+                if val is None:
+                    target = f"{name}({', '.join(key)})" if key else name
+                    raise GamsParseError(
+                        f"Cannot evaluate right-hand side of assignment to '{target}'; "
+                        f"refusing to silently drop the assignment"
+                    )
+                yield (key if len(key) > 1 else key[0]) if key else "", val
+
+        if not stmt.domain:
+            for _key, val in values():
+                self.scalar_values[name] = val
+                if name in self.param_values:
+                    self.param_values[name] = {"": val}
+            return
+        new = dict(values())
+        if self_reference:
+            # ``p(i) = p(i-1) + 1``: the result depends on whether the elements
+            # are assigned together or one after another.
+            for key, val in values():
+                data[key] = val
+            if data != {**before, **new}:
+                raise GamsParseError(
+                    f"The assignment to '{name}' reads elements it also assigns, so its "
+                    "result depends on their order; write it as a loop"
+                )
+        data.update(new)
+
+    def _assign_envs(self, stmt: StmtAssign, env: dict):
+        try:
+            yield from self._index_envs(stmt.domain, stmt.dollar_cond, env)
+        except GamsParseError as exc:
+            if "could not be evaluated" in str(exc):
+                raise GamsParseError(
+                    f"Cannot evaluate $-condition on assignment to '{stmt.name}'"
+                ) from None
+            raise
+
+    def _run_set_assign(self, stmt: StmtAssign, env: dict) -> None:
+        """``s(i) = yes$cond;`` -- membership of a subset, kept in its domain's order."""
+        name = stmt.name
+        labels = self._domain_labels(name, 0) if name in self.set_elements else {}
+        if labels is None or not self._owner_domain(name):
+            raise GamsParseError(
+                f"Assignment to the set '{name}' needs a set declared over other sets"
+            )
+        tuples = self.set_tuples.get(name)
+        chosen: set = set(self.set_elements[name] if tuples is None else tuples)
+        for local in self._assign_envs(stmt, env):
+            key = self._element_key(stmt.domain, local, name)
+            if key is None:
+                continue
+            val = self._eval_const_expr_with_env(stmt.expr, local)
+            if val is None:
+                raise GamsParseError(
+                    f"Cannot evaluate right-hand side of assignment to '{name}({key[0]})'; "
+                    f"refusing to silently drop the assignment"
+                )
+            (chosen.add if val != 0.0 else chosen.discard)(key[0] if tuples is None else key)
+        if tuples is not None:
+            self.set_tuples[name] = chosen
+            return
+        # In place: an alias of the set shares the list.
+        self.set_elements[name][:] = [
+            spelling for spelling, _pos in labels.values() if spelling in chosen
+        ]
+        self._label_cache.clear()
+
+    def _model_equations(self, solve: "GamsSolve | None") -> list[GamsEquationDef]:
+        """The equation definitions the solved model holds."""
+        defs = self.p.equation_defs
+        models = self.p.models
+        if solve is not None and models and solve.model_name not in models:
+            raise GamsParseError(f"Solve names the unknown model {solve.model_name!r}")
+        if solve is not None:
+            model = models.get(solve.model_name)
+        else:
+            model = next(iter(models.values())) if len(models) == 1 else None
+        if model is None:
+            return list(defs)
+        if model.equations == ["all"]:
+            return [d for d in defs if d.name in model.declared or d.name not in self.p.equations]
+        missing = set(model.equations) - {d.name for d in defs}
+        if missing:
+            raise GamsParseError(f"Equation(s) without a definition: {', '.join(sorted(missing))}")
+        return [d for d in defs if d.name in model.equations]
 
     def _eval_const_expr_with_env(self, expr, env: dict) -> float | None:
         """Evaluate a constant expression with loop-index substitution.
@@ -1988,51 +2639,35 @@ class _ModelBuilder:
         it is threaded through every recursion so compound expressions like
         ``ord(i) * 10`` fold correctly inside loops and indexed assignments.
         """
-        import itertools
 
         if isinstance(expr, ExprNum):
             return expr.value
         if isinstance(expr, ExprAttr):
-            raise _attr_error(expr)
+            if expr.attr == "val" and expr.name in env:
+                try:
+                    return float(env[expr.name])
+                except ValueError:
+                    return None
+            return self._eval_attribute(expr, env)
         if isinstance(expr, ExprRef):
             if expr.name in env:
-                # Resolve to scalar value if it's a scalar ref
-                elem = env[expr.name]
-                if elem in self.scalar_values:
-                    return self.scalar_values[elem]
-                # Try as a number
-                try:
-                    return float(elem)
-                except (ValueError, TypeError):
-                    pass
+                return None  # a set element is not a number
             if expr.name in self.scalar_values:
                 return self.scalar_values[expr.name]
-            return None
+            pdata = self.param_values.get(expr.name)
+            if pdata is not None and not self._owner_domain(expr.name) and len(pdata) == 1:
+                return float(next(iter(pdata.values())))
+            return _GAMS_CONSTANTS.get(expr.name.lower())
         if isinstance(expr, ExprIndex):
-            # Resolve indexed param with env substitution
-            if expr.name in self.param_values:
-                indices = []
-                for idx in expr.indices:
-                    if isinstance(idx, ExprLabel):
-                        indices.append(idx.value)
-                    elif isinstance(idx, ExprRef) and idx.name in env:
-                        indices.append(env[idx.name])
-                    else:
-                        v = self._eval_const_expr_with_env(idx, env)
-                        if v is not None:
-                            indices.append(str(int(v)) if v == int(v) else str(v))
-                        else:
-                            return None
-                pdata = self.param_values[expr.name]
-                key = tuple(indices) if len(indices) > 1 else indices[0]
-                if key in pdata:
-                    return float(pdata[key])
-                tkey = tuple(indices)
-                if tkey in pdata:
-                    return float(pdata[tkey])
-                # GAMS semantics: unset parameter entries read as 0
-                return 0.0
-            return None
+            return self._eval_indexed(expr, env)
+        if isinstance(expr, ExprDollar):
+            cond = self._eval_const_expr_with_env(expr.cond, env)
+            if cond is None or cond == 0.0:
+                return cond
+            return self._eval_const_expr_with_env(expr.value, env)
+        if isinstance(expr, ExprNot):
+            v = self._eval_const_expr_with_env(expr.operand, env)
+            return None if v is None else float(v == 0.0)
         if isinstance(expr, ExprUnaryMinus):
             v = self._eval_const_expr_with_env(expr.operand, env)
             return -v if v is not None else None
@@ -2050,7 +2685,17 @@ class _ModelBuilder:
             if expr.op == "/":
                 return float(lv / rv) if rv != 0 else None
             if expr.op == "**":
-                return float(lv**rv)
+                try:
+                    power = lv**rv
+                except (OverflowError, ZeroDivisionError):
+                    return None
+                return float(power) if isinstance(power, float) else None
+            if expr.op == "and":
+                return float(lv != 0.0 and rv != 0.0)
+            if expr.op == "or":
+                return float(lv != 0.0 or rv != 0.0)
+            if expr.op == "xor":
+                return float((lv != 0.0) != (rv != 0.0))
             # Comparison operators return 1.0 (true) or 0.0 (false)
             if expr.op == "<":
                 return 1.0 if lv < rv else 0.0
@@ -2144,47 +2789,17 @@ class _ModelBuilder:
             return None
         if isinstance(expr, (ExprSum, ExprProd)):
             is_sum = isinstance(expr, ExprSum)
-            index_sets = []
-            for iname in expr.index_names:
-                elems = self._lookup_set_elements(iname)
-                if elems is None:
-                    return None
-                index_sets.append(elems)
             acc = 0.0 if is_sum else 1.0
-            for combo in itertools.product(*index_sets):
-                local_env = dict(env)
-                for iname, elem in zip(expr.index_names, combo):
-                    local_env[iname] = elem
-                if expr.dollar_cond is not None:
-                    cond = self._eval_dollar_cond(expr.dollar_cond, local_env)
-                    if cond is None:
-                        return None
-                    if cond == 0.0:
-                        continue
-                v = self._eval_const_expr_with_env(expr.body, local_env)
+            for local in self._index_envs(expr.index_names, expr.dollar_cond, env, control=True):
+                v = self._eval_const_expr_with_env(expr.body, local)
                 if v is None:
                     return None
                 acc = acc + v if is_sum else acc * v
             return acc
         if isinstance(expr, ExprSMinMax):
-            index_sets = []
-            for iname in expr.index_names:
-                elems = self._lookup_set_elements(iname)
-                if elems is None:
-                    return None
-                index_sets.append(elems)
             values: list[float] = []
-            for combo in itertools.product(*index_sets):
-                local_env = dict(env)
-                for iname, elem in zip(expr.index_names, combo):
-                    local_env[iname] = elem
-                if expr.dollar_cond is not None:
-                    cond = self._eval_dollar_cond(expr.dollar_cond, local_env)
-                    if cond is None:
-                        return None
-                    if cond == 0.0:
-                        continue
-                v = self._eval_const_expr_with_env(expr.body, local_env)
+            for local in self._index_envs(expr.index_names, expr.dollar_cond, env, control=True):
+                v = self._eval_const_expr_with_env(expr.body, local)
                 if v is None:
                     return None
                 values.append(v)
@@ -2196,20 +2811,61 @@ class _ModelBuilder:
             return float(min(values)) if expr.op == "smin" else float(max(values))
 
         if isinstance(expr, ExprOrd):
-            sname = expr.set_name
-            if sname in env:
-                elem = env[sname]
-                elems = self._lookup_set_elements(sname)
-                if elems is not None and elem in elems:
-                    return float(elems.index(elem) + 1)
-                # Loop index named differently from its set: search all sets
-                for other in self.set_elements.values():
-                    if elem in other:
-                        return float(other.index(elem) + 1)
-            return None
+            # The position in the index's own set. Another set may hold the same
+            # label at another position.
+            elems = self._lookup_set_elements(expr.set_name)
+            if elems is None or expr.set_name not in env:
+                return None
+            return float(elems.index(env[expr.set_name]) + 1)
         if isinstance(expr, ExprCard):
-            elems = self.set_elements.get(expr.set_name, [])
-            return float(len(elems))
+            if expr.set_name in self.set_tuples:
+                return float(len(self.set_tuples[expr.set_name]))
+            elems = self._lookup_set_elements(expr.set_name)
+            return None if elems is None else float(len(elems))
+        return None
+
+    def _eval_attribute(self, expr: ExprAttr, env: dict) -> float | None:
+        """``x.lo``, ``x.up`` or ``x.l`` of a variable, as assigned up to here."""
+        gv = self.p.variables.get(expr.name)
+        attr = expr.attr.lower()
+        if gv is None or attr not in ("lo", "up", "l"):
+            raise _attr_error(expr)
+        key = None
+        if gv.domain or expr.indices:
+            key = self._element_key(expr.indices, env, expr.name)
+            if key is None:
+                return 0.0
+        default = {
+            "lo": _DEFAULT_LOWER.get(gv.var_type.lower(), 0.0),
+            "up": _DEFAULT_UPPER.get(gv.var_type.lower(), math.inf),
+            "l": 0.0,
+        }
+        return self._attributes.get((expr.name, attr, key), default[attr])
+
+    def _eval_indexed(self, expr: ExprIndex, env: dict) -> float | None:
+        """A parameter element, a set membership, or ``sameas``/``diag``."""
+        name = expr.name
+        if name in self.param_values:
+            key = self._element_key(expr.indices, env, name)
+            if key is None:
+                return 0.0  # a lag past the end of the set
+            data = self.param_values[name]
+            # GAMS semantics: unset parameter entries read as 0
+            return float(data.get(key if len(key) > 1 else key[0], 0.0))
+        if name in self.set_tuples:
+            return float(self._element_key(expr.indices, env, name) in self.set_tuples[name])
+        if name in self.set_elements:
+            if len(expr.indices) != 1:
+                return None
+            labels = self._domain_labels(name, 0)
+            member = expr.indices[0]
+            if labels is None and isinstance(member, ExprLag):
+                return None
+            elem = self._element(member, env, name, 0)
+            return float(elem is not None and elem in self.set_elements[name])
+        if name.lower() in ("sameas", "diag") and len(expr.indices) == 2:
+            a, b = (self._element(e, env, name, k) for k, e in enumerate(expr.indices))
+            return float(a is not None and b is not None and a.lower() == b.lower())
         return None
 
     def _eval_const_expr(self, expr) -> float | None:
@@ -2230,9 +2886,7 @@ class _ModelBuilder:
         has no safe default: including the row cuts off feasible points and
         omitting it drops a restriction. Refuse (CLAUDE.md §3).
         """
-        cond_val = self._eval_const_expr(cond)
-        if cond_val is None:
-            cond_val = self._eval_dollar_cond(cond, env)
+        cond_val = self._eval_const_expr_with_env(cond, env)
         if cond_val is None:
             where = f"equation {eq_name!r}" if eq_name else "an equation"
             raise GamsParseError(
@@ -2243,84 +2897,6 @@ class _ModelBuilder:
                 "over constant data, or state the restriction directly."
             )
         return cond_val == 0.0
-
-    def _eval_dollar_cond(self, expr, env: dict) -> float | None:
-        """Evaluate a dollar condition with loop index substitution.
-
-        Returns 1.0 (true) or 0.0 (false) if evaluable, None otherwise.
-        Handles common patterns like set membership checks.
-        """
-        if isinstance(expr, ExprRef):
-            name = expr.name
-            if name in env:
-                return 1.0  # index variable exists → true
-            # Check if it's a set used as a membership test
-            if name in self.set_elements:
-                return 1.0
-            return None
-        if isinstance(expr, ExprIndex):
-            # e.g., connected(i,j) — look up in parameter data
-            if expr.name in self.param_values:
-                indices = []
-                for idx in expr.indices:
-                    if isinstance(idx, ExprLabel):
-                        indices.append(idx.value)
-                    elif isinstance(idx, ExprRef) and idx.name in env:
-                        indices.append(env[idx.name])
-                    else:
-                        return None
-                pdata = self.param_values[expr.name]
-                # Try tuple key first, then bare string for 1D params
-                key = tuple(indices) if len(indices) > 1 else (indices[0],)
-                if key in pdata:
-                    return float(pdata[key])
-                # 1D params may use bare string keys
-                if len(indices) == 1 and indices[0] in pdata:
-                    return float(pdata[indices[0]])
-                return 0.0  # missing entry → false/zero
-            return None
-        if isinstance(expr, ExprOrd):
-            # ord(i) — resolve from env
-            sname = expr.set_name
-            if sname in env:
-                elem_val = env[sname]
-                for set_name, elems in self.set_elements.items():
-                    if elem_val in elems:
-                        return float(elems.index(elem_val) + 1)
-            return None
-        if isinstance(expr, ExprBinOp):
-            lv = self._eval_dollar_cond(expr.left, env)
-            rv = self._eval_dollar_cond(expr.right, env)
-            if lv is None or rv is None:
-                return None
-            if expr.op == "+":
-                return lv + rv
-            if expr.op == "-":
-                return lv - rv
-            if expr.op == "*":
-                return lv * rv
-            if expr.op == "/":
-                return lv / rv if rv != 0 else None
-            if expr.op == "<":
-                return 1.0 if lv < rv else 0.0
-            if expr.op == ">":
-                return 1.0 if lv > rv else 0.0
-            if expr.op == "<=":
-                return 1.0 if lv <= rv else 0.0
-            if expr.op == ">=":
-                return 1.0 if lv >= rv else 0.0
-            if expr.op in ("=", "=="):
-                return 1.0 if lv == rv else 0.0
-            if expr.op == "<>":
-                return 1.0 if lv != rv else 0.0
-            return None
-        if isinstance(expr, ExprNum):
-            return expr.value
-        if isinstance(expr, ExprCard):
-            elems = self.set_elements.get(expr.set_name, [])
-            return float(len(elems))
-        # Fallback to constant evaluation (keep the loop-index env)
-        return self._eval_const_expr_with_env(expr, env)
 
     def _substitutable_objective_var(self, solve) -> str | None:
         """The objective variable, when substituting its definition out is exact.
@@ -2345,12 +2921,12 @@ class _ModelBuilder:
         if gv.domain or gv.var_type.lower() != "free":
             return None
         if any(
-            b.var_name.lower() == key and b.suffix not in ("l", "m", "prior", "scale")
-            for b in self.p.bounds
+            var_name == name and suffix != "l"
+            for var_name, suffix, _key, _val in self._bound_values
         ):
             return None
         defining = []
-        for eqdef in self.p.equation_defs:
+        for eqdef in self._equation_defs:
             if self._is_obj_equation(eqdef, name):
                 if eqdef.domain or eqdef.dollar_cond is not None:
                     return None
@@ -2485,46 +3061,21 @@ class _ModelBuilder:
                     raise GamsParseError(f"Unknown set '{d}' in domain")
         return tuple(dims)
 
-    def _domain_set_names(self, domain: list[str]) -> list[str]:
-        """Resolve domain names to actual set names."""
-        result = []
-        for d in domain:
-            if d in self.p.aliases:
-                result.append(self.p.aliases[d])
-            else:
-                result.append(d)
-        return result
-
     def _build_equations(self, m, solve):
         """Build constraints and objective from equation definitions."""
         obj_var_name = solve.objective_var if solve else None
         obj_sense = solve.sense if solve else "minimizing"
         obj_set = False
 
-        for eqdef in self.p.equation_defs:
+        for eqdef in self._equation_defs:
             # Build the constraint for each index combination
             domain = eqdef.domain
             if domain:
-                set_names = self._domain_set_names(domain)
-                index_sets = []
-                for sn in set_names:
-                    if sn in self.set_elements:
-                        index_sets.append(self.set_elements[sn])
-                    else:
-                        for k, v in self.set_elements.items():
-                            if k.lower() == sn.lower():
-                                index_sets.append(v)
-                                break
-                        else:
-                            raise GamsParseError(f"Unknown set '{sn}'")
-                # iterate over cartesian product
-                import itertools
-
-                for combo in itertools.product(*index_sets):
-                    env = {}
-                    for dn, val in zip(domain, combo):
-                        env[dn] = val
-                    # Evaluate dollar condition on equation definition
+                for env in self._index_envs(domain, None, {}):
+                    # ``stock(t+1)..`` has no row where ``t+1`` runs off the set.
+                    row_key = self._element_key(domain, env, eqdef.name)
+                    if row_key is None:
+                        continue
                     if eqdef.dollar_cond is not None and self._row_is_excluded(
                         eqdef.dollar_cond, env, eqdef.name
                     ):
@@ -2538,7 +3089,7 @@ class _ModelBuilder:
                     # Distinct names keep ``result.constraint_duals`` (name-keyed)
                     # sound and avoid a spurious duplicate-name collision; this
                     # matches ``Model.constraint``'s own ``name[key]`` convention.
-                    key_label = ".".join(str(v) for v in combo)
+                    key_label = ".".join(row_key)
                     row_name = f"{eqdef.name}[{key_label}]" if eqdef.name else None
                     self._add_constraint(m, lhs_expr, eqdef.sense, rhs_expr, row_name)
             else:
@@ -2626,59 +3177,52 @@ class _ModelBuilder:
         if isinstance(ast_node, ExprNum):
             return dm.Constant(ast_node.value)
 
-        if isinstance(ast_node, ExprAttr):
-            raise _attr_error(ast_node)
+        if isinstance(ast_node, ExprAttr):  # its value at the Solve: a constant
+            val = self._eval_attribute(ast_node, env)
+            if val is None or not math.isfinite(val):
+                raise _attr_error(ast_node)
+            return dm.Constant(val)
 
         if isinstance(ast_node, ExprRef):
             name = ast_node.name
             # check if it's a loop index variable
             if name in env:
-                # it's an index — resolve to the element name (used for param lookup)
-                return env[name]  # returns the string element name
-            # check discopt variables
+                raise GamsParseError(f"The set index {name!r} is used as a number")
             if name in self.dvar_map:
-                var = self.dvar_map[name]
-                if var.shape == () or var.shape == (1,):
-                    return var
-                return var
-            # check scalars
-            if name in self.scalar_values:
-                return dm.Constant(self.scalar_values[name])
-            # check parameters (0-dim)
-            if name in self.param_values:
-                pdata = self.param_values[name]
-                if len(pdata) == 1:
-                    return dm.Constant(list(pdata.values())[0])
-            raise GamsParseError(f"Unresolved reference: '{name}'")
+                if self._owner_domain(name):
+                    raise GamsParseError(f"Variable {name!r} is used without its indices")
+                return self.dvar_map[name]
+            val = self._eval_const_expr_with_env(ast_node, env)
+            if val is None:
+                raise GamsParseError(f"Unresolved reference: '{name}'")
+            return dm.Constant(val)
 
         if isinstance(ast_node, ExprIndex):
             name = ast_node.name
-            # Resolve indices — handle lag/lead (i-1, i+1) via set offset
-            indices = []
-            for dim, idx_ast in enumerate(ast_node.indices):
-                idx_val = self._resolve_index_expr(idx_ast, env, name, dim)
-                indices.append(idx_val)
-            # None means out-of-bounds lag/lead — return 0 (term vanishes)
-            if any(v is None for v in indices):
-                return dm.Constant(0.0)
-            # If all indices resolved to strings (set element names), map to ints
-            if all(isinstance(v, str) for v in indices):
-                return self._resolve_indexed(name, indices)
-            # If it's a variable with expression indices
             if name in self.dvar_map:
-                var = self.dvar_map[name]
-                int_indices = []
-                for iv in indices:
-                    if isinstance(iv, int):
-                        int_indices.append(iv)
-                    elif isinstance(iv, str):
-                        int_indices.append(self._element_index(name, iv, len(int_indices)))
-                    else:
-                        int_indices.append(iv)
-                if len(int_indices) == 1:
-                    return var[int_indices[0]]
-                return var[tuple(int_indices)]
-            raise GamsParseError(f"Cannot resolve indexed ref: {name}")
+                key = self._element_key(ast_node.indices, env, name)
+                if key is None:
+                    return dm.Constant(0.0)  # a lag past the end: the term vanishes
+                return self.dvar_map[name][self._position(name, key)]
+            val = self._eval_const_expr_with_env(ast_node, env)
+            if val is None:
+                raise GamsParseError(f"Cannot resolve indexed ref: {name}")
+            return dm.Constant(val)
+
+        if isinstance(ast_node, ExprDollar):
+            if self._truth(ast_node.cond, env):
+                return self._ensure_expr(self._build_expr(ast_node.value, env))
+            return dm.Constant(0.0)
+
+        if isinstance(ast_node, ExprNot | ExprOrd | ExprCard) or (
+            isinstance(ast_node, ExprBinOp) and ast_node.op in _LOGICAL_OPS
+        ):
+            val = self._eval_const_expr_with_env(ast_node, env)
+            if val is None:
+                raise GamsParseError(
+                    "A condition, ord() or card() in an equation could not be evaluated"
+                )
+            return dm.Constant(val)
 
         if isinstance(ast_node, ExprBinOp):
             # Iteratively unwind the LEFT-associative operator spine instead of
@@ -2692,7 +3236,7 @@ class _ModelBuilder:
             # evaluation order (so ``-``/``/`` and float rounding are unchanged).
             chain = []  # (op, right_ast), collected top-down
             node: object = ast_node
-            while isinstance(node, ExprBinOp):
+            while isinstance(node, ExprBinOp) and node.op not in _LOGICAL_OPS:
                 chain.append((node.op, node.right))
                 node = node.left
             acc = self._ensure_expr(self._build_expr(node, env))
@@ -2716,7 +3260,7 @@ class _ModelBuilder:
             # CONSTANT one folds through ``_eval_const_expr_with_env`` and is
             # a perfectly good number (#1333).
             _fn = ast_node.op.lower()
-            _folded = self._eval_const_expr(ast_node)
+            _folded = self._eval_const_expr_with_env(ast_node, env)
             if _folded is not None:
                 return _folded
             raise GamsParseError(
@@ -2739,21 +3283,6 @@ class _ModelBuilder:
 
         if isinstance(ast_node, ExprProd):
             return self._build_prod(ast_node, env)
-
-        if isinstance(ast_node, ExprCard):
-            elems = self.set_elements.get(ast_node.set_name, [])
-            return dm.Constant(float(len(elems)))
-
-        if isinstance(ast_node, ExprOrd):
-            # ord(i) returns the 1-based ordinal position of element i in its set
-            sname = ast_node.set_name
-            if sname in env:
-                elem_val = env[sname]
-                # find which set this belongs to and get position
-                for set_name, elems in self.set_elements.items():
-                    if elem_val in elems:
-                        return dm.Constant(float(elems.index(elem_val) + 1))
-            return dm.Constant(1.0)
 
         raise GamsParseError(f"Unknown AST node: {type(ast_node)}")
 
@@ -2780,229 +3309,36 @@ class _ModelBuilder:
             return val
         if isinstance(val, (int, float)):
             return Constant(float(val))
-        if isinstance(val, str):
-            # possibly a scalar or param
-            if val in self.scalar_values:
-                return Constant(self.scalar_values[val])
-            return Constant(0.0)
         return Constant(float(val))
 
-    def _resolve_indexed(self, name: str, str_indices: list[str]):
-        """Resolve name(elem1, elem2) to either a param value or variable element."""
-        from discopt.modeling.core import Constant
-
-        # check params/tables
-        if name in self.param_values:
-            pdata = self.param_values[name]
-            # 1-D parameter data is stored under the bare element key by
-            # ``_parse_param_data`` (e.g. ``"p1"``), while multi-dim data uses a
-            # tuple key. Earlier this looked up 1-D refs as a 1-tuple ``("p1",)``,
-            # which never matched the bare-string storage and silently fell back
-            # to the 0.0 default — quietly dropping every 1-D parameter value.
-            # Tolerate both key forms so the lookup matches regardless of how the
-            # entry was stored.
-            if len(str_indices) == 1:
-                key: object = str_indices[0]
-                if key not in pdata:
-                    key = (str_indices[0],)
-            else:
-                key = tuple(str_indices)
-            val = pdata.get(key, 0.0)
-            return Constant(float(val))
-        # check variables
-        if name in self.dvar_map:
-            var = self.dvar_map[name]
-            int_indices = []
-            for dim, elem in enumerate(str_indices):
-                int_indices.append(self._element_index(name, elem, dim))
-            if len(int_indices) == 1:
-                return var[int_indices[0]]
-            return var[tuple(int_indices)]
-        raise GamsParseError(f"Cannot resolve '{name}' with indices {str_indices}")
-
-    def _resolve_index_expr(self, idx_ast, env: dict, name: str, dim: int):
-        """Resolve an index expression, handling lag/lead (i-1, i+1).
-
-        Returns a string (set element name), int (position), or Expression.
-        """
-        # Quoted element label: 'e' -> the element itself
-        if isinstance(idx_ast, ExprLabel):
-            return idx_ast.value
-
-        # Simple reference: i -> look up in env
-        if isinstance(idx_ast, ExprRef):
-            if idx_ast.name in env:
-                return env[idx_ast.name]
-            return self._build_expr(idx_ast, env)
-
-        # Lag/lead: i-1, i+1, i-2, etc.
-        if isinstance(idx_ast, ExprBinOp) and idx_ast.op in ("+", "-"):
-            if isinstance(idx_ast.left, ExprRef) and isinstance(idx_ast.right, ExprNum):
-                index_name = idx_ast.left.name
-                offset = int(idx_ast.right.value)
-                if idx_ast.op == "-":
-                    offset = -offset
-                if index_name in env:
-                    cur_elem = env[index_name]
-                    # Find the set and compute offset element
-                    new_elem = self._offset_set_element(name, cur_elem, dim, offset)
-                    if new_elem is not None:
-                        return new_elem
-                    # Out of bounds — return None to signal skip
-                    return None
-
-        # Fall back to general expression evaluation
-        return self._build_expr(idx_ast, env)
-
-    def _offset_set_element(
-        self, var_or_param_name: str, cur_elem: str, dim: int, offset: int
-    ) -> str | None:
-        """Get the element at cur_elem + offset in the set for a given dimension.
-
-        Returns None if the offset goes out of bounds.
-        """
-        # Find the set for this dimension
-        domain = None
-        if var_or_param_name in self.p.variables:
-            domain = self.p.variables[var_or_param_name].domain
-        elif var_or_param_name in self.p.parameters:
-            domain = self.p.parameters[var_or_param_name].domain
-        elif var_or_param_name in self.p.tables:
-            domain = self.p.tables[var_or_param_name].domain
-        elems = None
-        if domain and dim < len(domain):
-            set_name = domain[dim]
-            if set_name in self.p.aliases:
-                set_name = self.p.aliases[set_name]
-            elems = self.set_elements.get(set_name)
-        if elems is None:
-            # Search all sets for cur_elem
-            for sn, se in self.set_elements.items():
-                if cur_elem in se:
-                    elems = se
-                    break
-        if elems is None:
-            return None
-        if cur_elem not in elems:
-            return None
-        new_pos = elems.index(cur_elem) + offset
-        if 0 <= new_pos < len(elems):
-            return elems[new_pos]
-        return None  # out of bounds
-
-    def _element_index(self, var_or_param_name: str, element: str, dim: int) -> int:
-        """Find the integer position of a set element for a given dimension."""
-        # figure out which set this dimension belongs to
-        # check variable domain first
-        domain = None
-        if var_or_param_name in self.p.variables:
-            domain = self.p.variables[var_or_param_name].domain
-        elif var_or_param_name in self.p.parameters:
-            domain = self.p.parameters[var_or_param_name].domain
-        elif var_or_param_name in self.p.tables:
-            domain = self.p.tables[var_or_param_name].domain
-        if domain and dim < len(domain):
-            set_name = domain[dim]
-            if set_name in self.p.aliases:
-                set_name = self.p.aliases[set_name]
-            elems = self.set_elements.get(set_name, [])
-            if element in elems:
-                return elems.index(element)
-        # fallback: search all sets
-        for sn, elems in self.set_elements.items():
-            if element in elems:
-                return elems.index(element)
-        raise GamsParseError(f"Element '{element}' not found in any set")
+    def _position(self, name: str, key: tuple[str, ...]):
+        """The array index of element *key* of the variable *name*."""
+        at = []
+        for dim, elem in enumerate(key):
+            labels = self._domain_labels(name, dim)
+            assert labels is not None  # a variable's shape came from these sets
+            at.append(labels[elem.lower()][1])
+        return tuple(at) if len(at) > 1 else at[0]
 
     def _build_sum(self, node: ExprSum, env: dict):
         """Build a sum over indexed set elements."""
-        import itertools
-
         from discopt.modeling.core import Constant
 
-        index_names = node.index_names
-        index_sets = []
-        for iname in index_names:
-            resolved = iname
-            if iname in self.p.aliases:
-                resolved = self.p.aliases[iname]
-            if resolved in self.set_elements:
-                index_sets.append(self.set_elements[resolved])
-            elif iname in self.set_elements:
-                index_sets.append(self.set_elements[iname])
-            else:
-                # might be an alias or same-name set
-                for sn, se in self.set_elements.items():
-                    if sn.lower() == iname.lower():
-                        index_sets.append(se)
-                        break
-                else:
-                    raise GamsParseError(f"Unknown set '{iname}' in sum")
-
-        terms = []
-        for combo in itertools.product(*index_sets):
-            new_env = dict(env)
-            for iname, val in zip(index_names, combo):
-                new_env[iname] = val
-            # Evaluate dollar condition — skip this combination if false
-            if node.dollar_cond is not None:
-                cond_val = self._eval_const_expr(node.dollar_cond)
-                if cond_val is None:
-                    # Try evaluating with env substitution
-                    cond_val = self._eval_dollar_cond(node.dollar_cond, new_env)
-                if cond_val is not None and cond_val == 0.0:
-                    continue
-            term = self._build_expr(node.body, new_env)
-            term = self._ensure_expr(term)
-            terms.append(term)
-
-        if not terms:
-            return Constant(0.0)
-        result = terms[0]
-        for t in terms[1:]:
-            result = result + t
-        return result
+        result = None
+        for local in self._index_envs(node.index_names, node.dollar_cond, env, control=True):
+            term = self._ensure_expr(self._build_expr(node.body, local))
+            result = term if result is None else result + term
+        return Constant(0.0) if result is None else result
 
     def _build_prod(self, node: ExprProd, env: dict):
         """Build a product over indexed set elements."""
-        import itertools
-
         from discopt.modeling.core import Constant
 
-        index_names = node.index_names
-        index_sets = []
-        for iname in index_names:
-            resolved = iname
-            if iname in self.p.aliases:
-                resolved = self.p.aliases[iname]
-            if resolved in self.set_elements:
-                index_sets.append(self.set_elements[resolved])
-            elif iname in self.set_elements:
-                index_sets.append(self.set_elements[iname])
-            else:
-                raise GamsParseError(f"Unknown set '{iname}' in prod")
-
-        terms = []
-        for combo in itertools.product(*index_sets):
-            new_env = dict(env)
-            for iname, val in zip(index_names, combo):
-                new_env[iname] = val
-            if node.dollar_cond is not None:
-                cond_val = self._eval_const_expr(node.dollar_cond)
-                if cond_val is None:
-                    cond_val = self._eval_dollar_cond(node.dollar_cond, new_env)
-                if cond_val is not None and cond_val == 0.0:
-                    continue
-            term = self._build_expr(node.body, new_env)
-            term = self._ensure_expr(term)
-            terms.append(term)
-
-        if not terms:
-            return Constant(1.0)
-        result = terms[0]
-        for t in terms[1:]:
-            result = result * t
-        return result
+        result = None
+        for local in self._index_envs(node.index_names, node.dollar_cond, env, control=True):
+            term = self._ensure_expr(self._build_expr(node.body, local))
+            result = term if result is None else result * term
+        return Constant(1.0) if result is None else result
 
     def _map_func(self, func_name: str, args: list):
         """Map a GAMS function name to a discopt expression."""
@@ -3154,142 +3490,30 @@ class _ModelBuilder:
             "solve."
         )
 
-    def _store_initial_value(self, b, var, val: float):
-        """Store .l initial value for a variable."""
-        import itertools
-
-        name = b.var_name
-        if name not in self._initial_values:
-            self._initial_values[name] = {}
-        if b.domain:
-            set_names = self._domain_set_names(b.domain)
-            index_sets = []
-            for sn in set_names:
-                if sn in self.set_elements:
-                    index_sets.append(self.set_elements[sn])
-                else:
-                    matched = False
-                    for k, v in self.set_elements.items():
-                        if k.lower() == sn.lower():
-                            index_sets.append(v)
-                            matched = True
-                            break
-                    if not matched:
-                        # Concrete element label (e.g. ``x.l('a') = 1``):
-                        # treat as a literal single element, mirroring
-                        # _apply_bounds — previously this dimension was
-                        # dropped and idx[0] raised IndexError (#745).
-                        index_sets.append([sn])
-            for combo in itertools.product(*index_sets):
-                if b.dollar_cond is not None:
-                    env = dict(zip(b.domain, combo))
-                    cond_val = self._eval_dollar_cond(b.dollar_cond, env)
-                    if cond_val is not None and cond_val == 0.0:
-                        continue
-                idx = []
-                for dim, elem in enumerate(combo):
-                    idx.append(self._element_index(name, elem, dim))
-                flat_idx = tuple(idx) if len(idx) > 1 else idx[0]
-                self._initial_values[name][flat_idx] = val
-        else:
-            # Scalar initial value
-            self._initial_values[name] = val
-
     def _apply_bounds(self, m):
-        """Apply .lo, .up, .fx bound assignments and .l initial values."""
-        for b in self.p.bounds:
-            if b.var_name not in self.dvar_map:
+        """Apply the evaluated .lo, .up, .fx bounds and .l initial values, in order."""
+        for name, suffix, key, val in self._bound_values:
+            if name not in self.dvar_map:
                 continue
-            var = self.dvar_map[b.var_name]
-            # .l is initial value, not a bound
-            if b.suffix == "l":
-                val = self._eval_const_expr(b.expr)
-                if val is not None:
-                    self._store_initial_value(b, var, val)
+            var = self.dvar_map[name]
+            at = None if key is None else self._position(name, key)
+            if suffix == "l":
+                if at is None:
+                    self._initial_values[name] = val
+                elif isinstance(self._initial_values.setdefault(name, {}), dict):
+                    # Read back as an offset into the flattened variable.
+                    flat = np.ravel_multi_index(np.atleast_1d(at), var.shape)
+                    self._initial_values[name][int(flat)] = val
                 continue
-            # .m (marginal/dual), .prior, .scale are informational — skip
-            if b.suffix in ("m", "prior", "scale"):
-                continue
-            if b.domain:
-                # indexed bound: apply to specific elements
-                import itertools
-
-                set_names = self._domain_set_names(b.domain)
-                index_sets = []
-                for sn in set_names:
-                    if sn in self.set_elements:
-                        index_sets.append(self.set_elements[sn])
-                    else:
-                        matched = False
-                        for k, v in self.set_elements.items():
-                            if k.lower() == sn.lower():
-                                index_sets.append(v)
-                                matched = True
-                                break
-                        if not matched:
-                            # Concrete element label (e.g. `x.lo('1') = ...`):
-                            # not a set name, so treat it as a literal single
-                            # element for this dimension. This is how the
-                            # per-element bounds `to_gams` emits for
-                            # heterogeneous array blocks round-trip (X-2, #413).
-                            index_sets.append([sn])
-                for combo in itertools.product(*index_sets):
-                    env = {}
-                    for dn, elem in zip(b.domain, combo):
-                        env[dn] = elem
-                    # Evaluate dollar condition on bound assignment
-                    if b.dollar_cond is not None:
-                        cond_val = self._eval_dollar_cond(b.dollar_cond, env)
-                        if cond_val is not None and cond_val == 0.0:
-                            continue
-                    # Evaluate the right-hand side PER ELEMENT, with the domain
-                    # index bound: `x.lo(i) = lo(i)` depends on `i`. Evaluating it
-                    # once with no index made it unevaluable, and the bound was
-                    # then silently dropped (#1613: a semicont `x.lo(i)` lost).
-                    val = self._eval_const_expr_with_env(b.expr, env)
-                    if val is None:
-                        raise GamsParseError(
-                            f"Cannot evaluate bound {b.var_name}.{b.suffix}"
-                            f"({', '.join(map(str, combo))}) to a constant; refusing to "
-                            "drop it silently."
-                        )
-                    idx = []
-                    for dim, elem in enumerate(combo):
-                        idx.append(self._element_index(b.var_name, elem, dim))
-                    flat_idx = tuple(idx) if len(idx) > 1 else idx[0]
-                    # Edit a private writable copy and rebind, never
-                    # `var.lb[i] = ...`: an installed box is read-only, since
-                    # `saved_bounds(copy=False)` aliases it (#1321).
-                    if b.suffix == "lo":
-                        new_lb = np.array(var.lb, dtype=np.float64)
-                        new_lb[flat_idx] = val
-                        var.lb = new_lb
-                    elif b.suffix == "up":
-                        new_ub = np.array(var.ub, dtype=np.float64)
-                        new_ub[flat_idx] = val
-                        var.ub = new_ub
-                    elif b.suffix == "fx":
-                        new_lb = np.array(var.lb, dtype=np.float64)
-                        new_ub = np.array(var.ub, dtype=np.float64)
-                        new_lb[flat_idx] = val
-                        new_ub[flat_idx] = val
-                        var.lb = new_lb
-                        var.ub = new_ub
-            else:
-                # scalar bound
-                val = self._eval_const_expr(b.expr)
-                if val is None:
-                    raise GamsParseError(
-                        f"Cannot evaluate bound {b.var_name}.{b.suffix} to a constant; "
-                        "refusing to drop it silently."
-                    )
-                if b.suffix == "lo":
-                    var.lb = np.full(var.shape, val) if var.shape else np.asarray(val)
-                elif b.suffix == "up":
-                    var.ub = np.full(var.shape, val) if var.shape else np.asarray(val)
-                elif b.suffix == "fx":
-                    var.lb = np.full(var.shape, val) if var.shape else np.asarray(val)
-                    var.ub = np.full(var.shape, val) if var.shape else np.asarray(val)
+            val = min(max(val, -_GAMS_INF), _GAMS_INF)
+            # Edit a private writable copy and rebind, never `var.lb[i] = ...`: an
+            # installed box is read-only, since `saved_bounds(copy=False)` aliases
+            # it (#1321).
+            for side in ("lb", "ub"):
+                if suffix in ("fx", "lo" if side == "lb" else "up"):
+                    box = np.array(getattr(var, side), dtype=np.float64)
+                    box[... if at is None else at] = val
+                    setattr(var, side, box)
 
 
 # ── Public API ─────────────────────────────────────────────────

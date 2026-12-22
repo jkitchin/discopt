@@ -19,6 +19,8 @@ applies to ``.nl``).
 
 from __future__ import annotations
 
+import re
+
 import discopt.modeling as dm
 import numpy as np
 import pytest
@@ -187,6 +189,12 @@ def test_to_gams_from_gams_round_trip_is_value_faithful(name):
     assert r._objective.sense == m._objective.sense
     src_off, _ = _offsets(m)
     dst_off, n_dst = _offsets(r)
+    # GAMS ignores case, so ``X`` beside ``x`` is written under another name; the
+    # file says which.
+    written = re.findall(r"^\* (\w+) is the model's variable '(.*)'$", text, re.M)
+    assert bool(written) == (name == "arrays")
+    for new, old in written:
+        dst_off[old] = dst_off.pop(new)
     for vname, (_, n) in src_off.items():
         assert vname in dst_off and dst_off[vname][1] == n, vname
     src_types = {v.name: v.var_type for v in m._variables}
