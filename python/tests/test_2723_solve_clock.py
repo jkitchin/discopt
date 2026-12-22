@@ -195,7 +195,8 @@ def test_solve_raises_the_gc_threshold_once_and_restores_it(monkeypatch):
 
 def test_the_primary_keeps_back_time_for_the_work_after_the_search(monkeypatch):
     """The primary's limit ends ``_EPILOGUE_RESERVE_PASSES`` declared passes before
-    the caller's deadline; the pass is timed on the model (here made 0.1 s)."""
+    the caller's deadline; the pass is timed on the model (here made
+    ``_DELAY_S``), so losing even one pass of the reserve overshoots the slack."""
     import discopt.validation.feasibility as F
     from discopt.modeling import core
 
@@ -205,7 +206,7 @@ def test_the_primary_keeps_back_time_for_the_work_after_the_search(monkeypatch):
     def slow_dv(model):
         n_dv.append(1)
         if len(n_dv) == 1:
-            time.sleep(0.1)
+            time.sleep(_DELAY_S)
         return orig_dv(model)
 
     seen = []
@@ -217,12 +218,13 @@ def test_the_primary_keeps_back_time_for_the_work_after_the_search(monkeypatch):
 
     monkeypatch.setattr(F, "declared_variables", slow_dv)
     monkeypatch.setattr(S, "solve_model", spy)
-    tl = 20.0
+    tl = 60.0  # the reserve is capped at a twentieth of the limit: keep it under that
     t0 = time.perf_counter()
     _model().solve(time_limit=tl)
     assert n_dv and seen
     t_call, primary_tl = seen[0]
-    reserve = core._EPILOGUE_RESERVE_PASSES * 0.1
+    reserve = core._EPILOGUE_RESERVE_PASSES * _DELAY_S
+    assert reserve < 0.05 * tl, "the cap decides, not the passes"
     assert t_call + primary_tl <= t0 + tl - reserve + _SLACK_S
 
 
