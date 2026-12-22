@@ -104,8 +104,7 @@ impl Scaling {
     /// to [`Self::from_matrix`] (zeros never affect a line's significant min/max),
     /// with no dense `m·n` materialization anywhere on the path.
     pub fn from_sparse(sp: &SparseCols, m: usize, n: usize) -> Option<Scaling> {
-        let (lo, hi) = sp.value_range();
-        if hi == 0.0 || hi / lo <= SCALE_TRIGGER {
+        if !Self::wanted(sp.value_range()) {
             return None;
         }
         let (row, col) = equilibrate(sp, m, n);
@@ -116,6 +115,33 @@ impl Scaling {
     /// analogue of [`Self::scale_matrix`], `O(nnz)` with no dense copy.
     pub fn scale_cols(&self, sp: &mut SparseCols) {
         sp.scale_in_place(&self.row, &self.col);
+    }
+
+    /// Extend the equilibration to the columns of `more`, appended after the existing
+    /// ones (#2793). The row factors are kept, so the scaled existing columns and any
+    /// basis factorized from them stay valid; each new column gets the factor the
+    /// column sweep of [`equilibrate`] would give it under those row factors. `more` is
+    /// scaled in place.
+    pub fn append_cols(&mut self, more: &mut SparseCols) {
+        let fresh: Vec<f64> = (0..more.ncols())
+            .map(|j| {
+                let (rows, vals) = more.col(j);
+                let (lo, hi) = line_lo_hi(rows.iter().zip(vals).map(|(&i, &v)| self.row[i] * v));
+                if hi > 0.0 {
+                    nearest_pow2(1.0 / (lo * hi).sqrt())
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        more.scale_in_place(&self.row, &fresh);
+        self.n += fresh.len();
+        self.col.extend(fresh);
+    }
+
+    /// True when a matrix with nonzero magnitudes in `[lo, hi]` is equilibrated.
+    pub(super) fn wanted((lo, hi): (f64, f64)) -> bool {
+        hi != 0.0 && hi / lo > SCALE_TRIGGER
     }
 
     /// Undo an in-place [`scale_cols`] on `sp`, recovering the original matrix
