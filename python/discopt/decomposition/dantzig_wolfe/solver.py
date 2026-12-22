@@ -397,7 +397,7 @@ class BranchPriceAndCut:
                     time_limit=max(0.05, min(10.0, self.remaining())),
                     max_columns=1,
                 )
-                r = self.pricer.solve(req)
+                r = self.pricer.solve(req, builtin=True)
                 f = r.bound
                 if f == math.inf:
                     f = 0.0
@@ -426,7 +426,15 @@ class BranchPriceAndCut:
             multiplicity=self.K.tolist(),
             engine=self.cfg.master_engine,
             warm=node.warm,
+            artificial=self._artificial_price() if self._wants_artificials(node) else None,
         )
+
+    def _wants_artificials(self, node: Node) -> bool:
+        return self.cfg.initial_artificials and node.depth == 0 and not node.columns
+
+    def _artificial_price(self) -> float:
+        c = np.abs(self.ref.rows.c)
+        return float(c.max(initial=0.0)) or 1.0
 
     def _pool_columns(self, node: Node, master: RestrictedMaster, sol, eps: float) -> list[Column]:
         """Pool columns that price out at the master duals."""
@@ -508,7 +516,7 @@ class BranchPriceAndCut:
         if node.center:
             stab.center = np.array([node.center.get(k, 0.0) for k in keys()])
             stab.best = -math.inf
-        rounds = cut_rounds = stalled = 0
+        rounds = cut_rounds = stalled = raises = 0
         limit = cfg.max_rounds if max_rounds is None else max_rounds
         exact_only = not cfg.heuristic_pricing
         node_bound = node.bound
@@ -522,6 +530,12 @@ class BranchPriceAndCut:
             if stab.center is not None:
                 node.center = dict(zip(keys(), stab.center.tolist()))
             return status, master, sol
+
+        def raise_price():
+            nonlocal raises
+            raises += 1
+            price = 10.0**raises * self._artificial_price()
+            master.rebuild(artificial=None if raises > 3 else price)
 
         while True:
             if self.remaining() <= 0:
@@ -539,12 +553,19 @@ class BranchPriceAndCut:
                 self.stats.rounds += 1
                 continue
             if sol.status != "optimal":
+                if sol.status == "unbounded" and master.artificial is not None:
+                    raise_price()  # slack cheaper than what a static column earns
+                    continue
                 if sol.status == "unbounded":
                     self.uncertified = "the master LP is unbounded"
                 return finish("stopped" if self.remaining() <= 0 else "stuck")
             if rounds >= limit:
                 return finish("stopped")
-            boxed = master.box_active(sol)
+            slack = sol.artificial > 1e-9
+            if master.artificial is not None and not slack and cfg.stabilization == "box_step":
+                master.rebuild(artificial=None)  # the box takes over
+                continue
+            boxed = slack or master.box_active(sol)
             y_out = bd.clip_duals(sol.y, master.sense)
             eps = 1e-7 * max(1.0, abs(sol.value))
             stab.start_round()
@@ -559,7 +580,7 @@ class BranchPriceAndCut:
                         self.stats.pool_hits += len(new)
                         break
                 sep = stab.separation_point(y_out)
-                if cfg.stabilization == "bundle" and stab.mispriced == 0:
+                if cfg.stabilization == "bundle" and stab.mispriced == 0 and not slack:
                     sep = self._level(master, sol, stab, y_out)
                 at_out = sep is y_out
                 if self.ref.static_cols.size:
@@ -624,8 +645,17 @@ class BranchPriceAndCut:
                     return finish("converged")
                 if master.box is not None and rounds % 10 == 0:
                     master.rebuild(box=stab.make_box(master.b.size))
-                elif master.box is None and stab.make_box(master.b.size) is not None:
+                elif (
+                    master.box is None
+                    and master.artificial is None
+                    and stab.make_box(master.b.size) is not None
+                ):
                     master.rebuild(box=stab.make_box(master.b.size))
+                continue
+            if slack:
+                # Rows the present prices do not pay for: raise them, then let Farkas
+                # pricing decide whether the node is feasible at all.
+                raise_price()
                 continue
             if boxed:
                 stab.shrink_box()

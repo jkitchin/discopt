@@ -64,6 +64,11 @@ class DantzigWolfeConfig:
         2018, the default), ``"in_out"`` (Ben-Ameur & Neto 2007), ``"box_step"`` (du
         Merle et al. 1999), ``"bundle"`` (the level bundle of the Lagrangian route
         picks the prices) or ``"none"``.
+    initial_artificials
+        Start the root with penalized slack on every row instead of Farkas pricing. The
+        prices then carry the objective from the first round. Slack still in use when
+        nothing prices out is made dearer, and Farkas pricing takes over in the end, so
+        infeasibility is still proven the same way.
     smoothing_alpha, box_width, box_penalty
         Initial smoothing weight; box half-width relative to ``max(1, |pi|)`` and the
         penalty ``eps`` of the box step.
@@ -114,6 +119,7 @@ class DantzigWolfeConfig:
     backend: Any = "sequential"
 
     stabilization: str = "wentges"
+    initial_artificials: bool = True
     smoothing_alpha: float = 0.5
     box_width: float = 0.1
     box_penalty: float = 1.0

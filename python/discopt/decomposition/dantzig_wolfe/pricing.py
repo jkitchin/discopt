@@ -850,16 +850,17 @@ class Pricer:
         self.calls: dict[str, int] = {}
         self.seconds: dict[str, float] = {}
 
-    def oracle_for(self, request: PricingRequest) -> Any | None:
+    def oracle_for(self, request: PricingRequest, *, builtin: bool = False) -> Any | None:
         """The oracle that will price ``request``, or ``None``."""
-        for o in self.oracles:
+        for o in self.oracles[len(self.custom) if builtin else 0 :]:
             if o.supports(request):
                 return o
         return None
 
-    def solve(self, request: PricingRequest) -> PricingResult:
-        """Price and check. Points that are not in the block are dropped."""
-        o = self.oracle_for(request)
+    def solve(self, request: PricingRequest, *, builtin: bool = False) -> PricingResult:
+        """Price and check. Points that are not in the block are dropped. ``builtin``
+        passes over the custom oracles: for a block that is not one of the model's."""
+        o = self.oracle_for(request, builtin=builtin)
         if o is None:
             return PricingResult([], None, "unsupported")
         t0 = time.monotonic()

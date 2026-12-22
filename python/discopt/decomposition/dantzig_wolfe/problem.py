@@ -152,10 +152,21 @@ def read_rows(model: Model) -> RowModel:
     arena = _ArenaRows(model, n)
 
     def linear(expr, index):
-        try:
-            res = _extract_body_terms(expr, model, n)
-        except (TypeError, ValueError, IndexError, NotImplementedError):
-            res = None  # a spelling this walker cannot read; the arena may
+        # Term by term: the walker below recurses once per ``+`` of a Python ``sum``.
+        const, pairs = additive_terms(expr)
+        res: tuple[dict[int, float], float] | None = ({}, float(const))
+        for coef, term in pairs:
+            try:
+                part = _extract_body_terms(term, model, n)
+            except (TypeError, ValueError, IndexError, NotImplementedError):
+                part = None  # a spelling this walker cannot read; the arena may
+            if part is None:
+                res = None
+                break
+            acc = res[0]
+            for j, v in part[0].items():
+                acc[j] = acc.get(j, 0.0) + coef * v
+            res = (acc, res[1] + coef * part[1])
         if res is not None:
             terms, off = res
         else:

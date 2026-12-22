@@ -177,6 +177,8 @@ class MasterSolution:
     mu: Any = None
     #: Total use of box-step columns.
     box: float = 0.0
+    #: Total use of artificial columns.
+    artificial: float = 0.0
 
 
 class RestrictedMaster:
@@ -194,6 +196,7 @@ class RestrictedMaster:
         multiplicity: Sequence[float] | None = None,
         engine: str = "auto",
         warm: dict | None = None,
+        artificial: float | None = None,
     ) -> None:
         self.ref = ref
         self.extra = list(extra)
@@ -214,9 +217,11 @@ class RestrictedMaster:
         self.solves = 0
         self._lp: Any = None
         self.box: Box | None = None
+        #: Price per unit of slack on every row; ``None``: no artificial columns.
+        self.artificial = artificial
         self._build(warm)
 
-    # layout of LP columns: static | logicals (one per row) | box-step pairs | lambda
+    # layout of LP columns: static | logicals (one per row) | box-step pairs | artificials | lambda
     def _column_vector(self, col: Column) -> tuple[np.ndarray, np.ndarray]:
         v = np.zeros(self.rows_total)
         v[: self.m0] = col.a
@@ -266,6 +271,18 @@ class RestrictedMaster:
                 [self.box.center + self.box.width, -(self.box.center - self.box.width)]
             )
             u_box = np.full(2 * nb, self.box.eps)
+        self._art = ns + m + c_box.size
+        if self.artificial is not None:
+            # Per row: `price` per unit of the row's largest coefficient.
+            big = np.ones(m)
+            for M in [self.ref.A_static, *(g.block.coupling for g in self.ref.classes)]:
+                if M.shape[1]:
+                    top = np.asarray(abs(sp.csr_matrix(M)).max(axis=1).todense()).ravel()
+                    big[: self.m0] = np.maximum(big[: self.m0], top)
+            e = sp.identity(m)
+            parts += [e, -e]
+            c_box = np.concatenate([c_box, self.artificial / big, self.artificial / big])
+            u_box = np.concatenate([u_box, np.full(2 * m, INF)])
         parts.append(self._columns_matrix(self.columns))
         A = sp.hstack(parts, format="csc")
         c = np.concatenate(
@@ -298,6 +315,8 @@ class RestrictedMaster:
         ids += [("g", g) for g in range(self.K.size)]
         if self.box is not None:
             ids += [("b", i) for i in range(2 * self.b.size)]
+        if self.artificial is not None:
+            ids += [("a", i) for i in range(2 * self.rows_total)]
         ids += [("p", id(p)) for p in self.columns]
         return ids
 
@@ -339,12 +358,24 @@ class RestrictedMaster:
         return len(new)
 
     def rebuild(
-        self, *, keep=None, extra: Sequence[LinearRow | FeatureRow] = (), box: Any = ...
+        self,
+        *,
+        keep=None,
+        extra: Sequence[LinearRow | FeatureRow] = (),
+        box: Any = ...,
+        artificial: Any = ...,
     ) -> None:
-        """Drop columns ``keep`` rejects (never a basic one), append rows, change the box."""
+        """Drop columns ``keep`` rejects (never a basic one), append rows, change the box or
+        the price of the artificial columns."""
         warm = self.warm_start()
         if extra and self.box is not None and box is ...:
             box = None
+        if extra and self.artificial is not None:
+            artificial = None  # its columns are numbered by row
+        if artificial is not ...:
+            self.artificial = artificial
+            if artificial is None:
+                warm = {k: v for k, v in warm.items() if k[0] != "a"}
         if box is not ...:
             self.box = box
             warm = {k: v for k, v in warm.items() if k[0] != "b"}
@@ -393,8 +424,9 @@ class RestrictedMaster:
             cost = np.array([p.cost for p in self.columns])
             c_s = self.ref.rows.c[self.ref.static_cols]
             val = self.ref.rows.c0 + float(cost @ lam) + float(c_s @ static)
-            used = float(np.sum(np.abs(x[ns + self.rows_total : self._first])))
-            return MasterSolution("optimal", val, lam, static, y[:nb], y[nb:], used)
+            used = float(np.sum(np.abs(x[ns + self.rows_total : self._art])))
+            art = float(np.sum(np.abs(x[self._art : self._first])))
+            return MasterSolution("optimal", val, lam, static, y[:nb], y[nb:], used, art)
         if st == "infeasible":
             ray = self._checked_ray(y)
             if ray is None:

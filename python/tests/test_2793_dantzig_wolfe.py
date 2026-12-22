@@ -501,3 +501,26 @@ def test_neighborhood_heuristic_completes_a_mixed_integer_point():
     res = solve_dantzig_wolfe(lot_sizing(2, P=4, T=6), **off)
     assert res.objective < base.objective - 1.0
     assert res.solver_stats["dantzig_wolfe"]["incumbents"].get("neighborhood", 0) >= 1
+
+
+def test_a_long_python_sum_is_read():
+    """One ``+`` node per term: a recursive reader overflowed near 1000 terms."""
+    n = 1500
+    m = dm.Model("long")
+    x = m.binary("x", shape=(n,))
+    m.subject_to(sum(x[j] for j in range(n)) <= 7)
+    m.minimize(sum(-(1.0 + j % 3) * x[j] for j in range(n)))
+    rows = read_rows(m)
+    assert rows.linear and rows.rows[0].cols.size == n and rows.rows[0].rhs == 7
+    np.testing.assert_array_equal(rows.c, [-(1.0 + j % 3) for j in range(n)])
+
+
+def test_artificial_columns_replace_the_farkas_start():
+    off = dict(max_nodes=1, stabilization="none", cuts=False)
+    stats = [
+        solve_dantzig_wolfe(gap(0), initial_artificials=on, **off).solver_stats["dantzig_wolfe"]
+        for on in (False, True)
+    ]
+    assert stats[0]["farkas_rounds"] > 0 and stats[1]["farkas_rounds"] == 0
+    assert stats[1]["root_rounds"] < stats[0]["root_rounds"]
+    assert stats[0]["root_bound"] == pytest.approx(stats[1]["root_bound"], abs=1e-6)
