@@ -34,7 +34,7 @@ use crate::lp::cover::separate_cover_csc;
 use crate::lp::crossover::LpView;
 use crate::lp::cut_select::select_cuts;
 use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
-use crate::lp::roundoff::{finite_reach, NEGLIGIBLE};
+use crate::lp::roundoff::{add_prod_err, finite_reach, NEGLIGIBLE};
 use crate::lp::simplex::linsolve::{FeralLU, LinearSolver};
 use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::scaling::MAX_LINE_RANGE;
@@ -17212,6 +17212,9 @@ fn substitute_slacks_to_structural(
     // sums: the rounding it can commit (see the relaxation after the loop).
     let reach = |k: usize| finite_reach(l[k], u[k]).unwrap_or(0.0);
     let (mut mag, mut n_sub) = (cut.rhs.abs(), 0usize);
+    // Rounding committed in the coefficient of each open column. No relaxation of the
+    // side covers it: over an unbounded column it has no bound.
+    let mut open_err = vec![0.0f64; ns];
     for j in ns..cut.coeffs.len() {
         let a = cut.coeffs[j];
         if a == 0.0 {
@@ -17248,8 +17251,14 @@ fn substitute_slacks_to_structural(
             };
             let f = a / alpha;
             for k in base.ptr[r]..base.ptr[r + 1] {
-                coeffs[base.idx[k]] -= f * base.val[k];
-                mag += (f * base.val[k]).abs() * reach(base.idx[k]);
+                let (c, v) = (base.idx[k], base.val[k]);
+                let e = add_prod_err(&mut coeffs[c], -f, v);
+                match finite_reach(l[c], u[c]) {
+                    Some(reach) => mag += (f * v).abs() * reach,
+                    // `f` is itself rounded unless the slack's entry is a unit.
+                    None if alpha.abs() == 1.0 => open_err[c] += e,
+                    None => open_err[c] += e + f64::EPSILON * (f * v).abs(),
+                }
             }
             rhs -= f * base.rhs[r];
             mag += (f * base.rhs[r]).abs();
@@ -17264,14 +17273,21 @@ fn substitute_slacks_to_structural(
             let w = ns.min(c_i.coeffs.len());
             for (k, (dst, src)) in coeffs.iter_mut().zip(c_i.coeffs.iter()).take(w).enumerate() {
                 if *src != 0.0 {
-                    *dst += a * src;
-                    mag += (a * src).abs() * reach(k);
+                    let e = add_prod_err(dst, a, *src);
+                    match finite_reach(l[k], u[k]) {
+                        Some(reach) => mag += (a * src).abs() * reach,
+                        None => open_err[k] += e,
+                    }
                 }
             }
             rhs += a * c_i.rhs;
             mag += (a * c_i.rhs).abs();
             n_sub += 1;
         }
+    }
+    if open_err.iter().any(|&e| e > NEGLIGIBLE) {
+        crate::profile::incr(crate::profile::Ctr::SubstRoundingDropped);
+        return None;
     }
     // The rewrite is exact only in exact arithmetic. With row entries near `1e10` its
     // sums cancel and leave an error of `1e-6`, enough for the cut to exclude a feasible
@@ -17284,6 +17300,7 @@ fn substitute_slacks_to_structural(
         }
         let err = f64::EPSILON * (n_sub + 2) as f64 * mag;
         if err > NEGLIGIBLE {
+            crate::profile::incr(crate::profile::Ctr::SubstRoundingRelaxed);
             rhs -= err;
         }
     }
@@ -28391,6 +28408,41 @@ mod root_cut_budget_tests {
             .is_none(),
             "a cut on an unexpressible slack must be dropped, not rewritten"
         );
+    }
+
+    /// On a column with no finite bound a coefficient's rounding has no bound, so the cut
+    /// is dropped, whether the term comes from a base row or a prior cut.
+    #[test]
+    fn the_slack_substitution_drops_a_cut_that_rounds_on_an_open_column() {
+        let sub = |v: f64, hi: f64, cs: f64, through_prior: bool| {
+            let csc = SparseCols::from_dense(&[v, 2.0, -1.0], 1, 3);
+            let base = BaseRows::build(&csc, 1, 3, 2, &[1.0]);
+            let prior = [GomoryCut {
+                coeffs: vec![v, 2.0],
+                rhs: 1.0,
+            }];
+            let mut coeffs = vec![0.1, 0.5, 0.0, 0.0];
+            coeffs[if through_prior { 3 } else { 2 }] = cs;
+            substitute_slacks_to_structural(
+                &GomoryCut { coeffs, rhs: 0.3 },
+                &base,
+                &prior,
+                2,
+                3,
+                &[1.0, 1.0, 0.0],
+                &[0.0, 0.0, 0.0],
+                &[hi, 1.0, 1e20],
+                64,
+                1e-9,
+                1e12,
+                false,
+            )
+        };
+        for through_prior in [false, true] {
+            assert!(sub(1e7 / 3.0, 1e20, 0.7, through_prior).is_none());
+            assert!(sub(1e7 / 3.0, 10.0, 0.7, through_prior).is_some());
+            assert!(sub(3.0, 1e20, 0.7, through_prior).is_some());
+        }
     }
 
     /// The same with row entries so large that the rewritten coefficients round: the

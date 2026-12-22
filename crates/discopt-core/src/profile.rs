@@ -1567,6 +1567,14 @@ counters!(
     SepGomoryRejectDynamism,
     // #2788: the rounding of the tableau row is as large as the cut itself.
     SepGomoryRejectRounding,
+    // #2788: cuts whose side was relaxed for the rounding of large cancelling terms, by
+    // site (convex kernel rewrite, native MILP rewrite, MIR), and cuts dropped because
+    // that rounding sat on a column with no finite bound, which no relaxation covers.
+    KernelSubstRoundingRelaxed,
+    SubstRoundingRelaxed,
+    SepMirRoundingRelaxed,
+    KernelSubstRoundingDropped,
+    SubstRoundingDropped,
     // highs-parity P4.4: a cut's slack coefficient rewritten through the row its
     // slack column actually sits in, where `ns + r` is not row `r`'s own slack.
     SubstSlackByColumn,

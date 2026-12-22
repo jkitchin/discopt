@@ -51,6 +51,16 @@ impl Sum {
     }
 }
 
+/// `*acc += a * b` in plain floats, returning a bound on the rounding this committed.
+/// Exact products and sums (integer data) return 0.
+#[inline]
+pub(crate) fn add_prod_err(acc: &mut f64, a: f64, b: f64) -> f64 {
+    let (p, pe) = two_prod(a, b);
+    let (s, se) = two_sum(*acc, p);
+    *acc = s;
+    pe.abs() + se.abs()
+}
+
 /// `max(|l|, |u|)` when both bounds are finite in this layer's sense (`1e20` is the
 /// unbounded sentinel), else `None`.
 #[inline]

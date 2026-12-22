@@ -197,6 +197,7 @@ fn mir_under_substitution(
         }
     }
     if exact {
+        crate::profile::incr(crate::profile::Ctr::SepMirRoundingRelaxed);
         let mut s = Sum::new(r);
         let mut gmag = r.abs();
         for j in 0..n {
