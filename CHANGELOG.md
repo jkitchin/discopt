@@ -102,6 +102,14 @@ The release procedure that produces these entries is documented in
   row past its feasible point and certify `infeasible`. Folded numbers are now exact and
   rounded once; if that rounding moves a row or a multiplied term by more than 1e-8,
   the model is solved without recentring.
+- **The LP dive finds the gastrans points without `highspy` (#2796).** On the Rust engine
+  a node whose envelopes have more or fewer rows than its parent's lost the parent's basis
+  and was solved cold, some to the 2 s node cap. The basis is now carried over row by row
+  and completed with logicals, and a singular one is completed too. On either engine the
+  dive also moves to its shallowest open node after 60 nodes instead of staying under a
+  wrong early decision. On the 23 gastrans instances at 30 s, two repetitions, discopt
+  without `highspy` certifies 29 of 46 (8 of 23 before, in one repetition) and has a point
+  on every instance where discopt with `highspy` has one.
 - **Native MILP presolve no longer cuts the optimum through an equation (#2756).** The
   earlier fix relaxed an inequality by the rounding of a doubleton substitution but left
   an equation exact. An equation is now relaxed too, once that rounding could move a

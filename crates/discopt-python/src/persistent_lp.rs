@@ -179,6 +179,13 @@ impl PyPersistentLp {
         })
     }
 
+    /// Start the next solve from column statuses alone (length `n`; 1 = basic), which
+    /// need not mark `m` columns basic: the set is completed to a basis. `False`, and
+    /// nothing changes, when that fails.
+    fn set_start_statuses(&mut self, col_status: PyReadonlyArray1<'_, i8>) -> PyResult<bool> {
+        Ok(self.inner.set_start_statuses(col_status.as_slice()?))
+    }
+
     /// `(col_status, basic_vars)` of the last optimal basis, or `None`.
     #[allow(clippy::type_complexity)]
     fn basis<'py>(
