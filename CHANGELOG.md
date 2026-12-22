@@ -42,6 +42,18 @@ The release procedure that produces these entries is documented in
   coefficients.** HiGHS labels some feasible models of this kind infeasible (for example
   `2 x + (4 + 2**-30) y = 8192 + 2**-19`, exact at `(0, 2048)`), with presolve on and
   off. The label is now declined and, by default, the Rust engine solves the model.
+- **FBBT no longer treats an overflowing lower end as infinity.** `exp(y)` for `y` in
+  `[1000, 1001]` was enclosed as `[inf, inf]`, so `x / exp(y) <= 0.1` fixed `x = 0` and
+  the solve certified a wrong optimum. The lower end is now the largest double. A model
+  with `x / y**200` also raised `OverflowError` instead of solving.
+- **Native MILP presolve: two more wrong cuts after a coefficient cancels (#2756).**
+  Fourier-Motzkin read a row with two infinite sides as a real cut, which the equation
+  fix above had made easier to reach. And a substitution that leaves a coefficient made
+  mostly of rounding is now refused, in the doubleton rule when the kept column is
+  unbounded and in the aggregator always.
+- **The HiGHS infeasibility guard also covers inequalities**, so a near-integral equation
+  written as two inequalities is caught, and rows where substituting a two-column
+  equation nearly cancels a coefficient.
 - **A symbolic `discopt.np.expm1` keeps its digits near zero (#2780).** It was built as
   `exp(x) - 1`, which rounds `exp(x)` near 1 before subtracting, so a row that rescales
   the difference could accept an infeasible point and certify it. `expm1` is now an

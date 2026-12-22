@@ -94,3 +94,74 @@ def test_guard_keeps_a_farkas_proof(provenance, withdrawn):
     got = H._near_integral_infeasible_guard(_sf([2.0, 4 + E], [2048.0] * 2, [0, 1]), out)
     want = ("error", False) if withdrawn else ("infeasible", True)
     assert (got.status, got.gap_certified) == want
+
+
+@pytest.mark.requires_highs
+@pytest.mark.parametrize("width", [0.0, 2.0**-22])
+def test_the_equation_written_as_two_inequalities(width):
+    m = Model("pair")
+    x = m.integer("x", lb=0, ub=4096)
+    y = m.integer("y", lb=0, ub=4096)
+    row = 2 * x + (4 + E) * y
+    m.subject_to(row >= 16384 + 4096 * E)
+    m.subject_to(row <= 16384 + 4096 * E + width)
+    m.minimize(x)
+    r = m.solve(threads=1, time_limit=20)  # exact at (0, 4096)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(0.0, abs=1e-6)
+
+
+def _sf_rows(rows, ub, int_idx) -> H.StdForm:
+    n = len(ub)
+    A = sp.csc_matrix(np.array(rows, dtype=float))
+    return H.StdForm.from_arrays(np.zeros(n), A, np.ones(len(rows)), np.zeros(n), ub, 0.0, int_idx)
+
+
+def test_near_integral_rows_looks_past_a_slack():
+    ub = [2048.0, 2048.0, H.INF]
+    assert H.near_integral_rows(_sf_rows([[2.0, 4 + E, 1.0]], ub, [0, 1])) == 1
+    # The continuous column is in a second row: no slack.
+    assert H.near_integral_rows(_sf_rows([[2.0, 4 + E, 1.0], [0, 0, 1.0]], ub, [0, 1])) == 0
+
+
+@pytest.mark.parametrize(
+    "row,ub,want",
+    [
+        ([29997.0, -69992.9999961853, 1.0], [100.0, 4096.0, 1.0], 1),
+        ([29997.0, -69993.0, 1.0], [100.0, 4096.0, 1.0], 0),  # exact cancellation
+        ([29997.0, -69990.0, 1.0], [100.0, 4096.0, 1.0], 0),  # nothing near-cancels
+        ([29997.0, -69992.9999961853, 1.0], [100.0, 0.01, 1.0], 0),  # moves 4e-8
+        ([29997.0, 0.0, 1.0], [100.0, 4096.0, 1.0], 0),
+    ],
+)
+def test_cancelling_doubleton_rows(row, ub, want):
+    # x is continuous, y and z integer; z is also in a third row.
+    sf = _sf_rows([[3.0, -7.0, 0.0], row, [0.0, 1.0, 1.0]], ub, [1, 2])
+    assert H.cancelling_doubleton_rows(sf) == want
+
+
+@pytest.mark.requires_highs
+def test_a_cancelling_doubleton_is_not_certified_infeasible():
+    """Found by fuzzing; the planted point below satisfies every row exactly."""
+    x0 = [0.0, 3.75, 1.0, 5.0, 100.5, 3.75, 1.0]
+    lb = [0.0, 3.75, 0.0, 0.0, 90.5, 2.75, 0.0]
+    ub = [np.inf, 4.25, 1.0, 5.0, 1100.5, 3.75, 1.0]
+    integer = {0, 2, 3, 6}
+    rows = [
+        ({1: 6.0, 3: -35.0}, -152.5),
+        ({2: -1.0, 5: 1.0, 0: 0.5, 1: 6000.0, 3: -34999.9990234375}, -152497.2451171875),
+        ({4: 49.0, 5: -5.0}, 4905.75),
+        ({0: -1.0, 6: 0.5, 4: 489951.0, 5: -49994.999938964844}, 49052594.75022888),
+    ]
+    m = Model("cancel")
+    v = [
+        (m.integer if j in integer else m.continuous)(f"x{j}", lb=lb[j], ub=ub[j]) for j in range(7)
+    ]
+    for a, r in rows:
+        assert sum(Fraction(c) * Fraction(x0[j]) for j, c in a.items()) == Fraction(r)
+        m.subject_to(sum(c * v[j] for j, c in a.items()) == r)
+    cost = [0.0, -3.0, 0.5, 1.0, -1.0, 2.0, -1.0]
+    m.minimize(sum(c * v[j] for j, c in enumerate(cost) if c))
+    r = m.solve(threads=1, time_limit=20)
+    assert r.status != "infeasible", r.algorithm_route
+    assert r.bound is None or r.bound <= -99.75 + 1e-5
