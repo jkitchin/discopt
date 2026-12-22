@@ -10,7 +10,7 @@ from discopt._relax.function_domains import CLOSED_DOMAINS, affine_domain_rows
 from discopt.ml.predictor import add_predictor
 from discopt.ml.tree import DecisionTree, TreeEnsembleDefinition
 from discopt.modeling.core import FunctionCall
-from discopt.validation.domains import domain_guards
+from discopt.validation.domains import domain_guards, hidden_domain_rows
 from discopt.validation.feasibility import verify_point
 
 #: name -> (function of x, a point outside its domain, a point on or inside its edge)
@@ -149,6 +149,16 @@ def test_solve_reaches_the_edge_of_a_two_variable_domain(outer, inner, lo, hi):
         r = m.solve(time_limit=30)
         assert r.status == "optimal" and r.objective == pytest.approx(hi, abs=1e-5)
     assert len(m._constraints) == n_rows
+
+
+def test_no_row_where_the_box_already_implies_the_domain():
+    m = Model()
+    n = m.continuous("n", shape=(3,), lb=0, ub=1)
+    m.minimize(dm.sum(dm.xlogx(n)) + FunctionCall("centropy", n[0], n[0] + n[1] + n[2]))
+    assert hidden_domain_rows(m) == []
+    x = m.continuous("x", lb=-1, ub=0.5)
+    m.subject_to(dm.maximum(dm.acos(x), 0) + dm.xlogx(x) <= 5)
+    assert len(hidden_domain_rows(m)) == 1  # x >= 0; the box implies -1 <= x <= 1
 
 
 def test_undefined_point_in_a_result_is_withheld(monkeypatch):

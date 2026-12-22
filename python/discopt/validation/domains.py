@@ -33,6 +33,11 @@ _PASSES_NAN = frozenset(
 _CONTINUED = frozenset({"entropy", "centropy"})
 
 
+#: How far outside a domain the box may reach and still count as inside it. Far below
+#: the feasibility tolerance :class:`DomainCheck` judges the final point by.
+_BOX_SLACK = 1e-12
+
+
 class DomainGuard(NamedTuple):
     """``lo <= expr <= hi`` elementwise; a NaN ``expr`` fails."""
 
@@ -207,16 +212,29 @@ def domain_roots(model: Any, constraints: Any) -> list:
 
 
 def hidden_domain_rows(model: Any) -> list:
-    """The guards of ``model``'s plain rows and objective, as constraints.
+    """The guards of ``model``'s plain rows and objective that its box does not
+    already imply, as constraints.
+
+    ``xlogx(x)`` with ``x >= 0`` declared is the ordinary case and gets no row, so
+    such a model is solved exactly as written, dual layout included.
 
     Each holds wherever the model is defined, so adding them changes no solution.
     A disjunct's rows are left out: its domains bind only where it is selected.
     """
+    guards = domain_guards(domain_roots(model, model._constraints))
+    if not guards:
+        return []
+    from discopt._relax.convexity.interval_eval import evaluate_interval
+
     rows = []
-    for g in domain_guards(domain_roots(model, model._constraints)):
-        if np.isfinite(g.lo):
+    for g in guards:
+        if not (np.isfinite(g.lo) or np.isfinite(g.hi)):
+            continue
+        box = evaluate_interval(g.expr, model)
+        # The slack covers the enclosure's outward rounding of a sum at its bound.
+        if np.isfinite(g.lo) and not np.all(np.asarray(box.lo) >= g.lo - _BOX_SLACK):
             rows.append(g.expr >= g.lo)
-        if np.isfinite(g.hi):
+        if np.isfinite(g.hi) and not np.all(np.asarray(box.hi) <= g.hi + _BOX_SLACK):
             rows.append(g.expr <= g.hi)
     return rows
 
