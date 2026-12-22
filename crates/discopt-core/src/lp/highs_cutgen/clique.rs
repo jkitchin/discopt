@@ -495,6 +495,14 @@ impl<'a> BkData<'a> {
     }
 }
 
+thread_local! {
+    /// Scratch of `CliqueTable::query_neighbourhood`: the epoch, and per literal the epoch
+    /// in which it was last seen in a clique of the queried literal. Per thread, not per
+    /// table, which keeps the table `Sync`; every query takes a new epoch, so a mark
+    /// another table left is never current.
+    static SEEN: std::cell::RefCell<(u32, Vec<u32>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
 /// `HighsCliqueTable`.
 #[derive(Clone, Debug)]
 pub struct CliqueTable {
@@ -517,9 +525,6 @@ pub struct CliqueTable {
     deletedrows: Vec<i32>,
     cliqueextensions: Vec<(i32, CliqueVar)>,
     iscandidate: Vec<bool>,
-    /// Scratch of [`Self::query_neighbourhood`]: the epoch, and per literal the epoch in
-    /// which it was last seen in a clique of the queried literal.
-    seen: std::cell::RefCell<(u32, Vec<u32>)>,
     col_deleted: Vec<bool>,
     cliquehits: Vec<u32>,
     cliquehitinds: Vec<i32>,
@@ -558,7 +563,6 @@ impl CliqueTable {
             deletedrows: Vec::new(),
             cliqueextensions: Vec::new(),
             iscandidate: Vec::new(),
-            seen: Default::default(),
             col_deleted: vec![false; ncols],
             cliquehits: Vec::new(),
             cliquehitinds: Vec::new(),
@@ -949,19 +953,20 @@ impl CliqueTable {
         // Many literals against one: mark every member of `v`'s cliques once, and only ask
         // the pairwise question of the marked ones. An unmarked literal shares no clique
         // with `v`, so the answer is that of the pairwise loop, and so is the query count.
-        let mut seen = self.seen.borrow_mut();
-        let marked = self.mark_clique_members(v, q.len(), &mut seen);
-        let (epoch, stamp) = (seen.0, &seen.1);
-        for (i, &qi) in q.iter().enumerate() {
-            if marked && stamp[qi.index()] != epoch {
-                debug_assert!(!self.have_common_clique_q(&mut 0, v, qi));
-                *num_queries += (v.col != qi.col) as i64;
-                continue;
+        SEEN.with_borrow_mut(|seen| {
+            let marked = self.mark_clique_members(v, q.len(), seen);
+            let (epoch, stamp) = (seen.0, &seen.1);
+            for (i, &qi) in q.iter().enumerate() {
+                if marked && stamp[qi.index()] != epoch {
+                    debug_assert!(!self.have_common_clique_q(&mut 0, v, qi));
+                    *num_queries += (v.col != qi.col) as i64;
+                    continue;
+                }
+                if self.have_common_clique_q(num_queries, v, qi) {
+                    neighbourhood_inds.push(i);
+                }
             }
-            if self.have_common_clique_q(num_queries, v, qi) {
-                neighbourhood_inds.push(i);
-            }
-        }
+        });
     }
 
     /// Stamp the literals of `v`'s cliques in `seen` with a new epoch, unless `nq`
@@ -986,7 +991,9 @@ impl CliqueTable {
         if two.len() > budget {
             return false;
         }
-        seen.1.resize(self.inverted.len(), 0);
+        if seen.1.len() < self.inverted.len() {
+            seen.1.resize(self.inverted.len(), 0);
+        }
         if seen.0 == u32::MAX {
             seen.1.fill(0);
             seen.0 = 0;
