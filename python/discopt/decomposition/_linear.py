@@ -51,7 +51,9 @@ class LinearModel:
     A: Any  # csr_matrix (m, n) or dense ndarray fallback
     b: np.ndarray  # (m,) right-hand side: A x <sense> b
     sense: list[str]  # per row: "<=", ">=", "=="
-    row_source: list[int]  # index into model._constraints
+    #: Index into ``model._constraints``, or ``-1`` for an ``add_linear_constraints``
+    #: row, which has no entry there: check for it before indexing.
+    row_source: list[int]
     c: np.ndarray  # objective coefficients (minimization), shape (n,)
     c_offset: float
     minimize: bool  # False -> objective was maximize (c already negated)
