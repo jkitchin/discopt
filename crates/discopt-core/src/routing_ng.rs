@@ -642,3 +642,181 @@ pub fn price_exact(
         }
     }
 }
+
+/// Every elementary route that costs at most `limit`, or `None` when it takes more than
+/// `max_labels` labels in either direction or there are more than `max_routes`.
+///
+/// Forward paths are extended depth first with every visited customer remembered and
+/// without dominance, so no route is lost. A path goes on only when some backward ng-route
+/// label can complete it within `limit` (Baldacci, Christofides & Mingozzi 2008 prune with
+/// completion bounds in the same way): whatever completes the path is a backward ng-route
+/// itself, or is dominated by one that is not dearer and closes no other customer.
+pub fn enumerate(
+    p: &RouteProblem,
+    limit: f64,
+    near: &[u128],
+    max_labels: usize,
+    max_routes: usize,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<(f64, Vec<usize>)>> {
+    struct Path {
+        cost: f64,
+        at: [f64; 2],
+        node: usize,
+        visited: u128,
+        barred: u128,
+        depth: usize,
+        sums: Box<[u32]>,
+    }
+    let n = p.n;
+    let bars: Vec<u128> = (0..n)
+        .map(|v| {
+            if v == 0 {
+                1
+            } else {
+                1 | 1u128 << v | p.conflict[v]
+            }
+        })
+        .collect();
+    let tracked = p
+        .together
+        .iter()
+        .fold(p.required, |m, &(i, j)| m | 1u128 << i | 1u128 << j);
+    let (fwd, mut bwd, global) = sides(p);
+    let near: Vec<u128> = near
+        .iter()
+        .enumerate()
+        .map(|(v, m)| m | 1 | 1u128 << v | tracked | global)
+        .collect();
+    let pass = Pass {
+        p,
+        bars: &bars,
+        near: &near,
+        tracked,
+    };
+    bwd.start(p.cuts.len());
+    let mut polled = 0usize;
+    while !bwd.heap.is_empty() {
+        polled += 1;
+        if bwd.labels.len() >= max_labels || (polled % 1024 == 0 && stop()) {
+            return None;
+        }
+        bwd.advance(&pass);
+    }
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &b in &bwd.done {
+        if b != 0 && bwd.labels[b].alive {
+            at[bwd.labels[b].node].push(b);
+        }
+    }
+    for v in at.iter_mut() {
+        v.sort_by(|&a, &b| bwd.labels[a].cost.total_cmp(&bwd.labels[b].cost));
+    }
+    // The two directions add the same numbers in another order.
+    let size = fwd
+        .cost
+        .iter()
+        .filter(|c| c.is_finite())
+        .fold(limit.abs(), |m, c| m.max(c.abs()));
+    let limit = limit + 1e-12 * n as f64 * (1.0 + size);
+
+    let mut out = Vec::new();
+    let mut trail: Vec<usize> = Vec::new();
+    let mut stack = vec![Path {
+        cost: 0.0,
+        at: [fwd.lo[0][0], fwd.lo[1][0]],
+        node: 0,
+        visited: 0,
+        barred: 0,
+        depth: 0,
+        sums: vec![0; p.cuts.len()].into(),
+    }];
+    let mut made = 0usize;
+    while let Some(a) = stack.pop() {
+        trail.truncate(a.depth.saturating_sub(1));
+        if a.node != 0 {
+            trail.push(a.node);
+            // Return now.
+            let arc = a.node * n;
+            let total = a.cost + fwd.cost[arc];
+            let fits = (0..2).all(|r| a.at[r] + fwd.use_[r][arc] <= fwd.hi[r][0]);
+            let allowed = p.required & !a.visited == 0
+                && p.together
+                    .iter()
+                    .all(|&(i, j)| (a.visited >> i ^ a.visited >> j) & 1 == 0);
+            if total <= limit && fits && allowed {
+                if out.len() >= max_routes {
+                    return None;
+                }
+                out.push((total, trail.clone()));
+            }
+        }
+        for (j, at_j) in at.iter().enumerate().skip(1) {
+            let arc = a.node * n + j;
+            let c = fwd.cost[arc];
+            if !c.is_finite() || a.barred >> j & 1 == 1 {
+                continue;
+            }
+            let head = a.cost + c;
+            let need = [a.at[0] + fwd.use_[0][arc], a.at[1] + fwd.use_[1][arc]];
+            let goes_on = at_j
+                .iter()
+                .map(|&b| &bwd.labels[b])
+                .take_while(|b| head + b.cost <= limit)
+                .any(|b| {
+                    if a.visited & b.closed != 0
+                        || need[0] + b.at[0] > 0.0
+                        || need[1] + b.at[1] > 0.0
+                    {
+                        return false;
+                    }
+                    let seen = a.visited | b.visited;
+                    if p.required & !seen != 0
+                        || p.together
+                            .iter()
+                            .any(|&(i, j)| (seen >> i ^ seen >> j) & 1 == 1)
+                    {
+                        return false;
+                    }
+                    let mut total = head + b.cost;
+                    for (k, cut) in p.cuts.iter().enumerate() {
+                        if a.sums[k] + b.sums[k] >= cut.den {
+                            total += cut.penalty;
+                        }
+                    }
+                    total <= limit
+                });
+            if !goes_on {
+                continue;
+            }
+            made += 1;
+            if made >= max_labels || (made % 1024 == 0 && stop()) {
+                return None;
+            }
+            let mut cost = head;
+            let mut sums = a.sums.clone();
+            for (k, cut) in p.cuts.iter().enumerate() {
+                if cut.memory >> j & 1 == 0 {
+                    sums[k] = 0;
+                    continue;
+                }
+                sums[k] += cut.num[j];
+                while sums[k] >= cut.den {
+                    sums[k] -= cut.den;
+                    cost += cut.penalty;
+                }
+            }
+            stack.push(Path {
+                cost,
+                at: [need[0].max(fwd.lo[0][j]), need[1].max(fwd.lo[1][j])],
+                node: j,
+                visited: a.visited | 1u128 << j,
+                barred: a.barred | bars[j],
+                depth: a.depth + 1,
+                sums,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Some(out)
+}

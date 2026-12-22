@@ -91,14 +91,23 @@ class DantzigWolfeConfig:
         Stop column generation at a non-root node whose bound has not moved for this
         many rounds and branch on what is there (0: off). The bound stays valid.
     restricted_master_heuristic, neighborhood, diving, rounding, heuristic_frequency
-        Primal heuristics and how often (in nodes) they run after the root.
-    cuts, max_cut_rounds, max_cuts_per_round
-        Robust cuts on the original variables (c-MIR, cover, clique).
+        Primal heuristics and how often (in nodes) they run after the root. The interval
+        doubles after every run that improves nothing, and starts over after one that
+        does.
+    cuts, max_cut_rounds, max_rank1_rounds, max_cuts_per_round
+        Robust cuts on the original variables (c-MIR, cover, clique). A node has up to
+        ``max_cut_rounds`` rounds of them, and as many again of rank-1 cuts; the root has
+        ``max_rank1_rounds`` of those.
     rank1_cuts, rank1_memory
         Non-robust subset-row cuts (Jepsen et al. 2008) and rank-1 cuts (Pecin et al.
-        2017). Default OFF: they change the pricing problem of every block. With
-        ``rank1_memory`` and an oracle that prices them, their memory is limited to
+        2017). They change the pricing problem of every block, so ``"auto"`` adds them
+        only where an oracle prices them with limited memory (routing), and ``True``
+        everywhere. With ``rank1_memory`` and such an oracle, their memory is limited to
         the visits that make the cut violated.
+    enumeration
+        Where an oracle can list a block's points (routing): once the gap of a node is small
+        enough, list every column that could still be in a better solution and settle the
+        node with one MILP (Baldacci et al. 2008).
     integral_objective_rounding
         Round a bound up when the objective can only take integer values.
     """
@@ -145,9 +154,11 @@ class DantzigWolfeConfig:
 
     cuts: bool = True
     max_cut_rounds: int = 5
+    max_rank1_rounds: int = 20
     max_cuts_per_round: int = 20
-    rank1_cuts: bool = False
+    rank1_cuts: bool | str = "auto"
     rank1_memory: bool = True
+    enumeration: bool = True
 
     integral_objective_rounding: bool = True
 
@@ -158,6 +169,8 @@ class DantzigWolfeConfig:
         _one_of("master_engine", self.master_engine, MASTER_ENGINES)
         _one_of("pricing_engine", self.pricing_engine, PRICING_ENGINES)
         _one_of("diving", self.diving, DIVES)
+        if self.rank1_cuts not in (True, False, "auto"):
+            raise ValueError("DantzigWolfeConfig.rank1_cuts must be True, False or 'auto'")
         if not 0.0 <= self.smoothing_alpha < 1.0:
             raise ValueError("DantzigWolfeConfig.smoothing_alpha must be in [0, 1)")
         for name in ("max_nodes", "max_rounds", "columns_per_block", "max_master_columns"):

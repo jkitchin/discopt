@@ -132,6 +132,10 @@ class PricingOracle(Protocol):
     that every feasible point satisfies and the fractional point ``x`` violates. They
     become coupling rows of the master, so they change pricing only in its costs. Like
     the bound, their validity is the oracle's responsibility.
+
+    ``enumerate(request, limit, most)``, also optional, returns points of the block such
+    that every point of value at most ``limit`` has one with the same coupling
+    coefficients, cost and column rows among them; ``None`` when there are more than ``most``.
     """
 
     name: str

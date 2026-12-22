@@ -206,7 +206,7 @@ def test_capacity_cuts_raise_the_root_bound_and_keep_the_optimum():
     out = {}
     for on in (False, True):
         m, oracle = routing(5, n=12, K=4)
-        res = solve_dantzig_wolfe(m, time_limit=60, oracles=[oracle], cuts=on)
+        res = solve_dantzig_wolfe(m, time_limit=60, oracles=[oracle], cuts=on, rank1_cuts=False)
         out[on] = res, res.solver_stats["dantzig_wolfe"]
     (plain, s0), (cut, s1) = out[False], out[True]
     assert plain.gap_certified and cut.gap_certified
@@ -241,3 +241,100 @@ def test_a_cutoff_stops_with_a_bound_and_no_route():
     assert len(near) == n
     some, low, _, _ = price_routes_py(*args, cutoff=best + 1.0)
     assert some and low <= best + 1e-9 and all(c < best + 1.0 for c, _ in some)
+
+
+@pytest.mark.parametrize("points", [30, 200_000], ids=["short", "long"])
+@pytest.mark.parametrize("branching", ["auto", "ryan_foster"])
+def test_enumeration_keeps_the_optimum(branching, points, monkeypatch):
+    """Listing the columns that can still matter settles nodes with the same optimum. A
+    short limit on the list makes it fail at the root and work deeper in the tree."""
+    from discopt.decomposition.dantzig_wolfe import enumeration
+
+    monkeypatch.setattr(enumeration, "MOST_POINTS", points)
+    listed = 0
+    for seed in range(4):
+        out = []
+        for on in (False, True):
+            m, oracle = routing(seed, n=9, K=3, windows=bool(seed % 2))
+            res = solve_dantzig_wolfe(
+                m,
+                time_limit=60,
+                oracles=[oracle],
+                cuts=False,
+                rank1_cuts=False,
+                branching=branching,
+                enumeration=on,
+            )
+            out.append((res.status, res.gap_certified, res.objective))
+        assert out[0][:2] == out[1][:2] and out[0][1]
+        assert out[1][2] == pytest.approx(out[0][2], abs=1e-6)
+        listed += res.solver_stats["dantzig_wolfe"]["enumerations"]
+    assert listed > 0
+
+
+def test_enumeration_below_the_root(monkeypatch):
+    """Without the root attempt the node's own rows and boxes are in the list and the MILP,
+    and a node without an incumbent is left alone."""
+    from discopt.decomposition.dantzig_wolfe.enumeration import Enumeration
+
+    listed = 0
+    monkeypatch.setattr(Enumeration, "at_root", lambda *a: None)
+    late = Enumeration.at_node
+    monkeypatch.setattr(
+        Enumeration, "at_node", lambda self, node, *a: node.depth and late(self, node, *a)
+    )
+    for seed in range(4):
+        out = []
+        for on in (False, True):
+            m, oracle = routing(seed, n=9, K=3)
+            cost = np.random.default_rng(seed).integers(1, 60, (9, 9)).astype(float)
+            x = m._variables[0]
+            m.minimize(sum(cost[i, j] * x[k, i, j] for k, i, j in np.ndindex(3, 9, 9) if i != j))
+            res = solve_dantzig_wolfe(
+                m,
+                time_limit=60,
+                oracles=[oracle],
+                cuts=False,
+                rank1_cuts=False,
+                diving="none",
+                restricted_master_heuristic=False,
+                neighborhood=False,
+                enumeration=on,
+            )
+            assert res.gap_certified
+            out.append(res.objective)
+        assert out[1] == pytest.approx(out[0], abs=1e-6)
+        listed += res.solver_stats["dantzig_wolfe"]["enumerations"]
+    assert listed > 0
+
+
+def test_enumeration_needs_no_incumbent():
+    """The root is settled by a guess above its bound, with every heuristic off."""
+    m, oracle = routing(5, n=12, K=4)
+    res = solve_dantzig_wolfe(
+        m,
+        time_limit=60,
+        oracles=[oracle],
+        cuts=False,
+        rank1_cuts=False,
+        diving="none",
+        restricted_master_heuristic=False,
+        neighborhood=False,
+        rounding=False,
+    )
+    stats = res.solver_stats["dantzig_wolfe"]
+    assert res.gap_certified and res.objective == pytest.approx(568.0)
+    assert stats["nodes"] == 1 and stats["root_bound"] < 568.0 - 1.0
+    assert stats["incumbents"] == {"enumeration": 1}
+
+
+def test_rank_one_cuts_are_automatic_only_where_they_are_cheap():
+    from _dw_models import cutting_stock
+
+    m, oracle = routing(5, n=12, K=4)
+    res = solve_dantzig_wolfe(m, time_limit=60, oracles=[oracle], cuts=False, enumeration=False)
+    assert res.gap_certified and res.solver_stats["dantzig_wolfe"]["rank1_cuts"] > 0
+    res = solve_dantzig_wolfe(cutting_stock(1), time_limit=60)
+    assert res.gap_certified and res.solver_stats["dantzig_wolfe"]["rank1_cuts"] == 0
+    with pytest.raises(ValueError, match="rank1_cuts"):
+        solve_dantzig_wolfe(m, oracles=[oracle], rank1_cuts="sometimes")
