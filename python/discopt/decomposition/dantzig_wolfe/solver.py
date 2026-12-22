@@ -171,7 +171,11 @@ class BranchPriceAndCut:
         self.fns = block_functions(ref.rows)
         self.pool = ColumnPool(ref.classes, self._column_cost)
         self.pricer = Pricer(
-            ref.rows, cfg.oracles, knapsack=cfg.knapsack_oracle, engine=cfg.pricing_engine
+            ref.rows,
+            cfg.oracles,
+            knapsack=cfg.knapsack_oracle,
+            lot_sizing=cfg.lot_sizing_oracle,
+            engine=cfg.pricing_engine,
         )
         self.comm = select_backend(cfg.backend)
         self.cuts: list[LinearRow | FeatureRow] = []

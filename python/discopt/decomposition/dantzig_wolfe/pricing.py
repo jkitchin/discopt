@@ -872,13 +872,17 @@ class Pricer:
         custom: Sequence[PricingOracle],
         *,
         knapsack: bool = True,
+        lot_sizing: bool = True,
         engine: str = "auto",
     ) -> None:
+        from discopt.decomposition.dantzig_wolfe.lotsizing import LotSizingOracle
+
         self.rows = rows
         self.custom = list(custom)
         self.oracles: list[Any] = [
             *self.custom,
             *([KnapsackOracle()] if knapsack else []),
+            *([LotSizingOracle()] if lot_sizing else []),
             MILPOracle(engine),
             MINLPOracle(),
         ]
