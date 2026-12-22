@@ -2599,6 +2599,8 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             return;
         }
         if self.best.as_ref().is_none_or(|b| v < b.1) {
+            // #2770: the top-level search's adopted incumbents (no-op unless armed).
+            super::incumbent_pool::record(&x, v);
             self.best = Some((x, v));
             // `HighsMipSolverData::addIncumbent`: `numImprovingSols` against
             // `mip_max_improving_sols`; the search stops at its next limit check.

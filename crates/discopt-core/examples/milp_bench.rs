@@ -147,6 +147,7 @@ fn opts(n_struct: usize, integer_cols: Vec<usize>, tl: f64) -> MilpOptions {
         max_stall_nodes: 0,
         max_leaves: 0,
         max_improving_sols: 0,
+        incumbent_pool: 0,
         max_work: None,
         max_nodes: 5_000_000,
         max_open_nodes: None,
