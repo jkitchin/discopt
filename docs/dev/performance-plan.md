@@ -26498,11 +26498,15 @@ row-scaled tolerance (`validation/feasibility.py`, "Tolerance"). Every rejection
 bundle, attribution and graduation panels above is one of these three, none of them an
 infeasible incumbent under that standard:
 
-| instance | arms | rows and violation (absolute) | scale | `verify_point` |
-|---|---|---|---|---|
-| nd_netgen-2000-2-5-a-a-ns_7 | OFF and ON | `constraint_0` 2128.24 (OFF), `constraint_22` 54.9 (ON) | objective 5.46e10 (OFF), 9.83e9 (ON) | OFF point re-solved and checked: passes |
-| nd_netgen-2000-3-4-b-a-ns_7 | ON (and OFF where found) | `constraint_313` 1.3e-4, `constraint_800` 2.1e-4, `constraint_917` 9.4e-3 | objective 1.26e8 | re-solved with `UC_LP_RERUN` alone and with `FAST_COVER`: passes |
-| gams02 | OFF and ON | `constraint_864` 2.0e-3 (sense ==) | terms 1e7-1e14 | passes, re-checked on `main` in #2770's report and in section 183; not re-solved here (no point in that probe) |
+- *nd_netgen-2000-2-5-a-a-ns_7* (OFF and ON): `constraint_0` violated by 2128.24 (OFF)
+  and `constraint_22` by 54.9 (ON), at objectives 5.46e10 and 9.83e9. The OFF point,
+  re-solved and checked, passes `verify_point`.
+- *nd_netgen-2000-3-4-b-a-ns_7* (ON, and OFF where found): `constraint_313` 1.3e-4,
+  `constraint_800` 2.1e-4, `constraint_917` 9.4e-3, at objective 1.26e8. Re-solved
+  with `UC_LP_RERUN` alone and with `FAST_COVER`: passes.
+- *gams02* (OFF and ON): equality `constraint_864` off by 2.0e-3 (1.1e-5 on another
+  run), on terms of 1e7-1e14. Passes, as re-checked on `main` in #2770's report and in
+  section 183; not re-solved here (that probe found no point).
 
 An incumbent the panel rejects on any other instance, or one `verify_point` rejects, is
 a real failure and is not covered by this table.
@@ -26517,6 +26521,36 @@ crudeoil_li05 0/3 -> 3/3 at load <= 2 and records the same heatexch_gen3 cost me
 above. The three flags graduated here were paneled without it; on the merged tree the
 pump rerun goes first and the `UC_LP_RERUN` undercover rerun second, a combination not
 yet re-paneled.
+
+**Re-panels on the merged tree (#2777 review: "graduated" must rest on the tree that
+ships).** Same settings as the graduation panel (107 instances, 30 s, 2 reps, 2 jobs, load
+gate 4.5; every arm sets each flag explicitly, `=1` / `=0`).
+
+- *The three flags, on `b63a8e8`* (merged with `main`, so with section 200's
+  `DISCOPT_HEUR_FIRST_COMPLETION_CAP` in both arms): 0 incorrect, certified 121 -> 121,
+  points 173 -> 180 (+sjup2 0 -> 2, nd_netgen-2000-3-4 0 -> 2, nuclear25a 0 -> 2,
+  crudeoil_li05 0 -> 1), none lost, wall geomean 0.987 (sd of the log 0.102). Flagged rows:
+  only the absolute-check rows of the table above (gams02 OFF, nd_netgen-2000-3-4 ON).
+  pedigree_ex1058: 0 of 2 in both arms, and 0 of 3 at load below 2 with the defaults.
+- *Why pedigree_ex1058 is lost.* A probe of `linear_rounding`'s MILP inside a real solve
+  on the merged tree: its pool has 4 and 5 entries over two calls, from L1 35.0 down,
+  and none meets the quadratic row. With #2674's MILP changes from `main` the first
+  incumbent is no longer the driver's starting point (L1 76.7), so the earlier incumbent
+  that met the row is not produced at all.
+- *The pool alone on the merged tree* (`DISCOPT_ROUNDING_INCUMBENT_POOL` `=1` / `=0`, the
+  other two ON, 11 rounding instances, 2 reps, load about 4): points 10 vs 17 of 22,
+  lower ON on crudeoil_li05, deb8, heatexch_gen3, nd_netgen-2000-3-4, nuclear25a, sjup2
+  and waterno2_18, higher on gams02. **Retired** (`4a90e1c`): the flag and the rounding
+  heuristics' use of the pool are removed; the Rust `MilpOptions::incumbent_pool` and
+  `solve_milp(..., incumbent_pool=k)` stay, opt-in, default 0 and bit-identical.
+- *The two remaining flags, on `4a90e1c` (the tree that ships)*: 0 incorrect, no bound
+  beyond its reference, no infeasibility claimed; certified 119 -> 122, points 173 -> 179
+  (gained gams02 0 -> 2, gastrans582_cold13, _mild10_95 and _warm31 0 -> 1 each,
+  heatexch_gen3 1 -> 2, nd_netgen-2000-2-5 0 -> 1, nd_netgen-2000-3-4; lost deb8 1 -> 0,
+  hda 2 -> 1, nuclear25a 2 -> 1), wall geomean 0.999 (sd of the log 0.110). Flagged: the
+  absolute-check rows of the table above, and cvxnonsep_psig30's certificate, which is
+  spread (certified 1 of 2 in each arm by the same solve, 2929 nodes, on the convex route
+  these flags do not reach). Both stay graduated on this panel.
 
 ## 193. #2674: cheaper heuristic sub-MIPs, and a cutoff that cut off improving points (2026-12-20)
 
@@ -27547,7 +27581,192 @@ Rust engine is still two points behind in 12 solves, which is within what two re
 the same arm vary by (HiGHS: 6, then 8). HiGHS stays the default where installed until a
 larger panel separates them.
 
-## 202. #2795: the Rust MILP route against HiGHS, and orbitopes in any column order (2026-12-22)
+## 202. #2700: the Rust MILP route on current `main`; the factorization carry; what neos-911970 is not (2026-12-22)
+
+#2700 asked for the Rust MILP route at geomean wall R/H <= 1.04 against HiGHS on MIPLIB-38
+with R certified >= H and 0 incorrect. It was closed by the owner on 2026-12-22 with the
+certification half recorded as a known miss (neos-911970). PR #2714, the first round of
+this work, merged on 2026-12-20 and was reverted the same day (#2717: 9 fast-lane tests
+failed). So `main` carries none of it, and this section is the record on `main`.
+
+All panels: `lp_milp_panel.py run --rounds 1 --time-limit 20 --load-gate 2.0` on a
+row-permuted MIPLIB-38 manifest (3 row orders x 38 = 114 rows), 4 cores, highspy 1.16.1,
+`perm_ana2`-style pooling over rows timed in every arm (bootstrap CI over instances).
+
+### 202.1 `main` alone is at par
+
+`main` at `6db67dd`, arms R,H: 0 incorrect of 228; certified R 102 / H 107; wall R/H 0.917
+(48 timed rows, CI 0.756-1.116; 66 rows over the load gate). The reverted branch, same
+manifest: R/H 1.002 (89 rows, CI 0.869-1.162), certified 102 / 107. The speed half of
+the bar holds on `main` without the branch.
+
+### 202.2 What was ported, and what was not
+
+- **`DISCOPT_HIGHS_LP_LU_CARRY`, graduated default ON.** The factorization an optimal
+  solve ended on rides on its returned basis (`DseWeights::lu`, `CarriedLu`), next to
+  the DSE weights `main` already carries, and the search's next solve from that basis
+  reuses it on an exact basis-matrix match instead of factorizing. Panel R / R+carry / H:
+  0 incorrect of 342, certified 101 OFF vs 102 ON, wall ON/OFF 0.993 (79 rows, CI
+  0.953-1.035). With the dive reset on (202.3): 0.984 (CI 0.923-1.048), 102 vs 103.
+- **The strong-branching iterate restore was not ported.** On `main` a probe's start
+  basis already carries its DSE weights, so the restore's weight half never fired (0
+  restores in its own test), and its factorization half is what the carry does.
+- **`DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` stays OFF.** On `main` ON is harmful: wall
+  OFF/ON 0.923 (77 rows, CI 0.867-0.975), certified 101 OFF vs 102 ON. The branch's
+  neutral 0.999 relied on the strong-branching restore keeping the extra probes cheap.
+- Also ported: an O(1) pre-check before presolve's domination scans, and the search keeps
+  a node's own LP basis when it re-evaluates the node.
+- Not ported, each measured neutral or harmful on the branch: `DISCOPT_HIGHS_NODE_OBJLIM`
+  (node LPs stop at the cutoff; wall 1.034, CI 0.995-1.074; `main` also has its own
+  `objective_bound` exit), `DISCOPT_HIGHS_ROOT_CUT_AGING`,
+  `DISCOPT_HIGHS_RESTART_UNREDUCED`, `DISCOPT_HIGHS_RESTART_ROUNDS_ALL`,
+  `DISCOPT_HIGHS_RESTART_LP_CUTS` (wall 1.070, CI 1.014-1.132 with the objective limit).
+
+### 202.3 neos-911970: hypotheses falsified (binding)
+
+HiGHS certifies all three row orders in 7.8-11.1 s; no Rust arm certifies any in 20 s.
+neos-3118745-obra is the other gap row, and HiGHS itself needs 16.5-18.8 s of 20 there.
+Measured on the instance and on a lab copy of its restarted model (4 row orders):
+
+- **LP engine speed: not the gap.** The lab LP relaxation solved cold: HiGHS 904
+  iterations in ~20 ms, Rust 994 pivots in 24 ms. Node LPs cost more per iteration
+  (78 vs 60 us) only because they are larger: 414 vs 326 rows.
+- **Root cut aging: not the source of the extra rows.** The aging rule is HiGHS's
+  `performAging(true)`; its one structural difference (a later cut referencing an
+  earlier cut's slack pinning that row) fired on 0 of 183 aged-out cuts.
+- **Cut selection: same code, different input.** Candidates per round are at parity
+  (40 rounds: tableau 1,799 vs 1,776, path 1,079 vs 886), and `pool.rs` `separate`
+  matches `HighsCutPool::separate` line by line, yet the pool keeps 88 vs 51 cuts in 10
+  rounds. Round 1 holds `x174 + 3 x219 + x273 <= x711` (violation 2.5, score 0.395;
+  verified valid, max of lhs - x711 over the model is 0), which HiGHS's round 1 lacks
+  (best 0.118); `bestObservedScore` only grows, so the threshold shifts for every later
+  round. Path dependence from the root vertex, not a port defect.
+- **Root RENS on the pre-cut point: falsified.** Passing the first root LP point instead
+  of the last gave identical node counts on all four orders. The root incumbent (HiGHS
+  55.64, ours 55.4-58.2 across orders) depends on which vertex of the degenerate root LP
+  each engine lands on.
+- **Restarts.** The lab compared HiGHS with a root restart against ours without one (an
+  unreduced presolve skips the wrapper); armed (`DISCOPT_HIGHS_RESTART_UNREDUCED`) ours
+  still does not fire (0 inactive integers). The real instance's restarts were armed
+  all along. The in-tree restart (`checkRestart`) is ported and never fires in 20 s;
+  HiGHS certifies orders p1 and p3 without one.
+- **Sub-MIPs and nested sub-MIPs: not the gap.** The `SubMip` profile phase counts
+  nested calls twice; top-level sub-MIP time is 3.2 s over 4 calls vs HiGHS 3.3 s over 57.
+  Disabling nested sub-MIPs made the lab slower (22.7 -> 39.5 s).
+- **Node objective limit, root-cut aging, and aging with search separation**: each
+  certified 0-2 of 7 orders at 20 s; aging plus `DISCOPT_HIGHS_SEARCH_SEPA` certified
+  0/7 with lower bounds (52.1-54.7).
+
+What would change this: fewer node-LP rows at the same root bound, or a root vertex that
+yields a better RENS neighbourhood. Neither is a faithful-port fix; both are new work.
+
+## 203. #2796: gastrans without `highspy`, the whole family (2026-12-22)
+
+**The issue.** Over all 23 gastrans instances (30 s, 2 at a time) discopt with `highspy`
+certified 13 of 46 and without it 4 of 46, on a build from before #2789. On `27b046e`, which
+has #2789, one repetition gave 10 and 8 of 23, with five instances only HiGHS solved
+(cold13_95, mild10_95, mild11_95, warm31, warm31_95). All measurements here: a 4-core
+container. The dive only proposes points, and `verify_point` judges each on the declared
+model, so no certificate depends on what follows.
+
+### 203.1 Why the Rust dive was still behind: cold solves at a quarter to a third of the nodes
+
+Standalone dives (25 s, 3 threads): the Rust OBBT was already faster (4.8-5.5 s against
+6.6-7.7 s), but a Rust node LP cost 45-180 ms against 15-40 ms. Replaying 90 captured node
+LPs of warm31_95 took 13.7 s against HiGHS's 2.8 s, 5 of them at the 2 s cap.
+
+- **The parent's basis was dropped.** A term's envelope emits a different number of rows on
+  different boxes (15311 to 15371 rows on gastrans582). `PersistentLp` refused a basis of
+  another shape, and the child was solved cold: about 2,500 pivots and 0.1 s, some to the
+  cap, where a warm start takes about 15 pivots.
+- **A minority of the bases were truly singular**, by the child's envelope coefficients, and
+  went cold too. The first reading of the profile blamed only these; counting the refusals by
+  cause falsified that.
+- **Exact dual steepest-edge start weights** cost one BTRAN per row, half of each warm solve,
+  to price those 15 pivots.
+
+### 203.2 Change
+
+1. `SpatialNodeLp.row_keys` names each row by its term and its position in the term's block.
+   The dive maps the parent's statuses to the child's rows by that key (`_carry_statuses`): a
+   row in both keeps its logical's status, a new row's logical is basic.
+2. The result need not have `m` basic columns. `complete_basis` makes it a basis with the
+   rank-deficiency handling the HFactor port already has (HiGHS's
+   `buildHandleRankDeficiency`): dependent columns leave, a logical enters on each row
+   without a pivot. A singular basis of the right shape gets the same treatment before the
+   cold solve is tried.
+3. A start from another LP goes straight to the dual, priced with Devex.
+
+A warm solve went from 21.6 to 6.7 ms and a whole node LP to about 20 ms, HiGHS's cost. No
+node was dropped at the cap in the dives run since. What is left of the node cost is mostly
+the solver's set-up (copy and equilibration, about 8 ms).
+
+### 203.3 The rest was search order, not LP speed
+
+With 203.2 alone, two repetitions of the panel gave Rust 24 of 46 and HiGHS 19 of 46, but
+warm31 was found by HiGHS in 4 of 5 solves and by Rust in 0 of 5. The log of such a solve: 396
+nodes, 0 completions. The same dive standalone found the point after 38 nodes.
+
+Hypothesis: depth-first search under a wrong early decision does not come back in time, so
+the dive should leave the subtree. Experiment: standalone dives of 25 s, the thread count
+varied to get different OBBT boxes, each box dived with and without a jump to the shallowest
+open node after 60 nodes. Kill: no more points with the jump than without.
+
+| dives | depth first | with jumps |
+|---|---|---|
+| 16 pairs, not selected (8 gastrans582, 4 and 5 threads) | 11 | 14 |
+| 4 pairs selected because depth first had failed, and mild11_95 at 2 threads | 1 of 5 | 4 of 5 |
+
+No dive lost its point. The outcomes are heavy-tailed: nearly all dives that find a point have
+it within 100 nodes, the others run 100-430 nodes without one. A first version that restarted
+its count at every integral LP point never fired on cold13_95 (341 nodes) and was dropped.
+
+`_JUMP_NODES = 60` applies to both engines. It changes the order only: an exhausted tree has
+still visited every assignment (`test_2796_lp_dive.py`).
+
+### 203.4 Panel
+
+`scip_parity_panel.py run --arms highs,rust --time-limit 30 --workers 2`, `highspy` blocked in
+the Rust arm through `--env rust:PYTHONPATH=...`, all 23 gastrans instances, 2 repetitions.
+Certified, out of 2; all 50 points pass `verify_point`:
+
+| instance | Rust, no `highspy` | HiGHS installed |
+|---|---|---|
+| gastrans, gastrans040, gastrans135 | 2, 2, 2 | 2, 2, 2 |
+| cold13 | 2 | 1 |
+| cold13_95, cold17 | 2, 2 | 2, 2 |
+| freezing30 | 1 | 0 |
+| mild10 | 2 | 0 |
+| mild10_95 | 2 | 1 |
+| mild11, mild11_95 | 2, 2 | 2, 2 |
+| warm15, warm15_95 | 2, 2 | 2, 2 |
+| warm31 | 2 | 0 |
+| warm31_95 | 2 | 1 |
+| total | **29/46** | 21/46 |
+
+No instance where the HiGHS arm has a point is missed by the Rust arm. The arms compare two
+installations, not only the dive's engine.
+
+Single cells stay near the time limit's edge. After merging `main` (`08961fb`) and a restart
+of the container, warm31 was certified in 4 of 5 solves by the Rust arm and 5 of 5 by the
+HiGHS arm, and gastrans135 in 1 of 5 and 2 of 5: the same margin in both arms (201.4 left
+gastrans135 out for this reason).
+
+**In-repo corpus without `highspy`**, `27b046e` against this change, all 74 `minlplib_nl`
+instances, `Model.solve(time_limit=15)`, both builds of an instance one after the other: 57 and
+57 certified, the same ones, with 0 of 108 certified objectives off their `minlplib.solu`
+reference; 69 and 69 points; total wall 328 and 328 s. Status, objective, bound and node count
+are identical on 66, among them every certified instance. The other 8 ran into the time limit
+in both builds.
+
+### 203.5 What is left: a shared gap
+
+Neither arm solves cold17_95, cool12, cool12_95, cool14, cool14_95, freezing27, freezing27_95
+and freezing30_95 in these runs (freezing30: 1 of 4 solves). freezing27 and freezing27_95 are
+infeasible, so they need a proof and not a point. cool12 and cool12_95 were found once each in
+earlier runs of this section. This is #2595's subject, and no engine difference.
+
+## 204. #2795: the Rust MILP route against HiGHS, and orbitopes in any column order (2026-12-22)
 
 **Question.** After #2782 the Rust MILP route certified 34 of 44 solves of 22 MINLPLib binary
 quadratic and assignment models at 30 s, HiGHS 42, with a both-certified wall geomean of 1.49.
@@ -27556,7 +27775,7 @@ Where does the time go, and which certificates can be reached?
 **Protocol.** `scip_parity_panel.py run --arms highs,rust`, 30 s, 2 workers, 2 repetitions,
 `highspy` blocked in the Rust arm. HiGHS may use up to 4 threads, the Rust engine uses one.
 
-### 202.1 Result
+### 204.1 Result
 
 | | issue baseline | now |
 |---|---|---|
@@ -27570,7 +27789,7 @@ reached: edgecross10-050 (bound 216-276 of 276) and tls5 (bound 5.3-6.1 of 10.3)
 The chimera_mis pair is faster than HiGHS (0.49, 0.33); the worst ratio is
 graphpart_2pm-0077-0777 (2.55, 3.4 s against 1.3 s).
 
-### 202.2 What was found
+### 204.2 What was found
 
 Time outside the search (no effect on it):
 
@@ -27608,7 +27827,7 @@ Path-changing, each with an opt-out:
   edgecross10-050. On the 36 native solves of the class outside the targets (originals and one
   permutation) certified 32 -> 33 of 36 and wall 0.86 over the first 29 both-certified pairs.
 
-### 202.3 Orbitopes in any column order
+### 204.3 Orbitopes in any column order
 
 graphpart_clique-20 certified in 1.0 s, and in none of three row/column permutations within
 28 s, before and after the changes above; HiGHS (one thread) takes 2.1 s on two of them. The
@@ -27638,7 +27857,7 @@ orders of each model, with both detectors.
 The panel's own bar (a net gain on MIPLIB) and its 2e median (0.019 -> 0.025 over 5 open rows, on
 one of which the flag acts) do not pass; it graduates as neutral there and helpful on its class.
 
-### 202.4 Section 5 panels of the other five, toggled together
+### 204.4 Section 5 panels of the other five, toggled together
 
 - **MIPLIB-38**, 3 orderings, 20 s (228 checks): 0 problems, no instance lost or gained in every
   repetition, certified 99 = 99 counting coin-flip rows (96 -> 95 without them), 0 dual losses,
@@ -27654,7 +27873,7 @@ one of which the flag acts) do not pass; it graduates as neutral there and helpf
   certified 59 -> 58. The one lost, `tspn10`, sits at the limit: over 3 interleaved repetitions at
   40 s both arms certify, 22.9, 21.0, 24.8 s with the flags off and 22.1, 22.9, 21.2 on.
 
-### 202.5 What is left
+### 204.5 What is left
 
 On row and column permutations at 28 s the Rust engine certifies tls5 in 0 of 3, edgecross20-040
 in 0 of 3 and edgecross10-050 in at most 1 of 3, where one-thread HiGHS certifies edgecross20-040

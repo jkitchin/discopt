@@ -56,13 +56,16 @@ pub struct DseWeights {
     pub core: u64,
     /// `(column, weight, row)` for every basic column, sorted by column: `row` is the
     /// fingerprint of a basic singleton's row, 0 for a core column.
+    /// Empty when only the factorization is carried (`lu` without DSE pricing).
     pub w: Vec<(usize, f64, u64)>,
+    /// The factorization the solve ended on (`SimplexOptions::dual_lu_carry`).
+    pub lu: Option<CarriedLu>,
 }
 
 impl DseWeights {
     /// The weights under new column numbers: `map(j)` is column `j`'s, `None` when it was
     /// deleted. For a deletion of rows together with their basic slacks, which leaves
-    /// every other weight as it was.
+    /// every other weight as it was; the factorization is not carried.
     pub fn remap(&self, map: impl Fn(usize) -> Option<usize>) -> std::sync::Arc<Self> {
         let mut w: Vec<_> = self
             .w
@@ -70,7 +73,37 @@ impl DseWeights {
             .filter_map(|&(j, x, r)| map(j).map(|nj| (nj, x, r)))
             .collect();
         w.sort_unstable_by_key(|e| e.0);
-        std::sync::Arc::new(DseWeights { core: self.core, w })
+        std::sync::Arc::new(DseWeights {
+            core: self.core,
+            w,
+            lu: None,
+        })
+    }
+}
+
+/// A factorization carried on a basis (`SimplexOptions::dual_lu_carry`, #2700): HiGHS's
+/// search LP keeps its factor across bound changes, so a child solved from its parent's
+/// basis does not refactorize. A start reuses it only when its basis is this one slot
+/// for slot and its basis matrix is this one entry for entry (no hash: a wrong
+/// factorization would make the solve wrong, not just slower).
+#[derive(Clone)]
+pub struct CarriedLu {
+    /// The basic column in each slot.
+    pub basis: Vec<usize>,
+    /// The basis matrix entry by entry: `(row, value bits)` per basic column, in slot order.
+    pub bmat: Vec<(usize, u64)>,
+    /// The LU with the product-form updates the solve applied.
+    pub lu: crate::lp::simplex::linsolve::FeralLU,
+    /// How many product-form updates `lu` carries.
+    pub updates: usize,
+}
+
+impl std::fmt::Debug for CarriedLu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CarriedLu")
+            .field("m", &self.basis.len())
+            .field("updates", &self.updates)
+            .finish()
     }
 }
 
@@ -83,6 +116,24 @@ impl PartialEq for Basis {
 impl Eq for Basis {}
 
 impl Basis {
+    /// This basis without a carried factorization (`DseWeights::lu`); the DSE weights stay.
+    /// For a basis that is stored rather than solved from next (the MILP search's node
+    /// bases, #2700): HiGHS stores a node's basis, never its factor, and a factor on each
+    /// stored basis would keep up to one factorization per stored node alive.
+    pub fn without_lu(&self) -> Basis {
+        let mut b = self.clone();
+        if let Some(d) = b.dse.as_ref().filter(|d| d.lu.is_some()) {
+            b.dse = (!d.w.is_empty()).then(|| {
+                std::sync::Arc::new(DseWeights {
+                    core: d.core,
+                    w: d.w.clone(),
+                    lu: None,
+                })
+            });
+        }
+        b
+    }
+
     /// Build a basis from an explicit set of `basic` column indices over `n`
     /// variables, with every other column nonbasic at its lower bound. For a
     /// standard-form LP with one slack per row this gives the all-slack starting

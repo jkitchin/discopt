@@ -35643,6 +35643,90 @@ def _relaxed_lagrangian_setup(evaluator, x, lam, cons, lb, ub, cl, cu, obj_inter
     return lam_r, shift, lo, hi, _viol, viol_tol, f_x
 
 
+#: A row's slope noise is charged when it exceeds this fraction of the objective's
+#: largest slope. At an ordinary KKT point ``|lam_r| |dt_k/dx_j|`` is comparable to
+#: ``|df/dx_j|`` and the ratio is ~1e-15; reaching 1e-10 takes a multiplier ~1e4
+#: times too large for its row, held in check only by the row's terms cancelling.
+_SLOPE_NOISE_REL = 1e-10
+
+
+def _cancelled_slope_charge(
+    evaluator, s: np.ndarray, lam_r: np.ndarray, grad_f: np.ndarray, m: int
+) -> Optional["_SlopeNoise"]:
+    """``(slope error per column, value magnitude, rows)`` of rows whose slope is noise.
+
+    :func:`_outward_tangent_bound` models an evaluation as exact at a point within
+    ``O(eps)`` of ``s``. That covers a slope that vanishes through curvature, not
+    one that vanishes identically: ``sqrt((70x)^2 + (168x)^2) - 182 x`` is 0 on the
+    whole half-line, its computed slope is ``2.8e-14``, and the multiplier ``1.8e13``
+    an IPM returns there (no Slater point, so none is bounded) made ``lam J = 0.5``
+    cancel ``df/dx`` exactly. The tangent bound then certified 2.11 where 2.5 is
+    attained. Here such a row pays ``c eps |lam_r| sum_k |dt_k/dx_j|`` over its
+    additive terms ``t_k`` (:mod:`discopt._row_term_scale`), and its value terms
+    likewise. ``None`` when no row's noise reaches :data:`_SLOPE_NOISE_REL` of the
+    objective's slope, which leaves every other certificate's arithmetic unchanged.
+    """
+    if m == 0:
+        return None
+    scale = float(np.max(np.abs(grad_f), initial=0.0))
+    if not np.isfinite(scale):
+        return None
+    lam_a = np.abs(np.asarray(lam_r, dtype=np.float64))
+    take = lam_a > 1e-6 * scale
+    if not np.any(take) or getattr(evaluator, "rows_are_affine", False):
+        return None
+    has_model = getattr(evaluator, "_model", None) is not None
+    linear = _cached_structural_linear_mask(evaluator, m) if has_model else None
+    if linear is not None:
+        take &= ~linear  # an affine row's slope is its stored coefficients
+    rows = np.flatnonzero(take)
+    if rows.size == 0:
+        return None
+    from discopt._row_term_scale import row_term_sizes
+
+    sizes = row_term_sizes(evaluator, rows, s)
+    if sizes is None or not (np.all(np.isfinite(sizes[0])) and np.all(np.isfinite(sizes[1].data))):
+        return _unsized_slope_charge(evaluator, s, lam_a, rows, scale, m)
+    vals, slopes = sizes
+    noise = 16.0 * np.finfo(np.float64).eps * lam_a[rows]
+    peak = np.asarray(abs(slopes).max(axis=1).todense(), dtype=np.float64).ravel()
+    hit = noise * peak > _SLOPE_NOISE_REL * scale
+    if not np.any(hit):
+        return None
+    noise = np.where(hit, noise, 0.0)
+    err = np.asarray(slopes.T @ noise, dtype=np.float64).ravel()
+    return _SlopeNoise(err, float(np.sum(lam_a[rows][hit] * vals[hit])), rows[hit])
+
+
+def _unsized_slope_charge(
+    evaluator, s: np.ndarray, lam_a: np.ndarray, rows: np.ndarray, scale: float, m: int
+) -> Optional["_SlopeNoise"]:
+    """:func:`_cancelled_slope_charge` when the rows' terms cannot be sized.
+
+    Fails closed: a row whose multiplier would trip the charge gets an infinite one,
+    so no bound rests on it and only the retry without that multiplier can certify.
+    The term sizes are stood in for by the largest of 1 and the row's slopes at
+    ``s`` and ``-s`` (a cone's slope cancels on one side of its apex only).
+    """
+    peak = np.ones(rows.size, dtype=np.float64)
+    for p in (s, -s):
+        jac = _cert_jacobian(evaluator, p, m, s.size)[rows]
+        jac = np.asarray(jac.toarray() if _sp_issparse(jac) else jac, dtype=np.float64)
+        peak = np.maximum(peak, np.max(np.where(np.isfinite(jac), np.abs(jac), 0.0), axis=1))
+    hit = 16.0 * np.finfo(np.float64).eps * lam_a[rows] * peak > _SLOPE_NOISE_REL * scale
+    if not np.any(hit):
+        return None
+    return _SlopeNoise(np.zeros(s.size, dtype=np.float64), float(np.inf), rows[hit])
+
+
+class _SlopeNoise(NamedTuple):
+    """See :func:`_cancelled_slope_charge`."""
+
+    slope_err: np.ndarray
+    value_mag: float
+    rows: np.ndarray
+
+
 def _rigorous_bound_parts(
     evaluator,
     x: np.ndarray,
@@ -35702,8 +35786,12 @@ def _rigorous_bound_parts(
             gf_s, j_s = g_s, None
             g_s, s_err, s_mag = _lagrangian_slope(g_s, None, None)
         e_mag = float(np.abs(s).ravel() @ s_mag)
+        noise = _cancelled_slope_charge(evaluator, s, lam_r, gf_s, m)
+        if noise is not None:
+            s_err, e_mag = s_err + noise.slope_err, e_mag + noise.value_mag
         b_s = _outward_tangent_bound(val, mag, n_val, g_s, s, lo, hi, e_mag, s_err)
-        b_s = _with_free_repair(b_s, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag)
+        if noise is None:  # the repair trusts the Jacobian's entries as exact
+            b_s = _with_free_repair(b_s, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag)
         return b_s, f_s, c_s
 
     def _probe(p: np.ndarray):
@@ -35754,8 +35842,11 @@ def _rigorous_bound_parts(
         val_x, mag_x = f_x, abs(f_x)
         g_x, s_err_x, s_mag_x = _lagrangian_slope(grad, None, None)
     e_mag_x = float(np.abs(np.asarray(x, dtype=np.float64)).ravel() @ s_mag_x)
+    noise_x = _cancelled_slope_charge(evaluator, x, lam_r, np.asarray(grad), m)
+    if noise_x is not None:
+        s_err_x, e_mag_x = s_err_x + noise_x.slope_err, e_mag_x + noise_x.value_mag
     bound = _outward_tangent_bound(val_x, mag_x, n_val, g_x, x, lo, hi, e_mag_x, s_err_x)
-    if m > 0:
+    if m > 0 and noise_x is None:
         bound = _with_free_repair(bound, f_x, cons, grad, jac_x, x, g_x, s_err_x, s_mag_x)
     best_x: Optional[np.ndarray] = None
     best_f = f_x
@@ -35922,10 +36013,28 @@ def _no_witness_certificate(
     candidates = [c for c in (lam_fix, lam_act) if c is not None]
     if lam_fix is not None and lam_act is not None and np.array_equal(lam_fix, lam_act):
         candidates = [lam_fix]
-    for lam_c in candidates:
-        newton_c = _newton_support_points(
-            evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal
+    # 5. Without the rows whose slope at ``x`` is rounding noise. Such a multiplier
+    # supports no bound, and zero is as valid as any. The support is the corner the
+    # objective's own slope points to, which the noise had cancelled.
+    noise = _cancelled_slope_charge(evaluator, x, lam, np.asarray(grad), cons.size)
+    corner: list[np.ndarray] = []
+    if noise is not None:
+        lam_z = np.asarray(lam, dtype=np.float64).copy()
+        lam_z[noise.rows] = 0.0
+        slope = (
+            np.asarray(grad, dtype=np.float64)
+            + np.asarray(
+                _cert_jacobian(evaluator, x, cons.size, x.size).T @ lam_z, dtype=np.float64
+            ).ravel()
         )
+        vertex = np.where(slope > 0.0, lb, np.where(slope < 0.0, ub, x))
+        corner = [np.where(np.abs(vertex) < _FREE_REPAIR_FAR, vertex, x)]
+        candidates.append(lam_z)
+    for lam_c in candidates:
+        newton_c = [
+            *_newton_support_points(evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal),
+            *corner,
+        ]
         bound_f, best_x_f, best_f_f = _rigorous_bound_parts(
             evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal, polish, newton_c
         )
@@ -39828,6 +39937,7 @@ def _solve_nlp_bb(
     bound_duals_lower = None
     bound_duals_upper = None
     _integral_unverified = False  # #1561: set by the integral-realisation gate below
+    _exit_refused = False  # set when the #954 exit gate refuses the incumbent
 
     if incumbent is not None:
         sol_flat = np.array(sol_array)
@@ -40264,11 +40374,21 @@ def _solve_nlp_bb(
                     x_dict = _unpack_solution(model, sol_flat)
                     _exit_excess, _exit_where, _exit_cmp = _proj
         if _exit_excess > _NLPBB_EXIT_ABS_TOL:
-            raise RuntimeError(
-                "NLP-BB returned an infeasible point labeled feasible/optimal: "
-                f"{_exit_where} violated by {_exit_excess:.6e} beyond the "
-                f"term-scaled tolerance (declared abs tol {_NLPBB_EXIT_ABS_TOL:.0e}, "
-                f"{_exit_cmp} comparisons over {_declared_rows} declared rows)"
+            # A refusal: the point is dropped, not relabeled, and what the solve knows
+            # without it is reported below, uncertified. It used to raise, which threw
+            # away a valid root bound and crashed ``Model.solve`` on small models with
+            # a kink (``sqrt(u^2)`` at 0), where POUNCE stops ~1e-5 outside the row
+            # whatever its scaling.
+            _exit_refused = True
+            logger.error(
+                "NLP-BB: withholding its incumbent, which is infeasible: %s violated by "
+                "%.6e beyond the term-scaled tolerance (declared abs tol %.0e, %d "
+                "comparisons over %d declared rows).",
+                _exit_where,
+                _exit_excess,
+                _NLPBB_EXIT_ABS_TOL,
+                _exit_cmp,
+                _declared_rows,
             )
 
         # #1561: the gate above judges the point AS RETURNED. When the C-3 snap
@@ -40408,6 +40528,16 @@ def _solve_nlp_bb(
             # certificate (FBBT-empty box or SolveStatus.INFEASIBLE): infeasibility
             # *is* a certified conclusion, so leave _gap_certified untouched.
             status = "infeasible"
+
+    if _exit_refused:
+        # The refused point pruned the tree, so neither an exhausted tree nor its
+        # bound proves anything: only the independently proved root bound is kept.
+        x_dict = None
+        obj_val = None
+        constraint_duals = bound_duals_lower = bound_duals_upper = None
+        status = "time_limit" if wall_time >= time_limit else "unknown"
+        _gap_certified = False
+        _tree_bound_valid = False
 
     # Interactive debugger: terminal checkpoint. Fired after the status
     # decision so ``debug="on-error"`` sessions can key on the outcome:
@@ -40592,6 +40722,9 @@ def _solve_nlp_bb(
         _gap_certified = False
         _ext_stats = dict(_ext_stats or {})
         _ext_stats["nlpbb/integral_incumbent_unverified"] = 1.0
+    if _exit_refused:
+        _ext_stats = dict(_ext_stats or {})
+        _ext_stats["nlpbb/exit_gate_refused_incumbent"] = 1.0
 
     # #1296, last: a contradicted tree certifies nothing.
     status, bound_val, gap_val, _gap_certified, _bound_source, _ext_stats = (
@@ -44594,6 +44727,10 @@ class _QPCertEvaluator:
     value at the solution to rounding; otherwise from the expanded form itself.
     Rows are the matrix rows the QP backend solved: ``A_ub`` then ``A_eq``.
     """
+
+    #: The Jacobian is the stored matrix, so its entries carry no evaluation error
+    #: (:func:`_cancelled_slope_charge`).
+    rows_are_affine = True
 
     def __init__(self, obj_fn, grad_fn, A, n: int, Q=None):  # noqa: N803
         self._obj = obj_fn

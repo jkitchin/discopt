@@ -313,6 +313,19 @@ def relative_gap(ub: float, lb: float) -> float:
     return (ub - lb) / denom
 
 
+def bound_crosses(ub: float, lb: float, tol: float) -> bool:
+    """Whether the lower bound sits above the incumbent by more than ``tol``
+    (floor 1e-6): one of the two is then wrong, and neither certifies the other."""
+    return relative_gap(ub, lb) < -max(float(tol), 1e-6)
+
+
+def gap_closed(ub: float, lb: float, tol: float) -> bool:
+    """Whether ``(ub, lb)`` certifies ``ub`` to ``tol``. A signed test
+    ``relative_gap(ub, lb) <= tol`` alone also accepts a bound far ABOVE the
+    incumbent, which is a contradiction, not a closed gap."""
+    return relative_gap(ub, lb) <= tol and not bound_crosses(ub, lb, tol)
+
+
 def solution_dict(model: Model, x_full: np.ndarray) -> dict[str, np.ndarray]:
     """Split a flat solution vector into a name -> reshaped-array dict."""
     out: dict[str, np.ndarray] = {}
@@ -326,7 +339,9 @@ def solution_dict(model: Model, x_full: np.ndarray) -> dict[str, np.ndarray]:
 
 __all__ = [
     "LinearModel",
+    "bound_crosses",
     "extract_linear",
+    "gap_closed",
     "first_nonlinear_reason",
     "relative_gap",
     "solution_dict",

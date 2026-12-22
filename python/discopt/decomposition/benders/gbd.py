@@ -40,7 +40,10 @@ require the NLP to have solved to optimality. This mirrors classical Benders'
 complete-dual cut and is the analogue that closes the theoretical gap an anchor
 at the (possibly inexact) NLP primal would leave: ``L(x̂, ŷ) <= f(x̂, ŷ)`` and
 ``m_y <= 0``, so the anchor never exceeds the primal, and both corrections vanish
-at a converged KKT point (``anchor = v(x̂)``, tight). The master
+at a converged KKT point (``anchor = v(x̂)``, tight). The constant is computed
+without rounding and lowered by the evaluator's error, and the row is rounded
+outward (#2798, :mod:`._lagrangian_bound`): with large multipliers ``f`` and
+``mu^T g`` cancel, and a cut formed in plain doubles can exceed ``v``.
 
 That cut is always *sound*, but it is only *informative* when ``μ`` is finite.
 When the recourse subproblem is **degenerate at its solution** — Slater's
@@ -106,13 +109,26 @@ from __future__ import annotations
 
 import logging
 import time
+from fractions import Fraction
 from typing import NamedTuple
 
 import numpy as np
 
 from discopt._openmp_guard import OpenMPRuntimeConflictError
-from discopt.decomposition._linear import relative_gap, solution_dict
+from discopt.decomposition._linear import (
+    bound_crosses,
+    gap_closed,
+    relative_gap,
+    solution_dict,
+)
 from discopt.decomposition.benders._feasibility import certify_recourse_feasibility
+from discopt.decomposition.benders._lagrangian_bound import (
+    _STATIONARY_TOL,
+    LagrangianBounder,
+    exact_dot,
+    round_down,
+    round_up,
+)
 from discopt.decomposition.structure import (
     DecompositionStructure,
     detect_decomposition,
@@ -126,21 +142,6 @@ logger = logging.getLogger(__name__)
 
 _ETA_FLOOR = -1e12
 _BIG = 1e20
-
-# A gradient component below this is treated as stationary and contributes
-# nothing to a closed-form box minimum (matches the pre-#946 ``m_y`` loop).
-#
-# It MUST stay below the recourse NLP's own dual tolerance (1e-8). The skip
-# happens *before* the column's bound is examined, so on an unbounded column it
-# reports 0 where the exact box minimum is -inf — an error of up to
-# ``_STATIONARY_TOL * 1e20`` in the *unsafe* direction (an inflated anchor, and
-# an inflated ``floor``, which is what the integer L-shaped cut divides by).
-# Below the NLP tolerance that is sound rather than lucky: an unbounded column
-# is interior at the recourse solution, so KKT stationarity makes its exact
-# gradient component zero and the exact contribution zero too; a component the
-# solver did *not* drive to stationarity lands above the tolerance and correctly
-# returns ``finite=False``. Raising this above 1e-8 breaks that argument.
-_STATIONARY_TOL = 1e-9
 
 # Diagnostic only (issue #946): how far the Lagrangian cut may swing across the
 # master box, relative to the objective scale, before the multiplier behind it
@@ -167,6 +168,8 @@ class _Recourse(NamedTuple):
     x_full: np.ndarray | None = None
     anchor: float | None = None
     s: np.ndarray | None = None
+    #: The cut without rounding: ``eta >= const + s.x`` (``anchor`` is its value at x̂).
+    const: Fraction | None = None
     #: True when ``anchor`` is the rigorous closed-form Lagrangian bound rather
     #: than the primal fallback used when the recourse box minimum is -inf.
     rigorous: bool = True
@@ -176,36 +179,6 @@ class _Recourse(NamedTuple):
     #: True when the returned multiplier makes the Lagrangian cut vacuous away
     #: from x̂ (near-degenerate recourse; diagnostic only).
     degenerate: bool = False
-
-
-def _box_min_linear(
-    grad: np.ndarray,
-    x_ref: np.ndarray,
-    cols,
-    lb: np.ndarray,
-    ub: np.ndarray,
-) -> tuple[float, bool]:
-    """Closed-form ``min over the box of grad^T (z - x_ref)`` restricted to *cols*.
-
-    Returns ``(value, finite)``. ``finite`` is False when some column with a
-    non-stationary gradient component is unbounded in the descent direction, so
-    the true minimum is ``-inf`` and no finite underestimator exists; ``value``
-    is then meaningless. "Non-stationary" is ``_STATIONARY_TOL``, whose comment
-    explains why that threshold is what makes this sound on unbounded columns.
-    """
-    total = 0.0
-    for j in cols:
-        gj = float(grad[j])
-        if not np.isfinite(gj):
-            # #1491: an infinite/undefined slope gives no first-order bound.
-            return 0.0, False
-        if abs(gj) < _STATIONARY_TOL:  # stationary component: no contribution
-            continue
-        target = lb[j] if gj > 0 else ub[j]
-        if not np.isfinite(target) or abs(target) >= 1e19:
-            return 0.0, False
-        total += gj * (target - x_ref[j])
-    return total, True
 
 
 def _master_columns(model: Model, structure: DecompositionStructure):
@@ -343,6 +316,8 @@ def solve_gbd(
     evaluator = make_evaluator(model)  # #1063: canonical funnel, not the JAX ctor
     n_vars = evaluator.n_variables
     lb_all, ub_all = flat_bounds(model)
+    objective_expr = model._objective.expression if model._objective is not None else None
+    bounder = LagrangianBounder(evaluator, objective_expr, mcols, scols, lb_all, ub_all)
 
     # Per-constraint-row (cl, cu) for projecting recourse multipliers into the
     # dual-feasible orthant. discopt normalizes constraints to ``g_raw <= 0``
@@ -435,7 +410,12 @@ def solve_gbd(
     A_m = np.array(A_m_rows) if A_m_rows else np.zeros((0, n_master))
     b_m = np.array(b_m_rows) if b_m_rows else np.zeros(0)
 
-    master_bounds = [(float(lb_all[i]), float(ub_all[i])) for i in mcols]
+    # A declared-open side is closed by the bound the rows imply, if any: every feasible
+    # point is inside, and an unbounded master may have no optimum to report.
+    # The starting point, which has no objective, keeps the declared box: a side the rows
+    # imply is where a recourse tends to be infeasible, and there is no incumbent yet.
+    master_bounds = [(float(bounder.lb[i]), float(bounder.ub[i])) for i in mcols]
+    declared_bounds = [(float(lb_all[i]), float(ub_all[i])) for i in mcols]
 
     # Accumulated cuts on (x, eta): coeff_x (n_master,), coeff_eta, rhs (<=).
     cut_x: list[np.ndarray] = []
@@ -463,7 +443,7 @@ def solve_gbd(
             rhs.append(np.array(cut_rhs))
         A_ub = np.vstack(rows) if rows else None
         b_ub = np.concatenate(rhs) if rhs else None
-        bounds = list(master_bounds)
+        bounds = list(master_bounds if with_eta else declared_bounds)
         integrality = np.zeros(ncol, dtype=np.int32)
         integrality[:n_master] = master_int.astype(np.int32)
         if with_eta:
@@ -487,7 +467,8 @@ def solve_gbd(
         sub_ub = ub_all.copy()
         sub_lb[mcols] = x_hat
         sub_ub[mcols] = x_hat
-        from discopt.solvers.oa import _BoundsProxy, _is_primal_feasible
+        from discopt.solvers.oa import _BoundsProxy
+        from discopt.validation.feasibility import verify_point
 
         if nlp_solver == "ipopt":
             from discopt.solvers.nlp_ipopt import solve_nlp
@@ -511,10 +492,11 @@ def solve_gbd(
         except Exception:
             return _Recourse("nofeas")
 
-        feasible = res.x is not None and (
-            res.status == SolveStatus.OPTIMAL or _is_primal_feasible(evaluator, res.x)
-        )
-        if not feasible:
+        # The point becomes the incumbent, so it is judged on the declared rows
+        # whatever the NLP status says: POUNCE converges on a SCALED residual, and an
+        # ``OPTIMAL`` point 7.5e-5 outside a unit-scale row certified an infeasible
+        # model as optimal.
+        if res.x is None or not verify_point(model, res.x, evaluator=evaluator).ok:
             return _Recourse("nofeas")
 
         x_full = np.asarray(res.x, dtype=np.float64)
@@ -525,6 +507,9 @@ def solve_gbd(
             else np.zeros(evaluator.n_constraints)
         )
         grad = np.asarray(evaluator.evaluate_gradient(x_full), dtype=np.float64)
+        mu_p: np.ndarray | None = None
+        g_raw: np.ndarray | None = None
+        jac = None
         if evaluator.n_constraints and mu.size == evaluator.n_constraints:
             mu_p = _project_mu(mu)
             # #2709: CSR above the dense cap (only ``jac.T @ mu`` is needed); the
@@ -550,34 +535,38 @@ def solve_gbd(
             return _Recourse("fail", rigorous=False)
         s = grad_lag[mcols]
 
-        # m_y = min over the recourse box of grad_y L^T (y - y*) (closed form).
-        m_y, finite_anchor = _box_min_linear(grad_lag, x_full, scols, lb_all, ub_all)
-        # Rigorous anchor when the box minimum is finite. When a recourse
-        # variable is unbounded in the active descent direction the box minimum
-        # is -inf (no finite rigorous cut), so we fall back to the primal value
-        # to keep the search progressing and flag ``rigorous=False`` — the
-        # reported bound is then withheld (heuristic mode), never an unsound one.
-        anchor = (l0 + m_y) if finite_anchor else v
-
-        # Rigorous global lower bound on the objective over the *whole declared
-        # box*, i.e. on v_true(x) at every master point x (#946). Same
-        # convexity argument as the anchor, applied over all columns instead of
-        # the recourse ones: for a convex h, h(z) >= h(z*) + grad h^T (z - z*)
-        # everywhere, so the closed-form box minimum of the right-hand side
-        # underestimates h on the box. Two candidates, both valid, best wins:
-        # the objective itself (needs only f convex), and the Lagrangian (valid
-        # on the feasible set because the projected mu makes mu^T g_raw <= 0
-        # there — the same weak-duality step the anchor already relies on).
-        floor: float | None = None
-        m_all, finite_all = _box_min_linear(grad, x_full, range(n_vars), lb_all, ub_all)
-        if finite_all and np.isfinite(v):
-            floor = v + m_all
-        m_all_lag, finite_all_lag = _box_min_linear(grad_lag, x_full, range(n_vars), lb_all, ub_all)
-        if finite_all_lag and np.isfinite(l0):
-            cand = l0 + m_all_lag
-            floor = cand if floor is None else max(floor, cand)
-        if floor is not None and not np.isfinite(floor):
-            floor = None
+        # #2798: ``eta >= const + s.x`` with ``const = L(x*) + m_y - s.x*_m`` computed
+        # without rounding and lowered by the evaluator's error, so the row is valid as
+        # written. It is anchored at the master part of the point the NLP returned, which
+        # is where L was linearized; that can differ from x̂ in the last digits.
+        #
+        # m_y = min over the recourse box of grad_y L^T (y - y*) (closed form). When a
+        # recourse variable is unbounded in the active descent direction it is -inf, and
+        # when a rounding error has no bound (a free master column with an inexact slope
+        # among them) there is no valid constant either. We then
+        # fall back to the primal value to keep the search progressing and flag
+        # ``rigorous=False`` — the reported bound is withheld (heuristic mode), never an
+        # unsound one.
+        #
+        # ``floor`` is a rigorous lower bound on the objective over the *whole box* (an
+        # open side replaced by the bound the rows imply, if any), i.e. on v_true(x) at
+        # every master point x (#946). Same convexity argument as the anchor, applied over
+        # all columns instead of the recourse ones: for a convex h, h(z) >= h(z*) +
+        # grad h^T (z - z*) everywhere, so the closed-form box minimum of the right-hand
+        # side underestimates h on the box. Two candidates, both valid, best wins: the
+        # objective itself (needs only f convex), and the Lagrangian (valid on the feasible
+        # set because the projected mu makes mu^T g_raw <= 0 there — the same weak-duality
+        # step the anchor already relies on).
+        try:
+            low = bounder.bound(x_full, v, grad, mu_p, g_raw, jac)
+            if low.slope is not None:
+                s = low.slope  # the double slope ``const`` was charged for
+            rigorous = low.const is not None
+            const = low.const if low.const is not None else Fraction(v) - exact_dot(s, x_hat)
+            anchor = round_down(const + exact_dot(s, x_hat))
+            floor = None if low.floor is None else round_down(low.floor)
+        except OverflowError:  # no double holds the cut: as for a non-finite slope above
+            return _Recourse("fail", rigorous=False)
 
         # Degeneracy diagnostic: how far this cut swings across the master box
         # relative to the objective scale. A diverging multiplier shows up here
@@ -599,7 +588,8 @@ def solve_gbd(
             x_full=x_full,
             anchor=anchor,
             s=s,
-            rigorous=finite_anchor,
+            const=const,
+            rigorous=rigorous,
             floor=floor,
             degenerate=degenerate,
         )
@@ -665,11 +655,11 @@ def solve_gbd(
         b[mcols] = x_hat
         return np.asarray(b)
 
-    def _add_opt_cut(x_hat, anchor, s):
-        # eta >= anchor + s^T (x - x̂)  ->  s^T x - eta <= s^T x̂ - anchor
+    def _add_opt_cut(const: Fraction, s: np.ndarray) -> None:
+        # eta >= const + s^T x  ->  s^T x - eta <= -const
         cut_x.append(s.copy())
         cut_eta.append(-1.0)
-        cut_rhs.append(float(s @ x_hat) - anchor)
+        cut_rhs.append(round_up(-const))
 
     # Best (largest) rigorous global lower bound on the objective over the box
     # seen so far. Every candidate is independently valid, so the running max is
@@ -682,7 +672,7 @@ def solve_gbd(
             return
         obj_floor = candidate if obj_floor is None else max(obj_floor, candidate)
 
-    def _add_lshaped_cut(x_hat, anchor: float, s: np.ndarray, rigorous: bool) -> bool:
+    def _add_lshaped_cut(x_hat, const: Fraction, s: np.ndarray, rigorous: bool) -> bool:
         """Integer L-shaped optimality cut at a 0/1 master point (#946).
 
         ``eta >= anchor_z - (anchor_z - L) * Δ(x, ẑ)`` with ``Δ`` the Hamming
@@ -694,11 +684,11 @@ def solve_gbd(
         never touches the multiplier, so a degenerate recourse cannot make it
         vacuous.
 
-        ``anchor_z = anchor + s^T (ẑ - x̂)`` is the Lagrangian cut read off at ẑ:
-        the master returns x̂ within its integrality tolerance of ẑ rather than
-        exactly at it, and the anchor alone bounds ``v_true`` only at x̂. The
-        correction is zero whenever the master returns an exact 0/1 point (the
-        usual case) and rigorous when it does not.
+        ``anchor_z = const + s^T ẑ`` is the Lagrangian cut read off at ẑ: the
+        master returns x̂ within its integrality tolerance of ẑ rather than
+        exactly at it, and the cut's value at x̂ bounds ``v_true`` only there.
+        ``spread`` is rounded up and the right-hand side after it, so the row
+        written is no tighter than the exact cut (#2798).
 
         Requires an all-0/1 first stage (``Δ`` is only a flip count there), a
         convex model (both the anchor and ``L`` rest on convexity), and the
@@ -708,25 +698,25 @@ def solve_gbd(
         """
         if not (all_binary_master and is_convex and rigorous):
             return False
-        if obj_floor is None or obj_floor <= _ETA_FLOOR or not np.isfinite(anchor):
+        if obj_floor is None or obj_floor <= _ETA_FLOOR:
             # No finite floor, or one weaker than the master's own eta bound:
             # the cut would carry no information the master does not already have.
             return False
         z = np.round(x_hat).astype(float)
-        anchor_z = float(anchor) + float(s @ (z - x_hat))
-        if not np.isfinite(anchor_z) or anchor_z <= _ETA_FLOOR:
+        anchor_z = const + exact_dot(s, z)
+        if anchor_z <= _ETA_FLOOR:
             return False
         # Clamp: the floor is a lower bound on v_true(x) for every x and the
         # anchor one at ẑ only, so nothing orders them. A floor above the anchor
         # would make the coefficient negative and tilt the cut *upward* with the
         # flip count, which is not valid; using min(L, anchor_z) keeps it >= 0.
-        spread = max(0.0, anchor_z - float(obj_floor))
+        spread = max(0.0, round_up(anchor_z - Fraction(obj_floor)))
         a = np.where(z >= 0.5, 1.0, -1.0)
         # Δ = n_ones - a^T x, so eta >= anchor_z - spread*Δ becomes
         # spread * a^T x - eta <= spread * n_ones - anchor_z.
         cut_x.append(spread * a)
         cut_eta.append(-1.0)
-        cut_rhs.append(spread * float(z.sum()) - anchor_z)
+        cut_rhs.append(round_up(Fraction(spread) * int(z.sum()) - anchor_z))
         return True
 
     def _add_nogood_cut(x_hat) -> bool:
@@ -767,14 +757,15 @@ def solve_gbd(
     # compensate. Used only to explain a non-certifying exit.
     degenerate_seen = False
     lshaped_added = 0
+    solver_stats: dict[str, float | str] | None = None
     visited: list[np.ndarray] = []
 
     rec = _recourse(x_hat)
     if rec.kind == "opt":
-        assert rec.anchor is not None and rec.s is not None and rec.v is not None
+        assert rec.const is not None and rec.s is not None and rec.v is not None
         _register_floor(rec.floor)
-        _add_opt_cut(x_hat, rec.anchor, rec.s)
-        lshaped_added += int(_add_lshaped_cut(x_hat, rec.anchor, rec.s, rec.rigorous))
+        _add_opt_cut(rec.const, rec.s)
+        lshaped_added += int(_add_lshaped_cut(x_hat, rec.const, rec.s, rec.rigorous))
         degenerate_seen = degenerate_seen or rec.degenerate
         bound_rigorous = bound_rigorous and rec.rigorous
         best_ub = rec.v
@@ -818,23 +809,33 @@ def solve_gbd(
         rec = _recourse(x_hat)
         repeat = False
         if rec.kind == "opt":
-            assert rec.anchor is not None and rec.s is not None and rec.v is not None
+            assert rec.const is not None and rec.s is not None and rec.v is not None
             if rec.v < best_ub:
                 best_ub = rec.v
                 incumbent_full = rec.x_full
             _register_floor(rec.floor)
-            _add_opt_cut(x_hat, rec.anchor, rec.s)
-            lshaped_added += int(_add_lshaped_cut(x_hat, rec.anchor, rec.s, rec.rigorous))
+            _add_opt_cut(rec.const, rec.s)
+            lshaped_added += int(_add_lshaped_cut(x_hat, rec.const, rec.s, rec.rigorous))
             degenerate_seen = degenerate_seen or rec.degenerate
             bound_rigorous = bound_rigorous and rec.rigorous
             repeat = any(np.allclose(x_hat, seen, rtol=0.0, atol=1e-9) for seen in visited)
             visited.append(x_hat.copy())
         elif rec.kind == "infeas_certified":
             if not _add_nogood_cut(x_hat):
-                raise NotImplementedError(
-                    "GBD recourse certified infeasible at a non-binary first-stage "
-                    "point; no feasibility cut available (GBD v1)."
+                if incumbent_full is None:
+                    raise NotImplementedError(
+                        "GBD recourse certified infeasible at a non-binary first-stage "
+                        "point; no feasibility cut available (GBD v1)."
+                    )
+                # The master would propose this point again, so the search ends here. The
+                # incumbent stays feasible and every cut so far stays valid: return both.
+                logger.warning(
+                    "GBD recourse is certified infeasible at a non-binary first-stage "
+                    "point and GBD v1 has no cut to exclude it; stopping with the best "
+                    "point found."
                 )
+                solver_stats = {"gbd/uncut_infeasible_recourse": 1.0}
+                break
         else:  # "fail": do not exclude x̂; stop and report heuristically.
             logger.warning(
                 "GBD recourse solve failed at a master point without certifying "
@@ -848,8 +849,7 @@ def solve_gbd(
         # (convex model, no primal-anchor fallback) — otherwise the lower bound
         # may be contaminated and could prematurely certify a suboptimal point.
         if is_convex and bound_rigorous and np.isfinite(best_ub) and lower_bound is not None:
-            gap = relative_gap(best_ub, lower_bound)
-            if gap <= gap_tolerance:
+            if gap_closed(best_ub, lower_bound, gap_tolerance):
                 status = "optimal"
                 break
 
@@ -896,9 +896,36 @@ def solve_gbd(
         return SolveResult(status="infeasible", wall_time=time.time() - t0, gap_certified=True)
 
     objective = None if not np.isfinite(best_ub) else best_ub
-    if status == "iteration_limit" and objective is not None and bound is not None:
-        if relative_gap(objective, bound) <= gap_tolerance:
-            status = "optimal"
+    if (
+        objective is not None
+        and incumbent_full is not None
+        and bound is not None
+        and bound_crosses(objective, bound, gap_tolerance)
+    ):
+        # An incumbent past a correct bound by its row tolerance or rounding does not
+        # impugn the bound; such a pair is reported, uncertified.
+        from discopt.modeling.core import _judge_contradiction
+
+        crossed = bound
+        verdict, _x, _obj = _judge_contradiction(
+            model,
+            solution_dict(model, incumbent_full),
+            lambda value: bound_crosses(value * sense_flip, crossed, gap_tolerance),
+            infeasible=False,
+        )
+        if verdict != "tolerance":
+            logger.error(
+                "GBD bound %.12g lies above its incumbent %.12g (%s); withholding the bound "
+                "and the certificate.",
+                bound,
+                objective,
+                verdict,
+            )
+            bound = None
+    # The certificate is the reported (objective, bound) pair, not an earlier one.
+    if status in ("optimal", "iteration_limit") and objective is not None:
+        closed = bound is not None and gap_closed(objective, bound, gap_tolerance)
+        status = "optimal" if closed else "iteration_limit"
 
     # Explain a lost certificate rather than leaving it to be rediscovered
     # (#946): a degenerate recourse gives cuts that are tight at their own
@@ -937,6 +964,7 @@ def solve_gbd(
         wall_time=time.time() - t0,
         node_count=0,
         gap_certified=(status == "optimal" and is_convex),
+        solver_stats=solver_stats,
     )
 
 

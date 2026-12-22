@@ -419,7 +419,7 @@ def test_sign_lp_useless_count_is_per_solve(monkeypatch):
     assert len(calls) == 2
 
 
-def test_infeasible_claim_against_a_verified_point_is_logged(monkeypatch, caplog):
+def test_infeasible_claim_against_a_verified_point_is_withdrawn(monkeypatch, caplog):
     import logging
 
     import discopt.solver as S
@@ -431,7 +431,7 @@ def test_infeasible_claim_against_a_verified_point_is_logged(monkeypatch, caplog
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
     with caplog.at_level(logging.ERROR, logger="discopt.solver"):
         r = _small_minlp().solve(time_limit=30)
-    assert r.status == "infeasible" and not r.x  # the claim stands, the point is refused
+    assert r.status == "feasible" and r.x and not r.gap_certified
     assert any(
         "#2469 heuristics-first" in rec.getMessage() and "status='infeasible'" in rec.getMessage()
         for rec in caplog.records

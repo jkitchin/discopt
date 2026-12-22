@@ -38,6 +38,8 @@
 //! of the scaling, the complementation choice, or the (interior) point it was
 //! separated at, so soundness is independent of the relaxation solver.
 
+use super::roundoff::{finite_reach, Sum, NEGLIGIBLE};
+
 /// A separated MIR cut `coeffs · x ≤ rhs` over the structural variables.
 pub struct MirCut {
     /// Dense length-`n` coefficient vector.
@@ -137,6 +139,9 @@ fn mir_under_substitution(
     let mut a_ref = vec![0.0_f64; n];
     let mut int_shift = vec![false; n];
     let mut b_ref = b;
+    // Largest total of the terms over the box: what the rounding below scales with.
+    let mut mag = b.abs();
+    let reach = |j: usize| finite_reach(l[j], u[j]).unwrap_or(0.0);
     for j in 0..n {
         let pinned = if comp[j] {
             a_ref[j] = -row[j];
@@ -148,6 +153,22 @@ fn mir_under_substitution(
             l[j]
         };
         int_shift[j] = integrality[j] && (pinned - pinned.round()).abs() <= INT_BOUND_TOL;
+        if row[j] != 0.0 {
+            mag += row[j].abs() * reach(j).max(pinned.abs());
+        }
+    }
+    // A shift through bounds near `1e10` cancels: the plain `b_ref` is then off by about
+    // `1e-6`, and so is the fraction the MIR function divides by. Redo it without
+    // accumulated rounding, and round it, and the scaling below, outward: MIR of a row
+    // with a LARGER right-hand side is valid for the row itself.
+    let err = f64::EPSILON * (n as f64 + 2.0) * mag;
+    let exact = err * d.max(1.0) > NEGLIGIBLE;
+    if exact {
+        let mut s = Sum::new(b);
+        for j in 0..n {
+            s.add_prod(-row[j], if comp[j] { u[j] } else { l[j] });
+        }
+        b_ref = s.hi + 2.0 * f64::EPSILON * mag;
     }
     // Scale, then apply the MIR function in the nonnegative y-space.
     let a_scaled: Vec<f64> = a_ref.iter().map(|&aj| aj * d).collect();
@@ -174,6 +195,17 @@ fn mir_under_substitution(
             coeffs[j] = g[j];
             rhs += g[j] * l[j];
         }
+    }
+    if exact {
+        crate::profile::incr(crate::profile::Ctr::SepMirRoundingRelaxed);
+        let mut s = Sum::new(r);
+        let mut gmag = r.abs();
+        for j in 0..n {
+            let at = if comp[j] { u[j] } else { l[j] };
+            s.add_prod(if comp[j] { -g[j] } else { g[j] }, at);
+            gmag += g[j].abs() * reach(j).max(at.abs());
+        }
+        rhs = s.hi + 4.0 * f64::EPSILON * gmag;
     }
 
     let max_c = coeffs.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
@@ -277,6 +309,51 @@ pub fn separate_mir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `d z - sum a_j x_j <= b` with `a_j x_j` near `1e10` of both signs, summing to a few
+    /// units. The columns with a negative coefficient stay in the MIR cut, so its side
+    /// sums those terms as well. The point with every `x_j` at its bound and `z = 1` is
+    /// feasible, and the cut must keep it.
+    #[test]
+    fn a_cut_from_a_cancelling_row_keeps_the_feasible_point() {
+        let frac = |k: usize| (k as f64 * 0.618_033_988_749_894_9).fract();
+        let (k, d) = (30usize, 0.5);
+        let mut separated = 0;
+        for t in 0..400usize {
+            let mut a: Vec<f64> = (0..k).map(|j| -1e5 * (1.0 + frac(t * 7 + j))).collect();
+            // Each pair of terms cancels to rounding.
+            let mut l = vec![0.0; k];
+            for j in (0..k).step_by(2) {
+                l[j] = 1e5 * (1.0 + frac(t * 3 + 5 * j));
+                l[j + 1] = -a[j] * l[j] / a[j + 1];
+            }
+            let mut u: Vec<f64> = l.iter().map(|v| v + 1e3).collect();
+            a.push(d);
+            l.push(0.0);
+            u.push(3.0);
+            // Row side: the activity at the point, plus 0.2 to 0.8 of the next unit of `z`.
+            let mut p = l.clone();
+            p[k] = 1.0;
+            let mut act = Sum::new(d * (0.2 + 0.6 * frac(t)));
+            for (aj, pj) in a.iter().zip(&p) {
+                act.add_prod(*aj, *pj);
+            }
+            let mut integ = vec![false; k + 1];
+            integ[k] = true;
+            let mut x = l.clone();
+            x[k] = 1.0 + 0.2 + 0.6 * frac(t);
+            for c in separate_mir(&a, &[act.hi], &l, &u, &integ, &x, 1e-7, 1e12) {
+                separated += 1;
+                let mut lhs = Sum::new(-c.rhs);
+                for (cj, pj) in c.coeffs.iter().zip(&p) {
+                    lhs.add_prod(*cj, *pj);
+                }
+                let scale = c.coeffs.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                assert!(lhs.hi <= 1e-12 * scale, "{t}: cut off by {}", lhs.hi);
+            }
+        }
+        assert!(separated >= 50, "only {separated} cuts separated");
+    }
 
     fn dot(a: &[f64], b: &[f64]) -> f64 {
         a.iter().zip(b).map(|(x, y)| x * y).sum()

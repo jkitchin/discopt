@@ -71,6 +71,15 @@ const FRAC_MIN: f64 = 1e-3;
 /// guard is bound-neutral there; it exists for wide general-integer boxes.
 const GLOBAL_BETA_MAG_MAX: f64 = 1e6;
 
+/// Round-off units charged per operation magnitude when a GMI row is formed (#2788); see
+/// [`rounding_charge`].
+const ROUNDOFF_OPS: f64 = 16.0;
+
+/// A rounding charge at or below this is not applied: it is under every consumer's own
+/// margin on a cut row (the finest is the LP feasibility tolerance), and leaving the rhs
+/// alone keeps an ordinary cut's bits unchanged.
+const ROUNDOFF_CHARGE_MIN: f64 = 1e-9;
+
 /// Absolute cap on a cut coefficient. A cut with a larger coefficient comes
 /// from an ill-conditioned basis (or a near-integral pivot) and is dropped: it
 /// would dominate the relaxation numerically and is unsafe even when formally
@@ -597,6 +606,51 @@ pub fn separate_gomory_cols_global(
     cuts
 }
 
+/// Per-row magnitude `|b_r| + Σ_j |A_rj|·M_j`, with `M_j` the largest `|x_j|` over the
+/// column's box (its vertex value where a side is open): the scale at which row `r`'s
+/// arithmetic is carried out, however small its residual (#2788).
+#[allow(clippy::too_many_arguments)]
+fn row_magnitudes(
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    cl: &[f64],
+    cu: &[f64],
+    b: &[f64],
+    basis: &Basis,
+    xb: &[f64],
+) -> Vec<f64> {
+    let side = |v: f64| if v.abs() < 1e20 { v.abs() } else { 0.0 };
+    let mut reach: Vec<f64> = (0..n).map(|j| side(cl[j]).max(side(cu[j]))).collect();
+    for (i, &bv) in basis.basic_vars.iter().enumerate() {
+        reach[bv] = reach[bv].max(xb[i].abs());
+    }
+    let mut mag: Vec<f64> = (0..m).map(|r| b[r].abs()).collect();
+    for (j, &x) in reach.iter().enumerate() {
+        if x != 0.0 {
+            let (rows, vals) = sp.col(j);
+            for (&r, &v) in rows.iter().zip(vals) {
+                mag[r] += (v * x).abs();
+            }
+        }
+    }
+    mag
+}
+
+/// How far rounding can have strengthened the GMI cut `Σ ψ_j x̃_j ≥ 1` built from the
+/// tableau multipliers `w` with fraction `f0` (#2788).
+///
+/// `w` is an ordinary vector of floats, so `wᵀA x = wᵀb` is exact; what is rounded is
+/// everything computed from it. That error is at most `e = OPS·ε·Σ_r |w_r|·mag_r`, and
+/// moving a row's rhs by `±e` is the same as adding a continuous column of size at most
+/// `e` to it, whose GMI coefficient is `1/f0` or `1/(1-f0)`. So the cut stays valid with
+/// its rhs lowered by `e / min(f0, 1-f0)`. The issue's row has terms of 1e8 and
+/// `w ~ 1/0.03`, where `f0` was pure rounding and the unrelaxed cut fixed a free binary.
+fn rounding_charge(w: &[f64], row_mag: &[f64], f0: f64) -> f64 {
+    let scale: f64 = w.iter().zip(row_mag).map(|(wi, mi)| (wi * mi).abs()).sum();
+    ROUNDOFF_OPS * f64::EPSILON * scale / f0.min(1.0 - f0)
+}
+
 /// The GMI row loop shared by [`separate_gomory_cols`] (`global = None`: complement at
 /// `l`/`u`, bit-identical to the historical body) and
 /// [`separate_gomory_cols_global`] (`global = Some((gl, gu, n_global))`).
@@ -661,6 +715,8 @@ fn gomory_rows(
     };
 
     let basis_rows = BasisRows::new(sp, m, &basis.basic_vars);
+    let row_mag = row_magnitudes(sp, m, n, cl, cu, b, basis, &xb);
+
     for (i, &bi) in basis.basic_vars.iter().enumerate() {
         if !integrality[bi] {
             continue; // only integer basic variables yield cuts
@@ -852,6 +908,17 @@ fn gomory_rows(
             // deletion this replaces, which was unsound.
             if !tiny {
                 min_c = min_c.min(psi.abs());
+            }
+        }
+        let charge = rounding_charge(&w, &row_mag, f0);
+        if charge > ROUNDOFF_CHARGE_MIN || charge.is_nan() {
+            // At `charge >= 1` the inequality holds on the whole box: nothing was
+            // separated that the arithmetic can vouch for.
+            if charge < 1.0 {
+                rhs -= charge;
+            } else {
+                crate::profile::incr(crate::profile::Ctr::SepGomoryRejectRounding);
+                continue;
             }
         }
 

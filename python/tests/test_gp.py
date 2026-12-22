@@ -543,3 +543,25 @@ class TestGP4IndexedSum:
         xv = m.continuous("xv", over=s, lb=0.5, ub=10.0)
         m.minimize(dm.sum(lambda i: xv[i], over=s) - xv["a"] * xv["b"])
         assert classify_gp(m) is None
+
+
+@pytest.mark.parametrize("coeff", [9e-13, 5e-14])
+def test_gp_keeps_a_term_with_a_tiny_coefficient(coeff):
+    """``coeff * x**1.5 * y**1.7`` is far from negligible at ``x = y = 1e4``; dropping it
+    gave a log-space optimum that violated the row, and the solve returned ``error``."""
+    m = Model()
+    x = m.continuous("x", lb=1, ub=1e5)
+    y = m.continuous("y", lb=1, ub=1e5)
+    m.subject_to(coeff * x**1.5 * y**1.7 + x / y <= 1.009)
+    m.maximize(x)
+    r = m.solve(time_limit=10)
+    assert r.status == "optimal", (r.status, r.algorithm_route)
+    # The best x for each y solves the row in one variable: check against a fine scan.
+    best = 0.0
+    for v in np.geomspace(1.0, 1e5, 4001):
+        lo, hi = 1.0, 1e5
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            lo, hi = (mid, hi) if coeff * mid**1.5 * v**1.7 + mid / v <= 1.009 else (lo, mid)
+        best = max(best, lo)
+    assert r.objective == pytest.approx(best, rel=1e-4)

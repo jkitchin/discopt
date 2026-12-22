@@ -66,6 +66,7 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt import solver as S
+from discopt.validation.feasibility import verify_point
 
 # The repo's declared absolute feasibility tolerance (CLAUDE.md "Key
 # Constraints"); the gate is held to this, not to the helper's legacy 1e-4.
@@ -209,22 +210,29 @@ def _disable_terminal_refine(monkeypatch):
 
 
 @pytest.mark.correctness
-def test_exit_gate_refuses_an_off_row_incumbent(monkeypatch):
+def test_exit_gate_refuses_an_off_row_incumbent(monkeypatch, caplog):
     """The gate fires: an incumbent off a declared row is refused, not returned.
 
     ``Σ log(1+xⱼ) >= tgt`` is active at the optimum, so pushing the largest ``x``
     coordinate down by 1e-2 puts the incumbent well outside that row while leaving
     it inside every variable bound and leaving the binaries integral. Before the
     fix this came back as ``optimal`` with that point as both ``objective`` and
-    ``bound``; now it raises.
+    ``bound``. Now the point is withheld and nothing is certified: no incumbent, and
+    a bound (if any) that does not rest on a tree the refused point pruned.
     """
     # Variable order is y (2 binaries) then x (3 continuous).
     state = _patch_offrow_tree(monkeypatch, slice(2, 5), -1e-2)
     refine = _disable_terminal_refine(monkeypatch)
 
     m = _panel_model(0)
-    with pytest.raises(RuntimeError, match="NLP-BB returned an infeasible point labeled"):
-        m.solve(time_limit=60, nlp_bb=True)
+    with caplog.at_level("ERROR", logger="discopt.solver"):
+        r = m.solve(time_limit=60, nlp_bb=True)
+    assert "withholding its incumbent, which is infeasible" in caplog.text
+    assert r.solver_stats["nlpbb/exit_gate_refused_incumbent"] == 1.0
+    assert not r.gap_certified
+    assert r.status not in ("optimal", "infeasible")
+    if r.x is not None:  # another source's point, judged on the declared model
+        assert verify_point(m, np.concatenate([np.ravel(r.x[v.name]) for v in m._variables])).ok
 
     assert state["applied"], "the incumbent was never perturbed; the test proved nothing"
     assert refine["n"] > 0, "the refine stub never ran; the perturbation may have been repaired"
@@ -234,7 +242,7 @@ def test_exit_gate_refuses_an_off_row_incumbent(monkeypatch):
 def test_baseline_solve_is_unaffected(monkeypatch):
     """Control for the test above: same model, same disabled refine, no perturbation.
 
-    Without this, a passing ``pytest.raises`` above could be pinning a gate that
+    Without this, a passing refusal above could be pinning a gate that
     fires on everything.
     """
     refine = _disable_terminal_refine(monkeypatch)
