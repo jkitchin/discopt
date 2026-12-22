@@ -2158,7 +2158,16 @@ fn cost_perturbed_warm_solve(
         // same verdict: bppc8-02 with its load column integer spent 77 % of its dual
         // pivots there (7,680 zero-length pivots per such LP, 15 LPs in 1,500 nodes).
         if pert.dual.len() == m
-            && super::primal::farkas_ray_certifies_cols(&pert.dual, sp, n, m, b, l, u)
+            && super::primal::farkas_ray_certifies_cols(
+                opts.deadline,
+                &pert.dual,
+                sp,
+                n,
+                m,
+                b,
+                l,
+                u,
+            )
         {
             crate::profile::incr(crate::profile::Ctr::DualCostPerturbInfeasible);
             let mut sol = pert;
@@ -2529,7 +2538,16 @@ fn shifted_cost_solve(
         // true data (and again by the caller before any fathom).
         LpStatus::Infeasible => {
             if sol.dual.len() == m
-                && super::primal::farkas_ray_certifies_cols(&sol.dual, sp, n, m, b, l, u)
+                && super::primal::farkas_ray_certifies_cols(
+                    opts.deadline,
+                    &sol.dual,
+                    sp,
+                    n,
+                    m,
+                    b,
+                    l,
+                    u,
+                )
             {
                 crate::profile::incr(crate::profile::Ctr::DualInfStartShiftOk);
                 super::primal::adopt_certified_ray(&mut sol.dual);
@@ -2717,6 +2735,43 @@ pub fn solve_lp_warm_scaled_csc(
             legacy()
         }),
         Prep::DualInfeasible(_) | Prep::Refused => legacy(),
+    }
+}
+
+/// The warm routes of [`solve_lp_warm_scaled_csc`] without its cold fallback: the dual
+/// from `start`, dual phase 1 when `start` is dual infeasible, or primal phase 2 when it
+/// is primal feasible; `None` when `start` serves none of them (#2676). For a caller
+/// with a cold route of its own ([`super::persistent`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_lp_warm_or_none(
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    start: &Basis,
+    opts: &SimplexOptions,
+) -> Option<LpSolve> {
+    let lp = LpView {
+        a: &[],
+        m,
+        n,
+        c,
+        l,
+        u,
+    };
+    match PreparedDual::prepare_classified(&lp, start, opts, sp) {
+        Prep::Ready(p) => Some(warm_dual_armed(&p, sp, m, n, c, l, u, b, start, opts)),
+        Prep::DualInfeasible(raw) => opts
+            .dual_phase1
+            .then(|| dual_infeasible_start(&raw, sp, m, n, c, l, u, b, opts))
+            .flatten()
+            .or_else(|| {
+                super::primal::solve_lp_cols_warm_only(sp.clone(), m, n, c, l, u, b, start, opts)
+            }),
+        Prep::Refused => None,
     }
 }
 
@@ -4016,7 +4071,16 @@ impl<'a> PreparedDual<'a> {
                     } else {
                         // #2225: the exact rung may start from this basis's own ray.
                         let _hint = super::farkas_exact::BasisHint::set(&basis, r);
-                        super::primal::farkas_ray_certifies_cols(&rho, sp, n, m, b, l, u)
+                        super::primal::farkas_ray_certifies_cols(
+                            opts.deadline,
+                            &rho,
+                            sp,
+                            n,
+                            m,
+                            b,
+                            l,
+                            u,
+                        )
                     };
                     if certified {
                         // #2225: export the ray the exact rung proved, when it did.
@@ -4093,6 +4157,19 @@ impl<'a> PreparedDual<'a> {
                             rho.clone(),
                             Vec::new(),
                         ));
+                    }
+                    // #2676: the deadline passed, possibly inside the exact check: the
+                    // exit of the poll above.
+                    if opts
+                        .deadline
+                        .is_some_and(|d| std::time::Instant::now() >= d)
+                    {
+                        if opts.bank_deadline_duals {
+                            return Some(banked_deadline_solve(
+                                &mut lu, &basis, &slot_of, &stat, &xb, c, l, u, n, m, pivots,
+                            ));
+                        }
+                        crate::profile::incr(crate::profile::Ctr::DualExitDeadline);
                     }
                     return None;
                 }
@@ -7106,7 +7183,7 @@ mod tests {
             assert_eq!(sol.status, LpStatus::Infeasible);
             assert!(settled >= 1, "{counter_name} did not fire");
             assert!(super::super::primal::farkas_ray_certifies_cols(
-                &sol.dual, &sp, n, m, &b, &l, &u
+                None, &sol.dual, &sp, n, m, &b, &l, &u
             ));
             checked += 3;
         }

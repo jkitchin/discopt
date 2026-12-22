@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 mod highs_branch;
 mod highs_env;
 mod highs_eval;
+pub(crate) mod incumbent_pool;
 mod lurking;
 
 use crate::bnb::branching::VarBranchInfo;
@@ -220,6 +221,15 @@ pub struct MilpResult {
     pub bound_hook_calls: usize,
     /// [`MilpBoundHook`] calls whose value raised the node's bound.
     pub bound_hook_raised: usize,
+    /// #2770 ([`MilpOptions::incumbent_pool`]): the incumbents the solve adopted, as
+    /// `(x, objective)` with `x` over the caller's structural columns, oldest first,
+    /// objectives strictly decreasing, the last one the returned `x`. Empty when the
+    /// option is off or the solve holds no incumbent. See [`incumbent_pool`].
+    pub incumbent_pool: Vec<(Vec<f64>, f64)>,
+    /// #2770: adopted incumbents left out of `incumbent_pool` because their
+    /// postsolved point failed the verification the final point gets (the
+    /// anti-vacuity count of the pool's filter, CLAUDE.md §6).
+    pub incumbent_pool_dropped: usize,
 }
 
 /// A node-lifecycle checkpoint fired to an attached [`MilpDebugHook`].
@@ -2679,6 +2689,13 @@ pub struct MilpOptions {
     /// first integral point of a master instead of re-running it under a doubled
     /// node budget.
     pub max_improving_sols: usize,
+    /// #2770: report the incumbents this solve adopted, oldest first, in
+    /// [`MilpResult::incumbent_pool`] (0 = off, the default: nothing is recorded and
+    /// the solve is exactly what it is without the option). At most this many points
+    /// are kept: the first `incumbent_pool - 1` adopted and the last. Read by the
+    /// top-level solve only (never inherited by a heuristic sub-MIP,
+    /// [`sub_solve_options`]); see [`incumbent_pool`] for what a pool entry is.
+    pub incumbent_pool: usize,
     /// Stop, uncertified, once the search has spent this much deterministic work
     /// ([`sub_mip_work`]: LP iterations, nodes and exact arithmetic). `None` = no
     /// limit. Set for heuristic sub-MIPs ([`submip_work_budget`]), where a wall-clock
@@ -3417,6 +3434,8 @@ fn sub_solve_options(opts: &MilpOptions, max_nodes: usize, seed: Option<Vec<f64>
     // A sub-MIP's own leaf/stall limits are set below; a caller's solution limit is a
     // policy of the parent run, not of its heuristics (#2487).
     sub.max_improving_sols = 0;
+    // #2770: the pool is the caller's record of its own solve's incumbents.
+    sub.incumbent_pool = 0;
     if submip_limits_enabled() {
         // `HighsPrimalHeuristics::RENS/RINS` -> `solveSubMip(.., 500, 200 + nodes/20, 12)`.
         sub.max_leaves = 500;
@@ -7692,6 +7711,44 @@ pub fn solve_milp_node_hooked(
     // The caller's wall-time budgets run from here: entry preparation and MILP presolve
     // spend them too (`clock_from`), and so does a cutoff retry.
     let t0 = std::time::Instant::now();
+    // #2770: armed for a top-level solve that asked for its incumbents.
+    let pool = incumbent_pool::PoolArm::arm(opts.incumbent_pool, opts.n_struct.min(n));
+    let res = solve_milp_node_hooked_retry(
+        csc_w, m, n, c, l, u, b, obj_const, opts, hook, lazy, node, t0,
+    );
+    let Some(pool) = pool else { return res };
+    let mut res = res;
+    let has_inc = res.obj.is_finite()
+        && !matches!(res.status, MilpStatus::Infeasible | MilpStatus::Unbounded);
+    let (entries, dropped) = pool.finish(
+        c,
+        opts.n_struct.min(n),
+        obj_const,
+        has_inc.then_some((res.x.as_slice(), res.obj)),
+    );
+    res.incumbent_pool = entries;
+    res.incumbent_pool_dropped = dropped;
+    res
+}
+
+/// [`solve_milp_node_hooked`] without the incumbent pool's arming: the first search
+/// and, when wanted, the cutoff retry.
+#[allow(clippy::too_many_arguments)]
+fn solve_milp_node_hooked_retry(
+    csc_w: SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    obj_const: f64,
+    opts: &MilpOptions,
+    hook: Option<&dyn MilpDebugHook>,
+    lazy: Option<&dyn MilpLazyHook>,
+    node: Option<&dyn MilpNodeHook>,
+    t0: std::time::Instant,
+) -> MilpResult {
     // A retry needs the caller's matrix after the first search consumed it. Only a
     // top-level seeded solve with a lazy hook can end with the cutoff unconfirmed
     // (without a lazy veto the validated seed stays the incumbent), so only it keeps
@@ -8203,6 +8260,8 @@ fn settle_unbounded(
             // zero-objective feasibility search (review of #2220).
             o.bound_hook = None;
             o.max_nodes = o.max_nodes.min(UNBOUNDED_SETTLE_MAX_NODES);
+            // #2770: a zero-objective feasibility search, not the caller's: no pool entries.
+            let _no_pool = incumbent_pool::Suspend::enter();
             let feas = solve_milp_node_search(csc, m, n, &zero, l, u, b, 0.0, &o, None, lazy, node);
             match feas.status {
                 MilpStatus::Optimal | MilpStatus::Feasible => MilpStatus::Unbounded,
@@ -8453,6 +8512,8 @@ fn trusted_sub_mip_infeasible(
         strong_probe_lps: 0,
         bound_hook_calls: 0,
         bound_hook_raised: 0,
+        incumbent_pool: Vec::new(),
+        incumbent_pool_dropped: 0,
     })
 }
 
@@ -8945,10 +9006,17 @@ fn solve_presolved(
     // #2720: a claim-mode reduced search stops once it cannot prove infeasibility.
     let arm = claim_undecided_fallback_enabled() && opts.presolve_infeasible_claim && !in_sub_mip();
     REDUCED_UNRESOLVED.with(|c| c.set(false));
+    // #2770: the reduced search's incumbents, postsolved and verified as the final
+    // one is (relative check on the input rows), go to the enclosing pool frame.
+    let pool_frame = incumbent_pool::PresolveFrame::open(k);
     let res2 = {
         let _g = ArmReducedAbort::enter(arm);
         search_with_restarts(csc2, m2, n2, &c2, &l2, &u2, &b2, obj_const + p.offset, &o2)
     };
+    pool_frame.close(
+        |x| p.postsolve(x, ns),
+        |x| crate::bnb::milp_presolve::row_form_feasible(&rf, x, PRESOLVE_VERIFY_TOL),
+    );
     // After the search: its `begin_solve` resets the counters.
     crate::profile::record_phase(crate::profile::Phase::MilpPresolve, presolve_dur);
     crate::profile::incr(crate::profile::Ctr::MilpPresolveRuns);
@@ -10483,6 +10551,8 @@ fn solve_milp_node_search(
             strong_probe_lps: 0,
             bound_hook_calls: 0,
             bound_hook_raised: 0,
+            incumbent_pool: Vec::new(),
+            incumbent_pool_dropped: 0,
         };
     };
     let RootBox { base_l, base_u } = rb;
@@ -14642,6 +14712,8 @@ fn solve_milp_node_search(
         strong_probe_lps,
         bound_hook_calls,
         bound_hook_raised,
+        incumbent_pool: Vec::new(),
+        incumbent_pool_dropped: 0,
     };
     // #1296: a feasible point below an ancestor's bound means that bound was
     // wrong, so nothing derived from the tree's bound is a certificate.
@@ -14777,6 +14849,8 @@ fn highs_search_result(
         strong_probe_lps: 0,
         bound_hook_calls: o.bound_hook_calls,
         bound_hook_raised: o.bound_hook_raised,
+        incumbent_pool: Vec::new(),
+        incumbent_pool_dropped: 0,
     };
     if top_level && has_inc {
         dump_incumbent(&res.x, ns, opts);
@@ -19039,6 +19113,7 @@ mod tests {
             max_stall_nodes: 0,
             max_leaves: 0,
             max_improving_sols: 0,
+            incumbent_pool: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -19151,6 +19226,8 @@ mod tests {
             strong_probe_lps: 0,
             bound_hook_calls: 0,
             bound_hook_raised: 0,
+            incumbent_pool: Vec::new(),
+            incumbent_pool_dropped: 0,
         }
     }
 
@@ -20748,6 +20825,7 @@ mod tests {
             max_stall_nodes: 0,
             max_leaves: 0,
             max_improving_sols: 0,
+            incumbent_pool: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -25650,6 +25728,7 @@ mod tests {
             max_stall_nodes: 0,
             max_leaves: 0,
             max_improving_sols: 0,
+            incumbent_pool: 0,
             max_work: None,
             max_nodes: 5_000,
             max_open_nodes: None,
@@ -25807,6 +25886,7 @@ pub(crate) mod sparse_milp_diff {
                 max_stall_nodes: 0,
                 max_leaves: 0,
                 max_improving_sols: 0,
+                incumbent_pool: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -26169,6 +26249,7 @@ pub(crate) mod sparse_milp_diff {
             max_stall_nodes: 0,
             max_leaves: 0,
             max_improving_sols: 0,
+            incumbent_pool: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -26503,6 +26584,7 @@ mod lazy_separation {
                 max_stall_nodes: 0,
                 max_leaves: 0,
                 max_improving_sols: 0,
+                incumbent_pool: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -26890,6 +26972,7 @@ mod node_separation {
                 max_stall_nodes: 0,
                 max_leaves: 0,
                 max_improving_sols: 0,
+                incumbent_pool: 0,
                 max_work: None,
                 max_nodes: 100_000,
                 max_open_nodes: None,
@@ -27193,6 +27276,7 @@ mod lazy_infeasible_node {
             max_stall_nodes: 0,
             max_leaves: 0,
             max_improving_sols: 0,
+            incumbent_pool: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -27352,6 +27436,7 @@ mod root_cut_budget_tests {
             max_stall_nodes: 0,
             max_leaves: 0,
             max_improving_sols: 0,
+            incumbent_pool: 0,
             max_work: None,
             max_nodes: 200_000,
             max_open_nodes: None,
@@ -28754,6 +28839,7 @@ mod tiny_entry_tests {
             max_stall_nodes: 0,
             max_leaves: 0,
             max_improving_sols: 0,
+            incumbent_pool: 0,
             max_work: None,
             max_nodes: 10_000,
             max_open_nodes: None,
@@ -30031,6 +30117,7 @@ mod hook_stop_2223 {
             max_stall_nodes: 0,
             max_leaves: 0,
             max_improving_sols: 0,
+            incumbent_pool: 0,
             max_work: None,
             max_nodes: 100_000,
             max_open_nodes: None,
@@ -30472,6 +30559,7 @@ mod relaxable_rows_2223 {
             max_stall_nodes: 0,
             max_leaves: 0,
             max_improving_sols: 0,
+            incumbent_pool: 0,
             max_work: None,
             max_nodes: 10_000,
             max_open_nodes: None,

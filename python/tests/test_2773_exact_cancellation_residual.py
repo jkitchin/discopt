@@ -56,16 +56,26 @@ def test_verifier_rejects_exact_residual_inside_noise_allowance():
     assert verify_point(m, np.array([1 / 512, 0.0])).ok
 
 
-def test_non_rational_row_keeps_float_verdict():
-    """A transcendental body is not evaluated exactly, so the noise allowance stands."""
+def test_unevaluated_row_keeps_float_verdict():
+    """``sign`` has no rule in :mod:`exact`, so the noise allowance stands. A row with
+    an enclosed function (``exp``) has no exact value but is still judged."""
     import discopt.modeling as dm
 
-    m = Model()
-    j = m.integer("j", lb=0, ub=1026)
-    m.subject_to(64 * j + dm.exp(0 * j) - 1 >= 65536 + 2**-15)
-    m.minimize(j)
-    assert exact_row_residual(m, m._constraints[0].body, np.array([1024.0])) is None
-    assert verify_point(m, np.array([1024.0])).ok
+    def model(term):
+        m = Model()
+        j = m.integer("j", lb=0, ub=1026)
+        m.subject_to(64 * j + term(j) >= 65536 + 2**-15)
+        m.minimize(j)
+        return m
+
+    x = np.array([1024.0])
+    m = model(lambda j: dm.sign(j) - 1)
+    assert exact_interval(m, m._constraints[0].body, x, x) is None
+    assert verify_point(m, x).ok
+    m = model(lambda j: dm.exp(0 * j) - 1)
+    assert exact_row_residual(m, m._constraints[0].body, x) is None
+    assert exact_interval(m, m._constraints[0].body, x, x) is not None
+    assert not verify_point(m, x).ok
 
 
 def test_exact_residual_and_interval():

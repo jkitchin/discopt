@@ -67,6 +67,35 @@ fn two_sum_err(a: f64, b: f64, v: f64) -> f64 {
     ((a - (v - bb)) + (b - bb)).abs()
 }
 
+/// `*v -= a * x`, carrying what the rounding loses into the next such update (#2788).
+///
+/// Presolve folds a fixed column into its rows' sides one column at a time. On 200 columns
+/// with `a x = 1e8` each fold rounds at 1e-8 or worse, and the errors stay after the large
+/// terms have cancelled: `3.00001 - 2.97` came out below 0.03, the singleton row
+/// `0.03 z <= side` fixed the binary `z` at 0, and the search certified 1 for a maximum
+/// of 2. `carry` is `(value, rest)`, the exact running side being `value + rest`; it is
+/// used only while the stored value is still the one it belongs to, so any other rule that
+/// rewrites `v` simply starts a new carry. A fold that rounds nothing gives the plain
+/// result, bit for bit.
+fn sub_product(v: &mut f64, carry: &mut (f64, f64), a: f64, x: f64) {
+    fn two_sum(a: f64, b: f64) -> (f64, f64) {
+        let s = a + b;
+        let bb = s - a;
+        (s, (a - (s - bb)) + (b - bb))
+    }
+    let rest = if carry.0 == *v { carry.1 } else { 0.0 };
+    let p = a * x;
+    let (s, e) = two_sum(*v, -p);
+    let low = (e - a.mul_add(x, -p)) + rest;
+    if !low.is_finite() {
+        *v = s;
+        *carry = (s, 0.0);
+        return;
+    }
+    *carry = two_sum(s, low);
+    *v = carry.0;
+}
+
 /// A coefficient at most this fraction of its row's largest is noise to the presolve
 /// rules ([`Work::is_noise`]); and a singleton row's lone coefficient at most this in
 /// absolute value is left alone.
@@ -94,6 +123,10 @@ const CANCEL_MAX_RELAX: f64 = 1e-9;
 /// rounded with. Past it the equation becomes a range as wide as the rounding (#2756).
 const EQ_ERR_MAX_REACH: f64 = 1e-9;
 
+/// The largest relative rounding error of a coefficient that a doubleton substitution may
+/// leave ([`cancels_badly`]).
+const SUBST_MAX_REL_ERR: f64 = 1e-9;
+
 /// The tolerance a presolve infeasibility verdict needs: HiGHS 1.16's
 /// `HPresolve::primal_feastol`, which is `mip_feasibility_tolerance` (1e-6) for a MIP
 /// (`HPresolve::setInput`) and is what `emptyRow`, `rowPresolve`'s
@@ -112,6 +145,26 @@ fn cancel_removable(v: f64, reach: f64) -> bool {
     reach.is_finite()
         && reach < INF
         && (a <= 1e-12 || (a <= SMALL_MATRIX_VALUE && a * reach <= CANCEL_MAX_RELAX))
+}
+
+/// Whether the coefficient `ct - cs b / a` that a substitution with pivot `a` writes is
+/// mostly rounding: the products cancel so far that their rounding exceeds
+/// [`SUBST_MAX_REL_ERR`] of what is left. `59994 x + 0.5 y - 349964.9999961853 z = d` with
+/// `6 x - 35 z = e` leaves `6.5e-7 x + 0.5 y = d'`, whose rounding moved `x` 1e-4 past its
+/// bound and certified 764587 for an optimum of 2.75. An exact cancellation (parallel
+/// entries) leaves nothing, and a leftover [`Work::cancel_entry`] removes is relaxed for
+/// there; `reach` is that of the column.
+fn cancels_badly(ct: f64, a: f64, cs: f64, b: f64, reach: f64) -> bool {
+    let (p1, p2) = (ct * a, cs * b);
+    let left = (p1 - p2).abs();
+    let size = p1.abs().max(p2.abs()) * f64::EPSILON;
+    if left * SUBST_MAX_REL_ERR >= size {
+        return false;
+    }
+    // Close: decide with the products' exact errors.
+    let (e1, e2) = (ct.mul_add(a, -p1), cs.mul_add(b, -p2));
+    let left = ((p1 - p2) + (e1 - e2)).abs();
+    left != 0.0 && !cancel_removable(ct - cs * b / a, reach)
 }
 
 /// A MILP in row form.
@@ -1141,6 +1194,8 @@ struct Work {
     /// Per row: rounding a substitution left in an equation without relaxing it
     /// ([`EQ_ERR_MAX_REACH`]), summed over the substitutions.
     eq_err: Vec<f64>,
+    /// Per row: what rounding has left out of `lo`, `up` and `shift` ([`sub_product`]).
+    carry: Vec<[(f64, f64); 3]>,
     /// Run the aggregator after the pass's row sweep instead of inside it
     /// ([`doubletons_first_enabled`]).
     doubletons_first: bool,
@@ -1234,6 +1289,7 @@ impl Work {
             row_agg: vec![None; f.rows.len()],
             row_rewritten: vec![false; f.rows.len()],
             eq_err: vec![0.0; f.rows.len()],
+            carry: vec![[(0.0, 0.0); 3]; f.rows.len()],
             doubletons_first: doubletons_first_enabled(),
         }
     }
@@ -1308,6 +1364,19 @@ impl Work {
         self.tol(v).max(VERDICT_FEASTOL)
     }
 
+    /// Move the constant `a * v` of row `r` out of its activity: off both finite sides and
+    /// onto its shift, without accumulating rounding ([`sub_product`], #2788).
+    fn fold_constant(&mut self, r: usize, a: f64, v: f64) {
+        let [clo, cup, csh] = &mut self.carry[r];
+        if self.lo[r].is_finite() {
+            sub_product(&mut self.lo[r], clo, a, v);
+        }
+        if self.up[r].is_finite() {
+            sub_product(&mut self.up[r], cup, a, v);
+        }
+        sub_product(&mut self.shift[r], csh, -a, v);
+    }
+
     fn fix_col(&mut self, j: usize, v: f64) {
         if !self.col_alive[j] {
             return;
@@ -1316,7 +1385,8 @@ impl Work {
         self.col_alive[j] = false;
         self.ops.push(PostOp::Fix(j, v));
         self.offset += self.c[j] * v;
-        for &r in &self.col_rows[j] {
+        for i in 0..self.col_rows[j].len() {
+            let r = self.col_rows[j][i];
             if !self.row_alive[r] {
                 continue;
             }
@@ -1325,13 +1395,7 @@ impl Work {
                 let a = rv[p];
                 ri.swap_remove(p);
                 rv.swap_remove(p);
-                if self.lo[r].is_finite() {
-                    self.lo[r] -= a * v;
-                }
-                if self.up[r].is_finite() {
-                    self.up[r] -= a * v;
-                }
-                self.shift[r] += a * v;
+                self.fold_constant(r, a, v);
             }
         }
     }
@@ -1533,6 +1597,9 @@ impl Work {
         if self.infeasible {
             return false;
         }
+        if self.subst_cancels_unboundedly(r, s, a, t, b) {
+            return false;
+        }
         self.ops.push(PostOp::Subst { s, t, a, b, rhs });
         self.row_alive[r] = false;
         // x_s = rhs/a + f x_t, f = -b/a.
@@ -1545,6 +1612,58 @@ impl Work {
         self.substitute_col_err(s, t, c0, f, ec0, ef);
         self.stats.doubleton_eqs += 1;
         true
+    }
+
+    /// Whether substituting `x_s = (rhs - b x_t) / a` (row `r`) would leave some row with a
+    /// coefficient on an *unbounded* `x_t` that is mostly rounding ([`cancels_badly`]). On
+    /// a bounded `x_t` [`Self::substitute_col_err`] relaxes the row by that rounding's
+    /// reach; here no finite relaxation covers it.
+    fn subst_cancels_unboundedly(&self, r: usize, s: usize, a: f64, t: usize, b: f64) -> bool {
+        if self.l[t].is_finite() && self.u[t].is_finite() {
+            return false;
+        }
+        self.col_rows[s].iter().any(|&q| {
+            if q == r || !self.row_alive[q] {
+                return false;
+            }
+            let (ri, rv) = &self.rows[q];
+            let at = |k: usize| ri.iter().position(|&i| i == k).map(|p| rv[p]);
+            matches!((at(s), at(t)), (Some(cs), Some(ct)) if cancels_badly(ct, a, cs, b, INF))
+        })
+    }
+
+    /// The same test for [`Self::aggregate`], which substitutes `x_s` out of row `r`
+    /// (pivot `a`) into every other row of `x_s` and relaxes none of them for rounding:
+    /// any column of `r`, bounded or not. `agg_pos` is all `usize::MAX` on entry and exit.
+    fn aggregation_cancels_badly(&mut self, r: usize, s: usize, a: f64) -> bool {
+        for (p, &k) in self.rows[r].0.iter().enumerate() {
+            self.agg_pos[k] = p;
+        }
+        let mut bad = false;
+        'rows: for &q in &self.col_rows[s] {
+            if q == r || !self.row_alive[q] {
+                continue;
+            }
+            let (ri, rv) = &self.rows[q];
+            let Some(cs) = ri.iter().position(|&k| k == s).map(|p| rv[p]) else {
+                continue;
+            };
+            for (&k, &ck) in ri.iter().zip(rv) {
+                let p = self.agg_pos[k];
+                if k == s || p == usize::MAX {
+                    continue;
+                }
+                let reach = self.l[k].abs().max(self.u[k].abs());
+                if cancels_badly(ck, a, cs, self.rows[r].1[p], reach) {
+                    bad = true;
+                    break 'rows;
+                }
+            }
+        }
+        for &k in &self.rows[r].0 {
+            self.agg_pos[k] = usize::MAX;
+        }
+        bad
     }
 
     /// Replace column `s` by `c0 + f x_t` in every alive row and the objective, and
@@ -1561,8 +1680,8 @@ impl Work {
     /// An exact substitution relaxes nothing. Without it, `583000 * (9/11)` rounded one
     /// ulp above 477000 left `(e + 2^-34) t + z <= e` (`e = 2^-16`), which cuts the
     /// optimum `t = 1` once propagation or probing rounds `t <= 0.99999619` (#2756).
-    /// With `x_t` unbounded the row is left unrelaxed (no finite bound to scale by). An
-    /// equation is relaxed, to a range, only once its rounding matters
+    /// With `x_t` unbounded only the side's rounding is relaxed for; see
+    /// [`Self::subst_cancels_unboundedly`] for the coefficient's. An equation is relaxed, to a range, only once its rounding matters
     /// ([`EQ_ERR_MAX_REACH`]; see the comment at the relaxation).
     fn substitute_col_err(&mut self, s: usize, t: usize, c0: f64, f: f64, ec0: f64, ef: f64) {
         let tmax = self.l[t].abs().max(self.u[t].abs());
@@ -1610,15 +1729,15 @@ impl Work {
                 self.rows[q].1.push(add);
                 self.col_rows[t].push(q);
             }
-            // With `x_t` unbounded a coefficient error has no finite reach to relax by;
-            // the row is left exact (main never relaxed it either). A known gap, listed
-            // on PR #2765 with the equation case below.
+            // With `x_t` unbounded a coefficient error has no finite reach to relax by.
+            // `doubleton_eq` refuses the substitution when that error is not negligible
+            // next to the coefficient (`subst_cancels_unboundedly`).
             let slack = if coef_err == 0.0 {
                 side_err
             } else if tmax.is_finite() {
                 side_err + coef_err * tmax
             } else {
-                0.0
+                side_err
             };
             // An equation is left as HiGHS leaves it while its rounding is negligible: a
             // range of width 1e-15 would cost every equation-only rule downstream
@@ -1697,13 +1816,7 @@ impl Work {
             };
             let a = self.rows[q].1[p];
             if b != 0.0 {
-                if self.lo[q].is_finite() {
-                    self.lo[q] -= a * b;
-                }
-                if self.up[q].is_finite() {
-                    self.up[q] -= a * b;
-                }
-                self.shift[q] += a * b;
+                self.fold_constant(q, a, b);
             }
             self.rows[q].1[p] = a * s;
         }
@@ -1887,6 +2000,7 @@ impl Work {
         self.row_agg.push(None);
         self.row_rewritten.push(false);
         self.eq_err.push(0.0);
+        self.carry.push([(0.0, 0.0); 3]);
         r
     }
 
@@ -2072,6 +2186,14 @@ impl Work {
                 let (pa, pd, pb) = row_data(self, pr, 1.0);
                 for &mr in &im {
                     let (ma, md, mb) = row_data(self, mr, -1.0);
+                    // A side at infinity bounds nothing, so neither does the pair. Both
+                    // sides of a row can be infinite (`zero_cost_singletons` absorbs a
+                    // free column into the sides), and `CDouble` turns the infinite sum
+                    // into NaN, which `upper.max(lower)` below read as `lower`: the row
+                    // then held its columns at its least activity.
+                    if pb == INF || mb == INF {
+                        continue;
+                    }
                     let sc = (pa * ma) / (pa + ma);
                     let (ps, ms) = (sc / pa, sc / ma);
                     let mut ent: Vec<(usize, CDouble)> = Vec::new();
@@ -3507,6 +3629,9 @@ impl Work {
             if fill > MAX_FILLIN {
                 continue;
             }
+            if self.aggregation_cancels_badly(r, s, a) {
+                continue;
+            }
             // Substitute x_s = rhs/a - sum_k (a_k/a) x_k.
             let terms: Vec<(usize, f64)> = ri
                 .iter()
@@ -3545,13 +3670,7 @@ impl Work {
                 for (i, &k) in self.rows[q].0.iter().enumerate().rev() {
                     self.agg_pos[k] = i;
                 }
-                if self.lo[q].is_finite() {
-                    self.lo[q] -= coef * c0;
-                }
-                if self.up[q].is_finite() {
-                    self.up[q] -= coef * c0;
-                }
-                self.shift[q] += coef * c0;
+                self.fold_constant(q, coef, c0);
                 for &(k, v) in &terms {
                     let add = -coef * v / a;
                     let pk = self.agg_pos[k];
@@ -8582,6 +8701,67 @@ mod tests {
         assert!(!cancel_removable(5e-13, INF));
     }
 
+    /// #2788: fixing 200 columns with `a x = +-1e8` out of a row left its side ~1e-6
+    /// short after they had cancelled, and the singleton row `0.03 z <= side` that
+    /// remained fixed the binary `z` at 0, so presolve removed the optimum.
+    #[test]
+    fn folding_large_fixed_columns_keeps_the_side_that_is_left() {
+        let n = 300;
+        let coef = |j: usize| {
+            if (100..199).contains(&j) || j == 299 {
+                0.03
+            } else {
+                1e4
+            }
+        };
+        let (mut l, mut u) = (vec![1e4; n], vec![11250.0; n]);
+        for j in 100..199 {
+            (l[j], u[j]) = (1.0, 2.0);
+        }
+        for j in 199..299 {
+            (l[j], u[j]) = (-1e4, -8750.0);
+        }
+        (l[299], u[299]) = (0.0, 1.0);
+        let mut c = vec![0.0; n];
+        c[299] = -1.0;
+        let mut is_int = vec![false; n];
+        is_int[299] = true;
+        let f = RowForm {
+            n,
+            c,
+            l,
+            u,
+            is_int,
+            rows: vec![((0..n).collect(), (0..n).map(coef).collect())],
+            lo: vec![-INF],
+            up: vec![3.00001],
+        };
+        let p = presolve(&f, 1e-9, 10);
+        assert!(!p.infeasible);
+        assert_eq!(p.form.n, 0, "every column is decided by presolve");
+        let x = p.postsolve(&[], n);
+        assert_eq!((p.offset, x[299]), (-1.0, 1.0));
+    }
+
+    /// The folded side is the exact one to within a rounding of its own size, and an update that rounds nothing
+    /// is the plain subtraction.
+    #[test]
+    fn sub_product_carries_what_each_step_rounds_away() {
+        let (mut v, mut carry) = (0.1, (0.0, 0.0));
+        for x in [1e16, 3.0, -1e16, -3.0] {
+            sub_product(&mut v, &mut carry, 1.0, x);
+        }
+        assert!((v - 0.1).abs() <= 4.0 * f64::EPSILON, "{v}"); // plain folding gives -1
+        let (mut v, mut carry) = (7.0, (0.0, 0.0));
+        sub_product(&mut v, &mut carry, 2.0, 1.5);
+        assert_eq!((v, carry), (4.0, (4.0, 0.0)));
+        // A carry belonging to another value is not used.
+        v = 1.0;
+        carry = (2.0, 1e-17);
+        sub_product(&mut v, &mut carry, 1.0, 0.0);
+        assert_eq!((v, carry.1), (1.0, 0.0));
+    }
+
     /// A substitution whose coefficients cancel to round-off on a large column must not
     /// drop the leftover from an inequality without relaxing it (`cancel_entry`; the
     /// class behind the portfol_roundlot OA master's false bound). Aggregating `x` out of
@@ -8842,6 +9022,82 @@ mod tests {
         assert!(w.doubleton_eq(0));
         assert_eq!(w.lo[1], w.up[1]);
         assert!(w.eq_err[1] > 0.0 && !w.row_rewritten[1]);
+    }
+
+    /// `6 x - 35 z = -36.5` and `59994 x + 0.5 y - 349964.9999961853 z = d` with `x` open
+    /// below: eliminating `z` leaves `6.5e-7 x + 0.5 y`, whose rounding certified 764587
+    /// for `min 0.5 y - x + 2.5`, which is 2.75 at `(-0.25, 0, 1)`. Neither the doubleton
+    /// rule nor the aggregator may make that substitution.
+    #[test]
+    fn a_substitution_that_cancels_to_rounding_is_refused() {
+        let c = 349964.9999961853;
+        let f = |lx: f64| RowForm {
+            n: 3,
+            rows: vec![
+                (vec![0, 2], vec![6.0, -35.0]),
+                (vec![0, 1, 2], vec![59994.0, 0.5, -c]),
+            ],
+            lo: vec![-36.5, -364963.4999961853],
+            up: vec![-36.5, -364963.4999961853],
+            c: vec![-1.0, 0.5, 0.0],
+            l: vec![lx, 0.0, -INF],
+            u: vec![-0.25, 1.0, INF],
+            is_int: vec![false, true, false],
+        };
+        for lx in [-INF, -1e9, -1e4] {
+            let f = f(lx);
+            assert!(row_form_feasible(&f, &[-0.25, 0.0, 1.0], 0.0));
+            let mut w = Work::new(&f, 1e-9);
+            if lx == -INF {
+                assert!(!w.doubleton_eq(0));
+            }
+            let mut w2 = Work::new(&f, 1e-9);
+            assert!(!w2.aggregate(1), "aggregated at lx = {lx}");
+            let p = presolve(&f, 1e-9, 20);
+            assert!(!p.infeasible);
+            if p.form.n == 0 {
+                assert!((p.offset - 0.25).abs() < 1e-9, "settled at {}", p.offset);
+            }
+        }
+    }
+
+    /// `cancels_badly` lets ordinary data, exact cancellations and removable leftovers by.
+    #[test]
+    fn cancels_badly_only_on_a_rounded_remainder() {
+        assert!(!cancels_badly(3.0, 7.0, 2.0, 5.0, INF));
+        assert!(!cancels_badly(21.0, 7.0, 49.0, 3.0, INF)); // 147 - 147, exact
+        assert!(!cancels_badly(0.3, 1.0, 0.1, 3.0, 10.0)); // 5e-17, removed by cancel_entry
+        assert!(cancels_badly(0.3, 1.0, 0.1, 3.0, INF));
+        assert!(cancels_badly(59994.0, -35.0, -349964.9999961853, 6.0, 1.0));
+        assert!(!cancels_badly(59994.0, -35.0, -349964.0, 6.0, 1.0));
+    }
+
+    /// A free zero-cost column absorbed into a range row leaves it with two infinite
+    /// sides. Fourier-Motzkin paired that row with a bound, got a NaN side, and read it
+    /// as the row's least activity: `-3.6e-5 b <= -3.6e-5`, so `b = 1`, for `min x` with
+    /// `7 b - 3 x = -1.5`, whose optimum 0.5 has `b = 0`.
+    #[test]
+    fn fourier_motzkin_skips_a_row_without_sides() {
+        // Columns: b (integer), x, s, f (free, zero cost).
+        let f = RowForm {
+            n: 3,
+            rows: vec![
+                (vec![0, 1], vec![-3.6e-2, -1.0]),
+                (vec![0, 1], vec![14.0 / 3.0, -1.0]),
+                (vec![0, 2], vec![1.0, 1.0]),
+            ],
+            lo: vec![-INF, -3.75, 0.0],
+            up: vec![INF, INF, 5.0],
+            c: vec![1.0, 0.0, 1.0],
+            l: vec![0.0, 2.75, 0.0],
+            u: vec![1.0, 4.75, 1.0],
+            is_int: vec![true, false, false],
+        };
+        let mut w = Work::new(&f, 1e-9);
+        assert!(w.fourier_motzkin(), "column s must be eliminated");
+        assert!(!w.infeasible);
+        assert_eq!(w.stats.fm_rows_added, 0, "{:?} {:?}", w.rows, w.up);
+        assert!(w.lo.iter().chain(&w.up).all(|v| !v.is_nan()));
     }
 
     /// #2755: `h b + h y + h z = h` (`h = 2^-16`), `b` binary, `y` in `[0, 0.5 + h]`,

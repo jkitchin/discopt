@@ -346,7 +346,7 @@ def test_stationary_tolerance_stays_below_the_nlp_dual_tolerance():
 def test_box_min_linear_closed_form():
     """Unit test for the closed-form box minimum both the recourse anchor and the
     global objective floor are built from."""
-    from discopt.decomposition.benders.gbd import _box_min_linear
+    from discopt.decomposition.benders._lagrangian_bound import _box_min_linear
 
     lb = np.array([0.0, 0.0, -1.0])
     ub = np.array([1.0, 5.0, 5.0])

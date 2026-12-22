@@ -830,11 +830,20 @@ def _build(model: Model, plan: dict[int, np.ndarray]) -> Recentring:
         new._parameters.append(p)
         new._names.add(p.name)
 
+    from discopt.validation.exact import RowSource
+
+    flat_shift = np.concatenate(
+        [
+            np.zeros(int(v.size)) if (c := shifts_by_id.get(id(v))) is None else np.ravel(c)
+            for v in model._variables
+        ]
+    )
     rw = _Rewriter(var_map, shifts_by_id)
     for con in model._constraints:
-        new._constraints.append(
-            Constraint(body=rw(con.body), sense=con.sense, rhs=0.0, name=con.name)
-        )
+        row = Constraint(body=rw(con.body), sense=con.sense, rhs=0.0, name=con.name)
+        # The folded constants are rounded: exact judgements read the declared row.
+        row._row_source = RowSource(model, con.body, flat_shift, row.body)  # type: ignore[attr-defined]
+        new._constraints.append(row)
     from discopt.export._common import block_columns
     from discopt.modeling.core import VarBlock
 

@@ -12,6 +12,38 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **GBD bounds carry their rounding (#2798).** Generalized Benders built its optimality
+  cuts and objective floor in plain doubles, so terms that cancel in the Lagrangian could
+  lift the reported `bound` above the optimum. The cuts are now formed in exact arithmetic
+  and lowered by the evaluator's error, and the bound is withheld when that error has no
+  finite limit.
+- **Large cancelling terms no longer certify a wrong optimum (#2788).** On a row whose
+  1e8-sized terms cancel to about 3, rounding was enough to force a free binary to 0, and
+  the solve certified 1 where the maximum is 2. Outer approximation now keeps every
+  affine row (`dm.sum`, array-valued constraints) exactly as written, and relaxes the
+  other tangents by their rounding error. The NLP-BB root stage charges the same error in
+  bound propagation and in its c-MIR, cover and Gomory cuts, and publishes the root LP's
+  safe dual bound instead of its primal objective. The Rust MILP presolve folds fixed
+  columns into a row without accumulating rounding, and the Rust Gomory separator relaxes
+  or drops a cut its arithmetic cannot support; both also affected plain MILPs on the
+  native engine.
+- **A nonconvex row with small coefficients is no longer called convex.** The
+  two-variable quadratic-over-affine recognizer compared a discriminant cubic in the
+  row's coefficients with `-1e-10`, so `1e-4*(x**2+x-1) <= 1e-4*(x+1)*y` passed as
+  convex and the convex route certified -1.0 on a model with a feasible point at -1.15.
+  The test is now exact rational arithmetic, and it reads the row's right-hand side.
+  The perspective-product recognizer likewise accepted a square's weight down to
+  `-1e-10`; it now needs a positive one.
+- **The exact row check of #2773 covers array rows and function calls.** It only judged
+  scalar rational rows, so the issue's own models still certified a false optimum with
+  `x` of shape `(2,)`, or with `sqrt(x)`, `sin(x)`, `expm1(x)` or `log(1 - x)`. Rows of
+  array bodies are now judged one by one and function calls through outward-rounded
+  enclosures, in the verifier and in the infeasibility proofs. In a model solved in shifted
+  coordinates (a variable with a large offset), the row judged is the declared one, not
+  its copy with a rounded constant, which withheld some valid certificates.
+- **A HiGHS "optimal" point holding NaN is treated as an engine error.** The nonconvex
+  pump fixed a binary at such a value and `Model.solve` raised
+  `ValueError: ... contains NaN`; it now falls back to the Rust engine.
 - **Recentring folds constants exactly (#2740).** A model with a variable far from the
   origin was rebuilt with constants rounded in binary64, which near `2**28` could move a
   row past its feasible point and certify `infeasible`. Folded numbers are now exact and
@@ -25,6 +57,18 @@ The release procedure that produces these entries is documented in
   coefficients.** HiGHS labels some feasible models of this kind infeasible (for example
   `2 x + (4 + 2**-30) y = 8192 + 2**-19`, exact at `(0, 2048)`), with presolve on and
   off. The label is now declined and, by default, the Rust engine solves the model.
+- **FBBT no longer treats an overflowing lower end as infinity.** `exp(y)` for `y` in
+  `[1000, 1001]` was enclosed as `[inf, inf]`, so `x / exp(y) <= 0.1` fixed `x = 0` and
+  the solve certified a wrong optimum. The lower end is now the largest double. A model
+  with `x / y**200` also raised `OverflowError` instead of solving.
+- **Native MILP presolve: two more wrong cuts after a coefficient cancels (#2756).**
+  Fourier-Motzkin read a row with two infinite sides as a real cut, which the equation
+  fix above had made easier to reach. And a substitution that leaves a coefficient made
+  mostly of rounding is now refused, in the doubleton rule when the kept column is
+  unbounded and in the aggregator always.
+- **The HiGHS infeasibility guard also covers inequalities**, so a near-integral equation
+  written as two inequalities is caught, and rows where substituting a two-column
+  equation nearly cancels a coefficient.
 - **A symbolic `discopt.np.expm1` keeps its digits near zero (#2780).** It was built as
   `exp(x) - 1`, which rounds `exp(x)` near 1 before subtracting, so a row that rescales
   the difference could accept an infeasible point and certify it. `expm1` is now an

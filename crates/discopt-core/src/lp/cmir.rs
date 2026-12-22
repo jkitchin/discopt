@@ -1789,6 +1789,7 @@ mod tests {
             max_stall_nodes: 0,
             max_leaves: 0,
             max_improving_sols: 0,
+            incumbent_pool: 0,
             max_work: None,
             max_nodes: 200_000,
             max_open_nodes: None,

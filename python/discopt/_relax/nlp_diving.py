@@ -402,7 +402,12 @@ def nlp_diving(
     with no solution. Stops at ``deadline`` (absolute ``perf_counter``).
     """
     from discopt._relax import primal_heuristics as ph
-    from discopt._relax.undercover import _BoxPropagator, compute_cover, cover_requirements
+    from discopt._relax.undercover import (
+        CoverTimeLimit,
+        _BoxPropagator,
+        compute_cover,
+        cover_requirements,
+    )
     from discopt.solvers.nlp_ipopt import _infer_constraint_bounds
     from discopt.validation.feasibility import model_integer_mask
 
@@ -444,9 +449,15 @@ def nlp_diving(
         if clauses:
             cost = np.where(lb0 == ub0, 0.0, 1.0)
             t = left()
-            cov = compute_cover(
-                clauses, n, free_cost=cost, time_limit=max(1e-3, t) if math.isfinite(t) else None
-            )
+            try:
+                cov = compute_cover(
+                    clauses,
+                    n,
+                    free_cost=cost,
+                    time_limit=max(1e-3, t) if math.isfinite(t) else None,
+                )
+            except CoverTimeLimit:
+                cov = None  # the cover only orders the dive; it dives without one
             if cov is not None:
                 in_cover = np.zeros(n, dtype=bool)
                 in_cover[list(cov.columns)] = True

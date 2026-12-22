@@ -12,7 +12,11 @@ Measured (census, in-repo corpus + MIPLIB population, 8 s, feral): the warm entr
 180 of 580 bounds refusals; with the flag the clean-up rescued 117 solves instead of
 51. ``ex14_1_7`` (MINLPLib optimum 0) is the probe here: under a 5-node deterministic
 budget its warm entry refuses about 20 times, and the clean-up rescues 4 of them
-without the flag and 15 with it. The flag is read once per process, so each arm runs in
+without the flag and 15 with it. Those refusals come from the kernel's
+incumbent-cutoff OBBT, which #2649 skips when the seed already closes the gap, as it
+does here (0 warm refusals in both arms, #2787), so the probe keeps that pass running
+with ``DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE=0``: measured 2026-12-22, 14 refusals and 1
+rescue without the flag, 11 and 10 with it. The flag is read once per process, so each arm runs in
 a subprocess; the profiler counters prove the warm entry refused (CLAUDE.md section 6).
 """
 
@@ -55,6 +59,7 @@ def _run(flag: str) -> dict:
         DISCOPT_LP_ENGINE="rust",
         DISCOPT_PROFILE="1",
         DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE=flag,
+        DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE="0",  # see the module docstring
     )
     env.pop("DISCOPT_LP_PRIMAL_DUAL_CLEANUP", None)
     cp = subprocess.run(
