@@ -194,7 +194,7 @@ Re-derive the order when it matters; it moves. Grep the functions named here.
   - `_declare_route` sets it, and `_stamp_layer_timing` fills it only if nothing else did.
   - Its prefix points at the arm: `native-spatial:`, `spatial-bb:`, `nlp-bb:`, `convex-nlp:`,
     `local-nlp:`, `convex-qp:`, `miqp-bb:`, `native-lp:`, `native-milp:`, `milp-tree:`,
-    `amp:`, `gdpopt-loa:`, `benders:`, `lagrangian:`, `dantzig-wolfe:`, `scip:`, `gp-minlp:`, the HiGHS and
+    `amp:`, `gdpopt-loa:`, `benders:`, `lagrangian:`, `dantzig_wolfe:`, `scip:`, `gp-minlp:`, the HiGHS and
     POUNCE routes, and the convex kernel's `_ROUTE`.
   - Grep the prefix to land on the arm.
 - **`gap_certified`** on the spatial path starts `True`. It is cleared at every taint site

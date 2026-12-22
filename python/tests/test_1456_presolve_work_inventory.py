@@ -332,6 +332,7 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt._relax.convexity.signomial_global", "solve_signomial_global", "terminal", ""),
     ("discopt._relax.lp_spatial_bb", "solve_lp_spatial_bb", "terminal", ""),
     ("discopt.decomposition.benders", "solve_benders", "terminal", ""),
+    ("discopt.decomposition.dantzig_wolfe", "solve_dantzig_wolfe", "terminal", ""),
     ("discopt.decomposition.lagrangian", "solve_lagrangian", "terminal", ""),
     ("discopt.gp", "solve_gp", "terminal", ""),
     ("discopt.gp", "solve_gp_minlp", "terminal", ""),

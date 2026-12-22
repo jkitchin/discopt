@@ -114,3 +114,19 @@ def test_the_route_needs_neither_jax_nor_highs():
         [sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120
     )
     assert out.returncode == 0 and out.stdout.startswith("ok"), out.stderr[-2000:]
+
+
+def test_auto_does_not_pick_lagrangian_for_a_nonlinear_model():
+    """It raised NotImplementedError: that route takes linear models only."""
+    m = dm.Model("nonlinear blocks")
+    x = [m.binary(f"x{k}", shape=(2,)) for k in range(3)]
+    y = [m.continuous(f"y{k}", lb=0, ub=2) for k in range(3)]
+    for k in range(3):
+        m.subject_to(y[k] ** 2 <= x[k][0] + 2 * x[k][1])
+        m.subject_to(x[k][0] + x[k][1] <= 1)
+    m.subject_to(sum(x[k][0] + x[k][1] for k in range(3)) <= 2)
+    m.maximize(sum(y[k] - 0.1 * x[k][1] for k in range(3)))
+    assert m.analyze_decomposition().structure().coupling_constraints
+    assert "lagrangian" not in [c.method.value for c in m.analyze_decomposition().candidates()]
+    res = m.solve(decomposition="auto", time_limit=60)
+    assert res.status in ("optimal", "feasible", "iteration_limit")

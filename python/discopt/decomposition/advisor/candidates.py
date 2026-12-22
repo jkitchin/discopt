@@ -186,7 +186,9 @@ class CouplingGenerator:
     name = "coupling"
 
     def applicable(self, report: StructureReport) -> bool:
-        return bool(report.coupling_constraints)
+        # The Lagrangian route takes linear models only: proposing it for another one made
+        # solve(decomposition="auto") raise.
+        return bool(report.coupling_constraints) and not report.model_is_nonlinear
 
     def generate(self, model, report: StructureReport) -> list[Candidate]:
         structure = detect_decomposition(model)
