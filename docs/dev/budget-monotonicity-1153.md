@@ -883,6 +883,12 @@ instance certified less often ON. `launch` at 5 s sits on the wall in both arms 
 1/4, ON 2/4). One row is unsettled: `hda` at 30 s lands on -5019.8 or on -4513.1 in both
 arms, the worse value in 2 of 6 OFF runs and 4 of 6 ON runs.
 
+**After merging main (#2770 changed the heuristics-first phase).** A short interleaved
+recheck, one solve at a time: `heatexch_gen2` is 1032993 in both arms at 5 s (2 reps),
+better ON in 3 of 3 at 10 s (750019, 750019, 803344 against 1032993) and in 2 of 2 at
+20 s (652339 against 699070 and 750019). `heatexch_spec3` at 10 s improves in 1 of 3, not
+3 of 3 as in the table. The full panel was not repeated on the merged tree.
+
 **The gate on a slower machine.** `heatexch_gen2` pinned to two cores shared with a busy
 loop, three interleaved ladders at 5/10/20 s: ON is monotone 3/3 and ends at the best
 known 635839 each time; OFF ends at 699070. OFF inverted in 1 of 3 ladders of an earlier
