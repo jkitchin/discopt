@@ -27632,9 +27632,10 @@ A 30 s solve of `cold13_95`, by the clock: the dive starts at 3.1 s, after the e
 (1.7 s without a point here); its point is in at about 20.2 s; the phase runs beside it to its
 own end at 21.0 s; the solve ends at 25.9 s. So the dive's window (3.1 to 25.5 s) can grow at
 both ends without a faster dive: start it before the early primal, and find what the 5 s
-after the point are spent on. Both were tried in 203, without a clear gain.
+after the point are spent on. Both were tried in 203: the later end is
+kept, the earlier start is not.
 
-## 203. #2676: a wider window for the dive - tried, not kept (2026-12-22)
+## 203. #2676: a later end for the dive's window on feasibility problems (2026-12-22)
 
 202.5 left the dive's window (3.1 to 25.5 s of a 30 s solve) as the next lever. Profiled on
 `cold13_95`: before the dive start, the early primal pass (1.7 s) and the convexity check;
@@ -27642,28 +27643,62 @@ after its point, `repair_point`, 2.8 s in 8 LSQR solves that each run to about t
 iteration cap, on a point already within 5e-9 of its rows. The repair stops at the solve's
 deadline and the verified point is then published unrepaired, so the dive can use that time.
 
-**Tried** (commit `1ebc889`, reverted): on a model with a constant objective, where the first
-verified point ends the solve, start the dive before the early pass and the convexity check,
-and end its window at 0.95 of the limit instead of 0.85. That is 22.1 -> 26.8 s of dive, all
-of it tree search (OBBT takes its two rounds, 5-6 s, either way); on `warm31_95` 369 -> 475
-nodes, no integer assignment reached in either.
+**Kept**: on a model with a constant objective, where the first verified point ends the
+solve, the dive beside the phase may run to 0.95 of the limit instead of 0.85
+(`DISCOPT_LP_DIVE_FEASIBILITY_WINDOW`, default ON, `=0` opts out).
 
-**Panel**: MINLPLib has 22 instances with a constant objective and integer columns, all
-gastrans; all were run, plus the small `gastrans`. `time_limit=30`, arms interleaved with
-alternating order, one solve at a time on 4 cores. Solves with a point:
+**Not kept**: also starting the dive before the early pass and the convexity check
+(`1ebc889`).
 
-| engine, instances | 0.85 window | wider window |
+Population: MINLPLib has 22 instances with a constant objective and integer columns, all
+gastrans; all were run, plus the small `gastrans`. No in-repo corpus instance is affected
+(`st_e06` has a constant objective and no integer column). `time_limit=30`, one solve at a
+time on 4 cores; every point below passes `verify_point`.
+
+### 203.1 Both ends, by solved count: inconclusive
+
+Arms interleaved, both ends widened against neither:
+
+| engine, instances | old window | both ends |
 |---|---|---|
 | Rust (`highspy` blocked), all 23 | 11 | 12 |
 | HiGHS, all 23 | 9 | 10 |
 | Rust, 12 of them, 2 more repetitions | 13/24 | 15/24 |
 | total | 33/70 | 37/70 |
 
-Every point passes `verify_point`. Of the 70 pairs 62 agree, 6 favour the wider window and 2
-the old one (HiGHS `warm31_95`, Rust `mild11_95`); a two-sided sign test gives p = 0.29. That
-is not measurably helpful, and it is neither a port nor a prerequisite, so section 5's bar for
-a default is not met. The panel would not resolve a true gain of this size (4 in 70) either.
+Of the 70 pairs 6 favour the wider window and 2 the old one (two-sided sign test p = 0.29).
+The change was reverted on this, then tested again by a less noisy measure: when the dive
+finds its point, against when the old window would have stopped it. The criterion, set
+before the run, was at least 3 of the 23.
 
-What the pairs do show: `cool12_95`, `cool14`, `mild10` and `warm31_95` have no point in any
-of their 6 Rust solves here. 20% more search does not reach them, so the lever for those is
-which nodes the dive visits, not how long it runs.
+### 203.2 The early start slows the dive
+
+With both ends widened 7 of the dive's 10 points were late, but the old window had solved
+most of those instances in 203.1. A control on those 7 (2 repetitions, interleaved) found 11
+of 14 against 10. Over the 9 pairs where both arms found a point, the dive started early
+needed 1.3 s more dive time on average (-0.5 to 2.4): it shares the cores with the early
+primal pass. That is most of its 2 s head start, and it made points late that would not have
+been. So the 7 is not evidence, and the early start was dropped.
+
+### 203.3 The later end alone
+
+Up to the old cutoff the dive is started and run as before, so a point after 25.5 s is one
+the old window did not have.
+
+- **Rust**: points on 14 of 23, 6 of them late, at 25.5 (`warm15_95`), 25.7 (`cool12`), 26.0
+  (`mild11_95`), 26.1 (`warm31`) and 26.9 s (`freezing30`, `cool14_95`). The first two are
+  within 0.2 s of the cutoff; the other four meet the criterion without them.
+- **HiGHS**: points on 8 of 23, none late. Neutral there.
+
+One pass each. The machine was slower than in 203.1 (a restart in between; `cold13` 27.0 s
+against 25.2), and a faster one has fewer points left to find after the old cutoff.
+
+What it costs is time to prove a feasibility problem infeasible after the dive. None of the
+23 was proven infeasible in any run of either arm, so that cost is not measured.
+
+### 203.4 What is left
+
+Nine instances had no point in any Rust solve of this section (4 to 8 each), whatever the
+window: `cold17_95`, `cool12_95`, `cool14`, `freezing27`, `freezing27_95`, `freezing30_95`,
+`mild10`, `mild10_95` and `warm31_95` (MINLPLib lists no point for the two `freezing27`
+either). More time does not reach them, so the lever for those is which nodes the dive visits.
