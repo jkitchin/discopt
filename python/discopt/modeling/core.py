@@ -12657,6 +12657,40 @@ class Model:
 
                 if _fb_classify(self) not in (_FBClass.LP, _FBClass.QP, _FBClass.MILP):
                     _fbbt_refuted = _declared_box_fbbt_refutes(self, time_limit)
+        # #2676: on a feasibility problem (constant objective) the LP dive starts here,
+        # before the early primal pass and the convexity check, under the conditions of
+        # the heuristics-first phase it runs beside. A point of the early pass, or a
+        # convexity proof, cancels it.
+        _early_dive = None
+        if (
+            _constant_objective_entry is not None
+            and not _fbbt_refuted
+            and not skip_convex_check
+            and _x0_flat is None
+            and _warm_start_state is None
+            and solver in (None, "bb")
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and cut_callback is None
+            and not kwargs.get("decomposition")
+            and not (deterministic or _deterministic_active())
+        ):
+            from discopt._relax.problem_classifier import ProblemClass as _EDClass
+            from discopt._relax.problem_classifier import classify_problem as _ed_classify
+            from discopt.solver import (
+                _heur_first_enabled,
+                _lp_dive_feasibility_window,
+                _start_concurrent_lp_dive,
+            )
+
+            if (
+                _heur_first_enabled()
+                and _lp_dive_feasibility_window(self)
+                and _ed_classify(self) not in (_EDClass.LP, _EDClass.QP, _EDClass.MILP)
+            ):
+                _early_dive = _start_concurrent_lp_dive(
+                    self, time_limit, _t_solve0, process_only=True
+                )
         _early_seed = None
         if (
             not _fbbt_refuted
@@ -12726,12 +12760,19 @@ class Model:
                 # its sub-NLP reaches the same recursive walkers (FBBT, nonlinear bound
                 # tightening), so a model with a deep expression gets the same headroom
                 # here (pedigree_ex1058 raised ``RecursionError`` in ``_poly_expand``).
-                if _ep_d <= _DEEP_SOLVE_DEPTH_GATE:
-                    _early_seed = _ep_call()
-                else:
-                    _early_seed = _run_with_deep_recursion(
-                        _ep_call, depth_need=min(4000 + 8 * _ep_d, 1_000_000)
-                    )
+                try:
+                    if _ep_d <= _DEEP_SOLVE_DEPTH_GATE:
+                        _early_seed = _ep_call()
+                    else:
+                        _early_seed = _run_with_deep_recursion(
+                            _ep_call, depth_need=min(4000 + 8 * _ep_d, 1_000_000)
+                        )
+                except BaseException:
+                    if _early_dive is not None:
+                        _early_dive.cancel()
+                    raise
+        if _early_dive is not None and _early_seed is not None:
+            _early_dive.cancel()
 
         # #2469: the trivial points (zero, lower bounds, upper bounds), verified now,
         # before the solve's setup can spend the budget. #2436 tries them only at the
@@ -12813,14 +12854,23 @@ class Model:
                         # skips the LP dive too, asked before the dive starts: the
                         # solve used to wait for a dive on such a model until its
                         # deadline (7.4 s of 30 s on ball_mk4_10).
-                        _hf_convex = _heur_first_convex_skips_dive(self, time_limit, _t_solve0)
+                        try:
+                            _hf_convex = _heur_first_convex_skips_dive(self, time_limit, _t_solve0)
+                        except BaseException:
+                            if _early_dive is not None:
+                                _early_dive.cancel()
+                            raise
+                        if _hf_convex and _early_dive is not None:
+                            _early_dive.cancel()
                         if not _hf_convex:
                             # #2595: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``,
                             # default ON) starts beside the phase, on a clone, when
                             # it runs at all (``DISCOPT_LP_DIVE_CONCURRENT``); its
                             # point is used exactly as the phase's would be, and
                             # only when the phase found none.
-                            _dive = _start_concurrent_lp_dive(self, time_limit, _t_solve0)
+                            _dive = _early_dive or _start_concurrent_lp_dive(
+                                self, time_limit, _t_solve0
+                            )
                             _hf_slot_end = _heur_first_slot_end(
                                 time_limit, _time.perf_counter(), _t_solve0
                             )
