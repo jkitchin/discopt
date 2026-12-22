@@ -11,8 +11,10 @@ verified on the declared model either way.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import time
@@ -314,3 +316,28 @@ def test_concurrent_dive_declines_without_threads(monkeypatch):
     monkeypatch.setattr(LD.threading.Thread, "start", refuse)
     monkeypatch.setenv("DISCOPT_LP_DIVE_PROCESS", "0")
     assert solver._start_concurrent_lp_dive(_model(), 20.0, time.perf_counter()) is None
+
+
+def test_persistent_lp_is_used_only_by_the_dive():
+    """``PersistentLp``'s ``infeasible`` skips the exact Farkas check, so it may steer a
+    heuristic but never fathom a node or certify a model. A new user must take its
+    verdicts from another entry, or give this one a certificate first."""
+    pkg = pathlib.Path(LD.__file__).resolve().parent
+    files = [p for p in pkg.rglob("*.py") if "__pycache__" not in p.parts]
+    users = set()
+    for path in files:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = [getattr(node, "id", None), getattr(node, "attr", None)]
+            if isinstance(node, ast.ImportFrom):
+                names += [a.name for a in node.names]
+            if isinstance(node, ast.Constant):  # getattr(_rust, "PersistentLp")
+                names.append(node.value)
+            if any(isinstance(n, str) and n == "PersistentLp" for n in names):
+                users.add(path.relative_to(pkg).as_posix())
+    assert len(files) > 100
+    assert users == {"_lp_dive.py"}, users
+    crates = pkg.parents[1] / "crates"
+    rs = [p for p in crates.rglob("*.rs") if "target" not in p.parts]
+    if rs:  # a source checkout
+        users = {p.name for p in rs if "PersistentLp" in p.read_text(encoding="utf-8")}
+        assert users == {"persistent.rs", "mod.rs", "persistent_lp.rs", "lib.rs", "lp_bindings.rs"}

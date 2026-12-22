@@ -27275,6 +27275,16 @@ on the machine's state and support no claim about either engine.
 
 Neutrality panel of 201.3 repeated on this build: 47 of 47 identical.
 
+**In-repo corpus without `highspy`** (review of #2789): all 74 `minlplib_nl` instances,
+`Model.solve(time_limit=20)` with `highspy` blocked, the dive declining (the old behaviour,
+`DISCOPT_LP_DIVE_ENGINE=highs`) against the new default, both arms of an instance side by
+side. 0 incorrect in 280 checks against the `minlplib.solu` references (bchoco06/07/08 have
+none), all 142 incumbents pass `verify_point`. Certified 58 and 58, none lost or gained, node
+counts identical on all 58; points 71 and 71; total wall 442 and 441 s. The only differences
+are uncertified incumbents at the time limit: heatexch_gen3 1201926 -> 1210064 and tspn10
+225.13 -> 225.47. So the new default does no harm here, and no gain either: its gain is on
+the gastrans class.
+
 ### 201.5 What is left
 
 Without `highspy` the class is no longer lost, and the LPs now cost about what HiGHS's do. The
