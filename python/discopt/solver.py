@@ -20083,7 +20083,7 @@ def _start_concurrent_lp_dive(
     finite limit leaves it over a second; else ``None`` (the caller then runs
     :func:`_lp_dive_point` after the phase, which re-checks the same gates). A model
     deep enough for the phase's deep-recursion thread runs the dive after the phase
-    too: a plain thread has the default stack."""
+    too: a plain thread has the default stack. So does an interpreter without threads."""
     from discopt._lp_dive import check_dive_flags
     from discopt._relax.factorable_reform import _max_expr_node_count
     from discopt.solver_tuning import current as _current_tuning
@@ -20095,6 +20095,8 @@ def _start_concurrent_lp_dive(
         return None
     if _max_expr_node_count(model) > _DEEP_SOLVE_DEPTH_GATE:
         return None
+    if not _os_threads_available():
+        return None  # Pyodide: starting the dive raised "can't start new thread" (#2676)
     # A role-2 carve (#1153): saturated, so a larger time limit goes to the search.
     window = _role2_saturate(_LP_DIVE_CONCURRENT_END * float(time_limit), _LP_DIVE_CONCURRENT_END)
     budget = float(t_solve0) + window - time.perf_counter()

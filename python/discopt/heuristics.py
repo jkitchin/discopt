@@ -971,8 +971,8 @@ def lp_dive(
     from discopt._optional_highs import highs_available
     from discopt._relax.primal_heuristics import _is_nlp_feasible
 
-    # #2676: ``DISCOPT_LP_DIVE_ENGINE=rust`` solves the dive's LPs on the Rust
-    # simplex (an opt-in: ``_lp_dive.lp_engine`` records why it is not the default).
+    # #2676: without ``highspy`` the dive runs on the Rust simplex unless HiGHS was asked
+    # for by name.
     if _lp_dive.lp_engine() == "highs" and not highs_available():
         return run.declined(
             "highspy is not installed (DISCOPT_LP_DIVE_ENGINE=rust runs the dive on the "

@@ -27151,3 +27151,159 @@ Open cost, for a follow-up: heatexch_gen3 (200.4). The resumed pump heads the se
 and takes 5.4 s before `oa_rounding`, which needs about 3 s. Two ways to cut it: give the
 rerun a deadline of its own (a fraction of the second pass, not its whole cap), or schedule
 it after a heuristic whose expected time is short.
+
+## 201. #2676: the LP dive on the Rust simplex, without `highspy` (2026-12-22)
+
+**The issue.** The gastrans heuristics-first points were found only with `highspy`
+installed: the LP dive declined without it, and its opt-in Rust engine
+(`DISCOPT_LP_DIVE_ENGINE=rust`) had found 0 points in 9 runs. The recorded explanation was
+fractional vertices and the node cap. All measurements here: a 4-core container, `aa4a530`
+plus this change.
+
+### 201.1 Entry experiment: why the Rust dive failed
+
+On the gastrans582 root node LP (15311 x 5243 in standard form, 562 OBBT columns), 160 OBBT
+probes per instance, HiGHS and the stateless Rust binding interleaved on the same costs. All
+objectives agree. Median per probe: HiGHS 34-36 ms, Rust 67-73 ms; the Rust solve has
+27-44 ms of cost that does not depend on the pivot count. Three causes, none of them vertex
+choice:
+
+1. **Two factorizations per probe.** Each call copied and equilibrated the matrix, factorized
+   for the dual (which refuses a basis the new cost made dual infeasible) and again for the
+   primal.
+2. **No LP presolve in the Rust OBBT round.** HiGHS's round had it.
+3. **A cold two-phase primal behind a singular warm start.** A child node's envelope
+   coefficients can make the parent's basis singular. The warm entry then ran over 2,000
+   phase-1 pivots, to the 2 s node cap, on LPs the cold dual decides in 0.03-0.2 s. 11 of 130
+   warm node solves took 2-5 s. In one replayed LP the time went to the exact Farkas basis
+   solve instead: 5.8 s under a 1 s limit, since it does not poll the deadline (not fixed
+   here for other callers; the dive skips that rung).
+
+### 201.2 Change
+
+`discopt_core::lp::simplex::PersistentLp` keeps the equilibrated matrix, the primal simplex,
+its basis and its factorization between objectives. What the kept state cannot decide goes to
+the warm dual, then the cold dual; when phase 2 itself broke down from the basis, straight to
+the cold dual (one such probe: 0.28 s against 4.0 s). The dive's node LPs use the same route.
+Both engines share one OBBT loop and the LP presolve. A Rust OBBT probe is capped at 2 s, as
+node LPs are: about one in 700 is numerically hard for this engine (2-10 s).
+
+Without `highspy` the dive now runs on this engine instead of declining. HiGHS stays the
+default where it is installed. An interpreter without threads (Pyodide, which has no
+`highspy` either) runs the OBBT shares one after the other, and no longer raises "can't start
+new thread" when the concurrent dive starts.
+
+### 201.3 Measurements
+
+- 160 OBBT probes, unreduced LP: median 27-31 ms against HiGHS's 30-31 ms, mean 47 against
+  33-34 ms (heavier tail); 0 objective mismatches in 320. The cost left is 0.53-0.56 ms per
+  pivot. On the presolved LP inside a dive the median is 4 ms.
+- The 11 captured node LPs that took 2-5 s: 0.04-0.17 s, all decided.
+- Dive alone, 45 s, 2 threads, both engines side by side, before the last two fixes of 201.2:
+  Rust 4 of 6 gastrans582 instances, HiGHS 4 of 6 (different ones). It was 0 of 9.
+- `Model.solve(time_limit=30)`, one solve at a time, every point re-verified with
+  `verify_point`, repetition 1 + repetition 2:
+
+| instance | Rust, no `highspy` | HiGHS installed |
+|---|---|---|
+| gastrans582_warm15 | 1 + 1 | 1 + 0 |
+| gastrans582_cold13_95 | 0 + 1 | 1 + 1 |
+| gastrans582_warm15_95 | 0 + 0 | 0 + 1 |
+| gastrans582_cool12 | 0 + 0 | 0 + 0 |
+| gastrans582_mild11 | 0 + 0 | 1 + 1 |
+| gastrans582_warm31_95 | 0 + 0 | 0 + 0 |
+| gastrans135 | 1 + 1 | 0 + 1 |
+| total | **5/14** | 7/14 |
+
+  With the dive declining (the old behaviour without `highspy`): 0/7 in one repetition. The
+  points arrive at 25-30 s of the 30 on this machine in both columns, so a single cell is
+  near the time limit's edge and only the totals say much.
+- Existing solves are unchanged: 48 smallest in-repo instances, `deterministic=True`,
+  `DISCOPT_LP_ENGINE=rust`, base build against this one: status, objective, bound and node
+  count identical on 47 of 47 compared (45 certified; one ran into the time limit and is
+  also identical).
+
+### 201.4 Pivot cost and drifted optima
+
+**Where the time was.** On two captured presolved OBBT LPs (about 10,000 x 3,000), 80 costs
+each, the kept solver took 388 and 422 us per pivot. The BTRAN of the pivot row was solved
+twice per pivot (once to verify the pivot, once for the reduced costs), both it and the FTRAN
+ran dense, and the ratio test and update looped over all rows. The larger cost was elsewhere:
+5-6 of 80 solves left the kept path and took 6.2 and 6.5 s in total, against 3.1 and 3.8 s
+for all the others, because one in 80 ran to its 5 s limit. Nearly all of these had reached
+an optimum whose basic values had drifted past a bound, which the audit refuses; the ended
+basis was then thrown away for a cold solve.
+
+**Change.** A kept solver solves its pivot FTRAN and BTRAN hyper-sparse and the pivot row
+once. Every primal loop now visits only the entering column's nonzeros and leaves fixed
+columns out of the sweep, which is bit-identical. A drifted optimum still has optimal prices,
+so the dual simplex repairs it from the ended basis.
+
+| per 80 solves | mild11 before | after | HiGHS | warm31_95 before | after | HiGHS |
+|---|---|---|---|---|---|---|
+| us per kept pivot | 388 | 179-229 | | 422 | 158-218 | |
+| kept solves, s | 3.13 | 1.29-1.65 | | 3.82 | 1.59-2.20 | |
+| other solves, s | 6.22 | 0.82-0.98 | | 6.48 | 0.18-0.24 | |
+| total, s | 9.35 | 2.1-2.6 | 1.9-2.4 | 10.30 | 1.8-2.4 | 1.65-2.3 |
+
+(Ranges: the same run before and after a restart of the container.) So on these LPs the
+engine is within about 10% of HiGHS. One solve in 400 (four more cost sequences) still hits a
+5 s limit.
+
+**Disagreements.** 11 of those 400 differ from default-tolerance HiGHS. The build before this
+change disagrees on the same columns with the same objectives, apart from one limit case each.
+Against HiGHS at 1e-10 tolerances: the `unbounded` verdict and 6 objectives are the Rust
+engine's, and on 3 ill-conditioned LPs the Rust point (feasible to 3e-7) is slightly below
+both HiGHS values, up to 0.06, which only loosens an OBBT bound.
+
+**Whole solves** (`Model.solve`, 30 s, two repetitions, points re-verified; the first
+repetition started while an earlier job's load was draining):
+
+| instance | Rust, no `highspy` | HiGHS installed |
+|---|---|---|
+| gastrans582_warm15 | 2/2 | 2/2 |
+| gastrans582_cold13_95 | 0/2 | 1/2 |
+| gastrans582_warm15_95 | 0/2 | 2/2 |
+| gastrans582_cool12 | 2/2 | 0/2 |
+| gastrans582_mild11 | 2/2 | 2/2 |
+| gastrans582_warm31_95 | 0/2 | 1/2 |
+| total | **6/12** (3/12 in 201.3) | 8/12 (6/12 in 201.3) |
+
+gastrans135 is left out: it was 0/4 in both columns, and the build of 201.3, which had found
+it 2/2, found it 0/3 when re-run beside this one after the restart. Its cells in 201.3 depend
+on the machine's state and support no claim about either engine.
+
+Neutrality panel of 201.3 repeated on this build: 47 of 47 identical.
+
+**In-repo corpus without `highspy`** (review of #2789): all 74 `minlplib_nl` instances,
+`Model.solve(time_limit=20)` with `highspy` blocked, the dive declining (the old behaviour,
+`DISCOPT_LP_DIVE_ENGINE=highs`) against the new default, both arms of an instance side by
+side. 0 incorrect in 280 checks against the `minlplib.solu` references (bchoco06/07/08 have
+none), all 142 incumbents pass `verify_point`. Certified 58 and 58, none lost or gained, node
+counts identical on all 58; points 71 and 71; total wall 442 and 441 s. The only differences
+are uncertified incumbents at the time limit: heatexch_gen3 1201926 -> 1210064 and tspn10
+225.13 -> 225.47. So the new default does no harm here, and no gain either: its gain is on
+the gastrans class.
+
+### 201.5 The exact Farkas check stops at the deadline
+
+The rational rung behind an `infeasible` verdict polled no deadline. On the 11 captured
+gastrans582 node LPs, each by three routes of `solve_lp_warm_csc_py` with a 1 s limit, 4 of 33
+solves took 4.4-5.1 s, in one exact basis solve each (5.8 s in an earlier profile). The
+solve's deadline is now passed to the check and polled before each rational row operation,
+back-substitution step and exact reduced cost: 33 of 33 end within 1.1 s, with the same
+status. A check cut by the clock refuses, which decides nothing, and is not counted by the
+refusal backoff (that is a property of the matrix). After such a refusal the primal skips its
+artificial drive-out, which polls no deadline either, and the dual takes its deadline exit.
+
+Without a deadline hit nothing changes: 47 of 47 of the 48 smallest in-repo instances
+identical (status, objective, bound, node count; deterministic, `DISCOPT_LP_ENGINE=rust`;
+the other one timed out), with 793 exact checks run in both builds and none cut. None of
+those 793 certified, so the certifying path rests on the unit tests.
+
+### 201.6 What is left
+
+Without `highspy` the class is no longer lost, and the LPs now cost about what HiGHS's do. The
+Rust engine is still two points behind in 12 solves, which is within what two repetitions of
+the same arm vary by (HiGHS: 6, then 8). HiGHS stays the default where installed until a
+larger panel separates them.

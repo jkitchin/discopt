@@ -575,6 +575,8 @@ counters!(
     FarkasExactSkipped,
     // #2225: exact checks skipped by the consecutive-refusal work limit.
     FarkasExactBackoff,
+    // #2676: exact checks given up because the solve's deadline passed.
+    FarkasExactDeadline,
     FarkasExactFloatCertified,
     FixCompleteDirect,
     FixCompleteWarm,
@@ -1040,8 +1042,8 @@ counters!(
     // reduced cost survived one dual-refinement step with margin over its measured
     // error, and so was admitted to the sub-tolerance ratio test.
     SubtolSuspectConfirmed,
-    // A fixed nonbasic column (`lb == ub`) whose reduced cost had an improving sign,
-    // left out of primal pricing (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); 0 with the flag off.
+    // Fixed columns (`lb == ub`) left out of primal pricing, once per primal loop
+    // (`DISCOPT_LP_PRIMAL_SKIP_FIXED`); 0 with the flag off.
     PrimalFixedNotPriced,
     // #1008 R1: the warm dual's unstable- (near-zero-) pivot exit, split by which
     // way it went. `Recoveries` counts in-place refactorize+recompute+re-select,

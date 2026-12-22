@@ -44,7 +44,7 @@ use pyo3::types::{PyDict, PyList};
 /// is an already-elapsed deadline, i.e. "my budget is spent, return immediately",
 /// which is exactly what a caller whose outer deadline has passed means. Mirrors the
 /// validation in `spatial_bindings.rs`.
-fn parse_deadline(time_limit_s: Option<f64>) -> PyResult<Option<std::time::Instant>> {
+pub(crate) fn parse_deadline(time_limit_s: Option<f64>) -> PyResult<Option<std::time::Instant>> {
     match time_limit_s {
         None => Ok(None),
         Some(seconds) if seconds == f64::INFINITY => Ok(None),
@@ -112,7 +112,7 @@ fn parse_budget_secs(time_limit_s: Option<f64>) -> PyResult<Option<f64>> {
 /// this refuses loudly rather than let an untranslated box reach the simplex and
 /// be read two ways. `±inf` is *not* rejected: it satisfies `>= INF` and fails
 /// `< INF`, so both readings agree it is open.
-fn check_box_not_nan(lb: &[f64], ub: &[f64]) -> PyResult<()> {
+pub(crate) fn check_box_not_nan(lb: &[f64], ub: &[f64]) -> PyResult<()> {
     for (name, v) in [("lb", lb), ("ub", ub)] {
         if let Some(j) = v.iter().position(|x| x.is_nan()) {
             return Err(PyValueError::new_err(format!(
@@ -478,7 +478,7 @@ pub fn solve_lp_py<'py>(
 /// slacks, which we make basic (the previous vertex stays a basis of the larger
 /// system, dual-feasible, so the dual simplex re-optimizes). Any inconsistency
 /// returns `None`, and the caller cold-starts — so this only affects speed.
-fn build_extended_basis(cs: &[i8], bv: &[i64], n: usize, m: usize) -> Option<Basis> {
+pub(crate) fn build_extended_basis(cs: &[i8], bv: &[i64], n: usize, m: usize) -> Option<Basis> {
     let n_old = cs.len();
     let m_old = bv.len();
     if n_old > n || m_old > m {
@@ -636,6 +636,62 @@ pub fn solve_lp_warm_py<'py>(
     ))
 }
 
+/// The simplex options of the warm LP entry points ([`solve_lp_warm_csc_py`] and
+/// `PersistentLp`).
+pub(crate) fn warm_lp_options(
+    tol: f64,
+    max_iter: usize,
+    deadline: Option<std::time::Instant>,
+    warm_flip_boxed: bool,
+) -> SimplexOptions {
+    SimplexOptions {
+        tol,
+        max_iter,
+        deadline,
+        // F2: warm dual-simplex stall guard on by default (size-derived cap →
+        // cold fallback on trip; bound-neutral). Cold-only entry points ignore it.
+        warm_stall_guard: true,
+        warm_stall_cap_override: None,
+        expel_zero_artificials: false,
+        subtol_repair: true,
+        // #928: this is the one entry point whose deadline-cut solves bank the
+        // dual loop's anytime floor (see `SimplexOptions::bank_deadline_duals`).
+        // Engaged exactly when the caller bounded this LP in time; the MILP
+        // driver's own deadline route keeps the default `false`, so the default
+        // B&B pivot path is untouched.
+        bank_deadline_duals: deadline.is_some(),
+        // #1008 R1: the near-zero-pivot recovery used to ride on the line above,
+        // so a caller who passed no `time_limit` lost it — measured on
+        // QPLIB_2170, that is the difference between `optimal 0` and no bound at
+        // all. It now has its own gate. `deadline.is_some()` keeps the deadline
+        // path bit-identical to what its own graduation panel judged. The env
+        // opt-in that extended it to deadline-free callers
+        // (`DISCOPT_LP_UNSTABLE_PIVOT_RECOVERY`) was retired by #2211 on its §5
+        // panel: cert-clean, 0 bounds recovered (performance-plan §18e).
+        recover_unstable_pivot: deadline.is_some(),
+        dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
+        perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
+        dual_dse: SimplexOptions::default().dual_dse,
+        dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
+        dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
+        dual_dse_carry: SimplexOptions::default().dual_dse_carry,
+        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
+        // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
+        // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
+        dual_stall_patience: SimplexOptions::default().dual_stall_patience,
+        dual_cost_perturb: SimplexOptions::default().dual_cost_perturb,
+        dual_noise_rows: SimplexOptions::default().dual_noise_rows,
+        dual_perturb_first: SimplexOptions::default().dual_perturb_first,
+        subtol_ladder: SimplexOptions::default().subtol_ladder,
+        cold_dual_start: false,
+        // #1935: see `SimplexOptions::warm_flip_boxed` (default off).
+        warm_flip_boxed,
+        dual_phase1: false,
+        dual_iter_limit_exit: false,
+        objective_bound: None,
+    }
+}
+
 /// Sparse-native counterpart of [`solve_lp_warm_py`]: the constraint matrix is
 /// passed as CSC (`col_ptr`/`row_idx`/`vals`, column-major) instead of a dense
 /// `m × n` array, so the ~0.3%-dense lifted relaxations are never materialized
@@ -705,52 +761,7 @@ pub fn solve_lp_warm_csc_py<'py>(
     let vals_v: Vec<f64> = vals.as_slice()?.to_vec();
     let sp = SparseCols::from_csc(col_ptr, row_idx, vals_v);
     let deadline = parse_deadline(time_limit_s)?;
-    let opts = SimplexOptions {
-        tol,
-        max_iter,
-        deadline,
-        // F2: warm dual-simplex stall guard on by default (size-derived cap →
-        // cold fallback on trip; bound-neutral). Cold-only entry points ignore it.
-        warm_stall_guard: true,
-        warm_stall_cap_override: None,
-        expel_zero_artificials: false,
-        subtol_repair: true,
-        // #928: this is the one entry point whose deadline-cut solves bank the
-        // dual loop's anytime floor (see `SimplexOptions::bank_deadline_duals`).
-        // Engaged exactly when the caller bounded this LP in time; the MILP
-        // driver's own deadline route keeps the default `false`, so the default
-        // B&B pivot path is untouched.
-        bank_deadline_duals: deadline.is_some(),
-        // #1008 R1: the near-zero-pivot recovery used to ride on the line above,
-        // so a caller who passed no `time_limit` lost it — measured on
-        // QPLIB_2170, that is the difference between `optimal 0` and no bound at
-        // all. It now has its own gate. `deadline.is_some()` keeps the deadline
-        // path bit-identical to what its own graduation panel judged. The env
-        // opt-in that extended it to deadline-free callers
-        // (`DISCOPT_LP_UNSTABLE_PIVOT_RECOVERY`) was retired by #2211 on its §5
-        // panel: cert-clean, 0 bounds recovered (performance-plan §18e).
-        recover_unstable_pivot: deadline.is_some(),
-        dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
-        perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
-        dual_dse: SimplexOptions::default().dual_dse,
-        dual_dse_devex_switch: SimplexOptions::default().dual_dse_devex_switch,
-        dual_dse_exact_start: SimplexOptions::default().dual_dse_exact_start,
-        dual_dse_carry: SimplexOptions::default().dual_dse_carry,
-        dual_refresh_at_refactor: SimplexOptions::default().dual_refresh_at_refactor,
-        // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
-        // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
-        dual_stall_patience: SimplexOptions::default().dual_stall_patience,
-        dual_cost_perturb: SimplexOptions::default().dual_cost_perturb,
-        dual_noise_rows: SimplexOptions::default().dual_noise_rows,
-        dual_perturb_first: SimplexOptions::default().dual_perturb_first,
-        subtol_ladder: SimplexOptions::default().subtol_ladder,
-        cold_dual_start: false,
-        // #1935: see `SimplexOptions::warm_flip_boxed` (default off).
-        warm_flip_boxed,
-        dual_phase1: false,
-        dual_iter_limit_exit: false,
-        objective_bound: None,
-    };
+    let opts = warm_lp_options(tol, max_iter, deadline, warm_flip_boxed);
     let start = match (start_col_status, start_basic_vars) {
         (Some(cs), Some(bv)) => build_extended_basis(cs.as_slice()?, bv.as_slice()?, n, m),
         _ => None,
