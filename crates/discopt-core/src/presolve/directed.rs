@@ -85,11 +85,37 @@ fn two_sum_err(a: f64, b: f64, s: f64) -> f64 {
     (a - (s - bb)) + (b - bb)
 }
 
+/// A round-to-nearest result that overflowed, as a lower end. `+inf` from finite operands
+/// stands for a finite number above `f64::MAX`, so the largest valid lower end is
+/// `f64::MAX`: `[exp(1000), exp(1001)]` as `[inf, inf]` made `x / exp(y)` the point 0,
+/// and the backward pass then fixed `x = 0`.
+#[inline]
+fn overflow_down(v: f64) -> f64 {
+    if v == f64::INFINITY {
+        f64::MAX
+    } else {
+        v
+    }
+}
+
+/// [`overflow_down`] for an upper end: `-inf` from finite operands becomes `-f64::MAX`.
+#[inline]
+fn overflow_up(v: f64) -> f64 {
+    if v == f64::NEG_INFINITY {
+        -f64::MAX
+    } else {
+        v
+    }
+}
+
 /// `a + b` rounded toward `-inf`.
 #[inline]
 pub fn add_down(a: f64, b: f64) -> f64 {
     let s = a + b;
     if !s.is_finite() {
+        if a.is_finite() && b.is_finite() {
+            return overflow_down(s);
+        }
         return s;
     }
     if two_sum_err(a, b, s) < 0.0 {
@@ -104,6 +130,9 @@ pub fn add_down(a: f64, b: f64) -> f64 {
 pub fn add_up(a: f64, b: f64) -> f64 {
     let s = a + b;
     if !s.is_finite() {
+        if a.is_finite() && b.is_finite() {
+            return overflow_up(s);
+        }
         return s;
     }
     if two_sum_err(a, b, s) > 0.0 {
@@ -129,6 +158,9 @@ pub fn sub_up(a: f64, b: f64) -> f64 {
 #[inline]
 pub fn mul_down(a: f64, b: f64) -> f64 {
     let p = a * b;
+    if p.is_infinite() && a.is_finite() && b.is_finite() {
+        return overflow_down(p);
+    }
     if !p.is_finite() || a == 0.0 || b == 0.0 {
         return p;
     }
@@ -147,6 +179,9 @@ pub fn mul_down(a: f64, b: f64) -> f64 {
 #[inline]
 pub fn mul_up(a: f64, b: f64) -> f64 {
     let p = a * b;
+    if p.is_infinite() && a.is_finite() && b.is_finite() {
+        return overflow_up(p);
+    }
     if !p.is_finite() || a == 0.0 || b == 0.0 {
         return p;
     }
@@ -181,6 +216,9 @@ fn div_err_sign(a: f64, b: f64, q: f64) -> Option<i8> {
 #[inline]
 pub fn div_down(a: f64, b: f64) -> f64 {
     let q = a / b;
+    if q.is_infinite() && a.is_finite() && b != 0.0 {
+        return overflow_down(q);
+    }
     if !q.is_finite() || a == 0.0 || b.is_infinite() {
         return q;
     }
@@ -194,6 +232,9 @@ pub fn div_down(a: f64, b: f64) -> f64 {
 #[inline]
 pub fn div_up(a: f64, b: f64) -> f64 {
     let q = a / b;
+    if q.is_infinite() && a.is_finite() && b != 0.0 {
+        return overflow_up(q);
+    }
     if !q.is_finite() || a == 0.0 || b.is_infinite() {
         return q;
     }
@@ -370,7 +411,7 @@ pub fn root_up(t: f64, n: u64) -> f64 {
 #[inline]
 pub fn lib_down(v: f64) -> f64 {
     if !v.is_finite() {
-        return v;
+        return overflow_down(v);
     }
     next_down(v - LIB_ULPS * f64::EPSILON * v.abs())
 }
@@ -379,7 +420,7 @@ pub fn lib_down(v: f64) -> f64 {
 #[inline]
 pub fn lib_up(v: f64) -> f64 {
     if !v.is_finite() {
-        return v;
+        return overflow_up(v);
     }
     next_up(v + LIB_ULPS * f64::EPSILON * v.abs())
 }
@@ -390,7 +431,7 @@ pub fn lib_up(v: f64) -> f64 {
 #[inline]
 pub fn abs_down(v: f64, scale: f64) -> f64 {
     if !v.is_finite() {
-        return v;
+        return overflow_down(v);
     }
     next_down(v - LIB_ULPS * f64::EPSILON * (v.abs() + scale.abs()))
 }
@@ -399,7 +440,7 @@ pub fn abs_down(v: f64, scale: f64) -> f64 {
 #[inline]
 pub fn abs_up(v: f64, scale: f64) -> f64 {
     if !v.is_finite() {
-        return v;
+        return overflow_up(v);
     }
     next_up(v + LIB_ULPS * f64::EPSILON * (v.abs() + scale.abs()))
 }
@@ -478,5 +519,28 @@ mod tests {
         assert_eq!(lib_down(f64::NEG_INFINITY), f64::NEG_INFINITY);
         assert_eq!(root_up(f64::INFINITY, 3), f64::INFINITY);
         assert_eq!(next_up(-f64::INFINITY), f64::MIN);
+    }
+
+    /// Finite operands that overflow give `f64::MAX` on the inward side: the true value
+    /// is finite, so an infinite lower end (or `-inf` upper end) excludes it.
+    #[test]
+    fn overflow_is_not_an_enclosing_infinity() {
+        let (big, inf) = (1e200, f64::INFINITY);
+        let ends = [
+            (mul_down(big, big), mul_up(big, big)),
+            (add_down(f64::MAX, f64::MAX), add_up(f64::MAX, f64::MAX)),
+            (div_down(big, 1e-200), div_up(big, 1e-200)),
+            (powi_down(big, 3), powi_up(big, 3)),
+            (lib_down(1000f64.exp()), lib_up(1000f64.exp())),
+        ];
+        for (lo, hi) in ends {
+            assert_eq!((lo, hi), (f64::MAX, inf));
+        }
+        assert_eq!((mul_down(-big, big), mul_up(-big, big)), (-inf, -f64::MAX));
+        // Infinite operands keep their infinities.
+        assert_eq!((add_down(inf, 1.0), mul_down(inf, 2.0)), (inf, inf));
+        assert_eq!((add_up(-inf, 1.0), mul_up(-inf, 2.0)), (-inf, -inf));
+        assert_eq!(div_down(inf, 2.0), inf);
+        assert!(mul_down(0.0, inf).is_nan());
     }
 }

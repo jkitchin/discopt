@@ -229,7 +229,7 @@ pub fn price_routes(
                 }
             }
         }
-        for j in 1..n {
+        for (j, at_j) in at.iter_mut().enumerate().skip(1) {
             let from = &labels[id];
             if from.closed >> j & 1 == 1 {
                 continue;
@@ -283,13 +283,13 @@ pub fn price_routes(
                 sums,
                 alive: true,
             };
-            if at[j]
+            if at_j
                 .iter()
                 .any(|&q| dominates(&labels[q], &new, &p.cuts, tracked, exact))
             {
                 continue;
             }
-            at[j].retain(|&q| {
+            at_j.retain(|&q| {
                 let gone = dominates(&new, &labels[q], &p.cuts, tracked, exact);
                 if gone {
                     labels[q].alive = false;
@@ -298,7 +298,7 @@ pub fn price_routes(
             });
             let nid = labels.len();
             labels.push(new);
-            at[j].push(nid);
+            at_j.push(nid);
             heap.push(Key {
                 time,
                 load,
