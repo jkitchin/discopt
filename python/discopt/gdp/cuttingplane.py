@@ -56,6 +56,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from discopt.modeling._piecewise import record_variable_box, variable_box
 from discopt.modeling.core import (
     Constraint,
     Model,
@@ -210,6 +211,7 @@ def cuttingplane(
     if out is model:  # nothing disjunctive: nothing to separate
         report.stopped = "the model has no GDP constraints"
         return model, report
+    record_variable_box(out, variable_box(model._variables))
     if model._objective is None:
         raise ValueError("gdp.cuttingplane: the model has no objective to relax over")
     if max_cuts == 0:

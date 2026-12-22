@@ -94,9 +94,16 @@ class _Lifter:
 
     def _new_var(self, atom: Expression, shape: tuple[int, ...]) -> Variable:
         from discopt._relax.convexity.interval_eval import evaluate_interval
+        from discopt.modeling._piecewise import record_parameter_value
+        from discopt.modeling.core import Parameter, _iter_model_leaves
 
         # ``evaluate_interval`` returns ``[-inf, inf]`` for an atom it cannot
         # enclose rather than raising, so there is nothing to catch here.
+        # The bounds hold at the Parameters' current values only: a model lifted once is
+        # refused after a change (the solver lifts again on every solve).
+        for leaf in _iter_model_leaves(atom):
+            if isinstance(leaf, Parameter):
+                record_parameter_value(self.target, leaf)
         enc = evaluate_interval(atom, self.source)
         elo = np.broadcast_to(np.asarray(enc.lo, dtype=np.float64), shape)
         ehi = np.broadcast_to(np.asarray(enc.hi, dtype=np.float64), shape)
