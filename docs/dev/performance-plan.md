@@ -27659,3 +27659,109 @@ Measured on the instance and on a lab copy of its restarted model (4 row orders)
 
 What would change this: fewer node-LP rows at the same root bound, or a root vertex that
 yields a better RENS neighbourhood. Neither is a faithful-port fix; both are new work.
+
+## 203. #2796: gastrans without `highspy`, the whole family (2026-12-22)
+
+**The issue.** Over all 23 gastrans instances (30 s, 2 at a time) discopt with `highspy`
+certified 13 of 46 and without it 4 of 46, on a build from before #2789. On `27b046e`, which
+has #2789, one repetition gave 10 and 8 of 23, with five instances only HiGHS solved
+(cold13_95, mild10_95, mild11_95, warm31, warm31_95). All measurements here: a 4-core
+container. The dive only proposes points, and `verify_point` judges each on the declared
+model, so no certificate depends on what follows.
+
+### 203.1 Why the Rust dive was still behind: cold solves at a quarter to a third of the nodes
+
+Standalone dives (25 s, 3 threads): the Rust OBBT was already faster (4.8-5.5 s against
+6.6-7.7 s), but a Rust node LP cost 45-180 ms against 15-40 ms. Replaying 90 captured node
+LPs of warm31_95 took 13.7 s against HiGHS's 2.8 s, 5 of them at the 2 s cap.
+
+- **The parent's basis was dropped.** A term's envelope emits a different number of rows on
+  different boxes (15311 to 15371 rows on gastrans582). `PersistentLp` refused a basis of
+  another shape, and the child was solved cold: about 2,500 pivots and 0.1 s, some to the
+  cap, where a warm start takes about 15 pivots.
+- **A minority of the bases were truly singular**, by the child's envelope coefficients, and
+  went cold too. The first reading of the profile blamed only these; counting the refusals by
+  cause falsified that.
+- **Exact dual steepest-edge start weights** cost one BTRAN per row, half of each warm solve,
+  to price those 15 pivots.
+
+### 203.2 Change
+
+1. `SpatialNodeLp.row_keys` names each row by its term and its position in the term's block.
+   The dive maps the parent's statuses to the child's rows by that key (`_carry_statuses`): a
+   row in both keeps its logical's status, a new row's logical is basic.
+2. The result need not have `m` basic columns. `complete_basis` makes it a basis with the
+   rank-deficiency handling the HFactor port already has (HiGHS's
+   `buildHandleRankDeficiency`): dependent columns leave, a logical enters on each row
+   without a pivot. A singular basis of the right shape gets the same treatment before the
+   cold solve is tried.
+3. A start from another LP goes straight to the dual, priced with Devex.
+
+A warm solve went from 21.6 to 6.7 ms and a whole node LP to about 20 ms, HiGHS's cost. No
+node was dropped at the cap in the dives run since. What is left of the node cost is mostly
+the solver's set-up (copy and equilibration, about 8 ms).
+
+### 203.3 The rest was search order, not LP speed
+
+With 203.2 alone, two repetitions of the panel gave Rust 24 of 46 and HiGHS 19 of 46, but
+warm31 was found by HiGHS in 4 of 5 solves and by Rust in 0 of 5. The log of such a solve: 396
+nodes, 0 completions. The same dive standalone found the point after 38 nodes.
+
+Hypothesis: depth-first search under a wrong early decision does not come back in time, so
+the dive should leave the subtree. Experiment: standalone dives of 25 s, the thread count
+varied to get different OBBT boxes, each box dived with and without a jump to the shallowest
+open node after 60 nodes. Kill: no more points with the jump than without.
+
+| dives | depth first | with jumps |
+|---|---|---|
+| 16 pairs, not selected (8 gastrans582, 4 and 5 threads) | 11 | 14 |
+| 4 pairs selected because depth first had failed, and mild11_95 at 2 threads | 1 of 5 | 4 of 5 |
+
+No dive lost its point. The outcomes are heavy-tailed: nearly all dives that find a point have
+it within 100 nodes, the others run 100-430 nodes without one. A first version that restarted
+its count at every integral LP point never fired on cold13_95 (341 nodes) and was dropped.
+
+`_JUMP_NODES = 60` applies to both engines. It changes the order only: an exhausted tree has
+still visited every assignment (`test_2796_lp_dive.py`).
+
+### 203.4 Panel
+
+`scip_parity_panel.py run --arms highs,rust --time-limit 30 --workers 2`, `highspy` blocked in
+the Rust arm through `--env rust:PYTHONPATH=...`, all 23 gastrans instances, 2 repetitions.
+Certified, out of 2; all 50 points pass `verify_point`:
+
+| instance | Rust, no `highspy` | HiGHS installed |
+|---|---|---|
+| gastrans, gastrans040, gastrans135 | 2, 2, 2 | 2, 2, 2 |
+| cold13 | 2 | 1 |
+| cold13_95, cold17 | 2, 2 | 2, 2 |
+| freezing30 | 1 | 0 |
+| mild10 | 2 | 0 |
+| mild10_95 | 2 | 1 |
+| mild11, mild11_95 | 2, 2 | 2, 2 |
+| warm15, warm15_95 | 2, 2 | 2, 2 |
+| warm31 | 2 | 0 |
+| warm31_95 | 2 | 1 |
+| total | **29/46** | 21/46 |
+
+No instance where the HiGHS arm has a point is missed by the Rust arm. The arms compare two
+installations, not only the dive's engine.
+
+Single cells stay near the time limit's edge. After merging `main` (`08961fb`) and a restart
+of the container, warm31 was certified in 4 of 5 solves by the Rust arm and 5 of 5 by the
+HiGHS arm, and gastrans135 in 1 of 5 and 2 of 5: the same margin in both arms (201.4 left
+gastrans135 out for this reason).
+
+**In-repo corpus without `highspy`**, `27b046e` against this change, all 74 `minlplib_nl`
+instances, `Model.solve(time_limit=15)`, both builds of an instance one after the other: 57 and
+57 certified, the same ones, with 0 of 108 certified objectives off their `minlplib.solu`
+reference; 69 and 69 points; total wall 328 and 328 s. Status, objective, bound and node count
+are identical on 66, among them every certified instance. The other 8 ran into the time limit
+in both builds.
+
+### 203.5 What is left: a shared gap
+
+Neither arm solves cold17_95, cool12, cool12_95, cool14, cool14_95, freezing27, freezing27_95
+and freezing30_95 in these runs (freezing30: 1 of 4 solves). freezing27 and freezing27_95 are
+infeasible, so they need a proof and not a point. cool12 and cool12_95 were found once each in
+earlier runs of this section. This is #2595's subject, and no engine difference.

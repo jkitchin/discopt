@@ -865,6 +865,8 @@ def _obbt_tighten(obj_pack, con_packs, u_lb, u_ub, incumbent, *, rounds):
                     cand = cert - _OBBT_MARGIN * max(1.0, abs(cert))
                     if cand > lb[i]:
                         lb[i] = cand
+                    if lb[i] > ub[i]:
+                        break  # crossed: decided below, and no box to solve over
                 else:
                     cand = -cert + _OBBT_MARGIN * max(1.0, abs(cert))
                     if cand < ub[i]:
@@ -957,7 +959,27 @@ def _feasibility_start(con_packs, u_lb, u_ub, u0):
         return u0
 
 
-def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init):
+def _declared_point(model, struct, u) -> dict[str, np.ndarray]:
+    """``x = exp(u)`` per declared variable, in its declared shape.
+
+    An integer variable is reported as the exact integer (``u`` pins it to
+    ``log(integer)``). A variable in neither the objective nor a row takes its
+    lower bound.
+    """
+    x_flat = np.array([box[3] for box in _offset_layout(model).values()], dtype=np.float64)
+    integer = {struct.offsets[j] for j in struct.integer_coords}
+    for k, off in enumerate(struct.offsets):
+        xv = math.exp(float(u[k]))
+        x_flat[off] = float(round(xv)) if off in integer else xv
+    point = {}
+    offset = 0
+    for v in model._variables:
+        point[v.name] = x_flat[offset : offset + v.size].reshape(v.shape)
+        offset += v.size
+    return point
+
+
+def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init, accept=None):
     """Find a genuinely feasible incumbent by a local solve of the TRUE problem.
 
     Runs a local NLP solve (SLSQP) of the *exact* (non-relaxed) signomial program
@@ -967,6 +989,12 @@ def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init):
     local solve is globally optimal. Returns ``(inf, None)`` when no feasible
     point is recovered, so a non-convex/infeasible node never fabricates an
     incumbent.
+
+    ``accept(u)`` is the caller's own feasibility check, applied on top of the
+    ``1e-6`` test on the rows: that test is absolute, so a row whose terms are all
+    small (``1/(x*y) <= 1e-4``) passes it at a point well outside the feasible set.
+    A point refused there is polished once with every row divided by its largest
+    term, where the local solver's absolute stopping test means the same on each.
     """
     from scipy.optimize import minimize
 
@@ -1003,7 +1031,20 @@ def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init):
         for fg in con_fgs
     ]
 
-    def attempt(start):
+    def scaled_cons(u):
+        out = []
+        for (_, lc, ex), fg in zip(con_packs, con_fgs):
+            w = float(np.exp(-np.max(lc + ex @ u)))
+            out.append(
+                {
+                    "type": "ineq",
+                    "fun": lambda u, fg=fg, w=w: w * fg(u)[0],
+                    "jac": lambda u, fg=fg, w=w: w * fg(u)[1],
+                }
+            )
+        return out
+
+    def attempt(start, cons=scipy_cons, polish=True):
         try:
             res = minimize(
                 f,
@@ -1011,7 +1052,7 @@ def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init):
                 jac=gf,
                 method="SLSQP",
                 bounds=list(zip(u_lb, u_ub)),
-                constraints=scipy_cons,
+                constraints=cons,
                 options=dict(maxiter=120, ftol=1e-11),
             )
         except Exception:
@@ -1021,6 +1062,8 @@ def _true_feasible_value(obj_pack, con_packs, u_lb, u_ub, u_init):
         for pack in con_packs:
             if _true_value(*pack, u) > 1e-6:
                 return math.inf, None
+        if accept is not None and not accept(u):
+            return attempt(u, scaled_cons(u), polish=False) if polish else (math.inf, None)
         return f(u), u
 
     val, u = attempt(u_init)
@@ -1137,7 +1180,7 @@ def _integer_split_coord(alb, aub, integer_coords):
     return best_j, best_mid
 
 
-def _integer_incumbent(obj_pack, con_packs, alb, aub, integer_coords, u_hint):
+def _integer_incumbent(obj_pack, con_packs, alb, aub, integer_coords, u_hint, accept=None):
     """Recover a genuinely integer-feasible incumbent by fixing + local solve.
 
     Each integer coordinate is fixed to an enclosed integer (the one nearest the
@@ -1160,7 +1203,7 @@ def _integer_incumbent(obj_pack, con_packs, alb, aub, integer_coords, u_hint):
         val = min(max(val, lo), hi)
         falb[j] = faub[j] = math.log(val)
     start = np.clip(u_hint, falb, faub) if u_hint is not None else 0.5 * (falb + faub)
-    return _true_feasible_value(obj_pack, con_packs, falb, faub, start)
+    return _true_feasible_value(obj_pack, con_packs, falb, faub, start, accept)
 
 
 # OBBT effort: the root box is tightened to a fixpoint (secants tighten as the
@@ -1243,6 +1286,18 @@ def solve_signomial_global(
             incumbent = true_val
             inc_u = u_star
 
+    verifier: list = []  # the declared rows' evaluator, built on first use
+
+    def declared_ok(u):
+        """The check the solve's result is held to, on the model as declared."""
+        from discopt._tape_nlp_evaluator import make_evaluator
+        from discopt.validation.feasibility import verify_point
+
+        if not verifier:
+            verifier.append(make_evaluator(model))
+        x = np.concatenate([a.ravel() for a in _declared_point(model, struct, u).values()])
+        return verify_point(model, x, evaluator=verifier[0]).ok
+
     def try_incumbent(alb, aub, u_hint):
         """Recover a genuinely feasible incumbent over ``[alb, aub]``.
 
@@ -1253,8 +1308,10 @@ def solve_signomial_global(
         constraint, so a returned incumbent is always genuinely feasible.
         """
         if has_int:
-            return _integer_incumbent(obj_pack, con_packs, alb, aub, integer_coords, u_hint)
-        return _true_feasible_value(obj_pack, con_packs, alb, aub, u_hint)
+            return _integer_incumbent(
+                obj_pack, con_packs, alb, aub, integer_coords, u_hint, declared_ok
+            )
+        return _true_feasible_value(obj_pack, con_packs, alb, aub, u_hint, declared_ok)
 
     def eval_node(alb, aub):
         """Box-only *continuous* rigorous node bound (:func:`_node_lower_bound`),
@@ -1523,31 +1580,7 @@ def solve_signomial_global(
         # over-claim optimality.
         status = "feasible"
 
-    x_values = None
-    if inc_u is not None:
-        # Integer-variable offsets: report exact integers (the incumbent pinned
-        # them to log(integer), so exp is an integer up to float noise).
-        int_offsets = {struct.offsets[j] for j in integer_coords}
-        x_by_offset = {}
-        for k, off in enumerate(struct.offsets):
-            xv = math.exp(float(inc_u[k]))
-            x_by_offset[off] = float(round(xv)) if off in int_offsets else xv
-        # Assemble full x per variable (participating offsets carry the solution;
-        # any variable absent from the objective takes its lower bound).
-        layout = _offset_layout(model)
-        by_name: dict[str, np.ndarray] = {}
-        offset = 0
-        for v in model._variables:
-            arr = np.zeros(v.size, dtype=np.float64)
-            for k in range(v.size):
-                off = offset + k
-                if off in x_by_offset:
-                    arr[k] = x_by_offset[off]
-                else:
-                    arr[k] = layout[off][3]  # lb (not in objective; any feasible)
-            by_name[v.name] = arr
-            offset += v.size
-        x_values = by_name
+    x_values = None if inc_u is None else _declared_point(model, struct, inc_u)
 
     return SolveResult(
         status=status,

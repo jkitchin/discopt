@@ -4744,6 +4744,16 @@ def _lazy_builder_row_constraint(row) -> "Constraint":
     return c
 
 
+def _attach_row_source(con: "Constraint") -> None:
+    """Record the declared row behind a recentred twin's builder row, body in hand."""
+    declared = con.__dict__.pop("_declared_row", None)
+    if declared is not None:
+        from discopt.validation.exact import RowSource
+
+        model, origin, shift = declared
+        con._row_source = RowSource(model, origin.body, shift, con.body)  # type: ignore[attr-defined]
+
+
 def builder_row_of(constraint: "Constraint"):
     """The pending builder row of a lazy constraint whose body is unbuilt, else ``None``."""
     d = constraint.__dict__
@@ -4758,6 +4768,7 @@ def _constraint_getattr(self, name: str):
         if row is not None:
             body = _builder_row_constraint(row).body
             self.__dict__["body"] = body
+            _attach_row_source(self)
             return body
     raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
@@ -15670,7 +15681,16 @@ class Model:
         from discopt.export._common import iter_builder_linear_rows
 
         make = _lazy_builder_row_constraint if lazy else _builder_row_constraint
-        return [make(row) for row in iter_builder_linear_rows(self)]
+        rows = [make(row) for row in iter_builder_linear_rows(self)]
+        sources = getattr(self, "_builder_row_sources", None)
+        declared = None if sources is None else sources.declared_rows(self._builder_linear_blocks)
+        if declared is not None:
+            # A recentred twin: each row knows the declared row it was shifted from.
+            for con, origin in zip(rows, declared, strict=True):
+                con.__dict__["_declared_row"] = (sources.model, origin, sources.shift)
+                if not lazy:
+                    _attach_row_source(con)
+        return rows
 
     def _materialize_builder_linear_rows(self) -> int:
         """Rewrite builder-resident linear constraint rows as expression constraints.
@@ -16309,7 +16329,8 @@ class BooleanVar(LogicalExpression):
         self.variable = variable
 
     def __repr__(self) -> str:
-        return f"BooleanVar({self.variable.name})"
+        # ``Model.boolean(name, shape=...)`` wraps an element, which has no name.
+        return f"BooleanVar({getattr(self.variable, 'name', self.variable)})"
 
 
 class BooleanVarArray:

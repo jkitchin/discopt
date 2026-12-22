@@ -11,7 +11,9 @@ a sub-solve heuristic), as one primal heuristic:
    the McCormick LP is rebuilt on it and solved, warm-started from the parent's
    basis. A refutation backtracks. Otherwise three children are pushed: the
    far side and the near side of the most fractional free integer, and on top a child
-   that fixes every free integer the LP has integral.
+   that fixes every free integer the LP has integral. After :data:`_JUMP_NODES`
+   nodes the dive continues from the shallowest open node, and returns to the rest of
+   the stack later.
 4. **Completion.** When the LP point is integral on every free integer, those values
    are fixed on the FBBT box (not the OBBT box), the box is propagated, and the
    continuous NLP is solved there.
@@ -53,6 +55,13 @@ _OBBT_MARGIN = 1e-6
 _INT_TOL = 1e-6
 #: Seconds one node LP may take before it is dropped as stalled (section 147.13).
 _NODE_LP_CAP = 2.0
+#: Nodes the dive searches from one start before it moves to the shallowest open node
+#: (#2796). Depth-first search under a wrong early decision does not come back in the
+#: time there is: over 21 gastrans582 dives of 25 s, each run with and without this from
+#: the same OBBT box, those that found a point nearly all had it within 100 nodes and the
+#: others ran 100-430 nodes without one. 12 found a point without the jump and 18 with
+#: it, no dive losing its point (section 203).
+_JUMP_NODES = 60
 
 
 def _stopped(stop: Optional[threading.Event]) -> bool:
@@ -161,10 +170,15 @@ def lp_engine() -> str:
     probe (27-44 ms of fixed cost; 1-6 ms on ``PersistentLp``); the OBBT round skipped the
     LP presolve HiGHS's round had; and a parent basis made singular by the child's
     envelope coefficients sent the node LP to the two-phase cold primal, which ran to
-    the 2 s cap (now the cold dual, under 0.2 s). HiGHS stays the default where it is
-    installed: over 12 solves of the gastrans582 class at 30 s it found 8 points and the
-    Rust engine 6. A panel with the Rust engine level or ahead would change that
-    (``performance-plan.md`` section 201).
+    the 2 s cap (now the cold dual, under 0.2 s). What was left (#2796) was the child
+    with another number of envelope rows, which lost its parent's basis and was solved
+    cold (:func:`_carry_statuses`).
+
+    On the 23 gastrans instances at 30 s, 2 repetitions, ``Model.solve`` certified 29 of
+    46 without ``highspy`` and 21 of 46 with it (``performance-plan.md`` section 203).
+    That compares the installations, not this choice alone: other parts of the solve use
+    ``highspy`` too. HiGHS stays the default where it is installed until a panel that
+    changes only this variable shows the Rust engine level or ahead.
     """
     from discopt._optional_highs import highs_available
 
@@ -203,6 +217,8 @@ class _RustLp:
         m, n = A_csc.shape
         row_lo = np.asarray(row_lo, dtype=np.float64)
         row_hi = np.asarray(row_hi, dtype=np.float64)
+        #: One key per row naming it across boxes (:meth:`_KernelNodeLP.rust_lp`).
+        self.row_keys: Optional[np.ndarray] = None
         #: The LP as stated, for :func:`_reduce_for_obbt`.
         self.stated = (A_csc, row_lo, row_hi, col_lo, col_hi)
         has_hi = row_hi < _INF
@@ -241,12 +257,16 @@ class _RustLp:
         the engine's other status (``iter_limit`` at the time limit, ``numerical``,
         ``unbounded``); ``x`` (structural columns) and ``basis`` only at
         ``"optimal"``. ``basis`` is a ``(col_status, basic_vars)`` pair of this LP's
-        shape, else ignored (a cold solve)."""
+        shape, else ignored (a cold solve); with ``basic_vars`` ``None`` it may mark any
+        number of columns basic, and the engine completes it to a basis (#2796)."""
         if self.empty:
             return "infeasible", None, None, None
         p = self.open()
         if basis is not None:
-            p.set_basis(*basis)
+            if basis[1] is None:
+                p.set_start_statuses(basis[0])
+            else:
+                p.set_basis(*basis)
         st, x, obj, _ = p.solve(
             np.concatenate((self.c, np.zeros(self.m))), max(0.0, float(time_limit_s))
         )
@@ -392,18 +412,47 @@ class _NodeLP:
 
     def _solve_rust(self, lb, ub, basis, deadline: float):
         """:meth:`solve` on the Rust engine: the same node cap, warm-started from
-        ``basis`` when it has this LP's shape."""
+        ``basis``, the parent's ``((col_status, basic_vars), row_keys)``. A box on which a
+        term emits another number of rows gets the parent's statuses row by row
+        (:func:`_carry_statuses`)."""
         rlp = self.rust_lp(lb, ub)
+        start = None
+        if basis is not None:
+            (start, keys), new = basis, rlp.row_keys
+            if keys is not None and new is not None and not np.array_equal(keys, new):
+                start = (_carry_statuses(start[0], keys, new), None)
         left = deadline - time.perf_counter()
         if left <= 0.0:
             return "unknown", None, None
-        st, x, _obj, b2 = rlp.solve(basis, min(float(left), _NODE_LP_CAP))
+        st, x, _obj, b2 = rlp.solve(start, min(float(left), _NODE_LP_CAP))
         if st == "infeasible":
             return "infeasible", None, None
         if st != "optimal":
             self.other_status[st] = self.other_status.get(st, 0) + 1
             return "unknown", None, None
-        return "optimal", x[: lb.size], b2
+        return "optimal", x[: lb.size], (b2, rlp.row_keys)
+
+
+def _carry_statuses(status: np.ndarray, keys: np.ndarray, new_keys: np.ndarray) -> np.ndarray:
+    """``status`` (structural columns, then one logical per row) of an LP whose rows are
+    ``keys``, for one with the same columns and rows ``new_keys`` (both increasing): a
+    row in both keeps its logical's status, a new row's logical is basic (1).
+
+    The number of basic columns need not be the new row count, since a dropped row can
+    have been tight; ``PersistentLp.set_start_statuses`` completes the set.
+
+    Why (#2796): the kernel's envelope of a term has a box-dependent number of rows. On
+    gastrans582 it changed between parent and child at about a quarter to a third of the
+    dive's nodes, and each of those LPs was solved cold (about 2,500 pivots, 0.1 s, some
+    to the 2 s cap) where the others took about 15 pivots.
+    """
+    n = status.size - keys.size
+    pos = np.searchsorted(keys, new_keys)
+    hit = np.minimum(pos, keys.size - 1)
+    found = keys[hit] == new_keys if keys.size else np.zeros(new_keys.size, dtype=bool)
+    logical = np.ones(new_keys.size, dtype=status.dtype)
+    logical[found] = status[n + hit[found]]
+    return np.concatenate((status[:n], logical))
 
 
 def _equality_pairs(spec: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -510,7 +559,10 @@ class _KernelNodeLP(_NodeLP):
 
         n, cp, ri, vv, row_lower, b, lo, hi = self._lp_arrays(lb, ub)
         A = sp.csc_matrix((vv, ri, cp), shape=(int(b.size), n))
-        return _RustLp(A, row_lower, b, self.c, lo, hi)
+        rlp = _RustLp(A, row_lower, b, self.c, lo, hi)
+        assert self._row_map is not None  # set by ``_lp_arrays``
+        rlp.row_keys = self.k.row_keys()[self._row_map[6]]
+        return rlp
 
     def _lp_arrays(self, lb: np.ndarray, ub: np.ndarray):
         """``(n, col_ptr, row_idx, vals, row_lower, row_upper, col_lo, col_hi)`` of
@@ -1394,13 +1446,18 @@ def search(
     stats["box_logvol"] = round(float(np.sum(np.log(np.clip(w, 1e-9, 1e6)[cont]))), 1)
 
     nodes = refuted = completions = dropped = 0
+    since_jump = 0
 
     stack: list = [(lb, ub, None)]
     while stack and nodes < max_nodes and time.perf_counter() < deadline:
         if _stopped(stop):
             stats["reason"] = "stopped"
             break
-        lo, hi, basis = stack.pop()
+        jump = since_jump >= _JUMP_NODES and len(stack) > 1
+        if jump:
+            since_jump = 0
+            stats["jumps"] = stats.get("jumps", 0) + 1
+        lo, hi, basis = stack.pop(0 if jump else -1)
         rr = node_lp.propagate(lo, hi, deadline)
         if rr is None:
             refuted += 1
@@ -1408,6 +1465,7 @@ def search(
         lo, hi = rr
         st, x, basis2 = node_lp.solve(lo, hi, basis, deadline)
         nodes += 1
+        since_jump += 1
         if st != "optimal":
             if st == "infeasible":
                 refuted += 1
