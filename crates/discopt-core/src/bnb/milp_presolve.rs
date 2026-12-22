@@ -9113,7 +9113,10 @@ mod tests {
             }
         }
         let (skipped, passed) = DOM_GATE_COUNTS.with(std::cell::Cell::get);
-        assert!(models == 20_000 && reduced > 0, "no model reduced: {reduced}");
+        assert!(
+            models == 20_000 && reduced > 0,
+            "no model reduced: {reduced}"
+        );
         assert!(
             skipped > 0 && passed > 0,
             "an arm never ran: skipped {skipped}, passed {passed}"
