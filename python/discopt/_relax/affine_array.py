@@ -367,8 +367,40 @@ def affine_of(
     return memo[id(expr)][1]
 
 
+def _element_slots(node: Expression) -> Optional[Any]:
+    """Flat positions of ``x`` or ``x[index]`` within the variable ``x``: an ``int`` for
+    one element, an array for a slice, ``None`` for anything else."""
+    if isinstance(node, Variable):
+        return np.arange(int(node.size)) if node.shape != () else 0
+    if not (isinstance(node, IndexExpression) and isinstance(node.base, Variable)):
+        return None
+    shape, index = node.base.shape, node.index
+    parts = index if isinstance(index, tuple) else (index,)
+    if len(parts) == len(shape) and all(
+        isinstance(p, (int, np.integer)) and not isinstance(p, bool) for p in parts
+    ):
+        at = 0
+        for p, d in zip(parts, shape):
+            p = int(p)
+            if not -d <= p < d:
+                return None
+            at = at * int(d) + (p + int(d) if p < 0 else p)
+        return at
+    if any(isinstance(p, Expression) for p in parts):
+        return None
+    try:
+        got = np.arange(int(node.base.size)).reshape(shape)[index]
+    except (IndexError, TypeError, ValueError):
+        return None
+    return int(got) if np.ndim(got) == 0 else np.asarray(got).reshape(-1)
+
+
 def scalar_linear_of(
-    expr: Expression, offset_of: Callable[[Variable], int], n: int
+    expr: Expression,
+    offset_of: Callable[[Variable], int],
+    n: int,
+    *,
+    elements: bool = False,
 ) -> Optional[tuple[np.ndarray, np.ndarray, float]]:
     """``(cols, vals, b)`` with ``expr(x) = vals @ x[cols] + b``, or ``None`` (highs-parity P2.0).
 
@@ -385,6 +417,10 @@ def scalar_linear_of(
     that grammar -- an array shape, an index, a matrix product, a nonlinear operator,
     a product of two non-constants -- returns ``None``, and the caller uses
     :func:`affine_of`, which then raises or succeeds exactly as before.
+
+    ``elements=True`` also reads ``x[i, j]`` and ``sum(x[i, :])`` over an array variable:
+    the rows of a model written term by term. :func:`affine_of` spent 54 of 65 s of a
+    routing solve on 9,831 such rows (251,027 nodes) before the search began.
     """
     coef: dict[int, float] = {}
     b = 0.0
@@ -399,13 +435,29 @@ def scalar_linear_of(
 
     while stack:
         node, scale = stack.pop()
-        if isinstance(node, Variable):
-            if node.shape != ():
-                return None
+        if isinstance(node, Variable) and node.shape == ():
             off = int(offset_of(node))
             if off < 0 or off >= n:
                 return None
             coef[off] = coef.get(off, 0.0) + scale
+        elif elements and isinstance(node, IndexExpression):
+            slot = _element_slots(node)
+            if not isinstance(slot, int):
+                return None
+            off = int(offset_of(node.base)) + slot  # type: ignore[arg-type]
+            if off < 0 or off >= n:
+                return None
+            coef[off] = coef.get(off, 0.0) + scale
+        elif elements and isinstance(node, SumExpression) and node.axis is None:
+            slot = _element_slots(node.operand)
+            if slot is None:
+                return None
+            var = node.operand.base if isinstance(node.operand, IndexExpression) else node.operand
+            start = int(offset_of(var))  # type: ignore[arg-type]
+            for q in np.atleast_1d(slot).tolist():
+                if not 0 <= start + q < n:
+                    return None
+                coef[start + q] = coef.get(start + q, 0.0) + scale
         elif isinstance(node, (Constant, Parameter)):
             c = _scalar_const(node)
             if c is None:
@@ -444,7 +496,7 @@ def scalar_linear_of(
                 return None
             stack.append((node.operand, -scale))
         elif isinstance(node, SumOverExpression):
-            if any(getattr(t, "shape", None) != () for t in node.terms):
+            if not elements and any(getattr(t, "shape", None) != () for t in node.terms):
                 return None
             for t in reversed(node.terms):
                 stack.append((t, scale))

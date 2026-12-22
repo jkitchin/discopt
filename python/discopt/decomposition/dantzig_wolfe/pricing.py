@@ -64,6 +64,10 @@ class PricingRequest:
     exact: bool = True
     gap: float = 1e-9
     time_limit: float = math.inf
+    #: The least improvement that counts. An exact oracle may stop with a bound below its
+    #: best point only when that point is below ``cutoff - improvement``; otherwise the
+    #: caller gets neither a useful column nor a tight bound and cannot continue.
+    improvement: float = 0.0
     max_columns: int = 5
 
     def value(self, x: np.ndarray, nl_cost: float = 0.0) -> float:
@@ -119,6 +123,12 @@ class PricingOracle(Protocol):
     :meth:`PricingRequest.value` over the block, or ``None``. Every point is checked
     against the block and priced again before use; a bound above the value of a known
     point raises :class:`PricingContradiction`.
+
+    An oracle may also have ``separate(ref, x, limit)``, returning cuts as
+    ``(coef, rhs, name)``: inequalities ``coef @ x <= rhs`` over the model's flat columns
+    that every feasible point satisfies and the fractional point ``x`` violates. They
+    become coupling rows of the master, so they change pricing only in its costs. Like
+    the bound, their validity is the oracle's responsibility.
     """
 
     name: str

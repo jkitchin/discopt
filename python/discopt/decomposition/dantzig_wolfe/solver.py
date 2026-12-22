@@ -46,9 +46,11 @@ from discopt.decomposition.dantzig_wolfe.columns import (
 )
 from discopt.decomposition.dantzig_wolfe.config import DantzigWolfeConfig
 from discopt.decomposition.dantzig_wolfe.cuts import (
+    MIN_VIOLATION,
     RobustSeparator,
     packing_rows,
     separate_rank1,
+    symmetrize,
 )
 from discopt.decomposition.dantzig_wolfe.detect import detect_dw_structures, resolve_coupling
 from discopt.decomposition.dantzig_wolfe.master import MasterSolution, RestrictedMaster
@@ -107,6 +109,7 @@ class DantzigWolfeStats:
     pool_hits: int = 0
     duplicates: int = 0
     robust_cuts: int = 0
+    oracle_cuts: int = 0
     rank1_cuts: int = 0
     root_bound: float | None = None
     root_bound_before_cuts: float | None = None
@@ -268,6 +271,7 @@ class BranchPriceAndCut:
         *,
         farkas: bool,
         exact: bool,
+        improvement: float = 0.0,
     ) -> tuple[list[PricingRequest], list[PricingResult], list[float]]:
         mats, _ = self._class_matrices(master.extra)
         reqs, losses = [], []
@@ -296,6 +300,7 @@ class BranchPriceAndCut:
                     features=tuple((f, s) for f, s in feats if f.cls in (None, g)),
                     farkas=farkas,
                     exact=exact,
+                    improvement=improvement,
                     gap=1e-9 if exact else self.cfg.heuristic_gap,
                     time_limit=left if exact else min(left, self.cfg.heuristic_time_limit),
                     max_columns=self.cfg.columns_per_block,
@@ -451,7 +456,7 @@ class BranchPriceAndCut:
             for k, r in enumerate(master.extra):
                 yk = sol.y[master.m0 + k]
                 if yk:
-                    rc = rc - yk * np.array([r.value(p) for p in cand])
+                    rc = rc - yk * r.values(cand)
         rc = rc - np.array([0.0 if p.ray else sol.mu[p.cls] for p in cand])
         for t in np.argsort(rc)[: 20 * len(self.K) + 50]:
             if rc[t] >= -eps:
@@ -462,12 +467,14 @@ class BranchPriceAndCut:
 
     def _improving(self, master: RestrictedMaster, sol: MasterSolution, cols, eps: float) -> list:
         out = []
-        for p in cols:
+        paid = np.zeros(len(cols))
+        for k, r in enumerate(master.extra):
+            yk = sol.y[master.m0 + k]
+            if yk and cols:
+                paid += yk * r.values(cols)
+        for p, extra in zip(cols, paid.tolist()):
             v = (0.0 if sol.status == "infeasible" else p.cost) - float(sol.y[: master.m0] @ p.a)
-            for k, r in enumerate(master.extra):
-                yk = sol.y[master.m0 + k]
-                if yk:
-                    v -= yk * r.value(p)
+            v -= extra
             if v - (0.0 if p.ray else sol.mu[p.cls]) < -eps:
                 out.append(p)
         return out
@@ -499,7 +506,9 @@ class BranchPriceAndCut:
             self.stats.pool_hits += len(got)
             return "columns", got
         for exact in (False, True) if self.cfg.heuristic_pricing else (True,):
-            reqs, res, loss = self._price(node, master, y, sol.mu, farkas=True, exact=exact)
+            reqs, res, loss = self._price(
+                node, master, y, sol.mu, farkas=True, exact=exact, improvement=1e-7
+            )
             if self._bound(node, master, y, reqs, res, loss, farkas=True) > 1e-7:
                 return "infeasible", []
             new = self._improving(master, ray, self._collect(res), 1e-7)
@@ -591,7 +600,7 @@ class BranchPriceAndCut:
                 improved = False
                 for exact in (True,) if exact_only else (False, True):
                     reqs, res, loss = self._price(
-                        node, master, sep, sol.mu, farkas=False, exact=exact
+                        node, master, sep, sol.mu, farkas=False, exact=exact, improvement=eps
                     )
                     L = self._bound(node, master, sep, reqs, res, loss, farkas=False)
                     if L == -math.inf:
@@ -757,6 +766,8 @@ class BranchPriceAndCut:
         if rec.integral:
             return []
         if cfg.cuts and root:
+            out += self._oracle_cuts(rec)
+        if cfg.cuts and root and not out:
             if self._robust is None:
                 self._robust = RobustSeparator(self.ref)
             out += self._robust.separate(rec, cfg.max_cuts_per_round)
@@ -769,6 +780,20 @@ class BranchPriceAndCut:
                 got = [self._limit_memory(r, master, sol) for r in got]
             self.stats.rank1_cuts += len(got)
             out += got
+        return out
+
+    def _oracle_cuts(self, rec) -> list[LinearRow]:
+        """Violated cuts that custom oracles separate from their own data."""
+        out: list[LinearRow] = []
+        for o in self.cfg.oracles:
+            fn = getattr(o, "separate", None)
+            if fn is None:
+                continue
+            for coef, rhs, name in fn(self.ref, rec.x, self.cfg.max_cuts_per_round):
+                row = symmetrize(self.ref, np.asarray(coef, dtype=np.float64), float(rhs), name)
+                if float(coef @ rec.x) > row.rhs + MIN_VIOLATION:
+                    out.append(row)
+        self.stats.oracle_cuts += len(out)
         return out
 
     def _limit_memory(self, row: FeatureRow, master, sol) -> FeatureRow:

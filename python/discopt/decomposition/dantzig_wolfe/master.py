@@ -222,22 +222,21 @@ class RestrictedMaster:
         self._build(warm)
 
     # layout of LP columns: static | logicals (one per row) | box-step pairs | artificials | lambda
-    def _column_vector(self, col: Column) -> tuple[np.ndarray, np.ndarray]:
-        v = np.zeros(self.rows_total)
-        v[: self.m0] = col.a
-        for k, r in enumerate(self.extra):
-            v[self.m0 + k] = r.value(col)
-        if not col.ray:
-            v[self.b.size + col.cls] = 1.0
-        idx = np.flatnonzero(v)
-        return idx, v[idx]
-
     def _columns_matrix(self, cols: Sequence[Column]) -> sp.csc_matrix:
-        parts = [self._column_vector(c) for c in cols]
-        ptr = np.concatenate([[0], np.cumsum([p[0].size for p in parts])]).astype(np.int64)
-        idx = np.concatenate([p[0] for p in parts]) if parts else np.zeros(0, np.int64)
-        val = np.concatenate([p[1] for p in parts]) if parts else np.zeros(0)
-        return sp.csc_matrix((val, idx, ptr), shape=(self.rows_total, len(parts)))
+        parts = []
+        for s in range(0, len(cols), 1000):  # dense in between, so a few at a time
+            some = cols[s : s + 1000]
+            v = np.zeros((self.rows_total, len(some)))
+            v[: self.m0] = np.array([c.a for c in some]).T
+            for k, r in enumerate(self.extra):
+                v[self.m0 + k] = r.values(some)
+            for t, c in enumerate(some):
+                if not c.ray:
+                    v[self.b.size + c.cls, t] = 1.0
+            parts.append(sp.csc_matrix(v))
+        if not parts:
+            return sp.csc_matrix((self.rows_total, 0))
+        return sp.csc_matrix(sp.hstack(parts, format="csc"))
 
     def _static_matrix(self) -> sp.csc_matrix:
         S = [self.ref.A_static]
