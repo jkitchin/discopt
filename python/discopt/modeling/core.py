@@ -7175,25 +7175,41 @@ def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
         cd[name] = np.array([float(np.asarray(cd[k]).reshape(())) for k in keys], dtype=float)
 
 
-#: Wall seconds :func:`_judge_contradiction` may spend repairing the point.
+#: Wall seconds each repair in :func:`_judge_contradiction` may spend.
 _CONTRADICTION_REPAIR_S = 2.0
 
 
-def _judge_contradiction(model: "Model", result: "SolveResult", x: dict, crosses, declared):
-    """Does the verified point ``x`` refute what ``result`` proved? ``(verdict, x, obj)``.
+class _TightenedRows:
+    """``ev`` with every inequality row tightened by ``margin`` (``>= 0`` per row)."""
 
-    ``verify_point`` accepts a row up to ~1e-6 out, so a point it accepts can lie
-    past a CORRECT bound, or satisfy a model that is exactly infeasible (#2538: a
-    violation of 1e-12). Only a point feasible to float noise is evidence against an
-    exact proof, so the point is first moved onto its rows and box
-    (:func:`~discopt.validation.feasibility.repair_point`) and judged there:
+    def __init__(self, ev, senses, margin):
+        self._ev = ev
+        self._shift = np.where(senses == "<=", margin, np.where(senses == ">=", -margin, 0.0))
 
-    * ``"refuted"``: feasible to float noise and ``crosses(obj)`` still holds.
-    * ``"tolerance"``: the contradiction is the row allowance. Either the repaired
-      point no longer crosses, or the claim is ``infeasible`` and no repair exists,
-      which is what a correct proof predicts.
-    * ``"unresolved"``: neither could be shown. A correct bound predicts that the
-      repair succeeds and stops crossing, so a failed repair supports neither side.
+    def __getattr__(self, name):
+        return getattr(self._ev, name)
+
+    def evaluate_constraints(self, x):
+        return np.asarray(self._ev.evaluate_constraints(x), dtype=np.float64) + self._shift
+
+
+def _judge_contradiction(model: "Model", x: dict, crosses, *, infeasible: bool, declared=None):
+    """Does the verified point ``x`` refute a proof? ``(verdict, x, obj)``.
+
+    The proof is a dual bound, which ``crosses(objective)`` says a value is past, or,
+    with ``infeasible``, an infeasibility claim. ``verify_point`` accepts a row up to
+    ~1e-6 out, so a point it accepts can lie past a CORRECT bound, or satisfy a model
+    that is exactly infeasible (#2538: a violation of 1e-12). The point is therefore
+    moved onto its rows and box (:func:`~discopt.validation.feasibility.repair_point`)
+    and judged there, then once more with each inequality tightened by its evaluation
+    noise: on a row whose 1e10-sized terms cancel, that noise alone buys 1e-4 (#2798).
+
+    * ``"refuted"``: the contradiction survives both.
+    * ``"tolerance"``: it does not, or the claim is ``infeasible`` and the point cannot
+      be moved onto its rows, which is what a correct proof predicts.
+    * ``"unresolved"``: neither could be shown (a repair failed or ran out of time, or
+      the tightened rows have no point near). A correct bound predicts that the repair
+      succeeds and stops crossing, so a failure supports neither side.
 
     ``x`` and ``obj`` come back moved only on ``"refuted"``. ``declared`` is the
     ``(evaluator, variables, logic)`` snapshot of the declared model, or ``None`` to
@@ -7217,26 +7233,56 @@ def _judge_contradiction(model: "Model", result: "SolveResult", x: dict, crosses
         flat = flat_values([x[v.name] for v in variables])
         lb = np.concatenate([np.ravel(np.asarray(v.lb, dtype=np.float64)) for v in variables])
         ub = np.concatenate([np.ravel(np.asarray(v.ub, dtype=np.float64)) for v in variables])
-        pt = np.clip(_fz.snap_integers(view, flat), lb, ub)
-        rows_ev = logic.realised_evaluator(view, pt, ev) if logic else ev
-        excess, _where, _n = _fz.absolute_feasibility_excess(
-            model, pt, evaluator=rows_ev, variables=variables
-        )
-        if excess > 0.0:
-            deadline = _time.perf_counter() + _CONTRADICTION_REPAIR_S
-            rep = _fz.repair_point(
-                model, pt, evaluator=rows_ev, variables=variables, deadline=deadline
+        start = np.clip(_fz.snap_integers(view, flat), lb, ub)
+        rows_ev = logic.realised_evaluator(view, start, ev) if logic else ev
+
+        def onto_rows(rows, p):
+            """``(point on the rows to float noise or None, gave up without a verdict)``."""
+            excess, _where, _n = _fz.absolute_feasibility_excess(
+                model, p, evaluator=rows, variables=variables
             )
-            settled = rep.x is not None and rep.excess_after <= 0.0
-            if not settled or np.any(rep.x < lb) or np.any(rep.x > ub):
-                ran_out = _time.perf_counter() >= deadline or not math.isfinite(rep.excess_before)
-                if result.status == "infeasible" and not ran_out:
-                    return "tolerance", x, None
+            if excess <= 0.0:
+                return p, False
+            deadline = _time.perf_counter() + _CONTRADICTION_REPAIR_S
+            rep = _fz.repair_point(model, p, evaluator=rows, variables=variables, deadline=deadline)
+            if (
+                rep.x is not None
+                and rep.excess_after <= 0.0
+                and np.all(rep.x >= lb)
+                and np.all(rep.x <= ub)
+            ):
+                return rep.x, False
+            return None, _time.perf_counter() >= deadline or not math.isfinite(rep.excess_before)
+
+        def value(p) -> Optional[float]:
+            res = _fz.verify_point(
+                model, p, with_objective=True, evaluator=ev, variables=variables, logic=logic
+            )
+            return float(res.objective) if res.ok and res.objective is not None else None
+
+        pt, gave_up = onto_rows(rows_ev, start)
+        if pt is None:
+            return ("tolerance" if infeasible and not gave_up else "unresolved"), x, None
+        obj = value(pt)
+        if obj is None:
+            return "unresolved", x, None
+        # The objective's own evaluation noise, charged against the point.
+        grad = np.abs(np.asarray(ev.evaluate_gradient(pt), dtype=np.float64).ravel())
+        noise = _fz.REPAIR_NOISE_ULPS * _fz._EPS * (float(grad @ np.abs(pt)) + abs(obj))
+        worse = objective_sense_sign(model) * (noise if math.isfinite(noise) else 0.0)
+        if not crosses(obj + worse):
+            return "tolerance", x, None
+        if rows_ev.n_constraints > 0:
+            senses, rhs, _problem = _fz._row_senses_and_rhs(rows_ev)
+            r, _viol = _fz._signed_rows(rows_ev, pt, senses, rhs)
+            # Twice the noise: the repair itself stops one noise floor short.
+            margin = 2.0 * _fz._noise_floor(_fz._dense_jacobian(rows_ev, pt), pt, r, rhs)
+            inside, _ = onto_rows(_TightenedRows(rows_ev, senses, margin), pt)
+            obj_in = None if inside is None else value(inside)
+            if obj_in is None:
                 return "unresolved", x, None
-            pt = rep.x
-        verdict = _fz.verify_point(
-            model, pt, with_objective=True, evaluator=ev, variables=variables, logic=logic
-        )
+            if not crosses(obj_in + worse):
+                return "tolerance", x, None
     except Exception as exc:  # the judge failed: say so, and vouch for neither side
         _logging.getLogger("discopt.solver").warning(
             "a verified point contradicting the result could not be judged (%s: %s)",
@@ -7244,15 +7290,11 @@ def _judge_contradiction(model: "Model", result: "SolveResult", x: dict, crosses
             exc,
         )
         return "unresolved", x, None
-    if not verdict.ok or verdict.objective is None:
-        return "unresolved", x, None
-    if not crosses(float(verdict.objective)):
-        return "tolerance", x, None
     moved, off = {}, 0
     for v in variables:
         moved[v.name] = pt[off : off + int(v.size)].reshape(np.shape(x[v.name]))
         off += int(v.size)
-    return "refuted", moved, float(verdict.objective)
+    return "refuted", moved, obj
 
 
 def _withdraw_contradicted_proof(result: "SolveResult", verdict: str) -> None:
@@ -7363,7 +7405,9 @@ def _adopt_verified_incumbent(
         return _ci_ref - _s * value > _ci_inv_tol_fn(_ci_ref, _s * value)
 
     if _ci_claim and _ci_crosses(float(obj)):
-        verdict, x, moved_obj = _judge_contradiction(model, result, x, _ci_crosses, declared)
+        verdict, x, moved_obj = _judge_contradiction(
+            model, x, _ci_crosses, infeasible=result.status == "infeasible", declared=declared
+        )
         if verdict == "tolerance":
             _ci_log.warning(
                 "%s %.12g: %s, but only within the feasibility tolerance, which does not "

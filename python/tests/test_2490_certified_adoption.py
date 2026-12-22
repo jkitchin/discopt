@@ -19,7 +19,7 @@ import logging
 import discopt.modeling as dm
 import numpy as np
 import pytest
-from discopt.modeling.core import SolveResult, _adopt_verified_incumbent
+from discopt.modeling.core import SolveResult, _adopt_verified_incumbent, _judge_contradiction
 from discopt.validation import feasibility as F
 from discopt.validation.feasibility import verify_point
 
@@ -221,3 +221,18 @@ def test_a_real_certificate_survives_a_tolerance_feasible_seed(caplog):
     assert "only within the feasibility tolerance" in caplog.text
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(1.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("ref,verdict", [(0.0, "tolerance"), (1.0, "refuted")])
+def test_a_crossing_within_evaluation_noise_is_not_a_refutation(ref, verdict):
+    """#2798's shape: 1e10-sized terms cancel, so the row is only known to ~1e-4."""
+    p, q, k = 1e4 + 1 / 3, 1e4 + 1 / 7, 1e6
+    m = dm.Model("cancel")
+    u = m.continuous("u", lb=p, ub=p)
+    w = m.continuous("w", lb=q, ub=q)
+    t = m.continuous("t", lb=-100.0, ub=100.0)
+    m.subject_to(k * u - k * w - (k * p - k * q) <= t)
+    m.minimize(t)
+    x = {"u": p, "w": q, "t": -2e-5}
+    got = _judge_contradiction(m, x, lambda v: ref - v > 1e-5, infeasible=False)
+    assert got[0] == verdict
