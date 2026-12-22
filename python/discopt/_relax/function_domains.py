@@ -1,18 +1,18 @@
 """Linear rows implied by the domains of a model's functions (#1979).
 
 ``log(t)``, ``log2``, ``log10`` and ``sqrt(t)`` are real only for ``t >= 0`` (``log``
-for ``t > 0``), ``log1p(t)`` for ``t >= -1``, and ``t ** p`` with a constant
-non-integer ``p`` for ``t >= 0``; :data:`CLOSED_DOMAINS` lists the rest. A model is
-evaluable -- and a point can be its optimum -- only where those hold, the same semantics the interval rules already
-assume (``interval_pow`` clamps the base; the backward ``log`` rule maps ``(-inf, hi]``
-to ``[0, e^hi]``). When the argument ``t`` is AFFINE in the model's variables, the
-domain is a linear row ``t >= lo``, and handing it to the LP relaxation and to OBBT
-lets them use it: on ``ex8_5_*`` the objective's ``log(x3 - x5)`` gives
-``x3 - x5 >= 0``, which with the model's linear rows (``x5 = 0.14998 * (x0 + x1 + x2)``,
-``x0 + x1 + x2 = 1``) puts ``x3 >= 0.14998`` -- the bound that moves the objective's
-``x4 / x3`` pole off the box. A single-variable argument is a plain bound, which the
-FBBT domain pass (``presolve/fbbt.rs`` ``impose_function_domains``) already applies,
-so only arguments over two or more variables are returned.
+for ``t > 0``), ``log1p(t)`` for ``t >= -1``, and ``t ** p`` with a constant non-integer
+``p`` for ``t >= 0``; :data:`CLOSED_DOMAINS` lists the rest. A model is evaluable -- and
+a point can be its optimum -- only where those hold, the same semantics the interval
+rules already assume (``interval_pow`` clamps the base; the backward ``log`` rule maps
+``(-inf, hi]`` to ``[0, e^hi]``). When the argument ``t`` is AFFINE in the model's
+variables, the domain is a linear row ``t >= lo``, and handing it to the LP relaxation
+and to OBBT lets them use it: on ``ex8_5_*`` the objective's ``log(x3 - x5)`` gives ``x3
+- x5 >= 0``, which with the model's linear rows (``x5 = 0.14998 * (x0 + x1 + x2)``, ``x0
++ x1 + x2 = 1``) puts ``x3 >= 0.14998`` -- the bound that moves the objective's ``x4 /
+x3`` pole off the box. A single-variable argument is a plain bound, which the FBBT
+domain pass (``presolve/fbbt.rs`` ``impose_function_domains``) already applies, so only
+arguments over two or more variables are returned.
 
 Gated, with the FBBT sign/domain rules, by ``DISCOPT_FBBT_SIGN_DOMAIN`` (default ON
 since its bundle graduation; ``=0`` opts out).
