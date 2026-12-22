@@ -18,6 +18,12 @@ import time
 import discopt.modeling as dm
 import discopt.solver as S
 
+# The deadline tests inject ``_DELAY_S`` into the stretch they guard and allow half of
+# it. The slack covers a runner pausing the process between the budget's clock read and
+# the call: 1 ms was too little for that on CI (1.07 ms on PR #2785, 1.53 ms on main).
+_DELAY_S = 0.5
+_SLACK_S = _DELAY_S / 2
+
 
 def _model() -> dm.Model:
     m = dm.Model("clock")
@@ -68,7 +74,7 @@ def test_model_solve_charges_work_after_prework_to_the_primary(monkeypatch):
     def slow_reset(model):
         n_reset.append(1)
         if len(n_reset) == 2:
-            time.sleep(0.5)
+            time.sleep(_DELAY_S)
         return orig_reset(model)
 
     seen = []
@@ -87,13 +93,13 @@ def test_model_solve_charges_work_after_prework_to_the_primary(monkeypatch):
     assert seen, "solve_model was never called"
     t_call, primary_tl = seen[0]
     # The primary's deadline, as handed to it, does not pass the caller's.
-    assert t_call + primary_tl <= t0 + tl + 1e-3
+    assert t_call + primary_tl <= t0 + tl + _SLACK_S
 
 
 def test_work_before_the_primary_starts_is_charged_to_it(monkeypatch):
     """The scopes ``Model.solve`` enters between sizing the primary's limit and calling
-    it are charged too (PR #2782 CI: about 1.5 ms there overshot the 1 ms slack above).
-    A 50 ms delay on entering the deadline scope makes it deterministic."""
+    it are charged too (about 1.5 ms there on PR #2782's CI).
+    A delay on entering the deadline scope makes it deterministic."""
     import discopt._relax.deadline as DL
 
     orig_scope = DL.deadline_scope
@@ -101,7 +107,7 @@ def test_work_before_the_primary_starts_is_charged_to_it(monkeypatch):
 
     def slow_scope(*a, **k):
         entered.append(1)
-        time.sleep(0.05)
+        time.sleep(_DELAY_S)
         return orig_scope(*a, **k)
 
     seen = []
@@ -119,7 +125,7 @@ def test_work_before_the_primary_starts_is_charged_to_it(monkeypatch):
     assert entered, "the injected delay never ran"
     assert seen, "solve_model was never called"
     t_call, primary_tl = seen[0]
-    assert t_call + primary_tl <= t0 + tl + 1e-3
+    assert t_call + primary_tl <= t0 + tl + _SLACK_S
 
 
 def _dependent_model() -> dm.Model:
@@ -189,7 +195,8 @@ def test_solve_raises_the_gc_threshold_once_and_restores_it(monkeypatch):
 
 def test_the_primary_keeps_back_time_for_the_work_after_the_search(monkeypatch):
     """The primary's limit ends ``_EPILOGUE_RESERVE_PASSES`` declared passes before
-    the caller's deadline; the pass is timed on the model (here made 0.1 s)."""
+    the caller's deadline; the pass is timed on the model (here made
+    ``_DELAY_S``), so losing even one pass of the reserve overshoots the slack."""
     import discopt.validation.feasibility as F
     from discopt.modeling import core
 
@@ -199,7 +206,7 @@ def test_the_primary_keeps_back_time_for_the_work_after_the_search(monkeypatch):
     def slow_dv(model):
         n_dv.append(1)
         if len(n_dv) == 1:
-            time.sleep(0.1)
+            time.sleep(_DELAY_S)
         return orig_dv(model)
 
     seen = []
@@ -211,13 +218,14 @@ def test_the_primary_keeps_back_time_for_the_work_after_the_search(monkeypatch):
 
     monkeypatch.setattr(F, "declared_variables", slow_dv)
     monkeypatch.setattr(S, "solve_model", spy)
-    tl = 20.0
+    tl = 60.0  # the reserve is capped at a twentieth of the limit: keep it under that
     t0 = time.perf_counter()
     _model().solve(time_limit=tl)
     assert n_dv and seen
     t_call, primary_tl = seen[0]
-    reserve = core._EPILOGUE_RESERVE_PASSES * 0.1
-    assert t_call + primary_tl <= t0 + tl - reserve + 1e-3
+    reserve = core._EPILOGUE_RESERVE_PASSES * _DELAY_S
+    assert reserve < 0.05 * tl, "the cap decides, not the passes"
+    assert t_call + primary_tl <= t0 + tl - reserve + _SLACK_S
 
 
 def test_linear_context_is_unchanged_with_time_left_and_absent_past_its_deadline():
