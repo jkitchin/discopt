@@ -23,7 +23,7 @@
 
 use std::borrow::Cow;
 
-use super::linsolve::{node_feral_lu, FeralLU, LinearSolver};
+use super::linsolve::{node_feral_lu, FeralLU, LinError, LinearSolver};
 use super::scaling::{ScaledLp, Scaling};
 use super::sparse::SparseCols;
 use super::{LpSolve, LpStatus, SimplexOptions};
@@ -2258,6 +2258,50 @@ pub(super) struct Simplex<'a> {
     live_updates: Option<usize>,
 }
 
+/// A pivot's solve result: dense values with the ascending list of their nonzeros, so
+/// the per-pivot loops visit only those. The buffers live as long as the loop.
+struct PivotVec {
+    v: Vec<f64>,
+    nz: Vec<usize>,
+    /// Right-hand side and result of a sparse solve.
+    rhs: Vec<(usize, f64)>,
+    entries: Vec<(usize, f64)>,
+}
+
+impl PivotVec {
+    fn new(m: usize) -> Self {
+        PivotVec {
+            v: vec![0.0; m],
+            nz: Vec::new(),
+            rhs: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// List the nonzeros of `v` after a dense solve.
+    fn index(&mut self) {
+        self.nz.clear();
+        let nonzero = |(i, x): (usize, &f64)| (*x != 0.0).then_some(i);
+        self.nz
+            .extend(self.v.iter().enumerate().filter_map(nonzero));
+    }
+
+    fn clear(&mut self) {
+        for &i in &self.nz {
+            self.v[i] = 0.0;
+        }
+        self.nz.clear();
+    }
+
+    /// `entries` (ascending) into the cleared `v`.
+    fn scatter(&mut self) {
+        for &(i, x) in &self.entries {
+            self.v[i] = x;
+            self.nz.push(i);
+        }
+    }
+}
+
 impl<'a> Simplex<'a> {
     fn new(lp: &'a LpView<'a>, b: &'a [f64], opts: &SimplexOptions) -> Self {
         Self::new_from_cols(
@@ -2324,13 +2368,63 @@ impl<'a> Simplex<'a> {
     /// `sign_i · e_i`, sign chosen at init so the starting residual is ≥ 0.
     fn column(&self, j: usize, art_sign: &[f64]) -> Vec<f64> {
         let mut col = vec![0.0; self.m];
+        self.scatter_column(j, art_sign, &mut col);
+        col
+    }
+
+    /// [`Self::column`] into a zeroed `col`.
+    fn scatter_column(&self, j: usize, art_sign: &[f64], col: &mut [f64]) {
         if j < self.n {
-            self.cols.scatter(j, &mut col);
+            self.cols.scatter(j, col);
         } else {
             let i = j - self.n;
             col[i] = art_sign[i];
         }
-        col
+    }
+
+    /// `out = B⁻¹ A_q`, solved sparse when `kept`.
+    fn entering_column(
+        &mut self,
+        q: usize,
+        art_sign: &[f64],
+        kept: bool,
+        out: &mut PivotVec,
+    ) -> Result<(), LinError> {
+        if !kept {
+            out.v.fill(0.0);
+            self.scatter_column(q, art_sign, &mut out.v);
+            self.lu.ftran(&mut out.v)?;
+            out.index();
+            return Ok(());
+        }
+        out.clear();
+        out.rhs.clear();
+        if q < self.n {
+            let (rows, vals) = self.cols.col(q);
+            out.rhs
+                .extend(rows.iter().copied().zip(vals.iter().copied()));
+        } else {
+            out.rhs.push((q - self.n, art_sign[q - self.n]));
+        }
+        self.lu.ftran_sparse(self.m, &out.rhs, &mut out.entries)?;
+        out.scatter();
+        Ok(())
+    }
+
+    /// `out = e_slotᵀ B⁻¹`, solved sparse when `kept`.
+    fn pivot_row(&mut self, slot: usize, kept: bool, out: &mut PivotVec) -> Result<(), LinError> {
+        if !kept {
+            out.v.fill(0.0);
+            out.v[slot] = 1.0;
+            self.lu.btran(&mut out.v)?;
+            out.index();
+            return Ok(());
+        }
+        out.clear();
+        self.lu
+            .btran_sparse(self.m, &[(slot, 1.0)], &mut out.entries)?;
+        out.scatter();
+        Ok(())
     }
 
     /// Sparse `yᵀ A_j` for column `j` (real column via CSC, artificial via its
@@ -3694,7 +3788,24 @@ impl<'a> Simplex<'a> {
             Vec::new()
         };
         let mut atouched: Vec<usize> = Vec::new();
-        let mut rows_nz: Vec<usize> = Vec::new();
+        // Columns pricing can enter, ascending. A fixed column never enters (see
+        // `primal_skip_fixed`), its box does not change inside a loop, and phase 2 pins
+        // every artificial, so on a lifted relaxation this drops a third of the sweep.
+        let priced: Vec<usize> = (0..self.na)
+            .filter(|&j| !(skip_fixed && self.lb[j] >= self.ub[j]))
+            .collect();
+        crate::profile::incr_by(
+            crate::profile::Ctr::PrimalFixedNotPriced,
+            (self.na - priced.len()) as u64,
+        );
+        // A kept solver ([`Self::resolve`], #2676) takes its pivot solves sparse in and
+        // out and solves the pivot row once per pivot. Not for one-shot solves: the
+        // sparse solves sum in another order, and the second row solve is charged to the
+        // deterministic work budget, so both would move existing results.
+        let kept = self.live_updates.is_some();
+        let mut alpha = PivotVec::new(m);
+        let mut rho = PivotVec::new(m);
+        let mut col = vec![0.0f64; m];
         for _iter in 0..self.max_iter {
             // #2705: the ticks of this pivot's solves HiGHS's primal charges to its
             // refactorization clock (`HEkkPrimal::update`): the entering column's
@@ -3748,7 +3859,7 @@ impl<'a> Simplex<'a> {
             let mut enter_dj = 0.0f64;
             let mut best_score = 0.0f64;
             let _t_sweep = crate::profile::Timer::new(crate::profile::Phase::PriceSweep);
-            for j in 0..self.na {
+            for &j in &priced {
                 if self.stat[j] == BASIC {
                     continue;
                 }
@@ -3776,16 +3887,6 @@ impl<'a> Simplex<'a> {
                     (self.stat[j] == AT_LOWER && dj < -self.tol)
                         || (self.stat[j] == AT_UPPER && dj > self.tol)
                 };
-                // A fixed column (`lb == ub`: an equation's slack, an artificial
-                // pinned to `[0, 0]` in phase 2) cannot move, so its reduced cost
-                // says nothing about optimality. Entering one takes a zero step: a
-                // zero bound flip, or a degenerate exchange that makes it basic at
-                // its value and changes `y`, after which the vertex the dual
-                // certified prices as non-optimal again (see `primal_skip_fixed`).
-                if improving && skip_fixed && self.lb[j] >= self.ub[j] {
-                    crate::profile::incr(crate::profile::Ctr::PrimalFixedNotPriced);
-                    continue;
-                }
                 if improving {
                     if bland {
                         enter = Some(j);
@@ -3857,10 +3958,9 @@ impl<'a> Simplex<'a> {
             };
 
             // direction α = B⁻¹ A_q
-            let mut alpha = self.column(q, art_sign);
             {
                 let _t = crate::profile::Timer::new(crate::profile::Phase::AlphaFtran);
-                if self.lu.ftran(&mut alpha).is_err() {
+                if self.entering_column(q, art_sign, kept, &mut alpha).is_err() {
                     crate::profile::incr(crate::profile::Ctr::PrimalExitAlphaFtranFail);
                     return Err(LpStatus::Numerical);
                 }
@@ -3873,8 +3973,8 @@ impl<'a> Simplex<'a> {
                 // again (no pivot taken). Otherwise the exact d_q drives the update.
                 let mut cb_alpha = 0.0;
                 let mut mag = cost[q].abs();
-                for (i, &a) in alpha.iter().enumerate() {
-                    let t = cost[self.basis[i]] * a;
+                for &i in &alpha.nz {
+                    let t = cost[self.basis[i]] * alpha.v[i];
                     cb_alpha += t;
                     mag += t.abs();
                 }
@@ -3909,8 +4009,8 @@ impl<'a> Simplex<'a> {
             };
             // pass 1: largest step under δ-expanded bounds
             let mut t_pass1 = cap;
-            for i in 0..m {
-                let delta = -dir * alpha[i];
+            for &i in &alpha.nz {
+                let delta = -dir * alpha.v[i];
                 let bi = self.basis[i];
                 if delta < -self.tol {
                     let lb = self.lb[bi];
@@ -3936,8 +4036,8 @@ impl<'a> Simplex<'a> {
             let mut leave_slot: Option<usize> = None;
             let mut leave_to_upper = false;
             let mut best_pivot = 0.0f64;
-            for i in 0..m {
-                let delta = -dir * alpha[i];
+            for &i in &alpha.nz {
+                let delta = -dir * alpha.v[i];
                 let bi = self.basis[i];
                 let (t_true, to_upper) = if delta < -self.tol {
                     let lb = self.lb[bi];
@@ -3954,8 +4054,8 @@ impl<'a> Simplex<'a> {
                 } else {
                     continue;
                 };
-                if t_true <= t_pass1 + self.tol && alpha[i].abs() > best_pivot {
-                    best_pivot = alpha[i].abs();
+                if t_true <= t_pass1 + self.tol && alpha.v[i].abs() > best_pivot {
+                    best_pivot = alpha.v[i].abs();
                     leave_slot = Some(i);
                     leave_to_upper = to_upper;
                     t_max = t_true;
@@ -3994,7 +4094,7 @@ impl<'a> Simplex<'a> {
                 for i in 0..m {
                     let bi = self.basis[i];
                     if bi < self.n {
-                        ray[bi] = -dir * alpha[i];
+                        ray[bi] = -dir * alpha.v[i];
                     }
                 }
                 // #1008: certify the ray before CLAIMING unboundedness.
@@ -4014,7 +4114,7 @@ impl<'a> Simplex<'a> {
                 // status that routes into `dense_retry`'s robust LU path (§3:
                 // refuse loudly rather than claim). A genuine unbounded ray passes
                 // untouched, so no true `Unbounded` is downgraded.
-                if self.ray_certifies_unbounded(&mut ray, cost, &alpha) {
+                if self.ray_certifies_unbounded(&mut ray, cost, &alpha.v) {
                     crate::profile::incr(crate::profile::Ctr::UnboundedRayCertified);
                     self.unbounded_ray = ray;
                     return Err(LpStatus::Unbounded);
@@ -4035,12 +4135,12 @@ impl<'a> Simplex<'a> {
                 // FTRAN's roundoff floor (`ε·max|α|`) are not treated as real — a
                 // garbage FTRAN that zeroes every α (QPLIB_2170) still finds no
                 // blocker and is refused as before. Capped at `m + 64` rescues.
-                let amax = alpha.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+                let amax = alpha.v.iter().fold(0.0f64, |a, v| a.max(v.abs()));
                 let floor = f64::EPSILON * amax.max(1.0);
                 let mut rescue: Option<(usize, f64, bool)> = None;
                 for i in 0..m {
                     let bi = self.basis[i];
-                    let delta = -dir * alpha[i];
+                    let delta = -dir * alpha.v[i];
                     if delta.abs() <= floor || delta.abs() > self.tol {
                         continue;
                     }
@@ -4082,32 +4182,32 @@ impl<'a> Simplex<'a> {
             // column. On disagreement the current basis is refactorized and the
             // iteration repeated, so a pivot that only drift made nonzero is never
             // taken (it would leave a singular basis to refactorize).
+            // `rho` holds this pivot's row of `B⁻¹` already (a kept solver only).
+            let mut have_rho = false;
             if let Some(slot) = leave_slot {
-                if updates > 0 && self.lu.wants_pivot_verify() {
-                    let mut rho = vec![0.0; m];
-                    rho[slot] = 1.0;
-                    if self.lu.btran(&mut rho).is_ok() {
-                        rho_tick = self.lu.last_solve_tick();
-                        let arq = self.col_dot(q, &rho, art_sign);
-                        if self.lu.pivot_in_trouble(alpha[slot], arq, updates) {
-                            crate::profile::incr(crate::profile::Ctr::PrimalPivotTroubleRefactors);
-                            crate::profile::incr(crate::profile::Ctr::Refactorizations);
-                            if self.refactorize(art_sign).is_err() {
-                                crate::profile::incr(crate::profile::Ctr::PrimalExitRefacFail);
-                                return Err(LpStatus::Numerical);
-                            }
-                            xb = self.basic_values(art_sign).map_err(|_| {
-                                crate::profile::incr(
-                                    crate::profile::Ctr::PrimalExitXbAfterRefacFail,
-                                );
-                                LpStatus::Numerical
-                            })?;
-                            dvec = None;
-                            updates = 0;
-                            since_xb_refresh = 0;
-                            refac_work_budget = self.lu.factor_nnz();
-                            continue;
+                if updates > 0
+                    && self.lu.wants_pivot_verify()
+                    && self.pivot_row(slot, kept, &mut rho).is_ok()
+                {
+                    have_rho = kept;
+                    rho_tick = self.lu.last_solve_tick();
+                    let arq = self.col_dot(q, &rho.v, art_sign);
+                    if self.lu.pivot_in_trouble(alpha.v[slot], arq, updates) {
+                        crate::profile::incr(crate::profile::Ctr::PrimalPivotTroubleRefactors);
+                        crate::profile::incr(crate::profile::Ctr::Refactorizations);
+                        if self.refactorize(art_sign).is_err() {
+                            crate::profile::incr(crate::profile::Ctr::PrimalExitRefacFail);
+                            return Err(LpStatus::Numerical);
                         }
+                        xb = self.basic_values(art_sign).map_err(|_| {
+                            crate::profile::incr(crate::profile::Ctr::PrimalExitXbAfterRefacFail);
+                            LpStatus::Numerical
+                        })?;
+                        dvec = None;
+                        updates = 0;
+                        since_xb_refresh = 0;
+                        refac_work_budget = self.lu.factor_nnz();
+                        continue;
                     }
                 }
             }
@@ -4136,8 +4236,8 @@ impl<'a> Simplex<'a> {
 
             // Incremental x_B step: basic values move along −dir·α by t_max.
             let q_val = self.nb_value(q); // entering's value before the move
-            for (i, xbi) in xb.iter_mut().enumerate() {
-                *xbi -= dir * t_max * alpha[i];
+            for &i in &alpha.nz {
+                xb[i] -= dir * t_max * alpha.v[i];
             }
 
             match leave_slot {
@@ -4156,7 +4256,7 @@ impl<'a> Simplex<'a> {
                     // Devex reference-weight update — uses the OLD basis (the LU
                     // still factorizes it until `update` below). Pivot element is
                     // α at the leaving row; it is nonzero by the ratio test.
-                    let pivot = alpha[slot];
+                    let pivot = alpha.v[slot];
                     // Set when the pivot row disagrees with the pivot column
                     // (HiGHS `updateVerify`): refactorize after this pivot.
                     let mut verify_refac = false;
@@ -4164,12 +4264,14 @@ impl<'a> Simplex<'a> {
                         // Reduced-cost update from the pivot row α_r = ρᵀA, ρ = B⁻ᵀe_r
                         // (old basis): d_j -= (d_q/α_rq)·α_rj; the leaving column gets
                         // -d_q/α_rq, the entering one 0. Fused with Devex below.
-                        let mut rho = vec![0.0; m];
-                        rho[slot] = 1.0;
                         // A sub-`tol` pivot (the #1597 ray rescue) would make
                         // d_q/α_rq ill-conditioned: re-price exactly instead.
-                        if pivot.abs() > self.tol && self.lu.btran(&mut rho).is_ok() {
-                            rho_tick = self.lu.last_solve_tick();
+                        if pivot.abs() > self.tol
+                            && (have_rho || self.pivot_row(slot, kept, &mut rho).is_ok())
+                        {
+                            if !have_rho {
+                                rho_tick = self.lu.last_solve_tick();
+                            }
                             let d = dvec.as_mut().expect("checked");
                             let theta = d[q] / pivot;
                             let do_devex = !bland && pivot.abs() > self.tol;
@@ -4184,15 +4286,13 @@ impl<'a> Simplex<'a> {
                                 self.row_copy = Some(RowCopy::build(&self.cols, m, self.n));
                             }
                             let rc = self.row_copy.take().expect("row copy built above");
-                            rows_nz.clear();
-                            rows_nz.extend((0..m).filter(|&i| rho[i] != 0.0));
                             let row_work: usize =
-                                rows_nz.iter().map(|&i| rc.ptr[i + 1] - rc.ptr[i]).sum();
+                                rho.nz.iter().map(|&i| rc.ptr[i + 1] - rc.ptr[i]).sum();
                             let mut verify_fail = false;
                             if 2 * row_work < rc.nnz {
                                 crate::profile::incr(crate::profile::Ctr::PrimalRowPriceSparse);
-                                for &i in &rows_nz {
-                                    let r = rho[i];
+                                for &i in &rho.nz {
+                                    let r = rho.v[i];
                                     for k in rc.ptr[i]..rc.ptr[i + 1] {
                                         let j = rc.col[k];
                                         if !amark[j] {
@@ -4231,13 +4331,13 @@ impl<'a> Simplex<'a> {
                                 atouched.clear();
                             } else {
                                 crate::profile::incr(crate::profile::Ctr::PrimalRowPriceDense);
-                                let arq = self.col_dot(q, &rho, art_sign);
+                                let arq = self.col_dot(q, &rho.v, art_sign);
                                 if (arq - pivot).abs() > 1e-7 * pivot.abs().max(1.0) {
                                     verify_fail = true;
                                 }
                                 for j in 0..self.na {
                                     if self.stat[j] != BASIC && j != q {
-                                        let arj = self.col_dot(j, &rho, art_sign);
+                                        let arj = self.col_dot(j, &rho.v, art_sign);
                                         if arj != 0.0 {
                                             d[j] -= theta * arj;
                                             if do_devex {
@@ -4306,11 +4406,18 @@ impl<'a> Simplex<'a> {
                     // the entering variable now occupies this slot
                     xb[slot] = q_val + dir * t_max;
                     // factorization update with the entering column
-                    let col = self.column(q, art_sign);
+                    self.scatter_column(q, art_sign, &mut col);
                     let need_refac = {
                         let _t = crate::profile::Timer::new(crate::profile::Phase::FtUpdate);
                         self.lu.update(slot, &col).is_err()
                     };
+                    if q < self.n {
+                        for &r in self.cols.col(q).0 {
+                            col[r] = 0.0;
+                        }
+                    } else {
+                        col[q - self.n] = 0.0;
+                    }
                     updates += 1;
                     // Refactorize on: a failed FT update, the fixed refactorization interval, or
                     // the adaptive work gate (accumulated bump-update work exceeded

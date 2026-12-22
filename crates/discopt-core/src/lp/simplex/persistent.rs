@@ -50,6 +50,12 @@ pub struct PersistentLp {
     general_solves: usize,
 }
 
+/// Where the general route starts; see [`PersistentLp::solve_live`].
+enum Start {
+    Kept,
+    Ended(Basis),
+}
+
 fn past(opts: &SimplexOptions) -> bool {
     opts.deadline
         .is_some_and(|d| std::time::Instant::now() >= d)
@@ -99,12 +105,12 @@ impl PersistentLp {
     /// Solve for the costs `c` (length `n`). The result is in original coordinates.
     pub fn solve(&mut self, c: &[f64], opts: &SimplexOptions) -> LpSolve {
         self.prob.set_c(c);
-        let mut from_basis = true;
-        if let Some(sol) = self.solve_live(c, opts, &mut from_basis) {
+        let mut start = Start::Kept;
+        if let Some(sol) = self.solve_live(c, opts, &mut start) {
             return sol;
         }
         self.general_solves += 1;
-        let sol = self.solve_general(c, opts, from_basis);
+        let sol = self.solve_general(c, opts, start);
         if sol.status == LpStatus::Optimal && sol.basis.basic_vars.len() == self.m {
             self.basis = Some(sol.basis.clone());
         }
@@ -112,15 +118,19 @@ impl PersistentLp {
     }
 
     /// The solve from the kept factorization; `None` hands the LP to the general route.
-    /// `from_basis` turns false when phase 2 ran from the basis and broke down: the
-    /// general route then starts cold. Measured on a gastrans582 OBBT probe whose optimum
-    /// failed the audit: the warm dual from the same basis broke down as well and cost
-    /// 3.9 s, against 0.13 s for the cold dual.
+    /// `start` is then where that route begins: the kept basis when no solver could be
+    /// built on it, and the basis phase 2 ended on when it broke down.
+    ///
+    /// Nearly every breakdown measured (gastrans582 OBBT: 6 of 8 in 80 solves) is an
+    /// optimum whose basic values had drifted past a bound, so the audit refused it. Its
+    /// prices are optimal, so the dual simplex repairs it in a few pivots, as HiGHS's
+    /// primal cleanup does. The basis this solve started from is the wrong place: the
+    /// dual broke down there too, 3.9 s against 0.13 s for the cold dual.
     fn solve_live(
         &mut self,
         c: &[f64],
         opts: &SimplexOptions,
-        from_basis: &mut bool,
+        start: &mut Start,
     ) -> Option<LpSolve> {
         let mut live = match self.live.take() {
             Some(s) => s,
@@ -151,18 +161,22 @@ impl PersistentLp {
             // Out of time: the general route would only start over.
             LpStatus::IterLimit if past(opts) => Some(sol),
             _ => {
-                *from_basis = false;
+                *start = Start::Ended(sol.basis);
                 None
             }
         }
     }
 
-    fn solve_general(&self, c: &[f64], opts: &SimplexOptions, from_basis: bool) -> LpSolve {
+    fn solve_general(&self, c: &[f64], opts: &SimplexOptions, start: Start) -> LpSolve {
         let _steering_only = ExactFarkasNotNeeded::enter();
         let mut o = opts.clone();
         milp_lp_members(&mut o);
-        if let Some(start) = self.basis.as_ref().filter(|_| from_basis) {
-            if let Some(sol) = self.solve_warm(c, start, &o) {
+        let start = match start {
+            Start::Kept => self.basis.clone(),
+            Start::Ended(b) => (b.basic_vars.len() == self.m).then_some(b),
+        };
+        if let Some(start) = start {
+            if let Some(sol) = self.solve_warm(c, &start, &o) {
                 return sol;
             }
             if past(opts) {
@@ -362,6 +376,35 @@ mod tests {
         let s = h.solve(&[-1.0, -1.0, 0.0, 0.0], &SimplexOptions::default());
         assert_eq!(s.status, LpStatus::Optimal);
         assert!((s.obj + 3.0).abs() <= 1e-9);
+    }
+
+    #[test]
+    fn a_basis_past_its_bounds_is_repaired_by_the_dual_2676() {
+        use crate::profile::{counter, reset, set_enabled, Ctr};
+        let _guard = crate::profile::test_guard();
+        // min x0 + 2 x1, x0 + x1 = 3, x0 <= 2: the basis {x0} has optimal prices
+        // (x1's reduced cost is 1) and x0 = 3, past its bound, which is the state
+        // drift leaves phase 2 in.
+        let a = SparseCols::from_csc(vec![0, 1, 2], vec![0, 0], vec![1.0, 1.0]);
+        let mut h = PersistentLp::new(a, 1, 2, &[3.0], &[0.0, 0.0], &[2.0, 5.0]);
+        let c = [1.0, 2.0];
+        h.prob.set_c(&c);
+        let ended = Start::Ended(Basis {
+            col_status: vec![1, 0],
+            basic_vars: vec![0],
+            dse: None,
+        });
+        reset();
+        set_enabled(true);
+        let s = h.solve_general(&c, &SimplexOptions::default(), ended);
+        let (pivots, cold) = (counter(Ctr::DualPivots), counter(Ctr::ColdDualAttempts));
+        set_enabled(false);
+        assert_eq!(s.status, LpStatus::Optimal);
+        assert!((s.obj - 4.0).abs() <= 1e-9);
+        assert!(
+            pivots >= 1 && cold == 0,
+            "{pivots} dual pivots, {cold} cold solves"
+        );
     }
 
     #[test]
