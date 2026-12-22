@@ -26498,11 +26498,15 @@ row-scaled tolerance (`validation/feasibility.py`, "Tolerance"). Every rejection
 bundle, attribution and graduation panels above is one of these three, none of them an
 infeasible incumbent under that standard:
 
-| instance | arms | rows and violation (absolute) | scale | `verify_point` |
-|---|---|---|---|---|
-| nd_netgen-2000-2-5-a-a-ns_7 | OFF and ON | `constraint_0` 2128.24 (OFF), `constraint_22` 54.9 (ON) | objective 5.46e10 (OFF), 9.83e9 (ON) | OFF point re-solved and checked: passes |
-| nd_netgen-2000-3-4-b-a-ns_7 | ON (and OFF where found) | `constraint_313` 1.3e-4, `constraint_800` 2.1e-4, `constraint_917` 9.4e-3 | objective 1.26e8 | re-solved with `UC_LP_RERUN` alone and with `FAST_COVER`: passes |
-| gams02 | OFF and ON | `constraint_864` 2.0e-3 (sense ==) | terms 1e7-1e14 | passes, re-checked on `main` in #2770's report and in section 183; not re-solved here (no point in that probe) |
+- *nd_netgen-2000-2-5-a-a-ns_7* (OFF and ON): `constraint_0` violated by 2128.24 (OFF)
+  and `constraint_22` by 54.9 (ON), at objectives 5.46e10 and 9.83e9. The OFF point,
+  re-solved and checked, passes `verify_point`.
+- *nd_netgen-2000-3-4-b-a-ns_7* (ON, and OFF where found): `constraint_313` 1.3e-4,
+  `constraint_800` 2.1e-4, `constraint_917` 9.4e-3, at objective 1.26e8. Re-solved
+  with `UC_LP_RERUN` alone and with `FAST_COVER`: passes.
+- *gams02* (OFF and ON): equality `constraint_864` off by 2.0e-3 (1.1e-5 on another
+  run), on terms of 1e7-1e14. Passes, as re-checked on `main` in #2770's report and in
+  section 183; not re-solved here (that probe found no point).
 
 An incumbent the panel rejects on any other instance, or one `verify_point` rejects, is
 a real failure and is not covered by this table.
