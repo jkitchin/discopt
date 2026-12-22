@@ -32,18 +32,18 @@ from __future__ import annotations
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from discopt.decomposition._linear import (
     extract_linear,
     gap_closed,
-    refuse_bulk_rows,
     relative_gap,
     solution_dict,
 )
 from discopt.decomposition.graph import kernels
+from discopt.decomposition.graph.base import _BRIDGE_SCAN_BUDGET
 from discopt.decomposition.structure import (
     DecompositionStructure,
     detect_decomposition,
@@ -197,13 +197,22 @@ def solve_lagrangian(
     # coefficient extraction below walks an un-canonicalized shared sum
     # (``r = r + r`` repeated, #2100) as a tree -- exponential, a hang.
     model.validate()
-    refuse_bulk_rows(model, "Lagrangian relaxation")
+    detected = structure is None
     if structure is None:
         structure = detect_decomposition(model)
 
     lin = extract_linear(model)
     n = lin.n
     coupling_src = set(structure.coupling_constraints)
+    if not coupling_src and detected:
+        # The detector works on whole variable arrays, and a model read from a file is one
+        # array, so it sees a single block there. Look again at single columns and rows.
+        found, _ = kernels.bridge_cliques_status(
+            [sup.tolist() for sup in lin.row_supports()], n, _BRIDGE_SCAN_BUDGET
+        )
+        if found:
+            lin = replace(lin, row_source=list(range(len(lin.sense))))
+            coupling_src = set(found)
     if not coupling_src:
         raise NotImplementedError(
             "Lagrangian relaxation found no coupling constraints to dualize. "

@@ -9701,6 +9701,11 @@ class Model:
         Accepts the :class:`Constraint` object added via :meth:`subject_to`, or
         its name string. Coupling constraints are the linking rows whose removal
         separates the model into independent blocks.
+
+        Rows added in bulk (:meth:`add_linear_constraints`) are marked by the ``name``
+        given there, which marks the whole block, or one row at a time by ``"{name}_{r}"``.
+        :func:`from_mps` and :func:`from_lp` name their blocks by sense: ``"le"``,
+        ``"ge"`` and ``"eq"``.
         """
         if isinstance(constraint, str):
             self._coupling_keys.add(constraint)
