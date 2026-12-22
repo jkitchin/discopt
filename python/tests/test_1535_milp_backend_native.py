@@ -154,7 +154,11 @@ def test_node_callback_fires_with_values_in_the_users_sense(maximize):
     counts = [c.node_count for c in seen]
     assert counts == sorted(counts) and counts[-1] <= res.node_count
     last = seen[-1]
-    assert last.x_relaxation.shape == (20,)
+    # #2782 review: every context carries a relaxation point. A batch whose node LPs
+    # all stopped on the objective bound (``DISCOPT_HIGHS_LP_OBJ_BOUND``) has none and
+    # is not reported, rather than reported with ``None``.
+    assert all(c.x_relaxation is not None and c.x_relaxation.shape == (20,) for c in seen)
+    assert all(c.node_bound is not None for c in seen)
     assert last.incumbent_obj == pytest.approx(res.objective, abs=1e-4)
     assert last.best_bound is not None
     for c in seen:

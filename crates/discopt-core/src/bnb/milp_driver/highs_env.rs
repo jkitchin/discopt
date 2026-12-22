@@ -77,6 +77,11 @@ thread_local! {
     /// Overrides `DISCOPT_HIGHS_DIVE_RELIABILITY_RESET` for this thread (#2445).
     pub(super) static FORCE_DIVE_RELIABILITY_RESET: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// Overrides `DISCOPT_HIGHS_LP_OBJ_BOUND` for this thread.
+    pub(super) static FORCE_LP_OBJ_BOUND: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Node LPs pruned at their objective bound on this thread (`super::node_lp`).
+    pub(super) static OBJ_BOUND_PRUNES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Limits and tolerances for [`run`].
@@ -764,16 +769,15 @@ pub(super) fn node_iteration_limit(
 /// diverging node HiGHS's round adds 3 rows and raises the bound by 3,762 while
 /// discopt's adds 1 row and 164; downstream discopt is weaker on 1,349 of 1,727 boxes.
 ///
-/// Default OFF: its 2026-11-26 §5 panel (MIPLIB-38 + M, 2,000 nodes) was bar-1 clean
-/// with -35 % nodes over the both-certified rows, but lost bell5's certificate at the
-/// node cap (one draw; four permutations all favour the flag) and failed bars 2a/2e.
-/// It graduates as a member of `DISCOPT_HIGHS_CONFIG` on a passing re-panel; the row
-/// is in `docs/dev/flag-retirement-audit.md`.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 193); `=0` opts out. Its 2026-11-26 §5 panel alone (MIPLIB-38 + M,
+/// 2,000 nodes) was bar-1 clean with -35 % nodes over the both-certified rows, but
+/// lost bell5's certificate at the node cap and failed bars 2a/2e; the #2674 bundle
+/// it graduated with passed both bars. The row is in `docs/dev/flag-retirement-audit.md`.
 ///
 /// [`RootSeparation::begin_search`]: crate::lp::highs_cutgen::bridge::RootSeparation::begin_search
 pub(super) fn search_sepa_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_SEARCH_SEPA") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
@@ -1331,11 +1335,11 @@ const NODE_BASIS_CAP: usize = 4096;
 /// `DISCOPT_HIGHS_NODE_BASIS`: HiGHS's node basis storage in the HiGHS-design search
 /// (`NodeData::nodeBasis`): a node reached by a backtrack or a queue pick starts its LP
 /// from its parent's optimal basis, not from the last LP solved. Changes the pivot path
-/// only (every node LP is still solved to its own optimum). Default OFF until its
-/// panel; `=1` turns it on.
+/// only (every node LP is still solved to its own optimum). Default ON since 2026-12-21
+/// (graduated with the #2674 bundle, performance-plan section 193); `=0` opts out.
 fn node_basis_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_NODE_BASIS") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
@@ -1346,14 +1350,47 @@ fn node_basis_enabled() -> bool {
     }
 }
 
+/// `DISCOPT_HIGHS_LP_OBJ_BOUND`: HiGHS's LP objective limit on the search's node LPs
+/// (`HighsLpRelaxation::setObjectiveLimit(upper_limit)` before `evaluateNode`): the
+/// dual simplex stops once its dual objective passes the cutoff plus HiGHS's offset
+/// (`max(1000 feastol, |limit| 1e-14)`), and the node is pruned on the safe bound from
+/// the exported duals ([`super::node_lp`]); a bound that does not clear the cutoff
+/// re-solves the LP without the limit. Changes the pivot work and what a pruned node
+/// leaves behind (no LP objective, point or basis), never which nodes the cutoff
+/// prunes. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 193); `=0` opts out.
+fn lp_obj_bound_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_LP_OBJ_BOUND.with(|f| f.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_HIGHS_LP_OBJ_BOUND") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_HIGHS_LP_OBJ_BOUND={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    })
+}
+
+/// HiGHS's `setObjectiveLimit` offset for a non-integral objective, over the solve-space
+/// cutoff `lim`: the dual loop stops above `lim + offset`.
+fn lp_obj_bound_offset(lim: f64) -> f64 {
+    (1000.0 * 1e-6f64).max(lim.abs() * 1e-14)
+}
+
 /// `DISCOPT_HIGHS_SYM_SB_CHILDREN`: symmetry reductions (orbital reduction,
 /// orbitopal and dynamic lex fixing, whichever are on) in each strong-branching child,
 /// over the node's path plus the child's branching, as HiGHS's `strongBranch` calls
 /// `orbitalFixing` / `propagateOrbitopes`. Bound-changing: the child LP, its score and
-/// what it proves change. Default OFF until its panel; `=1` turns it on.
+/// what it proves change.
+/// Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 193); `=0` opts out.
 fn sym_sb_children_enabled() -> bool {
     match std::env::var("DISCOPT_HIGHS_SYM_SB_CHILDREN") {
-        Err(_) => false,
+        Err(_) => true,
         Ok(v) => {
             match v.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => true,
@@ -1521,9 +1558,17 @@ fn proof_row_from_dual(
 }
 
 /// Cut rows the search's LP may carry at once, beyond the root's: bounds the per-LP
-/// cost (the falsified 1d-5 fold doubled it with unmanaged rows).
-fn search_cut_cap(base_rows: usize) -> usize {
-    base_rows.max(100)
+/// cost of discopt's per-node GMI (the falsified 1d-5 fold doubled it with unmanaged
+/// rows). Under `DISCOPT_HIGHS_SEARCH_SEPA` (`hsep_separation`) there is no cap: HiGHS's
+/// `separationRound` bounds the LP by ageing alone (`performAging(true)` after each
+/// `resolveLp`), and with the cap the search LP sat at it and later rounds added
+/// nothing (#2674, enlight_hard: 1,270 nodes uncapped vs 4,036 capped; HiGHS 1,023).
+fn search_cut_cap(base_rows: usize, hsep_separation: bool) -> usize {
+    if hsep_separation {
+        usize::MAX
+    } else {
+        base_rows.max(100)
+    }
 }
 
 /// The row update of HiGHS `performAging(deleteRows)` (`HighsLpRelaxation.cpp:
@@ -1736,6 +1781,9 @@ pub(super) struct HighsEnv<'a, 'b> {
     queue_pruned: f64,
     /// The search's `(treeweight, nleaves, nodes)` at the last node processed.
     progress: (f64, i64, i64),
+    /// When the search started, and this depth's heuristic seconds then
+    /// (`DISCOPT_HIGHS_HEUR_TIME_CHARGE`).
+    search_t0: (std::time::Instant, f64),
     /// Consecutive stall installs (`numStallNodes`).
     stall_nodes: usize,
     /// Strict improvements adopted (`numImprovingSols`).
@@ -2025,7 +2073,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         let base = self.ctx;
         let n0 = base.n_w;
         let lp = self.lp.get_or_insert_with(|| SearchLp::from_base(base));
-        let room = search_cut_cap(base.m_w).saturating_sub(lp.rows.len());
+        let room = search_cut_cap(base.m_w, self.hsep.is_some()).saturating_sub(lp.rows.len());
         let mut add: Vec<GomoryCut> = Vec::new();
         let mut released: Vec<i32> = Vec::new();
         let mut refused: Vec<i32> = Vec::new();
@@ -2256,6 +2304,14 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         self.resolved_untrusted = true;
         if let NodeLpVerdict::Bound { .. } = nl.verdict {
             self.resolved_untrusted = false;
+            // The duals below are the resolve's, on the LP with this round's rows:
+            // HiGHS's `performAging(true)` after `resolveLp` (`HighsSeparation.cpp`,
+            // `separationRound`) ages on them. Appending the rows cleared the flag
+            // (`clear_lp_caches`), and nothing set it again, so the ageing below
+            // returned at once: no row was ever deleted, and once the search LP
+            // reached `search_cut_cap` every later round added nothing (#2674,
+            // enlight_hard: 357 of 380 rounds).
+            self.dual_fresh = true;
             self.eval.basis = Some(nl.sol.basis.clone());
             self.eval.redcost = Some(super::highs_eval::structural_redcost(&ctx, &nl));
             self.eval.last_dual = Some(nl.rc_dual().to_vec());
@@ -2497,12 +2553,41 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
     /// upper-bound refusal, which is for points this search finds (a restarted search's
     /// seed is the earlier incumbent, at exactly that value).
     fn accept_initial(&mut self, x: Vec<f64>, v: f64) {
+        // A seed strictly above the caller's cutoff is not a point this solve may
+        // return (see `accept`). A seed AT the cutoff is kept: a restarted search's
+        // cutoff is the earlier incumbent's value and its seed is that incumbent.
+        if let Some(c) = self.ctx.opts.objective_cutoff.filter(|c| c.is_finite()) {
+            if v > c + 1e-9 * (1.0 + c.abs()) {
+                crate::profile::incr(crate::profile::Ctr::HighsIncumbentAboveCutoff);
+                return;
+            }
+        }
         let held = super::RESTART_UB_SUSPEND.with(|c| c.replace(true));
-        self.accept(x, v);
+        self.accept_point(x, v);
         super::RESTART_UB_SUSPEND.with(|c| c.set(held));
     }
 
+    /// A point this search found. Under an `objective_cutoff` the solve's contract is
+    /// "a point below the cutoff, or `Infeasible`": a caller reads `Infeasible` under
+    /// its cutoff as "nothing beats it" (an optimality proof, or a sub-MIP's "no
+    /// improvement"). HiGHS's `addIncumbent` tests `solobj < upper_bound` only, and
+    /// `upper_bound` starts at infinity whatever `objective_bound` says, so a point
+    /// at or above the cutoff became the incumbent and the search returned it as
+    /// `Optimal` (#2722's test, trial 17: presolve reduced the program to its
+    /// objective offset -28, correctly infeasible under a cutoff of -28.5; the search
+    /// on the original then returned `Optimal -28`). The batched search never had
+    /// this: it prunes against the cutoff before a node can become its incumbent.
     fn accept(&mut self, x: Vec<f64>, v: f64) {
+        if let Some(c) = self.ctx.opts.objective_cutoff.filter(|c| c.is_finite()) {
+            if v >= c - 1e-9 * (1.0 + c.abs()) {
+                crate::profile::incr(crate::profile::Ctr::HighsIncumbentAboveCutoff);
+                return;
+            }
+        }
+        self.accept_point(x, v);
+    }
+
+    fn accept_point(&mut self, x: Vec<f64>, v: f64) {
         // `addIncumbent` after `performRestart`: `upper_bound` is the earlier
         // incumbent's. A point this search finds must be strictly better while it
         // holds none; once it holds one (the seed), `best` demands that already.
@@ -3059,6 +3144,21 @@ impl SearchEnv for HighsEnv<'_, '_> {
         }
         let r = {
             let ctx = node_ctx!();
+            // `DISCOPT_HIGHS_LP_OBJ_BOUND`: the cutoff as the node LP's objective limit.
+            let lim = self.eval.cutoff - self.ctx.obj_const;
+            let ob_opts = (lp_obj_bound_enabled() && lim.is_finite() && lim < INF).then(|| {
+                let mut o = ctx.simplex.clone();
+                o.objective_bound = Some(lim + lp_obj_bound_offset(lim));
+                o
+            });
+            let ctx = match &ob_opts {
+                Some(o) => NodeCtx {
+                    simplex: o,
+                    prune_above: Some(lim),
+                    ..ctx
+                },
+                None => ctx,
+            };
             #[cfg(test)]
             NODE_MAX_ITER.with(|v| v.borrow_mut().push(ctx.simplex.max_iter));
             self.eval
@@ -3222,6 +3322,23 @@ impl SearchEnv for HighsEnv<'_, '_> {
             inheuristic: false,
         };
         let ctx = make_ctx(self.ctx, &self.lp, &self.node_simplex);
+        // `DISCOPT_HIGHS_LP_OBJ_BOUND`: HiGHS's strong branching solves its probes
+        // under the same objective limit (`HighsSearch.cpp`, `setObjectiveLimit`).
+        // A cutoff found during the probes only leaves this one looser.
+        let sb_lim = self.eval.cutoff - self.ctx.obj_const;
+        let sb_opts = (lp_obj_bound_enabled() && sb_lim.is_finite() && sb_lim < INF).then(|| {
+            let mut o = ctx.simplex.clone();
+            o.objective_bound = Some(sb_lim + lp_obj_bound_offset(sb_lim));
+            o
+        });
+        let ctx = match &sb_opts {
+            Some(o) => NodeCtx {
+                simplex: o,
+                prune_above: Some(sb_lim),
+                ..ctx
+            },
+            None => ctx,
+        };
         let ns = self.ctx.ns;
         let ref_box = self.refp.as_ref().map(|_| {
             (
@@ -3614,7 +3731,22 @@ impl SearchEnv for HighsEnv<'_, '_> {
         if !self.lim.heur_effort {
             return true;
         }
-        let heur = super::heur_lp_iters_here();
+        let mut heur = super::heur_lp_iters_here();
+        if super::heur_time_charge_enabled() {
+            // The heuristics' wall time in this search's own LP iterations: the search
+            // spent `nonheur_s` on `iters` node and strong-branching LP iterations, so
+            // a heuristic second is `iters / nonheur_s` of them.
+            let (t0, h0) = self.search_t0;
+            let hs = super::heur_secs_here();
+            let nonheur_s = t0.elapsed().as_secs_f64() - (hs - h0);
+            let iters = (self.eval.lp_iters + self.eval.sb_iters) as f64;
+            if let Some(eq) = super::heur_time_equivalent(hs, nonheur_s, iters) {
+                if eq > heur {
+                    crate::profile::incr(crate::profile::Ctr::HeurTimeChargeRaised);
+                    heur = eq;
+                }
+            }
+        }
         let st = crate::bnb::highs_search::heur_effort::EffortState {
             submip: self.lim.submip,
             heuristic_lp_iterations: heur,
@@ -3812,6 +3944,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             refp,
             queue_pruned: 0.0,
             progress: (0.0, 0, 0),
+            search_t0: (std::time::Instant::now(), super::heur_secs_here()),
             stall_nodes: 0,
             improving_sols: 0,
             conf: None,
@@ -5067,4 +5200,30 @@ fn sym_root_symmetrize_enabled() -> bool {
             other => panic!("DISCOPT_MILP_SYM_ROOT_SYMMETRIZE={other:?} is not 1 or 0"),
         },
     })
+}
+
+#[cfg(test)]
+mod bundle_2674_tests {
+    use super::*;
+
+    /// #2674: the HiGHS search components of the graduated bundle default ON (an
+    /// unset variable), each with its `=0` opt-out still parsed.
+    #[test]
+    fn highs_search_bundle_defaults_on_2674() {
+        let gates: [(&str, fn() -> bool); 4] = [
+            ("DISCOPT_HIGHS_LP_OBJ_BOUND", lp_obj_bound_enabled),
+            ("DISCOPT_HIGHS_SEARCH_SEPA", search_sepa_enabled),
+            ("DISCOPT_HIGHS_NODE_BASIS", node_basis_enabled),
+            ("DISCOPT_HIGHS_SYM_SB_CHILDREN", sym_sb_children_enabled),
+        ];
+        let mut checked = 0;
+        for (name, gate) in gates {
+            if std::env::var_os(name).is_none() {
+                assert!(gate(), "{name} must default ON");
+                checked += 1;
+            }
+        }
+        // CI and a plain `cargo test` set none of them.
+        assert!(checked > 0, "every gate was overridden by the environment");
+    }
 }

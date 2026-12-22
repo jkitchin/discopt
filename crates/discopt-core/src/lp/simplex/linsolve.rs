@@ -1119,6 +1119,26 @@ impl FeralLU {
         }
     }
 
+    /// [`Self::ftran_sparse_unordered`] for a solve that no basis update will reuse
+    /// (the dual steepest-edge `τ`): on the `HFactor` route the solve skips the packed
+    /// copy and the update cache (`HFactorLu::ftran_sparse_uncached`), the same values
+    /// bit for bit; every other route is [`Self::ftran_sparse`].
+    pub fn ftran_sparse_uncached(
+        &mut self,
+        m: usize,
+        rhs: &[(usize, f64)],
+        out: &mut Vec<(usize, f64)>,
+    ) -> Result<(), LinError> {
+        match self.lu.as_mut().ok_or(LinError::NotFactorized)? {
+            Factored::HFactor(lu) => {
+                lu.ftran_sparse_uncached(rhs, out)?;
+                self.credit_sparse_solve(m, rhs.len(), out.len());
+                Ok(())
+            }
+            _ => self.ftran_sparse(m, rhs, out),
+        }
+    }
+
     /// The transpose twin of [`Self::ftran_sparse`]: `Bᵀ x = rhs`, sparse in and out.
     pub fn btran_sparse(
         &mut self,
@@ -1148,6 +1168,30 @@ impl FeralLU {
                 Ok(())
             }
         }
+    }
+
+    /// `(||e_slotᵀB⁻¹||², nonzeros)` for exact DSE weights: on `HFactor`, a bare BTRAN
+    /// of the unit vector (`HFactorLu::btran_unit_norm2`); elsewhere, and when `keep`
+    /// asks for the update's packed copy of this row, through [`Self::btran_sparse`].
+    /// The same value bit for bit either way, and the same work credit.
+    pub fn btran_unit_norm2(
+        &mut self,
+        m: usize,
+        slot: usize,
+        keep: bool,
+        out: &mut Vec<(usize, f64)>,
+    ) -> Result<(f64, usize), LinError> {
+        if !keep {
+            if let Some(Factored::HFactor(lu)) = self.lu.as_mut() {
+                let (sum, nz) = lu.btran_unit_norm2(slot);
+                self.credit_sparse_solve(m, 1, nz);
+                return Ok((sum, nz));
+            }
+        }
+        self.btran_sparse(m, &[(slot, 1.0)], out)?;
+        let sum = out.iter().map(|&(_, v)| v * v).sum::<f64>();
+        let nz = out.iter().filter(|&&(_, v)| v != 0.0).count();
+        Ok((sum, nz))
     }
 
     /// Raw `B' x = rhs` solve through the current factor (no refinement).

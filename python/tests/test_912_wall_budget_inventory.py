@@ -672,6 +672,15 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "_ep_deadline = _time.perf_counter() + _ep_budget",
         "residual",
     ),
+    # #2723 (PR #2782): the primary's own deadline, fixed when its limit is sized
+    # from the caller's ``time_limit``, so the scopes entered before ``solve_model``
+    # are charged to it. The caller's limit, answering "when does the primary
+    # stop?" -- ``contract``.
+    (
+        "modeling/core.py",
+        "_primary_deadline = _time.perf_counter() + _primary_tl",
+        "contract",
+    ),
     # #2493: the early pass's last-resort MILP stops HiGHS at the pass's own
     # deadline (HiGHS times ``time_limit`` from object creation, hence the run time
     # added back). Same pass, same category: it does not run under

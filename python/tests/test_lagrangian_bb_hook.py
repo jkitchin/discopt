@@ -14,6 +14,7 @@ import itertools
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from conftest import rerun_with_env
 from discopt.decomposition.lagrangian.node_bounder import LagrangianNodeBounder
 from discopt.decomposition.structure import flat_bounds
 
@@ -271,12 +272,18 @@ def _branching_brute(c, n, cap=5, target=35):
 
 
 @pytest.mark.smoke
-def test_hook_runs_on_the_rust_engine_soundly_and_prunes():
+def test_hook_runs_on_the_rust_engine_soundly_and_prunes(request):
     """Python-MILP-tree retirement: ``lagrangian_bound=True`` runs on the Rust MILP
     engine through its ``MilpBoundHook``. Both arms on the engine with root cuts off
     (``milp_backend="native", milp_cuts=False``) so the tree branches; the hook must
     fire (§6), raise node bounds, keep the brute-force optimum, and not explore more.
     """
+    # #2674 fixed feasibility jump's objective sign and gave RENS the incumbent as its
+    # sub-MIP limit; with both, the optimum is found before the tree branches (1 node
+    # OFF), so this probe would have nothing to prune. It needs a search, not those
+    # heuristics: pin them off. Both are Rust ``OnceLock``s, hence a fresh interpreter.
+    if rerun_with_env(request, {"DISCOPT_MILP_FEAS_JUMP": "0", "DISCOPT_HIGHS_SUBMIP_CUTOFF": "0"}):
+        return
 
     def build():
         # The 11-column instance above closes at the engine's root; this size branches

@@ -264,6 +264,7 @@ fn separate_on_completed_basis(
     let mut basic = basis.basic_vars.clone();
     basic.extend(n..n2);
     let full = Basis {
+        dse: None,
         col_status: status,
         basic_vars: basic,
     };
@@ -893,6 +894,7 @@ mod tests {
         let s0 = short(());
         let k0 = completed(());
         let stub = Basis {
+            dse: None,
             col_status: vec![AT_LOWER, AT_LOWER, AT_LOWER],
             basic_vars: vec![], // 0 != m = 1
         };
@@ -1356,6 +1358,7 @@ mod tests {
         let (l, u, b) = ([0.0, 0.0, 0.0], [1.0, 1.0, 1e20], [1.5, 1.5]);
         let integrality = [true, true, false];
         let short = Basis {
+            dse: None,
             col_status: vec![AT_UPPER, BASIC, AT_LOWER], // x = (1, 0.5, 0)
             basic_vars: vec![1],
         };

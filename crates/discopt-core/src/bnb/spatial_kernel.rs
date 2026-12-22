@@ -1226,6 +1226,7 @@ fn cold_dual_start_basis(
         *status = BASIC;
     }
     Some(Basis {
+        dse: None,
         col_status,
         basic_vars: (n_struct..n_total).collect(),
     })
@@ -1863,12 +1864,14 @@ mod tests {
             x: vec![1.0, 0.0],
             obj: 1.0,
             basis: crate::lp::basis::Basis {
+                dse: None,
                 col_status: vec![crate::lp::basis::AT_UPPER, crate::lp::basis::BASIC],
                 basic_vars: vec![1],
             },
             iters: 0,
             dual: vec![-1.0; lp.m],
             ray: Vec::new(),
+            obj_bound_exit: false,
         }
     }
 
@@ -1954,6 +1957,7 @@ mod tests {
             x: vec![0.0; lp.n_total],
             obj: 0.0,
             basis: crate::lp::basis::Basis {
+                dse: None,
                 col_status: vec![
                     crate::lp::basis::AT_LOWER,
                     crate::lp::basis::AT_LOWER,
@@ -1965,6 +1969,7 @@ mod tests {
             iters: 0,
             dual: vec![-1.0, -1.0],
             ray: Vec::new(),
+            obj_bound_exit: false,
         };
         // Preconditions: an exact proof that is not a robust one.
         assert!(crate::lp::simplex::primal::farkas_ray_certifies_cols_float(
@@ -2411,6 +2416,7 @@ mod tests {
             u: nums(json, "u"),
             b: nums(json, "b"),
             start: crate::lp::basis::Basis {
+                dse: None,
                 col_status: nums(json, "col_status").iter().map(|&v| v as i8).collect(),
                 basic_vars: ints("basic_vars"),
             },

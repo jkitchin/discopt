@@ -72,20 +72,105 @@ pub fn sym_lex_enabled() -> bool {
     }
 }
 
+/// `DISCOPT_MILP_SYM_IMPLIED_INT`: symmetry detection sees presolve-implied integer
+/// columns (`MilpOptions::implied_int_cols`) as integers, as HiGHS's does (its
+/// orbitopes take any non-continuous 0/1 column, `kImplicitInteger` included). Without
+/// it a generator that moves an implied-integer column is no orbitope generator, and an
+/// orbitope whose columns carry implied-integer entries is never formed.
+///
+/// Sound: the search already restricts these columns to integers (branching, node
+/// integrality, propagation), a restriction presolve proved keeps an optimum, so the
+/// problem it searches is the one with them integer, and an automorphism verified on
+/// that problem (integrality is one of the colours) maps its feasible points to
+/// feasible points of equal cost.
+///
+/// Measured 2026-12-20 on graphpart_clique-30 (#2674): presolve marks the 1,305 edge
+/// columns implied integer; without the flag the part-swap generators move 870
+/// non-integer columns each and no orbitope forms; HiGHS 1.16.1 finds the same 3
+/// generators and certifies in 7.9 s. Bound-changing. Default ON since 2026-12-21 (graduated with the #2674 bundle, performance-plan section 193); `=0` opts out.
+/// Garbage is refused.
+pub fn sym_implied_int_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_SYM_IMPLIED_INT") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_MILP_SYM_IMPLIED_INT={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    })
+}
+
 /// `DISCOPT_MILP_ORBITOPE`: propagate the column-lex order of full integer orbitopes
 /// built from verified automorphisms (see [`crate::lp::highs_cutgen::orbitope`]).
-/// Default OFF (bound-changing). Panics on an unrecognized value.
-/// Kept as a documented opt-out (owner decision 2026-11-26), not the default: on the
-/// 2026-11-25 §5 panel the static bundle (`SYM_LEX` + `ORBITOPE`) was sound but
-/// harmful against `MILP_CONFLICT` alone (`docs/dev/flag-retirement-audit.md`). What
-/// would make it the default: a panel against today's defaults that passes bar 2.
+/// Bound-changing. Default ON since 2026-12-21 (#2674), `=0` opts out; garbage is
+/// refused. Graduated with the #2674 bundle (performance-plan section 193): with it on,
+/// the default-ON branching-order methods (`DISCOPT_MILP_SYM_ORBITAL`,
+/// `DISCOPT_MILP_ORBITOPAL`) stand aside, which is the configuration the panel ran.
+/// Left unset, it stands aside in turn when one of the branching-order methods
+/// (`DISCOPT_MILP_SYM_ORBITAL`, `DISCOPT_MILP_ORBITOPAL`, `DISCOPT_MILP_SYM_DYNAMIC`)
+/// is switched on explicitly, since the two kinds keep lex maxima in different orders
+/// and together can remove every solution of an orbit. History: on the 2026-11-25
+/// panel the static bundle (`SYM_LEX` + `ORBITOPE`) was sound but harmful against
+/// `MILP_CONFLICT` alone; it was kept as an opt-out until the #2674 bundle panel.
 pub fn orbitope_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = ORBITOPE_TEST.with(|c| c.get()) {
+        return v;
+    }
     match std::env::var("DISCOPT_MILP_ORBITOPE") {
-        Err(_) => false,
+        Err(_) if branching_order_symmetry_requested() => false,
+        Err(_) => true,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
             other => panic!("DISCOPT_MILP_ORBITOPE={other:?} is not recognized (expected 1 or 0)"),
+        },
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`orbitope_enabled`] (per thread).
+    pub(crate) static ORBITOPE_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a branching-order symmetry method (`DISCOPT_MILP_SYM_ORBITAL`,
+/// `DISCOPT_MILP_ORBITOPAL`, `DISCOPT_MILP_SYM_DYNAMIC`) is switched on explicitly.
+/// Reads each method's own parse of its variable, not its gate, which consults
+/// [`orbitope_enabled`] itself; an unrecognized value is refused by that parse.
+fn branching_order_symmetry_requested() -> bool {
+    yields_to_branching_order(
+        set_explicitly(SYM_ORBITAL_VAR).then(sym_orbital_requested),
+        set_explicitly(ORBITOPAL_VAR).then(orbitopal_requested),
+        sym_dynamic_requested(),
+    )
+}
+
+/// The default orbitope's stand-aside rule: `orbital` and `orbitopal` are `Some(on)`
+/// when their variable is set (`None` = left at its default ON), `dynamic` is its
+/// parsed value (default OFF). Only an explicit request turns the orbitope aside.
+fn yields_to_branching_order(
+    orbital: Option<bool>,
+    orbitopal: Option<bool>,
+    dynamic: bool,
+) -> bool {
+    orbital == Some(true) || orbitopal == Some(true) || dynamic
+}
+
+/// The parsed value of `DISCOPT_MILP_SYM_DYNAMIC` (default OFF; garbage refused).
+fn sym_dynamic_requested() -> bool {
+    match std::env::var("DISCOPT_MILP_SYM_DYNAMIC") {
+        Err(_) => false,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_MILP_SYM_DYNAMIC={other:?} is not recognized (expected 1 or 0)")
+            }
         },
     }
 }
@@ -98,16 +183,7 @@ pub fn orbitope_enabled() -> bool {
 /// one static column order, and keeping lex maxima in two different orders can remove
 /// every representative of an orbit. Neither is silently preferred.
 pub fn sym_dynamic_enabled() -> bool {
-    let on = match std::env::var("DISCOPT_MILP_SYM_DYNAMIC") {
-        Err(_) => false,
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" | "" => false,
-            other => {
-                panic!("DISCOPT_MILP_SYM_DYNAMIC={other:?} is not recognized (expected 1 or 0)")
-            }
-        },
-    };
+    let on = sym_dynamic_requested();
     if on {
         assert!(
             !sym_lex_enabled() && !orbitope_enabled(),
@@ -128,6 +204,20 @@ fn set_explicitly(name: &str) -> bool {
     std::env::var_os(name).is_some()
 }
 
+/// The parsed value of `DISCOPT_MILP_SYM_ORBITAL` (default ON; garbage refused).
+fn sym_orbital_requested() -> bool {
+    match std::env::var("DISCOPT_MILP_SYM_ORBITAL") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => {
+                panic!("DISCOPT_MILP_SYM_ORBITAL={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
 /// `DISCOPT_MILP_SYM_ORBITAL` (default ON since 2026-12-06; `=0` opts out): orbital
 /// reduction (orbital branching and orbital fixing) in the search's branching order, over the same verified
 /// automorphisms (`lp::highs_cutgen::sym_orbital`). Compatible with
@@ -139,16 +229,7 @@ fn set_explicitly(name: &str) -> bool {
 /// neos-911970 bound 52.51 -> 54.70 and incumbent 55.62 -> 54.76 (the optimum).
 pub fn sym_orbital_enabled() -> bool {
     let explicit = set_explicitly(SYM_ORBITAL_VAR);
-    let on = match std::env::var("DISCOPT_MILP_SYM_ORBITAL") {
-        Err(_) => true,
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" | "" => true,
-            "0" | "false" | "no" | "off" => false,
-            other => {
-                panic!("DISCOPT_MILP_SYM_ORBITAL={other:?} is not recognized (expected 1 or 0)")
-            }
-        },
-    };
+    let on = sym_orbital_requested();
     // Default ON (graduated 2026-12-06): left unset, it stands aside, instead of
     // refusing, when a static-order method was asked for explicitly.
     if on && !explicit && (sym_lex_enabled() || orbitope_enabled()) {
@@ -166,6 +247,45 @@ pub fn sym_orbital_enabled() -> bool {
     on
 }
 
+/// `DISCOPT_MILP_SYM_ORBITAL_CLOSURE` (#2674; default ON since 2026-12-21, graduated
+/// with the #2674 bundle, performance-plan section 193; `=0` opts out): orbital
+/// reduction over every element of the group its generators generate, when that group
+/// is small
+/// (`OrbitalReduction::with_group_closure`), not over the generators alone. Its
+/// stabilizer test keeps or drops one map at a time, so a branching on a column every
+/// generator moves leaves it nothing to use. Bound-changing (more reductions). Entry
+/// (graphpart_clique-30, Rust engine, with `DISCOPT_HIGHS_SYM_SB_CHILDREN`): 30 s
+/// bound 211 -> 313, incumbent 539 -> 495 (optimal); certified in 37 s (1,872 nodes)
+/// against bound 433 after 90 s without it. HiGHS (8 s) uses generators alone but
+/// happened to branch first on a column one generator fixes.
+pub fn orbital_closure_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_SYM_ORBITAL_CLOSURE") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => panic!(
+                "DISCOPT_MILP_SYM_ORBITAL_CLOSURE={other:?} is not recognized (expected 1 or 0)"
+            ),
+        },
+    })
+}
+
+/// The parsed value of `DISCOPT_MILP_ORBITOPAL` (default ON; garbage refused).
+fn orbitopal_requested() -> bool {
+    match std::env::var("DISCOPT_MILP_ORBITOPAL") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => {
+                panic!("DISCOPT_MILP_ORBITOPAL={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
 /// `DISCOPT_MILP_ORBITOPAL` (default ON since 2026-12-06; `=0` opts out): dynamic
 /// orbitopal fixing of the verified full integer orbitopes, with rows in the search's branching order
 /// (`lp::highs_cutgen::sym_orbitopal`). Combines with `DISCOPT_MILP_SYM_DYNAMIC` and
@@ -176,16 +296,7 @@ pub fn sym_orbital_enabled() -> bool {
 /// same panel as `DISCOPT_MILP_SYM_ORBITAL`.
 pub fn orbitopal_enabled() -> bool {
     let explicit = set_explicitly(ORBITOPAL_VAR);
-    let on = match std::env::var("DISCOPT_MILP_ORBITOPAL") {
-        Err(_) => true,
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" | "" => true,
-            "0" | "false" | "no" | "off" => false,
-            other => {
-                panic!("DISCOPT_MILP_ORBITOPAL={other:?} is not recognized (expected 1 or 0)")
-            }
-        },
-    };
+    let on = orbitopal_requested();
     // Default ON (graduated 2026-12-06): left unset, it stands aside, instead of
     // refusing, when a static-order method was asked for explicitly.
     if on && !explicit && (sym_lex_enabled() || orbitope_enabled()) {
@@ -825,6 +936,44 @@ pub fn augment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2674: the static orbitope, default ON, stands aside when a branching-order
+    /// method is switched on explicitly (they cannot be combined), and only then.
+    #[test]
+    fn orbitope_default_yields_to_explicit_branching_order_2674() {
+        // All left at their defaults: the orbitope stays on.
+        assert!(!yields_to_branching_order(None, None, false));
+        // An explicit request for any branching-order method turns it aside.
+        assert!(yields_to_branching_order(Some(true), None, false));
+        assert!(yields_to_branching_order(None, Some(true), false));
+        assert!(yields_to_branching_order(None, None, true));
+        // Explicitly off is not a request.
+        assert!(!yields_to_branching_order(Some(false), Some(false), false));
+    }
+
+    /// #2674: the symmetry members of the graduated bundle default ON, and with the
+    /// orbitope on the default-ON branching-order methods stand aside for it.
+    #[test]
+    fn symmetry_bundle_defaults_on_2674() {
+        let quiet = [
+            "DISCOPT_MILP_ORBITOPE",
+            "DISCOPT_MILP_SYM_IMPLIED_INT",
+            "DISCOPT_MILP_SYM_ORBITAL_CLOSURE",
+            "DISCOPT_MILP_SYM_ORBITAL",
+            "DISCOPT_MILP_ORBITOPAL",
+            "DISCOPT_MILP_SYM_DYNAMIC",
+            "DISCOPT_MILP_SYM_LEX",
+        ];
+        if quiet.iter().any(|k| std::env::var_os(k).is_some()) {
+            return; // the defaults are not observable under an explicit setting
+        }
+        assert!(orbitope_enabled());
+        assert!(sym_implied_int_enabled());
+        assert!(orbital_closure_enabled());
+        assert!(!sym_orbital_enabled());
+        assert!(!orbitopal_enabled());
+        assert!(!sym_dynamic_enabled());
+    }
 
     /// A test model: `(csc, m, n, c, l, u, b, is_int)`.
     type Model = (

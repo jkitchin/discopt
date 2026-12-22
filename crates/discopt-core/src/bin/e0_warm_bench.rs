@@ -178,6 +178,7 @@ fn main() -> ExitCode {
         warm_flip_boxed: false,
         dual_phase1: false,
         dual_iter_limit_exit: false,
+        objective_bound: None,
     };
 
     let mut l = lp_data.l.clone();

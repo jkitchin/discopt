@@ -303,6 +303,21 @@ impl HighsEval {
                 cutoff_observation(parent, pc);
                 Some(SearchResult::LpInfeasible)
             }
+            // HiGHS's `kObjectiveBound` (`HighsSearch::evaluateNode`): bound
+            // exceeding, a cutoff observation for the parent's branching column, and
+            // the LP's dual bound proof for conflict analysis (`last_dual`, read by
+            // the bound-exceeding conflict through `dual_epoch`). The node's LP
+            // objective stays unset, as HiGHS's does.
+            NodeLpVerdict::CutoffProved { bound } => {
+                self.last_dual = Some(nl.rc_dual().to_vec());
+                self.dual_epoch += 1;
+                self.point = None;
+                self.point_full = None;
+                cutoff_observation(parent, pc);
+                node.lower_bound = node.lower_bound.max(bound + oc);
+                self.stats.bound_exceeding += 1;
+                Some(SearchResult::BoundExceeding)
+            }
             NodeLpVerdict::Unbounded => {
                 self.unbounded = true;
                 self.unbounded_seen = true;

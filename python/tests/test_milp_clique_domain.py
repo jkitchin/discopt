@@ -169,6 +169,12 @@ def test_c513_tables_and_node_probing(monkeypatch, root_probe):
     monkeypatch.setenv("DISCOPT_LP_ENGINE", "rust")
     monkeypatch.setenv("DISCOPT_MILP_CLIQUE_DOMAIN", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONFLICT", "1")
+    # ``MilpProbeNode`` / ``MilpImpliedBoundCuts`` count discopt's per-node separation.
+    # Under ``DISCOPT_HIGHS_SEARCH_SEPA`` (default ON since the #2674 bundle) node
+    # separation is HiGHS's ``separationRound`` on the root's subsystem, which probes
+    # through ``RootSeparation::round`` instead; pinned off so this probes the per-node
+    # path it was written for (measured 2026-12-21: 30 nodes probed, 61 cuts, against 0).
+    monkeypatch.setenv("DISCOPT_HIGHS_SEARCH_SEPA", "0")
     _rust.profile_reset_py()
     r = dm.from_mps(str(C513)).solve(threads=1, max_nodes=300, deterministic=True)
     c = dict(_rust.profile_counters_py())

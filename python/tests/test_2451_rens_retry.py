@@ -92,6 +92,20 @@ def _child(dive_backtrack: str | None) -> dict:
     env = {k: v for k, v in os.environ.items() if k != "DISCOPT_MILP_DIVE_BACKTRACK"}
     if dive_backtrack is not None:
         env["DISCOPT_MILP_DIVE_BACKTRACK"] = dive_backtrack
+    # The fixture's premise is a first neighbourhood that is infeasible at its root.
+    # Since 1d943f8 the dive propagates the objective against the RENS upper limit
+    # (`HighsDomain::ObjectivePropagation`, gated by DISCOPT_HIGHS_SUBMIP_CUTOFF), which
+    # tightens the continuous columns of the box the sub-MIP gets (column 0 to
+    # [0.0258, 0.0806]). In that box the same lots-fixed-to-0 neighbourhood is
+    # infeasible only marginally: its root LP plus the first path cut misses by 0.22 on
+    # a row of magnitude 7.1e4 (measured with HiGHS), inside the relative row tolerance
+    # our acceptance uses (0.071 there, `relax_row_slacks`), so the root does not
+    # fathom it and the sub-MIP branches to 8 nodes; HiGHS fathoms it at its root on an
+    # absolute 1e-6. With 8 nodes the failure is not `solveSubMip`'s (`node_count <= 1`)
+    # and the retry correctly does not fire. The pin restores the dive the fixture was
+    # measured on (presolve's dominated-column step then proves the neighbourhood
+    # infeasible at 0 nodes); the retry it exercises is unchanged.
+    env["DISCOPT_HIGHS_SUBMIP_CUTOFF"] = "0"
     out = subprocess.run(
         [sys.executable, "-c", _CHILD, str(Path(__file__).parent)],
         env=env,

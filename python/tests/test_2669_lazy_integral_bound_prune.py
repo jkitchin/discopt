@@ -237,8 +237,10 @@ def _ufl_solve(f, cost):
 
 # Measured: a node heuristic offers a point that does not beat the incumbent on each
 # of these (1, 2, 1 skipped); with the opt-out they made 4, 5 and 9 separator calls at
-# points above the incumbent, tree and repair sub-MIPs together.
-@pytest.mark.parametrize("nf,nc,seed", [(10, 30, 3), (12, 40, 1), (12, 40, 2)])
+# points above the incumbent, tree and repair sub-MIPs together. Re-measured
+# 2026-12-21 (#2674): (12, 40, 2) no longer offers such a point (0 skipped), so it
+# was replaced by (12, 40, 6): 2 skipped, 4 calls above the incumbent with the opt-out.
+@pytest.mark.parametrize("nf,nc,seed", [(10, 30, 3), (12, 40, 1), (12, 40, 6)])
 def test_no_call_above_the_incumbent_heuristics_and_repair_included(nf, nc, seed):
     f, cost = _ufl(nf, nc, seed)
     r, calls = _ufl_solve(f, cost)

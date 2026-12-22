@@ -33,14 +33,39 @@ pub const AT_UPPER: i8 = 2;
 
 /// A recovered LP basis. `Clone` so a B&B node's optimal basis can be inherited
 /// by its children as the warm-start state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Basis {
     /// Per-variable status, length `n`: [`BASIC`], [`AT_LOWER`] or [`AT_UPPER`]
     /// (HiGHS `HighsBasisStatus` codes).
     pub col_status: Vec<i8>,
     /// The `m` basic column indices, in the order they entered the basis.
     pub basic_vars: Vec<usize>,
+    /// The dual steepest-edge weights the dual simplex ended on with this basis
+    /// (`DISCOPT_LP_DUAL_DSE_CARRY`), for a warm start from it to reuse instead of
+    /// recomputing, as HiGHS keeps its weights across bound changes. A cache: not part
+    /// of the basis's identity (`PartialEq` ignores it), and used only when its key
+    /// matches the basis matrix the start factorizes.
+    pub dse: Option<std::sync::Arc<DseWeights>>,
 }
+
+/// Dual steepest-edge weights of a basis: `key` fingerprints the basis matrix (the
+/// basic columns' entries, `dual::DseCarry::key`), `w` the weight of each basic
+/// column, sorted by column.
+#[derive(Debug)]
+pub struct DseWeights {
+    /// Fingerprint of the basis matrix the weights belong to.
+    pub key: u64,
+    /// `(column, weight)` for every basic column, sorted by column.
+    pub w: Vec<(usize, f64)>,
+}
+
+impl PartialEq for Basis {
+    fn eq(&self, other: &Self) -> bool {
+        self.col_status == other.col_status && self.basic_vars == other.basic_vars
+    }
+}
+
+impl Eq for Basis {}
 
 impl Basis {
     /// Build a basis from an explicit set of `basic` column indices over `n`
@@ -55,6 +80,7 @@ impl Basis {
         Self {
             col_status,
             basic_vars: basic,
+            dse: None,
         }
     }
 }
@@ -177,6 +203,7 @@ pub fn recover_basis(x: &[f64], lp: &LpView<'_>, tol: f64) -> Option<Basis> {
         return None; // A has no full-rank set of m columns (rank-deficient rows)
     }
     Some(Basis {
+        dse: None,
         col_status,
         basic_vars,
     })

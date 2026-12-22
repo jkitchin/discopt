@@ -326,6 +326,67 @@ fn sorted_edge(v1: CliqueVar, v2: CliqueVar) -> (usize, usize) {
     }
 }
 
+/// The smallest key two clique lists share, or -1: the clique id `findCommonCliqueId`
+/// returns from the lists of size three or more. A merge of the two ascending key
+/// sequences when their sizes are within a factor of 8, else a lookup of each key of
+/// the shorter one in the longer. Both give the smallest common key, the one the
+/// earlier "first key of the shorter list found in the longer" loop returned (#2674:
+/// that loop was ~0.5 us a query, 2.8 s of maxcsp-geo50-20-d4-75-36's solve).
+fn smallest_common_key(h1: &BTreeMap<i32, i32>, h2: &BTreeMap<i32, i32>) -> i32 {
+    let (small, large) = if h1.len() <= h2.len() {
+        (h1, h2)
+    } else {
+        (h2, h1)
+    };
+    if small.is_empty() {
+        return -1;
+    }
+    if large.len() > 8 * small.len() {
+        for &k in small.keys() {
+            if large.contains_key(&k) {
+                return k;
+            }
+        }
+        return -1;
+    }
+    let (mut a, mut b) = (small.keys(), large.keys());
+    let (mut x, mut y) = (a.next(), b.next());
+    while let (Some(&p), Some(&q)) = (x, y) {
+        match p.cmp(&q) {
+            std::cmp::Ordering::Equal => return p,
+            std::cmp::Ordering::Less => x = a.next(),
+            std::cmp::Ordering::Greater => y = b.next(),
+        }
+    }
+    -1
+}
+
+/// A hasher for the size-two clique map's `(usize, usize)` edge keys: the default
+/// SipHash was most of a size-two lookup (#2674). Nothing iterates the map, so the
+/// hasher changes no result.
+#[derive(Default, Clone, Copy)]
+struct EdgeHasher(u64);
+
+impl std::hash::Hasher for EdgeHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        // FxHash's step: rotate, xor, multiply by a 64-bit odd constant.
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
+
+type EdgeHash = std::hash::BuildHasherDefault<EdgeHasher>;
+
 /// `std::make_pair(a0, a1) > std::make_pair(b0, b1)` for a double first member.
 #[inline]
 fn pair_gt(a: (f64, usize), b: (f64, usize)) -> bool {
@@ -401,7 +462,7 @@ pub struct CliqueTable {
     /// `invertedHashListSizeTwo`: per literal, its cliques of size two.
     inverted_size_two: Vec<BTreeSet<i32>>,
     /// `sizeTwoCliques`: sorted edge -> clique id.
-    size_two_cliques: HashMap<(usize, usize), i32>,
+    size_two_cliques: HashMap<(usize, usize), i32, EdgeHash>,
     /// `freespaces`: (length, start) of reusable entry ranges.
     freespaces: BTreeSet<(i32, i32)>,
     freeslots: Vec<i32>,
@@ -440,7 +501,7 @@ impl CliqueTable {
             cliqueentries: Vec::new(),
             inverted: vec![BTreeMap::new(); 2 * ncols],
             inverted_size_two: vec![BTreeSet::new(); 2 * ncols],
-            size_two_cliques: HashMap::new(),
+            size_two_cliques: HashMap::default(),
             freespaces: BTreeSet::new(),
             freeslots: Vec::new(),
             cliques: Vec::new(),
@@ -603,19 +664,7 @@ impl CliqueTable {
                 return id;
             }
         }
-        let h1 = &self.inverted[v1.index()];
-        let h2 = &self.inverted[v2.index()];
-        let (small, large) = if h1.len() <= h2.len() {
-            (h1, h2)
-        } else {
-            (h2, h1)
-        };
-        for &k in small.keys() {
-            if large.contains_key(&k) {
-                return k;
-            }
-        }
-        -1
+        smallest_common_key(&self.inverted[v1.index()], &self.inverted[v2.index()])
     }
 
     /// `findCommonCliqueId(v1, v2)` (counts in `numNeighbourhoodQueries`).
@@ -2397,6 +2446,35 @@ impl CliqueTable {
         }
     }
 
+    /// [`Self::separate_cliques`] as serial HiGHS calls it (`HighsSeparation.cpp`): the
+    /// table's own `numNeighbourhoodQueries` is the local count, so the query cap
+    /// (`1e6 + 100 nnz + 1000 lp_iters`) holds over the whole solve, not per call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn separate_cliques_serial<D: CliqueDomain>(
+        &mut self,
+        dom: &D,
+        sol: &[f64],
+        integral_cols: &[usize],
+        feastol: f64,
+        num_nonzero: i64,
+        total_lp_iterations: i64,
+        randgen: Option<&mut HighsRandom>,
+    ) -> Vec<CliqueCut> {
+        let mut queries = self.num_neighbourhood_queries;
+        let cuts = self.separate_cliques(
+            dom,
+            sol,
+            integral_cols,
+            feastol,
+            num_nonzero,
+            total_lp_iterations,
+            randgen,
+            &mut queries,
+        );
+        self.num_neighbourhood_queries = queries;
+        cuts
+    }
+
     /// `separateCliques(mipsolver, sol, cutpool, feastol, randgen,
     /// localNumNeighbourhoodQueries)`: the most violated cliques at `sol` (weight
     /// above 1.05), each extended by zero-weight literals, returned as cuts for the
@@ -2821,8 +2899,66 @@ mod tests {
         };
         let cuts = separate(None);
         assert!(cuts > 0, "the fractional point violates x0 + x1 + x2 <= 1");
+        // #2674: the serial entry charges its queries to the table, so the cap of the
+        // next call sees them (the bridge used to pass a counter nothing read).
+        let mut t = extract(None);
+        let dom = BoxDomain::binaries(4);
+        let sol = [0.5, 0.5, 0.5, 0.0];
+        let before = t.num_neighbourhood_queries;
+        let n1 = t
+            .separate_cliques_serial(&dom, &sol, &[0, 1, 2, 3], 1e-6, 5, 0, None)
+            .len();
+        let after = t.num_neighbourhood_queries;
+        assert_eq!(n1, cuts);
+        assert!(
+            after > before,
+            "separation queries not charged: {before} -> {after}"
+        );
+        t.num_neighbourhood_queries = i64::MAX / 2;
+        let capped = t.separate_cliques_serial(&dom, &sol, &[0, 1, 2, 3], 1e-6, 5, 0, None);
+        assert!(
+            capped.is_empty(),
+            "a spent query budget must stop the separator"
+        );
         assert_eq!(separate(far), cuts);
         assert_eq!(separate(past), 0);
+    }
+
+    /// #2674: `smallest_common_key` returns what the earlier loop did (the first key of
+    /// the shorter list, ascending, found in the longer one), on both of its branches.
+    #[test]
+    fn smallest_common_key_matches_the_first_hit_of_the_shorter_list() {
+        let mut state = 0x2674u64;
+        let mut next = |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        let mut checked = 0;
+        for case in 0..4000 {
+            let (n1, n2) = (
+                next(30) as usize,
+                if case % 3 == 0 { next(400) } else { next(30) } as usize,
+            );
+            let range = 1 + next(200);
+            let h1: BTreeMap<i32, i32> = (0..n1).map(|k| (next(range) as i32, k as i32)).collect();
+            let h2: BTreeMap<i32, i32> = (0..n2).map(|k| (next(range) as i32, k as i32)).collect();
+            let (small, large) = if h1.len() <= h2.len() {
+                (&h1, &h2)
+            } else {
+                (&h2, &h1)
+            };
+            let old = small
+                .keys()
+                .copied()
+                .find(|k| large.contains_key(k))
+                .unwrap_or(-1);
+            assert_eq!(smallest_common_key(&h1, &h2), old, "case {case}");
+            assert_eq!(smallest_common_key(&h2, &h1), old, "case {case} swapped");
+            checked += 1;
+        }
+        assert_eq!(checked, 4000);
     }
 
     #[test]
