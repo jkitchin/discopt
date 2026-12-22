@@ -12,20 +12,24 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
-- **Rows with large cancelling terms no longer lead to a certified wrong optimum
-  (#2788).** On a row such as `1e4*x + 1e4*y + 0.03*z <= 3.00001`, with `x` near `1e4` and
-  `y` near `-1e4`, the terms are near `1e8` and the slack is `1e-5`. Several places
-  subtracted those terms in plain floats and cut off the optimum; the solve then certified
-  1 where the maximum is 2. Fixed in the outer-approximation tangents (constraints and
-  objective), the Gomory and MIR separators and the rewriting of their cuts onto the
-  model's variables, the NLP-BB root LP, and the Rust MILP presolve, which rounded a row's
-  side once per column it fixed. Each now carries the rounding along, or moves the
-  right-hand side outward by a bound on it. Cuts on well-scaled rows are unchanged. Some
-  models of this kind now end `feasible` with a valid bound instead of `optimal`.
-- **The c-MIR separator no longer strengthens a row by snapping a coefficient.** Reading
-  `1 - 5e-10` as 1 on a column that reaches `4e9` moves the row by 2.
+- **The convex kernel no longer certifies a wrong optimum on rows with large cancelling
+  terms.** #2797 fixed this for the other routes. The kernel (reached with
+  `DISCOPT_CONVEX_MINLP_ROUTE=0`) still rewrote its cuts from slacks to variables in plain
+  floats, which on terms near `1e8` could move a cut past the optimum. That rewrite, the
+  native MILP engine's copy of it and the Rust MIR separator now relax the cut by a bound on
+  the rounding, once it can matter. Cuts on well-scaled rows are unchanged.
 - **The GP route keeps terms with a coefficient below 1e-12.** They were dropped, and a
   solvable model such as `9e-13*x**1.5*y**1.7 + x/y <= 1.009` returned `error`.
+- **Large cancelling terms no longer certify a wrong optimum (#2788).** On a row whose
+  1e8-sized terms cancel to about 3, rounding was enough to force a free binary to 0, and
+  the solve certified 1 where the maximum is 2. Outer approximation now keeps every
+  affine row (`dm.sum`, array-valued constraints) exactly as written, and relaxes the
+  other tangents by their rounding error. The NLP-BB root stage charges the same error in
+  bound propagation and in its c-MIR, cover and Gomory cuts, and publishes the root LP's
+  safe dual bound instead of its primal objective. The Rust MILP presolve folds fixed
+  columns into a row without accumulating rounding, and the Rust Gomory separator relaxes
+  or drops a cut its arithmetic cannot support; both also affected plain MILPs on the
+  native engine.
 - **A nonconvex row with small coefficients is no longer called convex.** The
   two-variable quadratic-over-affine recognizer compared a discriminant cubic in the
   row's coefficients with `-1e-10`, so `1e-4*(x**2+x-1) <= 1e-4*(x+1)*y` passed as

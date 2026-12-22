@@ -30,14 +30,13 @@ from typing import Optional
 
 import numpy as np
 
+from discopt._relax._numeric import box_magnitude, row_roundoff_slack
+
 _SNAP = 1e-9
 _F0_LO, _F0_HI = 1e-4, 1 - 1e-4
 _VIOL = 1e-5
 _MAX_COEF = 1e7
 _INT_BOUND_TOL = 1e-6
-#: Absolute rounding error (or snapping) of a row below which it is left uncharged.
-_NEGLIGIBLE = 1e-10
-_EPS = float(np.finfo(np.float64).eps)
 
 
 def _snap(v: np.ndarray) -> np.ndarray:
@@ -59,20 +58,11 @@ def _cmir_row(a, b, xstar, lb, ub, is_int) -> Optional[tuple[np.ndarray, float, 
     ``separate_cmir`` runs the Rust translation of this function,
     ``discopt._rust.cmir_rows_py`` (``crates/discopt-core/src/lp/cmir_row.rs``, #2303),
     which returns the same bits. This one is the reference it is tested against
-    (``test_2303_cmir_rust_parity.py``): change both together.
-
-    Whatever is rounded is charged to the right-hand side, and MIR of a row with a
-    larger right-hand side is valid for the row itself. Two things need it once a
-    column reaches ``1e10``: snapping a coefficient by ``1e-9`` moves the row by 10, and
-    the sum of shifts is off by ``1e-6``, which the division by ``1 - f0`` magnifies."""
-    raw = np.asarray(a, dtype=np.float64)
+    (``test_2303_cmir_rust_parity.py``): change both together."""
+    a = _snap(np.asarray(a, dtype=np.float64))
+    nz = np.abs(a) > 0.0
     has_lb = np.isfinite(lb)
     has_ub = np.isfinite(ub)
-    # Snapping has a finite charge only on a column bounded on both sides; any other
-    # keeps its coefficient as it is.
-    boxed = has_lb & has_ub
-    a = np.where(boxed, _snap(raw), raw)
-    nz = np.abs(a) > 0.0
     if np.any(nz & ~has_lb & ~has_ub):
         return None
     # complement variables sitting nearer their upper bound -> y_j = u_j - x_j >= 0,
@@ -84,15 +74,6 @@ def _cmir_row(a, b, xstar, lb, ub, is_int) -> Optional[tuple[np.ndarray, float, 
     lbz = np.where(has_lb, lb, 0.0)  # read only where ``~comp & nz`` (finite there)
     ubz = np.where(has_ub, ub, 0.0)  # read only where ``comp`` (finite there)
     atil = np.where(comp, -a, a)
-    reach = np.maximum(np.abs(np.where(has_lb, lb, 0.0)), np.abs(np.where(has_ub, ub, 0.0)))
-    snapped = np.abs(a - raw)
-    n_ops = float(np.count_nonzero(nz) + 2)
-    slip = float(np.sum(snapped * reach)) + 4.0 * _EPS * n_ops * (
-        abs(b) + float(np.sum(np.abs(a) * reach))
-    )
-    if slip > _NEGLIGIBLE:
-        b = b + slip
-    width = np.where(boxed, ubz - lbz, 0.0)
     btil = float(b - np.sum(np.where(comp, a * ubz, np.where(nz, a * lbz, 0.0))))
     ystar = np.where(comp, ubz - xstar, np.where(nz, xstar - lbz, 0.0))
 
@@ -104,15 +85,8 @@ def _cmir_row(a, b, xstar, lb, ub, is_int) -> Optional[tuple[np.ndarray, float, 
     for d in deltas:
         if d < _SNAP:
             continue
-        ratio = atil / d
-        ar = np.where(boxed, _snap(ratio), ratio)
+        ar = _snap(atil / d)
         br = btil / d
-        # A coefficient snapped UP strengthens the row: charge it over the column's
-        # width. (Down is a relaxation, the distances ``y`` being nonnegative.)
-        up = ar - ratio
-        lift = float(np.sum(np.where(up > 0.0, up * width, 0.0)))
-        if lift > _NEGLIGIBLE:
-            br = br + lift
         f0 = br - floor(br)
         if f0 < _F0_LO or f0 > _F0_HI:
             continue
@@ -145,9 +119,6 @@ def _cmir_row(a, b, xstar, lb, ub, is_int) -> Optional[tuple[np.ndarray, float, 
     crhs = rhs - const
     # margin so floating-point error can't cut a feasible integer point
     margin = 1e-7 * (1.0 + float(np.abs(cx).sum()))
-    slip = 4.0 * _EPS * n_ops * (abs(rhs) + float(np.sum(np.abs(gamma) * reach)))
-    if slip > _NEGLIGIBLE:
-        margin = margin + slip
     return cx, crhs + margin, viol
 
 
@@ -190,10 +161,16 @@ def separate_cmir(
     if np.any(lb > ub):
         return []
 
+    # #2788: each row carries the magnitudes its own arithmetic worked at, so the
+    # substitution below can be charged for its rounding. An aggregation's magnitudes
+    # are those of its terms, not of the (possibly cancelled) sums.
+    abs_a, abs_b = np.abs(A), np.abs(b)
     rows: list[tuple[np.ndarray, float]] = []
+    mags: list[tuple[np.ndarray, float]] = []
     # 1) single rows
     for r in range(m):
         rows.append((A[r], float(b[r])))
+        mags.append((abs_a[r], float(abs_b[r])))
     # binding rows at xstar
     resid = b - A @ xstar
     binding = [r for r in range(m) if abs(resid[r]) < 1e-6]
@@ -203,16 +180,22 @@ def separate_cmir(
         if w.shape[0] == m:
             agg_a = np.zeros(A.shape[1])
             agg_b = 0.0
+            mag_a = np.zeros(A.shape[1])
+            mag_b = 0.0
             for r in binding:
                 wr = abs(float(w[r]))
                 agg_a += wr * A[r]
                 agg_b += wr * b[r]
+                mag_a += wr * abs_a[r]
+                mag_b += wr * float(abs_b[r])
             rows.append((agg_a, agg_b))
+            mags.append((mag_a, mag_b))
     # 3) pairwise aggregations of binding rows (bounded count)
     for ii in range(min(len(binding), 8)):
         for jj in range(ii + 1, min(len(binding), 8)):
             r1, r2 = binding[ii], binding[jj]
             rows.append((A[r1] + A[r2], float(b[r1] + b[r2])))
+            mags.append((abs_a[r1] + abs_a[r2], float(abs_b[r1] + abs_b[r2])))
 
     found: list[tuple[float, tuple[float, ...], np.ndarray, float]] = []
     seen: set[tuple[int, ...]] = set()
@@ -224,9 +207,20 @@ def separate_cmir(
     # would raise raises here too, with the same exception type.
     from discopt._rust import cmir_rows_py
 
+    # #2788: MIR takes ``f0`` from ``b - sum(a_j bound_j)``. With ``a_j bound_j ~ 1e8``
+    # that difference is off by ~1e-5 however small it is, and a fraction that lands on
+    # the wrong side turned ``0.03 z <= 0.03001`` into ``z <= 0``. The MIR inequality of
+    # ``a x <= b + e`` is valid whenever ``a x <= b`` is, so the rounding is added to the
+    # rhs BEFORE the rounding step, not to the cut after it. Snapping a coefficient to an
+    # integer (``_snap``) moves the row by at most ``(snapped - a) x`` over the box.
+    big = box_magnitude(lb, ub)
+    A_rows = np.array([a_row for a_row, _ in rows], dtype=np.float64)
+    b_rows = np.array([b_row for _, b_row in rows], dtype=np.float64)
+    mag_rows = np.array([ma for ma, _ in mags]) @ big + np.array([mb for _, mb in mags])
+    b_rows = b_rows + row_roundoff_slack(mag_rows) + np.abs(_snap(A_rows) - A_rows) @ big
     results = cmir_rows_py(
-        np.ascontiguousarray(np.array([a_row for a_row, _ in rows], dtype=np.float64)),
-        np.array([b_row for _, b_row in rows], dtype=np.float64),
+        np.ascontiguousarray(A_rows),
+        b_rows,
         np.ascontiguousarray(xstar),
         np.ascontiguousarray(lb),
         np.ascontiguousarray(ub),
@@ -236,6 +230,8 @@ def separate_cmir(
         if res is None:
             continue
         cx, crhs, viol = res
+        # Undoing the substitution sums ``gamma_j bound_j``: the same rounding again.
+        crhs += row_roundoff_slack(float(np.abs(cx) @ big) + abs(crhs))
         key = tuple(np.round(cx, 5))
         if key in seen:
             continue

@@ -473,9 +473,6 @@ counters!(
     // Globally complemented GMI rows refused because `Σ|ᾱ_j x̃_j|` exceeded
     // `GLOBAL_BETA_MAG_MAX`, so f0 was not resolved (PR #2196 review, item 3).
     SepGomoryGlobalBetaUnresolved,
-    // GMI rows refused because the rounding error of the aggregated row could not be
-    // bounded, or was too large for a useful cut (`lp::gomory::exact_row`).
-    SepGomoryBetaUnresolved,
     // The global GMI pool: cuts admitted, dropped (age/cap), and appended at nodes.
     NodeGmiPoolAdded,
     NodeGmiPoolDropped,
@@ -1568,6 +1565,8 @@ counters!(
     SepGomoryRejectTiny,
     SepGomoryRejectMagnitude,
     SepGomoryRejectDynamism,
+    // #2788: the rounding of the tableau row is as large as the cut itself.
+    SepGomoryRejectRounding,
     // highs-parity P4.4: a cut's slack coefficient rewritten through the row its
     // slack column actually sits in, where `ns + r` is not row `r`'s own slack.
     SubstSlackByColumn,

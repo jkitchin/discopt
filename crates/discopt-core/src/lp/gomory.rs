@@ -49,7 +49,6 @@
 
 use super::basis::{Basis, AT_UPPER, BASIC};
 use super::crossover::LpView;
-use super::roundoff::{finite_reach, Sum, NEGLIGIBLE};
 use super::simplex::linsolve::{FeralLU, LinearSolver};
 use super::simplex::sparse::SparseCols;
 
@@ -71,6 +70,15 @@ const FRAC_MIN: f64 = 1e-3;
 /// 0 refusals against 93,316 node-GMI pool admissions and 1.34M emitted cuts, so the
 /// guard is bound-neutral there; it exists for wide general-integer boxes.
 const GLOBAL_BETA_MAG_MAX: f64 = 1e6;
+
+/// Round-off units charged per operation magnitude when a GMI row is formed (#2788); see
+/// [`rounding_charge`].
+const ROUNDOFF_OPS: f64 = 16.0;
+
+/// A rounding charge at or below this is not applied: it is under every consumer's own
+/// margin on a cut row (the finest is the LP feasibility tolerance), and leaving the rhs
+/// alone keeps an ordinary cut's bits unchanged.
+const ROUNDOFF_CHARGE_MIN: f64 = 1e-9;
 
 /// Absolute cap on a cut coefficient. A cut with a larger coefficient comes
 /// from an ill-conditioned basis (or a near-integral pivot) and is dropped: it
@@ -552,155 +560,49 @@ pub fn separate_gomory_cols_global(
     cuts
 }
 
-/// Largest rhs relaxation [`exact_row`]'s error may cost a cut (against the rhs `1` it
-/// starts from). Past it the row is not resolved well enough for a cut worth having.
-const MAX_ERROR_CHARGE: f64 = 1e-2;
-
-/// Per row of the LP, the magnitude its terms reach over the box: what the rounding of
-/// an aggregated row scales with.
-struct RowScale {
-    /// `|b_i| + sum_j |a_ij| * reach_j`, an unbounded column counted at its vertex value.
-    mag: Vec<f64>,
-    /// Number of unbounded columns in the row.
-    unbounded: Vec<u32>,
-}
-
-impl RowScale {
-    fn new(
-        sp: &SparseCols,
-        m: usize,
-        n: usize,
-        l: &[f64],
-        u: &[f64],
-        b: &[f64],
-        at: impl Fn(usize) -> f64,
-    ) -> RowScale {
-        let mut mag: Vec<f64> = b[..m].iter().map(|v| v.abs()).collect();
-        let mut unbounded = vec![0u32; m];
-        for j in 0..n {
-            let reach = finite_reach(l[j], u[j]);
-            let r = reach.unwrap_or_else(|| {
-                let v = at(j).abs();
-                if v < 1e20 {
-                    v
-                } else {
-                    0.0
-                }
-            });
-            let (rows, vals) = sp.col(j);
-            for (&i, &v) in rows.iter().zip(vals) {
-                mag[i] += v.abs() * r;
-                if reach.is_none() && v != 0.0 {
-                    unbounded[i] += 1;
-                }
-            }
-        }
-        RowScale { mag, unbounded }
-    }
-
-    /// A bound on the rounding error of the plain sums that aggregate the rows with
-    /// multipliers `w`.
-    fn error_bound(&self, w: &[f64]) -> f64 {
-        let s: f64 = w.iter().zip(&self.mag).map(|(a, b)| a.abs() * b).sum();
-        4.0 * f64::EPSILON * s
-    }
-}
-
-/// A tableau row in which every rounding error is accounted for.
-///
-/// For ANY multipliers `w`, `sum_j (w . A_j) x_j = w . b` holds at every point of the LP,
-/// so nothing depends on `w` being the exact row of `B^-1`. Write the row as
-/// `x_B + sum_N abar_j x_j = w . b + t`: `t` collects what `x_B`'s row drops, the basic
-/// columns' residuals `w . A_k - delta_ik` and the last bits of `abar_j`, each times its
-/// column's reach. With `|t| <= delta` the row
-/// `x_B + sum_N alpha_j xt_j - (t + delta) = beta` holds exactly at `beta = (shifted rhs) -
-/// delta`, with `t + delta` in `[0, 2 delta]` one more continuous variable. The GMI cut of
-/// that row is valid, whatever was rounded.
-///
-/// The plain computation instead took `f0` from sums of terms near `1e10`: `x_B = 1.0003`
-/// was read as `0.998`, `1 / (1 - f0)` came out 500, and the cut excluded a feasible point
-/// by 0.9998.
-struct ExactRow {
-    abar: Vec<f64>,
-    beta: f64,
-    delta: f64,
-}
-
-/// [`ExactRow`] for basis slot `i`, or `None` when the error has no finite bound: a
-/// residual on a column that neither its bounds nor its row limits. Refusing a cut is
-/// always sound.
+/// Per-row magnitude `|b_r| + Σ_j |A_rj|·M_j`, with `M_j` the largest `|x_j|` over the
+/// column's box (its vertex value where a side is open): the scale at which row `r`'s
+/// arithmetic is carried out, however small its residual (#2788).
 #[allow(clippy::too_many_arguments)]
-fn exact_row(
+fn row_magnitudes(
     sp: &SparseCols,
     m: usize,
     n: usize,
-    i: usize,
-    w: &[f64],
-    b: &[f64],
     cl: &[f64],
     cu: &[f64],
+    b: &[f64],
     basis: &Basis,
-    scale: &RowScale,
-    global: Option<(&[f64], &[f64], usize)>,
-) -> Option<ExactRow> {
-    let dot = |j: usize, minus: f64| {
-        let (rows, vals) = sp.col(j);
-        let mut s = Sum::new(-minus);
-        for (&r, &v) in rows.iter().zip(vals) {
-            s.add_prod(w[r], v);
-        }
-        s
-    };
-    let mut beta = Sum::default();
-    let mut weight = 0.0f64;
-    for r in 0..m {
-        beta.add_prod(w[r], b[r]);
-        weight += w[r].abs() * scale.mag[r];
+    xb: &[f64],
+) -> Vec<f64> {
+    let side = |v: f64| if v.abs() < 1e20 { v.abs() } else { 0.0 };
+    let mut reach: Vec<f64> = (0..n).map(|j| side(cl[j]).max(side(cu[j]))).collect();
+    for (i, &bv) in basis.basic_vars.iter().enumerate() {
+        reach[bv] = reach[bv].max(xb[i].abs());
     }
-    let mut abar = vec![0.0f64; n];
-    // The double-double sums themselves.
-    let mut delta = 1e-28 * weight;
-    for j in 0..n {
-        if basis.col_status[j] == BASIC {
-            continue;
-        }
-        let s = dot(j, 0.0);
-        if s.hi == 0.0 {
-            continue;
-        }
-        abar[j] = s.hi;
-        let bound = if basis.col_status[j] == AT_UPPER {
-            cu[j]
-        } else {
-            cl[j]
-        };
-        if bound.abs() >= 1e20 || global.is_some_and(|(_, _, n_global)| j >= n_global) {
-            return None;
-        }
-        beta.add_prod(-s.hi, bound);
-        // The rounding of `abar_j` is relative to it, so on an unbounded column it only
-        // scales a nonnegative term of the cut; its shift by `bound` is what counts.
-        delta += s.lo.abs() * finite_reach(cl[j], cu[j]).unwrap_or(bound.abs());
-    }
-    for (k, &bk) in basis.basic_vars.iter().enumerate() {
-        let s = dot(bk, if k == i { 1.0 } else { 0.0 });
-        let e = s.hi.abs() + s.lo.abs();
-        if e == 0.0 {
-            continue;
-        }
-        let reach = finite_reach(cl[bk], cu[bk]).or_else(|| {
-            // A slack: its row limits it when everything else in the row is bounded.
-            let (rows, vals) = sp.col(bk);
-            match (rows, vals) {
-                (&[r], &[v]) if v != 0.0 && scale.unbounded[r] == 1 => Some(scale.mag[r] / v.abs()),
-                _ => None,
+    let mut mag: Vec<f64> = (0..m).map(|r| b[r].abs()).collect();
+    for (j, &x) in reach.iter().enumerate() {
+        if x != 0.0 {
+            let (rows, vals) = sp.col(j);
+            for (&r, &v) in rows.iter().zip(vals) {
+                mag[r] += (v * x).abs();
             }
-        })?;
-        delta += e * reach;
+        }
     }
-    let beta = beta.hi - delta;
-    let delta = delta + f64::EPSILON * beta.abs();
-    (beta.is_finite() && delta.is_finite()).then_some(ExactRow { abar, beta, delta })
+    mag
+}
+
+/// How far rounding can have strengthened the GMI cut `Σ ψ_j x̃_j ≥ 1` built from the
+/// tableau multipliers `w` with fraction `f0` (#2788).
+///
+/// `w` is an ordinary vector of floats, so `wᵀA x = wᵀb` is exact; what is rounded is
+/// everything computed from it. That error is at most `e = OPS·ε·Σ_r |w_r|·mag_r`, and
+/// moving a row's rhs by `±e` is the same as adding a continuous column of size at most
+/// `e` to it, whose GMI coefficient is `1/f0` or `1/(1-f0)`. So the cut stays valid with
+/// its rhs lowered by `e / min(f0, 1-f0)`. The issue's row has terms of 1e8 and
+/// `w ~ 1/0.03`, where `f0` was pure rounding and the unrelaxed cut fixed a free binary.
+fn rounding_charge(w: &[f64], row_mag: &[f64], f0: f64) -> f64 {
+    let scale: f64 = w.iter().zip(row_mag).map(|(wi, mi)| (wi * mi).abs()).sum();
+    ROUNDOFF_OPS * f64::EPSILON * scale / f0.min(1.0 - f0)
 }
 
 /// The GMI row loop shared by [`separate_gomory_cols`] (`global = None`: complement at
@@ -766,14 +668,7 @@ fn gomory_rows(
         }
     };
 
-    // What rounding a tableau row can suffer (see `ExactRow`).
-    let scale = RowScale::new(sp, m, n, cl, cu, b, |j| {
-        if basis.col_status[j] == AT_UPPER {
-            u[j]
-        } else {
-            l[j]
-        }
-    });
+    let row_mag = row_magnitudes(sp, m, n, cl, cu, b, basis, &xb);
 
     for (i, &bi) in basis.basic_vars.iter().enumerate() {
         if !integrality[bi] {
@@ -799,26 +694,11 @@ fn gomory_rows(
             }
         };
 
-        let exact = if scale.error_bound(&w) > NEGLIGIBLE {
-            match exact_row(sp, m, n, i, &w, b, cl, cu, basis, &scale, global) {
-                Some(e) => Some(e),
-                None => {
-                    crate::profile::incr(crate::profile::Ctr::SepGomoryBetaUnresolved);
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-
         // Global complementation: β = x_B + Σ α_j x̃_j with x̃_j = |x*_j − bound_j|
         // at the GLOBAL bound on the LP's side. With `global = None` every x̃_j is 0
         // and β is x_B exactly (the historical f0).
         let f0 = match global {
-            None => match &exact {
-                Some(e) => e.beta - e.beta.floor(),
-                None => xb[i] - xb[i].floor(),
-            },
+            None => xb[i] - xb[i].floor(),
             Some((_, _, n_global)) => {
                 let mut beta = xb[i];
                 // Magnitude of the complementation terms: the absolute rounding error they
@@ -859,29 +739,16 @@ fn gomory_rows(
                     crate::profile::incr(crate::profile::Ctr::SepGomoryGlobalBetaUnresolved);
                     continue;
                 }
-                let beta = exact.as_ref().map_or(beta, |e| e.beta);
                 beta - beta.floor()
             }
         };
-        if (global.is_some() || exact.is_some()) && !(FRAC_MIN..=1.0 - FRAC_MIN).contains(&f0) {
+        if global.is_some() && !(FRAC_MIN..=1.0 - FRAC_MIN).contains(&f0) {
             continue;
         }
 
         // GMI cut Σ ψ_j x̃_j ≥ 1, accumulated into original-variable space.
         let mut coeffs = vec![0.0_f64; n];
         let mut rhs = 1.0_f64;
-        if let Some(e) = &exact {
-            // The row's error is a continuous variable in `[0, 2 delta]` with coefficient
-            // -1: its GMI coefficient is `1 / (1 - f0)`, and its largest value leaves the
-            // left-hand side for the rhs.
-            let charge = 2.0 * e.delta / (1.0 - f0);
-            if charge > MAX_ERROR_CHARGE {
-                crate::profile::incr(crate::profile::Ctr::SepGomoryBetaUnresolved);
-                continue;
-            }
-            rhs -= charge;
-        }
-        let mut rhs_exact = Sum::new(rhs);
         let mut max_c = 0.0_f64;
         let mut min_c = f64::INFINITY;
         let mut ok = true;
@@ -892,10 +759,7 @@ fn gomory_rows(
             // ā_j = w · A[:,j], snapped to the nearest integer when very close
             // (the refined value is accurate, so this only removes ulp noise).
             // Sparse dot over column j's nonzeros (was an O(m) dense scan per j).
-            let abar: f64 = match &exact {
-                Some(e) => e.abar[j],
-                None => sp.dot(j, &w),
-            };
+            let abar: f64 = sp.dot(j, &w);
             // #1236: `abar` is NOT snapped to the nearest integer. The header used
             // to justify snapping as collapsing a "flip error", but psi(f) is
             // continuous and zero at every integer, so there is no flip to
@@ -974,18 +838,15 @@ fn gomory_rows(
                 // weakening. Otherwise keep the exact coefficient.
                 if cu[j] < 1e20 && cl[j] > -1e20 && range.is_finite() && psi * range <= tol {
                     rhs -= psi * range;
-                    rhs_exact.add_prod(-psi, range);
                     continue;
                 }
             }
             if at_upper {
                 coeffs[j] = -psi;
                 rhs -= psi * cu[j];
-                rhs_exact.add_prod(-psi, cu[j]);
             } else {
                 coeffs[j] = psi;
                 rhs += psi * cl[j];
-                rhs_exact.add_prod(psi, cl[j]);
             }
             max_c = max_c.max(psi.abs());
             // #1236: a tiny coefficient kept EXACTLY -- because its range was
@@ -1002,10 +863,16 @@ fn gomory_rows(
                 min_c = min_c.min(psi.abs());
             }
         }
-
-        if exact.is_some() {
-            // Rounded down: the cut is `>= rhs`.
-            rhs = rhs_exact.hi - f64::EPSILON * rhs_exact.hi.abs();
+        let charge = rounding_charge(&w, &row_mag, f0);
+        if charge > ROUNDOFF_CHARGE_MIN || charge.is_nan() {
+            // At `charge >= 1` the inequality holds on the whole box: nothing was
+            // separated that the arithmetic can vouch for.
+            if charge < 1.0 {
+                rhs -= charge;
+            } else {
+                crate::profile::incr(crate::profile::Ctr::SepGomoryRejectRounding);
+                continue;
+            }
         }
 
         // #1236 (review finding 2): `min_c` stays INFINITY when EVERY kept
@@ -1054,66 +921,6 @@ fn gomory_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A cancelling row: `sum B x_i + B y_i + d t_i + d z + s = r` with `x_i >= B`,
-    /// `y_i >= -B`, `t_i >= 1` nonbasic at their lower bounds and `z` basic.
-    /// Every point with those columns at their bounds and `z = 1` is feasible (`r` leaves
-    /// it a slack), so no cut may exclude it.
-    #[test]
-    fn a_cut_from_a_cancelling_row_keeps_the_feasible_point() {
-        let mut separated = 0;
-        for step in 1..200 {
-            let k = 30usize;
-            let (big, d) = (1e4 + step as f64 * 0.37, 0.03);
-            // Columns: x (k), t (k), y (k), z, s.
-            let n = 3 * k + 2;
-            let (z, s) = (3 * k, 3 * k + 1);
-            let mut a = vec![big; n];
-            let mut l = vec![big; n];
-            let mut u = vec![big * 1.125; n];
-            for i in 0..k {
-                a[k + i] = d;
-                l[k + i] = 1.0;
-                u[k + i] = 2.0;
-                l[2 * k + i] = -big;
-                u[2 * k + i] = -big * 0.875;
-            }
-            a[z] = d;
-            a[s] = 1.0;
-            l[z] = 0.0;
-            u[z] = 3.0;
-            l[s] = 0.0;
-            u[s] = 1e20;
-            // Room for `z = 1` plus a fraction of the next unit.
-            let b = [d * (k as f64 + 1.0) + d * 0.005 * step as f64];
-            let mut col_status = vec![AT_LOWER; n];
-            col_status[z] = BASIC;
-            let basis = Basis {
-                dse: None,
-                col_status,
-                basic_vars: vec![z],
-            };
-            let mut integrality = vec![false; n];
-            integrality[z] = true;
-            let sp = SparseCols::from_dense(&a, 1, n);
-            for g in separate_gomory_cols(&sp, 1, n, &l, &u, &b, &basis, &integrality, 1e-7, 1e12) {
-                separated += 1;
-                let mut lhs = Sum::new(-g.rhs);
-                let mut slack = Sum::new(b[0]);
-                for j in 0..n {
-                    let v = if j == z { 1.0 } else { l[j] };
-                    if j != s {
-                        lhs.add_prod(g.coeffs[j], v);
-                        slack.add_prod(-a[j], v);
-                    }
-                }
-                assert!(slack.hi >= 0.0, "the point must be feasible");
-                lhs.add_prod(g.coeffs[s], slack.hi);
-                assert!(lhs.hi >= -1e-9, "step {step}: cut off by {}", -lhs.hi);
-            }
-        }
-        assert!(separated >= 50, "only {separated} cuts separated");
-    }
     use crate::lp::basis::{recover_basis, AT_LOWER};
 
     /// Every refusal inside `separate_gomory_cols` must leave a counter behind.

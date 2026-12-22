@@ -8710,8 +8710,6 @@ fn solve_presolved(
         let mut it = keep.iter();
         p.row_shift.retain(|_| *it.next().unwrap());
         let mut it = keep.iter();
-        p.row_shift_lo.retain(|_| *it.next().unwrap());
-        let mut it = keep.iter();
         p.row_rewritten.retain(|_| *it.next().unwrap());
         let mut it = keep.iter();
         p.row_scale.retain(|_| *it.next().unwrap());
@@ -8749,7 +8747,7 @@ fn solve_presolved(
             if i < m {
                 // `Presolved::row_scale`: `scaleMIP` scaled the reduced row, sides
                 // included, by a power of 2 (exact).
-                p.row_scale[r2] * ((b[i] - p.row_shift[r2]) - p.row_shift_lo[r2])
+                p.row_scale[r2] * (b[i] - p.row_shift[r2])
             } else {
                 0.0
             }
@@ -28392,6 +28390,91 @@ mod root_cut_budget_tests {
             )
             .is_none(),
             "a cut on an unexpressible slack must be dropped, not rewritten"
+        );
+    }
+
+    /// The same with row entries so large that the rewritten coefficients round: the
+    /// rewrite may then relax the cut, never tighten it.
+    #[test]
+    fn the_slack_substitution_never_tightens_a_cut_that_rounds() {
+        use crate::lp::roundoff::{two_prod, Sum};
+        // Column `j` of row `r`, and a multiplier, with full mantissas; deterministic.
+        let frac = |k: usize| (k as f64 * 0.618_033_988_749_894_9).fract();
+        let (ns, nr) = (12usize, 3usize);
+        let mut plain_is_tighter = 0;
+        for t in 0..400usize {
+            let a = |r: usize, j: usize| 1e5 * (1.0 + frac(t * 37 + r * 13 + j));
+            let x: Vec<f64> = (0..ns)
+                .map(|j| (1.0 + frac(t * 5 + j)) * if j % 2 == 0 { 1e5 } else { -1e5 })
+                .collect();
+            let lo: Vec<f64> = x.iter().map(|v| v - 10.0).collect();
+            let hi: Vec<f64> = x.iter().map(|v| v + 10.0).collect();
+            let b: Vec<f64> = (0..nr).map(|r| 1e3 * frac(t + r * 7)).collect();
+            let mut coeffs: Vec<f64> = (0..ns).map(|j| frac(t * 3 + j)).collect();
+            coeffs.extend((0..nr).map(|r| 0.1 + frac(t * 11 + r)));
+            let cut = GomoryCut { coeffs, rhs: 0.3 };
+            let nt = ns + nr;
+            let mut dense = vec![0.0; nr * nt];
+            for r in 0..nr {
+                for j in 0..ns {
+                    dense[r * nt + j] = a(r, j);
+                }
+                dense[r * nt + ns + r] = -1.0;
+            }
+            let csc = SparseCols::from_dense(&dense, nr, nt);
+            let base = BaseRows::build(&csc, nr, nt, ns, &b);
+            let (mut l, mut u) = (lo, hi);
+            l.extend(vec![-1e20; nr]);
+            u.extend(vec![1e20; nr]);
+            let out = substitute_slacks_to_structural(
+                &cut,
+                &base,
+                &[],
+                ns,
+                nt,
+                &x,
+                &l,
+                &u,
+                64,
+                1e-9,
+                1e7,
+                false,
+            )
+            .expect("kept");
+            let (out_coeffs, out_rhs) = (out.coeffs, out.rhs);
+            // `coeffs . (x, s) - rhs` with `s_r = a_r x - b_r`, without rounding.
+            let mut orig = Sum::new(-cut.rhs);
+            for j in 0..ns {
+                orig.add_prod(cut.coeffs[j], x[j]);
+            }
+            for r in 0..nr {
+                let cs = -cut.coeffs[ns + r];
+                orig.add_prod(cs, b[r]);
+                for (j, xj) in x.iter().enumerate() {
+                    let (p, e) = two_prod(cs, a(r, j));
+                    orig.add_prod(-p, *xj);
+                    orig.add_prod(-e, *xj);
+                }
+            }
+            // The rewritten cut may only be slacker at `x`.
+            let slacker = |rhs: f64| {
+                let mut new = Sum::new(-rhs);
+                for (c, v) in out_coeffs.iter().zip(&x) {
+                    new.add_prod(*c, *v);
+                }
+                new.hi - orig.hi
+            };
+            assert!(slacker(out_rhs) >= -NEGLIGIBLE, "{t}: {}", slacker(out_rhs));
+            // The same cut with the plainly computed side, which the relaxation replaced.
+            let mut plain = cut.rhs;
+            for r in 0..nr {
+                plain -= -cut.coeffs[ns + r] * b[r];
+            }
+            plain_is_tighter += usize::from(slacker(plain) < -1e-7);
+        }
+        assert!(
+            plain_is_tighter >= 100,
+            "only {plain_is_tighter} rows round"
         );
     }
 

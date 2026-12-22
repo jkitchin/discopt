@@ -2519,6 +2519,7 @@ impl ConvexKernelSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lp::roundoff::Sum;
     /// A finite box wide enough for every hand-built test row (#2687).
     const WIDE_LB: [f64; 16] = [-1e6; 16];
     const WIDE_UB: [f64; 16] = [1e6; 16];
@@ -2544,6 +2545,73 @@ mod tests {
             eq_rows: vec![],
             nl_rows: vec![],
         }
+    }
+
+    /// Rewriting a cut from slacks to variables must not tighten it at any point, also
+    /// when the row entries are so large that the rewritten coefficients round.
+    #[test]
+    fn substituting_slacks_never_tightens_a_cut_that_rounds() {
+        // Column `j` of row `r`, and a multiplier, with full mantissas; deterministic.
+        let frac = |k: usize| (k as f64 * 0.618_033_988_749_894_9).fract();
+        let (ns, nr) = (12usize, 3usize);
+        let mut plain_is_tighter = 0;
+        for t in 0..400usize {
+            let a = |r: usize, j: usize| 1e5 * (1.0 + frac(t * 37 + r * 13 + j));
+            let x: Vec<f64> = (0..ns)
+                .map(|j| (1.0 + frac(t * 5 + j)) * if j % 2 == 0 { 1e5 } else { -1e5 })
+                .collect();
+            let lo: Vec<f64> = x.iter().map(|v| v - 10.0).collect();
+            let hi: Vec<f64> = x.iter().map(|v| v + 10.0).collect();
+            let b: Vec<f64> = (0..nr).map(|r| 1e3 * frac(t + r * 7)).collect();
+            let mut coeffs: Vec<f64> = (0..ns).map(|j| frac(t * 3 + j)).collect();
+            coeffs.extend((0..nr).map(|r| 0.1 + frac(t * 11 + r)));
+            let cut = GomoryCut { coeffs, rhs: 0.3 };
+            let rows: Vec<AsmRow> = (0..nr)
+                .map(|r| AsmRow {
+                    cols: (0..ns).collect(),
+                    coeffs: (0..ns).map(|j| a(r, j)).collect(),
+                    rhs: b[r],
+                    is_eq: false,
+                })
+                .collect();
+            let lin = substitute_slacks(&cut, &rows, ns, &lo, &hi).expect("kept");
+            assert_eq!(lin.cols, (0..ns).collect::<Vec<_>>());
+            let out_coeffs: Vec<f64> = lin.coeffs.iter().map(|v| -v).collect();
+            let out_rhs = -lin.rhs;
+            // `coeffs . (x, s) - rhs` with `s_r = b_r - a_r x`, without rounding.
+            let mut orig = Sum::new(-cut.rhs);
+            for j in 0..ns {
+                orig.add_prod(cut.coeffs[j], x[j]);
+            }
+            for r in 0..nr {
+                let cs = cut.coeffs[ns + r];
+                orig.add_prod(cs, b[r]);
+                for (j, xj) in x.iter().enumerate() {
+                    let (p, e) = two_prod(cs, a(r, j));
+                    orig.add_prod(-p, *xj);
+                    orig.add_prod(-e, *xj);
+                }
+            }
+            // The rewritten cut may only be slacker at `x`.
+            let slacker = |rhs: f64| {
+                let mut new = Sum::new(-rhs);
+                for (c, v) in out_coeffs.iter().zip(&x) {
+                    new.add_prod(*c, *v);
+                }
+                new.hi - orig.hi
+            };
+            assert!(slacker(out_rhs) >= -NEGLIGIBLE, "{t}: {}", slacker(out_rhs));
+            // The same cut with the plainly computed side, which the relaxation replaced.
+            let mut plain = cut.rhs;
+            for r in 0..nr {
+                plain -= cut.coeffs[ns + r] * b[r];
+            }
+            plain_is_tighter += usize::from(slacker(plain) < -1e-7);
+        }
+        assert!(
+            plain_is_tighter >= 100,
+            "only {plain_is_tighter} rows round"
+        );
     }
 
     #[test]

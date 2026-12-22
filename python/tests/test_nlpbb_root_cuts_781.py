@@ -847,6 +847,11 @@ def test_a_declined_lp_mid_convergence_keeps_the_lp_that_did_close(monkeypatch):
     )
     _stub_two_cuts_one_binding(monkeypatch, _X_OA_VIOLATING)
 
+    # The published bound is the retained LP's dual value (#2788); the stub has no dual.
+    import discopt.solvers._root_cuts as rc
+
+    monkeypatch.setattr(rc, "_safe_lp_bound", lambda *_a: 5.0)
+
     res = _run_min_stage()
 
     assert seen["declined"] == 1, "the decline never fired; the test proves nothing"

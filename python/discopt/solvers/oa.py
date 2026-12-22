@@ -1644,6 +1644,7 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
     """
     from discopt._relax.convexity import OACutConvexity, classify_oa_cut_convexity
     from discopt._relax.gdp_reformulate import _extract_body_coeffs
+    from discopt._relax.tangent_rounding import exact_affine_objective, exact_affine_rows
     from discopt._tape_nlp_evaluator import make_evaluator
 
     # #1063: go through the canonical funnel, NOT ``NLPEvaluator(model)``.
@@ -1735,23 +1736,32 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
     # them over the evaluator's own row map (#908), which also covers the #840
     # builder rows ``model._constraints`` does not hold.
     rows = _oa_rows(evaluator, model, oa_convexity.constraint_mask, classify=classify_convexity)
+    exact_rows: dict[int, tuple[_SparseRow, float]] = {}
     for start, stop, c in evaluator.constraint_row_map():
-        n_rows = stop - start
         # #1039: single-gate on the extractor, which answers with the row
         # itself. See the companion comment in ``gdpopt_loa`` — the previous
         # ``_is_linear`` pre-gate under-reported on ``SumOverExpression`` and
-        # pushed a genuinely linear row into the nonlinear set. The extractor
-        # returns one row, so an array-valued body is kept nonlinear: its OA
-        # cuts are exact for the linear rows among it.
-        coeffs = _extract_body_coeffs(c.body, model, n_vars) if n_rows == 1 else None
+        # pushed a genuinely linear row into the nonlinear set.
+        coeffs = _extract_body_coeffs(c.body, model, n_vars) if stop - start == 1 else None
         if coeffs is not None:
-            c_vec, off = coeffs
             # #2064 review: stored by its nonzeros, not at full width.
-            linear_A_rows.append(_SparseRow.from_dense(c_vec))
+            exact_rows[start] = (_SparseRow.from_dense(coeffs[0]), coeffs[1])
+    # #2788: the extractor reads one scalar row and declines a reduction
+    # (``dm.sum(x)``) or an array-valued body, so those affine rows used to be
+    # linearized at a point like nonlinear ones. Where their terms cancel, the
+    # rebuilt side is wrong by far more than a tolerance (a certified 1 on a
+    # maximum of 2), so every affine row goes to the master itself.
+    for r, (cols, vals, const) in exact_affine_rows(evaluator, skip=set(exact_rows)).items():
+        exact_rows[r] = (_SparseRow(cols, vals, n_vars), const)
+    for start, stop, c in evaluator.constraint_row_map():
+        for r in range(start, stop):
+            if r not in exact_rows:
+                nonlinear_indices.append(r)
+                continue
+            row, off = exact_rows[r]
+            linear_A_rows.append(row)
             linear_b_rows.append(-off)
             linear_senses.append(c.sense)
-        else:
-            nonlinear_indices.extend(range(start, stop))
 
     # Check if objective is linear
     raw_obj = model._objective
@@ -1768,6 +1778,11 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
     if obj_coeffs is not None and raw_obj is not None and raw_obj.sense == ObjectiveSense.MAXIMIZE:
         _c_vec, _c_off = obj_coeffs
         obj_coeffs = (-_c_vec, -_c_off)
+    if obj_coeffs is None and raw_obj is not None:
+        # #2788: ``dm.sum(c * x)`` and other affine forms the extractor declines.
+        # Already in the evaluator's minimization convention.
+        obj_coeffs = exact_affine_objective(evaluator, raw_obj.expression)
+        obj_is_linear = obj_coeffs is not None
 
     lb, ub = _round_single_integer_rows(
         lb, ub, linear_A_rows, linear_b_rows, linear_senses, integrality
@@ -4162,7 +4177,7 @@ def _add_oa_cuts(
 
             if sense == "<=":
                 cut_coeffs, row_rhs = _apply_perspective_row_cut(
-                    evaluator, constraint_id, coeffs, cut.rhs, support, n_vars
+                    evaluator, constraint_id, coeffs, cut.rhs + cut.rhs_error, support, n_vars
                 )
                 _append_master_cut(
                     oa_A_rows,
@@ -4181,7 +4196,7 @@ def _add_oa_cuts(
                     oa_A_rows,
                     oa_b_rows,
                     -row,
-                    -cut.rhs,
+                    -cut.rhs + cut.rhs_error,
                     oa_cut_relaxable,
                     cut_provenance=cut_provenance,
                     source=constraint_source,
@@ -4195,7 +4210,7 @@ def _add_oa_cuts(
                     oa_A_rows,
                     oa_b_rows,
                     row,
-                    cut.rhs,
+                    cut.rhs + cut.rhs_error,
                     oa_cut_relaxable,
                     cut_provenance=cut_provenance,
                     source=constraint_source,
@@ -4207,7 +4222,7 @@ def _add_oa_cuts(
                     oa_A_rows,
                     oa_b_rows,
                     -row,
-                    -cut.rhs,
+                    -cut.rhs + cut.rhs_error,
                     oa_cut_relaxable,
                     cut_provenance=cut_provenance,
                     source=constraint_source,
@@ -4364,7 +4379,7 @@ def _add_ecp_cuts(
 
             if sense == "<=":
                 coeffs, row_rhs = _apply_perspective_row_cut(
-                    evaluator, constraint_id, coeffs, cut.rhs, x_master, n_vars
+                    evaluator, constraint_id, coeffs, cut.rhs + cut.rhs_error, x_master, n_vars
                 )
                 if reject_if_incumbent_excluded(coeffs, row_rhs, global_valid):
                     continue
@@ -4384,13 +4399,13 @@ def _add_ecp_cuts(
                     local_added += 1
                 n_added += 1
             elif sense == ">=":
-                if reject_if_incumbent_excluded(-coeffs, -cut.rhs, global_valid):
+                if reject_if_incumbent_excluded(-coeffs, -cut.rhs + cut.rhs_error, global_valid):
                     continue
                 _append_master_cut(
                     oa_A_rows,
                     oa_b_rows,
                     -coeffs,
-                    -cut.rhs,
+                    -cut.rhs + cut.rhs_error,
                     oa_cut_relaxable,
                     cut_provenance=cut_provenance,
                     source="ecp",
@@ -4402,12 +4417,12 @@ def _add_ecp_cuts(
                     local_added += 1
                 n_added += 1
             elif sense == "==":
-                if not reject_if_incumbent_excluded(coeffs, cut.rhs, global_valid):
+                if not reject_if_incumbent_excluded(coeffs, cut.rhs + cut.rhs_error, global_valid):
                     _append_master_cut(
                         oa_A_rows,
                         oa_b_rows,
                         coeffs,
-                        cut.rhs,
+                        cut.rhs + cut.rhs_error,
                         oa_cut_relaxable,
                         cut_provenance=cut_provenance,
                         source="ecp",
@@ -4418,13 +4433,13 @@ def _add_ecp_cuts(
                     if not global_valid:
                         local_added += 1
                     n_added += 1
-                if reject_if_incumbent_excluded(-coeffs, -cut.rhs, global_valid):
+                if reject_if_incumbent_excluded(-coeffs, -cut.rhs + cut.rhs_error, global_valid):
                     continue
                 _append_master_cut(
                     oa_A_rows,
                     oa_b_rows,
                     -coeffs,
-                    -cut.rhs,
+                    -cut.rhs + cut.rhs_error,
                     oa_cut_relaxable,
                     cut_provenance=cut_provenance,
                     source="ecp",
@@ -4677,27 +4692,27 @@ def _add_esh_cuts(
         if sense == "<=":
             add_constraint_candidate(
                 cut.coeffs,
-                cut.rhs,
+                cut.rhs + cut.rhs_error,
                 constraint_id=constraint_id,
                 global_valid=global_valid,
             )
         elif sense == ">=":
             add_constraint_candidate(
                 -cut.coeffs,
-                -cut.rhs,
+                -cut.rhs + cut.rhs_error,
                 constraint_id=constraint_id,
                 global_valid=global_valid,
             )
         elif sense == "==":
             add_constraint_candidate(
                 cut.coeffs,
-                cut.rhs,
+                cut.rhs + cut.rhs_error,
                 constraint_id=constraint_id,
                 global_valid=global_valid,
             )
             add_constraint_candidate(
                 -cut.coeffs,
-                -cut.rhs,
+                -cut.rhs + cut.rhs_error,
                 constraint_id=constraint_id,
                 global_valid=global_valid,
             )
@@ -4899,7 +4914,7 @@ def _add_feasibility_cuts(
                 oa_A_rows,
                 oa_b_rows,
                 coeffs,
-                cut.rhs,
+                cut.rhs + cut.rhs_error,
                 oa_cut_relaxable,
                 cut_provenance=cut_provenance,
                 source="feasibility",
@@ -4912,7 +4927,7 @@ def _add_feasibility_cuts(
                 oa_A_rows,
                 oa_b_rows,
                 -coeffs,
-                -cut.rhs,
+                -cut.rhs + cut.rhs_error,
                 oa_cut_relaxable,
                 cut_provenance=cut_provenance,
                 source="feasibility",

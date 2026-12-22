@@ -309,41 +309,46 @@ pub fn separate_mir(
 mod tests {
     use super::*;
 
+    /// `d z - sum a_j x_j <= b` with `a_j x_j` near `1e10` of both signs, summing to a few
+    /// units. The columns with a negative coefficient stay in the MIR cut, so its side
+    /// sums those terms as well. The point with every `x_j` at its bound and `z = 1` is
+    /// feasible, and the cut must keep it.
     #[test]
     fn a_cut_from_a_cancelling_row_keeps_the_feasible_point() {
-        // sum B x_i + sum B y_i + d t_i + d z <= r at x = B, y = -B, t = 1, z = 1.
+        let frac = |k: usize| (k as f64 * 0.618_033_988_749_894_9).fract();
+        let (k, d) = (30usize, 0.5);
         let mut separated = 0;
-        for step in 1..200 {
-            let k = 30usize;
-            let (big, d) = (1e4 + step as f64 * 0.37, 0.03);
-            let n = 3 * k + 1;
-            let mut a = vec![big; n];
-            let mut l = vec![big; n];
-            let mut u = vec![big * 1.125; n];
-            for i in 0..k {
-                a[k + i] = d;
-                l[k + i] = 1.0;
-                u[k + i] = 2.0;
-                l[2 * k + i] = -big;
-                u[2 * k + i] = -big * 0.875;
+        for t in 0..400usize {
+            let mut a: Vec<f64> = (0..k).map(|j| -1e5 * (1.0 + frac(t * 7 + j))).collect();
+            // Each pair of terms cancels to rounding.
+            let mut l = vec![0.0; k];
+            for j in (0..k).step_by(2) {
+                l[j] = 1e5 * (1.0 + frac(t * 3 + 5 * j));
+                l[j + 1] = -a[j] * l[j] / a[j + 1];
             }
-            a[n - 1] = d;
-            l[n - 1] = 0.0;
-            u[n - 1] = 3.0;
-            let b = d * (k as f64 + 1.0) + d * 0.004 * step as f64;
-            let mut integ = vec![false; n];
-            integ[n - 1] = true;
-            let mut x = l.clone();
-            x[n - 1] = 1.0 + 0.004 * step as f64;
+            let mut u: Vec<f64> = l.iter().map(|v| v + 1e3).collect();
+            a.push(d);
+            l.push(0.0);
+            u.push(3.0);
+            // Row side: the activity at the point, plus 0.2 to 0.8 of the next unit of `z`.
             let mut p = l.clone();
-            p[n - 1] = 1.0;
-            for c in separate_mir(&a, &[b], &l, &u, &integ, &x, 1e-7, 1e12) {
+            p[k] = 1.0;
+            let mut act = Sum::new(d * (0.2 + 0.6 * frac(t)));
+            for (aj, pj) in a.iter().zip(&p) {
+                act.add_prod(*aj, *pj);
+            }
+            let mut integ = vec![false; k + 1];
+            integ[k] = true;
+            let mut x = l.clone();
+            x[k] = 1.0 + 0.2 + 0.6 * frac(t);
+            for c in separate_mir(&a, &[act.hi], &l, &u, &integ, &x, 1e-7, 1e12) {
                 separated += 1;
                 let mut lhs = Sum::new(-c.rhs);
                 for (cj, pj) in c.coeffs.iter().zip(&p) {
                     lhs.add_prod(*cj, *pj);
                 }
-                assert!(lhs.hi <= 1e-12, "step {step}: cut off by {}", lhs.hi);
+                let scale = c.coeffs.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                assert!(lhs.hi <= 1e-12 * scale, "{t}: cut off by {}", lhs.hi);
             }
         }
         assert!(separated >= 50, "only {separated} cuts separated");

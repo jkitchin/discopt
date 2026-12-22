@@ -75,8 +75,6 @@ pub const F0_LO: f64 = 1e-4;
 pub const F0_HI: f64 = 1.0 - 1e-4;
 /// `_VIOL`: least violation (in the complemented space) of a returned cut.
 pub const VIOL: f64 = 1e-5;
-/// `_NEGLIGIBLE`: rounding below this is left uncharged.
-const NEGLIGIBLE: f64 = super::roundoff::NEGLIGIBLE;
 /// `_MAX_COEF`: a scaling whose cut has a larger coefficient is skipped.
 pub const MAX_COEF: f64 = 1e7;
 
@@ -161,14 +159,10 @@ pub fn cmir_row(
 ) -> Result<Option<CmirRowCut>, CmirRowError> {
     let n = a_in.len();
     debug_assert!(xstar.len() == n && lb.len() == n && ub.len() == n && is_int.len() == n);
-    let mut b = b;
+    let a: Vec<f64> = a_in.iter().map(|&v| snap(v)).collect();
+    let nz: Vec<bool> = a.iter().map(|&v| v.abs() > 0.0).collect();
     let has_lb: Vec<bool> = lb.iter().map(|v| v.is_finite()).collect();
     let has_ub: Vec<bool> = ub.iter().map(|v| v.is_finite()).collect();
-    // Snapping has a finite charge only on a column bounded on both sides.
-    let boxed: Vec<bool> = (0..n).map(|j| has_lb[j] && has_ub[j]).collect();
-    let snap_col = |j: usize, v: f64| if boxed[j] { snap(v) } else { v };
-    let a: Vec<f64> = (0..n).map(|j| snap_col(j, a_in[j])).collect();
-    let nz: Vec<bool> = a.iter().map(|&v| v.abs() > 0.0).collect();
     if (0..n).any(|j| nz[j] && !has_lb[j] && !has_ub[j]) {
         return Ok(None);
     }
@@ -199,21 +193,6 @@ pub fn cmir_row(
                 0.0
             }
         })
-        .collect();
-    // Rounding and snapping, charged to the right-hand side (see the reference).
-    let reach: Vec<f64> = (0..n).map(|j| lbz[j].abs().max(ubz[j].abs())).collect();
-    let snapped: Vec<f64> = (0..n).map(|j| (a[j] - a_in[j]).abs()).collect();
-    let n_ops = (nz.iter().filter(|&&z| z).count() + 2) as f64;
-    let dot_abs = |v: &[f64]| {
-        let t: Vec<f64> = v.iter().zip(&reach).map(|(x, r)| x.abs() * r).collect();
-        numpy_pairwise_sum(&t)
-    };
-    let slip = dot_abs(&snapped) + 4.0 * f64::EPSILON * n_ops * (b.abs() + dot_abs(&a));
-    if slip > NEGLIGIBLE {
-        b += slip;
-    }
-    let width: Vec<f64> = (0..n)
-        .map(|j| if boxed[j] { ubz[j] - lbz[j] } else { 0.0 })
         .collect();
     let btil = b - numpy_pairwise_sum(&shift);
     let ystar: Vec<f64> = (0..n)
@@ -247,22 +226,13 @@ pub fn cmir_row(
         if d < SNAP {
             continue;
         }
-        let mut br = btil / d;
-        for j in 0..n {
-            let ratio = atil[j] / d;
-            let up = snap_col(j, ratio) - ratio;
-            prod[j] = if up > 0.0 { up * width[j] } else { 0.0 };
-        }
-        let lift = numpy_pairwise_sum(&prod);
-        if lift > NEGLIGIBLE {
-            br += lift;
-        }
+        let br = btil / d;
         let f0 = br - py_floor(br)?;
         if !(F0_LO..=F0_HI).contains(&f0) {
             continue;
         }
         for j in 0..n {
-            let ar = snap_col(j, atil[j] / d);
+            let ar = snap(atil[j] / d);
             gamma[j] = if is_int[j] {
                 let fl = py_floor(ar)?;
                 let fj = ar - fl;
