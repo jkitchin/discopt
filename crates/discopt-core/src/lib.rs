@@ -14,6 +14,7 @@ pub mod kkt_work;
 pub mod knapsack_cuts;
 #[cfg(unix)]
 pub mod large_alloc;
+pub mod lot_sizing;
 pub mod lp;
 pub mod lp_file;
 pub mod mps;
