@@ -85,6 +85,10 @@ def test_guard_withholds_injected_false_primal(monkeypatch):
             gap_certified=True,
         )
 
+    # The finders would refute the stub's false bound before the guard under test runs.
+    for finder in ("HEUR_FIRST", "TRIVIAL_PRIMAL_EARLY"):
+        monkeypatch.setenv(f"DISCOPT_{finder}", "0")
+    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
     monkeypatch.setattr(solver_mod, "solve_model", _fake_solve_model)
     r = m.solve(time_limit=5)
 
@@ -119,6 +123,10 @@ def test_verify_incumbent_false_still_withholds_false_primal(monkeypatch):
             gap_certified=True,
         )
 
+    # The finders would refute the stub's false bound before the guard under test runs.
+    for finder in ("HEUR_FIRST", "TRIVIAL_PRIMAL_EARLY"):
+        monkeypatch.setenv(f"DISCOPT_{finder}", "0")
+    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
     monkeypatch.setattr(solver_mod, "solve_model", _fake_solve_model)
     r = m.solve(time_limit=5, verify_incumbent=False)
     assert r.incumbent_verification_failed is True  # guard fires even with the flag off

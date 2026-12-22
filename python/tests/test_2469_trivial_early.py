@@ -95,11 +95,16 @@ def test_the_trivial_primal_opt_out_turns_it_off(monkeypatch, early_on):
     assert r.status == "time_limit" and not r.x
 
 
-@pytest.mark.parametrize("status", ["infeasible", "error"])
-def test_an_answer_or_an_error_is_never_overridden(monkeypatch, early_on, status):
-    _stub(monkeypatch, status=status)
+def test_an_error_is_never_overridden(monkeypatch, early_on):
+    _stub(monkeypatch, status="error")
     r = _model().solve(time_limit=30.0)
-    assert r.status == status and not r.x
+    assert r.status == "error" and not r.x
+
+
+def test_a_wrong_infeasible_claim_is_withdrawn(monkeypatch, early_on):
+    _stub(monkeypatch, status="infeasible")
+    r = _model().solve(time_limit=30.0)
+    assert r.status == "feasible" and r.x and not r.gap_certified
 
 
 def test_no_trivial_point_verifies_so_nothing_is_attached(monkeypatch, early_on):

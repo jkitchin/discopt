@@ -50,6 +50,7 @@ import numpy as np
 from discopt.decomposition._linear import (
     extract_linear,
     first_nonlinear_reason,
+    gap_closed,
     relative_gap,
     solution_dict,
 )
@@ -751,8 +752,7 @@ def solve_benders(
                 break
 
         if np.isfinite(best_ub) and np.isfinite(best_lb):
-            gap = relative_gap(best_ub, best_lb)
-            if gap <= cfg.gap_tolerance:
+            if gap_closed(best_ub, best_lb, cfg.gap_tolerance):
                 status = "optimal"
                 break
 
@@ -782,12 +782,12 @@ def solve_benders(
     # The certificate is the reported (objective, bound) pair: ``optimal`` only
     # when that pair closes the gap, never on a bound the result does not carry.
     if status == "optimal" and (
-        objective is None or bound is None or relative_gap(objective, bound) > cfg.gap_tolerance
+        objective is None or bound is None or not gap_closed(objective, bound, cfg.gap_tolerance)
     ):
         status = "iteration_limit"
     # Promote to optimal if the final master bound already meets the incumbent.
     if status == "iteration_limit" and objective is not None and bound is not None:
-        if relative_gap(objective, bound) <= cfg.gap_tolerance:
+        if gap_closed(objective, bound, cfg.gap_tolerance):
             status = "optimal"
 
     # Map the internal-minimization values back to the model's sense. For a

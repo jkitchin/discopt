@@ -115,7 +115,12 @@ from typing import NamedTuple
 import numpy as np
 
 from discopt._openmp_guard import OpenMPRuntimeConflictError
-from discopt.decomposition._linear import relative_gap, solution_dict
+from discopt.decomposition._linear import (
+    bound_crosses,
+    gap_closed,
+    relative_gap,
+    solution_dict,
+)
 from discopt.decomposition.benders._feasibility import certify_recourse_feasibility
 from discopt.decomposition.benders._lagrangian_bound import (
     _STATIONARY_TOL,
@@ -462,7 +467,8 @@ def solve_gbd(
         sub_ub = ub_all.copy()
         sub_lb[mcols] = x_hat
         sub_ub[mcols] = x_hat
-        from discopt.solvers.oa import _BoundsProxy, _is_primal_feasible
+        from discopt.solvers.oa import _BoundsProxy
+        from discopt.validation.feasibility import verify_point
 
         if nlp_solver == "ipopt":
             from discopt.solvers.nlp_ipopt import solve_nlp
@@ -486,10 +492,11 @@ def solve_gbd(
         except Exception:
             return _Recourse("nofeas")
 
-        feasible = res.x is not None and (
-            res.status == SolveStatus.OPTIMAL or _is_primal_feasible(evaluator, res.x)
-        )
-        if not feasible:
+        # The point becomes the incumbent, so it is judged on the declared rows
+        # whatever the NLP status says: POUNCE converges on a SCALED residual, and an
+        # ``OPTIMAL`` point 7.5e-5 outside a unit-scale row certified an infeasible
+        # model as optimal.
+        if res.x is None or not verify_point(model, res.x, evaluator=evaluator).ok:
             return _Recourse("nofeas")
 
         x_full = np.asarray(res.x, dtype=np.float64)
@@ -842,8 +849,7 @@ def solve_gbd(
         # (convex model, no primal-anchor fallback) — otherwise the lower bound
         # may be contaminated and could prematurely certify a suboptimal point.
         if is_convex and bound_rigorous and np.isfinite(best_ub) and lower_bound is not None:
-            gap = relative_gap(best_ub, lower_bound)
-            if gap <= gap_tolerance:
+            if gap_closed(best_ub, lower_bound, gap_tolerance):
                 status = "optimal"
                 break
 
@@ -890,9 +896,36 @@ def solve_gbd(
         return SolveResult(status="infeasible", wall_time=time.time() - t0, gap_certified=True)
 
     objective = None if not np.isfinite(best_ub) else best_ub
-    if status == "iteration_limit" and objective is not None and bound is not None:
-        if relative_gap(objective, bound) <= gap_tolerance:
-            status = "optimal"
+    if (
+        objective is not None
+        and incumbent_full is not None
+        and bound is not None
+        and bound_crosses(objective, bound, gap_tolerance)
+    ):
+        # An incumbent past a correct bound by its row tolerance or rounding does not
+        # impugn the bound; such a pair is reported, uncertified.
+        from discopt.modeling.core import _judge_contradiction
+
+        crossed = bound
+        verdict, _x, _obj = _judge_contradiction(
+            model,
+            solution_dict(model, incumbent_full),
+            lambda value: bound_crosses(value * sense_flip, crossed, gap_tolerance),
+            infeasible=False,
+        )
+        if verdict != "tolerance":
+            logger.error(
+                "GBD bound %.12g lies above its incumbent %.12g (%s); withholding the bound "
+                "and the certificate.",
+                bound,
+                objective,
+                verdict,
+            )
+            bound = None
+    # The certificate is the reported (objective, bound) pair, not an earlier one.
+    if status in ("optimal", "iteration_limit") and objective is not None:
+        closed = bound is not None and gap_closed(objective, bound, gap_tolerance)
+        status = "optimal" if closed else "iteration_limit"
 
     # Explain a lost certificate rather than leaving it to be rediscovered
     # (#946): a degenerate recourse gives cuts that are tight at their own
