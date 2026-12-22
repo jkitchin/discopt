@@ -3,7 +3,7 @@
 For a model with one block per vehicle, in which binary arc variables describe a tour
 from the depot, :class:`RouteOracle` prices the block by labelling
 (``discopt_core::routing``) instead of a MILP. It handles capacity, time windows,
-"never together" Ryan-Foster decisions, arc restrictions, and full or limited-memory
+Ryan-Foster decisions, forbidden and forced arcs, and full or limited-memory
 rank-1 cuts, and is exact unless it hits its label or time limit.
 
 The solver treats it like any user oracle: every route is checked against the rows the
@@ -140,21 +140,21 @@ class RouteOracle:
     # ── oracle interface ──────────────────────────────────────
 
     def supports(self, request: PricingRequest) -> bool:
-        """This vehicle's block, costs on arcs only, no forced arcs or forced pairs."""
+        """This vehicle's block, with costs and restrictions on its arcs only."""
         m = self._map(request.block, request.rows.ub)
         if m is None:
             return False
         off = m["tail"] < 0
         arcs = ~off
-        if np.any(request.d[off] != 0.0) or np.any(request.lb[arcs] > 0.0):
+        if np.any(request.d[off] != 0.0) or np.any(request.block.lb[arcs] > 0.0):
             return False
         if np.any(request.lb[off] != request.block.lb[off]) or np.any(
             request.ub[off] != request.block.ub[off]
         ):
             return False
         cust = m["customer"]
-        for i, j, together in request.pairs:
-            if together or i not in cust or j not in cust:
+        for i, j, _ in request.pairs:
+            if i not in cust or j not in cust:
                 return False
         return all(
             isinstance(f, RankOneCut) and s <= 0.0 and all(r in cust for r in f.rows)
@@ -173,6 +173,15 @@ class RouteOracle:
         c = np.where(request.ub[arc[use]] >= 0.5, request.d[arc[use]], np.inf)
         cost[use] = c
         cust = m["customer"]
+        required: set[int] = set()
+        for a in np.flatnonzero((m["tail"] >= 0) & (request.lb >= 0.5)).tolist():
+            # A forced arc is the only way out of its tail and into its head.
+            i, j = int(m["tail"][a]), int(m["head"][a])
+            keep = cost[i, j]
+            cost[i, :] = np.inf
+            cost[:, j] = np.inf
+            cost[i, j] = keep
+            required |= {i, j} - {0}
         cuts = []
         for f, s in request.features:
             assert isinstance(f, RankOneCut)
@@ -188,12 +197,14 @@ class RouteOracle:
             self.capacity,
             self.open,
             self.close,
-            [(cust[i], cust[j]) for i, j, _ in request.pairs],
+            [(cust[i], cust[j]) for i, j, both in request.pairs if not both],
             cuts,
             keep=request.max_columns,
             exact=request.exact,
             max_labels=self.max_labels,
             time_limit_s=None if math.isinf(request.time_limit) else request.time_limit,
+            required=sorted(required),
+            together=[(cust[i], cust[j]) for i, j, both in request.pairs if both],
         )
         points = [self._point(request.block, m, route) for _, route in found]
         idle = np.where(request.block.lb > 0, request.block.lb, np.minimum(0.0, request.ub))
@@ -255,10 +266,12 @@ class RouteOracle:
         """The cut with the smallest memory that keeps its coefficient on ``columns``."""
         # Per block class: the classes differ in column order. A later block of the same
         # index belongs to a newer reformulation and replaces the earlier one.
+        latest = {blk.index: m for blk, m in self._maps.values()}
         maps: dict[int, dict[str, Any]] = {}
-        for blk, m in self._maps.values():
-            if m is not None and all(r in m["customer"] for r in cut.rows):
-                maps[blk.index] = m
+        for g, m in latest.items():
+            if m is None or not all(r in m["customer"] for r in cut.rows):
+                return None  # another oracle prices this class, with full memory only
+            maps[g] = m
         if not maps:
             return None
 

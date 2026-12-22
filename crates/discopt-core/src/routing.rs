@@ -48,6 +48,10 @@ pub struct RouteProblem {
     pub close: Vec<f64>,
     /// Per node, the customers that may not be on a route with it.
     pub conflict: Vec<u128>,
+    /// Customers every route must visit.
+    pub required: u128,
+    /// Pairs of customers that are on a route both or not at all.
+    pub together: Vec<(usize, usize)>,
     /// Rank-1 cuts with a nonzero dual.
     pub cuts: Vec<RouteCut>,
 }
@@ -70,6 +74,8 @@ struct Label {
     node: usize,
     /// Customers this route cannot visit any more (visited, in conflict, out of reach).
     closed: u128,
+    /// Customers visited.
+    visited: u128,
     parent: usize,
     sums: Box<[u32]>,
     alive: bool,
@@ -112,6 +118,11 @@ impl RouteProblem {
             ]
             .iter()
             .all(|&k| k == n)
+            && self
+                .together
+                .iter()
+                .all(|&(i, j)| i < n && j < n && i != 0 && j != 0)
+            && self.required & 1 == 0
             && self.cost.iter().all(|c| !c.is_nan())
             && self.time.iter().all(|t| *t >= 0.0)
             && self.demand.iter().all(|d| *d >= 0.0)
@@ -123,8 +134,13 @@ impl RouteProblem {
 }
 
 /// Whether `a` makes `b` useless: every completion of `b` is one of `a`, not dearer.
-fn dominates(a: &Label, b: &Label, cuts: &[RouteCut], exact: bool) -> bool {
+/// `tracked` holds the customers whose visit decides whether a route is allowed at all
+/// (required or paired); two labels are comparable only when they agree on them.
+fn dominates(a: &Label, b: &Label, cuts: &[RouteCut], tracked: u128, exact: bool) -> bool {
     if a.cost > b.cost || a.load > b.load || a.time > b.time {
+        return false;
+    }
+    if (a.visited ^ b.visited) & tracked != 0 {
         return false;
     }
     if exact && (a.closed & !b.closed) != 0 {
@@ -171,6 +187,7 @@ pub fn price_routes(
         time: p.open[0],
         node: 0,
         closed: 1,
+        visited: 0,
         parent: usize::MAX,
         sums: vec![0; p.cuts.len()].into(),
         alive: true,
@@ -180,6 +197,10 @@ pub fn price_routes(
         load: 0.0,
         label: 0,
     });
+    let tracked = p
+        .together
+        .iter()
+        .fold(p.required, |m, &(i, j)| m | 1u128 << i | 1u128 << j);
     let mut polled = 0usize;
     while let Some(Key { label: id, .. }) = heap.pop() {
         if !labels[id].alive {
@@ -194,7 +215,12 @@ pub fn price_routes(
         if i != 0 {
             let c = labels[id].cost + p.cost[i * n];
             let back = labels[id].time + p.time[i * n];
-            if c.is_finite() && back <= p.close[0] {
+            let v = labels[id].visited;
+            let allowed = p.required & !v == 0
+                && p.together
+                    .iter()
+                    .all(|&(i, j)| (v >> i & 1) == (v >> j & 1));
+            if allowed && c.is_finite() && back <= p.close[0] {
                 let worst = best.last().map_or(f64::INFINITY, |b| b.0);
                 if best.len() < keep || c < worst {
                     let pos = best.partition_point(|b| b.0 <= c);
@@ -234,24 +260,37 @@ pub fn price_routes(
                     closed |= 1u128 << k;
                 }
             }
+            let visited = from.visited | 1u128 << j;
+            // A customer this route owes and can no longer reach: no completion is allowed.
+            let owed = p.together.iter().fold(p.required & !visited, |m, &(i, j)| {
+                match (visited >> i & 1, visited >> j & 1) {
+                    (1, 0) => m | 1u128 << j,
+                    (0, 1) => m | 1u128 << i,
+                    _ => m,
+                }
+            });
+            if owed & closed != 0 {
+                continue;
+            }
             let new = Label {
                 cost,
                 load,
                 time,
                 node: j,
                 closed,
+                visited,
                 parent: id,
                 sums,
                 alive: true,
             };
             if at[j]
                 .iter()
-                .any(|&q| dominates(&labels[q], &new, &p.cuts, exact))
+                .any(|&q| dominates(&labels[q], &new, &p.cuts, tracked, exact))
             {
                 continue;
             }
             at[j].retain(|&q| {
-                let gone = dominates(&new, &labels[q], &p.cuts, exact);
+                let gone = dominates(&new, &labels[q], &p.cuts, tracked, exact);
                 if gone {
                     labels[q].alive = false;
                 }
@@ -322,6 +361,12 @@ mod tests {
                 }
             }
             at = j;
+        }
+        let on = |v: usize| path.contains(&v);
+        if (1..p.n).any(|v| p.required >> v & 1 == 1 && !on(v))
+            || p.together.iter().any(|&(i, j)| on(i) != on(j))
+        {
+            return None;
         }
         c += p.cost[at * p.n];
         (c.is_finite() && t + p.time[at * p.n] <= p.close[0]).then_some(c)
@@ -399,6 +444,12 @@ mod tests {
                 },
             })
             .collect();
+        let required = if r.next() < 0.4 { 1 << 3 } else { 0 };
+        let together = if r.next() < 0.4 {
+            vec![(4, 5)]
+        } else {
+            Vec::new()
+        };
         RouteProblem {
             n,
             cost,
@@ -408,6 +459,8 @@ mod tests {
             open,
             close,
             conflict,
+            required,
+            together,
             cuts,
         }
     }
@@ -415,7 +468,7 @@ mod tests {
     #[test]
     fn matches_enumeration() {
         let mut routes = 0;
-        for seed in 0..120 {
+        for seed in 0..240 {
             let p = random(seed, 7, (seed % 4) as usize);
             assert!(p.valid());
             let mut best = f64::INFINITY;
@@ -437,7 +490,7 @@ mod tests {
                 );
             }
         }
-        assert!(routes > 60, "only {routes} instances had a route");
+        assert!(routes > 120, "only {routes} instances had a route");
     }
 
     #[test]

@@ -25,10 +25,12 @@ fn mask(nodes: &[usize], n: usize) -> PyResult<u128> {
 
 /// The cheapest elementary routes `0 -> ... -> 0` under capacity and time windows:
 /// `(routes, complete, labels)` with `routes` a list of `(cost, customers)`, cheapest
-/// first. `complete` says the first one is proven the cheapest. Released GIL.
+/// first. Every route visits all of `required`, and both or neither customer of each pair
+/// in `together`. `complete` says the first one is proven the cheapest. Released GIL.
 #[pyfunction]
 #[pyo3(signature = (n, cost, time, demand, capacity, open, close, conflicts, cuts, keep=5,
-                    exact=true, max_labels=20_000_000, time_limit_s=None))]
+                    exact=true, max_labels=20_000_000, time_limit_s=None, required=Vec::new(),
+                    together=Vec::new()))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn price_routes_py(
     py: Python<'_>,
@@ -45,6 +47,8 @@ pub fn price_routes_py(
     exact: bool,
     max_labels: usize,
     time_limit_s: Option<f64>,
+    required: Vec<usize>,
+    together: Vec<(usize, usize)>,
 ) -> PyResult<(Vec<(f64, Vec<usize>)>, bool, usize)> {
     if n == 0 || n > 128 {
         return Err(PyValueError::new_err("price_routes: 1 to 128 nodes"));
@@ -68,6 +72,8 @@ pub fn price_routes_py(
         open: open.as_slice()?.to_vec(),
         close: close.as_slice()?.to_vec(),
         conflict,
+        required: mask(&required, n)?,
+        together,
         cuts: cuts
             .into_iter()
             .map(|(num, den, penalty, memory)| {
