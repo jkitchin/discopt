@@ -17725,9 +17725,8 @@ def _finder_stage_deadline(
     already holds one, the stage can only improve it, so that reason is gone and the
     share applies; without one the stage keeps the whole remaining budget. See
     ``SolverTuning.root_pump_improver_share``. ``min_grant`` (seconds) is the least the
-    share may leave: the cost estimate the entry gate admitted the stage on. At
-    ``time_limit=5`` a bare quarter is under a second, which one pump NLP cannot
-    finish in, and measured as a loss.
+    share may leave: at ``time_limit=5`` a bare quarter is under a second, which one
+    pump NLP cannot finish in, and measured as a loss.
 
     Returns ``outer_deadline`` unchanged when the share is 1.0, and under
     ``deterministic``, where no share of a wall clock may decide how much work runs.
@@ -28246,6 +28245,10 @@ def solve_model(
         return _finder_stage_deadline(
             _deadline,
             tree.incumbent() is not None or _held_point,
+            # The 2.0 s seed on purpose, not ``_worst_heur_nlp_cost()``, the running max
+            # the entry gate uses. One expensive NLP would hand the stage most of what
+            # is left, and a cheap one would shrink the floor below a pump NLP. Measured
+            # in docs/dev/budget-monotonicity-1153.md section 6.9.
             min_grant=_heur_nlp_cost["default"],
         )
 

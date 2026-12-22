@@ -2017,9 +2017,8 @@ class SolverTuning:
     exemption let it hold the whole budget while integer local search and the tree
     waited: on ``heatexch_gen2`` at 10 s it ran from 4.7 s to the deadline and returned
     nothing, and the answer was worse than at 5 s. With a point in hand the stage gets
-    :data:`ROOT_PUMP_IMPROVER_SHARE` of what is left, and never less than the NLP cost
-    estimate its entry gate admitted it on (a smaller grant is spent before one NLP can
-    finish). Without a point its budget is unchanged.
+    :data:`ROOT_PUMP_IMPROVER_SHARE` of what is left, and never less than 2.0 s,
+    the default NLP cost estimate (a smaller grant is spent before one NLP can finish). Without a point its budget is unchanged.
 
     Replaces ``DISCOPT_HEUR_ENTRY_SHARE`` (#1153), which capped the stage whether or not
     a point was held and lost first incumbents that way; retired in the same change.
