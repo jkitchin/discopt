@@ -167,8 +167,10 @@ _MAX_DEFINITION_TERMS = 8
 
 
 def undercover_fast_cover_enabled() -> bool:
-    """``DISCOPT_UNDERCOVER_FAST_COVER`` (#2770), read at call time. Default OFF
-    pending its section 5 panel (row in ``docs/dev/flag-retirement-audit.md``).
+    """``DISCOPT_UNDERCOVER_FAST_COVER`` (#2770), read at call time. Default ON:
+    graduated default ON 2026-12-22 on its section 5 panel
+    (``performance-plan.md`` section 192.14; row in ``docs/dev/flag-retirement-audit.md``);
+    ``=0`` opts out.
 
     ON, two changes to the covering MIP, both for the time it takes:
 
@@ -189,10 +191,11 @@ def undercover_fast_cover_enabled() -> bool:
     its first ~4.8 s cap in 2 of 3 runs, against 0 of 9 with the full MIP (3.4-3.8 s
     of that cap went to the MIP).
     """
-    return os.environ.get("DISCOPT_UNDERCOVER_FAST_COVER", "0").strip().lower() in (
-        "1",
-        "on",
-        "true",
+    return os.environ.get("DISCOPT_UNDERCOVER_FAST_COVER", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+        "no",
     )
 
 

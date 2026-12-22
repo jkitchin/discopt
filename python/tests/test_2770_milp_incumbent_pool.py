@@ -256,8 +256,10 @@ def test_linear_rounding_takes_an_earlier_incumbent_that_meets_the_rows(monkeypa
         assert got is None and "milp_pool_feasible" not in st, st
 
 
-def test_rounding_pool_flag_default_off(monkeypatch):
+def test_rounding_pool_flag_default_on(monkeypatch):
     from discopt._relax import primal_heuristics as ph
 
     monkeypatch.delenv("DISCOPT_ROUNDING_INCUMBENT_POOL", raising=False)
+    assert ph.rounding_incumbent_pool_enabled() is True
+    monkeypatch.setenv("DISCOPT_ROUNDING_INCUMBENT_POOL", "0")
     assert ph.rounding_incumbent_pool_enabled() is False

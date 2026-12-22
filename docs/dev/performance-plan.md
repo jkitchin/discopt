@@ -26438,3 +26438,19 @@ the solver's standard; the panel's check is scale-blind on rows of magnitude 1e8
 gained nothing in solves (nuclear25a 0 of 3 and 0 of 2, crudeoil_li05 0 of 3 and 0 of 2)
 and the rerun's time is taken from the heuristic the second pass would have extended
 (above). Reverted in full; `PRESTART_RERUN` is as it was before #2770.
+
+**Graduation panel (the three remaining flags).** `DISCOPT_HEUR_FIRST_UC_LP_RERUN`,
+`DISCOPT_UNDERCOVER_FAST_COVER` and `DISCOPT_ROUNDING_INCUMBENT_POOL` together ON against
+OFF, on `332500f`, same 107 instances, 30 s, 2 reps, 2 jobs, load gate 4.5. Bar 1: no
+incorrect certified objective, no bound beyond its reference, no infeasibility claimed.
+The panel flags four rows. Three are lost certificates within run-to-run spread at the
+limit: cvxnonsep_nsig30 certified in 1 of 2 runs in each arm (the same solve, 29.5 s,
+crossing arms; the convex route, which these flags do not reach), gastrans582_warm31 1 of
+2 in each arm, gastrans582_cold13 2 -> 1 (one OFF certificate at 30.1 s; 4-5 of 12 OFF
+runs certify across the family in the attribution runs). The fourth is
+nd_netgen-2000-2-5's ON incumbent under the panel's absolute check, which `verify_point`
+passes, as it does that instance's OFF incumbent. Bar 2: points 172 -> 178 (gained
+sjup2 0 -> 2, pedigree_ex1058 0 -> 1, deb8 1 -> 2, hda 1 -> 2, heatexch_gen3 0 -> 1,
+waterno2_24 1 -> 2, nd_netgen-2000-2-5 0 -> 1; lost gams02 1 -> 0, gastrans582_cold13
+2 -> 1), certified 123 -> 122, both-certified wall geomean ON/OFF 1.015. All three
+graduate default ON; `=0` opts out of each.

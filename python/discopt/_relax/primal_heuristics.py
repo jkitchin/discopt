@@ -6419,7 +6419,7 @@ def _linear_rounding_milp(
 
 
 def rounding_incumbent_pool_enabled() -> bool:
-    """``DISCOPT_ROUNDING_INCUMBENT_POOL`` (#2770), read at call time; default OFF.
+    """``DISCOPT_ROUNDING_INCUMBENT_POOL`` (#2770), read at call time; default ON.
 
     :func:`linear_rounding` and :func:`oa_rounding` take every incumbent their
     rounding MILP adopted, not only its last, and use the first that passes the full
@@ -6429,13 +6429,16 @@ def rounding_incumbent_pool_enabled() -> bool:
     starting incumbent (L1 76.7) satisfies its quadratic row, every later one (L1
     34.2-34.8) violates it by 31.5-38, and the heuristic found the point only when the
     MILP's time limit stopped it before the second incumbent (2 of 17 solves;
-    ``performance-plan.md`` section 192.14). Default OFF until the section 5 panel.
+    ``performance-plan.md`` section 192.14). Default ON:
+    graduated default ON 2026-12-22 on its section 5 panel
+    (``performance-plan.md`` section 192.14; row in ``docs/dev/flag-retirement-audit.md``);
+    ``=0`` opts out.
     """
-    return os.environ.get("DISCOPT_ROUNDING_INCUMBENT_POOL", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("DISCOPT_ROUNDING_INCUMBENT_POOL", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
     )
 
 

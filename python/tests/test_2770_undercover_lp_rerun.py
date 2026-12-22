@@ -152,10 +152,12 @@ def test_lp_only_undercover_stopped_on_time_is_rerun_with_the_lp_reference(monke
     assert out is not None and out[2] == "undercover"
 
 
-def test_flag_default_off(monkeypatch):
+def test_flag_default_on(monkeypatch):
     import discopt.solver as S
 
     monkeypatch.delenv("DISCOPT_HEUR_FIRST_UC_LP_RERUN", raising=False)
+    assert S._heur_first_uc_lp_rerun_enabled() is True
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_UC_LP_RERUN", "0")
     assert S._heur_first_uc_lp_rerun_enabled() is False
 
 
@@ -227,8 +229,10 @@ def test_fast_cover_a_cached_entry_that_is_no_cover_raises(monkeypatch):
         uc.cached_cover(m, cl, 4, free_cost=cost, substitute=False, time_limit=None)
 
 
-def test_fast_cover_flag_default_off(monkeypatch):
+def test_fast_cover_flag_default_on(monkeypatch):
     from discopt._relax import undercover as uc
 
     monkeypatch.delenv("DISCOPT_UNDERCOVER_FAST_COVER", raising=False)
+    assert uc.undercover_fast_cover_enabled() is True
+    monkeypatch.setenv("DISCOPT_UNDERCOVER_FAST_COVER", "0")
     assert uc.undercover_fast_cover_enabled() is False

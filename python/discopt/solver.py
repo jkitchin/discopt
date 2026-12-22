@@ -18716,14 +18716,16 @@ def _heur_first_cut_first_enabled() -> bool:
 
 
 def _heur_first_uc_lp_rerun_enabled() -> bool:
-    """``DISCOPT_HEUR_FIRST_UC_LP_RERUN`` (#2770), read at call time. Default OFF
-    pending its section 5 panel (row in ``docs/dev/flag-retirement-audit.md``).
+    """``DISCOPT_HEUR_FIRST_UC_LP_RERUN`` (#2770), read at call time. Default ON:
+    graduated default ON 2026-12-22 on its section 5 panel
+    (``performance-plan.md`` section 192.14; row in ``docs/dev/flag-retirement-audit.md``);
+    ``=0`` opts out.
 
     ON: when LP-only undercover, run ahead of the shared start, stops at its cap, the
     #2491 second pass reruns undercover with the LP reference first and the start
     after it (``lp_reference="first"``), cut-first, under the larger of its scheduled
-    share and ``_HEUR_FIRST_PRESTART_RERUN_GROWTH`` times that cap. OFF (the shipped
-    behaviour): LP-only undercover is excluded from
+    share and ``_HEUR_FIRST_PRESTART_RERUN_GROWTH`` times that cap. OFF (the behaviour
+    before #2770): LP-only undercover is excluded from
     ``_heur_first_prestart_rerun_enabled`` because undercover also has a scheduled
     slot, and that slot skips the LP reference once it was tried, so an LP-only
     undercover cut short by its cap never gets a second try.
@@ -18732,10 +18734,11 @@ def _heur_first_uc_lp_rerun_enabled() -> bool:
     LP-only undercover finds a point when given the whole phase (8.1-8.3 s, 2 of 2
     runs) and gets 4.7-5.1 s in the default phase, after ``locks`` ran its 3.6 s cap;
     its covering MIP alone takes 3.4-3.8 s there."""
-    return os.environ.get("DISCOPT_HEUR_FIRST_UC_LP_RERUN", "0").strip().lower() in (
-        "1",
-        "on",
-        "true",
+    return os.environ.get("DISCOPT_HEUR_FIRST_UC_LP_RERUN", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+        "no",
     )
 
 
