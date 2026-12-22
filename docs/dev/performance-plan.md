@@ -28136,7 +28136,8 @@ trees (this panel's models and permutations, 40-node limit, no clock) are the sa
 fell 13 % on edgecross20-040 (6.53 +/- 0.36 to 5.66 +/- 0.40 s, interleaved) and, over the two
 steps measured one after the other, about 12-21 % on the other five sets, with a spread of
 10-15 % per arm. A pivot then costs 1.02 times HiGHS's on edgecross20-040 (measured after the
-first step) and 1.20 times on edgecross10-040.
+first step), 1.20 times on edgecross10-040 and 1.50 times on tls5, where the ratio test stands
+out (12.6 against 3.6 microseconds) and has not been looked at.
 
 Whole searches, old and new build interleaved on one core each, same tree and objective:
 edgecross10-040 to the end 13.04 +/- 0.34 to 11.63 +/- 1.20 s (0.89), edgecross10-050 to 400
