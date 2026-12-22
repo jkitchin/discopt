@@ -220,3 +220,91 @@ def test_the_spec_asks_for_a_lift_certificate_only_of_its_1d_atoms(monkeypatch):
     assert some
     again = ur.build_uniform_relaxation(m, skip_convex_lift=True, record_lift_cols=some)
     assert again.lift_certified_cols == some
+
+
+def test_waiting_is_set_only_while_an_open_assignment_waits():
+    """Section 204: ``complete`` reads it to keep its fallbacks for a free moment."""
+    waiting = threading.Event()
+    t = LD._Tree([], 2, 1000, time.perf_counter() + 20.0, None, waiting)
+    assert not waiting.is_set()
+    t.push(1, [], assignment="a")
+    t.push(1, [], assignment="b")
+    assert waiting.is_set()
+    assert t._take(0) == (None, "b") and waiting.is_set()
+    assert t._take(0) == (None, "a") and not waiting.is_set()
+
+
+def test_an_assignment_left_at_the_deadline_is_not_taken():
+    t = LD._Tree([], 1, 1000, time.perf_counter() - 1.0, None)
+    t.push(0, [], assignment="a")
+    assert t._take(0) == (None, None) and t.unfinished()
+
+
+def _square_model():
+    m = Model("dive_assignments_2676")
+    x = m.continuous("x", lb=0.0, ub=2.5)
+    y = m.integer("y", lb=3, ub=10)
+    m.subject_to(x * x == y)
+    m.minimize((x - 2.2) ** 2)
+    return m
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_the_worker_that_finds_an_assignment_refutes_it(monkeypatch, threads):
+    """Section 204: refutation is not queued for the calling thread, the NLP is."""
+    monkeypatch.setenv("DISCOPT_LP_DIVE_ENGINE", "rust")
+    found, refuted_by, completed_by = [], [], []
+    push, refute = LD._Tree.push, LD.refute_assignment
+    here = threading.local()
+
+    def refute_assignment(*a, **k):
+        refuted_by.append((threading.get_ident(), k["threads"]))
+        here.open = True
+        return "open", 1
+
+    def spy(self, w, children, **k):
+        if k.get("assignment") is not None:
+            assert getattr(here, "open", False), "queued before it was refuted"
+            found.append(threading.get_ident())
+        return push(self, w, children, **k)
+
+    monkeypatch.setattr(LD, "refute_assignment", refute_assignment)
+    monkeypatch.setattr(LD._Tree, "push", spy)
+    assert refute is not refute_assignment
+
+    def complete(lb, ub, x):
+        completed_by.append(threading.get_ident())
+        return None
+
+    LD.search(
+        _square_model(), time.perf_counter() + 20.0, complete, threads=threads, tree_threads=threads
+    )
+    assert found and [t for t, _ in refuted_by] and set(found) <= {t for t, _ in refuted_by}
+    assert {n for _, n in refuted_by} == {1}
+    assert set(completed_by) == {threading.get_ident()}
+
+
+@pytest.mark.parametrize("queue, attempts", [(False, 3), (True, 1)])
+def test_a_completion_keeps_its_fallbacks_for_when_nothing_waits(monkeypatch, queue, attempts):
+    from discopt import heuristics
+    from discopt._relax import primal_heuristics
+
+    calls = []
+
+    def never(out):
+        calls.append(out)
+        return False
+
+    def search(model, deadline, complete, *, waiting, stats, **k):
+        if queue:
+            waiting.set()
+        assert complete(np.array([1.7, 3.0]), np.array([1.8, 3.0]), np.zeros(2)) is None
+        stats["reason"] = "probe"
+        return None
+
+    monkeypatch.setenv("DISCOPT_LP_DIVE_ENGINE", "rust")
+    monkeypatch.setattr(primal_heuristics, "_is_nlp_feasible", never)
+    monkeypatch.setattr(LD, "search", search)
+    r = heuristics.lp_dive(_square_model(), time_limit=20.0)
+    assert r.status != "found" and len(calls) == attempts
+    assert r.stats.get("attempts_cut", 0) == int(queue)

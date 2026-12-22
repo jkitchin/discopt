@@ -42,6 +42,7 @@ reported in ``result.solver_stats["heuristics"]``.
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, cast
@@ -992,6 +993,8 @@ def lp_dive(
         {},
     )
 
+    # Set by a parallel search while other assignments wait for ``complete``.
+    waiting = threading.Event()
     # The verdict on the point ``search`` returns, reused as the result: verifying
     # it a second time at the end ran after the deadline on a late find.
     verified: list[HeuristicResult] = []
@@ -1013,8 +1016,12 @@ def lp_dive(
             _verify(_clipped_midpoint(model))  # measures the reserve; the verdict is unused
         # The assignment's NLP, reduced once for all three attempts.
         reduced: list = []
-        for extra in attempts:
+        for k, extra in enumerate(attempts):
             if stop is not None and stop.is_set():
+                return None
+            if k and waiting.is_set():
+                # Another assignment's first attempt goes before this one's fallbacks.
+                run.stats["attempts_cut"] = run.stats.get("attempts_cut", 0) + 1
                 return None
             if float(run.remaining() or 0.0) - reserve[0] <= 0.05:
                 return None
@@ -1069,6 +1076,7 @@ def lp_dive(
             obbt_rounds=int(obbt_rounds),
             stats=run.stats,
             stop=stop,
+            waiting=waiting,
         )
     finally:
         ROLE1_DEADLINE.reset(tok)
