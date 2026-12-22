@@ -606,7 +606,7 @@
 "python/tests/test_1656_spatial_certificates.py::test_python_tree_does_not_drop_an_empty_child[root_fixpoint_off]": 0.99,
 "python/tests/test_1658_pounce_tol_and_oa_master.py::test_issue_portfolio_certifies_on_the_route[big_m]": 2.36,
 "python/tests/test_1658_pounce_tol_and_oa_master.py::test_issue_portfolio_certifies_on_the_route[perspective]": 5.98,
-"python/tests/test_1658_pounce_tol_and_oa_master.py::test_lazy_master_does_not_judge_offers_from_a_stale_tree[18-22]": 1.99,
+"python/tests/test_1658_pounce_tol_and_oa_master.py::test_lazy_master_does_not_judge_offers_from_a_stale_tree[18-24]": 1.99,
 "python/tests/test_1658_pounce_tol_and_oa_master.py::test_lazy_master_does_not_judge_offers_from_a_stale_tree[22-23]": 3.85,
 "python/tests/test_1658_pounce_tol_and_oa_master.py::test_lazy_master_does_not_judge_offers_from_a_stale_tree[30-23]": 4.48,
 "python/tests/test_1658_pounce_tol_and_oa_master.py::test_lazy_master_separates_a_final_solution_no_callback_judged": 1.81,
