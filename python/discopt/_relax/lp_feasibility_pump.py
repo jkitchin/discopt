@@ -43,6 +43,7 @@ import math
 import os
 import time
 from collections.abc import Iterator
+from contextvars import ContextVar
 from typing import Callable, Optional
 
 import numpy as np
@@ -59,6 +60,34 @@ _FLIPS = (10, 30)
 #: has not been tried. ``1e-6`` (integral projections only) found 8 of the 16
 #: instances, ``1.0`` found 9 (#2436, section 125).
 _SUBNLP_DISTANCE = 1.0
+#: The integer assignments this heuristics-first phase's pump already completed
+#: (#2770), or ``None`` outside the phase. Set by ``solver._heur_first_run`` under
+#: ``DISCOPT_HEUR_FIRST_COMPLETION_CAP``; a rerun of the pump in the phase's second
+#: pass replays the same projections (the pump is seeded) and skips their
+#: completions, so it resumes instead of repeating them.
+PHASE_TRIED: ContextVar[Optional[set]] = ContextVar("_LP_PUMP_PHASE_TRIED", default=None)
+
+
+#: The projections this phase's pump already solved (#2770), keyed by objective, or
+#: ``None`` outside the phase. Set with :data:`PHASE_TRIED`: the rerun replays the
+#: first run's projections (the pump is seeded) from here instead of re-solving them.
+PHASE_PROJECTIONS: ContextVar[Optional[dict]] = ContextVar(
+    "_LP_PUMP_PHASE_PROJECTIONS", default=None
+)
+
+
+def _phase_tried(target: np.ndarray) -> bool:
+    """Record ``target`` as tried in this phase; ``True`` if it already was."""
+    tried = PHASE_TRIED.get()
+    if tried is None:
+        return False
+    key = np.asarray(target, dtype=np.float64).tobytes()
+    if key in tried:
+        return True
+    tried.add(key)
+    return False
+
+
 #: Per sub-NLP wall cap (seconds), a role-2 budget (``solver._role2_budget``).
 _SUBNLP_MAX_S = 5.0
 #: Projection rounds before the pump gives up, so it ends under ``deterministic=True``
@@ -177,6 +206,7 @@ def lp_feasibility_pump(
     from discopt._relax.term_classifier import classify_nonlinear_terms
     from discopt._relax.uniform_relax import RelaxationBuildAborted
     from discopt.solver import _role2_budget
+    from discopt.solver_tuning import phase_completion_deadline
     from discopt.solvers.milp_highs import HighsRowRefusal
 
     st = stats if stats is not None else {}
@@ -226,8 +256,23 @@ def lp_feasibility_pump(
 
     engines = list(_projection_engines())
 
+    memo = PHASE_PROJECTIONS.get()
+
     def _project(c: np.ndarray) -> Optional[np.ndarray]:
         st["rounds"] = st.get("rounds", 0) + 1
+        key = None
+        if memo is not None:
+            key = (n_cols, np.asarray(c, dtype=np.float64).tobytes())
+            hit: Optional[np.ndarray] = memo.get(key)
+            if hit is not None:
+                st["phase_cached"] = st.get("phase_cached", 0) + 1
+                return hit.copy()
+        x = _project_solve(c)
+        if memo is not None and key is not None and x is not None:
+            memo[key] = x.copy()
+        return x
+
+    def _project_solve(c: np.ndarray) -> Optional[np.ndarray]:
         for k, engine in enumerate(list(engines)):
             left = deadline - time.perf_counter()
             if left <= 0.0:
@@ -274,24 +319,30 @@ def lp_feasibility_pump(
     def _complete(x_proj: np.ndarray, target: np.ndarray) -> Optional[np.ndarray]:
         """The fixed-integer sub-NLP from the projection, ``target`` on the integers
         (the #2436 loop's completion below, as a callable for :func:`_cycle_loop`)."""
+        if _phase_tried(target):
+            st["phase_skipped"] = st.get("phase_skipped", 0) + 1
+            return None
         st["subnlps"] = st.get("subnlps", 0) + 1
         x0 = np.clip(x_proj[:n], lb, ub)
         x0[idx] = target
         left = deadline - time.perf_counter()
         if left <= 0.0:
             return None
-        cand = subnlp(
-            model,
-            x0,
-            evaluator=evaluator,
-            backend=backend,
-            nlp_options=nlp_options,
-            time_budget=_role2_budget(min(_SUBNLP_MAX_S, left)),
-            # The cap must hold the refutation pass too, as in the kernel seed
-            # (#2431): without it one ``crudeoil_pooling_ct4`` sub-NLP took
-            # 12.1 s of a 5 s cap and ended the pump 7 s past its deadline.
-            bound_refutation=True,
-        )
+        # #2770: inside the heuristics-first phase each completion stops at its own
+        # cap (``phase_completion_deadline``), not at what is left of the pump.
+        with phase_completion_deadline(_SUBNLP_MAX_S):
+            cand = subnlp(
+                model,
+                x0,
+                evaluator=evaluator,
+                backend=backend,
+                nlp_options=nlp_options,
+                time_budget=_role2_budget(min(_SUBNLP_MAX_S, left)),
+                # The cap must hold the refutation pass too, as in the kernel seed
+                # (#2431): without it one ``crudeoil_pooling_ct4`` sub-NLP took
+                # 12.1 s of a 5 s cap and ended the pump 7 s past its deadline.
+                bound_refutation=True,
+            )
         if cand is not None and cand[0] is not None:
             st["yielded"] = st.get("yielded", 0) + 1
             return np.asarray(cand[0], dtype=np.float64)
@@ -339,6 +390,9 @@ def lp_feasibility_pump(
         seen.add(key)
         prev = target.copy()
 
+        if dist < _SUBNLP_DISTANCE and key not in solved and _phase_tried(target):
+            solved.add(key)
+            st["phase_skipped"] = st.get("phase_skipped", 0) + 1
         if dist < _SUBNLP_DISTANCE and key not in solved:
             solved.add(key)
             st["subnlps"] = st.get("subnlps", 0) + 1
@@ -347,19 +401,21 @@ def lp_feasibility_pump(
             left = deadline - time.perf_counter()
             if left <= 0.0:
                 return
-            budget = _role2_budget(min(_SUBNLP_MAX_S, left))
-            cand = subnlp(
-                model,
-                x0,
-                evaluator=evaluator,
-                backend=backend,
-                nlp_options=nlp_options,
-                time_budget=budget,
-                # The cap must hold the refutation pass too, as in the kernel seed
-                # (#2431): without it one ``crudeoil_pooling_ct4`` sub-NLP took
-                # 12.1 s of a 5 s cap and ended the pump 7 s past its deadline.
-                bound_refutation=True,
-            )
+            with phase_completion_deadline(_SUBNLP_MAX_S):
+                budget = _role2_budget(min(_SUBNLP_MAX_S, left))
+                cand = subnlp(
+                    model,
+                    x0,
+                    evaluator=evaluator,
+                    backend=backend,
+                    nlp_options=nlp_options,
+                    time_budget=budget,
+                    # The cap must hold the refutation pass too, as in the kernel
+                    # seed (#2431): without it one ``crudeoil_pooling_ct4`` sub-NLP
+                    # took 12.1 s of a 5 s cap and ended the pump 7 s past its
+                    # deadline.
+                    bound_refutation=True,
+                )
             if cand is not None and cand[0] is not None:
                 st["yielded"] = st.get("yielded", 0) + 1
                 yield np.asarray(cand[0], dtype=np.float64)

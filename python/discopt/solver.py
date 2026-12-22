@@ -18967,6 +18967,11 @@ def _heur_first_run(
         pre.append(schedule[0])
         schedule = schedule[1:]
     worker = _heur_start_worker_launch(model, budget, t0, backend, pre, tuning)
+    from discopt._relax.lp_feasibility_pump import PHASE_PROJECTIONS, PHASE_TRIED
+
+    _cap_on = _heur_first_completion_cap_enabled()
+    tried_token = PHASE_TRIED.set(set() if _cap_on else None)
+    proj_token = PHASE_PROJECTIONS.set({} if _cap_on else None)
     try:
         return _heur_first_after_pre(
             model,
@@ -18984,6 +18989,8 @@ def _heur_first_run(
             worker,
         )
     finally:
+        PHASE_PROJECTIONS.reset(proj_token)
+        PHASE_TRIED.reset(tried_token)
         if worker is not None:
             worker.kill()
 
@@ -19031,7 +19038,21 @@ def _heur_first_after_pre(
         if (
             _status == "time_limit"
             and name not in dict(schedule)
-            and _heur_first_prestart_rerun_enabled()
+            and (
+                _heur_first_prestart_rerun_enabled()
+                # #2770: the pump resumes (``PHASE_TRIED``); a rerun of ``locks``
+                # repeats its one completion on the same fixings. Only a pump that
+                # completed an assignment in its first run: on gastrans582_mild10 it
+                # spent its 2.7 s on 3 projection rounds (0.9 s each) and no
+                # completion, and its rerun took the time ``oa_rounding``, that
+                # instance's finder, needs (certified 0/3 vs 2/3); on nuclear25a and
+                # crudeoil_li05 it had completed 3 and 2, and its rerun found the point.
+                or (
+                    name == "lp_feasibility_pump"
+                    and _heur_first_completion_cap_enabled()
+                    and bool(_pump_phase_tried())
+                )
+            )
         ):
             pre_starved[name] = cap
         now = time.perf_counter()
@@ -19128,6 +19149,13 @@ def _heur_first_after_pre(
             # first pass's end, or never started) go first, in schedule order; those
             # that already had their whole share follow, in the order they ran.
             second = [e for e in second if e[0] in cut] + [e for e in second if e[0] not in cut]
+        if _heur_first_completion_cap_enabled():
+            # #2770: the LP pump, stopped on time in the first pass, heads the second.
+            # It resumes: the assignments it already completed are skipped
+            # (``lp_feasibility_pump.PHASE_TRIED``), and behind the share-1.0
+            # heuristics it never ran (three traces of nuclear25a / crudeoil_li05).
+            head = [e for e in second if e[0] == "lp_feasibility_pump"]
+            second = head + [e for e in second if e[0] != "lp_feasibility_pump"]
         model._solve_deadline = deadline2
         token = _ROLE1_DEADLINE.set(deadline2)
         try:
@@ -19271,6 +19299,11 @@ def _heur_first_try(
     _phase_dl = model.__dict__.get("_solve_deadline")
     model._solve_deadline = h_deadline
     h_token = _ROLE1_DEADLINE.set(h_deadline)
+    from discopt.solver_tuning import PHASE_COMPLETION_CAP
+
+    cap_token = PHASE_COMPLETION_CAP.set(
+        _HEUR_FIRST_COMPLETION_CAP_S if _heur_first_completion_cap_enabled() else None
+    )
     _t_h = time.perf_counter()
     try:
         r = getattr(_H, name)(
@@ -19284,6 +19317,7 @@ def _heur_first_try(
         return None, None
     finally:
         HEUR_FIRST_WALLS[name] += time.perf_counter() - _t_h
+        PHASE_COMPLETION_CAP.reset(cap_token)
         _ROLE1_DEADLINE.reset(h_token)
         model._solve_deadline = _phase_dl
     HEUR_FIRST_STATS[f"{name}:{r.status}"] += 1
@@ -19296,6 +19330,46 @@ def _heur_first_try(
         )
         return (np.asarray(r.x_flat, dtype=np.float64), float(r.objective), name), r.status
     return None, r.status
+
+
+#: The per-completion wall cap inside the phase (#2770,
+#: :func:`_heur_first_completion_cap_enabled`), seconds.
+_HEUR_FIRST_COMPLETION_CAP_S = 1.0
+
+
+def _pump_phase_tried() -> Optional[set]:
+    """The assignments the phase's LP pump completed so far (#2770), or ``None``."""
+    from discopt._relax.lp_feasibility_pump import PHASE_TRIED
+
+    return PHASE_TRIED.get()
+
+
+def _heur_first_completion_cap_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_COMPLETION_CAP`` (#2770), read per phase heuristic.
+
+    ON: inside the heuristics-first phase, a heuristic that completes many integer
+    assignments one sub-NLP each (the LP feasibility pump) gives each completion at
+    most :data:`_HEUR_FIRST_COMPLETION_CAP_S` (``solver_tuning.PHASE_COMPLETION_CAP``).
+    The phase runs every heuristic with ``deterministic=True`` under its own deadline,
+    which swaps each sub-NLP's own cap (the pump's 5 s) for what is left of the
+    heuristic (#2120), so one assignment that cannot be completed used the pump's
+    whole share. Measured (``performance-plan.md`` section 200): nuclear25a's pump
+    tries 4 uncompletable assignments before one SCIP completes in 0.52 s and
+    discopt's sub-NLP in 0.6-0.7 s. With it the pump records the assignments and
+    projections of the phase (``lp_feasibility_pump.PHASE_TRIED`` /
+    ``PHASE_PROJECTIONS``), and a pump that stopped on time after completing an
+    assignment is rerun first in the second pass, resuming.
+
+    Default ON since its section 5 panel (``performance-plan.md`` section 200):
+    nuclear25a and crudeoil_li05 a point 3/3 vs 0/3, certified unchanged (the panel's
+    gastrans582 losses rechecked as spread; the pump completes nothing there); cost:
+    heatexch_gen3, whose finder ``oa_rounding`` runs after the rerun, a point 5/8 vs
+    8/8. ``=0`` restores the swapped caps and no rerun. A value other than
+    ``1/true/yes/on`` or ``0/false/no/off`` raises (``_lp_dive.strict_flag``); it is
+    read at the phase's start, outside any heuristic's ``try``."""
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_HEUR_FIRST_COMPLETION_CAP")
 
 
 #: A second-pass heuristic runs only if its cap is above this multiple of the cap
