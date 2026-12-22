@@ -41,7 +41,8 @@ FLAG = "DISCOPT_TERMWISE_CONVEXITY"
 
 
 def _rl_parts(c, t, x):
-    """``R``, ``grad R`` and ``Hess R`` of ``(a0 + a1 x + (b0 + b1 x) t)/(d0 + d1 x)``."""
+    """``R``, ``grad R`` and ``Hess R`` of ``(a0 + a1 x + (b0 + b1 x) t)/(d0 + d1 x)``
+    at arrays of points; the point axis comes first."""
     a0, a1, b0, b1, d0, d1 = c
     q = d0 + d1 * x
     num = a0 + a1 * x + (b0 + b1 * x) * t
@@ -50,20 +51,23 @@ def _rl_parts(c, t, x):
     # d/dx of num/q = (num_x q - num d1)/q^2
     num_x = a1 + b1 * t
     r_x = (num_x * q - num * d1) / q**2
-    r_tt = 0.0
+    r_tt = np.zeros_like(r)
     r_tx = (b1 * q - (b0 + b1 * x) * d1) / q**2
     # d2/dx2 of num/q with num_xx = 0: (-2 d1 (num_x q - num d1)) / q^3
     r_xx = -2.0 * d1 * (num_x * q - num * d1) / q**3
-    return r, np.array([r_t, r_x]), np.array([[r_tt, r_tx], [r_tx, r_xx]])
+    hess = np.stack([r_tt, r_tx, r_tx, r_xx], axis=-1).reshape(-1, 2, 2)
+    return r, np.stack([r_t, r_x], axis=-1), hess
 
 
 def _log_hess_max_eig(c, t, x):
     """Largest eigenvalue of ``R^2 Hess(log R) = R Hess R - g g^T``, over ``R^2``
-    scaled to the magnitude of the terms (a dimensionless number)."""
+    scaled to the magnitude of the terms (a dimensionless number), per point.
+
+    One batched ``eigvalsh``: a call per point took most of a 15 s CI budget."""
     r, g, h = _rl_parts(c, t, x)
-    m = r * h - np.outer(g, g)
-    scale = abs(r) * np.abs(h).max() + np.abs(g).max() ** 2 + 1e-300
-    return float(np.linalg.eigvalsh(m).max()) / scale
+    m = r[:, None, None] * h - g[:, :, None] * g[:, None, :]
+    scale = np.abs(r) * np.abs(h).max(axis=(1, 2)) + np.abs(g).max(axis=1) ** 2 + 1e-300
+    return np.linalg.eigvalsh(m).max(axis=1) / scale
 
 
 def _rl_model(c, tbox, xbox):
@@ -95,7 +99,10 @@ def test_rational_log_endpoint_test_matches_sampled_hessian():
     rng = np.random.default_rng(2388)
     accepted = refused = refused_witnessed = 0
     checked = 0
-    grid = np.linspace(0.0, 1.0, 201)
+    u, v = (
+        a.ravel()
+        for a in np.meshgrid([0.0, 0.25, 0.5, 0.75, 1.0], np.linspace(0.0, 1.0, 201), indexing="ij")
+    )
     for _ in range(3000):
         c = tuple(float(v) for v in rng.uniform(-3, 3, size=6))
         tl, xl = rng.uniform(-2, 2, size=2)
@@ -105,22 +112,20 @@ def test_rational_log_endpoint_test_matches_sampled_hessian():
             continue
         m, _t, _x, arg = _rl_model(c, tbox, xbox)
         ok = rational_log_concave(arg, m, lambda b=_box(tbox, xbox): b)
-        eigs = [
-            _log_hess_max_eig(
-                c, tbox[0] + u * (tbox[1] - tbox[0]), xbox[0] + v * (xbox[1] - xbox[0])
-            )
-            for u in (0.0, 0.25, 0.5, 0.75, 1.0)
-            for v in grid
-        ]
+        eigs = _log_hess_max_eig(
+            c, tbox[0] + u * (tbox[1] - tbox[0]), xbox[0] + v * (xbox[1] - xbox[0])
+        )
+        assert eigs.shape == (5 * 201,)
+        worst = float(eigs.max())
         if ok:
             accepted += 1
-            assert max(eigs) <= 1e-9, (c, tbox, xbox, max(eigs))
+            assert worst <= 1e-9, (c, tbox, xbox, worst)
         else:
             refused += 1
             # The test is exact (iff): a refusal means N < 0 somewhere at a t
             # endpoint. A grid can miss a thin violation region, so this is
             # counted, not asserted per case.
-            refused_witnessed += max(eigs) > 0.0
+            refused_witnessed += worst > 0.0
         checked += 1
     print(
         f"rational-log: {checked} checked, {accepted} accepted, {refused} refused "
