@@ -5,7 +5,8 @@ check relied on the evaluator returning NaN there, and two things hide that NaN:
 
 * an enclosing ``maximum``, ``minimum``, ``sign`` or ``** 0``. ``max(acos(x), 0.3)``
   is 0.3 at ``x = -3``, so the row ``max(acos(x), 0.3) <= 100`` held there and
-  ``min x`` over ``[-3, 3]`` certified -3 where the optimum is -1;
+  ``min x`` over ``[-3, 3]`` certified -3 where the optimum is -1.
+  Likewise at a pole: ``max(x / x, 0.3) <= 5`` held at ``x = 0``;
 * ``xlogx`` / ``centropy``, whose evaluator continues them linearly below 0 to keep
   the slope at 0 finite, so ``xlogx(x) >= 0`` held at ``x = -1``.
 
@@ -16,6 +17,7 @@ and there is nothing to add, so an ordinary model has no guards and pays one wal
 
 from __future__ import annotations
 
+from fractions import Fraction
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
@@ -32,6 +34,22 @@ _PASSES_NAN = frozenset(
 #: Functions the evaluator continues past the edge of their domain.
 _CONTINUED = frozenset({"entropy", "centropy"})
 
+#: ``(below, above)``: whether the function is infinite at that end of its closed domain.
+#: A continuous argument comes as close to such an end as the tolerance, so the closed
+#: domain is the one to pose; an argument of integer variables only stays away from it.
+_INFINITE_END = {
+    "log": (True, False),
+    "log2": (True, False),
+    "log10": (True, False),
+    "log1p": (True, False),
+    "atanh": (True, True),
+}
+
+#: An argument of integer variables only that is this close to a value has that value.
+_SAME_VALUE = 1e-9
+
+#: The largest residual a solver leaves in an integer variable.
+_INTEGRALITY = 1e-5
 
 #: How far outside a domain the box may reach and still count as inside it. Far below
 #: the feasibility tolerance :class:`DomainCheck` judges the final point by.
@@ -39,13 +57,16 @@ _BOX_SLACK = 1e-12
 
 
 class DomainGuard(NamedTuple):
-    """``lo <= expr <= hi`` elementwise; a NaN ``expr`` fails."""
+    """``lo <= expr <= hi`` elementwise, and ``expr`` not within ``clear`` of a value in
+    ``out`` (0 for a denominator); a NaN ``expr`` fails."""
 
     expr: Any
     lo: float
     hi: float
     what: str
     root: int
+    out: tuple = ()
+    clear: float = 0.0
 
 
 def _children(node: Any) -> list:
@@ -108,6 +129,128 @@ def _domains(node: Any) -> list[tuple[Any, float, float, str]]:
         if p.ndim and np.any(p != np.round(p)):
             return [(node, -np.inf, np.inf, "power")]
     return []
+
+
+def _of_integers_only(expr: Any) -> bool:
+    """Whether every variable in ``expr`` is integer or binary."""
+    from discopt.modeling.core import CustomCall, Variable, VarType
+
+    seen: set = set()
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, CustomCall):
+            return False
+        if isinstance(node, Variable) and node.var_type == VarType.CONTINUOUS:
+            return False
+        stack.extend(_children(node))
+    return True
+
+
+def _fraction(value: Any) -> Optional[Fraction]:
+    """The simple fraction whose float is exactly ``value``, or ``None``."""
+    v = np.asarray(value, dtype=np.float64)
+    if v.size != 1 or not np.isfinite(v).all():
+        return None
+    q = Fraction(float(v.reshape(()))).limit_denominator(10_000)
+    return q if float(q) == float(v.reshape(())) else None
+
+
+def _lattice(expr: Any) -> Optional[tuple[Fraction, Fraction]]:
+    """``(offset, step)`` with every value of the scalar ``expr`` in ``offset + step * Z``.
+
+    ``None`` unless ``expr`` is affine in integer variables with simple fractions for
+    coefficients, a literal each.
+    """
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        IndexExpression,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+        VarType,
+    )
+
+    offset, steps = Fraction(0), [Fraction(0)]
+    stack = [(expr, Fraction(1))]
+    while stack:
+        node, scale = stack.pop()
+        base = node.base if isinstance(node, IndexExpression) else node
+        if isinstance(node, Constant):
+            q = _fraction(node.value)
+            if q is None:
+                return None
+            offset += scale * q
+        elif isinstance(base, Variable):
+            if base.var_type == VarType.CONTINUOUS:
+                return None
+            steps.append(abs(scale))
+        elif isinstance(node, UnaryOp) and node.op == "neg":
+            stack.append((node.operand, -scale))
+        elif isinstance(node, SumOverExpression):
+            stack.extend((t, scale) for t in node.terms)
+        elif isinstance(node, BinaryOp) and node.op in ("+", "-"):
+            stack.append((node.left, scale))
+            stack.append((node.right, scale if node.op == "+" else -scale))
+        elif isinstance(node, BinaryOp) and node.op in ("*", "/"):
+            by, of = node.right, node.left
+            if node.op == "*" and isinstance(of, Constant):
+                by, of = of, by
+            q = _fraction(by.value) if isinstance(by, Constant) else None
+            if q is None or (node.op == "/" and q == 0):
+                return None
+            stack.append((of, scale * q if node.op == "*" else scale / q))
+        else:
+            return None
+    den = int(np.lcm.reduce([q.denominator for q in steps]))
+    step = Fraction(int(np.gcd.reduce([int(q * den) for q in steps])), den)
+    return (offset, step) if step >= Fraction(1, 10_000) else None
+
+
+def _next_values(expr: Any, end: float) -> Optional[list[tuple[Any, float, float]]]:
+    """``(element, below, above)`` for each scalar element of ``expr``: the nearest
+    values to ``end`` that it can take on either side. ``None`` when not known."""
+    from discopt._relax.scalarize import scalar_elements
+
+    out = []
+    for e in scalar_elements(expr) or ():
+        lattice = _lattice(e)
+        if lattice is None:
+            return None
+        offset, step = lattice
+        at = (Fraction(end) - offset) / step
+        above, below = at.__floor__() + 1, at.__ceil__() - 1
+        out.append((e, float(offset + below * step), float(offset + above * step)))
+    return out or None
+
+
+def _clearance(expr: Any, out: tuple) -> float:
+    """How close to a value in ``out`` an ``expr`` of integer variables only is at it."""
+    near = [_next_values(expr, end) for end in out]
+    if any(n is None for n in near):
+        return _SAME_VALUE
+    gaps = [
+        min(above - end, end - below) for end, n in zip(out, near) for _e, below, above in n or ()
+    ]
+    return float(min([_INTEGRALITY, *(0.5 * g for g in gaps)]))
+
+
+def _pole(node: Any) -> Any:
+    """The expression that is 0 exactly where ``node`` divides by 0, or ``None``."""
+    from discopt.modeling.core import BinaryOp, Constant
+
+    if not isinstance(node, BinaryOp):
+        return None
+    if node.op == "/":
+        return node.right
+    if node.op != "**" or (p := _const(node.right)) is None or not np.any(p < 0.0):
+        return None
+    # Elements with a nonnegative exponent have no pole: ``base ** 0`` is 1 there.
+    return node.left if np.all(p < 0.0) else BinaryOp("**", node.left, Constant(1.0 * (p < 0.0)))
 
 
 def _suspects(root: Any, seen: set) -> list:
@@ -187,7 +330,20 @@ def domain_guards(roots: list, *, by_root: bool = False) -> list[DomainGuard]:
                     sub = index if arg is node else pick(arg)
                     for i in reversed(sub or ()):
                         arg = IndexExpression(arg, i)
-                    out.append(DomainGuard(arg, lo, hi, what, k))
+                    ends = _INFINITE_END.get(what, (False, False))
+                    out_ = tuple(end for end, inf in zip((lo, hi), ends) if inf)
+                    if not out_ or not _of_integers_only(arg):
+                        out.append(DomainGuard(arg, lo, hi, what, k))
+                    else:
+                        clear = _clearance(arg, out_)
+                        out.append(DomainGuard(arg, lo, hi, what, k, out_, clear))
+                den = _pole(node)
+                if den is not None and _const(den) is None:
+                    sub = pick(den)
+                    for i in reversed(sub or ()):
+                        den = IndexExpression(den, i)
+                    clear = _clearance(den, (0.0,)) if _of_integers_only(den) else 0.0
+                    out.append(DomainGuard(den, -np.inf, np.inf, "a division", k, (0.0,), clear))
             below = hidden or not _passes_nan(node)
             if isinstance(node, IndexExpression):
                 stack.append((node.base, below, (node.index, *index)))
@@ -226,8 +382,21 @@ def hidden_domain_rows(model: Any) -> list:
         return []
     from discopt._relax.convexity.interval_eval import evaluate_interval
 
+    # ``x ** -0.5`` has two guards on ``x``: with ``x >= 0`` known, ``x != 0`` is a row.
+    known = {id(g.expr): (g.lo, g.hi) for g in guards if np.isfinite(g.lo) or np.isfinite(g.hi)}
     rows = []
     for g in guards:
+        # ``expr != end`` is no row in general. It is one where ``expr`` takes known,
+        # separated values and its range stops at ``end``: there it is at least the
+        # next value above, or at most the next below.
+        glo, ghi = known.get(id(g.expr), (-np.inf, np.inf))
+        for end in g.out if g.clear else ():
+            for e, below, above in _next_values(g.expr, end) or ():
+                box = evaluate_interval(e, model)
+                if end >= max(glo, float(np.asarray(box.lo))) >= end - _BOX_SLACK:
+                    rows.append(e >= above)
+                elif end <= min(ghi, float(np.asarray(box.hi))) <= end + _BOX_SLACK:
+                    rows.append(e <= below)
         if not (np.isfinite(g.lo) or np.isfinite(g.hi)):
             continue
         box = evaluate_interval(g.expr, model)
@@ -277,7 +446,12 @@ class DomainCheck:
         bad = []
         for guard, (start, stop) in zip(self.guards, self._spans):
             v = g[start:stop]
-            if not np.all((v >= guard.lo - tol) & (v <= guard.hi + tol)):
+            ok = (v >= guard.lo - tol) & (v <= guard.hi + tol)
+            for end in guard.out:
+                ok &= np.abs(v - end) > guard.clear
+            if not guard.out and np.isinf(guard.lo) and np.isinf(guard.hi):
+                ok &= np.isfinite(v)  # a power checked by its own value
+            if not np.all(ok):
                 bad.append(guard)
         return bad
 

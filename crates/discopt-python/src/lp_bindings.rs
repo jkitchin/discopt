@@ -720,10 +720,14 @@ pub(crate) fn warm_lp_options(
 /// dual phase 1 among them) before the cold route; that route still runs when the
 /// dual attempt is not certified. An empty `basic_vars` on an optimal return means
 /// the solve has no usable basis (a logical ended basic).
+///
+/// `milp_members`: solve with the MILP engine's LP options (`milp_lp_members`), so an LP
+/// its search dumped (`DISCOPT_LP_DUMP_WARM`) replays as it was solved there.
 #[pyfunction]
 #[pyo3(signature = (c, m, n, col_ptr, row_idx, vals, b, lb, ub,
                     start_col_status=None, start_basic_vars=None, tol=1e-9, max_iter=100_000,
-                    time_limit_s=None, warm_flip_boxed=false, cold_dual=false))]
+                    time_limit_s=None, warm_flip_boxed=false, cold_dual=false,
+                    milp_members=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_lp_warm_csc_py<'py>(
     py: Python<'py>,
@@ -743,6 +747,7 @@ pub fn solve_lp_warm_csc_py<'py>(
     time_limit_s: Option<f64>,
     warm_flip_boxed: bool,
     cold_dual: bool,
+    milp_members: bool,
 ) -> PyResult<(
     String,
     Bound<'py, PyArray1<f64>>,
@@ -764,7 +769,10 @@ pub fn solve_lp_warm_csc_py<'py>(
     let vals_v: Vec<f64> = vals.as_slice()?.to_vec();
     let sp = SparseCols::from_csc(col_ptr, row_idx, vals_v);
     let deadline = parse_deadline(time_limit_s)?;
-    let opts = warm_lp_options(tol, max_iter, deadline, warm_flip_boxed);
+    let mut opts = warm_lp_options(tol, max_iter, deadline, warm_flip_boxed);
+    if milp_members {
+        discopt_core::lp::simplex::dual::milp_lp_members(&mut opts);
+    }
     let start = match (start_col_status, start_basic_vars) {
         (Some(cs), Some(bv)) => build_extended_basis(cs.as_slice()?, bv.as_slice()?, n, m),
         _ => None,

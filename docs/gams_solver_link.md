@@ -318,6 +318,11 @@ The canonical `lp_transport.gms` (sets/tables) is included for the solver-link
 path; discopt's `from_gams()` reader does not yet substitute indexed parameter
 data into objective coefficients, so it is flagged GAMS-only in the manifest.
 
+`from_gams()` runs the statements of a file in order up to its first `Solve` and builds
+the model that `Solve` names. What it cannot read exactly it refuses with
+`GamsParseError`: `$include`, `$ifThen`, `$gdxIn` data, SOS variables, random numbers,
+`break`, and an assignment whose result depends on the order of its elements.
+
 ## Programmatic use
 
 The GAMS-library-free core is importable and testable on its own — useful when

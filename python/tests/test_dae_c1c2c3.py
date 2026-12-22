@@ -199,3 +199,16 @@ def test_c3_second_order_correct_still_works():
     dae.add_second_order_state("q", initial=0.0, initial_velocity=1.0)
     dae.set_second_order_ode(lambda t, pos, vel, a, c: {"q": -pos["q"]})
     dae.discretize()  # must not raise
+
+
+def test_neumann_boundary_value_is_exact_for_a_quadratic():
+    """The two-point form left an error of order ``dz``; three points fit a parabola."""
+    mol, ss = _mol_linear_field()
+    fv = mol._fields[0]
+    z, dz = ss.interior_points, ss.dz
+    u = z + 0.25 * (z - 0.0) ** 2  # u(0) = 0 with outward slope -1
+    assert mol._get_left_value(fv, 0.0, 0, u, dz) == pytest.approx(0.0, abs=1e-12)
+    w = z - 0.25 * (1.0 - z) ** 2  # w(1) = 1 with outward slope 1
+    assert mol._get_right_value(fv, 0.0, len(w) - 1, len(w), w, dz) == pytest.approx(1.0, abs=1e-12)
+    # One interior point: only the two-point form is available.
+    assert mol._get_left_value(fv, 0.0, 0, u[:1], dz) == pytest.approx(u[0] - dz)

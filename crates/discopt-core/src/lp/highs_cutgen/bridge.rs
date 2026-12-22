@@ -136,7 +136,7 @@ struct View<'a> {
     basis_map: Vec<Option<(i32, f64)>>,
     /// `basis_map`'s HiGHS columns (-1 where unmapped).
     basic_cols: Vec<i32>,
-    lu: Option<FeralLU>,
+    lu: Option<(FeralLU, crate::lp::gomory::BasisRows)>,
     /// Global column bounds, integer columns' rounded to integers (HiGHS's domain
     /// keeps them integral; the generator shifts integers by these).
     cl: Vec<f64>,
@@ -429,18 +429,14 @@ impl TableauContext for View<'_> {
                 .collect();
             let mut lu = FeralLU::new();
             lu.factorize_sparse(m, &bcols).ok()?;
-            self.lu = Some(lu);
+            let rows = crate::lp::gomory::BasisRows::new(self.r.csc, m, self.r.basic_vars);
+            self.lu = Some((lu, rows));
         }
         let (_, scale) = self.basis_map[basis_index as usize]?;
         let mut e = vec![0.0; m];
         e[basis_index as usize] = 1.0;
-        let w = crate::lp::gomory::btran_refined(
-            self.lu.as_mut()?,
-            self.r.csc,
-            self.r.basic_vars,
-            &e,
-            FEASTOL,
-        )?;
+        let (lu, rows) = self.lu.as_mut()?;
+        let w = crate::lp::gomory::btran_refined(lu, self.r.csc, self.r.basic_vars, rows, &e)?;
         Some(
             w.iter()
                 .enumerate()

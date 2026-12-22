@@ -2800,6 +2800,45 @@ def fold_fixed_columns(sf: StdForm) -> tuple[Optional[StdForm], int]:
     )
 
 
+def _coef_tighten_candidates(
+    sf: StdForm,
+    csc: sp.csc_matrix,
+    A: sp.csr_matrix,  # noqa: N803
+    entry_row: np.ndarray,
+    row_logical: np.ndarray,
+    is_bin: np.ndarray,
+    xl: np.ndarray,
+    xu: np.ndarray,
+) -> np.ndarray:
+    """Rows :func:`coefficient_tightened`'s loop could rewrite: ``False`` only where it
+    cannot (#2795: 0.7 s of Python on a 34k-row McCormick model with nothing to rewrite).
+
+    In ``<=`` form with maximal activity ``T`` over the non-logical columns, both cases
+    of the rewrite need ``|a_k| > T - U`` for some binary ``k``. The loop also subtracts
+    a margin of at least ``_COEF_TIGHTEN_SAFETY`` rounding errors of these sums, so a row
+    failing the plain test here fails the loop's. A ``nan`` keeps the row."""
+    has_log = row_logical >= 0
+    js = np.where(has_log, row_logical, 0)
+    sig = np.zeros(sf.m)
+    sig[has_log] = csc.data[csc.indptr[row_logical[has_log]]]
+    with np.errstate(invalid="ignore", over="ignore"):
+        e1, e2 = sig * sf.xl[js], sig * sf.xu[js]
+        lo, hi = np.minimum(e1, e2), np.maximum(e1, e2)
+        lo_fin = np.abs(lo) < READBACK_LIMIT
+        sgn = np.where(lo_fin, 1.0, -1.0)
+        ub = sgn * (sf.b - np.where(lo_fin, lo, hi))
+        structural = A.indices != js[entry_row]
+        g = sgn[entry_row] * A.data
+        terms = np.maximum(g * xl[A.indices], g * xu[A.indices])
+        terms[~structural] = 0.0
+        activity = np.bincount(entry_row, weights=terms, minlength=sf.m)
+        biggest = np.zeros(sf.m)
+        binary = structural & is_bin[A.indices]
+        np.maximum.at(biggest, entry_row[binary], np.abs(A.data[binary]))
+        out: np.ndarray = ~(biggest <= activity - ub)
+    return out
+
+
 def coefficient_tightened(
     sf: StdForm, *, implied_bounds: bool = False
 ) -> tuple[Optional[StdForm], int]:
@@ -2876,7 +2915,8 @@ def coefficient_tightened(
     has_bin = np.zeros(sf.m, dtype=bool)
     entry_row = np.repeat(np.arange(sf.m), np.diff(A.indptr))
     has_bin[entry_row[is_bin[A.indices]]] = True
-    for i_np in np.flatnonzero((n_log == 1) & has_bin):
+    may = _coef_tighten_candidates(sf, csc, A, entry_row, row_logical, is_bin, xl, xu)
+    for i_np in np.flatnonzero((n_log == 1) & has_bin & may):
         i = int(i_np)
         j_s = int(row_logical[i])
         lo, hi = A.indptr[i], A.indptr[i + 1]

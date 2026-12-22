@@ -523,6 +523,9 @@ def from_sympy(expr, symbol_map: dict) -> "Expression":
                     return 1.0 / b
                 return b**e
             return b ** _walk(exponent)
+        if isinstance(node, (sp.Min, sp.Max)):  # not sp.Function subclasses
+            fold = dm.minimum if isinstance(node, sp.Min) else dm.maximum
+            return fold(*[_walk(a) for a in node.args])
         if isinstance(node, sp.Function):
             cls_name = type(node).__name__
             args = [_walk(a) for a in node.args]
@@ -544,8 +547,6 @@ def from_sympy(expr, symbol_map: dict) -> "Expression":
                 return same[cls_name](*args)
             if cls_name in renamed:
                 return renamed[cls_name](*args)
-            if cls_name in ("Min", "Max"):
-                return (dm.min if cls_name == "Min" else dm.max)(*args)
             raise SymbolicTranslationError(
                 f"from_sympy: SymPy function {cls_name!r} has no discopt spelling. "
                 "Register it with dm.register_function and sympy_function_for, or "

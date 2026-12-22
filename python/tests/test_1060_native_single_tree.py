@@ -21,12 +21,16 @@ from discopt.solvers.milp_simplex import solve_milp, solve_milp_with_lazy_cuts
 from discopt.solvers.oa import _resolve_lp_nlp_bb_backend
 
 
-def _build_convex_minlp(n: int = 6) -> Model:
+def _build_convex_minlp(n: int = 10) -> Model:
     """A convex MINLP whose first integer incumbent is *not* optimal.
 
     The knapsack-style cardinality limit plus the big-M links make the initial
     linearization loose enough that the separator has to reject several integer
     points, so the requeue path is exercised rather than just the accept path.
+
+    ``n = 10`` re-queues 3 nodes whatever ``DISCOPT_MILP_ROOT_SEPA_CAP`` is; at ``n = 6``
+    the count depends on the root loop's path (3, 1 or 0, same optimum), because the
+    same rejections can fall on heuristic points instead of tree nodes (#2795).
     """
     m = Model("convex_minlp_1060")
     x = [m.continuous(f"x{i}", lb=0.0, ub=5.0) for i in range(n)]

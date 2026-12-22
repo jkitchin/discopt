@@ -27,7 +27,7 @@ from typing import Any, Union
 import numpy as np
 
 import discopt.modeling as dm
-from discopt.modeling.core import Expression, Model, Variable
+from discopt.modeling.core import Expression, Model, Variable, _known_shape
 
 # ─────────────────────────────────────────────────────────────
 # Experiment interface
@@ -432,6 +432,14 @@ def estimate_parameters(
         y_obs = np.asarray(data[name], dtype=np.float64)
         y_model = em.responses[name]
         sigma = em.measurement_error[name]
+        shape = _known_shape(y_model)
+        if shape is not None and int(np.prod(shape)) != 1:
+            # Data entries are repeated observations of one scalar, so there is no
+            # rule for pairing them with the entries of an array.
+            raise ValueError(
+                f"estimate_parameters needs scalar responses; {name!r} has shape {shape}. "
+                "Give each element its own response name."
+            )
 
         if y_obs.ndim == 0:
             # Scalar observation

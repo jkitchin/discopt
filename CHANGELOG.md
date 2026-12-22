@@ -29,6 +29,56 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A GDP lowered once no longer certifies a wrong answer after a `Parameter` changes.** The big-M
+  values and pretransformed bound rows written by `discopt.transformations` (`gdp` with `big-m`,
+  `mbigm` or `auto`, and `gdp.bound_pretransformation`) hold only at the parameter values they were
+  computed from. Re-solving the lowered model after `p.value = ...` could report a wrong optimum, or
+  `infeasible` for a feasible model, as certified. The values used are now recorded, and solving
+  after a change raises an error saying to lower again. `Model.solve` on the original model was
+  never affected, since it lowers on every solve.
+- **`Parameter`s work in big-M disjunct and indicator rows.** `m.if_then(b, [x <= p])` and
+  `m.either_or([[x + y <= p], ...])` failed with a message about unbounded variables, because the
+  big-M enclosure did not read the parameter's value.
+- **Convex QPs with redundant equality rows solve.** A QP with more equality rows than free
+  variables returned `error` even when the rows were consistent. It is now solved on a linearly
+  independent subset, and the point is checked against every row.
+- **`atleast`, `atmost` and `exactly` accept compound operands**, such as
+  `dm.atleast(2, a & b, ~c, d)`, as documented. They raised `TypeError`.
+- **`from_sympy` reads `Max` and `Min` back**, which `to_sympy` writes for `maximum` and `minimum`.
+- **No certificate at a hidden division by 0.** An outer `maximum`, `minimum`, `sign` or
+  `** 0` also hid `1/x` and `x/x` at `x = 0`: `min x` subject to `max(1/x, 0.3) <= 1e4`
+  over integer `x` in `[0, 3]` certified 0 instead of 1. A zero denominator, or a zero
+  base of a negative power, now makes a point undefined there too, as it already did with
+  no such function around it. The same holds for an argument of integer variables at an
+  infinite end, `log(0)`, `log1p(-1)` or `atanh(1)`. Where the values such an argument can
+  take are known, the solve gets the exact row and finds the right point; otherwise the
+  point is withheld.
+- **`f(x) ** 0` in an all-integer model solves.** `exp(x) ** 0 + x` in a row or the
+  objective raised `RuntimeError: the Rust MILP engine declined a model routed as a pure
+  MILP`. It is 1 wherever `f(x)` is defined.
+- **`from_gams` reads GAMS statements as GAMS runs them.** Many ordinary constructs were
+  read as something else, and the wrong model was certified: a `$` on the right of an
+  expression was ignored; `sum(i$s(i), ...)`, `prod` and bounds treated a subset test as
+  true; `ord` could use another set's order; a `Model m /e1/` list was ignored; assignments
+  after a bound or after the `Solve` changed the model; an `if` body always ran, a bound in
+  a `loop` applied to every element and a `while` was skipped; `i++1` did not wrap round;
+  names that differ in case were different symbols. All of these now follow the language,
+  and the reader also takes `and`/`or`/`not`, `ge`-style and `>=`-style relations, `for`,
+  `repeat`, multi-dimensional sets, `s(i)` domains, `(a,b).c` data, lags in equation
+  domains, `sameas`, `x.lo` read back, and `$eolCom`. Anything it cannot read exactly
+  raises `GamsParseError`, where text it did not know used to be skipped with a warning or
+  none. Of 57 models from the GAMS library it reads 42 (8 before, three of them wrongly).
+- **`to_gams` gives every symbol its own name.** GAMS ignores case and has one namespace,
+  so variables `x` and `X`, or one called `obj_var` or `sum`, made an invalid file. Clashes
+  are renamed, with a comment that names the original.
+- **`.l` starting values of a matrix variable read by `from_gams`** no longer stop the solve
+  with a `TypeError`.
+- **`prod()` of a matrix exports** to `.nl` and `.gms`; it was refused as a matrix norm.
+- **`MOLBuilder` is second order in the grid with Neumann boundaries.** The boundary value
+  came from a two-point difference, so the error halved, instead of quartering, per
+  refinement (0.0323, 0.0174, 0.0090 on 9, 19 and 39 points of a heat equation).
+- **`estimate_parameters` refuses an array-valued response up front**, as
+  `method="trf"` did, instead of failing inside the solver.
 - **No certificate at a point where the model is undefined.** An outer `maximum`,
   `minimum`, `sign` or `** 0` hid the NaN of the function inside it, and `xlogx` returns a
   number below 0, so `min x` subject to `max(acos(x), 0.3) <= 100` on `[-3, 3]` certified

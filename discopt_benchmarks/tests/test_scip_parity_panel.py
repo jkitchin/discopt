@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -169,3 +170,69 @@ def test_missing_instance_fails_loudly(tmp_path):
     argv += ["--names-file", str(tmp_path / "names")]
     with pytest.raises(SystemExit, match="missing .nl"):
         panel.main(argv)
+
+
+def test_repetitions_are_permuted_and_resumable(tmp_path):
+    (tmp_path / "names").write_text("ex1221\n")
+    out = tmp_path / "run"
+    argv = ["run", "--out", str(out), "--corpus", str(NL_DIR)]
+    argv += ["--names-file", str(tmp_path / "names"), "--arms", "a,b", "--time-limit", "20"]
+    argv += ["--workers", "1", "--max-load", "1000", "--reps", "2", "--permute"]
+    if hasattr(os, "sched_setaffinity"):
+        argv.append("--pin")
+    assert panel.main(argv) == 0
+    rows = [json.loads(ln) for ln in (out / "results.jsonl").read_text().splitlines()]
+    assert sorted((r["arm"], r["rep"], r["permuted"]) for r in rows) == [
+        ("a", 0, False),
+        ("a", 1, True),
+        ("b", 0, False),
+        ("b", 1, True),
+    ]
+    original = (NL_DIR / "ex1221.nl").read_text(encoding="latin-1")
+    assert (out / "permuted" / "ex1221_p1.nl").read_text(encoding="latin-1") != original
+    for r in rows:
+        assert r["status"] == "optimal" and r["verified"] is True, r
+        assert r["objective"] == pytest.approx(OPT, rel=1e-4) and r["cpu_s"] > 0
+        assert r["maximize"] is False
+        assert (r["core"] is not None) == ("--pin" in argv)
+    # A rerun finds every repetition done.
+    assert panel.main(argv) == 0
+    assert len((out / "results.jsonl").read_text().splitlines()) == 4
+
+
+def _pair(name, rep, base_wall, cand_wall, **cand):
+    base = {"name": name, "rep": rep, "arm": "h", "status": "optimal", "objective": 2.0}
+    base.update(bound=2.0, solve_wall=base_wall, wall=base_wall, verified=True)
+    return [base, {**base, "arm": "r", "solve_wall": cand_wall, "wall": cand_wall, **cand}]
+
+
+def _compare(tmp_path, rows):
+    out = tmp_path / "run"
+    out.mkdir(parents=True)
+    (out / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    solu = tmp_path / "x.solu"
+    solu.write_text("=opt= p 2.0\n=opt= q 2.0\n")
+    return panel.main(
+        ["compare", "--out", str(out), "--solu", str(solu), "--base", "h", "--cand", "r"]
+    )
+
+
+def test_compare_counts_and_ratio(tmp_path, capsys):
+    late = {"status": "feasible", "bound": 1.0, "gap_certified": False}
+    rows = [
+        *_pair("p", 0, 1.0, 2.0),
+        *_pair("p", 1, 1.0, 8.0),  # p: ratio 4
+        *_pair("q", 0, 4.0, 1.0),  # q: ratio 1/4, its other repetition not certified by r
+        *_pair("q", 1, 4.0, 30.0, **late),
+    ]
+    assert _compare(tmp_path / "a", rows) == 0
+    out = capsys.readouterr().out
+    assert "h: certified 4/4" in out and "r: certified 3/4" in out
+    assert "geomean 1.000 [0.250, 4.000] over 2 instances" in out
+    assert "r certified less often: 1 ['q']" in out
+    # A bound past the optimum is wrong, for a maximization the other way round.
+    past = {**late, "bound": 3.0}
+    assert _compare(tmp_path / "b", _pair("p", 0, 1.0, 1.0, **past)) == 1
+    assert _compare(tmp_path / "c", _pair("p", 0, 1.0, 1.0, maximize=True, **past)) == 0
+    assert _compare(tmp_path / "d", _pair("p", 0, 1.0, 1.0, verified=False)) == 1
+    assert _compare(tmp_path / "e", _pair("p", 0, 1.0, 1.0)[:1]) == 2

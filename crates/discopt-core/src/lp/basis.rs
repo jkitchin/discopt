@@ -48,18 +48,37 @@ pub struct Basis {
     pub dse: Option<std::sync::Arc<DseWeights>>,
 }
 
-/// Dual steepest-edge weights of a basis: `key` fingerprints the basis matrix (the
-/// basic columns' entries, `dual::DseCarry::key`), `w` the weight of each basic
-/// column, sorted by column.
+/// Dual steepest-edge weights of a basis, with the fingerprints that say which of them
+/// still hold in another basis (`dual::DseCarry`).
 #[derive(Debug)]
 pub struct DseWeights {
-    /// Fingerprint of the basis matrix the weights belong to.
-    pub key: u64,
-    /// `(column, weight)` for every basic column, sorted by column. Empty when only
-    /// the factorization is carried (`lu` without DSE pricing).
-    pub w: Vec<(usize, f64)>,
+    /// Fingerprint of the basis core (the rows without a basic singleton column).
+    pub core: u64,
+    /// `(column, weight, row)` for every basic column, sorted by column: `row` is the
+    /// fingerprint of a basic singleton's row, 0 for a core column.
+    /// Empty when only the factorization is carried (`lu` without DSE pricing).
+    pub w: Vec<(usize, f64, u64)>,
     /// The factorization the solve ended on (`SimplexOptions::dual_lu_carry`).
     pub lu: Option<CarriedLu>,
+}
+
+impl DseWeights {
+    /// The weights under new column numbers: `map(j)` is column `j`'s, `None` when it was
+    /// deleted. For a deletion of rows together with their basic slacks, which leaves
+    /// every other weight as it was; the factorization is not carried.
+    pub fn remap(&self, map: impl Fn(usize) -> Option<usize>) -> std::sync::Arc<Self> {
+        let mut w: Vec<_> = self
+            .w
+            .iter()
+            .filter_map(|&(j, x, r)| map(j).map(|nj| (nj, x, r)))
+            .collect();
+        w.sort_unstable_by_key(|e| e.0);
+        std::sync::Arc::new(DseWeights {
+            core: self.core,
+            w,
+            lu: None,
+        })
+    }
 }
 
 /// A factorization carried on a basis (`SimplexOptions::dual_lu_carry`, #2700): HiGHS's
@@ -106,7 +125,7 @@ impl Basis {
         if let Some(d) = b.dse.as_ref().filter(|d| d.lu.is_some()) {
             b.dse = (!d.w.is_empty()).then(|| {
                 std::sync::Arc::new(DseWeights {
-                    key: d.key,
+                    core: d.core,
                     w: d.w.clone(),
                     lu: None,
                 })
