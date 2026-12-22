@@ -28099,11 +28099,61 @@ for.
   interleaved repetitions at 40 s both arms certify, 22.9, 21.0, 24.8 s with the flags off and
   22.1, 22.9, 21.2 on.
 
-### 206.5 What is left
+### 206.5 One core each, and the cost of a pivot
 
-On row and column permutations at 28 s the Rust engine certifies tls5 in 0 of 3, edgecross20-040
-in 0 of 3 and edgecross10-050 in at most 1 of 3, where one-thread HiGHS certifies edgecross20-040
-and edgecross10-050 in 4 of 4 orderings (11-24 s) and tls5 in 2 of 4. (Measured before the merge.) So a real gap
-remains on edgecross: 86 % of that search is dual
-simplex pivots at about 4,000 a second against HiGHS's 4,900, and the tree needs more of them.
-The hard cap does not close it either (0 more certificates over 15 instances and orderings).
+**The panel compared one thread with several.** HiGHS sizes its thread pool from the CPU
+affinity, so an unpinned HiGHS solve used 1.5 to 3 cores (tls4 14.6 CPU s in 4.8 s of wall,
+toroidal2g20_5555 20.5 in 8.2) where the Rust engine uses one. `scip_parity_panel.py` now has
+`--pin` (one core per worker), `--reps` and `--permute` (row and column permutations, so that
+repetitions sample the path), and `compare` (certified counts, wall geomean with a bootstrap
+interval). The 22 instances, 4 orderings, 30 s, 3 workers, pinned, before the change below:
+
+| | certified | both certified, wall Rust/HiGHS |
+|---|---|---|
+| HiGHS, one core | 70/88 | |
+| Rust | 73/88 | 0.823 [0.693, 0.975], 17 instances |
+
+0 wrong. Rust is behind on edgecross10-050 (0/4 against 4/4), edgecross20-040 (2/4, 3/4),
+maxcsp (3/4, 4/4) and edgecross10-040 (1.86 times the wall), ahead on both chimera_mis (4/4
+against 0/4) and tls4. This does not change 206.1: against HiGHS as it runs by default the
+target is not met.
+
+**Replay.** `DISCOPT_LP_DUMP_WARM=<dir>` writes every `DISCOPT_LP_DUMP_WARM_EVERY`-th warm node
+LP with its starting basis; `issue2795_milp_lp_replay.py` solves each in both engines from that
+basis and prints microseconds per pivot by stage. All optima agree. Pivots, Rust/HiGHS:
+edgecross10-040 1.06, edgecross10-050 1.09, edgecross20-040 0.98, tls5 0.93, graphpart_3pm-0344
+1.13, graphpart_2pm-0077 0.95. So on the same LPs the engines take about the same number of
+pivots, and what differed was the cost of one: 1.15-1.35 times HiGHS's on edgecross10-040 and
+1.26-1.31 on edgecross20-040, mostly in the three solves with the factor and in PRICE.
+
+**Change** (bit-identical, so no flag): the pivot row, the entering column and the
+steepest-edge solve write into the dual loop's own vectors instead of through a sorted list of
+pairs; PRICE keeps each row's nonbasic entries in front (HiGHS's partitioned row matrix) and
+sorts only the eligible columns; the leaving-row test has one branch instead of three.
+
+Status, objective, pivots, point and duals are bit-identical on 534 captured LPs, and 91 of 91 search
+trees (this panel's models and permutations, 40-node limit, no clock) are the same. LP time
+fell 13 % on edgecross20-040 (6.53 +/- 0.36 to 5.66 +/- 0.40 s, interleaved) and, over the two
+steps measured one after the other, about 12-21 % on the other five sets, with a spread of
+10-15 % per arm. A pivot then costs 1.02 times HiGHS's on edgecross20-040 (measured after the
+first step) and 1.20 times on edgecross10-040.
+
+Whole searches, old and new build interleaved on one core each, same tree and objective:
+edgecross10-040 to the end 13.04 +/- 0.34 to 11.63 +/- 1.20 s (0.89), edgecross10-050 to 400
+nodes 12.35 +/- 0.74 to 10.90 +/- 0.55 (0.88), edgecross20-040 to 60 nodes 18.57 +/- 1.73 to
+17.20 +/- 0.17 (0.93).
+
+**No new certificates.** The four instances where Rust trailed, solved again with the new code
+as in the pinned panel (4 orderings): edgecross10-040 4/4, edgecross10-050 0/4,
+edgecross20-040 2/4, maxcsp 3/4, the counts of the table above. That run was hours after the
+baseline, so its walls are not compared. The other 18 instances were not run again.
+
+### 206.6 What is left
+
+- edgecross10-050 (0/4, one-core HiGHS 4/4 at about 27 s). Not explained by pivots: the
+  replayed LPs take 1.09 times HiGHS's count. The next comparison is the root bound after cuts
+  and the bound by node, component by component.
+- tls5 and graphpart_3pm-0344-0344: neither engine certifies them on one core in 30 s.
+- An earlier version of this section said the edgecross tree "needs more" pivots than HiGHS's,
+  from whole-search rates. That is retracted for the LPs themselves: see the replay.
+- The hard cap does not close it either (0 more certificates over 15 instances and orderings).
