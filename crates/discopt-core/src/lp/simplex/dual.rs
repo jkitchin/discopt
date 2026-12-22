@@ -530,6 +530,41 @@ fn dump_uncertified_lp(
     if k >= 8 {
         return;
     }
+    let ray = format!(
+        ", \"rho\": {}, \"delta\": {delta:e}, \"x_leave\": {x_leave:e}",
+        json_floats(rho)
+    );
+    let json = lp_json(sp, m, n, c, l, u, b, start_basic, start_stat, &ray);
+    let path = format!("{dir}/uncertified_{k}.json");
+    if let Err(e) = std::fs::write(&path, json) {
+        eprintln!("DISCOPT_LP_DUMP_UNCERTIFIED: could not write {path}: {e}");
+    }
+}
+
+fn json_floats(v: &[f64]) -> String {
+    let s: Vec<String> = v.iter().map(|x| format!("{x:e}")).collect();
+    format!("[{}]", s.join(","))
+}
+
+/// An LP and a start basis as one JSON object (the `testdata` fixture layout), `extra`
+/// appended verbatim.
+#[allow(clippy::too_many_arguments)]
+fn lp_json(
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    start_basic: &[usize],
+    start_stat: &[i8],
+    extra: &str,
+) -> String {
+    fn ints<T: ToString>(v: &[T]) -> String {
+        let s: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+        format!("[{}]", s.join(","))
+    }
     let (mut col_ptr, mut row_idx, mut vals) = (vec![0usize], Vec::new(), Vec::new());
     for j in 0..n {
         let (r, v) = sp.col(j);
@@ -537,37 +572,80 @@ fn dump_uncertified_lp(
         vals.extend_from_slice(v);
         col_ptr.push(row_idx.len());
     }
-    let f = |v: &[f64]| {
-        let s: Vec<String> = v.iter().map(|x| format!("{x:e}")).collect();
-        format!("[{}]", s.join(","))
+    format!(
+        "{{\"m\": {m}, \"n\": {n}, \"col_ptr\": {}, \"row_idx\": {}, \"vals\": {}, \"c\": {}, \
+         \"l\": {}, \"u\": {}, \"b\": {}, \"basic_vars\": {}, \"col_status\": {}{extra}}}",
+        ints(&col_ptr),
+        ints(&row_idx),
+        json_floats(&vals),
+        json_floats(c),
+        json_floats(l),
+        json_floats(u),
+        json_floats(b),
+        ints(start_basic),
+        ints(start_stat),
+    )
+}
+
+/// Diagnostic: `DISCOPT_LP_DUMP_WARM=<dir>` writes warm dual solves, with their start
+/// basis, as JSON (the layout of `DISCOPT_LP_DUMP_UNCERTIFIED`), so the LPs of a real
+/// search can be replayed (`issue2795_milp_lp_replay.py`). Every
+/// `DISCOPT_LP_DUMP_WARM_EVERY`-th solve (default 100) is written, at most 400; no
+/// effect when unset. An unwritable directory panics: a capture must not read as empty.
+#[allow(clippy::too_many_arguments)]
+fn dump_warm_lp(
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    start: &Basis,
+    opts: &SimplexOptions,
+    sol: &LpSolve,
+) {
+    static CONF: std::sync::OnceLock<Option<(String, usize)>> = std::sync::OnceLock::new();
+    static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let conf = CONF.get_or_init(|| {
+        let dir = std::env::var("DISCOPT_LP_DUMP_WARM").ok()?;
+        let every = match std::env::var("DISCOPT_LP_DUMP_WARM_EVERY") {
+            Err(_) => 100,
+            Ok(v) => match v.trim().parse::<usize>() {
+                Ok(k) if k > 0 => k,
+                _ => panic!("DISCOPT_LP_DUMP_WARM_EVERY={v:?} is not a positive integer"),
+            },
+        };
+        Some((dir, every))
+    });
+    let Some((dir, every)) = conf else {
+        return;
     };
-    let u_ = |v: &[usize]| {
-        let s: Vec<String> = v.iter().map(|x| x.to_string()).collect();
-        format!("[{}]", s.join(","))
-    };
-    let json = format!(
-        "{{\"m\": {m}, \"n\": {n}, \"col_ptr\": {}, \"row_idx\": {}, \"vals\": {}, \"c\": {}, \"l\": {}, \"u\": {}, \"b\": {}, \"rho\": {}, \"delta\": {delta:e}, \"x_leave\": {x_leave:e}{}}}",
-        u_(&col_ptr),
-        u_(&row_idx),
-        f(&vals),
-        f(c),
-        f(l),
-        f(u),
-        f(b),
-        f(rho),
-        {
-            let st: Vec<String> = start_stat.iter().map(|x| x.to_string()).collect();
-            format!(
-                ", \"basic_vars\": {}, \"col_status\": [{}]",
-                u_(start_basic),
-                st.join(",")
-            )
-        }
-    );
-    let path = format!("{dir}/uncertified_{k}.json");
-    if let Err(e) = std::fs::write(&path, json) {
-        eprintln!("DISCOPT_LP_DUMP_UNCERTIFIED: could not write {path}: {e}");
+    let k = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if k % every != 0 || k / every >= 400 {
+        return;
     }
+    let extra = format!(
+        ", \"iters\": {}, \"optimal\": {}, \"objective_bound\": {}",
+        sol.iters,
+        sol.status == LpStatus::Optimal,
+        opts.objective_bound
+            .map_or("null".into(), |v| format!("{v:e}")),
+    );
+    let json = lp_json(
+        sp,
+        m,
+        n,
+        c,
+        l,
+        u,
+        b,
+        &start.basic_vars,
+        &start.col_status,
+        &extra,
+    );
+    let path = format!("{dir}/warm_{k:07}.json");
+    std::fs::write(&path, json).unwrap_or_else(|e| panic!("DISCOPT_LP_DUMP_WARM: {path}: {e}"));
 }
 
 /// HiGHS's `primal_feasibility_tolerance` default: the largest leaving-row violation
@@ -2028,6 +2106,7 @@ fn warm_dual_armed(
     opts: &SimplexOptions,
 ) -> LpSolve {
     let sol = warm_dual_armed_inner(p, sp, m, n, c, l, u, b, basis, opts);
+    dump_warm_lp(sp, m, n, c, l, u, b, basis, opts, &sol);
     repair_subtol_dual_optimum(sol, sp, m, n, c, l, u, b, opts)
 }
 
@@ -3605,7 +3684,7 @@ impl<'a> PreparedDual<'a> {
         let dse_switch_armed = use_dse && opts.dual_dse_devex_switch;
         let mut dse_iterations = 0usize;
         let mut tau = if use_dse { vec![0.0f64; m] } else { Vec::new() };
-        let mut tau_nz: Vec<usize> = Vec::new();
+        let mut tau_at: Vec<f64> = Vec::new();
         // The basic variables' bounds by slot (`select_leaving_slots`); `basis`
         // changes only at the pivot slot, where these follow it.
         let mut lb_b: Vec<f64> = basis.iter().map(|&j| l[j]).collect();
@@ -3827,6 +3906,7 @@ impl<'a> PreparedDual<'a> {
             let (r, to_lower, delta) = match chosen {
                 Some(sel) => sel,
                 None => {
+                    let _t_fin = crate::profile::Timer::new(crate::profile::Phase::DualFinish);
                     xb = tagged(
                         recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
                         crate::profile::Ctr::DualExitXbSolveFail,
@@ -4052,22 +4132,16 @@ impl<'a> PreparedDual<'a> {
             rho_nz.clear();
             let t_btran = crate::profile::Timer::new(crate::profile::Phase::DualBtran);
             if sparse_solves {
-                if lu.btran_sparse(m, &[(r, 1.0)], &mut sp_out).is_err() {
+                // `rho` is all `+0.0` here and comes back with its nonzeros listed
+                // ascending, as the dense scan below would list them.
+                if lu
+                    .btran_pivot_row(m, r, &mut rho, &mut rho_nz, &mut sp_out)
+                    .is_err()
+                {
                     crate::profile::incr(crate::profile::Ctr::DualExitRhoBtranFail);
                     return None;
                 }
-                // `rho` is all `+0.0` here; the output lists the solution's
-                // nonzeros (sorted), so `rho_dirty`/`rho_nz` come out as the dense
-                // scan below would build them, without the O(m) scan.
-                for &(i, v) in &sp_out {
-                    rho[i] = v;
-                    if v.to_bits() != 0 {
-                        rho_dirty.push(i);
-                        if v != 0.0 {
-                            rho_nz.push(i);
-                        }
-                    }
-                }
+                rho_dirty.clone_from(&rho_nz);
             } else {
                 rho[r] = 1.0;
                 if lu.btran(&mut rho).is_err() {
@@ -4083,12 +4157,14 @@ impl<'a> PreparedDual<'a> {
             // a quarter of it (the row looked too attractive), choose again with the
             // corrected weight instead of pivoting. Re-choosing the same row is then
             // accepted, so this cannot loop.
+            let mut rho_norm2 = 0.0f64;
             if use_dse {
                 let wr: f64 = if sparse_solves {
                     rho_nz.iter().map(|&i| rho[i] * rho[i]).sum()
                 } else {
                     rho.iter().map(|v| v * v).sum()
                 };
+                rho_norm2 = wr;
                 let updated = gamma[r];
                 if dse_switch_armed {
                     dse_switch.assess_weight_error(wr, updated);
@@ -4101,7 +4177,7 @@ impl<'a> PreparedDual<'a> {
             }
             let t_price = crate::profile::Timer::new(crate::profile::Phase::DualPrice);
             // Row-wise when `ρ` is sparse (HiGHS's PRICE): only the rows where `ρ` is
-            // nonzero are visited, and `touched` lists (ascending) the nonbasic columns
+            // nonzero are visited, and `touched` lists the nonbasic columns
             // the pivot row can be nonzero on, so the ratio test and the reduced-cost
             // update skip the rest. Bit-identical to the column dots: with every
             // column's rows ascending (`rows_ascending`, checked once), each α_rj
@@ -4133,7 +4209,8 @@ impl<'a> PreparedDual<'a> {
             }
             alpha_r_dense = false;
             if rows_ok && (rho_nz.len() as f64) <= COL_PRICE_DENSITY * m as f64 {
-                let rows = row_copy.get_or_insert_with(|| sp.transpose_rows(m));
+                let rows = row_copy
+                    .get_or_insert_with(|| sp.transpose_rows(m).partition(|j| stat[j] == BASIC));
                 let mut t = std::mem::take(&mut touched_buf);
                 // HiGHS's switch: track the touched columns while they stay
                 // hyper-sparse, then accumulate the remaining rows densely.
@@ -4142,14 +4219,13 @@ impl<'a> PreparedDual<'a> {
                 while next < rho_nz.len() && t.len() <= track_cap {
                     let i = rho_nz[next];
                     let yi = rho[i];
-                    let (cols, vals) = rows.row(i);
-                    for (k, &j) in cols.iter().enumerate() {
-                        if stat[j] != BASIC {
-                            alpha_r[j] += yi * vals[k];
-                            if !mark[j] {
-                                mark[j] = true;
-                                t.push(j);
-                            }
+                    let (cols, vals) = rows.nonbasic_row(i);
+                    for (&j, &a) in cols.iter().zip(vals) {
+                        let j = j as usize;
+                        alpha_r[j] += yi * a;
+                        if !mark[j] {
+                            mark[j] = true;
+                            t.push(j);
                         }
                     }
                     next += 1;
@@ -4157,11 +4233,9 @@ impl<'a> PreparedDual<'a> {
                 if next < rho_nz.len() {
                     for &i in &rho_nz[next..] {
                         let yi = rho[i];
-                        let (cols, vals) = rows.row(i);
-                        for (k, &j) in cols.iter().enumerate() {
-                            if stat[j] != BASIC {
-                                alpha_r[j] += yi * vals[k];
-                            }
+                        let (cols, vals) = rows.nonbasic_row(i);
+                        for (&j, &a) in cols.iter().zip(vals) {
+                            alpha_r[j as usize] += yi * a;
                         }
                     }
                     for &j in &t {
@@ -4183,7 +4257,6 @@ impl<'a> PreparedDual<'a> {
                     touched = Some(t);
                     crate::profile::incr(crate::profile::Ctr::DualRowwisePriceDense);
                 } else {
-                    t.sort_unstable();
                     touched = Some(t);
                 }
                 crate::profile::incr(crate::profile::Ctr::DualRowwisePrice);
@@ -4237,7 +4310,9 @@ impl<'a> PreparedDual<'a> {
                     // not certify, so only the floating-point rungs are worth paying for.
                     let noise_row = opts.dual_noise_rows && delta <= NOISE_ROW_TOL;
                     let certified = if noise_row {
-                        let by_row = row_copy.get_or_insert_with(|| sp.transpose_rows(m));
+                        let by_row = row_copy.get_or_insert_with(|| {
+                            sp.transpose_rows(m).partition(|j| stat[j] == BASIC)
+                        });
                         let support = ray_support(by_row, &rho_nz, n);
                         let support = support.as_deref().map(|cols| (&rho_nz[..], cols));
                         super::primal::farkas_ray_certifies_support(
@@ -4433,16 +4508,12 @@ impl<'a> PreparedDual<'a> {
                     alpha[i] = 0.0;
                 }
                 alpha_nz.clear();
-                let (rows, vals) = sp.col(q);
-                sp_rhs.clear();
-                sp_rhs.extend(rows.iter().copied().zip(vals.iter().copied()));
-                if lu.ftran_sparse_unordered(m, &sp_rhs, &mut sp_out).is_err() {
+                if lu
+                    .ftran_pivot_col(m, sp.col(q), &mut alpha, &mut alpha_nz, &mut sp_out)
+                    .is_err()
+                {
                     crate::profile::incr(crate::profile::Ctr::DualExitAlphaFtranFail);
                     return None;
-                }
-                for &(i, v) in &sp_out {
-                    alpha[i] = v;
-                    alpha_nz.push(i);
                 }
                 crate::profile::incr(crate::profile::Ctr::DualSparseSolvePivots);
             } else {
@@ -4528,6 +4599,7 @@ impl<'a> PreparedDual<'a> {
                 since_refresh = 0;
                 continue;
             }
+            let t_dse = crate::profile::Timer::new(crate::profile::Phase::DualDseUpdate);
             if use_dse {
                 // Forrest-Goldfarb dual steepest edge, as HiGHS's
                 // `updateWeightDualSteepestEdge`: with `ρ` the pivot row (current basis),
@@ -4537,25 +4609,32 @@ impl<'a> PreparedDual<'a> {
                 // the entering slot gets `w_r / α_r²`. Off the support `α_i = 0` and
                 // the weight is unchanged.
                 const MIN_W: f64 = 1e-4;
-                let wr: f64 = if sparse_solves {
-                    rho_nz.iter().map(|&i| rho[i] * rho[i]).sum()
-                } else {
-                    rho.iter().map(|v| v * v).sum()
+                let wr = rho_norm2;
+                let mut tau_count = m;
+                let updated = |w: f64, ai: f64, ti: f64| {
+                    let ratio = ai / piv;
+                    (w + ratio * (ratio * wr - 2.0 * ti)).max(MIN_W)
                 };
-                for &i in &tau_nz {
-                    tau[i] = 0.0;
-                }
-                tau_nz.clear();
                 if sparse_solves {
-                    sp_rhs.clear();
-                    sp_rhs.extend(rho_nz.iter().map(|&i| (i, rho[i])));
-                    if lu.ftran_sparse_uncached(m, &sp_rhs, &mut sp_out).is_err() {
+                    // `tau_at[k]` is `τ` at slot `alpha_nz[k]`, the only places it is read.
+                    let solved = lu.ftran_dse(
+                        m,
+                        &rho,
+                        &rho_nz,
+                        &alpha_nz,
+                        &mut tau_at,
+                        &mut tau,
+                        &mut sp_out,
+                    );
+                    let Ok(nnz) = solved else {
                         crate::profile::incr(crate::profile::Ctr::DualExitAlphaFtranFail);
                         return None;
-                    }
-                    for &(i, v) in &sp_out {
-                        tau[i] = v;
-                        tau_nz.push(i);
+                    };
+                    tau_count = nnz;
+                    for (&i, &ti) in alpha_nz.iter().zip(&tau_at) {
+                        if i != r {
+                            gamma[i] = updated(gamma[i], alpha[i], ti);
+                        }
                     }
                 } else {
                     tau.copy_from_slice(&rho);
@@ -4563,20 +4642,13 @@ impl<'a> PreparedDual<'a> {
                         crate::profile::incr(crate::profile::Ctr::DualExitAlphaFtranFail);
                         return None;
                     }
-                    tau_nz.extend(0..m);
+                    for i in 0..m {
+                        if i != r && alpha[i] != 0.0 {
+                            gamma[i] = updated(gamma[i], alpha[i], tau[i]);
+                        }
+                    }
                 }
                 tau_tick = lu.last_solve_tick();
-                let mut dse = |i: usize| {
-                    if i != r && alpha[i] != 0.0 {
-                        let ratio = alpha[i] / piv;
-                        gamma[i] = (gamma[i] + ratio * (ratio * wr - 2.0 * tau[i])).max(MIN_W);
-                    }
-                };
-                if sparse_solves {
-                    alpha_nz.iter().for_each(|&i| dse(i));
-                } else {
-                    (0..m).for_each(dse);
-                }
                 gamma[r] = (wr / (piv * piv)).max(MIN_W);
                 if dse_switch_armed {
                     // The iteration's result densities, as HiGHS records them in
@@ -4592,11 +4664,7 @@ impl<'a> PreparedDual<'a> {
                     } else {
                         nz(&alpha)
                     };
-                    let row_dse = if sparse_solves {
-                        tau_nz.len()
-                    } else {
-                        nz(&tau)
-                    };
+                    let row_dse = if sparse_solves { tau_count } else { nz(&tau) };
                     let row_ap = match touched.as_ref() {
                         Some(t) => t.len(),
                         None => nz(&alpha_r),
@@ -4650,6 +4718,7 @@ impl<'a> PreparedDual<'a> {
             }
 
             // Pivot: q enters at slot r; leaving var pinned at the violated bound.
+            drop(t_dse);
             let t_update = crate::profile::Timer::new(crate::profile::Phase::DualUpdate);
             let leaving = basis[r];
 
@@ -4715,7 +4784,7 @@ impl<'a> PreparedDual<'a> {
                         rd[rr] = 0.0;
                     }
                     rd_rows.clear();
-                    if lu.ftran_sparse_unordered(m, &sp_rhs, &mut sp_out).is_err() {
+                    if lu.ftran_sparse_uncached(m, &sp_rhs, &mut sp_out).is_err() {
                         crate::profile::incr(crate::profile::Ctr::DualExitFlipFtranFail);
                         return None;
                     }
@@ -4768,11 +4837,20 @@ impl<'a> PreparedDual<'a> {
             ub_b[r] = u[q];
             slot_of[q] = r as i64;
             stat[q] = BASIC;
+            if let Some(rows) = row_copy.as_mut() {
+                rows.enter_basis(q, sp.col(q).0);
+                rows.leave_basis(leaving, sp.col(leaving).0);
+            }
             drop(t_update);
             let t_luup = crate::profile::Timer::new(crate::profile::Phase::DualLuUpdate);
             lu.charge_solve_ticks(rho_tick + alpha_tick + tau_tick);
             tau_tick = 0.0;
-            let need_refac = lu.update(r, &raw_q).is_err();
+            let need_refac = if sparse_solves {
+                lu.update_pivot(r, &raw_q, piv)
+            } else {
+                lu.update(r, &raw_q)
+            }
+            .is_err();
             drop(t_luup);
             updates += 1;
             let due = refac_due(&lu, updates, refac_interval, refac_clock);
@@ -4922,7 +5000,7 @@ fn reduced_rhs(
 fn ray_support(by_row: &super::sparse::SparseRows, nz: &[usize], n: usize) -> Option<Vec<usize>> {
     let mut cols: Vec<usize> = Vec::new();
     for &i in nz {
-        cols.extend_from_slice(by_row.row(i).0);
+        cols.extend(by_row.row(i).0.iter().map(|&j| j as usize));
         if cols.len() > n / 4 {
             return None;
         }
@@ -5326,11 +5404,13 @@ impl LeavingRows {
     }
 
     fn violation(li: f64, ui: f64, xi: f64, tol: f64) -> Option<(f64, bool)> {
-        // As `select_leaving_slots`: a sentinel side (`±INF`) is no bound at all.
-        if li > -INF && xi < li - tol {
-            Some((li - xi, true))
-        } else if ui < INF && xi > ui + tol {
-            Some((xi - ui, false))
+        // As `select_leaving_slots`: a sentinel side (`±INF`) is no bound at all. `&`,
+        // not `&&`: which side is violated is a coin toss, so only the violated-or-not
+        // test should be a branch.
+        let below = (li > -INF) & (xi < li - tol);
+        let above = (ui < INF) & (xi > ui + tol);
+        if below | above {
+            Some((if below { li - xi } else { xi - ui }, below))
         } else {
             None
         }
@@ -5538,8 +5618,9 @@ fn build_candidates(
     tol: f64,
 ) -> Vec<(usize, f64, f64)> {
     let mut cand = Vec::new();
-    // `cols`: the ascending columns the pivot row can be nonzero on (row-wise PRICE);
-    // every other column has α_rj = 0 and is not eligible. Same order, same set.
+    // `cols`: the columns the pivot row can be nonzero on (row-wise PRICE), in any order;
+    // every other column has α_rj = 0 and is not eligible. The candidates come out
+    // ascending by column either way.
     // Without a list every column is scanned in order (no index vector is built).
     let mut visit = |j: usize| {
         if stat[j] == BASIC || u[j] - l[j] <= tol {
@@ -5562,7 +5643,14 @@ fn build_candidates(
         }
     };
     match cols {
-        Some(c) => c.iter().for_each(|&j| visit(j)),
+        Some(c) => {
+            c.iter().for_each(|&j| visit(j));
+            // The ratio test breaks ties by position. Sorting the few eligible columns
+            // costs less than sorting every column the row touches (#2795).
+            if !cand.is_sorted_by_key(|e| e.0) {
+                cand.sort_unstable_by_key(|e| e.0);
+            }
+        }
         None => (0..n).for_each(visit),
     }
     cand

@@ -13,7 +13,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 from discopt.modeling.core import from_nl
-from discopt.validation.nl_invariance import scale_objective_nl, scale_rows_nl, translate_nl
+from discopt.validation.nl_invariance import (
+    permute_nl,
+    scale_objective_nl,
+    scale_rows_nl,
+    translate_nl,
+)
 
 DATA = Path(__file__).parent / "data" / "minlplib_nl"
 # Linear, quadratic, signomial, n-ary sums (o54 count lines), integer and binary.
@@ -74,6 +79,40 @@ def test_transform_is_exact(tmp_path, name, kind, arg):
         fin = np.abs(lb0) < 1e15
         assert np.allclose(lb1[fin], lb0[fin] + t[fin])
         assert np.any(t[fin] != 0.0), "nothing was shifted"
+
+
+def _flat(model):
+    """Per column: type, lower and upper bound."""
+    types = np.concatenate([np.full(v.size, str(v.var_type)) for v in model._variables])
+    lb = np.concatenate([np.atleast_1d(v.lb).ravel() for v in model._variables])
+    ub = np.concatenate([np.atleast_1d(v.ub).ravel() for v in model._variables])
+    return types, lb, ub
+
+
+@pytest.mark.parametrize("name", INSTANCES)
+def test_permutation_is_exact(tmp_path, name):
+    src = DATA / f"{name}.nl"
+    text = src.read_text(encoding="latin-1")
+    m0 = from_nl(str(src))
+    x0 = _point(m0)
+    f0, lo0, hi0 = _eval(m0, x0)
+    moved = 0
+    for seed in (1, 2, 3):
+        new, vo, ro = permute_nl(text, seed)
+        assert permute_nl(text, seed)[0] == new
+        assert sorted(vo) == list(range(x0.size)) and sorted(ro) == list(range(lo0.size))
+        moved += vo != sorted(vo)
+        out = tmp_path / f"{name}_p{seed}.nl"
+        out.write_text(new, encoding="latin-1")
+        m1 = from_nl(str(out))
+        for before, after in zip(_flat(m0), _flat(m1)):
+            assert np.array_equal(after, before[vo])
+        f1, lo1, hi1 = _eval(m1, x0[vo])
+        assert f1 == pytest.approx(f0, rel=1e-12, abs=1e-9)
+        np.testing.assert_allclose(lo1, lo0[ro], rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(hi1, hi0[ro], rtol=1e-9, atol=1e-9)
+    # A two-variable model has one column per block, so nothing can move.
+    assert moved or x0.size <= 2, "no seed moved a column"
 
 
 def test_refusals_are_loud():

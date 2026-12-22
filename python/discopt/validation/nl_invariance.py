@@ -14,8 +14,10 @@ them to any MINLPLib instance without a modeling-layer round trip:
   sides) multiplied by ``k > 0``.
 * :func:`scale_objective_nl` -- the objective multiplied by ``k > 0``; the optimum
   scales by ``k``.
+* :func:`permute_nl` -- the columns and rows in a random order, within the blocks the
+  ``.nl`` format fixes (a variable's type and a row's nonlinearity are positional).
 
-All three are exact in real arithmetic. A construct whose transformation is not
+All are exact in real arithmetic. A construct whose transformation is not
 implemented (binary ``.nl``, defined variables, complementarity rows, a
 non-integral shift of a discrete variable) raises :class:`NotImplementedError`
 rather than producing a different model: a probe that silently transforms the
@@ -24,6 +26,7 @@ wrong thing measures nothing (CLAUDE.md §6-7).
 
 from __future__ import annotations
 
+import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -307,3 +310,96 @@ def scale_objective_nl(text: str, k: float) -> str:
         else:
             out.append((head, payload))
     return _render(lines, out)
+
+
+def _blocks_order(cuts: set[int], n: int, rng: random.Random) -> list[int]:
+    """A random order of ``range(n)`` that moves nothing across a cut: ``order[new] = old``."""
+    edges = sorted({0, n} | {c for c in cuts if 0 < c < n})
+    order: list[int] = []
+    for lo, hi in zip(edges, edges[1:]):
+        block = list(range(lo, hi))
+        rng.shuffle(block)
+        order += block
+    return order
+
+
+def permute_nl(text: str, seed: int) -> tuple[str, list[int], list[int]]:
+    """Reorder the columns and rows of ``text`` at random; ``(text, var_order, row_order)``.
+
+    ``var_order[new]`` and ``row_order[new]`` are the original indices. A column stays in
+    its block (nonlinear in both / constraints only / objectives only, each split into its
+    continuous and discrete part, then linear continuous / binary / integer), because the
+    ``.nl`` reader types it by position; a row stays among the nonlinear or the linear ones.
+    The order of the terms inside a nonlinear expression is kept.
+    """
+    lines = text.splitlines()
+    h = _parse_header(lines)
+    h1 = [int(t) for t in _strip(lines[1]).split()]
+    if len(h1) > 5 and h1[5]:
+        raise NotImplementedError("logical constraints are not supported")
+    if any(int(t) for t in _strip(lines[3]).split()[:2]) or int(_strip(lines[5]).split()[0]):
+        raise NotImplementedError("network constraints and arcs are not supported")
+    nlvc, nlvo, nlvb = h.n_nl_vars
+    ib, ic, io = h.n_discrete_nl
+    # Objective-only block, as the reader places it (nl_parser.rs, C-9).
+    obj_start = nlvc if nlvo > nlvc else max(nlvc, nlvb)
+    obj_end = nlvo if nlvo > nlvc else obj_start + max(nlvo - nlvb, 0)
+    linear_discrete = h.n_vars - h.n_integer - h.n_binary
+    cuts = {nlvb - ib, nlvb, nlvc - ic, nlvc, obj_start, obj_end - io, obj_end}
+    cuts |= {linear_discrete, linear_discrete + h.n_binary}
+    rng = random.Random(seed)
+    var_order = _blocks_order(cuts, h.n_vars, rng)
+    row_order = _blocks_order({int(_strip(lines[2]).split()[0])}, h.n_cons, rng)
+    var_new = {old: new for new, old in enumerate(var_order)}
+    row_new = {old: new for new, old in enumerate(row_order)}
+
+    def reindex(payload: list[str], to: dict[int, int]) -> list[str]:
+        """``"<index> <value>"`` lines under new indices, ascending."""
+        pairs = [_strip(ln).split(None, 1) for ln in payload]
+        return [f"{i} {v}" for i, v in sorted((to[int(i)], v) for i, v in pairs)]
+
+    segs = _segments(lines)
+    counts = [0] * h.n_vars  # Jacobian nonzeros by new column, for the k segment
+    for head, payload in segs:
+        if head[:1] == "J":
+            for ln in payload:
+                counts[var_new[int(ln.split()[0])]] += 1
+    out: list[tuple[str, list[str]]] = []
+    for head, payload in segs:
+        tag = head[:1]
+        rest = _strip(head)[1:].split()
+        if tag in ("C", "O"):
+            payload = [
+                f"v{var_new[int(_strip(ln)[1:])]}" if ln.startswith("v") else ln for ln in payload
+            ]
+            if tag == "C":
+                head = f"C{row_new[int(rest[0])]}"
+        elif tag in ("J", "G"):
+            payload = reindex(payload, var_new)
+            if tag == "J":
+                head = f"J{row_new[int(rest[0])]} {rest[1]}"
+        elif tag == "r":
+            _check_ranges(payload)
+            payload = [payload[i] for i in row_order]
+        elif tag == "b":
+            payload = [payload[j] for j in var_order]
+        elif tag == "x":
+            payload = reindex(payload, var_new)
+        elif tag == "d":
+            payload = reindex(payload, row_new)
+        elif tag == "k":
+            total = 0
+            payload = []
+            for c in counts[: int(rest[0])]:
+                total += c
+                payload.append(str(total))
+        else:  # suffixes, logical rows, imported functions
+            raise NotImplementedError(f".nl segment {tag!r} is not supported by permute_nl")
+        out.append((head, payload))
+    # C and J segments in row order, each kind in the places it had.
+    for tag in ("C", "J"):
+        at = [i for i, (head, _) in enumerate(out) if head[:1] == tag]
+        ordered = sorted((out[i] for i in at), key=lambda seg: int(seg[0][1:].split()[0]))
+        for i, seg in zip(at, ordered):
+            out[i] = seg
+    return _render(lines, out), var_order, row_order

@@ -203,6 +203,11 @@ timed_phases!(
     DualBtran,
     // `DISCOPT_LP_DUAL_DSE_EXACT_START`: the initial exact DSE weights (m BTRANs).
     DualDseExactWeights,
+    // The dual loop's steepest-edge weight update (its FTRAN of rho and the weights), and
+    // the work after the last pivot: exact basic values and reduced costs, the clean-up on
+    // the true costs, the exported duals. Both were inside `DualPivotLoop` alone.
+    DualDseUpdate,
+    DualFinish,
     DualPrice,
     DualRatio,
     // #2225: the exact open-column Farkas check (`farkas_exact::farkas_exact_open`).

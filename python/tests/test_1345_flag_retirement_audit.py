@@ -150,6 +150,8 @@ NOT_A_GATE = {
     "DISCOPT_HIGHS_SEARCH_CHECK_POINT": "a path to a reference point checked against node boxes",
     "DISCOPT_HIGHS_SEPA_CHECK_POINT": "a path to a reference point checked against cuts",
     "DISCOPT_LP_DUMP_UNCERTIFIED": "a path uncertified LPs are dumped to",
+    "DISCOPT_LP_DUMP_WARM": "a path sampled warm node LPs are dumped to, for replay",
+    "DISCOPT_LP_DUMP_WARM_EVERY": "a sampling step: one warm LP in this many is dumped",
     "DISCOPT_MILP_SEED_POINT": "a path to a seed incumbent (entry experiments; validated)",
     "DISCOPT_MILP_SUBMIP_WORK": (
         "a heuristic sub-MIP's work budget in units (default 2.5e9); `0` selects the "
