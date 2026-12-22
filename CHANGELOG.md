@@ -22,6 +22,17 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **No certificate at a hidden division by 0.** An outer `maximum`, `minimum`, `sign` or
+  `** 0` also hid `1/x` and `x/x` at `x = 0`: `min x` subject to `max(1/x, 0.3) <= 1e4`
+  over integer `x` in `[0, 3]` certified 0 instead of 1. A zero denominator, or a zero
+  base of a negative power, now makes a point undefined there too, as it already did with
+  no such function around it. The same holds for an argument of integer variables at an
+  infinite end, `log(0)`, `log1p(-1)` or `atanh(1)`. Where the values such an argument can
+  take are known, the solve gets the exact row and finds the right point; otherwise the
+  point is withheld.
+- **`f(x) ** 0` in an all-integer model solves.** `exp(x) ** 0 + x` in a row or the
+  objective raised `RuntimeError: the Rust MILP engine declined a model routed as a pure
+  MILP`. It is 1 wherever `f(x)` is defined.
 - **No certificate at a point where the model is undefined.** An outer `maximum`,
   `minimum`, `sign` or `** 0` hid the NaN of the function inside it, and `xlogx` returns a
   number below 0, so `min x` subject to `max(acos(x), 0.3) <= 100` on `[-3, 3]` certified
@@ -34,6 +45,19 @@ The release procedure that produces these entries is documented in
   within the slack a large bound is allowed: a tree whose reachable value is 1 certified
   999.9. Such a leaf is now fixed off, and the band around a split of a continuous feature
   grows with the threshold.
+- **Pyomo duals have the right sign, and are no longer missing.** The `dual` and `rc`
+  Suffixes held discopt's own multipliers. They now follow Pyomo's convention (the change
+  of the objective per unit of the bound, in the model's sense), as its HiGHS plugin does:
+  the sign flips for `<=` and `==` rows of a minimize, and for `>=` rows and reduced costs
+  of a maximize. An LP, and any model with a two-sided row, loaded no row duals at all.
+- **numpy's own functions work on `A @ x` through `discopt.np`.** `cumsum`, `ravel`,
+  `outer`, `size`, `zeros_like` and the rest read such an expression as one scalar and
+  silently built another model.
+- **Dantzig-Wolfe pricing counts the capacity a setup variable uses.** A knapsack block
+  whose setup was named only by its `x <= y` rows was priced without the setup's own
+  weight, so a solve ended uncertified with a poor point or none.
+- **Dantzig-Wolfe keeps its bound with unbounded variables.** Rounding of the duals could
+  leave a reduced cost of `-1e-16` along an unbounded direction and discard the bound.
 - **`discopt.np` products and reductions match numpy on matrices.** `vdot` and `inner`
   were `a @ b`, `dot` was wrong on 3-D operands, and `mean`, `max`, `min`, `dot` and
   `linalg.norm` treated any expression built over `A @ x` as a scalar. A model written
@@ -212,6 +236,9 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Breaking for Pyomo users who read `dual` or `rc`: some signs change.** The Suffixes now
+  follow Pyomo's own convention. Values flip for `<=` and `==` rows of a minimize, and for
+  `>=` rows and reduced costs of a maximize. Remove any sign correction made for discopt.
 - **`pounce-solver>=0.24` (core dependency and the `pounce` extra; was `>=0.23`).**
   POUNCE 0.24.0 fixes wrong verdicts on its LP and QP routes:
   - infeasible models were reported unbounded (pounce#1410) or optimal, when presolve
