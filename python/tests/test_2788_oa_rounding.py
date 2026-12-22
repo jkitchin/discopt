@@ -17,6 +17,7 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt import Model
+from discopt._relax.tangent_rounding import tangent_rhs, tangent_slack
 from discopt._tape_nlp_evaluator import make_evaluator
 
 N = 301
@@ -278,3 +279,38 @@ def test_the_running_error_bound_covers_the_measured_error():
     assert measured >= 150, measured
     # Outside the region the first-order analysis describes there is no claim.
     assert run.bound(np.array([0.0, 1.0, 1.0]), dist) is None
+
+
+@pytest.mark.parametrize("sense", ["minimize", "maximize"])
+def test_an_exact_tangent_at_an_integer_point_is_not_relaxed(sense):
+    """``st_test1`` (optimum 0): HiGHS's row tolerance spends the whole absolute gap, so
+    any slack on a tangent that did not round left the OA route uncertified."""
+    m = Model()
+    x = m.integer("x", shape=(2,), lb=-3, ub=3)
+    body = 50 * x[0] * x[0] - 47.5 * x[0] + (x[1] - 2) ** 2 / 4
+    getattr(m, sense)(body)
+    ev = make_evaluator(m)
+    for p in ([0.0, 0.0], [1.0, -3.0], [-2.0, 3.0]):
+        p = np.array(p)
+        f, g = float(ev.evaluate_objective(p)), np.asarray(ev.evaluate_gradient(p))
+        assert tangent_slack(ev, None, p, f, g) == 0.0
+        assert tangent_rhs(g, f, p)[1] == 0.0
+
+
+def test_a_rounded_tangent_at_an_integer_point_is_charged_its_true_error():
+    m = Model()
+    x = m.integer("x", shape=(3,), lb=0, ub=9)
+    m.minimize(0.1 * x[0] * x[0] + 0.7 * x[1] ** 3 - 1e8 * x[2] / 3)
+    ev = make_evaluator(m)
+    p, far = np.array([7.0, 3.0, 7.0]), np.array([7.0, 6.0, 7.0])  # longest box distances
+    f, g = float(ev.evaluate_objective(p)), np.asarray(ev.evaluate_gradient(p))
+    a, b, c = F(0.1), F(0.7), F(1e8)
+    true_f = a * 49 + b * 27 - c * 7 / 3
+    true_g = (2 * a * 7, 3 * b * 9, -c / 3)
+    err = abs(true_f - F(f)) + sum(abs(t - F(float(v))) * int(d) for t, v, d in zip(true_g, g, far))
+    slack = tangent_slack(ev, None, p, f, g)
+    assert err > 0
+    assert err <= F(slack) <= err * F(1.0 + 1e-12)
+    rhs, rhs_err = tangent_rhs(g, f, p)
+    dot = sum(F(float(v)) * int(q) for v, q in zip(g, p)) - F(f)
+    assert abs(dot - F(rhs)) <= F(rhs_err)

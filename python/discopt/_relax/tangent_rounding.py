@@ -23,7 +23,8 @@ Three bounds, cheapest first; a bound of the first two is used only while it is 
 (:data:`_NEGLIGIBLE_SHIFT`):
 
 1. for a polynomial body, an a priori bound (:func:`_poly_majorant`), a few float
-   operations per cut;
+   operations per cut, replaced at an integer point by the error itself in rational
+   arithmetic (:meth:`_RunningError.exact_error`), which is often zero there;
 2. for a scalar body, a running error analysis at ``p`` (:class:`_RunningError`), a few
    float operations per node of the body;
 3. ``g`` and its gradient enclosed at ``p`` by outward-rounded interval AD, the enclosure
@@ -44,6 +45,7 @@ with an unbounded nonlinear variable.
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from typing import Any, Optional
 
 import numpy as np
@@ -213,10 +215,16 @@ def tangent_rhs(grad: np.ndarray, func_val: float, x: np.ndarray) -> tuple[float
     """
     g = np.asarray(grad, dtype=np.float64).ravel()
     nz = np.flatnonzero(g)
-    prods = g[nz] * np.asarray(x, dtype=np.float64).ravel()[nz]
+    at = np.asarray(x, dtype=np.float64).ravel()[nz]
+    prods = g[nz] * at
     terms = prods.tolist()
     terms.append(-float(func_val))
     rhs = math.fsum(terms)
+    if nz.size <= _EXACT_MAX_NODES and math.isfinite(rhs) and np.array_equal(at, np.rint(at)):
+        # Often exact at an integer point: measure it (see ``TangentErrors.slack``).
+        true = sum((Fraction(a) * int(b) for a, b in zip(g[nz].tolist(), at.tolist())), Fraction(0))
+        off = abs(true - Fraction(float(func_val)) - Fraction(rhs))
+        return rhs, math.nextafter(float(off), math.inf) if off else 0.0
     return rhs, FLOAT_EPS * (float(np.abs(prods).sum()) + abs(rhs))
 
 
@@ -340,6 +348,9 @@ _MAX_REL = 1e-4
 #: order. The bound itself is ~1e-14 against a threshold of 1e-9, so this costs nothing.
 _RUNNING_SAFETY = 8.0
 
+#: Work cap of :meth:`_RunningError.exact_error`, under a millisecond of rationals.
+_EXACT_MAX_NODES = 256
+
 
 class _RunningError:
     """A posteriori error of a scalar body's value and slopes at one point (Higham,
@@ -424,6 +435,77 @@ class _RunningError:
         except (OverflowError, ValueError, ZeroDivisionError):
             return None
         return out if out is not None and math.isfinite(out) else None
+
+    def exact_error(
+        self, x: np.ndarray, dist: np.ndarray, func_val: float, grad: np.ndarray
+    ) -> Optional[float]:
+        """The error of ``func_val``/``grad`` themselves, in rational arithmetic:
+        ``|g(x) - func_val| + sum_j |dg/dx_j - grad_j| dist_j``, rounded up.
+
+        Zero where the evaluator did not round, which every a priori bound misses.
+        ``None`` for a non-polynomial body or one over :data:`_EXACT_MAX_NODES`.
+        """
+        if len(self._program) > _EXACT_MAX_NODES:
+            return None
+        vals: list[Fraction] = []
+        # Per node: the operands and the exact partial derivative in each.
+        parts: list[list[tuple[int, Fraction]]] = []
+        one = Fraction(1)
+        for node in self._program:
+            op = node[0]
+            if op == "c" or op == "x":
+                raw = node[1] if op == "c" else float(x[node[1]])
+                if not math.isfinite(raw):
+                    return None
+                vals.append(Fraction(raw))
+                parts.append([])
+            elif op == "neg":
+                vals.append(-vals[node[1]])
+                parts.append([(node[1], -one)])
+            elif op == "+":
+                vals.append(sum((vals[k] for k in node[1]), Fraction(0)))
+                parts.append([(k, one) for k in node[1]])
+            elif op == "-":
+                i, j = node[1]
+                vals.append(vals[i] - vals[j])
+                parts.append([(i, one), (j, -one)])
+            elif op == "*":
+                i, j = node[1]
+                vals.append(vals[i] * vals[j])
+                parts.append([(i, vals[j]), (j, vals[i])])
+            elif op == "/":
+                i, j = node[1]
+                if vals[j] == 0:
+                    return None
+                vals.append(vals[i] / vals[j])
+                parts.append([(i, 1 / vals[j]), (j, -vals[i] / vals[j] ** 2)])
+            elif op == "^" and node[2] in (0.0, 1.0, 2.0, 3.0, 4.0):
+                i, q = node[1], int(node[2])
+                vals.append(vals[i] ** q)
+                parts.append([(i, q * vals[i] ** (q - 1))] if q else [])
+            else:
+                return None
+        adjoint = [Fraction(0)] * len(vals)
+        adjoint[-1] = one
+        slope: dict[int, Fraction] = {}
+        for at in range(len(vals) - 1, -1, -1):
+            w = adjoint[at]
+            if not w:
+                continue
+            if self._program[at][0] == "x":
+                slot = self._program[at][1]
+                slope[slot] = slope.get(slot, Fraction(0)) + w
+            for k, partial in parts[at]:
+                adjoint[k] += w * partial
+        g = np.asarray(grad, dtype=np.float64).ravel()
+        if not (math.isfinite(func_val) and np.isfinite(g).all()):
+            return None
+        err = abs(vals[-1] - Fraction(func_val))
+        for j in set(slope) | set(np.flatnonzero(g).tolist()):
+            off = abs(slope.get(j, Fraction(0)) - Fraction(float(g[j])))
+            if off:
+                err += off * Fraction(float(dist[j]))
+        return math.nextafter(float(err), math.inf) if err else 0.0
 
     def _run(self, x: np.ndarray, dist: np.ndarray) -> Optional[float]:
         eps = FLOAT_EPS
@@ -587,6 +669,20 @@ class TangentErrors:
             except OverflowError:
                 a_priori = math.inf
             if a_priori <= negligible:
+                # At an integer point the evaluator often does not round at all, and a
+                # tangent that is exact must stay exact: at an optimum of 0 a master
+                # already uses the whole absolute gap on its own row tolerance.
+                at = self._x[cols]
+                if np.array_equal(at, np.rint(at)):
+                    run = self._state.running(row)
+                    sign = -1.0 if row is None and self._state.sources[2] else 1.0
+                    exact = (
+                        None
+                        if run is None
+                        else run.exact_error(self._x, self._dist, sign * func_val, sign * g)
+                    )
+                    if exact is not None:
+                        return exact
                 return a_priori
         run = self._state.running(row)
         if run is not None:
