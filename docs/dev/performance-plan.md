@@ -27213,7 +27213,7 @@ new thread" when the concurrent dive starts.
 | gastrans582_mild11 | 0 + 0 | 1 + 1 |
 | gastrans582_warm31_95 | 0 + 0 | 0 + 0 |
 | gastrans135 | 1 + 1 | 0 + 1 |
-| total | **5/14** | 8/14 |
+| total | **5/14** | 7/14 |
 
   With the dive declining (the old behaviour without `highspy`): 0/7 in one repetition. The
   points arrive at 25-30 s of the 30 on this machine in both columns, so a single cell is
@@ -27223,8 +27223,62 @@ new thread" when the concurrent dive starts.
   count identical on 47 of 47 compared (45 certified; one ran into the time limit and is
   also identical).
 
-### 201.4 What is left
+### 201.4 Pivot cost and drifted optima
 
-Without `highspy` the class is no longer lost, but the Rust engine is still behind HiGHS at
-30 s. The measured remainder is the per-pivot cost (0.53-0.56 ms against HiGHS's 0.10-0.11
-per iteration; the profiled phases account for about 0.22) and the numerically hard probes.
+**Where the time was.** On two captured presolved OBBT LPs (about 10,000 x 3,000), 80 costs
+each, the kept solver took 388 and 422 us per pivot. The BTRAN of the pivot row was solved
+twice per pivot (once to verify the pivot, once for the reduced costs), both it and the FTRAN
+ran dense, and the ratio test and update looped over all rows. The larger cost was elsewhere:
+5-6 of 80 solves left the kept path and took 6.2 and 6.5 s in total, against 3.1 and 3.8 s
+for all the others, because one in 80 ran to its 5 s limit. Nearly all of these had reached
+an optimum whose basic values had drifted past a bound, which the audit refuses; the ended
+basis was then thrown away for a cold solve.
+
+**Change.** A kept solver solves its pivot FTRAN and BTRAN hyper-sparse and the pivot row
+once. Every primal loop now visits only the entering column's nonzeros and leaves fixed
+columns out of the sweep, which is bit-identical. A drifted optimum still has optimal prices,
+so the dual simplex repairs it from the ended basis.
+
+| per 80 solves | mild11 before | after | HiGHS | warm31_95 before | after | HiGHS |
+|---|---|---|---|---|---|---|
+| us per kept pivot | 388 | 179-229 | | 422 | 158-218 | |
+| kept solves, s | 3.13 | 1.29-1.65 | | 3.82 | 1.59-2.20 | |
+| other solves, s | 6.22 | 0.82-0.98 | | 6.48 | 0.18-0.24 | |
+| total, s | 9.35 | 2.1-2.6 | 1.9-2.4 | 10.30 | 1.8-2.4 | 1.65-2.3 |
+
+(Ranges: the same run before and after a restart of the container.) So on these LPs the
+engine is within about 10% of HiGHS. One solve in 400 (four more cost sequences) still hits a
+5 s limit.
+
+**Disagreements.** 11 of those 400 differ from default-tolerance HiGHS. The build before this
+change disagrees on the same columns with the same objectives, apart from one limit case each.
+Against HiGHS at 1e-10 tolerances: the `unbounded` verdict and 6 objectives are the Rust
+engine's, and on 3 ill-conditioned LPs the Rust point (feasible to 3e-7) is slightly below
+both HiGHS values, up to 0.06, which only loosens an OBBT bound.
+
+**Whole solves** (`Model.solve`, 30 s, two repetitions, points re-verified; the first
+repetition started while an earlier job's load was draining):
+
+| instance | Rust, no `highspy` | HiGHS installed |
+|---|---|---|
+| gastrans582_warm15 | 2/2 | 2/2 |
+| gastrans582_cold13_95 | 0/2 | 1/2 |
+| gastrans582_warm15_95 | 0/2 | 2/2 |
+| gastrans582_cool12 | 2/2 | 0/2 |
+| gastrans582_mild11 | 2/2 | 2/2 |
+| gastrans582_warm31_95 | 0/2 | 1/2 |
+| total | **6/12** (3/12 in 201.3) | 8/12 (6/12 in 201.3) |
+
+gastrans135 is left out: it was 0/4 in both columns, and the build of 201.3, which had found
+it 2/2, found it 0/3 when re-run beside this one after the restart. Its cells in 201.3 depend
+on the machine's state and support no claim about either engine.
+
+Neutrality panel of 201.3 repeated on this build: 47 of 47 identical.
+
+### 201.5 What is left
+
+Without `highspy` the class is no longer lost, and the LPs now cost about what HiGHS's do. The
+Rust engine is still two points behind in 12 solves, which is within what two repetitions of
+the same arm vary by (HiGHS: 6, then 8). HiGHS stays the default where installed until a
+larger panel separates them. The exact Farkas basis solve still ignores deadlines for every
+other caller.

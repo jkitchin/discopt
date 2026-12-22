@@ -162,8 +162,8 @@ def lp_engine() -> str:
     LP presolve HiGHS's round had; and a parent basis made singular by the child's
     envelope coefficients sent the node LP to the two-phase cold primal, which ran to
     the 2 s cap (now the cold dual, under 0.2 s). HiGHS stays the default where it is
-    installed: over 14 solves of the gastrans class at 30 s it found 8 points and the
-    Rust engine 5. A panel with the Rust engine level or ahead would change that
+    installed: over 12 solves of the gastrans582 class at 30 s it found 8 points and the
+    Rust engine 6. A panel with the Rust engine level or ahead would change that
     (``performance-plan.md`` section 201).
     """
     from discopt._optional_highs import highs_available
