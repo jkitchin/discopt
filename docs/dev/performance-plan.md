@@ -29045,6 +29045,9 @@ assignment is enumerated.
   `graphpart`, which solve on the HiGHS MILP route instead. At 30 s `netmod_dol1`'s bound is -0.695
   against -0.833 (optimum -0.560). `netmod_dol2` already carries this fixing in its own rows.
 - *Cost.* At most 1.1 s, on models of about 2,000 columns; 0.13 s on `netmod_kar1`.
+  The search stops after 1,000,000 terms read (2 to 3 s), not on a clock (#912); the most any of
+  these models takes is 370,020 (`netmod_dol1`). The panel ran with a 2 s clock instead, which
+  never fired; the box is identical on all 101 models.
 
 A first run of the panel was discarded: `solve_lp_nlp_bb` had lost its absolute-gap wrapper to a
 slip in this change. mypy showed it and no test did; `test_2730_oa_abs_gap.py` now does.

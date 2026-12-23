@@ -48,12 +48,13 @@ from __future__ import annotations
 import collections
 import math
 import os
-import time
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Optional, Sequence
 
 import numpy as np
+
+from discopt._work_budget import WorkBudget
 
 #: Probe counters (CLAUDE.md section 6).
 BLOCK_SYMMETRY_STATS: "collections.Counter[str]" = collections.Counter()
@@ -62,9 +63,11 @@ BLOCK_SYMMETRY_STATS: "collections.Counter[str]" = collections.Counter()
 _INF = 1e19
 #: Largest model the pass looks at (columns plus monomials over all rows).
 _MAX_SIZE = 200_000
-#: Seconds of the whole pass, and the share of the solve's remaining time.
-_MAX_SECONDS = 2.0
-_MAX_SHARE = 0.05
+#: Work kind: one term of a row or of the objective read by colour refinement.
+TERM = "term"
+#: Terms the search for automorphisms may read, 2 to 3 s. The most any of 29 MINLPLib models
+#: with packing rows took is 370,020 (``netmod_dol1``, 0.9 s).
+_MAX_TERMS = 1_000_000
 
 _Terms = dict[tuple[int, ...], Fraction]
 
@@ -112,7 +115,7 @@ class BlockSymmetry:
     n_dominated: int = 0
 
 
-class _OutOfTime(Exception):
+class _OutOfBudget(Exception):
     pass
 
 
@@ -202,9 +205,9 @@ class _Refiner:
     signatures, across calls too.
     """
 
-    def __init__(self, m: PolyModel, deadline: float):
+    def __init__(self, m: PolyModel, budget: WorkBudget):
         self._m = m
-        self._deadline = deadline
+        self._budget = budget
         self._ids: dict[Any, int] = {}
         assert m.objective is not None
         self._rows = [("min", m.objective), *m.rows]
@@ -214,6 +217,8 @@ class _Refiner:
                 cid = self._id(c)
                 for f in range(len(key)):
                     self._occurs[key[f]].append((i, cid, key[:f] + key[f + 1 :]))
+        #: Terms one sweep of :meth:`refine` reads.
+        self._sweep = m.n + sum(len(o) for o in self._occurs)
         self.base = self.refine(
             [
                 self._id(("pin", j) if m.pinned[j] else (m.lb[j], m.ub[j], bool(m.integer[j])))
@@ -227,8 +232,9 @@ class _Refiner:
     def refine(self, col: list[int]) -> list[int]:
         cells = len(set(col))
         while True:
-            if time.perf_counter() > self._deadline:
-                raise _OutOfTime
+            if self._budget.exhausted():
+                raise _OutOfBudget
+            self._budget.charge(TERM, self._sweep)
             row = [
                 self._id(
                     (
@@ -311,19 +317,23 @@ def _packing_rows(m: PolyModel) -> list[list[int]]:
     return out
 
 
-def _find_groups(m: PolyModel, deadline: float) -> tuple[list[list[list[int]]], list[list[int]]]:
+def _find_groups(m: PolyModel, budget: WorkBudget) -> tuple[list[list[list[int]]], list[list[int]]]:
     """Groups of interchangeable blocks (:attr:`BlockSymmetry.groups`) and the
     automorphisms that show it."""
     packing = _packing_rows(m)
     if not packing:
         return [], []
     BLOCK_SYMMETRY_STATS["with_packing_rows"] += 1
-    refiner = _Refiner(m, deadline)
+    groups: list[list[list[int]]] = []
+    used: list[list[int]] = []
+    try:
+        refiner = _Refiner(m, budget)
+    except _OutOfBudget:
+        BLOCK_SYMMETRY_STATS["out_of_budget"] += 1
+        return groups, used
     weight = [len(o) for o in refiner._occurs]
     # The fixings bind most on the items that take part in most rows.
     packing.sort(key=lambda r: -max(weight[j] for j in r))
-    groups: list[list[list[int]]] = []
-    used: list[list[int]] = []
     seen: set[int] = set()
     taken: set[int] = set()
     try:
@@ -365,9 +375,9 @@ def _find_groups(m: PolyModel, deadline: float) -> tuple[list[list[list[int]]], 
                 moved = {j for j in range(m.n) if p[j] != j}
                 taken |= moved
                 seen |= moved
-    except _OutOfTime:
+    except _OutOfBudget:
         # Every group already in the list is complete.
-        BLOCK_SYMMETRY_STATS["out_of_time"] += 1
+        BLOCK_SYMMETRY_STATS["out_of_budget"] += 1
     return groups, used
 
 
@@ -478,17 +488,20 @@ def _dominated_bounds(m: PolyModel) -> tuple[np.ndarray, np.ndarray, int]:
     return lb + 0.0, ub + 0.0, moved
 
 
-def break_block_symmetry(m: PolyModel, time_limit: float) -> Optional[BlockSymmetry]:
-    """The box of ``m`` with its block symmetries broken, or ``None``: nothing found."""
+def break_block_symmetry(m: PolyModel, deadline: Optional[float] = None) -> Optional[BlockSymmetry]:
+    """The box of ``m`` with its block symmetries broken, or ``None``: nothing found.
+
+    The search stops on a count of terms read, so what it finds does not depend on the speed
+    of the machine (#912). ``deadline`` (``time.perf_counter``) is the caller's own limit.
+    """
     if m.objective is None:
         return None
     BLOCK_SYMMETRY_STATS["calls"] += 1
-    deadline = time.perf_counter() + min(_MAX_SECONDS, _MAX_SHARE * max(time_limit, 0.0))
     if not _packing_rows(m):
         return None
     lb, ub, moved = _dominated_bounds(m)
     tight = PolyModel(m.n, m.objective, m.rows, lb, ub, m.integer, m.pinned)
-    groups, used = _find_groups(tight, deadline)
+    groups, used = _find_groups(tight, WorkBudget({TERM: _MAX_TERMS}, deadline=deadline))
     if not groups:
         return None
     out = BlockSymmetry(lb=lb, ub=ub.copy(), groups=groups, automorphisms=used, n_dominated=moved)

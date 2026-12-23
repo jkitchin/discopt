@@ -8187,7 +8187,7 @@ def _resolve_lp_nlp_bb_backend(milp_solver: str, *, shot_profile: bool) -> str:
     )
 
 
-def _break_block_symmetry(decomp: _DecomposedProblem, time_limit: float) -> int:
+def _break_block_symmetry(decomp: _DecomposedProblem, deadline: float) -> int:
     """Shrink ``decomp``'s box by the model's verified block symmetry
     (:mod:`discopt._relax.block_symmetry`); returns the number of binaries fixed.
 
@@ -8207,7 +8207,7 @@ def _break_block_symmetry(decomp: _DecomposedProblem, time_limit: float) -> int:
     source = poly_model(
         decomp.evaluator, decomp.lb, decomp.ub, decomp.int_indices, decomp.constraint_senses
     )
-    found = None if source is None else break_block_symmetry(source, time_limit)
+    found = None if source is None else break_block_symmetry(source, deadline)
     if found is None:
         return 0
     decomp.lb, decomp.ub = found.lb, found.ub
@@ -8336,7 +8336,7 @@ def solve_lp_nlp_bb(
     empty = _empty_box_verdict(decomp, t_start)
     if empty is not None:
         return empty
-    _break_block_symmetry(decomp, _remaining_wall(t_start, time_limit))
+    _break_block_symmetry(decomp, t_start + time_limit)
     integer_binary_expansion = _build_integer_binary_expansion(
         decomp,
         enabled=bool(integer_to_binary and add_no_good_cuts),

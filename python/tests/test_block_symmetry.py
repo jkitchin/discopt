@@ -1,11 +1,13 @@
 """Interchangeable blocks on the LP/NLP outer-approximation route (netmod_kar1, #2838)."""
 
 import itertools
+import time
 
 import discopt._relax.block_symmetry as B
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from discopt._work_budget import WorkBudget
 from discopt.solvers import oa
 
 # A 6-node graph whose best 3-clustering is not unique up to relabelling only.
@@ -69,7 +71,7 @@ def _partition(labels):
 @pytest.mark.parametrize("free_edges", [False, True])
 def test_every_solution_keeps_a_copy(free_edges):
     _, p = _poly(_cluster_model(free_edges=free_edges))
-    found = B.break_block_symmetry(p, 60.0)
+    found = B.break_block_symmetry(p)
     assert found is not None and found.n_fixed == K * (K - 1) // 2
     assert all(B._is_automorphism(p, q) for q in found.automorphisms) or free_edges
     every = {_partition(t) for t in itertools.product(range(K), repeat=N)}
@@ -82,8 +84,8 @@ def test_every_solution_keeps_a_copy(free_edges):
 def test_free_bounds_that_do_not_matter_hide_the_symmetry():
     """netmod_kar1's shape: some edge columns are free, their siblings are ``>= 0``."""
     _, p = _poly(_cluster_model(free_edges=True))
-    assert B._find_groups(p, float("inf"))[0] == []
-    found = B.break_block_symmetry(p, 60.0)
+    assert B._find_groups(p, WorkBudget())[0] == []
+    found = B.break_block_symmetry(p)
     assert found is not None and found.n_dominated == sum(
         (i + k) % 3 == 0 for i in range(len(EDGES)) for k in range(K)
     )
@@ -127,7 +129,7 @@ def test_near_misses_find_nothing_wrong(cost):
     """One changed coefficient: whatever is still found maps the model onto itself."""
     m = _cluster_model(cost=cost)
     _, p = _poly(m)
-    found = B.break_block_symmetry(p, 60.0)
+    found = B.break_block_symmetry(p)
     values = {}
     for t in itertools.product(range(K), repeat=N):
         x = np.eye(K)[list(t)]
@@ -153,7 +155,7 @@ def test_columns_of_an_unread_row_are_pinned():
     m.subject_to(dm.exp(x[0, 0]) + dm.exp(x[1, 0]) <= 9)
     _, p = _poly(m)
     assert p.pinned.sum() == 2
-    found = B.break_block_symmetry(p, 60.0)
+    found = B.break_block_symmetry(p)
     assert found is not None and found.n_fixed == 1  # clusters 1 and 2
     assert found.ub[0] == found.ub[K] == 1.0
 
@@ -189,3 +191,31 @@ def test_flag_is_strict(monkeypatch):
     monkeypatch.setenv("DISCOPT_OA_BLOCK_SYMMETRY", "maybe")
     with pytest.raises(ValueError, match="DISCOPT_OA_BLOCK_SYMMETRY"):
         B.block_symmetry_enabled()
+
+
+@pytest.mark.parametrize("stop", ["work", "deadline"])
+def test_a_search_cut_at_once_finds_nothing_and_does_not_raise(monkeypatch, stop):
+    """The budget can end inside the first refinement, before any group exists."""
+    if stop == "work":
+        monkeypatch.setattr(B, "_MAX_TERMS", 1)
+    d = oa._decompose_model(_cluster_model(), classify_convexity=False)
+    deadline = time.perf_counter() + (60.0 if stop == "work" else -1.0)
+    before = B.BLOCK_SYMMETRY_STATS["out_of_budget"]
+    assert oa._break_block_symmetry(d, deadline) == 0
+    assert B.BLOCK_SYMMETRY_STATS["out_of_budget"] == before + 1
+
+
+def test_the_search_is_decided_by_work_not_by_the_clock(monkeypatch):
+    """#912: a clock may end the solve, not choose how much symmetry is broken."""
+    budgets = []
+
+    def spy(*args, **kwargs):
+        budgets.append(WorkBudget(*args, **kwargs))
+        return budgets[-1]
+
+    monkeypatch.setattr(B, "WorkBudget", spy)
+    d = oa._decompose_model(_cluster_model(), classify_convexity=False)
+    assert oa._break_block_symmetry(d, time.perf_counter() + 60.0) > 0
+    (budget,) = budgets
+    assert budget.limits == {B.TERM: B._MAX_TERMS}
+    assert budget.spent(B.TERM) > 0 and budget.deterministic
