@@ -66,11 +66,15 @@ def test_native_kernel_certifies_the_published_pair(monkeypatch, scale_free, pre
     # separable squares become two forms and the kernel certifies in 1137 nodes
     # instead of 1161, again without accepting an LP point (0 pricing calls vs 1),
     # so the witness arm pins it off too (performance-plan.md section 176).
+    #
+    # #2826: so does the spatial pseudocost weight 0.9 (1 before); the witness arm keeps 1
+    # (performance-plan.md section 215).
     monkeypatch.setenv("DISCOPT_SCALE_FREE_BRANCHING", scale_free)
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", presolve)
     if scale_free == "0" and presolve == "0":
         monkeypatch.setenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", "0")
         monkeypatch.setenv("DISCOPT_KERNEL_CONVEX_CUT_SPLIT", "0")
+        monkeypatch.setenv("DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT", "1")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = _lsq().solve(time_limit=60)

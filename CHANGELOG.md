@@ -53,6 +53,11 @@ The release procedure that produces these entries is documented in
 - **A pandas object on the left works.** `series * x` and `series >= x` build the same
   expression as with `x` first. `df @ x` cannot be supported from discopt's side; its error now
   says to use `df.to_numpy()`.
+- **Large models no longer run past `time_limit` in the geometric-programming check (#2846).**
+  The check searched the whole variable list once per variable use. `dtoc5` (99,999 variables),
+  still running 60 s past a 30 s limit before, now returns in 31 s. Also fixed: declaring new
+  variables on a model after a solve could make later solves look a variable up at the wrong
+  position.
 - **`incumbent_callback` rejects a point on any false value.** Only Python's own `False` did, so
   a callback returning a numpy comparison (`numpy.False_`) accepted every point and `solve()`
   certified a wrong optimum. `None` still accepts. A callback that returned `0` to accept a
@@ -189,6 +194,14 @@ The release procedure that produces these entries is documented in
   counterparts over ellipsoids benefit too, including one with a zero covariance.
 - **Two crashes.** `solve` raised `ValueError` on many unconstrained convex MIQPs with free
   variables, and `compute_iis` could raise "HiGHS rejected the master model".
+- **The native spatial kernel certified a false optimum when bound propagation discarded
+  a feasible point (#2826).** Propagation deduced from the exact rows, and from learned
+  dual-proof rows built on exact right-hand sides, while the solver accepts points that
+  hold a row to about 1e-8. A cut of that size grew over later steps until a box was
+  called empty, and its node was closed at the incumbent's value. MINLPLib `maxmineig2`
+  with primal heuristics off returned `optimal` at 0.5900715 (optimum 0.3955069) in 1 of
+  24 runs. Every row and term is now relaxed by that tolerance before anything is deduced
+  from it. `DISCOPT_KERNEL_PROPAGATION_ROBUST=0` restores the exact deductions.
 - **`solve()` no longer hangs on an integer variable with no bound.** The nonlinear dive took the
   `1e20` "no bound" value for a real bound, halved down to where `m + 1 == m`, and never
   returned; `time_limit` could not stop it. `compute_iis()`, which drops bounds, hit it on small
@@ -539,6 +552,10 @@ The release procedure that produces these entries is documented in
   one core) it certifies 74 of 80 solves, 70 before; edgecross10-050 goes from 1 to 4 of 4.
   `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS=0` restores the old choice. HiGHS, the default engine
   for pure MILPs, is unaffected.
+- **Spatial branching in the native kernel weighs the violation above the pseudocost
+  (#2826).** At equal weight a column 1e-3 wide could win the split again and again while
+  the most violated column stayed wide, which stalled the bound on circle-packing models.
+  `DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` sets the weight (0.9; 1 is the old rule).
 - **A parameter whose value is infinite or NaN is refused at `solve()`.** Setting a parameter
   to `inf` to switch off a row such as `x <= p` now raises a `ValueError` naming the parameter
   and the row; it used to crash, run out the time limit or return an uncertified point. Write

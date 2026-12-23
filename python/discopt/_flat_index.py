@@ -37,6 +37,34 @@ if TYPE_CHECKING:
     from discopt.modeling.core import Expression, Model
 
 
+def declared_var_offset(model: Model, target: Variable) -> int | None:
+    """Flat start index of ``target`` in ``model``, or ``None`` if it has no such variable.
+
+    :meth:`Model._flat_var_offset` trusts ``target._index``, so it answers for *any*
+    variable, including one ``model`` does not hold. This is the checked form, for a
+    recogniser that must refuse what it cannot place. A variable of another copy of
+    the model is matched by name.
+
+    Constant time when ``target``, or a variable of the same name, sits at
+    ``target._index``: every variable of the model and every variable of a clone. The
+    list is scanned only for a name found elsewhere or not at all. GP recognition
+    asks once per variable leaf, and scanning each time made it quadratic: ``dtoc5``
+    (99,999 variables) spent over 60 s there past its time limit (#2846).
+    """
+    variables = model._variables
+    idx = target._index
+    if 0 <= idx < len(variables):
+        at = variables[idx]
+        if at is target or at.name == target.name:
+            return model._flat_var_offset(target)
+    offset = 0
+    for v in variables:
+        if v.name == target.name:
+            return offset
+        offset += v.size
+    return None
+
+
 def normalize_axis_index(i: Any, dim: int) -> int | None:
     """Return ``i`` normalized into ``[0, dim)``, or ``None`` if it is not a valid index.
 

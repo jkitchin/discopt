@@ -605,7 +605,9 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt.gp", "classify_gp", "residual", ""),
     # #2589: FBBT under its sweep budget, after the same one-pass recogniser walk
     # ``classify_gp`` makes (reached only on a GP-shaped model with some lb <= 0;
-    # 5 ms at most over 239 MINLPLib/in-repo models).
+    # 5 ms at most over 239 MINLPLib/in-repo models). #2846: no deadline check on
+    # either walk. It is linear in the DAG (dtoc5, 99,999 variables: 1 s), and a clock
+    # would make the choice of the GP route depend on machine speed.
     ("discopt.gp", "implied_positive_gp", "bounded", "_IMPLIED_GP_FBBT_SWEEPS"),
     ("discopt.gp", "classify_gp_minlp", "residual", ""),
     ("discopt.solvers._root_presolve", "tighten_bigm_coefficients", "residual", ""),
