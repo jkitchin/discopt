@@ -48395,9 +48395,13 @@ def _lp_engine() -> str:
     master per #2237's panel; the node LP is the Rust engine by design).
 
     * ``auto`` -- the in-house Rust engine, with HiGHS as an automatic fallback
-      whenever the Rust route returns ``error`` and ``highspy`` is importable. The
-      fallback is taken only from ``error``, never from a certified or uncertified
-      search outcome, so it cannot replace an answer the Rust engine gave. A solve that
+      whenever the Rust route gives no answer and ``highspy`` is importable. "No
+      answer" is ``error``, or ``unknown`` (the Rust MILP engine stopped before its
+      budget, unresolved): :data:`_ENGINE_FALLBACK_STATUSES`. The fallback is never
+      taken from a certified or uncertified search outcome (``optimal``,
+      ``infeasible``, ``feasible``, a limit), so it cannot replace an answer the Rust
+      engine gave. The heuristic sub-MIPs (undercover, the nonconvex pump's
+      projection) and the graph separator fall back on ``error`` only. A solve that
       passes ``highs_options`` asks for HiGHS, so under ``auto`` its pure LP / MILP
       takes the HiGHS route (and a HiGHS error is reported, not retried).
     * ``highs`` -- HiGHS only, no fallback (needs ``highspy``): the opt-in.
@@ -48433,7 +48437,7 @@ def _engine_default() -> str:
 
 
 def _lp_engine_falls_back(*seam_vars: str) -> bool:
-    """Whether a Rust ``error`` on a seam is retried on HiGHS: only under
+    """Whether a Rust no-answer on a seam may be retried on HiGHS: only under
     ``DISCOPT_LP_ENGINE=auto`` with none of that seam's own variables set and
     ``highspy`` importable. An explicit ``rust`` or ``highs`` anywhere means "that
     engine, and tell me when it fails"."""
@@ -48495,11 +48499,11 @@ def _lp_milp_backend() -> str:
 
     Issue #1229; the contract is ``docs/dev/lp-milp-highs-routing-plan.md`` §3.
     ``DISCOPT_LP_MILP_BACKEND`` (``rust`` or ``highs``) selects the engine when set.
-    Unset, :func:`_lp_engine` decides: the Rust engine, with HiGHS as a fallback on
-    ``error`` (#2868; the panels are recorded in :func:`_lp_engine`), except that a
-    solve passing ``highs_options`` under ``auto`` takes HiGHS. Re-read each call; any
-    other value is refused loudly, so a typo cannot run the other engine and be
-    reported as a measurement of it.
+    Unset, :func:`_lp_engine` decides: the Rust engine, with HiGHS as a fallback when
+    it gives no answer, ``error`` or ``unknown`` (#2868; the panels are recorded in
+    :func:`_lp_engine`), except that a solve passing ``highs_options`` under ``auto``
+    takes HiGHS. Re-read each call; any other value is refused loudly, so a typo cannot
+    run the other engine and be reported as a measurement of it.
     """
     val = _env_selector("DISCOPT_LP_MILP_BACKEND")
     if val is None:
@@ -48569,7 +48573,8 @@ def _solve_lp_default_engine(
     route_suffix: str = "",
 ) -> SolveResult:
     """Solve a pure LP with the default engine (:func:`_lp_backend`), falling back to
-    HiGHS on a Rust ``error`` under ``DISCOPT_LP_ENGINE=auto``.
+    HiGHS when the Rust engine gives no answer (``error`` or ``unknown``,
+    :data:`_ENGINE_FALLBACK_STATUSES`) under ``DISCOPT_LP_ENGINE=auto``.
 
     The one LP dispatch shared by ``_solve_impl``, AMP's pure-LP shortcut and MIP-NLP's
     integer-free shortcut, so all three take the same engine and the same fallback.
