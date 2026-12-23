@@ -29,6 +29,7 @@ from discopt.solvers import (
     pending_option_refusal,
     record_option_refusal,
 )
+from discopt.solvers import _nlp_stall_stop as _stall
 from discopt.solvers._nlp_feasible_stop import OPTION as _FEASIBLE_STOP_OPTION
 from discopt.solvers._nlp_feasible_stop import FeasibleStopCallbacks
 from discopt.solvers._nlp_hard_stop import (
@@ -585,6 +586,9 @@ def solve_nlp(
         cu = np.empty(0, dtype=np.float64)
 
     callbacks: Any = _IpoptCallbacks(evaluator)
+    # A primal heuristic or a nonconvex node armed the stall stop (``_nlp_stall_stop``).
+    if m > 0 and _stall.armed():
+        callbacks = _stall.StallStopCallbacks(callbacks, cl, cu)
     # #2143: a primal heuristic armed the solve's deadline as a hard stop
     # (``_nlp_hard_stop``). Past it, start nothing; before it, end the solve from
     # the per-iteration hook once it passes. Unarmed: unchanged.

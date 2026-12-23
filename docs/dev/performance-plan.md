@@ -29236,3 +29236,35 @@ balancing, 11 items in 5 bins: 3.8 s written out; unsolved at 20 s in array form
 now; 10 in 4: 14.4 s to 1.7 s. *Soundness:* on 16,060 random models with 15 kinds of array row,
 95,645 expanded rows equal the evaluator's values. 366 array-form assignment models (reduced
 box used on 292) agree with enumeration.
+
+## 221. Local NLPs that circle an infeasible kink (2026-12-23)
+
+**Where the time went.** Three continuous variables, one row with `sqrt` and `abs`, infeasible
+by 0.034: 35.5 s and 3 nodes at `time_limit=45`, 34.6 s of it in 30 local NLPs. One node NLP ran
+3,000 iterations (12.5 s) with its row violation unchanged, and 16 failing starts of the
+continuous multistart took 8 s before the second node was opened.
+
+**Stall stop** (`DISCOPT_NLP_STALL_STOP`, default ON). An NLP ends when its best row violation is
+above 1e-6 and has not fallen by 1% in 300 iterations. Chosen by replay over traced NLPs of 50
+in-repo `.nl` models and 79 small random ones, 1,237 of which converged: a window of 300 stops
+none of them, 200 stops 1, 100 stops 4. It is armed in primal heuristics and on nonconvex nodes
+only, since on a convex node "infeasible" is a proof (C-47).
+
+**Deferred multistart** (`DISCOPT_MULTISTART_DEFER`, default ON). When the root ends with no
+feasible point, two rounds of nodes run before the continuous multistart.
+
+**Result.** The model above: 35.5 -> 9.0 s. With the stall stop alone: 15.5 to 16.7 s.
+
+*Panel*, both flags ON against both OFF, interleaved, 3 or 4 solves at a time on 4 cores (so walls
+are rough):
+
+| models | limit | certified OFF / ON | points OFF / ON | wall OFF / ON | wrong |
+|---|---|---|---|---|---|
+| 44 random, near-infeasible row with kinks | 12 s | 42 / 42 | 24 / 24 | 118.5 / 100.8 s | 0 |
+| 70 random, continuous, 2 to 5 tight equalities | 6 s | 69 / 69 | 70 / 70 | 138.3 / 138.0 s | 0 |
+| 74 in-repo `.nl` | 8 s | 55 / 55 | 68 / 68 | 213.6 / 215.4 s | 0 |
+
+In the last row one shard lost a point and another gained one; the loss did not recur when its
+shard was repeated (15 / 15), so it is timing. The stall stop fires on 8 of the 74, none certified in either arm; the deferral reaches `launch`
+alone. `heatexch_gen1` ends at 210,308 with the stall stop (6 of 7 runs) against 154,896 to
+218,424 without it (7 runs, 200,085 in 4 of them). The corpus shows no harm and no gain; the gain is on small infeasible models.

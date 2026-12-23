@@ -9705,6 +9705,28 @@ def _generate_starting_points(node_lb, node_ub, n_random=2):
     return points
 
 
+#: Tree rounds that run before the continuous multistart when no point is held.
+_MULTISTART_DEFER_ROUNDS = 2
+
+
+def _multistart_iteration(has_incumbent: bool) -> int:
+    """The tree round at which the continuous multistart runs: 0, or
+    :data:`_MULTISTART_DEFER_ROUNDS` when the root ended without a feasible point.
+
+    ``DISCOPT_MULTISTART_DEFER`` (default ON, ``=0`` always runs it at the root). The
+    heuristics before it all failed on such a model, which is the usual sign of an
+    infeasible one, and there every start fails as well: on a three-variable model with
+    ``sqrt`` and ``abs`` 16 starts took 8 s, and the two nodes after them proved
+    infeasibility. Order of work only: the multistart still runs if the tree is open,
+    and no bound rests on it.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    if has_incumbent or not _env_flag("DISCOPT_MULTISTART_DEFER", default=True):
+        return 0
+    return _MULTISTART_DEFER_ROUNDS
+
+
 def _solve_root_node_multistart(
     evaluator,
     node_lb,
@@ -9717,6 +9739,7 @@ def _solve_root_node_multistart(
     deadline=None,
     observe_cost=None,
     initial_point=None,
+    model_convex=False,
 ):
     """Solve root NLP relaxation from multiple starting points.
 
@@ -9740,6 +9763,9 @@ def _solve_root_node_multistart(
     starts reached 27,101 at best in 120 s, where a local solve from that start
     reaches 19.87 in 0.8 s. A point of the wrong length (a reform appended
     columns the start does not cover) is skipped, not padded.
+
+    ``model_convex`` says only that the model is proven convex, for callers that do
+    not pass ``convex`` (which also cuts the starts): the stall stop is then off.
     """
     starting_points = _generate_starting_points(node_lb, node_ub, n_random=n_random)
     if initial_point is not None and np.size(initial_point) == np.size(node_lb):
@@ -9805,6 +9831,7 @@ def _solve_root_node_multistart(
             options,
             nlp_solver=nlp_solver,
             failed_starts=_failed_starts,
+            stall_stop=not (convex or model_convex),
         )
         _start_wall = time.perf_counter() - _t_start_nlp
         _max_start_wall = max(_max_start_wall, _start_wall)
@@ -19472,13 +19499,14 @@ def _heur_first_after_pre(
     # #2491: the heuristics' completion NLPs stop at their first row-feasible
     # iterate here (``solvers._nlp_feasible_stop``); the shared start above did not.
     from discopt.solvers._nlp_feasible_stop import first_point_phase
+    from discopt.solvers._nlp_stall_stop import stop_when_stalled
 
     ctx = _HeurFirstPass(start=start, src=src, uc_lp_tried=uc_lp_tried, late=late)
     # The pre-start heuristics stopped on time head the second pass, in the order
     # they ran (dict order).
     starved: dict[str, float] = dict(pre_starved)
     cut: set[str] = set()
-    with first_point_phase():
+    with first_point_phase(), stop_when_stalled():
         out = _heur_first_schedule_run(
             model, budget, t0, deadline, backend, ctx, after_start, schedule, starved, cut=cut
         )
@@ -28282,6 +28310,7 @@ def solve_model(
 
     # --- Feasibility pump at root ---
     # Try to find an integer-feasible incumbent before B&B starts.
+    _cms_iteration = -1  # set at the root (:func:`_multistart_iteration`)
     _fp_ran = False
     _gdp_cfg_ran = False  # #1760: the root disjunct-configuration constructor runs once
     # #2143: the root warm-start sub-NLP has been posed (it runs at most once).
@@ -29950,6 +29979,7 @@ def solve_model(
                         deadline=_deadline,
                         observe_cost=_observe_heur_nlp,
                         initial_point=initial_point,
+                        model_convex=_model_is_convex,
                     )
                 elif iteration > 0 and _node_nlp_due and not _hess_gate_blocks:
                     if _gate_node_nlp:
@@ -31153,6 +31183,7 @@ def solve_model(
                                 _relax_opts,
                                 nlp_solver,
                                 n_random=0,
+                                model_convex=_model_is_convex,
                                 # #1153: the SEED is the expensive half of this stage
                                 # (3.27 s of the measured 6.4 s). Leaving it on the
                                 # global deadline is what made the first attempt
@@ -31364,76 +31395,81 @@ def solve_model(
                 except Exception as e:
                     logger.debug("Consensus multistart failed: %s", e)
 
-            # --- Continuous stratified multistart (issue #188) ---
-            # Pure-continuous nonconvex models are the one class the heuristic
-            # suite above leaves bare: with no integers to round/flip/dive on,
-            # pump, ILS and diving all no-op, the root multistart NLP is skipped
-            # on this (McCormick-LP) path, and the strided node NLP warm-starts
-            # from the parent point — so the incumbent stays locked in whatever
-            # basin the first LP-vertex-seeded local solve lands in
-            # (kall_congruentcircles_c51: 1.5371 two-row packing vs the 1.0730
-            # global row basin, reached by 3/32 stratified starts on every seed
-            # tried). Run one budgeted stratified multistart at the root.
-            # Sound (heuristic-policy regime, CLAUDE.md §5): a primal finder
-            # only — the point is constraint-re-verified here and
-            # ``inject_incumbent`` enforces strict improvement, so the dual
-            # bound and certificate math are untouched.
-            if (
-                _tuning().continuous_multistart
-                and _mc_lp_relaxer is not None
-                and not _model_is_convex
-                and not _lns_has_integers
-                and not _root_optimum_proven()
-                and _root_heur_nlp_entry_ok(evaluator)
-            ):
-                try:
-                    from discopt._relax.primal_heuristics import (
-                        continuous_multistart,
-                        multistart_exhausted_stop,
-                    )
+            _cms_iteration = _multistart_iteration(tree.incumbent() is not None)
 
-                    _cms_inc = tree.incumbent()
-                    _cms_inc_obj = (
-                        float(_cms_inc[1])
-                        if _cms_inc is not None and _cms_inc[1] < _SENTINEL_THRESHOLD
-                        else None
-                    )
-                    _t_cms = time.perf_counter()
-                    _cms = continuous_multistart(
-                        model,
-                        n_starts=int(min(64, max(32, 2 * int(np.size(lb))))),
-                        backend=_resolve_heuristic_backend(nlp_solver),
-                        evaluator=evaluator,
-                        # Absolute deadline: not the duration-valued
-                        # _role2_horizon (#2091).
-                        deadline=min(
-                            _deadline,
-                            _role2_deadline_inf(
-                                time.perf_counter() + max(2.0, min(15.0, 0.2 * float(time_limit)))
-                            ),
+        # --- Continuous stratified multistart (issue #188) ---
+        # Pure-continuous nonconvex models are the one class the heuristic
+        # suite above leaves bare: with no integers to round/flip/dive on,
+        # pump, ILS and diving all no-op, the root multistart NLP is skipped
+        # on this (McCormick-LP) path, and the strided node NLP warm-starts
+        # from the parent point — so the incumbent stays locked in whatever
+        # basin the first LP-vertex-seeded local solve lands in
+        # (kall_congruentcircles_c51: 1.5371 two-row packing vs the 1.0730
+        # global row basin, reached by 3/32 stratified starts on every seed
+        # tried). Run one budgeted stratified multistart, at the root when a point is
+        # already held and two rounds of nodes later when none is
+        # (:func:`_multistart_iteration`).
+        # Sound (heuristic-policy regime, CLAUDE.md §5): a primal finder
+        # only — the point is constraint-re-verified here and
+        # ``inject_incumbent`` enforces strict improvement, so the dual
+        # bound and certificate math are untouched.
+        if (
+            iteration == _cms_iteration
+            and _tuning().continuous_multistart
+            and _mc_lp_relaxer is not None
+            and not _model_is_convex
+            and not _lns_has_integers
+            and not _root_optimum_proven()
+            and _root_heur_nlp_entry_ok(evaluator)
+        ):
+            try:
+                from discopt._relax.primal_heuristics import (
+                    continuous_multistart,
+                    multistart_exhausted_stop,
+                )
+
+                _cms_inc = tree.incumbent()
+                _cms_inc_obj = (
+                    float(_cms_inc[1])
+                    if _cms_inc is not None and _cms_inc[1] < _SENTINEL_THRESHOLD
+                    else None
+                )
+                _t_cms = time.perf_counter()
+                _cms = continuous_multistart(
+                    model,
+                    n_starts=int(min(64, max(32, 2 * int(np.size(lb))))),
+                    backend=_resolve_heuristic_backend(nlp_solver),
+                    evaluator=evaluator,
+                    # Absolute deadline: not the duration-valued
+                    # _role2_horizon (#2091).
+                    deadline=min(
+                        _deadline,
+                        _role2_deadline_inf(
+                            time.perf_counter() + max(2.0, min(15.0, 0.2 * float(time_limit)))
                         ),
-                        incumbent_obj=_cms_inc_obj,
-                        exhausted_stop=multistart_exhausted_stop(),
+                    ),
+                    incumbent_obj=_cms_inc_obj,
+                    exhausted_stop=multistart_exhausted_stop(),
+                )
+                _observe_heur_nlp(time.perf_counter() - _t_cms)
+                if _cms is not None:
+                    _x_cms, _obj_cms = _cms
+                    _cms_feas = not cl_list or _check_constraint_feasibility(
+                        evaluator, _x_cms, cl_list, cu_list
                     )
-                    _observe_heur_nlp(time.perf_counter() - _t_cms)
-                    if _cms is not None:
-                        _x_cms, _obj_cms = _cms
-                        _cms_feas = not cl_list or _check_constraint_feasibility(
-                            evaluator, _x_cms, cl_list, cu_list
+                    if np.isfinite(_obj_cms) and _obj_cms < _SENTINEL_THRESHOLD and _cms_feas:
+                        _inject_incumbent(
+                            np.asarray(_x_cms).copy(),
+                            float(_obj_cms),
+                            source="continuous_multistart",
                         )
-                        if np.isfinite(_obj_cms) and _obj_cms < _SENTINEL_THRESHOLD and _cms_feas:
-                            _inject_incumbent(
-                                np.asarray(_x_cms).copy(),
-                                float(_obj_cms),
-                                source="continuous_multistart",
-                            )
-                            logger.info("Continuous multistart found incumbent: obj=%.6g", _obj_cms)
-                except OpenMPRuntimeConflictError:
-                    # #2205: an NLP backend that cannot load here refuses the solve; it is
-                    # not a heuristic failure to log and step past.
-                    raise
-                except Exception as e:
-                    logger.debug("Continuous multistart failed: %s", e)
+                        logger.info("Continuous multistart found incumbent: obj=%.6g", _obj_cms)
+            except OpenMPRuntimeConflictError:
+                # #2205: an NLP backend that cannot load here refuses the solve; it is
+                # not a heuristic failure to log and step past.
+                raise
+            except Exception as e:
+                logger.debug("Continuous multistart failed: %s", e)
 
         # --- SubNLP primal heuristic ---
         # Fix integers in the best relaxation solution, then solve the
@@ -41463,6 +41499,7 @@ def _solve_node_nlp(
     nlp_solver: str = "ipopt",
     convex: bool = False,
     failed_starts: Optional[list] = None,
+    stall_stop: Optional[bool] = None,
 ):
     """Solve the NLP relaxation at a single B&B node with tightened bounds.
 
@@ -41471,7 +41508,8 @@ def _solve_node_nlp(
 
     ``failed_starts`` (#1760) is forwarded to :func:`_solve_node_nlp_pounce`; see
     there. Only a caller that solves the SAME node problem repeatedly (the root
-    multistart) passes it.
+    multistart) passes it. ``stall_stop`` is forwarded too: whether the NLP may be
+    ended by :mod:`discopt.solvers._nlp_stall_stop` (``None``: unless ``convex``).
     """
     # Pre-screen: a node whose box is a single point needs no NLP -- the point is
     # the whole box, so evaluating the rows there IS the feasibility question.
@@ -41573,6 +41611,7 @@ def _solve_node_nlp(
             options,
             convex=convex,
             failed_starts=failed_starts,
+            stall_stop=stall_stop,
         )
     return _solve_node_nlp_ipopt(evaluator, x0, node_lb, node_ub, constraint_bounds, options)
 
@@ -41586,6 +41625,7 @@ def _solve_node_nlp_pounce(
     options: dict,
     convex: bool = False,
     failed_starts: Optional[list] = None,
+    stall_stop: Optional[bool] = None,
 ):
     """Solve node NLP with POUNCE (pure-Rust Ipopt port).
 
@@ -41611,6 +41651,7 @@ def _solve_node_nlp_pounce(
       ``TIME_LIMIT`` failure is not recorded: a later call may have more time.
     """
     from discopt.solvers import NLPResult
+    from discopt.solvers._nlp_stall_stop import stop_when_stalled
     from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
 
     proxy = _BoundOverrideEvaluator(evaluator, node_lb, node_ub)
@@ -41626,12 +41667,14 @@ def _solve_node_nlp_pounce(
 
     def _attempt(start: np.ndarray, attempt_opts: dict):
         try:
-            return solve_nlp_pounce(
-                proxy,  # type: ignore[arg-type]
-                start,
-                constraint_bounds=constraint_bounds,
-                options=attempt_opts,
-            )
+            # Not on a convex node, where "infeasible" is a proof worth waiting for.
+            with stop_when_stalled(not convex if stall_stop is None else stall_stop):
+                return solve_nlp_pounce(
+                    proxy,  # type: ignore[arg-type]
+                    start,
+                    constraint_bounds=constraint_bounds,
+                    options=attempt_opts,
+                )
         except PounceOptionError:
             # #1590 review N1: a refused caller option is not a node outcome --
             # every node would fail the same way. Refuse the SOLVE, loudly.

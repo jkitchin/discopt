@@ -1427,6 +1427,36 @@ def _refuse_masked(value, where: str) -> None:
         )
 
 
+def _refuse_not_real(value, where: str) -> None:
+    """Refuse array data that ``np.asarray(value, dtype=float64)`` would misread.
+
+    NumPy converts these without an error, so the model solved was not the one written
+    and its certificate was for the wrong problem: a masked entry reads as the number
+    stored under the mask, a complex entry loses its imaginary part (``1+2j`` became
+    ``1``, with only a ``ComplexWarning``), and a date or a time difference becomes a
+    count of its unit (``datetime64`` days since 1970). A complex array whose imaginary
+    parts are all exactly zero loses nothing and is accepted.
+    """
+    _refuse_masked(value, where)
+    kind = getattr(getattr(value, "dtype", None), "kind", None)
+    if kind is None and isinstance(value, (list, tuple)):
+        value = np.asarray(value)
+        kind = value.dtype.kind
+    if kind == "c":
+        entries = value.data if hasattr(value, "tocsr") else value
+        if np.any(np.imag(np.asarray(entries)) != 0):
+            raise TypeError(
+                f"{where}: complex values are not real data, and converting them would "
+                "drop the imaginary part. Pass real numbers (`arr.real`, `abs(arr)`)."
+            )
+    elif kind in ("M", "m"):
+        raise TypeError(
+            f"{where}: values of dtype {value.dtype} are dates or time differences, not "
+            "numbers. Convert them to a number in the unit you mean, e.g. "
+            "`(dates - start) / np.timedelta64(1, 'h')`."
+        )
+
+
 def _non_numeric_constant_message(value) -> str:
     """The refusal for a ``None``/string operand (#1628), naming what was passed."""
     if value is None:
@@ -1559,8 +1589,8 @@ class Constant(Expression):
         if isinstance(value, np.ndarray):
             if value.dtype.kind in "US":
                 raise TypeError(_non_numeric_constant_message(value))
-            if type(value) is not np.ndarray:
-                _refuse_masked(value, "an expression")
+            if type(value) is not np.ndarray or value.dtype.kind not in "fiub":
+                _refuse_not_real(value, "an expression")
             self.value = value.astype(np.float64)
         elif type(value) is float:
             # A Python float is already float64, so the `dtype=` kwarg only makes
@@ -1577,6 +1607,8 @@ class Constant(Expression):
             # (#1628). Refuse both here, where every operand is wrapped.
             if value is None or isinstance(value, (str, bytes)):
                 raise TypeError(_non_numeric_constant_message(value))
+            if type(value) is not int:
+                _refuse_not_real(value, "an expression")
             self.value = np.asarray(value, dtype=np.float64)
 
     def __repr__(self):
@@ -1682,7 +1714,6 @@ def _readonly_bound(
             f"{_bound_context(what, name, side)}: None is not a bound; use the "
             "default (or +/- an explicit value)"
         )
-    _refuse_masked(value, _bound_context(what, name, side))
     if np.iscomplexobj(value):
         # np.asarray(..., dtype=float64) drops the imaginary part with only a
         # ComplexWarning, so a complex bound became a silently different box.
@@ -1690,6 +1721,7 @@ def _readonly_bound(
             f"{_bound_context(what, name, side)}: complex values are not valid "
             f"bounds, got {value!r}"
         )
+    _refuse_not_real(value, _bound_context(what, name, side))
 
     try:
         base = np.array(value, dtype=np.float64)
@@ -2238,7 +2270,7 @@ class Variable(Expression):
         # should ever write into it in place.
         prev_lb.flags.writeable = False
         prev_ub.flags.writeable = False
-        _refuse_masked(value, f"{self.name}.fix() value")
+        _refuse_not_real(value, f"{self.name}.fix() value")
         _refuse_masked(where, f"{self.name}.fix() where")
         target = np.broadcast_to(np.asarray(value, dtype=np.float64), self.shape)
 
@@ -5302,7 +5334,7 @@ class Parameter(Expression):
         parameter, so silently accepting a new shape would leave those
         inconsistent with the model. Re-declare the parameter instead.
         """
-        _refuse_masked(new_value, f"Parameter {self.name!r}")
+        _refuse_not_real(new_value, f"Parameter {self.name!r}")
         # A copy: a caller that reuses its array must not change the parameter.
         arr = np.array(new_value, dtype=np.float64)
         if hasattr(self, "_value") and arr.shape != self._value.shape:
@@ -9944,8 +9976,8 @@ class Model:
 
         if sense not in ("<=", "==", ">="):
             raise ValueError(f"Invalid sense '{sense}'. Expected '<=', '==', or '>='.")
-        _refuse_masked(A, "add_linear_constraints A")
-        _refuse_masked(b, "add_linear_constraints b")
+        _refuse_not_real(A, "add_linear_constraints A")
+        _refuse_not_real(b, "add_linear_constraints b")
 
         # Convert to CSR. A sparse input may store several entries for one row and
         # column; they are summed *exactly* here (#2258), before any path reads the
@@ -10053,7 +10085,7 @@ class Model:
         sense : str, default "minimize"
             ``"minimize"`` or ``"maximize"``.
         """
-        _refuse_masked(c, "add_linear_objective c")
+        _refuse_not_real(c, "add_linear_objective c")
         c = np.asarray(c, dtype=np.float64).flatten()
         if c.shape[0] != x.size:
             raise ValueError(
@@ -10106,8 +10138,8 @@ class Model:
         import scipy.sparse as sp
 
         n = x.size
-        _refuse_masked(c, "add_quadratic_objective c")
-        _refuse_masked(Q, "add_quadratic_objective Q")
+        _refuse_not_real(c, "add_quadratic_objective c")
+        _refuse_not_real(Q, "add_quadratic_objective Q")
         c = np.asarray(c, dtype=np.float64).flatten()
         if c.shape[0] != n:
             raise ValueError(f"c has {c.shape[0]} elements but variable '{x.name}' has size {n}.")

@@ -2002,3 +2002,10 @@ incumbent checks, certified 150 -> 152, none lost, wall over the 150 certified i
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_KERNEL_PROPAGATION_ROBUST` (Rust, `bnb/spatial_kernel.rs` `propagation_robust_enabled`; read through `bnb/spatial_propagate.rs` `propagation_tol` by the propagation, `attach_form_row_ranges` and `dual_proof.rs` `aggregate`) | Relaxes every fixed row, term relation, form row range and learned dual-proof row by 1e-8 (relative) before propagation deduces from it, so a point the solver accepts stays in the box. The propagation half of `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES`. | `performance-plan.md` section 215. `maxmineig2`: OFF gives a false `optimal` for 4 of 60 interrupted nodes, one of them the reported solve digit for digit; ON 0 of 60. Panel (265 instances, 20 s): 0 wrong in either arm, certified 199 OFF, 201 ON with the branching weight of the same change (195 against 198 without it). | **Default ON from the PR that introduced it, as a soundness fix**; `=0` is kept for A/B only and is known to certify false optima. |
+
+### Rows added 2026-12-23 (round-twelve adversarial fixes: NLPs on infeasible kinks)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_NLP_STALL_STOP` (`solvers/_nlp_stall_stop.py`; armed by the primal heuristics and `solver._solve_node_nlp_pounce` on nonconvex nodes) | A local NLP ends once its best row violation is above 1e-6 and has not fallen by 1% in 300 iterations. Counts iterations, so also active under `deterministic`. A stopped solve is a failure that proves nothing. Never armed on a convex model. | Replay: stops none of 1,237 NLPs that converged. Panel in `performance-plan.md` section 221: 188 models, 0 wrong, certified 166 / 166. | **Graduated** -- default ON, `=0` opts out. |
+| `DISCOPT_MULTISTART_DEFER` (`solver._multistart_iteration`) | With no feasible point after the root, the continuous multistart runs after two rounds of tree nodes instead of before them. Primal only. | Same panel, both flags together. | **Graduated** -- default ON, `=0` opts out. |
