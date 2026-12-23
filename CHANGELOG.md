@@ -39,6 +39,9 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The Rust MILP engine no longer restarts without end (#2853).** A restarted search counted
+  the same pairs of equal or complementary binaries as progress each time and restarted at the
+  root again. MIPLIB's fiber made 45 restarts and stayed open at 20 s; it certifies in about 2 s.
 - **`incumbent_callback` rejects a point on any false value.** Only Python's own `False` did, so
   a callback returning a numpy comparison (`numpy.False_`) accepted every point and `solve()`
   certified a wrong optimum. `None` still accepts. A callback that returned `0` to accept a
