@@ -46,17 +46,18 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv("DISCOPT_LP_ENGINE", raising=False)
 
 
-def test_lp_defaults_to_highs_and_rust_is_one_switch_away(monkeypatch):
-    assert S._lp_backend() == "highs"
-    r = _lp().solve(time_limit=30)
-    assert r.status == "optimal" and r.gap_certified and _on_highs(r)
-    assert r.objective == pytest.approx(2.0)
-    monkeypatch.setenv("DISCOPT_LP_ENGINE", "rust")
+def test_lp_defaults_to_rust_and_highs_is_one_switch_away(monkeypatch):
+    """#2868: the pure-LP default is the Rust engine; ``DISCOPT_LP_ENGINE=highs`` opts in."""
     assert S._lp_backend() == "rust"
     r = _lp().solve(time_limit=30)
     assert r.status == "optimal" and r.gap_certified
     assert not _on_highs(r)
     assert r.algorithm_route.startswith("rust-lp: discopt LP solve, Rust simplex")
+    assert r.objective == pytest.approx(2.0)
+    monkeypatch.setenv("DISCOPT_LP_ENGINE", "highs")
+    assert S._lp_backend() == "highs"
+    r = _lp().solve(time_limit=30)
+    assert r.status == "optimal" and r.gap_certified and _on_highs(r)
     assert r.objective == pytest.approx(2.0)
 
 
@@ -77,12 +78,11 @@ def test_joint_variable_still_decides_an_lp_when_lp_backend_is_unset(monkeypatch
     assert S._lp_backend() == "rust"
 
 
-def test_milp_default_is_highs():
-    """Since the 2026-11-17 engine switch the pure-MILP default is HiGHS where highspy is
-    installed (PR #2196 had made it the Rust engine)."""
-    pytest.importorskip("highspy")
+def test_milp_default_is_rust():
+    """Since #2868 the pure-MILP default is the Rust engine (the 2026-11-17 engine switch
+    had made it HiGHS where highspy is installed)."""
     r = _milp().solve(time_limit=30)
-    assert r.status == "optimal" and r.gap_certified and _on_highs(r)
+    assert r.status == "optimal" and r.gap_certified and not _on_highs(r)
 
 
 def test_explicit_keyword_decides_the_lp(monkeypatch):

@@ -72,8 +72,8 @@ def test_off_is_rust_only(monkeypatch):
 
 @pytest.mark.requires_highs
 def test_on_follows_the_switch(monkeypatch):
-    # auto: HiGHS, then Rust on a HiGHS error (the switch's fallback rule).
-    assert _engines(monkeypatch, DISCOPT_UNDERCOVER_SUBMIP_ENGINE="1") == ("highs", "rust")
+    # auto: Rust, then HiGHS on a Rust error (the switch's fallback rule, #2868).
+    assert _engines(monkeypatch, DISCOPT_UNDERCOVER_SUBMIP_ENGINE="1") == ("rust", "highs")
     # An explicit engine anywhere is honoured and never falls back.
     assert _engines(
         monkeypatch, DISCOPT_UNDERCOVER_SUBMIP_ENGINE="1", DISCOPT_LP_MILP_BACKEND="highs"
@@ -97,6 +97,7 @@ def _sub_mip_status(m, monkeypatch, flag: str) -> tuple[H.HeuristicResult, str]:
 @pytest.mark.requires_highs
 @pytest.mark.parametrize("build", [_toy, _pooling_like])
 def test_sub_mip_runs_on_highs_and_the_point_verifies(build, monkeypatch):
+    monkeypatch.setenv("DISCOPT_LP_ENGINE", "highs")  # the opt-in since #2868
     m = build()
     r_on, st_on = _sub_mip_status(m, monkeypatch, "1")
     assert st_on.endswith("[highs]"), st_on
@@ -109,8 +110,8 @@ def test_sub_mip_runs_on_highs_and_the_point_verifies(build, monkeypatch):
 
 
 @pytest.mark.requires_highs
-def test_a_highs_error_falls_back_to_rust(monkeypatch):
-    import discopt.solvers.milp_highs as MH
+def test_a_rust_error_falls_back_to_highs(monkeypatch):
+    import discopt.solvers.milp_simplex as MS
 
     calls = {"n": 0}
 
@@ -118,11 +119,13 @@ def test_a_highs_error_falls_back_to_rust(monkeypatch):
         calls["n"] += 1
         return MILPResult(status=SolveStatus.ERROR, x=None, objective=None)
 
-    monkeypatch.setattr(MH, "solve_milp_point", broken)
+    for k in ("DISCOPT_LP_ENGINE", "DISCOPT_LP_MILP_BACKEND"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(MS, "solve_milp", broken)
     m = _toy()
     r, st = _sub_mip_status(m, monkeypatch, "1")
     assert calls["n"] >= 1
-    assert st.endswith("[rust]"), st
+    assert st.endswith("[highs]"), st
     assert r.status == "found"
     assert verify_point(m, H._to_flat(m, r.x, "x")).ok
 

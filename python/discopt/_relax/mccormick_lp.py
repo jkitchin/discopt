@@ -678,10 +678,15 @@ def _verified_lp_engines() -> tuple[Optional[str], ...]:
     from discopt.solver import _env_selector, _lp_engine, _lp_engine_falls_back
     from discopt.solvers.lp_milp_highs import _USER_OPTIONS
 
-    if _lp_engine_falls_back("DISCOPT_LP_STD_ENGINE"):
-        if highs_available() and not _USER_OPTIONS.get():
-            return ("highs", "rust")
-        return (None,)
+    if _env_selector("DISCOPT_LP_STD_ENGINE") is None and _lp_engine() == "auto":
+        if _USER_OPTIONS.get() and highs_available():
+            return (None,)  # options scope: ``solve_lp_std`` picks HiGHS, errors reported
+        if _lp_engine_falls_back("DISCOPT_LP_STD_ENGINE"):
+            # #2868 reversed the order: Rust first, HiGHS on ``error``. ex8_5_3 (above)
+            # certified on the Rust-only arm of that decision's MINLPLib run (3.4 s
+            # vs 2.5 s with HiGHS).
+            return ("rust", "highs")
+        return ("rust",)
     if _env_selector("DISCOPT_LP_STD_ENGINE") is None and _lp_engine() == "highs":
         return ("highs",)
     return (None,)

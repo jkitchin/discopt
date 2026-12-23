@@ -11,6 +11,10 @@ could not solve this" (#2491). ``solve_milp_point`` -- the point-only entry, who
 callers verify the point downstream and never read a bound -- now answers a refusal
 with an ``ERROR`` result carrying the reason, which the pump's fallback acts on. The
 bound-publishing ``solve_milp`` still raises.
+
+Since #2868 the projection runs on Rust first under ``auto`` and reaches HiGHS only
+after a Rust ``error``, so a refusal now matters on the HiGHS opt-in
+(``DISCOPT_LP_ENGINE=highs``): there it must still be answered, not raised.
 """
 
 from __future__ import annotations
@@ -59,8 +63,11 @@ def test_point_entry_answers_a_refusal_with_error():
     assert "small_matrix_value" in str((res.callback_stats or {}).get("highs_refusal", ""))
 
 
-def test_pump_projection_falls_back_to_rust_on_a_refusal(monkeypatch):
-    """The pump's engine loop moves to Rust on the refusal instead of raising."""
+@pytest.mark.parametrize("engine", ["auto", "highs"])
+def test_pump_projection_survives_a_highs_refusal(monkeypatch, engine):
+    """``auto``: the projections run on Rust and never reach the refusing HiGHS.
+    ``highs`` (the opt-in, no fallback): every projection's refusal is answered as an
+    ``error`` and the pump moves on, instead of raising out of the solve."""
     pytest.importorskip("highspy")
     import time
 
@@ -71,6 +78,8 @@ def test_pump_projection_falls_back_to_rust_on_a_refusal(monkeypatch):
 
     for k in ("DISCOPT_LP_ENGINE", "DISCOPT_LP_MILP_BACKEND"):
         monkeypatch.delenv(k, raising=False)
+    if engine == "highs":
+        monkeypatch.setenv("DISCOPT_LP_ENGINE", "highs")
     monkeypatch.setenv("DISCOPT_NCPUMP_PROJECTION_ENGINE", "1")
     calls = {"n": 0}
     real = milp_highs._stack_rows
@@ -101,8 +110,12 @@ def test_pump_projection_falls_back_to_rust_on_a_refusal(monkeypatch):
     st = ncp.PumpStats()
     pts = list(ncp.nonconvex_pump(m, time.perf_counter() + 60.0, stats=st))
     assert st.milp_solves > 0, "the pump made no MILP projection (section 6)"
-    assert calls["n"] == st.milp_solves, (calls, st.milp_solves)
-    assert st.engine_fallbacks == st.milp_solves
-    assert set(st.milp_engines) == {"rust"}, st.milp_engines
+    assert st.engine_fallbacks == 0
+    if engine == "auto":
+        assert calls["n"] == 0, calls
+        assert set(st.milp_engines) == {"rust"}, st.milp_engines
+    else:
+        assert calls["n"] == st.milp_solves, (calls, st.milp_solves)
+        assert set(st.milp_engines) == {"highs"}, st.milp_engines
     for p in pts:
         assert verify_point(m, p).ok

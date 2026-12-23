@@ -18258,10 +18258,10 @@ def _scoped_highs_options(fn: _F) -> _F:
 
             warnings.warn(
                 "highs_options was not used: it applies only to a pure LP or MILP "
-                "solved on the HiGHS route (the default for both under "
-                "DISCOPT_LP_ENGINE=auto; not taken under DISCOPT_LP_ENGINE=rust, a "
-                "per-seam variable set to rust, or milp_backend='native'), and this "
-                "solve did not take that route.",
+                "solved on the HiGHS route (taken under DISCOPT_LP_ENGINE=auto when "
+                "highs_options are passed, and under DISCOPT_LP_ENGINE=highs; not under "
+                "DISCOPT_LP_ENGINE=rust, a per-seam variable set to rust, or "
+                "milp_backend='native'), and this solve did not take that route.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -25773,8 +25773,8 @@ def solve_model(
                 )
             # highs-parity D1: a pure LP with no ``milp_backend`` named follows
             # ``_lp_backend()`` (default rust); an explicit keyword still decides.
-            # The engine switch: unnamed, ``_solve_lp_default_engine`` runs HiGHS with
-            # the Rust fallback under DISCOPT_LP_ENGINE=auto.
+            # The engine switch: unnamed, ``_solve_lp_default_engine`` runs the Rust
+            # engine with the HiGHS fallback under DISCOPT_LP_ENGINE=auto (#2868).
             _lp_engine_choice = _lp_backend() if milp_backend is None else _lpm_backend
             if _lp_engine_choice == "highs" and milp_backend is not None:
                 with _highs_route_options(presolve=_caller_presolve):
@@ -25825,23 +25825,22 @@ def solve_model(
             # (``_milp_node_callback_hook``); HiGHS does not, so it keeps the MILP off
             # the HiGHS route.
             _observe_tree = node_callback is not None
-            _milp_highs_fallback_from: Optional[SolveResult] = None
             if lazy_constraints is None and incumbent_callback is None and cut_callback is None:
-                # #1229 HiGHS route (the default where highspy is installed, via
-                # DISCOPT_LP_ENGINE=auto; DISCOPT_LP_ENGINE=rust or
-                # DISCOPT_LP_MILP_BACKEND=rust selects the Rust engine). An explicit
-                # ``nlp_solver="simplex"`` still names the Rust engine, and
-                # ``lagrangian_bound`` still needs the per-node Python path.
+                # #1229 HiGHS route: the opt-in (DISCOPT_LP_ENGINE=highs,
+                # DISCOPT_LP_MILP_BACKEND=highs, milp_backend="highs", or
+                # ``highs_options`` under auto) and the fallback below when the Rust
+                # engine errors (#2868). An explicit ``nlp_solver="simplex"`` still
+                # names the Rust engine, and ``lagrangian_bound`` needs its node hook.
                 # #2042: HiGHS fires no debugger checkpoint either, so an attached
                 # session saw nothing on a pure MILP. The Rust MILP engine below
                 # fires them through its hook, so the debugger skips only HiGHS.
-                if (
-                    _lpm_backend == "highs"
-                    and nlp_solver != "simplex"
+                _highs_can_take = (
+                    nlp_solver != "simplex"
                     and not lagrangian_bound
                     and not _observe_tree
                     and not _debug_instruments_this_solve()
-                ):
+                )
+                if _lpm_backend == "highs" and _highs_can_take:
                     with _highs_route_options(presolve=_caller_presolve):
                         _highs_res = _solve_milp_highs(
                             model,
@@ -25852,16 +25851,7 @@ def solve_model(
                             initial_point=initial_point,
                             abs_gap_tolerance=abs_gap_tolerance,
                         )
-                    if _engine_fallback_applies(
-                        _highs_res, milp_backend, "DISCOPT_LP_MILP_BACKEND"
-                    ):
-                        # DISCOPT_LP_ENGINE=auto: the HiGHS route errored (refused
-                        # the model, or its incumbent failed discopt's check), so
-                        # the Rust MILP engine below answers instead.
-                        assert _highs_res is not None
-                        _log_engine_fallback("MILP", _highs_res)
-                        _milp_highs_fallback_from = _highs_res
-                    elif _highs_res is not None:
+                    if _highs_res is not None:
                         return _highs_res
                 # Warm-started-simplex engine: the whole MILP B&B runs in Rust
                 # with dual-warm-started simplex node solves. Reached explicitly
@@ -25933,26 +25923,34 @@ def solve_model(
                 if _simplex_res is not None and _simplex_res.algorithm_route is None:
                     # #1614 C1: the in-house engine answering a MILP must say so.
                     _why = "nlp_solver=simplex" if nlp_solver == "simplex" else "default"
-                    if (
-                        _why == "default"
-                        and milp_backend is None
-                        and _env_selector("DISCOPT_LP_MILP_BACKEND") is None
-                        and _lp_engine() == "auto"
-                    ):
-                        from discopt._optional_highs import highs_available
-
-                        if not highs_available():
-                            # #2226: under ``auto`` the Rust engine is the default
-                            # only because HiGHS is absent; the route says so, as it
-                            # did before the #2196/#2233 engine switches.
-                            _why += "; highspy is not installed"
                     if lagrangian_bound:
                         _why += "; lagrangian_bound node hook"
                     _simplex_res.algorithm_route = (
                         f"native-milp: discopt monolithic Rust MILP engine ({_why})"
                     )
-                if _simplex_res is not None and _milp_highs_fallback_from is not None:
-                    _mark_engine_fallback(_simplex_res, _milp_highs_fallback_from, "native-milp")
+                if (
+                    _simplex_res is not None
+                    and _highs_can_take
+                    and _engine_fallback_applies(
+                        _simplex_res, milp_backend, "DISCOPT_LP_MILP_BACKEND"
+                    )
+                ):
+                    # DISCOPT_LP_ENGINE=auto: the Rust engine returned ``error``, so
+                    # the verified HiGHS route answers instead, if it can.
+                    _log_engine_fallback("MILP", _simplex_res)
+                    with _highs_route_options(presolve=_caller_presolve):
+                        _highs_fb = _solve_milp_highs(
+                            model,
+                            time_limit,
+                            gap_tolerance,
+                            max_nodes,
+                            t_start,
+                            initial_point=initial_point,
+                            abs_gap_tolerance=abs_gap_tolerance,
+                        )
+                    if _highs_fb is not None and _highs_fb.status != "error":
+                        _mark_engine_fallback(_highs_fb, _simplex_res, "highs-milp")
+                        return _highs_fb
                 if _simplex_res is not None:
                     return _simplex_res
                 # The Rust engine declined a pure MILP. Since the Python MILP tree was
@@ -25989,23 +25987,25 @@ def solve_model(
                 _spec_fn = getattr(cut_callback, "native_milp_spec", None)
                 _relu_spec = _spec_fn(model) if callable(_spec_fn) else None
             if _relu_spec is not None:
-                # Two engines, the same Rust separator. HiGHS (the default MILP
-                # route) has no cut hook, so there the cuts are separated over
-                # repeated root LP solves and handed to HiGHS as rows. Where the
-                # caller selects the monolithic Rust engine instead (HiGHS opt-out,
-                # ``nlp_solver="simplex"``, an attached debugger), the separator runs
-                # at every fractional node through the engine's own node hook.
+                # Two engines, the same Rust separator. On the monolithic Rust engine
+                # (the default since #2868) the separator runs at every fractional
+                # node through the engine's own node hook. HiGHS (the opt-in, and the
+                # fallback when the Rust engine errors) has no cut hook, so there the
+                # cuts are separated over repeated root LP solves and handed to HiGHS
+                # as rows.
                 _relu_counts: dict = {}
                 _relu_res = None
                 _relu_engine = ""
-                _relu_highs_fallback_from: Optional[SolveResult] = None
-                if (
-                    _lpm_backend == "highs"
-                    and nlp_solver != "simplex"
-                    and not _debug_instruments_this_solve()
-                ):
+                _relu_rust_error: Optional[SolveResult] = None
+                _relu_highs_can_take = (
+                    nlp_solver != "simplex" and not _debug_instruments_this_solve()
+                )
+
+                def _relu_on_highs() -> Optional[SolveResult]:
+                    nonlocal _relu_counts, _relu_engine
+                    _relu_counts = {}
                     with _highs_route_options(presolve=_caller_presolve):
-                        _relu_res = _solve_milp_highs(
+                        out = _solve_milp_highs(
                             model,
                             time_limit,
                             gap_tolerance,
@@ -26020,12 +26020,10 @@ def solve_model(
                         f"verified HiGHS MILP route after {_relu_counts.get('rounds', 0)} "
                         "root separation rounds"
                     )
-                    if _engine_fallback_applies(_relu_res, milp_backend, "DISCOPT_LP_MILP_BACKEND"):
-                        # The same auto fallback as the plain MILP route above.
-                        assert _relu_res is not None
-                        _log_engine_fallback("ReLU-cut MILP", _relu_res)
-                        _relu_highs_fallback_from = _relu_res
-                        _relu_res = None
+                    return out
+
+                if _lpm_backend == "highs" and _relu_highs_can_take:
+                    _relu_res = _relu_on_highs()
                 if _relu_res is None and _lpm_backend != "native":
                     _relu_counts = {}
                     _relu_res = _solve_milp_simplex(
@@ -26044,6 +26042,18 @@ def solve_model(
                     _relu_engine = (
                         "discopt monolithic Rust MILP engine, separated at every fractional node"
                     )
+                    if _relu_highs_can_take and _engine_fallback_applies(
+                        _relu_res, milp_backend, "DISCOPT_LP_MILP_BACKEND"
+                    ):
+                        # The same auto fallback as the plain MILP route above.
+                        assert _relu_res is not None
+                        _log_engine_fallback("ReLU-cut MILP", _relu_res)
+                        _saved = (_relu_res, _relu_counts, _relu_engine)
+                        _fb = _relu_on_highs()
+                        if _fb is not None and _fb.status != "error":
+                            _relu_rust_error, _relu_res = _relu_res, _fb
+                        else:
+                            _relu_res, _relu_counts, _relu_engine = _saved
                 _n_calls = int(_relu_counts.get("calls", 0))
                 _n_cuts = int(_relu_counts.get("cuts", 0))
                 _record = getattr(cut_callback, "record_native_counts", None)
@@ -26061,10 +26071,8 @@ def solve_model(
                         f"{_relu_engine} (#2157); underlying route: "
                         f"{_relu_res.algorithm_route or 'unlabelled'}"
                     )
-                    if _relu_highs_fallback_from is not None:
-                        _mark_engine_fallback(
-                            _relu_res, _relu_highs_fallback_from, "native-relu-cuts"
-                        )
+                    if _relu_rust_error is not None:
+                        _mark_engine_fallback(_relu_res, _relu_rust_error, "native-relu-cuts")
                     return _relu_res
                 logger.info(
                     "native ReLU-cut MILP engine deferred; routing the cut_callback to "
@@ -48378,22 +48386,26 @@ def _lp_engine() -> str:
     governed by it: all stay on the in-house simplex (masters since P5.2; the route
     master per #2237's panel; the node LP is the Rust engine by design).
 
-    * ``auto`` -- HiGHS when ``highspy`` is importable, with the in-house Rust engine as
-      an automatic fallback whenever the HiGHS route returns ``error`` (it refused the
-      model, e.g. a coefficient ``>= 1e15`` at ``passModel``, or its answer failed
-      discopt's own verification). The fallback is taken only from ``error``, never
-      from a certified status, so it cannot introduce a certificate the Rust engine
-      would not itself have produced. Without ``highspy`` (Pyodide, a minimal install)
-      ``auto`` is the Rust engine.
-    * ``highs`` -- HiGHS only, no fallback (needs ``highspy``).
-    * ``rust`` -- the in-house engine only: the development switch.
+    * ``auto`` -- the in-house Rust engine, with HiGHS as an automatic fallback
+      whenever the Rust route returns ``error`` and ``highspy`` is importable. The
+      fallback is taken only from ``error``, never from a certified or uncertified
+      search outcome, so it cannot replace an answer the Rust engine gave. A solve that
+      passes ``highs_options`` asks for HiGHS, so under ``auto`` its pure LP / MILP
+      takes the HiGHS route (and a HiGHS error is reported, not retried).
+    * ``highs`` -- HiGHS only, no fallback (needs ``highspy``): the opt-in.
+    * ``rust`` -- the in-house engine only, no fallback.
 
-    Evidence for ``auto`` (2026-11-17, ``aa5fbf2d1``, highspy 1.15.1, 624 interleaved
-    solves over 3 rounds, 0 incorrect): MIPLIB-38 certified 111/114 HiGHS vs 90/114
-    Rust, total wall 325 vs 727 s; LP panel SGM 0.10 vs 0.13 s; INF panel 3 vs 13 s
-    total; IIS fixtures 53/53 identical. Rust was faster only on the small-MILP panel
-    M (geo-mean wall ratio 0.76). Re-read on every call so tests and panels can flip it
-    in-process; any other value is refused loudly.
+    History. ``auto`` meant "HiGHS first, Rust on ``error``" from the 2026-11-17 engine
+    switch (``aa5fbf2d1``: MIPLIB-38 certified 111/114 HiGHS vs 90/114 Rust, total wall
+    325 vs 727 s; LP panel SGM 0.10 vs 0.13 s; INF panel 3 vs 13 s; IIS 53/53) to the
+    2026-12-23 owner decision that made it Rust first (#2868). Evidence for that
+    decision: MINLPLib, 1,609 instances at 30 s (``c7084eb``), Rust-only 750 certified
+    vs HiGHS 740, 0 wrong on either; MIPLIB-38 at 20 s x 3 rounds (``7db408e``), Rust
+    102/114 vs HiGHS 105/114, total wall 444 vs 456 s, 0 incorrect, geomean wall
+    0.82x on the 34 both certify. The three missing MIPLIB certificates are all
+    neos-911970; it and the other instances where Rust trails are tracked in #2868.
+    The LP, INF and IIS panels were not re-run for this decision. Re-read on every
+    call so tests and panels can flip it in-process; any other value is refused loudly.
     """
     val = _env_selector("DISCOPT_LP_ENGINE")
     if val is None:
@@ -48407,22 +48419,23 @@ def _lp_engine() -> str:
 
 def _engine_default() -> str:
     """The seam engine :func:`_lp_engine` names when no per-seam variable is set:
-    ``"highs"`` or ``"rust"`` (``auto`` is HiGHS iff ``highspy`` is importable)."""
-    from discopt._optional_highs import highs_available
-
+    ``"highs"`` or ``"rust"`` (``auto`` is the Rust engine, #2868)."""
     eng = _lp_engine()
-    if eng == "auto":
-        return "highs" if highs_available() else "rust"
-    return eng
+    return "rust" if eng == "auto" else eng
 
 
 def _lp_engine_falls_back(*seam_vars: str) -> bool:
-    """Whether a HiGHS ``error`` on a seam is retried on the Rust engine: only under
-    ``DISCOPT_LP_ENGINE=auto`` with none of that seam's own variables set. An explicit
-    ``highs`` anywhere means "HiGHS, and tell me when it fails"."""
+    """Whether a Rust ``error`` on a seam is retried on HiGHS: only under
+    ``DISCOPT_LP_ENGINE=auto`` with none of that seam's own variables set and
+    ``highspy`` importable. An explicit ``rust`` or ``highs`` anywhere means "that
+    engine, and tell me when it fails"."""
     if _lp_engine() != "auto":
         return False
-    return all(_env_selector(v) is None for v in seam_vars)
+    if not all(_env_selector(v) is None for v in seam_vars):
+        return False
+    from discopt._optional_highs import highs_available
+
+    return highs_available()
 
 
 def _highs_options_requested() -> bool:
@@ -48432,35 +48445,32 @@ def _highs_options_requested() -> bool:
 
 
 def _engine_fallback_applies(
-    highs_res: Optional[SolveResult], milp_backend: Optional[str], *seam_vars: str
+    rust_res: Optional[SolveResult], milp_backend: Optional[str], *seam_vars: str
 ) -> bool:
-    """The single fallback decision every HiGHS seam shares (LP, MILP, ReLU-cut MILP).
+    """The single fallback decision every Rust seam shares (LP, MILP, ReLU-cut MILP).
 
-    True only when the HiGHS route returned ``error`` (never a certified status), no
-    ``milp_backend=`` keyword and none of the seam's variables named an engine, the
-    switch is ``auto``, and the caller passed no ``highs_options``: options are a
-    request for HiGHS, so a HiGHS error under them is reported, not answered by an
-    engine that never saw the options (CLAUDE.md §3).
+    True only when the Rust route returned ``error`` (never a search outcome, certified
+    or not), no ``milp_backend=`` keyword and none of the seam's variables named an
+    engine, the switch is ``auto`` and ``highspy`` imports (:func:`_lp_engine_falls_back`).
     """
     return (
-        highs_res is not None
-        and highs_res.status == "error"
+        rust_res is not None
+        and rust_res.status == "error"
         and milp_backend is None
         and _lp_engine_falls_back(*seam_vars)
-        and not _highs_options_requested()
     )
 
 
-def _log_engine_fallback(seam: str, highs_res: SolveResult) -> None:
+def _log_engine_fallback(seam: str, rust_res: SolveResult) -> None:
     logger.info(
-        "%s engine auto: the HiGHS route returned error (%s); re-solving on the Rust engine",
+        "%s engine auto: the Rust route returned error (%s); re-solving on HiGHS",
         seam,
-        highs_res.algorithm_route,
+        rust_res.algorithm_route,
     )
 
 
-#: The Rust-engine fallback note an ``auto`` solve records in ``algorithm_route``.
-_ENGINE_FALLBACK_NOTE = "engine fallback: HiGHS route returned error"
+#: The HiGHS fallback note an ``auto`` solve records in ``algorithm_route``.
+_ENGINE_FALLBACK_NOTE = "engine fallback: Rust route returned error"
 
 
 def _lp_milp_backend() -> str:
@@ -48468,15 +48478,15 @@ def _lp_milp_backend() -> str:
 
     Issue #1229; the contract is ``docs/dev/lp-milp-highs-routing-plan.md`` §3.
     ``DISCOPT_LP_MILP_BACKEND`` (``rust`` or ``highs``) selects the engine when set.
-    Unset, :func:`_lp_engine` decides: HiGHS where ``highspy`` is installed, with the
-    Rust engine as a fallback on ``error``. That reverts the 2026-11-09 Rust default
-    (PR #2196) after the 2026-11-17 MIPLIB panel recorded in :func:`_lp_engine`.
-    Re-read each call; any other value is refused loudly, so a typo cannot run the
-    other engine and be reported as a measurement of it.
+    Unset, :func:`_lp_engine` decides: the Rust engine, with HiGHS as a fallback on
+    ``error`` (#2868; the panels are recorded in :func:`_lp_engine`), except that a
+    solve passing ``highs_options`` under ``auto`` takes HiGHS. Re-read each call; any
+    other value is refused loudly, so a typo cannot run the other engine and be
+    reported as a measurement of it.
     """
     val = _env_selector("DISCOPT_LP_MILP_BACKEND")
     if val is None:
-        return _engine_default()
+        return _auto_engine_for_pure_route()
     if val not in ("rust", "highs"):
         raise ValueError(f"DISCOPT_LP_MILP_BACKEND={val!r}: expected 'rust' or 'highs'")
     return val
@@ -48488,12 +48498,13 @@ def _lp_backend() -> str:
 
     Precedence: ``DISCOPT_LP_BACKEND`` if set; else ``DISCOPT_LP_MILP_BACKEND`` if set
     (so every A/B run and opt-out that named the joint variable keeps its meaning); else
-    :func:`_lp_engine` (HiGHS with a Rust fallback where ``highspy`` is installed).
+    :func:`_lp_engine` (Rust with a HiGHS fallback, #2868).
 
     History: highs-parity D1 (2026-11-05) made Rust the LP default at 1.07x the HiGHS
     route's wall on L. The 2026-11-17 re-measurement found HiGHS ahead on L (SGM 0.10
-    vs 0.13 s) and INF (3 vs 13 s total), so the engine switch returns LP to HiGHS with
-    MILP. Any other value is refused loudly.
+    vs 0.13 s) and INF (3 vs 13 s total), so that engine switch returned LP to HiGHS
+    with MILP; #2868 (2026-12-23) moved both back to Rust together. Any other value is
+    refused loudly.
     """
     for var in ("DISCOPT_LP_BACKEND", "DISCOPT_LP_MILP_BACKEND"):
         val = _env_selector(var)
@@ -48501,6 +48512,16 @@ def _lp_backend() -> str:
             if val not in ("rust", "highs"):
                 raise ValueError(f"{var}={val!r}: expected 'rust' or 'highs'")
             return val
+    return _auto_engine_for_pure_route()
+
+
+def _auto_engine_for_pure_route() -> str:
+    """The pure LP / MILP engine when no seam variable is set: :func:`_engine_default`,
+    except that ``highs_options`` under ``auto`` are a request for HiGHS (#1620), so
+    that solve takes the HiGHS route rather than warning that its options went unused.
+    """
+    if _lp_engine() == "auto" and _highs_options_requested():
+        return "highs"
     return _engine_default()
 
 
@@ -48531,7 +48552,7 @@ def _solve_lp_default_engine(
     route_suffix: str = "",
 ) -> SolveResult:
     """Solve a pure LP with the default engine (:func:`_lp_backend`), falling back to
-    the Rust engine on a HiGHS ``error`` under ``DISCOPT_LP_ENGINE=auto``.
+    HiGHS on a Rust ``error`` under ``DISCOPT_LP_ENGINE=auto``.
 
     The one LP dispatch shared by ``_solve_impl``, AMP's pure-LP shortcut and MIP-NLP's
     integer-free shortcut, so all three take the same engine and the same fallback.
@@ -48541,28 +48562,27 @@ def _solve_lp_default_engine(
     """
     if _lp_backend() == "highs":
         with _highs_route_options(presolve=caller_presolve):
-            res = _solve_lp_highs(model, t_start, time_limit)
-        if not _engine_fallback_applies(res, None, "DISCOPT_LP_BACKEND", "DISCOPT_LP_MILP_BACKEND"):
-            return res
-        _log_engine_fallback("LP", res)
-        fb = _label_rust_lp(
-            _solve_lp(model, t_start, time_limit, gap_tolerance, abs_gap_tolerance),
-            "rust-lp",
-            route_suffix,
-        )
-        _mark_engine_fallback(fb, res, "rust-lp")
-        return fb
-    return _label_rust_lp(
+            return _solve_lp_highs(model, t_start, time_limit)
+    res = _label_rust_lp(
         _solve_lp(model, t_start, time_limit, gap_tolerance, abs_gap_tolerance),
         "rust-lp",
         route_suffix,
     )
+    if not _engine_fallback_applies(res, None, "DISCOPT_LP_BACKEND", "DISCOPT_LP_MILP_BACKEND"):
+        return res
+    _log_engine_fallback("LP", res)
+    with _highs_route_options(presolve=caller_presolve):
+        fb = _solve_lp_highs(model, t_start, time_limit)
+    if fb.status == "error":
+        return res  # both engines errored: report the primary engine's error
+    _mark_engine_fallback(fb, res, "highs-lp")
+    return fb
 
 
-def _mark_engine_fallback(res: SolveResult, highs_res: SolveResult, label: str) -> None:
-    """Record on *res* that the Rust engine answered after the HiGHS route errored."""
+def _mark_engine_fallback(res: SolveResult, rust_res: SolveResult, label: str) -> None:
+    """Record on *res* that HiGHS answered after the Rust route errored."""
     route = res.algorithm_route or label
-    why = highs_res.algorithm_route or "error"
+    why = rust_res.algorithm_route or "error"
     res.algorithm_route = f"{route} [{_ENGINE_FALLBACK_NOTE}: {why}]"
     stats = dict(res.solver_stats or {})
     stats["lp/engine_fallback"] = 1

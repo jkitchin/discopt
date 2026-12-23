@@ -952,11 +952,11 @@ def undercover_sub_mip_engine_follows_switch() -> bool:
 
     ON: :func:`solve_sub_mip` solves its MILP on the engine ``DISCOPT_LP_ENGINE``
     names for a pure LP / MILP (:func:`discopt.solver._lp_milp_backend`:
-    ``DISCOPT_LP_MILP_BACKEND`` when set, else HiGHS under ``auto`` when ``highspy``
-    imports, else the in-house Rust engine), through HiGHS's point-only entry
-    (:func:`discopt.solvers.milp_highs.solve_milp_point`), with the Rust engine after
-    a HiGHS ``error`` under ``auto`` (:func:`discopt.solver._lp_engine_falls_back`),
-    as the nonconvex pump's projection does
+    ``DISCOPT_LP_MILP_BACKEND`` when set, else the in-house Rust engine under
+    ``auto``, #2868), with HiGHS's point-only entry
+    (:func:`discopt.solvers.milp_highs.solve_milp_point`) after a Rust ``error``
+    under ``auto`` (:func:`discopt.solver._lp_engine_falls_back`), or alone when the
+    seam names HiGHS, as the nonconvex pump's projection does
     (:func:`discopt._relax.nonconvex_pump.projection_engine_follows_switch`). OFF:
     the Rust engine only, the route before this flag.
 
@@ -991,14 +991,17 @@ def _sub_mip_solvers() -> tuple[tuple[str, Any], ...]:
     if undercover_sub_mip_engine_follows_switch():
         from discopt.solver import _lp_engine_falls_back, _lp_milp_backend
 
+        # The point-only HiGHS entry: the bound is never used, so the #1634
+        # presolve-free cross-solve is not run.
         if _lp_milp_backend() == "highs":
-            # The point-only entry: the sub-MIP's bound is never used, so the #1634
-            # presolve-free cross-solve is not run.
             from discopt.solvers.milp_highs import solve_milp_point as highs_milp
 
-            if _lp_engine_falls_back("DISCOPT_LP_MILP_BACKEND"):
-                return (("highs", highs_milp), ("rust", rust_milp))
             return (("highs", highs_milp),)
+        if _lp_engine_falls_back("DISCOPT_LP_MILP_BACKEND"):
+            # DISCOPT_LP_ENGINE=auto (#2868): Rust first, HiGHS on ``error``.
+            from discopt.solvers.milp_highs import solve_milp_point as highs_milp
+
+            return (("rust", rust_milp), ("highs", highs_milp))
     return (("rust", rust_milp),)
 
 
@@ -1041,12 +1044,13 @@ def linear_reference(model: Model, deadline: Optional[float] = None) -> Optional
     feasible vertex instead (as the pumps do).
 
     It is a pure LP, so it goes where ``DISCOPT_LP_ENGINE`` sends pure LPs
-    (:func:`discopt.solver._engine_default`: HiGHS under ``auto`` when ``highspy``
-    imports, retried on the Rust simplex when the HiGHS route returns ``error``).
+    (:func:`discopt.solver._engine_default`: the Rust simplex under ``auto`` since
+    #2868, retried on HiGHS when it returns ``error`` and ``highspy`` imports).
     The engine matters beyond speed because the LP optimum is rarely unique and the
     vertex is the fixing: measured on the six #2492 instances (3 reps each), the
     HiGHS vertex leads to a verified point on all six, the Rust simplex's on five
-    (arki0009's sub-MIP is infeasible at its vertex).
+    (arki0009's sub-MIP is infeasible at its vertex). ``DISCOPT_LP_ENGINE=highs``
+    restores the HiGHS vertex.
     """
     from discopt._early_primal import linear_rows
     from discopt.solver import _engine_default, _lp_engine_falls_back
@@ -1083,10 +1087,10 @@ def linear_reference(model: Model, deadline: Optional[float] = None) -> Optional
         cc = np.asarray(c, dtype=np.float64)
         if use_highs:
             res = solve_lp_std_form(cc, engine="highs", **lp)
-            if "error" in str(getattr(res, "status", "")).lower() and _lp_engine_falls_back():
-                res = rust(cc, **lp)
         else:
             res = rust(cc, **lp)
+            if "error" in str(getattr(res, "status", "")).lower() and _lp_engine_falls_back():
+                res = solve_lp_std_form(cc, engine="highs", **lp)
         x = getattr(res, "x", None)
         if x is not None and "optimal" in str(getattr(res, "status", "")).lower():
             out = np.asarray(x, dtype=np.float64)[: rows.n]

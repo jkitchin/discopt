@@ -1,13 +1,16 @@
 """The LP/MILP engine switch: ``DISCOPT_LP_ENGINE=auto|highs|rust``.
 
-``auto`` (the default) runs HiGHS where ``highspy`` is importable and re-solves on the
-in-house Rust engine when the HiGHS route returns ``error``. ``highs`` and ``rust`` pin
-one engine with no fallback. The per-seam variables still override the switch.
+``auto`` (the default) runs the in-house Rust engine and re-solves on HiGHS when the Rust
+route returns ``error`` and ``highspy`` is importable (#2868; from the 2026-11-17 switch
+until then it was HiGHS first with the Rust engine on ``error``). ``highs`` and ``rust``
+pin one engine with no fallback. The per-seam variables still override the switch, and
+``highs_options`` under ``auto`` are a request for HiGHS.
 
-The fallback cases are the two classes the 2026-11-17 measurement found, where the HiGHS
-route gives up and the Rust engine certifies: a coefficient or bound near ``1e15``
-(HiGHS refuses the model at ``passModel``), and a HiGHS ``kOptimal`` incumbent that
-fails discopt's own row check (the X-32 ``1e-13*y >= 5`` MILP).
+The two classes where HiGHS gives up and the Rust engine certifies (a coefficient or
+bound near ``1e15``, refused at ``passModel``; a HiGHS ``kOptimal`` incumbent that fails
+discopt's row check, the X-32 ``1e-13*y >= 5`` MILP) used to be the fallback cases. Under
+the Rust default they are certified by the primary engine. The Rust engine has no known
+natural ``error`` case, so the fallback itself is exercised by forcing one.
 """
 
 import sys
@@ -60,16 +63,47 @@ def _tiny_coef_milp():
     return m
 
 
-def test_default_is_auto_and_resolves_to_highs(clean_env):
+def _plain_milp():
+    m = dm.Model("plain")
+    x = m.integer("x", lb=0, ub=10)
+    y = m.continuous("y", lb=0, ub=10)
+    m.subject_to(x + y <= 7.5)
+    m.maximize(2 * x + y)
+    return m
+
+
+def _plain_lp():
+    m = dm.Model("plain_lp")
+    x = m.continuous("x", lb=0, ub=10)
+    y = m.continuous("y", lb=0, ub=10)
+    m.subject_to(x + y <= 7.5)
+    m.maximize(2 * x + y)
+    return m
+
+
+def _forced_error(route):
+    def fn(*_a, **_k):
+        from discopt.modeling.core import SolveResult
+
+        return SolveResult(status="error", algorithm_route=f"{route}: forced error (test)")
+
+    return fn
+
+
+def test_default_is_auto_and_resolves_to_rust(clean_env):
+    from discopt._iis_milp import _resolve_iis_engine
+
     assert _lp_engine() == "auto"
-    assert _lp_backend() == "highs"
-    assert _lp_milp_backend() == "highs"
+    assert (_lp_backend(), _lp_milp_backend(), _resolve_iis_engine(None)) == ("rust",) * 3
 
 
-def test_auto_without_highspy_is_rust(clean_env):
+def test_auto_without_highspy_is_rust_with_no_fallback(clean_env):
+    from discopt.solver import _lp_engine_falls_back
+
     clean_env.setitem(sys.modules, "highspy", None)
     assert _lp_backend() == "rust"
     assert _lp_milp_backend() == "rust"
+    assert not _lp_engine_falls_back()
 
 
 def test_rust_switch_pins_every_seam(clean_env):
@@ -102,35 +136,34 @@ def _check_huge_box(r):
     assert 1.0 - 1e-6 <= d <= 10.0 + 1e-6
 
 
-def test_lp_auto_falls_back_to_rust_when_highs_refuses_the_model(clean_env):
+def test_ordinary_models_take_rust_without_fallback(clean_env):
+    r = _plain_milp().solve(time_limit=30)
+    assert r.status == "optimal" and r.objective == pytest.approx(14.5)
+    assert r.algorithm_route.startswith("native-milp"), r.algorithm_route
+    assert _ENGINE_FALLBACK_NOTE not in r.algorithm_route
+    r = _plain_lp().solve(time_limit=30)
+    assert r.status == "optimal" and r.objective == pytest.approx(15.0)
+    assert r.algorithm_route.startswith("rust-lp"), r.algorithm_route
+    assert _ENGINE_FALLBACK_NOTE not in r.algorithm_route
+
+
+def test_auto_certifies_what_highs_refuses_on_the_primary_engine(clean_env):
+    """The two former fallback classes are answered by the Rust engine directly."""
     r = _huge_box_lp().solve(time_limit=60)
     _check_huge_box(r)
-    assert _ENGINE_FALLBACK_NOTE in r.algorithm_route, r.algorithm_route
-    assert r.solver_stats["lp/engine_fallback"] == 1
+    assert _ENGINE_FALLBACK_NOTE not in r.algorithm_route, r.algorithm_route
+    r = _tiny_coef_milp().solve(time_limit=30)
+    assert r.status in ("optimal", "feasible"), (r.status, r.error)
+    assert r.objective == pytest.approx(5e13, rel=1e-6)
+    assert r.algorithm_route.startswith("native-milp"), r.algorithm_route
 
 
 def test_lp_pinned_highs_reports_the_error_without_fallback(clean_env):
     clean_env.setenv("DISCOPT_LP_ENGINE", "highs")
     r = _huge_box_lp().solve(time_limit=60)
-    # The premise of the fallback test: HiGHS really does give up here. If a HiGHS
-    # release starts accepting the model, this fails and the fallback test above
-    # no longer exercises the fallback.
+    # HiGHS really does give up here; the opt-in reports it rather than retrying.
     assert r.status == "error", (r.status, r.algorithm_route)
-
-
-def test_lp_pinned_rust_certifies_without_a_fallback_note(clean_env):
-    clean_env.setenv("DISCOPT_LP_ENGINE", "rust")
-    r = _huge_box_lp().solve(time_limit=60)
-    _check_huge_box(r)
     assert _ENGINE_FALLBACK_NOTE not in (r.algorithm_route or "")
-
-
-def test_milp_auto_falls_back_to_rust_when_highs_incumbent_fails_verification(clean_env):
-    r = _tiny_coef_milp().solve(time_limit=30)
-    assert r.status in ("optimal", "feasible"), (r.status, r.error)
-    assert r.objective == pytest.approx(5e13, rel=1e-6)
-    assert _ENGINE_FALLBACK_NOTE in r.algorithm_route, r.algorithm_route
-    assert r.algorithm_route.startswith("native-milp"), r.algorithm_route
 
 
 def test_milp_pinned_highs_reports_the_error_without_fallback(clean_env):
@@ -144,25 +177,57 @@ def test_explicit_milp_backend_keyword_gets_no_fallback(clean_env):
     assert r.status == "error", (r.status, r.algorithm_route)
 
 
-def test_ordinary_models_take_highs_without_fallback(clean_env):
-    m = dm.Model("plain")
-    x = m.integer("x", lb=0, ub=10)
-    y = m.continuous("y", lb=0, ub=10)
-    m.subject_to(x + y <= 7.5)
-    m.maximize(2 * x + y)
-    r = m.solve(time_limit=30)
+def test_lp_auto_falls_back_to_highs_when_rust_errors(clean_env):
+    import discopt.solver as S
+
+    clean_env.setattr(S, "_solve_lp", _forced_error("rust-lp"))
+    r = _plain_lp().solve(time_limit=30)
+    assert r.status == "optimal" and r.objective == pytest.approx(15.0)
+    assert r.algorithm_route.startswith("highs-lp"), r.algorithm_route
+    assert _ENGINE_FALLBACK_NOTE in r.algorithm_route
+    assert r.solver_stats["lp/engine_fallback"] == 1
+
+
+def test_milp_auto_falls_back_to_highs_when_rust_errors(clean_env):
+    import discopt.solver as S
+
+    clean_env.setattr(S, "_solve_milp_simplex", _forced_error("native-milp"))
+    r = _plain_milp().solve(time_limit=30)
     assert r.status == "optimal" and r.objective == pytest.approx(14.5)
     assert r.algorithm_route.startswith("highs-milp"), r.algorithm_route
-    assert _ENGINE_FALLBACK_NOTE not in r.algorithm_route
+    assert _ENGINE_FALLBACK_NOTE in r.algorithm_route
+    assert r.solver_stats["lp/engine_fallback"] == 1
 
 
-# --- review round (PR #2233) -------------------------------------------------------
+@pytest.mark.parametrize(
+    "pin", [("DISCOPT_LP_ENGINE", "rust"), ("DISCOPT_LP_MILP_BACKEND", "rust")]
+)
+def test_a_pinned_rust_error_is_reported_not_retried(clean_env, pin):
+    import discopt.solver as S
+
+    clean_env.setenv(*pin)
+    clean_env.setattr(S, "_solve_milp_simplex", _forced_error("native-milp"))
+    assert _plain_milp().solve(time_limit=30).status == "error"
+    clean_env.setattr(S, "_solve_lp", _forced_error("rust-lp"))
+    assert _plain_lp().solve(time_limit=30).status == "error"
 
 
-def _forced_highs_error(*_a, **_k):
-    from discopt.modeling.core import SolveResult
+def test_no_fallback_without_highspy(clean_env):
+    import discopt.solver as S
 
-    return SolveResult(status="error", algorithm_route="highs-lp: forced error (test)")
+    clean_env.setitem(sys.modules, "highspy", None)
+    clean_env.setattr(S, "_solve_milp_simplex", _forced_error("native-milp"))
+    assert _plain_milp().solve(time_limit=30).status == "error"
+
+
+def test_when_both_engines_error_the_rust_error_is_reported(clean_env):
+    import discopt.solver as S
+
+    clean_env.setattr(S, "_solve_lp", _forced_error("rust-lp"))
+    clean_env.setattr(S, "_solve_lp_highs", _forced_error("highs-lp"))
+    r = _plain_lp().solve(time_limit=30)
+    assert r.status == "error"
+    assert r.algorithm_route.startswith("rust-lp"), r.algorithm_route
 
 
 def test_empty_selector_values_mean_unset(clean_env):
@@ -174,16 +239,11 @@ def test_empty_selector_values_mean_unset(clean_env):
     for v in _SEAM_VARS:
         clean_env.setenv(v, "  ")
     assert _lp_engine() == "auto"
-    assert (_lp_backend(), _lp_milp_backend(), _resolve_iis_engine(None)) == ("highs",) * 3
+    assert (_lp_backend(), _lp_milp_backend(), _resolve_iis_engine(None)) == ("rust",) * 3
     assert _lp_engine_falls_back("DISCOPT_LP_BACKEND", "DISCOPT_LP_MILP_BACKEND")
-    r = _huge_box_lp().solve(time_limit=60)
-    _check_huge_box(r)
-    assert _ENGINE_FALLBACK_NOTE in r.algorithm_route
 
 
-def test_lp_fallback_passes_the_caller_gap_tolerances(clean_env):
-    """The Rust fallback gets the same gap tolerances the pinned-Rust route gets, and
-    names its engine like the main route does."""
+def test_lp_primary_gets_the_caller_gap_tolerances(clean_env):
     import discopt.solver as S
 
     seen = []
@@ -198,12 +258,18 @@ def test_lp_fallback_passes_the_caller_gap_tolerances(clean_env):
     _check_huge_box(r)
     assert seen == [(1e-3, 1e-5)], seen
     assert r.algorithm_route.startswith("rust-lp: discopt LP solve, "), r.algorithm_route
-    assert _ENGINE_FALLBACK_NOTE in r.algorithm_route
 
 
-def test_highs_options_block_the_fallback(clean_env):
-    """``highs_options`` are a request for HiGHS: a HiGHS error under them is reported,
-    not answered by an engine that never saw the options."""
+def test_highs_options_select_highs_and_report_its_error(clean_env):
+    """``highs_options`` are a request for HiGHS: under ``auto`` the solve takes the
+    HiGHS route, and a HiGHS error under them is reported, not answered by an engine
+    that never saw the options."""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # the options must be used, not warned about
+        r = _plain_milp().solve(time_limit=30, highs_options={"output_flag": False})
+    assert r.status == "optimal" and r.algorithm_route.startswith("highs-milp")
     r = _huge_box_lp().solve(time_limit=60, highs_options={"output_flag": False})
     assert r.status == "error", (r.status, r.algorithm_route)
     assert _ENGINE_FALLBACK_NOTE not in (r.algorithm_route or "")
@@ -212,8 +278,8 @@ def test_highs_options_block_the_fallback(clean_env):
 
 
 def test_relu_native_cut_milp_falls_back_too(clean_env):
-    """The #2157 ReLU native-cut MILP branch shares the auto fallback: a HiGHS error
-    there is re-solved on the Rust engine with node separation, not returned."""
+    """The #2157 ReLU native-cut MILP branch shares the auto fallback: a Rust error
+    there is re-solved on HiGHS with root separation, not returned."""
     import discopt.solver as S
     from discopt.ml import DenseLayer, NetworkDefinition, NNFormulation
 
@@ -234,18 +300,18 @@ def test_relu_native_cut_milp_falls_back_too(clean_env):
     m, nn = build()
     ref = m.solve(time_limit=60, cut_callback=nn.cut_callback)
     assert ref.status == "optimal" and ref.algorithm_route.startswith("native-relu-cuts")
-    assert "HiGHS" in ref.algorithm_route
+    assert "Rust MILP engine" in ref.algorithm_route
 
-    clean_env.setattr(S, "_solve_milp_highs", _forced_highs_error)
+    clean_env.setattr(S, "_solve_milp_simplex", _forced_error("native-milp"))
     m, nn = build()
     r = m.solve(time_limit=60, cut_callback=nn.cut_callback)
     assert r.status == "optimal", (r.status, r.algorithm_route)
     assert r.objective == pytest.approx(ref.objective, abs=1e-6)
-    assert "Rust MILP engine" in r.algorithm_route, r.algorithm_route
+    assert "HiGHS" in r.algorithm_route, r.algorithm_route
     assert _ENGINE_FALLBACK_NOTE in r.algorithm_route
     assert r.solver_stats["lp/engine_fallback"] == 1
 
-    clean_env.setenv("DISCOPT_LP_ENGINE", "highs")  # pinned: no fallback
+    clean_env.setenv("DISCOPT_LP_ENGINE", "rust")  # pinned: no fallback
     m, nn = build()
     assert m.solve(time_limit=60, cut_callback=nn.cut_callback).status == "error"
 
@@ -256,5 +322,5 @@ def test_mip_nlp_trace_names_the_engine_that_answered(clean_env):
     from discopt.solvers import mip_nlp
 
     fell_back = SolveResult(status="optimal", solver_stats={"lp/engine_fallback": 1})
-    assert mip_nlp._answering_lp_engine(fell_back, S) == "rust"
-    assert mip_nlp._answering_lp_engine(SolveResult(status="optimal"), S) == "highs"
+    assert mip_nlp._answering_lp_engine(fell_back, S) == "highs"
+    assert mip_nlp._answering_lp_engine(SolveResult(status="optimal"), S) == "rust"

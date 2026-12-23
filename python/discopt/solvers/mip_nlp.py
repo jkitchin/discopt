@@ -395,11 +395,11 @@ def _try_integer_free_lp(
 
 
 def _answering_lp_engine(result: SolveResult, solver_module: Any) -> str:
-    """The engine that produced *result*: ``"rust"`` after an ``auto`` fallback, else the
-    selected one (``_lp_backend()`` names the engine tried first, not the one that
+    """The engine that produced *result*: ``"highs"`` after an ``auto`` fallback, else
+    the selected one (``_lp_backend()`` names the engine tried first, not the one that
     answered)."""
     if (result.solver_stats or {}).get("lp/engine_fallback"):
-        return "rust"
+        return "highs"
     return str(solver_module._lp_backend())
 
 
