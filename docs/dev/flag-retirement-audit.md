@@ -1957,3 +1957,14 @@ Panels in performance-plan section 206. All six on MIPLIB-38 (3 orderings, 20 s,
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_FAILED_NODE_INT_SPLIT` (`solver.py`, the unproven-sentinel sweep of the spatial B&B) | A node whose relaxation failed without an infeasibility proof was fathomed unproven, which ends the solve `unknown` or `feasible`. If an integer column of its box is not fixed, the node is instead kept open at its parent's bound and split on that column through the tree's hint arm (`x <= v` / `x >= v + 1`, an exhaustive cover that is never fathomed, so the #467 dead end of `DISCOPT_NARROW_BOX_BRANCH` does not arise). | In-repo `minlplib_nl` corpus, 74 instances at 6 s: the split fired on none, so it is neutral there. 150 random integer models with `max`/`min`/`abs` rows checked against enumeration, 8 s: uncertified 10 (7 `unknown`) OFF, 4 (0 `unknown`) ON, no wrong answer in either arm, 90 s vs 96 s of solve time. | **Graduated**, default ON; `=0` is the opt-out. |
+
+### Rows added 2026-12-23 (#2827: heuristics that stop on what they achieved)
+
+Panel of both together in performance-plan section 211: 238 instances at 30 s, 0 problems in 467
+incumbent checks, certified 149 -> 151, none lost, wall over the 149 certified in both arms
+760.5 -> 697.7 s.
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_MULTISTART_EXHAUSTED_STOP` (`primal_heuristics.multistart_exhausted_stop`; passed by both `solver.py` call sites of `continuous_multistart`) | The continuous multistart stops once its starts have probably seen every local minimum (Boender and Rinnooy Kan 1987). Counts solves, so also active under `deterministic`. Primal only. | Replay over 320 traced instances: 95 of 432 s of multistart saved, a worse value on 2. Panel above. | **Graduated** -- default ON, `=0` opts out. |
+| `DISCOPT_NATIVE_HOOK_YIELD` (`solver._native_hook_yield_enabled`, `_HookYield`; probe `tree/primal_hook_declined`) | The kernel's in-tree NLP hook declines a call while the time of its calls since the last improvement exceeds 1.5 s plus a tenth of the tree's. Off under `deterministic`. Primal only. | 14 integer instances, 3 reps: no certificate lost, genpooling_lee1 24.6 -> 19.6 s; sfacloc1_3_80 (uncertified) ends at a worse incumbent in 2 of 3. Panel above. | **Graduated** -- default ON, `=0` opts out. |

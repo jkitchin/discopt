@@ -324,6 +324,12 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Less time spent on primal heuristics that find nothing new (#2827).** The multistart on
+  continuous models stops once its starts have probably seen every local optimum, and the
+  local NLP inside the native tree is called less often while it finds nothing. Same node
+  counts and optima on the issue's instances, in 23% less time.
+  `DISCOPT_MULTISTART_EXHAUSTED_STOP=0` and `DISCOPT_NATIVE_HOOK_YIELD=0` restore the old
+  behaviour.
 - **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
   with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
   model with a constant objective it may run until 95% of the time limit instead of 85%

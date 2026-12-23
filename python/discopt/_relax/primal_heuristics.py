@@ -2648,6 +2648,48 @@ def subnlp(
     return x_out, obj
 
 
+#: #2827: relative distance at which two local optima count as the same value; two
+#: converged solves of one optimum differ by up to 1e-6 or so.
+_MULTISTART_SAME_RTOL = 1e-5
+
+
+def multistart_exhausted_stop() -> bool:
+    """``DISCOPT_MULTISTART_EXHAUSTED_STOP`` (#2827), default ON; ``=0`` opts out.
+
+    The ``exhausted_stop`` a solve passes to :func:`continuous_multistart`. Read at
+    call time.
+
+    Without it the only stops are the start count, the deadline and (native seed only)
+    a wall-clock stall of at least 2 s. On ``demo7`` all 64 starts end at the same
+    optimum: 1.9 s of a 3.3 s solve that needs 3 nodes. The rule counts solves, not
+    seconds, so it is also active under ``deterministic``.
+
+    Entry experiment (every start traced on the 384 continuous, not proven convex
+    MINLPLib instances of 2 to 200 columns, the rule replayed as a prefix cut; 320
+    reach the multistart): it acts on 158, cuts 95 s of 432 s of multistart, and gives
+    up a better point on 2 (st_e04, hybriddynamic_varcc). Stopping at 5 returns to the
+    best value instead cuts 144 s and gives one up on 8. ``performance-plan.md`` §211.
+
+    Primal only: the multistart offers a point to the caller's verification; no bound
+    or certificate rests on when it stops.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_MULTISTART_EXHAUSTED_STOP", default=True)
+
+
+def _minima_exhausted(n_minima: int, n_solves: int) -> bool:
+    """The Bayesian stopping rule of Boender and Rinnooy Kan (Math. Program. 37, 1987)
+    for a multistart that has seen ``n_minima`` distinct local minima in ``n_solves``
+    local solves: the posterior mean ``w (n - 1) / (n - w - 2)`` of the total number of
+    local minima exceeds the number seen by at most one half. One minimum takes 7
+    solves, two take 16, three take 29."""
+    spare = n_solves - n_minima - 2
+    if n_minima < 1 or spare <= 0:
+        return False
+    return n_minima * (n_solves - 1) / spare <= n_minima + 0.5
+
+
 @attributed("continuous_multistart")
 @_stops_at_solve_deadline
 def continuous_multistart(
@@ -2665,6 +2707,7 @@ def continuous_multistart(
     stall_rtol: float = 1e-6,
     stats: Optional[dict] = None,
     held_x: Optional[np.ndarray] = None,
+    exhausted_stop: bool = False,
 ) -> Optional[tuple[np.ndarray, float]]:
     """Stratified continuous multistart for pure-continuous nonconvex models.
 
@@ -2733,6 +2776,10 @@ def continuous_multistart(
             of running every start. It does not change what is returned: a start
             is still kept on its own merit and the caller still re-verifies. Only
             read when ``stall_floor_s`` is set.
+        exhausted_stop: Stop once the starts have probably seen every local minimum
+            they can reach (:func:`_minima_exhausted`, #2827). Only constraint-verified
+            local optima count, told apart by value. ``False`` (the default) runs
+            every start. ``stats["exhausted_stop"]`` counts the stops.
 
     Returns:
         ``(x, obj)`` for the best constraint-feasible local optimum found that
@@ -2763,6 +2810,9 @@ def continuous_multistart(
     t_imp: Optional[float] = None
     stall_ref = math.inf  # the best value at the last clock reset
     held = False
+    # #2827: the distinct local minimum values seen, and the verified solves behind them.
+    minima: list[float] = []
+    n_verified = 0
     if (
         stall_floor_s is not None
         and held_x is not None
@@ -2786,6 +2836,10 @@ def continuous_multistart(
     for i in range(n_starts):
         remaining = np.inf if deadline is None else deadline - _now()
         if remaining <= 0.05:
+            break
+        if exhausted_stop and _minima_exhausted(len(minima), n_verified):
+            if stats is not None:
+                stats["exhausted_stop"] = stats.get("exhausted_stop", 0) + 1
             break
         if (
             stall_floor_s is not None
@@ -2814,13 +2868,17 @@ def continuous_multistart(
         if res.x is None or res.objective is None:
             continue
         obj = float(res.objective)
-        if not np.isfinite(obj) or obj >= best_obj:
+        if not np.isfinite(obj) or (obj >= best_obj and not exhausted_stop):
             continue
         x_out = np.asarray(res.x, dtype=np.float64)
         if not _check_constraint_feasibility(evaluator, x_out, tol=feas_tol):
             continue
         # Keep the verified objective consistent with the evaluator.
         obj = float(evaluator.evaluate_objective(x_out))
+        if exhausted_stop and math.isfinite(obj):
+            n_verified += 1
+            if not any(abs(obj - v) <= _MULTISTART_SAME_RTOL * max(1.0, abs(v)) for v in minima):
+                minima.append(obj)
         if obj < best_obj:
             best_obj = obj
             best_x = x_out.copy()

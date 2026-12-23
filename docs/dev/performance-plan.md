@@ -28492,3 +28492,70 @@ run (4 repetitions), and cvxnonsep_psig30, a convex model that skips the dive, 4
 with the same files under a different driver script.
 
 Never solved in any arm here: cold17_95, cool12_95, cool14, cool14_95, freezing30_95.
+
+## 211. #2827: two primal heuristics stop on what they have achieved (2026-12-23)
+
+**Problem.** With eight optional primal switches off, 29 MINLPLib instances solved in 28% less
+time with the same node count. Off is not the fix: `batch0812_nc` then runs out of its 30 s.
+
+**Attribution** (`main` at `916af8f`, 30 s, the solve's own heuristic ledger). The issue's nine
+rows reproduce, node counts included. Two of the eight switches account for the time:
+
+- **`continuous_multistart`.** On `demo7` all 64 starts end at one optimum, 1.9 s of 3.3 s;
+  `launch` is the same. The native seed's stall rule (132.2) waits at least 2 s, longer than
+  these trees take, and the Python tree's call had no stall rule.
+- **The in-tree NLP hook** (`DISCOPT_NATIVE_NLP_PRIMAL`). On `genpooling_lee1` all 7 calls ran
+  into the 1 s cap without a point: 7.1 s of 23.6 s. Its schedule did not look at results.
+
+### 211.1 The multistart: a Bayesian stopping rule
+
+`DISCOPT_MULTISTART_EXHAUSTED_STOP`. Boender and Rinnooy Kan (1987, `boender1987bayesian`): with
+`w` distinct local minima seen in `n` local solves, the expected total is `w (n-1) / (n-w-2)`;
+stop once that is at most `w + 0.5`. One minimum takes 7 solves, two take 16, three take 29.
+
+**Entry experiment.** Every start traced, with the stall rule off, on the 384 continuous MINLPLib
+instances of 2 to 200 columns not listed as convex; 320 reach the multistart. Each rule replayed
+as a prefix cut on top of the shipped stall rule, 432 s of multistart in all. "Worse" counts
+instances whose best value is worse by more than 1e-5 relative.
+
+| rule | saved | worse |
+|---|---|---|
+| Boender and Rinnooy Kan | 95 s | 2 (st_e04, hybriddynamic_varcc) |
+| the same with `w + 1` | 133 s | 8 |
+| 5 returns to the best value | 144 s | 8 |
+| 8 returns to the best value | 106 s | 4 |
+| no optimum seen only once, at least 8 solves | 117 s | 3 |
+
+The published rule and threshold ship.
+
+### 211.2 The hook: a contingent on fruitless time
+
+`DISCOPT_NATIVE_HOOK_YIELD`. The hook adds up the wall of its calls since the last one that
+improved the incumbent and declines a call while that exceeds 1.5 s + 0.1 x (tree wall). An
+improvement clears it. Probe: `tree/primal_hook_declined`. Off under `deterministic`.
+
+A first version allowed 0.5 s, so one capped failure stopped the hook. **Rejected:** it cost
+`sfacloc1_3_80` the success that followed (8.842 -> 9.132, 3 of 3 runs). On the 13 instances of a
+92-instance integer sample where that version declined a call, plus `batch0812_nc` (30 s, 3 reps,
+3 at a time), what ships against OFF: no certificate lost; genpooling_lee1 24.6 -> 19.6 s and
+waternd1 13.9 -> 12.4 s at equal nodes; genpooling_lee2 certified 2/3 -> 3/3. A share of 0.25
+in place of 0.1 was no better.
+
+### 211.3 Panel of both
+
+`flag_onoff_corpus_panel.py --flag DISCOPT_MULTISTART_EXHAUSTED_STOP,DISCOPT_NATIVE_HOOK_YIELD`,
+30 s, 3 jobs on 4 cores, 238 instances: the in-repo corpus, the integer sample (nonconvex, at
+most 300 columns, seed 2827) and the continuous instances where 211.1 saves 0.2 s or loses a
+point.
+
+- **0 problems**, 467 incumbent checks. Certified **149 -> 151**, none lost.
+- Certified in both arms (149): 760.5 -> 697.7 s, geomean of (t + 1 s) 0.92 (sd of the log ratio
+  0.16). 0.83 on the 67 continuous extras, 1.00 on the other 82. Node counts equal on 141.
+- The issue's nine rows: 61.1 -> 47.1 s, node counts equal. `batch0812_nc`, `parallel` and
+  `gasprod_sarawak01` keep their node counts and stay certified.
+
+**Costs.** `sfacloc1_3_80`, uncertified in either arm, ends at 9.006 instead of 8.842 in 2 of 3
+runs and in the panel. `st_e04` needs 89 nodes instead of 71. Haverly 2
+(q-formulation, RLT rows and kernel presolve off) shows how the multistart rule misses: its
+first 7 starts all end at 400 and the 8th at 600, so the tree starts from 400 and takes 99
+nodes instead of 39, with the same certified optimum.

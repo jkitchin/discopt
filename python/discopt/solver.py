@@ -2532,6 +2532,60 @@ _NATIVE_REPAIR_MAX_S = 5.0
 _NATIVE_HOOK_MAX_S = 1.0
 
 
+#: #2827: fruitless in-tree NLP wall the hook may spend before its rate limit applies.
+#: One call that runs to :data:`_NATIVE_HOOK_MAX_S` and finds nothing is allowed, a
+#: second in a row arms the limit. At half a capped call a single failure armed it, and
+#: ``sfacloc1_3_80`` lost the 0.7 s success that followed (8.842 -> 9.132, 3 of 3 runs).
+_NATIVE_HOOK_FREE_S = 1.5 * _NATIVE_HOOK_MAX_S
+#: #2827: fruitless in-tree NLP wall allowed per second of tree search, past the free
+#: amount.
+_NATIVE_HOOK_TREE_SHARE = 0.1
+
+
+def _native_hook_yield_enabled() -> bool:
+    """``DISCOPT_NATIVE_HOOK_YIELD`` (#2827), default ON; ``=0`` restores the unlimited
+    schedule. Read when the hook is built.
+
+    The in-tree NLP hook is called O(log nodes) times plus once per kernel incumbent,
+    whatever its calls have achieved. On ``genpooling_lee1`` all 7 calls ran into the
+    1 s cap without converging: 7.1 s of a 23.6 s solve for nothing. ON, the hook
+    keeps the wall of the calls that did not improve the incumbent, and declines a
+    call while that wall exceeds ``_NATIVE_HOOK_FREE_S + _NATIVE_HOOK_TREE_SHARE *
+    (tree wall)``, the tree wall being the time since the hook's first call less the
+    hook's own. A call that improves the incumbent clears the account, so a hook that
+    pays keeps its schedule.
+
+    Measured on the 14 integer instances where a stricter setting declined calls or
+    #2827 named a risk (30 s, 3 reps, ON vs OFF): no certificate lost, genpooling_lee1
+    24.6 -> 19.6 s and waternd1 13.9 -> 12.4 s at equal node counts. The cost:
+    sfacloc1_3_80, uncertified either way, ends at 9.006 instead of 8.842 in 2 of 3.
+    ``performance-plan.md`` §211.
+
+    Primal only: a declined call offers no point, so no bound or certificate rests on
+    it. Off under ``deterministic`` (it compares two measured walls, #912 role 2).
+    """
+    return _env_flag("DISCOPT_NATIVE_HOOK_YIELD", default=True)
+
+
+class _HookYield:
+    """The #2827 account of one hook: fruitless wall against tree wall."""
+
+    def __init__(self) -> None:
+        self.fruitless = 0.0  # wall of the calls since the last improvement
+        self.spent = 0.0  # wall of every call
+        self.first: Optional[float] = None
+
+    def allows(self, now: float) -> bool:
+        if self.first is None:
+            self.first = now
+        tree = max(0.0, now - self.first - self.spent)
+        return self.fruitless <= _NATIVE_HOOK_FREE_S + _NATIVE_HOOK_TREE_SHARE * tree
+
+    def charge(self, wall: float, improved: bool) -> None:
+        self.spent += wall
+        self.fruitless = 0.0 if improved else self.fruitless + wall
+
+
 def _native_kernel_source_only_failure(model, x_flat, source) -> bool:
     """``True`` when ``x_flat`` verifies on the factorable lift but not on its source.
 
@@ -2658,9 +2712,22 @@ def _native_kernel_primal_hook(
     Every call is counted in ``counts`` (attached as ``hook.counts``) so the caller
     can report the hook's firings next to the kernel's own counters.
     """
-    counts = {"calls": 0, "verified": 0}
+    counts = {"calls": 0, "verified": 0, "declined": 0}
+    account = _HookYield() if _native_hook_yield_enabled() and not _tuning().deterministic else None
 
     def hook(x, incumbent):
+        t0 = time.perf_counter()
+        if account is None:
+            return run(x, incumbent)
+        if not account.allows(t0):
+            counts["calls"] += 1
+            counts["declined"] += 1
+            return None
+        out = run(x, incumbent)
+        account.charge(time.perf_counter() - t0, out is not None)
+        return out
+
+    def run(x, incumbent):
         # No ``except``: the kernel binding re-raises whatever this raises once the
         # tree returns, and the kernel call is not wrapped (#1520), so a defect here
         # surfaces as an error rather than as "no improvement" (CLAUDE.md §7).
@@ -3417,7 +3484,8 @@ def _kernel_seed_stall_enabled() -> bool:
 _KERNEL_SEED_STALL_FLOOR_S = 2.0
 
 #: #2430: ``armed`` (the multistart ran with the stall stop) and ``stall_stop`` (the
-#: stop ended it) -- the probe counter (CLAUDE.md section 6).
+#: stop ended it) -- the probe counter (CLAUDE.md section 6). Also ``exhausted_stop``
+#: (#2827: the starts had probably seen every local minimum).
 KERNEL_SEED_STALL_STATS: "collections.Counter[str]" = collections.Counter()
 
 
@@ -4105,7 +4173,10 @@ def _native_kernel_seed_candidates(
 
     if not int_pos and time.perf_counter() < deadline:
         try:
-            from discopt._relax.primal_heuristics import continuous_multistart
+            from discopt._relax.primal_heuristics import (
+                continuous_multistart,
+                multistart_exhausted_stop,
+            )
 
             _stall = (
                 _KERNEL_SEED_STALL_FLOOR_S
@@ -4130,6 +4201,7 @@ def _native_kernel_seed_candidates(
                     if held and held[0] is not None and _kernel_seed_stall_held_enabled()
                     else None
                 ),
+                exhausted_stop=multistart_exhausted_stop(),
             )
             if cand is not None and cand[0] is not None:
                 yield from _seed_emit(origin, "continuous_multistart", cand[0])
@@ -5599,23 +5671,24 @@ def _try_native_spatial_kernel(
     # #2289: both hooks are interpreted Python called from inside the kernel's
     # ``charge("rust")`` region below; ``as_interpreted`` keeps them out of it.
     solve_kwargs["incumbent_value"] = _timing.as_interpreted(_pricer)
+    _hook_counts: Optional[dict] = None
     # The hook's local solve needs a KKT-valid NLP backend (POUNCE or cyipopt,
     # ``_solve_node_nlp_kkt``); with neither installed there is nothing for it to
     # run, so the kernel searches without it instead of raising cyipopt's
     # ImportError out of the tree (#2420: a minimal install without POUNCE).
     if _tuning().native_nlp_primal and _default_nlp_solver() in ("pounce", "ipopt"):
-        solve_kwargs["primal_hook"] = _timing.as_interpreted(
-            _native_kernel_primal_hook(
-                model,
-                source,
-                sign,
-                off,
-                n_orig,
-                outer_deadline,
-                nlp_options=nlp_options,
-                price=_pricer,
-            )
+        _hook = _native_kernel_primal_hook(
+            model,
+            source,
+            sign,
+            off,
+            n_orig,
+            outer_deadline,
+            nlp_options=nlp_options,
+            price=_pricer,
         )
+        _hook_counts = _hook.counts  # type: ignore[attr-defined]
+        solve_kwargs["primal_hook"] = _timing.as_interpreted(_hook)
     # #2441 item 7: the in-tree LNS heuristics (DINS, GINS, ALNS), on a
     # node-count schedule through the kernel's LNS hook. Built before the presolve
     # rewraps the callbacks: its sub-trees solve the original ``spec`` with the
@@ -6095,6 +6168,8 @@ def _try_native_spatial_kernel(
     _native_stats["tree/primal_hook_improvements"] = float(
         int(res.get("n_primal_hook_improvements") or 0)
     )
+    # #2827: calls the hook declined because its earlier ones had bought nothing.
+    _native_stats["tree/primal_hook_declined"] = float((_hook_counts or {}).get("declined", 0))
     _hook_led = _heuristic_ledger.current()
     if _hook_led is not None and res.get("n_primal_hook_improvements"):
         _hook_led.record_counts(
@@ -31099,7 +31174,10 @@ def solve_model(
                 and _root_heur_nlp_entry_ok(evaluator)
             ):
                 try:
-                    from discopt._relax.primal_heuristics import continuous_multistart
+                    from discopt._relax.primal_heuristics import (
+                        continuous_multistart,
+                        multistart_exhausted_stop,
+                    )
 
                     _cms_inc = tree.incumbent()
                     _cms_inc_obj = (
@@ -31122,6 +31200,7 @@ def solve_model(
                             ),
                         ),
                         incumbent_obj=_cms_inc_obj,
+                        exhausted_stop=multistart_exhausted_stop(),
                     )
                     _observe_heur_nlp(time.perf_counter() - _t_cms)
                     if _cms is not None:

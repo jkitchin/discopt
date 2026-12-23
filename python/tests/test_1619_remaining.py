@@ -214,6 +214,10 @@ def test_native_kernel_branching_does_not_depend_on_units(monkeypatch, flag, exp
     # #2430: with the kernel presolve on, its reductions also even out the three trees
     # (35 / 35 / 35 nodes with the absolute-width rule), so it is pinned off here.
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
+    # #2827: the trees are compared from one seed. In unit 1 the first 7 multistart
+    # starts all end at the 400 optimum and the 8th at 600, so the exhausted-minima stop
+    # seeds that unit alone with 400 (99 / 39 / 39 nodes): the seed, not the branching.
+    monkeypatch.setenv("DISCOPT_MULTISTART_EXHAUSTED_STOP", "0")
     pool = _pooling()
     nodes, objs = [], []
     for unit in (1, 10, 100):
