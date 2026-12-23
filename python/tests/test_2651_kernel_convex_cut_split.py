@@ -84,7 +84,10 @@ def test_flag_reaches_the_kernel_and_opts_out(monkeypatch):
     assert r1.bound <= OPT + 1e-6
 
     monkeypatch.setenv("DISCOPT_KERNEL_CONVEX_CUT_SPLIT", "0")
-    r0 = _issue_model().solve(nlp_solver="pounce", time_limit=2)
+    # A node budget, not a wall clock: with `time_limit=2` a coverage-traced CI
+    # runner ran out of the 2 s and returned without the kernel's stats
+    # (`certificate/repair_declined: deadline`). The time limit is a backstop.
+    r0 = _issue_model().solve(nlp_solver="pounce", max_nodes=50, deterministic=True, time_limit=120)
     s0 = r0.solver_stats or {}
     assert s0.get("tree/nodes") is not None, "solve did not take the native kernel"
     assert s0.get("tree/cut_forms") == 1.0
