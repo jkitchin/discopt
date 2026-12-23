@@ -243,3 +243,29 @@ def test_a_parameter_as_divisor_or_exponent_stays_linear(monkeypatch, engine, fo
     r = m.solve(time_limit=30)
     assert r.status == "optimal" and r.objective == pytest.approx(-3.0, abs=1e-6)
     assert r.gap_certified
+
+
+def test_analytic_separation_gradients_on_a_model_with_an_array(monkeypatch):
+    # The probe point had one entry per variable instead of one per column, so ``s``,
+    # declared after the arrays, was read past its end: ``IndexError`` out of ``solve``.
+    from discopt._relax import uniform_relax
+
+    calls = []
+    original = uniform_relax._Builder._compiled_analytic
+
+    def spy(self, node):
+        calls.append(original(self, node))
+        return calls[-1]
+
+    monkeypatch.setattr(uniform_relax._Builder, "_compiled_analytic", spy)
+    monkeypatch.setenv("DISCOPT_ANALYTIC_SEPGRAD", "1")
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    m = dm.Model()
+    x = m.continuous("x", shape=4, lb=-1, ub=2)
+    s = m.continuous("s", lb=0.1, ub=5)
+    m.minimize(dm.exp(x[0] * x[1]) + dm.log(s) * x[2] - x[3])
+    m.subject_to(x[0] ** 2 / s + x[1] ** 2 <= 2)
+    r = m.solve(time_limit=30)
+    assert calls and all(c is not None for c in calls)
+    assert r.status == "optimal"
+    assert len(uniform_relax._Builder._analytic_probe_point([x, s])) == 5

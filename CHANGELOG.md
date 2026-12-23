@@ -56,6 +56,10 @@ The release procedure that produces these entries is documented in
 - **Linear MILPs with parameters are no longer refused at random.** Models built from many
   products of parameters and sums could fail with "the Rust MILP engine declined a model",
   depending on memory reuse, and `x / p + q * (x + y)` failed every time.
+- **`DISCOPT_ANALYTIC_SEPGRAD=1` no longer crashes on models with array variables.** Its test
+  point had one entry per variable instead of one per element, so a scalar declared after an
+  array raised `IndexError`. The flag is off by default; results without it do not change,
+  but with it node counts on array models can.
 
 - **Convex models with unbounded variables are certified.** Least squares, convex QPs,
   mixed-integer convex QPs and quadratics plus `exp` in free variables reached the optimum but
@@ -402,6 +406,10 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **A parameter whose value is infinite or NaN is refused at `solve()`.** Setting a parameter
+  to `inf` to switch off a row such as `x <= p` now raises a `ValueError` naming the parameter
+  and the row; it used to crash, run out the time limit or return an uncertified point. Write
+  `x <= float("inf")` directly, or leave the row out.
 - **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
   with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
   model with a constant objective it may run until 95% of the time limit instead of 85%
