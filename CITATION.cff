@@ -28,5 +28,5 @@ keywords:
   - numpy
   - mixed-integer
   - convex relaxation
-version: 0.17.0
-date-released: 2026-12-19
+version: 0.18.0
+date-released: 2026-12-23

@@ -3,7 +3,7 @@
 POUNCE writes its ``pounce.solve-report/v1`` document -- the same JSON as
 ``pounce --json-output <path> --json-detail full`` -- only to a path handed to
 ``Problem.solve(report_path=..., report_detail=...)``. There is no in-memory
-variant (none as of 0.16.0; not re-checked at the 0.17.0 bump), so this module
+variant (none as of pounce-solver 0.24.1, re-checked at the 0.18.0 bump), so this module
 routes the report through a private temporary directory, parses it, and removes the
 file before returning.
 
