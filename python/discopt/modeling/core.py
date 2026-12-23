@@ -1216,15 +1216,30 @@ class Expression:
     # depends on: body ``sense`` 0.
 
     def __le__(self, other):
-        rhs = other if isinstance(other, Expression) else _wrap(other)
+        if isinstance(other, Expression):
+            rhs = other
+        else:
+            rhs = _wrap(other)
+            if not _all_finite(rhs.value):
+                self, rhs = _finite_comparison(self, rhs, "<=")
         return Constraint(BinaryOp("-", self, rhs), sense="<=", rhs=0.0)
 
     def __ge__(self, other):
-        lhs = other if isinstance(other, Expression) else _wrap(other)
+        if isinstance(other, Expression):
+            lhs = other
+        else:
+            lhs = _wrap(other)
+            if not _all_finite(lhs.value):
+                self, lhs = _finite_comparison(self, lhs, ">=")
         return Constraint(BinaryOp("-", lhs, self), sense="<=", rhs=0.0)
 
     def __eq__(self, other):
-        rhs = other if isinstance(other, Expression) else _wrap(other)
+        if isinstance(other, Expression):
+            rhs = other
+        else:
+            rhs = _wrap(other)
+            if not _all_finite(rhs.value):
+                self, rhs = _finite_comparison(self, rhs, "==")
         return Constraint(BinaryOp("-", self, rhs), sense="==", rhs=0.0)
 
     def __ne__(self, other):
@@ -3071,6 +3086,51 @@ _SPARSE_OPERAND_HINT = (
 )
 
 
+def _all_finite(value: np.ndarray) -> bool:
+    """Whether every entry of a numeric array is finite. The 0-d case, one call per
+    scalar row, skips numpy's reduction."""
+    if value.ndim == 0:
+        return math.isfinite(value)
+    return bool(np.isfinite(value).all())
+
+
+def _finite_rhs(rhs: np.ndarray, sense: str) -> tuple[np.ndarray, np.ndarray]:
+    """``(keep, rhs)`` such that ``keep * body <sense> rhs`` is ``body <sense> rhs``
+    with a finite right-hand side.
+
+    An infinite right-hand side is meaningful: ``body <= inf`` always holds, and
+    ``body >= inf`` and ``body == inf`` never do. ``inf`` in a row body is not: no
+    route could solve one, and the residual of such a row is not finite, so the
+    incumbent check gave up on the model's other rows as well. The entries that
+    always hold become ``0 * body <= 0`` and those that never do ``0 * body <= -1``
+    (``>= 1``, ``== 1``), so the row count and the duals keep their positions. NaN
+    has no meaning and is refused.
+    """
+    if np.isnan(rhs).any():
+        raise ValueError(
+            f"the right-hand side of a '{sense}' constraint contains NaN; a constraint "
+            "needs a number (or an infinity, for a row with no limit)."
+        )
+    keep = np.isfinite(rhs)
+    never = {"<=": rhs == -np.inf, ">=": rhs == np.inf, "==": ~keep}[sense]
+    replaced = np.where(keep, rhs, np.where(never, -1.0 if sense == "<=" else 1.0, 0.0))
+    return keep.astype(np.float64), replaced
+
+
+def _require_finite_data(what: str, value: np.ndarray, where: str) -> None:
+    """Refuse a NaN or infinite entry in the coefficient data given to *where*."""
+    if not _all_finite(np.asarray(value)):
+        raise ValueError(f"{where}: {what} contains NaN or an infinite value; it must be finite.")
+
+
+def _finite_comparison(
+    body: "Expression", rhs: "Constant", sense: str
+) -> tuple["Expression", "Expression"]:
+    """The two sides of ``body <sense> rhs``, rewritten by :func:`_finite_rhs`."""
+    keep, finite = _finite_rhs(rhs.value, sense)
+    return BinaryOp("*", Constant(keep), body), Constant(finite)
+
+
 class _ObjectArrayOperand(ValueError):
     """``_wrap`` was handed an object-dtype ndarray (issue #1234).
 
@@ -3809,7 +3869,7 @@ def _find_owning_model(*exprs: Expression) -> Optional["Model"]:
     return None
 
 
-def _iter_model_leaves(*exprs: Expression):
+def _iter_model_leaves(*exprs: Expression, constants: bool = False):
     """Yield every ``Variable`` / ``Parameter`` leaf reachable from *exprs*.
 
     Walks the expression DAG(s) and surfaces the model-owning leaf nodes
@@ -3818,7 +3878,8 @@ def _iter_model_leaves(*exprs: Expression):
     no model and are simply not yielded, so an ownership check built on this
     walker never trips on legitimate constants. Used by the cross-model
     ownership guard (finding M3) to detect a variable/parameter that belongs to
-    a different :class:`Model` than the one it is being solved in.
+    a different :class:`Model` than the one it is being solved in. With
+    ``constants=True`` the ``Constant`` leaves are yielded as well.
 
     Each node is expanded once (by identity): a DAG that reuses a subexpression
     has exponentially many root-to-leaf paths but only linearly many nodes.
@@ -3848,7 +3909,9 @@ def _iter_model_leaves(*exprs: Expression):
             stack.append(node.operand)
         elif isinstance(node, SumOverExpression):
             stack.extend(node.terms)
-        # Constant (and anything without children) contributes no owning leaf.
+        elif constants and isinstance(node, Constant):
+            yield node
+        # Anything else without children contributes no owning leaf.
 
 
 def _logical_backing_vars(expr) -> list:
@@ -9844,7 +9907,12 @@ class Model:
         if n_cols != x.size:
             raise ValueError(f"A has {n_cols} columns but variable '{x.name}' has size {x.size}.")
 
+        _require_finite_data("A", A.data, "add_linear_constraints")
         b = np.broadcast_to(np.asarray(b, dtype=np.float64), (m_rows,)).copy()
+        if not _all_finite(b):
+            keep, b = _finite_rhs(b, sense)
+            A = sp.csr_matrix(sp.diags(keep) @ A)
+            A.eliminate_zeros()
         # A scalar variable goes through the column-map path, which references it by
         # its variable node. The single-variable builder call emits ``x[0]`` (an Index
         # node), which on a scalar variable lost the row: a one-variable model read
@@ -9934,6 +10002,8 @@ class Model:
                 f"c has {c.shape[0]} elements but variable '{x.name}' has size {x.size}."
             )
         builder = self._get_builder()
+        _require_finite_data("c", c, "add_linear_objective")
+        _require_finite_data("constant", constant, "add_linear_objective")
         if not hasattr(x, "_builder_idx"):
             raise ValueError(f"Variable '{x.name}' is not registered in the builder.")
         builder.set_linear_objective(c, x._builder_idx, constant, sense)
@@ -9997,6 +10067,8 @@ class Model:
         # objective expression, the retained block, the convexity certificate)
         # then sees that one matrix. ``0.5*Q + 0.5*Q'`` rather than ``(Q + Q')/2``
         # so a huge entry cannot overflow; a symmetric Q is left untouched.
+        for _what, _data in (("Q", Q.data), ("c", c), ("constant", constant)):
+            _require_finite_data(_what, _data, "add_quadratic_objective")
         if (Q != Q.T).nnz:
             Q = (0.5 * Q + 0.5 * Q.T).tocsr()
         Q.sum_duplicates()
@@ -15233,20 +15305,21 @@ class Model:
 
     # ── Validation ──
 
-    def _iter_owned_leaves(self):
+    def _iter_owned_leaves(self, constants: bool = False):
         """Yield every ``Variable``/``Parameter`` leaf referenced by this model.
 
         Walks the objective expression and every constraint body (including the
         indicator/disjunctive/SOS/logical constraint families) so the ownership
         guard (M3) sees the same leaves the solver will eventually lower to the
-        flat Rust variable vector.
+        flat Rust variable vector. ``constants=True`` yields the ``Constant``
+        leaves of the objective and the rows too.
         """
         if self._objective is not None:
-            yield from _iter_model_leaves(self._objective.expression)
+            yield from _iter_model_leaves(self._objective.expression, constants=constants)
 
         def _from_constraint(c):
             if isinstance(c, Constraint):
-                yield from _iter_model_leaves(c.body)
+                yield from _iter_model_leaves(c.body, constants=constants)
             elif isinstance(c, _IndicatorConstraint):
                 yield from _iter_model_leaves(c.indicator)
                 yield from _from_constraint(c.constraint)
@@ -15265,7 +15338,7 @@ class Model:
         for c in self._constraints:
             yield from _from_constraint(c)
 
-    def _check_ownership(self):
+    def _check_ownership(self, *, finite: bool = False):
         """Reject expressions that reference a variable/parameter of another model.
 
         A :class:`Variable` carries a flat ``_index`` into *its own* model's
@@ -15286,6 +15359,12 @@ class Model:
         order — index-compatible, so those must pass — while adding new aux
         variables of their own. The identity check accepts both and rejects only
         a genuinely foreign, index-incompatible leaf. One O(DAG) walk per solve.
+
+        ``finite=True`` uses the same walk to refuse a NaN or infinite constant or
+        parameter value. (``x <= inf`` holds none: the comparison rewrites it, see
+        :func:`_finite_rhs`.) No route can solve one: ``inf * x`` and a row whose
+        right-hand side is a NaN parameter ended in an ``OverflowError``, a spent
+        time limit, or a point that violated the model's other rows.
         """
         # Object-identity membership sets for O(1) lookup. For variables, index
         # equality is the real invariant; the identity set is the fast primary
@@ -15293,7 +15372,14 @@ class Model:
         var_ids = {id(v) for v in self._variables}
         param_ids = {id(p) for p in self._parameters}
         n_vars = len(self._variables)
-        for leaf in self._iter_owned_leaves():
+        checked: set[int] = set()
+        for leaf in self._iter_owned_leaves(constants=finite):
+            if finite and isinstance(leaf, (Constant, Parameter)) and id(leaf) not in checked:
+                checked.add(id(leaf))
+                if not _all_finite(leaf.value):
+                    raise ValueError(self._non_finite_leaf_message(leaf))
+            if isinstance(leaf, Constant):
+                continue
             if isinstance(leaf, Parameter):
                 if id(leaf) in param_ids:
                     continue
@@ -15320,6 +15406,28 @@ class Model:
                 f"expression using only variables/parameters declared on model "
                 f"'{self_name}'."
             )
+
+    def _non_finite_leaf_message(self, leaf: Union["Constant", "Parameter"]) -> str:
+        """Name the non-finite *leaf* and the first place in the model that uses it."""
+        where = "the model"
+        if self._objective is not None and any(
+            n is leaf for n in _iter_model_leaves(self._objective.expression, constants=True)
+        ):
+            where = "the objective"
+        else:
+            for i, c in enumerate(self._constraints):
+                if isinstance(c, Constraint) and any(
+                    n is leaf for n in _iter_model_leaves(c.body, constants=True)
+                ):
+                    where = f"constraint {c.name!r}" if c.name else f"constraint {i} (unnamed)"
+                    break
+        bad = leaf.value[~np.isfinite(leaf.value)].flat[0]
+        what = f"parameter {leaf.name!r}" if isinstance(leaf, Parameter) else "a constant"
+        return (
+            f"{where} uses {what} whose value is {bad}; every coefficient, constant and "
+            "parameter value must be finite. For a row with no limit, compare with "
+            'float("inf") directly (`expr <= float("inf")`), or leave the row out.'
+        )
 
     def _unattached_gdp_blocks(self) -> tuple[list, list]:
         """Disjunctive blocks built on this model that never reached it (#1430).
@@ -15647,7 +15755,7 @@ class Model:
 
         self._reject_unattached_gdp_blocks()
         self._reject_escaped_local_vars()
-        self._check_ownership()
+        self._check_ownership(finite=for_solve)
 
     # ── Model statistics ──
 

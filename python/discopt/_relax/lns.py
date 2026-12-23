@@ -1614,6 +1614,8 @@ class InTreeLns:
         out: list[TreeCandidate] = []
         if not pool or self.cols.n_int == 0:
             return out
+        if not (np.isfinite(x_lp).all() and np.isfinite(x_root).all()):
+            return out  # every neighborhood rounds the relaxation points
         for key in due:
             if is_running is not None and not is_running():
                 break

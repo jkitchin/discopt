@@ -431,8 +431,7 @@ pub fn scalarize_for_fbbt(model: &ModelRepr) -> Result<ScalarFbbtView, String> {
                         Some(p) => p,
                         None => {
                             let p = variables.len();
-                            let lo = blk.lb.iter().copied().fold(f64::INFINITY, f64::min);
-                            let hi = blk.ub.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            let hull = Interval::hull(&blk.lb, &blk.ub);
                             variables.push(VarInfo {
                                 name: blk.name.clone(),
                                 // Never probed -- see the struct docs.
@@ -441,8 +440,8 @@ pub fn scalarize_for_fbbt(model: &ModelRepr) -> Result<ScalarFbbtView, String> {
                                 size: blk.size,
                                 shape: blk.shape.clone(),
                                 // One hull interval; the node patch overwrites it.
-                                lb: vec![lo],
-                                ub: vec![hi],
+                                lb: vec![hull.lo],
+                                ub: vec![hull.hi],
                             });
                             proxies.push((p, blk.offset, blk.size));
                             proxy_of[*index] = Some(p);
@@ -1045,16 +1044,9 @@ pub fn run_in_tree_presolve_view(
     let mut full_ub = node_ub.to_vec();
     // Proxy seeds: the hull of the node box over the proxy's elements.
     for &(_, off, size) in &view.proxies {
-        let lo = node_lb[off..off + size]
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
-        let hi = node_ub[off..off + size]
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        full_lb.push(lo);
-        full_ub.push(hi);
+        let hull = Interval::hull(&node_lb[off..off + size], &node_ub[off..off + size]);
+        full_lb.push(hull.lo);
+        full_ub.push(hull.hi);
     }
     debug_assert_eq!(full_lb.len(), view.model.variables.len());
     let mut d = run_in_tree_presolve(&view.model, &full_lb, &full_ub, node_depth, incumbent, opts);
@@ -1127,6 +1119,50 @@ mod tests {
             }],
             variables: vec![vinfo("x", 0.0, 10.0), vinfo("y", 0.0, 10.0)],
             n_vars: 2,
+        }
+    }
+
+    /// `x + y <= 5` plus a constraint `e <= 1` on a block `e` of size 0.
+    fn with_an_empty_block() -> ModelRepr {
+        let mut model = x_plus_y_le_5();
+        let e = model.arena.add(ExprNode::Variable {
+            name: "e".to_string(),
+            index: 2,
+            size: 0,
+            shape: vec![0],
+        });
+        model.constraints.push(ConstraintRepr {
+            body: e,
+            sense: ConstraintSense::Le,
+            rhs: 1.0,
+            name: None,
+        });
+        let mut info = vinfo("e", 0.0, 0.0);
+        info.offset = 2;
+        info.size = 0;
+        info.shape = vec![0];
+        info.lb = vec![];
+        info.ub = vec![];
+        model.variables[1].offset = 1;
+        model.variables.push(info);
+        model
+    }
+
+    #[test]
+    fn a_block_with_no_elements_does_not_make_the_node_infeasible() {
+        let model = with_an_empty_block();
+        for expand in [Some(true), Some(false)] {
+            let opts = InTreePresolveOptions {
+                depth_stride: 1,
+                max_iter: 16,
+                tol: 1e-9,
+                expand_array_rows: expand,
+                ..Default::default()
+            };
+            let d = run_in_tree_presolve_scalar(&model, &[3.0, 0.0], &[10.0, 10.0], 1, None, &opts)
+                .unwrap();
+            assert!(d.ran && !d.infeasible, "expand {expand:?}");
+            assert!((d.ub[1] - 2.0).abs() < 1e-6, "expand {expand:?}");
         }
     }
 
