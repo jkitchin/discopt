@@ -52,33 +52,40 @@ def _run(xs_by_start, **kw):
 
 def test_the_rule_is_boender_and_rinnooy_kans():
     first = {w: next(n for n in range(1, 200) if ph._minima_exhausted(w, n)) for w in (1, 2, 3)}
-    assert first == {1: 7, 2: 16, 3: 29}
+    # One value seen is treated as two: the model is not known to be convex.
+    assert first == {1: 16, 2: 16, 3: 29}
     assert not any(ph._minima_exhausted(0, n) for n in range(50))
 
 
 def test_the_multistart_stops_when_every_start_ends_at_one_optimum():
-    n, out, stats = _run([0.5] * 7 + [0.3] * 57, exhausted_stop=True)
-    assert n == 7 and stats == {"exhausted_stop": 1}
-    assert out[0][0] == pytest.approx(0.5)
-
-
-def test_a_second_optimum_makes_it_look_longer():
-    # Whichever value comes first, two minima take 16 solves.
-    n, out, stats = _run([0.5, 0.9, 0.9, 0.5] * 16, exhausted_stop=True)
+    n, out, stats = _run([0.5] * 16 + [0.3] * 48, exhausted_stop=True)
     assert n == 16 and stats == {"exhausted_stop": 1}
     assert out[0][0] == pytest.approx(0.5)
 
 
+def test_more_optima_make_it_look_longer():
+    n, out, stats = _run([0.5, 0.9, 0.8, 0.5] * 16, exhausted_stop=True)
+    assert n == 29 and stats == {"exhausted_stop": 1}
+    assert out[0][0] == pytest.approx(0.5)
+
+
+def test_seven_starts_at_one_optimum_are_not_enough():
+    # Haverly 2, q-formulation: 7 starts at the 400 optimum, then 600.
+    n, out, _ = _run([0.5] * 7 + [0.3] + [0.5] * 40, exhausted_stop=True)
+    assert n == 16
+    assert out[0][0] == pytest.approx(0.3)
+
+
 def test_new_optima_keep_it_running():
-    xs = [0.31 + 0.01 * i for i in range(20)][::-1]
+    xs = [0.31 + 0.01 * i for i in range(30)][::-1]
     n, out, stats = _run(xs, exhausted_stop=True)
-    assert n == 20 and stats == {}
+    assert n == 30 and stats == {}
     assert out[0][0] == pytest.approx(0.31)
 
 
 def test_starts_that_only_tie_the_incumbent_are_counted():
-    n, out, stats = _run([0.5] * 20, exhausted_stop=True, incumbent_obj=(0.5 - 0.3) ** 2)
-    assert n == 7 and stats == {"exhausted_stop": 1}
+    n, out, stats = _run([0.5] * 30, exhausted_stop=True, incumbent_obj=(0.5 - 0.3) ** 2)
+    assert n == 16 and stats == {"exhausted_stop": 1}
     assert out is None  # nothing beat the incumbent
 
 
@@ -93,13 +100,13 @@ def test_an_infeasible_point_does_not_count():
         calls.append(1)
         return NLPResult(status=SolveStatus.OPTIMAL, x=x, objective=0.04)
 
-    ph.continuous_multistart(m, n_starts=20, backend=backend, exhausted_stop=True)
-    assert len(calls) == 20
+    ph.continuous_multistart(m, n_starts=30, backend=backend, exhausted_stop=True)
+    assert len(calls) == 30
 
 
 def test_every_start_runs_by_default():
-    n, _, stats = _run([0.5] * 20)
-    assert n == 20 and stats == {}
+    n, _, stats = _run([0.5] * 30)
+    assert n == 30 and stats == {}
 
 
 def test_the_seed_and_the_flag(monkeypatch):

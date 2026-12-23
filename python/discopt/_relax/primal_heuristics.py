@@ -2666,9 +2666,9 @@ def multistart_exhausted_stop() -> bool:
 
     Entry experiment (every start traced on the 384 continuous, not proven convex
     MINLPLib instances of 2 to 200 columns, the rule replayed as a prefix cut; 320
-    reach the multistart): it acts on 158, cuts 95 s of 432 s of multistart, and gives
-    up a better point on 2 (st_e04, hybriddynamic_varcc). Stopping at 5 returns to the
-    best value instead cuts 144 s and gives one up on 8. ``performance-plan.md`` §211.
+    reach the multistart): it cuts 63 s of 432 s of multistart and gives up a better
+    point on 1 (hybriddynamic_varcc). Stopping at 5 returns to the best value instead
+    cuts 144 s and gives one up on 8. ``performance-plan.md`` §211.
 
     Primal only: the multistart offers a point to the caller's verification; no bound
     or certificate rests on when it stops.
@@ -2682,12 +2682,17 @@ def _minima_exhausted(n_minima: int, n_solves: int) -> bool:
     """The Bayesian stopping rule of Boender and Rinnooy Kan (Math. Program. 37, 1987)
     for a multistart that has seen ``n_minima`` distinct local minima in ``n_solves``
     local solves: the posterior mean ``w (n - 1) / (n - w - 2)`` of the total number of
-    local minima exceeds the number seen by at most one half. One minimum takes 7
-    solves, two take 16, three take 29."""
-    spare = n_solves - n_minima - 2
-    if n_minima < 1 or spare <= 0:
+    local minima exceeds the number seen by at most one half. Two minima take 16
+    solves, three take 29.
+
+    ``w`` is at least 2: only a model not proven convex is multistarted, so one value
+    seen is not evidence of one minimum. With ``w = 1`` the rule stops after 7 solves,
+    and Haverly 2 (its first 7 starts end at 400, the 8th at 600) lost its optimum."""
+    if n_minima < 1:
         return False
-    return n_minima * (n_solves - 1) / spare <= n_minima + 0.5
+    w = max(2, n_minima)
+    spare = n_solves - w - 2
+    return spare > 0 and w * (n_solves - 1) / spare <= w + 0.5
 
 
 @attributed("continuous_multistart")

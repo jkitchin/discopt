@@ -28511,7 +28511,9 @@ rows reproduce, node counts included. Two of the eight switches account for the 
 
 `DISCOPT_MULTISTART_EXHAUSTED_STOP`. Boender and Rinnooy Kan (1987, `boender1987bayesian`): with
 `w` distinct local minima seen in `n` local solves, the expected total is `w (n-1) / (n-w-2)`;
-stop once that is at most `w + 0.5`. One minimum takes 7 solves, two take 16, three take 29.
+stop once that is at most `w + 0.5`. `w` is taken as at least 2: only a model not proven convex
+is multistarted, so one value seen is not evidence of one minimum. Two minima take 16 solves,
+three take 29.
 
 **Entry experiment.** Every start traced, with the stall rule off, on the 384 continuous MINLPLib
 instances of 2 to 200 columns not listed as convex; 320 reach the multistart. Each rule replayed
@@ -28520,13 +28522,18 @@ instances whose best value is worse by more than 1e-5 relative.
 
 | rule | saved | worse |
 |---|---|---|
-| Boender and Rinnooy Kan | 95 s | 2 (st_e04, hybriddynamic_varcc) |
-| the same with `w + 1` | 133 s | 8 |
+| Boender and Rinnooy Kan, `w >= 2` (ships) | 63 s | 1 (hybriddynamic_varcc) |
+| the same, `w >= 1` | 95 s | 2 (also st_e04) |
+| `w >= 1`, stop at `w + 1` | 133 s | 8 |
 | 5 returns to the best value | 144 s | 8 |
 | 8 returns to the best value | 106 s | 4 |
 | no optimum seen only once, at least 8 solves | 117 s | 3 |
 
-The published rule and threshold ship.
+**`w >= 1` was built first and rejected.** It stops after 7 starts at one value. On Haverly 2 the
+first 7 end at 400 and the 8th at 600: the default solve no longer closed at the root (3 nodes,
+`test_1944_rlt_native_kernel`), and with the RLT rows and kernel presolve off it took 99 nodes
+instead of 39. The cost of `w >= 2` is that a model with 16 starts (8 columns or fewer in the
+native seed) runs them all, hs62 and house among them.
 
 ### 211.2 The hook: a contingent on fruitless time
 
@@ -28545,17 +28552,18 @@ in place of 0.1 was no better.
 
 `flag_onoff_corpus_panel.py --flag DISCOPT_MULTISTART_EXHAUSTED_STOP,DISCOPT_NATIVE_HOOK_YIELD`,
 30 s, 3 jobs on 4 cores, 238 instances: the in-repo corpus, the integer sample (nonconvex, at
-most 300 columns, seed 2827) and the continuous instances where 211.1 saves 0.2 s or loses a
+most 300 columns, seed 2827) and the continuous instances where `w >= 1` saves 0.2 s or loses a
 point.
 
-- **0 problems**, 467 incumbent checks. Certified **149 -> 151**, none lost.
-- Certified in both arms (149): 760.5 -> 697.7 s, geomean of (t + 1 s) 0.92 (sd of the log ratio
-  0.16). 0.83 on the 67 continuous extras, 1.00 on the other 82. Node counts equal on 141.
-- The issue's nine rows: 61.1 -> 47.1 s, node counts equal. `batch0812_nc`, `parallel` and
-  `gasprod_sarawak01` keep their node counts and stay certified.
+The 96 continuous instances were re-run after `w >= 2`; the multistart does not run on the
+other 142.
+
+- **0 problems**, 467 incumbent checks. Certified **150 -> 152**, none lost.
+- Certified in both arms (150): 758.8 -> 714.2 s, geomean of (t + 1 s) 0.95 (sd of the log ratio
+  0.12). 0.90 on the 68 continuous extras, 1.00 on the other 82. Node counts equal on 143.
+- The issue's nine rows: 58.0 -> 48.5 s, node counts equal. hs62, house and pooling_adhya3tp do
+  not move. `batch0812_nc`, `parallel` and `gasprod_sarawak01` keep their node counts and stay
+  certified.
 
 **Costs.** `sfacloc1_3_80`, uncertified in either arm, ends at 9.006 instead of 8.842 in 2 of 3
-runs and in the panel. `st_e04` needs 89 nodes instead of 71. Haverly 2
-(q-formulation, RLT rows and kernel presolve off) shows how the multistart rule misses: its
-first 7 starts all end at 400 and the 8th at 600, so the tree starts from 400 and takes 99
-nodes instead of 39, with the same certified optimum.
+runs and in the panel.

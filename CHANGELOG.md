@@ -327,7 +327,7 @@ The release procedure that produces these entries is documented in
 - **Less time spent on primal heuristics that find nothing new (#2827).** The multistart on
   continuous models stops once its starts have probably seen every local optimum, and the
   local NLP inside the native tree is called less often while it finds nothing. Same node
-  counts and optima on the issue's instances, in 23% less time.
+  counts and optima on the issue's instances, in 16% less time.
   `DISCOPT_MULTISTART_EXHAUSTED_STOP=0` and `DISCOPT_NATIVE_HOOK_YIELD=0` restore the old
   behaviour.
 - **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree

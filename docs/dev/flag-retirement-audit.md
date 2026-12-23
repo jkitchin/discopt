@@ -1961,10 +1961,10 @@ Panels in performance-plan section 206. All six on MIPLIB-38 (3 orderings, 20 s,
 ### Rows added 2026-12-23 (#2827: heuristics that stop on what they achieved)
 
 Panel of both together in performance-plan section 211: 238 instances at 30 s, 0 problems in 467
-incumbent checks, certified 149 -> 151, none lost, wall over the 149 certified in both arms
-760.5 -> 697.7 s.
+incumbent checks, certified 150 -> 152, none lost, wall over the 150 certified in both arms
+758.8 -> 714.2 s.
 
 | flag | what | evidence | state |
 |---|---|---|---|
-| `DISCOPT_MULTISTART_EXHAUSTED_STOP` (`primal_heuristics.multistart_exhausted_stop`; passed by both `solver.py` call sites of `continuous_multistart`) | The continuous multistart stops once its starts have probably seen every local minimum (Boender and Rinnooy Kan 1987). Counts solves, so also active under `deterministic`. Primal only. | Replay over 320 traced instances: 95 of 432 s of multistart saved, a worse value on 2. Panel above. | **Graduated** -- default ON, `=0` opts out. |
+| `DISCOPT_MULTISTART_EXHAUSTED_STOP` (`primal_heuristics.multistart_exhausted_stop`; passed by both `solver.py` call sites of `continuous_multistart`) | The continuous multistart stops once its starts have probably seen every local minimum (Boender and Rinnooy Kan 1987, assuming at least two). Counts solves, so also active under `deterministic`. Primal only. | Replay over 320 traced instances: 63 of 432 s of multistart saved, a worse value on 1. Panel above. | **Graduated** -- default ON, `=0` opts out. |
 | `DISCOPT_NATIVE_HOOK_YIELD` (`solver._native_hook_yield_enabled`, `_HookYield`; probe `tree/primal_hook_declined`) | The kernel's in-tree NLP hook declines a call while the time of its calls since the last improvement exceeds 1.5 s plus a tenth of the tree's. Off under `deterministic`. Primal only. | 14 integer instances, 3 reps: no certificate lost, genpooling_lee1 24.6 -> 19.6 s; sfacloc1_3_80 (uncertified) ends at a worse incumbent in 2 of 3. Panel above. | **Graduated** -- default ON, `=0` opts out. |
