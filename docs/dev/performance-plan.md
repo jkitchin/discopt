@@ -26696,7 +26696,9 @@ collapse onto 3 distinct cuts (615 pool duplicates) and ours onto 56. Over the r
 pool keeps about 2,500 distinct cuts (tableau 2,644 added, 11,064 duplicates), HiGHS's
 30 to 200. Tableau cuts are read off the optimal basis of a highly degenerate LP, and the
 two simplex codes end on different optimal bases, so the separators (replay-verified
-against HiGHS on the same LP state) see different rows. Entry experiment on the cost
+against HiGHS on the same LP state) see different rows. (Retracted 2026-12-23, #2814: the
+bases differ, but that is not the cause. The replay fed the separator HiGHS's own
+edge weights; the engine gave it none. Section 213.) Entry experiment on the cost
 side: stopping our root at 12 rounds (bound 9) gives 753 root probes at 33.5 iterations,
 85 iterations per node evaluation, certified in 19.2 s at 242 nodes (one run, load
 about 2); 24 rounds does not help (the second root pass after root RENS climbs back to
@@ -28220,6 +28222,7 @@ baseline, so its walls are not compared. The other 18 instances were not run aga
 - edgecross10-050 (0/4, one-core HiGHS 4/4 at about 27 s). Not explained by pivots: the
   replayed LPs take 1.09 times HiGHS's count. The next comparison is the root bound after cuts
   and the bound by node, component by component.
+  Done in section 213 (#2814): the tableau separator ranked its rows without the simplex's weights.
 - tls5 and graphpart_3pm-0344-0344: neither engine certifies them on one core in 30 s.
 - An earlier version of this section said the edgecross tree "needs more" pivots than HiGHS's,
   from whole-search rates. That is retracted for the LPs themselves: see the replay.
@@ -28714,3 +28717,87 @@ than running default longer. **Falsified for option choice at 30 s per attempt**
 8, and 1 instance was solved by a configuration only (stop rule fixed in advance: 2 or fewer).
 Longer attempts, and agents that reformulate or supply starting points, were not tested. Method,
 limitations and what would justify a retry: `agent-config-headroom-2026-12-22.md`.
+
+## 213. #2814: the tableau separator ranked its rows without the simplex's weights (2026-12-23)
+
+206.6 left edgecross10-050 open (Rust 0/4, one-core HiGHS 4/4) with the pivots excluded.
+The component is found and fixed.
+
+### 213.1 The comparison
+
+Same captured MILP in both engines, HiGHS 1.16.1 from source with a trace, one pinned core, 4
+orderings.
+
+- **Root bound after cuts: not the deficit.** On edgecross10-040 Rust's is the higher, 76 at
+  round 18 against 63, for 76 cut rows against 32.
+- **Bound by node: about the same trees.** 233-547 nodes against 222-251 on edgecross10-040.
+- **Cuts by family: the tableau separator.** Per root round HiGHS finds 0-2 new tableau cuts,
+  Rust 14-114. At one node HiGHS separates for a few rounds and Rust for up to 28, on LPs of
+  100-190 cut rows against 30-70. LP iterations spent in separation: 305-653 against
+  8,300-10,100 on edgecross10-040, 5,400 against 15,800 on edgecross10-050.
+
+### 213.2 The cause
+
+`HighsTableauSeparator` may try about `200 + 0.1 min(rows, integers)` rows of the basis inverse
+per round: 263 on edgecross10-040, where 1,422 basic variables are fractional. HiGHS then takes
+the rows with the largest `f (1 - f) / w`, `w` the dual simplex's steepest-edge weight, which is
+the squared norm of that row: the sparse, strong ones. Our port has that ranking, but the
+adapter between it and our LP returned no weights, so it ranked by fractionality alone. On a
+half-integral LP that ties everywhere and the tie-break is a hash: a random sample. The replay
+tests feed the separator HiGHS's own inputs, so they could not see it.
+
+**Swapped the other way.** Taking the weights from HiGHS gives it our root: cut rows 32 to 69,
+30 to 65 and 36 to 71 on three orderings, bound at round 18 from 63 to 76, separation iterations
+653 to 4,999, 326 to 979 and 940 to 3,381.
+
+### 213.3 The change
+
+`DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS`, default ON, `=0` opts out: the adapter passes the weights
+the last LP ended on. A basis without a full set of weights is ranked as before. Which rows are
+tried decides which valid cuts are found, never whether one is valid.
+
+`Model.solve(time_limit=30)`, 20 instances of the #2795 and edgecross classes, 4 orderings, one
+pinned core per solve, arms interleaved, `scip_parity_panel.py run --pin --permute --reps 4`:
+
+| | certified | wall / HiGHS, both certified (16) |
+|---|---|---|
+| HiGHS 1.16.1 | 64/80 | |
+| Rust, flag off | 70/80 | 0.845 |
+| Rust, flag on | **74/80** | **0.745** |
+
+| wall geomean, s | HiGHS | off | on | on / HiGHS |
+|---|---|---|---|---|
+| edgecross10-040 | 5.6 | 9.6 | 5.7 | 1.02 |
+| edgecross10-050 | 22.7 (4/4) | 29.4 (1/4) | 19.0 (**4/4**) | 0.84 |
+| edgecross20-040 | 23.5 | 23.2 | 14.4 | 0.61 |
+
+0 wrong in 206 checks against `minlplib.solu`. No instance has fewer certificates with the flag
+on; the other gain is graphpart_3pm-0344-0344, 1/4 to 2/4. Wall on over off is 0.91 (20
+instances); the slowest against off are chimera_mis-02 (11.7 to 14.3 s), graphpart_2pm-0077
+(2.5 to 2.8) and graphpart_clique-30 (12.4 to 13.8).
+
+**Not kept: the LP iteration count.** HiGHS also raises the rows it may try over a whole solve
+by a tenth of `total_lp_iterations - heuristic_lp_iterations`; our adapter returns 0. With the
+real count as well, over 8 orderings at 60 s, graphpart_3pm-0344-0344 takes 37.1 s against
+28.7 and graphpart_3pm-0334-0334 10.4 against 8.7. It stays 0, with a comment.
+
+### 213.4 Section 5 panels
+
+- **MIPLIB-38**, 3 orderings, 20 s, and 7 orderings on the 5 rows open in some solve (the #2350
+  rule), `d2_flag_panel.py`: 0 problems in 228 checks of the base run, certified 102 = 102
+  (99 = 99 without the coin-flip rows), 0 dual losses, no incumbent lost, median primal gap
+  0.014 = 0.014, nodes on the 33 always-certified rows 14,347 -> 13,595. The weights ranked 1,406
+  rounds ON and 0 OFF. Bar 2b (15 % fewer nodes or 2 more solved) does not pass: neutral here.
+  Two open rows to watch: `neos-2624317-amur` is certified once in each arm, on different
+  orderings, and `neos-911970` reaches fewer nodes in 20 s with the flag (1,845 against 5,552 on
+  one ordering) with a final bound that is lower on 4 of 7 orderings, higher on 2.
+- **Not run:** the M panel. Its files come from the HiGHS repository and were not available.
+- **In-repo corpus** (74 `.nl`, 20 s, Rust engine): 0 problems, 138 incumbent checks, certified
+  58 = 58, none gained or lost.
+
+The panels ran before `main` at `d6125d8` (symmetry selection of section 210, #2720) was merged. On
+the merged tree, 6 instances, 4 orderings, 30 s: certified 15/24 off, 21/24 on (HiGHS 15/24), 0
+wrong; edgecross10-050 4/4 (1/4 off), edgecross10-040 0.91 times HiGHS's wall. The host was slower
+for all three arms than in 213.3.
+
+Graduated: cert-clean, not harmful, and a faithful port of what HiGHS does by default.

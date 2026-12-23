@@ -2291,6 +2291,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
                     deadline: self.lim.deadline,
                     open_nodes: Some(&self.q),
                     col_dual: self.eval.redcost.as_deref(),
+                    dse: basis.dse.as_deref(),
                 },
                 &fl[..ns],
                 &fu[..ns],
