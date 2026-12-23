@@ -28990,27 +28990,29 @@ the others `>= 0`, though no optimum uses an edge column below 0.
 56 -> 12.7 s (two solves at once). `netmod_kar2`: 4,480 -> 582 nodes. The bounds alone: 4,768 nodes.
 
 **Shipped: `DISCOPT_OA_BLOCK_SYMMETRY`** (`_relax/block_symmetry.py`, default ON, `=0` opts out).
-The argument is in the module docstring. `netmod_kar1` certifies in 11.7 s on the idle machine.
+The argument is in the module docstring. `netmod_kar1` certifies in 13.2 to 15.5 s (3 runs, 44 to
+70 nodes).
 
 **Soundness.** 4,500 random assignment models, half with one coefficient, cost or bound damaged:
 3,552 got a reduced box, and SciPy's MILP optimum on it was compared with the full box. 45 differed
 by its 1e-6 integrality tolerance or in the infeasible status; all 45 are equal when every 0/1
 assignment is enumerated.
 
-**Section 5 panel** (`flag_onoff_corpus_panel.py`, 3 jobs, 2 repetitions):
+**Section 5 panel** (`flag_onoff_corpus_panel.py`, 3 jobs, 2 repetitions; load 4 to 11):
 
-- *In-repo corpus*, 74 `.nl`, 20 s: 0 problems, 284 incumbent checks, certified 115 -> 116 of 148
-  (`cvxnonsep_psig30`, by the clock), wall geomean 0.995, sd of the log ratio 0.11 against 0.13
-  between OFF repetitions. The pass finds nothing to break in this corpus, so it only shows
-  absence of harm.
-- *27 other MINLPLib models*, 30 s: certified 30 -> 34 of 54. `netmod_kar1` and `netmod_kar2` go
-  from 0 of 2 to 2 of 2 each. 2 rows are flagged, both `p_ball_15b_5p_2d_m`, one with the flag ON
-  and one with it OFF: on a timeout the returned point violates rows by up to 8e-5. The pass fixes
-  nothing there, and at 60 s both arms take 4,438 nodes to the same bound. That defect is open.
+- *In-repo corpus*, 74 `.nl`, 20 s: 0 problems, 283 incumbent checks, certified 115 = 115 of 148,
+  none gained or lost, wall geomean 0.993, sd of the log ratio 0.13 against 0.15 between OFF
+  repetitions. The pass finds nothing to break in this corpus, so it only shows absence of harm.
+- *27 other MINLPLib models*, 30 s: certified 28 -> 33 of 54, none lost. `netmod_kar1` and
+  `netmod_kar2` go from 0 of 2 to 2 of 2 each. The fifth is `p_ball_15b_5p_2d_m`, by the clock:
+  the pass fixes nothing there. That model is also the only one flagged, in both arms: on a
+  timeout the returned point violates rows by up to 8e-5. That defect is open.
 - *Reach.* It applies to 6 of the 101 models: `netmod_dol1`, `netmod_kar1`, `netmod_kar2` and three
-  `graphpart`, which solve on the HiGHS MILP route instead. At 60 s `netmod_dol1`'s bound is -0.646
-  against -0.810 (optimum -0.560). `netmod_dol2` already carries this fixing in its own rows.
-- *Cost.* At most 1.1 s, on models of about 2,000 columns; 0.12 s on `netmod_kar1`.
+  `graphpart`, which solve on the HiGHS MILP route instead. At 30 s `netmod_dol1`'s bound is -0.695
+  against -0.833 (optimum -0.560). `netmod_dol2` already carries this fixing in its own rows.
+- *Cost.* At most 1.1 s, on models of about 2,000 columns; 0.13 s on `netmod_kar1`.
 
-**Provisional.** These figures were taken with `solve_lp_nlp_bb` missing its absolute-gap wrapper
-(a slip in this change, in both arms, since fixed). The panel is being re-run on the fixed code.
+A first run of the panel was discarded: `solve_lp_nlp_bb` had lost its absolute-gap wrapper to a
+slip in this change. mypy showed it and no test did; `test_2730_oa_abs_gap.py` now does.
+
+Graduated: cert-clean, and helpful on the class it applies to.
