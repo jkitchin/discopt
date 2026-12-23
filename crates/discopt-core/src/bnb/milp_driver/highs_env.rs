@@ -470,6 +470,7 @@ struct PairEquations {
 impl PairEquations {
     /// Reads rows `0..m` of `A x = b` over `ns` structural columns, every later column a
     /// slack. A row counts when it holds exactly two structurals and only fixed slacks.
+    /// `l` and `u` must be global bounds: a slack fixed only at one node is no equation.
     fn from_rows(csc: &SparseCols, m: usize, ns: usize, b: &[f64], l: &[f64], u: &[f64]) -> Self {
         // Per row: its structurals, or `None` once it has a third one or an open slack.
         let mut rows: Vec<Option<Vec<(usize, f64)>>> = vec![Some(Vec::new()); m];
@@ -513,10 +514,16 @@ impl PairEquations {
         eq
     }
 
-    /// The representative of `j`'s class, and whether `j` is its complement.
-    fn find(&self, mut j: usize) -> (usize, bool) {
+    /// The representative of `j`'s class, and whether `j` is its complement. Halves the
+    /// path it walks, so long chains of equations stay cheap.
+    fn find(&mut self, mut j: usize) -> (usize, bool) {
         let mut flip = false;
         while self.parent[j] != j {
+            let p = self.parent[j];
+            if self.parent[p] != p {
+                self.flip[j] ^= self.flip[p];
+                self.parent[j] = self.parent[p];
+            }
             flip ^= self.flip[j];
             j = self.parent[j];
         }
@@ -532,7 +539,7 @@ impl PairEquations {
     }
 
     /// Whether the rows imply `x_a = x_b` (`x_a = 1 - x_b` when `complement`).
-    fn implies(&self, a: usize, b: usize, complement: bool) -> bool {
+    fn implies(&mut self, a: usize, b: usize, complement: bool) -> bool {
         let ((ra, fa), (rb, fb)) = (self.find(a), self.find(b));
         ra == rb && (fa ^ fb) == complement
     }
@@ -4458,7 +4465,9 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             return Vec::new();
         }
         // The model's rows only: a cut row is not part of the restarted model's rows.
-        let eq = PairEquations::from_rows(
+        // The context's bounds are the root working LP's, fixed for the whole search.
+        debug_assert!(self.ctx.n_orig_rows <= self.ctx.m_w);
+        let mut eq = PairEquations::from_rows(
             self.ctx.csc_rc,
             self.ctx.n_orig_rows,
             ns,
@@ -5475,7 +5484,7 @@ mod restart_subst_2853_tests {
     #[test]
     fn pair_equations_reads_the_models_equations_and_composes_them() {
         let (csc, b, l, u) = model();
-        let eq = PairEquations::from_rows(&csc, 5, 6, &b, &l, &u);
+        let mut eq = PairEquations::from_rows(&csc, 5, 6, &b, &l, &u);
         assert!(eq.implies(0, 1, false) && !eq.implies(0, 1, true));
         assert!(eq.implies(1, 2, true) && !eq.implies(1, 2, false));
         // Through x1: the table may pick another representative after a restart.
@@ -5485,8 +5494,27 @@ mod restart_subst_2853_tests {
         assert!(!eq.implies(3, 5, false) && !eq.implies(3, 5, true));
         assert!(eq.implies(4, 5, true));
         // Rows past `m` (cut rows) are not read.
-        let eq = PairEquations::from_rows(&csc, 4, 6, &b, &l, &u);
+        let mut eq = PairEquations::from_rows(&csc, 4, 6, &b, &l, &u);
         assert!(!eq.implies(4, 5, true));
+    }
+
+    /// Path halving keeps each column's parity: a chain of complements `x_j = 1 - x_{j+1}`.
+    #[test]
+    fn pair_equations_keeps_parity_over_a_long_chain() {
+        let n = 41;
+        let mut eq = PairEquations {
+            parent: (0..n).collect(),
+            flip: vec![false; n],
+        };
+        for j in 0..n - 1 {
+            eq.link(j, j + 1, true);
+        }
+        for a in 0..n {
+            for b in 0..n {
+                assert!(eq.implies(a, b, (a + b) % 2 == 1), "{a} {b}");
+                assert!(!eq.implies(a, b, (a + b) % 2 == 0), "{a} {b}");
+            }
+        }
     }
 
     /// A substitution counts toward a restart once: not again when the searched model
