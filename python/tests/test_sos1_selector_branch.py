@@ -24,7 +24,11 @@ import discopt.modeling as dm
 import pytest
 
 _DATA = Path(__file__).parent / "data" / "minlplib"
-_EX1252_OPT = 128893.74
+# To 10 decimals, solved in 40-digit arithmetic from the .nl's own coefficients with the
+# optimal integers fixed (lines 1 and 2 on, x0 = x4 = 2, x1 = x3 = 1, x7 at its bound 2950).
+# The two-decimal 128893.74 sat 1.01e-3 below it, more than the 1e-3 the bound check allows,
+# so a valid bound of 128893.7410123653 failed.
+_EX1252_OPT = 128893.7410135045
 
 
 @pytest.mark.correctness
