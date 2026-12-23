@@ -39,6 +39,24 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The differentiable layers report a maximize model in its own sense.**
+  `make_nlp_layer`, `_make_jax_differentiable_solve` and the unified
+  `differentiable_solve` (LP and QP) returned `-f*`, and the layers its negated
+  gradient, for every maximize model. The multipliers `make_nlp_layer` returns are
+  unchanged.
+- **`UnifiedDiffResult.gradient` works.** It raised "Gradient not available" for every
+  model. It now returns the envelope-theorem derivative, with integer variables held at
+  their optimal values. `relaxation_objective()` also gained the model's sense and the
+  objective's constant term, which it dropped.
+- **A solve without an optimum no longer yields a zero gradient.**
+  `differentiable_solve` on an infeasible or unfinished integer model answered
+  `gradient()` with zeros, and `make_milp_objective_layer` returned objective 0 with
+  gradient 0. The first now raises `ValueError`; the layer returns NaN, as
+  `make_nlp_layer` does. The finite-difference fallback of `differentiable_solve_l3`
+  is NaN, not 0, where a perturbed solve fails.
+- **`probe_box(incumbent=...)` keeps the optimum when given the optimal value.** The
+  cutoff had no rounding margin, so round-off could cut the optimum out of the box or
+  report a feasible model as infeasible.
 - **An element of a composite array no longer lets `solve()` certify a wrong optimum.** In a
   convex row such as `0.5 - (2 * a)[1] - x + y**2 <= 0`, the relaxation did not see that
   `(2 * a)[1]` contains `a` and held it at one value, so it cut off feasible points: a robust

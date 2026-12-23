@@ -57,8 +57,11 @@ def make_nlp_layer(
 
     Returns a function ``solve(p) -> (obj, x, lam)`` differentiable w.r.t. the
     JAX vector ``p`` of parameter values (one entry per parameter, in order).
-    The forward solve uses POUNCE; the derivatives come from the KKT sensitivity
-    at the solution, over the **active set** POUNCE lands on.
+    ``obj`` and its derivatives are in the model's own sense (a maximize model's
+    objective is not negated); ``lam`` are the multipliers of the minimization form
+    POUNCE solves, as in ``pounce_sensitivity``. The forward solve uses POUNCE; the
+    derivatives come from the KKT sensitivity at the solution, over the **active
+    set** POUNCE lands on.
 
     The rule is :func:`jax.lax.custom_root` (via
     :func:`discopt.modeling.argmin.argmin_layer`), not ``custom_vjp``, so the
@@ -77,6 +80,7 @@ def make_nlp_layer(
         POUNCE solver options.
     """
     from discopt.modeling.argmin import _build_layer
+    from discopt.modeling.core import objective_sense_sign
 
     params = list(parameters)
     n_p = len(params)
@@ -89,6 +93,8 @@ def make_nlp_layer(
         full=True,
     )
     n = phi.n_variables
+    # ``phi.objective_fn`` is the internal minimization form (``-f`` for maximize).
+    sense_sign = objective_sense_sign(model)
 
     def solve(p):
         p = jnp.reshape(jnp.asarray(p, dtype=_F64), (n_p,))
@@ -97,7 +103,7 @@ def make_nlp_layer(
         # The objective is evaluated at the differentiable x*(p), so d(obj)/dp
         # picks up both the direct and the solution-path dependence -- the
         # envelope theorem falls out rather than being assumed.
-        obj = jnp.reshape(phi.objective_fn(x, phi.params_tuple(p)), ())
+        obj = sense_sign * jnp.reshape(phi.objective_fn(x, phi.params_tuple(p)), ())
         return obj, x, z[n:]
 
     solve.inner_solve_count = phi.inner_solve_count  # type: ignore[attr-defined]
@@ -123,6 +129,9 @@ def make_milp_objective_layer(
     exact wherever the optimal integer assignment is locally stable in ``p``; at
     breakpoints it is the incumbent assignment's one-sided value.
 
+    Where the solve is not ``"optimal"`` (an infeasible ``p``, a limit) both the
+    objective and the gradient are NaN.
+
     Scope: objective sensitivity ``d(obj*)/dp`` (the headline use case).
     Solution sensitivity ``dx*/dp`` through the integers is a follow-on.
 
@@ -147,7 +156,11 @@ def make_milp_objective_layer(
     def _host_solve(p_np):
         _set_params(np.asarray(p_np, dtype=np.float64))
         res = differentiable_solve(model, solver_options=solver_options)
-        obj = float(res.objective) if res.objective is not None else 0.0
+        if res.status != "optimal" or res.objective is None:
+            # No optimum at this ``p``: NaN, as ``make_nlp_layer`` returns, never a
+            # zero objective with a zero gradient.
+            return (np.float64(np.nan), np.full(n_p, np.nan))
+        obj = float(res.objective)
         # Per-parameter envelope sensitivity (gradient() applies the correct
         # parameter offset, so this is robust to the layer's parameter ordering).
         sens = np.array([float(res.gradient(prm)) for prm in params], dtype=np.float64)
