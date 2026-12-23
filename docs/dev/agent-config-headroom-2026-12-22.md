@@ -36,24 +36,28 @@ could do over a fixed menu.
 | B: best-known point, bound still open | 31 | 20 |
 | C: worse point, bound still open | 60 | 20 |
 
-The arms, all `Model.solve(time_limit=30)` unless stated:
+The arms and their change from default, all at `time_limit=30` unless stated:
 
-| arm | change from default |
-|---|---|
-| `default_b` | none (repeat, for noise) |
-| `default120` | `time_limit=120` |
-| `py_bb` | `DISCOPT_NATIVE_SPATIAL_KERNEL=0` |
-| `rlt_full` | `rlt=True` |
-| `best_est` | `strategy="best_estimate"` |
-| `amp` | `solver="amp"` |
-| `nlpbb_on`, `nlpbb_off` | `nlp_bb=True`, `nlp_bb=False` |
-| `oa_highs` | `solver="mip-nlp", mip_nlp_method="oa", milp_solver="highs"` |
-| `cuts_lean` | `DISCOPT_KERNEL_CUT_ROUNDS_ROOT=5`, `_NODE=0`; same for `DISCOPT_KERNEL_UNI_CUT_ROUNDS_*` |
-| `cuts_deep` | the same four variables at 100 (root) and 10 (node) |
-| `heur_off` | `DISCOPT_HEUR_FIRST=0` and 32 named `DISCOPT_HEUR_*` heuristics `off` |
-| `engine_swap` | `DISCOPT_LP_ENGINE=rust`, `DISCOPT_CONVEX_ROUTE_OA_MASTER=highs` |
-| `bounds_plus` | `=1` for `DISCOPT_SHOR_SDP_ROOT_BOUND`, `_RLT1_ROOT_BOUND`, `_INTEGER_MULTILINEAR_REFORM`, `_DISTRIBUTE_AFFINE_PRODUCTS`, `_G_CONVEX_CUTS` |
-| `scip` | SCIP defaults |
+- `default_b`: none (repeat, for noise)
+- `default120`: `time_limit=120`
+- `py_bb`: `DISCOPT_NATIVE_SPATIAL_KERNEL=0`
+- `rlt_full`: `rlt=True`
+- `best_est`: `strategy="best_estimate"`
+- `amp`: `solver="amp"`
+- `nlpbb_on`, `nlpbb_off`: `nlp_bb=True`, `nlp_bb=False`
+- `oa_highs`: `solver="mip-nlp"`, `mip_nlp_method="oa"`, `milp_solver="highs"`
+- `cuts_lean`: `DISCOPT_KERNEL_CUT_ROUNDS_ROOT=5`, `DISCOPT_KERNEL_CUT_ROUNDS_NODE=0`, and the
+  same for `DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT` and `DISCOPT_KERNEL_UNI_CUT_ROUNDS_NODE`
+- `cuts_deep`: the same four variables at 100 (root) and 10 (node)
+- `heur_off`: `DISCOPT_HEUR_FIRST=0` and 32 named `DISCOPT_HEUR_*` heuristics `off`
+- `engine_swap`: `DISCOPT_LP_ENGINE=rust`, `DISCOPT_CONVEX_ROUTE_OA_MASTER=highs`
+- `bounds_plus`: `=1` for each of
+  - `DISCOPT_SHOR_SDP_ROOT_BOUND`
+  - `DISCOPT_RLT1_ROOT_BOUND`
+  - `DISCOPT_INTEGER_MULTILINEAR_REFORM`
+  - `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS`
+  - `DISCOPT_G_CONVEX_CUTS`
+- `scip`: SCIP defaults
 
 ## Results
 
@@ -66,13 +70,17 @@ No wrong answer and no unverified discopt point in any stage.
 | default at 120 s | 0 | 5 | 3 | **8** |
 | SCIP at 30 s | 0 | 3 | 4 | 7 |
 
-| win | type | confirmed configurations (wall, first run / repeat) | default at 120 s |
-|---|---|---|---|
-| crudeoil_lee1_08 | C | `oa_highs` 32 / 32 s | no |
-| smallinvDAXr1b020-022 | C | `nlpbb_off` 6 / 7 s, also `nlpbb_on`, `rlt_full`, `best_est`, `oa_highs` | 63 s |
-| smallinvDAXr1b050-055 | C | `nlpbb_off` 17 / 17 s, also `engine_swap`, `oa_highs` | 70 s |
-| kriging_peaks-full100 | B | `cuts_lean` 23 / 23 s | 47 s |
-| squfl040-080persp | B | `oa_highs` 18 / 19 s | 68 s |
+The confirmed wins (wall time, first run / repeat):
+
+- `crudeoil_lee1_08` (type C): `oa_highs` 32 / 32 s. Default at 120 s: not solved.
+- `smallinvDAXr1b020-022` (type C): `nlpbb_off` 6 / 7 s; also `nlpbb_on`, `rlt_full`, `best_est`
+  and `oa_highs`. Default at 120 s: solved in 63 s.
+- `smallinvDAXr1b050-055` (type C): `nlpbb_off` 17 / 17 s; also `engine_swap` and `oa_highs`.
+  Default at 120 s: solved in 70 s.
+- `kriging_peaks-full100` (type B): `cuts_lean` 23 / 23 s. Default at 120 s: solved in 47 s.
+- `squfl040-080persp` (type B): `oa_highs` 18 / 19 s. Default at 120 s: solved in 68 s.
+
+Other findings:
 
 - `tls5` is not a win: default itself solved it in 2 of 3 runs at 30 s.
 - One fixed fallback, `oa_highs`, has 4 of the 5 wins, so there was little left to select.

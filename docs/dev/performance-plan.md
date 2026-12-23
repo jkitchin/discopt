@@ -28567,7 +28567,7 @@ panel's `enlight8` 211 -> 47 nodes, quoted as a gain, was one ordering. IIS re-c
   longest 0.22 s), and a capped slice of the time left makes the answer depend on machine
   speed (#1187). Removed: the count (2 per attempt) bounds the attempt.
 
-## 211. An agent choosing solver options: ceiling measured, not built (2026-12-22)
+## 212. An agent choosing solver options: ceiling measured, not built (2026-12-22)
 
 Hypothesis: on instances default discopt fails at 30 s, picking non-default options solves more
 than running default longer. **Falsified for option choice at 30 s per attempt**, on `630f6b5`: over
