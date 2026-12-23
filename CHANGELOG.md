@@ -324,6 +324,11 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **The Rust MILP engine picks its tableau cuts as HiGHS does (#2814).** When an LP has more
+  fractional basic variables than the separator may try, it now ranks them by the simplex's
+  steepest-edge weights instead of taking a random sample.
+  `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS=0` restores the old choice. HiGHS, the default engine
+  for pure MILPs, is unaffected.
 - **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
   with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
   model with a constant objective it may run until 95% of the time limit instead of 85%

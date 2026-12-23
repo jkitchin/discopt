@@ -111,6 +111,10 @@ pub struct StdFormRound<'a> {
     /// whose binary has the larger `col_dual / coef` wins. `None` reads 0 for every
     /// column (no tie is broken by duals).
     pub col_dual: Option<&'a [f64]>,
+    /// The dual steepest-edge weights the LP's simplex ended on with this basis
+    /// (`getDualEdgeWeights`), by basic column: the tableau separator ranks its rows by
+    /// them when it may not try them all. `None` without them (Devex pricing).
+    pub dse: Option<&'a crate::lp::basis::DseWeights>,
 }
 
 /// HiGHS's view of the round's LP.
@@ -137,6 +141,8 @@ struct View<'a> {
     /// `basis_map`'s HiGHS columns (-1 where unmapped).
     basic_cols: Vec<i32>,
     lu: Option<(FeralLU, crate::lp::gomory::BasisRows)>,
+    /// `StdFormRound::dse` by basis position; `None` unless every basic column has one.
+    edge_weights: Option<Vec<f64>>,
     /// Global column bounds, integer columns' rounded to integers (HiGHS's domain
     /// keeps them integral; the generator shifts integers by these).
     cl: Vec<f64>,
@@ -328,6 +334,10 @@ impl<'a> View<'a> {
             basis_map,
             basic_cols,
             lu: None,
+            edge_weights: r
+                .dse
+                .filter(|_| tableau_weights_enabled())
+                .and_then(|d| edge_weights(d, r.basic_vars)),
             cl,
             cu,
         }
@@ -412,8 +422,13 @@ impl TableauContext for View<'_> {
     fn basic_variables(&self) -> &[i32] {
         &self.basic_cols
     }
+    /// Asked for only when there are more candidate rows than tries.
     fn dual_edge_weights(&self) -> Option<&[f64]> {
-        None
+        crate::profile::incr(match self.edge_weights {
+            Some(_) => crate::profile::Ctr::HighsSepaTableauByWeight,
+            None => crate::profile::Ctr::HighsSepaTableauNoWeight,
+        });
+        self.edge_weights.as_deref()
     }
     fn basis_inverse_row(&mut self, basis_index: i32) -> Option<Vec<(i32, f64)>> {
         let m = self.m;
@@ -445,12 +460,55 @@ impl TableauContext for View<'_> {
                 .collect(),
         )
     }
+    /// 0, not HiGHS's `total_lp_iterations - heuristic_lp_iterations`, a tenth of which
+    /// raises the rows it may try over a solve. Measured with the real count (#2814,
+    /// performance-plan section 211): 8 orderings each, graphpart_3pm-0344-0344 28.7 to
+    /// 37.1 s and graphpart_3pm-0334-0334 8.7 to 10.4 s.
     fn sepa_lp_iterations(&self) -> i64 {
         0
     }
     fn pool_soft_limit(&self) -> i64 {
         POOL_SOFT_LIMIT
     }
+}
+
+/// `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS` (#2814; default ON, `=0` opts out, garbage is
+/// refused): give the ported tableau separator the dual steepest-edge weights HiGHS's
+/// reads and this module used to stub out ([`StdFormRound::dse`]).
+///
+/// The separator may try about `200 + 0.1 min(rows, integers)` rows of the basis inverse
+/// per round. With more fractional basic variables than that, HiGHS tries the rows with
+/// the largest `f (1 - f) / weight`, the sparse, strong ones. Without weights it falls
+/// back to the fractionality alone, and on a half-integral LP, where that ties
+/// everywhere, to a hash: a random sample. On edgecross10-040 (1,422 candidates, 263
+/// tries) the sample gave 14-114 new cuts a round against HiGHS's 0-2, a root LP with
+/// twice the cut rows and up to 28 separation rounds at one node. Taking the weights away
+/// from HiGHS 1.16.1 gives it the same root.
+///
+/// Which rows are tried decides which valid cuts are found, never whether one is valid.
+pub fn tableau_weights_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!(
+                "DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS={other:?} is not recognized (expected 1 or 0)"
+            ),
+        },
+    }
+}
+
+/// The carried weights `d` by basis position, or `None` if a basic column has none (or
+/// one that cannot rank: not finite and positive).
+fn edge_weights(d: &crate::lp::basis::DseWeights, basic_vars: &[usize]) -> Option<Vec<f64>> {
+    basic_vars
+        .iter()
+        .map(|bv| {
+            let k = d.w.binary_search_by_key(bv, |e| e.0).ok()?;
+            Some(d.w[k].1).filter(|w| w.is_finite() && *w > 0.0)
+        })
+        .collect()
 }
 
 /// Diagnostic instrument: `DISCOPT_HIGHS_SEPA_CHECK_POINT=<file>` names a file with
@@ -1674,6 +1732,33 @@ pub fn separate_node(r: &StdFormRound<'_>, p: &NodeSepa<'_>) -> Vec<GomoryCut> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tableau_weights_tests {
+    use super::*;
+    use crate::lp::basis::DseWeights;
+
+    /// The weights reach the separator by basis position, whatever order the basis lists
+    /// its columns in, and a basis with an unknown or unusable weight has none.
+    #[test]
+    fn carried_weights_are_read_by_basis_position_2814() {
+        let d = |w: Vec<(usize, f64, u64)>| DseWeights {
+            core: 0,
+            w,
+            lu: None,
+        };
+        let carried = d(vec![(1, 4.0, 0), (3, 9.0, 0), (6, 1.0, 7)]);
+        assert_eq!(
+            edge_weights(&carried, &[6, 1, 3]),
+            Some(vec![1.0, 4.0, 9.0])
+        );
+        assert_eq!(edge_weights(&carried, &[6, 1, 2]), None);
+        assert_eq!(edge_weights(&d(vec![]), &[1]), None);
+        for bad in [0.0, f64::NAN, INF] {
+            assert_eq!(edge_weights(&d(vec![(1, bad, 0)]), &[1]), None);
+        }
+    }
 }
 
 #[cfg(test)]

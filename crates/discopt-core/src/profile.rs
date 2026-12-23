@@ -338,6 +338,10 @@ counters!(
     // `DISCOPT_HIGHS_SEPA_CUTOFF_BOX`: a separation round (root or node) read the global
     // box tightened by the incumbent's objective cutoff.
     HighsSepaCutoffBox,
+    // `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS` (#2814): tableau rounds with more candidate rows
+    // than tries, ranked by the simplex's edge weights / with none to rank by.
+    HighsSepaTableauByWeight,
+    HighsSepaTableauNoWeight,
     DiveSteps,
     DiveHitIntegral,
     DiveAbandonedInfeasible,

@@ -26696,7 +26696,9 @@ collapse onto 3 distinct cuts (615 pool duplicates) and ours onto 56. Over the r
 pool keeps about 2,500 distinct cuts (tableau 2,644 added, 11,064 duplicates), HiGHS's
 30 to 200. Tableau cuts are read off the optimal basis of a highly degenerate LP, and the
 two simplex codes end on different optimal bases, so the separators (replay-verified
-against HiGHS on the same LP state) see different rows. Entry experiment on the cost
+against HiGHS on the same LP state) see different rows. (Retracted 2026-12-23, #2814: the
+bases differ, but that is not the cause. The replay fed the separator HiGHS's own
+edge weights; the engine gave it none. Section 211.) Entry experiment on the cost
 side: stopping our root at 12 rounds (bound 9) gives 753 root probes at 33.5 iterations,
 85 iterations per node evaluation, certified in 19.2 s at 242 nodes (one run, load
 about 2); 24 rounds does not help (the second root pass after root RENS climbs back to
@@ -28219,6 +28221,7 @@ baseline, so its walls are not compared. The other 18 instances were not run aga
 - edgecross10-050 (0/4, one-core HiGHS 4/4 at about 27 s). Not explained by pivots: the
   replayed LPs take 1.09 times HiGHS's count. The next comparison is the root bound after cuts
   and the bound by node, component by component.
+  Done in section 211 (#2814): the tableau separator ranked its rows without the simplex's weights.
 - tls5 and graphpart_3pm-0344-0344: neither engine certifies them on one core in 30 s.
 - An earlier version of this section said the edgecross tree "needs more" pivots than HiGHS's,
   from whole-search rates. That is retracted for the LPs themselves: see the replay.
@@ -28492,3 +28495,62 @@ run (4 repetitions), and cvxnonsep_psig30, a convex model that skips the dive, 4
 with the same files under a different driver script.
 
 Never solved in any arm here: cold17_95, cool12_95, cool14, cool14_95, freezing30_95.
+
+## 211. #2814: the tableau separator ranked its rows without the simplex's weights (2026-12-23)
+
+206.6 left edgecross10-050 open (Rust 0/4, one-core HiGHS 4/4) with the pivots excluded.
+The component is found and fixed.
+
+### 211.1 The comparison
+
+Same captured MILP in both engines, HiGHS 1.16.1 from source with a trace, one pinned core, 4
+orderings.
+
+- **Root bound after cuts: not the deficit.** On edgecross10-040 Rust's is the higher, 76 at
+  round 18 against 63, for 76 cut rows against 32.
+- **Bound by node: about the same trees.** 233-547 nodes against 222-251 on edgecross10-040.
+- **Cuts by family: the tableau separator.** Per root round HiGHS finds 0-2 new tableau cuts,
+  Rust 14-114. At one node HiGHS separates for a few rounds and Rust for up to 28, on LPs of
+  100-190 cut rows against 30-70. LP iterations spent in separation: 305-653 against
+  8,300-10,100 on edgecross10-040, 5,400 against 15,800 on edgecross10-050.
+
+### 211.2 The cause
+
+`HighsTableauSeparator` may try about `200 + 0.1 min(rows, integers)` rows of the basis inverse
+per round: 263 on edgecross10-040, where 1,422 basic variables are fractional. HiGHS then takes
+the rows with the largest `f (1 - f) / w`, `w` the dual simplex's steepest-edge weight, which is
+the squared norm of that row: the sparse, strong ones. Our port has that ranking, but the
+adapter between it and our LP returned no weights, so it ranked by fractionality alone. On a
+half-integral LP that ties everywhere and the tie-break is a hash: a random sample. The replay
+tests feed the separator HiGHS's own inputs, so they could not see it.
+
+**Swapped the other way.** Taking the weights from HiGHS gives it our root: cut rows 32 to 69,
+30 to 65 and 36 to 71 on three orderings, bound at round 18 from 63 to 76, separation iterations
+653 to 4,999, 326 to 979 and 940 to 3,381.
+
+### 211.3 The change
+
+`DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS`, default ON, `=0` opts out: the adapter passes the weights
+the last LP ended on, and the LP iterations so far, which HiGHS uses to raise the total number
+of tries. A basis without a full set of weights is ranked as before. Which rows are tried decides
+which valid cuts are found, never whether one is valid.
+
+(Draft: whole-solve results and the panels below are being repeated on the final code, which
+passes the weights only. The numbers in 211.4 are from a build that also passed the LP
+iteration count.)
+
+### 211.4 Section 5 panels
+
+- **MIPLIB-38**, 3 orderings, 20 s, and 7 orderings on the 5 rows open in some solve (the #2350
+  rule), `d2_flag_panel.py`: 0 problems in 228 checks of the base run, certified 102 = 102 (99 = 99
+  without the coin-flip rows), 0 dual losses, no incumbent lost, median primal gap 0.027 -> 0.018,
+  nodes on the 33 always-certified rows 14,347 -> 13,448. The weights ranked 675 rounds ON
+  and 0 OFF, on 5 of the 38 instances. Bar 2b (15 % fewer nodes or 2 more solved) does not
+  pass: neutral here. `neos-911970`, open in both arms, is the row to watch: its trees reach
+  fewer nodes in 20 s with the flag (1,775 against 5,670 on one ordering), and the final bound
+  goes either way.
+- **Not run:** the M panel. Its files come from the HiGHS repository and were not available.
+- **In-repo corpus** (74 `.nl`, 20 s, Rust engine): 0 problems, 139 incumbent checks, certified
+  58 = 58, none gained or lost.
+
+Graduated: cert-clean, not harmful, and a faithful port of what HiGHS does by default.

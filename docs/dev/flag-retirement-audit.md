@@ -180,6 +180,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 92 -->
 
+_92 -> 92 (2026-12-23, #2814): `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS` was added and graduated default ON in the same PR on its section 5 panels, so it never counted (its row, at the end)._
+
 _93 -> 92 (2026-12-22, #2793): `DISCOPT_DW_AUTO` graduated default ON behind a rule for when the route pays (its row)._
 
 _94 -> 93 (2026-12-22, #2795): `DISCOPT_MILP_ROOT_SEPA_CAP` is default ON again, in an adaptive form that keeps `enlight_hard`. `DISCOPT_LP_NOISE_ROW_RUN`, `DISCOPT_LP_DUAL_DSE_CARRY_ROWS`, `DISCOPT_MILP_RENS_BOTH_RATES`, `DISCOPT_EXACT_MILP_FULL_BUDGET` and `DISCOPT_MILP_ORBITOPE_ANY_ORDER` were added and graduated default ON in the same PR on their section 5 panels, so they never counted. Rows under "Rows added 2026-12-22 (#2795)"._
@@ -1957,3 +1959,9 @@ Panels in performance-plan section 206. All six on MIPLIB-38 (3 orderings, 20 s,
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_FAILED_NODE_INT_SPLIT` (`solver.py`, the unproven-sentinel sweep of the spatial B&B) | A node whose relaxation failed without an infeasibility proof was fathomed unproven, which ends the solve `unknown` or `feasible`. If an integer column of its box is not fixed, the node is instead kept open at its parent's bound and split on that column through the tree's hint arm (`x <= v` / `x >= v + 1`, an exhaustive cover that is never fathomed, so the #467 dead end of `DISCOPT_NARROW_BOX_BRANCH` does not arise). | In-repo `minlplib_nl` corpus, 74 instances at 6 s: the split fired on none, so it is neutral there. 150 random integer models with `max`/`min`/`abs` rows checked against enumeration, 8 s: uncertified 10 (7 `unknown`) OFF, 4 (0 `unknown`) ON, no wrong answer in either arm, 90 s vs 96 s of solve time. | **Graduated**, default ON; `=0` is the opt-out. |
+
+### Row added 2026-12-23 (#2814)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS` (Rust, `lp/highs_cutgen/bridge.rs` `tableau_weights_enabled`, `edge_weights`, `StdFormRound::dse`; counters `HighsSepaTableauByWeight`, `HighsSepaTableauNoWeight`) | The ported tableau separator gets the dual steepest-edge weights and the LP iteration count that HiGHS's reads, so that with more candidate rows than tries it takes the strongest instead of a random sample. | Performance-plan section 211. (Draft: panels being repeated on the final code.) MIPLIB-38: 0 problems, certified 102 = 102, 0 dual losses, no incumbent lost. In-repo corpus: 0 problems, certified 58 = 58. The M panel was not run. | **Graduated** -- default ON, `=0` opts out. |
