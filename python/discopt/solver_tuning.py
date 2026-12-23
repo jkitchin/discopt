@@ -123,7 +123,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: heuristics-first phase (``DISCOPT_LP_DIVE_CONCURRENT``).
 #: ``locks`` (#2492, SCIP's ``heur_locks.c``) graduated on its panel (2026-12-18).
 #: ``integer_neighborhood`` (linearized MILP plus tabu swaps that never revisit an
-#: assignment, ``discopt._relax.integer_neighborhood``) waits for its panel.
+#: assignment, ``discopt._relax.integer_neighborhood``) is an opt-in: it
+#: improves points on hard models and slows solves that were about to finish by about a
+#: fifth (docs/dev/flag-retirement-audit.md).
 DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "integer_neighborhood"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
@@ -2699,7 +2701,7 @@ class SolverTuning:
         default_factory=lambda: _env_heur("DISCOPT_HEUR_INTEGER_NEIGHBORHOOD")
     )
     """Search over nearby integer assignments that never tries one twice
-    (``discopt.heuristics.integer_neighborhood``): ``"auto"`` (off until its panel),
+    (``discopt.heuristics.integer_neighborhood``): ``"auto"`` (off, an opt-in),
     ``"on"`` or ``"off"``."""
     heur_local_branching: str = field(
         default_factory=lambda: _env_heur("DISCOPT_HEUR_LOCAL_BRANCHING")

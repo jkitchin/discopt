@@ -961,7 +961,12 @@ Measurements (30 s per instance unless stated; output in the scratchpad, not the
   - Fresh: ON better in both runs on 12 (blend852, carton7, carton9, casctanks, fin2bb, genpooling_meyer10, genpooling_meyer15, mpbp_06, multiplants_mtg6, nuclearvc, sepasequ_convent, sfacloc2_4_90), worse in both on none, 16 overlap. casctanks and sepasequ_convent reach the best known value. fin2bb is certified in 2 of 3 runs with it and in none without.
   - tspn10 is certified in 3 of 3 runs without it and 2 of 3 with it, at the 30 s edge.
   - The losses that recur, though not in every run, are on models that finish about 3 nodes: var_con5, var_con10, heatexch_spec2, heatexch_spec3.
-- **Not measured:** the in-repo corpus, whose small models it can only slow down. It stays OFF until that panel.
+- **In-repo corpus panel: cert-clean, but it slows solves that finish. Stays OFF.** `minlplib_nl/` and `minlplib/`, 132 models, 30 s, two rounds per arm, same procedure and solver code.
+  - Soundness: 528 solves, 1017 checks (points verified, objectives and bounds against the reference; 5 models have no reference), no violation. Certified 112 = 112 and 113 = 113. In round 2 tspn10 was lost at the 30 s edge and cvxnonsep_nsig30, where the search made no call, was gained.
+  - It was called on 25 models and improved the point on 12. Better in both rounds on 3 (carton7, casctanks, contvar), and worse in both on 1, hda. The search never starts on hda: its checkpoint takes 0.01 s, and a further OFF run gave -4038 against -4513 with it on, so that row is spread from the concurrent LP dive's timing.
+  - **Wall, models certified in all four runs.** Where it was called (14 models) every one is slower: 140.8 s to 173.5 s in total, +2.3 s each (+23 %), against 0.85 s sd between the two OFF rounds. Where it was not called (98 models) the difference is -0.03 s. Over all 112: +10 %. None of the 14 has a better final objective, since OFF already certifies them; the node count barely moves.
+  - The cost is the first call: 30 % of the time spent so far, made on solves of 5 to 16 s that were about to finish.
+- **Decision.** Bar 2 fails on wall, so it is not graduated. What would change that is a rule that keeps it off solves about to finish (a smaller first share, or a test on the gap or the tree's progress) without losing the gains above. Any such rule has to be confirmed on models not used to choose it.
 
 ### #2441 closing measurement: the #2431 49-instance count
 
