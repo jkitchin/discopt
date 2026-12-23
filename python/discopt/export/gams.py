@@ -261,6 +261,8 @@ class _GamsWriter:
         # (name, element) -> level the caller supplied (#1620 B-14).
         self._initial_point = dict(initial_point or {})
         self._model_type = model_type
+        # GAMS refuses the empty set a zero-size variable would be declared over.
+        self._written_vars = [v for v in model._variables if v.size]
         self._set_counter = 0
         # Map Variable -> (set_names, set_elements) for indexed variables
         self._var_sets: dict[str, list[tuple[str, list[str]]]] = {}
@@ -314,7 +316,7 @@ class _GamsWriter:
         # Track unique dimension sizes to avoid duplicate sets
         dim_sets: dict[int, str] = {}  # size -> set_name
 
-        for var in self.model._variables:
+        for var in self._written_vars:
             if var.shape == () or var.shape == (1,):
                 continue
             var_set_info: list[tuple[str, list[str]]] = []
@@ -344,7 +346,7 @@ class _GamsWriter:
             "binary": [],
             "integer": [],
         }
-        for var in self.model._variables:
+        for var in self._written_vars:
             if var.var_type == VarType.BINARY:
                 groups["binary"].append(var)
             elif var.var_type == VarType.INTEGER:
@@ -382,7 +384,7 @@ class _GamsWriter:
         lines.append("")
 
         # Write bounds for non-default bounds
-        for var in self.model._variables:
+        for var in self._written_vars:
             if var.var_type == VarType.BINARY and binary_box_is_default(var.lb, var.ub):
                 # 0-1 is implicit in the `Binary Variables` declaration; only a
                 # supplied level is written.
@@ -624,7 +626,7 @@ class _GamsWriter:
         """
         offset = 0
         for var in self.model._variables:
-            n = max(var.size, 1) if var.shape != () else 1
+            n = var.size
             if offset <= gidx < offset + n:
                 local = gidx - offset
                 if var.shape == () or var.shape == (1,):
