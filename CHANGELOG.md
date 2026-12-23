@@ -495,7 +495,7 @@ The release procedure that produces these entries is documented in
 - **Spatial branching in the native kernel weighs the violation above the pseudocost
   (#2826).** At equal weight a column 1e-3 wide could win the split again and again while
   the most violated column stayed wide, which stalled the bound on circle-packing models.
-  `DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` sets the weight (0.5; 1 is the old rule).
+  `DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` sets the weight (0.9; 1 is the old rule).
 - **A parameter whose value is infinite or NaN is refused at `solve()`.** Setting a parameter
   to `inf` to switch off a row such as `x <= p` now raises a `ValueError` naming the parameter
   and the row; it used to crash, run out the time limit or return an uncertified point. Write

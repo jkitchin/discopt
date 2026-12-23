@@ -17092,7 +17092,7 @@ def _kernel_spatial_branching_kwargs() -> dict:
 
 def _kernel_spatial_pscost_weight() -> float:
     """``DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT``: the weight of the pseudocost against the
-    violation in :func:`_kernel_spatial_branching_kwargs`'s score (default 0.5; it was 1).
+    violation in :func:`_kernel_spatial_branching_kwargs`'s score (default 0.9; it was 1).
 
     A tuning value, not a switch (0 scores by violation alone). Branching order only.
 
@@ -17102,11 +17102,16 @@ def _kernel_spatial_pscost_weight() -> float:
     1e-3 wide that once gained has a huge gain per unit of width: the sliver won the tie
     again and again while the violated column stayed at its full width. On MINLPLib
     ``kall_congruentcircles_c51``, with the root box widened by up to 1e-6 at random, the
-    tree stalled in 22 of 30 trials at 1 and in none at 0.5 (#2826,
+    tree stalled in 22 of 30 trials at 1 and in none at 0.9 (#2826,
     ``performance-plan.md`` section 213). Below 1 the violation decides that tie.
     """
     raw = os.environ.get("DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT", "").strip()
-    return float(raw) if raw else 0.5
+    weight = float(raw) if raw else 0.9
+    if not 0.0 <= weight < math.inf:
+        raise ValueError(
+            f"DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT must be finite and >= 0, got {raw!r}"
+        )
+    return weight
 
 
 def _py_tree_spatial_score_enabled() -> bool:

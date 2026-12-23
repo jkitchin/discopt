@@ -28764,35 +28764,42 @@ to 1e-6 at random, c51 certified in 9 of 30 trials with the change off and 8 of 
 maximum and added at weight 1, so the column with the best pseudocost ties the most violated one. A
 column split once without gain has pseudocost 0 on that side, and one 1e-3 wide that once gained
 has a huge gain per unit of width, so the tree split slivers while the violated circle kept a width
-of 1. `DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` is now 0.5: 30 of 30 trials certify in either arm, in
-281 to 515 nodes.
+of 1. Any weight below 1 lets the violation decide that tie.
+`DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` is now 0.9: 30 of 30 trials certify in either arm, in 345 to
+1,111 nodes (0.8 and 0.5 also 30 of 30).
 
-The #1619 unit test (`DISCOPT_SCALE_FREE_BRANCHING=1`, Haverly 2 in units of 1, 10 and 100) took
-39, 39 and 35 nodes at 0.5. The pseudocost part was not exactly unit-free at weight 1 either (unit
-30: 37 nodes against 39; Haverly 3, unit 100: 25 against 27); at weight 0 all 21 trees over 7 units
-of Haverly 1, 2 and 3 agree per model. The test now runs at
-weight 0, the rule it is about, on Haverly 1 (27/27/27 nodes, 25/25/41 with the absolute rule).
+**0.5 was tried first and rejected.** CI's fast lane caught it: `prob09`'s unseeded kernel (#1522's
+test: no NLP seed, no primal hook) must find a McCormick-tight point at the optimum by itself in
+4,000 nodes. With the root box widened by about 1e-5 or less at random, tolerant propagation on:
 
-**Panel** (`378aab9` + the change; 265 instances: 170 drawn at random from MINLPLib's nonconvex
-instances with a known primal bound, at most 150 variables and 300 rows, the circle models and the
-kernel instances above, and the in-repo corpus; 188 take the native kernel; default options, 20 s,
-3 workers, arms interleaved):
+| weight | closes | nodes |
+|---|---|---|
+| 0.1 | 8 of 8 | 827 to 831 |
+| 0.5 | 0 of 9 | |
+| 0.9 | 8 of 8 | 827 |
+| 1 | 2 of 9 | 1,691 |
 
-| | base (`=0`, weight 1) | robust, weight 1 | robust, weight 0.5 (ships) |
-|---|---|---|---|
-| bound past the reference | 0 | 0 | 0 |
-| certified at a wrong value | 0 | 0 | 0 |
-| certified | 198 | 195 | 198 |
-| total wall | 1960 s | 1997 s | 1963 s |
+(at weight 1 with the exact deductions 6 of 9, 1,691 to 2,660 nodes. The default solve is not
+affected: 1 node at every weight.) 0.5 also made the #1619 unit test and the opt-out arms of the
+#2472 tests need edits; at 0.9 all of them pass as they were.
 
-795 solves, 768 bounds compared with `minlplib.solu`. Shipped against base: gained
-`kall_circles_c6a`, `kall_circles_c6b`, `kall_congruentcircles_c61`, `kall_diffcircles_7`; lost
-`chenery`, `kall_circlesrectangles_c1r12`, `kall_diffcircles_6`, `kall_diffcircles_8`. Wall ratio on
-the 194 both certify 0.989 [0.952, 1.020].
+**Panel** (265 instances: 170 drawn at random from MINLPLib's nonconvex instances with a known primal
+bound, at most 150 variables and 300 rows, the circle models and the kernel instances above, and the
+in-repo corpus; 188 take the native kernel; default options, 20 s, 3 workers, arms interleaved). Two
+runs, each with its own base:
 
-The 11 instances that changed between arms and `nous1`, at 30 s: 5 of 12 certify at weight 1, 10 at each
-of 0.9, 0.75 and 0.5, so it is the tie that matters and not the value. `chenery` (6.6 s at weight 1)
-and `kall_diffcircles_6` (15.7 s) are lost at all three. 0.5 ships because the panel ran it.
+| | base | robust, weight 1 | robust, weight 0.5 | base, rerun | robust, weight 0.9 (ships) |
+|---|---|---|---|---|---|
+| bound past the reference | 0 | 0 | 0 | 0 | 0 |
+| certified at a wrong value | 0 | 0 | 0 | 0 | 0 |
+| certified | 198 | 195 | 198 | 199 | 201 |
+| total wall | 1960 s | 1997 s | 1963 s | 2038 s | 2035 s |
+
+Base is `=0` at weight 1. 1,325 solves, 1,285 bounds compared with `minlplib.solu`. Shipped against its
+base: gained `kall_circles_c6a`, `kall_congruentcircles_c61`, `kall_diffcircles_7` and
+`cvxnonsep_nsig30` (at the 20 s limit in both arms, so not a gain to count on); lost `chenery` (5.4 s)
+and `kall_diffcircles_6` (11.2 s), which stay lost at 30 s and at every weight tried below 1. Wall
+ratio on the 197 both certify 1.001; node ratio 0.965 on the 57 of them whose tree changed.
 
 **Tests.** `test_2826_propagation_robust.py` replays two boxes that hold the point (fixture
 `maxmineig2_propagation_box.npz`, 5.7 kB): one from which the tree learns the row and, with `=0`,
