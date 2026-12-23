@@ -12574,9 +12574,7 @@ def _format_bad_bound_entries(
     return bad_vars
 
 
-def _declared_box_tightening(
-    model: Model, deadline: Optional[float] = None, *, box_only: bool = False
-):
+def _declared_box_tightening(model: Model, deadline: Optional[float] = None):
     """Run ``tighten_nonlinear_bounds`` **once** on the model's declared box.
 
     Returns ``(tightened_lb, tightened_ub, stats)``, or ``None`` when the pass
@@ -12609,9 +12607,6 @@ def _declared_box_tightening(
     This never runs the pass more often than before:
     ``_detect_nonlinear_bound_infeasibility`` always needed it, so one call is the
     floor, and ``_check_finite_bounds``'s conditional need is a subset of that.
-
-    ``box_only`` runs the checks of the box itself (empty, or without an integer) and
-    none of the row rules.
     """
     raw_lb, raw_ub = flat_variable_bounds(model)
     from discopt._relax.nonlinear_bound_tightening import tighten_nonlinear_bounds
@@ -12619,9 +12614,17 @@ def _declared_box_tightening(
     # #1514: no ``except``. The pass declines by return value (see
     # ``_apply_nonlinear_tightening_with_status``); an exception is a defect, and
     # returning ``None`` for it made both consumers silently skip their check.
-    if box_only:
-        return tighten_nonlinear_bounds(model, raw_lb, raw_ub, rules=(), deadline=deadline)
     return tighten_nonlinear_bounds(model, raw_lb, raw_ub, deadline=deadline)
+
+
+def _declared_box_check(model: Model):
+    """:func:`_declared_box_tightening` without the row rules: only whether the declared
+    box is empty or holds no integer."""
+    from discopt._relax.nonlinear_bound_tightening import tighten_nonlinear_bounds
+
+    lb, ub = flat_variable_bounds(model)
+    deadline = getattr(model, "_solve_deadline", None)
+    return tighten_nonlinear_bounds(model, lb, ub, rules=(), deadline=deadline)
 
 
 def _free_column_lp_cert_enabled() -> bool:
@@ -22530,11 +22533,12 @@ def solve_model(
     from discopt.modeling.core import _is_fast_linear_quadratic_family
 
     _dw_linear = decomposition == "dantzig_wolfe" and _is_fast_linear_quadratic_family(model)
-    _declared_tightening = _declared_box_tightening(
-        model,
-        deadline=_role2_deadline(time.perf_counter() + _nbt_budget_s),
-        box_only=_dw_linear,
-    )
+    if _dw_linear:
+        _declared_tightening = _declared_box_check(model)
+    else:
+        _declared_tightening = _declared_box_tightening(
+            model, deadline=_role2_deadline(time.perf_counter() + _nbt_budget_s)
+        )
     _check_finite_bounds(model, _declared_tightening)
     _spent = _budget_spent_result("the scaling diagnostics")
     if _spent is not None:

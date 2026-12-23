@@ -585,6 +585,13 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt.solvers.lp_backend", "resolve_milp_backend", "trivial", "selector name lookup"),
     ("discopt.warm_start", "_prepare_warm_start", "trivial", "one pass over x0"),
     ("discopt.warm_start", "prepare_warm_start", "trivial", "one pass over x0"),
+    (
+        "discopt.modeling.core",
+        "_is_fast_linear_quadratic_family",
+        "trivial",
+        "one visit per node, memoised per structure (#2479); asked for by "
+        "decomposition='dantzig_wolfe' only (#2793), 0.8 s on 57,692 rows",
+    ),
     # --- residual: role 3, real structural work, nothing bounds it ------------
     ("discopt._relax.convexity.eigenvalue_arith", "quadratic_form_bound", "residual", ""),
     ("discopt._relax.convexity.g_convex_inject", "inject_g_convex_cuts", "residual", ""),
