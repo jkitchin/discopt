@@ -39,6 +39,20 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`incumbent_callback` rejects a point on any false value.** Only Python's own `False` did, so
+  a callback returning a numpy comparison (`numpy.False_`) accepted every point and `solve()`
+  certified a wrong optimum. `None` still accepts.
+- **Repeated terms in a `CutResult` add up.** The last one replaced the others, so a valid lazy
+  constraint could cut off the optimum.
+- **Callbacks get the model you wrote.** When `solve()` rewrote the model (integer products,
+  disjunctions, SOS sets), `ctx.x_relaxation`, the node box, `model` and the incumbent were those
+  of the rewritten one, with extra columns; a check over the whole vector could then accept a
+  point it meant to cut off. All are now the declared model's, as copies the callback may change.
+- **A model no longer shares the arrays and lists it was given.** Reusing one array for several
+  parameters or indices, or changing a list passed to `sos1`, `sos2` or `either_or`, silently
+  changed the model.
+- **`dm.external` functions may modify their input,** which ended the solve in `error`, and
+  `no_good_cut` takes numpy booleans.
 - **An infeasible convex MINLP no longer ends `unknown` when a linear row empties an
   integer column.** Decomposing the model for the outer-approximation routes can leave a
   column with `lb > ub`, which proves the model infeasible. Code that runs before the master
