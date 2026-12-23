@@ -2005,7 +2005,7 @@ incumbent checks, certified 150 -> 152, none lost, wall over the 150 certified i
 
 ### Rows added 2026-12-23 (#2858: node LPs that stall in the dual)
 
-Panel of both together in performance-plan section 220: 172 instances at 20 s, 0 problems in 326 incumbent
+Panel of both together in performance-plan section 221: 172 instances at 20 s, 0 problems in 326 incumbent
 checks, certified 99 -> 102. Repeated: maxmineig2 and tspn10 0/4 -> 4/4, ex1252a 4/4 -> 0/4 at 20 s (3/3 in
 both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 

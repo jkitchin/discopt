@@ -29205,19 +29205,51 @@ deviation from HiGHS that pays on most restarting instances and costs neos-91197
 What would change this: a rule that tells the two apart at the restart, such as going on
 separating while the restarted root's bound is below the bound it had before. Not tried.
 
-## 220. #2858: columns the dual ratio test skipped, and the cold primal behind it (2026-12-23)
+## 220. Integers inside intrinsics only, and block symmetry of array rows (2026-12-23)
+
+**Dropped relaxer.** `x` integer in `[1,4]x[-3,-1]x[-1,0]`, `3*abs(x1-x2) - 2.61*x2 <= 2.23`: all 24
+points are infeasible and so is the root LP. At `time_limit=10` the solve returned `time_limit`
+after 6.6 s; at 40 it proved `infeasible` in 15 to 25 s. The McCormick LP is kept only when the
+tree has something to branch on, and that test read the relaxer's product and power columns.
+The tree itself has branched on every integer in a nonlinear expression since #1490. With no LP,
+the root ran one local NLP to its 3,000-iteration limit (6 to 12 s). The test now reads the
+tree's registered columns (`DISCOPT_INTRINSIC_INT_LP`, default ON, `=0` opts out): 0.8 s.
+
+*Panel.* Random all-integer models with `sin`, `cos`, `abs`, `exp`, `tanh`, `atan`, 2 to 4
+variables, ON and OFF interleaved at 8 s, each compared with full enumeration:
+
+| models | route | certified OFF | certified ON | wrong |
+|---|---|---|---|---|
+| 102 | default | 101 | 102 | 0 |
+| 68 | `DISCOPT_NATIVE_SPATIAL_KERNEL=0` (the changed path is reached on 66) | 65 | 68 | 0 |
+
+149 more models with a free continuous variable gave no wrong answer, but do not reach the
+change where counted (40 of them). Wall is equal or slightly lower with ON. In the in-repo
+`.nl` corpus (177 files solved, 3 s) six instances reach the test, all without integers, so
+none changes: the corpus says nothing about benefit here.
+
+**Array rows.** The pass of section 217 read only scalar arithmetic, so a model written with
+`dm.sum(x[i, :])`, `dm.sum(x, axis=1)` or `W @ x` lost it. Such rows are now written out before
+they are expanded, for this pass only (the tangent slack keeps its own reading, since the order
+of floating-point operations differs). At most 200,000 nodes are built per model. Load
+balancing, 11 items in 5 bins: 3.8 s written out; unsolved at 20 s in array form before, 3.3 s
+now; 10 in 4: 14.4 s to 1.7 s. *Soundness:* on 16,060 random models with 15 kinds of array row,
+95,645 expanded rows equal the evaluator's values. 366 array-form assignment models (reduced
+box used on 292) agree with enumeration.
+
+## 221. #2858: columns the dual ratio test skipped, and the cold primal behind it (2026-12-23)
 
 Asked for after section 218.5: why crudeoil_pooling_ct2's node LPs stall or fail, and what fixes it. All
 figures from a 4-core container.
 
-### 220.1 Where the time goes
+### 221.1 Where the time goes
 
 A tail. In a 40 s solve 31 of ct2's 940 node LPs took 57 % of the LP time (ct4: 29 of 508, 72 %). They report
 about 1,400 pivots each and spend about 20,000: the warm dual breaks down, the cold two-phase primal runs
 inside the scaled solve, and again on the unscaled matrix. 32 of them: 30.3 s here, 1.2 s in HiGHS without
 presolve, same verdicts.
 
-### 220.2 Why the dual breaks down
+### 221.2 Why the dual breaks down
 
 `build_candidates` skips a nonbasic column with `u - l <= tol` (1e-9) as fixed. Branching and propagation
 leave boxes about 1e-10 wide. The rays that failed to certify, dumped, had a row violation equal to what
@@ -29228,7 +29260,7 @@ the ratio test does not see, so no column repairs the row and no ray proves it i
 `DISCOPT_LP_DUAL_SLIVER_COLUMNS` offers those columns once no other is eligible. On 72 hard node LPs from
 trees the change was not developed on, uncertified exits go 135 -> 0.
 
-### 220.3 The routes
+### 221.3 The routes
 
 `DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES`: warm dual (capped at `m/2 + 200` pivots), presolve + cold dual
 (`2m + 200`), warm dual at tolerance 1e-7, full cold dual, and only then the old route.
@@ -29243,7 +29275,7 @@ trees the change was not developed on, uncertified exits go 135 -> 0.
 The routes column is the routes as tuned before the sliver rule (no final cold dual). Every verdict agrees
 with HiGHS. Tree rows are one run each, before section 218's branching change was merged.
 
-### 220.4 Whole solves and panel
+### 221.4 Whole solves and panel
 
 Both flags together, on `main` with section 218 merged. ct2, 120 s, 3 interleaved runs with four solves
 sharing the machine: OFF certified 2 of 3 (73 and 89 s, one limit), ON 3 of 3 (62, 66 and 69 s).
@@ -29267,7 +29299,7 @@ to 15.0 s). The orth loss is the routes', not the sliver rule's, and is real; wh
 The sliver rule also acts in the Rust MILP engine. 25 MIPLIB instances with `DISCOPT_LP_ENGINE=rust`, 15 s, one
 run per arm: it fires on 15, no wrong value or bound, certified 10 in both arms. Neutral there.
 
-### 220.5 Tried and dropped
+### 221.5 Tried and dropped
 
 - **Tolerance 1e-7 for every node LP.** Halves the time on the captured LPs (97 -> 51 s), worse in the tree.
 - **A larger pivot when the chosen one is tiny** (thresholds 1e-7, 1e-5, 1e-3): 112 -> 107, 85, 87 s, cold
@@ -29275,7 +29307,7 @@ run per arm: it fires on 15, no wrong value or bound, certified 10 in both arms.
 - **Perturbing first, noise rows, dual phase 1**, one at a time on 73 LPs (64.5 s): 51.6, 59.9, 63.8 s;
   all three 44.3 s.
 
-### 220.6 What is left on the class
+### 221.6 What is left on the class
 
 ct4's bound sits at its optimum (13258.33 against 13258.26) and its incumbent at 13207.5 until the limit, in
 both arms. ct2's incumbent is also what it waits for: its tree bound is at the optimum well before the point is found.
