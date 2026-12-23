@@ -72,6 +72,7 @@ from discopt.modeling.core import (
     SumExpression,
     SumOverExpression,
     UnaryOp,
+    carry_builder_objective,
     carry_validation_guards,
 )
 from discopt.mpec import carry_complementarities
@@ -215,7 +216,8 @@ def _substitute(model: Model) -> Model:
         return _balanced_sum(parts)
 
     new_obj = rebuild(obj.expression)
-    new_cons: list[Constraint] = []
+    # The bulk rows live only in the source's builder; linear, they need no rewrite.
+    new_cons: list[Constraint] = model._builder_linear_constraints()
     for c in model._constraints:
         body = rebuild(c.body)
         new_cons.append(c if body is None else Constraint(body, c.sense, c.rhs, c.name))
@@ -230,6 +232,7 @@ def _substitute(model: Model) -> Model:
     new_model._objective = (
         obj if new_obj is None else Objective(expression=new_obj, sense=obj.sense)
     )
+    carry_builder_objective(model, new_model)  # fast-API objective; no new columns here
     setattr(new_model, "_finite_domain_terms", n_terms)  # noqa: B010
     carry_complementarities(model, new_model, pass_name="finite-domain substitution")
     carry_validation_guards(model, new_model)

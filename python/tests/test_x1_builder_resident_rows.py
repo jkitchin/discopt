@@ -232,26 +232,34 @@ def test_val1_no_builder_check_for_expression_model():
     assert not any("builder" in c.name for c in rep.checks)
 
 
-# ── GP-1: auto-GP refuses (falls back to B&B) when builder rows exist ────────
+# ── GP-1: the GP recogniser sees builder rows, or the GP would be solved without them ──
+
+
+def _assert_capped_at_2(structure):
+    assert structure is not None
+    (row,) = structure.constraints
+    (mono,) = row.lhs.monomials
+    assert (mono.coeff, mono.exponents) == (1.0, {0: 1.0})
+    assert (row.rhs.coeff, row.rhs.exponents, row.is_equality) == (2.0, {}, False)
 
 
 @pytest.mark.smoke
-def test_gp1_classify_gp_refuses_builder_rows_constraint_fastpath():
+def test_gp1_classify_gp_reads_builder_rows_constraint_fastpath():
     m = Model("gp1")
     s = m.set("s", ["a"])
     xv = m.continuous("xv", over=s, lb=0.5, ub=10.0)
     m.minimize(1 / xv["a"])  # monomial -> GP-shaped
     m.constraint(s, lambda i: xv[i] <= 2, "cap")  # fast path -> builder rows
-    assert classify_gp(m) is None
+    _assert_capped_at_2(classify_gp(m))
 
 
 @pytest.mark.smoke
-def test_gp1_classify_gp_refuses_add_linear_constraints():
+def test_gp1_classify_gp_reads_add_linear_constraints():
     m = Model("gp1b")
     xv = m.continuous("xv", shape=(1,), lb=0.5, ub=10.0)
     m.minimize(1 / xv[0])
     m.add_linear_constraints(sp.csr_matrix(np.array([[1.0]])), xv, "<=", np.array([2.0]))
-    assert classify_gp(m) is None
+    _assert_capped_at_2(classify_gp(m))
 
 
 @pytest.mark.smoke
