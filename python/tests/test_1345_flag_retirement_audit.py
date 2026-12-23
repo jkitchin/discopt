@@ -101,6 +101,11 @@ NOT_A_GATE = {
         "default) certifies in floating point first, `0` runs the exact test only, `check` "
         "runs both and asserts they agree; not a gate"
     ),
+    "DISCOPT_MILP_COMPLETION_WARM": (
+        "a three-way selector for where a rounding heuristic's completion LP starts "
+        "(#2720): `1` (the default) the first root basis, `highs` that basis only under "
+        "HiGHS's integer-share rule, `0` cold; heuristic only, never a bound; not a gate"
+    ),
     "DISCOPT_FARKAS_FRACTION_FREE": (
         "a three-way selector for the exact Farkas check's arithmetic (#2720): `1` (the "
         "default) the fraction-free integer route, `0` the rational reference, `check` "

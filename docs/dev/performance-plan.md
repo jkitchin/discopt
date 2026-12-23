@@ -28492,3 +28492,77 @@ run (4 repetitions), and cvxnonsep_psig30, a convex model that skips the dive, 4
 with the same files under a different driver script.
 
 Never solved in any arm here: cold17_95, cool12_95, cool14, cool14_95, freezing30_95.
+
+## 210. #2720: the Rust IIS engine's probe cost; which symmetry method a model gets (2026-12-22)
+
+The IIS engine's probes are zero-objective MILP feasibility solves, a few hundred to a few
+thousand per answer, most of them small. The gap to HiGHS on the MIPcc27 smallset was
+per-probe overhead in several places, each found on a captured probe. Whole-panel result:
+`highs-parity-plan.md`, section 6, "#2720, the smallset at parity".
+
+### 210.1 What was fixed
+
+- **An uncertifiable LP was solved up to four more times.** Phase 1 completes with a
+  positive residual but no ray certifies (free columns, the #2142 margin, which is not
+  loosened). The re-solves under the other LU policies are for numerical breakdowns.
+  `sumineqArity4houseP016` probe: 1,508 such LPs, 5,989 refused cold solves, 17 of 4,505
+  re-solves decided anything. `DISCOPT_LP_SKIP_UNCERTIFIED_RETRY`, MILP engine only.
+- **The proof-only confirmation searched on after it could prove nothing.** One
+  uncertifiable node LP rules out an infeasibility proof
+  (`DISCOPT_IIS_RUST_PROOF_ONLY`).
+- **Root work that looks for a first point** ran on models whose search ends at its first
+  point (`DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST`).
+- **Completion LPs were solved cold** when a fifth or more of the columns are integer
+  (`DISCOPT_MILP_COMPLETION_WARM`; 83 % of the time of `grid4_31` probes).
+- **Probe points a hair off their integers** failed the block-symmetry row test (1e-9), so
+  swaps carried nothing: `hole9` 64 -> 360 of 360 carries, its ICB order 51 -> 22 s once
+  points are snapped to the integers they round to (only when no row gets worse).
+- **Symmetry**: detection waits for the search to need it (`warta` probes: 75 % of a 0.5 s
+  solve that ends at one node), and the method is chosen per model (210.2).
+
+### 210.2 The symmetry choice
+
+The #2674 bundle made the static orbitope the default, and with it on orbital reduction and
+dynamic orbitopal fixing stood aside, on models without any orbitope too. The first fix,
+turning it off, was **falsified** by its own panel: `graphpart_clique-30` lost its
+certificate (30 s bound 206 against 495) and `graphpart_clique-40` fell from 328 to 65.
+What separates the cases is whether an orbitope forms and whether there is an objective, so
+the model now decides (`static_orbitope_first`). Panels, new default against
+`DISCOPT_MILP_ORBITOPE=1` (the old behaviour), Rust engine:
+
+- MIPLIB-38 + M (62 instances, 20 s, 1 rep, 3 jobs): bar 1 clean on 124 checks, solved
+  56 = 56, 0 dual losses, 0 incumbents lost, nodes on the both-certified rows 12,803 ->
+  12,639, median primal gap 0.0156 -> 0.0069. `neos-911970`
+  52.9 -> 54.76, repeated 4 times: 52.6-52.9 against 54.75-54.76 (section 202.3 left that
+  gap open). `mik-250-20-75-5` and `neos-2624317-amur` changed sides in the single rep and
+  in the repeats in both directions, with no generator found: they finish at the limit.
+- MINLP corpus (74 in-repo + 5 #2674 `.nl`, 30 s): 0 problems, certified 61 = 61, none
+  gained or lost, 151 incumbent checks.
+
+Re-measured after the merge with `main` (`b3a8150e`; #2795 finds orbitopes in any column
+order), 62 instances, 2 reps, 3 jobs on a busy machine: 248 checks, no wrong bound, no
+incumbent lost, solved 113 against 111 counting the bimodal rows. `mik-250-20-75-5` read as a
+certificate lost in both reps; no symmetry is found there, and alone on the machine both
+arms certify 5 of 5 with identical trees (2,726 nodes), so that was load. Where symmetry is
+found, 8 row/column orderings at 20 s: `neos-911970` has the better bound in 7 and the worse
+in 1 (54.30 -> 53.35), one ordering certified; `enlight8` certifies in all 8 in both arms,
+total nodes 4,803 -> 6,027, fewer in 2, more in 5, equal in 1. *Retracted:* the first
+panel's `enlight8` 211 -> 47 nodes, quoted as a gain, was one ordering. IIS re-check there,
+12 smallset instances: Rust complete and certified 12, HiGHS 11, wall 828 against 834 s, all
+24 answers pass the checker.
+
+### 210.3 Falsified on the way (binding)
+
+- **Skipping the uncertifiable re-solves for every LP.** The MINLP corpus panel was clean
+  (58 = 58), but `tspn12` repeated 3 times gave a 20 s bound of 221.0-223.9 with the skip
+  against 228.9-229.9 without. The spatial tree needs the 3-4 LPs per run the *other LU
+  engine* decides; the dense re-solves decided none. Scoped to the MILP engine, `tspn12` is
+  back at 230.1 and 232.9.
+- **Counting on a named counter.** The first `DISCOPT_MILP_COMPLETION_WARM` panel reported
+  `fired = 0`: the regex named no existing counter. `FixCompleteWarm` shows it fires.
+- **Refuted fixings flipped in randomized rounding, an earlier first-root basis,
+  propagation in the repair dive, integer moves when reusing a point, and search-first
+  inside sub-MIPs**: each measured no gain on the captured probes; dropped.
+- **A 1 s clock on the point-reuse completion LPs.** It never bound (309 LPs on 7 instances,
+  longest 0.22 s), and a capped slice of the time left makes the answer depend on machine
+  speed (#1187). Removed: the count (2 per attempt) bounds the attempt.

@@ -44,6 +44,11 @@ The release procedure that produces these entries is documented in
   counterparts over ellipsoids benefit too, including one with a zero covariance.
 - **Two crashes.** `solve` raised `OverflowError` on some models with unbounded integers, and
   `compute_iis` could raise "HiGHS rejected the master model".
+- **`time_limit` holds when HiGHS stops responding in a MILP cross-check (#2819).** The second,
+  presolve-free HiGHS solve that confirms a pure-MILP certificate could loop at the root node and
+  ignore its limit, so `Model.solve(time_limit=20)` never returned. It is now abandoned 5 s (or
+  10% of its run time, if longer) after its stop falls due. The solution is returned uncertified.
+  The abandoned thread can keep a core busy until the process exits.
 - **Rounding in a row no longer cuts off an integer.** `min x` subject to
   `x**3 + 0.1*y + 0.3*z >= 0.4` over integer `x` and binary `y`, `z` certified 1 instead of 0:
   `0.1 + 0.3` is 6e-17 below `0.4` in floating point, and bound tightening took the cube root of

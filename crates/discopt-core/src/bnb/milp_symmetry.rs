@@ -43,10 +43,15 @@
 //! uses one has the whole model as its support (closure under the permutations
 //! used). [`Symmetry::generators`] records them for that closure.
 
+use crate::lp::highs_cutgen::orbitope::{Orbitope, Orbitopes};
+use crate::lp::highs_cutgen::sym_dynamic::DynamicLex;
+use crate::lp::highs_cutgen::sym_orbital::OrbitalReduction;
+use crate::lp::highs_cutgen::sym_orbitopal::DynamicOrbitopes;
 use crate::lp::simplex::sparse::SparseCols;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The largest product of column ranges a lex row's weights may reach. Kept small:
 /// the weights are LP coefficients (measured on no-ip-65059, HiGHS on the
@@ -105,25 +110,20 @@ pub fn sym_implied_int_enabled() -> bool {
 }
 
 /// `DISCOPT_MILP_ORBITOPE`: propagate the column-lex order of full integer orbitopes
-/// built from verified automorphisms (see [`crate::lp::highs_cutgen::orbitope`]).
-/// Bound-changing. Default ON since 2026-12-21 (#2674), `=0` opts out; garbage is
-/// refused. Graduated with the #2674 bundle (performance-plan section 193): with it on,
-/// the default-ON branching-order methods (`DISCOPT_MILP_SYM_ORBITAL`,
-/// `DISCOPT_MILP_ORBITOPAL`) stand aside, which is the configuration the panel ran.
-/// Left unset, it stands aside in turn when one of the branching-order methods
-/// (`DISCOPT_MILP_SYM_ORBITAL`, `DISCOPT_MILP_ORBITOPAL`, `DISCOPT_MILP_SYM_DYNAMIC`)
-/// is switched on explicitly, since the two kinds keep lex maxima in different orders
-/// and together can remove every solution of an orbit. History: on the 2026-11-25
-/// panel the static bundle (`SYM_LEX` + `ORBITOPE`) was sound but harmful against
-/// `MILP_CONFLICT` alone; it was kept as an opt-out until the #2674 bundle panel.
+/// built from verified automorphisms (see [`crate::lp::highs_cutgen::orbitope`]), in one
+/// static column order. Bound-changing. This is the explicit setting, garbage refused:
+/// `=1` forces the static order on every model (the branching-order methods then stand
+/// aside), `=0` forbids it. Left unset, the model decides
+/// ([`static_orbitope_first`]): the static order where an orbitope forms and there is an
+/// objective, the branching-order pair `DISCOPT_MILP_ORBITOPAL` and
+/// `DISCOPT_MILP_SYM_ORBITAL` everywhere else.
 pub fn orbitope_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = ORBITOPE_TEST.with(|c| c.get()) {
         return v;
     }
     match std::env::var("DISCOPT_MILP_ORBITOPE") {
-        Err(_) if branching_order_symmetry_requested() => false,
-        Err(_) => true,
+        Err(_) => false,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
@@ -139,27 +139,32 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether a branching-order symmetry method (`DISCOPT_MILP_SYM_ORBITAL`,
-/// `DISCOPT_MILP_ORBITOPAL`, `DISCOPT_MILP_SYM_DYNAMIC`) is switched on explicitly.
-/// Reads each method's own parse of its variable, not its gate, which consults
-/// [`orbitope_enabled`] itself; an unrecognized value is refused by that parse.
-fn branching_order_symmetry_requested() -> bool {
-    yields_to_branching_order(
-        set_explicitly(SYM_ORBITAL_VAR).then(sym_orbital_requested),
-        set_explicitly(ORBITOPAL_VAR).then(orbitopal_requested),
-        sym_dynamic_requested(),
-    )
-}
-
-/// The default orbitope's stand-aside rule: `orbital` and `orbitopal` are `Some(on)`
-/// when their variable is set (`None` = left at its default ON), `dynamic` is its
-/// parsed value (default OFF). Only an explicit request turns the orbitope aside.
-fn yields_to_branching_order(
-    orbital: Option<bool>,
-    orbitopal: Option<bool>,
-    dynamic: bool,
-) -> bool {
-    orbital == Some(true) || orbitopal == Some(true) || dynamic
+/// Whether the model decides between the static orbitope and the branching-order
+/// methods (#2720): neither kind was asked for (or refused) by name, and the model has an
+/// objective over its `ns` structural columns. The static order is then used when a
+/// verified orbitope forms, and the branching-order methods otherwise.
+///
+/// Neither kind wins everywhere. With an objective and an orbitope, the static order is
+/// far stronger (`graphpart_clique-30`, 30 s: certified at 495 against bound 206;
+/// `graphpart_clique-40`: bound 328 against 65). Without an orbitope it has nothing to
+/// propagate, and switching the others off for it left verified symmetry unused (a
+/// `hole10` IIS probe: 16 generators, 0 orbitopes, undecided after 45,502 nodes; orbital
+/// reduction proves it in 7,974). In a zero-objective search any point ends the solve,
+/// and one imposed representative per orbit hides the others (40 `hole10` probes: 10,469
+/// nodes against 984).
+pub fn static_orbitope_first(ns: usize, c: &[f64]) -> bool {
+    let named = [
+        "DISCOPT_MILP_ORBITOPE",
+        "DISCOPT_MILP_SYM_LEX",
+        "DISCOPT_MILP_SYM_DYNAMIC",
+        SYM_ORBITAL_VAR,
+        ORBITOPAL_VAR,
+    ];
+    #[cfg(test)]
+    if ORBITOPE_TEST.with(|c| c.get()).is_some() {
+        return false;
+    }
+    !named.iter().any(|v| set_explicitly(v)) && c[..ns].iter().any(|&v| v != 0.0)
 }
 
 /// The parsed value of `DISCOPT_MILP_SYM_DYNAMIC` (default OFF; garbage refused).
@@ -199,10 +204,10 @@ pub fn sym_dynamic_enabled() -> bool {
 const SYM_ORBITAL_VAR: &str = "DISCOPT_MILP_SYM_ORBITAL";
 const ORBITOPAL_VAR: &str = "DISCOPT_MILP_ORBITOPAL";
 
-/// Whether the variable `name` is present in the environment at all, whatever its
-/// value: a default-ON gate uses it to tell an explicit request from its default.
+/// Whether the variable `name` has a value in the environment, whatever it is: a gate
+/// uses it to tell an explicit request from its default. An empty value is the default.
 fn set_explicitly(name: &str) -> bool {
-    std::env::var_os(name).is_some()
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
 
 /// The parsed value of `DISCOPT_MILP_SYM_ORBITAL` (default ON; garbage refused).
@@ -339,6 +344,210 @@ pub struct Symmetry {
     pub tried: usize,
 }
 
+/// Which in-tree methods a [`SymSource`] builds.
+#[derive(Debug, Clone, Copy)]
+#[allow(missing_docs)]
+pub struct SymWanted {
+    pub dynamic: bool,
+    pub orbital: bool,
+    pub orbitopal: bool,
+}
+
+/// The in-tree symmetry methods of one model (see [`SymSource`]).
+#[derive(Default)]
+#[allow(missing_docs)]
+pub struct SymMethods {
+    pub dynamic: Option<Arc<DynamicLex>>,
+    pub orbital: Option<Arc<OrbitalReduction>>,
+    pub orbitopal: Option<Arc<DynamicOrbitopes>>,
+}
+
+impl SymMethods {
+    /// Whether every method was derived on a model with `ns` structural columns and
+    /// costs `c[..ns]`.
+    pub fn matches(&self, ns: usize, c: &[f64]) -> bool {
+        self.dynamic.as_ref().is_none_or(|l| l.matches(ns, c))
+            && self.orbital.as_ref().is_none_or(|o| o.matches(ns, c))
+            && self.orbitopal.as_ref().is_none_or(|o| o.matches(ns, c))
+    }
+
+    /// Whether no method has anything to work with.
+    pub fn is_empty(&self) -> bool {
+        self.dynamic.is_none() && self.orbital.is_none() && self.orbitopal.is_none()
+    }
+}
+
+/// The model a deferred detection runs on, owned (the driver's working form).
+struct OwnedForm {
+    csc: SparseCols,
+    m: usize,
+    n: usize,
+    ns: usize,
+    c: Vec<f64>,
+    l: Vec<f64>,
+    u: Vec<f64>,
+    b: Vec<f64>,
+    is_int: Vec<bool>,
+    implied: Vec<bool>,
+}
+
+/// A model's in-tree symmetry methods, detected on first use (#2720).
+///
+/// The branching-order methods do nothing before the node search starts, so a solve the
+/// root closes need not pay for detection. Deferring it changes no search: detection
+/// reads only the model stored here, which is the one the search was given.
+pub struct SymSource {
+    model: Mutex<Option<OwnedForm>>,
+    want: SymWanted,
+    /// The longest one detection may run, and the instant the solve's own time ends.
+    budget: (std::time::Duration, Option<std::time::Instant>),
+    /// A detection the driver already ran on `model` ([`SymSource::found`]).
+    found: Mutex<Option<(Symmetry, Vec<Orbitope>)>>,
+    ready: OnceLock<SymMethods>,
+}
+
+impl SymSource {
+    /// Detection of `want` on the model `(csc, m, n, ns, [c, l, u, b], is_int)`, when
+    /// first asked for. `implied` marks the integers the search never branches on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deferred(
+        csc: SparseCols,
+        m: usize,
+        n: usize,
+        ns: usize,
+        [c, l, u, b]: [&[f64]; 4],
+        [is_int, implied]: [Vec<bool>; 2],
+        want: SymWanted,
+        budget: (std::time::Duration, Option<std::time::Instant>),
+    ) -> Arc<Self> {
+        Arc::new(SymSource {
+            model: Mutex::new(Some(OwnedForm {
+                csc,
+                m,
+                n,
+                ns,
+                c: c.to_vec(),
+                l: l.to_vec(),
+                u: u.to_vec(),
+                b: b.to_vec(),
+                is_int,
+                implied,
+            })),
+            want,
+            budget,
+            found: Mutex::new(None),
+            ready: OnceLock::new(),
+        })
+    }
+
+    /// The same source, holding what a detection on its model already found.
+    pub fn found(self: Arc<Self>, s: Symmetry, orbs: Vec<Orbitope>) -> Arc<Self> {
+        *self
+            .found
+            .lock()
+            .expect("the symmetry lock is never held across a panic") = Some((s, orbs));
+        self
+    }
+
+    /// The methods, running the detection the first time.
+    pub fn methods(&self) -> &SymMethods {
+        self.ready.get_or_init(|| {
+            let model = self
+                .model
+                .lock()
+                .expect("the symmetry model lock is never held across a panic")
+                .take()
+                .expect("the symmetry model is taken once");
+            let mut deadline = std::time::Instant::now() + self.budget.0;
+            if let Some(end) = self.budget.1 {
+                deadline = deadline.min(end);
+            }
+            let found = self
+                .found
+                .lock()
+                .expect("the symmetry lock is never held across a panic")
+                .take();
+            self.want.build(&model, deadline, found)
+        })
+    }
+}
+
+impl SymWanted {
+    fn build(
+        self,
+        w: &OwnedForm,
+        deadline: std::time::Instant,
+        found: Option<(Symmetry, Vec<Orbitope>)>,
+    ) -> SymMethods {
+        let f = Form {
+            csc: &w.csc,
+            m: w.m,
+            n: w.n,
+            ns: w.ns,
+            c: &w.c,
+            l: &w.l,
+            u: &w.u,
+            b: &w.b,
+            is_int: &w.is_int,
+        };
+        let (s, orbs) = found.unwrap_or_else(|| {
+            let mut s = detect(&f, 1000, Some(deadline));
+            let orbs = if self.orbitopal {
+                orbitopes(&f, &mut s, &w.implied)
+            } else {
+                Vec::new()
+            };
+            (s, orbs)
+        });
+        use crate::profile::{incr, incr_by, Ctr};
+        incr(Ctr::MilpSymDetections);
+        incr_by(Ctr::MilpSymLexGenerators, s.generators.len() as u64);
+        incr_by(Ctr::MilpSymLexTried, s.tried as u64);
+        incr_by(Ctr::MilpOrbitopes, orbs.len() as u64);
+        let reordered = orbs.iter().filter(|o| !o.in_index_order()).count();
+        incr_by(Ctr::MilpOrbitopesReordered, reordered as u64);
+        incr_by(
+            Ctr::MilpOrbitopeColumns,
+            orbs.iter().map(|o| o.cols.len()).sum::<usize>() as u64,
+        );
+        // With dynamic orbitopal fixing, the other methods get only the generators that
+        // move no orbitope entry: the two groups then act on disjoint columns (sharing
+        // the orbitope's swaps loses orbits; see the negative control in
+        // `sym_orbitopal`).
+        let mut member = vec![false; w.ns];
+        for &j in orbs.iter().flat_map(|o| o.cols.iter().flatten()) {
+            member[j] = true;
+        }
+        let rest: Vec<Vec<usize>> = s
+            .generators
+            .iter()
+            .filter(|g| (0..w.ns).all(|j| g[j] == j || !member[j]))
+            .cloned()
+            .collect();
+        if self.dynamic {
+            incr_by(Ctr::MilpSymDynGenerators, rest.len() as u64);
+        }
+        if self.orbital {
+            incr_by(Ctr::MilpSymOrbGenerators, rest.len() as u64);
+        }
+        let some = !rest.is_empty();
+        SymMethods {
+            orbitopal: (!orbs.is_empty())
+                .then(|| DynamicOrbitopes::new(Orbitopes::new(orbs, w.ns, &w.c))),
+            // The same verified generators; the search applies them in its own branching
+            // order (no rows, no static order).
+            dynamic: (self.dynamic && some).then(|| DynamicLex::new(&rest, w.ns, &w.c, &w.is_int)),
+            orbital: (self.orbital && some).then(|| {
+                if orbital_closure_enabled() {
+                    OrbitalReduction::with_group_closure(&rest, w.ns, &w.c)
+                } else {
+                    OrbitalReduction::new(&rest, w.ns, &w.c)
+                }
+            }),
+        }
+    }
+}
+
 /// The model the detection reads (the driver's working form).
 #[allow(missing_docs)]
 pub struct Form<'a> {
@@ -372,12 +581,57 @@ fn h<T: Hash>(t: T) -> u64 {
     s.finish()
 }
 
+/// The splitmix64 finaliser: a bijection of `u64` that mixes every input bit.
+fn mix(x: u64) -> u64 {
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// The new colour of a vertex: its own, and the multiset of its incident
+/// `(coefficient, neighbour colour)` pairs as a sum of mixed terms, so the neighbours
+/// need no sorting (#2720). A collision only merges two cells: the partition is a
+/// guide, and `verify` checks every candidate exactly.
+fn recolour(own: u64, adj: &[(usize, u64)], nbr: &[u64]) -> u64 {
+    let sum = adj.iter().fold(0u64, |s, &(k, v)| {
+        s.wrapping_add(mix(v.wrapping_add(nbr[k])))
+    });
+    mix(mix(own.wrapping_add(0x9e37_79b9_7f4a_7c15)) ^ sum)
+}
+
+/// A sparse matrix's nonzeros by row or by column: `(index, mixed coefficient)`.
+struct Adjacency {
+    start: Vec<usize>,
+    entry: Vec<(usize, u64)>,
+}
+
+impl Adjacency {
+    fn new(lists: impl Iterator<Item = Vec<(usize, u64)>>) -> Self {
+        let (mut start, mut entry) = (vec![0], Vec::new());
+        for list in lists {
+            entry.extend(list.into_iter().map(|(k, v)| (k, mix(v))));
+            start.push(entry.len());
+        }
+        Adjacency { start, entry }
+    }
+
+    fn recolour(&self, own: &[u64], nbr: &[u64]) -> Vec<u64> {
+        own.iter()
+            .enumerate()
+            .map(|(i, &c)| recolour(c, &self.entry[self.start[i]..self.start[i + 1]], nbr))
+            .collect()
+    }
+}
+
 type ColKey = (bool, bool, u64, u64, u64);
 
 struct Graph<'a> {
     f: &'a Form<'a>,
     /// CSR of the rows: `(col, coef bits)`.
     rows: Vec<Vec<(usize, u64)>>,
+    /// The same nonzeros by row and by column, for [`Graph::refine`].
+    by_row: Adjacency,
+    by_col: Adjacency,
     colkey: Vec<ColKey>,
     /// Row signature (sorted `(col, coef)`, `b`) -> multiplicity.
     sigs: HashMap<(Vec<(usize, u64)>, u64), usize>,
@@ -418,9 +672,20 @@ impl<'a> Graph<'a> {
             s.sort_unstable();
             *sigs.entry((s, bits(f.b[i]))).or_insert(0) += 1;
         }
+        let by_row = Adjacency::new(rows.iter().cloned());
+        let by_col = Adjacency::new((0..f.n).map(|j| {
+            let (ri, vs) = f.csc.col(j);
+            ri.iter()
+                .zip(vs)
+                .filter(|(_, &v)| v != 0.0)
+                .map(|(&i, &v)| (i, bits(v)))
+                .collect()
+        }));
         Graph {
             f,
             rows,
+            by_row,
+            by_col,
             colkey,
             sigs,
             deadline: None,
@@ -429,9 +694,7 @@ impl<'a> Graph<'a> {
 
     /// Colour refinement to a fixpoint: `(column colours, row colours, rounds)`.
     fn refine(&self, mut cc: Vec<u64>, mut rc: Vec<u64>) -> (Vec<u64>, Vec<u64>, usize) {
-        let f = self.f;
         let mut ncls = usize::MAX;
-        let mut buf: Vec<(u64, u64)> = Vec::new();
         for it in 0..1000 {
             if self
                 .deadline
@@ -439,28 +702,8 @@ impl<'a> Graph<'a> {
             {
                 return (cc, rc, REFINE_STOPPED);
             }
-            let nr: Vec<u64> = (0..f.m)
-                .map(|i| {
-                    buf.clear();
-                    buf.extend(self.rows[i].iter().map(|&(j, v)| (v, cc[j])));
-                    buf.sort_unstable();
-                    h((rc[i], &buf))
-                })
-                .collect();
-            let nc: Vec<u64> = (0..f.n)
-                .map(|j| {
-                    let (ri, vs) = f.csc.col(j);
-                    buf.clear();
-                    buf.extend(
-                        ri.iter()
-                            .zip(vs)
-                            .filter(|(_, &v)| v != 0.0)
-                            .map(|(&i, &v)| (bits(v), nr[i])),
-                    );
-                    buf.sort_unstable();
-                    h((cc[j], &buf))
-                })
-                .collect();
+            let nr = self.by_row.recolour(&rc, &cc);
+            let nc = self.by_col.recolour(&cc, &nr);
             let k = distinct(&nc) + distinct(&nr);
             cc = nc;
             rc = nr;
@@ -1165,24 +1408,10 @@ pub fn augment(
 mod tests {
     use super::*;
 
-    /// #2674: the static orbitope, default ON, stands aside when a branching-order
-    /// method is switched on explicitly (they cannot be combined), and only then.
+    /// #2720: the branching-order pair is on by default, and the static orbitope is a
+    /// per-model choice, not a switch that turns the pair off.
     #[test]
-    fn orbitope_default_yields_to_explicit_branching_order_2674() {
-        // All left at their defaults: the orbitope stays on.
-        assert!(!yields_to_branching_order(None, None, false));
-        // An explicit request for any branching-order method turns it aside.
-        assert!(yields_to_branching_order(Some(true), None, false));
-        assert!(yields_to_branching_order(None, Some(true), false));
-        assert!(yields_to_branching_order(None, None, true));
-        // Explicitly off is not a request.
-        assert!(!yields_to_branching_order(Some(false), Some(false), false));
-    }
-
-    /// #2674: the symmetry members of the graduated bundle default ON, and with the
-    /// orbitope on the default-ON branching-order methods stand aside for it.
-    #[test]
-    fn symmetry_bundle_defaults_on_2674() {
+    fn branching_order_symmetry_is_the_default_2720() {
         let quiet = [
             "DISCOPT_MILP_ORBITOPE",
             "DISCOPT_MILP_SYM_IMPLIED_INT",
@@ -1195,11 +1424,14 @@ mod tests {
         if quiet.iter().any(|k| std::env::var_os(k).is_some()) {
             return; // the defaults are not observable under an explicit setting
         }
-        assert!(orbitope_enabled());
+        assert!(!orbitope_enabled());
+        // The model decides: an objective is needed for the static order.
+        assert!(static_orbitope_first(2, &[0.0, 1.0, 0.0]));
+        assert!(!static_orbitope_first(2, &[0.0, 0.0, 1.0]));
         assert!(sym_implied_int_enabled());
         assert!(orbital_closure_enabled());
-        assert!(!sym_orbital_enabled());
-        assert!(!orbitopal_enabled());
+        assert!(sym_orbital_enabled());
+        assert!(orbitopal_enabled());
         assert!(!sym_dynamic_enabled());
     }
 
