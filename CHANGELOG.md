@@ -45,6 +45,20 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`dm.if_else` and hull disjunctions over array variables are fast.** A condition such as
+  `x[0] * x[1] <= 1` was relaxed with a division by about 1e-8 that the same condition on
+  scalar variables did not need, so small models ran into the time limit. Array elements now
+  take the division-free forms, also in nested disjunctions, and so do nonconvex conditions
+  with `exp`, `log` or `sin` (`DISCOPT_HULL_LIFT_NONCONVEX`, on by default; `=0` turns it off).
+- **`time_limit` is kept when nodes tighten bounds.** Each node could take up to 3 s for it
+  whatever time was left, so a 12 s limit could return after 15 s.
+- **NumPy masked arrays with masked entries are refused.** The mask was dropped and the number
+  stored under it used, in coefficients, bounds, parameters, `fix`, indices, bulk rows and
+  `initial_solution`. Fill them first, e.g. with `.filled(value)`. A masked array with nothing
+  masked still works.
+- **A pandas object on the left works.** `series * x` and `series >= x` build the same
+  expression as with `x` first. `df @ x` cannot be supported from discopt's side; its error now
+  says to use `df.to_numpy()`.
 - **The Rust MILP engine no longer restarts without end (#2853).** A restarted search counted
   the same pairs of equal or complementary binaries as progress each time and restarted at the
   root again. MIPLIB's fiber made 45 restarts and stayed open at 20 s; it certifies in about 2 s.
