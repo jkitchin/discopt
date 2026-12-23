@@ -862,7 +862,8 @@ class MINLPOracle:
 
 
 def _translate(expr, col_of, xs):
-    """``expr`` over the scalars ``xs``; ``None`` for a node that is not scalar algebra."""
+    """``expr`` over the scalars ``xs``; ``None`` for a node that has no scalar algebra."""
+    from discopt.decomposition.dantzig_wolfe.problem import scalar_form
     from discopt.modeling.core import (
         BinaryOp,
         Constant,
@@ -874,6 +875,9 @@ def _translate(expr, col_of, xs):
         Variable,
     )
 
+    expr = scalar_form(expr)
+    if expr is None:
+        return None
     memo: dict[int, Any] = {}
 
     def go(e):
@@ -973,11 +977,9 @@ def objective_terms(rows: RowModel, blk: Block, xs) -> list[Any]:
     """The block's nonlinear objective terms over ``xs``, minimized."""
     if not blk.nl_terms:
         return []
-    from discopt.ro.formulations._common import additive_terms
+    from discopt.decomposition.dantzig_wolfe.problem import objective_pairs
 
-    objective = rows.model._objective
-    assert objective is not None
-    pairs = additive_terms(objective.expression)[1]
+    pairs = objective_pairs(rows.model)[1]
     col_of = _column_of(rows, blk)
     out = []
     for coef, pos in blk.nl_terms:
