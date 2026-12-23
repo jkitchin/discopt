@@ -1331,6 +1331,11 @@ impl BranchPseudocost for ConflictingPc<'_> {
             sh.reduce_child(dom, self.ns, col, upper, val);
         }
     }
+    fn committed(&mut self, col: usize, upper: bool, val: f64) {
+        if let Some(sh) = self.sym.as_deref_mut() {
+            sh.commit(col, upper, val);
+        }
+    }
 }
 
 /// The working rows `A [x; s] = b` split into their structural part and their
@@ -2077,6 +2082,19 @@ impl SymShadow {
             if dom.infeasible() {
                 break;
             }
+        }
+    }
+
+    /// Strong branching committed the node to a child: append that branching to the
+    /// path. Its domain already holds it, and the stabilizer may keep only the
+    /// automorphisms that respect it. Left out, orbital fixing took the committed
+    /// bound for one that every column of the orbit shares, closed later probes that
+    /// held the optimum, and certified a wrong value. The node's own evaluation
+    /// rebuilds the path from the shadow tree ([`HighsEnv::sym_dynamic`]).
+    fn commit(&mut self, col: usize, upper: bool, val: f64) {
+        self.path.push((col, upper, val));
+        if !self.order.contains(&col) {
+            self.order.push(col);
         }
     }
 
@@ -5443,6 +5461,60 @@ mod bundle_2674_tests {
         }
         // CI and a plain `cargo test` set none of them.
         assert!(checked > 0, "every gate was overridden by the environment");
+    }
+}
+
+#[cfg(test)]
+mod sb_commit_symmetry_tests {
+    use super::*;
+    use crate::lp::highs_cutgen::domain::DomainModel;
+    use crate::lp::highs_cutgen::sym_orbital::OrbitalReduction;
+
+    /// Columns 0 and 1 are interchangeable; the node branched on column 2, then strong
+    /// branching committed it to `x0 >= 1`. In a later probe (`x3 <= 0`) `x1` must stay
+    /// free: `x0 = 1, x1 = 0` is a point of that child, and its mirror image was
+    /// closed with the other side of `x0`.
+    #[test]
+    fn a_committed_branching_leaves_the_stabilizer() {
+        let ns = 4;
+        let rows = vec![(vec![0usize, 1, 2, 3], vec![1.0; 4])];
+        let model = std::sync::Arc::new(DomainModel::from_rows(
+            ns,
+            &rows,
+            vec![-INF],
+            vec![4.0],
+            vec![true; ns],
+        ));
+        let (lo, hi) = (vec![0.0; ns], vec![1.0; ns]);
+        let probe = |commit: bool| {
+            let orb = OrbitalReduction::new(&[vec![1, 0, 2, 3]], ns, &[0.0; 4]);
+            let mut sh = SymShadow {
+                lex: None,
+                broken: orb.broken(&lo, &hi),
+                orb: Some(orb),
+                otl: None,
+                tree: std::collections::HashMap::new(),
+                root_lo: lo.clone(),
+                root_hi: hi.clone(),
+                path: vec![(2, true, 0.0)],
+                order: vec![2],
+                out: Vec::new(),
+            };
+            let dlo = [1.0, 0.0, 0.0, 0.0];
+            let dhi = [1.0, 1.0, 0.0, 0.0];
+            let mut dom = Domain::new(model.clone(), &dlo, &dhi, 1e-6, 1e-9);
+            if commit {
+                sh.commit(0, false, 1.0);
+                assert_eq!((sh.path.len(), sh.order.as_slice()), (2, &[2, 0][..]));
+            }
+            sh.reduce_child(&mut dom, ns, 3, true, 0.0);
+            assert!(!dom.infeasible());
+            dom.col_lower[1]
+        };
+        // The control shows the probe fires: without the commit on the path, orbital
+        // fixing copies x0's bound to x1.
+        assert_eq!(probe(false), 1.0);
+        assert_eq!(probe(true), 0.0);
     }
 }
 

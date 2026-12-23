@@ -45,6 +45,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The Rust MILP engine no longer certifies a wrong optimum on some symmetric models.** After
+  strong branching fixed a variable at a node, later probes there applied orbital fixing as if
+  it had not been branched on, and could close the branch that held the optimum. It affected
+  models with interchangeable parts, such as identical bins, solved on the Rust engine since
+  2026-12-21. The default HiGHS route for MILPs does not use this code.
 - **The Rust MILP engine no longer restarts without end (#2853).** A restarted search counted
   the same pairs of equal or complementary binaries as progress each time and restarted at the
   root again. MIPLIB's fiber made 45 restarts and stayed open at 20 s; it certifies in about 2 s.
