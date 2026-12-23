@@ -39,6 +39,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Large models no longer run past `time_limit` in the geometric-programming check (#2846).**
+  The check searched the whole variable list once per variable use. `dtoc5` (99,999 variables),
+  still running 60 s past a 30 s limit before, now returns in 31 s. Also fixed: declaring new
+  variables on a model after a solve could make later solves look a variable up at the wrong
+  position.
 - **`incumbent_callback` rejects a point on any false value.** Only Python's own `False` did, so
   a callback returning a numpy comparison (`numpy.False_`) accepted every point and `solve()`
   certified a wrong optimum. `None` still accepts. A callback that returned `0` to accept a

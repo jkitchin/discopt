@@ -42,6 +42,7 @@ from typing import Optional
 
 import numpy as np
 
+from discopt._flat_index import declared_var_offset
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -123,15 +124,6 @@ class PosynomialForm:
 # ──────────────────────────────────────────────────────────────────────
 
 
-def _var_offset(model: Model, target: Variable) -> Optional[int]:
-    offset = 0
-    for v in model._variables:
-        if v is target or v.name == target.name:
-            return offset
-        offset += v.size
-    return None
-
-
 def _leaf_offset_and_lb(expr: Expression, model: Model) -> Optional[tuple[int, float]]:
     """Return ``(flat_offset, lower_bound)`` for a scalar variable leaf.
 
@@ -142,7 +134,7 @@ def _leaf_offset_and_lb(expr: Expression, model: Model) -> Optional[tuple[int, f
     if isinstance(expr, Variable):
         if expr.size != 1:
             return None
-        offset = _var_offset(model, expr)
+        offset = declared_var_offset(model, expr)
         if offset is None:
             return None
         return offset, float(np.asarray(expr.lb).min())
@@ -161,7 +153,7 @@ def _leaf_offset_and_lb(expr: Expression, model: Model) -> Optional[tuple[int, f
             return None
         if idx < 0 or idx >= base.size:
             return None
-        base_offset = _var_offset(model, base)
+        base_offset = declared_var_offset(model, base)
         if base_offset is None:
             return None
         lb = float(np.asarray(base.lb).reshape(-1)[idx])
