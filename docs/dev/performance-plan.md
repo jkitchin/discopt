@@ -29083,9 +29083,25 @@ Both graduated default ON. The two instances at 120 s, OFF -> ON:
 sfacloc2_4_95 sits at the edge of the 30 s limit: with three jobs running it stopped at 30 s in every
 panel (bound 11.4 to 13.9).
 
-### 217.4 What is left on crudeoil_pooling_ct2
+### 217.4 Re-measured after merging `main` (sections 213 to 216)
 
-Tracked in #2858.
+The numbers above predate `main`'s tolerant propagation and 0.9 spatial weight (section 215), which act
+in the same kernel. One more repetition of the panel on the merged tree: 207 incumbent checks, no
+wrong value or bound; certified 60 -> 62 (sfacloc2_3_95 and sfacloc2_4_95 gained at 30 s, none
+lost); 14 bounds better, 11 looser (single run, so spread is not separated; sfacloc2_3_90 and
+sfacloc1_2_80 again looser). At 120 s:
+
+| | OFF | ON |
+|---|---|---|
+| sfacloc2_4_95 | not re-run | optimal, 28.1 s, 4,134 nodes |
+| crudeoil_pooling_ct2 | optimal, 107 s, 2,048 nodes | **optimal, 56 and 75 s, 1,024 and 945 nodes** |
+
+So `main` alone now certifies crudeoil_pooling_ct2 within 120 s and this change takes about a third to a
+half off; which of `main`'s changes did it was not separated. Neither certifies it in 30 s.
+
+### 217.5 What still costs time on crudeoil_pooling_ct2
+
+Tracked in #2858. Measured before the merge.
 
 - **Node LP reliability and speed.** Replays run at about 730 pivots/s. Nine node LPs that ended
   `Numerical` were dumped: HiGHS solves each in 36 to 75 ms without presolve; the in-house simplex takes
