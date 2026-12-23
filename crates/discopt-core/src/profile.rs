@@ -1321,6 +1321,9 @@ counters!(
     // pseudocosts, and restarted roots whose separation rounds were capped.
     HighsRestartPscostCarried,
     HighsRestartRoundsCapped,
+    // `DISCOPT_HIGHS_RESTART_ROUND_EXTEND`: restarted roots that separated past the cap
+    // because the rounds it allows left their bound unmoved.
+    HighsRestartRoundsExtended,
     // `DISCOPT_HIGHS_RESTART`: carried cuts that survived the restart's presolve and
     // entered the root's cut pool (`moveCutsToPool`).
     HighsRestartCutsPooled,
