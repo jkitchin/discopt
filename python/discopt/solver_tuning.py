@@ -124,8 +124,8 @@ _HEUR_MODES = ("auto", "on", "off")
 #: ``locks`` (#2492, SCIP's ``heur_locks.c``) graduated on its panel (2026-12-18).
 #: ``integer_neighborhood`` (linearized MILP plus tabu swaps that never revisit an
 #: assignment, ``discopt._relax.integer_neighborhood``) is an opt-in: it
-#: improves points on hard models and slows solves that were about to finish by about a
-#: fifth (docs/dev/flag-retirement-audit.md).
+#: improves points on hard models and costs some solves that finish anyway a
+#: few seconds (docs/dev/flag-retirement-audit.md).
 DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "integer_neighborhood"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
