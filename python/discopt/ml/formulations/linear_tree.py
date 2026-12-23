@@ -50,8 +50,9 @@ feasibility tolerance (1e-6); the cost is that the open band of half-width
 ``eps`` around each split is excluded. Set ``split_eps=0`` only for a tree
 that is continuous across its splits (e.g. difftree with tied splits), where
 either leaf gives the same prediction on the facet. A split over integer
-features only (``integer_features``) needs no band and excludes nothing; see
-:mod:`discopt.ml.formulations._splits`.
+features only (``integer_features``), or fixed ones (equal bounds), needs no
+band and excludes nothing, unless ``a . x`` takes too many or too close values;
+see :mod:`discopt.ml.formulations._splits`.
 """
 
 from __future__ import annotations
@@ -61,7 +62,11 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import numpy as np
 
 import discopt.modeling as dm
-from discopt.ml.formulations._splits import integer_feature_mask, integer_split
+from discopt.ml.formulations._splits import (
+    enumerated_split,
+    integer_feature_mask,
+    integer_split,
+)
 from discopt.ml.linear_tree import LinearTreeDefinition
 
 if TYPE_CHECKING:
@@ -110,7 +115,7 @@ def _shifted_rows(
     leaf, split_eps: float, integer: np.ndarray, lb: np.ndarray, ub: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """``(G, h)`` with each split row tightened by ``split_eps * ||a||``, or moved
-    onto the lattice of ``a . x`` when every feature it reads is integer."""
+    onto the values ``a . x`` takes when every feature it reads is integer or fixed."""
     G = leaf.G
     h = leaf.h.astype(np.float64).copy()
     if split_eps > 0.0 and leaf.n_split_rows:
@@ -119,9 +124,16 @@ def _shifted_rows(
         for r, side in enumerate(leaf.split_sides[: leaf.n_split_rows]):
             # A right row is stored as ``-a . x <= -t``.
             s = 1.0 if side == "left" else -1.0
-            exact = integer_split(
-                s * G[r], s * float(leaf.h[r]), integer, lb, ub, 2.0 * split_eps * norms[r]
-            )
+            split = (s * G[r], s * float(leaf.h[r]), integer, lb, ub, 2.0 * split_eps * norms[r])
+            exact = integer_split(*split)
+            if exact is None:
+                # Routed as ``LinearTreeDefinition.leaf_of`` does, by the leaf's own rows.
+                rows, sign, at = G[: leaf.n_split_rows], s, split[1]
+
+                def goes_left(x, r=r, rows=rows, sign=sign, at=at) -> bool:
+                    return bool(sign * (rows @ x)[r] <= at)
+
+                exact = enumerated_split(*split, goes_left)
             if exact is not None:
                 h[r] = exact[0] if side == "left" else -exact[1]
     return G, h
