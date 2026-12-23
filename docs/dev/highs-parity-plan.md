@@ -1940,6 +1940,37 @@ Baselines (filled by P0.3/P0.4/P0.7; walls carry the load-gate verdict):
 | MIPLIB-38 | R / H / H0 | 14 / 35 / 35 (cert 14 / 35 / —) | 344.89 / 253.17 / 171.04 s | 2.023 / 3.602 / 1.358 s | 708,937 / 14,015 / 18,685 | 0 / 0 / 0 | 12/38 valid → indicative |
 | UC witness (P0.7) | R @ 20/60/120 s; H @ 20 s | R 0/3 at every limit (no incumbent); H 3/3 certified | R 21 / 61–88 / 141–147 s; H 9.9–10.5 s | — | R 3 / 63–95 / 159; H 7 | 0 | idle (load 0.0) |
 
+### Rust default (2026-12-23, owner decision; #2868)
+
+`DISCOPT_LP_ENGINE=auto` now means the in-house Rust engine first, with HiGHS re-solving
+only when the Rust route returns `error` and `highspy` imports; `highs` and `rust` pin one
+engine with no fallback, and `highs_options` under `auto` still take the HiGHS route. It
+moves the pure-LP, pure-MILP and IIS seams and every site that follows them (the
+undercover sub-MIP and its LP reference, the nonconvex pump's projection, the graph
+separator's partition MILP). The verified free-column LP bound (#1869 (b)) is unchanged,
+HiGHS first with Rust on `error`: Rust first certified no bound on ex14_1_7's root LP,
+and also retrying when an engine certifies nothing cost prolog's 5-node solve 2.3 -> 3.9 s
+with no bound gained. The 2026-11-17 order
+(HiGHS first, Rust on `error`) is in the next subsection.
+
+**Measured.** MINLPLib, all 1,609 instances at 30 s, 3 workers, `c7084eb`: Rust-only arm
+(`highspy` blocked) 750 certified vs 740 with HiGHS, 0 wrong on either, total wall 32,312
+vs 32,654 s. MIPLIB-38 at 20 s x 3 rounds, interleaved, load 0.08 at start, `7db408e`
+(`miplib_panel.py run --arms R,H`): R 102/114 certified vs H 105/114, total wall 444 vs
+456 s, `incorrect_count=0`, geomean wall R/H 0.82 on the 34 both certify (0.93 on the 18
+over 1 s). The whole certificate gap is `neos-911970` (R 0/3, H 3/3). Single-run MINLPLib
+spot checks on `7db408e` add `tls5` and `graphpart_3g-0444-0444` (HiGHS certifies both
+at 20-27 s, Rust neither at 30 s), and `neos-2624317-amur` lost its optimal incumbent on
+R between `89b8dad` and `7db408e`; all four are tracked in #2868.
+
+**Not re-measured** for this decision: the L and INF LP panels (Rust behind on both on
+2026-11-17), IIS (the Rust driver 1.9-2.6x slower on the MIPcc27 smallset, #2225; IIS
+has no fallback), and the graph separator's partition MILP (HiGHS 0.71 s vs 5.7-6.4 s,
+measured once). `DISCOPT_LP_ENGINE=highs` restores HiGHS on all of them. HiGHS uses
+inside heuristics that make their own choice (`DISCOPT_LP_DIVE_ENGINE`, OA rounding,
+`_early_primal`, the cone duals, the SOC outer master) are not seams of the switch and
+are unchanged.
+
 ### Engine switch (2026-11-17, owner decision; `main` at `aa5fbf2d1`)
 
 The owner's goal for the release: the best performance for users, and a clear path for

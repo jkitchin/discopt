@@ -47,7 +47,8 @@ def test_rust_engine_keeps_native_cuts(atol, monkeypatch):
 
 @pytest.mark.requires_highs
 @pytest.mark.parametrize("atol", [0.0, 1e-8, 1e-6, 1e-3], ids=["0", "1e-8", "1e-6", "1e-3"])
-def test_highs_root_separation_keeps_native_cuts(atol):
+def test_highs_root_separation_keeps_native_cuts(atol, monkeypatch):
+    monkeypatch.setenv("DISCOPT_LP_ENGINE", "highs")  # the HiGHS route is the opt-in (#2868)
     net = _net([2, 8, 8, 1], 1)
     m, nn = _build(net, True)
     r = m.solve(

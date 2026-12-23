@@ -319,6 +319,10 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
             return idx_iv
         # Fallback: recurse into the base expression (non-variable base).
         base = _eval(expr.base, model, box, cache)
+        if base.lo.ndim == 0 and not (np.isfinite(base.lo) and np.isfinite(base.hi)):
+            # A shapeless opaque base (a ``CustomCall`` with no rule) is a 0-d
+            # unbounded enclosure; any element of it is unbounded too.
+            return _unbounded(())
         return Interval(np.asarray(base.lo[expr.index]), np.asarray(base.hi[expr.index]))
 
     # --- Unary ops --------------------------------------------------
@@ -411,6 +415,26 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
 
     if isinstance(expr, MatMulExpression):
         return _eval_matmul(expr, model, box, cache)
+
+    block = getattr(getattr(expr, "fn", None), "_discopt_implicit_block", None)
+    if block is not None:
+        # ``implicit(formulation="reduced")``: the forward solve returns NaN for a
+        # root outside ``Y`` (`modeling.implicit.implicit_reduced`), so every value
+        # the node takes is a root in ``Y``. The block's state enclosure over the
+        # inputs' box holds every such root (certified or not); ``Y`` itself is the
+        # fallback when an input is unbounded. Shape (m,).
+        ulo = np.empty(len(expr.args))
+        uhi = np.empty(len(expr.args))
+        for j, arg in enumerate(expr.args):
+            arg_iv = _eval(arg, model, box, cache)
+            if np.asarray(arg_iv.lo).size != 1:
+                return Interval(block.y_lo.copy(), block.y_hi.copy())
+            ulo[j] = float(np.asarray(arg_iv.lo).reshape(()))
+            uhi[j] = float(np.asarray(arg_iv.hi).reshape(()))
+        if not (np.all(np.isfinite(ulo)) and np.all(np.isfinite(uhi))):
+            return Interval(block.y_lo.copy(), block.y_hi.copy())
+        st = block.enclose_state_cached(ulo, uhi)
+        return Interval(st.lo.copy(), st.hi.copy())
 
     return _no_rule((), type(expr).__name__)
 

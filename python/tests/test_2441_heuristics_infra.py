@@ -298,15 +298,16 @@ class TestSolveSwitches:
         assert _rust.set_milp_pre_root_heuristics() == (None, None)
 
     @pytest.mark.requires_highs
-    def test_milp_switches_on_the_default_highs_route(self, monkeypatch):
-        """Review of #2443: on the default engine (HiGHS for pure MILP) the switches
-        used to be accepted and ignored. ``milp_feasibility_jump`` now reaches HiGHS
-        as ``mip_heuristic_run_feasibility_jump``; ``milp_trivial=False``, which
-        HiGHS cannot honour, is refused before solving."""
+    def test_milp_switches_on_the_highs_route(self, monkeypatch):
+        """Review of #2443: on the HiGHS route (the default for pure MILP until #2868,
+        now ``DISCOPT_LP_ENGINE=highs``) the switches used to be accepted and ignored.
+        ``milp_feasibility_jump`` now reaches HiGHS as
+        ``mip_heuristic_run_feasibility_jump``; ``milp_trivial=False``, which HiGHS
+        cannot honour, is refused before solving."""
         pytest.importorskip("highspy")
         from discopt.solvers import lp_milp_highs as lpmh
 
-        monkeypatch.delenv("DISCOPT_LP_ENGINE", raising=False)
+        monkeypatch.setenv("DISCOPT_LP_ENGINE", "highs")
         monkeypatch.delenv("DISCOPT_LP_MILP_BACKEND", raising=False)
         seen = []
         real = lpmh._new_highs

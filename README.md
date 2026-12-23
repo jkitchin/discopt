@@ -195,9 +195,9 @@ See the benchmark notebooks for full scaling plots and details:
 Requires Python 3.12+; building from source additionally needs Rust 1.84+.
 POUNCE -- the default numerical engine -- is a pure-Rust Ipopt port installed as a
 core dependency, with no system libraries needed. **HiGHS** (`highspy`) is a core
-dependency too: pure LP and MILP models default to the verified HiGHS route, which
-closes more hard MIPLIB instances within a time limit than the in-house engine, with
-the in-house engine as the fallback when that route errors. Select the engine with
+dependency too: pure LP and MILP models default to discopt's in-house Rust engine, with
+the verified HiGHS route as the fallback when the Rust route errors, and
+`DISCOPT_LP_ENGINE=highs` selects HiGHS outright. Select the engine with
 `DISCOPT_LP_ENGINE=auto|highs|rust` (default `auto`). **JAX is optional** (the `discopt[jax]` extra, #1873):
 a default solve does not import it (see the NLP-evaluation note above). It is needed
 for a model with no tape opcode (`dm.custom`, a `dm.external` nested inside another

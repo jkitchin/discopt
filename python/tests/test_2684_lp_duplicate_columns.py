@@ -130,9 +130,12 @@ def test_set_partitioning_matches_unreduced_solve(monkeypatch, seed):
 
 @pytest.mark.requires_highs
 def test_presolve_false_skips_the_reduction(monkeypatch):
+    """The reduction belongs to the HiGHS LP route (it works around HiGHS's own
+    presolve rule), the opt-in since #2868."""
     import discopt.modeling as dm
 
     monkeypatch.delenv("DISCOPT_LP_DUPLICATE_COLUMNS", raising=False)
+    monkeypatch.setenv("DISCOPT_LP_ENGINE", "highs")
     sf = _set_partitioning(np.random.default_rng(3), m=8, n_supports=50, copies=3)
     m = dm.Model("spp")
     x = m.continuous("x", shape=(sf.n,), lb=np.zeros(sf.n), ub=np.ones(sf.n))

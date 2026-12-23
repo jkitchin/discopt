@@ -678,6 +678,10 @@ def _verified_lp_engines() -> tuple[Optional[str], ...]:
     from discopt.solver import _env_selector, _lp_engine, _lp_engine_falls_back
     from discopt.solvers.lp_milp_highs import _USER_OPTIONS
 
+    # #2868 made ``auto`` Rust first on the pure LP / MILP seams; this route is not one
+    # of them (it certifies node LPs the in-house certificates declined, #1869 (b)) and
+    # keeps HiGHS first: Rust first certified no bound on ex14_1_7's root LP (NS bound
+    # 5.4e-5 short) where HiGHS certifies 0.
     if _lp_engine_falls_back("DISCOPT_LP_STD_ENGINE"):
         if highs_available() and not _USER_OPTIONS.get():
             return ("highs", "rust")

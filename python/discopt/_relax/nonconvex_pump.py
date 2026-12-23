@@ -146,24 +146,27 @@ def lean_relaxation_enabled() -> bool:
 def _projection_milp_solvers() -> tuple[tuple[str, Callable[..., Any]], ...]:
     """The ``solve_milp`` engines a projection tries, in order (#2491).
 
-    With :func:`projection_engine_follows_switch` and the seam naming HiGHS, HiGHS
-    first and, under ``DISCOPT_LP_ENGINE=auto`` with no ``DISCOPT_LP_MILP_BACKEND``
-    set, the Rust engine when HiGHS answers ``error`` (the switch's own fallback
-    rule, :func:`discopt.solver._lp_engine_falls_back`). Otherwise Rust only.
+    With :func:`projection_engine_follows_switch`: HiGHS only when the seam names it;
+    under ``DISCOPT_LP_ENGINE=auto`` with no ``DISCOPT_LP_MILP_BACKEND`` set, the Rust
+    engine first and HiGHS when Rust answers ``error`` (the switch's own fallback
+    rule, :func:`discopt.solver._lp_engine_falls_back`, #2868). Otherwise Rust only.
     """
     from discopt.solvers.milp_simplex import solve_milp as rust_milp
 
     if projection_engine_follows_switch():
         from discopt.solver import _lp_engine_falls_back, _lp_milp_backend
 
+        # The point-only HiGHS entry: the bound is never used, so the #1634
+        # presolve-free cross-solve is not run (it also crashed highspy, #2491).
         if _lp_milp_backend() == "highs":
-            # The point-only entry: the projection never uses a bound, so the #1634
-            # presolve-free cross-solve is not run (it also crashed highspy, #2491).
             from discopt.solvers.milp_highs import solve_milp_point as highs_milp
 
-            if _lp_engine_falls_back("DISCOPT_LP_MILP_BACKEND"):
-                return (("highs", highs_milp), ("rust", rust_milp))
             return (("highs", highs_milp),)
+        if _lp_engine_falls_back("DISCOPT_LP_MILP_BACKEND"):
+            # DISCOPT_LP_ENGINE=auto (#2868): Rust first, HiGHS on ``error``.
+            from discopt.solvers.milp_highs import solve_milp_point as highs_milp
+
+            return (("rust", rust_milp), ("highs", highs_milp))
     return (("rust", rust_milp),)
 
 

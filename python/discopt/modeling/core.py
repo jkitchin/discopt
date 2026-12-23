@@ -9458,6 +9458,14 @@ class Model:
         through ``solve(initial_solution=...)``.
         See :func:`discopt.modeling.implicit_full_space`.
 
+        ``formulation="reduced"`` keeps the block one node (``y`` adds no variables)
+        but takes the residual in discopt operators and a required finite
+        ``bounds=Y``: ``y(u)`` is the root in ``Y``. The reduced-space global B&B
+        then encloses ``y`` on every node with a certified interval method (ported
+        from Roberto X. Jimenez J.'s jax-go PR #99), so the model can be certified
+        while branching only on ``u``. See
+        :func:`discopt.modeling.implicit.implicit_reduced`.
+
         See :func:`discopt.modeling.implicit` for parameter details.
 
         Examples
@@ -9481,9 +9489,22 @@ class Model:
                         "iteration. Use solve() tolerances instead."
                     )
             return _full(self, residual, u_inputs, n_unknowns, x0, bounds=bounds, name=name)
+        if formulation == "reduced":
+            from discopt.modeling.implicit import implicit_reduced as _reduced
+
+            return _reduced(
+                residual,
+                u_inputs,
+                n_unknowns,
+                x0,
+                bounds=bounds,
+                tol=tol,
+                max_iter=max_iter,
+                name=name,
+            )
         if formulation != "custom_root":
             raise ValueError(
-                f"formulation must be 'custom_root' or 'full_space', got {formulation!r}"
+                f"formulation must be 'custom_root', 'full_space' or 'reduced', got {formulation!r}"
             )
         if bounds is not None:
             # Not a silent no-op: the opaque node has no column to put a box on,
@@ -9491,7 +9512,7 @@ class Model:
             # constraints on the node output -- a different model than the caller
             # asked for.  Refuse rather than guess (CLAUDE.md §3).
             raise ValueError(
-                "bounds= is only supported with formulation='full_space'; the "
+                "bounds= is only supported with formulation='full_space' or 'reduced'; the "
                 "custom_root node has no variable to bound. Add explicit "
                 "constraints on the returned node if you need them."
             )
