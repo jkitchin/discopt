@@ -29002,3 +29002,54 @@ again. The cutoff refusal is unchanged.
   no substitution occurs, so that one is timing.
 - Node counts are identical on every solve both arms certify (97); wall geomean of (t + 1 s) 0.99
   (sd of the log ratio 0.03). Substitutions reach a restart only on fiber and supportcase16.
+
+## 217. #2838: netmod_kar1 proves every relabelling of its clusters (2026-12-23)
+
+After the tangent slack of #2838 was repaired, `netmod_kar1` still missed 30 s: 37 and 39 s on an
+idle machine, 5,476 nodes both times.
+
+**Falsified first** (60 s, 5 perturbations of the slack each, 3 solves at a time):
+
+- *The slack is the cost.* It takes about 0.1 s of the solve.
+- *The master should see the bounds the rows imply.* Certified 2 of 5, against 3 of 5 without.
+- *One epigraph column per separable square of the objective.* 0 of 5; with both, 2 of 5.
+
+**Cause.** 34 nodes are assigned to 4 clusters that are alike, so each solution has 24 copies. The
+MILP engine detects this, but turns symmetry off for a search with callbacks, which the LP/NLP
+master always is. The symmetry is also hidden: 57 of the 312 edge columns are declared free and
+the others `>= 0`, though no optimum uses an edge column below 0.
+
+**Entry experiment.** Those 57 bounds raised to 0 and 6 binaries fixed by hand: 5,476 -> 652 nodes,
+56 -> 12.7 s (two solves at once). `netmod_kar2`: 4,480 -> 582 nodes. The bounds alone: 4,768 nodes.
+
+**Shipped: `DISCOPT_OA_BLOCK_SYMMETRY`** (`_relax/block_symmetry.py`, default ON, `=0` opts out).
+The argument is in the module docstring. `netmod_kar1` certifies in 13.2 to 15.5 s (3 runs, 44 to
+70 nodes).
+
+**Soundness.** 4,500 random assignment models, half with one coefficient, cost or bound damaged:
+3,552 got a reduced box, and SciPy's MILP optimum on it was compared with the full box. 45 differed
+by its 1e-6 integrality tolerance or in the infeasible status; all 45 are equal when every 0/1
+assignment is enumerated.
+
+**Section 5 panel** (`flag_onoff_corpus_panel.py`, 3 jobs, 2 repetitions; load 4 to 11):
+
+- *In-repo corpus*, 74 `.nl`, 20 s: 0 problems, 283 incumbent checks, certified 115 = 115 of 148,
+  none gained or lost, wall geomean 0.993, sd of the log ratio 0.13 against 0.15 between OFF
+  repetitions. The pass finds nothing to break in this corpus, so it only shows absence of harm.
+- *27 other MINLPLib models*, 30 s: certified 28 -> 33 of 54, none lost. `netmod_kar1` and
+  `netmod_kar2` go from 0 of 2 to 2 of 2 each. The fifth is `p_ball_15b_5p_2d_m`, by the clock:
+  the pass fixes nothing there. That model is also the only one flagged, in both arms, by
+  the script's tolerance: it allows a flat 1e-5, while the solver judges a row relative to its
+  scale. The worst row is off by 8.3e-5 at scale 133 (6.3e-7), and `verify_point` accepts the point.
+- *Reach.* It applies to 6 of the 101 models: `netmod_dol1`, `netmod_kar1`, `netmod_kar2` and three
+  `graphpart`, which solve on the HiGHS MILP route instead. At 30 s `netmod_dol1`'s bound is -0.695
+  against -0.833 (optimum -0.560). `netmod_dol2` already carries this fixing in its own rows.
+- *Cost.* At most 1.1 s, on models of about 2,000 columns; 0.13 s on `netmod_kar1`.
+  The search stops after 1,000,000 terms read (2 to 3 s), not on a clock (#912); the most any of
+  these models takes is 370,020 (`netmod_dol1`). The panel ran with a 2 s clock instead, which
+  never fired; the box is identical on all 101 models.
+
+A first run of the panel was discarded: `solve_lp_nlp_bb` had lost its absolute-gap wrapper to a
+slip in this change. mypy showed it and no test did; `test_2730_oa_abs_gap.py` now does.
+
+Graduated: cert-clean, and helpful on the class it applies to.
