@@ -53,6 +53,7 @@ unbounded nonlinear variable.
 from __future__ import annotations
 
 import math
+import os
 from fractions import Fraction
 from typing import Any, Optional
 
@@ -597,6 +598,21 @@ _MONOMIAL_MAX_DEGREE = 4
 _MONOMIAL_RANGE = (1e-60, 1e60)
 
 
+def monomial_slack_enabled() -> bool:
+    """``DISCOPT_TANGENT_MONOMIAL_SLACK`` (#2838): whether :class:`_Monomials` is tried
+    before the interval enclosure. Default ON; ``=0`` restores the enclosure for every cut
+    it would have bounded. Garbage is refused, not defaulted."""
+    raw = os.environ.get("DISCOPT_TANGENT_MONOMIAL_SLACK", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw not in ("", "1", "true", "yes", "on"):
+        raise ValueError(
+            f"DISCOPT_TANGENT_MONOMIAL_SLACK={raw!r} is not recognized (expected "
+            "1/true/yes/on or 0/false/no/off)"
+        )
+    return True
+
+
 class _Monomials:
     """A scalar polynomial body as ``sum_k c_k prod_f x[i_kf]``, to measure the error of
     computed values against (#2838).
@@ -958,7 +974,7 @@ class TangentErrors:
             err = run.bound(self._x, self._dist)
             if err is not None and err <= negligible:
                 return err
-            poly = self._state.monomials(row)
+            poly = self._state.monomials(row) if monomial_slack_enabled() else None
             if poly is not None:
                 sign = -1.0 if row is None and self._state.sources[2] else 1.0
                 err = poly.error(self._x, self._dist, sign * func_val, sign * g)

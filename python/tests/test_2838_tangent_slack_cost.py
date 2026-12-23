@@ -131,3 +131,23 @@ def test_the_monomial_form_declines_what_it_does_not_cover(monkeypatch):
         assert poly.error(np.array([bad, 1.0, 1.0]), np.ones(3), 0.0, np.zeros(3)) is None
     monkeypatch.setattr(T, "_EXPAND_MAX_WORK", 10)
     assert compiled((x[0] + x[1] + x[2]) * (x[0] + x[1] + x[2] + 1)) is None
+
+
+def test_the_opt_out_restores_the_enclosure_and_garbage_is_refused(monkeypatch):
+    ev = make_evaluator(_portfolio())
+    p = np.random.default_rng(0).uniform(0, 12, 31)
+    f = float(ev.evaluate_constraints(p)[0])
+    g = np.asarray(ev.evaluate_jacobian(p))[0]
+
+    def slack(raw):
+        monkeypatch.setenv("DISCOPT_TANGENT_MONOMIAL_SLACK", raw)
+        errors = T.TangentErrors(ev, p)
+        return errors.slack(0, f, g), errors
+
+    off, errors = slack("0")
+    assert off == errors._enclosed(errors._state.expression(0), False, f, g)
+    assert off != slack("1")[0] == slack("")[0] == slack(" ON ")[0]
+    monkeypatch.delenv("DISCOPT_TANGENT_MONOMIAL_SLACK")
+    assert T.monomial_slack_enabled()
+    with pytest.raises(ValueError, match="DISCOPT_TANGENT_MONOMIAL_SLACK='maybe'"):
+        slack("maybe")

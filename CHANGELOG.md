@@ -44,6 +44,7 @@ The release procedure that produces these entries is documented in
   rounding bound of a long row was just too large, and every cut paid for an interval
   enclosure (135 ms on `smallinvDAX`). A tighter bound for polynomial rows now sits between
   the two; the 30 `smallinvDAX` instances certify within 30 s again.
+  `DISCOPT_TANGENT_MONOMIAL_SLACK=0` turns it off.
 - **An infeasible convex MINLP no longer ends `unknown` when a linear row empties an
   integer column.** Decomposing the model for the outer-approximation routes can leave a
   column with `lb > ub`, which proves the model infeasible. Code that runs before the master
