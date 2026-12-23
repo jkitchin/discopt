@@ -39,6 +39,24 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **An element of a composite array no longer lets `solve()` certify a wrong optimum.** In a
+  convex row such as `0.5 - (2 * a)[1] - x + y**2 <= 0`, the relaxation did not see that
+  `(2 * a)[1]` contains `a` and held it at one value, so it cut off feasible points: a robust
+  model with optimum 0.0607 was reported `optimal` at 0.6 with a matching bound. Such an
+  element is now read as the scalar it is, and a convex cut counts every variable of its
+  function.
+- **`AffineDecisionRule` no longer restricts its own coefficients.** They were bounded by the
+  range of the recourse variable, which is wrong when the parameter moves by less than one
+  unit or the set leaves out the nominal point, so the answer was too conservative or
+  `infeasible`. Matrix-shaped parameters and models with `add_linear_constraints` rows now
+  work. An integer or binary recourse variable, which silently became fractional, and one
+  passed to `dm.custom` / `dm.external`, which silently stayed out of the rule, are refused.
+- **`ml.trainable.train` refuses a model it would only solve in part.** It ignored
+  integrality and indicator, disjunctive and SOS constraints and still reported `optimal`.
+  The objective of a `maximize` model now has the model's sign.
+- **`examine()` passes correct solutions whose multipliers are not unique.** With duplicate
+  or dependent active rows it compared one valid set of multipliers with another, or read a
+  multiplier the solver had left out as zero.
 - **A zero-size variable no longer makes `solve()` certify a wrong optimum.** With a
   `shape=(0,)` variable in a nonlinear model, the per-node presolve called every node
   infeasible, so the search stopped at its first point and reported it `optimal` with a
