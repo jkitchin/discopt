@@ -171,6 +171,13 @@ The release procedure that produces these entries is documented in
 - **Boolean arrays index and iterate like arrays.** `m.boolean("y", shape=(1,))` can be indexed, so
   a loop over `n` options works for `n = 1`, and a 2-D array iterates by row instead of raising
   `IndexError`. `len` of a 2-D array is its number of rows.
+- **Large models return closer to `time_limit` (#2833).** HiGHS can go several seconds between two
+  looks at the clock; `Model.solve` now stops waiting 0.5 s (or 1% of the run time, if longer) after
+  the limit and keeps the solution and bound HiGHS last reported. The HiGHS run ends at its next
+  look and may keep a core busy until then. The data for the final incumbent check is built before
+  HiGHS starts, not after the limit, and three whole-model scans before the convex-MINLP route stop
+  at the deadline. At a 30 s limit `mbtd` went from 32.9-33.4 s to 30.7-30.9 s and `ising2_5-300_5555` from 32.8-34.4 s to
+  30.6-31.1 s; at 28 s `milinfract` went from 33.2 s to 28.1 s.
 - **`time_limit` holds when HiGHS stops responding in a MILP cross-check (#2819).** The second,
   presolve-free HiGHS solve that confirms a pure-MILP certificate could loop at the root node and
   ignore its limit, so `Model.solve(time_limit=20)` never returned. It is now abandoned 5 s (or

@@ -60,6 +60,7 @@ from discopt._relax.binary_multilinear_reform import (
     _poly_mul,
     _Unsupported,
 )
+from discopt._relax.presolve_deadline import WalkDeadline
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -94,18 +95,21 @@ class _Defined:
     steps: tuple[tuple[tuple[int, int], float], ...]
 
 
-def has_finite_domain_work(model: Model) -> bool:
+def has_finite_domain_work(model: Model, abort_deadline: Optional[float] = None) -> bool:
     """Cheap syntactic witness: some body holds a function call (``sqrt``, ``exp``,
     ...) or a division, the shapes the multilinear pass cannot read. ``False``
-    means the substitution is skipped, never that a model is mis-rewritten."""
+    means the substitution is skipped, never that a model is mis-rewritten. Past
+    ``abort_deadline`` the walk raises ``WalkDeadlineReached`` (#2833)."""
     if model._objective is None:
         return False
     bodies = [model._objective.expression]
     bodies.extend(c.body for c in model._constraints if isinstance(c, Constraint))
+    walk = WalkDeadline(abort_deadline)
     for body in bodies:
         seen: set[int] = set()
         stack = [body]
         while stack:
+            walk.tick()
             cur = stack.pop()
             if id(cur) in seen:
                 continue
