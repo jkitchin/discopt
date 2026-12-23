@@ -3591,11 +3591,22 @@ class _CrossStop:
     from HiGHS's MIP interrupt callback, so the cross-solve's cap can be set after it
     started -- the cap depends on the primary's wall time, known only when the primary
     returns.
+
+    ``prompt`` (#2833) marks a run whose last reported state is all that is still wanted,
+    so :func:`_run_abandonable` need not wait the full grace period for it. ``dual_bound``,
+    ``nodes`` and ``point`` hold that state as HiGHS last reported it: the bound and the
+    node count at each poll of the interrupt callback, the point at each new incumbent.
+    They are in the passed model's sense, offset and columns, the values ``getInfo`` and
+    ``getSolution`` give after a limit exit.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, prompt: bool = False) -> None:
         self.event = threading.Event()
         self.deadline: Optional[float] = None
+        self.prompt = prompt
+        self.dual_bound: Optional[float] = None
+        self.nodes = 0
+        self.point: Optional[np.ndarray] = None
 
     def should_stop(self) -> bool:
         return self.event.is_set() or (
@@ -3603,11 +3614,21 @@ class _CrossStop:
         )
 
     def attach(self, h: Any, highspy: Any) -> None:
-        def _interrupt(callback_type, message, data_out, data_in, user_data):  # noqa: ARG001
+        kinds = highspy.cb.HighsCallbackType
+        # A re-solve may reuse this object on a model in another scaling.
+        self.dual_bound, self.nodes, self.point = None, 0, None
+
+        def _callback(callback_type, message, data_out, data_in, user_data):  # noqa: ARG001
+            if callback_type == kinds.kCallbackMipImprovingSolution:
+                self.point = np.array(data_out.mip_solution, dtype=np.float64)
+                return
+            self.dual_bound = float(data_out.mip_dual_bound)
+            self.nodes = int(data_out.mip_node_count)
             data_in.user_interrupt = self.should_stop()
 
-        h.setCallback(wrap_callback(h, _interrupt), None)
-        h.startCallback(highspy.cb.HighsCallbackType.kCallbackMipInterrupt)
+        h.setCallback(wrap_callback(h, _callback), None)
+        h.startCallback(kinds.kCallbackMipInterrupt)
+        h.startCallback(kinds.kCallbackMipImprovingSolution)
 
 
 #: #2819: how long a bounded HiGHS run may take to act on its limit or stop signal
@@ -3616,6 +3637,9 @@ class _CrossStop:
 #: long run on a large model, which polls its limits less often, more time to finish.
 STOP_GRACE_MIN = 5.0
 STOP_GRACE_FRACTION = 0.1
+#: #2833: the same for a ``prompt`` run, whose incumbent and bound survive being abandoned.
+PROMPT_GRACE_MIN = 0.5
+PROMPT_GRACE_FRACTION = 0.01
 
 
 def _run_abandonable(h: Any, stop: _CrossStop, limit: Optional[float]) -> tuple[bool, Any]:
@@ -3627,6 +3651,11 @@ def _run_abandonable(h: Any, stop: _CrossStop, limit: Optional[float]) -> tuple[
     200 s). Nothing in the process can end such a run, so it goes on a daemon thread and
     the wait for it is bounded: once ``limit`` seconds have passed or ``stop`` is raised,
     HiGHS gets the grace period above and is then left behind.
+
+    It can also just be slow to look: at the root it reads the clock only between
+    separation rounds, 2-7 s apart on MINLPLib's ``mbtd`` and ``ising2_5-300_5555``
+    (#2833). A ``stop.prompt`` run gets the shorter ``PROMPT_GRACE_*`` period; the flag
+    may be set while the run is already in its grace period.
 
     After ``(False, None)`` the caller must not touch ``h`` again: the run still owns it.
     The abandoned thread keeps a core and the model until it returns or the process
@@ -3648,15 +3677,21 @@ def _run_abandonable(h: Any, stop: _CrossStop, limit: Optional[float]) -> tuple[
             finished.set()
 
     t0 = time.perf_counter()
-    give_up: Optional[float] = None
+    due: Optional[float] = None  # when the stop fell due
     threading.Thread(target=_run, name="discopt-highs-run", daemon=True).start()
     try:
         while not finished.wait(0.05):
             now = time.perf_counter()
-            if give_up is None:
+            if due is None:
                 if stop.should_stop() or (limit is not None and now - t0 >= limit):
-                    give_up = now + max(STOP_GRACE_MIN, STOP_GRACE_FRACTION * (now - t0))
-            elif now >= give_up:
+                    due = now
+                continue
+            grace, fraction = (
+                (PROMPT_GRACE_MIN, PROMPT_GRACE_FRACTION)
+                if stop.prompt
+                else (STOP_GRACE_MIN, STOP_GRACE_FRACTION)
+            )
+            if now >= due + max(grace, fraction * (due - t0)):
                 stop.event.set()
                 _timing.absorb({"highs": now - t0})
                 logger.warning(
@@ -3731,6 +3766,8 @@ def _certified_milp(sf: StdForm, kw: dict[str, Any]) -> HighsOutcome:
         stop.deadline = t0 + cap
         out.stats["milp/presolve_cross_check_budget"] = cap
     else:
+        # No certificate waits on the cross-solve any more, only its bound and point.
+        stop.prompt = True
         stop.event.set()
     th.join()
     if "err" in box:
@@ -4832,8 +4869,10 @@ def _solve_milp_std(
     A cross-check solve, and any solve with presolve off, is abandoned when HiGHS
     ignores its limit (:func:`_run_abandonable`, #2819). It then ends as ``time_limit``
     with no point and no bound: evidence of nothing, so a certificate that needed it is
-    withdrawn. The presolved primary runs in the caller's thread as before, since giving
-    up on it would lose the incumbent of a run that is only slow to stop.
+    withdrawn. A presolved primary with a time limit is abandoned sooner (#2833): it is a
+    healthy run between two looks at the clock, so the bound and incumbent it last
+    reported are kept, and go through every check a ``kTimeLimit`` exit goes through. So
+    does a cross-solve whose primary ended uncertified.
 
     ``row_form`` forces the #1733 logical folding on or off (``None``: the
     ``DISCOPT_MILP_ROW_FORM`` default with its HiGHS-version gate); only the
@@ -4988,16 +5027,21 @@ def _solve_milp_std(
             else:
                 seeded = True
 
-    abandonable = cross_check or not presolve or _primary_presolve_off()
+    unpresolved = cross_check or not presolve or _primary_presolve_off()
+    # Without a limit there is nothing to hold the presolved primary to.
+    abandonable = unpresolved or rem is not None
     if stop is None and abandonable:
-        stop = _CrossStop()  # so that an abandoned run ends if it ever polls again
+        # Attached so that an abandoned run ends if it ever polls again.
+        stop = _CrossStop(prompt=not unpresolved)
     if stop is not None:
         stop.attach(h, highspy)
     # #2221: both go through run_checked; highspy >= 1.16 swallows a callback's exception.
+    finished = True
     if abandonable and stop is not None:
         finished, run_st = _run_abandonable(h, stop, rem)
         if not finished:
             stats["milp/highs_run_abandoned"] = 1.0
+        if not finished and not stop.prompt:
             return done(
                 HighsOutcome(
                     "time_limit",
@@ -5006,9 +5050,22 @@ def _solve_milp_std(
             )
     else:
         run_st = run_checked(h)
-    name = _status_name(h)
-    info = h.getInfo()
-    if seeded and name == "kOptimal" and not np.isfinite(float(info.mip_dual_bound)):
+    # What HiGHS found. ``h`` still belongs to the run it was abandoned in, so nothing may
+    # be read from it then: the last state it reported stands in (#2833).
+    point: Optional[np.ndarray] = None
+    if finished:
+        name = _status_name(h)
+        info = h.getInfo()
+        raw_bound, nodes = float(info.mip_dual_bound), int(info.mip_node_count)
+        iters, h_obj = int(info.simplex_iteration_count), float(info.objective_function_value)
+        if info.primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible:
+            point = np.asarray(h.getSolution().col_value, dtype=np.float64)
+    else:
+        assert stop is not None
+        name, iters, h_obj = "kTimeLimit", 0, None
+        raw_bound = float("nan") if stop.dual_bound is None else stop.dual_bound
+        nodes, point = stop.nodes, stop.point
+    if seeded and name == "kOptimal" and not np.isfinite(raw_bound):
         # #1920: handed a start, HiGHS's presolve can accept it and stop with
         # ``kOptimal`` at 0 nodes and NO dual bound -- the search that produces a
         # bound never ran. A certificate with nothing behind it is not one: measured
@@ -5037,10 +5094,9 @@ def _solve_milp_std(
         return cold
     if stop is not None and name == "kInterrupt":
         stats["milp/stopped_by_peer"] = 1.0
-    stats["lp/iters"] = float(info.simplex_iteration_count)
-    stats["lp/driver_nodes"] = float(info.mip_node_count)
-    nodes = int(info.mip_node_count)
-    if run_st == highspy.HighsStatus.kError:
+    stats["lp/iters"] = float(iters)
+    stats["lp/driver_nodes"] = float(nodes)
+    if finished and run_st == highspy.HighsStatus.kError:
         return done(
             HighsOutcome(
                 "error", message=f"HiGHS run() error ({name})", highs_status=name, node_count=nodes
@@ -5050,8 +5106,8 @@ def _solve_milp_std(
     x = None
     obj = None
     repaired_why: Optional[str] = None
-    if info.primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible:
-        x = np.asarray(h.getSolution().col_value, dtype=np.float64)
+    if point is not None:
+        x = point
         if rf is not None:
             x = _lift_logicals(x, sf, rf)
         why = readback_problem(x, sf) or feasibility_problem(x, sf, check_integrality=True)
@@ -5104,18 +5160,17 @@ def _solve_milp_std(
             # so the rows hold exactly; that point is adopted only if it verifies.
             x = _snapped_incumbent(x, sf, rf)
             obj = float(sf.c @ x) + sf.obj_const
-            h_obj = float(info.objective_function_value)  # includes the passed offset
-            mismatch = abs(obj - h_obj)
-            stats["milp/objective_mismatch"] = mismatch
+            mismatch = 0.0 if h_obj is None else abs(obj - h_obj)  # h_obj has the offset
+            if h_obj is not None:
+                stats["milp/objective_mismatch"] = mismatch
             if mismatch > 1e-6 * (1.0 + abs(obj)):
                 logger.warning(
                     "HiGHS MILP objective %.12g differs from the recomputed %.12g", h_obj, obj
                 )
 
-    raw = float(info.mip_dual_bound)  # includes the passed offset
-    bound = raw if np.isfinite(raw) else None
+    bound = raw_bound if np.isfinite(raw_bound) else None  # includes the passed offset
     out = HighsOutcome("error", x=x, objective=obj, highs_status=name, node_count=nodes)
-    out.iterations = int(info.simplex_iteration_count)
+    out.iterations = iters
 
     if name == "kOptimal":
         if x is None:

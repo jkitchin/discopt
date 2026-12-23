@@ -13271,7 +13271,7 @@ def _custom_call_reduced_admissible(reduced_model: Model, n_orig: int) -> bool:
         return False
 
 
-def _model_contains_nonsmooth_node(model: Model) -> bool:
+def _model_contains_nonsmooth_node(model: Model, abort_deadline: Optional[float] = None) -> bool:
     """True if any objective/constraint body contains a non-smooth node.
 
     ``abs``/``min``/``max`` are convex (or concave) but non-differentiable at
@@ -13286,7 +13286,11 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
     tangent or an NLP-BB node solve at the kink carries one subgradient, so OA
     re-proposes the same assignment forever and NLP-BB nodes stall. Both the
     #1059 auto-route and the NLP-BB auto-select decline on this predicate.
+
+    Past ``abort_deadline`` (absolute ``perf_counter`` time) the walk raises
+    ``WalkDeadlineReached`` instead of answering (#2833).
     """
+    from discopt._relax.presolve_deadline import WalkDeadline
     from discopt.modeling.core import FunctionCall, UnaryOp
 
     _nonsmooth_funcs = {"abs", "min", "max"}
@@ -13342,9 +13346,12 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
             return True
         return False
 
+    walk = WalkDeadline(abort_deadline)
+
     def _walk(root) -> bool:
         stack = [root]
         while stack:
+            walk.tick()
             expr = stack.pop()
             if id(expr) in seen:
                 continue
@@ -13855,9 +13862,10 @@ def _exact_milp_full_budget(model: Model, deadline: Optional[float]) -> bool:
     from discopt._relax.finite_domain_substitution import has_finite_domain_work
     from discopt._relax.presolve_deadline import WalkDeadlineReached
 
-    if not (has_binary_multilinear_work(model) or has_finite_domain_work(model)):
-        return False
+    abort = deadline if deadline is not None else getattr(model, "_solve_deadline", None)
     try:
+        if not (has_binary_multilinear_work(model, abort) or has_finite_domain_work(model, abort)):
+            return False
         return _exact_binary_multilinear_milp(model, deadline=deadline) is not None
     except WalkDeadlineReached:
         return False
@@ -13931,7 +13939,7 @@ def _exact_binary_multilinear_milp(
     # polynomials in their binaries first; the substituted model is used only if
     # the multilinear pass then makes it a pure MILP.
     source = model
-    if has_finite_domain_work(model):
+    if has_finite_domain_work(model, abort):
         source = _get_transformation("discrete.finite_domain").apply(model)
         walk.check()
     reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
@@ -14118,7 +14126,17 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
         # linearize what it cannot read.
         return None, "not routed: model contains an opaque dm.custom body", {}
 
-    if _model_contains_nonsmooth_node(model):
+    # #2833: the walks below visit every node of the model, seconds on a large one, so
+    # they stop at the solve's deadline (``None`` outside a solve). An unfinished walk
+    # is not an answer: the route declines.
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+    abort = getattr(model, "_solve_deadline", None)
+    try:
+        nonsmooth = _model_contains_nonsmooth_node(model, abort)
+    except WalkDeadlineReached:
+        return None, "not routed: the time limit ran out in the nonsmooth-node scan", {}
+    if nonsmooth:
         # #1297: OA's convergence proof needs differentiable rows. At an abs/min/
         # max kink the tangent is one subgradient, the master re-proposes the same
         # assignment, and the route never certifies (measured: 40+ iterations at a
@@ -14140,11 +14158,10 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     if _convex_route_exact_milp_first_enabled():
         from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
         from discopt._relax.finite_domain_substitution import has_finite_domain_work
-        from discopt._relax.presolve_deadline import WalkDeadlineReached
 
         try:
             exact = (
-                has_binary_multilinear_work(model) or has_finite_domain_work(model)
+                has_binary_multilinear_work(model, abort) or has_finite_domain_work(model, abort)
             ) and _exact_binary_multilinear_milp(model) is not None
         except WalkDeadlineReached:
             return (
@@ -24194,15 +24211,16 @@ def solve_model(
     # (``_already_linear`` is computed before the convexity rewrites; #1712.)
 
     _exact_milp_adopted = False
-    if (
-        not _already_linear
-        and _presolve_deadline.afford("binary_multilinear")
-        and (has_binary_multilinear_work(model) or has_finite_domain_work(model))
-    ):
+    if not _already_linear and _presolve_deadline.afford("binary_multilinear"):
         from discopt._relax.presolve_deadline import WalkDeadlineReached
 
+        _bml_abort = getattr(model, "_solve_deadline", None)
+        _bml = None
         try:
-            _bml = _exact_binary_multilinear_milp(model)
+            if has_binary_multilinear_work(model, _bml_abort) or has_finite_domain_work(
+                model, _bml_abort
+            ):
+                _bml = _exact_binary_multilinear_milp(model)
         except WalkDeadlineReached:
             # #2492: an unfinished probe adopts nothing (the pass is optional;
             # skipping it only weakens structure recognition, as ``afford`` does).
@@ -24211,7 +24229,6 @@ def solve_model(
                 "binary-multilinear linearization: the time limit ran out in the "
                 "exact pure-MILP probe; not adopted"
             )
-            _bml = None
         if _bml is not None:
             logger.info(
                 "binary-multilinear linearization: exact pure-MILP "
@@ -48635,6 +48652,23 @@ def _highs_milp_verifier_resolve(
     return out
 
 
+def _build_post_solve_checks(model: Model, remaining: float) -> None:
+    """Build what ``verify_point`` needs to judge ``model``'s incumbent, before the engine runs.
+
+    The HiGHS route hands the engine all the time left, so the first build of the row
+    evaluator and its domain guards -- walks over every row -- ran after the deadline:
+    2-3 s on MINLPLib's ``mbtd`` (82k rows, #2833). Both are cached on the model, so the
+    check afterwards is the same check, on the same rows; only the build moves inside the
+    limit. With no time left there will be no incumbent to judge, and nothing is built.
+    """
+    if remaining <= 0.0:
+        return
+    from discopt._affine_evaluator import post_solve_evaluator
+    from discopt.validation.domains import domain_check
+
+    domain_check(model, post_solve_evaluator(model))
+
+
 def _solve_milp_highs(
     model: Model,
     time_limit: float,
@@ -48700,6 +48734,7 @@ def _solve_milp_highs(
     seed = None
     if initial_point is not None and np.asarray(initial_point).size == n_orig:
         seed = np.asarray(initial_point, dtype=np.float64).ravel()
+    _build_post_solve_checks(model, float(time_limit) - (time.perf_counter() - t_start))
     out = solve_milp_std(
         sf_milp,
         time_limit=float(time_limit) - (time.perf_counter() - t_start),
