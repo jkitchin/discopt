@@ -1283,6 +1283,14 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "t_end = time.perf_counter() + tl",
         "contract",
     ),
+    # The integer neighbourhood search's slice, handed in by ``InTreeLns`` as a share of
+    # the solve so far. Under ``deterministic`` the caller passes no slice and the
+    # budget is a count of work units (one MILP or one sub-NLP).
+    (
+        "_relax/integer_neighborhood.py",
+        "self._stop = min(self._deadline, time.perf_counter() + float(slice_s))",
+        "contract",
+    ),
     # #2441 item 5: the MPEC heuristic's in-solve entry, the same contract (``_mp_budget``
     # in the native seed, ``_role2_budget``-wrapped; the work is bounded by counts too:
     # SCIP's iteration cap and NLP cost budget).

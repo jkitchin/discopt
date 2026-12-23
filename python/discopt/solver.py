@@ -78,6 +78,7 @@ from discopt.modeling.core import (
 )
 from discopt.modeling.core import repr_space_cutoff as _repr_space_cutoff
 from discopt.solver_tuning import ROLE1_DEADLINE as _ROLE1_DEADLINE_VAR
+from discopt.solver_tuning import SOLVE_START as _SOLVE_START
 from discopt.solver_tuning import _env_flag
 from discopt.solver_tuning import current as _tuning
 from discopt.solver_tuning import enter_scope as _enter_tuning_scope
@@ -5622,7 +5623,7 @@ def _try_native_spatial_kernel(
     # original pricer and primal hook.
     from discopt._relax import lns as _lns_mod
 
-    _lns_keys = [k for k in ("dins", "gins", "alns") if _tuning().heuristic_runs(k)]
+    _lns_keys = [k for k in _lns_mod.TREE_KEYS if _tuning().heuristic_runs(k)]
     if (
         _lns_keys
         and not _lns_mod.in_sub_solve()
@@ -17769,6 +17770,47 @@ def _holds_presolve_point(model: Model) -> bool:
     return first is not None and first[0] is model
 
 
+def _held_presolve_x(model: Model, evaluator) -> Optional[np.ndarray]:
+    """The best of the points :func:`_holds_presolve_point` tests for, on ``model``'s
+    columns, or ``None``.
+
+    Those points are on the declared columns, which a reformulated ``model`` extends:
+    they are completed as :func:`_tree_early_seed_fallback` completes the early seed.
+    The caller verifies.
+    """
+    from discopt._early_primal import current_seed
+    from discopt.warm_start import prepare_warm_start
+
+    held: list[tuple[tuple, Any]] = []
+    seed = current_seed()
+    if seed is not None:
+        held.append((seed.names, seed.x))
+    first = _HEUR_FIRST_SEED.get()
+    if first is not None:
+        # ``first[0]`` may be ``model`` itself, extended in place since the point was
+        # found: the declared names are the leading ones that cover the point.
+        names, size = [], 0
+        for v in first[0]._variables:
+            if size >= np.size(first[1]):
+                break
+            names.append(v.name)
+            size += int(v.size)
+        held.append((tuple(names), first[1]))
+    best, best_obj = None, math.inf
+    for names, x in held:
+        if tuple(v.name for v in model._variables[: len(names)]) != tuple(names):
+            continue
+        pt = prepare_warm_start(
+            model, np.asarray(x, dtype=np.float64), route="pre-solve point", evaluator=evaluator
+        )
+        if pt is None:
+            continue
+        obj = float(evaluator.evaluate_objective(pt))
+        if obj < best_obj:
+            best, best_obj = np.asarray(pt, dtype=np.float64), obj
+    return best
+
+
 def _finder_stage_deadline(
     outer_deadline: float, has_incumbent: bool = False, min_grant: float = 0.0
 ) -> float:
@@ -20233,9 +20275,11 @@ def _scoped_role1_deadline(fn: _F) -> _F:
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         token = _ROLE1_DEADLINE.set(_ROLE1_DEADLINE.get())
+        start_token = _SOLVE_START.set(_SOLVE_START.get())
         try:
             return fn(*args, **kwargs)
         finally:
+            _SOLVE_START.reset(start_token)
             _ROLE1_DEADLINE.reset(token)
 
     return cast(_F, wrapper)
@@ -22198,6 +22242,7 @@ def solve_model(
     # can see it. They never receive a model, so without this they had nothing to
     # fall back to and returned "no clock" under ``deterministic``.
     _ROLE1_DEADLINE.set(model._solve_deadline)
+    _SOLVE_START.set(_solve_t0)
 
     # Opt-in LP-node spatial branch-and-cut engine (discopt#280) for pure-integer
     # product MINLPs. The default NLP-per-node spatial path freezes its dual bound
@@ -28054,10 +28099,17 @@ def solve_model(
     # (``discopt._relax.lns.InTreeLns``), each behind its heuristic key.
     _tree_lns = None
     _tree_lns_state: dict = {"root": None, "pool": [], "inc": None, "inc_node": 0}
+    _int_nbh = None
+    _int_nbh_state: dict = {"root": None, "pool": [], "inc": None, "inc_node": 0}
     if _lns_enabled:
         from discopt._relax import lns as _lns_mod
 
-        _tree_lns_keys = [k for k in ("dins", "gins", "alns") if _tuning().heuristic_runs(k)]
+        _tree_lns_keys = [k for k in _lns_mod.TREE_KEYS if _tuning().heuristic_runs(k)]
+        # The integer neighbourhood search has its own checkpoint, at the top of the loop.
+        if "integer_neighborhood" in _tree_lns_keys:
+            _tree_lns_keys.remove("integer_neighborhood")
+            if not _lns_mod.in_sub_solve():
+                _int_nbh = _lns_mod.InTreeLns(model, ["integer_neighborhood"], evaluator=evaluator)
         if _tree_lns_keys and not _lns_mod.in_sub_solve():
             _tree_lns = _lns_mod.InTreeLns(model, _tree_lns_keys, evaluator=evaluator)
     # One-hot swap search throttle (issue #280): the assignment-structured swap
@@ -28829,6 +28881,35 @@ def solve_model(
         ):
             _debug_quit = True
             break
+
+        # ``integer_neighborhood`` (default OFF): before the root batch and before every
+        # later one, from the tree's incumbent or, while it has none, the point
+        # ``Model.solve`` already holds. The LNS layer below is reached only after the
+        # root and only with a tree incumbent, which left half the models this search is
+        # for without a call. Points go through the incumbent gate like any other.
+        if _int_nbh is not None and _lns_has_integers and not _model_is_convex:
+            _nbh_inc = tree.incumbent()
+            if _nbh_inc is not None and _nbh_inc[1] < _SENTINEL_THRESHOLD:
+                _nbh_x = np.asarray(_nbh_inc[0], dtype=np.float64)
+            else:
+                if "held" not in _int_nbh_state:
+                    _int_nbh_state["held"] = _held_presolve_x(model, evaluator)
+                _nbh_x = _int_nbh_state["held"]
+            if _nbh_x is not None:
+                _nbh_stats = tree.stats()
+                _tree_lns_step(
+                    _int_nbh,
+                    _int_nbh_state,
+                    model,
+                    evaluator,
+                    int(_nbh_stats.get("total_nodes", 0)),
+                    _nbh_x,
+                    _nbh_x,
+                    float(evaluator.evaluate_objective(_nbh_x)),
+                    float(_nbh_stats.get("global_lower_bound", -math.inf)),
+                    _deadline,
+                    _inject_incumbent,
+                )
 
         # Update per-iteration time budget for NLP subproblem solves (issue #5).
         remaining = time_limit - elapsed

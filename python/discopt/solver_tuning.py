@@ -101,6 +101,7 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "feasibility_nlp",
     "oa_rounding",
     "locks",
+    "integer_neighborhood",
 )
 _HEUR_MODES = ("auto", "on", "off")
 
@@ -121,7 +122,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: ``lp_dive`` (#2491) graduated on its panel (2026-12-16, #2595), run beside the
 #: heuristics-first phase (``DISCOPT_LP_DIVE_CONCURRENT``).
 #: ``locks`` (#2492, SCIP's ``heur_locks.c``) graduated on its panel (2026-12-18).
-DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
+#: ``integer_neighborhood`` (linearized MILP plus tabu swaps that never revisit an
+#: assignment, ``discopt._relax.integer_neighborhood``) waits for its panel.
+DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins", "integer_neighborhood"})
 
 #: Old heuristic keys still accepted, each with a ``DeprecationWarning``, mapped to
 #: its current name. ``feasibility_pump`` was renamed ``round_and_fix`` by #2441
@@ -2692,6 +2695,12 @@ class SolverTuning:
     heur_rens: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_RENS"))
     """RENS: the convex route's sub-MINLP and the heuristics-first phase's RENS step
     (#2493, ``discopt.heuristics.rens``): ``"auto"``, ``"on"`` or ``"off"``."""
+    heur_integer_neighborhood: str = field(
+        default_factory=lambda: _env_heur("DISCOPT_HEUR_INTEGER_NEIGHBORHOOD")
+    )
+    """Search over nearby integer assignments that never tries one twice
+    (``discopt.heuristics.integer_neighborhood``): ``"auto"`` (off until its panel),
+    ``"on"`` or ``"off"``."""
     heur_local_branching: str = field(
         default_factory=lambda: _env_heur("DISCOPT_HEUR_LOCAL_BRANCHING")
     )
@@ -3002,6 +3011,11 @@ def reset_current(token) -> None:
 #: concurrent solves never read each other's wall (see the note at its use in
 #: ``solver.py``). ``perf_counter``, not ``monotonic``.
 ROLE1_DEADLINE: ContextVar[Optional[float]] = ContextVar("_ROLE1_DEADLINE", default=None)
+
+#: When the innermost live ``solve_model`` started (``perf_counter`` epoch), published
+#: and scoped with :data:`ROLE1_DEADLINE`. An in-tree heuristic whose share is of the
+#: whole solve, root included, reads it (``lns.InTreeLns``, integer neighbourhood).
+SOLVE_START: ContextVar[Optional[float]] = ContextVar("_SOLVE_START", default=None)
 
 
 #: The heuristics-first phase's per-completion wall cap (#2770), or ``None``.

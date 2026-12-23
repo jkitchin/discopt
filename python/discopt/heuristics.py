@@ -67,6 +67,7 @@ __all__ = [
     "fractional_diving",
     "gins",
     "integer_local_search",
+    "integer_neighborhood",
     "linear_rounding",
     "local_branching",
     "locks",
@@ -2436,6 +2437,63 @@ def crossover(
     return run.finish(x, "no improving point in the neighbourhood")
 
 
+def integer_neighborhood(
+    model,
+    *,
+    start=None,
+    incumbent=None,
+    time_limit: Optional[float] = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    **options,
+) -> HeuristicResult:
+    """Search integer assignments near ``incumbent``, never trying one twice.
+
+    Alternates a linearized MILP in a growing distance ball, with every visited
+    assignment excluded, and one-integer changes and binary exchanges ranked by the
+    fixed-integer NLP's reduced costs
+    (:mod:`discopt._relax.integer_neighborhood`). Each assignment is completed by one
+    sub-NLP. Stops at ``max_work`` units (default 500; one MILP or one assignment
+    each), at ``time_limit``, or when nothing new is left to try.
+
+    ``start`` and ``seed`` are unused. Declines without an incumbent or integers.
+    ``stats`` holds the work done and the counts of MILPs, sub-NLPs, verified
+    completions, improvements, revisits and distinct assignments.
+    """
+    max_work = int(options.pop("max_work", 500))
+    run = _Run(
+        model, "integer_neighborhood", None, time_limit, deterministic, options, need_start=False
+    )
+    if run.options:
+        run.close()
+        raise TypeError(f"integer_neighborhood: unknown options {sorted(run.options)}")
+    if incumbent is None:
+        return run.declined("the integer neighbourhood search needs an incumbent (incumbent=)")
+    if not _int_mask(model).any():
+        return run.declined("the model has no integer variables")
+    from discopt._relax.integer_neighborhood import IntegerNeighborhoodSearch
+
+    try:
+        pool, _ = _lns_pool(model, incumbent, None)
+        search = IntegerNeighborhoodSearch(
+            model, run.evaluator, backend=run.backend, deterministic=deterministic
+        )
+        if search.declined:
+            return run.declined("the model is too large for the linearized MILP")
+        got, used = search.run(
+            pool[0].x,
+            pool[0].obj,
+            verify=lambda x: _lns_verified_obj(model, x),
+            work=max_work,
+            deadline=float("inf") if run.deadline is None else run.deadline,
+        )
+        run.stats.update(search.stats, work=used, assignments=len(search.seen))
+    except BaseException:
+        run.close()
+        raise
+    return run.finish(None if got is None else got[0], "no better assignment nearby")
+
+
 def alns(
     model,
     *,
@@ -2827,6 +2885,7 @@ _REGISTRY: dict[str, Callable[..., HeuristicResult]] = {
     "local_branching": local_branching,
     "round_and_fix": round_and_fix,
     "integer_local_search": integer_local_search,
+    "integer_neighborhood": integer_neighborhood,
     "continuous_multistart": continuous_multistart,
     "feasibility_jump": feasibility_jump,
     "trivial_points": trivial_points,

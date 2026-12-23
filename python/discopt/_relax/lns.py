@@ -1473,7 +1473,16 @@ def lns_gins(
 #: Crossover (SCIP: 15, 0) is not scheduled in the tree: it failed its entry
 #: experiment (``docs/dev/minlp-primal-heuristics-plan.md``, item 7), so it ships as
 #: the standalone :func:`discopt.heuristics.crossover` and as an ALNS arm only.
-TREE_FREQ = {"gins": (10, 8), "alns": (20, 0), "dins": (15, 0)}
+#: ``integer_neighborhood`` is not a SCIP heuristic (:mod:`discopt._relax.integer_neighborhood`): it
+#: resumes where it stopped, so it is offered often and its budget does the rationing.
+TREE_FREQ = {
+    "gins": (10, 8),
+    "alns": (20, 0),
+    "dins": (15, 0),
+    "integer_neighborhood": (2, 0),
+}
+#: The in-tree heuristics, in the order a checkpoint runs them.
+TREE_KEYS = ("dins", "gins", "alns", "integer_neighborhood")
 
 
 @dataclass
@@ -1521,6 +1530,22 @@ def gins_node_limit(b: _Budget, nodes: int) -> int:
     return min(n, GINS_MAXNODES)
 
 
+#: The integer neighbourhood search's share of the solve's effort: SCIP's ``nodesquot``
+#: rule. It starts at three times this, falls to it with every call that finds nothing
+#: and stays up while calls succeed.
+INT_NBH_NODESQUOT = 0.1
+#: Shortest time slice worth a call. With the starting share, a solve under about 1.7 s
+#: never runs the search.
+INT_NBH_MIN_SLICE_S = 0.5
+#: Most of the time left before the deadline that one call may take.
+INT_NBH_MAX_LEFT_FRAC = 0.3
+
+
+def int_nbh_share(b: _Budget) -> float:
+    """The share of the effort spent so far the search may have used by now."""
+    return INT_NBH_NODESQUOT * (1.0 + 2.0 * min(1.0, (b.nbest + 1.0) / (b.ncalls + 1.0)))
+
+
 def _failure(b: _Budget, nodes: int) -> None:
     """``updateFailureStatistic`` (GINS): back off ``100 * 2^(f+1)`` nodes."""
     b.nfailures += 1
@@ -1537,7 +1562,7 @@ class TreeCandidate:
 
 
 class InTreeLns:
-    """The per-solve schedule of DINS, GINS and ALNS inside a tree.
+    """The per-solve schedule of DINS, GINS, ALNS and the integer neighbourhood search.
 
     The host calls :meth:`run` at its node checkpoints with the tree's node count,
     the current node's relaxation point, the root relaxation point, the incumbent
@@ -1555,7 +1580,7 @@ class InTreeLns:
         if unknown:
             raise ValueError(f"unknown in-tree LNS key(s) {sorted(unknown)}")
         self.model = model
-        self.keys = [k for k in ("dins", "gins", "alns") if k in keys]
+        self.keys = [k for k in TREE_KEYS if k in keys]
         self.cols = Columns.of(model)
         self.evaluator = evaluator
         self._graph: Optional[VariableGraph] = None
@@ -1563,6 +1588,8 @@ class InTreeLns:
         self.dins_state = DinsState()
         self.gins_state = GinsState()
         self.alns = Alns() if "alns" in self.keys else None
+        self.int_search: Any = None
+        self.int_wall = 0.0
         self.last_nodes = -1
         self.log: list[dict] = []
         #: Seconds per node of the host tree, set by the host before each
@@ -1575,12 +1602,15 @@ class InTreeLns:
             self._graph = VariableGraph.of(self.model, self.evaluator)
         return self._graph
 
-    def _grad(self, x: np.ndarray) -> np.ndarray:
+    def _ev(self) -> Any:
         if self.evaluator is None:
             from discopt._tape_nlp_evaluator import make_evaluator
 
             self.evaluator = make_evaluator(self.model)
-        return np.asarray(self.evaluator.evaluate_gradient(x), dtype=np.float64)
+        return self.evaluator
+
+    def _grad(self, x: np.ndarray) -> np.ndarray:
+        return np.asarray(self._ev().evaluate_gradient(x), dtype=np.float64)
 
     def _crossed(self, key: str, nodes: int) -> bool:
         freq, ofs = TREE_FREQ[key]
@@ -1771,3 +1801,63 @@ class InTreeLns:
         if obj is None:
             return []
         return [TreeCandidate("alns", step.sub.x, obj)]
+
+    # -- the resumable integer neighbourhood search (discopt's own, not SCIP's)
+    def _run_integer_neighborhood(self, nodes, x_lp, x_root, pool, inc_node, lb, tl, verify, solve):
+        from discopt._relax.integer_neighborhood import IntegerNeighborhoodSearch
+        from discopt.solver_tuning import ROLE1_DEADLINE, SOLVE_START
+        from discopt.solver_tuning import current as _tuning
+
+        b = self.budget["integer_neighborhood"]
+        now = time.perf_counter()
+        end = ROLE1_DEADLINE.get()
+        deadline = math.inf if end is None else float(end)
+        start = SOLVE_START.get()
+        det = _tuning().deterministic
+        # Two clocks. Under ``deterministic`` the budget is work against tree nodes. A
+        # timed solve is charged in seconds against everything it has done so far, the
+        # root included: the models this is for finish a handful of nodes, so a budget
+        # in nodes gave the search almost nothing (1 call of 0.04 s in a 30 s solve of
+        # MINLPLib gasnet, 8 nodes). The host's per-call cap does not apply, since the
+        # share already bounds the total and one call may be all a slow tree offers.
+        slice_s = work = math.inf
+        if det:
+            work = int(int_nbh_share(b) * nodes) - b.usednodes
+            if work < 1:
+                return []
+        else:
+            own = self.int_wall
+            spent = (now - start if start is not None else nodes * self.node_wall) - own
+            slice_s = min(int_nbh_share(b) * spent - own, INT_NBH_MAX_LEFT_FRAC * (deadline - now))
+            if slice_s < INT_NBH_MIN_SLICE_S:
+                return []
+        if self.int_search is None:
+            self.int_search = IntegerNeighborhoodSearch(self.model, self._ev(), deterministic=det)
+        search = self.int_search
+        if search.done and not pool[0].obj < search.obj - 1e-6 * max(1.0, abs(search.obj)):
+            return []
+        got, used = search.run(
+            pool[0].x,
+            pool[0].obj,
+            verify=verify,
+            work=work,
+            deadline=deadline,
+            slice_s=slice_s,
+            unit_s=slice_s,
+        )
+        wall = time.perf_counter() - now
+        self.int_wall += wall
+        b.ncalls += 1
+        b.usednodes += used
+        self.log.append(
+            {
+                "key": "integer_neighborhood",
+                "nodes": used,
+                "wall": round(wall, 3),
+                "improved": got is not None,
+            }
+        )
+        if got is None:
+            return []
+        b.nbest += 1
+        return [TreeCandidate("integer_neighborhood", got[0], got[1])]
