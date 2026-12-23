@@ -23,6 +23,7 @@
 
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::obbt_sweep::{obbt_probe_sweep, ObbtSweepResult};
+use crate::lp::simplex::dual::solve_lp_dual_routes_csc;
 use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
@@ -1095,6 +1096,24 @@ pub(crate) fn kernel_ns_repair_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES` (#2858): node LPs go through
+/// [`solve_lp_dual_routes_csc`] before the route that falls back to the cold primal.
+pub(crate) fn kernel_node_lp_dual_routes_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES") {
+            Err(_) => true,
+            Ok(v) => match v.trim() {
+                "" | "1" => true,
+                "0" => false,
+                other => {
+                    panic!("DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES={other:?} is not recognized (0|1)")
+                }
+            },
+        },
+    )
+}
+
 /// The safe bound of an `Optimal` node solve (`-inf` otherwise or when uncertifiable).
 #[allow(clippy::too_many_arguments)]
 fn node_safe_bound(
@@ -1270,9 +1289,18 @@ fn solve_node_lp(
     opts: &SimplexOptions,
     slack_retry: bool,
 ) -> (crate::lp::simplex::LpSolve, usize, usize, Option<bool>) {
-    let mut sol = match start {
-        Some(basis) => solve_lp_warm_csc(sp.clone(), m, n_total, c, l, u, b, Some(basis), opts),
-        None => solve_lp_cols_scaled(sp.clone(), m, n_total, c, l, u, b, opts),
+    let by_dual = kernel_node_lp_dual_routes_enabled()
+        .then(|| solve_lp_dual_routes_csc(sp, m, n_total, c, l, u, b, start, opts))
+        .flatten();
+    let mut sol = match (by_dual, start) {
+        (Some(sol), _) => {
+            crate::profile::incr(crate::profile::Ctr::NodeLpDualRoutesDecided);
+            sol
+        }
+        (None, Some(basis)) => {
+            solve_lp_warm_csc(sp.clone(), m, n_total, c, l, u, b, Some(basis), opts)
+        }
+        (None, None) => solve_lp_cols_scaled(sp.clone(), m, n_total, c, l, u, b, opts),
     };
     let mut n_solves = 1usize;
     let mut n_pivots = sol.iters;

@@ -2965,6 +2965,119 @@ pub(super) fn solve_lp_warm_or_none(
     }
 }
 
+/// Solve an LP by the dual simplex alone, in four stages (#2858): warm from `start`;
+/// presolved from the slack basis; warm again at the looser [`DUAL_ROUTES_RETRY_TOL`];
+/// the full LP from the slack basis. `None` when none of them decides it; the caller
+/// then runs its own route, the cold two-phase primal among it.
+///
+/// [`solve_lp_warm_csc`] answers a warm breakdown with the cold primal inside the scaled
+/// solve, and once more on the unscaled matrix. On the MINLPLib crudeoil_pooling node LPs
+/// (945-1,449 rows) that was most of the LP time: 3% of the ct2 node LPs took 57% of it.
+/// Presolved, most of the same LPs take the dual about 25 ms.
+///
+/// The first three stages are capped, because a warm solve that has not finished in
+/// `m / 2` pivots seldom does, and the stage after it is cheap. An LP the warm stage
+/// decides ends on the point, duals and basis [`solve_lp_warm_csc`] gives it (same
+/// scaling, options and original-data audit).
+///
+/// Soundness is each stage's own: an `Optimal` passes the audit on the original data
+/// and an `Infeasible` carries a ray certified there. The looser tolerance decides only
+/// when a stage stops, not what is accepted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_lp_dual_routes_csc(
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    start: Option<&Basis>,
+    opts: &SimplexOptions,
+) -> Option<LpSolve> {
+    let past = || {
+        opts.deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+    };
+    // A breakdown goes to the next stage, not to the cold primal of this one.
+    let _own_cold_route = NoColdFallback::enter();
+    let mut warm = opts.clone();
+    warm.max_iter = warm.max_iter.min(m / 2 + 200);
+    if let Some(basis) = start {
+        let sol = warm_dual_audited(sp, m, n, c, l, u, b, basis, &warm);
+        if sol.is_some() || past() {
+            return sol;
+        }
+    }
+    let mut cold = opts.clone();
+    milp_lp_members(&mut cold);
+    cold.max_iter = cold.max_iter.min(2 * m + 200);
+    // The children start from this basis, so it must be complete.
+    let usable = |s: &LpSolve| match s.status {
+        LpStatus::Optimal => {
+            s.basis.basic_vars.len() == m
+                && s.dual.len() == m
+                && super::primal::point_passes_original_audit(&s.x, sp, m, n, b, l, u)
+        }
+        LpStatus::Infeasible => true,
+        _ => false,
+    };
+    if super::lp_presolve::lp_presolve_enabled() {
+        let sol = super::lp_presolve::solve_equality_presolved(sp, m, n, c, l, u, b, &cold, &cold)
+            .map(|solved| solved.0)
+            .filter(usable);
+        if sol.is_some() || past() {
+            return sol;
+        }
+    }
+    if let Some(basis) = start {
+        warm.tol = warm.tol.max(DUAL_ROUTES_RETRY_TOL);
+        let sol = warm_dual_audited(sp, m, n, c, l, u, b, basis, &warm);
+        if sol.is_some() || past() {
+            return sol;
+        }
+    }
+    super::scaled_problem::cold_dual_csc(sp, m, n, c, l, u, b, &cold).filter(usable)
+}
+
+/// The simplex tolerance of the warm retry in [`solve_lp_dual_routes_csc`]. It is HiGHS's
+/// default; as the node LPs' first tolerance it was measured worse in the tree (#2858).
+const DUAL_ROUTES_RETRY_TOL: f64 = 1e-7;
+
+/// The scaled warm solve of [`solve_lp_dual_routes_csc`], back in the original space;
+/// `None` when it decides nothing or its point fails the audit there.
+#[allow(clippy::too_many_arguments)]
+fn warm_dual_audited(
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    basis: &Basis,
+    opts: &SimplexOptions,
+) -> Option<LpSolve> {
+    let sol = match Scaling::from_sparse(sp, m, n) {
+        Some(scaling) => {
+            let mut sp_s = sp.clone();
+            scaling.scale_cols(&mut sp_s);
+            let (c_s, b_s) = (scaling.scale_c(c), scaling.scale_b(b));
+            let (l_s, u_s) = (scaling.scale_lower(l), scaling.scale_upper(u));
+            let mut sol = solve_lp_warm_or_none(&sp_s, m, n, &c_s, &l_s, &u_s, &b_s, basis, opts)?;
+            scaling.unscale_x(&mut sol.x);
+            scaling.unscale_dual(&mut sol.dual);
+            scaling.unscale_ray(&mut sol.ray);
+            if optimal_fails_original_audit(&sol, sp, m, n, b, l, u) {
+                return None;
+            }
+            sol
+        }
+        None => solve_lp_warm_or_none(sp, m, n, c, l, u, b, basis, opts)?,
+    };
+    retry_decided(&sol).then_some(sol)
+}
+
 /// The first nonbasic, non-fixed, non-free column of a warm-start basis that sits
 /// on an INFINITE side of its box (`AT_UPPER` with `u = +inf`, or `AT_LOWER` with
 /// `l = -inf` while `u` is finite), or `None` (#1510).
@@ -4296,6 +4409,37 @@ impl<'a> PreparedDual<'a> {
                         rows.invalidate();
                         exact_now = true;
                     }
+                    // #2858: the ratio test leaves out columns whose box is narrower than
+                    // `tol`, but a large pivot-row entry times that width can be the
+                    // whole violation. With no other column eligible they are tried
+                    // before the row is called infeasible ([`sliver_candidates`]).
+                    if sliver_columns_enabled() {
+                        let (wrong_side, slivers) =
+                            sliver_candidates(n, &stat, l, u, &alpha_r, &dvec, to_lower, tol);
+                        if !wrong_side.is_empty() {
+                            crate::profile::incr(crate::profile::Ctr::DualSliverFlips);
+                            for &j in &wrong_side {
+                                stat[j] = if stat[j] == AT_LOWER {
+                                    AT_UPPER
+                                } else {
+                                    AT_LOWER
+                                };
+                            }
+                            xb = tagged(
+                                recompute_basic_values(&mut lu, sp, b, n, l, u, &stat),
+                                crate::profile::Ctr::DualExitXbSolveFail,
+                            )?;
+                            rows.invalidate();
+                            exact_now = false;
+                            continue;
+                        }
+                        if !slivers.is_empty() {
+                            crate::profile::incr(crate::profile::Ctr::DualSliverPivots);
+                            cand = slivers;
+                        }
+                    }
+                }
+                if cand.is_empty() {
                     // Farkas dual ray: the leaving row's `ρ = eᵣᵀ B⁻¹`. With the ratio
                     // test finding no entering column, `ρ` (or `−ρ`) is a candidate
                     // direction along which `bᵀy` beats the box-max of `(Aᵀy)ᵀz`. But a
@@ -5658,6 +5802,73 @@ fn build_candidates(
     cand
 }
 
+/// `DISCOPT_LP_DUAL_SLIVER_COLUMNS` (#2858): an empty dual ratio test looks at the
+/// columns of [`sliver_candidates`] before the row is called infeasible.
+fn sliver_columns_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_SLIVER_COLUMNS") {
+        Err(_) => true,
+        Ok(v) => match v.trim() {
+            "" | "1" => true,
+            "0" => false,
+            other => panic!("DISCOPT_LP_DUAL_SLIVER_COLUMNS={other:?} is not recognized (0|1)"),
+        },
+    })
+}
+
+/// The columns [`build_candidates`] leaves out as fixed although their box is not a
+/// point (`0 < u - l <= tol`) and that could repair the leaving row: `(wrong_side,
+/// candidates)` (#2858).
+///
+/// The exclusion reads the box alone; what the column can move the row by is
+/// `|alpha_rj| (u_j - l_j)`. Measured on MINLPLib crudeoil_pooling node LPs, where
+/// branching and propagation leave boxes 1e-10 wide: rows violated by 1e-7 to 1e-1 with
+/// an empty candidate set, each repairable to the last digit by one such column with a
+/// pivot-row entry of 1e2 to 1e6. The loop then had a row that no column repairs and no
+/// ray proves infeasible, on a feasible LP, and gave up.
+///
+/// For use only when no other column is eligible: then no other reduced cost blocks the
+/// dual step, so a candidate whose own reduced cost has the right sign enters without
+/// losing dual feasibility. One with the wrong sign (`dual_feasible` does not look at
+/// these columns) belongs at its other bound, which also moves the row the right way, so
+/// it is flipped, not entered; that cannot repeat before a pivot changes its sign.
+#[allow(clippy::too_many_arguments)]
+fn sliver_candidates(
+    n: usize,
+    stat: &[i8],
+    l: &[f64],
+    u: &[f64],
+    alpha_r: &[f64],
+    dvec: &[f64],
+    to_lower: bool,
+    tol: f64,
+) -> (Vec<usize>, Vec<(usize, f64, f64)>) {
+    let (mut wrong_side, mut cand) = (Vec::new(), Vec::new());
+    for j in 0..n {
+        let width = u[j] - l[j];
+        if stat[j] == BASIC || width <= 0.0 || width > tol {
+            continue;
+        }
+        let at_upper = stat[j] == AT_UPPER;
+        let arj = alpha_r[j];
+        let repairs = arj.abs() > tol && (arj > 0.0) == (at_upper == to_lower);
+        if !repairs {
+            continue;
+        }
+        let wrong = if at_upper {
+            dvec[j] > tol
+        } else {
+            dvec[j] < -tol
+        };
+        if wrong {
+            wrong_side.push(j);
+        } else {
+            cand.push((j, (dvec[j] / arj).abs(), arj.abs()));
+        }
+    }
+    (wrong_side, cand)
+}
+
 /// Whether every non-fixed nonbasic column is dual-feasible at `dvec`: a column at
 /// its lower bound needs `d ≥ −tol`, at its upper bound `d ≤ tol`, and a free
 /// column `|d| ≤ tol`. Checked (with **exact** `dvec`) before `Optimal` is
@@ -5818,6 +6029,133 @@ fn assemble(
 
 #[cfg(test)]
 mod tests {
+
+    /// #2858: a box narrower than `tol` still moves a row whose pivot-row entry is large.
+    /// `y - 1e6 s = 0`, `y` in `[2e-4, 1]`, `s` in `[0, 5e-10]` is feasible at
+    /// `s >= 2e-10` only. The ratio test skipped `s` as fixed, and the warm dual ended with
+    /// no candidate and a ray that proves nothing.
+    #[test]
+    fn a_sliver_column_repairs_the_leaving_row_2858() {
+        let sp = SparseCols::from_dense(&[1.0, -1e6], 1, 2);
+        let (l, u, b) = ([2e-4, 0.0], [1.0, 5e-10], [0.0]);
+        let _own = NoColdFallback::enter();
+        let solve = |c_s: f64, s_at: i8| {
+            let start = Basis {
+                col_status: vec![BASIC, s_at],
+                basic_vars: vec![0],
+                dse: None,
+            };
+            let opts = SimplexOptions::default();
+            solve_lp_warm_or_none(&sp, 1, 2, &[0.0, c_s], &l, &u, &b, &start, &opts)
+                .expect("the start basis factorizes")
+        };
+        // By a pivot (`s` costs nothing) and by a flip (`s` is priced to its upper bound).
+        for (c_s, s_at) in [(0.0, AT_LOWER), (1.0, AT_LOWER), (-1.0, AT_LOWER)] {
+            let sol = solve(c_s, s_at);
+            assert_eq!(sol.status, LpStatus::Optimal, "cost {c_s}");
+            assert!(sol.x[0] >= 2e-4 - 1e-9 && sol.x[1] <= 5e-10, "{:?}", sol.x);
+            assert!((sol.x[0] - 1e6 * sol.x[1]).abs() <= 1e-9, "{:?}", sol.x);
+        }
+        assert!((solve(-1.0, AT_LOWER).x[1] - 5e-10).abs() < 1e-15);
+    }
+
+    /// The same row beyond the sliver's reach (`y >= 0.1`, at most `5e-4`) is infeasible,
+    /// and still says so with a ray.
+    #[test]
+    fn a_sliver_column_that_cannot_reach_leaves_the_row_infeasible_2858() {
+        let sp = SparseCols::from_dense(&[1.0, -1e6], 1, 2);
+        let start = Basis {
+            col_status: vec![BASIC, AT_LOWER],
+            basic_vars: vec![0],
+            dse: None,
+        };
+        let opts = SimplexOptions::default();
+        let sol = solve_lp_warm_csc(
+            sp,
+            1,
+            2,
+            &[0.0, 0.0],
+            &[0.1, 0.0],
+            &[1.0, 5e-10],
+            &[0.0],
+            Some(&start),
+            &opts,
+        );
+        assert_eq!(sol.status, LpStatus::Infeasible);
+        assert_eq!(sol.ray.len(), 1);
+    }
+
+    /// The dual routes (#2858) end where the primal does, on random bounded LPs warm-started
+    /// from a slack basis, from an arbitrary one and from none, and leave a complete basis
+    /// for the children.
+    #[test]
+    fn dual_routes_agree_with_the_primal_2858() {
+        let mut s = 0x1234_5678_9abc_def1u64;
+        let mut unit = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % 1_000_000) as f64 / 1_000_000.0
+        };
+        let (m, k) = (6usize, 8usize);
+        let n = k + m;
+        let (mut optimal, mut infeasible) = (0usize, 0usize);
+        for trial in 0..300 {
+            let mut a = vec![0.0; m * n];
+            for i in 0..m {
+                for j in 0..k {
+                    if unit() < 0.6 {
+                        a[i * n + j] = (unit() * 10.0 - 5.0).round();
+                    }
+                }
+                a[i * n + k + i] = 1.0;
+            }
+            let c: Vec<f64> = (0..n)
+                .map(|j| if j < k { unit() * 4.0 - 2.0 } else { 0.0 })
+                .collect();
+            let l = vec![0.0; n];
+            let u: Vec<f64> = (0..n).map(|j| if j < k { 3.0 } else { 20.0 }).collect();
+            let b: Vec<f64> = (0..m).map(|_| unit() * 30.0 - 6.0).collect();
+            let sp = SparseCols::from_dense(&a, m, n);
+            let lp = LpView {
+                a: &a,
+                m,
+                n,
+                c: &c,
+                l: &l,
+                u: &u,
+            };
+            let opts = SimplexOptions::default();
+            let want = super::super::primal::solve_lp(&lp, &b, &opts);
+            let slack = Basis {
+                col_status: (0..n)
+                    .map(|j| if j < k { AT_LOWER } else { BASIC })
+                    .collect(),
+                basic_vars: (k..n).collect(),
+                dse: None,
+            };
+            let other = Basis {
+                col_status: (0..n)
+                    .map(|j| if j < m { BASIC } else { AT_LOWER })
+                    .collect(),
+                basic_vars: (0..m).collect(),
+                dse: None,
+            };
+            for start in [None, Some(&slack), Some(&other)] {
+                let got = solve_lp_dual_routes_csc(&sp, m, n, &c, &l, &u, &b, start, &opts)
+                    .unwrap_or_else(|| panic!("trial {trial}: undecided"));
+                assert_eq!(got.status, want.status, "trial {trial}");
+                if got.status == LpStatus::Optimal {
+                    assert!((got.obj - want.obj).abs() < 1e-6, "trial {trial}");
+                    assert_eq!((got.basis.basic_vars.len(), got.dual.len()), (m, m));
+                    optimal += 1;
+                } else {
+                    infeasible += 1;
+                }
+            }
+        }
+        assert!(optimal > 100 && infeasible > 100, "{optimal} {infeasible}");
+    }
 
     /// `bfrt_walk` must give exactly what the full stable sort followed by the walk gave
     /// (the code it replaced): same entering column, same flips in the same order.

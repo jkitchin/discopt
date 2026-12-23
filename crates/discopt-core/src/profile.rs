@@ -828,6 +828,12 @@ counters!(
     DualProofLearned,
     DualProofTightenings,
     DualProofFathoms,
+    // #2858: empty dual ratio tests answered by a column with a box narrower than `tol`
+    // (`dual::sliver_candidates`): bound flips, and pivots.
+    DualSliverFlips,
+    DualSliverPivots,
+    // #2858: node LPs decided by the dual routes (`solve_lp_dual_routes_csc`).
+    NodeLpDualRoutesDecided,
     // #2202: spatial-kernel node LPs re-solved from the cold-dual slack basis
     // because the first solve (inherited warm start or cold primal) ended
     // `Numerical`/`IterLimit`, and how many of those the re-solve decided.
