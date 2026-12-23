@@ -28868,7 +28868,9 @@ test: no NLP seed, no primal hook) must find a McCormick-tight point at the opti
 
 (at weight 1 with the exact deductions 6 of 9, 1,691 to 2,660 nodes. The default solve is not
 affected: 1 node at every weight.) 0.5 also made the #1619 unit test and the opt-out arms of the
-#2472 tests need edits; at 0.9 all of them pass as they were.
+#2472 tests need edits; at 0.9 all of them pass as they were. One arm of the #1656 test, which counts
+priced LP points on a pinned tree, certifies the same pair at 0.9 without pricing one, so it keeps
+weight 1.
 
 **Panel** (265 instances: 170 drawn at random from MINLPLib's nonconvex instances with a known primal
 bound, at most 150 variables and 300 rows, the circle models and the kernel instances above, and the
