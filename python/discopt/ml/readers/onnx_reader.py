@@ -109,7 +109,7 @@ def load_onnx(
 
             # Bias supplied by a separate Add node (MatMul + Add, or Gemm w/o C).
             if biases is None and i < len(nodes) and nodes[i].op_type == "Add":
-                biases = _extract_add_bias(nodes[i], initializers, current)
+                biases = _extract_add_bias(nodes[i], initializers, current, weights.shape[1])
                 current = nodes[i].output[0]
                 i += 1
 
@@ -141,6 +141,15 @@ def load_onnx(
     if not layers:
         raise ValueError("No dense layers found in ONNX model")
 
+    # The definition returned is the function computed by the whole chain. A graph
+    # that outputs an earlier tensor, or several, is a different function.
+    outputs = [o.name for o in graph.output]
+    if outputs != [current]:
+        raise ValueError(
+            f"ONNX graph outputs {outputs}, but the sequential path ends at {current!r}. "
+            f"Only a graph whose single output is the end of the path is supported."
+        )
+
     return NetworkDefinition(layers, input_bounds=input_bounds)
 
 
@@ -153,6 +162,22 @@ def _check_data_input(node, current: str, what: str) -> None:
             f"data tensor {got!r} but the current tensor is {current!r}. "
             f"Only a single sequential data path is supported."
         )
+
+
+def _broadcast_bias(value, n_out: int, name: str) -> np.ndarray:
+    """A bias of length ``n_out`` from any constant ONNX would broadcast to one row.
+
+    ONNX accepts a scalar, ``(1,)``, ``(1, n)`` or ``(n,)``. One row per batch entry
+    is not a bias, and is refused.
+    """
+    arr = np.asarray(value, dtype=np.float64)
+    try:
+        return np.array(np.broadcast_to(arr, (1, n_out))[0])
+    except ValueError:
+        raise ValueError(
+            f"bias {name!r} has shape {arr.shape}, which does not broadcast to one row "
+            f"of {n_out} outputs"
+        ) from None
 
 
 def _extract_gemm(node, initializers: dict) -> tuple[np.ndarray, np.ndarray | None]:
@@ -195,8 +220,14 @@ def _extract_gemm(node, initializers: dict) -> tuple[np.ndarray, np.ndarray | No
         W = W * alpha
 
         biases = None
-        if len(node.input) >= 3 and node.input[2] and node.input[2] in initializers:
-            biases = np.asarray(initializers[node.input[2]], dtype=np.float64) * beta
+        if len(node.input) >= 3 and node.input[2]:
+            c_name = node.input[2]
+            if c_name not in initializers:
+                raise ValueError(
+                    f"Gemm bias input {c_name!r} is not a constant initializer; "
+                    f"a computed bias is not supported."
+                )
+            biases = _broadcast_bias(initializers[c_name], W.shape[1], c_name) * beta
 
         return W, biases
 
@@ -215,7 +246,7 @@ def _extract_gemm(node, initializers: dict) -> tuple[np.ndarray, np.ndarray | No
     return W, None
 
 
-def _extract_add_bias(node, initializers: dict, current: str) -> np.ndarray:
+def _extract_add_bias(node, initializers: dict, current: str, n_out: int) -> np.ndarray:
     """Extract a constant bias from an Add that adds it to the current tensor.
 
     Raises if the Add joins the current tensor with another *computed* tensor
@@ -227,7 +258,7 @@ def _extract_add_bias(node, initializers: dict, current: str) -> np.ndarray:
     for inp in node.input:
         if inp in initializers:
             if bias is None:
-                bias = np.asarray(initializers[inp], dtype=np.float64)
+                bias = _broadcast_bias(initializers[inp], n_out, inp)
         else:
             other_inputs.append(inp)
 

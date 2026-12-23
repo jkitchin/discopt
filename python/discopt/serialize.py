@@ -1779,7 +1779,7 @@ def _enc_logic(con: Any, table: _NodeTable) -> list[dict]:
         if id(node) in index:
             continue
         t = type(node)
-        if t is BooleanVar:
+        if issubclass(t, BooleanVar):
             problem = _boolean_leaf_problem(node.variable)
             if problem is not None:
                 raise SerializationError(
