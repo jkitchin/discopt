@@ -124,9 +124,7 @@ fn opts(inst: &Instance) -> MilpOptions {
         bound_hook: None,
         bound_hook_every: 1,
         orbitopes: None,
-        sym_dynamic: None,
-        sym_orbital: None,
-        sym_orbitopal: None,
+        symmetry: None,
         extend_no_incumbent_s: None,
         gap_tol: 1e-6,
         abs_gap_tol: None,
@@ -163,6 +161,7 @@ fn opts(inst: &Instance) -> MilpOptions {
             expel_zero_artificials: false,
             bank_deadline_duals: false,
             recover_unstable_pivot: false,
+            skip_uncertified_retry: false,
             cold_dual_start: false,
             // Take the default for anything not named above, so adding a field
             // to `SimplexOptions` does not break the examples again (#1013).

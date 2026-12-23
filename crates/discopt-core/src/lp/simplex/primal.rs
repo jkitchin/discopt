@@ -97,6 +97,7 @@ fn engine_retry(
     if !(super::linsolve::hfactor_active()
         && matches!(sol.status, LpStatus::Numerical | LpStatus::IterLimit))
         || past_deadline(opts)
+        || uncertified_retry_skipped(&sol, opts)
     {
         return sol;
     }
@@ -121,9 +122,23 @@ fn engine_retry(
 /// factorization-time conditioning gate was falsified as the discriminator
 /// (inverted populations), so the fix is failure-triggered: detect the failure
 /// the solve already reports and re-solve once on the robust path.
-fn dense_retry_wanted(sol: &LpSolve) -> bool {
+fn dense_retry_wanted(sol: &LpSolve, opts: &SimplexOptions) -> bool {
     matches!(sol.status, LpStatus::Numerical | LpStatus::IterLimit)
         && super::linsolve::density_route_retry_available()
+        && !uncertified_retry_skipped(sol, opts)
+}
+
+/// Whether `sol` is a failure the LU-policy re-solves ([`dense_retry`], [`engine_retry`])
+/// must leave alone: a completed phase 1 whose infeasibility the ray could not prove, on
+/// options that ask for it ([`SimplexOptions::skip_uncertified_retry`]).
+fn uncertified_retry_skipped(sol: &LpSolve, opts: &SimplexOptions) -> bool {
+    let skip = opts.skip_uncertified_retry
+        && sol.status == LpStatus::Numerical
+        && UNCERTIFIED_INFEAS.get();
+    if skip {
+        crate::profile::incr(crate::profile::Ctr::LpUncertifiedRetrySkipped);
+    }
+    skip
 }
 
 /// Whether `opts.deadline` has passed. The feral `engine_retry` and the #2236 clean-up
@@ -181,7 +196,7 @@ pub fn solve_lp_scaled(lp: &LpView<'_>, b: &[f64], opts: &SimplexOptions) -> LpS
     BOUNDS_REFUSAL.set(false);
     let sol = with_entry(PrimalEntry::Dense, || {
         let sol = Simplex::new(lp, b, opts).run();
-        if dense_retry_wanted(&sol) {
+        if dense_retry_wanted(&sol, opts) {
             BOUNDS_REFUSAL.set(false);
             return dense_retry(sol, || Simplex::new(lp, b, opts).run());
         }
@@ -238,7 +253,7 @@ pub fn solve_lp_cols(
     let mut sol = with_entry(PrimalEntry::Cols, || sx0.run());
     let mut refused_on_bounds = BOUNDS_REFUSAL.replace(false);
     if let Some(cols2) = retry_cols {
-        if dense_retry_wanted(&sol) {
+        if dense_retry_wanted(&sol, opts) {
             sol = dense_retry(sol, || {
                 Simplex::new_from_cols(cols2, m, n, c, l, u, b, opts).run()
             });
@@ -290,6 +305,9 @@ thread_local! {
     /// `Numerical` because a column sits outside its box (#2236). Cleared and read
     /// by [`solve_lp_cols`] around its own `run`, so a nested solve cannot leak in.
     static BOUNDS_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread's last [`Simplex::run`] ended in a completed phase 1 whose
+    /// ray does not certify (see [`uncertified_retry_skipped`]); cleared by each run.
+    static UNCERTIFIED_INFEAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Re-entry guard for the #2236 clean-up: the warm dual it runs can fall back
     /// to a cold [`solve_lp_cols`], which must not start a clean-up of its own.
     pub(super) static IN_PRIMAL_DUAL_CLEANUP: std::cell::Cell<bool> =
@@ -640,7 +658,7 @@ pub fn solve_lp_cols_warm(
     let mut sol = sol;
     let mut refused = BOUNDS_REFUSAL.replace(false);
     if let Some(cols2) = retry_cols {
-        if dense_retry_wanted(&sol) {
+        if dense_retry_wanted(&sol, opts) {
             // Cold, never warm from `start`-derived state: after a numerical
             // failure the warm trajectory is exactly what is in doubt.
             sol = dense_retry(sol, || {
@@ -2715,6 +2733,7 @@ impl<'a> Simplex<'a> {
     }
 
     fn run(mut self) -> LpSolve {
+        UNCERTIFIED_INFEAS.set(false);
         let m = self.m;
         // --- initialize: all real vars nonbasic at a finite bound (or 0 if free)
         for j in 0..self.n {
@@ -2894,6 +2913,7 @@ impl<'a> Simplex<'a> {
                 // #956 follow-through: infeasible-looking but UNCERTIFIED. This is
                 // the bucket the spatial trees cannot act on.
                 crate::profile::incr(crate::profile::Ctr::LpInfeasUncertified);
+                UNCERTIFIED_INFEAS.set(true);
                 return self.assemble(LpStatus::Numerical, &art_sign);
             }
             // Artificials cleared — the LP is FEASIBLE and, because the cleanup used
@@ -3446,6 +3466,7 @@ impl<'a> Simplex<'a> {
     /// phase 1 is left entirely to the cold fallback, so the result is always the
     /// true LP optimum (or the cold path's verdict).
     fn run_warm(mut self, start: &Basis) -> Result<LpSolve, SparseCols> {
+        UNCERTIFIED_INFEAS.set(false);
         if !self.install_warm(start) {
             return Err(self.cols);
         }
@@ -4899,6 +4920,61 @@ mod tests {
             ray: Vec::new(),
             obj_bound_exit: false,
         }
+    }
+
+    /// #2720: an LP that is empty by a hair more than the phase-1 residual test but inside
+    /// the certificate's margin ends `Numerical`, and is not solved again under the other
+    /// LU policies: they cannot change what the ray proves. Control: with the re-solves
+    /// back on, the same LP is solved again and ends the same.
+    #[test]
+    fn an_uncertifiable_infeasibility_is_not_re_solved_2720() {
+        use super::{solve_lp_cols, LpStatus, SimplexOptions};
+        use crate::profile::{counter, Ctr};
+        let _guard = crate::profile::test_guard();
+        let mut checked = 0usize;
+        for k in 6..30usize {
+            // Free x1..x(k-1) with x(i+1) = 2 x(i), x0 = 1 and xk <= 2^k - 1: empty by 1
+            // at the end of the chain, by 2^-k at its start.
+            let (m, n) = (k, k + 1);
+            let mut a = vec![0.0; m * n];
+            for i in 0..m {
+                a[i * n + i] = -2.0;
+                a[i * n + i + 1] = 1.0;
+            }
+            let (mut l, mut u) = (vec![-super::INF; n], vec![super::INF; n]);
+            (l[0], u[0]) = (1.0, 1.0);
+            (l[k], u[k]) = (0.0, 2f64.powi(k as i32) - 1.0);
+            let (c, b) = (vec![0.0; n], vec![0.0; m]);
+            let run = |retry: bool| {
+                let sp = super::SparseCols::from_dense(&a, m, n);
+                let o = SimplexOptions {
+                    skip_uncertified_retry: !retry,
+                    ..SimplexOptions::default()
+                };
+                crate::profile::set_enabled(true);
+                crate::profile::reset();
+                let r = solve_lp_cols(sp, m, n, &c, &l, &u, &b, &o);
+                let n = |c| counter(c);
+                let out = (
+                    r.status,
+                    n(Ctr::LpInfeasUncertified),
+                    n(Ctr::LpUncertifiedRetrySkipped),
+                );
+                crate::profile::set_enabled(false);
+                out
+            };
+            let (st, uncertified, skipped) = run(false);
+            if uncertified == 0 {
+                continue;
+            }
+            assert_eq!((st, uncertified), (LpStatus::Numerical, 1), "k = {k}");
+            assert!(skipped >= 1);
+            let (st, uncertified, skipped) = run(true);
+            assert_eq!((st, skipped), (LpStatus::Numerical, 0), "k = {k}");
+            assert!(uncertified >= 2, "the control did not re-solve");
+            checked += 1;
+        }
+        assert!(checked > 0, "no uncertifiable LP in the sweep");
     }
 
     /// A failure-triggered re-solve is not started once the LP's deadline has passed:

@@ -149,10 +149,13 @@ def load_sklearn_ensemble(
 ) -> TreeEnsembleDefinition:
     """Convert a trained sklearn **regressor** ensemble to a TreeEnsembleDefinition.
 
-    Supports GradientBoostingRegressor and RandomForestRegressor. Regressors
-    only: classifier ensembles accumulate log-odds and (for gradient boosting)
-    a ``base_score`` that is not the regressor ``init_.constant_``, so embedding
-    them would encode the wrong quantity. Classifiers raise ``TypeError``.
+    Supports GradientBoostingRegressor (sum of trees), RandomForestRegressor and
+    ExtraTreesRegressor (mean of trees). Any other ensemble combines its members
+    differently (AdaBoost takes a weighted median, bagging may give each member a
+    subset of the features) and raises ``TypeError``. Regressors only: classifier
+    ensembles accumulate log-odds and (for gradient boosting) a ``base_score``
+    that is not the regressor ``init_.constant_``, so embedding them would encode
+    the wrong quantity. Classifiers raise ``TypeError``.
 
     Parameters
     ----------
@@ -166,6 +169,11 @@ def load_sklearn_ensemble(
     TreeEnsembleDefinition
     """
     from sklearn.base import is_classifier
+    from sklearn.ensemble import (
+        ExtraTreesRegressor,
+        GradientBoostingRegressor,
+        RandomForestRegressor,
+    )
 
     if is_classifier(model):
         raise TypeError(
@@ -176,23 +184,36 @@ def load_sklearn_ensemble(
     if not hasattr(model, "estimators_"):
         raise TypeError("Expected a fitted sklearn ensemble with estimators_ attribute")
 
+    averages = isinstance(model, (RandomForestRegressor, ExtraTreesRegressor))
+    if not averages and not isinstance(model, GradientBoostingRegressor):
+        raise TypeError(
+            f"{type(model).__name__} is not supported: only GradientBoostingRegressor, "
+            f"RandomForestRegressor and ExtraTreesRegressor combine their trees as a sum "
+            f"or a mean of scalar leaf values."
+        )
+
     n_features = model.n_features_in_
     trees = []
     base_score = 0.0
 
     # GradientBoosting: estimators_ is (n_estimators, n_outputs) array of trees
-    # RandomForest: estimators_ is a flat list of trees
+    # Forests: estimators_ is a flat list of trees
     estimators = model.estimators_
     if hasattr(estimators, "ravel"):
         estimators = estimators.ravel()
 
     learning_rate = getattr(model, "learning_rate", 1.0)
-    if hasattr(model, "init_"):
-        # GradientBoosting has an initial estimator (usually mean)
-        init = model.init_
-        if hasattr(init, "constant_"):
-            c = init.constant_
-            base_score = float(c.ravel()[0]) if hasattr(c, "ravel") else float(c)
+    if not averages and not (isinstance(model.init_, str) and model.init_ == "zero"):
+        # The initial prediction: a constant for every built-in loss. A custom
+        # ``init`` estimator is a function of the inputs, not a base score.
+        constant = getattr(model.init_, "constant_", None)
+        if constant is None:
+            raise ValueError(
+                f"GradientBoostingRegressor(init={type(model.init_).__name__}(...)) starts "
+                f"from a fitted model rather than a constant; only the default init and "
+                f"init='zero' are supported."
+            )
+        base_score = float(np.ravel(constant)[0])
 
     for estimator in estimators:
         dt = _sklearn_tree_to_decision_tree(estimator.tree_, n_features)
@@ -200,9 +221,8 @@ def load_sklearn_ensemble(
             dt.value = dt.value * learning_rate
         trees.append(dt)
 
-    # RandomForest averages; GradientBoosting sums
-    is_rf = type(model).__name__.startswith("RandomForest")
-    if is_rf and len(trees) > 0:
+    # Forests average; GradientBoosting sums
+    if averages:
         for dt in trees:
             dt.value = dt.value / len(trees)
 

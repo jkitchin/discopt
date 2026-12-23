@@ -4,8 +4,8 @@
 //! through the expression DAG to tighten variable bounds.
 
 use crate::expr::{
-    xlogx, BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
-    ObjectiveSense, UnOp, VarType, XLOG_FLOOR,
+    xlogx, BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc,
+    ModelRepr, ObjectiveSense, UnOp, VarType, XLOG_FLOOR,
 };
 use crate::presolve::directed::{
     abs_down, abs_up, add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up,
@@ -787,6 +787,26 @@ impl FwdScratch {
                 1
             }
         };
+    }
+
+    /// Fill `out` with the variables of the last expression propagated through this
+    /// buffer, each once, paired with its interval in `var_bounds`.
+    fn snapshot_row_vars(
+        &self,
+        arena: &ExprArena,
+        var_bounds: &[Interval],
+        out: &mut Vec<(usize, Interval)>,
+    ) {
+        out.clear();
+        for &i in &self.order {
+            if let ExprNode::Variable { index, .. } = arena.get(ExprId(i)) {
+                if let Some(b) = var_bounds.get(*index) {
+                    out.push((*index, *b));
+                }
+            }
+        }
+        out.sort_unstable_by_key(|e| e.0);
+        out.dedup_by_key(|e| e.0);
     }
 }
 
@@ -2941,6 +2961,68 @@ pub(crate) fn snap_integral_interval(iv: Interval) -> Interval {
     )
 }
 
+/// Undo the integer cuts of one row's exact backward pass that the row widened by
+/// [`FEAS_TOL`] does not make too.
+///
+/// Backward propagation reads the exact rhs, and an inverse function can turn a
+/// rounding-size residual into a large bound. On `x**3 + 0.1*y + 0.3*z >= 0.4` the
+/// point `x = 0, y = z = 1` misses the row by 5.6e-17 (the double nearest 0.4 is a
+/// hair above `0.1 + 0.3`), the cube root of that is 3.8e-6, past
+/// [`INTEGRALITY_SNAP_TOL`], and the snap turned it into `x >= 1`: a certified
+/// optimum of 1 for `min x`, although `x = 0` is feasible well within the
+/// solver's tolerance. Widening the snap tolerance cannot fix that, because the
+/// amplification has no bound (`x**k`, `tanh` near 1). The rows are where the
+/// tolerance is defined, so the cut is re-derived there, as
+/// [`fbbt_sweeps_confirmed`] does for an infeasibility verdict (#2538).
+///
+/// `row_box` holds the row's variables with their intervals before the pass. A cut
+/// that the widened row confirms keeps the exact pass's interval, so a model whose
+/// integer cuts are all confirmed propagates exactly as before. The second pass runs
+/// only when rounding would exclude an integer the variable still had.
+pub(crate) fn drop_unconfirmed_integer_cuts(
+    model: &ModelRepr,
+    row: &ConstraintRepr,
+    row_box: &[(usize, Interval)],
+    bounds: &mut [Interval],
+    scratch: &mut FwdScratch,
+    counts: &[Option<usize>],
+) {
+    let excludes = |v: usize, prev: &Interval, cur: &Interval| {
+        if model.variables[v].var_type == VarType::Continuous {
+            return false;
+        }
+        let (p, c) = (snap_integral_interval(*prev), snap_integral_interval(*cur));
+        c.lo > p.lo || c.hi < p.hi
+    };
+    if !row_box
+        .iter()
+        .any(|(v, prev)| excludes(*v, prev, &bounds[*v]))
+    {
+        return;
+    }
+    let exact: Vec<Interval> = row_box.iter().map(|&(v, _)| bounds[v]).collect();
+    for &(v, prev) in row_box {
+        bounds[v] = prev;
+    }
+    let nb = forward_propagate_counted(&model.arena, row.body, bounds, scratch, counts);
+    let target = row_output_bound(row.sense, row.rhs, FEAS_TOL);
+    backward_propagate_counted(&model.arena, row.body, target, nb, bounds, counts);
+    for (&(v, prev), cut) in row_box.iter().zip(exact) {
+        let relaxed = bounds[v];
+        bounds[v] = cut;
+        if !excludes(v, &prev, &cut) {
+            continue;
+        }
+        let (r, c) = (snap_integral_interval(relaxed), snap_integral_interval(cut));
+        if r.lo < c.lo {
+            bounds[v].lo = relaxed.lo.min(cut.lo);
+        }
+        if r.hi > c.hi {
+            bounds[v].hi = relaxed.hi.max(cut.hi);
+        }
+    }
+}
+
 /// Snap derived bounds to integrality for every integer and binary variable.
 ///
 /// This is what makes FBBT *indicator-aware*. A big-M guard
@@ -3290,6 +3372,13 @@ fn fbbt_sweeps(
     let mut var_bounds = seed;
     // One buffer for the whole call, not one per constraint per sweep.
     let mut scratch = FwdScratch::new();
+    // Rows already widened by `relax` need no second look at their integer cuts.
+    let check_integers = relax == 0.0
+        && model
+            .variables
+            .iter()
+            .any(|v| v.var_type != VarType::Continuous);
+    let mut row_box: Vec<(usize, Interval)> = Vec::new();
     // #1979: the bodies (and objective) holding a function with a domain.
     let domain_roots: Vec<ExprId> = if sign_domain_for_walk() {
         model
@@ -3319,13 +3408,11 @@ fn fbbt_sweeps(
                     return (var_bounds, SweepEnd::Deadline);
                 }
             }
-            let node_bounds = forward_propagate_counted(
-                &model.arena,
-                constr.body,
-                &var_bounds,
-                &mut scratch,
-                counts,
-            );
+            forward_propagate_counted(&model.arena, constr.body, &var_bounds, &mut scratch, counts);
+            if check_integers {
+                scratch.snapshot_row_vars(&model.arena, &var_bounds, &mut row_box);
+            }
+            let node_bounds: &[Interval] = &scratch.bounds;
 
             // Check feasibility: if the forward bound is incompatible with the
             // constraint beyond the feasibility tolerance, the box is empty.
@@ -3354,6 +3441,16 @@ fn fbbt_sweeps(
                 &mut var_bounds,
                 counts,
             );
+            if check_integers {
+                drop_unconfirmed_integer_cuts(
+                    model,
+                    constr,
+                    &row_box,
+                    &mut var_bounds,
+                    &mut scratch,
+                    counts,
+                );
+            }
         }
 
         // Propagate the objective cutoff constraint.
@@ -4751,6 +4848,75 @@ mod tests {
             }
         }
         assert!(checked >= 10, "comparisons executed: {checked}");
+    }
+
+    /// `x**3 + 0.1*y + 0.3*z >= 0.4`, x integer in [0, 5], y and z binary.
+    fn make_tight_decimal_model(rhs: f64) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let mut vars = Vec::new();
+        for (i, (n, t, ub)) in [
+            ("x", VarType::Integer, 5.0),
+            ("y", VarType::Binary, 1.0),
+            ("z", VarType::Binary, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            arena.add(ExprNode::Variable {
+                name: n.into(),
+                index: i,
+                size: 1,
+                shape: vec![],
+            });
+            vars.push(VarInfo {
+                name: n.into(),
+                var_type: t,
+                offset: i,
+                size: 1,
+                shape: vec![],
+                lb: vec![0.0],
+                ub: vec![ub],
+            });
+        }
+        let three = arena.add(ExprNode::Constant(3.0));
+        let (a, b) = (
+            arena.add(ExprNode::Constant(0.1)),
+            arena.add(ExprNode::Constant(0.3)),
+        );
+        let mut bin = |op, left, right| arena.add(ExprNode::BinaryOp { op, left, right });
+        let cube = bin(BinOp::Pow, ExprId(0), three);
+        let ay = bin(BinOp::Mul, a, ExprId(1));
+        let bz = bin(BinOp::Mul, b, ExprId(2));
+        let s = bin(BinOp::Add, cube, ay);
+        let body = bin(BinOp::Add, s, bz);
+        ModelRepr {
+            arena,
+            objective: ExprId(0),
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense: ConstraintSense::Ge,
+                rhs,
+                name: None,
+            }],
+            variables: vars,
+            n_vars: 3,
+        }
+    }
+
+    /// A rounding-size residual must not become an integer cut through the cube
+    /// root, in the sweep engine or the watch-list one; a real gap still must.
+    #[test]
+    fn integer_cut_needs_the_widened_row_to_agree() {
+        use crate::presolve::fbbt_fp::{fbbt_fixed_point, FbbtFpOptions};
+        for (rhs, want) in [(0.4, 0.0), (0.4 + 5e-7, 0.0), (0.5, 1.0), (1.5, 2.0)] {
+            let m = make_tight_decimal_model(rhs);
+            assert_eq!(fbbt(&m, 20, 1e-9)[0].lo, want, "sweep, rhs={rhs}");
+            let mut b: Vec<Interval> = m.variables.iter().map(seed_block_interval).collect();
+            let stats = fbbt_fixed_point(&m, &mut b, FbbtFpOptions::default());
+            assert!(!stats.infeasible);
+            assert_eq!(b[0].lo, want, "fixed point, rhs={rhs}");
+        }
     }
 
     /// #2538: a row tight at a box corner and feasible only within the 1e-6

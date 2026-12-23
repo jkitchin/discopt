@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import contextlib
 import math
+import queue
+import threading
 import time
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
 
@@ -41,6 +43,46 @@ OTHER = "other"
 
 #: The sentinel the IIS arrays use for "no bound" (``discopt._iis_milp._INF``).
 _INF = 1e20
+
+
+#: Point reuse (``RustBackend._complete``): how many recent points are kept, how many
+#: completion LPs one attempt may solve, and how many times the cost of an attempt a
+#: feasible probe's search must take for an attempt to be worth it (an attempt also runs,
+#: for nothing, on the infeasible probes). The count bounds an attempt; its only clock is
+#: the probe's own limit.
+_REUSE_POINTS = 6
+_REUSE_LPS = 2
+_REUSE_WORTH = 5.0
+
+
+#: How near an integer an entry must be for :meth:`RustBackend._snap` to round it.
+_SNAP_TOL = 1e-6
+
+
+def _rust_reuse_enabled() -> bool:
+    """``DISCOPT_IIS_RUST_REUSE`` (#2720): try the last probes' points on a new probe
+    before searching for one (:meth:`RustBackend._complete`). Default ON; ``=0`` opts
+    out. A reused point is held to the check every probe point gets, so this changes how
+    a feasible probe is decided, never what may be claimed infeasible."""
+    import os
+
+    v = os.environ.get("DISCOPT_IIS_RUST_REUSE", "1").strip()
+    if v not in ("0", "1"):
+        raise ValueError(f"DISCOPT_IIS_RUST_REUSE must be 0 or 1, got {v!r}")
+    return v == "1"
+
+
+def _rust_proof_only_enabled() -> bool:
+    """``DISCOPT_IIS_RUST_PROOF_ONLY`` (#2720): a confirmation that wants only a proof of
+    infeasibility stops when the search can no longer give one
+    (:attr:`RustBackend.proof_only`). Default ON; ``=0`` searches to the budget. Sound
+    either way: a stopped search is undecided, never infeasible."""
+    import os
+
+    v = os.environ.get("DISCOPT_IIS_RUST_PROOF_ONLY", "1").strip()
+    if v not in ("0", "1"):
+        raise ValueError(f"DISCOPT_IIS_RUST_PROOF_ONLY must be 0 or 1, got {v!r}")
+    return v == "1"
 
 
 def _rust_compact_enabled() -> bool:
@@ -110,6 +152,77 @@ def pin_highs_threads(n: int) -> bool:
     return True
 
 
+class _CutWorker:
+    """Runs Rust solves on a second thread, so a portfolio member can be cut while one
+    is in flight (#2720).
+
+    A Rust solve releases the GIL but not the thread it was called on, and Python runs
+    signal handlers only on the main thread, between bytecodes: a member told to stop
+    (SIGUSR1) used to finish its solve first, up to the parent's
+    30 s collection wait, after which it was killed and its answer lost. HiGHS polls a
+    Python guard during the solve. Here the main thread waits on a queue instead, which
+    signals do interrupt; a cut abandons the solve in flight. Its thread keeps running,
+    so a cut process must do no further solve on that model and end with
+    ``os._exit`` (:func:`discopt._iis_milp._portfolio_child`).
+    """
+
+    def __init__(self) -> None:
+        self.cut = False
+        # SimpleQueue: its ``put`` is reentrant, so the signal handler may call it
+        # while the main thread is inside ``get`` (an Event's lock could deadlock).
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self._replies: queue.SimpleQueue = queue.SimpleQueue()
+        threading.Thread(target=self._loop, name="iis-solve", daemon=True).start()
+
+    def _loop(self) -> None:
+        while True:
+            fn = self._jobs.get()
+            try:
+                out = ("ok", fn())
+            except BaseException as e:  # re-raised on the main thread
+                out = ("error", e)
+            self._replies.put(out)
+
+    def stop(self) -> None:
+        """Cut now. Called from the signal handler."""
+        self.cut = True
+        self._replies.put(("cut", None))
+
+    def call(self, fn: Callable[[], Any], on_cut: Any) -> Any:
+        if self.cut:
+            return on_cut
+        self._jobs.put(fn)
+        kind, value = self._replies.get()
+        if kind == "cut":
+            return on_cut
+        if kind == "error":
+            raise value
+        return value
+
+
+#: Set in a portfolio member that can be cut (:func:`arm_cut`); ``None`` elsewhere,
+#: where a solve runs on the calling thread as always.
+_cut_worker: Optional[_CutWorker] = None
+
+
+def arm_cut() -> Callable[[], None]:
+    """Make this process's Rust IIS solves interruptible; returns the function that
+    cuts them, safe to call from a signal handler."""
+    global _cut_worker
+    _cut_worker = _CutWorker()
+    return _cut_worker.stop
+
+
+def was_cut() -> bool:
+    """Whether this process was told to stop (a solve may still be in flight)."""
+    return _cut_worker is not None and _cut_worker.cut
+
+
+def interruptible(fn: Callable[[], Any], on_cut: Any) -> Any:
+    """``fn()``, or ``on_cut`` (a non-proof answer) if this process is cut meanwhile."""
+    return fn() if _cut_worker is None else _cut_worker.call(fn, on_cut)
+
+
 def make_backend(engine: str, A: Any, row_lo, row_hi, col_lb, col_ub, is_int) -> Any:
     """The backend ``engine`` names, holding the model ``row_lo <= A x <= row_hi``,
     ``col_lb <= x <= col_ub``, ``x_j`` integer where ``is_int``."""
@@ -124,6 +237,8 @@ class HighsBackend:
     """One ``Highs`` object (the engine's pre-P3.2 code, unchanged in behaviour)."""
 
     name = "highs"
+    #: As :attr:`RustBackend.proof_only`; HiGHS ignores it.
+    proof_only = False
 
     def __init__(self, A, row_lo, row_hi, col_lb, col_ub, is_int) -> None:
         from discopt._optional_highs import require_highspy
@@ -290,6 +405,10 @@ class RustBackend:
     """
 
     name = "rust"
+    #: The caller wants a proof of infeasibility or nothing (#2720): a presolve-off
+    #: search stops once a node it could not decide has ruled that proof out.
+    #: ``DISCOPT_IIS_RUST_PROOF_ONLY=0`` ignores it.
+    proof_only = False
 
     def __init__(self, A, row_lo, row_hi, col_lb, col_ub, is_int) -> None:
         from discopt.solvers.milp_handle import MilpHandle
@@ -314,6 +433,14 @@ class RustBackend:
         self._xc_key: Any = None
         self._xc: Any = None
         self._xc_map: Any = None
+        self._reuse_on = _rust_reuse_enabled()
+        self._proof_only_on = _rust_proof_only_enabled()
+        self._points: list[np.ndarray] = []
+        # Running costs: a feasible probe's search, and a reuse attempt.
+        self._feas_s = 0.0
+        self._try_s = 0.01
+        self.n_reuse_tries = 0
+        self.n_reuse_hits = 0
 
     def configure(self, rlo, rhi, lb, ub, integ) -> None:
         self._cfg = [
@@ -323,14 +450,19 @@ class RustBackend:
             np.asarray(ub, float).copy(),
             np.asarray(integ, dtype=bool).copy(),
         ]
-        self.handle.configure(*self._cfg)
+        self._load()
 
     def set_cols(self, idx: np.ndarray, lo, hi, integer: bool) -> None:
         idx = np.asarray(idx, dtype=np.int64)
         self._cfg[2][idx] = lo
         self._cfg[3][idx] = hi
         self._cfg[4][idx] = integer
-        self.handle.configure(*self._cfg)
+        self._load()
+
+    def _load(self) -> None:
+        # An abandoned solve still borrows the handle; a cut process solves no more.
+        if not was_cut():
+            self.handle.configure(*self._cfg)
 
     def _compact(self) -> Any:
         """The probe's own model, or ``None`` when it is the whole one (#2225).
@@ -388,6 +520,102 @@ class RustBackend:
         return self._xc
 
     def run(self, presolve: str, stop: float, max_nodes: Optional[int] = None) -> str:
+        return str(interruptible(lambda: self._run(presolve, stop, max_nodes), INTERRUPTED))
+
+    def _run(self, presolve: str, stop: float, max_nodes: Optional[int]) -> str:
+        if not (self._reuse_on and presolve != "off" and self._cfg[4].any()):
+            return self._search(presolve, stop, max_nodes)
+        t0 = time.perf_counter()
+        if self._points and self._feas_s > _REUSE_WORTH * self._try_s:
+            self.n_reuse_tries += 1
+            y = self._complete(self._points, stop)
+            t1 = time.perf_counter()
+            self._try_s += 0.2 * (t1 - t0 - self._try_s)
+            t0 = t1
+            if y is not None:
+                self.n_reuse_hits += 1
+                self._last, self._ladder_x = None, y
+                self._remember(y)
+                return OPTIMAL
+        status = self._search(presolve, stop, max_nodes)
+        if status == OPTIMAL:
+            took = time.perf_counter() - t0
+            self._feas_s += (0.2 if self._points else 1.0) * (took - self._feas_s)
+            self._remember(self.point())
+        return status
+
+    def _remember(self, x: np.ndarray) -> None:
+        self._points.append(x)
+        del self._points[:-_REUSE_POINTS]
+
+    def _complete(self, points: list[np.ndarray], stop: float) -> Optional[np.ndarray]:
+        """A point of the configured set near one of ``points`` (the last one first), or
+        ``None``.
+
+        A deletion filter's consecutive sets differ by a few elements, so a point of one
+        is close to a point of the next. Each point's integer columns are kept at their
+        rounded values. A row the continuous columns cannot meet at those values, by its
+        activity range, rejects the point; what is left is an LP in the continuous
+        columns alone. The result is returned only when
+        it meets every row and bound of the set to the MIP tolerance with exact integers,
+        the test ``_Engine._witness`` applies to any point, so a miss decides nothing."""
+        from discopt.solvers.milp_handle import MilpHandle
+
+        rlo, rhi, lb, ub, integ = self._cfg
+        if self._Acsr is None:
+            self._Acsr = self._A.tocsr()
+        tol = self.mip_tol()
+        rows = np.flatnonzero((rlo > -_INF) | (rhi < _INF))
+        A = self._Acsr[rows]
+        lo, hi = rlo[rows], rhi[rows]
+        cont = np.flatnonzero(~integ)
+        lbc = np.where(lb[cont] <= -_INF, -np.inf, lb[cont])
+        ubc = np.where(ub[cont] >= _INF, np.inf, ub[cont])
+        Ac = A.tocsc()[:, cont]
+        pos, neg = Ac.maximum(0), Ac.minimum(0)
+        fl, fu = np.isfinite(lbc), np.isfinite(ubc)
+        l0, u0 = np.where(fl, lbc, 0.0), np.where(fu, ubc, 0.0)
+        open_lo = pos @ (~fl).astype(float) - neg @ (~fu).astype(float) > 0
+        open_hi = pos @ (~fu).astype(float) - neg @ (~fl).astype(float) > 0
+        # The integer part of each row must lie in [need_lo, need_hi].
+        need_lo = np.where(open_hi, -np.inf, lo - (pos @ u0 + neg @ l0)) - tol
+        need_hi = np.where(open_lo, np.inf, hi - (pos @ l0 + neg @ u0)) + tol
+        lps = 0
+        for x0 in reversed(points):
+            y = np.where(integ, np.round(x0), np.clip(x0, lb, ub))
+            if ((y < lb) | (y > ub))[integ].any():
+                continue
+            act = A @ y
+            if ((act >= lo - tol) & (act <= hi + tol)).all():
+                return np.asarray(y, float)
+            base = act - Ac @ y[cont]
+            if ((base < need_lo) | (base > need_hi)).any() or lps >= _REUSE_LPS:
+                continue
+            if cont.size:
+                has = np.diff(Ac.tocsr().indptr) > 0
+                left = stop - time.perf_counter()
+                if left <= 0:
+                    return None
+                lps += 1
+                h = MilpHandle(
+                    np.zeros(cont.size),
+                    Ac.tocsr()[has].tocsc(),
+                    (lo - base)[has],
+                    (hi - base)[has],
+                    lbc,
+                    ubc,
+                    np.zeros(cont.size, dtype=bool),
+                )
+                r = h.solve(time_limit=left, presolve=True, presolve_infeasible_claim=True)
+                if r.status not in ("optimal", "feasible") or r.x is None:
+                    continue
+                y[cont] = np.clip(np.asarray(r.x, float), lbc, ubc)
+            act = A @ y
+            if ((act >= lo - tol) & (act <= hi + tol)).all():
+                return np.asarray(y, float)
+        return None
+
+    def _search(self, presolve: str, stop: float, max_nodes: Optional[int]) -> str:
         on = presolve != "off"
         xc = self._compact() if self._compact_on else None
         left = max(stop - time.perf_counter(), 1e-3)
@@ -398,6 +626,8 @@ class RustBackend:
         }
         if max_nodes is not None:
             kw["max_nodes"] = int(max_nodes)
+        if self.proof_only and not on and self._proof_only_on:
+            kw["stop_when_unprovable"] = True
         if xc is None:
             r = self.handle.solve(**kw)
             self._xc_map = None
@@ -445,7 +675,7 @@ class RustBackend:
         return OTHER
 
     def presolve_only(self, stop: float) -> bool:
-        return self.handle.presolve_only()
+        return bool(interruptible(self.handle.presolve_only, False))
 
     def point(self) -> np.ndarray:
         if self._ladder_x is not None:
@@ -455,8 +685,31 @@ class RustBackend:
             keep, val = self._xc_map
             full = val.copy()
             full[keep] = x
-            return np.asarray(full, dtype=np.float64)
-        return x
+            x = np.asarray(full, dtype=np.float64)
+        return self._snap(x)
+
+    def _snap(self, x: np.ndarray) -> np.ndarray:
+        """``x`` with its nearly integral entries made integral, when no row or bound of
+        the set is violated by more than before; else ``x`` (#2720).
+
+        The simplex meets a bound to its tolerance, so a vertex on integral data comes
+        back about 5e-10 off. The block swaps carry a certificate to another block's
+        element only through a check at 1e-9 (``BlockMaster.verify``), which such a point
+        fails by the sum over a row: on MIPcc27 ``hole9`` 64 of 360 carries passed
+        against 344 with HiGHS's points, and each refusal is one more probe."""
+        r = np.round(x)
+        y = np.where(np.abs(x - r) <= _SNAP_TOL, r, x)
+        if np.array_equal(x, y):
+            return x
+        rlo, rhi, lb, ub, _ = self._cfg
+
+        def violation(v: np.ndarray) -> float:
+            act = np.asarray(self._A @ v)
+            return max(
+                float(np.max(part, initial=0.0)) for part in (rlo - act, act - rhi, lb - v, v - ub)
+            )
+
+        return y if violation(y) <= violation(x) else x
 
     def last_nodes(self) -> int:
         return 0 if self._last is None else int(self._last.nodes)

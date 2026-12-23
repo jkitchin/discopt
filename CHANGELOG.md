@@ -29,6 +29,32 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`TreeFormulation(scaling=...)` applies the scaling.** It was accepted and ignored, so the
+  solve certified the optimum of the unscaled ensemble. It now means what it does for a network.
+- **The ONNX reader refuses two graphs it used to misread:** a `Gemm` whose bias is a computed
+  tensor (the bias was dropped) and a graph whose output is not the end of the path (the later
+  layers were included). It also reads biases that ONNX broadcasts, such as a scalar.
+- **The sklearn reader averages `ExtraTreesRegressor`,** whose trees it used to add up. AdaBoost,
+  bagging and other ensembles that are neither a sum nor a mean of trees, and gradient boosting
+  with a custom `init` model, are refused instead of loading as a different function.
+- **Boolean arrays index and iterate like arrays.** `m.boolean("y", shape=(1,))` can be indexed, so
+  a loop over `n` options works for `n = 1`, and a 2-D array iterates by row instead of raising
+  `IndexError`. `len` of a 2-D array is its number of rows.
+- **`time_limit` holds when HiGHS stops responding in a MILP cross-check (#2819).** The second,
+  presolve-free HiGHS solve that confirms a pure-MILP certificate could loop at the root node and
+  ignore its limit, so `Model.solve(time_limit=20)` never returned. It is now abandoned 5 s (or
+  10% of its run time, if longer) after its stop falls due. The solution is returned uncertified.
+  The abandoned thread can keep a core busy until the process exits.
+- **Rounding in a row no longer cuts off an integer.** `min x` subject to
+  `x**3 + 0.1*y + 0.3*z >= 0.4` over integer `x` and binary `y`, `z` certified 1 instead of 0:
+  `0.1 + 0.3` is 6e-17 below `0.4` in floating point, and bound tightening took the cube root of
+  that before rounding `x` up. An integer cut is now kept only if the row widened by the 1e-6
+  feasibility tolerance makes it too.
+- **`FDBuilder(method="forward")` is explicit Euler with algebraic variables too.** The algebraic
+  equations were written at the end of each interval while the ODE used them at the start, so
+  `s' = a, a = -s` gave the implicit Euler solution.
+- **`MOLBuilder` accepts a grid of one interior point.** `SpatialSet(..., npts=1)` raised
+  `ValueError`.
 - **No certificate at a pole that an outer function makes finite.** `exp(log(x))`,
   `tanh(1/x)` and `x / (1/x)` evaluate to an ordinary number at `x = 0`, because
   `exp(-inf)` and `1/inf` are 0. `min exp(log(x))` over integer `x` in `[0, 3]` certified 0
