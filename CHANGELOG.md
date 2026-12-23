@@ -41,13 +41,15 @@ The release procedure that produces these entries is documented in
 
 - **`incumbent_callback` rejects a point on any false value.** Only Python's own `False` did, so
   a callback returning a numpy comparison (`numpy.False_`) accepted every point and `solve()`
-  certified a wrong optimum. `None` still accepts.
+  certified a wrong optimum. `None` still accepts. A callback that returned `0` to accept a
+  point must now return `True` or `None`.
 - **Repeated terms in a `CutResult` add up.** The last one replaced the others, so a valid lazy
   constraint could cut off the optimum.
 - **Callbacks get the model you wrote.** When `solve()` rewrote the model (integer products,
   disjunctions, SOS sets), `ctx.x_relaxation`, the node box, `model` and the incumbent were those
   of the rewritten one, with extra columns; a check over the whole vector could then accept a
-  point it meant to cut off. All are now the declared model's, as copies the callback may change.
+  point it meant to cut off. All are now the declared model's, as copies the callback may change;
+  the `solution` given to `incumbent_callback` no longer has internal variables such as `_ipx_e0`.
 - **A model no longer shares the arrays and lists it was given.** Reusing one array for several
   parameters or indices, or changing a list passed to `sos1`, `sos2` or `either_or`, silently
   changed the model.

@@ -2434,10 +2434,13 @@ def _integer_index_out_of_range(base_shape: tuple[int, ...], idx):
 
 def _own_index(index):
     """``index`` with its arrays and lists copied, so the caller may reuse them."""
+    if isinstance(index, tuple):
+        for i in index:  # a plain loop: this runs for every ``x[i, j]``
+            if type(i) is not int and isinstance(i, (np.ndarray, list)):
+                return tuple(_own_index(i) for i in index)
+        return index
     if isinstance(index, (np.ndarray, list)):
         return index.copy()
-    if isinstance(index, tuple) and any(isinstance(i, (np.ndarray, list)) for i in index):
-        return tuple(_own_index(i) for i in index)
     return index
 
 
