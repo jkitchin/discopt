@@ -3678,7 +3678,12 @@ def _run_abandonable(h: Any, stop: _CrossStop, limit: Optional[float]) -> tuple[
 
     t0 = time.perf_counter()
     due: Optional[float] = None  # when the stop fell due
-    threading.Thread(target=_run, name="discopt-highs-run", daemon=True).start()
+    try:
+        threading.Thread(target=_run, name="discopt-highs-run", daemon=True).start()
+    except RuntimeError:
+        # No OS threads (Pyodide: "can't start new thread"): run it here, held to its own
+        # limit only, as every run was before the wait could be bounded.
+        return True, run_checked(h)
     try:
         while not finished.wait(0.05):
             now = time.perf_counter()
@@ -3753,7 +3758,13 @@ def _certified_milp(sf: StdForm, kw: dict[str, Any]) -> HighsOutcome:
             box["err"] = err
 
     th = threading.Thread(target=_run_cross, name="discopt-highs-cross", daemon=True)
-    th.start()
+    try:
+        th.start()
+    except RuntimeError:  # no OS threads (Pyodide): the cross-solve follows the primary
+        out = _solve_milp_scaled(sf, **kw)
+        if out.gap_certified and out.status in ("optimal", "infeasible"):
+            return _cross_check_presolve(sf, out, kw)
+        return out
     try:
         out = _solve_milp_scaled(sf, **kw)
     except BaseException:

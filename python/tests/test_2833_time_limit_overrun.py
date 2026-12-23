@@ -260,3 +260,20 @@ def test_progress_does_not_leak_into_a_second_run():
     stop.dual_bound, stop.nodes, stop.point = 1.0, 5, np.zeros(3)
     stop.attach(highspy.Highs(), highspy)
     assert (stop.dual_bound, stop.nodes, stop.point) == (None, 0, None)
+
+
+@pytest.mark.requires_highs
+def test_the_highs_route_solves_without_threads(monkeypatch):
+    """Pyodide cannot start one. The model needs the cross-solve, which wants its own."""
+
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "highs")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "1")
+    m, best = _knapsack_std()
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    r = m.solve(time_limit=60.0)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(best)
+    assert r.solver_stats["milp/presolve_cross_check_ran"] == 1.0
