@@ -44,6 +44,22 @@ The release procedure that produces these entries is documented in
   still running 60 s past a 30 s limit before, now returns in 31 s. Also fixed: declaring new
   variables on a model after a solve could make later solves look a variable up at the wrong
   position.
+- **`incumbent_callback` rejects a point on any false value.** Only Python's own `False` did, so
+  a callback returning a numpy comparison (`numpy.False_`) accepted every point and `solve()`
+  certified a wrong optimum. `None` still accepts. A callback that returned `0` to accept a
+  point must now return `True` or `None`.
+- **Repeated terms in a `CutResult` add up.** The last one replaced the others, so a valid lazy
+  constraint could cut off the optimum.
+- **Callbacks get the model you wrote.** When `solve()` rewrote the model (integer products,
+  disjunctions, SOS sets), `ctx.x_relaxation`, the node box, `model` and the incumbent were those
+  of the rewritten one, with extra columns; a check over the whole vector could then accept a
+  point it meant to cut off. All are now the declared model's, as copies the callback may change;
+  the `solution` given to `incumbent_callback` no longer has internal variables such as `_ipx_e0`.
+- **A model no longer shares the arrays and lists it was given.** Reusing one array for several
+  parameters or indices, or changing a list passed to `sos1`, `sos2` or `either_or`, silently
+  changed the model.
+- **`dm.external` functions may modify their input,** which ended the solve in `error`, and
+  `no_good_cut` takes numpy booleans.
 - **`decomposition="dantzig_wolfe"` accepts models written with arrays.** It refused any
   nonlinear row or objective term with an array operation in it, such as `dm.sum(x**2)`,
   `y @ y` or `dm.norm(y)`. It also took some linear pieces for nonlinear and refused them
@@ -502,6 +518,12 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Less time spent on primal heuristics that find nothing new (#2827).** The multistart on
+  continuous models stops once its starts have probably seen every local optimum, and the
+  local NLP inside the native tree is called less often while it finds nothing. Same node
+  counts and optima on the issue's instances, in 16% less time.
+  `DISCOPT_MULTISTART_EXHAUSTED_STOP=0` and `DISCOPT_NATIVE_HOOK_YIELD=0` restore the old
+  behaviour.
 - **The Rust MILP engine picks its tableau cuts as HiGHS does (#2814).** When an LP has more
   fractional basic variables than the separator may try, it now ranks them by the simplex's
   steepest-edge weights instead of taking a random sample. On 20 MILPs in 4 orderings (30 s,

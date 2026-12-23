@@ -2432,11 +2432,25 @@ def _integer_index_out_of_range(base_shape: tuple[int, ...], idx):
     return None
 
 
+def _own_index(index):
+    """``index`` with its arrays and lists copied, so the caller may reuse them."""
+    if isinstance(index, tuple):
+        for i in index:  # a plain loop: this runs for every ``x[i, j]``
+            if type(i) is not int and isinstance(i, (np.ndarray, list)):
+                return tuple(_own_index(i) for i in index)
+        return index
+    if isinstance(index, (np.ndarray, list)):
+        return index.copy()
+    return index
+
+
 class IndexExpression(Expression):
     """Result of indexing into an array variable: x[i] or x[0, 1]."""
 
     def __init__(self, base: Expression, index, *, shape_hint=_UNSET_SHAPE):
         self.base = base
+        if type(index) is not int:
+            index = _own_index(index)
         self.index = index
         # `shape_hint` is the construction fast path (#1215 candidate 4): a
         # caller that has already established the result shape passes it here
@@ -5256,7 +5270,8 @@ class Parameter(Expression):
         parameter, so silently accepting a new shape would leave those
         inconsistent with the model. Re-declare the parameter instead.
         """
-        arr = np.asarray(new_value, dtype=np.float64)
+        # A copy: a caller that reuses its array must not change the parameter.
+        arr = np.array(new_value, dtype=np.float64)
         if hasattr(self, "_value") and arr.shape != self._value.shape:
             raise ValueError(
                 f"Parameter {self.name!r} was declared with shape {self._value.shape}; "
@@ -10260,7 +10275,7 @@ class Model:
         _refuse_empty_disjunction(disjuncts, "either_or", name)
         _reject_unnormalized_rhs_in(disjuncts, where=f"either_or {name or '<anon>'!r}")  # #1858
         dc = _DisjunctiveConstraint(
-            disjuncts=disjuncts,
+            disjuncts=[list(d) if isinstance(d, list) else d for d in disjuncts],
             name=name,
             semantics=_coerce_disjunction_semantics(semantics),
             _model=self,
@@ -10690,7 +10705,7 @@ class Model:
         name : str, optional
             Constraint name.
         """
-        self._constraints.append(_SOSConstraint(1, variables, name))
+        self._constraints.append(_SOSConstraint(1, list(variables), name))
 
     def sos2(self, variables: list[Variable], name: Optional[str] = None):
         """
@@ -10703,7 +10718,7 @@ class Model:
         name : str, optional
             Constraint name.
         """
-        self._constraints.append(_SOSConstraint(2, variables, name))
+        self._constraints.append(_SOSConstraint(2, list(variables), name))
 
     # ── Piecewise-linear functions ──
 
@@ -10907,7 +10922,7 @@ class Model:
         _refuse_empty_disjunction(disjuncts, "disjunction", name)
         _reject_unnormalized_rhs_in(disjuncts, where=f"disjunction {name or '<anon>'!r}")  # #1858
         dc = _DisjunctiveConstraint(
-            disjuncts=disjuncts,
+            disjuncts=[list(d) if isinstance(d, list) else d for d in disjuncts],
             name=name,
             semantics=_coerce_disjunction_semantics(semantics),
             big_m=_normalize_big_m(big_m, disjuncts, name),
@@ -11715,6 +11730,17 @@ class Model:
             self.validate(_deadline=_validate_deadline(_t_solve0, time_limit, stream))
         except CanonicalizationExpired as exc:
             return _time_limit_before_search(self, _t_solve0, f"exact canonicalization ({exc})")
+        # A reformulated solve must not hand the user its rewritten model and columns.
+        from discopt.callbacks import _BoundCallback
+
+        if lazy_constraints is not None:
+            lazy_constraints = _BoundCallback(lazy_constraints, self, cuts=True)
+        if incumbent_callback is not None:
+            incumbent_callback = _BoundCallback(incumbent_callback, self)
+        if cut_callback is not None:
+            cut_callback = _BoundCallback(cut_callback, self, cuts=True)
+        if node_callback is not None:
+            node_callback = _BoundCallback(node_callback, self)
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts
 

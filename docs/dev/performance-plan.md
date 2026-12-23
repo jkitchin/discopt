@@ -28801,3 +28801,78 @@ wrong; edgecross10-050 4/4 (1/4 off), edgecross10-040 0.91 times HiGHS's wall. T
 for all three arms than in 213.3.
 
 Graduated: cert-clean, not harmful, and a faithful port of what HiGHS does by default.
+
+## 214. #2827: two primal heuristics stop on what they have achieved (2026-12-23)
+
+**Problem.** With eight optional primal switches off, 29 MINLPLib instances solved in 28% less
+time with the same node count. Off is not the fix: `batch0812_nc` then runs out of its 30 s.
+
+**Attribution** (`main` at `916af8f`, 30 s, the solve's own heuristic ledger). The issue's nine
+rows reproduce, node counts included. Two of the eight switches account for the time:
+
+- **`continuous_multistart`.** On `demo7` all 64 starts end at one optimum, 1.9 s of 3.3 s;
+  `launch` is the same. The native seed's stall rule (132.2) waits at least 2 s, longer than
+  these trees take, and the Python tree's call had no stall rule.
+- **The in-tree NLP hook** (`DISCOPT_NATIVE_NLP_PRIMAL`). On `genpooling_lee1` all 7 calls ran
+  into the 1 s cap without a point: 7.1 s of 23.6 s. Its schedule did not look at results.
+
+### 214.1 The multistart: a Bayesian stopping rule
+
+`DISCOPT_MULTISTART_EXHAUSTED_STOP`. Boender and Rinnooy Kan (1987, `boender1987bayesian`): with
+`w` distinct local minima seen in `n` local solves, the expected total is `w (n-1) / (n-w-2)`;
+stop once that is at most `w + 0.5`. `w` is taken as at least 2: only a model not proven convex
+is multistarted, so one value seen is not evidence of one minimum. Two minima take 16 solves,
+three take 29.
+
+**Entry experiment.** Every start traced, with the stall rule off, on the 384 continuous MINLPLib
+instances of 2 to 200 columns not listed as convex; 320 reach the multistart. Each rule replayed
+as a prefix cut on top of the shipped stall rule, 432 s of multistart in all. "Worse" counts
+instances whose best value is worse by more than 1e-5 relative.
+
+| rule | saved | worse |
+|---|---|---|
+| Boender and Rinnooy Kan, `w >= 2` (ships) | 63 s | 1 (hybriddynamic_varcc) |
+| the same, `w >= 1` | 95 s | 2 (also st_e04) |
+| `w >= 1`, stop at `w + 1` | 133 s | 8 |
+| 5 returns to the best value | 144 s | 8 |
+| 8 returns to the best value | 106 s | 4 |
+| no optimum seen only once, at least 8 solves | 117 s | 3 |
+
+**`w >= 1` was built first and rejected.** It stops after 7 starts at one value. On Haverly 2 the
+first 7 end at 400 and the 8th at 600: the default solve no longer closed at the root (3 nodes,
+`test_1944_rlt_native_kernel`), and with the RLT rows and kernel presolve off it took 99 nodes
+instead of 39. The cost of `w >= 2` is that a model with 16 starts (8 columns or fewer in the
+native seed) runs them all, hs62 and house among them.
+
+### 214.2 The hook: a contingent on fruitless time
+
+`DISCOPT_NATIVE_HOOK_YIELD`. The hook adds up the wall of its calls since the last one that
+improved the incumbent and declines a call while that exceeds 1.5 s + 0.1 x (tree wall). An
+improvement clears it. Probe: `tree/primal_hook_declined`. Off under `deterministic`.
+
+A first version allowed 0.5 s, so one capped failure stopped the hook. **Rejected:** it cost
+`sfacloc1_3_80` the success that followed (8.842 -> 9.132, 3 of 3 runs). On the 13 instances of a
+92-instance integer sample where that version declined a call, plus `batch0812_nc` (30 s, 3 reps,
+3 at a time), what ships against OFF: no certificate lost; genpooling_lee1 24.6 -> 19.6 s and
+waternd1 13.9 -> 12.4 s at equal nodes; genpooling_lee2 certified 2/3 -> 3/3. A share of 0.25
+in place of 0.1 was no better.
+
+### 214.3 Panel of both
+
+`flag_onoff_corpus_panel.py --flag DISCOPT_MULTISTART_EXHAUSTED_STOP,DISCOPT_NATIVE_HOOK_YIELD`,
+30 s, 3 jobs on 4 cores, 238 instances: the in-repo corpus, the integer sample (nonconvex, at
+most 300 columns, seed 2827) and the continuous instances where `w >= 1` saves 0.2 s or loses a
+point.
+
+The 96 continuous instances were re-run after `w >= 2`; the multistart does not run on the
+other 142.
+
+- **0 problems**, 467 incumbent checks. Certified **150 -> 152**, none lost.
+- Certified in both arms (150): 758.8 -> 714.2 s, geomean of (t + 1 s) 0.95 (sd of the log ratio
+  0.12). 0.90 on the 68 continuous extras, 1.00 on the other 82. Node counts equal on 143.
+- The issue's nine rows: 58.0 -> 48.5 s, node counts equal. hs62, house and pooling_adhya3tp do
+  not move. `batch0812_nc`, `parallel` and `gasprod_sarawak01` keep their node counts and stay
+  certified.
+
+**Costs.** `sfacloc1_3_80`, uncertified in either arm, ends at 9.006 instead of 8.842 in 2 of 3
+runs and in the panel.
