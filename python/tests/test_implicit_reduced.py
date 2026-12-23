@@ -112,16 +112,19 @@ def _subboxes(spec, k, rng):
 # ── enclosure soundness ─────────────────────────────────────────────────────
 
 
+# Two seeds of 15 boxes, not one of 30: the CSTR takes 0.25 s a box, and 30 of them ran past
+# the 15 s CI time budget.
+@pytest.mark.parametrize("seed", [7, 8])
 @pytest.mark.parametrize("case", sorted(CASES))
-def test_state_and_slopes_enclose_sampled_roots(case):
+def test_state_and_slopes_enclose_sampled_roots(case, seed):
     """Every root in Y at sampled u lies in [G]; on a certified box every
     sampled dy/du (finite difference of the true root) lies in [S], up to the
     finite-difference error."""
     spec, root = CASES[case]
     blk = _block(spec)
-    rng = np.random.default_rng(7)
+    rng = np.random.default_rng(seed)
     checked = certified = 0
-    for ulo, uhi in _subboxes(spec, 30, rng):
+    for ulo, uhi in _subboxes(spec, 15, rng):
         d = blk.relaxation_data(ulo, uhi)
         for _ in range(6):
             u = ulo + (uhi - ulo) * rng.random(ulo.size)
@@ -140,7 +143,7 @@ def test_state_and_slopes_enclose_sampled_roots(case):
                 slack = 1e-5 * (1 + np.abs(fd))
                 assert np.all(d.s_lo[:, j] <= fd + slack) and np.all(fd <= d.s_hi[:, j] + slack)
         certified += d.state.ok
-    assert checked == 180
+    assert checked == 90
     assert certified > 0, "no sub-box certified: the slope arm was never exercised"
 
 
