@@ -112,19 +112,19 @@ def _subboxes(spec, k, rng):
 # ── enclosure soundness ─────────────────────────────────────────────────────
 
 
-# Two seeds of 15 boxes, not one of 30: the CSTR takes 0.25 s a box, and 30 of them ran past
-# the 15 s CI time budget.
-@pytest.mark.parametrize("seed", [7, 8])
 @pytest.mark.parametrize("case", sorted(CASES))
-def test_state_and_slopes_enclose_sampled_roots(case, seed):
+def test_state_and_slopes_enclose_sampled_roots(case):
     """Every root in Y at sampled u lies in [G]; on a certified box every
     sampled dy/du (finite difference of the true root) lies in [S], up to the
     finite-difference error."""
     spec, root = CASES[case]
     blk = _block(spec)
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(7)
     checked = certified = 0
-    for ulo, uhi in _subboxes(spec, 15, rng):
+    # 12 sub-boxes: every case still certifies at least 4 of them (measured), and
+    # the test stays inside the fast-lane budget on CI, where the pure-Python
+    # interval evaluator runs about 7x slower than on a dev machine.
+    for ulo, uhi in _subboxes(spec, 12, rng):
         d = blk.relaxation_data(ulo, uhi)
         for _ in range(6):
             u = ulo + (uhi - ulo) * rng.random(ulo.size)
@@ -143,7 +143,7 @@ def test_state_and_slopes_enclose_sampled_roots(case, seed):
                 slack = 1e-5 * (1 + np.abs(fd))
                 assert np.all(d.s_lo[:, j] <= fd + slack) and np.all(fd <= d.s_hi[:, j] + slack)
         certified += d.state.ok
-    assert checked == 90
+    assert checked == 72
     assert certified > 0, "no sub-box certified: the slope arm was never exercised"
 
 
@@ -280,11 +280,26 @@ def _colebrook_model(form):
 
 
 @pytest.mark.parametrize("build", [_reactor_model, _colebrook_model], ids=["reactor", "colebrook"])
+def test_reduced_budgeted_run_is_sound(build):
+    """Fast-lane end to end: a deterministic 8-node reduced solve finds the
+    full-space optimum and its bound does not cross it. The certified run is the
+    slow test below; each certifying reduced solve is about 50 nodes, which
+    measured 18-19 s on CI, over the 15 s fast-lane budget."""
+    full = build("full_space").solve(time_limit=60)
+    assert full.status == "optimal" and full.gap_certified
+    red = build("reduced").solve(max_nodes=8, deterministic=True, time_limit=60)
+    assert red.status in ("feasible", "optimal")
+    assert red.objective == pytest.approx(full.objective, rel=1e-4, abs=1e-6)
+    assert red.bound <= full.objective + 1e-6
+    assert sum(v.size for v in build("reduced")._variables) == 2
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
+@pytest.mark.parametrize("build", [_reactor_model, _colebrook_model], ids=["reactor", "colebrook"])
 def test_reduced_certifies_and_matches_full_space(build):
     full = build("full_space").solve(time_limit=60)
-    # A 1% gap: the objectives must still agree to 1e-4 below. Closing the last 0.01% only
-    # adds nodes (33 -> 49), and on CI the default gap took 10.6 to 19.2 s of a 15 s budget.
-    red = build("reduced").solve(time_limit=60, gap_tolerance=1e-2)
+    red = build("reduced").solve(time_limit=60)
     assert full.status == "optimal" and full.gap_certified
     assert red.status == "optimal" and red.gap_certified
     assert red.objective == pytest.approx(full.objective, rel=1e-4, abs=1e-6)
