@@ -121,7 +121,10 @@ def test_state_and_slopes_enclose_sampled_roots(case):
     blk = _block(spec)
     rng = np.random.default_rng(7)
     checked = certified = 0
-    for ulo, uhi in _subboxes(spec, 30, rng):
+    # 12 sub-boxes: every case still certifies at least 4 of them (measured), and
+    # the test stays inside the fast-lane budget on CI, where the pure-Python
+    # interval evaluator runs about 7x slower than on a dev machine.
+    for ulo, uhi in _subboxes(spec, 12, rng):
         d = blk.relaxation_data(ulo, uhi)
         for _ in range(6):
             u = ulo + (uhi - ulo) * rng.random(ulo.size)
@@ -140,7 +143,7 @@ def test_state_and_slopes_enclose_sampled_roots(case):
                 slack = 1e-5 * (1 + np.abs(fd))
                 assert np.all(d.s_lo[:, j] <= fd + slack) and np.all(fd <= d.s_hi[:, j] + slack)
         certified += d.state.ok
-    assert checked == 180
+    assert checked == 72
     assert certified > 0, "no sub-box certified: the slope arm was never exercised"
 
 
@@ -276,6 +279,23 @@ def _colebrook_model(form):
     return m
 
 
+@pytest.mark.parametrize("build", [_reactor_model, _colebrook_model], ids=["reactor", "colebrook"])
+def test_reduced_budgeted_run_is_sound(build):
+    """Fast-lane end to end: a deterministic 8-node reduced solve finds the
+    full-space optimum and its bound does not cross it. The certified run is the
+    slow test below; each certifying reduced solve is about 50 nodes, which
+    measured 18-19 s on CI, over the 15 s fast-lane budget."""
+    full = build("full_space").solve(time_limit=60)
+    assert full.status == "optimal" and full.gap_certified
+    red = build("reduced").solve(max_nodes=8, deterministic=True, time_limit=60)
+    assert red.status in ("feasible", "optimal")
+    assert red.objective == pytest.approx(full.objective, rel=1e-4, abs=1e-6)
+    assert red.bound <= full.objective + 1e-6
+    assert sum(v.size for v in build("reduced")._variables) == 2
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
 @pytest.mark.parametrize("build", [_reactor_model, _colebrook_model], ids=["reactor", "colebrook"])
 def test_reduced_certifies_and_matches_full_space(build):
     full = build("full_space").solve(time_limit=60)
