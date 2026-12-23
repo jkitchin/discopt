@@ -27659,7 +27659,7 @@ Measured on the instance and on a lab copy of its restarted model (4 row orders)
   certified 0-2 of 7 orders at 20 s; aging plus `DISCOPT_HIGHS_SEARCH_SEPA` certified
   0/7 with lower bounds (52.1-54.7).
 
-Update: section 218 found the main cause, the restarted root's round cap.
+Update: section 219 found the main cause, the restarted root's round cap.
 
 What would change this: fewer node-LP rows at the same root bound, or a root vertex that
 yields a better RENS neighbourhood. Neither is a faithful-port fix; both are new work.
@@ -29056,7 +29056,117 @@ slip in this change. mypy showed it and no test did; `test_2730_oa_abs_gap.py` n
 
 Graduated: cert-clean, and helpful on the class it applies to.
 
-## 218. Strong-branching commits and symmetry: a false certificate; neos-911970's restarted root (2026-12-23)
+## 218. #2847: what SCIP has on sfacloc2_4_95 and crudeoil_pooling_ct2 (2026-12-23)
+
+Both were solved by SCIP 10.0 in 30 s and by no discopt configuration (section 212). Commit `630f6b5`
+plus this change, 4-core container, up to three solves at a time.
+
+### 218.1 Which SCIP component does it
+
+One SCIP component off at a time, 40 s, one thread:
+
+| off | sfacloc2_4_95 | crudeoil_pooling_ct2 |
+|---|---|---|
+| nothing | 8.2 s, 2,045 nodes, root bound 0 | 22.8 s, 1,868 nodes, root 10299.2 |
+| all separators | 23.6 s, 25,042 nodes | limit, root 12797.7 |
+| RLT cuts | about 2,050 nodes | limit, root 12535 |
+| Gomory | about 2,050 nodes | limit |
+| OBBT | 1,883 nodes | limit |
+| propagation | 4,176 nodes | limit |
+| symmetry | about 2,050 nodes | limit |
+| conflicts / heuristics | 3,613 / 3,929 nodes | 34 s / 29.5 s |
+| presolve | 1,682 nodes | 21.6 s |
+| inference score | 19 s, 5,367 nodes | not run |
+| branching: pseudocost only | 3,297 nodes | limit |
+| branching: most infeasible | **limit, bound 2.60 after 25,634 nodes** | limit |
+
+- **sfacloc2_4_95: the branching rule.** It is the only single change that loses the instance, and the
+  root bound is 0 in SCIP too, so the tree closes it. Below the root the LP bound stays at 0 until many
+  assignment binaries are fixed. discopt's pseudocost score is then the same constant for every
+  column and the pick is the lowest index: renumbering the binaries moved the 40 s bound between 0.40
+  and 5.28. SCIP's rule adds inference history, what propagation deduced after earlier branchings.
+- **crudeoil_pooling_ct2: no single component.** Switching off any one of six loses it (RLT, Gomory,
+  OBBT, propagation, symmetry, the branching rule).
+
+### 218.2 What was built
+
+Independent implementations of two ideas from SCIP's rule (Achterberg, Koch & Martin 2005), in
+`bnb/spatial_tree.rs`; both change the search order only.
+
+- `DISCOPT_KERNEL_INFERENCE_BRANCHING`: a side scores `min(1, dist * pc / gap) + 0.3 * reduction /
+  max_reduction`, where `reduction` is the relative box width propagation removed after branching that
+  way (each column is probed once, without an LP). The plain pseudocost score is kept once some
+  candidate is expected to close 1% of the gap on both sides (geometric mean).
+- `DISCOPT_KERNEL_STRONG_BRANCH_WARM`: strong-branching LPs start from the node's basis and stop at
+  twice the mean node pivots. Undecided ones count as tried.
+
+Falsified on the way:
+
+- **SCIP's normalised sum** `s / (s + mean)`: depended on the column numbering at small weights.
+- **Counting tightened bounds**, as SCIP does: in this class every assignment tightens the same
+  columns and only the amount differs, so the summed width reduction is used.
+- **No gate.** The first bundle panel (169 instances, 105 fired, 30 s) was level on certificates (105
+  and 105) but lost genpooling_lee2, with 11 bounds better and 14 looser. Run alone (69 instances),
+  the ungated score lost genpooling_lee2 again and was 13 better / 13 looser; the warm start
+  alone was 23 -> 24 certified, 9 better / 6 looser.
+
+Weight (0.3) was chosen on sfacloc2_4_95 and the gate (1%, against 5%) on 14 instances of those
+panels, so the panel below is not an independent sample.
+
+### 218.3 Panel and the two instances
+
+All 105 MINLPLib instances where the rule fired, both flags ON against OFF, 30 s, interleaved, two
+repetitions, three jobs. Criterion fixed before the run: no certificate lost in both repetitions, and
+no more bounds looser than better beyond the spread (both ON values outside both OFF values, by 2%).
+
+- Cert-clean: 416 incumbent checks, no wrong value or bound.
+- Certified 59 -> 59 and 60 -> 61. tspn10 was lost in one repetition; it also flips at the limit OFF.
+- Shifted geometric mean wall over instances certified in both arms: 4.49 -> 4.47 and 4.76 -> 4.64 s.
+- Beyond the spread, 10 better: blend718, blend852, crudeoil_li02, crudeoil_pooling_ct1 and _ct4,
+  ex1233, hydroenergy1, sfacloc2_2_80, sfacloc2_4_90, sfacloc2_4_95. 4 looser: heatexch_spec1 (gap
+  0.217 -> 0.25), sfacloc1_2_80 (0.83 -> 0.93), sfacloc2_3_90 (0.45 -> 0.91), tln12 (0.054 -> 0.056).
+
+Both graduated default ON. The two instances at 120 s, OFF -> ON:
+
+| | OFF | ON |
+|---|---|---|
+| sfacloc2_4_95 (opt 14.299) | limit, bound 2.02, 20,894 nodes | **optimal, 29.7 s, 4,238 nodes** |
+| crudeoil_pooling_ct2 (opt 10246.21, max) | limit, bound 10293.76 | limit, bound 10258.36 |
+
+sfacloc2_4_95 sits at the edge of the 30 s limit: with three jobs running it stopped at 30 s in every
+panel (bound 11.4 to 13.9).
+
+### 218.4 Re-measured after merging `main` (sections 213 to 216)
+
+The numbers above predate `main`'s tolerant propagation and 0.9 spatial weight (section 215), which act
+in the same kernel. One more repetition of the panel on the merged tree: 207 incumbent checks, no
+wrong value or bound; certified 60 -> 62 (sfacloc2_3_95 and sfacloc2_4_95 gained at 30 s, none
+lost); 14 bounds better, 11 looser (single run, so spread is not separated; sfacloc2_3_90 and
+sfacloc1_2_80 again looser). At 120 s:
+
+| | OFF | ON |
+|---|---|---|
+| sfacloc2_4_95 | not re-run | optimal, 28.1 s, 4,134 nodes |
+| crudeoil_pooling_ct2 | optimal, 107 s, 2,048 nodes | **optimal, 56 and 75 s, 1,024 and 945 nodes** |
+
+So `main` alone now certifies crudeoil_pooling_ct2 within 120 s and this change takes about a third to a
+half off; which of `main`'s changes did it was not separated. Neither certifies it in 30 s.
+
+### 218.5 What still costs time on crudeoil_pooling_ct2
+
+Tracked in #2858. Measured before the merge.
+
+- **Node LP reliability and speed.** Replays run at about 730 pivots/s. Nine node LPs that ended
+  `Numerical` were dumped: HiGHS solves each in 36 to 75 ms without presolve; the in-house simplex takes
+  2.4 to 4 s and gives up on several, cold as well as warm. One traces to a dual that cycles in place
+  (16,975 iterations, zero step length). Before the iteration cap, a few such LPs took about 80% of a
+  50 s replay.
+- **Up-front cost perturbation helps here** (`DISCOPT_KERNEL_PERTURB_FIRST=1`: 150 nodes in 29 s against
+  65 in 40 s, one replay), but it stays OFF: its own panel lost on the orth class (section 128).
+- **The primal side.** The incumbent stays at 10209.06 for 120 s. Given the optimal cutoff, one replay
+  closes in 303 nodes and 22 s, and a second with relabelled columns does not close in 30 s.
+
+## 219. Strong-branching commits and symmetry: a false certificate; neos-911970's restarted root (2026-12-23)
 
 **Symptom.** The Rust MILP engine certified a wrong optimum on symmetric models. On random
 assignments of 9-15 items to 4-7 bins with two elastic capacities, 8 of 183 were certified above
