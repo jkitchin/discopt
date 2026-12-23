@@ -39,6 +39,18 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`add_predictor(..., input_bounds=...)` now overrides the box of a linear tree in the
+  `"hull"` encoding.** Each leaf kept the rows of the box the definition was built on, so
+  the solve certified an optimum over the old box. `LinearTreeDefinition.with_input_bounds`
+  replaces both copies.
+- **A tree input fixed exactly on a split threshold is no longer infeasible.** An input with
+  equal bounds has one value, and it goes to the leaf `predict` gives it.
+- **An integer input on the threshold of a split with decimal coefficients keeps its leaf.**
+  `0.1 x <= 0.3` at `x == 3` fell in the band meant for continuous inputs and was cut off. A
+  split of a linear tree that takes few values on the box is now settled by listing them.
+- **A linear-tree spec that stores no bounds takes the declared box of `inputs`**, as
+  `add_predictor` documents, instead of being refused. `input_bounds` may also be lists for a
+  network or a tree ensemble.
 - **`argmin_kkt` certified a wrong follower when it was written over whole arrays.** An
   objective such as `dm.sum(q * y * y)` lost its gradient, so the leader was solved against
   a point that is not the follower's optimum and reported `optimal`. Convex followers could

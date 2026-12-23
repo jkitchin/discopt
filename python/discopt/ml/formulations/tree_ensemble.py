@@ -101,7 +101,8 @@ class TreeEnsembleFormulation:
         unreachable leaf could be claimed.
 
         None of this applies to an integer feature (``integer_features``), whose
-        two sides are separated exactly.
+        two sides are separated exactly, nor to a fixed one (equal
+        ``input_bounds``), which has one value and so one side.
     integer_features : array of bool, optional
         Which features the caller links to integer variables
         (:func:`~discopt.ml.predictor.add_predictor` sets it from its ``inputs``).
@@ -148,6 +149,12 @@ class TreeEnsembleFormulation:
         if self._scaling is not None:
             off, fac = float(self._x_offset[j]), float(self._x_factor[j])
             cut, left_is_low = thr * fac + off, fac > 0.0
+        if lb[j] == ub[j]:
+            # A fixed feature: its one value goes where the tree sends it.
+            at = float(lb[j])
+            goes_left = (at if self._scaling is None else (at - off) / fac) <= thr
+            lo = at if goes_left == left_is_low else at - 1.0
+            return lo, lo + 1.0, left_is_low
         if self._integer[j]:
             nearest = float(np.round(cut))
             if self._scaling is not None and abs(cut - nearest) <= 1e-9 * max(1.0, abs(cut)):
