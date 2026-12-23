@@ -352,3 +352,108 @@ def implicit(
 
     node: Expression = custom(solve_fn, name=name)(*u_inputs)
     return node
+
+
+#: Slack, relative to the width of ``Y``, by which the forward solve's root may
+#: sit outside ``Y`` before it is refused. The relaxation encloses roots in ``Y``
+#: only, so a root outside it must not reach the NLP as a value of ``y(u)``.
+_ROOT_IN_Y_SLACK = 1e-9
+
+
+def implicit_reduced(
+    residual: Callable,
+    u_inputs: Sequence,
+    n_unknowns: int,
+    x0=None,
+    *,
+    bounds,
+    tol: float = 1e-10,
+    max_iter: int = 50,
+    name: str = "implicit",
+) -> Expression:
+    """``y(u)``, the root of ``residual(u, y) = 0`` in the box ``Y = bounds``, as one node.
+
+    The reduced-space arm (#379): like :func:`implicit` the block stays a single
+    opaque node, so ``y`` adds no variables and B&B branches only on ``u``; like
+    :func:`implicit_full_space` the residual is written in discopt operators, so
+    the block can be relaxed. Each node of the reduced-space B&B encloses ``y`` over
+    its box with a certified interval method (Krawczyk test with a Hansen-Sengupta
+    sweep, :mod:`discopt._relax.implicit_enclosure`), ported from Roberto X.
+    Jimenez J.'s implementation in jax-go PR #99 {cite:p}`Jimenez2026implicit`.
+
+    Parameters
+    ----------
+    residual : callable
+        ``residual(u, y) -> sequence`` of ``n_unknowns`` discopt expressions; ``u`` is
+        a list of scalar expressions (the flattened ``u_inputs``), ``y`` a vector
+        variable. Called once, on placeholders of a private model.
+    u_inputs : sequence of Expression
+        Scalar or 1-D expressions the block depends on.
+    n_unknowns : int
+        Length of ``y``.
+    x0 : array-like, optional
+        Start of the forward Newton solve (default: the centre of ``Y``).
+    bounds : tuple of (array-like, array-like)
+        **Required**, finite, ``lb < ub``. It defines the branch: ``y(u)`` is the root
+        in ``Y``. A forward solve that leaves ``Y`` returns NaN (a failed evaluation),
+        and a box on which ``Y`` holds more than one root is never certified, so its
+        relaxation falls back to the interval hull of every root in ``Y``.
+    tol, max_iter : float, int
+        Residual tolerance and iteration cap of the forward Newton solve.
+    name : str
+        Display name.
+
+    Returns
+    -------
+    Expression
+        A vector node; index it (``y[i]``) for components. Only indexed components are
+        relaxed; using the whole vector in one expression is refused by the relaxation
+        (the model then stays on the local path).
+    """
+    from discopt._optional_jax import require_jax
+
+    require_jax("dm.implicit(formulation='reduced')")
+    import jax.numpy as jnp
+
+    from discopt._relax.dag_compiler import compile_expressions_params
+    from discopt._relax.implicit_enclosure import ImplicitBlock
+
+    if n_unknowns < 1:
+        raise ValueError(f"n_unknowns must be >= 1, got {n_unknowns}")
+    if bounds is None:
+        raise ValueError(
+            "formulation='reduced' needs bounds=(lb, ub): the box Y selects which root "
+            "y(u) is, and the enclosure is computed inside it"
+        )
+    u_flat = _flatten_u_inputs(u_inputs)
+    if not u_flat:
+        raise ValueError("formulation='reduced' needs at least one input")
+    lb_a, ub_a = bounds
+    y_lo = np.broadcast_to(np.asarray(lb_a, dtype=float), (n_unknowns,)).copy()
+    y_hi = np.broadcast_to(np.asarray(ub_a, dtype=float), (n_unknowns,)).copy()
+    block = ImplicitBlock(residual, len(u_flat), n_unknowns, y_lo, y_hi, name=name)
+
+    rows_fn = compile_expressions_params(block.rows, block.model)
+    if x0 is None:
+        x0 = 0.5 * (y_lo + y_hi)
+    x0 = np.asarray(x0, dtype=float)
+    if x0.shape != (n_unknowns,):
+        raise ValueError(f"x0 must have shape ({n_unknowns},), got {tuple(x0.shape)}")
+
+    def jnp_residual(u, v):
+        return jnp.stack(rows_fn(jnp.concatenate([u, v]), ()))
+
+    phi = _implicit_solver(jnp_residual, x0, tol=tol, max_iter=max_iter)
+    slack = _ROOT_IN_Y_SLACK * (y_hi - y_lo)
+    lo_j, hi_j = jnp.asarray(y_lo - slack), jnp.asarray(y_hi + slack)
+
+    def solve_fn(*u_vals):
+        u = jnp.stack([jnp.asarray(x, dtype=float).reshape(()) for x in u_vals])
+        v = phi(u)
+        inside = jnp.all((v >= lo_j) & (v <= hi_j))
+        return jnp.where(inside, v, jnp.full_like(v, jnp.nan))
+
+    # Read by the reduced-space relaxation (`mccormick_subgradient._to_mcbox`).
+    solve_fn._discopt_implicit_block = block  # type: ignore[attr-defined]
+    node: Expression = custom(solve_fn, name=name)(*u_flat)
+    return node

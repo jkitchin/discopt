@@ -35,6 +35,7 @@ from discopt.modeling.core import (
     Constraint,
     CustomCall,
     FunctionCall,
+    IndexExpression,
     ObjectiveSense,
     Parameter,
     UnaryOp,
@@ -108,7 +109,102 @@ def _is_affine_ast(expr, model) -> bool:
     return False
 
 
-def _to_mcbox(expr, leaves, model):
+def _implicit_block_of(expr):
+    """The :class:`~discopt._relax.implicit_enclosure.ImplicitBlock` behind an
+    ``implicit(formulation="reduced")`` node, else None."""
+    if not isinstance(expr, CustomCall):
+        return None
+    from discopt._relax.implicit_enclosure import block_of
+
+    return block_of(expr)
+
+
+def _relaxation_ctx(model, lb, ub) -> dict:
+    """Per-node context for :func:`_to_mcbox`: the concrete box, so a rule that needs
+    numbers (the implicit-block enclosure) can compute them before ``jit`` bakes them
+    in, and a cache so each block is enclosed once per node."""
+    return {"model": model, "lb": np.asarray(lb, float), "ub": np.asarray(ub, float), "cache": {}}
+
+
+def _implicit_data(cc, model, ctx):
+    """The enclosure of ``cc``'s block over the node box (cached per node)."""
+    from discopt._relax.implicit_enclosure import input_box
+
+    if ctx is None:
+        raise UnsupportedRelaxation("implicit block outside a node context")
+    key = id(cc)
+    if key in ctx["cache"]:
+        return ctx["cache"][key]
+    got = input_box(cc, model, ctx["lb"], ctx["ub"])
+    if isinstance(got, str):
+        raise UnsupportedRelaxation(f"implicit block '{cc.name}': {got}")
+    data = _implicit_block_of(cc).relaxation_data(*got)
+    ctx["cache"][key] = data
+    return data
+
+
+def _implicit_component(expr, leaves, model, ctx):
+    """MCBox of ``y_i(u)`` for an ``implicit(formulation="reduced")`` block.
+
+    The state enclosure ``[G]`` holds every root in ``Y`` for every ``u`` in the
+    input box, certified or not, so it is always a valid constant relaxation. When
+    the box is certified (unique root, nonsingular ``F_y``, slopes ``S = dy/du`` in
+    ``[S]``), the mean-value theorem from the two corners ``a = u_lo``, ``b = u_hi``
+    gives affine bounds; with ``u - a >= 0`` and ``u - b <= 0`` componentwise:
+
+        y_i(u) >= lo_i(a) + sum_j Slo_ij (u_j - a_j)
+        y_i(u) >= lo_i(b) + sum_j Shi_ij (u_j - b_j)
+        y_i(u) <= hi_i(a) + sum_j Shi_ij (u_j - a_j)
+        y_i(u) <= hi_i(b) + sum_j Slo_ij (u_j - b_j)
+
+    where ``[lo(a), hi(a)]`` encloses ``y(a)``. Each piece is affine in the inputs,
+    so composing it with the inputs' MCBoxes keeps it sound; ``cv`` is the max of
+    the lower pieces and ``lo_i(G)``, ``cc`` the min of the upper ones and ``hi_i(G)``.
+    """
+    cc = expr.base
+    block = _implicit_block_of(cc)
+    idx = expr.index
+    if isinstance(idx, tuple) and len(idx) == 1:
+        idx = idx[0]
+    if isinstance(idx, (np.integer,)):
+        idx = int(idx)
+    if not isinstance(idx, int) or isinstance(idx, bool):
+        raise UnsupportedRelaxation("implicit block indexed by a non-integer")
+    if idx < 0:
+        idx += block.m
+    if not 0 <= idx < block.m:
+        raise UnsupportedRelaxation("implicit block index out of range")
+    data = _implicit_data(cc, model, ctx)
+    n = len(leaves)
+    glo = float(data.state.lo[idx])
+    ghi = float(data.state.hi[idx])
+    z = jnp.zeros(n, dtype=jnp.float64)
+    if data.s_lo is None:
+        return _mcbox.MCBox(
+            jnp.asarray(glo), jnp.asarray(ghi), jnp.asarray(glo), jnp.asarray(ghi), z, z
+        )
+    ub_ = [_to_mcbox(a, leaves, model, ctx) for a in cc.args]
+
+    def piece(c0, coef, ref):
+        out = _mcbox._const(float(c0), n)
+        for j, uj in enumerate(ub_):
+            out = out + (uj - float(ref[j])) * float(coef[j])
+        return out
+
+    a, b = data.ulo, data.uhi
+    slo, shi = data.s_lo[idx], data.s_hi[idx]
+    l1 = piece(data.at_lo.lo[idx], slo, a)
+    l2 = piece(data.at_hi.lo[idx], shi, b)
+    u1 = piece(data.at_lo.hi[idx], shi, a)
+    u2 = piece(data.at_hi.hi[idx], slo, b)
+    cv, scv = _mcbox._pick(l1.cv >= l2.cv, l1.cv, l1.sub_cv, l2.cv, l2.sub_cv)
+    cv, scv = _mcbox._pick(cv >= glo, cv, scv, jnp.asarray(glo), z)
+    ccv, scc = _mcbox._pick(u1.cc <= u2.cc, u1.cc, u1.sub_cc, u2.cc, u2.sub_cc)
+    ccv, scc = _mcbox._pick(ccv <= ghi, ccv, scc, jnp.asarray(ghi), z)
+    return _mcbox.MCBox(cv, ccv, jnp.asarray(glo), jnp.asarray(ghi), scv, scc)
+
+
+def _to_mcbox(expr, leaves, model, ctx=None):
     """Interpret a scalar model expression into an MCBox over the current leaves."""
     if isinstance(expr, (Constant, Parameter)):
         return _mcbox._const(_scalar_const(expr), len(leaves))
@@ -120,7 +216,7 @@ def _to_mcbox(expr, leaves, model):
         raise UnsupportedRelaxation("non-scalar variable leaf in scalar expression")
 
     if isinstance(expr, UnaryOp):
-        a = _to_mcbox(expr.operand, leaves, model)
+        a = _to_mcbox(expr.operand, leaves, model, ctx)
         if expr.op == "neg":
             return -a
         raise UnsupportedRelaxation(f"unary op '{expr.op}'")
@@ -128,17 +224,20 @@ def _to_mcbox(expr, leaves, model):
     if isinstance(expr, BinaryOp):
         op = expr.op
         if op == "+":
-            return _to_mcbox(expr.left, leaves, model) + _to_mcbox(expr.right, leaves, model)
+            lhs = _to_mcbox(expr.left, leaves, model, ctx)
+            return lhs + _to_mcbox(expr.right, leaves, model, ctx)
         if op == "-":
-            return _to_mcbox(expr.left, leaves, model) - _to_mcbox(expr.right, leaves, model)
+            lhs = _to_mcbox(expr.left, leaves, model, ctx)
+            return lhs - _to_mcbox(expr.right, leaves, model, ctx)
         if op == "*":
-            return _to_mcbox(expr.left, leaves, model) * _to_mcbox(expr.right, leaves, model)
+            lhs = _to_mcbox(expr.left, leaves, model, ctx)
+            return lhs * _to_mcbox(expr.right, leaves, model, ctx)
         if op == "/":
             if isinstance(expr.right, (Constant, Parameter)):
                 c = _scalar_const(expr.right)
                 if c == 0.0:
                     raise UnsupportedRelaxation("division by zero constant")
-                return _to_mcbox(expr.left, leaves, model) * (1.0 / c)
+                return _to_mcbox(expr.left, leaves, model, ctx) * (1.0 / c)
             # Variable division via the sign-definite reciprocal (P1.2). SOUND only
             # for an AFFINE denominator (1/affine is a univariate reciprocal of an
             # affine arg — validated). A NON-affine denominator routes through the
@@ -149,13 +248,14 @@ def _to_mcbox(expr, leaves, model):
                     "division by a non-affine denominator (unvalidated reduced-space "
                     "reciprocal composition; P1.2 follow-up)"
                 )
-            return _to_mcbox(expr.left, leaves, model) / _to_mcbox(expr.right, leaves, model)
+            lhs = _to_mcbox(expr.left, leaves, model, ctx)
+            return lhs / _to_mcbox(expr.right, leaves, model, ctx)
         if op == "**":
             if not isinstance(expr.right, (Constant, Parameter)):
                 raise UnsupportedRelaxation("non-constant exponent")
             p = _scalar_const(expr.right)
             try:
-                return _to_mcbox(expr.left, leaves, model) ** p
+                return _to_mcbox(expr.left, leaves, model, ctx) ** p
             except UnsupportedMcboxOp as e:
                 raise UnsupportedRelaxation(str(e)) from e
         raise UnsupportedRelaxation(f"binary op '{op}'")
@@ -163,7 +263,7 @@ def _to_mcbox(expr, leaves, model):
     if isinstance(expr, FunctionCall):
         if len(expr.args) != 1:
             raise UnsupportedRelaxation(f"multi-arg function '{expr.func_name}'")
-        a = _to_mcbox(expr.args[0], leaves, model)
+        a = _to_mcbox(expr.args[0], leaves, model, ctx)
         fn = getattr(_mcbox, expr.func_name, None)
         if fn is None or not callable(fn):
             raise UnsupportedRelaxation(f"function '{expr.func_name}'")
@@ -172,7 +272,14 @@ def _to_mcbox(expr, leaves, model):
         except UnsupportedMcboxOp as e:
             raise UnsupportedRelaxation(str(e)) from e
 
+    if isinstance(expr, IndexExpression) and _implicit_block_of(expr.base) is not None:
+        return _implicit_component(expr, leaves, model, ctx)
+
     if isinstance(expr, CustomCall):
+        if _implicit_block_of(expr) is not None:
+            raise UnsupportedRelaxation(
+                f"implicit block '{expr.name}' used as a whole vector; index its components"
+            )
         # P3.1: a hidden-DOF ``CustomCall`` becomes globally relaxable when its opaque
         # jax callable traces through MCBox — the relaxation and its subgradients then
         # fall out of the same rule-based propagation as any other operator, and the
@@ -186,7 +293,7 @@ def _to_mcbox(expr, leaves, model):
         # anything MCBox does not support (raw ``jnp`` intrinsics on an MCBox, an
         # unsupported op) raises here and routes to the caller's fallback (local-NLP /
         # lifted) exactly as an opaque CustomCall does today — never a partial bound.
-        arg_boxes = [_to_mcbox(a, leaves, model) for a in expr.args]
+        arg_boxes = [_to_mcbox(a, leaves, model, ctx) for a in expr.args]
         try:
             with _mcbox.strict_division():
                 result = expr.fn(*arg_boxes)
@@ -228,8 +335,10 @@ def build_reduced_relaxation(model, node_lb, node_ub) -> ReducedRelaxation:
     negate = model._objective.sense == ObjectiveSense.MAXIMIZE
     obj_expr = model._objective.expression
 
+    ctx = _relaxation_ctx(model, lb, ub)
+
     def obj_under(x):
-        z = _to_mcbox(obj_expr, mcbox_leaves(x, lb, ub), model)
+        z = _to_mcbox(obj_expr, mcbox_leaves(x, lb, ub), model, ctx)
         return -z.cc if negate else z.cv
 
     con_feas = []
@@ -239,9 +348,9 @@ def build_reduced_relaxation(model, node_lb, node_ub) -> ReducedRelaxation:
         body, sense = c.body, c.sense
 
         if sense in ("<=", "=="):
-            con_feas.append(lambda x, b=body: _to_mcbox(b, mcbox_leaves(x, lb, ub), model).cv)
+            con_feas.append(lambda x, b=body: _to_mcbox(b, mcbox_leaves(x, lb, ub), model, ctx).cv)
         if sense in (">=", "=="):
-            con_feas.append(lambda x, b=body: -_to_mcbox(b, mcbox_leaves(x, lb, ub), model).cc)
+            con_feas.append(lambda x, b=body: -_to_mcbox(b, mcbox_leaves(x, lb, ub), model, ctx).cc)
 
     # eager buildability check (concrete midpoint) so the caller can fall back
     mid = jnp.asarray(0.5 * (lb + ub))
@@ -269,14 +378,16 @@ def _build_jit_evaluator(model, lb, ub):
             raise UnsupportedRelaxation(f"non-Constraint {type(c).__name__}")
         cons.append((c.body, c.sense))
 
+    ctx = _relaxation_ctx(model, lb, ub)
+
     def ev(x):
         leaves = mcbox_leaves(x, lbj, ubj)
-        zo = _to_mcbox(obj_expr, leaves, model)
+        zo = _to_mcbox(obj_expr, leaves, model, ctx)
         u = -zo.cc if negate else zo.cv
         gu = -zo.sub_cc if negate else zo.sub_cv
         hs, ghs = [], []
         for body, sense in cons:
-            zb = _to_mcbox(body, leaves, model)
+            zb = _to_mcbox(body, leaves, model, ctx)
             if sense in ("<=", "=="):
                 hs.append(zb.cv)
                 ghs.append(zb.sub_cv)

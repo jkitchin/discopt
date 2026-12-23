@@ -32348,7 +32348,15 @@ def solve_model(
                 _exclusion_mask,
                 **({} if _sp_import is None else {"point_values": _sp_import}),
             )
-        if not _spatial_score_registered and _score_on:
+        # A model forced onto the reduced-space engine by an opaque node: the lifted
+        # relaxer's score terms see only the nonlinearity OUTSIDE the node, so the
+        # score rule would never split a column that matters only inside it --
+        # measured on a two-state CSTR through `implicit(formulation="reduced")`:
+        # 1375 nodes, every one splitting the input that also enters the objective
+        # nonlinearly, the other input never split, bound stuck at the state box.
+        # The tree then falls back to its longest-relative-edge rule over the DOF.
+        # Search order only: no bound or verdict depends on it.
+        if not _spatial_score_registered and _score_on and not _force_reduced_space:
             _spatial_score_registered = _register_spatial_score_terms(
                 tree, _mc_lp_relaxer if _mc_mode == "lp" else None
             )

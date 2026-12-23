@@ -283,8 +283,8 @@ def test_inner_newton_knobs_are_refused_not_silently_dropped():
 def test_unknown_formulation_and_misplaced_bounds_are_refused():
     m = dm.Model("refuse")
     u = m.continuous("u", lb=0.0, ub=1.0)
-    with pytest.raises(ValueError, match="must be 'custom_root' or 'full_space'"):
-        m.implicit(lambda U, V: [V[0] - U[0]], [u], 1, formulation="reduced")
+    with pytest.raises(ValueError, match="must be 'custom_root', 'full_space' or 'reduced'"):
+        m.implicit(lambda U, V: [V[0] - U[0]], [u], 1, formulation="no_such_formulation")
     # bounds= on the opaque arm has no variable to apply to. Refuse rather than
     # silently drop it (the node would then be unbounded and the caller would not
     # know).
