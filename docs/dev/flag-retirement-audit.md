@@ -180,6 +180,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 92 -->
 
+_92 -> 92 (2026-12-23, neos-911970): `DISCOPT_HIGHS_RESTART_ROUND_EXTEND` was added and graduated default ON in the same PR on its section 5 panel, so it never counted (its row, at the end)._
+
 _93 -> 92 (2026-12-23, adversarial round ten): `DISCOPT_HULL_LIFT_NONCONVEX` graduated default ON again: the stall that reverted it is fixed by an affine link, and its panel certified 108 -> 114 of 114 with 0 lost (its row, at the end)._
 
 _93 -> 93 (2026-12-23, #2847): `DISCOPT_KERNEL_INFERENCE_BRANCHING` and `DISCOPT_KERNEL_STRONG_BRANCH_WARM` were added default OFF and graduated default ON on one bundled section 5 panel, so neither counted (their rows, after `DISCOPT_KERNEL_PSEUDOCOST`)._
@@ -2002,3 +2004,9 @@ incumbent checks, certified 150 -> 152, none lost, wall over the 150 certified i
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_KERNEL_PROPAGATION_ROBUST` (Rust, `bnb/spatial_kernel.rs` `propagation_robust_enabled`; read through `bnb/spatial_propagate.rs` `propagation_tol` by the propagation, `attach_form_row_ranges` and `dual_proof.rs` `aggregate`) | Relaxes every fixed row, term relation, form row range and learned dual-proof row by 1e-8 (relative) before propagation deduces from it, so a point the solver accepts stays in the box. The propagation half of `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES`. | `performance-plan.md` section 215. `maxmineig2`: OFF gives a false `optimal` for 4 of 60 interrupted nodes, one of them the reported solve digit for digit; ON 0 of 60. Panel (265 instances, 20 s): 0 wrong in either arm, certified 199 OFF, 201 ON with the branching weight of the same change (195 against 198 without it). | **Default ON from the PR that introduced it, as a soundness fix**; `=0` is kept for A/B only and is known to certify false optima. |
+
+### Row added 2026-12-23 (neos-911970: the restarted root)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_HIGHS_RESTART_ROUND_EXTEND` (Rust, `bnb/milp_driver.rs` `restart_round_extend_enabled`, `RestartRounds`; counter `HighsRestartRoundsExtended`) | A restarted root whose allowed cut rounds leave its bound where it started goes on until the bound before the restart is back. Restarted roots of one allowed round also record their LP point again, so root RENS and the dive's direction run there. Bound-changing. | MIPLIB-38, 20 s, 3 rounds, ON vs OFF: 0 incorrect of 228, certified 102 / 102, wall geomean 0.986. neos-911970 over 8 orders at 40 s: 4 -> 7. Performance-plan section 222. | **Graduated default ON 2026-12-23**; `=0` opts out. |

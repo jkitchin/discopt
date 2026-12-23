@@ -45,6 +45,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The Rust MILP engine keeps its root bound across a restart.** After a root restart it ran one
+  round of cuts, which on assignment-type models left the bound at the plain LP value. It now goes
+  on until the earlier bound is back when that round did nothing, and runs its root heuristic on
+  restarted roots again. MIPLIB's neos-911970 solves in 14 to 29 s on 7 of 8 row orders (4 of 8 in
+  40 s before). `DISCOPT_HIGHS_RESTART_ROUND_EXTEND=0` turns it off.
 - **Small infeasible integer models with `abs`, `max` or `min` no longer end in `time_limit`.**
   When the integers appear only inside such functions, the solver dropped its linear
   relaxation, and with it the infeasibility proof. `DISCOPT_INTRINSIC_INT_LP=0` restores the

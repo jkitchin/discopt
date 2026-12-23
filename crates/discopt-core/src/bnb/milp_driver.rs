@@ -2792,6 +2792,9 @@ pub struct MilpOptions {
     pub root_cuts: usize,
     /// Max root cut rounds (separate → re-solve → separate). 1 = single pass.
     pub cut_rounds: usize,
+    /// Set by [`search_with_restarts`] on a restarted search only: when its root may
+    /// separate past the rounds a restart allows ([`RestartRounds`]).
+    pub restart_rounds: Option<RestartRounds>,
     /// Separate Gomory mixed-integer cuts (off the tableau) in the root loop.
     /// GMI cuts are typically **dense** (a tableau row `B⁻¹A` mixes all columns),
     /// so on a sparse-row model they densify the cut-augmented matrix and make
@@ -4464,6 +4467,49 @@ fn highs_root_rens_one_round() -> bool {
     match std::env::var("DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND") {
         Err(_) => true,
         Ok(v) => parse_switch("DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND", &v),
+    }
+}
+
+/// How long a restarted root separates (`DISCOPT_HIGHS_RESTART_ROUND_EXTEND`).
+///
+/// A restart allows it [`Self::allowed`] rounds, which is one when the pass after root
+/// RENS ended the root before it. That is enough where a round recovers part of the
+/// bound the earlier cuts had reached. On a dual-degenerate root (assignment rows) the
+/// first rounds only move between vertices of equal value, so the restarted root ended
+/// at the bare LP bound and the tree had to win everything back. If the rounds allowed
+/// leave the bound where it started, separation goes on until the bound the earlier
+/// root had is back, or [`MilpOptions::cut_rounds`] ends it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RestartRounds {
+    /// Rounds that always run.
+    pub allowed: usize,
+    /// The last root LP value before the restart, in the caller's objective.
+    pub target: f64,
+}
+
+impl RestartRounds {
+    /// Whether the restarted root goes on separating after the LP of round `round`
+    /// (0-based), whose value is `z`; `z0` is the value of its first LP.
+    fn go_on(&self, round: usize, z0: f64, z: f64) -> bool {
+        let tol = 1e-6 * (1.0 + self.target.abs());
+        if round < self.allowed {
+            return true;
+        }
+        let moved = round == self.allowed && z > z0 + tol;
+        !moved && z < self.target - tol
+    }
+}
+
+/// `DISCOPT_HIGHS_RESTART_ROUND_EXTEND` (default ON, `=0` opts out): [`RestartRounds`]
+/// is set on restarted searches. Bound-changing, in two ways. A root whose bound did not
+/// move gets more cuts. And every restarted root it is set on keeps its last LP point,
+/// which a root of one round (`cut_rounds == 1`) does not record, so root RENS, the
+/// cleanup of slack cuts and the dive's branching direction run there again, as they do
+/// after a restart in HiGHS. Read per solve, refusing garbage.
+fn restart_round_extend_enabled() -> bool {
+    match std::env::var("DISCOPT_HIGHS_RESTART_ROUND_EXTEND") {
+        Err(_) => true,
+        Ok(v) => parse_switch("DISCOPT_HIGHS_RESTART_ROUND_EXTEND", &v),
     }
 }
 
@@ -9305,6 +9351,10 @@ thread_local! {
     /// How many [`search_with_restarts`] calls enclose this one (0: the outermost, which
     /// starts the solve's restart count).
     static RESTART_NEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// For [`RestartRounds`]: the rounds of the last top-level root over all its passes
+    /// (what HiGHS counts), and its last LP value in the caller's objective.
+    static TOP_ROOT_ALL_ROUNDS: std::cell::Cell<(usize, f64)> =
+        const { std::cell::Cell::new((0, f64::NEG_INFINITY)) };
     /// HiGHS's `nseparounds` of the last top-level root: the separation rounds its root
     /// cut loop ran.
     static TOP_ROOT_SEPA_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -9363,6 +9413,7 @@ fn search_with_restarts(
     let csc_keep = csc.clone();
     let t_s = std::time::Instant::now();
     TOP_ROOT_SEPA_ROUNDS.with(|r| r.set(0));
+    TOP_ROOT_ALL_ROUNDS.with(|r| r.set((0, f64::NEG_INFINITY)));
     let pre = {
         let _g = highs_env::RestartArmGuard::arm(highs_env::RestartArm {
             ns: k,
@@ -9463,8 +9514,18 @@ fn search_with_restarts(
     // options carry it). An in-tree restart (`checkRestart`) leaves it.
     if req.root {
         let rounds = TOP_ROOT_SEPA_ROUNDS.with(|r| r.get());
+        let (all, target) = TOP_ROOT_ALL_ROUNDS.with(|r| r.get());
+        let all = all.min(o3.cut_rounds);
+        o3.restart_rounds = None;
         if rounds < o3.cut_rounds {
             o3.cut_rounds = rounds;
+            if rounds > 0 && rounds < all && target.is_finite() && restart_round_extend_enabled() {
+                o3.cut_rounds = all;
+                o3.restart_rounds = Some(RestartRounds {
+                    allowed: rounds,
+                    target,
+                });
+            }
             crate::profile::incr(crate::profile::Ctr::HighsRestartRoundsCapped);
         }
     }
@@ -11657,6 +11718,7 @@ fn solve_milp_node_search(
             } else {
                 root_round_cap
             };
+            let mut restart_z0 = f64::NEG_INFINITY;
             for round in 0..pass_cap {
                 #[cfg(test)]
                 if root_pass > 0 && top_root {
@@ -11692,8 +11754,10 @@ fn solve_milp_node_search(
                     // Not HiGHS's count: its extra rounds after root RENS add to
                     // `nseparounds`, while here the pass after RENS starts again at 1,
                     // so a root restarted after it gets one round. Counting as HiGHS
-                    // does was measured harmful (performance-plan section 219).
+                    // does was measured harmful (performance-plan section 219);
+                    // `RestartRounds` goes on only where the one round did nothing.
                     TOP_ROOT_SEPA_ROUNDS.with(|r| r.set(round + 1));
+                    TOP_ROOT_ALL_ROUNDS.with(|r| r.set((r.get().0 + 1, r.get().1)));
                 }
                 let root = {
                     let _t = crate::profile::Timer::new(crate::profile::Phase::RootSolve);
@@ -11828,6 +11892,24 @@ fn solve_milp_node_search(
                         root_basis = Some((root.basis.clone(), n_w));
                     }
                     break;
+                }
+                if milp_depth == 0 && !in_sub_mip() {
+                    let z = root.obj + obj_const;
+                    if let (0, Some(rr)) = (root_pass, opts.restart_rounds) {
+                        if round == 0 {
+                            restart_z0 = z;
+                        }
+                        if !rr.go_on(round, restart_z0, z) {
+                            // This round only solved its LP: it separates nothing.
+                            TOP_ROOT_SEPA_ROUNDS.with(|r| r.set(round));
+                            TOP_ROOT_ALL_ROUNDS.with(|r| r.set((round, z)));
+                            break;
+                        }
+                        if round == rr.allowed {
+                            crate::profile::incr(crate::profile::Ctr::HighsRestartRoundsExtended);
+                        }
+                    }
+                    TOP_ROOT_ALL_ROUNDS.with(|r| r.set((r.get().0, z)));
                 }
                 // HiGHS sets a sub-MIP's `upper_limit` to its `objective_bound` before
                 // the root and gives every LP that objective limit, so a root LP whose
@@ -19456,6 +19538,7 @@ mod tests {
             abs_gap_tol: None,
             root_cuts: 0,
             cut_rounds: 1,
+            restart_rounds: None,
             gmi_cuts: false,
             cmir_cuts: false,
             cut_select: false,
@@ -21206,6 +21289,7 @@ mod tests {
             abs_gap_tol: None,
             root_cuts: 16,
             cut_rounds: 3,
+            restart_rounds: None,
             gmi_cuts: true,
             cmir_cuts: false,
             cut_select: true,
@@ -21642,6 +21726,24 @@ mod tests {
             on_total < off_total,
             "degenerate-off branchings: KKT {on_total}, legacy {off_total}"
         );
+    }
+
+    /// A restarted root goes past its allowed rounds only when they left the bound where
+    /// it started, and then until the earlier root's bound is back.
+    #[test]
+    fn restart_rounds_extend_only_a_root_whose_bound_did_not_move() {
+        let r = RestartRounds {
+            allowed: 1,
+            target: 52.0,
+        };
+        assert!(r.go_on(0, 23.0, 23.0));
+        // The allowed round moved the bound, by little or by much: stop.
+        assert!(!r.go_on(1, 23.0, 23.5) && !r.go_on(1, 23.0, 52.0));
+        // It did not: go on, also over later rounds that gain, up to the target.
+        assert!(r.go_on(1, 23.0, 23.0) && r.go_on(2, 23.0, 23.0));
+        assert!(r.go_on(9, 23.0, 47.0) && !r.go_on(20, 23.0, 52.0));
+        // The first LP is already at the earlier bound: nothing to win back.
+        assert!(!r.go_on(1, 52.0, 52.0));
     }
 
     /// #2674 (`DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`): after root RENS improves the
@@ -26147,6 +26249,7 @@ mod tests {
             abs_gap_tol: None,
             root_cuts: 0,
             cut_rounds: 1,
+            restart_rounds: None,
             gmi_cuts: false,
             cmir_cuts: false,
             cut_select: false,
@@ -26303,6 +26406,7 @@ pub(crate) mod sparse_milp_diff {
                 abs_gap_tol: None,
                 root_cuts: 16,
                 cut_rounds: 3,
+                restart_rounds: None,
                 gmi_cuts: true,
                 cmir_cuts: false,
                 cut_select: true,
@@ -26664,6 +26768,7 @@ pub(crate) mod sparse_milp_diff {
             abs_gap_tol: None,
             root_cuts: 0,
             cut_rounds: 3,
+            restart_rounds: None,
             gmi_cuts: false,
             cmir_cuts: false,
             cut_select: true,
@@ -26997,6 +27102,7 @@ mod lazy_separation {
                 abs_gap_tol: None,
                 root_cuts: 16,
                 cut_rounds: 3,
+                restart_rounds: None,
                 gmi_cuts: true,
                 cmir_cuts: false,
                 cut_select: true,
@@ -27383,6 +27489,7 @@ mod node_separation {
                 abs_gap_tol: None,
                 root_cuts: 0,
                 cut_rounds: 0,
+                restart_rounds: None,
                 gmi_cuts: false,
                 cmir_cuts: false,
                 cut_select: false,
@@ -27685,6 +27792,7 @@ mod lazy_infeasible_node {
             abs_gap_tol: None,
             root_cuts: 0,
             cut_rounds: 0,
+            restart_rounds: None,
             gmi_cuts: false,
             cmir_cuts: false,
             cut_select: false,
@@ -27843,6 +27951,7 @@ mod root_cut_budget_tests {
             abs_gap_tol: None,
             root_cuts: 200,
             cut_rounds: 30,
+            restart_rounds: None,
             gmi_cuts: true,
             cmir_cuts: false,
             cut_select: true,
@@ -29365,6 +29474,7 @@ mod tiny_entry_tests {
             abs_gap_tol: None,
             root_cuts: 0,
             cut_rounds: 1,
+            restart_rounds: None,
             gmi_cuts: false,
             cmir_cuts: false,
             cut_select: false,
@@ -30644,6 +30754,7 @@ mod hook_stop_2223 {
             abs_gap_tol: None,
             root_cuts: 16,
             cut_rounds: 3,
+            restart_rounds: None,
             gmi_cuts: true,
             cmir_cuts: false,
             cut_select: true,
@@ -31084,6 +31195,7 @@ mod relaxable_rows_2223 {
             abs_gap_tol: None,
             root_cuts: 0,
             cut_rounds: 1,
+            restart_rounds: None,
             gmi_cuts: false,
             cmir_cuts: false,
             cut_select: false,

@@ -437,6 +437,7 @@ mod tests {
             abs_gap_tol: None,
             root_cuts: 16,
             cut_rounds: 3,
+            restart_rounds: None,
             gmi_cuts: true,
             cmir_cuts: false,
             cut_select: true,

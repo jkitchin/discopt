@@ -29203,7 +29203,8 @@ mik-250-20-75-1 (4.5 -> 12.3 s), 23588 (7.1 -> 13.8), 22433 (4.2 -> 8.0), mik-25
 deviation from HiGHS that pays on most restarting instances and costs neos-911970.
 
 What would change this: a rule that tells the two apart at the restart, such as going on
-separating while the restarted root's bound is below the bound it had before. Not tried.
+separating while the restarted root's bound is below the bound it had before. That exact rule
+fails; section 222 has the one that works.
 
 ## 220. Integers inside intrinsics only, and block symmetry of array rows (2026-12-23)
 
@@ -29236,3 +29237,39 @@ balancing, 11 items in 5 bins: 3.8 s written out; unsolved at 20 s in array form
 now; 10 in 4: 14.4 s to 1.7 s. *Soundness:* on 16,060 random models with 15 kinds of array row,
 95,645 expanded rows equal the evaluator's values. 366 array-form assignment models (reduced
 box used on 292) agree with enumeration.
+
+## 222. neos-911970: a restarted root goes on when its first round did nothing (2026-12-23)
+
+Section 219 left a restarted root with one round of cuts, because HiGHS's count was harmful on
+MIPLIB-38. This section finds the rule that tells the cases apart.
+
+**The rule section 219 proposed is falsified.** "Go on while the bound is below the one before
+the restart" would fire nearly everywhere: after one round almost every restarted root is still
+below it. What differs is how much of the earlier cut gain that round recovers: 0 % on
+neos-911970 (23.26 -> 23.26, three orders), against 11 to 23 % on 23588, dcmulti and p0201, 39 to
+49 % on mik-250-20-75-1/2/3 and 22433, 55 % on neos17 and 65 % on fiber. An assignment root is
+dual degenerate, and its first rounds only move between vertices of equal value.
+
+**Rule** (`DISCOPT_HIGHS_RESTART_ROUND_EXTEND`, `RestartRounds`). When the allowed rounds leave the
+bound where the first LP put it, separate until the bound before the restart is back. Stopping
+there matters: going on to HiGHS's count certified the same 7 of 8 orders of neos-911970 but cost a
+wall geomean of 1.33 on 7 other models where the rule fired (stopping: 1.005).
+
+**Not one instance.** Random assignments with different capacities and forbidden pairs (22-35
+items, 8-17 bins) fire it on 8 of 67. Nodes fell on 8 of 8 (1515 -> 29, 1260 -> 1), wall geomean
+0.98 (better on 2, worse on 3 by more than 10 %). It never fired on balancing with equal bins,
+makespan with setups, variable-size bin packing or coloring.
+Where it fires the optimum is the one HiGHS proves: 29 of 29 random assignments.
+
+**A second effect.** A root allowed one round does not record its LP point (`last_root_x`, saved
+only when `cut_rounds > 1` to spare a copy). Root RENS, the cleanup of slack cuts and the dive's
+branching direction read that point, so all three were off on such restarted roots. The flag turns
+them on again. This, not the extra rounds, changes the trees on MIPLIB-38: dropping the point where
+the rule does not fire gives the old node count exactly on 4 of 7 instances (mik-250-20-75-5: 2726
+again).
+
+**Panel.** MIPLIB-38, Rust engine, 20 s, 3 rounds, ON vs OFF interleaved, 3 at a time on 4 cores:
+0 incorrect of 228, certified 102 / 102, wall geomean of (t + 1 s) 0.986 (sd of the log ratio 0.20),
+summed wall 509 -> 476 s. Largest change: mik-250-20-75-5 18 -> 5 s. blend2 goes from 1.4 to 1.9 s.
+neos-911970 over 8 row/column orders at 40 s: certified 4 -> 7, in 14 to 29 s. It still does not
+finish inside the panel's 20 s in its original order (23 s).
