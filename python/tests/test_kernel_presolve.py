@@ -677,14 +677,17 @@ def test_solver_flag_routes_main_call_through_presolve(monkeypatch):
         m.subject_to(z == 2 * y + 1)
         m.subject_to(x * y + z * z >= 1.5)
         m.subject_to(x + y <= 2)
+        # The pair the presolve merges. It is in the model rather than left to a box
+        # OBBT happens to pinch to a point: that held only while the seed was exact to
+        # 1e-15, and #2858's node LP route ends 4e-13 away.
+        p = m.continuous("p", lb=-9, ub=9)
+        q = m.continuous("q", lb=-9, ub=9)
+        m.subject_to(p == q)
+        m.subject_to(p + x >= 1)
+        m.subject_to(q + y <= 3)
         m.minimize(x * z - y)
         return m
 
-    # The columns the presolve removes are the ones the kernel's incumbent-cutoff
-    # OBBT fixes. On this model the seed already closes the gap against the probe's
-    # root bound, so since #2649 that pass is skipped and there is nothing to
-    # presolve; keep it running to reach the presolve.
-    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE", "0")
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
     off = build().solve(time_limit=60)
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "1")
@@ -692,8 +695,11 @@ def test_solver_flag_routes_main_call_through_presolve(monkeypatch):
     on = build().solve(time_limit=60)
     assert S.KERNEL_PRESOLVE_STATS["calls"] >= 1, "the kernel was never reached"
     assert S.KERNEL_PRESOLVE_STATS["applied"] >= 1
+    assert S.KERNEL_PRESOLVE_STATS["eliminated"] >= 1
     assert off.status == on.status == "optimal"
     assert on.objective == pytest.approx(off.objective, abs=1e-5)
+    # x = 3, y = -2, z = -3
+    assert on.objective == pytest.approx(-7.0, abs=1e-5)
 
 
 # --- #2430: compaction, newer spec fields, declines --------------------------------------
