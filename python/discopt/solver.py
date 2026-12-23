@@ -50126,6 +50126,8 @@ def _relu_native_engine(
         head, tail = args[:11], args[11:]
         for name, val in zip(named, tail):
             kwargs[name] = val
+        # A search with a node separator is serial (#2868), so this entry takes no count.
+        kwargs.pop("tree_threads", None)
         with _timing.charge("rust"):
             out = solve_milp_relu_csc_py(
                 *head,

@@ -209,6 +209,13 @@ impl Tally {
     }
 }
 
+fn test_panic() -> bool {
+    #[cfg(test)]
+    return PANIC_WORKER.with(|c| c.get());
+    #[cfg(not(test))]
+    false
+}
+
 /// The copy of the ramped-up search a worker starts from.
 struct Seed {
     eval: HighsEval,
@@ -235,8 +242,8 @@ struct Seed {
     search: (f64, i64, u64),
     num_nodes: i64,
     base: Tally,
-    #[cfg(test)]
-    panic: bool,
+    /// Tests only: this worker panics at its start.
+    test_panic: bool,
     nest: super::super::SearchThreadState,
 }
 
@@ -272,8 +279,7 @@ impl Seed {
             ),
             num_nodes: ml.num_nodes,
             base: Tally::of(env),
-            #[cfg(test)]
-            panic: PANIC_WORKER.with(|c| c.get()),
+            test_panic: test_panic(),
             nest: super::super::SearchThreadState::capture(),
         }
     }
@@ -772,8 +778,7 @@ fn worker(
         let sm: Option<SubMip<'_>> = heur.as_mut().map(|h| &mut **h as SubMip<'_>);
         let mut env = HighsEnv::new(ctx, lim, sm, None, None)
             .expect("the calling search built this environment");
-        #[cfg(test)]
-        if seed.panic {
+        if seed.test_panic {
             std::panic::panic_any("tree worker test panic");
         }
         env.eval = seed.eval;
