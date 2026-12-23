@@ -230,6 +230,8 @@ _93 -> 93 (2026-12-21, #2722): `DISCOPT_MILP_REDECIDE_SEPA_CAP` (HiGHS's first-r
 
 _93 -> 93 (2026-12-21, maxmineig2): `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES` (#2649's tolerance-robust Farkas verdict at every kernel node) was added default ON as a correctness fix, with its section 5 panel, so it never counted; row under "Rows added 2026-12-21 (maxmineig2: tolerance-robust Farkas verdict at every kernel node)"._
 
+_93 -> 93 (2026-12-23, #2826): `DISCOPT_KERNEL_PROPAGATION_ROBUST` (the native kernel's propagation keeps every point feasible to tolerance) was added default ON as a correctness fix, with its section 5 panel, so it never counted; row under "Rows added 2026-12-23 (#2826: tolerance-robust propagation)"._
+
 _93 -> 93 (2026-12-21, #2721): `DISCOPT_LP_NLP_BB_LATE_RESTART_GATE` (the #2470 phase's restart stop without the phase) was added default OFF and graduated default ON in the same PR on its section 5 panel, so it never counted; row under "Rows added 2026-12-21 (#2721: late-restart gate)"._
 
 _93 -> 93 (2026-12-21, #2492): `DISCOPT_HEUR_START_WORKER` (the heuristics-first phase's shared start in a worker process) was added default OFF and graduated default ON in the same PR on its section 5 panel, so it never counted; row under "Rows added 2026-12-20 (#2492: start worker)"._
@@ -1988,3 +1990,9 @@ incumbent checks, certified 150 -> 152, none lost, wall over the 150 certified i
 |---|---|---|---|
 | `DISCOPT_MULTISTART_EXHAUSTED_STOP` (`primal_heuristics.multistart_exhausted_stop`; passed by both `solver.py` call sites of `continuous_multistart`) | The continuous multistart stops once its starts have probably seen every local minimum (Boender and Rinnooy Kan 1987, assuming at least two). Counts solves, so also active under `deterministic`. Primal only. | Replay over 320 traced instances: 63 of 432 s of multistart saved, a worse value on 1. Panel above. | **Graduated** -- default ON, `=0` opts out. |
 | `DISCOPT_NATIVE_HOOK_YIELD` (`solver._native_hook_yield_enabled`, `_HookYield`; probe `tree/primal_hook_declined`) | The kernel's in-tree NLP hook declines a call while the time of its calls since the last improvement exceeds 1.5 s plus a tenth of the tree's. Off under `deterministic`. Primal only. | 14 integer instances, 3 reps: no certificate lost, genpooling_lee1 24.6 -> 19.6 s; sfacloc1_3_80 (uncertified) ends at a worse incumbent in 2 of 3. Panel above. | **Graduated** -- default ON, `=0` opts out. |
+
+### Rows added 2026-12-23 (#2826: tolerance-robust propagation)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_KERNEL_PROPAGATION_ROBUST` (Rust, `bnb/spatial_kernel.rs` `propagation_robust_enabled`; read through `bnb/spatial_propagate.rs` `propagation_tol` by the propagation, `attach_form_row_ranges` and `dual_proof.rs` `aggregate`) | Relaxes every fixed row, term relation, form row range and learned dual-proof row by 1e-8 (relative) before propagation deduces from it, so a point the solver accepts stays in the box. The propagation half of `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES`. | `performance-plan.md` section 215. `maxmineig2`: OFF gives a false `optimal` for 4 of 60 interrupted nodes, one of them the reported solve digit for digit; ON 0 of 60. Panel (265 instances, 20 s): 0 wrong in either arm, certified 199 OFF, 201 ON with the branching weight of the same change (195 against 198 without it). | **Default ON from the PR that introduced it, as a soundness fix**; `=0` is kept for A/B only and is known to certify false optima. |
