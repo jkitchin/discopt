@@ -70,7 +70,7 @@ def no_good_cut(assignment: list[tuple]) -> Constraint:
         raise ValueError("no_good_cut requires a non-empty assignment")
     expr: Optional[Expression] = None
     for var, val in assignment:
-        term: Expression = (1 - var) if round(val) == 1 else var
+        term: Expression = (1 - var) if round(float(val)) == 1 else var
         expr = term if expr is None else expr + term
     assert expr is not None
     result = expr >= 1

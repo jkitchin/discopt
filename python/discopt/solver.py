@@ -10363,7 +10363,7 @@ def _invoke_pre_import_callbacks(
     rejections separately.
     """
     from discopt._relax.cutting_planes import LinearCut
-    from discopt.callbacks import CallbackContext, cut_result_to_dense
+    from discopt.callbacks import CallbackContext, callback_accepts, cut_result_to_dense
 
     n_rejected = 0
     incumbent_info = tree.incumbent()
@@ -10467,14 +10467,14 @@ def _invoke_pre_import_callbacks(
             # Only the user callback may fail softly; the rejection that acts on
             # its verdict is our code and stays OUTSIDE the swallow (INT-1, #413).
             try:
-                accept = incumbent_callback(ctx, model, solution)
+                accept = callback_accepts(incumbent_callback(ctx, model, solution))
             except Exception as e:
                 # #1436: a failed veto means the point was accepted unvetted, so the
                 # result is not certifiable even though this node proceeds.
                 logger.warning("Incumbent callback raised an exception: %s", e)
                 _record_callback_failure("incumbent_callback", e)
-                accept = None
-            if accept is False:
+                accept = True
+            if not accept:
                 split = (
                     _veto_split_column(
                         result_sols[i], node_boxes[0][i], node_boxes[1][i], int_offsets, int_sizes
@@ -10576,7 +10576,7 @@ def _screen_heuristic_incumbent(
     batch path.
     """
     from discopt._relax.cutting_planes import LinearCut
-    from discopt.callbacks import CallbackContext, cut_result_to_dense
+    from discopt.callbacks import CallbackContext, callback_accepts, cut_result_to_dense
 
     x = np.asarray(x, dtype=np.float64)
     if not _is_integer_feasible_solution(x, int_offsets, int_sizes):
@@ -10637,12 +10637,12 @@ def _screen_heuristic_incumbent(
     if incumbent_callback is not None:
         solution = _unpack_solution(model, x)
         try:
-            accept = incumbent_callback(ctx, model, solution)
+            accept = callback_accepts(incumbent_callback(ctx, model, solution))
         except Exception as e:
             logger.warning("Incumbent callback raised an exception: %s", e)
             _record_callback_failure("incumbent_callback", e)  # #1436
-            accept = None
-        if accept is False:
+            accept = True
+        if not accept:
             logger.info("Incumbent callback rejected a heuristic incumbent candidate")
             return False
 
