@@ -14172,20 +14172,6 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     if problem_class.value not in _CONVEX_MINLP_ROUTE_CLASSES:
         return None, f"not routed: problem class {problem_class.value} is not a discrete NLP", {}
 
-    if problem_class == ProblemClass.MIQP and any(
-        v.var_type == VarType.CONTINUOUS
-        and np.any(
-            (np.asarray(v.lb, dtype=np.float64) <= -_FREE_REPAIR_FAR)
-            & (np.asarray(v.ub, dtype=np.float64) >= _FREE_REPAIR_FAR)
-        )
-        for v in model._variables
-    ):
-        # A master over a free column has no bound until enough tangents close it in,
-        # and can spend the whole time limit there. The convex MIQP tree solves each
-        # node QP outright. Random MIQPs with free columns, 4 s limit: 377 of 390
-        # solved with the route on and 394 of 406 off, in half the time.
-        return None, "not routed: MIQP with a free continuous column", {}
-
     if _convex_route_exact_milp_first_enabled():
         from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
         from discopt._relax.finite_domain_substitution import has_finite_domain_work

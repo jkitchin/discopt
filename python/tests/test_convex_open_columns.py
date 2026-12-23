@@ -10,6 +10,7 @@ import discopt.modeling as dm
 import discopt.solver as solver
 import numpy as np
 import pytest
+import scipy.sparse as sp
 from discopt._relax.convexity import Curvature, classify_expr
 from discopt._relax.convexity.interval import Interval
 from discopt.solvers.convex_cutting_plane import solve_convex_by_tangents
@@ -299,6 +300,23 @@ def test_square_enclosures_stop_at_zero():
 
 
 # --- crashes -----------------------------------------------------------------------
+
+
+def test_lp_without_rows_skips_the_equilibrated_retry(monkeypatch):
+    # The node bound of an unconstrained MIQP asks for such an LP; the retry after a
+    # numerical breakdown reduced over its rows and raised ``ValueError``.
+    from types import SimpleNamespace
+
+    from discopt.solvers.lp_std_engine import LpRaw, RustEngine
+
+    raw = LpRaw("undecided", "rust:numerical")
+    monkeypatch.setattr(RustEngine, "_solve", lambda self, *a: raw)
+    sf = SimpleNamespace(
+        n=2, m=0, c=np.ones(2), A=sp.csc_matrix((0, 2)), b=np.zeros(0),
+        xl=np.zeros(2), xu=np.ones(2),
+    )  # fmt: skip
+    out = RustEngine().solve(sf, time_limit=1.0, presolve=False, tight_tolerances=False)
+    assert out is raw
 
 
 def test_integers_without_bounds_do_not_crash():
