@@ -267,7 +267,8 @@ dual bound**, not merely a feasible value. Two guards enforce this:
   fixes the entries above the diagonal of the partitioning orbitope (Kaibel and Pfetsch 2008,
   `kaibel2008packing`) and may first raise continuous bounds that no optimum needs. A point it
   removes is still a point of the model, so do not test it with "no valid point cut": test
-  that every orbit keeps a member (`test_block_symmetry.py`).
+  that every orbit keeps a member (`test_block_symmetry.py`). Rows written with arrays
+  (`dm.sum(x, axis=1)`, `W @ x`) are written out first (`scalarize.expand_array_node`).
 
 **Practical rule:** the rigorous dual-bound paths are **LP** (default for relaxable
 nonlinearity), **α-BB**, and the **spatial B&B** that branches on them; the convex-NLP

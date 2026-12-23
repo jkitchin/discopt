@@ -61,6 +61,7 @@ import numpy as np
 
 from discopt._flat_index import resolve_scalar_slot
 from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS
+from discopt._relax.scalarize import expand_array_node
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -383,10 +384,19 @@ class _RunningError:
         self._program = program
 
     @classmethod
-    def compile(cls, expr: Expression, model: Any) -> Optional[_RunningError]:
+    def compile(
+        cls, expr: Expression, model: Any, array_nodes: Optional[list[int]] = None
+    ) -> Optional[_RunningError]:
         """The postorder program of ``expr``, or ``None`` for a body it does not cover
-        (an array, a ``Parameter``, whose value may change, or an atom not in the table)."""
+        (an array, a ``Parameter``, whose value may change, or an atom not in the table).
+
+        With ``array_nodes`` (one entry: the nodes that may still be built, updated here)
+        reductions, matrix products and elements of composite arrays are written out as
+        scalar arithmetic. The program then has the value of ``expr`` but not the order of
+        its floating-point operations: for reading its terms, not for its rounding.
+        """
         index: dict[int, int] = {}
+        written_out: list[Expression] = []  # held, so that no ``id`` in ``index`` is reused
         program: list[tuple] = []
         stack: list[tuple[Any, Optional[list]]] = [(expr, None)]
         while stack:
@@ -406,6 +416,17 @@ class _RunningError:
                     if slot is None:
                         return None
                     program.append(("x", int(slot)))
+                elif array_nodes is not None and isinstance(
+                    e, (SumExpression, MatMulExpression, IndexExpression)
+                ):
+                    step = expand_array_node(e, array_nodes[0])
+                    if step is None:
+                        return None
+                    array_nodes[0] -= step[1]
+                    written_out.append(step[0])
+                    stack.append((e, [step[0]]))
+                    stack.append((step[0], None))
+                    continue
                 else:
                     if not (
                         isinstance(e, SumOverExpression)
@@ -429,6 +450,9 @@ class _RunningError:
                     continue
             else:
                 at = [index[id(k)] for k in kids]
+                if isinstance(e, (SumExpression, MatMulExpression, IndexExpression)):
+                    index[id(e)] = at[0]  # written out above
+                    continue
                 if isinstance(e, SumOverExpression):
                     program.append(("+", at))
                 elif isinstance(e, UnaryOp):

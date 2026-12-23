@@ -417,6 +417,55 @@ def indexed_scalar(expr: IndexExpression) -> Optional[Expression]:
         return None
 
 
+def expand_array_node(expr: Expression, limit: int) -> Optional[tuple[Expression, int]]:
+    """``(equal scalar expression, nodes built)`` for a one-element array operation.
+
+    ``expr`` is a reduction, a matrix product or an element of a composite array; the
+    result has that operation written out (``dm.sum(x[i, :])`` is ``x[i, 0] + x[i, 1] +
+    ...``). Scalar operands are kept as they are, so an array operation below one of them
+    is left for a further call. ``None`` when it cannot be expanded or would build more
+    than ``limit`` nodes.
+    """
+    shape = static_shape(expr)
+    if shape is None or int(np.prod(shape)) != 1:
+        return None
+    if isinstance(expr, IndexExpression) and isinstance(expr.base, (Variable, Parameter)):
+        return None  # already an element of a leaf: expanding gives it back
+    try:
+        cost = _expansion_cost(expr, top=True)
+        if cost > limit:
+            return None
+        if isinstance(expr, IndexExpression):
+            out = indexed_scalar(expr)
+            return None if out is None else (out, cost)
+        if shape:
+            return _elem(expr, (0,) * len(shape)), cost
+        if isinstance(expr, SumExpression):
+            return _elem_sum(expr, ()), cost
+        if isinstance(expr, MatMulExpression):
+            return _elem_matmul(expr, ()), cost
+    except (_Unscalarizable, RecursionError) as exc:
+        logger.debug("scalarize: %s", exc)
+    return None
+
+
+def _expansion_cost(expr: Expression, top: bool = False) -> int:
+    """An upper bound on the nodes :func:`_elem` builds for one element of ``expr``."""
+    shape = static_shape(expr)
+    if shape is None:
+        raise _Unscalarizable(f"unknown static shape for {type(expr).__name__}")
+    if shape == () and not top:
+        return 1  # kept as it is
+    if isinstance(expr, SumExpression):
+        inner, outer = static_shape(expr.operand) or (), int(np.prod(shape))
+        terms = int(np.prod(inner)) // max(outer, 1)
+        return 1 + terms * _expansion_cost(expr.operand)
+    if isinstance(expr, MatMulExpression):
+        contracted = (static_shape(expr.left) or (0,))[-1]
+        return 1 + contracted * (_expansion_cost(expr.left) + _expansion_cost(expr.right) + 2)
+    return 1 + sum(_expansion_cost(c) for c in _shape_children(expr))
+
+
 # --------------------------------------------------------------------------- #
 # Internals
 # --------------------------------------------------------------------------- #

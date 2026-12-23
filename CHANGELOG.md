@@ -45,6 +45,14 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Small infeasible integer models with `abs`, `max` or `min` no longer end in `time_limit`.**
+  When the integers appear only inside such functions, the solver dropped its linear
+  relaxation, and with it the infeasibility proof. `DISCOPT_INTRINSIC_INT_LP=0` restores the
+  old behaviour.
+- **Interchangeable clusters are detected in array form too.** `dm.sum(x, axis=1) == 1`,
+  `load >= W @ x` and `dm.sum(load**2)` now get the same reduction as the written-out sums.
+- **Standalone heuristics check their inputs.** Counts such as `max_work` and `max_nodes` must
+  be positive integers, and a start or incumbent with masked entries is refused.
 - **`dm.if_else` and hull disjunctions over array variables are fast.** A condition such as
   `x[0] * x[1] <= 1` was relaxed with a division by about 1e-8 that the same condition on
   scalar variables did not need, so small models ran into the time limit. Array elements now

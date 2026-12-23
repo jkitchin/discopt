@@ -29053,3 +29053,35 @@ A first run of the panel was discarded: `solve_lp_nlp_bb` had lost its absolute-
 slip in this change. mypy showed it and no test did; `test_2730_oa_abs_gap.py` now does.
 
 Graduated: cert-clean, and helpful on the class it applies to.
+
+## 218. Integers inside intrinsics only, and block symmetry of array rows (2026-12-23)
+
+**Dropped relaxer.** `x` integer in `[1,4]x[-3,-1]x[-1,0]`, `3*abs(x1-x2) - 2.61*x2 <= 2.23`: all 24
+points are infeasible and so is the root LP. At `time_limit=10` the solve returned `time_limit`
+after 6.6 s; at 40 it proved `infeasible` in 15 to 25 s. The McCormick LP is kept only when the
+tree has something to branch on, and that test read the relaxer's product and power columns.
+The tree itself has branched on every integer in a nonlinear expression since #1490. With no LP,
+the root ran one local NLP to its 3,000-iteration limit (6 to 12 s). The test now reads the
+tree's registered columns (`DISCOPT_INTRINSIC_INT_LP`, default ON, `=0` opts out): 0.8 s.
+
+*Panel.* Random all-integer models with `sin`, `cos`, `abs`, `exp`, `tanh`, `atan`, 2 to 4
+variables, ON and OFF interleaved at 8 s, each compared with full enumeration:
+
+| models | route | certified OFF | certified ON | wrong |
+|---|---|---|---|---|
+| 102 | default | 101 | 102 | 0 |
+| 68 | `DISCOPT_NATIVE_SPATIAL_KERNEL=0` (the changed path is reached on 66) | 65 | 68 | 0 |
+
+149 more models with a free continuous variable gave no wrong answer, but do not reach the
+change where counted (40 of them). Wall is equal or slightly lower with ON. In the in-repo
+`.nl` corpus (177 files solved, 3 s) six instances reach the test, all without integers, so
+none changes: the corpus says nothing about benefit here.
+
+**Array rows.** The pass of section 217 read only scalar arithmetic, so a model written with
+`dm.sum(x[i, :])`, `dm.sum(x, axis=1)` or `W @ x` lost it. Such rows are now written out before
+they are expanded, for this pass only (the tangent slack keeps its own reading, since the order
+of floating-point operations differs). At most 200,000 nodes are built per model. Load
+balancing, 11 items in 5 bins: 3.8 s written out; unsolved at 20 s in array form before, 3.3 s
+now; 10 in 4: 14.4 s to 1.7 s. *Soundness:* on 16,060 random models with 15 kinds of array row,
+95,645 expanded rows equal the evaluator's values. 366 array-form assignment models (reduced
+box used on 292) agree with enumeration.
