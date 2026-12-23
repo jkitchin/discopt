@@ -35,10 +35,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use super::fbbt::{
-    any_formally_inverted, backward_propagate_counted, fbbt_sign_domain_enabled,
-    forward_propagate_counted, has_function_domain, impose_function_domains_counted,
-    reduce_count_table, row_output_bound, rows_refute, snap_integral_interval, FwdScratch,
-    Interval, FEAS_TOL,
+    any_formally_inverted, backward_propagate_counted, drop_unconfirmed_integer_cuts,
+    fbbt_sign_domain_enabled, forward_propagate_counted, has_function_domain,
+    impose_function_domains_counted, reduce_count_table, row_output_bound, rows_refute,
+    snap_integral_interval, FwdScratch, Interval, FEAS_TOL,
 };
 use super::fbbt_fp::collect_variable_indices;
 use crate::expr::{ExprId, ModelRepr, VarType};
@@ -304,6 +304,16 @@ impl<'m> WorklistCtx<'m> {
                     row_output_bound(c.sense, c.rhs, self.relax)
                 };
                 backward_propagate_counted(&model.arena, c.body, target, nb, bounds, &self.counts);
+                if self.relax == 0.0 {
+                    drop_unconfirmed_integer_cuts(
+                        model,
+                        c,
+                        &self.snapshot,
+                        bounds,
+                        &mut self.scratch,
+                        &self.counts,
+                    );
+                }
                 if self.row_domain[r] {
                     let nb = forward_propagate_counted(
                         &model.arena,

@@ -137,7 +137,9 @@ class FDBuilder:
     ) -> AlgebraicVar:
         """Declare an algebraic variable (no time derivative).
 
-        Algebraic variables exist at interior grid points (indices 1..nfe).
+        Algebraic variables have one value per interval. It is the value at the end
+        of the interval (grid points 1..nfe), or at its start (grid points
+        0..nfe-1) with ``method="forward"``.
 
         Parameters
         ----------
@@ -174,7 +176,8 @@ class FDBuilder:
         ----------
         rhs : callable
             ``rhs(t, states, algebraics, controls) -> dict[str, Expression]``
-            where each value is constrained ``== 0`` at every grid point.
+            where each value is constrained ``== 0`` at the grid point of each
+            interval that the ODE residual uses (see :meth:`add_algebraic`).
         """
         self._alg_rhs = rhs
 
@@ -484,12 +487,11 @@ class FDBuilder:
         return d
 
     def _algebraic_dict_at(self, k: int) -> dict:
-        """Build algebraics dict at grid point k.
+        """Build algebraics dict for interval k (0-based).
 
-        Algebraic variables have shape ``(nfe,)`` corresponding to interior
-        grid points (indices 1..nfe in the state grid). The mapping is:
-        algebraic index ``k`` corresponds to state grid point ``k + 1``.
-        The caller passes the interval index (0-based), so we use it directly.
+        Algebraic variables have shape ``(nfe,)``, one value per interval. Value ``k``
+        belongs to state grid point ``k + 1``, or to point ``k`` with ``forward``
+        (see :meth:`_add_algebraic_constraints`).
         """
         d: dict = {}
         for av in self._algebraics:
@@ -512,18 +514,24 @@ class FDBuilder:
         return d
 
     def _add_algebraic_constraints(self):
-        """Add algebraic equations (g == 0) at interior grid points."""
+        """Add algebraic equations (g == 0), one per interval.
+
+        Interval ``k`` holds one algebraic value, and the ODE residual that uses it
+        is written at one grid point: ``k + 1`` for ``backward`` and ``central``, but
+        ``k`` for ``forward``. The algebraic equation has to hold at that same point;
+        at ``k + 1`` it would turn explicit Euler into an implicit scheme.
+        """
         m = self._model
         nfe = self._cs.nfe
         tp = self.time_points()
 
+        shift = 0 if self._method == "forward" else 1
         constraints = []
         for k in range(nfe):
-            # Algebraic equations evaluated at interior grid point k+1
-            states_k = self._state_dict_at(k + 1)
+            states_k = self._state_dict_at(k + shift)
             alg_k = self._algebraic_dict_at(k)
             ctrl_k = self._control_dict_at(k)
-            residuals = self._alg_rhs(tp[k + 1], states_k, alg_k, ctrl_k)
+            residuals = self._alg_rhs(tp[k + shift], states_k, alg_k, ctrl_k)
             for _name, expr in residuals.items():
                 constraints.append(expr == 0)
 

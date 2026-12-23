@@ -34,6 +34,16 @@ The release procedure that produces these entries is documented in
   ignore its limit, so `Model.solve(time_limit=20)` never returned. It is now abandoned 5 s (or
   10% of its run time, if longer) after its stop falls due. The solution is returned uncertified.
   The abandoned thread can keep a core busy until the process exits.
+- **Rounding in a row no longer cuts off an integer.** `min x` subject to
+  `x**3 + 0.1*y + 0.3*z >= 0.4` over integer `x` and binary `y`, `z` certified 1 instead of 0:
+  `0.1 + 0.3` is 6e-17 below `0.4` in floating point, and bound tightening took the cube root of
+  that before rounding `x` up. An integer cut is now kept only if the row widened by the 1e-6
+  feasibility tolerance makes it too.
+- **`FDBuilder(method="forward")` is explicit Euler with algebraic variables too.** The algebraic
+  equations were written at the end of each interval while the ODE used them at the start, so
+  `s' = a, a = -s` gave the implicit Euler solution.
+- **`MOLBuilder` accepts a grid of one interior point.** `SpatialSet(..., npts=1)` raised
+  `ValueError`.
 - **No certificate at a pole that an outer function makes finite.** `exp(log(x))`,
   `tanh(1/x)` and `x / (1/x)` evaluate to an ordinary number at `x = 0`, because
   `exp(-inf)` and `1/inf` are 0. `min exp(log(x))` over integer `x` in `[0, 3]` certified 0
