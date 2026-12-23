@@ -18,14 +18,24 @@ The release procedure that produces these entries is documented in
   pricing algorithms plug in, and a route-pricing one ships for vehicle routing. Every bound
   is a safe Lagrangian bound. New tutorial `docs/notebooks/dantzig_wolfe.ipynb`, design note
   `docs/design/dantzig-wolfe.md`. `decomposition="auto"` picks it when all pieces
-  are copies of one knapsack, as in bin packing and cutting stock, where it was measured to
-  win; `DISCOPT_DW_AUTO=0` turns that off.
+  are knapsacks in identical copies, as in bin packing (one or several bin sizes) and cutting
+  stock, where it was measured to win, also when the rows were added in bulk or read from a file; `DISCOPT_DW_AUTO=0` turns that off.
 - **Dantzig-Wolfe solves larger routing and lot-sizing models.** `RouteOracle` prices over
   a dynamic ng-route relaxation from both ends and adds rounded capacity cuts: CVRPLIB
   A-n32-k5 and B-n31-k5, open after 30 s before, now solve in 11 s and 5 s. Lot-sizing
-  blocks are priced by a dynamic program instead of a MILP, though the default solve is
-  still faster on them. Custom oracles may add cuts
+  blocks are priced by a dynamic program instead of a MILP. Custom oracles may add cuts
   through an optional `separate` method.
+- **Dantzig-Wolfe proves optimality for routing with 40 to 60 customers.** Once the gap is
+  small, every route that can still matter is listed and one MILP finishes the node (option
+  `enumeration`), and rank-1 cuts are on by default for routing (`rank1_cuts="auto"`,
+  `max_rank1_rounds`). X-n101-k25 cut to 40 customers, open after 45 s before, is proven optimal in
+  22 s, and cut to 60 customers in 29 s; Solomon instances with 50 customers finish at the
+  root. Models with several bin sizes, open after 300 nodes before, solve in under a second. Lot
+  sizing visits about twice the nodes per second and fixes setups by their bound (`probing`), and
+  small models are finished on the MILP engine (`handover`), which makes the route about as fast as
+  the default solve there.
+- **Large linear models start faster.** Two passes meant for nonlinear rows no longer scan
+  linear ones; on a model with 57,692 linear rows that saves about 11 s per solve.
 
 ### Fixed
 
@@ -62,6 +72,9 @@ The release procedure that produces these entries is documented in
   `s' = a, a = -s` gave the implicit Euler solution.
 - **`MOLBuilder` accepts a grid of one interior point.** `SpatialSet(..., npts=1)` raised
   `ValueError`.
+- **Custom pricing oracles on models with narrow, far-off boxes (#2793).** `solve` shifted such
+  variables first, so the oracle's answers did not fit and the solve raised
+  `PricingContradiction`. Models with custom oracles are now solved as written.
 - **No certificate at a pole that an outer function makes finite.** `exp(log(x))`,
   `tanh(1/x)` and `x / (1/x)` evaluate to an ordinary number at `x = 0`, because
   `exp(-inf)` and `1/inf` are 0. `min exp(log(x))` over integer `x` in `[0, 3]` certified 0

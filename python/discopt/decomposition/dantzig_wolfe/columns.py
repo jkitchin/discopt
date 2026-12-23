@@ -8,7 +8,7 @@ the master that says something else than its point does.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 import numpy as np
 
@@ -30,6 +30,8 @@ class Column:
     key: bytes = b""
     #: Position in the pool; -1 for a column that is not in one.
     index: int = -1
+    #: For an oracle: what it has read off this column, such as the route it stands for.
+    note: Any = None
 
 
 class Feature(Protocol):
@@ -87,6 +89,11 @@ class RankOneCut:
         return float(s // self.den)
 
 
+def positions(cols: Sequence[Column]) -> np.ndarray:
+    """Where ``cols`` are in the pool."""
+    return np.fromiter((c.index for c in cols), dtype=np.int64, count=len(cols))
+
+
 class _Cached:
     """Coefficients of a master row on pool columns, each computed once.
 
@@ -100,9 +107,10 @@ class _Cached:
         """The column's coefficient."""
         raise NotImplementedError
 
-    def values(self, cols: Sequence[Column]) -> np.ndarray:
-        """The coefficients of ``cols``."""
-        at = np.fromiter((c.index for c in cols), dtype=np.int64, count=len(cols))
+    def values(self, cols: Sequence[Column], at: np.ndarray | None = None) -> np.ndarray:
+        """The coefficients of ``cols``; ``at`` is :func:`positions` of them, if known."""
+        if at is None:
+            at = positions(cols)
         if np.any(at < 0):
             return np.array([self.value(c) for c in cols], dtype=np.float64)
         got = self.memo[0]
@@ -112,7 +120,8 @@ class _Cached:
             self.memo[0] = got
         for t in np.flatnonzero(np.isnan(got[at])).tolist():
             got[at[t]] = self.value(cols[t])
-        return got[at]
+        out: np.ndarray = got[at]
+        return out
 
 
 def _memo() -> list[np.ndarray]:

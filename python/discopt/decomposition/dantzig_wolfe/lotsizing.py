@@ -218,8 +218,7 @@ class LotSizingOracle:
         B = [int(min(b, max(0, h - low + d))) for b, h, low, d in zip(B, H, [0, *L[:-1]], D)]
         return _Grid(scale, D, [int(v) for v in L], [int(v) for v in H], [int(a) for a in A], B)
 
-    def solve(self, request: PricingRequest) -> PricingResult:
-        """The recursion, then one plan read back from it."""
+    def _periods(self, request: PricingRequest) -> tuple[list[_Period], _Grid, list[tuple]]:
         ps = self._form(request.block)
         assert ps is not None
         hit = self._last  # one read: blocks may be priced in several threads
@@ -230,61 +229,20 @@ class LotSizingOracle:
         def price(j: int) -> float:
             return float(d[j]) if j >= 0 else 0.0
 
-        empty = PricingResult([], math.inf, oracle=self.name)
-        value: list[np.ndarray] = []
-        prev, base = np.zeros(1), 0  # nothing in stock before the first period
+        periods = []
         for t, p in enumerate(ps):
-            if g.hi[t] < g.lo[t]:
-                return empty
-            size = g.hi[t] - g.lo[t] + 1
-            cur = np.full(size, np.inf)
-            off, on = self._choices(p, request, g.least[t])
-            # Stock before = stock after + demand - production.
-            shift = g.lo[t] + g.demand[t] - base
-            if off:
-                cur = np.minimum(cur, _slice(prev, shift, size))
-            if on and g.most[t] >= g.least[t]:
-                c = price(p.make) * unit
-                w = prev - c * np.arange(prev.size)
-                win = _window_min(w, shift - g.most[t], g.most[t] - g.least[t] + 1, size)
-                made = win + c * np.arange(shift, shift + size) + price(p.setup)
-                cur = np.minimum(cur, made)
-            cur += price(p.stock) * unit * np.arange(g.lo[t], g.hi[t] + 1)
-            value.append(cur)
-            prev, base = cur, g.lo[t]
-        best = float(prev.min(initial=np.inf))
-        if not math.isfinite(best):
-            return empty
-
-        x = np.zeros(request.block.n)
-        s = g.lo[-1] + int(np.argmin(prev))
-        for t in range(len(ps) - 1, -1, -1):
-            p = ps[t]
-            if p.stock >= 0:
-                x[p.stock] = s * unit
-            before, base = (value[t - 1], g.lo[t - 1]) if t else (np.zeros(1), 0)
-            level = s + g.demand[t]
-            off, on = self._choices(p, request, g.least[t])
-            idle = before[level - base] if off and 0 <= level - base < before.size else np.inf
-            first, last = (
-                max(level - g.most[t], base),
-                min(level - g.least[t], base + before.size - 1),
+            idle, open_ = self._choices(p, request, g.least[t])
+            costs = price(p.stock) * unit, price(p.make) * unit, price(p.setup)
+            periods.append(
+                (g.demand[t], g.lo[t], g.hi[t], g.least[t], g.most[t], *costs, idle, open_)
             )
-            make = np.inf
-            if on and first <= last:
-                c = price(p.make) * unit
-                k = np.arange(first, last + 1)
-                cost = before[first - base : last - base + 1] + c * (level - k)
-                at = int(np.argmin(cost))
-                make = float(cost[at]) + price(p.setup)
-            if make < idle:
-                if p.setup >= 0:
-                    x[p.setup] = 1.0
-                x[p.make] = (level - (first + at)) * unit
-                s = first + at
-            else:
-                s = level
-        # Per period a handful of rounded operations on terms no larger than these.
+        return ps, g, periods
+
+    @staticmethod
+    def _loss(ps: list[_Period], g: _Grid, request: PricingRequest) -> float:
+        """Rounding of the recursion: per period a handful of operations on terms no larger
+        than these."""
+        d, unit = request.d, 1.0 / g.scale
         top = np.maximum(np.abs(request.lb), np.minimum(np.abs(request.ub), INF))
         for t, p in enumerate(ps):
             span = max(abs(g.lo[t]), abs(g.hi[t]), g.most[t]) * unit
@@ -293,8 +251,38 @@ class LotSizingOracle:
                     top[j] = min(top[j], span)
         reach = 1.0 + max(max(abs(a), abs(b)) for a, b in zip(g.lo, g.hi)) * unit
         mag = float(np.abs(d) @ top) + reach * float(np.sum(np.abs(d)))
-        loss = 16.0 * (len(ps) + 2) * _EPS * mag
-        return PricingResult([x], best - loss, oracle=self.name)
+        return 16.0 * (len(ps) + 2) * _EPS * mag
+
+    def solve(self, request: PricingRequest) -> PricingResult:
+        """The recursion (in Rust), and its plan as a block point."""
+        from discopt._rust import price_lot_sizing_py
+
+        ps, g, periods = self._periods(request)
+        got = price_lot_sizing_py(periods)
+        if got is None:
+            return PricingResult([], math.inf, oracle=self.name)
+        best, plan = got
+        x, unit = np.zeros(request.block.n), 1.0 / g.scale
+        for p, (made, level) in zip(ps, plan):
+            if p.stock >= 0:
+                x[p.stock] = level * unit
+            if made >= 0:
+                x[p.make] = made * unit
+                if p.setup >= 0:
+                    x[p.setup] = 1.0
+        return PricingResult([x], best - self._loss(ps, g, request), oracle=self.name)
+
+    def probe(self, request: PricingRequest) -> dict[int, tuple[float, float]]:
+        """The minimum with each setup off and on."""
+        from discopt._rust import probe_lot_sizing_py
+
+        ps, g, periods = self._periods(request)
+        loss = 2.0 * self._loss(ps, g, request)  # two passes
+        return {
+            p.setup: (idle - loss, made - loss)
+            for p, (idle, made) in zip(ps, probe_lot_sizing_py(periods))
+            if p.setup >= 0
+        }
 
     @staticmethod
     def _choices(p: _Period, req: PricingRequest, least: int) -> tuple[bool, bool]:
@@ -302,26 +290,6 @@ class LotSizingOracle:
         if p.setup < 0:
             return least <= 0, p.make >= 0
         return least <= 0 and req.lb[p.setup] <= 0.0, req.ub[p.setup] >= 1.0
-
-
-def _slice(v: np.ndarray, start: int, size: int) -> np.ndarray:
-    """``v[start : start + size]``, infinite outside ``v``."""
-    out = np.full(size, np.inf)
-    a, b = max(0, start), min(v.size, start + size)
-    if a < b:
-        out[a - start : b - start] = v[a:b]
-    return out
-
-
-def _window_min(v: np.ndarray, start: int, width: int, size: int) -> np.ndarray:
-    """``min(v[k : k + width])`` for ``k = start .. start + size - 1``, infinite outside
-    ``v`` (van Herk's two running minima)."""
-    total = size + width - 1
-    blocks = -(-total // width)
-    w = _slice(v, start, blocks * width).reshape(blocks, width)
-    head = np.minimum.accumulate(w, axis=1).ravel()
-    tail = np.minimum.accumulate(w[:, ::-1], axis=1)[:, ::-1].ravel()
-    return np.minimum(tail[:size], head[width - 1 : width - 1 + size])
 
 
 __all__ = ["LotSizingOracle", "lot_sizing_form"]

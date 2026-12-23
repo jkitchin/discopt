@@ -45,6 +45,8 @@ class Heuristics:
         self.bpc = bpc
         self._monotone = self._monotone_rows()
         self._fixed_seen: set[bytes] = set()
+        self._every = max(1, bpc.cfg.heuristic_frequency)
+        self._due = 0  # the node count at which the heuristics run next
 
     def _monotone_rows(self) -> np.ndarray:
         """Coupling rows in which every block column only adds activity (``<=``/``==``)."""
@@ -65,8 +67,8 @@ class Heuristics:
         rec = recover(bpc.ref, master.columns, sol.lam, sol.static)
         if rec.integral or bpc.nonlinear:
             self._complete(rec.x, "recovery")
-        every = max(1, cfg.heuristic_frequency)
-        if not rec.integral and (root or bpc.stats.nodes % every == 0):
+        if not rec.integral and (root or bpc.stats.nodes >= self._due):
+            before = bpc.upper
             if cfg.rounding:
                 self._round(master, sol)
             for name in ("restricted_master", "neighborhood", "dive"):
@@ -78,6 +80,9 @@ class Heuristics:
                     self._neighborhood(rec.x)
                 if name == "dive" and cfg.diving != "none":
                     self._dives(node, master, sol)
+            first = max(1, cfg.heuristic_frequency)
+            self._every = first if root or bpc.upper < before else 2 * self._every
+            self._due = bpc.stats.nodes + self._every
         bpc.stats.heuristic_seconds += time.monotonic() - t0
 
     # ── completing a point ────────────────────────────────────
@@ -389,9 +394,9 @@ class Heuristics:
         moved: dict[int, Any] = {}
         for r in (*cuts, *rows):
             if isinstance(r, LinearRow):
-                moved[id(r)] = LinearRow(r.coef, r.static, r.sense, extra[id(r)], r.name)
+                moved[id(r)] = LinearRow(r.coef, r.static, r.sense, extra[id(r)], r.name, r.memo)
             else:
-                moved[id(r)] = FeatureRow(r.feature, r.sense, extra[id(r)], r.name)
+                moved[id(r)] = FeatureRow(r.feature, r.sense, extra[id(r)], r.name, r.memo)
         bpc.cuts = [moved[id(r)] for r in cuts]
         cur.rows = tuple(moved[id(r)] for r in rows)
         # A column that needs more of a row than is left cannot be in an integral solution.

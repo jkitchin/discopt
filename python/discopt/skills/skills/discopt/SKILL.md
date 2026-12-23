@@ -123,7 +123,7 @@ print(result.solver_stats["dantzig_wolfe"])
 
 The result means the same as for any other solve. Compare with the plain `m.solve()`: it is
 often faster on small models. `decomposition="auto"` picks this route when all pieces are
-copies of one knapsack (bin packing, cutting stock). Two-stage models fit `decomposition="benders"` instead.
+knapsacks in identical copies (bin packing with one or several bin sizes, cutting stock). Two-stage models fit `decomposition="benders"` instead.
 
 ## Files and other formats
 
