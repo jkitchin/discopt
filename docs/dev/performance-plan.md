@@ -27659,6 +27659,8 @@ Measured on the instance and on a lab copy of its restarted model (4 row orders)
   certified 0-2 of 7 orders at 20 s; aging plus `DISCOPT_HIGHS_SEARCH_SEPA` certified
   0/7 with lower bounds (52.1-54.7).
 
+Update: section 219 found the main cause, the restarted root's round cap.
+
 What would change this: fewer node-LP rows at the same root bound, or a root vertex that
 yields a better RENS neighbourhood. Neither is a faithful-port fix; both are new work.
 
@@ -29164,19 +29166,58 @@ Tracked in #2858. Measured before the merge.
 - **The primal side.** The incumbent stays at 10209.06 for 120 s. Given the optimal cutoff, one replay
   closes in 303 nodes and 22 s, and a second with relabelled columns does not close in 30 s.
 
-## 219. #2858: columns the dual ratio test skipped, and the cold primal behind it (2026-12-23)
+## 219. Strong-branching commits and symmetry: a false certificate; neos-911970's restarted root (2026-12-23)
+
+**Symptom.** The Rust MILP engine certified a wrong optimum on symmetric models. On random
+assignments of 9-15 items to 4-7 bins with two elastic capacities, 8 of 183 were certified above
+the optimum HiGHS proves (71 for 69, for example). Found while tracing neos-911970.
+
+**Cause.** When strong branching closes one side of a variable, `branch` commits the node to the
+other side and goes on probing. The path that `DISCOPT_HIGHS_SYM_SB_CHILDREN` reductions read is
+built in the node's own evaluation, so it lacked the commit while the domain already held it. The
+stabilizer then kept automorphisms that move the committed column, orbital fixing gave its bound
+to the whole orbit, and a probe that held the optimum was closed. HiGHS re-evaluates the committed
+child as a node, so its orbits see the branching. Exposed by default since 2026-12-21, when the
+flag graduated (section 193); on its panel, MIPLIB-38, the
+mistake changes the tree of enlight8 only, and not its answer.
+
+**Fix.** `BranchPseudocost::committed` appends the commit to the path. The flag stays ON.
+
+**Evidence.** Same generator, fixed build: 0 wrong of 322 certified solves (2 more hit the 8 s
+limit). MIPLIB-38, 20 s, 3 rounds, interleaved, 3 at a time on 4 cores, base `1cd60976`: 0
+incorrect of 228, certified 102 / 102, wall geomean of (t + 1 s) 1.009 (sd of the log ratio 0.039),
+node counts identical on 99 of the 102 solves both certify; the other 3 are enlight8 (1392 -> 1327).
+
+**neos-911970: what section 202.3 missed.** A restarted root may separate for at most
+`nseparounds` rounds. HiGHS adds the extra round after root RENS to that count; discopt's pass
+after RENS starts it again at 1. So when root RENS improves the incumbent and the root then
+restarts, the restarted root gets one round of cuts: on neos-911970 its bound falls from about 52
+to 23.26 and the tree has to win it back. Certified over 8 row/column orders at 40 s: `main` 3,
+the commit fix alone 4, HiGHS's count as well 7 (12-31 s).
+
+**HiGHS's count is not shipped: harmful on the panel.** Commit fix plus HiGHS's count against
+the same base: 0 incorrect of 228, but certified 102 -> **99** and wall geomean **1.12** on the 99
+solves both certify. Lost: mik-250-20-75-3 (4 s -> open at 20 s, 3 of 3). Slower:
+mik-250-20-75-1 (4.5 -> 12.3 s), 23588 (7.1 -> 13.8), 22433 (4.2 -> 8.0), mik-250-20-75-2 (3.2 ->
+7.2), fiber (2.2 -> 4.1). Faster: neos17 (10.6 -> 8.8). One round after a restart is therefore a
+deviation from HiGHS that pays on most restarting instances and costs neos-911970.
+
+What would change this: a rule that tells the two apart at the restart, such as going on
+separating while the restarted root's bound is below the bound it had before. Not tried.
+
+## 220. #2858: columns the dual ratio test skipped, and the cold primal behind it (2026-12-23)
 
 Asked for after section 218.5: why crudeoil_pooling_ct2's node LPs stall or fail, and what fixes it. All
 figures from a 4-core container.
 
-### 219.1 Where the time goes
+### 220.1 Where the time goes
 
 A tail. In a 40 s solve 31 of ct2's 940 node LPs took 57 % of the LP time (ct4: 29 of 508, 72 %). They report
 about 1,400 pivots each and spend about 20,000: the warm dual breaks down, the cold two-phase primal runs
 inside the scaled solve, and again on the unscaled matrix. 32 of them: 30.3 s here, 1.2 s in HiGHS without
 presolve, same verdicts.
 
-### 219.2 Why the dual breaks down
+### 220.2 Why the dual breaks down
 
 `build_candidates` skips a nonbasic column with `u - l <= tol` (1e-9) as fixed. Branching and propagation
 leave boxes about 1e-10 wide. The rays that failed to certify, dumped, had a row violation equal to what
@@ -29187,7 +29228,7 @@ the ratio test does not see, so no column repairs the row and no ray proves it i
 `DISCOPT_LP_DUAL_SLIVER_COLUMNS` offers those columns once no other is eligible. On 72 hard node LPs from
 trees the change was not developed on, uncertified exits go 135 -> 0.
 
-### 219.3 The routes
+### 220.3 The routes
 
 `DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES`: warm dual (capped at `m/2 + 200` pivots), presolve + cold dual
 (`2m + 200`), warm dual at tolerance 1e-7, full cold dual, and only then the old route.
@@ -29202,7 +29243,7 @@ trees the change was not developed on, uncertified exits go 135 -> 0.
 The routes column is the routes as tuned before the sliver rule (no final cold dual). Every verdict agrees
 with HiGHS. Tree rows are one run each, before section 218's branching change was merged.
 
-### 219.4 Whole solves and panel
+### 220.4 Whole solves and panel
 
 Both flags together, on `main` with section 218 merged. ct2, 120 s, 3 interleaved runs with four solves
 sharing the machine: OFF certified 2 of 3 (73 and 89 s, one limit), ON 3 of 3 (62, 66 and 69 s).
@@ -29223,7 +29264,7 @@ ex1252a is an edge of the 20 s limit: its bound reaches the optimum and the incu
 it certifies 3/3 in both arms; over ten limits from 18 to 90 s ON certified 9 (12.4 to 13.3 s), OFF 10 (13.6
 to 15.0 s). The orth loss is the routes', not the sliver rule's, and is real; why was not found.
 
-### 219.5 Tried and dropped
+### 220.5 Tried and dropped
 
 - **Tolerance 1e-7 for every node LP.** Halves the time on the captured LPs (97 -> 51 s), worse in the tree.
 - **A larger pivot when the chosen one is tiny** (thresholds 1e-7, 1e-5, 1e-3): 112 -> 107, 85, 87 s, cold
@@ -29231,7 +29272,7 @@ to 15.0 s). The orth loss is the routes', not the sliver rule's, and is real; wh
 - **Perturbing first, noise rows, dual phase 1**, one at a time on 73 LPs (64.5 s): 51.6, 59.9, 63.8 s;
   all three 44.3 s.
 
-### 219.6 What is left on the class
+### 220.6 What is left on the class
 
 ct4's bound sits at its optimum (13258.33 against 13258.26) and its incumbent at 13207.5 until the limit, in
 both arms. ct2's incumbent is also what it waits for: its tree bound is at the optimum well before the point is found.
