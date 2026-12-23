@@ -119,21 +119,63 @@ class _OutOfBudget(Exception):
     pass
 
 
+def _array_row_sources(evaluator: Any) -> Optional[tuple[Any, Any, bool, list]]:
+    """:func:`~discopt.solvers.convex_node_bound._row_sources` for a model with a body
+    whose shape the modeling layer does not record (``dm.sum(x, axis=1)``, ``W @ x``)."""
+    from discopt._relax.scalarize import static_shape
+    from discopt.modeling.core import IndexExpression, builder_row_of
+
+    model = getattr(evaluator, "_model", None)
+    constraints = getattr(evaluator, "_source_constraints", None)
+    negate = getattr(evaluator, "_negate", None)
+    if model is None or constraints is None or negate is None or model._objective is None:
+        return None
+    if getattr(evaluator, "_holes", None):
+        return None
+    rows: list = []
+    for c in constraints:
+        shape = static_shape(c.body)
+        if shape is None:
+            return None
+        if builder_row_of(c) is not None:
+            rows.extend([None] * int(np.prod(shape)))
+        elif shape == ():
+            rows.append(c.body)
+        else:  # the evaluator's rows, in C order
+            rows.extend(IndexExpression(c.body, idx) for idx in np.ndindex(*shape))
+    if len(rows) != int(evaluator.n_constraints):
+        return None
+    return model, model._objective_expression(), bool(negate), rows
+
+
 def poly_model(
     evaluator: Any, lb: np.ndarray, ub: np.ndarray, integer: Sequence[int], senses: Sequence[str]
 ) -> Optional[PolyModel]:
     """The model behind ``evaluator``, or ``None`` when its rows have no readable source."""
-    from discopt._relax.tangent_rounding import _base_evaluator, _Monomials, _row_errors
+    from discopt._relax.tangent_rounding import (
+        _base_evaluator,
+        _Monomials,
+        _row_errors,
+        _RunningError,
+    )
 
     base = _base_evaluator(evaluator)
     state = _row_errors(base)
     n = int(np.size(lb))
-    if state.sources is None or len(senses) != int(base.n_constraints):
+    if len(senses) != int(base.n_constraints):
         return None
+    sources = state.sources or _array_row_sources(base)
+    if sources is None:
+        return None
+    model, objective_expr, negate, row_exprs = sources
     pinned = np.zeros(n, dtype=bool)
+    array_nodes = [_MAX_SIZE]
 
     def terms_of(row: Optional[int]) -> Optional[_Terms]:
         run = state.running(row)
+        expr = objective_expr if row is None else row_exprs[row]
+        if run is None and expr is not None:  # an array form, or not a sum of terms
+            run = _RunningError.compile(expr, model, array_nodes)
         return None if run is None else _Monomials.expand(run)
 
     rows = []
@@ -155,7 +197,7 @@ def poly_model(
     if objective is None:
         # The evaluator has no structure for the gradient alone, so nothing may move.
         return None
-    if state.sources[2]:
+    if negate:
         objective = {key: -c for key, c in objective.items()}
     is_int = np.zeros(n, dtype=bool)
     is_int[np.asarray(list(integer), dtype=np.intp)] = True

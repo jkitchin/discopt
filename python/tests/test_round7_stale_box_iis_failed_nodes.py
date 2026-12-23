@@ -178,5 +178,9 @@ def _eight_points() -> Model:
 
 def test_a_failed_node_with_integers_left_is_split_not_dropped(monkeypatch):
     assert _eight_points().solve(time_limit=30).status == "infeasible"
+    # The LP relaxation proves this model by itself, with or without the split. Nodes
+    # fail, and the split is what decides, on the route without it.
+    monkeypatch.setenv("DISCOPT_INTRINSIC_INT_LP", "0")
+    assert _eight_points().solve(time_limit=30).status == "infeasible"
     monkeypatch.setenv("DISCOPT_FAILED_NODE_INT_SPLIT", "0")
     assert _eight_points().solve(time_limit=30).status == "unknown"

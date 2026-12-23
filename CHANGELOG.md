@@ -50,6 +50,14 @@ The release procedure that produces these entries is documented in
   on until the earlier bound is back when that round did nothing, and runs its root heuristic on
   restarted roots again. MIPLIB's neos-911970 solves in 14 to 29 s on 7 of 8 row orders (4 of 8 in
   40 s before). `DISCOPT_HIGHS_RESTART_ROUND_EXTEND=0` turns it off.
+- **Small infeasible integer models with `abs`, `max` or `min` no longer end in `time_limit`.**
+  When the integers appear only inside such functions, the solver dropped its linear
+  relaxation, and with it the infeasibility proof. `DISCOPT_INTRINSIC_INT_LP=0` restores the
+  old behaviour.
+- **Interchangeable clusters are detected in array form too.** `dm.sum(x, axis=1) == 1`,
+  `load >= W @ x` and `dm.sum(load**2)` now get the same reduction as the written-out sums.
+- **Standalone heuristics check their inputs.** Counts such as `max_work` and `max_nodes` must
+  be positive integers, and a start or incumbent with masked entries is refused.
 - **The Rust MILP engine no longer certifies a wrong optimum on some symmetric models.** After
   strong branching fixed a variable at a node, later probes there applied orbital fixing as if
   it had not been branched on, and could close the branch that held the optimum. It affected

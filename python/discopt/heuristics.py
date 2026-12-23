@@ -163,7 +163,7 @@ def _int_mask(model) -> np.ndarray:
 
 def _to_flat(model, point: Any, what: str) -> np.ndarray:
     """``point`` (array, Variable/name dict, HeuristicResult, SolveResult) -> flat."""
-    from discopt.modeling.core import SolveResult
+    from discopt.modeling.core import SolveResult, _refuse_masked
 
     if isinstance(point, HeuristicResult):
         if point.x_flat is None:
@@ -180,16 +180,31 @@ def _to_flat(model, point: Any, what: str) -> np.ndarray:
         for v in model._variables:
             if v.name not in by_name:
                 raise ValueError(f"{what} has no value for variable {v.name!r}")
+            _refuse_masked(by_name[v.name], f"{what}[{v.name!r}]")
             arr = np.asarray(by_name[v.name], dtype=np.float64).reshape(-1)
             if arr.size != v.size:
                 raise ValueError(f"{what}[{v.name!r}] has {arr.size} values, expected {v.size}")
             parts.append(arr)
         flat = np.concatenate(parts) if parts else np.zeros(0)
     else:
+        _refuse_masked(point, what)
         flat = np.asarray(point, dtype=np.float64).reshape(-1)
     if flat.size != n:
         raise ValueError(f"{what} has {flat.size} entries, the model has {n} variable slots")
     return flat.copy()
+
+
+def _count_option(where: str, options: dict, name: str, default: int) -> int:
+    """Pop a count option (an integer >= 1), refusing anything else.
+
+    ``int(...)`` alone truncated ``2.7``, accepted ``True`` and ``"5"``, and let zero
+    and negative counts through as "one unit of work".
+    """
+    value = options.pop(name, default)
+    ok = isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+    if not ok or value < 1:
+        raise ValueError(f"{where}: {name} must be a positive integer, got {value!r}")
+    return int(value)
 
 
 def _to_dict(model, flat: np.ndarray) -> dict:
@@ -1619,11 +1634,11 @@ def undercover(
         lp_mode = "first" if undercover_lp_ref_enabled() else "off"
     if lp_mode not in ("first", "only", "off"):
         raise ValueError(f"undercover: lp_reference must be first, only or off, got {lp_mode!r}")
+    max_nodes = _count_option("undercover", options, "max_nodes", 1_000_000)
     run = _Run(
         model, "undercover", start, time_limit, deterministic, options, need_start=lp_mode != "only"
     )
     post_nlp = bool(run.options.pop("post_nlp", True))
-    max_nodes = int(run.options.pop("max_nodes", 1_000_000))
     if run.options:
         run.close()
         raise TypeError(f"undercover: unknown options {sorted(run.options)}")
@@ -1688,11 +1703,11 @@ def nonconvex_pump(
     ``trace`` (per iteration: the L1 distance of the MILP point to the NLP point,
     the L2 distance back, and the event that restarted the pump, if any).
     """
-    run = _Run(model, "nonconvex_pump", start, time_limit, deterministic, options)
     from discopt._relax.nonconvex_pump import MAX_ITERATIONS, PumpStats
     from discopt._relax.nonconvex_pump import nonconvex_pump as _pump
 
-    max_iterations = int(run.options.pop("max_iterations", MAX_ITERATIONS))
+    max_iterations = _count_option("nonconvex_pump", options, "max_iterations", MAX_ITERATIONS)
+    run = _Run(model, "nonconvex_pump", start, time_limit, deterministic, options)
     if run.options:
         run.close()
         raise TypeError(f"nonconvex_pump: unknown options {sorted(run.options)}")
@@ -1755,14 +1770,14 @@ def lp_feasibility_pump(
     ``stats``: the pump's counters (``built``, ``rounds``, ``subnlps``, ``yielded``,
     ``restarts``, ...) and ``candidates_rejected``.
     """
-    run = _Run(
-        model, "lp_feasibility_pump", start, time_limit, deterministic, options, need_start=False
-    )
     from discopt._relax.lp_feasibility_pump import MAX_ROUNDS
     from discopt._relax.lp_feasibility_pump import lp_feasibility_pump as _pump
     from discopt.validation.feasibility import verify_point
 
-    max_rounds = int(run.options.pop("max_rounds", MAX_ROUNDS))
+    max_rounds = _count_option("lp_feasibility_pump", options, "max_rounds", MAX_ROUNDS)
+    run = _Run(
+        model, "lp_feasibility_pump", start, time_limit, deterministic, options, need_start=False
+    )
     if run.options:
         run.close()
         raise TypeError(f"lp_feasibility_pump: unknown options {sorted(run.options)}")
@@ -2187,7 +2202,7 @@ def _lns_common(
     pool_arg = options.pop("pool", None)
     lower_bound = options.pop("lower_bound", None)
     root = options.pop("root", None)
-    max_nodes = int(options.pop("max_nodes", 5000))
+    max_nodes = _count_option(name, options, "max_nodes", 5000)
     minimprove = float(options.pop("minimprove", 0.01))
     kw = {k: options.pop(k) for k in known if k in options}
     run = _Run(model, name, start, time_limit, deterministic, options, need_start=False)
@@ -2464,7 +2479,7 @@ def integer_neighborhood(
     ``stats`` holds the work done and the counts of MILPs, sub-NLPs, verified
     completions, improvements, revisits and distinct assignments.
     """
-    max_work = int(options.pop("max_work", 500))
+    max_work = _count_option("integer_neighborhood", options, "max_work", 500)
     run = _Run(
         model, "integer_neighborhood", None, time_limit, deterministic, options, need_start=False
     )
