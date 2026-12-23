@@ -45,6 +45,11 @@ The release procedure that produces these entries is documented in
   enclosure (135 ms on `smallinvDAX`). A tighter bound for polynomial rows now sits between
   the two; the 30 `smallinvDAX` instances certify within 30 s again.
   `DISCOPT_TANGENT_MONOMIAL_SLACK=0` turns it off.
+- **Convex models that assign items to interchangeable clusters solve faster (#2838).** The
+  outer-approximation route searched every relabelling of the clusters. It now finds clusters
+  that can be swapped without changing the model, checks each swap exactly, and removes the
+  copies. `netmod_kar1` certifies within 30 s again. `DISCOPT_OA_BLOCK_SYMMETRY=0`
+  turns it off.
 - **Large models no longer run past `time_limit` in the geometric-programming check (#2846).**
   The check searched the whole variable list once per variable use. `dtoc5` (99,999 variables),
   still running 60 s past a 30 s limit before, now returns in 31 s. Also fixed: declaring new

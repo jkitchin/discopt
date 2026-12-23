@@ -28969,3 +28969,48 @@ ratio on the 197 both certify 1.001; node ratio 0.965 on the 57 of them whose tr
 `maxmineig2_propagation_box.npz`, 5.7 kB): one from which the tree learns the row and, with `=0`,
 certifies 0.40576 in 17 nodes, and one that the model's own rows empty. Rust tests cover the row, the
 reverse product step and the random specs.
+
+## 216. #2838: netmod_kar1 proves every relabelling of its clusters (2026-12-23)
+
+After the tangent slack of #2838 was repaired, `netmod_kar1` still missed 30 s: 37 and 39 s on an
+idle machine, 5,476 nodes both times.
+
+**Falsified first** (60 s, 5 perturbations of the slack each, 3 solves at a time):
+
+- *The slack is the cost.* It takes about 0.1 s of the solve.
+- *The master should see the bounds the rows imply.* Certified 2 of 5, against 3 of 5 without.
+- *One epigraph column per separable square of the objective.* 0 of 5; with both, 2 of 5.
+
+**Cause.** 34 nodes are assigned to 4 clusters that are alike, so each solution has 24 copies. The
+MILP engine detects this, but turns symmetry off for a search with callbacks, which the LP/NLP
+master always is. The symmetry is also hidden: 57 of the 312 edge columns are declared free and
+the others `>= 0`, though no optimum uses an edge column below 0.
+
+**Entry experiment.** Those 57 bounds raised to 0 and 6 binaries fixed by hand: 5,476 -> 652 nodes,
+56 -> 12.7 s (two solves at once). `netmod_kar2`: 4,480 -> 582 nodes. The bounds alone: 4,768 nodes.
+
+**Shipped: `DISCOPT_OA_BLOCK_SYMMETRY`** (`_relax/block_symmetry.py`, default ON, `=0` opts out).
+The argument is in the module docstring. `netmod_kar1` certifies in 11.7 s on the idle machine.
+
+**Soundness.** 4,500 random assignment models, half with one coefficient, cost or bound damaged:
+3,552 got a reduced box, and SciPy's MILP optimum on it was compared with the full box. 45 differed
+by its 1e-6 integrality tolerance or in the infeasible status; all 45 are equal when every 0/1
+assignment is enumerated.
+
+**Section 5 panel** (`flag_onoff_corpus_panel.py`, 3 jobs, 2 repetitions):
+
+- *In-repo corpus*, 74 `.nl`, 20 s: 0 problems, 284 incumbent checks, certified 115 -> 116 of 148
+  (`cvxnonsep_psig30`, by the clock), wall geomean 0.995, sd of the log ratio 0.11 against 0.13
+  between OFF repetitions. The pass finds nothing to break in this corpus, so it only shows
+  absence of harm.
+- *27 other MINLPLib models*, 30 s: certified 30 -> 34 of 54. `netmod_kar1` and `netmod_kar2` go
+  from 0 of 2 to 2 of 2 each. 2 rows are flagged, both `p_ball_15b_5p_2d_m`, one with the flag ON
+  and one with it OFF: on a timeout the returned point violates rows by up to 8e-5. The pass fixes
+  nothing there, and at 60 s both arms take 4,438 nodes to the same bound. That defect is open.
+- *Reach.* It applies to 6 of the 101 models: `netmod_dol1`, `netmod_kar1`, `netmod_kar2` and three
+  `graphpart`, which solve on the HiGHS MILP route instead. At 60 s `netmod_dol1`'s bound is -0.646
+  against -0.810 (optimum -0.560). `netmod_dol2` already carries this fixing in its own rows.
+- *Cost.* At most 1.1 s, on models of about 2,000 columns; 0.12 s on `netmod_kar1`.
+
+**Provisional.** These figures were taken with `solve_lp_nlp_bb` missing its absolute-gap wrapper
+(a slip in this change, in both arms, since fixed). The panel is being re-run on the fixed code.
