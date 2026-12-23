@@ -2479,6 +2479,7 @@ fn node_local_gmi_bound(
                     deadline: ctx.deadline,
                     open_nodes: None,
                     col_dual: None,
+                    dse: lp.basis.dse.as_deref(),
                 },
                 &crate::lp::highs_cutgen::bridge::NodeSepa {
                     node_l: &lp.l[..ctx.ns],
@@ -12253,6 +12254,7 @@ fn solve_milp_node_search(
                         deadline,
                         open_nodes: None,
                         col_dual: None,
+                        dse: root.basis.dse.as_deref(),
                     });
                     crate::profile::incr_by(crate::profile::Ctr::SepCmirCuts, rc.generated as u64);
                     let remaining = opts.root_cuts - total_cuts;
@@ -29833,6 +29835,7 @@ mod sepa_cutoff_box_tests {
             deadline: None,
             open_nodes: None,
             col_dual: None,
+            dse: None,
         }
     }
 
@@ -29995,6 +29998,7 @@ mod sepa_clique_tests {
             deadline: None,
             open_nodes: None,
             col_dual: None,
+            dse: None,
         });
         // Every binary point satisfying the rows: 0 and the unit vectors.
         let keep: [[f64; NS]; 4] = [
@@ -30151,6 +30155,7 @@ mod root_probe_tests {
                     deadline: None,
                     open_nodes: None,
                     col_dual: None,
+                    dse: None,
                 });
             }
             if keep.is_empty() {
