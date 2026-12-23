@@ -109,6 +109,37 @@ def flat_index_in_shape(index: Any, shape: tuple[int, ...]) -> int | None:
     return flat
 
 
+def resolve_element(expr: Expression) -> tuple[Variable, int] | None:
+    """``(x, flat)`` when ``expr`` is one element of an array variable ``x``, else ``None``.
+
+    ``expr`` is an ``IndexExpression`` whose base is a ``Variable``, or an all-integer
+    chain of them ending at one (:func:`resolve_scalar_slot` has why a chain is exact).
+    ``flat`` is the C-order position within ``x``.
+    """
+    base: Expression = expr
+    parts: list[tuple] = []
+    while isinstance(base, IndexExpression):
+        index = base.index
+        parts.append(index if isinstance(index, tuple) else (index,))
+        base = base.base
+    if not parts or not isinstance(base, Variable):
+        return None
+    shape = tuple(base.shape or ())
+    if not shape:
+        return None
+
+    joined = parts[0]
+    if len(parts) > 1:
+        # Every part of a chain must be all-integer for the parts to
+        # concatenate; `flat_index_in_shape` then range-checks each element
+        # against its own axis and refuses a partial or over-long result.
+        joined = tuple(i for part in reversed(parts) for i in part)
+        if any(isinstance(i, bool) or not isinstance(i, (int, np.integer)) for i in joined):
+            return None
+    flat = flat_index_in_shape(joined, shape)
+    return None if flat is None else (base, flat)
+
+
 def resolve_scalar_slot(expr: Expression, model: Model) -> int | None:
     """Flat ``x`` slot named by ``expr``, or ``None`` if it does not name exactly one.
 
@@ -153,30 +184,8 @@ def resolve_scalar_slot(expr: Expression, model: Model) -> int | None:
             return model._flat_var_offset(expr)
         return None
 
-    if not isinstance(expr, IndexExpression):
+    element = resolve_element(expr)
+    if element is None:
         return None
-    base: Expression = expr
-    parts: list[tuple] = []
-    while isinstance(base, IndexExpression):
-        index = base.index
-        parts.append(index if isinstance(index, tuple) else (index,))
-        base = base.base
-    if not isinstance(base, Variable):
-        return None
-    shape = tuple(base.shape or ())
-    if not shape:
-        return None
-
-    if len(parts) == 1:
-        flat = flat_index_in_shape(expr.index, shape)
-    else:
-        # Every part of a chain must be all-integer for the parts to
-        # concatenate; `flat_index_in_shape` then range-checks each element
-        # against its own axis and refuses a partial or over-long result.
-        joined = tuple(i for part in reversed(parts) for i in part)
-        if any(isinstance(i, bool) or not isinstance(i, (int, np.integer)) for i in joined):
-            return None
-        flat = flat_index_in_shape(joined, shape)
-    if flat is None:
-        return None
-    return model._flat_var_offset(base) + flat
+    var, flat = element
+    return model._flat_var_offset(var) + flat

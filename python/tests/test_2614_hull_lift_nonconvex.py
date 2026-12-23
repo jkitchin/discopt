@@ -9,8 +9,9 @@ kernel's node LPs over such boxes were infeasible but uncertifiable, and the tre
 stalled at -0.76 against the optimum 1.194 (~150k nodes at 120 s); lifted, it
 certifies in 16 nodes. Pinned here:
 
-* default OFF (reverted on review of #2633); ``=0`` keeps the eps-perspective;
-* flag ON: the row is ``y g(t)`` with ``v - y t = 0`` (no division), counted;
+* default ON since 2026-12-23 (graduated, reverted on review of #2633, then re-graduated
+  once the affine link fixed that stall); ``=0`` keeps the eps-perspective;
+* flag ON: the row is ``y g(t)`` with ``t = v + r (1 - y)`` (no division), counted;
 * a row the detector proves convex keeps the eps-perspective (the retired
   ``DISCOPT_HULL_LIFTED_PERSPECTIVE`` lost GDPlib eight_process lifting convex rows);
 * a row with no finite enclosure on its disjunct's box keeps it too, counted;
@@ -73,15 +74,16 @@ def _nonlinear_rows(low):
     return [c for c in low._constraints if not _is_linear(c.body)]
 
 
-def test_flag_is_default_off(monkeypatch):
-    """Graduated, then reverted on review of #2633: harmful on competing lifted
-    disjuncts (``test_competing_disjuncts_certify_in_few_nodes_by_default``)."""
+def test_flag_is_default_on(monkeypatch):
+    """Reverted once on review of #2633 (harmful on competing lifted disjuncts); on
+    again since the affine link, with which that model certifies in 11 nodes
+    (``test_competing_disjuncts_certify_in_few_nodes_by_default``)."""
     from discopt.solver_tuning import SolverTuning
 
     monkeypatch.delenv(FLAG, raising=False)
-    assert SolverTuning().hull_lift_nonconvex is False
-    monkeypatch.setenv(FLAG, "1")
     assert SolverTuning().hull_lift_nonconvex is True
+    monkeypatch.setenv(FLAG, "0")
+    assert SolverTuning().hull_lift_nonconvex is False
 
 
 def test_flag_off_keeps_the_eps_perspective(monkeypatch):
@@ -204,10 +206,10 @@ def _competing():
 
 
 def test_competing_disjuncts_certify_in_few_nodes_by_default(monkeypatch):
-    """Node-count pin for the shape that reverted the lift's graduation: by default
-    (eps-perspective) it certifies -2.1191377 in 13 nodes; lifted it timed out at
-    30 s after about 500k nodes (gap about 5e-3). A default that regressed there would
-    fail this budget."""
+    """Node-count pin for the shape that once reverted the lift's graduation: with the
+    bilinear link ``v = y t`` it timed out after 130k-500k nodes (gap about 5e-3),
+    because ``t`` was free when its disjunct was off. The affine link certifies it in
+    11 nodes (13 with the eps-perspective)."""
     monkeypatch.delenv(FLAG, raising=False)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

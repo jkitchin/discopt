@@ -5579,6 +5579,12 @@ def _try_native_spatial_kernel(
     if _kernel_pseudocost_branching_enabled():
         solve_kwargs["pseudocost_branching"] = True
         solve_kwargs["pseudocost_reliability"] = _kernel_pseudocost_reliability()
+        # #2847: rank by inference while pseudocosts are uninformative.
+        if _kernel_inference_branching_enabled():
+            solve_kwargs["inference_weight"] = _KERNEL_INFERENCE_WEIGHT
+        # #2847: strong-branching LPs start from the node's basis, iteration-capped.
+        if _kernel_strong_branch_warm_enabled():
+            solve_kwargs["strong_branch_warm"] = True
     # ``deterministic`` makes every role-2 wall budget inert; the kernel's one
     # clock-read decision besides its deadline (the reliability pass's
     # affordability test) is one of them, so it is handed the mode too.
@@ -16484,6 +16490,51 @@ def _kernel_pseudocost_reliability() -> int:
     return max(0, int(os.environ.get("DISCOPT_KERNEL_PSEUDOCOST_RELIABILITY", "1") or 0))
 
 
+#: #2847: weight of a side's relative box reduction next to its relative LP gain in the
+#: kernel's integer branching score (``SpatialTreeConfig::inference_weight``).
+_KERNEL_INFERENCE_WEIGHT = 0.3
+
+
+def _kernel_inference_branching_enabled() -> bool:
+    """#2847: ``DISCOPT_KERNEL_INFERENCE_BRANCHING`` (default ON; ``0`` opts out): the
+    kernel's integer branching ranks columns by what bound propagation closed after
+    earlier branchings while pseudocosts are uninformative.
+
+    Pseudocosts are all zero while the LP bound does not move, and the pick then fell
+    to the lowest column index: renumbering the binaries of sfacloc2_4_95 moved its
+    40 s bound between 0.40 and 5.28. SCIP solves that instance with its reliability
+    rule, which has an inference term, and not with most-infeasible branching. The
+    score is used only while no candidate is expected to close 1% of the open gap;
+    without that gate it loosened models whose pseudocosts are informative (synheat,
+    genpooling_lee2). Branching order only: no bound or verdict rests on it.
+
+    Graduated 2026-12-23 with ``DISCOPT_KERNEL_STRONG_BRANCH_WARM`` on their
+    section-5 panel (105 MINLPLib instances the rule reaches, 30 s, 2 repetitions):
+    cert-clean, certified 59 -> 59 and 60 -> 61, bounds beyond the spread better on 10
+    and looser on 4 (heatexch_spec1, sfacloc1_2_80, sfacloc2_3_90, tln12).
+    Performance-plan section 218. Read at call time.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_INFERENCE_BRANCHING", default=True)
+
+
+def _kernel_strong_branch_warm_enabled() -> bool:
+    """#2847: ``DISCOPT_KERNEL_STRONG_BRANCH_WARM`` (default ON; ``0`` opts out): start
+    the kernel's strong-branching LPs from the branched node's basis, stopped at twice
+    the mean node pivots (100 to 500), instead of solving them cold and uncapped.
+
+    Those LPs only fill pseudocosts, so no bound or verdict rests on them. On
+    crudeoil_pooling_ct2 a handful of uncapped ones took most of the solve. Alone (69
+    instances, 30 s): certified 23 -> 24, none lost, bounds 9 better and 6 looser,
+    i.e. neutral. Graduated 2026-12-23 in the bundle described at
+    ``DISCOPT_KERNEL_INFERENCE_BRANCHING``. Read at call time.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_STRONG_BRANCH_WARM", default=True)
+
+
 def _kernel_convex_cut_rounds() -> Optional[tuple[int, int]]:
     """#1962: ``DISCOPT_KERNEL_CONVEX_CUTS`` -- separate outer-approximation cuts of
     the certified convex quadratic forms over lifted product columns at every node of
@@ -24761,11 +24812,14 @@ def solve_model(
                             _dcb_budget = min(0.25 * float(time_limit), 150.0)
                             if _dcb_budget < 45.0:
                                 raise _DcbSkip()
+                            # Never past the solve's own deadline.
+                            _dcb_budget = min(_dcb_budget, max(_remaining_budget(), 0.0))
                             _dcb_lb, _dcb_ub = _dcb_flat(model)
                             _dcb = compute_disjunctive_config_bound(
                                 model,
                                 np.asarray(_dcb_lb, dtype=np.float64),
                                 np.asarray(_dcb_ub, dtype=np.float64),
+                                # Clamped to what is left, like every other root carve.
                                 deadline=_role2_deadline(time.perf_counter() + _dcb_budget),
                                 # The wall deadline governs in-solve; the leaf
                                 # cap is a runaway backstop only (the module
@@ -29393,7 +29447,9 @@ def solve_model(
                     ub=np.asarray(batch_ub[i], dtype=np.float64),
                     rounds=_PER_NODE_OBBT_ROUNDS,
                     incumbent_cutoff=_pn_cutoff,
-                    deadline=_role2_deadline(_t_pn + _PER_NODE_OBBT_PER_NODE_S),
+                    # Never past the solve's own deadline: the 3 s node slice alone let a
+                    # solve with 0.1 s left run a sweep to 3 s over ``time_limit``.
+                    deadline=_role2_deadline(min(_t_pn + _PER_NODE_OBBT_PER_NODE_S, _deadline)),
                     time_limit_per_lp=_PER_NODE_OBBT_PER_LP_S,
                     prefer_pounce=nlp_solver == "pounce",
                     top_k=_pn_obbt_topk,

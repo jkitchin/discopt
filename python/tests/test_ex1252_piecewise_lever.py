@@ -84,7 +84,7 @@ def test_every_lever_inert_at_loosest_node(loosest_node, opts):
     """No available strengthener lifts the bound off the objective-constant floor.
 
     Also a soundness pin: the bound never exceeds the true in-node optimum
-    (128893.74) — an over-tightening would be unsound.
+    (128893.7410135) — an over-tightening would be unsound.
     """
     r, lb, ub = loosest_node
     b = _bound(r, lb, ub, **opts)
@@ -93,7 +93,7 @@ def test_every_lever_inert_at_loosest_node(loosest_node, opts):
         "If this changed, a coupling-relaxation lever landed — re-run the entry "
         "experiment and update performance-plan.md §6."
     )
-    assert b <= 128893.74 + 1e-3, "bound above the true optimum is unsound"
+    assert b <= 128893.7410135 + 1e-3, "bound above the true optimum is unsound"
 
 
 def test_root_cause_x15_coupling_relaxes_to_lower_bound(loosest_node):

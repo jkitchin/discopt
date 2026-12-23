@@ -260,6 +260,14 @@ dual bound**, not merely a feasible value. Two guards enforce this:
   The longer distance makes the running error bound of a long polynomial row exceed what may
   be used directly; `_Monomials` then bounds each slope by the terms its own column is in,
   before the interval enclosure is tried (#2838).
+- **Block symmetry before the LP/NLP master (`_relax/block_symmetry.py`, #2838).** Not a
+  relaxation: it removes feasible points, whole relabelled copies of others, and keeps the
+  optimal value. It needs a packing or assignment row over binaries and column permutations
+  verified exactly on the expanded polynomial rows; columns of any other row are pinned. It
+  fixes the entries above the diagonal of the partitioning orbitope (Kaibel and Pfetsch 2008,
+  `kaibel2008packing`) and may first raise continuous bounds that no optimum needs. A point it
+  removes is still a point of the model, so do not test it with "no valid point cut": test
+  that every orbit keeps a member (`test_block_symmetry.py`).
 
 **Practical rule:** the rigorous dual-bound paths are **LP** (default for relaxable
 nonlinearity), **α-BB**, and the **spatial B&B** that branches on them; the convex-NLP

@@ -29002,3 +29002,164 @@ again. The cutoff refusal is unchanged.
   no substitution occurs, so that one is timing.
 - Node counts are identical on every solve both arms certify (97); wall geomean of (t + 1 s) 0.99
   (sd of the log ratio 0.03). Substitutions reach a restart only on fiber and supportcase16.
+
+## 217. #2838: netmod_kar1 proves every relabelling of its clusters (2026-12-23)
+
+After the tangent slack of #2838 was repaired, `netmod_kar1` still missed 30 s: 37 and 39 s on an
+idle machine, 5,476 nodes both times.
+
+**Falsified first** (60 s, 5 perturbations of the slack each, 3 solves at a time):
+
+- *The slack is the cost.* It takes about 0.1 s of the solve.
+- *The master should see the bounds the rows imply.* Certified 2 of 5, against 3 of 5 without.
+- *One epigraph column per separable square of the objective.* 0 of 5; with both, 2 of 5.
+
+**Cause.** 34 nodes are assigned to 4 clusters that are alike, so each solution has 24 copies. The
+MILP engine detects this, but turns symmetry off for a search with callbacks, which the LP/NLP
+master always is. The symmetry is also hidden: 57 of the 312 edge columns are declared free and
+the others `>= 0`, though no optimum uses an edge column below 0.
+
+**Entry experiment.** Those 57 bounds raised to 0 and 6 binaries fixed by hand: 5,476 -> 652 nodes,
+56 -> 12.7 s (two solves at once). `netmod_kar2`: 4,480 -> 582 nodes. The bounds alone: 4,768 nodes.
+
+**Shipped: `DISCOPT_OA_BLOCK_SYMMETRY`** (`_relax/block_symmetry.py`, default ON, `=0` opts out).
+The argument is in the module docstring. `netmod_kar1` certifies in 13.2 to 15.5 s (3 runs, 44 to
+70 nodes).
+
+**Soundness.** 4,500 random assignment models, half with one coefficient, cost or bound damaged:
+3,552 got a reduced box, and SciPy's MILP optimum on it was compared with the full box. 45 differed
+by its 1e-6 integrality tolerance or in the infeasible status; all 45 are equal when every 0/1
+assignment is enumerated.
+
+**Section 5 panel** (`flag_onoff_corpus_panel.py`, 3 jobs, 2 repetitions; load 4 to 11):
+
+- *In-repo corpus*, 74 `.nl`, 20 s: 0 problems, 283 incumbent checks, certified 115 = 115 of 148,
+  none gained or lost, wall geomean 0.993, sd of the log ratio 0.13 against 0.15 between OFF
+  repetitions. The pass finds nothing to break in this corpus, so it only shows absence of harm.
+- *27 other MINLPLib models*, 30 s: certified 28 -> 33 of 54, none lost. `netmod_kar1` and
+  `netmod_kar2` go from 0 of 2 to 2 of 2 each. The fifth is `p_ball_15b_5p_2d_m`, by the clock:
+  the pass fixes nothing there. That model is also the only one flagged, in both arms, by
+  the script's tolerance: it allows a flat 1e-5, while the solver judges a row relative to its
+  scale. The worst row is off by 8.3e-5 at scale 133 (6.3e-7), and `verify_point` accepts the point.
+- *Reach.* It applies to 6 of the 101 models: `netmod_dol1`, `netmod_kar1`, `netmod_kar2` and three
+  `graphpart`, which solve on the HiGHS MILP route instead. At 30 s `netmod_dol1`'s bound is -0.695
+  against -0.833 (optimum -0.560). `netmod_dol2` already carries this fixing in its own rows.
+- *Cost.* At most 1.1 s, on models of about 2,000 columns; 0.13 s on `netmod_kar1`.
+  The search stops after 1,000,000 terms read (2 to 3 s), not on a clock (#912); the most any of
+  these models takes is 370,020 (`netmod_dol1`). The panel ran with a 2 s clock instead, which
+  never fired; the box is identical on all 101 models.
+
+A first run of the panel was discarded: `solve_lp_nlp_bb` had lost its absolute-gap wrapper to a
+slip in this change. mypy showed it and no test did; `test_2730_oa_abs_gap.py` now does.
+
+Graduated: cert-clean, and helpful on the class it applies to.
+
+## 218. #2847: what SCIP has on sfacloc2_4_95 and crudeoil_pooling_ct2 (2026-12-23)
+
+Both were solved by SCIP 10.0 in 30 s and by no discopt configuration (section 212). Commit `630f6b5`
+plus this change, 4-core container, up to three solves at a time.
+
+### 218.1 Which SCIP component does it
+
+One SCIP component off at a time, 40 s, one thread:
+
+| off | sfacloc2_4_95 | crudeoil_pooling_ct2 |
+|---|---|---|
+| nothing | 8.2 s, 2,045 nodes, root bound 0 | 22.8 s, 1,868 nodes, root 10299.2 |
+| all separators | 23.6 s, 25,042 nodes | limit, root 12797.7 |
+| RLT cuts | about 2,050 nodes | limit, root 12535 |
+| Gomory | about 2,050 nodes | limit |
+| OBBT | 1,883 nodes | limit |
+| propagation | 4,176 nodes | limit |
+| symmetry | about 2,050 nodes | limit |
+| conflicts / heuristics | 3,613 / 3,929 nodes | 34 s / 29.5 s |
+| presolve | 1,682 nodes | 21.6 s |
+| inference score | 19 s, 5,367 nodes | not run |
+| branching: pseudocost only | 3,297 nodes | limit |
+| branching: most infeasible | **limit, bound 2.60 after 25,634 nodes** | limit |
+
+- **sfacloc2_4_95: the branching rule.** It is the only single change that loses the instance, and the
+  root bound is 0 in SCIP too, so the tree closes it. Below the root the LP bound stays at 0 until many
+  assignment binaries are fixed. discopt's pseudocost score is then the same constant for every
+  column and the pick is the lowest index: renumbering the binaries moved the 40 s bound between 0.40
+  and 5.28. SCIP's rule adds inference history, what propagation deduced after earlier branchings.
+- **crudeoil_pooling_ct2: no single component.** Switching off any one of six loses it (RLT, Gomory,
+  OBBT, propagation, symmetry, the branching rule).
+
+### 218.2 What was built
+
+Independent implementations of two ideas from SCIP's rule (Achterberg, Koch & Martin 2005), in
+`bnb/spatial_tree.rs`; both change the search order only.
+
+- `DISCOPT_KERNEL_INFERENCE_BRANCHING`: a side scores `min(1, dist * pc / gap) + 0.3 * reduction /
+  max_reduction`, where `reduction` is the relative box width propagation removed after branching that
+  way (each column is probed once, without an LP). The plain pseudocost score is kept once some
+  candidate is expected to close 1% of the gap on both sides (geometric mean).
+- `DISCOPT_KERNEL_STRONG_BRANCH_WARM`: strong-branching LPs start from the node's basis and stop at
+  twice the mean node pivots. Undecided ones count as tried.
+
+Falsified on the way:
+
+- **SCIP's normalised sum** `s / (s + mean)`: depended on the column numbering at small weights.
+- **Counting tightened bounds**, as SCIP does: in this class every assignment tightens the same
+  columns and only the amount differs, so the summed width reduction is used.
+- **No gate.** The first bundle panel (169 instances, 105 fired, 30 s) was level on certificates (105
+  and 105) but lost genpooling_lee2, with 11 bounds better and 14 looser. Run alone (69 instances),
+  the ungated score lost genpooling_lee2 again and was 13 better / 13 looser; the warm start
+  alone was 23 -> 24 certified, 9 better / 6 looser.
+
+Weight (0.3) was chosen on sfacloc2_4_95 and the gate (1%, against 5%) on 14 instances of those
+panels, so the panel below is not an independent sample.
+
+### 218.3 Panel and the two instances
+
+All 105 MINLPLib instances where the rule fired, both flags ON against OFF, 30 s, interleaved, two
+repetitions, three jobs. Criterion fixed before the run: no certificate lost in both repetitions, and
+no more bounds looser than better beyond the spread (both ON values outside both OFF values, by 2%).
+
+- Cert-clean: 416 incumbent checks, no wrong value or bound.
+- Certified 59 -> 59 and 60 -> 61. tspn10 was lost in one repetition; it also flips at the limit OFF.
+- Shifted geometric mean wall over instances certified in both arms: 4.49 -> 4.47 and 4.76 -> 4.64 s.
+- Beyond the spread, 10 better: blend718, blend852, crudeoil_li02, crudeoil_pooling_ct1 and _ct4,
+  ex1233, hydroenergy1, sfacloc2_2_80, sfacloc2_4_90, sfacloc2_4_95. 4 looser: heatexch_spec1 (gap
+  0.217 -> 0.25), sfacloc1_2_80 (0.83 -> 0.93), sfacloc2_3_90 (0.45 -> 0.91), tln12 (0.054 -> 0.056).
+
+Both graduated default ON. The two instances at 120 s, OFF -> ON:
+
+| | OFF | ON |
+|---|---|---|
+| sfacloc2_4_95 (opt 14.299) | limit, bound 2.02, 20,894 nodes | **optimal, 29.7 s, 4,238 nodes** |
+| crudeoil_pooling_ct2 (opt 10246.21, max) | limit, bound 10293.76 | limit, bound 10258.36 |
+
+sfacloc2_4_95 sits at the edge of the 30 s limit: with three jobs running it stopped at 30 s in every
+panel (bound 11.4 to 13.9).
+
+### 218.4 Re-measured after merging `main` (sections 213 to 216)
+
+The numbers above predate `main`'s tolerant propagation and 0.9 spatial weight (section 215), which act
+in the same kernel. One more repetition of the panel on the merged tree: 207 incumbent checks, no
+wrong value or bound; certified 60 -> 62 (sfacloc2_3_95 and sfacloc2_4_95 gained at 30 s, none
+lost); 14 bounds better, 11 looser (single run, so spread is not separated; sfacloc2_3_90 and
+sfacloc1_2_80 again looser). At 120 s:
+
+| | OFF | ON |
+|---|---|---|
+| sfacloc2_4_95 | not re-run | optimal, 28.1 s, 4,134 nodes |
+| crudeoil_pooling_ct2 | optimal, 107 s, 2,048 nodes | **optimal, 56 and 75 s, 1,024 and 945 nodes** |
+
+So `main` alone now certifies crudeoil_pooling_ct2 within 120 s and this change takes about a third to a
+half off; which of `main`'s changes did it was not separated. Neither certifies it in 30 s.
+
+### 218.5 What still costs time on crudeoil_pooling_ct2
+
+Tracked in #2858. Measured before the merge.
+
+- **Node LP reliability and speed.** Replays run at about 730 pivots/s. Nine node LPs that ended
+  `Numerical` were dumped: HiGHS solves each in 36 to 75 ms without presolve; the in-house simplex takes
+  2.4 to 4 s and gives up on several, cold as well as warm. One traces to a dual that cycles in place
+  (16,975 iterations, zero step length). Before the iteration cap, a few such LPs took about 80% of a
+  50 s replay.
+- **Up-front cost perturbation helps here** (`DISCOPT_KERNEL_PERTURB_FIRST=1`: 150 nodes in 29 s against
+  65 in 40 s, one replay), but it stays OFF: its own panel lost on the orth class (section 128).
+- **The primal side.** The incumbent stays at 10209.06 for 120 s. Given the optimal cutoff, one replay
+  closes in 303 nodes and 22 s, and a second with relabelled columns does not close in 30 s.

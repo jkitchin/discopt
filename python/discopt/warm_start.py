@@ -14,7 +14,7 @@ from typing import Union
 
 import numpy as np
 
-from discopt.modeling.core import Model, Variable, VarType
+from discopt.modeling.core import Model, Variable, VarType, _refuse_masked
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,7 @@ def validate_initial_solution(
     for v in model._variables:
         size = v.size
         if v in initial_solution:
+            _refuse_masked(initial_solution[v], f"initial_solution for {v.name!r}")
             val = np.asarray(initial_solution[v], dtype=np.float64)
 
             # Shape validation

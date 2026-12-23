@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import math
 import warnings
 from collections.abc import Callable, Iterable
 from typing import Any, NamedTuple, Optional, Union, cast
 
 import numpy as np
 
+from discopt._flat_index import resolve_element
 from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS, is_effectively_finite
 from discopt._relax.function_domains import CLOSED_DOMAINS
 from discopt._relax.model_utils import variable_range
@@ -202,10 +204,13 @@ def reformulate_gdp(
     _require_reformulation_method(method, "GDP reformulation method")
     if not _has_gdp_constraints(model):
         return model
-    if not _hull_lift_nonconvex_enabled():
+    if not _hull_lift_nonconvex_enabled() or not _may_homogenize_convex(
+        model, method, respect_disjunction_methods
+    ):
         # Only the optional lift (DISCOPT_HULL_LIFT_NONCONVEX) can raise a
-        # _HullLiftNestedConflict, the one outcome that discards a pass; without it
-        # there is nothing to hold back, so the lowering warns directly.
+        # _HullLiftNestedConflict, the one outcome that discards a pass, and it takes
+        # nonlinear rows under the hull only; otherwise there is nothing to hold back,
+        # so the lowering warns directly.
         return _reformulate_gdp_passes(model, method, **kw)
     lifted: set[str] = set()
     token = _LIFTED_RATIO.set(lifted)
@@ -288,8 +293,10 @@ def _has_gdp_constraints(model: Model) -> bool:
 
 
 def _may_homogenize_convex(model: Model, method: str, respect_methods: bool) -> bool:
-    """Can a lowering of ``model`` give a convex polynomial row the eps-perspective,
-    the one outcome that makes :func:`_reformulate_gdp_passes` lower a second time?
+    """Can a lowering of ``model`` hull a nonlinear row at all? Only then can a convex
+    polynomial row get the eps-perspective, which makes :func:`_reformulate_gdp_passes`
+    lower a second time, or a nonconvex one the lift, whose nested conflict makes
+    :func:`reformulate_gdp` do so.
 
     Conservative: ``True`` unless no disjunction can be lowered by the hull (neither
     ``method`` nor any per-disjunction override is ``"hull"`` or ``"auto"``) or no GDP
@@ -3259,10 +3266,11 @@ def _reformulate_disjunction_hull(
     ratio_cols : set, optional
         Collects the name of every ratio column ``t`` of the eps-free lifted
         perspective this call (or a child) emits (:func:`_origin_free_hull_row`).
-        Their rows go into ``cone_rows`` as well: each is 1-homogeneous in the
-        disjunct's locals for fixed ``t`` (``v - y_c t``, ``y_c g(t) - y_c rhs``), so
-        a parent keeps it as is, and ``t`` -- a ratio, not a quantity, so not zero
-        when its disjunct is off -- is not held to a local's ``0 in [lb, ub]``.
+        Their rows go into ``cone_rows`` as well: at ``y_c = 0`` and ``v = 0``, which
+        is where a parent that is off puts them, ``t = v + r (1 - y_c)`` holds at
+        ``t = r`` and ``y_c g(t) - y_c rhs`` is 0, so a parent keeps them as they are,
+        and ``t`` -- not zero when its disjunct is off -- is not held to a local's
+        ``0 in [lb, ub]``.
 
     Nesting (#1775 G2.1) is lowered from the leaves up, as Pyomo's ``gdp.hull``
     does: a disjunction nested in disjunct ``k`` is hulled first, on its own fresh
@@ -3877,16 +3885,24 @@ def _origin_free_hull_row(
 
     For each variable ``x`` of the row, disjunct ``k`` owns a copy ``v``; this emits
     ``t`` in the disjunct's OWN box ``[dlb, dub]`` (which need not contain 0) with
-    ``v - y_k * t = 0``, and returns the row ``y_k * g(t)`` against ``y_k * rhs`` in
-    the row's own sense. Exact, and no ``g(0)`` anywhere:
+    ``t = v + r (1 - y_k)``, ``r`` the point of that box nearest 0, and returns the row
+    ``y_k * g(t)`` against ``y_k * rhs`` in the row's own sense. Exact at both values
+    of ``y_k``, and no ``g(0)`` anywhere:
 
     * ``y_k = 1``: ``t = v``, the original row.
-    * ``y_k = 0``: the bound links pin ``v = 0``, and the row reads ``0 <sense> 0``,
-      which holds for every ``t`` -- nothing to cancel, which is the residual the
-      eps-perspective needs ``g(0)`` for (#1043).
-    * fractional ``y_k``: ``t = v / y_k``, the perspective itself; the links
-      ``dlb y_k <= v <= dub y_k`` put it inside ``[dlb, dub]``, so ``t``'s bounds cut
-      no feasible point.
+    * ``y_k = 0``: the bound links pin ``v = 0``, so ``t = r``, and the row reads
+      ``0 <sense> 0`` -- nothing to cancel, which is the residual the eps-perspective
+      needs ``g(0)`` for (#1043).
+    * fractional ``y_k``: the links ``dlb y_k <= v <= dub y_k`` make ``t`` a convex
+      combination of a point of the box and ``r``, so ``t``'s bounds cut nothing. No
+      integer point lies here, so the row only shapes the relaxation.
+
+    The link was ``v - y_k * t = 0`` (``t = v / y_k``, the perspective at fractional
+    ``y_k``) until 2026-12-23. That left ``t`` free over its whole box when the disjunct
+    is off, and the kernel branched on it without end: the #2633 review model (two
+    lifted disjuncts over one region) ran 130,000 nodes to a 25 s limit with its bound
+    5e-3 short, against 11 nodes with the affine link, which also drops one bilinear
+    term per variable.
 
     ``g`` is evaluated only on the disjunct's own box, where the model itself
     evaluates it. That is required, not assumed: when the interval enclosure of
@@ -3933,9 +3949,13 @@ def _origin_free_hull_row(
         t._index = len(model._variables)
         new_vars.append(t)
         model._register_generated_variable(t)
+        home = np.clip(0.0, np.asarray(t.lb, dtype=float), np.asarray(t.ub, dtype=float))
+        link: Expression = t - v
+        if np.any(home != 0.0):
+            link = link - _wrap(home if v.shape else float(home)) * (_wrap(1.0) - y_k)
         new_cons.append(
             Constraint(
-                body=v - y_k * t,
+                body=link,
                 sense="==",
                 rhs=0.0,
                 name=f"_hull_ratio0_{stem}_{vname}",
@@ -3966,9 +3986,8 @@ def _lifted_nonconvex_hull_row(
 
     Called only for rows :func:`_homogenized_hull_row` did not take (not a polynomial),
     so this is the non-polynomial counterpart of ``DISCOPT_HULL_EXACT_PERSPECTIVE``: the
-    row becomes ``y_k * g(t) <sense> y_k * rhs`` with ``v - y_k * t = 0`` and ``t`` in the
-    disjunct's own box (:func:`_origin_free_hull_row`, exact at ``y_k`` in ``{0, 1}``,
-    the perspective at fractional ``y_k``).
+    row becomes ``y_k * g(t) <sense> y_k * rhs`` with ``t = v + r (1 - y_k)`` in the
+    disjunct's own box (:func:`_origin_free_hull_row`, exact at ``y_k`` in ``{0, 1}``).
 
     **Why.** The eps-perspective's ``1 / ((1 - eps) y_k + eps)`` is ``1e8`` when the
     disjunct is off, and its square ``1e16``; on the spatial kernel those fixed columns
@@ -4113,18 +4132,46 @@ class _NotPolynomial(ValueError):
 
 
 def _polynomial_monomials(body: Expression) -> Optional[dict[tuple[str, ...], float]]:
-    """``body`` as ``{sorted tuple of scalar-variable names: coefficient}``, or ``None``.
+    """``body`` as ``{sorted tuple of atoms: coefficient}``, or ``None``.
 
-    Handles scalar variables, scalar constants, ``+``, ``-``, ``*``, unary ``neg``,
-    ``Σ``-sums and a nonnegative integer constant power ``** k`` (``k <= 8``). Anything
-    else -- a division, a function call, an array variable, an ``IndexExpression``,
-    a ``Parameter`` (its coefficient must stay live, #1862) -- returns ``None``. Zero
+    An atom is a scalar variable's name, or :func:`_element_atom` of one element
+    ``x[i]`` of an array variable. Handles those, scalar constants, ``+``, ``-``, ``*``,
+    unary ``neg``, ``Σ``-sums and a nonnegative integer constant power ``** k``
+    (``k <= 8``). Anything else -- a division, a function call, a whole array variable,
+    a slice, a ``Parameter`` (its coefficient must stay live, #1862) -- returns
+    ``None``. Zero
     coefficients (exact cancellation) are dropped, so ``x*y - y*x`` is ``{}``.
     """
     try:
         return _monomials(body)
     except _NotPolynomial:
         return None
+
+
+#: Separates the variable name from the flat element in an array element's atom. No
+#: name a user would write holds a NUL, so ``x[0]`` cannot be read as another variable
+#: (``"x[0]"`` could: it is a legal variable name).
+_ATOM_SEP = "\0"
+
+
+def _element_atom(name: str, flat: int) -> str:
+    """The atom (:func:`_polynomial_monomials`) of element ``flat`` of array ``name``."""
+    return f"{name}{_ATOM_SEP}{flat}"
+
+
+def _element(var: Expression, shape: tuple[int, ...], flat: int) -> Expression:
+    """Element ``flat`` (C order) of the array ``var``."""
+    idx = tuple(int(i) for i in np.unravel_index(flat, shape))
+    return cast(Expression, var[idx[0] if len(idx) == 1 else idx])
+
+
+def _atom_copy(atom: str, copies: dict[str, Any]) -> Optional[Expression]:
+    """Disjunct ``k``'s copy of ``atom``, or ``None`` when it owns none."""
+    name, sep, flat = atom.partition(_ATOM_SEP)
+    copy = copies.get(name)
+    if copy is None or not sep:
+        return copy
+    return _element(copy, copy.shape, int(flat))
 
 
 def _mono_mul(a: dict, b: dict) -> dict[tuple[str, ...], float]:
@@ -4143,6 +4190,11 @@ def _monomials(expr: Expression) -> dict[tuple[str, ...], float]:
         if expr.shape != ():
             raise _NotPolynomial(f"array variable {expr.name}")
         return {(expr.name,): 1.0}
+    if isinstance(expr, IndexExpression):
+        element = resolve_element(expr)
+        if element is None:
+            raise _NotPolynomial("an index that is not one element of a variable")
+        return {(_element_atom(element[0].name, element[1]),): 1.0}
     if isinstance(expr, Constant):
         v = np.asarray(expr.value, dtype=float)
         if v.size != 1:
@@ -4217,7 +4269,14 @@ def _homogenized_hull_row(
     """
     rhs_arr = np.asarray(con.rhs, dtype=float)
     mono = _polynomial_monomials(con.body) if rhs_arr.size == 1 else None
-    if mono is None or any(n not in copies for key in mono for n in key):
+    atoms: dict[str, Expression] = {}
+    for atom in {a for key in mono or () for a in key}:
+        copy = _atom_copy(atom, copies)
+        if copy is None:
+            mono = None
+            break
+        atoms[atom] = copy
+    if mono is None:
         _HULL_EXACT_STATS["not_polynomial"] += 1
         return None
     from discopt._relax.convexity import classify_constraint
@@ -4234,7 +4293,7 @@ def _homogenized_hull_row(
     d = max(1, max((len(key) for key in mono), default=0))
     body: Expression = _wrap(0.0)
     for key, c in mono.items():
-        factors: list[Expression] = [copies[n] for n in key]
+        factors: list[Expression] = [atoms[n] for n in key]
         factors.append(_y_power(y_k, d - len(key)))
         term = factors[0]
         for f in factors[1:]:
@@ -4314,7 +4373,7 @@ def _conic_hull_body(
     Abstains -- the caller keeps the eps-perspective -- on an equality, a body with
     a Parameter (its coefficients must stay live, #1862), anything not purely
     quadratic, a cross term, a variable with no square term (a rotated cone would
-    be needed), a non-scalar or unowned variable, and ``R < 0`` (an empty disjunct
+    be needed), an unowned variable, and ``R < 0`` (an empty disjunct
     or rounding at a point: the perspective path keeps today's behaviour).
 
     ``R`` is widened by ``8 * FLOAT_EPS * (sum_i q_i a_i^2 + |d|)`` -- outward --
@@ -4352,19 +4411,23 @@ def _conic_hull_body(
     if np.any(Q - np.diag(np.diag(Q))) or not np.all(np.diag(Q) > 0.0):
         return None
 
-    by_offset = {
-        model._flat_var_offset(v): name
+    # Flat column -> disjunct k's copy of it: a scalar variable's copy, or one element
+    # of an array's.
+    offsets = [
+        (model._flat_var_offset(v), tuple(v.shape), name)
         for name, v in owned.items()
-        if tuple(v.shape) == ()
-        and v._index < len(model._variables)
-        and model._variables[v._index] is v
-    }
-    names: list[str] = []
+        if v._index < len(model._variables) and model._variables[v._index] is v
+    ]
+    cols: list[Expression] = []
     for i in support:
-        name = by_offset.get(i)
-        if name is None:
+        for base, shape, name in offsets:
+            if base <= i < base + math.prod(shape):
+                cols.append(
+                    copies[name] if shape == () else _element(copies[name], shape, i - base)
+                )
+                break
+        else:
             return None
-        names.append(name)
 
     q = np.diag(Q)
     a = -c / (2.0 * q)
@@ -4376,8 +4439,8 @@ def _conic_hull_body(
 
     delta = 1e-6 * max(1.0, float(np.sqrt(radius_sq)))
     squares: Expression = _wrap(delta * delta)
-    for name, qi, ai in zip(names, q, a):
-        term = _wrap(float(np.sqrt(qi))) * (copies[name] - _wrap(float(ai)) * y_k)
+    for col, qi, ai in zip(cols, q, a):
+        term = _wrap(float(np.sqrt(qi))) * (col - _wrap(float(ai)) * y_k)
         squares = squares + term**2
     top = float(np.sqrt(radius_sq + delta * delta))
     cone: Expression = sqrt(squares) - _wrap(top) * y_k - _wrap(delta) * (_wrap(1.0) - y_k)
@@ -4643,7 +4706,10 @@ def _body_at_zero(expr: Expression, all_vars: dict[str, Variable]) -> float:
                         f"index {e.index!r} selects {v.size} entries in a scalar body"
                     )
                 return float(v.reshape(()))
-            if isinstance(e.base, Variable):
+            if isinstance(e.base, (Variable, BinaryOp, UnaryOp)):
+                # Elementwise nodes: with every variable 0 and only scalar constants
+                # (an array one is refused above) all entries are equal. A nested
+                # disjunct's row over ``x[0]`` arrives as ``(v / (y + eps))[0]``.
                 return _walk(e.base)
             raise HullPerspectiveOriginError(
                 f"unsupported indexed expression over {type(e.base).__name__}"
