@@ -111,17 +111,19 @@ def _gear4():
 # ── differentiable_solve.py ─────────────────────────────────────────────────
 
 
-def test_solve_objective_forward_failure_propagates(monkeypatch):
-    """Removed: ``_solve_objective`` returned ``None`` on any exception, which
-    ``gradient`` turned into a silent 0.0 sensitivity."""
+def test_gradient_solve_failure_propagates(monkeypatch):
+    """A failure in the solve behind ``gradient`` is raised, not turned into a silent
+    0.0 sensitivity (as when ``gradient`` differenced a ``_solve_objective`` that
+    returned ``None`` on any exception)."""
+    from discopt._relax import differentiable as d
     from discopt._relax import differentiable_solve as ds
-    from discopt._relax.problem_classifier import ProblemClass
 
-    m, _p = _lp_with_param()
+    m, p = _lp_with_param()
+    r = ds.differentiable_solve(m)
     calls: list[int] = []
-    monkeypatch.setattr(ds, "_lp_forward", _counting_raiser(lambda: _Boom("lp fwd"), calls))
+    monkeypatch.setattr(d, "_dispatch_nlp_solve", _counting_raiser(lambda: _Boom("sens"), calls))
     with pytest.raises(_Boom):
-        ds._solve_objective(m, ProblemClass.LP)
+        r.gradient(p)
     assert calls
 
 

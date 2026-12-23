@@ -125,12 +125,13 @@ class NetworkDefinition:
                     f"Layer {i} expects {curr_in} inputs but layer {i - 1} has {prev_out} outputs"
                 )
         if self.input_bounds is not None:
-            lb, ub = self.input_bounds
+            lb, ub = (np.asarray(v, dtype=np.float64) for v in self.input_bounds)
             if lb.shape != (self.input_size,) or ub.shape != (self.input_size,):
                 raise ValueError(
                     f"input_bounds must have shape ({self.input_size},), "
                     f"got lb={lb.shape}, ub={ub.shape}"
                 )
+            self.input_bounds = (lb, ub)
 
     @property
     def input_size(self) -> int:

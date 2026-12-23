@@ -345,7 +345,9 @@ Vocabulary in `discopt.status`; enforcement in `SolveResult.__post_init__`.
 
 `discopt.status` defines three statuses that make **no global claim**:
 
-* `local_optimal` — a local stationary point of the problem actually solved;
+* `local_optimal` — a local stationary point of the problem actually solved that
+  is complementary to the accuracy `t_min` admits (a stage that converged only at a
+  larger `t` solved a looser problem, and its point is `local_limit`);
 * `local_limit` — a *point*, from a local search that stopped on an iteration or
   step-size limit without establishing stationarity. Strictly weaker than
   `local_optimal`, and separate from it for the same reason `local_infeasible` is

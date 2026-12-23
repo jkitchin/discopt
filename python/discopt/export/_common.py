@@ -93,7 +93,7 @@ def variable_flat_offsets(model: Model) -> dict[int, int]:
     offset = 0
     for v in model._variables:
         offsets[id(v)] = offset
-        offset += max(v.size, 1) if v.shape != () else 1
+        offset += v.size
     return offsets
 
 

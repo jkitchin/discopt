@@ -93,10 +93,14 @@ class TestCompositionTraps:
         assert classify_expr(dm.exp(dm.log(x)), m) == Curvature.UNKNOWN
 
     def test_log_of_convex_is_unknown(self):
-        """log is concave+nondec; log(convex) yields no sound verdict."""
+        """log is concave+nondec; log(convex) yields no sound verdict.
+
+        ``log(exp(x) + x + 9)`` has an exponential, but ``x + 9`` is not log-convex.
+        """
         m = Model("t")
         x = m.continuous("x", lb=-5, ub=5)
-        assert classify_expr(dm.log(dm.exp(x)), m) == Curvature.UNKNOWN
+        assert classify_expr(dm.log(1 + x**2), m) == Curvature.UNKNOWN
+        assert classify_expr(dm.log(dm.exp(x) + x + 9), m) == Curvature.UNKNOWN
 
     def test_sqrt_of_psd_quadratic_is_convex(self):
         """sqrt of a PSD quadratic form is a norm, hence convex.

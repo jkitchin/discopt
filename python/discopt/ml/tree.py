@@ -127,6 +127,17 @@ class TreeEnsembleDefinition:
     base_score: float = 0.0
     input_bounds: tuple[np.ndarray, np.ndarray] | None = None
 
+    def __post_init__(self) -> None:
+        if self.input_bounds is None:
+            return
+        lb, ub = (np.asarray(v, dtype=np.float64) for v in self.input_bounds)
+        if lb.shape != (self.n_features,) or ub.shape != (self.n_features,):
+            raise ValueError(
+                f"input_bounds must have shape ({self.n_features},), "
+                f"got lb={lb.shape}, ub={ub.shape}"
+            )
+        self.input_bounds = (lb, ub)
+
     def predict(self, x: np.ndarray) -> float:
         """Evaluate the ensemble on a single input vector."""
         return sum(t.predict(x) for t in self.trees) + self.base_score

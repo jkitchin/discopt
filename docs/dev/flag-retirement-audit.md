@@ -184,6 +184,8 @@ _93, unchanged (2026-12-23): `DISCOPT_HEUR_INTEGER_NEIGHBORHOOD` (the search ove
 
 _92 -> 93 (2026-12-22, #2720): `DISCOPT_MILP_ORBITOPE` reads as default OFF: unset, the model now chooses between the static orbitope and the branching-order symmetry methods; `=1` forces the static order, `=0` forbids it (its row). `DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST`, `DISCOPT_LP_SKIP_UNCERTIFIED_RETRY`, `DISCOPT_IIS_RUST_REUSE` and `DISCOPT_IIS_RUST_PROOF_ONLY` were added default ON in the same PR and never counted; rows under "Rows added 2026-12-22 (#2720)"._
 
+_92 -> 92 (2026-12-23, #2814): `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS` was added and graduated default ON in the same PR on its section 5 panels, so it never counted (its row, at the end)._
+
 _93 -> 92 (2026-12-22, #2793): `DISCOPT_DW_AUTO` graduated default ON behind a rule for when the route pays (its row)._
 
 _94 -> 93 (2026-12-22, #2795): `DISCOPT_MILP_ROOT_SEPA_CAP` is default ON again, in an adaptive form that keeps `enlight_hard`. `DISCOPT_LP_NOISE_ROW_RUN`, `DISCOPT_LP_DUAL_DSE_CARRY_ROWS`, `DISCOPT_MILP_RENS_BOTH_RATES`, `DISCOPT_EXACT_MILP_FULL_BUDGET` and `DISCOPT_MILP_ORBITOPE_ANY_ORDER` were added and graduated default ON in the same PR on their section 5 panels, so they never counted. Rows under "Rows added 2026-12-22 (#2795)"._
@@ -229,6 +231,8 @@ _93 -> 93 (2026-12-20, #2595): `DISCOPT_LP_DIVE_PROCESS` (the concurrent LP dive
 _93 -> 93 (2026-12-21, #2722): `DISCOPT_MILP_REDECIDE_SEPA_CAP` (HiGHS's first-root round cap on the search that re-decides a reduced infeasible verdict) was added and graduated default ON in the same PR on its section 5 panels, so it never counted; row under "Rows added 2026-12-21 (#2722: root round cap on the re-decision of a reduced infeasible verdict)"._
 
 _93 -> 93 (2026-12-21, maxmineig2): `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES` (#2649's tolerance-robust Farkas verdict at every kernel node) was added default ON as a correctness fix, with its section 5 panel, so it never counted; row under "Rows added 2026-12-21 (maxmineig2: tolerance-robust Farkas verdict at every kernel node)"._
+
+_93 -> 93 (2026-12-23, #2826): `DISCOPT_KERNEL_PROPAGATION_ROBUST` (the native kernel's propagation keeps every point feasible to tolerance) was added default ON as a correctness fix, with its section 5 panel, so it never counted; row under "Rows added 2026-12-23 (#2826: tolerance-robust propagation)"._
 
 _93 -> 93 (2026-12-21, #2721): `DISCOPT_LP_NLP_BB_LATE_RESTART_GATE` (the #2470 phase's restart stop without the phase) was added default OFF and graduated default ON in the same PR on its section 5 panel, so it never counted; row under "Rows added 2026-12-21 (#2721: late-restart gate)"._
 
@@ -1977,3 +1981,26 @@ Panels in performance-plan section 206. All six on MIPLIB-38 (3 orderings, 20 s,
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_HEUR_INTEGER_NEIGHBORHOOD` / `heuristics={"integer_neighborhood": ...}` (`solver_tuning.heur_integer_neighborhood`; read in the native kernel's LNS hook and at the top of the Python tree's loop) | A search over integer assignments near the incumbent that never tries one twice (`_relax/integer_neighborhood.py`): a linearized MILP in a growing distance ball, alternating with one-step and swap moves ranked by reduced costs, one sub-NLP per assignment. Timed solves give it 10 to 30 % of the solve so far, `deterministic` ones a count of work units. It offers verified points only and touches no bound, cut or node. | `minlp-primal-heuristics-plan.md` "Integer neighbourhood search". 87 fresh nonconvex MINLPLib models at 30 s, ON vs OFF: no invalid point or bound, certificates 19 = 19, better 19, worse 8, same 55 (p = 0.052). All 28 differing models re-run twice per arm: better in both runs on 12, worse in both on none, 16 overlap. In-repo corpus, 132 models, two rounds: cert-clean (1017 checks), better in both rounds on 3, but all 14 models it was called on that certify in every run are slower, +2.3 s each (+23 %). | **Kept as a documented opt-in (default OFF).** It improves points on hard models but charges solves that were about to finish, so it fails bar 2 on wall. Its use is a hard model where a better point matters more than time to proof. A rule that keeps it off solves whose bound is closing (`lns.BoundSpeed`) was added and tried on 73 fresh models: called on 8 that certify, slower in all 12 rounds it was called there (+2.7 s), no repeated gain, so it still fails bar 2. The rule stays, since it makes the opt-in cheaper (in-repo: 2 such models instead of 14). A cheaper first call, or evidence of gains on fresh models, would change that. `on` / `=1` opts in. |
+
+### Row added 2026-12-23 (#2814)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS` (Rust, `lp/highs_cutgen/bridge.rs` `tableau_weights_enabled`, `edge_weights`, `StdFormRound::dse`; counters `HighsSepaTableauByWeight`, `HighsSepaTableauNoWeight`) | The ported tableau separator gets the dual steepest-edge weights that HiGHS's reads, so that with more candidate rows than tries it takes the strongest instead of a random sample. | Performance-plan section 213. 20 MILPs, 4 orderings, one core, 30 s: certified 70 -> 74 of 80 (HiGHS 64), edgecross10-050 1/4 -> 4/4, 0 wrong. MIPLIB-38: 0 problems, certified 102 = 102, 0 dual losses, no incumbent lost. In-repo corpus: 0 problems, certified 58 = 58. The M panel was not run. | **Graduated** -- default ON, `=0` opts out. |
+
+### Rows added 2026-12-23 (#2827: heuristics that stop on what they achieved)
+
+Panel of both together in performance-plan section 214: 238 instances at 30 s, 0 problems in 467
+incumbent checks, certified 150 -> 152, none lost, wall over the 150 certified in both arms
+758.8 -> 714.2 s.
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_MULTISTART_EXHAUSTED_STOP` (`primal_heuristics.multistart_exhausted_stop`; passed by both `solver.py` call sites of `continuous_multistart`) | The continuous multistart stops once its starts have probably seen every local minimum (Boender and Rinnooy Kan 1987, assuming at least two). Counts solves, so also active under `deterministic`. Primal only. | Replay over 320 traced instances: 63 of 432 s of multistart saved, a worse value on 1. Panel above. | **Graduated** -- default ON, `=0` opts out. |
+| `DISCOPT_NATIVE_HOOK_YIELD` (`solver._native_hook_yield_enabled`, `_HookYield`; probe `tree/primal_hook_declined`) | The kernel's in-tree NLP hook declines a call while the time of its calls since the last improvement exceeds 1.5 s plus a tenth of the tree's. Off under `deterministic`. Primal only. | 14 integer instances, 3 reps: no certificate lost, genpooling_lee1 24.6 -> 19.6 s; sfacloc1_3_80 (uncertified) ends at a worse incumbent in 2 of 3. Panel above. | **Graduated** -- default ON, `=0` opts out. |
+
+### Rows added 2026-12-23 (#2826: tolerance-robust propagation)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_KERNEL_PROPAGATION_ROBUST` (Rust, `bnb/spatial_kernel.rs` `propagation_robust_enabled`; read through `bnb/spatial_propagate.rs` `propagation_tol` by the propagation, `attach_form_row_ranges` and `dual_proof.rs` `aggregate`) | Relaxes every fixed row, term relation, form row range and learned dual-proof row by 1e-8 (relative) before propagation deduces from it, so a point the solver accepts stays in the box. The propagation half of `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES`. | `performance-plan.md` section 215. `maxmineig2`: OFF gives a false `optimal` for 4 of 60 interrupted nodes, one of them the reported solve digit for digit; ON 0 of 60. Panel (265 instances, 20 s): 0 wrong in either arm, certified 199 OFF, 201 ON with the branching weight of the same change (195 against 198 without it). | **Default ON from the PR that introduced it, as a soundness fix**; `=0` is kept for A/B only and is known to certify false optima. |

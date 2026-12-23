@@ -47,6 +47,35 @@ def flat_bounds_of(variables) -> tuple[np.ndarray, np.ndarray]:
     return lb, ub
 
 
+def variable_range(v) -> tuple[float, float]:
+    """``(min lb, max ub)`` over the elements of ``v``; ``(0, 0)`` when it has none.
+
+    Nothing reads an element of a zero-size variable, so any finite range is right.
+    """
+    lb, ub = np.asarray(v.lb, dtype=np.float64), np.asarray(v.ub, dtype=np.float64)
+    if lb.size == 0:
+        return 0.0, 0.0
+    return float(lb.min()), float(ub.max())
+
+
+def block_hulls(lb: np.ndarray, ub: np.ndarray, sizes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """One ``[lo, hi]`` per variable block covering the block's slice of a flat box.
+
+    A block of size 0 gets ``[-inf, inf]``: ``reduceat`` on the raw block starts
+    returns the *next* block's first entry there, and raises when the empty block is
+    the last one.
+    """
+    sizes = np.asarray(sizes, dtype=np.int64)
+    lo = np.full(sizes.size, -np.inf)
+    hi = np.full(sizes.size, np.inf)
+    used = sizes > 0
+    if used.any():
+        starts = (np.cumsum(sizes) - sizes)[used]
+        lo[used] = np.minimum.reduceat(lb, starts)
+        hi[used] = np.maximum.reduceat(ub, starts)
+    return lo, hi
+
+
 def flat_column_flags(variables, predicate) -> np.ndarray:
     """Flat bool mask: ``predicate(v)`` repeated over each variable's ``size``
     columns, in order (one ``fromiter`` and a ``repeat``, #2723)."""

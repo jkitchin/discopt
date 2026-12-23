@@ -74,6 +74,7 @@ logger = logging.getLogger(__name__)
 _MISS = object()
 
 __all__ = [
+    "indexed_scalar",
     "scalar_elements",
     "scalar_leaf_value",
     "scalar_matmul_contraction",
@@ -394,6 +395,24 @@ def scalar_elements(expr: Expression) -> Optional[list[Expression]]:
     try:
         return [_elem(expr, idx) for idx in np.ndindex(*shape)]
     except _Unscalarizable as exc:
+        logger.debug("scalarize: %s", exc)
+        return None
+
+
+def indexed_scalar(expr: IndexExpression) -> Optional[Expression]:
+    """The scalar that ``expr`` picks out of a composite array, or ``None``.
+
+    ``(2 * a + b)[1]`` is ``2 * a[1] + b[1]``. ``None`` when ``expr`` is not one
+    element or its base cannot be expanded.
+    """
+    shape, base_shape = static_shape(expr), static_shape(expr.base)
+    if shape is None or int(np.prod(shape)) != 1 or not base_shape:
+        return None
+    try:
+        picked = np.arange(int(np.prod(base_shape))).reshape(base_shape)[expr.index]
+        flat = int(np.asarray(picked).ravel()[0])
+        return _elem(expr.base, tuple(int(i) for i in np.unravel_index(flat, base_shape)))
+    except (_Unscalarizable, IndexError, TypeError, ValueError) as exc:
         logger.debug("scalarize: %s", exc)
         return None
 

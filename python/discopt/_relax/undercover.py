@@ -1194,6 +1194,10 @@ class SubMipOutcome:
     wall: float
 
 
+#: A bound this large is the 1e20 sentinel or its rounding, not a number to solve with.
+_SENTINEL_FAR = 1e19
+
+
 def solve_sub_mip(
     evaluator,
     model: Model,
@@ -1278,6 +1282,12 @@ def solve_sub_mip(
     A_eq = JU[eq_rows].tocsr()
     b_eq = cl[eq_rows] - const[eq_rows]
     deadline = None if time_limit is None else t0 + float(time_limit)
+    # A box lying wholly at the 1e20 open-bound sentinel holds no real point.
+    # Propagation gets there when a caller drops a bound by moving it to 1e20 (an IIS
+    # test), and HiGHS refuses the model it makes: ``[-inf, -1e20]``.
+    if np.any(ub[U] <= -_SENTINEL_FAR) or np.any(lb[U] >= _SENTINEL_FAR):
+        return SubMipOutcome(None, "empty box", len(U), 0, time.perf_counter() - t0)
+    box = list(zip(lb[U].tolist(), ub[U].tolist()))
     res = None
     engine = ""
     for name, solve_milp in _sub_mip_solvers():
@@ -1291,7 +1301,7 @@ def solve_sub_mip(
             b_ub=b_ub if A_ub.shape[0] else None,
             A_eq=A_eq if A_eq.shape[0] else None,
             b_eq=b_eq if A_eq.shape[0] else None,
-            bounds=list(zip(lb[U].tolist(), ub[U].tolist())),
+            bounds=box,
             integrality=is_int[U].astype(np.int64),
             time_limit=left,
             max_nodes=max_nodes,

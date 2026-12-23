@@ -20,8 +20,8 @@ Example
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 import numpy as np
 
@@ -148,7 +148,8 @@ class IncumbentCallback(Protocol):
     """Protocol for incumbent callbacks.
 
     Called when a new incumbent (best feasible solution) is about to be
-    accepted. Return ``False`` to reject it.
+    accepted. Return ``False`` (or any false value but ``None``) to reject it.
+    ``solution`` maps the names of the model's variables to copies of their values.
     """
 
     def __call__(
@@ -173,11 +174,95 @@ class NodeCallback(Protocol):
     ) -> None: ...
 
 
+def callback_accepts(verdict: Any) -> bool:
+    """Whether an ``incumbent_callback`` return value accepts the point.
+
+    ``None`` accepts (a callback that only observes returns nothing); anything else is
+    read by its truth value, so ``numpy.False_``, the usual result of comparing array
+    entries, rejects like ``False``. A value without one, such as an array of several
+    entries, raises.
+    """
+    return verdict is None or bool(verdict)
+
+
+class _BoundCallback:
+    """A user callback that sees the model it was written for.
+
+    A solve may rewrite the model first (integer products, disjunctions, SOS sets),
+    which adds columns. The engine calls this with the rewritten model and its vectors;
+    the user's function gets the declared model, its own columns only, as copies it may
+    change, and cuts it returns are put in terms of the rewritten model's variables.
+    Attributes of the wrapped callable stay reachable.
+    """
+
+    def __init__(self, fn: Callable, model: "Model", *, cuts: bool = False):  # noqa: F821
+        self._fn = fn
+        self._cuts = cuts  # whether it returns cuts
+        self._model = model
+        self._vars = list(model._variables)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") or name == "_fn":  # not while unpickling or copying
+            raise AttributeError(name)
+        return getattr(self._fn, name)
+
+    def _locate(self, inner: "Model") -> tuple[np.ndarray, dict[int, Variable]]:  # noqa: F821
+        """The declared columns' positions in ``inner``, and its variable for each."""
+        by_id: dict[int, tuple[int, Variable]] = {}
+        by_name: dict[str, tuple[int, Variable]] = {}
+        offset = 0
+        for v in inner._variables:
+            by_id[id(v)] = by_name[v.name] = (offset, v)
+            offset += v.size
+        columns = [np.zeros(0, dtype=np.intp)]
+        counterpart = {}
+        for v in self._vars:
+            start, w = by_id.get(id(v)) or by_name.get(v.name) or (0, None)
+            if w is None or w.shape != v.shape:
+                raise RuntimeError(
+                    f"variable {v.name!r} has no counterpart in the model being solved, "
+                    "so the callback cannot be given its value"
+                )
+            columns.append(np.arange(start, start + v.size))
+            counterpart[id(v)] = w
+        return np.concatenate(columns), counterpart
+
+    def __call__(self, ctx: Any, inner: "Model", *solution: Any) -> Any:  # noqa: F821
+        columns, counterpart = self._locate(inner)
+        changes = {
+            name: np.asarray(value)[columns]
+            for name in ("x_relaxation", "node_lb", "node_ub")
+            if (value := getattr(ctx, name, None)) is not None
+        }
+        names = [v.name for v in self._vars]
+        own = [{n: np.array(s[n]) for n in names} for s in solution]
+        out = self._fn(replace(ctx, **changes), self._model, *own)
+        if not self._cuts or out is None:
+            return out
+        cuts = [out] if isinstance(out, CutResult) else list(out)
+        return [self._translated(cut, counterpart) for cut in cuts]
+
+    @staticmethod
+    def _translated(cut: Any, counterpart: dict[int, Variable]) -> Any:
+        if not isinstance(cut, CutResult):
+            return cut  # refused where the cut is read
+        terms = []
+        for key, coeff in cut.terms:
+            base = getattr(key, "base", key)
+            inner = counterpart.get(id(base), base)
+            if inner is not base:
+                key = inner if key is base else inner[key.index]
+            terms.append((key, coeff))
+        return replace(cut, terms=terms)
+
+
 def cut_result_to_dense(
     cut: CutResult,
     model: "Model",  # noqa: F821
 ) -> tuple[np.ndarray, float, str]:
     """Convert a CutResult with Variable keys to a dense coefficient vector.
+
+    Terms add up: a variable listed twice gets the sum of its coefficients.
 
     Parameters
     ----------
@@ -221,10 +306,10 @@ def cut_result_to_dense(
             flat_start = offsets[id(var)]
             # For scalar variables, set the single coefficient
             if var.size == 1:
-                coeffs[flat_start] = coeff
+                coeffs[flat_start] += coeff
             else:
                 # For array variables with a single coefficient, broadcast
-                coeffs[flat_start : flat_start + var.size] = coeff
+                coeffs[flat_start : flat_start + var.size] += coeff
         elif isinstance(key, IndexExpression):
             base = key.base
             if not isinstance(base, Variable):
@@ -255,7 +340,7 @@ def cut_result_to_dense(
                 raise ValueError(
                     f"Index {idx} out of bounds for variable '{base.name}' with size {base.size}"
                 )
-            coeffs[flat_start + flat_idx] = coeff
+            coeffs[flat_start + flat_idx] += coeff
         else:
             raise ValueError(f"Cut term key must be Variable or IndexExpression, got {type(key)}")
 

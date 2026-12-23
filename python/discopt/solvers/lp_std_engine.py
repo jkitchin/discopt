@@ -207,6 +207,8 @@ class RustEngine:
         raw = self._solve(sf.c, sf.A, sf.b, sf.xl, sf.xu, time_limit)
         if raw.name != "rust:numerical" or not _equilibrated_retry_enabled():
             return raw
+        if 0 in sf.A.shape:
+            return raw  # no rows: nothing to equilibrate (scipy cannot reduce over them)
         # The simplex broke down numerically ("numerical" -> ``undecided``). Measured on
         # ex14_1_7's McCormick root LP (658 rows; |b| to 2e11, coefficients 9e-11..2e8,
         # finite bounds to 2e9): the cold solve breaks down at 200 pivots with or

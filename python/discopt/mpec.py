@@ -41,6 +41,7 @@ Example
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -563,6 +564,10 @@ def box_mcp(
 # ───────────────────────── provenance resolution ──────────────────────────
 
 
+#: A generated relation tag, alone or as the prefix of a generated row or column.
+_GENERATED_TAG = re.compile(r"compl(\d+)(?:_|$)")
+
+
 def _ensure_relation_name(model: Model, pair: Complementarity) -> str:
     """Give ``pair`` a name unique on ``model``, and return it.
 
@@ -580,10 +585,14 @@ def _ensure_relation_name(model: Model, pair: Complementarity) -> str:
     """
     if pair.name is not None:
         return pair.name
-    taken = {p.name for p in model._complementarities if p.name}
-    taken |= {c.name for c in model._constraints if getattr(c, "name", None)}
+    # Any name built on the tag counts, not one method's: ``sos1`` emits
+    # ``compl0_f_aux`` / ``compl0_f_link`` and no ``compl0_f_nonneg``.
+    names = [p.name for p in model._complementarities]
+    names += [getattr(c, "name", None) for c in model._constraints]
+    names += [v.name for v in model._variables]
+    taken = {int(hit[1]) for n in names if n and (hit := _GENERATED_TAG.match(n))}
     k = 0
-    while f"compl{k}" in taken or f"compl{k}_f_nonneg" in taken:
+    while k in taken:
         k += 1
     pair.name = f"compl{k}"
     return pair.name
@@ -1656,7 +1665,13 @@ def _lower_each(
         parent.mark_lowered(model, method, list(model._constraints[start:]), derived=derived)
 
 
-def reformulate_scholtes(model: Model, pairs: list[Complementarity], t) -> None:
+def reformulate_scholtes(
+    model: Model,
+    pairs: list[Complementarity],
+    t,
+    *,
+    _operand_lifts: Optional[list[tuple[Variable, Expression]]] = None,
+) -> None:
     """Add Scholtes constraints ``f >= 0``, ``g >= 0``, ``f·g <= t`` for each pair.
 
     ``t`` may be a float or a :class:`~discopt.modeling.core.Parameter`; using a
@@ -1674,7 +1689,7 @@ def reformulate_scholtes(model: Model, pairs: list[Complementarity], t) -> None:
         model.subject_to(p.g >= 0, name=f"{tag}_g_nonneg")
         model.subject_to(p.f * p.g <= t, name=f"{tag}_reg")
 
-    _lower_each(model, todo, "scholtes", emit)
+    _lower_each(model, todo, "scholtes", emit, _operand_lifts)
 
 
 def reformulate_sos1(
@@ -2181,7 +2196,10 @@ def solve_mpec(
 
         The global methods return the certified result of :meth:`Model.solve`
         unchanged. The Scholtes arm returns a **local** result:
-        ``status="local_optimal"`` for a converged stationary point,
+        ``status="local_optimal"`` for a converged stationary point that is
+        complementary to the accuracy ``t_min`` admits (``sqrt(t_min)``),
+        ``"local_limit"`` for a point that is not (a stalled stage, or a schedule
+        that only converged at a larger ``t``),
         ``"local_infeasible"`` when no local point was found —
         never ``"infeasible"``, which would publish a stalled continuation as an
         infeasibility proof. A local result carries ``gap_certified=False`` and
@@ -2249,38 +2267,9 @@ def solve_mpec(
                 model, pairs=pairs, _operand_lifts=operand_lifts
             )
         if source_point is not None and operand_lifts:
-            import warnings
-
-            from discopt.mpec_report import evaluate_at_point
-
             assert initial_solution is not None  # narrowed with source_point above
             lifted = dict(initial_solution)
-            for auxiliary, expression in operand_lifts:
-                lift_error = None
-                try:
-                    value = np.asarray(
-                        evaluate_at_point(model, expression, source_point),
-                        dtype=np.float64,
-                    )
-                except Exception as exc:  # noqa: BLE001 - a warm start is only a hint
-                    lift_error = f"{auxiliary.name!r}: {type(exc).__name__}: {exc}"
-                else:
-                    if value.size != auxiliary.size or not np.all(np.isfinite(value)):
-                        lift_error = (
-                            f"{auxiliary.name!r}: source expression produced shape "
-                            f"{value.shape} with {value.size} entries and finite="
-                            f"{bool(np.all(np.isfinite(value)))}"
-                        )
-                    else:
-                        lifted[auxiliary] = value.reshape(auxiliary.shape)
-                if lift_error is not None:
-                    warnings.warn(
-                        "solve_mpec could not lift a generated exact-MPEC operand "
-                        f"auxiliary ({lift_error}). Using its midpoint default; "
-                        "source values and other lifted auxiliaries are retained.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
+            lifted.update(_lifted_values(model, operand_lifts, source_point))
             solve_kwargs["initial_solution"] = lifted
         result = cast("SolveResult", model.solve(**solve_kwargs))
         result.mpec_report = _report_for(
@@ -2318,6 +2307,78 @@ def solve_mpec(
     )
 
 
+def _lifted_values(
+    model: Model, operand_lifts: list[tuple[Variable, Expression]], source_point: dict
+) -> dict[Variable, np.ndarray]:
+    """Each lowering auxiliary's value at a source point; warns about one it cannot give.
+
+    A warm start is only a hint, so an operand that does not evaluate leaves its
+    auxiliary at the default rather than failing the solve.
+    """
+    import warnings
+
+    from discopt.mpec_report import evaluate_at_point
+
+    lifted: dict[Variable, np.ndarray] = {}
+    for auxiliary, expression in operand_lifts:
+        try:
+            value = np.asarray(evaluate_at_point(model, expression, source_point), dtype=np.float64)
+        except Exception as exc:  # noqa: BLE001 - reported below, never silent
+            lift_error = f"{auxiliary.name!r}: {type(exc).__name__}: {exc}"
+        else:
+            if value.size == auxiliary.size and np.all(np.isfinite(value)):
+                lifted[auxiliary] = value.reshape(auxiliary.shape)
+                continue
+            lift_error = (
+                f"{auxiliary.name!r}: source expression produced shape "
+                f"{value.shape} with {value.size} entries and finite="
+                f"{bool(np.all(np.isfinite(value)))}"
+            )
+        warnings.warn(
+            "solve_mpec could not lift a generated exact-MPEC operand "
+            f"auxiliary ({lift_error}). Using its midpoint default; "
+            "source values and other lifted auxiliaries are retained.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return lifted
+
+
+def _source_start(model: Model, start) -> np.ndarray:
+    """``start`` as a flat vector over the model's columns, or a ``ValueError``."""
+    arr = np.asarray(start, dtype=np.float64).ravel()
+    n = _flat_bounds(model)[0].size
+    if arr.size == 1:
+        return np.full(n, arr[0])
+    if arr.size != n:
+        raise ValueError(f"start has {arr.size} entries; model has {n} variable elements")
+    return arr
+
+
+def _extend_start(
+    model: Model, source_x: np.ndarray, operand_lifts: list[tuple[Variable, Expression]]
+) -> np.ndarray:
+    """A start over the source columns, extended to the columns the lowering appended.
+
+    A two-sided box relation adds split columns ``w⁺``/``w⁻`` (:func:`_box_decomposition`),
+    so a start taken before the lowering is shorter than the lowered model.
+    """
+    lb, ub = _flat_bounds(model)
+    if source_x.size == lb.size:
+        return source_x
+    from discopt.mpec_report import point_from_flat
+
+    x = _midpoint(lb, ub)
+    x[: source_x.size] = source_x
+    values = _lifted_values(model, operand_lifts, point_from_flat(model, x))
+    offset = 0
+    for v in model._variables:
+        if v in values:
+            x[offset : offset + v.size] = values[v].ravel()
+        offset += v.size
+    return x
+
+
 def _solve_scholtes(
     model: Model,
     pairs: list[Complementarity],
@@ -2338,8 +2399,10 @@ def _solve_scholtes(
     The continuation is a sequence of *local* NLP solves on a relaxed problem, so
     nothing it produces is a certificate. What the result reports instead:
 
-    * ``status`` from :mod:`discopt.status` — ``local_optimal`` when a stage
-      converged, ``local_infeasible`` when none did. A stalled continuation is
+    * ``status`` from :mod:`discopt.status` — ``local_optimal`` when the reported
+      stage converged and its point is complementary to the accuracy ``t_min`` admits,
+      ``local_limit`` when it stalled or stopped at a larger ``t``,
+      ``local_infeasible`` when no stage returned a usable point. A stalled continuation is
       **not** an infeasibility proof and must never be published as one (#1148 §B);
     * the full continuation trace rather than the final ``t`` alone, so
       "converged at 1e-8" and "stalled at 1e-2" are distinguishable;
@@ -2347,7 +2410,8 @@ def _solve_scholtes(
       ``t``, beside the ``sqrt(t)`` accuracy floor the regularization imposes.
     """
     _refuse_scholtes_solve_kwargs(solve_kwargs, "solve_mpec(method='scholtes')")
-    t = _lower_scholtes(model, pairs, t0)
+    start = None if x0 is None else _source_start(model, x0)
+    t, lifts = _lower_scholtes(model, pairs, t0)
     result, _best_x = _scholtes_homotopy(
         model,
         t,
@@ -2357,7 +2421,7 @@ def _solve_scholtes(
         sigma=sigma,
         t_min=t_min,
         max_iter=max_iter,
-        x0=x0,
+        x0=None if start is None else _extend_start(model, start, lifts),
         nlp_options=nlp_options,
         residual_kind=residual_kind,
     )
@@ -2376,13 +2440,16 @@ def _refuse_scholtes_solve_kwargs(solve_kwargs: dict, who: str) -> None:
 
 
 def _lower_scholtes(model: Model, pairs: list[Complementarity], t0: float):
-    """Emit the Scholtes rows for ``pairs`` once; return the ``t`` parameter."""
+    """Emit the Scholtes rows for ``pairs`` once; return ``(t, operand lifts)``."""
     _require_not_already_lowered(model, pairs)
     t = model.parameter("_mpec_t", value=t0)
     from discopt.transformations import get as _get_transformation
 
-    _get_transformation("mpec.scholtes").apply(model, pairs=pairs, t=t)
-    return t
+    operand_lifts: list[tuple[Variable, Expression]] = []
+    _get_transformation("mpec.scholtes").apply(
+        model, pairs=pairs, t=t, _operand_lifts=operand_lifts
+    )
+    return t, operand_lifts
 
 
 def _scholtes_homotopy(
@@ -2630,6 +2697,19 @@ def _scholtes_homotopy(
             None,
         )
 
+    # A stage that converged at a large ``t`` solved a relaxation: ``f*g <= 0.1`` admits
+    # points far from ``f*g = 0``, and an objective better than the MPEC's optimum. When
+    # every later stage stalls, that is the reported point, and it is a stationary point
+    # of this model only if it is complementary to the accuracy the schedule asked for.
+    # Measured as ``auto`` whatever ``residual_kind`` reports, since ``sqrt(t)`` bounds
+    # the ``min(f, g)`` residual; an unmeasurable one supports no claim.
+    accurate = best_t is not None and best_t <= t_min * (1.0 + 1e-9)
+    if best_certified and not accurate and not residual_failures:
+        achieved = max_source_complementarity(
+            model, report_pairs, point_from_flat(model, best_x), kind="auto"
+        )
+        accurate = achieved is not None and achieved <= np.sqrt(max(t_min, 0.0))
+
     from discopt.solver import _unpack_solution
 
     # ``best_obj`` is already in model units: every stage objective is converted
@@ -2637,7 +2717,8 @@ def _scholtes_homotopy(
     objective = best_obj
 
     # ``local_optimal`` is defined as a local STATIONARY point, so it is reserved
-    # for a point a subsolver actually converged to. A stalled iterate is still
+    # for a point a subsolver actually converged to, and one ``accurate`` above. A
+    # stalled iterate is still
     # reported -- it is a warm start, it carries its residuals, and throwing it
     # away is what #1158 review 2 (MEDIUM 5) fixed -- but under the weaker
     # ``local_limit``. Unconditional promotion meant a subsolver allowed zero
@@ -2647,7 +2728,7 @@ def _scholtes_homotopy(
     # the global problem either way (#1148 §C).
     return (
         SolveResult(
-            status=_status.LOCAL_OPTIMAL if best_certified else _status.LOCAL_LIMIT,
+            status=(_status.LOCAL_OPTIMAL if best_certified and accurate else _status.LOCAL_LIMIT),
             objective=objective,
             # bound stays None: a local solve may contribute an incumbent (after
             # independent feasibility verification) and never a dual bound (#1148 §C).
@@ -2854,7 +2935,8 @@ def solve_mpec_multistart(
                 )
             flat_starts.append(arr)
 
-    t = _lower_scholtes(model, pairs, t0)
+    t, lifts = _lower_scholtes(model, pairs, t0)
+    flat_starts = [_extend_start(model, st, lifts) for st in flat_starts]
     slots = _active_set_slots(model, report_pairs) if polish else None
     skip_note = (
         ""

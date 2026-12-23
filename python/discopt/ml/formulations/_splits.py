@@ -10,14 +10,24 @@ There the band is not needed. ``a . x`` only takes values on a lattice ``g Z``, 
 ``a . x <= t`` is ``a . x <= g floor(t/g)`` and ``a . x > t`` is
 ``a . x >= g (floor(t/g) + 1)``, which excludes nothing and separates the sides by
 ``g``.
+
+Decimal coefficients have no useful lattice as doubles (``0.1`` is a multiple of
+``2**-55``, not of ``0.1``), and there a point *on* the threshold is common: ``x == 3``
+for ``0.1 x <= 0.3``. A split that takes few values on the box is settled by listing
+them (:func:`enumerated_split`). A fixed column (``lb == ub``) has one value, so it may
+appear in such a split whatever its type.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from fractions import Fraction
 
 import numpy as np
+
+#: Most points of the box a split may read and still be settled by listing them.
+_MAX_POINTS = 4096
 
 
 def integer_feature_mask(integer_features, n_features: int) -> np.ndarray:
@@ -63,3 +73,44 @@ def integer_split(
         if exact_t - lo <= noise or hi - exact_t <= noise:
             return None
     return float(lo), float(hi)
+
+
+def enumerated_split(
+    a: np.ndarray,
+    t: float,
+    mask: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    min_step: float,
+    goes_left: Callable[[np.ndarray], bool],
+) -> tuple[float, float] | None:
+    """The pair of :func:`integer_split`, from every value ``a . x`` takes on the box.
+
+    ``goes_left(x)`` is the tree's own test. It decides a point whose ``a . x`` is within
+    rounding of ``t``, where another way of summing the terms could answer differently.
+
+    ``None`` when a column of the split is neither integer nor fixed, when there are more
+    than :data:`_MAX_POINTS` points, or when the two sides come closer than ``min_step``.
+    """
+    cols = np.flatnonzero(a)
+    if not np.all(mask[cols] | (lb[cols] == ub[cols])) or not math.isfinite(t):
+        return None
+    fixed = lb[cols] == ub[cols]
+    first = np.where(fixed, lb[cols], np.ceil(lb[cols]))
+    sizes = [int(n) for n in np.where(fixed, 1.0, np.floor(ub[cols]) - first + 1.0)]
+    count = math.prod(sizes)
+    if min(sizes, default=1) < 1 or count > _MAX_POINTS:
+        return None
+    points = first + np.indices(sizes).reshape(cols.size, count).T
+    sums = points @ a[cols]
+    left = sums <= t
+    reach = np.abs(points) @ np.abs(a[cols]) + abs(t)
+    x = np.zeros(len(a))
+    for i in np.flatnonzero(np.abs(sums - t) <= 4 * (cols.size + 1) * np.finfo(float).eps * reach):
+        x[cols] = points[i]
+        left[i] = goes_left(x)
+    # A side nothing takes is put out of reach of the other.
+    gap = max(1.0, min_step)
+    lo = float(sums[left].max()) if left.any() else float(sums.min()) - gap
+    hi = float(sums[~left].min()) if not left.all() else lo + gap
+    return (lo, hi) if hi - lo >= min_step and hi > lo else None

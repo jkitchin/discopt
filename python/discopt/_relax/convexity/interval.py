@@ -483,7 +483,9 @@ class Interval:
                 )
                 if not bool(np.any(underflowed)):
                     return Interval(_round_down_exact0(lo), _round_up_exact0(hi))
-            return Interval(_round_down(lo), _round_up(hi))
+            # A square is nonnegative whatever underflowed, so the nudge stops at 0:
+            # past it, ``sqrt`` of a sum of squares loses its domain at the origin.
+            return Interval(np.maximum(_round_down(lo), 0.0), _round_up(hi))
         # General integer power. Up to ``_POW_LOOP_MAX`` it is repeated
         # multiplication, sound because every op outward-rounds; the incremental
         # engine's ``_monomial_aux_bounds`` reproduces exactly this loop and its

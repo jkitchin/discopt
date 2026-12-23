@@ -20,7 +20,7 @@ re-check" handling.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -289,7 +289,11 @@ def examine(
     solver_duals_used = False
 
     solver_dual_vec, solver_lb_vec, solver_ub_vec = _flatten_solver_duals(result, model, evaluator)
-    have_solver_duals = (
+    # The solver leaves out a row whose multiplier it cannot attribute (two identical
+    # rows), and stationarity cannot be evaluated without it: reading the gap as zero
+    # failed a correct solution. The recovered multipliers are checked instead.
+    rows_missing = solver_dual_vec is None and body.size > 0
+    have_solver_duals = not rows_missing and (
         solver_dual_vec is not None or solver_lb_vec is not None or solver_ub_vec is not None
     )
 
@@ -353,6 +357,10 @@ def examine(
                 row_labels=row_labels,
                 var_names=var_names,
                 tol=max(dual_feas_tol * 1e3, 1e-3),
+                jac=jac,
+                is_continuous=is_continuous,
+                active=kkt.get("active"),
+                stationarity_tol=dual_feas_tol,
             )
             if cons_check is not None:
                 checks.append(cons_check)
@@ -435,6 +443,52 @@ def _flatten_solver_duals(result, model: Model, evaluator):
     return mu, lam_lb, lam_ub
 
 
+def _inactive_multiplier_gap(
+    solver_mu: Optional[np.ndarray],
+    solver_lb: Optional[np.ndarray],
+    solver_ub: Optional[np.ndarray],
+    recovered_mu: Optional[np.ndarray],
+    recovered_lb: Optional[np.ndarray],
+    recovered_ub: Optional[np.ndarray],
+    jac: Any,
+    is_continuous: np.ndarray,
+    active: tuple[np.ndarray, np.ndarray, np.ndarray],
+    stationarity_tol: float,
+) -> Optional[float]:
+    """Largest solver/recovered difference off the active set, or ``None``.
+
+    ``None`` when the differences on the active set are not a null vector of the
+    active gradients, so the two multiplier vectors genuinely disagree.
+    """
+    n = int(is_continuous.size)
+    if recovered_mu is None or recovered_lb is None or recovered_ub is None:
+        return None
+    m = int(recovered_mu.size)
+    pairs = ((solver_mu, recovered_mu), (solver_lb, recovered_lb), (solver_ub, recovered_ub))
+    d_mu, d_lb, d_ub = (
+        np.zeros(r.size) if s is None else np.asarray(s, dtype=float) - r for s, r in pairs
+    )
+    if d_mu.size != m or d_lb.size != n or d_ub.size != n:
+        return None
+    if not (np.isfinite(d_mu).all() and np.isfinite(d_lb).all() and np.isfinite(d_ub).all()):
+        return None
+    gap = 0.0
+    for d, idx in zip((d_mu, d_lb, d_ub), active):
+        off = np.abs(d)
+        off[idx] = 0.0
+        gap = max(gap, float(off.max(initial=0.0)))
+    residual = d_ub - d_lb
+    size = np.abs(d_ub) + np.abs(d_lb)
+    if m:
+        residual = residual + np.asarray(jac.T @ d_mu).ravel()
+        size = size + np.asarray(abs(jac).T @ np.abs(d_mu)).ravel()
+    residual, size = np.abs(residual[is_continuous]), size[is_continuous]
+    # The relative term is the round-off of cancelling two large multipliers.
+    if np.any(residual > stationarity_tol + 1e-6 * float(size.max(initial=0.0))):
+        return None
+    return gap
+
+
 def _check_dual_consistency(
     *,
     solver_mu: Optional[np.ndarray],
@@ -446,8 +500,18 @@ def _check_dual_consistency(
     row_labels: list[str],
     var_names: list[str],
     tol: float,
+    jac: Any = None,
+    is_continuous: Optional[np.ndarray] = None,
+    active: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+    stationarity_tol: float = 1e-6,
 ) -> Optional[CheckResult]:
     """Compare solver-supplied vs LSQ-recovered multipliers.
+
+    Multipliers are not unique when the active gradients are linearly dependent
+    (duplicate rows, a row that repeats a bound). Two correct vectors then differ,
+    and their difference leaves the stationarity equation unchanged. Such a
+    difference on the active rows and bounds passes, with the reason in ``detail``;
+    a difference on an inactive one is still a violation.
 
     The recovered multipliers are an LSQ fit, not a solver-quality solution,
     so we use a permissive tolerance and report the largest absolute discrepancy.
@@ -475,6 +539,24 @@ def _check_dual_consistency(
 
     max_idx = int(np.argmax([v for _, v in diffs]))
     max_label, max_val = diffs[max_idx]
+    if max_val > tol and active is not None and jac is not None and is_continuous is not None:
+        gap = _inactive_multiplier_gap(
+            solver_mu, solver_lb, solver_ub, recovered_mu_full, recovered_lam_lb_full,
+            recovered_lam_ub_full, jac, is_continuous, active, stationarity_tol,
+        )  # fmt: skip
+        if gap is not None and gap <= tol:
+            return CheckResult(
+                name="dual_consistency (solver vs recovered)",
+                passed=True,
+                tolerance=tol,
+                max_violation=gap,
+                norm2_violation=gap,
+                worst_label="",
+                detail=(
+                    "multipliers are not unique here: the solver's and the recovered ones "
+                    f"differ by up to {max_val:.3g} and satisfy the same stationarity equation"
+                ),
+            )
     norm2 = float(np.linalg.norm([v for _, v in diffs]))
     violators = sorted(((lbl, v) for lbl, v in diffs if v > tol), key=lambda kv: -kv[1])[:8]
     return CheckResult(
@@ -935,4 +1017,5 @@ def _recover_and_check_kkt(
         "recovered_mu_full": rec.mu_full,
         "recovered_lam_lb_full": rec.lam_lb_full,
         "recovered_lam_ub_full": rec.lam_ub_full,
+        "active": (row_select, rec.cont_idx[lb_active], rec.cont_idx[ub_active]),
     }

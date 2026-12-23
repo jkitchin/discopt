@@ -51,6 +51,7 @@ from typing import Optional
 import numpy as np
 import scipy.sparse as _sp
 
+from discopt._flat_index import declared_var_offset
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -134,15 +135,6 @@ def _total_scalar_variables(model: Model) -> int:
     if cached is not None:
         return int(cached[0])
     return sum(v.size for v in model._variables)
-
-
-def _var_offset(model: Model, target: Variable) -> Optional[int]:
-    offset = 0
-    for v in model._variables:
-        if v is target or v.name == target.name:
-            return offset
-        offset += v.size
-    return None
 
 
 def _same_expr(lhs: Expression, rhs: Expression) -> bool:
@@ -411,8 +403,7 @@ def _has_positive_lower_bound_terms(expr: Expression, model: Model) -> bool:
         val = np.asarray(expr.value)
         return bool(val.ndim == 0 and float(val) > 0.0)
     if isinstance(expr, Variable):
-        lb = float(np.asarray(expr.lb).min())
-        return lb > 0.0
+        return bool(np.all(np.asarray(expr.lb) > 0.0))
     if isinstance(expr, IndexExpression):
         if isinstance(expr.base, Variable):
             try:
@@ -446,8 +437,7 @@ def _is_nonneg_domain(expr: Expression, model: Model) -> bool:
         val = np.asarray(expr.value)
         return bool(val.ndim == 0 and float(val) >= 0.0)
     if isinstance(expr, Variable):
-        lb = float(np.asarray(expr.lb).min())
-        return lb >= 0.0
+        return bool(np.all(np.asarray(expr.lb) >= 0.0))
     if isinstance(expr, IndexExpression):
         if isinstance(expr.base, Variable):
             try:
@@ -626,7 +616,7 @@ def _linear_vector_matrix(expr: Expression, model: Model) -> Optional[np.ndarray
         if isinstance(expr.left, Constant) and isinstance(expr.right, Variable):
             mat = np.asarray(expr.left.value, dtype=np.float64)
             var = expr.right
-            offset = _var_offset(model, var)
+            offset = declared_var_offset(model, var)
             if offset is None:
                 return None
             if mat.ndim == 1:
@@ -639,7 +629,7 @@ def _linear_vector_matrix(expr: Expression, model: Model) -> Optional[np.ndarray
         if isinstance(expr.left, Variable) and isinstance(expr.right, Constant):
             mat = np.asarray(expr.right.value, dtype=np.float64)
             var = expr.left
-            offset = _var_offset(model, var)
+            offset = declared_var_offset(model, var)
             if offset is None:
                 return None
             if mat.ndim == 1:
@@ -650,7 +640,7 @@ def _linear_vector_matrix(expr: Expression, model: Model) -> Optional[np.ndarray
             out[:, offset : offset + var.size] = mat.T.reshape(mat.shape[1], var.size)
             return out
     if isinstance(expr, Variable):
-        offset = _var_offset(model, expr)
+        offset = declared_var_offset(model, expr)
         if offset is None:
             return None
         out = np.zeros((expr.size, n_total), dtype=np.float64)
@@ -827,7 +817,7 @@ def _vector_affine_rows(expr: Expression, model: Model, n_total: int):
             v = val.ravel()
             return _sp.csr_matrix((v.size, n_total)), v, tuple(val.shape)
         if isinstance(e, Variable):
-            off = _var_offset(model, e)
+            off = declared_var_offset(model, e)
             if off is None:
                 return None
             cols = off + np.arange(e.size)
@@ -836,7 +826,7 @@ def _vector_affine_rows(expr: Expression, model: Model, n_total: int):
             )
             return A, np.zeros(e.size), tuple(e.shape)
         if isinstance(e, IndexExpression) and isinstance(e.base, Variable):
-            off = _var_offset(model, e.base)
+            off = declared_var_offset(model, e.base)
             if off is None:
                 return None
             try:

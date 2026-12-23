@@ -231,7 +231,9 @@ def test_builder_linear_objective_row_matches_expression_walk():
     from discopt._affine_evaluator import _builder_linear_objective_row
 
     rng = np.random.default_rng(27061)
-    special = np.array([0.0, -0.0, 1.0, -2.5, 1e300, -1e-300, np.inf, -np.inf, np.nan])
+    # Every kind of value the builder accepts; NaN and infinities are refused there
+    # (test_round11_empty_variables_infinite_rows.py), so neither reader sees one.
+    special = np.array([0.0, -0.0, 1.0, -2.5, 1e300, -1e300, -1e-300, 5e-324])
     taken = compared = 0
     for case in range(240):
         m = dm.Model(f"o{case}")

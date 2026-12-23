@@ -388,7 +388,7 @@ def signomial_relaxation(model: Model) -> Optional[SignomialRelaxation]:
     for v in model._variables:
         if v.var_type != VarType.CONTINUOUS:
             return None
-        if float(np.asarray(v.lb).min()) <= 0.0:
+        if np.any(np.asarray(v.lb) <= 0.0):
             return None
     form = is_signomial(model._objective.expression, model)
     if form is None:

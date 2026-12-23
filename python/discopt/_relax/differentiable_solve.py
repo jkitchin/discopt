@@ -2,20 +2,18 @@
 Unified differentiable optimization: dispatch to LP/QP/NLP/MILP/MIQP solvers.
 
 Provides a single entry point that classifies the problem, solves it with the
-appropriate specialized solver, and supports JAX differentiation (jax.grad,
-jax.jvp) through the solve for all problem classes:
-
-  - LP: implicit KKT differentiation (Phase 2)
-  - QP: OptNet implicit differentiation (Phase 3)
-  - MILP/MIQP: LP/QP relaxation gradient or straight-through estimator (Phase 4/5)
-  - NLP/MINLP: envelope theorem or implicit KKT (existing L1/L2/L3)
+appropriate specialized solver, and returns a result whose ``gradient(param)`` is
+``d(obj*)/d(param)`` by the envelope theorem, for every problem class; integer
+variables are held at their optimal values. To differentiate through a solve inside
+a JAX computation (``jax.grad``), use ``differentiable_lp`` / ``differentiable_qp`` or
+the layers in ``pounce_layer``.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Optional, cast
+from typing import Any, Optional, Union, cast
 
 import numpy as np
 
@@ -31,7 +29,7 @@ from discopt._relax.problem_classifier import (
 from discopt._relax.problem_classifier import (
     dense_Q as _dense_Q,
 )
-from discopt.modeling.core import Model, Parameter
+from discopt.modeling.core import Model, Parameter, objective_sense_sign
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +40,11 @@ class UnifiedDiffResult:
 
     Attributes:
         status: Termination status.
-        objective: Optimal objective value.
+        objective: Optimal objective value, in the model's own sense.
         x: Solution as flat array.
         x_dict: Solution as {var_name: array} dict.
         problem_class: Detected problem class.
-        _grad_fn: Internal gradient function.
+        relaxation_obj: Continuous-relaxation objective (MILP/MIQP only).
     """
 
     status: str
@@ -56,53 +54,42 @@ class UnifiedDiffResult:
     problem_class: Optional[ProblemClass] = None
     relaxation_obj: Optional[float] = None
     _model: Optional[Model] = None
-    _primals: Optional[tuple] = None
-    _solve_fn: Optional[object] = None
+    _sensitivity: Optional[np.ndarray] = None
 
-    def gradient(self, param: Parameter) -> np.ndarray:
-        """Compute sensitivity of optimal objective w.r.t. a parameter.
+    def gradient(self, param: Parameter) -> Union[float, np.ndarray]:
+        """Sensitivity of the optimal objective w.r.t. a parameter.
+
+        The envelope theorem at this result's solution, with integer variables held
+        at their optimal values (exact wherever that integer assignment stays
+        optimal), as :func:`discopt._relax.differentiable.differentiable_solve`
+        computes it. Computed on the first call and cached.
 
         Args:
             param: A Parameter from the solved model.
 
         Returns:
-            Gradient d(obj*)/d(param) as numpy array.
+            d(obj*)/d(param), a float for a scalar parameter.
+
+        Raises:
+            ValueError: If there is no optimal solution to differentiate at, or
+                ``param`` is not one of the model's parameters.
         """
-        if self._model is None or self._solve_fn is None:
-            raise ValueError("Gradient not available — model or solve function missing")
-        if self.problem_class is None:
-            raise ValueError("Gradient not available — problem class unknown")
+        from discopt._relax.differentiable import _fixed_integer_sensitivity, _get_param_slice
 
-        pc = self.problem_class
-
-        # Use finite perturbation for simplicity in this initial implementation
-        eps = 1e-5
-        p_orig = param.value.copy()
-        grad: np.ndarray = np.zeros_like(p_orig)
-
-        for idx in np.ndindex(p_orig.shape if p_orig.shape else (1,)):
-            param.value = p_orig.copy()
-            if p_orig.shape:
-                param.value[idx] += eps
-            else:
-                param.value = p_orig + eps
-            r_plus = _solve_objective(self._model, pc)
-
-            param.value = p_orig.copy()
-            if p_orig.shape:
-                param.value[idx] -= eps
-            else:
-                param.value = p_orig - eps
-            r_minus = _solve_objective(self._model, pc)
-
-            if r_plus is not None and r_minus is not None:
-                if p_orig.shape:
-                    grad[idx] = (r_plus - r_minus) / (2 * eps)
-                else:
-                    grad[()] = (r_plus - r_minus) / (2 * eps)
-
-        param.value = p_orig
-        return grad
+        if self._model is None:
+            raise ValueError("Gradient not available: no model is attached to this result.")
+        if self.status != "optimal" or self.x_dict is None:
+            raise ValueError(
+                "gradient() needs an optimal solution to differentiate at; this solve "
+                f"returned status {self.status!r}."
+            )
+        start, end = _get_param_slice(param, self._model)
+        if self._sensitivity is None:
+            self._sensitivity = _fixed_integer_sensitivity(self._model, self.x_dict)
+        grad = self._sensitivity[start:end]
+        if param.shape == () or end - start == 1:
+            return float(grad[0])
+        return grad.reshape(param.shape)
 
     def relaxation_objective(self) -> Optional[float]:
         """For MIP problems, return the continuous relaxation objective."""
@@ -159,38 +146,6 @@ def _qp_forward(qp_data) -> tuple[float, np.ndarray]:
     return float(obj), np.asarray(x)
 
 
-def _solve_objective(model: Model, problem_class: ProblemClass) -> float | None:
-    """Solve a model and return just the objective value.
-
-    ``None`` when the NLP solve returns no objective. A failed LP/QP forward solve
-    raises (``PounceKKTError`` for a non-converged KKT point, ``ImportError``
-    without POUNCE) -- see #1520.
-    """
-    # #1520: no except. This used to return ``None`` on ANY exception, and
-    # ``gradient`` then left that parameter's entry at 0.0 -- a silently wrong
-    # sensitivity reported as a result. The forward solvers already refuse a
-    # non-converged point loudly (``PounceKKTError``); swallowing that refusal
-    # here defeated it.
-    if problem_class == ProblemClass.LP:
-        lp_data = extract_lp_data(model)
-        lp_obj, _ = _lp_forward(lp_data)
-        return lp_obj + lp_data.obj_const
-    elif problem_class == ProblemClass.QP:
-        qp_data = extract_qp_data(model)
-        qp_obj, _ = _qp_forward(qp_data)
-        return qp_obj + qp_data.obj_const
-    else:
-        from discopt._relax.nlp_evaluator import NLPEvaluator
-        from discopt.solvers.nlp_pounce import solve_nlp
-
-        evaluator = NLPEvaluator(model)
-        lb, ub = evaluator.variable_bounds
-        x0 = 0.5 * (np.clip(lb, -100, 100) + np.clip(ub, -100, 100))
-        nlp_result = solve_nlp(evaluator, x0)
-        obj = nlp_result.objective
-        return float(obj) if obj is not None else None
-
-
 def _unpack_solution(model: Model, x_flat):
     """Convert flat solution to {var_name: array} dict."""
     result = {}
@@ -212,16 +167,14 @@ def differentiable_solve(
 ) -> UnifiedDiffResult:
     """Solve a model and return a differentiable result.
 
-    Classifies the problem and dispatches to the appropriate solver. In every
-    case the *solve* is POUNCE's and the *derivative* is JAX's — the forward
-    point comes from a KKT solve in Rust, and differentiability is a post-solve
-    ``custom_jvp`` rule built from that KKT system (the implicit function
-    theorem), not from differentiating a solver written in JAX:
-      - LP → POUNCE ``solve_lp_kkt`` + implicit-KKT JVP (``differentiable_lp``)
-      - QP → POUNCE ``solve_qp_kkt`` + OptNet implicit diff (``differentiable_qp``)
-      - MILP → B&B with LP relaxations + STE gradient
-      - MIQP → B&B with QP relaxations + STE gradient
-      - NLP/MINLP → POUNCE NLP / B&B path
+    Classifies the problem and dispatches to the appropriate solver:
+      - LP: POUNCE ``solve_lp_kkt``
+      - QP: POUNCE ``solve_qp_kkt``
+      - MILP / MIQP: branch and bound, plus the continuous relaxation's objective
+      - NLP / MINLP: the ordinary ``Model.solve`` route
+
+    The derivative is a post-solve step in every case: see
+    :meth:`UnifiedDiffResult.gradient`.
 
     Args:
         model: A discopt Model with objective and constraints.
@@ -236,6 +189,8 @@ def differentiable_solve(
         problem_class = ProblemClass(method)
 
     n_orig = sum(v.size for v in model._variables)
+    # The extracted LP/QP data is the minimization form (``-f`` for a maximize model).
+    sign = objective_sense_sign(model)
 
     if problem_class == ProblemClass.LP:
         lp_data = extract_lp_data(model)
@@ -243,7 +198,7 @@ def differentiable_solve(
         x_flat = np.asarray(x[:n_orig])
         return UnifiedDiffResult(
             status="optimal",
-            objective=obj + lp_data.obj_const,
+            objective=sign * (obj + lp_data.obj_const),
             x=x_flat,
             x_dict=_unpack_solution(model, x_flat),
             problem_class=problem_class,
@@ -263,7 +218,7 @@ def differentiable_solve(
         x_flat = np.asarray(x[:n_orig])
         return UnifiedDiffResult(
             status="optimal",
-            objective=obj + qp_data.obj_const,
+            objective=sign * (obj + qp_data.obj_const),
             x=x_flat,
             x_dict=_unpack_solution(model, x_flat),
             problem_class=problem_class,
@@ -283,10 +238,12 @@ def differentiable_solve(
         try:
             if problem_class == ProblemClass.MILP:
                 lp_data = extract_lp_data(model)
-                relaxation_obj, _ = _lp_forward(lp_data)
+                relax, _ = _lp_forward(lp_data)
+                relaxation_obj = sign * (relax + lp_data.obj_const)
             else:
                 qp_data = extract_qp_data(model)
-                relaxation_obj, _ = _qp_forward(qp_data)
+                relax, _ = _qp_forward(qp_data)
+                relaxation_obj = sign * (relax + qp_data.obj_const)
         except (ImportError, PounceKKTError) as exc:
             # #1520: narrowed. The forward solvers' documented declines -- POUNCE not
             # installed, or a KKT solve that did not converge (e.g. an unbounded or
@@ -310,7 +267,7 @@ def differentiable_solve(
 
         return UnifiedDiffResult(
             status=result.status,
-            objective=result.objective if result.objective is not None else float("inf"),
+            objective=result.objective if result.objective is not None else sign * float("inf"),
             x=x_flat,
             x_dict=x_dict,
             problem_class=problem_class,
@@ -334,7 +291,7 @@ def differentiable_solve(
 
         return UnifiedDiffResult(
             status=result.status,
-            objective=result.objective if result.objective is not None else float("inf"),
+            objective=result.objective if result.objective is not None else sign * float("inf"),
             x=x_flat,
             x_dict=x_dict,
             problem_class=problem_class,

@@ -25,7 +25,7 @@ from typing import Any
 
 import numpy as np
 
-from discopt.modeling.core import Model
+from discopt.modeling.core import Model, objective_sense_sign
 
 __all__ = ["BoundTightening", "fbbt_box", "probe_box"]
 
@@ -202,7 +202,9 @@ def probe_box(
         maximize model prunes the wrong half and can cut off the optimum (#1373).
         When given, probing becomes optimality-aware via a cutoff constraint
         (``objective ⋈ incumbent``); a fixing whose sub-box cannot reach the
-        incumbent is discarded. Sound because the incumbent bounds the optimum.
+        incumbent is discarded. Sound because the incumbent bounds the optimum. The
+        cutoff is relaxed by ``1e-9 * (1 + |incumbent|)``, so a point that attains
+        ``incumbent`` is not lost to round-off when ``incumbent`` is the optimum.
 
     Returns
     -------
@@ -231,6 +233,15 @@ def probe_box(
     orig_lb_arr = np.asarray(orig_lb, dtype=np.float64)
     orig_ub_arr = np.asarray(orig_ub, dtype=np.float64)
 
+    # The kernel's cutoff row has no tolerance, and interval round-off in evaluating
+    # the objective is of the order of an ulp: with ``incumbent`` equal to the optimal
+    # value, the optimum itself could fall outside the box, or the model be reported
+    # infeasible.
+    cutoff: float | None = None
+    if incumbent is not None and np.isfinite(incumbent):
+        margin = 1e-9 * (1.0 + abs(float(incumbent)))
+        cutoff = float(incumbent) + objective_sense_sign(model) * margin
+
     delta = repr_.in_tree_presolve(
         orig_lb_arr,
         orig_ub_arr,
@@ -238,7 +249,7 @@ def probe_box(
         depth_stride=1,
         max_iter=max_iter,
         tol=tol,
-        incumbent=(float(incumbent) if incumbent is not None and np.isfinite(incumbent) else None),
+        incumbent=cutoff,
         probing=True,
         probe_max_vars=max_vars,
     )

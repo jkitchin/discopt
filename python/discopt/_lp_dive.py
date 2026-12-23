@@ -44,6 +44,7 @@ import numpy as np
 import scipy.sparse as _sp
 
 from discopt._optional_highs import run_highs
+from discopt._relax.model_utils import block_hulls
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +90,7 @@ def _propagate(rep, sizes: Optional[np.ndarray], lb, ub, ms: Optional[int]):
     if sizes is None:
         r = rep.propagate_box(lb, ub, ms)
         return None if r is None else (np.asarray(r[0], float), np.asarray(r[1], float))
-    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
-    r = rep.propagate_box(np.minimum.reduceat(lb, starts), np.maximum.reduceat(ub, starts), ms)
+    r = rep.propagate_box(*block_hulls(lb, ub, sizes), ms)
     if r is None:
         return None
     lo = np.maximum(lb, np.repeat(np.asarray(r[0], float), sizes))

@@ -48,6 +48,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from discopt._relax.scalarize import (
+    indexed_scalar,
     scalar_elements,
     scalar_matmul_contraction,
     static_shape,
@@ -625,6 +626,14 @@ class _Canonicalizer:
             flat = _get_flat_index(expr, self.model)
             if flat is not None:
                 return self._var(flat)
+            if isinstance(expr.base, (Parameter, Constant)):
+                entry = np.asarray(expr.base.value)[expr.index]
+                if np.ndim(entry) == 0:
+                    return self._const(float(entry))
+            elif not isinstance(expr.base, Variable):
+                element = indexed_scalar(expr)
+                if element is not None:
+                    return self.canon(element)
             raise UnsupportedCanonicalization("non-scalar index")
 
         if isinstance(expr, UnaryOp):

@@ -67,6 +67,22 @@ impl Interval {
         }
     }
 
+    /// The range covering every `lo` and `hi`, one pair per element of a block.
+    ///
+    /// A block with no elements gets [`Interval::entire`]. Folding `min`/`max` over
+    /// nothing gives `[inf, -inf]`, which every caller reads as "no feasible value":
+    /// the per-node kernel then called each node of a model with a zero-size
+    /// variable infeasible, and the tree certified its first incumbent.
+    pub(crate) fn hull(lo: &[f64], hi: &[f64]) -> Self {
+        if lo.is_empty() || hi.is_empty() {
+            return Self::entire();
+        }
+        Self {
+            lo: lo.iter().copied().fold(f64::INFINITY, f64::min),
+            hi: hi.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        }
+    }
+
     /// Width of the interval.
     pub fn width(&self) -> f64 {
         self.hi - self.lo
@@ -1165,9 +1181,7 @@ fn eval_node_interval(
                 Interval::point(data[0])
             } else {
                 // For arrays, compute the range of all elements.
-                let lo = data.iter().copied().fold(f64::INFINITY, f64::min);
-                let hi = data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                Interval::new(lo, hi)
+                Interval::hull(data, data)
             }
         }
         ExprNode::Variable { index, size, .. } => {
@@ -1183,9 +1197,7 @@ fn eval_node_interval(
             if value.len() == 1 {
                 Interval::point(value[0])
             } else {
-                let lo = value.iter().copied().fold(f64::INFINITY, f64::min);
-                let hi = value.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                Interval::new(lo, hi)
+                Interval::hull(value, value)
             }
         }
         ExprNode::BinaryOp { op, left, right } => {
@@ -3066,12 +3078,7 @@ fn snap_integral_bounds(model: &ModelRepr, var_bounds: &mut [Interval]) {
 /// feasible point. For a homogeneous block the union equals element 0, so this
 /// is a no-op there (no regression for the common case).
 pub(crate) fn seed_block_interval(v: &crate::expr::VarInfo) -> Interval {
-    if v.lb.is_empty() || v.ub.is_empty() {
-        return Interval::new(f64::NEG_INFINITY, f64::INFINITY);
-    }
-    let lo = v.lb.iter().copied().fold(f64::INFINITY, f64::min);
-    let hi = v.ub.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    Interval::new(lo, hi)
+    Interval::hull(&v.lb, &v.ub)
 }
 
 /// Run FBBT to fixed-point on a model with an optional incumbent cutoff.

@@ -44,6 +44,8 @@ from __future__ import annotations
 import math
 from typing import TypeGuard
 
+import numpy as np
+
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -224,7 +226,13 @@ def diff(expr: Expression, wrt: Variable, *, _memo: dict | None = None) -> Expre
             f"(e.g. wrt[i]) separately, or await the array-variable phase."
         )
     if not isinstance(expr, Expression):
-        # Bare python/numpy scalars are constants -> derivative 0.
+        # Bare python/numpy numbers are constants -> derivative 0. An object array
+        # holds expressions; reading it as a constant would drop their derivative.
+        if np.asarray(expr).dtype == object:
+            raise TypeError(
+                "symbolic_diff: an array of expressions is not differentiated as a "
+                "whole; differentiate each entry."
+            )
         return _const(0.0)
     memo: dict[int, Expression] = {} if _memo is None else _memo
     key = id(expr)
@@ -295,13 +303,13 @@ def _diff_node(expr: Expression, wrt: Variable, memo: dict) -> Expression:
         d = diff(expr.operand, wrt, _memo=memo)
         if _is_zero(d):
             return _const(0.0)
-        return SumExpression(d, expr.axis)
+        return SumExpression(_full(d, expr.operand), expr.axis)
 
     if isinstance(expr, IndexExpression):
         d = diff(expr.base, wrt, _memo=memo)
         if _is_zero(d):
             return _const(0.0)
-        return IndexExpression(d, expr.index)
+        return IndexExpression(_full(d, expr.base), expr.index)
 
     if isinstance(expr, MatMulExpression):
         # Product rule: d(A @ B) = dA @ B + A @ dB.
@@ -309,9 +317,9 @@ def _diff_node(expr: Expression, wrt: Variable, memo: dict) -> Expression:
         db = diff(expr.right, wrt, _memo=memo)
         parts = []
         if not _is_zero(da):
-            parts.append(MatMulExpression(da, expr.right))
+            parts.append(MatMulExpression(_full(da, expr.left), expr.right))
         if not _is_zero(db):
-            parts.append(MatMulExpression(expr.left, db))
+            parts.append(MatMulExpression(expr.left, _full(db, expr.right)))
         if not parts:
             return _const(0.0)
         if len(parts) == 1:
@@ -375,6 +383,29 @@ def _diff_pow(a: Expression, b: Expression, da: Expression, db: Expression) -> E
     term1 = _mul(db, FunctionCall("log", a))
     term2 = _div(_mul(b, da), a) if not _is_zero(da) else _const(0.0)
     return _mul(_pow(a, b), _add(term1, term2))
+
+
+def _full(d: Expression, like: Expression) -> Expression:
+    """``d``, the derivative of ``like``, at ``like``'s own shape.
+
+    Derivatives are built with broadcasting, so the derivative of ``y*y - data``
+    is the scalar ``2*y`` although the expression has one entry per datum. That is
+    right under elementwise operators and wrong under a sum, an index or a matrix
+    product, which act on the entries.
+    """
+    from discopt._relax.scalarize import static_shape
+
+    want, have = static_shape(like), static_shape(d)
+    if want is None or have is None:
+        raise NotImplementedError(
+            f"symbolic_diff: the shape of a {type(like).__name__} operand is not known, "
+            "so its derivative cannot be aggregated. Write the terms out per entry."
+        )
+    if want == have:
+        return d
+    if _is_const(d):
+        return Constant(np.full(want, float(d.value)))
+    return BinaryOp("*", d, Constant(np.ones(want)))
 
 
 def _sum_terms(terms: list[Expression]) -> Expression:

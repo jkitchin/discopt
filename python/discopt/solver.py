@@ -2533,6 +2533,60 @@ _NATIVE_REPAIR_MAX_S = 5.0
 _NATIVE_HOOK_MAX_S = 1.0
 
 
+#: #2827: fruitless in-tree NLP wall the hook may spend before its rate limit applies.
+#: One call that runs to :data:`_NATIVE_HOOK_MAX_S` and finds nothing is allowed, a
+#: second in a row arms the limit. At half a capped call a single failure armed it, and
+#: ``sfacloc1_3_80`` lost the 0.7 s success that followed (8.842 -> 9.132, 3 of 3 runs).
+_NATIVE_HOOK_FREE_S = 1.5 * _NATIVE_HOOK_MAX_S
+#: #2827: fruitless in-tree NLP wall allowed per second of tree search, past the free
+#: amount.
+_NATIVE_HOOK_TREE_SHARE = 0.1
+
+
+def _native_hook_yield_enabled() -> bool:
+    """``DISCOPT_NATIVE_HOOK_YIELD`` (#2827), default ON; ``=0`` restores the unlimited
+    schedule. Read when the hook is built.
+
+    The in-tree NLP hook is called O(log nodes) times plus once per kernel incumbent,
+    whatever its calls have achieved. On ``genpooling_lee1`` all 7 calls ran into the
+    1 s cap without converging: 7.1 s of a 23.6 s solve for nothing. ON, the hook
+    keeps the wall of the calls that did not improve the incumbent, and declines a
+    call while that wall exceeds ``_NATIVE_HOOK_FREE_S + _NATIVE_HOOK_TREE_SHARE *
+    (tree wall)``, the tree wall being the time since the hook's first call less the
+    hook's own. A call that improves the incumbent clears the account, so a hook that
+    pays keeps its schedule.
+
+    Measured on the 14 integer instances where a stricter setting declined calls or
+    #2827 named a risk (30 s, 3 reps, ON vs OFF): no certificate lost, genpooling_lee1
+    24.6 -> 19.6 s and waternd1 13.9 -> 12.4 s at equal node counts. The cost:
+    sfacloc1_3_80, uncertified either way, ends at 9.006 instead of 8.842 in 2 of 3.
+    ``performance-plan.md`` §214.
+
+    Primal only: a declined call offers no point, so no bound or certificate rests on
+    it. Off under ``deterministic`` (it compares two measured walls, #912 role 2).
+    """
+    return _env_flag("DISCOPT_NATIVE_HOOK_YIELD", default=True)
+
+
+class _HookYield:
+    """The #2827 account of one hook: fruitless wall against tree wall."""
+
+    def __init__(self) -> None:
+        self.fruitless = 0.0  # wall of the calls since the last improvement
+        self.spent = 0.0  # wall of every call
+        self.first: Optional[float] = None
+
+    def allows(self, now: float) -> bool:
+        if self.first is None:
+            self.first = now
+        tree = max(0.0, now - self.first - self.spent)
+        return self.fruitless <= _NATIVE_HOOK_FREE_S + _NATIVE_HOOK_TREE_SHARE * tree
+
+    def charge(self, wall: float, improved: bool) -> None:
+        self.spent += wall
+        self.fruitless = 0.0 if improved else self.fruitless + wall
+
+
 def _native_kernel_source_only_failure(model, x_flat, source) -> bool:
     """``True`` when ``x_flat`` verifies on the factorable lift but not on its source.
 
@@ -2659,9 +2713,22 @@ def _native_kernel_primal_hook(
     Every call is counted in ``counts`` (attached as ``hook.counts``) so the caller
     can report the hook's firings next to the kernel's own counters.
     """
-    counts = {"calls": 0, "verified": 0}
+    counts = {"calls": 0, "verified": 0, "declined": 0}
+    account = _HookYield() if _native_hook_yield_enabled() and not _tuning().deterministic else None
 
     def hook(x, incumbent):
+        t0 = time.perf_counter()
+        if account is None:
+            return run(x, incumbent)
+        if not account.allows(t0):
+            counts["calls"] += 1
+            counts["declined"] += 1
+            return None
+        out = run(x, incumbent)
+        account.charge(time.perf_counter() - t0, out is not None)
+        return out
+
+    def run(x, incumbent):
         # No ``except``: the kernel binding re-raises whatever this raises once the
         # tree returns, and the kernel call is not wrapped (#1520), so a defect here
         # surfaces as an error rather than as "no improvement" (CLAUDE.md §7).
@@ -2927,6 +2994,10 @@ def _tree_lns_step(
         v = float(evaluator.evaluate_objective(xf))
         return v if math.isfinite(v) else None
 
+    # A failed node over an unbounded column can carry an infinite coordinate; that
+    # is not a relaxation point, and must not become the stored root point either.
+    if not np.isfinite(x_node).all():
+        return
     if st["root"] is None:
         st["root"] = x_node.copy()
         st["t0"], st["n0"], st["lns_wall"] = time.perf_counter(), nodes, 0.0
@@ -3419,7 +3490,8 @@ def _kernel_seed_stall_enabled() -> bool:
 _KERNEL_SEED_STALL_FLOOR_S = 2.0
 
 #: #2430: ``armed`` (the multistart ran with the stall stop) and ``stall_stop`` (the
-#: stop ended it) -- the probe counter (CLAUDE.md section 6).
+#: stop ended it) -- the probe counter (CLAUDE.md section 6). Also ``exhausted_stop``
+#: (#2827: the starts had probably seen every local minimum).
 KERNEL_SEED_STALL_STATS: "collections.Counter[str]" = collections.Counter()
 
 
@@ -4107,7 +4179,10 @@ def _native_kernel_seed_candidates(
 
     if not int_pos and time.perf_counter() < deadline:
         try:
-            from discopt._relax.primal_heuristics import continuous_multistart
+            from discopt._relax.primal_heuristics import (
+                continuous_multistart,
+                multistart_exhausted_stop,
+            )
 
             _stall = (
                 _KERNEL_SEED_STALL_FLOOR_S
@@ -4132,6 +4207,7 @@ def _native_kernel_seed_candidates(
                     if held and held[0] is not None and _kernel_seed_stall_held_enabled()
                     else None
                 ),
+                exhausted_stop=multistart_exhausted_stop(),
             )
             if cand is not None and cand[0] is not None:
                 yield from _seed_emit(origin, "continuous_multistart", cand[0])
@@ -5601,23 +5677,24 @@ def _try_native_spatial_kernel(
     # #2289: both hooks are interpreted Python called from inside the kernel's
     # ``charge("rust")`` region below; ``as_interpreted`` keeps them out of it.
     solve_kwargs["incumbent_value"] = _timing.as_interpreted(_pricer)
+    _hook_counts: Optional[dict] = None
     # The hook's local solve needs a KKT-valid NLP backend (POUNCE or cyipopt,
     # ``_solve_node_nlp_kkt``); with neither installed there is nothing for it to
     # run, so the kernel searches without it instead of raising cyipopt's
     # ImportError out of the tree (#2420: a minimal install without POUNCE).
     if _tuning().native_nlp_primal and _default_nlp_solver() in ("pounce", "ipopt"):
-        solve_kwargs["primal_hook"] = _timing.as_interpreted(
-            _native_kernel_primal_hook(
-                model,
-                source,
-                sign,
-                off,
-                n_orig,
-                outer_deadline,
-                nlp_options=nlp_options,
-                price=_pricer,
-            )
+        _hook = _native_kernel_primal_hook(
+            model,
+            source,
+            sign,
+            off,
+            n_orig,
+            outer_deadline,
+            nlp_options=nlp_options,
+            price=_pricer,
         )
+        _hook_counts = _hook.counts  # type: ignore[attr-defined]
+        solve_kwargs["primal_hook"] = _timing.as_interpreted(_hook)
     # #2441 item 7: the in-tree LNS heuristics (DINS, GINS, ALNS), on a
     # node-count schedule through the kernel's LNS hook. Built before the presolve
     # rewraps the callbacks: its sub-trees solve the original ``spec`` with the
@@ -6097,6 +6174,8 @@ def _try_native_spatial_kernel(
     _native_stats["tree/primal_hook_improvements"] = float(
         int(res.get("n_primal_hook_improvements") or 0)
     )
+    # #2827: calls the hook declined because its earlier ones had bought nothing.
+    _native_stats["tree/primal_hook_declined"] = float((_hook_counts or {}).get("declined", 0))
     _hook_led = _heuristic_ledger.current()
     if _hook_led is not None and res.get("n_primal_hook_improvements"):
         _hook_led.record_counts(
@@ -10286,7 +10365,7 @@ def _invoke_pre_import_callbacks(
     rejections separately.
     """
     from discopt._relax.cutting_planes import LinearCut
-    from discopt.callbacks import CallbackContext, cut_result_to_dense
+    from discopt.callbacks import CallbackContext, callback_accepts, cut_result_to_dense
 
     n_rejected = 0
     incumbent_info = tree.incumbent()
@@ -10390,14 +10469,14 @@ def _invoke_pre_import_callbacks(
             # Only the user callback may fail softly; the rejection that acts on
             # its verdict is our code and stays OUTSIDE the swallow (INT-1, #413).
             try:
-                accept = incumbent_callback(ctx, model, solution)
+                accept = callback_accepts(incumbent_callback(ctx, model, solution))
             except Exception as e:
                 # #1436: a failed veto means the point was accepted unvetted, so the
                 # result is not certifiable even though this node proceeds.
                 logger.warning("Incumbent callback raised an exception: %s", e)
                 _record_callback_failure("incumbent_callback", e)
-                accept = None
-            if accept is False:
+                accept = True
+            if not accept:
                 split = (
                     _veto_split_column(
                         result_sols[i], node_boxes[0][i], node_boxes[1][i], int_offsets, int_sizes
@@ -10437,7 +10516,9 @@ def _veto_split_column(sol, lb, ub, int_offsets, int_sizes):
     into the box; ``v + 0.5`` when ``v + 1`` is still in the box, else
     ``v - 0.5``. The tree's hint arm then splits ``x_j <= floor`` /
     ``x_j >= floor + 1``, two children that cover the box (#2387). ``None``
-    when every integer column is fixed, so nothing is left to branch.
+    when no integer column can be split: each is fixed, or lies where no float is
+    off-integer (``|v| >= 2**52``, or an infinite value: an unbounded column split
+    outward ends in a box like ``[-inf, -1.8e308]``).
     """
     for off, sz in zip(int_offsets, int_sizes):
         for j in range(off, off + sz):
@@ -10446,7 +10527,10 @@ def _veto_split_column(sol, lb, ub, int_offsets, int_sizes):
             hi_i = math.floor(hi + 1e-9) if math.isfinite(hi) else math.inf
             if not hi_i - lo_i >= 1:
                 continue
-            v = float(min(max(round(float(sol[j])), lo_i), hi_i))
+            v = min(max(float(sol[j]), float(lo_i)), float(hi_i))
+            if not abs(v) < 2.0**52 - 1:
+                continue
+            v = float(round(v))
             return j, (v + 0.5 if v + 1 <= hi_i else v - 0.5)
     return None
 
@@ -10494,7 +10578,7 @@ def _screen_heuristic_incumbent(
     batch path.
     """
     from discopt._relax.cutting_planes import LinearCut
-    from discopt.callbacks import CallbackContext, cut_result_to_dense
+    from discopt.callbacks import CallbackContext, callback_accepts, cut_result_to_dense
 
     x = np.asarray(x, dtype=np.float64)
     if not _is_integer_feasible_solution(x, int_offsets, int_sizes):
@@ -10555,12 +10639,12 @@ def _screen_heuristic_incumbent(
     if incumbent_callback is not None:
         solution = _unpack_solution(model, x)
         try:
-            accept = incumbent_callback(ctx, model, solution)
+            accept = callback_accepts(incumbent_callback(ctx, model, solution))
         except Exception as e:
             logger.warning("Incumbent callback raised an exception: %s", e)
             _record_callback_failure("incumbent_callback", e)  # #1436
-            accept = None
-        if accept is False:
+            accept = True
+        if not accept:
             logger.info("Incumbent callback rejected a heuristic incumbent candidate")
             return False
 
@@ -13273,7 +13357,7 @@ def _custom_call_reduced_admissible(reduced_model: Model, n_orig: int) -> bool:
         return False
 
 
-def _model_contains_nonsmooth_node(model: Model) -> bool:
+def _model_contains_nonsmooth_node(model: Model, abort_deadline: Optional[float] = None) -> bool:
     """True if any objective/constraint body contains a non-smooth node.
 
     ``abs``/``min``/``max`` are convex (or concave) but non-differentiable at
@@ -13288,6 +13372,9 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
     tangent or an NLP-BB node solve at the kink carries one subgradient, so OA
     re-proposes the same assignment forever and NLP-BB nodes stall. Both the
     #1059 auto-route and the NLP-BB auto-select decline on this predicate.
+
+    Past ``abort_deadline`` (absolute ``perf_counter`` time) the walk raises
+    ``WalkDeadlineReached`` instead of answering (#2833).
     """
     from discopt.modeling.core import FunctionCall, UnaryOp
 
@@ -13305,14 +13392,6 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
     # 1 < p < inf is smooth away from the origin: both stay on the NLP.
     _nonsmooth_vector_norms = {"norm1", "norm1.0", "norminf"}
     from discopt._relax.scalarize import static_shape
-
-    # Expressions are DAGs; without this a shared subexpression is walked once
-    # per path, which is exponential in the sharing depth. The walk is iterative,
-    # so it needs no raised recursion limit: the recursive one raised
-    # RecursionError at the default limit on 17 of the 207 in-repo corpus models
-    # (pedigree_ex1058: binary-op chains 1000 deep), on any call outside
-    # ``_scoped_deep_recursion``. Verdicts on the other 190 are unchanged.
-    seen: set[int] = set()
 
     def _nonsmooth_here(expr) -> bool:
         if isinstance(expr, UnaryOp) and expr.op == "abs":
@@ -13344,14 +13423,35 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
             return True
         return False
 
+    return _model_any_node(model, _nonsmooth_here, abort_deadline)
+
+
+def _model_any_node(
+    model: Model, found: Callable[[Any], bool], abort_deadline: Optional[float] = None
+) -> bool:
+    """Whether ``found`` holds for a node of the objective or of a constraint body.
+
+    Past ``abort_deadline`` the walk raises ``WalkDeadlineReached`` (#2833)."""
+    from discopt._relax.presolve_deadline import WalkDeadline
+
+    walk = WalkDeadline(abort_deadline)
+    # Expressions are DAGs; without this a shared subexpression is walked once
+    # per path, which is exponential in the sharing depth. The walk is iterative,
+    # so it needs no raised recursion limit: the recursive one raised
+    # RecursionError at the default limit on 17 of the 207 in-repo corpus models
+    # (pedigree_ex1058: binary-op chains 1000 deep), on any call outside
+    # ``_scoped_deep_recursion``. Verdicts on the other 190 are unchanged.
+    seen: set[int] = set()
+
     def _walk(root) -> bool:
         stack = [root]
         while stack:
+            walk.tick()
             expr = stack.pop()
             if id(expr) in seen:
                 continue
             seen.add(id(expr))
-            if _nonsmooth_here(expr):
+            if found(expr):
                 return True
             for attr in ("left", "right", "operand", "base"):
                 child = getattr(expr, attr, None)
@@ -13369,6 +13469,40 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
         if body is not None and _walk(body):
             return True
     return False
+
+
+def _model_contains_norm(model: Model) -> bool:
+    """True if a body contains ``||A x + b||``, written as ``norm`` or as a square root.
+
+    Smooth everywhere but where its argument vanishes, so one NLP normally solves it;
+    a minimizer on that point is the exception :func:`_convex_tangent_resolve` serves.
+    """
+    from discopt._relax.convexity import Curvature, classify_expr
+    from discopt.modeling.core import FunctionCall
+
+    def _norm_here(expr) -> bool:
+        if not isinstance(expr, FunctionCall):
+            return False
+        if expr.func_name.startswith("norm"):
+            return True
+        return expr.func_name == "sqrt" and classify_expr(expr, model) == Curvature.CONVEX
+
+    return _model_any_node(model, _norm_here)
+
+
+def _model_contains_log_sum_exp(model: Model) -> bool:
+    """True if a body contains the logarithm of a sum with an exponential in it."""
+    from discopt._relax.convexity.rules import is_log_convex_in_x
+    from discopt.modeling.core import FunctionCall
+
+    def _lse_here(expr) -> bool:
+        return (
+            isinstance(expr, FunctionCall)
+            and expr.func_name in ("log", "log2", "log10", "log1p")
+            and is_log_convex_in_x(expr.args[0], model)
+        )
+
+    return _model_any_node(model, _lse_here)
 
 
 def _convexity_rewrites(
@@ -13857,9 +13991,10 @@ def _exact_milp_full_budget(model: Model, deadline: Optional[float]) -> bool:
     from discopt._relax.finite_domain_substitution import has_finite_domain_work
     from discopt._relax.presolve_deadline import WalkDeadlineReached
 
-    if not (has_binary_multilinear_work(model) or has_finite_domain_work(model)):
-        return False
+    abort = deadline if deadline is not None else getattr(model, "_solve_deadline", None)
     try:
+        if not (has_binary_multilinear_work(model, abort) or has_finite_domain_work(model, abort)):
+            return False
         return _exact_binary_multilinear_milp(model, deadline=deadline) is not None
     except WalkDeadlineReached:
         return False
@@ -13933,7 +14068,7 @@ def _exact_binary_multilinear_milp(
     # polynomials in their binaries first; the substituted model is used only if
     # the multilinear pass then makes it a pure MILP.
     source = model
-    if has_finite_domain_work(model):
+    if has_finite_domain_work(model, abort):
         source = _get_transformation("discrete.finite_domain").apply(model)
         walk.check()
     reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
@@ -14120,7 +14255,17 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
         # linearize what it cannot read.
         return None, "not routed: model contains an opaque dm.custom body", {}
 
-    if _model_contains_nonsmooth_node(model):
+    # #2833: the walks below visit every node of the model, seconds on a large one, so
+    # they stop at the solve's deadline (``None`` outside a solve). An unfinished walk
+    # is not an answer: the route declines.
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+    abort = getattr(model, "_solve_deadline", None)
+    try:
+        nonsmooth = _model_contains_nonsmooth_node(model, abort)
+    except WalkDeadlineReached:
+        return None, "not routed: the time limit ran out in the nonsmooth-node scan", {}
+    if nonsmooth:
         # #1297: OA's convergence proof needs differentiable rows. At an abs/min/
         # max kink the tangent is one subgradient, the master re-proposes the same
         # assignment, and the route never certifies (measured: 40+ iterations at a
@@ -14142,11 +14287,10 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     if _convex_route_exact_milp_first_enabled():
         from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
         from discopt._relax.finite_domain_substitution import has_finite_domain_work
-        from discopt._relax.presolve_deadline import WalkDeadlineReached
 
         try:
             exact = (
-                has_binary_multilinear_work(model) or has_finite_domain_work(model)
+                has_binary_multilinear_work(model, abort) or has_finite_domain_work(model, abort)
             ) and _exact_binary_multilinear_milp(model) is not None
         except WalkDeadlineReached:
             return (
@@ -17037,7 +17181,35 @@ def _kernel_spatial_branching_kwargs() -> dict:
     raw = os.environ.get("DISCOPT_KERNEL_SPATIAL_BRANCHING", "1").strip().lower()
     if raw in ("0", "false", "no", "off", ""):
         return {}
-    return {"spatial_score": True, "spatial_pscost_weight": 1.0, "spatial_midpull": 0.75}
+    return {
+        "spatial_score": True,
+        "spatial_pscost_weight": _kernel_spatial_pscost_weight(),
+        "spatial_midpull": 0.75,
+    }
+
+
+def _kernel_spatial_pscost_weight() -> float:
+    """``DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT``: the weight of the pseudocost against the
+    violation in :func:`_kernel_spatial_branching_kwargs`'s score (default 0.9; it was 1).
+
+    A tuning value, not a switch (0 scores by violation alone). Branching order only.
+
+    Both parts of the score are divided by their maximum over the candidates, so at 1 the
+    column with the best pseudocost ties the most violated one. A column split once
+    without gain has pseudocost 0 on that side, hence no pseudocost part, and a column
+    1e-3 wide that once gained has a huge gain per unit of width: the sliver won the tie
+    again and again while the violated column stayed at its full width. On MINLPLib
+    ``kall_congruentcircles_c51``, with the root box widened by up to 1e-6 at random, the
+    tree stalled in 22 of 30 trials at 1 and in none at 0.9 (#2826,
+    ``performance-plan.md`` section 215). Below 1 the violation decides that tie.
+    """
+    raw = os.environ.get("DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT", "").strip()
+    weight = float(raw) if raw else 0.9
+    if not 0.0 <= weight < math.inf:
+        raise ValueError(
+            f"DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT must be finite and >= 0, got {raw!r}"
+        )
+    return weight
 
 
 def _py_tree_spatial_score_enabled() -> bool:
@@ -24240,15 +24412,16 @@ def solve_model(
     # (``_already_linear`` is computed before the convexity rewrites; #1712.)
 
     _exact_milp_adopted = False
-    if (
-        not _already_linear
-        and _presolve_deadline.afford("binary_multilinear")
-        and (has_binary_multilinear_work(model) or has_finite_domain_work(model))
-    ):
+    if not _already_linear and _presolve_deadline.afford("binary_multilinear"):
         from discopt._relax.presolve_deadline import WalkDeadlineReached
 
+        _bml_abort = getattr(model, "_solve_deadline", None)
+        _bml = None
         try:
-            _bml = _exact_binary_multilinear_milp(model)
+            if has_binary_multilinear_work(model, _bml_abort) or has_finite_domain_work(
+                model, _bml_abort
+            ):
+                _bml = _exact_binary_multilinear_milp(model)
         except WalkDeadlineReached:
             # #2492: an unfinished probe adopts nothing (the pass is optional;
             # skipping it only weakens structure recognition, as ``afford`` does).
@@ -24257,7 +24430,6 @@ def solve_model(
                 "binary-multilinear linearization: the time limit ran out in the "
                 "exact pure-MILP probe; not adopted"
             )
-            _bml = None
         if _bml is not None:
             logger.info(
                 "binary-multilinear linearization: exact pure-MILP "
@@ -26034,6 +26206,13 @@ def solve_model(
                 )
             return True
 
+        if _model_contains_norm(model):
+            by_tangents = _convex_tangent_resolve(
+                model, result, time_limit, t_start, gap_tolerance, abs_gap_tolerance
+            )
+            if by_tangents is not None:
+                return by_tangents
+
         if _model_contains_nonsmooth_node(model):
             # (1) Non-smooth objective/constraints (abs/min/max): a smooth
             # gradient-based solver oscillates at the kink (e.g. min |x| over
@@ -26103,6 +26282,17 @@ def solve_model(
             _root_is_convex = False
             _pure_continuous_force_spatial = True
             # Fall through to the spatial B&B below.
+        elif _model_contains_log_sum_exp(model):
+            # (4) ``log(1 + exp(u))`` in unbounded variables may have no minimizer, or
+            # no curvature to bound one with. The tree still bounds it.
+            logger.info(
+                "Convex NLP did not certify (status=%s) on a log-sum-exp model; "
+                "retrying via spatial B&B",
+                result.status,
+            )
+            _pure_continuous_is_convex = False
+            _root_is_convex = False
+            _pure_continuous_force_spatial = True
         else:
             # Nothing clearable, the model is smooth, and the NLP left a verified
             # point or stopped on a limit: return the NLP result unchanged (no
@@ -31199,7 +31389,10 @@ def solve_model(
                 and _root_heur_nlp_entry_ok(evaluator)
             ):
                 try:
-                    from discopt._relax.primal_heuristics import continuous_multistart
+                    from discopt._relax.primal_heuristics import (
+                        continuous_multistart,
+                        multistart_exhausted_stop,
+                    )
 
                     _cms_inc = tree.incumbent()
                     _cms_inc_obj = (
@@ -31222,6 +31415,7 @@ def solve_model(
                             ),
                         ),
                         incumbent_obj=_cms_inc_obj,
+                        exhausted_stop=multistart_exhausted_stop(),
                     )
                     _observe_heur_nlp(time.perf_counter() - _t_cms)
                     if _cms is not None:
@@ -35783,6 +35977,12 @@ def _rigorous_convex_certificate(
     bound, best_x, best_f = _rigorous_bound_parts(
         evaluator, x, lam, cons, grad, lb, ub, cl, cu, obj_internal, witnesses
     )
+    if best_f - bound > max(gap_tolerance, 1e-6) * (1.0 + abs(best_f)):
+        s0 = x if best_x is None else best_x
+        bound = max(
+            bound,
+            _localized_tangent_bound(evaluator, s0, lam, cons, grad, lb, ub, cl, cu, obj_internal),
+        )
     return _rigorous_convex_certificate_from_parts(
         bound, best_x, best_f, gap_tolerance, stationarity_rel, complementarity_rel
     )
@@ -36231,6 +36431,17 @@ def _no_witness_certificate(
         if _closed(bound_r):
             return _cert(bound_r)
 
+    # 6. Localization, for a slope of rounding size facing an open side.
+    for lam_c in [lam, *candidates]:
+        bound_l = _localized_tangent_bound(
+            evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal
+        )
+        if bound_l > best_f + slack:
+            return None  # a valid bound above a feasible point: the premises failed
+        bound_r = max(bound_r, bound_l)
+        if _closed(bound_r):
+            return _cert(bound_r)
+
     # #2735: every refinement ran and the caller's tighter request is still open.
     # A bound that closes at the default tolerance is still a valid, useful bound:
     # keep it for reporting, marked open, so no caller publishes it as a
@@ -36238,6 +36449,171 @@ def _no_witness_certificate(
     if abs_tol < _DEFAULT_ABS_GAP_TOL and _closed(bound_r, _DEFAULT_ABS_GAP_TOL):
         return _cert(bound_r)._replace(gap_closed=False)
     return unbounded
+
+
+_LOCALIZE_MAX_N = 400  # dense inverse, and two evaluations per localized column
+
+
+def _localized_tangent_bound(
+    evaluator,
+    x: np.ndarray,
+    lam: np.ndarray,
+    cons: np.ndarray,
+    grad: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    cl: np.ndarray,
+    cu: np.ndarray,
+    obj_internal: Optional[float],
+) -> float:
+    """The tangent bound of ``L_r`` over a small box PROVED to hold its minimizer.
+
+    The tangent at a stationary point is ``-inf`` over an unbounded box as soon as
+    one slope is a rounding residue, so a least-squares fit in free variables had no
+    bound at all. The minimum of a convex function is in a box ``B`` around ``s``
+    when ``L_r > L_r(s)`` on every face of ``B`` interior to the declared box: a
+    segment from ``s`` to a point outside ``B`` crosses such a face, and convexity
+    makes ``L_r`` at its far end at least the value there. Each face is itself a
+    box, so ``L_r`` on it is bounded below by a tangent, rounded outward like every
+    other (:func:`_outward_tangent_bound`). Over ``B`` the residual slopes cost
+    ``|g_j|`` times its half-width, and the bound is tight.
+
+    The Hessian ``H`` only chooses where to look, never what is proved. With
+    half-widths ``r_j = rho sqrt((H^-1)_jj)`` the quadratic model rises by the same
+    ``rho^2 / 2`` on every face, at ``s +- r_j (H^-1)_{:,j} / (H^-1)_jj``, which lies
+    in ``B`` by Cauchy-Schwarz; that point anchors the face's tangent. A column at (or
+    a hair inside) a bound its slope pushes against is held there and keeps its
+    declared range, as does one without curvature. How large a slope counts as a push
+    is a guess, so three are tried: any; more than noise, for a bound that is active
+    with a zero multiplier; and none. ``-inf`` when ``H`` is singular on the other
+    columns or no ``rho`` tried separates the faces.
+    """
+    n = x.size
+    m = cons.size
+    if n == 0 or n > _LOCALIZE_MAX_N:
+        return float(-np.inf)
+    lam_r, shift, lo, hi, _viol, _vt, _f = _relaxed_lagrangian_setup(
+        evaluator, x, lam, cons, lb, ub, cl, cu, obj_internal
+    )
+    side = np.where(lam_r > 0.0, cu, np.where(lam_r < 0.0, cl, 0.0))
+    shift_mag = float(np.sum(np.abs(lam_r[lam_r != 0.0] * side[lam_r != 0.0])))
+    n_val = 2 * m + 2
+    region = _CERT_PROOF_REGION.get()
+    eps = np.finfo(np.float64).eps
+
+    def _tangent(p: np.ndarray):
+        """``(value, value_mag, slope, eval_mag, slope_err)`` of ``L_r`` at ``p``, or
+        ``None`` where no valid tangent is available."""
+        if region is not None and not region.contains(p):
+            return None
+        f_p = float(evaluator.evaluate_objective(p))
+        gf = np.asarray(evaluator.evaluate_gradient(p), dtype=np.float64)
+        if not (np.isfinite(f_p) and np.all(np.isfinite(gf))):
+            return None
+        val, mag, jac = f_p, abs(f_p), None
+        if m > 0:
+            c_p = np.asarray(evaluator.evaluate_constraints(p), dtype=np.float64)
+            jac = _cert_jacobian(evaluator, p, m, n)
+            val = f_p + float(lam_r @ c_p) - shift
+            mag += float(np.abs(lam_r) @ np.abs(c_p)) + shift_mag
+        g, err, s_mag = _lagrangian_slope(gf, jac, lam_r if m > 0 else None)
+        e_mag = float(np.abs(p) @ s_mag)
+        noise = _cancelled_slope_charge(evaluator, p, lam_r, gf, m)
+        if noise is not None:
+            err, e_mag = err + noise.slope_err, e_mag + noise.value_mag
+        if not (np.isfinite(val) and np.all(np.isfinite(g))):
+            return None
+        return val, mag, g, e_mag, err
+
+    def _hessian(p: np.ndarray) -> Optional[np.ndarray]:
+        h = _support_hessian(evaluator, p, lam_r if m > 0 else np.zeros(0), n)
+        if h is None:
+            return None
+        dense = h.toarray() if _sp_issparse(h) else np.asarray(h, dtype=np.float64)
+        return dense if dense.shape == (n, n) and np.all(np.isfinite(dense)) else None
+
+    def _attempt(hold_above: float) -> float:
+        s = np.clip(np.asarray(x, dtype=np.float64), lo, hi)
+        held = np.zeros(n, dtype=bool)
+        at_s = _tangent(s)
+        for _ in range(4):  # Newton on the columns not held at a bound
+            H = _hessian(s)  # noqa: N806
+            if at_s is None or H is None:
+                return float(-np.inf)
+            g = at_s[2]
+            near, push = 1e-6 * (1.0 + np.abs(s)), hold_above * (1.0 + abs(at_s[0]))
+            low, high = (g > push) & (s - lo <= near), (g < -push) & (hi - s <= near)
+            s = np.where(low, lo, np.where(high, hi, s))
+            held = low | high
+            idx = np.flatnonzero(~held & (lo < hi) & (np.diag(H) > 0.0))
+            if idx.size == 0:
+                return float(-np.inf)
+            step = np.linalg.lstsq(H[np.ix_(idx, idx)], -g[idx], rcond=None)[0]
+            s = s.copy()
+            s[idx] += step
+            s = np.clip(s, lo, hi)
+            at_s = _tangent(s)
+        H = _hessian(s)  # noqa: N806
+        if at_s is None or H is None:
+            return float(-np.inf)
+        val_s, mag_s, g_s, e_s, err_s = at_s
+        top = val_s + 2.0 * (n_val + 4) * eps * (abs(val_s) + mag_s + e_s)
+        idx = np.flatnonzero(~held & (lo < hi) & (np.diag(H) > 0.0))
+        if idx.size == 0:
+            return float(-np.inf)
+        d = 1.0 / np.sqrt(np.diag(H)[idx])
+        scaled = d[:, None] * H[np.ix_(idx, idx)] * d[None, :]
+        if float(np.linalg.eigvalsh(scaled)[0]) <= 1e-12 * idx.size:
+            return float(-np.inf)
+        inv = d[:, None] * np.linalg.inv(scaled) * d[None, :]
+        v = np.diag(inv)
+        if not (np.all(np.isfinite(inv)) and np.all(v > 0.0)):
+            return float(-np.inf)
+
+        for rho in (1e-4, 1e-3, 1e-2, 1e-1, 1.0):
+            r = rho * math.sqrt(1.0 + abs(val_s)) * np.sqrt(v)
+            b_lo, b_hi = lo.copy(), hi.copy()
+            b_lo[idx] = np.maximum(lo[idx], s[idx] - r)
+            b_hi[idx] = np.minimum(hi[idx], s[idx] + r)
+            proved = True
+            for k, j in enumerate(idx):
+                for sign in (-1.0, 1.0):
+                    face = b_lo[j] if sign < 0.0 else b_hi[j]
+                    if face == (lo[j] if sign < 0.0 else hi[j]):
+                        continue  # the declared bound itself: nothing lies beyond it
+                    p = s.copy()
+                    p[idx] += sign * r[k] * inv[:, k] / v[k]
+                    p = np.clip(p, b_lo, b_hi)
+                    p[j] = face
+                    f_lo, f_hi = b_lo.copy(), b_hi.copy()
+                    f_lo[j] = f_hi[j] = face
+                    at_p = _tangent(p)
+                    if at_p is None:
+                        proved = False
+                        break
+                    val_p, mag_p, g_p, e_p, err_p = at_p
+                    if not (
+                        _outward_tangent_bound(val_p, mag_p, n_val, g_p, p, f_lo, f_hi, e_p, err_p)
+                        > top
+                    ):
+                        proved = False
+                        break
+                if not proved:
+                    break
+            if proved:
+                return float(
+                    _outward_tangent_bound(val_s, mag_s, n_val, g_s, s, b_lo, b_hi, e_s, err_s)
+                )
+        return float(-np.inf)
+
+    try:
+        for hold_above in (0.0, 1e-6, float(np.inf)):
+            bound = _attempt(hold_above)
+            if np.isfinite(bound):
+                return bound
+    except np.linalg.LinAlgError:
+        pass
+    return float(-np.inf)
 
 
 def _active_row_multipliers(
@@ -36896,6 +37272,77 @@ def _convex_polish_resolve(
         return None
     polished.convex_fast_path = True
     return polished
+
+
+def _convex_tangent_resolve(
+    model: Model,
+    result: SolveResult,
+    time_limit: float,
+    t_start: float,
+    gap_tolerance: float,
+    abs_gap_tol: Optional[float],
+) -> Optional[SolveResult]:
+    """Solve a convex model the single NLP left uncertified by tangent planes.
+
+    For a model with a norm (:func:`_model_contains_norm`), whose minimizer may sit
+    where the norm has no gradient. ``None`` unless it closes the gap: see
+    :mod:`discopt.solvers.convex_cutting_plane`.
+    """
+    from discopt.modeling.core import ObjectiveSense
+    from discopt.solvers.convex_cutting_plane import solve_convex_by_tangents
+    from discopt.warm_start import primal_point_from_result
+
+    evaluator = _make_evaluator(model)
+    n = int(evaluator.n_variables)
+    refuse, region = _termwise_certificate_region(model, n)
+    if refuse:
+        return None
+    lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in model._variables])
+    ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in model._variables])
+    if lb.size != n:
+        return None
+    implied = _fbbt_implied_box(model, n)
+    if implied is not None:
+        lb, ub = np.maximum(lb, implied[0]), np.minimum(ub, implied[1])
+        if np.any(lb > ub):
+            return None
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    abs_tol = _DEFAULT_ABS_GAP_TOL if abs_gap_tol is None else float(abs_gap_tol)
+    starts = [np.zeros(n)]
+    if result.x is not None:
+        starts.insert(0, primal_point_from_result(model, result))
+    out = solve_convex_by_tangents(
+        evaluator,
+        lb,
+        ub,
+        np.asarray(cl, dtype=np.float64),
+        np.asarray(cu, dtype=np.float64),
+        starts,
+        lambda obj, bound: _gap_values_converged(obj, bound, gap_tolerance, abs_tol),
+        t_start + time_limit,
+        in_region=(lambda _p: True) if region is None else region.contains,
+    )
+    if out is None:
+        return None
+    logger.info("Convex model with a norm solved by tangent planes: %d LPs", out.iterations)
+    objective_spec = model._objective
+    if objective_spec is None:
+        return None
+    sign = -1.0 if objective_spec.sense == ObjectiveSense.MAXIMIZE else 1.0
+    objective, bound = sign * out.objective, sign * out.bound
+    return SolveResult(
+        status="optimal",
+        objective=objective,
+        bound=bound,
+        bound_valid=True,
+        bound_source="convex_proof",
+        gap=_relative_gap_from_objective_bound(objective, bound),
+        gap_certified=True,
+        x=_unpack_solution(model, out.x),
+        wall_time=time.perf_counter() - t_start,
+        node_count=0,
+        convex_fast_path=True,
+    )
 
 
 #: Below this much of ``time_limit`` left, a stalled ``gauss_newton="auto"`` solve
@@ -38872,6 +39319,7 @@ def _solve_nlp_bb(
     _safe_clip_counts: dict = {}
     _unproved_clip_counts: dict = {}
     from discopt.solvers.convex_node_bound import SafeBoundBudget as _SafeBoundBudget
+    from discopt.solvers.convex_node_bound import convex_node_proved_empty
 
     _safe_budget = _SafeBoundBudget()
     iteration = 0
@@ -39258,7 +39706,9 @@ def _solve_nlp_bb(
             # Constraint feasibility post-check
             if cl_list:
                 for i in range(n_batch):
-                    if result_lbs[i] < _SENTINEL_THRESHOLD:
+                    # A box in-tree presolve proved empty is excluded below on that proof;
+                    # what its NLP returned is not a stall.
+                    if result_lbs[i] < _SENTINEL_THRESHOLD and not node_infeasible_mask[i]:
                         if not _check_constraint_feasibility(
                             evaluator, result_sols[i], cl_list, cu_list
                         ):
@@ -39273,7 +39723,6 @@ def _solve_nlp_bb(
                             if _model_is_convex and _stall_abstain:
                                 result_lbs[i] = -np.inf
                                 _stall_abstained += 1
-                                _unconverged_fathom = True
                             else:
                                 result_lbs[i] = _INFEASIBILITY_SENTINEL
                                 _unconverged_fathom = True
@@ -39312,6 +39761,22 @@ def _solve_nlp_bb(
                 node_lb = np.array(batch_lb[i])
                 node_ub = np.array(batch_ub[i])
 
+                def _exclude_empty(i=i, node_lb=node_lb, node_ub=node_ub):
+                    node_infeasible_mask[i] = True
+                    lb_c, ub_c = _clip_start_box(node_lb, node_ub)
+                    result_ids[i] = int(batch_ids[i])
+                    result_lbs[i] = _INFEASIBILITY_SENTINEL
+                    result_excl[i] = True
+                    result_sols[i] = 0.5 * (lb_c + ub_c)
+                    result_feas[i] = False
+
+                if node_infeasible_mask[i]:
+                    # In-tree presolve proved this box empty. Its NLP has nothing to add,
+                    # and its failure is not a stall: counting it as one ended a model
+                    # whose every node was proved empty ``unknown``.
+                    _exclude_empty()
+                    continue
+
                 if iteration == 0:
                     nlp_result = _solve_root_node_multistart(
                         evaluator,
@@ -39343,7 +39808,45 @@ def _solve_nlp_bb(
                     )
 
                 result_ids[i] = int(batch_ids[i])
-                if nlp_result.status in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT):
+                _node_answered = nlp_result.status in (
+                    SolveStatus.OPTIMAL,
+                    SolveStatus.ITERATION_LIMIT,
+                )
+                _row_refused = (
+                    _node_answered
+                    and bool(cl_list)
+                    and not _check_constraint_feasibility(evaluator, nlp_result.x, cl_list, cu_list)
+                )
+                # A convex node with no accepted point is "failed", not "empty": the node
+                # engine reports an empty one as ERROR (code 2, a local verdict), so an
+                # infeasible model used to end ``unknown`` here. Its rows linearised at
+                # the point the engine stopped at can settle it with a verified LP proof.
+                # Only the no-incumbent exit reads ``_unconverged_fathom``, so the proof
+                # is not sought once there is an incumbent or one node has gone unproved.
+                # An OPTIMAL point the row check refuses abstains and is branched below.
+                if (
+                    _model_is_convex
+                    and cl_list
+                    and nlp_result.status != SolveStatus.OPTIMAL
+                    and (_row_refused or not _node_answered)
+                    and not _unconverged_fathom
+                    and nlp_result.x is not None
+                    and tree.incumbent() is None
+                ):
+                    _empty, _empty_why = convex_node_proved_empty(
+                        evaluator,
+                        nlp_result.x,
+                        node_lb,
+                        node_ub,
+                        np.asarray(cl_list, dtype=np.float64),
+                        np.asarray(cu_list, dtype=np.float64),
+                        deadline=t_start + time_limit,
+                    )
+                    logger.debug("NLP-BB: failed convex node, empty=%s (%s)", _empty, _empty_why)
+                    if _empty:
+                        _exclude_empty()
+                        continue
+                if _node_answered:
                     nlp_lb = nlp_result.objective
                     # Convex node bound is only valid if the relaxation reached
                     # KKT. ITERATION_LIMIT here means non-KKT and unpolished
@@ -39357,9 +39860,7 @@ def _solve_nlp_bb(
                         else:
                             _gap_certified = False
                     # Constraint feasibility check
-                    if cl_list and not _check_constraint_feasibility(
-                        evaluator, nlp_result.x, cl_list, cu_list
-                    ):
+                    if _row_refused:
                         if _serial_abstain or (_model_is_convex and _stall_abstain):
                             # A convex node whose iterate the gate refuses proves
                             # nothing either way, whether or not it stalled. The
@@ -39371,9 +39872,9 @@ def _solve_nlp_bb(
                             # the subtree is still searched and nothing unproven
                             # is closed. Should the tree still close it with no
                             # branch direction left, that is no infeasibility
-                            # proof either.
+                            # proof either: the tree records it, and the check
+                            # after the loop reads it.
                             _serial_abstain = True
-                            _unconverged_fathom = True
                         else:
                             nlp_lb = _INFEASIBILITY_SENTINEL
                             # The solver returned OPTIMAL/ITERATION_LIMIT yet the
@@ -39423,13 +39924,10 @@ def _solve_nlp_bb(
                     # as a proof of global infeasibility. On a nonconvex node the
                     # local solver's INFEASIBLE is not a proof either: heuristic
                     # mode reported nvs08/nvs16/nvs20 (all feasible) infeasible.
-                    if nlp_result.status != SolveStatus.INFEASIBLE or (
-                        not _model_is_convex and not node_infeasible_mask[i]
-                    ):
+                    if nlp_result.status != SolveStatus.INFEASIBLE or not _model_is_convex:
                         _unconverged_fathom = True
                     # C-47: state whether THIS sentinel is a proof the box is
-                    # empty. Rigorous either because in-tree presolve already
-                    # proved it, or because the node is convex and the solver's
+                    # empty. Rigorous here because the node is convex and the solver's
                     # verdict is sound to read that way. The mapped
                     # ``SolveStatus.INFEASIBLE`` is kept for backends that report
                     # it, but POUNCE/Ipopt never do: code 2 is deliberately
@@ -39438,12 +39936,9 @@ def _solve_nlp_bb(
                     # soundly (see ``IPOPT_LOCALLY_INFEASIBLE``). Reading only the
                     # mapped status here would be a dead branch on the default
                     # node engine.
-                    if node_infeasible_mask[i] or (
-                        _model_is_convex
-                        and (
-                            nlp_result.status == SolveStatus.INFEASIBLE
-                            or nlp_result.raw_status == _IPOPT_LOCALLY_INFEASIBLE
-                        )
+                    if _model_is_convex and (
+                        nlp_result.status == SolveStatus.INFEASIBLE
+                        or nlp_result.raw_status == _IPOPT_LOCALLY_INFEASIBLE
                     ):
                         result_excl[i] = True
                     lb_c, ub_c = _clip_start_box(node_lb, node_ub)
@@ -40084,14 +40579,15 @@ def _solve_nlp_bb(
         )
     if _stall_abstain and bool(stats.get("bound_unresolved", False)):
         _gap_certified = False
-        # An abstained node closed with no branch direction proves nothing, so
-        # an exhausted tree with no incumbent is "unknown", not "infeasible".
-        _unconverged_fathom = True
-    elif _safe_abstained and bool(stats.get("bound_unresolved", False)):
-        # #2067 (review of #2070): a safe-bound abstention is not decertified here --
-        # the tree already pins its bound at the valid floor, as on the #598 path, and
-        # ``bound_unresolved`` may come from an unrelated removal -- but an exhausted
-        # tree with no incumbent still proves no infeasibility.
+    if (_stall_abstained or _safe_abstained) and not _tree_exhausted_with_proof(tree):
+        # An abstained node closed with no branch direction proves nothing, so an
+        # exhausted tree with no incumbent is "unknown", not "infeasible" -- whether the
+        # tree had no bound for it (``bound_unresolved``) or an inherited one
+        # (``unresolved_floor``). One that was branched, and whose children were all
+        # proved empty, leaves neither mark and does not spoil the proof.
+        # #2067 (review of #2070): a safe-bound abstention alone is not decertified
+        # above -- the tree already pins its bound at the valid floor, as on the #598
+        # path, and ``bound_unresolved`` may come from an unrelated removal.
         _unconverged_fathom = True
     # #933: capture the tree-bound taint state NOW, before the exit-status logic
     # below overwrites ``_gap_certified`` on limit exits. "The exit is not
@@ -46127,6 +46623,33 @@ def _solve_milp_gurobi(
     return SolveResult(status="error", wall_time=wall_time, node_count=result.node_count)
 
 
+def _separable_curvature(P) -> Optional[np.ndarray]:  # noqa: N803
+    """A diagonal ``D >= 0`` with ``P - diag(D)`` PSD, or ``None``.
+
+    Positive on every column ``P`` touches; a zero row and column stay zero.
+
+    With ``S = diag(P)^(1/2)`` and ``C = S^-1 P S^-1``, ``P - mu S^2`` is PSD whenever
+    ``mu <= lambda_min(C)``. ``C`` has unit diagonal, so a computed eigenvalue is off
+    by a small multiple of ``n^2 eps``; requiring it to exceed ``1e-8 n`` and using
+    half of it leaves far more room than that, and than the rounding of the
+    entries of an expanded ``P``. Dense, so capped in size.
+    """
+    n = P.shape[0]
+    if n == 0 or n > _NEWTON_SUPPORT_DENSE_MAX_N:
+        return None
+    dense = np.asarray(P.toarray() if _sp_issparse(P) else P, dtype=np.float64)
+    diag = np.diag(dense)
+    on = np.any(dense != 0.0, axis=0) | np.any(dense != 0.0, axis=1)
+    if not (np.all(np.isfinite(dense)) and np.any(on) and np.all(diag[on] > 0.0)):
+        return None
+    s = np.sqrt(diag[on])
+    sub = dense[np.ix_(on, on)]
+    mu = float(np.linalg.eigvalsh(0.5 * (sub + sub.T) / np.outer(s, s))[0])
+    if not mu > 1e-8 * n:
+        return None
+    return np.asarray(0.5 * mu * diag, dtype=np.float64)
+
+
 def _convex_qp_node_lower_bound(
     P,  # noqa: N803
     c,
@@ -46196,8 +46719,19 @@ def _convex_qp_node_lower_bound(
     diagP = Pm.diagonal() if _sp_issparse(Pm) else np.diag(Pm)  # noqa: N806
     rowsum = np.asarray(absP.sum(axis=1), dtype=np.float64).ravel()
     D = np.maximum(0.0, diagP - (rowsum - np.abs(diagP)))  # noqa: N806
+    # On a wide (or open: the default box is 2e20) column without curvature in ``D``
+    # a slope of rounding size costs a useless bound. The eigenvalue form covers every
+    # column; each is valid, so the better one counts.
+    curvatures = [D]
+    if np.any((D <= 0.0) & ~(hi - lo <= 1e6)):
+        D_eig = _separable_curvature(Pm)  # noqa: N806
+        if D_eig is not None:
+            curvatures.append(D_eig)
 
     def _box_term(g: np.ndarray) -> tuple[float, float]:
+        return max((_box_term_with(g, d) for d in curvatures), key=lambda t: t[0])
+
+    def _box_term_with(g: np.ndarray, D: np.ndarray) -> tuple[float, float]:  # noqa: N803
         if not np.all(np.isfinite(g)):
             return -np.inf, 0.0
         dlo, dhi = lo - x, hi - x
@@ -48717,6 +49251,23 @@ def _highs_milp_verifier_resolve(
     return out
 
 
+def _build_post_solve_checks(model: Model, remaining: float) -> None:
+    """Build what ``verify_point`` needs to judge ``model``'s incumbent, before the engine runs.
+
+    The HiGHS route hands the engine all the time left, so the first build of the row
+    evaluator and its domain guards -- walks over every row -- ran after the deadline:
+    2-3 s on MINLPLib's ``mbtd`` (82k rows, #2833). Both are cached on the model, so the
+    check afterwards is the same check, on the same rows; only the build moves inside the
+    limit. With no time left there will be no incumbent to judge, and nothing is built.
+    """
+    if remaining <= 0.0:
+        return
+    from discopt._affine_evaluator import post_solve_evaluator
+    from discopt.validation.domains import domain_check
+
+    domain_check(model, post_solve_evaluator(model))
+
+
 def _solve_milp_highs(
     model: Model,
     time_limit: float,
@@ -48782,6 +49333,7 @@ def _solve_milp_highs(
     seed = None
     if initial_point is not None and np.asarray(initial_point).size == n_orig:
         seed = np.asarray(initial_point, dtype=np.float64).ravel()
+    _build_post_solve_checks(model, float(time_limit) - (time.perf_counter() - t_start))
     out = solve_milp_std(
         sf_milp,
         time_limit=float(time_limit) - (time.perf_counter() - t_start),

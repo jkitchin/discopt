@@ -123,6 +123,7 @@ variable the row leaves free and certify a bound that excludes feasible points.
 
 from __future__ import annotations
 
+import math
 import time
 from fractions import Fraction
 from typing import Optional
@@ -759,7 +760,7 @@ class _Collector:
                 raise _Decline("reduction axis numpy cannot resolve") from None
             out = np.empty(moved.shape[1:], dtype=object)
             flat_out = out.reshape(-1)
-            cols = moved.reshape(moved.shape[0], -1)
+            cols = moved.reshape(moved.shape[0], flat_out.size)
             for j in range(flat_out.size):
                 flat_out[j] = self._add_all(cols[:, j].tolist())
             return out
@@ -905,6 +906,8 @@ def _floats_sum_order_exact(values: list) -> bool:
     for v in values:
         if v == 0.0:
             continue
+        if not math.isfinite(v):
+            return False  # the exact path declines it; ``validate`` then names it
         n, d = v.as_integer_ratio()  # d is a power of two for every finite float
         n = abs(n)
         parts.append((n, d.bit_length() - 1, ((n & -n).bit_length() - 1) - (d.bit_length() - 1)))

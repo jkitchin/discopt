@@ -22,7 +22,7 @@ discopt does not depend on either package. See :meth:`from_spec`.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -102,6 +102,32 @@ class LinearTreeDefinition:
                 self.n_outputs,
             ):
                 raise ValueError(f"leaf {k}: A is {leaf.A.shape}, b is {leaf.b.shape}")
+
+    def with_input_bounds(
+        self, input_bounds: tuple[np.ndarray, np.ndarray]
+    ) -> LinearTreeDefinition:
+        """The same tree on another input box.
+
+        The box is stored twice, in ``input_bounds`` and as the rows of every leaf
+        after its splits. Both are replaced: with only the first changed, the hull
+        encoding still held each leaf to the old box.
+        """
+        p = self.n_features
+        lb, ub = (np.asarray(v, dtype=np.float64).reshape(-1) for v in input_bounds)
+        if lb.shape != (p,) or ub.shape != (p,):
+            raise ValueError(
+                f"input_bounds must be two arrays of length {p}, "
+                f"got shapes {lb.shape} and {ub.shape}"
+            )
+        leaves = [
+            replace(
+                leaf,
+                G=np.vstack([leaf.G[: leaf.n_split_rows], np.eye(p), -np.eye(p)]),
+                h=np.concatenate([leaf.h[: leaf.n_split_rows], ub, -lb]),
+            )
+            for leaf in self.leaves
+        ]
+        return replace(self, leaves=leaves, input_bounds=(lb, ub))
 
     @property
     def n_leaves(self) -> int:

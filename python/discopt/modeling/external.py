@@ -260,7 +260,7 @@ def _checked(
 
     def _evaluate(x_np):
         try:
-            raw = f(x_np)
+            raw = f(np.array(x_np))  # a copy: external code may work in place
             if raw is None:
                 raise ValueError(
                     f"external function {label!r}: {role} returned None. It must "
@@ -270,7 +270,7 @@ def _checked(
                     f"would convert it to NaN rather than raise.)"
                 )
             try:
-                arr = np.asarray(raw, dtype=np.float64)
+                arr = np.array(raw, dtype=np.float64)  # it may reuse its buffer
             except (TypeError, ValueError) as exc:
                 raise ValueError(
                     f"external function {label!r}: {role} returned "

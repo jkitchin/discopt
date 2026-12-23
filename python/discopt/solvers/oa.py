@@ -6441,6 +6441,9 @@ def solve_feasibility_pump(
     )
     feasibility_norm = fp_config.feasibility_norm
     decomp = _decompose_model(model)
+    empty = _empty_box_verdict(decomp, t_start)
+    if empty is not None:
+        return empty
     evaluator = decomp.evaluator
     obj_sign = (
         -1.0
@@ -8089,6 +8092,36 @@ def _support_points_for_rows(
     return out
 
 
+def _empty_box_verdict(
+    decomp: _DecomposedProblem, t_start: float, trace: Optional[dict[str, object]] = None
+) -> Optional[SolveResult]:
+    """The ``infeasible`` result of a model whose decomposition left a column no value,
+    or ``None`` when every column has one.
+
+    :func:`_round_single_integer_rows` writes ``lb > ub`` when a linear row over one free
+    integer column contradicts that column's box. That is a proof, but only the master
+    reads it as one: the support-point probe, the start builders and the NLP relaxation
+    all assume ``lb <= ub``, and SciPy raised "An upper bound is less than the
+    corresponding lower bound", which sent the route to the default path. So it is
+    decided here, before any of them runs. The margin keeps a crossing that is only
+    rounding on a continuous column out of the verdict.
+    """
+    margin = 1e-6 * np.maximum(1.0, np.minimum(np.abs(decomp.lb), np.abs(decomp.ub)))
+    if not bool(np.any(decomp.lb - decomp.ub > margin)):
+        return None
+    return SolveResult(
+        status="infeasible",
+        gap_certified=True,
+        objective=None,
+        bound=None,
+        gap=None,
+        x=None,
+        wall_time=time.perf_counter() - t_start,
+        mip_count=0,
+        mip_nlp_trace=trace,
+    )
+
+
 def _resolve_lp_nlp_bb_backend(milp_solver: str, *, shot_profile: bool) -> str:
     """Pick the single-tree MILP backend for LP/NLP branch-and-bound.
 
@@ -8267,6 +8300,9 @@ def solve_lp_nlp_bb(
     #: Of those, the ones proved by exact rational interval arithmetic (#2773).
     exact_infeasible_count = [0]
     decomp = _decompose_model(model)
+    empty = _empty_box_verdict(decomp, t_start)
+    if empty is not None:
+        return empty
     integer_binary_expansion = _build_integer_binary_expansion(
         decomp,
         enabled=bool(integer_to_binary and add_no_good_cuts),
@@ -10124,6 +10160,9 @@ def solve_goa(
     decomp: Optional[_DecomposedProblem] = None
     if init_strategy in {"fp", "initial_binary", "max_binary"}:
         decomp = _decompose_model(model)
+        empty = _empty_box_verdict(decomp, t_start)
+        if empty is not None:
+            return empty
 
     if init_strategy == "fp" and decomp is not None and decomp.int_indices:
         elapsed = time.perf_counter() - t_start
@@ -10505,6 +10544,9 @@ def solve_oa(
 
     # 1. Decompose model
     decomp = _decompose_model(model)
+    empty = _empty_box_verdict(decomp, t_start)
+    if empty is not None:
+        return empty
     integer_binary_expansion = _build_integer_binary_expansion(
         decomp,
         enabled=bool(integer_to_binary and add_no_good_cuts),

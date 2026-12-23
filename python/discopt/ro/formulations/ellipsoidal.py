@@ -639,7 +639,7 @@ def _scatter(w: _Cot, base_shape: tuple[int, ...], index) -> _Cot:
 def _soc_penalty(a: _Cot, unc: EllipsoidalUncertaintySet):
     """``ρ ||Σ^{1/2}ᵀ a||₂ = ρ sqrt(aᵀ Σ a)`` for the row coefficient *a* of ``unc``.
 
-    ``None`` for an identically zero constant coefficient. ``Σ^{1/2}`` is the
+    ``None`` when the norm is identically zero. ``Σ^{1/2}`` is the
     factor with ``Σ = Σ^{1/2} Σ^{1/2}ᵀ`` (Cholesky), so the norm is of its
     *transpose* times ``a``; the former ``||Σ^{1/2} a||`` equals it only when
     ``Σ`` is diagonal.
@@ -655,6 +655,8 @@ def _soc_penalty(a: _Cot, unc: EllipsoidalUncertaintySet):
 
     pshape = tuple(np.shape(unc.parameter.value))
     S_T = np.asarray(unc.Sigma_sqrt, dtype=np.float64).T
+    if not np.any(S_T):
+        return None  # no uncertainty; ``sqrt(0 * x)`` has no gradient anywhere
     rho = Constant(np.array(unc.rho))
     if a.const is not None:
         st_a = S_T @ a.const.reshape(-1)

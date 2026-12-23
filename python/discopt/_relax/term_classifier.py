@@ -274,7 +274,11 @@ def _structural_children(e: Expression) -> tuple[Expression, ...] | None:
     return None
 
 
-def _is_variable_free(e: Expression, memo: dict[int, bool]) -> bool:
+#: :func:`_is_variable_free`'s memo: ``id(node) -> (node, answer)``.
+_VariableFreeMemo = dict[int, tuple[Expression, bool]]
+
+
+def _is_variable_free(e: Expression, memo: _VariableFreeMemo) -> bool:
     """True iff ``e`` references no decision variable.
 
     Memoized on ``id`` (a pure structural predicate) and iterative, so a deep or
@@ -282,6 +286,11 @@ def _is_variable_free(e: Expression, memo: dict[int, bool]) -> bool:
     unknown node type counts as variable-bearing: the conservative answer, since
     every caller uses ``False`` only to route a model to the thorough Python walk
     or to expand a node element-wise.
+
+    Each entry holds its node, not only the answer. The classifier keeps one memo
+    across every body while :func:`distribute_bodies` yields temporary trees, and a
+    freed node's address is reused by the next tree: an unpinned entry then answers
+    for a different expression.
     """
     stack: list[tuple[Expression, bool]] = [(e, False)]
     while stack:
@@ -290,24 +299,24 @@ def _is_variable_free(e: Expression, memo: dict[int, bool]) -> bool:
         if nid in memo:
             continue
         if isinstance(node, (Constant, Parameter)):
-            memo[nid] = True
+            memo[nid] = (node, True)
             continue
         if isinstance(node, Variable):
-            memo[nid] = False
+            memo[nid] = (node, False)
             continue
         kids = _structural_children(node)
         if kids is None:
-            memo[nid] = False
+            memo[nid] = (node, False)
             continue
         if expanded:
-            memo[nid] = all(memo[id(c)] for c in kids)
+            memo[nid] = (node, all(memo[id(c)][1] for c in kids))
             continue
         stack.append((node, True))
         stack.extend((c, False) for c in kids)
-    return memo[id(e)]
+    return memo[id(e)][1]
 
 
-def _is_array_nonlinear(expr: Expression, memo: dict[int, bool]) -> bool:
+def _is_array_nonlinear(expr: Expression, memo: _VariableFreeMemo) -> bool:
     """A node that is nonlinear only *element-wise* over an array (#1591).
 
     ``@`` with a variable on both sides (``x @ Q @ x`` -- scalar-valued but a
@@ -431,7 +440,7 @@ def _contains_expandable_square(model: Model, walk: Optional[WalkDeadline] = Non
     # visit(right)`` re-walks shared nodes combinatorially — minutes of wall /
     # RecursionError on qap. With the memo each unique node is visited once -> O(nodes).
     _seen: dict[int, bool] = {}
-    _vf_memo: dict[int, bool] = {}
+    _vf_memo: _VariableFreeMemo = {}
 
     def _decide_here(expr: Expression) -> bool | None:
         """The node's own verdict, when it can be reached without its children."""
@@ -1963,7 +1972,7 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
     seen_multilinear: set[tuple[int, ...]] = set()
     seen_monomial: set[tuple[int, int]] = set()
     # #1591: variable-free memo for the array-nonlinear test (pure structural).
-    vf_memo: dict[int, bool] = {}
+    vf_memo: _VariableFreeMemo = {}
     seen_fractional: set[tuple[int, float]] = set()
     seen_bilinear_fp: set[tuple[int, tuple[int, float]]] = set()
 
@@ -2109,9 +2118,8 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
                 # ``(x36+…+x41)**2.5`` objective (carton7/#286 class). Flag it as
                 # general_nl so the engine guard defers and the relaxation lifts it.
                 exp_const = _ratio_fold_const(expr.right)
-                whole_is_const = _ratio_fold_const(expr.left) is not None and exp_const is not None
-                if whole_is_const:
-                    return  # variable-free → folds to a constant
+                if _is_variable_free(expr, vf_memo):
+                    return  # variable-free (literals or parameters) → a constant
                 if exp_const is not None and exp_const == 1.0:
                     _classify_node(expr.left)  # base**1 == base (linear iff base is)
                     return
@@ -2197,8 +2205,11 @@ def _classify_nonlinear_terms_python(model: Model) -> NonlinearTerms:
                 return
 
             if expr.op == "/":
-                # x / c where c is constant → linear scaling
-                if isinstance(expr.right, Constant):
+                # x / c where c is variable-free (a literal or a ``Parameter``) →
+                # linear scaling, as for ``*`` above and as the degree analysis reads
+                # it. Accepting literals only made ``x/p + q*(x + y)`` ``general_nl``,
+                # and the MILP engines then refused a model routed as a pure MILP.
+                if _is_variable_free(expr.right, vf_memo):
                     _classify_node(expr.left)
                     return
                 # c / (x**p)  →  fractional power x**-p (e.g. 1/(x**3*sqrt(x))

@@ -218,7 +218,7 @@ def cuttingplane(
         report.stopped = "max_cuts=0 reached"
         return out, report
 
-    names = [v.name for v in model._variables]
+    names = [v.name for v in model._variables if v.size]
     shapes = {v.name: v.shape for v in model._variables}
     rbm = reformulate_gdp(model.clone(), "big-m")
     _relax_integrality.relax_integrality(rbm)

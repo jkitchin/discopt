@@ -427,7 +427,9 @@ def _v_sq(lo, hi):
     underflowed = ((s_lo == 0.0) | (s_hi == 0.0)) & (
         ((lo_sq == 0.0) & (lo != 0.0)) | ((hi_sq == 0.0) & (hi != 0.0))
     )
-    out_lo = np.where(underflowed, iv._round_down(s_lo), iv._round_down_exact0(s_lo))
+    out_lo = np.where(
+        underflowed, np.maximum(iv._round_down(s_lo), 0.0), iv._round_down_exact0(s_lo)
+    )
     out_hi = np.where(underflowed, iv._round_up(s_hi), iv._round_up_exact0(s_hi))
     return out_lo, out_hi
 
