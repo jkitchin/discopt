@@ -282,7 +282,9 @@ class TreeFormulation:
     prefix : str
         Name prefix for created variables and constraints.
     scaling : OffsetScaling or None
-        Optional input/output scaling.
+        Optional input/output scaling, as for :class:`NNFormulation`: the trees read
+        ``(x - x_offset) / x_factor``, the output is ``y_factor * prediction +
+        y_offset``, and ``input_bounds`` are bounds on the unscaled ``x``.
     split_eps : float
         Half-width of the separation band around each split threshold
         (default 1e-5). It must exceed the solver's absolute feasibility

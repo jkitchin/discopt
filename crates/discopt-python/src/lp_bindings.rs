@@ -431,6 +431,7 @@ pub fn solve_lp_py<'py>(
         subtol_repair: true,
         bank_deadline_duals: false,
         recover_unstable_pivot: false,
+        skip_uncertified_retry: false,
         dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
         perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
         dual_dse: SimplexOptions::default().dual_dse,
@@ -587,6 +588,7 @@ pub fn solve_lp_warm_py<'py>(
         subtol_repair: true,
         bank_deadline_duals: false,
         recover_unstable_pivot: false,
+        skip_uncertified_retry: false,
         dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
         perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
         dual_dse: SimplexOptions::default().dual_dse,
@@ -671,6 +673,7 @@ pub(crate) fn warm_lp_options(
         // (`DISCOPT_LP_UNSTABLE_PIVOT_RECOVERY`) was retired by #2211 on its §5
         // panel: cert-clean, 0 bounds recovered (performance-plan §18e).
         recover_unstable_pivot: deadline.is_some(),
+        skip_uncertified_retry: false,
         dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
         perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
         dual_dse: SimplexOptions::default().dual_dse,
@@ -931,6 +934,7 @@ pub fn solve_lp_batch_py<'py>(
         subtol_repair: true,
         bank_deadline_duals: false,
         recover_unstable_pivot: false,
+        skip_uncertified_retry: false,
         dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
         perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
         dual_dse: SimplexOptions::default().dual_dse,
@@ -2578,9 +2582,7 @@ pub(crate) fn milp_options(
         bound_hook: None,
         bound_hook_every: 1,
         orbitopes: None,
-        sym_dynamic: None,
-        sym_orbital: None,
-        sym_orbitopal: None,
+        symmetry: None,
         extend_no_incumbent_s: None,
         gap_tol,
         // #1315: `None` -- what a caller who named no absolute tolerance sends --
@@ -2631,6 +2633,7 @@ pub(crate) fn milp_options(
             subtol_repair: true,
             bank_deadline_duals: false,
             recover_unstable_pivot: false,
+            skip_uncertified_retry: false,
             dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
             perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
             dual_dse: SimplexOptions::default().dual_dse,
@@ -2788,9 +2791,7 @@ fn run_milp_hooked<'py>(
             .map(|h| h as std::sync::Arc<dyn MilpBoundHook>),
         bound_hook_every: extra.bound_hook_every,
         orbitopes: None,
-        sym_dynamic: None,
-        sym_orbital: None,
-        sym_orbitopal: None,
+        symmetry: None,
         ..opts
     };
     // Wrap an attached Python debugger (if any) as a core hook. It is created

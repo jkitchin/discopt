@@ -45,9 +45,9 @@
 use std::collections::VecDeque;
 
 use super::fbbt::{
-    any_formally_inverted, backward_propagate_counted, forward_propagate_counted,
-    reduce_count_table, row_output_bound, rows_refute, snap_integral_interval, FwdScratch,
-    Interval, FEAS_TOL,
+    any_formally_inverted, backward_propagate_counted, drop_unconfirmed_integer_cuts,
+    forward_propagate_counted, reduce_count_table, row_output_bound, rows_refute,
+    snap_integral_interval, FwdScratch, Interval, FEAS_TOL,
 };
 use crate::expr::{ExprArena, ExprId, ExprNode, ModelRepr, VarType};
 
@@ -229,6 +229,9 @@ fn fbbt_fixed_point_with(
             bounds,
             counts,
         );
+        if relax == 0.0 {
+            drop_unconfirmed_integer_cuts(model, constr, &snapshot, bounds, &mut scratch, counts);
+        }
 
         // Detect changes; queue downstream constraints. Integer/binary vars
         // are snapped inward to integrality first, so an indicator fixing

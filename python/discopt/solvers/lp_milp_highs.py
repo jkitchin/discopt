@@ -185,6 +185,7 @@ MILP_PRESOLVE_RULE_OFF = _PRESOLVE_RULE_PARALLEL_ROWS_AND_COLS
 _LIMIT_STATUSES = ("kTimeLimit", "kIterationLimit", "kSolutionLimit", "kInterrupt")
 
 
+from discopt import _timing  # noqa: E402
 from discopt._optional_highs import MissingHighsError as HighsUnavailable  # noqa: E402, F401
 from discopt._optional_highs import run_checked, wrap_callback  # noqa: E402
 from discopt.solvers import lp_duplicate_columns as _lp_dup_cols  # noqa: E402
@@ -3609,6 +3610,76 @@ class _CrossStop:
         h.startCallback(highspy.cb.HighsCallbackType.kCallbackMipInterrupt)
 
 
+#: #2819: how long a bounded HiGHS run may take to act on its limit or stop signal
+#: before it is abandoned: ``max(STOP_GRACE_MIN, STOP_GRACE_FRACTION * elapsed)`` seconds,
+#: ``elapsed`` being the run's wall time when the stop fell due. The fraction leaves a
+#: long run on a large model, which polls its limits less often, more time to finish.
+STOP_GRACE_MIN = 5.0
+STOP_GRACE_FRACTION = 0.1
+
+
+def _run_abandonable(h: Any, stop: _CrossStop, limit: Optional[float]) -> tuple[bool, Any]:
+    """``run_checked(h)``, given up when HiGHS ignores its stop: ``(finished, status)``.
+
+    HiGHS can stay in a native loop that polls neither ``time_limit`` nor the interrupt
+    callback: the presolve cycle of #1671, and with presolve OFF a loop at the root node
+    (#2819, highspy 1.12.0 to 1.16.1, ``Model.solve(time_limit=20)`` still running at
+    200 s). Nothing in the process can end such a run, so it goes on a daemon thread and
+    the wait for it is bounded: once ``limit`` seconds have passed or ``stop`` is raised,
+    HiGHS gets the grace period above and is then left behind.
+
+    After ``(False, None)`` the caller must not touch ``h`` again: the run still owns it.
+    The abandoned thread keeps a core and the model until it returns or the process
+    exits (it does not block the exit); ``stop`` stays raised, so a run that does reach
+    a poll ends there. A killable subprocess would free both, but costs every small
+    MILP a fresh ``highspy`` import, about 0.2 s against a few milliseconds of solve.
+    """
+    finished = threading.Event()
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        before = _timing.snapshot()
+        try:
+            box["status"] = run_checked(h)
+        except BaseException as err:  # re-raised in the caller's thread below
+            box["err"] = err
+        finally:
+            box["spent"] = _timing.since(before)
+            finished.set()
+
+    t0 = time.perf_counter()
+    give_up: Optional[float] = None
+    threading.Thread(target=_run, name="discopt-highs-run", daemon=True).start()
+    try:
+        while not finished.wait(0.05):
+            now = time.perf_counter()
+            if give_up is None:
+                if stop.should_stop() or (limit is not None and now - t0 >= limit):
+                    give_up = now + max(STOP_GRACE_MIN, STOP_GRACE_FRACTION * (now - t0))
+            elif now >= give_up:
+                stop.event.set()
+                _timing.absorb({"highs": now - t0})
+                logger.warning(
+                    "HiGHS ignored its time limit and stop signal; abandoned the run after "
+                    "%.1f s. Its thread may keep a core busy until the process exits (#2819)",
+                    now - t0,
+                )
+                return False, None
+    except BaseException:  # e.g. KeyboardInterrupt: do not leave the run going
+        stop.event.set()
+        raise
+    _timing.absorb(box["spent"])
+    if "err" in box:
+        raise box["err"]
+    return True, box["status"]
+
+
+def _note_abandoned(out: HighsOutcome, cross: HighsOutcome) -> None:
+    """#2819: record on ``out`` that a check behind it was given up on."""
+    if cross.stats.get("milp/highs_run_abandoned"):
+        out.stats["milp/presolve_cross_abandoned"] = 1.0
+
+
 def _certified_milp(sf: StdForm, kw: dict[str, Any]) -> HighsOutcome:
     """One HiGHS MILP solve with every route certificate check (#1537/#1621, #1634).
 
@@ -3625,6 +3696,9 @@ def _certified_milp(sf: StdForm, kw: dict[str, Any]) -> HighsOutcome:
     (:func:`_merge_uncertified_cross`): the published bound is then the
     ``min(presolved, presolve-free)`` rule on every exit, so it no longer drops when a
     longer run happens to prove optimality without confirming it.
+
+    The ``join`` calls are bounded because the cross-solve's HiGHS run is
+    (:func:`_run_abandonable`, #2819).
     """
     if not _concurrent_cross_enabled() or _cross_check_exempt(sf):
         out = _solve_milp_scaled(sf, **kw)
@@ -3667,6 +3741,7 @@ def _certified_milp(sf: StdForm, kw: dict[str, Any]) -> HighsOutcome:
     if _primary_presolve_off():
         out.stats["milp/presolve_cross_presolve_on"] = 1.0  # #2332
     out.stats["milp/presolve_cross_check_time"] = float(cross.wall_time)
+    _note_abandoned(out, cross)
     if not certified:
         rem = None
         if kw["time_limit"] is not None:
@@ -4408,6 +4483,7 @@ def _cross_check_presolve(sf: StdForm, out: HighsOutcome, kw: dict[str, Any]) ->
     if _primary_presolve_off():
         out.stats["milp/presolve_cross_presolve_on"] = 1.0  # #2332
     out.stats["milp/presolve_cross_check_time"] = float(cross.wall_time)
+    _note_abandoned(out, cross)
     return _judge_presolve_cross(sf, out, cross, kw)
 
 
@@ -4693,6 +4769,7 @@ def _tight_cross_bound(
     )
     out.stats["milp/presolve_cross_tight_ran"] = 1.0
     out.stats["milp/presolve_cross_tight_time"] = float(tight.wall_time)
+    _note_abandoned(out, tight)
     if not (tight.gap_certified and tight.status == "optimal" and tight.bound is not None):
         out.labels["milp/presolve_cross_tight_status"] = tight.status
         return False
@@ -4751,6 +4828,12 @@ def _solve_milp_std(
     concurrent presolve-free cross-solve of :func:`_certified_milp` passes one. An
     interrupted solve ends as a ``kInterrupt`` limit exit, with whatever tree bound
     and incumbent it had, through exactly the checks of any other limit exit.
+
+    A cross-check solve, and any solve with presolve off, is abandoned when HiGHS
+    ignores its limit (:func:`_run_abandonable`, #2819). It then ends as ``time_limit``
+    with no point and no bound: evidence of nothing, so a certificate that needed it is
+    withdrawn. The presolved primary runs in the caller's thread as before, since giving
+    up on it would lose the incumbent of a run that is only slow to stop.
 
     ``row_form`` forces the #1733 logical folding on or off (``None``: the
     ``DISCOPT_MILP_ROW_FORM`` default with its HiGHS-version gate); only the
@@ -4905,9 +4988,24 @@ def _solve_milp_std(
             else:
                 seeded = True
 
+    abandonable = cross_check or not presolve or _primary_presolve_off()
+    if stop is None and abandonable:
+        stop = _CrossStop()  # so that an abandoned run ends if it ever polls again
     if stop is not None:
         stop.attach(h, highspy)
-    run_st = run_checked(h)  # #2221: highspy >= 1.16 swallows a callback's exception
+    # #2221: both go through run_checked; highspy >= 1.16 swallows a callback's exception.
+    if abandonable and stop is not None:
+        finished, run_st = _run_abandonable(h, stop, rem)
+        if not finished:
+            stats["milp/highs_run_abandoned"] = 1.0
+            return done(
+                HighsOutcome(
+                    "time_limit",
+                    message="HiGHS ignored its time limit and was abandoned (#2819)",
+                )
+            )
+    else:
+        run_st = run_checked(h)
     name = _status_name(h)
     info = h.getInfo()
     if seeded and name == "kOptimal" and not np.isfinite(float(info.mip_dual_bound)):

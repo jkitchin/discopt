@@ -26,6 +26,7 @@ import numpy as np
 
 from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS, is_effectively_finite
 from discopt._relax.function_domains import CLOSED_DOMAINS
+from discopt._relax.model_utils import variable_range
 from discopt.modeling.core import (
     _BLOCK_ROWS,
     _SELECT_ONE_ROWS,
@@ -2178,9 +2179,7 @@ def _bound_expression(
     if hit is not None:
         return hit[1]
     if isinstance(expr, Variable):
-        lo = float(np.min(expr.lb))
-        hi = float(np.max(expr.ub))
-        return memo.put_bound(expr, (lo, hi))
+        return memo.put_bound(expr, variable_range(expr))
 
     if isinstance(expr, Constant):
         val = float(np.min(expr.value))
@@ -3403,7 +3402,7 @@ def _reformulate_disjunction_hull(
         # Fill in global bounds for variables not constrained in this disjunct
         for vname, var in all_vars.items():
             if vname not in db:
-                db[vname] = (float(np.min(var.lb)), float(np.max(var.ub)))
+                db[vname] = variable_range(var)
         disjunct_bounds.append(db)
 
     # #1617: every bound-linking row ``dlb*y_k <= v_{j,k} <= dub*y_k`` needs a FINITE
@@ -3496,7 +3495,7 @@ def _reformulate_disjunction_hull(
         for wname, w in local[k].items():
             if wname in child_ratio:
                 continue  # a ratio column: its rows are kept as is (see ``ratio_cols``)
-            wlb, wub = float(np.min(w.lb)), float(np.max(w.ub))
+            wlb, wub = variable_range(w)
             if not (wlb <= 0.0 <= wub):
                 raise AssertionError(
                     f"hull of {prefix!r}: nested variable {wname!r} has bounds "
@@ -3781,7 +3780,7 @@ def _lifted_bounds(
 ) -> tuple[float, float]:
     """The box of ``v``'s ratio column in the eps-free lifted perspective: the
     disjunct's own bounds, else ``v``'s declared ``(min lb, max ub)``."""
-    return bounds_k.get(name, (float(np.min(v.lb)), float(np.max(v.ub))))
+    return bounds_k.get(name, variable_range(v))
 
 
 def _lifted_enclosure_failure(g_t: Expression, cols) -> Optional[str]:
@@ -4474,7 +4473,9 @@ def _assert_hull_saw_every_variable(dc: _DisjunctiveConstraint) -> None:
                 {
                     leaf.name
                     for leaf in _iter_model_leaves(con.body)
-                    if not isinstance(leaf, Parameter) and leaf.name not in collected
+                    if not isinstance(leaf, Parameter)
+                    and leaf.name not in collected
+                    and leaf.size  # a zero-size variable has nothing to disaggregate
                 }
             )
             if missed:
@@ -4992,7 +4993,7 @@ def _extract_disjunct_bounds(
 
     def _init_var(v: Variable) -> None:
         if v.name not in bounds:
-            bounds[v.name] = [float(np.min(v.lb)), float(np.max(v.ub))]
+            bounds[v.name] = list(variable_range(v))
 
     def _scalar_const(e: Expression) -> float | None:
         # #1825: only a scalar constant is one bound. An array-valued one makes the

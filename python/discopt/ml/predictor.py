@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Union
 
@@ -56,8 +57,9 @@ def add_predictor(
           (dict, or a path to its ``.json`` file) as written by jax-ldt and
           ``difftree.export.to_spec``: a linear model decision tree
         - ``sklearn.neural_network.MLPRegressor`` / ``MLPClassifier``
-        - ``sklearn.tree.DecisionTreeRegressor`` / ``DecisionTreeClassifier``
-        - ``sklearn.ensemble.GradientBoostingRegressor`` / ``RandomForestRegressor``
+        - ``sklearn.tree.DecisionTreeRegressor``
+        - ``sklearn.ensemble.GradientBoostingRegressor``, ``RandomForestRegressor`` or
+          ``ExtraTreesRegressor``
         - ``torch.nn.Sequential``
         - A file path (str or Path) to an ONNX model
     method : str
@@ -97,6 +99,15 @@ def add_predictor(
     eliminated by presolve, so the duplicate variables cost nothing at solve
     time.
     """
+    if input_bounds is None:
+        # A spec is converted onto a box, so one that stores none takes the declared
+        # box of ``inputs`` here, not below with the other predictors.
+        spec = _linear_tree_spec(predictor)
+        if spec is not None and spec.get("difftree", {}).get("bounds") is None:
+            n_spec = int(spec["n_features_in"])
+            _validate_input_length(inputs, n_spec)
+            input_bounds = _harvest_input_bounds(inputs, n_spec)
+
     definition = _convert(predictor, input_bounds)
 
     n_features = _expected_features(definition)
@@ -137,12 +148,7 @@ def add_predictor(
 
     if isinstance(definition, LinearTreeDefinition):
         if input_bounds is not None:
-            definition = LinearTreeDefinition(
-                leaves=definition.leaves,
-                n_features=definition.n_features,
-                n_outputs=definition.n_outputs,
-                input_bounds=input_bounds,
-            )
+            definition = definition.with_input_bounds(input_bounds)
         if method == "auto":
             method = "hull"
         form_l = LinearTreeFormulation(
@@ -170,6 +176,22 @@ def add_predictor(
     form_t.formulate()
     _link_inputs(model, inputs, form_t.inputs, prefix)
     return form_t.outputs, form_t
+
+
+def _linear_tree_spec(predictor: object) -> dict | None:
+    """The v1 hyperplane-tree spec given as a dict or a ``.json`` path, else ``None``."""
+    if isinstance(predictor, (str, Path)):
+        path = Path(predictor)
+        if path.suffix != ".json" or not path.exists():
+            return None
+        predictor = json.loads(path.read_text())
+    if (
+        isinstance(predictor, dict)
+        and predictor.get("version") == 1
+        and predictor.get("kind") == "hyperplane_tree"
+    ):
+        return predictor
+    return None
 
 
 def _expected_features(

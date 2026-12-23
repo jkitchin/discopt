@@ -27,6 +27,7 @@ import discopt._relax.uniform_relax as U
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from discopt._relax.canonical_expr import var_support
 from discopt._relax.spatial_producer import build_spatial_kernel_spec
 from discopt._relax.term_classifier import classify_nonlinear_terms
 
@@ -129,7 +130,7 @@ def test_bilinear_skip_is_bound_neutral(monkeypatch):
     def legacy(self, node):
         # The pre-fix gate: every product lift-eligible under perspective OA.
         if node.kind == "prod" and U._perspective_oa_active():
-            return len(U.var_support(node)) >= 2
+            return len(var_support(node)) >= 2
         return orig(self, node)
 
     monkeypatch.setattr(U._Builder, "_lift_eligible", legacy)

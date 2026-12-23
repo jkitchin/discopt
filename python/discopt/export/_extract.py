@@ -81,7 +81,7 @@ class _VarOffsets:
         offset = 0
         for v in model_vars:
             offsets.setdefault(id(v), offset)
-            offset += max(v.size, 1) if v.shape != () else 1
+            offset += v.size
         self._offsets = offsets
         self._vars = model_vars
 

@@ -44,6 +44,8 @@ from typing import Any, Optional
 
 import numpy as np
 
+from discopt._relax.model_utils import block_hulls
+
 #: SCIP's ``heuristics/locks/roundupprobability``.
 ROUND_UP_PROBABILITY = 0.67
 #: SCIP's ``heuristics/locks/minfixingrate``.
@@ -187,9 +189,7 @@ def locks(
     if sizes is None:
         blo, bhi = lb, ub
     else:
-        starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
-        blo = np.minimum.reduceat(lb, starts)
-        bhi = np.maximum.reduceat(ub, starts)
+        blo, bhi = block_hulls(lb, ub, sizes)
     ms = _ms_left(deadline)
     box, st = rep.lock_fixings(
         np.ascontiguousarray(blo),

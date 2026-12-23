@@ -37,7 +37,11 @@ class TreeEnsembleFormulation:
     prefix : str
         Name prefix for all created variables and constraints.
     scaling : OffsetScaling, optional
-        Input/output affine scaling.
+        Input/output affine scaling, with the same meaning as for a network: the
+        trees read ``(x - x_offset) / x_factor`` and the output is
+        ``y_factor * prediction + y_offset``. ``input_bounds``, ``split_eps`` and
+        ``integer_features`` all refer to the unscaled ``x``. Splits and leaf values
+        are mapped to the unscaled space, so no variables are added.
     split_eps : float
         Half-width of the separation band around each split threshold, applied
         **symmetrically**: a leaf whose path goes left at a node requires
@@ -97,7 +101,8 @@ class TreeEnsembleFormulation:
         unreachable leaf could be claimed.
 
         None of this applies to an integer feature (``integer_features``), whose
-        two sides are separated exactly.
+        two sides are separated exactly, nor to a fixed one (equal
+        ``input_bounds``), which has one value and so one side.
     integer_features : array of bool, optional
         Which features the caller links to integer variables
         (:func:`~discopt.ml.predictor.add_predictor` sets it from its ``inputs``).
@@ -122,8 +127,49 @@ class TreeEnsembleFormulation:
         self._ensemble = ensemble
         self._prefix = prefix
         self._scaling = scaling
+        self._y_offset, self._y_factor = 0.0, 1.0
+        if scaling is not None:
+            self._x_offset = np.broadcast_to(scaling.x_offset, (ensemble.n_features,))
+            self._x_factor = np.broadcast_to(scaling.x_factor, (ensemble.n_features,))
+            self._y_offset = float(np.broadcast_to(scaling.y_offset, (1,))[0])
+            self._y_factor = float(np.broadcast_to(scaling.y_factor, (1,))[0])
         self._split_eps = split_eps
         self._integer = integer_feature_mask(integer_features, ensemble.n_features)
+
+    def _split_sides(
+        self, j: int, thr: float, lb: np.ndarray, ub: np.ndarray
+    ) -> tuple[float, float, bool]:
+        """``(lo, hi, left_is_low)`` of a split, on the model's own input ``x[j]``.
+
+        The two children are ``x[j] <= lo`` and ``x[j] >= hi``; ``left_is_low``
+        says whether the left child is the first of them, which it is unless the
+        input scaling has a negative factor.
+        """
+        cut, left_is_low = thr, True
+        if self._scaling is not None:
+            off, fac = float(self._x_offset[j]), float(self._x_factor[j])
+            cut, left_is_low = thr * fac + off, fac > 0.0
+        if lb[j] == ub[j]:
+            # A fixed feature: its one value goes where the tree sends it.
+            at = float(lb[j])
+            goes_left = (at if self._scaling is None else (at - off) / fac) <= thr
+            lo = at if goes_left == left_is_low else at - 1.0
+            return lo, lo + 1.0, left_is_low
+        if self._integer[j]:
+            nearest = float(np.round(cut))
+            if self._scaling is not None and abs(cut - nearest) <= 1e-9 * max(1.0, abs(cut)):
+                # The threshold lands on an integer (up to rounding): the integer
+                # goes where the tree, reading the scaled value, sends it.
+                goes_left = (nearest - off) / fac <= thr
+                lo = nearest if goes_left == left_is_low else nearest - 1.0
+                return lo, lo + 1.0, left_is_low
+            axis = np.zeros(self._ensemble.n_features)
+            axis[j] = 1.0
+            exact = integer_split(axis, cut, self._integer, lb, ub, 0.0)
+            if exact is not None:
+                return exact[0], exact[1], left_is_low
+        eps = self._split_eps * max(1.0, _BAND_GROWTH * abs(cut))
+        return cut - eps, cut + eps, left_is_low
 
     def build(self) -> tuple[Variable, Variable]:
         """Create all variables and constraints.
@@ -152,8 +198,9 @@ class TreeEnsembleFormulation:
         ub_arr = np.asarray(ub, dtype=np.float64)
 
         tree_output_exprs = []
-        out_lb = float(ens.base_score)
-        out_ub = float(ens.base_score)
+        base = self._y_factor * float(ens.base_score) + self._y_offset
+        out_lb = base
+        out_ub = base
         for t, tree in enumerate(ens.trees):
             leaves = tree.leaves
             n_leaves = len(leaves)
@@ -171,16 +218,9 @@ class TreeEnsembleFormulation:
                 for node, direction in tree.leaf_ancestors(leaf):
                     j = int(tree.feature[node])
                     thr = float(tree.threshold[node])
-                    eps = self._split_eps * max(1.0, _BAND_GROWTH * abs(thr))
-                    side_lo, side_hi = thr - eps, thr + eps
-                    if self._integer[j]:
-                        axis = np.zeros(ens.n_features)
-                        axis[j] = 1.0
-                        exact = integer_split(axis, thr, self._integer, lb_arr, ub_arr, 0.0)
-                        if exact is not None:
-                            side_lo, side_hi = exact
+                    side_lo, side_hi, left_is_low = self._split_sides(j, thr, lb_arr, ub_arr)
 
-                    if direction == "left":
+                    if (direction == "left") == left_is_low:
                         # x[j] <= threshold - eps when this leaf is selected.
                         # The `- eps` is #1447: without it the constraint is
                         # `x <= thr`, which a solver may satisfy to within its
@@ -219,7 +259,7 @@ class TreeEnsembleFormulation:
 
             # Tree output: sum of z[l] * leaf_value[l]
             leaf_vals = np.array(
-                [float(tree.value[leaf]) for leaf in leaves],
+                [self._y_factor * float(tree.value[leaf]) for leaf in leaves],
                 dtype=np.float64,
             )
             y_t = dm.sum(
@@ -237,8 +277,8 @@ class TreeEnsembleFormulation:
         total = tree_output_exprs[0]
         for expr in tree_output_exprs[1:]:
             total = total + expr
-        if ens.base_score != 0.0:
-            total = total + ens.base_score
+        if base != 0.0:
+            total = total + base
         m.subject_to(outputs[0] == total, name=f"{pfx}_ensemble_out")
 
         return inputs, outputs

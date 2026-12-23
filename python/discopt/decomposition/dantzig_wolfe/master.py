@@ -24,7 +24,7 @@ from typing import Any, Sequence
 import numpy as np
 import scipy.sparse as sp
 
-from discopt.decomposition.dantzig_wolfe.columns import Column, FeatureRow, LinearRow
+from discopt.decomposition.dantzig_wolfe.columns import Column, FeatureRow, LinearRow, positions
 from discopt.decomposition.dantzig_wolfe.problem import INF, Reformulation
 from discopt.decomposition.dantzig_wolfe.stabilization import Box
 
@@ -249,10 +249,11 @@ class RestrictedMaster:
         parts = []
         for s in range(0, len(cols), 1000):  # dense in between, so a few at a time
             some = cols[s : s + 1000]
+            at = positions(some)
             v = np.zeros((self.rows_total, len(some)))
             v[: self.m0] = np.array([c.a for c in some]).T
             for k, r in enumerate(self.extra):
-                v[self.m0 + k] = r.values(some)
+                v[self.m0 + k] = r.values(some, at)
             for t, c in enumerate(some):
                 if not c.ray:
                     v[self.b.size + c.cls, t] = 1.0

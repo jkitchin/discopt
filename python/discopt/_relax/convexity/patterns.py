@@ -411,8 +411,7 @@ def _has_positive_lower_bound_terms(expr: Expression, model: Model) -> bool:
         val = np.asarray(expr.value)
         return bool(val.ndim == 0 and float(val) > 0.0)
     if isinstance(expr, Variable):
-        lb = float(np.asarray(expr.lb).min())
-        return lb > 0.0
+        return bool(np.all(np.asarray(expr.lb) > 0.0))
     if isinstance(expr, IndexExpression):
         if isinstance(expr.base, Variable):
             try:
@@ -446,8 +445,7 @@ def _is_nonneg_domain(expr: Expression, model: Model) -> bool:
         val = np.asarray(expr.value)
         return bool(val.ndim == 0 and float(val) >= 0.0)
     if isinstance(expr, Variable):
-        lb = float(np.asarray(expr.lb).min())
-        return lb >= 0.0
+        return bool(np.all(np.asarray(expr.lb) >= 0.0))
     if isinstance(expr, IndexExpression):
         if isinstance(expr.base, Variable):
             try:

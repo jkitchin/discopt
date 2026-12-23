@@ -18,17 +18,165 @@ The release procedure that produces these entries is documented in
   pricing algorithms plug in, and a route-pricing one ships for vehicle routing. Every bound
   is a safe Lagrangian bound. New tutorial `docs/notebooks/dantzig_wolfe.ipynb`, design note
   `docs/design/dantzig-wolfe.md`. `decomposition="auto"` picks it when all pieces
-  are copies of one knapsack, as in bin packing and cutting stock, where it was measured to
-  win; `DISCOPT_DW_AUTO=0` turns that off.
+  are knapsacks in identical copies, as in bin packing (one or several bin sizes) and cutting
+  stock, where it was measured to win, also when the rows were added in bulk or read from a file; `DISCOPT_DW_AUTO=0` turns that off.
 - **Dantzig-Wolfe solves larger routing and lot-sizing models.** `RouteOracle` prices over
   a dynamic ng-route relaxation from both ends and adds rounded capacity cuts: CVRPLIB
   A-n32-k5 and B-n31-k5, open after 30 s before, now solve in 11 s and 5 s. Lot-sizing
-  blocks are priced by a dynamic program instead of a MILP, though the default solve is
-  still faster on them. Custom oracles may add cuts
+  blocks are priced by a dynamic program instead of a MILP. Custom oracles may add cuts
   through an optional `separate` method.
+- **Dantzig-Wolfe proves optimality for routing with 40 to 60 customers.** Once the gap is
+  small, every route that can still matter is listed and one MILP finishes the node (option
+  `enumeration`), and rank-1 cuts are on by default for routing (`rank1_cuts="auto"`,
+  `max_rank1_rounds`). X-n101-k25 cut to 40 customers, open after 45 s before, is proven optimal in
+  22 s, and cut to 60 customers in 29 s; Solomon instances with 50 customers finish at the
+  root. Models with several bin sizes, open after 300 nodes before, solve in under a second. Lot
+  sizing visits about twice the nodes per second and fixes setups by their bound (`probing`), and
+  small models are finished on the MILP engine (`handover`), which makes the route about as fast as
+  the default solve there.
+- **Large linear models start faster.** Two passes meant for nonlinear rows no longer scan
+  linear ones; on a model with 57,692 linear rows that saves about 11 s per solve.
 
 ### Fixed
 
+- **`add_predictor(..., input_bounds=...)` now overrides the box of a linear tree in the
+  `"hull"` encoding.** Each leaf kept the rows of the box the definition was built on, so
+  the solve certified an optimum over the old box. `LinearTreeDefinition.with_input_bounds`
+  replaces both copies.
+- **A tree input fixed exactly on a split threshold is no longer infeasible.** An input with
+  equal bounds has one value, and it goes to the leaf `predict` gives it.
+- **An integer input on the threshold of a split with decimal coefficients keeps its leaf.**
+  `0.1 x <= 0.3` at `x == 3` fell in the band meant for continuous inputs and was cut off. A
+  split of a linear tree that takes few values on the box is now settled by listing them.
+- **A linear-tree spec that stores no bounds takes the declared box of `inputs`**, as
+  `add_predictor` documents, instead of being refused. `input_bounds` may also be lists for a
+  network or a tree ensemble.
+- **`argmin_kkt` certified a wrong follower when it was written over whole arrays.** An
+  objective such as `dm.sum(q * y * y)` lost its gradient, so the leader was solved against
+  a point that is not the follower's optimum and reported `optimal`. Convex followers could
+  also be refused as nonconvex. Array objectives are now lowered entry by entry, and array
+  constraints emit one row per entry.
+- **`discopt.bilevel.diff` was wrong for a scalar broadcast against data under a sum, an
+  index or a matrix product.** The derivative of `dm.sum(y*y - data)` over 3 entries came
+  out as `2y` instead of `6y`, which also reached the KKT conditions of a `BilevelProblem`.
+- **`solve_mpec` no longer calls a point of a loose relaxation `local_optimal`.** When only
+  a stage at a large `t` converged, its point was reported as a local optimum although the
+  pairs were not complementary, sometimes with an objective better than the true optimum.
+  It is now `local_limit` unless the pairs hold to the accuracy `t_min` admits.
+- **Several unnamed complementarity pairs lower to SOS1 together.** `reformulate_sos1` on
+  pairs of expressions raised `Name 'compl0_f_aux' already used in model`.
+- **A start for a two-sided box relation works.** `solve_mpec(x0=...)` and
+  `solve_mpec_multistart` raised a shape error, because the relation adds columns after the
+  start is read; the start is now extended to them. A start of the wrong length is refused
+  with a clear message before the model changes.
+- **The differentiable layers report a maximize model in its own sense.**
+  `make_nlp_layer`, `_make_jax_differentiable_solve` and the unified
+  `differentiable_solve` (LP and QP) returned `-f*`, and the layers its negated
+  gradient, for every maximize model. The multipliers `make_nlp_layer` returns are
+  unchanged.
+- **`UnifiedDiffResult.gradient` works.** It raised "Gradient not available" for every
+  model. It now returns the envelope-theorem derivative, with integer variables held at
+  their optimal values. `relaxation_objective()` also gained the model's sense and the
+  objective's constant term, which it dropped.
+- **A solve without an optimum no longer yields a zero gradient.**
+  `differentiable_solve` on an infeasible or unfinished integer model answered
+  `gradient()` with zeros, and `make_milp_objective_layer` returned objective 0 with
+  gradient 0. The first now raises `ValueError`; the layer returns NaN, as
+  `make_nlp_layer` does. The finite-difference fallback of `differentiable_solve_l3`
+  is NaN, not 0, where a perturbed solve fails.
+- **`probe_box(incumbent=...)` keeps the optimum when given the optimal value.** The
+  cutoff had no rounding margin, so round-off could cut the optimum out of the box or
+  report a feasible model as infeasible.
+- **An element of a composite array no longer lets `solve()` certify a wrong optimum.** In a
+  convex row such as `0.5 - (2 * a)[1] - x + y**2 <= 0`, the relaxation did not see that
+  `(2 * a)[1]` contains `a` and held it at one value, so it cut off feasible points: a robust
+  model with optimum 0.0607 was reported `optimal` at 0.6 with a matching bound. Such an
+  element is now read as the scalar it is, and a convex cut counts every variable of its
+  function.
+- **`AffineDecisionRule` no longer restricts its own coefficients.** They were bounded by the
+  range of the recourse variable, which is wrong when the parameter moves by less than one
+  unit or the set leaves out the nominal point, so the answer was too conservative or
+  `infeasible`. Matrix-shaped parameters and models with `add_linear_constraints` rows now
+  work. An integer or binary recourse variable, which silently became fractional, and one
+  passed to `dm.custom` / `dm.external`, which silently stayed out of the rule, are refused.
+- **`ml.trainable.train` refuses a model it would only solve in part.** It ignored
+  integrality and indicator, disjunctive and SOS constraints and still reported `optimal`.
+  The objective of a `maximize` model now has the model's sign.
+- **`examine()` passes correct solutions whose multipliers are not unique.** With duplicate
+  or dependent active rows it compared one valid set of multipliers with another, or read a
+  multiplier the solver had left out as zero.
+- **A zero-size variable no longer makes `solve()` certify a wrong optimum.** With a
+  `shape=(0,)` variable in a nonlinear model, the per-node presolve called every node
+  infeasible, so the search stopped at its first point and reported it `optimal` with a
+  matching bound. `to_mps()` also wrote later columns' coefficients under the wrong variable
+  and `to_lp()` failed; nonlinear, geometric and disjunctive models could crash. All now
+  behave as if the variable were not there.
+- **Presolve no longer drops a needed equation that reads one element of an array.** The pass
+  that removes `s == g(...)` when `s`'s bounds are implied checked element 0's bounds for
+  every element, so `s == z[1]` could go when only `z[0]` was tightly bounded.
+- **Rows with an infinite side are handled, and NaN is refused.** `x <= inf` crashed MILPs and
+  left LPs uncertified; `add_linear_constraints` with one infinite entry could return a point
+  violating the other rows. Such rows are now free, or make the model infeasible when nothing
+  can satisfy them. NaN, and infinite coefficients, constants or parameter values, raise a
+  `ValueError` naming the row, parameter or argument.
+- **Linear MILPs with parameters are no longer refused at random.** Models built from many
+  products of parameters and sums could fail with "the Rust MILP engine declined a model",
+  depending on memory reuse, and `x / p + q * (x + y)` failed every time.
+- **`DISCOPT_ANALYTIC_SEPGRAD=1` no longer crashes on models with array variables.** Its test
+  point had one entry per variable instead of one per element, so a scalar declared after an
+  array raised `IndexError`. The flag is off by default; results without it do not change,
+  but with it node counts on array models can.
+
+- **Convex models with unbounded variables are certified.** Least squares, convex QPs,
+  mixed-integer convex QPs and quadratics plus `exp` in free variables reached the optimum but
+  came back `feasible` or `iteration_limit` with no bound, because a rounding-size slope over an
+  infinite range has no finite minimum. The bound is now taken over a small box proved to
+  hold the minimizer.
+- **Regularized logistic regression is recognized as convex.** `log` of a sum of exponentials of
+  convex terms, as in `log(1 + exp(u))`, now has a convexity rule, so these fits solve as one
+  convex NLP rather than by spatial branch and bound.
+- **A norm that is zero at the optimum is certified.** `norm(M @ x + b)` has no gradient where its
+  argument vanishes, and the NLP stopped there with `iteration_limit`. Such models are finished
+  by tangent planes, whose bound is checked independently of the LP solver. Robust
+  counterparts over ellipsoids benefit too, including one with a zero covariance.
+- **Two crashes.** `solve` raised `ValueError` on many unconstrained convex MIQPs with free
+  variables, and `compute_iis` could raise "HiGHS rejected the master model".
+- **`solve()` no longer hangs on an integer variable with no bound.** The nonlinear dive took the
+  `1e20` "no bound" value for a real bound, halved down to where `m + 1 == m`, and never
+  returned; `time_limit` could not stop it. `compute_iis()`, which drops bounds, hit it on small
+  models too.
+- **`solve()` no longer raises `OverflowError` on unbounded integer variables.** A search that
+  had split such a variable out to the end of the float range failed while choosing the next
+  split, or in the in-tree neighborhood search. That node now counts as unproven instead.
+- **`TreeFormulation(scaling=...)` applies the scaling.** It was accepted and ignored, so the
+  solve certified the optimum of the unscaled ensemble. It now means what it does for a network.
+- **The ONNX reader refuses two graphs it used to misread:** a `Gemm` whose bias is a computed
+  tensor (the bias was dropped) and a graph whose output is not the end of the path (the later
+  layers were included). It also reads biases that ONNX broadcasts, such as a scalar.
+- **The sklearn reader averages `ExtraTreesRegressor`,** whose trees it used to add up. AdaBoost,
+  bagging and other ensembles that are neither a sum nor a mean of trees, and gradient boosting
+  with a custom `init` model, are refused instead of loading as a different function.
+- **Boolean arrays index and iterate like arrays.** `m.boolean("y", shape=(1,))` can be indexed, so
+  a loop over `n` options works for `n = 1`, and a 2-D array iterates by row instead of raising
+  `IndexError`. `len` of a 2-D array is its number of rows.
+- **`time_limit` holds when HiGHS stops responding in a MILP cross-check (#2819).** The second,
+  presolve-free HiGHS solve that confirms a pure-MILP certificate could loop at the root node and
+  ignore its limit, so `Model.solve(time_limit=20)` never returned. It is now abandoned 5 s (or
+  10% of its run time, if longer) after its stop falls due. The solution is returned uncertified.
+  The abandoned thread can keep a core busy until the process exits.
+- **Rounding in a row no longer cuts off an integer.** `min x` subject to
+  `x**3 + 0.1*y + 0.3*z >= 0.4` over integer `x` and binary `y`, `z` certified 1 instead of 0:
+  `0.1 + 0.3` is 6e-17 below `0.4` in floating point, and bound tightening took the cube root of
+  that before rounding `x` up. An integer cut is now kept only if the row widened by the 1e-6
+  feasibility tolerance makes it too.
+- **`FDBuilder(method="forward")` is explicit Euler with algebraic variables too.** The algebraic
+  equations were written at the end of each interval while the ODE used them at the start, so
+  `s' = a, a = -s` gave the implicit Euler solution.
+- **`MOLBuilder` accepts a grid of one interior point.** `SpatialSet(..., npts=1)` raised
+  `ValueError`.
+- **Custom pricing oracles on models with narrow, far-off boxes (#2793).** `solve` shifted such
+  variables first, so the oracle's answers did not fit and the solve raised
+  `PricingContradiction`. Models with custom oracles are now solved as written.
 - **No certificate at a pole that an outer function makes finite.** `exp(log(x))`,
   `tanh(1/x)` and `x / (1/x)` evaluate to an ordinary number at `x = 0`, because
   `exp(-inf)` and `1/inf` are 0. `min exp(log(x))` over integer `x` in `[0, 3]` certified 0
@@ -330,6 +478,10 @@ The release procedure that produces these entries is documented in
   counts and optima on the issue's instances, in 16% less time.
   `DISCOPT_MULTISTART_EXHAUSTED_STOP=0` and `DISCOPT_NATIVE_HOOK_YIELD=0` restore the old
   behaviour.
+- **A parameter whose value is infinite or NaN is refused at `solve()`.** Setting a parameter
+  to `inf` to switch off a row such as `x <= p` now raises a `ValueError` naming the parameter
+  and the row; it used to crash, run out the time limit or return an uncertified point. Write
+  `x <= float("inf")` directly, or leave the row out.
 - **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
   with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
   model with a constant objective it may run until 95% of the time limit instead of 85%

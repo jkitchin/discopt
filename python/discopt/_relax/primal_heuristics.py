@@ -2668,7 +2668,7 @@ def multistart_exhausted_stop() -> bool:
     MINLPLib instances of 2 to 200 columns, the rule replayed as a prefix cut; 320
     reach the multistart): it cuts 63 s of 432 s of multistart and gives up a better
     point on 1 (hybriddynamic_varcc). Stopping at 5 returns to the best value instead
-    cuts 144 s and gives one up on 8. ``performance-plan.md`` §211.
+    cuts 144 s and gives one up on 8. ``performance-plan.md`` §213.
 
     Primal only: the multistart offers a point to the caller's verification; no bound
     or certificate rests on when it stops.

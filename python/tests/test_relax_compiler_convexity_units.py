@@ -555,7 +555,7 @@ class TestDifferentiableSolvePaths:
         with pytest.raises(RuntimeError, match="did not converge"):
             _compute_sensitivity_at_solution(m, {"z": np.array(3.0)}, nlp_solver="ipm")
 
-    def test_integer_infeasible_returns_zero_sensitivity(self):
+    def test_integer_infeasible_has_no_gradient(self):
         m = Model("bi")
         p = m.parameter("p", value=1.0)
         b = m.binary("b")
@@ -564,7 +564,8 @@ class TestDifferentiableSolvePaths:
         m.minimize(b * p)
         r = _differentiable_solve_integer(m)
         assert r.status != "optimal"
-        np.testing.assert_array_equal(r._sensitivity, np.zeros(1))
+        with pytest.raises(ValueError, match="needs an optimal solution"):
+            r.gradient(p)
 
     def test_jax_native_constrained_solve_grad(self):
         # min x s.t. x >= p: solve_fn(p) = p and d/dp = 1 via the envelope JVP.

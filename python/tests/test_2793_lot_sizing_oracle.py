@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import discopt.modeling as dm
 import numpy as np
@@ -215,3 +216,125 @@ def test_the_option_turns_it_off():
     assert res.gap_certified
     assert "lot_sizing" not in res.solver_stats["dantzig_wolfe"]["pricing_calls"]
     assert isinstance(m, dm.Model)
+
+
+def test_probe_gives_the_minimum_for_both_values_of_every_setup():
+    r = np.random.default_rng(3)
+    oracle, finite, empty = LotSizingOracle(), 0, 0
+    for _ in range(80):
+        req = _request(_block(r, int(r.integers(2, 6))), r)
+        if not oracle.supports(req):
+            continue
+        for j, ends in oracle.probe(req).items():
+            for v, low in enumerate(ends):
+                one = replace(req, lb=req.lb.copy(), ub=req.ub.copy())
+                if not req.lb[j] <= v <= req.ub[j]:
+                    assert low == math.inf
+                    continue
+                one.lb[j] = one.ub[j] = v
+                ref = _reference(one)
+                if ref.status == 2:
+                    assert low == math.inf
+                    empty += 1
+                    continue
+                best = req.value(np.round(ref.x))
+                assert best - 1e-9 <= low + 1e-9 and low <= best
+                finite += 1
+    assert finite > 100 and empty > 20, (finite, empty)
+
+
+def _tight(seed, P=4, T=6):
+    """Capacitated lot sizing in which the capacity rows bind."""
+    r = np.random.default_rng(seed)
+    d, st = r.integers(5, 40, (P, T)).astype(float), r.integers(50, 300, P).astype(float)
+    h, need = r.integers(1, 5, P).astype(float), np.cumsum(d.sum(0)) / np.arange(1, T + 1)
+    cap = float(np.ceil(1.15 * need.max()))
+    m = dm.Model(f"clsp{seed}")
+    q = m.continuous("q", shape=(P, T), lb=0, ub=cap)
+    s = m.continuous("s", shape=(P, T), lb=0, ub=float(d.sum()))
+    y = m.binary("y", shape=(P, T))
+    for t in range(T):
+        m.subject_to(dm.sum(q[:, t]) <= cap, name=f"cap_{t}")
+        for p in range(P):
+            m.subject_to((s[p, t - 1] if t else 0) + q[p, t] - s[p, t] == d[p, t])
+            m.subject_to(q[p, t] <= cap * y[p, t])
+    m.minimize(sum(st[p] * y[p, t] + h[p] * s[p, t] for p in range(P) for t in range(T)))
+    return m
+
+
+def test_fixing_setups_keeps_the_optimum():
+    fixed = 0
+    for seed in range(4):
+        got = [
+            solve_dantzig_wolfe(_tight(seed), time_limit=60, probing=on, handover=False)
+            for on in (False, True)
+        ]
+        assert all(q.gap_certified for q in got)
+        assert got[1].objective == pytest.approx(got[0].objective, rel=2e-4)
+        assert got[0].solver_stats["dantzig_wolfe"]["fixings"] == 0
+        fixed += got[1].solver_stats["dantzig_wolfe"]["fixings"]
+    assert fixed > 20
+
+
+def test_models_without_probing_oracles_pay_nothing():
+    from _dw_models import gap
+
+    calls = []
+    for on in (False, True):
+        res = solve_dantzig_wolfe(gap(2, agents=4, jobs=14), time_limit=60, probing=on)
+        stats = res.solver_stats["dantzig_wolfe"]
+        assert res.gap_certified and stats["nodes"] > 1
+        calls.append((stats["nodes"], stats["pricing_calls"], stats["fixings"]))
+    assert calls[0] == calls[1]
+
+
+def test_small_models_are_finished_on_the_milp_engine():
+    """Same optimum as the tree, at the root; and a cut-off search leaves a valid bound."""
+    handed = 0
+    for seed in range(4):
+        tree = solve_dantzig_wolfe(_tight(seed), time_limit=60, handover=False)
+        fast = solve_dantzig_wolfe(_tight(seed), time_limit=60)
+        assert tree.gap_certified and fast.gap_certified
+        assert fast.objective == pytest.approx(tree.objective, rel=2e-4)
+        assert tree.solver_stats["dantzig_wolfe"]["handovers"] == 0
+        if fast.solver_stats["dantzig_wolfe"]["handovers"]:
+            handed += 1
+            assert fast.solver_stats["dantzig_wolfe"]["nodes"] == 1
+    assert handed >= 2
+
+
+def test_the_tree_goes_on_when_the_milp_engine_stops_early(monkeypatch):
+    import discopt.modeling.core as core
+    from discopt.decomposition.dantzig_wolfe import handover
+
+    want = _tight(1).solve(time_limit=60)
+    real, stopped = core.Model.solve, []
+
+    def cut_short(self, **kw):
+        res = real(self, **kw)
+        # What a stopped search returns: no point, and a bound below the optimum.
+        res.status, res.gap_certified, res.x = "time_limit", False, None
+        res.bound = 0.97 * want.objective
+        stopped.append(kw["max_nodes"])
+        return res
+
+    monkeypatch.setattr(core.Model, "solve", cut_short)
+    got = solve_dantzig_wolfe(_tight(1), time_limit=60)
+    assert stopped == [handover.MOST_NODES]
+    assert got.gap_certified and got.solver_stats["dantzig_wolfe"]["nodes"] > 1
+    assert got.objective == pytest.approx(want.objective, rel=2e-4)
+
+
+def test_handing_over_any_linear_model_and_the_maximize_sense():
+    from _dw_models import gap, random_mip
+
+    handed = 0
+    for build in (lambda s: gap(s, maximize=True), lambda s: random_mip(s)):
+        for seed in range(6):
+            want = build(seed).solve(time_limit=60)
+            got = solve_dantzig_wolfe(build(seed), time_limit=60, handover=True)
+            assert got.status == want.status and got.gap_certified
+            if want.objective is not None:
+                assert got.objective == pytest.approx(want.objective, rel=2e-4, abs=1e-5)
+            handed += got.solver_stats.get("dantzig_wolfe", {}).get("handovers", 0)
+    assert handed >= 2, handed
