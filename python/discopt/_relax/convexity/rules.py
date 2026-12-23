@@ -1629,11 +1629,84 @@ def _classify_function_call(expr: FunctionCall, model: Optional[Model], cache: d
             # applies; falling back to NONNEG would drop that strictness.
             return ExprInfo(Curvature.CONCAVE, _function_result_sign(name, arg_sign))
 
+    # ``log`` of a sum of exponentials is convex though ``log`` is concave. ``log1p(h)``
+    # is ``log(1 + h)``. An affine argument keeps the ordinary (concave) verdict.
+    if (
+        name in ("log", "log2", "log10", "log1p")
+        and arg_info.curvature != Curvature.AFFINE
+        and is_log_convex_in_x(expr.args[0], model, cache)
+    ):
+        return ExprInfo(
+            Curvature.CONVEX,
+            Sign.POS if name == "log1p" else _function_result_sign(name, arg_sign),
+        )
+
     if profile is None:
         return ExprInfo(Curvature.UNKNOWN, _function_result_sign(name, arg_sign))
 
     curv = compose(profile.curvature, profile.monotonicity, arg_info.curvature)
     return ExprInfo(curv, _function_result_sign(name, arg_sign))
+
+
+def is_log_convex_in_x(expr: Expression, model: Optional[Model], cache: Optional[dict] = None):
+    """Whether ``expr > 0`` with ``log(expr)`` convex in ``x`` is proved.
+
+    ``exp(g)`` for convex ``g`` and positive constants are, and sums, products and
+    positive powers of such expressions keep it (Boyd and Vandenberghe 3.5.2). So the
+    ``log`` of the result, a log-sum-exp such as ``log(1 + exp(a.x))``, is convex, which
+    the concave ``log`` atom cannot see. This is not :mod:`.log_lattice`, which asks
+    about ``log f`` as a function of ``log x``.
+    """
+    return _log_convex(expr, model, {} if cache is None else cache, {}) is True
+
+
+def _log_convex(
+    expr: Expression, model: Optional[Model], cache: dict, memo: dict
+) -> Optional[bool]:
+    """``True`` when proved, ``False`` for the constant 0 (dropped from a sum), else
+    ``None``."""
+    key = id(expr)
+    if key not in memo:
+        memo[key] = _log_convex_impl(expr, model, cache, memo)
+    return memo[key]  # type: ignore[no-any-return]
+
+
+def _log_convex_sum(parts: list[Optional[bool]]) -> Optional[bool]:
+    if any(p is None for p in parts):
+        return None
+    return any(parts)
+
+
+def _log_convex_impl(
+    expr: Expression, model: Optional[Model], cache: dict, memo: dict
+) -> Optional[bool]:
+    if isinstance(expr, (Constant, Parameter)):
+        value = np.asarray(expr.value, dtype=np.float64)
+        if value.size == 0 or not np.all(np.isfinite(value)):
+            return None
+        if np.all(value > 0.0):
+            return True
+        return False if np.all(value == 0.0) else None
+    if isinstance(expr, FunctionCall) and expr.func_name == "exp":
+        inner = classify_expr_info(expr.args[0], model, cache).curvature
+        return True if inner in (Curvature.AFFINE, Curvature.CONVEX) else None
+    if isinstance(expr, SumOverExpression):
+        return _log_convex_sum([_log_convex(t, model, cache, memo) for t in expr.terms])
+    if isinstance(expr, SumExpression):
+        return _log_convex(expr.operand, model, cache, memo)
+    if isinstance(expr, BinaryOp):
+        left = _log_convex(expr.left, model, cache, memo)
+        if left is None:
+            return None
+        if expr.op == "+":
+            return _log_convex_sum([left, _log_convex(expr.right, model, cache, memo)])
+        if left is not True:
+            return None
+        if expr.op == "*":
+            return True if _log_convex(expr.right, model, cache, memo) is True else None
+        if expr.op in ("/", "**") and isinstance(expr.right, (Constant, Parameter)):
+            return True if _log_convex(expr.right, model, cache, memo) is True else None
+    return None
 
 
 def _function_result_sign(name: str, arg_sign: Sign) -> Sign:

@@ -184,7 +184,7 @@ def _all_variables_positive_continuous(model: Model) -> bool:
     for v in model._variables:
         if v.var_type != VarType.CONTINUOUS:
             return False
-        if float(np.asarray(v.lb).min()) <= 0.0:
+        if np.any(np.asarray(v.lb) <= 0.0):
             return False
     return True
 
@@ -965,7 +965,7 @@ def classify_gp_minlp(model: Model) -> Optional[GPMinlpStructure]:
         return None
     has_discrete = False
     for v in model._variables:
-        if float(np.asarray(v.lb).min()) <= 0.0:
+        if np.any(np.asarray(v.lb) <= 0.0):
             return None
         if v.var_type != VarType.CONTINUOUS:
             has_discrete = True

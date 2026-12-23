@@ -383,7 +383,6 @@ def _differentiable_solve_integer(
     envelope term covers the objective and explicit constraints); parameters in
     the objective or constraints — the headline case — are.
     """
-    from discopt.modeling.core import VarType
     from discopt.solver import solve_model
 
     # 1. Solve the integer problem to optimality.
@@ -394,34 +393,17 @@ def _differentiable_solve_integer(
             objective=result.objective,
             x=result.x,
             _model=model,
-            _sensitivity=np.zeros(_param_total_size(model)),
+            # Not zeros: there is no optimum here, so there is no derivative, and
+            # a zero one reads as "this parameter does not matter".
+            _sensitivity=None,
         )
 
     x_dict = {name: np.asarray(val, dtype=np.float64) for name, val in result.x.items()}
 
-    # 2. Fix integer/binary variables at their (rounded) optimal values, in
-    #    place, so the model becomes a continuous restriction. Bounds are
-    #    restored in the finally block.
-    saved_bounds: list[tuple[np.ndarray, np.ndarray]] = []
-    try:
-        for v in model._variables:
-            saved_bounds.append((v.lb.copy(), v.ub.copy()))
-            if v.var_type in (VarType.BINARY, VarType.INTEGER):
-                fixed = np.round(x_dict[v.name]).reshape(v.lb.shape)
-                v.lb = fixed.copy()
-                v.ub = fixed.copy()
-
-        # 3. Envelope-theorem sensitivity on the continuous restriction.
-        sensitivity = _compute_sensitivity_at_solution(
-            model,
-            x_dict,
-            nlp_solver=nlp_solver,
-            solver_options=solver_options,
-        )
-    finally:
-        for v, (lb_v, ub_v) in zip(model._variables, saved_bounds):
-            v.lb = lb_v
-            v.ub = ub_v
+    # 2. Fix the integers, and differentiate the continuous restriction.
+    sensitivity = _fixed_integer_sensitivity(
+        model, x_dict, nlp_solver=nlp_solver, solver_options=solver_options
+    )
 
     return DiffSolveResult(
         status="optimal",
@@ -430,6 +412,39 @@ def _differentiable_solve_integer(
         _model=model,
         _sensitivity=sensitivity,
     )
+
+
+def _fixed_integer_sensitivity(
+    model: Model,
+    x_dict: dict[str, np.ndarray],
+    *,
+    nlp_solver: str = "pounce",
+    solver_options: Optional[dict] = None,
+) -> np.ndarray:
+    """:func:`_compute_sensitivity_at_solution` with the integers held at ``x_dict``.
+
+    The integer and binary variables are fixed in place at their rounded values, so
+    the model becomes a continuous restriction; their bounds are restored on return
+    or raise. A continuous model has nothing to fix and gets the plain envelope
+    sensitivity.
+    """
+    from discopt.modeling.core import VarType
+
+    saved_bounds: list[tuple[np.ndarray, np.ndarray]] = []
+    try:
+        for v in model._variables:
+            saved_bounds.append((v.lb.copy(), v.ub.copy()))
+            if v.var_type in (VarType.BINARY, VarType.INTEGER):
+                fixed = np.round(np.asarray(x_dict[v.name], dtype=np.float64)).reshape(v.lb.shape)
+                v.lb = fixed.copy()
+                v.ub = fixed.copy()
+        return _compute_sensitivity_at_solution(
+            model, x_dict, nlp_solver=nlp_solver, solver_options=solver_options
+        )
+    finally:
+        for v, (lb_v, ub_v) in zip(model._variables, saved_bounds):
+            v.lb = lb_v
+            v.ub = ub_v
 
 
 def _compute_sensitivity_at_solution(
@@ -545,7 +560,7 @@ class DiffSolveResult:
         objective: Optional[float],
         x: Optional[dict[str, np.ndarray]],
         _model: Model,
-        _sensitivity: np.ndarray,
+        _sensitivity: Optional[np.ndarray],
     ):
         self.status = status
         self.objective = objective
@@ -573,8 +588,17 @@ class DiffSolveResult:
 
         Returns:
             Array of same shape as param.value containing the sensitivities.
+
+        Raises:
+            ValueError: If the solve did not reach an optimum (``status`` is not
+                ``"optimal"``), so there is no point to differentiate at.
         """
         start, end = _get_param_slice(param, self._model)
+        if self._sensitivity is None:
+            raise ValueError(
+                "gradient() needs an optimal solution to differentiate at; this solve "
+                f"returned status {self.status!r}."
+            )
         grad_flat = self._sensitivity[start:end]
         if param.shape == () or (end - start) == 1:
             return float(grad_flat[0])
@@ -602,7 +626,8 @@ def _make_jax_differentiable_solve(
     """Create a JAX-differentiable function p_flat -> obj* for the model.
 
     Returns a function that maps parameter values to optimal objective value,
-    and is compatible with jax.grad / jax.jvp.
+    and is compatible with jax.grad / jax.jvp. The value and its derivatives are in
+    the model's own sense (a maximize model's objective is not negated).
 
     Args:
         model: A Model with objective, constraints, and parameters.
@@ -638,6 +663,10 @@ def _make_jax_differentiable_solve(
     n_vars = evaluator.n_variables
     n_constraints = evaluator.n_constraints
 
+    # The NLP solve and ``obj_fn_parametric`` are in the internal minimization form;
+    # both are converted on the way out (as #1299 did for ``differentiable_solve``).
+    sense_sign = objective_sense_sign(model)
+
     # Pre-compile parametric functions
     obj_fn_parametric = _compile_parametric_objective(model)
     constraint_fns_parametric = []
@@ -666,8 +695,8 @@ def _make_jax_differentiable_solve(
             raise RuntimeError(f"Differentiable NLP solve did not converge: {result.status.value}")
         x_sol = result.x if result.x is not None else x0_default
         mults = result.multipliers
-        obj = result.objective if result.objective is not None else 0.0
-        if not np.isfinite(obj):
+        obj = result.objective
+        if obj is None or not np.isfinite(obj):
             raise RuntimeError("Differentiable NLP solve returned a non-finite objective.")
         # Pack: [obj, x_star..., multipliers...]
         if mults is not None:
@@ -683,7 +712,7 @@ def _make_jax_differentiable_solve(
         """Solve the NLP for given parameter values and return optimal objective."""
         result_shape = jax.ShapeDtypeStruct((1 + n_vars + n_constraints,), jnp.float64)
         packed = jax.pure_callback(_host_solve, result_shape, p_flat)
-        return packed[0]
+        return sense_sign * packed[0]
 
     @solve_fn.defjvp
     def solve_fn_jvp(primals, tangents):
@@ -695,7 +724,7 @@ def _make_jax_differentiable_solve(
         result_shape = jax.ShapeDtypeStruct((1 + n_vars + n_constraints,), jnp.float64)
         packed = jax.pure_callback(_host_solve, result_shape, p_flat)
 
-        primal_out = packed[0]
+        primal_out = sense_sign * packed[0]
         x_star = packed[1 : 1 + n_vars]
         mults = packed[1 + n_vars :]
 
@@ -719,7 +748,7 @@ def _make_jax_differentiable_solve(
 
         _, tangent_out = jax.jvp(lagrangian_p, (p_flat,), (p_dot,))
 
-        return primal_out, tangent_out
+        return primal_out, sense_sign * tangent_out
 
     return solve_fn
 
@@ -1004,31 +1033,34 @@ def _perturbation_gradient(
         solver_options: Options dict passed to the NLP solver.
 
     Returns:
-        Gradient array of shape (n_params,).
+        Gradient array of shape (n_params,), NaN where a perturbed solve failed.
     """
     opts = solver_options or ipopt_options
     n_params = len(p_flat)
-    grad = np.zeros(n_params, dtype=np.float64)
+    # NaN until both solves succeed: a component that could not be measured is
+    # unknown, not zero.
+    grad = np.full(n_params, np.nan, dtype=np.float64)
 
-    for i in range(n_params):
-        p_plus = np.array(p_flat)
-        p_plus[i] += eps
-        p_minus = np.array(p_flat)
-        p_minus[i] -= eps
+    try:
+        for i in range(n_params):
+            p_plus = np.array(p_flat)
+            p_plus[i] += eps
+            p_minus = np.array(p_flat)
+            p_minus[i] -= eps
 
-        # Set params and solve at p + eps
-        _set_model_params(model, p_plus)
-        r_plus = _solve_model_nlp(model, opts, nlp_solver=nlp_solver)
+            # Set params and solve at p + eps
+            _set_model_params(model, p_plus)
+            r_plus = _solve_model_nlp(model, opts, nlp_solver=nlp_solver)
 
-        # Set params and solve at p - eps
-        _set_model_params(model, p_minus)
-        r_minus = _solve_model_nlp(model, opts, nlp_solver=nlp_solver)
+            # Set params and solve at p - eps
+            _set_model_params(model, p_minus)
+            r_minus = _solve_model_nlp(model, opts, nlp_solver=nlp_solver)
 
-        if r_plus is not None and r_minus is not None:
-            grad[i] = (r_plus - r_minus) / (2 * eps)
-
-    # Restore original params
-    _set_model_params(model, np.array(p_flat))
+            if r_plus is not None and r_minus is not None:
+                grad[i] = (r_plus - r_minus) / (2 * eps)
+    finally:
+        # Restore original params
+        _set_model_params(model, np.array(p_flat))
     return grad
 
 

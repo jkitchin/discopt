@@ -524,13 +524,9 @@ def subnlp(
 
 def _block_box(model, lb: np.ndarray, ub: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Per-block hull of a flat box (the Rust repr keeps one interval per block)."""
-    blo, bhi, off = [], [], 0
-    for v in model._variables:
-        k = int(np.size(v.lb))
-        blo.append(float(np.min(lb[off : off + k])))
-        bhi.append(float(np.max(ub[off : off + k])))
-        off += k
-    return np.asarray(blo), np.asarray(bhi)
+    from discopt._relax.model_utils import block_hulls
+
+    return block_hulls(lb, ub, np.array([v.size for v in model._variables], dtype=np.int64))
 
 
 def nl_dive(

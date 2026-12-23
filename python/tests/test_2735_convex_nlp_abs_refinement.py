@@ -46,6 +46,7 @@ def test_failed_refinement_keeps_the_bound_without_certifying(monkeypatch):
     monkeypatch.setattr(solver_mod, "_newton_support_points", lambda *a, **k: [])
     monkeypatch.setattr(solver_mod, "_repaired_multipliers", lambda *a, **k: None)
     monkeypatch.setattr(solver_mod, "_active_row_multipliers", lambda *a, **k: None)
+    monkeypatch.setattr(solver_mod, "_localized_tangent_bound", lambda *a, **k: -float("inf"))
     r = _solve(abs_gap_tolerance=1e-10)
     _route(r)
     assert r.status == "feasible", r.status
