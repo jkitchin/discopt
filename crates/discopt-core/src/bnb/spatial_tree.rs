@@ -3286,6 +3286,10 @@ fn inference_init(
     }
 }
 
+/// #2847: pseudocosts that expect some candidate to close this share of the open gap
+/// (geometric mean of its two sides) are informative, and the inference score stays out.
+const INFORMATIVE_GAP_SHARE: f64 = 0.01;
+
 /// #1913: the fractional integer columns by decreasing pseudocost product score
 /// `max(f_down * pc_down, eps) * max(f_up * pc_up, eps)` (Achterberg, Koch & Martin
 /// 2005), ties to the lowest index. A side never observed takes the mean of the
@@ -3298,8 +3302,10 @@ fn inference_init(
 /// `min(1, dist * pc / gap) + w * reduction / max_reduction` and the two sides are
 /// multiplied (`gap` is `incumbent - bound`, or the largest expected gain without an
 /// incumbent; `max_reduction` is over the candidates, see [`InferenceHistory`]). The
-/// pseudocost part is the share of the open gap the branch is expected to close, so
-/// inference decides while LP gains are negligible and fades as they grow.
+/// pseudocost part is the share of the open gap the branch is expected to close. The
+/// plain score is kept once some candidate's share reaches [`INFORMATIVE_GAP_SHARE`]:
+/// without that gate, models with informative pseudocosts (`synheat`,
+/// `genpooling_lee2`) got looser bounds.
 fn pseudocost_ranking(
     spec: &SpatialKernelSpec,
     x: &[f64],
@@ -3354,13 +3360,22 @@ fn pseudocost_ranking(
         }
         let scale = gap.unwrap_or(gain);
         let share = |v: f64, of: f64| if of > 0.0 { (v / of).min(1.0) } else { 0.0 };
-        for (s, j) in cands.iter_mut() {
-            let f = x[*j] - x[*j].floor();
-            let side = |up: bool, dist: f64| {
-                let g = share(dist * pc(usize::from(up), *j), scale);
-                (g + config.inference_weight * share(inference.mean(up, *j), top)).max(EPS)
-            };
-            *s = side(false, f) * side(true, 1.0 - f);
+        // Pseudocosts that expect some candidate to close a visible share of the gap on
+        // both sides are informative: the plain score decides.
+        let informative = cands.iter().any(|&(_, j)| {
+            let f = x[j] - x[j].floor();
+            (share(f * pc(0, j), scale) * share((1.0 - f) * pc(1, j), scale)).sqrt()
+                >= INFORMATIVE_GAP_SHARE
+        });
+        if !informative {
+            for (s, j) in cands.iter_mut() {
+                let f = x[*j] - x[*j].floor();
+                let side = |up: bool, dist: f64| {
+                    let g = share(dist * pc(usize::from(up), *j), scale);
+                    (g + config.inference_weight * share(inference.mean(up, *j), top)).max(EPS)
+                };
+                *s = side(false, f) * side(true, 1.0 - f);
+            }
         }
     }
     // Largest score first; ties to the lowest index.
@@ -4529,7 +4544,7 @@ mod tests {
     }
 
     /// #2847: while no LP gain was seen the inference history decides; once a
-    /// column is expected to close the gap by itself, its pseudocost does.
+    /// column is expected to close a visible share of it, the plain score does.
     #[test]
     fn inference_decides_only_while_lp_gains_are_negligible() {
         let spec = SpatialKernelSpec {
@@ -4569,7 +4584,10 @@ mod tests {
         assert_eq!(rank(0.3, &zero), vec![2, 1, 0]);
         // Column 0 is expected to close the whole gap of 10 on both sides.
         let s = [vec![20.0, 0.0, 0.0], vec![20.0, 0.0, 0.0]];
-        assert_eq!(rank(0.3, &s), vec![0, 2, 1]);
+        assert_eq!(rank(0.3, &s), vec![0, 1, 2]);
+        // A thousandth of the gap is not informative: inference still decides.
+        let s = [vec![0.02, 0.0, 0.0], vec![0.02, 0.0, 0.0]];
+        assert_eq!(rank(0.3, &s), vec![2, 1, 0]);
     }
 
     /// #1913: the rule changes only which column is branched, so a pure integer
