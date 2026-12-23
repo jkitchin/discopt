@@ -39,6 +39,12 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`decomposition="dantzig_wolfe"` accepts models written with arrays.** It refused any
+  nonlinear row or objective term with an array operation in it, such as `dm.sum(x**2)`,
+  `y @ y` or `dm.norm(y)`. It also took some linear pieces for nonlinear and refused them
+  too: `c @ y` next to a nonlinear objective term, `dm.sum(x) - x <= 3`, and `@` over a
+  one-element array. Linear pieces are now read as linear, and the rest is expanded exactly
+  into scalars, so one `dm.sum(X**2)` over all blocks no longer ties them together.
 - **An infeasible convex MINLP no longer ends `unknown` when a linear row empties an
   integer column.** Decomposing the model for the outer-approximation routes can leave a
   column with `lb > ub`, which proves the model infeasible. Code that runs before the master
