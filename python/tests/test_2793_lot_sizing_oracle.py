@@ -271,3 +271,15 @@ def test_fixing_setups_keeps_the_optimum():
         assert got[0].solver_stats["dantzig_wolfe"]["fixings"] == 0
         fixed += got[1].solver_stats["dantzig_wolfe"]["fixings"]
     assert fixed > 20
+
+
+def test_models_without_probing_oracles_pay_nothing():
+    from _dw_models import gap
+
+    calls = []
+    for on in (False, True):
+        res = solve_dantzig_wolfe(gap(2, agents=4, jobs=14), time_limit=60, probing=on)
+        stats = res.solver_stats["dantzig_wolfe"]
+        assert res.gap_certified and stats["nodes"] > 1
+        calls.append((stats["nodes"], stats["pricing_calls"], stats["fixings"]))
+    assert calls[0] == calls[1]

@@ -28512,7 +28512,8 @@ stays off there.
 
 The rule of 204.8 now accepts several kinds, and the advisor reads bulk rows. 36 fresh models (two
 or three kinds, assignment, larger bin packing), 10 s, `DISCOPT_DW_AUTO` 0 against 1: certified
-32 -> 35, 0 lost, 0 contradictions, every incumbent passes `verify_point`. Of 718 library models 157
+32 -> 35, 0 lost, 0 contradictions, every incumbent passes `verify_point`. 28 more on the final code:
+25 -> 28, 0 lost. Of 718 library models 157
 have a candidate (126 before) and one fires, `neos-3381206-awhea`: 2.2 s to 0.5 s. The rule takes 3.9 s
 over all 718, at most 1.0 s on one.
 

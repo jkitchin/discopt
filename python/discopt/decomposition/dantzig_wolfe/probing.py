@@ -29,7 +29,9 @@ def fix_binaries(bpc: "BranchPriceAndCut", node: "Node", master, sol) -> int:
     if bpc.nonlinear or not math.isfinite(bpc.upper) or bpc.remaining() <= 0:
         return 0
     single = [g for g, c in enumerate(bpc.ref.classes) if c.multiplicity == 1]
-    if not any(hasattr(o, "probe") for o in bpc.pricer.oracles) or not single:
+    # Only worth a round of pricing when such an oracle prices this model.
+    able = any(hasattr(o, "probe") and o.name in bpc.pricer.calls for o in bpc.pricer.oracles)
+    if not able or not single:
         return 0
     y = bpc.best_prices(node, master, sol)
     reqs, res, losses = bpc._price(node, master, y, sol.mu, farkas=False, exact=True)
