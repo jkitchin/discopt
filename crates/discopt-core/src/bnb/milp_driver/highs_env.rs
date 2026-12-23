@@ -458,24 +458,134 @@ pub(super) fn count_restart(root: bool) {
     });
 }
 
+/// The two-column equations `x_a = x_b` and `x_a = 1 - x_b` a model holds as rows, closed
+/// under composition: a union-find whose links carry whether the two columns are
+/// complements.
+struct PairEquations {
+    parent: Vec<usize>,
+    /// Whether the column is its parent's complement.
+    flip: Vec<bool>,
+}
+
+impl PairEquations {
+    /// Reads rows `0..m` of `A x = b` over `ns` structural columns, every later column a
+    /// slack. A row counts when it holds exactly two structurals and only fixed slacks.
+    /// `l` and `u` must be global bounds: a slack fixed only at one node is no equation.
+    fn from_rows(csc: &SparseCols, m: usize, ns: usize, b: &[f64], l: &[f64], u: &[f64]) -> Self {
+        // Per row: its structurals, or `None` once it has a third one or an open slack.
+        let mut rows: Vec<Option<Vec<(usize, f64)>>> = vec![Some(Vec::new()); m];
+        let mut rhs = b[..m].to_vec();
+        for j in 0..l.len() {
+            let (ri, rv) = csc.col(j);
+            for (&i, &v) in ri.iter().zip(rv) {
+                if v == 0.0 || i >= m {
+                    continue;
+                }
+                if j >= ns {
+                    if l[j] == u[j] {
+                        rhs[i] -= v * l[j];
+                    } else {
+                        rows[i] = None;
+                    }
+                } else if let Some(r) = rows[i].as_mut() {
+                    if r.len() == 2 {
+                        rows[i] = None;
+                    } else {
+                        r.push((j, v));
+                    }
+                }
+            }
+        }
+        let mut eq = PairEquations {
+            parent: (0..ns).collect(),
+            flip: vec![false; ns],
+        };
+        for (r, rhs) in rows.iter().zip(&rhs) {
+            let Some([(p, vp), (q, vq)]) = r.as_deref() else {
+                continue;
+            };
+            let tol = 1e-9 * vp.abs();
+            if (vp + vq).abs() <= tol && rhs.abs() <= tol {
+                eq.link(*p, *q, false);
+            } else if (vp - vq).abs() <= tol && (rhs - vp).abs() <= tol {
+                eq.link(*p, *q, true);
+            }
+        }
+        eq
+    }
+
+    /// The representative of `j`'s class, and whether `j` is its complement. Halves the
+    /// path it walks, so long chains of equations stay cheap.
+    fn find(&mut self, mut j: usize) -> (usize, bool) {
+        let mut flip = false;
+        while self.parent[j] != j {
+            let p = self.parent[j];
+            if self.parent[p] != p {
+                self.flip[j] ^= self.flip[p];
+                self.parent[j] = self.parent[p];
+            }
+            flip ^= self.flip[j];
+            j = self.parent[j];
+        }
+        (j, flip)
+    }
+
+    fn link(&mut self, a: usize, b: usize, complement: bool) {
+        let ((ra, fa), (rb, fb)) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.parent[ra] = rb;
+            self.flip[ra] = fa ^ fb ^ complement;
+        }
+    }
+
+    /// Whether the rows imply `x_a = x_b` (`x_a = 1 - x_b` when `complement`).
+    fn implies(&mut self, a: usize, b: usize, complement: bool) -> bool {
+        let ((ra, fa), (rb, fb)) = (self.find(a), self.find(b));
+        ra == rb && (fa ^ fb) == complement
+    }
+}
+
+/// How the clique table's substitutions count for a restart
+/// ([`restart_clique_subst_enabled`]; every column `Free` when off).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SubstState {
+    /// Not substituted out.
+    Free,
+    /// Substituted out, and a restart can remove the column.
+    New,
+    /// Substituted out by an equation the searched model already holds.
+    InModel,
+}
+
 /// `percentageInactiveIntegers()` of the global box `(gl, gu)` against the armed base:
-/// the share of the integer columns free in the base that the box fixes, in percent.
-/// `subst` marks the columns the clique table substituted out
-/// ([`restart_clique_subst_enabled`]; empty when off).
+/// the share of the integer columns active in the base that the box fixes or the clique
+/// table substitutes out (`subst`), in percent.
+///
+/// A column the model's own equations already substitute out ([`SubstState::InModel`]) is
+/// not active in the base. HiGHS's restart always searches the presolved model, which no
+/// longer has such a column. Here a restarted model whose presolve declines, or whose
+/// reduced verdict is re-decided, is searched with the substitutions as rows and the
+/// columns still in it. Counting them again restarted that search at its root on the same
+/// substitutions without end (#2853, fiber: 45 root restarts in 20 s, each fixing no
+/// column).
 fn inactive_integer_pct(
     a: &RestartArm,
     is_int: &[bool],
     gl: &[f64],
     gu: &[f64],
-    subst: &[bool],
+    subst: &[SubstState],
 ) -> f64 {
     let (mut free, mut fixed) = (0usize, 0usize);
     for j in 0..a.ns {
         if !is_int[j] || a.base_u[j] - a.base_l[j] < 0.5 {
             continue;
         }
+        let sub = subst.get(j).copied().unwrap_or(SubstState::Free);
+        if sub == SubstState::InModel {
+            continue;
+        }
         free += 1;
-        if gu[j] - gl[j] < 0.5 || subst.get(j).copied().unwrap_or(false) {
+        if gu[j] - gl[j] < 0.5 || sub == SubstState::New {
             fixed += 1;
         }
     }
@@ -4332,53 +4442,85 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         k
     }
 
-    /// The columns the clique table substituted out, as a mask over the structurals
-    /// (empty unless [`restart_clique_subst_enabled`]).
-    fn clique_subst_mask(&self) -> Vec<bool> {
+    /// The clique table's substitutions over the structurals, each with whether the
+    /// searched model already holds it (empty unless [`restart_clique_subst_enabled`]).
+    fn clique_substs(&self) -> Vec<(crate::lp::highs_cutgen::clique::Substitution, bool)> {
         let ns = self.ctx.ns;
-        let mut mask = Vec::new();
         if !restart_clique_subst_enabled() {
-            return mask;
+            return Vec::new();
         }
-        if let Some(t) = self.eval.dom.clique_table() {
-            mask = vec![false; ns];
-            for s in t.substitutions() {
-                if s.substcol < ns {
-                    mask[s.substcol] = true;
-                }
-            }
+        let subs: Vec<_> = self
+            .eval
+            .dom
+            .clique_table()
+            .map_or(&[][..], |t| t.substitutions())
+            .iter()
+            .filter(|s| {
+                let r = s.replace.c();
+                s.substcol < ns && r < ns && r != s.substcol
+            })
+            .copied()
+            .collect();
+        if subs.is_empty() {
+            return Vec::new();
+        }
+        // The model's rows only: a cut row is not part of the restarted model's rows.
+        // The context's bounds are the root working LP's, fixed for the whole search.
+        debug_assert!(self.ctx.n_orig_rows <= self.ctx.m_w);
+        let mut eq = PairEquations::from_rows(
+            self.ctx.csc_rc,
+            self.ctx.n_orig_rows,
+            ns,
+            self.ctx.b_w,
+            self.ctx.l_w,
+            self.ctx.u_w,
+        );
+        subs.into_iter()
+            .map(|s| {
+                let held = eq.implies(s.substcol, s.replace.c(), s.replace.val == 0);
+                (s, held)
+            })
+            .collect()
+    }
+
+    /// The columns the clique table substituted out, over the structurals (empty when it
+    /// has none, or unless [`restart_clique_subst_enabled`]).
+    fn clique_subst_mask(&self) -> Vec<SubstState> {
+        let subs = self.clique_substs();
+        if subs.is_empty() {
+            return Vec::new();
+        }
+        let mut mask = vec![SubstState::Free; self.ctx.ns];
+        for (s, held) in subs {
+            mask[s.substcol] = if held {
+                SubstState::InModel
+            } else {
+                SubstState::New
+            };
         }
         mask
     }
 
     /// The clique table's substitutions as equations for the restarted model:
-    /// `x_c - x_r = 0` (`x_c = x_r`) or `x_c + x_r = 1` (`x_c = 1 - x_r`).
+    /// `x_c - x_r = 0` (`x_c = x_r`) or `x_c + x_r = 1` (`x_c = 1 - x_r`). One the
+    /// searched model already holds is left out: the restarted model keeps its rows.
     fn clique_subst_rows(&self) -> Vec<RestartCut> {
-        let ns = self.ctx.ns;
-        let mut out = Vec::new();
-        if !restart_clique_subst_enabled() {
-            return out;
-        }
-        let Some(t) = self.eval.dom.clique_table() else {
-            return out;
-        };
-        for s in t.substitutions() {
-            let r = s.replace.c();
-            if s.substcol >= ns || r >= ns || r == s.substcol {
-                continue;
-            }
-            let (w, rhs) = if s.replace.val == 1 {
-                (-1.0, 0.0)
-            } else {
-                (1.0, 1.0)
-            };
-            out.push(RestartCut {
-                g: vec![(s.substcol, 1.0), (r, w)],
-                lo: rhs,
-                hi: rhs,
-            });
-        }
-        out
+        self.clique_substs()
+            .into_iter()
+            .filter(|&(_, held)| !held)
+            .map(|(s, _)| {
+                let (w, rhs) = if s.replace.val == 1 {
+                    (-1.0, 0.0)
+                } else {
+                    (1.0, 1.0)
+                };
+                RestartCut {
+                    g: vec![(s.substcol, 1.0), (s.replace.c(), w)],
+                    lo: rhs,
+                    hi: rhs,
+                }
+            })
+            .collect()
     }
 
     /// HiGHS `conflictPool.performAging()` (before each dive).
@@ -5301,5 +5443,100 @@ mod bundle_2674_tests {
         }
         // CI and a plain `cargo test` set none of them.
         assert!(checked > 0, "every gate was overridden by the environment");
+    }
+}
+
+#[cfg(test)]
+mod restart_subst_2853_tests {
+    use super::*;
+
+    /// Rows over `x0..x5` with one slack each (columns 6..11):
+    /// `x0 - x1 = 0`, `2 x1 + 2 x2 = 2`, `x3 - x4 <= 0` (open slack), `x3 + x4 + x5 = 1`,
+    /// `x4 + x5 - t = 0` with `t = 1` (a restart's carried row).
+    fn model() -> (SparseCols, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let rows: [&[(usize, f64)]; 5] = [
+            &[(0, 1.0), (1, -1.0), (6, 1.0)],
+            &[(1, 2.0), (2, 2.0), (7, 1.0)],
+            &[(3, 1.0), (4, -1.0), (8, 1.0)],
+            &[(3, 1.0), (4, 1.0), (5, 1.0), (9, 1.0)],
+            &[(4, 1.0), (5, 1.0), (10, -1.0)],
+        ];
+        let n = 11;
+        let (mut cp, mut ri, mut rv) = (vec![0], Vec::new(), Vec::new());
+        for j in 0..n {
+            for (i, r) in rows.iter().enumerate() {
+                for &(k, v) in r.iter().filter(|e| e.0 == j) {
+                    debug_assert_eq!(k, j);
+                    ri.push(i);
+                    rv.push(v);
+                }
+            }
+            cp.push(ri.len());
+        }
+        let mut l = vec![0.0; n];
+        let mut u = vec![1.0; 6];
+        u.extend([0.0, 0.0, INF, 0.0, 1.0]);
+        l[10] = 1.0;
+        let b = vec![0.0, 2.0, 0.0, 1.0, 0.0];
+        (SparseCols::from_csc(cp, ri, rv), b, l, u)
+    }
+
+    #[test]
+    fn pair_equations_reads_the_models_equations_and_composes_them() {
+        let (csc, b, l, u) = model();
+        let mut eq = PairEquations::from_rows(&csc, 5, 6, &b, &l, &u);
+        assert!(eq.implies(0, 1, false) && !eq.implies(0, 1, true));
+        assert!(eq.implies(1, 2, true) && !eq.implies(1, 2, false));
+        // Through x1: the table may pick another representative after a restart.
+        assert!(eq.implies(0, 2, true) && eq.implies(2, 0, true));
+        // An inequality, and a row of three columns, are no substitution.
+        assert!(!eq.implies(3, 4, false) && !eq.implies(3, 4, true));
+        assert!(!eq.implies(3, 5, false) && !eq.implies(3, 5, true));
+        assert!(eq.implies(4, 5, true));
+        // Rows past `m` (cut rows) are not read.
+        let mut eq = PairEquations::from_rows(&csc, 4, 6, &b, &l, &u);
+        assert!(!eq.implies(4, 5, true));
+    }
+
+    /// Path halving keeps each column's parity: a chain of complements `x_j = 1 - x_{j+1}`.
+    #[test]
+    fn pair_equations_keeps_parity_over_a_long_chain() {
+        let n = 41;
+        let mut eq = PairEquations {
+            parent: (0..n).collect(),
+            flip: vec![false; n],
+        };
+        for j in 0..n - 1 {
+            eq.link(j, j + 1, true);
+        }
+        for a in 0..n {
+            for b in 0..n {
+                assert!(eq.implies(a, b, (a + b) % 2 == 1), "{a} {b}");
+                assert!(!eq.implies(a, b, (a + b) % 2 == 0), "{a} {b}");
+            }
+        }
+    }
+
+    /// A substitution counts toward a restart once: not again when the searched model
+    /// already holds it, so a restart that fixed nothing does not earn another.
+    #[test]
+    fn a_substitution_the_model_holds_earns_no_restart() {
+        let a = RestartArm {
+            ns: 6,
+            base_l: vec![0.0; 6],
+            base_u: vec![1.0; 6],
+        };
+        let (gl, mut gu) = (vec![0.0; 6], vec![1.0; 6]);
+        let int = [true; 6];
+        let mut sub = vec![SubstState::Free; 6];
+        sub[0] = SubstState::New;
+        let pct = inactive_integer_pct(&a, &int, &gl, &gu, &sub);
+        assert!((pct - 100.0 / 6.0).abs() < 1e-12, "{pct}");
+        sub[0] = SubstState::InModel;
+        assert_eq!(inactive_integer_pct(&a, &int, &gl, &gu, &sub), 0.0);
+        // New fixings still count, over the columns that are left.
+        gu[3] = 0.0;
+        let pct = inactive_integer_pct(&a, &int, &gl, &gu, &sub);
+        assert!((pct - 20.0).abs() < 1e-12, "{pct}");
     }
 }
