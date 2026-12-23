@@ -100,6 +100,10 @@ If no description is given, ask the user to describe their optimization problem.
    - Two-stage / block-angular structure → annotate with `m.first_stage(...)`,
      `m.second_stage(...)`, `m.mark_coupling(...)` so `decomposition="benders"`/`"lagrangian"`
      can be used at solve time (see `/reformulate`).
+   - Many similar pieces tied by linking rows (bin packing, cutting stock, assignment with
+     capacities, vehicle routing) → name the linking constraints (`name="assign_3"`), keep each
+     piece's variables separate, and mention `decomposition="dantzig_wolfe"` as an option.
+     Do not write the column (pattern or route) formulation by hand: discopt generates it.
 
 5. **Handle data ingestion** if the user provides data:
    - Load CSV/Excel via pandas, then extract numpy arrays

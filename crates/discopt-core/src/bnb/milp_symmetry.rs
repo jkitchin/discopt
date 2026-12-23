@@ -23,7 +23,8 @@
 //!   model being solved are used.
 //! * An automorphism maps feasible points to feasible points of equal cost, so the
 //!   group `G` they generate does too. Fix ONE order of the structural columns
-//!   ([`Symmetry::order`], column index). Every `G`-orbit of feasible points contains
+//!   ([`Symmetry::order`]: column index, or the one the orbitopes rest on,
+//!   [`Symmetry::align_order`]). Every `G`-orbit of feasible points contains
 //!   its lexicographic maximum `x*` in that order, and `x* >=_lex gamma(x*)` for every
 //!   `gamma` in `G`, where `gamma(x)_j = x_{pi(j)}`. Positions `pi(j) = j` compare
 //!   equal, and `x >=_lex y` implies the same on any prefix of the moved positions.
@@ -387,6 +388,7 @@ struct OwnedForm {
     u: Vec<f64>,
     b: Vec<f64>,
     is_int: Vec<bool>,
+    implied: Vec<bool>,
 }
 
 /// A model's in-tree symmetry methods, detected on first use (#2720).
@@ -406,7 +408,7 @@ pub struct SymSource {
 
 impl SymSource {
     /// Detection of `want` on the model `(csc, m, n, ns, [c, l, u, b], is_int)`, when
-    /// first asked for.
+    /// first asked for. `implied` marks the integers the search never branches on.
     #[allow(clippy::too_many_arguments)]
     pub fn deferred(
         csc: SparseCols,
@@ -414,7 +416,7 @@ impl SymSource {
         n: usize,
         ns: usize,
         [c, l, u, b]: [&[f64]; 4],
-        is_int: Vec<bool>,
+        [is_int, implied]: [Vec<bool>; 2],
         want: SymWanted,
         budget: (std::time::Duration, Option<std::time::Instant>),
     ) -> Arc<Self> {
@@ -429,6 +431,7 @@ impl SymSource {
                 u: u.to_vec(),
                 b: b.to_vec(),
                 is_int,
+                implied,
             })),
             want,
             budget,
@@ -488,9 +491,9 @@ impl SymWanted {
             is_int: &w.is_int,
         };
         let (s, orbs) = found.unwrap_or_else(|| {
-            let s = detect(&f, 1000, Some(deadline));
+            let mut s = detect(&f, 1000, Some(deadline));
             let orbs = if self.orbitopal {
-                orbitopes(&f, &s)
+                orbitopes(&f, &mut s, &w.implied)
             } else {
                 Vec::new()
             };
@@ -501,6 +504,8 @@ impl SymWanted {
         incr_by(Ctr::MilpSymLexGenerators, s.generators.len() as u64);
         incr_by(Ctr::MilpSymLexTried, s.tried as u64);
         incr_by(Ctr::MilpOrbitopes, orbs.len() as u64);
+        let reordered = orbs.iter().filter(|o| !o.in_index_order()).count();
+        incr_by(Ctr::MilpOrbitopesReordered, reordered as u64);
         incr_by(
             Ctr::MilpOrbitopeColumns,
             orbs.iter().map(|o| o.cols.len()).sum::<usize>() as u64,
@@ -952,13 +957,51 @@ pub fn detect(f: &Form<'_>, max_tries: usize, deadline: Option<std::time::Instan
             }
         }
     }
-    for (k, pi) in sym.generators.iter().enumerate() {
-        if let Some(r) = lex_row(f, &sym.order, pi, k) {
-            sym.rows.push(r);
-        }
-    }
-    assert_common_order(&sym);
+    sym.derive_rows(f);
     sym
+}
+
+impl Symmetry {
+    /// The lex-leader rows of every generator in [`Self::order`].
+    fn derive_rows(&mut self, f: &Form<'_>) {
+        self.rows = self
+            .generators
+            .iter()
+            .enumerate()
+            .filter_map(|(k, pi)| lex_row(f, &self.order, pi, k))
+            .collect();
+        assert_common_order(self);
+    }
+
+    /// Make the common column order the one `orbs` rest on, and derive the lex rows again
+    /// in it: every orbitope's entries, row by row in chain order, then the other columns
+    /// by index.
+    ///
+    /// In that order the first position where `x` and the swap of the adjacent columns
+    /// `C_j`, `C_{j+1}` of an orbitope differ is `C_j[alpha]`, `alpha` the first row where
+    /// `x_{C_j} != x_{C_{j+1}}`: the swap moves no other structural column, and the
+    /// orbitopes are disjoint. So the orbit's lex maximum in this order satisfies every
+    /// chain and every row, whatever the indices of the entries are.
+    pub fn align_order(
+        &mut self,
+        f: &Form<'_>,
+        orbs: &[crate::lp::highs_cutgen::orbitope::Orbitope],
+    ) {
+        let mut placed = vec![false; f.ns];
+        let mut order = Vec::with_capacity(f.ns);
+        for o in orbs {
+            for r in 0..o.cols[0].len() {
+                for c in &o.cols {
+                    assert!(!placed[c[r]], "orbitope entries are distinct");
+                    placed[c[r]] = true;
+                    order.push(c[r]);
+                }
+            }
+        }
+        order.extend((0..f.ns).filter(|&j| !placed[j]));
+        self.order = order;
+        self.derive_rows(f);
+    }
 }
 
 /// The lex-leader row of `pi` in `order` (see the module docs), or `None` when its
@@ -1017,25 +1060,214 @@ fn assert_common_order(sym: &Symmetry) {
     }
 }
 
-/// Full integer orbitopes from the verified generators: chains `C_0, ..., C_{k-1}` of
-/// disjoint structural column sets in which a verified involution `g_j` swaps `C_j` and
-/// `C_{j+1}` elementwise and moves no other structural column. Every entry is a bounded
-/// integer, the indices increase along each row, and every column is ascending in the
-/// one row order: the conditions [`crate::lp::highs_cutgen::orbitope`] rests on.
-pub fn orbitopes(f: &Form<'_>, sym: &Symmetry) -> Vec<Orbitope> {
-    use crate::lp::highs_cutgen::orbitope::Orbitope;
+/// `DISCOPT_MILP_ORBITOPE_ANY_ORDER` (#2795; default ON, `=0` opts out, garbage refused):
+/// find orbitopes whatever the order of the model's columns ([`orbitopes_any_order`]). The
+/// opt-out is [`orbitopes_index_order`], which needs the column indices to ascend along
+/// every orbitope row and column and so loses the orbitope when the same model is written
+/// in another order. Measured on graphpart_clique-20: with its columns and rows permuted
+/// it no longer certified in 28 s (0 of 3 seeds), against 1.0 s in the original order; now
+/// 1.4 s on all three.
+fn orbitope_any_order_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = ANY_ORDER_TEST.with(|c| c.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_MILP_ORBITOPE_ANY_ORDER") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => panic!(
+                "DISCOPT_MILP_ORBITOPE_ANY_ORDER={other:?} is not recognized (expected 1 or 0)"
+            ),
+        },
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`orbitope_any_order_enabled`] (per thread).
+    static ANY_ORDER_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The generators an orbitope can be built from: involutions whose moved structurals are
+/// bounded integers.
+fn swap_generators<'a>(f: &Form<'_>, sym: &'a Symmetry) -> Vec<&'a Vec<usize>> {
     let ns = f.ns;
     let ok_col = |j: usize| f.is_int[j] && f.l[j] > -INF && f.u[j] < INF;
-    // Eligible generators: involutions whose moved structurals are bounded integers.
-    let gens: Vec<&Vec<usize>> = sym
-        .generators
+    sym.generators
         .iter()
         .filter(|g| {
             (0..f.n).all(|j| g[g[j]] == j)
                 && (0..ns).any(|j| g[j] != j)
                 && (0..ns).all(|j| g[j] == j || (g[j] < ns && ok_col(j)))
         })
+        .collect()
+}
+
+/// The model's full integer orbitopes, with `sym`'s common order and lex rows made to
+/// agree with them: the conditions [`crate::lp::highs_cutgen::orbitope`] rests on. `late`
+/// marks the structural columns the search never branches on ([`orbitopes_any_order`]).
+pub fn orbitopes(
+    f: &Form<'_>,
+    sym: &mut Symmetry,
+    late: &[bool],
+) -> Vec<crate::lp::highs_cutgen::orbitope::Orbitope> {
+    if !orbitope_any_order_enabled() {
+        return orbitopes_index_order(f, sym);
+    }
+    let orbs = orbitopes_any_order(f, sym, late);
+    if !orbs.is_empty() {
+        sym.align_order(f, &orbs);
+    }
+    orbs
+}
+
+/// Full integer orbitopes from the verified generators, whatever the column indices are.
+///
+/// Disjoint column sets `C_0, ..., C_{k-1}` of equal size `p`, joined into a tree by
+/// verified involutions that each swap two of them elementwise and move no other
+/// structural column. The swaps along a tree generate every permutation of the sets, so
+/// the swap of ANY two of them is an automorphism (a product of verified ones), and the
+/// sets may be put in any chain order and their rows in any row order. Rows whose columns
+/// are `late` (the ones the search never branches on: presolve-implied integers) go last,
+/// because the chain fixes nothing until its leading rows are fixed; then rows go by their
+/// smallest index, and columns by their entry in the first row.
+///
+/// A generator alone does not say which end of each of its transpositions belongs to which
+/// set. A second generator that moves exactly one end of each does.
+fn orbitopes_any_order(
+    f: &Form<'_>,
+    sym: &Symmetry,
+    late: &[bool],
+) -> Vec<crate::lp::highs_cutgen::orbitope::Orbitope> {
+    use crate::lp::highs_cutgen::orbitope::Orbitope;
+    let ns = f.ns;
+    let gens = swap_generators(f, sym);
+    let moved: Vec<usize> = gens
+        .iter()
+        .map(|g| (0..ns).filter(|&j| g[j] != j).count())
         .collect();
+    // Column sets grown from generator `i` over the generators not `used`, on columns not
+    // `taken`: at least the two sets it swaps, or nothing when it moves a taken column.
+    let grow = |i: usize, taken: &[bool], used: &mut [bool]| -> Vec<Vec<usize>> {
+        let g = gens[i];
+        if (0..ns).any(|j| g[j] != j && taken[j]) {
+            return Vec::new();
+        }
+        used[i] = true;
+        let low: Vec<usize> = (0..ns).filter(|&j| g[j] > j).collect();
+        // The end of each transposition that a neighbouring swap moves too.
+        let shared = (0..gens.len())
+            .filter(|&t| t != i && moved[t] == moved[i])
+            .find_map(|t| {
+                let h = gens[t];
+                low.iter()
+                    .map(|&j| match (h[j] != j, h[g[j]] != g[j]) {
+                        (true, false) => Some(j),
+                        (false, true) => Some(g[j]),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<usize>>>()
+                    .filter(|s| s.iter().all(|&j| g[h[j]] == h[j] && !taken[h[j]]))
+            });
+        let a = shared.unwrap_or(low);
+        let b: Vec<usize> = a.iter().map(|&j| g[j]).collect();
+        let mut mine = taken.to_vec();
+        for &j in a.iter().chain(&b) {
+            mine[j] = true;
+        }
+        let mut cols = vec![a, b];
+        loop {
+            let mut grew = false;
+            for t in 0..gens.len() {
+                if used[t] || moved[t] != moved[i] {
+                    continue;
+                }
+                let h = gens[t];
+                // `h` moves `2p` columns: all of `C` onto `p` new ones is all it does.
+                let new = cols
+                    .iter()
+                    .find(|c| c.iter().all(|&j| h[j] != j && !mine[h[j]]))
+                    .map(|c| c.iter().map(|&j| h[j]).collect::<Vec<_>>());
+                if let Some(new) = new {
+                    for &j in &new {
+                        mine[j] = true;
+                    }
+                    cols.push(new);
+                    used[t] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                return cols;
+            }
+        }
+    };
+    // Widest first (`k` sets are `k!` permutations), then the most rows. With several
+    // independent symmetries some generators are products of them, and one of those taken
+    // first covers the columns of a wider orbitope: graphpart_clique's part swaps against
+    // the same swaps combined with the reflection of its vertices.
+    let none = vec![false; ns];
+    let mut used = vec![false; gens.len()];
+    let mut starts: Vec<(usize, usize, usize)> = Vec::new();
+    for i in 0..gens.len() {
+        if !used[i] {
+            let k = grow(i, &none, &mut used).len();
+            starts.push((k, moved[i], i));
+        }
+    }
+    starts.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then(a.2.cmp(&b.2)));
+    let mut taken = none;
+    let mut used = vec![false; gens.len()];
+    let mut out = Vec::new();
+    for &(_, _, i) in &starts {
+        if used[i] {
+            continue;
+        }
+        let mut cols = grow(i, &taken, &mut used);
+        if cols.is_empty() {
+            continue;
+        }
+        cols.iter().flatten().for_each(|&j| taken[j] = true);
+        let mut rows: Vec<Vec<usize>> = (0..cols[0].len())
+            .map(|r| cols.iter().map(|c| c[r]).collect())
+            .collect();
+        rows.sort_unstable_by_key(|r| {
+            let first = *r.iter().min().expect("two columns or more");
+            (late[first], first)
+        });
+        cols.sort_unstable_by_key(|c| {
+            let first = &rows[0];
+            *c.iter()
+                .find(|&j| first.contains(j))
+                .expect("one entry a row")
+        });
+        let at: HashMap<usize, usize> = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(r, row)| row.iter().map(move |&j| (j, r)))
+            .collect();
+        for c in &mut cols {
+            c.sort_unstable_by_key(|j| at[j]);
+        }
+        out.push(Orbitope { cols });
+    }
+    out
+}
+
+/// Full integer orbitopes from the verified generators: chains `C_0, ..., C_{k-1}` of
+/// disjoint structural column sets in which a verified involution `g_j` swaps `C_j` and
+/// `C_{j+1}` elementwise and moves no other structural column. Every entry is a bounded
+/// integer, the indices increase along each row, and every column is ascending in the
+/// one row order, so the common order can stay the column index.
+fn orbitopes_index_order(
+    f: &Form<'_>,
+    sym: &Symmetry,
+) -> Vec<crate::lp::highs_cutgen::orbitope::Orbitope> {
+    use crate::lp::highs_cutgen::orbitope::Orbitope;
+    let ns = f.ns;
+    let gens = swap_generators(f, sym);
     let moved = |g: &Vec<usize>| (0..ns).filter(|&j| g[j] != j).count();
     let valid = |cols: &[Vec<usize>]| {
         let p = cols[0].len();
@@ -1362,95 +1594,258 @@ mod tests {
         assert!(checked > 100, "probe fired on {checked} points");
     }
 
+    /// `t` with its structural columns and its rows (with their slacks) shuffled by `seed`;
+    /// `at[j]` is where column `j` went. Seed 0 changes nothing.
+    fn permuted(t: &Model, ns: usize, seed: u64) -> (Model, Vec<usize>) {
+        let mut state = seed;
+        let mut shuffle = |k: usize| -> Vec<usize> {
+            let mut p: Vec<usize> = (0..k).collect();
+            for a in (1..k).rev().filter(|_| seed > 0) {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                p.swap(a, (state >> 33) as usize % (a + 1));
+            }
+            p
+        };
+        let (m, n) = (t.1, t.2);
+        assert_eq!(n, ns + m, "one slack per row");
+        let mut at = shuffle(ns);
+        let row_at = shuffle(m);
+        at.extend(row_at.iter().map(|&i| ns + i));
+        let mut dense = vec![0.0; m * n];
+        let mut out = t.clone();
+        for j in 0..n {
+            let (ri, vs) = t.0.col(j);
+            for (&i, &v) in ri.iter().zip(vs) {
+                dense[row_at[i] * n + at[j]] = v;
+            }
+            out.3[at[j]] = t.3[j];
+            out.4[at[j]] = t.4[j];
+            out.5[at[j]] = t.5[j];
+            out.7[at[j]] = t.7[j];
+        }
+        for i in 0..m {
+            out.6[row_at[i]] = t.6[i];
+        }
+        out.0 = SparseCols::from_dense(&dense, m, n);
+        (out, at)
+    }
+
+    /// The group `gens` generates (the test models' groups are small).
+    fn closure(gens: &[Vec<usize>], n: usize) -> Vec<Vec<usize>> {
+        let mut all = vec![(0..n).collect::<Vec<usize>>()];
+        let mut seen: std::collections::HashSet<Vec<usize>> = all.iter().cloned().collect();
+        let mut q = 0;
+        while q < all.len() {
+            for g in gens {
+                let p: Vec<usize> = all[q].iter().map(|&j| g[j]).collect();
+                if seen.insert(p.clone()) {
+                    all.push(p);
+                }
+            }
+            q += 1;
+            assert!(all.len() < 100_000);
+        }
+        all
+    }
+
+    /// The map that swaps the orbitope columns `a` and `b` and fixes the rest.
+    fn swap_of(a: &[usize], b: &[usize], ns: usize) -> Vec<usize> {
+        let mut p: Vec<usize> = (0..ns).collect();
+        for (&x, &y) in a.iter().zip(b) {
+            p[x] = y;
+            p[y] = x;
+        }
+        p
+    }
+
     /// Joint soundness of the lex rows and the orbitope chains (feasible-point
-    /// sampling): every orbit of feasible points keeps its lex-max under BOTH, every
-    /// orbitope's adjacent swap is a verified generator, and orbitopes were found.
+    /// sampling), on every column order: every orbit of feasible points keeps its lex-max
+    /// (in the common order) under BOTH, every orbitope's adjacent swap is an automorphism
+    /// of the verified group, and orbitopes were found. The index-order detector keeps
+    /// the property too, and loses orbitopes when the columns are shuffled (#2795).
     #[test]
     fn orbitopes_and_rows_keep_every_orbit_lex_max() {
         let mut probes = 0usize;
-        let mut found = 0usize;
+        let (mut found, mut found_index_order) = (0usize, 0usize);
         for &(k, d, r) in &[(3usize, 2usize, 3.0f64), (4, 2, 2.0), (2, 3, 3.0)] {
-            let t = blocks(k, d, r, 3.0);
-            let ns = k * d;
-            let f = form(&t, ns);
-            let s = detect(&f, 1000, None);
-            let g = Graph::new(&f);
-            let orbs = orbitopes(&f, &s);
-            found += orbs.len();
-            for o in &orbs {
-                for w in o.cols.windows(2) {
-                    // The swap of the two columns is (on structurals) a verified generator.
-                    assert!(s.generators.iter().any(|p| {
-                        g.verify(p)
-                            && (0..ns).all(|j| {
-                                let want = match (
-                                    w[0].iter().position(|&a| a == j),
-                                    w[1].iter().position(|&b| b == j),
-                                ) {
-                                    (Some(r), _) => w[1][r],
-                                    (_, Some(r)) => w[0][r],
-                                    _ => j,
-                                };
-                                p[j] == want
-                            })
-                    }));
-                }
-            }
-            let chains = |x: &[f64]| {
-                orbs.iter().all(|o| {
-                    o.cols.windows(2).all(|w| {
-                        for (&a, &b) in w[0].iter().zip(&w[1]) {
-                            if x[a] != x[b] {
-                                return x[a] > x[b];
-                            }
-                        }
-                        true
-                    })
-                })
-            };
-            let keep = |x: &[f64]| {
-                s.rows
+            for (seed, any) in (0..8).flat_map(|s| [(s, false), (s, true)]) {
+                let ns = k * d;
+                let (t, at) = permuted(&blocks(k, d, r, 3.0), ns, seed);
+                let f = form(&t, ns);
+                let mut s = detect(&f, 1000, None);
+                ANY_ORDER_TEST.with(|c| c.set(Some(any)));
+                let orbs = orbitopes(&f, &mut s, &vec![false; ns]);
+                ANY_ORDER_TEST.with(|c| c.set(None));
+                // Entries related by a swap to a neighbour: one wide orbitope counts for
+                // more than the pieces it can fall into.
+                let e: usize = orbs
                     .iter()
-                    .all(|row| row.coefs.iter().map(|&(j, v)| v * x[j]).sum::<f64>() >= 0.0)
-                    && chains(x)
-            };
-            let feasible = |x: &[f64]| {
-                x.iter().sum::<f64>() >= 1.0 && (0..k).all(|bk| x[bk * d] + x[bk * d + 1] <= 3.0)
-            };
-            let total = (r as usize).pow(ns as u32);
-            for mut code in 0..total {
-                let mut x = vec![0.0; ns];
-                for v in x.iter_mut() {
-                    *v = (code % r as usize) as f64;
-                    code /= r as usize;
+                    .map(|o| (o.cols.len() - 1) * o.cols[0].len())
+                    .sum();
+                if any {
+                    found += e;
+                } else {
+                    found_index_order += e;
                 }
-                if !feasible(&x) {
-                    continue;
+                let g = Graph::new(&f);
+                assert!(s.generators.iter().all(|p| g.verify(p)));
+                let group = closure(&s.generators, f.n);
+                for o in &orbs {
+                    for w in o.cols.windows(2) {
+                        let want = swap_of(&w[0], &w[1], ns);
+                        assert!(group.iter().any(|p| p[..ns] == want[..]), "{o:?}");
+                    }
                 }
-                let mut seen = vec![x.clone()];
-                let mut q = 0;
-                while q < seen.len() {
-                    let y = seen[q].clone();
-                    for p in &s.generators {
-                        let z: Vec<f64> = (0..ns).map(|j| y[p[j]]).collect();
-                        if !seen.contains(&z) {
-                            seen.push(z);
+                let chains = |x: &[f64]| {
+                    orbs.iter().all(|o| {
+                        o.cols.windows(2).all(|w| {
+                            for (&a, &b) in w[0].iter().zip(&w[1]) {
+                                if x[a] != x[b] {
+                                    return x[a] > x[b];
+                                }
+                            }
+                            true
+                        })
+                    })
+                };
+                let keep = |x: &[f64]| {
+                    s.rows
+                        .iter()
+                        .all(|row| row.coefs.iter().map(|&(j, v)| v * x[j]).sum::<f64>() >= 0.0)
+                        && chains(x)
+                };
+                let feasible = |x: &[f64]| {
+                    x.iter().sum::<f64>() >= 1.0
+                        && (0..k).all(|bk| x[at[bk * d]] + x[at[bk * d + 1]] <= 3.0)
+                };
+                let total = (r as usize).pow(ns as u32);
+                for mut code in 0..total {
+                    let mut x = vec![0.0; ns];
+                    for v in x.iter_mut() {
+                        *v = (code % r as usize) as f64;
+                        code /= r as usize;
+                    }
+                    if !feasible(&x) {
+                        continue;
+                    }
+                    // The orbit's lex-max in the common order.
+                    let mut lexmax = x.clone();
+                    for p in &group {
+                        let better = s
+                            .order
+                            .iter()
+                            .map(|&j| (x[p[j]], lexmax[j]))
+                            .find(|(a, b)| a != b)
+                            .is_some_and(|(a, b)| a > b);
+                        if better {
+                            lexmax = (0..ns).map(|j| x[p[j]]).collect();
                         }
                     }
-                    q += 1;
+                    assert!(keep(&lexmax), "lex-max {lexmax:?} of an orbit is cut");
+                    probes += 1;
                 }
-                let lexmax = seen
-                    .iter()
-                    .max_by(|a, b| a.partial_cmp(b).unwrap())
-                    .unwrap();
-                assert!(keep(lexmax), "lex-max {lexmax:?} of an orbit is cut");
-                probes += 1;
             }
         }
         assert!(
-            probes > 300 && found >= 3,
-            "probes {probes}, orbitopes {found}"
+            probes > 5000 && found > found_index_order && found_index_order > 0,
+            "probes {probes}, orbitopes {found}, in index order {found_index_order}"
         );
+    }
+
+    /// A graph-partition model (`parts` interchangeable parts, a node column `x[v,k]` and
+    /// an edge column `y[e,k]` each) gives the same orbitope, entry for entry up to the
+    /// order of its rows and columns, however its columns and rows are listed. In the
+    /// original order it is the index-order detector's, exactly (#2795).
+    #[test]
+    fn orbitope_does_not_depend_on_the_column_order_2795() {
+        let graph = vec![
+            (0, 1, 5.0),
+            (0, 2, 3.0),
+            (1, 3, 4.0),
+            (2, 3, 7.0),
+            (1, 4, 2.0),
+        ];
+        // Complete, with weights that a reflection of the vertices keeps: generators that
+        // combine it with a part swap move more columns than the swap does.
+        let mirrored: Vec<(usize, usize, f64)> = (0..5)
+            .flat_map(|a| (a + 1..5).map(move |b| (a, b, (b - a) as f64)))
+            .collect();
+        let (nodes, mut full) = (5usize, 0usize);
+        // (Two mirrored parts have two orbitopes of the same size, with and without the
+        // reflection.)
+        for (edges, parts) in [
+            (&graph, 2usize),
+            (&graph, 3),
+            (&graph, 4),
+            (&mirrored, 3),
+            (&mirrored, 4),
+        ] {
+            let ns = (nodes + edges.len()) * parts;
+            let m = nodes + edges.len() * parts;
+            let n = ns + m;
+            let mut dense = vec![0.0; m * n];
+            let mut c = vec![0.0; n];
+            let mut hi = vec![1.0; n];
+            for v in 0..nodes {
+                (0..parts).for_each(|k| dense[v * n + v * parts + k] = 1.0);
+                hi[ns + v] = 0.0;
+            }
+            for (e, &(a, b, w)) in edges.iter().enumerate() {
+                for k in 0..parts {
+                    let (i, y) = (nodes + e * parts + k, (nodes + e) * parts + k);
+                    dense[i * n + a * parts + k] = 1.0;
+                    dense[i * n + b * parts + k] = 1.0;
+                    dense[i * n + y] = -1.0;
+                    c[y] = w;
+                    hi[ns + i] = INF;
+                }
+            }
+            (0..m).for_each(|i| dense[i * n + ns + i] = 1.0);
+            let t: Model = (
+                SparseCols::from_dense(&dense, m, n),
+                m,
+                n,
+                c,
+                vec![0.0; n],
+                hi,
+                vec![1.0; m],
+                (0..n).map(|j| j < ns).collect(),
+            );
+            let canon = |cols: &[Vec<usize>], back: &[usize]| {
+                let mut rows: Vec<Vec<usize>> = (0..cols[0].len())
+                    .map(|r| cols.iter().map(|c| back[c[r]]).collect())
+                    .collect();
+                rows.iter_mut().for_each(|r| r.sort_unstable());
+                rows.sort_unstable();
+                rows
+            };
+            let mut want = None;
+            for seed in 0..12 {
+                let (p, at) = permuted(&t, ns, seed);
+                let f = form(&p, ns);
+                let mut s = detect(&f, 1000, None);
+                let mut late = vec![false; ns];
+                (nodes * parts..ns).for_each(|j| late[at[j]] = true);
+                let orbs = orbitopes_any_order(&f, &s, &late);
+                if seed == 0 && edges.len() == graph.len() {
+                    assert_eq!(orbs, orbitopes_index_order(&f, &s), "{parts} parts");
+                }
+                assert_eq!(orbs.len(), 1, "{parts} parts, seed {seed}");
+                // The node rows lead, whatever their indices are.
+                let lead = &orbs[0].cols[0];
+                assert!((0..lead.len()).all(|r| late[lead[r]] == (r >= nodes)));
+                assert_eq!(orbs[0].cols.len(), parts, "{parts} parts, seed {seed}");
+                s.align_order(&f, &orbs);
+                let mut back = vec![0; ns];
+                (0..ns).for_each(|j| back[at[j]] = j);
+                let rows = canon(&orbs[0].cols, &back);
+                assert_eq!(*want.get_or_insert_with(|| rows.clone()), rows);
+                full += 1;
+            }
+        }
+        assert_eq!(full, 60);
     }
 
     #[test]

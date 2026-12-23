@@ -93,7 +93,7 @@ def affine_constraint_rows(
         for con in model._constraints:
             if not isinstance(con, Constraint):
                 continue
-            lin = scalar_linear_of(con.body, model._flat_var_offset, n_orig)
+            lin = scalar_linear_of(con.body, model._flat_var_offset, n_orig, elements=True)
             if lin is not None:
                 cols, vals, b0 = lin
                 s_rows.append(np.full(cols.shape[0], len(s_b), dtype=np.int64))
@@ -268,7 +268,7 @@ class AffineEvaluator:
         if direct is not None:
             c, c0 = direct
             return cls(model, J, g0, row_map, c, c0)
-        lin = scalar_linear_of(obj, model._flat_var_offset, n)
+        lin = scalar_linear_of(obj, model._flat_var_offset, n, elements=True)
         if lin is not None:
             cols, vals, c0 = lin
             c = _csr_rows(sp.csr_matrix((vals, (np.zeros_like(cols), cols)), shape=(1, n)), n)

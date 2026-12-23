@@ -17,7 +17,14 @@ bound with it. Three things keep the inequality here:
   its value at ``p`` is not evaluated and cannot round.
 * What is left is the evaluator's error in the nonlinear bodies and slopes, bounded by
   :class:`~discopt._relax.tangent_rounding.TangentErrors` and weighted by ``|mu_i|``. Its
-  documented limits (an uncovered atom, an open box side) are inherited.
+  documented limits (an uncovered atom, a side no row closes) are inherited.
+
+The cut only has to hold on the feasible set, so an open side of the box is first replaced
+by the bound the rows imply. A master slope still has to become a double, and on a side
+that stays open the difference has no finite charge. It needs none when the other side is
+finite: the slope is rounded towards that side, so the open direction only loosens the cut.
+A column open on both sides admits no such choice, and an inexact slope there leaves no
+finite constant.
 """
 
 from __future__ import annotations
@@ -30,6 +37,7 @@ import numpy as np
 
 from discopt._relax.tangent_rounding import (
     TangentErrors,
+    close_open_sides,
     exact_affine_objective,
     exact_affine_rows,
 )
@@ -55,6 +63,10 @@ _CHARGE_TOL = 1e-9
 # lands above the tolerance and correctly returns ``finite=False``. Raising this above
 # 1e-8 breaks that argument.
 _STATIONARY_TOL = 1e-9
+
+
+def _is_open(side: float) -> bool:
+    return not math.isfinite(side) or abs(side) >= _OPEN
 
 
 def round_down(q: Fraction) -> float:
@@ -98,7 +110,7 @@ def _box_min_linear(
         if gj == 0:
             continue
         target = float(lb[j] if gj > 0 else ub[j])
-        if not math.isfinite(target) or abs(target) >= _OPEN:
+        if _is_open(target):
             if abs(gj) < _STATIONARY_TOL:
                 continue
             return _ZERO, False
@@ -107,7 +119,7 @@ def _box_min_linear(
 
 
 class LagrangianBound(NamedTuple):
-    """``f(z) >= const + s.z[master]`` on the feasible set, and ``f >= floor`` on it.
+    """``f(z) >= const + slope.z[master]`` on the feasible set, and ``f >= floor`` on it.
 
     ``const`` is None when no finite bound exists: the box is open in a descent
     direction, or a rounding error could not be bounded. ``floor`` likewise.
@@ -115,6 +127,8 @@ class LagrangianBound(NamedTuple):
 
     const: Optional[Fraction]
     floor: Optional[Fraction]
+    #: The master slope the cut carries, in doubles; None with ``const``.
+    slope: Optional[np.ndarray] = None
 
 
 class LagrangianBounder:
@@ -132,8 +146,8 @@ class LagrangianBounder:
         self._ev = evaluator
         self._mcols = [int(j) for j in master_cols]
         self._scols = [int(j) for j in recourse_cols]
-        self._lb = lb
-        self._ub = ub
+        #: The box with its open sides closed by the rows, where they close them.
+        self.lb, self.ub = close_open_sides(evaluator, lb, ub)
         self._rows = exact_affine_rows(evaluator) if evaluator.n_constraints else {}
         self._objective = (
             None if objective is None else exact_affine_objective(evaluator, objective)
@@ -147,15 +161,13 @@ class LagrangianBounder:
         mu: Optional[np.ndarray],
         g: Optional[np.ndarray],
         jac: Any,
-        s: np.ndarray,
     ) -> LagrangianBound:
-        """The bound at ``p`` from the evaluator's ``v``, ``grad``, ``g`` and ``jac``
-        there; ``s`` is the slope the cut will carry on the master columns.
+        """The bound at ``p`` from the evaluator's ``v``, ``grad``, ``g`` and ``jac`` there.
 
         ``mu`` is None when there are no usable multipliers (then ``L = f``).
         """
         n = p.size
-        errors = TangentErrors(self._ev, p, (self._lb, self._ub))
+        errors = TangentErrors(self._ev, p, (self.lb, self.ub))
         tol = _CHARGE_TOL * max(1.0, abs(v))
 
         # The objective: value at p, slope, and the evaluator's error in both.
@@ -204,26 +216,35 @@ class LagrangianBounder:
             if lagrangian_floor is not None:
                 floor = lagrangian_floor if floor is None else max(floor, lagrangian_floor)
 
-        m_y, finite = _box_min_linear(slope, p, self._scols, self._lb, self._ub)
+        m_y, finite = _box_min_linear(slope, p, self._scols, self.lb, self.ub)
         if not finite:
             return LagrangianBound(None, floor)
         const = value - charge + m_y
-        for j, s_j in zip(self._mcols, s.tolist()):
+        s = np.zeros(len(self._mcols))
+        for k, j in enumerate(self._mcols):
+            s[k] = self._cut_slope(slope[j], float(self.lb[j]), float(self.ub[j]))
             at = Fraction(float(p[j]))
-            const -= Fraction(s_j) * at
-            # The cut carries the double s_j, not slope[j]: charge the difference over the
-            # box (over max(1, |p_j|) on an open side, as TangentErrors does).
-            off = slope[j] - Fraction(s_j)
+            const -= Fraction(float(s[k])) * at
+            # The cut carries the double s[k], not slope[j]: charge the difference over
+            # the box. ``_cut_slope`` chose its sign so that the side it meets is finite.
+            off = slope[j] - Fraction(float(s[k]))
             if off:
-                side = float(self._lb[j] if off > 0 else self._ub[j])
-                if math.isfinite(side) and abs(side) < _OPEN:
-                    const += off * (Fraction(side) - at)
-                else:
-                    const -= abs(off) * max(Fraction(1), abs(at))
-        return LagrangianBound(const, floor)
+                side = float(self.lb[j] if off > 0 else self.ub[j])
+                if _is_open(side):
+                    return LagrangianBound(None, floor)
+                const += off * (Fraction(side) - at)
+        return LagrangianBound(const, floor, s)
+
+    @staticmethod
+    def _cut_slope(slope: Fraction, lo: float, hi: float) -> float:
+        """``slope`` as a double; rounded down on a column open above, up on one open
+        below, and to nearest on a bounded one or one open on both sides."""
+        if _is_open(lo) == _is_open(hi):
+            return float(slope)
+        return round_down(slope) if _is_open(hi) else round_up(slope)
 
     def _floor(self, value: Fraction, slope: list, p: np.ndarray) -> Optional[Fraction]:
-        low, finite = _box_min_linear(slope, p, range(p.size), self._lb, self._ub)
+        low, finite = _box_min_linear(slope, p, range(p.size), self.lb, self.ub)
         return value + low if finite else None
 
     @staticmethod

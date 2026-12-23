@@ -10,8 +10,212 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Added
+
+- **Dantzig-Wolfe reformulation and branch-price-and-cut (#2793).**
+  `solve(decomposition="dantzig_wolfe", dantzig_wolfe_options=...)` splits a model at its
+  linking rows, prices the pieces and branches. Pieces may be linear or nonlinear; custom
+  pricing algorithms plug in, and a route-pricing one ships for vehicle routing. Every bound
+  is a safe Lagrangian bound. New tutorial `docs/notebooks/dantzig_wolfe.ipynb`, design note
+  `docs/design/dantzig-wolfe.md`. `decomposition="auto"` picks it when all pieces
+  are copies of one knapsack, as in bin packing and cutting stock, where it was measured to
+  win; `DISCOPT_DW_AUTO=0` turns that off.
+- **Dantzig-Wolfe solves larger routing and lot-sizing models.** `RouteOracle` prices over
+  a dynamic ng-route relaxation from both ends and adds rounded capacity cuts: CVRPLIB
+  A-n32-k5 and B-n31-k5, open after 30 s before, now solve in 11 s and 5 s. Lot-sizing
+  blocks are priced by a dynamic program instead of a MILP, though the default solve is
+  still faster on them. Custom oracles may add cuts
+  through an optional `separate` method.
+
 ### Fixed
 
+- **No certificate at a pole that an outer function makes finite.** `exp(log(x))`,
+  `tanh(1/x)` and `x / (1/x)` evaluate to an ordinary number at `x = 0`, because
+  `exp(-inf)` and `1/inf` are 0. `min exp(log(x))` over integer `x` in `[0, 3]` certified 0
+  instead of 1. Such a point is now undefined. A continuous variable whose pole is at the end of
+  its box, as in `exp(-E/T)` with `T >= 0`, keeps its limit there. An undefined constant or
+  `Parameter` under `maximum`, such as `maximum(sqrt(-1), x)`, is undefined too, and
+  `x / (y - y)` no longer raises `ZeroDivisionError`.
+- **`if_else` on an integer condition has no shared boundary point.** `if_else(x >= 3, 10, x)`
+  could return the else value at `x = 3`, which certified a wrong optimum for integer `x`. The
+  condition now fails by `x <= 2`. Conditions in continuous variables are unchanged.
+- **Transformations keep rows added with `add_linear_constraints`.** `integer.bilinear`,
+  `integer.multilinear` and `nonsmooth.epigraph`, applied through `discopt.transformations`,
+  dropped them. `Model.solve` was not affected. `argmin_kkt` dropped the follower's.
+- **`BilevelProblem` refuses a nonlinear follower that may have no KKT multipliers.** With the
+  follower row `y**2 <= 0` a feasible problem was certified infeasible. The follower must now
+  provably have a strictly feasible point or a common descent direction for every leader
+  decision; `assume_constraint_qualification=True` asserts it instead. Followers whose rows are
+  linear in their own variables are unaffected.
+- **`build_extensive_form(minimize=False)` works with `CVaR` and `MeanCVaR`.** The model was
+  unbounded. The risk measure now applies to the worst tail of profit.
+- **`Model.solve` no longer raises `KeyError`** on a model with a choose-one row, an on/off link
+  and a row such as `x*x + x*z - x*y <= 0`.
+- **`to_sympy` keeps `x[1]` and a variable named `x_1` apart.** They became one symbol, so
+  their difference was 0.
+- **Geometric programs and `Model.sensitivity` accept rows added with
+  `add_linear_constraints`.** Such a program was solved without its certificate, and
+  `sensitivity` raised an error.
+- **No wrong certificate after widening a bound of a transformed model.** The output of
+  `discopt.transformations` for the `gdp` lowerings, `gdp.bound_pretransformation`,
+  `gdp.cuttingplane`, `gdp.bilinear`, `integer.*`, `binary.multilinear`,
+  `discrete.finite_domain` and `nonsmooth.epigraph` keeps numbers computed from the variable
+  bounds. Raising a bound on it afterwards could certify a wrong optimum. The box used is now
+  recorded, and solving outside it raises an error saying to transform again. Narrowing a bound
+  is still fine, and `Model.solve` on the original model was correct already.
+- **`nonsmooth.epigraph` output refuses a changed `Parameter`.** Its auxiliary bounds were computed
+  from the old value, so `max min(p*x, 3*x)` could certify the old optimum.
+- **`compute_iis` works on models with `atan2` or `piecewise`.** Relaxing a bound in a probe tripped
+  those functions' own domain checks and raised. A bound an `atan2` row still needs is kept, and
+  `proven_irreducible` is then `False`.
+- **Small integer models no longer end `unknown` when a local solve fails.** The spatial search
+  dropped such a node without a proof although it had integers left to branch on. It now splits the
+  node. `DISCOPT_FAILED_NODE_INT_SPLIT=0` restores the old behaviour.
+- **A GDP lowered once no longer certifies a wrong answer after a `Parameter` changes.** The big-M
+  values and pretransformed bound rows written by `discopt.transformations` (`gdp` with `big-m`,
+  `mbigm` or `auto`, and `gdp.bound_pretransformation`) hold only at the parameter values they were
+  computed from. Re-solving the lowered model after `p.value = ...` could report a wrong optimum, or
+  `infeasible` for a feasible model, as certified. The values used are now recorded, and solving
+  after a change raises an error saying to lower again. `Model.solve` on the original model was
+  never affected, since it lowers on every solve.
+- **`Parameter`s work in big-M disjunct and indicator rows.** `m.if_then(b, [x <= p])` and
+  `m.either_or([[x + y <= p], ...])` failed with a message about unbounded variables, because the
+  big-M enclosure did not read the parameter's value.
+- **Convex QPs with redundant equality rows solve.** A QP with more equality rows than free
+  variables returned `error` even when the rows were consistent. It is now solved on a linearly
+  independent subset, and the point is checked against every row.
+- **`atleast`, `atmost` and `exactly` accept compound operands**, such as
+  `dm.atleast(2, a & b, ~c, d)`, as documented. They raised `TypeError`.
+- **`from_sympy` reads `Max` and `Min` back**, which `to_sympy` writes for `maximum` and `minimum`.
+- **No certificate at a hidden division by 0.** An outer `maximum`, `minimum`, `sign` or
+  `** 0` also hid `1/x` and `x/x` at `x = 0`: `min x` subject to `max(1/x, 0.3) <= 1e4`
+  over integer `x` in `[0, 3]` certified 0 instead of 1. A zero denominator, or a zero
+  base of a negative power, now makes a point undefined there too, as it already did with
+  no such function around it. The same holds for an argument of integer variables at an
+  infinite end, `log(0)`, `log1p(-1)` or `atanh(1)`. Where the values such an argument can
+  take are known, the solve gets the exact row and finds the right point; otherwise the
+  point is withheld.
+- **`f(x) ** 0` in an all-integer model solves.** `exp(x) ** 0 + x` in a row or the
+  objective raised `RuntimeError: the Rust MILP engine declined a model routed as a pure
+  MILP`. It is 1 wherever `f(x)` is defined.
+- **`from_gams` reads GAMS statements as GAMS runs them.** Many ordinary constructs were
+  read as something else, and the wrong model was certified: a `$` on the right of an
+  expression was ignored; `sum(i$s(i), ...)`, `prod` and bounds treated a subset test as
+  true; `ord` could use another set's order; a `Model m /e1/` list was ignored; assignments
+  after a bound or after the `Solve` changed the model; an `if` body always ran, a bound in
+  a `loop` applied to every element and a `while` was skipped; `i++1` did not wrap round;
+  names that differ in case were different symbols. All of these now follow the language,
+  and the reader also takes `and`/`or`/`not`, `ge`-style and `>=`-style relations, `for`,
+  `repeat`, multi-dimensional sets, `s(i)` domains, `(a,b).c` data, lags in equation
+  domains, `sameas`, `x.lo` read back, and `$eolCom`. Anything it cannot read exactly
+  raises `GamsParseError`, where text it did not know used to be skipped with a warning or
+  none. Of 57 models from the GAMS library it reads 42 (8 before, three of them wrongly).
+- **`to_gams` gives every symbol its own name.** GAMS ignores case and has one namespace,
+  so variables `x` and `X`, or one called `obj_var` or `sum`, made an invalid file. Clashes
+  are renamed, with a comment that names the original.
+- **`.l` starting values of a matrix variable read by `from_gams`** no longer stop the solve
+  with a `TypeError`.
+- **`prod()` of a matrix exports** to `.nl` and `.gms`; it was refused as a matrix norm.
+- **`MOLBuilder` is second order in the grid with Neumann boundaries.** The boundary value
+  came from a two-point difference, so the error halved, instead of quartering, per
+  refinement (0.0323, 0.0174, 0.0090 on 9, 19 and 39 points of a heat equation).
+- **`estimate_parameters` refuses an array-valued response up front**, as
+  `method="trf"` did, instead of failing inside the solver.
+- **No certificate at a point where the model is undefined.** An outer `maximum`,
+  `minimum`, `sign` or `** 0` hid the NaN of the function inside it, and `xlogx` returns a
+  number below 0, so `min x` subject to `max(acos(x), 0.3) <= 100` on `[-3, 3]` certified
+  -3 instead of -1. The feasibility check now tests each such argument against its domain,
+  the solve treats those domains as constraints, and a point outside one is withheld. The
+  bound tightening that already read the domains of `log` and `sqrt` also reads those of
+  `asin`, `acos`, `acosh`, `atanh`, `xlogx` and `centropy`.
+- **An embedded tree ensemble no longer claims a leaf no input reaches.** With a split
+  threshold on the edge of the input box, the far leaf was infeasible by only `split_eps`,
+  within the slack a large bound is allowed: a tree whose reachable value is 1 certified
+  999.9. Such a leaf is now fixed off, and the band around a split of a continuous feature
+  grows with the threshold.
+- **Pyomo duals have the right sign, and are no longer missing.** The `dual` and `rc`
+  Suffixes held discopt's own multipliers. They now follow Pyomo's convention (the change
+  of the objective per unit of the bound, in the model's sense), as its HiGHS plugin does:
+  the sign flips for `<=` and `==` rows of a minimize, and for `>=` rows and reduced costs
+  of a maximize. An LP, and any model with a two-sided row, loaded no row duals at all.
+- **numpy's own functions work on `A @ x` through `discopt.np`.** `cumsum`, `ravel`,
+  `outer`, `size`, `zeros_like` and the rest read such an expression as one scalar and
+  silently built another model.
+- **Dantzig-Wolfe pricing counts the capacity a setup variable uses.** A knapsack block
+  whose setup was named only by its `x <= y` rows was priced without the setup's own
+  weight, so a solve ended uncertified with a poor point or none.
+- **Dantzig-Wolfe keeps its bound with unbounded variables.** Rounding of the duals could
+  leave a reduced cost of `-1e-16` along an unbounded direction and discard the bound.
+- **`discopt.np` products and reductions match numpy on matrices.** `vdot` and `inner`
+  were `a @ b`, `dot` was wrong on 3-D operands, and `mean`, `max`, `min`, `dot` and
+  `linalg.norm` treated any expression built over `A @ x` as a scalar. A model written
+  with one of them was silently a different model, and its wrong optimum was certified.
+- **`solve_benders` and `solve_lagrangian` accept array-valued linear rows** such as
+  `A @ x + B @ y >= b`, which were refused as nonlinear.
+- **Tree predictors keep every value of an integer input.** An integer equal to a split
+  threshold was infeasible, so an optimum there was missed. Splits over integer features
+  are now separated exactly (`integer_features`, set by `add_predictor`); continuous
+  features keep the `split_eps` band.
+- **`Model.if_else` works with `gdp_method="loa"`, `"gloa"` and `"ric"`**, which raised
+  `ValueError`.
+- **`complementarity(..., method="sos1")` reports `infeasible`** when an operand is
+  negative over its whole range, instead of raising `lb > ub`.
+- **Pyomo's `solve(load_solutions=False)` results load** with `model.solutions.load_from`,
+  duals and reduced costs included; it raised `AttributeError: _cuid`.
+- **A MILP search that ends without a proof reports `unknown`**, not `time_limit` when no
+  limit was reached.
+- **A convex QP whose rows pin the optimum onto a variable bound is certified.**
+- **Decompositions no longer drop rows added in bulk (#2793).** `solve_benders` ignored rows
+  from `add_linear_constraints()`, `from_mps()` and `from_lp()`, and certified 2.0 on a model
+  whose optimum is 11.0. Benders, Lagrangian and Dantzig-Wolfe now read the rows; Generalized
+  Benders refuses such a model and the advisor proposes no decomposition for it.
+- **`solve_lagrangian` finds the coupling rows of a model written as one array constraint.**
+  With no coupling marked it raised "no coupling constraints"; it now looks row by row.
+- **`weighted_tchebycheff` finishes when objective terms cancel at one weight**, instead of
+  ending the sweep with `ParameterCancellationError`.
+- **The Rust MILP presolve no longer fixes away an optimum on badly scaled rows (#2793).**
+  Its dominated-column rule ignored a row whose coefficient for the moved variable was about
+  1e-9 of the row's largest, so it took the move to be unlimited. A 3-binary model with
+  optimum 0 was certified at 1.
+- **An optimum with an integer far from zero is certified again.** With an integer near
+  50000 and decimal coefficients, a row that holds in doubles missed by `2.5e-12` once the
+  solver shifted the variable to the origin, and the correct optimum came back as `feasible`
+  or without a point. A shifted row that narrowly misses is now judged on the row as
+  declared, including `add_linear_constraints` blocks.
+- **`gdp_method="hull"` no longer raises `TypeError`** on a fractional power whose base is
+  negative at the origin, such as `(3*x - 1.7)**0.5`.
+- **`gdp_method="loa"`, `"gloa"` and `"ric"` accept an array element as an indicator**
+  (`m.if_then(b[1], ...)`); they raised `AttributeError`, as did `repr` of one.
+- **Disjunctions accept every bounded elementwise function.** `tanh`, `atan`, `log10`,
+  `sigmoid`, `cosh`, `x**-2`, `2.0**x`, `max`, `min` and others were refused with "its
+  interval enclosure is unbounded".
+- **`solver="sgo"` returns values in the declared shape** (a scalar came back as `(1,)`) and
+  holds its incumbents to the model's own feasibility check, so a row with small terms no
+  longer ends in `error`.
+- **A certificate no longer survives a feasible point that refutes it.** When a verified
+  point crossed the proved bound, or the result said `infeasible`, the contradiction was
+  logged and the certificate kept. The certificate and bound are now withdrawn and the
+  point is reported uncertified (`solver_stats["certificate/refuted_by_point"]`, or
+  `unresolved_by_point` when the two cannot be told apart). A point that contradicts the
+  proof only through the row tolerance still leaves it alone.
+- **A convex certificate no longer rests on a slope that is only rounding noise.** On
+  `sqrt((70*x)**2 + (168*x)**2) <= 182*x`, true with equality for every `x >= 0`, the row's
+  computed slope is `3e-14` and the multiplier `2e13`; their product passed for a
+  stationary point and `max 0.5*x` on `[0, 5]` certified 2.11 instead of 2.5. The bound now
+  pays for the cancellation between a row's terms, and drops such a multiplier.
+- **`solve_gbd` no longer certifies infeasible models.** It took the recourse NLP's
+  `optimal` status as proof of feasibility, and a bound far above the incumbent as a closed
+  gap. The point is now checked on the declared rows, and the gap test is two-sided in
+  `solve_gbd`, `solve_benders` and `solve_lagrangian`.
+- **An infeasible NLP-BB incumbent is withheld instead of raising.** `Model.solve` could
+  raise `RuntimeError: NLP-BB returned an infeasible point` on small models with a square
+  root at its kink. It now logs the refusal and returns an uncertified result.
+- **`nlp_bb=True` no longer fails in root cuts** with `adding a nonzero scalar to a sparse
+  array` when every constraint slope is 0 at both sample points.
+- **`EllipsoidalUncertaintySet` uses the covariance it is given.** It added `1e-14` to the
+  diagonal, which could move the robust optimum when the counterpart has no interior.
+- **Dividing by a constant that underflows to 0** no longer raises `ZeroDivisionError` in
+  the problem classifier.
 - **The convex kernel no longer certifies a wrong optimum on rows with large cancelling
   terms.** #2797 fixed this for the other routes. The kernel (reached with
   `DISCOPT_CONVEX_MINLP_ROUTE=0`) still rewrote its cuts from slacks to variables in plain
@@ -24,7 +228,10 @@ The release procedure that produces these entries is documented in
   cuts and objective floor in plain doubles, so terms that cancel in the Lagrangian could
   lift the reported `bound` above the optimum. The cuts are now formed in exact arithmetic
   and lowered by the evaluator's error, and the bound is withheld when that error has no
-  finite limit.
+  finite limit. A variable declared without a bound now uses the one the constraints
+  imply, here and in the rounding slack of outer-approximation tangents, which was charged
+  over a unit distance. GBD also uses it in its master, so some models with an unbounded
+  first stage now solve where they stopped without a bound.
 - **Large cancelling terms no longer certify a wrong optimum (#2788).** On a row whose
   1e8-sized terms cancel to about 3, rounding was enough to force a free binary to 0, and
   the solve certified 1 where the maximum is 2. Outer approximation now keeps every
@@ -57,6 +264,14 @@ The release procedure that produces these entries is documented in
   row past its feasible point and certify `infeasible`. Folded numbers are now exact and
   rounded once; if that rounding moves a row or a multiplied term by more than 1e-8,
   the model is solved without recentring.
+- **The LP dive finds the gastrans points without `highspy` (#2796).** On the Rust engine
+  a node whose envelopes have more or fewer rows than its parent's lost the parent's basis
+  and was solved cold, some to the 2 s node cap. The basis is now carried over row by row
+  and completed with logicals, and a singular one is completed too. On either engine the
+  dive also moves to its shallowest open node after 60 nodes instead of staying under a
+  wrong early decision. On the 23 gastrans instances at 30 s, two repetitions, discopt
+  without `highspy` certifies 29 of 46 (8 of 23 before, in one repetition) and has a point
+  on every instance where discopt with `highspy` has one.
 - **Native MILP presolve no longer cuts the optimum through an equation (#2756).** The
   earlier fix relaxed an inequality by the rounding of a doubleton substitution but left
   an equation exact. An equation is now relaxed too, once that rounding could move a
@@ -109,6 +324,14 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
+  with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
+  model with a constant objective it may run until 95% of the time limit instead of 85%
+  (`DISCOPT_LP_DIVE_FEASIBILITY_WINDOW=0` restores the old end). Setting up the native spatial
+  kernel is also faster, with the same result.
+- **Breaking for Pyomo users who read `dual` or `rc`: some signs change.** The Suffixes now
+  follow Pyomo's own convention. Values flip for `<=` and `==` rows of a minimize, and for
+  `>=` rows and reduced costs of a maximize. Remove any sign correction made for discopt.
 - **`pounce-solver>=0.24` (core dependency and the `pounce` extra; was `>=0.23`).**
   POUNCE 0.24.0 fixes wrong verdicts on its LP and QP routes:
   - infeasible models were reported unbounded (pounce#1410) or optimal, when presolve

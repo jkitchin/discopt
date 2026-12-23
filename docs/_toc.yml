@@ -28,6 +28,7 @@ parts:
       - file: notebooks/tutorial_benders
       - file: notebooks/tutorial_gbd
       - file: notebooks/tutorial_lagrangian
+      - file: notebooks/dantzig_wolfe
       - file: notebooks/decomposition_advisor
       - file: notebooks/amp_global_minlp
       - file: notebooks/direct_global

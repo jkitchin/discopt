@@ -135,8 +135,7 @@ zl = z.l;
     assert m.solve().objective == pytest.approx(-1.0, abs=1e-7)
 
 
-def test_attribute_reference_elsewhere_is_refused():
-    with pytest.raises(GamsParseError, match=r"x\.l"):
-        parse_gams(FREE.replace("con.. x + 2*y =g= 3;", "con.. x + 2*y =g= x.l;"))
-    with pytest.raises(GamsParseError, match=r"x\.lo"):
-        parse_gams("Scalar s;\nVariable x;\nx.lo = 1;\ns = x.lo;\n" + FREE)
+def test_attribute_that_needs_solve_results_is_refused():
+    """A marginal has no value before a Solve; a bound is what was assigned to it."""
+    with pytest.raises(GamsParseError, match=r"x\.m"):
+        parse_gams(FREE.replace("con.. x + 2*y =g= 3;", "con.. x + 2*y =g= x.m;"))

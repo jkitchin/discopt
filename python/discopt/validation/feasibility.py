@@ -1128,6 +1128,14 @@ def _row_verdicts(
         feasible_distance_cap(grad_norms, scales, plain_norms),
     )
     failed[suspect] = viol[suspect] > allowed[suspect]
+    # A recentred row (``x = z + c``) shows its terms at the size of ``z``, but its
+    # data was rounded at the size of ``c``: ``y - 0.0001 k == 49999.9999`` holds in
+    # doubles at ``y = 50000, k = 1`` and misses by 2.5e-12 once ``y`` is shifted by
+    # 50000, over the 1e-12 floor. A near miss on such a row is therefore re-judged
+    # too, on the declared row it came from, as the declared model itself judges it.
+    shifted = failed[suspect]
+    if shifted.any():
+        shifted = shifted & _recentred_near_misses(evaluator, suspect, viol[suspect], plain_norms)
     # #2773: a row that passes ONLY because of the cancellation-noise term
     # (:data:`CANCELLATION_RTOL` times its term scale) is re-judged on its exact
     # residual, or a rigorous enclosure of it where the body holds a function call.
@@ -1140,7 +1148,7 @@ def _row_verdicts(
         ABS_TOL * np.maximum(anchor[suspect], scales),
         feasible_distance_cap(grad_norms, None, plain_norms),
     )
-    leaning = np.nonzero(~failed[suspect] & (viol[suspect] > noise_free))[0]
+    leaning = np.nonzero(shifted | (~failed[suspect] & (viol[suspect] > noise_free)))[0]
     if leaning.size:
         rows = suspect[leaning]
         _rejudge_exactly(
@@ -1156,6 +1164,55 @@ def _row_verdicts(
             allowed,
         )
     return _RowVerdicts(failed, viol, allowed, scaled=True)
+
+
+def _recentred_reach(evaluator, rows: np.ndarray) -> np.ndarray:
+    """``max |c|`` of the shift behind each of ``rows`` (sorted), 0 where the row is
+    not a rewrite of a declared one (:class:`~discopt.validation.exact.RowSource`)."""
+    from discopt.validation.exact import _resolve
+
+    out = np.zeros(rows.size, dtype=np.float64)
+    known: dict[int, float] = {}  # the rows of one model share one shift array
+    for start, stop, con in evaluator.constraint_row_map():
+        at, end = np.searchsorted(rows, (start, stop))
+        if at == end:
+            continue
+        shift = _resolve(None, con)[2]
+        if shift is None:
+            continue
+        if id(shift) not in known:
+            known[id(shift)] = float(np.max(np.abs(shift), initial=0.0))
+        out[at:end] = known[id(shift)]
+    return out
+
+
+def _recentred_near_misses(evaluator, rows: np.ndarray, viol, plain_norms) -> np.ndarray:
+    """Which of ``rows`` (sorted) are recentred and miss by so little that rounding at
+    the size of their shift could be the cause: worth the exact judgement."""
+    reach = _recentred_reach(evaluator, rows)
+    with np.errstate(invalid="ignore", over="ignore"):
+        scale = np.maximum(1.0, np.asarray(plain_norms, dtype=np.float64) * reach)
+        near = (reach > 0.0) & (np.asarray(viol) <= CANCELLATION_RTOL * scale)
+    return np.asarray(near, dtype=bool)
+
+
+def recentred_rows_hold(evaluator, x_flat, rows, viol, plain_norms) -> bool:
+    """Do ``rows``, which a float gate refused at ``x_flat``, hold on the declared model?
+
+    For the gates that compare a row's violation with :func:`feasible_distance_cap`
+    themselves. ``False`` unless every row is a recentred near miss
+    (:func:`_recentred_near_misses`) that this module's own verdict accepts, so a gate
+    may take ``True`` as :func:`verify_point`'s answer for these rows. ``viol`` and
+    ``plain_norms`` are per entry of ``rows`` (sorted).
+    """
+    rows = np.asarray(rows, dtype=np.intp)
+    model = getattr(evaluator, "_model", None)
+    if model is None or not hasattr(evaluator, "constraint_row_map"):
+        return False
+    if not np.all(_recentred_near_misses(evaluator, rows, viol, plain_norms)):
+        return False
+    verdict = _row_verdicts(model, np.asarray(x_flat, dtype=np.float64), evaluator)
+    return verdict.error is None and not np.any(verdict.failed[rows])
 
 
 def _rejudge_exactly(
@@ -1196,14 +1253,16 @@ def _rejudge_exactly(
         if enclosure is None:
             continue
         low, high = enclosure
-        tol = Fraction(float(tol_k) + SMALL_ROW_ABS_FLOOR)
-        if not low - tol <= Fraction(float(g_k)) <= high + tol:
-            continue
         rhs = float(getattr(con, "rhs", 0.0) or 0.0)
         if not math.isfinite(rhs):
             continue
         rounding = rounding_bound(src[0], src[1], rhs, x_pt, x_pt, r - start, src[2])
         if rounding is None:
+            continue
+        tol = Fraction(float(tol_k) + SMALL_ROW_ABS_FLOOR)
+        if src[2] is not None:
+            tol += rounding  # the twin's folded constants were rounded at that scale
+        if not low - tol <= Fraction(float(g_k)) <= high + tol:
             continue
         low -= Fraction(rhs)
         high -= Fraction(rhs)
@@ -1509,6 +1568,9 @@ class DeclaredLogic:
                 e[2] is not c for e, c in zip(entries, self._leaves)
             ):
                 raise RuntimeError("declared-logic row map does not follow its constraints")
+            from discopt.validation.domains import DomainCheck
+
+            self._domain = DomainCheck(sub, [c.body for c in self._leaves], by_root=True)
 
     def __bool__(self) -> bool:
         return bool(self._nodes)
@@ -1629,6 +1691,9 @@ class DeclaredLogic:
         for k, (start, stop, _con) in enumerate(self._evaluator.constraint_row_map()):
             if stop > start:
                 out[k] = float(np.max(ratio[start:stop]))
+        # The same for a leaf whose NaN an outer max/min/sign hides.
+        for guard in self._domain.violated(x, ABS_TOL):
+            out[guard.root] = np.inf
         return out
 
     def _score(self, node, scores, x) -> float:
@@ -1742,7 +1807,9 @@ def verify_point(
     certificate: this returns ``ok=True`` ONLY when the evaluator successfully
     evaluated every constraint row and every residual, bound and integrality
     condition is within tolerance. Any evaluator failure, shape mismatch or
-    non-finite value yields ``ok=False`` — never an optimistic pass.
+    non-finite value yields ``ok=False`` — never an optimistic pass. So does a point
+    outside the domain of a function in a row or the objective, even where an outer
+    ``maximum`` or ``sign`` hides the NaN (:mod:`~discopt.validation.domains`).
 
     ``evaluator`` (#1561) supplies the rows instead of compiling them from
     ``model`` now. ``Model.solve`` passes the evaluator it snapshotted BEFORE the
@@ -1807,6 +1874,13 @@ def verify_point(
         res = check_constraints(model, x_flat, evaluator=evaluator, layout=layout)
         if not res.ok:
             return res
+        from discopt.validation.domains import domain_check
+
+        outside = domain_check(model, evaluator).violated(x_flat, ABS_TOL)
+        if outside:
+            return VerifyResult(
+                False, None, f"the argument of {outside[0].what} is outside its domain"
+            )
         if logic is None and has_declared_logic(model):
             if variables is not None:
                 raise ValueError(

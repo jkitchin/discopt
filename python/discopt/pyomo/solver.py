@@ -237,8 +237,6 @@ class DiscoptSolver(OptSolver):
     def _build_results(
         self, model, discopt_model, result, cols, rows, eliminated, *, load_solutions
     ) -> SolverResults:
-        from pyomo.opt import SolutionStatus
-
         results = SolverResults()
         results.solver.name = "discopt"
         results.solver.wallclock_time = getattr(result, "wall_time", None)
@@ -276,7 +274,9 @@ class DiscoptSolver(OptSolver):
                 self._backsub_eliminated(eliminated)
                 _mapping.load_duals(model, discopt_model, result, cols, rows)
             else:
-                self._attach_solution(results, cols, flat, result, SolutionStatus)
+                self._attach_solution(
+                    results, model, discopt_model, cols, rows, eliminated, flat, result
+                )
         return results
 
     # -- Helpers ---------------------------------------------------------------
@@ -349,13 +349,46 @@ class DiscoptSolver(OptSolver):
                 continue
 
     @staticmethod
-    def _attach_solution(results, cols, flat, result, SolutionStatus) -> None:
+    def _attach_solution(
+        results, model, discopt_model, cols, rows, eliminated, flat, result
+    ) -> None:
+        """Store the point on *results* so ``model.solutions.load_from(results)`` loads
+        what ``load_solutions=True`` would have.
+
+        Entries are keyed by component name, which is what ``load_from`` resolves
+        when the results carry no symbol map. It reads ``_cuid`` to know that (names,
+        not ComponentUIDs) and refuses a name the model does not have, so the
+        objective goes under its own name.
+        """
+        from pyomo.core.base.objective import Objective
+        from pyomo.opt import SolutionStatus
+
         soln = results.solution.add()
+        soln._cuid = False
         soln.status = SolutionStatus.feasible
         if result.objective is not None:
-            soln.objective["__default_objective__"] = {"Value": result.objective}
-        for vdata, val in zip(cols, flat):
-            soln.variable[vdata.name] = {"Value": float(val)}
+            for obj in model.component_data_objects(Objective, active=True):
+                soln.objective[obj.name] = {"Value": result.objective}
+                break
+        for vdata, val in zip(cols, _mapping.loadable_values(cols, flat)):
+            soln.variable[vdata.name] = {"Value": val}
+        if eliminated:
+            # Normally empty (the writer runs with presolve off). Their values follow
+            # from the columns', so evaluate at the point and put the model back.
+            held = [v for v, _ in eliminated] + list(cols)
+            before = [(v, v.value, v.stale) for v in held]
+            _mapping.load_solution(cols, flat)
+            DiscoptSolver._backsub_eliminated(eliminated)
+            for v, _ in eliminated:
+                soln.variable[v.name] = {"Value": v.value}
+            for v, val, stale in before:
+                v.set_value(val, skip_validation=True)
+                v.stale = stale
+        duals, rcs = _mapping.dual_values(model, discopt_model, result, cols, rows)
+        for cdata, mu in duals:
+            soln.constraint[cdata.name] = {"Dual": mu}
+        for vdata, rc in rcs:
+            soln.variable[vdata.name]["Rc"] = rc
 
     @staticmethod
     def _violated_constant_constraints(model) -> list[str]:

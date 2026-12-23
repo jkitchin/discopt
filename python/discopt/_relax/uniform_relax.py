@@ -1115,7 +1115,7 @@ class _Builder:
         abort_deadline: Optional[float] = None,
         keep_tangent_shape: bool = False,
         logspace_box: "Optional[tuple[Any, Any]]" = None,
-        record_lift_cols: bool = False,
+        record_lift_cols: "bool | frozenset[int]" = False,
         keep_pole_shape: bool = False,
         keep_curv_shape: bool = False,
         keep_blf_hold: bool = False,
@@ -1137,7 +1137,8 @@ class _Builder:
         self.pole_hold_row = -1
         # #2421: record the columns of every node ``_try_convex_lift`` would lift
         # (see ``UniformRelaxation.lift_certified_cols``).
-        self.record_lift_cols = bool(record_lift_cols)
+        # ``True`` asks of every one-aux node, a set of columns only of those.
+        self.record_lift_cols = record_lift_cols
         self.lift_certified_cols: set[int] = set()
         # #2421: ``w -> forms`` for a lift-certified Euclidean norm (``_norm_forms``).
         self.norm_specs: dict[int, list] = {}
@@ -2142,7 +2143,7 @@ class _Builder:
         out = None if self.skip_convex_lift else self._try_convex_lift(node)
         # #2421: under ``skip_convex_lift`` the producer still asks which nodes the
         # cold build WOULD lift (an exact OA lift the native kernel does not have).
-        ask_lift = out is None and self.record_lift_cols and self.skip_convex_lift
+        ask_lift = out is None and self.record_lift_cols is not False and self.skip_convex_lift
         if out is None:
             out = self._rep_impl(node)
         # The certificate (a DCP walk, then an interval Hessian) only matters for a
@@ -2154,7 +2155,9 @@ class _Builder:
             # The node is one atom's aux (``sqrt(sum of squares)``); a sum the cold
             # build lifts is relaxed term by term here, by its own terms.
             ((j, cj),) = out.coeffs.items()
-            if cj == 1.0 and self._lift_certificate(node) is not None:
+            asked = self.record_lift_cols
+            wanted = asked is True or (isinstance(asked, frozenset) and int(j) in asked)
+            if cj == 1.0 and wanted and self._lift_certificate(node) is not None:
                 self.lift_certified_cols.add(int(j))
                 forms = self._norm_forms(node)
                 if forms is not None:
@@ -5926,7 +5929,7 @@ def build_uniform_relaxation(
     keep_row_shape: bool = False,
     keep_tangent_shape: bool = False,
     logspace_box: "Optional[tuple[Any, Any]]" = None,
-    record_lift_cols: bool = False,
+    record_lift_cols: "bool | frozenset[int]" = False,
     keep_pole_shape: bool = False,
     keep_curv_shape: bool = False,
     keep_blf_hold: bool = False,
@@ -6004,10 +6007,11 @@ def build_uniform_relaxation(
         every factor strictly positive and of finite positive width. The native
         kernel producer passes its real box to its probe build too, so the band
         is in both builds or in neither. ``None`` (default) is the legacy rule.
-    record_lift_cols : bool, default False
+    record_lift_cols : bool or frozenset of int, default False
         #2421: with ``skip_convex_lift``, record in ``lift_certified_cols`` the
         columns of every node the default build would lift (``_lift_certificate``).
-        The LP is unchanged.
+        A set of columns asks for the certificate of those alone, with the same answer
+        for them. The LP is unchanged.
 
     Returns
     -------

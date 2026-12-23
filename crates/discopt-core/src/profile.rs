@@ -203,6 +203,11 @@ timed_phases!(
     DualBtran,
     // `DISCOPT_LP_DUAL_DSE_EXACT_START`: the initial exact DSE weights (m BTRANs).
     DualDseExactWeights,
+    // The dual loop's steepest-edge weight update (its FTRAN of rho and the weights), and
+    // the work after the last pivot: exact basic values and reduced costs, the clean-up on
+    // the true costs, the exported duals. Both were inside `DualPivotLoop` alone.
+    DualDseUpdate,
+    DualFinish,
     DualPrice,
     DualRatio,
     // #2225: the exact open-column Farkas check (`farkas_exact::farkas_exact_open`).
@@ -281,6 +286,9 @@ counters!(
     // #2674: HiGHS's first-root separation cap (`DISCOPT_MILP_ROOT_SEPA_CAP`) lowered
     // the root loop's round budget below the caller's `cut_rounds`.
     RootSepaCapApplied,
+    // #2795: the adaptive cap stopped the root loop past HiGHS's cap, its rounds having
+    // become dearer than the ones before it.
+    RootSepaExtraStop,
     // #2722: the cap applied on the root of a search re-deciding a reduced problem's
     // `Infeasible` verdict (`DISCOPT_MILP_REDECIDE_SEPA_CAP`).
     RootSepaCapReDecide,
@@ -923,6 +931,8 @@ counters!(
     HeurEffortRefused,
     // Leaving rows tolerated at the noise level (DISCOPT_LP_DUAL_NOISE_ROWS).
     DualNoiseRowTolerated,
+    // Runs of noise rows after which the rest were left out together (`noise_row_run`).
+    DualNoiseRowsLeftOut,
     // Objective lattices that needed the interval (inequality) rule.
     ObjLatticeInterval,
     // DISCOPT_LP_SUBTOL_LADDER: extra rungs tried / vertex certified by them.
@@ -1338,6 +1348,9 @@ counters!(
     MilpOrbitopes,
     MilpOrbitopeColumns,
     MilpOrbitopeFixings,
+    // Orbitopes whose column indices do not ascend: only `DISCOPT_MILP_ORBITOPE_ANY_ORDER`
+    // finds them (#2795).
+    MilpOrbitopesReordered,
     MilpSymDynGenerators,
     MilpSymDynFixings,
     MilpSymDynNodes,
@@ -1429,6 +1442,9 @@ counters!(
     // "the basis is singular" from "the basis is dual-infeasible".
     DualPrepRejectShape,
     DualPrepRejectSingular,
+    // #2796: a warm start the LP dive's solver completed to a basis with logicals (its columns
+    // were dependent, or not one per row).
+    WarmBasisCompletions,
     DualPrepRejectDualInf,
     // #1510: a nonbasic column parked at an INFINITE bound (no vertex value).
     DualPrepRejectInfBound,

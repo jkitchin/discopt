@@ -784,6 +784,8 @@ def recentre(
 
 
 def _build(model: Model, plan: dict[int, np.ndarray]) -> Recentring:
+    from discopt.modeling._piecewise import PIN_GUARD_PREFIXES
+
     obj = model._objective
     if obj is None:
         raise RecentreUnsupported("model has no objective")
@@ -798,7 +800,12 @@ def _build(model: Model, plan: dict[int, np.ndarray]) -> Recentring:
         if type(con) is not Constraint:
             raise RecentreUnsupported(f"a {type(con).__name__} row")
     for attr in _REFUSED_FIELDS:
-        if getattr(model, attr, None):
+        held = getattr(model, attr, None)
+        if held and attr == "_piecewise_domains":
+            # Records that only pin the Parameter values / box a transformation read
+            # change no feasible set, and ``validate()`` checked them on ``model``.
+            held = [r for r in held if not r[-1].startswith(PIN_GUARD_PREFIXES)]
+        if held:
             raise RecentreUnsupported(f"model carries {attr}")
 
     new = Model(f"{model.name}")
@@ -830,7 +837,7 @@ def _build(model: Model, plan: dict[int, np.ndarray]) -> Recentring:
         new._parameters.append(p)
         new._names.add(p.name)
 
-    from discopt.validation.exact import RowSource
+    from discopt.validation.exact import BuilderRowSources, RowSource
 
     flat_shift = np.concatenate(
         [
@@ -871,6 +878,10 @@ def _build(model: Model, plan: dict[int, np.ndarray]) -> Recentring:
         c_cols, x_new = mapped[id(x)]
         b_new = b if c_cols is None else _translate_rows(A, b, c_cols, f"builder block {name!r}")
         new.add_linear_constraints(A, x_new, sense, b_new, name=name)
+    if new._builder_linear_blocks:
+        new._builder_row_sources = BuilderRowSources(  # type: ignore[attr-defined]
+            model, flat_shift, new._builder_linear_blocks
+        )
     if placeholder:
         _translate_builder_objective(model, var_map, shifts_by_id, new)
     else:

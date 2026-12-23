@@ -112,6 +112,11 @@ class Transformation:
     fixed_options : mapping
         Options this entry always passes (``"gdp.hull"`` is ``"gdp"`` with
         ``method="hull"``). Passing one of them again is refused.
+    reads_box : bool
+        ``True`` when the output keeps numbers computed from the variable bounds
+        (big-Ms, auxiliary bounds). ``apply_to``/``create_using`` then record the
+        box, and solving the result after a bound was widened is refused.
+        :meth:`apply` records nothing: the solver transforms again on every solve.
     """
 
     name: str
@@ -120,6 +125,7 @@ class Transformation:
     summary: str
     exact: bool = True
     fixed_options: Mapping[str, Any] = field(default_factory=dict)
+    reads_box: bool = False
 
     @property
     def function(self) -> Callable[..., Any]:
@@ -174,7 +180,10 @@ class Transformation:
 
     def apply_to(self, model: Model, **options: Any) -> Model:
         """Transform ``model`` in place and return it."""
+        from discopt.modeling._piecewise import record_variable_box, variable_box
+
         before = model_fingerprint(model)
+        box = variable_box(model._variables) if self.reads_box else {}
         if self.style == "in_place":
             self.apply(model, **options)
         else:
@@ -183,6 +192,8 @@ class Transformation:
                 _adopt(model, result)
         if model_fingerprint(model) != before:
             _invalidate_source_records(model)
+            if self.reads_box:
+                record_variable_box(model, box)
         return model
 
     def create_using(self, model: Model, **options: Any) -> Model:
@@ -610,6 +621,7 @@ def register(
     summary: str,
     exact: bool = True,
     fixed_options: Optional[Mapping[str, Any]] = None,
+    reads_box: bool = False,
 ) -> Transformation:
     """Register a transformation under ``name``; a duplicate name is refused."""
     if style not in ("functional", "in_place"):
@@ -623,6 +635,7 @@ def register(
         summary=summary,
         exact=exact,
         fixed_options=dict(fixed_options or {}),
+        reads_box=reads_box,
     )
     _REGISTRY[name] = t
     return t
@@ -666,6 +679,7 @@ register(
     _GDP,
     style="functional",
     summary="Lower indicator/disjunctive/SOS/logical constraints (method=, default big-M)",
+    reads_box=True,
 )
 for _alias, _method in (
     ("gdp.bigm", "big-m"),
@@ -681,6 +695,7 @@ for _alias, _method in (
         style="functional",
         summary=f"GDP lowering with method={_method!r}",
         fixed_options={"method": _method},
+        reads_box=True,
     )
 register(
     "gdp.fix_disjuncts",
@@ -700,6 +715,7 @@ register(
     "discopt.gdp.cuttingplane:_cuttingplane_model",
     style="functional",
     summary="Big-M plus Sawaya-Grossmann hull-separation cuts, convex disjuncts only (#1775 G2.7)",
+    reads_box=True,
 )
 register(
     "gdp.partition_disjuncts",
@@ -713,6 +729,7 @@ register(
     "discopt.gdp.partition:between_steps",
     style="functional",
     summary="P-split followed by the hull lowering (#1775 G2.8)",
+    reads_box=True,
 )
 register(
     "gdp.basic_step",
@@ -725,6 +742,7 @@ register(
     "discopt.gdp.bilinear:_bilinear_in_place",
     style="in_place",
     summary="Binary-times-variable products as disjunctions (#1775 G2.9)",
+    reads_box=True,
 )
 register(
     "gdp.bound_pretransformation",
@@ -738,18 +756,21 @@ register(
     "discopt._relax.integer_product_reform:reformulate_integer_bilinear",
     style="functional",
     summary="Exactly linearize integer-factor bilinear products",
+    reads_box=True,
 )
 register(
     "integer.multilinear",
     "discopt._relax.integer_product_reform:reformulate_integer_multilinear",
     style="functional",
     summary="Exactly linearize integer-factor bilinear and multilinear products (#707)",
+    reads_box=True,
 )
 register(
     "binary.multilinear",
     "discopt._relax.binary_multilinear_reform:reformulate_binary_multilinear",
     style="functional",
     summary="Fortet/Glover-linearize binary multilinear monomials",
+    reads_box=True,
 )
 register(
     "discrete.finite_domain",
@@ -757,12 +778,14 @@ register(
     style="functional",
     summary="Tabulate nonlinear terms of unary-defined discrete columns as polynomials "
     "in their binaries (#2487)",
+    reads_box=True,
 )
 register(
     "nonsmooth.epigraph",
     "discopt._relax.nonsmooth_lift:lift_nonsmooth_atoms",
     style="functional",
     summary="Exactly lift monotone-position abs/max/min atoms to smooth epigraph rows (#1501)",
+    reads_box=True,
 )
 register(
     "core.relax_integrality",

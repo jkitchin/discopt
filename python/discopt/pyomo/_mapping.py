@@ -98,7 +98,13 @@ def solution_flat(discopt_model: Any, result: Any) -> np.ndarray:
 
 
 def load_solution(pyomo_vars: list, flat: np.ndarray) -> None:
-    """Load *flat* (``.nl`` column order) into *pyomo_vars* (same order).
+    """Load *flat* (``.nl`` column order) into *pyomo_vars* (same order)."""
+    for vdata, val in zip(pyomo_vars, loadable_values(pyomo_vars, flat)):
+        vdata.set_value(val, skip_validation=True)
+
+
+def loadable_values(pyomo_vars: list, flat: np.ndarray) -> list[float]:
+    """The value each of *pyomo_vars* takes from *flat* (``.nl`` column order).
 
     Integer/binary variables are rounded to defeat ~1e-5 integrality drift and
     clamped to their declared bounds so ``set_value`` validation cannot trip.
@@ -108,6 +114,7 @@ def load_solution(pyomo_vars: list, flat: np.ndarray) -> None:
             f"discopt/pyomo column-order mismatch: {len(flat)} solution values vs "
             f"{len(pyomo_vars)} .nl columns — refusing to load a misaligned solution"
         )
+    values: list[float] = []
     for vdata, raw in zip(pyomo_vars, flat):
         val = float(raw)
         if vdata.is_integer() or vdata.is_binary():
@@ -117,7 +124,8 @@ def load_solution(pyomo_vars: list, flat: np.ndarray) -> None:
             val = lb
         if ub is not None and val > ub:
             val = ub
-        vdata.set_value(val, skip_validation=True)
+        values.append(float(val))
+    return values
 
 
 def load_duals(
@@ -134,28 +142,50 @@ def load_duals(
     KKT/NLP path; ``constraint_duals`` / ``bound_duals_*`` are ``None`` otherwise).
 
     Both mappings are by **index/row order**, not by name: discopt and Pyomo name
-    variables/constraints differently. ``constraint_duals`` is keyed
-    ``c.name or f"c{idx}"`` in row order (``solver._unpack_constraint_duals``), so
-    we rebuild those keys in row order; ``bound_duals_*`` is keyed by discopt's
+    variables/constraints differently. ``constraint_duals`` is keyed by row name, or
+    ``c{idx}`` when unnamed (:func:`_row_keys`); ``bound_duals_*`` is keyed by discopt's
     variable name, aligned to ``pyomo_vars[i]`` by column index.
-    """
-    dual_suf = _importable_suffix(model, "dual")
-    if dual_suf is not None and result.constraint_duals is not None:
-        flat_duals: list[float] = []
-        ok = True
-        for idx, con in enumerate(discopt_model._constraints):
-            key = con.name if con.name else f"c{idx}"
-            mult = result.constraint_duals.get(key)
-            if mult is None:
-                ok = False
-                break
-            flat_duals.extend(np.asarray(mult, dtype=np.float64).ravel().tolist())
-        if ok and len(flat_duals) == len(pyomo_cons):
-            for cdata, mu in zip(pyomo_cons, flat_duals):
-                dual_suf[cdata] = float(mu)
 
-    rc_suf = _importable_suffix(model, "rc")
-    if rc_suf is not None and (
+    The values are converted to Pyomo's convention, which is also that of its HiGHS and
+    ipopt plugins: ``dual`` is the change of the objective per unit increase of the row's
+    active bound, and ``rc`` the same for a variable bound, both in the model's own
+    sense. discopt reports the multipliers of the *minimized* objective, ``>= 0`` for
+    either inequality sense and signed against ``lhs - rhs`` for an equality.
+    """
+    duals, rcs = dual_values(model, discopt_model, result, pyomo_vars, pyomo_cons)
+    dual_suf, rc_suf = _importable_suffix(model, "dual"), _importable_suffix(model, "rc")
+    for cdata, mu in duals:
+        dual_suf[cdata] = mu
+    for vdata, rc in rcs:
+        rc_suf[vdata] = rc
+
+
+def dual_values(
+    model: Any,
+    discopt_model: Any,
+    result: Any,
+    pyomo_vars: list,
+    pyomo_cons: list,
+) -> tuple[list[tuple[Any, float]], list[tuple[Any, float]]]:
+    """``([(constraint, dual)], [(variable, reduced cost)])`` for the Suffixes the
+    model imports; a list is empty when its Suffix or the multipliers are absent.
+    See :func:`load_duals` for the alignment rules."""
+    duals: list[tuple[Any, float]] = []
+    rcs: list[tuple[Any, float]] = []
+    flip = -1.0 if _maximizes(model) else 1.0
+    if _importable_suffix(model, "dual") is not None and result.constraint_duals:
+        mults = [result.constraint_duals.get(key) for key in _row_keys(discopt_model)]
+        # The ``.nl`` reader turns ``lb <= body <= ub`` into a ``>=`` and a ``<=`` row.
+        signs = [_row_signs(con) for con in pyomo_cons]
+        if len(mults) == sum(map(len, signs)) and all(
+            m is not None and np.size(m) == 1 for m in mults
+        ):
+            values = iter([float(np.asarray(m).reshape(())) for m in mults])
+            for cdata, row_signs in zip(pyomo_cons, signs):
+                mu = sum(sign * next(values) for sign in row_signs)
+                duals.append((cdata, flip * mu + 0.0))
+
+    if _importable_suffix(model, "rc") is not None and (
         result.bound_duals_lower is not None or result.bound_duals_upper is not None
     ):
         lower = result.bound_duals_lower or {}
@@ -165,7 +195,31 @@ def load_duals(
             lo = np.asarray(lower.get(dvar.name, 0.0), dtype=np.float64).ravel()
             hi = np.asarray(upper.get(dvar.name, 0.0), dtype=np.float64).ravel()
             if lo.size == 1 and hi.size == 1:
-                rc_suf[vdata] = float(lo[0]) - float(hi[0])
+                rcs.append((vdata, flip * (float(lo[0]) - float(hi[0])) + 0.0))
+    return duals, rcs
+
+
+def _row_keys(discopt_model: Any) -> list[str]:
+    """The ``SolveResult.constraint_duals`` key of every row, in ``.nl`` order. An
+    all-linear ``.nl`` keeps its rows in builder blocks, not in ``_constraints``."""
+    from discopt.export._common import iter_builder_linear_rows
+
+    keys = [row.name for row in iter_builder_linear_rows(discopt_model)]
+    return keys + [c.name or f"c{i}" for i, c in enumerate(discopt_model._constraints)]
+
+
+def _row_signs(cdata: Any) -> tuple[float, ...]:
+    """Sign that turns discopt's multiplier into Pyomo's, per ``.nl`` row of *cdata*."""
+    lb, ub = cdata.lb, cdata.ub
+    if cdata.equality or (lb is not None and lb == ub):
+        return (-1.0,)
+    return ((1.0,) if lb is not None else ()) + ((-1.0,) if ub is not None else ())
+
+
+def _maximizes(model: Any) -> bool:
+    from pyomo.core.base.objective import Objective
+
+    return any(obj.sense == -1 for obj in model.component_data_objects(Objective, active=True))
 
 
 def _importable_suffix(model: Any, name: str):

@@ -99,8 +99,8 @@ def bridge_cliques_status(cliques: list[list[int]], n: int, budget: int) -> tupl
         return set(), False
     est = len(nontrivial) * (n + sum(len(c) for c in nontrivial))
     if est > budget:
-        # Name only remedies that ship (#2299): the KaHyPar border detector (plan
-        # T4.1) is deferred. When it lands, add its extra here by its real name.
+        # Name only remedies that ship (#2299). The Dantzig-Wolfe route has its own
+        # detectors (dantzig_wolfe/detect.py), but this scan also serves routes without.
         logger.warning(
             "bridge-constraint scan skipped: estimated cost %d exceeds budget %d "
             "(%d constraints, %d vars); coupling constraints were not auto-detected. "

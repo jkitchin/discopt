@@ -14,6 +14,7 @@ same interface and drops in without touching analysis, scoring, or explanation.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -28,6 +29,17 @@ _SOUNDNESS_RANK: dict[Soundness, int] = {
     Soundness.UNKNOWN: 1,
     Soundness.HEURISTIC: 0,
 }
+
+
+def dantzig_wolfe_auto_enabled() -> bool:
+    """``DISCOPT_DW_AUTO``: may ``decomposition="auto"`` pick Dantzig-Wolfe? Default ON.
+
+    It is picked only for a candidate that is ``expected_to_pay`` (copies of one
+    knapsack). ``=0`` turns that off; the candidate is still listed, and
+    ``decomposition="dantzig_wolfe"`` always works.
+    """
+    return os.environ.get("DISCOPT_DW_AUTO", "1") != "0"
+
 
 # Candidates whose aggregate scores are within this band are treated as a tie and
 # broken by soundness (design §7: prefer the exact method when it is nearly as good).
@@ -70,6 +82,8 @@ class RuleBasedPolicy:
     Rules, in order:
 
     1. Discard vetoed candidates (score ``-inf``).
+       Dantzig-Wolfe is recommended when, and only when, its candidate is
+       ``expected_to_pay``: that rests on measurements, so it goes before the scores.
     2. The recommendation must *beat the no-decomposition baseline* (aggregate
        ``> 0``); otherwise recommend ``NONE``.
     3. Among candidates within a small score band of the best, prefer the one
@@ -96,11 +110,16 @@ class RuleBasedPolicy:
 
     def _pick(self, ordered: list[tuple[Candidate, ScoreVector]]) -> int:
         """Index of the recommended candidate in *ordered* (score-descending)."""
+        if dantzig_wolfe_auto_enabled():
+            for i, (c, sv) in enumerate(ordered):
+                if c.expected_to_pay and sv.aggregate != float("-inf"):
+                    return i
         # Non-baseline candidates that beat the monolith and are not vetoed.
         viable = [
             (i, c, sv)
             for i, (c, sv) in enumerate(ordered)
             if c.method is not MethodKind.NONE
+            and c.method is not MethodKind.DANTZIG_WOLFE
             and sv.aggregate > 0.0
             and sv.aggregate != float("-inf")
         ]
@@ -131,4 +150,5 @@ __all__ = [
     "Ranked",
     "RuleBasedPolicy",
     "SelectionContext",
+    "dantzig_wolfe_auto_enabled",
 ]

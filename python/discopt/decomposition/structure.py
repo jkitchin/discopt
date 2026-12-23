@@ -31,6 +31,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from discopt.decomposition._linear import bulk_row_id
 from discopt.decomposition.graph import kernels
 from discopt.decomposition.graph.base import _BRIDGE_SCAN_BUDGET
 from discopt.modeling.core import Model, VarType
@@ -56,7 +57,9 @@ class DecompositionStructure:
     complicating_vars : list[str]
         Variable names held in the Benders master (first-stage).
     coupling_constraints : list[int]
-        Indices (into ``model._constraints``) of the dualized coupling rows.
+        The dualized coupling rows: indices into ``model._constraints``, and for a
+        bulk row (``add_linear_constraints``, ``from_mps``) the negative number
+        :func:`~discopt.decomposition._linear.bulk_row_id`.
     is_separable : bool
         True iff there are ≥2 blocks once coupling constraints are removed.
     source : str
@@ -102,6 +105,23 @@ def _vars_in(expr, name_to_idx: dict[str, int]) -> list[int]:
     return [name_to_idx[nm] for nm in variable_names_in(expr) if nm in name_to_idx]
 
 
+def _bulk_cliques(model: Model, name_to_idx: dict[str, int]) -> list[list[int]]:
+    """:func:`_vars_in` for every bulk row, in builder order."""
+    from discopt.export._common import iter_builder_linear_matrices
+
+    if not getattr(model, "_builder_linear_blocks", None):
+        return []
+    # -1: a variable the caller leaves out (the master, in ``benders_view``).
+    idx = [name_to_idx.get(v.name, -1) for v in model._variables]
+    array_of_col = np.repeat(np.array(idx, dtype=np.int64), [int(v.size) for v in model._variables])
+    out: list[list[int]] = []
+    for M, _sense, _rhs, _names in iter_builder_linear_matrices(model, array_of_col.size):
+        arrays = array_of_col[M.indices]
+        for lo, hi in zip(M.indptr, M.indptr[1:]):
+            out.append([int(k) for k in np.unique(arrays[lo:hi]) if k >= 0])
+    return out
+
+
 def _components(
     n: int,
     cliques: list[list[int]],
@@ -126,6 +146,16 @@ def _annotated_coupling(model: Model) -> set[int]:
         cname = getattr(c, "name", None)
         if id(c) in keys or (cname is not None and cname in keys):
             out.add(i)
+    # A bulk block is marked by the ``name`` it was added with, or one row of it by
+    # ``f"{name}_{r}"``.
+    r = 0
+    for block in getattr(model, "_builder_linear_blocks", None) or ():
+        rows, name = int(block[0].shape[0]), block[4]
+        if name:
+            for k in range(rows):
+                if name in keys or f"{name}_{k}" in keys:
+                    out.add(bulk_row_id(r + k))
+        r += rows
     return out
 
 
@@ -185,6 +215,8 @@ def detect_decomposition(
         _vars_in(getattr(c, "body", None), name_to_idx) for c in model._constraints
     ]
 
+    bulk_cliques = _bulk_cliques(model, name_to_idx)
+
     # ── coupling constraints ──
     src_parts = []
     detection_truncated = False
@@ -196,14 +228,17 @@ def detect_decomposition(
         if coupling_set:
             src_parts.append("annotated")
         else:
-            coupling_set, detection_truncated = _detect_bridge_coupling(
-                model, constraint_cliques, n
+            found, detection_truncated = _detect_bridge_coupling(
+                model, constraint_cliques + bulk_cliques, n
             )
+            m = len(constraint_cliques)
+            coupling_set = {i if i < m else bulk_row_id(i - m) for i in found}
             if coupling_set:
                 src_parts.append("detected")
 
     # ── blocks from non-coupling constraints ──
     block_cliques = [clique for i, clique in enumerate(constraint_cliques) if i not in coupling_set]
+    block_cliques += [c for r, c in enumerate(bulk_cliques) if bulk_row_id(r) not in coupling_set]
     block_of, num_blocks = _components(n, block_cliques)
 
     blocks: list[list[str]] = [[] for _ in range(num_blocks)]
@@ -280,7 +315,10 @@ def benders_view(model: Model, structure: DecompositionStructure) -> Decompositi
         _vars_in(getattr(c, "body", None), sub_idx) if i not in coupling_set else []
         for i, c in enumerate(model._constraints)
     ]
-    block_of, num_blocks = _components(len(sub_names), [c for c in cliques if c])
+    bulk = [
+        c for r, c in enumerate(_bulk_cliques(model, sub_idx)) if bulk_row_id(r) not in coupling_set
+    ]
+    block_of, num_blocks = _components(len(sub_names), [c for c in cliques + bulk if c])
     blocks: list[list[str]] = [[] for _ in range(num_blocks)]
     for i, nm in enumerate(sub_names):
         blocks[block_of[i]].append(nm)

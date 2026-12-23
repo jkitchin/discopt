@@ -765,8 +765,9 @@ def weighted_tchebycheff(
 
     where ``z*`` is the ideal point (or user-supplied reference). The small
     positive ``rho`` restores strict Pareto-optimality of the returned
-    points. Unlike weighted sum, Tchebycheff is complete on **nonconvex**
-    fronts.
+    points, up to the solver's gap: a point dominated by less than that in
+    one objective can still be returned. Unlike weighted sum, Tchebycheff is
+    complete on **nonconvex** fronts.
 
     Supports ``total_time_limit`` (overall wall-clock budget; on expiry the
     sweep returns the partial front tagged ``"weighted_tchebycheff/truncated"``)
@@ -827,33 +828,9 @@ def weighted_tchebycheff(
         else:
             span = np.ones(k, dtype=np.float64)
 
-        # Weight parameters (so constraints can be built once).
-        w_params = []
-        for i in range(k):
-            name = _unique_name(model, f"_mo_tchw_{i}")
-            w_params.append(model.parameter(name, value=1.0 / k))
-
         # Auxiliary t variable.
         t_name = _unique_name(model, "_mo_tcht")
         t_var = model.continuous(t_name, lb=-t_ub, ub=t_ub)
-
-        # Pre-build g_i = signs_i * (f_i - ideal_i) / span_i (min-convention,
-        # scaled into [0, 1]-ish). Constraint: t >= w_i * g_i  i.e.
-        # w_i * g_i - t <= 0.
-        for i in range(k):
-            g_expr = signs[i] * (objectives[i] - float(ideal_arr[i])) / float(span[i])
-            _add_tracked(
-                model,
-                w_params[i] * g_expr - t_var <= 0,
-                f"_mo_tcheb_max_{i}",
-                tracked_cons,
-            )
-
-        # Scalarized objective: t + rho * sum_i w_i * g_i
-        scalarized = t_var
-        for i in range(k):
-            g_expr = signs[i] * (objectives[i] - float(ideal_arr[i])) / float(span[i])
-            scalarized = scalarized + float(rho) * (w_params[i] * g_expr)
 
         points: list[ParetoPoint] = []
         last_x: Optional[dict[str, np.ndarray]] = None
@@ -862,8 +839,22 @@ def weighted_tchebycheff(
             if budget.expired():
                 break
             w_normed = w / max(w.sum(), 1e-12)
+            # With g_i = signs_i * (f_i - ideal_i) / span_i (min-convention, scaled into
+            # [0, 1]-ish): rows t >= w_i * g_i, objective t + rho * sum_i w_i * g_i.
+            # The weights are numbers, rebuilt per step, not Parameters: objectives whose
+            # terms cancel at one weight are ordinary there, but with symbolic weights the
+            # exact-coefficient guard (#2090) refused the model and ended the sweep.
+            _remove_tracked(model, tracked_cons)
+            tracked_cons.clear()
+            scalarized = t_var
             for i in range(k):
-                w_params[i].value = np.asarray(float(w_normed[i]))
+                coef = float(w_normed[i] * signs[i] / span[i])
+                if coef == 0.0:
+                    _add_tracked(model, -t_var <= 0, f"_mo_tcheb_max_{i}", tracked_cons)
+                    continue
+                weighted = coef * (objectives[i] - float(ideal_arr[i]))
+                _add_tracked(model, weighted - t_var <= 0, f"_mo_tcheb_max_{i}", tracked_cons)
+                scalarized = scalarized + float(rho) * weighted
             model.minimize(scalarized)
 
             kwargs = dict(solve_kwargs)

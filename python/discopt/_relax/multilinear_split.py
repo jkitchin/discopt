@@ -215,7 +215,8 @@ def split_multilinear_products(
     new_model._parameters = list(model._parameters)
     new_model._rebuild_name_index()
     sp = _Splitter(new_model, lb, ub, offsets)
-    rebuilt: list = []
+    # The bulk rows live only in the source's builder; linear, they need no rewrite.
+    rebuilt: list = model._builder_linear_constraints()
     for c in model._constraints:
         if not isinstance(c, Constraint):
             rebuilt.append(c)

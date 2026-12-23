@@ -378,6 +378,37 @@ fn ftran_refined(
     Some(x)
 }
 
+/// The basis positions with an entry in each row, for [`btran_refined`]'s residual.
+pub(crate) struct BasisRows {
+    start: Vec<usize>,
+    pos: Vec<u32>,
+}
+
+impl BasisRows {
+    pub(crate) fn new(sp: &SparseCols, m: usize, basis: &[usize]) -> Self {
+        let mut start = vec![0usize; m + 2];
+        for &bv in basis {
+            for &i in sp.col(bv).0 {
+                start[i + 2] += 1;
+            }
+        }
+        for i in 2..m + 2 {
+            start[i] += start[i - 1];
+        }
+        let mut pos = vec![0u32; start[m + 1]];
+        for (k, &bv) in basis.iter().enumerate() {
+            for &i in sp.col(bv).0 {
+                pos[start[i + 1]] = k as u32;
+                start[i + 1] += 1;
+            }
+        }
+        BasisRows { start, pos }
+    }
+    fn row(&self, i: usize) -> &[u32] {
+        &self.pos[self.start[i]..self.start[i + 1]]
+    }
+}
+
 /// Solve `Bᵀ w = rhs` with iterative refinement (row of `B⁻¹` when `rhs = e_i`).
 /// The residual `rhs − Bᵀ w` is `rhs[k] − w·A[:, basis[k]]`, a sparse column dot
 /// per basis slot. O(nnz) per refinement round; mirrors [`ftran_refined`].
@@ -385,17 +416,32 @@ pub(crate) fn btran_refined(
     lu: &mut FeralLU,
     sp: &SparseCols,
     basis: &[usize],
+    rows: &BasisRows,
     rhs: &[f64],
-    _tol: f64,
 ) -> Option<Vec<f64>> {
     let mut w = rhs.to_vec();
     lu.btran(&mut w).ok()?;
+    let mut hit = vec![false; basis.len()];
+    let mut touched: Vec<usize> = Vec::new();
     for _ in 0..3 {
-        let mut r = rhs.to_vec();
-        for (k, &bv) in basis.iter().enumerate() {
-            r[k] -= sp.dot(bv, &w);
+        // `rhs - Bᵀw`. A column of `B` without an entry in a nonzero row of `w` has a zero
+        // product, and `w` is sparse for most rows of an inverse: only the others count.
+        let mut dw = rhs.to_vec();
+        for (i, _) in w.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+            for &k in rows.row(i) {
+                if !std::mem::replace(&mut hit[k as usize], true) {
+                    touched.push(k as usize);
+                }
+            }
         }
-        let mut dw = r;
+        for k in touched.drain(..) {
+            hit[k] = false;
+            dw[k] -= sp.dot(basis[k], &w);
+        }
+        // An exact row (the rule for +-1 matrices) needs no correction solve.
+        if dw.iter().all(|&d| d == 0.0) {
+            break;
+        }
         lu.btran(&mut dw).ok()?;
         let mut maxd = 0.0_f64;
         for (wi, dwi) in w.iter_mut().zip(&dw) {
@@ -668,6 +714,7 @@ fn gomory_rows(
         }
     };
 
+    let basis_rows = BasisRows::new(sp, m, &basis.basic_vars);
     let row_mag = row_magnitudes(sp, m, n, cl, cu, b, basis, &xb);
 
     for (i, &bi) in basis.basic_vars.iter().enumerate() {
@@ -686,7 +733,7 @@ fn gomory_rows(
         // Row i of B⁻¹: refined solve of Bᵀ w = e_i (one btran + refinement).
         let mut e_i = vec![0.0_f64; m];
         e_i[i] = 1.0;
-        let w = match btran_refined(&mut lu, sp, &basis.basic_vars, &e_i, tol) {
+        let w = match btran_refined(&mut lu, sp, &basis.basic_vars, &basis_rows, &e_i) {
             Some(w) => w,
             None => {
                 crate::profile::incr(crate::profile::Ctr::SepGomoryBtranFail);
@@ -1715,5 +1762,74 @@ mod tests {
             "the local separator never removed a globally feasible point: the check has no power"
         );
         eprintln!("global_cuts={global_cuts} points={points} local_invalid={local_invalid}");
+    }
+
+    /// The support-only residual of [`btran_refined`] is the dense one, bit for bit (#2795).
+    #[test]
+    fn btran_refined_sparse_residual_is_the_dense_one() {
+        let mut seed = 2795u64;
+        let mut next = move |k: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % k
+        };
+        let (mut rows_checked, mut residuals) = (0usize, 0usize);
+        for case in 0..60 {
+            let m = 5 + next(25) as usize;
+            let mut a = vec![0.0; m * m];
+            for i in 0..m {
+                a[i * m + i] = 13.0 + next(5) as f64 / 7.0;
+                for _ in 0..if case % 2 == 0 { 2 } else { 6 } {
+                    let j = next(m as u64) as usize;
+                    if j != i {
+                        a[i * m + j] = (next(9) as f64 - 4.0) / 7.0;
+                    }
+                }
+            }
+            let sp = SparseCols::from_dense(&a, m, m);
+            let basis: Vec<usize> = (0..m).rev().collect();
+            let columns: Vec<Vec<(usize, f64)>> = basis
+                .iter()
+                .map(|&j| {
+                    let (r, v) = sp.col(j);
+                    r.iter().copied().zip(v.iter().copied()).collect()
+                })
+                .collect();
+            let mut lu = FeralLU::new();
+            lu.factorize_sparse(m, &columns)
+                .expect("diagonally dominant enough");
+            let rows = BasisRows::new(&sp, m, &basis);
+            for r in 0..m {
+                let mut rhs = vec![0.0; m];
+                rhs[r] = 1.0;
+                let got = btran_refined(&mut lu, &sp, &basis, &rows, &rhs).unwrap();
+                // The refinement with every column's residual.
+                let mut want = rhs.clone();
+                lu.btran(&mut want).unwrap();
+                for _ in 0..3 {
+                    let mut dw = rhs.clone();
+                    for (k, &bv) in basis.iter().enumerate() {
+                        dw[k] -= sp.dot(bv, &want);
+                    }
+                    // Counted before the solve: HFactor zeroes entries below 1e-14.
+                    residuals += dw.iter().any(|&d| d != 0.0) as usize;
+                    lu.btran(&mut dw).unwrap();
+                    let maxd = dw.iter().fold(0.0f64, |x, d| x.max(d.abs()));
+                    for (w, d) in want.iter_mut().zip(&dw) {
+                        *w += d;
+                    }
+                    if maxd <= 1e-15 {
+                        break;
+                    }
+                }
+                assert_eq!(got, want, "case {case} row {r}");
+                rows_checked += 1;
+            }
+        }
+        assert!(
+            rows_checked > 500 && residuals > 100,
+            "{rows_checked} {residuals}"
+        );
     }
 }

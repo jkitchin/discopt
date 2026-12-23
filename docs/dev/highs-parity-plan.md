@@ -2423,7 +2423,7 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   difference is one run per arm and smaller than single-instance swings (`hole9` -30 s,
   `ythan` -22 s, `karun` +15 s, `ssa0432-003` +14 s): read it as parity, not a lead. No
   tolerance changed; the exact Farkas margin (#2142) is as it was. The changes, their
-  panels and what was falsified: performance-plan section 203. Still behind HiGHS: the
+  panels and what was falsified: performance-plan section 210. Still behind HiGHS: the
   anytime answers of three large incomplete instances (`dijle` 2,788 against 2,403
   elements, `neos-1461051` 378 against 355, `dives` 7,145 against 7,129).
 

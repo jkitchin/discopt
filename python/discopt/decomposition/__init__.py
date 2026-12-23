@@ -9,8 +9,11 @@ This package provides decomposition algorithms that exploit problem structure:
   when the model is nonlinear.
 - **Lagrangian relaxation** (:mod:`discopt.decomposition.lagrangian`) — dual
   bounds and primal recovery for problems with coupling constraints.
+- **Dantzig-Wolfe / branch-price-and-cut** (:mod:`discopt.decomposition.dantzig_wolfe`)
+  — an exact solver for block-angular mixed-integer models: the blocks are convexified
+  and priced (by dynamic programming, MILP, the global MINLP solver, or a user oracle).
 
-Both build on the shared structure layer (:mod:`discopt.decomposition.structure`),
+They build on the shared structure layer (:mod:`discopt.decomposition.structure`),
 which resolves user annotations (``model.first_stage(...)``,
 ``model.mark_coupling(...)``) and auto-detects block structure.
 """
@@ -49,6 +52,15 @@ from discopt.decomposition.benders import (
 )
 from discopt.decomposition.benders import (
     solve_gbd as solve_gbd,
+)
+from discopt.decomposition.dantzig_wolfe import (
+    DantzigWolfeConfig as DantzigWolfeConfig,
+)
+from discopt.decomposition.dantzig_wolfe import (
+    PricingOracle as PricingOracle,
+)
+from discopt.decomposition.dantzig_wolfe import (
+    solve_dantzig_wolfe as solve_dantzig_wolfe,
 )
 from discopt.decomposition.ir import (
     DecomposedModel as DecomposedModel,
@@ -102,6 +114,7 @@ from discopt.decomposition.structure import (
 __all__ = [
     "BendersConfig",
     "Candidate",
+    "DantzigWolfeConfig",
     "DecompositionAdvisor",
     "DecompositionStructure",
     "DecomposedModel",
@@ -109,6 +122,7 @@ __all__ = [
     "InstanceBasedPolicy",
     "LagrangianConfig",
     "MethodKind",
+    "PricingOracle",
     "RecordStore",
     "ScoreVector",
     "SchedulingGraph",
@@ -125,6 +139,7 @@ __all__ = [
     "record_outcome",
     "restricted_bounds",
     "solve_benders",
+    "solve_dantzig_wolfe",
     "solve_gbd",
     "solve_lagrangian",
 ]

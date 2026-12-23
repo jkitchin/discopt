@@ -22,6 +22,7 @@ mod mps_bindings;
 mod nl_bindings;
 mod persistent_lp;
 mod relax_bindings;
+mod routing_bindings;
 mod sat_bindings;
 mod spatial_bindings;
 mod tape_plan_bindings;
@@ -72,6 +73,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<bnb_bindings::PyTreeManager>()?;
     m.add_class::<milp_handle::PyMilpHandle>()?;
     m.add_class::<persistent_lp::PyPersistentLp>()?;
+    m.add_function(wrap_pyfunction!(routing_bindings::price_routes_py, m)?)?;
     m.add_class::<expr_bindings::PyModelRepr>()?;
     m.add_class::<expr_bindings::PySubstitutionChain>()?;
     m.add_class::<expr_bindings::PyModelBuilder>()?;

@@ -2086,11 +2086,13 @@ pub fn separate_tableau_cmir_csc(
         cands.truncate(max_tries);
     }
     // Score each candidate by its tableau-row weights.
+    let basis_rows = crate::lp::gomory::BasisRows::new(csc, m, &basis.basic_vars);
     let mut scored: Vec<(f64, Vec<(usize, f64)>)> = Vec::new();
     for &(i, f) in &cands {
         let mut e = vec![0.0; m];
         e[i] = 1.0;
-        let Some(w) = crate::lp::gomory::btran_refined(&mut lu, csc, &basis.basic_vars, &e, tol)
+        let Some(w) =
+            crate::lp::gomory::btran_refined(&mut lu, csc, &basis.basic_vars, &basis_rows, &e)
         else {
             continue;
         };

@@ -2049,7 +2049,10 @@ def _linearize_affine_expr_sparse(
                 raise ValueError(f"Non-affine product in univariate argument: {_node_summary(e)}")
             if e.op == "/":
                 if isinstance(e.right, Constant):
-                    visit(e.left, scale / scalar_value(e.right))
+                    den = scalar_value(e.right)
+                    if den == 0.0:
+                        raise ValueError(f"Division by zero: {_node_summary(e)}")
+                    visit(e.left, scale / den)
                     continue
                 raise ValueError(f"Non-affine division in univariate argument: {_node_summary(e)}")
             if e.op == "**":

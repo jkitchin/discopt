@@ -94,6 +94,10 @@ def no_kernel(monkeypatch):
 def _publish(monkeypatch, result):
     import discopt.solver as solver
 
+    # The finders would refute the stub's false bound before the guard under test runs.
+    for finder in ("HEUR_FIRST", "TRIVIAL_PRIMAL_EARLY"):
+        monkeypatch.setenv(f"DISCOPT_{finder}", "0")
+    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
     monkeypatch.setattr(solver, "solve_model", lambda model, **kw: result)
 
 

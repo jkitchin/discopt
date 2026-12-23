@@ -1791,9 +1791,38 @@ pub(crate) fn farkas_ray_certifies_cols_float(
     l: &[f64],
     u: &[f64],
 ) -> bool {
-    farkas_ray_certifies_raw(y, cols, n, m, b, l, u)
-        || (farkas_ray_cleanup_enabled()
-            && farkas_ray_certifies_cleaned(y, cols, n, m, b, l, u, FARKAS_RAY_NOISE_REL))
+    farkas_ray_certifies_support(y, None, &mut None, cols, n, m, b, l, u)
+}
+
+/// [`farkas_ray_certifies_cols_float`] for many rays of one LP.
+///
+/// One LP can have thousands of such rows, so the caller passes what does not change
+/// between them (#2795): `support`, the ascending nonzero rows of `y` and the ascending
+/// columns with an entry in one of them (any other row or column adds exactly 0 to every
+/// sum below; `None` = all of them), and `slack_ub`,
+/// the cache of [`slack_upper_bounds`] of this LP. Neither changes the answer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn farkas_ray_certifies_support(
+    y: &[f64],
+    support: Option<(&[usize], &[usize])>,
+    slack_ub: &mut Option<Vec<f64>>,
+    cols: &SparseCols,
+    n: usize,
+    m: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+) -> bool {
+    if farkas_ray_certifies_on(y, support, slack_ub, cols, n, m, b, l, u) {
+        return true;
+    }
+    let ok = farkas_ray_cleanup_enabled()
+        && farkas_ray_cleaned(y, FARKAS_RAY_NOISE_REL)
+            .is_some_and(|yc| farkas_ray_certifies_on(&yc, support, slack_ub, cols, n, m, b, l, u));
+    if ok {
+        crate::profile::incr(crate::profile::Ctr::FarkasCleanupRescue);
+    }
+    ok
 }
 
 /// `deadline` is the calling solve's: the exact rung refuses once it passes (#2676). The
@@ -1893,7 +1922,7 @@ pub(super) fn heur_skip_drive_out_enabled() -> bool {
 /// (#1355): `|y_i| ≤ τ·‖y‖∞`. The captured OA master certified all 10 of its
 /// cleanups at every τ in `{1e-12, 1e-10, 1e-8}` (5–9 entries zeroed each time),
 /// so the smallest is used.
-const FARKAS_RAY_NOISE_REL: f64 = 1e-12;
+pub(super) const FARKAS_RAY_NOISE_REL: f64 = 1e-12;
 
 /// Whether the #1355 Farkas-ray noise cleanup is enabled
 /// (`DISCOPT_FARKAS_RAY_CLEANUP`, read once). **Default ON** since the #1360
@@ -1945,9 +1974,20 @@ pub(super) fn farkas_ray_certifies_cleaned(
     u: &[f64],
     tau: f64,
 ) -> bool {
+    let ok = farkas_ray_cleaned(y, tau)
+        .is_some_and(|yc| farkas_ray_certifies_raw(&yc, cols, n, m, b, l, u));
+    if ok {
+        crate::profile::incr(crate::profile::Ctr::FarkasCleanupRescue);
+    }
+    ok
+}
+
+/// `y` with its entries at or below `tau * max|y|` zeroed; `None` when that changes
+/// nothing (an identical candidate, already rejected) or `y` has no finite scale.
+fn farkas_ray_cleaned(y: &[f64], tau: f64) -> Option<Vec<f64>> {
     let ymax = y.iter().fold(0.0f64, |a, v| a.max(v.abs()));
     if !(ymax > 0.0 && ymax.is_finite()) {
-        return false;
+        return None;
     }
     let cut = tau * ymax;
     let mut zeroed = 0usize;
@@ -1962,19 +2002,29 @@ pub(super) fn farkas_ray_certifies_cleaned(
             }
         })
         .collect();
-    if zeroed == 0 {
-        return false; // identical candidate: already rejected
-    }
-    let ok = farkas_ray_certifies_raw(&yc, cols, n, m, b, l, u);
-    if ok {
-        crate::profile::incr(crate::profile::Ctr::FarkasCleanupRescue);
-    }
-    ok
+    (zeroed > 0).then_some(yc)
 }
 
 /// The rigorous verifier behind [`farkas_ray_certifies_cols`] (no cleanup retry).
 pub(super) fn farkas_ray_certifies_raw(
     y: &[f64],
+    cols: &SparseCols,
+    n: usize,
+    m: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+) -> bool {
+    farkas_ray_certifies_on(y, None, &mut None, cols, n, m, b, l, u)
+}
+
+/// [`farkas_ray_certifies_raw`] over the rows and columns `support` (`None` = all), with the
+/// slack bounds cached in `slack_ub`; see [`farkas_ray_certifies_support`].
+#[allow(clippy::too_many_arguments)]
+fn farkas_ray_certifies_on(
+    y: &[f64],
+    support: Option<(&[usize], &[usize])>,
+    slack_ub: &mut Option<Vec<f64>>,
     cols: &SparseCols,
     n: usize,
     m: usize,
@@ -1988,25 +2038,27 @@ pub(super) fn farkas_ray_certifies_raw(
     // Superset-preserving upper bounds for the slack columns (the only open columns a
     // `≤`-Farkas ray selects on these LPs), so a genuine infeasibility whose ray
     // touches a slack still certifies. Built lazily on first need.
-    let mut slack_ub: Option<Vec<f64>> = None;
     for sgn in [1.0f64, -1.0] {
-        let ys: Vec<f64> = y.iter().map(|v| sgn * v).collect();
         // `bᵀy` and the magnitude its rounding is bounded by. `by.abs()` says nothing
         // about the error of this sum: on the #1017 LP `Σ|b_i·y_i| = 6e2` produced
         // `by = 3e-8`, a relative cancellation of 5e-11 — the *result* looked
         // comfortably resolved while it was pure rounding.
         let mut by = 0.0f64;
         let mut by_abs = 0.0f64;
-        for (bi, yi) in b.iter().zip(&ys) {
-            let t = bi * yi;
+        for k in 0..support.map_or(m, |s| s.0.len()) {
+            let i = support.map_or(k, |s| s.0[k]);
+            let t = b[i] * (sgn * y[i]);
             by += t;
             by_abs += t.abs();
         }
         let mut contrib = 0.0f64;
         let mut abs_sum = 0.0f64;
         let mut open = false;
-        for j in 0..n {
-            let (aty, aty_abs, nnz) = cols.dot_with_magnitude(j, &ys);
+        for k in 0..support.map_or(n, |s| s.1.len()) {
+            let j = support.map_or(k, |s| s.1[k]);
+            // Rounding is symmetric: `sgn` times the sum is the sum over `sgn * y`.
+            let (aty, aty_abs, nnz) = cols.dot_with_magnitude(j, y);
+            let aty = sgn * aty;
             // `aty` is itself a cancelling sum, so the true value is only known to lie
             // in `[aty − e, aty + e]`. `γ_{nnz+2}` (rather than `γ_nnz`) also covers
             // the rounding of the two endpoint additions below.
@@ -3442,6 +3494,27 @@ impl<'a> Simplex<'a> {
         s.c = Cow::Owned(vec![0.0; n]);
         s.live_updates = Some(0);
         s.install_warm(start).then_some(s)
+    }
+
+    /// Append real columns (#2793), nonbasic at the bound `at` names (`AT_LOWER` /
+    /// `AT_UPPER`), which must be zero so the basic values do not move. The basis and
+    /// its factorization are indexed by slot, so both are kept; only the artificials,
+    /// numbered after the real columns, are renumbered.
+    pub(super) fn append_cols(&mut self, more: &SparseCols, l: &[f64], u: &[f64], at: &[i8]) {
+        let (n, k) = (self.n, more.ncols());
+        debug_assert!(l.len() == k && u.len() == k && at.len() == k);
+        self.cols.append(more);
+        self.c.to_mut().resize(n + k, 0.0);
+        self.lb.splice(n..n, l.iter().copied());
+        self.ub.splice(n..n, u.iter().copied());
+        self.stat.splice(n..n, at.iter().copied());
+        self.slot_of.splice(n..n, std::iter::repeat_n(-1, k));
+        for j in self.basis.iter_mut().filter(|j| **j >= n) {
+            *j += k;
+        }
+        self.n += k;
+        self.na += k;
+        self.row_copy = None;
     }
 
     /// Primal phase 2 on costs `c` from the basis this live solver holds. A cost change

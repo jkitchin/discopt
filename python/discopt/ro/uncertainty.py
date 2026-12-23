@@ -163,9 +163,11 @@ class EllipsoidalUncertaintySet(UncertaintySet):
             self.Sigma = np.asarray(Sigma, dtype=np.float64)
             if self.Sigma.shape != (k, k):
                 raise ValueError(f"Sigma must be ({k},{k}), got {self.Sigma.shape}")
-        # Precompute Sigma^{1/2} via Cholesky (falls back to eig for PSD).
+        # Precompute Sigma^{1/2} via Cholesky (falls back to eig for PSD). No jitter
+        # on the diagonal: it changed the caller's set, and on a counterpart without
+        # an interior 1e-14 is enough to move the robust optimum (6 became 0.003).
         try:
-            self._Sigma_sqrt = np.linalg.cholesky(self.Sigma + 1e-14 * np.eye(k))
+            self._Sigma_sqrt = np.linalg.cholesky(self.Sigma)
         except np.linalg.LinAlgError:
             eigvals, eigvecs = np.linalg.eigh(self.Sigma)
             eigvals = np.maximum(eigvals, 0.0)
@@ -185,12 +187,16 @@ class EllipsoidalUncertaintySet(UncertaintySet):
 
 
 class PolyhedralUncertaintySet(UncertaintySet):
-    """Polyhedral uncertainty: the parameter lies in a convex polytope.
+    """Polyhedral uncertainty: the parameter's deviation lies in a convex polytope.
 
-    The uncertainty set is
+    The parameter takes the values :math:`\\bar{p} + \\xi`, with :math:`\\bar{p}` its
+    nominal value (``parameter.value``) and the perturbation :math:`\\xi` in
 
     .. math::
         \\mathcal{U} = \\{\\xi : A\\xi \\le b\\}
+
+    So for a polytope :math:`Ap \\le h` on the parameter itself, pass
+    ``b = h - A @ parameter.value.ravel()``.
 
     The robust counterpart is obtained by LP duality, introducing auxiliary
     dual variables per constraint.
@@ -200,9 +206,9 @@ class PolyhedralUncertaintySet(UncertaintySet):
     parameter : Parameter
         The uncertain parameter (flattened to a vector of length k).
     A : array-like, shape (m, k)
-        Constraint matrix of the polytope.
+        Constraint matrix of the polytope of perturbations.
     b : array-like, shape (m,)
-        RHS vector of the polytope.
+        RHS vector of the polytope of perturbations.
 
     Examples
     --------

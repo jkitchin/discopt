@@ -97,7 +97,8 @@ def _denominator(expr: Expression) -> Optional[Expression]:
     return None
 
 
-def _walk(expr: Expression) -> Iterator[tuple[Expression, Expression]]:
+def denominators(expr: Expression) -> Iterator[tuple[Expression, Expression]]:
+    """``(quotient, denominator)`` for every division by an expression in ``expr``."""
     seen: set[int] = set()
     stack = [expr]
     while stack:
@@ -377,7 +378,7 @@ def objective_poles(model: Model, limit: int = 3) -> list[ObjectivePole]:
     out: list[ObjectivePole] = []
     rows: list = []
     implied: dict[int, Optional[tuple[float, float]]] = {}
-    for term, den in _walk(obj.expression):
+    for term, den in denominators(obj.expression):
         enc = evaluate_interval(den, model)
         lo_arr = np.asarray(enc.lo, dtype=np.float64)
         hi_arr = np.asarray(enc.hi, dtype=np.float64)

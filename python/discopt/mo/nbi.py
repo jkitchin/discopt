@@ -308,6 +308,11 @@ def normalized_normal_constraint(
     Returned points are sense-correct; normalization is handled internally
     by the ideal/nadir range.
 
+    With integer variables, or on a nonconvex front, a subproblem's optimum can
+    be a dominated point: the cuts can exclude the points that dominate it.
+    ``filter=True`` drops it only when one of those was also found.
+    ``discopt.mo.epsilon_constraint`` returns nondominated points there.
+
     Supports ``total_time_limit`` (overall wall-clock budget; on expiry the
     sweep returns the partial front tagged ``"nnc/truncated"``) and warns when
     the grid exceeds ~200 subproblems (MO7).

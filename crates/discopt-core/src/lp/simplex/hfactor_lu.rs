@@ -46,7 +46,8 @@
 //! The numeric-focus (refined solves against a retained basis) and singular-perturb
 //! modes stay on feral, and a rank-deficient basis is reported as
 //! [`LinError::Singular`] (HiGHS would complete it with logicals, which the simplex's
-//! slot basis has no place for).
+//! slot basis has no place for). A caller that can use the completed basis asks for it
+//! with [`complete_basis`].
 
 use super::linsolve::LinError;
 use crate::lp::hfactor::solve::HVector;
@@ -146,6 +147,17 @@ impl PackedSolve {
         self.pack_value.extend_from_slice(&v.pack_value[..n]);
     }
 
+    /// Only what `update_ft` reads, for a caller that keeps the result itself.
+    fn recapture_packed(&mut self, v: &HVector) {
+        let n = v.pack_count.max(0) as usize;
+        self.key.clear();
+        self.result.clear();
+        self.pack_index.clear();
+        self.pack_index.extend_from_slice(&v.pack_index[..n]);
+        self.pack_value.clear();
+        self.pack_value.extend_from_slice(&v.pack_value[..n]);
+    }
+
     fn value_at(&self, row: i32) -> f64 {
         self.result.iter().find(|e| e.0 == row).map_or(0.0, |e| e.1)
     }
@@ -176,6 +188,11 @@ pub(crate) struct HFactorLu {
     /// Buffers of retired packed solves, reused by the next capture.
     ftran_spare: Option<PackedSolve>,
     btran_spare: Option<PackedSolve>,
+    /// The packed parts (no result, no key) of the last [`Self::ftran_pivot_col`] and
+    /// [`Self::btran_pivot_row`], the latter with its row: what
+    /// [`Self::update_pivot`] uses.
+    pivot_col: Option<PackedSolve>,
+    pivot_row: Option<(i32, PackedSolve)>,
     /// Running result densities of FTRAN and BTRAN (HiGHS's `col_aq_density` /
     /// `row_ep_density`), the expected density handed to the next solve.
     ftran_density: f64,
@@ -189,6 +206,68 @@ pub(crate) struct HFactorLu {
     /// `HEkk::total_synthetic_tick_`, reset by `resetSyntheticClock` at each build):
     /// a fresh factor starts at zero, so every rebuild path resets it.
     charged_ticks: f64,
+}
+
+/// How a set of columns that is not a basis becomes one (see [`complete_basis`]).
+pub(crate) struct BasisCompletion {
+    /// Positions of the given columns left without a pivot: they leave.
+    pub(crate) dropped: Vec<usize>,
+    /// Rows left without a pivot: a logical of each enters.
+    pub(crate) rows: Vec<usize>,
+}
+
+/// Which of the columns `cols` to drop, and which rows to give a logical, so that the
+/// rest is a nonsingular `m x m` basis: HiGHS's rank-deficiency handling
+/// (`HFactor::buildHandleRankDeficiency`), which also takes fewer or more than `m`
+/// columns (`num_basic != num_row`). Both lists are empty for a nonsingular basis.
+/// `None` on an entry out of range or not finite.
+pub(crate) fn complete_basis<I, C>(m: usize, cols: I) -> Option<BasisCompletion>
+where
+    I: Iterator<Item = C>,
+    C: Iterator<Item = (usize, f64)>,
+{
+    let mut a = ColMatrix {
+        num_col: 0,
+        num_row: m as i32,
+        start: vec![0],
+        index: Vec::new(),
+        value: Vec::new(),
+    };
+    for col in cols {
+        for (r, v) in col {
+            if r >= m || !v.is_finite() {
+                return None;
+            }
+            if v != 0.0 {
+                a.index.push(r as i32);
+                a.value.push(v);
+            }
+        }
+        a.start.push(a.index.len() as i32);
+        a.num_col += 1;
+    }
+    let nb = a.num_col as usize;
+    let mut f = HFactor::setup(
+        &a,
+        a.num_col,
+        DEFAULT_PIVOT_THRESHOLD,
+        DEFAULT_PIVOT_TOLERANCE,
+    );
+    let mut basic: Vec<i32> = (0..a.num_col).collect();
+    f.build(&a, &mut basic);
+    if f.rank_deficiency == 0 && nb == m {
+        return Some(BasisCompletion {
+            dropped: Vec::new(),
+            rows: Vec::new(),
+        });
+    }
+    // Entries past the given columns (or rows) are the padding of a non-square set.
+    let below = |v: &[i32], n: usize| v.iter().map(|&k| k as usize).filter(|&k| k < n).collect();
+    let out = BasisCompletion {
+        dropped: below(&f.col_with_no_pivot, nb),
+        rows: below(&f.row_with_no_pivot, m),
+    };
+    (nb - out.dropped.len() + out.rows.len() == m).then_some(out)
 }
 
 impl HFactorLu {
@@ -329,6 +408,8 @@ impl HFactorLu {
             btran_cache: None,
             ftran_spare,
             btran_spare,
+            pivot_col: None,
+            pivot_row: None,
         })
     }
 
@@ -709,9 +790,170 @@ impl HFactorLu {
         let r = self.update_with(row, entering_col, &aq, &ep);
         self.ftran_cache.clear();
         self.btran_cache = None;
+        self.pivot_col = None;
+        self.pivot_row = None;
         self.ftran_spare = Some(aq);
         self.btran_spare = Some(ep);
         r
+    }
+
+    /// The dual loop's pivot row `ρ = e_slotᵀB⁻¹`, into `rho` (by constraint row, all
+    /// zero on entry) and its nonzeros, ascending, into `nz`: [`Self::btran_sparse`]'s
+    /// values bit for bit, without its copies (#2795). `rho` trades places with the
+    /// solve vector.
+    pub(crate) fn btran_pivot_row(&mut self, slot: usize, rho: &mut Vec<f64>, nz: &mut Vec<usize>) {
+        let m = self.m;
+        let row = self.permute[slot];
+        let v = &mut self.v;
+        assert_eq!(rho.len(), v.array.len());
+        debug_assert!(
+            v.array.iter().chain(rho.iter()).all(|x| x.to_bits() == 0),
+            "solve vector not clean"
+        );
+        v.clear_scalars();
+        v.array[row as usize] = 1.0;
+        v.index[0] = row;
+        v.count = 1;
+        v.pack_flag = true;
+        self.f.btran_call(v, self.btran_density);
+        self.last_solve_tick = v.synthetic_tick;
+        let mut pack = match self.pivot_row.take() {
+            Some((_, p)) => p,
+            None => self.btran_spare.take().unwrap_or_default(),
+        };
+        pack.recapture_packed(v);
+        self.pivot_row = Some((row, pack));
+        Self::note(&mut self.btran_density, v.count, m);
+        nz.clear();
+        // Ascending either way, as `gather_sorted`.
+        if v.count < 0 || v.count as usize > m / 16 {
+            for (i, x) in v.array.iter_mut().enumerate() {
+                if *x != 0.0 {
+                    nz.push(i);
+                } else {
+                    *x = 0.0; // a -0.0 would survive the caller's clear
+                }
+            }
+        } else {
+            let array = &v.array;
+            nz.extend(
+                v.index[..v.count as usize]
+                    .iter()
+                    .map(|&i| i as usize)
+                    .filter(|&i| array[i] != 0.0),
+            );
+            nz.sort_unstable();
+        }
+        std::mem::swap(&mut v.array, rho);
+        v.clear_scalars();
+    }
+
+    /// The dual loop's entering column `B⁻¹ a_q` (`rows`/`vals`: the column), into `x`
+    /// (by slot, all zero on entry) and its nonzero slots into `nz`:
+    /// [`Self::ftran_sparse_ordered`]'s unsorted result without its copies (#2795).
+    pub(crate) fn ftran_pivot_col(
+        &mut self,
+        rows: &[usize],
+        vals: &[f64],
+        x: &mut [f64],
+        nz: &mut Vec<usize>,
+    ) {
+        let v = &mut self.v;
+        debug_assert!(
+            v.array.iter().all(|x| x.to_bits() == 0),
+            "solve vector not clean"
+        );
+        v.clear_scalars();
+        Self::load(v, rows.iter().copied().zip(vals.iter().copied()));
+        v.pack_flag = true;
+        self.f.ftran_call(v, self.ftran_density);
+        self.last_solve_tick = v.synthetic_tick;
+        let mut pack = self
+            .pivot_col
+            .take()
+            .or_else(|| self.ftran_spare.take())
+            .unwrap_or_default();
+        pack.recapture_packed(v);
+        self.pivot_col = Some(pack);
+        Self::note(&mut self.ftran_density, v.count, self.m);
+        nz.clear();
+        debug_assert!(v.count >= 0);
+        for &i in &v.index[..v.count.max(0) as usize] {
+            let xi = v.array[i as usize];
+            if xi != 0.0 {
+                let slot = self.row_to_slot[i as usize] as usize;
+                x[slot] = xi;
+                nz.push(slot);
+            }
+        }
+        v.clear();
+    }
+
+    /// The steepest-edge solve `τ = B⁻¹ρ`, read only where the weight update needs it:
+    /// `out[k] = τ[slots[k]]`. Returns the number of nonzeros of `τ`. The values are
+    /// [`Self::ftran_sparse_uncached`]'s bit for bit (#2795).
+    pub(crate) fn ftran_dse(
+        &mut self,
+        rho: &[f64],
+        rho_nz: &[usize],
+        slots: &[usize],
+        out: &mut Vec<f64>,
+    ) -> usize {
+        let v = &mut self.v;
+        debug_assert!(
+            v.array.iter().all(|x| x.to_bits() == 0),
+            "solve vector not clean"
+        );
+        v.clear_scalars();
+        for (k, &i) in rho_nz.iter().enumerate() {
+            v.index[k] = i as i32;
+            v.array[i] = rho[i];
+        }
+        v.count = rho_nz.len() as i32;
+        self.f.ftran_call(v, self.ftran_density);
+        self.last_solve_tick = v.synthetic_tick;
+        Self::note(&mut self.ftran_density, v.count, self.m);
+        out.clear();
+        out.extend(slots.iter().map(|&s| v.array[self.permute[s] as usize]));
+        debug_assert!(v.count >= 0);
+        let nnz = v.count.max(0) as usize;
+        debug_assert!(v.index[..nnz].iter().all(|&i| v.array[i as usize] != 0.0));
+        v.clear();
+        nnz
+    }
+
+    /// [`Self::update`] for the pivot whose row and column the last
+    /// [`Self::btran_pivot_row`] and [`Self::ftran_pivot_col`] solved, `alpha` the pivot
+    /// element from the column. The caller has compared it with the row's
+    /// (`FeralLU::pivot_in_trouble`), so it is not compared again here. `None` when
+    /// those solves are not of this pivot: the caller uses [`Self::update`].
+    pub(crate) fn update_pivot(
+        &mut self,
+        leaving_slot: usize,
+        alpha: f64,
+    ) -> Option<Result<(), LinError>> {
+        let row = self.permute[leaving_slot];
+        let aq = self.pivot_col.take()?;
+        let (_, ep) = self.pivot_row.take().filter(|p| p.0 == row)?;
+        let res = if alpha.is_nan() || alpha.abs() <= MIN_UPDATE_PIVOT {
+            Err(LinError::Singular)
+        } else {
+            self.f.update_ft_packed(
+                &aq.pack_index,
+                &aq.pack_value,
+                alpha,
+                &ep.pack_index,
+                &ep.pack_value,
+                row,
+            );
+            self.updates += 1;
+            Ok(())
+        };
+        self.ftran_cache.clear();
+        self.btran_cache = None;
+        self.ftran_spare = Some(aq);
+        self.btran_spare = Some(ep);
+        Some(res)
     }
 
     fn update_with(
@@ -819,7 +1061,7 @@ fn gather(v: &HVector, m: usize, map: impl Fn(usize) -> usize, out: &mut Vec<(us
 #[cfg(test)]
 mod tests {
     use super::super::linsolve::{FeralLU, LinearSolver};
-    use super::HFactorLu;
+    use super::{complete_basis, HFactorLu};
 
     /// The csched008 root basis (m = 276) from the `HFactor` fixtures, as slot columns.
     fn fixture_cols() -> (usize, Vec<Vec<(usize, f64)>>) {
@@ -1009,7 +1251,103 @@ mod tests {
         assert!(compared > 100_000, "only {compared} entries compared");
     }
 
+    /// [`complete_basis`] on square, wide and narrow column sets with dependent
+    /// columns: what is kept plus the logicals factors, a nonsingular basis is left
+    /// alone, and no more is dropped than the dependences put in.
+    #[test]
+    fn completion_makes_a_basis_of_any_column_set_2796() {
+        let (m, cols) = fixture_cols();
+        let done = |set: &[Vec<(usize, f64)>]| {
+            let c = complete_basis(m, set.iter().map(|c| c.iter().copied())).unwrap();
+            let mut kept: Vec<_> = (0..set.len())
+                .filter(|k| !c.dropped.contains(k))
+                .map(|k| set[k].clone())
+                .collect();
+            kept.extend(c.rows.iter().map(|&r| vec![(r, 1.0)]));
+            assert_eq!(kept.len(), m);
+            assert!(HFactorLu::factor(m, &kept, 0.1).is_ok(), "still singular");
+            (c.dropped.len(), c.rows.len())
+        };
+        assert_eq!(done(&cols), (0, 0));
+        let mut singular = cols.clone();
+        singular[5] = singular[7].clone();
+        singular[9] = Vec::new();
+        assert_eq!(done(&singular), (2, 2));
+        let mut wide = cols.clone();
+        wide.push(cols[3].clone());
+        wide.push(vec![(0, 1.0)]);
+        assert_eq!(done(&wide), (2, 0));
+        assert_eq!(done(&cols[4..]), (0, 4));
+        let mut narrow = cols[4..].to_vec();
+        narrow[0] = narrow[1].clone();
+        assert_eq!(done(&narrow), (1, 5));
+        assert_eq!(done(&[]), (0, m));
+    }
+
     /// A singular basis is refused (`Singular`), not completed with logicals.
+    /// The dual loop's solves (`btran_pivot_row`, `ftran_pivot_col`, `ftran_dse`,
+    /// `update_pivot`) against the general ones they replace, bit for bit, through a run
+    /// of basis changes (#2795).
+    #[test]
+    fn pivot_solves_match_the_sparse_ones_bitwise() {
+        let (m, mut cols) = fixture_cols();
+        let mut a = HFactorLu::factor(m, &cols, 0.1).unwrap();
+        let mut b = HFactorLu::factor(m, &cols, 0.1).unwrap();
+        let bits = |v: &[(usize, f64)]| -> Vec<(usize, u64)> {
+            v.iter().map(|e| (e.0, e.1.to_bits())).collect()
+        };
+        let (mut rho, mut rho_nz) = (vec![0.0; m], Vec::new());
+        let (mut x, mut x_nz) = (vec![0.0; m], Vec::new());
+        let (mut tau, mut out) = (Vec::new(), Vec::new());
+        let mut seed = 5u64;
+        let (mut updates, mut compared) = (0, 0usize);
+        for k in 0..60 {
+            let slot = (lcg(&mut seed) * m as f64) as usize % m;
+            b.btran_sparse(&[(slot, 1.0)], &mut out).unwrap();
+            a.btran_pivot_row(slot, &mut rho, &mut rho_nz);
+            let got: Vec<_> = rho_nz.iter().map(|&i| (i, rho[i])).collect();
+            assert_eq!(bits(&got), bits(&out), "rho {k}");
+            assert_eq!(a.last_solve_tick(), b.last_solve_tick());
+            let rho_pairs = out.clone();
+
+            // An entering column: another basis column, scaled, plus one entry.
+            let src = (lcg(&mut seed) * m as f64) as usize % m;
+            let mut col: Vec<(usize, f64)> = cols[src].iter().map(|e| (e.0, 1.5 * e.1)).collect();
+            let extra = (lcg(&mut seed) * m as f64) as usize % m;
+            if col.iter().all(|e| e.0 != extra) {
+                col.push((extra, 2.0));
+            }
+            let (rows, vals): (Vec<usize>, Vec<f64>) = col.iter().copied().unzip();
+            b.ftran_sparse_ordered(&col, &mut out, false).unwrap();
+            a.ftran_pivot_col(&rows, &vals, &mut x, &mut x_nz);
+            let got: Vec<_> = x_nz.iter().map(|&s| (s, x[s])).collect();
+            assert_eq!(bits(&got), bits(&out), "alpha {k}");
+
+            b.ftran_sparse_uncached(&rho_pairs, &mut out).unwrap();
+            let nnz = a.ftran_dse(&rho, &rho_nz, &x_nz, &mut tau);
+            assert_eq!(nnz, out.len(), "tau count {k}");
+            for (&s, t) in x_nz.iter().zip(&tau) {
+                let want = out.iter().find(|e| e.0 == s).map_or(0.0, |e| e.1);
+                assert_eq!(t.to_bits(), want.to_bits(), "tau {k} slot {s}");
+                compared += 1;
+            }
+
+            if x[slot].abs() > 1e-3 {
+                let mut dense = vec![0.0; m];
+                col.iter().for_each(|&(i, v)| dense[i] = v);
+                b.update(slot, &dense).unwrap();
+                a.update_pivot(slot, x[slot]).unwrap().unwrap();
+                cols[slot] = col;
+                updates += 1;
+            }
+            rho_nz.iter().for_each(|&i| rho[i] = 0.0);
+            x_nz.iter().for_each(|&s| x[s] = 0.0);
+        }
+        assert!(updates >= 10 && compared >= 100, "{updates} {compared}");
+        // Without the solves of this pivot there is nothing to update with.
+        assert!(a.update_pivot(0, 1.0).is_none());
+    }
+
     #[test]
     fn a_singular_basis_is_refused() {
         let (m, mut cols) = fixture_cols();

@@ -179,6 +179,12 @@ def test_wall_guard_stops_highs_when_its_own_limit_is_ignored(monkeypatch):
     """With HiGHS's time_limit disabled only the interrupt callback can stop a run."""
     from discopt import _iis_milp
 
+    # Everything before the first HiGHS run comes out of the same budget, and a slow CI
+    # worker spent all of it there: no run was ever started, so none was interrupted. Import
+    # and build first, and skip the clause-core pre-check, which this test is not about.
+    _iis_milp.milp_iis(_redundant_rows_model(2))
+    model = _market_split()
+
     real_set = highspy.Highs.setOptionValue
 
     def no_time_limit(self, name, value):
@@ -199,7 +205,7 @@ def test_wall_guard_stops_highs_when_its_own_limit_is_ignored(monkeypatch):
     budget = 2.0
     t0 = time.perf_counter()
     with pytest.raises((TimeoutError, ValueError)):
-        _iis_milp.milp_iis(_market_split(), time_limit=600, total_time_limit=budget)
+        _iis_milp.milp_iis(model, time_limit=600, total_time_limit=budget, sat_candidate=False)
     elapsed = time.perf_counter() - t0
     assert _bk.INTERRUPTED in statuses, statuses  # the guard fired
     assert elapsed < budget + 2.0, elapsed

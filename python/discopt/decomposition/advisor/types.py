@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 from discopt.decomposition.structure import DecompositionStructure
 
@@ -18,10 +19,11 @@ from discopt.decomposition.structure import DecompositionStructure
 class MethodKind(Enum):
     """A decomposition method the advisor can recommend.
 
-    Only ``NONE``, ``INDEPENDENT_BLOCKS``, ``BENDERS``, ``GENERALIZED_BENDERS``
-    and ``LAGRANGIAN`` are *generated* today (they map to shipping solvers). The
-    remaining members are registered so downstream code (scoring, selection,
-    reformulation) has stable identifiers as those methods come online.
+    ``NONE``, ``INDEPENDENT_BLOCKS``, ``BENDERS``, ``GENERALIZED_BENDERS``,
+    ``OUTER_APPROXIMATION``, ``LAGRANGIAN`` and ``DANTZIG_WOLFE`` are *generated*
+    today (they map to shipping solvers). The remaining members are registered so
+    downstream code (scoring, selection, reformulation) has stable identifiers as those
+    methods come online.
     """
 
     NONE = "none"
@@ -30,8 +32,8 @@ class MethodKind(Enum):
     GENERALIZED_BENDERS = "generalized_benders"
     OUTER_APPROXIMATION = "outer_approximation"
     LAGRANGIAN = "lagrangian"
-    # Registered for later phases (see design doc §5):
     DANTZIG_WOLFE = "dantzig_wolfe"
+    # Registered for later phases (see design doc §5):
     COLUMN_GENERATION = "column_generation"
     ADMM = "admm"
     SCHUR = "schur"
@@ -140,6 +142,14 @@ class Candidate:
     element_view : ElementView | None
         The element-level partition, for a candidate only the element graph
         reveals; ``None`` otherwise.
+    dw_structure : DWStructure | None
+        The coupling *rows* of a Dantzig-Wolfe candidate
+        (:class:`~discopt.decomposition.dantzig_wolfe.detect.DWStructure`), which can be
+        part of an array-valued constraint; ``None`` for every other method.
+    expected_to_pay : bool
+        Whether measurements say this candidate beats the default solve. Only the
+        Dantzig-Wolfe generator sets it
+        (:func:`~discopt.decomposition.dantzig_wolfe.payoff.expected_to_pay`).
     """
 
     method: MethodKind
@@ -148,6 +158,8 @@ class Candidate:
     est_soundness: Soundness
     notes: tuple[str, ...] = field(default_factory=tuple)
     element_view: ElementView | None = None
+    dw_structure: Any = None
+    expected_to_pay: bool = False
 
     @property
     def num_blocks(self) -> int:

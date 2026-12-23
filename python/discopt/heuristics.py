@@ -1064,6 +1064,7 @@ def lp_dive(
             float(run.deadline),
             complete,
             threads=max(1, int(threads)),
+            tree_threads=1 if deterministic else max(1, int(threads)),
             obbt_share=float(obbt_share),
             obbt_rounds=int(obbt_rounds),
             stats=run.stats,

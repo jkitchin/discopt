@@ -4495,8 +4495,12 @@ impl Work {
                 continue;
             };
             let a = self.rows[r].1[p];
-            if self.is_noise(r, a) {
-                // No bound through a noise coefficient (`is_noise`).
+            if !worst && self.is_noise(r, a) {
+                // No bound through a noise coefficient (`is_noise`). The worst-case range
+                // keeps the row: without it the move looks unlimited, an infinite range
+                // skips `worst_move_safe`, and the optimum is fixed away
+                // (`-1.9x + 8y - 7z`, `4000000002x - 4000000003y + 4z <= 2`: `z` went to
+                // 1 and 1.0 was certified, the optimum is 0; found by #2793's fuzzing).
                 continue;
             }
             let (rmin, rmax) = self.residual(r, col, fixed);

@@ -21,6 +21,9 @@ silently approximated:
 * integer follower variables — KKT does not characterize integer optima;
 * a lower level the certifier cannot prove **convex in** ``y`` (indefinite/concave
   curvature, or an unsupported nonlinear atom) — refused (the gate names the witness);
+* a nonlinear follower constraint without a provable constraint qualification — the
+  follower's optimum may then have no KKT multipliers
+  (``assume_constraint_qualification=True`` asserts it instead);
 * pessimistic semantics.
 
 Example
@@ -99,6 +102,10 @@ def _convexity_status(expr: Expression, ys: list[Variable]):
     return "nonconvex", None
 
 
+#: How far below 0 a row must be to count as strictly satisfied.
+_STRICT = 1e-6
+
+
 class BilevelProblem:
     """Optimistic bilevel program with a convex lower level (LP, convex-QP, or convex-NLP)."""
 
@@ -114,6 +121,7 @@ class BilevelProblem:
         prefix: str = "bl",
         include_follower_bounds: bool = True,
         multiplier_ub: float | None = None,
+        assume_constraint_qualification: bool = False,
     ):
         self.model = model
         self.upper_vars = list(upper_vars)
@@ -127,6 +135,9 @@ class BilevelProblem:
         # enabling the certified big-M (gdp/sos1) path. See _apply_multiplier_ub for
         # the soundness contract (a too-small bound silently cuts the true optimum).
         self.multiplier_ub = multiplier_ub
+        # A user assertion that the follower has multipliers wherever it has an
+        # optimum, for a nonlinear row _require_constraint_qualification cannot settle.
+        self.assume_constraint_qualification = assume_constraint_qualification
         self._formulated = False
         self.kkt: _kkt.KKTSystem | None = None
         self.strong_duality: _sd.StrongDualitySystem | None = None
@@ -254,6 +265,97 @@ class BilevelProblem:
                 return False
         return True
 
+    # ── constraint qualification ───────────────────────────────────────
+
+    def _require_constraint_qualification(self, rows: list[Constraint]) -> None:
+        """Refuse unless the follower is known to have multipliers at its optimum.
+
+        The KKT conditions are sufficient for a convex follower, but necessary only
+        under a constraint qualification. ``y**2 <= 0`` leaves the follower the single
+        point 0, where minimizing ``y`` has no multiplier (``1 + mu * 0 == 0``): both
+        reductions dropped it and a feasible problem was certified infeasible.
+
+        Rows affine in ``y`` need none. With a nonlinear row, two sufficient tests are
+        tried, each over the whole box:
+
+        * Slater: a fixed ``y`` where every nonlinear row is negative and every affine
+          row holds, whatever the leader decides;
+        * Mangasarian-Fromovitz: a direction in ``y`` along which every nonlinear row
+          decreases and no affine row increases, at every point.
+        """
+        status = [_convexity_status(c.body, self.lower_vars)[0] for c in rows]
+        curved = [c for c, st in zip(rows, status) if st != "affine"]
+        if not curved or self.assume_constraint_qualification:
+            return
+        affine = [c for c, st in zip(rows, status) if st == "affine"]
+        if self._slater_point(curved, affine) or self._descent_direction(curved, affine):
+            return
+        names = ", ".join(repr(c.name or f"row {rows.index(c)}") for c in curved)
+        raise NotImplementedError(
+            f"the follower's nonlinear constraints ({names}) could not be shown to have a "
+            "strictly feasible point for every leader decision in the box. Without one "
+            "(y**2 <= 0, or y**2 <= x at x = 0) the follower's optimum may have no KKT "
+            "multipliers, and the reduction would drop it: a wrong optimum or a false "
+            "'infeasible'. Tighten the leader's bounds so that the follower always has "
+            "slack, rewrite the row linearly, or pass "
+            "assume_constraint_qualification=True if you know it holds."
+        )
+
+    def _slater_point(self, curved: list[Constraint], affine: list[Constraint]) -> bool:
+        from itertools import product
+
+        from discopt._relax.convexity.interval import Interval
+        from discopt._relax.convexity.interval_eval import evaluate_interval
+
+        def grid(v: Variable) -> list[float]:
+            lo, hi = float(np.asarray(v.lb)), float(np.asarray(v.ub))
+            if not (np.isfinite(lo) and np.isfinite(hi)) or hi - lo >= 1e15:
+                near = min(max(0.0, lo), hi)
+                return [near, max(near - 1.0, lo), min(near + 1.0, hi)]
+            pts = [lo + t * (hi - lo) for t in (0.5, 0.25, 0.75, 0.01, 0.99)]
+            return [*pts, 0.0] if lo <= 0.0 <= hi else pts
+
+        # A few hundred points at most: this is a test, not a search.
+        grids = [grid(v) for v in self.lower_vars]
+        if len(grids) > 3:
+            points = [tuple(g[k] for g in grids) for k in range(min(map(len, grids)))]
+        else:
+            points = list(product(*grids))
+        for point in points:
+            box = {
+                v: Interval(np.asarray(y, float), np.asarray(y, float))
+                for v, y in zip(self.lower_vars, point)
+            }
+
+            def holds(c: Constraint, strict: bool, box: dict = box) -> bool:
+                iv = evaluate_interval(c.body, self.model, box)
+                hi, lo = float(np.asarray(iv.hi)), float(np.asarray(iv.lo))
+                if c.sense == "==":
+                    return lo == hi == 0.0
+                return hi < -_STRICT if strict else hi <= 0.0
+
+            if all(holds(c, True) for c in curved) and all(holds(c, False) for c in affine):
+                return True
+        return False
+
+    def _descent_direction(self, curved: list[Constraint], affine: list[Constraint]) -> bool:
+        from discopt._relax.convexity.interval_eval import evaluate_interval
+
+        def slope(c: Constraint, v: Variable) -> tuple[float, float]:
+            iv = evaluate_interval(diff(c.body, v), self.model)
+            return float(np.asarray(iv.lo)), float(np.asarray(iv.hi))
+
+        for v in self.lower_vars:
+            steep, level = [slope(c, v) for c in curved], [slope(c, v) for c in affine]
+            for up in (True, False):
+                if any(c.sense == "==" and s != (0.0, 0.0) for c, s in zip(affine, level)):
+                    break
+                if all((hi < -_STRICT) if up else (lo > _STRICT) for lo, hi in steep) and all(
+                    (hi <= 0.0) if up else (lo >= 0.0) for lo, hi in level
+                ):
+                    return True
+        return False
+
     # ── big-M feasibility gate for the KKT complementarity path ────────
 
     # A KKT multiplier left at discopt's ±sentinel bound is "unbounded above" for
@@ -371,6 +473,7 @@ class BilevelProblem:
             # multipliers[0:k] stay aligned with the user's lower_constraints).
             extra = self._follower_bound_constraints() if self.include_follower_bounds else []
             self.lower_constraints_full = list(self.lower_constraints) + extra
+            self._require_constraint_qualification(self.lower_constraints_full)
             self.kkt = _kkt.build_kkt(
                 self.model,
                 lower_vars=self.lower_vars,
@@ -444,6 +547,7 @@ class BilevelProblem:
             self._gate_convexity()
             extra = self._follower_bound_constraints() if self.include_follower_bounds else []
             self.lower_constraints_full = list(self.lower_constraints) + extra
+            self._require_constraint_qualification(self.lower_constraints_full)
             self.strong_duality = _sd.build_strong_duality(
                 self.model,
                 lower_vars=self.lower_vars,

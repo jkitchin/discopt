@@ -19,12 +19,13 @@ from __future__ import annotations
 import contextvars
 import functools
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, NamedTuple, Optional, Union, cast
 
 import numpy as np
 
 from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS, is_effectively_finite
+from discopt._relax.function_domains import CLOSED_DOMAINS
 from discopt.modeling.core import (
     _BLOCK_ROWS,
     _SELECT_ONE_ROWS,
@@ -766,6 +767,10 @@ def _reformulate_gdp_body(
     # into generated identifiers as the sole surviving trace. Forward it.
     carry_complementarities(model, new_model, pass_name="gdp lowering")
     carry_validation_guards(model, new_model)  # #1498
+    if lp_data is not None or _user_ctx or _disagg.used:
+        # These read the model's other rows too (an LP over them tightens or checks
+        # the big-M), so a Parameter anywhere in the rows can make them stale.
+        _pin_parameters(new_model, _row_bodies(model._constraints))
     carry_builder_objective(model, new_model)  # #1798; after the last new column
     new_model._gdp_disjunct_selectors = _selector_names  # type: ignore[attr-defined]
 
@@ -921,6 +926,7 @@ _RESTRICTED_DOMAINS: dict[str, tuple[Callable[[float, float], bool], str]] = {
     "log10": (lambda lo, hi: lo < 0.0, "x > 0"),
     "log1p": (lambda lo, hi: lo < -1.0, "x > -1"),
     "entropy": (lambda lo, hi: lo < 0.0, "x >= 0"),
+    "centropy": (lambda lo, hi: lo < 0.0, "x >= 0"),
     "asin": (lambda lo, hi: lo < -1.0 or hi > 1.0, "-1 <= x <= 1"),
     "acos": (lambda lo, hi: lo < -1.0 or hi > 1.0, "-1 <= x <= 1"),
     "acosh": (lambda lo, hi: lo < 1.0, "x >= 1"),
@@ -928,7 +934,7 @@ _RESTRICTED_DOMAINS: dict[str, tuple[Callable[[float, float], bool], str]] = {
 }
 
 
-def _domain_gap(expr: Expression, model: Model) -> Optional[str]:
+def _domain_gap(expr: Expression, model: Model, *, read_parameters: bool = True) -> Optional[str]:
     """Where ``expr`` is undefined on a region of the variable box, or ``None`` (#1779).
 
     Every node is judged against its own domain over the interval enclosure of
@@ -956,10 +962,14 @@ def _domain_gap(expr: Expression, model: Model) -> Optional[str]:
 
     Node types with no known domain (``CustomCall``, unlisted functions) are not
     judged here; their enclosure is ``(-inf, inf)`` unless proven otherwise.
+
+    A Parameter is judged at its current value; ``read_parameters=False`` judges it
+    at any value, which tells :func:`_pin_domain_parameters` whether it mattered.
     """
     from discopt.modeling.core import Parameter
 
-    memo = _BoundMemo(array_reductions=True)  # #1855: the big-M enclosure's rules
+    # #1855: the big-M enclosure's rules
+    memo = _BoundMemo(array_reductions=True, read_parameters=read_parameters)
     _seed_self_products(expr, model, memo)
     seen: set[int] = set()
     stack: list = [expr]
@@ -984,8 +994,11 @@ def _domain_gap(expr: Expression, model: Model) -> Optional[str]:
                 lo, hi = _bound_expression(node.left, model, memo)
                 if lo < 0.0:
                     # A Parameter exponent is judged at its current value: the
-                    # lowering runs again on every solve, after any change to it.
-                    if isinstance(node.right, (Constant, Parameter)):
+                    # lowering runs again on every solve, after any change to it
+                    # (a model lowered once is pinned to it).
+                    if isinstance(node.right, Constant) or (
+                        read_parameters and isinstance(node.right, Parameter)
+                    ):
                         exps = np.ravel(np.asarray(node.right.value, dtype=np.float64))
                     else:
                         return (
@@ -1053,6 +1066,14 @@ def _seed_self_products(expr: Expression, model: Model, memo: _BoundMemo) -> Non
             lo, hi = _bound_expression(node.left, model, memo)
             sq = sorted((lo * lo, hi * hi))
             memo.put_bound(node, (0.0 if lo <= 0.0 <= hi else sq[0], sq[1]))
+
+
+def _pin_domain_parameters(body: Expression, model: Model) -> None:
+    """Pin ``body``'s Parameters when :func:`_domain_gap` accepted it only because of
+    their current values (``log(x + p)``): the lowering keeps the body where its
+    disjunct is inactive, so a later value could cut the other disjuncts' points."""
+    if _domain_gap(body, model, read_parameters=False) is not None:
+        _pin_parameters(model, [body])
 
 
 def _domain_gap_error(constraint: Constraint, gap: str, how: str) -> ValueError:
@@ -1128,6 +1149,7 @@ def _compute_big_m(
     gap = _domain_gap(constraint.body, model)
     if gap is not None:
         raise _domain_gap_error(constraint, gap, "big-M")
+    _pin_parameters(model, [constraint.body])
     lo, hi = _gdp_body_bounds(constraint.body, model)
 
     def _require_finite_upper() -> float:
@@ -1194,18 +1216,7 @@ def _big_m_unavailable(constraint: Constraint, model: Model) -> bool:
 
 #: The closed domain of each :data:`_RESTRICTED_DOMAINS` function's argument: a
 #: row using the function is undefined at an argument outside it.
-_CLOSED_DOMAINS: dict[str, tuple[float, float]] = {
-    "sqrt": (0.0, np.inf),
-    "log": (0.0, np.inf),
-    "log2": (0.0, np.inf),
-    "log10": (0.0, np.inf),
-    "log1p": (-1.0, np.inf),
-    "entropy": (0.0, np.inf),
-    "asin": (-1.0, 1.0),
-    "acos": (-1.0, 1.0),
-    "acosh": (1.0, np.inf),
-    "atanh": (-1.0, 1.0),
-}
+_CLOSED_DOMAINS: dict[str, tuple[float, float]] = {n: d[0] for n, d in CLOSED_DOMAINS.items()}
 
 
 def _restricted_arguments(expr: Expression) -> list[tuple[Expression, tuple[float, float]]]:
@@ -1327,6 +1338,7 @@ class _ArgumentDisaggregator:
     def __init__(self, source: Model, add_continuous: Callable[[str, float, float], Variable]):
         self.source = source
         self.add_continuous = add_continuous
+        self.used = False  # a split was taken; its bounds come from an LP over rows
         self._ctx: Any = None
         self._by_indicator: Optional[dict[tuple[int, int], list[Constraint]]] = None
 
@@ -1424,6 +1436,7 @@ class _ArgumentDisaggregator:
             if not accept(self._rows(con, args, probe), scratch):
                 continue
             cols = [self.add_continuous("arg", r[0], r[1]) for _, r in args]
+            self.used = True
             return self._rows(con, args, cols)
         return None
 
@@ -2110,13 +2123,19 @@ class _BoundMemo:
     box.
     """
 
-    __slots__ = ("bounds", "errors", "array_reductions")
+    __slots__ = ("bounds", "errors", "array_reductions", "read_parameters")
 
-    def __init__(self, *, array_reductions: bool = False) -> None:
+    def __init__(self, *, array_reductions: bool = False, read_parameters: bool = False) -> None:
+        # Enclose a ``Parameter`` by its current value instead of ``(-inf, inf)``.
+        # Opt-in: whatever rests on it is stale once the value changes, so the
+        # caller must run again on every solve or call :func:`_pin_parameters`.
+        self.read_parameters = read_parameters
         self.bounds: dict[int, tuple[Expression, tuple[float, float]]] = {}
         self.errors: dict[int, tuple[Expression, tuple[float, float]]] = {}
         # #1855: enclose ``dm.sum`` (``SumExpression``) and ``@``
-        # (``MatMulExpression``) instead of answering ``(-inf, inf)``. Opt-in, set
+        # (``MatMulExpression``) instead of answering ``(-inf, inf)``. Opt-in.
+        # Also the functions and powers :func:`_bound_expression` has no rule of its
+        # own for (:func:`_gdp_function_bounds`, :func:`_gdp_power_bounds`). Set
         # only by the GDP lowerings (:func:`_gdp_body_bounds`, :func:`_domain_gap`),
         # so the other callers of :func:`_bound_expression` (factorable
         # reformulation, OBBT) stay bound-neutral.
@@ -2167,6 +2186,11 @@ def _bound_expression(
         val = float(np.min(expr.value))
         val_max = float(np.max(expr.value))
         return memo.put_bound(expr, (val, val_max))
+
+    if memo.read_parameters:
+        value = _parameter_value(expr)
+        if value is not None and value.size and np.all(np.isfinite(value)):
+            return memo.put_bound(expr, (float(np.min(value)), float(np.max(value))))
 
     if isinstance(expr, IndexExpression):
         base_lo, base_hi = _bound_expression(expr.base, model, memo)
@@ -2225,8 +2249,12 @@ def _bound_expression(
                 return memo.put_bound(expr, (min(quotients), max(quotients)))
             return memo.put_bound(expr, (-np.inf, np.inf))
         elif expr.op == "**":
-            if isinstance(expr.right, Constant):
-                p = float(expr.right.value)
+            fixed = isinstance(expr.right, Constant)
+            if memo.read_parameters and not fixed and np.isfinite(right_lo):
+                # An exponent that is a Parameter reads as its value, as a Constant.
+                fixed = right_lo == right_hi and _parameter_value(expr.right) is not None
+            if fixed:
+                p = right_lo
                 if p == int(p) and p > 0:
                     p_int = int(p)
                     # #1520: float64 power, so an overflow is a signed inf (a
@@ -2254,6 +2282,10 @@ def _bound_expression(
                 frac = _fractional_power_bounds(left_lo, left_hi, p)
                 if frac is not None:
                     return memo.put_bound(expr, frac)
+            if memo.array_reductions:
+                return memo.put_bound(
+                    expr, _gdp_power_bounds((left_lo, left_hi), (right_lo, right_hi), fixed)
+                )
             return memo.put_bound(expr, (-np.inf, np.inf))
 
     if isinstance(expr, UnaryOp):
@@ -2296,6 +2328,10 @@ def _bound_expression(
         elif expr.func_name == "neg":
             return memo.put_bound(expr, (-arg_hi, -arg_lo))
 
+        if memo.array_reductions:
+            boxes = [_bound_expression(a, model, memo) for a in expr.args]
+            return memo.put_bound(expr, _gdp_function_bounds(expr, boxes))
+
     if memo.array_reductions and isinstance(expr, (SumExpression, MatMulExpression)):
         return memo.put_bound(expr, _bound_array_reduction(expr, model, memo))
 
@@ -2307,7 +2343,104 @@ def _gdp_body_bounds(body: Expression, model: Model) -> tuple[float, float]:
     """The enclosure a GDP big-M rests on: :func:`_bound_expression` with the
     ``dm.sum`` / matmul rules on (#1855). Used by :func:`_compute_big_m` and by the
     user-M validation that must agree with it."""
-    return _bound_expression(body, model, _BoundMemo(array_reductions=True))
+    memo = _BoundMemo(array_reductions=True, read_parameters=True)
+    return _bound_expression(body, model, memo)
+
+
+def _parameter_value(expr: Expression) -> Optional[np.ndarray]:
+    """The current value of a ``Parameter`` or of an element/slice of one, else ``None``."""
+    from discopt.modeling.core import Parameter
+
+    if isinstance(expr, Parameter):
+        return np.asarray(expr.value, dtype=np.float64)
+    if isinstance(expr, IndexExpression) and isinstance(expr.base, Parameter):
+        return np.asarray(np.asarray(expr.base.value, dtype=np.float64)[expr.index])
+    return None
+
+
+def _pin_parameters(model: Model, bodies: Iterable[Expression]) -> None:
+    """Record on ``model`` the value of every Parameter in ``bodies``.
+
+    Called wherever a lowering writes a number into ``model`` that is valid only at
+    the Parameters' current values (a big-M, a pretransformed bound row).
+    ``Model.solve`` lowers again on every solve, but a model lowered once
+    (``transformations``) keeps the number after ``p.value = ...``, and a big-M that
+    has become too small cuts feasible points: it certified ``infeasible`` on a
+    feasible model. ``Model.validate`` refuses a solve once a recorded value differs.
+    """
+    from discopt.modeling._piecewise import record_parameter_value
+    from discopt.modeling.core import Parameter, _iter_model_leaves
+
+    for leaf in _iter_model_leaves(*bodies):
+        if isinstance(leaf, Parameter):
+            record_parameter_value(model, leaf)
+
+
+def _row_bodies(rows: Iterable[Any]) -> list[Expression]:
+    """The body of every algebraic row in ``rows``, disjunct and indicator rows included."""
+    out: list[Expression] = []
+    stack: list[Any] = list(rows)
+    while stack:
+        c = stack.pop()
+        if isinstance(c, Constraint):
+            out.append(c.body)
+        elif isinstance(c, _IndicatorConstraint):
+            stack.append(c.constraint)
+        elif isinstance(c, _DisjunctiveConstraint):
+            stack.extend(item for d in c.disjuncts for item in d)
+    return out
+
+
+def _outward(box) -> tuple[float, float]:
+    """An :class:`Interval` as a pair, with an undefined end read as unbounded."""
+    lo, hi = float(np.min(box.lo)), float(np.max(box.hi))
+    return (-np.inf if np.isnan(lo) else lo, np.inf if np.isnan(hi) else hi)
+
+
+def _gdp_function_bounds(
+    expr: FunctionCall, boxes: list[tuple[float, float]]
+) -> tuple[float, float]:
+    """The range of a function with no rule in :func:`_bound_expression`, from the
+    outward-rounded interval library the convexity certificates use.
+
+    ``boxes`` holds one interval per argument, enclosing every entry of an array
+    argument. That is enough for a function applied entry by entry; a reduction
+    (``prod``, a norm) also needs its entry count and stays unbounded, as does an
+    argument box that is empty or not a number.
+    """
+    from discopt._relax.convexity.interval import Interval
+    from discopt._relax.convexity.interval_eval import function_interval
+
+    if any(not lo <= hi for lo, hi in boxes):
+        return (-np.inf, np.inf)
+    box = function_interval(expr.func_name, [Interval.from_bounds(lo, hi) for lo, hi in boxes])
+    return (-np.inf, np.inf) if box is None else _outward(box)
+
+
+def _gdp_power_bounds(
+    base: tuple[float, float], exponent: tuple[float, float], fixed: bool
+) -> tuple[float, float]:
+    """``b ** p`` where :func:`_bound_expression` has no rule: a negative integer
+    exponent on a base that keeps clear of 0, or any exponent on a positive base
+    (``b ** p = exp(p log b)``). Unbounded otherwise. ``fixed``: the exponent is one
+    known number, not a range."""
+    from discopt._relax.convexity import interval as iv
+
+    unbounded = (-np.inf, np.inf)
+    if not (base[0] <= base[1] and exponent[0] <= exponent[1]):
+        return unbounded
+    b = iv.Interval.from_bounds(*base)
+    if fixed and exponent[0] == exponent[1]:
+        p = exponent[0]
+        if np.isfinite(p) and p == int(p) and p <= 0:
+            if p == 0:
+                return (1.0, 1.0)
+            if base[0] <= 0.0 <= base[1]:
+                return unbounded
+            return _outward(iv.Interval.point(1.0) / b ** int(-p))
+    if base[0] > 0.0:
+        return _outward(iv.exp(iv.Interval.from_bounds(*exponent) * iv.log(b)))
+    return unbounded
 
 
 def _interval_mul(a_lo: float, a_hi: float, b_lo: float, b_hi: float) -> tuple[float, float]:
@@ -2705,6 +2838,7 @@ def _binary_multiplication_rows(
     gap = _domain_gap(con.body, model)
     if gap is not None:
         raise _domain_gap_error(con, gap, "binary multiplication")
+    _pin_domain_parameters(con.body, model)
     return [Constraint(body=con.body * on, sense=con.sense, rhs=0.0, name=name)]
 
 
@@ -2963,6 +3097,7 @@ def _reformulate_disjunction_simplex(
                 if gap is not None:
                     err = _domain_gap_error(item, gap, "the simplex lowering")
                     raise SimplexLoweringRefused(str(err))
+                _pin_domain_parameters(item.body, model)
 
     record, rows = lower_disjunction_simplex(dc, add_weight, index=index)
     model._simplex_lowerings.append(record)
@@ -4519,7 +4654,16 @@ def _body_at_zero(expr: Expression, all_vars: dict[str, Variable]) -> float:
         if isinstance(e, BinaryOp):
             if e.op not in _BIN:
                 raise HullPerspectiveOriginError(f"unsupported binary op {e.op!r}")
-            return float(_BIN[e.op](_walk(e.left), _walk(e.right)))
+            val = _BIN[e.op](_walk(e.left), _walk(e.right))
+            if isinstance(val, complex):
+                # Python answers ``(-1.7) ** 0.5`` with a complex number: not real there.
+                raise HullPerspectiveOriginError(
+                    "the disjunct body takes a non-integer power of a negative number at "
+                    "the origin; the hull perspective needs a finite g(0) to cancel the "
+                    "eps residual on a de-selected disjunct. Reformulate this disjunction "
+                    "with method='big-m'."
+                )
+            return float(val)
         sum_terms = _sumover_terms(e)
         if sum_terms is not None:
             # g(0) of a sum is the sum of the terms' g(0); left-folded to match
@@ -5292,7 +5436,7 @@ def _tseitin_var(expr: LogicalExpression, model: Model, add_aux_binary) -> list[
     # Cardinality atom: emit the big-M implication aux -> (cardinality)
     # directly; it has no CNF-clause representation.
     if isinstance(expr, (LogicalAtLeast, LogicalAtMost, LogicalExactly)):
-        for cons in _cardinality_implication_constraints(aux, expr):
+        for cons in _cardinality_implication_constraints(aux, expr, model, add_aux_binary):
             model._constraints.append(cons)
         return [(aux, True)]
 
@@ -5316,7 +5460,10 @@ def _tseitin_var(expr: LogicalExpression, model: Model, add_aux_binary) -> list[
 
 
 def _cardinality_implication_constraints(
-    aux, expr: "LogicalAtLeast | LogicalAtMost | LogicalExactly"
+    aux,
+    expr: "LogicalAtLeast | LogicalAtMost | LogicalExactly",
+    model: Model,
+    add_aux_binary,
 ) -> list[Constraint]:
     """Build linear constraints encoding ``aux -> <cardinality atom>``.
 
@@ -5333,9 +5480,7 @@ def _cardinality_implication_constraints(
     """
     operands = expr.operands
     n = len(operands)
-    var_sum = _wrap(0.0)
-    for op in operands:
-        var_sum = var_sum + _get_binary_var(op)
+    var_sum = _operand_sum(operands, model, add_aux_binary)
 
     constraints: list[Constraint] = []
     if isinstance(expr, (LogicalAtLeast, LogicalExactly)):
@@ -5382,6 +5527,35 @@ def _clause_to_constraint(clause: list[tuple], name: str | None = None) -> Const
     )
 
 
+def _operand_sum(operands, model: Model, add_aux_binary) -> Expression:
+    """How many of a cardinality atom's ``operands`` are true, as a linear expression."""
+    total: Expression = _wrap(0.0)
+    for op in operands:
+        if isinstance(op, LogicalNot) and isinstance(op.operand, BooleanVar):
+            total = total + (_wrap(1.0) - _get_binary_var(op.operand))
+        else:
+            total = total + _equivalent_binary(op, model, add_aux_binary)
+    return total
+
+
+def _equivalent_binary(expr: LogicalExpression, model: Model, add_aux_binary):
+    """A binary equal to the truth value of ``expr``: its own for a ``BooleanVar``,
+    else an auxiliary with rows for *both* directions of ``aux <-> expr``.
+
+    Counting needs the equivalence. :func:`_tseitin_var`'s one-way ``aux -> expr``
+    lets ``aux`` be 0 where ``expr`` holds, and an ``atmost`` over such auxiliaries
+    would accept any number of true operands.
+    """
+    if isinstance(expr, BooleanVar):
+        return _get_binary_var(expr)
+    aux = add_aux_binary("_operand")
+    lit = BooleanVar(aux)
+    for half in (LogicalOr(LogicalNot(lit), expr), LogicalOr(lit, LogicalNot(expr))):
+        for clause in _nnf_to_cnf_clauses(_to_nnf(half), model, add_aux_binary):
+            model._constraints.append(_clause_to_constraint(clause))
+    return aux
+
+
 def _logical_to_linear(
     lc: "_LogicalConstraint",
     model: Model,
@@ -5397,9 +5571,7 @@ def _logical_to_linear(
 
     # Special cases: cardinality constraints
     if isinstance(expr, LogicalAtLeast):
-        var_sum = _wrap(0.0)
-        for op in expr.operands:
-            var_sum = var_sum + _get_binary_var(op)
+        var_sum = _operand_sum(expr.operands, model, add_aux_binary)
         return [
             Constraint(
                 body=var_sum - _wrap(float(expr.k)),
@@ -5410,9 +5582,7 @@ def _logical_to_linear(
         ]
 
     if isinstance(expr, LogicalAtMost):
-        var_sum = _wrap(0.0)
-        for op in expr.operands:
-            var_sum = var_sum + _get_binary_var(op)
+        var_sum = _operand_sum(expr.operands, model, add_aux_binary)
         return [
             Constraint(
                 body=var_sum - _wrap(float(expr.k)),
@@ -5423,9 +5593,7 @@ def _logical_to_linear(
         ]
 
     if isinstance(expr, LogicalExactly):
-        var_sum = _wrap(0.0)
-        for op in expr.operands:
-            var_sum = var_sum + _get_binary_var(op)
+        var_sum = _operand_sum(expr.operands, model, add_aux_binary)
         return [
             Constraint(
                 body=var_sum - _wrap(float(expr.k)),

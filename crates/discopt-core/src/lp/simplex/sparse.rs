@@ -128,6 +128,16 @@ impl SparseCols {
         }
     }
 
+    /// Append the columns of `more` (same row space) after the existing ones, whose
+    /// storage is not touched.
+    pub fn append(&mut self, more: &SparseCols) {
+        let base = self.row_idx.len();
+        self.col_ptr
+            .extend(more.col_ptr[1..].iter().map(|p| p + base));
+        self.row_idx.extend_from_slice(&more.row_idx);
+        self.vals.extend_from_slice(&more.vals);
+    }
+
     /// Number of columns.
     #[inline]
     pub fn ncols(&self) -> usize {
@@ -195,17 +205,19 @@ impl SparseCols {
             row_ptr[i + 1] += row_ptr[i];
         }
         let mut next = row_ptr.clone();
-        let mut col_idx = vec![0usize; self.row_idx.len()];
+        let mut col_idx = vec![0u32; self.row_idx.len()];
         let mut vals = vec![0.0; self.row_idx.len()];
+        assert!(u32::try_from(self.ncols()).is_ok(), "column index over u32");
         for j in 0..self.ncols() {
             let (rows, v) = self.col(j);
             for (k, &r) in rows.iter().enumerate() {
-                col_idx[next[r]] = j;
+                col_idx[next[r]] = j as u32;
                 vals[next[r]] = v[k];
                 next[r] += 1;
             }
         }
         SparseRows {
+            split: row_ptr[1..].to_vec(),
             row_ptr,
             col_idx,
             vals,
@@ -334,23 +346,138 @@ mod tests {
 /// CSR copy of a [`SparseCols`] matrix ([`SparseCols::transpose_rows`]): the dual
 /// simplex's pivot row `ρᵀA` computed over the nonzeros of `ρ` only (HiGHS's
 /// row-wise PRICE), instead of one column dot per nonbasic column.
+///
+/// Like HiGHS's `HighsSparseMatrix` in its `kRowwisePartitioned` format, each row can
+/// keep its nonbasic entries in front ([`Self::partition`],
+/// [`Self::enter_basis`], [`Self::leave_basis`]), so PRICE runs over them without
+/// testing every entry's status: about half the entries are basic, which makes that
+/// test a branch the processor cannot predict.
 pub struct SparseRows {
     row_ptr: Vec<usize>,
-    col_idx: Vec<usize>,
+    /// Row `i`'s nonbasic entries are `row_ptr[i]..split[i]`.
+    split: Vec<usize>,
+    col_idx: Vec<u32>,
     vals: Vec<f64>,
 }
 
 impl SparseRows {
-    /// Row `i`'s column indices (ascending) and values.
-    pub fn row(&self, i: usize) -> (&[usize], &[f64]) {
+    /// Row `i`'s column indices (ascending until [`Self::partition`]) and values.
+    pub fn row(&self, i: usize) -> (&[u32], &[f64]) {
         let (a, b) = (self.row_ptr[i], self.row_ptr[i + 1]);
         (&self.col_idx[a..b], &self.vals[a..b])
+    }
+
+    /// Row `i`'s nonbasic entries, in no particular order.
+    #[inline]
+    pub fn nonbasic_row(&self, i: usize) -> (&[u32], &[f64]) {
+        let (a, b) = (self.row_ptr[i], self.split[i]);
+        (&self.col_idx[a..b], &self.vals[a..b])
+    }
+
+    /// Put each row's nonbasic entries in front.
+    pub fn partition(mut self, is_basic: impl Fn(usize) -> bool) -> Self {
+        for i in 0..self.split.len() {
+            let (mut k, mut end) = (self.row_ptr[i], self.row_ptr[i + 1]);
+            while k < end {
+                if is_basic(self.col_idx[k] as usize) {
+                    end -= 1;
+                    self.swap(k, end);
+                } else {
+                    k += 1;
+                }
+            }
+            self.split[i] = end;
+        }
+        self
+    }
+
+    /// Column `j`, with entries in `rows`, became basic.
+    pub fn enter_basis(&mut self, j: usize, rows: &[usize]) {
+        for &i in rows {
+            let (a, b) = (self.row_ptr[i], self.split[i]);
+            let k = self.find(j, a, b);
+            self.split[i] = b - 1;
+            self.swap(k, b - 1);
+        }
+    }
+
+    /// Column `j`, with entries in `rows`, became nonbasic.
+    pub fn leave_basis(&mut self, j: usize, rows: &[usize]) {
+        for &i in rows {
+            let (a, b) = (self.split[i], self.row_ptr[i + 1]);
+            let k = self.find(j, a, b);
+            self.split[i] = a + 1;
+            self.swap(k, a);
+        }
+    }
+
+    fn find(&self, j: usize, a: usize, b: usize) -> usize {
+        a + self.col_idx[a..b]
+            .iter()
+            .position(|&c| c as usize == j)
+            .expect("the column has an entry in this part of the row")
+    }
+
+    fn swap(&mut self, k: usize, l: usize) {
+        self.col_idx.swap(k, l);
+        self.vals.swap(k, l);
     }
 }
 
 #[cfg(test)]
 mod rowwise_tests {
     use super::*;
+
+    /// Through random basis changes, `nonbasic_row` holds exactly the row's nonbasic
+    /// entries with their values, and `row` still holds all of them (#2795).
+    #[test]
+    fn partitioned_rows_follow_the_basis() {
+        let mut seed = 11u64;
+        let mut next = |k: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % k
+        };
+        let (m, n) = (12, 30);
+        let a: Vec<f64> = (0..m * n)
+            .map(|k| if next(3) == 0 { 1.0 + k as f64 } else { 0.0 })
+            .collect();
+        let sp = SparseCols::from_dense(&a, m, n);
+        let mut basic: Vec<bool> = (0..n).map(|j| j < m).collect();
+        let mut rows = sp.transpose_rows(m).partition(|j| basic[j]);
+        let mut compared = 0;
+        for _ in 0..200 {
+            let pick = |want: bool, k: usize| (0..n).filter(|&j| basic[j] == want).nth(k).unwrap();
+            let (q, p) = (pick(false, next(n - m)), pick(true, next(m)));
+            rows.enter_basis(q, sp.col(q).0);
+            rows.leave_basis(p, sp.col(p).0);
+            basic[q] = true;
+            basic[p] = false;
+            for i in 0..m {
+                for all in [false, true] {
+                    let (c, v) = if all {
+                        rows.row(i)
+                    } else {
+                        rows.nonbasic_row(i)
+                    };
+                    let mut got: Vec<(usize, f64)> = c
+                        .iter()
+                        .map(|&j| j as usize)
+                        .zip(v.iter().copied())
+                        .collect();
+                    got.sort_by_key(|e| e.0);
+                    let want: Vec<(usize, f64)> = (0..n)
+                        .map(|j| (j, a[i * n + j]))
+                        .filter(|&(j, x)| x != 0.0 && (all || !basic[j]))
+                        .collect();
+                    assert_eq!(got, want, "row {i}");
+                    compared += want.len();
+                }
+            }
+        }
+        assert!(compared > 1000);
+    }
 
     /// The dual simplex's row-wise pivot row (`SparseRows`, over the nonzeros of `ρ` in
     /// ascending row order) equals the column dots `ρᵀA_j` bit for bit when every
@@ -400,7 +527,7 @@ mod rowwise_tests {
             for i in (0..m).filter(|&i| rho[i] != 0.0) {
                 let (cols, vals) = rows.row(i);
                 for (k, &j) in cols.iter().enumerate() {
-                    alpha[j] += rho[i] * vals[k];
+                    alpha[j as usize] += rho[i] * vals[k];
                 }
             }
             for j in 0..n {

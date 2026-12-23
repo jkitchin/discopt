@@ -74,8 +74,9 @@ on the model and repeated by :meth:`Model.validate` before every solve.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Union
 
 import numpy as np
 
@@ -120,6 +121,18 @@ DOMAINS_ATTR = "_piecewise_domains"
 #: Label prefix of a P-split enclosure record in :data:`DOMAINS_ATTR`.
 PSPLIT_GUARD_PREFIX = "gdp.partition_disjuncts:"
 
+#: Label prefix of a record holding the Parameter value a GDP lowering used
+#: (``lo == hi ==`` the value): see :func:`record_parameter_value`.
+PARAMETER_GUARD_PREFIX = "gdp parameter value:"
+
+#: Label prefix of a record holding the variable box a one-shot transformation read
+#: (big-M values, bit expansions, auxiliary bounds): see :func:`record_variable_box`.
+BOX_GUARD_PREFIX = "transformation box:"
+
+#: Prefixes of records that only pin what a transformation read. Their rows are
+#: complete as written, unlike a ``piecewise`` input's span.
+PIN_GUARD_PREFIXES = (PARAMETER_GUARD_PREFIX, BOX_GUARD_PREFIX)
+
 #: Slack for a *composite* input's interval enclosure only. Interval arithmetic
 #: rounds outward, so ``2*s`` with ``s in [0, 1]`` encloses as
 #: ``[-1e-16, 2 + 4e-16]``: refusing that against a span ``[0, 2]`` would reject a
@@ -127,6 +140,10 @@ PSPLIT_GUARD_PREFIX = "gdp.partition_disjuncts:"
 #: far below any feasibility tolerance, so it cannot hide a real clamp. A plain
 #: variable (or element of one) is compared exactly against its declared bounds.
 _ENCLOSURE_RTOL = 1e-12
+
+#: Relative slack for a :data:`BOX_GUARD_PREFIX` record, far below any feasibility
+#: tolerance.
+_BOX_RTOL = 1e-9
 
 
 class PiecewiseDomainError(ValueError):
@@ -259,10 +276,15 @@ def _input_enclosure(expr: "Expression", model: "Model") -> tuple[float, float, 
     return float(np.min(iv.lo)), float(np.max(iv.hi)), False
 
 
-def _domain_violation(expr: "Expression", model: "Model", lo: float, hi: float) -> Optional[str]:
+def _domain_violation(
+    expr: "Expression", model: "Model", lo: float, hi: float, pinned_box: bool = False
+) -> Optional[str]:
     """Describe how the input's domain escapes ``[lo, hi]``, or ``None`` if it agrees."""
     e_lo, e_hi, exact = _input_enclosure(expr, model)
     slack = 0.0 if exact else _ENCLOSURE_RTOL * max(1.0, abs(lo), abs(hi))
+    if pinned_box:
+        # A solve may write a bound back rounded outward; that is not a widening.
+        slack = _BOX_RTOL * max([1.0, *(abs(b) for b in (lo, hi) if math.isfinite(b))])
     problems = []
     if not (e_lo >= lo - slack):
         problems.append(f"lower bound {e_lo:.12g} < first breakpoint {lo:.12g}")
@@ -292,11 +314,111 @@ def check_domains(model: "Model") -> None:
     lookup (or interval walk) per piecewise input, not a walk of the model.
     """
     for expr, lo, hi, label in getattr(model, DOMAINS_ATTR, ()):
-        detail = _domain_violation(expr, model, lo, hi)
+        detail = _domain_violation(expr, model, lo, hi, label.startswith(BOX_GUARD_PREFIX))
         if detail is not None:
+            if label.startswith(PARAMETER_GUARD_PREFIX):
+                raise _parameter_error(label, lo)
             if label.startswith(PSPLIT_GUARD_PREFIX):
                 raise _psplit_error(label, expr, model, lo, hi)
+            if label.startswith(BOX_GUARD_PREFIX):
+                raise _box_error(label, expr, model, lo, hi)
             raise _domain_error(label, detail + "; a bound was widened after declaration")
+
+
+def record_parameter_value(model: "Model", parameter: Any) -> None:
+    """Record that rows of ``model`` hold only at ``parameter``'s current value.
+
+    One record per element, under :data:`DOMAINS_ATTR`, so :meth:`Model.validate`
+    refuses a solve once the value changes. Recording it again is a no-op.
+    """
+    records = getattr(model, DOMAINS_ATTR, None)
+    if records is None:
+        records = []
+        setattr(model, DOMAINS_ATTR, records)
+    prefix = f"{PARAMETER_GUARD_PREFIX} {parameter.name}"
+    if any(label == prefix or label.startswith(prefix + "[") for *_, label in records):
+        return
+    value = np.asarray(parameter.value, dtype=np.float64)
+    for idx in np.ndindex(value.shape):
+        v = float(value[idx])
+        if idx:
+            at = ", ".join(map(str, idx))
+            records.append((parameter[idx], v, v, f"{prefix}[{at}]"))
+        else:
+            records.append((parameter, v, v, prefix))
+
+
+def variable_box(variables: "Iterable[Variable]") -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """``{name: (lb, ub)}`` now, for a later :func:`record_variable_box`."""
+    return {
+        v.name: (
+            np.array(np.broadcast_to(np.asarray(v.lb, dtype=np.float64), v.shape)),
+            np.array(np.broadcast_to(np.asarray(v.ub, dtype=np.float64), v.shape)),
+        )
+        for v in variables
+    }
+
+
+def record_variable_box(model: "Model", box: dict[str, tuple[np.ndarray, np.ndarray]]) -> None:
+    """Record that rows of ``model`` hold only inside ``box`` (:func:`variable_box`).
+
+    For a transformation applied once, whose output keeps numbers read from the
+    bounds: a big-M, a bit expansion's length, an auxiliary's range. Widening a bound
+    afterwards makes them cut feasible points, so :meth:`Model.validate` then refuses
+    the solve. Narrowing is always fine. ``Model.solve``'s own lowerings run again on
+    every solve and need no record. A side that is unbounded needs none either.
+    """
+    from discopt.constants import DEFAULT_VARIABLE_BOUND
+
+    records = getattr(model, DOMAINS_ATTR, None)
+    if records is None:
+        records = []
+        setattr(model, DOMAINS_ATTR, records)
+    held = {label: (lo, hi) for _, lo, hi, label in records if label.startswith(BOX_GUARD_PREFIX)}
+
+    def add(expr: Any, lo: float, hi: float, name: str) -> None:
+        lo = -math.inf if lo <= -DEFAULT_VARIABLE_BOUND else lo
+        hi = math.inf if hi >= DEFAULT_VARIABLE_BOUND else hi
+        label = f"{BOX_GUARD_PREFIX} {name}"
+        old = held.get(label)
+        if not lo <= hi or (math.isinf(lo) and math.isinf(hi)):
+            return
+        if old is None or lo > old[0] or hi < old[1]:
+            records.append((expr, lo, hi, label))
+
+    for v in model._variables:
+        if v.name not in box or v.size == 0:
+            continue
+        lb, ub = box[v.name]
+        if v.shape == () or (np.all(lb == lb.flat[0]) and np.all(ub == ub.flat[0])):
+            add(v, float(lb.flat[0]), float(ub.flat[0]), v.name)
+            continue
+        for idx in np.ndindex(v.shape):
+            add(v[idx], float(lb[idx]), float(ub[idx]), f"{v.name}[{', '.join(map(str, idx))}]")
+
+
+def _box_error(label: str, expr: "Expression", model: "Model", lo: float, hi: float):
+    e_lo, e_hi, _ = _input_enclosure(expr, model)
+    return ValueError(
+        f"variable {label[len(BOX_GUARD_PREFIX) :].strip()!r} now has bounds "
+        f"[{e_lo:.12g}, {e_hi:.12g}], wider than the [{lo:.12g}, {hi:.12g}] it had when "
+        "this model was transformed. The transformation computed values such as big-Ms "
+        "or auxiliary bounds from that box, and over a wider one they could cut feasible "
+        "points and certify a wrong answer. Set the bound on the original model and "
+        "apply the transformation again, or call Model.solve on the original model."
+    )
+
+
+def _parameter_error(label: str, used: float) -> ValueError:
+    name = label[len(PARAMETER_GUARD_PREFIX) :].strip()
+    return ValueError(
+        f"parameter {name!r} has changed since this model was transformed "
+        f"(it was {used:.12g}). The transformation computed big-M values or bounds from "
+        "it, and with another value they could cut feasible points and certify a wrong "
+        "answer. Set the value on the original model and apply the transformation "
+        "again, or call Model.solve on the original model, which lowers it on every "
+        "solve."
+    )
 
 
 def _psplit_error(label: str, expr: "Expression", model: "Model", lo: float, hi: float):

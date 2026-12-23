@@ -327,6 +327,17 @@ def _symbol_name(node, model) -> str:
     return f"{base.name}_{int(flat)}"
 
 
+def _element(node) -> tuple:
+    """What ``node`` refers to: a variable, an element of one, or itself."""
+    from discopt._flat_index import flat_index_in_shape
+    from discopt.modeling.core import IndexExpression, Variable
+
+    if isinstance(node, IndexExpression) and isinstance(node.base, Variable):
+        shape = tuple(node.base.shape or ())
+        return (id(node.base), flat_index_in_shape(node.index, shape))
+    return (id(node), None)
+
+
 def to_sympy(expr: "Expression", symbols: Optional[dict] = None, *, model=None):
     """Translate a discopt expression to SymPy.
 
@@ -373,13 +384,18 @@ def to_sympy(expr: "Expression", symbols: Optional[dict] = None, *, model=None):
 
     symbols = {} if symbols is None else symbols
     by_name = {str(s): s for s in symbols}
+    by_element = {_element(node): s for s, node in symbols.items()}
 
     def _sym(node):
         name = _symbol_name(node, model)
-        if name in by_name:
-            return by_name[name]
+        key = _element(node)
+        if key in by_element:
+            return by_element[key]
+        # ``x[1]`` is spelled ``x_1``, which a variable of its own may be called.
+        while name in by_name:
+            name += "_"
         s = sp.Symbol(name, real=True)
-        by_name[name] = s
+        by_name[name] = by_element[key] = s
         symbols[s] = node
         return s
 
@@ -523,6 +539,9 @@ def from_sympy(expr, symbol_map: dict) -> "Expression":
                     return 1.0 / b
                 return b**e
             return b ** _walk(exponent)
+        if isinstance(node, (sp.Min, sp.Max)):  # not sp.Function subclasses
+            fold = dm.minimum if isinstance(node, sp.Min) else dm.maximum
+            return fold(*[_walk(a) for a in node.args])
         if isinstance(node, sp.Function):
             cls_name = type(node).__name__
             args = [_walk(a) for a in node.args]
@@ -544,8 +563,6 @@ def from_sympy(expr, symbol_map: dict) -> "Expression":
                 return same[cls_name](*args)
             if cls_name in renamed:
                 return renamed[cls_name](*args)
-            if cls_name in ("Min", "Max"):
-                return (dm.min if cls_name == "Min" else dm.max)(*args)
             raise SymbolicTranslationError(
                 f"from_sympy: SymPy function {cls_name!r} has no discopt spelling. "
                 "Register it with dm.register_function and sympy_function_for, or "

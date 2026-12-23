@@ -8165,7 +8165,13 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
         return True
     if grad.size != n_check or scale.size != n_check or plain.size != n_check:
         return True
-    return bool(np.all(viol <= _feas_distance_cap(grad, scale, plain)))
+    refused = np.nonzero(~(viol <= _feas_distance_cap(grad, scale, plain)))[0]
+    if refused.size == 0:
+        return True
+    from discopt.validation.feasibility import recentred_rows_hold
+
+    # A recentred row's own rounding is no violation of the declared row.
+    return recentred_rows_hold(evaluator, x, refused, viol[refused], plain[refused])
 
 
 def _feas_improving_row_norms(evaluator, jac, x, cons, cl, cu, n_check):
@@ -13813,7 +13819,67 @@ def _objective_syntactically_convex(model: Model) -> bool:
         return False
 
 
-def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
+def _exact_milp_full_budget(model: Model, deadline: Optional[float]) -> bool:
+    """Whether *model* is solved as an exact pure MILP (#187), so ``Model.solve`` must
+    not withhold the #844 no-incumbent reserve from it (#2795).
+
+    The reserve pays for an LP-per-node B&B that branches on integer products. A linear
+    integer model was already exempt, because that fallback is weaker than the MILP
+    engine it takes 35 % of the budget from; a model whose products all linearize
+    exactly is the same case, one reformulation later. Measured at ``time_limit=30``:
+    graphpart_3pm-0344-0344 stopped at 19.5 s holding the optimum and bound -53, and the
+    re-entry that spent the rest restarted from the root and reached only -55.
+
+    The probe is the one ``solve_model`` asks (cached on the model), so this moves its
+    cost rather than adding to it. ``deadline`` is an absolute ``perf_counter`` time; a
+    probe it stops answers "no". ``DISCOPT_EXACT_MILP_FULL_BUDGET=0`` restores the
+    reserve on these models, for an A/B."""
+    raw = os.environ.get("DISCOPT_EXACT_MILP_FULL_BUDGET", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw not in ("1", "true", "yes", "on", ""):
+        raise ValueError(
+            f"DISCOPT_EXACT_MILP_FULL_BUDGET={raw!r} is not recognized (expected 1 or 0)"
+        )
+    from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
+    from discopt._relax.finite_domain_substitution import has_finite_domain_work
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+    if not (has_binary_multilinear_work(model) or has_finite_domain_work(model)):
+        return False
+    try:
+        return _exact_binary_multilinear_milp(model, deadline=deadline) is not None
+    except WalkDeadlineReached:
+        return False
+
+
+def _no_nonlinear_terms(model: Model, abort_deadline: Optional[float] = None) -> bool:
+    """Whether the DAG-walking term classifier finds no nonlinear term in *model*,
+    memoised on the model's structure (``discopt._structure_memo``): the exact-MILP probe
+    and the MILP engine's entry check ask it of the same reformulation (#2795). A walk
+    ``abort_deadline`` stops raises ``WalkDeadlineReached`` and is not recorded."""
+    from discopt._relax.term_classifier import classify_nonlinear_terms
+    from discopt._structure_memo import structure_memo
+
+    def compute(m: Model) -> bool:
+        nl = classify_nonlinear_terms(m, abort_deadline=abort_deadline)
+        return not (
+            nl.bilinear
+            or nl.trilinear
+            or nl.multilinear
+            or nl.monomial
+            or nl.fractional_power
+            or nl.bilinear_with_fp
+            or nl.ratio_of_products
+            or nl.general_nl
+        )
+
+    return structure_memo(model, "no_nonlinear_terms", compute)
+
+
+def _exact_binary_multilinear_milp(
+    model: Model, deadline: Optional[float] = None
+) -> Optional[Model]:
     """The exact pure-MILP linearization of *model* (#187), or ``None``.
 
     ``binary.multilinear`` returns the model itself when it abstains; a reformed
@@ -13848,7 +13914,7 @@ def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
     # and nothing is cached: an unfinished probe is not an answer.
     from discopt._relax.presolve_deadline import WalkDeadline
 
-    abort = getattr(model, "_solve_deadline", None)
+    abort = deadline if deadline is not None else getattr(model, "_solve_deadline", None)
     walk = WalkDeadline(abort)
     walk.check()
     # #2487: nonlinear terms of unary-defined discrete columns are tabulated as
@@ -13861,21 +13927,10 @@ def _exact_binary_multilinear_milp(model: Model) -> Optional[Model]:
     reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
     if reformed is not source:
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
-        from discopt._relax.term_classifier import classify_nonlinear_terms
 
         walk.check()
-        nl = classify_nonlinear_terms(reformed, abort_deadline=abort)
+        pure_milp = _no_nonlinear_terms(reformed, abort)
         walk.check()
-        pure_milp = not (
-            nl.bilinear
-            or nl.trilinear
-            or nl.multilinear
-            or nl.monomial
-            or nl.fractional_power
-            or nl.bilinear_with_fp
-            or nl.ratio_of_products
-            or nl.general_nl
-        )
         if pure_milp and classify_problem(reformed) == ProblemClass.MILP:
             result = reformed
             # Whether the finite-domain tabulation built it (read by the
@@ -19602,6 +19657,9 @@ def _lp_dive_scoped(
 #: When the LP dive runs beside the heuristics-first phase (#2595), it ends by this
 #: share of the solve's ``time_limit``, counted from the solve's start.
 _LP_DIVE_CONCURRENT_END = 0.85
+#: The same share for a feasibility problem (:func:`_lp_dive_feasibility_window`,
+#: #2676): its first verified point is the solve's answer.
+_LP_DIVE_FEASIBILITY_END = 0.95
 #: OBBT threads of a dive that runs beside the phase: one core is left to the phase.
 _LP_DIVE_CONCURRENT_THREADS = 3
 #: ``lp_dive`` settings of a dive that runs beside the phase. Measured on the 10
@@ -20018,6 +20076,27 @@ def _lp_dive_wait_deadline(
     return max(float(phase_end), float(dive_deadline) - unused)
 
 
+def _lp_dive_feasibility_window(model: Model) -> bool:
+    """Whether ``model`` gets the wider LP-dive window of a feasibility problem (#2676):
+    a constant objective, under ``DISCOPT_LP_DIVE_FEASIBILITY_WINDOW`` (default ON;
+    ``=0`` gives it the window of any other model).
+
+    ON, the dive beside the phase may run to :data:`_LP_DIVE_FEASIBILITY_END` of the
+    limit instead of :data:`_LP_DIVE_CONCURRENT_END`. Only for a constant objective:
+    there the first verified point ends the solve, so no search needs the time to
+    improve it. What it costs is time to prove such a model infeasible. The incumbent
+    repair, which had that time, stops at the solve's own deadline and then publishes
+    the verified point as it is. Not a solver-math switch: the dive's point is verified
+    on the declared model. Measurements: ``performance-plan.md`` section 208."""
+    from discopt._lp_dive import strict_flag
+    from discopt.modeling.core import _scalar_constant_objective
+
+    return (
+        strict_flag("DISCOPT_LP_DIVE_FEASIBILITY_WINDOW")
+        and _scalar_constant_objective(model) is not None
+    )
+
+
 def _start_concurrent_lp_dive(
     model: Model, time_limit: float, t_solve0: float
 ) -> Optional[Union[_ConcurrentLpDive, _ProcessLpDive]]:
@@ -20043,7 +20122,10 @@ def _start_concurrent_lp_dive(
     if not _os_threads_available():
         return None  # Pyodide: starting the dive raised "can't start new thread" (#2676)
     # A role-2 carve (#1153): saturated, so a larger time limit goes to the search.
-    window = _role2_saturate(_LP_DIVE_CONCURRENT_END * float(time_limit), _LP_DIVE_CONCURRENT_END)
+    end = (
+        _LP_DIVE_FEASIBILITY_END if _lp_dive_feasibility_window(model) else _LP_DIVE_CONCURRENT_END
+    )
+    window = _role2_saturate(end * float(time_limit), end)
     budget = float(t_solve0) + window - time.perf_counter()
     if not np.isfinite(budget) or budget <= 1.0:
         return None
@@ -21193,6 +21275,7 @@ def solve_model(
     lagrangian_bound: bool = False,
     lagrangian_frequency: int = 1,
     lagrangian_method: str = "subgradient",
+    dantzig_wolfe_options: Any = None,
     initial_point: Optional[np.ndarray] = None,
     warm_start: Optional[dict] = None,
     skip_convex_check: bool = False,
@@ -23598,7 +23681,8 @@ def solve_model(
 
     # --- Benders / Lagrangian decomposition: opt-in, structure-exploiting ---
     if decomposition is not None:
-        _warn_abs_gap_ignored(f"decomposition={decomposition!r}", abs_gap_tolerance)
+        if decomposition != "dantzig_wolfe":  # it honours the option
+            _warn_abs_gap_ignored(f"decomposition={decomposition!r}", abs_gap_tolerance)
         if decomposition == "benders":
             from discopt.decomposition.benders import solve_benders
 
@@ -23625,6 +23709,23 @@ def solve_model(
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
                 method=lagrangian_method,
+            )
+        if decomposition == "dantzig_wolfe":
+            from discopt.decomposition.dantzig_wolfe import solve_dantzig_wolfe
+
+            _declare_route(
+                "dantzig_wolfe: discopt branch-price-and-cut (decomposition='dantzig_wolfe')"
+            )
+            _dw_defaults: dict[str, Any] = dict(
+                time_limit=time_limit, gap_tolerance=gap_tolerance, max_nodes=max_nodes
+            )
+            if abs_gap_tolerance is not None:
+                _dw_defaults["abs_gap_tolerance"] = abs_gap_tolerance
+            return solve_dantzig_wolfe(
+                model,
+                structure=decomposition_structure,
+                config=dantzig_wolfe_options,
+                **_dw_defaults,
             )
         if decomposition == "auto":
             # Consult the advisor, log its reasoning, and dispatch its
@@ -23661,7 +23762,7 @@ def solve_model(
         elif decomposition not in ("benders", "lagrangian"):
             raise ValueError(
                 f"Unknown decomposition={decomposition!r}; choose 'benders', "
-                "'lagrangian', or 'auto'."
+                "'lagrangian', 'dantzig_wolfe', or 'auto'."
             )
 
     # --- Deprecated compatibility route: OA is a MINLP solver strategy, not a GDP method. ---
@@ -24074,6 +24175,7 @@ def solve_model(
     # ``classify_problem`` reads the exact quadratic form, so it is the gate.
     # (``_already_linear`` is computed before the convexity rewrites; #1712.)
 
+    _exact_milp_adopted = False
     if (
         not _already_linear
         and _presolve_deadline.afford("binary_multilinear")
@@ -24181,6 +24283,10 @@ def solve_model(
                     _cyc.get("bound"),
                 )
             model = _bml
+            # Proven a pure MILP by both classifiers (rows added above are linear), so
+            # the product and factorable scans below have nothing to find (#2795: 1 s
+            # on a 34k-row reform).
+            _already_linear = _exact_milp_adopted = True
             model._convexity_classification_cache = None
             model._convexity_time_budget = _convexity_time_budget
             # Carry the absolute deadline onto the reformulated model too,
@@ -24240,8 +24346,10 @@ def solve_model(
     # nothing.
     _factorable_expired = _presolve_deadline.abandon_hook("factorable")
 
-    if _presolve_deadline.afford("factorable") and has_factorable_work(
-        model, deadline=_factorable_expired
+    if (
+        not _exact_milp_adopted
+        and _presolve_deadline.afford("factorable")
+        and has_factorable_work(model, deadline=_factorable_expired)
     ):
         # Tighten variable bounds with FBBT *before* the reform so its interval
         # checks see finite bounds. A fractional-power-of-product lift (issue
@@ -24677,6 +24785,7 @@ def solve_model(
                     lagrangian_bound=lagrangian_bound,
                     lagrangian_frequency=lagrangian_frequency,
                     lagrangian_method=lagrangian_method,
+                    dantzig_wolfe_options=dantzig_wolfe_options,
                     initial_point=initial_point,
                     warm_start=warm_start,
                     skip_convex_check=skip_convex_check,
@@ -28052,6 +28161,14 @@ def solve_model(
         "yes",
         "on",
     )
+    # A failed node whose box still holds more than one value of some integer column
+    # is split on that column instead of fathomed without a proof (round 7: an
+    # infeasible model with 8 integer points ended ``unknown``). The split goes
+    # through the tree's hint arm, which never fathoms an off-integer hinted column
+    # and whose two children cover the box, so the #467 dead end cannot occur; each
+    # split shrinks the integer box, so it ends. ``DISCOPT_FAILED_NODE_INT_SPLIT=0``
+    # restores the unproven fathom.
+    _failed_int_split = _env_flag("DISCOPT_FAILED_NODE_INT_SPLIT", default=True)
     _nbb_root_width = _root_ub_snapshot - _root_lb_snapshot
     _nbb_int_mask = np.zeros(n_vars, dtype=bool)
     for _off, _sz in zip(int_offsets, int_sizes):
@@ -30056,6 +30173,7 @@ def solve_model(
         # "decertify-and-discard"). Fetched lazily — zero Rust calls on a clean
         # batch — and read-only, so node processing is byte-identical.
         _taint_pop_lbs = None
+        _failed_splits: list[tuple[int, int]] = []
         for i in range(n_batch):
             if result_lbs[i] >= _SENTINEL_THRESHOLD and not node_infeasible_mask[i]:
                 # #732 Stage 1-A: keep a branchable failed node OPEN (rigorous
@@ -30079,6 +30197,22 @@ def solve_model(
                     )
                     result_sols[i] = 0.5 * (_lbc + _ubc)
                     continue
+                if _failed_int_split:
+                    _lbc, _ubc = _clip_start_box(
+                        np.asarray(batch_lb[i], dtype=np.float64),
+                        np.asarray(batch_ub[i], dtype=np.float64),
+                    )
+                    _mid = 0.5 * (_lbc + _ubc)
+                    _split = _veto_split_column(
+                        _mid, batch_lb[i], batch_ub[i], int_offsets, int_sizes
+                    )
+                    if _split is not None:
+                        _j, _mid[_j] = _split
+                        result_lbs[i] = -np.inf
+                        result_feas[i] = False
+                        result_sols[i] = _mid
+                        _failed_splits.append((i, _j))
+                        continue
                 _nonrigorous_fathom = True
                 if _taint_pop_lbs is None:
                     _taint_pop_lbs = np.asarray(
@@ -31567,6 +31701,12 @@ def solve_model(
         # not acceptable, #1038/#748 -- sets it True, which is exactly the pruning
         # behaviour those issues specify, preserved unchanged.
         _requeue_mask = None
+        if _failed_splits:
+            # Set last, so no ordering hint chosen above replaces the split.
+            tree.set_branch_hints(
+                np.array([int(result_ids[i]) for i, _ in _failed_splits], dtype=np.int64),
+                np.array([j for _, j in _failed_splits], dtype=np.int64),
+            )
         if lazy_constraints is not None or incumbent_callback is not None:
             # #1365: a node whose integer point a lazy cut vetoed is returned to
             # the frontier and re-solved against the cut, not fathomed. The cap
@@ -35587,6 +35727,90 @@ def _relaxed_lagrangian_setup(evaluator, x, lam, cons, lb, ub, cl, cu, obj_inter
     return lam_r, shift, lo, hi, _viol, viol_tol, f_x
 
 
+#: A row's slope noise is charged when it exceeds this fraction of the objective's
+#: largest slope. At an ordinary KKT point ``|lam_r| |dt_k/dx_j|`` is comparable to
+#: ``|df/dx_j|`` and the ratio is ~1e-15; reaching 1e-10 takes a multiplier ~1e4
+#: times too large for its row, held in check only by the row's terms cancelling.
+_SLOPE_NOISE_REL = 1e-10
+
+
+def _cancelled_slope_charge(
+    evaluator, s: np.ndarray, lam_r: np.ndarray, grad_f: np.ndarray, m: int
+) -> Optional["_SlopeNoise"]:
+    """``(slope error per column, value magnitude, rows)`` of rows whose slope is noise.
+
+    :func:`_outward_tangent_bound` models an evaluation as exact at a point within
+    ``O(eps)`` of ``s``. That covers a slope that vanishes through curvature, not
+    one that vanishes identically: ``sqrt((70x)^2 + (168x)^2) - 182 x`` is 0 on the
+    whole half-line, its computed slope is ``2.8e-14``, and the multiplier ``1.8e13``
+    an IPM returns there (no Slater point, so none is bounded) made ``lam J = 0.5``
+    cancel ``df/dx`` exactly. The tangent bound then certified 2.11 where 2.5 is
+    attained. Here such a row pays ``c eps |lam_r| sum_k |dt_k/dx_j|`` over its
+    additive terms ``t_k`` (:mod:`discopt._row_term_scale`), and its value terms
+    likewise. ``None`` when no row's noise reaches :data:`_SLOPE_NOISE_REL` of the
+    objective's slope, which leaves every other certificate's arithmetic unchanged.
+    """
+    if m == 0:
+        return None
+    scale = float(np.max(np.abs(grad_f), initial=0.0))
+    if not np.isfinite(scale):
+        return None
+    lam_a = np.abs(np.asarray(lam_r, dtype=np.float64))
+    take = lam_a > 1e-6 * scale
+    if not np.any(take) or getattr(evaluator, "rows_are_affine", False):
+        return None
+    has_model = getattr(evaluator, "_model", None) is not None
+    linear = _cached_structural_linear_mask(evaluator, m) if has_model else None
+    if linear is not None:
+        take &= ~linear  # an affine row's slope is its stored coefficients
+    rows = np.flatnonzero(take)
+    if rows.size == 0:
+        return None
+    from discopt._row_term_scale import row_term_sizes
+
+    sizes = row_term_sizes(evaluator, rows, s)
+    if sizes is None or not (np.all(np.isfinite(sizes[0])) and np.all(np.isfinite(sizes[1].data))):
+        return _unsized_slope_charge(evaluator, s, lam_a, rows, scale, m)
+    vals, slopes = sizes
+    noise = 16.0 * np.finfo(np.float64).eps * lam_a[rows]
+    peak = np.asarray(abs(slopes).max(axis=1).todense(), dtype=np.float64).ravel()
+    hit = noise * peak > _SLOPE_NOISE_REL * scale
+    if not np.any(hit):
+        return None
+    noise = np.where(hit, noise, 0.0)
+    err = np.asarray(slopes.T @ noise, dtype=np.float64).ravel()
+    return _SlopeNoise(err, float(np.sum(lam_a[rows][hit] * vals[hit])), rows[hit])
+
+
+def _unsized_slope_charge(
+    evaluator, s: np.ndarray, lam_a: np.ndarray, rows: np.ndarray, scale: float, m: int
+) -> Optional["_SlopeNoise"]:
+    """:func:`_cancelled_slope_charge` when the rows' terms cannot be sized.
+
+    Fails closed: a row whose multiplier would trip the charge gets an infinite one,
+    so no bound rests on it and only the retry without that multiplier can certify.
+    The term sizes are stood in for by the largest of 1 and the row's slopes at
+    ``s`` and ``-s`` (a cone's slope cancels on one side of its apex only).
+    """
+    peak = np.ones(rows.size, dtype=np.float64)
+    for p in (s, -s):
+        jac = _cert_jacobian(evaluator, p, m, s.size)[rows]
+        jac = np.asarray(jac.toarray() if _sp_issparse(jac) else jac, dtype=np.float64)
+        peak = np.maximum(peak, np.max(np.where(np.isfinite(jac), np.abs(jac), 0.0), axis=1))
+    hit = 16.0 * np.finfo(np.float64).eps * lam_a[rows] * peak > _SLOPE_NOISE_REL * scale
+    if not np.any(hit):
+        return None
+    return _SlopeNoise(np.zeros(s.size, dtype=np.float64), float(np.inf), rows[hit])
+
+
+class _SlopeNoise(NamedTuple):
+    """See :func:`_cancelled_slope_charge`."""
+
+    slope_err: np.ndarray
+    value_mag: float
+    rows: np.ndarray
+
+
 def _rigorous_bound_parts(
     evaluator,
     x: np.ndarray,
@@ -35646,8 +35870,12 @@ def _rigorous_bound_parts(
             gf_s, j_s = g_s, None
             g_s, s_err, s_mag = _lagrangian_slope(g_s, None, None)
         e_mag = float(np.abs(s).ravel() @ s_mag)
+        noise = _cancelled_slope_charge(evaluator, s, lam_r, gf_s, m)
+        if noise is not None:
+            s_err, e_mag = s_err + noise.slope_err, e_mag + noise.value_mag
         b_s = _outward_tangent_bound(val, mag, n_val, g_s, s, lo, hi, e_mag, s_err)
-        b_s = _with_free_repair(b_s, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag)
+        if noise is None:  # the repair trusts the Jacobian's entries as exact
+            b_s = _with_free_repair(b_s, f_s, c_s, gf_s, j_s, s, g_s, s_err, s_mag)
         return b_s, f_s, c_s
 
     def _probe(p: np.ndarray):
@@ -35698,8 +35926,11 @@ def _rigorous_bound_parts(
         val_x, mag_x = f_x, abs(f_x)
         g_x, s_err_x, s_mag_x = _lagrangian_slope(grad, None, None)
     e_mag_x = float(np.abs(np.asarray(x, dtype=np.float64)).ravel() @ s_mag_x)
+    noise_x = _cancelled_slope_charge(evaluator, x, lam_r, np.asarray(grad), m)
+    if noise_x is not None:
+        s_err_x, e_mag_x = s_err_x + noise_x.slope_err, e_mag_x + noise_x.value_mag
     bound = _outward_tangent_bound(val_x, mag_x, n_val, g_x, x, lo, hi, e_mag_x, s_err_x)
-    if m > 0:
+    if m > 0 and noise_x is None:
         bound = _with_free_repair(bound, f_x, cons, grad, jac_x, x, g_x, s_err_x, s_mag_x)
     best_x: Optional[np.ndarray] = None
     best_f = f_x
@@ -35866,10 +36097,28 @@ def _no_witness_certificate(
     candidates = [c for c in (lam_fix, lam_act) if c is not None]
     if lam_fix is not None and lam_act is not None and np.array_equal(lam_fix, lam_act):
         candidates = [lam_fix]
-    for lam_c in candidates:
-        newton_c = _newton_support_points(
-            evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal
+    # 5. Without the rows whose slope at ``x`` is rounding noise. Such a multiplier
+    # supports no bound, and zero is as valid as any. The support is the corner the
+    # objective's own slope points to, which the noise had cancelled.
+    noise = _cancelled_slope_charge(evaluator, x, lam, np.asarray(grad), cons.size)
+    corner: list[np.ndarray] = []
+    if noise is not None:
+        lam_z = np.asarray(lam, dtype=np.float64).copy()
+        lam_z[noise.rows] = 0.0
+        slope = (
+            np.asarray(grad, dtype=np.float64)
+            + np.asarray(
+                _cert_jacobian(evaluator, x, cons.size, x.size).T @ lam_z, dtype=np.float64
+            ).ravel()
         )
+        vertex = np.where(slope > 0.0, lb, np.where(slope < 0.0, ub, x))
+        corner = [np.where(np.abs(vertex) < _FREE_REPAIR_FAR, vertex, x)]
+        candidates.append(lam_z)
+    for lam_c in candidates:
+        newton_c = [
+            *_newton_support_points(evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal),
+            *corner,
+        ]
         bound_f, best_x_f, best_f_f = _rigorous_bound_parts(
             evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal, polish, newton_c
         )
@@ -39772,6 +40021,7 @@ def _solve_nlp_bb(
     bound_duals_lower = None
     bound_duals_upper = None
     _integral_unverified = False  # #1561: set by the integral-realisation gate below
+    _exit_refused = False  # set when the #954 exit gate refuses the incumbent
 
     if incumbent is not None:
         sol_flat = np.array(sol_array)
@@ -40208,11 +40458,21 @@ def _solve_nlp_bb(
                     x_dict = _unpack_solution(model, sol_flat)
                     _exit_excess, _exit_where, _exit_cmp = _proj
         if _exit_excess > _NLPBB_EXIT_ABS_TOL:
-            raise RuntimeError(
-                "NLP-BB returned an infeasible point labeled feasible/optimal: "
-                f"{_exit_where} violated by {_exit_excess:.6e} beyond the "
-                f"term-scaled tolerance (declared abs tol {_NLPBB_EXIT_ABS_TOL:.0e}, "
-                f"{_exit_cmp} comparisons over {_declared_rows} declared rows)"
+            # A refusal: the point is dropped, not relabeled, and what the solve knows
+            # without it is reported below, uncertified. It used to raise, which threw
+            # away a valid root bound and crashed ``Model.solve`` on small models with
+            # a kink (``sqrt(u^2)`` at 0), where POUNCE stops ~1e-5 outside the row
+            # whatever its scaling.
+            _exit_refused = True
+            logger.error(
+                "NLP-BB: withholding its incumbent, which is infeasible: %s violated by "
+                "%.6e beyond the term-scaled tolerance (declared abs tol %.0e, %d "
+                "comparisons over %d declared rows).",
+                _exit_where,
+                _exit_excess,
+                _NLPBB_EXIT_ABS_TOL,
+                _exit_cmp,
+                _declared_rows,
             )
 
         # #1561: the gate above judges the point AS RETURNED. When the C-3 snap
@@ -40352,6 +40612,16 @@ def _solve_nlp_bb(
             # certificate (FBBT-empty box or SolveStatus.INFEASIBLE): infeasibility
             # *is* a certified conclusion, so leave _gap_certified untouched.
             status = "infeasible"
+
+    if _exit_refused:
+        # The refused point pruned the tree, so neither an exhausted tree nor its
+        # bound proves anything: only the independently proved root bound is kept.
+        x_dict = None
+        obj_val = None
+        constraint_duals = bound_duals_lower = bound_duals_upper = None
+        status = "time_limit" if wall_time >= time_limit else "unknown"
+        _gap_certified = False
+        _tree_bound_valid = False
 
     # Interactive debugger: terminal checkpoint. Fired after the status
     # decision so ``debug="on-error"`` sessions can key on the outcome:
@@ -40536,6 +40806,9 @@ def _solve_nlp_bb(
         _gap_certified = False
         _ext_stats = dict(_ext_stats or {})
         _ext_stats["nlpbb/integral_incumbent_unverified"] = 1.0
+    if _exit_refused:
+        _ext_stats = dict(_ext_stats or {})
+        _ext_stats["nlpbb/exit_gate_refused_incumbent"] = 1.0
 
     # #1296, last: a contradicted tree certifies nothing.
     status, bound_val, gap_val, _gap_certified, _bound_source, _ext_stats = (
@@ -42106,9 +42379,10 @@ def _mip_recover_relaxation_duals(
     Pass ``Q_orig`` for QP-style relaxations; omit it for LP-style. QP/MIQP
     recovery is HiGHS-free and always uses POUNCE (issue #359); LP/MILP recovery
     uses POUNCE under ``prefer_pounce`` and the pure-Rust simplex otherwise
-    (issue #356) — both expose HiGHS-convention duals. This is reporting only:
-    the recovered duals populate SolveResult sensitivity, they are not consumed
-    for bound tightening. Returns ``(None, None, None)`` if recovery is
+    (issue #356); ``backend`` names the engine to use first. All expose
+    HiGHS-convention duals. This is reporting only: the recovered duals populate
+    SolveResult sensitivity, they are not consumed for bound tightening. Returns
+    ``(None, None, None)`` if recovery is
     unavailable (no time left in ``time_limit``, solver missing, the
     fix-and-resolve LP/QP itself fails, or layout mismatch).
 
@@ -42116,7 +42390,7 @@ def _mip_recover_relaxation_duals(
     the returned dicts — they reflect the act of fixing, not feasibility of
     the original integer-feasible point.
     """
-    if backend not in (None, "highs"):
+    if backend not in (None, "highs", "simplex"):
         raise ValueError(f"unknown dual-recovery backend {backend!r}")
     if time_limit is not None and time_limit <= 0.0:
         # The caller's time limit is spent. Duals are reporting only, so recovering
@@ -42124,6 +42398,30 @@ def _mip_recover_relaxation_duals(
         # 125k-column stochastic facility-location MILP that used its whole limit).
         logger.info("MIP dual recovery skipped: no time left in the solve's time limit")
         return None, None, None
+    if backend == "simplex" and Q_orig is None:
+        # The Rust MILP route recovers with the engine that solved the MILP, as the
+        # HiGHS route does (#2795). ``prefer_pounce`` is the default NLP solver's name, so
+        # it used to send this LP to the interior point: with the integers fixed that took
+        # 6.0 s on graphpart_clique-20 after a 1.0 s search, against 6 ms here. The caller's
+        # preference stands only when the simplex does not finish.
+        t_rec = time.perf_counter()
+        duals = _mip_recover_relaxation_duals(
+            model,
+            lp_data=lp_data,
+            x_flat=x_flat,
+            n_orig=n_orig,
+            A_ub=A_ub,
+            b_ub=b_ub,
+            A_eq=A_eq,
+            b_eq=b_eq,
+            time_limit=time_limit,
+        )
+        if duals[0] is not None or not prefer_pounce:
+            return duals
+        if time_limit is not None:
+            time_limit -= time.perf_counter() - t_rec
+            if time_limit <= 0.0:
+                return duals
     try:
         if Q_orig is not None:
             # QP/MIQP dual recovery is HiGHS-free (issue #359): always POUNCE.
@@ -44514,6 +44812,10 @@ class _QPCertEvaluator:
     Rows are the matrix rows the QP backend solved: ``A_ub`` then ``A_eq``.
     """
 
+    #: The Jacobian is the stored matrix, so its entries carry no evaluation error
+    #: (:func:`_cancelled_slope_charge`).
+    rows_are_affine = True
+
     def __init__(self, obj_fn, grad_fn, A, n: int, Q=None):  # noqa: N803
         self._obj = obj_fn
         self._grad = grad_fn
@@ -44792,12 +45094,16 @@ def _project_onto_rows(
     when it does not leave every row -- equalities and inequalities alike -- at
     least as satisfied as ``x`` left it. So a returned point is never less
     feasible than ``x``.
+
+    Where the rows cannot be met over those columns, the columns resting on a bound
+    are allowed to move too: rows that pin a point onto a bound leave the backend a
+    hair inside it (``y = -1 + 6e-10`` for ``x + y == -1``, ``y - 0.55 x == -1``,
+    ``y >= -1``), and holding ``y`` there makes the system inconsistent.
     """
     m = int(A.shape[0])
     if m == 0:
         return None
     import scipy.sparse as _sps
-    from scipy.sparse.linalg import lsmr
 
     As = _sps.csr_matrix(A, dtype=np.float64)
     x = np.asarray(x, dtype=np.float64)
@@ -44825,9 +45131,37 @@ def _project_onto_rows(
     target = np.where(is_eq[rows] | (g0[rows] < cl[rows]), cl[rows], cu[rows])
     span = np.where(np.isfinite(ub - lb), ub - lb, np.inf)
     margin = 1e-9 * (1.0 + np.minimum(ax, span))
-    free = np.flatnonzero((x - lb > margin) & (ub - x > margin))
+    interior = np.flatnonzero((x - lb > margin) & (ub - x > margin))
+    movable = np.flatnonzero(ub > lb)
+
+    def attempt(free: np.ndarray) -> Optional[np.ndarray]:
+        return _row_repair_step(As, x, lb, ub, rows, target, noise, v0, free, residuals)
+
+    z = attempt(interior)
+    if z is None and movable.size > interior.size:
+        z = attempt(movable)
+    return z
+
+
+def _row_repair_step(
+    As,  # noqa: N803
+    x: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    rows: np.ndarray,
+    target: np.ndarray,
+    noise: np.ndarray,
+    v0: np.ndarray,
+    free: np.ndarray,
+    residuals: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]],
+) -> Optional[np.ndarray]:
+    """One minimum-norm step of :func:`_project_onto_rows` over the columns ``free``,
+    or ``None`` when its point fails that function's acceptance tests."""
+    from scipy.sparse.linalg import lsmr
+
     if free.size == 0:
         return None
+    ax = np.abs(x)
     AR = As[rows][:, free]  # noqa: N806
     z = x.copy()
     for _ in range(2):  # one refinement pass recovers the digits lsmr leaves
@@ -47661,8 +47995,6 @@ def _milp_is_exactly_linear_uncached(model: Model) -> bool:
     ``unbounded`` at the root. A pure-MILP engine must defer any model carrying
     nonlinear terms to the spatial / NLP path (which keeps those constraints).
     """
-    from discopt._relax.term_classifier import classify_nonlinear_terms
-
     _degree_linear, _zero_q_linear = _repr_linearity(model)
     if not _degree_linear:
         # #1614 A-21: not linear by degree, but every degree-2 piece has an exactly
@@ -47671,18 +48003,14 @@ def _milp_is_exactly_linear_uncached(model: Model) -> bool:
         # below would count the zero-coefficient product as bilinear.
         return _zero_q_linear
 
-    _nl = classify_nonlinear_terms(model)
-    if (
-        _nl.bilinear
-        or _nl.trilinear
-        or _nl.multilinear
-        or _nl.monomial
-        or _nl.fractional_power
-        or _nl.bilinear_with_fp
-        or _nl.ratio_of_products
-        or _nl.general_nl
-    ):
-        return False
+    if not _no_nonlinear_terms(model):
+        # The classifier also reports what is under a zero power, ``exp(x) ** 0``, which
+        # the degree analysis and ``extract_lp_data`` read as the constant 1. Ask the
+        # same question of the model with those written as 1.
+        from discopt._relax.term_classifier import model_with_zero_powers_as_ones
+
+        _view = model_with_zero_powers_as_ones(model)
+        return _view is not None and _milp_is_exactly_linear_uncached(_view)
 
     # Authoritative linearity backstop (defense-in-depth). The term classifier
     # above can have blind spots: a power/product over a *non-variable* base —
@@ -50035,6 +50363,7 @@ def _solve_milp_simplex(
                 b_eq=_b_eq_m,
                 time_limit=time_limit - (time.perf_counter() - t_start),
                 prefer_pounce=prefer_pounce,
+                backend="simplex",
             )
         except Exception as _exc:  # pragma: no cover - defensive
             logger.debug("simplex MILP dual recovery failed: %s", _exc)
@@ -50135,15 +50464,21 @@ def _solve_milp_simplex(
             # frontier cap is a node budget; the clock or the #291 stall slice is
             # time; a deterministic work budget is an iteration budget. Only run 1
             # reaches here (run 2 needs an incumbent), so ``_last_stop`` is its stop.
-            # A stop with no budget name (an unresolved drain, a user stop) keeps the
-            # pre-#2239 status ``time_limit``; ``termination`` says what happened.
+            # A stop with no budget name (an unresolved drain, a user stop) is
+            # ``unknown``: ``time_limit`` sent the caller after a limit that never
+            # bound, and no larger one changes the answer.
             _ns_term = _MILP_STOP_TERMINATION.get(_last_stop[0] or "")
             return SolveResult(
-                status=_ns_term if _ns_term in _MILP_STOP_STATUSES else "time_limit",
+                status=_ns_term if _ns_term in _MILP_STOP_STATUSES else "unknown",
                 termination=_ns_term,
                 algorithm_route=(
-                    "native-milp: discopt monolithic Rust MILP engine (no incumbent; searched "
-                    "the whole budget, no Python MILP tree)"
+                    "native-milp: discopt monolithic Rust MILP engine (no incumbent; "
+                    + (
+                        "searched the whole budget"
+                        if _ns_term in _MILP_STOP_STATUSES
+                        else f"stopped before the budget: {_ns_term}"
+                    )
+                    + ", no Python MILP tree)"
                 ),
                 bound=_bv_ns,
                 wall_time=time.perf_counter() - t_start,

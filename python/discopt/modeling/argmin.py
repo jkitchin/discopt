@@ -356,7 +356,12 @@ def _build_layer(
 
     else:
         obj_fn = _raw_obj
-    cons = [c for c in inner._constraints if isinstance(c, Constraint)]
+    # The evaluator's rows, in its order: the bulk rows follow the others.
+    cons = [
+        c
+        for c in (*inner._constraints, *inner._builder_linear_constraints())
+        if isinstance(c, Constraint)
+    ]
     con_fns = [compile_constraint_params(c, inner, param_index) for c in cons]
     lb, ub = _flat_bounds(inner)
     n = int(lb.size)
@@ -1042,6 +1047,7 @@ def argmin_kkt(
     method: str = "kkt",
     mpec_method: str = "gdp",
     multiplier_ub: Optional[float] = None,
+    assume_constraint_qualification: bool = False,
     prefix: str = "argmin",
 ):
     """Lower a **convex** follower into ``model`` as its KKT conditions.
@@ -1096,6 +1102,9 @@ def argmin_kkt(
         complementarity encodings refuse an unbounded multiplier rather than emit a
         vacuous big-M, so a follower with inequality rows needs either this or
         ``method="strong_duality"``.
+    assume_constraint_qualification : bool
+        Assert that a follower with a nonlinear constraint has KKT multipliers at its
+        optimum; see :class:`discopt.bilevel.BilevelProblem`.
     prefix : str
         Name prefix for the emitted follower variables and multipliers.
 
@@ -1154,7 +1163,7 @@ def argmin_kkt(
         raise ValueError("argmin_kkt(): the follower's objective is not scalar.")
 
     lower_constraints: list[Constraint] = []
-    for i, con in enumerate(inner._constraints):
+    for i, con in enumerate((*inner._constraints, *inner._builder_linear_constraints())):
         if not isinstance(con, Constraint):
             raise ValueError(
                 "argmin_kkt(): the follower carries a non-algebraic relation "
@@ -1185,6 +1194,7 @@ def argmin_kkt(
         lower_sense="min",
         prefix=prefix,
         multiplier_ub=multiplier_ub,
+        assume_constraint_qualification=assume_constraint_qualification,
     )
     problem.formulate(method=method, mpec_method=mpec_method)
     return np.array(ordered, dtype=object)
