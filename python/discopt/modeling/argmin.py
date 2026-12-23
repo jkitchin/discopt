@@ -92,7 +92,9 @@ from typing import Callable, Optional, Sequence
 
 import numpy as np
 
+from discopt._relax.scalarize import static_shape
 from discopt.modeling.core import (
+    _ELEMENTWISE_FUNCS,
     BinaryOp,
     Constant,
     Constraint,
@@ -946,17 +948,25 @@ def _remap(expr, scalars: dict, arrays: dict, params: dict):
             return base[expr.index]
         return IndexExpression(base, expr.index)
     if isinstance(expr, BinaryOp):
-        return BinaryOp(
-            expr.op,
+        return _elementwise(
+            lambda a, b: BinaryOp(expr.op, a, b),
             _remap(expr.left, scalars, arrays, params),
             _remap(expr.right, scalars, arrays, params),
         )
     if isinstance(expr, UnaryOp):
-        return UnaryOp(expr.op, _remap(expr.operand, scalars, arrays, params))
-    if isinstance(expr, FunctionCall):
-        return FunctionCall(
-            expr.func_name, *(_remap(a, scalars, arrays, params) for a in expr.args)
+        return _elementwise(
+            lambda a: UnaryOp(expr.op, a), _remap(expr.operand, scalars, arrays, params)
         )
+    if isinstance(expr, FunctionCall):
+        args = [_remap(a, scalars, arrays, params) for a in expr.args]
+        if any(isinstance(a, np.ndarray) for a in args) and (
+            expr.func_name not in _ELEMENTWISE_FUNCS
+        ):
+            raise NotImplementedError(
+                f"argmin_kkt(): the follower applies {expr.func_name!r} to a whole "
+                "array; write it over the entries, or use dm.argmin() for this follower."
+            )
+        return _elementwise(lambda *a: FunctionCall(expr.func_name, *a), *args)
     if isinstance(expr, MatMulExpression):
         left = _remap(expr.left, scalars, arrays, params)
         right = _remap(expr.right, scalars, arrays, params)
@@ -972,7 +982,8 @@ def _remap(expr, scalars: dict, arrays: dict, params: dict):
             return _fold_sum(operand, expr.axis)
         return SumExpression(operand, expr.axis)
     if isinstance(expr, SumOverExpression):
-        return SumOverExpression([_remap(t, scalars, arrays, params) for t in expr.terms])
+        terms = [_remap(t, scalars, arrays, params) for t in expr.terms]
+        return _elementwise(lambda *t: SumOverExpression(list(t)), *terms)
     if isinstance(expr, CustomCall):
         raise ValueError(
             f"argmin_kkt(): the follower contains an opaque node ({expr.name!r}). Its "
@@ -986,8 +997,38 @@ def _remap(expr, scalars: dict, arrays: dict, params: dict):
     )
 
 
-def _as_object_array(x):
-    return x if isinstance(x, np.ndarray) else np.asarray(x, dtype=object)
+def _as_object_array(x) -> np.ndarray:
+    """``x`` as an object array with one scalar expression per entry."""
+    if isinstance(x, np.ndarray):
+        return x
+    shape = static_shape(x)
+    if shape is None:
+        raise NotImplementedError(
+            f"argmin_kkt(): the shape of a {type(x).__name__} combined with a follower "
+            "array is not known; write the follower over its entries."
+        )
+    out = np.empty(shape, dtype=object)
+    for idx in np.ndindex(shape):
+        if isinstance(x, Constant):
+            out[idx] = Constant(np.asarray(x.value)[idx])
+        else:
+            out[idx] = x[idx] if idx else x
+    return out
+
+
+def _elementwise(build, *operands):
+    """``build(*operands)``, entry by entry when an operand is an object array.
+
+    An expression node must never hold a raw array of expressions: the KKT
+    differentiator would read it as data and drop its derivative.
+    """
+    if not any(isinstance(a, np.ndarray) for a in operands):
+        return build(*operands)
+    parts = np.broadcast_arrays(*(_as_object_array(a) for a in operands))
+    out = np.empty(parts[0].shape, dtype=object)
+    for idx in np.ndindex(out.shape):
+        out[idx] = build(*(p[idx] for p in parts))
+    return out
 
 
 def _fold_sum(arr: np.ndarray, axis):
@@ -1171,19 +1212,19 @@ def argmin_kkt(
                 "constraints only."
             )
         body = _remap(con.body, scalars, arrays, params)
-        if isinstance(body, np.ndarray):
-            raise NotImplementedError(
-                f"argmin_kkt(): follower constraint {i} is vector-valued. The KKT "
-                "lowering emits one multiplier per SCALAR row; write the rows "
-                "individually, or use dm.argmin() for the opaque block."
+        # One multiplier per scalar row, so a vector row is emitted entry by entry.
+        rows = body.ravel().tolist() if isinstance(body, np.ndarray) else [body]
+        for k, row in enumerate(rows):
+            # build_kkt takes '<=' and '==' only; '>=' is the same row negated.
+            tag = f"{prefix}_lower_{i}" + (f"_{k}" if isinstance(body, np.ndarray) else "")
+            lower_constraints.append(
+                Constraint(
+                    body=-row if con.sense == ">=" else row,
+                    sense="<=" if con.sense == ">=" else con.sense,
+                    rhs=0.0,
+                    name=tag,
+                )
             )
-        # build_kkt takes '<=' and '==' only; '>=' is the same row negated.
-        sense = con.sense
-        if sense == ">=":
-            body, sense = -body, "<="
-        lower_constraints.append(
-            Constraint(body=body, sense=sense, rhs=0.0, name=f"{prefix}_lower_{i}")
-        )
 
     problem = BilevelProblem(
         model,
