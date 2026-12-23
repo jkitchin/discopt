@@ -10432,7 +10432,8 @@ def _veto_split_column(sol, lb, ub, int_offsets, int_sizes):
 
     Returns ``(j, v +- 0.5)`` for the first integer column ``j`` whose node box is
     not fixed (``ub - lb >= 1``), with ``v`` the column's rounded value clipped
-    into the box; ``v + 0.5`` when ``v + 1`` is still in the box, else
+    into the box (a column whose ``v`` is 2**52 or more in size is skipped);
+    ``v + 0.5`` when ``v + 1`` is still in the box, else
     ``v - 0.5``. The tree's hint arm then splits ``x_j <= floor`` /
     ``x_j >= floor + 1``, two children that cover the box (#2387). ``None``
     when every integer column is fixed, so nothing is left to branch.
@@ -10444,7 +10445,12 @@ def _veto_split_column(sol, lb, ub, int_offsets, int_sizes):
             hi_i = math.floor(hi + 1e-9) if math.isfinite(hi) else math.inf
             if not hi_i - lo_i >= 1:
                 continue
-            v = float(min(max(round(float(sol[j])), lo_i), hi_i))
+            v = float(sol[j])
+            v = min(max(float(round(v)) if math.isfinite(v) else v, lo_i), hi_i)
+            if not abs(v) < 2.0**52:
+                # Too large to split: ``v +- 0.5`` rounds back to ``v``. The midpoint
+                # of a one-sided box runs off to infinity after enough splits.
+                continue
             return j, (v + 0.5 if v + 1 <= hi_i else v - 0.5)
     return None
 
@@ -13294,14 +13300,6 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
     _nonsmooth_vector_norms = {"norm1", "norm1.0", "norminf"}
     from discopt._relax.scalarize import static_shape
 
-    # Expressions are DAGs; without this a shared subexpression is walked once
-    # per path, which is exponential in the sharing depth. The walk is iterative,
-    # so it needs no raised recursion limit: the recursive one raised
-    # RecursionError at the default limit on 17 of the 207 in-repo corpus models
-    # (pedigree_ex1058: binary-op chains 1000 deep), on any call outside
-    # ``_scoped_deep_recursion``. Verdicts on the other 190 are unchanged.
-    seen: set[int] = set()
-
     def _nonsmooth_here(expr) -> bool:
         if isinstance(expr, UnaryOp) and expr.op == "abs":
             return True
@@ -13332,6 +13330,19 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
             return True
         return False
 
+    return _model_any_node(model, _nonsmooth_here)
+
+
+def _model_any_node(model: Model, found: Callable[[Any], bool]) -> bool:
+    """Whether ``found`` holds for a node of the objective or of a constraint body."""
+    # Expressions are DAGs; without this a shared subexpression is walked once
+    # per path, which is exponential in the sharing depth. The walk is iterative,
+    # so it needs no raised recursion limit: the recursive one raised
+    # RecursionError at the default limit on 17 of the 207 in-repo corpus models
+    # (pedigree_ex1058: binary-op chains 1000 deep), on any call outside
+    # ``_scoped_deep_recursion``. Verdicts on the other 190 are unchanged.
+    seen: set[int] = set()
+
     def _walk(root) -> bool:
         stack = [root]
         while stack:
@@ -13339,7 +13350,7 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
             if id(expr) in seen:
                 continue
             seen.add(id(expr))
-            if _nonsmooth_here(expr):
+            if found(expr):
                 return True
             for attr in ("left", "right", "operand", "base"):
                 child = getattr(expr, attr, None)
@@ -13357,6 +13368,40 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
         if body is not None and _walk(body):
             return True
     return False
+
+
+def _model_contains_norm(model: Model) -> bool:
+    """True if a body contains ``||A x + b||``, written as ``norm`` or as a square root.
+
+    Smooth everywhere but where its argument vanishes, so one NLP normally solves it;
+    a minimizer on that point is the exception :func:`_convex_tangent_resolve` serves.
+    """
+    from discopt._relax.convexity import Curvature, classify_expr
+    from discopt.modeling.core import FunctionCall
+
+    def _norm_here(expr) -> bool:
+        if not isinstance(expr, FunctionCall):
+            return False
+        if expr.func_name.startswith("norm"):
+            return True
+        return expr.func_name == "sqrt" and classify_expr(expr, model) == Curvature.CONVEX
+
+    return _model_any_node(model, _norm_here)
+
+
+def _model_contains_log_sum_exp(model: Model) -> bool:
+    """True if a body contains the logarithm of a sum with an exponential in it."""
+    from discopt._relax.convexity.rules import is_log_convex_in_x
+    from discopt.modeling.core import FunctionCall
+
+    def _lse_here(expr) -> bool:
+        return (
+            isinstance(expr, FunctionCall)
+            and expr.func_name in ("log", "log2", "log10", "log1p")
+            and is_log_convex_in_x(expr.args[0], model)
+        )
+
+    return _model_any_node(model, _lse_here)
 
 
 def _convexity_rewrites(
@@ -14126,6 +14171,20 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
         return None, "not routed: problem classification returned an unknown value", {}
     if problem_class.value not in _CONVEX_MINLP_ROUTE_CLASSES:
         return None, f"not routed: problem class {problem_class.value} is not a discrete NLP", {}
+
+    if problem_class == ProblemClass.MIQP and any(
+        v.var_type == VarType.CONTINUOUS
+        and np.any(
+            (np.asarray(v.lb, dtype=np.float64) <= -_FREE_REPAIR_FAR)
+            & (np.asarray(v.ub, dtype=np.float64) >= _FREE_REPAIR_FAR)
+        )
+        for v in model._variables
+    ):
+        # A master over a free column has no bound until enough tangents close it in,
+        # and can spend the whole time limit there. The convex MIQP tree solves each
+        # node QP outright. Random MIQPs with free columns, 4 s limit: 377 of 390
+        # solved with the route on and 394 of 406 off, in half the time.
+        return None, "not routed: MIQP with a free continuous column", {}
 
     if _convex_route_exact_milp_first_enabled():
         from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
@@ -25970,6 +26029,13 @@ def solve_model(
                 )
             return True
 
+        if _model_contains_norm(model):
+            by_tangents = _convex_tangent_resolve(
+                model, result, time_limit, t_start, gap_tolerance, abs_gap_tolerance
+            )
+            if by_tangents is not None:
+                return by_tangents
+
         if _model_contains_nonsmooth_node(model):
             # (1) Non-smooth objective/constraints (abs/min/max): a smooth
             # gradient-based solver oscillates at the kink (e.g. min |x| over
@@ -26039,6 +26105,17 @@ def solve_model(
             _root_is_convex = False
             _pure_continuous_force_spatial = True
             # Fall through to the spatial B&B below.
+        elif _model_contains_log_sum_exp(model):
+            # (4) ``log(1 + exp(u))`` in unbounded variables may have no minimizer, or
+            # no curvature to bound one with. The tree still bounds it.
+            logger.info(
+                "Convex NLP did not certify (status=%s) on a log-sum-exp model; "
+                "retrying via spatial B&B",
+                result.status,
+            )
+            _pure_continuous_is_convex = False
+            _root_is_convex = False
+            _pure_continuous_force_spatial = True
         else:
             # Nothing clearable, the model is smooth, and the NLP left a verified
             # point or stopped on a limit: return the NLP result unchanged (no
@@ -35683,6 +35760,12 @@ def _rigorous_convex_certificate(
     bound, best_x, best_f = _rigorous_bound_parts(
         evaluator, x, lam, cons, grad, lb, ub, cl, cu, obj_internal, witnesses
     )
+    if best_f - bound > max(gap_tolerance, 1e-6) * (1.0 + abs(best_f)):
+        s0 = x if best_x is None else best_x
+        bound = max(
+            bound,
+            _localized_tangent_bound(evaluator, s0, lam, cons, grad, lb, ub, cl, cu, obj_internal),
+        )
     return _rigorous_convex_certificate_from_parts(
         bound, best_x, best_f, gap_tolerance, stationarity_rel, complementarity_rel
     )
@@ -36131,6 +36214,17 @@ def _no_witness_certificate(
         if _closed(bound_r):
             return _cert(bound_r)
 
+    # 6. Localization, for a slope of rounding size facing an open side.
+    for lam_c in [lam, *candidates]:
+        bound_l = _localized_tangent_bound(
+            evaluator, x, lam_c, cons, grad, lb, ub, cl, cu, obj_internal
+        )
+        if bound_l > best_f + slack:
+            return None  # a valid bound above a feasible point: the premises failed
+        bound_r = max(bound_r, bound_l)
+        if _closed(bound_r):
+            return _cert(bound_r)
+
     # #2735: every refinement ran and the caller's tighter request is still open.
     # A bound that closes at the default tolerance is still a valid, useful bound:
     # keep it for reporting, marked open, so no caller publishes it as a
@@ -36138,6 +36232,171 @@ def _no_witness_certificate(
     if abs_tol < _DEFAULT_ABS_GAP_TOL and _closed(bound_r, _DEFAULT_ABS_GAP_TOL):
         return _cert(bound_r)._replace(gap_closed=False)
     return unbounded
+
+
+_LOCALIZE_MAX_N = 400  # dense inverse, and two evaluations per localized column
+
+
+def _localized_tangent_bound(
+    evaluator,
+    x: np.ndarray,
+    lam: np.ndarray,
+    cons: np.ndarray,
+    grad: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    cl: np.ndarray,
+    cu: np.ndarray,
+    obj_internal: Optional[float],
+) -> float:
+    """The tangent bound of ``L_r`` over a small box PROVED to hold its minimizer.
+
+    The tangent at a stationary point is ``-inf`` over an unbounded box as soon as
+    one slope is a rounding residue, so a least-squares fit in free variables had no
+    bound at all. The minimum of a convex function is in a box ``B`` around ``s``
+    when ``L_r > L_r(s)`` on every face of ``B`` interior to the declared box: a
+    segment from ``s`` to a point outside ``B`` crosses such a face, and convexity
+    makes ``L_r`` at its far end at least the value there. Each face is itself a
+    box, so ``L_r`` on it is bounded below by a tangent, rounded outward like every
+    other (:func:`_outward_tangent_bound`). Over ``B`` the residual slopes cost
+    ``|g_j|`` times its half-width, and the bound is tight.
+
+    The Hessian ``H`` only chooses where to look, never what is proved. With
+    half-widths ``r_j = rho sqrt((H^-1)_jj)`` the quadratic model rises by the same
+    ``rho^2 / 2`` on every face, at ``s +- r_j (H^-1)_{:,j} / (H^-1)_jj``, which lies
+    in ``B`` by Cauchy-Schwarz; that point anchors the face's tangent. A column at (or
+    a hair inside) a bound its slope pushes against is held there and keeps its
+    declared range, as does one without curvature. How large a slope counts as a push
+    is a guess, so three are tried: any; more than noise, for a bound that is active
+    with a zero multiplier; and none. ``-inf`` when ``H`` is singular on the other
+    columns or no ``rho`` tried separates the faces.
+    """
+    n = x.size
+    m = cons.size
+    if n == 0 or n > _LOCALIZE_MAX_N:
+        return float(-np.inf)
+    lam_r, shift, lo, hi, _viol, _vt, _f = _relaxed_lagrangian_setup(
+        evaluator, x, lam, cons, lb, ub, cl, cu, obj_internal
+    )
+    side = np.where(lam_r > 0.0, cu, np.where(lam_r < 0.0, cl, 0.0))
+    shift_mag = float(np.sum(np.abs(lam_r[lam_r != 0.0] * side[lam_r != 0.0])))
+    n_val = 2 * m + 2
+    region = _CERT_PROOF_REGION.get()
+    eps = np.finfo(np.float64).eps
+
+    def _tangent(p: np.ndarray):
+        """``(value, value_mag, slope, eval_mag, slope_err)`` of ``L_r`` at ``p``, or
+        ``None`` where no valid tangent is available."""
+        if region is not None and not region.contains(p):
+            return None
+        f_p = float(evaluator.evaluate_objective(p))
+        gf = np.asarray(evaluator.evaluate_gradient(p), dtype=np.float64)
+        if not (np.isfinite(f_p) and np.all(np.isfinite(gf))):
+            return None
+        val, mag, jac = f_p, abs(f_p), None
+        if m > 0:
+            c_p = np.asarray(evaluator.evaluate_constraints(p), dtype=np.float64)
+            jac = _cert_jacobian(evaluator, p, m, n)
+            val = f_p + float(lam_r @ c_p) - shift
+            mag += float(np.abs(lam_r) @ np.abs(c_p)) + shift_mag
+        g, err, s_mag = _lagrangian_slope(gf, jac, lam_r if m > 0 else None)
+        e_mag = float(np.abs(p) @ s_mag)
+        noise = _cancelled_slope_charge(evaluator, p, lam_r, gf, m)
+        if noise is not None:
+            err, e_mag = err + noise.slope_err, e_mag + noise.value_mag
+        if not (np.isfinite(val) and np.all(np.isfinite(g))):
+            return None
+        return val, mag, g, e_mag, err
+
+    def _hessian(p: np.ndarray) -> Optional[np.ndarray]:
+        h = _support_hessian(evaluator, p, lam_r if m > 0 else np.zeros(0), n)
+        if h is None:
+            return None
+        dense = h.toarray() if _sp_issparse(h) else np.asarray(h, dtype=np.float64)
+        return dense if dense.shape == (n, n) and np.all(np.isfinite(dense)) else None
+
+    def _attempt(hold_above: float) -> float:
+        s = np.clip(np.asarray(x, dtype=np.float64), lo, hi)
+        held = np.zeros(n, dtype=bool)
+        at_s = _tangent(s)
+        for _ in range(4):  # Newton on the columns not held at a bound
+            H = _hessian(s)  # noqa: N806
+            if at_s is None or H is None:
+                return float(-np.inf)
+            g = at_s[2]
+            near, push = 1e-6 * (1.0 + np.abs(s)), hold_above * (1.0 + abs(at_s[0]))
+            low, high = (g > push) & (s - lo <= near), (g < -push) & (hi - s <= near)
+            s = np.where(low, lo, np.where(high, hi, s))
+            held = low | high
+            idx = np.flatnonzero(~held & (lo < hi) & (np.diag(H) > 0.0))
+            if idx.size == 0:
+                return float(-np.inf)
+            step = np.linalg.lstsq(H[np.ix_(idx, idx)], -g[idx], rcond=None)[0]
+            s = s.copy()
+            s[idx] += step
+            s = np.clip(s, lo, hi)
+            at_s = _tangent(s)
+        H = _hessian(s)  # noqa: N806
+        if at_s is None or H is None:
+            return float(-np.inf)
+        val_s, mag_s, g_s, e_s, err_s = at_s
+        top = val_s + 2.0 * (n_val + 4) * eps * (abs(val_s) + mag_s + e_s)
+        idx = np.flatnonzero(~held & (lo < hi) & (np.diag(H) > 0.0))
+        if idx.size == 0:
+            return float(-np.inf)
+        d = 1.0 / np.sqrt(np.diag(H)[idx])
+        scaled = d[:, None] * H[np.ix_(idx, idx)] * d[None, :]
+        if float(np.linalg.eigvalsh(scaled)[0]) <= 1e-12 * idx.size:
+            return float(-np.inf)
+        inv = d[:, None] * np.linalg.inv(scaled) * d[None, :]
+        v = np.diag(inv)
+        if not (np.all(np.isfinite(inv)) and np.all(v > 0.0)):
+            return float(-np.inf)
+
+        for rho in (1e-4, 1e-3, 1e-2, 1e-1, 1.0):
+            r = rho * math.sqrt(1.0 + abs(val_s)) * np.sqrt(v)
+            b_lo, b_hi = lo.copy(), hi.copy()
+            b_lo[idx] = np.maximum(lo[idx], s[idx] - r)
+            b_hi[idx] = np.minimum(hi[idx], s[idx] + r)
+            proved = True
+            for k, j in enumerate(idx):
+                for sign in (-1.0, 1.0):
+                    face = b_lo[j] if sign < 0.0 else b_hi[j]
+                    if face == (lo[j] if sign < 0.0 else hi[j]):
+                        continue  # the declared bound itself: nothing lies beyond it
+                    p = s.copy()
+                    p[idx] += sign * r[k] * inv[:, k] / v[k]
+                    p = np.clip(p, b_lo, b_hi)
+                    p[j] = face
+                    f_lo, f_hi = b_lo.copy(), b_hi.copy()
+                    f_lo[j] = f_hi[j] = face
+                    at_p = _tangent(p)
+                    if at_p is None:
+                        proved = False
+                        break
+                    val_p, mag_p, g_p, e_p, err_p = at_p
+                    if not (
+                        _outward_tangent_bound(val_p, mag_p, n_val, g_p, p, f_lo, f_hi, e_p, err_p)
+                        > top
+                    ):
+                        proved = False
+                        break
+                if not proved:
+                    break
+            if proved:
+                return float(
+                    _outward_tangent_bound(val_s, mag_s, n_val, g_s, s, b_lo, b_hi, e_s, err_s)
+                )
+        return float(-np.inf)
+
+    try:
+        for hold_above in (0.0, 1e-6, float(np.inf)):
+            bound = _attempt(hold_above)
+            if np.isfinite(bound):
+                return bound
+    except np.linalg.LinAlgError:
+        pass
+    return float(-np.inf)
 
 
 def _active_row_multipliers(
@@ -36796,6 +37055,77 @@ def _convex_polish_resolve(
         return None
     polished.convex_fast_path = True
     return polished
+
+
+def _convex_tangent_resolve(
+    model: Model,
+    result: SolveResult,
+    time_limit: float,
+    t_start: float,
+    gap_tolerance: float,
+    abs_gap_tol: Optional[float],
+) -> Optional[SolveResult]:
+    """Solve a convex model the single NLP left uncertified by tangent planes.
+
+    For a model with a norm (:func:`_model_contains_norm`), whose minimizer may sit
+    where the norm has no gradient. ``None`` unless it closes the gap: see
+    :mod:`discopt.solvers.convex_cutting_plane`.
+    """
+    from discopt.modeling.core import ObjectiveSense
+    from discopt.solvers.convex_cutting_plane import solve_convex_by_tangents
+    from discopt.warm_start import primal_point_from_result
+
+    evaluator = _make_evaluator(model)
+    n = int(evaluator.n_variables)
+    refuse, region = _termwise_certificate_region(model, n)
+    if refuse:
+        return None
+    lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in model._variables])
+    ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in model._variables])
+    if lb.size != n:
+        return None
+    implied = _fbbt_implied_box(model, n)
+    if implied is not None:
+        lb, ub = np.maximum(lb, implied[0]), np.minimum(ub, implied[1])
+        if np.any(lb > ub):
+            return None
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    abs_tol = _DEFAULT_ABS_GAP_TOL if abs_gap_tol is None else float(abs_gap_tol)
+    starts = [np.zeros(n)]
+    if result.x is not None:
+        starts.insert(0, primal_point_from_result(model, result))
+    out = solve_convex_by_tangents(
+        evaluator,
+        lb,
+        ub,
+        np.asarray(cl, dtype=np.float64),
+        np.asarray(cu, dtype=np.float64),
+        starts,
+        lambda obj, bound: _gap_values_converged(obj, bound, gap_tolerance, abs_tol),
+        t_start + time_limit,
+        in_region=(lambda _p: True) if region is None else region.contains,
+    )
+    if out is None:
+        return None
+    logger.info("Convex model with a norm solved by tangent planes: %d LPs", out.iterations)
+    objective_spec = model._objective
+    if objective_spec is None:
+        return None
+    sign = -1.0 if objective_spec.sense == ObjectiveSense.MAXIMIZE else 1.0
+    objective, bound = sign * out.objective, sign * out.bound
+    return SolveResult(
+        status="optimal",
+        objective=objective,
+        bound=bound,
+        bound_valid=True,
+        bound_source="convex_proof",
+        gap=_relative_gap_from_objective_bound(objective, bound),
+        gap_certified=True,
+        x=_unpack_solution(model, out.x),
+        wall_time=time.perf_counter() - t_start,
+        node_count=0,
+        convex_fast_path=True,
+    )
 
 
 #: Below this much of ``time_limit`` left, a stalled ``gauss_newton="auto"`` solve
@@ -46027,6 +46357,33 @@ def _solve_milp_gurobi(
     return SolveResult(status="error", wall_time=wall_time, node_count=result.node_count)
 
 
+def _separable_curvature(P) -> Optional[np.ndarray]:  # noqa: N803
+    """A diagonal ``D >= 0`` with ``P - diag(D)`` PSD, or ``None``.
+
+    Positive on every column ``P`` touches; a zero row and column stay zero.
+
+    With ``S = diag(P)^(1/2)`` and ``C = S^-1 P S^-1``, ``P - mu S^2`` is PSD whenever
+    ``mu <= lambda_min(C)``. ``C`` has unit diagonal, so a computed eigenvalue is off
+    by a small multiple of ``n^2 eps``; requiring it to exceed ``1e-8 n`` and using
+    half of it leaves far more room than that, and than the rounding of the
+    entries of an expanded ``P``. Dense, so capped in size.
+    """
+    n = P.shape[0]
+    if n == 0 or n > _NEWTON_SUPPORT_DENSE_MAX_N:
+        return None
+    dense = np.asarray(P.toarray() if _sp_issparse(P) else P, dtype=np.float64)
+    diag = np.diag(dense)
+    on = np.any(dense != 0.0, axis=0) | np.any(dense != 0.0, axis=1)
+    if not (np.all(np.isfinite(dense)) and np.any(on) and np.all(diag[on] > 0.0)):
+        return None
+    s = np.sqrt(diag[on])
+    sub = dense[np.ix_(on, on)]
+    mu = float(np.linalg.eigvalsh(0.5 * (sub + sub.T) / np.outer(s, s))[0])
+    if not mu > 1e-8 * n:
+        return None
+    return np.asarray(0.5 * mu * diag, dtype=np.float64)
+
+
 def _convex_qp_node_lower_bound(
     P,  # noqa: N803
     c,
@@ -46096,8 +46453,19 @@ def _convex_qp_node_lower_bound(
     diagP = Pm.diagonal() if _sp_issparse(Pm) else np.diag(Pm)  # noqa: N806
     rowsum = np.asarray(absP.sum(axis=1), dtype=np.float64).ravel()
     D = np.maximum(0.0, diagP - (rowsum - np.abs(diagP)))  # noqa: N806
+    # On a wide (or open: the default box is 2e20) column without curvature in ``D``
+    # a slope of rounding size costs a useless bound. The eigenvalue form covers every
+    # column; each is valid, so the better one counts.
+    curvatures = [D]
+    if np.any((D <= 0.0) & ~(hi - lo <= 1e6)):
+        D_eig = _separable_curvature(Pm)  # noqa: N806
+        if D_eig is not None:
+            curvatures.append(D_eig)
 
     def _box_term(g: np.ndarray) -> tuple[float, float]:
+        return max((_box_term_with(g, d) for d in curvatures), key=lambda t: t[0])
+
+    def _box_term_with(g: np.ndarray, D: np.ndarray) -> tuple[float, float]:  # noqa: N803
         if not np.all(np.isfinite(g)):
             return -np.inf, 0.0
         dlo, dhi = lo - x, hi - x

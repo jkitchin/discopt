@@ -29,6 +29,21 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Convex models with unbounded variables are certified.** Least squares, convex QPs,
+  mixed-integer convex QPs and quadratics plus `exp` in free variables reached the optimum but
+  came back `feasible` or `iteration_limit` with no bound, because a rounding-size slope over an
+  infinite range has no finite minimum. The bound is now taken over a small box proved to
+  hold the minimizer. A MIQP with a free continuous variable goes to the MIQP tree instead
+  of outer approximation, which could spend the whole time limit on it.
+- **Regularized logistic regression is recognized as convex.** `log` of a sum of exponentials of
+  convex terms, as in `log(1 + exp(u))`, now has a convexity rule, so these fits solve as one
+  convex NLP rather than by spatial branch and bound.
+- **A norm that is zero at the optimum is certified.** `norm(M @ x + b)` has no gradient where its
+  argument vanishes, and the NLP stopped there with `iteration_limit`. Such models are finished
+  by tangent planes, whose bound is checked independently of the LP solver. Robust
+  counterparts over ellipsoids benefit too, including one with a zero covariance.
+- **Two crashes.** `solve` raised `OverflowError` on some models with unbounded integers, and
+  `compute_iis` could raise "HiGHS rejected the master model".
 - **No certificate at a pole that an outer function makes finite.** `exp(log(x))`,
   `tanh(1/x)` and `x / (1/x)` evaluate to an ordinary number at `x = 0`, because
   `exp(-inf)` and `1/inf` are 0. `min exp(log(x))` over integer `x` in `[0, 3]` certified 0
