@@ -10,7 +10,12 @@ whole feasible set, so a nonnegative combination of them, minimized over the box
 lower bound whatever the LP solver did; its duals only pick the combination. Anchors are the LP
 optimum and the point where the segment from it to a known feasible point enters the
 feasible set (Veinott 1967; Kronqvist, Lundell and Westerlund 2016), which is also the
-incumbent. The caller must have PROVED the model convex; nothing here checks it.
+incumbent.
+
+The caller must have PROVED the model convex; nothing here checks it. That includes every
+equality row (``cl == cu``) being AFFINE: an equality is used from both sides, and the
+tangent of a curved row holds on one side only. The convexity classifier calls a model
+convex only when its equalities are affine.
 """
 
 from __future__ import annotations
