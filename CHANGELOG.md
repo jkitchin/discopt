@@ -29,6 +29,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`time_limit` holds when HiGHS stops responding in a MILP cross-check (#2819).** The second,
+  presolve-free HiGHS solve that confirms a pure-MILP certificate could loop at the root node and
+  ignore its limit, so `Model.solve(time_limit=20)` never returned. It is now abandoned 5 s (or
+  10% of its run time, if longer) after its stop falls due. The solution is returned uncertified.
+  The abandoned thread can keep a core busy until the process exits.
 - **No certificate at a pole that an outer function makes finite.** `exp(log(x))`,
   `tanh(1/x)` and `x / (1/x)` evaluate to an ordinary number at `x = 0`, because
   `exp(-inf)` and `1/inf` are 0. `min exp(log(x))` over integer `x` in `[0, 3]` certified 0
