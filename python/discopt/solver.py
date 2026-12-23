@@ -5507,6 +5507,12 @@ def _try_native_spatial_kernel(
     if _kernel_pseudocost_branching_enabled():
         solve_kwargs["pseudocost_branching"] = True
         solve_kwargs["pseudocost_reliability"] = _kernel_pseudocost_reliability()
+        # #2847: rank by inference where LP gains are small against the open gap.
+        if _kernel_inference_branching_enabled():
+            solve_kwargs["inference_weight"] = _KERNEL_INFERENCE_WEIGHT
+        # #2847: strong-branching LPs start from the node's basis, iteration-capped.
+        if _kernel_strong_branch_warm_enabled():
+            solve_kwargs["strong_branch_warm"] = True
     # ``deterministic`` makes every role-2 wall budget inert; the kernel's one
     # clock-read decision besides its deadline (the reliability pass's
     # affordability test) is one of them, so it is handed the mode too.
@@ -16386,6 +16392,38 @@ def _kernel_pseudocost_reliability() -> int:
     23 s (0: 30 s, 4: 30.5 s) and genpooling_meyer04's bound at 747,372 (0: 688,825);
     4 certified nvs19 at 60 s but slowed st_e31 back to 30 s."""
     return max(0, int(os.environ.get("DISCOPT_KERNEL_PSEUDOCOST_RELIABILITY", "1") or 0))
+
+
+#: #2847: weight of a side's relative box reduction next to its relative LP gain in the
+#: kernel's integer branching score (``SpatialTreeConfig::inference_weight``).
+_KERNEL_INFERENCE_WEIGHT = 0.3
+
+
+def _kernel_inference_branching_enabled() -> bool:
+    """#2847: ``DISCOPT_KERNEL_INFERENCE_BRANCHING``: add what bound propagation closed
+    after earlier branchings to the kernel's integer branching score.
+
+    Pseudocosts are all zero while the LP bound does not move, and the pick then falls
+    to the lowest column index. Branching order only, so no bound or verdict rests on
+    it. Default OFF until its section-5 ON/OFF panel has passed; a cert-clean panel
+    that is not harmful turns it on, otherwise it is retired. Read at call time.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_INFERENCE_BRANCHING", default=False)
+
+
+def _kernel_strong_branch_warm_enabled() -> bool:
+    """#2847: ``DISCOPT_KERNEL_STRONG_BRANCH_WARM``: start the kernel's strong-branching
+    LPs from the branched node's basis, with an iteration cap, instead of from scratch.
+
+    Those LPs only fill pseudocosts, so no bound or verdict rests on them. Default OFF
+    until its section-5 ON/OFF panel has passed, as for
+    ``DISCOPT_KERNEL_INFERENCE_BRANCHING``. Read at call time.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return _env_flag("DISCOPT_KERNEL_STRONG_BRANCH_WARM", default=False)
 
 
 def _kernel_convex_cut_rounds() -> Optional[tuple[int, int]]:

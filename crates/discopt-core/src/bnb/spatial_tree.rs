@@ -423,6 +423,19 @@ pub struct SpatialTreeConfig {
     /// recorded as observations (at most `STRONG_BRANCH_CANDIDATES` per node, and
     /// skipped unless ~512 more nodes fit in the time left). `0` is plain pseudocost branching.
     pub pseudocost_reliability: usize,
+    /// #2847 (`DISCOPT_KERNEL_INFERENCE_BRANCHING`): weight, under
+    /// `pseudocost_branching` with propagation on, of what propagation closes after
+    /// a branch next to the share of the gap the LP bound is expected to close; `0`
+    /// (the default) is the pseudocost score alone. See [`pseudocost_ranking`].
+    /// Branching order only: every child pair still covers its parent box.
+    pub inference_weight: f64,
+    /// #2847 (`DISCOPT_KERNEL_STRONG_BRANCH_WARM`): start each strong-branching child
+    /// LP from the branched node's own optimal basis (dual simplex, the start the
+    /// child itself gets under [`Self::warm_start_children`]) instead of from
+    /// scratch, and stop it at twice the mean node pivots. Off (the default) is the
+    /// cold, uncapped solve. The child LPs only fill the pseudocosts, so this moves
+    /// no bound.
+    pub strong_branch_warm: bool,
     /// `solve(deterministic=True)`: take no decision that reads the clock other than
     /// the role-1 [`Self::deadline`]. Today that is the reliability pass's
     /// affordability test (~512 more nodes in the time left), which otherwise makes
@@ -610,6 +623,8 @@ impl Default for SpatialTreeConfig {
             scale_free_branching: false,
             pseudocost_branching: false,
             pseudocost_reliability: 0,
+            inference_weight: 0.0,
+            strong_branch_warm: false,
             deterministic: false,
             warm_start_children: false,
             cut_rounds_root: 0,
@@ -1285,6 +1300,10 @@ pub fn solve_spatial_tree_proved(
     // their observation counts. Read only under `config.pseudocost_branching`.
     let mut pc_sum = [vec![0.0f64; spec.n_cols], vec![0.0f64; spec.n_cols]];
     let mut pc_cnt = [vec![0usize; spec.n_cols], vec![0usize; spec.n_cols]];
+    // #2847: what propagation closed after branching each column, per side.
+    let use_inference =
+        config.pseudocost_branching && config.run_propagation && config.inference_weight > 0.0;
+    let mut inference = InferenceHistory::new(if use_inference { spec.n_cols } else { 0 });
     // #1970: spatial pseudocosts, the same layout, per unit of width cut off.
     let mut spc_sum = [vec![0.0f64; spec.n_cols], vec![0.0f64; spec.n_cols]];
     let mut spc_cnt = [vec![0usize; spec.n_cols], vec![0usize; spec.n_cols]];
@@ -1529,6 +1548,9 @@ pub fn solve_spatial_tree_proved(
         let observed_pre =
             (observer.is_some() && config.run_propagation).then(|| (lo.clone(), hi.clone()));
         let observed_cutoff = incumbent;
+        let inference_pre = br
+            .filter(|_| use_inference)
+            .map(|(col, up, _)| (col, up, lo.clone(), hi.clone()));
         let live = if !config.run_propagation {
             true
         } else if config.dual_proof_propagation && !dp_pool.rows.is_empty() {
@@ -1557,6 +1579,10 @@ pub fn solve_spatial_tree_proved(
         } else {
             propagate_spec_fixpoint(spec, &mut lo, &mut hi, incumbent, config.propagation_rounds)
         };
+        if let Some((col, up, plo, phi)) = &inference_pre {
+            let after = live.then_some((&lo[..], &hi[..]));
+            inference.record(*col, *up, box_reduction((plo, phi), after));
+        }
         if !live {
             let contrib = incumbent.unwrap_or(f64::INFINITY).max(parent_bound);
             global_lb_closed = global_lb_closed.min(contrib);
@@ -1966,7 +1992,23 @@ pub fn solve_spatial_tree_proved(
                     per_node * 512 <= left
                         && node_time * (2 * STRONG_BRANCH_CANDIDATES as u32) <= left / 32
                 });
+            if use_inference {
+                inference_init(
+                    spec,
+                    x,
+                    (&lo, &hi),
+                    incumbent,
+                    config,
+                    &node_opts,
+                    &mut inference,
+                );
+            }
             if config.pseudocost_reliability > 0 && bound.is_finite() && affordable {
+                let warm = config.strong_branch_warm.then(|| StrongBranchStart {
+                    basis: &node.basis,
+                    max_iter: (2 * n_node_pivots / node_count.max(1))
+                        .clamp(STRONG_BRANCH_MIN_ITER, STRONG_BRANCH_MAX_ITER),
+                });
                 n_lp_solves += strong_branch_init(
                     spec,
                     x,
@@ -1976,10 +2018,15 @@ pub fn solve_spatial_tree_proved(
                     config,
                     &node_opts,
                     (&mut pc_sum, &mut pc_cnt),
+                    &inference,
+                    warm,
                     &node_cuts,
                 );
             }
-            frac_int = pseudocost_pick(spec, x, config.int_tol, &pc_sum, &pc_cnt);
+            let gap = incumbent.map(|inc| (inc - bound).max(0.0));
+            frac_int = pseudocost_ranking(spec, x, config, (&pc_sum, &pc_cnt), &inference, gap)
+                .first()
+                .copied();
             n_pseudocost_picks += 1;
         }
         // (b) every lifted term McCormick-tight — fixed-width EnvTerms and the
@@ -3119,20 +3166,146 @@ fn spatial_score_pick(
     best.map(|(_, c)| c)
 }
 
-/// #1913: the fractional integer column with the largest pseudocost product score
+/// #2847: per column and side, what bound propagation closed right after branching
+/// on it -- the inference history of SCIP's reliability pseudocost rule (Achterberg,
+/// Koch & Martin 2005; Achterberg 2007, section 5.10).
+///
+/// Pseudocosts carry no information while the LP bound does not move, and that can
+/// last thousands of nodes: on facility location with products of assignment
+/// binaries and distances (MINLPLib `sfacloc2_*`) the LP bound stays 0 until many
+/// binaries are fixed, every score is the same `EPS * EPS`, and the pick fell to the
+/// lowest column index. Relabelling the binaries of `sfacloc2_4_95` moved the 40 s
+/// bound between 0.40 and 5.28.
+///
+/// The measure is [`box_reduction`], not SCIP's count of tightened bounds: on that
+/// class every assignment tightens the same columns and only the amount differs.
+struct InferenceHistory {
+    sum: [Vec<f64>; 2],
+    cnt: [Vec<usize>; 2],
+}
+
+impl InferenceHistory {
+    fn new(n_cols: usize) -> Self {
+        Self {
+            sum: [vec![0.0; n_cols], vec![0.0; n_cols]],
+            cnt: [vec![0; n_cols], vec![0; n_cols]],
+        }
+    }
+
+    fn record(&mut self, col: usize, up: bool, reduction: f64) {
+        self.sum[usize::from(up)][col] += reduction;
+        self.cnt[usize::from(up)][col] += 1;
+    }
+
+    /// Whether either side of `col` was never observed.
+    fn unobserved(&self, col: usize) -> bool {
+        self.cnt[0][col].min(self.cnt[1][col]) == 0
+    }
+
+    /// Mean reduction on one side of `col`; 0 when it was never observed.
+    fn mean(&self, up: bool, col: usize) -> f64 {
+        let d = usize::from(up);
+        match self.cnt[d][col] {
+            0 => 0.0,
+            n => self.sum[d][col] / n as f64,
+        }
+    }
+}
+
+/// Sum over the columns of the fraction of its width a box lost, from `(lo, hi)` to
+/// `after`. A column that went from open to finite counts 1, and an empty box
+/// (`None`) counts 1 for every column that still had width.
+fn box_reduction((lo, hi): (&[f64], &[f64]), after: Option<(&[f64], &[f64])>) -> f64 {
+    // The LP layer's infinite bound.
+    const OPEN: f64 = 1e20;
+    let mut total = 0.0;
+    for j in 0..lo.len() {
+        let w = hi[j] - lo[j];
+        if w.is_nan() || w <= 0.0 {
+            continue;
+        }
+        total += match after {
+            None => 1.0,
+            Some((alo, ahi)) => {
+                let aw = (ahi[j] - alo[j]).max(0.0);
+                let open = |l: f64, h: f64| l <= -OPEN || h >= OPEN;
+                if open(alo[j], ahi[j]) {
+                    0.0
+                } else if open(lo[j], hi[j]) {
+                    1.0
+                } else {
+                    ((w - aw) / w).clamp(0.0, 1.0)
+                }
+            }
+        };
+    }
+    total
+}
+
+/// #2847: propagate both children of every fractional integer column whose
+/// inference was never observed, and record what each closed. No LP is solved, and
+/// each column is probed once per tree.
+fn inference_init(
+    spec: &SpatialKernelSpec,
+    x: &[f64],
+    (lo, hi): (&[f64], &[f64]),
+    incumbent: Option<f64>,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    inference: &mut InferenceHistory,
+) {
+    for (j, &is_int) in spec.integrality.iter().enumerate().take(spec.n_cols) {
+        if !is_int || (x[j] - x[j].round()).abs() <= config.int_tol || !inference.unobserved(j) {
+            continue;
+        }
+        if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+            return;
+        }
+        for up in [false, true] {
+            let mut l2 = lo.to_vec();
+            let mut h2 = hi.to_vec();
+            if up {
+                l2[j] = x[j].ceil();
+            } else {
+                h2[j] = x[j].floor();
+            }
+            let (l1, h1) = (l2.clone(), h2.clone());
+            let live = l2[j] <= h2[j]
+                && propagate_spec_fixpoint(
+                    spec,
+                    &mut l2,
+                    &mut h2,
+                    incumbent,
+                    config.propagation_rounds,
+                );
+            let after = live.then_some((&l2[..], &h2[..]));
+            inference.record(j, up, box_reduction((&l1, &h1), after));
+        }
+    }
+}
+
+/// #1913: the fractional integer columns by decreasing pseudocost product score
 /// `max(f_down * pc_down, eps) * max(f_up * pc_up, eps)` (Achterberg, Koch & Martin
 /// 2005), ties to the lowest index. A side never observed takes the mean of the
 /// observed pseudocosts on that side, or 1 before any observation, so the first
 /// choices fall back to the most balanced fractionality. Not `branching::Pseudocosts`:
 /// its unobserved default is a fixed 1.0, which on an objective scaled like nvs17's
 /// (gains ~1e3 per unit) ranks every unobserved column last, so it is never tried.
-fn pseudocost_pick(
+///
+/// #2847: with `config.inference_weight = w > 0` a side scores
+/// `min(1, dist * pc / gap) + w * reduction / max_reduction` and the two sides are
+/// multiplied (`gap` is `incumbent - bound`, or the largest expected gain without an
+/// incumbent; `max_reduction` is over the candidates, see [`InferenceHistory`]). The
+/// pseudocost part is the share of the open gap the branch is expected to close, so
+/// inference decides while LP gains are negligible and fades as they grow.
+fn pseudocost_ranking(
     spec: &SpatialKernelSpec,
     x: &[f64],
-    int_tol: f64,
-    pc_sum: &[Vec<f64>; 2],
-    pc_cnt: &[Vec<usize>; 2],
-) -> Option<usize> {
+    config: &SpatialTreeConfig,
+    (pc_sum, pc_cnt): (&[Vec<f64>; 2], &[Vec<usize>; 2]),
+    inference: &InferenceHistory,
+    gap: Option<f64>,
+) -> Vec<usize> {
     let mean = |d: usize| {
         let (s, n) = pc_sum[d]
             .iter()
@@ -3156,22 +3329,60 @@ fn pseudocost_pick(
         }
     };
     const EPS: f64 = 1e-6;
-    let mut best: Option<(f64, usize)> = None;
+    let mut cands: Vec<(f64, usize)> = Vec::new();
     for (j, &is_int) in spec.integrality.iter().enumerate().take(spec.n_cols) {
-        if !is_int || (x[j] - x[j].round()).abs() <= int_tol {
+        if !is_int || (x[j] - x[j].round()).abs() <= config.int_tol {
             continue;
         }
         let f = x[j] - x[j].floor();
         let score = (f * pc(0, j)).max(EPS) * ((1.0 - f) * pc(1, j)).max(EPS);
-        if best.map(|(b, _)| score > b).unwrap_or(true) {
-            best = Some((score, j));
+        cands.push((score, j));
+    }
+    if config.inference_weight > 0.0 && !inference.cnt[0].is_empty() {
+        // The largest reduction either side of a candidate was seen to make, and the
+        // largest expected gain, which stands in for the gap without an incumbent.
+        let mut top = 0.0f64;
+        let mut gain = 0.0f64;
+        for &(_, j) in &cands {
+            let f = x[j] - x[j].floor();
+            top = top
+                .max(inference.mean(false, j))
+                .max(inference.mean(true, j));
+            gain = gain.max(f * pc(0, j)).max((1.0 - f) * pc(1, j));
+        }
+        let scale = gap.unwrap_or(gain);
+        let share = |v: f64, of: f64| if of > 0.0 { (v / of).min(1.0) } else { 0.0 };
+        for (s, j) in cands.iter_mut() {
+            let f = x[*j] - x[*j].floor();
+            let side = |up: bool, dist: f64| {
+                let g = share(dist * pc(usize::from(up), *j), scale);
+                (g + config.inference_weight * share(inference.mean(up, *j), top)).max(EPS)
+            };
+            *s = side(false, f) * side(true, 1.0 - f);
         }
     }
-    best.map(|(_, j)| j)
+    // Largest score first; ties to the lowest index.
+    cands.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+    cands.into_iter().map(|(_, j)| j).collect()
 }
 
 /// #1913: most candidates strong-branched at one node by [`strong_branch_init`].
 const STRONG_BRANCH_CANDIDATES: usize = 8;
+
+/// #2847: iteration cap of a warm-started strong-branching LP, twice the mean pivots
+/// of a node LP clamped to this range (SCIP's `relpscost` rule, whose cap is 500).
+const STRONG_BRANCH_MIN_ITER: usize = 100;
+const STRONG_BRANCH_MAX_ITER: usize = 500;
+
+/// What a warm strong-branching LP starts from, and how long it may run.
+struct StrongBranchStart<'a> {
+    basis: &'a Basis,
+    max_iter: usize,
+}
 
 /// #1913 reliability initialisation: for the (at most [`STRONG_BRANCH_CANDIDATES`])
 /// best-scoring fractional integer columns observed fewer than
@@ -3191,6 +3402,8 @@ fn strong_branch_init(
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
     (pc_sum, pc_cnt): (&mut [Vec<f64>; 2], &mut [Vec<usize>; 2]),
+    inference: &InferenceHistory,
+    warm: Option<StrongBranchStart<'_>>,
     cuts: &[FixedRow],
 ) -> usize {
     let rel = config.pseudocost_reliability;
@@ -3211,6 +3424,20 @@ fn strong_branch_init(
             .unwrap_or(Ordering::Equal)
             .then(a.1.cmp(&b.1))
     });
+    // #2847: with the inference score, the columns the pick would rank first.
+    if config.inference_weight > 0.0 && !inference.cnt[0].is_empty() {
+        let gap = incumbent.map(|inc| (inc - bound).max(0.0));
+        let rank = pseudocost_ranking(spec, x, config, (&*pc_sum, &*pc_cnt), inference, gap);
+        cands.sort_by_key(|&(_, j)| rank.iter().position(|&r| r == j));
+    }
+    // The child LPs feed scores only, so under the warm start they stop at the
+    // iteration cap and skip the slack-basis re-solve.
+    let mut capped = opts.clone();
+    if let Some(w) = &warm {
+        capped.max_iter = capped.max_iter.min(w.max_iter);
+    }
+    let slack_retry = config.node_lp_slack_retry && warm.is_none();
+    let basis = warm.map(|w| w.basis);
     let pruned_gain = incumbent.map_or(bound.abs().max(1.0), |inc| (inc - bound).max(0.0));
     let mut n_lp = 0usize;
     for &(_, j) in cands.iter().take(STRONG_BRANCH_CANDIDATES) {
@@ -3244,10 +3471,10 @@ fn strong_branch_init(
                     &l2,
                     &h2,
                     false,
-                    opts,
-                    None,
+                    &capped,
+                    basis,
                     cuts,
-                    config.node_lp_slack_retry,
+                    slack_retry,
                 );
                 n_lp += child.n_lp_solves;
                 match verdict_for(child.status) {
@@ -4261,14 +4488,75 @@ mod tests {
         let x = [1.1, 2.5, 3.0, 0.5];
         let zero_s = [vec![0.0; 4], vec![0.0; 4]];
         let zero_n = [vec![0usize; 4], vec![0usize; 4]];
-        assert_eq!(pseudocost_pick(&spec, &x, 1e-5, &zero_s, &zero_n), Some(1));
+        let pick = |x: &[f64], s: &[Vec<f64>; 2], n: &[Vec<usize>; 2]| {
+            let cfg = SpatialTreeConfig::default();
+            let r = pseudocost_ranking(&spec, x, &cfg, (s, n), &InferenceHistory::new(0), None);
+            r.first().copied()
+        };
+        assert_eq!(pick(&x, &zero_s, &zero_n), Some(1));
         // Column 0 has gained 10 per unit on both sides, column 1 only 0.1.
         let s = [vec![10.0, 0.1, 0.0, 0.0], vec![10.0, 0.1, 0.0, 0.0]];
         let n = [vec![1, 1, 0, 0], vec![1, 1, 0, 0]];
-        assert_eq!(pseudocost_pick(&spec, &x, 1e-5, &s, &n), Some(0));
+        assert_eq!(pick(&x, &s, &n), Some(0));
         // No fractional integer column: nothing to pick.
         let xi = [1.0, 2.0, 3.0, 0.5];
-        assert_eq!(pseudocost_pick(&spec, &xi, 1e-5, &s, &n), None);
+        assert_eq!(pick(&xi, &s, &n), None);
+    }
+
+    /// #2847: the reduction sums relative width losses, counts an emptied box as
+    /// every open column, and ignores columns that were already fixed.
+    #[test]
+    fn box_reduction_sums_relative_width_losses() {
+        let (lo, hi) = ([0.0, 0.0, 3.0, 0.0], [4.0, 1e20, 3.0, 1.0]);
+        let after_hi = [1.0, 7.0, 3.0, 1.0];
+        let got = box_reduction((&lo, &hi), Some((&lo, &after_hi)));
+        assert!((got - 1.75).abs() < 1e-12, "{got}");
+        assert_eq!(box_reduction((&lo, &hi), Some((&lo, &hi))), 0.0);
+        assert_eq!(box_reduction((&lo, &hi), None), 3.0);
+    }
+
+    /// #2847: while no LP gain was seen the inference history decides; once a
+    /// column is expected to close the gap by itself, its pseudocost does.
+    #[test]
+    fn inference_decides_only_while_lp_gains_are_negligible() {
+        let spec = SpatialKernelSpec {
+            n_cols: 3,
+            n_orig: 3,
+            c: vec![0.0; 3],
+            integrality: vec![true; 3],
+            global_lo: vec![0.0; 3],
+            global_hi: vec![5.0; 3],
+            fixed_rows: vec![],
+            terms: vec![],
+            norm_terms: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![],
+            obbt_candidates: vec![],
+            obj_floor: None,
+        };
+        let x = [0.5, 0.5, 0.5];
+        let n = [vec![1usize; 3], vec![1usize; 3]];
+        let mut inference = InferenceHistory::new(3);
+        for (j, red) in [(0, 1.0), (1, 2.0), (2, 8.0)] {
+            assert!(inference.unobserved(j));
+            inference.record(j, false, red);
+            inference.record(j, true, red);
+            assert!(!inference.unobserved(j));
+        }
+        let rank = |w: f64, s: &[Vec<f64>; 2]| {
+            let cfg = SpatialTreeConfig {
+                inference_weight: w,
+                ..SpatialTreeConfig::default()
+            };
+            pseudocost_ranking(&spec, &x, &cfg, (s, &n), &inference, Some(10.0))
+        };
+        let zero = [vec![0.0; 3], vec![0.0; 3]];
+        // Weight 0 is a tie on the lowest index, whatever was recorded.
+        assert_eq!(rank(0.0, &zero), vec![0, 1, 2]);
+        assert_eq!(rank(0.3, &zero), vec![2, 1, 0]);
+        // Column 0 is expected to close the whole gap of 10 on both sides.
+        let s = [vec![20.0, 0.0, 0.0], vec![20.0, 0.0, 0.0]];
+        assert_eq!(rank(0.3, &s), vec![0, 2, 1]);
     }
 
     /// #1913: the rule changes only which column is branched, so a pure integer
@@ -4318,10 +4606,20 @@ mod tests {
             obbt_candidates: vec![],
             obj_floor: None,
         };
-        for (on, rel) in [(false, 0), (true, 0), (true, 2)] {
+        // #2847: the inference score and the warm strong-branching start too.
+        for (on, rel, weight, warm) in [
+            (false, 0, 0.0, false),
+            (true, 0, 0.0, false),
+            (true, 2, 0.0, false),
+            (true, 0, 0.3, false),
+            (true, 2, 0.0, true),
+            (true, 2, 0.3, true),
+        ] {
             let cfg = SpatialTreeConfig {
                 pseudocost_branching: on,
                 pseudocost_reliability: rel,
+                inference_weight: weight,
+                strong_branch_warm: warm,
                 ..SpatialTreeConfig::default()
             };
             let res = solve_spatial_tree(&spec, &cfg, &SimplexOptions::default());
