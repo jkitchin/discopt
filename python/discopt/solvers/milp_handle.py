@@ -153,7 +153,9 @@ class MilpHandle:
         ``presolve_infeasible_claim`` (default False; #2225): return MILP presolve's
         infeasible verdict instead of re-deciding it on the original. That
         ``"infeasible"`` is a claim, not a certificate; only a caller that confirms
-        what it acts on by an independent route (the IIS engine) may ask for it."""
+        what it acts on by an independent route (the IIS engine) may ask for it.
+        ``stop_when_unprovable`` (default False; #2720): end undecided once the tree can
+        no longer prove infeasibility, for a caller that wants only that proof."""
         from discopt._rust import milp_last_solve_stats
 
         milp_last_solve_stats(take=True)  # clear: what is read below is this call's

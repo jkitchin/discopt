@@ -73,7 +73,7 @@ def _solve(monkeypatch, flag: str):
     # (both default ON since #2448) the OFF arm proves infeasibility in 169 nodes, so
     # the anti-vacuity bound below no longer measures the clique separator. Both arms
     # pin symmetry handling off to keep this a probe of the separator alone, the
-    # orbitope (default ON since the #2674 bundle; OFF arm 153 nodes with it) included.
+    # static orbitope (OFF arm 153 nodes with it; opt-in since #2720) included.
     monkeypatch.setenv("DISCOPT_MILP_ORBITOPAL", "0")
     monkeypatch.setenv("DISCOPT_MILP_SYM_ORBITAL", "0")
     monkeypatch.setenv("DISCOPT_MILP_ORBITOPE", "0")

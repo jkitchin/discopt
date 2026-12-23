@@ -643,12 +643,13 @@ def reduced_infeasible(
 def _rust_reduced(Ar, rl, rh, lo, hi, hd, left) -> bool | None:
     """The reduced model, presolve-free, on the in-house MILP driver: True when it
     proves it infeasible, else None."""
+    from discopt._iis_backend import interruptible
     from discopt.solvers.milp_handle import MilpHandle
 
     n = Ar.shape[1]
     h = MilpHandle(np.zeros(n), Ar, rl, rh, lo, hi, np.asarray(hd, dtype=bool))
-    r = h.solve(presolve=False, time_limit=left)
-    return True if r.status == "infeasible" else None
+    r = interruptible(lambda: h.solve(presolve=False, time_limit=left), None)
+    return True if r is not None and r.status == "infeasible" else None
 
 
 def _highs_reduced(Ar, rl, rh, lo, hi, hd, left, stop_at, guard) -> bool | None:
