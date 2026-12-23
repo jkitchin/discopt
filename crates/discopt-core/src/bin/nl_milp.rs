@@ -351,6 +351,7 @@ fn run() -> Result<(), String> {
         abs_gap_tol: None,
         root_cuts: args.root_cuts,
         cut_rounds: args.cut_rounds,
+        restart_rounds: None,
         gmi_cuts: true,
         cmir_cuts: false,
         cut_select: args.cut_select,

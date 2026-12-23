@@ -104,6 +104,7 @@ pub fn options() -> MilpOptions {
         abs_gap_tol: None,
         root_cuts: 0,
         cut_rounds: 0,
+        restart_rounds: None,
         gmi_cuts: false,
         cmir_cuts: false,
         cut_select: false,
