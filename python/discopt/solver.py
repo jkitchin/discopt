@@ -39132,6 +39132,7 @@ def _solve_nlp_bb(
     _safe_clip_counts: dict = {}
     _unproved_clip_counts: dict = {}
     from discopt.solvers.convex_node_bound import SafeBoundBudget as _SafeBoundBudget
+    from discopt.solvers.convex_node_bound import convex_node_proved_empty
 
     _safe_budget = _SafeBoundBudget()
     iteration = 0
@@ -39518,7 +39519,9 @@ def _solve_nlp_bb(
             # Constraint feasibility post-check
             if cl_list:
                 for i in range(n_batch):
-                    if result_lbs[i] < _SENTINEL_THRESHOLD:
+                    # A box in-tree presolve proved empty is excluded below on that proof;
+                    # what its NLP returned is not a stall.
+                    if result_lbs[i] < _SENTINEL_THRESHOLD and not node_infeasible_mask[i]:
                         if not _check_constraint_feasibility(
                             evaluator, result_sols[i], cl_list, cu_list
                         ):
@@ -39533,7 +39536,6 @@ def _solve_nlp_bb(
                             if _model_is_convex and _stall_abstain:
                                 result_lbs[i] = -np.inf
                                 _stall_abstained += 1
-                                _unconverged_fathom = True
                             else:
                                 result_lbs[i] = _INFEASIBILITY_SENTINEL
                                 _unconverged_fathom = True
@@ -39572,6 +39574,22 @@ def _solve_nlp_bb(
                 node_lb = np.array(batch_lb[i])
                 node_ub = np.array(batch_ub[i])
 
+                def _exclude_empty(i=i, node_lb=node_lb, node_ub=node_ub):
+                    node_infeasible_mask[i] = True
+                    lb_c, ub_c = _clip_start_box(node_lb, node_ub)
+                    result_ids[i] = int(batch_ids[i])
+                    result_lbs[i] = _INFEASIBILITY_SENTINEL
+                    result_excl[i] = True
+                    result_sols[i] = 0.5 * (lb_c + ub_c)
+                    result_feas[i] = False
+
+                if node_infeasible_mask[i]:
+                    # In-tree presolve proved this box empty. Its NLP has nothing to add,
+                    # and its failure is not a stall: counting it as one ended a model
+                    # whose every node was proved empty ``unknown``.
+                    _exclude_empty()
+                    continue
+
                 if iteration == 0:
                     nlp_result = _solve_root_node_multistart(
                         evaluator,
@@ -39603,7 +39621,45 @@ def _solve_nlp_bb(
                     )
 
                 result_ids[i] = int(batch_ids[i])
-                if nlp_result.status in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT):
+                _node_answered = nlp_result.status in (
+                    SolveStatus.OPTIMAL,
+                    SolveStatus.ITERATION_LIMIT,
+                )
+                _row_refused = (
+                    _node_answered
+                    and bool(cl_list)
+                    and not _check_constraint_feasibility(evaluator, nlp_result.x, cl_list, cu_list)
+                )
+                # A convex node with no accepted point is "failed", not "empty": the node
+                # engine reports an empty one as ERROR (code 2, a local verdict), so an
+                # infeasible model used to end ``unknown`` here. Its rows linearised at
+                # the point the engine stopped at can settle it with a verified LP proof.
+                # Only the no-incumbent exit reads ``_unconverged_fathom``, so the proof
+                # is not sought once there is an incumbent or one node has gone unproved.
+                # An OPTIMAL point the row check refuses abstains and is branched below.
+                if (
+                    _model_is_convex
+                    and cl_list
+                    and nlp_result.status != SolveStatus.OPTIMAL
+                    and (_row_refused or not _node_answered)
+                    and not _unconverged_fathom
+                    and nlp_result.x is not None
+                    and tree.incumbent() is None
+                ):
+                    _empty, _empty_why = convex_node_proved_empty(
+                        evaluator,
+                        nlp_result.x,
+                        node_lb,
+                        node_ub,
+                        np.asarray(cl_list, dtype=np.float64),
+                        np.asarray(cu_list, dtype=np.float64),
+                        deadline=t_start + time_limit,
+                    )
+                    logger.debug("NLP-BB: failed convex node, empty=%s (%s)", _empty, _empty_why)
+                    if _empty:
+                        _exclude_empty()
+                        continue
+                if _node_answered:
                     nlp_lb = nlp_result.objective
                     # Convex node bound is only valid if the relaxation reached
                     # KKT. ITERATION_LIMIT here means non-KKT and unpolished
@@ -39617,9 +39673,7 @@ def _solve_nlp_bb(
                         else:
                             _gap_certified = False
                     # Constraint feasibility check
-                    if cl_list and not _check_constraint_feasibility(
-                        evaluator, nlp_result.x, cl_list, cu_list
-                    ):
+                    if _row_refused:
                         if _serial_abstain or (_model_is_convex and _stall_abstain):
                             # A convex node whose iterate the gate refuses proves
                             # nothing either way, whether or not it stalled. The
@@ -39631,9 +39685,9 @@ def _solve_nlp_bb(
                             # the subtree is still searched and nothing unproven
                             # is closed. Should the tree still close it with no
                             # branch direction left, that is no infeasibility
-                            # proof either.
+                            # proof either: the tree records it, and the check
+                            # after the loop reads it.
                             _serial_abstain = True
-                            _unconverged_fathom = True
                         else:
                             nlp_lb = _INFEASIBILITY_SENTINEL
                             # The solver returned OPTIMAL/ITERATION_LIMIT yet the
@@ -39683,13 +39737,10 @@ def _solve_nlp_bb(
                     # as a proof of global infeasibility. On a nonconvex node the
                     # local solver's INFEASIBLE is not a proof either: heuristic
                     # mode reported nvs08/nvs16/nvs20 (all feasible) infeasible.
-                    if nlp_result.status != SolveStatus.INFEASIBLE or (
-                        not _model_is_convex and not node_infeasible_mask[i]
-                    ):
+                    if nlp_result.status != SolveStatus.INFEASIBLE or not _model_is_convex:
                         _unconverged_fathom = True
                     # C-47: state whether THIS sentinel is a proof the box is
-                    # empty. Rigorous either because in-tree presolve already
-                    # proved it, or because the node is convex and the solver's
+                    # empty. Rigorous here because the node is convex and the solver's
                     # verdict is sound to read that way. The mapped
                     # ``SolveStatus.INFEASIBLE`` is kept for backends that report
                     # it, but POUNCE/Ipopt never do: code 2 is deliberately
@@ -39698,12 +39749,9 @@ def _solve_nlp_bb(
                     # soundly (see ``IPOPT_LOCALLY_INFEASIBLE``). Reading only the
                     # mapped status here would be a dead branch on the default
                     # node engine.
-                    if node_infeasible_mask[i] or (
-                        _model_is_convex
-                        and (
-                            nlp_result.status == SolveStatus.INFEASIBLE
-                            or nlp_result.raw_status == _IPOPT_LOCALLY_INFEASIBLE
-                        )
+                    if _model_is_convex and (
+                        nlp_result.status == SolveStatus.INFEASIBLE
+                        or nlp_result.raw_status == _IPOPT_LOCALLY_INFEASIBLE
                     ):
                         result_excl[i] = True
                     lb_c, ub_c = _clip_start_box(node_lb, node_ub)
@@ -40344,14 +40392,15 @@ def _solve_nlp_bb(
         )
     if _stall_abstain and bool(stats.get("bound_unresolved", False)):
         _gap_certified = False
-        # An abstained node closed with no branch direction proves nothing, so
-        # an exhausted tree with no incumbent is "unknown", not "infeasible".
-        _unconverged_fathom = True
-    elif _safe_abstained and bool(stats.get("bound_unresolved", False)):
-        # #2067 (review of #2070): a safe-bound abstention is not decertified here --
-        # the tree already pins its bound at the valid floor, as on the #598 path, and
-        # ``bound_unresolved`` may come from an unrelated removal -- but an exhausted
-        # tree with no incumbent still proves no infeasibility.
+    if (_stall_abstained or _safe_abstained) and not _tree_exhausted_with_proof(tree):
+        # An abstained node closed with no branch direction proves nothing, so an
+        # exhausted tree with no incumbent is "unknown", not "infeasible" -- whether the
+        # tree had no bound for it (``bound_unresolved``) or an inherited one
+        # (``unresolved_floor``). One that was branched, and whose children were all
+        # proved empty, leaves neither mark and does not spoil the proof.
+        # #2067 (review of #2070): a safe-bound abstention alone is not decertified
+        # above -- the tree already pins its bound at the valid floor, as on the #598
+        # path, and ``bound_unresolved`` may come from an unrelated removal.
         _unconverged_fathom = True
     # #933: capture the tree-bound taint state NOW, before the exit-status logic
     # below overwrites ``_gap_certified`` on limit exits. "The exit is not

@@ -1424,6 +1424,14 @@ class _Parser:
                 self._cur_is_inf() and not (indexed and self._peek(1).kind == _Tok.NUMBER)
             ):
                 keys = self._read_label_keys()
+                if keys and self._match_sym("="):
+                    # GAMS allows ``label = value`` as well as ``label value``.
+                    self._advance()
+                    if not self._value_follows():
+                        t = self._cur()
+                        raise GamsParseError(
+                            f"Expected a value after '=' at line {t.line}, got {t.value!r}"
+                        )
             if keys and not self._value_follows():
                 # No value after the label. An IDENT label keeps GAMS's
                 # value-less form (``/a, b, c/`` -> 0.0); a lone NUMBER was the

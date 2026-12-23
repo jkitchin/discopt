@@ -39,14 +39,18 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
-- **The native spatial kernel certified a false optimum when bound propagation discarded
-  a feasible point (#2826).** Propagation deduced from the exact rows, and from learned
-  dual-proof rows built on exact right-hand sides, while the solver accepts points that
-  hold a row to about 1e-8. A cut of that size grew over later steps until a box was
-  called empty, and its node was closed at the incumbent's value. MINLPLib `maxmineig2`
-  with primal heuristics off returned `optimal` at 0.5900715 (optimum 0.3955069) in 1 of
-  24 runs. Every row and term is now relaxed by that tolerance before anything is deduced
-  from it. `DISCOPT_KERNEL_PROPAGATION_ROBUST=0` restores the exact deductions.
+- **An infeasible convex MINLP no longer ends `unknown` when a linear row empties an
+  integer column.** Decomposing the model for the outer-approximation routes can leave a
+  column with `lb > ub`, which proves the model infeasible. Code that runs before the master
+  assumed a non-empty box, SciPy raised, and the route fell back. `solve_oa`,
+  `solve_lp_nlp_bb`, `solve_goa` and `solve_feasibility_pump` now return `infeasible` there.
+- **NLP branch and bound proves small infeasible convex models infeasible.** It counted a
+  node's failed NLP as a stall even when the node's box was already proved empty, and counted
+  a node refused by the row check even when it was branched and every child was proved empty.
+  Either one turned the verdict into `unknown`. Such nodes no longer count, and a convex node
+  whose NLP fails is now tried with a verified LP infeasibility proof
+  (`convex_node_proved_empty`). A node closed without a proof still blocks `infeasible`.
+- **`from_gams` reads `label = value` in parameter data** as well as `label value`.
 - **`add_predictor(..., input_bounds=...)` now overrides the box of a linear tree in the
   `"hull"` encoding.** Each leaf kept the rows of the box the definition was built on, so
   the solve certified an optimum over the old box. `LinearTreeDefinition.with_input_bounds`
@@ -149,6 +153,14 @@ The release procedure that produces these entries is documented in
   counterparts over ellipsoids benefit too, including one with a zero covariance.
 - **Two crashes.** `solve` raised `ValueError` on many unconstrained convex MIQPs with free
   variables, and `compute_iis` could raise "HiGHS rejected the master model".
+- **The native spatial kernel certified a false optimum when bound propagation discarded
+  a feasible point (#2826).** Propagation deduced from the exact rows, and from learned
+  dual-proof rows built on exact right-hand sides, while the solver accepts points that
+  hold a row to about 1e-8. A cut of that size grew over later steps until a box was
+  called empty, and its node was closed at the incumbent's value. MINLPLib `maxmineig2`
+  with primal heuristics off returned `optimal` at 0.5900715 (optimum 0.3955069) in 1 of
+  24 runs. Every row and term is now relaxed by that tolerance before anything is deduced
+  from it. `DISCOPT_KERNEL_PROPAGATION_ROBUST=0` restores the exact deductions.
 - **`solve()` no longer hangs on an integer variable with no bound.** The nonlinear dive took the
   `1e20` "no bound" value for a real bound, halved down to where `m + 1 == m`, and never
   returned; `time_limit` could not stop it. `compute_iis()`, which drops bounds, hit it on small

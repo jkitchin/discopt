@@ -81,6 +81,10 @@ logger = logging.getLogger(__name__)
 #: otherwise multiply a rounding-sized reduced cost into a useless one.
 _OPEN_SIDE = 1e15
 
+#: The row tolerance points are accepted at (relative above 1), by which
+#: :func:`convex_node_proved_empty` opens every row before refuting a node.
+_ROW_TOL = 1e-6
+
 #: The certificate ladder's exact dual correction is bounded by a deterministic
 #: operation count (``lp_milp_highs.EXACT_MAX_WORK``/``EXACT_MAX_TOTAL_WORK``), not by a
 #: clock of its own: a wall cap here made a node's bound a function of machine speed
@@ -402,30 +406,12 @@ def _rigorous_widening(evaluator, xh, xl, xu, f, grad, g, J, y):
     return float(dobj), drow
 
 
-def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
-    from discopt.solvers.lp_milp_highs import CERT_ABS, CERT_REL, INF, StdForm, certify_lp_dual
+def _linearised_rows(evaluator, xh, lo, hi, cl, cu):
+    """The node's rows linearised at ``xh``, each finite side widened by its round-off:
+    ``(g, J, xl, xu, width, s_lo, s_hi)`` with ``s_lo <= J x <= s_hi``, or a reason."""
+    from discopt.solvers.lp_milp_highs import INF
 
-    lo = np.asarray(node_lb, dtype=np.float64).ravel()
-    hi = np.asarray(node_ub, dtype=np.float64).ravel()
-    n = lo.shape[0]
-    xh = np.asarray(x, dtype=np.float64).ravel()
-    if xh.shape != (n,) or not np.all(np.isfinite(xh)):
-        return None, "node point is not a finite vector over the columns"
-    # Any point of the box is a valid linearisation point; clipping costs nothing.
-    xh = np.minimum(np.maximum(xh, lo), hi)
-    from discopt._relax.cutting_planes import anchor_outside_proof_region
-
-    if anchor_outside_proof_region(evaluator, xh):
-        # #2388 (PR #2390 review): when a convexity verdict rests on the linear rows
-        # (or the termwise proof box), the node box is not where convexity was
-        # proved; a tangent at a box point outside that region is not a bound.
-        return None, "node point lies outside the region its convexity was proved on"
-
-    f = float(evaluator.evaluate_objective(xh))
-    grad = np.asarray(evaluator.evaluate_gradient(xh), dtype=np.float64).ravel()
-    if not np.isfinite(f) or grad.shape != (n,) or not np.all(np.isfinite(grad)):
-        return None, "objective or its gradient is not finite at the node point"
-
+    n = xh.shape[0]
     cl = np.asarray(cl, dtype=np.float64).ravel()
     cu = np.asarray(cu, dtype=np.float64).ravel()
     m = cl.shape[0]
@@ -436,7 +422,7 @@ def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
         else:
             J = _as_csr(evaluator.evaluate_jacobian(xh), m, n)
         if g.shape != (m,) or not np.all(np.isfinite(g)) or not np.all(np.isfinite(J.data)):
-            return None, "constraints or their Jacobian are not finite at the node point"
+            return "constraints or their Jacobian are not finite at the node point"
     else:
         g = np.zeros(0)
         J = sp.csr_matrix((0, n), dtype=np.float64)
@@ -462,6 +448,98 @@ def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
     hi_ok = np.isfinite(cu) & (np.abs(cu) < INF)
     s_lo = np.where(lo_ok, cl - k - (base + unit * np.abs(np.where(lo_ok, cl, 0.0))), -INF)
     s_hi = np.where(hi_ok, cu - k + (base + unit * np.abs(np.where(hi_ok, cu, 0.0))), INF)
+    return g, J, xl, xu, width, s_lo, s_hi
+
+
+def convex_node_proved_empty(
+    evaluator,
+    x: np.ndarray,
+    node_lb: np.ndarray,
+    node_ub: np.ndarray,
+    cl: np.ndarray,
+    cu: np.ndarray,
+    *,
+    deadline: Optional[float] = None,
+) -> tuple[bool, str]:
+    """Whether a **convex** node's rows leave its box empty, proved from any point ``x``.
+
+    ``(True, provenance)`` or ``(False, reason)``; ``False`` decides nothing. A node NLP
+    that ends "locally infeasible" is a numerical verdict, not a proof. The rows
+    linearised at ``x`` contain the node's feasible set (module docstring), so a verified
+    phase-1 bound above zero on that LP
+    (:func:`~discopt.solvers.lp_milp_highs.phase1_infeasibility_proof`) proves the node
+    empty, whatever the NLP solver did. At a minimiser of the violation, which is where
+    its restoration phase stops, those rows are the ones that carry the proof.
+
+    Every row is first opened by the feasibility tolerance the solver accepts points at
+    (``1e-6``, relative above 1), so a node holding a point that passes the row check is
+    never refuted. As for :func:`convex_node_safe_bound`, the caller asserts convexity.
+    """
+    from discopt._relax.cutting_planes import anchor_outside_proof_region
+    from discopt.solvers.lp_milp_highs import INF, StdForm, phase1_infeasibility_proof
+
+    lo = np.asarray(node_lb, dtype=np.float64).ravel()
+    hi = np.asarray(node_ub, dtype=np.float64).ravel()
+    n = lo.shape[0]
+    xh = np.asarray(x, dtype=np.float64).ravel()
+    if xh.shape != (n,) or not np.all(np.isfinite(xh)):
+        return False, "node point is not a finite vector over the columns"
+    xh = np.minimum(np.maximum(xh, lo), hi)
+    if anchor_outside_proof_region(evaluator, xh):
+        return False, "node point lies outside the region its convexity was proved on"
+    lin = _linearised_rows(evaluator, xh, lo, hi, cl, cu)
+    if isinstance(lin, str):
+        return False, lin
+    g, J, xl, xu, _width, s_lo, s_hi = lin
+    m = g.shape[0]
+    if m == 0:
+        return False, "no rows"
+    tol_lo = _ROW_TOL * np.maximum(1.0, np.abs(np.asarray(cl, dtype=np.float64).ravel()))
+    tol_hi = _ROW_TOL * np.maximum(1.0, np.abs(np.asarray(cu, dtype=np.float64).ravel()))
+    # #2752: every row's evaluation error, since the proof may read any of them.
+    ext = _rigorous_widening(evaluator, xh, xl, xu, 0.0, np.zeros(n), g, J, np.ones(m))
+    if ext is not None:
+        drow = ext[1]
+        tol_lo, tol_hi = tol_lo + drow, tol_hi + drow
+    drop = ~(np.isfinite(tol_lo) & np.isfinite(tol_hi))
+    s_lo = np.where(drop | (s_lo <= -INF), -INF, s_lo - np.where(drop, 0.0, tol_lo))
+    s_hi = np.where(drop | (s_hi >= INF), INF, s_hi + np.where(drop, 0.0, tol_hi))
+    A = sp.hstack([J.tocsc(), -sp.identity(m, format="csc")], format="csc")
+    sf = StdForm.from_arrays(np.zeros(n + m), A, np.zeros(m), np.r_[xl, s_lo], np.r_[xu, s_hi], 0.0)
+    left = None if deadline is None else deadline - time.perf_counter()
+    return phase1_infeasibility_proof(sf, time_limit=left)
+
+
+def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
+    from discopt.solvers.lp_milp_highs import CERT_ABS, CERT_REL, INF, StdForm, certify_lp_dual
+
+    lo = np.asarray(node_lb, dtype=np.float64).ravel()
+    hi = np.asarray(node_ub, dtype=np.float64).ravel()
+    n = lo.shape[0]
+    xh = np.asarray(x, dtype=np.float64).ravel()
+    if xh.shape != (n,) or not np.all(np.isfinite(xh)):
+        return None, "node point is not a finite vector over the columns"
+    # Any point of the box is a valid linearisation point; clipping costs nothing.
+    xh = np.minimum(np.maximum(xh, lo), hi)
+    from discopt._relax.cutting_planes import anchor_outside_proof_region
+
+    if anchor_outside_proof_region(evaluator, xh):
+        # #2388 (PR #2390 review): when a convexity verdict rests on the linear rows
+        # (or the termwise proof box), the node box is not where convexity was
+        # proved; a tangent at a box point outside that region is not a bound.
+        return None, "node point lies outside the region its convexity was proved on"
+
+    f = float(evaluator.evaluate_objective(xh))
+    grad = np.asarray(evaluator.evaluate_gradient(xh), dtype=np.float64).ravel()
+    if not np.isfinite(f) or grad.shape != (n,) or not np.all(np.isfinite(grad)):
+        return None, "objective or its gradient is not finite at the node point"
+
+    lin = _linearised_rows(evaluator, xh, lo, hi, cl, cu)
+    if isinstance(lin, str):
+        return None, lin
+    g, J, xl, xu, width, s_lo, s_hi = lin
+    m = g.shape[0]
+    unit = ROUNDOFF_OPS * FLOAT_EPS
     obj_const = f - float(grad @ xh)
     obj_const -= unit * (abs(f) + float(np.abs(grad) @ np.abs(xh)) + float(np.abs(grad) @ width))
 
