@@ -28705,3 +28705,12 @@ handover / tree, 25 s, three at a time:
 are level (0.51/0.56/0.32 against 0.50/0.48/0.33), so the limit is below that. 127 random
 models against the default solve: 0 contradictions, 0 uncertified. Lot sizing stays out of `"auto"`: the
 route is now level with the default on small models, not better.
+
+## 212. An agent choosing solver options: ceiling measured, not built (2026-12-22)
+
+Hypothesis: on instances default discopt fails at 30 s, picking non-default options solves more
+than running default longer. **Falsified for option choice at 30 s per attempt**, on `630f6b5`: over
+60 MINLPLib failures, perfect selection among 12 configurations solved 5, default at 120 s solved
+8, and 1 instance was solved by a configuration only (stop rule fixed in advance: 2 or fewer).
+Longer attempts, and agents that reformulate or supply starting points, were not tested. Method,
+limitations and what would justify a retry: `agent-config-headroom-2026-12-22.md`.
