@@ -67,7 +67,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use super::fbbt::{forward_propagate, Interval};
+use super::fbbt::{forward_propagate, seed_block_interval, Interval};
 use super::leaf_occurrence::{CandidateQueue, LeafOccurrences};
 use super::polynomial::try_polynomial;
 use crate::expr::{ConstraintSense, ExprId, ExprNode, ModelRepr, VarType};
@@ -122,9 +122,10 @@ pub fn factorable_eliminate_until(
     // The objective is static too: one walk, not one per candidate.
     let in_objective = LeafOccurrences::build(&out.arena, &[out.objective], &leaves);
     let mut queue = CandidateQueue::new(leaves.len());
-    let mut var_bounds: Vec<Interval> = (0..out.variables.len())
-        .map(|i| Interval::new(out.variables[i].lb[0], out.variables[i].ub[0]))
-        .collect();
+    // One interval per block, valid for every element (C-31). Element 0's bounds,
+    // read here before, dropped `s == z[1]` with `s` in [0, 1] when `z[0]` lay in
+    // [0, 0.5] and `z[1]` in [0, 10], and a block with no elements panicked.
+    let mut var_bounds: Vec<Interval> = out.variables.iter().map(seed_block_interval).collect();
 
     // Iterate to a fixed point — dropping a constraint may expose another
     // newly-singleton variable. Each outer iteration takes the FIRST acceptable
@@ -285,7 +286,8 @@ fn scalar_continuous_var_leaves(model: &ModelRepr) -> Vec<(usize, ExprId)> {
 mod tests {
     use super::*;
     use crate::expr::{
-        BinOp, ConstraintRepr, ExprArena, ExprNode, MathFunc, ModelRepr, ObjectiveSense, VarInfo,
+        BinOp, ConstraintRepr, ExprArena, ExprNode, IndexSpec, MathFunc, ModelRepr, ObjectiveSense,
+        VarInfo,
     };
 
     fn scalar_var(arena: &mut ExprArena, name: &str, idx: usize) -> ExprId {
@@ -307,6 +309,70 @@ mod tests {
             lb: vec![lb],
             ub: vec![ub],
         }
+    }
+
+    /// `s - z[1] == 0` with `s` only here, `z[0]` in [0, 0.5] and `z[1]` in [0, hi1].
+    fn indexed_definition(hi1: f64) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let s = scalar_var(&mut arena, "s", 0);
+        let z = arena.add(ExprNode::Variable {
+            name: "z".to_string(),
+            index: 1,
+            size: 2,
+            shape: vec![2],
+        });
+        let z1 = arena.add(ExprNode::Index {
+            base: z,
+            index: IndexSpec::Scalar(1),
+        });
+        let body = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Sub,
+            left: s,
+            right: z1,
+        });
+        let mut zinfo = vinfo("z", 0.0, 0.5);
+        zinfo.offset = 1;
+        zinfo.size = 2;
+        zinfo.shape = vec![2];
+        zinfo.lb = vec![0.0, 0.0];
+        zinfo.ub = vec![0.5, hi1];
+        ModelRepr {
+            arena,
+            objective: z1,
+            objective_sense: ObjectiveSense::Maximize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense: ConstraintSense::Eq,
+                rhs: 0.0,
+                name: None,
+            }],
+            variables: vec![vinfo("s", 0.0, 1.0), zinfo],
+            n_vars: 3,
+        }
+    }
+
+    #[test]
+    fn the_range_test_covers_every_element_of_an_array_block() {
+        // The row is what keeps `z[1]` below 1, so it must stay.
+        let (_, stats) = factorable_eliminate(&indexed_definition(10.0));
+        assert_eq!(stats.constraints_removed, 0);
+        // With `z[1]` in [0, 1] the row binds nothing and is still dropped.
+        let (_, stats) = factorable_eliminate(&indexed_definition(1.0));
+        assert_eq!(stats.constraints_removed, 1);
+    }
+
+    #[test]
+    fn a_block_with_no_elements_is_accepted() {
+        let mut m = indexed_definition(1.0);
+        let mut empty = vinfo("e", 0.0, 0.0);
+        empty.offset = 3;
+        empty.size = 0;
+        empty.shape = vec![0];
+        empty.lb = vec![];
+        empty.ub = vec![];
+        m.variables.push(empty);
+        let (_, stats) = factorable_eliminate(&m);
+        assert_eq!(stats.constraints_removed, 1);
     }
 
     /// #2362 sweep. `c v - x y == 0` with `v` only here: the drop is valid iff the
@@ -779,9 +845,8 @@ mod literal_scan_equivalence {
                 // the entire body with v's bounds set to [0, 0]. The result
                 // is the interval of g(others) + const, since v contributes
                 // 0 when its interval is [0,0].
-                let mut var_bounds: Vec<Interval> = (0..out.variables.len())
-                    .map(|i| Interval::new(out.variables[i].lb[0], out.variables[i].ub[0]))
-                    .collect();
+                let mut var_bounds: Vec<Interval> =
+                    out.variables.iter().map(seed_block_interval).collect();
                 let saved = var_bounds[*vblock];
                 var_bounds[*vblock] = Interval::point(0.0);
                 let node_bounds = forward_propagate(&out.arena, body, &var_bounds);

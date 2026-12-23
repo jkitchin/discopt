@@ -39,6 +39,24 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A zero-size variable no longer makes `solve()` certify a wrong optimum.** With a
+  `shape=(0,)` variable in a nonlinear model, the per-node presolve called every node
+  infeasible, so the search stopped at its first point and reported it `optimal` with a
+  matching bound. `to_mps()` also wrote later columns' coefficients under the wrong variable
+  and `to_lp()` failed; nonlinear, geometric and disjunctive models could crash. All now
+  behave as if the variable were not there.
+- **Presolve no longer drops a needed equation that reads one element of an array.** The pass
+  that removes `s == g(...)` when `s`'s bounds are implied checked element 0's bounds for
+  every element, so `s == z[1]` could go when only `z[0]` was tightly bounded.
+- **Rows with an infinite side are handled, and NaN is refused.** `x <= inf` crashed MILPs and
+  left LPs uncertified; `add_linear_constraints` with one infinite entry could return a point
+  violating the other rows. Such rows are now free, or make the model infeasible when nothing
+  can satisfy them. NaN, and infinite coefficients, constants or parameter values, raise a
+  `ValueError` naming the row, parameter or argument.
+- **Linear MILPs with parameters are no longer refused at random.** Models built from many
+  products of parameters and sums could fail with "the Rust MILP engine declined a model",
+  depending on memory reuse, and `x / p + q * (x + y)` failed every time.
+
 - **`solve()` no longer hangs on an integer variable with no bound.** The nonlinear dive took the
   `1e20` "no bound" value for a real bound, halved down to where `m + 1 == m`, and never
   returned; `time_limit` could not stop it. `compute_iis()`, which drops bounds, hit it on small

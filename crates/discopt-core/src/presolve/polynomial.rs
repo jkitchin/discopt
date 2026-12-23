@@ -737,11 +737,7 @@ pub fn reformulate_polynomial(model: &ModelRepr) -> (ModelRepr, ReformulationSta
     let mut var_bounds: Vec<Interval> = out
         .variables
         .iter()
-        .map(|v| {
-            let lo = v.lb.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = v.ub.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            Interval::new(lo, hi)
-        })
+        .map(|v| Interval::hull(&v.lb, &v.ub))
         .collect();
 
     // Bilinear-product cache: canonical (small_id, large_id) → aux ExprId.

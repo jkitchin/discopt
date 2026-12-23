@@ -1699,17 +1699,20 @@ class _Builder:
         """
         pts = []
         for v in variables:
+            if v.size == 0:
+                continue
             lo = float(np.ravel(v.lb)[0])
             hi = float(np.ravel(v.ub)[0])
             lo_f, hi_f = np.isfinite(lo), np.isfinite(hi)
             if lo_f and hi_f:
-                pts.append(0.5 * (lo + hi))
+                p = 0.5 * (lo + hi)
             elif lo_f:
-                pts.append(lo + 1.0)
+                p = lo + 1.0
             elif hi_f:
-                pts.append(hi - 1.0)
+                p = hi - 1.0
             else:
-                pts.append(0.0)
+                p = 0.0
+            pts.extend([p] * v.size)  # one entry per flat column
         return np.array(pts, dtype=np.float64)
 
     def _compiled_analytic(self, node: CNode):
