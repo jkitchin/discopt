@@ -105,7 +105,13 @@ def test_the_opt_out_restores_the_exact_deductions(box):
     code = f"import json, test_2826_propagation_robust as t; print(json.dumps(t._replay({box!r})))"
     run = subprocess.run(
         [sys.executable, "-c", code],
-        env={**os.environ, "DISCOPT_KERNEL_PROPAGATION_ROBUST": "0"},
+        env={
+            **os.environ,
+            "DISCOPT_KERNEL_PROPAGATION_ROBUST": "0",
+            # #2858's dual routes take the ``learned`` box down another path, which does
+            # not meet the false fathom inside this replay's node limit.
+            "DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES": "0",
+        },
         cwd=os.path.dirname(__file__),
         capture_output=True,
         text=True,

@@ -2683,7 +2683,13 @@ def _native_kernel_repair_point(
     base.update(pounce_incumbent_options())
     base["print_level"] = 0
     opts = _kernel_nlp_options(nlp_options, base, budget)
-    res = _solve_node_nlp_kkt(evaluator, x0, fix_lb, fix_ub, constraint_bounds, opts)
+    try:
+        res = _solve_node_nlp_kkt(evaluator, x0, fix_lb, fix_ub, constraint_bounds, opts)
+    except Exception as exc:
+        # A re-solve that raises is one that did not end ``OPTIMAL``: there is no repaired
+        # point, and the solve goes on, as in :func:`_native_exit_vertex_crossover`.
+        logger.info("native kernel point repair: the KKT re-solve failed (%s)", exc)
+        return None
     if res.status != SolveStatus.OPTIMAL or res.x is None:
         return None
     x_new = np.asarray(res.x, dtype=np.float64)

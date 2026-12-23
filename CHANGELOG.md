@@ -560,6 +560,13 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Relaxations with very narrow variable ranges no longer stall the simplex (#2858).** The
+  in-house dual simplex ignored a variable whose range was narrower than its tolerance even
+  when moving it was the only way to satisfy a row, and then restarted from scratch. It now
+  uses such a variable, and the native global solver tries a presolved dual solve before that
+  restart. `crudeoil_pooling_ct2` is certified in about 65 s, where it took 73 s or longer
+  and sometimes missed 120 s. `DISCOPT_LP_DUAL_SLIVER_COLUMNS=0` and
+  `DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES=0` opt out.
 - **Integer branching no longer depends on how variables are numbered when the bound is flat
   (#2847).** While the relaxation bound does not move, the native global solver now ranks
   integer variables by what fixing them lets it deduce, and its trial relaxations start from
