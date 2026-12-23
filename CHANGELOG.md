@@ -472,19 +472,16 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
-<<<<<<< HEAD
 - **The Rust MILP engine picks its tableau cuts as HiGHS does (#2814).** When an LP has more
   fractional basic variables than the separator may try, it now ranks them by the simplex's
   steepest-edge weights instead of taking a random sample. On 20 MILPs in 4 orderings (30 s,
   one core) it certifies 74 of 80 solves, 70 before; edgecross10-050 goes from 1 to 4 of 4.
   `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS=0` restores the old choice. HiGHS, the default engine
   for pure MILPs, is unaffected.
-=======
 - **A parameter whose value is infinite or NaN is refused at `solve()`.** Setting a parameter
   to `inf` to switch off a row such as `x <= p` now raises a `ValueError` naming the parameter
   and the row; it used to crash, run out the time limit or return an uncertified point. Write
   `x <= float("inf")` directly, or leave the row out.
->>>>>>> origin/main
 - **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
   with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
   model with a constant objective it may run until 95% of the time limit instead of 85%
