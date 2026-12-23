@@ -28714,3 +28714,87 @@ than running default longer. **Falsified for option choice at 30 s per attempt**
 8, and 1 instance was solved by a configuration only (stop rule fixed in advance: 2 or fewer).
 Longer attempts, and agents that reformulate or supply starting points, were not tested. Method,
 limitations and what would justify a retry: `agent-config-headroom-2026-12-22.md`.
+
+## 213. #2826: propagation discarded the optimum of maxmineig2; the pseudocost tie in spatial branching (2026-12-23)
+
+**Reported.** `maxmineig2` (optimum 0.3955068972) with the optional primal heuristics off, 30 s:
+1 of 24 runs returned `optimal` at 0.5900715, bound 0.5900657247577515, 73 nodes.
+
+**Reproduced without a clock.** The captured kernel call of such a solve was replayed with one
+node LP forced undecided, which is what an expired soft deadline does to it (the tree then runs on
+under its bound extension). Of the interruption points 1 to 60, 4 give a false `optimal`: 22, 26,
+44 and 58. Point 26 is the reported solve digit for digit. Sweeping the real deadline over the
+tree gives 8 false results in 126 replays, 4 of them that one.
+
+**Where the optimum is lost.** A point of value 0.39552 that holds every row and product to
+5.5e-9 was followed through the tree. In all 4 it is in the node's box, propagation calls the box
+empty (node 64 for point 26), and the node is closed at the incumbent. The deadline only picks the
+path.
+
+**Cause.** `maxmineig2` is infeasible in exact arithmetic and the solver accepts points to about
+1e-8, but propagation deduced from the exact rows. A learned dual-proof row (#2142) aggregates rows
+at their exact right-hand sides and cut the point by 1.09e-8; the next deductions started from a
+box without the point and carried the crossing to 8.8e-8 and on past the 1e-7 emptiness test. The
+1e-9 margin on each deduced bound cannot prevent that. With the learned rows off, or with every
+other deduction tolerant, the box survives. The model's own rows can do it alone: of 110 random
+sub-boxes with edges down to 1e-12 from the point, 5 were called empty that way, the first cut being
+4.4e-9 by one linear row. This is the case #2649 and section 190 fixed for the node LP's Farkas
+verdict; propagation runs before the LP, so that rule never saw these nodes.
+
+**Change: `DISCOPT_KERNEL_PROPAGATION_ROBUST`** (Rust, default ON). Every row and term is relaxed by
+`FARKAS_ROBUST_TOL` (1e-8, relative) before a bound is deduced from it: fixed rows, forward and
+reverse steps of each term, form row ranges (#2472), and the rows a dual proof aggregates. A point
+that holds each of them to that tolerance then stays in the box through any number of steps. The
+objective cutoff is a requirement, not a row of the model, and stays exact.
+
+- Interruption points 1 to 60: 0 false, the point kept in 1,901 of 1,901 boxes that held it.
+  Deadline sweep: 0 false in 134.
+- Random specs of rows, products, squares, powers, roots and absolute values with a point feasible
+  to 0.9 of the tolerance: kept in 3,000 of 3,000; exact deductions lose it in 2,997.
+- Sub-boxes near the point: 0 false in 471 node solves.
+
+**Falsified on the way.** The deadline exits themselves keep the open node's bound; the exact box
+proof (#2773) is not involved (the replays run without it); the widened Farkas re-solve returns
+undecided, not empty, when it is interrupted.
+
+**The pseudocost tie.** With the change, `kall_congruentcircles_c51` no longer certified (bound 0.37
+of 1.073) and its smoke test failed. That is not the looser boxes: with the root box widened by up
+to 1e-6 at random, c51 certified in 9 of 30 trials with the change off and 8 of 30 with it on
+(20,000 nodes). The stall is in #1970's score. Violation and pseudocost are each divided by their
+maximum and added at weight 1, so the column with the best pseudocost ties the most violated one. A
+column split once without gain has pseudocost 0 on that side, and one 1e-3 wide that once gained
+has a huge gain per unit of width, so the tree split slivers while the violated circle kept a width
+of 1. `DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` is now 0.5: 30 of 30 trials certify in either arm, in
+281 to 515 nodes.
+
+The #1619 unit test (`DISCOPT_SCALE_FREE_BRANCHING=1`, Haverly 2 in units of 1, 10 and 100) took
+39, 39 and 35 nodes at 0.5. The pseudocost part was not exactly unit-free at weight 1 either (unit
+30: 37 nodes against 39; Haverly 3, unit 100: 25 against 27); at weight 0 all 21 trees over 7 units
+of Haverly 1, 2 and 3 agree per model. The test now runs at
+weight 0, the rule it is about, on Haverly 1 (27/27/27 nodes, 25/25/41 with the absolute rule).
+
+**Panel** (`378aab9` + the change; 265 instances: 170 drawn at random from MINLPLib's nonconvex
+instances with a known primal bound, at most 150 variables and 300 rows, the circle models and the
+kernel instances above, and the in-repo corpus; 188 take the native kernel; default options, 20 s,
+3 workers, arms interleaved):
+
+| | base (`=0`, weight 1) | robust, weight 1 | robust, weight 0.5 (ships) |
+|---|---|---|---|
+| bound past the reference | 0 | 0 | 0 |
+| certified at a wrong value | 0 | 0 | 0 |
+| certified | 198 | 195 | 198 |
+| total wall | 1960 s | 1997 s | 1963 s |
+
+795 solves, 768 bounds compared with `minlplib.solu`. Shipped against base: gained
+`kall_circles_c6a`, `kall_circles_c6b`, `kall_congruentcircles_c61`, `kall_diffcircles_7`; lost
+`chenery`, `kall_circlesrectangles_c1r12`, `kall_diffcircles_6`, `kall_diffcircles_8`. Wall ratio on
+the 194 both certify 0.989 [0.952, 1.020].
+
+The 11 instances that changed between arms and `nous1`, at 30 s: 5 of 12 certify at weight 1, 10 at each
+of 0.9, 0.75 and 0.5, so it is the tie that matters and not the value. `chenery` (6.6 s at weight 1)
+and `kall_diffcircles_6` (15.7 s) are lost at all three. 0.5 ships because the panel ran it.
+
+**Tests.** `test_2826_propagation_robust.py` replays two boxes that hold the point (fixture
+`maxmineig2_propagation_box.npz`, 5.7 kB): one from which the tree learns the row and, with `=0`,
+certifies 0.40576 in 17 nodes, and one that the model's own rows empty. Rust tests cover the row, the
+reverse product step and the random specs.

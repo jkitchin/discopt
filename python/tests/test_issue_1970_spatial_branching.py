@@ -52,14 +52,17 @@ def test_flag_parsing(monkeypatch):
         assert _kernel_spatial_branching_kwargs() == {}
     on = {
         "spatial_score": True,
-        "spatial_pscost_weight": 1.0,
+        "spatial_pscost_weight": 0.5,  # 1 until #2826: a sliver column tied the worst one
         "spatial_midpull": 0.75,
     }
+    monkeypatch.delenv("DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT", raising=False)
     # Graduated: unset is ON.
     monkeypatch.delenv("DISCOPT_KERNEL_SPATIAL_BRANCHING", raising=False)
     assert _kernel_spatial_branching_kwargs() == on
     monkeypatch.setenv("DISCOPT_KERNEL_SPATIAL_BRANCHING", "1")
     assert _kernel_spatial_branching_kwargs() == on
+    monkeypatch.setenv("DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT", "1")
+    assert _kernel_spatial_branching_kwargs() == {**on, "spatial_pscost_weight": 1.0}
 
 
 @pytest.mark.slow

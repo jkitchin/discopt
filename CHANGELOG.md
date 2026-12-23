@@ -39,6 +39,14 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The native spatial kernel certified a false optimum when bound propagation discarded
+  a feasible point (#2826).** Propagation deduced from the exact rows, and from learned
+  dual-proof rows built on exact right-hand sides, while the solver accepts points that
+  hold a row to about 1e-8. A cut of that size grew over later steps until a box was
+  called empty, and its node was closed at the incumbent's value. MINLPLib `maxmineig2`
+  with primal heuristics off returned `optimal` at 0.5900715 (optimum 0.3955069) in 1 of
+  24 runs. Every row and term is now relaxed by that tolerance before anything is deduced
+  from it. `DISCOPT_KERNEL_PROPAGATION_ROBUST=0` restores the exact deductions.
 - **`solve()` no longer hangs on an integer variable with no bound.** The nonlinear dive took the
   `1e20` "no bound" value for a real bound, halved down to where `m + 1 == m`, and never
   returned; `time_limit` could not stop it. `compute_iis()`, which drops bounds, hit it on small
@@ -370,6 +378,10 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Spatial branching in the native kernel weighs the violation above the pseudocost
+  (#2826).** At equal weight a column 1e-3 wide could win the split again and again while
+  the most violated column stayed wide, which stalled the bound on circle-packing models.
+  `DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` sets the weight (0.5; 1 is the old rule).
 - **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
   with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
   model with a constant objective it may run until 95% of the time limit instead of 85%

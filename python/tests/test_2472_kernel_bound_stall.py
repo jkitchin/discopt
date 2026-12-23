@@ -37,6 +37,9 @@ pytestmark = pytest.mark.smoke
 HELD = "DISCOPT_KERNEL_HELD_WIDTH_SHARE"
 FORM = "DISCOPT_KERNEL_FORM_ROW_RANGE"
 BLF = "DISCOPT_KERNEL_BLF_WIDTH_SHARE"
+# At its default 0.5 (#2826; it was 1) this weight certifies c41 and c51 by itself, so
+# the opt-out arms below hold it at the value the flags were measured with.
+PSCOST = "DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT"
 
 
 DATA = os.path.join(os.path.dirname(__file__), "data", "issue_2472")
@@ -120,6 +123,7 @@ def test_without_the_form_row_range_c41_stalls(monkeypatch):
     independent route to the same bound), so it is held off here too."""
     monkeypatch.setenv(FORM, "0")
     monkeypatch.setenv(BLF, "0")
+    monkeypatch.setenv(PSCOST, "1")
     r = _solve(_c41(), time_limit=60, max_nodes=2000)
     _route_is_kernel(r)
     assert not r.gap_certified
@@ -151,6 +155,7 @@ def test_blf_width_share_certifies_c51(monkeypatch):
 
 def test_without_the_blf_share_c51_stalls(monkeypatch):
     monkeypatch.setenv(BLF, "0")
+    monkeypatch.setenv(PSCOST, "1")
     r = _solve(_c51(), time_limit=60, max_nodes=5000)
     _route_is_kernel(r)
     assert not r.gap_certified

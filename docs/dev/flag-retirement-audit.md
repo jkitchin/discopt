@@ -228,6 +228,8 @@ _93 -> 93 (2026-12-21, #2722): `DISCOPT_MILP_REDECIDE_SEPA_CAP` (HiGHS's first-r
 
 _93 -> 93 (2026-12-21, maxmineig2): `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES` (#2649's tolerance-robust Farkas verdict at every kernel node) was added default ON as a correctness fix, with its section 5 panel, so it never counted; row under "Rows added 2026-12-21 (maxmineig2: tolerance-robust Farkas verdict at every kernel node)"._
 
+_93 -> 93 (2026-12-23, #2826): `DISCOPT_KERNEL_PROPAGATION_ROBUST` (the native kernel's propagation keeps every point feasible to tolerance) was added default ON as a correctness fix, with its section 5 panel, so it never counted; row under "Rows added 2026-12-23 (#2826: tolerance-robust propagation)"._
+
 _93 -> 93 (2026-12-21, #2721): `DISCOPT_LP_NLP_BB_LATE_RESTART_GATE` (the #2470 phase's restart stop without the phase) was added default OFF and graduated default ON in the same PR on its section 5 panel, so it never counted; row under "Rows added 2026-12-21 (#2721: late-restart gate)"._
 
 _93 -> 93 (2026-12-21, #2492): `DISCOPT_HEUR_START_WORKER` (the heuristics-first phase's shared start in a worker process) was added default OFF and graduated default ON in the same PR on its section 5 panel, so it never counted; row under "Rows added 2026-12-20 (#2492: start worker)"._
@@ -1969,3 +1971,9 @@ Panels in performance-plan section 206. All six on MIPLIB-38 (3 orderings, 20 s,
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_FAILED_NODE_INT_SPLIT` (`solver.py`, the unproven-sentinel sweep of the spatial B&B) | A node whose relaxation failed without an infeasibility proof was fathomed unproven, which ends the solve `unknown` or `feasible`. If an integer column of its box is not fixed, the node is instead kept open at its parent's bound and split on that column through the tree's hint arm (`x <= v` / `x >= v + 1`, an exhaustive cover that is never fathomed, so the #467 dead end of `DISCOPT_NARROW_BOX_BRANCH` does not arise). | In-repo `minlplib_nl` corpus, 74 instances at 6 s: the split fired on none, so it is neutral there. 150 random integer models with `max`/`min`/`abs` rows checked against enumeration, 8 s: uncertified 10 (7 `unknown`) OFF, 4 (0 `unknown`) ON, no wrong answer in either arm, 90 s vs 96 s of solve time. | **Graduated**, default ON; `=0` is the opt-out. |
+
+### Rows added 2026-12-23 (#2826: tolerance-robust propagation)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_KERNEL_PROPAGATION_ROBUST` (Rust, `bnb/spatial_kernel.rs` `propagation_robust_enabled`; read through `bnb/spatial_propagate.rs` `propagation_tol` by the propagation, `attach_form_row_ranges` and `dual_proof.rs` `aggregate`) | Relaxes every fixed row, term relation, form row range and learned dual-proof row by 1e-8 (relative) before propagation deduces from it, so a point the solver accepts stays in the box. The propagation half of `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES`. | `performance-plan.md` section 213. `maxmineig2`: OFF gives a false `optimal` for 4 of 60 interrupted nodes, one of them the reported solve digit for digit; ON 0 of 60. Panel (265 instances, 20 s): 0 wrong in either arm, certified 198 OFF, 195 ON, 198 with the branching weight of the same change. | **Default ON from the PR that introduced it, as a soundness fix**; `=0` is kept for A/B only and is known to certify false optima. |

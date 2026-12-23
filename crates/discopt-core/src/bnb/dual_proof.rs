@@ -221,10 +221,15 @@ fn aggregate(
     let mut a = vec![0.0f64; n];
     let mut a_abs = vec![0.0f64; n];
     let mut a_cnt = vec![0usize; n];
-    // β rounded UP: an upper bound on the exact `Σ λ_r b_r`.
+    // β rounded UP: an upper bound on the exact `Σ λ_r b_r`. #2826: each row is
+    // relaxed by the tolerance a point may miss it by, HERE and not on the finished
+    // row: cancellation can leave small coefficients, and the normalisation below then
+    // scales the rows' tolerance up with them.
+    let tol = crate::bnb::spatial_propagate::propagation_tol();
     let mut rhs = 0.0f64;
     for (fr, l) in rows {
-        rhs = add_up(rhs, mul_up(*l, fr.rhs));
+        let b = crate::bnb::spatial_kernel::pad_bound(fr.rhs, 1.0, tol);
+        rhs = add_up(rhs, mul_up(*l, b));
         for (&j, &c) in fr.cols.iter().zip(&fr.coeffs) {
             let t = l * c;
             a[j] += t;
@@ -490,7 +495,9 @@ mod tests {
         assert_eq!(row.cols, vec![0], "row {row:?}");
         assert!(row.coeffs[0] > 0.0);
         let bound = row.rhs / row.coeffs[0];
-        assert!(bound >= 0.5 && bound < 0.5 + 1e-9, "x0 <= {bound}");
+        // Six rows at most aggregate here, each relaxed by the row tolerance (#2826).
+        let slack = 1e-9 + 20.0 * crate::bnb::spatial_propagate::propagation_tol();
+        assert!(bound >= 0.5 && bound < 0.5 + slack, "x0 <= {bound}");
     }
 
     /// Feasible-point sampling (CLAUDE.md §5): random `≤` systems over [0,1]^n,
@@ -630,8 +637,10 @@ mod tests {
         let hi = vec![1.0, 1.0];
         let y = vec![-1.0, -1.0];
         let row = proof_from_farkas(&spec, &[], &[], &y, &lo, &hi).expect("violated aggregate");
-        // Naive aggregate rhs, normalised the same way.
-        let naive_rhs = 0.3 + 0.1 / 3.0;
+        // Naive aggregate rhs, each row relaxed by the row tolerance (#2826: both |rhs|
+        // are below 1, so by `tol` each), normalised the same way.
+        let tol = crate::bnb::spatial_propagate::propagation_tol();
+        let naive_rhs = (0.3 + tol) + (0.1 / 3.0 + tol);
         let naive_a0 = 0.1 + 0.7;
         let scale = row.coeffs[0] / naive_a0;
         assert!(row.cols == vec![0]);
@@ -641,7 +650,7 @@ mod tests {
             row.rhs,
             naive_rhs * scale
         );
-        // The widening is tiny (rounding-level), not a gross relaxation.
+        // Beyond the row tolerance the widening is rounding-level, not gross.
         assert!(row.rhs - naive_rhs * scale < 1e-12);
     }
 
@@ -788,7 +797,8 @@ mod tests {
         let row = row.expect("a proof from the global cut");
         assert!(!solved);
         assert_eq!(row.cols, vec![0]);
-        assert!((row.rhs / row.coeffs[0] - 0.5).abs() < 1e-9, "{row:?}");
+        let slack = 1e-9 + 4.0 * crate::bnb::spatial_propagate::propagation_tol();
+        assert!((row.rhs / row.coeffs[0] - 0.5).abs() < slack, "{row:?}");
         checked += 1;
         // Local: the ray restricted to the fixed row does not cut the node ...
         assert_eq!(

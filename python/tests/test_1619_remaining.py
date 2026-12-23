@@ -204,9 +204,9 @@ def _pooling():
 
 @pytest.mark.parametrize("flag, expect_equal", [("1", True), ("0", False)])
 def test_native_kernel_branching_does_not_depend_on_units(monkeypatch, flag, expect_equal):
-    """Haverly 2, q-formulation, flows in 1 / 10 / 100 barrels: one model in three
-    units. Measured: 125 / 125 / 107 nodes with the absolute-width rule, 33 / 33 /
-    33 scale-free."""
+    """Haverly 1, q-formulation, flows in 1 / 10 / 100 barrels: one model in three
+    units. Measured: 25 / 25 / 41 nodes with the absolute-width rule, 27 / 27 / 27
+    scale-free."""
     monkeypatch.setenv("DISCOPT_SCALE_FREE_BRANCHING", flag)
     # This test needs a tree to branch in. Since #1944 the lineq RLT rows close
     # Haverly's root (1 node), so they are switched off here.
@@ -214,10 +214,15 @@ def test_native_kernel_branching_does_not_depend_on_units(monkeypatch, flag, exp
     # #2430: with the kernel presolve on, its reductions also even out the three trees
     # (35 / 35 / 35 nodes with the absolute-width rule), so it is pinned off here.
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
+    # The scale-free rule is the violation score's. The pseudocost part never was exactly
+    # unit-free: at the old weight 1 Haverly 2 agreed in these three units, but unit 30
+    # took 37 nodes against 39 (#2826). At 0, 7 units of Haverly 1, 2 and 3 all agree;
+    # the absolute rule then differs on Haverly 1 only, so that is the model here.
+    monkeypatch.setenv("DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT", "0")
     pool = _pooling()
     nodes, objs = [], []
     for unit in (1, 10, 100):
-        m, _ = pool.build_pool(pool.in_units(pool.haverly(2), unit), "q")
+        m, _ = pool.build_pool(pool.in_units(pool.haverly(1), unit), "q")
         r = m.solve(time_limit=60)
         assert r.status == "optimal" and r.gap_certified
         assert r.algorithm_route.startswith("native-spatial")

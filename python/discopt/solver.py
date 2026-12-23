@@ -17044,7 +17044,30 @@ def _kernel_spatial_branching_kwargs() -> dict:
     raw = os.environ.get("DISCOPT_KERNEL_SPATIAL_BRANCHING", "1").strip().lower()
     if raw in ("0", "false", "no", "off", ""):
         return {}
-    return {"spatial_score": True, "spatial_pscost_weight": 1.0, "spatial_midpull": 0.75}
+    return {
+        "spatial_score": True,
+        "spatial_pscost_weight": _kernel_spatial_pscost_weight(),
+        "spatial_midpull": 0.75,
+    }
+
+
+def _kernel_spatial_pscost_weight() -> float:
+    """``DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT``: the weight of the pseudocost against the
+    violation in :func:`_kernel_spatial_branching_kwargs`'s score (default 0.5; it was 1).
+
+    A tuning value, not a switch (0 scores by violation alone). Branching order only.
+
+    Both parts of the score are divided by their maximum over the candidates, so at 1 the
+    column with the best pseudocost ties the most violated one. A column split once
+    without gain has pseudocost 0 on that side, hence no pseudocost part, and a column
+    1e-3 wide that once gained has a huge gain per unit of width: the sliver won the tie
+    again and again while the violated column stayed at its full width. On MINLPLib
+    ``kall_congruentcircles_c51``, with the root box widened by up to 1e-6 at random, the
+    tree stalled in 22 of 30 trials at 1 and in none at 0.5 (#2826,
+    ``performance-plan.md`` section 213). Below 1 the violation decides that tie.
+    """
+    raw = os.environ.get("DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT", "").strip()
+    return float(raw) if raw else 0.5
 
 
 def _py_tree_spatial_score_enabled() -> bool:
