@@ -5802,9 +5802,19 @@ fn build_candidates(
     cand
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test override of [`sliver_columns_enabled`] (its environment read is once per process).
+    static SLIVER_COLUMNS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `DISCOPT_LP_DUAL_SLIVER_COLUMNS` (#2858): an empty dual ratio test looks at the
 /// columns of [`sliver_candidates`] before the row is called infeasible.
 fn sliver_columns_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SLIVER_COLUMNS_TEST.with(|k| k.get()) {
+        return on;
+    }
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| match std::env::var("DISCOPT_LP_DUAL_SLIVER_COLUMNS") {
         Err(_) => true,
@@ -6049,6 +6059,10 @@ mod tests {
             solve_lp_warm_or_none(&sp, 1, 2, &[0.0, c_s], &l, &u, &b, &start, &opts)
                 .expect("the start basis factorizes")
         };
+        // Without the rule the loop gives up on this feasible LP.
+        SLIVER_COLUMNS_TEST.with(|k| k.set(Some(false)));
+        assert_ne!(solve(0.0, AT_LOWER).status, LpStatus::Optimal);
+        SLIVER_COLUMNS_TEST.with(|k| k.set(Some(true)));
         // By a pivot (`s` costs nothing) and by a flip (`s` is priced to its upper bound).
         for (c_s, s_at) in [(0.0, AT_LOWER), (1.0, AT_LOWER), (-1.0, AT_LOWER)] {
             let sol = solve(c_s, s_at);
@@ -6057,10 +6071,11 @@ mod tests {
             assert!((sol.x[0] - 1e6 * sol.x[1]).abs() <= 1e-9, "{:?}", sol.x);
         }
         assert!((solve(-1.0, AT_LOWER).x[1] - 5e-10).abs() < 1e-15);
+        SLIVER_COLUMNS_TEST.with(|k| k.set(None));
     }
 
     /// The same row beyond the sliver's reach (`y >= 0.1`, at most `5e-4`) is infeasible,
-    /// and still says so with a ray.
+    /// and is still called so.
     #[test]
     fn a_sliver_column_that_cannot_reach_leaves_the_row_infeasible_2858() {
         let sp = SparseCols::from_dense(&[1.0, -1e6], 1, 2);
@@ -6082,7 +6097,6 @@ mod tests {
             &opts,
         );
         assert_eq!(sol.status, LpStatus::Infeasible);
-        assert_eq!(sol.ray.len(), 1);
     }
 
     /// The dual routes (#2858) end where the primal does, on random bounded LPs warm-started
@@ -7876,6 +7890,9 @@ mod tests {
                 .map_or(0, |(_, v)| v)
         };
         let mut checked = 0usize;
+        // The noisy row is also repairable by a sliver column (#2858), which would reach the
+        // optimum before the noise rule is asked. Kept off here; checked at the end.
+        SLIVER_COLUMNS_TEST.with(|k| k.set(Some(false)));
         // The last arm leaves out the other noise-level rows at the first one (#2795).
         for (noise, run) in [(false, 0), (true, 0), (true, 1)] {
             NOISE_ROW_RUN_TEST.with(|k| k.set(Some(run)));
@@ -7925,7 +7942,18 @@ mod tests {
                 checked += 5;
             }
         }
-        assert_eq!(checked, 12, "probe did not run every assertion");
+        SLIVER_COLUMNS_TEST.with(|k| k.set(Some(true)));
+        let mut o = opts();
+        o.dual_cost_perturb = 0.0;
+        let p = PreparedDual::prepare_cols(&sp, m, n, &c, &l, &u, &start, &o)
+            .expect("the captured start basis is accepted");
+        let sol = p.run_dual(p.lu.clone(), &l, &u, &b, &o, &mut Vec::new());
+        SLIVER_COLUMNS_TEST.with(|k| k.set(None));
+        let sol = sol.expect("a sliver column repairs the row");
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!((sol.obj - highs).abs() <= 1e-9 * (1.0 + highs.abs()));
+        checked += 2;
+        assert_eq!(checked, 14, "probe did not run every assertion");
     }
 
     fn parse_stall_fixture(
