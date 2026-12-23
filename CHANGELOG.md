@@ -39,6 +39,18 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **An infeasible convex MINLP no longer ends `unknown` when a linear row empties an
+  integer column.** Decomposing the model for the outer-approximation routes can leave a
+  column with `lb > ub`, which proves the model infeasible. Code that runs before the master
+  assumed a non-empty box, SciPy raised, and the route fell back. `solve_oa`,
+  `solve_lp_nlp_bb`, `solve_goa` and `solve_feasibility_pump` now return `infeasible` there.
+- **NLP branch and bound proves small infeasible convex models infeasible.** It counted a
+  node's failed NLP as a stall even when the node's box was already proved empty, and counted
+  a node refused by the row check even when it was branched and every child was proved empty.
+  Either one turned the verdict into `unknown`. Such nodes no longer count, and a convex node
+  whose NLP fails is now tried with a verified LP infeasibility proof
+  (`convex_node_proved_empty`). A node closed without a proof still blocks `infeasible`.
+- **`from_gams` reads `label = value` in parameter data** as well as `label value`.
 - **`add_predictor(..., input_bounds=...)` now overrides the box of a linear tree in the
   `"hull"` encoding.** Each leaf kept the rows of the box the definition was built on, so
   the solve certified an optimum over the old box. `LinearTreeDefinition.with_input_bounds`
@@ -478,6 +490,12 @@ The release procedure that produces these entries is documented in
   counts and optima on the issue's instances, in 16% less time.
   `DISCOPT_MULTISTART_EXHAUSTED_STOP=0` and `DISCOPT_NATIVE_HOOK_YIELD=0` restore the old
   behaviour.
+- **The Rust MILP engine picks its tableau cuts as HiGHS does (#2814).** When an LP has more
+  fractional basic variables than the separator may try, it now ranks them by the simplex's
+  steepest-edge weights instead of taking a random sample. On 20 MILPs in 4 orderings (30 s,
+  one core) it certifies 74 of 80 solves, 70 before; edgecross10-050 goes from 1 to 4 of 4.
+  `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS=0` restores the old choice. HiGHS, the default engine
+  for pure MILPs, is unaffected.
 - **A parameter whose value is infinite or NaN is refused at `solve()`.** Setting a parameter
   to `inf` to switch off a row such as `x <= p` now raises a `ValueError` naming the parameter
   and the row; it used to crash, run out the time limit or return an uncertified point. Write
