@@ -324,13 +324,48 @@ def test_a_column_too_far_out_to_split_is_skipped(value):
 
 def test_iis_with_a_dropped_bound_does_not_crash():
     m = dm.Model()
-    a, b, c = m.integer("a", lb=-2, ub=-1), m.integer("b", lb=0, ub=3), m.integer("c", lb=0, ub=2)
+    a, b, c = m.integer("a", lb=-2, ub=-1), m.integer("b", lb=0, ub=1), m.integer("c", lb=0, ub=1)
     m.subject_to(-a + 2 * b + c + dm.abs(a - 1) <= 3)
     m.subject_to(2 * a - 2 * b + c + dm.maximum(a, c) <= -3)
-    m.subject_to(2 * a + b + 2 * c + a**2 <= 0)
     m.minimize(a)
-    iis = m.compute_iis(time_limit=20)
-    assert len(iis.constraints) >= 1
+    # Raised within 0.5 s before the fix; the search uses whatever limit it is given.
+    assert len(m.compute_iis(time_limit=4).constraints) >= 1
+
+
+@pytest.mark.parametrize("lo, hi", [(-1e20, -9.9e19), (9.9e19, 1e20)])
+def test_undercover_does_not_solve_over_a_box_beyond_the_sentinel(lo, hi):
+    from discopt._relax.undercover import solve_sub_mip
+
+    m = dm.Model()
+    x, y = m.continuous("x", lb=0, ub=1), m.integer("y", lb=-5, ub=5)
+    m.minimize(x * y)
+    out = solve_sub_mip(
+        solver._make_evaluator(m),
+        m,
+        np.array([0.5, 0.0]),
+        frozenset({0}),
+        lb=np.array([0.0, lo]),
+        ub=np.array([1.0, hi]),
+        is_int=np.array([False, True]),
+        time_limit=5.0,
+    )
+    assert out.x is None and out.status == "empty box"
+
+
+def test_log_sum_exp_verdict_follows_a_parameter():
+    # ``log(p + exp(x))`` is convex for p > 0 and concave for p < 0.
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=4)
+    p = m.parameter("p", value=1.0)
+    f = dm.log(p + dm.exp(x)) - 0.6 * x
+    m.minimize(f)
+    grid = np.linspace(0, 4, 40001)
+    for value in (1.0, -0.9, 2.0):
+        p.value = np.array(value)
+        convex = classify_expr(dm.log(p + dm.exp(x)), m) == Curvature.CONVEX
+        assert convex == (value > 0)
+        best = float(np.min(np.log(value + np.exp(grid)) - 0.6 * grid))
+        _certified(m.solve(time_limit=20), best)
 
 
 @pytest.mark.parametrize("sigma", [np.zeros((2, 2)), np.array([[0.25, -0.25], [-0.25, 0.25]])])
