@@ -24761,16 +24761,15 @@ def solve_model(
                             _dcb_budget = min(0.25 * float(time_limit), 150.0)
                             if _dcb_budget < 45.0:
                                 raise _DcbSkip()
+                            # Never past the solve's own deadline.
+                            _dcb_budget = min(_dcb_budget, max(_remaining_budget(), 0.0))
                             _dcb_lb, _dcb_ub = _dcb_flat(model)
                             _dcb = compute_disjunctive_config_bound(
                                 model,
                                 np.asarray(_dcb_lb, dtype=np.float64),
                                 np.asarray(_dcb_ub, dtype=np.float64),
                                 # Clamped to what is left, like every other root carve.
-                                deadline=_role2_deadline(
-                                    time.perf_counter()
-                                    + min(_dcb_budget, max(_remaining_budget(), 0.0))
-                                ),
+                                deadline=_role2_deadline(time.perf_counter() + _dcb_budget),
                                 # The wall deadline governs in-solve; the leaf
                                 # cap is a runaway backstop only (the module
                                 # default of 48 would stop a 150 s budget at

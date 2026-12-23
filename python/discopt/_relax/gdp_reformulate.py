@@ -204,10 +204,13 @@ def reformulate_gdp(
     _require_reformulation_method(method, "GDP reformulation method")
     if not _has_gdp_constraints(model):
         return model
-    if not _hull_lift_nonconvex_enabled():
+    if not _hull_lift_nonconvex_enabled() or not _may_homogenize_convex(
+        model, method, respect_disjunction_methods
+    ):
         # Only the optional lift (DISCOPT_HULL_LIFT_NONCONVEX) can raise a
-        # _HullLiftNestedConflict, the one outcome that discards a pass; without it
-        # there is nothing to hold back, so the lowering warns directly.
+        # _HullLiftNestedConflict, the one outcome that discards a pass, and it takes
+        # nonlinear rows under the hull only; otherwise there is nothing to hold back,
+        # so the lowering warns directly.
         return _reformulate_gdp_passes(model, method, **kw)
     lifted: set[str] = set()
     token = _LIFTED_RATIO.set(lifted)
@@ -290,8 +293,10 @@ def _has_gdp_constraints(model: Model) -> bool:
 
 
 def _may_homogenize_convex(model: Model, method: str, respect_methods: bool) -> bool:
-    """Can a lowering of ``model`` give a convex polynomial row the eps-perspective,
-    the one outcome that makes :func:`_reformulate_gdp_passes` lower a second time?
+    """Can a lowering of ``model`` hull a nonlinear row at all? Only then can a convex
+    polynomial row get the eps-perspective, which makes :func:`_reformulate_gdp_passes`
+    lower a second time, or a nonconvex one the lift, whose nested conflict makes
+    :func:`reformulate_gdp` do so.
 
     Conservative: ``True`` unless no disjunction can be lowered by the hull (neither
     ``method`` nor any per-disjunction override is ``"hull"`` or ``"auto"``) or no GDP
