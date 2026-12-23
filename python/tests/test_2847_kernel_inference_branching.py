@@ -14,8 +14,6 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 
-pytestmark = pytest.mark.smoke
-
 FLAGS = ("DISCOPT_KERNEL_INFERENCE_BRANCHING", "DISCOPT_KERNEL_STRONG_BRANCH_WARM")
 
 
