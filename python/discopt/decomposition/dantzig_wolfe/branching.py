@@ -12,11 +12,12 @@ members. That is the same question Vanderbeck (2011) answers by lexicographic or
 2. a fractional integer variable of a block that is not aggregated: the block's bounds,
    enforced in pricing (no master row); for a nonlinear block whose point is integral and
    infeasible, a continuous variable (spatial branching);
-3. the total ``sum_k x_kj`` of a variable over identical blocks: a master row on original
-   variables (robust);
+3. the total ``sum_k x_kj`` over identical blocks of a variable with a cost, such as the
+   number of blocks used: a master row on original variables (robust);
 4. Ryan & Foster (1981): two partitioning rows covered by the same column, or not;
-5. Vanderbeck (2011): the number of columns that satisfy a set of component bounds. One
-   such set with a fractional count always exists when 1-4 found nothing, so the tree is
+5. the total of a variable without a cost, which moves the bound least;
+6. Vanderbeck (2011): the number of columns that satisfy a set of component bounds. One
+   such set with a fractional count always exists when 1-5 found nothing, so the tree is
    finite.
 """
 
@@ -156,11 +157,22 @@ def partition_rows(ref: Reformulation) -> list[int]:
 
 
 def _original(ref: Reformulation, rec: Recovered) -> list[Candidate]:
+    """Variables of blocks that are not aggregated, and totals the objective depends on."""
+    return _bounds(ref, rec, lambda blk, one: np.ones(blk.n, dtype=bool) if one else blk.c != 0.0)
+
+
+def _totals(ref: Reformulation, rec: Recovered) -> list[Candidate]:
+    """Totals of cost-free variables: which kind of block serves an item, for instance."""
+    return _bounds(ref, rec, lambda blk, one: np.zeros(blk.n, bool) if one else blk.c == 0.0)
+
+
+def _bounds(ref: Reformulation, rec: Recovered, which) -> list[Candidate]:
     out = []
     for g, (cls, pt) in enumerate(zip(ref.classes, rec.classes)):
         blk = cls.block
+        use = np.flatnonzero(blk.integer & which(blk, cls.multiplicity == 1)).tolist()
         if cls.multiplicity == 1:
-            for j in np.flatnonzero(blk.integer).tolist():
+            for j in use:
                 v = float(pt.mean[j])
                 if abs(v - round(v)) <= INT_TOL:
                     continue
@@ -175,7 +187,7 @@ def _original(ref: Reformulation, rec: Recovered) -> list[Candidate]:
                     )
                 )
         else:
-            for j in np.flatnonzero(blk.integer).tolist():
+            for j in use:
                 v = float(pt.mean[j]) * cls.multiplicity
                 if abs(v - round(v)) <= INT_TOL:
                     continue
@@ -350,11 +362,12 @@ def candidates(
     tiers = {
         "static": lambda: _static(ref, rec),
         "original": lambda: _original(ref, rec),
+        "totals": lambda: _totals(ref, rec),
         "spatial": lambda: _spatial(ref, rec, box, feasible),
         "ryan_foster": lambda: _ryan_foster(rec, rf_rows),
         "vanderbeck": lambda: _vanderbeck(ref, rec),
     }
-    order = ["static", "original", "ryan_foster", "vanderbeck", "spatial"]
+    order = ["static", "original", "ryan_foster", "totals", "vanderbeck", "spatial"]
     if rule in ("ryan_foster", "vanderbeck"):
         order.remove(rule)
         order.insert(1, rule)

@@ -13,7 +13,8 @@ violation.
 
 *Non-robust* cuts depend on whole columns: subset-row cuts (Jepsen et al. 2008) and the
 4- and 5-row rank-1 cuts of Pecin et al. (2017), over the partitioning and packing rows.
-They need an oracle that prices them and are off by default.
+They need an oracle that prices them; by default they are on only where one does so with
+limited memory (routing).
 """
 
 from __future__ import annotations
