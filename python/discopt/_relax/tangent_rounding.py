@@ -19,7 +19,7 @@ optimum, and the solve certified 1 on a maximum of 2. Two repairs, for two kinds
 
 What :func:`tangent_slack` covers
 --------------------------------
-Three bounds, cheapest first; a bound of the first two is used only while it is negligible
+Four bounds, cheapest first; one of the first three is used only while it is negligible
 (:data:`_NEGLIGIBLE_SHIFT`):
 
 1. for a polynomial body, an a priori bound (:func:`_poly_majorant`), a few float
@@ -27,7 +27,11 @@ Three bounds, cheapest first; a bound of the first two is used only while it is 
    arithmetic (:meth:`_RunningError.exact_error`), which is often zero there;
 2. for a scalar body, a running error analysis at ``p`` (:class:`_RunningError`), a few
    float operations per node of the body;
-3. ``g`` and its gradient enclosed at ``p`` by outward-rounded interval AD, the enclosure
+3. for a polynomial body, ``func_val`` and ``grad`` compared with a reference value whose
+   own error is bounded column by column (:class:`_Monomials`). The bound of 2 charges the
+   length of the whole sum to every slope, which on a row of 473 products and a distance
+   of 463 was 1.7e-9, just over the threshold, for every cut (#2838);
+4. ``g`` and its gradient enclosed at ``p`` by outward-rounded interval AD, the enclosure
    :mod:`discopt.solvers.convex_node_bound` uses since #2752. It is tight and rigorous but
    costs a dense interval array per node: 63 ms per tangent on ``cvxnonsep_nsig30``, more
    than half the solve when it ran for every cut.
@@ -582,6 +586,174 @@ class _RunningError:
         return _RUNNING_SAFETY * (e + h + len(vals) * eps * d)
 
 
+#: Dictionary operations :meth:`_Monomials.compile` may spend expanding a body, once per
+#: row. A dense quadratic in 150 variables fits. A count, not a clock (#912).
+_EXPAND_MAX_WORK = 100_000
+
+#: Largest degree :class:`_Monomials` covers, and the range every nonzero coefficient and
+#: coordinate must lie in, so that a product of one of the first and four of the second
+#: neither overflows nor underflows and every operation has only its relative error.
+_MONOMIAL_MAX_DEGREE = 4
+_MONOMIAL_RANGE = (1e-60, 1e60)
+
+
+class _Monomials:
+    """A scalar polynomial body as ``sum_k c_k prod_f x[i_kf]``, to measure the error of
+    computed values against (#2838).
+
+    The expansion is exact (rational arithmetic) up to rounding each ``c_k`` once. The
+    value and slopes it gives at a point are sums of ``m`` products, so each is within
+    ``(m + degree + 1) u`` of the truth relative to the sum of its terms' magnitudes
+    (Higham, section 3.1), ``m`` being the number of terms *in that sum*. The evaluator's
+    distance from them is measured, so nothing is assumed about how it orders the body.
+    """
+
+    def __init__(self, terms: dict[tuple[int, ...], float]):
+        self._cols = np.array(sorted({j for key in terms for j in key}), dtype=np.intp)
+        at = {int(j): k for k, j in enumerate(self._cols)}
+        pad = self._cols.size  # the slot of a constant 1
+        self._degree = max((len(key) for key in terms), default=0)
+        self._coef = np.array(list(terms.values()), dtype=np.float64)
+        rows = [[at[j] for j in key] + [pad] * (self._degree - len(key)) for key in terms]
+        self._factors = np.array(rows, dtype=np.intp).reshape(len(terms), self._degree).T
+        self._counts = np.bincount(self._factors.ravel(), minlength=pad + 1)[:pad]
+
+    @classmethod
+    def compile(cls, run: _RunningError) -> Optional[_Monomials]:
+        """The expansion of ``run``'s body, or ``None``: not a polynomial of degree at most
+        :data:`_MONOMIAL_MAX_DEGREE`, too much work, or a coefficient out of range."""
+        program = run._program
+        uses = [0] * len(program)
+        for node in program:
+            for k in _operands(node):
+                uses[k] += 1
+        work = 0
+        # Each node's polynomial. A child used once is built on in place, so a sum written
+        # as a chain of ``+`` is not copied once per term.
+        polys: list[Optional[dict[tuple[int, ...], Fraction]]] = []
+
+        def take(k: int) -> dict[tuple[int, ...], Fraction]:
+            nonlocal work
+            poly = polys[k]
+            assert poly is not None
+            if uses[k] == 1:
+                polys[k] = None
+                return poly
+            work += len(poly)
+            return dict(poly)
+
+        def add(into: dict, poly: dict, sign: int) -> None:
+            nonlocal work
+            work += len(poly)
+            for key, c in poly.items():
+                into[key] = into.get(key, 0) + sign * c
+
+        def product(a: dict, b: dict) -> Optional[dict]:
+            nonlocal work
+            work += len(a) * len(b)
+            if work > _EXPAND_MAX_WORK:
+                return None
+            out: dict[tuple[int, ...], Fraction] = {}
+            for ka, ca in a.items():
+                for kb, cb in b.items():
+                    if len(ka) + len(kb) > _MONOMIAL_MAX_DEGREE:
+                        return None
+                    key = tuple(sorted(ka + kb))
+                    out[key] = out.get(key, Fraction(0)) + ca * cb
+            return out
+
+        for node in program:
+            op = node[0]
+            poly: Optional[dict[tuple[int, ...], Fraction]]
+            if op == "c":
+                if not math.isfinite(node[1]):
+                    return None
+                poly = {(): Fraction(node[1])}
+            elif op == "x":
+                poly = {(node[1],): Fraction(1)}
+            elif op == "neg":
+                poly = {}
+                add(poly, take(node[1]), -1)
+            elif op == "+" or op == "-":
+                kids = list(node[1])
+                first = kids[0] if kids else None
+                if op == "+" and kids:
+                    first = max(kids, key=lambda k: len(polys[k] or ()))
+                    kids.remove(first)
+                    kids.insert(0, first)
+                poly = {} if first is None else take(first)
+                for k in kids[1:]:
+                    add(poly, take(k), -1 if op == "-" else 1)
+            elif op == "*":
+                poly = product(take(node[1][0]), take(node[1][1]))
+            elif op == "/":
+                num, den = take(node[1][0]), take(node[1][1])
+                if set(den) != {()} or den[()] == 0:
+                    return None
+                poly = product(num, {(): 1 / den[()]})
+            elif op == "^" and node[2] in (1.0, 2.0, 3.0, 4.0):
+                base = take(node[1])
+                poly = base
+                for _ in range(int(node[2]) - 1):
+                    poly = None if poly is None else product(poly, base)
+            else:
+                return None
+            if poly is None or work > _EXPAND_MAX_WORK:
+                return None
+            polys.append(poly)
+        lo, hi = _MONOMIAL_RANGE
+        terms = {}
+        for key, c in (polys[-1] or {}).items():
+            if c:
+                if not lo <= abs(c) <= hi:
+                    return None
+                terms[key] = float(c)
+        return cls(terms)
+
+    def error(
+        self, x: np.ndarray, dist: np.ndarray, func_val: float, grad: np.ndarray
+    ) -> Optional[float]:
+        """A bound on ``|p(x) - func_val| + sum_j |dp/dx_j - grad_j| dist_j``, or ``None``
+        where the error analysis does not apply at ``x``."""
+        at = np.append(x[self._cols], 1.0)
+        mag = np.abs(at[at != 0.0])
+        lo, hi = _MONOMIAL_RANGE
+        if not (np.all(mag >= lo) and np.all(mag <= hi)):  # also refuses a NaN
+            return None
+        # ``FLOAT_EPS`` is twice the unit roundoff ``u``: the spare factor covers the
+        # magnitudes being computed too and the second-order terms.
+        eps, extra = FLOAT_EPS, self._degree + 1
+        n = self._cols.size
+        vals = at[self._factors]
+        with np.errstate(over="ignore", invalid="ignore"):
+            terms = self._coef * np.prod(vals, axis=0)
+            err = abs(float(terms.sum()) - float(func_val))
+            err += (terms.size + extra) * eps * float(np.abs(terms).sum())
+            slope, size = np.zeros(n), np.zeros(n)
+            for f in range(self._degree):
+                part = self._coef * np.prod(np.delete(vals, f, axis=0), axis=0)
+                slope += np.bincount(self._factors[f], part, minlength=n + 1)[:n]
+                size += np.bincount(self._factors[f], np.abs(part), minlength=n + 1)[:n]
+            off = np.abs(grad)  # where the body has no variable the true slope is 0
+            off[self._cols] = np.abs(slope - grad[self._cols])
+            off[self._cols] += (self._counts + self._degree + extra) * eps * size
+            nz = off > 0.0
+            err += float(off[nz] @ dist[nz])
+        # Differences, sums and the dot product above round as well, each term a few times.
+        err *= 1.0 + (x.size + 8) * eps
+        return err if math.isfinite(err) else None
+
+
+def _operands(node: tuple) -> list[int]:
+    """The operand positions of a :class:`_RunningError` program node."""
+    op = node[0]
+    if op == "c" or op == "x":
+        return []
+    if op == "f":
+        return [node[2]]
+    return [node[1]] if op in ("neg", "^") else list(node[1])
+
+
 def implied_box(evaluator: Any) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """The FBBT box of the evaluator's model, which holds every feasible point, or ``None``.
 
@@ -627,6 +799,7 @@ class _RowErrors:
         self._implied: Any = None  # (key, box), see ``implied``
         self._majorants: dict[Optional[int], Optional[tuple[_Growth, np.ndarray]]] = {}
         self._running: dict[Optional[int], Optional[_RunningError]] = {}
+        self._monomials: dict[Optional[int], Optional[_Monomials]] = {}
 
     def implied(self) -> Optional[tuple[np.ndarray, np.ndarray]]:
         """The FBBT box for the model as it is now.
@@ -675,6 +848,12 @@ class _RowErrors:
                 None if expr is None else _RunningError.compile(expr, self.sources[0])
             )
         return self._running[row]
+
+    def monomials(self, row: Optional[int]) -> Optional[_Monomials]:
+        if row not in self._monomials:
+            run = self.running(row)
+            self._monomials[row] = None if run is None else _Monomials.compile(run)
+        return self._monomials[row]
 
 
 def _base_evaluator(evaluator: Any) -> Any:
@@ -779,6 +958,12 @@ class TangentErrors:
             err = run.bound(self._x, self._dist)
             if err is not None and err <= negligible:
                 return err
+            poly = self._state.monomials(row)
+            if poly is not None:
+                sign = -1.0 if row is None and self._state.sources[2] else 1.0
+                err = poly.error(self._x, self._dist, sign * func_val, sign * g)
+                if err is not None and err <= negligible:
+                    return err
         expr = self._state.expression(row)
         if expr is not None:
             err = self._enclosed(expr, row is None, func_val, g)

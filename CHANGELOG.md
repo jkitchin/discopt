@@ -39,6 +39,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Outer-approximation cuts on dense quadratic rows with open-sided variables are cheap
+  again (#2838).** Since the slope error is charged over the bounds the rows imply, the quick
+  rounding bound of a long row was just too large, and every cut paid for an interval
+  enclosure (135 ms on `smallinvDAX`). A tighter bound for polynomial rows now sits between
+  the two; the 30 `smallinvDAX` instances certify within 30 s again.
 - **An infeasible convex MINLP no longer ends `unknown` when a linear row empties an
   integer column.** Decomposing the model for the outer-approximation routes can leave a
   column with `lb > ub`, which proves the model infeasible. Code that runs before the master
