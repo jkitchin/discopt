@@ -1836,6 +1836,12 @@ def verify_point(
             raise ValueError("verify_point(variables=...) requires an explicit evaluator")
         model = _DeclaredModelView(model, variables)
 
+    from discopt.modeling.core import _refuse_not_real
+
+    try:
+        _refuse_not_real(x_flat, "point")
+    except (TypeError, ValueError) as exc:
+        return VerifyResult(False, None, str(exc))
     x_flat = np.asarray(x_flat, dtype=np.float64)
     if x_flat.ndim != 1 or not np.all(np.isfinite(x_flat)):
         return VerifyResult(False, None, "point is not a finite 1-D vector")

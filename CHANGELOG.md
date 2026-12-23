@@ -45,6 +45,22 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Complex data is refused instead of losing its imaginary part.** `np.array([1+2j, 1]) @ x`
+  was solved as `x[0] + x[1]` and certified, with only NumPy's `ComplexWarning`. Coefficients,
+  right-hand sides, parameters, `fix`, the bulk `add_linear_*` / `add_quadratic_objective` data,
+  bounds, `initial_solution` and heuristic starts now raise `TypeError`. A complex array whose imaginary
+  parts are all zero still works. `datetime64` and `timedelta64` arrays, which were read as
+  counts of days or hours, are refused in the same places.
+- **`verify_point` rejects masked and complex points.** It used to check the number under the
+  mask, or the real part, and accept the point.
+- **Small infeasible models with `abs`, `max` or `sqrt` are proved faster.** A local solve that
+  circles an infeasible kink is stopped after 300 iterations without progress
+  (`DISCOPT_NLP_STALL_STOP`), and the continuous multistart waits for two rounds of tree nodes
+  when no feasible point is known (`DISCOPT_MULTISTART_DEFER`). Both are on by default; `=0`
+  turns them off.
+- **Standalone heuristics check names and real options.** A start that names a variable the
+  model does not have is refused, and so are NaN, negative or non-numeric values of `minimprove`,
+  `lower_bound` and `feastol`, and NaN in the other options.
 - **The Rust MILP engine keeps its root bound across a restart.** After a root restart it ran one
   round of cuts, which on assignment-type models left the bound at the plain LP value. It now goes
   on until the earlier bound is back when that round did nothing, and runs its root heuristic on

@@ -170,6 +170,7 @@ def _nonrigorous_failing_node_nlp(
     nlp_solver="ipopt",
     convex=False,
     failed_starts=None,
+    stall_stop=None,
 ):
     """Non-rigorous failure: return an 'optimal'-status point at the lower corner
     that violates the model's x*y>=1 constraint (lower corner has x*y=0). The node

@@ -48,6 +48,7 @@ from discopt.solvers._nlp_feasible_stop import (
     subnlp_lbfgs,
 )
 from discopt.solvers._nlp_hard_stop import stop_at_solve_deadline
+from discopt.solvers._nlp_stall_stop import stop_when_stalled
 from discopt.validation.feasibility import (
     SMALL_ROW_ABS_FLOOR,
     evaluator_box,
@@ -72,11 +73,14 @@ def _stops_at_solve_deadline(fn: _F) -> _F:
     says when that deadline is earlier than the user's ``time_limit``).
     Only work past the solve's deadline is truncated, so a solve whose deadline
     never binds is unchanged. Outside ``solve_model`` it is a no-op.
+
+    The same NLPs are ended when their rows stay violated without progress
+    (:mod:`discopt.solvers._nlp_stall_stop`).
     """
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        with stop_at_solve_deadline():
+        with stop_at_solve_deadline(), stop_when_stalled():
             return fn(*args, **kwargs)
 
     return cast(_F, wrapper)

@@ -163,8 +163,9 @@ def _int_mask(model) -> np.ndarray:
 
 def _to_flat(model, point: Any, what: str) -> np.ndarray:
     """``point`` (array, Variable/name dict, HeuristicResult, SolveResult) -> flat."""
-    from discopt.modeling.core import SolveResult, _refuse_masked
+    from discopt.modeling.core import SolveResult, _refuse_not_real
 
+    from_solve = isinstance(point, SolveResult)  # may carry a solve's own columns
     if isinstance(point, HeuristicResult):
         if point.x_flat is None:
             raise ValueError(f"{what}: the HeuristicResult has no point (status {point.status})")
@@ -176,18 +177,21 @@ def _to_flat(model, point: Any, what: str) -> np.ndarray:
     n = _n_vars(model)
     if isinstance(point, dict):
         by_name = {(k if isinstance(k, str) else k.name): v for k, v in point.items()}
+        unknown = sorted(set(by_name) - {v.name for v in model._variables})
+        if unknown and not from_solve:
+            raise ValueError(f"{what} names variables the model does not have: {unknown}")
         parts = []
         for v in model._variables:
             if v.name not in by_name:
                 raise ValueError(f"{what} has no value for variable {v.name!r}")
-            _refuse_masked(by_name[v.name], f"{what}[{v.name!r}]")
+            _refuse_not_real(by_name[v.name], f"{what}[{v.name!r}]")
             arr = np.asarray(by_name[v.name], dtype=np.float64).reshape(-1)
             if arr.size != v.size:
                 raise ValueError(f"{what}[{v.name!r}] has {arr.size} values, expected {v.size}")
             parts.append(arr)
         flat = np.concatenate(parts) if parts else np.zeros(0)
     else:
-        _refuse_masked(point, what)
+        _refuse_not_real(point, what)
         flat = np.asarray(point, dtype=np.float64).reshape(-1)
     if flat.size != n:
         raise ValueError(f"{what} has {flat.size} entries, the model has {n} variable slots")
@@ -205,6 +209,29 @@ def _count_option(where: str, options: dict, name: str, default: int) -> int:
     if not ok or value < 1:
         raise ValueError(f"{where}: {name} must be a positive integer, got {value!r}")
     return int(value)
+
+
+def _real_option(where: str, options: dict, name: str, default: float) -> float:
+    """Pop a real option that must be finite and nonnegative, refusing anything else.
+
+    ``float(...)`` alone read ``True`` as 1 and ``"0.1"`` as 0.1, and a NaN or a
+    negative value went on to compare as if no limit had been given.
+    """
+    value = options.pop(name, default)
+    ok = isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
+    if not ok or not np.isfinite(value) or value < 0:
+        raise ValueError(f"{where}: {name} must be a finite number >= 0, got {value!r}")
+    return float(value)
+
+
+def _known_options(where: str, options: dict, known: Any) -> dict:
+    """Pop the ``known`` options that were given, refusing a NaN (it compares ``False``
+    with everything, so a limit set to it was silently no limit)."""
+    out = {k: options.pop(k) for k in known if k in options}
+    for k, v in out.items():
+        if isinstance(v, (float, np.floating)) and np.isnan(v):
+            raise ValueError(f"{where}: {k} must not be NaN")
+    return out
 
 
 def _to_dict(model, flat: np.ndarray) -> dict:
@@ -1571,10 +1598,10 @@ def linear_shift_repair(
     Option ``feastol`` (default ``1e-9``) is the kernel's row tolerance; the result
     is still judged by ``verify_point``.
     """
+    feastol = _real_option("linear_shift_repair", options, "feastol", 1e-9)
     run = _Run(model, "linear_shift_repair", start, time_limit, deterministic, options)
     from discopt._relax import primal_heuristics as ph
 
-    feastol = float(run.options.pop("feastol", 1e-9))
     if run.options:
         run.close()
         raise TypeError(f"linear_shift_repair: unknown options {sorted(run.options)}")
@@ -2079,7 +2106,6 @@ def nlp_diving(
     ``fractional_fallbacks``, ``roundings_tried``, ``candidates``, ``cover_size``,
     ``lp_built``, ``stop`` and ``trace`` (one entry per bound change).
     """
-    run = _Run(model, "nlp_diving", start, time_limit, deterministic, options)
     from discopt._relax.nlp_diving import DiveStats
     from discopt._relax.nlp_diving import nlp_diving as _dive
 
@@ -2091,7 +2117,8 @@ def nlp_diving(
         "fix_quot",
         "max_nlp_iterations",
     )
-    kw = {k: run.options.pop(k) for k in known if k in run.options}
+    kw = _known_options("nlp_diving", options, known)
+    run = _Run(model, "nlp_diving", start, time_limit, deterministic, options)
     if run.options:
         run.close()
         raise TypeError(f"nlp_diving: unknown options {sorted(run.options)}")
@@ -2203,8 +2230,12 @@ def _lns_common(
     lower_bound = options.pop("lower_bound", None)
     root = options.pop("root", None)
     max_nodes = _count_option(name, options, "max_nodes", 5000)
-    minimprove = float(options.pop("minimprove", 0.01))
-    kw = {k: options.pop(k) for k in known if k in options}
+    minimprove = _real_option(name, options, "minimprove", 0.01)
+    if lower_bound is not None and (
+        isinstance(lower_bound, (bool, str, bytes)) or np.isnan(float(lower_bound))
+    ):
+        raise ValueError(f"{name}: lower_bound must be a number, got {lower_bound!r}")
+    kw = _known_options(name, options, known)
     run = _Run(model, name, start, time_limit, deterministic, options, need_start=False)
     if run.options:
         run.close()
@@ -2539,6 +2570,7 @@ def alns(
     """
     from discopt._relax import lns
 
+    calls = _count_option("alns", options, "calls", 6)
     run, pool_arg, lb, root, _max_nodes, mi, kw = _lns_common(
         "alns",
         model,
@@ -2547,13 +2579,12 @@ def alns(
         time_limit,
         deterministic,
         options,
-        ("calls", "arms", "bandit", "step_time"),
+        ("arms", "bandit", "step_time"),
     )
     if incumbent is None:
         return run.declined("ALNS needs an incumbent (pass incumbent=)")
     if not _int_mask(model).any():
         return run.declined("the model has no integer variables")
-    calls = int(kw.get("calls", 6))
     best: Optional[np.ndarray] = None
     try:
         pool, dropped = _lns_pool(model, incumbent, pool_arg)
@@ -2654,7 +2685,6 @@ def mpec(
     ``cost_per_iteration``, ``cost_left``, ``cutoff``, ``stop`` and ``trace`` (per
     iteration: theta, NLP status, largest binary and regularization violation, event).
     """
-    run = _Run(model, "mpec", start, time_limit, deterministic, options)
     from discopt._relax.mpec_heuristic import MpecStats
     from discopt._relax.mpec_heuristic import mpec as _mpec
 
@@ -2666,7 +2696,8 @@ def mpec(
         "subnlp_trigger",
         "max_nlp_cost",
     )
-    kw = {k: run.options.pop(k) for k in known if k in run.options}
+    kw = _known_options("mpec", options, known)
+    run = _Run(model, "mpec", start, time_limit, deterministic, options)
     if run.options:
         run.close()
         raise TypeError(f"mpec: unknown options {sorted(run.options)}")
@@ -2770,7 +2801,6 @@ def consensus_multistart(
     ``feasible_before_consensus``, ``feasible_after_consensus``, ``useful``,
     ``clusters``, ``cluster_sizes``, ``nlp_solves``, ``candidates`` and ``stop``.
     """
-    run = _Run(model, "consensus_multistart", start, time_limit, deterministic, options, False)
     from discopt._relax.consensus_multistart import RANDSEED, MultistartStats
     from discopt._relax.consensus_multistart import consensus_multistart as _cms
 
@@ -2786,7 +2816,8 @@ def consensus_multistart(
         "only_nlps",
         "propagate",
     )
-    kw = {k: run.options.pop(k) for k in known if k in run.options}
+    kw = _known_options("consensus_multistart", options, known)
+    run = _Run(model, "consensus_multistart", start, time_limit, deterministic, options, False)
     if run.options:
         run.close()
         raise TypeError(f"consensus_multistart: unknown options {sorted(run.options)}")

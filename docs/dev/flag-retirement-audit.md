@@ -2021,3 +2021,10 @@ both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_HIGHS_RESTART_ROUND_EXTEND` (Rust, `bnb/milp_driver.rs` `restart_round_extend_enabled`, `RestartRounds`; counter `HighsRestartRoundsExtended`) | A restarted root whose allowed cut rounds leave its bound where it started goes on until the bound before the restart is back. Restarted roots of one allowed round also record their LP point again, so root RENS and the dive's direction run there. Bound-changing. | MIPLIB-38, 20 s, 3 rounds, ON vs OFF: 0 incorrect of 228, certified 102 / 102, wall geomean 0.986. neos-911970 over 8 orders at 40 s: 4 -> 7. Performance-plan section 222. | **Graduated default ON 2026-12-23**; `=0` opts out. |
+
+### Rows added 2026-12-23 (round-twelve adversarial fixes: NLPs on infeasible kinks)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_NLP_STALL_STOP` (`solvers/_nlp_stall_stop.py`; armed by the primal heuristics and `solver._solve_node_nlp_pounce` on nonconvex nodes) | A local NLP ends once its best row violation is above 1e-6 and has not fallen by 1% in 300 iterations. Counts iterations, so also active under `deterministic`. A stopped solve is a failure that proves nothing. Never armed on a convex model. | Replay: stops none of 1,237 NLPs that converged. Panel in `performance-plan.md` section 223: 188 models, 0 wrong, certified 166 / 166. | **Graduated** -- default ON, `=0` opts out. |
+| `DISCOPT_MULTISTART_DEFER` (`solver._multistart_iteration`) | With no feasible point after the root, the continuous multistart runs after two rounds of tree nodes instead of before them. Primal only. | Same panel, both flags together. | **Graduated** -- default ON, `=0` opts out. |
