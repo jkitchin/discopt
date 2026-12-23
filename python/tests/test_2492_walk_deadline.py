@@ -101,6 +101,8 @@ def test_probe_without_deadline_unchanged():
 
 def test_convex_route_declines_with_reason(monkeypatch):
     monkeypatch.setenv("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "1")
+    # The nonsmooth scan ahead of the probe has the same deadline (#2833): let it finish.
+    monkeypatch.setattr(solver, "_model_contains_nonsmooth_node", lambda *a: False)
     m = _model()
     m._solve_deadline = time.perf_counter() - 1.0
     method, reason, opts = solver._convex_minlp_auto_route(m)
