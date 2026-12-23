@@ -237,14 +237,17 @@ def test_certified_solves_agree_off_and_on(monkeypatch, which):
 def test_bound_stays_valid_on_a_symmetric_tree(monkeypatch):
     """Three points on the circle (optimum 3, an equilateral triangle): the tree does
     not close within the node budget in either arm, and both upper bounds stay at
-    or above the optimum; the broken tree's is no looser."""
+    or above the optimum; the broken tree's is no looser. Measured at 500 nodes: 3.0157
+    unbroken, 3.0009 broken. (3,000 until #2826: 15.2 s on CI, over the fast budget, and
+    the broken tree now closes in 843 nodes.)"""
     bounds = {}
     for arm in ("0", "1"):
         monkeypatch.setenv("DISCOPT_KERNEL_SIGN_SYMMETRY", arm)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            r = _kissing(3, 2)[0].solve(max_nodes=3000, deterministic=True, time_limit=120)
+            r = _kissing(3, 2)[0].solve(max_nodes=500, deterministic=True, time_limit=120)
         assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
+        assert r.status == "node_limit", (arm, r.status)
         assert r.objective == pytest.approx(3.0, rel=1e-6)
         assert r.bound >= 3.0 - 1e-7, (arm, r.bound)
         bounds[arm] = r.bound
