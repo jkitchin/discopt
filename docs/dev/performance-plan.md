@@ -29005,8 +29005,9 @@ assignment is enumerated.
   repetitions. The pass finds nothing to break in this corpus, so it only shows absence of harm.
 - *27 other MINLPLib models*, 30 s: certified 28 -> 33 of 54, none lost. `netmod_kar1` and
   `netmod_kar2` go from 0 of 2 to 2 of 2 each. The fifth is `p_ball_15b_5p_2d_m`, by the clock:
-  the pass fixes nothing there. That model is also the only one flagged, in both arms: on a
-  timeout the returned point violates rows by up to 8e-5. That defect is open.
+  the pass fixes nothing there. That model is also the only one flagged, in both arms, by
+  the script's tolerance: it allows a flat 1e-5, while the solver judges a row relative to its
+  scale. The worst row is off by 8.3e-5 at scale 133 (6.3e-7), and `verify_point` accepts the point.
 - *Reach.* It applies to 6 of the 101 models: `netmod_dol1`, `netmod_kar1`, `netmod_kar2` and three
   `graphpart`, which solve on the HiGHS MILP route instead. At 30 s `netmod_dol1`'s bound is -0.695
   against -0.833 (optimum -0.560). `netmod_dol2` already carries this fixing in its own rows.
