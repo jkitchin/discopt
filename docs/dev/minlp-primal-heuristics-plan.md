@@ -939,7 +939,7 @@ Measurements (30 s per instance unless stated; output in the scratchpad, not the
     - The gains hold: blend146 40.78 (GINS+ALNS) and 41.19 (all) vs 29.10 OFF, and supplychainr1_022020 2.21e6 vs 4.28e6, in 2 of 2 runs each, the point from ALNS.
   - **The decision stands:** GINS and ALNS default ON, DINS a documented opt-in. The tspn10 row is one more measured reason DINS stays off: its early calls take tree time.
 
-### Integer neighbourhood search (default OFF, 2026-12-23)
+### Integer neighbourhood search (standalone only, 2026-12-23)
 
 `discopt.heuristics.integer_neighborhood`, `_relax/integer_neighborhood.py`. The question was whether an outer loop over nearby integer assignments that never repeats one improves incumbents.
 
@@ -970,7 +970,7 @@ Measurements (30 s per instance unless stated; output in the scratchpad, not the
   - **Fresh models (73, in no earlier step; two rounds): fails.** Certified 47 = 47 in both rounds. The search was still called on 8 models that certify in every run, and in all 12 rounds where it was called the solve was slower, by 2.7 s on average. No model gained a better final point in both rounds; of the 27 it was called on, 26 ended the same and 1 was mixed.
   - In-repo corpus (132, one round): called on 2 models that certify in both arms instead of 14, +3.7 s in total; the other 111 differ by 0.01 s each. Better on 4 (4stufen, carton7, casctanks, contvar), worse on 0. tspn10 lost its certificate at the 30 s edge, as it had in an earlier panel round.
   - Hard models of the earlier panels (74, one round, so selected in the search's favour): better on 32, worse on 13, same on 29. Of the 13 winners replicated earlier, 10 won again.
-- **Decision.** Stays an opt-in. The rule is kept, because it makes the opt-in cheaper. The remaining cost is on solves whose bound is slow when the search starts and closes later, which the bound's speed cannot show. No second rule was tried, as agreed beforehand: choosing another on the same models would only fit them.
+- **Decision: standalone only, the `crossover` precedent.** In the tree it fails bar 2 (finishing solves slower, no repeated gain on fresh models), and CLAUDE.md section 5 retires a gate measured as harmful. The in-tree schedule, the solver-loop checkpoint, `lns.BoundSpeed` and the `DISCOPT_HEUR_INTEGER_NEIGHBORHOOD` gate were removed before merging; the in-tree results above describe that code (last at commit 316a6bf). `discopt.heuristics.integer_neighborhood` stays, which is the form the entry experiment measured. The remaining in-tree cost was on solves whose bound is slow when the search starts and closes later, which the bound's speed cannot show; a second attempt needs a different signal and fresh models.
 
 ### #2441 closing measurement: the #2431 49-instance count
 

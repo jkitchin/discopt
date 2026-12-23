@@ -2450,7 +2450,15 @@ def integer_neighborhood(
     fixed-integer NLP's reduced costs
     (:mod:`discopt._relax.integer_neighborhood`). Each assignment is completed by one
     sub-NLP. Stops at ``max_work`` units (default 500; one MILP or one assignment
-    each), at ``time_limit``, or when nothing new is left to try.
+    each), at ``time_limit``, or when nothing new is left to try. ``Model.solve`` does
+    not run it; use it on a solve that stopped on its time limit::
+
+        r = m.solve(time_limit=30)
+        h = heuristics.integer_neighborhood(m, incumbent=r, time_limit=30)
+        if h.status == "found":
+            r = m.solve(time_limit=30, initial_solution=h.x)
+
+    See ``docs/notebooks/integer_neighborhood.ipynb``.
 
     ``start`` and ``seed`` are unused. Declines without an incumbent or integers.
     ``stats`` holds the work done and the counts of MILPs, sub-NLPs, verified

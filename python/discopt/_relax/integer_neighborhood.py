@@ -26,6 +26,11 @@ those three on 33 models and lost on 13. The MILP stage without the exclusion ro
 cycled on 27 of the 60. Several NLP starts per assignment gained nothing (6 better, 5
 worse), so each assignment gets one completion, retried once from the incumbent.
 
+``Model.solve`` does not run it. Run inside the tree it cost certifying solves a few
+seconds and gave no repeated gain on fresh models, so it ships as the standalone
+:func:`discopt.heuristics.integer_neighborhood` only
+(``docs/dev/minlp-primal-heuristics-plan.md``, "Integer neighbourhood search").
+
 Soundness: this module proposes points and nothing else. The cuts and exclusion rows are
 heuristic and never leave it; every point goes through the caller's ``verify`` before it
 is used or returned, and an exhausted search is not a proof of anything.
@@ -79,7 +84,7 @@ class IntegerNeighborhoodSearch:
     """One model's search state: incumbent, visited assignments, cuts, position.
 
     :meth:`run` does a bounded amount of work and can be called again to go on from
-    where it stopped, so a tree can spend a little on it at a time.
+    where it stopped.
     """
 
     def __init__(
@@ -117,8 +122,6 @@ class IntegerNeighborhoodSearch:
         self._at: tuple = (-1, None, None)  # swap stage: (version, point, reduced costs)
         self._next: Optional[tuple] = None  # best neighbour of the swap stage's point
         self._deadline = math.inf
-        self._stop = math.inf
-        self._unit_s = math.inf
         self._verify: Verify = lambda _x: None
         self._gen: Optional[Iterator[None]] = None
         #: Nothing to search, or an MILP too large to be worth building at every step.
@@ -180,7 +183,7 @@ class IntegerNeighborhoodSearch:
 
         lb, ub = self.cols.lb.copy(), self.cols.ub.copy()
         if self.m:
-            end = self._stop
+            end = self._deadline
             _, _, a, b, empty = _implied_box(self.ev, deadline=end if math.isfinite(end) else None)
             if not empty:
                 lb = np.maximum(lb, a - 1e-6 * (1.0 + np.abs(a)))
@@ -209,7 +212,7 @@ class IntegerNeighborhoodSearch:
             left = self._deadline - time.perf_counter()
             if left <= 0.0:
                 return None
-            cap = left if self.deterministic else min(NLP_MAX_S, self._unit_s, left)
+            cap = left if self.deterministic else min(NLP_MAX_S, left)
             got: list[tuple] = []
 
             def backend(ev, x0, _got=got, **kw):
@@ -407,7 +410,7 @@ class IntegerNeighborhoodSearch:
             left = self._deadline - time.perf_counter()
             if left <= 0.0:
                 return None
-            tl = left if self.deterministic else min(MILP_MAX_S, self._unit_s, left)
+            tl = left if self.deterministic else min(MILP_MAX_S, left)
             res = solve(
                 cost,
                 A,
@@ -565,14 +568,9 @@ class IntegerNeighborhoodSearch:
         verify: Verify,
         work: float = math.inf,
         deadline: float = math.inf,
-        slice_s: float = math.inf,
-        unit_s: float = math.inf,
     ) -> tuple[Optional[tuple[np.ndarray, float]], int]:
-        """Go on for at most ``work`` units (at least one), or until ``deadline``.
-
-        ``slice_s`` stops new units after that many seconds; a unit already running may
-        finish, so a short slice does not cut every MILP off. ``unit_s`` caps one unit.
-        ``deadline`` cuts a running unit too.
+        """Go on for at most ``work`` units (at least one), or until ``deadline``
+        (``perf_counter`` epoch), which cuts a running unit too.
 
         ``x_inc``/``obj_inc`` is the caller's incumbent (verified, internal minimisation
         objective); a better one than the search's own replaces it. ``verify(x)`` returns
@@ -583,11 +581,10 @@ class IntegerNeighborhoodSearch:
             self._adopt(float(obj_inc), np.asarray(x_inc, dtype=np.float64))
             self._visit(np.asarray(x_inc, dtype=np.float64))
             self.done = self.declined
-        self._verify, self._deadline, self._unit_s = verify, float(deadline), float(unit_s)
-        self._stop = min(self._deadline, time.perf_counter() + float(slice_s))
+        self._verify, self._deadline = verify, float(deadline)
         used = 0
         while not self.done and used < max(1.0, work):
-            if time.perf_counter() >= self._stop:
+            if time.perf_counter() >= self._deadline:
                 break
             if self._gen is None:
                 self._gen = self._search()

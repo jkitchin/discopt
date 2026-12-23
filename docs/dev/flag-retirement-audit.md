@@ -179,8 +179,6 @@ in the audit.
 **Terminology (PR #2196 review).** A "dual loss" (`d2_flag_panel.py`) is an instance neither arm certified whose ON median final gap at the time limit is worse than OFF's by more than OFF's own run-to-run spread: a performance measure. Bound validity is bar 1 (no bound past the oracle), checked separately.
 
 <!-- live-solver-math-gates: 93 -->
-_93, unchanged (2026-12-23): `DISCOPT_HEUR_INTEGER_NEIGHBORHOOD` (the search over nearby integer assignments) added default OFF; row under "Rows added 2026-12-23 (integer neighbourhood search)". A `DISCOPT_HEUR_<NAME>` switch read by `solver_tuning._env_heur`, a form the source scan does not count._
-
 
 _92 -> 93 (2026-12-22, #2720): `DISCOPT_MILP_ORBITOPE` reads as default OFF: unset, the model now chooses between the static orbitope and the branching-order symmetry methods; `=1` forces the static order, `=0` forbids it (its row). `DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST`, `DISCOPT_LP_SKIP_UNCERTIFIED_RETRY`, `DISCOPT_IIS_RUST_REUSE` and `DISCOPT_IIS_RUST_PROOF_ONLY` were added default ON in the same PR and never counted; rows under "Rows added 2026-12-22 (#2720)"._
 
@@ -1975,12 +1973,6 @@ Panels in performance-plan section 206. All six on MIPLIB-38 (3 orderings, 20 s,
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_FAILED_NODE_INT_SPLIT` (`solver.py`, the unproven-sentinel sweep of the spatial B&B) | A node whose relaxation failed without an infeasibility proof was fathomed unproven, which ends the solve `unknown` or `feasible`. If an integer column of its box is not fixed, the node is instead kept open at its parent's bound and split on that column through the tree's hint arm (`x <= v` / `x >= v + 1`, an exhaustive cover that is never fathomed, so the #467 dead end of `DISCOPT_NARROW_BOX_BRANCH` does not arise). | In-repo `minlplib_nl` corpus, 74 instances at 6 s: the split fired on none, so it is neutral there. 150 random integer models with `max`/`min`/`abs` rows checked against enumeration, 8 s: uncertified 10 (7 `unknown`) OFF, 4 (0 `unknown`) ON, no wrong answer in either arm, 90 s vs 96 s of solve time. | **Graduated**, default ON; `=0` is the opt-out. |
-
-### Rows added 2026-12-23 (integer neighbourhood search)
-
-| flag | what | evidence | state |
-|---|---|---|---|
-| `DISCOPT_HEUR_INTEGER_NEIGHBORHOOD` / `heuristics={"integer_neighborhood": ...}` (`solver_tuning.heur_integer_neighborhood`; read in the native kernel's LNS hook and at the top of the Python tree's loop) | A search over integer assignments near the incumbent that never tries one twice (`_relax/integer_neighborhood.py`): a linearized MILP in a growing distance ball, alternating with one-step and swap moves ranked by reduced costs, one sub-NLP per assignment. Timed solves give it 10 to 30 % of the solve so far, `deterministic` ones a count of work units. It offers verified points only and touches no bound, cut or node. | `minlp-primal-heuristics-plan.md` "Integer neighbourhood search". 87 fresh nonconvex MINLPLib models at 30 s, ON vs OFF: no invalid point or bound, certificates 19 = 19, better 19, worse 8, same 55 (p = 0.052). All 28 differing models re-run twice per arm: better in both runs on 12, worse in both on none, 16 overlap. In-repo corpus, 132 models, two rounds: cert-clean (1017 checks), better in both rounds on 3, but all 14 models it was called on that certify in every run are slower, +2.3 s each (+23 %). | **Kept as a documented opt-in (default OFF).** It improves points on hard models but charges solves that were about to finish, so it fails bar 2 on wall. Its use is a hard model where a better point matters more than time to proof. A rule that keeps it off solves whose bound is closing (`lns.BoundSpeed`) was added and tried on 73 fresh models: called on 8 that certify, slower in all 12 rounds it was called there (+2.7 s), no repeated gain, so it still fails bar 2. The rule stays, since it makes the opt-in cheaper (in-repo: 2 such models instead of 14). A cheaper first call, or evidence of gains on fresh models, would change that. `on` / `=1` opts in. |
 
 ### Row added 2026-12-23 (#2814)
 

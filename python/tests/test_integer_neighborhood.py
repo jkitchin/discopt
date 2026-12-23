@@ -1,30 +1,23 @@
 """The search over nearby integer assignments (``integer_neighborhood``).
 
-Soundness (every point verified, the model untouched, the switch off by default),
-the property that defines the search (no assignment is completed twice), and the
-places it runs in a solve. Before this change the heuristic, its key and its module
-did not exist.
+Soundness (every point verified, the model untouched), the property that defines the
+search (no assignment is completed twice), and that it is standalone only.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
-import os
 
 import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt import heuristics
-from discopt._relax import lns
 from discopt._relax.integer_neighborhood import IntegerNeighborhoodSearch
 from discopt._relax.primal_heuristics import cached_evaluator
-from discopt.modeling import from_nl
-from discopt.solver_tuning import DEFAULT_OFF_HEURISTICS, SolverTuning
 from discopt.validation.feasibility import verify_point
 
 KEY = "integer_neighborhood"
-CORPUS = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
 N = 6
 TARGET = np.array([1, 0, 1, 1, 0, 0])
 
@@ -57,6 +50,14 @@ def _start(m):
     flat = np.concatenate(parts)
     assert verify_point(m, flat).ok
     return flat
+
+
+def _as_dict(m, flat):
+    d, o = {}, 0
+    for v in m._variables:
+        d[v] = flat[o : o + v.size].reshape(np.shape(v.lb))
+        o += v.size
+    return d
 
 
 def _verify(m):
@@ -189,11 +190,9 @@ def test_standalone_result_is_verified_and_the_model_untouched(backend, monkeypa
     m = _model()
     before = [(np.array(v.lb), np.array(v.ub)) for v in m._variables], len(m._constraints)
     x0 = _start(m)
-    d, o = {}, 0
-    for v in m._variables:
-        d[v] = x0[o : o + v.size].reshape(np.shape(v.lb))
-        o += v.size
-    r = heuristics.integer_neighborhood(m, incumbent=d, max_work=60, deterministic=True)
+    r = heuristics.integer_neighborhood(
+        m, incumbent=_as_dict(m, x0), max_work=60, deterministic=True
+    )
     assert r.status == "found", r.reason
     x = np.concatenate([np.ravel(r.x[v]) for v in m._variables])
     assert verify_point(m, x).ok
@@ -217,153 +216,28 @@ def test_declines_and_refuses():
         heuristics.integer_neighborhood(m, incumbent={}, bogus=1)
 
 
-def test_registered_and_off_by_default():
-    assert KEY in heuristics.available() and KEY in heuristics.SOLVE_KEYS
-    assert KEY in DEFAULT_OFF_HEURISTICS and KEY in lns.TREE_KEYS
-    assert not SolverTuning().heuristic_runs(KEY)
-    assert SolverTuning().with_heuristics({KEY: True}).heuristic_runs(KEY)
+def test_is_standalone_only():
+    """``Model.solve`` neither runs it nor accepts it as a key."""
+    assert KEY in heuristics.available()
+    assert KEY not in heuristics.SOLVE_KEYS
+    with pytest.raises(ValueError, match=KEY):
+        _model().solve(heuristics={KEY: True})
 
 
-def test_env_switch(monkeypatch):
-    monkeypatch.setenv("DISCOPT_HEUR_INTEGER_NEIGHBORHOOD", "1")
-    assert SolverTuning().heuristic_runs(KEY)
-
-
-def _driver(m):
-    d = lns.InTreeLns(m, [KEY])
-    x0 = _start(m)
-    pool = [lns.PoolSolution(x0, float(cached_evaluator(m).evaluate_objective(x0)), "inc")]
-    return d, x0, pool
-
-
-def _scoped(deterministic, start_ago=0.0, left=60.0):
-    import contextlib
+def test_time_limit_ends_the_search():
     import time
 
-    from discopt import solver_tuning as st
-
-    @contextlib.contextmanager
-    def ctx():
-        now = time.perf_counter()
-        t1 = st.SOLVE_START.set(now - start_ago)
-        t2 = st.ROLE1_DEADLINE.set(now + left)
-        t3 = st.set_current(SolverTuning(deterministic=deterministic))
-        try:
-            yield
-        finally:
-            st.reset_current(t3)
-            st.ROLE1_DEADLINE.reset(t2)
-            st.SOLVE_START.reset(t1)
-
-    return ctx()
-
-
-def test_tree_budget_counts_nodes_under_deterministic():
     m = _model()
-    d, x0, pool = _driver(m)
-    kw = dict(time_limit_per_call=math.inf, verify=_verify(m))
-    with _scoped(True):
-        assert d.run(2, x0, x0, pool, 0, None, **kw) == [] and not d.log  # 0.3 * 2 < 1
-        got = d.run(20, x0, x0, pool, 0, None, **kw)
-    assert d.log[0]["nodes"] == 6  # 0.3 * 20 units of work, whatever the wall
-    assert d.budget[KEY].usednodes == 6
-    for c in got:
-        assert c.obj < pool[0].obj and verify_point(m, c.x).ok
+    t = time.perf_counter()
+    r = heuristics.integer_neighborhood(m, incumbent=_as_dict(m, _start(m)), time_limit=0.5)
+    assert time.perf_counter() - t < 5.0
+    assert r.stats["work"] < 500 and r.stats["nlps"] > 0
 
 
-def test_tree_budget_is_a_share_of_the_solve_so_far():
+def test_improves_a_solve_and_seeds_the_next_one():
+    """The documented workflow: solve, improve, warm start."""
     m = _model()
-    d, x0, pool = _driver(m)
-    kw = dict(time_limit_per_call=2.0, verify=_verify(m))
-    with _scoped(False, start_ago=1.0):  # a short solve pays nothing
-        assert d.run(2, x0, x0, pool, 0, None, **kw) == [] and not d.log
-    with _scoped(False, start_ago=10.0):  # one node, but 10 s of root
-        d.run(4, x0, x0, pool, 0, None, **kw)
-    assert len(d.log) == 1 and d.int_wall > 0.0
-    b = d.budget[KEY]
-    b.ncalls, b.nbest = 9, 0  # nothing found in nine calls: the share falls
-    assert lns.int_nbh_share(b) == pytest.approx(0.12)
-
-
-def _bound_run(gaps, *, wait, left=60.0):
-    """Checkpoints 1.5 s of solve time apart, the bound ``gap`` below the incumbent at
-    each (``None``: no bound); the number of calls after each. The clock is moved
-    through ``SOLVE_START``, so no second is waited."""
-    m = _model()
-    d, x0, pool = _driver(m)
-    d.wait_for_bound = wait
-    out = []
-    for i, g in enumerate(gaps):
-        lb = None if g is None else pool[0].obj - g
-        with _scoped(False, start_ago=10.0 + 1.5 * i, left=left):
-            d.run(10 * (i + 1), x0, x0, pool, 0, lb, time_limit_per_call=2.0, verify=_verify(m))
-        out.append(len(d.log))
-        if d.log:
-            break
-    return out
-
-
-def test_waits_while_the_bound_is_closing_the_gap():
-    # no bound yet: the native kernel waits, the Python tree does not
-    assert _bound_run([None], wait=True) == [0]
-    assert _bound_run([None], wait=False) == [1]
-    # half the gap closes at every checkpoint: about to finish, never started
-    assert _bound_run([8, 4, 2, 1], wait=True) == [0, 0, 0, 0]
-    # the bound does not move: started as soon as that is known
-    assert _bound_run([8, 8], wait=True) == [0, 1]
-    # it moves, but far too slowly to finish
-    assert _bound_run([8, 7.99], wait=True) == [0, 1]
-    # closing, but not before the deadline
-    assert _bound_run([8, 7], wait=True, left=5.0) == [0, 1]
-    # and the gap is closed already
-    assert _bound_run([0, 0], wait=True) == [0, 0]
-
-
-def test_runs_in_the_native_solve_and_is_attributed(monkeypatch):
-    # tspn05 finishes at once, which is what the search stays out of by itself
-    monkeypatch.setattr(lns.BoundSpeed, "finishing", lambda self, *a: False)
-    monkeypatch.setattr(lns, "INT_NBH_MIN_SLICE_S", 0.0)
-    m = from_nl(os.path.join(CORPUS, "tspn05.nl"))
-    r = m.solve(time_limit=60, heuristics={KEY: True})
-    h = (r.solver_stats or {}).get("heuristics", {}).get(KEY)
-    assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(191.2552078, rel=1e-6)
-
-
-def test_a_deterministic_solve_repeats():
-    """Under ``deterministic`` the search is budgeted in work, so the solve repeats."""
-    runs = []
-    for _ in range(2):
-        m = from_nl(os.path.join(CORPUS, "tspn05.nl"))
-        r = m.solve(time_limit=300, deterministic=True, heuristics={KEY: True})
-        h = (r.solver_stats or {}).get("heuristics", {}).get(KEY)
-        assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
-        runs.append((r.node_count, r.objective, r.bound, h["calls"]))
-    assert runs[0] == runs[1]
-
-
-def test_off_makes_no_call():
-    r = from_nl(os.path.join(CORPUS, "tspn05.nl")).solve(time_limit=30)
-    assert KEY not in (r.solver_stats or {}).get("heuristics", {})
-
-
-def test_held_point_is_completed_to_the_reformulated_columns():
-    """The Python tree starts the search from the point ``Model.solve`` holds, on the
-    declared columns, though its own model may have extra ones."""
-    from discopt import solver
-
-    m = _model()
-    x0 = _start(m)
-    tok = solver._HEUR_FIRST_SEED.set((m, x0))
-    try:
-        got = solver._held_presolve_x(m, cached_evaluator(m))
-        assert got is not None and got.shape == x0.shape
-        np.testing.assert_allclose(got, x0)
-        other = dm.Model("other")
-        a = other.continuous("a", lb=0, ub=1)
-        other.minimize(a * a)
-        assert solver._held_presolve_x(other, cached_evaluator(other)) is None
-    finally:
-        solver._HEUR_FIRST_SEED.reset(tok)
-    assert solver._held_presolve_x(m, cached_evaluator(m)) is None
+    r = heuristics.integer_neighborhood(m, incumbent=_as_dict(m, _start(m)), deterministic=True)
+    assert r.status == "found" and r.verified, r.reason
+    res = m.solve(time_limit=60, initial_solution=r.x)
+    assert res.objective <= r.objective + 1e-6 * max(1.0, abs(r.objective))

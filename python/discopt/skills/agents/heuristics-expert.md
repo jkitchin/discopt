@@ -27,6 +27,7 @@ You are an expert on primal heuristics for MINLP and MIP — algorithms that fin
   - `round_and_fix` — round the NLP point's integers, fix them, re-solve the NLP (named `feasibility_pump` before #2441 item 3; that name is a deprecated alias — it has no projection, so it is not a pump).
 - `python/discopt/_relax/nonconvex_pump.py`: `nonconvex_pump` — the nonconvex feasibility pump of D'Ambrosio et al. (2010): alternating NLP and McCormick-MILP L1 projections with no-good cuts, run inside every solve after Undercover (`heuristics={"nonconvex_pump": "off"}` opts out).
 - `python/discopt/heuristics.py`: the public entry points `discopt.heuristics.round_and_fix(model, ...)` and `discopt.heuristics.nonconvex_pump(model, ...)`, each returning a verified `HeuristicResult`.
+  - `discopt.heuristics.integer_neighborhood(model, incumbent=result)` — improves a point on a hard nonconvex MINLP by searching nearby integer assignments without repeating one. Standalone only: `Model.solve` does not run it. Tutorial: `docs/notebooks/integer_neighborhood.ipynb`.
   - `_generate_starts`, `_is_integer_feasible`, `_is_nlp_feasible` — helpers.
 - `python/discopt/solver.py`:
   - `_solve_root_node_multistart`, `_solve_root_node_multistart_ipm`, `_solve_node_multistart_ipm` — multi-start at root and interior nodes.
