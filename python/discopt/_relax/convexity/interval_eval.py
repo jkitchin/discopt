@@ -339,6 +339,10 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
         if expr.op == "-":
             return left - right
         if expr.op == "*":
+            if _same_factor(expr.left, expr.right):
+                # ``u * u`` is a square: the corner products of a general product
+                # forget that both factors move together, and go negative.
+                return left**2
             return left * right
         if expr.op == "/":
             return left / right
@@ -394,7 +398,10 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
         n_terms = _reduced_count(lo_arr, expr.axis)
         lo = _widen_sum(np.sum(lo_arr, axis=expr.axis), lo_arr, n_terms, expr.axis, -1.0)
         hi = _widen_sum(np.sum(hi_arr, axis=expr.axis), hi_arr, n_terms, expr.axis, +1.0)
-        return Interval(np.nextafter(lo, -np.inf), np.nextafter(hi, np.inf))
+        lo = np.nextafter(lo, -np.inf)
+        if np.all(lo_arr >= 0.0):
+            lo = np.maximum(lo, 0.0)  # nonnegative terms: ``sqrt`` needs to see it
+        return Interval(lo, np.nextafter(hi, np.inf))
 
     if isinstance(expr, SumOverExpression):
         fast = _sum_over_fast(expr, box)
@@ -411,6 +418,21 @@ def _eval_impl(expr: Expression, model: Optional[Model], box: dict, cache: dict)
 # ──────────────────────────────────────────────────────────────────────
 # Per-element linear sums (#1712)
 # ──────────────────────────────────────────────────────────────────────
+
+
+def _same_factor(a: Expression, b: Expression) -> bool:
+    """Whether ``a`` and ``b`` are one node, or two copies of a node over the same children.
+
+    A pass that rebuilds a product copies ``M @ x`` once per factor. Only one level is
+    compared: this runs on every product of every walk, and a miss only loses tightness.
+    """
+    if a is b:
+        return True
+    if isinstance(a, MatMulExpression) and isinstance(b, MatMulExpression):
+        return a.left is b.left and a.right is b.right
+    if isinstance(a, BinaryOp) and isinstance(b, BinaryOp):
+        return a.op == b.op and a.left is b.left and a.right is b.right
+    return False
 
 
 def _sum_over_fast(expr: SumOverExpression, box: dict) -> Optional[Interval]:
