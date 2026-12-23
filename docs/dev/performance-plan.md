@@ -28797,6 +28797,8 @@ panel (bound 11.4 to 13.9).
 
 ### 213.4 What is left on crudeoil_pooling_ct2
 
+Tracked in #2858.
+
 - **Node LP reliability and speed.** Replays run at about 730 pivots/s. Nine node LPs that ended
   `Numerical` were dumped: HiGHS solves each in 36 to 75 ms without presolve; the in-house simplex takes
   2.4 to 4 s and gives up on several, cold as well as warm. One traces to a dual that cycles in place

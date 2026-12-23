@@ -156,7 +156,7 @@ None of these has been investigated beyond what is stated.
 - **Solved only by SCIP:** `sfacloc2_4_95` (7 s) and `crudeoil_pooling_ct2` (25 s), by no discopt
   arm, default at 120 s included.
   Followed up in #2847 (performance-plan section 213): `sfacloc2_4_95` is now certified in about 30 s;
-  `crudeoil_pooling_ct2` is still open.
+  `crudeoil_pooling_ct2` is still open (#2858).
 
 ## The 60 instances
 
