@@ -29237,7 +29237,7 @@ now; 10 in 4: 14.4 s to 1.7 s. *Soundness:* on 16,060 random models with 15 kind
 95,645 expanded rows equal the evaluator's values. 366 array-form assignment models (reduced
 box used on 292) agree with enumeration.
 
-## 221. Local NLPs that circle an infeasible kink (2026-12-23)
+## 223. Local NLPs that circle an infeasible kink (2026-12-23)
 
 **Where the time went.** Three continuous variables, one row with `sqrt` and `abs`, infeasible
 by 0.034: 35.5 s and 3 nodes at `time_limit=45`, 34.6 s of it in 30 local NLPs. One node NLP ran

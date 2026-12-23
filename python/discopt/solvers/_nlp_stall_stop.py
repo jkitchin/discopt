@@ -6,7 +6,7 @@ tens of iterations with ``Infeasible_Problem_Detected``. Where a row has a kink
 circle that point until the iteration limit. Measured on a three-variable infeasible
 model with ``sqrt`` and ``abs`` in its one row: one node NLP ran 3,000 iterations in
 12.5 s, and local NLPs took 34.6 s of a 35.5 s solve of 3 nodes
-(``performance-plan.md`` section 221).
+(``performance-plan.md`` section 223).
 
 **Rule.** :class:`StallStopCallbacks` keeps the smallest largest-row violation over the
 points evaluated so far. The solve ends when that is above :data:`TOL` and has not
