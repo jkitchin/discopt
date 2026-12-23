@@ -69,11 +69,13 @@ first, so each log can be traced to a commit.
 
 ## How it meets the run contract
 
-- **Budget.** `MIPCC_TIME_LIMIT` is read at start-up, with 3600 as the default. The engine
-  gets the limit minus a margin of `min(max(10, 5% of the limit), 120)` seconds. A watchdog
-  thread exits with status 0 at the limit minus half that margin, whatever the engine is
-  doing. With the 3600 s limit, the engine budget ends at 3480 s and the hard stop is at
-  3540 s.
+- **Budget.** `MIPCC_TIME_LIMIT` is read at start-up, with 3600 as the default. A margin
+  of `min(max(20, 5% of the limit), 120)` seconds is kept free. A watchdog thread exits with
+  status 0 at the limit minus half that margin, whatever the engine is doing. The engine
+  stops early enough to leave time for the final check of the answer against the checker:
+  `min(max(5, limit / 15), 115)` seconds, plus 5 s to write and exit. With the 3600 s limit,
+  the engine budget ends at 3420 s and the hard stop is at 3540 s. With 600 s, they are at
+  540 s and 585 s.
 - **Threads.** `MIPCC_THREADS` sets the thread budget. The portfolio members split it, and
   each member's HiGHS gets an equal share. When the variable is unset, the image uses every
   core.
