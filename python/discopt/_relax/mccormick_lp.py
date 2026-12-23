@@ -724,7 +724,14 @@ def _verified_free_column_bound(milp, time_limit: Optional[float]):
         if rem is not None and rem <= 0.0:
             return None, None
         out = solve_lp_std(sf, time_limit=rem, engine=eng)
-        if out.status != "error" or k == len(engines) - 1:
+        # The next engine is tried whenever this one certified no bound, not only on
+        # ``error``: every engine's answer is re-verified by ``solve_lp_std``, so the
+        # order decides only which certificate is found, never its soundness. Measured
+        # (#2868, ex14_1_7 root, ``test_1941_declined_lp_cert``): the Rust simplex
+        # answers ``feasible`` there (its NS safe bound is 5.4e-5 below the
+        # objective) and HiGHS certifies ``optimal`` 0.
+        certified = out.status == "optimal" and out.bound is not None and np.isfinite(out.bound)
+        if certified or k == len(engines) - 1:
             break
         BOUND_PROVENANCE["verified_engine_fallback"] += 1
     if out.status != "optimal" or out.bound is None or not np.isfinite(out.bound):

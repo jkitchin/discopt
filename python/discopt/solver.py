@@ -25935,8 +25935,8 @@ def solve_model(
                         _simplex_res, milp_backend, "DISCOPT_LP_MILP_BACKEND"
                     )
                 ):
-                    # DISCOPT_LP_ENGINE=auto: the Rust engine returned ``error``, so
-                    # the verified HiGHS route answers instead, if it can.
+                    # DISCOPT_LP_ENGINE=auto: the Rust engine gave no answer (``error``
+                    # or ``unknown``), so the verified HiGHS route answers, if it can.
                     _log_engine_fallback("MILP", _simplex_res)
                     with _highs_route_options(presolve=_caller_presolve):
                         _highs_fb = _solve_milp_highs(
@@ -25948,7 +25948,7 @@ def solve_model(
                             initial_point=initial_point,
                             abs_gap_tolerance=abs_gap_tolerance,
                         )
-                    if _highs_fb is not None and _highs_fb.status != "error":
+                    if _highs_fb is not None and _highs_fb.status not in _ENGINE_FALLBACK_STATUSES:
                         _mark_engine_fallback(_highs_fb, _simplex_res, "highs-milp")
                         return _highs_fb
                 if _simplex_res is not None:
@@ -26050,7 +26050,7 @@ def solve_model(
                         _log_engine_fallback("ReLU-cut MILP", _relu_res)
                         _saved = (_relu_res, _relu_counts, _relu_engine)
                         _fb = _relu_on_highs()
-                        if _fb is not None and _fb.status != "error":
+                        if _fb is not None and _fb.status not in _ENGINE_FALLBACK_STATUSES:
                             _relu_rust_error, _relu_res = _relu_res, _fb
                         else:
                             _relu_res, _relu_counts, _relu_engine = _saved
@@ -48449,13 +48449,19 @@ def _engine_fallback_applies(
 ) -> bool:
     """The single fallback decision every Rust seam shares (LP, MILP, ReLU-cut MILP).
 
-    True only when the Rust route returned ``error`` (never a search outcome, certified
-    or not), no ``milp_backend=`` keyword and none of the seam's variables named an
-    engine, the switch is ``auto`` and ``highspy`` imports (:func:`_lp_engine_falls_back`).
+    True only when the Rust route gave no answer -- ``error``, or ``unknown`` (the engine
+    stopped undecided, before its budget: no incumbent and no proof) -- never on a search
+    outcome (``optimal``, ``infeasible``, ``feasible``, ``time_limit``, a node limit),
+    with no ``milp_backend=`` keyword, none of the seam's variables naming an engine, the
+    switch at ``auto`` and ``highspy`` importable (:func:`_lp_engine_falls_back`).
+    ``unknown`` is included because it is the Rust engine's way of giving up: measured
+    (#2868, ``test_np_tree_decomposition_defects::test_continuous_tree_input_keeps_the_band``)
+    the Rust MILP engine stops ``unknown`` on a two-stump ensemble MILP that HiGHS proves
+    ``infeasible``.
     """
     return (
         rust_res is not None
-        and rust_res.status == "error"
+        and rust_res.status in _ENGINE_FALLBACK_STATUSES
         and milp_backend is None
         and _lp_engine_falls_back(*seam_vars)
     )
@@ -48463,14 +48469,17 @@ def _engine_fallback_applies(
 
 def _log_engine_fallback(seam: str, rust_res: SolveResult) -> None:
     logger.info(
-        "%s engine auto: the Rust route returned error (%s); re-solving on HiGHS",
+        "%s engine auto: the Rust route gave no answer (%s); re-solving on HiGHS",
         seam,
         rust_res.algorithm_route,
     )
 
 
+#: The Rust-route statuses an ``auto`` solve retries on HiGHS (:func:`_engine_fallback_applies`).
+_ENGINE_FALLBACK_STATUSES = ("error", "unknown")
+
 #: The HiGHS fallback note an ``auto`` solve records in ``algorithm_route``.
-_ENGINE_FALLBACK_NOTE = "engine fallback: Rust route returned error"
+_ENGINE_FALLBACK_NOTE = "engine fallback: Rust route gave no answer"
 
 
 def _lp_milp_backend() -> str:
@@ -48573,8 +48582,8 @@ def _solve_lp_default_engine(
     _log_engine_fallback("LP", res)
     with _highs_route_options(presolve=caller_presolve):
         fb = _solve_lp_highs(model, t_start, time_limit)
-    if fb.status == "error":
-        return res  # both engines errored: report the primary engine's error
+    if fb.status in _ENGINE_FALLBACK_STATUSES:
+        return res  # neither engine answered: report the primary engine's result
     _mark_engine_fallback(fb, res, "highs-lp")
     return fb
 
