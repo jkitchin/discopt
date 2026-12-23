@@ -361,6 +361,7 @@ class AffineDecisionRule:
         m._names.discard(y.name)  # #1799: the name is free again, as on a reload
         for i, v in enumerate(m._variables):
             v._index = i
+        m._flat_var_offsets_cache = None  # keyed on length; the list shrank (#2846)
         # The bulk builder numbers its columns by the old variable list, and a bulk
         # objective was rewritten as an ordinary expression in step 3.
         m._builder = None

@@ -7158,6 +7158,12 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             )
             # In place, not rebound: a caller may hold the list object itself.
             model._variables[:] = vars_entry
+            if grew:
+                # Both offset tables are keyed on the list's length: later declarations
+                # that bring the list back to the solve's length would read the solve's
+                # offsets (#2846). The second is ``interval_ad._offset_map``'s.
+                model._flat_var_offsets_cache = None
+                model.__dict__.pop("_iad_offset_cache", None)
             model._constraints[:] = cons_entry
             model._objective = objective_entry
             model._names.clear()
@@ -8565,10 +8571,11 @@ class Model:
         (issue #654; sub-sites #507 term-classifier build, #187 DAG compile).
 
         An exclusive prefix-sum table is memoized and rebuilt only when the
-        (append-only) variable list grows, so each lookup is O(1). This is a pure
-        speedup: ``_variables`` only ever grows and a Variable's ``_index`` /
-        ``size`` are immutable after construction, so a cached offset can never
-        go stale without the length changing. Indices at/past the end collapse to
+        length of the variable list changes, so each lookup is O(1). This is a pure
+        speedup: between resets ``_variables`` only grows and a Variable's
+        ``_index`` / ``size`` do not change, so a cached offset cannot go stale
+        without the length changing. Code that *removes* variables must reset
+        ``_flat_var_offsets_cache`` to ``None`` (#2846). Indices at/past the end collapse to
         the full total, exactly as the ``[: var._index]`` slice did.
         """
         n = len(self._variables)

@@ -28877,7 +28877,100 @@ other 142.
 **Costs.** `sfacloc1_3_80`, uncertified in either arm, ends at 9.006 instead of 8.842 in 2 of 3
 runs and in the panel.
 
-## 215. #2853: a restart on substitutions the model already held never ended (2026-12-23)
+## 215. #2826: propagation discarded the optimum of maxmineig2; the pseudocost tie in spatial branching (2026-12-23)
+
+**Reported.** `maxmineig2` (optimum 0.3955068972) with the optional primal heuristics off, 30 s:
+1 of 24 runs returned `optimal` at 0.5900715, bound 0.5900657247577515, 73 nodes.
+
+**Reproduced without a clock.** The captured kernel call of such a solve was replayed with one
+node LP forced undecided, which is what an expired soft deadline does to it (the tree then runs on
+under its bound extension). Of the interruption points 1 to 60, 4 give a false `optimal`: 22, 26,
+44 and 58. Point 26 is the reported solve digit for digit. Sweeping the real deadline over the
+tree gives 8 false results in 126 replays, 4 of them that one.
+
+**Where the optimum is lost.** A point of value 0.39552 that holds every row and product to
+5.5e-9 was followed through the tree. In all 4 it is in the node's box, propagation calls the box
+empty (node 64 for point 26), and the node is closed at the incumbent. The deadline only picks the
+path.
+
+**Cause.** `maxmineig2` is infeasible in exact arithmetic and the solver accepts points to about
+1e-8, but propagation deduced from the exact rows. A learned dual-proof row (#2142) aggregates rows
+at their exact right-hand sides and cut the point by 1.09e-8; the next deductions started from a
+box without the point and carried the crossing to 8.8e-8 and on past the 1e-7 emptiness test. The
+1e-9 margin on each deduced bound cannot prevent that. With the learned rows off, or with every
+other deduction tolerant, the box survives. The model's own rows can do it alone: of 110 random
+sub-boxes with edges down to 1e-12 from the point, 5 were called empty that way, the first cut being
+4.4e-9 by one linear row. This is the case #2649 and section 190 fixed for the node LP's Farkas
+verdict; propagation runs before the LP, so that rule never saw these nodes.
+
+**Change: `DISCOPT_KERNEL_PROPAGATION_ROBUST`** (Rust, default ON). Every row and term is relaxed by
+`FARKAS_ROBUST_TOL` (1e-8, relative) before a bound is deduced from it: fixed rows, forward and
+reverse steps of each term, form row ranges (#2472), and the rows a dual proof aggregates. A point
+that holds each of them to that tolerance then stays in the box through any number of steps. The
+objective cutoff is a requirement, not a row of the model, and stays exact.
+
+- Interruption points 1 to 60: 0 false, the point kept in 1,901 of 1,901 boxes that held it.
+  Deadline sweep: 0 false in 134.
+- Random specs of rows, products, squares, powers, roots and absolute values with a point feasible
+  to 0.9 of the tolerance: kept in 3,000 of 3,000; exact deductions lose it in 2,997.
+- Sub-boxes near the point: 0 false in 471 node solves.
+
+**Falsified on the way.** The deadline exits themselves keep the open node's bound; the exact box
+proof (#2773) is not involved (the replays run without it); the widened Farkas re-solve returns
+undecided, not empty, when it is interrupted.
+
+**The pseudocost tie.** With the change, `kall_congruentcircles_c51` no longer certified (bound 0.37
+of 1.073) and its smoke test failed. That is not the looser boxes: with the root box widened by up
+to 1e-6 at random, c51 certified in 9 of 30 trials with the change off and 8 of 30 with it on
+(20,000 nodes). The stall is in #1970's score. Violation and pseudocost are each divided by their
+maximum and added at weight 1, so the column with the best pseudocost ties the most violated one. A
+column split once without gain has pseudocost 0 on that side, and one 1e-3 wide that once gained
+has a huge gain per unit of width, so the tree split slivers while the violated circle kept a width
+of 1. Any weight below 1 lets the violation decide that tie.
+`DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` is now 0.9: 30 of 30 trials certify in either arm, in 345 to
+1,111 nodes (0.8 and 0.5 also 30 of 30).
+
+**0.5 was tried first and rejected.** CI's fast lane caught it: `prob09`'s unseeded kernel (#1522's
+test: no NLP seed, no primal hook) must find a McCormick-tight point at the optimum by itself in
+4,000 nodes. With the root box widened by about 1e-5 or less at random, tolerant propagation on:
+
+| weight | closes | nodes |
+|---|---|---|
+| 0.1 | 8 of 8 | 827 to 831 |
+| 0.5 | 0 of 9 | |
+| 0.9 | 8 of 8 | 827 |
+| 1 | 2 of 9 | 1,691 |
+
+(at weight 1 with the exact deductions 6 of 9, 1,691 to 2,660 nodes. The default solve is not
+affected: 1 node at every weight.) 0.5 also made the #1619 unit test and the opt-out arms of the
+#2472 tests need edits; at 0.9 all of them pass as they were. One arm of the #1656 test, which counts
+priced LP points on a pinned tree, certifies the same pair at 0.9 without pricing one, so it keeps
+weight 1.
+
+**Panel** (265 instances: 170 drawn at random from MINLPLib's nonconvex instances with a known primal
+bound, at most 150 variables and 300 rows, the circle models and the kernel instances above, and the
+in-repo corpus; 188 take the native kernel; default options, 20 s, 3 workers, arms interleaved). Two
+runs, each with its own base:
+
+| | base | robust, weight 1 | robust, weight 0.5 | base, rerun | robust, weight 0.9 (ships) |
+|---|---|---|---|---|---|
+| bound past the reference | 0 | 0 | 0 | 0 | 0 |
+| certified at a wrong value | 0 | 0 | 0 | 0 | 0 |
+| certified | 198 | 195 | 198 | 199 | 201 |
+| total wall | 1960 s | 1997 s | 1963 s | 2038 s | 2035 s |
+
+Base is `=0` at weight 1. 1,325 solves, 1,285 bounds compared with `minlplib.solu`. Shipped against its
+base: gained `kall_circles_c6a`, `kall_congruentcircles_c61`, `kall_diffcircles_7` and
+`cvxnonsep_nsig30` (at the 20 s limit in both arms, so not a gain to count on); lost `chenery` (5.4 s)
+and `kall_diffcircles_6` (11.2 s), which stay lost at 30 s and at every weight tried below 1. Wall
+ratio on the 197 both certify 1.001; node ratio 0.965 on the 57 of them whose tree changed.
+
+**Tests.** `test_2826_propagation_robust.py` replays two boxes that hold the point (fixture
+`maxmineig2_propagation_box.npz`, 5.7 kB): one from which the tree learns the row and, with `=0`,
+certifies 0.40576 in 17 nodes, and one that the model's own rows empty. Rust tests cover the row, the
+reverse product step and the random specs.
+
+## 216. #2853: a restart on substitutions the model already held never ended (2026-12-23)
 
 **Symptom.** The Rust MILP engine stopped certifying MIPLIB's fiber (1.7 s -> open at 20 s) at
 `f388c80a0`, which made the HiGHS search refuse points at or above `objective_cutoff`.
