@@ -1808,6 +1808,7 @@ mod tests {
             abs_gap_tol: None,
             root_cuts: 200,
             cut_rounds: 10,
+            restart_rounds: None,
             gmi_cuts: true,
             cmir_cuts: cmir,
             cut_select: true,

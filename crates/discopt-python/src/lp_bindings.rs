@@ -2590,6 +2590,7 @@ pub(crate) fn milp_options(
         abs_gap_tol,
         root_cuts,
         cut_rounds,
+        restart_rounds: None,
         gmi_cuts,
         cmir_cuts,
         cut_select,

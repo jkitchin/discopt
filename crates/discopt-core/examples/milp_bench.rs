@@ -166,6 +166,7 @@ fn opts(n_struct: usize, integer_cols: Vec<usize>, tl: f64) -> MilpOptions {
         abs_gap_tol: None,
         root_cuts: 16,
         cut_rounds: 1,
+        restart_rounds: None,
         gmi_cuts: true,
         cmir_cuts: false,
         cut_select: false,
