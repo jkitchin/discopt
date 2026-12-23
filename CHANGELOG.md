@@ -39,6 +39,16 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`solve_mpec` no longer calls a point of a loose relaxation `local_optimal`.** When only
+  a stage at a large `t` converged, its point was reported as a local optimum although the
+  pairs were not complementary, sometimes with an objective better than the true optimum.
+  It is now `local_limit` unless the pairs hold to the accuracy `t_min` admits.
+- **Several unnamed complementarity pairs lower to SOS1 together.** `reformulate_sos1` on
+  pairs of expressions raised `Name 'compl0_f_aux' already used in model`.
+- **A start for a two-sided box relation works.** `solve_mpec(x0=...)` and
+  `solve_mpec_multistart` raised a shape error, because the relation adds columns after the
+  start is read; the start is now extended to them. A start of the wrong length is refused
+  with a clear message before the model changes.
 - **The differentiable layers report a maximize model in its own sense.**
   `make_nlp_layer`, `_make_jax_differentiable_solve` and the unified
   `differentiable_solve` (LP and QP) returned `-f*`, and the layers its negated
