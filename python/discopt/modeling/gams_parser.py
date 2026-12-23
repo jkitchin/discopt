@@ -942,8 +942,19 @@ class _Parser:
     # ── Top-level parse ──
 
     def parse(self):
+        # Has a top-level Solve been read? The top-level program only grows here
+        # (`_parse_body` swaps in an inner list and restores this one), so each
+        # statement is inspected once. Rescanning the whole program before every
+        # statement made a 10,000-row file take 20 s to read.
+        solved, scanned = False, 0
         while not self._at_end():
-            if not any(isinstance(stmt, GamsSolve) for stmt in self.program):
+            if not solved:
+                program = self.program
+                solved = any(
+                    isinstance(program[i], GamsSolve) for i in range(scanned, len(program))
+                )
+                scanned = len(program)
+            if not solved:
                 self._parse_statement()
                 continue
             # The model is fixed at the first Solve. What follows is reporting or
