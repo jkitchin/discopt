@@ -748,6 +748,7 @@ pub fn milp_lp_members(s: &mut SimplexOptions) {
     s.warm_flip_boxed = member_env("DISCOPT_LP_WARM_FLIP_BOXED").unwrap_or(on);
     s.dual_phase1 = member_env("DISCOPT_LP_DUAL_PHASE1").unwrap_or(on);
     s.dual_iter_limit_exit = member_env("DISCOPT_LP_DUAL_ITER_LIMIT_EXIT").unwrap_or(on);
+    s.skip_uncertified_retry = member_env("DISCOPT_LP_SKIP_UNCERTIFIED_RETRY").unwrap_or(true);
 }
 
 /// The cost-perturbation timing of the native spatial kernel's node LPs (#2430):

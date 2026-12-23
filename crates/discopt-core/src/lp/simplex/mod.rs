@@ -184,6 +184,22 @@ pub struct SimplexOptions {
     /// cert-clean, 0 bounds recovered, retention 72/82 in both arms). Tests and
     /// callers still set the field directly.
     pub recover_unstable_pivot: bool,
+    /// Do not solve an LP again under the other LU policies when its phase 1 completed
+    /// with a positive residual whose ray does not certify (#2720).
+    ///
+    /// Those re-solves (`dense_retry`, `engine_retry` in `primal.rs`) are for numerical
+    /// breakdowns. Here nothing broke: the factorization reached a phase-1 optimum and it
+    /// is the *certificate* that failed, so one uncertifiable LP cost up to four cold
+    /// solves. Measured on a MIPcc27 `sumineqArity4houseP016` IIS probe: 1,508 such LPs,
+    /// 5,989 refused cold solves, 17 of the 4,505 re-solves decided anything. The status
+    /// stays `Numerical` either way (no fathom, no bound).
+    ///
+    /// Default `false`; the MILP engine turns it on (`dual::milp_lp_members`,
+    /// `DISCOPT_LP_SKIP_UNCERTIFIED_RETRY=0` opts out). It is **not** for the spatial
+    /// trees, which cannot branch an undecided LP away as cheaply: with it on their node
+    /// LPs, `tspn12` lost the three solves per run the other engine decides and its 20 s
+    /// bound fell from 229-230 to 221-224 (3 of 3 interleaved pairs).
+    pub skip_uncertified_retry: bool,
     /// Sparse-in/sparse-out basis solves in the dual pivot loop (pivot row,
     /// entering column, bound-flip correction), with the Devex and `x_B` updates
     /// over the solves' support. Default from `DISCOPT_LP_DUAL_SPARSE_SOLVES`
@@ -406,6 +422,7 @@ impl Default for SimplexOptions {
             subtol_repair: true,
             bank_deadline_duals: false,
             recover_unstable_pivot: false,
+            skip_uncertified_retry: false,
             dual_sparse_solves: dual::sparse_solves_enabled(),
             perturb_primal_cleanup: dual::perturb_primal_cleanup_enabled(),
             dual_dse: dual::dual_dse_enabled(),

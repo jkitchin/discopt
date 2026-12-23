@@ -343,9 +343,7 @@ fn run() -> Result<(), String> {
         bound_hook: None,
         bound_hook_every: 1,
         orbitopes: None,
-        sym_dynamic: None,
-        sym_orbital: None,
-        sym_orbitopal: None,
+        symmetry: None,
         extend_no_incumbent_s: None,
         gap_tol: args.gap_tol,
         // This CLI exposes only the relative tolerance, so there is no
@@ -385,6 +383,7 @@ fn run() -> Result<(), String> {
             subtol_repair: true,
             bank_deadline_duals: false,
             recover_unstable_pivot: false,
+            skip_uncertified_retry: false,
             dual_sparse_solves: SimplexOptions::default().dual_sparse_solves,
             perturb_primal_cleanup: SimplexOptions::default().perturb_primal_cleanup,
             dual_dse: SimplexOptions::default().dual_dse,

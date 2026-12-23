@@ -4038,35 +4038,37 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             root_obj: f64::NEG_INFINITY,
             last_lp_obj: f64::NEG_INFINITY,
             resolved_untrusted: false,
-            // Only the search on the model they were verified on (never a sub-MIP's);
-            // `run` also drops it below the top level.
-            shadow: {
-                let lex = ctx.opts.sym_dynamic.clone();
-                let orb = ctx.opts.sym_orbital.clone();
-                let otl = ctx.opts.sym_orbitopal.clone();
-                let any = lex.is_some() || orb.is_some() || otl.is_some();
-                (any && !super::in_sub_mip()).then(|| {
-                    assert!(
-                        lex.as_ref().is_none_or(|l| l.matches(ctx.ns, ctx.c_w))
-                            && orb.as_ref().is_none_or(|o| o.matches(ctx.ns, ctx.c_w))
-                            && otl.as_ref().is_none_or(|o| o.matches(ctx.ns, ctx.c_w)),
-                        "symmetries attached to a model they were not verified on"
-                    );
-                    SymShadow {
-                        lex,
-                        orb,
-                        otl,
-                        tree: std::collections::HashMap::new(),
-                        root_lo: Vec::new(),
-                        root_hi: Vec::new(),
-                        broken: Vec::new(),
-                        path: Vec::new(),
-                        order: Vec::new(),
-                        out: Vec::new(),
-                    }
-                })
-            },
+            shadow: None, // `attach_symmetry`, for the top-level search
         })
+    }
+
+    /// Detect (on first use, [`crate::bnb::milp_symmetry::SymSource`]) and attach the
+    /// in-tree symmetry methods. Only for the top-level search, on the model they were
+    /// verified on, never a sub-MIP's.
+    fn attach_symmetry(&mut self) {
+        let Some(src) = self.ctx.opts.symmetry.as_ref() else {
+            return;
+        };
+        let sm = src.methods();
+        if sm.is_empty() {
+            return;
+        }
+        assert!(
+            sm.matches(self.ctx.ns, self.ctx.c_w),
+            "symmetries attached to a model they were not verified on"
+        );
+        self.shadow = Some(SymShadow {
+            lex: sm.dynamic.clone(),
+            orb: sm.orbital.clone(),
+            otl: sm.orbitopal.clone(),
+            tree: std::collections::HashMap::new(),
+            root_lo: Vec::new(),
+            root_hi: Vec::new(),
+            broken: Vec::new(),
+            path: Vec::new(),
+            order: Vec::new(),
+            out: Vec::new(),
+        });
     }
 
     /// `DISCOPT_MILP_SYM_DYNAMIC` / `DISCOPT_MILP_SYM_ORBITAL` / `DISCOPT_MILP_ORBITOPAL`:
@@ -4799,8 +4801,8 @@ pub(super) fn run<'a>(
             }
         }
     }
-    if !top_level {
-        env.shadow = None;
+    if top_level && !in_sub_mip() {
+        env.attach_symmetry();
     }
     if let Some(rc) = env.refp.as_mut() {
         let xb = rc.x.clone();
