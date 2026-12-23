@@ -73,10 +73,14 @@ def _design_columns(g: ElementGraph) -> set[int]:
 @pytest.mark.requires_highs
 def test_variable_separator_recovers_design_variables():
     g = ElementGraph.from_model(_capex())
-    seps = find_separators(g, "variables", max_components=3, skip_covered=False)
+    # The minimum separator needs a finished search. The Rust engine proves |C| = 3 in 211
+    # or 315 nodes (tableau weights off, on; #2814), past the default limit of 200, where
+    # the incumbent is whatever the search holds.
+    seps = find_separators(g, "variables", max_components=3, skip_covered=False, node_limit=5000)
     by_c = {s.num_components: s for s in seps}
     assert 3 in by_c
     three = by_c[3]
+    assert three.status == "optimal"
     assert set(three.columns) == _design_columns(g)
     assert three.blocks == S  # one block per scenario, measured on the element graph
     assert three.imbalance == 0.0
