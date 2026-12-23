@@ -590,10 +590,10 @@ def test_a_checker_solve_error_is_a_predicted_failure(tmp_path, monkeypatch, cap
     assert doc != {}  # the repair found a smaller one
 
 
-def test_entry_uses_highs_for_iis_probes_when_installed(tmp_path, monkeypatch, capsys):
-    """#2225: the entry runs its probes on HiGHS when highspy is importable (the Rust
-    driver is the library default but not yet at parity on the smallset), and an
-    explicit ``DISCOPT_IIS_ENGINE`` still wins."""
+def test_entry_iis_probes_follow_the_engine_switch(tmp_path, monkeypatch, capsys):
+    """The entry's probes follow ``DISCOPT_LP_ENGINE``: the Rust driver under ``auto``
+    since #2868 (#2225 had given the entry its own HiGHS choice, later folded into the
+    switch), and an explicit ``DISCOPT_IIS_ENGINE`` still wins."""
     import discopt._iis_milp as engine
 
     seen = []
@@ -609,23 +609,26 @@ def test_entry_uses_highs_for_iis_probes_when_installed(tmp_path, monkeypatch, c
     monkeypatch.delenv("DISCOPT_LP_ENGINE", raising=False)
     inst = _readme_example(tmp_path)
     assert mipcc.main([inst, str(tmp_path / "a.json")]) == 0
-    monkeypatch.setenv("DISCOPT_IIS_ENGINE", "rust")
+    monkeypatch.setenv("DISCOPT_IIS_ENGINE", "highs")
     assert mipcc.main([inst, str(tmp_path / "b.json")]) == 0
-    assert seen == ["highs", "rust"]
+    assert seen == ["rust", "highs"]
     out = capsys.readouterr().out
     assert '"engine": "highs"' in out and '"engine": "rust"' in out
 
 
-def test_entry_falls_back_to_rust_without_highspy(monkeypatch):
+def test_entry_iis_engine_is_rust_with_or_without_highspy(monkeypatch):
     import sys
 
     monkeypatch.delenv("DISCOPT_IIS_ENGINE", raising=False)
     monkeypatch.delenv("DISCOPT_LP_ENGINE", raising=False)
     from discopt._iis_milp import _resolve_iis_engine
 
-    assert _resolve_iis_engine(None) == "highs"
+    assert _resolve_iis_engine(None) == "rust"
     monkeypatch.setitem(sys.modules, "highspy", None)
     assert _resolve_iis_engine(None) == "rust"
+    monkeypatch.setenv("DISCOPT_LP_ENGINE", "highs")
+    monkeypatch.delitem(sys.modules, "highspy")
+    assert _resolve_iis_engine(None) == "highs"
 
 
 _BIG_ENTRY = (

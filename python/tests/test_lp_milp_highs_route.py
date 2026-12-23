@@ -808,10 +808,11 @@ print("RESULT", r.status, route, "highspy" in sys.modules)
 
 
 @pytest.mark.parametrize("kind", ["minlp", "milp"])
-def test_default_route_imports_highspy_only_for_pure_lp_milp(kind):
-    """Plan §4: a default MINLP solve never imports highspy. A default pure MILP takes
-    the HiGHS route since the 2026-11-17 engine switch (PR #2196 had made it Rust), so it
-    imports highspy and records the route; the MINLP arm must still import nothing.
+def test_default_route_imports_no_highspy(kind):
+    """Plan §4: a default MINLP solve never imports highspy. Since #2868 a default pure
+    MILP takes the Rust engine too (from the 2026-11-17 engine switch until then it took
+    the HiGHS route and imported highspy), so neither arm imports it: HiGHS is loaded
+    only for the opt-in or a fallback after a Rust ``error``.
 
     A fresh interpreter with the flag unset, so the graduated default is what runs and
     nothing earlier in the test process has imported highspy.
@@ -833,5 +834,4 @@ def test_default_route_imports_highspy_only_for_pure_lp_milp(kind):
     assert len(lines) == 1, out.stdout + out.stderr
     _, status, route, imported = lines[0]
     assert status == "optimal"
-    expected = ("None", "False") if kind == "minlp" else ("1.0", "True")
-    assert (route, imported) == expected, (kind, route, imported)
+    assert (route, imported) == ("None", "False"), (kind, route, imported)

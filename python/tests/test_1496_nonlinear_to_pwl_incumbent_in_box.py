@@ -96,9 +96,16 @@ def _sqrt(c):
     "build, c",
     [(_cube, 10.0), (_cube, 1e2), (_cube, 1e3), (_sqrt, 0.0), (_sqrt, 1e2), (_sqrt, 1e4)],
 )
-def test_equality_panel_incumbent_not_past_bound_and_least_violating(build, c):
+def test_equality_panel_incumbent_not_past_bound_and_least_violating(build, c, monkeypatch):
+    """Pinned to the HiGHS MILP engine: the ``< 1e-9`` assertion below needs the
+    surrogate MILP's exact vertex, and the candidate set depends on which vertex the
+    engine stops at. Measured (#2868, ``_cube`` at c=1e3): the Rust engine stops at an
+    incumbent within the default 1e-4 gap (surrogate -1001.99388 vs bound -1001.99700),
+    whose mapped and polished candidates both violate by >= 1.9e-5, so the least
+    violated one is correctly chosen but is not ~1e-11; HiGHS reaches -1001.99700."""
     from discopt.validation.feasibility import max_constraint_violation
 
+    monkeypatch.setenv("DISCOPT_LP_ENGINE", "highs")
     m = build(c)
     r = dm.nonlinear_to_pwl(m).solve(time_limit=30)
     assert r.status == "optimal" and r.gap_certified, r.status

@@ -337,17 +337,20 @@ def _solve_partition(
         time_limit=time_limit,
         gap_tolerance=1e-6,
     )
-    res = None
-    if _partition_engine() == "highs":
+
+    def on_highs():
         # A partition heuristic needs no certified bound: skip HiGHS's
         # presolve-free cross-check solve (measured to halve the time).
-        res = milp_highs.solve_milp(
+        return milp_highs.solve_milp(
             cost, confirm_bound_from=math.inf, max_nodes=node_limit, **kwargs
         )
-        if res.status == SolveStatus.ERROR and _engine_falls_back():
-            res = None  # as the pure-MILP route: retry an ``error`` on the Rust engine
-    if res is None:
+
+    if _partition_engine() == "highs":
+        res = on_highs()
+    else:
         res = get_milp_solver(backend="simplex")(cost, max_nodes=node_limit, **kwargs)
+        if res.status == SolveStatus.ERROR and _engine_falls_back():
+            res = on_highs()  # as the pure-MILP route: retry an ``error`` on HiGHS
     status = getattr(res.status, "name", str(res.status)).lower()
     if res.x is None:
         return None, status
@@ -363,23 +366,22 @@ def _partition_engine() -> str:
     simplex B&B, chosen for masters). Measured on the 150-column
     capacity-expansion LP at ``|C| = 3`` (78 coarse vertices): HiGHS optimal in
     0.71 s; the simplex B&B 5.7-6.4 s, and at a 2 s limit only a degenerate
-    incumbent (147 of 150 columns in the separator).
+    incumbent (147 of 150 columns in the separator). Since #2868 ``auto`` is the
+    Rust engine here too, as on every pure-MILP seam; ``DISCOPT_LP_ENGINE=highs``
+    restores the measured HiGHS speed.
     """
-    from discopt._optional_highs import highs_available
     from discopt.solver import _lp_engine
 
-    engine = _lp_engine()
-    if engine == "rust":
-        return "rust"
-    if engine == "highs":
+    if _lp_engine() == "highs":
         return "highs"  # explicit: a missing highspy raises at the call
-    return "highs" if highs_available() else "rust"
+    return "rust"  # ``rust``, and ``auto`` (HiGHS on ``error``, ``_engine_falls_back``)
 
 
 def _engine_falls_back() -> bool:
+    from discopt._optional_highs import highs_available
     from discopt.solver import _lp_engine
 
-    return _lp_engine() == "auto"
+    return _lp_engine() == "auto" and highs_available()
 
 
 # ── driver ──────────────────────────────────────────────────────

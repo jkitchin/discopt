@@ -1,5 +1,10 @@
 # HiGHS as an optional dependency — inventory (highs-parity P6.1)
 
+Status update (2026-12-23, #2868): `DISCOPT_LP_ENGINE=auto` is the Rust engine for pure
+LP, pure MILP and IIS, with HiGHS as fallback on a Rust `error` (`highs-parity-plan.md`
+§6, "Rust default"). `highspy` stays a core dependency, for that fallback and for the
+`DISCOPT_LP_ENGINE=highs` opt-in.
+
 Status update (2026-11-17, the engine switch): **`highspy` is a core dependency again**
 and HiGHS is the default pure-LP, pure-MILP and IIS engine (`DISCOPT_LP_ENGINE=auto`,
 with the Rust engine as fallback on a HiGHS `error`; evidence in

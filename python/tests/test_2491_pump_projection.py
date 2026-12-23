@@ -52,17 +52,19 @@ def test_opt_out_and_rust_switch_keep_the_rust_engine(monkeypatch):
 
 
 @pytest.mark.requires_highs
-def test_default_is_highs_with_the_switch_fallback(monkeypatch):
+def test_default_is_rust_with_the_switch_fallback(monkeypatch):
     pytest.importorskip("highspy")
-    assert _engines(monkeypatch) == ["highs", "rust"]
+    assert _engines(monkeypatch) == ["rust", "highs"]  # #2868: Rust first, HiGHS on error
     # An explicit HiGHS selection means "HiGHS, and tell me when it fails".
     assert _engines(monkeypatch, DISCOPT_LP_ENGINE="highs") == ["highs"]
     assert _engines(monkeypatch, DISCOPT_LP_MILP_BACKEND="highs") == ["highs"]
 
 
-def _pump(monkeypatch, flag: str):
+def _pump(monkeypatch, flag: str, engine: str | None = None):
     monkeypatch.delenv("DISCOPT_LP_ENGINE", raising=False)
     monkeypatch.delenv("DISCOPT_LP_MILP_BACKEND", raising=False)
+    if engine is not None:
+        monkeypatch.setenv("DISCOPT_LP_ENGINE", engine)
     monkeypatch.setenv("DISCOPT_NCPUMP_PROJECTION_ENGINE", flag)
     st = ncp.PumpStats()
     m = _ring()
@@ -75,9 +77,12 @@ def _pump(monkeypatch, flag: str):
 
 
 @pytest.mark.requires_highs
-def test_projections_run_on_highs_by_default(monkeypatch):
+def test_projections_run_on_rust_by_default_and_on_highs_when_asked(monkeypatch):
     pytest.importorskip("highspy")
     st = _pump(monkeypatch, "1")
+    assert set(st.milp_engines) == {"rust"}, st.milp_engines
+    assert st.engine_fallbacks == 0
+    st = _pump(monkeypatch, "1", engine="highs")
     assert set(st.milp_engines) == {"highs"}, st.milp_engines
     assert st.engine_fallbacks == 0
 
@@ -171,5 +176,5 @@ def test_highs_projection_runs_no_presolve_free_cross_solve(monkeypatch):
 
     monkeypatch.setattr(MH, "_cross_check_presolve", boom)
     monkeypatch.setattr(MH, "_recover_from_error", boom)
-    st = _pump(monkeypatch, "1")
+    st = _pump(monkeypatch, "1", engine="highs")
     assert set(st.milp_engines) == {"highs"}, st.milp_engines

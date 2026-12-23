@@ -994,13 +994,14 @@ class _Engine:
 
 def _resolve_iis_engine(iis_engine: Optional[str]) -> str:
     """The IIS matrix engine: an explicit argument, else ``DISCOPT_IIS_ENGINE``, else the
-    global engine switch (``discopt.solver._lp_engine``: HiGHS where ``highspy`` is
-    installed, else ``"rust"``, discopt's own MILP driver).
+    global engine switch (``discopt.solver._lp_engine``: ``"rust"``, discopt's own MILP
+    driver, under ``auto`` since #2868; ``DISCOPT_LP_ENGINE=highs`` selects HiGHS).
 
     History: ``"rust"`` was the default from 2026-11-07 (highs-parity P6.4) to the
-    2026-11-17 engine switch. P3.2 measured 53/53 parity on the fixtures, at 1.08 vs
-    0.77 s total wall, and #2225's MIPcc27 smallset found the Rust driver 1.9-2.6x
-    slower and leaving probes undecided where HiGHS decides them. There is no Rust
+    2026-11-17 engine switch, and again since #2868 (2026-12-23). P3.2 measured 53/53
+    parity on the fixtures, at 1.08 vs 0.77 s total wall, and #2225's MIPcc27 smallset
+    found the Rust driver 1.9-2.6x slower and leaving probes undecided where HiGHS
+    decides them. There is no Rust
     fallback here: a probe the engine cannot decide leaves the set marked incomplete,
     never wrong. ``DISCOPT_IIS_ENGINE=rust`` / ``DISCOPT_LP_ENGINE=rust`` select the
     Rust driver."""
