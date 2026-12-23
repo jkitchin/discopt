@@ -650,8 +650,22 @@ class _Monomials:
 
     @classmethod
     def compile(cls, run: _RunningError) -> Optional[_Monomials]:
-        """The expansion of ``run``'s body, or ``None``: not a polynomial of degree at most
-        :data:`_MONOMIAL_MAX_DEGREE`, too much work, or a coefficient out of range."""
+        """The expansion of ``run``'s body, or ``None``: :meth:`expand` declines it, or a
+        coefficient is out of range."""
+        exact = cls.expand(run)
+        if exact is None:
+            return None
+        lo, hi = _MONOMIAL_RANGE
+        if not all(lo <= abs(c) <= hi for c in exact.values()):
+            return None
+        terms = {key: float(c) for key, c in exact.items()}
+        return cls(terms, {key for key, c in exact.items() if Fraction(terms[key]) != c})
+
+    @staticmethod
+    def expand(run: _RunningError) -> Optional[dict[tuple[int, ...], Fraction]]:
+        """``run``'s body as ``{sorted columns: coefficient}``, exactly and without zeros, or
+        ``None``: not a polynomial of degree at most :data:`_MONOMIAL_MAX_DEGREE`, or too
+        much work."""
         program = run._program
         uses = [0] * len(program)
         for node in program:
@@ -731,17 +745,7 @@ class _Monomials:
             if poly is None or work > _EXPAND_MAX_WORK:
                 return None
             polys.append(poly)
-        lo, hi = _MONOMIAL_RANGE
-        terms = {}
-        inexact = set()
-        for key, c in (polys[-1] or {}).items():
-            if c:
-                if not lo <= abs(c) <= hi:
-                    return None
-                terms[key] = float(c)
-                if Fraction(terms[key]) != c:
-                    inexact.add(key)
-        return cls(terms, inexact)
+        return {key: c for key, c in (polys[-1] or {}).items() if c}
 
     def error(
         self, x: np.ndarray, dist: np.ndarray, func_val: float, grad: np.ndarray

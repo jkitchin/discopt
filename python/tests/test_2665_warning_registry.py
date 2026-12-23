@@ -142,12 +142,14 @@ def test_may_homogenize_convex_reads_a_hull_override():
 
 
 def test_lift_flag_still_buffers(spy, monkeypatch):
-    # Control for the spy: with the optional lift on, a discarded first pass is
-    # possible and its warnings are still held back.
+    # Control for the spy: with the lift on, a nonlinear hull lowering may be
+    # discarded, so its warnings are still held back. Homogenizing, which buffers the
+    # same models, is off so that the lift's own buffer is what is counted.
     monkeypatch.setenv("DISCOPT_HULL_LIFT_NONCONVEX", "1")
-    out = reformulate_gdp(_disjunctive(), method="hull")
+    monkeypatch.setenv("DISCOPT_HULL_HOMOGENIZE_CONVEX", "0")
+    out = reformulate_gdp(_nonlinear_disjunctive(), method="hull")
     assert out is not None
-    assert spy.calls >= 1
+    assert spy.calls == 1
 
 
 def test_reemitted_warning_deduplicates_under_default_filter():
