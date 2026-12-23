@@ -83,6 +83,10 @@ pub(super) trait BranchPseudocost {
     /// is_upper, val)` and propagation (`orbitalFixing` / `propagateOrbitopes` in
     /// `strongBranch`). A pseudocost without symmetry handling ignores it.
     fn child_symmetry(&mut self, _dom: &mut Domain, _col: usize, _upper: bool, _val: f64) {}
+    /// Strong branching committed the node to the child `(col, is_upper, val)` and goes
+    /// on branching below it: from here on it is a branching of the node's path, which
+    /// the symmetry reductions of later probes must respect.
+    fn committed(&mut self, _col: usize, _upper: bool, _val: f64) {}
 }
 
 /// A conflict event inside branching ([`BranchPseudocost::conflict`]).
@@ -627,6 +631,8 @@ impl HighsEval {
                 break;
             }
             // A commitment changed the domain: evaluate the new top node.
+            let d = under.as_ref().expect("a commit sets the parent").decision;
+            pc.committed(d.col as usize, d.upper, d.val);
             debug_assert!(!self.dom.changed_cols().is_empty());
             result = self.evaluate_in_branch(ctx, pc, &mut cur, under.as_ref(), bc);
             // Every commit returns from selection before anything else touches the

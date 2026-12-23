@@ -45,6 +45,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The Rust MILP engine no longer certifies a wrong optimum on some symmetric models.** After
+  strong branching fixed a variable at a node, later probes there applied orbital fixing as if
+  it had not been branched on, and could close the branch that held the optimum. It affected
+  models with interchangeable parts, such as identical bins, solved on the Rust engine since
+  2026-12-21. The default HiGHS route for MILPs does not use this code.
 - **`dm.if_else` and hull disjunctions over array variables are fast.** A condition such as
   `x[0] * x[1] <= 1` was relaxed with a division by about 1e-8 that the same condition on
   scalar variables did not need, so small models ran into the time limit. Array elements now
