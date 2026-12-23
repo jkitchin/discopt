@@ -120,3 +120,23 @@ def test_unhonoured_combinations(atol, method, kw, dropped):
     from discopt.solver import _mip_nlp_abs_gap_unhonoured
 
     assert _mip_nlp_abs_gap_unhonoured(atol, method, kw) is dropped
+
+
+@pytest.mark.parametrize("entry", ["solve_oa", "solve_lp_nlp_bb"])
+def test_each_entry_point_puts_the_request_in_force(monkeypatch, entry):
+    """The request reaches the method itself: a helper once took the wrapper's place."""
+    from discopt.solvers import oa
+
+    class Reached(Exception):
+        pass
+
+    def decompose(*args, **kwargs):
+        assert _gap.requested_abs_gap() == 1e-9
+        raise Reached
+
+    monkeypatch.setattr(oa, "_decompose_model", decompose)
+    m = Model("m")
+    x = m.integer("x", lb=0, ub=3)
+    m.minimize((x - 1.5) ** 2)
+    with pytest.raises(Reached):
+        getattr(oa, entry)(m, abs_gap_tolerance=1e-9)
