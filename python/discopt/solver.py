@@ -2925,6 +2925,10 @@ def _tree_lns_step(
         v = float(evaluator.evaluate_objective(xf))
         return v if math.isfinite(v) else None
 
+    # A failed node over an unbounded column can carry an infinite coordinate; that
+    # is not a relaxation point, and must not become the stored root point either.
+    if not np.isfinite(x_node).all():
+        return
     if st["root"] is None:
         st["root"] = x_node.copy()
         st["t0"], st["n0"], st["lns_wall"] = time.perf_counter(), nodes, 0.0
@@ -10432,11 +10436,12 @@ def _veto_split_column(sol, lb, ub, int_offsets, int_sizes):
 
     Returns ``(j, v +- 0.5)`` for the first integer column ``j`` whose node box is
     not fixed (``ub - lb >= 1``), with ``v`` the column's rounded value clipped
-    into the box (a column whose ``v`` is 2**52 or more in size is skipped);
-    ``v + 0.5`` when ``v + 1`` is still in the box, else
+    into the box; ``v + 0.5`` when ``v + 1`` is still in the box, else
     ``v - 0.5``. The tree's hint arm then splits ``x_j <= floor`` /
     ``x_j >= floor + 1``, two children that cover the box (#2387). ``None``
-    when every integer column is fixed, so nothing is left to branch.
+    when no integer column can be split: each is fixed, or lies where no float is
+    off-integer (``|v| >= 2**52``, or an infinite value: an unbounded column split
+    outward ends in a box like ``[-inf, -1.8e308]``).
     """
     for off, sz in zip(int_offsets, int_sizes):
         for j in range(off, off + sz):
@@ -10445,12 +10450,10 @@ def _veto_split_column(sol, lb, ub, int_offsets, int_sizes):
             hi_i = math.floor(hi + 1e-9) if math.isfinite(hi) else math.inf
             if not hi_i - lo_i >= 1:
                 continue
-            v = float(sol[j])
-            v = min(max(float(round(v)) if math.isfinite(v) else v, lo_i), hi_i)
-            if not abs(v) < 2.0**52:
-                # Too large to split: ``v +- 0.5`` rounds back to ``v``. The midpoint
-                # of a one-sided box runs off to infinity after enough splits.
+            v = min(max(float(sol[j]), float(lo_i)), float(hi_i))
+            if not abs(v) < 2.0**52 - 1:
                 continue
+            v = float(round(v))
             return j, (v + 0.5 if v + 1 <= hi_i else v - 0.5)
     return None
 

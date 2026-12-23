@@ -51,9 +51,15 @@ The release procedure that produces these entries is documented in
   argument vanishes, and the NLP stopped there with `iteration_limit`. Such models are finished
   by tangent planes, whose bound is checked independently of the LP solver. Robust
   counterparts over ellipsoids benefit too, including one with a zero covariance.
-- **Three crashes.** `solve` raised `OverflowError` on some models with unbounded integers and
-  `ValueError` on many unconstrained convex MIQPs with free variables, and `compute_iis` could
-  raise "HiGHS rejected the master model".
+- **Two crashes.** `solve` raised `ValueError` on many unconstrained convex MIQPs with free
+  variables, and `compute_iis` could raise "HiGHS rejected the master model".
+- **`solve()` no longer hangs on an integer variable with no bound.** The nonlinear dive took the
+  `1e20` "no bound" value for a real bound, halved down to where `m + 1 == m`, and never
+  returned; `time_limit` could not stop it. `compute_iis()`, which drops bounds, hit it on small
+  models too.
+- **`solve()` no longer raises `OverflowError` on unbounded integer variables.** A search that
+  had split such a variable out to the end of the float range failed while choosing the next
+  split, or in the in-tree neighborhood search. That node now counts as unproven instead.
 - **`TreeFormulation(scaling=...)` applies the scaling.** It was accepted and ignored, so the
   solve certified the optimum of the unscaled ensemble. It now means what it does for a network.
 - **The ONNX reader refuses two graphs it used to misread:** a `Gemm` whose bias is a computed

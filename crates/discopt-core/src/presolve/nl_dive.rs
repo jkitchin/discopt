@@ -27,6 +27,7 @@ use std::time::Instant;
 
 use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType};
 
+use super::directed::{next_down, next_up};
 use super::fbbt::{
     backward_propagate_counted, expr_children, forward_propagate_counted, reduce_count_table,
     snap_integral_interval, FwdScratch, Interval, FEAS_TOL,
@@ -363,24 +364,44 @@ enum Expand {
     Branch(Vec<Interval>, Option<Vec<Interval>>, Option<Vec<Interval>>),
 }
 
-/// The value `m` at which an integer column `[lo, hi]` (`hi >= lo + 1`) is split into
-/// `[lo, m]` and `[m + 1, hi]`. Always finite with `lo <= m < hi`, so both halves are
-/// nonempty and strictly smaller.
+/// A column bound this large means "no bound": discopt's infinity sentinel, which
+/// passes `is_finite()`. Bisecting `[-1e20, 1e20]` lands among floats where
+/// `m + 1 == m`.
+const NO_BOUND: f64 = 1e20;
+
+fn has_bound(x: f64) -> bool {
+    x.abs() < NO_BOUND
+}
+
+/// The two halves `[lo, m]` and `[m + 1, hi]` of an integer column `[lo, hi]`
+/// (`hi > lo`). Always finite at the split, nonempty and each strictly smaller than
+/// the parent, so a chain of splits on a bounded column ends.
 ///
-/// Both bounds finite: `floor((lo + hi) / 2)`, unchanged. A column with an infinite
-/// bound used the same formula, which gives NaN for `(-inf, inf)` (the dive then
-/// returned "fixed" leaves with NaN bounds, since NaN fails the `hi > lo + 0.5` test)
-/// and `inf` for `[lo, inf)` (the low half equals the parent, so the dive recursed
-/// without progress until its deadline, and forever under `deterministic`, which
-/// passes none). Such a column is split at a finite anchor instead: the rounded
-/// `guide` value when one is given and finite, else 0, moved into `[lo, hi - 1]`.
-fn split_point(lo: f64, hi: f64, guide: Option<f64>) -> f64 {
-    if lo.is_finite() && hi.is_finite() {
-        return (0.5 * (lo + hi)).floor();
-    }
-    let anchor = guide.filter(|g| g.is_finite()).unwrap_or(0.0).floor();
-    // `max` then `min` keep `lo <= m <= hi - 1`; an infinite side leaves it alone.
-    anchor.max(lo).min(hi - 1.0)
+/// Both bounds set: `m = floor((lo + hi) / 2)`. A column with a missing bound
+/// (infinite, or the `1e20` sentinel) used the same formula, which gives NaN for
+/// `(-inf, inf)` (the dive then returned "fixed" leaves with NaN bounds, since NaN
+/// fails the `hi > lo + 0.5` test), `inf` for `[lo, inf)` (the low half equals the
+/// parent, so the dive recursed without progress until its deadline, and forever
+/// under `deterministic`, which passes none), and for `1e20` a value where
+/// `m + 1 == m`, so the high half equalled the parent and a forced chain never ended.
+/// Such a column is split at a finite anchor instead: the rounded `guide` value when
+/// one is given and finite, else 0, moved into `[lo, hi)`.
+///
+/// Above `2^53` consecutive floats are more than 1 apart: `m` stays below `hi`, and
+/// the high half starts at the next float where `m + 1` rounds back to `m`.
+fn split(lo: f64, hi: f64, guide: Option<f64>) -> [Interval; 2] {
+    let m = if has_bound(lo) && has_bound(hi) {
+        (0.5 * (lo + hi)).floor()
+    } else {
+        // `max` then `min` keep `lo <= m <= hi - 1`; an infinite side leaves it alone.
+        let anchor = guide.filter(|g| g.is_finite()).unwrap_or(0.0).floor();
+        anchor.max(lo).min(hi - 1.0)
+    };
+    let m = m.min(next_down(hi).floor()).max(lo);
+    [
+        Interval::new(lo, m),
+        Interval::new((m + 1.0).max(next_up(m)), hi),
+    ]
 }
 
 fn timed_out(opts: &NlDiveOptions) -> bool {
@@ -478,15 +499,14 @@ pub fn nl_dive(
                 // splits into its two values, a general integer into [lo, m] and
                 // [m + 1, hi]. Probing only the end values would lose the interior.
                 let (lo, hi) = (b[j].lo, b[j].hi);
-                let m = split_point(lo, hi, guide.map(|g| g[j]));
-                let halves = [Interval::new(lo, m), Interval::new(m + 1.0, hi)];
+                let halves = split(lo, hi, guide.map(|g| g[j]));
                 // An unbounded column has a bounded half (`[lo, m]` when only `lo` is
                 // finite, `[m + 1, hi]` when only `hi` is), and that half is tried
                 // first: diving into the unbounded half can split forever without
                 // fixing anything. A free column's halves are both unbounded; each is
                 // then half-bounded at the next split. `None`: both bounds finite, the
                 // continuous volume decides as before.
-                let low_first_unbounded: Option<bool> = match (lo.is_finite(), hi.is_finite()) {
+                let low_first_unbounded: Option<bool> = match (has_bound(lo), has_bound(hi)) {
                     (true, true) => None,
                     (true, false) | (false, false) => Some(true),
                     (false, true) => Some(false),
@@ -508,7 +528,7 @@ pub fn nl_dive(
                 match kids {
                     [None, None] => return Expand::Dead,
                     [Some((c, _)), None] | [None, Some((c, _))] => {
-                        forced = Some((c, !(lo.is_finite() && hi.is_finite())));
+                        forced = Some((c, !(has_bound(lo) && has_bound(hi))));
                         break;
                     }
                     [Some((c0, v0)), Some((c1, v1))] => {
@@ -1064,8 +1084,9 @@ mod tests {
     }
 
     #[test]
-    fn test_split_point_is_finite_and_inside() {
+    fn test_split_halves_are_finite_and_smaller_than_the_parent() {
         let inf = f64::INFINITY;
+        let big = 9_007_199_254_740_992.0; // 2^53
         let cases = [
             (0.0, 10.0, None),
             (-inf, inf, None),
@@ -1077,18 +1098,54 @@ mod tests {
             (0.0, inf, Some(-4.0)),
             (-inf, 5.0, Some(f64::NAN)),
             (2.0, 3.0, None),
+            // The `1e20` sentinel, and floats where `m + 1 == m`.
+            (-1e20, 1e20, None),
+            (0.0, 1e20, None),
+            (5e19, 1e20, None),
+            (-1e20, -5e19, None),
+            (1e20, inf, None),
+            (-inf, -1e20, None),
+            (big, next_up(big), None),
+            (big, next_up(next_up(big)), None),
+            (next_up(big), next_up(next_up(big)), None),
+            (5e19, next_up(5e19), None),
+            (next_down(-5e19), -5e19, None),
         ];
         let mut checked = 0;
         for (lo, hi, g) in cases {
-            let m = split_point(lo, hi, g);
-            assert!(m.is_finite(), "{lo} {hi} {g:?} -> {m}");
-            assert!(lo <= m && m + 1.0 <= hi, "{lo} {hi} {g:?} -> {m}");
+            let [l, h] = split(lo, hi, g);
+            assert!(l.hi.is_finite() && h.lo.is_finite(), "{lo} {hi} {g:?}");
+            assert!(lo <= l.hi && l.hi < hi, "{lo} {hi} {g:?} -> {l:?}");
+            assert!(lo < h.lo && h.lo <= hi, "{lo} {hi} {g:?} -> {h:?}");
+            // No integer is lost between the halves.
+            assert!(h.lo == l.hi + 1.0 || h.lo == next_up(l.hi), "{l:?} {h:?}");
             checked += 1;
         }
         assert_eq!(checked, cases.len());
         // Bounded columns split exactly as before.
-        assert_eq!(split_point(0.0, 10.0, Some(9.0)), 5.0);
-        assert_eq!(split_point(-3.0, 4.0, None), 0.0);
+        assert_eq!(split(0.0, 10.0, Some(9.0))[0].hi, 5.0);
+        assert_eq!(split(-3.0, 4.0, None)[0].hi, 0.0);
+    }
+
+    #[test]
+    fn test_nl_dive_sentinel_bounds_terminate_without_deadline() {
+        // The `1e20` "no bound" sentinel is a finite float: these dives bisected down to
+        // adjacent floats, where a half equalled its parent, and never returned.
+        let big = 1e20;
+        let opts = NlDiveOptions {
+            deadline: None,
+            ..Default::default()
+        };
+        for (lb0, ub0, lb1, ub1) in [
+            (-big, big, -big, big),
+            (0.0, big, -big, 5.0),
+            (-big, 1.0, -big, big),
+        ] {
+            let m = product_ge(lb0, ub0, lb1, ub1);
+            let (leaves, st) = nl_dive(&m, seed(&m), None, &opts);
+            assert!(st.nodes < 10_000, "{st:?}");
+            assert_fixed_finite_leaves(&m, &leaves);
+        }
     }
 
     fn assert_fixed_finite_leaves(m: &ModelRepr, leaves: &[Vec<Interval>]) {
