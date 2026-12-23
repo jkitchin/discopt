@@ -12,6 +12,12 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **New improvement heuristic, `integer_neighborhood` (off by default).** It searches integer
+  assignments near the best known point and never tries one twice. It alternates a linearized
+  MILP inside a growing distance ball with one-step and swap moves, and solves the continuous
+  variables for each. Turn it on with `solve(heuristics={"integer_neighborhood": True})` or
+  `DISCOPT_HEUR_INTEGER_NEIGHBORHOOD=1`, or call
+  `discopt.heuristics.integer_neighborhood(model, incumbent=...)` directly.
 - **Dantzig-Wolfe reformulation and branch-price-and-cut (#2793).**
   `solve(decomposition="dantzig_wolfe", dantzig_wolfe_options=...)` splits a model at its
   linking rows, prices the pieces and branches. Pieces may be linear or nonlinear; custom
