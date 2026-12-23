@@ -19,6 +19,7 @@ technique as #1309's own test, rather than a wall-clock guess a faster or slower
 runner could dodge either way.
 """
 
+import contextlib
 import itertools
 from unittest.mock import patch
 
@@ -49,11 +50,35 @@ def _no_start_heuristic(monkeypatch):
     monkeypatch.setenv("DISCOPT_MILP_FIXPROP_SEED", "0")
 
 
+@contextlib.contextmanager
 def _starved_clock():
     """Budget intact at the pre-solve gate (so HiGHS really runs and returns its
     own status), a sliver left at the root-check gate (so the check RUNS rather
-    than being skipped), and gone by the time ``solve_lp_std`` could finish it."""
-    return itertools.chain([0.0, 1e-6, TL - 1e-9, TL - 1e-9, TL - 1e-9], itertools.repeat(TL + 1))
+    than being skipped), and gone by the time ``solve_lp_std`` could finish it.
+
+    The clock moves with those stages, not with the number of reads: how often it is
+    read during the HiGHS run depends on the callbacks HiGHS makes (#2833)."""
+    now = 0.0
+    run, lp = lp_milp_highs.run_checked, lp_milp_highs.solve_lp_std
+
+    def run_checked(h):
+        nonlocal now
+        try:
+            return run(h)
+        finally:
+            now = max(now, TL - 1e-9)
+
+    def solve_lp_std(*args, **kwargs):
+        nonlocal now
+        now = TL + 1
+        return lp(*args, **kwargs)
+
+    with (
+        patch("time.perf_counter", side_effect=lambda: now),
+        patch.object(lp_milp_highs, "run_checked", run_checked),
+        patch.object(lp_milp_highs, "solve_lp_std", solve_lp_std),
+    ):
+        yield
 
 
 def _knapsack_sf() -> StdForm:
@@ -86,7 +111,7 @@ def test_inconclusive_root_check_downgrades_optimal_to_uncertified_feasible():
     It degrades to an honest ``feasible`` that keeps the incumbent -- the point and
     its objective are still usable, they are just not proven optimal.
     """
-    with patch("time.perf_counter", side_effect=_starved_clock()):
+    with _starved_clock():
         out = solve_milp_std(_knapsack_sf(), time_limit=TL, gap_tolerance=1e-4, max_nodes=1000)
 
     # The check RAN (this is the #1320 arm, not #1309's skip) and settled nothing.
@@ -103,7 +128,7 @@ def test_inconclusive_root_check_downgrades_optimal_to_uncertified_feasible():
 def test_inconclusive_root_check_downgrades_infeasible_to_error():
     """kInfeasible has no incumbent to fall back on, so an unverifiable
     infeasibility claim becomes ``error`` rather than a certified ``infeasible``."""
-    with patch("time.perf_counter", side_effect=_starved_clock()):
+    with _starved_clock():
         out = solve_milp_std(_infeasible_sf(), time_limit=TL, gap_tolerance=1e-4, max_nodes=1000)
 
     assert out.stats.get("milp/root_check_inconclusive") == 1.0
@@ -118,7 +143,7 @@ def test_downgraded_result_reports_no_proven_bound():
     since producing one is exactly what the check failed to do -- so nothing
     downstream can read a proven zero gap off it.
     """
-    with patch("time.perf_counter", side_effect=_starved_clock()):
+    with _starved_clock():
         out = solve_milp_std(_knapsack_sf(), time_limit=TL, gap_tolerance=1e-4, max_nodes=1000)
 
     assert out.root_bound is None
