@@ -49844,6 +49844,25 @@ def _milp_run1_continue_enabled() -> bool:
     raise ValueError(f"DISCOPT_MILP_RUN1_CONTINUE={raw!r} is not recognized (expected 1 or 0)")
 
 
+def _milp_tree_threads() -> int:
+    """``DISCOPT_MILP_THREADS`` (#2868): threads of the Rust MILP engine's tree search.
+
+    ``auto`` (the default) is one per CPU this process may use, at most four; an integer
+    is that many; ``1`` opts out and searches serially. The tree is the same on every run
+    at a given number of threads; between numbers it differs. Set ``1`` when running many
+    solves at once. Evidence: ``docs/dev/performance-plan.md`` section 224.
+    """
+    raw = os.environ.get("DISCOPT_MILP_THREADS", "auto").strip().lower()
+    if raw in ("auto", ""):
+        # The CPUs this process may use; macOS and Windows have no affinity call.
+        affinity = getattr(os, "sched_getaffinity", None)
+        cpus = len(affinity(0)) if affinity is not None else (os.cpu_count() or 1)
+        return max(1, min(4, cpus))
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    raise ValueError(f"DISCOPT_MILP_THREADS={raw!r} is not recognized (expected auto or N >= 1)")
+
+
 def _milp_rust_coef_entry_enabled() -> bool:
     """``DISCOPT_MILP_RUST_COEF_ENTRY`` gate (Python-MILP-tree retirement; **graduated,
     default ON 2026-11-08**, ``=0`` opts out): apply the #1654 coefficient tightening to
@@ -50526,6 +50545,9 @@ def _solve_milp_simplex(
     # ``branching_rule`` (#1535, retirement step 4): the driver's branching-variable rule.
     if branching_rule is not None:
         _sel_kw["branching_rule"] = branching_rule
+    # #2868: the parallel tree. Off under ``deterministic``.
+    if not _tuning().deterministic:
+        _sel_kw["tree_threads"] = _milp_tree_threads()
     # ``lagrangian_bound`` (retirement): the Lagrangian node bound the Python tree
     # max-combined with each node's LP bound, as the driver's ``MilpBoundHook``. Same
     # scope as before -- a linear minimization with coupling structure; otherwise it

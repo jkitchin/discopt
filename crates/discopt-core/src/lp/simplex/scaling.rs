@@ -72,6 +72,7 @@ fn nearest_pow2(v: f64) -> f64 {
 /// the rhs or bounds — one `Scaling` can be reused to scale a whole family of LPs
 /// that share `A` (the B&B tree, a multi-rhs or batched solve): compute it once,
 /// then apply the cheap per-vector transforms below.
+#[derive(Clone)]
 pub struct Scaling {
     row: Vec<f64>, // r_i, length m
     col: Vec<f64>, // c_j, length n  (also the x unscale factors)

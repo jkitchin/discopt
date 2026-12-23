@@ -1390,6 +1390,7 @@ pub(super) mod e2e {
             false,
             None,
             hsep.as_mut(),
+            None,
         ) {
             Some(o) => {
                 res.best = o.best;

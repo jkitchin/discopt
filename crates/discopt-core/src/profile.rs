@@ -1326,6 +1326,10 @@ counters!(
     // `DISCOPT_HIGHS_RESTART`: restarted searches seeded with the earlier search's
     // pseudocosts, and restarted roots whose separation rounds were capped.
     HighsRestartPscostCarried,
+    // #2868: searches forked onto several threads (`highs_env::tree_par`), and the
+    // lockstep epochs they ran.
+    HighsTreeForks,
+    HighsTreeEpochs,
     HighsRestartRoundsCapped,
     // `DISCOPT_HIGHS_RESTART_ROUND_EXTEND`: restarted roots that separated past the cap
     // because the rounds it allows left their bound unmoved.

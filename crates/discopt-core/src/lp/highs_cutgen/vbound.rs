@@ -30,6 +30,7 @@ const INF: f64 = f64::INFINITY;
 const K_HIGHS_TINY: f64 = 1e-14;
 
 /// Per column, its VUBs and VLBs in insertion order.
+#[derive(Clone)]
 pub struct VarBoundStore {
     vubs: Vec<Vec<(i32, VarBound)>>,
     vlbs: Vec<Vec<(i32, VarBound)>>,

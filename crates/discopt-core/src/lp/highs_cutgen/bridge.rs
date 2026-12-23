@@ -604,6 +604,7 @@ impl CutSink for PoolSink<'_> {
 /// clique and fixing it records is implied by the model rows over the root box. A
 /// copy that turns infeasible means the rows have no binary point in that box; the
 /// separator then stops (it makes no claim) and the search proves it.
+#[derive(Clone)]
 struct CliqueBox {
     lb: Vec<f64>,
     ub: Vec<f64>,
@@ -682,6 +683,7 @@ pub fn clique_sepa_enabled() -> bool {
 
 /// The persistent separation state of one root (HiGHS's `HighsSeparation` with
 /// its separators and the global cut pool).
+#[derive(Clone)]
 pub struct RootSeparation {
     pool: CutPool,
     path: PathSeparator,
@@ -738,6 +740,7 @@ impl RootSeparation {
 /// HiGHS's `mipdata_->domain` and `mipdata_->implications` at the root, for
 /// [`RootSeparation::probe_root`]: a propagation domain over the model rows and the
 /// root's global box, at its global baseline between rounds.
+#[derive(Clone)]
 struct RootProbe {
     dom: PropDomain,
     implics: Implications,

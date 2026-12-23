@@ -12,6 +12,10 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **The Rust MILP engine searches its tree on several threads (#2868).** After a short serial
+  start the open nodes are split over up to four workers. The tree is the same on every run at a
+  given number of threads. `DISCOPT_MILP_THREADS=1` goes back to one thread, which suits many
+  solves run at once. Solves with `deterministic=True`, or with a node callback, stay serial.
 - **New standalone improvement heuristic, `integer_neighborhood`.** It searches integer
   assignments near the best known point and never tries one twice. It alternates a linearized
   MILP inside a growing distance ball with one-step and swap moves, and solves the continuous
