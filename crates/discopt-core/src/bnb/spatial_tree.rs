@@ -1304,6 +1304,7 @@ pub fn solve_spatial_tree_proved(
     let use_inference =
         config.pseudocost_branching && config.run_propagation && config.inference_weight > 0.0;
     let mut inference = InferenceHistory::new(if use_inference { spec.n_cols } else { 0 });
+    let mut sb_undecided = vec![0usize; spec.n_cols];
     // #1970: spatial pseudocosts, the same layout, per unit of width cut off.
     let mut spc_sum = [vec![0.0f64; spec.n_cols], vec![0.0f64; spec.n_cols]];
     let mut spc_cnt = [vec![0usize; spec.n_cols], vec![0usize; spec.n_cols]];
@@ -2008,6 +2009,7 @@ pub fn solve_spatial_tree_proved(
                     basis: &node.basis,
                     max_iter: (2 * n_node_pivots / node_count.max(1))
                         .clamp(STRONG_BRANCH_MIN_ITER, STRONG_BRANCH_MAX_ITER),
+                    undecided: &mut sb_undecided,
                 });
                 n_lp_solves += strong_branch_init(
                     spec,
@@ -3382,6 +3384,10 @@ const STRONG_BRANCH_MAX_ITER: usize = 500;
 struct StrongBranchStart<'a> {
     basis: &'a Basis,
     max_iter: usize,
+    /// Per column, the passes whose child LPs left a side undecided (iteration cap or
+    /// numerical trouble). They count as observations for the reliability test, or
+    /// the column would be strong-branched again at every later node.
+    undecided: &'a mut [usize],
 }
 
 /// #1913 reliability initialisation: for the (at most [`STRONG_BRANCH_CANDIDATES`])
@@ -3403,7 +3409,7 @@ fn strong_branch_init(
     opts: &SimplexOptions,
     (pc_sum, pc_cnt): (&mut [Vec<f64>; 2], &mut [Vec<usize>; 2]),
     inference: &InferenceHistory,
-    warm: Option<StrongBranchStart<'_>>,
+    mut warm: Option<StrongBranchStart<'_>>,
     cuts: &[FixedRow],
 ) -> usize {
     let rel = config.pseudocost_reliability;
@@ -3412,7 +3418,8 @@ fn strong_branch_init(
         if !is_int || (x[j] - x[j].round()).abs() <= config.int_tol {
             continue;
         }
-        if pc_cnt[0][j].min(pc_cnt[1][j]) >= rel {
+        let gave_up = warm.as_ref().map_or(0, |w| w.undecided[j]);
+        if pc_cnt[0][j].min(pc_cnt[1][j]) + gave_up >= rel {
             continue;
         }
         let f = x[j] - x[j].floor();
@@ -3437,11 +3444,12 @@ fn strong_branch_init(
         capped.max_iter = capped.max_iter.min(w.max_iter);
     }
     let slack_retry = config.node_lp_slack_retry && warm.is_none();
-    let basis = warm.map(|w| w.basis);
+    let basis = warm.as_ref().map(|w| w.basis);
     let pruned_gain = incumbent.map_or(bound.abs().max(1.0), |inc| (inc - bound).max(0.0));
     let mut n_lp = 0usize;
     for &(_, j) in cands.iter().take(STRONG_BRANCH_CANDIDATES) {
         let f = x[j] - x[j].floor();
+        let mut decided = true;
         for up in [false, true] {
             if opts.deadline.is_some_and(|d| Instant::now() >= d) {
                 return n_lp;
@@ -3489,7 +3497,12 @@ fn strong_branch_init(
                 let d = usize::from(up);
                 pc_sum[d][j] += g / dist.max(1e-9);
                 pc_cnt[d][j] += 1;
+            } else {
+                decided = false;
             }
+        }
+        if let (false, Some(w)) = (decided, warm.as_mut()) {
+            w.undecided[j] += 1;
         }
     }
     n_lp
