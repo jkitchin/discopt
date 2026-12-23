@@ -79,6 +79,40 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## jax-go (MIT License)
+
+`python/discopt/_relax/implicit_enclosure.py` is derived from jax-go's
+`jaxglobal/implicit.py`: the Krawczyk existence/uniqueness test with a Hansen-Sengupta
+Gauss-Seidel sweep for the state of an implicit block, and the interval linear solve for its
+sensitivities. The algorithm was contributed to jax-go by Roberto X. Jiménez J. in
+[jax-go PR #99](https://github.com/jkitchin/jax-go/pull/99). discopt's version reimplements it
+over discopt's interval arithmetic and adds outward padding, a range-exclusion shave and an
+epsilon-inflation retry. This is an altered version of the original software.
+
+```
+MIT License
+
+Copyright (c) 2026 John R. Kitchin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## pdqsort (zlib License)
 
 `crates/discopt-core/src/lp/highs_cutgen/stdalgo.rs` contains a Rust translation of Orson
