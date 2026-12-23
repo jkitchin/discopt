@@ -68,7 +68,7 @@ def test_native_kernel_certifies_the_published_pair(monkeypatch, scale_free, pre
     # so the witness arm pins it off too (performance-plan.md section 176).
     #
     # #2826: so does the spatial pseudocost weight 0.9 (1 before); the witness arm keeps 1
-    # (performance-plan.md section 214).
+    # (performance-plan.md section 215).
     monkeypatch.setenv("DISCOPT_SCALE_FREE_BRANCHING", scale_free)
     monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", presolve)
     if scale_free == "0" and presolve == "0":

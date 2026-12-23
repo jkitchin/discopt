@@ -7,7 +7,7 @@ exact right-hand sides. Such a deduction cut an accepted point by about 1e-8, th
 ones started from a box that no longer held it, and the crossing grew until the box was
 called empty. The node was fathomed at the incumbent's value and the tree returned
 ``optimal`` at whatever incumbent it had. ``DISCOPT_KERNEL_PROPAGATION_ROBUST`` (default
-ON) relaxes every row and term by the tolerance first (performance-plan section 214).
+ON) relaxes every row and term by the tolerance first (performance-plan section 215).
 
 In the reported solve (primal heuristics off) the deadline interrupted one node LP, which
 chose the path: interrupting node 26 in a replay gives the reported 73 nodes and bound
