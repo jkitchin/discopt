@@ -203,7 +203,8 @@ def lift_nonsmooth_atoms(model: Model) -> Model:
     new_model._rebuild_name_index()
     lifter = _Lifter(model, new_model)
 
-    rebuilt: list = []
+    # The bulk rows live only in the source's builder; linear, they need no rewrite.
+    rebuilt: list = model._builder_linear_constraints()
     for c in model._constraints:
         if not isinstance(c, Constraint) or c.sense == "==":
             rebuilt.append(c)

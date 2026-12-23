@@ -2531,7 +2531,8 @@ def _canonicalize_entropy_walk(
     new_model._parameters = list(model._parameters)
     new_model._rebuild_name_index()  # keep the name cache in sync (M7)
     new_model._objective = new_objective
-    new_model._constraints = new_constraints
+    # The bulk rows live only in the source's builder.
+    new_model._constraints = model._builder_linear_constraints() + new_constraints
     # Complementarity provenance (#1147): forward the relation set onto the
     # rebuilt model. An unresolvable relation raises rather than degrading to a
     # silent drop.
@@ -2642,7 +2643,8 @@ def _rebuild_and_lift(
     rebuilt constraints (and lifts the objective of *new_model* in place), or
     ``None`` when the per-constraint deadline fired. ``_LiftAbandoned`` from
     inside a lift propagates to the caller."""
-    rebuilt: list[Constraint] = []
+    # The bulk rows live only in the source's builder; linear, they need no lift.
+    rebuilt: list[Constraint] = model._builder_linear_constraints()
     for c in model._constraints:
         # #1456 item 2. Wholesale abandonment: ``new_model`` and everything
         # ``lifter`` has built for it are dropped on the floor, and the

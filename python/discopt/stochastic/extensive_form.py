@@ -55,6 +55,11 @@ def build_extensive_form(
         The here-and-now cost ``c·x`` (default 0).
     risk
         A :class:`~discopt.stochastic.risk.RiskMeasure` (default :class:`Expectation`).
+    minimize
+        ``False`` when the first-stage and recourse expressions are **profits** to
+        maximize. A risk measure is defined on costs, so it is applied to the negated
+        profits: ``CVaR(alpha)`` then maximizes the mean of the worst ``1 - alpha``
+        tail of profit.
     """
     risk = risk or Expectation()
     fsc = first_stage_cost if first_stage_cost is not None else Constant(0.0)
@@ -69,7 +74,10 @@ def build_extensive_form(
             )
         costs.append(cost_s)
 
-    objective = risk.build(model, fsc, costs, scenarios.probabilities)
+    if minimize or isinstance(risk, Expectation):  # an expectation is linear
+        objective = risk.build(model, fsc, costs, scenarios.probabilities)
+    else:
+        objective = -risk.build(model, -fsc, [-c for c in costs], scenarios.probabilities)
     if minimize:
         model.minimize(objective)
     else:

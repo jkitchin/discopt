@@ -6,8 +6,9 @@ affine, i.e. an LP in ``y``),
 
     min_y  f(x, y)   s.t.   g_i(x, y) <= 0   (i in I),   h_j(x, y) == 0   (j in E)
 
-its KKT conditions are *necessary and sufficient* for follower optimality, so the
-follower can be replaced by:
+its KKT conditions are *necessary and sufficient* for follower optimality (necessary
+under a constraint qualification, which ``BilevelProblem`` checks when a ``g_i`` is
+nonlinear in ``y``), so the follower can be replaced by:
 
 * **stationarity**   ``∇_y L == 0``      with ``L = f + Σ_i μ_i g_i + Σ_j ν_j h_j``
 * **primal feas.**   ``g_i <= 0``, ``h_j == 0``

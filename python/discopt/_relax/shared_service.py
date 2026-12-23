@@ -306,7 +306,8 @@ def _polynomial_capacity(
             return None
         y = ys[0]
         a, b = [k for k in cols if k != y]
-        if tuple(sorted((a, b))) not in poly:
+        # A square leaves a pair out: x*x + x*z - x*y has no z*y.
+        if any(tuple(sorted(p)) not in poly for p in ((a, b), (a, y), (b, y))):
             return None
         lam = poly[tuple(sorted((a, b)))]
         ca, cb = poly[tuple(sorted((a, y)))], poly[tuple(sorted((b, y)))]

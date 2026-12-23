@@ -10,6 +10,11 @@ check relied on the evaluator returning NaN there, and two things hide that NaN:
 * ``xlogx`` / ``centropy``, whose evaluator continues them linearly below 0 to keep
   the slope at 0 finite, so ``xlogx(x) >= 0`` held at ``x = -1``.
 
+An infinity is hidden more easily than a NaN: ``exp(-inf)`` is 0, ``tanh(inf)`` is 1
+and ``1 / inf`` is 0. So ``exp(log(x))`` was 0 at ``x = 0``, and ``1 / (1 / x)`` too.
+A division by 0, or a function at an infinite end of its domain, is therefore also
+checked beneath those (:func:`_absorbs_infinity`).
+
 :func:`domain_guards` lists the arguments to check for exactly those cases. Where
 every enclosing node passes a NaN through, the evaluator already refuses the point
 and there is nothing to add, so an ordinary model has no guards and pays one walk.
@@ -17,6 +22,7 @@ and there is nothing to add, so an ordinary model has no guards and pays one wal
 
 from __future__ import annotations
 
+import math
 from fractions import Fraction
 from typing import Any, NamedTuple, Optional
 
@@ -30,6 +36,9 @@ _PASSES_NAN = frozenset(
     {"abs", "exp", "sin", "cos", "tan", "sinh", "cosh", "tanh", "atan", "asinh", "log1p"}
     | {"log", "log2", "log10", "sqrt", "asin", "acos", "acosh", "atanh"}
 )
+
+#: Functions in ``_PASSES_NAN`` that are finite at an infinite argument.
+_ABSORBS_INFINITY = frozenset({"exp", "tanh", "atan"})
 
 #: Functions the evaluator continues past the edge of their domain.
 _CONTINUED = frozenset({"entropy", "centropy"})
@@ -111,6 +120,82 @@ def _passes_nan(node: Any) -> bool:
     return isinstance(node, (UnaryOp, IndexExpression, SumExpression, SumOverExpression))
 
 
+def _absorbs_infinity(node: Any) -> list:
+    """The operands of ``node`` that can be infinite while ``node`` is finite.
+
+    Of the nodes :func:`_passes_nan` accepts; any other hides the NaN as well.
+    """
+    from discopt.modeling.core import FunctionCall
+
+    if isinstance(node, FunctionCall):
+        return list(node.args) if node.func_name in _ABSORBS_INFINITY else []
+    den = _pole(node)
+    if den is None:
+        return []
+    return [node.right if node.op == "/" else node.left]
+
+
+def _has_limit(node: Any, den: Any) -> bool:
+    """Whether ``1 / den`` tends to ``+inf`` wherever the scaled variable ``den`` is 0.
+
+    ``exp(-E / (R * T))`` with ``T >= 0`` then has the limit 0 at ``T = 0``, which is what
+    the evaluator reports: the closed box is the one to pose, as for ``log``. With both
+    signs in the box ``atan(1 / x)`` has no value at 0, and with ``den <= 0`` the
+    evaluator's ``1 / 0`` has the wrong sign.
+    """
+    from discopt._relax.convexity.interval_eval import evaluate_interval
+    from discopt.modeling.core import BinaryOp, Constant, IndexExpression, Variable
+
+    base = den
+    while isinstance(base, BinaryOp) and base.op in ("*", "/"):
+        if isinstance(base.right, Constant) and np.all(base.right.value != 0.0):
+            base = base.left
+        elif base.op == "*" and isinstance(base.left, Constant) and np.all(base.left.value != 0.0):
+            base = base.right
+        else:
+            return False
+    if isinstance(base, IndexExpression):
+        base = base.base
+    if not isinstance(base, Variable):
+        return False
+    p = _const(node.right) if node.op == "**" else None
+    if p is not None and np.all(np.mod(p, 2.0) == 0.0):
+        return True
+    return bool(np.all(np.asarray(evaluate_interval(den, None).lo) >= -_BOX_SLACK))
+
+
+def _can_be_infinite(root: Any, finite: set) -> bool:
+    """Whether ``root`` contains a division by a non-constant or a function with an
+    infinite end. ``finite`` collects the ids of nodes that do not, across calls."""
+    from discopt.modeling.core import BinaryOp, Constant, FunctionCall, Variable
+
+    seen: set = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is Variable or kind is Constant or id(node) in finite or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if kind is FunctionCall and node.func_name in _INFINITE_END:
+            return True
+        if kind is BinaryOp and node.op in ("/", "**"):
+            if node.op == "**" and _const(node.right) is None:
+                return True
+            den = _pole(node)
+            if den is not None and (type(den) is not Constant or np.any(den.value == 0.0)):
+                return True
+        stack.extend(_children(node))
+    finite |= seen
+    return False
+
+
+def _undefined(arg: Any, lo: float, hi: float, ends: tuple) -> bool:
+    """Whether the literal ``arg`` is outside ``[lo, hi]`` or at an excluded end."""
+    v = np.asarray(arg.value, dtype=np.float64)
+    return not np.all((v >= lo) & (v <= hi)) or any(bool(np.any(v == e)) for e in ends)
+
+
 def _domains(node: Any) -> list[tuple[Any, float, float, str]]:
     """``(argument, lo, hi, description)`` for each argument ``node`` restricts."""
     from discopt.modeling.core import BinaryOp, FunctionCall
@@ -159,28 +244,49 @@ def _fraction(value: Any) -> Optional[Fraction]:
     return q if float(q) == float(v.reshape(())) else None
 
 
-def _lattice(expr: Any) -> Optional[tuple[Fraction, Fraction]]:
+#: How many products deep :func:`_lattice` follows a polynomial.
+_LATTICE_DEPTH = 3
+
+
+def _lattice_product(a: tuple, b: tuple) -> tuple[Fraction, Fraction]:
+    """The lattice of ``p * q`` for ``p`` in lattice ``a`` and ``q`` in ``b``."""
+    (oa, sa), (ob, sb) = a, b
+    return oa * ob, _gcd([oa * sb, ob * sa, sa * sb])
+
+
+def _gcd(steps: list) -> Fraction:
+    # Python integers: the products of a few steps can pass 64 bits.
+    den = math.lcm(*(q.denominator for q in steps))
+    return Fraction(math.gcd(*(int(q * den) for q in steps)), den)
+
+
+def _lattice(
+    expr: Any, *, parameters: bool = False, depth: int = _LATTICE_DEPTH
+) -> Optional[tuple[Fraction, Fraction]]:
     """``(offset, step)`` with every value of the scalar ``expr`` in ``offset + step * Z``.
 
-    ``None`` unless ``expr`` is affine in integer variables with simple fractions for
-    coefficients, a literal each.
+    ``None`` unless ``expr`` is a polynomial in integer variables with simple fractions
+    for coefficients, a literal each. ``parameters`` also takes a parameter at its
+    present value, for a caller that asks again when it changes.
     """
     from discopt.modeling.core import (
         BinaryOp,
         Constant,
         IndexExpression,
+        Parameter,
         SumOverExpression,
         UnaryOp,
         Variable,
         VarType,
     )
 
+    literal = (Constant, Parameter) if parameters else (Constant,)
     offset, steps = Fraction(0), [Fraction(0)]
     stack = [(expr, Fraction(1))]
     while stack:
         node, scale = stack.pop()
         base = node.base if isinstance(node, IndexExpression) else node
-        if isinstance(node, Constant):
+        if isinstance(node, literal):
             q = _fraction(node.value)
             if q is None:
                 return None
@@ -198,27 +304,49 @@ def _lattice(expr: Any) -> Optional[tuple[Fraction, Fraction]]:
             stack.append((node.right, scale if node.op == "+" else -scale))
         elif isinstance(node, BinaryOp) and node.op in ("*", "/"):
             by, of = node.right, node.left
-            if node.op == "*" and isinstance(of, Constant):
+            if node.op == "*" and isinstance(of, literal):
                 by, of = of, by
-            q = _fraction(by.value) if isinstance(by, Constant) else None
+            if node.op == "*" and not isinstance(by, literal) and depth:
+                la = _lattice(of, parameters=parameters, depth=depth - 1)
+                lb = _lattice(by, parameters=parameters, depth=depth - 1)
+                if la is None or lb is None:
+                    return None
+                o, s = _lattice_product(la, lb)
+                offset += scale * o
+                steps.append(abs(scale) * s)
+                continue
+            q = _fraction(by.value) if isinstance(by, literal) else None
             if q is None or (node.op == "/" and q == 0):
                 return None
             stack.append((of, scale * q if node.op == "*" else scale / q))
+        elif isinstance(node, BinaryOp) and node.op == "**" and depth:
+            p = float(np.asarray(node.right.value)) if isinstance(node.right, Constant) else 0.0
+            base_l = None
+            if p in (1.0, 2.0, 3.0, 4.0):
+                base_l = _lattice(node.left, parameters=parameters, depth=depth - 1)
+            if base_l is None:
+                return None
+            o, s = base_l
+            for _ in range(int(p) - 1):
+                o, s = _lattice_product((o, s), base_l)
+            offset += scale * o
+            steps.append(abs(scale) * s)
         else:
             return None
-    den = int(np.lcm.reduce([q.denominator for q in steps]))
-    step = Fraction(int(np.gcd.reduce([int(q * den) for q in steps])), den)
+    step = _gcd(steps)
     return (offset, step) if step >= Fraction(1, 10_000) else None
 
 
-def _next_values(expr: Any, end: float) -> Optional[list[tuple[Any, float, float]]]:
+def _next_values(
+    expr: Any, end: float, *, parameters: bool = False
+) -> Optional[list[tuple[Any, float, float]]]:
     """``(element, below, above)`` for each scalar element of ``expr``: the nearest
     values to ``end`` that it can take on either side. ``None`` when not known."""
     from discopt._relax.scalarize import scalar_elements
 
     out = []
     for e in scalar_elements(expr) or ():
-        lattice = _lattice(e)
+        lattice = _lattice(e, parameters=parameters)
         if lattice is None:
             return None
         offset, step = lattice
@@ -253,13 +381,14 @@ def _pole(node: Any) -> Any:
     return node.left if np.all(p < 0.0) else BinaryOp("**", node.left, Constant(1.0 * (p < 0.0)))
 
 
-def _suspects(root: Any, seen: set) -> list:
+def _suspects(root: Any, seen: set, finite: set) -> list:
     """The outermost nodes under ``root`` that can need a guard, found cheaply.
 
     Everything above them passes a NaN through and carries no subscript, so
     :func:`domain_guards` need only walk from here. Ordinary rows have none: this
     runs once per model on every row, so it does the least it can per node. ``seen``
-    is shared between roots, so a node shared by several is reported for the first.
+    is shared between roots, so a node shared by several is reported for the first;
+    so is ``finite`` (:func:`_can_be_infinite`).
     """
     from discopt.modeling.core import BinaryOp, Constant, FunctionCall, IndexExpression, Variable
 
@@ -277,7 +406,13 @@ def _suspects(root: Any, seen: set) -> list:
         if id(node) in seen:
             continue
         seen.add(id(node))
-        if kind is BinaryOp and node.op in ("+", "-", "/"):
+        if (
+            (kind is BinaryOp and node.op in ("/", "**"))
+            or (kind is FunctionCall and node.func_name in _ABSORBS_INFINITY)
+        ) and any(_can_be_infinite(a, finite) for a in _absorbs_infinity(node)):
+            seen.discard(id(node))
+            found.append(node)
+        elif kind is BinaryOp and node.op in ("+", "-", "/"):
             stack.append(node.left)
             stack.append(node.right)
         elif kind is FunctionCall and node.func_name in _PASSES_NAN:
@@ -296,18 +431,24 @@ def domain_guards(roots: list, *, by_root: bool = False) -> list[DomainGuard]:
     A guard in a subexpression several roots share is listed for the first one only,
     unless ``by_root``, which the disjuncts of a disjunction need.
     """
-    from discopt.modeling.core import IndexExpression, Variable
+    from discopt.modeling.core import Constant, IndexExpression, Variable
 
     out: list[DomainGuard] = []
     plain: set = set()
+    finite: set = set()
     for k, root in enumerate(roots):
         # ``index`` carries the subscripts between here and an enclosing
         # ``f(X)[i]``: only the selected element of ``X`` is part of the model.
         seen: set = set()
-        stack: list = [(node, False, ()) for node in _suspects(root, set() if by_root else plain)]
+        # ``hidden``: a NaN here does not reach the root. ``absorbed``: an infinity
+        # may not.
+        stack: list = [
+            (node, False, False, ())
+            for node in _suspects(root, set() if by_root else plain, finite)
+        ]
         while stack:
-            node, hidden, index = stack.pop()
-            key = (id(node), hidden, tuple(map(id, index)))
+            node, hidden, absorbed, index = stack.pop()
+            key = (id(node), hidden, absorbed, tuple(map(id, index)))
             if key in seen or isinstance(node, Variable):
                 continue
             seen.add(key)
@@ -323,33 +464,42 @@ def domain_guards(roots: list, *, by_root: bool = False) -> list[DomainGuard]:
                 return index if isinstance(shape, tuple) and a == shape else None
 
             continued = getattr(node, "func_name", None) in _CONTINUED
-            if hidden or continued:
+            if hidden or absorbed or continued:
                 for arg, lo, hi, what in _domains(node):
-                    if _const(arg) is not None:
+                    ends = _INFINITE_END.get(what, (False, False))
+                    out_ = tuple(end for end, inf in zip((lo, hi), ends) if inf)
+                    if isinstance(arg, Constant) and not _undefined(arg, lo, hi, out_):
                         continue
+                    if not (hidden or continued):
+                        # Outside the domain the value is NaN, which is seen. A power
+                        # with a variable exponent may be infinite; it is its own check.
+                        if arg is not node and not (out_ and _of_integers_only(arg)):
+                            continue
                     sub = index if arg is node else pick(arg)
                     for i in reversed(sub or ()):
                         arg = IndexExpression(arg, i)
-                    ends = _INFINITE_END.get(what, (False, False))
-                    out_ = tuple(end for end, inf in zip((lo, hi), ends) if inf)
                     if not out_ or not _of_integers_only(arg):
                         out.append(DomainGuard(arg, lo, hi, what, k))
                     else:
                         clear = _clearance(arg, out_)
                         out.append(DomainGuard(arg, lo, hi, what, k, out_, clear))
                 den = _pole(node)
-                if den is not None and _const(den) is None:
+                if den is not None and not (isinstance(den, Constant) and np.all(den.value != 0.0)):
                     sub = pick(den)
                     for i in reversed(sub or ()):
                         den = IndexExpression(den, i)
-                    clear = _clearance(den, (0.0,)) if _of_integers_only(den) else 0.0
-                    out.append(DomainGuard(den, -np.inf, np.inf, "a division", k, (0.0,), clear))
+                    discrete = _of_integers_only(den)
+                    if hidden or continued or discrete or not _has_limit(node, den):
+                        clear = _clearance(den, (0.0,)) if discrete else 0.0
+                        guard = DomainGuard(den, -np.inf, np.inf, "a division", k, (0.0,), clear)
+                        out.append(guard)
             below = hidden or not _passes_nan(node)
             if isinstance(node, IndexExpression):
-                stack.append((node.base, below, (node.index, *index)))
+                stack.append((node.base, below, absorbed, (node.index, *index)))
                 continue
+            sinks = () if absorbed or below else tuple(map(id, _absorbs_infinity(node)))
             for child in _children(node):
-                stack.append((child, below, pick(child) or ()))
+                stack.append((child, below, absorbed or id(child) in sinks, pick(child) or ()))
     return out
 
 

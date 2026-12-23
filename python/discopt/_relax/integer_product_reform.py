@@ -1090,7 +1090,8 @@ def expand_integer_products(
             multilinear=multilinear,
         )
 
-        rebuilt: list[Constraint] = []
+        # The bulk rows live only in the source's builder; linear, they need no rewrite.
+        rebuilt: list[Constraint] = model._builder_linear_constraints()
         for c in model._constraints:
             _check(deadline)
             if not isinstance(c, Constraint):
