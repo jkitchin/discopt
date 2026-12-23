@@ -316,21 +316,26 @@ def _matmul_contraction(node: MatMulExpression, cache: _MatMulCache) -> Optional
 # ---------------------------------------------------------------------------
 
 
-def has_binary_multilinear_work(model: Model) -> bool:
+def has_binary_multilinear_work(model: Model, abort_deadline: Optional[float] = None) -> bool:
     """True if the objective or a constraint contains a product/power subterm
     of syntactic degree >= ``_MIN_DEGREE`` whose variables are all
     binary-valued — the witness that the exact Fortet/Glover linearization has
     something to gain. Cheap (one iterative pass over each DAG, O(1) per node)
     and safe: ``False`` means the pass is skipped, never that a model is
     mis-rewritten. An error in the scan propagates (#1497): answering ``False``
-    on a crash made a broken scan indistinguishable from "nothing to do"."""
+    on a crash made a broken scan indistinguishable from "nothing to do".
+
+    ``abort_deadline`` (absolute ``perf_counter`` time) stops the scan with
+    :class:`~discopt._relax.presolve_deadline.WalkDeadlineReached` (#2833): one visit
+    per node still takes 3-4 s on MINLPLib's ``milinfract``."""
     if model._objective is None:
         return False
     bodies = [model._objective.expression]
     for c in model._constraints:
         if isinstance(c, Constraint):
             bodies.append(c.body)
-    return any(_witness_scan(b) for b in bodies)
+    walk = WalkDeadline(abort_deadline)
+    return any(_witness_scan(b, walk) for b in bodies)
 
 
 def _gate_children(node: Expression, mm: _MatMulCache) -> Optional[list[Expression]]:
@@ -352,18 +357,20 @@ def _gate_children(node: Expression, mm: _MatMulCache) -> Optional[list[Expressi
     return None  # unsupported node type
 
 
-def _witness_scan(root: Expression) -> bool:
+def _witness_scan(root: Expression, walk: Optional[WalkDeadline] = None) -> bool:
     """Iterative post-order scan computing, per node, ``(degree, all_binary,
     supported)`` — degree saturating at ``_DEG_CAP`` — and reporting whether
     any ``*``/``**`` node reaches degree >= ``_MIN_DEGREE`` with all-binary
     variables and fully supported structure underneath (degree >= 2 under
     ``DISCOPT_BINARY_QUADRATIC_MILP=1``, #1619)."""
+    walk = walk or WalkDeadline(None)
     min_degree = _min_degree()
     # memo: id(node) -> (deg, all_bin, ok)
     memo: dict[int, tuple[int, bool, bool]] = {}
     mm: _MatMulCache = {}
     stack: list[Expression] = [root]
     while stack:
+        walk.tick()
         node = stack[-1]
         if id(node) in memo:
             stack.pop()

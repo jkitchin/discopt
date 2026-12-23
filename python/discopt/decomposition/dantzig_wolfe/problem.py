@@ -70,7 +70,7 @@ class RowModel:
     lb: np.ndarray
     ub: np.ndarray
     integer: np.ndarray
-    #: ``(sign * coefficient, position in additive_terms, columns)`` per nonlinear
+    #: ``(sign * coefficient, position in objective_pairs, columns)`` per nonlinear
     #: objective term.
     nl_terms: list[tuple[float, int, np.ndarray]]
 
@@ -148,12 +148,76 @@ def expression_columns(expr: Expression, offsets: dict[str, int]) -> np.ndarray:
     return np.array(sorted(cols), dtype=np.int64)
 
 
+def scalar_form(expr: Expression) -> Expression | None:
+    """``expr`` written over scalars only: sums, ``@``, norms and products of arrays spelled
+    out. ``expr`` itself when it has no array in it, ``None`` when it cannot be expanded.
+
+    The exporters' expander does the work. It broadcasts a function it does not know over
+    its arguments, which is wrong for a reduction, so such a function is declined here.
+    """
+    from discopt.export._arrays import elem, needs_scalarize, scalarize
+    from discopt.modeling.core import _ELEMENTWISE_FUNCS, FunctionCall
+
+    def one_element(e: IndexExpression) -> int | None:
+        if not isinstance(e.base, Variable):
+            return None
+        grid = np.arange(int(e.base.size)).reshape(e.base.shape or (1,))
+        try:
+            picked = np.asarray(grid[e.index])
+        except (IndexError, TypeError):
+            return None
+        return int(picked) if picked.ndim == 0 else None
+
+    if not needs_scalarize(expr, one_element):
+        return expr
+    for e in _nodes(expr):
+        if isinstance(e, FunctionCall):
+            f = e.func_name
+            if f not in _ELEMENTWISE_FUNCS and f != "prod" and not f.startswith("norm"):
+                return None
+    try:
+        out = scalarize(expr)
+    except (ValueError, IndexError, TypeError):
+        return None  # e.g. a matrix norm: no scalar algebra stands for it
+    return elem(out, ()) if out.ndim == 0 else None
+
+
+def _nodes(expr: Expression):
+    """Every distinct node of ``expr``."""
+    stack: list[Any] = [expr]
+    seen: set[int] = set()
+    while stack:
+        e = stack.pop()
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        yield e
+        kids = [getattr(e, a, None) for a in ("left", "right", "operand", "base")]
+        for a in ("args", "terms"):
+            kids += list(getattr(e, a, None) or ())
+        stack.extend(k for k in kids if isinstance(k, Expression))
+
+
+def objective_pairs(model: Model) -> tuple[float, list[list]]:
+    """``(constant, [[coefficient, term], ...])`` of the objective, over scalars where it
+    can be: ``dm.sum(x**2)`` over all blocks is one term per element, so it links none."""
+    from discopt.ro.formulations._common import additive_terms
+
+    assert model._objective is not None
+    expr = model._objective.expression
+    scalar = scalar_form(expr)
+    return additive_terms(expr if scalar is None else scalar)
+
+
 def read_rows(model: Model) -> RowModel:
     """Read ``model`` into a :class:`RowModel`.
 
     ``NotImplementedError`` for a constraint kind that is not an algebraic row (SOS,
     indicator, disjunction): reformulate it first, e.g. with ``gdp_method``.
     """
+    from scipy.sparse import csr_matrix
+
+    from discopt._relax.affine_array import NotAffineError, affine_of
     from discopt._relax.gdp_reformulate import _extract_body_terms
     from discopt._relax.scalarize import scalar_elements, static_shape
     from discopt.decomposition._linear import _ArenaRows
@@ -165,6 +229,26 @@ def read_rows(model: Model) -> RowModel:
     n = sum(int(v.size) for v in model._variables)
     offsets = _offsets(model)
     arena = _ArenaRows(model, n)
+    affine_memo: dict = {}
+
+    def affine(expr):
+        """The reader of last resort, for what the other two cannot read: ``c @ x`` as one
+        term of a nonlinear objective, or over a one-element array, or a sum in one element
+        of an array row. The map is exact, so an answer proves ``expr`` linear."""
+        try:
+            aff = affine_of(expr, lambda v: offsets[v.name], n, memo=affine_memo)
+        except NotAffineError:
+            return None
+        if aff.size != 1:
+            return None
+        off = float(np.asarray(aff.b).reshape(-1)[0])
+        if aff.M is None:
+            return ({}, off) if np.isfinite(off) else None
+        M = csr_matrix(aff.M)
+        M.sum_duplicates()
+        if not (np.isfinite(off) and np.all(np.isfinite(M.data))):
+            return None
+        return dict(zip(M.indices.tolist(), M.data.tolist())), off
 
     def linear(expr, index):
         # Term by term: the walker below recurses once per ``+`` of a Python ``sum``.
@@ -185,13 +269,15 @@ def read_rows(model: Model) -> RowModel:
         if res is not None:
             terms, off = res
         else:
-            if index is None:
-                return None
-            got = arena.row(None if index == "obj" else index)
-            if got is None:
-                return None
-            vec, off = got
-            terms = {int(j): float(vec[j]) for j in np.flatnonzero(vec)}
+            got = None if index is None else arena.row(None if index == "obj" else index)
+            if got is not None:
+                vec, off = got
+                terms = {int(j): float(vec[j]) for j in np.flatnonzero(vec)}
+            else:
+                res = affine(expr)
+                if res is None:
+                    return None
+                terms, off = res
         cols = np.array(sorted(j for j, v in terms.items() if v != 0.0), dtype=np.int64)
         vals = np.array([terms[int(j)] for j in cols], dtype=np.float64)
         return cols, vals, float(off)
@@ -258,7 +344,7 @@ def read_rows(model: Model) -> RowModel:
             cols, vals, off = got
             c[cols], c0 = sign * vals, sign * off
         else:
-            const, pairs = additive_terms(expr)
+            const, pairs = objective_pairs(model)
             c0 = sign * const
             for pos, (coef, term) in enumerate(pairs):
                 got = linear(term, None)

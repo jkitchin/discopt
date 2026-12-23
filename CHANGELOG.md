@@ -45,6 +45,12 @@ The release procedure that produces these entries is documented in
   enclosure (135 ms on `smallinvDAX`). A tighter bound for polynomial rows now sits between
   the two; the 30 `smallinvDAX` instances certify within 30 s again.
   `DISCOPT_TANGENT_MONOMIAL_SLACK=0` turns it off.
+- **`decomposition="dantzig_wolfe"` accepts models written with arrays.** It refused any
+  nonlinear row or objective term with an array operation in it, such as `dm.sum(x**2)`,
+  `y @ y` or `dm.norm(y)`. It also took some linear pieces for nonlinear and refused them
+  too: `c @ y` next to a nonlinear objective term, `dm.sum(x) - x <= 3`, and `@` over a
+  one-element array. Linear pieces are now read as linear, and the rest is expanded exactly
+  into scalars, so one `dm.sum(X**2)` over all blocks no longer ties them together.
 - **An infeasible convex MINLP no longer ends `unknown` when a linear row empties an
   integer column.** Decomposing the model for the outer-approximation routes can leave a
   column with `lb > ub`, which proves the model infeasible. Code that runs before the master
@@ -177,6 +183,13 @@ The release procedure that produces these entries is documented in
 - **Boolean arrays index and iterate like arrays.** `m.boolean("y", shape=(1,))` can be indexed, so
   a loop over `n` options works for `n = 1`, and a 2-D array iterates by row instead of raising
   `IndexError`. `len` of a 2-D array is its number of rows.
+- **Large models return closer to `time_limit` (#2833).** HiGHS can go several seconds between two
+  looks at the clock; `Model.solve` now stops waiting 0.5 s (or 1% of the run time, if longer) after
+  the limit and keeps the solution and bound HiGHS last reported. The HiGHS run ends at its next
+  look and may keep a core busy until then. The data for the final incumbent check is built before
+  HiGHS starts, not after the limit, and three whole-model scans before the convex-MINLP route stop
+  at the deadline. At a 30 s limit `mbtd` went from 32.9-33.4 s to 30.7-30.9 s and `ising2_5-300_5555` from 32.8-34.4 s to
+  30.6-31.1 s; at 28 s `milinfract` went from 33.2 s to 28.1 s.
 - **`time_limit` holds when HiGHS stops responding in a MILP cross-check (#2819).** The second,
   presolve-free HiGHS solve that confirms a pure-MILP certificate could loop at the root node and
   ignore its limit, so `Model.solve(time_limit=20)` never returned. It is now abandoned 5 s (or
@@ -490,6 +503,12 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **The Rust MILP engine picks its tableau cuts as HiGHS does (#2814).** When an LP has more
+  fractional basic variables than the separator may try, it now ranks them by the simplex's
+  steepest-edge weights instead of taking a random sample. On 20 MILPs in 4 orderings (30 s,
+  one core) it certifies 74 of 80 solves, 70 before; edgecross10-050 goes from 1 to 4 of 4.
+  `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS=0` restores the old choice. HiGHS, the default engine
+  for pure MILPs, is unaffected.
 - **A parameter whose value is infinite or NaN is refused at `solve()`.** Setting a parameter
   to `inf` to switch off a row such as `x <= p` now raises a `ValueError` naming the parameter
   and the row; it used to crash, run out the time limit or return an uncertified point. Write
