@@ -12717,6 +12717,20 @@ def _declared_box_check(model: Model):
     return tighten_nonlinear_bounds(model, lb, ub, rules=(), deadline=deadline)
 
 
+def _intrinsic_int_lp_enabled() -> bool:
+    """Keep the McCormick LP on a model with no bounded continuous variable whose integers
+    enter only intrinsics (``abs``, ``max``, ``exp``, ...).
+
+    ``3*abs(x - y) - 2.61*y <= 2.23`` over integers has no product or power, so the
+    relaxer named no branchable column and was dropped before it was tried, although
+    the tree branches on both integers (#1490). The nodes then had no infeasibility
+    proof: a model with an empty root LP ran a local NLP for most of the budget and
+    returned ``time_limit``. On by default; ``DISCOPT_INTRINSIC_INT_LP=0`` restores
+    the old fallback to alphaBB.
+    """
+    return _env_flag("DISCOPT_INTRINSIC_INT_LP", default=True)
+
+
 def _free_column_lp_cert_enabled() -> bool:
     """See :func:`discopt._relax.mccormick_lp.free_column_lp_cert_enabled` (#1869 (b))."""
     from discopt._relax.mccormick_lp import free_column_lp_cert_enabled
@@ -27589,6 +27603,16 @@ def solve_model(
                     j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))
                 }
                 _nl_int_cols = sorted(_int_cols & set(_mc_lp_relaxer.nonlinear_columns))
+                if (
+                    not _nl_int_cols
+                    and not _origin_has_finite_continuous_var
+                    and _intrinsic_int_lp_enabled()
+                ):
+                    # The relaxer lists only product and power columns. The tree
+                    # already branches on every integer in a nonlinear expression
+                    # (#1490), so an integer that enters only ``abs``/``max``/``exp``
+                    # /... keeps the relaxer too.
+                    _nl_int_cols = [int(j) for j in _tree_spatial_int_cols]
                 _has_branchable = (
                     _origin_has_finite_continuous_var
                     or bool(_nl_int_cols)
