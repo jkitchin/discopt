@@ -29,6 +29,17 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`TreeFormulation(scaling=...)` applies the scaling.** It was accepted and ignored, so the
+  solve certified the optimum of the unscaled ensemble. It now means what it does for a network.
+- **The ONNX reader refuses two graphs it used to misread:** a `Gemm` whose bias is a computed
+  tensor (the bias was dropped) and a graph whose output is not the end of the path (the later
+  layers were included). It also reads biases that ONNX broadcasts, such as a scalar.
+- **The sklearn reader averages `ExtraTreesRegressor`,** whose trees it used to add up. AdaBoost,
+  bagging and other ensembles that are neither a sum nor a mean of trees, and gradient boosting
+  with a custom `init` model, are refused instead of loading as a different function.
+- **Boolean arrays index and iterate like arrays.** `m.boolean("y", shape=(1,))` can be indexed, so
+  a loop over `n` options works for `n = 1`, and a 2-D array iterates by row instead of raising
+  `IndexError`. `len` of a 2-D array is its number of rows.
 - **Rounding in a row no longer cuts off an integer.** `min x` subject to
   `x**3 + 0.1*y + 0.3*z >= 0.4` over integer `x` and binary `y`, `z` certified 1 instead of 0:
   `0.1 + 0.3` is 6e-17 below `0.4` in floating point, and bound tightening took the cube root of

@@ -141,7 +141,9 @@ def normal_boundary_intersection(
     ideal/nadir-scaled). Solutions lie on the Pareto boundary and are
     approximately uniformly spaced for convex fronts. A post-hoc dominance
     filter removes points that the quasi-normal ray intersects in a
-    dominated region.
+    dominated region. It compares the returned points with each other only, so
+    with integer variables or on a nonconvex front a point can be dominated by
+    one the sweep did not reach.
 
     Supports ``total_time_limit`` (overall wall-clock budget; on expiry the
     sweep returns the partial front tagged ``"nbi/truncated"``) and warns when
