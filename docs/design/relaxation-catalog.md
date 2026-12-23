@@ -257,6 +257,9 @@ dual bound**, not merely a feasible value. Two guards enforce this:
   in-repo `.nl` corpus (181 instances classified) 19 have a convex nonlinear part on an open
   side, and FBBT closes every such side on 17. The exceptions are `portfol_roundlot` (1 of 9
   left) and `cvxnonsep_psig40r` (42 of 83). FBBT is skipped above 20,000 columns plus rows.
+  The longer distance makes the running error bound of a long polynomial row exceed what may
+  be used directly; `_Monomials` then bounds each slope by the terms its own column is in,
+  before the interval enclosure is tried (#2838).
 
 **Practical rule:** the rigorous dual-bound paths are **LP** (default for relaxable
 nonlinearity), **α-BB**, and the **spatial B&B** that branches on them; the convex-NLP
