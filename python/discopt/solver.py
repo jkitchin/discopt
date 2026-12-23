@@ -2685,10 +2685,11 @@ def _native_kernel_repair_point(
     opts = _kernel_nlp_options(nlp_options, base, budget)
     try:
         res = _solve_node_nlp_kkt(evaluator, x0, fix_lb, fix_ub, constraint_bounds, opts)
-    except Exception as exc:
-        # A re-solve that raises is one that did not end ``OPTIMAL``: there is no repaired
-        # point, and the solve goes on, as in :func:`_native_exit_vertex_crossover`.
-        logger.info("native kernel point repair: the KKT re-solve failed (%s)", exc)
+    except RuntimeError as exc:
+        # An NLP backend failure is a re-solve that did not end ``OPTIMAL``: no repaired
+        # point, and the solve goes on. Only ``test_c3_incumbent_rounding`` is known to
+        # raise here (it forces it); anything but a ``RuntimeError`` still propagates.
+        logger.warning("native kernel point repair: the KKT re-solve failed (%s)", exc)
         return None
     if res.status != SolveStatus.OPTIMAL or res.x is None:
         return None

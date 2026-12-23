@@ -3013,6 +3013,8 @@ pub(crate) fn solve_lp_dual_routes_csc(
     milp_lp_members(&mut cold);
     cold.max_iter = cold.max_iter.min(2 * m + 200);
     // The children start from this basis, so it must be complete.
+    // `Infeasible` needs no check here: each stage returns it only with a ray in `dual`
+    // certified on the given LP, and the kernel tests that ray again before it fathoms.
     let usable = |s: &LpSolve| match s.status {
         LpStatus::Optimal => {
             s.basis.basic_vars.len() == m
