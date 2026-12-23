@@ -1959,7 +1959,7 @@ gate was set to 7, not 4. Arms were interleaved, the relative wall sd was ≤ 0.
 | M (24 MILP) | 72/72 / 72/72 | 16 / 23 s | **0.76** | Rust faster; nodes 1,758 / 374 |
 | INF (16) | 45/48 / 45/48 | 13 / 3 s | 1.78 | `gas11` is correctly unbounded in both arms |
 | MIPLIB-38 | **90/114 / 111/114** | **727 / 325 s** | 1.42 | 7 instances only-H, none only-R; nodes on both-certified 26,753 / 3,382 |
-| IIS (53 P0.6) | 53/53 identical | 1.08 / 0.77 s | median 0.94 | #2225 (closed 2026-12-08): MIPcc27 smallset 40 vs 41 complete, wall 1.14x, all answers pass the checker; `misc05inf` is the one gap |
+| IIS (53 P0.6) | 53/53 identical | 1.08 / 0.77 s | median 0.94 | #2225 (closed 2026-12-08): MIPcc27 smallset 40 vs 41 complete, wall 1.14x, all answers pass the checker; the last gap, `misc05inf`, closed by #2720 (2026-12-22: 41 vs 40 complete, wall 0.98x) |
 
 **#2225 re-measurement, 2026-11-19** (commit `e3b12b4`, Linux, 4 cores, HiGHS 1.16.0;
 `python -m discopt.mipcc` per instance, `MIPCC_TIME_LIMIT=120 MIPCC_THREADS=2`, the two
@@ -2406,6 +2406,26 @@ with the official checker's HiGHS backend at 1e-5). Five changes, each measured:
   (c) `ExactFarkasNotNeeded` in sub-MIPs (skip the rescue without trusting the ray)
   left those nodes open and the sub-MIPs branched to their node cap: presolve-off probe
   time 30.7 -> 45 s.
+- *#2720, the smallset at parity (2026-12-22, on `a90900f3`, Linux, 4 cores, highspy
+  1.16.1).* The whole MIPcc27 smallset (50 instances, `python -m discopt.mipcc`, 120 s, 4
+  threads, engines interleaved with alternating order, one run each), every answer checked
+  by the official `mipcc-iis-checker` (`--solver highs`):
+
+  | | complete and certified | total wall | checker PASS |
+  |---|---|---|---|
+  | Rust, before (`26273bf1`) | 38 | 3,376.5 s | 49 |
+  | HiGHS, before | 40 | 3,034.2 s | 49 |
+  | Rust, now | **41** | **2,956.6 s** | 49 |
+  | HiGHS, now | 40 | 3,015.3 s | 49 |
+
+  `no-ip-65059` is undetermined for the checker in all four arms. `misc05inf`, `hole9` and
+  `hole10` are now complete; `vertexcover-grid10x19-hard` completes only on Rust. The wall
+  difference is one run per arm and smaller than single-instance swings (`hole9` -30 s,
+  `ythan` -22 s, `karun` +15 s, `ssa0432-003` +14 s): read it as parity, not a lead. No
+  tolerance changed; the exact Farkas margin (#2142) is as it was. The changes, their
+  panels and what was falsified: performance-plan section 203. Still behind HiGHS: the
+  anytime answers of three large incomplete instances (`dijle` 2,788 against 2,403
+  elements, `neos-1461051` 378 against 355, `dives` 7,145 against 7,129).
 
 **The test suite as a second panel.** The full suite was run with HiGHS forced on every
 seam. 36 tests failed only because of the engine. 27 of those asserted Rust route
