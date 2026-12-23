@@ -939,6 +939,30 @@ Measurements (30 s per instance unless stated; output in the scratchpad, not the
     - The gains hold: blend146 40.78 (GINS+ALNS) and 41.19 (all) vs 29.10 OFF, and supplychainr1_022020 2.21e6 vs 4.28e6, in 2 of 2 runs each, the point from ALNS.
   - **The decision stands:** GINS and ALNS default ON, DINS a documented opt-in. The tspn10 row is one more measured reason DINS stays off: its early calls take tree time.
 
+### Integer neighbourhood search (default OFF, 2026-12-23)
+
+`discopt.heuristics.integer_neighborhood`, `_relax/integer_neighborhood.py`. The question was whether an outer loop over nearby integer assignments that never repeats one improves incumbents.
+
+- **Falsified first: several continuous basins per assignment.** POUNCE's `flooding` never won against plain multistart on 59 instances once its two bugs were fixed (POUNCE pull request 1424), and multistart inside the loop gained nothing (better 6, worse 5). Each assignment gets one completion.
+- **Entry experiment.** 60 nonconvex MINLPLib models a 10 s solve left short of the best known value, 15 s per method from the same incumbent, every point verified. Mean gap closed: MILP then swaps 62 %, MILP alone 48 %, swaps alone 44 %, `integer_local_search` 42 %, local branching 17 %, ALNS 6 %. Against the best of the last three: better 33, worse 13. Without the exclusion rows the MILP cycled on 27 of 60. The combination was picked after seeing these 60 models, hence the fresh sample below.
+- **Two placement findings.**
+  - A budget in tree nodes gave it almost nothing, because these models finish a handful of nodes: one call of 0.04 s in a 30 s solve of gasnet. Timed solves charge it in seconds against the whole solve, root included.
+  - In the Python tree the LNS layer starts after the root and needs a tree incumbent, so 8 of 20 sampled solves never called it. It now has a checkpoint at the top of the loop, and starts from the point `Model.solve` holds when the tree has none.
+- **In-solve panel** on `33c3ba3`, 30 s, both arms back to back in alternating order, 3 in parallel on 4 cores. The fresh sample is 87 nonconvex models with at least 4 integers, at most 1000 columns and at most 2 per name family, drawn at random (seed 20261223) from those not used in any earlier step.
+
+  | sample | called | better / worse / same | mean gap to best known, OFF / ON | certified OFF / ON | wall, ON - OFF |
+  |---|---|---|---|---|---|
+  | fresh, 87 | 38 | 19 / 8 / 55 (p = 0.052) | 19.9 % / 19.4 % | 19 / 19 | +0.16 s |
+  | the 60 above | 45 | 24 / 5 / 29 (p = 0.001) | 30.1 % / 23.8 % | 5 / 4 | +0.35 s |
+
+  - No incumbent failed `verify_point` and no bound passed the best known value, in any run of either arm. The remaining fresh models had no point in one or both arms.
+  - Two of the fresh differences (crossdock_15x8, sonetgr17) are on models where the search made no call: run-to-run spread.
+- **Repeats.** All 28 fresh models that differed, wins included, and 6 models from the 60 that got worse or lost a certificate, two more runs per arm.
+  - Fresh: ON better in both runs on 12 (blend852, carton7, carton9, casctanks, fin2bb, genpooling_meyer10, genpooling_meyer15, mpbp_06, multiplants_mtg6, nuclearvc, sepasequ_convent, sfacloc2_4_90), worse in both on none, 16 overlap. casctanks and sepasequ_convent reach the best known value. fin2bb is certified in 2 of 3 runs with it and in none without.
+  - tspn10 is certified in 3 of 3 runs without it and 2 of 3 with it, at the 30 s edge.
+  - The losses that recur, though not in every run, are on models that finish about 3 nodes: var_con5, var_con10, heatexch_spec2, heatexch_spec3.
+- **Not measured:** the in-repo corpus, whose small models it can only slow down. It stays OFF until that panel.
+
 ### #2441 closing measurement: the #2431 49-instance count
 
 #2431 measured, at 30 s, a feasible point on 49/49 instances for SCIP and 6-7/49 for discopt. Re-measured on `27bf032` (all seven items and #2474 merged), at 30 s, the default solve against the same solve with every #2441 key off (`linear_shift_repair`, `undercover`, `nonconvex_pump`, `nlp_diving`, `mpec`, `consensus_multistart`, `dins`, `gins`, `alns`; #2474's early primal pass left at its default ON). Each point is re-verified with `verify_point` on a fresh model.

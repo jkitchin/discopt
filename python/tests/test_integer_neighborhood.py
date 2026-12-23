@@ -287,12 +287,24 @@ def test_tree_budget_is_a_share_of_the_solve_so_far():
 
 def test_runs_in_the_native_solve_and_is_attributed(monkeypatch):
     monkeypatch.setattr(lns, "INT_NBH_MIN_SLICE_S", 0.0)
-    m = from_nl(os.path.join(CORPUS, "tspn08.nl"))
+    m = from_nl(os.path.join(CORPUS, "tspn05.nl"))
     r = m.solve(time_limit=60, heuristics={KEY: True})
     h = (r.solver_stats or {}).get("heuristics", {}).get(KEY)
     assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
     assert r.status == "optimal"
-    assert r.objective == pytest.approx(290.5668539266471, rel=1e-6)
+    assert r.objective == pytest.approx(191.2552078, rel=1e-6)
+
+
+def test_a_deterministic_solve_repeats():
+    """Under ``deterministic`` the search is budgeted in work, so the solve repeats."""
+    runs = []
+    for _ in range(2):
+        m = from_nl(os.path.join(CORPUS, "tspn05.nl"))
+        r = m.solve(time_limit=300, deterministic=True, heuristics={KEY: True})
+        h = (r.solver_stats or {}).get("heuristics", {}).get(KEY)
+        assert h is not None and h["calls"] >= 1, r.solver_stats.get("heuristics")
+        runs.append((r.node_count, r.objective, r.bound, h["calls"]))
+    assert runs[0] == runs[1]
 
 
 def test_off_makes_no_call():
