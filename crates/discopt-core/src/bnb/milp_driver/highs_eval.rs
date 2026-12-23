@@ -43,7 +43,23 @@ pub(super) struct EvalStats {
     pub reevaluations: usize,
 }
 
+impl EvalStats {
+    /// Add what `now` counted since `base` (a parallel tree worker's share).
+    pub fn add_since(&mut self, now: &EvalStats, base: &EvalStats) {
+        self.evaluations += now.evaluations - base.evaluations;
+        self.domain_infeasible += now.domain_infeasible - base.domain_infeasible;
+        self.lp_infeasible += now.lp_infeasible - base.lp_infeasible;
+        self.bound_exceeding += now.bound_exceeding - base.bound_exceeding;
+        self.integral += now.integral - base.integral;
+        self.untrusted += now.untrusted - base.untrusted;
+        self.open += now.open - base.open;
+        self.redcost_fixings += now.redcost_fixings - base.redcost_fixings;
+        self.reevaluations += now.reevaluations - base.reevaluations;
+    }
+}
+
 /// The search's node evaluation over the local domain.
+#[derive(Clone)]
 pub(super) struct HighsEval {
     /// The local domain (its global baseline is the working LP's propagated box).
     pub dom: Domain,

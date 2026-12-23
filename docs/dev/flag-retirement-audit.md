@@ -2028,3 +2028,9 @@ both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
 |---|---|---|---|
 | `DISCOPT_NLP_STALL_STOP` (`solvers/_nlp_stall_stop.py`; armed by the primal heuristics and `solver._solve_node_nlp_pounce` on nonconvex nodes) | A local NLP ends once its best row violation is above 1e-6 and has not fallen by 1% in 300 iterations. Counts iterations, so also active under `deterministic`. A stopped solve is a failure that proves nothing. Never armed on a convex model. | Replay: stops none of 1,237 NLPs that converged. Panel in `performance-plan.md` section 223: 188 models, 0 wrong, certified 166 / 166. | **Graduated** -- default ON, `=0` opts out. |
 | `DISCOPT_MULTISTART_DEFER` (`solver._multistart_iteration`) | With no feasible point after the root, the continuous multistart runs after two rounds of tree nodes instead of before them. Primal only. | Same panel, both flags together. | **Graduated** -- default ON, `=0` opts out. |
+
+### Rows added 2026-12-23 (parallel tree of the Rust MILP engine)
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_MILP_THREADS` (`solver._milp_tree_threads`; Rust `bnb/milp_driver/highs_env/tree_par.rs`; counters `HighsTreeForks`, `HighsTreeEpochs`) | Threads of the Rust MILP engine's tree search (#2868). `auto` is one per CPU the process may use, at most 4. After a serial ramp-up the open nodes are split over workers that meet at deterministic barriers. Serial under `deterministic`, with a debugger, callback or node-bound hook, and inside sub-MIPs. A selector, not an on/off gate. | MIPLIB-38, 20 s, 3 rounds: 0 incorrect, certified 108 / 114 (`1`: 102, HiGHS: 105), no incumbent worse, one weaker final bound (gsvm2rl3). 18 MINLPLib MILPs: 0 wrong, tls5 and graphpart_3g-0444-0444 certified 6 / 6 (HiGHS 6 / 6). Performance-plan section 224. | **Graduated default `auto` 2026-12-23**; `1` is the serial search. |

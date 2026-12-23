@@ -54,6 +54,13 @@ record the pyscipopt version, and `analyze` refuses to mix versions.
 else that competes for CPU, and check `uptime` and `pgrep -fa python`
 first.
 
+**One thread per solve.** Set `DISCOPT_MILP_THREADS=1` whenever more than one worker runs
+(#2868). By default the Rust MILP engine takes up to four cores for one solve, so several
+workers would compete for them, and walls would not compare with runs made before 2026-12-23.
+The number of threads also changes the tree, and `auto` depends on the machine's CPU count:
+any check of an exact `node_count` on a MILP needs `DISCOPT_MILP_THREADS=1` or
+`deterministic=True`. A single-worker panel may keep `auto`; state which one was used.
+
 ## 2. The full run
 
 The command takes one arm (discopt) and reuses the SCIP rows from an

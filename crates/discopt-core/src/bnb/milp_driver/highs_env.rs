@@ -58,6 +58,7 @@ use crate::lp::highs_cutgen::separators::tighten_coefficients_with;
 
 mod nodebox;
 mod refcheck;
+pub(super) mod tree_par;
 
 #[cfg(test)]
 thread_local! {
@@ -735,6 +736,8 @@ pub(super) enum HeurCall<'x> {
 
 /// The driver's heuristics: a verified better point or `None`.
 pub(super) type SubMip<'a> = &'a mut dyn FnMut(HeurCall<'_>) -> Option<(Vec<f64>, f64)>;
+/// The same, owned (a worker of [`tree_par`] makes its own).
+pub(super) type OwnedSubMip<'a> = Box<dyn FnMut(HeurCall<'_>) -> Option<(Vec<f64>, f64)> + 'a>;
 
 /// The debugger attached to the search (`MilpDebugHook`), and what it needs to report
 /// the tree the way the batched search does: every evaluated node is a batch of one
@@ -1030,6 +1033,7 @@ pub(super) fn clique_domain_enabled() -> bool {
 /// valid for the unreduced model: the rows keep a lex-max point of every orbit, so
 /// they keep the optimal value and the feasibility verdict. No thread-local or static
 /// state holds a conflict. A re-entry or re-solve builds a fresh pool on its own model.
+#[derive(Clone)]
 pub(super) struct Conflicts {
     /// HiGHS `conflictPool(5 * mip_pool_age_limit, mip_pool_soft_limit)`.
     pool: ConflictPool,
@@ -1341,6 +1345,7 @@ impl BranchPseudocost for ConflictingPc<'_> {
 /// The working rows `A [x; s] = b` split into their structural part and their
 /// singleton slack, to rewrite a cut over working columns (slacks included) as a row
 /// over the structurals the domains propagate.
+#[derive(Clone)]
 struct StructRows {
     ns: usize,
     rows: Vec<(Vec<usize>, Vec<f64>)>,
@@ -1776,6 +1781,7 @@ const SEARCH_CUTS_PER_NODE: usize = 20;
 /// a cut found at a node, which may use cut slacks, is rewritten by substituting
 /// `s_r = a_r·x - rhs_r` (an identity on the LP) before it is stored, so deleting a
 /// row never touches another.
+#[derive(Clone)]
 pub(super) struct SearchLp {
     csc: SparseCols,
     b: Vec<f64>,
@@ -2000,12 +2006,15 @@ pub(super) struct HighsEnv<'a, 'b> {
     /// `DISCOPT_MILP_SYM_DYNAMIC` / `DISCOPT_MILP_SYM_ORBITAL` (top-level search
     /// only).
     shadow: Option<SymShadow>,
+    /// `Limits::max_nodes`, or a parallel worker's share of it ([`tree_par`]).
+    node_cap: usize,
 }
 
 /// `DISCOPT_MILP_SYM_DYNAMIC` / `DISCOPT_MILP_SYM_ORBITAL`: the model's verified
 /// automorphisms and the shadow of the search tree they are applied over (see
 /// [`crate::lp::highs_cutgen::sym_dynamic`] and
 /// [`crate::lp::highs_cutgen::sym_orbital`]).
+#[derive(Clone)]
 struct SymShadow {
     lex: Option<std::sync::Arc<crate::lp::highs_cutgen::sym_dynamic::DynamicLex>>,
     orb: Option<std::sync::Arc<crate::lp::highs_cutgen::sym_orbital::OrbitalReduction>>,
@@ -2852,7 +2861,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         if self.stop.is_some() {
             return true;
         }
-        if self.nodes as usize >= self.lim.max_nodes {
+        if self.nodes as usize >= self.node_cap {
             self.stop = Some(Stop::Nodes);
         } else if super::reduced_abort_now(
             // #2720: a claim-mode reduced search that can no longer prove infeasibility.
@@ -4168,6 +4177,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             last_lp_obj: f64::NEG_INFINITY,
             resolved_untrusted: false,
             shadow: None, // `attach_symmetry`, for the top-level search
+            node_cap: lim.max_nodes,
         })
     }
 
@@ -4919,6 +4929,7 @@ pub(super) fn run<'a>(
         Option<crate::lp::highs_cutgen::probing::RootProbed>,
     )>,
     mut hsep: Option<&'a mut crate::lp::highs_cutgen::bridge::RootSeparation>,
+    make_sub_mip: Option<tree_par::SubMipFactory<'_>>,
 ) -> Option<Outcome> {
     #[cfg(test)]
     RUNS.with(|r| r.set(r.get() + 1));
@@ -5141,6 +5152,9 @@ pub(super) fn run<'a>(
         huge_tree_estim: 0,
     };
     let mut restart = restart_root;
+    // #2868: `DISCOPT_MILP_THREADS`; the parallel phase's end, once the search forked.
+    let forkable = top_level && !in_sub_mip() && tree_par::eligible(&env);
+    let mut par: Option<tree_par::End> = None;
     while !restart && !env.queue_is_empty() {
         env.age_conflicts();
         let stop = ml.round(&mut env, &mut search, root, NO_NODE_LIMIT);
@@ -5164,6 +5178,14 @@ pub(super) fn run<'a>(
             if !env.queue_is_empty() && env.check_tree_restart(a, &mut tr) {
                 restart = true;
             }
+        }
+        if forkable && !restart && tree_par::due(&env) {
+            let end = tree_par::run(&mut env, &mut search, &mut ml, make_sub_mip);
+            if end.unbounded {
+                return None;
+            }
+            par = Some(end);
+            break;
         }
     }
     if restart {
@@ -5189,7 +5211,10 @@ pub(super) fn run<'a>(
         env.stop = Some(Stop::Restart);
     }
     let inc = env.best.as_ref().map_or(f64::INFINITY, |b| b.1);
-    let bound = env.dual_bound(inc);
+    let bound = match par.as_ref() {
+        Some(e) => inc.min(e.lower),
+        None => env.dual_bound(inc),
+    };
     if let Some(rc) = env.refp.as_ref() {
         rc.summary(bound);
     }
@@ -5222,8 +5247,11 @@ pub(super) fn run<'a>(
     Some(Outcome {
         best: env.best.clone(),
         bound,
-        complete: env.stop.is_none() && (env.q.is_empty() || env.gap_stop),
-        unresolved: env.eval.unresolved_floor < inc,
+        complete: env.stop.is_none()
+            && par
+                .as_ref()
+                .map_or(env.q.is_empty() || env.gap_stop, |e| e.closed),
+        unresolved: par.as_ref().map_or(env.eval.unresolved_floor, |e| e.floor) < inc,
         stop: env.stop,
         nodes: env.nodes,
         lp_iters: env.eval.lp_iters,

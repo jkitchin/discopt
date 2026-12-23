@@ -2257,6 +2257,7 @@ const NODE_GMI_POOL_AGE: u32 = 30;
 const NODE_GMI_POOL_PER_NODE: usize = 20;
 
 /// D2 W1 (`DISCOPT_MILP_CUT_LP`): a pool cut folded into the shared working LP.
+#[derive(Clone)]
 struct CutLpRow {
     /// Its row in the working matrix, and its surplus slack column (`a·x - s = rhs`).
     row: usize,
@@ -2966,6 +2967,12 @@ pub struct MilpOptions {
     /// the tree, never the soundness. `false` (every other call site) keeps the
     /// default route.
     pub batched_search: bool,
+    /// #2868: threads of the HiGHS-design tree search (`highs_env::tree_par`); `0` and `1` are
+    /// the serial search. Only the top-level search of a solve without hooks forks, and only
+    /// once it has done enough work to be worth it. Set by the user-facing MILP route
+    /// (`DISCOPT_MILP_THREADS`); every other caller (sub-MIPs, masters, node relaxations)
+    /// leaves it at 1.
+    pub tree_threads: usize,
     /// LP solver options.
     pub simplex: SimplexOptions,
 }
@@ -3341,7 +3348,8 @@ struct SubMipBase {
     /// The first root LP's optimal basis on this matrix and its pivot count (HiGHS's
     /// `firstrootbasis` / `firstrootlpiters`), set once when that LP is solved; the
     /// warm start and iteration cap of [`fix_and_complete`]'s completion LP.
-    first_root: std::cell::OnceCell<(Basis, usize)>,
+    /// A `OnceLock`, so the parallel tree's workers can share the base by reference.
+    first_root: std::sync::OnceLock<(Basis, usize)>,
 }
 
 /// #2481: does structural `x` violate one of `rows` (`coeffs . x >= rhs`, the lazy
@@ -6991,6 +6999,55 @@ impl Drop for NestCarry {
     fn drop(&mut self) {
         SUB_MIP_NEST.with(|c| c.set(self.nest));
     }
+}
+
+/// What the search and its heuristics read from the thread they run on, for a tree worker
+/// ([`highs_env::tree_par`]) to run as the calling thread would: driver depth, sub-MIP
+/// state, the heuristic effort counts so far, and a restarted search's carried values.
+struct SearchThreadState {
+    depth: u32,
+    nest: (u32, u32),
+    heur_iters: Vec<i64>,
+    heur_secs: Vec<f64>,
+    fix_stats: Vec<FixStats>,
+    restart_ub: Option<f64>,
+    restart_effort: (i64, i64),
+    restart_nest: u32,
+    redeciding: u32,
+}
+
+impl SearchThreadState {
+    fn capture() -> Self {
+        SearchThreadState {
+            depth: MILP_DEPTH.with(|c| c.get()),
+            nest: NestCarry::state(),
+            heur_iters: HEUR_LP_ITERS.with(|v| v.borrow().clone()),
+            heur_secs: HEUR_SECS.with(|v| v.borrow().clone()),
+            fix_stats: HEUR_FIX_STATS.with(|v| v.borrow().clone()),
+            restart_ub: RESTART_UPPER_BOUND.with(|c| c.get()),
+            restart_effort: RESTART_EFFORT_CARRY.with(|c| c.get()),
+            restart_nest: RESTART_NEST.with(|c| c.get()),
+            redeciding: REDECIDING.with(|c| c.get()),
+        }
+    }
+
+    /// Set this (freshly spawned) thread up; hold the guard while it searches.
+    fn install(&mut self) -> NestCarry {
+        MILP_DEPTH.with(|c| c.set(self.depth));
+        HEUR_LP_ITERS.with(|v| *v.borrow_mut() = std::mem::take(&mut self.heur_iters));
+        HEUR_SECS.with(|v| *v.borrow_mut() = std::mem::take(&mut self.heur_secs));
+        HEUR_FIX_STATS.with(|v| *v.borrow_mut() = std::mem::take(&mut self.fix_stats));
+        RESTART_UPPER_BOUND.with(|c| c.set(self.restart_ub));
+        RESTART_EFFORT_CARRY.with(|c| c.set(self.restart_effort));
+        RESTART_NEST.with(|c| c.set(self.restart_nest));
+        REDECIDING.with(|c| c.set(self.redeciding));
+        NestCarry::enter(self.nest)
+    }
+}
+
+/// Whether [`reduced_abort_now`] is armed on this thread.
+fn reduced_abort_armed() -> bool {
+    REDUCED_ABORT_ARMED.with(|c| c.get())
 }
 
 /// Whether this solve is itself a heuristic sub-MIP.
@@ -13788,9 +13845,16 @@ fn solve_milp_node_search(
                 // same schedule: due every SUB_MIP_BATCH_STRIDE * 64 nodes, backing
                 // off on failures, within the node budget. Called from the search's
                 // `runHeuristics` slot with the installed node's LP point.
-                let mut since_nodes = SUB_MIP_BATCH_STRIDE * 64;
-                let mut last_nodes = 0usize;
-                let mut sub_mip = |call: highs_env::HeurCall<'_>| {
+                // The schedule's state is a value of its own: each worker of the parallel
+                // tree (`highs_env::tree_par`) runs the same heuristics on its own.
+                struct Sched {
+                    since_nodes: usize,
+                    last_nodes: usize,
+                    spent: usize,
+                    fail_streak: u32,
+                    rens_root_done: bool,
+                }
+                let run_heur = |st: &mut Sched, call: highs_env::HeurCall<'_>| {
                     let base = sub_mip_base.as_ref()?;
                     let (x, inc, nodes) = match call {
                         highs_env::HeurCall::StallRedive { inc: (ix, iv) } => {
@@ -13803,35 +13867,34 @@ fn solve_milp_node_search(
                                 iv,
                                 opts,
                                 deadline,
-                                &mut sub_mip_spent,
+                                &mut st.spent,
                             );
                         }
                         highs_env::HeurCall::SubMip { x, inc, nodes } => (x, inc, nodes),
                     };
-                    since_nodes += nodes.saturating_sub(last_nodes);
-                    last_nodes = nodes;
-                    let budget = sub_mip_node_budget(nodes, sub_mip_spent);
-                    let stride =
-                        sub_mip_backoff_stride(SUB_MIP_BATCH_STRIDE * 64, sub_mip_fail_streak);
+                    st.since_nodes += nodes.saturating_sub(st.last_nodes);
+                    st.last_nodes = nodes;
+                    let budget = sub_mip_node_budget(nodes, st.spent);
+                    let stride = sub_mip_backoff_stride(SUB_MIP_BATCH_STRIDE * 64, st.fail_streak);
                     // HiGHS's `runHeuristics` runs RENS/RINS at every plunge start that
                     // `moreHeuristicsAllowed` admits (checked by the search before this
                     // call); the stride and the node budget are discopt's own throttles.
                     let gated = if submip_effort_schedule_enabled() {
                         x.len() < ns || (rens_cut_base.is_none() && budget == 0)
                     } else {
-                        since_nodes < stride || budget == 0 || x.len() < ns
+                        st.since_nodes < stride || budget == 0 || x.len() < ns
                     };
                     if gated {
                         return None;
                     }
-                    since_nodes = 0;
+                    st.since_nodes = 0;
                     let kind = if inc.is_some() {
                         SubMipKind::Rins
                     } else {
                         SubMipKind::Rens
                     };
-                    let rens_now = kind == SubMipKind::Rens || !rens_root_done;
-                    rens_root_done = true;
+                    let rens_now = kind == SubMipKind::Rens || !st.rens_root_done;
+                    st.rens_root_done = true;
                     let rens_highs = rens_cut_base.as_ref().map(|cb| {
                         try_rens_highs(
                             cb,
@@ -13864,15 +13927,34 @@ fn solve_milp_node_search(
                             opts,
                             deadline,
                             budget,
-                            &mut sub_mip_spent,
+                            &mut st.spent,
                         )
                     });
                     if found.is_some() {
-                        sub_mip_fail_streak = 0;
+                        st.fail_streak = 0;
                     } else {
-                        sub_mip_fail_streak = sub_mip_fail_streak.saturating_add(1);
+                        st.fail_streak = st.fail_streak.saturating_add(1);
                     }
                     found
+                };
+                let mut sched = Sched {
+                    since_nodes: SUB_MIP_BATCH_STRIDE * 64,
+                    last_nodes: 0,
+                    spent: sub_mip_spent,
+                    fail_streak: sub_mip_fail_streak,
+                    rens_root_done,
+                };
+                let mut sub_mip = |call: highs_env::HeurCall<'_>| run_heur(&mut sched, call);
+                // A worker's own heuristics: a fresh schedule, the root RENS done.
+                let mk_sub_mip = || -> highs_env::OwnedSubMip<'_> {
+                    let mut st = Sched {
+                        since_nodes: SUB_MIP_BATCH_STRIDE * 64,
+                        last_nodes: 0,
+                        spent: 0,
+                        fail_streak: 0,
+                        rens_root_done: true,
+                    };
+                    Box::new(move |call| run_heur(&mut st, call))
                 };
                 // The debugger continues on the search: the root batch's `IterStart` and
                 // `AfterSelect` have fired above; the search reports from the root's
@@ -13922,7 +14004,10 @@ fn solve_milp_node_search(
                     highs_sep
                         .as_mut()
                         .filter(|_| highs_env::search_sepa_enabled()),
+                    Some(&mk_sub_mip),
                 );
+                (sub_mip_spent, sub_mip_fail_streak, rens_root_done) =
+                    (sched.spent, sched.fail_streak, sched.rens_root_done);
                 if let Some(o) = &highs_outcome {
                     use crate::profile::{incr, incr_by, Ctr};
                     incr(Ctr::HighsMipSearchRuns);
@@ -19560,6 +19645,7 @@ mod tests {
             relaxable_rows: None,
             presolve_infeasible_claim: false,
             batched_search: false,
+            tree_threads: 1,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
@@ -21311,6 +21397,7 @@ mod tests {
             relaxable_rows: None,
             presolve_infeasible_claim: false,
             batched_search: false,
+            tree_threads: 1,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
@@ -26271,6 +26358,7 @@ mod tests {
             relaxable_rows: None,
             presolve_infeasible_claim: false,
             batched_search: false,
+            tree_threads: 1,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         };
@@ -26428,6 +26516,7 @@ pub(crate) mod sparse_milp_diff {
                 relaxable_rows: None,
                 presolve_infeasible_claim: false,
                 batched_search: false,
+                tree_threads: 1,
                 root_cut_prune: true,
                 simplex: SimplexOptions::default(),
             }
@@ -26790,6 +26879,7 @@ pub(crate) mod sparse_milp_diff {
             relaxable_rows: None,
             presolve_infeasible_claim: false,
             batched_search: false,
+            tree_threads: 1,
             root_cut_prune: true,
             // The recorded counts are Devex's pivot path (DSE graduated 2026-12-02).
             simplex: SimplexOptions {
@@ -27124,6 +27214,7 @@ mod lazy_separation {
                 relaxable_rows: None,
                 presolve_infeasible_claim: false,
                 batched_search: false,
+                tree_threads: 1,
                 root_cut_prune: true,
                 simplex: SimplexOptions::default(),
             }
@@ -27511,6 +27602,7 @@ mod node_separation {
                 relaxable_rows: None,
                 presolve_infeasible_claim: false,
                 batched_search: false,
+                tree_threads: 1,
                 root_cut_prune: true,
                 simplex: SimplexOptions::default(),
             }
@@ -27814,6 +27906,7 @@ mod lazy_infeasible_node {
             relaxable_rows: None,
             presolve_infeasible_claim: false,
             batched_search: false,
+            tree_threads: 1,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
@@ -27973,6 +28066,7 @@ mod root_cut_budget_tests {
             relaxable_rows: None,
             presolve_infeasible_claim: false,
             batched_search: false,
+            tree_threads: 1,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
@@ -29496,6 +29590,7 @@ mod tiny_entry_tests {
             relaxable_rows: None,
             presolve_infeasible_claim: false,
             batched_search: false,
+            tree_threads: 1,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
@@ -30776,6 +30871,7 @@ mod hook_stop_2223 {
             relaxable_rows: None,
             presolve_infeasible_claim: false,
             batched_search: false,
+            tree_threads: 1,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
@@ -31217,6 +31313,7 @@ mod relaxable_rows_2223 {
             relaxable_rows: None,
             presolve_infeasible_claim: false,
             batched_search: false,
+            tree_threads: 1,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
         }
