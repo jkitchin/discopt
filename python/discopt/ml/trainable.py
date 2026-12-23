@@ -41,7 +41,7 @@ import numpy as np
 import discopt.modeling as dm
 from discopt.ml.activations import PARAMETERIZED_ACTIVATIONS, check_beta, symbolic
 from discopt.ml.network import Activation, DenseLayer, NetworkDefinition
-from discopt.modeling.core import Model, Variable
+from discopt.modeling.core import Constraint, Model, ObjectiveSense, Variable, VarType
 
 if TYPE_CHECKING:
     from discopt.solvers import NLPResult
@@ -581,6 +581,27 @@ def _as_variable_dict(model: Model, values) -> dict[Variable, np.ndarray]:
     )
 
 
+def _refuse_non_nlp(model: Model) -> None:
+    """Raise if one local NLP solve of ``model`` would ignore part of it."""
+    ignored: list[str] = []
+    for v in model._variables:
+        if v.var_type != VarType.CONTINUOUS and np.any(np.asarray(v.lb) != np.asarray(v.ub)):
+            ignored.append(f"{v.var_type.value} variable {v.name!r}")
+    for c in model._constraints:
+        if not isinstance(c, Constraint):
+            kind = type(c).__name__.strip("_").removesuffix("Constraint")
+            ignored.append(f"{kind} constraint {getattr(c, 'name', None) or ''}".rstrip())
+    lowered = model._lowered_complementarities
+    if any(rel not in lowered for rel in model._complementarities):
+        ignored.append("an unreformulated complementarity")
+    if ignored:
+        shown = ", ".join(ignored[:5]) + (", ..." if len(ignored) > 5 else "")
+        raise NotImplementedError(
+            f"train() is a single local NLP solve and would ignore: {shown}. "
+            "Use Model.solve(), or fix the integer variables first."
+        )
+
+
 def train(
     model: Model,
     *,
@@ -598,6 +619,11 @@ def train(
     **not** route through :meth:`Model.solve`, which would attempt global
     dispatch; the returned result therefore carries **no global optimality
     certificate**. For certified training see the (locked) HM4 track.
+
+    The model must be a plain NLP. A free integer or binary variable, a logical,
+    indicator, disjunctive or SOS constraint, or a complementarity that was not
+    reformulated has no meaning in one local NLP solve, so it raises
+    ``NotImplementedError``; use :meth:`Model.solve` for those.
 
     Parameters
     ----------
@@ -620,10 +646,13 @@ def train(
     Returns
     -------
     NLPResult
-        The local solve result; ``.x`` is the trained point.
+        The local solve result; ``.x`` is the trained point and ``.objective`` is in
+        the model's own sense. Multipliers keep the backend's minimization form.
     """
     from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.warm_start import validate_initial_solution
+
+    _refuse_non_nlp(model)
 
     if backend == "auto":
         from discopt.solvers.nlp_backend import available_backends
@@ -651,7 +680,14 @@ def train(
     if backend == "pounce":
         from discopt.solvers.nlp_pounce import solve_nlp as _solve_pounce
 
-        return _solve_pounce(evaluator, x0, options=options)
-    from discopt.solvers.nlp_ipopt import solve_nlp as _solve_ipopt
+        result = _solve_pounce(evaluator, x0, options=options)
+    else:
+        from discopt.solvers.nlp_ipopt import solve_nlp as _solve_ipopt
 
-    return _solve_ipopt(evaluator, x0, options=options)
+        result = _solve_ipopt(evaluator, x0, options=options)
+    # The evaluator minimizes, so a maximize model comes back negated.
+    objective = model._objective
+    if result.objective is not None and objective is not None:
+        if objective.sense == ObjectiveSense.MAXIMIZE:
+            result.objective = -float(result.objective)
+    return result

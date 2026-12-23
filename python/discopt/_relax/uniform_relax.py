@@ -64,7 +64,6 @@ from discopt._relax.canonical_expr import (
     canonicalize,
     is_affine,
     reconstruct,
-    var_support,
 )
 from discopt._relax.convexity.interval import Interval, mul_scalar_floats
 from discopt._relax.convexity.interval_eval import evaluate_interval
@@ -83,7 +82,14 @@ from discopt._relax.outward_rounding import (
     relaxed_rhs,
 )
 from discopt._rust import PyRowBuffer
-from discopt.modeling.core import Model, ObjectiveSense, UnaryOp
+from discopt.modeling.core import (
+    Expression,
+    IndexExpression,
+    Model,
+    ObjectiveSense,
+    UnaryOp,
+    Variable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1090,6 +1096,46 @@ def _node_support_cols(node: CNode) -> Optional[tuple[int, ...]]:
         else:
             stack.extend(n.children)
     return tuple(sorted(acc))
+
+
+def _reachable_columns(node: CNode, model: Model) -> Optional[frozenset[int]]:
+    """Every original column ``node`` can depend on, those inside ``opaque`` nodes too.
+
+    ``var_support`` leaves an opaque node's variables out. A tangent built over that
+    smaller set silently holds the missing variables at the anchor, so it cuts off
+    points where they differ. ``None`` when an opaque expression has a node whose
+    operands are not known.
+    """
+    from discopt._relax.term_classifier import _compute_var_offset, _structural_children
+
+    acc: set[int] = set()
+    stack = [node]
+    hidden: list[Expression] = []
+    while stack:
+        n = stack.pop()
+        if n.kind == "opaque":
+            hidden.append(n.payload)
+        elif n.kind == "var":
+            acc.add(int(n.payload))
+        else:
+            stack.extend(n.children)
+    seen: set[int] = set()
+    while hidden:
+        e = hidden.pop()
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        var, index = (e.base, e.index) if isinstance(e, IndexExpression) else (e, ...)
+        if isinstance(var, Variable):
+            cols = np.arange(int(var.size)).reshape(var.shape)[index]
+            offset = _compute_var_offset(var, model)
+            acc.update(offset + int(c) for c in np.asarray(cols).ravel())
+            continue
+        children = _structural_children(e)
+        if children is None:
+            return None
+        hidden.extend(children)
+    return frozenset(acc)
 
 
 def _box_subset(lo: np.ndarray, hi: np.ndarray, plo: np.ndarray, phi: np.ndarray) -> bool:
@@ -2221,7 +2267,8 @@ class _Builder:
         """
         if node.kind in ("var", "const"):
             return False
-        if len(var_support(node)) < 2:
+        support = _reachable_columns(node, self.model)
+        if support is None or len(support) < 2:
             return False  # univariate composites are a separate class/stage
         kind = node.kind
         if kind == "sum":
@@ -2315,7 +2362,8 @@ class _Builder:
         from discopt._relax.convexity import Curvature
         from discopt._relax.milp_relaxation import _build_convexity_box
 
-        idxs = sorted(int(j) for j in var_support(node))
+        support = _reachable_columns(node, self.model)
+        idxs = sorted(support or ())
         if len(idxs) < 2 or any(j >= self.n_orig for j in idxs):
             return None
         flat_lb, flat_ub = self._orig_box_arrays(idxs)

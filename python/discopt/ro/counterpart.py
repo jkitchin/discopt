@@ -185,7 +185,52 @@ class RobustCounterpart:
             {u.parameter.name for u in self._uncertainty_sets},
             kind=self.kind,
         )
+        self._bound_affine_policies()
         self._formulated = True
+
+    def _bound_affine_policies(self) -> None:
+        """Bound the coefficients of an affine rule over box and ellipsoidal sets.
+
+        ``y(p) = y0 + Σ Y_j (p_j - p̄_j)`` stays in ``[l, u]`` on the whole set. The set
+        is centred at ``p̄``, so ``y0`` is in ``[l, u]``, and moving ``p_j`` alone by the
+        half-chord ``h_j`` either way gives ``|Y_j| <= (u - l) / (2 h_j)``. The robust
+        rows already imply both; a conic row does not hand them to the search, which
+        runs several times longer on open columns. A polyhedral set need not be centred
+        at ``p̄``, so its rules are left alone.
+        """
+        terms = [
+            (v, *v._affine_policy_term)
+            for v in self._model._variables
+            if getattr(v, "_affine_policy_term", None) is not None
+        ]
+        half_chords: dict[str, np.ndarray] = {}
+        centre: dict[str, np.ndarray] = {}
+        for unc in self._uncertainty_sets:
+            name, value = unc.parameter.name, np.asarray(unc.parameter.value, dtype=np.float64)
+            centre[name] = value
+            if isinstance(unc, BoxUncertaintySet):
+                half = np.minimum(unc.upper - value, value - unc.lower)
+            elif isinstance(unc, EllipsoidalUncertaintySet):
+                eigenvalues, vectors = np.linalg.eigh(unc.Sigma)
+                if eigenvalues.min() <= 1e-9 * eigenvalues.max():
+                    continue  # flat in some direction: no chord to measure
+                half = unc.rho / np.sqrt(np.sum(vectors**2 / eigenvalues, axis=1))
+            else:
+                continue
+            half_chords[name] = np.asarray(half, dtype=np.float64).reshape(value.shape)
+        for _, name, idx, nominal, _ in terms:
+            # A parameter with another set, or moved since the rule was written.
+            if name is not None and (name not in half_chords or centre[name][idx] != nominal):
+                return
+        for var, name, idx, _, (lo, hi) in terms:
+            if name is not None:
+                h = half_chords[name][idx]
+                if not h > 0:
+                    continue  # this entry does not vary
+                hi = (hi - lo) / (2.0 * h) * (1.0 + 1e-9)
+                lo = -hi
+            var.lb = np.maximum(var.lb, lo)
+            var.ub = np.minimum(var.ub, hi)
 
     def _refuse_opaque_uncertain_calls(self) -> None:
         """Refuse an uncertain parameter passed into an opaque ``dm.custom`` call.
