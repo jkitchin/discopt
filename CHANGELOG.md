@@ -39,6 +39,14 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **`argmin_kkt` certified a wrong follower when it was written over whole arrays.** An
+  objective such as `dm.sum(q * y * y)` lost its gradient, so the leader was solved against
+  a point that is not the follower's optimum and reported `optimal`. Convex followers could
+  also be refused as nonconvex. Array objectives are now lowered entry by entry, and array
+  constraints emit one row per entry.
+- **`discopt.bilevel.diff` was wrong for a scalar broadcast against data under a sum, an
+  index or a matrix product.** The derivative of `dm.sum(y*y - data)` over 3 entries came
+  out as `2y` instead of `6y`, which also reached the KKT conditions of a `BilevelProblem`.
 - **`solve_mpec` no longer calls a point of a loose relaxation `local_optimal`.** When only
   a stage at a large `t` converged, its point was reported as a local optimum although the
   pairs were not complementary, sometimes with an objective better than the true optimum.
