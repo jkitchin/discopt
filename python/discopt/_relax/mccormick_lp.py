@@ -678,15 +678,14 @@ def _verified_lp_engines() -> tuple[Optional[str], ...]:
     from discopt.solver import _env_selector, _lp_engine, _lp_engine_falls_back
     from discopt.solvers.lp_milp_highs import _USER_OPTIONS
 
-    if _env_selector("DISCOPT_LP_STD_ENGINE") is None and _lp_engine() == "auto":
-        if _USER_OPTIONS.get() and highs_available():
-            return (None,)  # options scope: ``solve_lp_std`` picks HiGHS, errors reported
-        if _lp_engine_falls_back("DISCOPT_LP_STD_ENGINE"):
-            # #2868 reversed the order: Rust first, HiGHS on ``error``. ex8_5_3 (above)
-            # certified on the Rust-only arm of that decision's MINLPLib run (3.4 s
-            # vs 2.5 s with HiGHS).
-            return ("rust", "highs")
-        return ("rust",)
+    # #2868 made ``auto`` Rust first on the pure LP / MILP seams; this route is not one
+    # of them (it certifies node LPs the in-house certificates declined, #1869 (b)) and
+    # keeps HiGHS first: Rust first certified no bound on ex14_1_7's root LP (NS bound
+    # 5.4e-5 short) where HiGHS certifies 0.
+    if _lp_engine_falls_back("DISCOPT_LP_STD_ENGINE"):
+        if highs_available() and not _USER_OPTIONS.get():
+            return ("highs", "rust")
+        return (None,)
     if _env_selector("DISCOPT_LP_STD_ENGINE") is None and _lp_engine() == "highs":
         return ("highs",)
     return (None,)
@@ -724,14 +723,7 @@ def _verified_free_column_bound(milp, time_limit: Optional[float]):
         if rem is not None and rem <= 0.0:
             return None, None
         out = solve_lp_std(sf, time_limit=rem, engine=eng)
-        # The next engine is tried whenever this one certified no bound, not only on
-        # ``error``: every engine's answer is re-verified by ``solve_lp_std``, so the
-        # order decides only which certificate is found, never its soundness. Measured
-        # (#2868, ex14_1_7 root, ``test_1941_declined_lp_cert``): the Rust simplex
-        # answers ``feasible`` there (its NS safe bound is 5.4e-5 below the
-        # objective) and HiGHS certifies ``optimal`` 0.
-        certified = out.status == "optimal" and out.bound is not None and np.isfinite(out.bound)
-        if certified or k == len(engines) - 1:
+        if out.status != "error" or k == len(engines) - 1:
             break
         BOUND_PROVENANCE["verified_engine_fallback"] += 1
     if out.status != "optimal" or out.bound is None or not np.isfinite(out.bound):

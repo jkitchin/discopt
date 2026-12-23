@@ -1946,8 +1946,11 @@ Baselines (filled by P0.3/P0.4/P0.7; walls carry the load-gate verdict):
 only when the Rust route returns `error` and `highspy` imports; `highs` and `rust` pin one
 engine with no fallback, and `highs_options` under `auto` still take the HiGHS route. It
 moves the pure-LP, pure-MILP and IIS seams and every site that follows them (the
-undercover sub-MIP and its LP reference, the nonconvex pump's projection, the verified
-free-column LP bound, the graph separator's partition MILP). The 2026-11-17 order
+undercover sub-MIP and its LP reference, the nonconvex pump's projection, the graph
+separator's partition MILP). The verified free-column LP bound (#1869 (b)) is unchanged,
+HiGHS first with Rust on `error`: Rust first certified no bound on ex14_1_7's root LP,
+and also retrying when an engine certifies nothing cost prolog's 5-node solve 2.3 -> 3.9 s
+with no bound gained. The 2026-11-17 order
 (HiGHS first, Rust on `error`) is in the next subsection.
 
 **Measured.** MINLPLib, all 1,609 instances at 30 s, 3 workers, `c7084eb`: Rust-only arm

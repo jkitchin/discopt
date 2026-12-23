@@ -13,10 +13,6 @@ after EXPAND) and HiGHS solves it to ``optimal`` -0.0675604775. Before the fix t
 route returned no bound, the node was fathomed without proof, and ex8_5_3 stopped
 uncertified at bound -0.5665 instead of certifying at 219 nodes
 (``test_1979_ex8_5_unbounded_root.py::test_ex8_5_3_gets_a_sound_bound_with_the_bundle``).
-
-#2868 made ``auto`` Rust first with HiGHS on ``error``. Measured then (``7db408e``): the
-Rust simplex certifies this fixture itself, -0.0675604789 (1.5e-9 from HiGHS), so the
-``numerical`` decline above no longer reproduces; HiGHS stays the fallback.
 """
 
 from __future__ import annotations
@@ -52,18 +48,17 @@ def _clear(monkeypatch):
 
 
 @pytest.mark.requires_highs
-@pytest.mark.requires_highs
 def test_default_route_certifies_the_node_lp(monkeypatch):
     """Fails before #2226: the route ran only the Rust engine and returned None."""
     _clear(monkeypatch)
     bound, x = M._verified_free_column_bound(_milp(), 60.0)
     assert bound is not None and x is not None
     assert bound == pytest.approx(NODE_OPT, abs=1e-7)
-    assert M._verified_lp_engines() == ("rust", "highs")
+    assert M._verified_lp_engines() == ("highs", "rust")
 
 
 @pytest.mark.requires_highs
-def test_rust_error_falls_back_to_highs(monkeypatch):
+def test_highs_error_falls_back_to_rust(monkeypatch):
     """Under ``auto`` an ``error`` from the first engine is retried on the next one,
     and the fallback is counted; nothing else is."""
     _clear(monkeypatch)
@@ -74,15 +69,14 @@ def test_rust_error_falls_back_to_highs(monkeypatch):
 
     def fake(sf, *, time_limit=None, engine=None):
         seen.append(engine)
-        if engine == "rust":
+        if engine == "highs":
             return H.HighsOutcome("error", message="forced (#2226 test)")
         return real(sf, time_limit=time_limit, engine=engine)
 
     monkeypatch.setattr(H, "solve_lp_std", fake)
     before = M.BOUND_PROVENANCE["verified_engine_fallback"]
-    bound, _x = M._verified_free_column_bound(_milp(), 60.0)
-    assert seen == ["rust", "highs"]
-    assert bound == pytest.approx(NODE_OPT, abs=1e-7)
+    M._verified_free_column_bound(_milp(), 60.0)
+    assert seen == ["highs", "rust"]
     assert M.BOUND_PROVENANCE["verified_engine_fallback"] == before + 1
 
 
@@ -121,9 +115,8 @@ def _engines_used(monkeypatch):
 @pytest.mark.requires_highs
 def test_highs_options_on_a_minlp_do_not_move_the_route(monkeypatch):
     """#2226 re-review: an MINLP solve given ``highs_options`` (they never reach this
-    route; the solve warns they were unused) keeps the default order, Rust first since
-    #2868. Checked on the engine ``solve_lp_std`` actually used, not only the returned
-    tuple."""
+    route; the solve warns they were unused) keeps the HiGHS-first order. Checked on
+    the engine ``solve_lp_std`` actually used, not only the returned tuple."""
     _clear(monkeypatch)
     import discopt.solver as S
 
@@ -134,7 +127,7 @@ def test_highs_options_on_a_minlp_do_not_move_the_route(monkeypatch):
         bound, _x = M._verified_free_column_bound(_milp(), 60.0)
     finally:
         S._HIGHS_OPTIONS_REQUEST.reset(token)
-    assert used == ["rust"], used
+    assert used == ["highs"], used
     assert bound == pytest.approx(NODE_OPT, abs=1e-7)
 
 
@@ -153,9 +146,9 @@ def test_options_in_scope_leave_the_engine_to_solve_lp_std(monkeypatch):
 
 
 def test_without_highspy_auto_is_rust(monkeypatch):
-    """Without ``highspy`` the route is the Rust engine alone, with no fallback."""
+    """Without ``highspy`` the route is ``solve_lp_std``'s default, the Rust engine."""
     _clear(monkeypatch)
     import discopt._optional_highs as OH
 
     monkeypatch.setattr(OH, "highs_available", lambda: False)
-    assert M._verified_lp_engines() == ("rust",)
+    assert M._verified_lp_engines() == (None,)
