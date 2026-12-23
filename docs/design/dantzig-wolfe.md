@@ -135,7 +135,7 @@ stabilization experiment, the classical test set and the limits of each.
 
 - Routing: at most 128 nodes per oracle, and the model itself (three-index arcs, one block per
   vehicle) is the first thing to run out: reading it takes longer than solving it at 50 or more
-  customers. The largest instance tried, 60 customers and 18 vehicles, took 74 s. Long routes with
+  customers. The largest instance tried, 60 customers and 16 vehicles, took 74 s. Long routes with
   many customers would need bucket graphs.
 - Lot sizing: pricing is cheap when the data are integral at some power of ten up to 10^4.
   Other data fall back to a MILP per product and round. Tight capacities leave a root gap

@@ -28493,3 +28493,86 @@ run (4 repetitions), and cvxnonsep_psig30, a convex model that skips the dive, 4
 with the same files under a different driver script.
 
 Never solved in any arm here: cold17_95, cool12_95, cool14, cool14_95, freezing30_95.
+
+## 211. #2793: the four limits left in section 204.9 (2026-12-22)
+
+4 cores, two or three runs at a time, so wall times are rough; certificates and bounds are the
+result. Nothing here is on the default solve path.
+
+### 211.1 Several kinds of block, and rows added in bulk
+
+With two bin sizes, all 174 to 221 branchings were on "how many units of item i go into kind k";
+the bound stayed at 78.9 where only 80 or 82 is possible. Totals of variables *with a cost* (how
+many blocks of each kind are used) are branched on first now, then Ryan-Foster pairs, then the
+other totals. All 24 two-size models certify, 0.33 s on average; two of them were open after 300
+nodes. Knapsacks under pairs and rank-1 cuts are priced by labelling with completion bounds instead
+of a MILP (3000 random problems against enumeration in Rust, 13,053 values against the MILP
+oracle, no difference). `rank1_cuts=True` certifies the same 24 about three times slower, so it
+stays off there.
+
+The rule of 204.8 now accepts several kinds, and the advisor reads bulk rows. 36 fresh models (two
+or three kinds, assignment, larger bin packing), 10 s, `DISCOPT_DW_AUTO` 0 against 1: certified
+32 -> 35, 0 lost, 0 contradictions, every incumbent passes `verify_point`. Of 718 library models 157
+have a candidate (126 before) and one fires, `neos-3381206-awhea`: 2.2 s to 0.5 s. The rule takes 3.9 s
+over all 718, at most 1.0 s on one.
+
+### 211.2 Routing: the proof, not the pricing, was slow
+
+Hypothesis from 204.9: bucket graphs. The profile of X-n101-k25 cut to 40 customers says otherwise:
+route pricing was 5 s of 45, heuristics 25 s, and the 0.65% gap was worked off by small nodes.
+What was kept:
+
+- *Route enumeration* (Baldacci et al. 2008). 203 to 307 columns can still matter within 0.5% of the
+  root bound, listed in 0.2 s, and one MILP on the Rust engine ends the node. A guess above the bound
+  replaces the incumbent at the root; with the incumbent the heuristics had (13344 against 11978) the
+  list failed.
+- *Rank-1 cuts* by default where the route oracle prices them, 20 rounds at the root: RC101 with 50
+  customers goes from a root bound of 883.3 to 944.0, the optimum.
+- Heuristics that improve nothing run half as often each time, and the cut coefficients of a column
+  set are looked up once.
+
+| instance | before | after |
+|---|---|---|
+| X-n101-k25, 40 customers, 11 vehicles | 11780 / 11704 at 45 s | 11780 proven, 22 s, 1 node |
+| X-n101-k25, 39 customers, 10 vehicles | 12082 / 11827 at 45 s | 11978 proven, 26 s, 1 node |
+| X-n101-k25, 60 customers, 16 vehicles | not tried | 17577 proven, 74 s, 1 node |
+| RC101, 25 customers | 65 nodes | 1 node |
+| C101 / R102 / RC101 / RC102, 50 customers | not tried | 362.4 / 909.0 / 944.0 / 822.5, 16 to 45 s |
+
+The Solomon values are the published optima. Checks: the enumerator against brute force on 400
+random problems with windows, conflicts, required and paired customers and rank-1 cuts; 566 random
+routing models with enumeration on and off, 135 of them also against the default solve, 0
+contradictions, 68 nodes settled below the root. Reading the three-index model (one block per
+vehicle) is now the largest single cost: at 60 customers 37 of 58 s pass before the route starts, in
+the front end every solve goes through (validation, box tightening, and a scan of all-linear rows for
+cones that is a quarter of it under the profiler). So bucket graphs were not built.
+
+The classical set of 204.3 again, 15 s, two repetitions: Dantzig-Wolfe certifies 24 of 24, the default
+solve 18, and the certified optima agree.
+
+### 211.3 Lot sizing: faster nodes, no better root
+
+- *The recursion in Rust* (monotone queue): about twice the nodes per second.
+- *Fixing setups* by Lagrangian probing: one more pass gives the pricing minimum with every setup off
+  and on. 20 x 12, seed 11: 352 nodes in 9.9 s to 110 in 4.8 s; seed 13: a 0.55% gap at 20 s to
+  0.06%. 117 random models against the default solve, 3659 fixings, 0 contradictions.
+
+Together, 10 x 12 (seed 1) goes from a gap of 1.77% at 20 s to 0.15% at 25 s. The default solve still
+certifies it, and the 20 x 12 models, sooner or as soon. Gaps at 25 s, three seeds each, default
+against Dantzig-Wolfe before the fixing: 40 x 16 0.34/0.32/0.50 against 0.42/0.51/0.34, 60 x 20
+0.27/0.23/0.10 against 0.13/0.34/0.20, 80 x 25 0.58/0.10/0.43 against 0.15/0.06/0.07, 100 x 30
+0.44/0.19/0.47 against 0.53/0.08/0.07. Lot sizing therefore stays out of `"auto"`.
+
+Falsified, and removed:
+
+- **Aggregated c-MIR cuts** (`lp::cmir::separate_cmir_csc`, up to six rows, variable bounds
+  substituted) on all rows of the model at the recovered point. HiGHS's root bound after its cuts is
+  above the Dantzig-Wolfe root on 9 of 9 small instances, so something is there to be found. Kill
+  criterion: less than 25% of the root gap closed. Closed: 16% twice at 4 x 8, 1 to 5% at 6 x 8 to
+  20 x 12. In the tree they were mixed: 10 x 12 (seed 1) ended at 0.74% with them, 0.15% without.
+- **Branching on the probed bounds** instead of strong branching on the restricted master: slower or
+  a wider gap on 4 of 6 models.
+- **HiGHS for the sub-MILPs of the heuristics**: the same incumbents within 0.07%.
+
+What is left: for lot sizing, what HiGHS's root finds in the capacity rows; for routing, the
+time to read the model.
