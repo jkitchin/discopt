@@ -341,7 +341,8 @@ fn merged_form(cols: &[usize], coeffs: &[f64]) -> Vec<(usize, f64)> {
 /// `t = cst + sum a_k x_k` by `t <= cst + lam * rhs` (`lam > 0`) or `t >= cst + lam *
 /// rhs` (`lam < 0`); an equality is two such rows and bounds both sides. Sound: every
 /// feasible point satisfies every fixed row. Each bound is widened outward by `1e-9
-/// (1 + |bound|)` for the rounding of `lam * rhs`, and a multiple is accepted only
+/// (1 + |bound|)` for the rounding of `lam * rhs`, plus `|lam|` times the tolerance a
+/// point may miss the row by (#2826, `propagation_tol`), and a multiple is accepted only
 /// when every ratio agrees to `1e-12` relative. Returns how many terms got a range.
 pub fn attach_form_row_ranges(spec: &mut SpatialKernelSpec) -> usize {
     use std::collections::HashMap;
@@ -354,6 +355,7 @@ pub fn attach_form_row_ranges(spec: &mut SpatialKernelSpec) -> usize {
         let (cols, coeffs): (Vec<usize>, Vec<f64>) = m.into_iter().unzip();
         by_cols.entry(cols).or_default().push((coeffs, fr.rhs));
     }
+    let row_tol = crate::bnb::spatial_propagate::propagation_tol();
     let mut n_attached = 0usize;
     for t in &mut spec.blf_terms {
         let forms = [
@@ -386,7 +388,7 @@ pub fn attach_form_row_ranges(spec: &mut SpatialKernelSpec) -> usize {
                 if !bound.is_finite() {
                     continue;
                 }
-                let slack = 1e-9 * (1.0 + bound.abs());
+                let slack = 1e-9 * (1.0 + bound.abs()) + lam.abs() * row_tol * rhs.abs().max(1.0);
                 if lam > 0.0 {
                     hi = hi.min(bound + slack);
                 } else {
@@ -1348,23 +1350,48 @@ pub(crate) fn farkas_robust_margin_enabled() -> bool {
 /// `cstr_nt5_bigm_0006` at `gap_tolerance=1e-6` going from certified in 7.2 s to the
 /// 120 s limit, which is the price of not certifying past points the tolerance
 /// admits. Kept as an opt-out for A/B only (CLAUDE.md section 5). A value it does
-/// not recognize panics ([`parse_farkas_robust_all_nodes`]) instead of picking an arm.
+/// not recognize panics ([`parse_robust_switch`]) instead of picking an arm.
 pub(crate) fn farkas_robust_all_nodes_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| {
         let raw = std::env::var("DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES").unwrap_or_default();
-        parse_farkas_robust_all_nodes(&raw).unwrap_or_else(|e| panic!("{e}"))
+        parse_robust_switch(&raw)
+            .unwrap_or_else(|e| panic!("DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES={e}"))
     })
 }
 
-/// The parse table behind [`farkas_robust_all_nodes_enabled`]; garbage is refused,
-/// not defaulted (as `milp_driver`'s flags do).
-fn parse_farkas_robust_all_nodes(raw: &str) -> Result<bool, String> {
+/// `DISCOPT_KERNEL_PROPAGATION_ROBUST` (#2826) -- whether propagation
+/// (`spatial_propagate`) relaxes every row and term by [`FARKAS_ROBUST_TOL`] before
+/// deducing from it. Default ON; `0`/`false`/`no`/`off` restores the exact deductions.
+/// Read once; a value it does not recognize panics.
+///
+/// It is the propagation half of the tolerance-robust Farkas verdict (#2649,
+/// [`farkas_robust_all_nodes_enabled`]), which cannot help a node propagation has
+/// already emptied. MINLPLib `maxmineig2` holds its optimum 0.3955 only to ~5e-9: a
+/// linear row cut such a point by 4.4e-9 (the deduced bound carried a 1e-9 margin),
+/// later rows propagated from the shaved, crossed box and pushed the crossing past
+/// its emptiness tolerance, and the node was fathomed at the incumbent's value.
+///
+/// Kept as an opt-out for A/B only (CLAUDE.md section 5): ON deduces from a superset of
+/// what OFF does, so it fathoms no box OFF would keep for lack of a proof.
+pub(crate) fn propagation_robust_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_KERNEL_PROPAGATION_ROBUST").unwrap_or_default();
+        parse_robust_switch(&raw)
+            .unwrap_or_else(|e| panic!("DISCOPT_KERNEL_PROPAGATION_ROBUST={e}"))
+    })
+}
+
+/// The parse table behind the tolerance-robust switches ([`farkas_robust_all_nodes_enabled`],
+/// [`propagation_robust_enabled`]), default ON; garbage is refused, not
+/// defaulted (as `milp_driver`'s flags do).
+fn parse_robust_switch(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "0" | "false" | "no" | "off" => Ok(false),
         "" | "1" | "true" | "yes" | "on" => Ok(true),
         other => Err(format!(
-            "DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES={other:?} is not recognized (expected \
+            "{other:?} is not recognized (expected \
              1/true/yes/on or 0/false/no/off). Refusing rather than silently picking an arm."
         )),
     }
@@ -1373,7 +1400,7 @@ fn parse_farkas_robust_all_nodes(raw: &str) -> Result<bool, String> {
 /// `v` moved outward by `tol * max(1, |v|)`, unless it is an open (`|v| >= 1e20`)
 /// sentinel side, which stays as it is. `sign` is `-1` for a lower bound, `+1` for
 /// an upper bound.
-fn pad_bound(v: f64, sign: f64, tol: f64) -> f64 {
+pub(crate) fn pad_bound(v: f64, sign: f64, tol: f64) -> f64 {
     if !v.is_finite() || v.abs() >= LP_SENTINEL {
         v
     } else {
@@ -2024,15 +2051,15 @@ mod tests {
     /// The all-nodes switch refuses a value it does not recognize (a letter `O` for
     /// `0` would otherwise keep it on silently).
     #[test]
-    fn farkas_robust_all_nodes_parse_refuses_garbage() {
+    fn robust_switch_parse_refuses_garbage() {
         for on in ["", "1", "true", "YES", " on "] {
-            assert_eq!(parse_farkas_robust_all_nodes(on), Ok(true), "{on:?}");
+            assert_eq!(parse_robust_switch(on), Ok(true), "{on:?}");
         }
         for off in ["0", "false", "No", "OFF"] {
-            assert_eq!(parse_farkas_robust_all_nodes(off), Ok(false), "{off:?}");
+            assert_eq!(parse_robust_switch(off), Ok(false), "{off:?}");
         }
         for bad in ["O", "2", "maybe"] {
-            assert!(parse_farkas_robust_all_nodes(bad).is_err(), "{bad:?}");
+            assert!(parse_robust_switch(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -2881,9 +2908,10 @@ mod tests {
         spec.fixed_rows.push(row(&[0, 2], &[1.0, -1.0], -7.0)); // other columns
         assert_eq!(attach_form_row_ranges(&mut spec), 1);
         let [(lo, hi), _] = spec.blf_terms[0].form_ranges;
-        // hi = min(0, 2) widened by 1e-9; lo = -3 widened.
-        assert!(hi >= 0.0 && hi <= 1e-8, "hi {hi}");
-        assert!(lo <= -3.0 && lo >= -3.0 - 1e-8, "lo {lo}");
+        // hi = min(0, 2) widened by 1e-9 plus the row tolerance (#2826); lo = -3 widened.
+        let tol = 1e-8 + crate::bnb::spatial_propagate::propagation_tol();
+        assert!(hi >= 0.0 && hi <= tol, "hi {hi}");
+        assert!(lo <= -3.0 && lo >= -3.0 - 3.0 * tol, "lo {lo}");
         assert!(spec.blf_terms[0].clip_by_aux);
     }
 

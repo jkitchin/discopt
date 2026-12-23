@@ -26696,7 +26696,9 @@ collapse onto 3 distinct cuts (615 pool duplicates) and ours onto 56. Over the r
 pool keeps about 2,500 distinct cuts (tableau 2,644 added, 11,064 duplicates), HiGHS's
 30 to 200. Tableau cuts are read off the optimal basis of a highly degenerate LP, and the
 two simplex codes end on different optimal bases, so the separators (replay-verified
-against HiGHS on the same LP state) see different rows. Entry experiment on the cost
+against HiGHS on the same LP state) see different rows. (Retracted 2026-12-23, #2814: the
+bases differ, but that is not the cause. The replay fed the separator HiGHS's own
+edge weights; the engine gave it none. Section 213.) Entry experiment on the cost
 side: stopping our root at 12 rounds (bound 9) gives 753 root probes at 33.5 iterations,
 85 iterations per node evaluation, certified in 19.2 s at 242 nodes (one run, load
 about 2); 24 rounds does not help (the second root pass after root RENS climbs back to
@@ -28220,6 +28222,7 @@ baseline, so its walls are not compared. The other 18 instances were not run aga
 - edgecross10-050 (0/4, one-core HiGHS 4/4 at about 27 s). Not explained by pivots: the
   replayed LPs take 1.09 times HiGHS's count. The next comparison is the root bound after cuts
   and the bound by node, component by component.
+  Done in section 213 (#2814): the tableau separator ranked its rows without the simplex's weights.
 - tls5 and graphpart_3pm-0344-0344: neither engine certifies them on one core in 30 s.
 - An earlier version of this section said the edgecross tree "needs more" pivots than HiGHS's,
   from whole-search rates. That is retracted for the LPs themselves: see the replay.
@@ -28715,12 +28718,297 @@ than running default longer. **Falsified for option choice at 30 s per attempt**
 Longer attempts, and agents that reformulate or supply starting points, were not tested. Method,
 limitations and what would justify a retry: `agent-config-headroom-2026-12-22.md`.
 
-## 213. #2847: what SCIP has on sfacloc2_4_95 and crudeoil_pooling_ct2 (2026-12-23)
+## 213. #2814: the tableau separator ranked its rows without the simplex's weights (2026-12-23)
+
+206.6 left edgecross10-050 open (Rust 0/4, one-core HiGHS 4/4) with the pivots excluded.
+The component is found and fixed.
+
+### 213.1 The comparison
+
+Same captured MILP in both engines, HiGHS 1.16.1 from source with a trace, one pinned core, 4
+orderings.
+
+- **Root bound after cuts: not the deficit.** On edgecross10-040 Rust's is the higher, 76 at
+  round 18 against 63, for 76 cut rows against 32.
+- **Bound by node: about the same trees.** 233-547 nodes against 222-251 on edgecross10-040.
+- **Cuts by family: the tableau separator.** Per root round HiGHS finds 0-2 new tableau cuts,
+  Rust 14-114. At one node HiGHS separates for a few rounds and Rust for up to 28, on LPs of
+  100-190 cut rows against 30-70. LP iterations spent in separation: 305-653 against
+  8,300-10,100 on edgecross10-040, 5,400 against 15,800 on edgecross10-050.
+
+### 213.2 The cause
+
+`HighsTableauSeparator` may try about `200 + 0.1 min(rows, integers)` rows of the basis inverse
+per round: 263 on edgecross10-040, where 1,422 basic variables are fractional. HiGHS then takes
+the rows with the largest `f (1 - f) / w`, `w` the dual simplex's steepest-edge weight, which is
+the squared norm of that row: the sparse, strong ones. Our port has that ranking, but the
+adapter between it and our LP returned no weights, so it ranked by fractionality alone. On a
+half-integral LP that ties everywhere and the tie-break is a hash: a random sample. The replay
+tests feed the separator HiGHS's own inputs, so they could not see it.
+
+**Swapped the other way.** Taking the weights from HiGHS gives it our root: cut rows 32 to 69,
+30 to 65 and 36 to 71 on three orderings, bound at round 18 from 63 to 76, separation iterations
+653 to 4,999, 326 to 979 and 940 to 3,381.
+
+### 213.3 The change
+
+`DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS`, default ON, `=0` opts out: the adapter passes the weights
+the last LP ended on. A basis without a full set of weights is ranked as before. Which rows are
+tried decides which valid cuts are found, never whether one is valid.
+
+`Model.solve(time_limit=30)`, 20 instances of the #2795 and edgecross classes, 4 orderings, one
+pinned core per solve, arms interleaved, `scip_parity_panel.py run --pin --permute --reps 4`:
+
+| | certified | wall / HiGHS, both certified (16) |
+|---|---|---|
+| HiGHS 1.16.1 | 64/80 | |
+| Rust, flag off | 70/80 | 0.845 |
+| Rust, flag on | **74/80** | **0.745** |
+
+| wall geomean, s | HiGHS | off | on | on / HiGHS |
+|---|---|---|---|---|
+| edgecross10-040 | 5.6 | 9.6 | 5.7 | 1.02 |
+| edgecross10-050 | 22.7 (4/4) | 29.4 (1/4) | 19.0 (**4/4**) | 0.84 |
+| edgecross20-040 | 23.5 | 23.2 | 14.4 | 0.61 |
+
+0 wrong in 206 checks against `minlplib.solu`. No instance has fewer certificates with the flag
+on; the other gain is graphpart_3pm-0344-0344, 1/4 to 2/4. Wall on over off is 0.91 (20
+instances); the slowest against off are chimera_mis-02 (11.7 to 14.3 s), graphpart_2pm-0077
+(2.5 to 2.8) and graphpart_clique-30 (12.4 to 13.8).
+
+**Not kept: the LP iteration count.** HiGHS also raises the rows it may try over a whole solve
+by a tenth of `total_lp_iterations - heuristic_lp_iterations`; our adapter returns 0. With the
+real count as well, over 8 orderings at 60 s, graphpart_3pm-0344-0344 takes 37.1 s against
+28.7 and graphpart_3pm-0334-0334 10.4 against 8.7. It stays 0, with a comment.
+
+### 213.4 Section 5 panels
+
+- **MIPLIB-38**, 3 orderings, 20 s, and 7 orderings on the 5 rows open in some solve (the #2350
+  rule), `d2_flag_panel.py`: 0 problems in 228 checks of the base run, certified 102 = 102
+  (99 = 99 without the coin-flip rows), 0 dual losses, no incumbent lost, median primal gap
+  0.014 = 0.014, nodes on the 33 always-certified rows 14,347 -> 13,595. The weights ranked 1,406
+  rounds ON and 0 OFF. Bar 2b (15 % fewer nodes or 2 more solved) does not pass: neutral here.
+  Two open rows to watch: `neos-2624317-amur` is certified once in each arm, on different
+  orderings, and `neos-911970` reaches fewer nodes in 20 s with the flag (1,845 against 5,552 on
+  one ordering) with a final bound that is lower on 4 of 7 orderings, higher on 2.
+- **Not run:** the M panel. Its files come from the HiGHS repository and were not available.
+- **In-repo corpus** (74 `.nl`, 20 s, Rust engine): 0 problems, 138 incumbent checks, certified
+  58 = 58, none gained or lost.
+
+The panels ran before `main` at `d6125d8` (symmetry selection of section 210, #2720) was merged. On
+the merged tree, 6 instances, 4 orderings, 30 s: certified 15/24 off, 21/24 on (HiGHS 15/24), 0
+wrong; edgecross10-050 4/4 (1/4 off), edgecross10-040 0.91 times HiGHS's wall. The host was slower
+for all three arms than in 213.3.
+
+Graduated: cert-clean, not harmful, and a faithful port of what HiGHS does by default.
+
+## 214. #2827: two primal heuristics stop on what they have achieved (2026-12-23)
+
+**Problem.** With eight optional primal switches off, 29 MINLPLib instances solved in 28% less
+time with the same node count. Off is not the fix: `batch0812_nc` then runs out of its 30 s.
+
+**Attribution** (`main` at `916af8f`, 30 s, the solve's own heuristic ledger). The issue's nine
+rows reproduce, node counts included. Two of the eight switches account for the time:
+
+- **`continuous_multistart`.** On `demo7` all 64 starts end at one optimum, 1.9 s of 3.3 s;
+  `launch` is the same. The native seed's stall rule (132.2) waits at least 2 s, longer than
+  these trees take, and the Python tree's call had no stall rule.
+- **The in-tree NLP hook** (`DISCOPT_NATIVE_NLP_PRIMAL`). On `genpooling_lee1` all 7 calls ran
+  into the 1 s cap without a point: 7.1 s of 23.6 s. Its schedule did not look at results.
+
+### 214.1 The multistart: a Bayesian stopping rule
+
+`DISCOPT_MULTISTART_EXHAUSTED_STOP`. Boender and Rinnooy Kan (1987, `boender1987bayesian`): with
+`w` distinct local minima seen in `n` local solves, the expected total is `w (n-1) / (n-w-2)`;
+stop once that is at most `w + 0.5`. `w` is taken as at least 2: only a model not proven convex
+is multistarted, so one value seen is not evidence of one minimum. Two minima take 16 solves,
+three take 29.
+
+**Entry experiment.** Every start traced, with the stall rule off, on the 384 continuous MINLPLib
+instances of 2 to 200 columns not listed as convex; 320 reach the multistart. Each rule replayed
+as a prefix cut on top of the shipped stall rule, 432 s of multistart in all. "Worse" counts
+instances whose best value is worse by more than 1e-5 relative.
+
+| rule | saved | worse |
+|---|---|---|
+| Boender and Rinnooy Kan, `w >= 2` (ships) | 63 s | 1 (hybriddynamic_varcc) |
+| the same, `w >= 1` | 95 s | 2 (also st_e04) |
+| `w >= 1`, stop at `w + 1` | 133 s | 8 |
+| 5 returns to the best value | 144 s | 8 |
+| 8 returns to the best value | 106 s | 4 |
+| no optimum seen only once, at least 8 solves | 117 s | 3 |
+
+**`w >= 1` was built first and rejected.** It stops after 7 starts at one value. On Haverly 2 the
+first 7 end at 400 and the 8th at 600: the default solve no longer closed at the root (3 nodes,
+`test_1944_rlt_native_kernel`), and with the RLT rows and kernel presolve off it took 99 nodes
+instead of 39. The cost of `w >= 2` is that a model with 16 starts (8 columns or fewer in the
+native seed) runs them all, hs62 and house among them.
+
+### 214.2 The hook: a contingent on fruitless time
+
+`DISCOPT_NATIVE_HOOK_YIELD`. The hook adds up the wall of its calls since the last one that
+improved the incumbent and declines a call while that exceeds 1.5 s + 0.1 x (tree wall). An
+improvement clears it. Probe: `tree/primal_hook_declined`. Off under `deterministic`.
+
+A first version allowed 0.5 s, so one capped failure stopped the hook. **Rejected:** it cost
+`sfacloc1_3_80` the success that followed (8.842 -> 9.132, 3 of 3 runs). On the 13 instances of a
+92-instance integer sample where that version declined a call, plus `batch0812_nc` (30 s, 3 reps,
+3 at a time), what ships against OFF: no certificate lost; genpooling_lee1 24.6 -> 19.6 s and
+waternd1 13.9 -> 12.4 s at equal nodes; genpooling_lee2 certified 2/3 -> 3/3. A share of 0.25
+in place of 0.1 was no better.
+
+### 214.3 Panel of both
+
+`flag_onoff_corpus_panel.py --flag DISCOPT_MULTISTART_EXHAUSTED_STOP,DISCOPT_NATIVE_HOOK_YIELD`,
+30 s, 3 jobs on 4 cores, 238 instances: the in-repo corpus, the integer sample (nonconvex, at
+most 300 columns, seed 2827) and the continuous instances where `w >= 1` saves 0.2 s or loses a
+point.
+
+The 96 continuous instances were re-run after `w >= 2`; the multistart does not run on the
+other 142.
+
+- **0 problems**, 467 incumbent checks. Certified **150 -> 152**, none lost.
+- Certified in both arms (150): 758.8 -> 714.2 s, geomean of (t + 1 s) 0.95 (sd of the log ratio
+  0.12). 0.90 on the 68 continuous extras, 1.00 on the other 82. Node counts equal on 143.
+- The issue's nine rows: 58.0 -> 48.5 s, node counts equal. hs62, house and pooling_adhya3tp do
+  not move. `batch0812_nc`, `parallel` and `gasprod_sarawak01` keep their node counts and stay
+  certified.
+
+**Costs.** `sfacloc1_3_80`, uncertified in either arm, ends at 9.006 instead of 8.842 in 2 of 3
+runs and in the panel.
+
+## 215. #2826: propagation discarded the optimum of maxmineig2; the pseudocost tie in spatial branching (2026-12-23)
+
+**Reported.** `maxmineig2` (optimum 0.3955068972) with the optional primal heuristics off, 30 s:
+1 of 24 runs returned `optimal` at 0.5900715, bound 0.5900657247577515, 73 nodes.
+
+**Reproduced without a clock.** The captured kernel call of such a solve was replayed with one
+node LP forced undecided, which is what an expired soft deadline does to it (the tree then runs on
+under its bound extension). Of the interruption points 1 to 60, 4 give a false `optimal`: 22, 26,
+44 and 58. Point 26 is the reported solve digit for digit. Sweeping the real deadline over the
+tree gives 8 false results in 126 replays, 4 of them that one.
+
+**Where the optimum is lost.** A point of value 0.39552 that holds every row and product to
+5.5e-9 was followed through the tree. In all 4 it is in the node's box, propagation calls the box
+empty (node 64 for point 26), and the node is closed at the incumbent. The deadline only picks the
+path.
+
+**Cause.** `maxmineig2` is infeasible in exact arithmetic and the solver accepts points to about
+1e-8, but propagation deduced from the exact rows. A learned dual-proof row (#2142) aggregates rows
+at their exact right-hand sides and cut the point by 1.09e-8; the next deductions started from a
+box without the point and carried the crossing to 8.8e-8 and on past the 1e-7 emptiness test. The
+1e-9 margin on each deduced bound cannot prevent that. With the learned rows off, or with every
+other deduction tolerant, the box survives. The model's own rows can do it alone: of 110 random
+sub-boxes with edges down to 1e-12 from the point, 5 were called empty that way, the first cut being
+4.4e-9 by one linear row. This is the case #2649 and section 190 fixed for the node LP's Farkas
+verdict; propagation runs before the LP, so that rule never saw these nodes.
+
+**Change: `DISCOPT_KERNEL_PROPAGATION_ROBUST`** (Rust, default ON). Every row and term is relaxed by
+`FARKAS_ROBUST_TOL` (1e-8, relative) before a bound is deduced from it: fixed rows, forward and
+reverse steps of each term, form row ranges (#2472), and the rows a dual proof aggregates. A point
+that holds each of them to that tolerance then stays in the box through any number of steps. The
+objective cutoff is a requirement, not a row of the model, and stays exact.
+
+- Interruption points 1 to 60: 0 false, the point kept in 1,901 of 1,901 boxes that held it.
+  Deadline sweep: 0 false in 134.
+- Random specs of rows, products, squares, powers, roots and absolute values with a point feasible
+  to 0.9 of the tolerance: kept in 3,000 of 3,000; exact deductions lose it in 2,997.
+- Sub-boxes near the point: 0 false in 471 node solves.
+
+**Falsified on the way.** The deadline exits themselves keep the open node's bound; the exact box
+proof (#2773) is not involved (the replays run without it); the widened Farkas re-solve returns
+undecided, not empty, when it is interrupted.
+
+**The pseudocost tie.** With the change, `kall_congruentcircles_c51` no longer certified (bound 0.37
+of 1.073) and its smoke test failed. That is not the looser boxes: with the root box widened by up
+to 1e-6 at random, c51 certified in 9 of 30 trials with the change off and 8 of 30 with it on
+(20,000 nodes). The stall is in #1970's score. Violation and pseudocost are each divided by their
+maximum and added at weight 1, so the column with the best pseudocost ties the most violated one. A
+column split once without gain has pseudocost 0 on that side, and one 1e-3 wide that once gained
+has a huge gain per unit of width, so the tree split slivers while the violated circle kept a width
+of 1. Any weight below 1 lets the violation decide that tie.
+`DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` is now 0.9: 30 of 30 trials certify in either arm, in 345 to
+1,111 nodes (0.8 and 0.5 also 30 of 30).
+
+**0.5 was tried first and rejected.** CI's fast lane caught it: `prob09`'s unseeded kernel (#1522's
+test: no NLP seed, no primal hook) must find a McCormick-tight point at the optimum by itself in
+4,000 nodes. With the root box widened by about 1e-5 or less at random, tolerant propagation on:
+
+| weight | closes | nodes |
+|---|---|---|
+| 0.1 | 8 of 8 | 827 to 831 |
+| 0.5 | 0 of 9 | |
+| 0.9 | 8 of 8 | 827 |
+| 1 | 2 of 9 | 1,691 |
+
+(at weight 1 with the exact deductions 6 of 9, 1,691 to 2,660 nodes. The default solve is not
+affected: 1 node at every weight.) 0.5 also made the #1619 unit test and the opt-out arms of the
+#2472 tests need edits; at 0.9 all of them pass as they were. One arm of the #1656 test, which counts
+priced LP points on a pinned tree, certifies the same pair at 0.9 without pricing one, so it keeps
+weight 1.
+
+**Panel** (265 instances: 170 drawn at random from MINLPLib's nonconvex instances with a known primal
+bound, at most 150 variables and 300 rows, the circle models and the kernel instances above, and the
+in-repo corpus; 188 take the native kernel; default options, 20 s, 3 workers, arms interleaved). Two
+runs, each with its own base:
+
+| | base | robust, weight 1 | robust, weight 0.5 | base, rerun | robust, weight 0.9 (ships) |
+|---|---|---|---|---|---|
+| bound past the reference | 0 | 0 | 0 | 0 | 0 |
+| certified at a wrong value | 0 | 0 | 0 | 0 | 0 |
+| certified | 198 | 195 | 198 | 199 | 201 |
+| total wall | 1960 s | 1997 s | 1963 s | 2038 s | 2035 s |
+
+Base is `=0` at weight 1. 1,325 solves, 1,285 bounds compared with `minlplib.solu`. Shipped against its
+base: gained `kall_circles_c6a`, `kall_congruentcircles_c61`, `kall_diffcircles_7` and
+`cvxnonsep_nsig30` (at the 20 s limit in both arms, so not a gain to count on); lost `chenery` (5.4 s)
+and `kall_diffcircles_6` (11.2 s), which stay lost at 30 s and at every weight tried below 1. Wall
+ratio on the 197 both certify 1.001; node ratio 0.965 on the 57 of them whose tree changed.
+
+**Tests.** `test_2826_propagation_robust.py` replays two boxes that hold the point (fixture
+`maxmineig2_propagation_box.npz`, 5.7 kB): one from which the tree learns the row and, with `=0`,
+certifies 0.40576 in 17 nodes, and one that the model's own rows empty. Rust tests cover the row, the
+reverse product step and the random specs.
+
+## 216. #2853: a restart on substitutions the model already held never ended (2026-12-23)
+
+**Symptom.** The Rust MILP engine stopped certifying MIPLIB's fiber (1.7 s -> open at 20 s) at
+`f388c80a0`, which made the HiGHS search refuse points at or above `objective_cutoff`.
+
+**The issue's hypothesis is falsified.** It guessed that RENS / sub-MIP callers retry after a
+refused point. Their counts grow only because the search around them is repeated: the solve makes
+45 *root restarts*, nested one inside the other, all but the first few fixing 0 columns. With
+`DISCOPT_HIGHS_RESTART_CLIQUE_SUBST=0`, or with restarts off, fiber certifies in 62 nodes, 1.5 s.
+
+**Cause.** The restart trigger counts the clique table's substituted columns as inactive, and the
+restart hands them to the next model as equations for presolve to eliminate. On fiber the
+restarted model's reduced search answers `Infeasible` under the carried cutoff. That verdict is
+re-decided on the model as it was before presolve, which still has the columns, and now the
+equations. The table finds the same 48 substitutions there, they are 2.5 % of the integer columns
+again, and the root restarts again. HiGHS always searches the presolved model, so its count never
+sees a column twice. Before `f388c80a0` the chain was hidden: a restarted search found the
+incumbent again and closed the gap.
+
+**Fix.** `inactive_integer_pct` leaves out a column whose substitution the searched model's own
+rows imply (`PairEquations`, a parity union-find over the two-column equations, so a different
+choice of representative is still recognized), and `clique_subst_rows` does not hand it over
+again. The cutoff refusal is unchanged.
+
+**Panel.** MIPLIB-38, Rust engine, 20 s, 3 rounds, base `3d53d69f` against the fix, interleaved,
+3 at a time on 4 cores:
+
+- 0 incorrect in 228 solves. Certified **97 -> 101** of 114: fiber 0/3 -> 3/3 (41 -> 2 root
+  restarts, 2.2 s, 55 nodes) and mik-250-20-75-5 1/3 -> 2/3, which finishes at 19.5 s and where
+  no substitution occurs, so that one is timing.
+- Node counts are identical on every solve both arms certify (97); wall geomean of (t + 1 s) 0.99
+  (sd of the log ratio 0.03). Substitutions reach a restart only on fiber and supportcase16.
+
+## 217. #2847: what SCIP has on sfacloc2_4_95 and crudeoil_pooling_ct2 (2026-12-23)
 
 Both were solved by SCIP 10.0 in 30 s and by no discopt configuration (section 212). Commit `630f6b5`
 plus this change, 4-core container, up to three solves at a time.
 
-### 213.1 Which SCIP component does it
+### 217.1 Which SCIP component does it
 
 One SCIP component off at a time, 40 s, one thread:
 
@@ -28747,7 +29035,7 @@ One SCIP component off at a time, 40 s, one thread:
 - **crudeoil_pooling_ct2: no single component.** Switching off any one of six loses it (RLT, Gomory,
   OBBT, propagation, symmetry, the branching rule).
 
-### 213.2 What was built
+### 217.2 What was built
 
 Independent implementations of two ideas from SCIP's rule (Achterberg, Koch & Martin 2005), in
 `bnb/spatial_tree.rs`; both change the search order only.
@@ -28772,7 +29060,7 @@ Falsified on the way:
 Weight (0.3) was chosen on sfacloc2_4_95 and the gate (1%, against 5%) on 14 instances of those
 panels, so the panel below is not an independent sample.
 
-### 213.3 Panel and the two instances
+### 217.3 Panel and the two instances
 
 All 105 MINLPLib instances where the rule fired, both flags ON against OFF, 30 s, interleaved, two
 repetitions, three jobs. Criterion fixed before the run: no certificate lost in both repetitions, and
@@ -28795,7 +29083,7 @@ Both graduated default ON. The two instances at 120 s, OFF -> ON:
 sfacloc2_4_95 sits at the edge of the 30 s limit: with three jobs running it stopped at 30 s in every
 panel (bound 11.4 to 13.9).
 
-### 213.4 What is left on crudeoil_pooling_ct2
+### 217.4 What is left on crudeoil_pooling_ct2
 
 Tracked in #2858.
 

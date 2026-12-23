@@ -31,6 +31,14 @@
 //! tolerance. Skipping any step is always sound (the box just stays looser), so all
 //! guarded cases degrade gracefully.
 //!
+//! #2826: "valid" means valid for every point the solver ACCEPTS as feasible, not only
+//! for points that satisfy each row exactly. Every row and every term relation is
+//! therefore relaxed by `FARKAS_ROBUST_TOL` BEFORE anything is deduced from it (see
+//! [`propagation_robust_enabled`]), so a point that holds each of them to that
+//! tolerance stays in the box through any number of steps. A margin on the
+//! deduced bound cannot give that: once the box has shaved such a point, the next
+//! deduction starts from a box that does not hold it, and the miss compounds.
+//!
 //! #1537 D: the `EPS * (1 + |cap|)` margin alone is NOT an enclosure. It is relative
 //! to the *result*, while the rounding error of an activity sum is relative to the
 //! largest *term*: a row whose ~1e14-magnitude products cancel to a ~3e9 bound lost
@@ -39,7 +47,10 @@
 //! so the margin is extra slack rather than the only guard.
 
 use crate::bnb::mccormick_patch::{clip_form_interval, NO_FORM_RANGE};
-use crate::bnb::spatial_kernel::{BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec};
+use crate::bnb::spatial_kernel::{
+    pad_bound, propagation_robust_enabled, BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec,
+    FARKAS_ROBUST_TOL,
+};
 use crate::presolve::directed::{
     add_down, add_up, div_down, div_up, mul_down, mul_up, powi_down, powi_up, root_down, root_up,
     sqrt_down, sqrt_up, sub_down, sub_up,
@@ -49,6 +60,16 @@ use crate::presolve::directed::{
 const INFEAS_TOL: f64 = 1e-7;
 /// Change-detection / outward-relaxation epsilon (relative).
 const EPS: f64 = 1e-9;
+
+/// The relative relaxation of every row and term: [`FARKAS_ROBUST_TOL`], or 0 with the
+/// rule off.
+pub(crate) fn propagation_tol() -> f64 {
+    if propagation_robust_enabled() {
+        FARKAS_ROBUST_TOL
+    } else {
+        0.0
+    }
+}
 
 #[inline]
 fn rel(v: f64) -> f64 {
@@ -266,6 +287,7 @@ fn propagate_product(
     b_const: f64,
     w: usize,
     ranges: [(f64, f64); 2],
+    tol: f64,
     lo: &mut [f64],
     hi: &mut [f64],
 ) -> Option<bool> {
@@ -286,19 +308,30 @@ fn propagate_product(
             }
         }
         if plo <= phi {
-            changed |= raise_lo(lo, w, plo);
-            changed |= cap_hi(hi, w, phi);
+            changed |= raise_lo(lo, w, pad_bound(plo, -1.0, tol));
+            changed |= cap_hi(hi, w, pad_bound(phi, 1.0, tol));
         }
     }
     if lo[w] > hi[w] + INFEAS_TOL * rel(hi[w]) {
         return None;
     }
-    // Reverse onto A from w / [B].
-    if let Some((qlo, qhi)) = reverse_div(lo[w], hi[w], b_lo, b_hi) {
+    // Reverse onto A from w / [B]. The product A·B is `w` to `tol` (#2826), and the
+    // relaxation comes before the division: a small divisor scales it with `w`.
+    if let Some((qlo, qhi)) = reverse_div(
+        pad_bound(lo[w], -1.0, tol),
+        pad_bound(hi[w], 1.0, tol),
+        b_lo,
+        b_hi,
+    ) {
         changed |= tighten_form_to(a_cols, a_coeffs, a_const, qlo, qhi, lo, hi)?;
     }
     // Reverse onto B from w / [A].
-    if let Some((qlo, qhi)) = reverse_div(lo[w], hi[w], a_lo, a_hi) {
+    if let Some((qlo, qhi)) = reverse_div(
+        pad_bound(lo[w], -1.0, tol),
+        pad_bound(hi[w], 1.0, tol),
+        a_lo,
+        a_hi,
+    ) {
         changed |= tighten_form_to(b_cols, b_coeffs, b_const, qlo, qhi, lo, hi)?;
     }
     Some(changed)
@@ -308,12 +341,14 @@ fn propagate_product(
 /// range onto `w`, then push `|t| <= sqrt(w_hi)` (and, for a sign-definite `t`, the
 /// lower root) back onto the form's columns. Shared by [`EnvTerm::AffineSquare`]
 /// (one column) and a square [`BlfTerm`] (several). `None` = infeasible box.
+#[allow(clippy::too_many_arguments)]
 fn propagate_square(
     cols: &[usize],
     coeffs: &[f64],
     cst: f64,
     w: usize,
     (range, exact_roots): ((f64, f64), bool),
+    tol: f64,
     lo: &mut [f64],
     hi: &mut [f64],
 ) -> Option<bool> {
@@ -329,8 +364,8 @@ fn propagate_square(
     } else {
         (0.0, mul_up(t_lo, t_lo).max(mul_up(t_hi, t_hi)))
     };
-    changed |= raise_lo(lo, w, flo);
-    changed |= cap_hi(hi, w, fhi);
+    changed |= raise_lo(lo, w, pad_bound(flo, -1.0, tol));
+    changed |= cap_hi(hi, w, pad_bound(fhi, 1.0, tol));
     if hi[w] < -INFEAS_TOL {
         return None;
     }
@@ -338,9 +373,9 @@ fn propagate_square(
         return None;
     }
     // Reverse: |t| <= sqrt(w_hi); sign-definite t also gets the lower root.
-    let r = sqrt_up(hi[w].max(0.0));
+    let r = sqrt_up(pad_bound(hi[w], 1.0, tol).max(0.0));
     let (mut nlo, mut nhi) = (-r, r);
-    let rl = sqrt_down(lo[w].max(0.0));
+    let rl = sqrt_down(pad_bound(lo[w], -1.0, tol).max(0.0));
     if t_lo >= 0.0 {
         nlo = nlo.max(rl);
     } else if t_hi <= 0.0 {
@@ -359,7 +394,7 @@ fn propagate_square(
 }
 
 /// One fixed-width term: forward + guarded reverse. `None` = infeasible.
-fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<bool> {
+fn propagate_env_term(t: &EnvTerm, tol: f64, lo: &mut [f64], hi: &mut [f64]) -> Option<bool> {
     let mut changed = false;
     match *t {
         EnvTerm::Bilinear { i, j, w } => {
@@ -372,6 +407,7 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
                 0.0,
                 w,
                 [NO_FORM_RANGE; 2],
+                tol,
                 lo,
                 hi,
             )?;
@@ -391,36 +427,38 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
                     // hi[i] <= 0 and even p: nonincreasing.
                     (powi_down(hi[i], pu), powi_up(lo[i], pu))
                 };
-                changed |= raise_lo(lo, s, flo);
-                changed |= cap_hi(hi, s, fhi);
+                changed |= raise_lo(lo, s, pad_bound(flo, -1.0, tol));
+                changed |= cap_hi(hi, s, pad_bound(fhi, 1.0, tol));
                 if lo[s] > hi[s] + INFEAS_TOL * rel(hi[s]) {
                     return None;
                 }
                 // Reverse: x = s^(1/p), monotone per regime. Verified directed
                 // roots (`root_down`/`root_up`, #1504) replace a bare `powf(1/p)`.
+                let (s_lo, s_hi) = (pad_bound(lo[s], -1.0, tol), pad_bound(hi[s], 1.0, tol));
                 if p % 2 == 1 {
-                    changed |= raise_lo(lo, i, root_down(lo[s], pu));
-                    changed |= cap_hi(hi, i, root_up(hi[s], pu));
+                    changed |= raise_lo(lo, i, root_down(s_lo, pu));
+                    changed |= cap_hi(hi, i, root_up(s_hi, pu));
                 } else if lo[i] >= 0.0 {
-                    let s_lo = lo[s].max(0.0);
+                    let s_lo = s_lo.max(0.0);
                     if hi[s] < -INFEAS_TOL {
                         return None;
                     }
                     changed |= raise_lo(lo, i, root_down(s_lo, pu));
-                    changed |= cap_hi(hi, i, root_up(hi[s].max(0.0), pu));
+                    changed |= cap_hi(hi, i, root_up(s_hi.max(0.0), pu));
                 } else {
                     // hi[i] <= 0, even p: x in [-s_hi^(1/p), -s_lo^(1/p)].
-                    let s_lo = lo[s].max(0.0);
+                    let s_lo = s_lo.max(0.0);
                     if hi[s] < -INFEAS_TOL {
                         return None;
                     }
-                    changed |= raise_lo(lo, i, -root_up(hi[s].max(0.0), pu));
+                    changed |= raise_lo(lo, i, -root_up(s_hi.max(0.0), pu));
                     changed |= cap_hi(hi, i, -root_down(s_lo, pu));
                 }
             }
         }
         EnvTerm::AffineSquare { j, w, coeff, cst } => {
-            changed |= propagate_square(&[j], &[coeff], cst, w, (NO_FORM_RANGE, false), lo, hi)?;
+            changed |=
+                propagate_square(&[j], &[coeff], cst, w, (NO_FORM_RANGE, false), tol, lo, hi)?;
         }
         EnvTerm::Sqrt { x, w, coeff, cst } => {
             // arg = coeff*x + cst >= 0; w = sqrt(arg) >= 0.
@@ -430,14 +468,14 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
             }
             let alo = arg_lo.max(0.0);
             let ahi = arg_hi.max(0.0);
-            changed |= raise_lo(lo, w, sqrt_down(alo));
-            changed |= cap_hi(hi, w, sqrt_up(ahi));
+            changed |= raise_lo(lo, w, pad_bound(sqrt_down(alo), -1.0, tol));
+            changed |= cap_hi(hi, w, pad_bound(sqrt_up(ahi), 1.0, tol));
             if lo[w] > hi[w] + INFEAS_TOL * rel(hi[w]) {
                 return None;
             }
             // Reverse: arg ∈ [w_lo^2, w_hi^2] (w >= 0, monotone) and arg >= 0.
-            let wl = lo[w].max(0.0);
-            let wh = hi[w].max(0.0);
+            let wl = pad_bound(lo[w], -1.0, tol).max(0.0);
+            let wh = pad_bound(hi[w], 1.0, tol).max(0.0);
             let (al, ah) = (mul_down(wl, wl), mul_up(wh, wh));
             changed |= tighten_form_to(&[x], &[coeff], cst, al, ah, lo, hi)?;
         }
@@ -455,10 +493,10 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
             let (flo, fhi) =
                 crate::bnb::mccormick_patch::affine_pow_aux_bounds(coeff, cst, lo[x], hi[x], p);
             if flo.is_finite() {
-                changed |= raise_lo(lo, w, flo);
+                changed |= raise_lo(lo, w, pad_bound(flo, -1.0, tol));
             }
             if fhi.is_finite() {
-                changed |= cap_hi(hi, w, fhi);
+                changed |= cap_hi(hi, w, pad_bound(fhi, 1.0, tol));
             }
             if lo[w] > hi[w] + INFEAS_TOL * rel(hi[w]) {
                 return None;
@@ -471,9 +509,9 @@ fn propagate_env_term(t: &EnvTerm, lo: &mut [f64], hi: &mut [f64]) -> Option<boo
             // the base box. The fixed rows `w >= +-t` carry the reverse direction.
             let (flo, fhi) =
                 crate::bnb::mccormick_patch::affine_abs_aux_bounds(coeff, cst, lo[x], hi[x]);
-            changed |= raise_lo(lo, w, flo);
+            changed |= raise_lo(lo, w, pad_bound(flo, -1.0, tol));
             if fhi.is_finite() {
-                changed |= cap_hi(hi, w, fhi);
+                changed |= cap_hi(hi, w, pad_bound(fhi, 1.0, tol));
             }
             if lo[w] > hi[w] + INFEAS_TOL * rel(hi[w]) {
                 return None;
@@ -537,6 +575,21 @@ pub fn propagate_spec_fixpoint_with_proofs(
     max_rounds: usize,
     proofs: Option<&mut ProofRows<'_>>,
 ) -> bool {
+    propagate_spec_fixpoint_tol(spec, lo, hi, cutoff, max_rounds, proofs, propagation_tol())
+}
+
+/// [`propagate_spec_fixpoint_with_proofs`] with every row and term relaxed by the
+/// relative `tol` (#2826). A point of the box that holds each fixed row, each proof row
+/// and each term to `tol * max(1, |rhs|)` and meets the cutoff is in the box returned.
+fn propagate_spec_fixpoint_tol(
+    spec: &SpatialKernelSpec,
+    lo: &mut [f64],
+    hi: &mut [f64],
+    cutoff: Option<f64>,
+    max_rounds: usize,
+    proofs: Option<&mut ProofRows<'_>>,
+    tol: f64,
+) -> bool {
     // #2011: the LP layer's infinity is the `1e20` sentinel, which interval
     // arithmetic would read as a finite bound -- a product `a * 1e20` with `|a| < 1`
     // is an ordinary number and its sum cancels smaller terms (CLAUDE.md, Key
@@ -552,7 +605,7 @@ pub fn propagate_spec_fixpoint_with_proofs(
             had_sentinel = true;
         }
     }
-    let live = propagate_fixpoint_rounds(spec, lo, hi, cutoff, max_rounds, proofs);
+    let live = propagate_fixpoint_rounds(spec, lo, hi, cutoff, max_rounds, proofs, tol);
     if had_sentinel {
         for j in 0..lo.len().min(hi.len()) {
             if lo[j] == f64::NEG_INFINITY {
@@ -576,6 +629,7 @@ fn propagate_fixpoint_rounds(
     cutoff: Option<f64>,
     max_rounds: usize,
     mut proofs: Option<&mut ProofRows<'_>>,
+    tol: f64,
 ) -> bool {
     // Objective-cutoff row support, built once. Every nonzero term is kept (#1955):
     // dropping a tiny `c_j` without accounting for `c_j·x_j` can make the row prove a
@@ -591,7 +645,7 @@ fn propagate_fixpoint_rounds(
 
     for _ in 0..max_rounds {
         let mut changed = false;
-        // 1. cutoff row.
+        // 1. cutoff row (a requirement on the objective, not a row of the model: exact).
         if let Some(cut) = cutoff {
             match tighten_le(&obj_cols, &obj_coeffs, cut, lo, hi) {
                 None => return false,
@@ -600,12 +654,13 @@ fn propagate_fixpoint_rounds(
         }
         // 2. fixed linear rows.
         for fr in &spec.fixed_rows {
-            match tighten_le(&fr.cols, &fr.coeffs, fr.rhs, lo, hi) {
+            match tighten_le(&fr.cols, &fr.coeffs, pad_bound(fr.rhs, 1.0, tol), lo, hi) {
                 None => return false,
                 Some(c) => changed |= c,
             }
         }
-        // 2b. learned dual-proof rows (#2142; none unless the tree learned some).
+        // 2b. learned dual-proof rows (#2142; none unless the tree learned some). Their
+        //     right-hand sides already carry the tolerance of the rows they aggregate.
         if let Some(p) = proofs.as_deref_mut() {
             for (k, pr) in p.rows.iter().enumerate() {
                 match tighten_le(&pr.cols, &pr.coeffs, pr.rhs, lo, hi) {
@@ -644,6 +699,7 @@ fn propagate_fixpoint_rounds(
                     *a_const,
                     *w,
                     (form_ranges[0], *clip_by_aux),
+                    tol,
                     lo,
                     hi,
                 ) {
@@ -661,6 +717,7 @@ fn propagate_fixpoint_rounds(
                 *b_const,
                 *w,
                 *form_ranges,
+                tol,
                 lo,
                 hi,
             ) {
@@ -675,10 +732,10 @@ fn propagate_fixpoint_rounds(
             let (flo, fhi) =
                 crate::bnb::mccormick_patch::univariate_t_aux_bounds(t_lo, t_hi, t.atom);
             if flo.is_finite() {
-                changed |= raise_lo(lo, t.w, flo);
+                changed |= raise_lo(lo, t.w, pad_bound(flo, -1.0, tol));
             }
             if fhi.is_finite() {
-                changed |= cap_hi(hi, t.w, fhi);
+                changed |= cap_hi(hi, t.w, pad_bound(fhi, 1.0, tol));
             }
             if lo[t.w] > hi[t.w] + INFEAS_TOL * rel(hi[t.w]) {
                 return false;
@@ -686,7 +743,7 @@ fn propagate_fixpoint_rounds(
         }
         // 4. fixed-width terms.
         for t in &spec.terms {
-            match propagate_env_term(t, lo, hi) {
+            match propagate_env_term(t, tol, lo, hi) {
                 None => return false,
                 Some(c) => changed |= c,
             }
@@ -1206,5 +1263,210 @@ mod tests {
         let mut hi = vec![2.7];
         assert!(propagate_spec_fixpoint(&spec, &mut lo, &mut hi, None, 5));
         assert!((lo[0] - 1.0).abs() < 1e-9 && (hi[0] - 2.0).abs() < 1e-9);
+    }
+
+    fn fixed_row(cols: &[usize], coeffs: &[f64], rhs: f64) -> FixedRow {
+        FixedRow {
+            cols: cols.to_vec(),
+            coeffs: coeffs.to_vec(),
+            rhs,
+        }
+    }
+
+    /// Propagate `spec`'s own box at `tol`; the box, or `None` when "proved" empty.
+    fn propagate_at(spec: &SpatialKernelSpec, tol: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+        let (mut lo, mut hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        propagate_spec_fixpoint_tol(spec, &mut lo, &mut hi, None, 20, None, tol).then_some((lo, hi))
+    }
+
+    fn holds(p: &[f64], lo: &[f64], hi: &[f64]) -> bool {
+        (0..p.len()).all(|j| lo[j] <= p[j] && p[j] <= hi[j])
+    }
+
+    /// #2826: a miss of 5e-9 in one row, carried through a row with a coefficient of
+    /// 100, is a crossing of 5e-7. Propagation deduced it from the exact rows and
+    /// called the box empty, though `(5e-9, 5e-7)` holds every row to 5e-9.
+    #[test]
+    fn row_miss_within_tolerance_is_not_amplified_into_emptiness_2826() {
+        let mut spec = empty_spec(2);
+        spec.fixed_rows = vec![
+            fixed_row(&[0], &[1.0], 0.0),            // x0 <= 0
+            fixed_row(&[0, 1], &[-100.0, 1.0], 0.0), // x1 <= 100 x0
+            fixed_row(&[1], &[-1.0], -5e-7),         // x1 >= 5e-7
+        ];
+        assert!(propagate_at(&spec, 0.0).is_none(), "the defect");
+        let (lo, hi) = propagate_at(&spec, FARKAS_ROBUST_TOL).expect("not empty");
+        assert!(holds(&[5e-9, 5e-7], &lo, &hi), "{lo:?} {hi:?}");
+        // The relaxation is the tolerance times the coefficients, no more.
+        assert!(hi[0] <= 2e-8 && hi[1] <= 2e-6, "{hi:?}");
+        // A box empty beyond the tolerance is still proved empty.
+        spec.fixed_rows[2].rhs = -1e-3;
+        assert!(propagate_at(&spec, FARKAS_ROBUST_TOL).is_none());
+    }
+
+    /// #2826, the reverse step of a product: `w` misses `x0 * x1` by 5e-9 and the
+    /// divisor is 0.01, so the exact step moved `x0` by 5e-7.
+    #[test]
+    fn product_miss_within_tolerance_is_not_amplified_into_emptiness_2826() {
+        let mut spec = empty_spec(3);
+        spec.global_lo = vec![5e-7, 0.01, 0.0];
+        spec.global_hi = vec![1.0, 1.0, 0.0];
+        spec.terms = vec![EnvTerm::Bilinear { i: 0, j: 1, w: 2 }];
+        assert!(propagate_at(&spec, 0.0).is_none(), "the defect");
+        let (lo, hi) = propagate_at(&spec, FARKAS_ROBUST_TOL).expect("not empty");
+        assert!(holds(&[5e-7, 0.01, 0.0], &lo, &hi), "{lo:?} {hi:?}");
+        spec.global_lo[0] = 1e-3;
+        assert!(propagate_at(&spec, FARKAS_ROBUST_TOL).is_none());
+    }
+
+    /// #2826, feasible-point sampling (CLAUDE.md section 5): random specs of rows,
+    /// products, squares, powers, roots and absolute values (all but the forward-only
+    /// `AffinePow` and univariate atoms), with a point that holds each to 0.9 of the
+    /// tolerance and a box with edges at or near the point. The point must stay in the
+    /// box. With exact deductions (`tol = 0`) it is lost on many of the same specs,
+    /// so the sampling does exercise the defect.
+    #[test]
+    fn propagation_keeps_every_point_feasible_to_tolerance_2826() {
+        use crate::bnb::spatial_kernel::attach_form_row_ranges;
+        let mut state = 0x2826_u64;
+        let mut rnd = move || {
+            // splitmix64
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        const N: usize = 5;
+        let (mut kept, mut lost_exact, mut empty_exact) = (0usize, 0usize, 0usize);
+        for _ in 0..3000 {
+            // Values from 1e-6 to 1, either sign: small divisors amplify.
+            let mut p: Vec<f64> = (0..N)
+                .map(|_| 10f64.powf(-6.0 * rnd()) * if rnd() < 0.5 { -1.0 } else { 1.0 })
+                .collect();
+            let mut terms = vec![];
+            let mut blf_terms = vec![];
+            for _ in 0..4 {
+                let w = p.len();
+                let i = (rnd() * N as f64) as usize;
+                let j = (rnd() * N as f64) as usize;
+                let (coeff, cst) = (2.0 * rnd() - 1.0, 2.0 * rnd() - 1.0);
+                let arg = coeff * p[i] + cst;
+                let b_arg = p[i] - p[j];
+                let value = match (rnd() * 7.0) as usize {
+                    0 => {
+                        terms.push(EnvTerm::Bilinear { i, j, w });
+                        p[i] * p[j]
+                    }
+                    1 => {
+                        let n = 2 + (rnd() * 3.0) as i32;
+                        terms.push(EnvTerm::Monomial {
+                            i,
+                            s: w,
+                            p: n,
+                            hold_big: false,
+                        });
+                        p[i].powi(n)
+                    }
+                    2 => {
+                        terms.push(EnvTerm::AffineSquare {
+                            j: i,
+                            w,
+                            coeff,
+                            cst,
+                        });
+                        arg * arg
+                    }
+                    3 if arg >= 0.0 => {
+                        terms.push(EnvTerm::Sqrt {
+                            x: i,
+                            w,
+                            coeff,
+                            cst,
+                        });
+                        arg.sqrt()
+                    }
+                    4 => {
+                        terms.push(EnvTerm::AffineAbs {
+                            x: i,
+                            w,
+                            coeff,
+                            cst,
+                        });
+                        arg.abs()
+                    }
+                    k => {
+                        // `(x_i - x_j)^2`, or `(x_i - x_j) * (coeff x_i + cst)`.
+                        let square = k == 5 && i != j;
+                        if i == j {
+                            terms.push(EnvTerm::Bilinear { i, j, w });
+                            p[i] * p[i]
+                        } else {
+                            blf_terms.push(BlfTerm {
+                                a_cols: vec![i, j],
+                                a_coeffs: vec![1.0, -1.0],
+                                a_const: 0.0,
+                                b_cols: if square { vec![i, j] } else { vec![i] },
+                                b_coeffs: if square { vec![1.0, -1.0] } else { vec![coeff] },
+                                b_const: if square { 0.0 } else { cst },
+                                w,
+                                square,
+                                form_ranges: [NO_FORM_RANGE; 2],
+                                clip_by_aux: false,
+                            });
+                            b_arg * if square { b_arg } else { arg }
+                        }
+                    }
+                };
+                p.push(value + 0.9 * FARKAS_ROBUST_TOL * (2.0 * rnd() - 1.0));
+            }
+            let n = p.len();
+            let mut spec = empty_spec(n);
+            spec.terms = terms;
+            spec.blf_terms = blf_terms;
+            for _ in 0..6 {
+                let i = (rnd() * n as f64) as usize;
+                let j = (i + 1 + (rnd() * (n - 1) as f64) as usize) % n;
+                // Half the rows are orderings, which `attach_form_row_ranges` reads.
+                let sign = if rnd() < 0.5 { 1.0 } else { -1.0 };
+                let (ci, cj) = if rnd() < 0.5 {
+                    (sign, -sign)
+                } else {
+                    (sign * 10f64.powf(2.0 * rnd()), 2.0 * rnd() - 1.0)
+                };
+                let rhs = ci * p[i] + cj * p[j] - 0.9 * FARKAS_ROBUST_TOL * rnd();
+                spec.fixed_rows.push(fixed_row(&[i, j], &[ci, cj], rhs));
+            }
+            for (j, &v) in p.iter().enumerate() {
+                let mut edge = || {
+                    if rnd() < 0.5 {
+                        0.0
+                    } else {
+                        10f64.powf(-9.0 * rnd())
+                    }
+                };
+                spec.global_lo[j] = v - edge();
+                spec.global_hi[j] = v + edge();
+            }
+            // Attached at the crate's row tolerance, so meaningful for the robust arm
+            // only while the switch is on (it is, unless the test run opts out).
+            if propagation_robust_enabled() {
+                attach_form_row_ranges(&mut spec);
+            }
+            let (lo, hi) = propagate_at(&spec, FARKAS_ROBUST_TOL).expect("a point is in the box");
+            assert!(holds(&p, &lo, &hi), "{p:?} left {lo:?} {hi:?} on {spec:?}");
+            kept += 1;
+            match propagate_at(&spec, 0.0) {
+                None => empty_exact += 1,
+                Some((lo, hi)) if !holds(&p, &lo, &hi) => lost_exact += 1,
+                Some(_) => {}
+            }
+        }
+        assert_eq!(kept, 3000);
+        assert!(
+            empty_exact > 0 && lost_exact > 0,
+            "the sampling never hit the defect: {empty_exact} emptied, {lost_exact} cut"
+        );
+        println!("kept {kept}; exact deductions emptied {empty_exact}, cut {lost_exact}");
     }
 }

@@ -2532,6 +2532,60 @@ _NATIVE_REPAIR_MAX_S = 5.0
 _NATIVE_HOOK_MAX_S = 1.0
 
 
+#: #2827: fruitless in-tree NLP wall the hook may spend before its rate limit applies.
+#: One call that runs to :data:`_NATIVE_HOOK_MAX_S` and finds nothing is allowed, a
+#: second in a row arms the limit. At half a capped call a single failure armed it, and
+#: ``sfacloc1_3_80`` lost the 0.7 s success that followed (8.842 -> 9.132, 3 of 3 runs).
+_NATIVE_HOOK_FREE_S = 1.5 * _NATIVE_HOOK_MAX_S
+#: #2827: fruitless in-tree NLP wall allowed per second of tree search, past the free
+#: amount.
+_NATIVE_HOOK_TREE_SHARE = 0.1
+
+
+def _native_hook_yield_enabled() -> bool:
+    """``DISCOPT_NATIVE_HOOK_YIELD`` (#2827), default ON; ``=0`` restores the unlimited
+    schedule. Read when the hook is built.
+
+    The in-tree NLP hook is called O(log nodes) times plus once per kernel incumbent,
+    whatever its calls have achieved. On ``genpooling_lee1`` all 7 calls ran into the
+    1 s cap without converging: 7.1 s of a 23.6 s solve for nothing. ON, the hook
+    keeps the wall of the calls that did not improve the incumbent, and declines a
+    call while that wall exceeds ``_NATIVE_HOOK_FREE_S + _NATIVE_HOOK_TREE_SHARE *
+    (tree wall)``, the tree wall being the time since the hook's first call less the
+    hook's own. A call that improves the incumbent clears the account, so a hook that
+    pays keeps its schedule.
+
+    Measured on the 14 integer instances where a stricter setting declined calls or
+    #2827 named a risk (30 s, 3 reps, ON vs OFF): no certificate lost, genpooling_lee1
+    24.6 -> 19.6 s and waternd1 13.9 -> 12.4 s at equal node counts. The cost:
+    sfacloc1_3_80, uncertified either way, ends at 9.006 instead of 8.842 in 2 of 3.
+    ``performance-plan.md`` §214.
+
+    Primal only: a declined call offers no point, so no bound or certificate rests on
+    it. Off under ``deterministic`` (it compares two measured walls, #912 role 2).
+    """
+    return _env_flag("DISCOPT_NATIVE_HOOK_YIELD", default=True)
+
+
+class _HookYield:
+    """The #2827 account of one hook: fruitless wall against tree wall."""
+
+    def __init__(self) -> None:
+        self.fruitless = 0.0  # wall of the calls since the last improvement
+        self.spent = 0.0  # wall of every call
+        self.first: Optional[float] = None
+
+    def allows(self, now: float) -> bool:
+        if self.first is None:
+            self.first = now
+        tree = max(0.0, now - self.first - self.spent)
+        return self.fruitless <= _NATIVE_HOOK_FREE_S + _NATIVE_HOOK_TREE_SHARE * tree
+
+    def charge(self, wall: float, improved: bool) -> None:
+        self.spent += wall
+        self.fruitless = 0.0 if improved else self.fruitless + wall
+
+
 def _native_kernel_source_only_failure(model, x_flat, source) -> bool:
     """``True`` when ``x_flat`` verifies on the factorable lift but not on its source.
 
@@ -2658,9 +2712,22 @@ def _native_kernel_primal_hook(
     Every call is counted in ``counts`` (attached as ``hook.counts``) so the caller
     can report the hook's firings next to the kernel's own counters.
     """
-    counts = {"calls": 0, "verified": 0}
+    counts = {"calls": 0, "verified": 0, "declined": 0}
+    account = _HookYield() if _native_hook_yield_enabled() and not _tuning().deterministic else None
 
     def hook(x, incumbent):
+        t0 = time.perf_counter()
+        if account is None:
+            return run(x, incumbent)
+        if not account.allows(t0):
+            counts["calls"] += 1
+            counts["declined"] += 1
+            return None
+        out = run(x, incumbent)
+        account.charge(time.perf_counter() - t0, out is not None)
+        return out
+
+    def run(x, incumbent):
         # No ``except``: the kernel binding re-raises whatever this raises once the
         # tree returns, and the kernel call is not wrapped (#1520), so a defect here
         # surfaces as an error rather than as "no improvement" (CLAUDE.md §7).
@@ -3421,7 +3488,8 @@ def _kernel_seed_stall_enabled() -> bool:
 _KERNEL_SEED_STALL_FLOOR_S = 2.0
 
 #: #2430: ``armed`` (the multistart ran with the stall stop) and ``stall_stop`` (the
-#: stop ended it) -- the probe counter (CLAUDE.md section 6).
+#: stop ended it) -- the probe counter (CLAUDE.md section 6). Also ``exhausted_stop``
+#: (#2827: the starts had probably seen every local minimum).
 KERNEL_SEED_STALL_STATS: "collections.Counter[str]" = collections.Counter()
 
 
@@ -4109,7 +4177,10 @@ def _native_kernel_seed_candidates(
 
     if not int_pos and time.perf_counter() < deadline:
         try:
-            from discopt._relax.primal_heuristics import continuous_multistart
+            from discopt._relax.primal_heuristics import (
+                continuous_multistart,
+                multistart_exhausted_stop,
+            )
 
             _stall = (
                 _KERNEL_SEED_STALL_FLOOR_S
@@ -4134,6 +4205,7 @@ def _native_kernel_seed_candidates(
                     if held and held[0] is not None and _kernel_seed_stall_held_enabled()
                     else None
                 ),
+                exhausted_stop=multistart_exhausted_stop(),
             )
             if cand is not None and cand[0] is not None:
                 yield from _seed_emit(origin, "continuous_multistart", cand[0])
@@ -5609,23 +5681,24 @@ def _try_native_spatial_kernel(
     # #2289: both hooks are interpreted Python called from inside the kernel's
     # ``charge("rust")`` region below; ``as_interpreted`` keeps them out of it.
     solve_kwargs["incumbent_value"] = _timing.as_interpreted(_pricer)
+    _hook_counts: Optional[dict] = None
     # The hook's local solve needs a KKT-valid NLP backend (POUNCE or cyipopt,
     # ``_solve_node_nlp_kkt``); with neither installed there is nothing for it to
     # run, so the kernel searches without it instead of raising cyipopt's
     # ImportError out of the tree (#2420: a minimal install without POUNCE).
     if _tuning().native_nlp_primal and _default_nlp_solver() in ("pounce", "ipopt"):
-        solve_kwargs["primal_hook"] = _timing.as_interpreted(
-            _native_kernel_primal_hook(
-                model,
-                source,
-                sign,
-                off,
-                n_orig,
-                outer_deadline,
-                nlp_options=nlp_options,
-                price=_pricer,
-            )
+        _hook = _native_kernel_primal_hook(
+            model,
+            source,
+            sign,
+            off,
+            n_orig,
+            outer_deadline,
+            nlp_options=nlp_options,
+            price=_pricer,
         )
+        _hook_counts = _hook.counts  # type: ignore[attr-defined]
+        solve_kwargs["primal_hook"] = _timing.as_interpreted(_hook)
     # #2441 item 7: the in-tree LNS heuristics (DINS, GINS, ALNS), on a
     # node-count schedule through the kernel's LNS hook. Built before the presolve
     # rewraps the callbacks: its sub-trees solve the original ``spec`` with the
@@ -6105,6 +6178,8 @@ def _try_native_spatial_kernel(
     _native_stats["tree/primal_hook_improvements"] = float(
         int(res.get("n_primal_hook_improvements") or 0)
     )
+    # #2827: calls the hook declined because its earlier ones had bought nothing.
+    _native_stats["tree/primal_hook_declined"] = float((_hook_counts or {}).get("declined", 0))
     _hook_led = _heuristic_ledger.current()
     if _hook_led is not None and res.get("n_primal_hook_improvements"):
         _hook_led.record_counts(
@@ -10294,7 +10369,7 @@ def _invoke_pre_import_callbacks(
     rejections separately.
     """
     from discopt._relax.cutting_planes import LinearCut
-    from discopt.callbacks import CallbackContext, cut_result_to_dense
+    from discopt.callbacks import CallbackContext, callback_accepts, cut_result_to_dense
 
     n_rejected = 0
     incumbent_info = tree.incumbent()
@@ -10398,14 +10473,14 @@ def _invoke_pre_import_callbacks(
             # Only the user callback may fail softly; the rejection that acts on
             # its verdict is our code and stays OUTSIDE the swallow (INT-1, #413).
             try:
-                accept = incumbent_callback(ctx, model, solution)
+                accept = callback_accepts(incumbent_callback(ctx, model, solution))
             except Exception as e:
                 # #1436: a failed veto means the point was accepted unvetted, so the
                 # result is not certifiable even though this node proceeds.
                 logger.warning("Incumbent callback raised an exception: %s", e)
                 _record_callback_failure("incumbent_callback", e)
-                accept = None
-            if accept is False:
+                accept = True
+            if not accept:
                 split = (
                     _veto_split_column(
                         result_sols[i], node_boxes[0][i], node_boxes[1][i], int_offsets, int_sizes
@@ -10507,7 +10582,7 @@ def _screen_heuristic_incumbent(
     batch path.
     """
     from discopt._relax.cutting_planes import LinearCut
-    from discopt.callbacks import CallbackContext, cut_result_to_dense
+    from discopt.callbacks import CallbackContext, callback_accepts, cut_result_to_dense
 
     x = np.asarray(x, dtype=np.float64)
     if not _is_integer_feasible_solution(x, int_offsets, int_sizes):
@@ -10568,12 +10643,12 @@ def _screen_heuristic_incumbent(
     if incumbent_callback is not None:
         solution = _unpack_solution(model, x)
         try:
-            accept = incumbent_callback(ctx, model, solution)
+            accept = callback_accepts(incumbent_callback(ctx, model, solution))
         except Exception as e:
             logger.warning("Incumbent callback raised an exception: %s", e)
             _record_callback_failure("incumbent_callback", e)  # #1436
-            accept = None
-        if accept is False:
+            accept = True
+        if not accept:
             logger.info("Incumbent callback rejected a heuristic incumbent candidate")
             return False
 
@@ -13286,7 +13361,7 @@ def _custom_call_reduced_admissible(reduced_model: Model, n_orig: int) -> bool:
         return False
 
 
-def _model_contains_nonsmooth_node(model: Model) -> bool:
+def _model_contains_nonsmooth_node(model: Model, abort_deadline: Optional[float] = None) -> bool:
     """True if any objective/constraint body contains a non-smooth node.
 
     ``abs``/``min``/``max`` are convex (or concave) but non-differentiable at
@@ -13301,6 +13376,9 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
     tangent or an NLP-BB node solve at the kink carries one subgradient, so OA
     re-proposes the same assignment forever and NLP-BB nodes stall. Both the
     #1059 auto-route and the NLP-BB auto-select decline on this predicate.
+
+    Past ``abort_deadline`` (absolute ``perf_counter`` time) the walk raises
+    ``WalkDeadlineReached`` instead of answering (#2833).
     """
     from discopt.modeling.core import FunctionCall, UnaryOp
 
@@ -13349,11 +13427,18 @@ def _model_contains_nonsmooth_node(model: Model) -> bool:
             return True
         return False
 
-    return _model_any_node(model, _nonsmooth_here)
+    return _model_any_node(model, _nonsmooth_here, abort_deadline)
 
 
-def _model_any_node(model: Model, found: Callable[[Any], bool]) -> bool:
-    """Whether ``found`` holds for a node of the objective or of a constraint body."""
+def _model_any_node(
+    model: Model, found: Callable[[Any], bool], abort_deadline: Optional[float] = None
+) -> bool:
+    """Whether ``found`` holds for a node of the objective or of a constraint body.
+
+    Past ``abort_deadline`` the walk raises ``WalkDeadlineReached`` (#2833)."""
+    from discopt._relax.presolve_deadline import WalkDeadline
+
+    walk = WalkDeadline(abort_deadline)
     # Expressions are DAGs; without this a shared subexpression is walked once
     # per path, which is exponential in the sharing depth. The walk is iterative,
     # so it needs no raised recursion limit: the recursive one raised
@@ -13365,6 +13450,7 @@ def _model_any_node(model: Model, found: Callable[[Any], bool]) -> bool:
     def _walk(root) -> bool:
         stack = [root]
         while stack:
+            walk.tick()
             expr = stack.pop()
             if id(expr) in seen:
                 continue
@@ -13909,9 +13995,10 @@ def _exact_milp_full_budget(model: Model, deadline: Optional[float]) -> bool:
     from discopt._relax.finite_domain_substitution import has_finite_domain_work
     from discopt._relax.presolve_deadline import WalkDeadlineReached
 
-    if not (has_binary_multilinear_work(model) or has_finite_domain_work(model)):
-        return False
+    abort = deadline if deadline is not None else getattr(model, "_solve_deadline", None)
     try:
+        if not (has_binary_multilinear_work(model, abort) or has_finite_domain_work(model, abort)):
+            return False
         return _exact_binary_multilinear_milp(model, deadline=deadline) is not None
     except WalkDeadlineReached:
         return False
@@ -13985,7 +14072,7 @@ def _exact_binary_multilinear_milp(
     # polynomials in their binaries first; the substituted model is used only if
     # the multilinear pass then makes it a pure MILP.
     source = model
-    if has_finite_domain_work(model):
+    if has_finite_domain_work(model, abort):
         source = _get_transformation("discrete.finite_domain").apply(model)
         walk.check()
     reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
@@ -14172,7 +14259,17 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
         # linearize what it cannot read.
         return None, "not routed: model contains an opaque dm.custom body", {}
 
-    if _model_contains_nonsmooth_node(model):
+    # #2833: the walks below visit every node of the model, seconds on a large one, so
+    # they stop at the solve's deadline (``None`` outside a solve). An unfinished walk
+    # is not an answer: the route declines.
+    from discopt._relax.presolve_deadline import WalkDeadlineReached
+
+    abort = getattr(model, "_solve_deadline", None)
+    try:
+        nonsmooth = _model_contains_nonsmooth_node(model, abort)
+    except WalkDeadlineReached:
+        return None, "not routed: the time limit ran out in the nonsmooth-node scan", {}
+    if nonsmooth:
         # #1297: OA's convergence proof needs differentiable rows. At an abs/min/
         # max kink the tangent is one subgradient, the master re-proposes the same
         # assignment, and the route never certifies (measured: 40+ iterations at a
@@ -14194,11 +14291,10 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     if _convex_route_exact_milp_first_enabled():
         from discopt._relax.binary_multilinear_reform import has_binary_multilinear_work
         from discopt._relax.finite_domain_substitution import has_finite_domain_work
-        from discopt._relax.presolve_deadline import WalkDeadlineReached
 
         try:
             exact = (
-                has_binary_multilinear_work(model) or has_finite_domain_work(model)
+                has_binary_multilinear_work(model, abort) or has_finite_domain_work(model, abort)
             ) and _exact_binary_multilinear_milp(model) is not None
         except WalkDeadlineReached:
             return (
@@ -16416,7 +16512,7 @@ def _kernel_inference_branching_enabled() -> bool:
     section-5 panel (105 MINLPLib instances the rule reaches, 30 s, 2 repetitions):
     cert-clean, certified 59 -> 59 and 60 -> 61, bounds beyond the spread better on 10
     and looser on 4 (heatexch_spec1, sfacloc1_2_80, sfacloc2_3_90, tln12).
-    Performance-plan section 213. Read at call time.
+    Performance-plan section 217. Read at call time.
     """
     from discopt.solver_tuning import _env_flag
 
@@ -17134,7 +17230,35 @@ def _kernel_spatial_branching_kwargs() -> dict:
     raw = os.environ.get("DISCOPT_KERNEL_SPATIAL_BRANCHING", "1").strip().lower()
     if raw in ("0", "false", "no", "off", ""):
         return {}
-    return {"spatial_score": True, "spatial_pscost_weight": 1.0, "spatial_midpull": 0.75}
+    return {
+        "spatial_score": True,
+        "spatial_pscost_weight": _kernel_spatial_pscost_weight(),
+        "spatial_midpull": 0.75,
+    }
+
+
+def _kernel_spatial_pscost_weight() -> float:
+    """``DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT``: the weight of the pseudocost against the
+    violation in :func:`_kernel_spatial_branching_kwargs`'s score (default 0.9; it was 1).
+
+    A tuning value, not a switch (0 scores by violation alone). Branching order only.
+
+    Both parts of the score are divided by their maximum over the candidates, so at 1 the
+    column with the best pseudocost ties the most violated one. A column split once
+    without gain has pseudocost 0 on that side, hence no pseudocost part, and a column
+    1e-3 wide that once gained has a huge gain per unit of width: the sliver won the tie
+    again and again while the violated column stayed at its full width. On MINLPLib
+    ``kall_congruentcircles_c51``, with the root box widened by up to 1e-6 at random, the
+    tree stalled in 22 of 30 trials at 1 and in none at 0.9 (#2826,
+    ``performance-plan.md`` section 215). Below 1 the violation decides that tie.
+    """
+    raw = os.environ.get("DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT", "").strip()
+    weight = float(raw) if raw else 0.9
+    if not 0.0 <= weight < math.inf:
+        raise ValueError(
+            f"DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT must be finite and >= 0, got {raw!r}"
+        )
+    return weight
 
 
 def _py_tree_spatial_score_enabled() -> bool:
@@ -24293,15 +24417,16 @@ def solve_model(
     # (``_already_linear`` is computed before the convexity rewrites; #1712.)
 
     _exact_milp_adopted = False
-    if (
-        not _already_linear
-        and _presolve_deadline.afford("binary_multilinear")
-        and (has_binary_multilinear_work(model) or has_finite_domain_work(model))
-    ):
+    if not _already_linear and _presolve_deadline.afford("binary_multilinear"):
         from discopt._relax.presolve_deadline import WalkDeadlineReached
 
+        _bml_abort = getattr(model, "_solve_deadline", None)
+        _bml = None
         try:
-            _bml = _exact_binary_multilinear_milp(model)
+            if has_binary_multilinear_work(model, _bml_abort) or has_finite_domain_work(
+                model, _bml_abort
+            ):
+                _bml = _exact_binary_multilinear_milp(model)
         except WalkDeadlineReached:
             # #2492: an unfinished probe adopts nothing (the pass is optional;
             # skipping it only weakens structure recognition, as ``afford`` does).
@@ -24310,7 +24435,6 @@ def solve_model(
                 "binary-multilinear linearization: the time limit ran out in the "
                 "exact pure-MILP probe; not adopted"
             )
-            _bml = None
         if _bml is not None:
             logger.info(
                 "binary-multilinear linearization: exact pure-MILP "
@@ -31234,7 +31358,10 @@ def solve_model(
                 and _root_heur_nlp_entry_ok(evaluator)
             ):
                 try:
-                    from discopt._relax.primal_heuristics import continuous_multistart
+                    from discopt._relax.primal_heuristics import (
+                        continuous_multistart,
+                        multistart_exhausted_stop,
+                    )
 
                     _cms_inc = tree.incumbent()
                     _cms_inc_obj = (
@@ -31257,6 +31384,7 @@ def solve_model(
                             ),
                         ),
                         incumbent_obj=_cms_inc_obj,
+                        exhausted_stop=multistart_exhausted_stop(),
                     )
                     _observe_heur_nlp(time.perf_counter() - _t_cms)
                     if _cms is not None:
@@ -49092,6 +49220,23 @@ def _highs_milp_verifier_resolve(
     return out
 
 
+def _build_post_solve_checks(model: Model, remaining: float) -> None:
+    """Build what ``verify_point`` needs to judge ``model``'s incumbent, before the engine runs.
+
+    The HiGHS route hands the engine all the time left, so the first build of the row
+    evaluator and its domain guards -- walks over every row -- ran after the deadline:
+    2-3 s on MINLPLib's ``mbtd`` (82k rows, #2833). Both are cached on the model, so the
+    check afterwards is the same check, on the same rows; only the build moves inside the
+    limit. With no time left there will be no incumbent to judge, and nothing is built.
+    """
+    if remaining <= 0.0:
+        return
+    from discopt._affine_evaluator import post_solve_evaluator
+    from discopt.validation.domains import domain_check
+
+    domain_check(model, post_solve_evaluator(model))
+
+
 def _solve_milp_highs(
     model: Model,
     time_limit: float,
@@ -49157,6 +49302,7 @@ def _solve_milp_highs(
     seed = None
     if initial_point is not None and np.asarray(initial_point).size == n_orig:
         seed = np.asarray(initial_point, dtype=np.float64).ravel()
+    _build_post_solve_checks(model, float(time_limit) - (time.perf_counter() - t_start))
     out = solve_milp_std(
         sf_milp,
         time_limit=float(time_limit) - (time.perf_counter() - t_start),

@@ -302,8 +302,8 @@ class TestPatternHelpers:
         m.continuous("x", lb=0.5, ub=2.0)
         v = m.continuous("v", shape=(3,), lb=0.0, ub=2.0)
         other = Model("o").continuous("z", lb=0.0, ub=1.0)
-        assert pat._var_offset(m, v) == 1  # after the scalar x
-        assert pat._var_offset(m, other) is None
+        assert pat.declared_var_offset(m, v) == 1  # after the scalar x
+        assert pat.declared_var_offset(m, other) is None
 
     def test_same_expr(self):
         m = Model("h2")

@@ -220,7 +220,7 @@ def main(argv=None) -> int:
         type=float,
         default=0.0,
         help="seconds of a default solve whose incumbent is passed as incumbent= "
-        "(for improvement heuristics such as dins, gins, crossover, alns)",
+        "(for improvement heuristics such as dins, gins, crossover, alns, integer_neighborhood)",
     )
     ap.add_argument("--option", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--child", help=argparse.SUPPRESS)
