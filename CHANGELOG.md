@@ -326,7 +326,8 @@ The release procedure that produces these entries is documented in
 
 - **The Rust MILP engine picks its tableau cuts as HiGHS does (#2814).** When an LP has more
   fractional basic variables than the separator may try, it now ranks them by the simplex's
-  steepest-edge weights instead of taking a random sample.
+  steepest-edge weights instead of taking a random sample. On 20 MILPs in 4 orderings (30 s,
+  one core) it certifies 74 of 80 solves, 70 before; edgecross10-050 goes from 1 to 4 of 4.
   `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS=0` restores the old choice. HiGHS, the default engine
   for pure MILPs, is unaffected.
 - **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree

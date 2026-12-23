@@ -28531,26 +28531,46 @@ tests feed the separator HiGHS's own inputs, so they could not see it.
 ### 211.3 The change
 
 `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS`, default ON, `=0` opts out: the adapter passes the weights
-the last LP ended on, and the LP iterations so far, which HiGHS uses to raise the total number
-of tries. A basis without a full set of weights is ranked as before. Which rows are tried decides
-which valid cuts are found, never whether one is valid.
+the last LP ended on. A basis without a full set of weights is ranked as before. Which rows are
+tried decides which valid cuts are found, never whether one is valid.
 
-(Draft: whole-solve results and the panels below are being repeated on the final code, which
-passes the weights only. The numbers in 211.4 are from a build that also passed the LP
-iteration count.)
+`Model.solve(time_limit=30)`, 20 instances of the #2795 and edgecross classes, 4 orderings, one
+pinned core per solve, arms interleaved, `scip_parity_panel.py run --pin --permute --reps 4`:
+
+| | certified | wall / HiGHS, both certified (16) |
+|---|---|---|
+| HiGHS 1.16.1 | 64/80 | |
+| Rust, flag off | 70/80 | 0.845 |
+| Rust, flag on | **74/80** | **0.745** |
+
+| wall geomean, s | HiGHS | off | on | on / HiGHS |
+|---|---|---|---|---|
+| edgecross10-040 | 5.6 | 9.6 | 5.7 | 1.02 |
+| edgecross10-050 | 22.7 (4/4) | 29.4 (1/4) | 19.0 (**4/4**) | 0.84 |
+| edgecross20-040 | 23.5 | 23.2 | 14.4 | 0.61 |
+
+0 wrong in 206 checks against `minlplib.solu`. No instance has fewer certificates with the flag
+on; the other gain is graphpart_3pm-0344-0344, 1/4 to 2/4. Wall on over off is 0.91 (20
+instances); the slowest against off are chimera_mis-02 (11.7 to 14.3 s), graphpart_2pm-0077
+(2.5 to 2.8) and graphpart_clique-30 (12.4 to 13.8).
+
+**Not kept: the LP iteration count.** HiGHS also raises the rows it may try over a whole solve
+by a tenth of `total_lp_iterations - heuristic_lp_iterations`; our adapter returns 0. With the
+real count as well, over 8 orderings at 60 s, graphpart_3pm-0344-0344 takes 37.1 s against
+28.7 and graphpart_3pm-0334-0334 10.4 against 8.7. It stays 0, with a comment.
 
 ### 211.4 Section 5 panels
 
 - **MIPLIB-38**, 3 orderings, 20 s, and 7 orderings on the 5 rows open in some solve (the #2350
-  rule), `d2_flag_panel.py`: 0 problems in 228 checks of the base run, certified 102 = 102 (99 = 99
-  without the coin-flip rows), 0 dual losses, no incumbent lost, median primal gap 0.027 -> 0.018,
-  nodes on the 33 always-certified rows 14,347 -> 13,448. The weights ranked 675 rounds ON
-  and 0 OFF, on 5 of the 38 instances. Bar 2b (15 % fewer nodes or 2 more solved) does not
-  pass: neutral here. `neos-911970`, open in both arms, is the row to watch: its trees reach
-  fewer nodes in 20 s with the flag (1,775 against 5,670 on one ordering), and the final bound
-  goes either way.
+  rule), `d2_flag_panel.py`: 0 problems in 228 checks of the base run, certified 102 = 102
+  (99 = 99 without the coin-flip rows), 0 dual losses, no incumbent lost, median primal gap
+  0.014 = 0.014, nodes on the 33 always-certified rows 14,347 -> 13,595. The weights ranked 1,406
+  rounds ON and 0 OFF. Bar 2b (15 % fewer nodes or 2 more solved) does not pass: neutral here.
+  Two open rows to watch: `neos-2624317-amur` is certified once in each arm, on different
+  orderings, and `neos-911970` reaches fewer nodes in 20 s with the flag (1,845 against 5,552 on
+  one ordering) with a final bound that is lower on 4 of 7 orderings, higher on 2.
 - **Not run:** the M panel. Its files come from the HiGHS repository and were not available.
-- **In-repo corpus** (74 `.nl`, 20 s, Rust engine): 0 problems, 139 incumbent checks, certified
+- **In-repo corpus** (74 `.nl`, 20 s, Rust engine): 0 problems, 138 incumbent checks, certified
   58 = 58, none gained or lost.
 
 Graduated: cert-clean, not harmful, and a faithful port of what HiGHS does by default.
