@@ -45,6 +45,12 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Outer-approximation cuts on dense quadratic rows with open-sided variables are cheap
+  again (#2838).** Since the slope error is charged over the bounds the rows imply, the quick
+  rounding bound of a long row was just too large, and every cut paid for an interval
+  enclosure (135 ms on `smallinvDAX`). A tighter bound for polynomial rows now sits between
+  the two; the 30 `smallinvDAX` instances certify within 30 s again.
+  `DISCOPT_TANGENT_MONOMIAL_SLACK=0` turns it off.
 - **Large models no longer run past `time_limit` in the geometric-programming check (#2846).**
   The check searched the whole variable list once per variable use. `dtoc5` (99,999 variables),
   still running 60 s past a 30 s limit before, now returns in 31 s. Also fixed: declaring new
