@@ -294,7 +294,7 @@ pub fn price_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routing_ng::price_exact;
+    use crate::routing_ng::{enumerate, price_exact};
 
     /// xorshift, so the test needs no dependency.
     struct Rng(u64);
@@ -480,6 +480,58 @@ mod tests {
             routes > 400 && grown > 60 && bounded > 200,
             "{routes} {grown} {bounded}"
         );
+    }
+
+    fn all(p: &RouteProblem, limit: f64, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if !path.is_empty() && route_cost(p, path).is_some_and(|c| c <= limit) {
+            out.push(path.clone());
+        }
+        for j in 1..p.n {
+            if !path.contains(&j) {
+                path.push(j);
+                all(p, limit, path, out);
+                path.pop();
+            }
+        }
+    }
+
+    #[test]
+    fn enumeration_misses_no_route() {
+        let (mut some, mut total) = (0, 0);
+        for seed in 0..400 {
+            let mut p = random(seed, 7, (seed % 4) as usize);
+            if seed % 3 == 0 {
+                p.open = vec![0.0; 7];
+                p.close = vec![1e9; 7];
+                p.capacity = 14.0;
+            }
+            let mut best = f64::INFINITY;
+            brute(&p, &mut Vec::new(), &mut best);
+            if best.is_infinite() {
+                continue;
+            }
+            for (gap, memory) in [(-0.5, 0u128), (1.7, 0), (5.3, 0), (5.3, 0b101010)] {
+                let mut want = Vec::new();
+                all(&p, best + gap, &mut Vec::new(), &mut want);
+                want.sort();
+                let near = [memory; 7];
+                let got = enumerate(&p, best + gap, &near, usize::MAX, usize::MAX, &|| false);
+                let got = got.unwrap();
+                for (c, path) in &got {
+                    assert!((route_cost(&p, path).unwrap() - c).abs() < 1e-9);
+                }
+                let mut paths: Vec<Vec<usize>> = got.into_iter().map(|q| q.1).collect();
+                paths.sort();
+                assert_eq!(paths, want, "seed {seed}");
+                some += !want.is_empty() as usize;
+                total += want.len();
+                if want.len() > 1 {
+                    let few = want.len() - 1;
+                    assert!(enumerate(&p, best + gap, &near, usize::MAX, few, &|| false).is_none());
+                }
+            }
+        }
+        assert!(some > 800 && total > 5000, "{some} {total}");
     }
 
     #[test]

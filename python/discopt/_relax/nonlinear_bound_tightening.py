@@ -3122,6 +3122,11 @@ class NegativePowerBoundsRule(NonlinearBoundTighteningRule):
             return None
 
         terms = _cached_flat_terms(model, constraint.body)
+        # A row without a negative power is most rows, and the rest of this method
+        # fills an ``n_vars`` vector per term: quadratic in the model size (#2793,
+        # 8 s of a 37 s set-up on a linear model of 57,692 rows).
+        if not any(_match_scaled_negative_power(t, s, metadata) is not None for s, t in terms):
+            return None
 
         power_match: Optional[tuple[int, float, float]] = None
         affine_coeff = np.zeros(n_vars, dtype=np.float64)

@@ -6599,6 +6599,12 @@ def _walk_degree_profile(model) -> tuple[float | None, bool]:
     return obj_degree, True
 
 
+def _has_pricing_oracles(options) -> bool:
+    """Whether ``dantzig_wolfe_options`` (a dict or a ``DantzigWolfeConfig``) holds any."""
+    got = options.get("oracles") if isinstance(options, dict) else getattr(options, "oracles", ())
+    return bool(got)
+
+
 def _is_fast_linear_quadratic_family(model) -> bool:
     """True for LP/MILP/QP/MIQP: linear constraints and a linear-or-quadratic objective
     (the JAX-free solve families). Used to skip the JAX-importing incumbent-verification
@@ -11707,6 +11713,8 @@ class Model:
             and incumbent_callback is None
             and node_callback is None
             and cut_callback is None
+            # Like the callbacks: pricing oracles speak the user's coordinates.
+            and not _has_pricing_oracles(kwargs.get("dantzig_wolfe_options"))
         ):
             _solve_args = dict(
                 time_limit=time_limit,

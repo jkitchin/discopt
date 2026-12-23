@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from _dw_models import bin_packing, gap, lot_sizing, random_mip
 from discopt.decomposition import (
@@ -66,6 +67,48 @@ def test_auto_picks_interchangeable_knapsacks(monkeypatch):
     assert res.objective == pytest.approx(bin_packing(n=6).solve().objective)
 
 
+def two_sizes():
+    """Bins of two sizes at different costs: two kinds of copies."""
+    m, w = dm.Model(), [20, 35, 45, 50, 30, 25]
+    cap, cost = [100, 100, 100, 150, 150], [10, 10, 10, 14, 14]
+    x, y = m.binary("x", shape=(6, 5)), m.binary("y", shape=(5,))
+    for i in range(6):
+        m.subject_to(dm.sum(x[i, :]) == 1)
+    for k in range(5):
+        m.subject_to(sum(w[i] * x[i, k] for i in range(6)) <= cap[k] * y[k])
+    m.minimize(sum(cost[k] * y[k] for k in range(5)))
+    return m
+
+
+def bulk_bins(n=7, K=5, seed=3):
+    """Bin packing with every row added by ``add_linear_constraints``."""
+    w = np.random.default_rng(seed).integers(20, 60, n).astype(float)
+    m = dm.Model()
+    x, y = m.binary("x", shape=(n, K)), m.binary("y", shape=(K,))
+    m.add_linear_constraints(np.kron(np.eye(n), np.ones((1, K))), x, "==", np.ones(n))
+    cap = np.hstack([np.kron(w[None, :], np.eye(K)), -100.0 * np.eye(K)])
+    m.add_linear_constraints(cap, [x, y], "<=", np.zeros(K))
+    m.minimize(dm.sum(y))
+    return m
+
+
+@pytest.mark.parametrize("build", [two_sizes, bulk_bins])
+def test_auto_picks_several_sizes_and_bulk_rows(build, monkeypatch):
+    monkeypatch.delenv("DISCOPT_DW_AUTO", raising=False)
+    res = build().solve(decomposition="auto")
+    assert res.algorithm_route.startswith("dantzig_wolfe") and res.gap_certified
+    assert res.objective == pytest.approx(build().solve().objective)
+
+
+def test_independent_blocks_in_bulk_rows_get_no_candidate():
+    m = dm.Model()
+    x = m.integer("x", shape=(4,), lb=0, ub=4)
+    m.add_linear_constraints(np.array([[2.0, 3, 0, 0], [0, 0, 3, 2]]), x, "<=", np.array([7.0, 8]))
+    m.maximize(dm.sum(x))
+    kinds = [c.method for c in analyze_decomposition(m).candidates()]
+    assert kinds == [MethodKind.NONE]
+
+
 def test_the_flag_turns_the_automatic_choice_off(monkeypatch):
     monkeypatch.setenv("DISCOPT_DW_AUTO", "0")
     m = bin_packing(n=6)
@@ -85,22 +128,7 @@ def _equal_weights():
     return m
 
 
-def _two_sizes():
-    """Bins of two sizes at different costs: two kinds of copies."""
-    m, w = dm.Model(), [20, 35, 45, 50, 30, 25]
-    cap, cost = [100, 100, 100, 150, 150], [10, 10, 10, 14, 14]
-    x, y = m.binary("x", shape=(6, 5)), m.binary("y", shape=(5,))
-    for i in range(6):
-        m.subject_to(dm.sum(x[i, :]) == 1)
-    for k in range(5):
-        m.subject_to(sum(w[i] * x[i, k] for i in range(6)) <= cap[k] * y[k])
-    m.minimize(sum(cost[k] * y[k] for k in range(5)))
-    return m
-
-
-@pytest.mark.parametrize(
-    "build", [lambda: gap(0), lambda: lot_sizing(0), _equal_weights, _two_sizes]
-)
+@pytest.mark.parametrize("build", [lambda: gap(0), lambda: lot_sizing(0), _equal_weights])
 def test_auto_leaves_other_blocks_to_the_default(build, monkeypatch):
     """Other kinds of blocks were measured not to pay."""
     monkeypatch.delenv("DISCOPT_DW_AUTO", raising=False)

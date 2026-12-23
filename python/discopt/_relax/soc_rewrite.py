@@ -441,6 +441,14 @@ def rewrite_squared_soc_rows(
         # on a 1,950-column LP (#2706).
         return model, []
 
+    # No row of degree two or more: neither pass has anything to match, and proving
+    # that row by row cost 4.5 s on 57,692 linear rows (#2793). The degree walk is
+    # memoised, and the solve needs its answer anyway.
+    from discopt.modeling.core import _is_fast_linear_quadratic_family
+
+    if _is_fast_linear_quadratic_family(model):
+        return model, []
+
     # #2387: the model-size estimate misses a small model with one deep row: the
     # cone detector's ``distribute_products`` recursed past the default limit on
     # hadamard_6, autocorr_bern* and edgecross10-* when this ran outside a solve
