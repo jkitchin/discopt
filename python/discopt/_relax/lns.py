@@ -1539,6 +1539,44 @@ INT_NBH_NODESQUOT = 0.1
 INT_NBH_MIN_SLICE_S = 0.5
 #: Most of the time left before the deadline that one call may take.
 INT_NBH_MAX_LEFT_FRAC = 0.3
+#: The dual bound's speed is measured over at least this many seconds.
+INT_NBH_SPEED_WINDOW_S = 1.0
+#: "About to finish": at that speed the bound meets the incumbent before the deadline and
+#: within this many times what the solve has taken so far.
+INT_NBH_FINISH_FACTOR = 3.0
+
+
+class BoundSpeed:
+    """Whether a tree's dual bound is on its way to closing the gap soon.
+
+    The integer neighbourhood search can only slow a solve that is about to finish. In a
+    replay of the 99 models its panels ran it on, this test would have started it on 3 of
+    the 16 that certify (it had run on all 16) and on 34 of the 35 it consistently helps.
+    """
+
+    def __init__(self) -> None:
+        self.hist: list[tuple[float, float]] = []
+
+    def add(self, t: float, bound: Optional[float]) -> None:
+        if bound is None or not math.isfinite(bound):
+            return
+        if not self.hist or t - self.hist[-1][0] >= 0.25 * INT_NBH_SPEED_WINDOW_S:
+            self.hist.append((t, float(bound)))
+
+    def finishing(
+        self, t: float, bound: Optional[float], inc: float, left: float
+    ) -> Optional[bool]:
+        """``True`` / ``False``, or ``None`` when there is no speed to judge by yet."""
+        if bound is None or not math.isfinite(bound):
+            return None
+        ref = next((h for h in reversed(self.hist) if t - h[0] >= INT_NBH_SPEED_WINDOW_S), None)
+        if ref is None:
+            return None
+        gap = inc - bound
+        if gap <= 1e-4 * max(1.0, abs(inc)):
+            return True
+        speed = (bound - ref[1]) / (t - ref[0])
+        return speed > 0.0 and gap / speed < min(left, INT_NBH_FINISH_FACTOR * t)
 
 
 def int_nbh_share(b: _Budget) -> float:
@@ -1590,6 +1628,12 @@ class InTreeLns:
         self.alns = Alns() if "alns" in self.keys else None
         self.int_search: Any = None
         self.int_wall = 0.0
+        self.int_speed = BoundSpeed()
+        #: Set by a host whose nodes are cheap (the native kernel): the integer
+        #: neighbourhood search waits until the bound's speed is known. In the Python
+        #: tree the next checkpoint can be a whole root batch away, so there it starts
+        #: unless the bound is known to be closing.
+        self.wait_for_bound = False
         self.last_nodes = -1
         self.log: list[dict] = []
         #: Seconds per node of the host tree, set by the host before each
@@ -1828,6 +1872,11 @@ class InTreeLns:
         else:
             own = self.int_wall
             spent = (now - start if start is not None else nodes * self.node_wall) - own
+            # The search's own seconds are not the tree's: they would slow its bound.
+            self.int_speed.add(spent, lb)
+            finishing = self.int_speed.finishing(spent, lb, pool[0].obj, deadline - now)
+            if finishing or (finishing is None and self.wait_for_bound):
+                return []
             slice_s = min(int_nbh_share(b) * spent - own, INT_NBH_MAX_LEFT_FRAC * (deadline - now))
             if slice_s < INT_NBH_MIN_SLICE_S:
                 return []

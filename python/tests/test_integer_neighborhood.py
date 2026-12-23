@@ -285,7 +285,43 @@ def test_tree_budget_is_a_share_of_the_solve_so_far():
     assert lns.int_nbh_share(b) == pytest.approx(0.12)
 
 
+def _bound_run(gaps, *, wait, left=60.0):
+    """Checkpoints 1.5 s of solve time apart, the bound ``gap`` below the incumbent at
+    each (``None``: no bound); the number of calls after each. The clock is moved
+    through ``SOLVE_START``, so no second is waited."""
+    m = _model()
+    d, x0, pool = _driver(m)
+    d.wait_for_bound = wait
+    out = []
+    for i, g in enumerate(gaps):
+        lb = None if g is None else pool[0].obj - g
+        with _scoped(False, start_ago=10.0 + 1.5 * i, left=left):
+            d.run(10 * (i + 1), x0, x0, pool, 0, lb, time_limit_per_call=2.0, verify=_verify(m))
+        out.append(len(d.log))
+        if d.log:
+            break
+    return out
+
+
+def test_waits_while_the_bound_is_closing_the_gap():
+    # no bound yet: the native kernel waits, the Python tree does not
+    assert _bound_run([None], wait=True) == [0]
+    assert _bound_run([None], wait=False) == [1]
+    # half the gap closes at every checkpoint: about to finish, never started
+    assert _bound_run([8, 4, 2, 1], wait=True) == [0, 0, 0, 0]
+    # the bound does not move: started as soon as that is known
+    assert _bound_run([8, 8], wait=True) == [0, 1]
+    # it moves, but far too slowly to finish
+    assert _bound_run([8, 7.99], wait=True) == [0, 1]
+    # closing, but not before the deadline
+    assert _bound_run([8, 7], wait=True, left=5.0) == [0, 1]
+    # and the gap is closed already
+    assert _bound_run([0, 0], wait=True) == [0, 0]
+
+
 def test_runs_in_the_native_solve_and_is_attributed(monkeypatch):
+    # tspn05 finishes at once, which is what the search stays out of by itself
+    monkeypatch.setattr(lns.BoundSpeed, "finishing", lambda self, *a: False)
     monkeypatch.setattr(lns, "INT_NBH_MIN_SLICE_S", 0.0)
     m = from_nl(os.path.join(CORPUS, "tspn05.nl"))
     r = m.solve(time_limit=60, heuristics={KEY: True})

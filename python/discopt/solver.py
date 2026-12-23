@@ -2729,6 +2729,7 @@ def _native_kernel_lns_hook(
     from discopt._relax import lns as _lns
 
     driver = _lns.InTreeLns(model, keys)
+    driver.wait_for_bound = True
     every = 0
     for k in driver.keys:
         f, o = _lns.TREE_FREQ[k]
