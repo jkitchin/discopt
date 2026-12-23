@@ -46,12 +46,12 @@ _INF = 1e20
 
 
 #: Point reuse (``RustBackend._complete``): how many recent points are kept, how many
-#: completion LPs one attempt may solve and for how long, and how many times the cost of
-#: an attempt a feasible probe's search must take for an attempt to be worth it (an
-#: attempt also runs, for nothing, on the infeasible probes).
+#: completion LPs one attempt may solve, and how many times the cost of an attempt a
+#: feasible probe's search must take for an attempt to be worth it (an attempt also runs,
+#: for nothing, on the infeasible probes). The count bounds an attempt; its only clock is
+#: the probe's own limit.
 _REUSE_POINTS = 6
 _REUSE_LPS = 2
-_REUSE_LP_S = 1.0
 _REUSE_WORTH = 5.0
 
 
@@ -593,7 +593,7 @@ class RustBackend:
                 continue
             if cont.size:
                 has = np.diff(Ac.tocsr().indptr) > 0
-                left = min(stop - time.perf_counter(), _REUSE_LP_S)
+                left = stop - time.perf_counter()
                 if left <= 0:
                     return None
                 lps += 1

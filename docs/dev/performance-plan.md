@@ -28532,12 +28532,24 @@ the model now decides (`static_orbitope_first`). Panels, new default against
 
 - MIPLIB-38 + M (62 instances, 20 s, 1 rep, 3 jobs): bar 1 clean on 124 checks, solved
   56 = 56, 0 dual losses, 0 incumbents lost, nodes on the both-certified rows 12,803 ->
-  12,639, median primal gap 0.0156 -> 0.0069. `enlight8` 211 -> 47 nodes. `neos-911970`
+  12,639, median primal gap 0.0156 -> 0.0069. `neos-911970`
   52.9 -> 54.76, repeated 4 times: 52.6-52.9 against 54.75-54.76 (section 202.3 left that
   gap open). `mik-250-20-75-5` and `neos-2624317-amur` changed sides in the single rep and
   in the repeats in both directions, with no generator found: they finish at the limit.
 - MINLP corpus (74 in-repo + 5 #2674 `.nl`, 30 s): 0 problems, certified 61 = 61, none
   gained or lost, 151 incumbent checks.
+
+Re-measured after the merge with `main` (`b3a8150e`; #2795 finds orbitopes in any column
+order), 62 instances, 2 reps, 3 jobs on a busy machine: 248 checks, no wrong bound, no
+incumbent lost, solved 113 against 111 counting the bimodal rows. `mik-250-20-75-5` read as a
+certificate lost in both reps; no symmetry is found there, and alone on the machine both
+arms certify 5 of 5 with identical trees (2,726 nodes), so that was load. Where symmetry is
+found, 8 row/column orderings at 20 s: `neos-911970` has the better bound in 7 and the worse
+in 1 (54.30 -> 53.35), one ordering certified; `enlight8` certifies in all 8 in both arms,
+total nodes 4,803 -> 6,027, fewer in 2, more in 5, equal in 1. *Retracted:* the first
+panel's `enlight8` 211 -> 47 nodes, quoted as a gain, was one ordering. IIS re-check there,
+12 smallset instances: Rust complete and certified 12, HiGHS 11, wall 828 against 834 s, all
+24 answers pass the checker.
 
 ### 210.3 Falsified on the way (binding)
 
@@ -28551,3 +28563,6 @@ the model now decides (`static_orbitope_first`). Panels, new default against
 - **Refuted fixings flipped in randomized rounding, an earlier first-root basis,
   propagation in the repair dive, integer moves when reusing a point, and search-first
   inside sub-MIPs**: each measured no gain on the captured probes; dropped.
+- **A 1 s clock on the point-reuse completion LPs.** It never bound (309 LPs on 7 instances,
+  longest 0.22 s), and a capped slice of the time left makes the answer depend on machine
+  speed (#1187). Removed: the count (2 per attempt) bounds the attempt.
