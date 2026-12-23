@@ -151,3 +151,25 @@ def test_the_opt_out_restores_the_enclosure_and_garbage_is_refused(monkeypatch):
     assert T.monomial_slack_enabled()
     with pytest.raises(ValueError, match="DISCOPT_TANGENT_MONOMIAL_SLACK='maybe'"):
         slack("maybe")
+
+
+def test_an_exact_slope_is_charged_nothing_however_far_the_column_reaches():
+    """``s`` enters as ``1*s`` alone, so its slope cannot round. Charging it a flat few
+    ulps over ``s <= 1e6`` cost ``test_1561``'s witness its certificate."""
+    m = Model()
+    x = m.continuous("x", shape=(2,), lb=0, ub=4)
+    s = m.continuous("s", lb=0, ub=1e6)
+    m.subject_to(x[0] ** 2 + x[1] ** 2 + s <= 32.0 - 8e-6)
+    m.subject_to(0.1 * x[0] * 3 + 0.1 * s + x[1] ** 2 <= 9.0)
+    m.minimize(s)
+    ev = make_evaluator(m)
+    state = T._row_errors(ev)
+    p = np.array([3.9999995, 3.7, 0.3])
+    f, jac = ev.evaluate_constraints(p), np.asarray(ev.evaluate_jacobian(p))
+    near, far = np.array([4.0, 4.0, 1.0]), np.array([4.0, 4.0, 1e6])
+    exact = state.monomials(0)
+    assert exact.error(p, near, f[0], jac[0]) == exact.error(p, far, f[0], jac[0]) < 1e-13
+    # ``0.1*x*3`` has a coefficient that is itself rounded, ``0.1*s`` has not; the slope of
+    # ``x**2`` is two products and their sum.
+    slope_ops = dict(zip(state.monomials(1)._cols.tolist(), state.monomials(1)._slope_ops.tolist()))
+    assert slope_ops == {0: 1, 1: 2, 2: 0}

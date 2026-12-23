@@ -619,12 +619,17 @@ class _Monomials:
 
     The expansion is exact (rational arithmetic) up to rounding each ``c_k`` once. The
     value and slopes it gives at a point are sums of ``m`` products, so each is within
-    ``(m + degree + 1) u`` of the truth relative to the sum of its terms' magnitudes
-    (Higham, section 3.1), ``m`` being the number of terms *in that sum*. The evaluator's
-    distance from them is measured, so nothing is assumed about how it orders the body.
+    ``(m - 1 + r) u`` of the truth relative to the sum of its terms' magnitudes (Higham,
+    section 3.1), ``m`` being the number of terms *in that sum* and ``r`` the most
+    roundings in one of them. The evaluator's distance from them is measured, so nothing
+    is assumed about how it orders the body.
+
+    Only an operation that can round is counted. The slope of a column that enters as
+    ``1*s`` alone is exact and is charged nothing: a flat allowance of six roundings over
+    ``s <= 1e6`` relaxed the cuts of ``test_1561``'s witness enough to lose its certificate.
     """
 
-    def __init__(self, terms: dict[tuple[int, ...], float]):
+    def __init__(self, terms: dict[tuple[int, ...], float], inexact: set[tuple[int, ...]]):
         self._cols = np.array(sorted({j for key in terms for j in key}), dtype=np.intp)
         at = {int(j): k for k, j in enumerate(self._cols)}
         pad = self._cols.size  # the slot of a constant 1
@@ -632,7 +637,16 @@ class _Monomials:
         self._coef = np.array(list(terms.values()), dtype=np.float64)
         rows = [[at[j] for j in key] + [pad] * (self._degree - len(key)) for key in terms]
         self._factors = np.array(rows, dtype=np.intp).reshape(len(terms), self._degree).T
-        self._counts = np.bincount(self._factors.ravel(), minlength=pad + 1)[:pad]
+        # Roundings of a term's slope in one of its columns: a product of ``len(key)``
+        # numbers, one more if the coefficient was itself rounded. Its value has one more.
+        ops = np.array([max(len(key) - 1, 0) + (key in inexact) for key in terms], dtype=np.intp)
+        degrees = np.array([len(key) for key in terms], dtype=np.intp)
+        self._value_ops = max(len(terms) - 1, 0) + int(np.max(ops + (degrees > 0), initial=0))
+        counts = np.bincount(self._factors.ravel(), minlength=pad + 1)[:pad]
+        worst = np.zeros(pad + 1, dtype=np.intp)
+        for factor in self._factors:
+            np.maximum.at(worst, factor, ops)
+        self._slope_ops = counts - 1 + worst[:pad]
 
     @classmethod
     def compile(cls, run: _RunningError) -> Optional[_Monomials]:
@@ -719,12 +733,15 @@ class _Monomials:
             polys.append(poly)
         lo, hi = _MONOMIAL_RANGE
         terms = {}
+        inexact = set()
         for key, c in (polys[-1] or {}).items():
             if c:
                 if not lo <= abs(c) <= hi:
                     return None
                 terms[key] = float(c)
-        return cls(terms)
+                if Fraction(terms[key]) != c:
+                    inexact.add(key)
+        return cls(terms, inexact)
 
     def error(
         self, x: np.ndarray, dist: np.ndarray, func_val: float, grad: np.ndarray
@@ -738,13 +755,13 @@ class _Monomials:
             return None
         # ``FLOAT_EPS`` is twice the unit roundoff ``u``: the spare factor covers the
         # magnitudes being computed too and the second-order terms.
-        eps, extra = FLOAT_EPS, self._degree + 1
+        eps = FLOAT_EPS
         n = self._cols.size
         vals = at[self._factors]
         with np.errstate(over="ignore", invalid="ignore"):
             terms = self._coef * np.prod(vals, axis=0)
             err = abs(float(terms.sum()) - float(func_val))
-            err += (terms.size + extra) * eps * float(np.abs(terms).sum())
+            err += self._value_ops * eps * float(np.abs(terms).sum())
             slope, size = np.zeros(n), np.zeros(n)
             for f in range(self._degree):
                 part = self._coef * np.prod(np.delete(vals, f, axis=0), axis=0)
@@ -752,7 +769,7 @@ class _Monomials:
                 size += np.bincount(self._factors[f], np.abs(part), minlength=n + 1)[:n]
             off = np.abs(grad)  # where the body has no variable the true slope is 0
             off[self._cols] = np.abs(slope - grad[self._cols])
-            off[self._cols] += (self._counts + self._degree + extra) * eps * size
+            off[self._cols] += self._slope_ops * eps * size
             nz = off > 0.0
             err += float(off[nz] @ dist[nz])
         # Differences, sums and the dot product above round as well, each term a few times.
