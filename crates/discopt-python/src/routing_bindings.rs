@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use discopt_core::routing::{price_routes, RouteCut, RouteProblem};
-use discopt_core::routing_ng::price_exact;
+use discopt_core::routing_ng::{enumerate, price_exact};
 use numpy::PyReadonlyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -33,11 +33,14 @@ type PyRoutes = (Vec<(f64, Vec<usize>)>, Option<f64>, usize, Vec<Vec<usize>>);
 /// in `together`. With `exact`, only routes cheaper than `cutoff` are returned, and no
 /// elementary route is cheaper than `bound` (`None` when a limit was hit); with an infinite
 /// `cutoff` the first route is the cheapest. `near` gives each node's starting memory for
-/// the ng-route relaxation; the enlarged memories come back. Released GIL.
+/// the ng-route relaxation; the enlarged memories come back. With `all_below = k`, every
+/// route that costs at most `cutoff` is returned and `bound` is `cutoff`, or none and `None`
+/// when there are more than `k` or a limit was hit. Released GIL.
 #[pyfunction]
 #[pyo3(signature = (n, cost, time, demand, capacity, open, close, conflicts, cuts, keep=5,
                     exact=true, max_labels=20_000_000, time_limit_s=None, required=Vec::new(),
-                    together=Vec::new(), cutoff=f64::INFINITY, near=Vec::new()))]
+                    together=Vec::new(), cutoff=f64::INFINITY, near=Vec::new(),
+                    all_below=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn price_routes_py(
     py: Python<'_>,
@@ -58,6 +61,7 @@ pub fn price_routes_py(
     together: Vec<(usize, usize)>,
     cutoff: f64,
     near: Vec<Vec<usize>>,
+    all_below: Option<usize>,
 ) -> PyResult<PyRoutes> {
     if n == 0 || n > 128 {
         return Err(PyValueError::new_err("price_routes: 1 to 128 nodes"));
@@ -118,7 +122,12 @@ pub fn price_routes_py(
         .map(|t| Instant::now() + Duration::from_secs_f64(t.clamp(0.0, 1e9)));
     let stop = || end.is_some_and(|e| Instant::now() >= e);
     let (routes, bound, labels) = py.allow_threads(|| {
-        if exact {
+        if let Some(most) = all_below {
+            match enumerate(&p, cutoff, &memory, max_labels, most, &stop) {
+                Some(all) => (all, Some(cutoff), 0),
+                None => (Vec::new(), None, 0),
+            }
+        } else if exact {
             let r = price_exact(&p, keep, cutoff, &mut memory, max_labels, &stop);
             (r.routes, r.bound, r.labels)
         } else {

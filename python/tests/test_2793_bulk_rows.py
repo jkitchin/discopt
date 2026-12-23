@@ -154,9 +154,11 @@ def test_a_model_read_from_mps(driver, tmp_path):
     assert r.objective == pytest.approx(ref.objective)
 
 
-def test_the_advisor_leaves_a_model_with_bulk_rows_alone():
+def test_the_advisor_lists_only_dantzig_wolfe_for_bulk_rows():
     m = two_stage()
-    assert [c.method.value for c in m.analyze_decomposition().candidates()] == ["none"]
+    advisor = m.analyze_decomposition()  # the other generators do not see those rows
+    assert {c.method.value for c in advisor.candidates()} == {"none", "dantzig_wolfe"}
+    assert advisor.recommendation().recommendation.value == "none"
     res = m.solve(decomposition="auto")
     assert res.gap_certified and res.objective == pytest.approx(11.0)
 

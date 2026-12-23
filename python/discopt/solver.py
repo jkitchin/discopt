@@ -12623,6 +12623,16 @@ def _declared_box_tightening(model: Model, deadline: Optional[float] = None):
     return tighten_nonlinear_bounds(model, raw_lb, raw_ub, deadline=deadline)
 
 
+def _declared_box_check(model: Model):
+    """:func:`_declared_box_tightening` without the row rules: only whether the declared
+    box is empty or holds no integer."""
+    from discopt._relax.nonlinear_bound_tightening import tighten_nonlinear_bounds
+
+    lb, ub = flat_variable_bounds(model)
+    deadline = getattr(model, "_solve_deadline", None)
+    return tighten_nonlinear_bounds(model, lb, ub, rules=(), deadline=deadline)
+
+
 def _free_column_lp_cert_enabled() -> bool:
     """See :func:`discopt._relax.mccormick_lp.free_column_lp_cert_enabled` (#1869 (b))."""
     from discopt._relax.mccormick_lp import free_column_lp_cert_enabled
@@ -22563,9 +22573,17 @@ def solve_model(
     # ``time_limit``, clamped to what is actually left. Truncation only weakens
     # the box.
     _nbt_budget_s = min(min(max(0.15 * float(time_limit), 2.0), 30.0), _remaining_budget())
-    _declared_tightening = _declared_box_tightening(
-        model, deadline=_role2_deadline(time.perf_counter() + _nbt_budget_s)
-    )
+    # Dantzig-Wolfe reads the rows as written and proves infeasibility itself, so on a
+    # linear model the row rules here, and the cuts added below, only cost time (#2793).
+    from discopt.modeling.core import _is_fast_linear_quadratic_family
+
+    _dw_linear = decomposition == "dantzig_wolfe" and _is_fast_linear_quadratic_family(model)
+    if _dw_linear:
+        _declared_tightening = _declared_box_check(model)
+    else:
+        _declared_tightening = _declared_box_tightening(
+            model, deadline=_role2_deadline(time.perf_counter() + _nbt_budget_s)
+        )
     _check_finite_bounds(model, _declared_tightening)
     _spent = _budget_spent_result("the scaling diagnostics")
     if _spent is not None:
@@ -22669,7 +22687,7 @@ def solve_model(
     from discopt._relax import shared_service as _shared_service
 
     _svc_groups = None
-    if _shared_service.enabled() and _presolve_deadline.afford("shared_service"):
+    if not _dw_linear and _shared_service.enabled() and _presolve_deadline.afford("shared_service"):
         _svc_groups = _shared_service.detect(model)
 
     _soc_caller_model = model
@@ -22710,7 +22728,7 @@ def solve_model(
     # early keeps the rows already built (each is valid on its own).
     from discopt._relax import bigm_hull as _bigm_hull
 
-    if _bigm_hull.enabled() and _presolve_deadline.afford("bigm_hull"):
+    if not _dw_linear and _bigm_hull.enabled() and _presolve_deadline.afford("bigm_hull"):
         _hull_src = model
         model, _hull_report = _bigm_hull.add_hull_cuts(
             model,

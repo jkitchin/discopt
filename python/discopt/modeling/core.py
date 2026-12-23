@@ -6599,6 +6599,12 @@ def _walk_degree_profile(model) -> tuple[float | None, bool]:
     return obj_degree, True
 
 
+def _has_pricing_oracles(options) -> bool:
+    """Whether ``dantzig_wolfe_options`` (a dict or a ``DantzigWolfeConfig``) holds any."""
+    got = options.get("oracles") if isinstance(options, dict) else getattr(options, "oracles", ())
+    return bool(got)
+
+
 def _is_fast_linear_quadratic_family(model) -> bool:
     """True for LP/MILP/QP/MIQP: linear constraints and a linear-or-quadratic objective
     (the JAX-free solve families). Used to skip the JAX-importing incumbent-verification
@@ -11045,9 +11051,7 @@ class Model:
         if isinstance(shape, int):
             shape = (shape,)
         var = self.binary(name, shape=shape)
-        if shape == () or shape == (1,):
-            return BooleanVar(var)
-        return BooleanVarArray(var)
+        return _wrap_boolean(var)
 
     def logical(
         self,
@@ -11709,6 +11713,8 @@ class Model:
             and incumbent_callback is None
             and node_callback is None
             and cut_callback is None
+            # Like the callbacks: pricing oracles speak the user's coordinates.
+            and not _has_pricing_oracles(kwargs.get("dantzig_wolfe_options"))
         ):
             _solve_args = dict(
                 time_limit=time_limit,
@@ -16391,21 +16397,53 @@ class BooleanVar(LogicalExpression):
         return f"BooleanVar({getattr(self.variable, 'name', self.variable)})"
 
 
-class BooleanVarArray:
-    """Array of BooleanVars backed by a single array-shaped binary Variable."""
+class _BooleanVarOfOne(BooleanVar):
+    """A boolean of shape ``(1,)``: usable as a scalar and as an array of one.
 
-    def __init__(self, variable):
-        self.variable = variable
-        self._size = variable.size
+    It is a :class:`BooleanVar` so that it can be used as one, and it indexes and
+    iterates so that ``Y[i] for i in range(n)`` does not depend on ``n``. A scalar
+    ``BooleanVar`` has none of these methods, which is how ``atleast(k, y)`` tells
+    one operand from a list of them.
+    """
 
     def __getitem__(self, idx) -> BooleanVar:
         return BooleanVar(self.variable[idx])
 
     def __len__(self) -> int:
-        return int(self._size)
+        return 1
 
     def __iter__(self):
-        for i in range(self._size):
+        return iter([self[0]])
+
+
+def _wrap_boolean(variable) -> Union[BooleanVar, "BooleanVarArray"]:
+    """The boolean view of a binary variable or of an element or slice of one."""
+    shape = _known_shape(variable)
+    if shape == (1,):
+        return _BooleanVarOfOne(variable)
+    return BooleanVarArray(variable) if shape else BooleanVar(variable)
+
+
+class BooleanVarArray:
+    """Array of BooleanVars backed by a single array-shaped binary Variable.
+
+    Indexes like the variable behind it: a single element is a :class:`BooleanVar`,
+    and a slice or a row of a 2-D array is another ``BooleanVarArray``. ``len`` and
+    iteration run over the first axis.
+    """
+
+    def __init__(self, variable):
+        self.variable = variable
+        self._shape = _known_shape(variable)
+
+    def __getitem__(self, idx) -> Union[BooleanVar, "BooleanVarArray"]:
+        return _wrap_boolean(self.variable[idx])
+
+    def __len__(self) -> int:
+        return int(self._shape[0])
+
+    def __iter__(self):
+        for i in range(len(self)):
             yield self[i]
 
 

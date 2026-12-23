@@ -496,7 +496,7 @@ def test_nonconvex_blocks_match_the_default_solve():
 def test_neighborhood_heuristic_completes_a_mixed_integer_point():
     """Lot sizing: the optimum is no combination of single columns per product, so the other
     heuristics miss it at the root; fixing the settled setups finds a better point."""
-    off = dict(diving="none", rounding=False, max_nodes=1)
+    off = dict(diving="none", rounding=False, max_nodes=1, handover=False)
     base = solve_dantzig_wolfe(lot_sizing(2, P=4, T=6), neighborhood=False, **off)
     res = solve_dantzig_wolfe(lot_sizing(2, P=4, T=6), **off)
     assert res.objective < base.objective - 1.0
