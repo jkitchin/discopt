@@ -717,6 +717,13 @@ class Expression:
     # ``ValueError: Input operand 1 does not have enough dimensions``.
     __array_ufunc__ = None
 
+    # The same request to pandas (a ``Series`` has priority 3000, a ``DataFrame``
+    # 4000). Without it ``series * x`` looped over the Series and returned a Series of
+    # expressions, whose ``<= 2`` then failed with "A Constraint has no truth value",
+    # while ``x * series`` worked. (``df @ x`` has no such hook: pandas always answers
+    # it itself. ``Constraint.__bool__`` says what to write instead.)
+    __pandas_priority__ = 10000
+
     # ``copy.deepcopy`` and ``pickle`` walk an object graph recursively, a few
     # interpreter frames per level, so an expression a loop built (``e = e + x[i]``)
     # -- a chain as deep as the loop is long -- raised ``RecursionError`` at a few
@@ -1404,6 +1411,22 @@ class Expression:
             return f"${self}$"
 
 
+def _refuse_masked(value, where: str) -> None:
+    """Refuse a NumPy masked array with a masked entry, given to *where*.
+
+    ``np.asarray`` drops the mask and hands back whatever number is stored under it,
+    so an entry the caller marked as missing silently became data. A masked array
+    with nothing masked is an ordinary array.
+    """
+    if isinstance(value, np.ma.MaskedArray) and np.ma.is_masked(value):
+        n = int(np.ma.count_masked(value))
+        raise ValueError(
+            f"{where}: the masked array has {n} masked (missing) "
+            f"entr{'y' if n == 1 else 'ies'}, which would be read as the number stored "
+            "under the mask. Fill them (`arr.filled(value)`) or drop those elements."
+        )
+
+
 def _non_numeric_constant_message(value) -> str:
     """The refusal for a ``None``/string operand (#1628), naming what was passed."""
     if value is None:
@@ -1536,6 +1559,8 @@ class Constant(Expression):
         if isinstance(value, np.ndarray):
             if value.dtype.kind in "US":
                 raise TypeError(_non_numeric_constant_message(value))
+            if type(value) is not np.ndarray:
+                _refuse_masked(value, "an expression")
             self.value = value.astype(np.float64)
         elif type(value) is float:
             # A Python float is already float64, so the `dtype=` kwarg only makes
@@ -1657,6 +1682,7 @@ def _readonly_bound(
             f"{_bound_context(what, name, side)}: None is not a bound; use the "
             "default (or +/- an explicit value)"
         )
+    _refuse_masked(value, _bound_context(what, name, side))
     if np.iscomplexobj(value):
         # np.asarray(..., dtype=float64) drops the imaginary part with only a
         # ComplexWarning, so a complex bound became a silently different box.
@@ -2212,6 +2238,8 @@ class Variable(Expression):
         # should ever write into it in place.
         prev_lb.flags.writeable = False
         prev_ub.flags.writeable = False
+        _refuse_masked(value, f"{self.name}.fix() value")
+        _refuse_masked(where, f"{self.name}.fix() where")
         target = np.broadcast_to(np.asarray(value, dtype=np.float64), self.shape)
 
         if where is None:
@@ -2440,6 +2468,7 @@ def _own_index(index):
                 return tuple(_own_index(i) for i in index)
         return index
     if isinstance(index, (np.ndarray, list)):
+        _refuse_masked(index, "an index")
         return index.copy()
     return index
 
@@ -4702,7 +4731,10 @@ class Constraint:
             "expressions build a Constraint (they do not compare values), so "
             "using one in a boolean context (if/while/assert, 'in', bool()) is "
             "almost always a mistake. Add it with m.subject_to(...); to test an "
-            "expression's identity use 'is' or a set/dict keyed by the object."
+            "expression's identity use 'is' or a set/dict keyed by the object. "
+            "If you wrote no such test, an array library on the left of the operator "
+            "may have (df @ x, xarray * x, masked >= x): convert it with .to_numpy() "
+            "(or np.asarray), or put the discopt expression first."
         )
 
 
@@ -5244,7 +5276,7 @@ class Parameter(Expression):
         self.name = name
         # Through the setter, so `_shape` is populated by the one path that
         # maintains it (see the setter).
-        self.value = np.asarray(value, dtype=np.float64)
+        self.value = value  # type: ignore[assignment]  # the setter normalises
         self.model = model
 
     @property
@@ -5270,6 +5302,7 @@ class Parameter(Expression):
         parameter, so silently accepting a new shape would leave those
         inconsistent with the model. Re-declare the parameter instead.
         """
+        _refuse_masked(new_value, f"Parameter {self.name!r}")
         # A copy: a caller that reuses its array must not change the parameter.
         arr = np.array(new_value, dtype=np.float64)
         if hasattr(self, "_value") and arr.shape != self._value.shape:
@@ -9911,6 +9944,8 @@ class Model:
 
         if sense not in ("<=", "==", ">="):
             raise ValueError(f"Invalid sense '{sense}'. Expected '<=', '==', or '>='.")
+        _refuse_masked(A, "add_linear_constraints A")
+        _refuse_masked(b, "add_linear_constraints b")
 
         # Convert to CSR. A sparse input may store several entries for one row and
         # column; they are summed *exactly* here (#2258), before any path reads the
@@ -10018,6 +10053,7 @@ class Model:
         sense : str, default "minimize"
             ``"minimize"`` or ``"maximize"``.
         """
+        _refuse_masked(c, "add_linear_objective c")
         c = np.asarray(c, dtype=np.float64).flatten()
         if c.shape[0] != x.size:
             raise ValueError(
@@ -10070,6 +10106,8 @@ class Model:
         import scipy.sparse as sp
 
         n = x.size
+        _refuse_masked(c, "add_quadratic_objective c")
+        _refuse_masked(Q, "add_quadratic_objective Q")
         c = np.asarray(c, dtype=np.float64).flatten()
         if c.shape[0] != n:
             raise ValueError(f"c has {c.shape[0]} elements but variable '{x.name}' has size {n}.")

@@ -50,6 +50,20 @@ The release procedure that produces these entries is documented in
   it had not been branched on, and could close the branch that held the optimum. It affected
   models with interchangeable parts, such as identical bins, solved on the Rust engine since
   2026-12-21. The default HiGHS route for MILPs does not use this code.
+- **`dm.if_else` and hull disjunctions over array variables are fast.** A condition such as
+  `x[0] * x[1] <= 1` was relaxed with a division by about 1e-8 that the same condition on
+  scalar variables did not need, so small models ran into the time limit. Array elements now
+  take the division-free forms, also in nested disjunctions, and so do nonconvex conditions
+  with `exp`, `log` or `sin` (`DISCOPT_HULL_LIFT_NONCONVEX`, on by default; `=0` turns it off).
+- **`time_limit` is kept when nodes tighten bounds.** Each node could take up to 3 s for it
+  whatever time was left, so a 12 s limit could return after 15 s.
+- **NumPy masked arrays with masked entries are refused.** The mask was dropped and the number
+  stored under it used, in coefficients, bounds, parameters, `fix`, indices, bulk rows and
+  `initial_solution`. Fill them first, e.g. with `.filled(value)`. A masked array with nothing
+  masked still works.
+- **A pandas object on the left works.** `series * x` and `series >= x` build the same
+  expression as with `x` first. `df @ x` cannot be supported from discopt's side; its error now
+  says to use `df.to_numpy()`.
 - **The Rust MILP engine no longer restarts without end (#2853).** A restarted search counted
   the same pairs of equal or complementary binaries as progress each time and restarted at the
   root again. MIPLIB's fiber made 45 restarts and stayed open at 20 s; it certifies in about 2 s.
@@ -59,6 +73,11 @@ The release procedure that produces these entries is documented in
   enclosure (135 ms on `smallinvDAX`). A tighter bound for polynomial rows now sits between
   the two; the 30 `smallinvDAX` instances certify within 30 s again.
   `DISCOPT_TANGENT_MONOMIAL_SLACK=0` turns it off.
+- **Convex models that assign items to interchangeable clusters solve faster (#2838).** The
+  outer-approximation route searched every relabelling of the clusters. It now finds clusters
+  that can be swapped without changing the model, checks each swap exactly, and removes the
+  copies. `netmod_kar1` certifies within 30 s again. `DISCOPT_OA_BLOCK_SYMMETRY=0`
+  turns it off.
 - **Large models no longer run past `time_limit` in the geometric-programming check (#2846).**
   The check searched the whole variable list once per variable use. `dtoc5` (99,999 variables),
   still running 60 s past a 30 s limit before, now returns in 31 s. Also fixed: declaring new

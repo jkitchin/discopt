@@ -1476,7 +1476,7 @@ class SolverTuning:
     ON certifies correctly. Audit row in ``docs/dev/flag-retirement-audit.md``."""
 
     hull_lift_nonconvex: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_HULL_LIFT_NONCONVEX", default=False)
+        default_factory=lambda: _env_flag("DISCOPT_HULL_LIFT_NONCONVEX", default=True)
     )
     """Hull a nonconvex NON-polynomial disjunct row by the eps-free lifted perspective
     (``DISCOPT_HULL_LIFT_NONCONVEX``, #2614; bound-changing on the ``"hull"`` route).
@@ -1486,24 +1486,19 @@ class SolverTuning:
     ``1 / ((1 - eps) y + eps)`` is fixed at ``1e8`` (its square ``1e16``) when the
     disjunct is off. On the spatial kernel those columns keep infeasible node LPs from
     certifying, so such regions stay undecided at their parent's bound. With this on,
-    such a row gets ``y g(t) <sense> y rhs`` with ``v = y t`` and ``t`` in the
-    disjunct's own box (``_lifted_nonconvex_hull_row``): exact at ``y`` in ``{0, 1}``,
-    no eps. A row the detector proves convex keeps the eps-perspective (lifting convex
-    ``exp`` rows is what lost GDPlib ``eight_process`` its certificates under the
-    retired ``DISCOPT_HULL_LIFTED_PERSPECTIVE``).
+    such a row gets ``y g(t) <sense> y rhs`` with ``t = v + r (1 - y)`` in the
+    disjunct's own box, ``r`` its point nearest 0 (``_lifted_nonconvex_hull_row``):
+    exact at ``y`` in ``{0, 1}``, no eps. A row the detector proves convex keeps the
+    eps-perspective: lifting convex ``exp`` rows is what lost GDPlib ``eight_process``
+    its certificates under the retired ``DISCOPT_HULL_LIFTED_PERSPECTIVE``.
 
-    **Default OFF, why** (graduated and reverted 2026-12-18 on review of #2633).
-    Section 5 panel 2 (104 items: #1858 battery seeds and the Pyomo GDP examples)
-    and its GDPlib arm were cert-clean and helpful (188 -> 203 of 208 and 2 -> 4 of
-    18 certified, 0 lost; GDPlib ``syngas`` certified). Review found a shape those
-    panels lacked: two lifted disjuncts competing over the same region (``x, z in
-    [-2, 3]``, ``exp(0.4 x z) <= 1.1`` v ``cos(x + z) >= 0.6`` v a linear disjunct,
-    ``min x + z``) certifies in 13 nodes with the eps-perspective and times out at
-    30 s (about 500k nodes, gap about 5e-3) lifted. The bound stays valid, so it is
-    bar 2 (harmful), not bar 1. Adding the two linear McCormick rows of ``v = y t``
-    did not move that bound (falsified: the kernel's propagation of ``t`` is not
-    the cause). What would change it: the cause of that stall found and fixed, then
-    a corpus-wide flag ON vs OFF panel. Row in ``docs/dev/flag-retirement-audit.md``."""
+    **Default ON since 2026-12-23; ``=0`` restores the eps-perspective.** It graduated
+    on 2026-12-18 and was reverted the same day on review of #2633: with the link
+    written ``v = y t``, ``t`` was free over its box while its disjunct was off, and the
+    kernel branched on it without end (two lifted disjuncts over one region: 130k-500k
+    nodes and a time limit, against 13 nodes with the eps-perspective). The affine link
+    pins ``t`` there; that model takes 11 nodes. The panel that re-graduated it is in
+    its row in ``docs/dev/flag-retirement-audit.md``."""
 
     hull_homogenize_convex: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_HULL_HOMOGENIZE_CONVEX", default=True)
@@ -1534,7 +1529,7 @@ class SolverTuning:
     every incumbent verified on the declared model) it was cert-clean (316 hull
     solves, 0 wrong optima, 0 bounds past the reference) and certified 142 -> 154 of
     158 with 0 lost; wall SGM 6.06 -> 3.02 s, 43 items faster and 2 slower (both
-    still certified). ``hull_lift_nonconvex`` stays OFF. Row in
+    still certified). Row in
     ``docs/dev/flag-retirement-audit.md``."""
 
     hull_exact_perspective: bool = field(

@@ -8187,6 +8187,39 @@ def _resolve_lp_nlp_bb_backend(milp_solver: str, *, shot_profile: bool) -> str:
     )
 
 
+def _break_block_symmetry(decomp: _DecomposedProblem, deadline: float) -> int:
+    """Shrink ``decomp``'s box by the model's verified block symmetry
+    (:mod:`discopt._relax.block_symmetry`); returns the number of binaries fixed.
+
+    The optimal value and feasibility of the model do not change, so the master's bound
+    and an ``infeasible`` verdict stay statements about the model.
+    """
+    from discopt._relax.block_symmetry import (
+        block_symmetry_enabled,
+        break_block_symmetry,
+        poly_model,
+    )
+
+    if not block_symmetry_enabled() or not decomp.int_indices:
+        return 0
+    if decomp.oa_has_unclassified_constraints:  # a condition no row shows
+        return 0
+    source = poly_model(
+        decomp.evaluator, decomp.lb, decomp.ub, decomp.int_indices, decomp.constraint_senses
+    )
+    found = None if source is None else break_block_symmetry(source, deadline)
+    if found is None:
+        return 0
+    decomp.lb, decomp.ub = found.lb, found.ub
+    logger.info(
+        "LP/NLP BB: %s interchangeable blocks; fixed %d binaries, tightened %d dominated bounds",
+        "+".join(str(len(rows[0])) for rows in found.groups),
+        found.n_fixed,
+        found.n_dominated,
+    )
+    return found.n_fixed
+
+
 @_honours_abs_gap_tolerance
 def solve_lp_nlp_bb(
     model: Model,
@@ -8303,6 +8336,7 @@ def solve_lp_nlp_bb(
     empty = _empty_box_verdict(decomp, t_start)
     if empty is not None:
         return empty
+    _break_block_symmetry(decomp, t_start + time_limit)
     integer_binary_expansion = _build_integer_binary_expansion(
         decomp,
         enabled=bool(integer_to_binary and add_no_good_cuts),

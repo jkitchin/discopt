@@ -11692,7 +11692,7 @@ fn solve_milp_node_search(
                     // Not HiGHS's count: its extra rounds after root RENS add to
                     // `nseparounds`, while here the pass after RENS starts again at 1,
                     // so a root restarted after it gets one round. Counting as HiGHS
-                    // does was measured harmful (performance-plan section 217).
+                    // does was measured harmful (performance-plan section 218).
                     TOP_ROOT_SEPA_ROUNDS.with(|r| r.set(round + 1));
                 }
                 let root = {

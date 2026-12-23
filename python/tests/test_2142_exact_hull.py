@@ -238,7 +238,7 @@ def test_polynomial_monomials():
     assert _polynomial_monomials(-(x**2) * y) == {("x", "x", "y"): -1.0}
     assert _polynomial_monomials((x + 1) ** 2) == {("x", "x"): 1.0, ("x",): 2.0, (): 1.0}
     assert _polynomial_monomials(x**0) == {(): 1.0}
-    for bad in (x / y, dm.exp(x), x**0.5, x**-1, a[0] * x, p * x, x**9, dm.sqrt(x)):
+    for bad in (x / y, dm.exp(x), x**0.5, x**-1, a * x, a[:1] * x, p * x, x**9, dm.sqrt(x)):
         assert _polynomial_monomials(bad) is None, bad
 
 
