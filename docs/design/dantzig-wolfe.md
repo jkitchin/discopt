@@ -59,6 +59,7 @@ tighter than the model's rows gives wrong bounds. That is the caller's contract.
 | `lotsizing` | single-item lot sizing by dynamic programming over inventory levels |
 | `routing` | `RouteOracle`: labelling in Rust, rounded capacity cuts, route enumeration |
 | `enumeration` | settles a node with one MILP over every column that can still matter |
+| `handover` | finishes a small lot-sizing model on the MILP engine after the root |
 | `probing` | fixes binaries whose value cannot improve on the incumbent (lot sizing) |
 | `stabilization` | Wentges, in-out, box step, level bundle |
 | `cuts` | cuts on the original variables; subset-row and other rank-1 cuts |
@@ -102,6 +103,12 @@ every integral solution satisfies them.
 with each setup off and on. A value `v'` for one of them bounds the node by `L(y) + v' - z_g`; when
 that is no better than the incumbent, the setup is fixed in the subtree.
 
+**Handover.** A small lot-sizing model (up to 1,500 columns) goes to the ordinary solve after its root,
+with the fixed setups and the incumbent. Its cuts work on the capacity rows, which pricing never
+sees. The bound it returns is the root's; the tree goes on if the search stopped early.
+
+A model with custom oracles is solved in the user's coordinates: `Model.solve` does not recentre it.
+
 An oracle may define `separate(ref, x, limit)` and return cuts in the original variables.
 `RouteOracle` returns rounded capacity cuts, and only for customers that the coupling rows force
 some vehicle to visit.
@@ -134,11 +141,11 @@ stabilization experiment, the classical test set and the limits of each.
 ## 7. Limits
 
 - Routing: at most 128 nodes per oracle, and the model itself (three-index arcs, one block per
-  vehicle) is the first thing to run out: reading it takes longer than solving it at 50 or more
-  customers. The largest instance tried, 60 customers and 16 vehicles, took 74 s. Long routes with
-  many customers would need bucket graphs.
+  vehicle) takes as long to read as to solve at 60 customers (29 s in all). With 75 customers a
+  gap of 0.15% was left after 140 s, with 89 no feasible point was found. Going further
+  needs faster pricing for long routes (bucket graphs).
 - Lot sizing: pricing is cheap when the data are integral at some power of ten up to 10^4.
   Other data fall back to a MILP per product and round. Tight capacities leave a root gap
-  that no cut tried so far closes. The default solve is faster below about 40 products and
-  usually has the better bound there; from about 80 products this route usually has the better one.
+  that no cut tried so far closes. Up to about 30 products the route is level with the default
+  solve, from about 80 it usually has the better bound; in between the default is often ahead.
 - SOS, indicator and disjunctive constraints must be reformulated first (`gdp_method`).

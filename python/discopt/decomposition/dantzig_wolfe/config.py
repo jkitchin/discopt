@@ -111,6 +111,10 @@ class DantzigWolfeConfig:
     probing
         Where an oracle knows the pricing minimum for both values of its binaries (lot
         sizing), fix those of which only one value can still improve on the incumbent.
+    handover
+        After the root, solve the original model on the MILP engine with the binaries fixed
+        so far and the incumbent. ``"auto"``: small
+        lot-sizing models, where it is faster than the tree; ``True``: every linear model.
     integral_objective_rounding
         Round a bound up when the objective can only take integer values.
     """
@@ -163,6 +167,7 @@ class DantzigWolfeConfig:
     rank1_cuts: bool | str = "auto"
     rank1_memory: bool = True
     enumeration: bool = True
+    handover: bool | str = "auto"
 
     integral_objective_rounding: bool = True
 
@@ -175,6 +180,8 @@ class DantzigWolfeConfig:
         _one_of("diving", self.diving, DIVES)
         if self.rank1_cuts not in (True, False, "auto"):
             raise ValueError("DantzigWolfeConfig.rank1_cuts must be True, False or 'auto'")
+        if self.handover not in (True, False, "auto"):
+            raise ValueError("DantzigWolfeConfig.handover must be True, False or 'auto'")
         if not 0.0 <= self.smoothing_alpha < 1.0:
             raise ValueError("DantzigWolfeConfig.smoothing_alpha must be in [0, 1)")
         for name in ("max_nodes", "max_rounds", "columns_per_block", "max_master_columns"):

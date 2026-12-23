@@ -122,7 +122,7 @@ If no model is given, ask the user to paste their model code or provide a file p
     tighter data gives a wrong bound that nothing can detect.
   - Lot sizing (inventory balance plus setup binaries per product, a shared capacity):
     supported, and priced by a dynamic program when the data are integers or short decimals,
-    but the default solve is faster below about 40 products. Do not recommend it unmeasured.
+    but the default solve is as good or better below about 80 products. Do not recommend it unmeasured.
   - `m.solve(decomposition="auto")` picks this route by itself when all pieces are knapsacks
     in identical copies (bin packing with one or several bin sizes, cutting stock), where it was
     measured to win. Rows added in bulk or read from MPS/LP files count.

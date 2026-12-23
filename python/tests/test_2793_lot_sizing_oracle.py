@@ -265,7 +265,10 @@ def _tight(seed, P=4, T=6):
 def test_fixing_setups_keeps_the_optimum():
     fixed = 0
     for seed in range(4):
-        got = [solve_dantzig_wolfe(_tight(seed), time_limit=60, probing=on) for on in (False, True)]
+        got = [
+            solve_dantzig_wolfe(_tight(seed), time_limit=60, probing=on, handover=False)
+            for on in (False, True)
+        ]
         assert all(q.gap_certified for q in got)
         assert got[1].objective == pytest.approx(got[0].objective, rel=2e-4)
         assert got[0].solver_stats["dantzig_wolfe"]["fixings"] == 0
@@ -283,3 +286,55 @@ def test_models_without_probing_oracles_pay_nothing():
         assert res.gap_certified and stats["nodes"] > 1
         calls.append((stats["nodes"], stats["pricing_calls"], stats["fixings"]))
     assert calls[0] == calls[1]
+
+
+def test_small_models_are_finished_on_the_milp_engine():
+    """Same optimum as the tree, at the root; and a cut-off search leaves a valid bound."""
+    handed = 0
+    for seed in range(4):
+        tree = solve_dantzig_wolfe(_tight(seed), time_limit=60, handover=False)
+        fast = solve_dantzig_wolfe(_tight(seed), time_limit=60)
+        assert tree.gap_certified and fast.gap_certified
+        assert fast.objective == pytest.approx(tree.objective, rel=2e-4)
+        assert tree.solver_stats["dantzig_wolfe"]["handovers"] == 0
+        if fast.solver_stats["dantzig_wolfe"]["handovers"]:
+            handed += 1
+            assert fast.solver_stats["dantzig_wolfe"]["nodes"] == 1
+    assert handed >= 2
+
+
+def test_the_tree_goes_on_when_the_milp_engine_stops_early(monkeypatch):
+    import discopt.modeling.core as core
+    from discopt.decomposition.dantzig_wolfe import handover
+
+    want = _tight(1).solve(time_limit=60)
+    real, stopped = core.Model.solve, []
+
+    def cut_short(self, **kw):
+        res = real(self, **kw)
+        # What a stopped search returns: no point, and a bound below the optimum.
+        res.status, res.gap_certified, res.x = "time_limit", False, None
+        res.bound = 0.97 * want.objective
+        stopped.append(kw["max_nodes"])
+        return res
+
+    monkeypatch.setattr(core.Model, "solve", cut_short)
+    got = solve_dantzig_wolfe(_tight(1), time_limit=60)
+    assert stopped == [handover.MOST_NODES]
+    assert got.gap_certified and got.solver_stats["dantzig_wolfe"]["nodes"] > 1
+    assert got.objective == pytest.approx(want.objective, rel=2e-4)
+
+
+def test_handing_over_any_linear_model_and_the_maximize_sense():
+    from _dw_models import gap, random_mip
+
+    handed = 0
+    for build in (lambda s: gap(s, maximize=True), lambda s: random_mip(s)):
+        for seed in range(6):
+            want = build(seed).solve(time_limit=60)
+            got = solve_dantzig_wolfe(build(seed), time_limit=60, handover=True)
+            assert got.status == want.status and got.gap_certified
+            if want.objective is not None:
+                assert got.objective == pytest.approx(want.objective, rel=2e-4, abs=1e-5)
+            handed += got.solver_stats.get("dantzig_wolfe", {}).get("handovers", 0)
+    assert handed >= 2, handed

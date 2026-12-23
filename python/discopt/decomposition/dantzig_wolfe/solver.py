@@ -54,6 +54,7 @@ from discopt.decomposition.dantzig_wolfe.cuts import (
     symmetrize,
 )
 from discopt.decomposition.dantzig_wolfe.detect import detect_dw_structures, resolve_coupling
+from discopt.decomposition.dantzig_wolfe.handover import at_root as hand_over
 from discopt.decomposition.dantzig_wolfe.master import MasterSolution, RestrictedMaster
 from discopt.decomposition.dantzig_wolfe.pricing import (
     Pricer,
@@ -119,6 +120,7 @@ class DantzigWolfeStats:
     rank1_cuts: int = 0
     enumerations: int = 0
     fixings: int = 0
+    handovers: int = 0
     root_bound: float | None = None
     root_bound_before_cuts: float | None = None
     root_seconds: float = 0.0
@@ -873,7 +875,7 @@ class BranchPriceAndCut:
 
     def try_point(self, x: np.ndarray, source: str) -> bool:
         """Verify ``x`` on the declared model; keep it when it improves the incumbent."""
-        from discopt._tape_nlp_evaluator import make_evaluator
+        from discopt._affine_evaluator import post_solve_evaluator
         from discopt.validation.feasibility import verify_point
 
         rows = self.ref.rows
@@ -885,7 +887,7 @@ class BranchPriceAndCut:
         if rows.linear and float(rows.c @ x) + rows.c0 >= self.upper - 1e-9:
             return False
         if self._evaluator is None:
-            self._evaluator = make_evaluator(rows.model)
+            self._evaluator = post_solve_evaluator(rows.model)
         ver = verify_point(rows.model, x, with_objective=True, evaluator=self._evaluator)
         if not ver.ok or ver.objective is None:
             return False
@@ -1102,6 +1104,8 @@ class BranchPriceAndCut:
             listing.at_node(node, master, sol)
             if cfg.probing and not self._prunable(node.bound):
                 self.stats.fixings += fix_binaries(self, node, master, sol)
+            if node.depth == 0 and not self._prunable(node.bound):
+                hand_over(self, node)
             if self._prunable(node.bound):
                 self.closed = min(self.closed, node.bound)
                 continue

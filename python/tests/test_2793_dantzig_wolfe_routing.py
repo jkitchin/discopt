@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 
+import discopt.modeling as dm
 import numpy as np
 import pytest
 from _dw_models import routing
@@ -338,3 +339,36 @@ def test_rank_one_cuts_are_automatic_only_where_they_are_cheap():
     assert res.gap_certified and res.solver_stats["dantzig_wolfe"]["rank1_cuts"] == 0
     with pytest.raises(ValueError, match="rank1_cuts"):
         solve_dantzig_wolfe(m, oracles=[oracle], rank1_cuts="sometimes")
+
+
+def test_a_pricing_oracle_sees_the_users_coordinates():
+    """A customer that nearly fills a vehicle has a load variable in [997, 1000]. ``solve``
+    used to shift it to [0, 3] first, and the oracle's loads were then outside the block."""
+    from discopt.decomposition.dantzig_wolfe.routing import RouteOracle, flat_columns
+
+    dem, Q = np.array([0.0, 997.0, 400.0, 350.0, 300.0]), 1000.0
+    pts = np.array([[0, 0], [5, 0], [0, 4], [3, 3], [-4, 1]], float)
+    d = np.linalg.norm(pts[:, None] - pts[None], axis=2).round(3)
+    n, K = 5, 3
+    results = []
+    for with_oracle in (True, False):
+        m = dm.Model("narrow")
+        x = m.binary("x", shape=(K, n, n))
+        x.ub = np.broadcast_to(1.0 - np.eye(n), (K, n, n)).copy()
+        u = m.continuous("u", shape=(K, n), lb=np.tile(dem, (K, 1)), ub=Q)
+        for i in range(1, n):
+            m.subject_to(dm.sum(x[:, i, :]) == 1)
+        for k in range(K):
+            m.subject_to(dm.sum(x[k, 0, 1:]) <= 1)
+            for i in range(n):
+                m.subject_to(dm.sum(x[k, i, :]) - dm.sum(x[k, :, i]) == 0)
+                for j in range(1, n):
+                    if i and i != j:
+                        m.subject_to(u[k, j] >= u[k, i] + dem[j] - Q * (1 - x[k, i, j]))
+        m.minimize(sum(d[i, j] * dm.sum(x[:, i, j]) for i in range(n) for j in range(n)))
+        oracle = RouteOracle(flat_columns(x), demand=dem, capacity=Q, load_columns=flat_columns(u))
+        opts = dict(decomposition="dantzig_wolfe", dantzig_wolfe_options={"oracles": [oracle]})
+        results.append(m.solve(time_limit=60, **(opts if with_oracle else {})))
+    assert all(r.gap_certified for r in results)
+    assert results[0].objective == pytest.approx(results[1].objective, rel=2e-4)
+    assert results[0].solver_stats["dantzig_wolfe"]["pricing_calls"]["route"] > 0

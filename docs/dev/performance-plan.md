@@ -28551,7 +28551,7 @@ cones that is a quarter of it under the profiler). So bucket graphs were not bui
 The classical set of 204.3 again, 15 s, two repetitions: Dantzig-Wolfe certifies 24 of 24, the default
 solve 18, and the certified optima agree.
 
-### 211.3 Lot sizing: faster nodes, no better root
+### 211.3 Lot sizing: faster nodes
 
 - *The recursion in Rust* (monotone queue): about twice the nodes per second.
 - *Fixing setups* by Lagrangian probing: one more pass gives the pricing minimum with every setup off
@@ -28575,5 +28575,59 @@ Falsified, and removed:
   a wider gap on 4 of 6 models.
 - **HiGHS for the sub-MILPs of the heuristics**: the same incumbents within 0.07%.
 
-What is left: for lot sizing, what HiGHS's root finds in the capacity rows; for routing, the
-time to read the model.
+### 211.4 The time before the route starts
+
+60 customers, 57,692 linear rows: 58.5 s in all, 37 s of it before the route starts. Profile by
+sampling (cProfile distorts small functions). Two passes for nonlinear rows were at fault on *every*
+linear model, not only here:
+
+- `NegativePowerBoundsRule` filled a vector over all variables per term before asking whether the row
+  has a negative power at all: quadratic in the model size, 12.4 s of box tightening down to 6.3 s.
+- The squared-cone pass tested 57,692 linear rows one by one (4.5 s). The memoised degree profile says
+  at once that no row can match.
+
+Both leave the result as it was: on the 74 in-repo instances the tightened boxes and statistics are
+bit-identical to the old code (40 of them tighten something), and the cone pass returns the model
+untouched on the 10 with linear rows only. On the Dantzig-Wolfe route with a linear model the
+remaining row rules and the hull and shared-service cuts are skipped too: the route reads the rows as
+written and proves infeasibility itself. The first incumbent is checked with the sparse affine
+evaluator, which the end of the solve builds anyway, instead of a nonlinear tape (7.5 s).
+
+Together: 16 s before the route, 29 s in all, the same optimum 17577. With 75 customers (112,615 rows)
+the route itself ends at 21564 against 21531 after 140 s; with 89 (174,395 rows) it has a root
+bound and no point. That is where pricing, not the front end, is the limit.
+
+That last run found a wrong turn: `Model.solve` recentres variables with a narrow box far from zero (a
+load in [997, 1000]) before it dispatches, and a custom pricing oracle, which speaks the user's
+coordinates, was then asked about the shifted model. The route refused its points with an error, so
+nothing wrong was certified. Models with custom oracles are no longer recentred.
+
+### 211.5 Lot sizing: finish small models on the MILP engine
+
+Two more attempts at the root bound, both short of the 25% criterion or worse:
+
+- **Cover inequalities of the single-period relaxation with preceding inventory** (Miller, Nemhauser &
+  Savelsbergh 2000), separated exactly by dynamic programming over all item sets, horizons and
+  excesses. Root gap closed: 28%, 9%, 14% and 12% on four models.
+- **The root bound as rows of the original model**: `d_g' x_g >= z_g` for each product at the best root
+  prices lifts the LP bound of the original model to the Dantzig-Wolfe bound. The engine then had a
+  worse bound on 5 of 6 models than with the fixed setups alone, and certified later.
+
+What the second one showed is that the engine, given the fixed setups and the incumbent, is
+much faster than the tree on small models. `handover="auto"` does that after the root for models
+of at most 1,500 columns whose blocks are all lot sizing, with the tree as the fallback. Default /
+handover / tree, 25 s, three at a time:
+
+| products x periods | default | handover | tree |
+|---|---|---|---|
+| 10 x 12 (seed 1) | 7.4 s | 8.3 to 11.9 s | 0.07% |
+| 20 x 12 (11, 12, 13) | 7.0, 9.6, 5.8 s | 5.9, 8.2, 6.1 s | 5.8 s, 0.05%, 20.5 s |
+| 15 x 16 (11, 12) | 0.08%, 0.35% | 0.11%, 0.34% | 0.76%, 0.61% |
+| 30 x 12 (11) | 0.22% | 0.24% | 0.46% |
+| 20 x 18 (11) | 0.36% | 0.29% | 0.39% |
+| 30 x 16 (11) | 0.40% | 0.40% | 0.68% |
+
+(The 20 x 12 handover times were taken with the extra rows still in.) At 40 x 16 handover and tree
+are level (0.51/0.56/0.32 against 0.50/0.48/0.33), so the limit is below that. 127 random
+models against the default solve: 0 contradictions, 0 uncertified. Lot sizing stays out of `"auto"`: the
+route is now level with the default on small models, not better.
