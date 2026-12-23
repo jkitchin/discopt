@@ -162,8 +162,8 @@ class RouteOracle:
             for f, s in request.features
         )
 
-    def solve(self, request: PricingRequest) -> PricingResult:
-        """Label; heuristic dominance unless ``request.exact``."""
+    def _search(self, request: PricingRequest, **kw) -> tuple:
+        """``(price_routes_py's answer, block map, rounding loss)``."""
         from discopt._rust import price_routes_py
 
         m = self._map(request.block, request.rows.ub)
@@ -190,13 +190,7 @@ class RouteOracle:
             for r, k in zip(f.rows, f.num):
                 num[cust[r]] += k
             cuts.append((num, f.den, -float(s), None if f.memory is None else sorted(f.memory)))
-        idle = np.where(request.block.lb > 0, request.block.lb, np.minimum(0.0, request.ub))
-        idle_ok = request.admits(idle)
-        # A route dearer than staying home neither improves nor lowers the bound.
-        cutoff = request.cutoff - request.improvement
-        cutoff = min(cutoff, 0.0) if idle_ok else cutoff
-        near = m["near"] or self._neighbours(request.block, arc)
-        found, low, _, near = price_routes_py(
+        got = price_routes_py(
             n,
             cost.ravel(),
             np.asarray(self.time, dtype=np.float64).ravel(),
@@ -206,29 +200,53 @@ class RouteOracle:
             self.close,
             [(cust[i], cust[j]) for i, j, both in request.pairs if not both],
             cuts,
-            keep=request.max_columns,
-            exact=request.exact,
             max_labels=self.max_labels,
             time_limit_s=None if math.isinf(request.time_limit) else request.time_limit,
             required=sorted(required),
             together=[(cust[i], cust[j]) for i, j, both in request.pairs if both],
-            cutoff=cutoff,
-            near=near,
+            near=m["near"] or self._neighbours(request.block, arc),
+            **kw,
+        )
+        mag = float(np.sum(np.abs(c[np.isfinite(c)]), initial=0.0)) + sum(q[2] for q in cuts)
+        return got, m, 2.0**-50 * (n + len(cuts) + 2) * mag
+
+    @staticmethod
+    def _idle(request: PricingRequest) -> np.ndarray | None:
+        """The vehicle that stays home, when the node allows it."""
+        blk = request.block
+        x = np.where(blk.lb > 0, blk.lb, np.minimum(0.0, request.ub))
+        return x if request.admits(x) else None
+
+    def solve(self, request: PricingRequest) -> PricingResult:
+        """Label; heuristic dominance unless ``request.exact``."""
+        idle = self._idle(request)
+        # A route dearer than staying home neither improves nor lowers the bound.
+        cutoff = request.cutoff - request.improvement
+        cutoff = min(cutoff, 0.0) if idle is not None else cutoff
+        (found, low, _, near), m, loss = self._search(
+            request, keep=request.max_columns, exact=request.exact, cutoff=cutoff
         )
         if request.exact:
             m["near"] = near
         points = [self._point(request.block, m, route) for _, route in found]
-        if idle_ok:
+        if idle is not None:
             points.append(idle)
         bound = None
         if low is not None:
-            best = min(low, 0.0) if idle_ok else low
-            if math.isfinite(best):
-                mag = float(np.sum(np.abs(c[np.isfinite(c)]), initial=0.0))
-                bound = best - 2.0**-50 * (n + len(cuts) + 2) * (mag + sum(q[2] for q in cuts))
-            else:
-                bound = math.inf
+            best = min(low, 0.0) if idle is not None else low
+            bound = best - loss if math.isfinite(best) else math.inf
         return PricingResult(points, bound, oracle=self.name)
+
+    def enumerate(self, request: PricingRequest, limit: float, most: int):
+        """Every route of value at most ``limit``, and the idle vehicle."""
+        idle = self._idle(request)
+        (found, low, _, _), m, _ = self._search(
+            request, cutoff=limit + 1e-9 * max(1.0, abs(limit)), all_below=most
+        )
+        if low is None:
+            return None
+        points = [self._point(request.block, m, route) for _, route in found]
+        return points if idle is None else [*points, idle]
 
     def _neighbours(self, blk: Block, arc: np.ndarray, size: int = 8) -> list[list[int]]:
         """Starting ng-route memories: the customers nearest each node, by arc cost."""
@@ -373,6 +391,12 @@ class RouteOracle:
         def multipliers(m) -> dict[int, int]:
             return {m["customer"][r]: k for r, k in zip(cut.rows, cut.num)}
 
+        def route(m, col: Column) -> list[int]:
+            if col.note is None or col.note[0] is not m:
+                col.note = m, self.route(m, col.x)
+            stops: list[int] = col.note[1]
+            return stops
+
         memory = set(multipliers(next(iter(maps.values()))))
         for p in columns:
             if p.cls not in maps:
@@ -380,7 +404,7 @@ class RouteOracle:
             m = maps[p.cls]
             num = multipliers(m)
             total, span = 0, set()
-            for v in self.route(m, p.x):
+            for v in route(m, p):
                 if v in num:
                     total += num[v]
                     span.add(v)
@@ -397,7 +421,7 @@ class RouteOracle:
             m = maps[col.cls]
             num = multipliers(m)
             total, coef = 0, 0
-            for v in self.route(m, col.x):
+            for v in route(m, col):
                 if c.memory is not None and v not in c.memory:
                     total = 0
                     continue

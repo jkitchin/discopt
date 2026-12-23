@@ -189,9 +189,9 @@ def _bound_candidates(model: "Model") -> list[tuple[int, str]]:
     for vi, v in enumerate(model._variables):
         if v.var_type == VarType.BINARY:
             continue
-        if float(np.max(np.asarray(v.lb))) > -_FINITE:
+        if np.any(np.asarray(v.lb) > -_FINITE):
             items.append((vi, "lower"))
-        if float(np.min(np.asarray(v.ub))) < _FINITE:
+        if np.any(np.asarray(v.ub) < _FINITE):
             items.append((vi, "upper"))
     return items
 

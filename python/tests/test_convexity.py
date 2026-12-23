@@ -254,7 +254,13 @@ class TestUnknownExpressions:
         """log(convex) is neither convex nor concave."""
         m = Model("test")
         x = m.continuous("x", lb=0.1, ub=10)
-        assert classify_expr(dm.log(dm.exp(x)), m) == Curvature.UNKNOWN
+        assert classify_expr(dm.log(1 + x**2), m) == Curvature.UNKNOWN
+
+    def test_log_of_exponential(self):
+        """log(exp(x)) is x."""
+        m = Model("test")
+        x = m.continuous("x", lb=0.1, ub=10)
+        assert classify_expr(dm.log(dm.exp(x)), m) == Curvature.CONVEX
 
     def test_odd_power_mixed_sign(self):
         """x^3 on [-5, 5] is neither convex nor concave."""

@@ -34,8 +34,8 @@ _SOUNDNESS_RANK: dict[Soundness, int] = {
 def dantzig_wolfe_auto_enabled() -> bool:
     """``DISCOPT_DW_AUTO``: may ``decomposition="auto"`` pick Dantzig-Wolfe? Default ON.
 
-    It is picked only for a candidate that is ``expected_to_pay`` (copies of one
-    knapsack). ``=0`` turns that off; the candidate is still listed, and
+    It is picked only for a candidate that is ``expected_to_pay`` (knapsacks in
+    identical copies). ``=0`` turns that off; the candidate is still listed, and
     ``decomposition="dantzig_wolfe"`` always works.
     """
     return os.environ.get("DISCOPT_DW_AUTO", "1") != "0"

@@ -61,7 +61,7 @@ def test_shared_subexpression_enclosure_unchanged():
     enc = evaluate_interval(s * s - s, m)
     # Reference: the same walk on each subterm, combined by interval arithmetic.
     s_enc = evaluate_interval(s, m)
-    ref = s_enc * s_enc - s_enc
+    ref = s_enc**2 - s_enc  # ``s * s`` is enclosed as a square
     assert np.array_equal(np.asarray(enc.lo), np.asarray(ref.lo))
     assert np.array_equal(np.asarray(enc.hi), np.asarray(ref.hi))
 

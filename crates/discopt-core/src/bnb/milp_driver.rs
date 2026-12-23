@@ -2762,20 +2762,12 @@ pub struct MilpOptions {
     /// the options for that one model (the domain re-checks the model fingerprint);
     /// `None` everywhere else.
     pub orbitopes: Option<std::sync::Arc<crate::lp::highs_cutgen::orbitope::Orbitopes>>,
-    /// `DISCOPT_MILP_SYM_DYNAMIC`: verified automorphisms of the model this search
-    /// solves, for dynamic lex reduction in its branching order. Set only by the
-    /// driver's symmetry step, on a copy of the options for that one model (the
-    /// search re-checks the model fingerprint); `None` everywhere else.
-    pub sym_dynamic: Option<std::sync::Arc<crate::lp::highs_cutgen::sym_dynamic::DynamicLex>>,
-    /// `DISCOPT_MILP_SYM_ORBITAL`: verified automorphisms of the model this search
-    /// solves, for orbital reduction in its branching order. Set and checked as
-    /// `sym_dynamic`; `None` everywhere else.
-    pub sym_orbital: Option<std::sync::Arc<crate::lp::highs_cutgen::sym_orbital::OrbitalReduction>>,
-    /// `DISCOPT_MILP_ORBITOPAL`: verified orbitopes of the model this search solves,
-    /// for dynamic orbitopal fixing in its branching order. Set and checked as
-    /// `sym_dynamic`; `None` everywhere else.
-    pub sym_orbitopal:
-        Option<std::sync::Arc<crate::lp::highs_cutgen::sym_orbitopal::DynamicOrbitopes>>,
+    /// The in-tree symmetry methods (`DISCOPT_MILP_SYM_DYNAMIC`,
+    /// `DISCOPT_MILP_SYM_ORBITAL`, `DISCOPT_MILP_ORBITOPAL`) of the model this search
+    /// solves, detected when the search first asks for them. Set only by the driver's
+    /// symmetry step, on a copy of the options for that one model (the search re-checks
+    /// the model fingerprint); `None` everywhere else.
+    pub symmetry: Option<std::sync::Arc<crate::bnb::milp_symmetry::SymSource>>,
     /// Relative gap tolerance for proving optimality.
     pub gap_tol: f64,
     /// Absolute gap tolerance. When `Some(t)`, the search stops as soon as
@@ -3951,7 +3943,8 @@ fn pre_root_heuristic_seed(
     deadline: Option<std::time::Instant>,
 ) -> Option<(Vec<f64>, &'static str)> {
     let (trivial_on, fj_on) = (trivial_heur_enabled(), feas_jump_enabled());
-    if !(trivial_on || fj_on) || ns == 0 {
+    // An LP is decided by its own simplex solve; a point first only delays it (#2720).
+    if !(trivial_on || fj_on) || ns == 0 || !is_int_full.contains(&true) {
         return None;
     }
     let _t = crate::profile::Timer::new(crate::profile::Phase::PreRootHeur);
@@ -4835,15 +4828,43 @@ fn fix_complete_direct_enabled() -> bool {
     })
 }
 
+/// Which completion LPs [`fix_and_complete`] starts from the first root basis.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CompletionWarm {
+    /// None: every completion LP is cold.
+    Off,
+    /// Only with fewer than a fifth of the columns integer, as HiGHS `tryRoundedPoint`
+    /// does (with more it presolves the completion LP instead).
+    Highs,
+    /// All of them.
+    All,
+}
+
+fn parse_completion_warm(raw: &str) -> CompletionWarm {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => CompletionWarm::Off,
+        "highs" => CompletionWarm::Highs,
+        "1" | "true" | "yes" | "on" | "" => CompletionWarm::All,
+        other => {
+            panic!(
+                "DISCOPT_MILP_COMPLETION_WARM={other:?} is not recognized (expected 1, highs or 0)"
+            )
+        }
+    }
+}
+
 /// `DISCOPT_MILP_COMPLETION_WARM`: [`fix_and_complete`]'s completion LP starts from the
-/// first root basis with HiGHS's iteration cap when fewer than a fifth of the columns
-/// are integer (HiGHS `tryRoundedPoint`). Default ON (faithful port; heuristic only, so
-/// it changes which points are found, never a bound); `=0` restores the cold solve.
-fn completion_warm_enabled() -> bool {
-    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| match std::env::var("DISCOPT_MILP_COMPLETION_WARM") {
-        Err(_) => true,
-        Ok(v) => parse_switch("DISCOPT_MILP_COMPLETION_WARM", &v),
+/// first root basis with HiGHS's iteration cap. Heuristic only: it changes which points
+/// are found, never a bound. `1` (default since #2720) for every completion LP; `highs`
+/// for HiGHS's rule, fewer than a fifth of the columns integer; `0` always cold. HiGHS
+/// presolves the LP above that fifth, and discopt has no LP presolve there: it solved
+/// each one cold with the primal simplex, 83 % of the time of `grid4_31` IIS probes (the
+/// feasibility pump's linesearch). Read once, refusing garbage.
+fn completion_warm() -> CompletionWarm {
+    static F: std::sync::OnceLock<CompletionWarm> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_MILP_COMPLETION_WARM").unwrap_or_default();
+        parse_completion_warm(&raw)
     })
 }
 
@@ -4959,13 +4980,14 @@ fn fix_and_complete(
     // HiGHS `tryRoundedPoint`: the completion LP gets `max(10000, 2 *
     // firstrootlpiters)` iterations and, when fewer than a fifth of the columns are
     // integer, starts from the first root LP's basis (with more, HiGHS presolves the
-    // LP instead; discopt keeps its cold solve there). #2225: on a MIPcc27 vertex-cover
+    // LP instead; discopt starts there too, see `completion_warm`). #2225: on a MIPcc27 vertex-cover
     // IIS probe (10 of 190 columns integer) the feasibility pump's linesearch solved
     // 972 completion LPs cold, about 630 phase-1 pivots each, 616k pivots in all.
-    let warm = base
-        .first_root
-        .get()
-        .filter(|_| completion_warm_enabled() && 5 * ints.len() < ns);
+    let warm = base.first_root.get().filter(|_| match completion_warm() {
+        CompletionWarm::Off => false,
+        CompletionWarm::Highs => 5 * ints.len() < ns,
+        CompletionWarm::All => true,
+    });
     let sol = match warm {
         Some((basis, root_iters)) => {
             crate::profile::incr(crate::profile::Ctr::FixCompleteWarm);
@@ -5132,6 +5154,53 @@ fn rens_integral_rate_enabled() -> bool {
 thread_local! {
     /// Test-only override of [`rens_integral_rate_enabled`].
     static RENS_INTEGRAL_RATE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether this solve's tree search is the HiGHS-design one.
+///
+/// The route implements HiGHS's branching and node selection; a caller's other
+/// branching rule or selection keeps the batched search, which implements them.
+/// Likewise `node_propagation = false`: the route always propagates its local
+/// domain (HiGHS's design), so a caller who turned propagation off gets the search
+/// that honours it rather than a silently ignored option. And the off-root repair
+/// dive (`DISCOPT_MILP_DIVE_STRIDE`, opt-in), which only the batched search runs.
+fn highs_route_applies(opts: &MilpOptions, lazy: bool, node_hook: bool) -> bool {
+    !opts.batched_search
+        && highs_mip_search()
+        && !lazy
+        && !node_hook
+        && opts.node_propagation
+        && dive_stride() == DIVE_STRIDE_DEFAULT
+        && opts.branch_rule == crate::bnb::branching::BranchRule::Reliability
+        && opts.selection == SelectionStrategy::BestFirst
+}
+
+/// `DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST` (#2720): a model with no objective goes to the
+/// HiGHS-design search without the root feasibility pump and the root repair dive.
+///
+/// Both look for a first point so that the search can prune against its value. With no
+/// objective there is nothing to prune: the search ends at its own first point, and an
+/// infeasible model has none, so they only delay the answer. The search keeps its own
+/// heuristics (rounding, RENS). Primal only: never a bound or a verdict. Default ON;
+/// `=0` opts out. Read once, refusing garbage.
+fn feasibility_search_first_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SEARCH_FIRST_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(
+        || match std::env::var("DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST") {
+            Err(_) => true,
+            Ok(v) => parse_switch("DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST", &v),
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`feasibility_search_first_enabled`].
+    static SEARCH_FIRST_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The fixing rate of a RENS/RINS dive's box: the fixed share of `integral` (empty when
@@ -6752,6 +6821,19 @@ impl Drop for ArmReducedAbort {
     }
 }
 
+/// Runs `f` (a top-level solve) with [`reduced_abort_now`] armed: for a caller that wants
+/// a proof of infeasibility and nothing else (#2720, the IIS engine's presolve-off
+/// confirmation). Once a fully branched node's LP is refused as infeasible *and* as
+/// feasible there is no such proof left in the tree, and the solve ends undecided
+/// (`NodeLimit`) instead of running to its time limit. It concludes nothing, so it cannot
+/// make a verdict wrong; it can miss a feasible point a longer search would have found.
+/// Measured: a MIPcc27 `sumineqArity4houseP016` confirmation ran 29 s to "undecided"
+/// after its first unresolved node.
+pub fn stop_when_unprovable<T>(f: impl FnOnce() -> T) -> T {
+    let _g = ArmReducedAbort::enter(true);
+    f()
+}
+
 /// Whether an armed search stops now: it is not a sub-MIP, holds no incumbent, and has
 /// left a node unresolved (an unproven removal), so it can no longer return
 /// `Infeasible`. Records the stop for [`solve_presolved`].
@@ -7186,10 +7268,8 @@ thread_local! {
 /// masters that pass seeds also install hooks, which keep symmetry off), so no panel
 /// can measure it yet. What would change it: a population where seeded searches
 /// without hooks occur, and a panel there.
-/// Since `DISCOPT_MILP_ORBITOPE` became the default (2026-12-21, #2674), the in-tree
-/// methods stand aside for it and it refuses seeds, so a seeded search runs without
-/// symmetry handling unless `DISCOPT_MILP_ORBITOPE=0`; that is the configuration the
-/// #2674 bundle panel measured.
+/// The static orbitope refuses seeds, so a seeded search keeps the in-tree methods or
+/// none (#2720: the model's choice between the two kinds is made for unseeded searches).
 pub(super) fn sym_seeded_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = SYM_SEEDED_TEST.with(|c| c.get()) {
@@ -8194,6 +8274,50 @@ fn solve_milp_node_search_sym(
             }
         }
     }
+    use crate::bnb::milp_symmetry::{SymSource, SymWanted};
+    let deadline = std::time::Instant::now() + symmetry_detection_budget(opts.time_limit_s);
+    let want = SymWanted {
+        dynamic,
+        orbital,
+        orbitopal,
+    };
+    // #2720: neither kind asked for by name, so the model decides, which takes the
+    // detection up front. A seeded search never uses the static order (see above).
+    let choose = opts.initial_incumbent.is_none()
+        && crate::bnb::milp_symmetry::static_orbitope_first(opts.n_struct, c);
+    // Orbitope rows the search never branches on go last.
+    let mut implied = vec![false; opts.n_struct];
+    for &j in &opts.implied_int_cols {
+        if j < opts.n_struct {
+            implied[j] = true;
+        }
+    }
+    // The in-tree methods' source. They first act where the node search starts, so
+    // detection waits for it (#2720): a solve the root closes never pays for it, and every
+    // other solve searches the same tree. Measured on a `warta` IIS probe: 450
+    // generators, about 75 % of a 0.5 s solve that ends at one node.
+    let solve_end = opts
+        .time_limit_s
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .and_then(|t| t_sym.checked_add(std::time::Duration::try_from_secs_f64(t).ok()?));
+    let in_tree = |is_int: Vec<bool>| {
+        SymSource::deferred(
+            csc_w.clone(),
+            m,
+            n,
+            opts.n_struct,
+            [c, l, u, b],
+            [is_int, implied.clone()],
+            want,
+            (SYMMETRY_DETECTION_CAP, solve_end),
+        )
+    };
+    if !lex && !orb && !choose {
+        let mut opts_o = opts.clone();
+        opts_o.symmetry = Some(in_tree(is_int));
+        let opts = clock_from(&opts_o, t_sym);
+        return solve_milp_node_search(csc_w, m, n, c, l, u, b, obj_const, &opts, hook, lazy, node);
+    }
     let f = crate::bnb::milp_symmetry::Form {
         csc: &csc_w,
         m,
@@ -8205,16 +8329,8 @@ fn solve_milp_node_search_sym(
         b,
         is_int: &is_int,
     };
-    let deadline = std::time::Instant::now() + symmetry_detection_budget(opts.time_limit_s);
     let mut s = crate::bnb::milp_symmetry::detect(&f, 1000, Some(deadline));
-    let orbs = if orb || orbitopal {
-        // Rows the search never branches on go last.
-        let mut implied = vec![false; opts.n_struct];
-        for &j in &opts.implied_int_cols {
-            if j < opts.n_struct {
-                implied[j] = true;
-            }
-        }
+    let orbs = if orb || choose {
         crate::bnb::milp_symmetry::orbitopes(&f, &mut s, &implied)
     } else {
         Vec::new()
@@ -8222,69 +8338,27 @@ fn solve_milp_node_search_sym(
     let n_orbs = orbs.len();
     let n_orb_cols: usize = orbs.iter().map(|o| o.cols.len()).sum();
     let n_reordered = orbs.iter().filter(|o| !o.in_index_order()).count();
-    // The options copy that carries this model's orbitopes and automorphisms: it
-    // reaches only the search below, on this model (both re-check the fingerprint).
-    // With dynamic orbitopal fixing, the branching-order methods get only the
-    // generators that move no orbitope entry: the two groups then act on disjoint
-    // columns (sharing the orbitope's swaps loses orbits; see the negative control in
-    // `sym_orbitopal`).
-    let mut member = vec![false; opts.n_struct];
-    if orbitopal {
-        for o in &orbs {
-            for col in &o.cols {
-                for &j in col {
-                    member[j] = true;
-                }
-            }
-        }
+    // The options copy that carries this model's orbitopes: it reaches only the search
+    // below, on this model (the domain re-checks the fingerprint).
+    let mut opts_o = opts.clone();
+    if choose && orbs.is_empty() {
+        // No orbitope: the branching-order methods, on the symmetry already found.
+        opts_o.symmetry = Some(in_tree(is_int.clone()).found(s, orbs));
+        let opts = clock_from(&opts_o, t_sym);
+        return solve_milp_node_search(csc_w, m, n, c, l, u, b, obj_const, &opts, hook, lazy, node);
     }
-    let rest: Vec<Vec<usize>> = s
-        .generators
-        .iter()
-        .filter(|g| (0..opts.n_struct).all(|j| g[j] == j || !member[j]))
-        .cloned()
-        .collect();
-    let dyn_on = dynamic && !rest.is_empty();
-    let orbital_on = orbital && !rest.is_empty();
-    let mut opts_o;
-    let opts = if orbs.is_empty() && !dyn_on && !orbital_on {
-        opts
-    } else {
-        opts_o = opts.clone();
-        if !orbs.is_empty() {
-            let o = crate::lp::highs_cutgen::orbitope::Orbitopes::new(orbs, opts.n_struct, c);
-            if orbitopal {
-                opts_o.sym_orbitopal =
-                    Some(crate::lp::highs_cutgen::sym_orbitopal::DynamicOrbitopes::new(o));
-            } else {
-                opts_o.orbitopes = Some(o);
-            }
-        }
-        if dyn_on {
-            // The same verified generators; the search applies them in its own
-            // branching order (no rows, no static order).
-            opts_o.sym_dynamic = Some(crate::lp::highs_cutgen::sym_dynamic::DynamicLex::new(
-                &rest,
-                opts.n_struct,
-                c,
-                &is_int,
-            ));
-        }
-        if orbital_on {
-            use crate::lp::highs_cutgen::sym_orbital::OrbitalReduction;
-            opts_o.sym_orbital = Some(if crate::bnb::milp_symmetry::orbital_closure_enabled() {
-                OrbitalReduction::with_group_closure(&rest, opts.n_struct, c)
-            } else {
-                OrbitalReduction::new(&rest, opts.n_struct, c)
-            });
-        }
-        &opts_o
-    };
+    if !orbs.is_empty() {
+        opts_o.orbitopes = Some(crate::lp::highs_cutgen::orbitope::Orbitopes::new(
+            orbs,
+            opts.n_struct,
+            c,
+        ));
+    }
     if !lex {
         s.rows.clear();
     }
     let aug = (!s.rows.is_empty()).then(|| crate::bnb::milp_symmetry::augment(&f, &s.rows));
-    let opts_clocked = clock_from(opts, t_sym);
+    let opts_clocked = clock_from(&opts_o, t_sym);
     let opts = &opts_clocked;
     let res = match aug {
         Some((csc_a, m_a, n_a, c_a, l_a, u_a, b_a)) => solve_milp_node_search(
@@ -8300,12 +8374,6 @@ fn solve_milp_node_search_sym(
     incr_by(Ctr::MilpOrbitopes, n_orbs as u64);
     incr_by(Ctr::MilpOrbitopeColumns, n_orb_cols as u64);
     incr_by(Ctr::MilpOrbitopesReordered, n_reordered as u64);
-    if dynamic {
-        incr_by(Ctr::MilpSymDynGenerators, rest.len() as u64);
-    }
-    if orbital {
-        incr_by(Ctr::MilpSymOrbGenerators, rest.len() as u64);
-    }
     res
 }
 
@@ -9800,7 +9868,61 @@ fn repair_postsolved(
     sx.deadline = base.map(|d| d + repair_grace(opts.time_limit_s));
     // The engine's own cold entry (equilibration, the #1935 original-space audit and
     // the #2212 logical-basis rescue), so `x` comes back in original coordinates.
-    let sol = crate::lp::simplex::solve_lp_cols_scaled(cols, m, n + 2 * m, &c2, &fl, &fu, b, &sx);
+    // A problem without an objective is dual feasible at its logical basis, so its
+    // repair starts there with the dual simplex, the nonbasic columns at the bound the
+    // postsolved point is nearest to: a few pivots, where the cold primal took a
+    // quarter of each feasible `kedron` IIS probe (#2720). A row without a slack gets a
+    // logical fixed at 0. Any outcome but a verified optimum falls to the cold solve.
+    let warm = c[..n].iter().all(|&v| v == 0.0).then(|| {
+        let (cp, ri, va) = cols.raw();
+        let (mut cp, mut ri, mut va) = (cp.to_vec(), ri.to_vec(), va.to_vec());
+        for i in 0..m {
+            ri.push(i);
+            va.push(1.0);
+            cp.push(ri.len());
+        }
+        let nt = n + 3 * m;
+        let (mut c3, mut l3, mut u3) = (c2.clone(), fl.clone(), fu.clone());
+        c3.resize(nt, 0.0);
+        l3.resize(nt, 0.0);
+        u3.resize(nt, 0.0);
+        let sp = SparseCols::from_csc(cp, ri, va);
+        let mut basis = dual_slack_basis(&sp, m, nt, &c3, &l3, &u3, sx.tol)?;
+        for j in 0..ns {
+            if basis.col_status[j] != BASIC && l3[j] > -INF && u3[j] < INF {
+                basis.col_status[j] = if x[j] - l3[j] <= u3[j] - x[j] {
+                    AT_LOWER
+                } else {
+                    AT_UPPER
+                };
+            }
+        }
+        let lp = LpView {
+            a: &[],
+            m,
+            n: nt,
+            c: &c3,
+            l: &l3,
+            u: &u3,
+        };
+        let mut sol = solve_lp_warm_scaled_csc(&lp, b, &basis, &warm_root_opts(&sx, m, nt), &sp);
+        if sol.status != LpStatus::Optimal || sol.x.len() != nt {
+            return None;
+        }
+        // This solve skips the cold entry's equilibration and audit, so its point is
+        // kept only when it verifies; otherwise the cold solve still gets its try.
+        let xw: Vec<f64> = (0..ns)
+            .map(|j| if rf.is_int[j] { fl[j] } else { sol.x[j] })
+            .collect();
+        row_form_feasible(rf, &xw, PRESOLVE_VERIFY_TOL).then(|| {
+            crate::profile::incr(crate::profile::Ctr::MilpPresolveRepairWarm);
+            sol.x.truncate(n + 2 * m);
+            sol
+        })
+    });
+    let sol = warm.flatten().unwrap_or_else(|| {
+        crate::lp::simplex::solve_lp_cols_scaled(cols, m, n + 2 * m, &c2, &fl, &fu, b, &sx)
+    });
     if sol.status != LpStatus::Optimal || sol.x.len() != n + 2 * m {
         return refuse(format_args!("repair LP {:?}", sol.status));
     }
@@ -10541,7 +10663,8 @@ fn solve_milp_node_search(
             && s.dual_iter_limit_exit == opts.simplex.dual_iter_limit_exit
             && s.dual_perturb_first == opts.simplex.dual_perturb_first
             && s.subtol_ladder == opts.simplex.subtol_ladder
-            && s.warm_flip_boxed == opts.simplex.warm_flip_boxed;
+            && s.warm_flip_boxed == opts.simplex.warm_flip_boxed
+            && s.skip_uncertified_retry == opts.simplex.skip_uncertified_retry;
         if same {
             opts
         } else {
@@ -11691,6 +11814,15 @@ fn solve_milp_node_search(
                 lp_iters += root.iters;
                 root_solves += 1;
                 if root.status != LpStatus::Optimal {
+                    // An infeasible root LP ends here; its last basis carries the ray,
+                    // so the root node re-proves the verdict from it in no pivots
+                    // instead of repeating the whole solve (#2720).
+                    if root.status == LpStatus::Infeasible
+                        && root.basis.basic_vars.len() == m_w
+                        && root.basis.col_status.len() == n_w
+                    {
+                        root_basis = Some((root.basis.clone(), n_w));
+                    }
                     break;
                 }
                 // HiGHS sets a sub-MIP's `upper_limit` to its `objective_bound` before
@@ -11777,6 +11909,13 @@ fn solve_milp_node_search(
                 // the loop. The clone is cheap next to the solve it came from.
                 root_basis = Some((root.basis.clone(), n_w));
                 root_duals = root.dual.clone();
+                // #2720: with no integer column every cut the separators can derive is
+                // implied by the rows, so an LP (an IIS probe over continuous columns)
+                // stops at its first solve; lazy rows still need the rounds. Measured on
+                // MIPcc27 `stargod` probes: separation was 104 of 194 ms.
+                if opts.integer_cols.is_empty() && lazy.is_none() {
+                    break;
+                }
                 if prune_base.is_some() {
                     last_root_x = Some(root.x.clone());
                 }
@@ -12564,9 +12703,20 @@ fn solve_milp_node_search(
         }
     }
 
+    // Not in a sub-MIP: a heuristic's neighbourhood is there to give a point quickly
+    // (measured on MIPcc27 kedron probes: 4.4 s with the rule in sub-MIPs, 1.9 without).
+    let search_first = !in_sub_mip()
+        && c.iter().all(|&v| v == 0.0)
+        && highs_route_applies(opts, lazy.is_some(), node.is_some())
+        && feasibility_search_first_enabled();
+    if search_first {
+        crate::profile::incr(crate::profile::Ctr::FeasibilitySearchFirst);
+    }
+
     // HiGHS's feasibility pump (#2231): at the end of the root, while there is no
     // incumbent (`HighsMipSolverData::evaluateRootNode`, `upper_limit == inf && !submip`).
     if feasibility_pump_enabled()
+        && !search_first
         && milp_depth == 0
         && opts.heuristics
         && !past(deadline)
@@ -12966,20 +13116,7 @@ fn solve_milp_node_search(
 
     // Stage 1d-5: the HiGHS-design search runs once, at the first batch, from the
     // root working LP; its outcome replaces the batched search's.
-    // The route implements HiGHS's branching and node selection; a caller's other
-    // branching rule or selection keeps the batched search, which implements them.
-    // Likewise `node_propagation = false`: the route always propagates its local
-    // domain (HiGHS's design), so a caller who turned propagation off gets the search
-    // that honours it rather than a silently ignored option. And the off-root repair
-    // dive (`DISCOPT_MILP_DIVE_STRIDE`, opt-in), which only the batched search runs.
-    let mut highs_route = !opts.batched_search
-        && highs_mip_search()
-        && lazy.is_none()
-        && node.is_none()
-        && opts.node_propagation
-        && dive_stride() == DIVE_STRIDE_DEFAULT
-        && opts.branch_rule == crate::bnb::branching::BranchRule::Reliability
-        && opts.selection == SelectionStrategy::BestFirst;
+    let mut highs_route = highs_route_applies(opts, lazy.is_some(), node.is_some());
     let mut highs_outcome: Option<highs_env::Outcome> = None;
     'search: loop {
         if fire_dbg!(MilpCheckpoint::IterStart) {
@@ -13375,6 +13512,7 @@ fn solve_milp_node_search(
                 inc_snapshot: tm.incumbent().map(|(_, inc)| inc),
                 prune_above: None,
                 improve_dive: improve_batch,
+                search_first,
                 node_gmi: node_gmi_on,
                 gmi_pool: &gmi_pool,
                 cut_lp: cut_lp_on,
@@ -13480,6 +13618,17 @@ fn solve_milp_node_search(
             // heuristics with x0 = 0, came back Optimal 0 instead of Unbounded).
             if highs_route && outs.iter().any(|o| o.unbounded) {
                 highs_route = false;
+            }
+            // A root node whose LP was certified infeasible ends the search: the reduce
+            // below closes the tree. Handing it over solved the same LP again (#2720).
+            if highs_route
+                && !outs.is_empty()
+                && outs.iter().all(|o| {
+                    o.result.sentinel_is_exclusion && o.result.lower_bound >= INFEAS_SENTINEL
+                })
+            {
+                highs_route = false;
+                crate::profile::incr(crate::profile::Ctr::HighsRouteRootInfeasible);
             }
             if highs_route && batch.node_ids.len() == 1 {
                 highs_route = false;
@@ -15065,6 +15214,9 @@ struct NodeCtx<'a> {
     prune_above: Option<f64>,
     /// This batch's dive slot is an improving dive (`DISCOPT_MILP_IMPROVE_DIVE`).
     improve_dive: bool,
+    /// The search looks for the first point itself: no root repair dive
+    /// ([`feasibility_search_first_enabled`]).
+    search_first: bool,
     /// `DISCOPT_MILP_NODE_GMI` is on (the per-node slot is `solve_node`'s `gmi_slot`).
     node_gmi: bool,
     /// The global GMI pool (`DISCOPT_MILP_NODE_GMI`), over the working columns at the
@@ -15671,7 +15823,11 @@ fn solve_node(
                 if skip_repair && out.incumbent.is_none() && (is_root || dive_slot) {
                     crate::profile::incr(crate::profile::Ctr::SubMipRepairDiveSkipped);
                 }
-                if out.incumbent.is_none() && (is_root || dive_slot) && !skip_repair {
+                if out.incumbent.is_none()
+                    && (is_root || dive_slot)
+                    && !skip_repair
+                    && !ctx.search_first
+                {
                     let _t = crate::profile::Timer::new(crate::profile::Phase::DiveRepair);
                     let improve = ctx.improve_dive && !is_root;
                     let mut piv = 0usize;
@@ -19290,9 +19446,7 @@ mod tests {
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
-            sym_dynamic: None,
-            sym_orbital: None,
-            sym_orbitopal: None,
+            symmetry: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -19595,6 +19749,46 @@ mod tests {
             "lot row kept exact: {xr:?}"
         );
         assert!((vr - xr[1]).abs() <= 1e-15);
+        // #2720: without an objective the LP starts from its logical basis (neither row
+        // has a slack here); the completion it finds must verify the same way.
+        let c0 = vec![0.0; 2];
+        let rf0 = crate::bnb::milp_presolve::RowForm {
+            c: c0.clone(),
+            ..rf
+        };
+        let (xr, vr) = repair_postsolved(
+            &csc,
+            2,
+            2,
+            &c0,
+            &l,
+            &u,
+            &b,
+            0.0,
+            &rf0,
+            &bad,
+            &cover_opts(2),
+            None,
+        )
+        .expect("the zero-objective repair finds the completion too");
+        assert!(row_form_feasible(&rf0, &xr, PRESOLVE_VERIFY_TOL), "{xr:?}");
+        assert_eq!((xr[0], vr), (848.0, 0.0));
+    }
+
+    /// #2720: `DISCOPT_MILP_COMPLETION_WARM` spellings; unset (empty) warms every
+    /// completion LP, and garbage is refused rather than read as an arm.
+    #[test]
+    fn completion_warm_spellings_2720() {
+        for (raw, want) in [
+            ("", CompletionWarm::All),
+            ("1", CompletionWarm::All),
+            (" ON ", CompletionWarm::All),
+            ("highs", CompletionWarm::Highs),
+            ("0", CompletionWarm::Off),
+        ] {
+            assert_eq!(parse_completion_warm(raw), want, "{raw:?}");
+        }
+        assert!(std::panic::catch_unwind(|| parse_completion_warm("2")).is_err());
     }
 
     /// #2491: the repair LP honours the solve's deadline. With the deadline already
@@ -21002,9 +21196,7 @@ mod tests {
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
-            sym_dynamic: None,
-            sym_orbital: None,
-            sym_orbitopal: None,
+            symmetry: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -25945,9 +26137,7 @@ mod tests {
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
-            sym_dynamic: None,
-            sym_orbital: None,
-            sym_orbitopal: None,
+            symmetry: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -26103,9 +26293,7 @@ pub(crate) mod sparse_milp_diff {
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
-                sym_dynamic: None,
-                sym_orbital: None,
-                sym_orbitopal: None,
+                symmetry: None,
                 extend_no_incumbent_s: None,
                 gap_tol: 1e-9,
                 abs_gap_tol: None,
@@ -26466,9 +26654,7 @@ pub(crate) mod sparse_milp_diff {
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
-            sym_dynamic: None,
-            sym_orbital: None,
-            sym_orbitopal: None,
+            symmetry: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -26801,9 +26987,7 @@ mod lazy_separation {
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
-                sym_dynamic: None,
-                sym_orbital: None,
-                sym_orbitopal: None,
+                symmetry: None,
                 extend_no_incumbent_s: None,
                 gap_tol: 1e-9,
                 abs_gap_tol: None,
@@ -27189,9 +27373,7 @@ mod node_separation {
                 bound_hook: None,
                 bound_hook_every: 1,
                 orbitopes: None,
-                sym_dynamic: None,
-                sym_orbital: None,
-                sym_orbitopal: None,
+                symmetry: None,
                 extend_no_incumbent_s: None,
                 gap_tol: 1e-9,
                 abs_gap_tol: None,
@@ -27493,9 +27675,7 @@ mod lazy_infeasible_node {
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
-            sym_dynamic: None,
-            sym_orbital: None,
-            sym_orbitopal: None,
+            symmetry: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -27653,9 +27833,7 @@ mod root_cut_budget_tests {
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
-            sym_dynamic: None,
-            sym_orbital: None,
-            sym_orbitopal: None,
+            symmetry: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -27919,6 +28097,9 @@ mod root_cut_budget_tests {
         };
         let run = |flag: bool| {
             super::SYM_IMPLIED_INT_TEST.with(|f| f.set(Some(flag)));
+            // The static order detects before the root, so the count does not depend on
+            // whether the root closes this small model.
+            crate::bnb::milp_symmetry::ORBITOPE_TEST.with(|c| c.set(Some(true)));
             crate::profile::reset_totals();
             let mut o = budget_opts(ns, None);
             o.implied_int_cols = (nx..ns).collect();
@@ -27926,6 +28107,7 @@ mod root_cut_budget_tests {
             o.heuristics = false;
             let res = solve_milp_csc(&sp, m, n, &c, &l, &u, &b, 0.0, &o);
             super::SYM_IMPLIED_INT_TEST.with(|f| f.set(None));
+            crate::bnb::milp_symmetry::ORBITOPE_TEST.with(|c| c.set(None));
             (res, ctr("MilpOrbitopes"))
         };
         let (off, orbs_off) = run(false);
@@ -28002,6 +28184,7 @@ mod root_cut_budget_tests {
             o.heuristics = false;
             o.cut_rounds = 0;
             o.presolve = false;
+            o.node_propagation = true; // the search that uses the methods
             o
         };
         // Symmetry handling attached to the search: generators tried by detection and
@@ -28036,9 +28219,6 @@ mod root_cut_budget_tests {
         assert!(seed_obj > full.obj + 1.0, "the seed must be strictly worse");
         // (flag, inside a restart with DISCOPT_HIGHS_RESTART_INCUMBENT): the restart
         // seed keeps symmetry without the flag, as HiGHS's does.
-        // The static orbitope (default ON since #2674) refuses a seed and the in-tree
-        // methods stand aside for it, so pin it off: this test is about the in-tree path.
-        crate::bnb::milp_symmetry::ORBITOPE_TEST.with(|c| c.set(Some(false)));
         for (flag, restart) in [(false, false), (true, false), (false, true)] {
             let on = flag || restart;
             super::SYM_SEEDED_TEST.with(|c| c.set(Some(flag)));
@@ -28069,7 +28249,6 @@ mod root_cut_budget_tests {
                 assert_eq!(g, 0, "the default (flag off) changed");
             }
         }
-        crate::bnb::milp_symmetry::ORBITOPE_TEST.with(|c| c.set(None));
         crate::profile::set_enabled(false);
     }
 
@@ -29176,9 +29355,7 @@ mod tiny_entry_tests {
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
-            sym_dynamic: None,
-            sym_orbital: None,
-            sym_orbitopal: None,
+            symmetry: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -30457,9 +30634,7 @@ mod hook_stop_2223 {
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
-            sym_dynamic: None,
-            sym_orbital: None,
-            sym_orbitopal: None,
+            symmetry: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,
@@ -30899,9 +31074,7 @@ mod relaxable_rows_2223 {
             bound_hook: None,
             bound_hook_every: 1,
             orbitopes: None,
-            sym_dynamic: None,
-            sym_orbital: None,
-            sym_orbitopal: None,
+            symmetry: None,
             extend_no_incumbent_s: None,
             gap_tol: 1e-9,
             abs_gap_tol: None,

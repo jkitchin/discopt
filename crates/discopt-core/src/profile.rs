@@ -273,6 +273,14 @@ counters!(
     StrongBranchDeadlineStop,
     // #2225: root strong branching skipped because the HiGHS search takes over.
     HighsRouteRootSbSkipped,
+    // #2720: the root node's LP was proved infeasible, so the HiGHS search did not run.
+    HighsRouteRootInfeasible,
+    // #2720: a zero-objective model went to the search without the root pump and dive.
+    FeasibilitySearchFirst,
+    // #2720: LU-policy re-solves not run after an uncertifiable phase-1 infeasibility.
+    LpUncertifiedRetrySkipped,
+    // #2720: a repair LP solved by the dual simplex from its logical basis.
+    MilpPresolveRepairWarm,
     // Gap plan P3: the root loop's c-MIR phase handed over to GMI.
     RootCmirGmiHandover,
     // #2674: HiGHS's first-root separation cap (`DISCOPT_MILP_ROOT_SEPA_CAP`) lowered
@@ -1367,6 +1375,9 @@ counters!(
     MilpSymOrbRootSymmetrized,
     MilpSymDeepSteps,
     MilpSymDeepFound,
+    // Formulation-symmetry detections run by a node search (#2720: deferred to it, so 0
+    // for a solve the root closes).
+    MilpSymDetections,
     // Strong-branching children that got symmetry reductions
     // (`DISCOPT_HIGHS_SYM_SB_CHILDREN`).
     MilpSymSbChildren,

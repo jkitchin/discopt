@@ -838,7 +838,11 @@ class _Engine:
                     # general-integer sets the raw presolve-free solve could not
                     # in 60-300 s (MIPcc27 dijle / dingo / dives).
                     continue
-            st = self._solve(p, stop_at)
+            self.backend.proof_only = p == "off"
+            try:
+                st = self._solve(p, stop_at)
+            finally:
+                self.backend.proof_only = False
             if st == _bk.OPTIMAL and self._witness(stop_at) is not None:
                 return False
             ok = st == _bk.INFEASIBLE
@@ -4302,10 +4306,11 @@ def _normalize_portfolio(portfolio: Any) -> Optional[tuple[str, ...]]:
 #: returning their results, capped at this fraction of the budget.
 _PORTFOLIO_MARGIN_S = 2.0
 #: ``collect_partials``: how long a member told to stop (SIGUSR1) gets to hand
-#: back its last confirmed subsystem before it is killed. It stops at its next
-#: clock check, i.e. when the solve in flight returns: on MIPcc27 dingo (3600 s)
-#: five members cut at 2398.4 s all returned by 2398.7 s; bf2670-001's ICB-n in
-#: under 1 s.
+#: back its last confirmed subsystem before it is killed. The solve in flight stops at
+#: once on either engine (#2720: the Rust one used to finish it first, so members came
+#: back 1-26 s after the cut, or were killed and their answer lost): on MIPcc27 dingo
+#: (3600 s) five members cut at 2398.4 s all returned by 2398.7 s; bf2670-001's ICB-n
+#: in under 1 s.
 _COLLECT_WAIT_S = 30.0
 _PORTFOLIO_MARGIN_FRACTION = 0.05
 
@@ -4390,6 +4395,12 @@ def _portfolio_child() -> None:
         out = ("error", e)
     with open(job["result_path"], "wb") as f:
         pickle.dump(out, f)
+    from discopt._iis_backend import was_cut
+
+    if was_cut():
+        # An abandoned Rust solve may still be running; interpreter shutdown would
+        # end its thread inside Rust frames when it next asks for the GIL.
+        os._exit(0)
 
 
 def _arm_cut_signal(deadline_wall: float) -> None:
@@ -4399,19 +4410,23 @@ def _arm_cut_signal(deadline_wall: float) -> None:
     its own deadline: it returns its last confirmed subsystem (``complete=False``)
     or raises :class:`TimeoutError` when it has none. Every deadline in the
     engine is on that clock, so one shift reaches them all; the process is the
-    member's own, so nothing else sees it. Python runs the handler between
-    bytecodes, so a HiGHS solve in flight finishes first (the parent bounds the
-    wait, :data:`_COLLECT_WAIT_S`)."""
+    member's own, so nothing else sees it. A solve in flight stops too: HiGHS's
+    guard callback reads that clock, and a Rust solve is abandoned
+    (:class:`discopt._iis_backend._CutWorker`, #2720)."""
     import signal
+
+    from discopt._iis_backend import arm_cut
 
     real = time.perf_counter
     shift = [0.0]
+    cut_solve = arm_cut()
 
     def clock() -> float:
         return real() + shift[0]
 
     def cut(signum: int, frame: Any) -> None:
         shift[0] = max(0.0, deadline_wall - time.time()) + 1.0
+        cut_solve()
 
     time.perf_counter = clock
     signal.signal(signal.SIGUSR1, cut)

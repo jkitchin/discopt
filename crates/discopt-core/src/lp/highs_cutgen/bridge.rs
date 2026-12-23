@@ -462,7 +462,7 @@ impl TableauContext for View<'_> {
     }
     /// 0, not HiGHS's `total_lp_iterations - heuristic_lp_iterations`, a tenth of which
     /// raises the rows it may try over a solve. Measured with the real count (#2814,
-    /// performance-plan section 211): 8 orderings each, graphpart_3pm-0344-0344 28.7 to
+    /// performance-plan section 213): 8 orderings each, graphpart_3pm-0344-0344 28.7 to
     /// 37.1 s and graphpart_3pm-0334-0334 8.7 to 10.4 s.
     fn sepa_lp_iterations(&self) -> i64 {
         0

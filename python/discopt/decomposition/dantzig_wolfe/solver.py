@@ -42,6 +42,7 @@ from discopt.decomposition.dantzig_wolfe.columns import (
     ComponentBounds,
     FeatureRow,
     LinearRow,
+    positions,
     respects,
 )
 from discopt.decomposition.dantzig_wolfe.config import DantzigWolfeConfig
@@ -53,6 +54,7 @@ from discopt.decomposition.dantzig_wolfe.cuts import (
     symmetrize,
 )
 from discopt.decomposition.dantzig_wolfe.detect import detect_dw_structures, resolve_coupling
+from discopt.decomposition.dantzig_wolfe.handover import at_root as hand_over
 from discopt.decomposition.dantzig_wolfe.master import MasterSolution, RestrictedMaster
 from discopt.decomposition.dantzig_wolfe.pricing import (
     Pricer,
@@ -60,6 +62,7 @@ from discopt.decomposition.dantzig_wolfe.pricing import (
     PricingResult,
     block_functions,
 )
+from discopt.decomposition.dantzig_wolfe.probing import fix_binaries
 from discopt.decomposition.dantzig_wolfe.problem import (
     INF,
     Block,
@@ -115,6 +118,9 @@ class DantzigWolfeStats:
     robust_cuts: int = 0
     oracle_cuts: int = 0
     rank1_cuts: int = 0
+    enumerations: int = 0
+    fixings: int = 0
+    handovers: int = 0
     root_bound: float | None = None
     root_bound_before_cuts: float | None = None
     root_seconds: float = 0.0
@@ -200,6 +206,7 @@ class BranchPriceAndCut:
         self._mat_val: tuple[list[sp.csr_matrix], sp.csc_matrix] = ([], sp.csc_matrix((0, 0)))
         self.uncertified = ""
         self.root_bound = -math.inf
+        self.heuristics: Any = None
 
     # ── small helpers ─────────────────────────────────────────
 
@@ -210,6 +217,12 @@ class BranchPriceAndCut:
     def _column_cost(self, g: int, x: np.ndarray) -> float:
         blk = self.ref.classes[g].block
         return float(blk.c @ x) + self.fns.nonlinear_cost(blk, x)
+
+    def best_prices(self, node: Node, master, sol) -> np.ndarray:
+        """The prices of the best bound at ``node``."""
+        keys = [*range(master.m0), *(id(r) for r in master.extra)]
+        y = np.array([node.center.get(k, 0.0) for k in keys]) if node.center else sol.y
+        return self._repair(node, master, bd.clip_duals(y, master.sense))
 
     def _round(self, bound: float) -> float:
         if self.step > 0:
@@ -329,21 +342,31 @@ class BranchPriceAndCut:
         losses: list[float],
         *,
         farkas: bool,
+        farley: bool = True,
     ) -> float:
-        """The safe bound at ``y``; ``inf`` when a block is empty in this node."""
+        """The safe bound at ``y``; ``inf`` when a block is empty in this node. Without
+        ``farley`` it is the Lagrangian bound itself."""
         if any(r.empty for r in res):
             return math.inf
         # A column of the master that satisfies this node is a point of its block.
         rows = self.ref.rows
         by_cls: dict[int, float] = {}
         mats, S = self._class_matrices(master.extra)
-        for p in master.columns:
-            r = res[p.cls]
-            if p.ray or r.bound is None or id(p) in master.blocked:
-                continue
+        known = [
+            p
+            for p in master.columns
+            if not p.ray and res[p.cls].bound is not None and id(p) not in master.blocked
+        ]
+        # As PricingRequest.value, with the coefficients the rows have already computed.
+        paid, at = np.zeros(len(known)), positions(known)
+        for k, row in enumerate(master.extra):
+            s = float(y[master.m0 + k])
+            if isinstance(row, FeatureRow) and s != 0.0:
+                paid += s * row.values(known, at)
+        for p, more in zip(known, paid.tolist()):
             req = reqs[p.cls]
             nl = 0.0 if farkas or not req.block.nl_terms else p.cost - float(req.block.c @ p.x)
-            v = req.value(p.x, nl)
+            v = float(req.d @ p.x) + nl - more
             by_cls[p.cls] = min(by_cls.get(p.cls, math.inf), v)
         for g, v in by_cls.items():
             self.pricer.check_bound(reqs[g], res[g], v)
@@ -356,7 +379,7 @@ class BranchPriceAndCut:
         )
         c0 = 0.0 if farkas else rows.c0
         L = bd.lagrangian_bound(c0, master.b, y, blocks, stat)
-        if not farkas and self.ref.static_cols.size == 0:
+        if farley and not farkas and self.ref.static_cols.size == 0:
             f = self._class_min_cost()
             zero_ok = all(np.all(self._box(node, g)[0] <= 0) for g in range(len(res)))
             comp = any(isinstance(ft, ComponentBounds) for q in reqs for ft, _ in q.features)
@@ -460,11 +483,11 @@ class BranchPriceAndCut:
         A = np.array([p.a for p in cand])
         cost = np.array([p.cost for p in cand])
         rc = (0.0 if sol.status == "infeasible" else cost) - A @ sol.y[: master.m0]
-        if master.extra:
-            for k, r in enumerate(master.extra):
-                yk = sol.y[master.m0 + k]
-                if yk:
-                    rc = rc - yk * r.values(cand)
+        at = positions(cand)
+        for k, r in enumerate(master.extra):
+            yk = sol.y[master.m0 + k]
+            if yk:
+                rc = rc - yk * r.values(cand, at)
         rc = rc - np.array([0.0 if p.ray else sol.mu[p.cls] for p in cand])
         for t in np.argsort(rc)[: 20 * len(self.K) + 50]:
             if rc[t] >= -eps:
@@ -475,11 +498,11 @@ class BranchPriceAndCut:
 
     def _improving(self, master: RestrictedMaster, sol: MasterSolution, cols, eps: float) -> list:
         out = []
-        paid = np.zeros(len(cols))
+        paid, at = np.zeros(len(cols)), positions(cols)
         for k, r in enumerate(master.extra):
             yk = sol.y[master.m0 + k]
             if yk and cols:
-                paid += yk * r.values(cols)
+                paid += yk * r.values(cols, at)
         for p, extra in zip(cols, paid.tolist()):
             v = (0.0 if sol.status == "infeasible" else p.cost) - float(sol.y[: master.m0] @ p.a)
             v -= extra
@@ -531,7 +554,8 @@ class BranchPriceAndCut:
         if node.center:
             stab.center = np.array([node.center.get(k, 0.0) for k in keys()])
             stab.best = -math.inf
-        rounds = cut_rounds = stalled = raises = 0
+        rounds = stalled = raises = 0
+        cut_rounds = {"robust": 0, "rank1": 0}
         limit = cfg.max_rounds if max_rounds is None else max_rounds
         exact_only = not cfg.heuristic_pricing
         node_bound = node.bound
@@ -679,12 +703,16 @@ class BranchPriceAndCut:
             # Converged: nothing prices out at the master duals.
             if node.depth == 0 and not dive and self.stats.root_bound_before_cuts is None:
                 self.stats.root_bound_before_cuts = node_bound
-            if dive or cut_rounds >= cfg.max_cut_rounds:
+            if dive:
                 return finish("converged")
-            rows = self._separate(master, sol, root=node.depth == 0)
+            most = {"robust": cfg.max_cut_rounds, "rank1": cfg.max_cut_rounds}
+            if node.depth == 0:
+                most["rank1"] = cfg.max_rank1_rounds
+            may = {k for k, used in cut_rounds.items() if used < most[k]}
+            rows = self._separate(master, sol, may, root=node.depth == 0)
             if not rows:
                 return finish("converged")
-            cut_rounds += 1
+            cut_rounds["rank1" if isinstance(rows[0], FeatureRow) else "robust"] += 1
             # Cuts are global: they precede the node's own rows in every later master.
             self.cuts += rows
             stab.add_rows(len(rows))
@@ -790,7 +818,8 @@ class BranchPriceAndCut:
         elif old > max(100, len(master.columns) // 3):
             master.rebuild(keep=lambda p: p.age <= self.cfg.column_age_limit)
 
-    def _separate(self, master, sol, *, root: bool) -> list:
+    def _separate(self, master, sol, may: set[str], *, root: bool) -> list:
+        """Cuts of the first kind in ``may`` that has a violated one."""
         cfg = self.cfg
         if self.remaining() <= 0:
             return []
@@ -798,19 +827,23 @@ class BranchPriceAndCut:
         rec = recover(self.ref, master.columns, sol.lam, sol.static)
         if rec.integral:
             return []
-        if cfg.cuts and root:
+        if cfg.cuts and root and "robust" in may:
             out += self._oracle_cuts(rec)
-        if cfg.cuts and root and not out:
+        if cfg.cuts and root and "robust" in may and not out:
             if self._robust is None:
                 self._robust = RobustSeparator(self.ref)
             out += self._robust.separate(rec, cfg.max_cuts_per_round)
             self.stats.robust_cuts += len(out)
-        if cfg.rank1_cuts and not out and not self.nonlinear:
+        limited = any(hasattr(o, "limit_memory") for o in cfg.oracles) and cfg.rank1_memory
+        wanted = cfg.rank1_cuts is True or (cfg.rank1_cuts == "auto" and limited)
+        if wanted and "rank1" in may and not out and not self.nonlinear:
             got = separate_rank1(
                 self._pack_rows, master.columns, sol.lam, cfg.max_cuts_per_round, self._rank1_seen
             )
             if cfg.rank1_memory:
                 got = [self._limit_memory(r, master, sol) for r in got]
+            if cfg.rank1_cuts == "auto":
+                got = [r for r in got if getattr(r.feature, "memory", None) is not None]
             self.stats.rank1_cuts += len(got)
             out += got
         return out
@@ -842,7 +875,7 @@ class BranchPriceAndCut:
 
     def try_point(self, x: np.ndarray, source: str) -> bool:
         """Verify ``x`` on the declared model; keep it when it improves the incumbent."""
-        from discopt._tape_nlp_evaluator import make_evaluator
+        from discopt._affine_evaluator import post_solve_evaluator
         from discopt.validation.feasibility import verify_point
 
         rows = self.ref.rows
@@ -854,7 +887,7 @@ class BranchPriceAndCut:
         if rows.linear and float(rows.c @ x) + rows.c0 >= self.upper - 1e-9:
             return False
         if self._evaluator is None:
-            self._evaluator = make_evaluator(rows.model)
+            self._evaluator = post_solve_evaluator(rows.model)
         ver = verify_point(rows.model, x, with_objective=True, evaluator=self._evaluator)
         if not ver.ok or ver.objective is None:
             return False
@@ -991,10 +1024,12 @@ class BranchPriceAndCut:
 
     def run(self) -> SolveResult:
         """Solve and report."""
+        from discopt.decomposition.dantzig_wolfe.enumeration import Enumeration
         from discopt.decomposition.dantzig_wolfe.heuristics import Heuristics
 
         cfg, ref = self.cfg, self.ref
-        heur = Heuristics(self)
+        heur = self.heuristics = Heuristics(self)
+        listing = Enumeration(self)
         s = ref.static_cols
         root = Node(-math.inf, 0, {}, ref.rows.lb[s].copy(), ref.rows.ub[s].copy())
         counter = itertools.count()
@@ -1055,7 +1090,10 @@ class BranchPriceAndCut:
                 lost = min(lost, node.bound)
                 continue
             since += 1
-            heur.at_node(node, master, sol, root=node.depth == 0)
+            if node.depth == 0:
+                listing.at_root(node, master, sol)
+            if not self._prunable(node.bound):
+                heur.at_node(node, master, sol, root=node.depth == 0)
             if self._prunable(node.bound):
                 self.closed = min(self.closed, node.bound)
                 continue
@@ -1063,6 +1101,14 @@ class BranchPriceAndCut:
                 heapq.heappush(heap, (node.bound, next(counter), node))
                 status = "time_limit"
                 break
+            listing.at_node(node, master, sol)
+            if cfg.probing and not self._prunable(node.bound):
+                self.stats.fixings += fix_binaries(self, node, master, sol)
+            if node.depth == 0 and not self._prunable(node.bound):
+                hand_over(self, node)
+            if self._prunable(node.bound):
+                self.closed = min(self.closed, node.bound)
+                continue
             kids = self._branch(node, master, sol)
             if kids is None:
                 # The master point is integral. It was tried as an incumbent; a remaining

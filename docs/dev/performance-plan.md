@@ -26698,7 +26698,7 @@ pool keeps about 2,500 distinct cuts (tableau 2,644 added, 11,064 duplicates), H
 two simplex codes end on different optimal bases, so the separators (replay-verified
 against HiGHS on the same LP state) see different rows. (Retracted 2026-12-23, #2814: the
 bases differ, but that is not the cause. The replay fed the separator HiGHS's own
-edge weights; the engine gave it none. Section 211.) Entry experiment on the cost
+edge weights; the engine gave it none. Section 213.) Entry experiment on the cost
 side: stopping our root at 12 rounds (bound 9) gives 753 root probes at 33.5 iterations,
 85 iterations per node evaluation, certified in 19.2 s at 242 nodes (one run, load
 about 2); 24 rounds does not help (the second root pass after root RENS climbs back to
@@ -27970,7 +27970,8 @@ therefore default ON. It only matters under `decomposition="auto"`.
 ### 204.9 What is left
 
 Bucket graphs for routes with many customers, stronger branching when the blocks are of several
-kinds, a tighter capacity row for lot sizing, and an advisor that reads rows added in bulk.
+kinds, a tighter capacity row for lot sizing, and an advisor that reads rows added in bulk. All four
+were taken up in section 211.
 
 ## 205. #2792: the refactorization clock over MINLPLib, and two lost certificates (2026-12-22)
 
@@ -28221,7 +28222,7 @@ baseline, so its walls are not compared. The other 18 instances were not run aga
 - edgecross10-050 (0/4, one-core HiGHS 4/4 at about 27 s). Not explained by pivots: the
   replayed LPs take 1.09 times HiGHS's count. The next comparison is the root bound after cuts
   and the bound by node, component by component.
-  Done in section 211 (#2814): the tableau separator ranked its rows without the simplex's weights.
+  Done in section 213 (#2814): the tableau separator ranked its rows without the simplex's weights.
 - tls5 and graphpart_3pm-0344-0344: neither engine certifies them on one core in 30 s.
 - An earlier version of this section said the edgecross tree "needs more" pivots than HiGHS's,
   from whole-search rates. That is retracted for the LPs themselves: see the replay.
@@ -28496,12 +28497,233 @@ with the same files under a different driver script.
 
 Never solved in any arm here: cold17_95, cool12_95, cool14, cool14_95, freezing30_95.
 
-## 211. #2814: the tableau separator ranked its rows without the simplex's weights (2026-12-23)
+## 210. #2720: the Rust IIS engine's probe cost; which symmetry method a model gets (2026-12-22)
+
+The IIS engine's probes are zero-objective MILP feasibility solves, a few hundred to a few
+thousand per answer, most of them small. The gap to HiGHS on the MIPcc27 smallset was
+per-probe overhead in several places, each found on a captured probe. Whole-panel result:
+`highs-parity-plan.md`, section 6, "#2720, the smallset at parity".
+
+### 210.1 What was fixed
+
+- **An uncertifiable LP was solved up to four more times.** Phase 1 completes with a
+  positive residual but no ray certifies (free columns, the #2142 margin, which is not
+  loosened). The re-solves under the other LU policies are for numerical breakdowns.
+  `sumineqArity4houseP016` probe: 1,508 such LPs, 5,989 refused cold solves, 17 of 4,505
+  re-solves decided anything. `DISCOPT_LP_SKIP_UNCERTIFIED_RETRY`, MILP engine only.
+- **The proof-only confirmation searched on after it could prove nothing.** One
+  uncertifiable node LP rules out an infeasibility proof
+  (`DISCOPT_IIS_RUST_PROOF_ONLY`).
+- **Root work that looks for a first point** ran on models whose search ends at its first
+  point (`DISCOPT_MILP_FEASIBILITY_SEARCH_FIRST`).
+- **Completion LPs were solved cold** when a fifth or more of the columns are integer
+  (`DISCOPT_MILP_COMPLETION_WARM`; 83 % of the time of `grid4_31` probes).
+- **Probe points a hair off their integers** failed the block-symmetry row test (1e-9), so
+  swaps carried nothing: `hole9` 64 -> 360 of 360 carries, its ICB order 51 -> 22 s once
+  points are snapped to the integers they round to (only when no row gets worse).
+- **Symmetry**: detection waits for the search to need it (`warta` probes: 75 % of a 0.5 s
+  solve that ends at one node), and the method is chosen per model (210.2).
+
+### 210.2 The symmetry choice
+
+The #2674 bundle made the static orbitope the default, and with it on orbital reduction and
+dynamic orbitopal fixing stood aside, on models without any orbitope too. The first fix,
+turning it off, was **falsified** by its own panel: `graphpart_clique-30` lost its
+certificate (30 s bound 206 against 495) and `graphpart_clique-40` fell from 328 to 65.
+What separates the cases is whether an orbitope forms and whether there is an objective, so
+the model now decides (`static_orbitope_first`). Panels, new default against
+`DISCOPT_MILP_ORBITOPE=1` (the old behaviour), Rust engine:
+
+- MIPLIB-38 + M (62 instances, 20 s, 1 rep, 3 jobs): bar 1 clean on 124 checks, solved
+  56 = 56, 0 dual losses, 0 incumbents lost, nodes on the both-certified rows 12,803 ->
+  12,639, median primal gap 0.0156 -> 0.0069. `neos-911970`
+  52.9 -> 54.76, repeated 4 times: 52.6-52.9 against 54.75-54.76 (section 202.3 left that
+  gap open). `mik-250-20-75-5` and `neos-2624317-amur` changed sides in the single rep and
+  in the repeats in both directions, with no generator found: they finish at the limit.
+- MINLP corpus (74 in-repo + 5 #2674 `.nl`, 30 s): 0 problems, certified 61 = 61, none
+  gained or lost, 151 incumbent checks.
+
+Re-measured after the merge with `main` (`b3a8150e`; #2795 finds orbitopes in any column
+order), 62 instances, 2 reps, 3 jobs on a busy machine: 248 checks, no wrong bound, no
+incumbent lost, solved 113 against 111 counting the bimodal rows. `mik-250-20-75-5` read as a
+certificate lost in both reps; no symmetry is found there, and alone on the machine both
+arms certify 5 of 5 with identical trees (2,726 nodes), so that was load. Where symmetry is
+found, 8 row/column orderings at 20 s: `neos-911970` has the better bound in 7 and the worse
+in 1 (54.30 -> 53.35), one ordering certified; `enlight8` certifies in all 8 in both arms,
+total nodes 4,803 -> 6,027, fewer in 2, more in 5, equal in 1. *Retracted:* the first
+panel's `enlight8` 211 -> 47 nodes, quoted as a gain, was one ordering. IIS re-check there,
+12 smallset instances: Rust complete and certified 12, HiGHS 11, wall 828 against 834 s, all
+24 answers pass the checker.
+
+### 210.3 Falsified on the way (binding)
+
+- **Skipping the uncertifiable re-solves for every LP.** The MINLP corpus panel was clean
+  (58 = 58), but `tspn12` repeated 3 times gave a 20 s bound of 221.0-223.9 with the skip
+  against 228.9-229.9 without. The spatial tree needs the 3-4 LPs per run the *other LU
+  engine* decides; the dense re-solves decided none. Scoped to the MILP engine, `tspn12` is
+  back at 230.1 and 232.9.
+- **Counting on a named counter.** The first `DISCOPT_MILP_COMPLETION_WARM` panel reported
+  `fired = 0`: the regex named no existing counter. `FixCompleteWarm` shows it fires.
+- **Refuted fixings flipped in randomized rounding, an earlier first-root basis,
+  propagation in the repair dive, integer moves when reusing a point, and search-first
+  inside sub-MIPs**: each measured no gain on the captured probes; dropped.
+- **A 1 s clock on the point-reuse completion LPs.** It never bound (309 LPs on 7 instances,
+  longest 0.22 s), and a capped slice of the time left makes the answer depend on machine
+  speed (#1187). Removed: the count (2 per attempt) bounds the attempt.
+
+## 211. #2793: the four limits left in section 204.9 (2026-12-22)
+
+4 cores, two or three runs at a time, so wall times are rough; certificates and bounds are the
+result. Nothing here is on the default solve path.
+
+### 211.1 Several kinds of block, and rows added in bulk
+
+With two bin sizes, all 174 to 221 branchings were on "how many units of item i go into kind k";
+the bound stayed at 78.9 where only 80 or 82 is possible. Totals of variables *with a cost* (how
+many blocks of each kind are used) are branched on first now, then Ryan-Foster pairs, then the
+other totals. All 24 two-size models certify, 0.33 s on average; two of them were open after 300
+nodes. Knapsacks under pairs and rank-1 cuts are priced by labelling with completion bounds instead
+of a MILP (3000 random problems against enumeration in Rust, 13,053 values against the MILP
+oracle, no difference). `rank1_cuts=True` certifies the same 24 about three times slower, so it
+stays off there.
+
+The rule of 204.8 now accepts several kinds, and the advisor reads bulk rows. 36 fresh models (two
+or three kinds, assignment, larger bin packing), 10 s, `DISCOPT_DW_AUTO` 0 against 1: certified
+32 -> 35, 0 lost, 0 contradictions, every incumbent passes `verify_point`. 28 more on the final code:
+25 -> 28, 0 lost. Of 718 library models 157
+have a candidate (126 before) and one fires, `neos-3381206-awhea`: 2.2 s to 0.5 s. The rule takes 3.9 s
+over all 718, at most 1.0 s on one.
+
+### 211.2 Routing: the proof, not the pricing, was slow
+
+Hypothesis from 204.9: bucket graphs. The profile of X-n101-k25 cut to 40 customers says otherwise:
+route pricing was 5 s of 45, heuristics 25 s, and the 0.65% gap was worked off by small nodes.
+What was kept:
+
+- *Route enumeration* (Baldacci et al. 2008). 203 to 307 columns can still matter within 0.5% of the
+  root bound, listed in 0.2 s, and one MILP on the Rust engine ends the node. A guess above the bound
+  replaces the incumbent at the root; with the incumbent the heuristics had (13344 against 11978) the
+  list failed.
+- *Rank-1 cuts* by default where the route oracle prices them, 20 rounds at the root: RC101 with 50
+  customers goes from a root bound of 883.3 to 944.0, the optimum.
+- Heuristics that improve nothing run half as often each time, and the cut coefficients of a column
+  set are looked up once.
+
+| instance | before | after |
+|---|---|---|
+| X-n101-k25, 40 customers, 11 vehicles | 11780 / 11704 at 45 s | 11780 proven, 22 s, 1 node |
+| X-n101-k25, 39 customers, 10 vehicles | 12082 / 11827 at 45 s | 11978 proven, 26 s, 1 node |
+| X-n101-k25, 60 customers, 16 vehicles | not tried | 17577 proven, 74 s, 1 node |
+| RC101, 25 customers | 65 nodes | 1 node |
+| C101 / R102 / RC101 / RC102, 50 customers | not tried | 362.4 / 909.0 / 944.0 / 822.5, 16 to 45 s |
+
+The Solomon values are the published optima. Checks: the enumerator against brute force on 400
+random problems with windows, conflicts, required and paired customers and rank-1 cuts; 566 random
+routing models with enumeration on and off, 135 of them also against the default solve, 0
+contradictions, 68 nodes settled below the root. Reading the three-index model (one block per
+vehicle) is now the largest single cost: at 60 customers 37 of 58 s pass before the route starts, in
+the front end every solve goes through (validation, box tightening, and a scan of all-linear rows for
+cones that is a quarter of it under the profiler). So bucket graphs were not built.
+
+The classical set of 204.3 again, 15 s, two repetitions: Dantzig-Wolfe certifies 24 of 24, the default
+solve 18, and the certified optima agree.
+
+### 211.3 Lot sizing: faster nodes
+
+- *The recursion in Rust* (monotone queue): about twice the nodes per second.
+- *Fixing setups* by Lagrangian probing: one more pass gives the pricing minimum with every setup off
+  and on. 20 x 12, seed 11: 352 nodes in 9.9 s to 110 in 4.8 s; seed 13: a 0.55% gap at 20 s to
+  0.06%. 117 random models against the default solve, 3659 fixings, 0 contradictions.
+
+Together, 10 x 12 (seed 1) goes from a gap of 1.77% at 20 s to 0.15% at 25 s. The default solve still
+certifies it, and the 20 x 12 models, sooner or as soon. Gaps at 25 s, three seeds each, default
+against Dantzig-Wolfe before the fixing: 40 x 16 0.34/0.32/0.50 against 0.42/0.51/0.34, 60 x 20
+0.27/0.23/0.10 against 0.13/0.34/0.20, 80 x 25 0.58/0.10/0.43 against 0.15/0.06/0.07, 100 x 30
+0.44/0.19/0.47 against 0.53/0.08/0.07. Lot sizing therefore stays out of `"auto"`.
+
+Falsified, and removed:
+
+- **Aggregated c-MIR cuts** (`lp::cmir::separate_cmir_csc`, up to six rows, variable bounds
+  substituted) on all rows of the model at the recovered point. HiGHS's root bound after its cuts is
+  above the Dantzig-Wolfe root on 9 of 9 small instances, so something is there to be found. Kill
+  criterion: less than 25% of the root gap closed. Closed: 16% twice at 4 x 8, 1 to 5% at 6 x 8 to
+  20 x 12. In the tree they were mixed: 10 x 12 (seed 1) ended at 0.74% with them, 0.15% without.
+- **Branching on the probed bounds** instead of strong branching on the restricted master: slower or
+  a wider gap on 4 of 6 models.
+- **HiGHS for the sub-MILPs of the heuristics**: the same incumbents within 0.07%.
+
+### 211.4 The time before the route starts
+
+60 customers, 57,692 linear rows: 58.5 s in all, 37 s of it before the route starts. Profile by
+sampling (cProfile distorts small functions). Two passes for nonlinear rows were at fault on *every*
+linear model, not only here:
+
+- `NegativePowerBoundsRule` filled a vector over all variables per term before asking whether the row
+  has a negative power at all: quadratic in the model size, 12.4 s of box tightening down to 6.3 s.
+- The squared-cone pass tested 57,692 linear rows one by one (4.5 s). The memoised degree profile says
+  at once that no row can match.
+
+Both leave the result as it was: on the 74 in-repo instances the tightened boxes and statistics are
+bit-identical to the old code (40 of them tighten something), and the cone pass returns the model
+untouched on the 10 with linear rows only. On the Dantzig-Wolfe route with a linear model the
+remaining row rules and the hull and shared-service cuts are skipped too: the route reads the rows as
+written and proves infeasibility itself. The first incumbent is checked with the sparse affine
+evaluator, which the end of the solve builds anyway, instead of a nonlinear tape (7.5 s).
+
+Together: 16 s before the route, 29 s in all, the same optimum 17577. With 75 customers (112,615 rows)
+the route itself ends at 21564 against 21531 after 140 s; with 89 (174,395 rows) it has a root
+bound and no point. That is where pricing, not the front end, is the limit.
+
+That last run found a wrong turn: `Model.solve` recentres variables with a narrow box far from zero (a
+load in [997, 1000]) before it dispatches, and a custom pricing oracle, which speaks the user's
+coordinates, was then asked about the shifted model. The route refused its points with an error, so
+nothing wrong was certified. Models with custom oracles are no longer recentred.
+
+### 211.5 Lot sizing: finish small models on the MILP engine
+
+Two more attempts at the root bound, both short of the 25% criterion or worse:
+
+- **Cover inequalities of the single-period relaxation with preceding inventory** (Miller, Nemhauser &
+  Savelsbergh 2000), separated exactly by dynamic programming over all item sets, horizons and
+  excesses. Root gap closed: 28%, 9%, 14% and 12% on four models.
+- **The root bound as rows of the original model**: `d_g' x_g >= z_g` for each product at the best root
+  prices lifts the LP bound of the original model to the Dantzig-Wolfe bound. The engine then had a
+  worse bound on 5 of 6 models than with the fixed setups alone, and certified later.
+
+What the second one showed is that the engine, given the fixed setups and the incumbent, is
+much faster than the tree on small models. `handover="auto"` does that after the root for models
+of at most 1,500 columns whose blocks are all lot sizing, with the tree as the fallback. Default /
+handover / tree, 25 s, three at a time:
+
+| products x periods | default | handover | tree |
+|---|---|---|---|
+| 10 x 12 (seed 1) | 7.4 s | 8.3 to 11.9 s | 0.07% |
+| 20 x 12 (11, 12, 13) | 7.0, 9.6, 5.8 s | 5.9, 8.2, 6.1 s | 5.8 s, 0.05%, 20.5 s |
+| 15 x 16 (11, 12) | 0.08%, 0.35% | 0.11%, 0.34% | 0.76%, 0.61% |
+| 30 x 12 (11) | 0.22% | 0.24% | 0.46% |
+| 20 x 18 (11) | 0.36% | 0.29% | 0.39% |
+| 30 x 16 (11) | 0.40% | 0.40% | 0.68% |
+
+(The 20 x 12 handover times were taken with the extra rows still in.) At 40 x 16 handover and tree
+are level (0.51/0.56/0.32 against 0.50/0.48/0.33), so the limit is below that. 127 random
+models against the default solve: 0 contradictions, 0 uncertified. Lot sizing stays out of `"auto"`: the
+route is now level with the default on small models, not better.
+
+## 212. An agent choosing solver options: ceiling measured, not built (2026-12-22)
+
+Hypothesis: on instances default discopt fails at 30 s, picking non-default options solves more
+than running default longer. **Falsified for option choice at 30 s per attempt**, on `630f6b5`: over
+60 MINLPLib failures, perfect selection among 12 configurations solved 5, default at 120 s solved
+8, and 1 instance was solved by a configuration only (stop rule fixed in advance: 2 or fewer).
+Longer attempts, and agents that reformulate or supply starting points, were not tested. Method,
+limitations and what would justify a retry: `agent-config-headroom-2026-12-22.md`.
+
+## 213. #2814: the tableau separator ranked its rows without the simplex's weights (2026-12-23)
 
 206.6 left edgecross10-050 open (Rust 0/4, one-core HiGHS 4/4) with the pivots excluded.
 The component is found and fixed.
 
-### 211.1 The comparison
+### 213.1 The comparison
 
 Same captured MILP in both engines, HiGHS 1.16.1 from source with a trace, one pinned core, 4
 orderings.
@@ -28514,7 +28736,7 @@ orderings.
   100-190 cut rows against 30-70. LP iterations spent in separation: 305-653 against
   8,300-10,100 on edgecross10-040, 5,400 against 15,800 on edgecross10-050.
 
-### 211.2 The cause
+### 213.2 The cause
 
 `HighsTableauSeparator` may try about `200 + 0.1 min(rows, integers)` rows of the basis inverse
 per round: 263 on edgecross10-040, where 1,422 basic variables are fractional. HiGHS then takes
@@ -28528,7 +28750,7 @@ tests feed the separator HiGHS's own inputs, so they could not see it.
 30 to 65 and 36 to 71 on three orderings, bound at round 18 from 63 to 76, separation iterations
 653 to 4,999, 326 to 979 and 940 to 3,381.
 
-### 211.3 The change
+### 213.3 The change
 
 `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS`, default ON, `=0` opts out: the adapter passes the weights
 the last LP ended on. A basis without a full set of weights is ranked as before. Which rows are
@@ -28559,7 +28781,7 @@ by a tenth of `total_lp_iterations - heuristic_lp_iterations`; our adapter retur
 real count as well, over 8 orderings at 60 s, graphpart_3pm-0344-0344 takes 37.1 s against
 28.7 and graphpart_3pm-0334-0334 10.4 against 8.7. It stays 0, with a comment.
 
-### 211.4 Section 5 panels
+### 213.4 Section 5 panels
 
 - **MIPLIB-38**, 3 orderings, 20 s, and 7 orderings on the 5 rows open in some solve (the #2350
   rule), `d2_flag_panel.py`: 0 problems in 228 checks of the base run, certified 102 = 102
@@ -28572,5 +28794,10 @@ real count as well, over 8 orderings at 60 s, graphpart_3pm-0344-0344 takes 37.1
 - **Not run:** the M panel. Its files come from the HiGHS repository and were not available.
 - **In-repo corpus** (74 `.nl`, 20 s, Rust engine): 0 problems, 138 incumbent checks, certified
   58 = 58, none gained or lost.
+
+The panels ran before `main` at `d6125d8` (symmetry selection of section 210, #2720) was merged. On
+the merged tree, 6 instances, 4 orderings, 30 s: certified 15/24 off, 21/24 on (HiGHS 15/24), 0
+wrong; edgecross10-050 4/4 (1/4 off), edgecross10-040 0.91 times HiGHS's wall. The host was slower
+for all three arms than in 213.3.
 
 Graduated: cert-clean, not harmful, and a faithful port of what HiGHS does by default.

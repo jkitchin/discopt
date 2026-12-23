@@ -57,6 +57,9 @@ from typing import Any
 
 import numpy as np
 
+#: Magnitude at which the modelling layer means "no bound" (it stores ±9.999e19).
+_OPEN_BOUND = 1e19
+
 
 class AffineDecisionRule:
     """Parameterize a recourse variable as an affine function of uncertain parameters.
@@ -132,7 +135,7 @@ class AffineDecisionRule:
         uncertain_params: Any,
         prefix: str = "adr",
     ) -> None:
-        from discopt.modeling.core import Parameter, Variable
+        from discopt.modeling.core import Parameter, Variable, VarType
 
         if not isinstance(recourse_var, Variable):
             raise TypeError(
@@ -142,6 +145,13 @@ class AffineDecisionRule:
             raise ValueError(
                 "AffineDecisionRule currently supports scalar and 1-D recourse variables. "
                 f"Got shape {recourse_var.shape}."
+            )
+        if recourse_var.var_type is not VarType.CONTINUOUS:
+            raise ValueError(
+                f"AffineDecisionRule: recourse variable {recourse_var.name!r} is "
+                f"{recourse_var.var_type.value}, and an affine function of the uncertain "
+                "parameters does not take integer values. Keep it as a here-and-now "
+                "decision, or relax it to a continuous variable."
             )
 
         if isinstance(uncertain_params, Parameter):
@@ -249,13 +259,34 @@ class AffineDecisionRule:
                 "into an ordinary constraint or choose a different recourse variable."
             )
 
+        # A user function's arguments are not rewritten either.
+        rows = [c.body for c in m._constraints if isinstance(c, Constraint)]
+        if m._objective is not None:
+            rows.append(m._objective.expression)
+        for body in rows:
+            rest = _substitute_var(body, y, Constant(np.zeros(y.shape)))
+            if any(leaf is y for leaf in _iter_model_leaves(rest)):
+                raise NotImplementedError(
+                    f"AffineDecisionRule: the recourse variable {y.name!r} is an argument of "
+                    "a user function (dm.custom / dm.external), where the affine rule cannot "
+                    "be substituted. Write that term with dm.* operations."
+                )
+
+        # Rows added in bulk become ordinary rows, so that the substitution sees them.
+        m._materialize_builder_linear_rows()
+
         # ── 1. Create intercept y₀ ────────────────────────────────────────────
-        # Inherit bounds from the original recourse variable: y₀ represents
-        # the baseline value of y when all perturbations are zero.
-        y_lb = y.lb if hasattr(y, "lb") and y.lb is not None else -1e20
-        y_ub = y.ub if hasattr(y, "ub") and y.ub is not None else 1e20
-        y0 = m.continuous(f"{pfx}_intercept", shape=y.shape, lb=y_lb, ub=y_ub)
+        # The rule's coefficients carry no bounds of their own. ``y(ξ)`` is bounded by
+        # the rows of step 4; neither the slope (``y`` may cross its whole range while
+        # ξ moves by a hundredth) nor ``y₀`` (the set need not contain ξ = 0) is.
+        y0 = m.continuous(f"{pfx}_intercept", shape=y.shape)
         self._y0 = y0
+        # RobustCounterpart knows the set, so it can bound the coefficients from these.
+        y_box = tuple(
+            np.where(np.abs(b) < _OPEN_BOUND, b, sign * np.inf)
+            for b, sign in ((np.asarray(y.lb, dtype=float), -1), (np.asarray(y.ub, dtype=float), 1))
+        )
+        y0._affine_policy_term = (None, None, None, y_box)  # type: ignore[attr-defined]
 
         # ── 2. Build affine expression ────────────────────────────────────────
         affine_expr: Any = y0  # start with the intercept
@@ -263,35 +294,19 @@ class AffineDecisionRule:
         col_idx = 0
         for p in self._uncertain_params:
             nominal = p.value
-            nominal_flat = nominal.ravel()
-            n_p = len(nominal_flat) if nominal.ndim > 0 else 1
-
-            for j in range(n_p):
-                # Policy column Y_j (same shape as y).  Bounds are derived
-                # from the recourse variable range: Y_j * xi_j must keep the
-                # affine expression within the recourse variable's bounds, so
-                # |Y_j| <= (ub - lb) is a safe upper bound on the magnitude.
-                bound_diff = np.asarray(y_ub) - np.asarray(y_lb)
-                y_range = float(np.max(bound_diff)) if np.all(np.isfinite(bound_diff)) else 1e8
-                Y_col = m.continuous(
-                    f"{pfx}_Y{col_idx}",
-                    shape=y.shape,
-                    lb=-y_range,
-                    ub=y_range,
+            for idx in np.ndindex(nominal.shape):
+                Y_col = m.continuous(f"{pfx}_Y{col_idx}", shape=y.shape)
+                Y_col._affine_policy_term = (  # type: ignore[attr-defined]
+                    p.name,
+                    idx,
+                    np.array(nominal[idx]),
+                    y_box,
                 )
                 self._Y_cols.append(Y_col)
 
                 # Perturbation ξⱼ = pⱼ - p̄ⱼ
-                if nominal.ndim == 0 or n_p == 1:
-                    # Scalar parameter
-                    pert = BinaryOp("-", p, Constant(nominal))
-                else:
-                    # Vector/matrix parameter: index into j-th component
-                    pert = BinaryOp(
-                        "-",
-                        IndexExpression(p, j),
-                        Constant(np.array(nominal_flat[j])),
-                    )
+                entry = p if not idx else IndexExpression(p, idx if len(idx) > 1 else idx[0])
+                pert = BinaryOp("-", entry, Constant(np.array(nominal[idx])))
                 self._perturbations.append(pert)
 
                 # Accumulate: affine_expr += Y_j * ξⱼ
@@ -327,22 +342,30 @@ class AffineDecisionRule:
         #   affine_expr <= ub   and   affine_expr >= lb
         # as model constraints.  RobustCounterpart will later robustify them
         # (handling the bilinear Y_j*xi_j terms correctly).
-        if y.ub is not None and np.all(np.isfinite(np.asarray(y.ub))):
-            ub_body = BinaryOp("-", affine_expr, Constant(np.asarray(y.ub, dtype=np.float64)))
-            m._constraints.append(
-                Constraint(body=ub_body, sense="<=", rhs=0.0, name=f"{pfx}_bound_ub")
-            )
-        if y.lb is not None and np.all(np.isfinite(np.asarray(y.lb))):
-            lb_body = BinaryOp("-", Constant(np.asarray(y.lb, dtype=np.float64)), affine_expr)
-            m._constraints.append(
-                Constraint(body=lb_body, sense="<=", rhs=0.0, name=f"{pfx}_bound_lb")
-            )
+        # An element without a bound on that side gets no row.
+        for tag, limits in (("ub", y.ub), ("lb", y.lb)):
+            limit = np.asarray(limits, dtype=np.float64)
+            bounded = np.abs(limit) < _OPEN_BOUND
+            whole = bool(np.all(bounded))
+            for i in [None] if whole else np.flatnonzero(bounded).tolist():
+                value = affine_expr if i is None else IndexExpression(affine_expr, i)
+                side = Constant(limit if i is None else np.array(limit[i]))
+                left, right = (value, side) if tag == "ub" else (side, value)
+                name = f"{pfx}_bound_{tag}" + ("" if i is None else f"_{i}")
+                m._constraints.append(
+                    Constraint(body=BinaryOp("-", left, right), sense="<=", rhs=0.0, name=name)
+                )
 
         # ── 5. Retire y from the model variable list and renumber ────────────
         m._variables = [v for v in m._variables if v is not y]
         m._names.discard(y.name)  # #1799: the name is free again, as on a reload
         for i, v in enumerate(m._variables):
             v._index = i
+        # The bulk builder numbers its columns by the old variable list, and a bulk
+        # objective was rewritten as an ordinary expression in step 3.
+        m._builder = None
+        m._builder_linear_objective = None
+        m._builder_quadratic_objective = None
 
         self._applied = True
 
