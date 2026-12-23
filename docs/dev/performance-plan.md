@@ -29264,6 +29264,9 @@ ex1252a is an edge of the 20 s limit: its bound reaches the optimum and the incu
 it certifies 3/3 in both arms; over ten limits from 18 to 90 s ON certified 9 (12.4 to 13.3 s), OFF 10 (13.6
 to 15.0 s). The orth loss is the routes', not the sliver rule's, and is real; why was not found.
 
+The sliver rule also acts in the Rust MILP engine. 25 MIPLIB instances with `DISCOPT_LP_ENGINE=rust`, 15 s, one
+run per arm: it fires on 15, no wrong value or bound, certified 10 in both arms. Neutral there.
+
 ### 220.5 Tried and dropped
 
 - **Tolerance 1e-7 for every node LP.** Halves the time on the captured LPs (97 -> 51 s), worse in the tree.
