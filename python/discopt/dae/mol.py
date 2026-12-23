@@ -308,7 +308,10 @@ class MOLBuilder:
 
         # Declare state variables: one n_components state per field
         for fv in self._fields:
-            init = self._compute_initial(fv, z_pts)
+            init: float | np.ndarray | None = self._compute_initial(fv, z_pts)
+            if n == 1 and init is not None:
+                # A one-component state is scalar in the time builders.
+                init = float(np.asarray(init, dtype=np.float64).item())
             tb.add_state(fv.name, n_components=n, bounds=fv.bounds, initial=init)
 
         # Declare controls
@@ -320,6 +323,8 @@ class MOLBuilder:
         fields_list = list(self._fields)
 
         def ode_rhs(t, states, algebraics, controls):
+            if n == 1:
+                states = {fv.name: [states[fv.name]] for fv in fields_list}
             all_derivs: dict[str, list] = {fv.name: [] for fv in fields_list}
 
             for k in range(n):
@@ -349,6 +354,8 @@ class MOLBuilder:
                     if fv.name in derivs_k:
                         all_derivs[fv.name].append(derivs_k[fv.name])
 
+            if n == 1:
+                return {name: d[0] for name, d in all_derivs.items() if d}
             return all_derivs
 
         tb.set_ode(ode_rhs)
@@ -402,6 +409,7 @@ class MOLBuilder:
         if self._time_builder is None:
             raise RuntimeError("Call discretize() first")
         t_pts, u_vals = self._time_builder.extract_solution(result, name)
+        u_vals = np.asarray(u_vals).reshape(len(t_pts), self._spatial_set.npts)
         return t_pts, self._spatial_set.interior_points, u_vals
 
     @property
