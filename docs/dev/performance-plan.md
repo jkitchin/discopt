@@ -28492,3 +28492,12 @@ run (4 repetitions), and cvxnonsep_psig30, a convex model that skips the dive, 4
 with the same files under a different driver script.
 
 Never solved in any arm here: cold17_95, cool12_95, cool14, cool14_95, freezing30_95.
+
+## 211. An agent choosing solver options: ceiling measured, not built (2026-12-22)
+
+Hypothesis: on instances default discopt fails at 30 s, picking non-default options solves more
+than running default longer. **Falsified for option choice at 30 s per attempt**, on `630f6b5`: over
+60 MINLPLib failures, perfect selection among 12 configurations solved 5, default at 120 s solved
+8, and 1 instance was solved by a configuration only (stop rule fixed in advance: 2 or fewer).
+Longer attempts, and agents that reformulate or supply starting points, were not tested. Method,
+limitations and what would justify a retry: `agent-config-headroom-2026-12-22.md`.
