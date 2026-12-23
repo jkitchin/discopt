@@ -560,6 +560,11 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Integer branching no longer depends on how variables are numbered when the bound is flat
+  (#2847).** While the relaxation bound does not move, the native global solver now ranks
+  integer variables by what fixing them lets it deduce, and its trial relaxations start from
+  the current basis. `sfacloc2_4_95`, open after 120 s before, is certified in about 30 s.
+  `DISCOPT_KERNEL_INFERENCE_BRANCHING=0` and `DISCOPT_KERNEL_STRONG_BRANCH_WARM=0` opt out.
 - **Less time spent on primal heuristics that find nothing new (#2827).** The multistart on
   continuous models stops once its starts have probably seen every local optimum, and the
   local NLP inside the native tree is called less often while it finds nothing. Same node
