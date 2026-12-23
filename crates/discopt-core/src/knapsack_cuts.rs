@@ -75,9 +75,9 @@ fn put(s: &mut Set, j: usize) {
 /// Cost of a choice, penalties included.
 fn value(p: &KnapsackProblem, taken: &Set) -> f64 {
     let mut v = 0.0;
-    for j in 0..p.cost.len() {
+    for (j, cost) in p.cost.iter().enumerate() {
         if has(taken, j) {
-            v += p.cost[j];
+            v += cost;
         }
     }
     for c in &p.cuts {
