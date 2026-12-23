@@ -5827,14 +5827,25 @@ mod gap_criterion_tests {
                 max_iter,
                 ..SimplexOptions::default()
             };
-            let res = solve_spatial_tree(&spec, &cfg, &opts);
+            // Read off each node, not off `n_lp_solves`: a node can solve more than
+            // one LP (the widened re-solve of a tolerance-level infeasibility).
+            let (mut solved, mut cold) = (0usize, Vec::new());
+            let mut observe = |o: &NodeObservation<'_>| {
+                solved += 1;
+                if !(o.result.warm_started || o.result.warm_shape_mismatch) {
+                    cold.push(o.id);
+                }
+            };
+            let res =
+                solve_spatial_tree_observed(&spec, &cfg, &opts, None, None, Some(&mut observe));
             if res.root_status != "bounded" {
                 continue;
             }
+            assert!(solved > 1, "max_iter={max_iter}: only the root was solved");
             assert_eq!(
-                res.n_warm_starts + res.n_warm_shape_mismatch,
-                res.n_lp_solves - 1,
-                "max_iter={max_iter}: a solved node started cold: {res:?}"
+                cold,
+                vec![1],
+                "max_iter={max_iter}: a solved node other than the root started cold: {res:?}"
             );
             checked += 1;
             if res.n_undecided > 0 {

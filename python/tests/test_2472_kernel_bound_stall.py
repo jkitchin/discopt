@@ -30,6 +30,7 @@ import warnings
 
 import discopt.solver as solver
 import pytest
+from conftest import rerun_with_env
 from discopt.modeling.core import from_nl
 
 pytestmark = pytest.mark.smoke
@@ -149,7 +150,11 @@ def test_blf_width_share_certifies_c51(monkeypatch):
     assert r.node_count < 20000, r.node_count
 
 
-def test_without_the_blf_share_c51_stalls(monkeypatch):
+def test_without_the_blf_share_c51_stalls(monkeypatch, request):
+    # The LP path matters here: on #2858's dual routes c51 certifies without the share too
+    # (1,309 nodes, against the 5,000 below). Pinned on the route the stall was found on.
+    if rerun_with_env(request, {"DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES": "0"}):
+        return
     monkeypatch.setenv(BLF, "0")
     r = _solve(_c51(), time_limit=60, max_nodes=5000)
     _route_is_kernel(r)

@@ -29238,6 +29238,82 @@ now; 10 in 4: 14.4 s to 1.7 s. *Soundness:* on 16,060 random models with 15 kind
 95,645 expanded rows equal the evaluator's values. 366 array-form assignment models (reduced
 box used on 292) agree with enumeration.
 
+## 221. #2858: columns the dual ratio test skipped, and the cold primal behind it (2026-12-23)
+
+Asked for after section 218.5: why crudeoil_pooling_ct2's node LPs stall or fail, and what fixes it. All
+figures from a 4-core container.
+
+### 221.1 Where the time goes
+
+A tail. In a 40 s solve 31 of ct2's 940 node LPs took 57 % of the LP time (ct4: 29 of 508, 72 %). They report
+about 1,400 pivots each and spend about 20,000: the warm dual breaks down, the cold two-phase primal runs
+inside the scaled solve, and again on the unscaled matrix. 32 of them: 30.3 s here, 1.2 s in HiGHS without
+presolve, same verdicts.
+
+### 221.2 Why the dual breaks down
+
+`build_candidates` skips a nonbasic column with `u - l <= tol` (1e-9) as fixed. Branching and propagation
+leave boxes about 1e-10 wide. The rays that failed to certify, dumped, had a row violation equal to what
+such a column can move the row by, `|alpha| * width`: 1.21e-7 against 1.2e-7, 2.42e-7 against 2.4e-7,
+2.00e-5 against 2.0e-5, with pivot-row entries of 1e2 to 1e6. The LP is feasible only by moving a column
+the ratio test does not see, so no column repairs the row and no ray proves it infeasible.
+
+`DISCOPT_LP_DUAL_SLIVER_COLUMNS` offers those columns once no other is eligible. On 72 hard node LPs from
+trees the change was not developed on, uncertified exits go 135 -> 0.
+
+### 221.3 The routes
+
+`DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES`: warm dual (capped at `m/2 + 200` pivots), presolve + cold dual
+(`2m + 200`), warm dual at tolerance 1e-7, full cold dual, and only then the old route.
+
+| | neither | sliver | routes | both |
+|---|---|---|---|---|
+| 112 captured LPs, s | 98 | 89 | 16.4 | **8.4 to 9.4** |
+| 72 unseen hard LPs, s | 45 | 46 | 53 | **7.8 to 8.3** |
+| ct2 tree, 20 s, nodes | 445 | 706 | 546 | **1,530** |
+| ct2 tree, 20 s, bound (opt -10246.22) | -10288.5 | -10267.5 | -10293.6 | **-10246.2** |
+
+The routes column is the routes as tuned before the sliver rule (no final cold dual). Every verdict agrees
+with HiGHS. Tree rows are one run each, before section 218's branching change was merged.
+
+### 221.4 Whole solves and panel
+
+Both flags together, on `main` with section 218 merged. ct2, 120 s, 3 interleaved runs with four solves
+sharing the machine: OFF certified 2 of 3 (73 and 89 s, one limit), ON 3 of 3 (62, 66 and 69 s).
+
+Panel: in-repo corpus, a seeded sample of nonconvex MINLPLib and the orth class, 172 instances, 20 s, 3 jobs.
+0 wrong values or bounds, 326 incumbent checks. Certified 99 -> 102; wall over the 98 certified in both
+235.9 -> 222.1 s; bounds tighter on 15, looser on 9. The 12 that moved most, four runs each:
+
+| | OFF | ON |
+|---|---|---|
+| maxmineig2, tspn10 | 0/4 certified | **4/4** |
+| kall_diffcircles_7, nvs05 | 2/4 | **4/4** |
+| ex1252a | **4/4** | 0/4 |
+| orth_d3m6_pl, bound | 0.072 to 0.079 | 0.066 to 0.067 |
+| orth_d4m6_pl, bound | 0.106 to 0.112 | 0.098 to 0.100 |
+
+ex1252a is an edge of the 20 s limit: its bound reaches the optimum and the incumbent is not found. At 30 s
+it certifies 3/3 in both arms; over ten limits from 18 to 90 s ON certified 9 (12.4 to 13.3 s), OFF 10 (13.6
+to 15.0 s). The orth loss is the routes', not the sliver rule's, and is real; why was not found.
+
+The sliver rule also acts in the Rust MILP engine. 25 MIPLIB instances with `DISCOPT_LP_ENGINE=rust`, 15 s, one
+run per arm: it fires on 15, no wrong value or bound, certified 10 in both arms. Neutral there.
+
+### 221.5 Tried and dropped
+
+- **Tolerance 1e-7 for every node LP.** Halves the time on the captured LPs (97 -> 51 s), worse in the tree.
+- **A larger pivot when the chosen one is tiny** (thresholds 1e-7, 1e-5, 1e-3): 112 -> 107, 85, 87 s, cold
+  fallbacks 143 -> 129, 120, 116. Too little.
+- **Perturbing first, noise rows, dual phase 1**, one at a time on 73 LPs (64.5 s): 51.6, 59.9, 63.8 s;
+  all three 44.3 s.
+
+### 221.6 What is left on the class
+
+ct4's bound sits at its optimum (13258.33 against 13258.26) and its incumbent at 13207.5 until the limit, in
+both arms. ct2's incumbent is also what it waits for: its tree bound is at the optimum well before the point is found.
+That is the primal side, not the LPs. ct1 and ct3 stay open on the bound.
+
 ## 222. neos-911970: a restarted root goes on when its first round did nothing (2026-12-23)
 
 Section 219 left a restarted root with one round of cuts, because HiGHS's count was harmful on

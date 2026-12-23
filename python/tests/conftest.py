@@ -528,7 +528,11 @@ LU_FERAL = {"DISCOPT_LU_ENGINE": "feral", "DISCOPT_LU_PIVOTING": "markowitz"}
 LP_DEVEX = {"DISCOPT_LP_DUAL_DSE": "0"}
 
 #: The engine's own LP rescues off (see ``rerun_with_lp_rescue_off``).
-LP_RESCUE_OFF = {"DISCOPT_LP_LOGICAL_DUAL_RESCUE": "0", "DISCOPT_LP_PRIMAL_DUAL_CLEANUP": "0"}
+LP_RESCUE_OFF = {
+    "DISCOPT_LP_LOGICAL_DUAL_RESCUE": "0",
+    "DISCOPT_LP_PRIMAL_DUAL_CLEANUP": "0",
+    "DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES": "0",
+}
 
 
 def rerun_on_feral(request, *, devex: bool = False) -> bool:
@@ -547,7 +551,8 @@ def rerun_on_feral(request, *, devex: bool = False) -> bool:
 
 def rerun_with_lp_rescue_off(request, *, lu_feral: bool = False, devex: bool = False) -> bool:
     """Run this test in a subprocess with the engine's own LP rescues off:
-    ``DISCOPT_LP_LOGICAL_DUAL_RESCUE=0`` and ``DISCOPT_LP_PRIMAL_DUAL_CLEANUP=0``
+    ``DISCOPT_LP_LOGICAL_DUAL_RESCUE=0``, ``DISCOPT_LP_PRIMAL_DUAL_CLEANUP=0`` and
+    ``DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES=0``
     (and, with ``lu_feral``, on the feral factorization; see ``rerun_on_feral``; with
     ``devex``, on Devex pricing, ``LP_DEVEX``).
 
@@ -555,8 +560,9 @@ def rerun_with_lp_rescue_off(request, *, lu_feral: bool = False, devex: bool = F
     (the spatial kernel's #1995 pre-propagation re-solve and #2202 slack retry) were
     written to rescue; with the engine stage on (the default) those retries no longer
     fire. #2236's dual clean-up of a bounds-refused cold primal decides more of them
-    the same way. Tests that pin the retries as safety nets therefore run with both off.
-    The flag is a Rust ``OnceLock`` read once per process, so that needs a fresh
+    the same way, and #2858's dual routes (``DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES``) nearly
+    all of the rest. Tests that pin the retries as safety nets therefore run with all of
+    them off. The flags are Rust ``OnceLock``s read once per process, so that needs a fresh
     interpreter. Returns True when this call delegated (the caller returns at once);
     False inside the delegated run.
     """

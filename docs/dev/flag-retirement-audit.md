@@ -2005,6 +2005,17 @@ incumbent checks, certified 150 -> 152, none lost, wall over the 150 certified i
 |---|---|---|---|
 | `DISCOPT_KERNEL_PROPAGATION_ROBUST` (Rust, `bnb/spatial_kernel.rs` `propagation_robust_enabled`; read through `bnb/spatial_propagate.rs` `propagation_tol` by the propagation, `attach_form_row_ranges` and `dual_proof.rs` `aggregate`) | Relaxes every fixed row, term relation, form row range and learned dual-proof row by 1e-8 (relative) before propagation deduces from it, so a point the solver accepts stays in the box. The propagation half of `DISCOPT_KERNEL_FARKAS_ROBUST_ALL_NODES`. | `performance-plan.md` section 215. `maxmineig2`: OFF gives a false `optimal` for 4 of 60 interrupted nodes, one of them the reported solve digit for digit; ON 0 of 60. Panel (265 instances, 20 s): 0 wrong in either arm, certified 199 OFF, 201 ON with the branching weight of the same change (195 against 198 without it). | **Default ON from the PR that introduced it, as a soundness fix**; `=0` is kept for A/B only and is known to certify false optima. |
 
+### Rows added 2026-12-23 (#2858: node LPs that stall in the dual)
+
+Panel of both together in performance-plan section 221: 172 instances at 20 s, 0 problems in 326 incumbent
+checks, certified 99 -> 102. Repeated: maxmineig2 and tspn10 0/4 -> 4/4, ex1252a 4/4 -> 0/4 at 20 s (3/3 in
+both arms at 30 s), orth_d3m6_pl and orth_d4m6_pl about 10 % looser.
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_LP_DUAL_SLIVER_COLUMNS` (Rust, `lp/simplex/dual.rs` `sliver_columns_enabled`, `sliver_candidates`; counters `DualSliverFlips`, `DualSliverPivots`) | A dual ratio test with no candidate looks at the nonbasic columns whose box is narrower than the tolerance before the row is called infeasible. | 72 unseen hard node LPs: uncertified infeasible exits 135 -> 0. Panel above. Rust MILP engine, 25 MIPLIB instances at 15 s, one run: fires on 15, 0 wrong, certified 10 = 10. | **Graduated** -- default ON, `=0` opts out. |
+| `DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES` (Rust, `bnb/spatial_kernel.rs` `kernel_node_lp_dual_routes_enabled`, `lp/simplex/dual.rs` `solve_lp_dual_routes_csc`; counter `NodeLpDualRoutesDecided`) | A kernel node LP whose warm dual breaks down goes to presolve + cold dual, a looser warm dual and the full cold dual before the cold primal. | 112 captured node LPs 98 -> 9 s with the row above; crudeoil_pooling_ct2 certified 3/3 in 62 to 69 s against 2/3 in 73 to 89 s. Panel above. | **Graduated** -- default ON, `=0` opts out. |
+
 ### Row added 2026-12-23 (neos-911970: the restarted root)
 
 | flag | what | evidence | state |
