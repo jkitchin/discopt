@@ -73,7 +73,7 @@ def block_symmetry_enabled() -> bool:
     """``DISCOPT_OA_BLOCK_SYMMETRY``: whether the LP/NLP outer-approximation route breaks
     verified block symmetry. Graduated (default ON, 2026-12-23): cert-clean on the section 5
     panel, and ``netmod_kar1``/``netmod_kar2`` certify within 30 s, which they missed
-    (``docs/dev/performance-plan.md`` section 216). ``=0`` opts out. Garbage is refused."""
+    (``docs/dev/performance-plan.md`` section 217). ``=0`` opts out. Garbage is refused."""
     raw = os.environ.get("DISCOPT_OA_BLOCK_SYMMETRY", "1").strip().lower()
     if raw in ("0", "false", "no", "off"):
         return False

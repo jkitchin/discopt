@@ -28970,7 +28970,40 @@ ratio on the 197 both certify 1.001; node ratio 0.965 on the 57 of them whose tr
 certifies 0.40576 in 17 nodes, and one that the model's own rows empty. Rust tests cover the row, the
 reverse product step and the random specs.
 
-## 216. #2838: netmod_kar1 proves every relabelling of its clusters (2026-12-23)
+## 216. #2853: a restart on substitutions the model already held never ended (2026-12-23)
+
+**Symptom.** The Rust MILP engine stopped certifying MIPLIB's fiber (1.7 s -> open at 20 s) at
+`f388c80a0`, which made the HiGHS search refuse points at or above `objective_cutoff`.
+
+**The issue's hypothesis is falsified.** It guessed that RENS / sub-MIP callers retry after a
+refused point. Their counts grow only because the search around them is repeated: the solve makes
+45 *root restarts*, nested one inside the other, all but the first few fixing 0 columns. With
+`DISCOPT_HIGHS_RESTART_CLIQUE_SUBST=0`, or with restarts off, fiber certifies in 62 nodes, 1.5 s.
+
+**Cause.** The restart trigger counts the clique table's substituted columns as inactive, and the
+restart hands them to the next model as equations for presolve to eliminate. On fiber the
+restarted model's reduced search answers `Infeasible` under the carried cutoff. That verdict is
+re-decided on the model as it was before presolve, which still has the columns, and now the
+equations. The table finds the same 48 substitutions there, they are 2.5 % of the integer columns
+again, and the root restarts again. HiGHS always searches the presolved model, so its count never
+sees a column twice. Before `f388c80a0` the chain was hidden: a restarted search found the
+incumbent again and closed the gap.
+
+**Fix.** `inactive_integer_pct` leaves out a column whose substitution the searched model's own
+rows imply (`PairEquations`, a parity union-find over the two-column equations, so a different
+choice of representative is still recognized), and `clique_subst_rows` does not hand it over
+again. The cutoff refusal is unchanged.
+
+**Panel.** MIPLIB-38, Rust engine, 20 s, 3 rounds, base `3d53d69f` against the fix, interleaved,
+3 at a time on 4 cores:
+
+- 0 incorrect in 228 solves. Certified **97 -> 101** of 114: fiber 0/3 -> 3/3 (41 -> 2 root
+  restarts, 2.2 s, 55 nodes) and mik-250-20-75-5 1/3 -> 2/3, which finishes at 19.5 s and where
+  no substitution occurs, so that one is timing.
+- Node counts are identical on every solve both arms certify (97); wall geomean of (t + 1 s) 0.99
+  (sd of the log ratio 0.03). Substitutions reach a restart only on fiber and supportcase16.
+
+## 217. #2838: netmod_kar1 proves every relabelling of its clusters (2026-12-23)
 
 After the tangent slack of #2838 was repaired, `netmod_kar1` still missed 30 s: 37 and 39 s on an
 idle machine, 5,476 nodes both times.

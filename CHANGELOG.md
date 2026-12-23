@@ -39,6 +39,9 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The Rust MILP engine no longer restarts without end (#2853).** A restarted search counted
+  the same pairs of equal or complementary binaries as progress each time and restarted at the
+  root again. MIPLIB's fiber made 45 restarts and stayed open at 20 s; it certifies in about 2 s.
 - **Outer-approximation cuts on dense quadratic rows with open-sided variables are cheap
   again (#2838).** Since the slope error is charged over the bounds the rows imply, the quick
   rounding bound of a long row was just too large, and every cut paid for an interval
