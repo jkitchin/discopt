@@ -39,6 +39,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Large models no longer run past `time_limit` in the geometric-programming check (#2846).**
+  The check searched the whole variable list once per variable use. `dtoc5` (99,999 variables),
+  still running 60 s past a 30 s limit before, now returns in 31 s. Also fixed: declaring new
+  variables on a model after a solve could make later solves look a variable up at the wrong
+  position.
 - **`decomposition="dantzig_wolfe"` accepts models written with arrays.** It refused any
   nonlinear row or objective term with an array operation in it, such as `dm.sum(x**2)`,
   `y @ y` or `dm.norm(y)`. It also took some linear pieces for nonlinear and refused them
