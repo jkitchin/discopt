@@ -31,6 +31,13 @@ pytestmark = pytest.mark.smoke
 INF = float("inf")
 
 
+@pytest.fixture(autouse=True)
+def _clamp_route_only(monkeypatch):
+    """This file tests the clamp cover. The #2610 sublevel box runs before it and
+    would solve these models first, so it is pinned off."""
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "0")
+
+
 def _model(shift: float, lb: float = 0.0):
     """``min (x - shift)^2 + x*y``, ``x >= lb`` open above, ``y in [1, 2]``.
 
