@@ -5642,6 +5642,9 @@ def _try_native_spatial_kernel(
         solve_kwargs["blf_width_share"] = True
     if _kernel_form_row_range_enabled():
         solve_kwargs["form_row_range"] = True
+    # #2892: plunge towards McCormick-tight LP points while the gap is wide.
+    if _kernel_plunge_enabled():
+        solve_kwargs.update(_KERNEL_PLUNGE_KWARGS)
     if _bound_reserve > 0.0:
         solve_kwargs["bound_time_extension_s"] = float(_bound_reserve)
     # #2092: the open-frontier memory budget (``DISCOPT_FRONTIER_MEMORY_MB``).
@@ -14532,7 +14535,12 @@ def _convex_route_preempts_kernel(
         model._convexity_time_budget = min(max(0.2 * float(time_limit), 0.5), 20.0)
         model._solve_deadline = time.perf_counter() + float(time_limit)
     try:
-        method, reason, _opts = _convex_minlp_auto_route(model)
+        # #2892: this probe runs before ``solve_model``'s ``_scoped_deep_recursion``,
+        # so a deep expression needs the same headroom here. On ibs2 the objective's
+        # convexity walk raised ``RecursionError``, which reads as "not proven convex":
+        # the kernel was not deferred, took the whole time limit and found nothing,
+        # while the route ``solve_model`` takes on the same model finds a point.
+        method, reason, _opts = _run_deep_if_needed(model, lambda: _convex_minlp_auto_route(model))
     except Exception as exc:  # noqa: BLE001 - logged; falls back to the old order
         _warn_fallback_once(
             "convex kernel: route pre-check", exc, "running the convex kernel first"
@@ -16948,6 +16956,33 @@ def _kernel_form_row_range_enabled() -> bool:
         "no",
         "off",
     )
+
+
+#: The native kernel's plunge (:func:`_kernel_plunge_enabled`). ``plunge_max_quot`` is
+#: SCIP's ``nodeselection/estimate/maxplungequot``, not a value fitted here.
+_KERNEL_PLUNGE_KWARGS: dict[str, Any] = {
+    "plunge": "narrower",
+    "plunge_min_gap": 1e-3,
+    "plunge_max_quot": 0.25,
+}
+
+
+def _kernel_plunge_enabled() -> bool:
+    """Whether the native spatial kernel plunges (#2892).
+
+    The kernel's only source of points in the tree is a node LP solution that is
+    already feasible, and best-bound order reaches the narrow boxes where that
+    happens last. ON, a processed node's child goes next instead of the heap's
+    best node: the child holding the smaller share of the split column's range
+    (an integer column goes to the side its LP value rounds to). It applies while
+    the gap is above 0.1%, and with an incumbent only to a child within a quarter
+    of the way from the tree's bound to the incumbent (SCIP's ``maxplungequot``).
+
+    Node order only: the reported bound is still the minimum over all open nodes.
+    Measurements are in performance-plan section 227. ``DISCOPT_KERNEL_PLUNGE=0``
+    is the best-bound order used before. Read at call time.
+    """
+    return _env_flag("DISCOPT_KERNEL_PLUNGE", default=True)
 
 
 def _kernel_node_budget(max_nodes: int, max_open: Optional[int]) -> int:

@@ -37,7 +37,8 @@ use discopt_core::bnb::spatial_kernel::{
 use discopt_core::bnb::spatial_propagate::propagate_spec_fixpoint;
 use discopt_core::bnb::spatial_tree::{
     solve_spatial_tree_proved, spatial_branch_pick, BoxProofFn, IncumbentPrice, IncumbentValueFn,
-    LnsHook, LnsHookCall, NodeObservation, NodeObserver, PrimalHook, SpatialTreeConfig, TreeStatus,
+    LnsHook, LnsHookCall, NodeObservation, NodeObserver, PlungeRule, PrimalHook, SpatialTreeConfig,
+    TreeStatus,
 };
 use discopt_core::lp::simplex::LpStatus;
 use discopt_core::lp::simplex::SimplexOptions;
@@ -75,7 +76,7 @@ use std::time::{Duration, Instant};
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
     dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
     uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
-    lns_hook=None, lns_hook_every=0, box_proof=None,
+    lns_hook=None, lns_hook_every=0, box_proof=None, plunge="off", plunge_min_gap=f64::INFINITY, plunge_max_quot=0.25,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -197,6 +198,10 @@ pub fn solve_spatial_tree_py<'py>(
     // undecided node with every integer column fixed; `True` only on an exact proof
     // that no model point lies in the box (`BoxProofFn`).
     box_proof: Option<PyObject>,
+    // #2892: `SpatialTreeConfig::plunge` -- off | wider | narrower | down | up.
+    plunge: &str,
+    plunge_min_gap: f64,
+    plunge_max_quot: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut spec = build_spec(
         n_cols,
@@ -317,6 +322,23 @@ pub fn solve_spatial_tree_py<'py>(
     if !(0.0..=1.0).contains(&spatial_midpull) {
         return Err(PyValueError::new_err("spatial_midpull must be in [0, 1]"));
     }
+    if !(plunge_min_gap >= 0.0 && plunge_max_quot >= 0.0) {
+        return Err(PyValueError::new_err(
+            "plunge_min_gap and plunge_max_quot must be non-negative and not NaN",
+        ));
+    }
+    let plunge = match plunge {
+        "off" => PlungeRule::Off,
+        "wider" => PlungeRule::Wider,
+        "narrower" => PlungeRule::Narrower,
+        "down" => PlungeRule::Down,
+        "up" => PlungeRule::Up,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "plunge must be off, wider, narrower, down or up, got {other:?}"
+            )))
+        }
+    };
     let cfg = SpatialTreeConfig {
         max_nodes,
         deadline,
@@ -363,6 +385,9 @@ pub fn solve_spatial_tree_py<'py>(
         held_width_share,
         blf_width_share,
         form_row_range,
+        plunge,
+        plunge_min_gap,
+        plunge_max_quot,
     };
     // The node LP's start basis (`SimplexOptions::cold_dual_start`, default OFF,
     // set from `DISCOPT_LP_COLD_DUAL_START`). Everything else is the default.

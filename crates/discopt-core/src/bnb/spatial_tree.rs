@@ -598,12 +598,85 @@ pub struct SpatialTreeConfig {
     /// multiple of this, once an incumbent exists. `0` (the default) never calls it,
     /// which is the tree before it, bit for bit.
     pub lns_hook_every: usize,
+    /// #2892 (`DISCOPT_KERNEL_PLUNGE`): while the search holds no incumbent, or one far
+    /// from the node's bound (`plunge_min_gap`), solve one child of each branched node
+    /// next instead of the open node with the smallest bound. See [`PlungeRule`]. `Off` (the default) is best-bound search,
+    /// bit for bit.
+    pub plunge: PlungeRule,
+    /// #2892: once an incumbent exists, plunge only while the tree's relative gap to it
+    /// is above this. `inf` (the default) stops plunging at the first incumbent.
+    pub plunge_min_gap: f64,
+    /// #2892: once an incumbent exists, plunge only from nodes whose bound has used at
+    /// most this share of the gap between the smallest open bound and the incumbent.
+    pub plunge_max_quot: f64,
+}
+
+/// #2892: which child of a branched node the search solves next while it plunges.
+///
+/// Best-bound order alternates between regions whose bounds are close, so on a model
+/// whose bound climbs slowly no box gets narrow enough for its LP point to be
+/// McCormick-tight, and the tree never meets a point it can accept. A plunge follows
+/// one path until it is fathomed and then returns to the smallest-bound open node.
+/// It is ORDER only: the other child stays on the frontier, so no region is lost and
+/// the global bound is still the minimum over every open and closed region. Near the
+/// incumbent the order is best-bound again, which is what closes the last of the gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlungeRule {
+    /// Best-bound order throughout.
+    #[default]
+    Off,
+    /// The child with the larger share of the split column's range (an integer
+    /// column: the side the LP value rounds to).
+    Wider,
+    /// The child with the smaller share (an integer column: as `Wider`).
+    Narrower,
+    /// Always the lower child.
+    Down,
+    /// Always the upper child.
+    Up,
+}
+
+/// Whether the search plunges from a node with region bound `bound`, where `lower` is
+/// the smallest bound of any open region (this node's included).
+///
+/// Without an incumbent, always. With one, while the tree's gap `incumbent - lower` is
+/// above [`SpatialTreeConfig::plunge_min_gap`] relative to the incumbent and the node
+/// has used at most [`SpatialTreeConfig::plunge_max_quot`] of it, SCIP's rule
+/// (`nodeselection/estimate/maxplungequot`): a node whose bound is already close to the
+/// incumbent is unlikely to hold a better point, and following it only delays the
+/// regions that hold the global bound down.
+fn plunge_on(bound: f64, lower: f64, incumbent: Option<f64>, config: &SpatialTreeConfig) -> bool {
+    config.plunge != PlungeRule::Off
+        && incumbent.is_none_or(|inc| {
+            let scale = (inc + config.obj_offset).abs().max(1e-10);
+            let gap = inc - lower;
+            // `bound <= ...` with an open (`-inf`) `lower` would be `-inf + inf`.
+            gap > config.plunge_min_gap * scale
+                && (gap.is_infinite() || bound - lower <= config.plunge_max_quot * gap)
+        })
+}
+
+impl PlungeRule {
+    /// Whether to go to the upper child of a split of `[lo, hi]` at `at`, where the
+    /// LP point has the column at `x`.
+    fn goes_up(self, is_int: bool, x: f64, at: f64, lo: f64, hi: f64) -> bool {
+        match self {
+            PlungeRule::Off | PlungeRule::Down => false,
+            PlungeRule::Up => true,
+            _ if is_int => x > at,
+            PlungeRule::Wider => hi - at > at - lo,
+            PlungeRule::Narrower => hi - at < at - lo,
+        }
+    }
 }
 
 impl Default for SpatialTreeConfig {
     fn default() -> Self {
         Self {
             lns_hook_every: 0,
+            plunge: PlungeRule::Off,
+            plunge_min_gap: f64::INFINITY,
+            plunge_max_quot: 0.25,
             max_nodes: 100_000,
             max_open_nodes: usize::MAX,
             deadline: None,
@@ -1356,6 +1429,11 @@ pub fn solve_spatial_tree_proved(
     // end, such a region may still hold feasible points, so the tree must not report
     // `Infeasible` (see the end of this function).
     let mut closed_unproven = false;
+    // #2892: the child a plunge solves next. Filled only by the branching step that
+    // ends an iteration and taken at the top of the next one, so it is always empty
+    // while a node is processed and every "minimum over the frontier" below, which
+    // reads `heap` and the node in hand, still sees every open region.
+    let mut plunge_next: Option<QNode> = None;
 
     while let Some(QNode {
         pb: parent_bound,
@@ -1366,7 +1444,7 @@ pub fn solve_spatial_tree_proved(
         basis: frontier_basis,
         parent: parent_id,
         cuts: inherited_cuts,
-    }) = heap.pop()
+    }) = plunge_next.take().or_else(|| heap.pop())
     {
         if deadline.is_some_and(|d| Instant::now() >= d) && !extension_taken && incumbent.is_some()
         {
@@ -1885,6 +1963,7 @@ pub fn solve_spatial_tree_proved(
                         Some(node_count),
                         inherited_cuts.clone(),
                         false,
+                        None,
                     );
                 }
                 None => {
@@ -2435,6 +2514,9 @@ pub fn solve_spatial_tree_proved(
         // Two covering children. #1962: they inherit the cuts binding at this
         // node's final LP (a cut whose slack is basic is dropped, and with it that
         // slack from the basis, which leaves the basis exact for the kept rows).
+        let x_split = node.x[split_col];
+        // The heap's top is its smallest bound whatever order nodes were pushed in.
+        let lower = heap.peek().map_or(bound, |q| q.pb.min(bound));
         let (child_cuts, child_basis) = binding_cuts(
             spec.n_cols,
             &node_cuts,
@@ -2454,6 +2536,16 @@ pub fn solve_spatial_tree_proved(
             Some(node_count),
             child_cuts,
             config.spatial_score,
+            plunge_on(bound, lower, incumbent, config).then(|| {
+                let up = config.plunge.goes_up(
+                    spec.integrality[split_col],
+                    x_split,
+                    split_at,
+                    lo[split_col],
+                    hi[split_col],
+                );
+                (&mut plunge_next, up)
+            }),
         );
     }
 
@@ -2741,7 +2833,17 @@ fn push_children(
     parent: Option<usize>,
     cuts: NodeCuts,
     record_spatial: bool,
+    plunge: Option<(&mut Option<QNode>, bool)>,
 ) {
+    // #2892: the child on the plunge's side goes to its slot, the other to the heap.
+    let (mut slot, slot_up) = match plunge {
+        Some((slot, up)) => (Some(slot), up),
+        None => (None, false),
+    };
+    let mut push = |up: bool, q: QNode| match slot.as_mut() {
+        Some(s) if up == slot_up => **s = Some(q),
+        _ => heap.push(q),
+    };
     // #1913: a fractional-integer branch records its column, side and the distance
     // the LP value moves, for the pseudocost update when each child is solved.
     let br = |up: bool| frac.map(|f| (split_col, up, if up { 1.0 - f } else { f }));
@@ -2754,28 +2856,34 @@ fn push_children(
         // integer: child1 x<=floor, child2 x>=ceil
         let f = (split_at - 0.5).floor();
         if f >= lo[split_col] - 1e-12 {
-            heap.push(QNode {
-                pb,
-                base: base.clone(),
-                fix: Some((split_col, true, f)),
-                br: br(false),
-                sbr: None,
-                basis: basis.clone(),
-                parent,
-                cuts: cuts.clone(),
-            });
+            push(
+                false,
+                QNode {
+                    pb,
+                    base: base.clone(),
+                    fix: Some((split_col, true, f)),
+                    br: br(false),
+                    sbr: None,
+                    basis: basis.clone(),
+                    parent,
+                    cuts: cuts.clone(),
+                },
+            );
         }
         if hi[split_col] >= (f + 1.0) - 1e-12 {
-            heap.push(QNode {
-                pb,
-                base,
-                fix: Some((split_col, false, f + 1.0)),
-                br: br(true),
-                sbr: None,
-                basis: basis.clone(),
-                parent,
-                cuts: cuts.clone(),
-            });
+            push(
+                true,
+                QNode {
+                    pb,
+                    base,
+                    fix: Some((split_col, false, f + 1.0)),
+                    br: br(true),
+                    sbr: None,
+                    basis: basis.clone(),
+                    parent,
+                    cuts: cuts.clone(),
+                },
+            );
         }
     } else {
         // #1970: a spatial child records the width it cut off its parent's box.
@@ -2787,26 +2895,32 @@ fn push_children(
             };
             record_spatial.then_some((split_col, up, cut))
         };
-        heap.push(QNode {
-            pb,
-            base: base.clone(),
-            fix: Some((split_col, true, split_at)),
-            br: None,
-            sbr: sbr(false),
-            basis: basis.clone(),
-            parent,
-            cuts: cuts.clone(),
-        });
-        heap.push(QNode {
-            pb,
-            base,
-            fix: Some((split_col, false, split_at)),
-            br: None,
-            sbr: sbr(true),
-            basis: basis.clone(),
-            parent,
-            cuts: cuts.clone(),
-        });
+        push(
+            false,
+            QNode {
+                pb,
+                base: base.clone(),
+                fix: Some((split_col, true, split_at)),
+                br: None,
+                sbr: sbr(false),
+                basis: basis.clone(),
+                parent,
+                cuts: cuts.clone(),
+            },
+        );
+        push(
+            true,
+            QNode {
+                pb,
+                base,
+                fix: Some((split_col, false, split_at)),
+                br: None,
+                sbr: sbr(true),
+                basis: basis.clone(),
+                parent,
+                cuts: cuts.clone(),
+            },
+        );
     }
 }
 
@@ -3978,6 +4092,7 @@ mod tests {
             None,
             cuts.clone(),
             false,
+            None,
         );
         assert_eq!(heap.len(), 2);
         assert!(heap
@@ -4006,6 +4121,7 @@ mod tests {
             None,
             cuts.clone(),
             false,
+            None,
         );
         let boxes = drain_boxes(&mut heap);
         assert_eq!(
@@ -4019,7 +4135,7 @@ mod tests {
         // An empty integer side is still not pushed: x in [0, 4], split at 4.5
         // gives x <= 4 (kept) and x >= 5 (empty, dropped).
         push_children(
-            &mut heap, &lo, &hi, 0, 4.5, 0.0, true, None, None, None, cuts, false,
+            &mut heap, &lo, &hi, 0, 4.5, 0.0, true, None, None, None, cuts, false, None,
         );
         assert_eq!(heap.len(), 1);
         let q = heap.pop().unwrap();
@@ -4833,6 +4949,7 @@ mod tests {
                         None,
                         NodeCuts::default(),
                         true,
+                        None,
                     );
                     let boxes = drain_boxes(&mut heap);
                     assert_eq!(boxes.len(), 2);
@@ -5711,6 +5828,95 @@ mod gap_criterion_tests {
             (free.status, free.node_count, false)
         );
         assert_eq!((roomy.incumbent, roomy.bound), (free.incumbent, free.bound));
+    }
+
+    /// #2892: plunging changes the node order only. Under every rule and gap threshold
+    /// the certified optimum is best-bound's, and a search stopped at any node count
+    /// reports a bound at or below the optimum (the sibling a plunge left behind is
+    /// still counted).
+    #[test]
+    fn plunging_keeps_the_optimum_and_every_partial_bound_valid_2892() {
+        let opts = SimplexOptions::default();
+        let mut checked = 0;
+        let mut reordered = false;
+        for spec in [three_term_spec(), convex_iqp_spec()] {
+            let base = SpatialTreeConfig {
+                max_nodes: 5000,
+                gap_tol: 1e-5,
+                ..SpatialTreeConfig::default()
+            };
+            let off = solve_spatial_tree(&spec, &base, &opts);
+            assert_eq!(off.status, TreeStatus::Optimal);
+            let opt = off.incumbent.unwrap();
+            for plunge in [
+                PlungeRule::Wider,
+                PlungeRule::Narrower,
+                PlungeRule::Down,
+                PlungeRule::Up,
+            ] {
+                for plunge_min_gap in [f64::INFINITY, 0.01, 0.0] {
+                    let cfg = SpatialTreeConfig {
+                        plunge,
+                        plunge_min_gap,
+                        ..base
+                    };
+                    let on = solve_spatial_tree(&spec, &cfg, &opts);
+                    assert_eq!(on.status, TreeStatus::Optimal, "{plunge:?}");
+                    assert!((on.incumbent.unwrap() - opt).abs() <= 1e-4, "{on:?}");
+                    reordered |= on.node_count != off.node_count;
+                    for max_nodes in 1..on.node_count.min(40) {
+                        let cut = solve_spatial_tree(
+                            &spec,
+                            &SpatialTreeConfig { max_nodes, ..cfg },
+                            &opts,
+                        );
+                        assert!(
+                            cut.bound <= opt + 1e-6,
+                            "{plunge:?} at {max_nodes} nodes: bound {} above {opt}",
+                            cut.bound
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "only {checked} partial bounds checked");
+        assert!(reordered, "no rule changed the search on either model");
+    }
+
+    /// #2892: which child each rule takes, and when a plunge goes on.
+    #[test]
+    fn plunge_rule_picks_the_side_it_names_2892() {
+        // Split [0, 10] at 2: the upper child is the wider one.
+        assert!(PlungeRule::Wider.goes_up(false, 2.0, 2.0, 0.0, 10.0));
+        assert!(!PlungeRule::Narrower.goes_up(false, 2.0, 2.0, 0.0, 10.0));
+        assert!(PlungeRule::Narrower.goes_up(false, 8.0, 8.0, 0.0, 10.0));
+        assert!(!PlungeRule::Down.goes_up(false, 8.0, 8.0, 0.0, 10.0));
+        assert!(PlungeRule::Up.goes_up(false, 2.0, 2.0, 0.0, 10.0));
+        // An integer column (split at floor + 0.5) goes to the side it rounds to.
+        assert!(PlungeRule::Narrower.goes_up(true, 3.8, 3.5, 0.0, 10.0));
+        assert!(!PlungeRule::Narrower.goes_up(true, 3.2, 3.5, 0.0, 10.0));
+
+        let on = SpatialTreeConfig {
+            plunge: PlungeRule::Narrower,
+            plunge_min_gap: 0.01,
+            ..SpatialTreeConfig::default()
+        };
+        assert!(plunge_on(5.0, f64::NEG_INFINITY, None, &on));
+        assert!(plunge_on(90.0, 90.0, Some(100.0), &on));
+        assert!(!plunge_on(99.5, 99.5, Some(100.0), &on));
+        // A node that has used more than `plunge_max_quot` of the gap ends the plunge.
+        assert!(plunge_on(92.0, 90.0, Some(100.0), &on));
+        assert!(!plunge_on(93.0, 90.0, Some(100.0), &on));
+        // An open region with no bound yet leaves the whole gap to use.
+        assert!(plunge_on(93.0, f64::NEG_INFINITY, Some(100.0), &on));
+        // The gap is relative to the published objective (offset included).
+        let shifted = SpatialTreeConfig {
+            obj_offset: 900.0,
+            ..on
+        };
+        assert!(!plunge_on(95.0, 95.0, Some(100.0), &shifted));
+        assert!(!plunge_on(90.0, 90.0, None, &SpatialTreeConfig::default()));
     }
 
     /// A nonconvex box-constrained problem with several lifted terms that needs a
