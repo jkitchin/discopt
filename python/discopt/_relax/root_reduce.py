@@ -109,6 +109,7 @@ def _stage_fbbt_with_cutoff(
     *,
     max_iter: int,
     tol: float,
+    report_empty: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, int, bool]:
     """S2: Rust ``fbbt_with_cutoff`` over the *current box*, cutoff-aware.
 
@@ -118,7 +119,12 @@ def _stage_fbbt_with_cutoff(
     Returns ``(lb, ub, n_tightened, infeasible)``; a model with no Rust repr or a
     misaligned repr layout returns the box unchanged (tightening-only, never
     unsound). Only scalar (size-1) variable
-    blocks are mapped, mirroring the existing Phase-C3 FBBT site (solver.py:7142)."""
+    blocks are mapped, mirroring the existing Phase-C3 FBBT site (solver.py:7142).
+
+    ``report_empty`` (#2610): the Rust pass returns a box it proved empty as
+    ``[inf, -inf]``. The tighten-only loop below ignores non-finite ends, so that
+    verdict reads as "nothing tightened" (weaker, never wrong). With ``report_empty``
+    it is returned as ``infeasible``."""
     lb = np.asarray(lb, dtype=np.float64).copy()
     ub = np.asarray(ub, dtype=np.float64).copy()
     n = lb.size
@@ -179,6 +185,8 @@ def _stage_fbbt_with_cutoff(
             len(model._variables),
         )
         return lb, ub, 0, False
+    if report_empty and np.any((fbbt_lbs == np.inf) & (fbbt_ubs == -np.inf)):
+        return lb, ub, 0, True
     is_int = _is_int_mask(model, n)
     n_tight = 0
     flat = 0

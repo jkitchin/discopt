@@ -197,6 +197,7 @@ def test_467_free_variable_root_refuses_with_the_1869_bounds_off(monkeypatch):
     must not certify."""
     monkeypatch.setenv("DISCOPT_UNBOUNDED_BRANCH", "0")
     monkeypatch.setenv("DISCOPT_SEPARABLE_POLY_BOUND", "0")
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "0")
     r = _camel_semiinfinite(-5.0, float("inf"), float("-inf"), 5.0, "c467_off").solve(
         time_limit=6.0
     )
@@ -204,7 +205,7 @@ def test_467_free_variable_root_refuses_with_the_1869_bounds_off(monkeypatch):
 
 
 @pytest.mark.smoke
-def test_467_free_variable_root_not_falsely_optimal_lp_route():
+def test_467_free_variable_root_not_falsely_optimal_lp_route(monkeypatch):
     """#467: one var finite (x1=[-5,5]), one semi-infinite (x0=[-5,inf]).
 
     ``_origin_has_finite_continuous_var`` is True (x1 is finite), so the guard
@@ -213,7 +214,11 @@ def test_467_free_variable_root_not_falsely_optimal_lp_route():
     the root carries no finite bound and cannot be branched to a finite bound.
     This exercises the second (LP) route into the same Rust fathom/collapse. The
     verdict must NOT be a certified optimal.
+
+    The #2610 sublevel box makes the box finite and proves the true optimum before
+    this route runs, so it is pinned off here; the next test covers it.
     """
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "0")
     r = _camel_semiinfinite(-5.0, float("inf"), -5.0, 5.0, "c467_lp").solve(time_limit=6.0)
     assert r.status != "optimal", (
         f"semi-infinite root falsely certified optimal (LP route): status={r.status} "
@@ -222,6 +227,29 @@ def test_467_free_variable_root_not_falsely_optimal_lp_route():
     assert not getattr(r, "gap_certified", False), (
         f"semi-infinite root falsely reports gap_certified (LP route): bound={r.bound}"
     )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "box",
+    [
+        (-5.0, float("inf"), -5.0, 5.0),
+        (-5.0, float("inf"), float("-inf"), 5.0),
+        (float("-inf"), float("inf"), float("-inf"), float("inf")),
+    ],
+)
+def test_467_sublevel_box_certifies_only_the_global_optimum(monkeypatch, box):
+    """#2610: minimising over ``x1`` leaves ``x0**2 * (7/4 - 21/20 t + t**2/6)`` with
+    ``t = x0**2``, whose quadratic has a negative discriminant, so the optimum is
+    exactly 0, at the origin. The sublevel box may certify that value and no other."""
+    import discopt.solver as solver
+
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "1")
+    solver.KERNEL_SUBLEVEL_BOX_STATS.clear()
+    r = _camel_semiinfinite(*box, "c467_sublevel").solve(time_limit=60.0)
+    assert solver.KERNEL_SUBLEVEL_BOX_STATS["accepted"] == 1
+    assert r.status == "optimal" and r.gap_certified
+    assert abs(r.objective) <= 1e-6 and r.bound <= 1e-9
 
 
 @pytest.mark.smoke
