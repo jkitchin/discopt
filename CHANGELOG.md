@@ -21,6 +21,8 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The spatial kernel no longer panics on a node box with a bound past 1e20 (#2892).** It read
+  the "no bound" marker on the other side as a real bound and saw a crossed box (`ex8_4_6`).
 - **Convex models with very long expressions reach the convex MINLP route (#2892).** The check
   that hands them over ran out of recursion depth, so the convex kernel kept them for the whole time limit.
 

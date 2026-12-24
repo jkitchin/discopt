@@ -29573,6 +29573,20 @@ the medians by 0.2 to 1.8% of the optimum, and on `casctanks` and
 `polygon25`, whose bounds are 9 to 10 times the optimum away, by about 1 and 4% of that distance. `pointpack14`
 (2%) and `wastewater15m2` (15%) are tighter. No certificate was lost.
 
+A worse case outside the panel: the unseeded `prob09` tree of `test_issue_1522` (optimum 0; seed, primal
+hook and probe hook off) closes in 879 nodes best-bound and in 37,139 with the plunge. With its defaults the model
+certifies at the root either way. Of the other rules tried on it, only dropping the quarter-of-the-gap limit closed
+within 8,000 nodes. Measuring the 0.1% minimum gap against `max(1, |incumbent|)`, so that it ends the plunge near
+an optimum of zero, was tried and rejected: 54,563 nodes there, and on the 27 panel models with an
+incumbent below 1 (3 repetitions) the same certificates, but `ex8_5_2` went from 5,889 nodes in 8 s to about
+8,600 at the 20 s limit and `gear2` from 80 to 130.
+
+*A panic it exposed.* `ex8_4_6` crashed in 1 of 6 runs with the plunge: propagation had raised a lower
+bound to 1.11e20 while the upper one was the `1e20` sentinel for "none", and the clip of the
+widened node LP's point (`tolerance_robust_verdict`) passed both to `f64::clamp`. A sentinel edge now counts as
+no edge (`clip_to_node_edges`). The bug predates the plunge, which reaches such boxes sooner. After the
+fix: 243 solves of those 27 models, 6 of them `ex8_4_6` with the plunge, no error.
+
 *Units.* With the plunge the tree depends more on which point a node LP returns. Haverly 2 in units of
 1, 10 and 100 barrels takes 39, 39 and 33 nodes with scale-free branching (33 each without the plunge): the
 first splits agree, then the LP at unit 100 returns another point. `test_1619_remaining.py`, which

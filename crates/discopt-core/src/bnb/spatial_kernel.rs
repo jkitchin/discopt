@@ -1460,6 +1460,23 @@ fn farkas_widened_std_box(lp: &AssembledLp, tol: f64) -> (Vec<f64>, Vec<f64>) {
     (wl, wu)
 }
 
+/// `x` clipped into the node box edge pair `[lo, hi]`, where an edge at the `1e20`
+/// sentinel is no edge at all (#2892).
+///
+/// Propagation can raise a lower bound past `1e20` while the upper one is still the
+/// sentinel. That box is `[lo, inf)`, not a crossed one, but `f64::clamp` read it as
+/// crossed and panicked (measured: MINLPLib `ex8_4_6`, `min = 1.11e20, max = 1e20`).
+/// Edges crossed by round-off are taken in either order.
+fn clip_to_node_edges(x: f64, lo: f64, hi: f64) -> f64 {
+    let lo = if lo <= -LP_SENTINEL {
+        f64::NEG_INFINITY
+    } else {
+        lo
+    };
+    let hi = if hi >= LP_SENTINEL { f64::INFINITY } else { hi };
+    crate::numeric::clamp_ordered(x, lo, hi)
+}
+
 /// Whether `sol`'s Farkas ray proves `lp`'s box empty beyond the feasibility
 /// tolerance, i.e. on [`farkas_widened_std_box`]. The floating-point rungs only
 /// (raw, then the #1355 noise cleanup): each is a sound proof or a refusal.
@@ -1577,7 +1594,7 @@ fn tolerance_robust_verdict(
             incr(Ctr::NodeLpTolWidenBounded);
             let mut wide = wide;
             for (j, xj) in wide.x.iter_mut().enumerate().take(spec.n_cols) {
-                *xj = xj.clamp(lo[j], hi[j]);
+                *xj = clip_to_node_edges(*xj, lo[j], hi[j]);
             }
             (wide, wbound, solves, pivots, false)
         }
@@ -1943,6 +1960,18 @@ mod tests {
             ray: Vec::new(),
             obj_bound_exit: false,
         }
+    }
+
+    /// #2892: an edge at the `1e20` sentinel is no edge, so a lower bound past it is
+    /// not a crossed box; the LP value is kept or lifted onto the finite edge.
+    #[test]
+    fn a_sentinel_edge_does_not_cross_the_node_box_2892() {
+        assert_eq!(clip_to_node_edges(2e20, 1.1130310214801279e20, 1e20), 2e20);
+        assert_eq!(clip_to_node_edges(5.0, 1.5e20, 1e20), 1.5e20);
+        assert_eq!(clip_to_node_edges(-5.0, -1e20, -1.5e20), -1.5e20);
+        assert_eq!(clip_to_node_edges(-3.0, -1e20, 1e20), -3.0);
+        assert_eq!(clip_to_node_edges(7.0, 0.0, 5.0), 5.0);
+        assert_eq!(clip_to_node_edges(1.0, 1.0, 0.9999999999999996), 1.0);
     }
 
     /// #2649: a node LP empty only within the feasibility tolerance is not fathomed;

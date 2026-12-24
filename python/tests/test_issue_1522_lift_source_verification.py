@@ -250,7 +250,12 @@ def test_primal_step_certifies_the_unseeded_kernel(monkeypatch):
 def test_scored_branching_closes_the_unseeded_kernel_alone(monkeypatch):
     """#1970: with the scored spatial branching rule the kernel finds a
     McCormick-tight point at the optimum on its own, with no primal-hook call, where
-    the legacy rule at the same budget ends above it (:data:`RULE_BUDGET`)."""
+    the legacy rule at the same budget ends above it (:data:`RULE_BUDGET`).
+
+    #2892: a comparison of branching rules, so the node order is pinned to best-bound.
+    Best-bound closes this tree in 879 nodes, the plunge in 37,139 (performance-plan
+    section 227). With the seed and hooks on, both orders certify at the root."""
+    monkeypatch.setenv("DISCOPT_KERNEL_PLUNGE", "0")
     r = _unseeded_solve(monkeypatch, "0", RULE_BUDGET, spatial="1")
     st = r.solver_stats or {}
     assert st.get("tree/primal_hook_calls", 0.0) == 0.0
