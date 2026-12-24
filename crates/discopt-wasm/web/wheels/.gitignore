@@ -21,4 +21,6 @@
 #
 # Neither catches a wheel that is merely *old* -- built from a commit whose
 # Python source has since changed. Rebuild and re-commit when the page should
-# show new solver behaviour; the version check will not remind you.
+# show new solver behaviour; the version check will not remind you. (A PR's own
+# Python is tested in a copy of this wheel by .github/workflows/wasm-overlay.yml,
+# which leaves the committed one alone.)

@@ -396,6 +396,13 @@ pub struct SpatialTreeConfig {
     /// Taken at most once. `None` (the default) reproduces the prior deadline
     /// exactly.
     pub bound_time_extension: Option<Duration>,
+    /// #2610: stop as on a time limit when, this long after the tree starts, the
+    /// global bound is still the root's. For a caller with another search to give the
+    /// time to: `Model.solve` sets it on the open-box route, whose uncertified runs
+    /// fall back to the Python tree. Tested once, before the first node popped after it;
+    /// the bound reported is the frontier's, as at any deadline. `None` (the default)
+    /// never tests it.
+    pub stall_time: Option<Duration>,
     /// #1619 D-11: choose the spatial branch scale-free. Off (the default), the
     /// term to branch is the one with the largest absolute McCormick gap
     /// `|x_aux - f(x)|` and its operand the one with the widest absolute box, so
@@ -693,6 +700,7 @@ impl Default for SpatialTreeConfig {
             initial_incumbent: None,
             incumbent_time_extension: None,
             bound_time_extension: None,
+            stall_time: None,
             scale_free_branching: false,
             pseudocost_branching: false,
             pseudocost_reliability: 0,
@@ -1399,6 +1407,8 @@ pub fn solve_spatial_tree_proved(
     let mut extension_s = 0.0f64;
     let mut bound_extension_taken = false;
     let mut bound_extension_s = 0.0f64;
+    // #2610: cleared once tested.
+    let mut stall_time = config.stall_time;
     let mut node_count = 0usize;
     let mut n_lp_solves = 0usize;
     let mut n_uncertified = 0usize;
@@ -1487,7 +1497,14 @@ pub fn solve_spatial_tree_proved(
                 }
             }
         }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        let mut stalled = false;
+        if node_count > 0 && stall_time.is_some_and(|t| t_tree_start.elapsed() >= t) {
+            stall_time = None;
+            let frontier = heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
+            let gb = global_lb_closed.min(frontier).min(parent_bound);
+            stalled = gb <= root_bound + 1e-9 * root_bound.abs().max(1.0);
+        }
+        if stalled || deadline.is_some_and(|d| Instant::now() >= d) {
             // Global bound = min(closed regions, open frontier, this unprocessed
             // node). Every term is rigorous for its region, so the partial result
             // remains an honest certificate even though the gap is still open.
@@ -2536,7 +2553,9 @@ pub fn solve_spatial_tree_proved(
             Some(node_count),
             child_cuts,
             config.spatial_score,
-            plunge_on(bound, lower, incumbent, config).then(|| {
+            // Not before the #2610 stall test is taken: a plunge leaves the root's other
+            // child, and with it the root's bound, waiting in the heap.
+            (stall_time.is_none() && plunge_on(bound, lower, incumbent, config)).then(|| {
                 let up = config.plunge.goes_up(
                     spec.integrality[split_col],
                     x_split,
@@ -3247,7 +3266,7 @@ fn spatial_score_pick(
                 .fold((0.0, 0usize), |(s, n), (&ps, &pn)| {
                     (s + ps / pn as f64, n + 1)
                 });
-            (n > 0).then(|| s / n as f64)
+            (n > 0).then_some(s / n as f64)
         };
         // Before any observation the component is uniform, so it changes nothing.
         if let (Some(m0), Some(m1)) = (mean(0), mean(1)) {
@@ -4973,12 +4992,9 @@ mod tests {
         assert_eq!(checked, 4 * 3 * 8);
     }
 
-    /// #1970: the scored rule certifies the same optima as the legacy one, and
-    /// reports that it ran. `min -x*y - y*z  s.t.  x + y + z <= 3` on `[0, 2]^3`:
-    /// `-y * (x + z) >= -y * (3 - y) >= -2.25`, attained at `y = 1.5`.
-    #[test]
-    fn spatial_score_certifies_the_same_optimum() {
-        let spec = SpatialKernelSpec {
+    /// `max x0 x1 + x1 x2` on `x0 + x1 + x2 <= 3`: the optimum 2.25 needs branching.
+    fn two_products_spec() -> SpatialKernelSpec {
+        SpatialKernelSpec {
             n_cols: 5,
             n_orig: 3,
             c: vec![0.0, 0.0, 0.0, -1.0, -1.0],
@@ -4999,7 +5015,15 @@ mod tests {
             blf_terms: vec![],
             obbt_candidates: vec![],
             obj_floor: None,
-        };
+        }
+    }
+
+    /// #1970: the scored rule certifies the same optima as the legacy one, and
+    /// reports that it ran. `min -x*y - y*z  s.t.  x + y + z <= 3` on `[0, 2]^3`:
+    /// `-y * (x + z) >= -y * (3 - y) >= -2.25`, attained at `y = 1.5`.
+    #[test]
+    fn spatial_score_certifies_the_same_optimum() {
+        let spec = two_products_spec();
         for (score, w, m) in [(false, 0.0, 0.0), (true, 0.0, 0.0), (true, 1.0, 0.75)] {
             for s in [&spec, &xy_min_spec()] {
                 let cfg = SpatialTreeConfig {
@@ -5038,6 +5062,67 @@ mod tests {
         assert_eq!(res.node_count, 0);
         assert_eq!(res.incumbent, Some(2.0));
         assert_eq!(res.bound, f64::NEG_INFINITY);
+    }
+
+    /// #2610: a search whose bound has not left the root's when `stall_time` passes
+    /// ends as on a time limit, with a valid bound; without the option it goes on.
+    #[test]
+    fn stalled_bound_ends_the_search_honestly() {
+        let spec = two_products_spec();
+        let base = SpatialTreeConfig {
+            gap_tol: 1e-5,
+            ..SpatialTreeConfig::default()
+        };
+        let full = solve_spatial_tree(&spec, &base, &SimplexOptions::default());
+        assert_eq!(full.status, TreeStatus::Optimal);
+        assert!(full.node_count > 1, "the instance must branch: {full:?}");
+        let cfg = SpatialTreeConfig {
+            stall_time: Some(Duration::ZERO),
+            ..base
+        };
+        let res = solve_spatial_tree(&spec, &cfg, &SimplexOptions::default());
+        assert_eq!(res.status, TreeStatus::TimeLimit);
+        assert_eq!(res.node_count, 1, "tested before the second node");
+        assert!(res.bound <= full.incumbent.unwrap() + 1e-9);
+        // Not reached: the search is the one without the option.
+        let cfg = SpatialTreeConfig {
+            stall_time: Some(Duration::from_secs(3600)),
+            ..base
+        };
+        let res = solve_spatial_tree(&spec, &cfg, &SimplexOptions::default());
+        assert_eq!((res.status, res.node_count), (full.status, full.node_count));
+    }
+
+    /// #2892: while the #2610 stall test is pending the search is best-bound, so a
+    /// plunge cannot make a healthy search look stalled.
+    #[test]
+    fn plunging_waits_for_the_stall_test_2892() {
+        let spec = two_products_spec();
+        let run = |plunge, stall_time| {
+            let cfg = SpatialTreeConfig {
+                gap_tol: 1e-5,
+                plunge,
+                plunge_min_gap: 1e-3,
+                stall_time,
+                ..SpatialTreeConfig::default()
+            };
+            let r = solve_spatial_tree(&spec, &cfg, &SimplexOptions::default());
+            assert_eq!(r.status, TreeStatus::Optimal);
+            r.node_count
+        };
+        let late = Some(Duration::from_secs(3600));
+        let best_bound = run(PlungeRule::Off, None);
+        let differs = [PlungeRule::Down, PlungeRule::Up, PlungeRule::Wider]
+            .into_iter()
+            .filter(|&rule| {
+                assert_eq!(run(rule, late), best_bound, "{rule:?}");
+                run(rule, None) != best_bound
+            })
+            .count();
+        assert!(
+            differs > 0,
+            "the plunge must change this tree when it is allowed"
+        );
     }
 
     // ---- #917: incumbent-conditional budget extension ----------------------

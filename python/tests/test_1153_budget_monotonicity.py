@@ -496,6 +496,14 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
     ),
     (
         "solver.py",
+        "< _KERNEL_SUBLEVEL_SEARCH_MIN_LEFT * float(time_limit)",
+        1,
+        # #2610: a start condition, not a grant: under half the limit left, the open-box
+        # seed search is skipped and the Python tree keeps the time.
+        "split",
+    ),
+    (
+        "solver.py",
         "_bound_reserve = min(float(rr_reserve_s), 0.5 * remaining)",
         1,
         "derived",  # ``rr_reserve_s`` <= ``_ROOT_FALLBACK_RESERVE_S`` (3 s)

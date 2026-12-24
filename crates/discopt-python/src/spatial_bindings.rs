@@ -66,7 +66,7 @@ use std::time::{Duration, Instant};
     max_nodes=100_000, gap_tol=1e-6, rel_gap_tol=f64::INFINITY, abs_gap_tol=0.0, obj_offset=0.0, int_tol=1e-5, mccormick_tol=1e-6,
     min_box_width=1e-9, run_obbt=false, run_propagation=true,
     propagation_rounds=15, initial_incumbent=None, time_limit_s=None,
-    incumbent_time_extension_s=None, bound_time_extension_s=None,
+    incumbent_time_extension_s=None, bound_time_extension_s=None, stall_time_s=None,
     cold_dual_start=false, primal_hook=None, incumbent_value=None,
     scale_free_branching=false, pseudocost_branching=false,
     pseudocost_reliability=0, inference_weight=0.0, strong_branch_warm=false, deterministic=false, warm_start_children=false, warm_flip_boxed=false,
@@ -128,6 +128,8 @@ pub fn solve_spatial_tree_py<'py>(
     time_limit_s: Option<f64>,
     incumbent_time_extension_s: Option<f64>,
     bound_time_extension_s: Option<f64>,
+    // #2610: `SpatialTreeConfig::stall_time`.
+    stall_time_s: Option<f64>,
     cold_dual_start: bool,
     primal_hook: Option<PyObject>,
     incumbent_value: Option<PyObject>,
@@ -312,6 +314,13 @@ pub fn solve_spatial_tree_py<'py>(
                 .map_err(|_| PyValueError::new_err("bound_time_extension_s is too large"))?,
         ),
     };
+    let stall_time = match stall_time_s {
+        None => None,
+        Some(seconds) if seconds == f64::INFINITY => None,
+        Some(seconds) => Some(Duration::try_from_secs_f64(seconds).map_err(|_| {
+            PyValueError::new_err("stall_time_s must be non-negative, not NaN, not too large")
+        })?),
+    };
     // #1970: the spatial branching knobs. A NaN weight would make every score NaN
     // and the pick silently the first candidate, so refuse it.
     if !(spatial_pscost_weight >= 0.0 && spatial_pscost_weight.is_finite()) {
@@ -355,6 +364,7 @@ pub fn solve_spatial_tree_py<'py>(
         initial_incumbent,
         incumbent_time_extension,
         bound_time_extension,
+        stall_time,
         scale_free_branching,
         pseudocost_branching,
         pseudocost_reliability,
