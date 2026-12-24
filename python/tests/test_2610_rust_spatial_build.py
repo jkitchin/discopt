@@ -1,7 +1,8 @@
 """#2610: the Rust builder of the spatial kernel's input.
 
-``crates/discopt-core/src/bnb/spatial_build.rs`` turns a model made of products and
-integer powers into the kernel's input with no Python. Two independent checks:
+``crates/discopt-core/src/bnb/spatial_build.rs`` turns a model made of products,
+quotients, powers and one-argument functions into the kernel's input with no Python.
+Two independent checks:
 
 * it equals what ``_relax/spatial_producer.py`` builds on the same box, array for
   array, so a run from Rust searches the problem ``Model.solve()`` searches;
@@ -13,6 +14,7 @@ A model outside the covered families is refused with a reason.
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 import discopt.modeling as dm
@@ -88,8 +90,35 @@ def _open_column():
     return m
 
 
-MODELS = {"nested": _nested, "maximize": _maximize, "open": _open_column}
-NL = ["dispatch", "nvs13", "st_e13"]
+def _functions():
+    """One row per atom and per way a product or quotient is taken apart."""
+    m = dm.Model("functions")
+    x, y, z = (m.continuous(n, lb=0.5 + 0.1 * i, ub=3) for i, n in enumerate("xyz"))
+    m.minimize(dm.exp(x - y) + 2 * x * dm.log(y) + 3 / (x + 1) ** 2 - x**1.5)
+    for body in (
+        (2 * x + 1) ** -1 * y,
+        x / (y * z**2) + x / x,
+        (x * y**0.6) ** 0.4,
+        -3.5 * x * y * z,
+        dm.log2(x) * dm.log10(y) + (x + y) ** -0.5,
+        2 * x * dm.log(2 * x),
+        0.5**z + dm.sqrt(z) + dm.sqrt(2 * x + y),
+        dm.abs(x - y) - dm.abs(x - 1),
+        dm.sqrt((x - y) ** 2 + 2 * z**2 + 1),
+        ((x - y) ** 2) ** 0.5 * z,
+        dm.sin(x) * dm.cos(y) + dm.tanh(z) + (2 * z - 1) ** 2,
+    ):
+        m.subject_to(body <= 100)
+    return m
+
+
+MODELS = {
+    "nested": _nested,
+    "maximize": _maximize,
+    "open": _open_column,
+    "functions": _functions,
+}
+NL = ["dispatch", "nvs13", "st_e13", "ex1226", "ex14_1_9", "nvs08", "st_e36", "tspn05"]
 
 
 def _load(name):
@@ -106,11 +135,32 @@ def test_equals_the_python_producer(name):
     # The floor sums the same expansion in another order.
     fp, fr = (np.asarray(s.pop("obj_floor", [])) for s in (py, rs))
     np.testing.assert_allclose(fr, fp, rtol=1e-12)
-    assert (fp.size > 0) == (name == "open")
+    assert (fp.size > 0) == (name in ("open", "ex14_1_9"))
+    if name == "functions":
+        # `t ln t` has a tighter enclosure than Python's product, and `log2`, `sin`, ...
+        # round the last bit differently.
+        for side, sign in (("global_lo", 1), ("global_hi", -1)):
+            inside = sign * (np.asarray(rs[side]) - np.asarray(py[side]))
+            assert np.all(inside >= -1e-12 * (1 + np.abs(py[side])))
+            assert np.sum(inside > 1e-9) <= 1
+            py[side] = rs[side].copy()
     assert _differing_keys(py, rs) == []
+    if name == "functions":
+        assert set(rs["term_kind"]) == {1, 2, 3, 4, 5} and "norm_spec" in rs
+        assert set(rs["uni_meta"][1::4]) == {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
     # The comparison sees a change in the last bit of any one array.
     rs["global_hi"] = np.append(rs["global_hi"][:-1], np.nextafter(rs["global_hi"][-1], 9e9))
     assert _differing_keys(py, rs) == ["global_hi"]
+
+
+def _power(p, t):
+    return t**p
+
+
+def _last(s, r):
+    """Last column and coefficient of fixed row ``r``."""
+    e = s["fixed_row_ptr"][r + 1] - 1
+    return int(s["fixed_cols"][e]), float(s["fixed_coeffs"][e])
 
 
 def _lift(s, x):
@@ -121,26 +171,47 @@ def _lift(s, x):
         q = slice(s[f"{prefix}ptr"][k], s[f"{prefix}ptr"][k + 1])
         return s[f"{prefix}cols"][q], s[f"{prefix}coeffs"][q], cst
 
+    atoms = [
+        None,
+        np.exp,
+        np.log,
+        np.log10,
+        np.log2,
+        np.sqrt,
+        None,
+        np.sin,
+        np.cos,
+        lambda t: t * np.log(t),
+        np.abs,
+        np.tanh,
+    ]
     defs = {}
     for k, w in enumerate(s["blf_w"]):
         a = row("blf_a_", k, s["blf_a_const"][k])
-        defs[int(w)] = ([a, row("blf_b_", k, s["blf_b_const"][k])], 1.0)
+        defs[int(w)] = ([a, row("blf_b_", k, s["blf_b_const"][k])], float)
     for k, w in enumerate(s["term_out"]):
-        square = s["term_kind"][k] == 2
-        c, d = (s["term_coeff"][k], s["term_cst"][k]) if square else (1.0, 0.0)
+        kind = s["term_kind"][k]
+        c, d = (1.0, 0.0) if kind == 1 else (s["term_coeff"][k], s["term_cst"][k])
         form = (s["term_i"][k : k + 1], np.array([c]), d)
-        defs[int(w)] = ([form], 2.0 if square else float(s["term_p"][k]))
+        p = {1: float(s["term_p"][k]), 2: 2.0, 3: 0.5, 4: s["term_pexp"][k], 5: None}[kind]
+        defs[int(w)] = ([form], np.abs if p is None else partial(_power, p))
     for k in range(len(s["uni_ptr"]) - 1):
-        w, _atom, p, c = s["uni_meta"][4 * k : 4 * k + 4]
-        defs[int(w)] = ([row("uni_", k, c)], p)
+        w, atom, p, c = s["uni_meta"][4 * k : 4 * k + 4]
+        if atom == 6:  # the log-space rows of a product that has its own columns
+            j = int(s["uni_cols"][s["uni_ptr"][k]])
+            r = next(r for r in range(len(s["fixed_rhs"])) if _last(s, r) == (j, 1.0))
+            q = slice(s["fixed_row_ptr"][r], s["fixed_row_ptr"][r + 1] - 1)
+            defs[j] = ([(s["fixed_cols"][q], -s["fixed_coeffs"][q], 0.0)], float)
+            continue
+        defs[int(w)] = ([row("uni_", k, c)], atoms[int(atom)] or partial(_power, p))
     assert sorted(defs) == list(range(n, n_cols)), "a lifted column has no definition"
 
     z = np.full(n_cols, np.nan)
     z[:n] = x
     while np.isnan(z).any():
         before = np.isnan(z).sum()
-        for w, (forms, p) in defs.items():
-            z[w] = np.prod([c @ z[j] + d for j, c, d in forms]) ** p
+        for w, (forms, f) in defs.items():
+            z[w] = f(np.prod([c @ z[j] + d for j, c, d in forms]))
         assert np.isnan(z).sum() < before
     return z
 
@@ -155,19 +226,29 @@ def test_the_lift_takes_the_models_values(name):
     rng = np.random.default_rng(3)
     compared = 0
     for _ in range(5):
-        x = rng.uniform(np.maximum(lo, -50), np.minimum(hi, 50))
+        a = np.maximum(lo, np.minimum(hi - 1, -50))
+        x = rng.uniform(a, np.minimum(hi, a + 100))
         z = _lift(s, x)
         cost = s["c"] @ z + s["meta_obj_offset"]
         size = np.abs(s["c"] * z).sum() + abs(s["meta_obj_offset"]) + 1
         assert abs(cost - s["meta_obj_sense_sign"] * rep.evaluate_objective(x)) <= 1e-12 * size
+        # The rows of `|t|` and of the log-space sums come first, mixed with the
+        # model's own; find each model row by its activity.
+        size = np.add.reduceat(
+            np.append(np.abs(s["fixed_coeffs"] * z[s["fixed_cols"]]), 0), s["fixed_row_ptr"][:-1]
+        )
+        size += np.abs(s["fixed_rhs"]) + 1
+        act = np.add.reduceat(
+            np.append(s["fixed_coeffs"] * z[s["fixed_cols"]], 0), s["fixed_row_ptr"][:-1]
+        )
+        act -= s["fixed_rhs"]
         r = 0
         for i, con in enumerate(m._constraints):
             body = rep.evaluate_constraint(i, x) - float(con.rhs)
             for sign in {"<=": (1,), ">=": (-1,), "==": (1, -1)}[con.sense]:
-                q = slice(s["fixed_row_ptr"][r], s["fixed_row_ptr"][r + 1])
-                act = s["fixed_coeffs"][q] * z[s["fixed_cols"][q]]
-                size = np.abs(act).sum() + abs(s["fixed_rhs"][r]) + 1
-                assert abs(act.sum() - s["fixed_rhs"][r] - sign * body) <= 1e-12 * size
+                while abs(act[r] - sign * body) > 1e-12 * size[r]:
+                    assert act[r] <= 1e-12 * size[r], "a row that is not the model's cuts x"
+                    r += 1
                 r += 1
                 compared += 1
         assert np.all(z >= s["global_lo"] - 1e-9 * (1 + abs(z)))
@@ -178,10 +259,9 @@ def test_the_lift_takes_the_models_values(name):
 @pytest.mark.parametrize(
     ("body", "kind"),
     [
-        (lambda x, y, z: dm.exp(x), "function"),
-        (lambda x, y, z: x / y, "division"),
-        (lambda x, y, z: x**1.5, "exponent"),
-        (lambda x, y, z: x * y * z, "positive_product"),
+        (lambda x, y, z: dm.tan(x), "function"),
+        (lambda x, y, z: x**y, "exponent"),
+        (lambda x, y, z: (x * y + z) ** 65, "exponent"),
     ],
 )
 def test_refuses_by_name(body, kind):

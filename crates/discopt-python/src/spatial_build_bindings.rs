@@ -9,6 +9,7 @@ use crate::expr_bindings::PyModelRepr;
 use discopt_core::bnb::mccormick_patch::Univariate;
 use discopt_core::bnb::spatial_build::{build_spatial_spec, SpatialBuild};
 use discopt_core::bnb::spatial_kernel::EnvTerm;
+use discopt_core::bnb::spatial_solve::NORM_CUT_ROUNDS;
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -98,10 +99,24 @@ fn encode(py: Python<'_>, build: SpatialBuild) -> PyResult<Bound<'_, PyDict>> {
     let mut kind = Vec::with_capacity(nt);
     let (mut ti, mut out, mut pw) = (kind.clone(), kind.clone(), kind.clone());
     let (mut coeff, mut cst) = (Vec::with_capacity(nt), Vec::with_capacity(nt));
+    let mut pexp = Vec::with_capacity(nt);
     for t in &s.terms {
-        let (k, i, w, p, a, b) = match *t {
-            EnvTerm::Monomial { i, s, p, .. } => (1, i, s, p, 0.0, 0.0),
-            EnvTerm::AffineSquare { j, w, coeff, cst } => (2, j, w, 0, coeff, cst),
+        let none = f64::NAN;
+        let (k, i, w, p, e, a, b) = match *t {
+            EnvTerm::Monomial { i, s, p, .. } => (1, i, s, p, none, 0.0, 0.0),
+            EnvTerm::AffineSquare { j, w, coeff, cst } => (2, j, w, 0, none, coeff, cst),
+            EnvTerm::Sqrt { x, w, coeff, cst } => (3, x, w, 0, none, coeff, cst),
+            EnvTerm::AffinePow {
+                x,
+                w,
+                coeff,
+                cst,
+                p,
+            } => {
+                let n = if p.fract() == 0.0 { p as i32 } else { 0 };
+                (4, x, w, n, p, coeff, cst)
+            }
+            EnvTerm::AffineAbs { x, w, coeff, cst } => (5, x, w, 0, none, coeff, cst),
             ref other => {
                 return Err(PyRuntimeError::new_err(format!(
                     "the Rust builder does not emit {other:?}"
@@ -112,6 +127,7 @@ fn encode(py: Python<'_>, build: SpatialBuild) -> PyResult<Bound<'_, PyDict>> {
         ti.push(i as i64);
         out.push(w as i64);
         pw.push(i64::from(p));
+        pexp.push(e);
         coeff.push(a);
         cst.push(b);
     }
@@ -120,7 +136,7 @@ fn encode(py: Python<'_>, build: SpatialBuild) -> PyResult<Bound<'_, PyDict>> {
     d.set_item("term_j", ints(vec![-1; nt]))?;
     d.set_item("term_out", ints(out))?;
     d.set_item("term_p", ints(pw))?;
-    d.set_item("term_pexp", floats(vec![f64::NAN; nt]))?;
+    d.set_item("term_pexp", floats(pexp))?;
     d.set_item("term_coeff", floats(coeff))?;
     d.set_item("term_cst", floats(cst))?;
 
@@ -149,18 +165,42 @@ fn encode(py: Python<'_>, build: SpatialBuild) -> PyResult<Bound<'_, PyDict>> {
     let mut uni = Csr::new();
     let mut meta = Vec::with_capacity(4 * s.uni_terms.len());
     for t in &s.uni_terms {
-        let Univariate::Pow(p) = t.atom else {
-            return Err(PyRuntimeError::new_err(format!(
-                "the Rust builder does not emit {:?}",
-                t.atom
-            )));
+        let (code, p) = match t.atom {
+            Univariate::Pow(p) => (0.0, p),
+            Univariate::Exp => (1.0, 0.0),
+            Univariate::Log => (2.0, 0.0),
+            Univariate::Log10 => (3.0, 0.0),
+            Univariate::Log2 => (4.0, 0.0),
+            Univariate::Sqrt => (5.0, 0.0),
+            Univariate::ScaledExp(c) => (6.0, c),
+            Univariate::Sin => (7.0, 0.0),
+            Univariate::Cos => (8.0, 0.0),
+            Univariate::XLogX => (9.0, 0.0),
+            Univariate::Abs => (10.0, 0.0),
+            Univariate::Tanh => (11.0, 0.0),
+            Univariate::Expm1 => (12.0, 0.0),
         };
         uni.push(&t.cols, &t.coeffs);
-        meta.extend([t.w as f64, 0.0, p, t.cst]);
+        meta.extend([t.w as f64, code, p, t.cst]);
     }
     uni.set(&d, "uni_", "ptr")?;
     d.set_item("uni_meta", floats(meta))?;
     d.set_item("uni_branch_through", true)?;
+    if !s.norm_terms.is_empty() {
+        // `[n, (w, d, (k, k columns, k coefficients, constant)*)*]`
+        let mut flat = vec![s.norm_terms.len() as f64];
+        for t in &s.norm_terms {
+            flat.extend([t.w as f64, t.forms.len() as f64]);
+            for (cols, coeffs, cst) in &t.forms {
+                flat.push(cols.len() as f64);
+                flat.extend(cols.iter().map(|&j| j as f64));
+                flat.extend(coeffs);
+                flat.push(*cst);
+            }
+        }
+        d.set_item("norm_spec", floats(flat))?;
+        d.set_item("norm_cut_rounds", NORM_CUT_ROUNDS)?;
+    }
 
     d.set_item(
         "obbt_candidates",

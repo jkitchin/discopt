@@ -22,7 +22,7 @@
 //! cancellation after re-judging the row in exact arithmetic; that is not done
 //! here, so such a point is rejected.
 
-use crate::bnb::spatial_build::var_leaf;
+use crate::bnb::spatial_build::{var_leaf, Func};
 use crate::expr::{BinOp, ConstraintSense, ExprId, ExprNode, ModelRepr, UnOp, VarType};
 
 /// Absolute residual tolerance on a unit-scale row.
@@ -73,6 +73,9 @@ fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
         ExprNode::BinaryOp { left, right, .. } => Ok(vec![*left, *right]),
         ExprNode::UnaryOp { operand, .. } => Ok(vec![*operand]),
         ExprNode::SumOver { terms } => Ok(terms.clone()),
+        ExprNode::FunctionCall { func, args } if Func::of(*func).is_some() && args.len() == 1 => {
+            Ok(args.clone())
+        }
         ExprNode::FunctionCall { func, .. } => Err(format!("the function {func:?}")),
         _ => Err("an array-valued expression".into()),
     }
@@ -160,6 +163,10 @@ impl<'m> PointCheck<'m> {
                     UnOp::Abs => val[operand.0].abs(),
                 },
                 ExprNode::SumOver { terms } => terms.iter().map(|t| val[t.0]).sum(),
+                ExprNode::FunctionCall { func, args } => {
+                    let f = Func::of(*func).expect("checked by `operands`");
+                    f.atom().f(val[args[0].0])
+                }
                 _ => unreachable!("rejected by `operands`"),
             };
         }
@@ -217,6 +224,10 @@ impl<'m> PointCheck<'m> {
                     for t in terms {
                         adj[t.0] += w;
                     }
+                }
+                ExprNode::FunctionCall { func, args } => {
+                    let f = Func::of(*func).expect("checked by `operands`");
+                    adj[args[0].0] += w * f.atom().fp(val[args[0].0]);
                 }
                 _ => {}
             }
@@ -327,7 +338,7 @@ pub(crate) fn declared_bounds(v: &crate::expr::VarInfo, k: usize) -> (f64, f64) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expr::{ConstraintRepr, ExprArena, ObjectiveSense, VarInfo};
+    use crate::expr::{ConstraintRepr, ExprArena, MathFunc, ObjectiveSense, VarInfo};
 
     /// `min x*y  s.t.  body(x, y) <sense> rhs` with `x` continuous, `y` as given.
     fn model(
@@ -460,13 +471,89 @@ mod tests {
             [(0.0, 1.0), (0.0, 1.0)],
             ConstraintSense::Le,
             0.0,
-            |a, x, _| {
-                a.add(ExprNode::FunctionCall {
-                    func: crate::expr::MathFunc::Exp,
-                    args: vec![x],
-                })
-            },
+            |a, x, _| call(a, MathFunc::Erf, x),
         );
-        assert!(PointCheck::new(&m).err().unwrap().contains("Exp"));
+        assert!(PointCheck::new(&m).err().unwrap().contains("Erf"));
+    }
+
+    fn call(a: &mut ExprArena, func: MathFunc, arg: ExprId) -> ExprId {
+        let args = vec![arg];
+        a.add(ExprNode::FunctionCall { func, args })
+    }
+
+    const FUNCTIONS: [MathFunc; 11] = [
+        MathFunc::Exp,
+        MathFunc::Expm1,
+        MathFunc::Log,
+        MathFunc::Log2,
+        MathFunc::Log10,
+        MathFunc::Sqrt,
+        MathFunc::Sin,
+        MathFunc::Cos,
+        MathFunc::Tanh,
+        MathFunc::Abs,
+        MathFunc::Entropy,
+    ];
+
+    /// Values against the model's own evaluator, slopes against a difference quotient.
+    #[test]
+    fn every_function_has_its_value_and_slope() {
+        for func in FUNCTIONS {
+            // f(x / y)
+            let m = model(
+                VarType::Continuous,
+                [(0.0, 9.0), (0.0, 9.0)],
+                ConstraintSense::Le,
+                0.0,
+                |a, x, y| {
+                    let q = bin(a, BinOp::Div, x, y);
+                    call(a, func, q)
+                },
+            );
+            let mut c = PointCheck::new(&m).unwrap();
+            let body = m.constraints[0].body;
+            for p in [[1.3, 2.1], [4.0, 0.7]] {
+                assert_eq!(c.value(1, &p), m.evaluate_expr(body, &p), "{func:?}");
+                c.gradient(1);
+                for j in 0..2 {
+                    let (mut up, mut down) = (p, p);
+                    up[j] += 1e-6;
+                    down[j] -= 1e-6;
+                    let d = (m.evaluate_expr(body, &up) - m.evaluate_expr(body, &down)) / 2e-6;
+                    assert!((c.grad[j] - d).abs() <= 1e-6 * (1.0 + d.abs()), "{func:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_point_outside_a_functions_domain_is_rejected() {
+        type Body = fn(&mut ExprArena, ExprId) -> ExprId;
+        let bodies: [Body; 5] = [
+            |a, x| call(a, MathFunc::Log, x),
+            |a, x| call(a, MathFunc::Sqrt, x),
+            |a, x| call(a, MathFunc::Entropy, x),
+            |a, x| {
+                let p = a.add(ExprNode::Constant(1.5));
+                bin(a, BinOp::Pow, x, p)
+            },
+            |a, x| {
+                let one = a.add(ExprNode::Constant(1.0));
+                let x1 = bin(a, BinOp::Add, x, one);
+                bin(a, BinOp::Div, one, x1)
+            },
+        ];
+        for body in bodies {
+            let m = model(
+                VarType::Continuous,
+                [(-2.0, 1.0), (0.0, 1.0)],
+                ConstraintSense::Le,
+                9.0,
+                |a, x, _| body(a, x),
+            );
+            let mut c = PointCheck::new(&m).unwrap();
+            assert!(c.check(&[-1.0, 0.0]).unwrap_err().contains("finite"));
+            assert!(c.check(&[0.5, 0.0]).is_ok());
+        }
     }
 }

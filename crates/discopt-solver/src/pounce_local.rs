@@ -5,6 +5,7 @@
 //! another start. Nothing here is trusted: the search checks every returned point on
 //! the model itself.
 
+use discopt_core::bnb::spatial_build::Func;
 use discopt_core::bnb::spatial_solve::LocalSolver;
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprId, ExprNode, ModelRepr, ObjectiveSense, UnOp,
@@ -206,6 +207,9 @@ fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
         ExprNode::BinaryOp { left, right, .. } => vec![*left, *right],
         ExprNode::UnaryOp { operand, .. } => vec![*operand],
         ExprNode::SumOver { terms } => terms.clone(),
+        ExprNode::FunctionCall { func, args } if Func::of(*func).is_some() && args.len() == 1 => {
+            args.clone()
+        }
         ExprNode::FunctionCall { func, .. } => return Err(format!("the function {func:?}")),
         _ => return Err("an array-valued expression".into()),
     })
@@ -246,6 +250,27 @@ fn build(
             };
             Expr::Unary(op, Box::new(take(*operand)?))
         }
+        ExprNode::FunctionCall { func, args } => {
+            let un = |op, e| Expr::Unary(op, Box::new(e));
+            let t = take(args[0])?;
+            match Func::of(*func).expect("checked by `operands`") {
+                Func::Exp => un(PUn::Exp, t),
+                Func::Expm1 => Expr::Sum(vec![un(PUn::Exp, t), Expr::Const(-1.0)]),
+                Func::Log => un(PUn::Log, t),
+                Func::Log2 => Expr::Binary(
+                    PBin::Mul,
+                    Box::new(Expr::Const(std::f64::consts::LOG2_E)),
+                    Box::new(un(PUn::Log, t)),
+                ),
+                Func::Log10 => un(PUn::Log10, t),
+                Func::Sqrt => un(PUn::Sqrt, t),
+                Func::Sin => un(PUn::Sin, t),
+                Func::Cos => un(PUn::Cos, t),
+                Func::Tanh => un(PUn::Tanh, t),
+                Func::Abs => un(PUn::Abs, t),
+                Func::Entropy => un(PUn::XLogX, t),
+            }
+        }
         ExprNode::SumOver { terms } => {
             Expr::Sum(terms.iter().map(|&t| take(t)).collect::<Result<_, _>>()?)
         }
@@ -257,6 +282,7 @@ fn build(
 mod tests {
     use super::*;
     use discopt_core::bnb::point_check::PointCheck;
+    use discopt_core::expr::MathFunc;
     use discopt_core::nl_parser::{parse_nl, parse_nl_file};
 
     fn corpus() -> Vec<(String, ModelRepr)> {
@@ -312,6 +338,41 @@ mod tests {
             }
         }
         assert!(models >= 20 && compared >= 1000, "{models} {compared}");
+    }
+
+    /// The corpus does not use every function, so each is compared here on its own.
+    #[test]
+    fn every_function_keeps_its_value() {
+        let nl = "g3 1 1 0\n 1 0 1 0 0\n 0 1\n 0 0\n 0 1 0\n 0 0 0 1\n 0 0 0 0 0\n 0 1\n 0 0\n \
+                  0 0 0 0 0\nO0 0\no2\nn3\nv0\nb\n0 0 10\nk0\nG0 1\n0 0\n";
+        for func in [
+            MathFunc::Exp,
+            MathFunc::Expm1,
+            MathFunc::Log,
+            MathFunc::Log2,
+            MathFunc::Log10,
+            MathFunc::Sqrt,
+            MathFunc::Sin,
+            MathFunc::Cos,
+            MathFunc::Tanh,
+            MathFunc::Abs,
+            MathFunc::Entropy,
+        ] {
+            let mut m = parse_nl(nl).unwrap();
+            let args = vec![m.objective];
+            m.objective = m.arena.add(ExprNode::FunctionCall { func, args });
+            let mut local = PounceLocal::new(&m).unwrap();
+            for x in [0.1, 0.9, 2.3] {
+                let (f, want) = (
+                    local.nlp.eval_f(&[x], true).unwrap(),
+                    m.evaluate_objective(&[x]),
+                );
+                assert!(
+                    want.is_finite() && (f - want).abs() <= 1e-14 * want.abs().max(1.0),
+                    "{func:?} {f} {want}"
+                );
+            }
+        }
     }
 
     #[test]

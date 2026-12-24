@@ -3,10 +3,10 @@
 //! The native spatial kernel ([`crate::bnb::spatial_tree`]) searches a
 //! [`SpatialKernelSpec`]: the lifted columns, the box-independent rows and one
 //! descriptor per nonlinear term. Until now only the Python relaxation builder
-//! could produce one. This module is the Rust producer for the first families:
-//! **products** and **positive integer powers** of affine expressions, nested to
-//! any depth. Everything else is refused with a named [`RefusalKind`], never
-//! approximated.
+//! could produce one. This module is the Rust producer. It covers **products**,
+//! **quotients**, **constant powers** (integer or not, of either sign) and the
+//! one-argument functions of [`Func`], nested to any depth. Everything else is
+//! refused with a named [`RefusalKind`], never approximated.
 //!
 //! The output is meant to be *identical* to what
 //! `discopt/_relax/spatial_producer.py` builds for the same model and box (same
@@ -14,8 +14,16 @@
 //! this one: `python/tests/test_2610_rust_spatial_build.py` compares the two. That
 //! is why a few choices here look arbitrary (factors ordered by the text of their
 //! key, interval sums folded left to right): each one fixes a column number or a
-//! last bit. One field is only equal up to rounding, the objective floor, because
-//! it expands the canonical objective rather than the declared one.
+//! last bit. Equal only up to rounding are the
+//! objective floor, which expands the canonical objective rather than the declared
+//! one, and the bounds of `log2`, `sin` and the like.
+//!
+//! Three choices are tighter than Python's on purpose. A root or fractional power whose
+//! argument's interval reaches below 0 is enclosed over the part of it where the
+//! function is defined, and a negative power whose base touches 0 is enclosed on the
+//! one side it can take; Python leaves such a column open. `t ln t` is enclosed as one
+//! function, not as a product. A Euclidean norm gets its tangent rows from its form
+//! alone, with no convexity proof.
 //!
 //! What is simpler here. The Python producer builds the relaxation twice (on a
 //! probe box and on the real one) and then works out from the row patterns which
@@ -23,19 +31,23 @@
 //! those are because it is the code that would emit them, so it never forms them:
 //! one pass, on the real box.
 //!
-//! Steps: canonicalise the expressions into a hash-consed sum/product/power DAG
-//! ([`Canon`]); give every product and power node an auxiliary column whose bounds
-//! are an outward-rounded interval enclosure; rewrite each constraint over the
+//! Steps: canonicalise the expressions into a hash-consed DAG ([`Canon`]);
+//! give every product, power and function node an auxiliary column whose bounds are an
+//! outward-rounded interval enclosure; rewrite each constraint over the
 //! lifted columns; add the level-1 RLT rows of the linear constraints over products
 //! that already have a column (Sherali & Adams 1990).
 
 use crate::bnb::mccormick_patch::{py_finite, Univariate, NO_FORM_RANGE};
 use crate::bnb::obj_floor::ObjFloor;
-use crate::bnb::spatial_kernel::{BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec, UniTerm};
-use crate::expr::{
-    BinOp, ConstraintSense, ExprId, ExprNode, ModelRepr, ObjectiveSense, UnOp, VarType,
+use crate::bnb::spatial_kernel::{
+    BlfTerm, EnvTerm, FixedRow, NormTerm, SpatialKernelSpec, UniTerm,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::expr::{
+    BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarType,
+};
+use crate::presolve::directed::{lib_down, lib_up};
+use crate::presolve::fbbt;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::time::Instant;
@@ -47,6 +59,8 @@ const LP_INF: f64 = 1e20;
 const FOLD_WIDTH: usize = 128;
 /// Largest integer power taken by repeated interval multiplication.
 const POW_LOOP_MAX: i32 = 64;
+/// A variable below this is not treated as positive for the log-space rows.
+const POSITIVE_MIN: f64 = 1e-9;
 /// Nesting depth past which an expression is refused rather than risk the stack.
 const MAX_DEPTH: usize = 400;
 /// Total bytes of ordering keys one build may write. A shared subexpression is
@@ -58,22 +72,18 @@ const MAX_FLOOR_TERMS: usize = 100_000;
 /// Why [`build_spatial_spec`] did not build an input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RefusalKind {
-    /// A function other than products and integer powers (`exp`, `sin`, `abs`, ...).
+    /// A function that is not in [`Func`] (`tan`, `erf`, `min`, ...).
     Function,
-    /// Division by an expression.
+    /// Division by a constant zero.
     Division,
-    /// An exponent that is not a constant integer `>= 1`, or is above the limit.
+    /// An exponent that is not a constant, or an integer one above the limit.
     Exponent,
     /// An array-valued node.
     Array,
-    /// A product of three or more positive variables, which takes log-space rows.
-    PositiveProduct,
     /// A product of four or more distinct variables.
     WideProduct,
     /// A variable with an open bound is a factor of a nonlinear term.
     FreeFactor,
-    /// A lifted column has no finite bounds over the box.
-    OpenLiftedColumn,
     /// The relaxed objective has no finite bound over the box.
     OpenObjective,
     /// A row, cost or constant is not a usable number.
@@ -96,10 +106,8 @@ impl RefusalKind {
             RefusalKind::Division => "division",
             RefusalKind::Exponent => "exponent",
             RefusalKind::Array => "array",
-            RefusalKind::PositiveProduct => "positive_product",
             RefusalKind::WideProduct => "wide_product",
             RefusalKind::FreeFactor => "free_factor",
-            RefusalKind::OpenLiftedColumn => "open_lifted_column",
             RefusalKind::OpenObjective => "open_objective",
             RefusalKind::NonFinite => "non_finite",
             RefusalKind::PastSentinel => "past_sentinel",
@@ -202,27 +210,116 @@ impl Acc {
 /// Index of a canonical node.
 type NodeId = usize;
 
+/// The functions the builder covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Func {
+    /// `e^t`
+    Exp,
+    /// `e^t - 1`
+    Expm1,
+    /// `ln t`
+    Log,
+    /// `log2 t`
+    Log2,
+    /// `log10 t`
+    Log10,
+    /// `sqrt t`
+    Sqrt,
+    /// `sin t`
+    Sin,
+    /// `cos t`
+    Cos,
+    /// `tanh t`
+    Tanh,
+    /// `|t|`
+    Abs,
+    /// `t ln t`, 0 at 0
+    Entropy,
+}
+
+impl Func {
+    /// The covered function `f` is, if it is one.
+    pub fn of(f: MathFunc) -> Option<Self> {
+        Some(match f {
+            MathFunc::Exp => Func::Exp,
+            MathFunc::Expm1 => Func::Expm1,
+            MathFunc::Log => Func::Log,
+            MathFunc::Log2 => Func::Log2,
+            MathFunc::Log10 => Func::Log10,
+            MathFunc::Sqrt => Func::Sqrt,
+            MathFunc::Sin => Func::Sin,
+            MathFunc::Cos => Func::Cos,
+            MathFunc::Tanh => Func::Tanh,
+            MathFunc::Abs => Func::Abs,
+            MathFunc::Entropy => Func::Entropy,
+            _ => return None,
+        })
+    }
+
+    /// The name in an ordering key.
+    fn name(self) -> &'static str {
+        match self {
+            Func::Exp => "exp",
+            Func::Expm1 => "expm1",
+            Func::Log => "log",
+            Func::Log2 => "log2",
+            Func::Log10 => "log10",
+            Func::Sqrt => "sqrt",
+            Func::Sin => "sin",
+            Func::Cos => "cos",
+            Func::Tanh => "tanh",
+            Func::Abs => "abs",
+            Func::Entropy => "entropy",
+        }
+    }
+
+    /// The kernel atom that relaxes it.
+    pub fn atom(self) -> Univariate {
+        match self {
+            Func::Exp => Univariate::Exp,
+            Func::Expm1 => Univariate::Expm1,
+            Func::Log => Univariate::Log,
+            Func::Log2 => Univariate::Log2,
+            Func::Log10 => Univariate::Log10,
+            Func::Sqrt => Univariate::Sqrt,
+            Func::Sin => Univariate::Sin,
+            Func::Cos => Univariate::Cos,
+            Func::Tanh => Univariate::Tanh,
+            Func::Abs => Univariate::Abs,
+            Func::Entropy => Univariate::XLogX,
+        }
+    }
+}
+
+/// `p` as an integer, when it is one.
+fn int_exp(p: f64) -> Option<i32> {
+    (p.fract() == 0.0 && p.abs() <= f64::from(i32::MAX)).then_some(p as i32)
+}
+
 /// A canonical expression node. Children are interned, so equal expressions share
 /// one id.
 #[derive(Clone, Debug)]
 enum Node {
     Var(usize),
     Const(f64),
-    /// `base ^ p`, `p >= 2`.
-    Pow(NodeId, i32),
+    /// `base ^ p`, `p` neither 0 nor 1.
+    Pow(NodeId, f64),
     /// `constant + sum coeff * child`, no zero coefficient.
     Sum(Vec<(f64, NodeId)>, f64),
-    /// `prod child ^ e`, two or more distinct children, `e >= 1`.
-    Prod(Vec<(NodeId, i32)>),
+    /// `prod child ^ e`, two or more factors, no zero exponent. A base repeats only
+    /// where one of its exponents is negative: `x / x` is not 1 at 0.
+    Prod(Vec<(NodeId, f64)>),
+    Call(Func, NodeId),
 }
 
 #[derive(PartialEq, Eq, Hash)]
 enum Key {
     Var(usize),
     Const(u64),
-    Pow(NodeId, i32),
+    Pow(NodeId, u64),
     Sum(Vec<(u64, NodeId)>, u64),
-    Prod(Vec<(NodeId, i32)>),
+    Prod(Vec<(NodeId, u64)>),
+    Call(Func, NodeId),
 }
 
 /// Bits of `v` with both zeros equal.
@@ -331,15 +428,54 @@ impl<'m> Canon<'m> {
         Ok(self.mk(Key::Const(bits(v)), Node::Const(v)))
     }
 
-    fn pow(&mut self, base: NodeId, p: i32) -> Result<NodeId, BuildRefusal> {
-        if let Node::Const(v) = self.nodes[base] {
-            return self.constant(v.powi(p));
+    /// `v ^ p`, refused where it has no finite real value.
+    fn const_pow(v: f64, p: f64) -> Result<f64, BuildRefusal> {
+        let out = v.powf(p);
+        if out.is_finite() {
+            return Ok(out);
         }
-        Ok(match p {
-            0 => self.constant(1.0)?,
-            1 => base,
-            _ => self.mk(Key::Pow(base, p), Node::Pow(base, p)),
+        if v == 0.0 {
+            return refuse(RefusalKind::Division, "division by zero");
+        }
+        refuse(RefusalKind::NonFinite, format!("{v}^{p} is not finite"))
+    }
+
+    fn pow(&mut self, base: NodeId, p: f64) -> Result<NodeId, BuildRefusal> {
+        if int_exp(p).is_some_and(|k| k.abs() > POW_LOOP_MAX) || !p.is_finite() {
+            return refuse(RefusalKind::Exponent, format!("the exponent {p}"));
+        }
+        if p == 0.0 {
+            return self.constant(1.0);
+        }
+        if let Node::Const(v) = self.nodes[base] {
+            return self.constant(Self::const_pow(v, p)?);
+        }
+        Ok(if p == 1.0 {
+            base
+        } else {
+            self.mk(Key::Pow(base, bits(p)), Node::Pow(base, p))
         })
+    }
+
+    fn call(&mut self, f: Func, arg: NodeId) -> Result<NodeId, BuildRefusal> {
+        if let Node::Const(v) = self.nodes[arg] {
+            let out = f.atom().f(v);
+            if !out.is_finite() {
+                let what = format!("{}({v}) is not finite", f.name());
+                return refuse(RefusalKind::NonFinite, what);
+            }
+            return self.constant(out);
+        }
+        Ok(self.mk(Key::Call(f, arg), Node::Call(f, arg)))
+    }
+
+    /// The base that makes `(base ^ q) ^ e = base' ^ (q e)` an identity: `|base|`
+    /// where the inner power hides a sign, as in `(x^2)^0.5`.
+    fn unsigned(&mut self, base: NodeId, q: f64, e: f64) -> Result<NodeId, BuildRefusal> {
+        if e.fract() == 0.0 || q.fract() != 0.0 || (q * e) % 2.0 == 0.0 {
+            return Ok(base);
+        }
+        self.call(Func::Abs, base)
     }
 
     /// The text two nodes are ordered by: the Python canonicaliser sorts by the
@@ -356,7 +492,11 @@ impl<'m> Canon<'m> {
             Node::Const(v) => s = format!("('const', {})", py_float(v)),
             Node::Pow(b, p) => {
                 let k = self.key(b)?;
-                s = format!("('pow', {k}, {p}.0)");
+                s = format!("('pow', {k}, {})", py_float(p));
+            }
+            Node::Call(f, b) => {
+                let k = self.key(b)?;
+                s = format!("('call', '{}', {k})", f.name());
             }
             Node::Sum(terms, c) => {
                 s.push_str("('sum', (");
@@ -373,7 +513,7 @@ impl<'m> Canon<'m> {
                 for (n, &(ch, e)) in factors.iter().enumerate() {
                     let k = self.key(ch)?;
                     let sep = if n > 0 { ", " } else { "" };
-                    s.push_str(&format!("{sep}({k}, {e}.0)"));
+                    s.push_str(&format!("{sep}({k}, {})", py_float(e)));
                     self.check_key(s.len())?;
                 }
                 s.push_str(&format!("{})", tail(factors.len())));
@@ -435,34 +575,42 @@ impl<'m> Canon<'m> {
         self.sum_node(acc, konst)
     }
 
-    /// `prod base ^ e`, nested products and powers flattened, equal bases merged,
-    /// scalar multiples pulled out into a coefficient.
-    fn prod(&mut self, mut stack: Vec<(NodeId, i32)>) -> Result<NodeId, BuildRefusal> {
+    /// `prod base ^ e`, nested products and powers flattened, equal bases with
+    /// positive exponents merged, scalar multiples pulled out into a coefficient.
+    fn prod(&mut self, mut stack: Vec<(NodeId, f64)>) -> Result<NodeId, BuildRefusal> {
         let mut coef = 1.0f64;
-        let mut merged: Vec<(NodeId, i32)> = Vec::new();
+        let mut merged: Vec<(NodeId, f64)> = Vec::new();
         let mut at: HashMap<NodeId, usize> = HashMap::new();
-        let times = |a: i32, b: i32| match a.checked_mul(b) {
-            Some(e) => Ok(e),
-            None => refuse(RefusalKind::Exponent, "an exponent overflows"),
-        };
+        let mut unmerged: Vec<(NodeId, f64)> = Vec::new();
+        // `(2x) log(2x)` keeps its `2x`, so that `t ln t` is still visible.
+        let keep_scale = stack
+            .iter()
+            .any(|&(b, _)| matches!(self.nodes[b], Node::Call(..)));
         while let Some((base, e)) = stack.pop() {
             match &self.nodes[base] {
-                Node::Const(v) => coef *= v.powf(f64::from(e)),
+                Node::Const(v) => coef *= Self::const_pow(*v, e)?,
                 Node::Prod(factors) => {
-                    for &(ch, q) in factors {
-                        stack.push((ch, times(q, e)?));
+                    for (ch, q) in factors.clone() {
+                        stack.push((self.unsigned(ch, q, e)?, q * e));
                     }
                 }
-                Node::Pow(b, q) => stack.push((*b, times(*q, e)?)),
-                Node::Sum(terms, c) if *c == 0.0 && terms.len() == 1 => {
-                    coef *= terms[0].0.powf(f64::from(e));
-                    stack.push((terms[0].1, e));
+                Node::Pow(b, q) => {
+                    let (b, q) = (*b, *q);
+                    stack.push((self.unsigned(b, q, e)?, q * e));
                 }
+                Node::Sum(terms, c)
+                    if !keep_scale
+                        && *c == 0.0
+                        && terms.len() == 1
+                        && (e.fract() == 0.0 || terms[0].0 > 0.0) =>
+                {
+                    let (k, ch) = terms[0];
+                    coef *= Self::const_pow(k, e)?;
+                    stack.push((ch, e));
+                }
+                _ if e < 0.0 => unmerged.push((base, e)),
                 _ => match at.get(&base) {
-                    Some(&p) => match merged[p].1.checked_add(e) {
-                        Some(s) => merged[p].1 = s,
-                        None => return refuse(RefusalKind::Exponent, "an exponent overflows"),
-                    },
+                    Some(&p) => merged[p].1 += e,
                     None => {
                         at.insert(base, merged.len());
                         merged.push((base, e));
@@ -470,19 +618,24 @@ impl<'m> Canon<'m> {
                 },
             }
         }
+        merged.extend(unmerged);
         if coef == 0.0 || merged.is_empty() {
             return self.constant(coef);
         }
         let mut keyed = Vec::with_capacity(merged.len());
         for (b, e) in merged {
+            if int_exp(e).is_some_and(|k| k.abs() > POW_LOOP_MAX) {
+                return refuse(RefusalKind::Exponent, format!("the exponent {e}"));
+            }
             keyed.push((self.key(b)?, b, e));
         }
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
-        let factors: Vec<(NodeId, i32)> = keyed.into_iter().map(|(_, b, e)| (b, e)).collect();
+        let factors: Vec<(NodeId, f64)> = keyed.into_iter().map(|(_, b, e)| (b, e)).collect();
         let node = if let [(b, e)] = factors[..] {
             self.pow(b, e)?
         } else {
-            self.mk(Key::Prod(factors.clone()), Node::Prod(factors))
+            let key = Key::Prod(factors.iter().map(|&(b, e)| (b, bits(e))).collect());
+            self.mk(key, Node::Prod(factors))
         };
         if coef == 1.0 {
             Ok(node)
@@ -533,7 +686,7 @@ impl<'m> Canon<'m> {
                     }
                     let l = self.canon(*left, depth)?;
                     let r = self.canon(*right, depth)?;
-                    self.prod(vec![(l, 1), (r, 1)])
+                    self.prod(vec![(l, 1.0), (r, 1.0)])
                 }
                 BinOp::Div => match konst(*right) {
                     Some(0.0) => refuse(RefusalKind::Division, "division by zero"),
@@ -541,30 +694,42 @@ impl<'m> Canon<'m> {
                         let l = self.canon(*left, depth)?;
                         self.sum(vec![(1.0 / d, l)])
                     }
-                    None => refuse(RefusalKind::Division, "division by an expression"),
+                    None => {
+                        let l = self.canon(*left, depth)?;
+                        let r = self.canon(*right, depth)?;
+                        self.prod(vec![(l, 1.0), (r, -1.0)])
+                    }
                 },
                 BinOp::Pow => {
-                    let Some(p) = konst(*right) else {
-                        return refuse(RefusalKind::Exponent, "a variable exponent");
-                    };
-                    if p.fract() != 0.0 || !(0.0..=f64::from(POW_LOOP_MAX)).contains(&p) {
-                        return refuse(RefusalKind::Exponent, format!("the exponent {p}"));
+                    if let Some(p) = konst(*right) {
+                        let b = self.canon(*left, depth)?;
+                        return self.pow(b, p);
                     }
-                    let b = self.canon(*left, depth)?;
-                    self.pow(b, p as i32)
+                    match konst(*left) {
+                        // `b^e = exp(e ln b)`
+                        Some(b) if b > 0.0 => {
+                            let e = self.canon(*right, depth)?;
+                            let e = self.sum(vec![(b.ln(), e)])?;
+                            self.call(Func::Exp, e)
+                        }
+                        _ => refuse(RefusalKind::Exponent, "a variable exponent"),
+                    }
                 }
             },
-            ExprNode::UnaryOp {
-                op: UnOp::Neg,
-                operand,
-            } => {
+            ExprNode::UnaryOp { op, operand } => {
                 let n = self.canon(*operand, depth)?;
-                self.sum(vec![(-1.0, n)])
+                match op {
+                    UnOp::Neg => self.sum(vec![(-1.0, n)]),
+                    UnOp::Abs => self.call(Func::Abs, n),
+                }
             }
-            ExprNode::UnaryOp { op: UnOp::Abs, .. } => refuse(RefusalKind::Function, "abs"),
-            ExprNode::FunctionCall { func, .. } => {
-                refuse(RefusalKind::Function, format!("{func:?}").to_lowercase())
-            }
+            ExprNode::FunctionCall { func, args } => match (Func::of(*func), &args[..]) {
+                (Some(f), [arg]) => {
+                    let a = self.canon(*arg, depth)?;
+                    self.call(f, a)
+                }
+                _ => refuse(RefusalKind::Function, format!("{func:?}").to_lowercase()),
+            },
             ExprNode::SumOver { terms } if !terms.is_empty() => self.chain(id, depth),
             _ => refuse(RefusalKind::Array, "an array-valued expression"),
         }
@@ -686,6 +851,105 @@ fn iv_pow(a: Iv, n: i32) -> Iv {
     }
 }
 
+const EVERYTHING: Iv = (f64::NEG_INFINITY, f64::INFINITY);
+
+fn iv_exp(a: Iv) -> Iv {
+    (next_down(a.0.exp()).max(0.0), next_up(a.1.exp()))
+}
+
+/// `ln` over the part of `a` above 0.
+fn iv_log(a: Iv) -> Iv {
+    if a.1 <= 0.0 {
+        return EVERYTHING;
+    }
+    widen_exact0((a.0.max(0.0).ln(), a.1.ln()))
+}
+
+/// `a / c` for a constant `c`.
+fn iv_div(a: Iv, c: f64) -> Iv {
+    iv_mul(a, widen_exact0((1.0 / c, 1.0 / c)))
+}
+
+/// `a ^ p` over the part of `a` where it is defined.
+fn iv_power(a: Iv, p: f64) -> Iv {
+    let Some(n) = int_exp(p) else {
+        if a.1 <= 0.0 {
+            return if a.1 == 0.0 && p > 0.0 {
+                (0.0, 0.0)
+            } else {
+                (0.0, f64::INFINITY)
+            };
+        }
+        return iv_exp(iv_mul((p, p), iv_log(a)));
+    };
+    if n > 0 {
+        return iv_pow(a, n);
+    }
+    let (lo, hi) = a;
+    if lo > 0.0 || hi < 0.0 {
+        let d = iv_pow(a, -n);
+        if d.0 <= 0.0 && 0.0 <= d.1 {
+            return EVERYTHING; // the power underflowed
+        }
+        return iv_mul((1.0, 1.0), widen_exact0((1.0 / d.1, 1.0 / d.0)));
+    }
+    // A pole on one closed edge leaves one side.
+    let even = n % 2 == 0;
+    match (lo == 0.0, hi == 0.0) {
+        (true, false) => (iv_power((hi, hi), p).0.max(0.0), f64::INFINITY),
+        (false, true) if even => (iv_power((lo, lo), p).0.max(0.0), f64::INFINITY),
+        (false, true) => (f64::NEG_INFINITY, iv_power((lo, lo), p).1.min(0.0)),
+        _ if even => (0.0, f64::INFINITY),
+        _ => EVERYTHING,
+    }
+}
+
+/// `f(a)` over the part of `a` where `f` is defined.
+fn iv_call(f: Func, a: Iv) -> Iv {
+    let ends = |g: fn(f64) -> f64| (lib_down(g(a.0)), lib_up(g(a.1)));
+    match f {
+        Func::Exp => iv_exp(a),
+        Func::Expm1 => ends(f64::exp_m1),
+        Func::Tanh => ends(f64::tanh),
+        Func::Log => iv_log(a),
+        Func::Log2 => iv_div(iv_log(a), std::f64::consts::LN_2),
+        Func::Log10 => iv_div(iv_log(a), std::f64::consts::LN_10),
+        Func::Sqrt if a.1 < 0.0 => (0.0, f64::INFINITY),
+        Func::Sqrt => widen_exact0((a.0.max(0.0).sqrt(), a.1.sqrt())),
+        Func::Abs => {
+            let (l, h) = (a.0.abs(), a.1.abs());
+            let inside = a.0 <= 0.0 && 0.0 <= a.1;
+            widen_exact0((if inside { 0.0 } else { l.min(h) }, l.max(h)))
+        }
+        Func::Sin | Func::Cos => {
+            if !(a.0.is_finite() && a.1.is_finite()) {
+                return (-1.0, 1.0);
+            }
+            let a = fbbt::Interval::new(a.0, a.1);
+            let e = if f == Func::Sin {
+                fbbt::interval_sin(&a)
+            } else {
+                fbbt::interval_cos(&a)
+            };
+            (e.lo, e.hi)
+        }
+        Func::Entropy => {
+            if a.1 < 0.0 {
+                return EVERYTHING;
+            }
+            let t = |v: f64| Univariate::XLogX.f(v.max(0.0));
+            let (l, h) = (t(a.0), t(a.1));
+            let turn = (-1.0f64).exp();
+            let low = if a.0 <= turn && turn <= a.1 {
+                -turn
+            } else {
+                l.min(h)
+            };
+            (lib_down(low), lib_up(l.max(h)))
+        }
+    }
+}
+
 /// Product range of two already-rounded enclosures, for a partial product's column.
 fn plain_mul(a: Iv, b: Iv) -> Iv {
     let p = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
@@ -758,9 +1022,16 @@ struct Lift<'c, 'm> {
     /// `(column, power, output)`: the latest output of each, in first-seen order.
     monomials: Vec<(usize, i32, usize)>,
     monomial_at: HashMap<(usize, i32), usize>,
-    /// Every power term `(w, base, p)`, in build order; those not claimed by a
-    /// more specific descriptor become [`UniTerm`]s.
-    powers: Vec<(usize, Form, i32)>,
+    /// `sqrt`, power and `|.|` terms over one column, each in build order.
+    roots: Vec<EnvTerm>,
+    factor_powers: Vec<EnvTerm>,
+    real_powers: Vec<EnvTerm>,
+    abs_terms: Vec<EnvTerm>,
+    /// Every one-argument atom `(w, base, atom)`, in build order; those not claimed
+    /// by a more specific descriptor become [`UniTerm`]s.
+    atoms: Vec<(usize, Form, Univariate)>,
+    norms: Vec<NormTerm>,
+    rows: Vec<FixedRow>,
     /// Lifted product of two original columns `(i <= j)`.
     pairs: HashMap<(usize, usize), usize>,
     /// Original columns in any registered product.
@@ -778,10 +1049,8 @@ impl Lift<'_, '_> {
         let out = match &canon.nodes[node] {
             Node::Var(j) => (self.lo[*j], self.hi[*j]),
             Node::Const(v) => (*v, *v),
-            Node::Pow(b, p) => {
-                let b = self.bounds(*b);
-                iv_pow(b, *p)
-            }
+            Node::Pow(b, p) => iv_power(self.bounds(*b), *p),
+            Node::Call(f, a) => iv_call(*f, self.bounds(*a)),
             Node::Sum(terms, c) => {
                 let parts: Vec<Iv> = terms
                     .iter()
@@ -801,12 +1070,14 @@ impl Lift<'_, '_> {
                 }
             }
             Node::Prod(factors) => {
+                if let Some(t) = entropy_argument(canon, factors) {
+                    let out = iv_call(Func::Entropy, self.bounds(t));
+                    self.bounds[node] = Some(out);
+                    return out;
+                }
                 let parts: Vec<Iv> = factors
                     .iter()
-                    .map(|&(ch, e)| {
-                        let b = self.bounds(ch);
-                        iv_pow(b, e)
-                    })
+                    .map(|&(ch, e)| iv_power(self.bounds(ch), e))
                     .collect();
                 if parts.len() > FOLD_WIDTH {
                     balanced(parts, iv_mul)
@@ -858,14 +1129,28 @@ impl Lift<'_, '_> {
                 let w = self.new_aux(bounds);
                 let base = self.form(*b)?;
                 self.power(w, &base, *p);
+                self.log_space(w, node)?;
+                if *p == 0.5 {
+                    self.norm(w, *b)?;
+                }
+                Form::col(w)
+            }
+            Node::Call(f, a) => {
+                check_deadline(self.deadline)?;
+                let bounds = self.bounds(node);
+                let w = self.new_aux(bounds);
+                let arg = self.form(*a)?;
+                self.call(w, &arg, *f)?;
+                if *f == Func::Sqrt {
+                    self.norm(w, *a)?;
+                }
                 Form::col(w)
             }
             Node::Prod(factors) => {
                 check_deadline(self.deadline)?;
                 let bounds = self.bounds(node);
                 let w = self.new_aux(bounds);
-                self.product(w, factors)?;
-                Form::col(w)
+                self.product(w, node, factors)?
             }
         };
         let out = Rc::new(out);
@@ -873,12 +1158,54 @@ impl Lift<'_, '_> {
         Ok(out)
     }
 
+    /// Record `w = f(arg)`.
+    fn call(&mut self, w: usize, arg: &Form, f: Func) -> Result<(), BuildRefusal> {
+        match (f, &arg.terms[..]) {
+            (Func::Sqrt, &[(x, coeff)]) if x < self.n_orig => {
+                let cst = arg.cst;
+                self.roots.push(EnvTerm::Sqrt { x, w, coeff, cst });
+            }
+            (Func::Abs, terms) => {
+                // `w >= t` and `w >= -t` hold on every box.
+                let above = terms.iter().copied().chain([(w, -1.0)]);
+                push_row(&mut self.rows, above, -arg.cst)?;
+                push_row(&mut self.rows, neg(terms).chain([(w, -1.0)]), arg.cst)?;
+                if let &[(x, coeff)] = terms {
+                    let cst = arg.cst;
+                    self.abs_terms.push(EnvTerm::AffineAbs { x, w, coeff, cst });
+                }
+            }
+            _ => {}
+        }
+        self.atoms.push((w, arg.clone(), f.atom()));
+        Ok(())
+    }
+
+    /// `base ^ p` over one original column.
+    fn affine_power(&self, w: usize, base: &Form, p: f64) -> Option<EnvTerm> {
+        match base.terms[..] {
+            [(x, coeff)] if x < self.n_orig => Some(EnvTerm::AffinePow {
+                x,
+                w,
+                coeff,
+                cst: base.cst,
+                p,
+            }),
+            _ => None,
+        }
+    }
+
     /// Record `w = base ^ p`.
-    fn power(&mut self, w: usize, base: &Form, p: i32) {
-        self.powers.push((w, base.clone(), p));
+    fn power(&mut self, w: usize, base: &Form, p: f64) {
+        self.atoms.push((w, base.clone(), Univariate::Pow(p)));
+        let Some(n) = int_exp(p).filter(|&n| n > 0) else {
+            let term = self.affine_power(w, base, p);
+            self.real_powers.extend(term);
+            return;
+        };
         match base.bare() {
-            Some(i) if i < self.n_orig => self.register_power(i, p, w),
-            _ if p == 2 => match base.terms[..] {
+            Some(i) if i < self.n_orig => self.register_power(i, n, w),
+            _ if n == 2 => match base.terms[..] {
                 [(j, coeff)] if j < self.n_orig => {
                     self.affine_squares.push(EnvTerm::AffineSquare {
                         j,
@@ -896,6 +1223,58 @@ impl Lift<'_, '_> {
         }
     }
 
+    /// `base ^ e` as a factor of a product, in a column of its own.
+    fn factor(&mut self, base: &Form, b: Iv, e: f64) -> (Form, Iv) {
+        let b = iv_power(b, e);
+        let w = self.new_aux(b);
+        self.atoms.push((w, base.clone(), Univariate::Pow(e)));
+        match int_exp(e) {
+            Some(n) if n < 0 => {
+                let term = self.affine_power(w, base, e);
+                self.factor_powers.extend(term);
+            }
+            Some(n) => {
+                if let Some(i) = base.bare().filter(|&i| i < self.n_orig) {
+                    self.register_power(i, n, w);
+                }
+            }
+            None => {}
+        }
+        (Form::col(w), b)
+    }
+
+    /// `w = sqrt(arg)` with `arg = sum c_i L_i^2 + c0`, no `c` negative, is a
+    /// Euclidean norm.
+    fn norm(&mut self, w: usize, arg: NodeId) -> Result<(), BuildRefusal> {
+        let canon = self.canon;
+        let Node::Sum(terms, c0) = &canon.nodes[arg] else {
+            return Ok(());
+        };
+        let squared = |ch: NodeId| match canon.nodes[ch] {
+            Node::Pow(l, 2.0) => Some(l),
+            _ => None,
+        };
+        if *c0 < 0.0
+            || !terms
+                .iter()
+                .all(|&(c, ch)| c > 0.0 && squared(ch).is_some())
+        {
+            return Ok(());
+        }
+        let mut forms = Vec::with_capacity(terms.len() + 1);
+        for &(c, ch) in terms {
+            let l = self.form(squared(ch).expect("just checked"))?;
+            let (cols, mut coeffs) = l.sorted();
+            coeffs.iter_mut().for_each(|v| *v *= c.sqrt());
+            forms.push((cols, coeffs, l.cst * c.sqrt()));
+        }
+        if *c0 > 0.0 {
+            forms.push((vec![], vec![], c0.sqrt()));
+        }
+        self.norms.push(NormTerm { w, forms });
+        Ok(())
+    }
+
     fn register_power(&mut self, i: usize, p: i32, w: usize) {
         match self.monomial_at.get(&(i, p)) {
             Some(&k) => self.monomials[k].2 = w,
@@ -910,36 +1289,104 @@ impl Lift<'_, '_> {
         }
     }
 
-    /// Record `w = prod factors` as a left fold of bilinear terms.
-    fn product(&mut self, w: usize, factors: &[(NodeId, i32)]) -> Result<(), BuildRefusal> {
-        let canon = self.canon;
-        // Every factor is lifted first: the column numbers depend on the order.
-        let mut forms = Vec::with_capacity(factors.len());
-        for &(ch, _) in factors {
-            forms.push(self.form(ch)?);
+    /// `node = prod factors` as a left fold of bilinear terms ending in column `w`.
+    /// Returns the node's form: `w`, or a multiple of it.
+    fn product(
+        &mut self,
+        w: usize,
+        node: NodeId,
+        factors: &[(NodeId, f64)],
+    ) -> Result<Form, BuildRefusal> {
+        if let Some(t) = entropy_argument(self.canon, factors) {
+            let arg = self.form(t)?;
+            self.atoms.push((w, (*arg).clone(), Univariate::XLogX));
+            return Ok(Form::col(w));
         }
-        self.refuse_positive_product(factors)?;
-        let is_var = |ch: NodeId| matches!(canon.nodes[ch], Node::Var(_));
-        let mut parts: Vec<(Form, Iv)> = Vec::with_capacity(factors.len());
-        for pass_vars in [true, false] {
-            for (&(ch, e), f) in factors.iter().zip(&forms) {
-                if is_var(ch) != pass_vars {
-                    continue;
-                }
-                let b = self.bounds(ch);
-                if e == 1 {
-                    parts.push(((**f).clone(), b));
-                } else {
-                    let b = iv_pow(b, e);
-                    let aux = self.new_aux(b);
-                    self.power(aux, f, e);
-                    parts.push((Form::col(aux), b));
+        let quotient = factors.iter().any(|f| f.1 < 0.0);
+        if let [(a, 1.0), (b, 1.0)] = *factors {
+            // Python looks for `t ln t` by lifting both arguments, which settles
+            // their column numbers.
+            for (log, other) in [(a, b), (b, a)] {
+                if let Node::Call(Func::Log, t) = self.canon.nodes[log] {
+                    self.form(other)?;
+                    self.form(t)?;
                 }
             }
         }
+        if quotient {
+            self.log_space(w, node)?;
+        }
+        // Positive integer powers of one variable collect in `vars`, their scales in
+        // `scale`; the rest stay factors. A quotient keeps every factor.
+        let mut scale = 1.0;
+        let mut vars: Vec<(usize, i32)> = Vec::new();
+        let mut parts: Vec<(Form, Iv)> = Vec::with_capacity(factors.len());
+        let mut general = Vec::new();
+        for &(ch, e) in factors {
+            // Every factor is lifted first: the column numbers depend on the order.
+            let f = self.form(ch)?;
+            if quotient {
+                let b = self.bounds(ch);
+                parts.push(if e == 1.0 {
+                    ((*f).clone(), b)
+                } else {
+                    self.factor(&f, b, e)
+                });
+                continue;
+            }
+            match (f.terms[..].as_ref(), int_exp(e)) {
+                (&[(j, c)], Some(n)) if f.cst == 0.0 && j < self.n_orig => {
+                    scale *= c.powi(n);
+                    match vars.iter_mut().find(|v| v.0 == j) {
+                        Some(v) => v.1 += n,
+                        None => vars.push((j, n)),
+                    }
+                }
+                _ => general.push((ch, f, e)),
+            }
+        }
+        if !quotient {
+            self.log_space(w, node)?;
+            for (j, n) in vars {
+                let b = (self.lo[j], self.hi[j]);
+                parts.push(if n == 1 {
+                    (Form::col(j), b)
+                } else {
+                    self.factor(&Form::col(j), b, f64::from(n))
+                });
+            }
+            for (ch, f, e) in general {
+                let b = self.bounds(ch);
+                parts.push(if e == 1.0 {
+                    ((*f).clone(), b)
+                } else {
+                    self.factor(&f, b, e)
+                });
+            }
+        }
+        if scale != 1.0 {
+            // `w` is the product without its scale, which the form carries.
+            let whole = parts.iter().map(|p| p.1).reduce(plain_mul);
+            (self.lo[w], self.hi[w]) = whole.expect("a product has factors");
+        }
+        self.fold(w, parts)?;
+        Ok(Form {
+            terms: vec![(w, scale)],
+            cst: 0.0,
+        })
+    }
+
+    /// `w = prod parts`.
+    fn fold(&mut self, w: usize, parts: Vec<(Form, Iv)>) -> Result<(), BuildRefusal> {
         let n = parts.len();
         let mut it = parts.into_iter();
-        let (mut acc, mut acc_b) = it.next().expect("a product has two or more factors");
+        let (mut acc, mut acc_b) = it.next().expect("a product has factors");
+        if n == 1 {
+            // Repeated multiples of one variable: `w` is that power.
+            let above = acc.terms.iter().copied().chain([(w, -1.0)]);
+            push_row(&mut self.rows, above, -acc.cst)?;
+            return push_row(&mut self.rows, neg(&acc.terms).chain([(w, 1.0)]), acc.cst);
+        }
         let mut cols: Option<Vec<usize>> = acc.bare().filter(|&j| j < self.n_orig).map(|j| vec![j]);
         for (k, (f, fb)) in it.enumerate() {
             let b = plain_mul(acc_b, fb);
@@ -959,7 +1406,7 @@ impl Lift<'_, '_> {
                 clip_by_aux: false,
             });
             cols = match (cols, f.bare()) {
-                (Some(mut c), Some(j)) if j < self.n_orig => {
+                (Some(mut c), Some(j)) if j < self.n_orig && !c.contains(&j) => {
                     c.push(j);
                     Some(c)
                 }
@@ -982,24 +1429,81 @@ impl Lift<'_, '_> {
         Ok(())
     }
 
-    /// Three or more variables, all strictly positive over the root box, take extra
-    /// `log`/`exp` rows in the Python build; those atoms are not covered here yet.
-    fn refuse_positive_product(&self, factors: &[(NodeId, i32)]) -> Result<(), BuildRefusal> {
-        let positive = |j: usize| {
-            let (lo, hi) = (self.root.0[j], self.root.1[j]);
-            lo > 1e-9 && hi.is_finite() && hi > lo * (1.0 + 1e-15)
-        };
-        let all = factors.iter().all(|&(ch, _)| match self.canon.nodes[ch] {
-            Node::Var(j) => positive(j),
-            _ => false,
-        });
-        if all && factors.len() >= 3 {
-            return refuse(
-                RefusalKind::PositiveProduct,
-                "a product of three or more positive variables (log-space rows)",
-            );
+    /// `node = coef * prod x_j ^ a_j` with every `x_j` positive: `coef` and the
+    /// exponents by column.
+    fn positive_product(&self, node: NodeId) -> Option<(f64, BTreeMap<usize, f64>)> {
+        let (mut coef, mut powers) = (1.0, BTreeMap::new());
+        let mut stack = vec![(node, 1.0)];
+        while let Some((id, p)) = stack.pop() {
+            match &self.canon.nodes[id] {
+                Node::Var(j) if self.lo[*j] > POSITIVE_MIN => *powers.entry(*j).or_insert(0.0) += p,
+                Node::Const(v) if *v > 0.0 => coef *= v.powf(p),
+                Node::Pow(b, q) => stack.push((*b, p * q)),
+                Node::Prod(factors) => {
+                    stack.extend(factors.iter().rev().map(|&(ch, e)| (ch, p * e)))
+                }
+                Node::Sum(terms, 0.0) => match terms[..] {
+                    [(c, ch)] if c > 0.0 => {
+                        coef *= c.powf(p);
+                        stack.push((ch, p));
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
         }
+        Some((coef, powers))
+    }
+
+    /// Second description of a product of positive variables, tighter than the
+    /// bilinear fold on a wide box: `z_j = ln x_j`, `s = sum a_j z_j`,
+    /// `w = coef e^s`. Two or fewer plain factors gain nothing from it.
+    fn log_space(&mut self, w: usize, node: NodeId) -> Result<(), BuildRefusal> {
+        let Some((coef, powers)) = self.positive_product(node) else {
+            return Ok(());
+        };
+        let wide =
+            |lo: f64, hi: f64| lo > POSITIVE_MIN && hi.is_finite() && hi > lo * (1.0 + 1e-15);
+        let useful = powers.len() >= 3
+            || powers.len() == 2 && powers.values().any(|&a| a < 0.0 || a.fract() != 0.0);
+        let usable = powers
+            .keys()
+            .all(|&j| wide(self.lo[j], self.hi[j]) && wide(self.root.0[j], self.root.1[j]));
+        if !(useful && usable && coef.is_finite() && coef > 0.0) {
+            return Ok(());
+        }
+        let (mut s_lo, mut s_hi) = (0.0, 0.0);
+        let mut row = Vec::with_capacity(powers.len() + 1);
+        for (j, a) in powers {
+            let (lo, hi) = (self.lo[j].ln(), self.hi[j].ln());
+            let z = self.new_aux((lo, hi));
+            self.atoms.push((z, Form::col(j), Univariate::Log));
+            let (l, h) = if a > 0.0 { (lo, hi) } else { (hi, lo) };
+            s_lo += a * l;
+            s_hi += a * h;
+            row.push((z, -a));
+        }
+        let s = self.new_aux((s_lo, s_hi));
+        row.push((s, 1.0));
+        push_row(&mut self.rows, row.iter().copied(), 0.0)?;
+        push_row(&mut self.rows, neg(&row), 0.0)?;
+        self.atoms
+            .push((w, Form::col(s), Univariate::ScaledExp(coef)));
         Ok(())
+    }
+}
+
+/// `t` when the factors are `t ln t`.
+fn entropy_argument(canon: &Canon<'_>, factors: &[(NodeId, f64)]) -> Option<NodeId> {
+    let &[(a, 1.0), (b, 1.0)] = factors else {
+        return None;
+    };
+    let log_of =
+        |f: NodeId, t: NodeId| matches!(canon.nodes[f], Node::Call(Func::Log, u) if u == t);
+    if log_of(a, b) {
+        Some(b)
+    } else {
+        log_of(b, a).then_some(a)
     }
 }
 
@@ -1083,7 +1587,8 @@ fn poly_mul(a: &Poly, b: &Poly) -> Option<Poly> {
 /// The expansion of `node`. A power above 2 is expanded only over a single
 /// monomial, as the Python floor does.
 fn poly(canon: &Canon<'_>, node: NodeId) -> Option<Poly> {
-    let pow = |b: Poly, p: i32| {
+    let pow = |b: Poly, p: f64| {
+        let p = int_exp(p).filter(|&p| p > 0)?;
         if p > 2 && b.len() != 1 {
             return None;
         }
@@ -1093,6 +1598,7 @@ fn poly(canon: &Canon<'_>, node: NodeId) -> Option<Poly> {
         Node::Var(j) => Some(Poly::from([(vec![*j], 1.0)])),
         Node::Const(v) => Some(Poly::from([(vec![], *v)])),
         Node::Pow(b, p) => pow(poly(canon, *b)?, *p),
+        Node::Call(..) => None,
         Node::Prod(factors) => {
             let mut acc = Poly::from([(vec![], 1.0)]);
             for &(ch, e) in factors {
@@ -1261,7 +1767,13 @@ pub fn build_spatial_spec(
         affine_squares: Vec::new(),
         monomials: Vec::new(),
         monomial_at: HashMap::new(),
-        powers: Vec::new(),
+        roots: Vec::new(),
+        factor_powers: Vec::new(),
+        real_powers: Vec::new(),
+        abs_terms: Vec::new(),
+        atoms: Vec::new(),
+        norms: Vec::new(),
+        rows: Vec::new(),
         pairs: HashMap::new(),
         multipliers: BTreeSet::new(),
         deadline,
@@ -1277,20 +1789,73 @@ pub fn build_spatial_spec(
         return refuse(RefusalKind::NonFinite, "the objective is not finite");
     }
 
-    let mut rows = Vec::new();
     for (con, &body) in model.constraints.iter().zip(&bodies) {
         let f = lift.form(body)?;
         if con.sense != ConstraintSense::Ge {
-            push_row(&mut rows, f.terms.iter().copied(), con.rhs - f.cst)?;
+            push_row(&mut lift.rows, f.terms.iter().copied(), con.rhs - f.cst)?;
         }
         if con.sense != ConstraintSense::Le {
-            push_row(&mut rows, neg(&f.terms), -con.rhs + f.cst)?;
+            push_row(&mut lift.rows, neg(&f.terms), -con.rhs + f.cst)?;
         }
     }
+    let mut rows = std::mem::take(&mut lift.rows);
+    domain_rows(model, &mut rows)?;
     equality_rlt(model, &linear, &lift, &mut rows)?;
     inequality_rlt(model, &linear, &lift, &mut rows)?;
 
     finish(model, &canon, lift, rows, (obj, &cost, sense_sign, offset))
+}
+
+/// `t >= 0` for each affine `t` over two or more variables whose logarithm, root or
+/// fractional power the model takes: it is defined nowhere else. One variable's is
+/// already in its bounds.
+fn domain_rows(model: &ModelRepr, rows: &mut Vec<FixedRow>) -> Result<(), BuildRefusal> {
+    let arena = &model.arena;
+    let mut seen = vec![false; arena.len()];
+    let mut done: HashSet<(Vec<(usize, u64)>, u64)> = HashSet::new();
+    let mut stack: Vec<ExprId> = model.constraints.iter().map(|c| c.body).collect();
+    stack.push(model.objective);
+    while let Some(id) = stack.pop() {
+        if std::mem::replace(&mut seen[id.0], true) {
+            continue;
+        }
+        let arg = match arena.get(id) {
+            ExprNode::FunctionCall { func, args } => {
+                stack.extend(args);
+                match func {
+                    MathFunc::Sqrt
+                    | MathFunc::Log
+                    | MathFunc::Log2
+                    | MathFunc::Log10
+                    | MathFunc::Entropy => args.first().copied(),
+                    _ => None,
+                }
+            }
+            ExprNode::BinaryOp { op, left, right } => {
+                stack.extend([*left, *right]);
+                let p = const_leaf(arena.get(*right)).filter(|_| *op == BinOp::Pow);
+                p.filter(|p| (p - p.round()).abs() >= 1e-12).map(|_| *left)
+            }
+            ExprNode::UnaryOp { operand, .. } => {
+                stack.push(*operand);
+                None
+            }
+            ExprNode::SumOver { terms } => {
+                stack.extend(terms);
+                None
+            }
+            _ => None,
+        };
+        let Some((mut terms, cst)) = arg.and_then(|a| linear_form(model, a)) else {
+            continue;
+        };
+        terms.sort_by_key(|e| e.0);
+        let key = terms.iter().map(|&(j, a)| (j, bits(a))).collect();
+        if terms.len() >= 2 && done.insert((key, bits(cst))) {
+            push_row(rows, neg(&terms), cst)?;
+        }
+    }
+    Ok(())
 }
 
 /// `(a'x + c - rhs) * x_j = 0` for each linear equality and each `x_j` whose products
@@ -1409,7 +1974,8 @@ fn finish(
     for &(j, k) in &cost.terms {
         c[j] += sense_sign * k;
         let edge = if c[j] > 0.0 { lo[j] } else { hi[j] };
-        if !(c[j] * edge).is_finite() {
+        // A lifted column gets its bound back once a box is small enough.
+        if j < n && !(c[j] * edge).is_finite() {
             return refuse(
                 RefusalKind::OpenObjective,
                 format!("the objective is unbounded along column {j}"),
@@ -1434,7 +2000,15 @@ fn finish(
             hold_big: true,
         })
         .collect();
-    terms.extend(lift.affine_squares);
+    for family in [
+        lift.affine_squares,
+        lift.roots,
+        lift.factor_powers,
+        lift.real_powers,
+        lift.abs_terms,
+    ] {
+        terms.extend(family);
+    }
     for t in &terms {
         owned[t.aux_col()] = true;
     }
@@ -1454,18 +2028,19 @@ fn finish(
             clip_by_aux: false,
         });
     }
+    // The log-space rows are a second description of a column that has one.
     let uni_terms: Vec<UniTerm> = lift
-        .powers
+        .atoms
         .iter()
-        .filter(|(w, ..)| !owned[*w])
-        .map(|(w, form, p)| {
+        .filter(|(w, _, atom)| !owned[*w] || matches!(atom, Univariate::ScaledExp(_)))
+        .map(|(w, form, atom)| {
             let (cols, coeffs) = form.sorted();
             UniTerm {
                 cols,
                 coeffs,
                 cst: form.cst,
                 w: *w,
-                atom: Univariate::Pow(f64::from(*p)),
+                atom: *atom,
                 branch_through: true,
             }
         })
@@ -1483,13 +2058,20 @@ fn finish(
         }
     }
     for t in &terms {
-        if let EnvTerm::Monomial { i: j, .. } | EnvTerm::AffineSquare { j, .. } = *t {
-            factor[j] = true;
+        match *t {
+            EnvTerm::Bilinear { i, j, .. } => (factor[i], factor[j]) = (true, true),
+            EnvTerm::Monomial { i: j, .. }
+            | EnvTerm::AffineSquare { j, .. }
+            | EnvTerm::Sqrt { x: j, .. }
+            | EnvTerm::AffinePow { x: j, .. }
+            | EnvTerm::AffineAbs { x: j, .. } => factor[j] = true,
         }
     }
 
     // Columns. The originals take the caller's box; an open side becomes the LP
-    // layer's sentinel, admitted only where no term reads the column.
+    // layer's sentinel. An original column may have one only where no term reads it.
+    // A lifted one may be open at a pole or past the largest number: the kernel
+    // bounds it again on every box, and no row reads an end that is not there.
     let mut global_lo = lo.clone();
     let mut global_hi = hi.clone();
     global_lo[..n].copy_from_slice(lift.root.0);
@@ -1502,12 +2084,6 @@ fn finish(
             return refuse(
                 RefusalKind::FreeFactor,
                 format!("column {j} has an open bound and is a factor of a term"),
-            );
-        }
-        if j >= n {
-            return refuse(
-                RefusalKind::OpenLiftedColumn,
-                format!("lifted column {j} has no finite bounds"),
             );
         }
         global_lo[j] = if global_lo[j].is_finite() {
@@ -1556,7 +2132,7 @@ fn finish(
             terms,
             blf_terms,
             uni_terms,
-            norm_terms: Vec::new(),
+            norm_terms: lift.norms,
             obbt_candidates,
             obj_floor,
         },
@@ -1601,6 +2177,10 @@ mod tests {
         fn pow(&mut self, a: ExprId, p: f64) -> ExprId {
             let p = self.c(p);
             self.op(BinOp::Pow, a, p)
+        }
+        fn call(&mut self, func: MathFunc, arg: ExprId) -> ExprId {
+            let args = vec![arg];
+            self.0.add(ExprNode::FunctionCall { func, args })
         }
         fn model(self, objective: ExprId, rows: &[(ExprId, ConstraintSense, f64)]) -> ModelRepr {
             ModelRepr {
@@ -1659,15 +2239,44 @@ mod tests {
                     EnvTerm::AffineSquare { j, w, coeff, cst } => {
                         z[w] = (coeff * z[j] + cst).powi(2)
                     }
+                    EnvTerm::Sqrt { x, w, coeff, cst } => z[w] = (coeff * z[x] + cst).sqrt(),
+                    EnvTerm::AffinePow {
+                        x,
+                        w,
+                        coeff,
+                        cst,
+                        p,
+                    } => z[w] = (coeff * z[x] + cst).powf(p),
+                    EnvTerm::AffineAbs { x, w, coeff, cst } => z[w] = (coeff * z[x] + cst).abs(),
                     ref t => panic!("unexpected {t:?}"),
                 }
             }
             for t in &s.uni_terms {
-                let Univariate::Pow(p) = t.atom else {
-                    panic!("unexpected {:?}", t.atom)
-                };
-                z[t.w] = form(&z, &t.cols, &t.coeffs, t.cst).powf(p);
+                if let Univariate::ScaledExp(_) = t.atom {
+                    // `s = sum a_j z_j` is a pair of rows, not a term.
+                    let j = t.cols[0];
+                    let defines = |r: &&FixedRow| {
+                        r.rhs == 0.0 && r.cols.last() == Some(&j) && r.coeffs.last() == Some(&1.0)
+                    };
+                    let r = s.fixed_rows.iter().find(defines).expect("a row defines it");
+                    z[j] = 0.0;
+                    z[j] = -form(&z, &r.cols, &r.coeffs, 0.0);
+                }
+                z[t.w] = t.atom.f(form(&z, &t.cols, &t.coeffs, t.cst));
             }
+        }
+        // A column may have several descriptions; they agree.
+        let same = |a: f64, b: f64| assert!((a - b).abs() <= 1e-9 * (1.0 + b.abs()), "{a} {b}");
+        for t in &s.uni_terms {
+            same(t.atom.f(form(&z, &t.cols, &t.coeffs, t.cst)), z[t.w]);
+        }
+        for t in &s.blf_terms {
+            let a = form(&z, &t.a_cols, &t.a_coeffs, t.a_const);
+            same(a * form(&z, &t.b_cols, &t.b_coeffs, t.b_const), z[t.w]);
+        }
+        for t in &s.norm_terms {
+            let u = t.forms.iter().map(|(j, k, c)| form(&z, j, k, *c).powi(2));
+            same(u.sum::<f64>().sqrt(), z[t.w]);
         }
         z
     }
@@ -1765,6 +2374,249 @@ mod tests {
         }
     }
 
+    /// The same for every other family, one row each, on a box where all are defined.
+    #[test]
+    fn roots_functions_and_quotients_take_the_models_values() {
+        type Body = fn(&mut E) -> ExprId;
+        let bodies: [Body; 22] = [
+            |e| e.pow(X, 0.5),
+            |e| e.pow(X, -1.5),
+            |e| {
+                let s = e.add(X, Y);
+                e.pow(s, 1.7)
+            },
+            |e| e.op(BinOp::Div, X, Y),
+            |e| {
+                let yy = e.pow(Y, 3.0);
+                let q = e.op(BinOp::Div, X, yy);
+                e.op(BinOp::Div, q, Z)
+            },
+            |e| {
+                let one = e.c(1.0);
+                let d = e.op(BinOp::Sub, X, Y);
+                let d = e.pow(d, 2.0);
+                let d = e.add(d, one);
+                let two_x = e.add(X, X);
+                e.op(BinOp::Div, two_x, d)
+            },
+            // Three positive variables: the log-space rows.
+            |e| {
+                let xy = e.mul(X, Y);
+                let k = e.c(-3.5);
+                let kz = e.mul(k, Z);
+                e.mul(xy, kz)
+            },
+            |e| {
+                let y = e.pow(Y, 0.6);
+                let xy = e.mul(X, y);
+                e.pow(xy, 0.4)
+            },
+            |e| {
+                let d = e.op(BinOp::Sub, X, Y);
+                e.call(MathFunc::Exp, d)
+            },
+            |e| {
+                let xy = e.mul(X, Y);
+                let l = e.call(MathFunc::Log, xy);
+                e.mul(Z, l)
+            },
+            |e| {
+                let l = e.call(MathFunc::Log2, X);
+                let m = e.call(MathFunc::Log10, Y);
+                e.mul(l, m)
+            },
+            // `t ln t` over a multiple of one variable.
+            |e| {
+                let t = e.add(X, X);
+                let l = e.call(MathFunc::Log, t);
+                e.mul(t, l)
+            },
+            |e| {
+                let half = e.c(0.5);
+                e.op(BinOp::Pow, half, X)
+            },
+            |e| {
+                let xx = e.pow(X, 2.0);
+                let d = e.op(BinOp::Sub, Y, Z);
+                let dd = e.mul(d, d);
+                let s = e.add(xx, dd);
+                e.call(MathFunc::Sqrt, s)
+            },
+            |e| e.call(MathFunc::Sqrt, Z),
+            |e| {
+                let d = e.op(BinOp::Sub, X, Y);
+                e.call(MathFunc::Abs, d)
+            },
+            |e| {
+                let one = e.c(1.0);
+                let d = e.op(BinOp::Sub, X, one);
+                e.0.add(ExprNode::UnaryOp {
+                    op: UnOp::Abs,
+                    operand: d,
+                })
+            },
+            // `((x - y)^2)^0.5 * z`: the root of a square is an absolute value.
+            |e| {
+                let d = e.op(BinOp::Sub, X, Y);
+                let dd = e.pow(d, 2.0);
+                let r = e.pow(dd, 0.5);
+                e.mul(r, Z)
+            },
+            |e| {
+                let s = e.call(MathFunc::Sin, X);
+                let c = e.call(MathFunc::Cos, Y);
+                e.mul(s, c)
+            },
+            |e| {
+                let t = e.call(MathFunc::Tanh, X);
+                let m = e.call(MathFunc::Expm1, Y);
+                e.op(BinOp::Div, t, m)
+            },
+            |e| {
+                let d = e.op(BinOp::Sub, X, Y);
+                let l = e.call(MathFunc::Entropy, X);
+                e.add(d, l)
+            },
+            // `x / x` is not simplified away.
+            |e| {
+                let q = e.op(BinOp::Div, X, X);
+                e.mul(q, Y)
+            },
+        ];
+        let mut e = E::new();
+        let rows: Vec<_> = bodies
+            .iter()
+            .map(|b| (b(&mut e), ConstraintSense::Le, 0.0))
+            .collect();
+        let m = e.model(X, &rows);
+        let (lo, hi) = ([0.25; 3], [3.0; 3]);
+        let b = build_spatial_spec(&m, &lo, &hi, None).unwrap();
+        let s = &b.spec;
+        assert_eq!(s.norm_terms.len(), 1);
+        let has = |f: fn(&EnvTerm) -> bool| s.terms.iter().any(f);
+        assert!(has(|t| matches!(t, EnvTerm::Sqrt { .. })));
+        assert!(has(|t| matches!(t, EnvTerm::AffinePow { .. })));
+        assert!(has(|t| matches!(t, EnvTerm::AffineAbs { .. })));
+        let atom = |f: fn(Univariate) -> bool| s.uni_terms.iter().any(|t| f(t.atom));
+        assert!(atom(|a| matches!(a, Univariate::ScaledExp(_))));
+        assert!(atom(|a| matches!(a, Univariate::XLogX)));
+        let mut seed = 11u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            0.25 + (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.75
+        };
+        for _ in 0..50 {
+            let x = [next(), next(), next()];
+            let z = lift(s, &x);
+            let act: Vec<f64> = s
+                .fixed_rows
+                .iter()
+                .map(|r| {
+                    r.cols
+                        .iter()
+                        .zip(&r.coeffs)
+                        .map(|(&j, c)| c * z[j])
+                        .sum::<f64>()
+                        - r.rhs
+                })
+                .collect();
+            // Each body's own row is there, and no other row cuts the point.
+            for (k, r) in rows.iter().enumerate() {
+                let v = m.evaluate_expr(r.0, &x);
+                let near = |a: &f64| (a - v).abs() <= 1e-9 * (1.0 + v.abs());
+                assert!(act.iter().any(near), "body {k} at {x:?}");
+            }
+            let values: Vec<f64> = rows.iter().map(|r| m.evaluate_expr(r.0, &x)).collect();
+            for a in &act {
+                let own = values
+                    .iter()
+                    .any(|v| (a - v).abs() <= 1e-9 * (1.0 + v.abs()));
+                assert!(own || *a <= 1e-9, "a row cuts {x:?} by {a}");
+            }
+            for (j, &v) in z.iter().enumerate() {
+                let slack = 1e-9 * (1.0 + v.abs());
+                assert!(
+                    s.global_lo[j] - slack <= v && v <= s.global_hi[j] + slack,
+                    "{j}"
+                );
+            }
+        }
+    }
+
+    /// Enclosures of a power and of each function hold every value on boxes that
+    /// touch, straddle and miss 0.
+    #[test]
+    fn enclosures_hold_the_values_the_model_can_take() {
+        let inf = f64::INFINITY;
+        let boxes = [
+            (0.0, 2.0),
+            (-2.0, 0.0),
+            (-1.5, 2.5),
+            (0.3, 0.9),
+            (-3.0, -0.2),
+            (0.0, inf),
+            (-inf, inf),
+            (-inf, -1.0),
+            (1e-300, 1e200),
+        ];
+        let mut compared = 0;
+        for (lo, hi) in boxes {
+            let mut points = vec![lo, hi, 0.0, 0.5, -0.5, 1.0 / 3.0, -1.0, 1e-9, -1e-9, 1e100];
+            points.extend((0..40).map(|k| f64::max(lo, -9.0) + 0.1 * f64::from(k)));
+            points.retain(|t| t.is_finite() && lo <= *t && *t <= hi);
+            let mut check = |(l, h): Iv, f: &dyn Fn(f64) -> f64, what: &str| {
+                assert!(l <= h, "{what} on [{lo}, {hi}]: [{l}, {h}]");
+                for &t in &points {
+                    let v = f(t);
+                    if v.is_finite() {
+                        assert!(l <= v && v <= h, "{what}({t}) = {v} not in [{l}, {h}]");
+                        compared += 1;
+                    }
+                }
+            };
+            for p in [0.5, 1.5, 0.3, -0.5, -1.0, -2.0, -3.0, 2.0, 3.0, 40.0, -40.0] {
+                check(iv_power((lo, hi), p), &|t| t.powf(p), &format!("^{p}"));
+            }
+            for f in [
+                Func::Exp,
+                Func::Expm1,
+                Func::Log,
+                Func::Log2,
+                Func::Log10,
+                Func::Sqrt,
+                Func::Sin,
+                Func::Cos,
+                Func::Tanh,
+                Func::Abs,
+                Func::Entropy,
+            ] {
+                check(iv_call(f, (lo, hi)), &|t| f.atom().f(t), f.name());
+            }
+        }
+        assert!(compared > 3000, "{compared}");
+    }
+
+    #[test]
+    fn a_domain_gives_a_row_for_an_argument_of_several_variables() {
+        // log(x - y) needs x >= y; log(z) has its bound on z already.
+        let mut e = E::new();
+        let d = e.op(BinOp::Sub, X, Y);
+        let l = e.call(MathFunc::Log, d);
+        let r = e.pow(d, 1.5);
+        let lz = e.call(MathFunc::Log, Z);
+        let s = e.add(l, r);
+        let obj = e.add(s, lz);
+        let b = build(&e.model(obj, &[])).unwrap();
+        let row = FixedRow {
+            cols: vec![0, 1],
+            coeffs: vec![-1.0, 1.0],
+            rhs: 0.0,
+        };
+        assert_eq!(b.spec.fixed_rows, vec![row]);
+    }
+
     #[test]
     fn equal_subexpressions_share_a_column() {
         let mut e = E::new();
@@ -1805,18 +2657,22 @@ mod tests {
     fn what_is_not_covered_is_refused_by_name() {
         type Build = fn(&mut E) -> ExprId;
         let cases: [(Build, RefusalKind); 7] = [
+            (|e| e.call(MathFunc::Tan, X), RefusalKind::Function),
             (
                 |e| {
-                    e.0.add(ExprNode::FunctionCall {
-                        func: MathFunc::Exp,
-                        args: vec![X],
-                    })
+                    let c = e.c(-1.0);
+                    e.call(MathFunc::Log, c)
                 },
-                RefusalKind::Function,
+                RefusalKind::NonFinite,
             ),
-            (|e| e.op(BinOp::Div, X, Y), RefusalKind::Division),
-            (|e| e.pow(X, 0.5), RefusalKind::Exponent),
-            (|e| e.pow(X, -1.0), RefusalKind::Exponent),
+            (
+                |e| {
+                    let c = e.c(0.0);
+                    e.op(BinOp::Div, X, c)
+                },
+                RefusalKind::Division,
+            ),
+            (|e| e.pow(X, -65.0), RefusalKind::Exponent),
             (|e| e.pow(X, 65.0), RefusalKind::Exponent),
             (|e| e.op(BinOp::Pow, X, Y), RefusalKind::Exponent),
             (

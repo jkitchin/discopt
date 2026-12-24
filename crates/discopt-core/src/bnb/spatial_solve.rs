@@ -4,7 +4,7 @@
 //! kernel's input ([`build_spatial_spec`]), search it
 //! ([`solve_spatial_tree_with_hooks`]) and judge every point the search wants to
 //! adopt on the model itself ([`PointCheck`]). It covers what the builder covers
-//! (products and integer powers) and refuses the rest by name.
+//! (products, quotients, powers, one-argument functions) and refuses the rest by name.
 //!
 //! Feasible points come from the search's own LPs and, in [`solve_spatial_with`],
 //! from a [`LocalSolver`] started at them (the `discopt-solver` crate supplies
@@ -337,6 +337,9 @@ impl LocalSearch<'_> {
     }
 }
 
+/// Rounds of tangent cuts on the Euclidean norms per node.
+pub const NORM_CUT_ROUNDS: usize = 5;
+
 /// The search options `Model.solve()` ships, less those that need a Python callback.
 pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
     let n_terms = spec.terms.len() + spec.uni_terms.len();
@@ -360,6 +363,11 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
         held_width_share: true,
         blf_width_share: true,
         form_row_range: true,
+        norm_cut_rounds: if spec.norm_terms.is_empty() {
+            0
+        } else {
+            NORM_CUT_ROUNDS
+        },
         dual_proof_propagation: true,
         ..SpatialTreeConfig::default()
     }

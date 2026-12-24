@@ -1,8 +1,9 @@
 //! `.nl` -> global certificate for a nonconvex MINLP, with **no Python in the
 //! process** (#2610).
 //!
-//! Covers models made of products and positive integer powers, and refuses anything
-//! else by name (exit code 3). See `discopt_core::bnb::spatial_solve` for what each
+//! Covers models made of products, quotients, constant powers and the one-argument
+//! functions of `discopt_core::bnb::spatial_build::Func` (`exp`, `log`, `sqrt`, `sin`,
+//! `abs`, ...), and refuses anything else by name (exit code 3). See `discopt_core::bnb::spatial_solve` for what each
 //! status promises.
 //!
 //! ```text

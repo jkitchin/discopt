@@ -37,6 +37,27 @@ fn certifies_a_known_optimum() {
     assert_eq!(text.lines().filter(|l| l.starts_with("x ")).count(), 5);
 }
 
+/// `minlplib.solu` optima of models with roots, functions and quotients.
+#[test]
+fn certifies_models_with_functions() {
+    for (name, optimum) in [
+        ("ex1224", -0.94347050),
+        ("ex1226", -17.0),
+        ("nvs08", 23.44972735),
+        ("st_e36", -246.0),
+        ("tspn05", 191.25520760),
+    ] {
+        let path = corpus(&format!("{name}.nl"));
+        let out = run(&[path.to_str().unwrap(), "--time-limit", "60"]);
+        assert_eq!(field(&out, "status").as_deref(), Some("optimal"), "{name}");
+        let number = |k| field(&out, k).unwrap().parse::<f64>().unwrap();
+        let tol = 2e-4 * f64::max(1.0, f64::abs(optimum));
+        for k in ["objective", "bound"] {
+            assert!((number(k) - optimum).abs() <= tol, "{name} {k}");
+        }
+    }
+}
+
 #[test]
 fn refuses_what_it_does_not_cover() {
     // An SOS set lives in a suffix, outside the rows: solving the rows alone would

@@ -31317,3 +31317,59 @@ path. `tln6` (4.7 s before) takes 11 s and `graphpart_3g-0334-0334` (4.8 s befor
 **What is left.** 81 of the 417 still end with no point; `Model.solve()` has one for 43 of them. All 81 were called at
 least once. They include many large pooling and `crudeoil` models. The remaining families
 (powers and roots, `exp`/`log`, division) are next: 417 to 690 models.
+
+## 230. #2610: powers, roots, functions and quotients in the Rust builder (2026-12-24)
+
+**Goal.** Section 228's entry measurement: with the remaining families `nl_spatial` covers 690 of the 762 models
+that reach the kernel, not 417.
+
+**What was built.** `bnb/spatial_build.rs` now takes constant powers of either sign, roots, quotients, products of
+any number of positive factors, and `exp`, `expm1`, `log`, `log2`, `log10`, `sqrt`, `sin`, `cos`, `tanh`, `abs` and
+`t ln t`, nested to any depth. `Func` lists the functions; the point check and the POUNCE translation read
+the same list. Refused still: other functions, a variable exponent unless the base is a positive constant, a constant
+exponent beyond 64, division by the constant 0.
+
+**Coverage.** 689 of the 690 (`fuzzy` needs `min`), and 1,279 of the 1,546 files in all (772 before). The other 267, by first
+reason: an open factor 168, a product too wide 54, an open objective 32, complementarity 5, one each of an exponent, an empty box
+and a function; 4 timed out in the 15 s comparison harness and one file does not parse.
+
+**Is the input right?**
+
+- *Against the Python builder.* The 417 are still equal to the last bit. Of the 273 the families add, 163 are equal, 75 agree to
+  1e-9, 32 are tighter or write the same term another way, 2 (`beuster`, `minlphi`) have looser bounds because Python
+  also asks an LP for a denominator's range, and 1 is refused. Rust also accepts 31 models Python's kernel route declines, such as
+  `exp` over a wide interval (`etamac`, `tls*`, `cvxnonsep_*`).
+- *Against the model, without the Python builder.* 507 newly accepted models at 3 random points each: 6.9 million
+  comparisons, the lifted cost and rows equal the declared ones, no lifted value outside its column's box, and
+  the lift is undefined only where the model is. The 393 points found below were lifted as well: no row or box cuts one.
+  The first version of this probe reported box violations on 4 models. They were its own: it sampled fixed
+  variables outside their bounds.
+
+Three choices are tighter than Python on purpose: a root, power or `t ln t` is enclosed over the part of the interval where it
+is defined, `t ln t` is one function rather than a product, and a Euclidean norm gets its tangent rows from its form.
+
+**Does it solve?** One thread per model, 4 at a time, 5 s, the 507 newly accepted models. The runs were made one after the other.
+
+| | proved | with a feasible point | wrong |
+|---|---|---|---|
+| `nl_spatial` | 160 | 393 | 0 of 257 |
+| `Model.solve()` | 188 | 426 | |
+
+143 are proved by both, with the same optimum, and the median time there is 0.09 s against 0.76 s. All 393 points pass Python's `verify_point`.
+481 bounds have a reference value and one is above it: `spring`, by 1.6e-6. The reference point uses the 1e-8 by which its
+defining equation may be missed: moving that equation by 1e-8 moves the optimum from 0.84624595 to
+0.84624437. `Model.solve()` also returns 0.84624567.
+
+The 772 models covered before were run again: 212 of the 417 proved at 10 s (213 before) and 117 of the 355 at 5 s (118 before),
+335 and 290 with a point (336 and 285 before), 0 wrong, every point verified, no bound crossed. The differences are the clock: a Rust
+build shared the machine for part of the run. Six of the models that changed were run on both builds again. With no time limit and
+300 nodes `sfacloc2_4_90` gives the same point and bound in 4 of 4 runs of each; the one lost proof of the 417,
+`kall_circles_c6a`, comes back in 3 of 3 with the same 12,669 nodes on both.
+
+So 489 of the 1,279 accepted models are proved and 1,018 have a feasible point.
+
+**What is missing.** Of the 45 models only `Model.solve()` proves, 33 are `syn*` and `rsyn*`: convex models it sends to the
+OA route (#1059), which has no Rust driver. Python has a point for 51 models where Rust has none, Rust for 18 where Python has
+none. `pedigree_sim400` and `pedigree_ex1058` overrun the 5 s limit (12.5 and 8.6 s): one backward FBBT pass
+over their single large row takes that long and does not look at the clock (`backward_propagate_with`, three of three stack
+samples, and still 8.6 s with a limit of 0.1 s). `Model.solve()` shares that code, so it is left for its own change.

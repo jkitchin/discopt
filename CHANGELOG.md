@@ -13,11 +13,13 @@ The release procedure that produces these entries is documented in
 ### Added
 
 - **`nl_spatial`, a global solver for nonconvex `.nl` models with no Python (#2610).** A Rust
-  program that covers models made of products and positive integer powers, checks every point it
-  reports against the model itself, and refuses anything else with a named reason. It finds
-  feasible points with POUNCE, called directly from Rust. On the 417 MINLPLib models it covers it
-  proves 213 optimal in 10 s (`Model.solve()`: 208), none wrong, and finds a feasible point for 336
-  (`Model.solve()`: 370). It lives in the new `discopt-solver` crate, which needs Rust 1.88; the
+  program that covers products, quotients, constant powers and roots, `exp`, `log`, `sin`, `cos`,
+  `tanh` and `abs`, nested to any depth. It checks every point it reports against the model
+  itself, and refuses anything else with a named reason. It finds feasible points with POUNCE,
+  called directly from Rust. It accepts 1,279 of the 1,546 MINLPLib models tried and proves
+  489 of them optimal in 5 to 10 s, none wrong. `Model.solve()` still proves more on the
+  models with these functions (188 against 160 of 507 at 5 s), mainly convex ones, which it solves
+  by a method of their own. It lives in the new `discopt-solver` crate, which needs Rust 1.88; the
   Python package does not use it and `Model.solve()` is unchanged. Run it with
   `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
