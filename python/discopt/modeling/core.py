@@ -12820,6 +12820,7 @@ class Model:
         # whenever the flag is off, the attempt certified, or no tree ran.
         _ck_declined_bound: Optional[float] = None
         _ck_declined_incumbent: Optional[tuple] = None
+        _ck_deferred = False  # the attempt proved the model convex and left it to the route
         # #1346: an EXPLICIT ``solver=`` is a decision, not a hint. Consulting the
         # convex kernel for a route the caller has already ruled out costs them a
         # convexity classification they can never benefit from -- and #911 charges
@@ -12902,6 +12903,7 @@ class Model:
                     last_attempt_seconds,
                     last_declined_bound,
                     last_declined_incumbent,
+                    last_deferred_reason,
                     try_convex_solve,
                 )
 
@@ -12932,6 +12934,7 @@ class Model:
                         _ck_declined_bound = last_declined_bound()
                     if keep_declined_incumbent_enabled():
                         _ck_declined_incumbent = last_declined_incumbent()
+                    _ck_deferred = last_deferred_reason() is not None
             except Exception:
                 _ck_res = None
             if _ck_res is not None:
@@ -13307,7 +13310,13 @@ class Model:
                         # skips the LP dive too, asked before the dive starts: the
                         # solve used to wait for a dive on such a model until its
                         # deadline (7.4 s of 30 s on ball_mk4_10).
-                        _hf_convex = _heur_first_convex_skips_dive(self, time_limit, _t_solve0)
+                        # #2892: a kernel attempt that deferred to the convex route
+                        # above has already proven it, whatever the proof cost: ibs2's
+                        # takes 0.37 s against a 0.25 s cap, and the phase then spent
+                        # the 27 s its route needs 4 of.
+                        _hf_convex = _heur_first_convex_skips_dive(
+                            self, time_limit, _t_solve0, proven=_ck_deferred
+                        )
                         if not _hf_convex:
                             # #2595: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``,
                             # default ON) starts beside the phase, on a clone, when

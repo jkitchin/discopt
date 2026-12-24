@@ -113,13 +113,16 @@ def _is_binary(var: Variable, elem: int) -> bool:
     return _bound(var, elem, "lb") >= -_ZERO_TOL and _bound(var, elem, "ub") <= 1.0 + _ZERO_TOL
 
 
-def _semicontinuity_rows(model: Model) -> dict[int, tuple[Variable, int, float]]:
+def _semicontinuity_rows(
+    model: Model, exact: bool = False
+) -> dict[int, tuple[Variable, int, float]]:
     """Map ``flat(x) -> (indicator, elem, U)`` for every row ``a*x - b*y <= 0``.
 
     Only two-term rows with zero constant qualify, because anything else is not
     the switch-off implication the perspective hull needs. A variable governed by
     two different indicators keeps the *tightest* ``U``: both rows hold, so the
-    smaller bound is the one the disjunction may assume.
+    smaller bound is the one the disjunction may assume. ``exact`` takes only rows whose
+    constant is 0, for a caller whose coefficient on ``x`` can be large.
     """
     from .problem_classifier import _extract_linear_coefficients_sparse, _NotLinearError
 
@@ -162,7 +165,7 @@ def _semicontinuity_rows(model: Model) -> dict[int, tuple[Variable, int, float]]
         # only ever rejects more rows than before (the sound direction), and the rows it
         # newly rejects have ``U`` beyond ``_U_CAP`` anyway.
         row_scale = max(1.0, abs(ai), abs(aj))
-        if abs(const) > _ZERO_TOL * row_scale:
+        if abs(const) > (0.0 if exact else _ZERO_TOL * row_scale):
             continue
         # Orient as  ai*x + aj*y <= 0  with ai > 0 > aj, i.e.  x <= (-aj/ai) y.
         for (xi, cx), (yi, cy) in ((((i, ai), (j, aj))), (((j, aj), (i, ai)))):

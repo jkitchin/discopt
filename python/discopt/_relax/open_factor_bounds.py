@@ -92,9 +92,7 @@ def _sup(terms: _Terms, lb: np.ndarray, ub: np.ndarray, need: set[int]) -> Optio
     """An upper bound on the polynomial over the box, exact arithmetic on its monomials;
     ``None`` (and the open columns added to ``need``) when one of them is unbounded."""
     total = Fraction(0)
-    open_cols = {
-        j for key in terms for j in key if not (abs(lb[j]) < _INF and abs(ub[j]) < _INF)
-    }
+    open_cols = {j for key in terms for j in key if not (abs(lb[j]) < _INF and abs(ub[j]) < _INF)}
     if open_cols:
         # A linear term needs one side only.
         for key, c in terms.items():
@@ -142,8 +140,8 @@ def _is_psd(terms: _Terms) -> bool:
             if q[i][k] == 0:
                 continue
             f = q[i][k] / pivot
-            for l in range(k + 1, size):
-                q[i][l] -= f * q[k][l]
+            for j in range(k + 1, size):
+                q[i][j] -= f * q[k][j]
     return True
 
 
@@ -263,7 +261,7 @@ def _implied(
             if top is None:
                 best = None
                 break
-            best = max(best, top / -low)
+            best = top / -low if best is None else max(best, top / -low)
         if best is not None:
             return best
     return None
@@ -368,7 +366,9 @@ def open_factor_bounds(
                 if (ub[j] if up == 1 else -lb[j]) < _INF:
                     continue
                 kind = 0
-                found = [_implied(*m.rows[i][::-1], j, up, (lb, ub), one_hot) for i in where[j]]
+                found = [
+                    _implied(m.rows[i][1], m.rows[i][0], j, up, (lb, ub), one_hot) for i in where[j]
+                ]
                 known = [b for b in found if b is not None]
                 level = min(known) if known else None
                 if level is None:
@@ -388,7 +388,7 @@ def open_factor_bounds(
                 counts[kind] += 1
         if sum(counts) == before:
             break
-    return (lb + 0.0, ub + 0.0, *counts) if any(counts) else None
+    return (lb + 0.0, ub + 0.0, counts[0], counts[1]) if any(counts) else None
 
 
 def close_open_factors(model: Any, evaluator: Any, deadline: float) -> int:

@@ -5071,6 +5071,7 @@ def _kernel_sublevel_keep_enabled() -> bool:
 
     return strict_flag("DISCOPT_KERNEL_SUBLEVEL_KEEP")
 
+
 #: #2610: and never later than this many seconds. A share alone grows with the caller's
 #: limit, so a stalled run would cost minutes at the default 3600 s. The value is what
 #: the share comes to at the 30 s limit the route was measured at.
@@ -5314,9 +5315,7 @@ def _try_native_kernel_sublevel(
         is not None
     ):
         stats["posed_model"] += 1
-        res = rerun(
-            full_lb, full_ub, run_limit, source[0], None, _stall=stall_frac
-        )
+        res = rerun(full_lb, full_ub, run_limit, source[0], None, _stall=stall_frac)
     else:
         res = rerun(full_lb, full_ub, run_limit, _stall=stall_frac)
     if res is None:
@@ -5738,9 +5737,7 @@ def _try_native_spatial_kernel(
         initial_incumbent is None or _trivial_seed[0] < initial_incumbent
     ):
         initial_incumbent, seed_point = _trivial_seed
-    if _hf_seed[0] is not None and (
-        initial_incumbent is None or _hf_seed[0] <= initial_incumbent
-    ):
+    if _hf_seed[0] is not None and (initial_incumbent is None or _hf_seed[0] <= initial_incumbent):
         initial_incumbent, seed_point = _hf_seed
         HEUR_FIRST_STATS["kernel_seed"] += 1
     # #1656: the pricing callback for every McCormick-tight point, built here so the
@@ -19322,7 +19319,7 @@ def _heur_first_proven_convex(model: Model, deadline: float) -> bool:
     return proven_convex_quick(model, deadline=deadline)
 
 
-def _heur_first_convex_skip(model: Model, budget: float, t0: float) -> bool:
+def _heur_first_convex_skip(model: Model, budget: float, t0: float, proven: bool = False) -> bool:
     """Whether the heuristics-first phase skips ``model`` as proven convex (#2490).
 
     Not on a model the syntactic walker proves convex: its solve takes the convex NLP
@@ -19330,10 +19327,11 @@ def _heur_first_convex_skip(model: Model, budget: float, t0: float) -> bool:
     the phase's heuristics (built for nonconvex models) only spend its budget first.
     The proof is charged to the phase (``budget`` from ``t0``): at most
     ``_HEUR_FIRST_CONVEX_FRAC`` of it, and an unproven model runs the phase as before.
-    ``False`` under ``DISCOPT_HEUR_FIRST_CONVEX_SKIP=0``."""
+    ``proven`` says the caller already has the proof. ``False`` under
+    ``DISCOPT_HEUR_FIRST_CONVEX_SKIP=0``."""
     if not _heur_first_convex_skip_enabled():
         return False
-    if not _heur_first_proven_convex(
+    if not proven and not _heur_first_proven_convex(
         model,
         min(
             t0 + _HEUR_FIRST_CONVEX_FRAC * budget,
@@ -19350,7 +19348,7 @@ def _heur_first_convex_skip(model: Model, budget: float, t0: float) -> bool:
 
 
 def _heur_first_convex_skips_dive(
-    model: Model, time_limit: float, solve_t0: Optional[float] = None
+    model: Model, time_limit: float, solve_t0: Optional[float] = None, proven: bool = False
 ) -> bool:
     """:func:`_heur_first_convex_skip` asked by ``Model.solve`` before it starts the
     concurrent LP dive (#2675), with the budget of a phase starting now.
@@ -19366,7 +19364,7 @@ def _heur_first_convex_skips_dive(
     budget = _heur_first_budgets(time_limit, t0, solve_t0)[0]
     if not np.isfinite(budget) or budget <= 0.0:
         return False
-    return _heur_first_convex_skip(model, budget, t0)
+    return _heur_first_convex_skip(model, budget, t0, proven)
 
 
 #: The concurrent LP dive the heuristics-first phase asks for a point (#2892).
@@ -19393,7 +19391,7 @@ def _heur_first_dive_answer() -> Optional[tuple[np.ndarray, float, str]]:
     dive = _HEUR_FIRST_DIVE.get()
     if dive is None or not dive.has_point():
         return None
-    got = dive.result()
+    got: Optional[tuple[np.ndarray, float, str]] = dive.result()
     if got is not None:
         HEUR_FIRST_STATS["ended_by_lp_dive"] += 1
         logger.info(
