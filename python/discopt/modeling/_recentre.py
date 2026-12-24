@@ -85,6 +85,13 @@ class RecentreUnsupported(ValueError):
     """The model has structure this pass does not rebuild; solve it unrecentred."""
 
 
+def recentre_requested() -> bool:
+    """Whether the caller set ``DISCOPT_RECENTRE``, rather than getting its default
+    (#2899). A skipped pass is then worth a warning. A presence test, not a second read
+    of the flag's value: :func:`recentre_enabled` alone decides whether the pass runs."""
+    return FLAG in os.environ
+
+
 def recentre_enabled() -> bool:
     """``DISCOPT_RECENTRE`` -- default ON since #1537 (graduated, CLAUDE.md §5);
     ``DISCOPT_RECENTRE=0`` restores the unrecentred solve exactly.

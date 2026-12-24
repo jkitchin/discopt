@@ -394,9 +394,9 @@ class AndersonCutSeparator:
 
     Use as ``model.solve(cut_callback=nn.cut_callback)``. On a pure MILP the
     solver recognises this separator (:meth:`native_milp_spec`) and separates the
-    same inequalities natively in Rust (#2157): on the default HiGHS route over
-    repeated root LP solves, the violated rows then handed to HiGHS with the
-    MILP; on the monolithic Rust MILP engine at every fractional node. Any other
+    same inequalities natively in Rust (#2157): on the monolithic Rust MILP engine
+    (the default) at every fractional node; on the opt-in HiGHS route over repeated
+    root LP solves, the violated rows then handed to HiGHS with the MILP. Any other
     ``cut_callback`` -- including this object wrapped in a function -- still
     moves the MILP onto discopt's spatial branch and bound, which calls it from
     Python at every node.

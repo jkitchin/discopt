@@ -5191,7 +5191,7 @@ def _emit_quadratic_rlt(
 def _rlt_lineq_forms_enabled() -> bool:
     """``DISCOPT_RLT_LINEQ_FORMS`` (default ON, ``=0`` opts out): the constraint-factor
     rows of :func:`_emit_linear_equality_form_rlt`. Under ``DISCOPT_RLT_LINEQ``.
-    Measurement: docs/dev/performance-plan.md section 228."""
+    Measurement: docs/dev/performance-plan.md section 230."""
     raw = os.environ.get("DISCOPT_RLT_LINEQ_FORMS", "1").strip()
     if raw not in ("0", "1"):
         raise ValueError(f"DISCOPT_RLT_LINEQ_FORMS={raw!r} is not recognized (0|1)")

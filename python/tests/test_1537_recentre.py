@@ -126,6 +126,27 @@ def test_unsupported_structure_refuses_and_solve_falls_back(flag_on, caplog):
     assert isinstance(r.solver_stats.get("recentre/skipped"), str)
 
 
+@pytest.mark.parametrize("value", [None, "1"])
+def test_skip_warns_only_when_the_flag_was_set_2899(value, monkeypatch, caplog):
+    """At its default the flag asked nothing of the user, so a skipped pass is an INFO
+    that does not claim the flag "is set"."""
+    if value is None:
+        monkeypatch.delenv("DISCOPT_RECENTRE", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_RECENTRE", value)
+    m = dm.Model("pwl")
+    x = m.continuous("x", lb=1000, ub=1004)
+    c = m.piecewise(x, [1000, 1001, 1002, 1004], [0, 3, 4, 5], name="cost")
+    m.minimize(c - 2 * x)
+    with caplog.at_level("INFO", logger="discopt"):
+        r = m.solve(time_limit=20)
+    assert r.status == "optimal" and r.objective == pytest.approx(-2003.0)
+    (rec,) = [q for q in caplog.records if "recentring was skipped" in q.getMessage()]
+    asked = value is not None
+    assert rec.levelname == ("WARNING" if asked else "INFO")
+    assert ("DISCOPT_RECENTRE is set" in rec.getMessage()) is asked
+
+
 def test_mapped_point_is_reverified_against_the_original(flag_on, monkeypatch):
     """A mapping defect cannot publish a point the user's model rejects: corrupt
     ``to_outer`` and the mapped point is withheld exactly as main's #772

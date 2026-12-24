@@ -1894,13 +1894,16 @@ pub fn solve_equality_presolved(
         basic_vars,
     };
     let t = std::time::Instant::now();
-    let sol = solve_lp_warm_csc(sp.clone(), m, n, c, l, u, b, Some(&start), clean_opts);
+    let mut sol = solve_lp_warm_csc(sp.clone(), m, n, c, l, u, b, Some(&start), clean_opts);
     run.secs[3] = t.elapsed().as_secs_f64();
     run.cleanup_iters = sol.iters;
     crate::profile::incr_by(
         crate::profile::Ctr::LpPresolveCleanupPivots,
         sol.iters as u64,
     );
+    // #2898: the answer took the reduced solve's pivots too, and the cleanup's alone is
+    // usually 0.
+    sol.iters += run.reduced_iters;
     Some((sol, run))
 }
 
@@ -2517,6 +2520,9 @@ mod tests {
         );
         assert_eq!(run.basics, 3);
         assert_eq!(run.cleanup_iters, 0);
+        // #2898: the reported count is the whole solve's, not the cleanup's.
+        assert!(run.reduced_iters > 0);
+        assert_eq!(sol.iters, run.reduced_iters);
 
         // A dense LP with nothing to remove is declined.
         let cols: Vec<Vec<(usize, f64)>> = vec![

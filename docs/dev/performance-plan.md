@@ -11476,7 +11476,7 @@ row say what would graduate it.
 and `DISCOPT_RLT_LINEQ_MAX` defaults to 0 (existing products only). Each `=0`
 restores the legacy path; `DISCOPT_RLT_LINEQ_MAX=4096` restores lifting.
 `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS` stays off, with the sharing gate kept for
-whoever takes up the hda interaction. (Graduated in section 228: the interaction is gone.)
+whoever takes up the hda interaction. (Graduated in section 230: the interaction is gone.)
 
 ## 84. #1934 follow-up: array variables reach the native spatial kernel (2026-10-25)
 
@@ -29604,7 +29604,131 @@ reference, 23 certified; the one missing is `chenery`, which ran beside a test r
 out of 30 s. On a slower host it certified at 30 s in 0 of 3 runs after the merge of 0.18.0 and 1 of 2
 before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was still open.
 
-## 228. Eight causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
+## 228. #2897: big-M rows whose tiny weights withdrew a finished search's certificate (2026-12-24)
+
+**Problem.** The #1296 gate withdraws a MILP certificate when an entry below 1e-10 of its row's
+largest one could still move the row by more than 1e-7. On a big-M row both halves come from M: it
+is the row's largest entry, and it leaves the other columns' boxes about M wide. The issue's model
+(two hidden ReLU layers, M = 100) has two such entries in one row, 1.14e-9 and 5.72e-9 on
+`h in [0, 100]`. The search closed its gap and then reported no bound, without saying why.
+
+**Change.** `DISCOPT_MILP_NOISE_PROBE` (default ON, `=0` opts out). When the gate would withdraw, the
+binaries near the rejected entries are probed at 0 and 1, the hull of the two boxes replaces the
+rows' own box, and the big-M coefficients are tightened over it (exact for integer points). What is
+still noise is relaxed as before. If the gate still rejects, the solve is what it was. A withdrawal
+now names its reason in `solver_stats` (`milp/certificate_withdrawn_*`), in either arm.
+
+**Panel.** `python discopt_benchmarks/scripts/noise_probe_panel.py 24`, on this change over
+`117479e`: 288 generated models (24 seeds, M = 1e2 to 1e8), 20 s, OFF then ON per model, checked
+against the tight-M model solved by HiGHS (907 comparisons, no model without an oracle).
+
+| family | certified OFF | certified ON | of |
+|---|---|---|---|
+| one hidden layer | 62 | 62 | 96 |
+| two hidden layers | 25 | 95 | 96 |
+| fixed charge with leakage | 1 | 16 | 96 |
+
+85 certificates gained, 0 lost. All 85 agree with the oracle. OFF withdrew 165 solves; the other 123
+are identical in both arms. Wall 21.5 s OFF, 17.6 s ON (a test run shared the machine). Most
+fixed-charge models stay withdrawn because their entries, up to 1e-5 on a column in [0, 100],
+really can move the row.
+
+**Corpus.** The 74 in-repo `.nl` models and the `.mps` fixtures under 300 kB (128 in all), 4 s: 111
+identical. 13 differ at the time limit. Of the other four, `relu_M100` (the issue's model) goes from
+no bound to certified, and `fac2`, `nvs09` and `nvs13` differed in node count only; repeated alone,
+OFF and ON agree there node for node.
+
+**Wrong bounds the gate never saw.** Three one-layer models gave a wrong bound or point in both
+arms, identically, because no entry of theirs is rejected. Root-caused and fixed in §229.
+
+## 229. Wrong answers on loose big-M rows: rounding and scale (2026-12-24)
+
+**Symptom.** A five-neuron ReLU net with weights near 9e-9 (seed 6 of §228's panel, true maximum
+1.3052271): at M = 1e4 the Rust engine certified 1.3052198; at M = 1e8 it reported a bound of 1.133.
+
+**Cause 1: rounding.** The row `h <= w x + b0 + M (1 - z)` is stored with the side `fl(b0 + M)`, off by up to
+half an ulp of M. At `z = 1` the M cancels, and that error is all that separates the row from
+`h >= w x + b0`: read exactly, the pair can be empty by about 1e-12 (M = 1e4) or 1e-8 (M = 1e8).
+Presolve and FBBT are exact, so they take the gap as real and divide it by the weight:
+1e-12 / 9e-9 cut `x <= 0.99988` where the optimum is at 1. No single rule is wrong; the data they
+were given is less exact than they assume. Turning off presolve only moves the cut into the tree.
+
+**Hypothesis test, before any engine change.** Padding the same rows by 4 ulps of M in the model: 144
+nets, false bounds 2 -> 0, certified 109 = 109. Padding by 16 ulps gave the same.
+
+**Fix 1.** `widen_cancelling_rows` relaxes such a side by 4 ulps of itself at the engine's entry. It
+applies to one-sided rows whose integer terms reach half the side's size, and only where the
+widening moves a continuous column by more than 1e-9. It only loosens rows, so no feasible point
+is lost and the bound stays valid. It has no opt-out: the old reading certified false optima. The
+counter is `MilpCancellingRowsWidened`.
+
+Alone it took false certificates from 13 to 0 on the panel below, with 7 certificates gained and 5
+lost, and left 6 points better than the true optimum.
+
+**Cause 2: scale.** Those 6 points and the traced lost certificate have one cause. The LP holds a scaled
+row to 1e-9, which on a row holding M is `1e-9 M` in the row's units (0.1 at M = 1e8), and
+the incumbent check allows `1e-6 (1 + |b|)` (100 there). At `z = 1` the M cancels and the row is O(1), so
+a point 0.1 off is infeasible, not rounded. The fixed-integer repair LP could not see it either:
+it kept the fixed binaries, and so M and its scale, in the rows. On a four-job scheduling
+model at M = 1e6 the search closed on 9.2706 against an optimum of 9.3745, with two jobs overlapping by 0.14.
+
+**Fix 2: check the point at the exit** (`settle_assignments`). A returned point is checked with its
+integers moved to the right-hand side, at the scale that leaves. If it misses a row, its
+assignment's own LP decides it, with M gone (`solve_leaf`): a clean point with a Neumaier-Shcherbina
+bound, or a verified Farkas proof that there is none. If the question is still open, a no-good row
+excludes the assignment and the rest is searched. The bound reported is the least over the excluded
+assignments and the last search. A result `solve_leaf` cannot decide is returned unchanged.
+`DISCOPT_MILP_PRESOLVE_ABS_CHECK=0` turns it off. The repair LP substitutes the integers too.
+
+The extra searches are bounded by 64 rounds and by a work count (`exit_work_budget`: the solve's own
+work, or about 2 s if more), so a solve with no time limit is bounded and the outcome does not
+depend on the clock.
+
+**Tried and dropped: tightening every M above 1e3.** Running the §228 tightening on solves the #1296
+gate accepts certified all 2,382 nets below in 3,170 nodes. But it changed the search of ordinary
+models: two restart and clique-substitution fixtures (`2122_p2` among them) no longer restarted, and 32 of
+the first 330 discrete MINLPLib models were rewritten. Without it 2,379 are certified, with the
+same 0 wrong answers. The exit check is what makes the answers right, so the tightening stays where
+the certificate would otherwise be withdrawn. Found by review and CI on PR #2901.
+
+**Panel**, the engine before §229 against this one, default route. 200 nets each of one and two
+layers (seeds 60 to 259), M = 1e3 to 1e8, against the tight-M optimum from HiGHS (2,382 comparisons;
+18 had no certified reference):
+
+| | before | after |
+|---|---:|---:|
+| false certificates | 13 | 0 |
+| bounds past the optimum | 13 | 0 |
+| points past the optimum | 6 | 0 |
+| certified | 2,005 | 2,379 |
+| certificates lost | | 1 |
+| nodes | 3,635 | 8,735 |
+
+The one lost (two layers, M = 1e4, seed 95) ends at a proved gap of 1.2e-4 against the 1e-4 asked.
+
+Families the fix was not built on: scheduling 120/120 certified at M = 1e4, 1e6 and 1e8, facility
+location 87/87 with a reference proved to 1e-6; no wrong bound or point in either.
+
+The committed panel, `noise_probe_panel.py 60` (now with the scheduling family), reports 0 wrong rows in
+3,226 checks, 214 certificates gained and none lost with the flag on, and no change at all on the
+solves the gate accepts.
+
+**Corpora**, `main` (117479e) against this branch, separate builds, interleaved, 4 at a time, one thread each:
+
+- MIPLIB-38, 30 s: identical. 35 of 38 certified, same objectives and bounds; neither fix triggers.
+- MINLPLib, all 1,038 discrete models scanned at 5 s, which ran 1,878 Rust MILPs: rows are widened in 49
+  models, the exit check never has to act and the probe never tightens. On those 49 at 20 s: 30
+  certified before, 31 after (`clay0304m`, both repetitions), none lost, no bound past a known
+  optimum, wall 610 s against 608 and 612 s. `wager` finds a point in some runs and not in others on every arm.
+- In-repo (128 models, 4 s): 107 certified before, 109 after (`clay0303hfsg`, `ex14_1_7`), none lost; at
+  this limit such gains are timing.
+
+**Limits.** With a debugger, a node or bound callback or a caller's cutoff the exit check replaces or
+drops the point but does not search on; with a lazy hook, which accepted that very point, it only
+drops it. General integers have no no-good row. In each case a point proved infeasible is dropped
+and the solve reports its bound alone (`termination = "unresolved"`).
+
+## 230. Eight causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
 
 Entry experiments of the issue's W1 to W5 on x86-64 (4 cores), MINLPLib unless stated. Built: W3, W4, W5, and W6 to W9, found on the way. Not built:
 W2, which met its kill criterion, and W1, which section 227 left with nothing it can close.
