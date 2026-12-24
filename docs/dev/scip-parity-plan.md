@@ -1257,6 +1257,28 @@ Solved counts (four-way split is both / SCIP only / discopt only / neither):
     40 walls above 35 s (23 up to 40 s, 10 at 40-60 s, 7 above 60 s). Protect
     list 136.
   - Run data: scratchpad only (`rel017/minlplib_panel`), per the no-run-data rule.
+- **2026-12-23, v0.18.0 release panel (release/v0.18.0 at 60ef97997 and
+  145bd4c44, which differ only in two docstrings), SP-0 harness, three arms in
+  one run.** All 1,610 instances at 30 s, 6 workers, `--max-load 11`, every
+  child single-threaded (`DISCOPT_MILP_THREADS=1`). The two discopt arms differ
+  only in `DISCOPT_LP_ENGINE` (`rust`, the 0.18.0 default, vs `highs`). SCIP 10.0
+  (pyscipopt 6.2.1) was re-run. 37 rows that ran during an outside load spike
+  (21:05-21:26) were dropped and re-run before scoring.
+  - rust: 823 solved, 0 wrong; split vs SCIP 717 / 116 / 106 / 671; 1,481
+    incumbents returned, all `verify_point`-clean. Median solved wall 1.20 s,
+    total 7.81 h; 56 walls above 35 s; protect list 135.
+  - highs: 824 solved, 0 wrong; split 718 / 115 / 106 / 671; 1,493 of 1,493
+    verified. Median 1.23 s, total 7.76 h; 47 walls above 35 s.
+  - rust vs highs, paired: wall ratio geomean 0.992 [0.980, 1.004] over the 819
+    both certify. Rust only: batchs151208m, blend721, rsyn0820m03m, tln6. HiGHS
+    only: crudeoil_lee1_08, gastrans582_freezing30, gastrans582_freezing30_95,
+    gastrans582_warm31_95, st_e32. One rep each, so edge rows are not resolved.
+  - SCIP 833 solved, 8 wrong (glider50/100/200/400 reported infeasible;
+    emfl050_5_5, ex8_5_3, ex8_5_4 past the best dual bound; st_qpc-m3b at -1e-6
+    on an optimum of 0), 16 rows without a result line.
+  - Against v0.17.0 (801, SCIP 827 in its own run): +22 on the rust arm. Not
+    re-run interleaved, so the delta is not attributed.
+  - Run data: scratchpad only (`rel018_run/minlplib`), per the no-run-data rule.
 
 SCIP-only by bucket (A no point / B optimal incumbent, bound open / C
 suboptimal, bound open / D suboptimal, bound at optimum):
@@ -1267,6 +1289,7 @@ suboptimal, bound open / D suboptimal, bound at optimum):
   by route: lp_nlp_bb 59, native-spatial 43, spatial-bb 16, highs-milp 9,
   other 8. SP-12 and SP-13 are drawn from the first two.
 - **2026-12-19, v0.17.0 (SCIP re-run).** 15 / 43 / 66 / 5.
+- **2026-12-23, v0.18.0, rust arm (SCIP re-run).** 19 / 35 / 57 / 5.
 
 SCIP-only by route (lp_nlp_bb / native-spatial / spatial-bb / highs-milp /
 native-milp / none / other):
@@ -1278,6 +1301,8 @@ native-milp / none / other):
   local-nlp, convex-nlp, two #2469 heuristics-first exits).
 - **2026-12-19, v0.17.0 (SCIP re-run).** 40 / 50 / 21 / 2 / 2 / 11 / 3 (other:
   convex-nlp, two #2469 heuristics-first exits).
+- **2026-12-23, v0.18.0, rust arm (SCIP re-run).** 36 / 36 / 18 / 0 / 4 / 18 / 4
+  (other: convex-nlp, three #2469 heuristics-first exits).
 
 Item status board (status; flag; outcome; solved delta from SP-0):
 

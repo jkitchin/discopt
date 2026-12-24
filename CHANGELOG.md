@@ -10,8 +10,20 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-24
+
 ### Added
 
+- **Implicit functions can stay a single node in the model: `Model.implicit(...,
+  formulation="reduced")` (#2869).** A state `y(u)` defined by `F(u, y) = 0` inside a required
+  box `bounds=` is relaxed at each node from a certified enclosure, so the model carries only
+  the inputs `u`. A Krawczyk test proves that exactly one root lies in the box for every input
+  in the node's box and encloses it and `dy/du`; a node it cannot certify falls back to the
+  whole box, which is still sound. Ported from Roberto X. Jiménez J.'s jax-go PR 99 (MIT; see
+  `THIRD_PARTY_NOTICES.md`). On four new examples (a recycle reactor, the Colebrook equation,
+  two CSTR models) it certifies the same optima as `full_space` with more nodes: 53 against 11
+  on the reactor, 1467 against 321 on the Arrhenius CSTR. The default and `full_space`
+  formulations are unchanged.
 - **The Rust MILP engine searches its tree on several threads (#2868).** After a short serial
   start the open nodes are split over up to four workers. The tree is the same on every run at a
   given number of threads. `DISCOPT_MILP_THREADS=1` goes back to one thread, which suits many
@@ -46,6 +58,268 @@ The release procedure that produces these entries is documented in
   the default solve there.
 - **Large linear models start faster.** Two passes meant for nonlinear rows no longer scan
   linear ones; on a model with 57,692 linear rows that saves about 11 s per solve.
+- **`LpHandle` re-solves one LP many times with edited bounds (#2713, #2712).**
+  `discopt.solvers.lp_handle.LpHandle` is a matrix-level LP on the Rust simplex: build it once,
+  change row or column bounds, and re-solve from the previous optimal basis. Every answer is
+  certified the way `Model.solve`'s native LP route certifies one. On a 39x50 transport LP with
+  30 demand variants it takes 1.43 ms per solve, against 10.53 ms for `Model.solve` and 2.38 ms
+  for a cold highspy `passModel` + `run`.
+- **The IIS portfolio has a seventh member, `CIB-g` (#2682).** It is meant for infeasible MILPs
+  too large for the deletion filters to start from the whole model: it grows an infeasible row
+  subset from none, shrinks it, then runs the `CIB` filter on what is left. In the MIPcc27
+  entry at 600 s, public models 15 and 16, where six members returned the whole model, now give
+  549 and 239695 (1682 with model 16 run alone); on the 50-model smallset misc05inf goes from
+  127 to 124. It costs one more process; pass `portfolio=` to `compute_iis` to choose the
+  members.
+
+### Changed
+
+- **Relaxations with very narrow variable ranges no longer stall the simplex (#2858).** The
+  in-house dual simplex ignored a variable whose range was narrower than its tolerance even
+  when moving it was the only way to satisfy a row, and then restarted from scratch. It now
+  uses such a variable, and the native global solver tries a presolved dual solve before that
+  restart. `crudeoil_pooling_ct2` is certified in about 65 s, where it took 73 s or longer
+  and sometimes missed 120 s. `DISCOPT_LP_DUAL_SLIVER_COLUMNS=0` and
+  `DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES=0` opt out.
+- **Integer branching no longer depends on how variables are numbered when the bound is flat
+  (#2847).** While the relaxation bound does not move, the native global solver now ranks
+  integer variables by what fixing them lets it deduce, and its trial relaxations start from
+  the current basis. `sfacloc2_4_95`, open after 120 s before, is certified in about 30 s.
+  `DISCOPT_KERNEL_INFERENCE_BRANCHING=0` and `DISCOPT_KERNEL_STRONG_BRANCH_WARM=0` opt out.
+- **Less time spent on primal heuristics that find nothing new (#2827).** The multistart on
+  continuous models stops once its starts have probably seen every local optimum, and the
+  local NLP inside the native tree is called less often while it finds nothing. Same node
+  counts and optima on the issue's instances, in 16% less time.
+  `DISCOPT_MULTISTART_EXHAUSTED_STOP=0` and `DISCOPT_NATIVE_HOOK_YIELD=0` restore the old
+  behaviour.
+- **The Rust MILP engine picks its tableau cuts as HiGHS does (#2814).** When an LP has more
+  fractional basic variables than the separator may try, it now ranks them by the simplex's
+  steepest-edge weights instead of taking a random sample. On 20 MILPs in 4 orderings (30 s,
+  one core) it certifies 74 of 80 solves, 70 before; edgecross10-050 goes from 1 to 4 of 4.
+  `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS=0` restores the old choice. HiGHS, the default engine
+  for pure MILPs, is unaffected.
+- **Spatial branching in the native kernel weighs the violation above the pseudocost
+  (#2826).** At equal weight a column 1e-3 wide could win the split again and again while
+  the most violated column stayed wide, which stalled the bound on circle-packing models.
+  `DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` sets the weight (0.9; 1 is the old rule).
+- **A parameter whose value is infinite or NaN is refused at `solve()`.** Setting a parameter
+  to `inf` to switch off a row such as `x <= p` now raises a `ValueError` naming the parameter
+  and the row; it used to crash, run out the time limit or return an uncertified point. Write
+  `x <= float("inf")` directly, or leave the row out.
+- **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
+  with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
+  model with a constant objective it may run until 95% of the time limit instead of 85%
+  (`DISCOPT_LP_DIVE_FEASIBILITY_WINDOW=0` restores the old end). Setting up the native spatial
+  kernel is also faster, with the same result.
+- **Breaking for Pyomo users who read `dual` or `rc`: some signs change.** The Suffixes now
+  follow Pyomo's own convention. Values flip for `<=` and `==` rows of a minimize, and for
+  `>=` rows and reduced costs of a maximize. Remove any sign correction made for discopt.
+- **`pounce-solver>=0.24.1` (core dependency and the `pounce` extra; was `>=0.23`).**
+  POUNCE 0.24.0 fixes wrong verdicts on its LP and QP routes:
+  - infeasible models were reported unbounded (pounce#1410) or optimal, when presolve
+    dropped a violated row;
+  - a `primal_infeasible` verdict could carry a Farkas ray that did not verify
+    (pounce#1411).
+
+  It also stops ending mixed-scale objectives at a saddle (pounce#1405), through a new
+  `hessian_diagonal_scaling` (default `auto`), and factors wide LPs and separable QPs
+  on the rows alone (pounce#1407). Its convexity test now judges each variable at its
+  own scale, so `solve_qp` refuses a Hessian with a tiny negative diagonal entry.
+  discopt already maps that refusal to `IndefiniteQPError`, and the QP then goes to
+  the NLP route. FERAL stays at 0.27.0. The breaking changes are in Rust APIs
+  (`QpOptions.kkt_col_elim`, an `FnMut` closure for `solve_with_presolve`) that
+  discopt does not use.
+
+  POUNCE 0.24.1 fixes more wrong verdicts:
+  - infeasible problems with an improving ray were reported `dual_infeasible` on the
+    active-set QP path and on warm-started convex solves (pounce#1425, pounce#1427);
+  - a solve stopped early at a loose `tol` could be reported optimal on an infeasible
+    problem (pounce#1428; nothing changes at the default `tol`);
+  - exp/power cone solves were labelled `optimal` with an inaccurate objective or point
+    (pounce#1430, pounce#1434);
+  - the direct QP driver gave up on large ill-conditioned Hessians (pounce#1429).
+
+  It also repairs `find_minima`'s flooding and deflation escapes (pounce#1421 to pounce#1423
+  and pounce#1426).
+
+  The staged Pyodide wheel is POUNCE's own 0.24.1 build, from the `v0.24.1` tag. The
+  MIPcc27 image pins `pounce-solver==0.24.1`.
+- **The Rust MILP engine runs more of HiGHS's stack by default (#2674).** Twelve
+  default-OFF ports graduated on one section 5 panel (performance-plan section 193):
+  `DISCOPT_HIGHS_LP_OBJ_BOUND`, `DISCOPT_MILP_SYM_IMPLIED_INT`, `DISCOPT_MILP_ORBITOPE`,
+  `DISCOPT_LP_DUAL_DSE_CARRY`, `DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF`,
+  `DISCOPT_HIGHS_SEARCH_SEPA`, `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT`,
+  `DISCOPT_HIGHS_NODE_BASIS`, `DISCOPT_HIGHS_SYM_SB_CHILDREN`,
+  `DISCOPT_MILP_SYM_ORBITAL_CLOSURE`, `DISCOPT_HIGHS_RENS_INTEGRAL_RATE`,
+  `DISCOPT_HIGHS_DIVE_OBJ_LIMIT`; each keeps its `=0` opt-out. With the orbitope on, the
+  default orbital and orbitopal fixing stand aside for it. `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`
+  (one separation round after root RENS, as HiGHS) is new and default ON. The root
+  separation round cap (`DISCOPT_MILP_ROOT_SEPA_CAP`) stays an opt-in: inside the bundle it
+  still costs MIPLIB `enlight_hard` its certification (section 198). On the 12 #2674
+  MINLPLib MILP-route instances at 30 s the Rust engine certifies 4 by default (8 of 24
+  runs with the cap on) against the HiGHS route's 3 per run (6 of 24), and the
+  graphpart_clique-40/50/60 dual bounds moved from 47 / 34 / 0 at filing to 268 / 134 / 82
+  (262-346 / 216-232 / 74-382 with the cap). Faster dual simplex pivots (HiGHS's CHUZR,
+  DSE weights carried on the warm-start basis, slices hoisted out of the `HFactor` solves).
+
+- **`pounce-solver>=0.23` (core dependency and the `pounce` extra; was `>=0.22`).**
+  POUNCE 0.23.0 fixes two false verdicts: contradictory constraints certified optimal
+  when the iterate diverged (pounce#1394), and feasible models far from their start
+  reported infeasible (pounce#1397). It also stops certifying mixed-scale objectives
+  that are still moving (pounce#1404), and moves its linear solver to FERAL 0.27.0,
+  where a factorization that overflows fails instead of reporting success. Its breaking
+  changes are in Rust structs (`FeralConfig`, `ConvCheckOptions`, `OptErrorConvCheck`)
+  that discopt does not use. The staged Pyodide wheel
+  (`crates/discopt-wasm/web/wheels/`) is POUNCE's own 0.23.0 build, copied from the
+  `v0.23.0` tag. The MIPcc27 image pins `pounce-solver==0.23.0`.
+- **The native spatial kernel accepts a 1-D atom over a pinned base (#2679).**
+  `DISCOPT_KERNEL_PINNED_BASE` (default ON) claims the 4 empty slots the relaxation holds
+  for an atom whose base columns are all fixed, as #2423 did for monomials. GDPlib `cstr`
+  under the eps-perspective hull reaches the kernel again instead of declining to the
+  Python tree; its bound is unchanged at 300 s and 2,000 nodes take 440 s instead of
+  1,933 s. `=0` restores the decline.
+- **`test_2142_exact_hull`'s cstr 2,000-node test checks validity instead of a pinned
+  bound (#2679).** The bound it pinned (0.386) moved to 0.155 with
+  `DISCOPT_LP_PRIMAL_SKIP_FIXED` (#1953), a different path through the tree: neither arm
+  certifies, and at 20,000 nodes the default reaches 2.73 vs 2.93 in 43% of the wall.
+- **The hull GDP lowering homogenizes convex polynomial disjunct rows by default (#2614).**
+  `DISCOPT_HULL_HOMOGENIZE_CONVEX` is now default ON. When a `gdp_method="hull"` lowering
+  is not certified convex, a convex polynomial disjunct row gets the division-free
+  homogenized perspective instead of the `eps = 1e-8` perspective. With the
+  eps-perspective, the spatial kernel's node LPs carried coefficients near 1e16 and were
+  left undecided. On every corpus item where the flag fires (78 #1858 battery seeds and
+  GDPlib `hda`; 60 s, 2 reps, each incumbent verified), certified hull solves went from
+  142 to 154 of 158, with none lost, no wrong optima and no bound past the big-M reference.
+  Wall time SGM went from 6.06 to 3.02 s. `DISCOPT_HULL_HOMOGENIZE_CONVEX=0` restores the
+  previous lowering. `DISCOPT_HULL_LIFT_NONCONVEX` stays default OFF.
+- **Many small LPs solve faster (#2670, #2713).** Two passes before routing built one
+  expression per scalar column, which a pure LP never uses, and the set-up around a small LP
+  (extraction, dual naming, bound tightening, the scaling diagnostic, the feasibility gate) was
+  trimmed with results unchanged (#2706). A 97,500-column LP went from 3.23 to 1.78 s and 100
+  one-scenario LPs from 6.02 to 2.95 s (#2670); a 39x50 transport LP went from about 25 ms to
+  9.5-9.9 ms per solve on the Rust engine and about 13.1 ms on HiGHS (#2713).
+- **Wide LPs solve faster and keep `time_limit` (#2704, #2710, #2684).** Exact duplicate
+  columns, on which HiGHS's presolve stalls without looking at the clock, are fixed before
+  HiGHS runs and priced back afterwards; the answer is still verified on the full LP
+  (`DISCOPT_LP_DUPLICATE_COLUMNS=0` opts out). HiGHS's dependent-equations presolve rule, which
+  also ignores the clock, is off on presolved runs (`DISCOPT_LP_HIGHS_SKIP_DEPENDENT_EQ=0`
+  restores it), and handing the model to HiGHS now counts against the limit. On the OR-Library
+  set-partitioning LPs nw05 went from 82.2 to 3.4 s, and us01 (145 x 1,053,137) from
+  `time_limit` at 130.6 s to optimal in 17.5-18.3 s; asked for 5 s it returned at 9.2 s and now
+  returns at most 0.86 s late. Also fixed: the scaling diagnostic pooled every element of a
+  vector variable into one column, so a well-scaled model could be warned "Badly scaled model".
+- **The Rust LP engine is faster on long equality rows and unbounded LPs (#2762, #2761).** Its
+  presolve found a coefficient by scanning the whole row, which is quadratic on long rows: with
+  `DISCOPT_LP_ENGINE=rust`, OR-Library sppnw05 went from 55.96 to 2.38 s, and sppus01 (145 x
+  1,053,137), which gave no result in 60 s, solves in 25.5 s (#2762). A valid unbounded ray was
+  refused over roundoff and the LP re-run several times; gas11 went from 0.179 to 0.099 s,
+  level with HiGHS's 0.100 s (#2761, #2747).
+- **The Rust simplex refactorizes on HiGHS's clock (#2737, #2705).** Instead of after a fixed
+  48 updates, it refactorizes once the synthetic cost of the solves since the last
+  factorization reaches that factorization's own, as HiGHS does
+  (`DISCOPT_LP_REFAC_SYNTHETIC_CLOCK=0` restores the fixed interval). A basis-guided retry now
+  rescues the exact node-bound projection, which failed `Singular` on every call on MIPLIB
+  swath1 (`DISCOPT_NS_PROJECT_BASIS=0` opts out). On 57 MIPLIB LP relaxations refactorizations
+  went from 15,965 to 2,220 (wall geomean 0.883); on 112 MIPLIB instances at 20 s on the Rust
+  engine, certified went from 21 to 22, none lost.
+- **feral's Suhl LU pivoting is the default (#2738, #2708).** feral moves to 0.27.0 and factors
+  with the `MarkowitzSuhl` rule that HiGHS's `HFactor` uses (`DISCOPT_LU_PIVOTING=markowitz`
+  restores the old rule). It applies where discopt factors on feral: 19 of the 74 corpus
+  instances on the default engine, all of them under `DISCOPT_LU_ENGINE=feral`. On 47 MIPLIB LP
+  relaxations factorization time went from 24.9 to 15.3 s with every status and objective
+  equal; whole-solve wall is unchanged (geomean 0.97x).
+- **The Rust MILP engine reuses an LP factorization between node solves (#2801, #2700).** When
+  the next LP starts from a basis whose matrix matches exactly, it keeps that basis's
+  factorization, as HiGHS keeps its factor across bound changes (`DISCOPT_HIGHS_LP_LU_CARRY=0`
+  opts out), and a node keeps its own basis when it is re-evaluated. On MIPLIB-38 in 3 row
+  orders at 20 s it is neutral (wall geomean 1.022, 95% CI 0.991-1.056; 100 certified of 114
+  with it, 101 without) and cert-clean in every panel. This is what shipped of the reverted
+  #2714.
+- **The Rust MILP engine is level with one-core HiGHS on MINLPLib's pure MILPs (#2815,
+  #2795).** Root separation rounds have an adaptive cap, noise-level rows are left out
+  together, RENS counts branching columns in its fixing rate, steepest-edge weights survive row
+  changes, exact pure MILPs get the whole time budget, and orbitopes are found in any column
+  order. Each has a `=0` opt-out: `DISCOPT_MILP_ROOT_SEPA_CAP`, `DISCOPT_LP_NOISE_ROW_RUN`,
+  `DISCOPT_MILP_RENS_BOTH_RATES`, `DISCOPT_LP_DUAL_DSE_CARRY_ROWS`,
+  `DISCOPT_EXACT_MILP_FULL_BUDGET`, `DISCOPT_MILP_ORBITOPE_ANY_ORDER`. With one core each on 22
+  instances in 4 orderings at 30 s, the Rust engine certifies 73 of 88 solves and HiGHS 70
+  (wall geomean 0.82); with HiGHS on its default threads it is 36 against 43 (34 against 42
+  before).
+- **The Rust IIS engine is level with HiGHS on the MIPcc27 smallset (#2742, #2823, #2720).**
+  Per-probe overhead was cut: an exact Farkas check without a gcd per operation
+  (`DISCOPT_FARKAS_FRACTION_FREE`), sub-MIPs that take the LP's float infeasible verdict as
+  HiGHS's do (`DISCOPT_SUBMIP_TRUST_LP_INFEASIBLE`), no re-solve of an uncertifiable LP under
+  other LU policies, warm completion LPs and reused probe points, each with a `=0` opt-out. On
+  the 50 instances at 120 s with 4 threads, the Rust engine completes and certifies 41 in
+  2,956.6 s, against 38 in 3,376.5 s before and HiGHS's 40 in 3,015.3 s; misc05inf now
+  completes (127, was 151 and incomplete). With `DISCOPT_MILP_ORBITOPE` unset, the MILP engine
+  now uses the static orbitope only when the model has an objective and an orbitope forms,
+  which also affects ordinary MILP solves on the Rust engine.
+- **The MIPcc27 entry keeps a confirmed answer when its final check runs out of time (#2716).**
+  The re-solve of the answer under the official checker's settings had 10 s of a 600 s limit,
+  and a timeout discarded the answer for the whole model. It now has 40 s (115 s of 3600 s),
+  and an answer that only timed out stays unless a fallback is proved infeasible. Public models
+  13 and 22 went from the whole model (213,672 and 38,335) to 5,592 and 31,013. On the smallset
+  neos859080 goes from 260 to 262, because the search ends 30 s earlier.
+- **The big-M hull pass proves its rows on the Rust simplex when the LP engine is not HiGHS
+  (#2685).** Without `highspy` it used `scipy.optimize.linprog`, which reports no basis, so
+  many rows lost their proof, and `DISCOPT_LP_ENGINE=rust` still ran HiGHS there. On 42
+  MINLPLib models at 30 s with `highspy` blocked, 32 certify in both of 2 reps against 21,
+  total median wall 616 s against 838 s; rsyn0810m02m goes from 2,356 nodes in 21.8 s to 56
+  nodes in 4.1 s. The default HiGHS path is unchanged.
+- **The lazy-constraint route calls the separator less often (#2673, #2669).** The one-tree
+  Benders route (`native-milp-lazy`) no longer separates integral nodes the cutoff already
+  prunes or heuristic points that do not improve the incumbent, adopts an accepted point at
+  once, and gives repair sub-MIPs the objective cutoff. On the issue's Benders model separator
+  calls went from 174 to 70-71 and wall from 52 s to 20.0 s, with the same certified objective.
+  `DISCOPT_MILP_LAZY_BOUND_PRUNE=0` restores the old route.
+- **The concurrent LP dive gives back time the heuristics-first phase did not use, and
+  `tuning=` controls it (#2673, #2668).** The dive held the solve until 85% of `time_limit`
+  even when the phase gave up early. `SolverTuning(heur_lp_dive="off")` was ignored and moved
+  the solve off the native kernel; a `tuning=` that differs only in heuristic switches is now
+  honoured and keeps the kernel. On the issue's model an 8 s solve finds 1946.56 (nothing
+  before), and a 30 s solve certifies 1945.96 at 20.7 s (time limit at bound 1420 before).
+- **The heuristics-first phase finds first points on more hard models (#2719, #2743, #2492).**
+  The concurrent LP dive's thread slowed the phase's NLPs, which take the GIL back on every
+  evaluation; while it runs, the interpreter's switch interval is now 1e-4 s
+  (`DISCOPT_LP_DIVE_GIL_HANDOFF=0` keeps the interpreter's). On deb8 the phase's start NLP took
+  8.26-8.79 s beside the dive and 2.92-2.93 s alone. The start NLP is also solved in a worker
+  process beside the first heuristics (`DISCOPT_HEUR_START_WORKER=0` keeps it in-process; it is
+  not started on fewer than 3 cores), and with it deb8 and nuclear14a find a point in 3 of 3
+  runs, against 0 of 3. On 113 instances at 30 s, certified went from 58 to 60 with the handoff
+  and stayed at 59 with the worker, none lost. The LP dive that runs after the phase on very
+  deep models no longer raises `RecursionError` (pedigree_ex1058).
+- **The LP dive runs in its own process and presolves its OBBT (#2771, #2595).** In a child
+  process the dive no longer shares the solve's interpreter, and every point it returns is
+  re-verified on the declared model (it stays a thread on Windows, frozen interpreters and
+  models that do not pickle). Its OBBT probes a primal-only presolve of its LP, and each
+  assignment box gets one OBBT round before branching. Opt-outs: `DISCOPT_LP_DIVE_PROCESS=0`,
+  `DISCOPT_LP_DIVE_OBBT_PRESOLVE=0`, `DISCOPT_LP_DIVE_ASSIGNMENT_OBBT=0`. On 91 instances x 2
+  reps at 30 s, certified went from 126 to 128, 127 to 129 and 128 to 132 for the three, with
+  no error; on the 10 gastrans582 instances the presolve found points in 36 of 60 runs against
+  26.
+- **Undercover and the LP pump find more first points (#2777, #2783, #2770).** Undercover
+  reported `declined` when its cover MIP ran out of time, so the second pass never re-ran it;
+  it now reports `time_limit` and is re-run first (`DISCOPT_HEUR_FIRST_UC_LP_RERUN`), and its
+  cover MIP is smaller (sjup2: 129,960 x 87,368 to 43,320 x 728) with proved covers reused
+  (`DISCOPT_UNDERCOVER_FAST_COVER`). Inside the phase each LP-pump completion NLP stops at 1 s,
+  and a pump that ran out of time resumes in the second pass
+  (`DISCOPT_HEUR_FIRST_COMPLETION_CAP`). Each `=0` restores the old behaviour. On 107 instances
+  x 2 reps at 30 s the undercover pair took points from 173 to 179 and certified from 119 to
+  122; with the pump cap, nuclear25a, nuclear14b and crudeoil_li05 find a point in 3 of 3 runs
+  (0, 0 and 1 of 3 before). #2777 also added an opt-in incumbent pool to the Rust MILP
+  (`solve_milp(..., incumbent_pool=k)`, off by default); the rounding heuristics' use of it was
+  retired as harmful by #2804.
+- **Timing fields say where the time went (#2767, #2759, #2707).** HiGHS time was reported as
+  `python_time` with `rust_time = 0`. It now counts in `rust_time`, documented as all native
+  time (Rust, POUNCE and HiGHS), and the new `SolveResult.highs_time` gives the HiGHS part: on
+  a 400 x 10,000 LP the split went from rust 0.000 / python 3.980 s to rust 1.690 (all HiGHS) /
+  python 2.762 s (#2767). Time on the deep-recursion worker thread and `solver="pounce"` LP/QP
+  time are no longer lost, and a linear model stopped by a limit before it has a bound is told
+  the limit is the cause rather than a nonlinear term with no envelope (#2759). The native
+  kernel's exit log no longer labels non-JAX phases as `jax`; it reads `rust tree Xs, around
+  the tree Ys, of Zs wall`, and benchmark layer fractions no longer count `jax_time` twice
+  (#2707).
 
 ### Fixed
 
@@ -62,6 +336,35 @@ The release procedure that produces these entries is documented in
   0.30 leaves only its repacked wheel, in `dist/`); it now stages that wheel, retags it to
   the emscripten tag micropip accepts, and refuses to stage a wheel whose `discopt/*.py`
   differ from `python/`.
+- **Ten false certificates (#2703).** Each returned a wrong optimum or bound: an OA tangent
+  whose right-hand side lost digits to cancellation (2 certified on a maximum of 3, #2687);
+  quadratic bound tightening that turned `x <= 1` into `x <= 0` (#2689); absolute tolerances in
+  the convex kernel's inputs (#2690) and its perspective separability gate (#2692); implied
+  bounds placed on the wrong variable block (#2691); a kernel re-check that skipped a zero
+  incumbent and ignored `abs_gap_tolerance` (#2693); perspective terms kept across solves after
+  a bound change (#2694); repeated CSC row indices summed in one place and overwritten in
+  another, giving `Optimal` 0 on a minimum of -1 (#2695); and objective and linear-row
+  constants lost when read off samples near 1e19 (#2697, #2698). The fixes can only loosen a
+  cut or route a model away from the convex kernel; no MINLPLib panel was run.
+- **Dual proofs no longer use cuts that hold only at one node (#2688, #2686).** When a node LP
+  was infeasible, the native spatial tree built a dual-proof row from every cut at that node
+  and used it everywhere, though univariate tangents hold only on their own box. On the issue's
+  model (minimum 30.6775) it returned `infeasible`, or with a seed of 82 certified 82. Cuts now
+  carry a local or global mark, and proofs use only global ones. The effect on node counts was
+  not measured.
+- **A noise-relaxed MILP search no longer reports a bound that holds only below the seed
+  (#2760, #2764, #2749).** With `DISCOPT_MILP_NOISE_RELAX_CUTOFF` (default ON) the relaxed
+  search covers only points at or below a seeded incumbent's value, but debug and terminate
+  check-ins reported its bound before an incumbent confirmed that cutoff: on the issue's
+  witness a check-in gave 524288 against a true minimum of 262144, and a caller's gap test
+  stopped the search. Check-ins now hide the bound until the cutoff is confirmed (#2760), and a
+  search that ends without confirming it, for instance because a lazy hook rejected the seed,
+  searches once more over the rest of the problem with the remaining budget (#2764).
+- **The dual simplex no longer certifies `Optimal` from a factor it flagged (#2738).** When the
+  working factor signalled digit loss and the fresh factorization of the final basis was
+  refused as singular, the exit certified anyway, and its reduced costs and duals still came
+  from the flagged factor. On a nous1 node LP it returned `Optimal` at 1.21010 against HiGHS's
+  1.20608. Such an LP now goes to the cold solve, and the duals come from the fresh factor.
 - **Reading a model's affine rows no longer runs a `dm.external` function at the origin.** Since
   #2788 the OA and root-cut routes read each affine row's constant at `x = 0`, and on a model with
   an external function that also called the function there, outside every variable's box. The
@@ -606,142 +909,6 @@ The release procedure that produces these entries is documented in
   out). At 10 s `heatexch_gen2` returns 750019 instead of 1032993, and `heatexch_spec3`,
   `deb6` and `var_con10` also find better points; bounds are unaffected.
   `DISCOPT_HEUR_ENTRY_SHARE` is retired.
-
-### Retracted
-
-- **The 0.17.0 known issue "MINLPLib `oil2` certifies about 5x slower than in 0.16.0"
-  was wrong, and has been removed from the 0.17.0 notes (#2648).** It rested on two
-  120 s runs and a bisect that blamed the kernel tangent cuts (#2629), all from one
-  session on one machine. The same solver code was rerun for #2655 on that machine in
-  the release environment, in a fresh environment and on Linux: with the tangent cuts
-  on, `oil2` certifies in 24-49 s at 33 nodes, even at 1-minute loads of 92-224. That
-  is at or near 0.16.0's ~25 s, and no run came near 120 s. The cause of the original
-  timing was not identified. #2655 also made the exact Farkas check that `oil2` spends
-  its node time in cheaper, with node counts and bounds unchanged.
-
-### Changed
-
-- **Relaxations with very narrow variable ranges no longer stall the simplex (#2858).** The
-  in-house dual simplex ignored a variable whose range was narrower than its tolerance even
-  when moving it was the only way to satisfy a row, and then restarted from scratch. It now
-  uses such a variable, and the native global solver tries a presolved dual solve before that
-  restart. `crudeoil_pooling_ct2` is certified in about 65 s, where it took 73 s or longer
-  and sometimes missed 120 s. `DISCOPT_LP_DUAL_SLIVER_COLUMNS=0` and
-  `DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES=0` opt out.
-- **Integer branching no longer depends on how variables are numbered when the bound is flat
-  (#2847).** While the relaxation bound does not move, the native global solver now ranks
-  integer variables by what fixing them lets it deduce, and its trial relaxations start from
-  the current basis. `sfacloc2_4_95`, open after 120 s before, is certified in about 30 s.
-  `DISCOPT_KERNEL_INFERENCE_BRANCHING=0` and `DISCOPT_KERNEL_STRONG_BRANCH_WARM=0` opt out.
-- **Less time spent on primal heuristics that find nothing new (#2827).** The multistart on
-  continuous models stops once its starts have probably seen every local optimum, and the
-  local NLP inside the native tree is called less often while it finds nothing. Same node
-  counts and optima on the issue's instances, in 16% less time.
-  `DISCOPT_MULTISTART_EXHAUSTED_STOP=0` and `DISCOPT_NATIVE_HOOK_YIELD=0` restore the old
-  behaviour.
-- **The Rust MILP engine picks its tableau cuts as HiGHS does (#2814).** When an LP has more
-  fractional basic variables than the separator may try, it now ranks them by the simplex's
-  steepest-edge weights instead of taking a random sample. On 20 MILPs in 4 orderings (30 s,
-  one core) it certifies 74 of 80 solves, 70 before; edgecross10-050 goes from 1 to 4 of 4.
-  `DISCOPT_HIGHS_SEPA_TABLEAU_WEIGHTS=0` restores the old choice. HiGHS, the default engine
-  for pure MILPs, is unaffected.
-- **Spatial branching in the native kernel weighs the violation above the pseudocost
-  (#2826).** At equal weight a column 1e-3 wide could win the split again and again while
-  the most violated column stayed wide, which stalled the bound on circle-packing models.
-  `DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT` sets the weight (0.9; 1 is the old rule).
-- **A parameter whose value is infinite or NaN is refused at `solve()`.** Setting a parameter
-  to `inf` to switch off a row such as `x <= p` now raises a `ValueError` naming the parameter
-  and the row; it used to crash, run out the time limit or return an uncertified point. Write
-  `x <= float("inf")` directly, or leave the row out.
-- **More feasibility problems solved without `highspy` (#2676).** The LP dive searches its tree
-  with several threads on the Rust engine (`deterministic=True` and HiGHS keep one), and on a
-  model with a constant objective it may run until 95% of the time limit instead of 85%
-  (`DISCOPT_LP_DIVE_FEASIBILITY_WINDOW=0` restores the old end). Setting up the native spatial
-  kernel is also faster, with the same result.
-- **Breaking for Pyomo users who read `dual` or `rc`: some signs change.** The Suffixes now
-  follow Pyomo's own convention. Values flip for `<=` and `==` rows of a minimize, and for
-  `>=` rows and reduced costs of a maximize. Remove any sign correction made for discopt.
-- **`pounce-solver>=0.24.1` (core dependency and the `pounce` extra; was `>=0.23`).**
-  POUNCE 0.24.0 fixes wrong verdicts on its LP and QP routes:
-  - infeasible models were reported unbounded (pounce#1410) or optimal, when presolve
-    dropped a violated row;
-  - a `primal_infeasible` verdict could carry a Farkas ray that did not verify
-    (pounce#1411).
-
-  It also stops ending mixed-scale objectives at a saddle (pounce#1405), through a new
-  `hessian_diagonal_scaling` (default `auto`), and factors wide LPs and separable QPs
-  on the rows alone (pounce#1407). Its convexity test now judges each variable at its
-  own scale, so `solve_qp` refuses a Hessian with a tiny negative diagonal entry.
-  discopt already maps that refusal to `IndefiniteQPError`, and the QP then goes to
-  the NLP route. FERAL stays at 0.27.0. The breaking changes are in Rust APIs
-  (`QpOptions.kkt_col_elim`, an `FnMut` closure for `solve_with_presolve`) that
-  discopt does not use.
-
-  POUNCE 0.24.1 fixes more wrong verdicts:
-  - infeasible problems with an improving ray were reported `dual_infeasible` on the
-    active-set QP path and on warm-started convex solves (pounce#1425, pounce#1427);
-  - a solve stopped early at a loose `tol` could be reported optimal on an infeasible
-    problem (pounce#1428; nothing changes at the default `tol`);
-  - exp/power cone solves were labelled `optimal` with an inaccurate objective or point
-    (pounce#1430, pounce#1434);
-  - the direct QP driver gave up on large ill-conditioned Hessians (pounce#1429).
-
-  It also repairs `find_minima`'s flooding and deflation escapes (pounce#1421 to pounce#1423
-  and pounce#1426).
-
-  The staged Pyodide wheel is POUNCE's own 0.24.1 build, from the `v0.24.1` tag. The
-  MIPcc27 image pins `pounce-solver==0.24.1`.
-- **The Rust MILP engine runs more of HiGHS's stack by default (#2674).** Twelve
-  default-OFF ports graduated on one section 5 panel (performance-plan section 193):
-  `DISCOPT_HIGHS_LP_OBJ_BOUND`, `DISCOPT_MILP_SYM_IMPLIED_INT`, `DISCOPT_MILP_ORBITOPE`,
-  `DISCOPT_LP_DUAL_DSE_CARRY`, `DISCOPT_HIGHS_SUBMIP_ROOT_CUTOFF`,
-  `DISCOPT_HIGHS_SEARCH_SEPA`, `DISCOPT_MILP_PRESOLVE_EARLY_IMPLINT`,
-  `DISCOPT_HIGHS_NODE_BASIS`, `DISCOPT_HIGHS_SYM_SB_CHILDREN`,
-  `DISCOPT_MILP_SYM_ORBITAL_CLOSURE`, `DISCOPT_HIGHS_RENS_INTEGRAL_RATE`,
-  `DISCOPT_HIGHS_DIVE_OBJ_LIMIT`; each keeps its `=0` opt-out. With the orbitope on, the
-  default orbital and orbitopal fixing stand aside for it. `DISCOPT_HIGHS_ROOT_RENS_ONE_ROUND`
-  (one separation round after root RENS, as HiGHS) is new and default ON. The root
-  separation round cap (`DISCOPT_MILP_ROOT_SEPA_CAP`) stays an opt-in: inside the bundle it
-  still costs MIPLIB `enlight_hard` its certification (section 198). On the 12 #2674
-  MINLPLib MILP-route instances at 30 s the Rust engine certifies 4 by default (8 of 24
-  runs with the cap on) against the HiGHS route's 3 per run (6 of 24), and the
-  graphpart_clique-40/50/60 dual bounds moved from 47 / 34 / 0 at filing to 268 / 134 / 82
-  (262-346 / 216-232 / 74-382 with the cap). Faster dual simplex pivots (HiGHS's CHUZR,
-  DSE weights carried on the warm-start basis, slices hoisted out of the `HFactor` solves).
-
-- **`pounce-solver>=0.23` (core dependency and the `pounce` extra; was `>=0.22`).**
-  POUNCE 0.23.0 fixes two false verdicts: contradictory constraints certified optimal
-  when the iterate diverged (pounce#1394), and feasible models far from their start
-  reported infeasible (pounce#1397). It also stops certifying mixed-scale objectives
-  that are still moving (pounce#1404), and moves its linear solver to FERAL 0.27.0,
-  where a factorization that overflows fails instead of reporting success. Its breaking
-  changes are in Rust structs (`FeralConfig`, `ConvCheckOptions`, `OptErrorConvCheck`)
-  that discopt does not use. The staged Pyodide wheel
-  (`crates/discopt-wasm/web/wheels/`) is POUNCE's own 0.23.0 build, copied from the
-  `v0.23.0` tag. The MIPcc27 image pins `pounce-solver==0.23.0`.
-- **The native spatial kernel accepts a 1-D atom over a pinned base (#2679).**
-  `DISCOPT_KERNEL_PINNED_BASE` (default ON) claims the 4 empty slots the relaxation holds
-  for an atom whose base columns are all fixed, as #2423 did for monomials. GDPlib `cstr`
-  under the eps-perspective hull reaches the kernel again instead of declining to the
-  Python tree; its bound is unchanged at 300 s and 2,000 nodes take 440 s instead of
-  1,933 s. `=0` restores the decline.
-- **`test_2142_exact_hull`'s cstr 2,000-node test checks validity instead of a pinned
-  bound (#2679).** The bound it pinned (0.386) moved to 0.155 with
-  `DISCOPT_LP_PRIMAL_SKIP_FIXED` (#1953), a different path through the tree: neither arm
-  certifies, and at 20,000 nodes the default reaches 2.73 vs 2.93 in 43% of the wall.
-- **The hull GDP lowering homogenizes convex polynomial disjunct rows by default (#2614).**
-  `DISCOPT_HULL_HOMOGENIZE_CONVEX` is now default ON. When a `gdp_method="hull"` lowering
-  is not certified convex, a convex polynomial disjunct row gets the division-free
-  homogenized perspective instead of the `eps = 1e-8` perspective. With the
-  eps-perspective, the spatial kernel's node LPs carried coefficients near 1e16 and were
-  left undecided. On every corpus item where the flag fires (78 #1858 battery seeds and
-  GDPlib `hda`; 60 s, 2 reps, each incumbent verified), certified hull solves went from
-  142 to 154 of 158, with none lost, no wrong optima and no bound past the big-M reference.
-  Wall time SGM went from 6.06 to 3.02 s. `DISCOPT_HULL_HOMOGENIZE_CONVEX=0` restores the
-  previous lowering. `DISCOPT_HULL_LIFT_NONCONVEX` stays default OFF.
-
-### Fixed
-
 - **The Rust MILP engine's HiGHS search could return a point at or above the objective
   cutoff (#2674, found through #2722's test).** `HighsEnv::accept` did not check
   `objective_cutoff`, so a search run under a cutoff (where `Infeasible` is read as "nothing
@@ -840,6 +1007,99 @@ The release procedure that produces these entries is documented in
   so a model with a negative constant in its objective could get a lower bound above the
   LP optimum; the offset is now added back. The issue's pooling model solves to 402.028
   in 13 nodes, as with the extension off.
+- **The native kernel prices its seed and hook points at their published value (#2702,
+  #2701).** The seed and the in-tree primal hook give the tree NLP points whose objective can
+  be bought with a small residual, so the gap closed on a value the published point does not
+  attain and the certificate was then withdrawn. On kall_circlesrectangles_c1r12 without
+  `highspy` the pair missed the 1e-4 gap by 5e-9 relative; it now certifies. On the 74 corpus
+  instances plus that one at 20 s, certified goes from 60 to 61 of 75 with `highspy` blocked
+  and stays at 61 by default.
+- **`estimate_parameters` retries a stalled Gauss-Newton fit with the exact Hessian (#2671,
+  #2663).** With the default `gauss_newton="auto"`, a Langmuir-Hinshelwood fit with large
+  residuals stopped at `iteration_limit` and raised. A fit that stops on an iteration limit or
+  an error is now solved once more with the exact Hessian, and this one converges to
+  10.67587131 in 3.8 s (0.13 s with `gauss_newton=False`). An explicit `gauss_newton=True` is
+  not retried; its error now suggests `'auto'` or `False`.
+- **`estimate.fisher` and second-order sensitivities no longer depend on units (#2748,
+  #2741).** Both judged rank on an unscaled matrix, so a change of units could flip the answer.
+  Fitting `y = k1*x + 1e-8*k2*x**2` in 1e-8 units reported a singular FIM; it now gives rank 2
+  and the same standard errors as in plain units. An unidentified parameter now gets `nan` in
+  the covariance instead of pseudo-inverse values (an uninformed one used to get variance 0).
+  `sipopt.pounce_sensitivity(order=2)` no longer refuses a well-posed problem as a degenerate
+  KKT point when a variable is scaled by 1e-8 or 1e8.
+- **Four reporting fixes (#2672).** The MILP debugger showed every strong-branching child with
+  the last child's box (#2664); solve warnings repeated at every solve even under `"once"`
+  (#2665); early exits filled `bound` but left `root_bound`, `root_time` and `root_gap` as None
+  (#2666); and the POUNCE pinned-bound retry cap read only the continuation's iteration log
+  (#2667).
+- **An OA or ECP run that ends on its budget reports the limit, not `error` (#2699, #2696).**
+  When `solve_oa` or `solve_lp_nlp_bb` stopped before any candidate verified, `Model.solve`
+  rejected the refused candidate they returned and reported `error` with an "unsound presolve
+  mutation" alarm. It now withholds the point and reports `time_limit` or `iteration_limit`,
+  keeping the bound: `nvs23` with ECP at `time_limit=5` went from `error` to `time_limit`.
+- **The first `solver="bb"` solve in a process no longer dies on an import deadlock (#2763,
+  #2757).** The solve thread and the LP dive thread could import the convexity package in
+  opposite lock orders and raise `_DeadlockError` or `ImportError: ... partially initialized
+  module`. The package now imports its submodules on first use. Two threads racing first
+  imports crashed in 16 to 29 of 30 runs per pair and now in 0 of 60.
+- **A linear-objective MILP no longer runs out of memory in the perspective pass (#2681,
+  #2678).** The pass allocated a dense n x n objective Hessian, 9.1 GiB on a 34,940-variable
+  flow MILP, which died with `_ArrayMemoryError`. It now reads the sparse matrix: 0.40 MiB at n
+  = 35,000.
+- **NLP branch and bound and GBD no longer build dense Jacobians of large sparse models (#2711,
+  #2718, #2709).** The NLP-BB root-cut stage compared two dense Jacobians, 7.2 GiB on MINLPLib
+  topopt-* (14,323 x 33,600), and `MemoryError` escaped `Model.solve`. Linear rows are now
+  found on the sparse Jacobian, the stage declines above 2 GiB, and a per-node certificate LP
+  that then ran past the limit (killed at 28 min) gets the time left:
+  topopt-cantilever_60x40_50 returns `time_limit` at 601.6 s of 600 s with peak RSS 1.2 GiB
+  (#2711). GBD's phase-1 NLP and recourse cut use sparse derivatives too (#2718).
+- **Deep models no longer reserve a fixed 512 MiB stack (#2762).** The deep-recursion worker's
+  stack is sized from the model's depth (1 KiB per node, 32 to 512 MiB), so `ulimit -v` no
+  longer aborts a large LP and its peak address space on a 100k x 200 LP drops from 1.37 to
+  0.83 GB on the default route. An FBBT check that segfaulted on a 160k-node bilinear chain now
+  runs on that worker too.
+- **`time_limit` holds on very large models (#2746, #2725, #2723).** At `time_limit=30`,
+  watercontamination0202 and 0303 (about 10^5 columns and rows) returned at 35.7-37.0 s and now
+  at 30.25-30.35 s: `verify_point` takes 0.34 s instead of 0.66-1.05 s, set-up scans stop at
+  the deadline, time is kept back for the work after the search, and garbage collection per
+  solve fell from 4.0-4.2 s to 0.8-1.0 s (#2746). pedigree_ex1058 ended 4-5 s past a 30 s limit
+  inside the exact pure-MILP probe, which now stops at the deadline (the solve takes 30.07 s),
+  and the LP dive ends 0.03-0.06 s after its deadline instead of 0.78-0.85 s (#2725).
+- **Standalone heuristics return within `time_limit` plus 1 s (#2724, #2504).** A heuristic
+  whose start NLP used the whole budget no longer starts and returns `time_limit`, and a
+  `round_and_fix` round that is past the deadline after its screen stops there. With
+  `time_limit=10` on watercontamination0202/0303, `integer_local_search` went from 11.17-11.35
+  s to 10.40-10.84 s. `Model.solve`, which always passes a start, is unchanged.
+- **The IIS exact reduction honours its deadline (#2661).** Two of its row rules re-summed the
+  row for every entry, in exact arithmetic, and read the clock only between rows. On MIPcc27
+  public model 13, which has a row with 103,249 entries, a 400 s engine run was still inside
+  the reduction after 33 minutes; it now ends at 400 s, and the reduction stops at its 10 s
+  cap.
+
+### Known issues
+
+- **MINLPLib `fo7` finds no feasible point in 40 s on Linux CI runners (#2881).** This
+  started with #2797, which keeps exactly affine rows in the OA master (36 rows become 47).
+  On the CI runners neither the tree nor the HiGHS primal phase finds a point on the larger
+  master within the budget. On macOS a point is still found. No run returned a wrong bound.
+  The slow-lane test checks the bound on every run and is marked expected-fail only when
+  no point comes back.
+- **The `maxmineig2` slow-lane tests miss their certificate on some CI runners.** Two of
+  the four slow-lane runs for this release failed the same way: the feasibility pump finds
+  0.395507, but the run ends with 0.395589 and an uncertified gap of 2.2e-4. The other two,
+  and five bisect runs of the same tests, passed. The answer is never wrong; the certificate is withdrawn.
+
+### Retracted
+
+- **The 0.17.0 known issue "MINLPLib `oil2` certifies about 5x slower than in 0.16.0"
+  was wrong, and has been removed from the 0.17.0 notes (#2648).** It rested on two
+  120 s runs and a bisect that blamed the kernel tangent cuts (#2629), all from one
+  session on one machine. The same solver code was rerun for #2655 on that machine in
+  the release environment, in a fresh environment and on Linux: with the tangent cuts
+  on, `oil2` certifies in 24-49 s at 33 nodes, even at 1-minute loads of 92-224. That
+  is at or near 0.16.0's ~25 s, and no run came near 120 s. The cause of the original
+  timing was not identified. #2655 also made the exact Farkas check that `oil2` spends
+  its node time in cheaper, with node counts and bounds unchanged.
 
 ## [0.17.0] - 2026-12-19
 
@@ -9634,7 +9894,8 @@ git log v0.2.0..v0.2.1
 
 Going forward, every release will have a section above with curated entries.
 
-[Unreleased]: https://github.com/jkitchin/discopt/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/jkitchin/discopt/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/jkitchin/discopt/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/jkitchin/discopt/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/jkitchin/discopt/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/jkitchin/discopt/compare/v0.14.0...v0.15.0
