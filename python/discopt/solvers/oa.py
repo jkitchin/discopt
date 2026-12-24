@@ -3903,6 +3903,10 @@ def _perspective_disagg_enabled() -> bool:
     return perspective_disaggregation_enabled()
 
 
+#: #2895: rows :meth:`_PerspectiveEpigraph.add_grid` may add in all.
+_PERSPECTIVE_GRID_ROWS = 30_000
+
+
 @dataclass
 class _PerspectiveEpigraph:
     """One epigraph column per separable perspective term (#1066).
@@ -3964,6 +3968,21 @@ class _PerspectiveEpigraph:
         self._pending.append(len(self.rows) - 1)
         _PERSPECTIVE_DISAGG_ROWS[0] += 1
         return True
+
+    def add_grid(self, per_term: int, ub: np.ndarray) -> int:
+        """Record ``per_term`` evenly spaced references up to each term's bound in ``ub``,
+        fewer when all terms together would exceed ``_PERSPECTIVE_GRID_ROWS``. Returns
+        the number per term (#2895)."""
+        per_term = min(int(per_term), _PERSPECTIVE_GRID_ROWS // max(1, len(self.terms)))
+        for k, (x_col, _y_col, q) in enumerate(self.terms):
+            top = float(ub[x_col])
+            if not 0.0 < top < 1e9:
+                continue
+            for i in range(1, per_term + 1):
+                z = top * i / per_term
+                if 2.0 * q * z > _PERSPECTIVE_MIN_ROW_COEFF:
+                    self.add(k, z)
+        return per_term
 
     def drain_pending(self) -> list[int]:
         """Row indices created since the last call, and clear the list."""
@@ -7334,6 +7353,8 @@ _PLAIN_FINISH_NLP_RESERVE_SHARE = 0.03
 #: #2895: tangents per univariate term, evenly spaced over its argument's range, that the
 #: first round's master starts with.
 _PLAIN_FINISH_GRID = 16
+#: #2895: the same for an indicator-coupled square (``_PerspectiveEpigraph``).
+_PLAIN_FINISH_PERSPECTIVE_GRID = 8
 #: #2895: terms whose argument has no finite range in the box get one from two LPs each,
 #: when there are at most this many of them.
 _PLAIN_FINISH_RANGED_TERMS = 100
@@ -10194,10 +10215,18 @@ def solve_lp_nlp_bb(
     )
     # A master whose nonlinear part is all univariate terms with their own columns starts
     # the rounds at once: a round's tangents then hold for every combination of points,
-    # so a few rounds close it (slay, batchs), while the lazy tree pays a fixed NLP per
-    # integer point.
-    separable_master = separable is not None and separable.carries(
-        decomp.nonlinear_indices, objective=not decomp.obj_is_linear
+    # so a few rounds close it (slay, batchs, squfl), while the lazy tree pays a fixed
+    # NLP per integer point. The columns are the separable block's, or the perspective
+    # block's when its terms are the only nonlinear part and the root rounds showed that
+    # their tangents carry the bound.
+    perspective_master = (
+        perspective_epigraph is not None
+        and not decomp.nonlinear_indices
+        and bool(root_lp_stats.get("adopted"))
+    )
+    separable_master = perspective_master or (
+        separable is not None
+        and separable.carries(decomp.nonlinear_indices, objective=not decomp.obj_is_linear)
     )
     plain_finish_fired = [False]
     finish_first_bound: list[Optional[float]] = [None]
@@ -10256,6 +10285,12 @@ def solve_lp_nlp_bb(
         )
 
         finishing[0] = True
+        if perspective_master and perspective_epigraph is not None:
+            from discopt._relax.perspective import semicontinuous_upper_bounds
+
+            plain_finish_stats["perspective_grid"] = perspective_epigraph.add_grid(
+                _PLAIN_FINISH_PERSPECTIVE_GRID, semicontinuous_upper_bounds(model, decomp.ub)
+            )
 
         def _finish_row_count() -> int:
             return len(oa_A_rows) + (0 if separable is None else separable.offered)

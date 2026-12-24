@@ -299,3 +299,42 @@ def test_route_with_separable_rows_and_a_maximised_objective(monkeypatch):
     assert r.gap_certified and r.objective == pytest.approx(best, abs=1e-3)
     assert r.bound >= best - 1e-6
     assert (r.solver_stats or {})["oa/separable_links"] == 2.0
+
+
+def _facility(sites=6, customers=8):
+    rng = np.random.default_rng(7)
+    cost = 50.0 * ((rng.random((sites, 1, 2)) - rng.random((1, customers, 2))) ** 2).sum(-1)
+    fixed = rng.uniform(2.0, 6.0, sites)
+    m = Model("ufl")
+    x = m.continuous("x", shape=(sites, customers), lb=0.0, ub=1e20)
+    y = m.binary("y", shape=(sites,))
+    square = [cost[i, j] * x[i, j] ** 2 for i in range(sites) for j in range(customers)]
+    m.minimize(dm.sum(square) + dm.sum([fixed[i] * y[i] for i in range(sites)]))
+    for j in range(customers):
+        m.subject_to(dm.sum([x[i, j] for i in range(sites)]) == 1)
+        for i in range(sites):
+            m.subject_to(x[i, j] <= y[i])
+    # An open set S serves customer j at cost 1 / sum_{i in S} 1/c_ij.
+    best = min(
+        fixed[list(open_)].sum() + (1.0 / (1.0 / cost[list(open_)]).sum(0)).sum()
+        for r in range(1, sites + 1)
+        for open_ in itertools.combinations(range(sites), r)
+    )
+    return m, float(best)
+
+
+def test_indicator_coupled_squares_start_the_rounds_from_a_grid(monkeypatch):
+    seen = []
+    grid = oa._PerspectiveEpigraph.add_grid
+
+    def spy(self, per_term, ub):
+        seen.append((per_term, [float(ub[t[0]]) for t in self.terms]))
+        return grid(self, per_term, ub)
+
+    monkeypatch.setattr(oa._PerspectiveEpigraph, "add_grid", spy)
+    m, best = _facility()
+    r = oa.solve_lp_nlp_bb(m, time_limit=60.0)
+    assert r.gap_certified and r.objective == pytest.approx(best, rel=1e-4)
+    assert r.bound <= best * (1 + 1e-6)
+    assert seen and set(seen[0][1]) == {1.0}  # from x <= y; the box says 1e20
+    assert r.solver_stats["oa/root_lp_adopted"] == 1.0
