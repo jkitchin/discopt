@@ -80,12 +80,16 @@ def test_the_seed_point_is_lifted_onto_the_kernels_columns():
     assert verify_point(lifted, full).ok
 
 
-@pytest.mark.parametrize("skip, proven, want", [("1", True, True), ("0", True, False)])
-def test_a_proof_the_solve_holds_is_not_repeated(skip, proven, want, monkeypatch):
+@pytest.mark.parametrize(
+    "skip, reuse, proven, want",
+    [("1", "1", True, True), ("0", "1", True, False), ("1", "0", True, False)],
+)
+def test_a_proof_the_solve_holds_is_not_repeated(skip, reuse, proven, want, monkeypatch):
     """ibs2: the 0.25 s allowance for the proof is less than the proof takes, although the
     convex kernel had just finished it."""
     monkeypatch.setenv("DISCOPT_HEUR_FIRST_CONVEX_SKIP", skip)
-    monkeypatch.setattr(S, "_HEUR_FIRST_CONVEX_PROOF_S", 0.0)
+    monkeypatch.setenv("DISCOPT_HEUR_FIRST_ROUTE_SKIP", reuse)
+    monkeypatch.setattr(S, "_HEUR_FIRST_CONVEX_PROOF_S", -1.0)
     m = dm.Model("convex")
     x = m.continuous("x", shape=(2,), lb=0, ub=4)
     b = m.binary("b")
@@ -98,6 +102,7 @@ def test_a_proof_the_solve_holds_is_not_repeated(skip, proven, want, monkeypatch
     "name, read",
     [
         ("DISCOPT_HEUR_FIRST_DIVE_ENDS", S._heur_first_dive_ends_enabled),
+        ("DISCOPT_HEUR_FIRST_ROUTE_SKIP", S._heur_first_route_skip_enabled),
         ("DISCOPT_KERNEL_HELD_SEED", S._kernel_held_seed_enabled),
         ("DISCOPT_KERNEL_SUBLEVEL_KEEP", S._kernel_sublevel_keep_enabled),
     ],

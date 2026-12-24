@@ -29615,7 +29615,7 @@ no time. Given the whole 30 s (`DISCOPT_HEUR_FIRST=0`), the tree found 0 points 
 gastrans582 instances, in at most 7 nodes. The native spatial kernel called directly with the plunge below,
 45 s, on `cool12`, `cool14`, `freezing27` and `warm15`: 0 of 4, in 131 to 310 nodes. The kill criterion was
 fewer than 3 of 15. More tree time does not help these models; they need a better point finder or
-relaxation (#2595).
+relaxation.
 
 **W2, plunging in the native spatial kernel: `DISCOPT_KERNEL_PLUNGE`, default ON.** In the tree the kernel
 gets its points from node LP solutions that are already feasible, and best-bound order reaches the narrow
@@ -29695,5 +29695,73 @@ route needs more than it is left: the heuristics phase (18 s) and the LP dive (6
 phase it has the bound 4.443, and at 60 s a point of 27.41. A different split of the time was not
 tried: this is the only row it would be fitted to.
 
-**Left.** The gastrans582 rows (#2595), `ibs2` in most runs, `wager` (no point; bound 3535 against 20339, no mechanism proposed),
-and the certificate on `wastewater15m2` (point 2454.1, bound 2208 at 30 s).
+**Left after this round:** the gastrans582 rows, `ibs2` in most runs, `wager`, and the certificate on
+`wastewater15m2` (point 2454.1, bound 2208 at 30 s). The next subsection takes up the first three.
+
+### 228.1 Second round: what SCIP does on `wager`, `ibs2` and gastrans582 (2026-12-24)
+
+**`wager` (optimum 20339.43): bounds for the open factors, `DISCOPT_OPEN_FACTOR_BOUNDS`, default ON.** 24 columns
+that are factors of nonlinear terms have no upper bound, so the kernel declines the model and McCormick
+is empty around them. Interval propagation cannot close them. Two rules do: a bound implied by a row once per
+choice of the one-hot rows it touches, and a dominated bound (dual fixing) for a column that never gains by growing
+(`_relax/open_factor_bounds.py`). With a point then available, three hand-offs still lost it:
+the heuristics phase searched on for 17 s after the dive had its point (`DISCOPT_HEUR_FIRST_DIVE_ENDS`);
+the kernel searched for a seed although the solve held one, in columns of the unlifted model
+(`DISCOPT_KERNEL_HELD_SEED`); and the sublevel-box run ended at half of the budget whether or not it was moving
+(`DISCOPT_KERNEL_SUBLEVEL_KEEP`). At 30 s on an idle machine `wager` certifies in 3 of 4 runs (24 to 30 s).
+
+**`ibs2` (optimum 4.45285): block epigraphs, `DISCOPT_OA_SEPARABLE_ROWS`, default ON.** Each of its 10 rows sums 300
+convex functions of one column. An aggregated outer-approximation cut is tight at one point of a
+300-dimensional space; SCIP cuts per term. Root bounds measured on the route: aggregated cuts 4.4282 after 11 s
+(957 cuts); a tangent per block 4.44299; perspective tangents where a binary switches the
+column, and integer chords for blocks of one integer column, prove the optimum at the root. The route takes 3.7 s and
+1 node (SCIP 6.3.0: 7.9 s, 16 nodes).
+
+*Falsified: split every separable convex row.* On the 22 convex-routed models with such rows (30 s) the
+first version lost certificates: 15 -> 14. Without the master rounds it was no better: on ten of those models
+(batch, enpro, `ravempb`, `ex4`, `ibs2`) 8 -> 5. Their exponentials have neither an indicator nor an
+integer column, so the split adds columns and no strength. A row is now split only when every nonlinear block has
+one or the other: on 495 models that leaves `ibs2` and `synthes3` (8 nodes -> 1).
+
+*The convexity proof was asked for twice.* Before the route starts, the heuristics-first phase allows itself
+0.25 s to prove the model convex and skip itself. `ibs2` needs 0.37 s, although the convex kernel had
+just finished that proof in order to defer to the route. `DISCOPT_HEUR_FIRST_ROUTE_SKIP` (default ON) uses it. Default
+`Model.solve` then certifies `ibs2` in 10 s, with and without `highspy`.
+
+**gastrans582: the dive's LP engine, now Rust everywhere.** `DISCOPT_LP_DIVE_ENGINE` used HiGHS where `highspy` was
+installed, until a panel changed only that variable. That run: 20 instances, 30 s, one solve at a time, 1
+repetition: **7 certified on HiGHS, 12 on the Rust engine, none lost** (new: `cool12`, `freezing30`, `mild10`,
+`warm15_95`, `warm31_95`). One OBBT probe on the same reduced LP takes 3.0 ms against 11.7 ms (medians), and only the
+Rust engine expands several nodes at once.
+
+*Falsified: start the dive earlier.* The dive starts at 5 s, after the early primal pass. With that pass off, 0 of
+the 6 feasible instances still open got a point.
+
+*What is still missing there.* SCIP solves all 20 in 5 to 49 s. On `freezing27`, which is infeasible, its presolve leaves 72 of the 250
+integer columns, against 238 free after our propagation, and 584 active columns (1046 by dual fixing); an OBBT LP then takes
+2 ms, 23 OBBT calls and a restart prove infeasibility in 2 nodes. Four of our OBBT rounds (40 s) shrink
+the box steadily but leave 220 integers free. The missing piece is model-level dual fixing, probing and aggregation
+before the dive, not a faster dive.
+
+**Panels.** `scip_parity_panel.py run`, 20 s, 4 pinned workers, ON/OFF interleaved, all switches of this subsection at
+once except the last, over 495 models (the corpus of the first round plus 270 mostly convex MINLPLib
+models). The first run failed: certified 367 -> 360 of 486 pairs. The causes were the open-factor bounds.
+They crashed on a column open on both sides (`multiplants_mtg1a`, `unitcommit2`), and on convex models, which
+no envelope relaxes, they changed the tree of the outer-approximation route (seven `smallinvDAX` models, 8 to 11 s to a
+time-out). Both are fixed; a model proven convex is left alone. Then the 54 models that either changed
+result in that run or have a factor the bounds close, 3 repetitions:
+
+| | OFF | ON |
+|---|---|---|
+| certified (of 162) | 93 | 100 |
+| with a point | 146 | 151 |
+| wall, s | 2181 | 2132 |
+
+595 bounds and values compared with the reference in this run and 1915 in the first, 0 wrong, every point
+verified. Gains in 3 of 3: `ibs2`, `chenery`; in 2 of 3: `tln4`, which reads none of these switches and flips by itself.
+`wager` has a point in 3 of 3 (0 of 3 OFF) and a bound of about 20000 against 3535. Cost: `4stufen` finds no point in 3 of 3 ON runs and in 0 of 3 OFF.
+Its start relaxation takes 2.6 s instead of 0.3 s with the closed bounds, which is too late on one pinned core;
+on an idle machine both arms find 118882.8, better than any pinned run. On `kport20` and `casctanks` the incumbents are worse.
+
+`DISCOPT_HEUR_FIRST_ROUTE_SKIP` alone, on the 75 of 220 convex-routed models where the phase's own proof fails: certified 69 = 69, wall ratio
+1.013 (sd of the log 0.112), 0 wrong in 298 comparisons. It is kept ON because `ibs2` needs it.

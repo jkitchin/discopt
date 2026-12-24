@@ -33,6 +33,19 @@ The release procedure that produces these entries is documented in
   is proved optimal in 12 s and `wastewater15m2` gets a point within 0.4% of the optimum in 30 s. Over 264
   instances at 20 s, 182 are certified instead of 177. On about eleven that time out the bound is slightly
   looser. `DISCOPT_KERNEL_PLUNGE=0` restores the old order.
+- **Convex rows that sum many one-variable terms are cut term by term (#2892).** Where a binary
+  switches each term on, or the term's variable is integer, the outer-approximation master gets a
+  column per term. `ibs2`, which had no point at 30 s, is proved optimal in 10 s.
+  `DISCOPT_OA_SEPARABLE_ROWS=0` restores the row-by-row cuts.
+- **Variables without a bound get one when the model implies it (#2892).** In mixed-integer nonconvex
+  models, a factor of a nonlinear term with an infinite bound is closed when the rows imply a bound or
+  when growing past it can never help. `wager`, which had no point, is usually solved within 30 s. The
+  declared bounds are restored after the solve. `DISCOPT_OPEN_FACTOR_BOUNDS=0` opts out.
+- **The LP-guided dive uses the Rust simplex also when `highspy` is installed (#2892).** On the 20
+  gastrans582 instances, 12 are solved in 30 s instead of 7. `DISCOPT_LP_DIVE_ENGINE=highs` restores HiGHS.
+- **A point or proof the solve already has is used at once (#2892).** The dive's point ends the first
+  heuristics phase, the spatial kernel does not search for a start it holds, and a model handed to the
+  convex route skips the phase.
 
 ### Fixed
 

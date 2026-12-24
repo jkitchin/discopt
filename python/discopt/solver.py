@@ -19364,7 +19364,20 @@ def _heur_first_convex_skips_dive(
     budget = _heur_first_budgets(time_limit, t0, solve_t0)[0]
     if not np.isfinite(budget) or budget <= 0.0:
         return False
-    return _heur_first_convex_skip(model, budget, t0, proven)
+    return _heur_first_convex_skip(model, budget, t0, proven and _heur_first_route_skip_enabled())
+
+
+def _heur_first_route_skip_enabled() -> bool:
+    """``DISCOPT_HEUR_FIRST_ROUTE_SKIP`` (#2892; default ON, ``=0`` opts out), read at call
+    time.
+
+    ON: when the convex kernel has just left the model to the convex-MINLP route, that is
+    the proof the phase's convex skip asks for. OFF: the phase looks for its own, quicker
+    and weaker one. On ``ibs2`` that one takes 0.37 s against its 0.25 s allowance, and the
+    phase and the dive then used 26 s of a 30 s solve whose route needs 4 s."""
+    from discopt._lp_dive import strict_flag
+
+    return strict_flag("DISCOPT_HEUR_FIRST_ROUTE_SKIP")
 
 
 #: The concurrent LP dive the heuristics-first phase asks for a point (#2892).
