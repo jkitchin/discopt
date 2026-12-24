@@ -30240,6 +30240,8 @@ verdict does not help either: `lp_nlp_bb` ends `no_feasible_point` in 2 to 4 s o
 With `DISCOPT_CONVEX_KERNEL=0`, 10b ends at 24.82 with bound 0.40 instead of 50.76 with bound 0
 (optimum 18.72). They are the only two of the 34 where the convex attempt takes the solve. What is left is the
 #1422 allocation question, on two instances; no rule is proposed.
+*Retracted 2026-12-24:* the question was not allocation but the convex kernel's node loop, which did 75 nodes in 60 s. Fixed in
+§229; both certify.
 
 **W4, experiment: what closes SCIP's root.** Status and nodes at 60 s:
 
@@ -30333,3 +30335,39 @@ Reduced-cost propagation passes the kill criterion on all five and is dropped as
 matters on carton7 (over 38x), sfacloc2_3_90 (2.6x) and waste's bound, but not on edgecross14 (1.6x). The kernel already propagates
 its linear rows, products and cutoff to a fixpoint at every node (`spatial_propagate.rs`), so the open question for
 carton7 is what SCIP deduces there that the kernel does not, not whether to add propagation.
+
+## 229. The convex kernel rebuilt every node from nothing (#2894, 2026-12-24)
+
+**Finding.** On `p_ball_10b_5p_2d_h` (180 columns) the convex kernel (`bnb/convex_kernel.rs`) did 75 nodes in 60 s and found no
+point. SCIP does 170 nodes a second there and solves it in 29.5 s. Each node threw away its parent's tangents and rebuilt them one LP
+at a time, then ran up to 12 cut rounds with a tangent loop after each, about 207 LPs a node, while the bound stayed at 0.
+
+**Fix (`DISCOPT_CONVEX_KERNEL_INHERIT`, `ConvexTreeConfig::inherit`, default ON).**
+- A child starts from its parent's binding rows and basis. Tangents hold over the root box and cuts over the parent's, so both hold there.
+- Below the root, a node whose LP value did not rise (1e-4 relative) stops adding tangents while an integer column is fractional: it
+  is branched anyway. An integral vertex is still refined in full, so what is accepted as a point is unchanged.
+- Below the root no new cuts are separated. The root's binding cuts come down with the rows.
+- Among equal bounds the deeper node goes first, on the side its fraction rounds to.
+
+*Ablation*, `p_ball_10b`, 15 s unless given: inheriting alone 20 nodes; early tangent stop alone 1,004 nodes and a point of 41.3; both, with
+node cuts, 417 nodes; both, without, **optimal in 10.3 s**, 1,397 nodes. Without inheritance the tree does 50,501 nodes in 60 s and its bound
+never leaves 0, because the root's cuts are lost. Without the early stop it certifies, in 45 s. Stall limits at the root moved
+results both ways within the spread, so the root is unchanged.
+
+*Why this is not #807 again.* That design kept one LP with every tangent and rolled the cuts back after each node; #2211 retired it for its
+wall. Here a node keeps only the rows that bind, cuts included, and has no pool to carry.
+
+*Panel.* Every model of 538 (the 460 screened in §228 and the in-repo corpus) whose tree the kernel runs: 20. Full solves, 30 s, against the
+previous commit: certified **17 vs 14**, none lost, every point verified, no bound past its MINLPLib reference.
+
+| instance | before | after | SCIP |
+|---|---|---|---|
+| p_ball_10b_5p_2d_h | open, 50.76, bound 0 | optimal, 9.2 s | 29.5 s |
+| p_ball_15b_5p_2d_h (60 s) | open, 18.51, bound 0 | optimal, 39.2 s | 54.8 s |
+| rsyn0830m04hfsg | open | optimal, 15.5 s | |
+| rsyn0840m04hfsg | open | optimal, 16.7 s | |
+| rsyn0820m02hfsg | 17.0 s | 2.7 s | |
+| syn40m03hfsg | 8.0 s | 2.1 s | |
+
+`p_ball_20b` and `30b_2d` now end at the best known point (2.437 and 0.2916, before 60.8 and 56.4) with the bound still at 0.
+`p_ball_40b_5p_3d_h` is unchanged: its root alone takes the budget.

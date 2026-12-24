@@ -392,7 +392,7 @@ pub fn solve_convex_node_py<'py>(
     term_coeff, term_func, term_arg_const, term_arg_ptr, term_arg_cols, term_arg_coeffs,
     term_scale_const=None, term_scale_ptr=None, term_scale_cols=None, term_scale_coeffs=None,
     max_nodes=100_000, gap_tol=1e-4, int_tol=1e-5, oa_tol=1e-6,
-    max_oa_rounds=60, max_sep_rounds=12, fbbt_rounds=20, dominated_cols=true,
+    max_oa_rounds=60, max_sep_rounds=12, fbbt_rounds=20, dominated_cols=true, inherit=true,
     initial_incumbent=None, time_limit_s=None,
 ))]
 pub fn solve_convex_tree_py<'py>(
@@ -436,6 +436,7 @@ pub fn solve_convex_tree_py<'py>(
     max_sep_rounds: usize,
     fbbt_rounds: usize,
     dominated_cols: bool,
+    inherit: bool,
     initial_incumbent: Option<f64>,
     time_limit_s: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -481,6 +482,7 @@ pub fn solve_convex_tree_py<'py>(
         max_sep_rounds,
         fbbt_rounds,
         dominated_cols,
+        inherit,
         deadline: time_limit_s.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0))),
         initial_incumbent,
     };
@@ -514,6 +516,7 @@ pub fn solve_convex_tree_py<'py>(
     out.set_item("node_count", res.node_count)?;
     out.set_item("first_incumbent_node", res.first_incumbent_node)?;
     out.set_item("first_incumbent_secs", res.first_incumbent_secs)?;
+    out.set_item("lp_solves", res.lp_solves)?;
     Ok(out)
 }
 
@@ -619,6 +622,7 @@ pub fn convex_warmlp_probe_py<'py>(
         max_sep_rounds: 0,
         fbbt_rounds,
         dominated_cols: true,
+        inherit: true,
         deadline: None,
         initial_incumbent,
     };

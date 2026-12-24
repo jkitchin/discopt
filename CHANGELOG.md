@@ -85,6 +85,11 @@ The release procedure that produces these entries is documented in
   refuses a problem with more equality rows than columns. A refused solve is repeated with each
   equality as a slab of half-width 5e-7, with room for 1,000 iterations. `pooling_foulds3stp`,
   `pooling_foulds4stp` and `pooling_foulds5stp` now certify in under 10 s. `DISCOPT_NLP_DOF_SLAB=0` turns it off.
+- **The convex kernel reuses its parent node's work (#2894).** It rebuilt every node's relaxation from
+  nothing, about 200 LPs a node on `p_ball_10b_5p_2d_h`. Children now start from the parent's binding
+  rows and basis. That model, `p_ball_15b_5p_2d_h`, `rsyn0830m04hfsg` and `rsyn0840m04hfsg` now certify
+  within 60 s, and most others the kernel solves take a half to a sixth of the time.
+  `DISCOPT_CONVEX_KERNEL_INHERIT=0` restores the old node loop.
 - **Node LPs no longer carry negligible coefficients (#2894).** A relaxation over a very narrow box
   could put coefficients as small as 1e-31 into the spatial kernel's node LPs, and the simplex broke
   down on them. They now move to the right-hand side, which cannot cut off a feasible point. Node LP
