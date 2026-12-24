@@ -16,7 +16,7 @@ The release procedure that produces these entries is documented in
   feasible point is known, only points at least as good matter, and that set is often bounded
   when the variables are not. The kernel now runs on a box around it. On 97 such models at
   30 s it proves 24 optimal instead of 19, with none lost. A model the kernel cannot finish gives up
-  part of its time (`tricp`: 10 s before, 16 to 28 s now). `DISCOPT_KERNEL_SUBLEVEL_BOX=0` turns
+  some time (`tricp`: 10 s before, 16 to 28 s now). `DISCOPT_KERNEL_SUBLEVEL_BOX=0` turns
   it off.
 - **A PR that changes only `python/discopt` is now tested in the browser (#2889).** The new
   `Browser Python` workflow puts the PR's Python into the committed browser wheel and solves

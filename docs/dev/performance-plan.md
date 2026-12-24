@@ -29574,6 +29574,12 @@ fired on `tricp_2483` alone.
   run now ends if the bound is still the root's after a third of its time
   (`SpatialTreeConfig::stall_time`; not under `deterministic=True`). It then certifies at 20 s in
   18.5 to 19.1 s. At 15 s neither arm certifies.
+- *Costs that grew with the limit.* The panel limit of 30 s hid them. A third of the run is minutes
+  at the default 3600 s, and `tricp_2483` took 40 s at a 120 s limit against 13 s OFF; the stall test
+  now comes after 5 s at the latest, and it takes 31 s at 120 s (`tricp`: 31 s at 600 s). The box computation stops
+  at 3 s and 12 slab LPs per model form; the boxes the slab rule closed took at most 3. Under
+  `deterministic=True` nothing bounded the seed search (70 s on `heatexch_gen2`, which then
+  declined), so the route there uses only points the solve already holds.
 - *Rejected:* giving the kernel the whole remaining budget. On 23 models at 30 s, 1 run each
   (before the bound was carried over), it lost the `tricp` certificate, ended worse points on
   `ex8_6_1` (-0.12 against -28.4) and `heatexch_spec2` (1,082,309 against 634,978), and certified
@@ -29581,6 +29587,15 @@ fired on `tricp_2483` alone.
 - *Falsified:* that starting the Python tree's local solves from the kernel's point caused the
   tricp loss. Three repeats at 20 and 30 s with and without it showed no difference; the change
   made for it was removed.
+
+**At 120 s.** The 20 models of the panel whose kernel run did not finish, plus `tricp_2483`, OFF vs ON, 1 run each, with the 5 s
+stall cap and before the other caps: 42 rows, 0 wrong, 0 bounds past the reference, the same two
+certified in both arms (`tricp`, `tricp_2483`). ON bounds: `water4` 587 against 229 (optimum 907), `watersym1` 718 against
+279 (914), `multiplants_mtg5` 8,402 against 515,544 (maximize, 5,925).
+
+**Rerun after the caps.** ON only, 30 s. The full 97 with the stall cap: 0 wrong, 0 bounds past the
+reference, 23 certified; the one missing is `chenery`, which ran beside a test run. With all the caps, the
+19 models they can touch or that gained: 0 lost, `chenery` in 15 s.
 
 **Remaining cost.** `tricp` takes 16 to 18 s instead of 10 to 11 s, and `tricp_2483` took 18 and
 28 s of its 30 s. A limit tighter than those tested can still lose it.
