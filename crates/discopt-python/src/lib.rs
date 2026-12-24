@@ -27,6 +27,7 @@ mod relax_bindings;
 mod routing_bindings;
 mod sat_bindings;
 mod spatial_bindings;
+mod spatial_build_bindings;
 mod tape_plan_bindings;
 
 /// Returns the discopt version.
@@ -144,6 +145,10 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(spatial_bindings::propagate_spec_py, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        spatial_build_bindings::build_spatial_spec_py,
+        m
+    )?)?;
     m.add_class::<spatial_bindings::PySpatialNodeLp>()?;
     m.add_function(wrap_pyfunction!(
         spatial_bindings::solve_spatial_node_py,

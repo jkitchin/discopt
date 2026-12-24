@@ -12,6 +12,13 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **`nl_spatial`, a global solver for nonconvex `.nl` models with no Python (#2610).** A Rust
+  program in `discopt-core` that covers models made of products and positive integer powers,
+  checks every point it reports against the model itself, and refuses anything else with a named
+  reason. On the 417 MINLPLib models it covers it proves 203 optimal in 10 s (`Model.solve()`:
+  208), none wrong. It has no local solver yet, so it often ends with a bound and no point.
+  `Model.solve()` is unchanged. Run it with
+  `cargo run --release -p discopt-core --bin nl_spatial -- model.nl`.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
   feasible point is known, only points at least as good matter, and that set is often bounded
   when the variables are not. The kernel now runs on a box around it. On 97 such models at

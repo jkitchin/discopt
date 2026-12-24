@@ -1,0 +1,66 @@
+//! `nl_spatial`, the Python-free global solver for `.nl` files (#2610), end to end.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn corpus(name: &str) -> PathBuf {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../python/tests/data/minlplib_nl"
+    );
+    PathBuf::from(dir).join(name)
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nl_spatial"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn field(out: &Output, key: &str) -> Option<String> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ').map(str::to_owned))
+}
+
+#[test]
+fn certifies_a_known_optimum() {
+    let path = corpus("nvs13.nl");
+    let out = run(&[path.to_str().unwrap(), "--print-x"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(field(&out, "status").as_deref(), Some("optimal"));
+    let number = |k| field(&out, k).unwrap().parse::<f64>().unwrap();
+    assert!((number("objective") + 585.2).abs() < 1e-6);
+    assert!(number("bound") <= number("objective"));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.lines().filter(|l| l.starts_with("x ")).count(), 5);
+}
+
+#[test]
+fn refuses_what_it_does_not_cover() {
+    // An SOS set lives in a suffix, outside the rows: solving the rows alone would
+    // certify a different problem.
+    let text = std::fs::read_to_string(corpus("nvs13.nl")).unwrap();
+    let path = std::env::temp_dir().join(format!("nl_spatial_sos_{}.nl", std::process::id()));
+    std::fs::write(
+        &path,
+        format!("{}\nS0 2 sosno\n0 1\n1 1\n", text.trim_end()),
+    )
+    .unwrap();
+    let out = run(&[path.to_str().unwrap()]);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(field(&out, "status").as_deref(), Some("refused"));
+    assert!(field(&out, "reason").unwrap().starts_with("sos:"));
+}
+
+#[test]
+fn bad_input_is_an_error() {
+    assert_eq!(run(&[]).status.code(), Some(2));
+    let path = corpus("nvs13.nl");
+    let path = path.to_str().unwrap();
+    assert_eq!(run(&[path, "--time-limit", "-1"]).status.code(), Some(2));
+    assert_eq!(run(&[path, "--no-such-flag"]).status.code(), Some(2));
+    assert_eq!(run(&["/no/such/file.nl"]).status.code(), Some(1));
+}

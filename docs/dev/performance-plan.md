@@ -31201,3 +31201,62 @@ KKT point, so nothing is tested. `dtoc5` (99,999 columns) passes the row test at
 uses the 60 s before the route is reached. `arki0018` needs one more curvature rule, `x log(a + b x)`.
 
 **Verdict.** Default OFF for now. The panel meets both bars of `CLAUDE.md` section 5 on the models the route can change; turning it on is the owner's call, given the `powerflow0039r` cost.
+## 228. #2610: the spatial kernel's input built in Rust, products and integer powers (2026-12-24)
+
+**Goal.** A Rust crate that solves a nonconvex MINLP with no Python. The search was already Rust; its
+input was not. Only `_relax/spatial_producer.py` could turn a model into a `SpatialKernelSpec`.
+
+**Entry measurement** (1,546 MINLPLib `.nl` files, main `117479e`). 762 reach the kernel. For 690 of
+them the declared model with a Rust FBBT box is enough: no Python rewrite and no Python presolve is
+needed. What those 690 need, cumulatively: products 255, integer powers 417, square roots and other powers
+504, `exp`/`log` 612, the rest 690. So products and integer powers come first.
+
+**What was built.**
+
+- `bnb/spatial_build.rs`: model and box to kernel input. Anything outside the two families is refused
+  with a named reason.
+- `bnb/point_check.rs`: is a point feasible for the declared model? The rule is `verify_point`'s, less
+  its allowance for floating-point cancellation, so it is never looser. The search adopts a point only
+  through it. The entry measurement showed why it is needed: with no such check, the kernel called
+  15 models optimal at a point that fails the model's constraints.
+- `bnb/spatial_solve.rs` and the `nl_spatial` binary: FBBT, build, search, check. `.nl` in,
+  certificate out.
+
+`Model.solve()` does not use any of it; Python keeps its own builder. The Rust one is held to it by
+`python/tests/test_2610_rust_spatial_build.py`.
+
+**Is the input right?** Two independent checks.
+
+- *Against the Python builder, on the same box.* The 417 models are equal in every array, to the last bit
+  (6.3 s of Rust against 206 s of Python in total; the comparison was itself tested, 67 of 67 one-ulp changes
+  were seen). Rust also accepts 355 models the entry measurement had left out, because
+  `Model.solve()` sends them elsewhere (125 to the convex route, 193 to other engines, 11 to the
+  Python tree or an error; the last 26 do reach the kernel). There 329 are equal, 4 are refused by
+  Python only (`camshape*`), and 22 differ harmlessly: 14 `slay*` get an objective floor Python does
+  not derive, and 8 have the same square written as a different term type.
+- *Against the model, without the Python builder.* All 772 at 2 random points: the lifted cost and
+  rows equal the declared ones to 1.4e-14 relative (4.5 million comparisons), every lifted value lies in its
+  column's box, and no objective floor is above the objective.
+
+**Does it solve?** One thread per model, 4 at a time.
+
+| | models | limit | certified | with a feasible point | wrong |
+|---|---|---|---|---|---|
+| `nl_spatial`, covered set | 417 | 10 s | 203 | 206 | 0 of 201 |
+| `Model.solve()`, covered set | 417 | 10 s | 208 | 370 | |
+| `nl_spatial`, the other accepted models | 355 | 5 s | 108 | 120 | 0 |
+
+"Wrong" compares with `minlplib.solu`. No bound crosses its reference value (725 checked), and all 326 points pass
+Python's `verify_point`. The `Model.solve()` row was run earlier the same day, not interleaved, and the `nl_spatial` rows shared the
+machine with builds, so read the certified counts as close, not ranked. On the models both certify, the
+median time is 0.01 s against 1.2 s; the Python time excludes the interpreter's start and
+imports. The two do not do the same work: `Model.solve()` also classifies, reformulates and runs local solves.
+
+**What is missing.** Feasible points: 206 against 370. `nl_spatial` has no local NLP solver, so its
+points come only from node LPs that happen to satisfy the model. Linking POUNCE from Rust is the next step and
+the largest gain in sight. Then the remaining families (powers and roots, `exp`/`log`, division), which
+would take the covered set from 417 to 690.
+
+Refusals over the 1,129 models outside the 417, by first reason met: function 269, division 244, open
+factor 89, exponent 69, a product of four or more variables 49, open objective 30, complementarity 5,
+positive triple product 3, empty box 1; 14 timed out in the 15 s comparison harness and one file does not parse.

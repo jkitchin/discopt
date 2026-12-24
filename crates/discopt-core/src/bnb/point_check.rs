@@ -1,0 +1,472 @@
+//! Is a point feasible for the model as declared, and what is it worth there (#2610)?
+//!
+//! The spatial kernel works on a lifted relaxation, and its acceptance test lets
+//! every lifted term miss by a tolerance; those misses compose. A caller with no
+//! Python therefore needs its own judge of the kernel's points: [`PointCheck`]
+//! evaluates the model's own expressions, not the lift.
+//!
+//! The test follows `discopt.validation.feasibility.verify_point` and is never
+//! looser. Integer columns must be within `1e-5` of an integer and are **rounded
+//! before the rows are judged** (a binary at `1e-6` must not buy slack on a big-M
+//! row). A row may be violated by at most
+//!
+//! ```text
+//! min( 1e-6 * max(1, |rhs|, max_j |J_ij x_j|),              the row's scale
+//!      1e-4 * g + min(1e-12, 1e-4 * max_j |J_ij|) )         the distance to repair it
+//! ```
+//!
+//! where `g` is the violation a move of at most `1e-4` per variable, inside the
+//! declared bounds and with integers fixed, can remove per unit moved. The second
+//! line rejects a point whose small residual sits on a nearly flat row and is
+//! really far from feasible (#1254). Python additionally forgives floating-point
+//! cancellation after re-judging the row in exact arithmetic; that is not done
+//! here, so such a point is rejected.
+
+use crate::bnb::spatial_build::var_leaf;
+use crate::expr::{BinOp, ConstraintSense, ExprId, ExprNode, ModelRepr, UnOp, VarType};
+
+/// Absolute residual tolerance on a unit-scale row.
+const ABS_TOL: f64 = 1e-6;
+/// Integrality tolerance.
+const INT_TOL: f64 = 1e-5;
+/// Relative slack on a continuous variable's bound.
+const BOUND_REL_TOL: f64 = 1e-4;
+/// How far, per variable, a point may sit from satisfying a row.
+const DISTANCE_TOL: f64 = 1e-4;
+/// Residual that arithmetic on a unit-scale row cannot resolve.
+const ROW_FLOOR: f64 = 1e-12;
+
+/// A point that passed, with its integers rounded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedPoint {
+    /// The point, one value per scalar variable.
+    pub x: Vec<f64>,
+    /// The model's own objective at `x`.
+    pub objective: f64,
+}
+
+/// Judges points of one model. Holds the scratch space, so checking many points
+/// allocates only the answers.
+pub struct PointCheck<'m> {
+    model: &'m ModelRepr,
+    lb: Vec<f64>,
+    ub: Vec<f64>,
+    is_int: Vec<bool>,
+    /// Arena ids each root reads, ascending: the arena stores operands before
+    /// their operators, so this is an evaluation order. Entry 0 is the objective.
+    order: Vec<Vec<usize>>,
+    /// The column a node reads, for the nodes that are a scalar variable.
+    column: Vec<Option<usize>>,
+    val: Vec<f64>,
+    adj: Vec<f64>,
+    grad: Vec<f64>,
+}
+
+/// The operands of a node that is not a scalar variable, or what cannot be
+/// evaluated.
+fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
+    match node {
+        ExprNode::Constant(_) => Ok(vec![]),
+        ExprNode::ConstantArray(v, _) | ExprNode::Parameter { value: v, .. } if v.len() == 1 => {
+            Ok(vec![])
+        }
+        ExprNode::BinaryOp { left, right, .. } => Ok(vec![*left, *right]),
+        ExprNode::UnaryOp { operand, .. } => Ok(vec![*operand]),
+        ExprNode::SumOver { terms } => Ok(terms.clone()),
+        ExprNode::FunctionCall { func, .. } => Err(format!("the function {func:?}")),
+        _ => Err("an array-valued expression".into()),
+    }
+}
+
+impl<'m> PointCheck<'m> {
+    /// Prepare to check points of `model`. `Err` names an expression this check
+    /// cannot evaluate; it never skips one.
+    pub fn new(model: &'m ModelRepr) -> Result<Self, String> {
+        let n = model.n_vars;
+        let (mut lb, mut ub, mut is_int) = (vec![0.0; n], vec![0.0; n], vec![false; n]);
+        for v in &model.variables {
+            for k in 0..v.size {
+                let j = v.offset + k;
+                (lb[j], ub[j]) = declared_bounds(v, k);
+                is_int[j] = v.var_type != VarType::Continuous;
+            }
+        }
+        let n_nodes = model.arena.len();
+        // The last root that visited each node, so one pass needs no clearing.
+        let mut seen = vec![usize::MAX; n_nodes];
+        let mut column = vec![None; n_nodes];
+        let mut order = Vec::with_capacity(model.constraints.len() + 1);
+        let roots =
+            std::iter::once(model.objective).chain(model.constraints.iter().map(|c| c.body));
+        for (r, root) in roots.enumerate() {
+            let mut ids = Vec::new();
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                if std::mem::replace(&mut seen[id.0], r) == r {
+                    continue;
+                }
+                ids.push(id.0);
+                let node = model.arena.get(id);
+                column[id.0] = var_leaf(model, node);
+                if column[id.0].is_some() {
+                    continue;
+                }
+                for ch in operands(node)? {
+                    if ch.0 >= id.0 {
+                        return Err("an expression that precedes its operands".into());
+                    }
+                    stack.push(ch);
+                }
+            }
+            ids.sort_unstable();
+            order.push(ids);
+        }
+        Ok(PointCheck {
+            model,
+            lb,
+            ub,
+            is_int,
+            order,
+            column,
+            val: vec![0.0; n_nodes],
+            adj: vec![0.0; n_nodes],
+            grad: vec![0.0; n],
+        })
+    }
+
+    /// Value of root `r` at `x`.
+    fn value(&mut self, r: usize, x: &[f64]) -> f64 {
+        let val = &mut self.val;
+        for &k in &self.order[r] {
+            if let Some(j) = self.column[k] {
+                val[k] = x[j];
+                continue;
+            }
+            val[k] = match self.model.arena.get(ExprId(k)) {
+                ExprNode::Constant(v) => *v,
+                ExprNode::ConstantArray(v, _) | ExprNode::Parameter { value: v, .. } => v[0],
+                ExprNode::BinaryOp { op, left, right } => {
+                    let (a, b) = (val[left.0], val[right.0]);
+                    match op {
+                        BinOp::Add => a + b,
+                        BinOp::Sub => a - b,
+                        BinOp::Mul => a * b,
+                        BinOp::Div => a / b,
+                        BinOp::Pow => a.powf(b),
+                    }
+                }
+                ExprNode::UnaryOp { op, operand } => match op {
+                    UnOp::Neg => -val[operand.0],
+                    UnOp::Abs => val[operand.0].abs(),
+                },
+                ExprNode::SumOver { terms } => terms.iter().map(|t| val[t.0]).sum(),
+                _ => unreachable!("rejected by `operands`"),
+            };
+        }
+        self.order[r].last().map_or(0.0, |&k| val[k])
+    }
+
+    /// Reverse sweep of root `r` after [`Self::value`]: returns the columns it
+    /// reads, with the partials left in `self.grad`.
+    fn gradient(&mut self, r: usize) -> Vec<usize> {
+        let (val, adj, grad) = (&self.val, &mut self.adj, &mut self.grad);
+        let order = &self.order[r];
+        for &k in order {
+            adj[k] = 0.0;
+        }
+        if let Some(&k) = order.last() {
+            adj[k] = 1.0;
+        }
+        // A variable may own several nodes, so its entry is zeroed before the sweep.
+        let mut cols: Vec<usize> = order.iter().filter_map(|&k| self.column[k]).collect();
+        cols.sort_unstable();
+        cols.dedup();
+        for &j in &cols {
+            grad[j] = 0.0;
+        }
+        for &k in order.iter().rev() {
+            let w = adj[k];
+            if let Some(j) = self.column[k] {
+                grad[j] += w;
+                continue;
+            }
+            match self.model.arena.get(ExprId(k)) {
+                ExprNode::BinaryOp { op, left, right } => {
+                    let (a, b) = (val[left.0], val[right.0]);
+                    let (da, db) = match op {
+                        BinOp::Add => (1.0, 1.0),
+                        BinOp::Sub => (1.0, -1.0),
+                        BinOp::Mul => (b, a),
+                        BinOp::Div => (1.0 / b, -a / (b * b)),
+                        BinOp::Pow => (
+                            if b == 0.0 { 0.0 } else { b * a.powf(b - 1.0) },
+                            // Zero for a constant exponent; its adjoint is unread.
+                            if a > 0.0 { a.powf(b) * a.ln() } else { 0.0 },
+                        ),
+                    };
+                    adj[left.0] += w * da;
+                    adj[right.0] += w * db;
+                }
+                ExprNode::UnaryOp { op, operand } => {
+                    adj[operand.0] += match op {
+                        UnOp::Neg => -w,
+                        UnOp::Abs => w * val[operand.0].signum(),
+                    }
+                }
+                ExprNode::SumOver { terms } => {
+                    for t in terms {
+                        adj[t.0] += w;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cols
+    }
+
+    /// Largest violation row `r` may carry at `x`, given that its body must move in
+    /// direction `-dir`.
+    fn allowance(&mut self, r: usize, x: &[f64], rhs: f64, dir: f64) -> f64 {
+        let anchor = ABS_TOL * rhs.abs().max(1.0);
+        let cols = self.gradient(r);
+        let (mut scale, mut plain, mut room_sum) = (0.0f64, 0.0f64, 0.0f64);
+        for j in cols {
+            let g = self.grad[j];
+            if !g.is_finite() {
+                return 0.0;
+            }
+            plain = plain.max(g.abs());
+            scale = scale.max((g * x[j]).abs());
+            if g != 0.0 && !self.is_int[j] {
+                let room = if g * dir > 0.0 {
+                    x[j] - self.lb[j]
+                } else {
+                    self.ub[j] - x[j]
+                };
+                room_sum += g.abs() * (room.max(0.0) / DISTANCE_TOL).min(1.0);
+            }
+        }
+        let floor = if plain > 0.0 {
+            ROW_FLOOR.min(DISTANCE_TOL * plain)
+        } else {
+            ROW_FLOOR
+        };
+        anchor
+            .max(ABS_TOL * scale)
+            .min(DISTANCE_TOL * room_sum.min(plain) + floor)
+    }
+
+    /// Judge `x` (at least one value per scalar variable; the rest is ignored).
+    /// `Err` says what fails.
+    pub fn check(&mut self, x: &[f64]) -> Result<CheckedPoint, String> {
+        let n = self.model.n_vars;
+        if x.len() < n {
+            return Err(format!("the point has {} of {n} values", x.len()));
+        }
+        let mut x = x[..n].to_vec();
+        for (j, v) in x.iter_mut().enumerate() {
+            let (l, u) = (self.lb[j], self.ub[j]);
+            if !v.is_finite() {
+                return Err(format!("variable {j} is not finite"));
+            }
+            if self.is_int[j] {
+                if (*v - v.round()).abs() > INT_TOL {
+                    return Err(format!("variable {j} is not integral"));
+                }
+                *v = v.round();
+                if *v < (l - INT_TOL).ceil() || *v > (u + INT_TOL).floor() {
+                    return Err(format!("variable {j} is out of bounds"));
+                }
+            } else if *v < l - (ABS_TOL + BOUND_REL_TOL * l.abs())
+                || *v > u + (ABS_TOL + BOUND_REL_TOL * u.abs())
+            {
+                return Err(format!("variable {j} is out of bounds"));
+            }
+        }
+        for i in 0..self.model.constraints.len() {
+            let (sense, rhs) = {
+                let c = &self.model.constraints[i];
+                (c.sense, c.rhs)
+            };
+            let residual = self.value(i + 1, &x) - rhs;
+            if !residual.is_finite() {
+                return Err(format!("constraint {i} has no finite value"));
+            }
+            let violation = match sense {
+                ConstraintSense::Le => residual,
+                ConstraintSense::Ge => -residual,
+                ConstraintSense::Eq => residual.abs(),
+            };
+            if violation > 0.0 {
+                let allowed = self.allowance(i + 1, &x, rhs, residual.signum());
+                if violation > allowed {
+                    return Err(format!(
+                        "constraint {i} is violated by {violation:.3e} (allowed {allowed:.3e})"
+                    ));
+                }
+            }
+        }
+        let objective = self.value(0, &x);
+        if !objective.is_finite() {
+            return Err("the objective has no finite value".into());
+        }
+        Ok(CheckedPoint { x, objective })
+    }
+}
+
+/// Bounds of element `k` of a variable; a binary is held to `[0, 1]`.
+pub(crate) fn declared_bounds(v: &crate::expr::VarInfo, k: usize) -> (f64, f64) {
+    let (l, u) = (v.lb[k], v.ub[k]);
+    if v.var_type == VarType::Binary {
+        (l.max(0.0), u.min(1.0))
+    } else {
+        (l, u)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::{ConstraintRepr, ExprArena, ObjectiveSense, VarInfo};
+
+    /// `min x*y  s.t.  body(x, y) <sense> rhs` with `x` continuous, `y` as given.
+    fn model(
+        y_type: VarType,
+        bounds: [(f64, f64); 2],
+        sense: ConstraintSense,
+        rhs: f64,
+        body: impl Fn(&mut ExprArena, ExprId, ExprId) -> ExprId,
+    ) -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let var = |arena: &mut ExprArena, i: usize| {
+            arena.add(ExprNode::Variable {
+                name: format!("v{i}"),
+                index: i,
+                size: 1,
+                shape: vec![],
+            })
+        };
+        let (x, y) = (var(&mut arena, 0), var(&mut arena, 1));
+        let objective = bin(&mut arena, BinOp::Mul, x, y);
+        let body = body(&mut arena, x, y);
+        let info = |i: usize, t: VarType| VarInfo {
+            name: format!("v{i}"),
+            var_type: t,
+            offset: i,
+            size: 1,
+            shape: vec![],
+            lb: vec![bounds[i].0],
+            ub: vec![bounds[i].1],
+        };
+        ModelRepr {
+            arena,
+            objective,
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense,
+                rhs,
+                name: None,
+            }],
+            variables: vec![info(0, VarType::Continuous), info(1, y_type)],
+            n_vars: 2,
+        }
+    }
+
+    fn bin(a: &mut ExprArena, op: BinOp, left: ExprId, right: ExprId) -> ExprId {
+        a.add(ExprNode::BinaryOp { op, left, right })
+    }
+
+    #[test]
+    fn integers_are_rounded_before_the_rows_are_judged() {
+        // x - 1000 z <= 0 with z = 1e-6: the fraction would buy 1e-3 of slack.
+        let m = model(
+            VarType::Binary,
+            [(0.0, 10.0), (0.0, 1.0)],
+            ConstraintSense::Le,
+            0.0,
+            |a, x, y| {
+                let k = a.add(ExprNode::Constant(1000.0));
+                let ky = bin(a, BinOp::Mul, k, y);
+                bin(a, BinOp::Sub, x, ky)
+            },
+        );
+        let mut c = PointCheck::new(&m).unwrap();
+        assert!(c.check(&[9e-4, 1e-6]).unwrap_err().contains("constraint 0"));
+        assert!(c.check(&[0.5, 0.5]).unwrap_err().contains("integral"));
+        assert!(c.check(&[0.5, 2.0]).unwrap_err().contains("bounds"));
+        let ok = c.check(&[3.0, 1.0 - 1e-6]).unwrap();
+        assert_eq!(ok.x, vec![3.0, 1.0]);
+        assert_eq!(ok.objective, 3.0);
+    }
+
+    #[test]
+    fn a_flat_row_does_not_vouch_for_a_distant_point() {
+        // 1e-7 * x >= 1e-7 needs x = 1; at x = 0 the residual is only 1e-7.
+        let m = model(
+            VarType::Continuous,
+            [(0.0, 10.0), (0.0, 1.0)],
+            ConstraintSense::Ge,
+            1e-7,
+            |a, x, _| {
+                let k = a.add(ExprNode::Constant(1e-7));
+                bin(a, BinOp::Mul, k, x)
+            },
+        );
+        let mut c = PointCheck::new(&m).unwrap();
+        assert!(c.check(&[0.0, 0.0]).is_err());
+        assert!(c.check(&[1.0, 0.0]).is_ok());
+    }
+
+    #[test]
+    fn the_gradient_is_right_for_every_operator() {
+        // (x*y - 3)^3 / 2 + x - (-y)
+        let m = model(
+            VarType::Continuous,
+            [(-5.0, 5.0), (-5.0, 5.0)],
+            ConstraintSense::Le,
+            0.0,
+            |a, x, y| {
+                let three = a.add(ExprNode::Constant(3.0));
+                let two = a.add(ExprNode::Constant(2.0));
+                let xy = bin(a, BinOp::Mul, x, y);
+                let d = bin(a, BinOp::Sub, xy, three);
+                let p = bin(a, BinOp::Pow, d, three);
+                let h = bin(a, BinOp::Div, p, two);
+                let n = a.add(ExprNode::UnaryOp {
+                    op: UnOp::Neg,
+                    operand: y,
+                });
+                let s = a.add(ExprNode::SumOver { terms: vec![h, x] });
+                bin(a, BinOp::Sub, s, n)
+            },
+        );
+        let mut c = PointCheck::new(&m).unwrap();
+        let (x, y) = (1.25, -0.75);
+        let v = c.value(1, &[x, y]);
+        let d: f64 = x * y - 3.0;
+        assert!((v - (d.powi(3) / 2.0 + x + y)).abs() < 1e-12);
+        let mut cols = c.gradient(1);
+        cols.sort_unstable();
+        assert_eq!(cols, vec![0, 1]);
+        assert!((c.grad[0] - (1.5 * d * d * y + 1.0)).abs() < 1e-12);
+        assert!((c.grad[1] - (1.5 * d * d * x + 1.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn an_unknown_function_is_refused_not_skipped() {
+        let m = model(
+            VarType::Continuous,
+            [(0.0, 1.0), (0.0, 1.0)],
+            ConstraintSense::Le,
+            0.0,
+            |a, x, _| {
+                a.add(ExprNode::FunctionCall {
+                    func: crate::expr::MathFunc::Exp,
+                    args: vec![x],
+                })
+            },
+        );
+        assert!(PointCheck::new(&m).err().unwrap().contains("Exp"));
+    }
+}
