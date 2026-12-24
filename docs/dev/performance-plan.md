@@ -29606,8 +29606,19 @@ before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was
 
 ## 228. Four causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
 
-Entry experiments of the issue's W2 to W5 on x86-64 (4 cores), MINLPLib unless stated. W1 waits for the
-sublevel box of #2891. Built: W3, W4, W5. Not built: W2, which met its kill criterion.
+Entry experiments of the issue's W1 to W5 on x86-64 (4 cores), MINLPLib unless stated. Built: W3, W4, W5. Not built:
+W2, which met its kill criterion, and W1, which section 227 left with nothing it can close.
+
+**W1, half-open columns in the native kernel: 4 of the 7 are done by section 227, the rest NOT BUILT.** Re-measured
+after #2891 at 30 s: `ex7_3_4`, `ex8_1_5`, `ex8_1_6` and `hybriddynamic_varcc` certify in 0.4 to 10 s. The other three:
+- `mhw4d` and `wallfix` need only a finite box: with every column clamped to +-1000 the kernel certifies them in 141 nodes and
+  1 node, 1.6 s each (SCIP: 3,227 and 5 nodes). The box is what cannot be proved. A prototype covered each tail
+  `|x_j| >= C` (C = 1e3, 1e5) by branching on every column with cutoff FBBT, up to 400 pieces: no
+  tail of either model was refuted. The pieces left are corners at infinity (`|x|` from 1e16 to past 1e100), where interval
+  arithmetic cannot compare the growth of `x^2` with that of `x^3`. Branching on open columns inside the kernel would end in the
+  same pieces, with a bound of `-inf`. What would work is a growth argument for the tail, or an
+  "infinity" of 1e20 beyond which points do not count, which is not a proof.
+- `ex7_3_5` is not a box problem: clamped to +-1000 its bound is still 0 after 22,143 nodes (SCIP proves 1.206 in 3,627).
 
 **W2, moment (PSD) cuts in the native kernel: FALSIFIED as a general separator.** The
 `_relax/psd_cuts.py` separator was run to convergence (at most 5 s) on the root McCormick LP after FBBT, for a
