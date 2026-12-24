@@ -580,6 +580,24 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
     ),
     (
         "solvers/oa.py",
+        "share = _MASTER_PRIMAL_FALLBACK_SHARE * max(1.0 - elapsed / float(time_limit), 0.0)",
+        1,
+        # #2881: the #2432 phase as the #2470 phase's fallback, its share of what is
+        # left against the in-house tree's. A division of the role-1 budget between two
+        # engines on one master, like the two phases above: it runs only while there is
+        # no incumbent and stops at the first one, and its private rows never reach the
+        # tree, so a larger grant does not slow the tree's nodes. Off under
+        # ``deterministic``.
+        "split",
+    ),
+    (
+        "solvers/oa.py",
+        "deadline=time.perf_counter() + share * float(time_limit),",
+        1,
+        "split",  # #2881: the same share, turned into the phase's deadline
+    ),
+    (
+        "solvers/oa.py",
         "deadline=min(",
         1,
         # #2432: the same phase's stop, ``min(wall, now + 0.4 * time_limit)``: the
