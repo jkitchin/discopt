@@ -202,6 +202,9 @@ jobs:
       - run: cargo test -p discopt-core --no-default-features
       - run: cargo clippy -p discopt-core -- -D warnings
       - run: cargo clippy -p discopt-core --no-default-features -- -D warnings
+      # Not a default workspace member: it links POUNCE and nothing in the wheel uses it.
+      - run: cargo test -p discopt-solver
+      - run: cargo clippy -p discopt-solver -- -D warnings
       # Determinism guard: the parallel and serial batch loops must explore a
       # bit-identical B&B tree. Run the knapsack bench under both feature sets
       # and diff everything except the mode banner and the wall-clock line

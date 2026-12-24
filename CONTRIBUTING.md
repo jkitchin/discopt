@@ -194,6 +194,8 @@ version bump, tagging, and PyPI publication. Tagging `vX.Y.Z` triggers
 ## Project Structure
 
 - `crates/discopt-core/` -- Rust solver engine (expression IR, B&B tree, presolve)
+- `crates/discopt-solver/` -- the Python-free global solver (`nl_spatial`): discopt-core plus
+  POUNCE. Needs Rust 1.88+; `cargo build` at the root and the wheel leave it out
 - `crates/discopt-python/` -- PyO3 bindings
 - `python/discopt/` -- Python package (modeling API, numpy relaxation layer, solver orchestrator)
 - `python/tests/` -- Python test suite

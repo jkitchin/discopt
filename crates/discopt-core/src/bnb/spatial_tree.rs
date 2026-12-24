@@ -300,6 +300,12 @@ pub enum TreeStatus {
 /// the certificate the kernel had stopped on. The gap itself is offset-invariant.
 #[inline]
 fn gap_closed(bound: f64, inc: f64, config: &SpatialTreeConfig) -> bool {
+    // An unknown bound closes nothing. With `gap_tol = inf` every test below reads
+    // `inf <= inf` on it, and a root holding an initial incumbent came back
+    // `Optimal` after 0 nodes (#2610).
+    if bound == f64::NEG_INFINITY {
+        return false;
+    }
     let absolute_closed = bound >= inc - config.gap_tol; // false on NaN
     if !absolute_closed {
         return false;
@@ -366,6 +372,10 @@ pub struct SpatialTreeConfig {
     /// improved. Soundness requires the value to genuinely be attained by a
     /// feasible point.
     pub initial_incumbent: Option<f64>,
+    /// Also call the [`PrimalHook`] at nodes 1, 2, 4, 8, ... when the LP point is
+    /// fractional on an integer column. For a hook that repairs the integers rather
+    /// than rounding them (`spatial_solve`); a rounding hook fails there (#1990).
+    pub hook_fractional_points: bool,
     /// Extra wall-clock time this search may take when [`Self::deadline`] expires —
     /// but ONLY if it already holds an incumbent (#917).
     ///
@@ -721,6 +731,7 @@ impl Default for SpatialTreeConfig {
             run_propagation: true,
             propagation_rounds: 15,
             initial_incumbent: None,
+            hook_fractional_points: false,
             incumbent_time_extension: None,
             bound_time_extension: None,
             stall_time: None,
@@ -2628,21 +2639,23 @@ fn solve_tree(
             if node_count.is_power_of_two() {
                 hook_armed = true;
             }
+            let due = node_count.is_power_of_two();
             let scheduled = if hook_has_int && hook_integral_points_enabled() {
-                hook_armed
-                    && (0..spec.n_orig).all(|j| {
-                        !spec.integrality[j] || (x[j] - x[j].round()).abs() <= config.int_tol
-                    })
-                    && hook_tried.insert(
-                        (0..spec.n_orig)
-                            .filter(|&j| spec.integrality[j])
-                            .map(|j| x[j].round() as i64)
-                            .collect::<Vec<i64>>(),
-                    )
+                (due && config.hook_fractional_points)
+                    || hook_armed
+                        && (0..spec.n_orig).all(|j| {
+                            !spec.integrality[j] || (x[j] - x[j].round()).abs() <= config.int_tol
+                        })
+                        && hook_tried.insert(
+                            (0..spec.n_orig)
+                                .filter(|&j| spec.integrality[j])
+                                .map(|j| x[j].round() as i64)
+                                .collect::<Vec<i64>>(),
+                        )
             } else {
                 node_count.is_power_of_two()
             };
-            if scheduled {
+            if scheduled && !(due && config.hook_fractional_points) {
                 hook_armed = false;
             }
             // #2894: a nearly feasible point that beats the incumbent.
@@ -5995,6 +6008,21 @@ mod tests {
 #[cfg(test)]
 mod gap_criterion_tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_bound_closes_no_gap() {
+        for gap_tol in [1e-6, 1e300, f64::INFINITY] {
+            for rel_gap_tol in [1e-4, f64::INFINITY] {
+                let config = SpatialTreeConfig {
+                    gap_tol,
+                    rel_gap_tol,
+                    ..Default::default()
+                };
+                assert!(!gap_closed(f64::NEG_INFINITY, 3.0, &config));
+                assert!(gap_closed(3.0, 3.0, &config));
+            }
+        }
+    }
 
     #[test]
     fn gap_closed_is_the_absolute_test_it_consolidates() {

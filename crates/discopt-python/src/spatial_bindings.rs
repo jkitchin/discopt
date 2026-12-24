@@ -375,6 +375,7 @@ pub fn solve_spatial_tree_py<'py>(
         run_propagation,
         propagation_rounds,
         initial_incumbent,
+        hook_fractional_points: false,
         incumbent_time_extension,
         bound_time_extension,
         stall_time,

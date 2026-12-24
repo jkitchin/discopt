@@ -1,0 +1,17 @@
+[package]
+name = "discopt-solver"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+# POUNCE's floor, above the workspace's 1.84. Nothing the Python wheel builds depends
+# on this crate, so the wheel's floor is unchanged.
+rust-version = "1.88"
+description = "Global MINLP solver with no Python: discopt's search plus POUNCE's local solver (#2610)"
+
+[dependencies]
+discopt-core = { path = "../discopt-core", version = "0.2.0" }
+# POUNCE (EPL-2.0, as discopt) is a pure-Rust interior-point NLP solver; `pounce-nl`
+# supplies exact first and second derivatives of an expression model. Both use the
+# `feral` release discopt-core pins, so one linear algebra library is linked.
+pounce-nl = "0.24.1"
+pounce-rs = "0.24.1"

@@ -6,12 +6,12 @@
 //! status promises.
 //!
 //! ```text
-//! cargo run --release -p discopt-core --bin nl_spatial -- model.nl
+//! cargo run --release -p discopt-solver --bin nl_spatial -- model.nl
 //!     [--time-limit S] [--gap G] [--max-nodes N] [--print-x]
 //! ```
 
-use discopt_core::bnb::spatial_solve::{solve_spatial, SolveOptions};
 use discopt_core::nl_parser::{parse_nl_file_full, ParsedNl};
+use discopt_solver::{solve, SolveOptions};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -96,7 +96,7 @@ fn main() -> ExitCode {
     }
     let mut opts = args.opts;
     opts.time_limit = opts.time_limit.map(|t| t.saturating_sub(start.elapsed()));
-    let s = match solve_spatial(&nl.model, &opts) {
+    let s = match solve(&nl.model, &opts) {
         Ok(s) => s,
         Err(why) => return refused(why.to_string()),
     };
@@ -109,6 +109,8 @@ fn main() -> ExitCode {
     }
     println!("nodes {}", s.nodes);
     println!("rejected_points {}", s.rejected_points);
+    println!("local_calls {}", s.local_calls);
+    println!("local_improvements {}", s.local_improvements);
     println!("time_s {:.3}", start.elapsed().as_secs_f64());
     if args.print_x {
         for v in s.x.iter().flatten() {

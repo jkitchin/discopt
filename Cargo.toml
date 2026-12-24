@@ -1,5 +1,7 @@
 [workspace]
-members = ["crates/discopt-core", "crates/discopt-python"]
+members = ["crates/discopt-core", "crates/discopt-python", "crates/discopt-solver"]
+# `discopt-solver` needs POUNCE, hence Rust 1.88. The wheel does not build it.
+default-members = ["crates/discopt-core", "crates/discopt-python"]
 resolver = "2"
 
 [workspace.package]

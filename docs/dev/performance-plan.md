@@ -31260,3 +31260,60 @@ would take the covered set from 417 to 690.
 Refusals over the 1,129 models outside the 417, by first reason met: function 269, division 244, open
 factor 89, exponent 69, a product of four or more variables 49, open objective 30, complementarity 5,
 positive triple product 3, empty box 1; 14 timed out in the 15 s comparison harness and one file does not parse.
+
+## 229. #2610: POUNCE finds the points, called from Rust (2026-12-24)
+
+**Goal.** Close section 228's gap: `nl_spatial` found a feasible point on 206 of the 417 covered models,
+`Model.solve()` on 370.
+
+**What was built.** `solve_spatial_with` takes a `LocalSolver`, a trait in `discopt-core` with one
+method. The new crate `discopt-solver` implements it with POUNCE 0.24.1 (`pounce-rs`, and `pounce-nl`
+for exact derivatives) and now holds `nl_spatial`. It is separate because POUNCE needs Rust 1.88 and about 90
+more packages, and the wheel uses none of it. POUNCE and `discopt-core` use the same `feral`.
+The local solver is not trusted: `PointCheck` judges every point it returns.
+
+When it runs:
+
+- Once before the search, with the integers free; then from that point with the integers fixed.
+- At nodes 1, 2, 4, 8, ..., at a node whose integers are all integral in a new way (the #1990 rule), and
+  at each new incumbent. One call gets at most 1 s, and calls that gain nothing are rationed (the #2827 rule).
+- Integers are fixed in batches with bound propagation after each. A batch that contradicts
+  itself is undone and halved, and a single integer that does is tried on its other side.
+
+**Entry measurement**, set before the run: fewer than 40 more models with a point, or a net loss of proofs,
+and the design is wrong. The plainest version (round the integers at an LP point, no call before the
+search) gave 284 with a point and 213 proved. 84 of the 133 left had never been
+called, because no LP point was integral.
+
+**Result.** Same machine and set-up as section 228, not interleaved with it.
+
+| | models | limit | proved | with a feasible point | wrong |
+|---|---|---|---|---|---|
+| no local solver (228) | 417 | 10 s | 203 | 206 | 0 |
+| POUNCE | 417 | 10 s | 213 | 336 | 0 of 253 |
+| `Model.solve()` (228) | 417 | 10 s | 208 | 370 | |
+| no local solver (228) | 355 | 5 s | 108 | 120 | 0 |
+| POUNCE | 355 | 5 s | 118 | 285 | 0 of 232 |
+
+No model lost its point. All 621 points pass Python's `verify_point`, and none of the 728 bounds with a
+reference value crosses it. Longest run: 12.4 s against the 10 s limit (`meanvar-orl400_05_e_8`).
+
+Four proofs were lost at the limit and 24 gained. `maxmineig2` and `maxmineig2_box` take 256 nodes instead of
+133 (12 to 14 s, was 4 to 5 s): POUNCE's first point is slightly worse than the optimum, and the search takes another
+path. `tln6` (4.7 s before) takes 11 s and `graphpart_3g-0334-0334` (4.8 s before) 5.7 s.
+
+**Three defects found on the way.**
+
+- *A false `Optimal`.* `solve_spatial` sets the kernel's `gap_tol` to infinity, and `gap_closed` then read an
+  unknown bound (`-inf`) as closed. With a point known before the search, the root closed at 0 nodes:
+  `kall_circlesrectangles_c6r29` came back optimal at 10.49, reference 6.30. `gap_closed` now refuses an
+  unknown bound. `Model.solve()` was not exposed (it passes `1e300`), and no result in section 228 was
+  (every `optimal` there has a finite bound).
+- *A bare `IpoptApplication` has no feasibility restoration.* It gives up at the first rejected step, often
+  within 5 iterations. POUNCE's own frontends install one, and so does `discopt-solver`.
+- *POUNCE does not start when equalities outnumber the free variables.* Redundant rows and fixed integers
+  cause it. The equalities are then given a width of 1e-6, inside what the point check allows.
+
+**What is left.** 81 of the 417 still end with no point; `Model.solve()` has one for 43 of them. All 81 were called at
+least once. They include many large pooling and `crudeoil` models. The remaining families
+(powers and roots, `exp`/`log`, division) are next: 417 to 690 models.
