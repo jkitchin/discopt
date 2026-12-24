@@ -106,6 +106,15 @@ def test_rust_changes_since_the_wheels_release(tmp_path: Path) -> None:
     lib.write_text("// 2\n")
     git("commit", "-am", "rust")
     assert overlay_wheel.rust_changes("v1.0.0", tmp_path) == ["crates/discopt-core/lib.rs"]
+    # Whose staleness it is: this change touched the Rust, the next one does not.
+    assert overlay_wheel.stale_is_fatal("HEAD^1", tmp_path) is True
+    (tmp_path / "solver.py").write_text("x = 1\n")
+    git("add", ".")
+    git("commit", "-m", "python only")
+    assert overlay_wheel.stale_is_fatal("HEAD^1", tmp_path) is False
+    assert overlay_wheel.stale_is_fatal(None, tmp_path) is True  # not a PR
+    with pytest.raises(subprocess.CalledProcessError):
+        overlay_wheel.stale_is_fatal("no-such-rev", tmp_path)
     # Unknown is not "nothing changed".
     assert overlay_wheel.rust_changes("v9.9.9", tmp_path) is None
 

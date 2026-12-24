@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage the browser page with *this tree's* Python in the committed wheel (#2889).
 
-    python crates/discopt-wasm/tests/overlay_wheel.py OUT_DIR
+    python crates/discopt-wasm/tests/overlay_wheel.py OUT_DIR [--pr-base REV]
 
 The committed emscripten wheel is rebuilt at release time only, because building
 one needs ~1 GB of toolchain. Almost all of it is pure Python, though, so a PR's
@@ -14,10 +14,20 @@ The extension stays the one compiled at the last restage. ``overlay.json`` in
 ``OUT_DIR`` records which Rust sources changed since then, and
 ``examples_in_pyodide.mjs`` uses it, with ``rust_api_check.py``, to tell a stale
 extension apart from a browser-only bug.
+
+With ``--pr-base`` a stale extension fails the check only if the changes since
+``REV`` touch the Rust or the committed wheels. Otherwise an earlier merge made
+it stale, this PR's author cannot fix it, and it is reported as a warning.
+
+Only ``discopt/`` is replaced, so the wheel keeps the version of its release in
+its file name and ``METADATA`` while ``discopt.__version__`` is the tree's.
+Leave them different: the page's manifest names the wheel by its file name, and
+the old version is the true one for the extension inside.
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import json
@@ -30,6 +40,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 WEB = ROOT / "crates" / "discopt-wasm" / "web"
 RUST_SOURCES = ("crates/discopt-core", "crates/discopt-python", "Cargo.toml", "Cargo.lock")
+# A PR touching one of these answers for a stale extension: it changed the
+# bindings, or it restaged the wheel.
+STALE_OWNERS = ("crates/discopt-core", "crates/discopt-python", "crates/discopt-wasm/web/wheels")
 
 
 def is_extension(name: str) -> bool:
@@ -102,11 +115,26 @@ def rust_changes(tag: str, root: Path = ROOT) -> list[str] | None:
     return diff.stdout.split()
 
 
+def stale_is_fatal(pr_base: str | None, root: Path = ROOT) -> bool:
+    """Whether a stale extension should fail the check rather than warn."""
+    if pr_base is None:
+        return True
+    diff = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-only", pr_base, "HEAD", "--", *STALE_OWNERS],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return bool(diff.stdout.strip())
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 1:
-        print(__doc__, file=sys.stderr)
-        return 2
-    out = Path(argv[0]).resolve()
+    parser = argparse.ArgumentParser(description="Overlay this tree's Python on the browser wheel.")
+    parser.add_argument("out", help="new directory to stage the page in")
+    parser.add_argument("--pr-base", help="revision this PR is compared with")
+    args = parser.parse_args(argv)
+    fatal = stale_is_fatal(args.pr_base)
+    out = Path(args.out).resolve()
     if out.exists():
         raise SystemExit(f"{out} already exists; name a new directory")
     shutil.copytree(WEB, out)
@@ -117,13 +145,16 @@ def main(argv: list[str]) -> int:
     )
     tag = f"v{manifest['version']}"
     changes = rust_changes(tag)
-    (out / "overlay.json").write_text(json.dumps({"built_from": tag, "rust_changes": changes}))
+    (out / "overlay.json").write_text(
+        json.dumps({"built_from": tag, "rust_changes": changes, "stale_is_fatal": fatal})
+    )
 
     print(f"overlaid python/discopt onto {manifest['wheel']}: {counts}")
     if changes is None:
         print(f"tag {tag} is not in this checkout; cannot tell whether the Rust sources moved")
     else:
         print(f"Rust sources changed since {tag}: {len(changes)} files")
+    print(f"a stale extension {'fails' if fatal else 'only warns in'} this check")
     return 0
 
 

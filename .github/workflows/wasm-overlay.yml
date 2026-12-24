@@ -8,7 +8,9 @@ name: Browser Python
 # examples. Here the PR's Python is put into the committed wheel first. The
 # compiled extension stays the released one, because building it needs ~1 GB of
 # toolchain; a failure caused by that is reported as `STALE EXTENSION`, and its
-# remedy is `crates/discopt-wasm/build-wheel.sh`.
+# remedy is `crates/discopt-wasm/build-wheel.sh`. It fails only a PR that touches
+# the Rust or the wheels; on others it is a warning, since their author did not
+# cause it. Any other failure fails every PR.
 on:
   pull_request:
     paths:
@@ -30,17 +32,26 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The PR's merge commit and its parents: HEAD^1..HEAD is this PR's diff.
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      # To report whether the Rust sources moved since the wheel's release.
+      - name: Fetch the release tags
+        run: git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*'
       - name: Put this tree's Python into the committed wheel
-        # Tags, to report whether the Rust sources moved since the wheel's release.
         run: |
-          git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*'
-          python crates/discopt-wasm/tests/overlay_wheel.py "$RUNNER_TEMP/web"
+          set -euo pipefail
+          base=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=(--pr-base HEAD^1)
+          fi
+          python crates/discopt-wasm/tests/overlay_wheel.py "$RUNNER_TEMP/web" "${base[@]}"
       - name: Solve the examples under real Pyodide
         run: |
           set -euo pipefail

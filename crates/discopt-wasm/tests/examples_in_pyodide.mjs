@@ -17,7 +17,7 @@
 // then the one from the last release, so each failure is also checked for being
 // a stale extension rather than a browser bug; see rust_api_check.py.
 import { loadPyodide } from 'pyodide';
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -107,6 +107,21 @@ const RESTAGE = `${STALE}: this tree's Python needs a newer compiled discopt._ru
   'committed wheel has. This is not a browser bug and not a solver failure: restage the wasm ' +
   'wheel with crates/discopt-wasm/build-wheel.sh and commit it.';
 
+// Every failure was a stale extension. That fails the PR that can restage the
+// wheel; on any other PR (overlay.json, from `overlay_wheel.py --pr-base`) it is a
+// warning, or each one would stay red until the next restage. `untested` is what
+// the staleness hid.
+function exitStale(untested) {
+  if (!overlay || overlay.stale_is_fatal !== false) fail(RESTAGE);
+  const msg = `${RESTAGE} Not failing: this PR changes neither the Rust nor the wheel. ` +
+    `Not tested in the browser: ${untested}.`;
+  console.log(`::warning title=${STALE}::${msg}`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### ${STALE}\n\n${msg}\n`);
+  }
+  process.exit(0);
+}
+
 pyodide.FS.mkdirTree('/discopt_checks');
 pyodide.FS.writeFile('/discopt_checks/rust_api_check.py',
   readFileSync(join(HERE, 'rust_api_check.py'), 'utf8'));
@@ -135,7 +150,9 @@ print("discopt imported; no jax/jaxlib/highspy in sys.modules")
 `);
 } catch (err) {
   console.error(String(err));
-  if (pyodide.runPython('"discopt._rust" in sys.modules') && staleReason()) fail(RESTAGE);
+  if (pyodide.runPython('"discopt._rust" in sys.modules') && staleReason()) {
+    exitStale('all examples');
+  }
   fail('import discopt.modeling failed under Pyodide');
 }
 
@@ -222,23 +239,22 @@ console.log(`\nEXAMPLES_RUN=${ran} IIS_CHECKED=${iisChecked} FAILURES=${failures
 if (ran !== EXPECTED) fail(`probe ran ${ran} examples, expected ${EXPECTED}`);
 if (!failures.length && iisChecked !== 1) fail('the IIS payload was never checked');
 if (failures.length) {
+  if (stale === failures.length) exitStale(failures.map(([id]) => id).join(', '));
   if (stale) console.error(RESTAGE);
-  if (stale < failures.length) {
-    console.error(`${failures.length - stale} failure(s) under Pyodide are not a recognized ` +
-      'stale-extension error: treat them as browser bugs in python/discopt first.');
-    if (apiProblems.length) {
-      console.error(`But the extension lacks ${apiProblems.length} thing(s) the Python uses ` +
-        '(listed above), so a stale extension may be the cause.');
-    }
-    // A changed return shape or behaviour has no signature to compare.
-    if (overlay && overlay.rust_changes === null) {
-      console.error(`Whether the Rust sources changed since ${overlay.built_from} is unknown ` +
-        '(tag not fetched).');
-    } else if (overlay && overlay.rust_changes.length) {
-      console.error(`${overlay.rust_changes.length} Rust source file(s) changed since ` +
-        `${overlay.built_from}, which the wheel's extension was built from; if the failing ` +
-        'code depends on one of them, restage the wheel.');
-    }
+  console.error(`${failures.length - stale} failure(s) under Pyodide are not a recognized ` +
+    'stale-extension error: treat them as browser bugs in python/discopt first.');
+  if (apiProblems.length) {
+    console.error(`But the extension lacks ${apiProblems.length} thing(s) the Python uses ` +
+      '(listed above), so a stale extension may be the cause.');
+  }
+  // A changed return shape or behaviour has no signature to compare.
+  if (overlay && overlay.rust_changes === null) {
+    console.error(`Whether the Rust sources changed since ${overlay.built_from} is unknown ` +
+      '(tag not fetched).');
+  } else if (overlay && overlay.rust_changes.length) {
+    console.error(`${overlay.rust_changes.length} Rust source file(s) changed since ` +
+      `${overlay.built_from}, which the wheel's extension was built from; if the failing ` +
+      'code depends on one of them, restage the wheel.');
   }
   process.exit(1);
 }
