@@ -63,6 +63,32 @@ so the page and the notebook cannot drift into disagreeing about what discopt do
 each class. The seventh, `IIS`, is infeasible on purpose and is expected to print
 `infeasible`.
 
+### On every PR that changes `python/discopt`
+
+That pytest module runs on desktop CPython, and `wasm.yml` runs the examples against the
+*committed* wheel, whose Python dates from the last restage. Neither sees a change that
+breaks only on wasm32, so the `Browser Python` workflow
+(`.github/workflows/wasm-overlay.yml`, #2889) puts the PR's `python/discopt/` into a copy
+of the committed wheel and solves the examples under real Pyodide. By hand:
+
+```bash
+python crates/discopt-wasm/tests/overlay_wheel.py /tmp/discopt-overlay
+npm --prefix crates/discopt-wasm/tests ci
+python -m http.server -d /tmp/discopt-overlay 8731 &
+node crates/discopt-wasm/tests/examples_in_pyodide.mjs http://localhost:8731
+```
+
+The compiled `discopt._rust` in that copy is still the one from the last restage. A
+failure headed `STALE EXTENSION` means the Python needs a newer one: run `build-wheel.sh`
+and commit the wheel. That fails a PR which touches `crates/discopt-core`,
+`crates/discopt-python` or the committed wheels. Any other PR did not cause it, so there it
+is a warning and a job summary naming the examples left untested; a browser bug in one of
+those stays hidden until the restage. A stale extension is recognized from the exception (a name, method or argument the
+extension does not have, `tests/rust_api_check.py`). A binding whose *return shape* or
+behaviour changed raises an ordinary error instead, so on any other failure the log also
+says how many Rust sources changed since the wheel's release. Rust-side wasm breakage is
+not covered: that needs a wheel build.
+
 ## The IIS view
 
 When a script leaves an `IISResult` in a top-level variable (`iis = m.compute_iis()`),

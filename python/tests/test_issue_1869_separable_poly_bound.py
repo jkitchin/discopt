@@ -118,6 +118,8 @@ def test_flag_on_certifies_ex4_1_5(monkeypatch):
 
 def test_flag_off_leaves_ex4_1_5_without_a_bound(monkeypatch):
     monkeypatch.setenv(FLAG, "0")
+    # The #2610 open-box kernel route certifies this model without the separable bound.
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "0")
     r = dm.from_nl(os.path.join(DATA, "ex4_1_5.nl")).solve(time_limit=5)
     assert not r.gap_certified and r.bound is None
 

@@ -29520,7 +29520,91 @@ are the same code elsewhere. Those 7, 30 s, OFF/ON interleaved, default threads,
 here, and up to 5% on `o9_ar4_1` at one MILP thread, where `o8_ar4_1` also lost the late point the tree
 finds with the time. Neither arm certifies any of the 7.
 
-## 227. Where neither solver proves the best point discopt holds (#2896, 2026-12-24)
+## 227. #2610: open boxes reach the native kernel through the incumbent's sublevel set (2026-12-24)
+
+**Problem.** The kernel producer declines a box with an infinite bound its factors need, so the
+model stays on the Python tree. In many of these models the feasible set is unbounded but the set
+that matters, `{x : f(x) <= U}` for a known feasible value `U`, is not.
+
+**Change** (`DISCOPT_KERNEL_SUBLEVEL_BOX`, default ON). When the producer declines, take a
+verified feasible value (held, or from the kernel's seed search), compute a box holding every
+feasible point at or below it (`_relax/sublevel_box.py`), and run the kernel there. For
+minimization a bound `b` on that box gives `min f >= min(b, U)`. An uncertified run hands its
+bound and its point to the Python tree.
+
+**Final panel.** Every MINLPLib model where the route fires (96, found by an ON-only run of the 407
+open-box models: 360 with a reference value, 0 wrong) plus the in-repo `tricp_2483`. 30 s, ON vs
+OFF interleaved, 2 repeats, 4 cores, 2 runs at a time, load up to 8.8, commit `4a60445`.
+
+| | OFF | ON |
+|---|---|---|
+| certified, repeat 1 / 2 | 19 / 19 | 24 / 24 |
+| summed wall, s | 2,372 / 2,385 | 2,278 / 2,276 |
+| shifted geometric mean, s | 18.2 / 18.5 | 16.4 / 16.7 |
+
+388 rows, 384 with a reference value: 0 wrong, 0 bounds past the reference, 0 unverified points
+(28 rows have no point). No certificate was lost in either repeat. The final bound is tighter or
+new in both repeats on 22 models and looser in both on none. The final point is worse in both on
+one, `glider100` (-239 against -1,255, optimum -983,842). New certificates:
+
+| model | OFF | ON |
+|---|---|---|
+| ex8_1_5 | open at 30 s | 0.4, 0.8 s |
+| ex8_1_6 | open at 30 s | 0.3, 0.5 s |
+| ex7_3_4 | open at 30 s | 5.1, 5.2 s |
+| hybriddynamic_varcc | open at 30 s | 6.5, 8.5 s |
+| chenery | open at 30 s | 14.3, 15.9 s |
+
+The other 129 in-repo models were run ON only at 20 s, before the stall rule below: 124 gave a
+row, 113 have a reference value, 0 wrong. The other five are refused with a `ValueError` about
+their complementarity constraints (the three checked are refused with the flag OFF too). The route
+fired on `tricp_2483` alone.
+
+**What the measurements changed.**
+
+- *Late seed search.* A search started with little time left found nothing and cost
+  `heatexch_gen3` its root bound (43,888 to 783). It now runs only while half the budget is left.
+  In the final panel that bound still came out as 783 in both ON repeats against one of the two OFF
+  ones: the route asked the kernel's producer first, which took the last second of the budget. The
+  late check now comes before the producer (after the panel). 5 interleaved runs each, idle machine:
+  43,888 in all of them, ON and OFF. The bound sits close to the limit, so the old order also passed
+  those 5 and failed 3 of 4 just before.
+- *Stall rule.* At a 20 s limit `tricp_2483` certified in 8 s with the flag OFF and not at all with
+  it ON; the 30 s panels had missed it. The kernel's bound there never leaves its root value. The
+  run now ends if the bound is still the root's after a third of its time
+  (`SpatialTreeConfig::stall_time`; not under `deterministic=True`). It then certifies at 20 s in
+  18.5 to 19.1 s. At 15 s neither arm certifies.
+- *Costs that grew with the limit.* The panel limit of 30 s hid them. A third of the run is minutes
+  at the default 3600 s, and `tricp_2483` took 40 s at a 120 s limit against 13 s OFF; the stall test
+  now comes after 5 s at the latest, and it takes 31 s at 120 s (`tricp`: 31 s at 600 s). The box computation stops
+  at 3 s and 12 slab LPs per model form; the boxes the slab rule closed took at most 3. Under
+  `deterministic=True` nothing bounded the seed search (70 s on `heatexch_gen2`, which then
+  declined), so the route there uses only points the solve already holds.
+- *Rejected:* giving the kernel the whole remaining budget. On 23 models at 30 s, 1 run each
+  (before the bound was carried over), it lost the `tricp` certificate, ended worse points on
+  `ex8_6_1` (-0.12 against -28.4) and `heatexch_spec2` (1,082,309 against 634,978), and certified
+  nothing that half the budget did not.
+- *Falsified:* that starting the Python tree's local solves from the kernel's point caused the
+  tricp loss. Three repeats at 20 and 30 s with and without it showed no difference; the change
+  made for it was removed.
+
+**At 120 s.** The 20 models of the panel whose kernel run did not finish, plus `tricp_2483`, OFF vs ON, 1 run each, with the 5 s
+stall cap and before the other caps: 42 rows, 0 wrong, 0 bounds past the reference, the same two
+certified in both arms (`tricp`, `tricp_2483`). ON bounds: `water4` 587 against 229 (optimum 907), `watersym1` 718 against
+279 (914), `multiplants_mtg5` 8,402 against 515,544 (maximize, 5,925).
+
+**Rerun after the caps.** ON only, 30 s. The full 97 with the stall cap: 0 wrong, 0 bounds past the
+reference, 23 certified; the one missing is `chenery`, which ran beside a test run. With all the caps, the
+19 models they can touch or that gained: 0 lost, `chenery` in 15 s.
+
+**Remaining cost.** `tricp` takes 16 to 18 s instead of 10 to 11 s, and `tricp_2483` took 18 and
+28 s of its 30 s. A limit tighter than those tested can still lose it.
+
+`chenery` is close to its limit too: its 4,677 nodes took 11 to 13 s of the 13.4 s the kernel gets
+out of 30 s. On a slower host it certified at 30 s in 0 of 3 runs after the merge of 0.18.0 and 1 of 2
+before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was still open.
+
+## 228. Where neither solver proves the best point discopt holds (#2896, 2026-12-24)
 
 Six hypotheses about the 183 instances. Two shipped as bound changes, one as a certificate fix, two
 were falsified by an ablation of SCIP 10, one is waiting on #2891. All at 30 s unless stated.

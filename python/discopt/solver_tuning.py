@@ -713,7 +713,7 @@ class SolverTuning:
     in-repo corpus plus every MINLPLib model where it fires) at 30 s: no wrong
     result, ex5_2_5 certifies at the root (37,183 nodes unfinished without), the
     ex8_3_* bounds move up to 20 times closer to zero, and nodes on the instances
-    both arms certify go 22,035 -> 15,242. ``performance-plan.md`` section 227.
+    both arms certify go 22,035 -> 15,242. ``performance-plan.md`` section 228.
 
     Without it ``(c + a'x) * (d + b'y)`` is one product ``w = A*B`` whose McCormick
     envelope uses the interval of each whole form. Distributed, it becomes
