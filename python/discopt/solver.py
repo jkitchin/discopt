@@ -5012,6 +5012,273 @@ def _try_native_kernel_clamped(
     return accepted
 
 
+def _kernel_sublevel_box_enabled() -> bool:
+    """#2610: ``DISCOPT_KERNEL_SUBLEVEL_BOX`` (**default ON**; ``=0`` opts out).
+
+    When the kernel producer declines a box with an infinite original bound, find a
+    verified feasible value ``U``, bound the set ``{x : f(x) <= U}``
+    (``_relax/sublevel_box.py``), and run the kernel on that box when it is finite.
+    Tried before the #2422 clamp cover, whose slabs must beat the kernel's own root
+    bound without using an incumbent. Bound-changing route switch: it moves a model
+    from the Python tree to the kernel.
+
+    Section 5 panel (97 open-box models where it fires, 30 s, ON vs OFF interleaved, 2
+    repeats): 0 wrong, certified 19 -> 24, none lost (``docs/dev/performance-plan.md``
+    section 227). A kernel run that does not certify costs the Python tree part of its
+    budget: tricp still certifies, in 16 to 28 s instead of 10 to 11 s.
+    """
+    return _env_flag("DISCOPT_KERNEL_SUBLEVEL_BOX", default=True)
+
+
+#: #2610 probe counters for the sublevel box (CLAUDE.md section 6): ``fired``,
+#: ``producer_declined`` (the clamped box is declined too), ``seed_search`` (no held
+#: point, so the kernel's seed search ran), ``search_late`` (none held and too little
+#: budget left to search), ``no_seed``, ``box_open``
+#: (a side stayed open), ``box_empty`` (the cutoff passes contradict the seed: box
+#: dropped), ``box_finite``, ``slab_lp``, ``posed_model`` (run on the model before the
+#: factorable rewrite), ``kernel_none``, ``kernel_uncertified``,
+#: ``above_cutoff`` (refused), ``accepted``, ``bound_carried`` (an uncertified run's
+#: bound was tighter than the Python tree's), ``bound_crossed`` (it contradicted the
+#: final incumbent, so it was dropped).
+KERNEL_SUBLEVEL_BOX_STATS: "collections.Counter[str]" = collections.Counter()
+
+#: #2610: the share of the remaining budget the box computation may spend. Measured on
+#: the open-box MINLPLib class it takes well under 1 s when it succeeds.
+_KERNEL_SUBLEVEL_BOX_FRAC = 0.1
+#: #2610: and at most this many seconds, what the share comes to at the 30 s limit the
+#: route was measured at. A share alone is minutes at the default 3600 s.
+_KERNEL_SUBLEVEL_BOX_MAX_S = 3.0
+
+
+#: #2610: the kernel run on the finite box ends when its bound is still the root's after
+#: this share of its tree time. A search that has not moved its bound by then is unlikely
+#: to certify, and the Python tree, which bounds differently, gets the rest. Measured
+#: (performance-plan section 227): without the rule such a run can take the time the
+#: Python tree needs to certify the model on its own.
+_KERNEL_SUBLEVEL_STALL_FRAC = 1.0 / 3.0
+
+#: #2610: and never later than this many seconds. A share alone grows with the caller's
+#: limit, so a stalled run would cost minutes at the default 3600 s. The value is what
+#: the share comes to at the 30 s limit the route was measured at.
+_KERNEL_SUBLEVEL_STALL_MAX_S = 5.0
+
+#: #2610: the seed search runs only while this share of the solve's budget is left. Past
+#: that, the heuristics-first phases have already spent the difference looking for a
+#: point. Measured at 30 s on the 37 open-box MINLPLib models that reach the search: every
+#: one that gained a certificate or a bound started it with over 70% left, and those that
+#: started with under half gained nothing and took the time from the tree (heatexch_gen3
+#: lost its root bound that way).
+_KERNEL_SUBLEVEL_SEARCH_MIN_LEFT = 0.5
+
+
+def _open_box_held_value(model, lb, ub, n_vars, source) -> Optional[float]:
+    """The best verified value among the points the solve already holds (early primal,
+    heuristics-first, trivial), in internal (minimised, offset-inclusive) units, or
+    ``None`` (#2610). One verification each."""
+    from discopt.modeling.core import objective_sense_sign
+
+    sign = float(objective_sense_sign(model))
+    held = [
+        _native_kernel_early_seed(model, sign, 0.0, n_vars, source=source),
+        _native_kernel_trivial_seed(model, lb, ub, sign, 0.0, n_vars, source=source),
+    ]
+    first = _HEUR_FIRST_SEED.get()
+    if first is not None and first[0] is model and np.asarray(first[1]).shape[0] >= n_vars:
+        point = np.asarray(first[1], dtype=np.float64)[:n_vars].copy()
+        ok, obj = _native_kernel_verify_point(model, point, source=source)
+        held.append((sign * float(obj), point) if ok and obj is not None else None)
+    values = [float(h[0]) for h in held if h is not None and h[0] is not None]
+    values = [v for v in values if math.isfinite(v)]
+    return min(values) if values else None
+
+
+def _open_box_search_is_late(outer_deadline, time_limit) -> bool:
+    """Whether too little of the budget is left to start the seed search (#2610).
+
+    Always under ``deterministic``: only a clock bounds the search, and none does there
+    (70 s on heatexch_gen2, which then declines). The route then runs only from a point
+    the solve already holds, so no clock chooses it."""
+    if _tuning().deterministic:
+        return True
+    return (
+        outer_deadline is not None
+        and math.isfinite(float(time_limit))
+        and outer_deadline - time.perf_counter()
+        < _KERNEL_SUBLEVEL_SEARCH_MIN_LEFT * float(time_limit)
+    )
+
+
+def _open_box_searched_value(
+    model, lb, ub, n_vars, source, outer_deadline, nlp_options, found=None
+) -> Optional[float]:
+    """A verified feasible value from the kernel's seed search, in internal units, or
+    ``None`` (#2610). Seconds long, so it runs only when the solve holds no point.
+    Whether a sublevel set is bounded rarely depends on how good the point is, and the
+    kernel run on the finite box searches for a better one.
+
+    The point goes into ``found["x"]`` (a value per variable): nothing else in the solve
+    holds it, so the caller hands it on when the kernel does not finish."""
+    from discopt.modeling.core import objective_sense_sign
+
+    sign = float(objective_sense_sign(model))
+    KERNEL_SUBLEVEL_BOX_STATS["seed_search"] += 1
+    value, point = _native_kernel_seed(
+        model,
+        lb,
+        ub,
+        sign,
+        0.0,
+        n_vars,
+        outer_deadline,
+        source=source,
+        nlp_options=nlp_options,
+    )
+    if value is None or not math.isfinite(float(value)):
+        return None
+    if found is not None:
+        found["x"] = _unpack_solution(model, point)
+    return float(value)
+
+
+def _try_native_kernel_sublevel(
+    model,
+    lb,
+    ub,
+    n_vars,
+    t_start,
+    time_limit,
+    outer_deadline,
+    rerun,
+    *,
+    gap_tolerance: float,
+    source=None,
+    abs_gap_tolerance: Optional[float] = None,
+    nlp_options: Optional[dict] = None,
+    discard: Optional[dict] = None,
+) -> tuple[bool, Any]:
+    """Run the kernel on a finite box around ``{x : f(x) <= U}`` (#2610).
+
+    Returns ``(ran, result)``. ``ran`` is whether a kernel run was spent on the box, so
+    the caller does not fund a second one; ``result`` is the accepted run or ``None``.
+    ``rerun`` and ``discard`` are as in :func:`_try_native_kernel_clamped`.
+
+    Sound acceptance: every point of the input box outside the computed box is
+    infeasible or has ``f > cutoff``, so ``min f >= min(b_K, cutoff)``. A run is kept
+    only when it certifies with its incumbent and its bound both at or below
+    ``cutoff``; the ``min`` is then ``b_K`` and the result holds for the input box
+    unchanged. A discarded run leaves the Python tree half the budget, plus its
+    incumbent (``discard["x"]``) and the proved ``min(b_K, cutoff)``
+    (``discard["bound"]``, published units), which holds whether or not the run
+    certified; :func:`_carries_kernel_bound` puts it in the final result. A point the
+    seed search found is handed on in ``discard["x"]`` on every declining path.
+    """
+    from discopt._relax.clamp_slabs import clamped_box, open_sides
+    from discopt._relax.spatial_producer import build_spatial_kernel_spec
+    from discopt._relax.sublevel_box import SublevelSetEmpty, sublevel_box
+    from discopt.modeling.core import objective_sense_sign
+
+    stats = KERNEL_SUBLEVEL_BOX_STATS
+    lb0 = np.asarray(lb, dtype=np.float64)[:n_vars]
+    ub0 = np.asarray(ub, dtype=np.float64)[:n_vars]
+    if not open_sides(lb0, ub0):
+        return False, None
+    stats["fired"] += 1
+    incumbent = _open_box_held_value(model, lb0, ub0, n_vars, source)
+    # Before the producer's build, which costs the Python tree its last second here.
+    if incumbent is None and _open_box_search_is_late(outer_deadline, time_limit):
+        stats["search_late"] += 1
+        return False, None
+    # A model outside the kernel's term families is declined on any finite box: ask
+    # before paying for a seed search.
+    if (
+        build_spatial_kernel_spec(model, bounds=clamped_box(lb0, ub0), deadline=outer_deadline)
+        is None
+    ):
+        stats["producer_declined"] += 1
+        return False, None
+    if incumbent is None:
+        incumbent = _open_box_searched_value(
+            model, lb0, ub0, n_vars, source, outer_deadline, nlp_options, discard
+        )
+    if incumbent is None:
+        stats["no_seed"] += 1
+        return False, None
+    # Lifted by the gap the kernel certifies at, as #1983 does: an exact cutoff at an
+    # already optimal incumbent collapses the box to round-off slivers.
+    cutoff = incumbent + _kernel_cutoff_slack(incumbent, 0.0, gap_tolerance, abs_gap_tolerance)
+    deadline = outer_deadline
+    if outer_deadline is not None:
+        now = time.perf_counter()
+        grant = min(
+            _KERNEL_SUBLEVEL_BOX_FRAC * max(0.0, outer_deadline - now), _KERNEL_SUBLEVEL_BOX_MAX_S
+        )
+        deadline = _role2_deadline(now + grant)
+    try:
+        box_lb, box_ub = sublevel_box(
+            model, lb0, ub0, cutoff, source=source, deadline=deadline, stats=stats
+        )
+    except SublevelSetEmpty:
+        # The seed is feasible only to tolerance; nothing follows from it.
+        stats["box_empty"] += 1
+        return False, None
+    if open_sides(box_lb, box_ub):
+        stats["box_open"] += 1
+        return False, None
+    stats["box_finite"] += 1
+    full_lb = np.array(lb, dtype=np.float64)
+    full_ub = np.array(ub, dtype=np.float64)
+    full_lb[:n_vars] = box_lb
+    full_ub[:n_vars] = box_ub
+    run_limit = float(time_limit)
+    if math.isfinite(run_limit):
+        spent = time.perf_counter() - t_start
+        run_limit = spent + _KERNEL_CLAMP_BUDGET_FRAC * max(0.0, run_limit - spent)
+    # The posed model when it is the same columns and the producer takes it: the
+    # factorable rewrite expands squares, and ``x*x - 8*x`` has a far looser interval
+    # than ``(x - 4)**2`` (ex8_1_6 on this box: 45 nodes posed, bound still at the root
+    # value after 25,000 rewritten). Extra columns would change the result's layout.
+    if (
+        source is not None
+        and source[0] is not model
+        and int(source[1]) == n_vars
+        and [v.name for v in source[0]._variables] == [v.name for v in model._variables]
+        and build_spatial_kernel_spec(source[0], bounds=(box_lb, box_ub), deadline=outer_deadline)
+        is not None
+    ):
+        stats["posed_model"] += 1
+        res = rerun(
+            full_lb, full_ub, run_limit, source[0], None, _stall=_KERNEL_SUBLEVEL_STALL_FRAC
+        )
+    else:
+        res = rerun(full_lb, full_ub, run_limit, _stall=_KERNEL_SUBLEVEL_STALL_FRAC)
+    if res is None:
+        # Declined on the finite box too, or an exit the kernel route does not accept.
+        stats["kernel_none"] += 1
+        return False, None
+    obj = getattr(res, "objective", None)
+    sign = float(objective_sense_sign(model))
+    if (
+        discard is not None
+        and res.status != "infeasible"
+        and res.bound is not None
+        and res.bound_valid
+        and math.isfinite(float(res.bound))
+    ):
+        discard["bound"] = sign * min(sign * float(res.bound), cutoff)
+    if res.status == "optimal" and obj is not None and res.bound is not None:
+        if max(sign * float(obj), sign * float(res.bound)) <= cutoff:
+            stats["accepted"] += 1
+            return True, res
+        stats["above_cutoff"] += 1
+        return True, None
+    stats["kernel_uncertified"] += 1
+    if discard is not None and res.x is not None and obj is not None and math.isfinite(float(obj)):
+        # The seed search's own point stays when the kernel run ended on a worse one.
+        if "x" not in discard or sign * float(obj) <= incumbent:
+            discard["x"] = dict(res.x)
+    return True, None
+
+
 def _clamped_run_accepted(model, res, floor):
     """The #2422 acceptance rule on a finished clamped run: ``res`` when it
     certifies and every slab floor is ``>=`` its dual bound, else ``None``."""
@@ -5065,6 +5332,9 @@ def _try_native_spatial_kernel(
     # #2421: the caller's ``ipopt_options`` / ``pounce_options``, for every NLP solve
     # on this route (seed, in-tree repair, exit repair).
     nlp_options: Optional[dict] = None,
+    # #2610: stop the tree when its bound is still the root's after this share of its
+    # time (``None`` never tests it). For callers with a search to fall back to.
+    stall_frac: Optional[float] = None,
 ):
     """Issue #764: if the native Rust spatial kernel is enabled and the model is in
     its covered subset — scalar variables; bilinear / monomial / affine-square / sqrt
@@ -5141,29 +5411,54 @@ def _try_native_spatial_kernel(
     _native_around_s += time.perf_counter() - _t_phase
     if spec is None:
         logger.debug("native spatial kernel declined: %s", "; ".join(_decline_reasons))
-        if _kernel_clamp_slabs_enabled():
+
+        # Both open-box routes below rerun the kernel on a finite box, so the rerun
+        # cannot recurse further.
+        def _rerun(_lb_c, _ub_c, _time_limit, _model=model, _source=source, _stall=None):
+            return _try_native_spatial_kernel(
+                _model,
+                _lb_c,
+                _ub_c,
+                n_vars,
+                gap_tolerance,
+                max_nodes,
+                _time_limit,
+                t_start,
+                rust_time,
+                incumbent_time_extension=0.0,
+                rr_reserve_s=rr_reserve_s,
+                psd_cuts=psd_cuts,
+                abs_gap_tolerance=abs_gap_tolerance,
+                source=_source,
+                nlp_options=nlp_options,
+                stall_frac=_stall,
+            )
+
+        _box_run_spent = False
+        if _kernel_sublevel_box_enabled():
+            # #2610: only points at or below a known feasible value matter; when they
+            # fit in a finite box, the kernel searches that.
+            _box_run_spent, _sublevel = _try_native_kernel_sublevel(
+                model,
+                lb,
+                ub,
+                n_vars,
+                t_start,
+                time_limit,
+                outer_deadline,
+                _rerun,
+                source=source,
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tolerance,
+                nlp_options=nlp_options,
+                discard=clamp_discard,
+            )
+            if _sublevel is not None:
+                return _sublevel
+        if _kernel_clamp_slabs_enabled() and not _box_run_spent:
             # #2422: retry on the clamped box when the decline is an open box and
             # every slab outside the clamp is provably no better than the kernel's
-            # bound. The rerun's box is finite, so it cannot recurse further.
-            def _rerun(_lb_c, _ub_c, _time_limit):
-                return _try_native_spatial_kernel(
-                    model,
-                    _lb_c,
-                    _ub_c,
-                    n_vars,
-                    gap_tolerance,
-                    max_nodes,
-                    _time_limit,
-                    t_start,
-                    rust_time,
-                    incumbent_time_extension=0.0,
-                    rr_reserve_s=rr_reserve_s,
-                    psd_cuts=psd_cuts,
-                    abs_gap_tolerance=abs_gap_tolerance,
-                    source=source,
-                    nlp_options=nlp_options,
-                )
-
+            # bound.
             _clamped = _try_native_kernel_clamped(
                 model,
                 lb,
@@ -5680,6 +5975,15 @@ def _try_native_spatial_kernel(
         )
         solve_kwargs.pop("bound_time_extension_s", None)
         solve_kwargs.pop("incumbent_time_extension_s", None)
+    # Not under ``deterministic``: the test reads the clock.
+    if (
+        stall_frac is not None
+        and solve_kwargs["time_limit_s"] is not None
+        and not _tuning().deterministic
+    ):
+        solve_kwargs["stall_time_s"] = min(
+            float(stall_frac) * float(solve_kwargs["time_limit_s"]), _KERNEL_SUBLEVEL_STALL_MAX_S
+        )
     if initial_incumbent is not None:
         solve_kwargs["initial_incumbent"] = float(initial_incumbent)
     # #1656: price every McCormick-tight point at the posed problem's objective
@@ -21512,6 +21816,71 @@ def _starts_solve_model_clock(fn):
     return wrapper
 
 
+#: #2610: per ``solve_model`` call, the bound an uncertified sublevel-box kernel run
+#: proved for the whole problem, with what is needed to publish it.
+_KERNEL_CARRIED_BOUND: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "discopt_kernel_carried_bound", default=None
+)
+
+
+def _merge_kernel_bound(
+    result: SolveResult, bound: float, is_max: bool, gap_tolerance: float, abs_gap_tol: float
+) -> SolveResult:
+    """``result`` with the proved dual ``bound`` when that is the tighter one (#2610).
+
+    The status changes only from ``feasible`` to ``optimal``, by the test every other
+    exit uses to grant a certificate. A result that makes no global claim with an
+    incumbent (infeasible, unbounded, local, error) is left alone.
+    """
+    if result.status not in ("optimal", "feasible", "time_limit", "node_limit"):
+        return result
+    held = result.bound
+    if held is not None and result.bound_valid and math.isfinite(float(held)):
+        if (float(held) <= bound) if is_max else (float(held) >= bound):
+            return result
+    obj = result.objective
+    if obj is not None and _bound_crosses_objective(bound, float(obj), is_max):
+        KERNEL_SUBLEVEL_BOX_STATS["bound_crossed"] += 1
+        logger.warning(
+            "sublevel box (#2610): the kernel's bound %.12g crosses the incumbent %.12g; dropped",
+            bound,
+            float(obj),
+        )
+        return result
+    if obj is not None and math.isfinite(float(obj)):
+        bound = max(bound, float(obj)) if is_max else min(bound, float(obj))
+    result._set_bound(bound, valid=True, source="bnb_tree")
+    KERNEL_SUBLEVEL_BOX_STATS["bound_carried"] += 1
+    if obj is not None:
+        result.gap = _gap_mod.reported_gap(float(obj), bound, abs_tol=abs_gap_tol)
+        if (
+            result.status == "feasible"
+            and result.x is not None
+            and _recertify_gap_closed(float(obj), bound, is_max, gap_tolerance, abs_gap_tol)
+        ):
+            result.status = "optimal"
+            result.gap_certified = True
+    return result
+
+
+def _carries_kernel_bound(fn: _F) -> _F:
+    """Wrapper on ``solve_model``: give the result the bound held in
+    :data:`_KERNEL_CARRIED_BOUND`, whichever of the body's exits produced it. Each
+    call has its own holder, so a nested solve cannot pass its bound to the outer one."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        holder: dict = {}
+        token = _KERNEL_CARRIED_BOUND.set(holder)
+        try:
+            result = fn(*args, **kwargs)
+        finally:
+            _KERNEL_CARRIED_BOUND.reset(token)
+        return _merge_kernel_bound(result, **holder) if holder else result
+
+    return cast(_F, wrapper)
+
+
 @_starts_solve_model_clock
 @_runs_solve_result_checks
 @_solve_leaves_model_unchanged
@@ -21526,6 +21895,7 @@ def _starts_solve_model_clock(fn):
 @_scoped_strategy
 @_debug_outermost_solve
 @_raising_swallowed_option_refusals
+@_carries_kernel_bound
 @_runs_in_fresh_stack_chunk
 def solve_model(
     model: Model,
@@ -26869,6 +27239,18 @@ def solve_model(
                 "native-spatial: discopt Rust spatial branch-and-bound kernel"
             )
         return _native_result
+    _kc_holder = _KERNEL_CARRIED_BOUND.get()
+    if _kc_holder is not None and "bound" in _kernel_clamp_discard:
+        from discopt.modeling.core import objective_sense_sign as _kc_sense_sign
+
+        _kc_holder.update(
+            bound=float(_kernel_clamp_discard["bound"]),
+            is_max=_kc_sense_sign(model) < 0,
+            gap_tolerance=float(gap_tolerance),
+            abs_gap_tol=(
+                _DEFAULT_ABS_GAP_TOL if abs_gap_tolerance is None else float(abs_gap_tolerance)
+            ),
+        )
     # #2421: a clamped kernel run the #2422 cover discarded may still hold an
     # incumbent (a point of the clamped box, so of the original box). Hand it to
     # the Python tree as a warm start when the caller gave none; the warm-start
