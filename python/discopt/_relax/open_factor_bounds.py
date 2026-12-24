@@ -396,10 +396,14 @@ def open_factor_bounds(
     return (lb + 0.0, ub + 0.0, counts[0], counts[1]) if any(counts) else None
 
 
-def close_open_factors(model: Any, evaluator: Any, deadline: float) -> int:
+def close_open_factors(
+    model: Any, evaluator: Any, deadline: float, deterministic: bool = False
+) -> int:
     """Close ``model``'s open factor bounds in place; returns how many.
 
     The caller restores the declared box after the solve and checks the result against it.
+    Under ``deterministic`` the two steps with a time share of their own (the convexity
+    proof and the LPs) run to ``deadline`` instead, so the box does not depend on speed.
     """
     from discopt._relax.block_symmetry import poly_model
     from discopt._relax.convexity.rules import proven_convex_quick
@@ -450,17 +454,19 @@ def close_open_factors(model: Any, evaluator: Any, deadline: float) -> int:
                 factors[list(key)] = True
     if not np.any(factors & ((lb <= -_INF) | (ub >= _INF))):
         return 0
+
     # A convex model goes to a route that relaxes by tangents, not envelopes. The bounds
     # gain it nothing and changed its tree for the worse (``smallinvDAX``: seven of its
     # models, certified in 8-11 s, timed out at 20 s).
-    proof_ends = min(deadline, time.perf_counter() + _CONVEX_PROOF_SECONDS)
-    if proven_convex_quick(model, deadline=proof_ends):
+    def share(seconds: float) -> float:
+        return deadline if deterministic else min(deadline, time.perf_counter() + seconds)
+
+    if proven_convex_quick(model, deadline=share(_CONVEX_PROOF_SECONDS)):
         OPEN_FACTOR_STATS["convex"] += 1
         return 0
     OPEN_FACTOR_STATS["calls"] += 1
     # The linear rows first: the bounds below are functions of the other columns' bounds.
-    stop = min(deadline, time.perf_counter() + _LP_SECONDS)
-    wide_lb, wide_ub, _n, _t = bootstrap_finite_bounds(model, lb, ub, deadline=stop)
+    wide_lb, wide_ub, _n, _t = bootstrap_finite_bounds(model, lb, ub, deadline=share(_LP_SECONDS))
     box = np.maximum(lb, wide_lb), np.minimum(ub, wide_ub)
     found = open_factor_bounds(poly, box)
     if found is not None:

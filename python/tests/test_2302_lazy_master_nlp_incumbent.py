@@ -234,6 +234,9 @@ def test_gate_sizing_on_the_default_pricing(monkeypatch):
     # NLPs with it on, certified at 106.26. Pinned off for the same reason.
     monkeypatch.setenv("DISCOPT_MILP_LAZY_HEUR", "0")
     monkeypatch.setenv("DISCOPT_MILP_CUT_LP_LAZY", "0")
+    # #2892: with a column per term of the separable rows, the rounds before the tree find
+    # the optimum, so the tree has no NLP incumbent to adopt.
+    monkeypatch.setenv("DISCOPT_OA_SEPARABLE_ROWS", "0")
     r = _gate_sizing().solve()
     n = 0
     assert r.status == "optimal" and r.gap_certified

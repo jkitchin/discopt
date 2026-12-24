@@ -29706,9 +29706,12 @@ is empty around them. Interval propagation cannot close them. Two rules do: a bo
 choice of the one-hot rows it touches, and a dominated bound (dual fixing) for a column that never gains by growing
 (`_relax/open_factor_bounds.py`). With a point then available, three hand-offs still lost it:
 the heuristics phase searched on for 17 s after the dive had its point (`DISCOPT_HEUR_FIRST_DIVE_ENDS`);
-the kernel searched for a seed although the solve held one, in columns of the unlifted model
-(`DISCOPT_KERNEL_HELD_SEED`); and the sublevel-box run ended at half of the budget whether or not it was moving
-(`DISCOPT_KERNEL_SUBLEVEL_KEEP`). At 30 s on an idle machine `wager` certifies in 3 of 4 runs (24 to 30 s).
+the kernel searched up to 12 s for a first seed although the solve held a point, and did not find that one
+because it runs on the lifted model (`DISCOPT_KERNEL_HELD_SEED`: 3 s when a point is held); and the sublevel-box run ended at half of the budget whether or not it was moving
+(`DISCOPT_KERNEL_SUBLEVEL_KEEP`). `wager` now has a point within 0.1 to 2% of the
+optimum in every run, but its certificate depends on the run: with the final code 1 of 5 at 30 s (an earlier 3 of 4 did
+not repeat), and 3 of 6 at 60 s, where a run closes in 24 to 31 s or not at all. The seed cap (0, 1 or 3 s) and the
+dive's engine do not explain the difference.
 
 **`ibs2` (optimum 4.45285): block epigraphs, `DISCOPT_OA_SEPARABLE_ROWS`, default ON.** Each of its 10 rows sums 300
 convex functions of one column. An aggregated outer-approximation cut is tight at one point of a
@@ -29722,6 +29725,13 @@ first version lost certificates: 15 -> 14. Without the master rounds it was no b
 (batch, enpro, `ravempb`, `ex4`, `ibs2`) 8 -> 5. Their exponentials have neither an indicator nor an
 integer column, so the split adds columns and no strength. A row is now split only when every nonlinear block has
 one or the other: on 495 models that leaves `ibs2` and `synthes3` (8 nodes -> 1).
+
+*A row split into blocks is held less tightly.* The master meets every block's cut and the row that adds them up to
+its own tolerance, so a split row can be off by several of them. `v0^2 + v1^2 + s <= 32 - 8e-6` kept (4, 4), the fixed NLP
+refused it, and the route ended without a certificate (`test_1561`). Such a point now gets the row's own tangent, unless
+its slope is past 1e5 (that costs the master its certificate). Checked on 200 random integer rows with right-hand sides
+0 to 1e-4 below an integer point's activity, against enumeration: 0 wrong, 16 own tangents, and the same 7
+uncertified with the block on and off. Panel after the change (30 s, 3 repetitions): `ibs2` 0 -> 3 of 3 certified, `synthes3` 3 = 3.
 
 *The convexity proof was asked for twice.* Before the route starts, the heuristics-first phase allows itself
 0.25 s to prove the model convex and skip itself. `ibs2` needs 0.37 s, although the convex kernel had
@@ -29762,6 +29772,12 @@ verified. Gains in 3 of 3: `ibs2`, `chenery`; in 2 of 3: `tln4`, which reads non
 `wager` has a point in 3 of 3 (0 of 3 OFF) and a bound of about 20000 against 3535. Cost: `4stufen` finds no point in 3 of 3 ON runs and in 0 of 3 OFF.
 Its start relaxation takes 2.6 s instead of 0.3 s with the closed bounds, which is too late on one pinned core;
 on an idle machine both arms find 118882.8, better than any pinned run. On `kport20` and `casctanks` the incumbents are worse.
+
+`DISCOPT_KERNEL_HELD_SEED` first skipped the seed search altogether, and the panel above ran that version. Alone, on
+the 182 kernel models that finished in both arms: certified 143 = 143, nodes ratio 1.003, wall ratio 0.983, but on 7
+timed-out models with another incumbent it was worse on 5, and `nvs14` (test configuration) took 20 nodes
+instead of 3. With a 3 s cap instead, on 15 of the changed models twice each: certified 16 = 16 and no consistent
+loss.
 
 `DISCOPT_HEUR_FIRST_ROUTE_SKIP` alone, on the 75 of 220 convex-routed models where the phase's own proof fails: certified 69 = 69, wall ratio
 1.013 (sd of the log 0.112), 0 wrong in 298 comparisons. It is kept ON because `ibs2` needs it.

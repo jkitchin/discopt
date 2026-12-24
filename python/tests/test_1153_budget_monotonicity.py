@@ -496,6 +496,14 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
     ),
     (
         "solver.py",
+        "and time.perf_counter() - t_run > 0.5 * (t_start + float(time_limit) - t_run)",
+        1,
+        # #2892: a test on a run that has ended, not a grant: did it use at least half of
+        # the time it had, so that its result is reported instead of a tree on the rest.
+        "split",
+    ),
+    (
+        "solver.py",
         "< _KERNEL_SUBLEVEL_SEARCH_MIN_LEFT * float(time_limit)",
         1,
         # #2610: a start condition, not a grant: under half the limit left, the open-box

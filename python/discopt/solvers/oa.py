@@ -8838,6 +8838,7 @@ def solve_lp_nlp_bb(
         # The blocks' cuts at a point imply the row's own tangent there, and the row's can
         # mix slopes ten orders apart, which costs the master its certificate (ibs2:
         # ``MilpTinyEntryDecert``). So the row gets no tangent of its own.
+        # :func:`add_split_row_cuts` is the exception.
         own_rows = [True] * n_cons if decomp.oa_cut_mask is None else list(decomp.oa_cut_mask)
         for row_index in separable_epigraph.rows:
             own_rows[row_index] = False
@@ -8880,6 +8881,31 @@ def solve_lp_nlp_bb(
                 {"objective": float(obj)},
                 require_feasible=True,
             )
+
+    def add_split_row_cuts(x_cut: np.ndarray, row_indices: list[int]) -> None:
+        """#2892: the own tangents of split rows ``x_cut`` violates though no block's cut
+        excludes it. The master meets each block's cut and the linking row to its
+        feasibility tolerance, so a row split into ``k`` blocks may be off by ``k + 1``
+        of them, more than the row's own tolerance."""
+        mask = [False] * n_cons
+        for k in row_indices:
+            mask[k] = True
+        _add_oa_cuts(
+            evaluator,
+            x_cut,
+            n_vars,
+            n_cons,
+            decomp.constraint_senses,
+            oa_A_rows,
+            oa_b_rows,
+            True,
+            mask,
+            False,
+            equality_relaxation=equality_relaxation,
+            oa_cut_relaxable=oa_cut_relaxable,
+            cut_provenance=cut_provenance,
+            rows=row_indices,
+        )
 
     def add_oa_cuts_at(x_cut: np.ndarray) -> None:
         if separable_epigraph is not None:
@@ -9084,6 +9110,18 @@ def solve_lp_nlp_bb(
         perspective_row_epigraph=row_epigraph,
         soc_outer=soc_outer,
     )
+
+    def share_deadline(share: float) -> float:
+        """When a #2892 step that may use ``share`` of the time left has to stop: under
+        ``deterministic`` the solve's own deadline (its round limit ends it), so that the
+        master does not depend on machine speed (#912)."""
+        from discopt.solver_tuning import deterministic_active, saturate_role2
+
+        left = _remaining_wall(t_start, time_limit)
+        if not deterministic_active():
+            left = saturate_role2(share * left, share)
+        return time.perf_counter() + left
+
     if separable_epigraph is not None and master.perspective_row_start is not None:
         t_lp = time.perf_counter()
         tangents = separable_epigraph.converge(
@@ -9094,7 +9132,7 @@ def solve_lp_nlp_bb(
             master.b_eq,
             master.bounds,
             master.perspective_row_start,
-            t_lp + _SEPARABLE_LP_SHARE * max(remaining, 0.0),
+            share_deadline(_SEPARABLE_LP_SHARE),
             use_highs=highs_available(),
         )
         if tangents is not None:
@@ -9154,12 +9192,12 @@ def solve_lp_nlp_bb(
             perspective_rows_emitted.add(row_index)
         return rows
 
-    def collect_new_lazy_cuts(
-        start: int, master_x: np.ndarray, *, at_incumbent: bool = False
+    def collect_violated_oa_rows(
+        start: int, master_x: np.ndarray
     ) -> list[tuple[np.ndarray, float]]:
-        rows: list[tuple[np.ndarray, float]] = list(collect_new_perspective_rows(master_x))
+        """The stored OA rows from ``start`` on that ``master_x`` violates."""
+        rows: list[tuple[np.ndarray, float]] = []
         n_master = len(master.c)
-        master_x = np.asarray(master_x, dtype=np.float64)
         x_finite = bool(np.isfinite(master_x).all())
         for idx in range(start, len(oa_A_rows)):
             relaxable = bool(oa_cut_relaxable[idx]) if idx < len(oa_cut_relaxable) else True
@@ -9191,6 +9229,15 @@ def solve_lp_nlp_bb(
                 row = np.zeros(n_master, dtype=np.float64)
                 row[cols] = vals
                 rows.append((row, rhs))
+        return rows
+
+    def collect_new_lazy_cuts(
+        start: int, master_x: np.ndarray, *, at_incumbent: bool = False
+    ) -> list[tuple[np.ndarray, float]]:
+        rows: list[tuple[np.ndarray, float]] = list(collect_new_perspective_rows(master_x))
+        n_master = len(master.c)
+        master_x = np.asarray(master_x, dtype=np.float64)
+        rows.extend(collect_violated_oa_rows(start, master_x))
         # #2021 §3: at an incumbent a returned row REJECTS the point and rebuilds
         # the HiGHS tree. A split-row epigraph row can be violated through its
         # auxiliary ``s`` columns alone, with the incumbent's ``x`` feasible, so
@@ -9199,7 +9246,8 @@ def solve_lp_nlp_bb(
         # A separable block (#2892) carries its rows' only cuts, so there a point that
         # violates one of those rows is separated too.
         if separable_epigraph is not None:
-            if not at_incumbent or rows or separable_epigraph.violated(master_x, evaluator):
+            broken = separable_epigraph.violated(master_x, evaluator) if at_incumbent else []
+            if not at_incumbent or rows or broken:
                 rows.extend(
                     separable_epigraph.separate(
                         master_x,
@@ -9209,6 +9257,12 @@ def solve_lp_nlp_bb(
                         tol=1e-9 if at_incumbent else 1e-6,
                     )
                 )
+            if broken and not rows:
+                first = len(oa_A_rows)
+                broken = separable_epigraph.scaled_rows(master_x[:n_vars], evaluator, broken)
+                if broken:
+                    add_split_row_cuts(master_x[:n_vars], broken)
+                    rows.extend(collect_violated_oa_rows(first, master_x))
         elif not at_incumbent or rows:
             rows.extend(collect_split_row_epigraph_rows(master_x))
         return rows
@@ -9649,8 +9703,7 @@ def solve_lp_nlp_bb(
                 len(master.c), cast(int, master.perspective_row_start)
             ),
             use_highs=highs_available(),
-            deadline=time.perf_counter()
-            + _MASTER_ROUNDS_SHARE * max(float(time_limit) - (time.perf_counter() - t_start), 0.0),
+            deadline=share_deadline(_MASTER_ROUNDS_SHARE),
         )
         logger.info("LP/NLP BB master rounds (#2892): %s", master_rounds_stats)
         master.A_ub = cast(sp.csr_matrix, lazy_kwargs["A_ub"])

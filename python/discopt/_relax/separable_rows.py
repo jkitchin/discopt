@@ -706,11 +706,19 @@ class SeparableRowEpigraph:
         self.offered += len(which)
         return self._matrix(which, n_master, start)
 
-    def violated(self, master_x, evaluator: Any, tol: float = 1e-6) -> bool:
-        """Whether the model point in ``master_x`` violates one of the split rows."""
+    def violated(self, master_x, evaluator: Any, tol: float = 1e-6) -> list[int]:
+        """The split rows that the model point in ``master_x`` violates."""
         x = np.asarray(master_x, dtype=np.float64).ravel()[: self.n_vars]
         g = self._signs * np.asarray(evaluator.evaluate_constraints(x))[self.rows]
-        return not bool(np.all(g <= tol))
+        return [r for r, ok in zip(self.rows, g <= tol) if not ok]
+
+    def scaled_rows(self, x, evaluator: Any, rows: Sequence[int]) -> list[int]:
+        """Those of ``rows`` whose own tangent at ``x`` has no slope past
+        :data:`_MAX_SLOPE`. A steeper one costs the master its certificate, and leaving a
+        tangent out only keeps the master a weaker relaxation."""
+        jac = sp.csr_matrix(evaluator.evaluate_jacobian(np.asarray(x, dtype=np.float64)))
+        steep = abs(jac).max(axis=1).toarray().ravel()
+        return [r for r in rows if steep[r] <= _MAX_SLOPE]
 
     def separate(
         self, master_x, n_vars: int, n_master: int, start: int, tol: float = 1e-6

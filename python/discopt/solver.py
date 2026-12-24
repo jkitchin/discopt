@@ -2383,6 +2383,8 @@ def _root_lp_probe_tight_enabled() -> bool:
 # tanksize even at 20k nodes — so we use the NLP heuristics the trusted path already
 # uses to seed its first incumbent.)
 _NATIVE_SEED_HEURISTIC_S = 12.0
+#: And when the solve already holds a verified point (#2892): it then only looks for a better one.
+_NATIVE_SEED_HELD_S = 3.0
 
 #: #2421: the seed's share of the remaining budget under ``DISCOPT_KERNEL_REAL_POW``
 #: (see :func:`_kernel_seed_gate_enabled`).
@@ -4421,6 +4423,7 @@ def _native_kernel_seed(
     source=None,
     nlp_options=None,
     stop_at=None,
+    max_seconds=None,
 ):
     """Return ``(internal_value, point)`` — a genuinely-attained incumbent to seed the
     native solve (``internal_value`` in kernel-internal minimize units, ``point`` the
@@ -4443,10 +4446,11 @@ def _native_kernel_seed(
     ``stop_at`` (#2421, ``DISCOPT_KERNEL_SEED_ROOT_PROBE``): ``(root_bound, tol)``
     in internal units, ``tol`` a function of the incumbent; the first verified
     candidate within ``tol(best)`` of the kernel's root bound (the bound attained)
-    ends the search."""
+    ends the search. ``max_seconds`` caps it below :data:`_NATIVE_SEED_HEURISTIC_S`."""
     # Absolute perf_counter() deadline, so the absolute form (_role2_deadline), not
     # _role2_horizon, whose deterministic value is a *duration* (#2091).
-    deadline = _role2_deadline_inf(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))
+    seed_s = min(_NATIVE_SEED_HEURISTIC_S, math.inf if max_seconds is None else max_seconds)
+    deadline = _role2_deadline_inf(time.perf_counter() + float(seed_s))
     if outer_deadline is not None:
         deadline = min(deadline, float(outer_deadline))
         if _kernel_seed_gate_enabled():
@@ -5127,10 +5131,12 @@ def _heur_first_seed_point(model, n: int, source) -> Optional[np.ndarray]:
 def _kernel_held_seed_enabled() -> bool:
     """``DISCOPT_KERNEL_HELD_SEED`` (#2892; default ON, ``=0`` opts out), read at call time.
 
-    ON: a kernel run that starts with the heuristics-first point does not run its own seed
-    search (up to :data:`_NATIVE_SEED_HEURISTIC_S`), whose purpose is a first point; the
-    tree's primal hooks look for better ones beside the search. OFF: it runs regardless. On
-    ``wager`` it took 9 s of a 30 s solve that already held a point."""
+    ON: a kernel run that starts with the heuristics-first point gives its own seed search
+    :data:`_NATIVE_SEED_HELD_S` instead of :data:`_NATIVE_SEED_HEURISTIC_S`: the search is
+    for a first point, and only a better one is still of use. OFF: the full time regardless.
+    On ``wager`` it took 9 s of a 30 s solve that already held a point. Skipping it was
+    tried: as many certificates, but worse points on 5 of 7 timed-out models that differed,
+    and 20 nodes for 3 on ``nvs14``."""
     from discopt._lp_dive import strict_flag
 
     return strict_flag("DISCOPT_KERNEL_HELD_SEED")
@@ -5350,6 +5356,7 @@ def _try_native_kernel_sublevel(
         holds
         and _kernel_sublevel_keep_enabled()
         and math.isfinite(float(time_limit))
+        and not _tuning().deterministic
         and time.perf_counter() - t_run > 0.5 * (t_start + float(time_limit) - t_run)
     ):
         # #2892: the run passed the stall test and used the budget, so there is no tree
@@ -5716,10 +5723,11 @@ def _try_native_spatial_kernel(
             _hf_seed = (sign * float(_hf_obj) - off, _hf_x)
     if _probe_seed is not None:
         initial_incumbent, seed_point = _probe_seed
-    elif _hf_seed[0] is not None and _kernel_held_seed_enabled():
-        HEUR_FIRST_STATS["kernel_seed_search_skipped"] += 1
-        initial_incumbent, seed_point = _hf_seed
     else:
+        _seed_max_s = None
+        if _hf_seed[0] is not None and _kernel_held_seed_enabled():
+            HEUR_FIRST_STATS["kernel_seed_search_capped"] += 1
+            _seed_max_s = _NATIVE_SEED_HELD_S
         initial_incumbent, seed_point = _native_kernel_seed(
             model,
             np.asarray(lb, dtype=np.float64)[:n_vars],
@@ -5731,6 +5739,7 @@ def _try_native_spatial_kernel(
             source=source,
             nlp_options=nlp_options,
             stop_at=_seed_stop_at,
+            max_seconds=_seed_max_s,
         )
     # #2436: the trivial point when the seed found nothing better.
     if _trivial_seed[0] is not None and (
@@ -19448,9 +19457,20 @@ def _heur_first_point(
     if dive is not None and _heur_first_dive_ends_enabled():
         token = _HEUR_FIRST_DIVE.set(dive)
         try:
-            return _heur_first_point(model, time_limit, nlp_options, solve_t0, convex_checked)
+            return _heur_first_phase(model, time_limit, nlp_options, solve_t0, convex_checked)
         finally:
             _HEUR_FIRST_DIVE.reset(token)
+    return _heur_first_phase(model, time_limit, nlp_options, solve_t0, convex_checked)
+
+
+def _heur_first_phase(
+    model: Model,
+    time_limit: float,
+    nlp_options: Optional[dict],
+    solve_t0: Optional[float],
+    convex_checked: bool,
+) -> Optional[tuple[np.ndarray, float, str]]:
+    """:func:`_heur_first_point`'s body, with the dive to ask in :data:`_HEUR_FIRST_DIVE`."""
     t0 = time.perf_counter()
     budget, ext, ext_until = _heur_first_budgets(time_limit, t0, solve_t0)
     if not np.isfinite(budget) or budget <= 0.0:

@@ -141,3 +141,26 @@ def test_flag(monkeypatch):
     monkeypatch.setenv("DISCOPT_OA_SEPARABLE_ROWS", "maybe")
     with pytest.raises(ValueError):
         separable_rows_enabled()
+
+
+def test_a_point_every_block_admits_is_still_cut():
+    """(4, 4) violates the row by 8e-6, more than its tolerance, but each block's cut and
+    the row that adds them up only by their own: the master kept it and the route ended
+    without a certificate. The optimum is at (4, 3) or (3, 4)."""
+    m = dm.Model("spread")
+    v = m.integer("v", shape=(2,), lb=0, ub=4)
+    s = m.continuous("s", lb=0.0, ub=1e6)
+    m.subject_to(dm.sum(v) >= 2)
+    m.subject_to(v[0] ** 2 + v[1] ** 2 + s <= 32.0 - 8e-6)
+    m.minimize(-(v[0] + v[1]) - s / 30000.0)
+    r = solve_lp_nlp_bb(m, time_limit=60)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(-7.0 - 7.0 / 30000.0, abs=1e-3)
+
+
+def test_deterministic_solves_repeat():
+    runs = [_model().solve(time_limit=60, deterministic=True) for _ in range(2)]
+    assert runs[0].status == "optimal"
+    assert runs[0].node_count == runs[1].node_count
+    assert runs[0].objective == runs[1].objective
+    assert runs[0].bound == runs[1].bound
