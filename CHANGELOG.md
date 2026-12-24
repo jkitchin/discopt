@@ -1063,6 +1063,19 @@ The release procedure that produces these entries is documented in
   the reduction after 33 minutes; it now ends at 400 s, and the reduction stops at its 10 s
   cap.
 
+### Known issues
+
+- **MINLPLib `fo7` finds no feasible point in 40 s on Linux CI runners (#2881).** This
+  started with #2797, which keeps exactly affine rows in the OA master (36 rows become 47).
+  On the CI runners neither the tree nor the HiGHS primal phase finds a point on the larger
+  master within the budget. On macOS a point is still found. No run returned a wrong bound.
+  The slow-lane test checks the bound on every run and is marked expected-fail only when
+  no point comes back.
+- **The `maxmineig2` slow-lane tests miss their certificate on some CI runners.** Two of
+  the four slow-lane runs for this release failed the same way: the feasibility pump finds
+  0.395507, but the run ends with 0.395589 and an uncertified gap of 2.2e-4. The other two,
+  and five bisect runs of the same tests, passed. The answer is never wrong; the certificate is withdrawn.
+
 ### Retracted
 
 - **The 0.17.0 known issue "MINLPLib `oil2` certifies about 5x slower than in 0.16.0"

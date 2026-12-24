@@ -32,12 +32,15 @@ discopt followed a 4-phase development plan. Phases 1-4 are complete. Phases 5-8
 > - **The pure-JAX IPM (T17) has been retired**, so T9a's "replaced by T17" no
 >   longer describes anything live. `nlp_solver="ipm"` survives only as a
 >   back-compat alias. The NLP backends are `pounce` and `cyipopt`.
-> - **HiGHS is not the per-node LP engine** (T7). The MINLP default is the
->   in-house Rust primal/dual simplex. HiGHS *is* a core dependency again
->   (`highspy>=1.16`): pure LP/MILP models are routed to it with
->   discopt-verified certificates (`milp_backend="native"` or
->   `DISCOPT_LP_MILP_BACKEND=rust` opts out), and the convex-MINLP route uses a
->   HiGHS master. Phase 8's "eliminate HiGHS" goal is superseded; see its header.
+> - **HiGHS is not the per-node LP engine** (T7), and since v0.18.0 it is not
+>   the default anywhere else either. The MINLP per-node default is the in-house
+>   Rust primal/dual simplex, and `DISCOPT_LP_ENGINE=auto` (the default) also
+>   sends pure LP, pure MILP and IIS to the Rust engine (#2868), re-solving on
+>   HiGHS only when the Rust route returns `error` and `highspy` imports.
+>   `DISCOPT_LP_ENGINE=highs` is the opt-in. `highspy` stays a core dependency
+>   for that fallback, the opt-ins and the convex route's SOC outer block. The
+>   convex-MINLP OA master is the in-house lazy master (#2237).
+>   Phase 8's "eliminate HiGHS" goal is superseded; see its header.
 
 ## Phase 1: Working Solver (complete)
 
