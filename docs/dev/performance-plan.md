@@ -29604,9 +29604,9 @@ reference, 23 certified; the one missing is `chenery`, which ran beside a test r
 out of 30 s. On a slower host it certified at 30 s in 0 of 3 runs after the merge of 0.18.0 and 1 of 2
 before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was still open.
 
-## 228. Six causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
+## 228. Seven causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
 
-Entry experiments of the issue's W1 to W5 on x86-64 (4 cores), MINLPLib unless stated. Built: W3, W4, W5, and W6 and W7, found on the way. Not built:
+Entry experiments of the issue's W1 to W5 on x86-64 (4 cores), MINLPLib unless stated. Built: W3, W4, W5, and W6, W7 and W8, found on the way. Not built:
 W2, which met its kill criterion, and W1, which section 227 left with nothing it can close.
 
 **W1, half-open columns in the native kernel: 4 of the 7 are done by section 227, the rest NOT BUILT.** Re-measured
@@ -29722,9 +29722,41 @@ every multiplier (4.7 million attempts under a profiler): a real cost, fixed (0.
 screen LP with the whole solve as its limit, and that LP took 19.8 s. The gate now gets 10% of what is left, at most
 3 s. Of 92 open-box models, 11 reach the gate; the one accepted needs 0.01 s. `pinene50` has its optimum value 19.872 and 7 nodes again.
 
-**What is left of the 35, and why this issue stops here.** At 30 s 10 certify on the final code (`ex7_3_4`, `ex8_1_5`, `ex8_1_6`,
+**W8, log terms collected by argument (`DISCOPT_COLLECT_LOG_TERMS`).** `ex6_2_14` had been filed as "no single cause", and its 6 nodes
+per second read as slow nodes. It is neither. The native kernel ran 14,935 nodes at 1,700 per second and declined: it had called a
+point tight whose lifted objective was -2.92 where the model's is above -0.70. Presolve writes `x*log(x/(a*x + y))` as a `centropy`
+node, and the kernel, built without the convex lift, gives that column an interval and no defining term, so its bound cannot
+converge; the solve then restarted in the Python tree. Splitting each quotient and adding up the multipliers of every log
+argument leaves a few univariate `t*log(t)` atoms and one-column products. The value is the same (1.5e-15 over 50 points).
+
+| 30 s | before | after | SCIP |
+|---|---|---|---|
+| `ex6_2_14` | open, bound -3.61 of -0.695 | 165 nodes, 1 s | 24,151 nodes, 42 s |
+| `ex6_2_9`, `ex6_2_10`, `ex6_2_11`, `ex6_2_12` | open | 511 to 847 nodes, 1 to 2 s | |
+| `ex6_2_13` | bound -0.529 | bound -0.21632 of -0.21621 | |
+| `ex6_2_5` | bound -650 | bound -145 of -70.8 | |
+| `cesam2cent` | bound -1,734 | bound 0.495 of 0.508 | |
+
+These are all the MINLPLib objectives (`.nl` files up to 1 MB) it changes. Constraint rows were tried and dropped: `contvar` 398,543 -> 411,497, `hda`
+-141,697 in three runs of three against one of three without, no certificate.
+
+**Falsified: "the rest of that group is slow nodes".** The claim came from nodes per second over the whole solve. On `forest` the bound never leaves the root's
+20,417,192, which is SCIP's root too with its cuts off; SCIP reaches 16.1e6 only with RLT and aggregation c-MIR together
+(either alone: 20,417,192). `heatexch_spec2` spends 15.6 of 20 s in local NLPs and its kernel gets one run of about 2.5 s;
+SCIP needs 28,831 nodes and 40 s. `ex7_3_5` spends its time in local NLPs, and its bound is 0.
+
+**Falsified: root MIP cuts in the native kernel, the narrower item SP-5 left open.** Aggregated and tableau c-MIR on the root LP, up to 20
+rounds, binding cuts kept as fixed rows. 25 s, one run each, bound at the end, without -> with:
+`ex1233` root 46,556 -> 98,800 (SCIP 134,684) but 144,850 -> 136,986; `ghg_1veh` root 1.53 -> 1.66, 7.506 -> 7.469;
+`forest` no root gain, half the nodes. A better root did not become a better tree. Not kept.
+
+**The incumbent on `p_ball_30b_5p_2d_m`.** 0.291435 is below SCIP's proven 0.291626 with the same integers. One row is over by 9.8e-5; its
+coefficients are 101, so it is inside the relative tolerance (1e-6 of the row's scale). Not a wrong answer.
+
+**What is left of the 35.** SCIP proves 23 of the 25 that discopt does not reliably close within 60 s (not `flay05m` and `waterund11`), so these reasons say what was
+tried, not that the models are out of reach. At 30 s 11 certify on the final code (`ex6_2_14`, `ex7_3_4`, `ex8_1_5`, `ex8_1_6`,
 `hybriddynamic_varcc`, `squfl015-060`, `ann_compressor_exp`, `ann_peaks_exp`, `gilbert`, `watercontamination0202r`, `emfl050_3_3`);
-`clay0205m` did in one run (29.8 s) and not in another. No bound passed a reference. The other 24:
+`clay0205m` did in one run (29.8 s) and not in another. No bound passed a reference. The other 23:
 
 | models | reason |
 |---|---|
@@ -29735,7 +29767,7 @@ screen LP with the whole solve as its limit, and that LP took 19.8 s. The gate n
 | `powerflow0009r` | moment cuts, #2896 |
 | `hvb11` | SP-8: the time goes before the tree |
 | `waterund08`, `waterund11` | W7 closes most of the gap. At 100 s and 44,635 nodes `waterund08` is still at 164.427 (needs 164.473; SCIP 821 nodes) |
-| `gsg_0001`, `ghg_1veh`, `ex1233`, `forest`, `heatexch_spec2`, `pooling_digabel16`, `ex6_2_14` | no single component explains them |
+| `gsg_0001`, `ghg_1veh`, `ex1233`, `forest`, `heatexch_spec2`, `pooling_digabel16` | no single component explains them; see the falsified items above |
 
 Falsified on the last two rows: on `waterund08` no single SCIP component is essential (separators off 2,451 nodes, OBBT off 1,841, presolve off
 1,103), and stripped of all three SCIP still needs only 5,671. Its nodes are not better: on boxes from 0.2 to 0.002 of the domain around the

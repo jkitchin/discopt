@@ -57,6 +57,7 @@ from discopt.modeling.core import (
     IndexExpression,
     MatMulExpression,
     Model,
+    ObjectiveSense,
     Parameter,
     SumExpression,
     SumOverExpression,
@@ -1491,6 +1492,37 @@ def _reciprocal_atoms_enabled() -> bool:
     return os.environ.get("DISCOPT_RECIPROCAL_ATOMS", "1") != "0"
 
 
+def _collect_logs_enabled() -> bool:
+    """``DISCOPT_COLLECT_LOG_TERMS`` (#2893): split ``x*log(a/b)`` and add up the
+    multipliers of each log argument (:mod:`discopt._relax.log_collection`). Default ON
+    since its panel (performance-plan section 228); ``=0`` opts out. Read at call time."""
+    import os
+
+    return os.environ.get("DISCOPT_COLLECT_LOG_TERMS", "1") != "0"
+
+
+def _collect_objective_logs(
+    objective, model: Model, tick: Callable[[], None] | None = None
+) -> Expression:
+    """The objective's expression after
+    :func:`~discopt._relax.log_collection.collect_log_terms`, except when it is already
+    certified convex in its own sense: the collected form is a difference of convex terms,
+    so the certificate, and the convex route with it, would be lost.
+
+    Objectives only. On constraint rows the panel had one looser bound (hda) against one
+    tighter (contvar) and no certificate."""
+    from discopt._relax.convexity import Curvature, classify_expr
+    from discopt._relax.log_collection import collect_log_terms
+
+    expr = objective.expression
+    new = collect_log_terms(expr, model, tick)
+    if new is expr:
+        return expr
+    maximize = objective.sense == ObjectiveSense.MAXIMIZE
+    good = Curvature.CONCAVE if maximize else Curvature.CONVEX
+    return expr if classify_expr(expr, model) == good else new
+
+
 def _positive_scalar(e: Expression) -> float | None:
     """The value of *e* when it is a finite positive scalar constant, else ``None``."""
     if isinstance(e, Constant) and e.value.ndim == 0:
@@ -1880,8 +1912,13 @@ def _has_factorable_work_inner(
     # time limit was consulted.
     budget = pass_distribution_budget()
     try:
-        if model._objective is not None and scan(model._objective.expression):
-            return True
+        if model._objective is not None:
+            if _collect_logs_enabled() and (
+                _collect_objective_logs(model._objective, model) is not model._objective.expression
+            ):
+                return True
+            if scan(model._objective.expression):
+                return True
         for c in model._constraints:
             # #1456 item 2. Abstaining here is the same answer the scan gives
             # when it finds nothing, so it costs structure recognition and never
@@ -2821,6 +2858,8 @@ def _rebuild_and_lift(
     # objective so only the lifts apply.
     if not clear_only and new_model._objective is not None:
         obj_expr = new_model._objective.expression
+        if _collect_logs_enabled():
+            obj_expr = _collect_objective_logs(new_model._objective, new_model, lifter.tick)
         if keep_reciprocals:
             obj_expr = _reciprocal_atoms(obj_expr, new_model, lifter)
         obj_expr = _prelift_call_powers(obj_expr, new_model, lifter)
