@@ -5299,8 +5299,30 @@ def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
             ctx.register_product([a, b], w)
         return w
 
+    # With no column to spend (``rlt_lineq_max = 0``, the default) a row is kept only
+    # for a multiplier whose product with *every* variable of the row exists already, so
+    # intersect the variables' product partners instead of trying every multiplier. Same
+    # rows in the same order; trying them all was rows x multipliers (#2893, pinene50:
+    # 0.45 s -> 0.04 s per build, six builds in its start-up).
+    partners: dict[int, set[int]] = {}
+    if cap <= 0:
+        for a, b in prod:
+            partners.setdefault(a, set()).add(b)
+            partners.setdefault(b, set()).add(a)
+
+    def _row_multipliers(terms: dict[int, float]) -> list[int]:
+        if cap > 0:
+            return sorted(multipliers)
+        found = set(multipliers)
+        for i in terms:
+            found &= partners.get(i, set())
+            if not found:
+                break
+        return sorted(found)
+
     for terms, const in rows:
-        for j in sorted(multipliers):
+        ctx.poll_abort("linear-equality RLT")
+        for j in _row_multipliers(terms):
             ctx.poll_abort("linear-equality RLT")
             row: dict[int, float] = {}
             ok = True

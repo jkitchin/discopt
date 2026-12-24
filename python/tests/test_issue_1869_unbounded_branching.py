@@ -68,6 +68,8 @@ def test_flag_off_drains_unresolved(name, monkeypatch):
     # end (haverly: 7 re-solves, all bounded, certifying -400; see the test below),
     # so it is pinned off too.
     monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "0")
+    # #2893: with its products distributed haverly certifies without the open column.
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     r = _solve(name)
     assert not r.gap_certified
     assert r.termination == "unresolved", r.termination
@@ -85,6 +87,7 @@ def test_widened_resolve_certifies_the_dead_end(monkeypatch):
     monkeypatch.setenv("DISCOPT_DEFINED_VARS", "0")
     monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
     monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "1")
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     ML.TOLERANCE_WIDEN_OUTCOMES.clear()
     r = _solve("haverly")
     opt = OPTIMA["haverly"]

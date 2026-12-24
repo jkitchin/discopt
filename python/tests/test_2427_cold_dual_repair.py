@@ -121,12 +121,14 @@ def test_repair_never_exceeds_the_lp_optimum_on_random_lps():
 @pytest.mark.skipif(not _HDA.exists(), reason="hda.nl not in the corpus")
 def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch):
     """Fails before the change: hda's root ran the cold primal's 51k+ phase-1 pivots
-    (25.8 s) and certified -7062.8463598416."""
+    (25.8 s) and certified -7062.8463598416. That value is of the undistributed
+    relaxation, so distribution (default ON since #2893, root -7062.8513) is pinned off."""
     from discopt._relax.mccormick_lp import MccormickLPRelaxer
     from discopt._rust import profile_counters_py, profile_reset_py
     from discopt.modeling.core import from_nl
 
     monkeypatch.delenv("DISCOPT_LP_COLD_DUAL_REPAIR", raising=False)
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     m = from_nl(str(_HDA))
     lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in m._variables])
     ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in m._variables])

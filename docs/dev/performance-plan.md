@@ -11476,7 +11476,7 @@ row say what would graduate it.
 and `DISCOPT_RLT_LINEQ_MAX` defaults to 0 (existing products only). Each `=0`
 restores the legacy path; `DISCOPT_RLT_LINEQ_MAX=4096` restores lifting.
 `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS` stays off, with the sharing gate kept for
-whoever takes up the hda interaction.
+whoever takes up the hda interaction. (Graduated in section 228: the interaction is gone.)
 
 ## 84. #1934 follow-up: array variables reach the native spatial kernel (2026-10-25)
 
@@ -29604,9 +29604,9 @@ reference, 23 certified; the one missing is `chenery`, which ran beside a test r
 out of 30 s. On a slower host it certified at 30 s in 0 of 3 runs after the merge of 0.18.0 and 1 of 2
 before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was still open.
 
-## 228. Four causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
+## 228. Six causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
 
-Entry experiments of the issue's W1 to W5 on x86-64 (4 cores), MINLPLib unless stated. Built: W3, W4, W5. Not built:
+Entry experiments of the issue's W1 to W5 on x86-64 (4 cores), MINLPLib unless stated. Built: W3, W4, W5, and W6 and W7, found on the way. Not built:
 W2, which met its kill criterion, and W1, which section 227 left with nothing it can close.
 
 **W1, half-open columns in the native kernel: 4 of the 7 are done by section 227, the rest NOT BUILT.** Re-measured
@@ -29681,5 +29681,64 @@ The bound on `emfl050_5_5`, 18.91363, is above MINLPLib's best value 18.91165. T
 the squared cones only to a tolerance: Clarabel's optimum of the cone program is 18.913632957. The same holds for the
 other three.
 
-**Not addressed.** Clusters B and C of the issue (`m7_*`, `flay05m`, `clay0205*`, `squfl*`; `gsg_0001`, `waterund*`, ...)
-have no isolated cause yet, and `hvb11` and `portfol_robust100_09` were not studied.
+**W6, quotients with a constant numerator (`DISCOPT_RECIPROCAL_ATOMS`, `DISCOPT_KERNEL_UNI_REVERSE`).** Added after the
+issue's five items. The `ann_*_exp` networks write `tanh` as `1 - 2/(exp(2x) + 1)`. SCIP closes `ann_compressor_exp` in 133 nodes, and
+without its nonlinear propagation not in 13,976, which pointed at propagation. The cause was
+`_clear_divisions`: it turns `r = 2/(e + 1)` into `r*e + r == 2`, and bounding `r` from that subtracts two correlated
+terms. A box 0.001 wide in the model's one free variable left the second layer's arguments 2.4 wide. Now `c/D` with a
+sign-definite `D` stays `c * D**-1`, a logistic `c/(a exp(u) + b)` becomes a `tanh` (one bounded atom; the `exp` of
+`ann_peaks_exp` reaches 5.8e18, past the kernel's coefficient range), and node propagation carries a bound on
+`w = f(t)` back to `t` for monotone atoms. The `tanh` form is not used where the quotient's relative accuracy matters (inside a
+`log`, a root, a power, a denominator), because `1 - tanh(t)` is 0 in doubles from `t = 19`. On three generated
+two-layer networks: 791/316/1,901 nodes -> 157/49/339 with the rewrite -> 21/12/73 with the reverse step too (reverse
+step alone: 697/150/1,247).
+
+| 30 s | before | after |
+|---|---|---|
+| `ann_compressor_exp` | open, 5,839 nodes | 161 nodes, 4 s |
+| `ann_peaks_exp` | open, bound -147.4 of -6.563 | 2,641 nodes, 11 s |
+| `ann_fermentation_exp` | 283 nodes, 26 s | 11 nodes, 1 s |
+| `chenery` | open | 1,553 nodes, 10 s |
+
+Panels, 30 s, interleaved, 3 jobs, arms off / rewrite / rewrite and reverse. The 64 models with such a quotient outside
+the convex layout family: certified 30 / 32 / 33, none lost, nodes where both ends certify 29,537 -> 11,779, wall 96 ->
+68 s. The in-repo corpus plus a sample of 65 models with a univariate atom: 88 / 89 / 88 of 136. The rows that differ there
+(`batchs121208m`, `cvxnonsep_normcon30`, `rsyn0810m04m`) are convex-route runs that end at 29 to 31 s; alone on the machine
+`rsyn0810m04m` takes the same 266 nodes in every arm. Fourteen of the 49 layout
+models (`area/width` quotients), with W7 on as well: 7 certified in both arms, bounds up or down by under 2.
+
+**W7, affine products distributed over shared pairs (`DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS`, from #1944).** `waterund*` has rows
+`x0*(x50 - x30) = c` next to rows with `x0*x50` and `x0*x30`. SCIP expands the first; discopt relaxed it as a separate product. The
+flag for this existed and was off for one reason, hda's raw-box root (section 83). That reason is gone: the root certifies
+-7,062.85 with distribution on or off and the row filter on or off. Panel on the 54 models where it acts (one or two of each
+large family): certified 13 -> 15 (`ex5_2_5` 22,815 nodes and open -> 1 node, `nous1` 18 s), none lost. Bounds of the open ones, off -> on:
+`waterund08` 163.71 -> 164.41 (of 164.49), `waterund11` 103.16 -> 104.73 (104.89), `waterund17` 153.4 -> 156.2 (157.1),
+`ex8_3_2` to `ex8_3_5` -10 -> -0.58 to -5.8. Looser: `waterund25` 381.5 -> 376.8, `ex8_4_8_bnd` 0.57 -> 0.51, `hda` at the limit.
+
+The panel also showed `pinene50` losing its bound and its incumbent, and repeats on a quiet machine confirmed it. First guess,
+new columns: falsified, all 300 pairs are shared. Second guess, `_emit_linear_equality_rlt`, which tried every row with
+every multiplier (4.7 million attempts under a profiler): a real cost, fixed (0.45 -> 0.04 s per build, relaxation byte-identical on 115 models,
+30 with such rows), but not the cause. The cause was one LP: the clamped-kernel gate (`relaxation_floor`) solved its
+screen LP with the whole solve as its limit, and that LP took 19.8 s. The gate now gets 10% of what is left, at most
+3 s. Of 92 open-box models, 11 reach the gate; the one accepted needs 0.01 s. `pinene50` has its optimum value 19.872 and 7 nodes again.
+
+**What is left of the 35, and why this issue stops here.** At 30 s 10 certify on the final code (`ex7_3_4`, `ex8_1_5`, `ex8_1_6`,
+`hybriddynamic_varcc`, `squfl015-060`, `ann_compressor_exp`, `ann_peaks_exp`, `gilbert`, `watercontamination0202r`, `emfl050_3_3`);
+`clay0205m` did in one run (29.8 s) and not in another. No bound passed a reference. The other 24:
+
+| models | reason |
+|---|---|
+| `m7_ar2_1`, `m7_ar3_1`, `m7_ar5_1`, `fo7_ar5_1`, `flay05m`, `clay0205hfsg` | big-M layout: about 6x node throughput needed (`scip-parity-plan.md` section 8.2), an engine project |
+| `p_ball_30b_5p_2d_m`, `p_ball_10b_7p_3d_m` | SP-9: SCIP's root bound is 0 too, the rest is throughput |
+| `portfol_shortfall050_68`, `portfol_robust100_09` | SP-12 falsified the missing separators. `portfol_robust100_09` at 30 s has no bound because the SOC master is still running; the in-house master gives -0.1079, and neither certifies in 120 s |
+| `mhw4d`, `wallfix`, `ex7_3_5` | W1: no provable box, or a zero bound inside one |
+| `powerflow0009r` | moment cuts, #2896 |
+| `hvb11` | SP-8: the time goes before the tree |
+| `waterund08`, `waterund11` | W7 closes most of the gap. At 100 s and 44,635 nodes `waterund08` is still at 164.427 (needs 164.473; SCIP 821 nodes) |
+| `gsg_0001`, `ghg_1veh`, `ex1233`, `forest`, `heatexch_spec2`, `pooling_digabel16`, `ex6_2_14` | no single component explains them |
+
+Falsified on the last two rows: on `waterund08` no single SCIP component is essential (separators off 2,451 nodes, OBBT off 1,841, presolve off
+1,103), and stripped of all three SCIP still needs only 5,671. Its nodes are not better: on boxes from 0.2 to 0.002 of the domain around the
+optimum the kernel's one-node bound is within 2.6 of SCIP's at the widest and 0.0005 at the narrowest. Branching settings (pseudocost
+weight, split point, SCIP's midness share of a term's violation) move the 6,000-node bound by under 0.07 on `waterund08`,
+and the midness share makes `gsg_0001` worse. Branching on original columns only does not help `gsg_0001` or `ghg_1veh`.

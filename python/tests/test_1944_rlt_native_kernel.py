@@ -435,3 +435,30 @@ def test_default_relaxation_closes_haverly_at_the_root(monkeypatch, case):
     assert out["0"].node_count > 1, out["0"].node_count
     ref = out["0"].objective
     assert abs(out["1"].objective - ref) <= 1e-6 * (1.0 + abs(ref))
+
+
+def test_linear_equality_rlt_tries_only_multipliers_that_can_give_a_row(monkeypatch):
+    """#2893: with no column to spend, the pass visits only multipliers whose products
+    with every row variable exist, and emits the rows the exhaustive scan emits."""
+    from discopt._relax import uniform_relax as ur
+
+    m, *_ = _shared_product_model(0)  # x0 + x1 + x2 == 1, products x_k * y
+    box = (np.zeros(6), np.array([1, 1, 1, 4, 4, 4], dtype=float))
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "1")
+    polls: list = []
+    real = ur._Builder.poll_abort
+    monkeypatch.setattr(
+        ur._Builder, "poll_abort", lambda self, what: (polls.append(what), real(self, what))[1]
+    )
+    base = build_uniform_relaxation(m, box=box)
+    polls.clear()
+    rel = build_uniform_relaxation(m, box=box, rlt_lineq=True)
+    # (x0 + x1 + x2 - 1) * y == 0 as two inequalities; y is the only multiplier.
+    A, A0 = sp.csr_matrix(rel.model._A_ub), sp.csr_matrix(base.model._A_ub)
+    assert A.shape[0] - A0.shape[0] == 2
+    col = rel.bilinear_map
+    want = {col[(0, 3)]: 1.0, col[(1, 3)]: 1.0, col[(2, 3)]: 1.0, 3: -1.0}
+    got = [dict(zip(A[i].indices, A[i].data)) for i in rel.nonenvelope_rows]
+    assert want in got and {k: -v for k, v in want.items()} in got
+    # One poll per equality row and one per multiplier kept, not rows x multipliers.
+    assert polls.count("linear-equality RLT") <= 2

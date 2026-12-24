@@ -46,14 +46,14 @@
 //! feasible points cut. Every endpoint below is now computed in directed rounding,
 //! so the margin is extra slack rather than the only guard.
 
-use crate::bnb::mccormick_patch::{clip_form_interval, NO_FORM_RANGE};
+use crate::bnb::mccormick_patch::{clip_form_interval, Univariate, NO_FORM_RANGE};
 use crate::bnb::spatial_kernel::{
     pad_bound, propagation_robust_enabled, BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec,
     FARKAS_ROBUST_TOL,
 };
 use crate::presolve::directed::{
-    add_down, add_up, div_down, div_up, mul_down, mul_up, powi_down, powi_up, root_down, root_up,
-    sqrt_down, sqrt_up, sub_down, sub_up,
+    add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up, powi_down, powi_up,
+    root_down, root_up, sqrt_down, sqrt_up, sub_down, sub_up,
 };
 
 /// Relative tolerance below which a bound crossing counts as real infeasibility.
@@ -393,6 +393,163 @@ fn propagate_square(
     Some(changed)
 }
 
+/// `DISCOPT_KERNEL_UNI_REVERSE` (#2893): carry a bound on `w = f(t)` back onto `t`
+/// for the univariate atoms ([`uni_preimage`]). Default ON since its panel
+/// (performance-plan section 228); `=0` opts out. Read once.
+pub(crate) fn uni_reverse_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let raw = std::env::var("DISCOPT_KERNEL_UNI_REVERSE").unwrap_or_default();
+        parse_uni_reverse(&raw).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+/// The parse table behind [`uni_reverse_enabled`]; garbage is refused.
+fn parse_uni_reverse(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!(
+            "DISCOPT_KERNEL_UNI_REVERSE={raw:?}: want 1/true/yes/on or 0/false/no/off"
+        )),
+    }
+}
+
+/// Whether `atom` is monotone on the part of `[t_lo, t_hi]` inside its domain, and in
+/// which direction (`true` = nondecreasing). `None`: not monotone there, no deduction.
+fn uni_direction(atom: Univariate, t_lo: f64, t_hi: f64) -> Option<bool> {
+    match atom {
+        Univariate::Sqrt
+        | Univariate::Exp
+        | Univariate::Expm1
+        | Univariate::Tanh
+        | Univariate::Log
+        | Univariate::Log10
+        | Univariate::Log2 => Some(true),
+        Univariate::ScaledExp(c) if c != 0.0 => Some(c > 0.0),
+        Univariate::Pow(p) if p.is_finite() && p != 0.0 => {
+            if p.fract() != 0.0 || t_lo >= 0.0 {
+                // A non-integer power is real on `t >= 0` only.
+                return Some(p > 0.0);
+            }
+            let even = p % 2.0 == 0.0;
+            if t_hi <= 0.0 {
+                Some((p > 0.0) != even)
+            } else if p > 0.0 && !even {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A floating-point estimate of the `t` with `atom(t) = y` on the branch the box is on;
+/// not trusted by [`uni_preimage`], which verifies it. NaN or infinite where none.
+fn uni_inverse_estimate(atom: Univariate, y: f64, t_hi: f64) -> f64 {
+    match atom {
+        Univariate::Sqrt if y >= 0.0 => y * y,
+        Univariate::Exp => y.ln(),
+        Univariate::ScaledExp(c) => (y / c).ln(),
+        Univariate::Expm1 => y.ln_1p(),
+        Univariate::Tanh => y.atanh(),
+        Univariate::Log => y.exp(),
+        Univariate::Log10 => 10f64.powf(y),
+        Univariate::Log2 => y.exp2(),
+        Univariate::Pow(p) => {
+            let r = y.abs().powf(1.0 / p);
+            let odd = p.fract() == 0.0 && p % 2.0 != 0.0;
+            if odd {
+                r.copysign(y)
+            } else if y < 0.0 {
+                f64::NAN
+            } else if p.fract() == 0.0 && t_hi <= 0.0 {
+                -r
+            } else {
+                r
+            }
+        }
+        _ => f64::NAN,
+    }
+}
+
+/// #2893: an interval holding every `t` of the box `[t_lo, t_hi]` with
+/// `atom(t) in [w_lo, w_hi]`; an end with no deduction is infinite.
+///
+/// The closed-form inverse only proposes an end `T`. It is used after a FORWARD
+/// evaluation, rounded outward by the libm margin, proves `atom(T)` at or past the
+/// bound on `w`: by monotonicity no `t` beyond `T` then satisfies it. A `T` that fails
+/// is moved outward by a doubling step and tried again, and dropped if it never passes.
+fn uni_preimage(atom: Univariate, w_lo: f64, w_hi: f64, t_lo: f64, t_hi: f64) -> (f64, f64) {
+    let open = (f64::NEG_INFINITY, f64::INFINITY);
+    let Some(increasing) = uni_direction(atom, t_lo, t_hi) else {
+        return open;
+    };
+    // `above`: prove `atom(T) >= y`; else prove `atom(T) <= y`.
+    let end = |y: f64, above: bool, outward: f64| -> Option<f64> {
+        let t0 = uni_inverse_estimate(atom, y, t_hi);
+        if !y.is_finite() || !t0.is_finite() {
+            return None;
+        }
+        let mut step = 4.0 * f64::EPSILON * t0.abs().max(1e-300);
+        for _ in 0..32 {
+            let t = t0 + outward * step;
+            // A power other than an odd positive one is monotone on each side of 0 only,
+            // so a proof at `T` covers the box only from the box's own side.
+            let branch = match atom {
+                Univariate::Pow(p) if p < 0.0 || p % 2.0 != 1.0 => {
+                    if p.fract() != 0.0 || t_lo >= 0.0 {
+                        t > 0.0
+                    } else {
+                        t < 0.0
+                    }
+                }
+                _ => true,
+            };
+            let v = atom.f(t);
+            if !branch || !v.is_finite() {
+                return None;
+            }
+            if (above && lib_down(v) >= y) || (!above && lib_up(v) <= y) {
+                return Some(t);
+            }
+            step *= 2.0;
+        }
+        None
+    };
+    let (lo, hi) = if increasing {
+        (end(w_lo, false, -1.0), end(w_hi, true, 1.0))
+    } else {
+        (end(w_hi, true, -1.0), end(w_lo, false, 1.0))
+    };
+    (lo.unwrap_or(open.0), hi.unwrap_or(open.1))
+}
+
+/// The reverse step of `w = atom(cst + sum coeffs*x[cols])`: the range of `w`, relaxed by
+/// `tol` (#2826) as every other term's, pushed back onto the form. `None` = empty box.
+#[allow(clippy::too_many_arguments)]
+fn reverse_univariate(
+    cols: &[usize],
+    coeffs: &[f64],
+    cst: f64,
+    w: usize,
+    atom: Univariate,
+    tol: f64,
+    lo: &mut [f64],
+    hi: &mut [f64],
+) -> Option<bool> {
+    let (t_lo, t_hi) = form_interval(cols, coeffs, cst, lo, hi);
+    let (nlo, nhi) = uni_preimage(
+        atom,
+        pad_bound(lo[w], -1.0, tol),
+        pad_bound(hi[w], 1.0, tol),
+        t_lo,
+        t_hi,
+    );
+    tighten_form_to(cols, coeffs, cst, nlo, nhi, lo, hi)
+}
+
 /// One fixed-width term: forward + guarded reverse. `None` = infeasible.
 fn propagate_env_term(t: &EnvTerm, tol: f64, lo: &mut [f64], hi: &mut [f64]) -> Option<bool> {
     let mut changed = false;
@@ -486,10 +643,9 @@ fn propagate_env_term(t: &EnvTerm, tol: f64, lo: &mut [f64], hi: &mut [f64]) -> 
             cst,
             p,
         } => {
-            // #2142: FORWARD only -- the closed-form aux enclosure, outward widened
-            // (the same one `assemble_node_lp` intersects into the aux bounds). No
-            // reverse step: it would only tighten, and the envelope rows already
-            // carry the w -> x direction into the LP. Omitting it is sound.
+            // #2142: the closed-form aux enclosure, outward widened (the same one
+            // `assemble_node_lp` intersects into the aux bounds), then the reverse
+            // step (#2893, [`uni_reverse_enabled`]).
             let (flo, fhi) =
                 crate::bnb::mccormick_patch::affine_pow_aux_bounds(coeff, cst, lo[x], hi[x], p);
             if flo.is_finite() {
@@ -500,6 +656,10 @@ fn propagate_env_term(t: &EnvTerm, tol: f64, lo: &mut [f64], hi: &mut [f64]) -> 
             }
             if lo[w] > hi[w] + INFEAS_TOL * rel(hi[w]) {
                 return None;
+            }
+            if uni_reverse_enabled() {
+                changed |=
+                    reverse_univariate(&[x], &[coeff], cst, w, Univariate::Pow(p), tol, lo, hi)?;
             }
         }
         EnvTerm::AffineAbs {
@@ -725,8 +885,8 @@ fn propagate_fixpoint_rounds(
                 Some(c) => changed |= c,
             }
         }
-        // 3b. #2421 univariate atoms of an affine form: FORWARD only, the closed-form
-        //     aux enclosure `assemble_node_lp` also intersects (as for `AffinePow`).
+        // 3b. #2421 univariate atoms of an affine form: the closed-form aux enclosure
+        //     `assemble_node_lp` also intersects, then the reverse step (#2893).
         for t in &spec.uni_terms {
             let (t_lo, t_hi) = t.t_interval(lo, hi);
             let (flo, fhi) =
@@ -739,6 +899,12 @@ fn propagate_fixpoint_rounds(
             }
             if lo[t.w] > hi[t.w] + INFEAS_TOL * rel(hi[t.w]) {
                 return false;
+            }
+            if uni_reverse_enabled() {
+                match reverse_univariate(&t.cols, &t.coeffs, t.cst, t.w, t.atom, tol, lo, hi) {
+                    None => return false,
+                    Some(c) => changed |= c,
+                }
             }
         }
         // 4. fixed-width terms.
@@ -1320,8 +1486,9 @@ mod tests {
     }
 
     /// #2826, feasible-point sampling (CLAUDE.md section 5): random specs of rows,
-    /// products, squares, powers, roots and absolute values (all but the forward-only
-    /// `AffinePow` and univariate atoms), with a point that holds each to 0.9 of the
+    /// products, squares, powers, roots and absolute values (all but the
+    /// `AffinePow` and univariate atoms, whose reverse step has its own sampling test,
+    /// `uni_preimage_keeps_every_argument_2893`), with a point that holds each to 0.9 of the
     /// tolerance and a box with edges at or near the point. The point must stay in the
     /// box. With exact deductions (`tol = 0`) it is lost on many of the same specs,
     /// so the sampling does exercise the defect.
@@ -1468,5 +1635,117 @@ mod tests {
             "the sampling never hit the defect: {empty_exact} emptied, {lost_exact} cut"
         );
         println!("kept {kept}; exact deductions emptied {empty_exact}, cut {lost_exact}");
+    }
+
+    /// Every atom [`uni_preimage`] inverts, with an argument range it is monotone on.
+    fn monotone_atoms() -> Vec<(Univariate, f64, f64)> {
+        vec![
+            (Univariate::Sqrt, 0.0, 50.0),
+            (Univariate::Exp, -20.0, 20.0),
+            (Univariate::Expm1, -20.0, 20.0),
+            (Univariate::ScaledExp(-3.5), -10.0, 10.0),
+            (Univariate::ScaledExp(2e-3), -10.0, 10.0),
+            (Univariate::Log, 1e-6, 1e4),
+            (Univariate::Log10, 1e-6, 1e4),
+            (Univariate::Log2, 1e-6, 1e4),
+            (Univariate::Tanh, -25.0, 25.0),
+            (Univariate::Pow(-1.0), 1e-3, 1e3),
+            (Univariate::Pow(-1.0), -1e3, -1e-3),
+            (Univariate::Pow(-2.0), -1e2, -1e-2),
+            (Univariate::Pow(2.0), -1e3, 0.0),
+            (Univariate::Pow(2.0), 0.0, 1e3),
+            (Univariate::Pow(3.0), -1e2, 1e2),
+            (Univariate::Pow(0.6), 0.0, 1e3),
+            (Univariate::Pow(-1.7), 1e-2, 1e2),
+        ]
+    }
+
+    /// #2893 feasible-point sampling (CLAUDE.md section 5): the preimage of a range of
+    /// `w` holding `f(t)` holds `t`, also when `f(t)` is an end of the range (where any
+    /// inward rounding shows), and it is not vacuous.
+    #[test]
+    fn uni_preimage_keeps_every_argument_2893() {
+        let mut state = 0x2893_u64;
+        let mut unit = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut checked, mut finite) = (0usize, 0usize);
+        for (atom, a, b) in monotone_atoms() {
+            for k in 0..4000 {
+                let t = a + (b - a) * unit();
+                let y = atom.f(t);
+                assert!(y.is_finite());
+                let d = unit() * (1.0 + y.abs());
+                let (w_lo, w_hi) = match k % 3 {
+                    0 => (y, y + d),
+                    1 => (y - d, y),
+                    _ => (y, y),
+                };
+                let (l, h) = uni_preimage(atom, w_lo, w_hi, a, b);
+                assert!(
+                    l <= t && t <= h,
+                    "{atom:?} t={t:e} w=[{w_lo:e},{w_hi:e}] -> [{l:e},{h:e}]"
+                );
+                checked += 1;
+                finite += usize::from(l.is_finite() || h.is_finite());
+            }
+        }
+        assert_eq!(checked, 17 * 4000);
+        assert!(finite > checked * 9 / 10, "vacuous: {finite}/{checked}");
+    }
+
+    /// #2893: no deduction where the atom is not monotone or the range says nothing.
+    #[test]
+    fn uni_preimage_abstains_2893() {
+        let open = (f64::NEG_INFINITY, f64::INFINITY);
+        assert_eq!(uni_preimage(Univariate::Sin, 0.0, 0.5, 0.0, 6.0), open);
+        assert_eq!(
+            uni_preimage(Univariate::Pow(-1.0), 0.5, 2.0, -1.0, 1.0),
+            open
+        );
+        assert_eq!(
+            uni_preimage(Univariate::Pow(2.0), 1.0, 4.0, -9.0, 9.0),
+            open
+        );
+        assert_eq!(
+            uni_preimage(Univariate::Exp, -1.0, f64::INFINITY, -5.0, 5.0),
+            open
+        );
+        assert_eq!(uni_preimage(Univariate::Tanh, -1.0, 1.0, -50.0, 50.0), open);
+    }
+
+    /// #2893: a cap on `w = exp(2 x0)` reaches `x0`, through the form's coefficient.
+    #[test]
+    fn reverse_univariate_reaches_the_argument_2893() {
+        let (mut lo, mut hi) = (vec![-5.0, 1.0], vec![5.0, 4.0]);
+        reverse_univariate(
+            &[0],
+            &[2.0],
+            0.0,
+            1,
+            Univariate::Exp,
+            1e-8,
+            &mut lo,
+            &mut hi,
+        )
+        .expect("not empty");
+        assert!((lo[0] - 0.0).abs() < 1e-7 && lo[0] <= 0.0);
+        assert!((hi[0] - 2f64.ln()).abs() < 1e-7 && hi[0] >= 2f64.ln());
+        // A range of `w` the box of `x0` cannot reach is an empty box.
+        let (mut lo, mut hi) = (vec![3.0, 1.0], vec![5.0, 4.0]);
+        assert!(reverse_univariate(
+            &[0],
+            &[2.0],
+            0.0,
+            1,
+            Univariate::Exp,
+            1e-8,
+            &mut lo,
+            &mut hi
+        )
+        .is_none());
     }
 }

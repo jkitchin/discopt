@@ -637,8 +637,8 @@ class SolverTuning:
       vs 387). The warm start graduated (mode 2 is the default, #1949).
 
     **Graduated (#1944)** together with ``rlt_ineq``, with ``rlt_lineq_max = 0``.
-    ``distribute_affine_products`` was in the first bundle panel but stays opt-in
-    (see its docstring). Panel: ``issue1944_rlt_panel.py --with-corpus`` on the
+    ``distribute_affine_products`` was in the first bundle panel and stayed opt-in
+    until #2893 (see its docstring). Panel: ``issue1944_rlt_panel.py --with-corpus`` on the
     warm-start ``main``, ON = lineq + ineq, OFF = both ``=0``. Population: 270
     instances (the in-repo corpus plus every nonconvex polynomial MINLPLib instance
     with at most 60 vars/cons and a proven optimum), 30 s, interleaved, every
@@ -699,20 +699,19 @@ class SolverTuning:
     default only if the lift is declined (``DISCOPT_IPX_CHEAP_FIRST``)."""
 
     distribute_affine_products: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", default=False)
+        default_factory=lambda: _env_flag("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", default=True)
     )
     """Distribute a product of two affine forms over disjoint original variables into
     a sum of bilinear products before relaxing it (``DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS``,
-    default **off**; ``=1`` opts in; #1944).
+    default **on** since #2893; ``=0`` opts out; #1944).
 
-    **Why it is not the default.** It breaks #671's row-filter recovery on hda's
-    raw-box root LP. ``MccormickLPRelaxer.solve_at_node`` at the declared box,
-    lineq rows on: filter on/off certifies -7,063 / -7.0e8 without distribution and
-    -5.6e8 / -5.4e6 with it. That is ``test_hda_root_bound_is_not_the_loose_safe_bound``.
-    The real solve's root is unaffected (-7002.39 both ways after presolve), and
-    the bundle panel with distribution in was cert-clean and net-positive. But the
-    interaction is not understood, so the flag stays opt-in. What would change that:
-    a root cause for the hda interaction and a fix, then the bundle panel re-run.
+    **Why it waited.** With #1944's LP engine it broke #671's row-filter recovery on
+    hda's raw-box root LP: filter on/off certified -7,063 / -7.0e8 without
+    distribution and -5.6e8 / -5.4e6 with it. The LP rescues (#2212, #2236) and the
+    ``MarkowitzSuhl`` pivoting (#2708) have since removed the breakdown: that root now
+    certifies -7,062.85 in all four arms. The panel for #2893 (54 instances on which
+    it acts, 30 s) gained 2 certificates and lost none, with tighter bounds on the
+    ``waterund*`` and ``ex8_3_*`` families.
 
     Without it ``(c + a'x) * (d + b'y)`` is one product ``w = A*B`` whose McCormick
     envelope uses the interval of each whole form. Distributed, it becomes

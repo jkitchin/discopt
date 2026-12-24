@@ -144,6 +144,9 @@ def test_permuted_nous1_has_no_undecided_nodes(monkeypatch, request):
     if os.environ.get("DISCOPT_LP_LOGICAL_DUAL_RESCUE") != "0":
         rerun_with_lp_rescue_off(request, lu_feral=True)
     monkeypatch.delenv(FLAG, raising=False)
+    # With nous1's products distributed (default ON since #2893) no order leaves a node
+    # LP undecided even on that arm, so the retry has nothing to do.
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     orig = _rust.solve_spatial_tree_py
     captured: dict = {}
 

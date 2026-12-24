@@ -4923,6 +4923,13 @@ KERNEL_SEED_GATE_STATS: collections.Counter = collections.Counter()
 #: default path reaches bound 214 in 479 nodes at 60 s).
 _KERNEL_CLAMP_BUDGET_FRAC = 0.5
 
+#: #2893: the share of the remaining budget the clamp route's gate LPs (the screen and the
+#: slab floors) may spend together, and at most this many seconds, as for the sublevel box
+#: (``_KERNEL_SUBLEVEL_BOX_FRAC``). Of 92 open-box MINLPLib models 11 reached the gate: the
+#: one accepted took 0.01 s, and the three over 1.3 s were all refused.
+_KERNEL_CLAMP_GATE_FRAC = 0.1
+_KERNEL_CLAMP_GATE_MAX_S = 3.0
+
 
 def _try_native_kernel_clamped(
     model, lb, ub, n_vars, t_start, time_limit, outer_deadline, rerun, discard=None
@@ -4977,17 +4984,23 @@ def _try_native_kernel_clamped(
     # means "no screen"; acceptance below is exact either way.
     if outer_deadline is not None and time.perf_counter() >= outer_deadline:
         return None
+    # #2893: and by the gate's own share of what is left. The solve deadline alone let
+    # one hard screen LP take 19.8 s of pinene50's last 20 s.
+    gate_deadline = None
+    if outer_deadline is not None:
+        now = time.perf_counter()
+        gate_deadline = now + min(
+            _KERNEL_CLAMP_GATE_FRAC * (outer_deadline - now), _KERNEL_CLAMP_GATE_MAX_S
+        )
     root = relaxation_floor(
         model,
         lb_c,
         ub_c,
-        time_limit=None
-        if outer_deadline is None
-        else max(0.0, outer_deadline - time.perf_counter()),
+        time_limit=None if gate_deadline is None else max(0.0, gate_deadline - time.perf_counter()),
     )
     screen = None if root is None else root + 1e-6 * max(1.0, abs(root))
     floor = slab_floor(
-        model, lb0, ub0, screen=screen, deadline=outer_deadline, stats=KERNEL_CLAMP_SLAB_STATS
+        model, lb0, ub0, screen=screen, deadline=gate_deadline, stats=KERNEL_CLAMP_SLAB_STATS
     )
     if floor is None:
         return None

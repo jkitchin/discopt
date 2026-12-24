@@ -1475,6 +1475,135 @@ def _lift_objective_atoms(expr: Expression, model: Model, lifter: "_Lifter") -> 
     return expr
 
 
+#: Calls whose value moves with the absolute, not the relative, error of their argument.
+_ABSOLUTE_ARG_CALLS = frozenset(
+    {"exp", "tanh", "sigmoid", "sin", "cos", "atan", "erf", "softplus", "abs"}
+)
+
+
+def _reciprocal_atoms_enabled() -> bool:
+    """``DISCOPT_RECIPROCAL_ATOMS`` (#2893): keep a constant-numerator quotient as a
+    reciprocal power (or a ``tanh``) instead of clearing it. See :func:`_reciprocal_atoms`.
+    Default ON since its panel (performance-plan section 228); ``=0`` opts out. Read at
+    call time."""
+    import os
+
+    return os.environ.get("DISCOPT_RECIPROCAL_ATOMS", "1") != "0"
+
+
+def _positive_scalar(e: Expression) -> float | None:
+    """The value of *e* when it is a finite positive scalar constant, else ``None``."""
+    if isinstance(e, Constant) and e.value.ndim == 0:
+        v = float(e.value)
+        if np.isfinite(v) and v > 0.0:
+            return v
+    return None
+
+
+def _logistic_argument(denom: Expression) -> tuple[Expression, float] | None:
+    """``(t, b)`` with ``1 / denom == (1 - tanh(t)) / (2 b)``, for a logistic denominator
+    ``a*exp(u) + b`` with constants ``a, b > 0`` (either order); else ``None``.
+
+    ``a exp(u) / b = exp(u + ln(a/b)) = exp(2 t)`` and ``1 / (1 + exp(2 t))`` is
+    ``(1 - tanh(t)) / 2``.
+    """
+    if not (isinstance(denom, BinaryOp) and denom.op == "+"):
+        return None
+    for const, other in ((denom.left, denom.right), (denom.right, denom.left)):
+        b = _positive_scalar(const)
+        if b is None:
+            continue
+        a: float | None = 1.0
+        if isinstance(other, BinaryOp) and other.op == "*":
+            for k, rest in ((other.left, other.right), (other.right, other.left)):
+                if _positive_scalar(k) is not None:
+                    a, other = _positive_scalar(k), rest
+                    break
+        if a is None or not (isinstance(other, FunctionCall) and other.func_name == "exp"):
+            continue
+        shift = float(np.log(a) - np.log(b))
+        u = other.args[0]
+        # ``exp(2 x)``, the usual spelling of a tanh, gives back ``x`` itself.
+        if isinstance(u, BinaryOp) and u.op == "*" and isinstance(u.left, Constant):
+            if u.left.value.ndim == 0:
+                k2 = 0.5 * float(u.left.value)
+                half = u.right if k2 == 1.0 else BinaryOp("*", Constant(k2), u.right)
+            else:
+                return None
+        else:
+            half = BinaryOp("*", Constant(0.5), u)
+        return (half if shift == 0.0 else BinaryOp("+", half, Constant(0.5 * shift))), b
+    return None
+
+
+def _reciprocal_atoms(expr: Expression, model: Model, lifter: "_Lifter") -> Expression:
+    """Rewrite each ``c / D`` (``c`` a scalar constant, ``D`` sign-definite) as ``c * D**-1``.
+
+    Exact, and it hides the quotient from :func:`_clear_divisions` and from the ratio
+    lift, both of which turn ``r = c / D`` into the product ``r * D == c`` and distribute
+    it. The relaxation has the convex (or concave) envelope of ``D**-1`` on a
+    sign-definite ``D``, and interval propagation is exact on it. The distributed product
+    has neither: ``r = 2 / (e + 1)`` becomes ``r*e + r == 2``, and bounding ``r`` from
+    ``2 - r*e`` subtracts two correlated terms. On ann_compressor_exp (two layers of
+    ``tanh`` written this way) a box 0.001 wide in the model's one free variable left the
+    second layer's arguments 2.4 wide.
+
+    A logistic denominator (:func:`_logistic_argument`) becomes a ``tanh`` instead: one
+    bounded monotone atom where the reciprocal would be two, the inner one an ``exp``
+    that overflows the kernel's coefficient range on a wide box (ann_peaks_exp). Not where
+    the quotient's *relative* accuracy matters (the argument of a ``log`` or a root, a
+    base of a power, a denominator): ``1 - tanh(t)`` is exactly 0 in doubles from
+    ``t = 19`` on, while the quotient is still positive. There it stays a reciprocal.
+
+    The numerator must be constant: otherwise ``N * D**-1`` is a product again, and the
+    cleared form can be the tighter one. The denominator test is the one clearing uses.
+    """
+    memo = _BoundMemo()
+    done: dict[tuple[int, bool], tuple[Expression, Expression]] = {}
+
+    def walk(e: Expression, relative: bool) -> Expression:
+        hit = done.get((id(e), relative))
+        if hit is not None:
+            return hit[1]
+        lifter.tick()
+        out = e
+        if isinstance(e, BinaryOp):
+            left = walk(e.left, relative or e.op == "**")
+            right = walk(e.right, relative or e.op == "/")
+            if (
+                e.op == "/"
+                and isinstance(left, Constant)
+                and left.value.ndim == 0
+                and not isinstance(right, Constant)
+            ):
+                logistic = None if relative else _logistic_argument(right)
+                if logistic is not None:
+                    t, b = logistic
+                    c = 0.5 * float(left.value) / b
+                    out = BinaryOp(
+                        "-", Constant(c), BinaryOp("*", Constant(c), FunctionCall("tanh", t))
+                    )
+                else:
+                    lo, hi = _bound_expression(e.right, model, memo)
+                    lo_slack, hi_slack = _denominator_sign_slack(e.right, model, memo)
+                    if lo > _ZERO_MARGIN + lo_slack or hi < -_ZERO_MARGIN - hi_slack:
+                        out = BinaryOp("*", left, BinaryOp("**", right, Constant(-1.0)))
+            if out is e and (left is not e.left or right is not e.right):
+                out = BinaryOp(e.op, left, right)
+        elif isinstance(e, UnaryOp):
+            operand = walk(e.operand, relative)
+            if operand is not e.operand:
+                out = UnaryOp(e.op, operand)
+        elif isinstance(e, FunctionCall):
+            args = [walk(a, e.func_name not in _ABSOLUTE_ARG_CALLS) for a in e.args]
+            if any(a is not b for a, b in zip(args, e.args)):
+                out = FunctionCall(e.func_name, *args)
+        done[(id(e), relative)] = (e, out)
+        return out
+
+    return walk(expr, False)
+
+
 def _denominator_sign_slack(
     denom: Expression, model: Model, memo: _BoundMemo | None = None
 ) -> tuple[float, float]:
@@ -2645,6 +2774,7 @@ def _rebuild_and_lift(
     inside a lift propagates to the caller."""
     # The bulk rows live only in the source's builder; linear, they need no lift.
     rebuilt: list[Constraint] = model._builder_linear_constraints()
+    keep_reciprocals = not clear_only and _reciprocal_atoms_enabled()
     for c in model._constraints:
         # #1456 item 2. Wholesale abandonment: ``new_model`` and everything
         # ``lifter`` has built for it are dropped on the floor, and the
@@ -2655,7 +2785,8 @@ def _rebuild_and_lift(
         if not isinstance(c, Constraint):
             rebuilt.append(c)  # pass through anything exotic untouched
             continue
-        body, sense = _clear_divisions(c.body, c.sense, new_model)
+        source = _reciprocal_atoms(c.body, new_model, lifter) if keep_reciprocals else c.body
+        body, sense = _clear_divisions(source, c.sense, new_model)
         # Soundness gate: clearing multiplies the constraint through by the
         # denominator, which can pull an unbounded linear term into a
         # nonlinear product (``x4 * D``) that has no valid finite envelope.
@@ -2689,7 +2820,10 @@ def _rebuild_and_lift(
     # power of a polynomial base); division clearing is meaningless for an
     # objective so only the lifts apply.
     if not clear_only and new_model._objective is not None:
-        obj_expr = _prelift_call_powers(new_model._objective.expression, new_model, lifter)
+        obj_expr = new_model._objective.expression
+        if keep_reciprocals:
+            obj_expr = _reciprocal_atoms(obj_expr, new_model, lifter)
+        obj_expr = _prelift_call_powers(obj_expr, new_model, lifter)
         obj_expr = _prelift_blowup_products(obj_expr, new_model, lifter)
         obj_expr = distribute_products(obj_expr)
         obj_expr = _lift_objective_atoms(obj_expr, new_model, lifter)

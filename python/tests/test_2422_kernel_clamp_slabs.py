@@ -174,6 +174,33 @@ def test_clamped_run_box_and_budget():
     assert 50.0 <= limit <= spent + 50.0
 
 
+def test_gate_lps_do_not_get_the_whole_solve(monkeypatch):
+    """#2893: the screen and slab LPs share a capped slice of the remaining budget. With
+    the solve deadline as their only limit one screen LP took 19.8 of pinene50's last 20 s."""
+    import time
+
+    from discopt._relax import clamp_slabs
+
+    limits: list = []
+    real = clamp_slabs.relaxation_floor
+
+    def spy(*a, time_limit=None, **k):
+        limits.append(time_limit)
+        return real(*a, time_limit=time_limit, **k)
+
+    monkeypatch.setattr(clamp_slabs, "relaxation_floor", spy)
+    m = _model(0.0)
+    lb, ub = np.array([0.0, 1.0]), np.array([INF, 2.0])
+    for total, cap in ((20.0, 2.0), (3600.0, 3.0)):
+        limits.clear()
+        t0 = time.perf_counter()
+        S._try_native_kernel_clamped(
+            m, lb, ub, 2, t0, total, t0 + total, _fake_kernel("optimal", 0.0)
+        )
+        assert len(limits) == 2  # the screen and one slab
+        assert all(0.0 < x <= cap for x in limits)
+
+
 def test_whole_solve_optimum_inside_clamp(monkeypatch):
     monkeypatch.setenv("DISCOPT_KERNEL_CLAMP_SLABS", "1")
     S.KERNEL_CLAMP_SLAB_STATS.clear()

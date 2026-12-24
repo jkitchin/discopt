@@ -114,6 +114,10 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
     # filtered one -7062.847 -- so the filter has nothing to tighten there either.
     if rerun_with_lp_rescue_off(request, lu_feral=True, devex=True):
         return
+    # Without product distribution (default ON since #2893): with it the unfiltered root
+    # LP no longer fails here either, both arms certify -7062.8464, and there is nothing
+    # to filter. ``test_hda_root_with_distribution_needs_no_filter`` pins that.
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     # Both arms without the cut rounds, and always the SAME setting on both: the bar is
     # relational, and a separated filtered bound against an unseparated unfiltered one
     # would clear it with an inert filter (measured in this env: unfiltered -1.6155e6
@@ -147,6 +151,20 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
     )
 
 
+@pytest.mark.slow
+@pytest.mark.correctness
+@pytest.mark.parametrize("row_filter", ["1", "0"])
+def test_hda_root_with_distribution_needs_no_filter(monkeypatch, row_filter):
+    """#2893: distributing affine products once turned this root into -5.6e8 with the
+    filter and -5.4e6 without it (#1944), which kept the flag off. Both certify -7062.8513.
+    The bar also refuses the -7062.951 of the #2236 regression."""
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "1")
+    monkeypatch.setenv("DISCOPT_RELAX_ROW_FILTER", row_filter)
+    r = _root_bound(separate=False)
+    assert r.status == "optimal"
+    assert -7062.86 < r.lower_bound <= _HDA_OPT
+
+
 # slow + correctness: one hda relaxation build is ~30 s locally, 35.7 s on CI, over the
 # fast lane's 15 s budget; it validates the certified bound against hda's optimum.
 @pytest.mark.slow
@@ -178,11 +196,13 @@ _HDA_ROOT_CLEANUP_OFF = -7062.847167439391
 # slow + correctness: one hda relaxation build (~30 s); validates against hda's optimum.
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_cleanup_root_is_not_looser_than_the_failed_lp_path():
+def test_cleanup_root_is_not_looser_than_the_failed_lp_path(monkeypatch):
     """Fails before #2236's early-trigger change (-7062.951): the clean-up decided hda's
     root LP ``optimal`` with an unusable NS bound, so the #671 filter did not fire. With
     the row filter at its default, the certified root is no looser than the clean-up-OFF
-    path's, and sound."""
+    path's, and sound. Measured on the undistributed relaxation; the default one is held to
+    the same regression by ``test_hda_root_with_distribution_needs_no_filter``."""
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     res = _root_bound()
     assert res.status == "optimal" and res.lower_bound is not None
     assert res.lower_bound <= _HDA_OPT, "the certified bound must stay sound"

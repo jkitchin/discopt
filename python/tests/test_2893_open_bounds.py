@@ -294,3 +294,113 @@ def test_incumbent_cutoff_box_keeps_the_points_at_least_as_good():
     y = m2.continuous("y", lb=0)
     m2.maximize(-3 * y)
     assert 2.0 <= fbbt_box(m2, incumbent=-6.0).ub[0] <= 2.0 + 1e-6
+
+
+# --- Quotients with a constant numerator (DISCOPT_RECIPROCAL_ATOMS) ---------------------
+
+
+def _rewrite(expr, m):
+    from discopt._relax import factorable_reform as fr
+
+    return fr._reciprocal_atoms(expr, m, fr._Lifter(m))
+
+
+def _call_names(e, out=None):
+    out = [] if out is None else out
+    if hasattr(e, "func_name"):
+        out.append(e.func_name)
+        for a in e.args:
+            _call_names(a, out)
+    for f in ("left", "right", "operand"):
+        if hasattr(e, f):
+            _call_names(getattr(e, f), out)
+    return out
+
+
+def _value(expr, m, x):
+    from discopt._relax.convexity.interval import Interval
+    from discopt._relax.convexity.interval_eval import evaluate_interval
+
+    pt = np.asarray(x, dtype=float)
+    iv = evaluate_interval(expr, m, box={m._variables[0]: Interval(pt, pt)})
+    lo, hi = float(np.min(iv.lo)), float(np.max(iv.hi))
+    assert hi - lo <= 1e-9 * (1.0 + abs(lo))
+    return 0.5 * (lo + hi)
+
+
+@pytest.mark.parametrize(
+    "make, tanh",
+    [
+        (lambda x: 2.0 / (dm.exp(2.0 * x) + 1.0), True),
+        (lambda x: 3.0 / (0.5 + dm.exp(-1.0 * x)), True),
+        (lambda x: -4.0 / (0.25 * dm.exp(x) + 2.0), True),
+        (lambda x: dm.exp(1.0 / (1.0 + dm.exp(x))), True),
+        (lambda x: 1.0 / (x**2 + 1.0), False),
+        (lambda x: 5.0 / (x - 9.0), False),
+        (lambda x: 1.0 / (dm.exp(x) - 9000.0), False),
+        # ``1 - tanh(t)`` has no relative accuracy left for a large ``t``.
+        (lambda x: dm.log(1.0 / (1.0 + dm.exp(x))), False),
+        (lambda x: 1.0 / (1.0 + 1.0 / (1.0 + dm.exp(x))), False),
+    ],
+)
+def test_reciprocal_atoms_are_value_identical(make, tanh):
+    m = Model("q")
+    x = m.continuous("x", lb=-4, ub=4)
+    m.minimize(x)
+    e = make(x)
+    new = _rewrite(e, m)
+    assert new is not e
+    assert "/" not in str(new)
+    assert ("tanh" in _call_names(new)) is tanh
+    for t in np.linspace(-4, 4, 41):
+        assert _value(new, m, t) == pytest.approx(_value(e, m, t), rel=1e-9, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda x: 1.0 / x,  # the sign of the denominator is not fixed on the box
+        lambda x: 1.0 / (x**2),
+        lambda x: x / (x**2 + 1.0),  # a variable numerator: a product either way
+        lambda x: x / 3.0,
+    ],
+)
+def test_reciprocal_atoms_leave_other_quotients(make):
+    m = Model("q")
+    x = m.continuous("x", lb=-4, ub=4)
+    m.minimize(x)
+    e = make(x)
+    assert _rewrite(e, m) is e
+
+
+def _sigmoid_net(seed):
+    """Two hidden layers of ``tanh`` written ``1 - 2/(exp(2a) + 1)``, as in ``ann_*_exp``."""
+    r = np.random.default_rng(seed)
+    m = Model("net")
+    v = [m.continuous(f"x{i}", lb=-1, ub=1) for i in range(2)]
+    for k in range(2):
+        out = []
+        for j in range(3):
+            a = m.continuous(f"a{k}_{j}", lb=-50, ub=50)
+            z = m.continuous(f"z{k}_{j}", lb=-1, ub=1)
+            w = r.uniform(-2, 2, len(v))
+            m.subject_to(a == float(r.uniform(-1, 1)) + sum(float(c) * t for c, t in zip(w, v)))
+            m.subject_to(z == 1 - 2 / (dm.exp(2 * a) + 1))
+            out.append(z)
+        v = out
+    m.minimize(sum(float(c) * t for c, t in zip(r.uniform(-1, 1, 3), v)))
+    return m
+
+
+def test_sigmoid_network_needs_few_nodes(monkeypatch):
+    """791 nodes with the quotients cleared, 157 as ``tanh`` atoms, 21 when a bound on an
+    atom's value is also carried back to its argument (``DISCOPT_KERNEL_UNI_REVERSE``)."""
+    monkeypatch.setenv("DISCOPT_RECIPROCAL_ATOMS", "0")
+    old = _sigmoid_net(0).solve(time_limit=60)
+    monkeypatch.delenv("DISCOPT_RECIPROCAL_ATOMS")
+    new = _sigmoid_net(0).solve(time_limit=60)
+    assert old.status == new.status == "optimal"
+    assert new.objective == pytest.approx(old.objective, abs=1e-4)
+    for r in (old, new):
+        assert r.bound <= min(old.objective, new.objective) + 1e-6
+    assert new.node_count <= 60 < 300 <= old.node_count
