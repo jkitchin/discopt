@@ -29897,7 +29897,12 @@ coefficients are 101, so it is inside the relative tolerance (1e-6 of the row's 
 **What is left of the 35.** SCIP proved 23 of the 25 that discopt did not reliably close within 60 s before W8 and W9 (not `flay05m` and `waterund11`), so these reasons say what was
 tried, not that the models are out of reach. At 30 s 12 certify on the final code (`forest`, `ex6_2_14`, `ex7_3_4`, `ex8_1_5`, `ex8_1_6`,
 `hybriddynamic_varcc`, `squfl015-060`, `ann_compressor_exp`, `ann_peaks_exp`, `gilbert`, `watercontamination0202r`, `emfl050_3_3`);
-`clay0205m` did in one run (29.8 s) and not in another. No bound passed a reference. The other 22:
+`clay0205m` did in one run (29.8 s) and not in another. No bound passed a reference. Re-run on all 35 together after merging main (3 jobs): the same 12, `clay0205m` not. Seven of them
+are this section's work; `ex7_3_4`, `ex8_1_5`, `ex8_1_6` and `hybriddynamic_varcc` are #2891's, and `squfl015-060` ends near the limit
+with or without it.
+
+**How to go on (#2904).** Working down a list of names gave fixes of shrinking reach: W9 adds rows to 2 of 1,128 MINLPLib models. The follow-up
+issue ranks mechanisms over every open MINLPLib model first, and builds only what reaches at least 10 models from 3 families. The other 22:
 
 | models | reason |
 |---|---|
