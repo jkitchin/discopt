@@ -14428,7 +14428,9 @@ def _exact_binary_multilinear_milp(
         source = _get_transformation("discrete.finite_domain").apply(model)
         walk.check()
     reformed = _get_transformation("binary.multilinear").apply(source, abort_deadline=abort)
-    if reformed is not source:
+    # ``source`` may already be the pure MILP: a separable model tabulates to an affine
+    # one, and the multilinear pass then has nothing to do (``stockcycle``, #2895).
+    if reformed is not model:
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
 
         walk.check()
