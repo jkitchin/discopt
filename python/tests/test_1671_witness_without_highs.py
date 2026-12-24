@@ -9,7 +9,10 @@ condition, in a fresh interpreter whose import system refuses ``highspy``: a pla
 ``m.solve`` must take the native Rust MILP route and certify the known optimum.
 
 Measured 2026-11-08 (highspy blocked, 3 runs): ``optimal`` 450623.7692106857, certified,
-29.1-29.6 s, route ``native-milp ... (default; highspy is not installed)``. Re-measured
+29.1-29.6 s, route ``native-milp ... (default; highspy is not installed)``. Since #2868
+made ``auto`` Rust first, the route reads ``native-milp ... (default)`` whether or not
+``highspy`` imports, so the test checks the route prefix and that ``highspy`` was never
+imported. Re-measured
 2026-11-17 (#2226): ``optimal`` 450643.769 at bound 450605.869 (gap 8.4e-5, inside the
 default 1e-4), 11.2 s. Before the
 highs-parity work the Rust route found no incumbent in 120 s (P0.7,
@@ -88,4 +91,7 @@ def test_the_1671_witness_is_certified_without_highs():
     # certificate the pin read as a failure.
     assert (obj_f - bound_f) / max(abs(obj_f), 1.0) <= 1e-4, (obj, bound)
     assert out["CERT"].split()[0] == "True" and out["CERT"].split()[2] == "False", out["CERT"]
-    assert out["ROUTE"].startswith("native-milp") and "highspy is not installed" in out["ROUTE"]
+    # Since #2868 (``auto`` is Rust first) the route no longer notes the missing
+    # ``highspy``: it reads ``native-milp ... (default)`` with or without it. That HiGHS
+    # took no part is the ``HIGHSPY False`` check above.
+    assert out["ROUTE"].startswith("native-milp"), out["ROUTE"]

@@ -352,6 +352,11 @@ The release procedure that produces these entries is documented in
   refused as singular, the exit certified anyway, and its reduced costs and duals still came
   from the flagged factor. On a nous1 node LP it returned `Optimal` at 1.21010 against HiGHS's
   1.20608. Such an LP now goes to the cold solve, and the duals come from the fresh factor.
+- **Reading a model's affine rows no longer runs a `dm.external` function at the origin.** Since
+  #2788 the OA and root-cut routes read each affine row's constant at `x = 0`, and on a model with
+  an external function that also called the function there, outside every variable's box. The
+  grey-box pipeline notebook's `solver="mip-nlp"` cell raised `ZeroDivisionError`. The probe now
+  runs with every external output left unset, so no user code runs.
 - **The Rust MILP engine proves models infeasible that miss by a small real margin (#2868).** It
   answered `unknown` when row tolerances added up to more than the margin, for example a tree
   ensemble whose input is fixed at a split point.

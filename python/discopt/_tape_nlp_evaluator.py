@@ -1243,6 +1243,35 @@ class TapeNLPEvaluator:
     # ``w = dL/dt = obj_factor * F_t + J_zt^T lambda``. The last term is the
     # argument problem's own weighted Hessian, so it comes from the tape too.
 
+    def evaluate_without_holes(self, x: np.ndarray) -> tuple[float, np.ndarray, np.ndarray, Any]:
+        """``(objective, gradient, constraints, sparse Jacobian)`` at ``x``, running no hole.
+
+        Every hole output is set to NaN instead of calling its callback, so the values
+        and derivatives are exact for each row (and the objective) that does not read a
+        hole, and non-finite for one that does. It is for structural probes that only
+        want hole-free rows, such as
+        :func:`~discopt._relax.tangent_rounding.exact_affine_rows` reading an affine
+        row's constant at the origin. Calling the holes there runs user code at a point
+        that can lie outside every variable's box: a ``dm.external`` friction factor
+        divided by ``D = 0`` with ``D`` in ``[0.08, 0.5]``.
+        """
+        import scipy.sparse as sp
+
+        self._ensure_fresh()
+        n, m = self._n_variables, self._n_constraints
+        xv = np.asarray(x, dtype=np.float64).ravel()
+        n_t = sum(h.n_out for h in self._holes)
+        z = np.concatenate([xv, np.full(n_t, np.nan)])
+        f = float(self._problem.objective(z))
+        g = np.asarray(self._problem.gradient(z), dtype=np.float64)[:n]
+        if m == 0:
+            return f, g, np.zeros(0, dtype=np.float64), sp.csr_matrix((0, n), dtype=np.float64)
+        c = np.asarray(self._problem.constraints(z), dtype=np.float64)
+        r, col = self._z_jacobian_structure()
+        vals = np.asarray(self._problem.jacobian(z), dtype=np.float64)
+        jz = sp.coo_matrix((vals, (r, col)), shape=(m, n + n_t)).tocsc()
+        return f, g, c, jz[:, :n].tocsr()
+
     def _hole_chain(self, x: np.ndarray) -> "_HoleChain":
         """Per-point hole data, cached for the last point on this thread."""
         xv = np.ascontiguousarray(np.asarray(x, dtype=np.float64).ravel())
