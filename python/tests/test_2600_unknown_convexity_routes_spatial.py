@@ -82,19 +82,26 @@ class TestClassifierSettlesOnDeadline:
         with pytest.raises(ConvexityBudgetExceeded):
             classify_model(m, use_certificate=True, deadline=time.perf_counter() + _PAST)
 
-    def test_a_proven_objective_settles_a_model_with_affine_rows(self):
+    def test_a_proven_objective_settles_a_model_with_affine_rows(self, monkeypatch):
         """#2893 (watercontamination0202r): every row of a QP is affine, so a deadline
         met while walking them must not throw the proved objective away."""
+        from discopt._relax.convexity import rules
+
         m = dm.Model("qp")
         x = m.continuous("x", shape=(4,), lb=0, ub=1)
         m.minimize(dm.sum([x[i] * x[i] for i in range(4)]))
         for i in range(3):
             m.subject_to(x[i] + x[i + 1] <= 1.5)
-        is_convex, mask = classify_model(
-            m, use_certificate=True, deadline=time.perf_counter() + _PAST
-        )
-        assert is_convex is True
-        assert mask == [True] * 3
+        deadline = time.perf_counter() + 1.0
+        real = rules._objective_is_convex
+
+        def slow(*args, **kwargs):
+            verdict = real(*args, **kwargs)
+            time.sleep(max(0.0, deadline - time.perf_counter()) + 0.01)
+            return verdict
+
+        monkeypatch.setattr(rules, "_objective_is_convex", slow)
+        assert classify_model(m, use_certificate=True, deadline=deadline) == (True, [True] * 3)
 
     def test_parts_report_does_not_settle_by_default(self):
         """``Model.convexity()`` reads per-row verdicts; it must not name rows it

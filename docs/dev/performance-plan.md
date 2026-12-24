@@ -29939,7 +29939,7 @@ sign-definite `D` stays `c * D**-1`, a logistic `c/(a exp(u) + b)` becomes a `ta
 `w = f(t)` back to `t` for monotone atoms. The `tanh` form is not used where the quotient's relative accuracy matters (inside a
 `log`, a root, a power, a denominator), because `1 - tanh(t)` is 0 in doubles from `t = 19`. On three generated
 two-layer networks: 791/316/1,901 nodes -> 157/49/339 with the rewrite -> 21/12/73 with the reverse step too (reverse
-step alone: 697/150/1,247).
+step alone: 697/150/1,247). A denominator of integer variables only is still cleared: the integer-bilinear lift writes that product exactly.
 
 | 30 s | before | after |
 |---|---|---|

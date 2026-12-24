@@ -1568,6 +1568,13 @@ def _logistic_argument(denom: Expression) -> tuple[Expression, float] | None:
     return None
 
 
+def _only_integers(e: Expression) -> bool:
+    """Whether every variable in *e* is integer or binary."""
+    from .gdp_reformulate import _collect_variables
+
+    return all(v.var_type != VarType.CONTINUOUS for v in _collect_variables(e).values())
+
+
 def _reciprocal_atoms(expr: Expression, model: Model, lifter: "_Lifter") -> Expression:
     """Rewrite each ``c / D`` (``c`` a scalar constant, ``D`` sign-definite) as ``c * D**-1``.
 
@@ -1589,6 +1596,9 @@ def _reciprocal_atoms(expr: Expression, model: Model, lifter: "_Lifter") -> Expr
 
     The numerator must be constant: otherwise ``N * D**-1`` is a product again, and the
     cleared form can be the tighter one. The denominator test is the one clearing uses.
+
+    A denominator of integer variables only is left to clearing too: ``r * D == c`` is
+    then a product with integer factors, which the integer-bilinear lift writes exactly.
     """
     memo = _BoundMemo()
     done: dict[tuple[int, bool], tuple[Expression, Expression]] = {}
@@ -1607,6 +1617,7 @@ def _reciprocal_atoms(expr: Expression, model: Model, lifter: "_Lifter") -> Expr
                 and isinstance(left, Constant)
                 and left.value.ndim == 0
                 and not isinstance(right, Constant)
+                and not _only_integers(e.right)
             ):
                 logistic = None if relative else _logistic_argument(right)
                 if logistic is not None:
