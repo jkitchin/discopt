@@ -127,6 +127,9 @@ def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch):
     from discopt.modeling.core import from_nl
 
     monkeypatch.delenv("DISCOPT_LP_COLD_DUAL_REPAIR", raising=False)
+    # The reference is the undistributed LP's bound; the distributed one (#2896,
+    # default ON) is another LP, whose safe bound is -7062.8513 (7e-7 relative).
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     m = from_nl(str(_HDA))
     lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in m._variables])
     ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in m._variables])

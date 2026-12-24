@@ -75,6 +75,8 @@ def test_native_kernel_certifies_the_published_pair(monkeypatch, scale_free, pre
         monkeypatch.setenv("DISCOPT_KERNEL_UNI_TANGENT_CUTS", "0")
         monkeypatch.setenv("DISCOPT_KERNEL_CONVEX_CUT_SPLIT", "0")
         monkeypatch.setenv("DISCOPT_KERNEL_SPATIAL_PSCOST_WEIGHT", "1")
+        # #2896: so do the principal-minor cuts.
+        monkeypatch.setenv("DISCOPT_KERNEL_MINOR_CUTS", "0")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = _lsq().solve(time_limit=60)

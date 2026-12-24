@@ -14,6 +14,7 @@ pub mod milp_driver;
 pub mod milp_handle;
 pub mod milp_presolve;
 pub mod milp_symmetry;
+pub mod minor_cuts;
 pub mod node;
 pub mod obbt_sweep;
 pub mod obj_floor;

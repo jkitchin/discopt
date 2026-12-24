@@ -29519,3 +29519,86 @@ are the same code elsewhere. Those 7, 30 s, OFF/ON interleaved, default threads,
 **Cost.** Where the fallback also finds nothing, the tree loses its time: the bound is 1 to 2% lower
 here, and up to 5% on `o9_ar4_1` at one MILP thread, where `o8_ar4_1` also lost the late point the tree
 finds with the time. Neither arm certifies any of the 7.
+
+## 227. Where neither solver proves the best point discopt holds (#2896, 2026-12-24)
+
+Six hypotheses about the 183 instances. Two shipped as bound changes, one as a certificate fix, two
+were falsified by an ablation of SCIP 10, one is waiting on #2891. All at 30 s unless stated.
+
+**Distributed affine products graduate (`DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS`, default ON).** The
+hda interaction that held it back in section 83 no longer reproduces: the raw-box root certifies
+-7,062.85 with distribution on or off, filter on or off, and with distribution on also on feral, Devex and
+no LP rescues, with the filter off (-5.4e6 then). It fires on 82 of 1,549 models scanned (files under
+3 MB). Panel, OFF/ON interleaved, 3 jobs, 150 instances (in-repo corpus plus every firing one), 242
+incumbent checks: 0 wrong; the only infeasible incumbents (row error up to 1.5e-4, three
+instances) are the same point in both arms. ex5_2_5 certifies at node 1 (37,183 nodes unfinished
+without). Where both certify, nodes 22,035 -> 15,242 and wall 239.7 -> 240.2 s.
+
+| instance | OFF bound | ON bound | best known |
+|---|---|---|---|
+| ex5_2_5 | -7548 | -3500 (certified) | -3500 |
+| ex8_3_2 | -10 | -0.58 | -0.412 |
+| ex8_3_5 | -10 | -1.0 | -0.069 |
+| ex8_3_7 | -16.7 | -5.0 | -1.23 |
+| ex8_3_13 | -99.7 | -49.8 | -43.1 |
+| waterund22 | 291.0 | 305.1 | 323.5 |
+| waterund36 | 559.7 | 571.8 | 662.8 |
+
+18 bounds rose by more than 1% and 4 fell. The rows that looked worse (4stufen, where it does not
+fire; beuster, chp_partload, ghg_1veh, and cvxnonsep_nsig30's certificate) were repeated 3 times at 2 jobs:
+beuster and cvxnonsep_nsig30 equal, chp_partload without a bound in 2 of 3 runs of either arm, ghg_1veh
+under 0.4% looser. hda ends 5% looser in 3 of 3
+repeats (-50,542 -> -52,890 after 3 nodes, optimum -5,965). ex6_1_1 needs 5,423 nodes
+instead of 4,157.
+
+pinene50 and pinene100 did lose their (trivial, 0) bound in every run, for a reason outside the
+flag. With distribution their relaxation is small enough for the #2422 clamped kernel run, whose screen
+LP had the whole solve deadline and used all of it. The screen and slab LPs now get the clamped
+run's own share, half of what is left. The same profile showed the lineq RLT pass trying every multiplier
+on every row (5.6 million pairs, 13 s of pinene50's 30). With no new column allowed it now looks up
+the variables that have a product with the whole row: 150 relaxations identical, 1,438 rows, 10.1 -> 0.9 s.
+Also bound-neutral: the canonicalizer walks a model twice only when a pair is shared (68 of 150 models are walked
+once now, 0 DAGs differ).
+
+**Principal-minor cuts in the kernel (`DISCOPT_KERNEL_MINOR_CUTS`, default ON).** SCIP's own ablation at
+one node: without its minor separator the root of powerflow0014r falls from 7,733 to 0, powerflow0030r
+from 451 to 0, powerflow0039r from 41,203 to 27,036. In the prototype (Python, HiGHS root LP) they closed
+75% of the root gap of powerflow0009r. The kernel separates `v'Mv >= 0` on the 3x3 moment block with
+`v` from the most negative eigenvalue, at the root only; 170 of 1,478 models scanned (files under 0.8 MB)
+have such a block. Panel, 150 instances that reach a spatial tree and are not certified by another route, OFF/ON
+interleaved, 3 jobs, 269 incumbent checks: 0 problems, certified 62 / 62, nodes where both certify
+39,355 -> 39,126, wall 229 -> 224 s.
+
+| instance | OFF bound | ON bound | best known |
+|---|---|---|---|
+| powerflow0009r | 3,750 | 5,283.9 | 5,296.7 |
+| powerflow0014r | 0 | 8,046.3 | 8,082.6 |
+| powerflow0030r | 0 | 572.8 | 576.9 |
+| powerflow0039r | 27,036 | 40,812 | 41,869 |
+| eq6_1 | 0.12 | 7.28 | 670.7 |
+
+None of these certifies yet. Rows that looked worse were repeated 3 times per arm:
+transswitch0009r keeps no cut and its arms overlap (2,625 to 2,739 against 2,540 to 2,625, 81 to 103 nodes),
+and waterno2_06 gives the same three bounds in both.
+
+*First version, rejected.* The minor loop ran before the other root separators. On a 232-instance panel
+at 20 s watercontamination0202r's bound went from -1,374 to -15,541 (repeated twice, -1.4e3 to -1.6e3 against
+-9.2e3 to -9.9e3): the loop used the time the other cuts needed. It now runs after them, and they run once more if
+a minor cut was kept. Three certificates that panel lost (cvxnonsep_psig30, smallinvDAXr1b150-165, t1000) are on
+other routes, where no minor cut is ever built.
+
+**An adopted point is judged against the bound (tricp).** The point found by the heuristics-first phase
+was installed after the tree had returned, and the gap was not tested again, so tricp came back
+`feasible` at objective 0 and bound 0. The declared tolerances are now applied to the pair once, after
+every other guard. Nothing is relaxed: a refused route, an invalid or crossed bound, or a
+point that fails verification keeps `feasible`. The first explanation, the taint-recovery gate, was wrong.
+
+**Falsified: per-node reductions.** SCIP with 3,000 nodes, default / no genvbounds / also no redcost and
+pseudoobj: waterund01 86.694 / 86.703 / 86.703, ex5_2_5 -5235.9 / -5239.9 / -5217.5, wastewater12m1
+791.4 / 807.7 / 869.4. SCIP is not worse without them, so they are not what it has over discopt here.
+
+**Falsified: signomial and quotient estimators.** SCIP's root with them off: heatexch_spec1 109,807.8 ->
+110,314.4, synheat 109,654.7 -> 110,085.2, under 0.5% and in the wrong direction. Not built.
+
+**Not done: the route census of the Python tree.** It is to be taken after #2891. The kernel's reason
+for declining a model is now logged at INFO, which is what the census reads.

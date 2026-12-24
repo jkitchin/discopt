@@ -245,7 +245,8 @@ def test_the_screen_lp_is_bounded_by_the_solve_deadline(monkeypatch):
     t0 = time.perf_counter()
     S._try_native_kernel_clamped(m, lb, ub, 2, t0, 100.0, t0 + 100.0, _fake_kernel("optimal", 0.0))
     assert seen, "the screen LP never ran"
-    assert seen[0] is not None and 0.0 < seen[0] <= 100.0, seen
+    # #2896: and no more than the clamped run's share of it.
+    assert seen[0] is not None and 0.0 < seen[0] <= 100.0 * S._KERNEL_CLAMP_BUDGET_FRAC, seen
     seen.clear()
     res = S._try_native_kernel_clamped(
         m, lb, ub, 2, t0 - 200.0, 100.0, t0 - 100.0, _fake_kernel("optimal", 0.0)

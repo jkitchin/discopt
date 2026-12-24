@@ -114,6 +114,10 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
     # filtered one -7062.847 -- so the filter has nothing to tighten there either.
     if rerun_with_lp_rescue_off(request, lu_feral=True, devex=True):
         return
+    # The filter's subject is a loose LP, and distributed products (default ON since
+    # #2896) remove it here: both arms certify -7062.85, see
+    # ``test_distributed_products_keep_the_hda_root_tight``.
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     # Both arms without the cut rounds, and always the SAME setting on both: the bar is
     # relational, and a separated filtered bound against an unseparated unfiltered one
     # would clear it with an inert filter (measured in this env: unfiltered -1.6155e6
@@ -145,6 +149,23 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
         f"{without.lower_bound!r} -> {with_filter.lower_bound!r} "
         f"(needs > {required!r}, i.e. a {_MIN_FILTER_GAIN:g}x tightening)"
     )
+
+
+# slow + correctness: one hda relaxation build in a subprocess; checks hda's optimum.
+@pytest.mark.slow
+@pytest.mark.correctness
+def test_distributed_products_keep_the_hda_root_tight(monkeypatch, request):
+    """#2896: the interaction that kept ``DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS`` off
+    (#1944: -5.4e6 with the row filter off) is gone. In the configuration where the
+    undistributed LP needs the filter, the distributed one certifies without it."""
+    if rerun_with_lp_rescue_off(request, lu_feral=True, devex=True):
+        return
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "1")
+    monkeypatch.setenv("DISCOPT_RELAX_ROW_FILTER", "0")
+    res = _root_bound(separate=False)
+    assert res.status == "optimal" and res.lower_bound is not None
+    assert res.lower_bound <= _HDA_OPT, "the certified bound must stay sound"
+    assert res.lower_bound > -7062.847 * 1.01, res.lower_bound
 
 
 # slow + correctness: one hda relaxation build is ~30 s locally, 35.7 s on CI, over the

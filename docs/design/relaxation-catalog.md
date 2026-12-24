@@ -149,7 +149,7 @@ compositional (looser) counterparts.
   into the LP relaxation, where the RLT cuts (§6.D) then make the **distinct-factor** product
   exact. (Repeated factors x², x³, … are themselves relaxed by the monomial-secant path.)
 - **Distributed affine products (#1944, `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS`, default
-  off; it breaks #671's row-filter recovery on hda, see its docstring)** — `canonical_expr._Canonicalizer._distribute_affine_pair` rewrites
+  on since #2896)** — `canonical_expr._Canonicalizer._distribute_affine_pair` rewrites
   `(c + a'x)·(d + b'y)` over disjoint variables as `cd + c b'y + d a'x + Σ aᵢbⱼ xᵢyⱼ`
   before the build. The per-pair McCormick envelopes imply the affine-form envelope (sum
   the scaled pair inequalities), so the result is never looser. The pairs hash-cons onto
@@ -157,6 +157,9 @@ compositional (looser) counterparts.
   one of its pairs already exists elsewhere (no sharing, no gain: tanksize's tree doubled).
   Overlapping supports are refused, because a shared variable would turn its pair into a
   square.
+- **Principal-minor cuts in the native kernel (#2896, `DISCOPT_KERNEL_MINOR_CUTS`, default on)** —
+  for a product `x_i x_j` whose factors both have a lifted square, `v'Mv >= 0` on `M = [[1, x_i, x_j],
+  [x_i, s_i, w], [x_j, w, s_j]]`, root only (`bnb/minor_cuts.rs`). Valid for any `v`, box-independent.
 - **Constraint-factor RLT rows in the native kernel (#1944, default on)** — two families over
   **existing products only**, the policy of SCIP's RLT separator: *linear equality ×
   variable* (`_emit_linear_equality_rlt`, `DISCOPT_RLT_LINEQ`, existing products
