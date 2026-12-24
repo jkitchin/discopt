@@ -4,9 +4,15 @@ A convex row ``c + sum_k f_k(x_{S_k}) <= 0`` whose blocks ``S_k`` are disjoint i
 projection of ``c + sum_k t_k <= 0``, ``f_k(x_{S_k}) <= t_k``. One outer-approximation cut of
 the row fixes the slope of every block at once; tangents of the single ``f_k`` combine
 freely, so ``m`` points give the strength of ``m**K`` aggregated cuts
-:cite:p:`hijazi2014outer,kronqvist2018separability`. On MINLPLib ``ibs2`` (10 rows of 300
+:cite:p:`Hijazi2014,Kronqvist2018`. On MINLPLib ``ibs2`` (10 rows of 300
 logarithms each) the root LP reaches the NLP relaxation's value, 4.44299, after 60 rounds
 (1.6 s) of block tangents and stands at 4.42817 after 220 rounds (11 s) of aggregated cuts.
+
+**Where.** A row is split only when every nonlinear block has an indicator or an integer
+variable (below), so each of its cuts is stronger than a tangent. Splitting any separable
+convex row was measured harmful: on the batch and enpro models, whose exponentials have
+neither, certificates fell from 8 to 5 of 10 at 30 s (the root bound barely moves and the
+tree finds worse points).
 
 **Soundness.** A sum of functions of disjoint variables is convex exactly when each is, so a
 row proven convex has convex blocks (its Hessian is block diagonal) and every tangent
@@ -19,7 +25,7 @@ rounding in its value and slope (:func:`discopt._relax.tangent_rounding.tangent_
 its tangent at ``p`` is strengthened to the perspective cut
 ``t >= f'(p) x + (f(p) - f'(p) p) z + f(0) (1 - z)``: the tangent at ``z = 1``, and
 ``t >= f(0)`` at ``z = 0``, where ``x = 0``
-:cite:p:`Frangioni2006,bestuzheva2023perspective`. The point separated is ``p = x / z``.
+:cite:p:`FrangioniGentile2006,Bestuzheva2023Perspective`. The point separated is ``p = x / z``.
 
 **Integers.** A block of one integer variable is bounded by its chords between consecutive
 integers, which are exact at every integer: one row for a binary.
@@ -313,8 +319,8 @@ class SeparableRowEpigraph:
         skip: Sequence[int] = (),
     ) -> Optional["SeparableRowEpigraph"]:
         """The epigraph of ``evaluator``'s rows that are proven convex (``convex``), not in
-        ``skip`` and split; ``None`` when there is none, or the check against the row's own
-        values fails."""
+        ``skip`` and worth splitting (module docstring); ``None`` when there is none, or
+        the check against the row's own values fails."""
         from discopt._relax.block_symmetry import _array_row_sources
         from discopt._relax.tangent_rounding import _base_evaluator, _row_errors
 
@@ -341,7 +347,16 @@ class SeparableRowEpigraph:
         if not splits:
             return None
         out = cls(model, evaluator, splits, signs, lb, ub)
-        return out if out._fixed is not None else None
+        if out._fixed is None:
+            return None
+        # Only rows whose every block gets a cut stronger than its tangent.
+        strong = (out._ind >= 0) | out._whole
+        keep = [k for k in range(len(splits)) if strong[out.offsets[k] : out.offsets[k + 1]].all()]
+        if len(keep) == len(splits):
+            return out
+        if not keep:
+            return None
+        return cls(model, evaluator, [splits[k] for k in keep], [signs[k] for k in keep], lb, ub)
 
     def _disjoint(self) -> bool:
         """Whether no two blocks of a row share a column, read off the evaluator: the

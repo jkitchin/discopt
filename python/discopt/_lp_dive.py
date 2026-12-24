@@ -18,8 +18,8 @@ a sub-solve heuristic), as one primal heuristic:
    are fixed on the FBBT box (not the OBBT box), the box is propagated, and the
    continuous NLP is solved there.
 
-The LPs are solved on HiGHS where ``highspy`` is installed and on discopt's own Rust
-simplex where it is not; ``DISCOPT_LP_DIVE_ENGINE`` picks one (:func:`lp_engine`, #2676).
+The LPs are solved on discopt's own Rust simplex, or on HiGHS under
+``DISCOPT_LP_DIVE_ENGINE=highs`` (:func:`lp_engine`, #2676, #2892).
 
 The OBBT and node boxes only steer the search. The completion NLP is posed on the
 FBBT box with the integers fixed, and the caller's gate verifies every returned
@@ -157,8 +157,7 @@ RUST = "rust"
 
 def lp_engine() -> str:
     """The dive's LP engine, ``"highs"`` or ``"rust"`` (#2676), read at call time from
-    ``DISCOPT_LP_DIVE_ENGINE``; unset, HiGHS where ``highspy`` is installed and the Rust
-    simplex where it is not.
+    ``DISCOPT_LP_DIVE_ENGINE``; unset, the Rust simplex.
 
     The dive's LPs only steer a heuristic whose points are verified on the declared
     model; nothing it computes is published as a bound, so no certificate depends on
@@ -174,17 +173,15 @@ def lp_engine() -> str:
     with another number of envelope rows, which lost its parent's basis and was solved
     cold (:func:`_carry_statuses`).
 
-    On the 23 gastrans instances at 30 s, 2 repetitions, ``Model.solve`` certified 29 of
-    46 without ``highspy`` and 21 of 46 with it (``performance-plan.md`` section 203).
-    That compares the installations, not this choice alone: other parts of the solve use
-    ``highspy`` too. HiGHS stays the default where it is installed until a panel that
-    changes only this variable shows the Rust engine level or ahead.
+    Default ``"rust"`` since #2892, on a run that changed only this variable: on the 20
+    gastrans582 instances at 30 s, ``Model.solve`` certified 12 with it and 7 on HiGHS,
+    none lost (``performance-plan.md`` section 228). On the reduced OBBT LP one probe
+    took 3.0 ms against 11.7 ms (medians), and only this engine expands several nodes
+    at once (:class:`_Tree`). ``highs`` stays as the documented alternative.
     """
-    from discopt._optional_highs import highs_available
-
     raw = os.environ.get("DISCOPT_LP_DIVE_ENGINE", "").strip().lower()
     if not raw:
-        return "highs" if highs_available() else RUST
+        return RUST
     if raw not in ("highs", RUST):
         raise ValueError(f"DISCOPT_LP_DIVE_ENGINE={raw!r}: expected 'highs' or 'rust'")
     return raw

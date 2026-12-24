@@ -53,12 +53,12 @@ def _dense(epi, start, n_master):
 def test_no_feasible_point_is_cut(steep):
     m = _model(steep)
     epi, ev, lb, ub = _epigraph(m)
-    assert epi is not None and len(epi.rows) == 3
-    assert (epi._ind >= 0).sum() == 5 and epi._whole.sum() == 2
+    assert epi is not None and epi.rows == [4, 5]  # row 6 has a two-variable block
+    assert (epi._ind >= 0).sum() == 4 and epi._whole.sum() == 2
     rng = np.random.default_rng(1)
     for _ in range(40):  # tangents at fractional points of the box
         epi.add_point(lb + rng.random(lb.size) ** 3 * (ub - lb))
-    assert len(epi.pool) > 50
+    assert len(epi.pool) > 30
     n = lb.size
     rows, rhs = _dense(epi, n, n + epi.n_cols)
     senses = np.array([1.0 if c.sense == "<=" else -1.0 for c in m._constraints])

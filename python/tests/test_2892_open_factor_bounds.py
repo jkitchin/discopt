@@ -100,6 +100,35 @@ def test_mirror_side_and_ge_row():
     assert lb[0] == -10.0
 
 
+def test_a_column_open_on_both_sides():
+    # x0 * (1 + b) <= 6 and x0 * (1 + b) >= -4, x0 free
+    prod = {(0,): 1, (0, 1): 1}
+    m = _poly(
+        {(1,): 1},
+        [("<=", {**prod, (): -6}), (">=", {**prod, (): 4})],
+        [-INF, 0],
+        [INF, 1],
+        [1],
+    )
+    lb, ub, implied, dominated = ofb.open_factor_bounds(m)
+    assert (implied, dominated) == (2, 0)
+    assert (lb[0], ub[0]) == (-4.0, 6.0)
+
+
+def test_a_convex_model_is_left_alone():
+    m = dm.Model("convex")
+    x = m.continuous("x", shape=(2,), lb=0)
+    k = m.integer("k", lb=0, ub=5)
+    m.subject_to(x[0] + x[1] >= 1.5 * k)
+    m.minimize(x[0] ** 2 + x[1] ** 2 - 3 * k)
+    before = [np.array(v.ub) for v in m._variables]
+    hits = ofb.OPEN_FACTOR_STATS["convex"]
+    ev = build_evaluator(m, lambda: jax_fallback_evaluator(m))
+    assert ofb.close_open_factors(m, ev, time.perf_counter() + 5.0) == 0
+    assert ofb.OPEN_FACTOR_STATS["convex"] == hits + 1
+    assert all(np.array_equal(a, v.ub) for a, v in zip(before, m._variables))
+
+
 def test_random_models_keep_their_optimum():
     """Differential: closing the bounds changes neither the optimal value (enumeration over
     a wide integer box) nor cuts every optimum."""

@@ -103,6 +103,8 @@ def test_engine_selector(monkeypatch):
     monkeypatch.setitem(sys.modules, "highspy", None)
     assert LD.lp_engine() == "rust"
     monkeypatch.setitem(sys.modules, "highspy", types.ModuleType("highspy"))
+    assert LD.lp_engine() == "rust"  # the default with highspy too since #2892
+    monkeypatch.setenv("DISCOPT_LP_DIVE_ENGINE", "highs")
     assert LD.lp_engine() == "highs"
     monkeypatch.setenv("DISCOPT_LP_DIVE_ENGINE", " Rust ")
     assert LD.lp_engine() == "rust" and LD.lp_engine_arg() == LD.RUST

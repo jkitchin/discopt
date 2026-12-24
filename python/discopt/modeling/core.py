@@ -13132,7 +13132,8 @@ class Model:
                 open_factor_bounds_enabled,
             )
 
-            if open_factor_bounds_enabled():
+            # Deferred to the convex route: proven convex, nothing to relax by envelopes.
+            if open_factor_bounds_enabled() and not _ck_deferred:
                 _n_closed = close_open_factors(self, _verify_snap[0], _t_solve0 + time_limit)
                 if _n_closed:
                     _logging.getLogger(__name__).info("closed %d open factor bounds", _n_closed)

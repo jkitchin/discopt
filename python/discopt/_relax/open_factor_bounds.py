@@ -33,8 +33,9 @@ cannot expand is not read, and its columns get no dominated bound. Signs are pro
 (interval arithmetic, or a rational ``L D L'`` factorization of a quadratic), never sampled.
 
 Only infinite bounds of columns that are a factor of a nonlinear term are closed, and only in
-a model with integer columns: a linear column has no envelope to gain, and a continuous
-model's solve reports duals, which a bound active in place of a row would move.
+a model with integer columns that is not proven convex: a linear column has no envelope to
+gain, and a continuous model's solve reports duals, which a bound active in place of a row
+would move.
 """
 
 from __future__ import annotations
@@ -54,6 +55,8 @@ OPEN_FACTOR_STATS: "Counter[str]" = Counter()
 _INF = 1e19
 #: A bound past this closes nothing useful: the relaxation treats it as open.
 _MAX_BOUND = 1e12
+#: Seconds the convexity walk may take.
+_CONVEX_PROOF_SECONDS = 0.5
 #: Columns a quadratic coefficient may have for the exact factorization.
 _MAX_GRAM = 40
 #: Terms one exact division may produce.
@@ -374,7 +377,9 @@ def open_factor_bounds(
                 if level is None:
                     kind, level = 1, dominated(j, up)
                 floor = lb[j] if up == 1 else -ub[j]
-                if level is None or abs(level) > _MAX_BOUND or level < Fraction(float(floor)):
+                if level is None or abs(level) > _MAX_BOUND:
+                    continue
+                if floor > -_INF and level < Fraction(float(floor)):
                     continue  # past the floor: the row refutes the box, FBBT's to say
                 if m.integer[j]:
                     level = Fraction(math.ceil(level))
@@ -397,6 +402,7 @@ def close_open_factors(model: Any, evaluator: Any, deadline: float) -> int:
     The caller restores the declared box after the solve and checks the result against it.
     """
     from discopt._relax.block_symmetry import poly_model
+    from discopt._relax.convexity.rules import proven_convex_quick
     from discopt._relax.factorable_reform import _max_expr_node_count
     from discopt._relax.model_utils import flat_variable_bounds
     from discopt._relax.obbt import bootstrap_finite_bounds
@@ -443,6 +449,13 @@ def close_open_factors(model: Any, evaluator: Any, deadline: float) -> int:
             if len(key) > 1:
                 factors[list(key)] = True
     if not np.any(factors & ((lb <= -_INF) | (ub >= _INF))):
+        return 0
+    # A convex model goes to a route that relaxes by tangents, not envelopes. The bounds
+    # gain it nothing and changed its tree for the worse (``smallinvDAX``: seven of its
+    # models, certified in 8-11 s, timed out at 20 s).
+    proof_ends = min(deadline, time.perf_counter() + _CONVEX_PROOF_SECONDS)
+    if proven_convex_quick(model, deadline=proof_ends):
+        OPEN_FACTOR_STATS["convex"] += 1
         return 0
     OPEN_FACTOR_STATS["calls"] += 1
     # The linear rows first: the bounds below are functions of the other columns' bounds.
