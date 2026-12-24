@@ -149,8 +149,8 @@ _MIN_DEGREE = 3
 #: #1619 C-01b: also fire on degree-2-only binary-product models, sending a
 #: binary QP (``x_s * x_t`` over binaries) to the MILP route as its exact
 #: Fortet linearization instead of to spatial branch and bound, and hand every
-#: exact MILP this pass produces to the default pure-MILP route (HiGHS, #1229)
-#: rather than forcing the in-house Rust MILP engine. Default ON; ``=0``
+#: exact MILP this pass produces to the default pure-MILP route
+#: (:func:`discopt.solver._lp_engine`) rather than forcing an engine here. Default ON; ``=0``
 #: restores the degree-3 threshold and the forced engine.
 BINARY_QUADRATIC_MILP_ENV = "DISCOPT_BINARY_QUADRATIC_MILP"
 

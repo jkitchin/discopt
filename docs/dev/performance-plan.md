@@ -29604,7 +29604,131 @@ reference, 23 certified; the one missing is `chenery`, which ran beside a test r
 out of 30 s. On a slower host it certified at 30 s in 0 of 3 runs after the merge of 0.18.0 and 1 of 2
 before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was still open.
 
-## 228. Where neither solver proves the best point discopt holds (#2896, 2026-12-24)
+## 228. #2897: big-M rows whose tiny weights withdrew a finished search's certificate (2026-12-24)
+
+**Problem.** The #1296 gate withdraws a MILP certificate when an entry below 1e-10 of its row's
+largest one could still move the row by more than 1e-7. On a big-M row both halves come from M: it
+is the row's largest entry, and it leaves the other columns' boxes about M wide. The issue's model
+(two hidden ReLU layers, M = 100) has two such entries in one row, 1.14e-9 and 5.72e-9 on
+`h in [0, 100]`. The search closed its gap and then reported no bound, without saying why.
+
+**Change.** `DISCOPT_MILP_NOISE_PROBE` (default ON, `=0` opts out). When the gate would withdraw, the
+binaries near the rejected entries are probed at 0 and 1, the hull of the two boxes replaces the
+rows' own box, and the big-M coefficients are tightened over it (exact for integer points). What is
+still noise is relaxed as before. If the gate still rejects, the solve is what it was. A withdrawal
+now names its reason in `solver_stats` (`milp/certificate_withdrawn_*`), in either arm.
+
+**Panel.** `python discopt_benchmarks/scripts/noise_probe_panel.py 24`, on this change over
+`117479e`: 288 generated models (24 seeds, M = 1e2 to 1e8), 20 s, OFF then ON per model, checked
+against the tight-M model solved by HiGHS (907 comparisons, no model without an oracle).
+
+| family | certified OFF | certified ON | of |
+|---|---|---|---|
+| one hidden layer | 62 | 62 | 96 |
+| two hidden layers | 25 | 95 | 96 |
+| fixed charge with leakage | 1 | 16 | 96 |
+
+85 certificates gained, 0 lost. All 85 agree with the oracle. OFF withdrew 165 solves; the other 123
+are identical in both arms. Wall 21.5 s OFF, 17.6 s ON (a test run shared the machine). Most
+fixed-charge models stay withdrawn because their entries, up to 1e-5 on a column in [0, 100],
+really can move the row.
+
+**Corpus.** The 74 in-repo `.nl` models and the `.mps` fixtures under 300 kB (128 in all), 4 s: 111
+identical. 13 differ at the time limit. Of the other four, `relu_M100` (the issue's model) goes from
+no bound to certified, and `fac2`, `nvs09` and `nvs13` differed in node count only; repeated alone,
+OFF and ON agree there node for node.
+
+**Wrong bounds the gate never saw.** Three one-layer models gave a wrong bound or point in both
+arms, identically, because no entry of theirs is rejected. Root-caused and fixed in §229.
+
+## 229. Wrong answers on loose big-M rows: rounding and scale (2026-12-24)
+
+**Symptom.** A five-neuron ReLU net with weights near 9e-9 (seed 6 of §228's panel, true maximum
+1.3052271): at M = 1e4 the Rust engine certified 1.3052198; at M = 1e8 it reported a bound of 1.133.
+
+**Cause 1: rounding.** The row `h <= w x + b0 + M (1 - z)` is stored with the side `fl(b0 + M)`, off by up to
+half an ulp of M. At `z = 1` the M cancels, and that error is all that separates the row from
+`h >= w x + b0`: read exactly, the pair can be empty by about 1e-12 (M = 1e4) or 1e-8 (M = 1e8).
+Presolve and FBBT are exact, so they take the gap as real and divide it by the weight:
+1e-12 / 9e-9 cut `x <= 0.99988` where the optimum is at 1. No single rule is wrong; the data they
+were given is less exact than they assume. Turning off presolve only moves the cut into the tree.
+
+**Hypothesis test, before any engine change.** Padding the same rows by 4 ulps of M in the model: 144
+nets, false bounds 2 -> 0, certified 109 = 109. Padding by 16 ulps gave the same.
+
+**Fix 1.** `widen_cancelling_rows` relaxes such a side by 4 ulps of itself at the engine's entry. It
+applies to one-sided rows whose integer terms reach half the side's size, and only where the
+widening moves a continuous column by more than 1e-9. It only loosens rows, so no feasible point
+is lost and the bound stays valid. It has no opt-out: the old reading certified false optima. The
+counter is `MilpCancellingRowsWidened`.
+
+Alone it took false certificates from 13 to 0 on the panel below, with 7 certificates gained and 5
+lost, and left 6 points better than the true optimum.
+
+**Cause 2: scale.** Those 6 points and the traced lost certificate have one cause. The LP holds a scaled
+row to 1e-9, which on a row holding M is `1e-9 M` in the row's units (0.1 at M = 1e8), and
+the incumbent check allows `1e-6 (1 + |b|)` (100 there). At `z = 1` the M cancels and the row is O(1), so
+a point 0.1 off is infeasible, not rounded. The fixed-integer repair LP could not see it either:
+it kept the fixed binaries, and so M and its scale, in the rows. On a four-job scheduling
+model at M = 1e6 the search closed on 9.2706 against an optimum of 9.3745, with two jobs overlapping by 0.14.
+
+**Fix 2: check the point at the exit** (`settle_assignments`). A returned point is checked with its
+integers moved to the right-hand side, at the scale that leaves. If it misses a row, its
+assignment's own LP decides it, with M gone (`solve_leaf`): a clean point with a Neumaier-Shcherbina
+bound, or a verified Farkas proof that there is none. If the question is still open, a no-good row
+excludes the assignment and the rest is searched. The bound reported is the least over the excluded
+assignments and the last search. A result `solve_leaf` cannot decide is returned unchanged.
+`DISCOPT_MILP_PRESOLVE_ABS_CHECK=0` turns it off. The repair LP substitutes the integers too.
+
+The extra searches are bounded by 64 rounds and by a work count (`exit_work_budget`: the solve's own
+work, or about 2 s if more), so a solve with no time limit is bounded and the outcome does not
+depend on the clock.
+
+**Tried and dropped: tightening every M above 1e3.** Running the §228 tightening on solves the #1296
+gate accepts certified all 2,382 nets below in 3,170 nodes. But it changed the search of ordinary
+models: two restart and clique-substitution fixtures (`2122_p2` among them) no longer restarted, and 32 of
+the first 330 discrete MINLPLib models were rewritten. Without it 2,379 are certified, with the
+same 0 wrong answers. The exit check is what makes the answers right, so the tightening stays where
+the certificate would otherwise be withdrawn. Found by review and CI on PR #2901.
+
+**Panel**, the engine before §229 against this one, default route. 200 nets each of one and two
+layers (seeds 60 to 259), M = 1e3 to 1e8, against the tight-M optimum from HiGHS (2,382 comparisons;
+18 had no certified reference):
+
+| | before | after |
+|---|---:|---:|
+| false certificates | 13 | 0 |
+| bounds past the optimum | 13 | 0 |
+| points past the optimum | 6 | 0 |
+| certified | 2,005 | 2,379 |
+| certificates lost | | 1 |
+| nodes | 3,635 | 8,735 |
+
+The one lost (two layers, M = 1e4, seed 95) ends at a proved gap of 1.2e-4 against the 1e-4 asked.
+
+Families the fix was not built on: scheduling 120/120 certified at M = 1e4, 1e6 and 1e8, facility
+location 87/87 with a reference proved to 1e-6; no wrong bound or point in either.
+
+The committed panel, `noise_probe_panel.py 60` (now with the scheduling family), reports 0 wrong rows in
+3,226 checks, 214 certificates gained and none lost with the flag on, and no change at all on the
+solves the gate accepts.
+
+**Corpora**, `main` (117479e) against this branch, separate builds, interleaved, 4 at a time, one thread each:
+
+- MIPLIB-38, 30 s: identical. 35 of 38 certified, same objectives and bounds; neither fix triggers.
+- MINLPLib, all 1,038 discrete models scanned at 5 s, which ran 1,878 Rust MILPs: rows are widened in 49
+  models, the exit check never has to act and the probe never tightens. On those 49 at 20 s: 30
+  certified before, 31 after (`clay0304m`, both repetitions), none lost, no bound past a known
+  optimum, wall 610 s against 608 and 612 s. `wager` finds a point in some runs and not in others on every arm.
+- In-repo (128 models, 4 s): 107 certified before, 109 after (`clay0303hfsg`, `ex14_1_7`), none lost; at
+  this limit such gains are timing.
+
+**Limits.** With a debugger, a node or bound callback or a caller's cutoff the exit check replaces or
+drops the point but does not search on; with a lazy hook, which accepted that very point, it only
+drops it. General integers have no no-good row. In each case a point proved infeasible is dropped
+and the solve reports its bound alone (`termination = "unresolved"`).
+
+## 230. Where neither solver proves the best point discopt holds (#2896, 2026-12-24)
 
 Six hypotheses about the 183 instances. Two shipped as bound changes, one as a certificate fix, two
 were falsified by an ablation of SCIP 10, one was killed by its census. All at 30 s unless stated.
@@ -29635,6 +29759,15 @@ under 0.4% looser. hda ends 5% looser in 3 of 3
 repeats (-50,542 -> -52,890 after 3 nodes, optimum -5,965). ex6_1_1 needs 5,423 nodes
 instead of 4,157.
 
+*Never looser at equal form intervals only (PR review).* The kernel clips a whole form by a fixed row on
+the same form (section 5 row `DISCOPT_KERNEL_FORM_ROW_RANGE`), and the pairs see only the variable boxes. On 60
+random models with both forms clipped, the distributed root is looser in 0 with `DISCOPT_RLT_INEQ` on (the
+default, whose rows multiply that same fixed row into the pairs) and in 3 with it off, by up to 0.078.
+Clipping does not explain hda or ex6_1_1: hda runs on the Python tree, and both give the same bound and
+node count in each arm with clipping on and off. hda's loss is not attributed. Products are not kept whole when clipped, since
+the default loses nothing measurable. The claim baseline moves in 5 of 66 instances (beuster, hda,
+heatexch_gen1 to 3) and in none with distribution off; their root LP bounds agree to 1e-6 relative.
+
 pinene50 and pinene100 did lose their (trivial, 0) bound in every run, for a reason outside the
 flag. With distribution their relaxation is small enough for the #2422 clamped kernel run, whose screen
 LP had the whole solve deadline and used all of it. The screen and slab LPs now get the clamped
@@ -29661,7 +29794,8 @@ interleaved, 3 jobs, 269 incumbent checks: 0 problems, certified 62 / 62, nodes 
 | powerflow0039r | 27,036 | 40,812 | 41,869 |
 | eq6_1 | 0.12 | 7.28 | 670.7 |
 
-None of these certifies yet. Rows that looked worse were repeated 3 times per arm:
+Bar 2 is met as *helpful, dual bound*: these five rise and nothing certified is lost. None of these certifies
+yet. Rows that looked worse were repeated 3 times per arm:
 transswitch0009r keeps no cut and its arms overlap (2,625 to 2,739 against 2,540 to 2,625, 81 to 103 nodes),
 and waterno2_06 gives the same three bounds in both.
 
@@ -29669,7 +29803,18 @@ and waterno2_06 gives the same three bounds in both.
 at 20 s watercontamination0202r's bound went from -1,374 to -15,541 (repeated twice, -1.4e3 to -1.6e3 against
 -9.2e3 to -9.9e3): the loop used the time the other cuts needed. It now runs after them, and they run once more if
 a minor cut was kept. Three certificates that panel lost (cvxnonsep_psig30, smallinvDAXr1b150-165, t1000) are on
-other routes, where no minor cut is ever built.
+other routes, where no minor cut is ever built. Repeated 3 times per arm: cvxnonsep_psig30 and t1000
+certify in all 6 runs; smallinvDAXr1b150-165 fails to in one run of each arm at load 7, in one more ON run at load 6.8, and certifies in both
+arms with the same 4,404 nodes at load 4.
+
+**Both flags on the models #2610 moved (PR review).** The panels above ran before section 227's open-box
+route was merged. The 40 models of the census whose declared box the kernel declines and which then get a kernel run were run with
+both flags OFF and ON after it, 30 s, 2 jobs, 80 incumbent checks: 0 problems in the ON arm (two OFF incumbents miss a
+row by up to 6.3e-5), 21 rows identical, nodes where both certify 1,505 -> 1,443 (haverly 67 -> 5). Certified 17 -> 18, but the extra one,
+hybriddynamic_varcc, certifies in both arms in 3 of 3 repeats. The remaining rows that moved are time-limited
+multiplants and water models of under 100 nodes. waters and multiplants_mtg1c, run twice in each of the four flag
+combinations, have the same root bound in all of them, and their final bound differs between runs
+of one setting (waters 56.1 and 74.7 with both off), so no gain or loss is claimed for them. Not harmful there.
 
 **An adopted point is judged against the bound (tricp).** The point found by the heuristics-first phase
 was installed after the tree had returned, and the gap was not tested again, so tricp came back

@@ -5633,8 +5633,8 @@ class SolveResult:
         Number of MIP/MILP solves performed by the algorithm, when tracked.
     rust_time : float
         Time spent in native code — the discopt core (B&B tree, simplex, presolve),
-        POUNCE **and** HiGHS. The name predates HiGHS becoming a default engine; it
-        means native. Together with ``python_time`` this partitions ``wall_time``.
+        POUNCE **and** HiGHS. The name predates HiGHS joining the native
+        engines; it means native. Together with ``python_time`` this partitions ``wall_time``.
     python_time : float
         Time spent in interpreted Python, including time inside the JAX library.
         Together with ``rust_time`` this partitions ``wall_time``.
@@ -11722,8 +11722,9 @@ class Model:
             and ``time_to_first_feasible``. ``"on"`` currently equals ``"auto"`` for
             every key (it does not make a heuristic run more often). The two
             MILP-engine keys act on the engine that solves a pure MILP: the Rust MILP
-            driver honours both; on the HiGHS route (the default,
-            ``DISCOPT_LP_ENGINE=auto``) ``milp_feasibility_jump`` is passed as HiGHS's
+            driver (the default) honours both; on the HiGHS route
+            (``milp_backend="highs"`` or ``DISCOPT_LP_ENGINE=highs``)
+            ``milp_feasibility_jump`` is passed as HiGHS's
             ``mip_heuristic_run_feasibility_jump`` and ``milp_trivial=False`` raises
             ``ValueError`` (HiGHS has no such option). A MILP-engine switch that no
             engine read (e.g. on an MINLP) is listed under
@@ -11962,12 +11963,15 @@ class Model:
             except _recentre.RecentreUnsupported as exc:
                 import logging as _logging
 
-                # WARNING, not INFO: the user set the flag and it did nothing. The
+                # A WARNING when the user set the flag and it did nothing; INFO when it
+                # is only at its default, which asked nothing of the user (#2899). The
                 # model is solved unrecentred -- as a nested solve, so the pass
                 # does not retry -- and the reason is stamped on the result.
-                _logging.getLogger(__name__).warning(
-                    "%s is set but recentring was skipped (%s); solving %r unrecentred",
-                    _recentre.FLAG,
+                _asked = _recentre.recentre_requested()
+                _logging.getLogger(__name__).log(
+                    _logging.WARNING if _asked else _logging.INFO,
+                    "%s recentring was skipped (%s); solving %r unrecentred",
+                    f"{_recentre.FLAG} is set but" if _asked else "default-on",
                     exc,
                     self.name,
                 )
