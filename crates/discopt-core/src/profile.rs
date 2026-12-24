@@ -587,6 +587,10 @@ counters!(
     // refused there.
     TolRobustSidedProved,
     TolRobustSidedRefused,
+    // #2868 DISCOPT_MILP_TOL_ROBUST_ABS: nodes proved empty at the absolute tolerance, and
+    // those the check could not prove.
+    TolRobustAbsProved,
+    TolRobustAbsRefused,
     // #2225: correction rounds of the exact Farkas check, and columns held exact.
     FarkasExactRounds,
     FarkasExactHeld,
