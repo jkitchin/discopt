@@ -16670,7 +16670,9 @@ def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:
 
     Returns ``(root_rounds, node_rounds)``, or ``None`` when off (``=0``).
     ``DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT`` / ``DISCOPT_KERNEL_UNI_CUT_ROUNDS_NODE``
-    are the round caps (numeric knobs, read only under the flag).
+    are the round caps (numeric knobs, read only under the flag). Past 30 the root
+    rounds go on only while they raise the bound (``uni_tail_pays`` in the kernel,
+    #2893): a flat cap of 30 left gilbert at 417.4 of an optimum of 482.03.
 
     Bound-changing: the cuts tighten the node LP. Soundness: a cut is the tangent of
     an atom whose curvature over the node box is the kernel's own envelope verdict,
@@ -16691,7 +16693,7 @@ def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:
 
     if not _env_flag("DISCOPT_KERNEL_UNI_TANGENT_CUTS", default=True):
         return None
-    root = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT", "30") or 0))
+    root = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT", "300") or 0))
     node = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_NODE", "3") or 0))
     return root, node
 
@@ -22132,7 +22134,7 @@ def solve_model(
     # #1682: the exact-QP convexity route sizes an acceptable charge against this.
     from discopt._relax.convexity.certificate import set_charge_scope_abs_gap_tol
 
-    set_charge_scope_abs_gap_tol(abs_gap_tol)
+    set_charge_scope_abs_gap_tol(abs_gap_tol, gap_tolerance)
 
     # --- Enforce float64 precision ---
     # JAX defaults to float32 unless JAX_ENABLE_X64=1 is set *before* importing
@@ -26149,10 +26151,13 @@ def solve_model(
                     # goal). The convex node QP is solved to global optimality, so the
                     # B&B bound is valid.
                     _declare_route("miqp-bb: discopt convex MIQP branch and bound")
+                    from discopt._relax.convexity.certificate import charged_gap_tolerance
+
                     return _solve_miqp_bb(
                         model,
                         time_limit,
-                        gap_tolerance,
+                        # #2893: leave room for an accepted convexity charge.
+                        charged_gap_tolerance(gap_tolerance),
                         batch_size,
                         strategy,
                         max_nodes,
@@ -26220,9 +26225,17 @@ def solve_model(
             f"convex-nlp: single {nlp_solver} NLP solve (continuous model proved convex)"
         )
         _withheld: list = []
+        # #2893: at a kink of a norm the NLP can iterate to the end of its budget; hold
+        # back a (saturating) reserve for the tangent-plane solve below.
+        _has_norm = _model_contains_norm(model)
+        _tangent_reserve = (
+            _role2_saturate(_CONVEX_TANGENT_RESERVE * time_limit, _CONVEX_TANGENT_RESERVE)
+            if _has_norm
+            else 0.0
+        )
         result = _solve_continuous(
             model,
-            time_limit,
+            time_limit - _tangent_reserve,
             ipopt_options,
             t_start,
             nlp_solver,
@@ -26271,7 +26284,7 @@ def solve_model(
                 )
             return True
 
-        if _model_contains_norm(model):
+        if _has_norm:
             by_tangents = _convex_tangent_resolve(
                 model, result, time_limit, t_start, gap_tolerance, abs_gap_tolerance
             )
@@ -35401,7 +35414,9 @@ def _certificate_box(
     return lo, hi
 
 
-def _fbbt_implied_box(model: Model, n: int) -> Optional[tuple[np.ndarray, np.ndarray]]:
+def _fbbt_implied_box(
+    model: Model, n: int, incumbent: Optional[float] = None
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """The FBBT box of ``model`` for :func:`_certificate_box`, or ``None``.
 
     Reuses :func:`discopt.tightening.fbbt_box` (the outward-rounded Rust FBBT that
@@ -35411,7 +35426,8 @@ def _fbbt_implied_box(model: Model, n: int) -> Optional[tuple[np.ndarray, np.nda
     contradiction. ``None`` also when no Rust ``ModelRepr`` can be built for the
     model: the solve has already warned that FBBT is disabled, and the declared box
     alone is a valid (looser) box. Only that build is guarded; an error inside FBBT
-    itself propagates.
+    itself propagates. ``incumbent`` is :func:`discopt.tightening.fbbt_box`'s: the box
+    then holds only the feasible points at least that good.
     """
     from discopt._rust import model_to_repr
     from discopt.tightening import fbbt_box
@@ -35425,7 +35441,7 @@ def _fbbt_implied_box(model: Model, n: int) -> Optional[tuple[np.ndarray, np.nda
             exc,
         )
         return None
-    box = fbbt_box(model, repr_=repr_)
+    box = fbbt_box(model, repr_=repr_, incumbent=incumbent)
     if box.infeasible:
         return None
     if box.lb.size != n or box.ub.size != n:
@@ -37331,6 +37347,11 @@ def _convex_polish_resolve(
     return polished
 
 
+#: The part of ``time_limit`` the single NLP leaves to the tangent-plane solve on a
+#: convex model with a norm (#2893).
+_CONVEX_TANGENT_RESERVE = 0.25
+
+
 def _convex_tangent_resolve(
     model: Model,
     result: SolveResult,
@@ -37344,11 +37365,20 @@ def _convex_tangent_resolve(
     For a model with a norm (:func:`_model_contains_norm`), whose minimizer may sit
     where the norm has no gradient. ``None`` unless it closes the gap: see
     :mod:`discopt.solvers.convex_cutting_plane`.
+
+    With a feasible point in hand (the early primal seed, or the NLP's), the box is
+    the one of the points no worse than it (#2893). That closes most open columns of a
+    distance model such as ``emfl050_3_3``, and loses nothing: a point outside it is
+    worse than the incumbent, and the bound published is never above the incumbent.
     """
+    from discopt._early_primal import current_seed
     from discopt.modeling.core import ObjectiveSense
-    from discopt.solvers.convex_cutting_plane import solve_convex_by_tangents
+    from discopt.solvers.convex_cutting_plane import feasible_value, solve_convex_by_tangents
     from discopt.warm_start import primal_point_from_result
 
+    objective_spec = model._objective
+    if objective_spec is None:
+        return None
     evaluator = _make_evaluator(model)
     n = int(evaluator.n_variables)
     refuse, region = _termwise_certificate_region(model, n)
@@ -37358,22 +37388,33 @@ def _convex_tangent_resolve(
     ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in model._variables])
     if lb.size != n:
         return None
-    implied = _fbbt_implied_box(model, n)
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    cl, cu = np.asarray(cl, dtype=np.float64), np.asarray(cu, dtype=np.float64)
+    starts = [np.zeros(n)]
+    if result.x is not None:
+        starts.insert(0, primal_point_from_result(model, result))
+    seed = current_seed()
+    if (
+        seed is not None
+        and np.asarray(seed.x).size == n
+        and tuple(v.name for v in model._variables) == seed.names
+    ):
+        starts.insert(0, np.asarray(seed.x, dtype=np.float64))
+    cutoff = feasible_value(evaluator, starts, lb, ub, cl, cu)
+    if cutoff is not None and objective_spec.sense == ObjectiveSense.MAXIMIZE:
+        cutoff = -cutoff
+    implied = _fbbt_implied_box(model, n, incumbent=cutoff)
     if implied is not None:
         lb, ub = np.maximum(lb, implied[0]), np.minimum(ub, implied[1])
         if np.any(lb > ub):
             return None
-    cl, cu = _infer_constraint_bounds(model, evaluator)
     abs_tol = _DEFAULT_ABS_GAP_TOL if abs_gap_tol is None else float(abs_gap_tol)
-    starts = [np.zeros(n)]
-    if result.x is not None:
-        starts.insert(0, primal_point_from_result(model, result))
     out = solve_convex_by_tangents(
         evaluator,
         lb,
         ub,
-        np.asarray(cl, dtype=np.float64),
-        np.asarray(cu, dtype=np.float64),
+        cl,
+        cu,
         starts,
         lambda obj, bound: _gap_values_converged(obj, bound, gap_tolerance, abs_tol),
         t_start + time_limit,
@@ -37382,9 +37423,6 @@ def _convex_tangent_resolve(
     if out is None:
         return None
     logger.info("Convex model with a norm solved by tangent planes: %d LPs", out.iterations)
-    objective_spec = model._objective
-    if objective_spec is None:
-        return None
     sign = -1.0 if objective_spec.sense == ObjectiveSense.MAXIMIZE else 1.0
     objective, bound = sign * out.objective, sign * out.bound
     return SolveResult(

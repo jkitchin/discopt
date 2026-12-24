@@ -101,9 +101,10 @@ def _convex_charge_enabled() -> bool:
     exact-QP route may still accept it, inside a solve only, when
     :func:`~.eigenvalue.rigorous_psd_shift` proves ``lambda_min(Q) >= -delta`` and
     the charge ``delta/2 * D**2`` over the bounded box of the quadratic variables
-    is at most :data:`CONVEX_CHARGE_ABS_TOL_FRACTION` of the solve's absolute gap
-    tolerance. The solve then subtracts the charge from its published bound
-    (``solver._apply_convexity_charge``). See :func:`quadratic_objective_charge`.
+    is at most :data:`CONVEX_CHARGE_ABS_TOL_FRACTION` of the gap the solve may leave
+    open (:meth:`ConvexityChargeScope.limit`, #2893). The solve then subtracts the
+    charge from its published bound (``solver._apply_convexity_charge``). See
+    :func:`quadratic_objective_charge`.
     """
     return os.environ.get("DISCOPT_CONVEX_CHARGE", "1").strip().lower() not in (
         "0",
@@ -113,10 +114,10 @@ def _convex_charge_enabled() -> bool:
     )
 
 
-#: A charge is accepted only when it is at most this fraction of the solve's
-#: absolute gap tolerance, so subtracting it from the published bound leaves the
-#: certificate room to close (#1682). The published pair is re-judged after the
-#: subtraction (``solver._refuse_unclosed_published_pair``) either way.
+#: A charge is accepted only when it is at most this fraction of the gap the solve's
+#: tolerances allow (:meth:`ConvexityChargeScope.limit`), so subtracting it from the
+#: published bound leaves the certificate room to close (#1682). The published pair
+#: is re-judged after the subtraction (``solver._refuse_unclosed_published_pair``) either way.
 CONVEX_CHARGE_ABS_TOL_FRACTION = 0.1
 
 #: A bound at or beyond this magnitude is the solver's effective infinity
@@ -132,17 +133,45 @@ class ConvexityChargeScope:
     """Per-solve record of accepted convexity charges (#1682).
 
     Created by ``solver._stamp_layer_timing`` for each ``solve_model`` call;
-    ``abs_gap_tol`` is filled in by ``solve_model`` once resolved. ``charges`` maps
+    ``abs_gap_tol`` and ``rel_gap_tol`` are filled in by ``solve_model`` once
+    resolved. ``charges`` maps
     ``id(model)`` to the largest charge accepted for that model object -- the same
     model re-classified (a nested solve clears the memo) is not double counted;
     distinct models (reformulations) add up, which can only over-subtract.
     """
 
-    __slots__ = ("abs_gap_tol", "charges")
+    __slots__ = ("abs_gap_tol", "rel_gap_tol", "charges")
 
     def __init__(self) -> None:
         self.abs_gap_tol: Optional[float] = None
+        self.rel_gap_tol: Optional[float] = None
         self.charges: dict[int, float] = {}
+
+    def limit(self, objective_floor: float = 0.0) -> float:
+        """The largest charge this solve accepts.
+
+        A solve stops on the absolute OR the relative gap, so the charge is measured
+        against the looser of the two (#2893): ``abs_gap_tol``, or ``rel_gap_tol``
+        times the size of the optimal value. That size is estimated from below by
+        ``objective_floor`` (:func:`_positive_objective_floor`) or by the value of the
+        point the solve already holds (:func:`discopt._early_primal.current_seed`; a
+        pure QP has none). With neither, only the absolute tolerance counts. The
+        estimate only decides whether to try: the charge is subtracted from the
+        published bound and the pair is judged again afterwards, so a poor estimate
+        costs a certificate and never makes a false one.
+        """
+        if self.abs_gap_tol is None:
+            return 0.0
+        allowed = self.abs_gap_tol
+        if self.rel_gap_tol is not None:
+            from discopt._early_primal import current_seed
+
+            size = max(float(objective_floor), 0.0)
+            seed = current_seed()
+            if seed is not None and np.isfinite(seed.objective):
+                size = max(size, abs(float(seed.objective)))
+            allowed = max(allowed, self.rel_gap_tol * size)
+        return CONVEX_CHARGE_ABS_TOL_FRACTION * allowed
 
     def record(self, model: Model, charge: float) -> None:
         key = id(model)
@@ -183,11 +212,105 @@ def convexity_charge_scope() -> Iterator[ConvexityChargeScope]:
                 parent.charges[key] = max(parent.charges.get(key, 0.0), charge)
 
 
-def set_charge_scope_abs_gap_tol(abs_gap_tol: float) -> None:
-    """Tell the active scope (if any) the solve's absolute gap tolerance."""
+def set_charge_scope_abs_gap_tol(abs_gap_tol: float, rel_gap_tol: Optional[float] = None) -> None:
+    """Tell the active scope (if any) the solve's gap tolerances."""
     scope = _CHARGE_SCOPE.get()
     if scope is not None:
         scope.abs_gap_tol = float(abs_gap_tol)
+        scope.rel_gap_tol = None if rel_gap_tol is None else float(rel_gap_tol)
+
+
+def charged_gap_tolerance(gap_tolerance: float) -> float:
+    """The relative gap an engine must reach for the charged pair to close (#2893).
+
+    An engine that stops just inside ``gap_tolerance`` leaves no room for a charge
+    sized against that same tolerance, so it is asked for the rest of it. Unchanged
+    when no charge was accepted, or only one the absolute tolerance already covers.
+    """
+    scope = _CHARGE_SCOPE.get()
+    if scope is None or scope.abs_gap_tol is None:
+        return gap_tolerance
+    if scope.total <= CONVEX_CHARGE_ABS_TOL_FRACTION * scope.abs_gap_tol:
+        return gap_tolerance
+    return (1.0 - CONVEX_CHARGE_ABS_TOL_FRACTION) * gap_tolerance
+
+
+def _positive_objective_floor(hessian: np.ndarray, qd) -> float:
+    """An estimate of ``min 1/2 x'Qx + c'x + d`` with the rows dropped, or 0 if negative.
+
+    For an objective that is convex but for rounding this is below the optimal value,
+    so when positive (a least-squares objective) it is a floor on its size. Only
+    :meth:`ConvexityChargeScope.limit` reads it; no bound rests on it.
+    """
+    sym = 0.5 * (hessian + hessian.T)
+    c = np.asarray(qd.c, dtype=np.float64).ravel()
+    active = np.any(sym != 0.0, axis=1)
+    lo, hi = np.asarray(qd.x_l, dtype=np.float64), np.asarray(qd.x_u, dtype=np.float64)
+    linear = np.flatnonzero(~active & (c != 0.0))
+    ends = np.where(c[linear] > 0.0, lo[linear], hi[linear])
+    if np.any(np.abs(ends) >= _CHARGE_INF_BOUND):
+        return 0.0
+    h, g = sym[np.ix_(active, active)], c[active]
+    x = np.linalg.lstsq(h, -g, rcond=1e-12)[0]
+    if float(np.linalg.norm(h @ x + g)) > 1e-6 * (1.0 + float(np.linalg.norm(g))):
+        return 0.0  # unbounded below without the rows
+    value = float(0.5 * (g @ x) + c[linear] @ ends + float(qd.obj_const))
+    return value if np.isfinite(value) and value > 0.0 else 0.0
+
+
+#: Rounds of interval propagation in :func:`_linear_row_box`.
+_CHARGE_BOX_ROUNDS = 20
+
+
+def _linear_row_box(a_eq, b_eq, x_l, x_u) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """A box around ``{x : A x = b, l <= x <= u}`` for the charge's diameter (#2893).
+
+    A state variable is often declared free and pinned by its defining row
+    (``watercontamination0202r``: every quadratic column). Each row bounds each of
+    its columns by the activity range of the others, for a few rounds. Integrality is
+    deliberately not used: the points the convex machinery linearizes at are those of
+    the continuous relaxation. A side found this way is moved out by half the
+    resulting width, so a point meeting the rows only to a solver's tolerance is
+    still inside; the declared sides are kept as they are. ``None`` when the rows
+    contradict the bounds.
+    """
+    import scipy.sparse as sp
+
+    lo0 = np.asarray(x_l, dtype=np.float64).ravel()
+    hi0 = np.asarray(x_u, dtype=np.float64).ravel()
+    lo = np.where(lo0 <= -_CHARGE_INF_BOUND, -np.inf, lo0)
+    hi = np.where(hi0 >= _CHARGE_INF_BOUND, np.inf, hi0)
+    mat = sp.csr_matrix(a_eq, dtype=np.float64)
+    mat.eliminate_zeros()
+    m = mat.shape[0]
+    if m == 0 or mat.nnz == 0:
+        return lo, hi
+    row = np.repeat(np.arange(m), np.diff(mat.indptr))
+    col, val = mat.indices, mat.data
+    rhs = np.asarray(b_eq, dtype=np.float64).ravel()[row]
+    for _ in range(_CHARGE_BOX_ROUNDS):
+        t_lo = np.where(val > 0, val * lo[col], val * hi[col])
+        t_hi = np.where(val > 0, val * hi[col], val * lo[col])
+        open_lo, open_hi = np.isneginf(t_lo), np.isposinf(t_hi)
+        f_lo, f_hi = np.where(open_lo, 0.0, t_lo), np.where(open_hi, 0.0, t_hi)
+        n_lo = np.bincount(row, open_lo, m)[row] - open_lo
+        n_hi = np.bincount(row, open_hi, m)[row] - open_hi
+        # The rest of the row, less a margin for the rounding in these sums.
+        size = np.abs(rhs) + np.bincount(row, np.maximum(np.abs(f_lo), np.abs(f_hi)), m)[row]
+        rest_lo = np.where(n_lo > 0, -np.inf, np.bincount(row, f_lo, m)[row] - f_lo - 1e-9 * size)
+        rest_hi = np.where(n_hi > 0, np.inf, np.bincount(row, f_hi, m)[row] - f_hi + 1e-9 * size)
+        q1, q2 = (rhs - rest_hi) / val, (rhs - rest_lo) / val
+        new_lo, new_hi = lo.copy(), hi.copy()
+        np.maximum.at(new_lo, col, np.minimum(q1, q2))
+        np.minimum.at(new_hi, col, np.maximum(q1, q2))
+        if np.array_equal(new_lo, lo) and np.array_equal(new_hi, hi):
+            break
+        lo, hi = new_lo, new_hi
+    if np.any(lo > hi):
+        return None
+    with np.errstate(invalid="ignore"):
+        half = np.where(np.isfinite(lo) & np.isfinite(hi), 0.5 * (hi - lo), 0.0)
+    return np.maximum(lo - half, lo0), np.minimum(hi + half, hi0)
 
 
 def quadratic_objective_charge(hessian: np.ndarray, x_l, x_u) -> Optional[float]:
@@ -220,6 +343,10 @@ def quadratic_objective_charge(hessian: np.ndarray, x_l, x_u) -> Optional[float]
     up to that far outside its bounds is covered, and the result is doubled as a
     margin for the rounding in computing ``D^2`` itself.
 
+    The box may be the declared one or one implied by the model's linear rows
+    (:func:`_linear_row_box`): the argument needs only that it holds ``F`` and
+    ``x_hat``.
+
     Returns ``None`` -- no acceptance -- when an active variable is unbounded
     (``|bound| >= 1e19``) or no shift is proved.
     """
@@ -245,6 +372,17 @@ def quadratic_objective_charge(hessian: np.ndarray, x_l, x_u) -> Optional[float]
     width = np.maximum(hi - lo, 0.0) + 2.0 * _CHARGE_BOX_SLACK * (1.0 + np.abs(lo) + np.abs(hi))
     charge = 2.0 * 0.5 * float(delta) * float(np.sum(width * width))
     return charge if np.isfinite(charge) else None
+
+
+def _charge_can_be_small(hessian: np.ndarray) -> bool:
+    """Whether ``hessian`` is PSD but for rounding, so a tighter box is worth finding.
+
+    Work control only: a clearly indefinite objective (most nonconvex QPs) is refused
+    without propagating its rows.
+    """
+    sym = 0.5 * (hessian + hessian.T)
+    scale = float(np.max(np.abs(sym), initial=0.0))
+    return bool(np.linalg.eigvalsh(sym)[0] >= -1e-8 * scale)
 
 
 def _oa_convexity_certificate_enabled() -> bool:
@@ -450,9 +588,20 @@ def certify_quadratic_objective_convex(model: Model, *, deadline: Optional[float
     scope = _CHARGE_SCOPE.get()
     if scope is None or scope.abs_gap_tol is None or not _convex_charge_enabled():
         return False
+    limit = scope.limit()
     charge = quadratic_objective_charge(hessian, qd.x_l, qd.x_u)
-    if charge is None or charge > CONVEX_CHARGE_ABS_TOL_FRACTION * scope.abs_gap_tol:
-        return False
+    if charge is None or charge > limit:
+        if not _charge_can_be_small(hessian):
+            return False
+        limit = scope.limit(_positive_objective_floor(hessian, qd))
+    if charge is None or charge > limit:
+        # #2893: the declared box is open or too wide; try the one the rows imply.
+        box = _linear_row_box(qd.A_eq, qd.b_eq, qd.x_l, qd.x_u)
+        if box is None:
+            return False
+        charge = quadratic_objective_charge(hessian, *box)
+        if charge is None or charge > limit:
+            return False
     scope.record(model, charge)
     logger.info(
         "QP objective accepted as convex up to a charge of %.3g (#1682); the solve "
@@ -859,6 +1008,7 @@ def refresh_convex_mask(
 __all__ = [
     "ConvexityChargeScope",
     "certify_convex",
+    "charged_gap_tolerance",
     "certify_quadratic_objective_convex",
     "convexity_charge_scope",
     "quadratic_objective_charge",

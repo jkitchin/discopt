@@ -1,0 +1,269 @@
+"""#2893: bounds left open on convex models whose optimum discopt already holds.
+
+W4: the "convex up to a charge" acceptance (#1682) measured the charge against the
+absolute gap tolerance only, on the declared box only.
+W5: a convex model with a norm whose single NLP iterates at a kink ended without a bound.
+"""
+
+from __future__ import annotations
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from discopt import Model
+from discopt._early_primal import EarlySeed, seed_scope
+from discopt._relax.convexity import certificate
+from discopt._relax.convexity.certificate import (
+    _linear_row_box,
+    certify_quadratic_objective_convex,
+    charged_gap_tolerance,
+    convexity_charge_scope,
+    set_charge_scope_abs_gap_tol,
+)
+from discopt.solvers.convex_cutting_plane import combined_bound, solve_convex_by_tangents
+
+# --- W4 -------------------------------------------------------------------------------
+
+
+def _gram_data():
+    rng = np.random.default_rng(0)
+    K = rng.normal(size=(40, 35))
+    K[:, -1] = K[:, 0] + K[:, 1]
+    return K, 50.0 * rng.normal(size=40)
+
+
+def _gram_model(free_states=False):
+    """Least squares through a rank-deficient ``K``: ``K'K`` is PSD but for rounding."""
+    K, b = _gram_data()
+    m = Model("gram")
+    x = m.continuous("x", shape=(35,), lb=-300, ub=300)
+    q = x
+    if free_states:
+        q = m.continuous("s", shape=(35,))
+        for i in range(35):
+            m.subject_to(q[i] - 2.0 * x[i] == 1.0)
+    m.minimize(q @ (K.T @ K) @ q - 2 * ((K.T @ b) @ q) + float(b @ b))
+    return m
+
+
+def _seed(value):
+    return EarlySeed(x=np.zeros(1), objective=value, source="test", wall=0.0)
+
+
+def test_charge_is_measured_against_the_relative_tolerance(monkeypatch):
+    m = _gram_model()
+    monkeypatch.setattr(certificate, "_positive_objective_floor", lambda *_a: 0.0)
+    with convexity_charge_scope():
+        set_charge_scope_abs_gap_tol(1e-9, 1e-4)
+        # No size known: only the absolute tolerance counts, and it is too tight.
+        assert certify_quadratic_objective_convex(m) is False
+    with convexity_charge_scope() as scope, seed_scope(_seed(1e4)):
+        set_charge_scope_abs_gap_tol(1e-9, 1e-4)
+        assert certify_quadratic_objective_convex(m) is True
+        assert 1e-10 < scope.total <= 0.1 * 1e-4 * 1e4
+        # The engine leaves room for the charge.
+        assert charged_gap_tolerance(1e-4) == pytest.approx(0.9e-4)
+    with convexity_charge_scope(), seed_scope(_seed(1e-6)):
+        set_charge_scope_abs_gap_tol(1e-9, 1e-4)
+        assert certify_quadratic_objective_convex(m) is False
+        assert charged_gap_tolerance(1e-4) == 1e-4
+
+
+def test_charge_uses_the_box_the_linear_rows_imply():
+    """``watercontamination0202r``: every quadratic column is declared free."""
+    m = _gram_model(free_states=True)
+    with convexity_charge_scope() as scope, seed_scope(_seed(1e4)):
+        set_charge_scope_abs_gap_tol(1e-6, 1e-4)
+        assert certify_quadratic_objective_convex(m) is True
+        assert scope.total > 0.0
+
+
+def test_objective_floor_is_the_unconstrained_minimum():
+    from discopt._relax.problem_classifier import dense_Q, extract_qp_data
+
+    K, b = _gram_data()
+    qd = extract_qp_data(_gram_model())
+    exact = float(np.sum((K @ np.linalg.lstsq(K, b, rcond=None)[0] - b) ** 2))
+    got = certificate._positive_objective_floor(dense_Q(qd.Q), qd)
+    assert exact > 1.0 and got == pytest.approx(exact, rel=1e-6)
+
+
+def test_a_truly_indefinite_objective_is_still_refused():
+    m = Model("indef")
+    x = m.continuous("x", shape=(2,), lb=-1, ub=1)
+    m.minimize(x[0] ** 2 - 1e-4 * x[1] ** 2 + 1e3)
+    with convexity_charge_scope() as scope, seed_scope(_seed(1.0)):
+        set_charge_scope_abs_gap_tol(1e-6, 1e-4)
+        assert certify_quadratic_objective_convex(m) is False
+        assert scope.total == 0.0
+
+
+def test_linear_row_box_holds_every_feasible_point():
+    rng = np.random.default_rng(0)
+    checked = finite = 0
+    for _ in range(40):
+        n, k = 6, 3
+        a = np.hstack([np.round(rng.normal(size=(k, n)), 1), np.eye(k)])
+        b = rng.normal(size=k)
+        lo = np.r_[rng.uniform(-3, 0, n), np.full(k, -1e20)]
+        hi = np.r_[rng.uniform(0, 3, n), np.full(k, 1e20)]
+        box = _linear_row_box(a, b, lo, hi)
+        assert box is not None
+        finite += int(np.all(np.abs(box[0]) < 1e19) and np.all(np.abs(box[1]) < 1e19))
+        for corner in (lo[:n], hi[:n], *rng.uniform(lo[:n], hi[:n], size=(20, n))):
+            p = np.r_[corner, b - a[:, :n] @ corner]
+            assert np.all(p >= box[0]) and np.all(p <= box[1])
+            checked += 1
+    assert checked == 40 * 22 and finite == 40
+
+
+def test_linear_row_box_reports_a_contradiction():
+    assert _linear_row_box(np.array([[1.0, 1.0]]), [5.0], [0.0, 0.0], [1.0, 1.0]) is None
+
+
+def test_solve_certifies_a_large_valued_gram_objective_soundly():
+    m = _gram_model(free_states=True)
+    r = m.solve(time_limit=30)
+    assert r.status == "optimal" and r.gap_certified
+    # Reference: the same least squares, bounded, by scipy.
+    from scipy.optimize import lsq_linear
+
+    K, b = _gram_data()
+    ref = 2.0 * lsq_linear(2.0 * K, b - K @ np.ones(35), bounds=(-300, 300), tol=1e-13).cost
+    assert r.objective == pytest.approx(ref, rel=1e-4)
+    assert r.bound <= ref * (1 + 1e-9)
+
+
+# --- W5 -------------------------------------------------------------------------------
+
+
+def test_combined_bound_repairs_a_slope_lost_to_rounding():
+    """``x >= 0`` open above, minimize ``x`` with the cut ``-x <= 0``.
+
+    Weights a hair too large on the cut give a slope of ``-1e-13`` toward the open side:
+    ``-inf`` as they stand. Scaling the cut down is a valid choice and proves 0.
+    """
+    a = sp.csr_matrix(np.array([[1.0], [-1.0]]))
+    obj = np.array([True, False])
+    lo, hi = np.array([0.0]), np.array([1e20])
+    got = combined_bound(a, np.zeros(2), obj, np.array([1.0, 1.0 + 1e-13]), lo, hi)
+    assert -1e-9 < got <= 0.0
+    # Nothing can repair an objective that really decreases toward the open side.
+    down = sp.csr_matrix(np.array([[-1.0], [1.0]]))
+    assert combined_bound(down, np.zeros(2), obj, np.array([1.0, 0.0]), lo, hi) == -np.inf
+
+
+def test_combined_bound_is_valid_for_any_weights():
+    rng = np.random.default_rng(1)
+    finite = 0
+    for _ in range(300):
+        n, k = 4, 7
+        a = np.round(rng.normal(size=(k, n)), 2)
+        inside = rng.uniform(0.0, 1.0, n)
+        obj = np.arange(k) < 2
+        b = np.where(obj, rng.normal(size=k), a @ inside + rng.uniform(0, 1, k))
+        lo, hi = np.zeros(n), np.where(rng.random(n) < 0.3, 1e20, 2.0)
+        got = combined_bound(sp.csr_matrix(a), b, obj, rng.exponential(size=k), lo, hi)
+        # ``t`` at the feasible point ``inside`` is the larger objective tangent.
+        assert got <= np.max(a[obj] @ inside - b[obj]) + 1e-12
+        finite += np.isfinite(got)
+    assert finite > 50
+
+
+def _median_model(points, weights):
+    """Weighted distance sum from one free centre: the optimum can sit on a point."""
+    m = Model("median")
+    c = m.continuous("c", shape=(2,))
+    d = m.continuous("d", shape=(len(points),), lb=0)
+    for i, p in enumerate(points):
+        m.subject_to(dm.norm(c - np.asarray(p, dtype=float), 2) <= d[i])
+    m.minimize(sum(w * d[i] for i, w in enumerate(weights)))
+    return m
+
+
+def test_optimum_at_a_kink_with_open_columns_is_certified_by_tangents(monkeypatch):
+    """The NLP's failure at the kink is forced, so the tangent solve must certify."""
+    from discopt import solver as sv
+
+    # Weight 10 on the first point outweighs the rest: the centre sits on it.
+    pts = [(1.0, 2.0), (4.0, 6.0), (-2.0, 2.0), (1.0, -3.0)]
+    m = _median_model(pts, [10.0, 1.0, 1.0, 1.0])
+    optimum = 5.0 + 3.0 + 5.0
+
+    real, calls = sv._solve_continuous, []
+
+    def stalled(model, *args, **kwargs):
+        calls.append(1)
+        out = real(model, *args, **kwargs)
+        out.status, out.bound, out.gap_certified, out.gap = "iteration_limit", None, False, None
+        return out
+
+    monkeypatch.setattr(sv, "_solve_continuous", stalled)
+    r = m.solve(time_limit=30)
+    assert calls, "the convex NLP route did not run"
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(optimum, rel=1e-4)
+    assert r.bound <= optimum + 1e-9
+
+
+class _Ball:
+    """``min -x - y`` over ``||(x, y)|| <= 1`` padded with free linear columns."""
+
+    def __init__(self, n):
+        self.n_variables, self.n_constraints = n, 1 + (n - 2)
+
+    def evaluate_objective(self, x):
+        return float(-x[0] - x[1])
+
+    def evaluate_gradient(self, x):
+        g = np.zeros(self.n_variables)
+        g[:2] = -1.0
+        return g
+
+    def evaluate_constraints(self, x):
+        return np.r_[np.hypot(x[0], x[1]), x[2:] - x[0]]
+
+    def evaluate_jacobian(self, x):
+        r = np.hypot(x[0], x[1])
+        j = np.zeros((self.n_constraints, self.n_variables))
+        j[0, :2] = np.array([x[0], x[1]]) / r if r > 0 else np.nan
+        for k in range(2, self.n_variables):
+            j[k - 1, k], j[k - 1, 0] = 1.0, -1.0
+        return j
+
+
+def test_tangent_solve_handles_equalities_and_more_than_300_columns():
+    n = 400
+    lo, hi = np.r_[-5.0, -5.0, np.full(n - 2, -1e20)], np.r_[5.0, 5.0, np.full(n - 2, 1e20)]
+    zero = np.zeros(n - 2)
+    out = solve_convex_by_tangents(
+        _Ball(n),
+        lo,
+        hi,
+        np.r_[-1e20, zero],
+        np.r_[1.0, zero],
+        [np.zeros(n)],
+        lambda f, b: f - b <= 1e-6,
+        deadline=1e18,
+    )
+    assert out is not None
+    assert out.bound <= -np.sqrt(2.0) + 1e-12
+    assert out.objective == pytest.approx(-np.sqrt(2.0), abs=2e-6)
+
+
+def test_incumbent_cutoff_box_keeps_the_points_at_least_as_good():
+    from discopt.tightening import fbbt_box
+
+    m = Model("cut")
+    x = m.continuous("x", shape=(2,), lb=0)
+    m.minimize(x[0] + 2 * x[1])
+    m.subject_to(x[0] + x[1] >= 1)
+    assert fbbt_box(m).ub[0] > 1e19
+    box = fbbt_box(m, incumbent=4.0)
+    assert 4.0 <= box.ub[0] <= 4.0 + 1e-6 and 2.0 <= box.ub[1] <= 2.0 + 1e-6
+
+    m2 = Model("cutmax")
+    y = m2.continuous("y", lb=0)
+    m2.maximize(-3 * y)
+    assert 2.0 <= fbbt_box(m2, incumbent=-6.0).ub[0] <= 2.0 + 1e-6

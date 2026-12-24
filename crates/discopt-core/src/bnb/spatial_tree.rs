@@ -488,7 +488,8 @@ pub struct SpatialTreeConfig {
     /// `DISCOPT_KERNEL_UNI_TANGENT_CUTS`: separation rounds at the root for the
     /// tangent of every univariate atom at the LP point
     /// ([`crate::bnb::uni_tangent_cuts`]), valid on the node box and so handed to
-    /// children. `0` (the default) leaves the loop as the other rounds set it.
+    /// children. `0` (the default) leaves the loop as the other rounds set it. Past
+    /// [`UNI_TAIL_START`] rounds they go on only while they make progress (#2893).
     pub uni_cut_rounds_root: usize,
     /// As `uni_cut_rounds_root`, at every non-root node.
     pub uni_cut_rounds_node: usize,
@@ -3539,6 +3540,29 @@ struct SeparationOut {
     undone: bool,
 }
 
+/// Tangent rounds that run without a progress test (#2893; the flat cap before it).
+const UNI_TAIL_START: usize = 30;
+/// Past [`UNI_TAIL_START`], the last this many rounds together ...
+const UNI_TAIL_WINDOW: usize = 10;
+/// ... must raise the LP objective by this fraction of its size: a tenth of the
+/// default relative gap tolerance, below which a round cannot matter to the gap.
+const UNI_TAIL_MIN_GAIN: f64 = 1e-5;
+
+/// Whether tangent round `objs.len() - 1` may run, given the LP objective before every
+/// round so far, this one included (#2893).
+///
+/// A flat cap stops a separable convex model mid-climb: MINLPLib gilbert's root bound was
+/// 417.4 after 30 rounds and 482.02, its optimum, after 187, for 1.3 s more. A cap
+/// that is only larger spends the root on rounds that have stopped paying.
+fn uni_tail_pays(objs: &[f64]) -> bool {
+    let round = objs.len().saturating_sub(1);
+    if round < UNI_TAIL_START {
+        return true;
+    }
+    let now = objs[round];
+    now - objs[round - UNI_TAIL_WINDOW] > UNI_TAIL_MIN_GAIN * now.abs().max(1.0)
+}
+
 /// #1962: run up to `rounds` separation rounds on a solved node. Each round adds
 /// the violated cuts of `forms` at `node`'s LP point, extends its basis by the new
 /// rows (each new slack basic, so the extended basis is primal-feasible except on
@@ -3581,9 +3605,14 @@ fn separation_loop(
     // convex forms' and norms' (`done` / `added`).
     let mut uni_done = 0usize;
     let mut uni_added = 0usize;
+    let mut objs: Vec<f64> = Vec::new();
     for round in 0..rounds {
         let uni_atoms: &[UniAtom] = if round < uni_rounds { uni_atoms } else { &[] };
         if node.status != LpStatus::Optimal {
+            break;
+        }
+        objs.push(node.obj);
+        if round < uni_rounds && !uni_tail_pays(&objs) {
             break;
         }
         if opts.deadline.is_some_and(|d| Instant::now() >= d) {
@@ -6273,6 +6302,22 @@ mod gap_criterion_tests {
             2 * 11 + 2,
             "cut-loop probe did not run every assertion"
         );
+    }
+
+    /// #2893: the tail test never touches the first rounds, stops a flat tail and
+    /// lets a climbing one run.
+    #[test]
+    fn uni_tail_runs_only_while_it_pays() {
+        use super::{uni_tail_pays, UNI_TAIL_START};
+        let flat = vec![100.0; UNI_TAIL_START + 1];
+        assert!(uni_tail_pays(&flat[..UNI_TAIL_START]));
+        assert!(!uni_tail_pays(&flat));
+        let climb = |step: f64| -> Vec<f64> { (0..60).map(|k| 100.0 + step * k as f64).collect() };
+        assert!(uni_tail_pays(&climb(1e-3)));
+        assert!(!uni_tail_pays(&climb(1e-5)));
+        // Near zero the gain is absolute.
+        let small: Vec<f64> = (0..60).map(|k| -1e-3 + 1e-5 * k as f64).collect();
+        assert!(uni_tail_pays(&small));
     }
 
     /// `DISCOPT_KERNEL_UNI_TANGENT_CUTS`: tangents whose root rounds raise

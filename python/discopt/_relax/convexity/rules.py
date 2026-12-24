@@ -2341,6 +2341,19 @@ def _classify_model_inner(
     n_rows = len(model._constraints)
     constraint_mask: list[bool] = []
 
+    if (
+        obj_convex
+        and use_certificate
+        and all(isinstance(c, Constraint) for c in model._constraints)
+    ):
+        from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+        # #2893: every row of a QP/MIQP is affine, so nothing below can change the
+        # verdict. Walking them anyway could reach the deadline and throw away an
+        # objective already proved (watercontamination0202r, under load, at row 0).
+        if classify_problem(model) in (ProblemClass.QP, ProblemClass.MIQP):
+            return True, [True] * n_rows
+
     def _settled(exc: ConvexityBudgetExceeded) -> tuple[bool, list[bool]]:
         # #2600: the deadline passed. If a part walked so far is unproven, the
         # model-level verdict (the conjunction) is already False and a full walk
