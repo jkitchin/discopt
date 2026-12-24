@@ -3150,7 +3150,7 @@ fn spatial_score_pick(
                 .fold((0.0, 0usize), |(s, n), (&ps, &pn)| {
                     (s + ps / pn as f64, n + 1)
                 });
-            (n > 0).then(|| s / n as f64)
+            (n > 0).then_some(s / n as f64)
         };
         // Before any observation the component is uniform, so it changes nothing.
         if let (Some(m0), Some(m1)) = (mean(0), mean(1)) {
