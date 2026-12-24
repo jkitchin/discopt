@@ -136,3 +136,88 @@ def test_the_phase_is_off_under_deterministic(monkeypatch):
     _, stats, calls = _solve(monkeypatch, "1")
     assert calls == 0
     assert stats["highs_primal_phase"]["enabled"] is False
+
+
+def _fo7_with_an_empty_phase(monkeypatch, master_primal: str):
+    """``fo7`` with a HiGHS phase that proposes no point (#2881).
+
+    A real layout master, because the tree must reach the check-in with no incumbent:
+    on a toy model it finds one before that. The hook ends the solve at the first
+    check-in after the phase, so nothing here waits for a wall clock.
+    """
+    from pathlib import Path
+
+    import discopt.solvers.milp_highs as mh
+    import discopt.solvers.oa as oa
+    from discopt.modeling.core import from_nl
+    from discopt.solvers import MILPResult, SolveStatus
+
+    monkeypatch.setenv("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", "1")
+    monkeypatch.setenv("DISCOPT_LP_NLP_BB_MASTER_PRIMAL", master_primal)
+    monkeypatch.setattr(oa, "_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE", 0.0)
+    calls = {"highs": 0, "fallback": 0}
+
+    def _empty(**kw):
+        calls["highs"] += 1
+        return MILPResult(
+            status=SolveStatus.TIME_LIMIT, x=None, objective=None, bound=None, node_count=0
+        )
+
+    real = oa._run_master_point_primal
+
+    def _spy(*a, **kw):
+        assert kw["has_incumbent"]() is False
+        calls["fallback"] += 1
+        return real(*a, **kw)
+
+    monkeypatch.setattr(mh, "solve_milp_with_lazy_cuts", _empty)
+    monkeypatch.setattr(oa, "_run_master_point_primal", _spy)
+    path = str(Path(__file__).parent / "data" / "issue_2432" / "fo7.nl")
+    res = oa.solve_lp_nlp_bb(
+        from_nl(path),
+        time_limit=120.0,
+        milp_solver="simplex",
+        termination_hook=lambda ctx: calls["highs"] > 0,
+    )
+    assert calls["highs"] == 1
+    return path, res, res.mip_nlp_trace["summary"]["callback_stats"], calls
+
+
+def test_an_empty_phase_falls_back_to_the_master_point_phase(monkeypatch):
+    """HiGHS finds no point, so the #2432 phase looks for one in the same check-in
+    and offers it to the running tree."""
+    import numpy as np
+    from discopt.modeling.core import from_nl
+    from discopt.validation.feasibility import verify_point
+
+    path, res, stats, calls = _fo7_with_an_empty_phase(monkeypatch, "1")
+    assert calls["fallback"] == 1
+    master = stats["master_primal"]
+    assert master["triggered"] and master["found"] and master["separator_calls"] >= 1, master
+    assert stats["highs_primal_phase"]["incumbent_after"] is None
+    assert stats["highs_primal_phase"]["offer_pending"] is True
+    assert res.x is not None
+    chk = from_nl(path)
+    x = np.concatenate([np.asarray(res.x[v.name], dtype=float).ravel() for v in chk._variables])
+    assert verify_point(chk, x).ok
+    assert res.bound is None or res.bound <= 20.72982507 + 1e-6
+
+
+def test_the_fallback_honours_the_master_primal_opt_out(monkeypatch):
+    _, res, stats, calls = _fo7_with_an_empty_phase(monkeypatch, "0")
+    assert calls["fallback"] == 0
+    assert stats["master_primal"]["triggered"] is False
+    assert res.x is None
+
+
+def test_no_fallback_when_the_phase_finds_a_point(monkeypatch):
+    import discopt.solvers.oa as oa
+
+    def _never(*a, **kw):
+        raise AssertionError("the fallback ran although HiGHS found an incumbent")
+
+    monkeypatch.setattr(oa, "_run_master_point_primal", _never)
+    _, stats, calls = _solve(monkeypatch, "1")
+    assert calls == 1
+    assert stats["highs_primal_phase"]["incumbent_after"] is not None
+    assert stats["master_primal"]["triggered"] is False

@@ -359,6 +359,18 @@ def test_a_late_seed_search_is_not_started(monkeypatch):
     assert S.KERNEL_SUBLEVEL_BOX_STATS["search_late"] == 1
 
 
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_the_clock_does_not_choose_the_route_under_deterministic(deterministic):
+    from discopt.solver_tuning import SolverTuning, reset_current, set_current
+
+    token = set_current(SolverTuning(deterministic=deterministic))
+    try:
+        late = S._open_box_search_is_late(time.perf_counter() + 1.0, 30.0)
+    finally:
+        reset_current(token)
+    assert late is not deterministic
+
+
 def test_searched_point_is_handed_on_when_the_box_stays_open(monkeypatch):
     ran, calls, discard, names = _searched(monkeypatch, value=1.0, left=29.0, finite=False)
     assert not ran and calls and S.KERNEL_SUBLEVEL_BOX_STATS["box_open"] == 1

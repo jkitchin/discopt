@@ -34,7 +34,8 @@ FLAG = "DISCOPT_LP_NLP_BB_MASTER_PRIMAL"
 
 @pytest.fixture(autouse=True)
 def _without_the_2470_phase(monkeypatch):
-    """The #2470 HiGHS primal phase (default ON) replaces this phase while armed;
+    """The #2470 HiGHS primal phase (default ON) replaces this phase's trigger while armed
+    (as its fallback it is tested in ``test_2470_highs_primal_phase.py``, #2881);
     these tests pin this phase alone, as it runs without ``highspy`` or under
     ``deterministic``."""
     monkeypatch.setenv("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", "0")
@@ -118,6 +119,24 @@ def test_separator_rows_reach_the_next_round():
     assert stats["separator_rows"] == 1
     assert stats["nogood_rows"] == 0
     assert sep.incumbent == (1, 3)
+
+
+@pytest.mark.smoke
+def test_known_rows_are_in_the_private_copy_from_the_first_round():
+    # #2881: x0 <= 1 came from an earlier phase, so (3, 3) is never proposed again.
+    sep = _Separator(rejected=[(3, 3)])
+    master = _master([-1.0, -1.0], bounds=[(0.0, 3.0), (0.0, 3.0)])
+    stats = _run_master_point_primal(
+        master,
+        sep,
+        has_incumbent=lambda: sep.incumbent is not None,
+        deadline=1e18,
+        known_rows=[(np.array([1.0, 0.0]), 1.0)],
+    )
+    assert stats["known_rows"] == 1 and stats["separator_rows"] == 0
+    assert sep.seen == [(1, 3)]
+    assert stats["found"] is True
+    assert master.A_ub is None and master.b_ub is None
 
 
 @pytest.mark.smoke

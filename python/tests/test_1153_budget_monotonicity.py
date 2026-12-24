@@ -496,6 +496,14 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
     ),
     (
         "solver.py",
+        "< _KERNEL_SUBLEVEL_SEARCH_MIN_LEFT * float(time_limit)",
+        1,
+        # #2610: a start condition, not a grant: under half the limit left, the open-box
+        # seed search is skipped and the Python tree keeps the time.
+        "split",
+    ),
+    (
+        "solver.py",
         "_bound_reserve = min(float(rr_reserve_s), 0.5 * remaining)",
         1,
         "derived",  # ``rr_reserve_s`` <= ``_ROOT_FALLBACK_RESERVE_S`` (3 s)
@@ -577,6 +585,24 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         # caller's budget. A division of the role-1 budget, like the #2432 trigger's
         # latest start above.
         "split",
+    ),
+    (
+        "solvers/oa.py",
+        "share = _MASTER_PRIMAL_FALLBACK_SHARE * max(1.0 - elapsed / float(time_limit), 0.0)",
+        1,
+        # #2881: the #2432 phase as the #2470 phase's fallback, its share of what is
+        # left against the in-house tree's. A division of the role-1 budget between two
+        # engines on one master, like the two phases above: it runs only while there is
+        # no incumbent and stops at the first one, and its private rows never reach the
+        # tree, so a larger grant does not slow the tree's nodes. Off under
+        # ``deterministic``.
+        "split",
+    ),
+    (
+        "solvers/oa.py",
+        "deadline=time.perf_counter() + share * float(time_limit),",
+        1,
+        "split",  # #2881: the same share, turned into the phase's deadline
     ),
     (
         "solvers/oa.py",

@@ -5024,7 +5024,7 @@ def _kernel_sublevel_box_enabled() -> bool:
 
     Section 5 panel (97 open-box models where it fires, 30 s, ON vs OFF interleaved, 2
     repeats): 0 wrong, certified 19 -> 24, none lost (``docs/dev/performance-plan.md``
-    section 226). A kernel run that does not certify costs the Python tree part of its
+    section 227). A kernel run that does not certify costs the Python tree part of its
     budget: tricp still certifies, in 16 to 28 s instead of 10 to 11 s.
     """
     return _env_flag("DISCOPT_KERNEL_SUBLEVEL_BOX", default=True)
@@ -5084,9 +5084,11 @@ def _open_box_held_value(model, lb, ub, n_vars, source) -> Optional[float]:
 
 
 def _open_box_search_is_late(outer_deadline, time_limit) -> bool:
-    """Whether too little of the budget is left to start the seed search (#2610)."""
+    """Whether too little of the budget is left to start the seed search (#2610).
+    Never under ``deterministic``: a clock must not choose the route there."""
     return (
-        outer_deadline is not None
+        not _tuning().deterministic
+        and outer_deadline is not None
         and math.isfinite(float(time_limit))
         and outer_deadline - time.perf_counter()
         < _KERNEL_SUBLEVEL_SEARCH_MIN_LEFT * float(time_limit)
@@ -5194,7 +5196,10 @@ def _try_native_kernel_sublevel(
     deadline = outer_deadline
     if outer_deadline is not None:
         now = time.perf_counter()
-        deadline = _role2_deadline(now + _KERNEL_SUBLEVEL_BOX_FRAC * max(0.0, outer_deadline - now))
+        grant = _role2_saturate(
+            _KERNEL_SUBLEVEL_BOX_FRAC * max(0.0, outer_deadline - now), _KERNEL_SUBLEVEL_BOX_FRAC
+        )
+        deadline = _role2_deadline(now + grant)
     try:
         box_lb, box_ub = sublevel_box(
             model, lb0, ub0, cutoff, source=source, deadline=deadline, stats=stats

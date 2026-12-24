@@ -6865,6 +6865,10 @@ def _lp_nlp_bb_master_primal_enabled() -> bool:
     finds its own point before the trigger never runs the phase and is the flag-off
     search exactly.
 
+    With the #2470 HiGHS phase armed (the default when ``highspy`` imports) this trigger
+    is off and the phase is that one's fallback (#2881): it runs in the tree's check-in
+    only when HiGHS returned no incumbent, and the tree is not restarted.
+
     **Soundness.** No point is adopted unless ``accept_incumbent``'s exit screen
     passes it. The rows the separator adds to the shared pool are the rows the
     single tree adds at the same point. The no-good cuts stay in the heuristic's
@@ -6901,6 +6905,11 @@ def _lp_nlp_bb_master_primal_enabled() -> bool:
 
 #: #2470: share of the route's remaining budget the HiGHS primal phase may spend.
 _HIGHS_PRIMAL_PHASE_SHARE = 0.2
+#: #2881: share of the route's remaining budget the #2432 phase may spend as the HiGHS
+#: phase's fallback. At 0.2 (~3.7 s of a 30 s solve) ``fo9_ar2_1``, which needed 6.1 s
+#: before the phase was seeded with HiGHS's rows, ended with no point. It stops at the
+#: first point, so only an instance that still has none pays the whole share.
+_MASTER_PRIMAL_FALLBACK_SHARE = 0.4
 #: #2470: share of the route's budget the in-house tree runs before the phase fires.
 #: An instance the tree certifies before it never runs the phase (``clay0303hfsg``,
 #: certified at ~4 s of 30, took 12 s with the phase run before the tree, and 13 s
@@ -6932,7 +6941,7 @@ def _lp_nlp_bb_highs_primal_phase_enabled() -> bool:
     tree is built before any OA row does, and one after the phase discarded a tree
     that had run a fifth of the budget. An instance the tree certifies before the
     trigger never runs the phase; while armed it replaces the #2432 no-incumbent
-    phase. Needs ``highspy``; off under ``deterministic`` (its trigger and budget are
+    phase's trigger. Needs ``highspy``; off under ``deterministic`` (its trigger and budget are
     wall-clock: no work metric spans HiGHS's tree and the fixed NLPs). Read per call.
 
     **Graduated** (CLAUDE.md section 5, ``performance-plan.md`` section 136.1). The
@@ -6946,6 +6955,11 @@ def _lp_nlp_bb_highs_primal_phase_enabled() -> bool:
     +0.3%. The cost: 5 of the 29 instances both arms certify are 2-7 s slower
     (``m7`` 15.2 -> 22.2 s), the phase's budget spent on a tree that would have
     certified anyway; all still certify.
+
+    **When it finds nothing** (#2881) the #2432 master-point phase runs next, from the
+    same check-in, for up to ``_MASTER_PRIMAL_FALLBACK_SHARE`` of what is then left and
+    starting from the rows HiGHS's vetoed points produced, unless
+    ``DISCOPT_LP_NLP_BB_MASTER_PRIMAL=0``.
     """
     return os.environ.get("DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE", "1").strip().lower() not in (
         "0",
@@ -7089,11 +7103,15 @@ def _run_master_point_primal(
     *,
     has_incumbent: Callable[[], bool],
     deadline: float,
+    known_rows: Optional[list[tuple[np.ndarray, float]]] = None,
 ) -> dict[str, object]:
     """Look for a first incumbent from plain-MILP points of ``master`` (#2432).
 
     See :func:`_lp_nlp_bb_master_primal_enabled`. Returns counts for the trace;
     ``found`` says whether ``has_incumbent()`` turned true during the phase.
+    ``known_rows`` are rows ``lazy_callback`` already returned (master space,
+    ``row @ x <= rhs``): the private copy starts with them, so no round proposes a
+    point the separator has already cut off.
     """
     from discopt.solvers import SolveStatus
     from discopt.solvers.milp_simplex import solve_milp as _plain_milp
@@ -7115,8 +7133,13 @@ def _run_master_point_primal(
     b_parts: list[np.ndarray] = []
     if master.b_ub is not None:
         b_parts.append(np.asarray(master.b_ub, dtype=np.float64).ravel())
+    known_rows = known_rows or []
+    if known_rows:
+        a_rows.append(sp.csr_matrix(np.asarray([row for row, _ in known_rows], dtype=np.float64)))
+        b_parts.append(np.array([float(rhs) for _, rhs in known_rows]))
     stats: dict[str, object] = {
         "enabled": True,
+        "known_rows": len(known_rows),
         "rounds": 0,
         "milp_without_point": 0,
         "milp_failed": 0,
@@ -9516,7 +9539,7 @@ def solve_lp_nlp_bb(
     # #2470: the HiGHS primal phase (see ``_lp_nlp_bb_highs_primal_phase_enabled``).
     # Armed here; it fires at the check-in where the in-house tree has run
     # ``_HIGHS_PRIMAL_PHASE_TRIGGER_SHARE`` of the budget without closing the gap,
-    # and replaces the #2432 no-incumbent phase while armed.
+    # and replaces the #2432 no-incumbent phase's trigger while armed.
     # Off under ``deterministic``: its trigger and budget are wall-clock (#912
     # residuals), and the #2432 phase it replaces is armed by a node count.
     from discopt.solver_tuning import deterministic_active
@@ -9541,9 +9564,13 @@ def solve_lp_nlp_bb(
         and _lp_nlp_bb_late_restart_gate_enabled()
         and not deterministic_active()
     )
+    # #2881: with the HiGHS phase armed, the #2432 phase does not interrupt the tree.
+    # It is the fallback, run from the same check-in when HiGHS finds no point.
+    master_primal_fallback = highs_phase_armed and master_primal_armed
     if highs_phase_armed:
         master_primal_armed = False
         master_primal_stats["enabled"] = False
+        master_primal_stats["fallback_enabled"] = master_primal_fallback
         phase_route_terminate = callback_terminate
         # The master as the tree starts it; the phase re-separates whatever rows
         # the tree has gathered since.
@@ -9590,13 +9617,33 @@ def solve_lp_nlp_bb(
                 )
             if _highs_master_no_submip():
                 phase_highs_kwargs["highs_options"] = dict(_HIGHS_MASTER_NO_SUBMIP_OPTIONS)
-            ran_stats, _rows, _res = _run_highs_primal_phase(
+            ran_stats, phase_rows, _res = _run_highs_primal_phase(
                 data, lazy_callback, budget=budget, highs_kwargs=phase_highs_kwargs
             )
             # The phase's bound is dropped inside ``_run_highs_primal_phase``; its
             # rows reach the tree only as the separator re-derives them.
             highs_phase_stats.update(ran_stats)
             highs_phase_stats["incumbent_after"] = incumbent_obj
+            if master_primal_fallback and incumbent is None:
+                # #2881: HiGHS rebuilds its tree after every veto, so a slice spent on
+                # one or two infeasible assignments ends empty and nothing else on this
+                # route looks for a point (``fo7``: 2 vetoed points in 6.3 s, then none
+                # for the rest of the budget; this phase finds one in ~1 s). The point
+                # reaches the running tree through the #2302 offer, as HiGHS's does.
+                elapsed = time.perf_counter() - t_start
+                share = _MASTER_PRIMAL_FALLBACK_SHARE * max(1.0 - elapsed / float(time_limit), 0.0)
+                master_primal_stats["trigger_s"] = round(elapsed, 3)
+                master_primal_stats["first_tree_nodes"] = highs_phase_stats["first_tree_nodes"]
+                master_primal_stats.update(
+                    _run_master_point_primal(
+                        master,
+                        lazy_callback,
+                        has_incumbent=lambda: incumbent is not None,
+                        deadline=time.perf_counter() + share * float(time_limit),
+                        known_rows=phase_rows,
+                    )
+                )
+                master_primal_stats["triggered"] = True
             highs_phase_stats["offer_pending"] = pending_offer[0] is not None
 
         def _terminate_or_phase(snapshot: dict[str, object]) -> Union[bool, str]:
