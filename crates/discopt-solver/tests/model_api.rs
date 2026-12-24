@@ -1,0 +1,740 @@
+//! The model API against optima worked out by hand and by enumeration.
+
+use discopt_solver::{
+    Expr, Log, Model, ModelError, ObjectiveSense, Outcome, RefusalKind, SolveStatus, Var, VarType,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+const INF: f64 = f64::INFINITY;
+use ObjectiveSense::{Maximize, Minimize};
+use VarType::{Binary, Continuous, Integer};
+
+fn optimal(m: &Model, objective: f64) -> Outcome {
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
+    let tol = 2e-4 * objective.abs().max(1.0);
+    assert!(
+        (s.objective.unwrap() - objective).abs() <= tol,
+        "{s:?} is not {objective}"
+    );
+    assert!((s.bound.unwrap() - objective).abs() <= tol, "{s:?}");
+    assert!(objective.abs() < 1.0 || s.gap().unwrap() <= 2e-4);
+    s
+}
+
+fn near(s: &Outcome, v: Var, x: f64) {
+    assert!(
+        (s.value(v).unwrap() - x).abs() <= 1e-3,
+        "{:?} is not {x}",
+        s.value(v)
+    );
+}
+
+#[test]
+fn a_linear_program_in_both_senses_with_a_constant() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, INF).unwrap();
+    let y = m.add_var(Continuous, 0.0, INF).unwrap();
+    m.add_constraint(2.0, x + y, 4.0).unwrap();
+    m.add_constraint(-INF, x - y + 3.0, 4.0).unwrap(); // x - y <= 1
+    m.set_objective(Maximize, 3.0 * x + y + 10.0).unwrap();
+    let s = optimal(&m, 19.0); // x = 2.5, y = 1.5
+    near(&s, x, 2.5);
+    near(&s, y, 1.5);
+    assert!(s.bound.unwrap() >= s.objective.unwrap());
+    m.set_objective(Minimize, 3.0 * x + y + 10.0).unwrap();
+    let s = optimal(&m, 12.0);
+    near(&s, x, 0.0);
+    assert!(s.bound.unwrap() <= s.objective.unwrap());
+}
+
+#[test]
+fn integers_and_equations() {
+    // 3a + 5b = 31 over the naturals: (2, 5) and (7, 2).
+    let mut m = Model::new();
+    let a = m.add_var(Integer, 0.0, INF).unwrap();
+    let b = m.add_var(Integer, 0.0, INF).unwrap();
+    m.add_constraint(31.0, 3.0 * a + 5.0 * b, 31.0).unwrap();
+    m.set_objective(Minimize, a + b).unwrap();
+    let s = optimal(&m, 7.0);
+    assert_eq!((s.value(a).unwrap(), s.value(b).unwrap()), (2.0, 5.0));
+    m.set_objective(Maximize, a + b - 1.0).unwrap();
+    let s = optimal(&m, 8.0);
+    assert_eq!((s.value(a).unwrap(), s.value(b).unwrap()), (7.0, 2.0));
+}
+
+#[test]
+fn nonlinear_models_in_both_senses() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 4.0).unwrap();
+    let n = m.add_var(Integer, 0.0, 3.0).unwrap();
+    m.add_constraint(-INF, x * n, 5.0).unwrap();
+    m.set_objective(Maximize, x + 2.0 * n + 1.0).unwrap();
+    let s = optimal(&m, 7.0 + 5.0 / 3.0);
+    near(&s, n, 3.0);
+    // min (x - 1)^2 + e^n with x n >= 2: n = 1, x = 2.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -5.0, 5.0).unwrap();
+    let n = m.add_var(Integer, 0.0, 3.0).unwrap();
+    m.add_constraint(2.0, x * n, INF).unwrap();
+    m.set_objective(Minimize, (x - 1.0).pow(2.0) + n.exp())
+        .unwrap();
+    let s = optimal(&m, 1.0 + 1f64.exp());
+    near(&s, x, 2.0);
+    assert!(s.local_solves > 0);
+}
+
+/// Every operator and function, at a point its own equation fixes.
+#[test]
+fn every_operation_means_what_it_says() {
+    type Case = (fn(Expr) -> Expr, f64);
+    let cases: [Case; 14] = [
+        (|x| x.exp(), 1.5f64.exp()),
+        (|x| x.log(), 1.5f64.ln()),
+        (|x| x.sqrt(), 1.5f64.sqrt()),
+        (|x| x.sin(), 1.5f64.sin()),
+        (|x| x.cos(), 1.5f64.cos()),
+        (|x| x.tanh(), 1.5f64.tanh()),
+        (|x| (x - 4.0).abs(), 2.5),
+        (|x| x.pow(3.0), 3.375),
+        (|x| x.pow(-0.5), 1.5f64.powf(-0.5)),
+        (|x| 1.0 / x, 1.0 / 1.5),
+        (|x| x.clone() * x.clone() / (x + 1.0), 0.9),
+        (|x| -(2.0 * (x.clone() - x.pow(2.0))) / 4.0, 0.375),
+        (|x| x.clone() - (x.clone() - x.exp()), 1.5f64.exp()),
+        (
+            |x| 2.0 * x * Expr::from(1.0).exp() - 0.0 * Expr::from(3.0),
+            3.0 * 1f64.exp(),
+        ),
+    ];
+    for (k, (f, want)) in cases.into_iter().enumerate() {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, 1.0, 2.0).unwrap();
+        let y = m.add_var(Continuous, -10.0, 10.0).unwrap();
+        m.add_constraint(1.5, x, 1.5).unwrap();
+        m.add_constraint(0.0, f(x.into()) - y, 0.0).unwrap();
+        m.set_objective(Minimize, y).unwrap();
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, SolveStatus::Optimal, "case {k}");
+        assert!(
+            (s.objective.unwrap() - want).abs() <= 1e-4,
+            "case {k}: {s:?} {want}"
+        );
+    }
+}
+
+#[test]
+fn a_long_sum_is_not_deep() {
+    let mut m = Model::new();
+    let xs: Vec<Var> = (0..600)
+        .map(|_| m.add_var(Continuous, 0.0, 1.0).unwrap())
+        .collect();
+    let mut e = Expr::from(0.0);
+    for x in &xs {
+        e += x.pow(2.0) - *x;
+    }
+    m.add_constraint(-INF, xs.iter().copied().sum::<Expr>(), 600.0)
+        .unwrap();
+    m.add_constraint(-INF, e, 1.0).unwrap();
+    m.set_objective(Minimize, xs[0]).unwrap();
+    optimal(&m, 0.0);
+}
+
+#[test]
+fn indicators_at_one_and_at_zero() {
+    // max x + y - 3 z: z = 0 forces x <= 2, z = 1 forces y = 1.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 10.0).unwrap();
+    let y = m.add_var(Continuous, 0.0, 4.0).unwrap();
+    let z = m.add_var(Binary, 0.0, 1.0).unwrap();
+    let low = m.add_indicator(z, false, -INF, x, 2.0).unwrap();
+    let high = m.add_indicator(z, true, 2.0, 2.0 * y, 2.0).unwrap();
+    m.set_objective(Maximize, x + y - 3.0 * z).unwrap();
+    let s = optimal(&m, 8.0);
+    assert_eq!(s.value(z), Ok(1.0));
+    near(&s, y, 1.0);
+    // Its own sides, coefficients and life can change like any other constraint's.
+    m.set_sides(low, -INF, 7.0).unwrap();
+    assert_eq!(optimal(&m, 11.0).value(z), Ok(0.0));
+    m.set_coefficient(high, y, 0.5).unwrap(); // z = 1 now needs y = 4
+    optimal(&m, 11.0);
+    m.set_bounds(x, 0.0, 12.0).unwrap();
+    assert_eq!(optimal(&m, 13.0).value(z), Ok(1.0));
+    m.delete_constraint(low).unwrap();
+    optimal(&m, 16.0);
+}
+
+#[test]
+fn sos_constraints() {
+    let mut m = Model::new();
+    let x: Vec<Var> = [3.0, 5.0, 4.0, 2.0]
+        .iter()
+        .map(|&u| m.add_var(Continuous, 0.0, u).unwrap())
+        .collect();
+    m.set_objective(Maximize, x[0] + x[1] + x[2] + x[3])
+        .unwrap();
+    let one = m.add_sos1(&x).unwrap();
+    near(&optimal(&m, 5.0), x[1], 5.0);
+    m.delete_constraint(one).unwrap();
+    let two = m.add_sos2(&[x[1], x[3], x[2], x[0]]).unwrap();
+    let s = optimal(&m, 7.0);
+    assert!(s.value(x[3]).unwrap() * s.value(x[2]).unwrap() == 0.0 || s.value(x[1]) == Ok(0.0));
+    m.delete_constraint(two).unwrap();
+    m.add_sos2(&x).unwrap();
+    let s = optimal(&m, 9.0);
+    assert_eq!((s.value(x[0]), s.value(x[3])), (Ok(0.0), Ok(0.0)));
+    // A member that cannot be 0 rules the others out.
+    m.set_bounds(x[3], 1.0, 2.0).unwrap();
+    optimal(&m, 6.0);
+    m.add_sos1(&[x[0], x[3]]).unwrap();
+    m.set_bounds(x[0], 1.0, 3.0).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+}
+
+#[test]
+fn a_missing_bound_is_derived_or_refused() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, INF).unwrap();
+    let z = m.add_var(Binary, 0.0, 1.0).unwrap();
+    m.add_indicator(z, true, -INF, x, 1.0).unwrap();
+    m.set_objective(Maximize, x + 10.0 * z).unwrap();
+    let why = m.solve().unwrap_err();
+    assert!(
+        matches!(&why, ModelError::NoFiniteBound(w) if w.contains("indicator")),
+        "{why}"
+    );
+    // Another constraint bounds x by 6.
+    m.add_constraint(-INF, 2.0 * x + z, 12.0).unwrap();
+    let s = optimal(&m, 11.0);
+    near(&s, x, 1.0);
+    // The same for SOS. Here zero needs no bound but the other member does.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, INF).unwrap();
+    let y = m.add_var(Continuous, 0.0, 2.0).unwrap();
+    m.add_sos1(&[y, x]).unwrap();
+    let why = m.solve().unwrap_err();
+    assert!(
+        matches!(&why, ModelError::NoFiniteBound(w) if w.contains("member 1")),
+        "{why}"
+    );
+}
+
+#[test]
+fn edits_between_solves() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 10.0).unwrap();
+    let y = m.add_var(Continuous, 0.0, 10.0).unwrap();
+    let c = m.add_constraint(-INF, 2.0 * x + 2.0 * y, 9.0).unwrap();
+    m.set_objective(Maximize, 2.0 * x + y).unwrap();
+    optimal(&m, 9.0);
+    m.set_type(x, Integer).unwrap();
+    optimal(&m, 8.5); // x = 4, y = 1/2
+    m.set_bounds(x, 0.0, 2.0).unwrap();
+    optimal(&m, 6.5); // y = 5/2
+    m.set_objective_coefficient(y, 3.0).unwrap();
+    optimal(&m, 13.5); // x = 0
+    m.set_coefficient(c, y, 6.0).unwrap();
+    optimal(&m, 4.0 + 3.0 * 5.0 / 6.0);
+    m.set_sides(c, 1.0, 3.0).unwrap();
+    optimal(&m, 2.0 + 0.5);
+    let z = m.add_var(Integer, 0.0, 3.0).unwrap();
+    let d = m.add_constraint(-INF, z * z, 5.0).unwrap(); // now nonlinear
+    m.set_objective_coefficient(z, 1.0).unwrap();
+    optimal(&m, 2.0 + 0.5 + 2.0);
+    assert!(matches!(m.delete_var(z), Err(ModelError::InUse(_))));
+    m.set_objective_coefficient(z, 0.0).unwrap();
+    assert!(matches!(m.delete_var(z), Err(ModelError::InUse(_))));
+    m.delete_constraint(d).unwrap();
+    m.delete_var(z).unwrap();
+    m.delete_constraint(c).unwrap();
+    // The handles that are left still name what they did.
+    let s = optimal(&m, 4.0 + 30.0);
+    near(&s, x, 2.0);
+    near(&s, y, 10.0);
+}
+
+#[test]
+fn the_linear_part_of_a_nonlinear_body_can_change() {
+    // min (x - 2)^2 - x + x*y: with y fixed to 0 the optimum of the first two is 2.5.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    m.set_objective(Minimize, 2.0 * ((x - 2.0).pow(2.0) - x) + 1.0 + x)
+        .unwrap();
+    // 2 (x-2)^2 - x + 1 at x = 2.25
+    let s = optimal(&m, 0.125 - 2.25 + 1.0);
+    near(&s, x, 2.25);
+    m.set_objective_coefficient(x, 0.0).unwrap();
+    optimal(&m, 1.0);
+}
+
+#[test]
+fn bad_handles_and_numbers_are_errors() {
+    let (mut m, mut other) = (Model::new(), Model::new());
+    let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let gone = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let c = m.add_constraint(0.0, x, 1.0).unwrap();
+    let foreign = other.add_var(Continuous, 0.0, 1.0).unwrap();
+    let foreign_c = other.add_constraint(0.0, foreign, 1.0).unwrap();
+    m.delete_var(gone).unwrap();
+    assert_eq!(m.delete_var(gone), Err(ModelError::DeletedHandle));
+    assert_eq!(m.set_bounds(gone, 0.0, 2.0), Err(ModelError::DeletedHandle));
+    assert_eq!(m.set_type(foreign, Integer), Err(ModelError::ForeignHandle));
+    assert_eq!(
+        m.add_constraint(0.0, x + gone, 1.0),
+        Err(ModelError::DeletedHandle)
+    );
+    assert_eq!(
+        m.set_objective(Minimize, x * foreign),
+        Err(ModelError::ForeignHandle)
+    );
+    assert_eq!(
+        m.set_objective_coefficient(gone, 1.0),
+        Err(ModelError::DeletedHandle)
+    );
+    assert_eq!(
+        m.set_sides(foreign_c, 0.0, 1.0),
+        Err(ModelError::ForeignHandle)
+    );
+    assert_eq!(
+        m.set_coefficient(c, gone, 1.0),
+        Err(ModelError::DeletedHandle)
+    );
+    assert_eq!(m.add_sos1(&[x, foreign]), Err(ModelError::ForeignHandle));
+    assert_eq!(m.add_sos1(&[x, x]), Err(ModelError::Repeated));
+    assert_eq!(m.set_start(&[(gone, 1.0)]), Err(ModelError::DeletedHandle));
+    assert_eq!(
+        m.add_indicator(x, true, 0.0, x, 1.0),
+        Err(ModelError::NotBinary)
+    );
+    let z = m.add_var(Binary, 0.0, 1.0).unwrap();
+    assert_eq!(
+        m.add_indicator(z, true, 0.0, x.exp(), 1.0),
+        Err(ModelError::NotLinear)
+    );
+    let s1 = m.add_sos1(&[x, z]).unwrap();
+    assert_eq!(m.set_sides(s1, 0.0, 1.0), Err(ModelError::NoSides));
+    m.delete_constraint(s1).unwrap();
+    assert_eq!(m.delete_constraint(s1), Err(ModelError::DeletedHandle));
+
+    let crossed = Err(ModelError::Crossed {
+        lower: 2.0,
+        upper: 1.0,
+    });
+    assert_eq!(m.set_bounds(x, 2.0, 1.0), crossed);
+    let bad = |r: Result<(), ModelError>| assert!(matches!(r, Err(ModelError::BadNumber(_))));
+    bad(m.set_bounds(x, f64::NAN, 1.0));
+    bad(m.set_bounds(x, 0.0, 1e20)); // the solver would read it as infinite
+    bad(m.set_bounds(x, INF, INF));
+    bad(m.set_coefficient(c, x, INF));
+    bad(m.set_objective(Minimize, f64::NAN * x));
+    bad(m.set_objective(Minimize, 1e15 * (1e15 * x)));
+    bad(m.set_start(&[(x, f64::NAN)]));
+
+    // Nothing above changed the model, and an outcome keeps to its own handles.
+    m.set_objective(Maximize, x).unwrap();
+    let s = optimal(&m, 1.0);
+    assert_eq!(s.value(gone), Err(ModelError::DeletedHandle));
+    assert_eq!(s.value(foreign), Err(ModelError::ForeignHandle));
+    let later = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    assert_eq!(s.value(later), Err(ModelError::ForeignHandle));
+    // A switch that stops being one is caught at the solve.
+    m.add_indicator(z, true, 0.0, x, 0.0).unwrap();
+    m.set_type(z, Continuous).unwrap();
+    assert_eq!(m.solve().unwrap_err(), ModelError::NotBinary);
+}
+
+#[test]
+fn options() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let unknown = m.set_option("sead", 1.0);
+    assert_eq!(unknown, Err(ModelError::UnknownOption("sead".into())));
+    for (name, value) in [
+        ("time_limit", -1.0),
+        ("time_limit", f64::NAN),
+        ("rel_gap", -1e-3),
+        ("abs_gap", INF),
+        ("max_nodes", 1.5),
+        ("threads", 0.0),
+    ] {
+        let r = m.set_option(name, value);
+        assert!(
+            matches!(r, Err(ModelError::BadOption { .. })),
+            "{name} {value}"
+        );
+    }
+    m.set_objective(Maximize, x).unwrap();
+    m.set_option("time_limit", INF).unwrap();
+    m.set_option("threads", 2.0).unwrap();
+    m.set_option("abs_gap", 0.0).unwrap();
+    m.set_option("rel_gap", 0.0).unwrap();
+    optimal(&m, 1.0);
+    m.set_option("time_limit", 0.0).unwrap();
+    let y = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    m.add_constraint(0.0, x * y - y.pow(3.0), INF).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::TimeLimit);
+}
+
+#[test]
+fn infeasible_and_unbounded() {
+    let mut m = Model::new();
+    let a = m.add_var(Integer, -INF, INF).unwrap();
+    let b = m.add_var(Continuous, 0.0, INF).unwrap();
+    let c = m.add_constraint(0.0, a - 3.0 * b, 0.0).unwrap();
+    m.set_objective(Maximize, a).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Unbounded, "{s:?}");
+    assert!(s.bound.is_none() && s.value(a).is_ok());
+    m.set_objective(Minimize, a).unwrap();
+    optimal(&m, 0.0);
+    let d = m.add_constraint(-INF, a, -1.0).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Infeasible);
+    assert_eq!(s.value(a), Err(ModelError::NoPoint));
+    assert!(s.bound.is_none() && s.objective.is_none() && s.gap().is_none());
+    // An unbounded relaxation with no integer point is not an unbounded model.
+    m.delete_constraint(d).unwrap();
+    m.delete_constraint(c).unwrap();
+    m.set_type(b, Integer).unwrap();
+    m.set_bounds(b, -INF, INF).unwrap();
+    m.add_constraint(1.0, 2.0 * a - 2.0 * b, 1.0).unwrap();
+    let s = m.solve().unwrap();
+    assert_ne!(s.status, SolveStatus::Unbounded, "{s:?}");
+    assert!(s.objective.is_none());
+    // Nonlinear and infeasible.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -3.0, 3.0).unwrap();
+    m.add_constraint(-INF, x.pow(2.0) + x.cos(), 0.5).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+}
+
+#[test]
+fn degenerate_models() {
+    let mut m = Model::new();
+    optimal(&m, 0.0);
+    m.set_objective(Maximize, 4.0).unwrap();
+    optimal(&m, 4.0);
+    let c = m.add_constraint(1.0, 0.0, 2.0).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+    m.delete_constraint(c).unwrap();
+    // No constraints, and a feasibility problem without an objective.
+    let x = m.add_var(Integer, -2.5, 2.5).unwrap();
+    m.set_objective(Minimize, x).unwrap();
+    optimal(&m, -2.0);
+    m.set_objective(Minimize, 0.0).unwrap();
+    m.add_constraint(3.0, x.pow(2.0) + x, INF).unwrap();
+    let s = optimal(&m, 0.0);
+    assert_eq!(s.value(x), Ok(2.0));
+}
+
+#[test]
+fn refusals_name_their_reason() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let y = m.add_var(Continuous, 0.0, INF).unwrap();
+    m.set_objective(Minimize, x).unwrap();
+    let c = m.add_constraint(1.0, x * y + y.pow(2.0), INF).unwrap();
+    match m.solve() {
+        Err(ModelError::Refused(why)) => assert_eq!(why.kind, RefusalKind::FreeFactor),
+        other => panic!("{other:?}"),
+    }
+    m.delete_constraint(c).unwrap();
+    m.set_objective(Minimize, x / 0.0).unwrap();
+    match m.solve() {
+        Err(ModelError::Refused(why)) => assert_eq!(why.kind, RefusalKind::Division),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Knapsack with a nonlinear or a linear value, many equal optima avoided.
+fn knapsack(nonlinear: bool) -> (Model, Vec<Var>) {
+    let mut m = Model::new();
+    let x: Vec<Var> = (0..8)
+        .map(|_| m.add_var(Binary, 0.0, 1.0).unwrap())
+        .collect();
+    let weight = [12.0, 7.0, 11.0, 8.0, 9.0, 6.0, 5.0, 14.0];
+    let value = [24.0, 13.0, 23.0, 15.0, 16.0, 11.0, 9.0, 28.0];
+    let of = |c: &[f64]| x.iter().zip(c).map(|(&x, &c)| c * x).sum::<Expr>();
+    m.add_constraint(-INF, of(&weight), 35.0).unwrap();
+    let mut objective = of(&value);
+    if nonlinear {
+        objective -= 3.0 * (x[0] * x[2] + x[2] * x[7]);
+    }
+    m.set_objective(Maximize, objective).unwrap();
+    (m, x)
+}
+
+fn best_knapsack(nonlinear: bool) -> (f64, Vec<f64>) {
+    let weight = [12.0, 7.0, 11.0, 8.0, 9.0, 6.0, 5.0, 14.0];
+    let value = [24.0, 13.0, 23.0, 15.0, 16.0, 11.0, 9.0, 28.0];
+    let mut best = (f64::NEG_INFINITY, vec![]);
+    for bits in 0..256u32 {
+        let x: Vec<f64> = (0..8).map(|j| f64::from(bits >> j & 1)).collect();
+        let dot = |c: &[f64]| x.iter().zip(c).map(|(a, b)| a * b).sum::<f64>();
+        let penalty = if nonlinear {
+            3.0 * (x[0] * x[2] + x[2] * x[7])
+        } else {
+            0.0
+        };
+        let v = dot(&value) - penalty;
+        if dot(&weight) <= 35.0 && v > best.0 {
+            best = (v, x);
+        }
+    }
+    best
+}
+
+#[test]
+fn start_points() {
+    for nonlinear in [false, true] {
+        let (mut m, x) = knapsack(nonlinear);
+        let (objective, best) = best_knapsack(nonlinear);
+        let pairs = |v: &[f64]| x.iter().copied().zip(v.iter().copied()).collect::<Vec<_>>();
+        let all_starts = [
+            pairs(&best),
+            pairs(&[1.0; 8]),               // too heavy
+            pairs(&[0.4; 8]),               // not integral
+            pairs(&[50.0; 8]),              // outside the bounds
+            pairs(&best)[..3].to_vec(),     // part of the optimum
+            vec![(x[5], 1.0), (x[6], 1.0)], // part of something worse
+            vec![],
+        ];
+        for start in &all_starts {
+            m.set_start(start).unwrap();
+            optimal(&m, objective);
+        }
+        // With no search at all, a start is what there is.
+        m.set_option("max_nodes", 0.0).unwrap();
+        m.set_start(&pairs(&best)).unwrap();
+        let s = m.solve().unwrap();
+        assert!((s.objective.unwrap() - objective).abs() < 1e-9, "{s:?}");
+        assert!(s.bound.is_none_or(|b| b >= objective - 1e-9));
+    }
+}
+
+#[test]
+fn a_partial_start_is_completed_by_the_local_solver() {
+    // The integer is given, the continuous rest has to be found.
+    let mut m = Model::new();
+    let n = m.add_var(Integer, 0.0, 5.0).unwrap();
+    let k = m.add_var(Integer, 0.0, 5.0).unwrap();
+    let x = m.add_var(Continuous, 0.1, 10.0).unwrap();
+    m.add_constraint(6.0, x * n, 6.0).unwrap();
+    m.add_constraint(-INF, k - x, 0.0).unwrap();
+    m.set_objective(Minimize, x + n - 0.1 * k).unwrap();
+    m.set_option("max_nodes", 0.0).unwrap();
+    m.set_start(&[(n, 4.0)]).unwrap();
+    let s = m.solve().unwrap();
+    assert!(s.objective.is_some(), "{s:?}");
+    m.set_option("max_nodes", INF).unwrap();
+    optimal(&m, 4.7); // n = 2, x = 3, k = 3
+}
+
+#[test]
+fn starts_go_through_indicators_and_sos() {
+    let mut m = Model::new();
+    let x: Vec<Var> = (0..4)
+        .map(|_| m.add_var(Continuous, 0.0, 5.0).unwrap())
+        .collect();
+    let z = m.add_var(Binary, 0.0, 1.0).unwrap();
+    m.add_sos2(&x).unwrap();
+    m.add_sos1(&[x[0], x[3], z]).unwrap();
+    m.add_indicator(z, false, -INF, x[1] + x[2], 6.0).unwrap();
+    m.set_objective(Maximize, x[0] + x[1] + x[2] + x[3] - z)
+        .unwrap();
+    m.set_option("max_nodes", 0.0).unwrap();
+    let mut start = vec![(x[0], 0.0), (x[1], 5.0), (x[2], 4.0), (x[3], 0.0), (z, 1.0)];
+    m.set_start(&start).unwrap();
+    let s = m.solve().unwrap();
+    assert!(s.objective.unwrap() >= 8.0 - 1e-9, "{s:?}");
+    m.set_option("max_nodes", INF).unwrap();
+    optimal(&m, 10.0); // x0 and x1 at 5
+    start[4].1 = 0.0; // breaks the indicator
+    m.set_start(&start).unwrap();
+    optimal(&m, 10.0);
+}
+
+#[test]
+fn interrupt_and_log() {
+    for nonlinear in [false, true] {
+        let (mut m, _) = knapsack(nonlinear);
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&lines);
+        m.set_log(Some(Log::new(move |l| sink.lock().unwrap().push(l.into()))));
+        optimal(&m, best_knapsack(nonlinear).0);
+        let text = lines.lock().unwrap().join("\n");
+        assert!(
+            text.contains("8 variables") && text.contains("optimal"),
+            "{text}"
+        );
+        assert!(text.contains("node "), "{text}");
+        let flag = Arc::new(AtomicBool::new(true));
+        m.set_interrupt(Some(Arc::clone(&flag)));
+        let s = m.solve().unwrap();
+        // The linear root may already hold the proof when the flag is first read.
+        let proved = !nonlinear && s.status == SolveStatus::Optimal;
+        assert!(s.status == SolveStatus::Interrupted || proved, "{s:?}");
+        let best = best_knapsack(nonlinear).0;
+        assert!(s.bound.is_none_or(|b| b >= best - 1e-6), "{s:?}");
+        flag.store(false, Ordering::Relaxed);
+        optimal(&m, best);
+    }
+}
+
+#[test]
+fn several_solves_at_once() {
+    let threads: Vec<_> = (0..6)
+        .map(|k| {
+            std::thread::spawn(move || {
+                let (m, _) = knapsack(k % 2 == 0);
+                optimal(&m, best_knapsack(k % 2 == 0).0);
+                1
+            })
+        })
+        .collect();
+    let done: i32 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+    assert_eq!(done, 6);
+}
+
+/// xorshift; the tests must not depend on the time.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: i64) -> i64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as i64
+    }
+
+    fn between(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + self.below(hi - lo + 1)
+    }
+}
+
+/// Random models over small integer boxes against every point of the box: linear and
+/// quadratic, rows with one, two or equal sides, indicators, both kinds of SOS.
+#[test]
+fn random_models_agree_with_enumeration() {
+    let mut r = Random(0x2610);
+    let (mut solved, mut empty) = (0, 0);
+    for case in 0..120 {
+        let quadratic = case % 3 == 0;
+        let mut m = Model::new();
+        let boxes: Vec<(i64, i64)> = (0..4)
+            .map(|_| {
+                let lo = r.between(-2, 1);
+                (lo, lo + r.between(1, 3))
+            })
+            .chain([(0, 1), (0, 1)])
+            .collect();
+        let vars: Vec<Var> = boxes
+            .iter()
+            .enumerate()
+            .map(|(j, &(l, u))| {
+                let kind = if j < 4 { Integer } else { Binary };
+                m.add_var(kind, l as f64, u as f64).unwrap()
+            })
+            .collect();
+        let n = vars.len();
+        let mut points: Vec<Vec<i64>> = vec![vec![]];
+        for &(l, u) in &boxes {
+            points = points
+                .iter()
+                .flat_map(|p| (l..=u).map(|v| [&p[..], &[v]].concat()))
+                .collect();
+        }
+        let coefficients = |r: &mut Random| (0..n).map(|_| r.between(-4, 4)).collect::<Vec<_>>();
+        let of = |c: &[i64]| {
+            vars.iter()
+                .zip(c)
+                .map(|(&x, &c)| c as f64 * x)
+                .sum::<Expr>()
+        };
+        let dot = |c: &[i64], p: &[i64]| c.iter().zip(p).map(|(a, b)| a * b).sum::<i64>();
+        let sides = |r: &mut Random| {
+            let lo = r.between(-6, 3);
+            match r.below(4) {
+                0 => (None, Some(lo + 4)),
+                1 => (Some(lo), None),
+                2 => (Some(lo), Some(lo + r.between(1, 6))),
+                _ => (Some(lo), Some(lo)),
+            }
+        };
+        let end = |s: Option<i64>, open: f64| s.map_or(open, |v| v as f64);
+        let inside = |v: i64, s: (Option<i64>, Option<i64>)| {
+            s.0.is_none_or(|l| v >= l) && s.1.is_none_or(|u| v <= u)
+        };
+
+        let (c, s) = (coefficients(&mut r), sides(&mut r));
+        m.add_constraint(end(s.0, -INF), of(&c), end(s.1, INF))
+            .unwrap();
+        points.retain(|p| inside(dot(&c, p), s));
+        for _ in 0..2 {
+            let (c, s) = (coefficients(&mut r), sides(&mut r));
+            let (z, when) = (4 + r.below(2) as usize, r.below(2) == 1);
+            m.add_indicator(vars[z], when, end(s.0, -INF), of(&c), end(s.1, INF))
+                .unwrap();
+            points.retain(|p| (p[z] == 1) != when || inside(dot(&c, p), s));
+        }
+        let most = 1 + r.below(2) as usize;
+        let mut members: Vec<usize> = (0..n).collect();
+        for k in (1..n).rev() {
+            members.swap(k, r.below(k as i64 + 1) as usize);
+        }
+        members.truncate(3 + r.below(2) as usize);
+        let handles: Vec<Var> = members.iter().map(|&j| vars[j]).collect();
+        if most == 1 {
+            m.add_sos1(&handles).unwrap();
+        } else {
+            m.add_sos2(&handles).unwrap();
+        }
+        points.retain(|p| {
+            let on: Vec<usize> = (0..members.len()).filter(|&k| p[members[k]] != 0).collect();
+            on.is_empty() || on[on.len() - 1] - on[0] < most
+        });
+
+        let c = coefficients(&mut r);
+        let q = if quadratic { r.between(1, 3) } else { 0 };
+        let constant = r.between(-9, 9);
+        let mut objective = of(&c) + constant as f64;
+        if quadratic {
+            objective += q as f64 * (vars[0] * vars[1]) - vars[2].pow(2.0);
+        }
+        let maximize = r.below(2) == 1;
+        m.set_objective(if maximize { Maximize } else { Minimize }, objective)
+            .unwrap();
+        let worth = |p: &Vec<i64>| {
+            let extra = if quadratic {
+                q * p[0] * p[1] - p[2] * p[2]
+            } else {
+                0
+            };
+            dot(&c, p) + constant + extra
+        };
+        let best = match maximize {
+            true => points.iter().map(worth).max(),
+            false => points.iter().map(worth).min(),
+        };
+        let s = m.solve().unwrap();
+        match best {
+            None => {
+                assert_eq!(s.status, SolveStatus::Infeasible, "case {case}");
+                empty += 1;
+            }
+            Some(best) => {
+                assert_eq!(s.status, SolveStatus::Optimal, "case {case} {s:?} {best}");
+                let found = s.objective.unwrap();
+                assert!(
+                    (found - best as f64).abs() < 1e-6,
+                    "case {case} {s:?} {best}"
+                );
+                let p: Vec<i64> = vars.iter().map(|&v| s.value(v).unwrap() as i64).collect();
+                assert!(points.contains(&p), "case {case}: {p:?} breaks the model");
+                solved += 1;
+            }
+        }
+    }
+    assert!(solved >= 60 && empty >= 5, "{solved} solved, {empty} empty");
+}

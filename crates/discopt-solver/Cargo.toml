@@ -15,3 +15,6 @@ discopt-core = { path = "../discopt-core", version = "0.2.0" }
 # `feral` release discopt-core pins, so one linear algebra library is linked.
 pounce-nl = "0.24.1"
 pounce-rs = "0.24.1"
+# Exact arithmetic for the ray behind an "unbounded" answer; discopt-core's versions.
+num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std"] }
+num-traits = "0.2"

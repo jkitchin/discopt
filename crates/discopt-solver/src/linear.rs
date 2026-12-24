@@ -1,0 +1,659 @@
+//! Linear models go to the MILP engine (#2610), the chain `nl_milp` runs.
+//!
+//! The engine presolves, cuts and searches. What it returns is judged here before
+//! anything is claimed: a point must pass [`PointCheck`] on the model itself, `Optimal`
+//! needs such a point within the gap of the engine's bound, and `Unbounded` needs such
+//! a point and a ray verified in exact arithmetic.
+
+use discopt_core::bnb::branching::BranchRule;
+use discopt_core::bnb::milp_driver::{
+    solve_milp_hooked, MilpDebugControl, MilpDebugHook, MilpDebugState, MilpOptions, MilpResult,
+    MilpStatus, MilpStop,
+};
+use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
+use discopt_core::bnb::pool::SelectionStrategy;
+use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
+use discopt_core::bnb::spatial_solve::{Monitor, Solution, SolveOptions, SolveStatus};
+use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
+use discopt_core::lp::simplex::{SimplexOptions, SparseCols};
+use discopt_core::presolve::extract_linear_rows;
+use discopt_core::presolve::obbt::extract_linear_coeffs;
+use num_rational::BigRational;
+use num_traits::{Signed, Zero};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The LP layer's infinity.
+const INF: f64 = 1e20;
+/// Integrality tolerance, [`PointCheck`]'s.
+const INT_TOL: f64 = 1e-5;
+/// Rounding that may separate two evaluations of one objective.
+const GAP_ROUNDING: f64 = 1e-9;
+/// Largest violation [`PointCheck`] allows a row that reads no variable.
+const CONSTANT_ROW_TOL: f64 = 1e-12;
+/// Nodes, and share of the time limit, for completing a start.
+const START_NODES: usize = 1000;
+const START_SHARE: f64 = 0.1;
+/// Nodes for the feasible point an unbounded answer needs.
+const POINT_NODES: usize = 2000;
+/// A component of a ray below this is noise of the LP that found it.
+const RAY_NOISE: f64 = 1e-9;
+
+/// Solve `model` if it is linear; `None` when it is not.
+pub(crate) fn solve_linear(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+) -> Option<Result<Solution, BuildRefusal>> {
+    let deadline = opts.time_limit.map(|t| Instant::now() + t);
+    let milp = match Milp::new(model)? {
+        Ok(milp) => milp,
+        Err(refusal) => return Some(Err(refusal)),
+    };
+    let check = PointCheck::new(model).map_err(|detail| BuildRefusal {
+        kind: RefusalKind::Function,
+        detail,
+    });
+    Some(check.and_then(|check| milp.solve(check, opts, deadline)))
+}
+
+/// Whether `objective` is within the gap `opts` asks for of `bound`.
+pub(crate) fn gap_closed(objective: f64, bound: f64, opts: &SolveOptions) -> bool {
+    let gap = (objective - bound).abs();
+    let scale = objective.abs().max(bound.abs());
+    gap <= opts.abs_gap.max(opts.rel_gap * scale) + GAP_ROUNDING * scale.max(1.0)
+}
+
+/// `min c'x + constant, A x = b, l <= x <= u`: the model's variables, then a slack per
+/// inequality row.
+struct Milp {
+    n_struct: usize,
+    m: usize,
+    n: usize,
+    a: SparseCols,
+    c: Vec<f64>,
+    l: Vec<f64>,
+    u: Vec<f64>,
+    b: Vec<f64>,
+    integer: Vec<usize>,
+    constant: f64,
+    /// `+1` to minimise, `-1` to maximise.
+    sign: f64,
+    /// The box or a row without variables cannot be met.
+    empty: bool,
+}
+
+/// What one engine run is given besides the problem.
+struct Run<'a> {
+    c: &'a [f64],
+    l: &'a [f64],
+    u: &'a [f64],
+    b: &'a [f64],
+    integer: &'a [usize],
+    constant: f64,
+    max_nodes: usize,
+    time: Option<Duration>,
+    seed: Option<Vec<f64>>,
+    hook: Option<&'a dyn MilpDebugHook>,
+}
+
+struct Hook(Mutex<Monitor>, f64);
+
+impl MilpDebugHook for Hook {
+    fn checkpoint(&self, s: &MilpDebugState<'_>) -> MilpDebugControl {
+        let mut monitor = self.0.lock().expect("the log callback panicked");
+        let best = s.incumbent.map(|v| self.1 * v);
+        match monitor.step(s.total_nodes, s.open_nodes, self.1 * s.bound, best) {
+            true => MilpDebugControl::Stop,
+            false => MilpDebugControl::Continue,
+        }
+    }
+}
+
+fn left(deadline: Option<Instant>) -> Option<Duration> {
+    deadline.map(|d| d.saturating_duration_since(Instant::now()))
+}
+
+impl Milp {
+    fn new(model: &ModelRepr) -> Option<Result<Self, BuildRefusal>> {
+        // The extraction names a variable by its place in the list, which is its
+        // column only when every variable is a scalar.
+        if model.variables.iter().any(|v| v.size != 1) {
+            return None;
+        }
+        let (objective, constant) = extract_linear_coeffs(&model.arena, model.objective)?;
+        let rows = extract_linear_rows(model);
+        if rows.len() != model.constraints.len() {
+            return None;
+        }
+        Some(Self::from_rows(model, objective, constant, rows))
+    }
+
+    fn from_rows(
+        model: &ModelRepr,
+        objective: Vec<(usize, f64)>,
+        constant: f64,
+        rows: Vec<discopt_core::presolve::obbt::LinearRow>,
+    ) -> Result<Self, BuildRefusal> {
+        let refuse = |kind, detail: String| Err(BuildRefusal { kind, detail });
+        let n_struct = model.n_vars;
+        let sign = match model.objective_sense {
+            ObjectiveSense::Minimize => 1.0,
+            ObjectiveSense::Maximize => -1.0,
+        };
+        let (mut l, mut u) = (vec![0.0; n_struct], vec![0.0; n_struct]);
+        let mut integer = Vec::new();
+        let mut empty = false;
+        for (j, v) in model.variables.iter().enumerate() {
+            let (mut lo, mut hi) = (v.lb[0], v.ub[0]);
+            if v.var_type == VarType::Binary {
+                (lo, hi) = (lo.max(0.0), hi.min(1.0));
+            }
+            if v.var_type != VarType::Continuous {
+                integer.push(j);
+                (lo, hi) = ((lo - INT_TOL).ceil(), (hi + INT_TOL).floor());
+            }
+            if lo.is_nan() || hi.is_nan() {
+                return refuse(RefusalKind::NonFinite, format!("a bound of {}", v.name));
+            }
+            if lo >= INF || hi <= -INF {
+                return refuse(RefusalKind::PastSentinel, format!("the box of {}", v.name));
+            }
+            if lo > hi {
+                empty |= lo > hi + 1e-6 * lo.abs().max(hi.abs()).max(1.0);
+                (lo, hi) = (hi, lo);
+            }
+            (l[j], u[j]) = (lo.max(-INF), hi.min(INF));
+        }
+        let mut c = vec![0.0; n_struct];
+        for (j, v) in objective {
+            c[j] += sign * v;
+        }
+        if !constant.is_finite() || c.iter().any(|v| !v.is_finite()) {
+            return refuse(RefusalKind::NonFinite, "the objective".into());
+        }
+
+        let mut entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_struct];
+        let mut b = Vec::new();
+        for (k, row) in rows.into_iter().enumerate() {
+            if !row.rhs.is_finite() || row.coeffs.iter().any(|v| !v.is_finite()) {
+                return refuse(RefusalKind::NonFinite, format!("constraint {k}"));
+            }
+            if row.rhs.abs() >= INF {
+                return refuse(RefusalKind::PastSentinel, format!("constraint {k}"));
+            }
+            if row.coeffs.iter().all(|&v| v == 0.0) {
+                let violation = match row.sense {
+                    ConstraintSense::Le => -row.rhs,
+                    ConstraintSense::Ge => row.rhs,
+                    ConstraintSense::Eq => row.rhs.abs(),
+                };
+                empty |= violation > CONSTANT_ROW_TOL;
+                continue;
+            }
+            let i = b.len();
+            b.push(row.rhs);
+            for (&j, &v) in row.var_indices.iter().zip(&row.coeffs) {
+                if v != 0.0 {
+                    entries[j].push((i, v));
+                }
+            }
+            if row.sense != ConstraintSense::Eq {
+                let slack = if row.sense == ConstraintSense::Le {
+                    1.0
+                } else {
+                    -1.0
+                };
+                entries.push(vec![(i, slack)]);
+                c.push(0.0);
+                l.push(0.0);
+                u.push(INF);
+            }
+        }
+        let mut col_ptr = vec![0];
+        let (mut row_idx, mut vals) = (Vec::new(), Vec::new());
+        for col in &entries {
+            for &(i, v) in col {
+                row_idx.push(i);
+                vals.push(v);
+            }
+            col_ptr.push(row_idx.len());
+        }
+        Ok(Milp {
+            n_struct,
+            m: b.len(),
+            n: entries.len(),
+            a: SparseCols::from_csc(col_ptr, row_idx, vals),
+            c,
+            l,
+            u,
+            b,
+            integer,
+            constant: sign * constant,
+            sign,
+            empty,
+        })
+    }
+
+    fn solve(
+        &self,
+        mut check: PointCheck,
+        opts: &SolveOptions,
+        deadline: Option<Instant>,
+    ) -> Result<Solution, BuildRefusal> {
+        let mut answer = Solution {
+            status: SolveStatus::Unresolved,
+            x: None,
+            objective: None,
+            bound: None,
+            nodes: 0,
+            rejected_points: 0,
+            local_calls: 0,
+            local_improvements: 0,
+        };
+        if opts
+            .start
+            .as_ref()
+            .is_some_and(|s| s.len() != self.n_struct)
+        {
+            return Err(BuildRefusal {
+                kind: RefusalKind::BadBox,
+                detail: "the start has not one value per variable".into(),
+            });
+        }
+        let mut best = opts
+            .start
+            .as_ref()
+            .and_then(|s| self.complete(s, &mut check, opts));
+        let monitor = Monitor::new(opts);
+        let hook = (!monitor.is_idle()).then(|| Hook(Mutex::new(monitor), self.sign));
+        let mut stop = MilpStop::None;
+        let mut bound = f64::NEG_INFINITY;
+        let mut infeasible = self.empty;
+        if !infeasible {
+            let r = self.run(
+                Run {
+                    seed: best.as_ref().map(|p| p.x.clone()),
+                    hook: hook.as_ref().map(|h| h as &dyn MilpDebugHook),
+                    ..self.whole(opts.max_nodes, left(deadline))
+                },
+                opts,
+            );
+            answer.nodes = r.nodes;
+            stop = r.stop;
+            infeasible = r.status == MilpStatus::Infeasible;
+            if !infeasible {
+                bound = r.bound;
+                let held = r.obj.is_finite() && r.x.len() >= self.n_struct;
+                if held && r.status != MilpStatus::Unbounded {
+                    let point = check.check(&r.x).ok().or_else(|| {
+                        answer.rejected_points += 1;
+                        // Rounding an integer can break a row the engine accepted;
+                        // the other variables may be able to repair it.
+                        let (l, u) = self.fixed(&r.x);
+                        let whole = self.whole(1, left(deadline));
+                        let y = self.run(
+                            Run {
+                                l: &l,
+                                u: &u,
+                                ..whole
+                            },
+                            opts,
+                        );
+                        check.check(&y.x).ok()
+                    });
+                    best = self.better(best, point);
+                }
+            }
+        }
+
+        let value = best.as_ref().map(|p| self.sign * p.objective);
+        answer.status = if infeasible {
+            // A point that passes inside its tolerances leaves this unproved.
+            match best {
+                Some(_) => SolveStatus::Unresolved,
+                None => SolveStatus::Infeasible,
+            }
+        } else if value.is_some_and(|v| bound.is_finite() && gap_closed(v.max(bound), bound, opts))
+        {
+            SolveStatus::Optimal
+        } else {
+            match stop {
+                MilpStop::Time => SolveStatus::TimeLimit,
+                MilpStop::Nodes | MilpStop::OpenNodes => SolveStatus::NodeLimit,
+                MilpStop::Interrupted => SolveStatus::Interrupted,
+                _ => SolveStatus::Unresolved,
+            }
+        };
+        if answer.status == SolveStatus::Unresolved && !infeasible && bound == f64::NEG_INFINITY {
+            if let Some(p) = self.unbounded(&mut check, opts, deadline) {
+                answer.status = SolveStatus::Unbounded;
+                best = self.better(best, Some(p));
+            }
+        }
+        answer.objective = best.as_ref().map(|p| p.objective);
+        answer.x = best.map(|p| p.x);
+        if bound.is_finite() && !infeasible {
+            // Within the check's tolerances a point can beat the bound; a reader
+            // expects the bound on its own side.
+            answer.bound = Some(self.sign * value.map_or(bound, |v| v.min(bound)));
+        }
+        Ok(answer)
+    }
+
+    fn better(&self, a: Option<CheckedPoint>, b: Option<CheckedPoint>) -> Option<CheckedPoint> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(if self.sign * b.objective < self.sign * a.objective {
+                b
+            } else {
+                a
+            }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The box with every integer fixed at its rounded value in `x`.
+    fn fixed(&self, x: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let (mut l, mut u) = (self.l.clone(), self.u.clone());
+        for &j in &self.integer {
+            l[j] = x[j].round().clamp(self.l[j], self.u[j]);
+            u[j] = l[j];
+        }
+        (l, u)
+    }
+
+    /// The caller's start: itself if the model accepts it, else the best point found
+    /// with the integers it gives fixed.
+    fn complete(
+        &self,
+        start: &[f64],
+        check: &mut PointCheck,
+        opts: &SolveOptions,
+    ) -> Option<CheckedPoint> {
+        if let Ok(p) = check.check(start) {
+            return Some(p);
+        }
+        let given = |j: &usize| start[*j].is_finite();
+        if self.empty || !self.integer.iter().any(given) {
+            return None;
+        }
+        let (mut l, mut u) = (self.l.clone(), self.u.clone());
+        for &j in self.integer.iter().filter(|j| given(j)) {
+            l[j] = start[j].round().clamp(self.l[j], self.u[j]);
+            u[j] = l[j];
+        }
+        let time = opts.time_limit.map(|t| t.mul_f64(START_SHARE));
+        let r = self.run(
+            Run {
+                l: &l,
+                u: &u,
+                ..self.whole(START_NODES.min(opts.max_nodes), time)
+            },
+            opts,
+        );
+        check.check(&r.x).ok()
+    }
+
+    /// Proof that the objective has no end: a feasible point, and a direction that
+    /// improves it and leaves no row or bound, checked in exact arithmetic. For
+    /// rational data (every `f64` is) that direction has an integer multiple, so it
+    /// proves a model with integers unbounded too.
+    fn unbounded(
+        &self,
+        check: &mut PointCheck,
+        opts: &SolveOptions,
+        deadline: Option<Instant>,
+    ) -> Option<CheckedPoint> {
+        // A bounded direction has nowhere to go; the rest is cut to unit length.
+        let l: Vec<f64> = self
+            .l
+            .iter()
+            .map(|&v| if v <= -INF { -1.0 } else { 0.0 })
+            .collect();
+        let u: Vec<f64> = self
+            .u
+            .iter()
+            .map(|&v| if v >= INF { 1.0 } else { 0.0 })
+            .collect();
+        let zero = vec![0.0; self.m];
+        let r = self.run(
+            Run {
+                l: &l,
+                u: &u,
+                b: &zero,
+                integer: &[],
+                constant: 0.0,
+                ..self.whole(POINT_NODES, left(deadline))
+            },
+            opts,
+        );
+        if !(r.obj < 0.0 && r.x.len() >= self.n_struct && self.is_ray(&r.x, &l, &u)) {
+            return None;
+        }
+        let zero = vec![0.0; self.n];
+        let whole = self.whole(POINT_NODES, left(deadline));
+        let r = self.run(Run { c: &zero, ..whole }, opts);
+        check.check(&r.x).ok()
+    }
+
+    /// Whether a direction near `d` has negative cost and keeps every row and bound,
+    /// exactly. The LP's rounding is removed by trying small denominators.
+    fn is_ray(&self, d: &[f64], l: &[f64], u: &[f64]) -> bool {
+        let d = &d[..self.n_struct];
+        let kept = |v: &&f64| **v > RAY_NOISE;
+        let sizes: Vec<f64> = d.iter().map(|v| v.abs()).collect();
+        let Some(least) = sizes.iter().filter(kept).copied().reduce(f64::min) else {
+            return false;
+        };
+        let most = sizes.iter().copied().fold(0.0, f64::max);
+        [least, most].iter().any(|&unit| {
+            (1..=12).any(|q| {
+                let q = f64::from(q);
+                let near: Vec<f64> = d.iter().map(|v| (v / unit * q).round()).collect();
+                self.keeps_everything(&near, l, u)
+            })
+        })
+    }
+
+    fn keeps_everything(&self, d: &[f64], l: &[f64], u: &[f64]) -> bool {
+        let exact = |v: f64| BigRational::from_float(v).expect("a finite number");
+        if d.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let in_cone = |j: usize| (d[j] >= 0.0 || l[j] < 0.0) && (d[j] <= 0.0 || u[j] > 0.0);
+        if !(0..d.len()).all(in_cone) {
+            return false;
+        }
+        let mut cost = BigRational::zero();
+        let mut activity = vec![BigRational::zero(); self.m];
+        for (j, &v) in d.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+            cost += exact(self.c[j]) * exact(v);
+            let (rows, vals) = self.a.col(j);
+            for (&i, &a) in rows.iter().zip(vals) {
+                activity[i] += exact(a) * exact(v);
+            }
+        }
+        // A slack takes up `-activity / its sign`, which must not be negative.
+        let mut slack = vec![0.0; self.m];
+        for j in self.n_struct..self.n {
+            let (rows, vals) = self.a.col(j);
+            slack[rows[0]] = vals[0];
+        }
+        cost.is_negative()
+            && activity.iter().zip(&slack).all(|(a, &s)| {
+                a.is_zero() || (s > 0.0 && a.is_negative()) || (s < 0.0 && a.is_positive())
+            })
+    }
+
+    /// This problem as it is, under a node and a time limit.
+    fn whole(&self, max_nodes: usize, time: Option<Duration>) -> Run<'_> {
+        Run {
+            c: &self.c,
+            l: &self.l,
+            u: &self.u,
+            b: &self.b,
+            integer: &self.integer,
+            constant: self.constant,
+            max_nodes,
+            time,
+            seed: None,
+            hook: None,
+        }
+    }
+
+    fn run(&self, run: Run, opts: &SolveOptions) -> MilpResult {
+        let time_limit_s = run.time.map(|t| t.as_secs_f64());
+        // The root cut budget is the one `Model.solve()` ships.
+        let options = MilpOptions {
+            n_struct: self.n_struct,
+            integer_cols: run.integer.to_vec(),
+            implied_int_cols: Vec::new(),
+            max_stall_nodes: 0,
+            max_leaves: 0,
+            max_improving_sols: 0,
+            incumbent_pool: 0,
+            max_work: None,
+            max_nodes: run.max_nodes.min(1 << 40),
+            max_open_nodes: None,
+            time_limit_s,
+            stall_time_s: None,
+            selection: SelectionStrategy::BestFirst,
+            branch_rule: BranchRule::Reliability,
+            rel_gap_max_abs: true,
+            gap_obj_offset: 0.0,
+            bound_hook: None,
+            bound_hook_every: 1,
+            orbitopes: None,
+            symmetry: None,
+            extend_no_incumbent_s: None,
+            gap_tol: opts.rel_gap,
+            abs_gap_tol: Some(opts.abs_gap),
+            root_cuts: 1500,
+            cut_rounds: 150,
+            restart_rounds: None,
+            gmi_cuts: true,
+            cmir_cuts: true,
+            cut_select: true,
+            node_cuts: false,
+            max_pool_cuts: 128,
+            heuristics: true,
+            presolve: true,
+            strong_branch: true,
+            node_propagation: true,
+            reduced_cost_fixing: true,
+            sb_max_cands: 6,
+            sb_node_budget: 48,
+            initial_incumbent: run.seed,
+            objective_cutoff: None,
+            node_hook_rounds: 0,
+            node_hook_cut_cap: 0,
+            root_cut_time_s: time_limit_s.map(|t| (0.5 * t).max(0.5)),
+            root_cut_noinc_time_s: None,
+            relaxable_rows: None,
+            presolve_infeasible_claim: false,
+            batched_search: false,
+            tree_threads: opts.threads,
+            root_cut_prune: true,
+            simplex: SimplexOptions::default(),
+        };
+        solve_milp_hooked(
+            self.a.clone(),
+            self.m,
+            self.n,
+            run.c,
+            run.l,
+            run.u,
+            run.b,
+            run.constant,
+            &options,
+            run.hook,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Expr, Model};
+    use discopt_core::bnb::spatial_solve::solve_spatial;
+
+    /// Random mixed-integer linear models: this route against the spatial search, an
+    /// engine of its own.
+    #[test]
+    fn agrees_with_the_spatial_search() {
+        let mut state = 0x9e37u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let (mut optimal, mut infeasible) = (0, 0);
+        for case in 0..160 {
+            let mut m = Model::new();
+            let mut vars = Vec::new();
+            for j in 0..7 {
+                let lo = below(6) as f64 - 3.5;
+                let kind = [VarType::Continuous, VarType::Integer][j % 2];
+                vars.push(m.add_var(kind, lo, lo + 1.0 + below(5) as f64).unwrap());
+            }
+            let mut sum = |scale: f64| {
+                let terms = vars.iter().map(|&v| scale * (below(19) as f64 - 9.0) * v);
+                terms.sum::<Expr>()
+            };
+            let rows: Vec<Expr> = (0..3).map(|_| sum(0.5)).collect();
+            let cost = sum(1.0) + 4.5;
+            for row in rows {
+                let lo = below(20) as f64 - 14.0;
+                let width = [0.0, 3.0, f64::INFINITY][below(3) as usize];
+                m.add_constraint(lo, row, lo + width).unwrap();
+            }
+            let sense = [ObjectiveSense::Minimize, ObjectiveSense::Maximize][case % 2];
+            m.set_objective(sense, cost).unwrap();
+            let (model, _) = m.base().unwrap();
+            let opts = SolveOptions {
+                threads: 1 + case % 3,
+                ..SolveOptions::default()
+            };
+            let a = solve_linear(&model, &opts).expect("linear").unwrap();
+            let b = solve_spatial(&model, &opts).unwrap();
+            assert_eq!(a.status, b.status, "case {case}: {a:?} {b:?}");
+            match a.status {
+                SolveStatus::Optimal => {
+                    let (v, w) = (a.objective.unwrap(), b.objective.unwrap());
+                    assert!(
+                        (v - w).abs() <= 2e-4 * v.abs().max(1.0),
+                        "case {case}: {v} {w}"
+                    );
+                    optimal += 1;
+                }
+                SolveStatus::Infeasible => infeasible += 1,
+                other => panic!("case {case}: {other:?}"),
+            }
+        }
+        assert!(optimal >= 60 && infeasible >= 20, "{optimal} {infeasible}");
+    }
+
+    /// A ray has to be one exactly: `0.1 x = 0.3 y` holds for no small integers, since
+    /// the nearest doubles are not in that ratio.
+    #[test]
+    fn a_ray_is_checked_exactly() {
+        for (a, b, proved) in [(1.0, 3.0, true), (0.5, 1.75, true), (0.1, 0.3, false)] {
+            let mut m = Model::new();
+            let x = m.add_var(VarType::Continuous, 0.0, f64::INFINITY).unwrap();
+            let y = m.add_var(VarType::Integer, 0.0, f64::INFINITY).unwrap();
+            m.add_constraint(0.0, a * x - b * y, 0.0).unwrap();
+            m.set_objective(ObjectiveSense::Maximize, x + y).unwrap();
+            let (model, _) = m.base().unwrap();
+            let s = solve_linear(&model, &SolveOptions::default())
+                .unwrap()
+                .unwrap();
+            let want = if proved {
+                SolveStatus::Unbounded
+            } else {
+                SolveStatus::Unresolved
+            };
+            assert_eq!(s.status, want, "{a} {b} {s:?}");
+            assert!(s.bound.is_none());
+        }
+    }
+}

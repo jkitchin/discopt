@@ -2,7 +2,7 @@
 //!
 //! [`solve_spatial`] is the whole chain: tighten the declared box (FBBT), build the
 //! kernel's input ([`build_spatial_spec`]), search it
-//! ([`solve_spatial_tree_with_hooks`]) and judge every point the search wants to
+//! ([`solve_spatial_tree_watched`]) and judge every point the search wants to
 //! adopt on the model itself ([`PointCheck`]). It covers what the builder covers
 //! (products, quotients, powers, one-argument functions) and refuses the rest by name.
 //!
@@ -20,13 +20,17 @@ use crate::bnb::point_check::{declared_bounds, CheckedPoint, PointCheck};
 use crate::bnb::spatial_build::{build_spatial_spec, BuildRefusal, RefusalKind};
 use crate::bnb::spatial_kernel::{attach_form_row_ranges, SpatialKernelSpec};
 use crate::bnb::spatial_tree::{
-    solve_spatial_tree_with_hooks, IncumbentPrice, PrimalHook, SpatialTreeConfig, TreeStatus,
+    solve_spatial_tree_watched, IncumbentPrice, PrimalHook, SpatialTreeConfig, TreeProgress,
+    TreeStatus, WatchFn,
 };
 use crate::expr::{ModelRepr, VarType};
 use crate::lp::simplex::dual::{kernel_dse_exact_start, kernel_perturb_first_default};
 use crate::lp::simplex::SimplexOptions;
 use crate::presolve::fbbt::{any_empty_beyond, fbbt_from_until, fbbt_until, Interval};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// FBBT sweeps and convergence tolerance for the root box.
@@ -56,13 +60,81 @@ const FIX_SWEEPS: usize = 3;
 pub trait LocalSolver {
     /// Minimise the model's objective (in its own sense) over its constraints and the
     /// box `lo <= x <= hi`, from `x0` inside it, in about `time`. Integer variables
-    /// come fixed, `lo == hi`, except in the one call made before the search, whose
-    /// answer only says where to fix them. An absent bound is infinite.
+    /// come fixed, `lo == hi`, except in calls made before the search, whose answer
+    /// only says where to fix them. An absent bound is infinite.
     fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], time: Duration) -> Option<Vec<f64>>;
 }
 
-/// Limits and tolerances of [`solve_spatial`].
-#[derive(Clone, Copy, Debug)]
+/// Receives the log, one line per call, without a line end.
+#[derive(Clone)]
+pub struct Log(Arc<dyn Fn(&str) + Send + Sync>);
+
+impl Log {
+    /// Send every line to `f`.
+    pub fn new(f: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Log(Arc::new(f))
+    }
+
+    /// Write one line.
+    pub fn line(&self, text: &str) {
+        (self.0)(text)
+    }
+}
+
+impl fmt::Debug for Log {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Log")
+    }
+}
+
+/// Watches one search for its caller: logs its progress and answers whether to stop.
+/// Lines come at nodes 1, 2, 4, 8, ... and at every new best objective, all in the
+/// model's own objective.
+pub struct Monitor {
+    log: Option<Log>,
+    interrupt: Option<Arc<AtomicBool>>,
+    next: usize,
+    best: Option<f64>,
+}
+
+impl Monitor {
+    /// The monitor `opts` asks for.
+    pub fn new(opts: &SolveOptions) -> Self {
+        Monitor {
+            log: opts.log.clone(),
+            interrupt: opts.interrupt.clone(),
+            next: 1,
+            best: None,
+        }
+    }
+
+    /// Whether there is anything to watch for.
+    pub fn is_idle(&self) -> bool {
+        self.log.is_none() && self.interrupt.is_none()
+    }
+
+    /// Report where the search stands; `true` when the caller asked it to stop.
+    pub fn step(&mut self, nodes: usize, open: usize, bound: f64, best: Option<f64>) -> bool {
+        if let Some(log) = &self.log {
+            if best != self.best || nodes >= self.next {
+                let best = best.map_or("-".into(), |v| format!("{v:.9e}"));
+                log.line(&format!(
+                    "node {nodes} open {open} bound {bound:.9e} best {best}"
+                ));
+                self.next = (nodes + 1).next_power_of_two();
+            }
+            self.best = best;
+        }
+        interrupted(&self.interrupt)
+    }
+}
+
+fn interrupted(flag: &Option<Arc<AtomicBool>>) -> bool {
+    flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
+}
+
+/// Limits, tolerances and inputs of [`solve_spatial`].
+#[derive(Clone, Debug)]
 pub struct SolveOptions {
     /// Wall-clock limit for the whole call.
     pub time_limit: Option<Duration>,
@@ -72,6 +144,19 @@ pub struct SolveOptions {
     pub abs_gap: f64,
     /// Node limit.
     pub max_nodes: usize,
+    /// Threads of the tree search of a linear model without `interrupt` and `log`.
+    /// Every other search is serial and does not read this.
+    pub threads: usize,
+    /// A point to start from, one value per scalar variable, NaN where none is given.
+    /// A complete one the model accepts is the first incumbent. Any other only says
+    /// where the local solver starts, with the given integers fixed. It is a hint: no
+    /// answer rests on it.
+    pub start: Option<Vec<f64>>,
+    /// Setting this to `true` ends the search at its next node with
+    /// [`SolveStatus::Interrupted`].
+    pub interrupt: Option<Arc<AtomicBool>>,
+    /// Receives the progress of the search.
+    pub log: Option<Log>,
 }
 
 impl Default for SolveOptions {
@@ -81,6 +166,10 @@ impl Default for SolveOptions {
             rel_gap: 1e-4,
             abs_gap: 1e-6,
             max_nodes: usize::MAX,
+            threads: 1,
+            start: None,
+            interrupt: None,
+            log: None,
         }
     }
 }
@@ -92,10 +181,15 @@ pub enum SolveStatus {
     Optimal,
     /// The model has no feasible point.
     Infeasible,
+    /// The objective improves without end: `x` is feasible and an exactly verified
+    /// ray leads from it. The search for nonlinear models never claims this.
+    Unbounded,
     /// The time limit came first.
     TimeLimit,
     /// The node or open-node limit came first.
     NodeLimit,
+    /// The caller's interrupt flag came first.
+    Interrupted,
     /// The search ran out of regions it could split without closing the gap.
     Unresolved,
 }
@@ -106,8 +200,10 @@ impl SolveStatus {
         match self {
             SolveStatus::Optimal => "optimal",
             SolveStatus::Infeasible => "infeasible",
+            SolveStatus::Unbounded => "unbounded",
             SolveStatus::TimeLimit => "time_limit",
             SolveStatus::NodeLimit => "node_limit",
+            SolveStatus::Interrupted => "interrupted",
             SolveStatus::Unresolved => "unresolved",
         }
     }
@@ -173,16 +269,21 @@ struct LocalSearch<'a> {
 }
 
 impl LocalSearch<'_> {
-    /// Before the search: solve with the integers free, then from that point.
-    fn first_point(&mut self, points: &mut Points) -> Option<f64> {
-        let x0: Vec<f64> = (self.lo.iter().zip(&self.hi))
+    /// A point inside the box, in its middle where it has one.
+    fn middle(&self) -> Vec<f64> {
+        (self.lo.iter().zip(&self.hi))
             .map(|(&l, &u)| match (l.is_finite(), u.is_finite()) {
                 (true, true) => 0.5 * l + 0.5 * u,
                 (true, false) => l + 1.0,
                 (false, true) => u - 1.0,
                 (false, false) => 0.0,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Before the search: solve with the integers free, then from that point.
+    fn first_point(&mut self, points: &mut Points) -> Option<f64> {
+        let x0 = self.middle();
         if !self.integer.contains(&true) {
             return self.improve_near(&x0, None, points).map(|(v, _)| v);
         }
@@ -193,6 +294,35 @@ impl LocalSearch<'_> {
         self.calls += 1;
         self.charge(now, false);
         self.improve_near(&x?, None, points).map(|(v, _)| v)
+    }
+
+    /// Before the search: complete the caller's `start`, NaN where it says nothing.
+    /// Its integers are fixed; missing ones come from a solve that leaves them free.
+    fn complete_start(&mut self, start: &[f64], points: &mut Points) -> Option<f64> {
+        let (mut lo, mut hi) = (self.lo.clone(), self.hi.clone());
+        let mut x = self.middle();
+        for j in (0..x.len()).filter(|&j| start[j].is_finite()) {
+            let v = if self.integer[j] {
+                start[j].round()
+            } else {
+                start[j]
+            };
+            x[j] = v.clamp(lo[j], hi[j]);
+            if self.integer[j] {
+                (lo[j], hi[j]) = (x[j], x[j]);
+            }
+        }
+        if (0..x.len()).any(|j| self.integer[j] && !start[j].is_finite()) {
+            let now = Instant::now();
+            let found = self.solver.solve(&x, &lo, &hi, self.call_time(now)?);
+            self.calls += 1;
+            self.charge(now, false);
+            let found = found.filter(|y| y.iter().all(|v| v.is_finite()))?;
+            for j in 0..x.len() {
+                x[j] = found[j].clamp(lo[j], hi[j]);
+            }
+        }
+        self.improve_near(&x, None, points).map(|(v, _)| v)
     }
 
     /// Time one call may take, if there is any left.
@@ -382,7 +512,10 @@ fn root_box(model: &ModelRepr, deadline: Option<Instant>) -> Option<(Vec<f64>, V
         for k in 0..v.size {
             let (l, u) = declared_bounds(v, k);
             let (l, u) = (l.max(t.lo), u.min(t.hi));
-            if l > u + CROSSED_TOL * l.abs().max(u.abs()).max(1.0) {
+            // FBBT writes an empty interval as `[inf, -inf]`, where a relative test
+            // compares inf with inf.
+            let far = l > u && (l.is_infinite() || u.is_infinite());
+            if far || l > u + CROSSED_TOL * l.abs().max(u.abs()).max(1.0) {
                 return None;
             }
             (lo[v.offset + k], hi[v.offset + k]) = (l.min(u), l.max(u));
@@ -403,15 +536,25 @@ pub fn solve_spatial_with(
     local: Option<&mut dyn LocalSolver>,
 ) -> Result<Solution, BuildRefusal> {
     let deadline = opts.time_limit.map(|t| Instant::now() + t);
-    let check = PointCheck::new(model).map_err(|detail| BuildRefusal {
-        kind: RefusalKind::Function,
-        detail,
-    })?;
+    let refusal = |kind, detail| BuildRefusal { kind, detail };
+    let mut check =
+        PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
+    let start = opts.start.as_deref();
+    if start.is_some_and(|s| s.len() != model.n_vars) {
+        let detail = "the start has not one value per variable".into();
+        return Err(refusal(RefusalKind::BadBox, detail));
+    }
+    // A complete start the model accepts. NaN never passes the check.
+    let given = start.and_then(|s| check.check(s).ok());
     let Some((lo, hi)) = root_box(model, deadline) else {
+        // A point that passes inside its tolerances leaves "infeasible" unproved.
         return Ok(Solution {
-            status: SolveStatus::Infeasible,
-            x: None,
-            objective: None,
+            status: match given {
+                Some(_) => SolveStatus::Unresolved,
+                None => SolveStatus::Infeasible,
+            },
+            objective: given.as_ref().map(|p| p.objective),
+            x: given.map(|p| p.x),
             bound: None,
             nodes: 0,
             rejected_points: 0,
@@ -443,9 +586,11 @@ pub fn solve_spatial_with(
 
     // The search adopts a point only at the value the model gives it, and only if
     // the model accepts it. The best such point is kept here, integers rounded.
+    config.initial_incumbent = given.as_ref().map(|p| sign * p.objective - offset);
+    let accepted = given.is_some();
     let points = RefCell::new(Points {
         check,
-        best: None,
+        best: given,
         sign,
         offset,
     });
@@ -476,17 +621,39 @@ pub fn solve_spatial_with(
         improvements: 0,
     });
     if let Some(s) = search.as_mut() {
-        config.initial_incumbent = s.first_point(&mut points.borrow_mut());
+        let points = &mut points.borrow_mut();
+        let mut offer = |v: Option<f64>| {
+            let held = config.initial_incumbent;
+            config.initial_incumbent = v.map_or(held, |v| Some(held.map_or(v, |h| h.min(v))));
+        };
+        if let Some(start) = start.filter(|_| !accepted) {
+            offer(s.complete_start(start, points));
+        }
+        offer(s.first_point(points));
     }
     let mut hook = search.as_mut().map(|s| {
         |x: &[f64], incumbent: Option<f64>| s.improve_near(x, incumbent, &mut points.borrow_mut())
     });
-    let r = solve_spatial_tree_with_hooks(
+    let mut monitor = Monitor::new(opts);
+    let stopped = Cell::new(false);
+    let watched = !monitor.is_idle();
+    let mut watch = |p: &TreeProgress| {
+        let own = |v: f64| sign * (v + offset);
+        stopped.set(monitor.step(
+            p.node_count,
+            p.open_nodes,
+            own(p.bound),
+            p.incumbent.map(own),
+        ));
+        stopped.get()
+    };
+    let r = solve_spatial_tree_watched(
         &build.spec,
         &config,
         &lp,
         hook.as_mut().map(|h| h as &mut PrimalHook),
         Some(&mut price),
+        watched.then_some(&mut watch as &mut WatchFn),
     );
     let (local_calls, local_improvements) = search.map_or((0, 0), |s| (s.calls, s.improvements));
     let best = points.into_inner().best;
@@ -494,6 +661,7 @@ pub fn solve_spatial_with(
     let status = match r.status {
         TreeStatus::Optimal => SolveStatus::Optimal,
         TreeStatus::Infeasible => SolveStatus::Infeasible,
+        TreeStatus::TimeLimit if stopped.get() => SolveStatus::Interrupted,
         TreeStatus::TimeLimit => SolveStatus::TimeLimit,
         TreeStatus::NodeLimit => SolveStatus::NodeLimit,
         TreeStatus::Exhausted | TreeStatus::Declined => SolveStatus::Unresolved,
@@ -592,6 +760,84 @@ mod tests {
         let s = solve(&m);
         assert_eq!(s.status, SolveStatus::Infeasible);
         assert!(s.x.is_none());
+    }
+
+    #[test]
+    fn an_empty_box_from_propagation_is_infeasible() {
+        // x^2 >= 0 for the first variable, so x^2 <= -1 empties its interval, which
+        // propagation writes as [inf, -inf].
+        let mut m = load("nvs13");
+        let x = m.arena.add(crate::expr::ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let body = m.arena.add(crate::expr::ExprNode::BinaryOp {
+            op: crate::expr::BinOp::Mul,
+            left: x,
+            right: x,
+        });
+        m.constraints.push(crate::expr::ConstraintRepr {
+            body,
+            sense: crate::expr::ConstraintSense::Le,
+            rhs: -1.0,
+            name: None,
+        });
+        assert_eq!(solve(&m).status, SolveStatus::Infeasible);
+    }
+
+    #[test]
+    fn a_start_is_judged_like_any_point() {
+        let m = load("nvs13");
+        let best = solve(&m).x.unwrap();
+        let run = |start: Vec<f64>, max_nodes: usize| {
+            let opts = SolveOptions {
+                start: Some(start),
+                max_nodes,
+                ..SolveOptions::default()
+            };
+            solve_spatial(&m, &opts)
+        };
+        assert_eq!(run(best.clone(), 0).unwrap().x, Some(best.clone()));
+        let mut part = best.clone();
+        part[0] = f64::NAN;
+        for start in [best, part, vec![1e3; m.n_vars]] {
+            let s = run(start, usize::MAX).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal);
+            assert!((s.objective.unwrap() + 585.2).abs() <= 0.06);
+        }
+        assert!(run(vec![0.0], 0).is_err());
+    }
+
+    #[test]
+    fn a_watched_search_reports_and_stops() {
+        use std::sync::Mutex;
+        let m = load("nvs13");
+        let plain = solve(&m);
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let flag = Arc::new(AtomicBool::new(false));
+        let (sink, stop) = (Arc::clone(&lines), Arc::clone(&flag));
+        let mut opts = SolveOptions {
+            interrupt: Some(Arc::clone(&flag)),
+            log: Some(Log::new(move |l| {
+                let mut lines = sink.lock().unwrap();
+                lines.push(l.to_string());
+                if lines.len() == 4 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            })),
+            ..SolveOptions::default()
+        };
+        let s = solve_spatial(&m, &opts).unwrap();
+        assert_eq!(s.status, SolveStatus::Interrupted);
+        assert!(s.nodes < plain.nodes && s.bound.unwrap() <= -585.2);
+        assert_eq!(lines.lock().unwrap().len(), 4);
+        // Watching alone changes nothing.
+        flag.store(false, Ordering::Relaxed);
+        opts.log = Some(Log::new(|_| {}));
+        let s = solve_spatial(&m, &opts).unwrap();
+        assert_eq!((s.nodes, s.objective), (plain.nodes, plain.objective));
     }
 
     /// A local solver with a fixed answer that checks what it is asked.

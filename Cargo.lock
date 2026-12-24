@@ -176,6 +176,8 @@ name = "discopt-solver"
 version = "0.1.0"
 dependencies = [
  "discopt-core",
+ "num-rational",
+ "num-traits",
  "pounce-nl",
  "pounce-rs",
 ]

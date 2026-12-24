@@ -1,0 +1,1183 @@
+//! A model built in memory, edited and solved again.
+
+use crate::linear::gap_closed;
+use crate::logic::{Logic, Lowered};
+use crate::solve;
+use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
+use discopt_core::bnb::spatial_solve::{Log, SolveOptions, SolveStatus};
+use discopt_core::expr::{
+    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
+    ObjectiveSense, UnOp, VarInfo, VarType,
+};
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The solver reads a number of this size as infinite, so a finite one is refused.
+const INF: f64 = 1e20;
+/// Time to settle the best point's indicators and SOS constraints when the solve has
+/// used its own up.
+const SETTLE_MIN: Duration = Duration::from_secs(1);
+
+// ---------------------------------------------------------------------------
+// Handles and errors
+// ---------------------------------------------------------------------------
+
+/// A variable of one [`Model`]. It stays valid until that variable is deleted, whatever
+/// else is added or deleted, and is never given to another variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Var {
+    model: u64,
+    slot: usize,
+}
+
+/// A constraint of one [`Model`], stable in the same way as [`Var`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Constr {
+    model: u64,
+    slot: usize,
+}
+
+/// Why a call on a [`Model`] or an [`Outcome`] failed. A failed call changes nothing.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum ModelError {
+    /// The handle belongs to another model, or is newer than the outcome asked.
+    ForeignHandle,
+    /// What the handle stood for was deleted.
+    DeletedHandle,
+    /// NaN, an infinite coefficient, a finite number of 1e20 or more, or a side that
+    /// no value can meet.
+    BadNumber(String),
+    /// A lower end above its upper end.
+    Crossed {
+        /// The lower end.
+        lower: f64,
+        /// The upper end.
+        upper: f64,
+    },
+    /// The variable is read by the named part of the model, so it cannot be deleted.
+    InUse(String),
+    /// An indicator's switch must be a variable that only takes 0 and 1.
+    NotBinary,
+    /// An indicator implies linear constraints only.
+    NotLinear,
+    /// An SOS constraint names a variable twice.
+    Repeated,
+    /// An SOS constraint has no sides and no coefficients to change.
+    NoSides,
+    /// There is no option of this name.
+    UnknownOption(String),
+    /// The option does not take this value.
+    BadOption {
+        /// The option.
+        name: String,
+        /// The value it was given.
+        value: f64,
+    },
+    /// An indicator or SOS constraint needs a finite bound that neither the declared
+    /// bounds nor the other constraints imply. Nothing is guessed in its place.
+    NoFiniteBound(String),
+    /// The solver does not cover this model.
+    Refused(BuildRefusal),
+    /// The solve found no point.
+    NoPoint,
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ModelError::ForeignHandle => f.write_str("the handle belongs to another model"),
+            ModelError::DeletedHandle => f.write_str("the handle's object was deleted"),
+            ModelError::BadNumber(what) => write!(f, "not a usable number: {what}"),
+            ModelError::Crossed { lower, upper } => {
+                write!(f, "the lower end {lower} is above the upper end {upper}")
+            }
+            ModelError::InUse(by) => write!(f, "the variable is used by {by}"),
+            ModelError::NotBinary => f.write_str("the indicator's switch is not binary"),
+            ModelError::NotLinear => f.write_str("an indicator's constraint must be linear"),
+            ModelError::Repeated => f.write_str("a variable appears twice in one SOS constraint"),
+            ModelError::NoSides => f.write_str("an SOS constraint has no sides or coefficients"),
+            ModelError::UnknownOption(name) => write!(f, "there is no option {name:?}"),
+            ModelError::BadOption { name, value } => {
+                write!(f, "the option {name:?} does not take {value}")
+            }
+            ModelError::NoFiniteBound(what) => write!(f, "no finite bound for {what}"),
+            ModelError::Refused(why) => write!(f, "refused: {why}"),
+            ModelError::NoPoint => f.write_str("the solve found no point"),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Token {
+    Const(f64),
+    Var(Var),
+    Neg,
+    Bin(BinOp),
+    Call(MathFunc),
+}
+
+/// An expression over variables, built with `+ - * /` and the methods here from
+/// [`Var`]s and numbers.
+///
+/// It is held in postfix order, so a sum of any length nests nothing. `sum = sum + t`
+/// and `sum += t` append.
+#[derive(Clone, Debug)]
+pub struct Expr {
+    tokens: Vec<Token>,
+}
+
+impl From<f64> for Expr {
+    fn from(v: f64) -> Self {
+        Expr {
+            tokens: vec![Token::Const(v)],
+        }
+    }
+}
+
+impl From<Var> for Expr {
+    fn from(v: Var) -> Self {
+        Expr {
+            tokens: vec![Token::Var(v)],
+        }
+    }
+}
+
+impl From<&Expr> for Expr {
+    fn from(e: &Expr) -> Self {
+        e.clone()
+    }
+}
+
+impl Expr {
+    fn then(mut self, t: Token) -> Expr {
+        self.tokens.push(t);
+        self
+    }
+
+    fn join(mut self, op: BinOp, right: Expr) -> Expr {
+        self.tokens.extend(right.tokens);
+        self.then(Token::Bin(op))
+    }
+}
+
+macro_rules! operators {
+    ($($trait:ident $method:ident $op:expr;)*) => {$(
+        impl<R: Into<Expr>> $trait<R> for Expr {
+            type Output = Expr;
+            fn $method(self, right: R) -> Expr {
+                self.join($op, right.into())
+            }
+        }
+        impl<R: Into<Expr>> $trait<R> for Var {
+            type Output = Expr;
+            fn $method(self, right: R) -> Expr {
+                Expr::from(self).join($op, right.into())
+            }
+        }
+        impl $trait<Expr> for f64 {
+            type Output = Expr;
+            fn $method(self, right: Expr) -> Expr {
+                Expr::from(self).join($op, right)
+            }
+        }
+        impl $trait<Var> for f64 {
+            type Output = Expr;
+            fn $method(self, right: Var) -> Expr {
+                Expr::from(self).join($op, right.into())
+            }
+        }
+    )*};
+}
+
+operators! {
+    Add add BinOp::Add;
+    Sub sub BinOp::Sub;
+    Mul mul BinOp::Mul;
+    Div div BinOp::Div;
+}
+
+impl<R: Into<Expr>> AddAssign<R> for Expr {
+    fn add_assign(&mut self, right: R) {
+        self.tokens.extend(right.into().tokens);
+        self.tokens.push(Token::Bin(BinOp::Add));
+    }
+}
+
+impl<R: Into<Expr>> SubAssign<R> for Expr {
+    fn sub_assign(&mut self, right: R) {
+        self.tokens.extend(right.into().tokens);
+        self.tokens.push(Token::Bin(BinOp::Sub));
+    }
+}
+
+impl<T: Into<Expr>> std::iter::Sum<T> for Expr {
+    fn sum<I: Iterator<Item = T>>(terms: I) -> Expr {
+        let mut total = Expr::from(0.0);
+        for t in terms {
+            total += t;
+        }
+        total
+    }
+}
+
+macro_rules! functions {
+    ($($(#[$doc:meta])* $name:ident $func:expr;)*) => {
+        impl Expr {
+            /// `self ^ p` for a constant `p`.
+            pub fn pow(self, p: f64) -> Expr {
+                self.join(BinOp::Pow, p.into())
+            }
+            $($(#[$doc])* pub fn $name(self) -> Expr {
+                self.then(Token::Call($func))
+            })*
+        }
+        impl Var {
+            /// `self ^ p` for a constant `p`.
+            pub fn pow(self, p: f64) -> Expr {
+                Expr::from(self).pow(p)
+            }
+            $($(#[$doc])* pub fn $name(self) -> Expr {
+                Expr::from(self).$name()
+            })*
+        }
+    };
+}
+
+functions! {
+    /// `e ^ self`
+    exp MathFunc::Exp;
+    /// The natural logarithm.
+    log MathFunc::Log;
+    /// The square root.
+    sqrt MathFunc::Sqrt;
+    /// The sine.
+    sin MathFunc::Sin;
+    /// The cosine.
+    cos MathFunc::Cos;
+    /// The hyperbolic tangent.
+    tanh MathFunc::Tanh;
+    /// The absolute value.
+    abs MathFunc::Abs;
+}
+
+impl Neg for Expr {
+    type Output = Expr;
+    fn neg(self) -> Expr {
+        self.then(Token::Neg)
+    }
+}
+
+impl Neg for Var {
+    type Output = Expr;
+    fn neg(self) -> Expr {
+        -Expr::from(self)
+    }
+}
+
+/// The value of a function of a constant.
+fn fold(func: MathFunc, v: f64) -> f64 {
+    match func {
+        MathFunc::Exp => v.exp(),
+        MathFunc::Log => v.ln(),
+        MathFunc::Sqrt => v.sqrt(),
+        MathFunc::Sin => v.sin(),
+        MathFunc::Cos => v.cos(),
+        MathFunc::Tanh => v.tanh(),
+        MathFunc::Abs => v.abs(),
+        _ => f64::NAN,
+    }
+}
+
+/// `sum terms + constant + nonlinear`: a constraint's body or the objective. The
+/// linear part is held apart so its coefficients can be changed.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Body {
+    /// Coefficients by variable slot, each slot once, none zero.
+    pub(crate) terms: Vec<(usize, f64)>,
+    pub(crate) constant: f64,
+    nonlinear: Option<Expr>,
+}
+
+impl Body {
+    /// Read `expr`, whose variables have been checked.
+    fn of(expr: &Expr) -> Result<Body, ModelError> {
+        /// A subexpression: where its tokens start, and its split.
+        struct Part {
+            start: usize,
+            body: Body,
+        }
+        impl Part {
+            fn constant(&self) -> Option<f64> {
+                let b = &self.body;
+                (b.terms.is_empty() && b.nonlinear.is_none()).then_some(b.constant)
+            }
+            /// Apply `f` to every coefficient and `tail` to the nonlinear rest.
+            fn map(mut self, f: impl Fn(f64) -> f64, tail: &[Token]) -> Part {
+                self.body.constant = f(self.body.constant);
+                self.body.terms.iter_mut().for_each(|t| t.1 = f(t.1));
+                if let Some(e) = &mut self.body.nonlinear {
+                    e.tokens.extend(tail);
+                }
+                self
+            }
+        }
+        let whole = |from: usize, to: usize| Part {
+            start: from,
+            body: Body {
+                nonlinear: Some(Expr {
+                    tokens: expr.tokens[from..=to].to_vec(),
+                }),
+                ..Body::default()
+            },
+        };
+        let value = |start: usize, constant: f64| Part {
+            start,
+            body: Body {
+                constant,
+                ..Body::default()
+            },
+        };
+        let mut stack: Vec<Part> = Vec::new();
+        let pop = |stack: &mut Vec<Part>| stack.pop().expect("a well-formed expression");
+        for (k, &token) in expr.tokens.iter().enumerate() {
+            let part = match token {
+                Token::Const(v) => value(k, v),
+                Token::Var(v) => {
+                    let mut p = value(k, 0.0);
+                    p.body.terms.push((v.slot, 1.0));
+                    p
+                }
+                Token::Neg => pop(&mut stack).map(|v| -v, &[token]),
+                Token::Call(func) => {
+                    let arg = pop(&mut stack);
+                    match arg.constant().map(|v| fold(func, v)) {
+                        Some(v) if v.is_finite() => value(arg.start, v),
+                        _ => whole(arg.start, k),
+                    }
+                }
+                Token::Bin(op) => {
+                    let (r, l) = (pop(&mut stack), pop(&mut stack));
+                    let start = l.start;
+                    let factor = |v: f64| [Token::Const(v), Token::Bin(BinOp::Mul)];
+                    let mut part = match (op, l.constant(), r.constant()) {
+                        (BinOp::Add | BinOp::Sub, ..) => {
+                            let r = match op {
+                                BinOp::Sub => r.map(|v| -v, &[Token::Neg]),
+                                _ => r,
+                            };
+                            let (mut sum, r) = (l, r.body);
+                            sum.body.constant += r.constant;
+                            sum.body.terms.extend(r.terms);
+                            sum.body.nonlinear = match (sum.body.nonlinear, r.nonlinear) {
+                                (Some(a), Some(b)) => Some(a.join(BinOp::Add, b)),
+                                (a, b) => a.or(b),
+                            };
+                            sum
+                        }
+                        // A nonlinear part times zero keeps its domain.
+                        (BinOp::Mul, Some(c), _) if c != 0.0 || r.body.nonlinear.is_none() => {
+                            r.map(|v| c * v, &factor(c))
+                        }
+                        (BinOp::Mul, _, Some(c)) if c != 0.0 || l.body.nonlinear.is_none() => {
+                            l.map(|v| v * c, &factor(c))
+                        }
+                        (BinOp::Div, _, Some(c)) if c != 0.0 => {
+                            l.map(|v| v / c, &[Token::Const(c), Token::Bin(BinOp::Div)])
+                        }
+                        (BinOp::Pow, _, Some(1.0)) => l,
+                        (BinOp::Pow, Some(a), Some(p)) if a.powf(p).is_finite() => {
+                            value(start, a.powf(p))
+                        }
+                        _ => whole(start, k),
+                    };
+                    part.start = start;
+                    part
+                }
+            };
+            stack.push(part);
+        }
+        let mut body = pop(&mut stack).body;
+        body.terms = merged(body.terms);
+        if body.terms.iter().any(|t| !usable(t.1)) || !usable(body.constant) {
+            return Err(ModelError::BadNumber("a coefficient".into()));
+        }
+        Ok(body)
+    }
+
+    fn set(&mut self, slot: usize, value: f64) {
+        self.terms.retain(|t| t.0 != slot || value != 0.0);
+        match self.terms.iter_mut().find(|t| t.0 == slot) {
+            Some(t) => t.1 = value,
+            None if value != 0.0 => self.terms.push((slot, value)),
+            None => {}
+        }
+    }
+
+    fn reads(&self, slot: usize) -> bool {
+        self.terms.iter().any(|t| t.0 == slot)
+            || self.nonlinear.as_ref().is_some_and(|e| {
+                let is_it = |t: &Token| matches!(t, Token::Var(v) if v.slot == slot);
+                e.tokens.iter().any(is_it)
+            })
+    }
+
+    /// This body in `arena`; `node` holds each slot's variable.
+    fn lower(&self, arena: &mut ExprArena, node: &[Option<ExprId>]) -> ExprId {
+        let var = |slot: usize| node[slot].expect("a used variable is not deleted");
+        let mut terms = Vec::with_capacity(self.terms.len() + 2);
+        for &(slot, c) in &self.terms {
+            terms.push(scaled(arena, c, var(slot)));
+        }
+        if let Some(e) = &self.nonlinear {
+            // A chain of `+` becomes one sum, so its length is not depth.
+            let mut stack: Vec<Vec<ExprId>> = Vec::new();
+            for token in &e.tokens {
+                let mut pop = |arena: &mut ExprArena| {
+                    let parts = stack.pop().expect("a well-formed expression");
+                    sum_of(arena, parts)
+                };
+                let entry = match *token {
+                    Token::Const(v) => vec![arena.add(ExprNode::Constant(v))],
+                    Token::Var(v) => vec![var(v.slot)],
+                    Token::Neg => {
+                        let (op, operand) = (UnOp::Neg, pop(arena));
+                        vec![arena.add(ExprNode::UnaryOp { op, operand })]
+                    }
+                    Token::Call(func) => {
+                        let args = vec![pop(arena)];
+                        vec![arena.add(ExprNode::FunctionCall { func, args })]
+                    }
+                    Token::Bin(op @ (BinOp::Add | BinOp::Sub)) => {
+                        let mut right = stack.pop().expect("a well-formed expression");
+                        if op == BinOp::Sub {
+                            let (op, operand) = (UnOp::Neg, sum_of(arena, right));
+                            right = vec![arena.add(ExprNode::UnaryOp { op, operand })];
+                        }
+                        let mut left = stack.pop().expect("a well-formed expression");
+                        left.extend(right);
+                        left
+                    }
+                    Token::Bin(op) => {
+                        let right = pop(arena);
+                        let left = pop(arena);
+                        vec![arena.add(ExprNode::BinaryOp { op, left, right })]
+                    }
+                };
+                stack.push(entry);
+            }
+            terms.extend(stack.pop().expect("a well-formed expression"));
+        }
+        if self.constant != 0.0 || terms.is_empty() {
+            terms.push(arena.add(ExprNode::Constant(self.constant)));
+        }
+        sum_of(arena, terms)
+    }
+}
+
+/// `coefficient * x`
+pub(crate) fn scaled(arena: &mut ExprArena, coefficient: f64, x: ExprId) -> ExprId {
+    if coefficient == 1.0 {
+        return x;
+    }
+    let left = arena.add(ExprNode::Constant(coefficient));
+    arena.add(ExprNode::BinaryOp {
+        op: BinOp::Mul,
+        left,
+        right: x,
+    })
+}
+
+pub(crate) fn sum_of(arena: &mut ExprArena, terms: Vec<ExprId>) -> ExprId {
+    match terms[..] {
+        [one] => one,
+        _ => arena.add(ExprNode::SumOver { terms }),
+    }
+}
+
+/// `terms` with each slot once, in first-seen order, and no zero.
+fn merged(terms: Vec<(usize, f64)>) -> Vec<(usize, f64)> {
+    let mut at: HashMap<usize, usize> = HashMap::with_capacity(terms.len());
+    let mut out: Vec<(usize, f64)> = Vec::with_capacity(terms.len());
+    for (slot, v) in terms {
+        match at.get(&slot) {
+            Some(&k) => out[k].1 += v,
+            None => {
+                at.insert(slot, out.len());
+                out.push((slot, v));
+            }
+        }
+    }
+    out.retain(|t| t.1 != 0.0);
+    out
+}
+
+fn usable(v: f64) -> bool {
+    v.abs() < INF
+}
+
+// ---------------------------------------------------------------------------
+// The model
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VarData {
+    pub(crate) kind: VarType,
+    pub(crate) lower: f64,
+    pub(crate) upper: f64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ConstrData {
+    /// `lower <= body <= upper`
+    Row(Body, f64, f64),
+    /// The row holds when the variable takes the value.
+    Indicator(usize, bool, Body, f64, f64),
+    /// At most this many neighbours in the list are not zero.
+    Sos(usize, Vec<usize>),
+}
+
+/// An optimisation model in memory.
+///
+/// Variables and constraints are added, changed and deleted by handle, before or
+/// between solves; [`solve`](Self::solve) leaves the model as it is. An objective is
+/// optional, and without one any feasible point is optimal.
+///
+/// ```
+/// use discopt_solver::{Model, ObjectiveSense, SolveStatus, VarType};
+///
+/// let mut m = Model::new();
+/// let x = m.add_var(VarType::Continuous, 0.0, 4.0)?;
+/// let n = m.add_var(VarType::Integer, 0.0, 3.0)?;
+/// m.add_constraint(f64::NEG_INFINITY, x * n, 5.0)?;
+/// m.set_objective(ObjectiveSense::Maximize, x + 2.0 * n)?;
+/// let s = m.solve()?;
+/// assert_eq!(s.status, SolveStatus::Optimal);
+/// assert_eq!(s.value(n)?, 3.0); // with x = 5/3
+/// # Ok::<(), discopt_solver::ModelError>(())
+/// ```
+#[derive(Debug)]
+pub struct Model {
+    id: u64,
+    vars: Vec<Option<VarData>>,
+    constraints: Vec<Option<ConstrData>>,
+    objective: Body,
+    sense: ObjectiveSense,
+    start: HashMap<usize, f64>,
+    options: SolveOptions,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn check_ends(lower: f64, upper: f64) -> Result<(), ModelError> {
+    let past = |v: f64| v.is_finite() && !usable(v);
+    if lower.is_nan() || upper.is_nan() || past(lower) || past(upper) {
+        return Err(ModelError::BadNumber(format!("[{lower}, {upper}]")));
+    }
+    if lower == f64::INFINITY || upper == f64::NEG_INFINITY {
+        return Err(ModelError::BadNumber(format!("[{lower}, {upper}]")));
+    }
+    if lower > upper {
+        return Err(ModelError::Crossed { lower, upper });
+    }
+    Ok(())
+}
+
+impl Model {
+    /// An empty model that minimises 0.
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Model {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            vars: Vec::new(),
+            constraints: Vec::new(),
+            objective: Body::default(),
+            sense: ObjectiveSense::Minimize,
+            start: HashMap::new(),
+            options: SolveOptions::default(),
+        }
+    }
+
+    // --- variables ---
+
+    /// Add a variable with `lower <= x <= upper`; either end may be infinite. A binary
+    /// variable is also held to 0 and 1.
+    pub fn add_var(&mut self, kind: VarType, lower: f64, upper: f64) -> Result<Var, ModelError> {
+        check_ends(lower, upper)?;
+        self.vars.push(Some(VarData { kind, lower, upper }));
+        Ok(Var {
+            model: self.id,
+            slot: self.vars.len() - 1,
+        })
+    }
+
+    /// Change both bounds of a variable.
+    pub fn set_bounds(&mut self, v: Var, lower: f64, upper: f64) -> Result<(), ModelError> {
+        check_ends(lower, upper)?;
+        let slot = self.var(v)?;
+        let data = self.vars[slot].as_mut().expect("checked");
+        (data.lower, data.upper) = (lower, upper);
+        Ok(())
+    }
+
+    /// Change the type of a variable. Its bounds stay as they were given.
+    pub fn set_type(&mut self, v: Var, kind: VarType) -> Result<(), ModelError> {
+        let slot = self.var(v)?;
+        self.vars[slot].as_mut().expect("checked").kind = kind;
+        Ok(())
+    }
+
+    /// Delete a variable that nothing reads any more. A coefficient set to 0 does not
+    /// count as reading it.
+    pub fn delete_var(&mut self, v: Var) -> Result<(), ModelError> {
+        let slot = self.var(v)?;
+        if self.objective.reads(slot) {
+            return Err(ModelError::InUse("the objective".into()));
+        }
+        for (k, c) in self.constraints.iter().enumerate() {
+            let reads = match c {
+                None => false,
+                Some(ConstrData::Row(body, ..)) => body.reads(slot),
+                Some(ConstrData::Indicator(z, _, body, ..)) => *z == slot || body.reads(slot),
+                Some(ConstrData::Sos(_, members)) => members.contains(&slot),
+            };
+            if reads {
+                return Err(ModelError::InUse(format!("constraint {k}")));
+            }
+        }
+        self.vars[slot] = None;
+        self.start.remove(&slot);
+        Ok(())
+    }
+
+    // --- constraints ---
+
+    /// Add `lower <= body <= upper`, linear or not; an infinite end is no constraint,
+    /// equal ends make an equation.
+    pub fn add_constraint(
+        &mut self,
+        lower: f64,
+        body: impl Into<Expr>,
+        upper: f64,
+    ) -> Result<Constr, ModelError> {
+        check_ends(lower, upper)?;
+        let body = self.body(&body.into())?;
+        Ok(self.push(ConstrData::Row(body, lower, upper)))
+    }
+
+    /// Add "`switch` at 1 (`when` true) or at 0 (`when` false) implies
+    /// `lower <= body <= upper`", for a binary `switch` and a linear `body`.
+    ///
+    /// It is solved as a linear row that a finite bound on `body` switches off. That
+    /// bound comes from the variables' bounds and the model's other constraints; where
+    /// there is none, [`solve`](Self::solve) fails with [`ModelError::NoFiniteBound`].
+    pub fn add_indicator(
+        &mut self,
+        switch: Var,
+        when: bool,
+        lower: f64,
+        body: impl Into<Expr>,
+        upper: f64,
+    ) -> Result<Constr, ModelError> {
+        check_ends(lower, upper)?;
+        let slot = self.var(switch)?;
+        if !self.is_switch(slot) {
+            return Err(ModelError::NotBinary);
+        }
+        let body = self.body(&body.into())?;
+        if body.nonlinear.is_some() {
+            return Err(ModelError::NotLinear);
+        }
+        Ok(self.push(ConstrData::Indicator(slot, when, body, lower, upper)))
+    }
+
+    /// Add "at most one of `vars` is not zero". Every one of them needs finite bounds,
+    /// as in [`add_indicator`](Self::add_indicator).
+    pub fn add_sos1(&mut self, vars: &[Var]) -> Result<Constr, ModelError> {
+        self.add_sos(1, vars)
+    }
+
+    /// Add "at most two of `vars` are not zero, and two are neighbours in this order".
+    /// Every one of them needs finite bounds, as in
+    /// [`add_indicator`](Self::add_indicator).
+    pub fn add_sos2(&mut self, vars: &[Var]) -> Result<Constr, ModelError> {
+        self.add_sos(2, vars)
+    }
+
+    fn add_sos(&mut self, most: usize, vars: &[Var]) -> Result<Constr, ModelError> {
+        let members = vars
+            .iter()
+            .map(|&v| self.var(v))
+            .collect::<Result<Vec<usize>, _>>()?;
+        let mut sorted = members.clone();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return Err(ModelError::Repeated);
+        }
+        Ok(self.push(ConstrData::Sos(most, members)))
+    }
+
+    /// Change both sides of a constraint, or of the one an indicator implies.
+    pub fn set_sides(&mut self, c: Constr, lower: f64, upper: f64) -> Result<(), ModelError> {
+        check_ends(lower, upper)?;
+        match self.constr(c)? {
+            ConstrData::Row(_, l, u) | ConstrData::Indicator(_, _, _, l, u) => {
+                (*l, *u) = (lower, upper);
+                Ok(())
+            }
+            ConstrData::Sos(..) => Err(ModelError::NoSides),
+        }
+    }
+
+    /// Set the coefficient of `v` in the linear part of a constraint. In a nonlinear
+    /// constraint that is the sum of the terms `number * v`: 3 in `3 v + v * w`.
+    pub fn set_coefficient(&mut self, c: Constr, v: Var, value: f64) -> Result<(), ModelError> {
+        let slot = self.var(v)?;
+        if !usable(value) {
+            return Err(ModelError::BadNumber(format!("{value}")));
+        }
+        match self.constr(c)? {
+            ConstrData::Row(body, ..) | ConstrData::Indicator(_, _, body, ..) => {
+                body.set(slot, value);
+                Ok(())
+            }
+            ConstrData::Sos(..) => Err(ModelError::NoSides),
+        }
+    }
+
+    /// Delete a constraint of any kind.
+    pub fn delete_constraint(&mut self, c: Constr) -> Result<(), ModelError> {
+        self.constr(c)?;
+        self.constraints[c.slot] = None;
+        Ok(())
+    }
+
+    // --- objective ---
+
+    /// Replace the objective.
+    pub fn set_objective(
+        &mut self,
+        sense: ObjectiveSense,
+        objective: impl Into<Expr>,
+    ) -> Result<(), ModelError> {
+        self.objective = self.body(&objective.into())?;
+        self.sense = sense;
+        Ok(())
+    }
+
+    /// Set the coefficient of `v` in the linear part of the objective, as
+    /// [`set_coefficient`](Self::set_coefficient) does in a constraint.
+    pub fn set_objective_coefficient(&mut self, v: Var, value: f64) -> Result<(), ModelError> {
+        let slot = self.var(v)?;
+        if !usable(value) {
+            return Err(ModelError::BadNumber(format!("{value}")));
+        }
+        self.objective.set(slot, value);
+        Ok(())
+    }
+
+    // --- controls ---
+
+    /// Replace the start point; variables not named have no value, and an empty slice
+    /// removes the start.
+    ///
+    /// A complete start that satisfies the model is the first incumbent. Otherwise the
+    /// solver fixes the given integers and looks for the rest, starting at the values
+    /// given (a linear model does not need those of continuous variables). A start
+    /// that is wrong costs that attempt and nothing else.
+    pub fn set_start(&mut self, values: &[(Var, f64)]) -> Result<(), ModelError> {
+        let mut start = HashMap::with_capacity(values.len());
+        for &(v, x) in values {
+            let slot = self.var(v)?;
+            if !x.is_finite() {
+                return Err(ModelError::BadNumber(format!("a start of {x}")));
+            }
+            start.insert(slot, x);
+        }
+        self.start = start;
+        Ok(())
+    }
+
+    /// Set an option for the solves that follow.
+    ///
+    /// | name | default | |
+    /// |---|---|---|
+    /// | `time_limit` | infinite | seconds for one solve; repairing the last point can take one more |
+    /// | `rel_gap` | 1e-4 | relative gap at which a solve is optimal |
+    /// | `abs_gap` | 1e-6 | absolute gap that is enough by itself |
+    /// | `max_nodes` | infinite | nodes for one solve |
+    /// | `threads` | 1 | threads of the tree search of a linear model |
+    ///
+    /// The search for a nonlinear model runs on one thread whatever `threads` says, and
+    /// so does a linear one with a log or an interrupt flag. No search uses random
+    /// numbers a caller could seed, so there is no seed option.
+    pub fn set_option(&mut self, name: &str, value: f64) -> Result<(), ModelError> {
+        let bad = || ModelError::BadOption {
+            name: name.into(),
+            value,
+        };
+        let count = |least: f64| {
+            let whole = value.fract() == 0.0 && value >= least && value < 9e15;
+            whole.then_some(value as usize).ok_or_else(bad)
+        };
+        let o = &mut self.options;
+        match name {
+            "time_limit" if value == f64::INFINITY => o.time_limit = None,
+            "time_limit" => {
+                o.time_limit = Some(Duration::try_from_secs_f64(value).map_err(|_| bad())?)
+            }
+            "rel_gap" | "abs_gap" if !(value >= 0.0 && value.is_finite()) => return Err(bad()),
+            "rel_gap" => o.rel_gap = value,
+            "abs_gap" => o.abs_gap = value,
+            "max_nodes" if value == f64::INFINITY => o.max_nodes = usize::MAX,
+            "max_nodes" => o.max_nodes = count(0.0)?,
+            "threads" => o.threads = count(1.0)?,
+            _ => return Err(ModelError::UnknownOption(name.into())),
+        }
+        Ok(())
+    }
+
+    /// Watch `flag` during solves: once it is `true`, a solve ends at its next node
+    /// with [`SolveStatus::Interrupted`], the best point and a valid bound. The solver
+    /// never clears the flag. `None` stops watching.
+    ///
+    /// The MILP engine runs a watched linear model without its presolve, so set a flag
+    /// or a log only where it is needed.
+    pub fn set_interrupt(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.options.interrupt = flag;
+    }
+
+    /// Send the log of later solves to `log`, or nowhere. The crate itself prints
+    /// nothing. See [`set_interrupt`](Self::set_interrupt) for what it costs.
+    pub fn set_log(&mut self, log: Option<Log>) {
+        self.options.log = log;
+    }
+
+    // --- solving ---
+
+    /// Solve the model to global optimality.
+    pub fn solve(&self) -> Result<Outcome, ModelError> {
+        let begun = Instant::now();
+        let (base, columns) = self.base()?;
+        let n = columns.len();
+        let start: Vec<f64> = columns
+            .iter()
+            .map(|slot| self.start.get(slot).copied().unwrap_or(f64::NAN))
+            .collect();
+        let deadline = self.options.time_limit.map(|t| begun + t);
+        let logic = self.logic(&columns)?;
+        let lowered = Lowered::new(base, logic, deadline).map_err(ModelError::NoFiniteBound)?;
+        let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let log = self.options.log.as_ref();
+        if let Some(log) = log {
+            log.line(&format!(
+                "solving a model with {n} variables and {} constraints",
+                self.constraints.iter().flatten().count()
+            ));
+        }
+        let opts = SolveOptions {
+            start: (!self.start.is_empty()).then(|| lowered.extend(start)),
+            time_limit: left(),
+            ..self.options.clone()
+        };
+        let mut outcome = Outcome {
+            status: SolveStatus::TimeLimit,
+            objective: None,
+            bound: None,
+            nodes: 0,
+            local_solves: 0,
+            time: Duration::ZERO,
+            model: self.id,
+            values: None,
+        };
+        match solve(lowered.model(), &opts) {
+            Ok(s) => {
+                outcome.status = s.status;
+                outcome.bound = s.bound;
+                outcome.nodes = s.nodes;
+                outcome.local_solves = s.local_calls;
+                // A point of the lowered model may miss an indicator or SOS
+                // constraint by more than its own tolerance allows.
+                let stopped = s.status == SolveStatus::Interrupted;
+                let settling = SolveOptions {
+                    start: None,
+                    interrupt: None,
+                    log: None,
+                    time_limit: if stopped { Some(SETTLE_MIN) } else { left() }
+                        .map(|t| t.max(SETTLE_MIN)),
+                    ..self.options.clone()
+                };
+                let point = s.x.and_then(|x| lowered.settle(&x, &settling));
+                let sign = match self.sense {
+                    ObjectiveSense::Minimize => 1.0,
+                    ObjectiveSense::Maximize => -1.0,
+                };
+                let proved = match (&point, outcome.bound, s.status) {
+                    (Some(p), Some(b), SolveStatus::Optimal) => {
+                        sign * p.objective <= sign * b || gap_closed(p.objective, b, &opts)
+                    }
+                    (None, _, SolveStatus::Optimal | SolveStatus::Unbounded) => false,
+                    _ => true,
+                };
+                if !proved {
+                    outcome.status = SolveStatus::Unresolved;
+                }
+                if let Some(p) = point {
+                    let own_side = |b: f64| sign * (sign * b).min(sign * p.objective);
+                    outcome.bound = outcome.bound.map(own_side);
+                    outcome.objective = Some(p.objective);
+                    let mut values = vec![None; self.vars.len()];
+                    for (&slot, v) in columns.iter().zip(p.x) {
+                        values[slot] = Some(v);
+                    }
+                    outcome.values = Some(values);
+                }
+            }
+            Err(why) if why.kind == RefusalKind::Deadline => {}
+            Err(why) => return Err(ModelError::Refused(why)),
+        }
+        outcome.time = begun.elapsed();
+        if let Some(log) = log {
+            let show = |v: Option<f64>| v.map_or("-".into(), |v| format!("{v:.9e}"));
+            log.line(&format!(
+                "{} objective {} bound {} nodes {} time {:.3} s",
+                outcome.status.name(),
+                show(outcome.objective),
+                show(outcome.bound),
+                outcome.nodes,
+                outcome.time.as_secs_f64()
+            ));
+        }
+        Ok(outcome)
+    }
+
+    // --- internals ---
+
+    fn var(&self, v: Var) -> Result<usize, ModelError> {
+        if v.model != self.id {
+            return Err(ModelError::ForeignHandle);
+        }
+        match self.vars[v.slot] {
+            Some(_) => Ok(v.slot),
+            None => Err(ModelError::DeletedHandle),
+        }
+    }
+
+    fn constr(&mut self, c: Constr) -> Result<&mut ConstrData, ModelError> {
+        if c.model != self.id {
+            return Err(ModelError::ForeignHandle);
+        }
+        self.constraints[c.slot]
+            .as_mut()
+            .ok_or(ModelError::DeletedHandle)
+    }
+
+    fn push(&mut self, c: ConstrData) -> Constr {
+        self.constraints.push(Some(c));
+        Constr {
+            model: self.id,
+            slot: self.constraints.len() - 1,
+        }
+    }
+
+    fn body(&self, e: &Expr) -> Result<Body, ModelError> {
+        for t in &e.tokens {
+            match *t {
+                Token::Var(v) => {
+                    self.var(v)?;
+                }
+                Token::Const(v) if !usable(v) => {
+                    return Err(ModelError::BadNumber(format!("{v}")));
+                }
+                _ => {}
+            }
+        }
+        Body::of(e)
+    }
+
+    /// Whether a variable can only be 0 or 1.
+    fn is_switch(&self, slot: usize) -> bool {
+        self.vars[slot].is_some_and(|v| match v.kind {
+            VarType::Binary => true,
+            VarType::Integer => v.lower >= 0.0 && v.upper <= 1.0,
+            VarType::Continuous => false,
+        })
+    }
+
+    /// The variables, objective and ordinary constraints, and the slot of each column.
+    pub(crate) fn base(&self) -> Result<(ModelRepr, Vec<usize>), ModelError> {
+        let mut arena = ExprArena::new();
+        let mut node = vec![None; self.vars.len()];
+        let mut variables = Vec::new();
+        let mut columns = Vec::new();
+        for (slot, v) in self.vars.iter().enumerate() {
+            let Some(v) = v else { continue };
+            let name = format!("x{slot}");
+            node[slot] = Some(add_column(&mut arena, &mut variables, name, *v));
+            columns.push(slot);
+        }
+        let objective = self.objective.lower(&mut arena, &node);
+        let mut constraints = Vec::new();
+        for (k, c) in self.constraints.iter().enumerate() {
+            if let Some(ConstrData::Row(body, lower, upper)) = c {
+                let body = body.lower(&mut arena, &node);
+                push_sides(&mut constraints, body, *lower, *upper, &format!("c{k}"));
+            }
+        }
+        let model = ModelRepr {
+            arena,
+            objective,
+            objective_sense: self.sense,
+            constraints,
+            n_vars: variables.len(),
+            variables,
+        };
+        Ok((model, columns))
+    }
+
+    /// The indicator and SOS constraints, over columns.
+    fn logic(&self, columns: &[usize]) -> Result<Vec<Logic>, ModelError> {
+        let mut column = vec![usize::MAX; self.vars.len()];
+        for (j, &slot) in columns.iter().enumerate() {
+            column[slot] = j;
+        }
+        let mut out = Vec::new();
+        for (k, c) in self.constraints.iter().enumerate() {
+            match c {
+                Some(ConstrData::Indicator(z, when, body, lower, upper)) => {
+                    if !self.is_switch(*z) {
+                        return Err(ModelError::NotBinary);
+                    }
+                    out.push(Logic::Indicator {
+                        name: format!("indicator constraint {k}"),
+                        switch: column[*z],
+                        when: *when,
+                        terms: body.terms.iter().map(|&(s, a)| (column[s], a)).collect(),
+                        lower: lower - body.constant,
+                        upper: upper - body.constant,
+                    });
+                }
+                Some(ConstrData::Sos(most, members)) if members.len() > *most => {
+                    out.push(Logic::Sos {
+                        name: format!("SOS constraint {k}"),
+                        most: *most,
+                        members: members.iter().map(|&s| column[s]).collect(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Append a scalar variable and its node.
+pub(crate) fn add_column(
+    arena: &mut ExprArena,
+    variables: &mut Vec<VarInfo>,
+    name: String,
+    v: VarData,
+) -> ExprId {
+    let index = variables.len();
+    variables.push(VarInfo {
+        name: name.clone(),
+        var_type: v.kind,
+        offset: index,
+        size: 1,
+        shape: vec![],
+        lb: vec![v.lower],
+        ub: vec![v.upper],
+    });
+    arena.add(ExprNode::Variable {
+        name,
+        index,
+        size: 1,
+        shape: vec![],
+    })
+}
+
+/// Append `lower <= body <= upper` as the one or two rows it takes.
+pub(crate) fn push_sides(
+    rows: &mut Vec<ConstraintRepr>,
+    body: ExprId,
+    lower: f64,
+    upper: f64,
+    name: &str,
+) {
+    let mut push = |sense, rhs| {
+        rows.push(ConstraintRepr {
+            body,
+            sense,
+            rhs,
+            name: Some(name.into()),
+        })
+    };
+    if lower == upper {
+        return push(ConstraintSense::Eq, lower);
+    }
+    if lower.is_finite() {
+        push(ConstraintSense::Ge, lower);
+    }
+    if upper.is_finite() {
+        push(ConstraintSense::Le, upper);
+    }
+}
+
+/// What a solve ended with.
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    /// How it ended. `Optimal` and `Unbounded` come with a point, `Infeasible` with
+    /// neither a point nor a bound, and every other status with what was found.
+    pub status: SolveStatus,
+    /// The objective at the best point found.
+    pub objective: Option<f64>,
+    /// No feasible point is better than this. `None` when nothing is proved.
+    pub bound: Option<f64>,
+    /// Nodes searched.
+    pub nodes: usize,
+    /// Calls to the local solver, nonlinear models only.
+    pub local_solves: usize,
+    /// Wall-clock time of the call.
+    pub time: Duration,
+    model: u64,
+    /// By variable slot; `None` where the variable was deleted before the solve.
+    values: Option<Vec<Option<f64>>>,
+}
+
+impl Outcome {
+    /// The value of `v` at the best point. That point satisfies the model within the
+    /// tolerances of [`PointCheck`](discopt_core::bnb::point_check::PointCheck), with
+    /// integers exact.
+    pub fn value(&self, v: Var) -> Result<f64, ModelError> {
+        if v.model != self.model {
+            return Err(ModelError::ForeignHandle);
+        }
+        let values = self.values.as_ref().ok_or(ModelError::NoPoint)?;
+        match values.get(v.slot) {
+            None => Err(ModelError::ForeignHandle),
+            Some(None) => Err(ModelError::DeletedHandle),
+            Some(Some(x)) => Ok(*x),
+        }
+    }
+
+    /// The gap between objective and bound, relative to the larger of the two.
+    pub fn gap(&self) -> Option<f64> {
+        let (v, b) = (self.objective?, self.bound?);
+        let scale = v.abs().max(b.abs());
+        Some(if v == b { 0.0 } else { (v - b).abs() / scale })
+    }
+}

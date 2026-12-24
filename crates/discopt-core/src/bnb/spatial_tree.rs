@@ -1324,6 +1324,38 @@ pub fn solve_spatial_tree_lns(
     solve_spatial_tree_proved(spec, config, opts, hook, value_fn, observer, lns_hook, None)
 }
 
+/// Where the search stands before a node, for a [`WatchFn`] (internal units).
+#[derive(Clone, Copy, Debug)]
+pub struct TreeProgress {
+    /// Nodes processed so far.
+    pub node_count: usize,
+    /// Nodes still open, the next one included.
+    pub open_nodes: usize,
+    /// The global lower bound.
+    pub bound: f64,
+    /// The incumbent value.
+    pub incumbent: Option<f64>,
+}
+
+/// Asked before every node (#2610): `true` stops the search the way the deadline
+/// does, with [`TreeStatus::TimeLimit`] and a valid bound.
+pub type WatchFn<'a> = dyn FnMut(&TreeProgress) -> bool + 'a;
+
+/// [`solve_spatial_tree_with_hooks`] with a [`WatchFn`].
+pub fn solve_spatial_tree_watched(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    watch: Option<&mut WatchFn<'_>>,
+) -> SpatialTreeResult {
+    let mut floor = FloorState::new(None, 0.0);
+    solve_tree(
+        spec, config, opts, hook, value_fn, None, None, None, &mut floor, watch,
+    )
+}
+
 /// A caller's exact emptiness proof for a node box (#2773), handed every column of
 /// the spec (`n_cols` each; the caller maps them to its model's columns): `true`
 /// only when no point of the caller's model lies in `[lo, hi]`, proved -- not when
@@ -1363,6 +1395,18 @@ struct FloorState<'a, 'b> {
     n_calls: usize,
 }
 
+impl<'a, 'b> FloorState<'a, 'b> {
+    fn new(hook: Option<&'a mut FloorHook<'b>>, first_after_s: f64) -> Self {
+        FloorState {
+            wait_s: hook.is_some().then_some(first_after_s),
+            hook,
+            since: Instant::now(),
+            floor: f64::NEG_INFINITY,
+            n_calls: 0,
+        }
+    }
+}
+
 /// [`solve_spatial_tree_proved`] with a [`FloorHook`] (#2894) whose first call comes
 /// after `first_after_s` seconds. The result's `bound` includes the floor. Also returns
 /// the best floor (`-inf` = none) and the number of calls.
@@ -1379,15 +1423,9 @@ pub fn solve_spatial_tree_floored(
     floor_hook: Option<&mut FloorHook<'_>>,
     first_after_s: f64,
 ) -> (SpatialTreeResult, f64, usize) {
-    let mut st = FloorState {
-        wait_s: floor_hook.is_some().then_some(first_after_s),
-        hook: floor_hook,
-        since: Instant::now(),
-        floor: f64::NEG_INFINITY,
-        n_calls: 0,
-    };
+    let mut st = FloorState::new(floor_hook, first_after_s);
     let mut res = solve_tree(
-        spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st,
+        spec, config, opts, hook, value_fn, observer, lns_hook, box_proof, &mut st, None,
     );
     // Nothing better than both the floor and the incumbent exists.
     res.bound = res
@@ -1421,6 +1459,7 @@ pub fn solve_spatial_tree_proved(
     .0
 }
 
+/// The search behind every `solve_spatial_tree*`; a `None` hook changes nothing.
 #[allow(clippy::too_many_arguments)]
 fn solve_tree(
     spec: &SpatialKernelSpec,
@@ -1432,6 +1471,7 @@ fn solve_tree(
     mut lns_hook: Option<&mut LnsHook<'_>>,
     mut box_proof: Option<&mut BoxProofFn<'_>>,
     fl: &mut FloorState<'_, '_>,
+    mut watch: Option<&mut WatchFn<'_>>,
 ) -> SpatialTreeResult {
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
@@ -1643,7 +1683,16 @@ fn solve_tree(
             let gb = global_lb_closed.min(frontier).min(parent_bound);
             stalled = gb <= root_bound + 1e-9 * root_bound.abs().max(1.0);
         }
-        if stalled || deadline.is_some_and(|d| Instant::now() >= d) {
+        let stopped = watch.as_mut().is_some_and(|w| {
+            // Best-bound order: this node's inherited bound is the frontier's minimum.
+            w(&TreeProgress {
+                node_count,
+                open_nodes: heap.len() + 1,
+                bound: global_lb_closed.min(parent_bound),
+                incumbent,
+            })
+        });
+        if stopped || stalled || deadline.is_some_and(|d| Instant::now() >= d) {
             // Global bound = min(closed regions, open frontier, this unprocessed
             // node). Every term is rigorous for its region, so the partial result
             // remains an honest certificate even though the gap is still open.
