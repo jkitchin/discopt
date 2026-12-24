@@ -23,6 +23,12 @@ The per-block convex cuts of #2651 (``DISCOPT_KERNEL_CONVEX_CUT_SPLIT``, default
 the same (#2787): with them both arms certify with 0 retries. Pinned off as well,
 measured 2026-12-22: retry off ends ``node_limit`` at -2.34e-6, retry on certifies with
 1 retry that improved the bound.
+
+The robust kernel propagation of 2026-12 (``DISCOPT_KERNEL_PROPAGATION_ROBUST``, default
+ON) did it a third time: on ``6979d52b0`` retry off certifies ``optimal`` at bound
+-3.30e-7 with 0 retries. Of the ten kernel and LP flags added since 2026-12-21, it is the
+only one whose ``=0`` restores the premise (measured 2026-12-23: ``node_limit`` at
+-2.34e-6), so it is pinned off too.
 """
 
 from __future__ import annotations
@@ -61,6 +67,7 @@ def _solve(retry: str) -> dict:
         DISCOPT_PROFILE="1",
         DISCOPT_KERNEL_UNI_TANGENT_CUTS="0",  # see the module docstring
         DISCOPT_KERNEL_CONVEX_CUT_SPLIT="0",  # likewise
+        DISCOPT_KERNEL_PROPAGATION_ROBUST="0",  # likewise
     )
     env.pop("DISCOPT_LU_ENGINE", None)  # the default LU, hfactor
     out = subprocess.run(
