@@ -14538,8 +14538,7 @@ def _convex_route_preempts_kernel(
         # #2892: this probe runs before ``solve_model``'s ``_scoped_deep_recursion``,
         # so a deep expression needs the same headroom here. On ibs2 the objective's
         # convexity walk raised ``RecursionError``, which reads as "not proven convex":
-        # the kernel was not deferred, took the whole time limit and found nothing,
-        # while the route ``solve_model`` takes on the same model finds a point.
+        # the kernel was not deferred, took the whole time limit and solved no node.
         method, reason, _opts = _run_deep_if_needed(model, lambda: _convex_minlp_auto_route(model))
     except Exception as exc:  # noqa: BLE001 - logged; falls back to the old order
         _warn_fallback_once(

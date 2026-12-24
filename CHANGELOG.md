@@ -10,6 +10,20 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Changed
+
+- **The native spatial kernel dives while it searches (#2892).** After branching it solves the
+  child on the narrower side of the split next, as long as the gap is wide, instead of always the
+  node with the lowest bound. It now finds points on models where it found none: `wastewater05m2`
+  is proved optimal in 12 s and `wastewater15m2` gets a point within 0.4% of the optimum in 30 s. Over 264
+  instances at 20 s, 182 are certified instead of 177. On about eleven that time out the bound is slightly
+  looser. `DISCOPT_KERNEL_PLUNGE=0` restores the old order.
+
+### Fixed
+
+- **Convex models with very long expressions reach the convex MINLP route (#2892).** The check
+  that hands them over ran out of recursion depth, so the convex kernel kept them for the whole time limit.
+
 ## [0.18.0] - 2026-12-24
 
 ### Added

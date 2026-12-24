@@ -29519,3 +29519,69 @@ are the same code elsewhere. Those 7, 30 s, OFF/ON interleaved, default threads,
 **Cost.** Where the fallback also finds nothing, the tree loses its time: the bound is 1 to 2% lower
 here, and up to 5% on `o9_ar4_1` at one MILP thread, where `o8_ar4_1` also lost the late point the tree
 finds with the time. Neither arm certifies any of the 7.
+
+## 227. #2892: instances SCIP proves and discopt finds no point on (2026-12-24)
+
+Three items, each with its entry experiment. 30 s unless stated; the panels are
+`discopt_benchmarks/scripts/scip_parity_panel.py run` with 4 pinned one-solve workers.
+
+**W1, cap the pre-search phase so a tree always starts: falsified, nothing shipped.** The premise
+was that the gastrans582 rows end without a point because the heuristics-first phase leaves the tree
+no time. Given the whole 30 s (`DISCOPT_HEUR_FIRST=0`), the tree found 0 points and 0 proofs on 20
+gastrans582 instances, in at most 7 nodes. The native spatial kernel called directly with the plunge below,
+45 s, on `cool12`, `cool14`, `freezing27` and `warm15`: 0 of 4, in 131 to 310 nodes. The kill criterion was
+fewer than 3 of 15. More tree time does not help these models; they need a better point finder or
+relaxation (#2595).
+
+**W2, plunging in the native spatial kernel: `DISCOPT_KERNEL_PLUNGE`, default ON.** In the tree the kernel
+gets its points from node LP solutions that are already feasible, and best-bound order reaches the narrow
+boxes where that happens last. Now a branched node's child is solved next, and its sibling goes to the
+heap. Entry experiment on `wastewater05m2` and `wastewater15m2`: best-bound finds no point; all four child
+rules tried (wider, narrower, down, up) find one on both. The narrower child was best (on 15m2 a bound
+of 2179 against 1757).
+
+*When to stop.* Screened at 15 s on 107 instances: plunging only until the first incumbent certified
+74 against 74 for OFF, going on to a 1% gap 77, to 0.1% 78. Going on loosened the bound on timed-out rows, so a
+child is followed only while its bound has used at most a quarter of the gap, SCIP's
+`maxplungequot`. That keeps most of the gain (21 certified of 31 changed rows, against 22 without the
+rule and 17 for OFF).
+
+*Panel.* 265 instances: the in-repo corpus, the wastewater, pooling, orth and arki models, and 149
+nonconvex MINLPLib models drawn at random; 20 s, ON/OFF interleaved. 264 complete pairs (`hadamard_9`
+hit the memory cap in both arms), 165 of them on this kernel. Certified 177 -> 182. Every point verified; 654
+bounds and certified values compared with the reference, 0 wrong. On the 119 kernel rows both arms
+certify: nodes 42.4 -> 39.9 (shifted geometric mean), time 318 -> 309 s.
+
+*Repeated.* The 25 kernel rows whose bound moved, and the 4 rows on other routes that differed, 3 more
+times per arm. The 4 (`4stufen`, `bchoco07`, `heatexch_gen3`, `tln4`) never read the flag, and
+their results flip between runs: `heatexch_gen3` and `tln4` in both arms, `bchoco07` in the OFF arm (a
+point in 1 of 3), while `4stufen` found a point in all six. Of the 25:
+
+| model | certified OFF | certified ON |
+|---|---|---|
+| kall_circles_c8a | 1/3 | 3/3 |
+| wastewater05m1 | 0/3 | 3/3 |
+| wastewater05m2 | 0/3, no point | 3/3 |
+| wastewater15m2 | 0/3, no point | 0/3, point 2454.1 in 2 runs and 3923.5 in 1 (optimum 2446.4) |
+
+`pooling_foulds3stp`, `4stp` and `5stp` also certify only with the plunge (panel and screening run).
+
+*Cost.* Where the incumbent is already optimal the plunge can only spend nodes. On nine timed-out
+rows (`kport20`, `orth_d3m6_pl`, `pointpack08`, `pooling_sppa0stp`, `pooling_sppb0stp`, `synheat`,
+`wastewater11m2`, `wastewater13m2`, `wastewater14m1`) every ON bound is looser than every OFF bound,
+the medians by 0.2 to 1.8% of the optimum, and on `casctanks` and
+`polygon25`, whose bounds are 9 to 10 times the optimum away, by about 1 and 4% of that distance. `pointpack14`
+(2%) and `wastewater15m2` (15%) are tighter. No certificate was lost.
+
+**W3, `ibs2`: a bug in the convex kernel's hand-off, not a budget question.** The kernel asks
+`_convex_minlp_auto_route` whether to defer, but asked it outside the deep-recursion scope the solve
+itself runs in. The convexity walk of a long linear expression raised `RecursionError`, which was read
+as "not proven convex", so the kernel kept the model for the whole budget and found nothing in 0 nodes.
+The probe now runs in that scope and any deep convex model reaches the route. On an idle machine
+at 30 s `ibs2` then gets a point (8.1984 and 8.1986, optimum 4.4528) in 2 of 7 runs and none in 5. The
+route needs more than it is left: the heuristics phase (18 s) and the LP dive (6 s) end at 28 s. Run without the
+phase it has the bound 4.443, and at 60 s a point of 27.41. A different split of the time was not
+tried: this is the only row it would be fitted to.
+
+**Left.** The gastrans582 rows (#2595), `ibs2` in most runs, `wager` (no point; bound 3535 against 20339, no mechanism proposed),
+and the certificate on `wastewater15m2` (point 2454.1, bound 2208 at 30 s).
