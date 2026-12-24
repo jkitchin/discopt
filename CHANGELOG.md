@@ -25,6 +25,25 @@ The release procedure that produces these entries is documented in
   wheel. v0.18.0 was held up by a change that broke five
   examples on wasm32 and had passed every check.
 
+### Changed
+
+- **Convex mixed-integer models that stall in the single-tree search now finish with plain MILP
+  solves (#2895).** After 1,000 nodes, a tree that is closing its gap slowly is handed to the Rust
+  MILP engine's main search, alternated with the usual tangent cuts. On 28 facility-layout models at
+  60 s it proves 4 optimal instead of 2 and ends with a smaller gap on 19 (larger on 7). At
+  short limits the bound of a model that stays open can be looser.
+  `DISCOPT_LP_NLP_BB_PLAIN_FINISH=0` turns it off.
+- **Products of integer variables that appear several times share one column (#2895).** The linear
+  relaxation is tighter: `lop97icx` is proved optimal in 31 s, where it was open at 60 s.
+  `DISCOPT_INTEGER_PRODUCT_SHARED=0` turns it off.
+
+### Fixed
+
+- **Models that become linear by tabulating a function of one-hot variables are solved as MILPs
+  (#2895).** The linear form was built and then dropped. `stockcycle` is solved in under a second.
+- **Large sparse convex models no longer spend minutes setting up their affine rows (#2895).** On
+  `watercontamination0202` (107,000 variables) that step drops from 74 to 9 s.
+
 ## [0.18.0] - 2026-12-24
 
 ### Added

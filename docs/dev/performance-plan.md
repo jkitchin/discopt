@@ -29603,3 +29603,74 @@ reference, 23 certified; the one missing is `chenery`, which ran beside a test r
 `chenery` is close to its limit too: its 4,677 nodes took 11 to 13 s of the 13.4 s the kernel gets
 out of 30 s. On a slower host it certified at 30 s in 0 of 3 runs after the merge of 0.18.0 and 1 of 2
 before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was still open.
+
+## 228. #2895: convex and native-MILP rows SCIP proves (2026-12-24)
+
+Container: x86-64, 4 cores, one thread per solve, three jobs at a time, about 2x slower than the
+machine of the issue's table. Every point below was re-verified and every bound compared with
+`minlplib.solu`; no violation in any panel.
+
+**W1, node cut budget by need: falsified.** 27 rows at 60 s, base / cap 8000 / cap 8000 and 20
+rounds: certified 12 / 12 / 10. None of the 12 open layout rows certifies in any arm, and cap 8000 *lowers*
+the bound on 8 of them. At 220 s it certifies 1 of 6. Kill criterion (3 of 14) met. The cause is the
+engine: the lazy master runs the batched search, while multi-tree OA, whose masters are plain solves
+of the HiGHS-design search, certifies `m7_ar4_1` in 6 to 9 s.
+
+**What replaced it: plain MILP rounds** (`DISCOPT_LP_NLP_BB_PLAIN_FINISH`). After 1,000 tree nodes and
+inside the first half of the budget, the route stops the tree and alternates plain solves of the
+master with its own separator. The first version always handed over, and at 30 s on 49 rows it gained
+three certificates and lost three (`flay04h`, `p_ball_10b_5p_3d_m`, `smallinvDAXr5b150-165`). What separates
+them at node 1,000: the lost rows had closed 34 to 75% of the root gap, were within 1% of the
+incumbent, or got 1.3 or more tangent rows per node; the layout rows had closed 23% or less.
+`_plain_finish_declined` tests exactly those three. With it:
+
+| panel | OFF certified | ON certified | lost | where it fires, ON better/same/worse |
+|---|---|---|---|---|
+| 30 s, 46 rows | 6 | 9 (one is noise, not fired) | 0 | primal 17/5/2, bound 5/4/15 |
+| 60 s, 28 rows | 2 | 4 (`m7_ar2_1` 54.5 s, `m7_ar5_1` 28.4 s) | 0 | primal 21/4/3, bound 11/6/11, gap 19/2/7 |
+
+`m7_ar4_1` goes from 28.3 to 11.2 s and `m7_ar25_1` from 32.2 to 7.7 s. The cost: the bound is looser at 30 s on
+most rows that stay open, because each round restarts its tree, and `fo9_ar25_1` ended without a point in 1
+of 2 ON runs. The first version ran on 366 convex MINLPLib models at 30 s and fired on 46 with no
+wrong answer; the new rule fires on a subset of those. Graduated.
+
+**W2, HiGHS sub-MIPs in the primal phase: no effect.** `DISCOPT_HIGHS_MASTER_NO_SUBMIP=0` against the
+default, 10 rows at 60 s: 4 and 4 certified, the same points on 9 of 10. The `oa/highs_no_submip` marker
+in the issue does not mean the phase was off; it only switches HiGHS's RINS and RENS off inside it.
+Nothing built.
+
+**W3, native MILP.** SCIP with separators off, 60 s: `stockcycle`, `lop97icx` and `slay10m` go from solved to open,
+`slay08m` from 2.8 to 28 s; `pedigree_ex485_2` still solves (53 s), so cuts are not what it lacks.
+`pedigree_ex485` and `pedigree_ex1058` are open for SCIP here too. The two large gaps were model building:
+
+- `stockcycle`: tabulating `sum c/x` over one-hot `x` already made the model affine, but
+  `_exact_binary_multilinear_milp` dropped the result when the multilinear pass after it had nothing
+  to do. Now certified at 119948.688 in 0.6 s, one node (before: open at 60 s, 160342 / 117916). The tabulation was
+  probed on 537 discrete MINLPLib models; this is the only one the fix newly adopts.
+- `lop97icx`: the integer-bilinear lift made 420 columns for 68 distinct products, and the LP takes the
+  objective's copy low and a constraint's copy high. One column each
+  (`DISCOPT_INTEGER_PRODUCT_SHARED`) moves the LP from 2547.2 to 3847.6, SCIP's own root value before cuts.
+  Certified in 31 s against 4307.9 / 3617.9 at 60 s. A scan of 1,015 models (15 of them hit its 60 s limit)
+  finds 11 whose adopted MILP changes. All 11, 30 s, three repeats, 104 checks: same certificates,
+  `lop97icx` 4336 / 3417 -> 4128 / 4057, `lop97ic` no bound -> 3861 in two of three, `nvs02` 171 -> 103 nodes, the rest
+  within the spread. Graduated.
+
+An FBBT pass before the lift was tried for `lop97icx` first: no column changes, LP unchanged. Not kept.
+
+**W4, master stall: kill criterion met.** `squfl025-040`, search 37.8 s for 84 nodes: node LPs 10.4 s,
+Gomory rows and their LPs 7.9 s, strong branching 5.7 s, about 246 pivots per LP. `netmod_dol2`: root cuts
+10.2 s, Gomory 10.8 s, strong branching 9.0 s, dual pivots 11.2 s. The node is LP-bound, and removing aged rows was
+measured neutral and retired in section 146. One pathology was found: a strong-branch probe whose dual
+breaks down is solved again cold, and three such probes took 25 of 60 s in one run. Returning no
+answer instead was built and measured: 18 solves per arm at 60 s, 3 certified against 2, and it fired in 2 of 7 `squfl025-040` runs,
+whose spread (bound 120 to 188) is the same in both arms. Neutral and not part of
+HiGHS, so removed.
+
+**W5, dense set-up.** `_decompose_model` read each affine row by unit-vector probes over all columns.
+It now reads the row's nonzeros: `watercontamination0202` 73.9 -> 8.7 s, bit-identical on 176 in-repo models
+(3,206 affine rows). `watercontamination0202` and `0303` still do not certify at 60 s; the rest of
+their set-up is spread over many passes.
+
+**Still open at 60 s here:** the 7- to 9-unit `fo`, `no7` and `o7` rows (SCIP's lead there is the tree),
+`batchs151208m`, `batchs201210m`, `squfl025-040` (certifies in some runs), `netmod_dol1` (30 s only), `netmod_dol2`, `slay09m`, `slay10m`,
+`pedigree_ex485`, `pedigree_ex1058`, `lop97ic` and the two `watercontamination` rows.
