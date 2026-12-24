@@ -643,7 +643,7 @@ The release procedure that produces these entries is documented in
 - **Breaking for Pyomo users who read `dual` or `rc`: some signs change.** The Suffixes now
   follow Pyomo's own convention. Values flip for `<=` and `==` rows of a minimize, and for
   `>=` rows and reduced costs of a maximize. Remove any sign correction made for discopt.
-- **`pounce-solver>=0.24` (core dependency and the `pounce` extra; was `>=0.23`).**
+- **`pounce-solver>=0.24.1` (core dependency and the `pounce` extra; was `>=0.23`).**
   POUNCE 0.24.0 fixes wrong verdicts on its LP and QP routes:
   - infeasible models were reported unbounded (pounce#1410) or optimal, when presolve
     dropped a violated row;
@@ -657,8 +657,22 @@ The release procedure that produces these entries is documented in
   discopt already maps that refusal to `IndefiniteQPError`, and the QP then goes to
   the NLP route. FERAL stays at 0.27.0. The breaking changes are in Rust APIs
   (`QpOptions.kkt_col_elim`, an `FnMut` closure for `solve_with_presolve`) that
-  discopt does not use. The staged Pyodide wheel is POUNCE's own 0.24.0 build, from
-  the `v0.24.0` tag. The MIPcc27 image pins `pounce-solver==0.24.0`.
+  discopt does not use.
+
+  POUNCE 0.24.1 fixes more wrong verdicts:
+  - infeasible problems with an improving ray were reported `dual_infeasible` on the
+    active-set QP path and on warm-started convex solves (pounce#1425, pounce#1427);
+  - a solve stopped early at a loose `tol` could be reported optimal on an infeasible
+    problem (pounce#1428; nothing changes at the default `tol`);
+  - exp/power cone solves were labelled `optimal` with an inaccurate objective or point
+    (pounce#1430, pounce#1434);
+  - the direct QP driver gave up on large ill-conditioned Hessians (pounce#1429).
+
+  It also repairs `find_minima`'s flooding and deflation escapes (pounce#1421 to pounce#1423
+  and pounce#1426).
+
+  The staged Pyodide wheel is POUNCE's own 0.24.1 build, from the `v0.24.1` tag. The
+  MIPcc27 image pins `pounce-solver==0.24.1`.
 - **The Rust MILP engine runs more of HiGHS's stack by default (#2674).** Twelve
   default-OFF ports graduated on one section 5 panel (performance-plan section 193):
   `DISCOPT_HIGHS_LP_OBJ_BOUND`, `DISCOPT_MILP_SYM_IMPLIED_INT`, `DISCOPT_MILP_ORBITOPE`,
