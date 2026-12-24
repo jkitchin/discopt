@@ -1160,6 +1160,16 @@ class _SparseRow:
         nz = np.flatnonzero(v)
         return cls(nz, v[nz].copy(), v.size)
 
+    @classmethod
+    def from_terms(cls, terms: dict[int, float], n: int) -> "_SparseRow":
+        """The row ``from_dense`` builds from the scattered ``{column: value}`` terms,
+        without the ``n``-long vector (#2895)."""
+        idx = np.fromiter(terms.keys(), dtype=np.intp, count=len(terms))
+        val = np.fromiter(terms.values(), dtype=np.float64, count=len(terms))
+        order = np.argsort(idx)
+        order = order[val[order] != 0.0]
+        return cls(idx[order], val[order], n)
+
     def toarray(self) -> np.ndarray:
         out = np.zeros(self.n, dtype=np.float64)
         out[self.idx] = self.val
@@ -1643,7 +1653,7 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
     routingdelay_bigm and was redone on every separation round.
     """
     from discopt._relax.convexity import OACutConvexity, classify_oa_cut_convexity
-    from discopt._relax.gdp_reformulate import _extract_body_coeffs
+    from discopt._relax.gdp_reformulate import _extract_body_coeffs, _extract_body_terms
     from discopt._relax.tangent_rounding import exact_affine_objective, exact_affine_rows
     from discopt._tape_nlp_evaluator import make_evaluator
 
@@ -1742,10 +1752,11 @@ def _decompose_model(model: Model, *, classify_convexity: bool = True) -> _Decom
         # itself. See the companion comment in ``gdpopt_loa`` — the previous
         # ``_is_linear`` pre-gate under-reported on ``SumOverExpression`` and
         # pushed a genuinely linear row into the nonlinear set.
-        coeffs = _extract_body_coeffs(c.body, model, n_vars) if stop - start == 1 else None
-        if coeffs is not None:
-            # #2064 review: stored by its nonzeros, not at full width.
-            exact_rows[start] = (_SparseRow.from_dense(coeffs[0]), coeffs[1])
+        terms = _extract_body_terms(c.body, model, n_vars) if stop - start == 1 else None
+        if terms is not None:
+            # #2064 review: stored by its nonzeros, not at full width. #2895: nor is a
+            # full-width vector built on the way, which cost O(rows * columns).
+            exact_rows[start] = (_SparseRow.from_terms(terms[0], n_vars), terms[1])
     # #2788: the extractor reads one scalar row and declines a reduction
     # (``dm.sum(x)``) or an array-valued body, so those affine rows used to be
     # linearized at a point like nonlinear ones. Where their terms cancel, the

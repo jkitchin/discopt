@@ -2430,6 +2430,8 @@ def classify_oa_cut_convexity(
     ``DISCOPT_OA_CONVEXITY_TAYLOR``, default ON since #2062, proves). Only with the
     certificate route on.
     """
+    from discopt._relax.tangent_rounding import is_affine_expression
+
     from .certificate import (
         _oa_convexity_certificate_enabled,
         _oa_convexity_subdivision_enabled,
@@ -2465,6 +2467,10 @@ def classify_oa_cut_convexity(
         if deadline is not None and time.perf_counter() >= deadline:
             constraint_mask.append(False)
             truncated += isinstance(c, Constraint)
+        elif isinstance(c, Constraint) and is_affine_expression(c.body):
+            # #2895: proved affine by one structural walk, so convex in every sense; the
+            # curvature walk below reaches the same verdict at several times the cost.
+            constraint_mask.append(c.sense in ("<=", ">=", "=="))
         elif isinstance(c, Constraint):
             convex = classify_constraint(c, model, cache, use_certificate=use_certificate)
             if not convex and use_certificate and subdivide and c.sense in ("<=", ">="):
