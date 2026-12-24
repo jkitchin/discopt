@@ -8239,6 +8239,14 @@ fn solve_milp_node_hooked_at(
             mask.len()
         );
     }
+    // A sub-MIP's rows are the parent's, already widened.
+    let widened = (!in_sub_mip())
+        .then(|| widen_cancelling_rows(&csc_w, m, n, c, l, u, b, opts))
+        .flatten();
+    let (b, n_widened) = match &widened {
+        Some((bw, k)) => (bw.as_slice(), *k),
+        None => (b, 0),
+    };
     let prep = prepare_entry(csc_w, m, n, c, l, u, b, opts);
     let l = prep.l.as_deref().unwrap_or(l);
     let u = prep.u.as_deref().unwrap_or(u);
@@ -8310,6 +8318,7 @@ fn solve_milp_node_hooked_at(
             if MILP_DEPTH.with(|d| d.get()) == 0 {
                 crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
                 crate::profile::incr_by(crate::profile::Ctr::MilpNoiseProbeCoefs, probe_tightened);
+                crate::profile::incr_by(crate::profile::Ctr::MilpCancellingRowsWidened, n_widened);
             }
             if unscalable {
                 // Counted for the top-level solve only (see below).
@@ -8358,6 +8367,7 @@ fn solve_milp_node_hooked_at(
     if MILP_DEPTH.with(|d| d.get()) == 0 {
         crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
         crate::profile::incr_by(crate::profile::Ctr::MilpNoiseProbeCoefs, probe_tightened);
+        crate::profile::incr_by(crate::profile::Ctr::MilpCancellingRowsWidened, n_widened);
         crate::profile::incr_by(
             crate::profile::Ctr::MilpNoiseEntriesRelaxedMasked,
             n_relaxed_masked,
@@ -10395,6 +10405,89 @@ fn noise_relax_enabled() -> bool {
         !std::env::var("DISCOPT_MILP_NOISE_RELAX")
             .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "no" | "off"))
     })
+}
+
+/// Ulps of its right-hand side a row is uncertain by, for [`widen_cancelling_rows`]:
+/// a side such as `b_i + M` carries half an ulp from its own sum, and the caller's
+/// arithmetic before it a few more.
+const ROW_DATA_ULPS: f64 = 4.0;
+
+/// Relax each one-sided row whose right-hand side loses its digits once the integer
+/// columns are fixed, by the rounding that side already carries. Returns the new
+/// right-hand side and the number of rows changed, `None` when there are none.
+///
+/// **Why.** A big-M row `h <= w x + b0 + M (1 - z)` is stored with the side
+/// `fl(b0 + M)`, off by up to half an ulp of `M`. At `z = 1` the `M` cancels and that
+/// error is all that separates `h <= w x + b0` from its partner `h >= w x + b0`: read
+/// exactly, the pair can be empty. Every rule here and in presolve is exact, so the gap
+/// is not a tolerance to them, and dividing it by a small weight makes it a real cut.
+/// Measured on a five-neuron ReLU net with weights near 9e-9: at `M = 1e4` presolve kept
+/// `x <= 0.99988` (the optimum is at 1) and the bound certified was 2.6e-5 short of the
+/// optimum; at `M = 1e8` it was 13% short.
+///
+/// **Which rows.** One-sided, with integer columns whose terms can reach half the
+/// side's size, and only when the widening moves some continuous column of the row by
+/// more than 1e-9. Below that it is under every tolerance used here, so an ordinary row
+/// keeps its exact side.
+///
+/// **Soundness.** The rows only get looser, so every feasible point stays and the bound
+/// stays valid. An accepted point may miss the caller's row by the widening, `9e-16 |b|`,
+/// far inside the `1e-6 (1 + |b|)` that acceptance allows.
+#[allow(clippy::too_many_arguments)]
+fn widen_cancelling_rows(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &MilpOptions,
+) -> Option<(Vec<f64>, u64)> {
+    let ns = opts.n_struct.min(n);
+    let mut is_int = vec![false; n];
+    for &j in &opts.integer_cols {
+        if j < ns {
+            is_int[j] = true;
+        }
+    }
+    let (col_ptr, row_idx, vals) = csc.raw();
+    let mut int_reach = vec![0.0f64; m];
+    let mut min_cont = vec![f64::INFINITY; m];
+    for j in 0..ns {
+        let reach = l[j].abs().max(u[j].abs());
+        for idx in col_ptr[j]..col_ptr[j + 1] {
+            let (i, a) = (row_idx[idx], vals[idx].abs());
+            if a == 0.0 {
+                continue;
+            }
+            if is_int[j] {
+                int_reach[i] += if reach >= INF { INF } else { a * reach };
+            } else if l[j] < u[j] {
+                min_cont[i] = min_cont[i].min(a);
+            }
+        }
+    }
+    let slack = row_slacks(csc, m, n, ns, c, &is_int);
+    let mut out = b.to_vec();
+    let mut changed = 0u64;
+    for i in 0..m {
+        let Some((k, s)) = slack[i] else { continue };
+        let (lo_closed, hi_closed) = (l[k] > -INF, u[k] < INF);
+        let w = ROW_DATA_ULPS * f64::EPSILON * b[i].abs();
+        if lo_closed == hi_closed
+            || !min_cont[i].is_finite()
+            || int_reach[i] < 0.5 * b[i].abs()
+            || w <= 1e-9 * min_cont[i]
+        {
+            continue;
+        }
+        // `r x = b - s z_k`: an upper limit when `s` and the closed end agree in sense.
+        let upper = (s > 0.0) == lo_closed;
+        out[i] = if upper { b[i] + w } else { b[i] - w };
+        changed += 1;
+    }
+    (changed > 0).then_some((out, changed))
 }
 
 /// Each row's slack `(column, coefficient)`: a non-structural, continuous, zero-cost
@@ -30439,6 +30532,135 @@ mod tiny_entry_tests {
             (r.searched, r.nodes) = (searched, nodes);
             assert_eq!(r.infeasible_provenance(), Some(how));
         }
+    }
+
+    /// `max v h` over `h_i = max(0, w_i x + b_i)`, `x` in `[-1, 1]^2`, as loose big-M rows
+    /// `h_i >= w_i x + b_i`, `h_i <= w_i x + b_i + M (1 - z_i)`, `h_i <= M z_i`. `b_i + M`
+    /// is rounded, so at `z_i = 1` the first two rows miss each other by up to an ulp of `M`.
+    /// Columns: x (2), h, z, then one slack per row.
+    #[allow(clippy::type_complexity)]
+    fn loose_relu(
+        w: &[[f64; 2]],
+        b0: &[f64],
+        v: &[f64],
+        big: f64,
+    ) -> (
+        Vec<f64>,
+        usize,
+        usize,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+    ) {
+        let k = w.len();
+        let (ns, m) = (2 + 2 * k, 3 * k);
+        let n = ns + m;
+        let mut a = vec![0.0; m * n];
+        let mut b = vec![0.0; m];
+        for i in 0..k {
+            let (h, z) = (2 + i, 2 + k + i);
+            let r = 3 * i;
+            for d in 0..2 {
+                a[r * n + d] = w[i][d];
+                a[(r + 1) * n + d] = -w[i][d];
+            }
+            a[r * n + h] = -1.0;
+            b[r] = -b0[i];
+            a[(r + 1) * n + h] = 1.0;
+            a[(r + 1) * n + z] = big;
+            b[r + 1] = b0[i] + big;
+            a[(r + 2) * n + h] = 1.0;
+            a[(r + 2) * n + z] = -big;
+            for q in 0..3 {
+                a[(r + q) * n + ns + r + q] = 1.0;
+            }
+        }
+        let mut c = vec![0.0; n];
+        let mut l = vec![0.0; n];
+        let mut u = vec![INF; n];
+        (l[0], l[1], u[0], u[1]) = (-1.0, -1.0, 1.0, 1.0);
+        for i in 0..k {
+            c[2 + i] = -v[i];
+            u[2 + i] = big;
+            u[2 + k + i] = 1.0;
+        }
+        (a, m, n, c, l, u, b)
+    }
+
+    const NET_6: ([[f64; 2]; 5], [f64; 5], [f64; 5], f64) = (
+        [
+            [8.998242709328118e-9, 1.776491303816993],
+            [-2.5532918384570134, -0.13796506137840808],
+            [8.661624558321762e-9, 1.1553241199160222e-8],
+            [0.6537883844162056, 1.4971178525878377],
+            [0.289957591366348, 4.710247119743101e-9],
+        ],
+        [
+            -0.24489441890727212,
+            0.02439091688821033,
+            0.08442925095244257,
+            -0.4796964977614462,
+            -0.5192172568729152,
+        ],
+        [
+            0.3550784031579345,
+            -0.8621880728268713,
+            1.2083570546510172,
+            0.39454619699169213,
+            0.30718460927779667,
+        ],
+        1.3052271317981972,
+    );
+
+    #[test]
+    fn loose_relu_bounds_are_valid() {
+        let (w, b0, v, opt) = NET_6;
+        for big in [1e4, 1e5, 1e6, 1e7, 1e8] {
+            let (a, m, n, c, l, u, b) = loose_relu(&w, &b0, &v, big);
+            let csc = SparseCols::from_dense(&a, m, n);
+            let o = opts(12, (7..12).collect());
+            let (_, k) = widen_cancelling_rows(&csc, m, n, &c, &l, &u, &b, &o).unwrap();
+            // One row per neuron, only those with a tiny weight while `M` is small.
+            assert_eq!(k, if big < 1e6 { 3 } else { 5 }, "M {big:e}");
+            let r = solve_milp_hooked(csc, m, n, &c, &l, &u, &b, 0.0, &o, None);
+            // Minimized: a valid bound is at most `-opt`.
+            assert!(
+                r.bound <= -opt + 1e-9,
+                "M {big:e}: bound {} cuts the optimum {}",
+                r.bound,
+                -opt
+            );
+            assert!(
+                (r.obj + opt).abs() <= 1e-6 + 1e-14 * big,
+                "M {big:e}: {} vs {}",
+                r.obj,
+                -opt
+            );
+        }
+    }
+
+    #[test]
+    fn only_cancelling_rows_are_widened() {
+        // Columns: x, y (continuous), z (binary), s. One row, `a . (x, y, z) + s = b`.
+        let widened = |a: [f64; 3], b: f64, sl: f64, su: f64| {
+            let csc = SparseCols::from_dense(&[a[0], a[1], a[2], 1.0], 1, 4);
+            let (l, u) = ([0.0, 0.0, 0.0, sl], [1.0, 1.0, 1.0, su]);
+            widen_cancelling_rows(&csc, 1, 4, &[0.0; 4], &l, &u, &[b], &opts(3, vec![2]))
+                .map(|(b, _)| b[0])
+        };
+        // A big-M side next to a small weight: outward, by a few ulps, in either sense.
+        let up = widened([1.0, 1e-8, 1e6], 1e6 + 0.3, 0.0, INF).unwrap();
+        assert!(up > 1e6 + 0.3 && up < 1e6 + 0.3 + 1e-8);
+        let down = widened([1.0, 1e-8, -1e6], -1e6 + 0.3, -INF, 0.0).unwrap();
+        assert!(down < -1e6 + 0.3 && down > -1e6 + 0.3 - 1e-8);
+        // Ordinary weights: the rounding is far below 1e-9 of any column.
+        assert_eq!(widened([1.0, 0.5, 1e4], 1e4 + 0.3, 0.0, INF), None);
+        // Nothing cancels: the side is not the binary's.
+        assert_eq!(widened([1.0, 1e-8, 1.0], 1e6, 0.0, INF), None);
+        // An equation and a range keep their sides.
+        assert_eq!(widened([1.0, 1e-8, 1e6], 1e6, 0.0, 0.0), None);
+        assert_eq!(widened([1.0, 1e-8, 1e6], 1e6, 0.0, 5.0), None);
     }
 
     #[test]

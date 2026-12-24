@@ -1408,6 +1408,8 @@ counters!(
     // #2897 (`DISCOPT_MILP_NOISE_PROBE`): binary coefficients tightened over the probed
     // box, in solves the tiny-entry gate would otherwise have decertified.
     MilpNoiseProbeCoefs,
+    // Big-M rows whose side was relaxed by its own rounding (`widen_cancelling_rows`).
+    MilpCancellingRowsWidened,
     // #2223: the subset of those relaxed only because the caller marked the row
     // relaxable (`MilpOptions::relaxable_rows`): their row total exceeded the
     // unmasked absolute cap.

@@ -88,3 +88,42 @@ def test_withdrawn_big_m_nets_agree_with_the_tight_model(monkeypatch, big_m, see
     assert r.objective == pytest.approx(ref.objective, abs=1e-4)
     # Maximize: neither bound may be below the other model's point.
     assert r.bound >= ref.objective - tol and ref.bound >= r.objective - tol
+
+
+#: A five-neuron net with weights near 9e-9, and its optimum on the tight-M model.
+NET_W = [
+    [8.998242709328118e-09, 1.776491303816993],
+    [-2.5532918384570134, -0.13796506137840808],
+    [8.661624558321762e-09, 1.1553241199160222e-08],
+    [0.6537883844162056, 1.4971178525878377],
+    [0.289957591366348, 4.710247119743101e-09],
+]
+NET_B = [-0.24489441890727212, 0.02439091688821033, 0.08442925095244257]
+NET_B += [-0.4796964977614462, -0.5192172568729152]
+NET_V = [0.3550784031579345, -0.8621880728268713, 1.2083570546510172]
+NET_V += [0.39454619699169213, 0.30718460927779667]
+NET_OPT = 1.3052271317981972
+
+
+@pytest.mark.parametrize("big_m", [1e4, 1e6, 1e8])
+def test_a_loose_big_m_bound_does_not_cut_the_optimum(big_m):
+    """The stored side ``b + M`` is rounded; read exactly at ``z = 1`` and divided by a
+    9e-9 weight, that rounding cut the optimum. The bound was 1.30520 (certified) at
+    M = 1e4 and 1.133 at M = 1e8."""
+    m = dm.Model("loose")
+    x = m.continuous("x", shape=(2,), lb=-1, ub=1)
+    h = m.continuous("h", shape=(5,), lb=0, ub=big_m)
+    z = m.binary("z", shape=(5,))
+    for i in range(5):
+        pre = NET_W[i][0] * x[0] + NET_W[i][1] * x[1] + NET_B[i]
+        m.subject_to(h[i] >= pre)
+        m.subject_to(h[i] <= pre + big_m * (1 - z[i]))
+        m.subject_to(h[i] <= big_m * z[i])
+    m.maximize(dm.sum(NET_V[i] * h[i] for i in range(5)))
+    r = m.solve(time_limit=60)
+    assert r.algorithm_route.startswith("native-milp")
+    assert r.bound >= NET_OPT - 1e-9, (r.status, r.bound)
+    if big_m == 1e4:
+        assert r.status == "optimal"
+        # Certified to the default 1e-4 relative gap, not to the last digit.
+        assert r.objective == pytest.approx(NET_OPT, rel=1e-4)

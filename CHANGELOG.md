@@ -32,6 +32,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Loose big-M MILPs no longer get a wrong bound from rounding.** In `h <= w x + b + M (1 - z)`
+  the stored `b + M` is rounded, and the default Rust engine read that rounding as part of the
+  constraint. Next to a weight near 1e-8 it could cut off the optimum and still report
+  `optimal`. Such rows are now relaxed by their own rounding (4 ulps). On 2,382 ReLU-net solves
+  with a known optimum, false certificates go from 13 to 0.
 - **Big-M MILPs with some tiny coefficients are certified by default again (#2897).** The
   Rust engine finished the search, then reported `feasible` with no bound, because a weight
   near 1e-9 beside M = 100 looked able to matter over a variable range that only M made wide.

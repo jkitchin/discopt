@@ -29638,11 +29638,48 @@ identical. 13 differ at the time limit. Of the other four, `relu_M100` (the issu
 no bound to certified, and `fac2`, `nvs09` and `nvs13` differed in node count only; repeated alone,
 OFF and ON agree there node for node.
 
-**Open: wrong bounds the gate never sees.** Three one-layer models gave a wrong bound or point in
-both arms, identically, because no entry of theirs is rejected. At M = 1e4, seed 6 is certified at a
-bound of 1.3052198 against a true maximum of 1.3052271 (5.6e-6 relative, above the 1e-6 the
-engine aims for). At M = 1e8 the same net reports 1.133 as its bound, uncertified. Turning off
-presolve, coefficient tightening and both noise passes does not fix the M = 1e8 case: the search
-then certifies 1.0939. HiGHS's MIP search reports a false optimum there too (1.2521), which
-discopt's HiGHS route refutes with a verified point (#1509). The Rust route has no such check. Not
-root-caused here.
+**Wrong bounds the gate never saw.** Three one-layer models gave a wrong bound or point in both
+arms, identically, because no entry of theirs is rejected. Root-caused and fixed in §229.
+
+## 229. A big-M side's rounding was read as a constraint (2026-12-24)
+
+**Symptom.** A five-neuron ReLU net with weights near 9e-9 (seed 6 of §228's panel, true maximum
+1.3052271): at M = 1e4 the Rust engine certified 1.3052198; at M = 1e8 it reported a bound of 1.133.
+
+**Cause.** The row `h <= w x + b0 + M (1 - z)` is stored with the side `fl(b0 + M)`, off by up to
+half an ulp of M. At `z = 1` the M cancels, and that error is all that separates the row from
+`h >= w x + b0`: read exactly, the pair can be empty by about 1e-12 (M = 1e4) or 1e-8 (M = 1e8).
+Presolve and FBBT are exact, so they take the gap as real and divide it by the weight:
+1e-12 / 9e-9 cut `x <= 0.99988` where the optimum is at 1. No single rule is wrong; the data they
+were given is less exact than they assume. Turning off presolve only moves the cut into the tree.
+
+**Hypothesis test, before any engine change.** Padding the same rows by 4 ulps of M in the model: 144
+nets, false bounds 2 -> 0, certified 109 = 109. Padding by 16 ulps gave the same.
+
+**Fix.** `widen_cancelling_rows` relaxes such a side by 4 ulps of itself at the engine's entry. It
+applies to one-sided rows whose integer terms reach half the side's size, and only where the
+widening moves a continuous column by more than 1e-9. It only loosens rows, so no feasible point
+is lost and the bound stays valid. It has no opt-out: the old reading certified false optima. The
+counter is `MilpCancellingRowsWidened`.
+
+**Panel**, previous engine against this one, both through the default route. 200 nets each of one
+and two layers (seeds 60 to 259), M = 1e3 to 1e8, against the tight-M optimum from HiGHS (2,382
+comparisons; 18 had no certified reference):
+
+| | before | after |
+|---|---:|---:|
+| false certificates | 13 | 0 |
+| bounds past the optimum | 13 | 0 |
+| certificates gained / lost | | 7 / 5 |
+| nodes | 3,635 | 3,411 |
+
+The 5 lost are 4 at M = 1e8 and 1 at M = 1e4. The one traced (seed 29 of §228's panel, M = 1e8)
+keeps a valid but looser bound: its reduced solve now ends at a point 0.1 off a row, which the
+driver repairs and reports uncertified. The in-repo corpus (128 `.nl` and `.mps` models, 4 s) shows no
+soundness change; the instances that differed in certification agree when repeated alone.
+`relu_M100.mps` takes 117 nodes instead of 22 for the same certified optimum.
+
+**Open: points past the optimum at large M.** 6 of these solves, before and after, return an
+uncertified point better than the true optimum. The one traced misses a row by 0.1 at M = 1e8: the
+incumbent check allows `1e-6 (1 + |b|)`, which is 100 there. The bound is valid and the status is
+`feasible`, but the point is not feasible at the absolute 1e-6.
