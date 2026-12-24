@@ -29750,8 +29750,10 @@ the 6 feasible instances still open got a point.
 *What is still missing there.* SCIP solves all 20 in 5 to 49 s. On `freezing27`, which is infeasible, its presolve leaves 72 of the 250
 integer columns, against 238 free after our propagation, and 584 active columns (1046 by dual fixing); an OBBT LP then takes
 2 ms, 23 OBBT calls and a restart prove infeasibility in 2 nodes. Four of our OBBT rounds (40 s) shrink
-the box steadily but leave 220 integers free. The missing piece is model-level dual fixing, probing and aggregation
-before the dive, not a faster dive.
+the box steadily but leave 220 integers free. Whether presolve is the missing piece is
+not shown. An earlier version of this paragraph said that it was, and overlooked section 148.1: on SCIP's presolved model of
+`mild10_95` and `warm15_95`, discopt at that time found no point in 30 s. The engine has changed since, so that
+experiment has to be repeated on the 8 open instances before any presolve is built.
 
 **Panels.** `scip_parity_panel.py run`, 20 s, 4 pinned workers, ON/OFF interleaved, all switches of this subsection at
 once except the last, over 495 models (the corpus of the first round plus 270 mostly convex MINLPLib
