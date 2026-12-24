@@ -2318,6 +2318,7 @@ def _classify_model_inner(
 ) -> tuple[bool, list[bool]]:
     import time as _time
 
+    started_late = deadline is not None and _time.perf_counter() > deadline
     cache: dict = {}
     # The region a verdict rests on is recorded afresh by each model-level
     # classification (termwise.record_proof_use, PR #2390 review).
@@ -2344,13 +2345,15 @@ def _classify_model_inner(
     if (
         obj_convex
         and use_certificate
+        and not started_late
         and all(isinstance(c, Constraint) for c in model._constraints)
     ):
         from discopt._relax.problem_classifier import ProblemClass, classify_problem
 
         # #2893: every row of a QP/MIQP is affine, so nothing below can change the
         # verdict. Walking them anyway could reach the deadline and throw away an
-        # objective already proved (watercontamination0202r, under load, at row 0).
+        # objective already proved (watercontamination0202r, under load, at row 0). A walk
+        # that began with no time left is still "unknown", as for every other model.
         if classify_problem(model) in (ProblemClass.QP, ProblemClass.MIQP):
             return True, [True] * n_rows
 

@@ -215,6 +215,7 @@ def solve_convex_by_tangents(
     closed: Callable[[float, float], bool],
     deadline: float,
     in_region: Callable[[np.ndarray], bool] = lambda _x: True,
+    cutoff: float = float(np.inf),
 ) -> Optional[CuttingPlaneResult]:
     """Minimize over ``lb <= x <= ub, cl <= c(x) <= cu``, or ``None``.
 
@@ -222,8 +223,9 @@ def solve_convex_by_tangents(
     :func:`time.perf_counter` instant. ``in_region`` is false where the convexity proof
     does not reach; no tangent is taken there. ``None`` unless the gap closes.
 
-    The box may leave out feasible points no better than a feasible one in ``starts``:
-    the bound returned is never above the best point's objective.
+    The box may leave out points with an objective above ``cutoff``: the bound returned is
+    never above ``cutoff``, so it holds for them too, whether or not a feasible point has
+    that value (#2893).
     """
     n, m = int(evaluator.n_variables), int(evaluator.n_constraints)
     lo, hi = np.asarray(lb, dtype=np.float64), np.asarray(ub, dtype=np.float64)
@@ -363,8 +365,9 @@ def solve_convex_by_tangents(
         if best_x is not None:
             if bound > best_f + 10.0 * _FEAS_TOL * (1.0 + abs(best_f)):
                 return None  # a bound above a feasible point: the convexity premise failed
-            if closed(best_f, min(bound, best_f)):
-                return CuttingPlaneResult(best_x, best_f, min(bound, best_f), it)
+            proved = min(bound, best_f, cutoff)
+            if closed(best_f, proved):
+                return CuttingPlaneResult(best_x, best_f, proved, it)
         if not moved:
             return None
     return None

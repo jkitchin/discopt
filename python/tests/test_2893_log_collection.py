@@ -67,6 +67,23 @@ def test_recurring_mixture_becomes_one_univariate_atom():
     assert new.count("entropy") == 3 and "log(" not in new
 
 
+def test_arguments_that_differ_in_the_last_digit_are_not_merged():
+    m, x, y = _pair()
+    a, b = x + y, x + (1.0 + 4e-16) * y
+    new = str(collect_log_terms(x * dm.log(x / a) + y * dm.log(y / b), m))
+    assert new.count("log(") + new.count("entropy(") >= 4
+
+
+def test_dust_of_decimal_data_is_dropped_within_its_budget():
+    m, x, y = _pair()
+    # 0.1 + 0.2 - 0.3 leaves 5.6e-17 on y; the multiplier of log(x + y) is x and that.
+    e = x * dm.log(x / (x + y)) + (0.1 * y + 0.2 * y - 0.3 * y) * dm.log(x + y)
+    assert "log(" not in str(collect_log_terms(e - y * dm.log(x + y), m)).replace("entropy", "")
+    # A real 1e-9 stays.
+    kept = str(collect_log_terms(e - y * dm.log(x + y) + 1e-9 * dm.log(x + y), m))
+    assert "log(" in kept.replace("entropy", "")
+
+
 def test_a_log_that_may_reach_zero_is_not_split():
     """``log(x/y)`` is defined where both are negative; ``log(x)`` is not."""
     m = dm.Model()

@@ -29926,7 +29926,8 @@ discopt proves 9 of the 501 continuous nonlinear models convex, 4 of them with a
 at 30 s -> 4 of 4, in 8 to 18 s (before: 21 and 28 s for the two). Of the other five, `arki0019`, `arki0020`, `chance` and `chem` stay certified.
 The bound on `emfl050_5_5`, 18.91363, is above MINLPLib's best value 18.91165. That value belongs to a point that meets
 the squared cones only to a tolerance: Clarabel's optimum of the cone program is 18.913632957. The same holds for the
-other three.
+other three. `DISCOPT_CONVEX_NORM_SLICES=0` restores the earlier order and the declared box. The box is cut with the value of a point
+that may miss a row by 1e-8, so the bound returned is also capped at that value.
 
 **W6, quotients with a constant numerator (`DISCOPT_RECIPROCAL_ATOMS`, `DISCOPT_KERNEL_UNI_REVERSE`).** Added after the
 issue's five items. The `ann_*_exp` networks write `tanh` as `1 - 2/(exp(2x) + 1)`. SCIP closes `ann_compressor_exp` in 133 nodes, and
@@ -29965,7 +29966,9 @@ per second read as slow nodes. It is neither. The native kernel ran 14,935 nodes
 point tight whose lifted objective was -2.92 where the model's is above -0.70. Presolve writes `x*log(x/(a*x + y))` as a `centropy`
 node, and the kernel, built without the convex lift, gives that column an interval and no defining term, so its bound cannot
 converge; the solve then restarted in the Python tree. Splitting each quotient and adding up the multipliers of every log
-argument leaves a few univariate `t*log(t)` atoms and one-column products. The value is the same (1.5e-15 over 50 points).
+argument leaves a few univariate `t*log(t)` atoms and one-column products. The value is the same (1.5e-15 over 50 points). The
+coefficients are exact rationals, so only equal arguments merge. What decimal data leaves behind (`cesam2cent`: 157 products of
+size 5e-19) is dropped while its proved size over the box adds up to at most 1e-12; kept, it took that model's bound from 0.48 to -18.9.
 
 | 30 s | before | after | SCIP |
 |---|---|---|---|

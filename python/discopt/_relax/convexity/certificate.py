@@ -272,7 +272,8 @@ def _linear_row_box(a_eq, b_eq, x_l, x_u) -> Optional[tuple[np.ndarray, np.ndarr
     the continuous relaxation. A side found this way is moved out by half the
     resulting width, so a point meeting the rows only to a solver's tolerance is
     still inside; the declared sides are kept as they are. ``None`` when the rows
-    contradict the bounds.
+    contradict the bounds. That is what the charge needs of its callers: they linearize
+    only at points of an NLP or LP over all of the model's linear rows.
     """
     import scipy.sparse as sp
 
@@ -593,6 +594,9 @@ def certify_quadratic_objective_convex(model: Model, *, deadline: Optional[float
     if charge is None or charge > limit:
         if not _charge_can_be_small(hessian):
             return False
+        # The floor uses the early point's value, and that point is found under a clock:
+        # on a borderline model the verdict can differ between runs, under
+        # ``deterministic=True`` too. The charge taken off the bound does not.
         limit = scope.limit(_positive_objective_floor(hessian, qd))
     if charge is None or charge > limit:
         # #2893: the declared box is open or too wide; try the one the rows imply.

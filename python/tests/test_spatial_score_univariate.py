@@ -131,3 +131,10 @@ def test_reduced_ann_fermentation_certifies_only_with_univariate_terms(
     assert bool(r.gap_certified) is certifies, (r.status, r.bound, r.node_count)
     if certifies:
         assert r.solver_stats["tree/py_spatial_score_univariate_terms"] == 2.0
+
+
+def test_default_arm_certifies_with_x6_eliminated():
+    """The arm that ships: ``tanh`` atoms, no exp term to score."""
+    r = _ann_fermentation(drop_x6=True).solve(time_limit=200, max_nodes=200, deterministic=True)
+    assert r.objective == pytest.approx(-99.9366, abs=1e-3)
+    assert r.gap_certified and r.bound >= r.objective - 1e-2 * abs(r.objective)

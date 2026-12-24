@@ -26662,7 +26662,8 @@ def solve_model(
             finally:
                 _ROLE1_DEADLINE.reset(_token)
 
-        if _model_contains_norm(model):
+        _has_norm = _model_contains_norm(model)
+        if _has_norm and _convex_norm_slices_enabled():
             # #2893: at a kink of a norm the NLP can iterate to the end of its budget. It
             # gets a slice, then the tangent planes do, and only a model neither closed
             # goes back to the NLP with all the time left. Both slices saturate (#1153).
@@ -26705,6 +26706,12 @@ def solve_model(
         )
         if polished is not None:
             return polished
+        if _has_norm and not _convex_norm_slices_enabled():
+            by_tangents = _convex_tangent_resolve(
+                model, result, time_limit, t_start, gap_tolerance, abs_gap_tolerance
+            )
+            if by_tangents is not None:
+                return by_tangents
         # The convex NLP may fail to certify for two reasons handled here.
         from discopt._relax.factorable_reform import has_clearable_denominator
 
@@ -37801,6 +37808,15 @@ _CONVEX_NORM_NLP_SLICE = 0.25
 _CONVEX_NORM_TANGENT_SLICE = 0.5
 
 
+def _convex_norm_slices_enabled() -> bool:
+    """``DISCOPT_CONVEX_NORM_SLICES`` (default ON, ``=0`` opts out; #2893): a convex model
+    with a norm gives the NLP and the tangent planes a slice each, and the tangent planes
+    work in the box of the points no worse than a known one. ``=0`` is the order before:
+    the NLP with the whole budget, then the tangent planes in the declared box. The bound
+    is proved the same way in both. Measurement: performance-plan.md section 231, W5."""
+    return _env_flag("DISCOPT_CONVEX_NORM_SLICES", default=True)
+
+
 def _convex_tangent_resolve(
     model: Model,
     result: SolveResult,
@@ -37819,6 +37835,10 @@ def _convex_tangent_resolve(
     the one of the points no worse than it (#2893). That closes most open columns of a
     distance model such as ``emfl050_3_3``, and loses nothing: a point outside it is
     worse than the incumbent, and the bound published is never above the incumbent.
+
+    The slices of :data:`_CONVEX_NORM_NLP_SLICE` are wall-clock limits, under
+    ``deterministic=True`` too: which of the two solves closes a model can then depend on
+    the machine's speed, but each proves its own bound.
     """
     from discopt._early_primal import current_seed
     from discopt.modeling.core import ObjectiveSense
@@ -37849,10 +37869,15 @@ def _convex_tangent_resolve(
         and tuple(v.name for v in model._variables) == seed.names
     ):
         starts.insert(0, np.asarray(seed.x, dtype=np.float64))
-    cutoff = feasible_value(evaluator, starts, lb, ub, cl, cu)
+    # The point may miss a row by ``_FEAS_TOL``, so its value may be below the optimum.
+    # The solve therefore never returns a bound above it.
+    cutoff = None
+    if _convex_norm_slices_enabled():
+        cutoff = feasible_value(evaluator, starts, lb, ub, cl, cu)
+    incumbent = cutoff
     if cutoff is not None and objective_spec.sense == ObjectiveSense.MAXIMIZE:
-        cutoff = -cutoff
-    implied = _fbbt_implied_box(model, n, incumbent=cutoff)
+        incumbent = -cutoff
+    implied = _fbbt_implied_box(model, n, incumbent=incumbent)
     if implied is not None:
         lb, ub = np.maximum(lb, implied[0]), np.minimum(ub, implied[1])
         if np.any(lb > ub):
@@ -37868,6 +37893,7 @@ def _convex_tangent_resolve(
         lambda obj, bound: _gap_values_converged(obj, bound, gap_tolerance, abs_tol),
         t_start + time_limit,
         in_region=(lambda _p: True) if region is None else region.contains,
+        cutoff=math.inf if cutoff is None else cutoff,
     )
     if out is None:
         return None

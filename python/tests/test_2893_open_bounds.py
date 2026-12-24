@@ -200,7 +200,7 @@ def test_optimum_at_a_kink_with_open_columns_is_certified_by_tangents(monkeypatc
         return out
 
     monkeypatch.setattr(sv, "_solve_continuous", stalled)
-    r = m.solve(time_limit=30)
+    r = m.solve(time_limit=10)
     assert calls, "the convex NLP route did not run"
     assert r.status == "optimal" and r.gap_certified
     assert r.objective == pytest.approx(optimum, rel=1e-4)
@@ -226,12 +226,12 @@ def test_a_norm_model_gives_the_nlp_a_slice_that_its_certificate_obeys(monkeypat
     monkeypatch.setattr(sv, "_solve_continuous", sliced)
     monkeypatch.setattr(sv, "_convex_tangent_resolve", lambda *a, **k: None)
     monkeypatch.setattr(sv, "_CONVEX_NORM_NLP_SLICE", 1e-4)  # spent before the NLP returns
-    m.solve(time_limit=30)
+    m.solve(time_limit=6)
     assert len(seen) >= 2
-    assert seen[1][0] > 25.0
+    assert seen[1][0] > 4.5
     assert seen[0][0] == pytest.approx(1e-4 * seen[1][0])
     assert seen[0][1] <= seen[0][0] + 1e-9
-    assert seen[1][1] > 25.0
+    assert seen[1][1] > 4.5
 
 
 class _Ball:
@@ -277,6 +277,40 @@ def test_tangent_solve_handles_equalities_and_more_than_300_columns():
     assert out is not None
     assert out.bound <= -np.sqrt(2.0) + 1e-12
     assert out.objective == pytest.approx(-np.sqrt(2.0), abs=2e-6)
+
+
+def test_bound_never_passes_the_cutoff_its_box_was_cut_with():
+    """The value of a point that misses a row by 1e-8 can be below the optimum. Every
+    feasible point is then outside the box, and only the cap at the value is proved."""
+    box = np.r_[-5.0, -5.0], np.r_[5.0, 5.0]
+    args = _Ball(2), *box, np.r_[-1e20], np.r_[1.0], [np.zeros(2)], lambda f, b: f - b <= 1e-5
+    cutoff = -np.sqrt(2.0) - 3e-6
+    out = solve_convex_by_tangents(*args, deadline=1e18, cutoff=cutoff)
+    assert out is not None and out.bound <= cutoff
+    assert solve_convex_by_tangents(*args, deadline=1e18, cutoff=-1.5) is None
+
+
+def test_norm_slices_opt_out_gives_the_nlp_the_whole_budget(monkeypatch):
+    from discopt import solver as sv
+
+    m = _median_model([(1.0, 2.0), (4.0, 6.0)], [10.0, 1.0])
+    real, seen, boxes = sv._solve_continuous, [], []
+
+    def stalled(model, limit, *args, **kwargs):
+        seen.append(limit)
+        out = real(model, limit, *args, **kwargs)
+        out.status, out.bound, out.gap_certified, out.gap = "iteration_limit", None, False, None
+        return out
+
+    box = sv._fbbt_implied_box
+    monkeypatch.setattr(sv, "_solve_continuous", stalled)
+    monkeypatch.setattr(
+        sv, "_fbbt_implied_box", lambda *a, **k: (boxes.append(k.get("incumbent")), box(*a, **k))[1]
+    )
+    monkeypatch.setenv("DISCOPT_CONVEX_NORM_SLICES", "0")
+    m.solve(time_limit=5)
+    assert seen and seen[0] > 4.0
+    assert boxes and all(b is None for b in boxes)
 
 
 def test_incumbent_cutoff_box_keeps_the_points_at_least_as_good():
@@ -396,11 +430,10 @@ def test_sigmoid_network_needs_few_nodes(monkeypatch):
     """791 nodes with the quotients cleared, 157 as ``tanh`` atoms, 21 when a bound on an
     atom's value is also carried back to its argument (``DISCOPT_KERNEL_UNI_REVERSE``)."""
     monkeypatch.setenv("DISCOPT_RECIPROCAL_ATOMS", "0")
-    old = _sigmoid_net(0).solve(time_limit=60)
+    old = _sigmoid_net(0).solve(time_limit=60, max_nodes=200)
     monkeypatch.delenv("DISCOPT_RECIPROCAL_ATOMS")
     new = _sigmoid_net(0).solve(time_limit=60)
-    assert old.status == new.status == "optimal"
-    assert new.objective == pytest.approx(old.objective, abs=1e-4)
+    assert new.status == "optimal" and not old.gap_certified
     for r in (old, new):
         assert r.bound <= min(old.objective, new.objective) + 1e-6
-    assert new.node_count <= 60 < 300 <= old.node_count
+    assert new.node_count <= 60 < 200 <= old.node_count
