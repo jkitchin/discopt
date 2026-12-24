@@ -4977,17 +4977,26 @@ def _try_native_kernel_clamped(
     # means "no screen"; acceptance below is exact either way.
     if outer_deadline is not None and time.perf_counter() >= outer_deadline:
         return None
+    # #2896: the screen and slab LPs share the run's budget fraction. Under the solve
+    # deadline alone, pinene50's screen LP ran for all 25 s that were left and the
+    # Python tree never started. A share of the wall clock, like ``run_limit`` below:
+    # under ``deterministic=True`` with a finite ``time_limit`` whether the cover is
+    # tried still depends on machine speed (never whether a result is valid).
+    lp_deadline = outer_deadline
+    if math.isfinite(float(time_limit)):
+        now = time.perf_counter()
+        left = max(0.0, float(time_limit) - (now - t_start))
+        phase_end = now + _KERNEL_CLAMP_BUDGET_FRAC * left
+        lp_deadline = phase_end if lp_deadline is None else min(lp_deadline, phase_end)
     root = relaxation_floor(
         model,
         lb_c,
         ub_c,
-        time_limit=None
-        if outer_deadline is None
-        else max(0.0, outer_deadline - time.perf_counter()),
+        time_limit=None if lp_deadline is None else max(0.0, lp_deadline - time.perf_counter()),
     )
     screen = None if root is None else root + 1e-6 * max(1.0, abs(root))
     floor = slab_floor(
-        model, lb0, ub0, screen=screen, deadline=outer_deadline, stats=KERNEL_CLAMP_SLAB_STATS
+        model, lb0, ub0, screen=screen, deadline=lp_deadline, stats=KERNEL_CLAMP_SLAB_STATS
     )
     if floor is None:
         return None
@@ -5410,7 +5419,8 @@ def _try_native_spatial_kernel(
     )
     _native_around_s += time.perf_counter() - _t_phase
     if spec is None:
-        logger.debug("native spatial kernel declined: %s", "; ".join(_decline_reasons))
+        # INFO (#2896 W2): the route census reads why a model is on the Python tree.
+        logger.info("native spatial kernel declined: %s", "; ".join(_decline_reasons))
 
         # Both open-box routes below rerun the kernel on a finite box, so the rerun
         # cannot recurse further.
@@ -5915,6 +5925,9 @@ def _try_native_spatial_kernel(
     _uni_rounds = _kernel_uni_tangent_cut_rounds()
     if _uni_rounds is not None:
         solve_kwargs["uni_cut_rounds_root"], solve_kwargs["uni_cut_rounds_node"] = _uni_rounds
+    _minor_rounds = _kernel_minor_cut_rounds()
+    if _minor_rounds:
+        solve_kwargs["minor_cut_rounds_root"] = _minor_rounds
     # #1962: the integral-point probe (default ON; ``=0`` opts out; see the helper).
     if _kernel_int_probe_enabled():
         solve_kwargs["int_fix_probe"] = True
@@ -6529,6 +6542,7 @@ def _try_native_spatial_kernel(
     _native_stats["tree/cut_rounds"] = float(int(res.get("n_cut_rounds") or 0))
     _native_stats["tree/uni_cut_rounds"] = float(int(res.get("n_uni_cut_rounds") or 0))
     _native_stats["tree/uni_cuts_added"] = float(int(res.get("n_uni_cuts_added") or 0))
+    _native_stats["tree/minor_cuts_kept"] = float(int(res.get("n_minor_cuts_kept") or 0))
     _native_stats["tree/uni_rounds_undone"] = float(int(res.get("n_uni_rounds_undone") or 0))
     _native_stats["tree/uni_below_root"] = float(bool(res.get("uni_below_root")))
     _native_stats["tree/cuts_added"] = float(int(res.get("n_cuts_added") or 0))
@@ -16998,6 +17012,26 @@ def _kernel_uni_tangent_cut_rounds() -> Optional[tuple[int, int]]:
     root = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_ROOT", "30") or 0))
     node = max(0, int(os.environ.get("DISCOPT_KERNEL_UNI_CUT_ROUNDS_NODE", "3") or 0))
     return root, node
+
+
+def _kernel_minor_cut_rounds() -> int:
+    """``DISCOPT_KERNEL_MINOR_CUTS`` -- root rounds of principal-minor cuts in the native
+    spatial kernel (#2896; ``SpatialTreeConfig::minor_cut_rounds_root``,
+    ``crates/discopt-core/src/bnb/minor_cuts.rs``). ``0`` when off.
+
+    For a product ``w = x_i x_j`` whose factors both have a lifted square, ``[[1, x_i,
+    x_j], [x_i, s_i, w], [x_j, w, s_j]]`` is positive semidefinite at every feasible
+    point, so ``v' M v >= 0`` holds for every ``v``. The rows read no bound, their
+    coefficients are exact, and they are valid at every node. A model with no such
+    product, or where the cuts never raise the root LP, is searched as before.
+
+    **Graduated (#2896)**, default ON; ``=0`` opts out. Panel in ``performance-plan.md``
+    section 230: 150 instances at 30 s, 0 wrong, no certificate lost, and the
+    rectangular power-flow roots go from 0 to within 1% of the best known value.
+    """
+    from discopt.solver_tuning import _env_flag
+
+    return 60 if _env_flag("DISCOPT_KERNEL_MINOR_CUTS", default=True) else 0
 
 
 def _kernel_int_probe_enabled() -> bool:

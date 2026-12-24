@@ -218,13 +218,15 @@ def test_flag_on_reports_point_when_solve_has_none(monkeypatch):
     def no_point(*a, **k):
         r = real(*a, **k)
         r.x, r.objective, r.status, r.gap_certified = None, None, "time_limit", False
+        r.bound -= 1.0
         return r
 
     monkeypatch.setattr(S, "solve_model", no_point)
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "1")
     m = _small_minlp()
     r = m.solve(time_limit=60)
-    # #1440's adoption: the point is installed, the status is never upgraded.
+    # #1440's adoption: the point is installed; the bound is 1 away, so the status stays
+    # (a closed gap is certified, test_2896_adopted_point_certificate.py).
     assert r.status == "time_limit" and r.x and r.objective is not None
     assert not r.gap_certified
     assert "#2469 heuristics-first" in (r.algorithm_route or "")

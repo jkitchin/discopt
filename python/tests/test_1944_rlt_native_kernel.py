@@ -3,7 +3,7 @@
 Measured on SCIP 10 at ``limits/nodes = 1``, every RLT cut SCIP applies at the
 root of nous1/nous2 is a *linear equality x variable* row over existing products,
 and every one at tln4 is a *linear inequality x bound factor* row over existing
-products. Three default-OFF pieces put those rows in front of the native spatial
+products. Three pieces, all default-ON now, put those rows in front of the native spatial
 kernel, and each one gets a test family here:
 
 1. ``DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS``: a product of two affine forms over
@@ -435,3 +435,38 @@ def test_default_relaxation_closes_haverly_at_the_root(monkeypatch, case):
     assert out["0"].node_count > 1, out["0"].node_count
     ref = out["0"].objective
     assert abs(out["1"].objective - ref) <= 1e-6 * (1.0 + abs(ref))
+
+
+def test_lineq_rows_are_looked_up_not_tried(monkeypatch):
+    """#2896: with no new column allowed, only a variable with a lifted product with
+    every variable of the row is tried. Trying every multiplier on every row took 13 s
+    of pinene50's 30. The rows are the ones a try of every pair finds."""
+    from discopt._relax import uniform_relax as U
+
+    n = 40
+    m = dm.Model()
+    x = [m.continuous(f"x{k}", lb=0.0, ub=1.0) for k in range(n)]
+    y = m.continuous("y", lb=0.0, ub=4.0)
+    for k in range(0, n - 1, 2):
+        m.subject_to(x[k] + 2.0 * x[k + 1] == 1.0)
+    # y times both variables of rows 0 and 2; x5 y has no partner x4 y.
+    m.minimize(sum(x[k] * y for k in (0, 1, 4 + 1, 8, 9)) + x[20] * x[30])
+
+    tried = []
+    real = U._Builder.poll_abort
+    monkeypatch.setattr(
+        U._Builder, "poll_abort", lambda s, w: (tried.append(w), real(s, w)) and None
+    )
+    seen = {}
+    real_emit = U._emit_linear_equality_rlt
+
+    def spy(ctx, model):
+        before = len(ctx.nonenvelope_rows)
+        real_emit(ctx, model)
+        seen["rows"] = len(ctx.nonenvelope_rows) - before
+
+    monkeypatch.setattr(U, "_emit_linear_equality_rlt", spy)
+    U.build_uniform_relaxation(m, rlt_lineq=True)
+    assert seen["rows"] == 4  # two rows times y, each as two inequalities
+    # One deadline poll per row (20) and one per variable tried.
+    assert sum(w == "linear-equality RLT" for w in tried) == 20 + 2
