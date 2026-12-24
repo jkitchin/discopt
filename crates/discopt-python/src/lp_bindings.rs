@@ -1760,7 +1760,7 @@ thread_local! {
     /// Per-solve counters of the last MILP-driver solve on this thread
     /// (`run_milp_hooked`): `(root_cut_rows, strong_probe_lps)`.
     #[allow(clippy::type_complexity)]
-    static LAST_MILP_STATS: std::cell::Cell<Option<(usize, usize, usize, usize, &'static str, usize, usize, usize, Option<&'static str>, Option<&'static str>)>> =
+    static LAST_MILP_STATS: std::cell::Cell<Option<(usize, usize, usize, usize, &'static str, usize, usize, usize, Option<&'static str>, Option<&'static str>, Option<f64>)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -1780,6 +1780,7 @@ pub(crate) fn record_last_milp_stats(res: &discopt_core::bnb::milp_driver::MilpR
             res.lazy_early_incumbents,
             res.decert.map(|d| d.as_str()),
             res.infeasible_provenance(),
+            res.proved_root_bound(),
         )));
     });
 }
@@ -1811,6 +1812,7 @@ pub fn milp_last_solve_stats_py(
         early_inc,
         decert,
         infeasible_by,
+        root_bound,
     )) = got
     else {
         return Ok(None);
@@ -1834,6 +1836,9 @@ pub fn milp_last_solve_stats_py(
     // #2900: how an infeasible verdict was reached ("presolve", "root",
     // "tree_exhausted"), or None for any other status.
     d.set_item("infeasible_provenance", infeasible_by)?;
+    // #2903: the bound proved before the root was branched, in the driver's minimize
+    // sense, or None.
+    d.set_item("root_bound", root_bound)?;
     Ok(Some(d))
 }
 

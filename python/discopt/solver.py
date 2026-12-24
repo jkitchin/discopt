@@ -22678,6 +22678,9 @@ def solve_model(
 
     _spent_checkpoints_on = presolve_deadline_enabled()
 
+    #: The reformulation block's pass log, once it exists (``_budget_spent_result``).
+    _pass_log: list = []
+
     def _budget_spent_result(phase: str) -> Optional[SolveResult]:
         """A ``time_limit`` result when the whole budget is already GONE at the
         entry of a mandatory pre-search *phase*, else ``None``.
@@ -22706,6 +22709,10 @@ def solve_model(
         if _solver not in (None, "bb"):
             return None
         logger.info("time_limit spent before %s; returning time_limit with no search", phase)
+        # #2903: which pre-solve passes the clock cut, so the caller can see where the
+        # budget went and not only which phase it never reached.
+        _cut = [f"{p} abandoned" for g in _pass_log for p in g.abandoned]
+        _where = phase + (f"; pre-solve passes cut by the clock: {', '.join(_cut)}" if _cut else "")
         wall = time.perf_counter() - _solve_t0
         from discopt import debug as _debug_spent
 
@@ -22722,6 +22729,8 @@ def solve_model(
             node_count=0,
             python_time=wall,
             bound_valid=False,
+            algorithm_route=f"none: no engine ran; time_limit spent before {_where}",
+            termination="time_limit",
         )
 
     # --- #1385: a model with no columns is decided here, not by a backend ---
@@ -23312,6 +23321,7 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
+    _pass_log.append(_presolve_deadline)
 
     # --- #2591: recognize shared-service groups on the rows as written ---
     # The squared-SOC rewrite below turns the perspective capacity rows into norm
@@ -49905,6 +49915,10 @@ def _solve_milp_highs(
     stats = dict(out.stats)
     bound = _flip(out.bound)
     root_bound = _flip(out.root_bound)
+    if root_bound is None and out.node_count <= 1:
+        # #2903: the root LP check was skipped for want of time, but HiGHS never
+        # branched, so its dual bound was proved at the root.
+        root_bound = bound
 
     if out.x is not None and out.status in ("optimal", "feasible"):
         assert out.objective is not None
@@ -50921,6 +50935,9 @@ def _solve_milp_simplex(
     # proved the model infeasible (``MilpDecert``, ``infeasible_provenance``).
     _decerts: list[str] = []
     _infeasible_by: list[Optional[str]] = [None]
+    # #2903: per search, the bound the driver proved before branching its root
+    # (minimize sense). Each is valid on its own, so the largest is.
+    _driver_roots: list[float] = []
     _solve_uncounted = solve_milp_csc_py
 
     def _solve_counted(*a: Any, **kw: Any) -> Any:
@@ -50939,6 +50956,8 @@ def _solve_milp_simplex(
             _infeasible_by[0] = st.get("infeasible_provenance")
             if st.get("decertified") is not None:
                 _decerts.append(st["decertified"])
+            if st.get("root_bound") is not None:
+                _driver_roots.append(float(st["root_bound"]))
         return out
 
     solve_milp_csc_py = _solve_counted  # the same driver, counted
@@ -51150,6 +51169,14 @@ def _solve_milp_simplex(
         if _n_int_rows_rounded:
             _d["milp/int_row_bounds_rounded"] = float(_n_int_rows_rounded)
         return _d
+
+    def _driver_root_bound() -> Optional[float]:
+        """The driver's own root bound in the model's sense (#2903), never past the
+        bound being reported; ``None`` when no root LP bound was proved."""
+        if not _driver_roots or not np.isfinite(bound):
+            return None
+        rb = min(max(_driver_roots), float(bound))
+        return -rb if maximize else rb
 
     # Feasibility gate (shared by the return path below and the #698 re-entry
     # adoption test). The row/bound/integrality decomposition (``_A_ub_m`` ...) is
@@ -51563,6 +51590,12 @@ def _solve_milp_simplex(
             root_bound_val = -_lp_obj if maximize else _lp_obj
             if obj_val is not None and np.isfinite(obj_val):
                 root_gap_val = abs(obj_val - root_bound_val) / max(1.0, abs(obj_val))
+        elif (_rb_drv := _driver_root_bound()) is not None:
+            # #2903: the probe had no time left (or did not finish), but the search
+            # proved a bound at its root; ``bound`` may even be that one.
+            root_bound_val = _rb_drv
+            root_time_val = None  # the clock above timed the probe, not the root
+            root_gap_val = abs(obj_val - _rb_drv) / max(1.0, abs(obj_val))
 
         # Relaxation duals at the incumbent. ``SolveResult`` promises named
         # constraint duals / reduced costs for a MILP (test_solver_duals.py,
@@ -51696,6 +51729,10 @@ def _solve_milp_simplex(
             # ``unknown``: ``time_limit`` sent the caller after a limit that never
             # bound, and no larger one changes the answer.
             _ns_term = _MILP_STOP_TERMINATION.get(_last_stop[0] or "")
+            if _bv_ns is None:
+                # #2903: tell "the budget ended before the root gave a bound" from "the
+                # search ran and has one".
+                _ns_stats["milp/no_root_bound"] = 1.0
             return SolveResult(
                 status=_ns_term if _ns_term in _MILP_STOP_STATUSES else "unknown",
                 termination=_ns_term,
@@ -51706,9 +51743,13 @@ def _solve_milp_simplex(
                         if _ns_term in _MILP_STOP_STATUSES
                         else f"stopped before the budget: {_ns_term}"
                     )
+                    + ("" if _bv_ns is not None else "; no root LP bound was proved")
                     + ", no Python MILP tree)"
                 ),
                 bound=_bv_ns,
+                bound_valid=_bv_ns is not None,
+                bound_source="bnb_tree" if _bv_ns is not None else None,
+                root_bound=_driver_root_bound(),
                 wall_time=time.perf_counter() - t_start,
                 node_count=int(nodes),
                 gap_certified=False,

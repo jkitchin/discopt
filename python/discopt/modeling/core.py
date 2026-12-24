@@ -4959,6 +4959,8 @@ def _time_limit_before_search(model: "Model", t_solve0: float, phase: str) -> "S
         node_count=0,
         python_time=wall,
         bound_valid=False,
+        algorithm_route=f"none: no engine ran; time_limit spent in {phase}",
+        termination="time_limit",
     )
 
 
@@ -5869,6 +5871,8 @@ class SolveResult:
         the router declined and the default path ran. When presolve proves the
         model infeasible before any search, it is ``"presolve: infeasibility
         proved by <pass>"`` and ``termination == "presolve"`` (#1618 C-17).
+        When ``time_limit`` ends before any engine ran, it is ``"none: no engine
+        ran; time_limit spent before <phase>"`` (#2903).
     """
 
     status: str
@@ -14584,9 +14588,11 @@ class Model:
                     "No valid dual bound was produced for model %r: the solve stopped "
                     "on its %s before producing one. The model is linear, so the "
                     "limit is the cause; a larger limit gives the solve time to "
-                    "finish. The result cannot be certified globally optimal.",
+                    "finish. The result cannot be certified globally optimal. "
+                    "Route: %s.",
                     self.name,
                     result.status.replace("_", " "),
+                    result.algorithm_route,
                 )
             else:
                 _logging.getLogger("discopt.solver").warning(
