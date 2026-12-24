@@ -132,9 +132,10 @@ with its piecewise, Taylor/Chebyshev and learned envelope variants was retired i
 LP/QP/NLP, the in-house simplex LP/MILP backends, cyipopt for Ipopt, AMP, the MIP-NLP
 decomposition family, GDPopt-LOA, the DFO backends (`direct`, `surrogate`), and an
 optional Gurobi backend. HiGHS (`highspy`) is a core dependency: a pure LP or MILP
-takes the verified HiGHS route (`lp_milp_highs.py`) and falls back to the in-house
-engine if that route errors. `DISCOPT_LP_ENGINE=rust` (or an install without
-`highspy`, such as the browser build) uses the in-house engine instead.
+takes the in-house Rust engine and falls back to the verified HiGHS route
+(`lp_milp_highs.py`) if the Rust route errors. `DISCOPT_LP_ENGINE=highs` selects HiGHS
+outright, and `DISCOPT_LP_ENGINE=rust` (or an install without `highspy`, such as the
+browser build) uses the in-house engine with no fallback.
 
 **Interfaces** (`python/discopt/interfaces`): PyCUTEst-based evaluator for NLP
 benchmarking against the CUTEst test set, and a native QPLIB reader.
@@ -481,7 +482,7 @@ against; see [Benchmarks](#benchmarks) above.
 | [**BARON**](https://minlp.com/baron-solver) | The reference commercial global MINLP solver, and the one discopt's standard head-to-head panel compares against (run through GAMS, since the AMPL binary ships demo-licensed). |
 | [**SCIP**](https://github.com/scipopt/scip) | Open-source (Apache-2.0) constraint-integer programming with spatial B&B. It reads `.nl` directly, so it is the one external global solver that runs inside discopt's own benchmark harness. Several of discopt's MINLP primal heuristics, its symmetry reductions and its dual-proof analysis are derived from SCIP 10.0.2; see [Third-party code](#third-party-code). |
 | [**Couenne**](https://github.com/coin-or/Couenne) | COIN-OR's spatial branch-and-bound global solver for nonconvex MINLPs, built on factorable reformulation and McCormick envelopes -- the same relaxation machinery discopt's `_relax/` layer implements. |
-| [**HiGHS**](https://github.com/ERGO-Code/HiGHS) | High-performance LP/MIP/QP. discopt routes models it classifies as *pure* LP/MILP to HiGHS and verifies the certificate itself; its own Rust simplex drives the MINLP node LPs. Much of discopt's Rust MILP engine (LU factorization, presolve, cut separators, search, heuristics) is translated from or derived from HiGHS; see [Third-party code](#third-party-code). |
+| [**HiGHS**](https://github.com/ERGO-Code/HiGHS) | High-performance LP/MIP/QP. discopt uses it as the fallback for models it classifies as *pure* LP/MILP when its Rust engine errors (or as the engine outright with `DISCOPT_LP_ENGINE=highs`), and verifies the certificate itself; its own Rust simplex drives the MINLP node LPs. Much of discopt's Rust MILP engine (LU factorization, presolve, cut separators, search, heuristics) is translated from or derived from HiGHS; see [Third-party code](#third-party-code). |
 | [**Alpine.jl**](https://github.com/lanl-ansi/Alpine.jl) | Julia/JuMP global solver built on adaptive multivariate partitioning -- the same AMP idea behind discopt's `solver="amp"`. |
 | [**EAGO.jl**](https://github.com/PSORLab/EAGO.jl) | Julia global and robust optimization with McCormick relaxations and an extensible B&B. |
 

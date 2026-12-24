@@ -820,7 +820,8 @@ def _operand_csr(
     ib = np.flatnonzero(reads_b)
     idx[ptr[ib] + reads_a[ib]] = b[ib]
     s = np.flatnonzero(is_sum)
-    lens = sum_len[s]
+    # np.repeat counts must be np.intp, int32 on wasm32 (#2295).
+    lens = sum_len[s].astype(np.intp, copy=False)
     total = int(lens.sum())
     if total:
         within = np.arange(total, dtype=np.int64) - np.repeat(np.cumsum(lens) - lens, lens)
@@ -828,7 +829,7 @@ def _operand_csr(
             np.repeat(prog._args_ptr[s], lens) + within
         ]
     if len(chains):
-        lens = chains.lengths()
+        lens = np.asarray(chains.lengths()).astype(np.intp, copy=False)
         total = int(lens.sum())
         within = np.arange(total, dtype=np.int64) - np.repeat(np.cumsum(lens) - lens, lens)
         idx[np.repeat(ptr[chain_ids], lens) + within] = chains.leaves()

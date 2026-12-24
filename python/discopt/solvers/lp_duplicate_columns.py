@@ -134,7 +134,8 @@ def duplicate_columns(sf: Any) -> tuple[np.ndarray, np.ndarray]:
     ok = (nnz[j] == nnz[r]) & (xl[j] == xl[r]) & (xu[j] == xu[r])
     j, r = j[ok], r[ok]
     if j.size:
-        lens = nnz[j]
+        # np.repeat counts must be np.intp, int32 on wasm32 (#2295).
+        lens = nnz[j].astype(np.intp, copy=False)
         offs = np.arange(int(lens.sum()), dtype=np.int64) - np.repeat(np.cumsum(lens) - lens, lens)
         pj = np.repeat(indptr[j], lens) + offs
         pr = np.repeat(indptr[r], lens) + offs

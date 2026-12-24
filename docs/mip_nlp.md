@@ -433,7 +433,9 @@ master.
   `simplex`, `gurobi` and `highs`; anything else raises `ValueError`. `highs`
   is an explicit opt-in master engine (#1060): no default reaches it, and it has
   no fallback order. (This is separate from a *pure* LP or MILP model, which
-  `Model.solve()` sends to HiGHS by default — see `milp_backend`.) Some methods
+  `Model.solve()` sends to the in-house Rust engine by default, with HiGHS as
+  its fallback since 0.18.0 (#2868) — see `DISCOPT_LP_ENGINE` and
+  `milp_backend`.) Some methods
   narrow this further —
   `lp_nlp_bb` and `solution_pool` require `gurobi`.
 - `solution_pool=True` currently requires `milp_solver="gurobi"`.
