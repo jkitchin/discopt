@@ -637,8 +637,8 @@ class SolverTuning:
       vs 387). The warm start graduated (mode 2 is the default, #1949).
 
     **Graduated (#1944)** together with ``rlt_ineq``, with ``rlt_lineq_max = 0``.
-    ``distribute_affine_products`` was in the first bundle panel and stayed opt-in
-    until #2893 (see its docstring). Panel: ``issue1944_rlt_panel.py --with-corpus`` on the
+    ``distribute_affine_products`` was in the first bundle panel and graduated
+    later (#2896; see its docstring). Panel: ``issue1944_rlt_panel.py --with-corpus`` on the
     warm-start ``main``, ON = lineq + ineq, OFF = both ``=0``. Population: 270
     instances (the in-repo corpus plus every nonconvex polynomial MINLPLib instance
     with at most 60 vars/cons and a proven optimum), 30 s, interleaved, every
@@ -703,29 +703,39 @@ class SolverTuning:
     )
     """Distribute a product of two affine forms over disjoint original variables into
     a sum of bilinear products before relaxing it (``DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS``,
-    default **on** since #2893; ``=0`` opts out; #1944).
+    default **on**; ``=0`` opts out; #1944, #2896).
 
-    **Why it waited.** With #1944's LP engine it broke #671's row-filter recovery on
-    hda's raw-box root LP: filter on/off certified -7,063 / -7.0e8 without
-    distribution and -5.6e8 / -5.4e6 with it. The LP rescues (#2212, #2236) and the
-    ``MarkowitzSuhl`` pivoting (#2708) have since removed the breakdown: that root now
-    certifies -7,062.85 in all four arms. The panel for #2893 (54 instances on which
-    it acts, 30 s) gained 2 certificates and lost none, with tighter bounds on the
-    ``waterund*`` and ``ex8_3_*`` families.
+    **Graduated (#2896).** #1944 kept it off because it broke #671's row-filter
+    recovery on hda's raw-box root LP. That no longer happens: the root certifies
+    -7,062.85 with and without distribution, with the filter on or off, and with
+    distribution on it does so even on the feral factorization, Devex pricing and
+    no LP rescues, where the filter used to be needed. Panel, 150 instances (the
+    in-repo corpus plus every MINLPLib model where it fires) at 30 s: no wrong
+    result, ex5_2_5 certifies at the root (37,183 nodes unfinished without), the
+    ex8_3_* bounds move up to 20 times closer to zero, and nodes on the instances
+    both arms certify go 22,035 -> 15,242. ``performance-plan.md`` section 230.
 
     Without it ``(c + a'x) * (d + b'y)`` is one product ``w = A*B`` whose McCormick
     envelope uses the interval of each whole form. Distributed, it becomes
     ``c d + c b'y + d a'x + sum_ij a_i b_j x_i y_j``, one McCormick envelope per pair.
 
-    **Never looser.** Each pair envelope is the McCormick envelope of ``x_i y_j``,
-    and McCormick is invariant under scaling a factor (an endpoint swap for a
-    negative coefficient), so it is also the envelope of ``u_i v_j`` with
-    ``u_i = a_i x_i``, ``v_j = b_j y_j``. Summing ``u_i v_j >= uL_i v_j + vL_j u_i -
-    uL_i vL_j`` over ``i, j`` gives exactly ``A B >= AL B + BL A - AL BL`` with ``AL =
-    sum uL_i``. The same holds for the other three inequalities, so every aggregated
-    row is implied by the distributed ones. Disjoint supports are required. A
-    variable in both forms would turn its pair into a square, and that argument
-    does not cover the square's own envelope.
+    **Never looser at equal form intervals.** Each pair envelope is the McCormick
+    envelope of ``x_i y_j``, and McCormick is invariant under scaling a factor (an
+    endpoint swap for a negative coefficient), so it is also the envelope of ``u_i v_j``
+    with ``u_i = a_i x_i``, ``v_j = b_j y_j``. Summing ``u_i v_j >= uL_i v_j + vL_j u_i
+    - uL_i vL_j`` over ``i, j`` gives exactly ``A B >= AL B + BL A - AL BL`` with ``AL =
+    sum uL_i``. The same holds for the other three inequalities, so every aggregated row
+    is implied by the distributed ones. Disjoint supports are required. A variable in
+    both forms would turn its pair into a square, and that argument does not cover the
+    square's own envelope.
+
+    ``AL`` there is the interval sum over the column box. The native kernel clips a
+    whole form's range by a fixed row on the same form
+    (``DISCOPT_KERNEL_FORM_ROW_RANGE``), and the pairs do not see that range: with
+    ``x1 + x2 <= 1`` on ``[0, 1]^2`` the form's range is ``[0, 1]``, the pairs' sum is
+    ``[0, 2]``. ``DISCOPT_RLT_INEQ`` (default ON) multiplies that row into the pairs
+    and recovers it in the cases measured (#2896, 60 random clipped models: 0 roots
+    looser with it, 3 without), but no proof says it always does.
 
     **Usually strictly tighter, and much tighter when pairs are shared.** The
     distributed pairs are ordinary bilinear nodes, so hash-consing gives them the
@@ -743,7 +753,7 @@ class SolverTuning:
     gained had a shared pair.
 
     The pair count is capped by ``distribute_affine_products_max``. A product above
-    the cap is left as one affine-form product, which is the flag-off behaviour."""
+    the cap is left as one affine-form product, which is what ``=0`` does everywhere."""
 
     distribute_affine_products_max: int = field(
         default_factory=lambda: _env_int("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS_MAX", 64)

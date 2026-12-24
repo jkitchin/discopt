@@ -395,7 +395,7 @@ fn propagate_square(
 
 /// `DISCOPT_KERNEL_UNI_REVERSE` (#2893): carry a bound on `w = f(t)` back onto `t`
 /// for the univariate atoms ([`uni_preimage`]). Default ON since its panel
-/// (performance-plan section 230); `=0` opts out. Read once.
+/// (performance-plan section 231); `=0` opts out. Read once.
 pub(crate) fn uni_reverse_enabled() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *F.get_or_init(|| {

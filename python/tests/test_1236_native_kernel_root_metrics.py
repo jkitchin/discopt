@@ -103,6 +103,8 @@ def test_kernel_reports_root_bound_and_counters(monkeypatch):
         "closes the root -- re-derive rather than relaxing this assertion"
     )
     monkeypatch.setenv("DISCOPT_KERNEL_CONVEX_CUTS", "0")
+    # #2896: the principal-minor cuts restore the same convexity (gap 0.0063 alone).
+    monkeypatch.setenv("DISCOPT_KERNEL_MINOR_CUTS", "0")
     loose, seen_loose = _kernel_results(monkeypatch, "nvs13", time_limit=60.0)
     assert seen_loose, "native kernel never ran on the opt-out arm"
     assert loose.root_gap is not None and loose.root_gap > 0.5, (

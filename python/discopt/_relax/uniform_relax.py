@@ -51,7 +51,7 @@ import logging
 import math
 import os
 import time
-from typing import Any, Callable, Optional, cast
+from typing import Any, Callable, Iterable, Optional, cast
 
 import numpy as np
 
@@ -5191,7 +5191,7 @@ def _emit_quadratic_rlt(
 def _rlt_lineq_forms_enabled() -> bool:
     """``DISCOPT_RLT_LINEQ_FORMS`` (default ON, ``=0`` opts out): the constraint-factor
     rows of :func:`_emit_linear_equality_form_rlt`. Under ``DISCOPT_RLT_LINEQ``.
-    Measurement: docs/dev/performance-plan.md section 230."""
+    Measurement: docs/dev/performance-plan.md section 231."""
     raw = os.environ.get("DISCOPT_RLT_LINEQ_FORMS", "1").strip()
     if raw not in ("0", "1"):
         raise ValueError(f"DISCOPT_RLT_LINEQ_FORMS={raw!r} is not recognized (0|1)")
@@ -5315,30 +5315,17 @@ def _emit_linear_equality_rlt(ctx: _Builder, model: Model) -> None:
             ctx.register_product([a, b], w)
         return w
 
-    # With no column to spend (``rlt_lineq_max = 0``, the default) a row is kept only
-    # for a multiplier whose product with *every* variable of the row exists already, so
-    # intersect the variables' product partners instead of trying every multiplier. Same
-    # rows in the same order; trying them all was rows x multipliers (#2893, pinene50:
-    # 0.45 s -> 0.04 s per build, six builds in its start-up).
-    partners: dict[int, set[int]] = {}
-    if cap <= 0:
-        for a, b in prod:
-            partners.setdefault(a, set()).add(b)
-            partners.setdefault(b, set()).add(a)
-
-    def _row_multipliers(terms: dict[int, float]) -> list[int]:
-        if cap > 0:
-            return sorted(multipliers)
-        found = set(multipliers)
-        for i in terms:
-            found &= partners.get(i, set())
-            if not found:
-                break
-        return sorted(found)
+    # With no new column allowed, only a variable that has a product with every
+    # variable of the row can yield one (#2896: pinene50 tried 5.6 million pairs, 13 s
+    # of a 30 s solve, to find these).
+    partners = _product_partners(prod) if cap <= 0 else None
 
     for terms, const in rows:
         ctx.poll_abort("linear-equality RLT")
-        for j in _row_multipliers(terms):
+        candidates = multipliers
+        if partners is not None:
+            candidates = multipliers & _common_partners(partners, terms)
+        for j in sorted(candidates):
             ctx.poll_abort("linear-equality RLT")
             row: dict[int, float] = {}
             ok = True
@@ -5464,6 +5451,26 @@ def _existing_product_cols(ctx: _Builder) -> dict[tuple[int, int], int]:
     return prod
 
 
+def _product_partners(prod: Iterable[tuple[int, int]]) -> dict[int, set[int]]:
+    """``i -> {j}`` over the pairs of :func:`_existing_product_cols`."""
+    partners: dict[int, set[int]] = {}
+    for p, q in prod:
+        partners.setdefault(p, set()).add(q)
+        partners.setdefault(q, set()).add(p)
+    return partners
+
+
+def _common_partners(partners: dict[int, set[int]], support: Iterable[int]) -> set[int]:
+    """The variables that have a lifted product with every variable of ``support``."""
+    common: Optional[set[int]] = None
+    for i in support:
+        pi = partners.get(i, set())
+        common = set(pi) if common is None else common & pi
+        if not common:
+            return set()
+    return common or set()
+
+
 def _emit_linear_inequality_rlt(ctx: _Builder, model: Model) -> None:
     """Bound-factor RLT rows for the linear inequalities, over existing products only.
 
@@ -5506,10 +5513,7 @@ def _emit_linear_inequality_rlt(ctx: _Builder, model: Model) -> None:
     prod = _existing_product_cols(ctx)
     if not prod:
         return
-    partners: dict[int, set[int]] = {}
-    for p, q in prod:
-        partners.setdefault(p, set()).add(q)
-        partners.setdefault(q, set()).add(p)
+    partners = _product_partners(prod)
 
     # Slack forms ``g + a'x >= 0``, one per finite side of each inequality.
     slacks: list[tuple[dict[int, float], float]] = []
@@ -5534,16 +5538,7 @@ def _emit_linear_inequality_rlt(ctx: _Builder, model: Model) -> None:
 
     for a, g in slacks:
         # A multiplier needs a product with EVERY variable of the row.
-        support = set(a)
-        candidates = None
-        for i in support:
-            pi = partners.get(i, set())
-            candidates = set(pi) if candidates is None else candidates & pi
-            if not candidates:
-                break
-        if not candidates:
-            continue
-        for j in sorted(candidates):
+        for j in sorted(_common_partners(partners, a)):
             ctx.poll_abort("linear-inequality RLT")
             lo, hi = float(ctx.col_lb[j]), float(ctx.col_ub[j])
             # s(x) * x_j as {col: coef}: g x_j + sum_i a_i X_ij.

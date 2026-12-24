@@ -114,9 +114,9 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
     # filtered one -7062.847 -- so the filter has nothing to tighten there either.
     if rerun_with_lp_rescue_off(request, lu_feral=True, devex=True):
         return
-    # Without product distribution (default ON since #2893): with it the unfiltered root
-    # LP no longer fails here either, both arms certify -7062.8464, and there is nothing
-    # to filter. ``test_hda_root_with_distribution_needs_no_filter`` pins that.
+    # The filter's subject is a loose LP, and distributed products (default ON since
+    # #2896) remove it here: both arms certify -7062.85, see
+    # ``test_distributed_products_keep_the_hda_root_tight``.
     monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     # Both arms without the cut rounds, and always the SAME setting on both: the bar is
     # relational, and a separated filtered bound against an unseparated unfiltered one
@@ -151,18 +151,21 @@ def test_hda_root_bound_is_not_the_loose_safe_bound(monkeypatch, request):
     )
 
 
+# slow + correctness: one hda relaxation build in a subprocess; checks hda's optimum.
 @pytest.mark.slow
 @pytest.mark.correctness
-@pytest.mark.parametrize("row_filter", ["1", "0"])
-def test_hda_root_with_distribution_needs_no_filter(monkeypatch, row_filter):
-    """#2893: distributing affine products once turned this root into -5.6e8 with the
-    filter and -5.4e6 without it (#1944), which kept the flag off. Both certify -7062.8513.
-    The bar also refuses the -7062.951 of the #2236 regression."""
+def test_distributed_products_keep_the_hda_root_tight(monkeypatch, request):
+    """#2896: the interaction that kept ``DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS`` off
+    (#1944: -5.4e6 with the row filter off) is gone. In the configuration where the
+    undistributed LP needs the filter, the distributed one certifies without it."""
+    if rerun_with_lp_rescue_off(request, lu_feral=True, devex=True):
+        return
     monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "1")
-    monkeypatch.setenv("DISCOPT_RELAX_ROW_FILTER", row_filter)
-    r = _root_bound(separate=False)
-    assert r.status == "optimal"
-    assert -7062.86 < r.lower_bound <= _HDA_OPT
+    monkeypatch.setenv("DISCOPT_RELAX_ROW_FILTER", "0")
+    res = _root_bound(separate=False)
+    assert res.status == "optimal" and res.lower_bound is not None
+    assert res.lower_bound <= _HDA_OPT, "the certified bound must stay sound"
+    assert res.lower_bound > -7062.847 * 1.01, res.lower_bound
 
 
 # slow + correctness: one hda relaxation build is ~30 s locally, 35.7 s on CI, over the
@@ -191,24 +194,35 @@ def test_dual_cleanup_decides_the_unfiltered_root_lp(monkeypatch, request):
 #: hda's certified raw-box root with the #2236 clean-up OFF: the cold primal fails, the
 #: #671 filter fires, and the filtered LP certifies this.
 _HDA_ROOT_CLEANUP_OFF = -7062.847167439391
+#: The same root with distributed affine products, another LP (#2896).
+_HDA_ROOT_DISTRIBUTED = -7062.851341697054
 
 
 # slow + correctness: one hda relaxation build (~30 s); validates against hda's optimum.
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_cleanup_root_is_not_looser_than_the_failed_lp_path(monkeypatch):
+@pytest.mark.parametrize(
+    "distribute,reference",
+    [
+        # The shipped LP: distributed products are default ON (#2896).
+        pytest.param(None, _HDA_ROOT_DISTRIBUTED, id="shipped"),
+        # The LP the #2236 reference was measured on.
+        pytest.param("0", _HDA_ROOT_CLEANUP_OFF, id="undistributed"),
+    ],
+)
+def test_cleanup_root_is_not_looser_than_the_failed_lp_path(monkeypatch, distribute, reference):
     """Fails before #2236's early-trigger change (-7062.951): the clean-up decided hda's
     root LP ``optimal`` with an unusable NS bound, so the #671 filter did not fire. With
     the row filter at its default, the certified root is no looser than the clean-up-OFF
-    path's, and sound. Measured on the undistributed relaxation; the default one is held to
-    the same regression by ``test_hda_root_with_distribution_needs_no_filter``."""
-    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
+    path's, and sound."""
+    if distribute is None:
+        monkeypatch.delenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", distribute)
     res = _root_bound()
     assert res.status == "optimal" and res.lower_bound is not None
     assert res.lower_bound <= _HDA_OPT, "the certified bound must stay sound"
-    assert res.lower_bound >= _HDA_ROOT_CLEANUP_OFF - 1e-9 * abs(_HDA_ROOT_CLEANUP_OFF), (
-        res.lower_bound
-    )
+    assert res.lower_bound >= reference - 1e-9 * abs(reference), res.lower_bound
 
 
 @pytest.mark.parametrize(

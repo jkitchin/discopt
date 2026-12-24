@@ -1485,7 +1485,7 @@ _ABSOLUTE_ARG_CALLS = frozenset(
 def _reciprocal_atoms_enabled() -> bool:
     """``DISCOPT_RECIPROCAL_ATOMS`` (#2893): keep a constant-numerator quotient as a
     reciprocal power (or a ``tanh``) instead of clearing it. See :func:`_reciprocal_atoms`.
-    Default ON since its panel (performance-plan section 230); ``=0`` opts out. Read at
+    Default ON since its panel (performance-plan section 231); ``=0`` opts out. Read at
     call time."""
     import os
 
@@ -1495,7 +1495,7 @@ def _reciprocal_atoms_enabled() -> bool:
 def _collect_logs_enabled() -> bool:
     """``DISCOPT_COLLECT_LOG_TERMS`` (#2893): split ``x*log(a/b)`` and add up the
     multipliers of each log argument (:mod:`discopt._relax.log_collection`). Default ON
-    since its panel (performance-plan section 230); ``=0`` opts out. Read at call time."""
+    since its panel (performance-plan section 231); ``=0`` opts out. Read at call time."""
     import os
 
     return os.environ.get("DISCOPT_COLLECT_LOG_TERMS", "1") != "0"

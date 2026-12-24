@@ -68,7 +68,7 @@ def test_flag_off_drains_unresolved(name, monkeypatch):
     # end (haverly: 7 re-solves, all bounded, certifying -400; see the test below),
     # so it is pinned off too.
     monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "0")
-    # #2893: with its products distributed haverly certifies without the open column.
+    # #2896: with the products distributed the tree closes the gap before the dead end.
     monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     r = _solve(name)
     assert not r.gap_certified
