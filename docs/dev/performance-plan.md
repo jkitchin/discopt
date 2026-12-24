@@ -29607,7 +29607,7 @@ before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was
 ## 228. Where neither solver proves the best point discopt holds (#2896, 2026-12-24)
 
 Six hypotheses about the 183 instances. Two shipped as bound changes, one as a certificate fix, two
-were falsified by an ablation of SCIP 10, one is waiting on #2891. All at 30 s unless stated.
+were falsified by an ablation of SCIP 10, one was killed by its census. All at 30 s unless stated.
 
 **Distributed affine products graduate (`DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS`, default ON).** The
 hda interaction that held it back in section 83 no longer reproduces: the raw-box root certifies
@@ -29684,5 +29684,24 @@ pseudoobj: waterund01 86.694 / 86.703 / 86.703, ex5_2_5 -5235.9 / -5239.9 / -521
 **Falsified: signomial and quotient estimators.** SCIP's root with them off: heatexch_spec1 109,807.8 ->
 110,314.4, synheat 109,654.7 -> 110,085.2, under 0.5% and in the wrong direction. Not built.
 
-**Not done: the route census of the Python tree.** It is to be taken after #2891. The kernel's reason
-for declining a model is now logged at INFO, which is what the census reads.
+**Census: why the Python-tree instances stay there. Killed.** Taken after #2891 merged. The issue does not
+name its 59 instances, so the group was rebuilt from its definition: of 1,198 nonconvex MINLPLib models (files up
+to 5 MB), 279 were not taken by the kernel at the declared box or did not finish on another route; at 30 s
+(4 jobs, one run, so the borderline ones can differ on an idle machine) 43 of them hold the best known point uncertified, and SCIP 10
+proves 8. That leaves 35, 32 of them under 200 nodes and 14 without a bound. 3 of the 35 gave no
+SCIP result and are counted as unproved. The first reason the producer gives:
+
+| reason | instances |
+|---|---|
+| a free column is a term factor | 9 |
+| the objective descends along an open column | 9 |
+| real power over a non-finite base interval | 5 |
+| monomial envelope rows not claimed (camshape) | 4 |
+| real-box tangent outside the claimed rows (popdynm) | 3 |
+| affine power over a non-finite base interval | 2 |
+| no decision reached in the time limit | 2 |
+| `log` atom | 1 |
+
+The criterion was one reason covering 10 or more that section 123 does not already call structural. None does, and
+the four open-box reasons (25 of 35) are section 123's. 9 of the 35 do get a kernel run on a finite box first
+(section 227) and return uncertified. Nothing was built from this. The kernel's reason is now logged at INFO.
