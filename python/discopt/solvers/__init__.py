@@ -133,6 +133,11 @@ class LPResult:
     #: (#1534), or ``None`` when it was not requested or the backend is not
     #: POUNCE. See :mod:`discopt.solvers._pounce_report` for its contents.
     solve_report: Optional[dict] = None
+    #: How an ``INFEASIBLE`` verdict was proved (#2900): ``"farkas-simplex"`` (the Rust
+    #: simplex's certified ray) or the label of
+    #: :func:`~discopt.solvers.lp_milp_highs.phase1_infeasibility_proof`. ``None`` when
+    #: the backend records none.
+    infeasible_provenance: Optional[str] = None
     #: Why a non-optimal exit is what it is, in words (#1618 A-09): which status
     #: the engine itself reported and which verification withheld the verdict it
     #: implied. ``""`` when the backend records none.

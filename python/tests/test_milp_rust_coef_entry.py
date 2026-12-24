@@ -46,12 +46,25 @@ def test_big_m_is_certified_on_the_rust_route_with_entry_tightening(monkeypatch,
 
 
 @pytest.mark.smoke
-def test_without_the_flag_the_engine_reports_it_uncertified(monkeypatch):
-    """With the flag off the engine's certificate is withdrawn (#2163) and, since the
-    Python MILP tree was retired, that honest uncertified answer is what is returned:
-    no bound, never a false certificate."""
+def test_the_engines_own_probe_certifies_it_without_entry_tightening(monkeypatch):
+    """#2897: the driver's noise probe tightens the same row by itself."""
     monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "rust")
     monkeypatch.setenv("DISCOPT_MILP_RUST_COEF_ENTRY", "0")
+    monkeypatch.delenv("DISCOPT_MILP_NOISE_PROBE", raising=False)
+    r = _bigm(1e12).solve(time_limit=30)
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.algorithm_route)
+    assert r.objective == pytest.approx(-7.0, abs=1e-9)
+    assert -7.0 - 1e-3 <= r.bound <= -7.0 + 1e-6
+
+
+@pytest.mark.smoke
+def test_without_either_tightening_the_engine_reports_it_uncertified(monkeypatch):
+    """With both tightenings off (this flag and #2897's) the engine's certificate
+    is withdrawn (#2163) and, since the Python MILP tree was retired, that honest
+    uncertified answer is what is returned: no bound, never a false certificate."""
+    monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "rust")
+    monkeypatch.setenv("DISCOPT_MILP_RUST_COEF_ENTRY", "0")
+    monkeypatch.setenv("DISCOPT_MILP_NOISE_PROBE", "0")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = _bigm(1e12).solve(time_limit=30)

@@ -22064,10 +22064,10 @@ def solve_model(
         ``99_999`` to cap those routes near it.
     milp_backend : {"highs", "native"}, optional
         Engine for a pure LP or MILP model (#1535). The default ``None`` defers to the
-        environment: a MILP to ``DISCOPT_LP_MILP_BACKEND`` (default HiGHS), an LP to
-        :func:`_lp_backend` (``DISCOPT_LP_BACKEND``, default the in-house Rust simplex since
-        highs-parity D1). ``"highs"`` names HiGHS with discopt-verified certificates, by far
-        the faster choice on a MILP. ``"native"`` forces discopt's own branch and bound --
+        environment (``DISCOPT_LP_BACKEND`` for an LP, ``DISCOPT_LP_MILP_BACKEND``, then
+        ``DISCOPT_LP_ENGINE``), whose default is the in-house Rust engine, with HiGHS as
+        the fallback when it gives no answer (#2868). ``"highs"`` names HiGHS with
+        discopt-verified certificates. ``"native"`` forces discopt's own branch and bound --
         the in-house LP solve (Rust simplex, POUNCE if it declines) for an LP, discopt's
         Rust MILP engine for a MILP -- so the search can be watched: ``node_count`` is the
         engine's, ``strategy`` selects nodes, ``branching_rule`` picks the branching
@@ -22167,7 +22167,8 @@ def solve_model(
         ``"ipm"`` / ``"sparse_ipm"`` (back-compat aliases that resolve to
         POUNCE; the JAX IPM they named is retired), and ``"simplex"``, which
         sends a pure MILP to the monolithic Rust warm-started-simplex MILP
-        engine instead of HiGHS.
+        engine. That is the default engine since #2868; naming it here also rules
+        out HiGHS under ``DISCOPT_LP_ENGINE=highs``.
     sparse : bool or None, default None
         Force sparse (True) or dense (False) Jacobian evaluation.
         If None, auto-selects based on problem size and density.
@@ -25617,8 +25618,10 @@ def solve_model(
     # it leaves a looser-but-valid box and lets the wall track ``time_limit``
     # (#654). ``propagate_bounds_to_model`` is a no-op when skipped.
     #
-    # #1229 (plan §12, H5): a pure LP / MILP bound for the HiGHS route skips root
-    # presolve and the presolve-gated passes below; HiGHS presolves internally.
+    # #1229 (plan §12, H5): a pure LP / MILP bound for its own route skips root presolve
+    # and the presolve-gated passes below. HiGHS presolves internally; the Rust engine
+    # has its own presolve and was measured the same without this one (highs-parity
+    # P2.0, ``_pure_route_presolve_skip_backends``).
     #
     # #1414: H5's premise is "presolve only tightens *bounds*, and HiGHS presolves
     # the model itself". That is true of every pass gated below EXCEPT coefficient
@@ -25651,7 +25654,10 @@ def solve_model(
         ),
         backend=_lpm_backend,
     ):
-        logger.info("Root presolve skipped: the HiGHS LP/MILP route presolves internally")
+        logger.info(
+            "Root presolve skipped on the pure LP/MILP route (%s engine)",
+            "HiGHS" if _lpm_backend == "highs" else "Rust",
+        )
         presolve = False
     if _model_repr is not None and presolve and not _deadline_exhausted():
         # #1514: no ``except``. The orchestrator declines by return value (a pass
@@ -26289,6 +26295,7 @@ def solve_model(
                         f"branching_rule={branching_rule or 'pseudocost'!r}, "
                         f"root cuts {'off' if milp_cuts is False else 'on'}"
                         f"{', lagrangian_bound node hook' if lagrangian_bound else ''})"
+                        f"{_infeasible_provenance_note(_simplex_res.solver_stats, 'milp')}"
                     )
                 if _simplex_res is not None and _simplex_res.algorithm_route is None:
                     # #1614 C1: the in-house engine answering a MILP must say so.
@@ -26297,6 +26304,7 @@ def solve_model(
                         _why += "; lagrangian_bound node hook"
                     _simplex_res.algorithm_route = (
                         f"native-milp: discopt monolithic Rust MILP engine ({_why})"
+                        f"{_infeasible_provenance_note(_simplex_res.solver_stats, 'milp')}"
                     )
                 if (
                     _simplex_res is not None
@@ -44444,10 +44452,16 @@ def _solve_lp_matrix(
         sr.solver_stats = {**(sr.solver_stats or {}), **_lp_stats}
         return sr
     if result.status == SolveStatus.INFEASIBLE:
+        _inf_stats: dict[str, float] = {"lp/iters": float(result.iterations)}
+        if result.infeasible_provenance:
+            # #2900: how the verdict was proved, under the HiGHS route's key.
+            _how = result.infeasible_provenance.replace("-", "_")
+            _inf_stats["lp/infeasible_provenance_" + _how] = 1.0
         return SolveResult(
             status="infeasible",
             wall_time=wall_time,
             infeasibility_certificate=getattr(result, "infeasibility_certificate", None),
+            solver_stats=_inf_stats,
         )
     if result.status == SolveStatus.UNBOUNDED and result.ray_verified is False:
         # #1286: the engine's ray did not survive the exact check, so its verdict is
@@ -48930,6 +48944,17 @@ def _auto_engine_for_pure_route() -> str:
     return _engine_default()
 
 
+def _infeasible_provenance_note(stats: Optional[dict], seam: str) -> str:
+    """The route-string suffix naming how a Rust-route infeasible verdict was proved
+    (#2900), read back from its ``<seam>/infeasible_provenance_*`` stat; ``""`` when
+    there is none. The HiGHS route writes the same key."""
+    key = f"{seam}/infeasible_provenance_"
+    for k in stats or {}:
+        if k.startswith(key):
+            return f"; {key[:-1]}={k[len(key) :].replace('_', '-')}"
+    return ""
+
+
 def _label_rust_lp(res: SolveResult, prefix: str, suffix: str = "") -> SolveResult:
     """Name the Rust LP route on *res* when the solve left it unset: which engine
     certified (the Rust simplex, POUNCE after the simplex declined, or neither)."""
@@ -48942,7 +48967,10 @@ def _label_rust_lp(res: SolveResult, prefix: str, suffix: str = "") -> SolveResu
             if "lp/engine_pounce" in stats
             else "no engine certified"
         )
-        res.algorithm_route = f"{prefix}: discopt LP solve, {engine}{suffix}"
+        res.algorithm_route = (
+            f"{prefix}: discopt LP solve, {engine}{suffix}"
+            f"{_infeasible_provenance_note(res.solver_stats, 'lp')}"
+        )
     return res
 
 
@@ -49003,9 +49031,9 @@ def _resolve_lp_milp_backend(milp_backend: Optional[str]) -> str:
     """The engine for a pure LP / MILP: ``"highs"``, ``"rust"`` or ``"native"``.
 
     ``milp_backend=None`` defers to :func:`_lp_milp_backend` (the
-    ``DISCOPT_LP_MILP_BACKEND`` env var, else ``DISCOPT_LP_ENGINE``: under the default
-    ``auto``, ``"highs"`` where ``highspy`` is installed and ``"rust"`` otherwise), so a
-    solve that does not name a backend is unchanged.
+    ``DISCOPT_LP_MILP_BACKEND`` env var, else ``DISCOPT_LP_ENGINE``: ``"rust"`` under the
+    default ``auto``, or ``"highs"`` when the solve passes ``highs_options``), so a solve
+    that does not name a backend is unchanged.
     An explicit keyword wins over the env var:
 
     * ``"highs"`` -- the #1229 HiGHS route, with discopt-verified certificates.
@@ -50855,6 +50883,10 @@ def _solve_milp_simplex(
     # ``"interrupted"``, ``"hook_failed"``; ``None`` before any search or under a
     # stubbed driver. The status ``"node_limit"`` is returned for every budget alike.
     _last_stop: list[Optional[str]] = [None]
+    # #2897 / #2900: per search, why the driver withdrew its certificate and how it
+    # proved the model infeasible (``MilpDecert``, ``infeasible_provenance``).
+    _decerts: list[str] = []
+    _infeasible_by: list[Optional[str]] = [None]
     _solve_uncounted = solve_milp_csc_py
 
     def _solve_counted(*a: Any, **kw: Any) -> Any:
@@ -50868,6 +50900,11 @@ def _solve_milp_simplex(
             for k in _search_counts:
                 _search_counts[k] += int(st[k])
             _last_stop[0] = st.get("stop_reason")
+            # Diagnostics only, so ``get``: the browser wheel runs this Python over the
+            # last release's extension, which does not report them.
+            _infeasible_by[0] = st.get("infeasible_provenance")
+            if st.get("decertified") is not None:
+                _decerts.append(st["decertified"])
         return out
 
     solve_milp_csc_py = _solve_counted  # the same driver, counted
@@ -51067,6 +51104,11 @@ def _solve_milp_simplex(
         if "node_bound_hook" in _sel_kw:
             _d["lagrangian/node_bound_calls"] = float(_search_counts["bound_hook_calls"])
             _d["lagrangian/node_bound_raised"] = float(_search_counts["bound_hook_raised"])
+        # #2897: a search that finished but whose certificate was withdrawn says why.
+        for _why_not in _decerts:
+            _d["milp/certificate_withdrawn_" + _why_not] = 1.0
+        if status == "infeasible" and _infeasible_by[0] is not None:
+            _d["milp/infeasible_provenance_" + _infeasible_by[0]] = 1.0
         if _no_stall_tree:
             _d["milp/no_stall_tree"] = 1.0
         if _coef_entry_rewritten:
@@ -51349,8 +51391,9 @@ def _solve_milp_simplex(
     )
     if _withdrawn_uncertified:
         logger.info(
-            "Rust MILP engine finished feasible with no certificate (bound withdrawn or "
-            "unresolved, #2163); reporting it uncertified"
+            "Rust MILP engine finished feasible with no certificate (%s, #2163); "
+            "reporting it uncertified",
+            f"withdrawn: {', '.join(sorted(set(_decerts)))}" if _decerts else "bound unresolved",
         )
 
     if status in ("optimal", "feasible"):
