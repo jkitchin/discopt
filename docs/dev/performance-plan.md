@@ -29545,3 +29545,7 @@ their complementarity constraints (the three checked are refused with the flag O
 
 **Remaining cost.** `tricp` takes 16 to 18 s instead of 10 to 11 s, and `tricp_2483` took 18 and
 28 s of its 30 s. A limit tighter than those tested can still lose it.
+
+`chenery` is close to its limit too: its 4,677 nodes took 11 to 13 s of the 13.4 s the kernel gets
+out of 30 s. After the merge of 0.18.0, on a slower host, it certified at 30 s in 1 of 5 runs, over
+the code before and after the merge; at 40 s it certified in 17 s (1 run), while OFF was still open.
