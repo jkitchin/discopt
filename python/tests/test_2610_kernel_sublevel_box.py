@@ -117,7 +117,8 @@ def test_an_impossible_cutoff_raises():
 
 def _run(monkeypatch, status, objective, bound, incumbent=1.0):
     """The acceptance rule on a fake kernel run, with a held incumbent of 1.0."""
-    monkeypatch.setattr(S, "_open_box_incumbent", lambda *a, **k: incumbent)
+    monkeypatch.setattr(S, "_open_box_held_value", lambda *a, **k: incumbent)
+    monkeypatch.setattr(S, "_open_box_searched_value", lambda *a, **k: None)
     m = _epigraph()
     seen: list = []
 
@@ -346,6 +347,13 @@ def _searched(monkeypatch, *, value, left, limit=30.0, finite=True, kernel_obj=N
 
 
 def test_a_late_seed_search_is_not_started(monkeypatch):
+    """Nor is the producer asked: its build took the Python tree's last second."""
+    import discopt._relax.spatial_producer as producer
+
+    def build(*a, **k):
+        raise AssertionError("the producer ran")
+
+    monkeypatch.setattr(producer, "build_spatial_kernel_spec", build)
     ran, calls, discard, _ = _searched(monkeypatch, value=1.0, left=10.0)
     assert not ran and not calls and not discard
     assert S.KERNEL_SUBLEVEL_BOX_STATS["search_late"] == 1

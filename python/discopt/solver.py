@@ -5062,19 +5062,10 @@ _KERNEL_SUBLEVEL_STALL_FRAC = 1.0 / 3.0
 _KERNEL_SUBLEVEL_SEARCH_MIN_LEFT = 0.5
 
 
-def _open_box_incumbent(
-    model, lb, ub, n_vars, source, outer_deadline, nlp_options, time_limit=math.inf, found=None
-):
-    """A verified feasible value on an open box, in internal (minimised,
-    offset-inclusive) units, or ``None`` (#2610).
-
-    The points the solve already holds (early primal, heuristics-first, trivial) come
-    first and cost one verification each; the kernel's seed search, seconds long, runs
-    only when there is none. Whether a sublevel set is bounded rarely depends on how
-    good the point is, and the kernel run on the finite box searches for a better one.
-
-    A point from the search goes into ``found["x"]`` (a value per variable): nothing else
-    in the solve holds it, so the caller hands it on when the kernel does not finish."""
+def _open_box_held_value(model, lb, ub, n_vars, source) -> Optional[float]:
+    """The best verified value among the points the solve already holds (early primal,
+    heuristics-first, trivial), in internal (minimised, offset-inclusive) units, or
+    ``None`` (#2610). One verification each."""
     from discopt.modeling.core import objective_sense_sign
 
     sign = float(objective_sense_sign(model))
@@ -5089,16 +5080,32 @@ def _open_box_incumbent(
         held.append((sign * float(obj), point) if ok and obj is not None else None)
     values = [float(h[0]) for h in held if h is not None and h[0] is not None]
     values = [v for v in values if math.isfinite(v)]
-    if values:
-        return min(values)
-    if (
+    return min(values) if values else None
+
+
+def _open_box_search_is_late(outer_deadline, time_limit) -> bool:
+    """Whether too little of the budget is left to start the seed search (#2610)."""
+    return (
         outer_deadline is not None
         and math.isfinite(float(time_limit))
         and outer_deadline - time.perf_counter()
         < _KERNEL_SUBLEVEL_SEARCH_MIN_LEFT * float(time_limit)
-    ):
-        KERNEL_SUBLEVEL_BOX_STATS["search_late"] += 1
-        return None
+    )
+
+
+def _open_box_searched_value(
+    model, lb, ub, n_vars, source, outer_deadline, nlp_options, found=None
+) -> Optional[float]:
+    """A verified feasible value from the kernel's seed search, in internal units, or
+    ``None`` (#2610). Seconds long, so it runs only when the solve holds no point.
+    Whether a sublevel set is bounded rarely depends on how good the point is, and the
+    kernel run on the finite box searches for a better one.
+
+    The point goes into ``found["x"]`` (a value per variable): nothing else in the solve
+    holds it, so the caller hands it on when the kernel does not finish."""
+    from discopt.modeling.core import objective_sense_sign
+
+    sign = float(objective_sense_sign(model))
     KERNEL_SUBLEVEL_BOX_STATS["seed_search"] += 1
     value, point = _native_kernel_seed(
         model,
@@ -5161,6 +5168,11 @@ def _try_native_kernel_sublevel(
     if not open_sides(lb0, ub0):
         return False, None
     stats["fired"] += 1
+    incumbent = _open_box_held_value(model, lb0, ub0, n_vars, source)
+    # Before the producer's build, which costs the Python tree its last second here.
+    if incumbent is None and _open_box_search_is_late(outer_deadline, time_limit):
+        stats["search_late"] += 1
+        return False, None
     # A model outside the kernel's term families is declined on any finite box: ask
     # before paying for a seed search.
     if (
@@ -5169,9 +5181,10 @@ def _try_native_kernel_sublevel(
     ):
         stats["producer_declined"] += 1
         return False, None
-    incumbent = _open_box_incumbent(
-        model, lb0, ub0, n_vars, source, outer_deadline, nlp_options, time_limit, discard
-    )
+    if incumbent is None:
+        incumbent = _open_box_searched_value(
+            model, lb0, ub0, n_vars, source, outer_deadline, nlp_options, discard
+        )
     if incumbent is None:
         stats["no_seed"] += 1
         return False, None

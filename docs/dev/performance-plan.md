@@ -29525,8 +29525,11 @@ their complementarity constraints (the three checked are refused with the flag O
 
 - *Late seed search.* A search started with little time left found nothing and cost
   `heatexch_gen3` its root bound (43,888 to 783). It now runs only while half the budget is left.
-  In the final panel that bound came out as 783 in both ON repeats and one of the two OFF ones, so
-  it sits on the time limit either way.
+  In the final panel that bound still came out as 783 in both ON repeats against one of the two OFF
+  ones: the route asked the kernel's producer first, which took the last second of the budget. The
+  late check now comes before the producer (after the panel). 5 interleaved runs each, idle machine:
+  43,888 in all of them, ON and OFF. The bound sits close to the limit, so the old order also passed
+  those 5 and failed 3 of 4 just before.
 - *Stall rule.* At a 20 s limit `tricp_2483` certified in 8 s with the flag OFF and not at all with
   it ON; the 30 s panels had missed it. The kernel's bound there never leaves its root value. The
   run now ends if the bound is still the root's after a third of its time
