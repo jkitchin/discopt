@@ -1405,6 +1405,9 @@ counters!(
     // #2107: noise-floor entries relaxed into their row's slack instead of
     // withdrawing the certificate.
     MilpNoiseEntriesRelaxed,
+    // #2897 (`DISCOPT_MILP_NOISE_PROBE`): binary coefficients tightened over the probed
+    // box, in solves the tiny-entry gate would otherwise have decertified.
+    MilpNoiseProbeCoefs,
     // #2223: the subset of those relaxed only because the caller marked the row
     // relaxable (`MilpOptions::relaxable_rows`): their row total exceeded the
     // unmasked absolute cap.

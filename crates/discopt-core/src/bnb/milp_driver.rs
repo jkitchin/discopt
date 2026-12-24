@@ -152,11 +152,45 @@ impl MilpStop {
     }
 }
 
+/// Why a finished search's certificate was withdrawn (#2897). Purely descriptive, like
+/// [`MilpStop`]: the withdrawal itself is `withdraw_certificate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MilpDecert {
+    /// #1296: a matrix entry under the equilibration noise floor of its row or column
+    /// can still move its row, so the node LPs were not the caller's model.
+    UnscalableEntry,
+    /// #1296: a feasible point was found below an ancestor's bound.
+    BoundContradicted,
+    /// #2136: the tree's incumbent value is not the returned point's objective.
+    IncumbentMisvalued,
+    /// #2598: the search ran over a seed's cutoff box and ended without an incumbent
+    /// at or below that cutoff.
+    CutoffUnconfirmed,
+}
+
+impl MilpDecert {
+    /// Stable lower-case name, as the Python bindings report it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MilpDecert::UnscalableEntry => "unscalable_entry",
+            MilpDecert::BoundContradicted => "bound_contradicted",
+            MilpDecert::IncumbentMisvalued => "incumbent_misvalued",
+            MilpDecert::CutoffUnconfirmed => "cutoff_unconfirmed",
+        }
+    }
+}
+
 /// Result of a Rust-internal MILP solve.
 #[derive(Debug, Clone)]
 pub struct MilpResult {
     /// Terminal status.
     pub status: MilpStatus,
+    /// Why the certificate was withdrawn, `None` when it was not (#2897).
+    pub decert: Option<MilpDecert>,
+    /// Whether a search ran, down to at least a root node's LP. `false` when the root
+    /// box or MILP presolve settled the solve (#2900). `nodes` cannot say this: the
+    /// HiGHS-design search reports 0 nodes for a root it fathomed.
+    pub searched: bool,
     /// Which budget, if any, stopped the search (#2239).
     pub stop: MilpStop,
     /// Best incumbent over the structural variables (length `n_struct`).
@@ -232,6 +266,20 @@ pub struct MilpResult {
     /// postsolved point failed the verification the final point gets (the
     /// anti-vacuity count of the pool's filter, CLAUDE.md §6).
     pub incumbent_pool_dropped: usize,
+}
+
+impl MilpResult {
+    /// How an `Infeasible` verdict was reached (#2900), `None` for any other status:
+    /// `"presolve"` (proven before any search), `"root"` (the root node was fathomed: its
+    /// LP, propagation or cuts) or `"tree_exhausted"` (every leaf of a branched tree was
+    /// fathomed).
+    pub fn infeasible_provenance(&self) -> Option<&'static str> {
+        (self.status == MilpStatus::Infeasible).then_some(match (self.searched, self.nodes) {
+            (false, _) => "presolve",
+            (true, 0 | 1) => "root",
+            (true, _) => "tree_exhausted",
+        })
+    }
 }
 
 /// A node-lifecycle checkpoint fired to an attached [`MilpDebugHook`].
@@ -8194,6 +8242,8 @@ fn solve_milp_node_hooked_at(
     let prep = prepare_entry(csc_w, m, n, c, l, u, b, opts);
     let l = prep.l.as_deref().unwrap_or(l);
     let u = prep.u.as_deref().unwrap_or(u);
+    let b = prep.b.as_deref().unwrap_or(b);
+    let probe_tightened = prep.probe_tightened;
     let (n_relaxed, unscalable) = (prep.n_relaxed, prep.unscalable);
     let cutoff_obj = prep.cutoff_obj;
     let n_relaxed_masked = prep.n_relaxed_masked;
@@ -8259,13 +8309,14 @@ fn solve_milp_node_hooked_at(
             // as the caller's).
             if MILP_DEPTH.with(|d| d.get()) == 0 {
                 crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
+                crate::profile::incr_by(crate::profile::Ctr::MilpNoiseProbeCoefs, probe_tightened);
             }
             if unscalable {
                 // Counted for the top-level solve only (see below).
                 if MILP_DEPTH.with(|d| d.get()) == 0 {
                     crate::profile::incr(crate::profile::Ctr::MilpTinyEntryDecert);
                 }
-                withdraw_certificate(&mut res);
+                withdraw_certificate(&mut res, MilpDecert::UnscalableEntry);
             }
             settle_cutoff(&mut res, cutoff_obj, obj_const);
             return (res, false);
@@ -8306,6 +8357,7 @@ fn solve_milp_node_hooked_at(
     // caller's solve never made (#2669).
     if MILP_DEPTH.with(|d| d.get()) == 0 {
         crate::profile::incr_by(crate::profile::Ctr::MilpNoiseEntriesRelaxed, n_relaxed);
+        crate::profile::incr_by(crate::profile::Ctr::MilpNoiseProbeCoefs, probe_tightened);
         crate::profile::incr_by(
             crate::profile::Ctr::MilpNoiseEntriesRelaxedMasked,
             n_relaxed_masked,
@@ -8319,7 +8371,7 @@ fn solve_milp_node_hooked_at(
         if MILP_DEPTH.with(|d| d.get()) == 0 {
             crate::profile::incr(crate::profile::Ctr::MilpTinyEntryDecert);
         }
-        withdraw_certificate(&mut res);
+        withdraw_certificate(&mut res, MilpDecert::UnscalableEntry);
     }
     let confirmed = settle_cutoff(&mut res, cutoff_obj, obj_const);
     let retry = !confirmed && res.stop == MilpStop::None;
@@ -8786,6 +8838,8 @@ fn trusted_sub_mip_infeasible(
     }
     Some(MilpResult {
         status: MilpStatus::Infeasible,
+        decert: None,
+        searched: reduced_nodes > 0 || lp_iters > 0,
         stop: MilpStop::None,
         x: vec![0.0; ns],
         obj: f64::INFINITY,
@@ -10343,6 +10397,29 @@ fn noise_relax_enabled() -> bool {
     })
 }
 
+/// Each row's slack `(column, coefficient)`: a non-structural, continuous, zero-cost
+/// singleton column.
+fn row_slacks(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    ns: usize,
+    c: &[f64],
+    is_int: &[bool],
+) -> Vec<Option<(usize, f64)>> {
+    let (col_ptr, row_idx, vals) = csc.raw();
+    let mut slack: Vec<Option<(usize, f64)>> = vec![None; m];
+    for k in ns..n {
+        if col_ptr[k + 1] - col_ptr[k] == 1 && c[k] == 0.0 && !is_int[k] {
+            let idx = col_ptr[k];
+            if vals[idx] != 0.0 && slack[row_idx[idx]].is_none() {
+                slack[row_idx[idx]] = Some((k, vals[idx]));
+            }
+        }
+    }
+    slack
+}
+
 /// The relaxed problem [`relax_noise_entries`] builds.
 struct NoiseRelaxation {
     csc: SparseCols,
@@ -10403,16 +10480,7 @@ fn relax_noise_entries(
             col_max[j] = col_max[j].max(a);
         }
     }
-    // A row's slack: a non-structural, continuous, zero-cost singleton column.
-    let mut slack: Vec<Option<(usize, f64)>> = vec![None; m];
-    for k in ns..n {
-        if col_ptr[k + 1] - col_ptr[k] == 1 && c[k] == 0.0 && !is_int[k] {
-            let idx = col_ptr[k];
-            if vals[idx] != 0.0 && slack[row_idx[idx]].is_none() {
-                slack[row_idx[idx]] = Some((k, vals[idx]));
-            }
-        }
-    }
+    let slack = row_slacks(csc, m, n, ns, c, &is_int);
     let mut keep = vec![true; vals.len()];
     let mut l_new = l.to_vec();
     let mut u_new = u.to_vec();
@@ -10510,7 +10578,8 @@ fn relax_noise_entries(
 /// kept; every proof is dropped: `Optimal` becomes `Feasible`, `Infeasible` and
 /// `Unbounded` become `NodeLimit` (no claim either way), and the bound becomes
 /// `-inf`.
-fn withdraw_certificate(res: &mut MilpResult) {
+fn withdraw_certificate(res: &mut MilpResult, why: MilpDecert) {
+    res.decert.get_or_insert(why);
     res.status = match res.status {
         MilpStatus::Optimal | MilpStatus::Feasible => MilpStatus::Feasible,
         MilpStatus::Infeasible | MilpStatus::Unbounded | MilpStatus::NodeLimit => {
@@ -10617,6 +10686,7 @@ pub fn milp_presolve_verdict(
     }
     let l = prep.l.as_deref().unwrap_or(l);
     let u = prep.u.as_deref().unwrap_or(u);
+    let b = prep.b.as_deref().unwrap_or(b);
     let ns = o.n_struct;
     let mut is_int = vec![false; ns];
     for &j in &o.integer_cols {
@@ -10635,6 +10705,10 @@ struct PreparedEntry {
     csc: SparseCols,
     l: Option<Vec<f64>>,
     u: Option<Vec<f64>>,
+    /// The right-hand side of the probe-tightened rows ([`prepare_entry_probed`]).
+    b: Option<Vec<f64>>,
+    /// Binary coefficients [`prepare_entry_probed`] tightened.
+    probe_tightened: u64,
     n_relaxed: u64,
     n_relaxed_masked: u64,
     unscalable: bool,
@@ -10661,17 +10735,351 @@ fn prepare_entry(
     // #2591: an entry the gate still withdraws on may be settled over the box a
     // seeded incumbent's cutoff implies (`cutoff_gate_box`); a solve the gate
     // passes is left exactly as it was.
-    if !plain.unscalable || !noise_relax_enabled() || !noise_relax_cutoff_enabled() {
+    if !plain.unscalable || !noise_relax_enabled() {
         return plain;
     }
-    let cut = prepare_entry_over(csc_w, m, n, c, l, u, b, opts, true);
-    if cut.unscalable {
+    let cut = noise_relax_cutoff_enabled()
+        .then(|| prepare_entry_over(csc_w.clone(), m, n, c, l, u, b, opts, true))
+        .filter(|cut| !cut.unscalable);
+    let Some(cut) = cut else {
+        // #2897: last, over the box probing the binaries implies. A heuristic sub-MIP's
+        // certificate is not used, so it is not worth the probes there.
+        if noise_probe_enabled() && !in_sub_mip() {
+            if let Some(p) = prepare_entry_probed(&csc_w, m, n, c, l, u, b, opts) {
+                return p;
+            }
+        }
         return plain;
-    }
+    };
     // Counted in `settle_cutoff`, after the search: this runs before the search's
     // `profile::begin_solve`, which arms profiling from `DISCOPT_PROFILE` and zeroes
     // the per-solve dump, so a count here read 0 on a solve the relaxation settled.
     cut
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests pin `DISCOPT_MILP_NOISE_PROBE` without touching the process environment.
+    static FORCE_NOISE_PROBE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DISCOPT_MILP_NOISE_PROBE` (#2897, read per call, garbage refused): whether a solve
+/// the #1296 gate would withdraw is first retried over a probed box with its big-M
+/// coefficients tightened ([`prepare_entry_probed`]). **Default ON**; `=0` is the
+/// opt-out. Only a solve that would otherwise report `bound = -inf` can change.
+fn noise_probe_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_NOISE_PROBE.with(|f| f.get()) {
+        return v;
+    }
+    match std::env::var("DISCOPT_MILP_NOISE_PROBE") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" | "" => false,
+            other => {
+                panic!("DISCOPT_MILP_NOISE_PROBE={other:?} is not recognized (expected 1 or 0)")
+            }
+        },
+    }
+}
+
+/// Matrix nonzeros [`probed_gate_box`] may touch, counted as probes times `nnz`. A work
+/// count, not a clock, so the box does not depend on machine speed.
+const NOISE_PROBE_WORK: usize = 20_000_000;
+
+/// The box implied by the rows and by both settings of the binaries around the entries
+/// the #1296 gate rejects (#2897).
+///
+/// Each binary `z` is propagated at 0 and at 1 ([`fbbt_rows`]) and the current box is
+/// cut down to the hull of the two results. Every feasible point has `z = 0` or
+/// `z = 1`, so it lies in one of the two boxes and hence in the hull: the result is a
+/// superset of the feasible set, which is all [`relax_noise_entries`] and
+/// [`tighten_big_m`] need. A side proven empty is not used to fix anything.
+///
+/// Plain propagation cannot see this: on a ReLU neuron `h <= w x + b + M (1 - z)`,
+/// `h <= M z`, either row alone bounds `h` only by about `M`, while the two settings
+/// bound it by 0 and by `max(w x + b)`.
+///
+/// The binaries probed are those sharing a row with a column of a rejected entry's row,
+/// in index order, for two rounds (a second layer's box needs the first layer's).
+#[allow(clippy::too_many_arguments)]
+fn probed_gate_box(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &MilpOptions,
+    is_int: &[bool],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let (col_ptr, row_idx, vals) = csc.raw();
+    let first = fbbt_rows(csc, m, n, l, u, b, is_int, opts.simplex.tol);
+    if first.infeasible {
+        return None;
+    }
+    let (mut bl, mut bu) = (first.l, first.u);
+    let mut row_max = vec![0.0f64; m];
+    let mut col_max = vec![0.0f64; n];
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for j in 0..n {
+        for idx in col_ptr[j]..col_ptr[j + 1] {
+            let (i, a) = (row_idx[idx], vals[idx].abs());
+            row_max[i] = row_max[i].max(a);
+            col_max[j] = col_max[j].max(a);
+            rows[i].push(j);
+        }
+    }
+    let mut near_row = vec![false; m];
+    for j in 0..n {
+        let noisy = (col_ptr[j]..col_ptr[j + 1]).filter(|&idx| {
+            let (i, a) = (row_idx[idx], vals[idx].abs());
+            a != 0.0 && (a < MAX_LINE_RANGE * row_max[i] || a < MAX_LINE_RANGE * col_max[j])
+        });
+        for i in noisy.map(|idx| row_idx[idx]) {
+            for &k in &rows[i] {
+                for near in col_ptr[k]..col_ptr[k + 1] {
+                    near_row[row_idx[near]] = true;
+                }
+            }
+        }
+    }
+    let mut cand = vec![false; n];
+    for i in (0..m).filter(|&i| near_row[i]) {
+        for &j in &rows[i] {
+            cand[j] |= is_int[j] && l[j] == 0.0 && u[j] == 1.0;
+        }
+    }
+    let cand: Vec<usize> = (0..n).filter(|&j| cand[j]).collect();
+    let mut probes_left = NOISE_PROBE_WORK / vals.len().max(1);
+    for _round in 0..2 {
+        let mut moved = false;
+        for &j in &cand {
+            if bl[j] == bu[j] {
+                continue;
+            }
+            if probes_left < 2 {
+                return Some((bl, bu));
+            }
+            probes_left -= 2;
+            let side = |v: f64| {
+                let (mut pl, mut pu) = (bl.clone(), bu.clone());
+                (pl[j], pu[j]) = (v, v);
+                fbbt_rows(csc, m, n, &pl, &pu, b, is_int, opts.simplex.tol)
+            };
+            let (z0, z1) = (side(0.0), side(1.0));
+            if z0.infeasible || z1.infeasible {
+                continue;
+            }
+            for k in 0..n {
+                let (lo, hi) = (z0.l[k].min(z1.l[k]), z0.u[k].max(z1.u[k]));
+                if lo > bl[k] {
+                    bl[k] = lo;
+                    moved = true;
+                }
+                if hi < bu[k] {
+                    bu[k] = hi;
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    Some((bl, bu))
+}
+
+/// Tighten the binary coefficients of the one-sided rows over `bl`/`bu`, a box every
+/// feasible point lies in (#2897). Returns the new matrix, right-hand side and the
+/// number of coefficients changed, `None` when there are none.
+///
+/// For a row `r x + a z <= U` with `z` binary and `R >= max r x` over the box:
+/// * `a > 0`: at `z = 0` the row has room `d = U - R`; `(a, U)` becomes `(a - d, U - d)`;
+/// * `a < 0`: at `z = 1` it has room `d = U - a - R`; `a` becomes `a + d`.
+///
+/// `d` is capped at `|a|`. At the other setting the row is unchanged, and at the loose
+/// one it still admits every point of the box, so no feasible point is cut. For every
+/// `z` in `[0, 1]` the new row implies the old one, so a point accepted on it satisfies
+/// the caller's row. Rounding only ever leaves the new row looser, by an ulp. A `>=` row
+/// is the negated case. The slack keeps its bounds, so its value changes; `bl`/`bu` do
+/// not describe it afterwards.
+#[allow(clippy::too_many_arguments)]
+fn tighten_big_m(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    is_int: &[bool],
+    slack: &[Option<(usize, f64)>],
+    bl: &[f64],
+    bu: &[f64],
+) -> Option<(SparseCols, Vec<f64>, u64)> {
+    let (col_ptr, row_idx, vals) = csc.raw();
+    let mut vals = vals.to_vec();
+    let mut b_new = b.to_vec();
+    let mut rows: Vec<Vec<(usize, usize)>> = vec![Vec::new(); m];
+    for j in 0..n {
+        for idx in col_ptr[j]..col_ptr[j + 1] {
+            rows[row_idx[idx]].push((j, idx));
+        }
+    }
+    let mut changed = 0u64;
+    for i in 0..m {
+        let Some((k, s)) = slack[i] else { continue };
+        // Which end of the slack's range is closed: exactly one, or the row is a range,
+        // an equation or free.
+        let (lo_closed, hi_closed) = (l[k] > -INF, u[k] < INF);
+        if lo_closed == hi_closed {
+            continue;
+        }
+        let end = if lo_closed { l[k] } else { u[k] };
+        // `r x = b - s z_k`: an upper limit when `s` and the closed end agree in sense.
+        let upper = (s > 0.0) == lo_closed;
+        let sg = if upper { 1.0 } else { -1.0 };
+        for p in 0..rows[i].len() {
+            let (j, idx) = rows[i][p];
+            if j == k || !is_int[j] || l[j] != 0.0 || u[j] != 1.0 {
+                continue;
+            }
+            let a = sg * vals[idx];
+            if a == 0.0 {
+                continue;
+            }
+            // R, rounded up, over every other column.
+            let mut r = 0.0f64;
+            for &(q, qi) in &rows[i] {
+                if q == j || q == k || vals[qi] == 0.0 {
+                    continue;
+                }
+                let aq = sg * vals[qi];
+                let x = if aq > 0.0 { bu[q] } else { bl[q] };
+                if x.abs() >= INF {
+                    r = f64::INFINITY;
+                    break;
+                }
+                r = add_up(r, mul_up(aq, x));
+            }
+            if !r.is_finite() {
+                continue;
+            }
+            // The row's limit in its `<=` sense, rounded down.
+            let lim = add_down(sg * b_new[i], mul_down(-sg * s, end));
+            let room = if a > 0.0 { lim } else { add_down(lim, -a) };
+            let d = add_down(room, -r).min(a.abs());
+            if d <= 1e-3 * a.abs() {
+                continue;
+            }
+            if a > 0.0 {
+                vals[idx] = sg * add_down(a, -d);
+                b_new[i] = sg * add_up(sg * b_new[i], -d);
+            } else {
+                vals[idx] = sg * add_down(a, d);
+            }
+            changed += 1;
+        }
+    }
+    if changed == 0 {
+        return None;
+    }
+    let mut cp = Vec::with_capacity(n + 1);
+    let (mut ri, mut vv) = (Vec::new(), Vec::new());
+    cp.push(0usize);
+    for j in 0..n {
+        for idx in col_ptr[j]..col_ptr[j + 1] {
+            if vals[idx] != 0.0 {
+                ri.push(row_idx[idx]);
+                vv.push(vals[idx]);
+            }
+        }
+        cp.push(ri.len());
+    }
+    Some((SparseCols::from_csc(cp, ri, vv), b_new, changed))
+}
+
+/// The entry stage of a solve the #1296 gate would withdraw, retried over the probed box
+/// (#2897); `None` when that does not settle the gate, and the solve is then exactly
+/// what it was.
+///
+/// The gate rejects an entry that is noise next to its row's largest one yet can move
+/// the row. On a big-M model both halves are the big-M's doing: it is the row's largest
+/// entry, and it leaves the other columns' boxes about `M` wide. So the binaries are
+/// probed for the box the model really has ([`probed_gate_box`]), the big-M
+/// coefficients are tightened over it ([`tighten_big_m`], an exact reformulation), and
+/// what is still noise is relaxed as usual ([`relax_noise_entries`]). As for the cutoff
+/// box, the probed box only helps tighten and relax: an entry left in the matrix is
+/// judged over the rows' own box.
+///
+/// Measured on the issue's model (two hidden layers, M = 100, weights down to 1.1e-9):
+/// two entries of one row, 1.14e-9 and 5.72e-9 on `h in [0, 100]`, moved it by 1.1e-7
+/// and 5.7e-7 and withdrew the certificate of a search that had closed its gap.
+#[allow(clippy::too_many_arguments)]
+fn prepare_entry_probed(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &MilpOptions,
+) -> Option<PreparedEntry> {
+    let ns = opts.n_struct.min(n);
+    let mut is_int = vec![false; n];
+    for &j in &opts.integer_cols {
+        if j < ns {
+            is_int[j] = true;
+        }
+    }
+    let (mut bl, mut bu) = probed_gate_box(csc, m, n, l, u, b, opts, &is_int)?;
+    let slack = row_slacks(csc, m, n, ns, c, &is_int);
+    let (csc, b_new, probe_tightened) =
+        match tighten_big_m(csc, m, n, l, u, b, &is_int, &slack, &bl, &bu) {
+            Some((t, bt, k)) => (t, Some(bt), k),
+            None => (csc.clone(), None, 0),
+        };
+    let b = b_new.as_deref().unwrap_or(b);
+    // The tightened rows moved their slacks: back to the declared bounds.
+    for &(k, _) in slack.iter().flatten() {
+        (bl[k], bu[k]) = (l[k], u[k]);
+    }
+    let (csc, lr, ur, n_relaxed, n_relaxed_masked) =
+        match relax_noise_entries(&csc, m, n, c, l, u, b, &bl, &bu, opts) {
+            Some(r) => (
+                r.csc,
+                Some(r.l),
+                Some(r.u),
+                r.relaxed as u64,
+                r.relaxed_by_mask as u64,
+            ),
+            None => (csc, None, None, 0, 0),
+        };
+    let (gl, gu) = tiny_entry_gate_box(
+        &csc,
+        m,
+        n,
+        lr.as_deref().unwrap_or(l),
+        ur.as_deref().unwrap_or(u),
+        b,
+        opts,
+    );
+    if has_unscalable_tiny_entry(&csc, m, n, &gl, &gu, b) {
+        return None;
+    }
+    Some(PreparedEntry {
+        csc,
+        l: lr,
+        u: ur,
+        b: b_new,
+        probe_tightened,
+        n_relaxed,
+        n_relaxed_masked,
+        unscalable: false,
+        cutoff_obj: None,
+    })
 }
 
 /// [`prepare_entry`] over the rows' implied box, or (`cutoff`) that box cut down
@@ -10743,6 +11151,8 @@ fn prepare_entry_over(
         csc: csc_w,
         l: l_relaxed,
         u: u_relaxed,
+        b: None,
+        probe_tightened: 0,
         n_relaxed,
         n_relaxed_masked,
         unscalable,
@@ -10776,7 +11186,7 @@ fn settle_cutoff(res: &mut MilpResult, cutoff_obj: Option<f64>, obj_const: f64) 
         if MILP_DEPTH.with(|d| d.get()) == 0 {
             crate::profile::incr(crate::profile::Ctr::MilpNoiseRelaxCutoffWithdrawn);
         }
-        withdraw_certificate(res);
+        withdraw_certificate(res, MilpDecert::CutoffUnconfirmed);
     }
     kept
 }
@@ -10895,6 +11305,8 @@ fn solve_milp_node_search(
     let Some(rb) = root_box(&csc_w, m, n, l, u, b, opts, &is_int, &is_int_full) else {
         return MilpResult {
             status: MilpStatus::Infeasible,
+            decert: None,
+            searched: false,
             stop: MilpStop::None,
             x: vec![0.0; ns],
             obj: f64::INFINITY,
@@ -15164,6 +15576,8 @@ fn solve_milp_node_search(
     }
     let mut res = MilpResult {
         status,
+        decert: None,
+        searched: true,
         stop,
         x,
         obj,
@@ -15189,7 +15603,7 @@ fn solve_milp_node_search(
     // wrong, so nothing derived from the tree's bound is a certificate.
     if stats.bound_contradicted {
         crate::profile::incr(crate::profile::Ctr::MilpBoundContradictedDecert);
-        withdraw_certificate(&mut res);
+        withdraw_certificate(&mut res, MilpDecert::BoundContradicted);
     }
     // #2136 backstop: every gap test, cutoff and the incumbent cap on the bound
     // use the tree's incumbent VALUE, while `res.obj` is the recomputed `cᵀx` of
@@ -15204,7 +15618,7 @@ fn solve_milp_node_search(
     // meant to reason about which direction it caught.
     if has_inc && incumbent_misvalued(res.obj, stats.incumbent_value) {
         crate::profile::incr(crate::profile::Ctr::MilpIncumbentMisvaluedDecert);
-        withdraw_certificate(&mut res);
+        withdraw_certificate(&mut res, MilpDecert::IncumbentMisvalued);
     }
     res
 }
@@ -15285,6 +15699,8 @@ fn highs_search_result(
     );
     let mut res = MilpResult {
         status,
+        decert: None,
+        searched: true,
         stop: match o.stop {
             None => MilpStop::None,
             Some(highs_env::Stop::Nodes) => MilpStop::Nodes,
@@ -15327,7 +15743,7 @@ fn highs_search_result(
     }
     if has_inc && incumbent_misvalued(res.obj, tree_v) {
         crate::profile::incr(crate::profile::Ctr::MilpIncumbentMisvaluedDecert);
-        withdraw_certificate(&mut res);
+        withdraw_certificate(&mut res, MilpDecert::IncumbentMisvalued);
     }
     res
 }
@@ -19795,6 +20211,8 @@ mod tests {
     fn reduced_result(status: MilpStatus, obj: f64, bound: f64) -> MilpResult {
         MilpResult {
             status,
+            decert: None,
+            searched: true,
             stop: MilpStop::None,
             x: Vec::new(),
             obj,
@@ -29630,8 +30048,9 @@ mod tiny_entry_tests {
             let mut r = big_m(0.1);
             let (x, obj, nodes) = (r.x.clone(), r.obj, r.nodes);
             r.status = from;
-            withdraw_certificate(&mut r);
+            withdraw_certificate(&mut r, MilpDecert::UnscalableEntry);
             assert_eq!(r.status, to);
+            assert_eq!(r.decert, Some(MilpDecert::UnscalableEntry));
             assert_eq!(r.bound, f64::NEG_INFINITY);
             assert_eq!((r.x.clone(), r.obj, r.nodes), (x, obj, nodes));
         }
@@ -29848,6 +30267,177 @@ mod tiny_entry_tests {
             let r = solve_milp_hooked(csc, 1, 3, &[-1.0, 3.0, 0.0], &l, &u, &b, 0.0, &o, None);
             assert!(r.x[0] - big * r.x[1] <= 1e-6, "M {big:e}: {r:?}");
             assert!(r.bound <= -7.0 + 1e-6, "M {big:e}: {r:?}");
+        }
+    }
+
+    /// One ReLU neuron `h = max(0, w x + 1.5)`, `x` in [-1, 1], as big-M rows, read out
+    /// through a second row that carries `h` at weight `eps`: `y <= eps h + 0.5 + M (1 - q)`,
+    /// `y <= M q`. `max y - 0.1 q` is `0.4 + 3.5 eps` (`w = 2`, `x = 1`, `z = q = 1`).
+    /// Columns: x, h, z, y, q, then one slack per row.
+    #[allow(clippy::type_complexity)]
+    fn relu_noise(big: f64, eps: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let (m, ns) = (5, 5);
+        #[rustfmt::skip]
+        let a = [
+            // x    h     z     y    q
+            [ 2.0, -1.0, 0.0,  0.0, 0.0], // h >= 2 x + 1.5
+            [-2.0,  1.0, big,  0.0, 0.0], // h <= 2 x + 1.5 + M (1 - z)
+            [ 0.0,  1.0, -big, 0.0, 0.0], // h <= M z
+            [ 0.0, -eps, 0.0,  1.0, big], // y <= eps h + 0.5 + M (1 - q)
+            [ 0.0,  0.0, 0.0,  1.0, -big], // y <= M q
+        ];
+        let mut dense = Vec::new();
+        for (i, r) in a.iter().enumerate() {
+            dense.extend_from_slice(r);
+            dense.extend((0..m).map(|k| f64::from(u8::from(k == i))));
+        }
+        let mut c = vec![0.0; ns + m];
+        (c[3], c[4]) = (-1.0, 0.1);
+        let mut l = vec![0.0; ns + m];
+        l[0] = -1.0;
+        let mut u = vec![INF; ns + m];
+        (u[0], u[1], u[2], u[3], u[4]) = (1.0, big, 1.0, big, 1.0);
+        let b = vec![-1.5, 1.5 + big, 0.0, 0.5 + big, 0.0];
+        (dense, c, l, u, b)
+    }
+
+    fn solve_relu_noise(big: f64, eps: f64, probe: bool) -> MilpResult {
+        let (dense, c, l, u, b) = relu_noise(big, eps);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_NOISE_PROBE.with(|f| f.set(None));
+            }
+        }
+        FORCE_NOISE_PROBE.with(|f| f.set(Some(probe)));
+        let _r = Reset;
+        solve_milp_hooked(
+            SparseCols::from_dense(&dense, 5, 10),
+            5,
+            10,
+            &c,
+            &l,
+            &u,
+            &b,
+            0.0,
+            &opts(5, vec![2, 4]),
+            None,
+        )
+    }
+
+    #[test]
+    fn probed_big_m_model_keeps_its_certificate_2897() {
+        // Noise next to M, worth more than the 1e-7 relaxation cap over `h <= M`.
+        for (big, eps) in [(1e2, 5e-9), (1e4, 5e-7), (1e6, 1e-5), (1e8, 1e-3)] {
+            let off = solve_relu_noise(big, eps, false);
+            assert_eq!(
+                off.decert,
+                Some(MilpDecert::UnscalableEntry),
+                "M {big:e}: {off:?}"
+            );
+            assert_eq!(off.bound, f64::NEG_INFINITY);
+            let r = solve_relu_noise(big, eps, true);
+            let opt = -(0.4 + 3.5 * eps);
+            assert_eq!(r.status, MilpStatus::Optimal, "M {big:e}: {r:?}");
+            assert_eq!(r.decert, None);
+            assert!((r.obj - opt).abs() < 1e-6, "M {big:e}: {} vs {opt}", r.obj);
+            assert!(
+                r.bound <= opt + 1e-9 && r.bound >= opt - 1e-6,
+                "M {big:e}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn probing_does_not_certify_the_1296_witness_2897() {
+        // `y` really reaches 1e11 there, so no box makes the entry negligible.
+        let r = big_m(1e-11);
+        assert_ne!(r.status, MilpStatus::Optimal, "{r:?}");
+        assert_eq!(r.bound, f64::NEG_INFINITY);
+        assert_eq!(r.decert, Some(MilpDecert::UnscalableEntry));
+    }
+
+    #[test]
+    fn tightened_big_m_rows_keep_the_integer_points_and_imply_the_originals_2897() {
+        // Random one-sided rows over two binaries and two boxed continuous columns.
+        // Every sampled point of the box with binary z: same verdict on both rows. Every
+        // point with fractional z the new row accepts: accepted by the old one.
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |lo: f64, hi: f64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            lo + (hi - lo) * ((s >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        let (mut tightened, mut kept, mut implied) = (0u64, 0usize, 0usize);
+        for case in 0..400 {
+            let le = case % 2 == 0;
+            let sg = if le { 1.0 } else { -1.0 };
+            let row: Vec<f64> = vec![
+                sg * rnd(-40.0, 40.0),
+                sg * rnd(-40.0, 40.0),
+                rnd(-2.0, 2.0),
+                rnd(-2.0, 2.0),
+                sg,
+            ];
+            let b = [sg * rnd(-5.0, 45.0)];
+            let l = [0.0, 0.0, -1.0, 0.0, 0.0];
+            let u = [1.0, 1.0, 2.0, 3.0, INF];
+            let is_int = [true, true, false, false, false];
+            let csc = SparseCols::from_dense(&row, 1, 5);
+            let slack = row_slacks(&csc, 1, 5, 4, &[0.0; 5], &is_int);
+            assert!(slack[0].is_some());
+            let Some((t, bt, k)) = tighten_big_m(&csc, 1, 5, &l, &u, &b, &is_int, &slack, &l, &u)
+            else {
+                continue;
+            };
+            tightened += k;
+            let mut new = [0.0f64; 5];
+            for (j, v) in new.iter_mut().enumerate() {
+                *v = t.col(j).1.first().copied().unwrap_or(0.0);
+            }
+            // Violation of `sg * (r x) <= sg * b`.
+            let viol = |r: &[f64], b: f64, x: &[f64; 4]| {
+                sg * ((0..4).map(|j| r[j] * x[j]).sum::<f64>() - b)
+            };
+            for q in 0..200 {
+                let y = [rnd(-1.0, 2.0), rnd(0.0, 3.0)];
+                let z = [rnd(0.0, 1.0), rnd(0.0, 1.0)];
+                let x = if q % 2 == 0 {
+                    [z[0].round(), z[1].round(), y[0], y[1]]
+                } else {
+                    [z[0], z[1], y[0], y[1]]
+                };
+                let (old_v, new_v) = (viol(&row, b[0], &x), viol(&new, bt[0], &x));
+                if q % 2 == 0 && old_v <= 0.0 {
+                    kept += 1;
+                    assert!(new_v <= 1e-9, "case {case}: cut {x:?} by {new_v}");
+                }
+                if new_v <= 0.0 {
+                    implied += 1;
+                    assert!(old_v <= 1e-9, "case {case}: admitted {x:?}, off by {old_v}");
+                }
+            }
+        }
+        assert!(
+            tightened > 100 && kept > 1000 && implied > 1000,
+            "{tightened} {kept} {implied}"
+        );
+    }
+
+    #[test]
+    fn infeasible_verdicts_name_their_proof_2900() {
+        let mut r = big_m(0.1);
+        assert_eq!(r.infeasible_provenance(), None);
+        r.status = MilpStatus::Infeasible;
+        for (searched, nodes, how) in [
+            (false, 0, "presolve"),
+            (true, 0, "root"),
+            (true, 1, "root"),
+            (true, 2, "tree_exhausted"),
+        ] {
+            (r.searched, r.nodes) = (searched, nodes);
+            assert_eq!(r.infeasible_provenance(), Some(how));
         }
     }
 

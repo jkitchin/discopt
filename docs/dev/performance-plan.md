@@ -29603,3 +29603,46 @@ reference, 23 certified; the one missing is `chenery`, which ran beside a test r
 `chenery` is close to its limit too: its 4,677 nodes took 11 to 13 s of the 13.4 s the kernel gets
 out of 30 s. On a slower host it certified at 30 s in 0 of 3 runs after the merge of 0.18.0 and 1 of 2
 before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was still open.
+
+## 228. #2897: big-M rows whose tiny weights withdrew a finished search's certificate (2026-12-24)
+
+**Problem.** The #1296 gate withdraws a MILP certificate when an entry below 1e-10 of its row's
+largest one could still move the row by more than 1e-7. On a big-M row both halves come from M: it
+is the row's largest entry, and it leaves the other columns' boxes about M wide. The issue's model
+(two hidden ReLU layers, M = 100) has two such entries in one row, 1.14e-9 and 5.72e-9 on
+`h in [0, 100]`. The search closed its gap and then reported no bound, without saying why.
+
+**Change.** `DISCOPT_MILP_NOISE_PROBE` (default ON, `=0` opts out). When the gate would withdraw, the
+binaries near the rejected entries are probed at 0 and 1, the hull of the two boxes replaces the
+rows' own box, and the big-M coefficients are tightened over it (exact for integer points). What is
+still noise is relaxed as before. If the gate still rejects, the solve is what it was. A withdrawal
+now names its reason in `solver_stats` (`milp/certificate_withdrawn_*`), in either arm.
+
+**Panel.** `python discopt_benchmarks/scripts/noise_probe_panel.py 24`, on this change over
+`117479e`: 288 generated models (24 seeds, M = 1e2 to 1e8), 20 s, OFF then ON per model, checked
+against the tight-M model solved by HiGHS (907 comparisons, no model without an oracle).
+
+| family | certified OFF | certified ON | of |
+|---|---|---|---|
+| one hidden layer | 62 | 62 | 96 |
+| two hidden layers | 25 | 95 | 96 |
+| fixed charge with leakage | 1 | 16 | 96 |
+
+85 certificates gained, 0 lost. All 85 agree with the oracle. OFF withdrew 165 solves; the other 123
+are identical in both arms. Wall 21.5 s OFF, 17.6 s ON (a test run shared the machine). Most
+fixed-charge models stay withdrawn because their entries, up to 1e-5 on a column in [0, 100],
+really can move the row.
+
+**Corpus.** The 74 in-repo `.nl` models and the `.mps` fixtures under 300 kB (128 in all), 4 s: 111
+identical. 13 differ at the time limit. Of the other four, `relu_M100` (the issue's model) goes from
+no bound to certified, and `fac2`, `nvs09` and `nvs13` differed in node count only; repeated alone,
+OFF and ON agree there node for node.
+
+**Open: wrong bounds the gate never sees.** Three one-layer models gave a wrong bound or point in
+both arms, identically, because no entry of theirs is rejected. At M = 1e4, seed 6 is certified at a
+bound of 1.3052198 against a true maximum of 1.3052271 (5.6e-6 relative, above the 1e-6 the
+engine aims for). At M = 1e8 the same net reports 1.133 as its bound, uncertified. Turning off
+presolve, coefficient tightening and both noise passes does not fix the M = 1e8 case: the search
+then certifies 1.0939. HiGHS's MIP search reports a false optimum there too (1.2521), which
+discopt's HiGHS route refutes with a verified point (#1509). The Rust route has no such check. Not
+root-caused here.

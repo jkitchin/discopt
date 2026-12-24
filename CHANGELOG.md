@@ -24,6 +24,25 @@ The release procedure that produces these entries is documented in
   extension is reported as `STALE EXTENSION`, and fails only a PR that changes the Rust or the
   wheel. v0.18.0 was held up by a change that broke five
   examples on wasm32 and had passed every check.
+- **The default LP/MILP route says how it proved a model infeasible (#2900).**
+  `algorithm_route` and `solver_stats` carry `milp/infeasible_provenance` (`presolve`, `root`
+  or `tree-exhausted`) and `lp/infeasible_provenance`, as the HiGHS route's already did. A
+  MILP search whose certificate was withdrawn now names the reason in
+  `milp/certificate_withdrawn_*` (#2897).
+
+### Fixed
+
+- **Big-M MILPs with some tiny coefficients are certified by default again (#2897).** The
+  Rust engine finished the search, then reported `feasible` with no bound, because a weight
+  near 1e-9 beside M = 100 looked able to matter over a variable range that only M made wide.
+  It now works out the real range by probing the binaries and tightens M first. Only solves
+  that would have ended without a bound are affected; `DISCOPT_MILP_NOISE_PROBE=0` turns it off.
+- **`lp/iters` counts the simplex iterations of a presolved LP (#2898).** It reported only the
+  clean-up after presolve, usually 0.
+- **No "`DISCOPT_RECENTRE` is set" warning when it is not (#2899).** A model recentring cannot
+  handle now logs an INFO message unless the variable was set explicitly.
+- **Docs, docstrings and the root-presolve log line no longer name HiGHS as the default LP/MILP
+  engine (#2900).**
 
 ## [0.18.0] - 2026-12-24
 

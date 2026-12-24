@@ -1759,7 +1759,8 @@ pub fn solve_milp_csc_py<'py>(
 thread_local! {
     /// Per-solve counters of the last MILP-driver solve on this thread
     /// (`run_milp_hooked`): `(root_cut_rows, strong_probe_lps)`.
-    static LAST_MILP_STATS: std::cell::Cell<Option<(usize, usize, usize, usize, &'static str, usize, usize, usize)>> =
+    #[allow(clippy::type_complexity)]
+    static LAST_MILP_STATS: std::cell::Cell<Option<(usize, usize, usize, usize, &'static str, usize, usize, usize, Option<&'static str>, Option<&'static str>)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -1777,6 +1778,8 @@ pub(crate) fn record_last_milp_stats(res: &discopt_core::bnb::milp_driver::MilpR
             res.lazy_bound_pruned,
             res.lazy_heur_skipped,
             res.lazy_early_incumbents,
+            res.decert.map(|d| d.as_str()),
+            res.infeasible_provenance(),
         )));
     });
 }
@@ -1797,7 +1800,18 @@ pub fn milp_last_solve_stats_py(
     take: bool,
 ) -> PyResult<Option<Bound<'_, pyo3::types::PyDict>>> {
     let got = LAST_MILP_STATS.with(|c| if take { c.take() } else { c.get() });
-    let Some((rows, probes, bh_calls, bh_raised, stop, lazy_pruned, heur_skipped, early_inc)) = got
+    let Some((
+        rows,
+        probes,
+        bh_calls,
+        bh_raised,
+        stop,
+        lazy_pruned,
+        heur_skipped,
+        early_inc,
+        decert,
+        infeasible_by,
+    )) = got
     else {
         return Ok(None);
     };
@@ -1814,6 +1828,12 @@ pub fn milp_last_solve_stats_py(
     d.set_item("lazy_bound_pruned", lazy_pruned)?;
     d.set_item("lazy_heur_skipped", heur_skipped)?;
     d.set_item("lazy_early_incumbents", early_inc)?;
+    // #2897: why the certificate was withdrawn ("unscalable_entry",
+    // "bound_contradicted", "incumbent_misvalued", "cutoff_unconfirmed"), or None.
+    d.set_item("decertified", decert)?;
+    // #2900: how an infeasible verdict was reached ("presolve", "root",
+    // "tree_exhausted"), or None for any other status.
+    d.set_item("infeasible_provenance", infeasible_by)?;
     Ok(Some(d))
 }
 
