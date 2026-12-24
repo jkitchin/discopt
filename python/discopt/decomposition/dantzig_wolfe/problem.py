@@ -3,7 +3,7 @@
 A :class:`RowModel` is the declared model read row by row in minimization form. Linear
 rows keep their coefficients; a nonlinear row keeps only its columns, because it lives
 in one block and is priced through the model itself. Given a set of *coupling* rows,
-:func:`build_reformulation` splits the rest into independent blocks
+:func:`build_reformulation` splits the rest into independent blocks::
 
     min  c0 + sum_k c_k x_k + f_k(x_k) + c_s x_s
     s.t. sum_k A_k x_k + A_s x_s  (<=, >=, ==)  b        (coupling, stays in the master)

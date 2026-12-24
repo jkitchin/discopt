@@ -1,5 +1,7 @@
 """The restricted master LP: coupling rows, added rows, convexity rows, columns.
 
+In full::
+
     min   sum_p cost_p lambda_p + c_s x_s
     s.t.  sum_p a_p lambda_p + A_s x_s  <sense>  b          (coupling)
           sum_p row(p) lambda_p + ...   <sense>  rhs         (cuts, branching rows)
