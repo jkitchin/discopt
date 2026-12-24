@@ -1851,8 +1851,18 @@ pub fn solve_equality_presolved(
         crate::profile::incr(crate::profile::Ctr::LpPresolveFarkasRefused);
         return None;
     }
-    if !red_accepted || red.status != LpStatus::Optimal || red.basis.col_status.len() != rn {
+    if red.status != LpStatus::Optimal || red.basis.col_status.len() != rn {
         return None;
+    }
+    // #2894: a reduced optimum that misses its own audit still gives a start. Only its
+    // basis is used, and the solve of the given LP below audits its own answer. The miss is
+    // typically under 10 times the tolerance, from undoing the scaling; declining left
+    // slow node LPs to the cold primal, up to 13 s each, where the solve below needs a few
+    // dozen pivots.
+    if !red_accepted {
+        crate::profile::incr(crate::profile::Ctr::LpPresolveUnauditedStart);
+        #[cfg(test)]
+        tests::UNAUDITED_STARTS.with(|c| c.set(c.get() + 1));
     }
     let t = std::time::Instant::now();
     let (post, _x, _y) = p.postsolve(&lp, &red.x[..p.lp.n], &red.dual, &red.basis);
@@ -1904,6 +1914,11 @@ pub fn solve_equality_presolved(
     // #2898: the answer took the reduced solve's pivots too, and the cleanup's alone is
     // usually 0.
     sol.iters += run.reduced_iters;
+    // A start taken without an audited reduced optimum answers only with an optimum;
+    // otherwise the caller solves the LP its usual way, as it did before #2894.
+    if !red_accepted && sol.status != LpStatus::Optimal {
+        return None;
+    }
     Some((sol, run))
 }
 
@@ -1943,6 +1958,87 @@ mod tests {
     }
 
     const INFV: f64 = f64::INFINITY;
+
+    thread_local! {
+        /// Reduced optima that missed their audit and were used as a start (#2894).
+        pub(super) static UNAUDITED_STARTS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// #2894: a reduced optimum that misses its own audit is a start for the given LP, and
+    /// what comes back is that LP's own audited optimum.
+    #[test]
+    fn a_reduced_optimum_that_misses_its_audit_still_starts_the_given_lp_2894() {
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        UNAUDITED_STARTS.with(|c| c.set(0));
+        let (mut used, mut tried) = (0usize, 0usize);
+        for _ in 0..3000 {
+            let (n, m) = (12, 9);
+            // Badly scaled rows and columns, so undoing the scaling magnifies a miss.
+            let rs: Vec<f64> = (0..m).map(|_| 10f64.powf(8.0 * rnd() - 4.0)).collect();
+            let cs: Vec<f64> = (0..n).map(|_| 10f64.powf(8.0 * rnd() - 4.0)).collect();
+            let x0: Vec<f64> = (0..n).map(|j| rnd() / cs[j]).collect();
+            let (mut rows, mut lo, mut up) = (vec![], vec![], vec![]);
+            for r in rs.iter().take(m) {
+                let mut row = vec![];
+                for (j, cj) in cs.iter().enumerate() {
+                    if rnd() < 0.4 {
+                        row.push((j, (2.0 * rnd() - 1.0) * r * cj));
+                    }
+                }
+                let act: f64 = row.iter().map(|&(j, a)| a * x0[j]).sum();
+                lo.push(-INFV);
+                up.push(act + 0.1 * rnd() * r);
+                rows.push(row);
+            }
+            // A singleton row, so presolve has something to remove.
+            rows.push(vec![(0, cs[0])]);
+            lo.push(-INFV);
+            up.push(0.9f64.max(x0[0] * cs[0]));
+            let c = (0..n).map(|j| (2.0 * rnd() - 1.0) * cs[j]).collect();
+            let u = (0..n).map(|j| 1.0 / cs[j]).collect();
+            let given = lp(n, rows, lo, up, c, vec![0.0; n], u);
+            let (sp, m, n, c, l, u, b) = equality_form(&given);
+            let before = UNAUDITED_STARTS.with(|c| c.get());
+            let o = opts();
+            // A loose reduced solve misses the audit, which keeps its own tolerance.
+            let loose = SimplexOptions {
+                tol: 1e-3,
+                ..opts()
+            };
+            let got = solve_equality_presolved(&sp, m, n, &c, &l, &u, &b, &loose, &o);
+            tried += 1;
+            if UNAUDITED_STARTS.with(|c| c.get()) == before {
+                continue;
+            }
+            let Some((sol, _)) = got else { continue };
+            if sol.status != LpStatus::Optimal {
+                continue;
+            }
+            assert!(super::super::primal::point_passes_original_audit(
+                &sol.x, &sp, m, n, &b, &l, &u
+            ));
+            let (status, obj) = cold(&given);
+            assert_eq!(status, LpStatus::Optimal);
+            assert!(
+                (sol.obj - obj).abs() <= 1e-6 * (1.0 + obj.abs()),
+                "{} vs {obj}",
+                sol.obj
+            );
+            used += 1;
+        }
+        eprintln!("used {used} of {tried}");
+        assert!(
+            used >= 1,
+            "no reduced optimum missed its audit in {tried} LPs"
+        );
+    }
 
     /// Each rule on an LP built so the rule fires and its undo has a decision to
     /// make: the postsolved basis must be a start the original LP accepts as optimal

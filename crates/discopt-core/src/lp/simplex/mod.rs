@@ -113,6 +113,12 @@ pub struct SimplexOptions {
     /// Exists so a test can drive a deterministic, small cap without depending on
     /// LP size; production always leaves it `None`.
     pub warm_stall_cap_override: Option<usize>,
+    /// #2894: `Some(k)` lets a spatial-kernel node LP that the dual routes left undecided
+    /// spend at most `k` times their LU work in the fallback (the cold primal among it)
+    /// before it ends `IterLimit`. `None` (the default) is no limit. Set by the tree below
+    /// the root, where an undecided node keeps its parent's bound; read only by the
+    /// kernel's `solve_node_lp`.
+    pub node_fallback_factor: Option<u64>,
     /// Expel **zero-valued basic artificials** from the final (phase-2 optimal)
     /// basis so the emitted basis is full-rank in real columns whenever the
     /// constraint rows are — the precondition every warm-start entry point
@@ -418,6 +424,7 @@ impl Default for SimplexOptions {
             deadline: None,
             warm_stall_guard: true,
             warm_stall_cap_override: None,
+            node_fallback_factor: None,
             expel_zero_artificials: false,
             subtol_repair: true,
             bank_deadline_duals: false,

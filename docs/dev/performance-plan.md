@@ -30174,8 +30174,63 @@ Rejected:
 - *More random starts.* 0 of 233 starts reach the optimum, uniform or moved by constraint consensus.
 - *The hook every 16 nodes, default barrier.* Certified 1 run of 3.
 
-`kan_peaks_h1_n2_g24` finds its optimum in some 60 s runs and not in others, in both arms (-5.195, -5.106 and
--0.194 ON, -5.106 OFF): 270 to 300 nodes in 60 s, about what SCIP needs in 26 s, so there it is speed.
+**Envelope slopes of 1e-31 in the node LPs (fixed, `DISCOPT_KERNEL_DROP_TINY_COEFFS`).** `kan_peaks_h1_n2_g24`'s
+root bound is its optimum, in SCIP as in discopt. SCIP needs 304 nodes and 26 s; ours does 250 to 300 nodes in 60 s and
+ends at -5.195, -5.106 or -0.194, by run. Per node LP the engine did about 680 dual pivots, most of them in attempts it
+threw away, and three of 89 dumped LPs ran into a 5 s cap undecided. HiGHS solves the same LPs, from the same bases, in 20 ms.
+
+The LPs hold coefficients down to 4e-31 beside ones of 30: a McCormick or tangent row over a box a few ulps wide has
+slopes of that width, and geometric-mean scaling then spreads the row over 30 orders of magnitude. HiGHS drops entries
+under 1e-9 when it loads a model. `drop_tiny_coeffs` does it without cutting a point: a term `v x` moves to the right-hand
+side at its least value over the box, so the row can only loosen, and only where that costs at most 1e-13.
+
+*Replays* of captured trees, no hooks, fixed nodes, 6 runs per arm with `spatial_midpull` nudged by 1e-4 a run. Bit-identical
+input repeats one search path, so plain repeats say nothing about a change that moves the path:
+
+| tree, nodes | node-LP s OFF | ON | bound OFF | ON |
+|---|---|---|---|---|
+| kan_peaks_h1_n2_g24, 60 | 15.4 (sd 7.6) | 4.6 (1.3) | -5.196 | -5.196 |
+| csched2a, 50 | 5.1 (1.2) | 1.2 (0.2) | -1.137e6 | -1.111e6 |
+| waterno2_03, 300 | 7.0 (1.0) | 2.1 (0.4) | 41.7 (0.2) | 43.6 (1.4) |
+| powerflow0009r, 1,500 (10 runs) | 10.2 | 9.7 | 2350 (78) | 2354 (59) |
+
+Deeper into `kan_peaks` the gain is gone: at 160 nodes, 8 runs, 17.9 s (12.2) OFF and 25.1 s (13.4) ON. Single LPs
+decide that number, which is what the next two changes are about.
+
+*Panel.* 460 models screened at 8 s, 80 with such a coefficient; those ON/OFF at 20 s, 3 jobs: certified 49 vs 49, 0
+violations in 196 checks, time ratio 0.983 on the 49 both certify. `waterno2_03` ends at 57.9 against 19.0. Not one of the 34
+certifies from this alone.
+
+**A reduced optimum that misses its audit is still a start (fixed, no flag).** `solve_equality_presolved` dropped a presolved
+optimum that missed the feasibility audit, typically by under 10 times the tolerance once the scaling is undone. Only its
+basis is ever used, and the solve of the given LP after it audits its own answer. On 1,575 dumped node LPs (10 of them slow
+`kan_peaks` ones, each LP stopped at 5 s) taking the basis decides 4 more, and the total falls from 85 s to 57 s (84 to 56
+repeated). Every LP both arms decide has the same verdict; one objective differs by 1.2e-6 relative, and HiGHS sides with the
+new one. When that start does not end `Optimal` the route declines as before.
+
+**The last-resort primal has a budget (fixed, `DISCOPT_KERNEL_LP_FALLBACK_BUDGET`).** An LP no dual route decides went to a
+primal without limit. In 5 of 8 nudged `kan_peaks` replays one such LP took 33 to 37 s and ended `Numerical`; HiGHS finds it
+infeasible in 20 ms. Below the root an undecided node keeps its parent's bound and is branched, so the primal there now gets 10
+times the LU work the routes spent, with a floor of about half a second. The one dumped LP the primal did decide needed 4.7
+times, the ones that ground on 75 to 333 times. The budget counts work, not time, so it is reproducible. The root keeps the
+unlimited primal. `kan_peaks`, 160 nodes, 8 nudged runs: 40.9 s (16.6) with 4 of 8 complete before, 15.6 s (4.3) with 8 of 8 after.
+In a 60 s solve it now does 219 to 259 nodes against 113 to 153, and still does not certify.
+
+*Panel, all three changes against the previous commit's build.* 460 models screened, 74 affected, plus the issue's 34 (104 in
+all), 20 s, 3 jobs: no certificate lost, 0 violations in 231 checks, time ratio 1.009 on the 47 both certify. The one gained,
+`pooling_foulds4stp`, certifies in both arms on repeats, so it is noise.
+
+What the panel caught in earlier versions:
+- *Moving exact zeros too.* It loosened rows by the rounding margin for nothing; `carton7` fell from 80 to 60. They are left alone.
+- *A loss limit of 1e-9.* `powerflow0009r` ended at 3,640 against 3,915 at 60 s, and at 2281 (sd 73) in the nudged replay.
+
+Rejected on the way, on 1,565 dumped node LPs (all verdicts and optima equal, total 51 to 54 s in every arm):
+- *Finishing an LP that fails the audit after unscaling from its own basis on the unscaled matrix.*
+- *Leaving the warm dual as soon as its perturbed attempt breaks down.*
+- *Perturbing from the first pivot* (`DISCOPT_KERNEL_PERTURB_FIRST`, §128).
+
+Also rejected: *newest node first among equal bounds* on `kan_peaks`, with and without a side rule. Six arms at 60 s ended at
+-0.19 (4) or -3.64 (2), against -5.11 without.
 
 **W1, hypothesis falsified.** The `p_ball_*_h` models are not nonconvex models admitted as convex: every
 nonlinear row is a sum of perspectives of squares (`sqr`, scale `1e-4 + 0.9999 y`), and 6,250 sampled midpoint

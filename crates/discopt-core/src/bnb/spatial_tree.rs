@@ -1648,7 +1648,11 @@ pub fn solve_spatial_tree_proved(
         // `config.deadline` — an extension taken above must reach the LP too, or
         // the extra slice the tree just granted itself is spent on an LP that
         // still cannot be interrupted. See `node_lp_opts`.
-        let node_opts = node_lp_opts(opts, deadline);
+        let mut node_opts = node_lp_opts(opts, deadline);
+        // #2894: the root has no parent bound to fall back on, so its LP is not cut short.
+        if node_count > 1 {
+            node_opts.node_fallback_factor = super::spatial_kernel::kernel_node_fallback_factor();
+        }
         let t_node = Instant::now();
         // #2649: the tolerance-robust Farkas verdict at the root, and at every node
         // (`farkas_robust_all_nodes_enabled`, see `solve_spatial_node_tol`).

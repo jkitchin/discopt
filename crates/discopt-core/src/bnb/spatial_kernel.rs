@@ -819,6 +819,85 @@ pub(crate) fn open_box(lo: &[f64], hi: &[f64]) -> (Vec<f64>, Vec<f64>) {
     (l, h)
 }
 
+/// Magnitude below which a node-LP coefficient is a candidate for
+/// [`drop_tiny_coeffs`]. HiGHS drops entries below 1e-9 (`small_matrix_value`) whatever
+/// they do to the row; here [`TINY_COEFF_LOSS`] bounds that, so the size can be larger.
+/// 600 nodes of `waterno2_03` take 21-32 s of node LPs with nothing dropped, 12-21 s at
+/// 1e-9, and 3.0-3.5 s at 1e-7 and at 1e-5.
+const TINY_COEFF: f64 = 1e-7;
+
+/// The most a dropped term may loosen its row, and so the relaxation: well under the
+/// engine's feasibility tolerance (1e-9). At 1e-9 itself `powerflow0009r`'s bound came out
+/// 3% lower (mean of 10 nudged searches); at 1e-13 it is unchanged there, and the node LPs
+/// of `waterno2_03`, `kan_peaks` and `csched2a` gain as much.
+const TINY_COEFF_LOSS: f64 = 1e-13;
+
+/// `DISCOPT_KERNEL_DROP_TINY_COEFFS`: whether [`drop_tiny_coeffs`] runs on the node
+/// LP's rows. Default ON; `0`/`false`/`no`/`off` restores the rows as generated.
+pub(crate) fn drop_tiny_coeffs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DISCOPT_KERNEL_DROP_TINY_COEFFS") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => false,
+            "" | "1" | "true" | "yes" | "on" => true,
+            other => panic!("DISCOPT_KERNEL_DROP_TINY_COEFFS={other:?} is not recognized"),
+        },
+    })
+}
+
+/// Take the negligible terms out of the row `a.x <= rhs`, moving each to the
+/// right-hand side at its least value over the column box `[l, u]` (#2894).
+///
+/// An envelope over a box a few ulps wide has slopes of that width: `kan_peaks`'s node
+/// LPs hold coefficients of 4e-31 beside ones of 30. Geometric-mean scaling then
+/// stretches those rows and columns by many orders of magnitude, and the engine breaks
+/// down on LPs that HiGHS, which drops such entries when it loads a model, solves at once.
+///
+/// Dropping an entry outright could cut a feasible point. This cannot: `v x >= m` with
+/// `m = min(v l, v u)`, so every `x` in the box that satisfies the row satisfies
+/// `(rest).x <= rhs - m` (rounded outward). A term is left alone when its range over the
+/// box is not negligible ([`TINY_COEFF_LOSS`]) or the box is open. A stored zero is left
+/// too: the engine is not hurt by it, and moving nothing must not loosen the row by the
+/// rounding margin. The row keeps its place, so a parent basis still fits.
+fn drop_tiny_coeffs(row: &mut (Vec<usize>, Vec<f64>, f64), l: &[f64], u: &[f64]) {
+    let (cols, coeffs, rhs) = row;
+    let negligible = |j: usize, v: f64| {
+        v != 0.0 && v.abs() < TINY_COEFF && {
+            let (a, b) = (v * l[j], v * u[j]);
+            l[j] > -1e20 && u[j] < 1e20 && (b - a).abs() <= TINY_COEFF_LOSS
+        }
+    };
+    if !cols
+        .iter()
+        .zip(coeffs.iter())
+        .any(|(&j, &v)| negligible(j, v))
+    {
+        return;
+    }
+    let (mut moved, mut mag) = (0.0f64, rhs.abs());
+    let mut kept = 0usize;
+    for i in 0..cols.len() {
+        let (j, v) = (cols[i], coeffs[i]);
+        if negligible(j, v) {
+            let least = (v * l[j]).min(v * u[j]);
+            moved += least;
+            mag += least.abs();
+        } else {
+            cols[kept] = j;
+            coeffs[kept] = v;
+            kept += 1;
+        }
+    }
+    crate::profile::incr_by(
+        crate::profile::Ctr::NodeLpTinyCoeffsDropped,
+        (cols.len() - kept) as u64,
+    );
+    cols.truncate(kept);
+    coeffs.truncate(kept);
+    *rhs = *rhs - moved + mc::outward_slack(mag);
+}
+
 fn assemble_lp_rows(
     spec: &SpatialKernelSpec,
     lo: &[f64],
@@ -944,6 +1023,12 @@ fn assemble_lp_rows(
     block_start.push(rows.len());
     for cut in cuts {
         rows.push((cut.cols.clone(), cut.coeffs.clone(), cut.rhs));
+    }
+
+    if drop_tiny_coeffs_enabled() {
+        for row in &mut rows {
+            drop_tiny_coeffs(row, &l, &u);
+        }
     }
 
     let m = rows.len();
@@ -1094,6 +1179,37 @@ pub(crate) fn kernel_ns_repair_enabled() -> bool {
             other => panic!("DISCOPT_KERNEL_NS_REPAIR={other:?} is not recognized (0|1)"),
         },
     })
+}
+
+/// The factor of [`SimplexOptions::node_fallback_factor`] below the root. On the dumped
+/// node LPs of #2894 the one fallback that decided its LP took 4.7 times the routes' LU
+/// work; the four that ground on took over 75 times (57 s against 1.4 s) and ended
+/// `Numerical`.
+const FALLBACK_WORK_FACTOR: u64 = 10;
+
+/// The least routes' work the budget is computed from, in LU entries touched: with the
+/// factor, about half a second.
+const FALLBACK_WORK_FLOOR: u64 = 10_000_000;
+
+/// `DISCOPT_KERNEL_LP_FALLBACK_BUDGET` (#2894): whether a node LP below the root that the
+/// dual routes left undecided gets a bounded fallback. Default ON; `0` is unbounded.
+/// Sound either way: an undecided node keeps its parent's bound and is branched. The
+/// budget counts work, not time, so it is reproducible.
+pub(crate) fn kernel_node_fallback_factor() -> Option<u64> {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    F.get_or_init(
+        || match std::env::var("DISCOPT_KERNEL_LP_FALLBACK_BUDGET") {
+            Err(_) => true,
+            Ok(v) => match v.trim() {
+                "" | "1" => true,
+                "0" => false,
+                other => {
+                    panic!("DISCOPT_KERNEL_LP_FALLBACK_BUDGET={other:?} is not recognized (0|1)")
+                }
+            },
+        },
+    )
+    .then_some(FALLBACK_WORK_FACTOR)
 }
 
 /// `DISCOPT_KERNEL_NODE_LP_DUAL_ROUTES` (#2858): node LPs go through
@@ -1289,9 +1405,23 @@ fn solve_node_lp(
     opts: &SimplexOptions,
     slack_retry: bool,
 ) -> (crate::lp::simplex::LpSolve, usize, usize, Option<bool>) {
+    let work0 = crate::work::lu_tally();
     let by_dual = kernel_node_lp_dual_routes_enabled()
         .then(|| solve_lp_dual_routes_csc(sp, m, n_total, c, l, u, b, start, opts))
         .flatten();
+    #[cfg(test)]
+    let by_dual = by_dual.filter(|_| !tests::ROUTES_DECLINE.with(|c| c.get()));
+    // #2894: the fallback of an LP the routes gave up on is budgeted by what they spent.
+    let budget = opts
+        .node_fallback_factor
+        .filter(|_| by_dual.is_none() && kernel_node_lp_dual_routes_enabled())
+        .map(|k| {
+            let spent = crate::work::lu_tally().wrapping_sub(work0);
+            crate::work::Scope::new_solve(Some(crate::work::Limit {
+                units: k.saturating_mul(spent.max(FALLBACK_WORK_FLOOR)),
+                weight: [0, 1, 0],
+            }))
+        });
     let mut sol = match (by_dual, start) {
         (Some(sol), _) => {
             crate::profile::incr(crate::profile::Ctr::NodeLpDualRoutesDecided);
@@ -1302,6 +1432,9 @@ fn solve_node_lp(
         }
         (None, None) => solve_lp_cols_scaled(sp.clone(), m, n_total, c, l, u, b, opts),
     };
+    if budget.is_some() && crate::work::over_limit() {
+        crate::profile::incr(crate::profile::Ctr::NodeLpFallbackBudgetHit);
+    }
     let mut n_solves = 1usize;
     let mut n_pivots = sol.iters;
     let mut outcome = None;
@@ -1872,6 +2005,91 @@ mod tests {
         let a = ns_bound_with_repair(&clean, &sp, m, n_total, &c, &l, &u, &b, false);
         let b2 = ns_bound_with_repair(&clean, &sp, m, n_total, &c, &l, &u, &b, true);
         assert_eq!(a.to_bits(), b2.to_bits());
+    }
+
+    /// #2894: moving a negligible term to the right-hand side keeps every point of the
+    /// box that satisfied the row, loosens the row by no more than the terms' ranges, and
+    /// leaves alone a term that matters or whose column is open.
+    #[test]
+    fn dropping_tiny_coefficients_only_relaxes_the_row_2894() {
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut checked, mut dropped) = (0usize, 0usize);
+        for _ in 0..2000 {
+            let n = 5;
+            let mut l = vec![0.0; n];
+            let mut u = vec![0.0; n];
+            let mut v = vec![0.0; n];
+            for j in 0..n {
+                let width = 10f64.powf(rnd() * 30.0 - 28.0);
+                l[j] = 20.0 * rnd() - 10.0;
+                u[j] = l[j] + width;
+                let mag = 10f64.powf(rnd() * 32.0 - 31.0);
+                v[j] = if rnd() < 0.5 { -mag } else { mag };
+            }
+            let x: Vec<f64> = (0..n)
+                .map(|j| (l[j] + rnd() * (u[j] - l[j])).clamp(l[j], u[j]))
+                .collect();
+            // The row is tight at x, so any wrong move of the right-hand side cuts it.
+            let rhs: f64 = (0..n).map(|j| v[j] * x[j]).sum();
+            let mut row = ((0..n).collect::<Vec<_>>(), v.clone(), rhs);
+            drop_tiny_coeffs(&mut row, &l, &u);
+            let act: f64 = row.0.iter().zip(&row.1).map(|(&j, &a)| a * x[j]).sum();
+            assert!(act <= row.2, "cut a feasible point: {act} > {}", row.2);
+            // ... plus `outward_slack`'s own rounding margin.
+            assert!(row.2 - act <= n as f64 * TINY_COEFF_LOSS + 1e-11);
+            for j in 0..n {
+                if !row.0.contains(&j) {
+                    assert!(v[j].abs() < TINY_COEFF);
+                    dropped += 1;
+                }
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 2000);
+        assert!(dropped > 1000, "the probe dropped only {dropped}");
+
+        let same = |v: f64, l: f64, u: f64| {
+            let mut row = (vec![0], vec![v], 1.0);
+            drop_tiny_coeffs(&mut row, &[l], &[u]);
+            row == (vec![0], vec![v], 1.0)
+        };
+        assert!(same(1e-20, 0.0, 1e20), "an open column has no least value");
+        assert!(same(1e-8, 0.0, 1e6), "worth 1e-2 over its box");
+        assert!(same(1e-3, 0.0, 1e-9), "not a small coefficient");
+        assert!(same(0.0, -5.0, 5.0), "nothing to move");
+        assert!(!same(1e-20, -5.0, 5.0));
+    }
+
+    /// #2894: a box a few ulps wide gives envelope slopes of that width; they do not
+    /// reach the LP, and its shape (which a parent basis must fit) does not change.
+    #[test]
+    fn node_lp_over_a_sliver_box_has_no_tiny_coefficients_2894() {
+        let spec = bilinear_spec();
+        let wide = assemble_node_lp(&spec, &[0.0, 0.0, -1e20], &[2.0, 2.0, 1e20]);
+        let lp = assemble_node_lp(&spec, &[0.0, 0.0, -1e20], &[1e-15, 2.0, 1e20]);
+        let mut n = 0usize;
+        for j in 0..lp.n_total {
+            for &a in lp.sp.col(j).1 {
+                assert!(
+                    a == 0.0 || a.abs() >= TINY_COEFF,
+                    "coefficient {a:e} in column {j}"
+                );
+                n += 1;
+            }
+        }
+        assert!(n > lp.m, "no structural entry was looked at");
+        assert_eq!((lp.m, lp.n_total), (wide.m, wide.n_total));
+        let opts = SimplexOptions::default();
+        let (lo, hi) = ([0.0, 0.0, -1e20], [1e-15, 2.0, 1e20]);
+        let res = solve_spatial_node(&spec, &lo, &hi, false, &opts);
+        assert_eq!(res.status, LpStatus::Optimal);
+        assert!(res.bound <= 0.0 && res.bound > -1e-8, "bound {}", res.bound);
     }
 
     #[test]
@@ -2570,6 +2788,69 @@ mod tests {
         assert_eq!((solves, pivots), (0, 0));
         assert_eq!(b2.to_bits(), bound.to_bits());
         assert_eq!(sol.dual, dual);
+    }
+
+    thread_local! {
+        /// Makes the dual routes of [`solve_node_lp`] leave their LP undecided.
+        pub(super) static ROUTES_DECLINE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    /// #2894: a node LP the dual routes leave undecided is still solved by the unbounded
+    /// fallback, and ends `IterLimit` once a budgeted one has spent its work. A budget it
+    /// does not reach changes nothing.
+    #[test]
+    fn the_fallback_after_the_dual_routes_keeps_to_its_work_budget_2894() {
+        // Dense random covering rows.
+        let (m, k) = (120usize, 240usize);
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let n = k + m;
+        let (mut ptr, mut idx, mut val) = (vec![0usize], vec![], vec![]);
+        for _ in 0..k {
+            for i in 0..m {
+                idx.push(i);
+                val.push(-(0.5 + rnd()));
+            }
+            ptr.push(idx.len());
+        }
+        for i in 0..m {
+            idx.push(i);
+            val.push(1.0);
+            ptr.push(idx.len());
+        }
+        let sp = SparseCols::from_csc(ptr, idx, val);
+        let mut c: Vec<f64> = (0..k).map(|_| 1.0 + rnd()).collect();
+        c.resize(n, 0.0);
+        let (l, mut u) = (vec![0.0; n], vec![1.0; k]);
+        u.resize(n, 1e20);
+        let b: Vec<f64> = (0..m).map(|_| -(k as f64) * (0.3 + 0.1 * rnd())).collect();
+        let run = |factor: Option<u64>| {
+            let opts = SimplexOptions {
+                node_fallback_factor: factor,
+                ..SimplexOptions::default()
+            };
+            solve_node_lp(&sp, m, n, &c, &l, &u, &b, None, false, &opts, false)
+        };
+        // The routes decide it: no fallback, no budget.
+        assert_eq!(run(Some(0)).0.status, LpStatus::Optimal);
+        ROUTES_DECLINE.with(|c| c.set(true));
+        let free = run(None).0;
+        assert_eq!(free.status, LpStatus::Optimal);
+        assert_eq!(run(Some(0)).0.status, LpStatus::IterLimit);
+        assert!(
+            !crate::work::metered(),
+            "the budget must not outlive the solve"
+        );
+        let ample = run(Some(u64::MAX)).0;
+        assert_eq!((ample.status, ample.iters), (free.status, free.iters));
+        assert_eq!(ample.obj.to_bits(), free.obj.to_bits());
+        ROUTES_DECLINE.with(|c| c.set(false));
     }
 
     /// #2202: MINLPLib `nous1` node LPs that end `Numerical` from the basis the kernel

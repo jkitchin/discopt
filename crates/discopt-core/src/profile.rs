@@ -552,6 +552,9 @@ counters!(
     // re-solved the reduced LP unscoped.
     DualColdFallbackSkipped,
     LpPresolveReducedResolved,
+    // #2894: reduced LPs whose optimum missed its own audit and whose basis still
+    // started the solve of the given LP (`lp_presolve::solve_equality_presolved`).
+    LpPresolveUnauditedStart,
     LazyNearIntegralBranch,
     // #2481 DISCOPT_MILP_LAZY_HEUR: heuristic points handed to a lazy separator, and
     // the ones it accepted that became the incumbent.
@@ -848,6 +851,12 @@ counters!(
     // the cold solve's bound improved.
     NodeLpDualRetry,
     NodeLpDualRetryImproved,
+    // #2894: negligible coefficients the node-LP assembly moved to the right-hand side
+    // (`spatial_kernel::drop_tiny_coeffs`, `DISCOPT_KERNEL_DROP_TINY_COEFFS`).
+    NodeLpTinyCoeffsDropped,
+    // #2894: node LPs whose fallback ran out of its work budget
+    // (`DISCOPT_KERNEL_LP_FALLBACK_BUDGET`).
+    NodeLpFallbackBudgetHit,
     // #2430: spatial-kernel node LPs whose Neumaier-Shcherbina bound abstained on an
     // open column and was recovered from the open-column dual repair
     // (`DISCOPT_KERNEL_NS_REPAIR`).

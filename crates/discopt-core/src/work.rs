@@ -122,10 +122,24 @@ thread_local! {
     static CURRENT: RefCell<Option<Sink>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    static LU_TALLY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The [`Kind::Lu`] work done on this thread so far, scope or none. A difference of two
+/// readings is the work in between. Unlike opening a [`Scope`] it does not make
+/// [`metered`] true, so it leaves the routes that ask that unchanged (#2894).
+pub fn lu_tally() -> u64 {
+    LU_TALLY.with(|t| t.get())
+}
+
 /// Credit `units` of `kind` to the solve running on this thread (a no-op outside
 /// any scope).
 #[inline]
 pub fn add(kind: Kind, units: u64) {
+    if kind == Kind::Lu {
+        LU_TALLY.with(|t| t.set(t.get().wrapping_add(units)));
+    }
     CURRENT.with(|c| {
         if let Some(s) = c.borrow().as_ref() {
             s.add(kind, units);

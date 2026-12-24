@@ -85,6 +85,16 @@ The release procedure that produces these entries is documented in
   refuses a problem with more equality rows than columns. A refused solve is repeated with each
   equality as a slab of half-width 5e-7, with room for 1,000 iterations. `pooling_foulds3stp`,
   `pooling_foulds4stp` and `pooling_foulds5stp` now certify in under 10 s. `DISCOPT_NLP_DOF_SLAB=0` turns it off.
+- **Node LPs no longer carry negligible coefficients (#2894).** A relaxation over a very narrow box
+  could put coefficients as small as 1e-31 into the spatial kernel's node LPs, and the simplex broke
+  down on them. They now move to the right-hand side, which cannot cut off a feasible point. Node LP
+  time falls by a factor of 3 to 4 on `waterno2_03` and `csched2a`.
+  `DISCOPT_KERNEL_DROP_TINY_COEFFS=0` turns it off.
+- **One hard node LP no longer takes most of a spatial solve (#2894).** The primal simplex that is
+  tried last on a node LP had no limit, and could run for over 30 s without an answer. Below the root
+  it now stops at a multiple of the work already spent, and the node is branched instead
+  (`DISCOPT_KERNEL_LP_FALLBACK_BUDGET=0` restores the unlimited one). The LP presolve route also uses
+  a presolved basis it used to discard for a small feasibility miss.
 - **The native spatial kernel finishes off points that are nearly solutions (#2894).** When a node's
   LP point beats the best known point and almost satisfies the model, a short local solve now starts
   from it, set up to stay close. `kall_diffcircles_6` certifies in 8 s; it was open at 30 s
