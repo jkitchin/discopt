@@ -30156,8 +30156,45 @@ With `DISCOPT_CONVEX_KERNEL=0`, 10b ends at 24.82 with bound 0.40 instead of 50.
 | prolog | 2 | 2 | 2 | 1 |
 
 Restarts are not what closes any of the seven. Cuts are on four, and the aggregation separator alone on two.
-The other three close without any cut, on presolve and the tree. The second half of W4, discopt on SCIP's presolved
-problem, was not run, so whether the retired root-cut port (§152) would pay on a reduced LP is still open.
+The other three close without any cut, on presolve and the tree.
+
+*Second half: discopt on SCIP's presolved problem.* SCIP presolves (no search), the transformed problem is written as
+`.nl`, and a linear row that only defines an eliminated column is dropped when the row implies that column's
+box. SCIP re-solves each file: six keep the published optimum; `unitcommit2`'s does not (577,872 against
+578,177), so its row is not evidence. discopt, 60 s, one run each:
+
+| instance | original | reduced |
+|---|---|---|
+| crudeoil_lee2_05 (max) | 90.0, bound 99.60 | **optimal**, 36 s, 119 nodes |
+| product2 | -2099.14, bound -2118.78, Python tree | -2102.389, bound -2106.85, kernel |
+| chp_shorttermplan1a | 221.2, bound 197.6 | 217.9, bound 198.8 |
+| eniplac | bound -139,920 | bound -136,832 |
+| sepasequ_convent | 491.5, bound 20.6 | 491.5, bound 22.7 |
+| prolog | no bound | no bound |
+
+So a reduced model alone closes one of the six, and the instances that need cuts still need them.
+On `crudeoil_lee2_05` it is not a missing kernel reduction: the reduced file still certifies with SCIP's
+multi-aggregation off, its dual reductions off, both off, or probing off.
+
+**The crudeoil rows: the big-M hull pass spent the solve (fixed).** Profiling that instance showed 21 of 60 s in one
+NLP before the kernel starts: `bigm_hull.add_hull_cuts` (§158) solves the continuous relaxation to choose which
+hull rows are violated there. On all seven `crudeoil_lee*` models it ran 11 to 30 s, stopped at 200 iterations and
+added nothing. No block had a row to choose: with every pool empty the pass returns the model unchanged whatever the
+point is. `_offers_a_row` now asks that first (0.1 to 0.3 s there) and stops at the first block with a row, whose
+work the separation reuses. This answers the issue's question about the crudeoil rows with 0 nodes.
+
+- *Pass alone*, all 70 of 460 models (the issue's 34, 418 random MINLPLib, the larger `pooling_*stp`) with a block:
+  the same rows on 70 of 70, skipped on 53, 244.9 to 55.6 s in total, largest increase 0.6 s.
+- *Full solves*, the same 70, 20 s (crudeoil 30 s), interleaved, 3 jobs on 4 cores: 226 checks of bounds and
+  points, 0 violations; certified 36 and 37 (`gastrans582_mild11_95` gained), none lost. Node counts differed on
+  4 of the 36 certified in both; repeated at 45 s, 3 runs per arm, all 4 are identical across arms.
+  With `deterministic=True`, 28 of the 29 certified rows where the skip fires are bit-identical; the other
+  (`sssd20-04`) ran to the time limit in both arms.
+- *crudeoil, 30 s*: `lee2_07`, `lee3_05`, `lee4_05` and `lee4_06` had 0 nodes and no bound, and now reach the kernel with
+  bounds 102.80, 100.0, 132.561 and 132.585 (optima 101.17, 85.45, 132.548, 132.548). `lee1_08`'s bound is
+  now the optimum (79.75; was 79.762). None certifies at 30 s: what is missing is mostly the incumbent.
+- *crudeoil_lee2_05, 60 s, 3 repeats*: bound 99.60 in all three before, 96.1699 (the optimum) in all three after,
+  and certified in one of the three, at the limit.
 
 **W5, experiment: propagation, not reduced costs.** Nodes at 60 s (gap or bound where open):
 

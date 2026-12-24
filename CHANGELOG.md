@@ -85,6 +85,10 @@ The release procedure that produces these entries is documented in
   refuses a problem with more equality rows than columns. A refused solve is repeated with each
   equality as a slab of half-width 5e-7. `pooling_foulds3stp` and `pooling_foulds4stp` now
   certify in under 10 s. `DISCOPT_NLP_DOF_SLAB=0` turns it off.
+- **The big-M hull pass no longer solves a nonlinear relaxation it has no use for (#2894).** The
+  point only chooses among the rows the blocks offer, so with none on offer it is skipped. On the
+  `crudeoil_lee*` models that solve took 11 to 30 s and added nothing; four of them now reach
+  the tree within 30 s and report a bound. The added rows are unchanged on every model tested.
 
 ## [0.18.0] - 2026-12-24
 
