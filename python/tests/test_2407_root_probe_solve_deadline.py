@@ -70,6 +70,8 @@ def test_every_solve_at_node_call_passes_solve_deadline():
 @pytest.mark.parametrize("deterministic", [True, False])
 def test_root_probe_is_capped_at_the_solve_end(monkeypatch, deterministic):
     """End to end on ``ex7_3_1``, which runs the root probe and the node loop."""
+    # The #2610 open-box kernel route solves this model before either runs.
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "0")
     real = mlp.MccormickLPRelaxer.solve_at_node
     calls: list[tuple[int, float | None]] = []
 
