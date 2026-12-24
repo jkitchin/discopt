@@ -5027,7 +5027,8 @@ def _kernel_sublevel_box_enabled() -> bool:
 
 #: #2610 probe counters for the sublevel box (CLAUDE.md section 6): ``fired``,
 #: ``producer_declined`` (the clamped box is declined too), ``seed_search`` (no held
-#: point, so the kernel's seed search ran), ``no_seed``, ``box_open``
+#: point, so the kernel's seed search ran), ``search_late`` (none held and too little
+#: budget left to search), ``no_seed``, ``box_open``
 #: (a side stayed open), ``box_empty`` (the cutoff passes contradict the seed: box
 #: dropped), ``box_finite``, ``slab_lp``, ``posed_model`` (run on the model before the
 #: factorable rewrite), ``kernel_none``, ``kernel_uncertified``,
@@ -5041,14 +5042,28 @@ KERNEL_SUBLEVEL_BOX_STATS: "collections.Counter[str]" = collections.Counter()
 _KERNEL_SUBLEVEL_BOX_FRAC = 0.1
 
 
-def _open_box_incumbent(model, lb, ub, n_vars, source, outer_deadline, nlp_options):
+#: #2610: the seed search runs only while this share of the solve's budget is left. Past
+#: that, the heuristics-first phases have already spent the difference looking for a
+#: point. Measured at 30 s on the 37 open-box MINLPLib models that reach the search: every
+#: one that gained a certificate or a bound started it with over 70% left, and those that
+#: started with under half gained nothing and took the time from the tree (heatexch_gen3
+#: lost its root bound that way).
+_KERNEL_SUBLEVEL_SEARCH_MIN_LEFT = 0.5
+
+
+def _open_box_incumbent(
+    model, lb, ub, n_vars, source, outer_deadline, nlp_options, time_limit=math.inf, found=None
+):
     """A verified feasible value on an open box, in internal (minimised,
     offset-inclusive) units, or ``None`` (#2610).
 
     The points the solve already holds (early primal, heuristics-first, trivial) come
     first and cost one verification each; the kernel's seed search, seconds long, runs
     only when there is none. Whether a sublevel set is bounded rarely depends on how
-    good the point is, and the kernel run on the finite box searches for a better one."""
+    good the point is, and the kernel run on the finite box searches for a better one.
+
+    A point from the search goes into ``found["x"]`` (a value per variable): nothing else
+    in the solve holds it, so the caller hands it on when the kernel does not finish."""
     from discopt.modeling.core import objective_sense_sign
 
     sign = float(objective_sense_sign(model))
@@ -5065,8 +5080,16 @@ def _open_box_incumbent(model, lb, ub, n_vars, source, outer_deadline, nlp_optio
     values = [v for v in values if math.isfinite(v)]
     if values:
         return min(values)
+    if (
+        outer_deadline is not None
+        and math.isfinite(float(time_limit))
+        and outer_deadline - time.perf_counter()
+        < _KERNEL_SUBLEVEL_SEARCH_MIN_LEFT * float(time_limit)
+    ):
+        KERNEL_SUBLEVEL_BOX_STATS["search_late"] += 1
+        return None
     KERNEL_SUBLEVEL_BOX_STATS["seed_search"] += 1
-    found, _ = _native_kernel_seed(
+    value, point = _native_kernel_seed(
         model,
         lb,
         ub,
@@ -5077,7 +5100,11 @@ def _open_box_incumbent(model, lb, ub, n_vars, source, outer_deadline, nlp_optio
         source=source,
         nlp_options=nlp_options,
     )
-    return None if found is None or not math.isfinite(float(found)) else float(found)
+    if value is None or not math.isfinite(float(value)):
+        return None
+    if found is not None:
+        found["x"] = _unpack_solution(model, point)
+    return float(value)
 
 
 def _try_native_kernel_sublevel(
@@ -5109,7 +5136,8 @@ def _try_native_kernel_sublevel(
     unchanged. A discarded run leaves the Python tree half the budget, plus its
     incumbent (``discard["x"]``) and the proved ``min(b_K, cutoff)``
     (``discard["bound"]``, published units), which holds whether or not the run
-    certified; :func:`_carries_kernel_bound` puts it in the final result.
+    certified; :func:`_carries_kernel_bound` puts it in the final result. A point the
+    seed search found is handed on in ``discard["x"]`` on every declining path.
     """
     from discopt._relax.clamp_slabs import clamped_box, open_sides
     from discopt._relax.spatial_producer import build_spatial_kernel_spec
@@ -5130,7 +5158,9 @@ def _try_native_kernel_sublevel(
     ):
         stats["producer_declined"] += 1
         return False, None
-    incumbent = _open_box_incumbent(model, lb0, ub0, n_vars, source, outer_deadline, nlp_options)
+    incumbent = _open_box_incumbent(
+        model, lb0, ub0, n_vars, source, outer_deadline, nlp_options, time_limit, discard
+    )
     if incumbent is None:
         stats["no_seed"] += 1
         return False, None
@@ -5199,7 +5229,9 @@ def _try_native_kernel_sublevel(
         return True, None
     stats["kernel_uncertified"] += 1
     if discard is not None and res.x is not None and obj is not None and math.isfinite(float(obj)):
-        discard["x"] = dict(res.x)
+        # The seed search's own point stays when the kernel run ended on a worse one.
+        if "x" not in discard or sign * float(obj) <= incumbent:
+            discard["x"] = dict(res.x)
     return True, None
 
 

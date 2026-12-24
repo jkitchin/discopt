@@ -8,6 +8,7 @@ side, the acceptance rule in both directions, and whole solves.
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import discopt.modeling as dm
@@ -296,3 +297,68 @@ def test_flag_off_does_not_fire(monkeypatch):
     r = m.solve(time_limit=60)
     assert r.status == "optimal"
     assert not S.KERNEL_SUBLEVEL_BOX_STATS
+
+
+def _searched(monkeypatch, *, value, left, limit=30.0, finite=True, kernel_obj=None):
+    """One route call whose only feasible point comes from a (faked) seed search."""
+    calls: list = []
+    point = np.array([value, 10.0, 100.0]) if value is not None else None
+
+    def search(*a, **k):
+        calls.append(1)
+        return value, point
+
+    for name in ("_native_kernel_early_seed", "_native_kernel_trivial_seed"):
+        monkeypatch.setattr(S, name, lambda *a, **k: None)
+    monkeypatch.setattr(S, "_native_kernel_seed", search)
+    if not finite:
+        import discopt._relax.sublevel_box as B
+
+        monkeypatch.setattr(B, "sublevel_box", lambda model, lb, ub, *a, **k: (lb, ub))
+
+    def rerun(*a):
+        return SimpleNamespace(
+            status="time_limit",
+            objective=kernel_obj,
+            bound=0.0,
+            bound_valid=True,
+            x={"t": kernel_obj, "x": 10.0, "y": 100.0},
+        )
+
+    discard: dict = {}
+    S.KERNEL_SUBLEVEL_BOX_STATS.clear()
+    m = _epigraph()
+    names = [v.name for v in m._variables]
+    now = time.perf_counter()
+    ran, _ = S._try_native_kernel_sublevel(
+        m,
+        np.full(3, -INF),
+        np.full(3, INF),
+        3,
+        now + left - limit,
+        limit,
+        now + left,
+        rerun,
+        gap_tolerance=1e-4,
+        discard=discard,
+    )
+    return ran, calls, discard, names
+
+
+def test_a_late_seed_search_is_not_started(monkeypatch):
+    ran, calls, discard, _ = _searched(monkeypatch, value=1.0, left=10.0)
+    assert not ran and not calls and not discard
+    assert S.KERNEL_SUBLEVEL_BOX_STATS["search_late"] == 1
+
+
+def test_searched_point_is_handed_on_when_the_box_stays_open(monkeypatch):
+    ran, calls, discard, names = _searched(monkeypatch, value=1.0, left=29.0, finite=False)
+    assert not ran and calls and S.KERNEL_SUBLEVEL_BOX_STATS["box_open"] == 1
+    assert [float(np.ravel(discard["x"][n])[0]) for n in names] == [1.0, 10.0, 100.0]
+
+
+@pytest.mark.parametrize("kernel_obj,kept", [(0.5, 0.5), (5.0, 1.0)])
+def test_the_better_of_searched_and_kernel_point_is_handed_on(monkeypatch, kernel_obj, kept):
+    ran, _, discard, names = _searched(monkeypatch, value=1.0, left=29.0, kernel_obj=kernel_obj)
+    assert ran and S.KERNEL_SUBLEVEL_BOX_STATS["kernel_uncertified"] == 1
+    assert float(np.ravel(discard["x"][names[0]])[0]) == kept
