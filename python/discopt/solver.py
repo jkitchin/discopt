@@ -50900,8 +50900,10 @@ def _solve_milp_simplex(
             for k in _search_counts:
                 _search_counts[k] += int(st[k])
             _last_stop[0] = st.get("stop_reason")
-            _infeasible_by[0] = st["infeasible_provenance"]
-            if st["decertified"] is not None:
+            # Diagnostics only, so ``get``: the browser wheel runs this Python over the
+            # last release's extension, which does not report them.
+            _infeasible_by[0] = st.get("infeasible_provenance")
+            if st.get("decertified") is not None:
                 _decerts.append(st["decertified"])
         return out
 
