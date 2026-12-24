@@ -12,6 +12,12 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
+- **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
+  feasible point is known, only points at least as good matter, and that set is often bounded
+  when the variables are not. The kernel now runs on a box around it. On 97 such models at
+  30 s it proves 24 optimal instead of 19, with none lost. A model the kernel cannot finish gives up
+  part of its time (`tricp`: 10 s before, 16 to 28 s now). `DISCOPT_KERNEL_SUBLEVEL_BOX=0` turns
+  it off.
 - **The Rust MILP engine searches its tree on several threads (#2868).** After a short serial
   start the open nodes are split over up to four workers. The tree is the same on every run at a
   given number of threads. `DISCOPT_MILP_THREADS=1` goes back to one thread, which suits many

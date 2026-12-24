@@ -5022,10 +5022,10 @@ def _kernel_sublevel_box_enabled() -> bool:
     bound without using an incumbent. Bound-changing route switch: it moves a model
     from the Python tree to the kernel.
 
-    Section 5 panel (96 open-box MINLPLib models where it fires, 30 s, ON vs OFF
-    interleaved, 2 repeats): 0 wrong, certified 18 -> 23, none lost
-    (``docs/dev/performance-plan.md`` section 226). A kernel run that does not certify
-    costs up to half the remaining budget: tricp still certifies, 10 -> 29 s.
+    Section 5 panel (97 open-box models where it fires, 30 s, ON vs OFF interleaved, 2
+    repeats): 0 wrong, certified 19 -> 24, none lost (``docs/dev/performance-plan.md``
+    section 226). A kernel run that does not certify costs the Python tree part of its
+    budget: tricp still certifies, in 16 to 28 s instead of 10 to 11 s.
     """
     return _env_flag("DISCOPT_KERNEL_SUBLEVEL_BOX", default=True)
 

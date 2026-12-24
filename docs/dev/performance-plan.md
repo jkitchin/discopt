@@ -29481,3 +29481,64 @@ dual gives a valid bound and the largest is kept, so this can only tighten. The 
 
 **Not done.** The verified free-column route keeps HiGHS first. Rust first has not been measured
 since this fix.
+
+## 226. #2610: open boxes reach the native kernel through the incumbent's sublevel set (2026-12-24)
+
+**Problem.** The kernel producer declines a box with an infinite bound its factors need, so the
+model stays on the Python tree. In many of these models the feasible set is unbounded but the set
+that matters, `{x : f(x) <= U}` for a known feasible value `U`, is not.
+
+**Change** (`DISCOPT_KERNEL_SUBLEVEL_BOX`, default ON). When the producer declines, take a
+verified feasible value (held, or from the kernel's seed search), compute a box holding every
+feasible point at or below it (`_relax/sublevel_box.py`), and run the kernel there. For
+minimization a bound `b` on that box gives `min f >= min(b, U)`. An uncertified run hands its
+bound and its point to the Python tree.
+
+**Final panel.** Every MINLPLib model where the route fires (96, found by an ON-only run of the 407
+open-box models: 360 with a reference value, 0 wrong) plus the in-repo `tricp_2483`. 30 s, ON vs
+OFF interleaved, 2 repeats, 4 cores, 2 runs at a time, load up to 8.8, commit `4a60445`.
+
+| | OFF | ON |
+|---|---|---|
+| certified, repeat 1 / 2 | 19 / 19 | 24 / 24 |
+| summed wall, s | 2,372 / 2,385 | 2,278 / 2,276 |
+| shifted geometric mean, s | 18.2 / 18.5 | 16.4 / 16.7 |
+
+388 rows, 384 with a reference value: 0 wrong, 0 bounds past the reference, 0 unverified points
+(28 rows have no point). No certificate was lost in either repeat. The final bound is tighter or
+new in both repeats on 22 models and looser in both on none. The final point is worse in both on
+one, `glider100` (-239 against -1,255, optimum -983,842). New certificates:
+
+| model | OFF | ON |
+|---|---|---|
+| ex8_1_5 | open at 30 s | 0.4, 0.8 s |
+| ex8_1_6 | open at 30 s | 0.3, 0.5 s |
+| ex7_3_4 | open at 30 s | 5.1, 5.2 s |
+| hybriddynamic_varcc | open at 30 s | 6.5, 8.5 s |
+| chenery | open at 30 s | 14.3, 15.9 s |
+
+The other 129 in-repo models were run ON only at 20 s, before the stall rule below: 124 gave a
+row, 113 have a reference value, 0 wrong. The other five are refused with a `ValueError` about
+their complementarity constraints (the three checked are refused with the flag OFF too). The route fired on `tricp_2483` alone.
+
+**What the measurements changed.**
+
+- *Late seed search.* A search started with little time left found nothing and cost
+  `heatexch_gen3` its root bound (43,888 to 783). It now runs only while half the budget is left.
+  In the final panel that bound came out as 783 in both ON repeats and one of the two OFF ones, so
+  it sits on the time limit either way.
+- *Stall rule.* At a 20 s limit `tricp_2483` certified in 8 s with the flag OFF and not at all with
+  it ON; the 30 s panels had missed it. The kernel's bound there never leaves its root value. The
+  run now ends if the bound is still the root's after a third of its time
+  (`SpatialTreeConfig::stall_time`; not under `deterministic=True`). It then certifies at 20 s in
+  18.5 to 19.1 s. At 15 s neither arm certifies.
+- *Rejected:* giving the kernel the whole remaining budget. On 23 models at 30 s, 1 run each
+  (before the bound was carried over), it lost the `tricp` certificate, ended worse points on
+  `ex8_6_1` (-0.12 against -28.4) and `heatexch_spec2` (1,082,309 against 634,978), and certified
+  nothing that half the budget did not.
+- *Falsified:* that starting the Python tree's local solves from the kernel's point caused the
+  tricp loss. Three repeats at 20 and 30 s with and without it showed no difference; the change
+  made for it was removed.
+
+**Remaining cost.** `tricp` takes 16 to 18 s instead of 10 to 11 s, and `tricp_2483` took 18 and
+28 s of its 30 s. A limit tighter than those tested can still lose it.
