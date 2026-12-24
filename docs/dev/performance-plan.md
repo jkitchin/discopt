@@ -29604,9 +29604,9 @@ reference, 23 certified; the one missing is `chenery`, which ran beside a test r
 out of 30 s. On a slower host it certified at 30 s in 0 of 3 runs after the merge of 0.18.0 and 1 of 2
 before it, on the same tree; at 40 s it certified in 17 s (1 run), while OFF was still open.
 
-## 228. Seven causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
+## 228. Eight causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
 
-Entry experiments of the issue's W1 to W5 on x86-64 (4 cores), MINLPLib unless stated. Built: W3, W4, W5, and W6, W7 and W8, found on the way. Not built:
+Entry experiments of the issue's W1 to W5 on x86-64 (4 cores), MINLPLib unless stated. Built: W3, W4, W5, and W6 to W9, found on the way. Not built:
 W2, which met its kill criterion, and W1, which section 227 left with nothing it can close.
 
 **W1, half-open columns in the native kernel: 4 of the 7 are done by section 227, the rest NOT BUILT.** Re-measured
@@ -29740,9 +29740,26 @@ argument leaves a few univariate `t*log(t)` atoms and one-column products. The v
 These are all the MINLPLib objectives (`.nl` files up to 1 MB) it changes. Constraint rows were tried and dropped: `contvar` 398,543 -> 411,497, `hda`
 -141,697 in three runs of three against one of three without, no certificate.
 
-**Falsified: "the rest of that group is slow nodes".** The claim came from nodes per second over the whole solve. On `forest` the bound never leaves the root's
-20,417,192, which is SCIP's root too with its cuts off; SCIP reaches 16.1e6 only with RLT and aggregation c-MIR together
-(either alone: 20,417,192). `heatexch_spec2` spends 15.6 of 20 s in local NLPs and its kernel gets one run of about 2.5 s;
+**W9, RLT rows through a product with a sum (`DISCOPT_RLT_LINEQ_FORMS`).** `forest` is a 12-period stock with a price per period. Its
+bound never left the root's 20,417,192. A MILP over the kernel's own root rows, solved to optimality, gives 20,417,192 as well: no
+integer cut on those rows could have moved it, which explains the falsified cuts below. Adding the 12 stock balances times their price
+gives 16,300,021 as a plain LP. discopt has that row family (#1944) and it is on, but it wants a column for every
+pair `x_i x_j`, and the model writes the product as `price * (stock + inflows)`, one column. The row is then
+`w == price*y_1 + price*y_2`. The new pass takes known sums out of the balance, accepts a term fixed by its own
+equality, and emits the row when only existing products are left.
+
+`forest`, 30 s: root 20.42e6 -> 15.78e6 (SCIP 16.09e6), open at 41.8% -> certified in 21.9 s and 2,107 nodes (SCIP: 10 s, 4,661
+nodes). On six generated blending models of this form (4 periods, 4 feeds, fixed order costs; 20 s) certified 0 -> 6, in 4.6 to
+12.6 s, where the old bounds were 3% to 43% off. In MINLPLib the pattern is rare: of 1,128 models up to 150 kB it adds rows to `forest` and
+`gancns`, and in the in-repo corpus to none (at most 8 ms per build).
+
+*Rejected, expanding every such product.* It would give rows to 18 of those models instead of 2. At 15 s on the 18: no
+certificate gained or lost against the pass above, `forest` 14.60e6 -> 17.35e6 with 62 nodes instead of 780, `bayes2_*` a seventh of the nodes at the same bound,
+`tanksize` 321 -> 455 nodes, better only on `ex6_1_4` (75 -> 33). The new columns cost more than the rows give. `DISCOPT_COEF_TIGHTEN`
+does not move `forest`'s bound either.
+
+**Falsified: "the rest of that group is slow nodes".** The claim came from nodes per second over the whole solve. `forest` was W9.
+`heatexch_spec2` spends 15.6 of 20 s in local NLPs and its kernel gets one run of about 2.5 s;
 SCIP needs 28,831 nodes and 40 s. `ex7_3_5` spends its time in local NLPs, and its bound is 0.
 
 **Falsified: root MIP cuts in the native kernel, the narrower item SP-5 left open.** Aggregated and tableau c-MIR on the root LP, up to 20
@@ -29753,10 +29770,10 @@ rounds, binding cuts kept as fixed rows. 25 s, one run each, bound at the end, w
 **The incumbent on `p_ball_30b_5p_2d_m`.** 0.291435 is below SCIP's proven 0.291626 with the same integers. One row is over by 9.8e-5; its
 coefficients are 101, so it is inside the relative tolerance (1e-6 of the row's scale). Not a wrong answer.
 
-**What is left of the 35.** SCIP proves 23 of the 25 that discopt does not reliably close within 60 s (not `flay05m` and `waterund11`), so these reasons say what was
-tried, not that the models are out of reach. At 30 s 11 certify on the final code (`ex6_2_14`, `ex7_3_4`, `ex8_1_5`, `ex8_1_6`,
+**What is left of the 35.** SCIP proved 23 of the 25 that discopt did not reliably close within 60 s before W8 and W9 (not `flay05m` and `waterund11`), so these reasons say what was
+tried, not that the models are out of reach. At 30 s 12 certify on the final code (`forest`, `ex6_2_14`, `ex7_3_4`, `ex8_1_5`, `ex8_1_6`,
 `hybriddynamic_varcc`, `squfl015-060`, `ann_compressor_exp`, `ann_peaks_exp`, `gilbert`, `watercontamination0202r`, `emfl050_3_3`);
-`clay0205m` did in one run (29.8 s) and not in another. No bound passed a reference. The other 23:
+`clay0205m` did in one run (29.8 s) and not in another. No bound passed a reference. The other 22:
 
 | models | reason |
 |---|---|
@@ -29767,7 +29784,7 @@ tried, not that the models are out of reach. At 30 s 11 certify on the final cod
 | `powerflow0009r` | moment cuts, #2896 |
 | `hvb11` | SP-8: the time goes before the tree |
 | `waterund08`, `waterund11` | W7 closes most of the gap. At 100 s and 44,635 nodes `waterund08` is still at 164.427 (needs 164.473; SCIP 821 nodes) |
-| `gsg_0001`, `ghg_1veh`, `ex1233`, `forest`, `heatexch_spec2`, `pooling_digabel16` | no single component explains them; see the falsified items above |
+| `gsg_0001`, `ghg_1veh`, `ex1233`, `heatexch_spec2`, `pooling_digabel16` | no single component explains them; see the falsified items above |
 
 Falsified on the last two rows: on `waterund08` no single SCIP component is essential (separators off 2,451 nodes, OBBT off 1,841, presolve off
 1,103), and stripped of all three SCIP still needs only 5,671. Its nodes are not better: on boxes from 0.2 to 0.002 of the domain around the
