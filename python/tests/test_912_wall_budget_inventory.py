@@ -614,6 +614,14 @@ KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
         "_HIGHS_PRIMAL_PHASE_SHARE * max(float(time_limit) - (time.perf_counter() - t_start), 0.0)",
         "residual",
     ),
+    # #2895: 3% of the plain MILP rounds' time, held back for the last round's fixed
+    # NLPs. It only moves where the role-1 budget is split inside the phase, and the
+    # phase is not armed under ``deterministic``.
+    (
+        "solvers/oa.py",
+        "_PLAIN_FINISH_NLP_RESERVE_SHARE * max(deadline - time.perf_counter(), 0.0)",
+        "residual",
+    ),
 )
 
 _KNOWN_SLICE_KEYS = {(p, s) for p, s, _ in KNOWN_SLICES}
@@ -1650,11 +1658,13 @@ def test_carved_slice_residual_count_is_visible():
     with ``_solve_milp_bb``.
     9 -> 10 (#2470): the LP/NLP-BB HiGHS primal phase's 20% share of what is left,
     off under ``deterministic``; see its KNOWN_SLICES entry.
+    10 -> 11 (#2895): the plain MILP rounds' reserve for their fixed NLPs, off under
+    ``deterministic`` too; see its KNOWN_SLICES entry.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    assert len(residual) == 10, (
+    assert len(residual) == 11, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 10). If you routed one through _role2_*, drop it from "
+        "expected 11). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )

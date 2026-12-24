@@ -7236,6 +7236,197 @@ def _run_master_point_primal(
     return stats
 
 
+#: #2895: processed nodes after which the lazy tree hands its master to the plain
+#: MILP rounds. The same count as ``_MASTER_PRIMAL_TRIGGER_NODES``: a node count, so
+#: when it fires does not depend on machine speed.
+_PLAIN_FINISH_TRIGGER_NODES = 1000
+#: #2895: the hand-over is not made after this share of the route's budget. A round
+#: starts its own tree, so a late one cannot repay the tree it replaces.
+_PLAIN_FINISH_TRIGGER_LATEST_SHARE = 0.5
+#: #2895: a tree that has closed this share of its root gap, or is within
+#: ``_PLAIN_FINISH_TAIL_GAP`` of closing, is left to finish (:func:`_plain_finish_declined`).
+_PLAIN_FINISH_CLOSING_SHARE = 0.3
+_PLAIN_FINISH_TAIL_GAP = 0.01
+#: #2895: share of the caller's gap each round's MILP is solved to. The round's bound
+#: is what certifies, so it must leave room for the master-to-NLP difference.
+_PLAIN_FINISH_GAP_SHARE = 0.5
+
+
+#: #2895: node budget of a round while the route has no incumbent, doubled after a
+#: round that spends it and adds no row. A round only offers its points when it ends, and without
+#: an incumbent it has no cutoff, so an unbounded one can spend the whole solve.
+_PLAIN_FINISH_FIRST_POINT_NODES = 1000
+#: #2895: share of the phase's time held back for the last round's fixed NLPs.
+_PLAIN_FINISH_NLP_RESERVE_SHARE = 0.03
+#: #2895: MILP incumbents a round keeps for the fixed NLP.
+_PLAIN_FINISH_POOL = 8
+
+
+def _lp_nlp_bb_plain_finish_enabled() -> bool:
+    """``DISCOPT_LP_NLP_BB_PLAIN_FINISH`` (#2895, default ON; ``=0`` opts out).
+
+    The in-house lazy master runs the engine's batched search, because the plain
+    (HiGHS-design) search has no lazy hooks. On convex big-M layout masters the batched
+    search is far behind: ``m7_ar4_1`` was open after 9,731 lazy nodes at 60 s, and one
+    plain solve of the same master closes it in seconds. ON, once the tree has processed
+    ``_PLAIN_FINISH_TRIGGER_NODES`` nodes and :func:`_plain_finish_declined` finds that
+    branching is what holds it back, the route stops the tree and alternates plain solves
+    of the master with its own separator (:func:`_run_plain_finish`), multi-tree OA from
+    a warm pool. If a round finds no row to add, the lazy tree resumes.
+
+    Sound: each round's master is a relaxation, so its bound is valid; points are
+    accepted only by the route's verified fixed NLP. Panel: ``performance-plan.md``
+    section 228. Off under ``deterministic``."""
+    return os.environ.get("DISCOPT_LP_NLP_BB_PLAIN_FINISH", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _plain_finish_declined(
+    *,
+    first_bound: float,
+    bound: float,
+    incumbent: Optional[float],
+    nodes: int,
+    point_rows: int,
+) -> Optional[str]:
+    """Why the lazy tree should keep its master, or ``None`` to hand it over (#2895).
+
+    The rounds pay when branching is the bottleneck. Two trees say it is not:
+
+    * one that is closing. A round starts a new tree, so it repeats that progress. At
+      1,000 nodes the ``clay``/``flay``/``sssd`` trees had closed 34-75% of the root gap
+      and the layout trees the rounds certify at most 13%;
+    * one that keeps finding tangents, at least one row per node from integer points
+      alone (``p_ball_*``: 1.3 to 4.1; the layout trees: 0.03 to 0.2). A round adds rows
+      at its last few incumbents only.
+
+    Sound either way: both searches bound the same master."""
+    if point_rows >= nodes:
+        return "tangents"
+    if incumbent is None or not math.isfinite(incumbent) or not math.isfinite(bound):
+        return None
+    if _compute_gap(bound, incumbent) <= _PLAIN_FINISH_TAIL_GAP:
+        return "tail"
+    span = incumbent - first_bound
+    if span > 0.0 and bound - first_bound >= _PLAIN_FINISH_CLOSING_SHARE * span:
+        return "closing"
+    return None
+
+
+def _run_plain_finish(
+    build_master: Callable[[], "_MasterMILPData"],
+    separate: Callable[[np.ndarray], bool],
+    linearize: Callable[[np.ndarray], bool],
+    *,
+    incumbent_value: Callable[[], float],
+    mip_start: Callable[["_MasterMILPData"], Optional[np.ndarray]],
+    checkin: Callable[[float, int], bool],
+    deadline: float,
+    gap_tolerance: float,
+) -> tuple["MILPResult", dict[str, object]]:
+    """Finish the LP/NLP-BB master by plain MILP solves (#2895).
+
+    Each round solves ``build_master()`` (the master with every OA row found so far)
+    with the engine's plain search, seeded with ``mip_start``, and hands the point to
+    ``separate``, which returns whether it added a row. ``checkin(bound, nodes)`` sees
+    the best bound so far after every round and returns True to stop. Every round's
+    master is a relaxation of the same problem, so the largest round bound is valid.
+    """
+    from discopt.solvers import MILPResult, SolveStatus
+    from discopt.solvers.milp_simplex import solve_milp as _plain_milp
+
+    t0 = time.perf_counter()
+    best = -math.inf
+    nodes = 0
+    stats: dict[str, object] = {"rounds": 0, "exit": "deadline", "round_log": []}
+    status = SolveStatus.ITERATION_LIMIT
+    node_budget = _PLAIN_FINISH_FIRST_POINT_NODES
+    first_point = False
+    # A round that ends on the clock still has points to offer to the fixed NLP.
+    nlp_reserve = _PLAIN_FINISH_NLP_RESERVE_SHARE * max(deadline - time.perf_counter(), 0.0)
+    while True:
+        left = deadline - time.perf_counter()
+        if left <= nlp_reserve:
+            break
+        master = build_master()
+        stats["rounds"] = int(cast(int, stats["rounds"])) + 1
+        first_point = first_point and not math.isfinite(incumbent_value())
+        seeking_point = not math.isfinite(incumbent_value())
+        res = _plain_milp(
+            c=master.c,
+            A_ub=master.A_ub,
+            b_ub=master.b_ub,
+            max_nodes=node_budget if seeking_point and not first_point else 1_000_000,
+            max_improving_sols=1 if first_point else 0,
+            incumbent_pool=_PLAIN_FINISH_POOL,
+            A_eq=master.A_eq,
+            b_eq=master.b_eq,
+            bounds=master.bounds,
+            integrality=master.integrality,
+            time_limit=max(left - nlp_reserve, 0.0),
+            gap_tolerance=_PLAIN_FINISH_GAP_SHARE * gap_tolerance,
+            mip_start=mip_start(master),
+        )
+        nodes += int(res.node_count or 0)
+        cast(list, stats["round_log"]).append(
+            (
+                res.status.value,
+                None if res.bound is None else round(float(res.bound), 6),
+                int(res.node_count or 0),
+                round(time.perf_counter() - t0, 2),
+            )
+        )
+        if res.status == SolveStatus.INFEASIBLE:
+            status = SolveStatus.INFEASIBLE
+            stats["exit"] = "infeasible"
+            break
+        if res.bound is not None and math.isfinite(res.bound):
+            best = max(best, float(res.bound))
+        pool = (res.solution_pool or [])[:-1]
+        points = [] if res.x is None else [res.x, *reversed(pool)]
+        added = False
+        # Best first: fixed NLPs until one improves the incumbent, tangents alone for the
+        # rest, so the next round's master is tight at every point this one liked.
+        value = incumbent_value()
+        improved = False
+        for point in points:
+            x = np.asarray(point, dtype=np.float64).ravel()
+            if improved:
+                added = linearize(x) or added
+            else:
+                added = separate(x) or added
+                improved = incumbent_value() < value
+        if checkin(best, nodes):
+            stats["exit"] = "checkin"
+            break
+        if seeking_point and res.status == SolveStatus.ITERATION_LIMIT and not added:
+            # The next round would repeat this one. With no point at all, ask for the
+            # first one whatever it takes (#2487); with points the separator could not
+            # cut, look further.
+            first_point = res.x is None
+            node_budget *= 2
+        elif not added:
+            stats["exit"] = f"no_new_row:{res.status.value}"
+            break
+    stats["wall_s"] = round(time.perf_counter() - t0, 3)
+    stats["nodes"] = nodes
+    logger.info("LP/NLP BB plain finish (#2895): %s", stats)
+    return (
+        MILPResult(
+            status=status,
+            bound=best if math.isfinite(best) else None,
+            node_count=nodes,
+            wall_time=time.perf_counter() - t0,
+        ),
+        stats,
+    )
+
+
 def _oa_master_dual_pricing() -> Optional[str]:
     """``DISCOPT_OA_MASTER_DUAL_PRICING``: the dual simplex pricing of the in-house
     lazy OA master (#2415). ``devex`` (default) pins it to Devex; ``default`` follows
@@ -8944,29 +9135,37 @@ def solve_lp_nlp_bb(
 
     elapsed = time.perf_counter() - t_start
     remaining = max(float(time_limit) - elapsed, 0.0)
-    master = _build_master_milp_data(
-        decomp.linear_A_rows,
-        decomp.linear_b_rows,
-        decomp.linear_senses,
-        oa_A_rows,
-        oa_b_rows,
-        n_vars,
-        decomp.integrality,
-        decomp.lb,
-        decomp.ub,
-        decomp.obj_coeffs,
-        decomp.obj_is_linear,
-        master_bound_valid,
-        add_slack=add_slack,
-        max_slack=max_slack,
-        oa_penalty_factor=oa_penalty_factor,
-        oa_cut_relaxable=oa_cut_relaxable,
-        use_objective_epigraph=(not decomp.obj_is_linear and decomp.oa_objective_is_convex),
-        integer_binary_expansion=integer_binary_expansion,
-        perspective_epigraph=perspective_epigraph,
-        perspective_row_epigraph=perspective_row_epigraph,
-        soc_outer=soc_outer,
-    )
+
+    def _master_from_pool(skip: frozenset[int] = frozenset()) -> _MasterMILPData:
+        """The master MILP with every OA row in the pool right now but ``skip``."""
+        keep = [i for i in range(len(oa_A_rows)) if i not in skip]
+        return _build_master_milp_data(
+            decomp.linear_A_rows,
+            decomp.linear_b_rows,
+            decomp.linear_senses,
+            [oa_A_rows[i] for i in keep],
+            [oa_b_rows[i] for i in keep],
+            n_vars,
+            decomp.integrality,
+            decomp.lb,
+            decomp.ub,
+            decomp.obj_coeffs,
+            decomp.obj_is_linear,
+            master_bound_valid,
+            add_slack=add_slack,
+            max_slack=max_slack,
+            oa_penalty_factor=oa_penalty_factor,
+            oa_cut_relaxable=[
+                bool(oa_cut_relaxable[i]) if i < len(oa_cut_relaxable) else True for i in keep
+            ],
+            use_objective_epigraph=(not decomp.obj_is_linear and decomp.oa_objective_is_convex),
+            integer_binary_expansion=integer_binary_expansion,
+            perspective_epigraph=perspective_epigraph,
+            perspective_row_epigraph=perspective_row_epigraph,
+            soc_outer=soc_outer,
+        )
+
+    master = _master_from_pool()
     #: OA cut rows the master was built with (#2223 mask); the list keeps growing.
     n_oa_rows_in_master = len(oa_A_rows)
     #: Perspective epigraph rows already in the master. The build below takes
@@ -9278,6 +9477,9 @@ def solve_lp_nlp_bb(
         )
         return rows
 
+    #: Pool rows taken at fractional master points (#2895).
+    fractional_rows: set[int] = set()
+
     def node_callback(master_x: np.ndarray) -> list[tuple[np.ndarray, float]]:
         full_master_x = np.asarray(master_x, dtype=np.float64)
         x_master = full_master_x[:n_vars]
@@ -9298,6 +9500,7 @@ def solve_lp_nlp_bb(
             oa_cut_relaxable=oa_cut_relaxable,
             cut_provenance=cut_provenance,
         )
+        fractional_rows.update(range(start, len(oa_A_rows)))
         rows = _flush_deferred(collect_new_lazy_cuts(start, full_master_x))
         _record_callback_event(
             context="mipnode",
@@ -9712,10 +9915,141 @@ def solve_lp_nlp_bb(
 
         lazy_kwargs["terminate_callback"] = _terminate_or_close_restarts
         lazy_kwargs["restart_allowed"] = lambda: not late_restart_gate_closed[0]
+    # #2895: past a node count the tree hands its master to plain MILP rounds.
+    plain_finish_armed = (
+        lazy_backend == "simplex"
+        and not shot_profile
+        and master_bound_valid
+        and not add_no_good_cuts
+        # Off under ``deterministic``: the latest start and the NLP reserve are clocks.
+        and not deterministic_active()
+        and _lp_nlp_bb_plain_finish_enabled()
+    )
+    plain_finish_fired = [False]
+    finish_first_bound: list[Optional[float]] = [None]
+    resumed_run: Optional["MILPResult"] = None
+    plain_finish_stats: dict[str, object] = {"enabled": plain_finish_armed, "ran": False}
+    if plain_finish_armed:
+        finish_inner_terminate = cast(
+            Callable[[dict[str, object]], Union[bool, str]], lazy_kwargs["terminate_callback"]
+        )
+
+        def _terminate_or_finish(snapshot: dict[str, object]) -> Union[bool, str]:
+            nodes = snapshot.get("nodes")
+            bound = _master_bound_internal(snapshot.get("dual_bound"))
+            if bound is not None and math.isfinite(bound) and finish_first_bound[0] is None:
+                finish_first_bound[0] = bound
+            if (
+                snapshot.get("context") != "final"
+                and nodes is not None
+                and int(cast(int, nodes)) >= _PLAIN_FINISH_TRIGGER_NODES
+                and time.perf_counter() - t_start
+                <= _PLAIN_FINISH_TRIGGER_LATEST_SHARE * float(time_limit)
+            ):
+                declined = _plain_finish_declined(
+                    first_bound=-math.inf
+                    if finish_first_bound[0] is None
+                    else finish_first_bound[0],
+                    bound=-math.inf if bound is None else bound,
+                    incumbent=incumbent_obj if incumbent is not None else None,
+                    nodes=int(cast(int, nodes)),
+                    point_rows=len(oa_A_rows) - len(fractional_rows),
+                )
+                plain_finish_stats["declined"] = declined
+                if declined is None:
+                    # The route's own check-in first: a closed gap ends the solve here.
+                    verdict = callback_terminate(snapshot)
+                    plain_finish_fired[0] = not verdict
+                    return True
+            return finish_inner_terminate(snapshot)
+
+        lazy_kwargs["terminate_callback"] = _terminate_or_finish
     master_result = solve_milp_with_lazy_cuts(**lazy_kwargs)  # type: ignore[arg-type]
+    if plain_finish_fired[0]:
+        plain_finish_stats["trigger_s"] = round(time.perf_counter() - t_start, 3)
+        plain_finish_stats["first_tree_nodes"] = int(master_result.node_count or 0)
+        first_bound = (
+            float(master_result.bound)
+            if master_result.bound is not None and math.isfinite(master_result.bound)
+            else -math.inf
+        )
+
+        def _finish_separate(master_x: np.ndarray) -> bool:
+            before = len(oa_A_rows)
+            pending_offer[0] = None
+            lazy_callback(master_x)
+            node_callback(master_x)
+            pending_offer[0] = None
+            return len(oa_A_rows) > before
+
+        def _finish_linearize(master_x: np.ndarray) -> bool:
+            before = len(oa_A_rows)
+            node_callback(master_x)
+            return len(oa_A_rows) > before
+
+        def _finish_checkin(best: float, nodes: int) -> bool:
+            best = max(best, first_bound)
+            return bool(
+                callback_terminate(
+                    {"dual_bound": best if math.isfinite(best) else None, "nodes": nodes}
+                )
+            )
+
+        def _finish_start(data: _MasterMILPData) -> Optional[np.ndarray]:
+            if incumbent is None:
+                return None
+            return _extend_master_mip_start(
+                data,
+                n_vars=n_vars,
+                mip_start=incumbent,
+                mip_start_objective=_master_objective_from_evaluator(incumbent_obj),
+            )
+
+        # The tree's fractional-point rows stay behind: hundreds of rows that slow every
+        # node LP. Measured (60 s, one thread): with them ``fo7_ar25_1`` ends at bound
+        # 18.17, without 21.53; ``m7_ar5_1`` certifies in 50.3 s, without in 21.9 s.
+        tree_fractional = frozenset(fractional_rows)
+        finish_run, ran_stats = _run_plain_finish(
+            lambda: _master_from_pool(tree_fractional),
+            _finish_separate,
+            _finish_linearize,
+            incumbent_value=lambda: math.inf if incumbent_obj is None else float(incumbent_obj),
+            mip_start=_finish_start,
+            checkin=_finish_checkin,
+            deadline=t_start + float(time_limit),
+            gap_tolerance=gap_tolerance,
+        )
+        plain_finish_stats.update(ran_stats, ran=True)
+        finish_bound = max(first_bound, -math.inf if finish_run.bound is None else finish_run.bound)
+        finish_exit = str(ran_stats["exit"])
+        finish_stats = dict(master_result.callback_stats or {})
+        # The first tree's stop was the hand-over, not the route's; the rounds' stop is
+        # the one the exit status describes.
+        finish_stats["terminated"] = finish_exit == "checkin" and converged_at[0] is None
+        proven = float(finish_bound) if math.isfinite(finish_bound) else None
+        finish_stats["final_tree_bound"] = proven
+        master_result = dataclasses.replace(
+            master_result,
+            status=finish_run.status,
+            bound=proven,
+            node_count=int(master_result.node_count or 0) + int(finish_run.node_count or 0),
+            wall_time=float(master_result.wall_time or 0.0) + float(finish_run.wall_time or 0.0),
+            callback_stats=finish_stats,
+        )
+        left = float(time_limit) - (time.perf_counter() - t_start)
+        if finish_exit not in ("checkin", "infeasible", "deadline") and left > 0.0:
+            # The rounds dead-ended (a withdrawn bound, a point with no new row and the
+            # gap still open): the lazy tree searches what is left, as after #2432.
+            plain_finish_stats["resumed_tree"] = True
+            lazy_kwargs["terminate_callback"] = callback_terminate
+            lazy_kwargs["restart_allowed"] = lambda: False
+            lazy_kwargs["time_limit"] = left
+            lazy_kwargs["mip_start"] = _finish_start(master)
+            resumed_run = solve_milp_with_lazy_cuts(**lazy_kwargs)  # type: ignore[arg-type]
+            master_result = _merge_master_runs(master_result, resumed_run)
     # The run any early-exit check-in stopped: the last one. Its own bound says
     # whether the tree that reported the check-in kept its certificate (#2591).
-    last_master_run = master_result
+    last_master_run = master_result if resumed_run is None else resumed_run
     if master_primal_fired[0]:
         # #2432: the tree ran ``_MASTER_PRIMAL_TRIGGER_NODES`` nodes without one
         # integral point its separator accepted. Look for an incumbent from plain-MILP
@@ -9896,6 +10230,7 @@ def solve_lp_nlp_bb(
     callback_stats["nlp_incumbent_offer_wired"] = bool(offer_nlp_incumbent)
     callback_stats["master_primal"] = master_primal_stats
     callback_stats["highs_primal_phase"] = highs_phase_stats
+    callback_stats["plain_finish"] = plain_finish_stats
     callback_stats["nlp_incumbent_offered"] = int(nlp_incumbent_offered[0])
     callback_stats["nlp_incumbent_adopted"] = int(nlp_incumbent_adopted[0])
     # Distinguish "the early exit never had a bound to judge" from "it judged and
@@ -10101,6 +10436,11 @@ def solve_lp_nlp_bb(
 
     # SP-4: what the fractional-node budget was sized from (the anti-vacuity record
     # for ``DISCOPT_OA_NODE_CUT_CAP_SCALE``: a panel row shows whether it fired).
+    if plain_finish_stats["ran"]:
+        route_stats["oa/plain_finish_rounds"] = float(cast(int, plain_finish_stats["rounds"]))
+        route_stats["oa/plain_finish_trigger_s"] = float(
+            cast(float, plain_finish_stats["trigger_s"])
+        )
     route_stats["oa/node_cut_objects"] = float(node_cut_objects)
     route_stats["oa/node_cut_cap"] = float(node_cut_cap)
 
