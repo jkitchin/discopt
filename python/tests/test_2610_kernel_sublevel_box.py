@@ -15,6 +15,7 @@ import discopt.solver as S
 import numpy as np
 import pytest
 from discopt._relax.sublevel_box import SublevelSetEmpty, sublevel_box
+from discopt.modeling.core import SolveResult
 
 pytestmark = pytest.mark.smoke
 
@@ -122,7 +123,9 @@ def _run(monkeypatch, status, objective, bound, incumbent=1.0):
     def rerun(lb, ub, limit, *model):
         seen.append((lb, ub, limit))
         x = None if objective is None else {"t": objective, "x": 10.0, "y": 100.0}
-        return SimpleNamespace(status=status, objective=objective, bound=bound, x=x)
+        return SimpleNamespace(
+            status=status, objective=objective, bound=bound, bound_valid=bound is not None, x=x
+        )
 
     discard: dict = {}
     S.KERNEL_SUBLEVEL_BOX_STATS.clear()
@@ -161,6 +164,95 @@ def test_acceptance_rule(monkeypatch, status, objective, bound, accepted):
     assert S.KERNEL_SUBLEVEL_BOX_STATS["accepted"] == int(accepted)
     if status == "time_limit":
         assert discard["x"]["t"] == objective
+
+
+@pytest.mark.parametrize(
+    "status,objective,bound,capped",
+    [
+        ("time_limit", 0.5, 0.25, False),
+        ("time_limit", None, -3.0, False),
+        # Points outside the box are only known to be above the cutoff.
+        ("time_limit", 5.0, 4.0, True),
+        ("optimal", 5.0, 5.0, True),
+    ],
+)
+def test_uncertified_run_hands_on_the_bound_of_the_whole_problem(
+    monkeypatch, status, objective, bound, capped
+):
+    _, res, _, discard = _run(monkeypatch, status, objective, bound)
+    assert res is None
+    if capped:
+        assert 1.0 <= discard["bound"] <= 1.0 + 1e-3  # the incumbent plus the gap slack
+    else:
+        assert discard["bound"] == bound
+
+
+def _result(status="feasible", objective=10.0, bound=2.0):
+    x = None if objective is None else {"x": np.array([0.0])}
+    return SolveResult(status=status, objective=objective, bound=bound, x=x)
+
+
+def _merge(res, bound, is_max=False):
+    return S._merge_kernel_bound(res, bound, is_max, 1e-4, 1e-6)
+
+
+def test_merge_takes_the_tighter_bound_in_both_senses():
+    r = _merge(_result(), 6.0)
+    assert r.bound == 6.0 and r.bound_valid and r.status == "feasible"
+    assert r.gap == pytest.approx(0.4)
+    assert _merge(_result(), 1.0).bound == 2.0
+    assert _merge(_result(bound=50.0), 12.0, is_max=True).bound == 12.0
+    assert _merge(_result(bound=50.0), 60.0, is_max=True).bound == 50.0
+    assert _merge(_result("time_limit", None, None), 6.0).bound == 6.0
+
+
+def test_merge_certifies_only_a_closed_gap_and_refuses_a_crossing():
+    r = _merge(_result(), 10.0 - 1e-5)
+    assert r.status == "optimal" and r.gap_certified and r.bound <= r.objective
+    S.KERNEL_SUBLEVEL_BOX_STATS.clear()
+    r = _merge(_result(), 11.0)
+    assert r.status == "feasible" and r.bound == 2.0
+    assert S.KERNEL_SUBLEVEL_BOX_STATS["bound_crossed"] == 1
+    for status in ("infeasible", "unbounded", "error"):
+        r = _merge(_result(status, None, None), 6.0)
+        assert r.status == status and r.bound is None
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+def test_whole_solve_reports_the_carried_bound(monkeypatch, maximize):
+    """A kernel run that ends uncertified: the solve goes on in the Python tree and its
+    result carries the proved bound. A nested solve must not pass its own out."""
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "1")
+    proved = 1e-3 if maximize else -1e-3  # the optimum is 0
+    calls: list = []
+
+    def uncertified(*a, discard=None, **k):
+        calls.append(1)
+        discard["bound"] = proved
+        return True, None
+
+    monkeypatch.setattr(S, "_try_native_kernel_sublevel", uncertified)
+    S.KERNEL_SUBLEVEL_BOX_STATS.clear()
+    m, _ = _coercive(maximize)
+    r = m.solve(time_limit=60, max_nodes=1)
+    assert calls and r.algorithm_route.startswith("spatial-bb")
+    assert r.bound is not None and r.bound_valid
+    assert (r.bound <= proved) if maximize else (r.bound >= proved)
+    assert (r.bound >= 0.0) if maximize else (r.bound <= 0.0)
+
+    @S._carries_kernel_bound
+    def outer():
+        @S._carries_kernel_bound
+        def inner():
+            S._KERNEL_CARRIED_BOUND.get().update(
+                bound=6.0, is_max=False, gap_tolerance=1e-4, abs_gap_tol=1e-6
+            )
+            return _result()
+
+        assert inner().bound == 6.0
+        return _result()
+
+    assert outer().bound == 2.0
 
 
 def test_no_incumbent_no_run(monkeypatch):

@@ -5031,7 +5031,9 @@ def _kernel_sublevel_box_enabled() -> bool:
 #: (a side stayed open), ``box_empty`` (the cutoff passes contradict the seed: box
 #: dropped), ``box_finite``, ``slab_lp``, ``posed_model`` (run on the model before the
 #: factorable rewrite), ``kernel_none``, ``kernel_uncertified``,
-#: ``above_cutoff`` (refused), ``accepted``.
+#: ``above_cutoff`` (refused), ``accepted``, ``bound_carried`` (an uncertified run's
+#: bound was tighter than the Python tree's), ``bound_crossed`` (it contradicted the
+#: final incumbent, so it was dropped).
 KERNEL_SUBLEVEL_BOX_STATS: "collections.Counter[str]" = collections.Counter()
 
 #: #2610: the share of the remaining budget the box computation may spend. Measured on
@@ -5105,7 +5107,9 @@ def _try_native_kernel_sublevel(
     only when it certifies with its incumbent and its bound both at or below
     ``cutoff``; the ``min`` is then ``b_K`` and the result holds for the input box
     unchanged. A discarded run leaves the Python tree half the budget, plus its
-    incumbent.
+    incumbent (``discard["x"]``) and the proved ``min(b_K, cutoff)``
+    (``discard["bound"]``, published units), which holds whether or not the run
+    certified; :func:`_carries_kernel_bound` puts it in the final result.
     """
     from discopt._relax.clamp_slabs import clamped_box, open_sides
     from discopt._relax.spatial_producer import build_spatial_kernel_spec
@@ -5178,8 +5182,16 @@ def _try_native_kernel_sublevel(
         stats["kernel_none"] += 1
         return False, None
     obj = getattr(res, "objective", None)
+    sign = float(objective_sense_sign(model))
+    if (
+        discard is not None
+        and res.status != "infeasible"
+        and res.bound is not None
+        and res.bound_valid
+        and math.isfinite(float(res.bound))
+    ):
+        discard["bound"] = sign * min(sign * float(res.bound), cutoff)
     if res.status == "optimal" and obj is not None and res.bound is not None:
-        sign = float(objective_sense_sign(model))
         if max(sign * float(obj), sign * float(res.bound)) <= cutoff:
             stats["accepted"] += 1
             return True, res
@@ -21715,6 +21727,71 @@ def _starts_solve_model_clock(fn):
     return wrapper
 
 
+#: #2610: per ``solve_model`` call, the bound an uncertified sublevel-box kernel run
+#: proved for the whole problem, with what is needed to publish it.
+_KERNEL_CARRIED_BOUND: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "discopt_kernel_carried_bound", default=None
+)
+
+
+def _merge_kernel_bound(
+    result: SolveResult, bound: float, is_max: bool, gap_tolerance: float, abs_gap_tol: float
+) -> SolveResult:
+    """``result`` with the proved dual ``bound`` when that is the tighter one (#2610).
+
+    The status changes only from ``feasible`` to ``optimal``, by the test every other
+    exit uses to grant a certificate. A result that makes no global claim with an
+    incumbent (infeasible, unbounded, local, error) is left alone.
+    """
+    if result.status not in ("optimal", "feasible", "time_limit", "node_limit"):
+        return result
+    held = result.bound
+    if held is not None and result.bound_valid and math.isfinite(float(held)):
+        if (float(held) <= bound) if is_max else (float(held) >= bound):
+            return result
+    obj = result.objective
+    if obj is not None and _bound_crosses_objective(bound, float(obj), is_max):
+        KERNEL_SUBLEVEL_BOX_STATS["bound_crossed"] += 1
+        logger.warning(
+            "sublevel box (#2610): the kernel's bound %.12g crosses the incumbent %.12g; dropped",
+            bound,
+            float(obj),
+        )
+        return result
+    if obj is not None and math.isfinite(float(obj)):
+        bound = max(bound, float(obj)) if is_max else min(bound, float(obj))
+    result._set_bound(bound, valid=True, source="bnb_tree")
+    KERNEL_SUBLEVEL_BOX_STATS["bound_carried"] += 1
+    if obj is not None:
+        result.gap = _gap_mod.reported_gap(float(obj), bound, abs_tol=abs_gap_tol)
+        if (
+            result.status == "feasible"
+            and result.x is not None
+            and _recertify_gap_closed(float(obj), bound, is_max, gap_tolerance, abs_gap_tol)
+        ):
+            result.status = "optimal"
+            result.gap_certified = True
+    return result
+
+
+def _carries_kernel_bound(fn: _F) -> _F:
+    """Wrapper on ``solve_model``: give the result the bound held in
+    :data:`_KERNEL_CARRIED_BOUND`, whichever of the body's exits produced it. Each
+    call has its own holder, so a nested solve cannot pass its bound to the outer one."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        holder: dict = {}
+        token = _KERNEL_CARRIED_BOUND.set(holder)
+        try:
+            result = fn(*args, **kwargs)
+        finally:
+            _KERNEL_CARRIED_BOUND.reset(token)
+        return _merge_kernel_bound(result, **holder) if holder else result
+
+    return cast(_F, wrapper)
+
+
 @_starts_solve_model_clock
 @_runs_solve_result_checks
 @_solve_leaves_model_unchanged
@@ -21729,6 +21806,7 @@ def _starts_solve_model_clock(fn):
 @_scoped_strategy
 @_debug_outermost_solve
 @_raising_swallowed_option_refusals
+@_carries_kernel_bound
 @_runs_in_fresh_stack_chunk
 def solve_model(
     model: Model,
@@ -27072,6 +27150,18 @@ def solve_model(
                 "native-spatial: discopt Rust spatial branch-and-bound kernel"
             )
         return _native_result
+    _kc_holder = _KERNEL_CARRIED_BOUND.get()
+    if _kc_holder is not None and "bound" in _kernel_clamp_discard:
+        from discopt.modeling.core import objective_sense_sign as _kc_sense_sign
+
+        _kc_holder.update(
+            bound=float(_kernel_clamp_discard["bound"]),
+            is_max=_kc_sense_sign(model) < 0,
+            gap_tolerance=float(gap_tolerance),
+            abs_gap_tol=(
+                _DEFAULT_ABS_GAP_TOL if abs_gap_tolerance is None else float(abs_gap_tolerance)
+            ),
+        )
     # #2421: a clamped kernel run the #2422 cover discarded may still hold an
     # incumbent (a point of the clamped box, so of the original box). Hand it to
     # the Python tree as a warm start when the caller gave none; the warm-start
