@@ -29668,6 +29668,9 @@ incumbent below 1 (3 repetitions) the same certificates, but `ex8_5_2` went from
 *With the open-box route (#2610).* That route ends a run whose global bound is still the root's after a
 set time. During a plunge the root's other child waits in the heap with just that bound, so any search would
 look stalled. The kernel therefore does not plunge until that one test has been taken.
+Checked on the merged code, 1 run per arm at 20 s: the 99 panel models that were not on this kernel before the merge
+(7 now end on it in some arm, so this is a small check of that route) and the 28 kernel rows above. Certified 62 -> 67, none lost, 0 wrong in 219 comparisons. `chenery`,
+which certifies close to its time slice (section 227), did so only in the ON run.
 
 *A panic it exposed.* `ex8_4_6` crashed in 1 of 6 runs with the plunge: propagation had raised a lower
 bound to 1.11e20 while the upper one was the `1e20` sentinel for "none", and the clip of the
