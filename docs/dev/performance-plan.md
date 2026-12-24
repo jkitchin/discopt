@@ -30196,6 +30196,31 @@ work the separation reuses. This answers the issue's question about the crudeoil
 - *crudeoil_lee2_05, 60 s, 3 repeats*: bound 99.60 in all three before, 96.1699 (the optimum) in all three after,
   and certified in one of the three, at the limit.
 
+- *crudeoil_lee1, 60 s, 2 repeats per arm*: `lee1_08` certifies in 41.4 and 41.5 s (52.6 and 54.4 before); `lee1_10`'s
+  bound goes from 80.0 to 79.75 (the optimum) in both, and it certifies in one of the two, at the limit.
+
+**johnall: convexity recognition spent the solve (fixed).** The issue lists it as "the #2462 cone pre-gate". 190 rows
+are each a product estimated at 16.8 M terms, and two recognizers expanded them to learn that nothing applies:
+- `extract_quadratic_support` expanded a row up to its 2^20-term budget (about 2 s a row), then refused it for a cubic
+  term. `_proves_degree_above_two` now settles rows over 4,096 terms first: on a line, a polynomial of degree at most 2
+  has a zero third difference, so a nonzero one, computed exactly modulo a prime, proves the refusal. All 190 rows
+  take 0.1 s. In 18,000 random polynomials it never fired on one the expansion calls quadratic and caught 92% of
+  the others.
+- `termwise._entropy_block` converted every prefix of the product to a rational function before testing the other
+  factor for the `log` it needs. The log test now runs first; either failure returns `None`.
+
+30 s, 2 repeats per arm: before, -201.146, no bound, 0 nodes; after, **-224.7302 (the optimum)**, bound -227.990, 55 and
+68 nodes. At 60 s the bound has not moved (424 nodes), so it stays open. On 399 other models (72,815 quadratic rows)
+the extracted forms and the convexity verdicts are identical. This helps one model of the 460 screened: only three
+others have a row over 4,096 terms, and those cost 0.1 to 0.2 s. It still reaches the kernel at 18.7 s; what is left is
+mostly `factorable_reform` expanding its rows under the #1456 budget.
+
+**Where the 34 stand on reaching a tree.** The kernel route starts at 0.3 to 8.1 s on 23 of them. It starts at 18 to
+27 s on `crudeoil_lee3_05`, `lee4_05`, `lee4_06`, `product2`, `waste`, `blend480`, `johnall` and `unitcommit2`, the first six after the
+heuristics-first schedule, and never on the two `p_ball` models and `nd_netgen`. A cProfile reading blamed two more
+sinks, `_heur_worker.kill` (10 s) and one node LP on `sepasequ_convent` (21 s). Timed directly, `kill` takes at most
+0.02 s and no such LP call takes 1 s: both are cProfile artifacts of a multi-threaded solve.
+
 **W5, experiment: propagation, not reduced costs.** Nodes at 60 s (gap or bound where open):
 
 | instance | default | no redcost | no redcost, no propagation |

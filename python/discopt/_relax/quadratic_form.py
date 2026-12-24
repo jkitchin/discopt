@@ -52,6 +52,8 @@ genuinely PSD matrix.
 
 from __future__ import annotations
 
+import math
+import random
 from typing import Optional
 
 import numpy as np
@@ -68,6 +70,100 @@ from discopt.modeling.core import (
     UnaryOp,
     Variable,
 )
+
+#: Rows whose distributed form is estimated above this many terms are first tested by
+#: :func:`_proves_degree_above_two` (#2894). Below it, expanding is as cheap.
+_DEGREE_PROOF_MIN_TERMS = 4096
+
+#: The field :func:`_proves_degree_above_two` evaluates in (a Mersenne prime).
+_DEGREE_PROOF_PRIME = (1 << 61) - 1
+
+
+def _proves_degree_above_two(expr: Expression, model: Model) -> bool:
+    """True only if ``expr`` is a polynomial of degree > 2; False means undecided.
+
+    Restrict ``expr`` to a line ``x_i = a_i + b_i t``. If ``expr`` had degree <= 2 the
+    restriction would too, and its third difference ``f(3) - 3 f(2) + 3 f(1) - f(0)``
+    would be zero in every field where the coefficients are defined. Every float is a
+    rational with a power-of-two denominator, invertible modulo an odd prime, so the
+    four values are computed exactly modulo one and a nonzero difference is a proof.
+    A zero difference (degree <= 2, or an unlucky line) proves nothing. The cost is
+    one walk over the expression's distinct nodes, against the product of the factor
+    lengths for expanding it.
+    """
+    from discopt._relax.milp_relaxation import _constant_value, _get_flat_index
+
+    p = _DEGREE_PROOF_PRIME
+
+    def residue(value: float) -> Optional[int]:
+        if not math.isfinite(value):
+            return None
+        num, den = float(value).as_integer_ratio()
+        return num % p * pow(den, -1, p) % p
+
+    val: dict[int, tuple[int, int, int, int]] = {}
+    # Every visited node stays reachable from ``expr``, so an ``id`` is never reused.
+    stack: list[tuple[Expression, bool]] = [(expr, False)]
+    while stack:
+        e, ready = stack.pop()
+        if id(e) in val:
+            continue
+        if isinstance(e, Constant):
+            c = _constant_value(e)
+            r = None if c is None else residue(c)
+            if r is None:
+                return False
+            val[id(e)] = (r, r, r, r)
+            continue
+        flat = _get_flat_index(e, model)
+        if flat is not None:
+            rng = random.Random(int(flat))
+            a, b = rng.randrange(1, p), rng.randrange(1, p)
+            val[id(e)] = (a, (a + b) % p, (a + 2 * b) % p, (a + 3 * b) % p)
+            continue
+        kids: tuple[Expression, ...]
+        if isinstance(e, UnaryOp) and e.op == "neg":
+            kids = (e.operand,)
+        elif isinstance(e, SumOverExpression):
+            kids = tuple(e.terms)
+        elif isinstance(e, BinaryOp) and e.op in ("+", "-", "*"):
+            kids = (e.left, e.right)
+        elif isinstance(e, BinaryOp) and e.op in ("/", "**") and isinstance(e.right, Constant):
+            kids = (e.left,)
+        else:
+            return False  # not a node this walk can evaluate
+        if not ready:
+            stack.append((e, True))
+            stack.extend((k, False) for k in kids)
+            continue
+        vs = [val[id(k)] for k in kids]
+        if isinstance(e, UnaryOp):
+            out = [-u % p for u in vs[0]]
+        elif isinstance(e, SumOverExpression):
+            out = [sum(v[t] for v in vs) % p for t in range(4)]
+        elif e.op == "+":
+            out = [(u + w) % p for u, w in zip(*vs)]
+        elif e.op == "-":
+            out = [(u - w) % p for u, w in zip(*vs)]
+        elif e.op == "*":
+            out = [u * w % p for u, w in zip(*vs)]
+        else:
+            c = _constant_value(e.right)
+            if c is None or not math.isfinite(c):
+                return False
+            if e.op == "/":
+                r = residue(c)
+                if not r:
+                    return False
+                inv = pow(r, -1, p)
+                out = [u * inv % p for u in vs[0]]
+            else:
+                if c != int(c) or c < 0:
+                    return False
+                out = [pow(u, int(c), p) for u in vs[0]]
+        val[id(e)] = (out[0], out[1], out[2], out[3])
+    f0, f1, f2, f3 = val[id(expr)]
+    return (f3 - 3 * f2 + 3 * f1 - f0) % p != 0
 
 
 def extract_quadratic(
@@ -152,12 +248,24 @@ def extract_quadratic_support(
     # Local imports: keep module import cheap and avoid any import cycle
     # with milp_relaxation (which imports broadly from the _relax package).
     from discopt._relax.milp_relaxation import _expr_to_polynomial
-    from discopt._relax.term_classifier import distribute_products
+    from discopt._relax.term_classifier import (
+        _distribute_folded,
+        estimate_distributed_terms,
+        fold_affine_constants,
+    )
+
+    # ``distribute_products`` in two steps, to test the degree in between (#2894): a
+    # product of many sums expands to up to 2**20 terms only for its first cubic one to
+    # refuse it here. MINLPLib ``johnall`` (190 such rows) spent 26 of 30 s on that.
+    folded = fold_affine_constants(expr, None)
+    est = estimate_distributed_terms(folded)
+    if est > _DEGREE_PROOF_MIN_TERMS and _proves_degree_above_two(folded, model):
+        return None
 
     # #1520: no except. ``_expr_to_polynomial`` abstains by returning ``None`` on
     # any shape it cannot reduce (checked just below); it has no documented
     # exception, so a raise is a defect and must not read as "not quadratic".
-    poly = _expr_to_polynomial(distribute_products(expr), model)
+    poly = _expr_to_polynomial(_distribute_folded(folded, est, None, True), model)
 
     if poly is None:
         return None

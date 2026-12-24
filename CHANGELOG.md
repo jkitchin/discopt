@@ -89,6 +89,10 @@ The release procedure that produces these entries is documented in
   point only chooses among the rows the blocks offer, so with none on offer it is skipped. On the
   `crudeoil_lee*` models that solve took 11 to 30 s and added nothing; four of them now reach
   the tree within 30 s and report a bound. The added rows are unchanged on every model tested.
+- **Convexity recognition no longer expands a high-degree product to refuse it (#2894).** A row over
+  4,096 terms is first tested for a degree above 2 with an exact modular check, and the
+  entropy rule looks for its `log` before expanding. MINLPLib `johnall` spent its whole 30 s there;
+  it now finds the optimal point and reports a bound.
 
 ## [0.18.0] - 2026-12-24
 

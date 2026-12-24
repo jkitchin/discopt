@@ -992,11 +992,14 @@ def entropy_block_curvature(expr: Expression, model: Model, box_fn: Any) -> Opti
 def _entropy_block(
     p_expr: Expression, s_expr: Expression, model: Model, box_fn: Any
 ) -> Optional[Curvature]:
-    p_num, p_den = to_rational(p_expr, model)
-    if p_den != {(): Fraction(1)} or not _is_affine_poly(p_num) or not _p_slots(p_num):
-        return None
+    # The log test first (#2894): it reads ``s_expr``'s sum only, while ``to_rational``
+    # expands ``p_expr``, and a chain of N products asks for all of its prefixes. On
+    # MINLPLib ``johnall``, which has no log, those expansions took 10 of 30 s.
     terms = _log_sum_terms(s_expr, model)
     if not any(arg is not None and w != 0 for w, arg in terms):
+        return None
+    p_num, p_den = to_rational(p_expr, model)
+    if p_den != {(): Fraction(1)} or not _is_affine_poly(p_num) or not _p_slots(p_num):
         return None
     box = box_fn()
     # Orient p > 0 (p * S == (-p) * (-S)).
