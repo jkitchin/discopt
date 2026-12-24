@@ -720,14 +720,14 @@ class SolverTuning:
     ``c d + c b'y + d a'x + sum_ij a_i b_j x_i y_j``, one McCormick envelope per pair.
 
     **Never looser at equal form intervals.** Each pair envelope is the McCormick
-    envelope of ``x_i y_j``, and McCormick is invariant under scaling a factor (an endpoint swap for a
-    negative coefficient), so it is also the envelope of ``u_i v_j`` with
-    ``u_i = a_i x_i``, ``v_j = b_j y_j``. Summing ``u_i v_j >= uL_i v_j + vL_j u_i -
-    uL_i vL_j`` over ``i, j`` gives exactly ``A B >= AL B + BL A - AL BL`` with ``AL =
-    sum uL_i``. The same holds for the other three inequalities, so every aggregated
-    row is implied by the distributed ones. Disjoint supports are required. A
-    variable in both forms would turn its pair into a square, and that argument
-    does not cover the square's own envelope.
+    envelope of ``x_i y_j``, and McCormick is invariant under scaling a factor (an
+    endpoint swap for a negative coefficient), so it is also the envelope of ``u_i v_j``
+    with ``u_i = a_i x_i``, ``v_j = b_j y_j``. Summing ``u_i v_j >= uL_i v_j + vL_j u_i
+    - uL_i vL_j`` over ``i, j`` gives exactly ``A B >= AL B + BL A - AL BL`` with ``AL =
+    sum uL_i``. The same holds for the other three inequalities, so every aggregated row
+    is implied by the distributed ones. Disjoint supports are required. A variable in
+    both forms would turn its pair into a square, and that argument does not cover the
+    square's own envelope.
 
     ``AL`` there is the interval sum over the column box. The native kernel clips a
     whole form's range by a fixed row on the same form
