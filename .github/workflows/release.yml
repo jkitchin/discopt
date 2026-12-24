@@ -152,8 +152,9 @@ jobs:
           "$PY" -m pip install "${wheels[0]}"
           # Run from outside the checkout so `import discopt` cannot resolve to ./python.
           cd "$RUNNER_TEMP"
-          # highspy is a core dependency again (2026-11-17 engine switch): the plain
-          # wheel pulls it in, and the LP and MILP must take the verified HiGHS route...
+          # highspy is a core dependency (2026-11-17 engine switch): the plain wheel
+          # pulls it in. The default (auto) must still take the Rust LP and MILP routes
+          # (#2868), and the DISCOPT_LP_ENGINE=highs opt-in the verified HiGHS route...
           "$PY" "$GITHUB_WORKSPACE/.github/scripts/wheel_smoke.py" --highs
           # ...and an install without it (Pyodide, --no-deps) must still solve on the
           # in-house engines.
