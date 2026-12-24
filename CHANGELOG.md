@@ -75,6 +75,16 @@ The release procedure that produces these entries is documented in
   handle now logs an INFO message unless the variable was set explicitly.
 - **Docs, docstrings and the root-presolve log line no longer name HiGHS as the default LP/MILP
   engine (#2900).**
+### Fixed
+
+- **The native spatial kernel keeps the starting point the heuristics found when a rewrite
+  replaces the model (#2894).** The point was matched by model identity, so the factorable
+  reformulation and the multilinear split dropped it. `st_e32` now certifies in 34 to 45 s,
+  where it was still open at 60 s.
+- **Undercover's local NLP runs on models with redundant equality rows (#2894).** Ipopt's method
+  refuses a problem with more equality rows than columns. A refused solve is repeated with each
+  equality as a slab of half-width 5e-7. `pooling_foulds3stp` and `pooling_foulds4stp` now
+  certify in under 10 s. `DISCOPT_NLP_DOF_SLAB=0` turns it off.
 
 ## [0.18.0] - 2026-12-24
 

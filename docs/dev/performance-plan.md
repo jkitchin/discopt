@@ -30079,3 +30079,97 @@ Falsified on the last two rows: on `waterund08` no single SCIP component is esse
 optimum the kernel's one-node bound is within 2.6 of SCIP's at the widest and 0.0005 at the narrowest. Branching settings (pseudocost
 weight, split point, SCIP's midness share of a term's violation) move the 6,000-node bound by under 0.07 on `waterund08`,
 and the midness share makes `gsg_0001` worse. Branching on original columns only does not help `gsg_0001` or `ghg_1veh`.
+
+## 232. The spatial suboptimal-end cluster: seed identity, redundant equalities, and four negatives (#2894, 2026-12-24)
+
+34 MINLPLib instances SCIP proves and discopt ends suboptimal on, at 30 s on the spatial routes.
+Measured on `5688256` plus the two changes below, Linux x86-64, 3 jobs on 4 cores, `OMP_NUM_THREADS=1`.
+SCIP is 10.0.2 (SoPlex) through PySCIPOpt at 60 s and `limits/gap` 1e-4, one seed.
+
+**W2, fixed: the heuristics-first point was lost when a pass replaced the model object.** The kernel
+took the #2469 point only when its model `is` the declared one. The factorable reform and the
+multilinear split return a new `Model`, so `st_e32`, `blend480` and `kan_peaks_h1_n2_g24` all dropped
+a verified point (`kernel_seed_other_model`), and the first two then handed off to the Python tree.
+The point is now matched by declared column names and sizes, and appended aux columns are filled from their
+defining rows (`_heur_first_kernel_point`). It is verified on the kernel model and on the source as before.
+Panel, old identity rule vs new, interleaved per instance, 20 s: st_e32, blend480, kan_peaks_h1_n2_g24 (30 s),
+5 in-repo instances, and the 109 of a random 418 MINLPLib models that either rewrite touches.
+114 distinct models, 333 checks of bounds against proven optima and of points against the declared model, 0
+violations. Certified 47 in both arms, none lost, wall 1,543 and 1,544 s. The mapping fired on 15 and the point became
+the kernel's seed on 7; on the 4 both arms certify the node counts are equal (220). Of the 15, the bound was better on 3
+and worse on none, the point better on 2 and worse on 2.
+The rows it moved, 3 interleaved repeats at 30 s (`st_e32` at 60 s):
+
+| instance | old | new |
+|---|---|---|
+| st_e32 | open 3 of 3, bound -5.0 at 60 s | **optimal 3 of 3**, 34 to 45 s, 2,399 to 2,718 nodes |
+| blend480 (max) | 5.12, 5.12, -0.02; bound 11.80 | 5.20 all three; bound 11.23 to 11.24 |
+| casctanks, kan_r3_h1_n3, kan_r5_h1_n3 | | bounds and points inside the old arm's spread, or better |
+
+At 30 s `st_e32` is still open: the kernel ends at -1.17999 where the Python tree sometimes holds the optimum.
+`kan_peaks_h1_n2_g24` is seeded now and still ends at -0.194 (optimum -5.196).
+
+**W3, partly fixed: local NLPs were refused on models with redundant equality rows.** On
+`pooling_foulds3stp` all 9 in-tree NLP polishes returned nothing in about 10 ms: 1040 equality rows (Jacobian
+rank 816) on 832 columns, which Ipopt's gate refuses before iteration 0. Every NLP heuristic fails the
+same way. #2492 noted the class and put undercover first, but undercover's own sub-NLP was refused too.
+That sub-NLP now repeats a refused solve with each equality as a slab of half-width 5e-7
+(`DISCOPT_NLP_DOF_SLAB`). The 14 larger `pooling_*stp` models, all over the
+gate's limit, 30 s, OFF/ON:
+
+| model | OFF | ON |
+|---|---|---|
+| foulds3stp | -5.2e-6, uncertified | **-8, optimal, 8.7 s** |
+| foulds4stp | -2.3e-6, uncertified | **-8, optimal, 7.3 s** |
+| foulds5stp | -3.4e-7, uncertified | same |
+| adhya4stp | optimal, 103 nodes, 1.9 s | optimal, 103 nodes, 2.7 s |
+| bental5stp | optimal, 1314 nodes, 5.7 s | optimal, 1314 nodes, 8.1 s |
+| the nine `spp*` | uncertified | same incumbents |
+
+Rejected on the way:
+- *Half-width 1e-8 and 1e-7.* Stiffer: of 12 standalone solves (6 models, 2 starts, 8 s) 1e-8 converged on 1,
+  1e-7 on 3 and 5e-7 on 5. In full solves 1e-7 certified only foulds3stp of the three `foulds`.
+- *Dropping dependent rows (pivoted QR at a generic point).* Faster iterations but worse points, and a dropped
+  row can fail at the solution (adhya4stp by 11).
+- *Opting in every NLP.* Only undercover's polish, which starts from a feasible point, paid on the `foulds`;
+  the others ran to their caps. adhya4stp went from 2.8 to 16.5 s and bental5stp from 10.7 to 30.1 s.
+
+**W1, hypothesis falsified.** The `p_ball_*_h` models are not nonconvex models admitted as convex: every
+nonlinear row is a sum of perspectives of squares (`sqr`, scale `1e-4 + 0.9999 y`), and 6,250 sampled midpoint
+checks on the marshaled rows found 0 violations. The convexity *classifier* does not prove them
+(`DISCOPT_PERSPECTIVE_COMPOSITE` is off), so the kernel never defers to the convex-MINLP route. Forcing that
+verdict does not help either: `lp_nlp_bb` ends `no_feasible_point` in 2 to 4 s on both masters, bound 0.
+With `DISCOPT_CONVEX_KERNEL=0`, 10b ends at 24.82 with bound 0.40 instead of 50.76 with bound 0
+(optimum 18.72). They are the only two of the 34 where the convex attempt takes the solve. What is left is the
+#1422 allocation question, on two instances; no rule is proposed.
+
+**W4, experiment: what closes SCIP's root.** Status and nodes at 60 s:
+
+| instance | default | no restarts | no aggregation | no cuts |
+|---|---|---|---|---|
+| eniplac | 2 | 1 | 351 | **open**, 129,921 |
+| unitcommit2 | 4 | 15 | **open**, 2,082 | **open**, 5,702 |
+| chp_shorttermplan1a | 7 | 85 | **open**, 3,199 | **open**, 11,725 |
+| product2 | 2 | 5 | 133 | **open**, 18,979 |
+| crudeoil_lee2_05 | 5 | 25 | 12 | 25 |
+| sepasequ_convent | 10 | 7 | 11 | 24 |
+| prolog | 2 | 2 | 2 | 1 |
+
+Restarts are not what closes any of the seven. Cuts are on four, and the aggregation separator alone on two.
+The other three close without any cut, on presolve and the tree. The second half of W4, discopt on SCIP's presolved
+problem, was not run, so whether the retired root-cut port (§152) would pay on a reduced LP is still open.
+
+**W5, experiment: propagation, not reduced costs.** Nodes at 60 s (gap or bound where open):
+
+| instance | default | no redcost | no redcost, no propagation |
+|---|---|---|---|
+| carton7 | 1,706 | 1,791 | **open**, 65,659, bound 146.4 of 191.7 |
+| sfacloc2_3_90 | 5,460 | 5,460 | 14,052 |
+| edgecross14-039 | 982 | 982 | 1,541 |
+| blend480 (max) | open, bound 9.63 | open, 9.71 | open, 10.15 |
+| waste | open, bound 593.3 | open, 588.6 | open, 344.1 |
+
+Reduced-cost propagation passes the kill criterion on all five and is dropped as a lead. Constraint propagation
+matters on carton7 (over 38x), sfacloc2_3_90 (2.6x) and waste's bound, but not on edgecross14 (1.6x). The kernel already propagates
+its linear rows, products and cutoff to a fixpoint at every node (`spatial_propagate.rs`), so the open question for
+carton7 is what SCIP deduces there that the kernel does not, not whether to add propagation.

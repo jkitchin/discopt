@@ -10,10 +10,13 @@ from the cyipopt backend are reused unchanged.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 import math
+import os
 import time
-from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
+from typing import TYPE_CHECKING, Any, Iterator, Optional, Sequence, cast
 
 import numpy as np
 
@@ -282,6 +285,66 @@ _NOT_ENOUGH_DEGREES_OF_FREEDOM = -10
 _CONSTANT_ROW_TOL = 1e-6
 
 
+#: Half-width of the slab :func:`_slab_row_bounds` puts around an equality row,
+#: relative to ``max(1, |rhs|)``. Under the ``1e-6`` the feasibility checks allow.
+_DOF_SLAB_TOL = 5e-7
+
+
+_DOF_SLAB_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "discopt_dof_slab_scope", default=False
+)
+
+
+@contextlib.contextmanager
+def dof_slab_scope(enabled: bool = True) -> Iterator[None]:
+    """Let the NLPs solved inside retry a degrees-of-freedom refusal with slabs (#2894).
+
+    Opt-in per caller because the slab problem is stiff. On the 14 MINLPLib pooling
+    models it applies to, a solve that starts from a feasible point (undercover's
+    polish) can pay; from elsewhere it mostly ran to its cap and found nothing, and
+    with every NLP opted in ``pooling_adhya4stp`` went from 2.8 s to 16.5 s.
+    """
+    token = _DOF_SLAB_SCOPE.set(enabled)
+    try:
+        yield
+    finally:
+        _DOF_SLAB_SCOPE.reset(token)
+
+
+def _dof_slab_enabled() -> bool:
+    """Inside :func:`dof_slab_scope`, unless ``DISCOPT_NLP_DOF_SLAB=0`` (default ON)."""
+    if not _DOF_SLAB_SCOPE.get():
+        return False
+    return os.environ.get("DISCOPT_NLP_DOF_SLAB", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+        "no",
+        "",
+    )
+
+
+def _slab_row_bounds(cl, cu) -> tuple[np.ndarray, np.ndarray]:
+    """Row bounds with every equality ``g = t`` widened to ``|g - t| <= delta`` (#2894).
+
+    Ipopt refuses an NLP with more equality rows than free columns before iteration
+    0, although redundant equalities are consistent: a pooling ``stp`` formulation
+    states 1040 of rank 816 on 832 columns, and every local NLP on it failed. Ranged
+    rows get slacks, so they are not counted.
+
+    The slab problem is a relaxation: its feasible set contains the original one, so
+    an infeasibility verdict carries over, a convex node's optimal value is still a
+    lower bound, and its point meets each equality to ``delta``. Dropping dependent
+    rows instead was measured and is worse: a row dependent at one point need not be
+    implied at the solution (``pooling_adhya4stp`` ended 11 off a dropped row).
+    """
+    cl = np.asarray(cl, dtype=np.float64)
+    cu = np.asarray(cu, dtype=np.float64)
+    eq = np.isfinite(cl) & (cl == cu)
+    delta = np.where(eq, _DOF_SLAB_TOL * np.maximum(1.0, np.abs(np.where(eq, cl, 0.0))), 0.0)
+    return cl - delta, cu + delta
+
+
 class _RowSubsetCallbacks:
     """POUNCE callbacks restricted to the rows ``keep`` of ``base`` (#1917).
 
@@ -339,8 +402,9 @@ def _constant_row_retry(callbacks, lb, ub, cl, cu, x0):
 
     Each such row holds or fails at the fixed point alone. If every one holds
     within :data:`_CONSTANT_ROW_TOL`, what is left is the same NLP, and it is
-    re-solved without them. If any fails, return ``None``: the refusal stands,
-    since this path never declares anything infeasible.
+    re-solved without them. If any fails, ``keep`` is ``None``: the refusal stands,
+    since this path never declares anything infeasible. ``None`` alone means there is
+    no such row, and the equality slab (:func:`_slab_row_bounds`) may still apply.
     """
     m = int(np.asarray(cl).size)
     if m == 0:
@@ -362,10 +426,8 @@ def _constant_row_retry(callbacks, lb, ub, cl, cu, x0):
     g = np.asarray(callbacks.constraints(point), dtype=np.float64)[constant]
     lo = np.asarray(cl, dtype=np.float64)[constant]
     hi = np.asarray(cu, dtype=np.float64)[constant]
-    if not np.all(np.isfinite(g)):
-        return None
-    if np.any(row_bound_excess(g, lo, hi) > _CONSTANT_ROW_TOL):
-        return None
+    if not np.all(np.isfinite(g)) or np.any(row_bound_excess(g, lo, hi) > _CONSTANT_ROW_TOL):
+        return None, callbacks
     keep = np.flatnonzero(touches_free)
     return keep, _RowSubsetCallbacks(callbacks, keep, m)
 
@@ -772,29 +834,42 @@ def solve_nlp(
     )
     status_code = info.get("status", -100)
     if status_code == _NOT_ENOUGH_DEGREES_OF_FREEDOM:
+        # Two re-solves, each only while the refusal stands: without the rows whose
+        # columns are all fixed (#1917, the same NLP), then with every equality left
+        # as a narrow slab (#2894).
+        keep = np.arange(m)
         dof_retry = _constant_row_retry(callbacks, lb, ub, cl, cu, x0)
-        if dof_retry is not None:
+        attempts = []
+        refused = dof_retry is not None and dof_retry[0] is None
+        if dof_retry is not None and dof_retry[0] is not None:
             keep, sub = dof_retry
             if hard_stop is not None:
-                if time.perf_counter() >= hard_stop:
-                    return expired_result(x0)
-                sub = callbacks = HardStopCallbacks(sub, hard_stop)
-            blocks_kept = None
-            if block_structure is not None:
-                blocks_kept = (block_structure[0], [block_structure[1][i] for i in keep])
-            # The KKT-space hints and the warm start describe the full row set;
-            # neither is valid for the reduced one, and both are optional.
+                sub = HardStopCallbacks(sub, hard_stop)
+            callbacks = sub
+            attempts.append((cl[keep], cu[keep]))
+        if not refused and _dof_slab_enabled():
+            attempts.append(_slab_row_bounds(cl[keep], cu[keep]))
+        blocks_kept = None
+        if block_structure is not None:
+            blocks_kept = (block_structure[0], [block_structure[1][int(i)] for i in keep])
+        for cl_try, cu_try in attempts:
+            if status_code != _NOT_ENOUGH_DEGREES_OF_FREEDOM:
+                break
+            if hard_stop is not None and time.perf_counter() >= hard_stop:
+                return expired_result(x0)
+            # The KKT-space hints and the warm start describe the original rows;
+            # neither is valid for the changed ones, and both are optional.
             x, info, report, retry_wall = _solve_with(
-                sub, int(keep.size), cl[keep], cu[keep], None, None, blocks_kept, None
+                callbacks, int(keep.size), cl_try, cu_try, None, None, blocks_kept, None
             )
             wall_time += retry_wall
-            mult = info.get("mult_g", None)
-            if mult is not None and len(mult) == keep.size:
-                full = np.zeros(m, dtype=np.float64)
-                full[keep] = np.asarray(mult, dtype=np.float64)
-                info = dict(info)
-                info["mult_g"] = full
             status_code = info.get("status", -100)
+        mult = info.get("mult_g", None)
+        if mult is not None and keep.size < m and len(mult) == keep.size:
+            full = np.zeros(m, dtype=np.float64)
+            full[keep] = np.asarray(mult, dtype=np.float64)
+            info = dict(info)
+            info["mult_g"] = full
 
     if status_code == _INVALID_OPTION:
         # #1585: a refused option VALUE stops the solve before iteration 0. It is

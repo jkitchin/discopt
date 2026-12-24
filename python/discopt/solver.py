@@ -4410,6 +4410,60 @@ def _native_kernel_early_seed(model, sign, off, n_orig, source=None) -> Optional
     return internal, point
 
 
+def _heur_first_kernel_point(model: Model, n_orig: int) -> Optional[np.ndarray]:
+    """The heuristics-first point (#2469) in the kernel model's ``n_orig`` columns, or
+    ``None`` when there is none or it does not map (#2894 W2).
+
+    ``Model.solve`` publishes the point on the declared model. The passes between it
+    and the kernel (factorable reform, binary-product linearization, multilinear
+    split) return a NEW model that keeps the declared columns first, under the same
+    names, and may append aux columns, so an object-identity test dropped the point
+    on every rewritten model: the kernel then ran unseeded and could hand off to the
+    Python tree while the solve held a verified point. The declared columns are
+    matched by name and size, and appended aux columns are filled from the equality
+    rows that define them
+    (:func:`~discopt._relax.primal_heuristics.complete_dependent_columns`).
+
+    The result is a candidate only: the caller verifies it on the kernel model and on
+    the pre-reform ``source``, so a model that merely shares the names (a nested
+    solve's restriction) is seeded only by a point feasible for it.
+    """
+    hf = _HEUR_FIRST_SEED.get()
+    if hf is None:
+        return None
+    declared, x = hf[0], np.asarray(hf[1], dtype=np.float64)
+    n = int(x.shape[0])
+    if declared is model and n >= n_orig:
+        return np.array(x[:n_orig])
+
+    def _columns(m: Model) -> Optional[list[tuple[str, int]]]:
+        """The variables holding the first ``n`` flat columns; ``None`` if ``n`` falls
+        inside a variable or past the last one."""
+        out, total = [], 0
+        for v in m._variables:
+            if total >= n:
+                break
+            out.append((v.name, int(v.size)))
+            total += int(v.size)
+        return out if total == n else None
+
+    cols = _columns(declared)
+    if n > n_orig or cols is None or _columns(model) != cols:
+        HEUR_FIRST_STATS["kernel_seed_other_model"] += 1
+        return None
+    HEUR_FIRST_STATS["kernel_seed_mapped"] += 1
+    if n == n_orig:
+        return x.copy()
+    from discopt._relax.primal_heuristics import complete_dependent_columns
+
+    full = np.zeros(n_orig, dtype=np.float64)
+    full[:n] = x
+    point = complete_dependent_columns(_make_evaluator(model), full, np.arange(n_orig) >= n)
+    if point is None:
+        HEUR_FIRST_STATS["kernel_seed_aux_undetermined"] += 1
+    return point
+
+
 def _native_kernel_seed(
     model,
     lb,
@@ -5650,11 +5704,10 @@ def _try_native_spatial_kernel(
     ):
         initial_incumbent, seed_point = _trivial_seed
     # #2469: the heuristics-first point, re-verified here like the trivial point.
-    _hf = _HEUR_FIRST_SEED.get()
-    if _hf is not None and _hf[0] is not model:
-        HEUR_FIRST_STATS["kernel_seed_other_model"] += 1
-    if _hf is not None and _hf[0] is model and np.asarray(_hf[1]).shape[0] >= n_orig:
-        _hf_x = np.asarray(_hf[1], dtype=np.float64)[:n_orig].copy()
+    # #2894 W2: mapped by declared columns when a pass before the kernel replaced the
+    # model object.
+    _hf_x = _heur_first_kernel_point(model, n_orig)
+    if _hf_x is not None:
         _hf_ok, _hf_obj = _native_kernel_verify_point(model, _hf_x, source=source)
         HEUR_FIRST_STATS["kernel_seed_checked"] += 1
         if _hf_ok and _hf_obj is not None:
@@ -20794,8 +20847,8 @@ HEUR_START_WORKER_STATS: collections.Counter = collections.Counter()
 #: (#2469), set by ``Model.solve`` around ``solve_model``. The native kernel reads it
 #: as a seed candidate (re-verified there, like the trivial point); it is not passed
 #: as ``initial_point``, which would move the solve off the kernel onto the Python
-#: tree. The model is held to check identity: a nested solve of another model
-#: ignores it.
+#: tree. The model is held to match its declared columns against the kernel's model
+#: (:func:`_heur_first_kernel_point`); a solve whose columns differ ignores it.
 _HEUR_FIRST_SEED: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
     "discopt_heur_first_seed", default=None
 )

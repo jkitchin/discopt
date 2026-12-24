@@ -1681,6 +1681,7 @@ def undercover(
         post_nlp=post_nlp,
         max_nodes=max_nodes,
         lp_reference=lp_mode != "off",
+        dof_slab=True,
     )
     run.stats.update(out.stats)
     if "declined" in out.stats:
