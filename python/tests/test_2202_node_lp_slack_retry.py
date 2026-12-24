@@ -144,6 +144,9 @@ def test_permuted_nous1_has_no_undecided_nodes(monkeypatch, request):
     if os.environ.get("DISCOPT_LP_LOGICAL_DUAL_RESCUE") != "0":
         rerun_with_lp_rescue_off(request, lu_feral=True)
     monkeypatch.delenv(FLAG, raising=False)
+    # #2892: best-bound order, whose trees hold the node LPs the retry is needed on. With
+    # the plunge all six orders also end with 0 undecided nodes, but it never fires.
+    monkeypatch.setenv("DISCOPT_KERNEL_PLUNGE", "0")
     orig = _rust.solve_spatial_tree_py
     captured: dict = {}
 
