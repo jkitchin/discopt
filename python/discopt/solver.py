@@ -42535,7 +42535,8 @@ def _match_rows_vectorized(J, g0, cl, cu, A_ub_s, b_ub, A_eq_s, b_eq, n_ub, n_eq
         pk.extend(ks)
     pr_a = np.asarray(pr, dtype=np.int64)
     pk_a = np.asarray(pk, dtype=np.int64)
-    L = sp_[pr_a + 1] - sp_[pr_a]
+    # np.repeat counts must be np.intp, int32 on wasm32 (#2295).
+    L = (sp_[pr_a + 1] - sp_[pr_a]).astype(np.intp, copy=False)
     seg = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(L)])
     within = np.arange(int(seg[-1]), dtype=np.int64) - np.repeat(seg[:-1], L)
     a = sv[np.repeat(sp_[pr_a], L) + within]
@@ -43329,7 +43330,8 @@ def _diag_rows_matmul(s: np.ndarray, M: Any) -> Any:
     if s.shape[0] != m or M.dtype != np.float64:
         return _sp.diags(s) @ M
     indptr = M.indptr.astype(np.int64)
-    lens = np.diff(indptr)
+    # np.repeat counts must be np.intp, int32 on wasm32 (#2295).
+    lens = np.diff(indptr).astype(np.intp, copy=False)
     row = np.repeat(np.arange(m, dtype=np.int64), lens)
     cols = M.indices.astype(np.int64)
     # Duplicate-free per row: sort (row, col) pairs and look for an equal neighbour.
@@ -50044,7 +50046,8 @@ def _milp_aligned_lp(lp_data, n_orig: int):
     src_cols = order[~is_new]
     src_start = indptr[src_cols]
     dst_start = out_ptr[:-1][~is_new]
-    seg = lens[src_cols]
+    # np.repeat counts must be np.intp, int32 on wasm32 (#2295).
+    seg = lens[src_cols].astype(np.intp, copy=False)
     if seg.sum():
         offs = np.repeat(dst_start - np.cumsum(np.concatenate([[0], seg[:-1]])), seg)
         src = np.repeat(src_start - np.cumsum(np.concatenate([[0], seg[:-1]])), seg)

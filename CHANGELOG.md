@@ -323,6 +323,19 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The browser page solves LP, MILP, QP, MIQP and IIS again.** On wasm32 (Pyodide)
+  `np.intp` is int32, and `np.repeat` refuses int64 counts under the `safe` cast rule.
+  The #2706 vectorized row extraction (`_lp_row_coo_bulk`) and `_diag_rows_matmul` passed
+  int64 counts, so five of the page's seven examples raised `TypeError: Cannot cast array
+  data from dtype('int64') to dtype('int32')`; the same class as #2295. The counts are now
+  cast to `np.intp` there and at four other sites with int64 counts (no-ops on 64-bit, so
+  bound-neutral). `test_wasm_examples.py` now emulates wasm32's `np.repeat` and `np.intp`,
+  so a desktop run catches this; before the fix it failed all seven examples, and with
+  only the first site fixed it failed exactly the two that real Pyodide still failed.
+  `build-wheel.sh` staged a stale same-version wheel from `target/wheels/` (pyodide-build
+  0.30 leaves only its repacked wheel, in `dist/`); it now stages that wheel, retags it to
+  the emscripten tag micropip accepts, and refuses to stage a wheel whose `discopt/*.py`
+  differ from `python/`.
 - **Ten false certificates (#2703).** Each returned a wrong optimum or bound: an OA tangent
   whose right-hand side lost digits to cancellation (2 certified on a maximum of 3, #2687);
   quadratic bound tightening that turned `x <= 1` into `x <= 0` (#2689); absolute tolerances in

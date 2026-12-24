@@ -1739,7 +1739,10 @@ def _lp_row_coo_bulk(repr_):
     ineq_ids = np.flatnonzero(sense != 0)
     perm = np.concatenate([eq_ids, ineq_ids])
     starts = indptr[perm]
-    lens = indptr[perm + 1] - starts
+    # ``np.repeat`` takes its counts as ``np.intp``, and the binding hands back
+    # int64: on a 32-bit build (Pyodide's wasm32) the cast is refused, and every
+    # LP, MILP, QP and MIQP failed in the browser page.
+    lens = (indptr[perm + 1] - starts).astype(np.intp, copy=False)
     new_ptr = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(lens)])
     pos = (
         np.arange(int(new_ptr[-1]), dtype=np.int64)
