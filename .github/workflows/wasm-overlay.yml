@@ -1,0 +1,55 @@
+name: Browser Python
+
+# This PR's `python/discopt`, solved under real Pyodide (#2889).
+#
+# `wasm.yml` tests the committed wheel, whose Python dates from the last
+# release, so a change that breaks only on wasm32 went unseen until the wheel
+# was restaged: #2706 passed every check and broke five of the page's seven
+# examples. Here the PR's Python is put into the committed wheel first. The
+# compiled extension stays the released one, because building it needs ~1 GB of
+# toolchain; a failure caused by that is reported as `STALE EXTENSION`, and its
+# remedy is `crates/discopt-wasm/build-wheel.sh`.
+on:
+  pull_request:
+    paths:
+      - "python/discopt/**"
+      - "crates/discopt-wasm/**"
+      - ".github/workflows/wasm-overlay.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wasm-overlay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  overlay-examples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Put this tree's Python into the committed wheel
+        # Tags, to report whether the Rust sources moved since the wheel's release.
+        run: |
+          git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*'
+          python crates/discopt-wasm/tests/overlay_wheel.py "$RUNNER_TEMP/web"
+      - name: Solve the examples under real Pyodide
+        run: |
+          set -euo pipefail
+          npm --prefix crates/discopt-wasm/tests ci
+          python -m http.server -d "$RUNNER_TEMP/web" 8731 &
+          server=$!
+          trap 'kill $server' EXIT
+          for _ in $(seq 1 30); do
+            curl -sfo /dev/null http://localhost:8731/overlay.json && break
+            sleep 1
+          done
+          node crates/discopt-wasm/tests/examples_in_pyodide.mjs http://localhost:8731

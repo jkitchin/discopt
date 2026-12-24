@@ -11,6 +11,11 @@
 // report a pass. The IIS example's result is also put through the page's
 // iis_view.py, loaded the way worker.js loads it, so the IIS view's data is
 // checked under real Pyodide and not only under desktop CPython.
+//
+// Served from `overlay_wheel.py`'s output instead of `web/`, it tests this
+// tree's Python inside the committed wheel (#2889). The compiled extension is
+// then the one from the last release, so each failure is also checked for being
+// a stale extension rather than a browser bug; see rust_api_check.py.
 import { loadPyodide } from 'pyodide';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +30,8 @@ import { dirname, join } from 'node:path';
 // Override the origin with the first argument or DISCOPT_WASM_BASE.
 const BASE = (process.argv[2] || process.env.DISCOPT_WASM_BASE || 'http://localhost:8731')
   .replace(/\/$/, '');
-const WEB = join(dirname(fileURLToPath(import.meta.url)), '..', 'web');
+const HERE = dirname(fileURLToPath(import.meta.url));
+const WEB = join(HERE, '..', 'web');
 const PYODIDE_VERSION = '0.28.3';
 
 const fail = (msg) => { console.error('FAIL: ' + msg); process.exit(1); };
@@ -91,8 +97,34 @@ if (envLines.length < 2) fail(`found ${envLines.length} os.environ lines in work
 console.log('worker env: ' + envLines.join('; '));
 await pyodide.runPythonAsync('import os\n' + envLines.join('\n') + '\n');
 
+// Only an overlaid page has this file; the committed page answers 404.
+const overlayRes = await fetch(`${BASE}/overlay.json`);
+if (!overlayRes.ok && overlayRes.status !== 404) fail(`overlay.json: HTTP ${overlayRes.status}`);
+const overlay = overlayRes.ok ? await overlayRes.json() : null;
+
+const STALE = 'STALE EXTENSION';
+const RESTAGE = `${STALE}: this tree's Python needs a newer compiled discopt._rust than the ` +
+  'committed wheel has. This is not a browser bug and not a solver failure: restage the wasm ' +
+  'wheel with crates/discopt-wasm/build-wheel.sh and commit it.';
+
+pyodide.FS.mkdirTree('/discopt_checks');
+pyodide.FS.writeFile('/discopt_checks/rust_api_check.py',
+  readFileSync(join(HERE, 'rust_api_check.py'), 'utf8'));
+await pyodide.runPythonAsync(
+  'import sys\nsys.path.insert(0, "/discopt_checks")\nimport rust_api_check\n',
+);
+
+// Why the Python exception just raised means a stale extension, or null. Taken
+// from sys.modules, not imported: after a failed `import discopt` the extension is
+// loaded but the package around it is not, and importing it would fail again.
+const staleReason = () => pyodide.runPython(`
+import sys
+rust_api_check.stale_reason(sys.last_exc, sys.modules["discopt._rust"])
+`) ?? null;
+
 // The worker's leak guard, verbatim in effect.
-await pyodide.runPythonAsync(`
+try {
+  await pyodide.runPythonAsync(`
 import discopt.modeling as dm  # noqa: F401
 import sys
 
@@ -101,6 +133,21 @@ if _leaked:
     raise ImportError("leaked: " + ", ".join(_leaked))
 print("discopt imported; no jax/jaxlib/highspy in sys.modules")
 `);
+} catch (err) {
+  console.error(String(err));
+  if (pyodide.runPython('"discopt._rust" in sys.modules') && staleReason()) fail(RESTAGE);
+  fail('import discopt.modeling failed under Pyodide');
+}
+
+// Every use of the extension in the package's source against what it exports. A
+// mismatch the examples do not reach is reported and does not fail the check.
+const [apiChecked, apiProblems] = JSON.parse(pyodide.runPython(`
+import json, pathlib, discopt, discopt._rust
+json.dumps(rust_api_check.mismatches(pathlib.Path(discopt.__file__).parent, discopt._rust))
+`));
+if (!apiChecked) fail('the extension API check compared nothing');
+console.log(`extension API: ${apiChecked} uses checked, ${apiProblems.length} not in the extension`);
+for (const p of apiProblems) console.log(`  ${p}`);
 
 // The IIS view's helper, the way worker.js installs it: fetched over HTTP from
 // the page's own directory, written into the file system, imported.
@@ -118,6 +165,7 @@ let iisChecked = 0;
 
 let ran = 0;
 const failures = [];
+let stale = 0;
 for (const ex of examples) {
   ran += 1;
   const started = Date.now();
@@ -160,14 +208,38 @@ _buf.getvalue()
       console.log(`  ${ex.id.padEnd(6)} ok    ${ms} ms${iisNote}`);
     }
   } catch (err) {
+    const reason = staleReason();
     pyodide.runPython('import sys; sys.stdout = _stdout');
-    const line = String(err).trim().split('\n').filter(Boolean).pop();
+    const line = reason || String(err).trim().split('\n').filter(Boolean).pop();
+    if (reason) stale += 1;
     failures.push([ex.id, line]);
-    console.log(`  ${ex.id.padEnd(6)} FAIL  ${line}`);
+    console.log(`  ${ex.id.padEnd(6)} FAIL  ${reason ? STALE + ': ' : ''}${line}`);
+    if (!reason) console.log(String(err));
   }
 }
 
 console.log(`\nEXAMPLES_RUN=${ran} IIS_CHECKED=${iisChecked} FAILURES=${failures.length}`);
 if (ran !== EXPECTED) fail(`probe ran ${ran} examples, expected ${EXPECTED}`);
 if (!failures.length && iisChecked !== 1) fail('the IIS payload was never checked');
-process.exit(failures.length ? 1 : 0);
+if (failures.length) {
+  if (stale) console.error(RESTAGE);
+  if (stale < failures.length) {
+    console.error(`${failures.length - stale} failure(s) under Pyodide are not a recognized ` +
+      'stale-extension error: treat them as browser bugs in python/discopt first.');
+    if (apiProblems.length) {
+      console.error(`But the extension lacks ${apiProblems.length} thing(s) the Python uses ` +
+        '(listed above), so a stale extension may be the cause.');
+    }
+    // A changed return shape or behaviour has no signature to compare.
+    if (overlay && overlay.rust_changes === null) {
+      console.error(`Whether the Rust sources changed since ${overlay.built_from} is unknown ` +
+        '(tag not fetched).');
+    } else if (overlay && overlay.rust_changes.length) {
+      console.error(`${overlay.rust_changes.length} Rust source file(s) changed since ` +
+        `${overlay.built_from}, which the wheel's extension was built from; if the failing ` +
+        'code depends on one of them, restage the wheel.');
+    }
+  }
+  process.exit(1);
+}
+process.exit(0);

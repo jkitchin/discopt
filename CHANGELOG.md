@@ -10,6 +10,14 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Added
+
+- **A PR that changes only `python/discopt` is now tested in the browser (#2889).** The new
+  `Browser Python` workflow puts the PR's Python into the committed browser wheel and solves
+  the page's seven examples under real Pyodide. A failure caused by the wheel's older compiled
+  extension is reported as `STALE EXTENSION`. v0.18.0 was held up by a change that broke five
+  examples on wasm32 and had passed every check.
+
 ## [0.18.0] - 2026-12-24
 
 ### Added
