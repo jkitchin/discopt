@@ -719,7 +719,7 @@ class SolverTuning:
     envelope uses the interval of each whole form. Distributed, it becomes
     ``c d + c b'y + d a'x + sum_ij a_i b_j x_i y_j``, one McCormick envelope per pair.
 
-    **Never looser.** Each pair envelope is the McCormick envelope of ``x_i y_j``,
+    **Never looser at equal form intervals.** Each pair envelope is the McCormick envelope of ``x_i y_j``,
     and McCormick is invariant under scaling a factor (an endpoint swap for a
     negative coefficient), so it is also the envelope of ``u_i v_j`` with
     ``u_i = a_i x_i``, ``v_j = b_j y_j``. Summing ``u_i v_j >= uL_i v_j + vL_j u_i -
@@ -728,6 +728,14 @@ class SolverTuning:
     row is implied by the distributed ones. Disjoint supports are required. A
     variable in both forms would turn its pair into a square, and that argument
     does not cover the square's own envelope.
+
+    ``AL`` there is the interval sum over the column box. The native kernel clips a
+    whole form's range by a fixed row on the same form
+    (``DISCOPT_KERNEL_FORM_ROW_RANGE``), and the pairs do not see that range: with
+    ``x1 + x2 <= 1`` on ``[0, 1]^2`` the form's range is ``[0, 1]``, the pairs' sum is
+    ``[0, 2]``. ``DISCOPT_RLT_INEQ`` (default ON) multiplies that row into the pairs
+    and recovers it in the cases measured (#2896, 60 random clipped models: 0 roots
+    looser with it, 3 without), but no proof says it always does.
 
     **Usually strictly tighter, and much tighter when pairs are shared.** The
     distributed pairs are ordinary bilinear nodes, so hash-consing gives them the

@@ -25,6 +25,8 @@ _HDA = Path(__file__).parent / "data" / "minlplib_nl" / "hda.nl"
 #: hda's root McCormick bound before #2427 (the flag OFF), measured on the
 #: commit that added this test. The flag may not certify anything looser.
 _HDA_ROOT_TODAY = -7062.8463598416365
+#: The same root with distributed affine products, another LP (#2896).
+_HDA_ROOT_DISTRIBUTED = -7062.851341697054
 #: hda's global optimum (minlplib.solu); every root bound must sit at or below it.
 _HDA_OPT = -5964.534
 
@@ -119,7 +121,16 @@ def test_repair_never_exceeds_the_lp_optimum_on_random_lps():
 
 
 @pytest.mark.skipif(not _HDA.exists(), reason="hda.nl not in the corpus")
-def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch):
+@pytest.mark.parametrize(
+    "distribute,reference",
+    [
+        # The shipped LP: distributed products are default ON (#2896).
+        pytest.param(None, _HDA_ROOT_DISTRIBUTED, id="shipped"),
+        # The LP the #2427 reference was measured on.
+        pytest.param("0", _HDA_ROOT_TODAY, id="undistributed"),
+    ],
+)
+def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch, distribute, reference):
     """Fails before the change: hda's root ran the cold primal's 51k+ phase-1 pivots
     (25.8 s) and certified -7062.8463598416."""
     from discopt._relax.mccormick_lp import MccormickLPRelaxer
@@ -127,9 +138,10 @@ def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch):
     from discopt.modeling.core import from_nl
 
     monkeypatch.delenv("DISCOPT_LP_COLD_DUAL_REPAIR", raising=False)
-    # The reference is the undistributed LP's bound; the distributed one (#2896,
-    # default ON) is another LP, whose safe bound is -7062.8513 (7e-7 relative).
-    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
+    if distribute is None:
+        monkeypatch.delenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", distribute)
     m = from_nl(str(_HDA))
     lb = np.concatenate([np.asarray(v.lb, dtype=np.float64).ravel() for v in m._variables])
     ub = np.concatenate([np.asarray(v.ub, dtype=np.float64).ravel() for v in m._variables])
@@ -140,7 +152,7 @@ def test_hda_root_is_fast_and_no_looser_by_default(monkeypatch):
     assert r.status == "optimal"
     assert r.lower_bound is not None
     assert r.lower_bound <= _HDA_OPT
-    assert r.lower_bound >= _HDA_ROOT_TODAY - 1e-9 * abs(_HDA_ROOT_TODAY)
+    assert r.lower_bound >= reference - 1e-9 * abs(reference), r.lower_bound
     assert MS.SAFE_BOUND_OUTCOMES["ns_repaired"] > before.get("ns_repaired", 0)
     assert pivots < 5000, f"{pivots} cold-primal phase-1 pivots: the cold dual did not run"
 

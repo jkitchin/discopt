@@ -194,25 +194,35 @@ def test_dual_cleanup_decides_the_unfiltered_root_lp(monkeypatch, request):
 #: hda's certified raw-box root with the #2236 clean-up OFF: the cold primal fails, the
 #: #671 filter fires, and the filtered LP certifies this.
 _HDA_ROOT_CLEANUP_OFF = -7062.847167439391
+#: The same root with distributed affine products, another LP (#2896).
+_HDA_ROOT_DISTRIBUTED = -7062.851341697054
 
 
 # slow + correctness: one hda relaxation build (~30 s); validates against hda's optimum.
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_cleanup_root_is_not_looser_than_the_failed_lp_path(monkeypatch):
+@pytest.mark.parametrize(
+    "distribute,reference",
+    [
+        # The shipped LP: distributed products are default ON (#2896).
+        pytest.param(None, _HDA_ROOT_DISTRIBUTED, id="shipped"),
+        # The LP the #2236 reference was measured on.
+        pytest.param("0", _HDA_ROOT_CLEANUP_OFF, id="undistributed"),
+    ],
+)
+def test_cleanup_root_is_not_looser_than_the_failed_lp_path(monkeypatch, distribute, reference):
     """Fails before #2236's early-trigger change (-7062.951): the clean-up decided hda's
     root LP ``optimal`` with an unusable NS bound, so the #671 filter did not fire. With
     the row filter at its default, the certified root is no looser than the clean-up-OFF
     path's, and sound."""
-    # The reference is the undistributed LP's; the distributed one (#2896, default ON)
-    # is another LP, whose safe bound is -7062.8513 (7e-7 relative).
-    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
+    if distribute is None:
+        monkeypatch.delenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", distribute)
     res = _root_bound()
     assert res.status == "optimal" and res.lower_bound is not None
     assert res.lower_bound <= _HDA_OPT, "the certified bound must stay sound"
-    assert res.lower_bound >= _HDA_ROOT_CLEANUP_OFF - 1e-9 * abs(_HDA_ROOT_CLEANUP_OFF), (
-        res.lower_bound
-    )
+    assert res.lower_bound >= reference - 1e-9 * abs(reference), res.lower_bound
 
 
 @pytest.mark.parametrize(

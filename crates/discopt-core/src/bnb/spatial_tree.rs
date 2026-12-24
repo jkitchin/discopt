@@ -830,7 +830,8 @@ pub struct SpatialTreeResult {
     pub n_uni_cut_rounds: usize,
     /// Univariate tangents added across all rounds.
     pub n_uni_cuts_added: usize,
-    /// #2896: principal-minor cuts the root LP kept (0 when none raised it).
+    /// #2896: principal-minor cuts the root node ends with, i.e. what its children
+    /// inherit (0 when none raised the LP).
     pub n_minor_cuts_kept: usize,
     /// Univariate tangent rounds undone because they did not raise the LP
     /// objective (see `separation_loop`). 0 with the tangents off.
@@ -1685,6 +1686,7 @@ pub fn solve_spatial_tree_proved(
         } else {
             1
         };
+        let mut minor_rows: Vec<FixedRow> = Vec::new();
         for pass in 0..passes {
             if pass > 0 {
                 let blocks = collect_minor_blocks(spec);
@@ -1701,11 +1703,12 @@ pub fn solve_spatial_tree_proved(
                     &mut n_node_pivots,
                     tol_robust_here,
                 );
-                n_minor_cuts_kept = node_cuts
+                minor_rows = node_cuts
                     .iter()
                     .filter(|r| !before.iter().any(|b| b == *r))
-                    .count();
-                if n_minor_cuts_kept == 0 {
+                    .cloned()
+                    .collect();
+                if minor_rows.is_empty() {
                     break;
                 }
             }
@@ -1742,6 +1745,14 @@ pub fn solve_spatial_tree_proved(
                     uni_below_root = sep.uni_kept > 0 || (pass > 0 && uni_below_root);
                 }
             }
+        }
+        // Counted after the second separation pass, which prunes rows that stopped
+        // binding: what is left is what the children inherit.
+        if !minor_rows.is_empty() {
+            n_minor_cuts_kept = node_cuts
+                .iter()
+                .filter(|r| minor_rows.iter().any(|m| m == *r))
+                .count();
         }
         // #1995: an undecided LP over a box propagation tightened is re-solved over
         // the pre-propagation box (see `SpatialTreeConfig::undecided_unpropagated_retry`

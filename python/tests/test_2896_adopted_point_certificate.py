@@ -10,6 +10,8 @@ wall clock.
 
 from __future__ import annotations
 
+import dataclasses
+
 import discopt.modeling as dm
 import discopt.solver as solver_mod
 import numpy as np
@@ -44,7 +46,11 @@ def _solve(monkeypatch, *, maximize=False, seed=0.0, **route):
             python_time=0.0,
         )
         fields.update(route)
-        return SolveResult(**fields)
+        judged = fields.pop("_judged_gap_tolerances", None)
+        result = SolveResult(**fields)
+        if judged is not None:
+            result._judged_gap_tolerances = judged
+        return result
 
     monkeypatch.setattr(solver_mod, "solve_model", _route)
     r = m.solve(time_limit=20, initial_solution={x: seed, y: 0.0})
@@ -89,3 +95,41 @@ def test_a_route_pair_with_no_adoption_is_left_alone(monkeypatch):
     )
     assert r.objective == pytest.approx(0.0, abs=1e-9)
     assert not r.gap_certified and r.status == "feasible"
+
+
+@pytest.mark.parametrize("tols,certified", [((1e-4, 1e-6), False), ((1e-4, 1e-2), True)])
+def test_the_gap_is_judged_at_the_routes_tolerances(monkeypatch, tols, certified):
+    """The tolerances the route was judged at decide, not the caller's: the pair is 5e-3
+    apart, which only the looser absolute tolerance closes."""
+    r = _solve(monkeypatch, bound=-5e-3, _judged_gap_tolerances=tols)
+    assert (r.status == "optimal" and r.gap_certified) is certified
+    assert ("certificate/adopted_point" in (r.solver_stats or {})) is certified
+
+
+def test_a_point_that_fails_verification_is_not_certified(monkeypatch):
+    """The adopted point is verified again before it certifies anything. The second check
+    is made to fail, and nothing else changes from the certified case."""
+    import discopt.modeling.core as core
+    import discopt.validation.feasibility as feas
+
+    real_verify, real_adopt = feas.verify_point, core._adopt_verified_incumbent
+    state = {"adopted": False, "refused": 0}
+
+    def _adopt(*args, **kwargs):
+        out = real_adopt(*args, **kwargs)
+        state["adopted"] = state["adopted"] or bool(out)
+        return out
+
+    def _verify(*args, **kwargs):
+        verdict = real_verify(*args, **kwargs)
+        if state["adopted"]:
+            state["refused"] += 1
+            return dataclasses.replace(verdict, ok=False, reason="refused by the test")
+        return verdict
+
+    monkeypatch.setattr(core, "_adopt_verified_incumbent", _adopt)
+    monkeypatch.setattr(feas, "verify_point", _verify)
+    r = _solve(monkeypatch)
+    assert state["adopted"] and state["refused"] > 0, "the second check never ran"
+    assert not r.gap_certified and r.status != "optimal"
+    assert "certificate/adopted_point" not in (r.solver_stats or {})

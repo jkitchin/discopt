@@ -553,8 +553,8 @@ class _Canonicalizer:
 
         ``None`` (keep the product) unless :meth:`_distributable_parts` admits it and
         at least one pair is already a product elsewhere in the model.
-        Value-identical either way; why the distributed form never relaxes looser is
-        in ``SolverTuning.distribute_affine_products`` (#1944).
+        Value-identical either way; why the distributed form is not looser at equal
+        form intervals is in ``SolverTuning.distribute_affine_products`` (#1944).
         """
         parts = self._distributable_parts(left, right)
         if parts is None:

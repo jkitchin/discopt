@@ -4979,7 +4979,9 @@ def _try_native_kernel_clamped(
         return None
     # #2896: the screen and slab LPs share the run's budget fraction. Under the solve
     # deadline alone, pinene50's screen LP ran for all 25 s that were left and the
-    # Python tree never started.
+    # Python tree never started. A share of the wall clock, like ``run_limit`` below:
+    # under ``deterministic=True`` with a finite ``time_limit`` whether the cover is
+    # tried still depends on machine speed (never whether a result is valid).
     lp_deadline = outer_deadline
     if math.isfinite(float(time_limit)):
         now = time.perf_counter()
