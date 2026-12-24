@@ -1591,7 +1591,8 @@ pub fn ns_safe_bound_csc_py(
                     stall_time_s=None, node_selection=None,
                     extend_no_incumbent_s=None, branching_rule=None,
                     rel_gap_max_abs=false, node_bound_hook=None, node_bound_every=1,
-                    batched_search=false, max_improving_sols=0, incumbent_pool=0))]
+                    batched_search=false, max_improving_sols=0, incumbent_pool=0,
+                    tree_threads=1))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_milp_csc_py<'py>(
     py: Python<'py>,
@@ -1642,6 +1643,7 @@ pub fn solve_milp_csc_py<'py>(
     batched_search: bool,
     max_improving_sols: usize,
     incumbent_pool: usize,
+    tree_threads: usize,
 ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
     let selection = parse_node_selection(node_selection.as_deref())?;
     // #2770: asked for, the solve's adopted incumbents come back as a 7th element.
@@ -1732,6 +1734,7 @@ pub fn solve_milp_csc_py<'py>(
             lazy_checkin_offers: false,
             lazy_overruled: None,
             dual_dse: None,
+            tree_threads,
             max_improving_sols,
             incumbent_pool,
             pool_out: pool_out.clone(),
@@ -2133,6 +2136,7 @@ pub fn solve_milp_relu_csc_py<'py>(
             lazy_checkin_offers: false,
             lazy_overruled: None,
             dual_dse: None,
+            tree_threads: 1,
             max_improving_sols: 0,
             incumbent_pool: 0,
             pool_out: None,
@@ -2422,6 +2426,8 @@ struct MilpExtra {
     /// #2415: the engine's dual pricing for this call (`Some(false)` = Devex), overriding
     /// `DISCOPT_LP_DUAL_DSE`'s process-wide default; `None` keeps the default.
     dual_dse: Option<bool>,
+    /// #2868: `MilpOptions::tree_threads` (plain CSC entry only).
+    tree_threads: usize,
     /// #2487: `MilpOptions::max_improving_sols` (plain CSC entry only; 0 = no limit).
     max_improving_sols: usize,
     /// #2770: `MilpOptions::incumbent_pool` (plain CSC entry only; 0 = off).
@@ -2453,6 +2459,7 @@ impl Default for MilpExtra {
             lazy_checkin_offers: false,
             lazy_overruled: None,
             dual_dse: None,
+            tree_threads: 1,
             max_improving_sols: 0,
             incumbent_pool: 0,
             pool_out: None,
@@ -2612,6 +2619,7 @@ pub(crate) fn milp_options(
         relaxable_rows: None,
         presolve_infeasible_claim: false,
         batched_search: false,
+        tree_threads: 1,
         objective_cutoff: None,
         simplex: SimplexOptions {
             tol,
@@ -2768,6 +2776,7 @@ fn run_milp_hooked<'py>(
         relaxable_rows: extra.relaxable_rows,
         presolve_infeasible_claim: false,
         batched_search: extra.batched_search,
+        tree_threads: extra.tree_threads,
         max_improving_sols: extra.max_improving_sols,
         incumbent_pool: extra.incumbent_pool,
         gap_obj_offset: extra.gap_obj_offset,

@@ -381,6 +381,7 @@ enum RowType {
 }
 
 /// `HighsPathSeparator`: its random generator persists across calls.
+#[derive(Clone)]
 pub struct PathSeparator {
     randgen: HighsRandom,
     /// `numCalls`.
@@ -950,7 +951,7 @@ fn pair_gt(a1: f64, b1: u64, a2: f64, b2: u64) -> bool {
 }
 
 /// `HighsTableauSeparator`: `numTries` persists across calls.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TableauSeparator {
     /// `numTries`.
     pub num_tries: i64,

@@ -126,6 +126,7 @@ pub fn options() -> MilpOptions {
         relaxable_rows: None,
         presolve_infeasible_claim: false,
         batched_search: false,
+        tree_threads: 1,
         root_cut_prune: true,
         simplex: SimplexOptions::default(),
     }

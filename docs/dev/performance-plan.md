@@ -29381,3 +29381,103 @@ In the last row one shard lost a point and another gained one; the loss did not 
 shard was repeated (15 / 15), so it is timing. The stall stop fires on 8 of the 74, none certified in either arm; the deferral reaches `launch`
 alone. `heatexch_gen1` ends at 210,308 with the stall stop (6 of 7 runs) against 154,896 to
 218,424 without it (7 runs, 200,085 in 4 of them). The corpus shows no harm and no gain; the gain is on small infeasible models.
+
+## 224. A parallel tree for the Rust MILP engine (#2868, 2026-12-23)
+
+**Where the gap was.** On tls5 and graphpart_3g-0444-0444 HiGHS certified inside 30 s and the
+Rust engine did not. Pinned to one core HiGHS certifies neither, with weaker bounds than the
+Rust engine at 30 s; its default run searches the tree with 4 workers on this 4-core machine.
+The serial Rust engine needs 31.6 s (tls5) and 44.7 s (graphpart). So the difference was the
+number of workers, not the strength of the search. On neos-911970 HiGHS is also ahead on one
+core (8.4 s, against 33.4 s for the serial Rust engine).
+
+**The neos-2624317-amur incumbent is path variance** (falsifies "lost by a commit between
+89b8dad and 7db408e"). The first commit that changes the run is a4435e4
+(`DISCOPT_LP_DUAL_SLIVER_COLUMNS`): on the shipped row order it ends at 23.52 instead of 3.5224.
+On five other row/column orders the same commit ends lower on all five. The serial engine
+reaches 3.5224 in 2 of 6 orders in 20 s. Reverting would have fitted one order.
+
+**Design** (`DISCOPT_MILP_THREADS`, `highs_env/tree_par.rs`; discopt's own, not a HiGHS
+translation). The serial search ramps up, then forks once at least two open nodes per worker
+exist and about 0.5 s of LP work is spent. Each worker gets a copy of the search state and a
+disjoint share of the open nodes. Workers run a deterministic budget of LP iterations, then meet
+at a barrier, where the incumbent, global bounds and pseudocosts are merged and nodes are dealt
+out again. The bound is the smallest over every worker's queue, unresolved nodes and nodes in
+transit. In-tree symmetry reductions need a node's ancestry, so it travels with the node.
+Restarts inside the tree stop at the fork.
+
+**A balancing flaw, found by its own numbers.** With a fixed offer of 8 nodes per barrier one
+worker held about 150 of neos-911970's open nodes while the others had two each, and the solve
+stayed open at 30 s. A worker now offers everything above its fair share.
+Workers are busy 70 to 75 % of the time on neos-911970 and tls5.
+
+**What was tried for amur and not kept.** HiGHS's sub-MIP schedule
+(`DISCOPT_HIGHS_SUBMIP_SCHEDULE`) in one or all workers, alone and with
+`DISCOPT_HIGHS_HEUR_TIME_CHARGE`, and `DISCOPT_HIGHS_SB_DEGENERACY_KKT`. In all workers the
+schedule reaches 3.5224 in 5 of 6 orders of amur against 4 of 6 without, but costs neos-911970 its
+certificate (first permuted order; on its shipped order with the time charge). In one worker it reached it in 3 of the 5 orders that ran.
+KKT lost neos-911970 on its shipped order.
+
+**Fork trigger.** Counting LP work alone, a 58-column model with a 5 s tree of 15,000 nodes never
+forked, because its LP iterations explain little of the ~350 us a node takes. Each node now also
+counts for 100 us.
+
+**Panels** (4 cores, one solve at a time, commit 7db408e plus this change).
+
+MIPLIB-38, 20 s, 3 rounds. The serial arm ran after the other two, not interleaved with them, so
+compare its walls loosely:
+
+| arm | certified | incorrect | summed median wall |
+|---|---|---|---|
+| Rust, `auto` | 108 / 114 | 0 | 163.8 s |
+| Rust, `1` | 102 / 114 | 0 | 161.4 s |
+| HiGHS 1.16.1 | 105 / 114 | 0 | 169.8 s |
+
+| instance | Rust `auto` | Rust `1` | HiGHS |
+|---|---|---|---|
+| neos-911970 | 3/3, 14.6 s | 0/3 | 3/3, 11.8 s |
+| neos-2624317-amur | 3/3, 19.6 s, 3.5224 | 0/3, 23.52 | 0/3, 3.5224 |
+| gsvm2rl3 (open) | 0.33653 (the optimum) | 0.3557 | 0.3449 |
+| neos-3118745-obra (open, optimum 255) | 262 | 268 | 256 |
+
+No incumbent got worse. One final bound did: gsvm2rl3 ends at 0.208 against 0.266 serially.
+
+MINLPLib MILPs, 30 s:
+
+| models | Rust `auto` | Rust `1` | HiGHS |
+|---|---|---|---|
+| tls5, graphpart_3g-0444-0444, 3 rounds | 6/6, 100.7 s | not run | 6/6, 133.8 s |
+| 16 others, 1 round | 16/16, 122.0 s | 16/16, 142.6 s | 16/16, 143.4 s |
+| graphpart_3pm-0444-0444 (open), bound | -79 | -82 | -81 |
+
+**What stays order dependent.** Over six row/column orders amur is certified in 4 of 6 with
+workers and 2 of 6 serially (20 s), and its shipped order finishes close to the limit. Over five
+orders neos-911970 is certified in 4, and in the same 4 by HiGHS (measured before the fork
+trigger changed).
+
+**Tests.** 205 random models (knapsacks, and sacks under each symmetry method) solved with 1, 2 and
+4 threads: same optimum, valid bound, and the same tree on a second run with 4 threads.
+
+## 225. Two verdicts the Rust engine left undecided (#2868)
+
+**Infeasible by a small real margin.** `x == t` against a tree-ensemble split at `t` keeps a band of
+1e-5, so the model is infeasible. For `t` = 1, 2, 3 and 5 the Rust MILP engine answered `unknown`.
+The node LP is infeasible on its exact rows and at half the slack tolerance, but the full relaxation
+widens each row by `1e-6 (1 + |b|)` plus its slack's bound tolerance. Over four rows that covers the
+band. The relaxed optimum is integral and fails verification, so there was nothing to branch on.
+`DISCOPT_MILP_TOL_ROBUST_ABS` (default ON) now decides such a node at 1e-6 absolute on rows
+and continuous column bounds, HiGHS's tolerance, with a verified Farkas ray.
+
+The first version ran on every node whose relaxation was feasible. It fired on 15 nodes of MIPLIB
+23588 and took 1866 nodes instead of 1515 (10.4 to 10.9 s against 7.6 to 8.0 s, 2 interleaved runs).
+Limited to nodes with an integral relaxed optimum, it fires on none of MIPLIB-38 (20 s) or the 74
+in-repo MINLPLib models (8 s), and 23588 is identical with it on and off.
+
+**ex14_1_7's root LP.** The Rust simplex finds the optimum, but its dual has 17 entries of at most
+1.4e-10 that should be zero. Column bounds of up to 1.8e9 multiply them into a bound 5.4e-5 short.
+`certify_lp_dual` now also tries the dual with entries below 1e-9 of the largest set to zero. Every
+dual gives a valid bound and the largest is kept, so this can only tighten. The LP certifies at
+-1.6e-9 in 4 ms; before, the exact correction ran and failed in 390 ms.
+
+**Not done.** The verified free-column route keeps HiGHS first. Rust first has not been measured
+since this fix.

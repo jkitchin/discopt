@@ -188,6 +188,7 @@ fn opts(n_struct: usize, integer_cols: Vec<usize>, tl: f64) -> MilpOptions {
         relaxable_rows: None,
         presolve_infeasible_claim: false,
         batched_search: false,
+        tree_threads: 1,
         root_cut_prune: true,
         simplex: SimplexOptions {
             tol: 1e-9,

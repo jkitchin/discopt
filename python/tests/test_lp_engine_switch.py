@@ -13,6 +13,8 @@ the Rust default they are certified by the primary engine. The Rust engine has n
 natural ``error`` case, so the fallback itself is exercised by forcing one.
 """
 
+import os
+import subprocess
 import sys
 
 import discopt.modeling as dm
@@ -188,25 +190,40 @@ def test_lp_auto_falls_back_to_highs_when_rust_errors(clean_env):
     assert r.solver_stats["lp/engine_fallback"] == 1
 
 
-def test_an_undecided_rust_milp_falls_back_to_highs(clean_env):
-    """``unknown`` is the Rust engine giving up undecided: HiGHS answers. Natural case
-    from #2868 (``test_np_tree_decomposition_defects``): a stump-ensemble MILP the Rust
-    engine leaves ``unknown`` and HiGHS proves ``infeasible``."""
-    from discopt import Model
-    from discopt.ml.predictor import add_predictor
-    from test_np_tree_decomposition_defects import _stump_ensemble
+_UNDECIDED = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from discopt import Model
+from discopt.ml.predictor import add_predictor
+from test_np_tree_decomposition_defects import _stump_ensemble
 
-    m = Model()
-    x = m.continuous("x", shape=(1,), lb=0, ub=4)
-    add_predictor(m, x, _stump_ensemble(2.0))
-    m.subject_to(x[0] == 2.0)
-    m.minimize(x[0])
-    r = m.solve(time_limit=30)
-    assert r.status == "infeasible", (r.status, r.algorithm_route)
-    assert r.algorithm_route.startswith("highs-milp"), r.algorithm_route
-    assert _ENGINE_FALLBACK_NOTE in r.algorithm_route
-    clean_env.setenv("DISCOPT_LP_ENGINE", "rust")  # pinned: the undecided answer stands
-    assert m.solve(time_limit=30).status == "unknown"
+m = Model()
+x = m.continuous("x", shape=(1,), lb=0, ub=4)
+add_predictor(m, x, _stump_ensemble(2.0))
+m.subject_to(x[0] == 2.0)
+m.minimize(x[0])
+r = m.solve(time_limit=30)
+print("RESULT", r.status, "|", r.algorithm_route)
+"""
+
+
+@pytest.mark.parametrize(
+    "engine,status,route",
+    [("auto", "infeasible", "highs-milp"), ("rust", "unknown", "native-milp")],
+)
+def test_an_undecided_rust_milp_falls_back_to_highs(clean_env, engine, status, route):
+    """``unknown`` is the Rust engine giving up undecided: HiGHS answers, unless the engine
+    is pinned. The case is #2868's stump ensemble with the proof that now decides it
+    switched off; that switch is read once per process, hence the fresh one."""
+    env = {**os.environ, "DISCOPT_LP_ENGINE": engine, "DISCOPT_MILP_TOL_ROBUST_ABS": "0"}
+    out = subprocess.run(
+        [sys.executable, "-c", _UNDECIDED, os.path.dirname(__file__)],
+        env=env, capture_output=True, text=True, timeout=120, check=True,
+    )  # fmt: skip
+    got = [ln for ln in out.stdout.splitlines() if ln.startswith("RESULT")]
+    assert len(got) == 1, out.stdout + out.stderr
+    assert got[0].startswith(f"RESULT {status} | {route}"), got[0]
+    assert (_ENGINE_FALLBACK_NOTE in got[0]) == (engine == "auto"), got[0]
 
 
 def test_milp_auto_falls_back_to_highs_when_rust_errors(clean_env):

@@ -587,6 +587,10 @@ counters!(
     // refused there.
     TolRobustSidedProved,
     TolRobustSidedRefused,
+    // #2868 DISCOPT_MILP_TOL_ROBUST_ABS: nodes proved empty at the absolute tolerance, and
+    // those the check could not prove.
+    TolRobustAbsProved,
+    TolRobustAbsRefused,
     // #2225: correction rounds of the exact Farkas check, and columns held exact.
     FarkasExactRounds,
     FarkasExactHeld,
@@ -1326,6 +1330,10 @@ counters!(
     // `DISCOPT_HIGHS_RESTART`: restarted searches seeded with the earlier search's
     // pseudocosts, and restarted roots whose separation rounds were capped.
     HighsRestartPscostCarried,
+    // #2868: searches forked onto several threads (`highs_env::tree_par`), and the
+    // lockstep epochs they ran.
+    HighsTreeForks,
+    HighsTreeEpochs,
     HighsRestartRoundsCapped,
     // `DISCOPT_HIGHS_RESTART_ROUND_EXTEND`: restarted roots that separated past the cap
     // because the rounds it allows left their bound unmoved.

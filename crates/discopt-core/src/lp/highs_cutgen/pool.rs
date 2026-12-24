@@ -297,6 +297,7 @@ impl PoolObserver for DomainObservers<'_> {
 }
 
 /// `HighsCutPool` (one global pool, single-threaded).
+#[derive(Clone)]
 pub struct CutPool {
     matrix: DynamicRowMatrix,
     rhs: Vec<f64>,

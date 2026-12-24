@@ -174,6 +174,20 @@ def is_affine_expression(expr: Expression) -> bool:
     return True
 
 
+def _hole_free_probe(evaluator: Any, origin: np.ndarray) -> Optional[tuple]:
+    """The evaluator's values at ``origin`` without running any hole, or ``None``.
+
+    A tape with holes (``dm.external``, the spectral norm) would otherwise call the
+    user's function at the origin to fill rows that never read it, and the origin can
+    lie outside the function's domain. Only rows proved affine are read from it, and a
+    row that does read a hole comes back non-finite and is dropped.
+    """
+    if not getattr(evaluator, "_holes", None):
+        return None
+    probe = getattr(evaluator, "evaluate_without_holes", None)
+    return None if probe is None else probe(origin)
+
+
 def exact_affine_rows(
     evaluator: Any, skip: Optional[set] = None
 ) -> dict[int, tuple[np.ndarray, np.ndarray, float]]:
@@ -194,8 +208,17 @@ def exact_affine_rows(
     if not wanted:
         return {}
     origin = np.zeros(int(evaluator.n_variables), dtype=np.float64)
-    const = np.asarray(evaluator.evaluate_constraints(origin), dtype=np.float64).ravel()
-    jac_row = jacobian_row_reader(evaluator, origin)
+    probe = _hole_free_probe(evaluator, origin)
+    if probe is not None:
+        const = probe[2]
+        jac = probe[3]
+
+        def jac_row(r: int) -> np.ndarray:
+            return np.asarray(jac.getrow(r).toarray(), dtype=np.float64).ravel()
+
+    else:
+        const = np.asarray(evaluator.evaluate_constraints(origin), dtype=np.float64).ravel()
+        jac_row = jacobian_row_reader(evaluator, origin)
     out = {}
     for r in wanted:
         a = np.asarray(jac_row(r), dtype=np.float64)
@@ -214,8 +237,12 @@ def exact_affine_objective(evaluator: Any, expr: Expression) -> Optional[tuple[n
     if not is_affine_expression(expr):
         return None
     origin = np.zeros(int(evaluator.n_variables), dtype=np.float64)
-    c0 = float(evaluator.evaluate_objective(origin))
-    c = np.array(evaluator.evaluate_gradient(origin), dtype=np.float64).ravel()
+    probe = _hole_free_probe(evaluator, origin)
+    if probe is not None:
+        c0, c = float(probe[0]), np.array(probe[1], dtype=np.float64).ravel()
+    else:
+        c0 = float(evaluator.evaluate_objective(origin))
+        c = np.array(evaluator.evaluate_gradient(origin), dtype=np.float64).ravel()
     if not (np.isfinite(c0) and np.all(np.isfinite(c))):
         return None
     return c, c0

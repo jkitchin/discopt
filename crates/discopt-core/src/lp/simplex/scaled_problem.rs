@@ -44,6 +44,7 @@ use crate::lp::crossover::LpView;
 
 /// An LP matrix with its objective and rhs, equilibrated once when ill-conditioned.
 /// See the module documentation.
+#[derive(Clone)]
 pub struct ScaledProblem {
     m: usize,
     n: usize,
