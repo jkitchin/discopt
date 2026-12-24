@@ -29481,3 +29481,41 @@ dual gives a valid bound and the largest is kept, so this can only tighten. The 
 
 **Not done.** The verified free-column route keeps HiGHS first. Rust first has not been measured
 since this fix.
+
+## 226. The master-point phase as the HiGHS phase's fallback (#2881, 2026-12-24)
+
+**What failed.** Since #2797 an exactly affine row stays an original master row, so `fo7`'s master has
+47 rows instead of 36. On Linux the #2470 HiGHS phase then finds no point. Reproduced on x86-64
+at `0f36671`, 40 s, 2 runs: `time_limit`, no incumbent, bound 15.0 and 15.4. In its 6.3 s slice HiGHS
+proposed two integer assignments; both fixed NLPs ended `infeasible_local`, and each veto rebuilds
+HiGHS's tree. Arming that phase had switched the #2432 master-point phase off, so nothing else
+looked for a point. With the HiGHS phase off, the #2432 phase found one on the same master in 1.1 s.
+
+**What changed.** When the HiGHS phase ends and there is still no incumbent, the #2432 phase runs in
+the same check-in for up to 40% of what is left. Its private master starts with the rows
+HiGHS's vetoed points produced. The point reaches the running tree through the #2302 offer; the tree is
+not restarted. `DISCOPT_LP_NLP_BB_MASTER_PRIMAL=0` is the old behaviour, so it is the OFF arm.
+
+**First version, rejected.** 20% of what is left and no seeding: points 1 -> 2 on the 7 instances
+below, with `o8_ar4_1` lost in 2 of 2 rounds (one MILP thread, 3 jobs). At 40% the unseeded phase
+still ended empty on `fo8`, `fo9`, `o8_ar4_1` and `o9_ar4_1`. With seeding it finds a point on `fo8` and `fo9`
+in about 2 s but not on `fo9_ar3_1`, which only the unseeded one solved.
+
+**Panel.** 51 MINLPLib layout models (`fo*`, `m*`, `o*`, `no7*`, `clay03*m`, `slay*`, `tls*`) and the 74
+in-repo ones were screened at 30 s for whether the fallback fires within 16 s; it did on 7, and the arms
+are the same code elsewhere. Those 7, 30 s, OFF/ON interleaved, default threads, 1 job
+(`scripts/panel_2432_master_point_primal.py`), 31 checks, 0 problems:
+
+| model | OFF point | ON point | OFF bound | ON bound | optimum |
+|---|---|---|---|---|---|
+| fo7 | none | 33.48 | 14.95 | 15.13 | 20.73 |
+| fo8 | none | 62.58 | 14.51 | 14.75 | 22.38 |
+| fo9 | none | 37.50 | 14.75 | 15.19 | 23.46 |
+| fo9_ar2_1 | none | 45.81 | 23.08 | 22.94 | 32.63 |
+| fo9_ar3_1 | none | none | 19.10 | 18.79 | 24.82 |
+| o8_ar4_1 | 316.88 | 316.88 | 128.34 | 128.34 | 243.07 |
+| o9_ar4_1 | none | none | 118.97 | 117.65 | 236.14 (best) |
+
+**Cost.** Where the fallback also finds nothing, the tree loses its time: the bound is 1 to 2% lower
+here, and up to 5% on `o9_ar4_1` at one MILP thread, where `o8_ar4_1` also lost the late point the tree
+finds with the time. Neither arm certifies any of the 7.
