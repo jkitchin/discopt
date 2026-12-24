@@ -130,10 +130,13 @@ def test_a_loose_big_m_bound_does_not_cut_the_optimum(big_m):
 
 
 @pytest.mark.parametrize("big_m", [1e6, 1e8])
-def test_a_schedule_that_breaks_a_big_m_row_is_not_returned(big_m):
-    """Nothing here implies a smaller M, so an order without a schedule passes the
+def test_a_schedule_that_breaks_a_big_m_row_is_not_returned(monkeypatch, big_m):
+    """Nothing here implies a smaller M, so a schedule with two jobs overlapping passes the
     search's relative row tolerance. It was returned at 9.2706 at M = 1e6, below the true
-    optimum; it is now proved empty and excluded."""
+    optimum; its order is now solved exactly, excluded, and the rest searched."""
+    from discopt._rust import profile_counters_py
+
+    monkeypatch.setenv("DISCOPT_PROFILE", "1")
     p = [0.9018030830800196, 0.500780087927509, 1.0414961611570424, 1.4200732424754132]
     r0 = [0.0081048320572088, 0.7723315214704045, 3.9634487156368277, 3.14773712730562]
     w = [0.45171526937636985, 0.7547368141093896, 2.3237970004945523e-07, 2.758830876760408]
@@ -160,6 +163,8 @@ def test_a_schedule_that_breaks_a_big_m_row_is_not_returned(big_m):
     assert r.status == "optimal"
     assert r.objective == pytest.approx(best, rel=1e-4)
     assert r.bound <= best + 1e-6
+    if big_m == 1e6:  # at 1e8 the search's own point is already clean
+        assert profile_counters_py()["MilpExitAssignmentsExcluded"] >= 1
     s = r.x["t"]
     for i, j in itertools.combinations(range(4), 2):
         assert s[i] + p[i] <= s[j] + 2e-6 or s[j] + p[j] <= s[i] + 2e-6, (i, j, s)

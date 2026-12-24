@@ -29670,45 +29670,60 @@ row to 1e-9, which on a row holding M is `1e-9 M` in the row's units (0.1 at M =
 the incumbent check allows `1e-6 (1 + |b|)` (100 there). At `z = 1` the M cancels and the row is O(1), so
 a point 0.1 off is infeasible, not rounded. The fixed-integer repair LP could not see it either:
 it kept the fixed binaries, and so M and its scale, in the rows. On a four-job scheduling
-model at M = 1e6 the search closed on 9.2706 against an optimum of 9.3745, at an order that has no
-schedule at all.
+model at M = 1e6 the search closed on 9.2706 against an optimum of 9.3745, with two jobs overlapping by 0.14.
 
-**Fix 2a, at the source.** The §228 tightening (`tighten_big_m` over the probed box) now also runs when a
-binary's coefficient exceeds `1e-6 / simplex.tol` = 1e3, the point where the LP's tolerance on the row
-passes the feasibility tolerance (`prepare_entry_big_m`, under `DISCOPT_MILP_NOISE_PROBE`).
+**Fix 2: check the point at the exit** (`settle_assignments`). A returned point is checked with its
+integers moved to the right-hand side, at the scale that leaves. If it misses a row, its
+assignment's own LP decides it, with M gone (`solve_leaf`): a clean point with a Neumaier-Shcherbina
+bound, or a verified Farkas proof that there is none. If the question is still open, a no-good row
+excludes the assignment and the rest is searched. The bound reported is the least over the excluded
+assignments and the last search. A result `solve_leaf` cannot decide is returned unchanged.
+`DISCOPT_MILP_PRESOLVE_ABS_CHECK=0` turns it off. The repair LP substitutes the integers too.
 
-**Fix 2b, at the exit** (`settle_assignments`), for an M nothing implies a smaller one for. A returned
-point is checked with its integers moved to the right-hand side, at the scale that leaves. If it
-misses a row, its assignment's own LP decides it, with M gone (`solve_leaf`): a clean point with a
-Neumaier-Shcherbina bound, or a verified Farkas proof that there is none. If the question is still
-open, a no-good row excludes the assignment and the rest is searched, up to 64 times. The bound
-reported is the least over the excluded assignments and the last search. Anything unproved returns
-the search's own result unchanged. `DISCOPT_MILP_PRESOLVE_ABS_CHECK=0` turns it off. The repair LP
-substitutes the integers too.
+The extra searches are bounded by 64 rounds and by a work count (`exit_work_budget`: the solve's own
+work, or about 2 s if more), so a solve with no time limit is bounded and the outcome does not
+depend on the clock.
+
+**Tried and dropped: tightening every M above 1e3.** Running the §228 tightening on solves the #1296
+gate accepts certified all 2,382 nets below in 3,170 nodes. But it changed the search of ordinary
+models: two restart and clique-substitution fixtures (`2122_p2` among them) no longer restarted, and 32 of
+the first 330 discrete MINLPLib models were rewritten. Without it 2,379 are certified, with the
+same 0 wrong answers. The exit check is what makes the answers right, so the tightening stays where
+the certificate would otherwise be withdrawn. Found by review and CI on PR #2901.
 
 **Panel**, the engine before §229 against this one, default route. 200 nets each of one and two
 layers (seeds 60 to 259), M = 1e3 to 1e8, against the tight-M optimum from HiGHS (2,382 comparisons;
-18 had no certified reference). The last column is fix 1 and 2b alone (`DISCOPT_MILP_NOISE_PROBE=0`, which
-also turns off §228, so two-layer certificates are withdrawn as before §228):
+18 had no certified reference):
 
-| | before | after | after, probe off |
-|---|---:|---:|---:|
-| false certificates | 13 | 0 | 0 |
-| bounds past the optimum | 13 | 0 | 0 |
-| points past the optimum | 6 | 0 | 0 |
-| certified | 2,005 | 2,382 | 1,366 |
-| certified, one layer (of 1,200) | 833 | 1,200 | 1,199 |
-| certificates lost | | 0 | |
-| nodes | 3,635 | 3,170 | 16,285 |
+| | before | after |
+|---|---:|---:|
+| false certificates | 13 | 0 |
+| bounds past the optimum | 13 | 0 |
+| points past the optimum | 6 | 0 |
+| certified | 2,005 | 2,379 |
+| certificates lost | | 1 |
+| nodes | 3,635 | 8,735 |
 
-Families the fix was not built on: scheduling 120/120 certified at M = 1e4, 1e6 and 1e8, probe on and
-off; facility location 87/87 with a reference proved to 1e-6; no wrong bound or point in either. The committed
-panel, `noise_probe_panel.py 60`, reports 0 wrong rows in both arms (15 and 5 before §229).
+The one lost (two layers, M = 1e4, seed 95) ends at a proved gap of 1.2e-4 against the 1e-4 asked.
 
-**In-repo corpus** (128 `.nl` and `.mps` models, Rust engine, 4 s): 107 certified before, 108 after, none
-lost; the gain, `clay0303hfsg`, is timing (it certifies either way at 15 s). `relu_M100.mps` takes 117
-nodes instead of 22 for the same certified optimum.
+Families the fix was not built on: scheduling 120/120 certified at M = 1e4, 1e6 and 1e8, facility
+location 87/87 with a reference proved to 1e-6; no wrong bound or point in either.
 
-**Limits.** With callbacks or a caller's cutoff the exit check replaces the point but does not
-search on. General integers have no no-good row, so there a point proved infeasible is withdrawn and
-the solve reports its bound alone.
+The committed panel, `noise_probe_panel.py 60` (now with the scheduling family), reports 0 wrong rows in
+3,226 checks, 214 certificates gained and none lost with the flag on, and no change at all on the
+solves the gate accepts.
+
+**Corpora**, `main` (117479e) against this branch, separate builds, interleaved, 4 at a time, one thread each:
+
+- MIPLIB-38, 30 s: identical. 35 of 38 certified, same objectives and bounds; neither fix triggers.
+- MINLPLib, all 1,038 discrete models scanned at 5 s, which ran 1,878 Rust MILPs: rows are widened in 49
+  models, the exit check never has to act and the probe never tightens. On those 49 at 20 s: 30
+  certified before, 31 after (`clay0304m`, both repetitions), none lost, no bound past a known
+  optimum, wall 610 s against 608 and 612 s. `wager` finds a point in some runs and not in others on every arm.
+- In-repo (128 models, 4 s): 107 certified before, 109 after (`clay0303hfsg`, `ex14_1_7`), none lost; at
+  this limit such gains are timing.
+
+**Limits.** With a debugger, a node or bound callback or a caller's cutoff the exit check replaces or
+drops the point but does not search on; with a lazy hook, which accepted that very point, it only
+drops it. General integers have no no-good row. In each case a point proved infeasible is dropped
+and the solve reports its bound alone (`termination = "unresolved"`).
