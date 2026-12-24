@@ -29750,10 +29750,34 @@ the 6 feasible instances still open got a point.
 *What is still missing there.* SCIP solves all 20 in 5 to 49 s. On `freezing27`, which is infeasible, its presolve leaves 72 of the 250
 integer columns, against 238 free after our propagation, and 584 active columns (1046 by dual fixing); an OBBT LP then takes
 2 ms, 23 OBBT calls and a restart prove infeasibility in 2 nodes. Four of our OBBT rounds (40 s) shrink
-the box steadily but leave 220 integers free. Whether presolve is the missing piece is
-not shown. An earlier version of this paragraph said that it was, and overlooked section 148.1: on SCIP's presolved model of
-`mild10_95` and `warm15_95`, discopt at that time found no point in 30 s. The engine has changed since, so that
-experiment has to be repeated on the 8 open instances before any presolve is built.
+the box steadily but leave 220 integers free. Section 148.1 had found that SCIP's presolved
+model did not help discopt on `mild10_95` and `warm15_95`; that was repeated here with the current engine.
+
+*Measured: discopt on SCIP's presolved model* (`writeProblem(trans=True)`, `.nl`; 598 to 614 columns and 74 to 80
+integers against 2186 and 250; 30 s, one solve at a time, arms interleaved, 2 repetitions). SCIP reaches the known
+status from 9 of the 10 written files (`cool14_95` ran to its 100 s limit).
+
+| certified runs | original | presolved |
+|---|---|---|
+| the 8 open instances | 1 of 16 (`cool14`) | 5 of 16 (`cold17` 2, `cold17_95`, `cool12_95`, `cool14_95` 1 each) |
+| controls `cool12`, `mild10` | 4 of 4 | 1 of 4 |
+| all | 5 of 20 | 6 of 20 |
+
+So a perfect copy of SCIP's presolve moves which instances finish more than how many. No run of `freezing27`,
+`freezing27_95` or `freezing30_95` finished in either arm. In the two logged presolved solves that found a point, it came
+from `oa_rounding` at 16.5 s, not from the dive.
+
+*Which reduction shrinks the model: aggregation, not dual fixing.* Falsifies the earlier plan to port dual fixing. SCIP's presolve of
+`cold17` with one group of reductions off, and certified runs of `cold17`, `cold17_95`, `cool12_95` (2 repetitions):
+
+| | columns | integers | certified |
+|---|---|---|---|
+| all | 614 | 80 | 4 of 6 |
+| no dual reductions | 672 | 87 | 4 of 6 |
+| no probing, no OBBT | 733 | 133 | not run |
+| no aggregation | 1450 | 192 | 0 of 6 |
+
+Our Rust orchestrator takes `cold17` from 2186 to 2096 columns in 0.9 s: 90 aggregated, 583 fixed but kept as columns.
 
 **Panels.** `scip_parity_panel.py run`, 20 s, 4 pinned workers, ON/OFF interleaved, all switches of this subsection at
 once except the last, over 495 models (the corpus of the first round plus 270 mostly convex MINLPLib
