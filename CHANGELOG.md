@@ -10,7 +10,7 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
-## [0.18.0] - 2026-12-23
+## [0.18.0] - 2026-12-24
 
 ### Added
 
