@@ -306,25 +306,31 @@ rm -rf "$root/dist"
 #
 # so the page is served the emscripten-tagged one. Revisit when the Pyodide pin
 # moves — a newer micropip prefers the repacked tag.
-# Select this build's version explicitly: target/wheels keeps the wheels of earlier
-# builds, so a bare `discopt-*` glob matched the previous release's wheel too and
-# handed both paths to the slimmer as one filename (v0.12.0 release run).
-built="$root/target/wheels/discopt-$(project_version)-cp312-abi3-emscripten_${EMSCRIPTEN_VERSION//./_}_wasm32.whl"
-if [[ ! -f "$built" ]]; then
-  echo "expected built wheel not found: $built" >&2
-  ls "$root/target/wheels/" >&2
+# pyodide-build 0.30 has maturin write the emscripten-tagged wheel to dist/,
+# repacks it there and *deletes the original*, so the only wheel this build leaves
+# is the repacked one. Stage that one and retag it back to the emscripten tag
+# while slimming (the contents are identical; only WHEEL's `Tag:` and the
+# filename differ). Never read target/wheels: it keeps the wheels of earlier
+# builds, and the v0.18.0 release run staged a stale same-version wheel from
+# there, missing the fix the page was rebuilt for. dist/ was emptied above, so
+# whatever matches there is this build's.
+tag="cp312-abi3-emscripten_${EMSCRIPTEN_VERSION//./_}_wasm32"
+built=$(ls "$root"/dist/discopt-"$(project_version)"-cp312-abi3-*wasm32.whl 2>/dev/null)
+if [[ -z "$built" || $(wc -l <<<"$built") -ne 1 ]]; then
+  echo "expected exactly one built wheel under dist/, found: ${built:-none}" >&2
+  ls "$root/dist/" >&2
   exit 1
 fi
-name=$(basename "$built")
+name="discopt-$(project_version)-$tag.whl"
 
 mkdir -p "$wheels"
 rm -f "$wheels"/discopt-*.whl
 
 # Strip what the browser cannot use on the way in.
-python3 - "$built" "$wheels/$name" <<'SLIM'
-import base64, hashlib, sys, zipfile
+python3 - "$built" "$wheels/$name" "$tag" "$root/python" <<'SLIM'
+import base64, hashlib, pathlib, sys, zipfile
 
-src, dst = sys.argv[1], sys.argv[2]
+src, dst, tag, pysrc = sys.argv[1], sys.argv[2], sys.argv[3], pathlib.Path(sys.argv[4])
 
 # `pyproject.toml`'s `include` carries the Rust sources, Cargo.toml and
 # Cargo.lock so a source build works from the wheel's sdist sibling. None of it
@@ -352,6 +358,10 @@ with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
             dropped += 1
             continue
         data = zin.read(info.filename)
+        if info.filename.endswith(".dist-info/WHEEL"):
+            # micropip in Pyodide 0.28.3 refuses the repacked pyemscripten tag.
+            lines = [l for l in data.decode().splitlines() if l.strip() and not l.startswith("Tag:")]
+            data = ("\n".join(lines + [f"Tag: {tag}"]) + "\n").encode()
         zout.writestr(info, data)
         digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=")
         rows.append(f"{info.filename},sha256={digest.decode()},{len(data)}")
@@ -364,6 +374,18 @@ with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
 print(f"    slimmed: kept {kept} members, dropped {dropped}")
 if kept == 0:
     raise SystemExit("slimming kept nothing -- refusing to stage an empty wheel")
+
+# The wheel must be *this* tree's: every module in it byte-identical to its source.
+stale, compared = [], 0
+for n in zin.namelist():
+    if n.startswith("discopt/") and n.endswith(".py"):
+        compared += 1
+        f = pysrc / n
+        if not f.is_file() or f.read_bytes() != zin.read(n):
+            stale.append(n)
+print(f"    source check: {compared} modules compared, {len(stale)} differ")
+if compared == 0 or stale:
+    raise SystemExit(f"staged wheel does not match python/: {stale[:5] or 'nothing compared'}")
 SLIM
 
 # A relaxed-SIMD instruction anywhere in this module stops the *whole* module

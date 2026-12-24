@@ -18,6 +18,7 @@ import re
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 pytestmark = pytest.mark.smoke
@@ -101,6 +102,40 @@ def browser_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     # turns the route off, so a convex MINLP takes the default spatial path.
     monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     _block_imports(monkeypatch)
+    _emulate_wasm32_repeat(monkeypatch)
+
+
+def _emulate_wasm32_repeat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``np.repeat`` refuse counts a 32-bit ``np.intp`` cannot take safely.
+
+    Pyodide is wasm32, so ``np.intp`` is int32 there and ``np.repeat`` casts its
+    counts to it under the ``safe`` rule: an int64 counts array raises
+
+        TypeError: Cannot cast array data from dtype('int64') to dtype('int32')
+
+    On a 64-bit machine ``intp`` is int64 and the same call is fine, so the
+    v0.18.0 browser page shipped with LP, MILP, QP, MIQP and IIS all raising
+    this (the #2706 vectorized row extraction and ``_diag_rows_matmul``) while
+    this module passed. Only an ndarray of counts is checked: a Python int or a
+    list becomes the platform integer on either build.
+    """
+    real = np.repeat
+
+    def repeat(a, repeats, axis=None):  # type: ignore[no-untyped-def]
+        if isinstance(repeats, np.ndarray) and not np.can_cast(
+            repeats.dtype, np.int32, casting="safe"
+        ):
+            raise TypeError(
+                f"Cannot cast array data from dtype({repeats.dtype.name!r}) to "
+                "dtype('int32') according to the rule 'safe' (wasm32 np.intp emulation)"
+            )
+        return real(a, repeats, axis=axis)
+
+    monkeypatch.setattr(np, "repeat", repeat)
+    # The fix is ``counts.astype(np.intp)``, which is int64 on this machine; give
+    # ``np.intp`` its wasm32 meaning too, so a fixed site passes and an unfixed one
+    # still raises.
+    monkeypatch.setattr(np, "intp", np.int32)
 
 
 def _block_imports(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -152,6 +187,20 @@ def test_browser_environment_actually_blocks() -> None:
     # And the block must lift, or every later test in the session inherits it.
     assert importlib.import_module("json") is not None
     assert checks == 2 * len(BROWSER_MISSING), checks
+
+
+def test_wasm32_repeat_emulation_fires() -> None:
+    """An inert emulation would let the int64-counts bug back in unseen."""
+    lens64 = np.array([1, 2], dtype=np.int64)
+    with pytest.MonkeyPatch.context() as mp:
+        _emulate_wasm32_repeat(mp)
+        with pytest.raises(TypeError, match="int32"):
+            np.repeat(np.arange(2), lens64)
+        assert np.repeat(np.arange(2), lens64.astype(np.intp)).tolist() == [0, 1, 1]
+        assert np.repeat(np.arange(2), [1, 2]).tolist() == [0, 1, 1]
+    # And it must lift.
+    assert np.repeat(np.arange(2), lens64).tolist() == [0, 1, 1]
+    assert np.dtype(np.intp).itemsize == np.dtype(np.uintp).itemsize
 
 
 @pytest.mark.parametrize("example", EXAMPLES, ids=[e["id"] for e in EXAMPLES])
