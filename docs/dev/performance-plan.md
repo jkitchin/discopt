@@ -29573,6 +29573,13 @@ the medians by 0.2 to 1.8% of the optimum, and on `casctanks` and
 `polygon25`, whose bounds are 9 to 10 times the optimum away, by about 1 and 4% of that distance. `pointpack14`
 (2%) and `wastewater15m2` (15%) are tighter. No certificate was lost.
 
+*Units.* With the plunge the tree depends more on which point a node LP returns. Haverly 2 in units of
+1, 10 and 100 barrels takes 39, 39 and 33 nodes with scale-free branching (33 each without the plunge): the
+first splits agree, then the LP at unit 100 returns another point. `test_1619_remaining.py`, which
+tests the branching rule alone, therefore pins the plunge off. When the split is at the midpoint the two
+children are equally wide and rounding picks the side; that changes neither soundness nor
+determinism, and was left as it was in the panel.
+
 **W3, `ibs2`: a bug in the convex kernel's hand-off, not a budget question.** The kernel asks
 `_convex_minlp_auto_route` whether to defer, but asked it outside the deep-recursion scope the solve
 itself runs in. The convexity walk of a long linear expression raised `RecursionError`, which was read
