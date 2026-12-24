@@ -167,7 +167,8 @@ class BlockMaster:
         # it (``Unsupported``), in every portfolio member. Same lists, same order.
         rlo = np.asarray(row_lo, dtype=np.float64)
         rhi = np.asarray(row_hi, dtype=np.float64)
-        nnz_r = np.diff(ip)
+        # np.repeat counts must be np.intp, int32 on wasm32 (#2295).
+        nnz_r = np.diff(ip).astype(np.intp, copy=False)
         row_of = np.repeat(np.arange(m, dtype=np.int64), nnz_r)
         n_bad = np.bincount(row_of, weights=(~isbin[ix]) | (dat <= 0), minlength=m)
         is_link = (nnz_r >= 2) & (n_bad == 0) & (rhi >= _INF) & (rlo > 0) & (rlo < _INF)
