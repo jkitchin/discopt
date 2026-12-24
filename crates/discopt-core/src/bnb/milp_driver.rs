@@ -8312,6 +8312,12 @@ fn solve_milp_node_hooked_at(
             &mut repair_seed,
             &mut reduced_infeasible,
         ) {
+            if MILP_DEPTH.with(|d| d.get()) == 0 {
+                let search_on = opts.objective_cutoff.is_none() && cutoff_obj.is_none();
+                res = settle_assignments(
+                    res, &prep.csc, m, n, c, l, u, b, obj_const, opts, t0, search_on,
+                );
+            }
             // Top-level solve only, like the decertification counter below (#2669: a
             // root heuristic's sub-MIP relaxes its own rows' entries and was counted
             // as the caller's).
@@ -8331,6 +8337,7 @@ fn solve_milp_node_hooked_at(
             return (res, false);
         }
     }
+    let opts_in = opts;
     // Presolve may have run and declined (no reduction, a refused or unverified
     // reduced solve): the original search gets what is left of the budget, not all of it.
     let mut opts_run = clock_from(opts, t0);
@@ -8357,6 +8364,17 @@ fn solve_milp_node_hooked_at(
         )
     };
     res.presolved_infeasible_nodes = reduced_infeasible;
+    // A lazy hook accepted the point it saw, not a moved one, so its solve keeps it.
+    if let Some(csc) = csc_orig.as_ref().filter(|_| lazy.is_none()) {
+        let search_on = hook.is_none()
+            && node.is_none()
+            && opts.bound_hook.is_none()
+            && opts.objective_cutoff.is_none()
+            && cutoff_obj.is_none();
+        res = settle_assignments(
+            res, csc, m, n, c, l, u, b, obj_const, opts_in, t0, search_on,
+        );
+    }
     if res.status == MilpStatus::Unbounded && !opts.integer_cols.is_empty() {
         settle_unbounded(&mut res, csc_orig, m, n, l, u, b, opts, lazy, node, t0);
     }
@@ -8873,17 +8891,22 @@ fn trusted_sub_mip_infeasible(
     })
 }
 
-/// Presolve the standard-form MILP (`A x = b`, structural columns `0..n_struct`, one
-/// singleton slack per inequality row after them), solve the reduced problem, map the
-/// answer back and re-verify it on the original rows. `None` means "solve the original
-/// instead": the slack structure is not clean, presolve reduced nothing, presolve
-/// claimed infeasibility (never trusted as a certificate here; inside a heuristic
-/// sub-MIP it is the answer, [`submip_trust_infeasible_enabled`]), or the postsolved
-/// point failed verification and its fixed-integer repair ([`repair_postsolved`]) did
-/// not settle it. When the repair verified but does not keep the reduced verdict, it
-/// is left in `seed` for the original solve to start from (#2354).
+/// A bound with the `±INF` sentinel read as infinite.
+fn fin(v: f64) -> f64 {
+    if v <= -INF {
+        f64::NEG_INFINITY
+    } else if v >= INF {
+        f64::INFINITY
+    } else {
+        v
+    }
+}
+
+/// The caller's problem in row form (structural entries, each row's range from its
+/// singleton slack); `None` when a non-structural column is not a zero-cost singleton or
+/// a row has two.
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
-fn solve_presolved(
+fn original_row_form(
     csc: &SparseCols,
     m: usize,
     n: usize,
@@ -8891,24 +8914,9 @@ fn solve_presolved(
     l: &[f64],
     u: &[f64],
     b: &[f64],
-    obj_const: f64,
     opts: &MilpOptions,
-    t0: std::time::Instant,
-    seed: &mut Option<Vec<f64>>,
-    reduced_infeasible: &mut Option<usize>,
-) -> Option<MilpResult> {
-    use crate::bnb::milp_presolve::{presolve_until, RowForm};
-    assert_implied_subset(opts);
+) -> Option<crate::bnb::milp_presolve::RowForm> {
     let ns = opts.n_struct.min(n);
-    let fin = |v: f64| {
-        if v <= -INF {
-            f64::NEG_INFINITY
-        } else if v >= INF {
-            f64::INFINITY
-        } else {
-            v
-        }
-    };
     // Row form: structural entries, range from the row's singleton slack.
     let mut rows: Vec<(Vec<usize>, Vec<f64>)> = vec![(Vec::new(), Vec::new()); m];
     for j in 0..ns {
@@ -8956,7 +8964,7 @@ fn solve_presolved(
             is_int[j] = true;
         }
     }
-    let rf = RowForm {
+    let rf = crate::bnb::milp_presolve::RowForm {
         n: ns,
         rows,
         lo,
@@ -8966,6 +8974,37 @@ fn solve_presolved(
         u: u[..ns].iter().map(|&v| fin(v)).collect(),
         is_int,
     };
+    Some(rf)
+}
+
+/// Presolve the standard-form MILP (`A x = b`, structural columns `0..n_struct`, one
+/// singleton slack per inequality row after them), solve the reduced problem, map the
+/// answer back and re-verify it on the original rows. `None` means "solve the original
+/// instead": the slack structure is not clean, presolve reduced nothing, presolve
+/// claimed infeasibility (never trusted as a certificate here; inside a heuristic
+/// sub-MIP it is the answer, [`submip_trust_infeasible_enabled`]), or the postsolved
+/// point failed verification and its fixed-integer repair ([`repair_postsolved`]) did
+/// not settle it. When the repair verified but does not keep the reduced verdict, it
+/// is left in `seed` for the original solve to start from (#2354).
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn solve_presolved(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    obj_const: f64,
+    opts: &MilpOptions,
+    t0: std::time::Instant,
+    seed: &mut Option<Vec<f64>>,
+    reduced_infeasible: &mut Option<usize>,
+) -> Option<MilpResult> {
+    use crate::bnb::milp_presolve::presolve_until;
+    assert_implied_subset(opts);
+    let ns = opts.n_struct.min(n);
+    let rf = original_row_form(csc, m, n, c, l, u, b, opts)?;
     let nnz_in: usize = rf.rows.iter().map(|r| r.0.len()).sum();
     let presolve_t0 = std::time::Instant::now();
     // Not an RAII `Timer`: the search below starts with `profile::begin_solve`, whose
@@ -9802,6 +9841,7 @@ fn restart_bound(pre: f64, post: f64, inc: f64) -> f64 {
 /// tolerance, and replace it by its fixed-integer repair when that verifies absolutely
 /// and keeps the reduced verdict (see [`settle_postsolved`]). Bound-changing (the
 /// returned incumbent and, through `bound = min(bound, value)`, the bound can move).
+/// `=0` also turns off the exit check of the returned point ([`settle_assignments`]).
 /// Graduated on its MIPLIB-38 panel (114/114 certified either way, `incorrect_count=0`,
 /// summed median wall 178.4 -> 180.3 s; mik-250-20-75-3's incumbent -52241.9999 ->
 /// -52242). Read on every call; anything but the usual on/off spellings panics.
@@ -9972,6 +10012,446 @@ fn settle_postsolved(
     Ok(xr)
 }
 
+/// The rows with every integer column moved to the right-hand side at its value in
+/// `fixed`: raw CSC arrays (the integer columns stay, empty) and the new side.
+///
+/// Left in the rows, a big-M entry sets its row's scale, and an LP's scaled tolerance
+/// becomes `1e-9 M` in the row's units: at M = 1e8 a fixed-integer LP returned a point
+/// 0.1 off a row whose other entries are O(1). The shift is summed with its rounding
+/// error (`two_sum`), so the cancellation loses nothing the data still holds.
+fn fixed_integer_rows(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    is_int: &[bool],
+    fixed: &[f64],
+    b: &[f64],
+) -> (Vec<usize>, Vec<usize>, Vec<f64>, Vec<f64>) {
+    use crate::lp::simplex::presolve::two_sum;
+    let (cp, ri, va) = csc.raw();
+    let mut act = vec![(0.0f64, 0.0f64); m];
+    let (mut cp2, mut ri2, mut va2) = (vec![0usize], Vec::new(), Vec::new());
+    for j in 0..n {
+        for q in cp[j]..cp[j + 1] {
+            if j < is_int.len() && is_int[j] {
+                let p = va[q] * fixed[j];
+                let (s, e) = two_sum(act[ri[q]].0, p);
+                act[ri[q]] = (s, act[ri[q]].1 + e + va[q].mul_add(fixed[j], -p));
+            } else {
+                ri2.push(ri[q]);
+                va2.push(va[q]);
+            }
+        }
+        cp2.push(ri2.len());
+    }
+    let b2 = b[..m]
+        .iter()
+        .zip(&act)
+        .map(|(&bi, &(s, e))| {
+            let (d, de) = two_sum(bi, -s);
+            d + (de - e)
+        })
+        .collect();
+    (cp2, ri2, va2, b2)
+}
+
+/// Whether `x` misses a row of `rf` by more than the tolerance of what is left of that
+/// row once its integers, at their rounded values, are moved to the right-hand side:
+/// `1e-6 (1 + max |a_j x_j|)` over the row's continuous terms.
+///
+/// The search accepts a point within `1e-6 (1 + |b_i|)`. On `h <= w x + b0 + M (1 - z)`
+/// that is `1e-6 M`, though at `z = 1` the row says `h <= w x + b0`: an integer's
+/// contribution is exact and cancels, so its size is no measure of the row's error. A
+/// row whose *continuous* terms are large keeps the relative tolerance it needs.
+fn misses_at_fixed_integers(rf: &crate::bnb::milp_presolve::RowForm, x: &[f64]) -> bool {
+    use crate::lp::simplex::presolve::two_sum;
+    rf.rows.iter().enumerate().any(|(r, (ri, rv))| {
+        // Activity in double-double; the largest continuous term.
+        let (mut s, mut e, mut big) = (0.0f64, 0.0f64, 0.0f64);
+        for (&j, &a) in ri.iter().zip(rv) {
+            let v = if rf.is_int[j] { x[j].round() } else { x[j] };
+            let p = a * v;
+            let (ns, de) = two_sum(s, p);
+            s = ns;
+            e += de + a.mul_add(v, -p);
+            if !rf.is_int[j] {
+                big = big.max(p.abs());
+            }
+        }
+        let tol = PRESOLVE_VERIFY_TOL * (1.0 + big);
+        (rf.lo[r] - s) - e > tol || (s - rf.up[r]) + e > tol
+    })
+}
+
+/// The exact answer for one integer assignment ([`solve_leaf`]).
+enum Leaf {
+    /// A verified best point.
+    Point {
+        /// Structural columns.
+        x: Vec<f64>,
+        /// Its objective.
+        v: f64,
+        /// `v` plus the price of the row tolerance it uses: its worth on the exact rows,
+        /// which is what a bound proved for them is to be compared with.
+        exact: f64,
+        /// A proved lower bound on every point with this assignment.
+        lb: f64,
+    },
+    /// Proved to have no point.
+    Empty,
+    /// Neither was proved.
+    Undecided,
+}
+
+/// Solve the LP left by fixing `rf`'s integers at `x`, with those integers substituted
+/// out ([`fixed_integer_rows`]). Each row may be missed by up to half the verification
+/// tolerance at a price, as in [`repair_postsolved`], so both verdicts hold for the
+/// exact rows: the bound is the Neumaier-Shcherbina bound of a relaxation, the emptiness
+/// a Farkas ray checked on it.
+#[allow(clippy::too_many_arguments)]
+fn solve_leaf(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    obj_const: f64,
+    rf: &crate::bnb::milp_presolve::RowForm,
+    x: &[f64],
+    opts: &MilpOptions,
+) -> Leaf {
+    let (mut fl, mut fu) = (l.to_vec(), u.to_vec());
+    for j in 0..rf.n {
+        if rf.is_int[j] {
+            let r = x[j].round();
+            if r < l[j] || r > u[j] {
+                return Leaf::Undecided;
+            }
+            (fl[j], fu[j]) = (r, r);
+        }
+    }
+    let (mut cp, mut ri, mut va, b) = fixed_integer_rows(csc, m, n, &rf.is_int, &fl, b);
+    for sign in [1.0, -1.0] {
+        for i in 0..m {
+            ri.push(i);
+            va.push(sign);
+            cp.push(ri.len());
+        }
+    }
+    // The integers' cost is a constant here; it is added back to the bound.
+    let mut c2 = c.to_vec();
+    let mut fixed_cost = obj_const;
+    for j in (0..rf.n).filter(|&j| rf.is_int[j]) {
+        fixed_cost += c[j] * fl[j];
+        (c2[j], fl[j], fu[j]) = (0.0, 0.0, 0.0);
+    }
+    let nt = n + 2 * m;
+    let price = 1e4 * (1.0 + c[..n].iter().fold(0.0_f64, |a, v| a.max(v.abs())));
+    c2.resize(nt, price);
+    fl.resize(nt, 0.0);
+    fu.resize(nt, 0.5 * PRESOLVE_VERIFY_TOL);
+    let cols = SparseCols::from_csc(cp, ri, va);
+    let sol = crate::lp::simplex::solve_lp_cols_scaled(
+        cols.clone(),
+        m,
+        nt,
+        &c2,
+        &fl,
+        &fu,
+        &b,
+        &opts.simplex,
+    );
+    match sol.status {
+        LpStatus::Infeasible
+            if verify_farkas_infeasible_csc(&sol.dual, &cols, &b, &fl, &fu, m, nt) =>
+        {
+            Leaf::Empty
+        }
+        LpStatus::Optimal if sol.x.len() == nt => {
+            let mut xr = sol.x[..rf.n].to_vec();
+            for j in 0..rf.n {
+                if rf.is_int[j] {
+                    xr[j] = x[j].round();
+                }
+            }
+            let (cp, ri, va) = cols.raw();
+            // Round-off (~1e-12) in the dual of a row that is not binding can give its open
+            // slack a reduced cost of the wrong sign, and then there is no finite bound.
+            // Any `y` gives a valid one, so such an entry is set to zero.
+            let mut y = sol.dual.clone();
+            for j in rf.n..n {
+                for q in cp[j]..cp[j + 1] {
+                    let rc = -va[q] * y[ri[q]];
+                    if (rc < 0.0 && fu[j] >= INF) || (rc > 0.0 && fl[j] <= -INF) {
+                        y[ri[q]] = 0.0;
+                    }
+                }
+            }
+            let lb = ns_safe_bound_csc(&y, &c2, cp, ri, va, m, nt, &b, &fl, &fu);
+            let v = (0..rf.n).map(|j| c[j] * xr[j]).sum::<f64>() + obj_const;
+            match lb {
+                Some(lb)
+                    if v.is_finite()
+                        && !misses_at_fixed_integers(rf, &xr)
+                        && crate::lp::simplex::primal::bounds_hold(&l[..rf.n], &u[..rf.n], &xr) =>
+                {
+                    let paid: f64 = sol.x[n..].iter().map(|e| price * e.max(0.0)).sum();
+                    Leaf::Point {
+                        x: xr,
+                        v,
+                        exact: v + paid,
+                        lb: (lb + fixed_cost).min(v),
+                    }
+                }
+                _ => Leaf::Undecided,
+            }
+        }
+        _ => Leaf::Undecided,
+    }
+}
+
+/// Assignments [`settle_assignments`] excludes before it reports what it has.
+const MAX_EXCLUDED_ASSIGNMENTS: usize = 64;
+
+/// The exit check of a solve: replace an incumbent that only the search's relative
+/// tolerance accepts ([`misses_at_fixed_integers`]) by the exact answer for its integers,
+/// and search on without them when that leaves the question open.
+///
+/// With a big-M that nothing implies a smaller one for, no node LP can tell such a point
+/// from a feasible one: the LP's own tolerance on the row is `1e-9 M`. On a four-job
+/// scheduling model (M = 1e6) the search closed on 9.2706 where the optimum is 9.3745, at
+/// an order that has no schedule. So the assignment's own LP decides it, with M gone
+/// ([`solve_leaf`]); a no-good row then excludes it and the rest is solved again.
+///
+/// **Soundness.** Each solve's bound covers every assignment not yet excluded, and each
+/// excluded one is empty or has its own proved bound, so the least of them bounds the
+/// problem. The no-good row cuts exactly one assignment of the binaries. Anything not
+/// proved ([`Leaf::Undecided`]) returns the search's own result unchanged.
+///
+/// `search_on = false` (callbacks, a caller's cutoff) only replaces the point. Without a
+/// finite bound there is nothing to certify, so the search goes on only until it has one
+/// clean point. General integers have no such row, so there the exclusion stops.
+#[allow(clippy::too_many_arguments)]
+fn settle_assignments(
+    res: MilpResult,
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    obj_const: f64,
+    opts: &MilpOptions,
+    t0: std::time::Instant,
+    search_on: bool,
+) -> MilpResult {
+    let has_point = |r: &MilpResult| {
+        r.obj.is_finite() && !matches!(r.status, MilpStatus::Infeasible | MilpStatus::Unbounded)
+    };
+    if !abs_check_enabled() || SETTLING.with(|f| f.get()) || !has_point(&res) {
+        return res;
+    }
+    let Some(mut rf) = original_row_form(csc, m, n, c, l, u, b, opts) else {
+        return res;
+    };
+    // Implied-integer columns are continuous in the caller's problem.
+    for &j in opts.implied_int_cols.iter().filter(|&&j| j < rf.n) {
+        rf.is_int[j] = false;
+    }
+    if res.x.len() < rf.n || !misses_at_fixed_integers(&rf, &res.x) {
+        return res;
+    }
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            SETTLING.with(|f| f.set(false));
+        }
+    }
+    SETTLING.with(|f| f.set(true));
+    let _scope = Scope;
+
+    let closes = |v: f64, lb: f64| {
+        relative_gap(v, lb, opts.rel_gap_max_abs, opts.gap_obj_offset) <= opts.gap_tol
+            || opts.abs_gap_tol.is_some_and(|t| v - lb <= t)
+    };
+    let free: Vec<usize> = (0..rf.n).filter(|&j| rf.is_int[j] && l[j] < u[j]).collect();
+    let binary = free.iter().all(|&j| l[j] == 0.0 && u[j] == 1.0);
+    let ns = opts.n_struct.min(n);
+    // Point, objective, objective on the exact rows.
+    let mut best: Option<(Vec<f64>, f64, f64)> = None;
+    let mut leaf_lb = f64::INFINITY;
+    let mut nogoods: Vec<Vec<f64>> = Vec::new();
+    let (mut nodes, mut lp_iters) = (res.nodes, res.lp_iters);
+    let mut cur = res.clone();
+    let lb = loop {
+        if has_point(&cur) {
+            let mut take = |x: Vec<f64>, v: f64, exact: f64| {
+                if best.as_ref().is_none_or(|(_, bv, _)| v < *bv) {
+                    best = Some((x, v, exact));
+                }
+            };
+            if !misses_at_fixed_integers(&rf, &cur.x) {
+                take(cur.x[..rf.n].to_vec(), cur.obj, cur.obj);
+                break leaf_lb.min(cur.bound);
+            }
+            let o = settle_options(opts, t0);
+            let this = match solve_leaf(csc, m, n, c, l, u, b, obj_const, &rf, &cur.x, &o) {
+                Leaf::Undecided if nogoods.is_empty() => return res,
+                Leaf::Undecided => break leaf_lb.min(cur.bound),
+                Leaf::Empty if !search_on => return res,
+                Leaf::Empty => f64::INFINITY,
+                Leaf::Point { x, v, exact, lb } => {
+                    take(x, v, exact);
+                    lb
+                }
+            };
+            let covered = leaf_lb.min(cur.bound);
+            let done = best.as_ref().is_some_and(|(_, v, _)| closes(*v, covered));
+            leaf_lb = leaf_lb.min(this);
+            if done || !search_on {
+                break covered;
+            }
+        } else if cur.status == MilpStatus::Infeasible {
+            break leaf_lb;
+        } else {
+            break leaf_lb.min(cur.bound);
+        }
+        // Every binary fixed by its bounds: that one assignment was the problem.
+        if free.is_empty() {
+            break leaf_lb;
+        }
+        let mut o = clock_from(opts, t0);
+        o.max_nodes = opts.max_nodes.saturating_sub(nodes);
+        o.initial_incumbent = None;
+        o.incumbent_pool = 0;
+        // The no-good row breaks a symmetry the caller declared.
+        o.symmetry = None;
+        o.orbitopes = None;
+        if !binary
+            || (!cur.bound.is_finite() && best.is_some())
+            || nogoods.len() >= MAX_EXCLUDED_ASSIGNMENTS
+            || o.max_nodes == 0
+            || o.time_limit_s == Some(0.0)
+        {
+            break leaf_lb.min(cur.bound);
+        }
+        nogoods.push(free.iter().map(|&j| cur.x[j].round()).collect());
+        let k = nogoods.len();
+        // `sum_{z*=0} z - sum_{z*=1} z - s = 1 - |{z*=1}|`, `s >= 0`.
+        let (cp, ri, va) = csc.raw();
+        let (mut cp2, mut ri2, mut va2) = (vec![0usize], Vec::new(), Vec::new());
+        let mut pos = vec![usize::MAX; n];
+        for (p, &j) in free.iter().enumerate() {
+            pos[j] = p;
+        }
+        for j in 0..n {
+            ri2.extend_from_slice(&ri[cp[j]..cp[j + 1]]);
+            va2.extend_from_slice(&va[cp[j]..cp[j + 1]]);
+            if pos[j] != usize::MAX {
+                for (q, z) in nogoods.iter().enumerate() {
+                    ri2.push(m + q);
+                    va2.push(1.0 - 2.0 * z[pos[j]]);
+                }
+            }
+            cp2.push(ri2.len());
+        }
+        let (mut c2, mut l2, mut u2, mut b2) = (c.to_vec(), l.to_vec(), u.to_vec(), b.to_vec());
+        for (q, z) in nogoods.iter().enumerate() {
+            ri2.push(m + q);
+            va2.push(-1.0);
+            cp2.push(ri2.len());
+            c2.push(0.0);
+            l2.push(0.0);
+            u2.push(INF);
+            b2.push(1.0 - z.iter().sum::<f64>());
+        }
+        let csc2 = SparseCols::from_csc(cp2, ri2, va2);
+        cur = solve_milp_node_hooked_at(
+            csc2,
+            m + k,
+            n + k,
+            &c2,
+            &l2,
+            &u2,
+            &b2,
+            obj_const,
+            &o,
+            None,
+            None,
+            None,
+            std::time::Instant::now(),
+        )
+        .0;
+        nodes += cur.nodes;
+        lp_iters += cur.lp_iters;
+    };
+
+    // After the last search: its `begin_solve` resets the counters.
+    crate::profile::incr(crate::profile::Ctr::MilpExitAssignmentsChecked);
+    crate::profile::incr_by(
+        crate::profile::Ctr::MilpExitAssignmentsExcluded,
+        nogoods.len() as u64,
+    );
+    let stop = cur.stop;
+    let mut out = res;
+    (out.nodes, out.lp_iters) = (nodes, lp_iters);
+    match best {
+        Some((x, v, exact)) => {
+            out.x[..rf.n].copy_from_slice(&x);
+            debug_assert_eq!(rf.n, ns);
+            out.obj = v;
+            if exact < lb - 1e-9 * (1.0 + lb.abs()) {
+                // A verified point below the proved bound: the bound is wrong.
+                withdraw_certificate(&mut out, MilpDecert::BoundContradicted);
+            } else {
+                out.bound = lb.min(v);
+                // As for the search itself, nothing left to search is a certificate; what
+                // the proved bound still lacks is then only the row tolerance's worth.
+                let exhausted = matches!(cur.status, MilpStatus::Infeasible | MilpStatus::Optimal)
+                    && (free.is_empty() || !nogoods.is_empty())
+                    && v - out.bound <= PRESOLVE_VERIFY_TOL * (1.0 + v.abs());
+                out.status = if lb.is_finite() && (exhausted || closes(v, out.bound)) {
+                    MilpStatus::Optimal
+                } else {
+                    MilpStatus::Feasible
+                };
+            }
+            // Only a search that ran out keeps its reason.
+            out.stop = if out.status == MilpStatus::Optimal {
+                MilpStop::None
+            } else {
+                stop
+            };
+        }
+        None => {
+            // Every assignment found was proved empty: there is no point to report.
+            out.x = vec![0.0; out.x.len()];
+            out.obj = f64::INFINITY;
+            out.bound = lb;
+            if cur.status == MilpStatus::Infeasible || free.is_empty() {
+                out.status = MilpStatus::Infeasible;
+                out.stop = MilpStop::None;
+            } else {
+                out.status = MilpStatus::NodeLimit;
+                out.stop = if stop == MilpStop::None {
+                    MilpStop::Nodes
+                } else {
+                    stop
+                };
+            }
+        }
+    }
+    out
+}
+
+thread_local! {
+    /// Set while [`settle_assignments`] searches on: those solves settle nothing themselves.
+    static SETTLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// #2354: the fixed-integer repair of a postsolved point `x` (structural columns of
 /// the original) that failed `row_form_feasible` on `rf`. Port of the repair step in
 /// HiGHS's `HighsMipSolverData::transformNewIntegerFeasibleSolution`
@@ -10044,8 +10524,8 @@ fn repair_postsolved(
     // reduced bound, which the caller then rightly refuses). At this price a column
     // pays for itself only through a row whose dual exceeds 1e4 times the largest cost.
     let price = 1e4 * (1.0 + c[..n].iter().fold(0.0_f64, |a, v| a.max(v.abs())));
-    let (cp, ri, va) = csc.raw();
-    let (mut cp2, mut ri2, mut va2) = (cp.to_vec(), ri.to_vec(), va.to_vec());
+    let (mut cp2, mut ri2, mut va2, b) = fixed_integer_rows(csc, m, n, &rf.is_int, &fl, b);
+    let b = &b[..];
     for sign in [1.0, -1.0] {
         for i in 0..m {
             ri2.push(i);
@@ -10828,6 +11308,11 @@ fn prepare_entry(
     // #2591: an entry the gate still withdraws on may be settled over the box a
     // seeded incumbent's cutoff implies (`cutoff_gate_box`); a solve the gate
     // passes is left exactly as it was.
+    if !plain.unscalable && noise_probe_enabled() && !in_sub_mip() {
+        if let Some(p) = prepare_entry_big_m(&csc_w, m, n, c, l, u, b, opts) {
+            return p;
+        }
+    }
     if !plain.unscalable || !noise_relax_enabled() {
         return plain;
     }
@@ -10856,10 +11341,11 @@ thread_local! {
     static FORCE_NOISE_PROBE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DISCOPT_MILP_NOISE_PROBE` (#2897, read per call, garbage refused): whether a solve
-/// the #1296 gate would withdraw is first retried over a probed box with its big-M
-/// coefficients tightened ([`prepare_entry_probed`]). **Default ON**; `=0` is the
-/// opt-out. Only a solve that would otherwise report `bound = -inf` can change.
+/// `DISCOPT_MILP_NOISE_PROBE` (#2897, read per call, garbage refused): whether big-M
+/// coefficients are tightened over a probed box, on a solve the #1296 gate would withdraw
+/// ([`prepare_entry_probed`]) and on one with a coefficient past `1e-6 / simplex.tol`
+/// ([`prepare_entry_big_m`]). **Default ON**; `=0` is the opt-out. A solve with neither
+/// is unchanged.
 fn noise_probe_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_NOISE_PROBE.with(|f| f.get()) {
@@ -10877,12 +11363,100 @@ fn noise_probe_enabled() -> bool {
     }
 }
 
-/// Matrix nonzeros [`probed_gate_box`] may touch, counted as probes times `nnz`. A work
+/// Matrix nonzeros [`probed_box`] may touch, counted as probes times `nnz`. A work
 /// count, not a clock, so the box does not depend on machine speed.
 const NOISE_PROBE_WORK: usize = 20_000_000;
 
-/// The box implied by the rows and by both settings of the binaries around the entries
-/// the #1296 gate rejects (#2897).
+/// The rows sharing a column with a row that holds an entry the #1296 gate rejects.
+fn near_noisy_rows(csc: &SparseCols, m: usize, n: usize) -> Vec<bool> {
+    let (col_ptr, row_idx, vals) = csc.raw();
+    let mut row_max = vec![0.0f64; m];
+    let mut col_max = vec![0.0f64; n];
+    for j in 0..n {
+        for idx in col_ptr[j]..col_ptr[j + 1] {
+            let (i, a) = (row_idx[idx], vals[idx].abs());
+            row_max[i] = row_max[i].max(a);
+            col_max[j] = col_max[j].max(a);
+        }
+    }
+    let mut noisy = vec![false; m];
+    for j in 0..n {
+        for idx in col_ptr[j]..col_ptr[j + 1] {
+            let (i, a) = (row_idx[idx], vals[idx].abs());
+            noisy[i] |=
+                a != 0.0 && (a < MAX_LINE_RANGE * row_max[i] || a < MAX_LINE_RANGE * col_max[j]);
+        }
+    }
+    near_rows(csc, m, n, &noisy)
+}
+
+/// The rows sharing a column with a row of `hit`.
+fn near_rows(csc: &SparseCols, m: usize, n: usize, hit: &[bool]) -> Vec<bool> {
+    let (col_ptr, row_idx, _) = csc.raw();
+    let mut near = vec![false; m];
+    for j in 0..n {
+        let col = &row_idx[col_ptr[j]..col_ptr[j + 1]];
+        if col.iter().any(|&i| hit[i]) {
+            col.iter().for_each(|&i| near[i] = true);
+        }
+    }
+    near
+}
+
+/// The entry stage with its loose big-M coefficients tightened over the probed box;
+/// `None` when no coefficient is large enough to matter or none can be tightened, and
+/// the solve is then exactly what it was.
+///
+/// **Which coefficients.** The LP holds a scaled row to `simplex.tol`, which on a row
+/// whose largest entry is a big-M is `tol * M` in the row's own units. Past
+/// [`FEAS_TOL`](crate::lp::simplex::primal::AUDIT_FEAS) (`M > 1e3`) that is a violation
+/// the caller can see: at `M = 1e8` the search returned points 0.1 off a row whose other
+/// entries are O(1), better than the true optimum, and LP bounds as loose. No check
+/// after the fact repairs the search; a smaller `M` does.
+#[allow(clippy::too_many_arguments)]
+fn prepare_entry_big_m(
+    csc: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &MilpOptions,
+) -> Option<PreparedEntry> {
+    let ns = opts.n_struct.min(n);
+    let mut is_int = vec![false; n];
+    for &j in &opts.integer_cols {
+        if j < ns {
+            is_int[j] = true;
+        }
+    }
+    let slack = row_slacks(csc, m, n, ns, c, &is_int);
+    let (col_ptr, row_idx, vals) = csc.raw();
+    let mut big = vec![false; m];
+    for j in (0..ns).filter(|&j| is_int[j] && l[j] == 0.0 && u[j] == 1.0) {
+        for idx in col_ptr[j]..col_ptr[j + 1] {
+            let i = row_idx[idx];
+            big[i] |= slack[i].is_some()
+                && vals[idx].abs() * opts.simplex.tol > crate::lp::simplex::primal::AUDIT_FEAS;
+        }
+    }
+    if !big.contains(&true) {
+        return None;
+    }
+    let near = near_rows(csc, m, n, &big);
+    let (bl, bu) = probed_box(csc, m, n, l, u, b, opts, &is_int, &near)?;
+    let (t, bt, k) = tighten_big_m(csc, m, n, l, u, b, &is_int, &slack, &bl, &bu)?;
+    let p = prepare_entry_over(t, m, n, c, l, u, &bt, opts, false);
+    (!p.unscalable).then_some(PreparedEntry {
+        b: Some(bt),
+        probe_tightened: k,
+        ..p
+    })
+}
+
+/// The box implied by the rows and by both settings of the binaries of `near_row`
+/// (#2897: the rows around the entries the #1296 gate rejects, [`near_noisy_rows`]).
 ///
 /// Each binary `z` is propagated at 0 and at 1 ([`fbbt_rows`]) and the current box is
 /// cut down to the hull of the two results. Every feasible point has `z = 0` or
@@ -10894,10 +11468,9 @@ const NOISE_PROBE_WORK: usize = 20_000_000;
 /// `h <= M z`, either row alone bounds `h` only by about `M`, while the two settings
 /// bound it by 0 and by `max(w x + b)`.
 ///
-/// The binaries probed are those sharing a row with a column of a rejected entry's row,
-/// in index order, for two rounds (a second layer's box needs the first layer's).
+/// The binaries probed are those of `near_row`, in index order, for two rounds (a second layer's box needs the first layer's).
 #[allow(clippy::too_many_arguments)]
-fn probed_gate_box(
+fn probed_box(
     csc: &SparseCols,
     m: usize,
     n: usize,
@@ -10906,6 +11479,7 @@ fn probed_gate_box(
     b: &[f64],
     opts: &MilpOptions,
     is_int: &[bool],
+    near_row: &[bool],
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let (col_ptr, row_idx, vals) = csc.raw();
     let first = fbbt_rows(csc, m, n, l, u, b, is_int, opts.simplex.tol);
@@ -10913,29 +11487,10 @@ fn probed_gate_box(
         return None;
     }
     let (mut bl, mut bu) = (first.l, first.u);
-    let mut row_max = vec![0.0f64; m];
-    let mut col_max = vec![0.0f64; n];
     let mut rows: Vec<Vec<usize>> = vec![Vec::new(); m];
     for j in 0..n {
         for idx in col_ptr[j]..col_ptr[j + 1] {
-            let (i, a) = (row_idx[idx], vals[idx].abs());
-            row_max[i] = row_max[i].max(a);
-            col_max[j] = col_max[j].max(a);
-            rows[i].push(j);
-        }
-    }
-    let mut near_row = vec![false; m];
-    for j in 0..n {
-        let noisy = (col_ptr[j]..col_ptr[j + 1]).filter(|&idx| {
-            let (i, a) = (row_idx[idx], vals[idx].abs());
-            a != 0.0 && (a < MAX_LINE_RANGE * row_max[i] || a < MAX_LINE_RANGE * col_max[j])
-        });
-        for i in noisy.map(|idx| row_idx[idx]) {
-            for &k in &rows[i] {
-                for near in col_ptr[k]..col_ptr[k + 1] {
-                    near_row[row_idx[near]] = true;
-                }
-            }
+            rows[row_idx[idx]].push(j);
         }
     }
     let mut cand = vec![false; n];
@@ -11100,7 +11655,7 @@ fn tighten_big_m(
 /// The gate rejects an entry that is noise next to its row's largest one yet can move
 /// the row. On a big-M model both halves are the big-M's doing: it is the row's largest
 /// entry, and it leaves the other columns' boxes about `M` wide. So the binaries are
-/// probed for the box the model really has ([`probed_gate_box`]), the big-M
+/// probed for the box the model really has ([`probed_box`]), the big-M
 /// coefficients are tightened over it ([`tighten_big_m`], an exact reformulation), and
 /// what is still noise is relaxed as usual ([`relax_noise_entries`]). As for the cutoff
 /// box, the probed box only helps tighten and relax: an entry left in the matrix is
@@ -11127,7 +11682,8 @@ fn prepare_entry_probed(
             is_int[j] = true;
         }
     }
-    let (mut bl, mut bu) = probed_gate_box(csc, m, n, l, u, b, opts, &is_int)?;
+    let near = near_noisy_rows(csc, m, n);
+    let (mut bl, mut bu) = probed_box(csc, m, n, l, u, b, opts, &is_int, &near)?;
     let slack = row_slacks(csc, m, n, ns, c, &is_int);
     let (csc, b_new, probe_tightened) =
         match tighten_big_m(csc, m, n, l, u, b, &is_int, &slack, &bl, &bu) {
@@ -25000,6 +25556,8 @@ mod tests {
             u: &u,
         };
         let mut checked = 0usize;
+        // The entry probe tightens this M to 10, and then nothing is refused.
+        FORCE_NOISE_PROBE.with(|f| f.set(Some(false)));
         for legacy in [true, false] {
             crate::lp::cmir::LEGACY_DEFAULTS.with(|c| c.set(legacy));
             crate::profile::set_enabled(true);
@@ -25039,6 +25597,7 @@ mod tests {
             checked += 1;
         }
         crate::lp::cmir::LEGACY_DEFAULTS.with(|c| c.set(false));
+        FORCE_NOISE_PROBE.with(|f| f.set(None));
         assert_eq!(checked, 2);
     }
 
@@ -30613,31 +31172,168 @@ mod tiny_entry_tests {
         1.3052271317981972,
     );
 
+    const NET_15: ([[f64; 2]; 5], [f64; 5], [f64; 5], f64) = (
+        [
+            [-1.4308730228590871, -0.9365477163197146],
+            [8.552367048878685e-8, -0.5240866279019979],
+            [0.525616204517509, 1.7526924797846348e-7],
+            [-1.4435313882996355, 1.017063788892187],
+            [-0.5956486475349956, 2.0940849859026374],
+        ],
+        [
+            -0.4681619102388794,
+            0.06143624302979623,
+            0.20729357513926738,
+            0.432991677381851,
+            -0.1839905087498798,
+        ],
+        [
+            0.07777395103816398,
+            -0.8129783500203097,
+            -0.42233336776846886,
+            -2.279448848941372,
+            0.7388424545328427,
+        ],
+        0.6517113607103167,
+    );
+
+    /// The net's own value at `x`: what an incumbent is worth whatever its `h` says.
+    fn net_value(w: &[[f64; 2]], b0: &[f64], v: &[f64], x: &[f64]) -> f64 {
+        (0..w.len())
+            .map(|i| v[i] * (w[i][0] * x[0] + w[i][1] * x[1] + b0[i]).max(0.0))
+            .sum()
+    }
+
+    /// Loose big-M nets are certified at their optimum, with `M` tightened at the entry
+    /// and without. Before: seed 6 certified 1.30522 at M = 1e4 and bounded 1.133 at 1e8
+    /// (`widen_cancelling_rows`); seed 15 returned 0.7256 at 1e8 (`settle_assignments`).
     #[test]
-    fn loose_relu_bounds_are_valid() {
-        let (w, b0, v, opt) = NET_6;
-        for big in [1e4, 1e5, 1e6, 1e7, 1e8] {
-            let (a, m, n, c, l, u, b) = loose_relu(&w, &b0, &v, big);
-            let csc = SparseCols::from_dense(&a, m, n);
-            let o = opts(12, (7..12).collect());
-            let (_, k) = widen_cancelling_rows(&csc, m, n, &c, &l, &u, &b, &o).unwrap();
-            // One row per neuron, only those with a tiny weight while `M` is small.
-            assert_eq!(k, if big < 1e6 { 3 } else { 5 }, "M {big:e}");
-            let r = solve_milp_hooked(csc, m, n, &c, &l, &u, &b, 0.0, &o, None);
-            // Minimized: a valid bound is at most `-opt`.
-            assert!(
-                r.bound <= -opt + 1e-9,
-                "M {big:e}: bound {} cuts the optimum {}",
-                r.bound,
-                -opt
-            );
-            assert!(
-                (r.obj + opt).abs() <= 1e-6 + 1e-14 * big,
-                "M {big:e}: {} vs {}",
-                r.obj,
-                -opt
-            );
+    fn loose_relu_nets_are_certified_at_their_optimum() {
+        let mut checks = 0;
+        for probe in [true, false] {
+            FORCE_NOISE_PROBE.with(|f| f.set(Some(probe)));
+            for (w, b0, v, opt) in [NET_6, NET_15] {
+                for big in [1e4, 1e5, 1e6, 1e7, 1e8] {
+                    let (a, m, n, c, l, u, b) = loose_relu(&w, &b0, &v, big);
+                    let csc = SparseCols::from_dense(&a, m, n);
+                    let mut o = opts(12, (7..12).collect());
+                    o.gap_tol = 1e-4;
+                    let r = solve_milp_hooked(csc, m, n, &c, &l, &u, &b, 0.0, &o, None);
+                    let tag = format!("probe {probe} M {big:e} opt {opt}: {r:?}");
+                    // With M left in the rows the LP bound is only good to `1e-9 M`; past
+                    // 1e5 that may exceed the gap, and then the solve must not claim it.
+                    if probe || big <= 1e5 {
+                        assert_eq!(r.status, MilpStatus::Optimal, "{tag}");
+                    }
+                    // Minimized: a valid bound is at most `-opt`.
+                    assert!(r.bound <= -opt + 1e-8, "{tag}");
+                    assert!((r.obj + opt).abs() <= 2e-4 * opt, "{tag}");
+                    // The point is worth what it claims.
+                    let real = net_value(&w, &b0, &v, &r.x);
+                    assert!((r.obj + real).abs() <= 1e-5, "{tag}: worth {real}");
+                    checks += 1;
+                }
+            }
         }
+        FORCE_NOISE_PROBE.with(|f| f.set(None));
+        assert_eq!(checks, 20);
+    }
+
+    /// Four jobs on one machine, `t_i + p_i <= t_j + M (1 - y)`, `t_j + p_j <= t_i + M y`,
+    /// with nothing that implies a smaller `M`. The search closes on an order that has no
+    /// schedule and is worth less than the optimum; it must be proved empty and excluded.
+    #[test]
+    fn an_assignment_without_a_point_is_excluded() {
+        let _guard = crate::profile::test_guard();
+        let p = [
+            0.9018030830800196,
+            0.500780087927509,
+            1.0414961611570424,
+            1.4200732424754132,
+        ];
+        let r0 = [
+            0.0081048320572088,
+            0.7723315214704045,
+            3.9634487156368277,
+            3.14773712730562,
+        ];
+        let w = [
+            0.45171526937636985,
+            0.7547368141093896,
+            2.3237970004945523e-7,
+            2.758830876760408,
+        ];
+        let pairs: Vec<(usize, usize)> = (0..4)
+            .flat_map(|i| (i + 1..4).map(move |j| (i, j)))
+            .collect();
+        // The optimum over all orders.
+        let mut opt = f64::INFINITY;
+        for code in 0..256usize {
+            let ord: Vec<usize> = (0..4).map(|k| code >> (2 * k) & 3).collect();
+            if (0..4).any(|j| !ord.contains(&j)) {
+                continue;
+            }
+            let (mut t, mut v) = (0.0f64, 0.0);
+            for &j in &ord {
+                t = t.max(r0[j]);
+                v += w[j] * t;
+                t += p[j];
+            }
+            opt = opt.min(v);
+        }
+        let mut excluded = 0;
+        for big in [1e6, 1e7, 1e8] {
+            let (ns, m) = (4 + pairs.len(), 2 * pairs.len());
+            let n = ns + m;
+            let (mut a, mut b) = (vec![0.0; m * n], vec![0.0; m]);
+            for (q, &(i, j)) in pairs.iter().enumerate() {
+                let (r1, r2, y) = (2 * q, 2 * q + 1, 4 + q);
+                (a[r1 * n + i], a[r1 * n + j], a[r1 * n + y]) = (1.0, -1.0, big);
+                b[r1] = big - p[i];
+                (a[r2 * n + j], a[r2 * n + i], a[r2 * n + y]) = (1.0, -1.0, -big);
+                b[r2] = -p[j];
+                a[r1 * n + ns + r1] = 1.0;
+                a[r2 * n + ns + r2] = 1.0;
+            }
+            let (mut c, mut l, mut u) = (vec![0.0; n], vec![0.0; n], vec![INF; n]);
+            c[..4].copy_from_slice(&w);
+            l[..4].copy_from_slice(&r0);
+            u[..4].fill(1e6);
+            u[4..ns].fill(1.0);
+            let csc = SparseCols::from_dense(&a, m, n);
+            let o = opts(ns, (4..ns).collect());
+            crate::profile::set_enabled(true);
+            crate::profile::reset();
+            let r = solve_milp_hooked(csc, m, n, &c, &l, &u, &b, 0.0, &o, None);
+            excluded += crate::profile::counter(crate::profile::Ctr::MilpExitAssignmentsExcluded);
+            crate::profile::set_enabled(false);
+            assert_eq!(r.status, MilpStatus::Optimal, "M {big:e} opt {opt}: {r:?}");
+            assert!(r.bound <= opt + 1e-6, "M {big:e} opt {opt}: {r:?}");
+            assert!((r.obj - opt).abs() <= 1e-3, "M {big:e} opt {opt}: {r:?}");
+        }
+        assert!(excluded > 0, "no assignment was excluded");
+    }
+
+    #[test]
+    fn a_row_is_judged_at_the_scale_its_integers_leave() {
+        let rf = |a: [f64; 2], up: f64| crate::bnb::milp_presolve::RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], a.to_vec())],
+            lo: vec![f64::NEG_INFINITY],
+            up: vec![up],
+            c: vec![0.0; 2],
+            l: vec![0.0; 2],
+            u: vec![f64::INFINITY, 1.0],
+            is_int: vec![false, true],
+        };
+        // `x + 1e8 z <= 1e8 + 1` at z = 1 is `x <= 1`.
+        let big_m = rf([1.0, 1e8], 1e8 + 1.0);
+        assert!(!misses_at_fixed_integers(&big_m, &[1.0 + 1e-6, 1.0]));
+        assert!(misses_at_fixed_integers(&big_m, &[1.1, 1.0]));
+        // A continuous 1e8 keeps the relative tolerance: 0.1 is round-off there.
+        let flow = rf([1.0, 1.0], 1e8);
+        assert!(!misses_at_fixed_integers(&flow, &[1e8 - 0.9, 1.0]));
+        assert!(misses_at_fixed_integers(&flow, &[1e8 + 200.0, 1.0]));
     }
 
     #[test]

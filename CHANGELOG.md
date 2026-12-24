@@ -32,16 +32,19 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
-- **Loose big-M MILPs no longer get a wrong bound from rounding.** In `h <= w x + b + M (1 - z)`
-  the stored `b + M` is rounded, and the default Rust engine read that rounding as part of the
-  constraint. Next to a weight near 1e-8 it could cut off the optimum and still report
-  `optimal`. Such rows are now relaxed by their own rounding (4 ulps). On 2,382 ReLU-net solves
-  with a known optimum, false certificates go from 13 to 0.
+- **Loose big-M MILPs get right answers from the default Rust engine.** With M far larger than
+  needed, a solve could report `optimal` at a wrong value, or return a point that breaks a
+  constraint and beats the true optimum. Three changes: a row's own rounding error in `b + M` is
+  no longer read as part of the constraint; an M above 1000 is tightened first where the
+  model implies a smaller one; and a returned point is checked with M cancelled out, and an integer
+  assignment that turns out to have no solution is ruled out and the search continued. On 2,382
+  ReLU-net solves with a known optimum, wrong certificates go from 13 to 0, points past the
+  optimum from 6 to 0, and certified solves from 2,005 to all 2,382.
 - **Big-M MILPs with some tiny coefficients are certified by default again (#2897).** The
   Rust engine finished the search, then reported `feasible` with no bound, because a weight
   near 1e-9 beside M = 100 looked able to matter over a variable range that only M made wide.
-  It now works out the real range by probing the binaries and tightens M first. Only solves
-  that would have ended without a bound are affected; `DISCOPT_MILP_NOISE_PROBE=0` turns it off.
+  It now works out the real range by probing the binaries and tightens M first. `DISCOPT_MILP_NOISE_PROBE=0`
+  turns this tightening off.
 - **`lp/iters` counts the simplex iterations of a presolved LP (#2898).** It reported only the
   clean-up after presolve, usually 0.
 - **No "`DISCOPT_RECENTRE` is set" warning when it is not (#2899).** A model recentring cannot

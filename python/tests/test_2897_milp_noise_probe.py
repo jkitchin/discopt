@@ -7,6 +7,7 @@ bound. The driver now probes the binaries for the real box and tightens M over i
 (``DISCOPT_MILP_NOISE_PROBE``, Rust ``prepare_entry_probed``).
 """
 
+import itertools
 from pathlib import Path
 
 import discopt.modeling as dm
@@ -123,7 +124,42 @@ def test_a_loose_big_m_bound_does_not_cut_the_optimum(big_m):
     r = m.solve(time_limit=60)
     assert r.algorithm_route.startswith("native-milp")
     assert r.bound >= NET_OPT - 1e-9, (r.status, r.bound)
-    if big_m == 1e4:
-        assert r.status == "optimal"
-        # Certified to the default 1e-4 relative gap, not to the last digit.
-        assert r.objective == pytest.approx(NET_OPT, rel=1e-4)
+    assert r.status == "optimal"
+    # Certified to the default 1e-4 relative gap, not to the last digit.
+    assert r.objective == pytest.approx(NET_OPT, rel=1e-4)
+
+
+@pytest.mark.parametrize("big_m", [1e6, 1e8])
+def test_a_schedule_that_breaks_a_big_m_row_is_not_returned(big_m):
+    """Nothing here implies a smaller M, so an order without a schedule passes the
+    search's relative row tolerance. It was returned at 9.2706 at M = 1e6, below the true
+    optimum; it is now proved empty and excluded."""
+    p = [0.9018030830800196, 0.500780087927509, 1.0414961611570424, 1.4200732424754132]
+    r0 = [0.0081048320572088, 0.7723315214704045, 3.9634487156368277, 3.14773712730562]
+    w = [0.45171526937636985, 0.7547368141093896, 2.3237970004945523e-07, 2.758830876760408]
+
+    def cost(order):
+        t = v = 0.0
+        for j in order:
+            t = max(t, r0[j])
+            v, t = v + w[j] * t, t + p[j]
+        return v
+
+    best = min(cost(o) for o in itertools.permutations(range(4)))
+    m = dm.Model("sched")
+    t = m.continuous("t", shape=(4,), lb=0, ub=1e6)
+    for i in range(4):
+        m.subject_to(t[i] >= r0[i])
+        for j in range(i + 1, 4):
+            y = m.binary(f"y{i}{j}")
+            m.subject_to(t[i] + p[i] <= t[j] + big_m * (1 - y))
+            m.subject_to(t[j] + p[j] <= t[i] + big_m * y)
+    m.minimize(dm.sum(w[i] * t[i] for i in range(4)))
+    r = m.solve(time_limit=60)
+    assert r.algorithm_route.startswith("native-milp")
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(best, rel=1e-4)
+    assert r.bound <= best + 1e-6
+    s = r.x["t"]
+    for i, j in itertools.combinations(range(4), 2):
+        assert s[i] + p[i] <= s[j] + 2e-6 or s[j] + p[j] <= s[i] + 2e-6, (i, j, s)

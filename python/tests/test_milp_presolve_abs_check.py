@@ -39,8 +39,10 @@ print("@@" + json.dumps({"status": r.status.name, "obj": r.objective, "bound": r
 _TRUE_OPT = 41420.2719511956
 
 
-def _run(flag: str | None):
-    env = dict(os.environ, DISCOPT_PROFILE="1")
+def _run(flag: str | None, probe: str = "0"):
+    # Big-M tightening at the entry makes this model's point exact on its own, so the
+    # check has nothing to do; off by default here to keep the polish path covered.
+    env = dict(os.environ, DISCOPT_PROFILE="1", DISCOPT_MILP_NOISE_PROBE=probe)
     env.pop("DISCOPT_MILP_PRESOLVE_ABS_CHECK", None)
     if flag is not None:
         env["DISCOPT_MILP_PRESOLVE_ABS_CHECK"] = flag
@@ -78,6 +80,13 @@ def test_absolute_check_polishes_the_point():
         assert r["bound"] <= r["obj"] + 1e-9 * abs(r["obj"]), r
     assert on["viol"] <= 1e-6, on
     assert on["obj"] == pytest.approx(_TRUE_OPT, rel=1e-9), on
+
+
+def test_the_default_point_is_exact():
+    r = _result(_run(None, probe="1"))
+    assert r["status"] == "OPTIMAL", r
+    assert r["viol"] <= 1e-6, r
+    assert r["obj"] == pytest.approx(_TRUE_OPT, rel=1e-9), r
 
 
 def test_absolute_check_switch_refuses_garbage():

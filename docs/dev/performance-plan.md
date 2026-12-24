@@ -29641,12 +29641,12 @@ OFF and ON agree there node for node.
 **Wrong bounds the gate never saw.** Three one-layer models gave a wrong bound or point in both
 arms, identically, because no entry of theirs is rejected. Root-caused and fixed in §229.
 
-## 229. A big-M side's rounding was read as a constraint (2026-12-24)
+## 229. Wrong answers on loose big-M rows: rounding and scale (2026-12-24)
 
 **Symptom.** A five-neuron ReLU net with weights near 9e-9 (seed 6 of §228's panel, true maximum
 1.3052271): at M = 1e4 the Rust engine certified 1.3052198; at M = 1e8 it reported a bound of 1.133.
 
-**Cause.** The row `h <= w x + b0 + M (1 - z)` is stored with the side `fl(b0 + M)`, off by up to
+**Cause 1: rounding.** The row `h <= w x + b0 + M (1 - z)` is stored with the side `fl(b0 + M)`, off by up to
 half an ulp of M. At `z = 1` the M cancels, and that error is all that separates the row from
 `h >= w x + b0`: read exactly, the pair can be empty by about 1e-12 (M = 1e4) or 1e-8 (M = 1e8).
 Presolve and FBBT are exact, so they take the gap as real and divide it by the weight:
@@ -29656,30 +29656,59 @@ were given is less exact than they assume. Turning off presolve only moves the c
 **Hypothesis test, before any engine change.** Padding the same rows by 4 ulps of M in the model: 144
 nets, false bounds 2 -> 0, certified 109 = 109. Padding by 16 ulps gave the same.
 
-**Fix.** `widen_cancelling_rows` relaxes such a side by 4 ulps of itself at the engine's entry. It
+**Fix 1.** `widen_cancelling_rows` relaxes such a side by 4 ulps of itself at the engine's entry. It
 applies to one-sided rows whose integer terms reach half the side's size, and only where the
 widening moves a continuous column by more than 1e-9. It only loosens rows, so no feasible point
 is lost and the bound stays valid. It has no opt-out: the old reading certified false optima. The
 counter is `MilpCancellingRowsWidened`.
 
-**Panel**, previous engine against this one, both through the default route. 200 nets each of one
-and two layers (seeds 60 to 259), M = 1e3 to 1e8, against the tight-M optimum from HiGHS (2,382
-comparisons; 18 had no certified reference):
+Alone it took false certificates from 13 to 0 on the panel below, with 7 certificates gained and 5
+lost, and left 6 points better than the true optimum.
 
-| | before | after |
-|---|---:|---:|
-| false certificates | 13 | 0 |
-| bounds past the optimum | 13 | 0 |
-| certificates gained / lost | | 7 / 5 |
-| nodes | 3,635 | 3,411 |
+**Cause 2: scale.** Those 6 points and the traced lost certificate have one cause. The LP holds a scaled
+row to 1e-9, which on a row holding M is `1e-9 M` in the row's units (0.1 at M = 1e8), and
+the incumbent check allows `1e-6 (1 + |b|)` (100 there). At `z = 1` the M cancels and the row is O(1), so
+a point 0.1 off is infeasible, not rounded. The fixed-integer repair LP could not see it either:
+it kept the fixed binaries, and so M and its scale, in the rows. On a four-job scheduling
+model at M = 1e6 the search closed on 9.2706 against an optimum of 9.3745, at an order that has no
+schedule at all.
 
-The 5 lost are 4 at M = 1e8 and 1 at M = 1e4. The one traced (seed 29 of §228's panel, M = 1e8)
-keeps a valid but looser bound: its reduced solve now ends at a point 0.1 off a row, which the
-driver repairs and reports uncertified. The in-repo corpus (128 `.nl` and `.mps` models, 4 s) shows no
-soundness change; the instances that differed in certification agree when repeated alone.
-`relu_M100.mps` takes 117 nodes instead of 22 for the same certified optimum.
+**Fix 2a, at the source.** The §228 tightening (`tighten_big_m` over the probed box) now also runs when a
+binary's coefficient exceeds `1e-6 / simplex.tol` = 1e3, the point where the LP's tolerance on the row
+passes the feasibility tolerance (`prepare_entry_big_m`, under `DISCOPT_MILP_NOISE_PROBE`).
 
-**Open: points past the optimum at large M.** 6 of these solves, before and after, return an
-uncertified point better than the true optimum. The one traced misses a row by 0.1 at M = 1e8: the
-incumbent check allows `1e-6 (1 + |b|)`, which is 100 there. The bound is valid and the status is
-`feasible`, but the point is not feasible at the absolute 1e-6.
+**Fix 2b, at the exit** (`settle_assignments`), for an M nothing implies a smaller one for. A returned
+point is checked with its integers moved to the right-hand side, at the scale that leaves. If it
+misses a row, its assignment's own LP decides it, with M gone (`solve_leaf`): a clean point with a
+Neumaier-Shcherbina bound, or a verified Farkas proof that there is none. If the question is still
+open, a no-good row excludes the assignment and the rest is searched, up to 64 times. The bound
+reported is the least over the excluded assignments and the last search. Anything unproved returns
+the search's own result unchanged. `DISCOPT_MILP_PRESOLVE_ABS_CHECK=0` turns it off. The repair LP
+substitutes the integers too.
+
+**Panel**, the engine before §229 against this one, default route. 200 nets each of one and two
+layers (seeds 60 to 259), M = 1e3 to 1e8, against the tight-M optimum from HiGHS (2,382 comparisons;
+18 had no certified reference). The last column is fix 1 and 2b alone (`DISCOPT_MILP_NOISE_PROBE=0`, which
+also turns off §228, so two-layer certificates are withdrawn as before §228):
+
+| | before | after | after, probe off |
+|---|---:|---:|---:|
+| false certificates | 13 | 0 | 0 |
+| bounds past the optimum | 13 | 0 | 0 |
+| points past the optimum | 6 | 0 | 0 |
+| certified | 2,005 | 2,382 | 1,366 |
+| certified, one layer (of 1,200) | 833 | 1,200 | 1,199 |
+| certificates lost | | 0 | |
+| nodes | 3,635 | 3,170 | 16,285 |
+
+Families the fix was not built on: scheduling 120/120 certified at M = 1e4, 1e6 and 1e8, probe on and
+off; facility location 87/87 with a reference proved to 1e-6; no wrong bound or point in either. The committed
+panel, `noise_probe_panel.py 60`, reports 0 wrong rows in both arms (15 and 5 before §229).
+
+**In-repo corpus** (128 `.nl` and `.mps` models, Rust engine, 4 s): 107 certified before, 108 after, none
+lost; the gain, `clay0303hfsg`, is timing (it certifies either way at 15 s). `relu_M100.mps` takes 117
+nodes instead of 22 for the same certified optimum.
+
+**Limits.** With callbacks or a caller's cutoff the exit check replaces the point but does not
+search on. General integers have no no-good row, so there a point proved infeasible is withdrawn and
+the solve reports its bound alone.

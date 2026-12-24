@@ -4,7 +4,8 @@
 
 Generated big-M models at M = 1e2..1e8. ``relu1``/``relu2``: ReLU nets with one or two
 hidden layers and some near-zero weights. ``fixed``: a fixed-charge flow whose small
-entries mostly can move their rows, so the gate should keep withdrawing it. The oracle is the same
+entries mostly can move their rows, so the gate should keep withdrawing it. ``sched``: one machine,
+four jobs, nothing that implies a smaller M (performance-plan section 229). The oracle is the same
 model with tight big-Ms, solved by HiGHS. Exits non-zero when nothing was compared.
 """
 
@@ -70,7 +71,28 @@ def fixed(big_m, seed, tight):
     return m
 
 
+def sched(big_m, seed, tight):
+    rng = np.random.default_rng(seed)
+    n = 4
+    p, r, w = rng.uniform(0.5, 3, n), rng.uniform(0, 4, n), rng.uniform(0.1, 3, n)
+    w[rng.random(n) < 0.3] *= 1e-7
+    horizon = float(r.max() + p.sum())
+    m = dm.Model("sched")
+    t = m.continuous("t", shape=(n,), lb=0, ub=horizon if tight else 1e6)
+    off = horizon if tight else max(big_m, horizon)
+    for i in range(n):
+        m.subject_to(t[i] >= float(r[i]))
+        for j in range(i + 1, n):
+            y = m.binary(f"y{i}{j}")
+            m.subject_to(t[i] + float(p[i]) <= t[j] + off * (1 - y))
+            m.subject_to(t[j] + float(p[j]) <= t[i] + off * y)
+    m.minimize(dm.sum(float(w[i]) * t[i] for i in range(n)))
+    return m
+
+
 def build(family, big_m, seed, tight):
+    if family == "sched":
+        return sched(big_m, seed, tight)
     if family == "fixed":
         return fixed(big_m, seed, tight)
     return relu(big_m, seed, tight, int(family[-1]))
@@ -94,7 +116,7 @@ def job(key):
 
 def main():
     seeds = int(sys.argv[1]) if len(sys.argv) > 1 else 6
-    families = ("relu1", "relu2", "fixed")
+    families = ("relu1", "relu2", "fixed", "sched")
     keys = [(f, m, s) for f in families for m in (1e2, 1e4, 1e6, 1e8) for s in range(seeds)]
     checks = no_oracle = drift = 0
     bad = [0, 0]
@@ -107,7 +129,7 @@ def main():
                 no_oracle += 1
                 print("no oracle", key, obj, bnd)
                 continue
-            sg = 1.0 if key[0] == "fixed" else -1.0  # the ReLU nets are maximized
+            sg = 1.0 if key[0] in ("fixed", "sched") else -1.0  # the ReLU nets are maximized
             for k, (status, o, b, _nodes, _why, dt) in enumerate(arms):
                 wall[k] += dt
                 certified[key[0]][k] += status == "optimal"

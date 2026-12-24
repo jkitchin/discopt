@@ -1410,6 +1410,10 @@ counters!(
     MilpNoiseProbeCoefs,
     // Big-M rows whose side was relaxed by its own rounding (`widen_cancelling_rows`).
     MilpCancellingRowsWidened,
+    // `settle_assignments`: solves whose incumbent missed a row once its integers were
+    // moved to the right-hand side, and integer assignments then excluded.
+    MilpExitAssignmentsChecked,
+    MilpExitAssignmentsExcluded,
     // #2223: the subset of those relaxed only because the caller marked the row
     // relaxable (`MilpOptions::relaxable_rows`): their row total exceeded the
     // unmasked absolute cap.
