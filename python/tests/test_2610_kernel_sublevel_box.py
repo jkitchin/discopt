@@ -121,7 +121,7 @@ def _run(monkeypatch, status, objective, bound, incumbent=1.0):
     m = _epigraph()
     seen: list = []
 
-    def rerun(lb, ub, limit, *model):
+    def rerun(lb, ub, limit, *model, _stall=None):
         seen.append((lb, ub, limit))
         x = None if objective is None else {"t": objective, "x": 10.0, "y": 100.0}
         return SimpleNamespace(
@@ -316,7 +316,7 @@ def _searched(monkeypatch, *, value, left, limit=30.0, finite=True, kernel_obj=N
 
         monkeypatch.setattr(B, "sublevel_box", lambda model, lb, ub, *a, **k: (lb, ub))
 
-    def rerun(*a):
+    def rerun(*a, **k):
         return SimpleNamespace(
             status="time_limit",
             objective=kernel_obj,
@@ -362,3 +362,35 @@ def test_the_better_of_searched_and_kernel_point_is_handed_on(monkeypatch, kerne
     ran, _, discard, names = _searched(monkeypatch, value=1.0, left=29.0, kernel_obj=kernel_obj)
     assert ran and S.KERNEL_SUBLEVEL_BOX_STATS["kernel_uncertified"] == 1
     assert float(np.ravel(discard["x"][names[0]])[0]) == kept
+
+
+def test_default_on_with_an_opt_out(monkeypatch):
+    monkeypatch.delenv("DISCOPT_KERNEL_SUBLEVEL_BOX", raising=False)
+    assert S._kernel_sublevel_box_enabled()
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "0")
+    assert not S._kernel_sublevel_box_enabled()
+
+
+def test_only_the_open_box_route_stops_a_stalled_kernel(monkeypatch):
+    """The route passes the stall share; no other kernel run does."""
+    from discopt import _rust
+
+    shares: list = []
+    real = _rust.solve_spatial_tree_py
+
+    def spy(*a, **k):
+        if "stall_time_s" in k:
+            shares.append(k["stall_time_s"] / k["time_limit_s"])
+        return real(*a, **k)
+
+    monkeypatch.setattr(_rust, "solve_spatial_tree_py", spy)
+    monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "1")
+    m, _ = _coercive()
+    assert m.solve(time_limit=30).gap_certified
+    assert shares and all(s == pytest.approx(S._KERNEL_SUBLEVEL_STALL_FRAC) for s in shares)
+    shares.clear()
+    b = dm.Model("boxed")
+    x = b.continuous("x", lb=-2, ub=2)
+    y = b.continuous("y", lb=-2, ub=2)
+    b.minimize(x * y + x**4 - y**2)
+    assert b.solve(time_limit=30).gap_certified and not shares

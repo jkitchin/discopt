@@ -5013,16 +5013,21 @@ def _try_native_kernel_clamped(
 
 
 def _kernel_sublevel_box_enabled() -> bool:
-    """#2610: ``DISCOPT_KERNEL_SUBLEVEL_BOX`` (**default OFF**; ``=1`` opts in).
+    """#2610: ``DISCOPT_KERNEL_SUBLEVEL_BOX`` (**default ON**; ``=0`` opts out).
 
     When the kernel producer declines a box with an infinite original bound, find a
     verified feasible value ``U``, bound the set ``{x : f(x) <= U}``
     (``_relax/sublevel_box.py``), and run the kernel on that box when it is finite.
     Tried before the #2422 clamp cover, whose slabs must beat the kernel's own root
     bound without using an incumbent. Bound-changing route switch: it moves a model
-    from the Python tree to the kernel. Default OFF until its section 5 panel.
+    from the Python tree to the kernel.
+
+    Section 5 panel (96 open-box MINLPLib models where it fires, 30 s, ON vs OFF
+    interleaved, 2 repeats): 0 wrong, certified 18 -> 23, none lost
+    (``docs/dev/performance-plan.md`` section 226). A kernel run that does not certify
+    costs up to half the remaining budget: tricp still certifies, 10 -> 29 s.
     """
-    return _env_flag("DISCOPT_KERNEL_SUBLEVEL_BOX", default=False)
+    return _env_flag("DISCOPT_KERNEL_SUBLEVEL_BOX", default=True)
 
 
 #: #2610 probe counters for the sublevel box (CLAUDE.md section 6): ``fired``,
@@ -5041,6 +5046,12 @@ KERNEL_SUBLEVEL_BOX_STATS: "collections.Counter[str]" = collections.Counter()
 #: the open-box MINLPLib class it takes well under 1 s when it succeeds.
 _KERNEL_SUBLEVEL_BOX_FRAC = 0.1
 
+
+#: #2610: the kernel run on the finite box ends when its bound is still the root's after
+#: this share of its tree time; the Python tree gets the rest. tricp is the case: its
+#: bound never leaves the root's, and at a 20 s limit the full run left the tree too
+#: little to certify what it certifies in 8 s alone.
+_KERNEL_SUBLEVEL_STALL_FRAC = 1.0 / 3.0
 
 #: #2610: the seed search runs only while this share of the solve's budget is left. Past
 #: that, the heuristics-first phases have already spent the difference looking for a
@@ -5204,9 +5215,11 @@ def _try_native_kernel_sublevel(
         is not None
     ):
         stats["posed_model"] += 1
-        res = rerun(full_lb, full_ub, run_limit, source[0], None)
+        res = rerun(
+            full_lb, full_ub, run_limit, source[0], None, _stall=_KERNEL_SUBLEVEL_STALL_FRAC
+        )
     else:
-        res = rerun(full_lb, full_ub, run_limit)
+        res = rerun(full_lb, full_ub, run_limit, _stall=_KERNEL_SUBLEVEL_STALL_FRAC)
     if res is None:
         # Declined on the finite box too, or an exit the kernel route does not accept.
         stats["kernel_none"] += 1
@@ -5288,6 +5301,9 @@ def _try_native_spatial_kernel(
     # #2421: the caller's ``ipopt_options`` / ``pounce_options``, for every NLP solve
     # on this route (seed, in-tree repair, exit repair).
     nlp_options: Optional[dict] = None,
+    # #2610: stop the tree when its bound is still the root's after this share of its
+    # time (``None`` never tests it). For callers with a search to fall back to.
+    stall_frac: Optional[float] = None,
 ):
     """Issue #764: if the native Rust spatial kernel is enabled and the model is in
     its covered subset — scalar variables; bilinear / monomial / affine-square / sqrt
@@ -5367,7 +5383,7 @@ def _try_native_spatial_kernel(
 
         # Both open-box routes below rerun the kernel on a finite box, so the rerun
         # cannot recurse further.
-        def _rerun(_lb_c, _ub_c, _time_limit, _model=model, _source=source):
+        def _rerun(_lb_c, _ub_c, _time_limit, _model=model, _source=source, _stall=None):
             return _try_native_spatial_kernel(
                 _model,
                 _lb_c,
@@ -5384,6 +5400,7 @@ def _try_native_spatial_kernel(
                 abs_gap_tolerance=abs_gap_tolerance,
                 source=_source,
                 nlp_options=nlp_options,
+                stall_frac=_stall,
             )
 
         _box_run_spent = False
@@ -5927,6 +5944,13 @@ def _try_native_spatial_kernel(
         )
         solve_kwargs.pop("bound_time_extension_s", None)
         solve_kwargs.pop("incumbent_time_extension_s", None)
+    # Not under ``deterministic``: the test reads the clock.
+    if (
+        stall_frac is not None
+        and solve_kwargs["time_limit_s"] is not None
+        and not _tuning().deterministic
+    ):
+        solve_kwargs["stall_time_s"] = float(stall_frac) * float(solve_kwargs["time_limit_s"])
     if initial_incumbent is not None:
         solve_kwargs["initial_incumbent"] = float(initial_incumbent)
     # #1656: price every McCormick-tight point at the posed problem's objective
