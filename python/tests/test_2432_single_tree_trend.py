@@ -150,13 +150,9 @@ def test_fo7_route_keeps_its_budget_and_stays_sound(monkeypatch):
         assert spent >= 40.0 * 0.8 - 2.0
     # Soundness first, and unconditionally: a bound, never past the optimum.
     assert res.bound is not None and res.bound <= 20.72982507 + 1e-6
-    if res.x is None:
-        # #2881: since #2797 kept exactly affine rows as original master rows (36 ->
-        # 47 rows), the CI Linux runners end fo7 with no incumbent in 40 s; macOS
-        # still finds one. Bisected on CI 2026-12-23. A quality bar, not soundness:
-        # the bound above is still checked. Remove this once #2881 is fixed.
-        pytest.xfail("#2881: fo7 finds no incumbent in 40 s on this platform since #2797")
-    assert res.objective is not None
+    # #2881: a point within the budget. The HiGHS primal phase finds none on Linux; the
+    # master-point phase that follows it does.
+    assert res.x is not None and res.objective is not None
     chk = from_nl(path)
     x = np.concatenate([np.asarray(res.x[v.name], dtype=float).ravel() for v in chk._variables])
     assert verify_point(chk, x).ok

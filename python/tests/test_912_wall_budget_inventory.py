@@ -1055,6 +1055,15 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "residual",
     ),
     (
+        # #2881: the same #2432 phase run as the #2470 HiGHS phase's fallback, for up to
+        # 40% of what is left after it. Recorded for the reason above: no work metric
+        # spans the rounds' MILPs and the fixed NLPs. Off under ``deterministic``, with
+        # the HiGHS phase it follows.
+        "solvers/oa.py",
+        "deadline=time.perf_counter() + share * float(time_limit),",
+        "residual",
+    ),
+    (
         # #2470: the LP/NLP-BB HiGHS primal phase (``DISCOPT_LP_NLP_BB_HIGHS_PRIMAL_PHASE``,
         # default ON since its section-5 panel) fires at the first check-in after 20% of
         # ``time_limit`` and runs the HiGHS lazy master for 20% of what is left. Recorded
@@ -1543,8 +1552,10 @@ def test_residual_count_is_visible():
     # the #2470 phase's trigger without the phase: it closes the lazy master's #2223
     # restarts where the phase would have. Off under ``deterministic``; see its KNOWN
     # entry.
-    assert len(residual) == 34, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 34). "
+    # 34 -> 35: the #2432 phase as the #2470 phase's fallback (#2881), a share of what
+    # is left after it. Off under ``deterministic``; see its KNOWN entry.
+    assert len(residual) == 35, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 35). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

@@ -370,6 +370,10 @@ The release procedure that produces these entries is documented in
   an external function that also called the function there, outside every variable's box. The
   grey-box pipeline notebook's `solver="mip-nlp"` cell raised `ZeroDivisionError`. The probe now
   runs with every external output left unset, so no user code runs.
+- **Convex layout models get a feasible point again (#2881).** On Linux `fo7` and similar big-M
+  models ran out of time with no point at all when the HiGHS search for a first point came back
+  empty, because nothing else then looked for one. The solver now also tries points of its own
+  linear master problem.
 - **The Rust MILP engine proves models infeasible that miss by a small real margin (#2868).** It
   answered `unknown` when row tolerances added up to more than the margin, for example a tree
   ensemble whose input is fixed at a split point.
