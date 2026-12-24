@@ -811,6 +811,29 @@ EXACT_MAX_TOTAL_WORK = 2 * EXACT_MAX_WORK
 _EPS = float(np.finfo(np.float64).eps)
 
 
+#: A row dual at or below this fraction of the largest one counts as rounding noise in
+#: :func:`denoised_dual` (the Rust driver's ``FARKAS_RAY_NOISE``, same construction).
+DUAL_NOISE_REL = 1e-9
+
+
+def denoised_dual(y: np.ndarray) -> Optional[np.ndarray]:
+    """``y`` with its noise-level entries (:data:`DUAL_NOISE_REL`) set to zero, or ``None``
+    when it has none.
+
+    The NS bound charges every wrong-signed reduced cost at the column's bound, so an
+    entry that should be zero costs ``|y_i a_ij| * |bound_j|``. Measured on ex14_1_7's
+    root LP (#2868): the exact dual has two entries of -1/2, the Rust simplex's has 17
+    more of at most 1.4e-10, and against column bounds of up to 1.8e9 those put the bound
+    5.4e-5 under the optimum. Sound for any threshold: every ``y`` gives a valid bound,
+    and the caller keeps the largest.
+    """
+    if y.size == 0:
+        return None
+    a = np.abs(y)
+    noise = (a > 0.0) & (a <= DUAL_NOISE_REL * a.max())
+    return np.where(noise, 0.0, y) if noise.any() else None
+
+
 def certify_lp_dual(
     y: np.ndarray,
     sf: StdForm,
@@ -825,8 +848,9 @@ def certify_lp_dual(
     ``y`` is a row dual in the HiGHS (minimize) convention for ``sf``; any ``y``
     gives a valid bound, so a wrong one only weakens it. The rungs run in order
     until one closes ``obj - bound <= CERT_ABS + CERT_REL * |obj|``: the declared
-    box, the FBBT box, a sign-safe rescaling of ``y`` (#1729), and the exact dual
-    correction. ``bound`` is the largest found (``None`` means ``-inf``);
+    box, the FBBT box, a sign-safe rescaling of ``y`` (#1729), ``y`` without its
+    noise-level entries (#2868), and the exact dual correction. ``bound`` is the
+    largest found (``None`` means ``-inf``);
     ``provenance`` names the rung that produced it (``""`` for the first);
     ``why`` is the exact correction's reason for giving up, if it ran and did.
 
@@ -856,6 +880,14 @@ def certify_lp_dual(
                 g = ns_bound(y_s, _sf_try)
                 if g is not None and (ns is None or g > ns):
                     ns, provenance = g, "ns-scaled-dual"
+        y_c = denoised_dual(y) if ns is None or obj - ns > thr else None
+        if y_c is not None:
+            # #2868: rounding noise in ``y`` that a large column bound multiplies.
+            for _sf_try in (sf, box):
+                for cand in (y_c, scaled_dual_for_open_columns(y_c, _sf_try)):
+                    g = None if cand is None else ns_bound(cand, _sf_try)
+                    if g is not None and (ns is None or g > ns):
+                        ns, provenance = g, "ns-denoised-dual"
         if exact and (ns is None or obj - ns > thr):
             g, reason = exact_ns_bound(y, box, deadline=deadline)
             if g is not None and (ns is None or g > ns):

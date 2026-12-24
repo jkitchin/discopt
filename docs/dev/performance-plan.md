@@ -29457,3 +29457,27 @@ trigger changed).
 
 **Tests.** 205 random models (knapsacks, and sacks under each symmetry method) solved with 1, 2 and
 4 threads: same optimum, valid bound, and the same tree on a second run with 4 threads.
+
+## 225. Two verdicts the Rust engine left undecided (#2868)
+
+**Infeasible by a small real margin.** `x == t` against a tree-ensemble split at `t` keeps a band of
+1e-5, so the model is infeasible. For `t` = 1, 2, 3 and 5 the Rust MILP engine answered `unknown`.
+The node LP is infeasible on its exact rows and at half the slack tolerance, but the full relaxation
+widens each row by `1e-6 (1 + |b|)` plus its slack's bound tolerance. Over four rows that covers the
+band. The relaxed optimum is integral and fails verification, so there was nothing to branch on.
+`DISCOPT_MILP_TOL_ROBUST_ABS` (default ON) now decides such a node at 1e-6 absolute on rows
+and continuous column bounds, HiGHS's tolerance, with a verified Farkas ray.
+
+The first version ran on every node whose relaxation was feasible. It fired on 15 nodes of MIPLIB
+23588 and took 1866 nodes instead of 1515 (10.4 to 10.9 s against 7.6 to 8.0 s, 2 interleaved runs).
+Limited to nodes with an integral relaxed optimum, it fires on none of MIPLIB-38 (20 s) or the 74
+in-repo MINLPLib models (8 s), and 23588 is identical with it on and off.
+
+**ex14_1_7's root LP.** The Rust simplex finds the optimum, but its dual has 17 entries of at most
+1.4e-10 that should be zero. Column bounds of up to 1.8e9 multiply them into a bound 5.4e-5 short.
+`certify_lp_dual` now also tries the dual with entries below 1e-9 of the largest set to zero. Every
+dual gives a valid bound and the largest is kept, so this can only tighten. The LP certifies at
+-1.6e-9 in 4 ms; before, the exact correction ran and failed in 390 ms.
+
+**Not done.** The verified free-column route keeps HiGHS first. Rust first has not been measured
+since this fix.

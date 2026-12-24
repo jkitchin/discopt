@@ -48,6 +48,8 @@ def _solve(sided: str | None) -> dict:
     env = {k: v for k, v in os.environ.items() if k != "DISCOPT_MILP_TOL_ROBUST_SIDED"}
     if sided is not None:
         env["DISCOPT_MILP_TOL_ROBUST_SIDED"] = sided
+        # #2868's proof decides this probe on its own; off, so the sided box is what is tested.
+        env["DISCOPT_MILP_TOL_ROBUST_ABS"] = "0"
     out = subprocess.run(
         [sys.executable, "-c", _PROBE, str(DATA)],
         capture_output=True,
@@ -70,6 +72,7 @@ def test_opt_out_reproduces_the_undecided_probe():
     """``=0`` restores the symmetric box: the pre-fix outcome, a ``node_limit`` stop that
     no budget caused. Pins that the fixture still exercises the defect, so the test above
     is not passing on a probe that stopped needing the sided box."""
+    assert _solve("1")["status"] == "infeasible"  # the control, under the same switches
     r = _solve("0")
     assert r["status"] == "node_limit", r
     assert r["stop_reason"] == "none", r

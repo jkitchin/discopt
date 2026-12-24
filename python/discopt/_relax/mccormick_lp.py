@@ -680,8 +680,9 @@ def _verified_lp_engines() -> tuple[Optional[str], ...]:
 
     # #2868 made ``auto`` Rust first on the pure LP / MILP seams; this route is not one
     # of them (it certifies node LPs the in-house certificates declined, #1869 (b)) and
-    # keeps HiGHS first: Rust first certified no bound on ex14_1_7's root LP (NS bound
-    # 5.4e-5 short) where HiGHS certifies 0.
+    # keeps HiGHS first. The reason was ex14_1_7's root LP, where the Rust dual's noise
+    # left the NS bound 5.4e-5 short; ``denoised_dual`` certifies it now, but Rust first
+    # on this route has not been measured since.
     if _lp_engine_falls_back("DISCOPT_LP_STD_ENGINE"):
         if highs_available() and not _USER_OPTIONS.get():
             return ("highs", "rust")

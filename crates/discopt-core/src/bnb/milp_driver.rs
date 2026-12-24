@@ -798,6 +798,37 @@ fn tol_robust_sided_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_MILP_TOL_ROBUST_ABS` (#2868; default ON, `=0` opts out, garbage refused): a
+/// node whose LP is infeasible over its exact rows but feasible over the full tolerance
+/// relaxation is still fathomed when a verified Farkas ray proves it empty with every
+/// row and every continuous column bound relaxed by
+/// [`crate::lp::simplex::primal::AUDIT_FEAS`] **absolute**, HiGHS's own feasibility
+/// tolerance.
+///
+/// **Why.** The full relaxation widens row `i` by `1e-6 (1 + |b_i|)` plus its slack's
+/// bound tolerance. Over a chain of rows that adds up to more than a gap the model meant
+/// (a tree-ensemble split at `t` keeps a band of `1e-5`), so a node could be neither
+/// proved empty nor shown to hold a point: the candidate LP was empty too. Such a node
+/// became a permanent `unresolved_floor` and the solve ended `node_limit` at once.
+/// Measured on `x == t` against a stump split at `t`: undecided for `t` = 1, 2, 3, 5,
+/// where HiGHS answers infeasible.
+///
+/// It runs only when the relaxed optimum is integral and fails verification, i.e. where
+/// branching has nothing left to do. Applied to every such relaxed node it also closed
+/// nodes that branching settles, and MIPLIB `23588` took 1866 nodes instead of 1515.
+///
+/// **Why it is sound.** The verified ray proves the exact node empty, with a margin: no
+/// point within `1e-6` absolute of every row and bound exists either. What it gives up is
+/// points that miss one by more than that and pass only through the relative part of the
+/// test; the exact problem has none of them.
+fn tol_robust_abs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DISCOPT_MILP_TOL_ROBUST_ABS") {
+        Err(_) => true,
+        Ok(v) => parse_switch("DISCOPT_MILP_TOL_ROBUST_ABS", &v),
+    })
+}
+
 /// The parse table behind [`tol_robust_sided_enabled`]; garbage is refused.
 fn parse_tol_robust_sided(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -15599,6 +15630,38 @@ fn relax_row_slacks(
     Some((rl, ru))
 }
 
+/// The node box with each row's own slack widened by `AUDIT_FEAS` of row activity, and
+/// each continuous structural column by `AUDIT_FEAS`, absolute
+/// ([`tol_robust_abs_enabled`]). Integer columns keep their bounds. `None` when some row has no singleton slack:
+/// that row would stay exact, and the proof would lose its margin there.
+fn relax_row_slacks_abs(ctx: &NodeCtx<'_>, l: &[f64], u: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let (mut rl, mut ru) = (l.to_vec(), u.to_vec());
+    for j in (0..ctx.ns).filter(|&j| !ctx.is_int[j]) {
+        if rl[j] > -INF {
+            rl[j] -= crate::lp::simplex::primal::AUDIT_FEAS;
+        }
+        if ru[j] < INF {
+            ru[j] += crate::lp::simplex::primal::AUDIT_FEAS;
+        }
+    }
+    let mut done = vec![false; ctx.m_w];
+    for j in ctx.ns..ctx.n_w {
+        let (rows, vals) = ctx.csc_rc.col(j);
+        if rows.len() != 1 || vals[0] == 0.0 || done[rows[0]] {
+            continue;
+        }
+        done[rows[0]] = true;
+        let d = crate::lp::simplex::primal::AUDIT_FEAS / vals[0].abs();
+        if rl[j] > -INF {
+            rl[j] -= d;
+        }
+        if ru[j] < INF {
+            ru[j] += d;
+        }
+    }
+    done.iter().all(|&d| d).then_some((rl, ru))
+}
+
 /// Evaluate a single B&B node: solve its LP relaxation (cold, or warm from the
 /// basis it inherited), then run the optional rounding heuristic, cover
 /// separation, and strong branching. Pure given `ctx` (the immutable working LP
@@ -16366,12 +16429,45 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
         if let Some((cl, cu)) = relax_row_slacks(ctx, &full_l, &full_u, false) {
             let mut alt = solve(&cl, &cu);
             let full_box = relax_row_slacks(ctx, &full_l, &full_u, true);
-            if alt.status == LpStatus::Infeasible {
+            let candidate_empty = alt.status == LpStatus::Infeasible;
+            if candidate_empty {
                 if let Some((rl, ru)) = &full_box {
                     alt = solve(rl, ru);
                 }
             }
-            if alt.status == LpStatus::Optimal && full_box.is_some() {
+            // #2868: empty at the candidate tolerance, not over the full relaxation. A
+            // relaxed optimum that is integral but fails verification leaves nothing to
+            // branch on and no point to take, so the node would stay undecided: decide
+            // it at the absolute tolerance. A fractional one is branched as before.
+            let stuck = || {
+                let mut x = alt.x.clone();
+                if let Some(s) = ctx.scaling {
+                    s.unscale_x(&mut x);
+                }
+                feasible_integral(ctx, &x[..ctx.ns])
+                    && !incumbent_verified(ctx, &full_l, &full_u, &x)
+            };
+            let abs = (candidate_empty
+                && alt.status == LpStatus::Optimal
+                && tol_robust_abs_enabled()
+                && stuck())
+            .then(|| relax_row_slacks_abs(ctx, &full_l, &full_u))
+            .flatten()
+            .and_then(|(al, au)| {
+                let s = solve(&al, &au);
+                let ok = s.status == LpStatus::Infeasible
+                    && farkas_box_infeasible(ctx, &s.dual, &al, &au);
+                crate::profile::incr(if ok {
+                    crate::profile::Ctr::TolRobustAbsProved
+                } else {
+                    crate::profile::Ctr::TolRobustAbsRefused
+                });
+                ok.then_some((s, (al, au)))
+            });
+            if let Some((s, b)) = abs {
+                sol = s;
+                farkas_box = Some(b);
+            } else if alt.status == LpStatus::Optimal && full_box.is_some() {
                 crate::profile::incr(crate::profile::Ctr::TolRobustRelaxedOptimal);
                 sol = alt;
                 bound_box = full_box;
