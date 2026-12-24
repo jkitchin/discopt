@@ -26225,27 +26225,58 @@ def solve_model(
             f"convex-nlp: single {nlp_solver} NLP solve (continuous model proved convex)"
         )
         _withheld: list = []
-        # #2893: at a kink of a norm the NLP can iterate to the end of its budget; hold
-        # back a (saturating) reserve for the tangent-plane solve below.
-        _has_norm = _model_contains_norm(model)
-        _tangent_reserve = (
-            _role2_saturate(_CONVEX_TANGENT_RESERVE * time_limit, _CONVEX_TANGENT_RESERVE)
-            if _has_norm
-            else 0.0
-        )
-        result = _solve_continuous(
-            model,
-            time_limit - _tangent_reserve,
-            ipopt_options,
-            t_start,
-            nlp_solver,
-            initial_point=initial_point,
-            warm_start=warm_start,
-            gap_tolerance=gap_tolerance,
-            certify_convex=True,
-            withheld_out=_withheld,
-            abs_gap_tol=abs_gap_tolerance,
-        )
+
+        def _single_nlp(limit: float) -> SolveResult:
+            # The certificate's exact repair stops on the role-1 deadline alone, so a
+            # slice has to reach it there (emfl100_3_3: NLP 0.7 s, repair 22 s).
+            _stop = _ROLE1_DEADLINE.get()
+            if limit < time_limit:
+                _stop = min(t_start + limit, math.inf if _stop is None else _stop)
+            _token = _ROLE1_DEADLINE.set(_stop)
+            try:
+                return _solve_continuous(
+                    model,
+                    limit,
+                    ipopt_options,
+                    t_start,
+                    nlp_solver,
+                    initial_point=initial_point,
+                    warm_start=warm_start,
+                    gap_tolerance=gap_tolerance,
+                    certify_convex=True,
+                    withheld_out=_withheld,
+                    abs_gap_tol=abs_gap_tolerance,
+                )
+            finally:
+                _ROLE1_DEADLINE.reset(_token)
+
+        if _model_contains_norm(model):
+            # #2893: at a kink of a norm the NLP can iterate to the end of its budget. It
+            # gets a slice, then the tangent planes do, and only a model neither closed
+            # goes back to the NLP with all the time left. Both slices saturate (#1153).
+            _nlp_slice = _role2_saturate(
+                _CONVEX_NORM_NLP_SLICE * time_limit, _CONVEX_NORM_NLP_SLICE
+            )
+            result = _single_nlp(_nlp_slice)
+            if result.status != "optimal":
+                _tangent_slice = _role2_saturate(
+                    _CONVEX_NORM_TANGENT_SLICE * time_limit, _CONVEX_NORM_TANGENT_SLICE
+                )
+                _so_far = time.perf_counter() - t_start
+                by_tangents = _convex_tangent_resolve(
+                    model,
+                    result,
+                    min(time_limit, _so_far + _tangent_slice),
+                    t_start,
+                    gap_tolerance,
+                    abs_gap_tolerance,
+                )
+                if by_tangents is not None:
+                    return by_tangents
+                if _so_far >= 0.9 * _nlp_slice:  # the slice, not the NLP, ended it
+                    result = _single_nlp(time_limit)
+        else:
+            result = _single_nlp(time_limit)
         result.convex_fast_path = True
         if result.status == "optimal":
             return result
@@ -26283,13 +26314,6 @@ def solve_model(
                     "the model is left unchanged (#1565)"
                 )
             return True
-
-        if _has_norm:
-            by_tangents = _convex_tangent_resolve(
-                model, result, time_limit, t_start, gap_tolerance, abs_gap_tolerance
-            )
-            if by_tangents is not None:
-                return by_tangents
 
         if _model_contains_nonsmooth_node(model):
             # (1) Non-smooth objective/constraints (abs/min/max): a smooth
@@ -37347,9 +37371,10 @@ def _convex_polish_resolve(
     return polished
 
 
-#: The part of ``time_limit`` the single NLP leaves to the tangent-plane solve on a
-#: convex model with a norm (#2893).
-_CONVEX_TANGENT_RESERVE = 0.25
+#: Parts of ``time_limit`` a convex model with a norm gives its first NLP and then the
+#: tangent-plane solve (#2893); what is left goes back to the NLP if neither closed it.
+_CONVEX_NORM_NLP_SLICE = 0.25
+_CONVEX_NORM_TANGENT_SLICE = 0.5
 
 
 def _convex_tangent_resolve(

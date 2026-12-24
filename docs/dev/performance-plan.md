@@ -29519,3 +29519,72 @@ are the same code elsewhere. Those 7, 30 s, OFF/ON interleaved, default threads,
 **Cost.** Where the fallback also finds nothing, the tree loses its time: the bound is 1 to 2% lower
 here, and up to 5% on `o9_ar4_1` at one MILP thread, where `o8_ar4_1` also lost the late point the tree
 finds with the time. Neither arm certifies any of the 7.
+
+## 227. Four causes of an open bound on instances SCIP proves (#2893, 2026-12-24)
+
+Entry experiments of the issue's W2 to W5 on x86-64 (4 cores), MINLPLib unless stated. W1 waits for the
+sublevel box of #2891. Built: W3, W4, W5. Not built: W2, which met its kill criterion.
+
+**W2, moment (PSD) cuts in the native kernel: FALSIFIED as a general separator.** The
+`_relax/psd_cuts.py` separator was run to convergence (at most 5 s) on the root McCormick LP after FBBT, for a
+seeded random sample of 240 of the 972 nonconvex models with at most 1,500 variables, plus 22 others (the
+`powerflow*r` family and the first instances of the list). 63 had a lifted clique and an LP bound short of
+the reference. **Median root gap closed 0.0%** (kill: under 10%); 6 of the 54 in the sample reached
+10%. 18 runs gave no result (14 of them timeouts). No bound passed a reference. Of the three candidates in the issue,
+`ex1233` and `forest` lift no clique, so these cuts cannot act there, and `ghg_1veh` closes 0.0%.
+The gain is in one family, rectangular power flow, which is an item of #2896:
+
+| model | LP | with cuts | reference | closed |
+|---|---|---|---|---|
+| powerflow0009r | 1,577.6 | 4,353.2 | 5,296.7 | 75% |
+| powerflow0014r | 0.0 | 7,445.4 | 8,082.6 | 92% |
+| powerflow0030r | 0.0 | 239.6 | 576.9 | 42% |
+| powerflow0039r | 24,167 | 38,849 | 41,869 | 83% |
+
+The kernel's own root on `powerflow0009r` is 2,526, so the cuts would close 66% of what it leaves. The
+others that gained are `nvs13/17/23` (certified already) and `pointpack04/10/14` (23 to 44%).
+
+**W3, root tangent rounds that stop on progress.** The univariate tangents (section 170) stopped after 30 root
+rounds. `gilbert`'s root bound by cap: 417.4 (30), 465.3 (60), 480.2 (100), 482.02 (187 rounds, its
+optimum). The kill criterion was "gilbert is the only one": of 490 models with a univariate atom (24 have no `.nl` file), 3
+more pass 30 rounds (`chain200` 71, `chain400` 142, `eq6_1` 166), and so does a generated separable
+objective on a sphere with 200 or 300 columns. Rounds past 30 now run while the last 10 raised
+the LP objective by 1e-5 of its size (`uni_tail_pays`), with a cap of 300. Up to round 30 nothing changes, so the
+other models take the same path.
+
+Panel, cap 30 against the new rule, 30 s, 2 jobs, interleaved, 2 reps, on the 4 models past 30 rounds and 4 that the
+tangents had moved before (`chakra`, `hhfair`, `cvxnonsep_nsig40r`, `gsg_0001`): `gilbert` certified at node 1 in
+10 s in both reps (`time_limit` at 463.8 with cap 30), no certificate lost, no bound past a reference. The other
+three past 30 rounds stay far from closed in both arms: at 30 s the bound is better on `chain400` (-5,619 -> -5,318) and
+worse on `chain200` (-1,256/-1,261 -> -1,367/-1,397) and `eq6_1` (0.48/0.29 -> 0.21/0.13 of 670.7), where the
+longer root is paid for in nodes.
+
+**W4, the convexity charge measured against the tolerance in force.** The #1682 charge had to be at most 0.1 of the
+absolute tolerance; a solve may also stop on the relative one, so the limit is now 0.1 of the looser. The size of
+the optimum comes from the early point or the objective's unconstrained minimum. It only decides whether to try: the
+charge still comes off the published bound, and the pair is judged again. Two more things were needed on
+`watercontamination0202r`: its quadratic columns are declared free, so the box is now also implied from the linear
+rows; and the per-row convexity scan ran out of time after the objective was proved, although every row is
+affine. Scan: 169 linearly constrained QPLIB models have 33 objectives that are PSD but for rounding, at least 11 of
+them between the two limits (kill: under 3). Those 11 all take the MILP route, so nothing changes for them: on 19 QPLIB
+models, old and new at 30 s, neither arm certified any and no bound passed a reference. The gain is the next two.
+`watercontamination0202r`: `time_limit` with bound -1,285 -> certified in 31 nodes and 11 to 15 s, charge 2.9e-5,
+bound 97.904408 <= 97.904455. `watercontamination0303r` stays open. A generated least-squares model with a
+rank-deficient `K'K` and free states: 30 s without a certificate -> 0.23 s.
+
+**W5, a bound when the single convex NLP stops at a kink.** At a minimizer of a sum of norms the gradient does not exist and
+the NLP iterates to its limit with no bound. The tangent-plane fallback refused models over 300 columns or
+with a free column; `emfl050_3_3` has both. It is now sparse, solves the dual LP (one
+column per tangent), and repairs a combined tangent's rounding toward open sides, so every bound it returns is still
+proved by weak duality over the box. It runs after a first NLP slice of a quarter of the time limit, for up to half of it (both
+saturating, #1153); only a model it does not close goes back to the NLP. The slice also bounds the certificate's exact
+free-column repair, which only the solve's own deadline stopped: on `emfl100_3_3` the NLP converged in 0.7 s and the repair
+then ran for 22 s. A first version that gave the NLP three quarters certified the same four, in 23 to 33 s.
+discopt proves 9 of the 501 continuous nonlinear models convex, 4 of them with a norm (`emfl*`): 2 of those 4 certified
+at 30 s -> 4 of 4, in 8 to 18 s (before: 21 and 28 s for the two). Of the other five, `arki0019`, `arki0020`, `chance` and `chem` stay certified.
+The bound on `emfl050_5_5`, 18.91363, is above MINLPLib's best value 18.91165. That value belongs to a point that meets
+the squared cones only to a tolerance: Clarabel's optimum of the cone program is 18.913632957. The same holds for the
+other three.
+
+**Not addressed.** Clusters B and C of the issue (`m7_*`, `flay05m`, `clay0205*`, `squfl*`; `gsg_0001`, `waterund*`, ...)
+have no isolated cause yet, and `hvb11` and `portfol_robust100_09` were not studied.

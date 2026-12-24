@@ -51,7 +51,10 @@ def _nonconvex_objective_model(n_rows: int = 4) -> dm.Model:
 
 
 def _rows_model(first_row_bilinear: bool) -> dm.Model:
-    """Convex objective; row 0 bilinear (unproven) or linear (proven), then linear rows."""
+    """Convex objective; row 0 bilinear (unproven) or linear (proven), then convex rows.
+
+    The later rows are curved, so their verdict needs the walk: with only affine rows
+    the model is a QP, settled once its objective is (#2893, below)."""
     m = dm.Model("rows")
     x = m.continuous("x", shape=(4,), lb=0, ub=1)
     m.minimize(dm.sum([x[i] * x[i] for i in range(4)]))
@@ -59,8 +62,8 @@ def _rows_model(first_row_bilinear: bool) -> dm.Model:
         m.subject_to(x[0] * x[1] <= 0.5, name="bilinear")
     else:
         m.subject_to(x[0] + x[1] <= 1.5, name="linear0")
-    m.subject_to(x[1] + x[2] <= 1.5, name="c1")
-    m.subject_to(x[2] + x[3] <= 1.5, name="c2")
+    m.subject_to(dm.exp(x[1]) + x[2] <= 3.0, name="c1")
+    m.subject_to(dm.exp(x[2]) + x[3] <= 3.0, name="c2")
     return m
 
 
@@ -78,6 +81,20 @@ class TestClassifierSettlesOnDeadline:
         m = _rows_model(first_row_bilinear=False)
         with pytest.raises(ConvexityBudgetExceeded):
             classify_model(m, use_certificate=True, deadline=time.perf_counter() + _PAST)
+
+    def test_a_proven_objective_settles_a_model_with_affine_rows(self):
+        """#2893 (watercontamination0202r): every row of a QP is affine, so a deadline
+        met while walking them must not throw the proved objective away."""
+        m = dm.Model("qp")
+        x = m.continuous("x", shape=(4,), lb=0, ub=1)
+        m.minimize(dm.sum([x[i] * x[i] for i in range(4)]))
+        for i in range(3):
+            m.subject_to(x[i] + x[i + 1] <= 1.5)
+        is_convex, mask = classify_model(
+            m, use_certificate=True, deadline=time.perf_counter() + _PAST
+        )
+        assert is_convex is True
+        assert mask == [True] * 3
 
     def test_parts_report_does_not_settle_by_default(self):
         """``Model.convexity()`` reads per-row verdicts; it must not name rows it

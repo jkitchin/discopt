@@ -207,6 +207,33 @@ def test_optimum_at_a_kink_with_open_columns_is_certified_by_tangents(monkeypatc
     assert r.bound <= optimum + 1e-9
 
 
+def test_a_norm_model_gives_the_nlp_a_slice_that_its_certificate_obeys(monkeypatch):
+    """``emfl100_3_3``: the NLP took 0.7 s and its certificate's exact repair 22 s, because
+    only the solve's own deadline stopped it. The slice must reach that deadline, and a
+    model the tangents do not close goes back to the NLP with all the time left."""
+    from discopt import solver as sv
+
+    m = _median_model([(1.0, 2.0), (4.0, 6.0), (-2.0, 2.0)], [10.0, 1.0, 1.0])
+    real, seen = sv._solve_continuous, []
+
+    def sliced(model, limit, options, t_start, *args, **kwargs):
+        seen.append((limit, sv._role1_deadline() - t_start))
+        out = real(model, limit, options, t_start, *args, **kwargs)
+        if len(seen) == 1:
+            out.status, out.bound, out.gap_certified, out.gap = "time_limit", None, False, None
+        return out
+
+    monkeypatch.setattr(sv, "_solve_continuous", sliced)
+    monkeypatch.setattr(sv, "_convex_tangent_resolve", lambda *a, **k: None)
+    monkeypatch.setattr(sv, "_CONVEX_NORM_NLP_SLICE", 1e-4)  # spent before the NLP returns
+    m.solve(time_limit=30)
+    assert len(seen) >= 2
+    assert seen[1][0] > 25.0
+    assert seen[0][0] == pytest.approx(1e-4 * seen[1][0])
+    assert seen[0][1] <= seen[0][0] + 1e-9
+    assert seen[1][1] > 25.0
+
+
 class _Ball:
     """``min -x - y`` over ``||(x, y)|| <= 1`` padded with free linear columns."""
 
