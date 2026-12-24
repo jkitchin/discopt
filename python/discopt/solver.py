@@ -5045,6 +5045,9 @@ KERNEL_SUBLEVEL_BOX_STATS: "collections.Counter[str]" = collections.Counter()
 #: #2610: the share of the remaining budget the box computation may spend. Measured on
 #: the open-box MINLPLib class it takes well under 1 s when it succeeds.
 _KERNEL_SUBLEVEL_BOX_FRAC = 0.1
+#: #2610: and at most this many seconds, what the share comes to at the 30 s limit the
+#: route was measured at. A share alone is minutes at the default 3600 s.
+_KERNEL_SUBLEVEL_BOX_MAX_S = 3.0
 
 
 #: #2610: the kernel run on the finite box ends when its bound is still the root's after
@@ -5091,10 +5094,14 @@ def _open_box_held_value(model, lb, ub, n_vars, source) -> Optional[float]:
 
 def _open_box_search_is_late(outer_deadline, time_limit) -> bool:
     """Whether too little of the budget is left to start the seed search (#2610).
-    Never under ``deterministic``: a clock must not choose the route there."""
+
+    Always under ``deterministic``: only a clock bounds the search, and none does there
+    (70 s on heatexch_gen2, which then declines). The route then runs only from a point
+    the solve already holds, so no clock chooses it."""
+    if _tuning().deterministic:
+        return True
     return (
-        not _tuning().deterministic
-        and outer_deadline is not None
+        outer_deadline is not None
         and math.isfinite(float(time_limit))
         and outer_deadline - time.perf_counter()
         < _KERNEL_SUBLEVEL_SEARCH_MIN_LEFT * float(time_limit)
@@ -5202,8 +5209,8 @@ def _try_native_kernel_sublevel(
     deadline = outer_deadline
     if outer_deadline is not None:
         now = time.perf_counter()
-        grant = _role2_saturate(
-            _KERNEL_SUBLEVEL_BOX_FRAC * max(0.0, outer_deadline - now), _KERNEL_SUBLEVEL_BOX_FRAC
+        grant = min(
+            _KERNEL_SUBLEVEL_BOX_FRAC * max(0.0, outer_deadline - now), _KERNEL_SUBLEVEL_BOX_MAX_S
         )
         deadline = _role2_deadline(now + grant)
     try:

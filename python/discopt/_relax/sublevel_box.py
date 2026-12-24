@@ -39,6 +39,9 @@ _TAIL_STEPS = tuple(2.0**k for k in range(0, 41))
 #: Tail positions tried by the slab rule (one relaxation LP each). 1e3 is
 #: ``clamp_slabs.CLAMP_HALF_WIDTH``, the width the #2422 measurement settled on.
 _SLAB_STEPS = (1e3, 1e5)
+#: Slab LPs one model may cost. Of the open-box MINLPLib models, those whose box the
+#: slab rule closed took at most 3; those it could not close took up to 48.
+_MAX_SLAB_LPS = 12
 
 
 class SublevelSetEmpty(Exception):
@@ -134,6 +137,7 @@ def _close_open_sides(
     if empty:
         raise SublevelSetEmpty
     refused: set[tuple[int, str]] = set()
+    lps = 0
     while True:
         sides = [s for s in open_sides(lb, ub) if s not in refused]
         if not sides or len(sides) > MAX_OPEN_SIDES:
@@ -141,7 +145,9 @@ def _close_open_sides(
         for col, side in sides:
             clamp = None
             for step in _SLAB_STEPS:
-                if deadline is not None and time.perf_counter() >= deadline:
+                if lps >= _MAX_SLAB_LPS or (
+                    deadline is not None and time.perf_counter() >= deadline
+                ):
                     return lb, ub
                 c, t_lo, t_hi = _tail(float(lb[col]), float(ub[col]), side, step)
                 s_lb, s_ub = lb.copy(), ub.copy()
@@ -150,6 +156,7 @@ def _close_open_sides(
                 if not gone:
                     left = None if deadline is None else max(0.0, deadline - time.perf_counter())
                     floor = relaxation_floor(model, s_lb, s_ub, time_limit=left)
+                    lps += 1
                     if stats is not None:
                         stats["slab_lp"] += 1
                     gone = floor is not None and floor > cutoff

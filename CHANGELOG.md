@@ -18,6 +18,12 @@ The release procedure that produces these entries is documented in
   30 s it proves 24 optimal instead of 19, with none lost. A model the kernel cannot finish gives up
   part of its time (`tricp`: 10 s before, 16 to 28 s now). `DISCOPT_KERNEL_SUBLEVEL_BOX=0` turns
   it off.
+- **A PR that changes only `python/discopt` is now tested in the browser (#2889).** The new
+  `Browser Python` workflow puts the PR's Python into the committed browser wheel and solves
+  the page's seven examples under real Pyodide. A failure caused by the wheel's older compiled
+  extension is reported as `STALE EXTENSION`, and fails only a PR that changes the Rust or the
+  wheel. v0.18.0 was held up by a change that broke five
+  examples on wasm32 and had passed every check.
 
 ## [0.18.0] - 2026-12-24
 

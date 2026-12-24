@@ -359,16 +359,31 @@ def test_a_late_seed_search_is_not_started(monkeypatch):
     assert S.KERNEL_SUBLEVEL_BOX_STATS["search_late"] == 1
 
 
-@pytest.mark.parametrize("deterministic", [False, True])
-def test_the_clock_does_not_choose_the_route_under_deterministic(deterministic):
+@pytest.mark.parametrize("left", [1.0, 29.0])
+def test_no_seed_search_under_deterministic(left):
+    """Only a clock bounds the search; the time left must not decide the route."""
     from discopt.solver_tuning import SolverTuning, reset_current, set_current
 
-    token = set_current(SolverTuning(deterministic=deterministic))
+    token = set_current(SolverTuning(deterministic=True))
     try:
-        late = S._open_box_search_is_late(time.perf_counter() + 1.0, 30.0)
+        assert S._open_box_search_is_late(time.perf_counter() + left, 30.0)
     finally:
         reset_current(token)
-    assert late is not deterministic
+    assert S._open_box_search_is_late(time.perf_counter() + left, 30.0) is (left == 1.0)
+
+
+def test_the_slab_rule_stops_at_its_lp_cap(monkeypatch):
+    """Ten sides no LP can close: the pass gives up instead of pricing all 40 slabs."""
+    import discopt._relax.sublevel_box as B
+
+    calls: list = []
+    monkeypatch.setattr(B, "relaxation_floor", lambda *a, **k: calls.append(1))
+    m = dm.Model("rays")
+    x = _free(m, *[f"x{i}" for i in range(10)])
+    m.minimize(sum(x[i] * x[i + 1] for i in range(9)))
+    lb, ub = sublevel_box(m, np.full(10, -INF), np.full(10, INF), 1.0)
+    assert len(calls) == B._MAX_SLAB_LPS
+    assert not np.isfinite(lb).all()
 
 
 def test_searched_point_is_handed_on_when_the_box_stays_open(monkeypatch):
