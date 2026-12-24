@@ -2589,7 +2589,7 @@ def _native_hook_near_enabled() -> bool:
     solutions; ours failed the kernel's 1e-6 term test and were dropped.
 
     Primal only: every point is verified on the lift and on the source, and no bound
-    rests on it. ``performance-plan.md`` §228.
+    rests on it. ``performance-plan.md`` §231.
     """
     return _env_flag("DISCOPT_NATIVE_HOOK_NEAR", default=True)
 

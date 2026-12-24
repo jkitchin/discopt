@@ -30241,7 +30241,7 @@ With `DISCOPT_CONVEX_KERNEL=0`, 10b ends at 24.82 with bound 0.40 instead of 50.
 (optimum 18.72). They are the only two of the 34 where the convex attempt takes the solve. What is left is the
 #1422 allocation question, on two instances; no rule is proposed.
 *Retracted 2026-12-24:* the question was not allocation but the convex kernel's node loop, which did 75 nodes in 60 s. Fixed in
-§229; both certify.
+§233; both certify.
 
 **W4, experiment: what closes SCIP's root.** Status and nodes at 60 s:
 
@@ -30336,7 +30336,7 @@ matters on carton7 (over 38x), sfacloc2_3_90 (2.6x) and waste's bound, but not o
 its linear rows, products and cutoff to a fixpoint at every node (`spatial_propagate.rs`), so the open question for
 carton7 is what SCIP deduces there that the kernel does not, not whether to add propagation.
 
-## 229. The convex kernel rebuilt every node from nothing (#2894, 2026-12-24)
+## 233. The convex kernel rebuilt every node from nothing (#2894, 2026-12-24)
 
 **Finding.** On `p_ball_10b_5p_2d_h` (180 columns) the convex kernel (`bnb/convex_kernel.rs`) did 75 nodes in 60 s and found no
 point. SCIP does 170 nodes a second there and solves it in 29.5 s. Each node threw away its parent's tangents and rebuilt them one LP
@@ -30357,7 +30357,7 @@ results both ways within the spread, so the root is unchanged.
 *Why this is not #807 again.* That design kept one LP with every tangent and rolled the cuts back after each node; #2211 retired it for its
 wall. Here a node keeps only the rows that bind, cuts included, and has no pool to carry.
 
-*Panel.* Every model of 538 (the 460 screened in §228 and the in-repo corpus) whose tree the kernel runs: 20. Full solves, 30 s, against the
+*Panel.* Every model of 538 (the 460 screened in §232 and the in-repo corpus) whose tree the kernel runs: 20. Full solves, 30 s, against the
 previous commit: certified **17 vs 14**, none lost, every point verified, no bound past its MINLPLib reference.
 
 | instance | before | after | SCIP |

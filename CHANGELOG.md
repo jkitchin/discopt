@@ -75,8 +75,6 @@ The release procedure that produces these entries is documented in
   handle now logs an INFO message unless the variable was set explicitly.
 - **Docs, docstrings and the root-presolve log line no longer name HiGHS as the default LP/MILP
   engine (#2900).**
-### Fixed
-
 - **The native spatial kernel keeps the starting point the heuristics found when a rewrite
   replaces the model (#2894).** The point was matched by model identity, so the factorable
   reformulation and the multilinear split dropped it. `st_e32` now certifies in 34 to 45 s,
