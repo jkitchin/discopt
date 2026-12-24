@@ -13,7 +13,7 @@ use discopt_core::bnb::milp_driver::{
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
 use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
-use discopt_core::bnb::spatial_solve::{Monitor, Solution, SolveOptions, SolveStatus};
+use discopt_core::bnb::spatial_solve::{Monitor, Solution, SolveMethod, SolveOptions, SolveStatus};
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use discopt_core::lp::simplex::{SimplexOptions, SparseCols};
 use discopt_core::presolve::extract_linear_rows;
@@ -241,6 +241,7 @@ impl Milp {
         deadline: Option<Instant>,
     ) -> Result<Solution, BuildRefusal> {
         let mut answer = Solution {
+            method: SolveMethod::Linear,
             status: SolveStatus::Unresolved,
             x: None,
             objective: None,

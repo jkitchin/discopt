@@ -209,9 +209,34 @@ impl SolveStatus {
     }
 }
 
+/// Which algorithm gave an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolveMethod {
+    /// The MILP engine, for a linear model (the `discopt-solver` crate).
+    Linear,
+    /// Spatial branch and bound, for any model.
+    Spatial,
+    /// A MILP with tangent cuts, for a model proven convex
+    /// ([`crate::bnb::convex_solve`]).
+    Convex,
+}
+
+impl SolveMethod {
+    /// A stable identifier for reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            SolveMethod::Linear => "linear",
+            SolveMethod::Spatial => "spatial",
+            SolveMethod::Convex => "convex",
+        }
+    }
+}
+
 /// The answer of [`solve_spatial`], in the model's own objective.
 #[derive(Clone, Debug)]
 pub struct Solution {
+    /// The algorithm that ended the solve.
+    pub method: SolveMethod,
     /// How the solve ended.
     pub status: SolveStatus,
     /// The best point found, integers rounded; it passed [`PointCheck`].
@@ -231,17 +256,23 @@ pub struct Solution {
 }
 
 /// Judges every point on the model itself and keeps the best one.
-struct Points<'a> {
-    check: PointCheck<'a>,
-    best: Option<CheckedPoint>,
+pub(super) struct Points<'a> {
+    pub(super) check: PointCheck<'a>,
+    pub(super) best: Option<CheckedPoint>,
     /// `internal = sign * objective - offset`, the kernel's minimise units.
-    sign: f64,
-    offset: f64,
+    pub(super) sign: f64,
+    pub(super) offset: f64,
 }
 
 impl Points<'_> {
+    /// The internal value of the best point.
+    pub(super) fn value(&self) -> Option<f64> {
+        let best = self.best.as_ref()?;
+        Some(self.sign * best.objective - self.offset)
+    }
+
     /// The internal value of `x` if the model accepts it.
-    fn offer(&mut self, x: &[f64]) -> Option<f64> {
+    pub(super) fn offer(&mut self, x: &[f64]) -> Option<f64> {
         let p = self.check.check(x).ok()?;
         let value = self.sign * p.objective - self.offset;
         let best = self.best.as_ref().map(|b| self.sign * b.objective);
@@ -253,7 +284,7 @@ impl Points<'_> {
 }
 
 /// Decides when the [`LocalSolver`] runs and from where.
-struct LocalSearch<'a> {
+pub(super) struct LocalSearch<'a> {
     model: &'a ModelRepr,
     solver: &'a mut dyn LocalSolver,
     lo: Vec<f64>,
@@ -264,26 +295,52 @@ struct LocalSearch<'a> {
     /// Time in all calls, and in the calls since the last one that improved.
     spent: Duration,
     fruitless: Duration,
-    calls: usize,
-    improvements: usize,
+    pub(super) calls: usize,
+    pub(super) improvements: usize,
+    /// The point [`Self::first_point`] found with the integers free.
+    pub(super) relaxed: Option<Vec<f64>>,
 }
 
-impl LocalSearch<'_> {
-    /// A point inside the box, in its middle where it has one.
-    fn middle(&self) -> Vec<f64> {
-        (self.lo.iter().zip(&self.hi))
-            .map(|(&l, &u)| match (l.is_finite(), u.is_finite()) {
-                (true, true) => 0.5 * l + 0.5 * u,
-                (true, false) => l + 1.0,
-                (false, true) => u - 1.0,
-                (false, false) => 0.0,
-            })
-            .collect()
+impl<'a> LocalSearch<'a> {
+    pub(super) fn new(
+        model: &'a ModelRepr,
+        solver: &'a mut dyn LocalSolver,
+        (lo, hi): (Vec<f64>, Vec<f64>),
+        deadline: Option<Instant>,
+    ) -> Self {
+        let integer = |v: &crate::expr::VarInfo| v.var_type != VarType::Continuous;
+        LocalSearch {
+            model,
+            solver,
+            lo,
+            hi,
+            integer: (model.variables.iter())
+                .flat_map(|v| std::iter::repeat_n(integer(v), v.size))
+                .collect(),
+            deadline,
+            started: Instant::now(),
+            spent: Duration::ZERO,
+            fruitless: Duration::ZERO,
+            calls: 0,
+            improvements: 0,
+            relaxed: None,
+        }
+    }
+
+    /// Before the search: from the caller's `start`, if the model did not accept it as
+    /// it is, and from the middle of the box. Returns the better internal value.
+    pub(super) fn open(&mut self, start: Option<&[f64]>, points: &mut Points) -> Option<f64> {
+        let given = start.and_then(|s| self.complete_start(s, points));
+        let first = self.first_point(points);
+        match (given, first) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Before the search: solve with the integers free, then from that point.
     fn first_point(&mut self, points: &mut Points) -> Option<f64> {
-        let x0 = self.middle();
+        let x0 = box_centre(&self.lo, &self.hi);
         if !self.integer.contains(&true) {
             return self.improve_near(&x0, None, points).map(|(v, _)| v);
         }
@@ -293,14 +350,16 @@ impl LocalSearch<'_> {
             .solve(&x0, &self.lo, &self.hi, self.call_time(now)?);
         self.calls += 1;
         self.charge(now, false);
-        self.improve_near(&x?, None, points).map(|(v, _)| v)
+        self.relaxed = x.filter(|x| x.iter().all(|v| v.is_finite()));
+        let x = self.relaxed.clone()?;
+        self.improve_near(&x, None, points).map(|(v, _)| v)
     }
 
     /// Before the search: complete the caller's `start`, NaN where it says nothing.
     /// Its integers are fixed; missing ones come from a solve that leaves them free.
     fn complete_start(&mut self, start: &[f64], points: &mut Points) -> Option<f64> {
         let (mut lo, mut hi) = (self.lo.clone(), self.hi.clone());
-        let mut x = self.middle();
+        let mut x = box_centre(&self.lo, &self.hi);
         for j in (0..x.len()).filter(|&j| start[j].is_finite()) {
             let v = if self.integer[j] {
                 start[j].round()
@@ -503,9 +562,24 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
     }
 }
 
+/// The middle of a box, 1 inside the finite end of a side that is open.
+pub(super) fn box_centre(lo: &[f64], hi: &[f64]) -> Vec<f64> {
+    (lo.iter().zip(hi))
+        .map(|(&l, &u)| match (l.is_finite(), u.is_finite()) {
+            (true, true) => 0.5 * l + 0.5 * u,
+            (true, false) => l + 1.0,
+            (false, true) => u - 1.0,
+            (false, false) => 0.0,
+        })
+        .collect()
+}
+
 /// The declared box tightened by FBBT, or `None` when it proves the model
 /// infeasible.
-fn root_box(model: &ModelRepr, deadline: Option<Instant>) -> Option<(Vec<f64>, Vec<f64>)> {
+pub(super) fn root_box(
+    model: &ModelRepr,
+    deadline: Option<Instant>,
+) -> Option<(Vec<f64>, Vec<f64>)> {
     let tight = fbbt_until(model, FBBT_SWEEPS, FBBT_TOL, deadline);
     let (mut lo, mut hi) = (vec![0.0; model.n_vars], vec![0.0; model.n_vars]);
     for (v, t) in model.variables.iter().zip(&tight) {
@@ -549,6 +623,7 @@ pub fn solve_spatial_with(
     let Some((lo, hi)) = root_box(model, deadline) else {
         // A point that passes inside its tolerances leaves "infeasible" unproved.
         return Ok(Solution {
+            method: SolveMethod::Spatial,
             status: match given {
                 Some(_) => SolveStatus::Unresolved,
                 None => SolveStatus::Infeasible,
@@ -602,34 +677,11 @@ pub fn solve_spatial_with(
             IncumbentPrice::Reject
         }
     };
-    let integer = |v: &crate::expr::VarInfo| v.var_type != VarType::Continuous;
-    let mut search = local.map(|solver| LocalSearch {
-        model,
-        solver,
-        lo,
-        hi,
-        integer: model
-            .variables
-            .iter()
-            .flat_map(|v| std::iter::repeat_n(integer(v), v.size))
-            .collect(),
-        deadline,
-        started: Instant::now(),
-        spent: Duration::ZERO,
-        fruitless: Duration::ZERO,
-        calls: 0,
-        improvements: 0,
-    });
+    let mut search = local.map(|solver| LocalSearch::new(model, solver, (lo, hi), deadline));
     if let Some(s) = search.as_mut() {
-        let points = &mut points.borrow_mut();
-        let mut offer = |v: Option<f64>| {
-            let held = config.initial_incumbent;
-            config.initial_incumbent = v.map_or(held, |v| Some(held.map_or(v, |h| h.min(v))));
-        };
-        if let Some(start) = start.filter(|_| !accepted) {
-            offer(s.complete_start(start, points));
-        }
-        offer(s.first_point(points));
+        let found = s.open(start.filter(|_| !accepted), &mut points.borrow_mut());
+        let held = config.initial_incumbent;
+        config.initial_incumbent = found.map_or(held, |v| Some(held.map_or(v, |h| h.min(v))));
     }
     let mut hook = search.as_mut().map(|s| {
         |x: &[f64], incumbent: Option<f64>| s.improve_near(x, incumbent, &mut points.borrow_mut())
@@ -674,6 +726,7 @@ pub fn solve_spatial_with(
         sign * objective.map_or(b, |o| b.min(sign * o))
     });
     Ok(Solution {
+        method: SolveMethod::Spatial,
         status,
         x: best.map(|p| p.x),
         objective,
@@ -918,19 +971,9 @@ mod tests {
             sign: 1.0,
             offset: 0.0,
         };
-        let mut search = LocalSearch {
-            model: &m,
-            solver: &mut slow,
-            lo: vec![0.0; m.n_vars],
-            hi: vec![1.0; m.n_vars],
-            integer: vec![true; m.n_vars],
-            deadline: None,
-            started: Instant::now(),
-            spent: Duration::ZERO,
-            fruitless: LOCAL_FREE / 2,
-            calls: 0,
-            improvements: 0,
-        };
+        let unit = (vec![0.0; m.n_vars], vec![1.0; m.n_vars]);
+        let mut search = LocalSearch::new(&m, &mut slow, unit, None);
+        search.fruitless = LOCAL_FREE / 2;
         let x = vec![0.5; m.n_vars];
         assert!(search.improve_near(&x, None, &mut points).is_none());
         assert_eq!(search.calls, 1);

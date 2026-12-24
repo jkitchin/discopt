@@ -85,3 +85,22 @@ fn bad_input_is_an_error() {
     assert_eq!(run(&[path, "--no-such-flag"]).status.code(), Some(2));
     assert_eq!(run(&["/no/such/file.nl"]).status.code(), Some(1));
 }
+
+/// Each model goes to the method made for it.
+#[test]
+fn a_convex_model_is_solved_by_tangent_cuts() {
+    for (name, method, optimum) in [
+        ("syn05hfsg", "convex", 837.7324009),
+        ("flay03m", "convex", 48.98979486),
+        ("nvs13", "spatial", -585.2),
+    ] {
+        let path = corpus(&format!("{name}.nl"));
+        let out = run(&[path.to_str().unwrap(), "--time-limit", "60"]);
+        assert_eq!(field(&out, "status").as_deref(), Some("optimal"), "{name}");
+        assert_eq!(field(&out, "method").as_deref(), Some(method), "{name}");
+        for k in ["objective", "bound"] {
+            let v = field(&out, k).unwrap().parse::<f64>().unwrap();
+            assert!((v - optimum).abs() <= 1.1e-4 * optimum.abs(), "{name} {k}");
+        }
+    }
+}

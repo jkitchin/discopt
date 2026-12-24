@@ -31373,3 +31373,72 @@ OA route (#1059), which has no Rust driver. Python has a point for 51 models whe
 none. `pedigree_sim400` and `pedigree_ex1058` overrun the 5 s limit (12.5 and 8.6 s): one backward FBBT pass
 over their single large row takes that long and does not look at the clock (`backward_propagate_with`, three of three stack
 samples, and still 8.6 s with a limit of 0.1 s). `Model.solve()` shares that code, so it is left for its own change.
+
+## 234. #2610: the convex method in Rust, tangent cuts on a MILP (2026-12-24)
+
+**Goal.** Section 233 left 45 models only `Model.solve()` proves, 33 of them `syn*` and `rsyn*`: convex models it sends to
+the LP/NLP route.
+
+**What was built.** `bnb/convex_model.rs` proves convexity on the builder's canonical DAG with composition rules and the interval of
+every node: signed sums, powers, products of powers, quadratic over linear, logs and roots of sums, perspectives `s f(x/s)`
+(the hull rows), and quadratic forms through a shifted Cholesky factorisation. Each nonlinear term gets a column `t >= f(x)`. Its
+tangents are computed in outward-rounded intervals, and what the rounding can be worth anywhere in the box is taken off
+the constant. `bnb/convex_solve.rs` is the search: up to 50 rounds of tangents on the LP relaxation, then one MILP tree with
+the existing lazy and fractional-node hooks, and a POUNCE solve for each new integer assignment. The options are those of
+`solve_milp_with_lazy_cuts`. The bound is the MILP's; every point passes `PointCheck`.
+
+**Is the proof right?** On all 1,546 files the first version proved 351 convex, and 650,361 comparisons at random points (each term
+below its chords and above its tangents) found no violation. The final one proves 355. It adds roots of products (the `tls*`
+models), checked by the same comparisons in a unit test. Python's classifier (`classify_oa_cut_convexity`, 1,174 models
+seen, 154 cut short) calls 268 convex. Rust proves all of those but `arki0019`, and the `rsyn*hfsg` and `p_ball*h` hull
+models that Python does not.
+
+**Does it solve?** The 354 of them other than `squfl030-150` (section 231's 417), 5 s, 4 at a time. The "before" runs are
+those of sections 231 to 233, not interleaved.
+
+| | proved | with a feasible point | wrong |
+|---|---|---|---|
+| spatial search (348 accepted) | 122 | 295 | 0 |
+| convex method, the same 348 | 176 | 293 | |
+| convex method, all 354 | 179 | 296 | 0 of 273 |
+
+All 296 points pass Python's `verify_point` and none of 343 bounds crosses its reference by more than 1e-6. On the
+222 of these that `Model.solve()` was also run on, Rust proves 99 (62 before) and `Model.solve()` 92. Three are left that only
+Python proves: `cvxnonsep_psig20`, `portfol_roundlot`, `rsyn0830m`. Over all 1,285 models now accepted that is 546 proved,
+against 489 of 1,279 before.
+
+The count moves with the load of the machine. An earlier build proved 184, and five models were lost between the two runs. Run
+alone and interleaved, both builds prove the four of them tried, with the same node counts and times.
+
+**What did not help.**
+
+- *Rebuilding the tree with its cuts* (#2223, 3 times by default in Python): on 20 models, 16 proved with it and 17
+  without, in 79 and 68 s. The LP rounds at the root replace it: 18 proved.
+- *More fractional cuts.* A cap of 5,000 instead of 500, and 5 or 10 rounds per node instead of 2, prove 6 or 7 of 12 where the
+  defaults prove 8.
+- *A short spatial search first* (5% of the time): 182 of 360 proved with it, 184 without. Removed.
+
+**Where it is worse than the spatial search.** Nine models lost their 5 s proof: four `cvxnonsep_*`, one function of 20 to
+40 variables, where a tangent says little, and `clay0304m`, `m7_ar25_1`, `netmod_kar1`, `p_ball_10b_5p_2d_m` and
+`squfl010-040`. Eleven lost their point and nine gained one, mostly `p_ball*`.
+
+**The spatial search is unchanged.** Of 310 models it had proved quickly, 289 give the same node count and
+objective as before and 21 differ. A build of the merge of `main` alone differs on them too, and from one run to the next:
+calls to POUNCE are rationed by the clock.
+
+## 235. #2610: a model API, and linear models to the MILP engine (2026-12-24)
+
+`discopt_solver::Model` builds, edits and solves a model in memory. Indicators and SOS constraints become rows with a bound
+derived from the variables' bounds and FBBT, or an error where there is none. A row with a large bound
+tolerates more than the condition it stands for, so each final point is judged again on the condition itself.
+
+`solve` sends a model that is entirely linear to the MILP engine with the root cut budget `Model.solve()` ships (1,500 cuts, 150
+rounds, c-MIR and GMI). No corpus measurement was taken: `minlplib_nl` has no linear instance. Evidence is by enumeration
+and agreement: 120 random integer models (linear and quadratic, indicators, SOS) agree with every point of their
+boxes, and 160 random mixed-integer linear models give the same optimum on the MILP engine and the spatial search.
+
+**Fixed on the way.** FBBT writes an empty interval as `[inf, -inf]`, which `root_box` compared relatively, inf with inf, and took
+for an open box. A model it had proved infeasible was then refused. `x^2 + cos x <= 0.5` on `[-3, 3]` is now reported infeasible.
+
+**Missing.** Each solve starts from nothing. An interrupt takes effect between nodes. A log or an interrupt flag costs a
+linear model the engine's presolve, and so does a start point. `erf`, exponents that are variables and complementarity are refused.

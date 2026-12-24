@@ -102,6 +102,7 @@ fn main() -> ExitCode {
         Err(why) => return refused(why.to_string()),
     };
     println!("status {}", s.status.name());
+    println!("method {}", s.method.name());
     if let Some(v) = s.objective {
         println!("objective {v:?}");
     }

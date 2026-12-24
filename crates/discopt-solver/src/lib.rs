@@ -12,16 +12,20 @@ mod model;
 mod pounce_local;
 
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
-pub use discopt_core::bnb::spatial_solve::{Log, Solution, SolveOptions, SolveStatus};
+pub use discopt_core::bnb::spatial_solve::{Log, Solution, SolveMethod, SolveOptions, SolveStatus};
 pub use discopt_core::expr::{ObjectiveSense, VarType};
 pub use model::{Constr, Expr, Model, ModelError, Outcome, Var};
 pub use pounce_local::PounceLocal;
 
+use discopt_core::bnb::convex_solve::solve_convex;
 use discopt_core::bnb::spatial_solve::solve_spatial_with;
 use discopt_core::expr::ModelRepr;
+use std::time::Instant;
 
 /// Solve `model` to global optimality, or refuse it by name. A linear model goes to the
-/// MILP engine; for any other, POUNCE finds the spatial search its feasible points.
+/// MILP engine and one proven convex to a MILP with tangent cuts
+/// ([`discopt_core::bnb::convex_solve`]); any other to the spatial search. For both of
+/// these POUNCE finds the feasible points.
 pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     if let Some(answer) = linear::solve_linear(model, opts) {
         return answer;
@@ -30,5 +34,39 @@ pub fn solve(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
         kind: RefusalKind::Function,
         detail,
     })?;
-    solve_spatial_with(model, opts, Some(&mut local))
+    let started = Instant::now();
+    let Some(convex) = solve_convex(model, opts, Some(&mut local))? else {
+        let rest = remaining(opts, started);
+        return solve_spatial_with(model, &rest, Some(&mut local));
+    };
+    if convex.status != SolveStatus::Unresolved {
+        return Ok(convex);
+    }
+    // Valid but open: the spatial search has the rest of the time, from there. It
+    // covers fewer functions.
+    let mut rest = remaining(opts, started);
+    rest.start = convex.x.clone().or(rest.start);
+    let Ok(mut spatial) = solve_spatial_with(model, &rest, Some(&mut local)) else {
+        return Ok(convex);
+    };
+    let closed = matches!(
+        spatial.status,
+        SolveStatus::Optimal | SolveStatus::Infeasible
+    );
+    if !closed {
+        spatial.bound = match (spatial.bound, convex.bound, model.objective_sense) {
+            (Some(a), Some(b), ObjectiveSense::Minimize) => Some(a.max(b)),
+            (Some(a), Some(b), ObjectiveSense::Maximize) => Some(a.min(b)),
+            (a, b, _) => a.or(b),
+        };
+    }
+    Ok(spatial)
+}
+
+fn remaining(opts: &SolveOptions, started: Instant) -> SolveOptions {
+    let left = |t: std::time::Duration| t.saturating_sub(started.elapsed());
+    SolveOptions {
+        time_limit: opts.time_limit.map(left),
+        ..opts.clone()
+    }
 }

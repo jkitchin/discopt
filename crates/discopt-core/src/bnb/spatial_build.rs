@@ -208,7 +208,7 @@ impl Acc {
 // ---------------------------------------------------------------------------
 
 /// Index of a canonical node.
-type NodeId = usize;
+pub(super) type NodeId = usize;
 
 /// The functions the builder covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -292,14 +292,14 @@ impl Func {
 }
 
 /// `p` as an integer, when it is one.
-fn int_exp(p: f64) -> Option<i32> {
+pub(super) fn int_exp(p: f64) -> Option<i32> {
     (p.fract() == 0.0 && p.abs() <= f64::from(i32::MAX)).then_some(p as i32)
 }
 
 /// A canonical expression node. Children are interned, so equal expressions share
 /// one id.
 #[derive(Clone, Debug)]
-enum Node {
+pub(super) enum Node {
     Var(usize),
     Const(f64),
     /// `base ^ p`, `p` neither 0 nor 1.
@@ -347,9 +347,9 @@ fn py_float(v: f64) -> String {
     format!("{mantissa}e{sign}{:02}", exp.abs())
 }
 
-struct Canon<'m> {
+pub(super) struct Canon<'m> {
     model: &'m ModelRepr,
-    nodes: Vec<Node>,
+    pub(super) nodes: Vec<Node>,
     intern: HashMap<Key, NodeId>,
     /// Arena id -> canonical node.
     memo: Vec<Option<NodeId>>,
@@ -389,7 +389,7 @@ pub(crate) fn var_leaf(model: &ModelRepr, node: &ExprNode) -> Option<usize> {
 }
 
 impl<'m> Canon<'m> {
-    fn new(model: &'m ModelRepr, deadline: Option<Instant>) -> Self {
+    pub(super) fn new(model: &'m ModelRepr, deadline: Option<Instant>) -> Self {
         Canon {
             model,
             nodes: Vec::new(),
@@ -644,7 +644,7 @@ impl<'m> Canon<'m> {
         }
     }
 
-    fn canon(&mut self, id: ExprId, depth: usize) -> Result<NodeId, BuildRefusal> {
+    pub(super) fn canon(&mut self, id: ExprId, depth: usize) -> Result<NodeId, BuildRefusal> {
         if let Some(n) = self.memo[id.0] {
             return Ok(n);
         }
@@ -776,7 +776,7 @@ impl<'m> Canon<'m> {
     }
 }
 
-fn check_deadline(deadline: Option<Instant>) -> Result<(), BuildRefusal> {
+pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<(), BuildRefusal> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return refuse(RefusalKind::Deadline, "the build passed its deadline");
     }
@@ -787,10 +787,10 @@ fn check_deadline(deadline: Option<Instant>) -> Result<(), BuildRefusal> {
 // Outward-rounded intervals (`_relax/convexity/interval.py`)
 // ---------------------------------------------------------------------------
 
-type Iv = (f64, f64);
+pub(super) type Iv = (f64, f64);
 
 /// One ulp outward, an exact zero left alone.
-fn widen_exact0((lo, hi): Iv) -> Iv {
+pub(super) fn widen_exact0((lo, hi): Iv) -> Iv {
     (
         if lo == 0.0 { 0.0 } else { next_down(lo) },
         if hi == 0.0 { 0.0 } else { next_up(hi) },
@@ -809,11 +809,11 @@ fn next_down(v: f64) -> f64 {
     -next_up(-v)
 }
 
-fn iv_add(a: Iv, b: Iv) -> Iv {
+pub(super) fn iv_add(a: Iv, b: Iv) -> Iv {
     widen_exact0((a.0 + b.0, a.1 + b.1))
 }
 
-fn iv_mul(a: Iv, b: Iv) -> Iv {
+pub(super) fn iv_mul(a: Iv, b: Iv) -> Iv {
     let pairs = [(a.0, b.0), (a.0, b.1), (a.1, b.0), (a.1, b.1)];
     // `0 * inf` is 0 by the interval convention.
     let p = pairs.map(|(x, y)| if (x * y).is_nan() { 0.0 } else { x * y });
@@ -858,7 +858,7 @@ fn iv_exp(a: Iv) -> Iv {
 }
 
 /// `ln` over the part of `a` above 0.
-fn iv_log(a: Iv) -> Iv {
+pub(super) fn iv_log(a: Iv) -> Iv {
     if a.1 <= 0.0 {
         return EVERYTHING;
     }
@@ -871,7 +871,7 @@ fn iv_div(a: Iv, c: f64) -> Iv {
 }
 
 /// `a ^ p` over the part of `a` where it is defined.
-fn iv_power(a: Iv, p: f64) -> Iv {
+pub(super) fn iv_power(a: Iv, p: f64) -> Iv {
     let Some(n) = int_exp(p) else {
         if a.1 <= 0.0 {
             return if a.1 == 0.0 && p > 0.0 {
@@ -905,7 +905,7 @@ fn iv_power(a: Iv, p: f64) -> Iv {
 }
 
 /// `f(a)` over the part of `a` where `f` is defined.
-fn iv_call(f: Func, a: Iv) -> Iv {
+pub(super) fn iv_call(f: Func, a: Iv) -> Iv {
     let ends = |g: fn(f64) -> f64| (lib_down(g(a.0)), lib_up(g(a.1)));
     match f {
         Func::Exp => iv_exp(a),

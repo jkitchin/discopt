@@ -12,16 +12,20 @@ The release procedure that produces these entries is documented in
 
 ### Added
 
-- **`nl_spatial`, a global solver for nonconvex `.nl` models with no Python (#2610).** A Rust
-  program that covers products, quotients, constant powers and roots, `exp`, `log`, `sin`, `cos`,
-  `tanh` and `abs`, nested to any depth. It checks every point it reports against the model
-  itself, and refuses anything else with a named reason. It finds feasible points with POUNCE,
-  called directly from Rust. It accepts 1,279 of the 1,546 MINLPLib models tried and proves
-  489 of them optimal in 5 to 10 s, none wrong. `Model.solve()` still proves more on the
-  models with these functions (188 against 160 of 507 at 5 s), mainly convex ones, which it solves
-  by a method of their own. It lives in the new `discopt-solver` crate, which needs Rust 1.88; the
-  Python package does not use it and `Model.solve()` is unchanged. Run it with
-  `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
+- **A global solver in Rust with no Python: the `discopt-solver` crate (#2610).** It covers products,
+  quotients, constant powers and roots, `exp`, `log`, `sin`, `cos`, `tanh` and `abs`, nested to any
+  depth, and refuses anything else with a named reason. Every point it reports passed a check against
+  the model itself. It accepts 1,285 of the 1,546 MINLPLib models tried and proves 546 of them
+  in 5 to 10 s, none wrong. It needs Rust 1.88. The Python package does not use it and
+  `Model.solve()` is unchanged.
+  - *Three methods.* A linear model goes to the MILP engine. A model proven convex becomes a MILP that
+    is refined with tangent cuts, as `Model.solve()` does. Any other goes to spatial branch and bound,
+    with POUNCE, called directly from Rust, finding feasible points.
+  - *A model API.* `Model`, `Var`, `Constr` and `Expr` build a model in memory: two-sided linear and
+    nonlinear constraints, indicators, SOS1 and SOS2, edits between solves by stable handles, start
+    points, options by name, an interrupt flag and a log callback. An unbounded linear model is
+    reported only with an exactly verified ray.
+  - *A command line.* `cargo run --release -p discopt-solver --bin nl_spatial -- model.nl`.
 - **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
   feasible point is known, only points at least as good matter, and that set is often bounded
   when the variables are not. The kernel now runs on a box around it. On 97 such models at
