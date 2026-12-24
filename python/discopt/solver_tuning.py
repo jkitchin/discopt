@@ -719,8 +719,8 @@ class SolverTuning:
     envelope uses the interval of each whole form. Distributed, it becomes
     ``c d + c b'y + d a'x + sum_ij a_i b_j x_i y_j``, one McCormick envelope per pair.
 
-    **Never looser at equal form intervals.** Each pair envelope is the McCormick envelope of ``x_i y_j``,
-    and McCormick is invariant under scaling a factor (an endpoint swap for a
+    **Never looser at equal form intervals.** Each pair envelope is the McCormick
+    envelope of ``x_i y_j``, and McCormick is invariant under scaling a factor (an endpoint swap for a
     negative coefficient), so it is also the envelope of ``u_i v_j`` with
     ``u_i = a_i x_i``, ``v_j = b_j y_j``. Summing ``u_i v_j >= uL_i v_j + vL_j u_i -
     uL_i vL_j`` over ``i, j`` gives exactly ``A B >= AL B + BL A - AL BL`` with ``AL =
