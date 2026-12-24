@@ -352,6 +352,11 @@ The release procedure that produces these entries is documented in
   refused as singular, the exit certified anyway, and its reduced costs and duals still came
   from the flagged factor. On a nous1 node LP it returned `Optimal` at 1.21010 against HiGHS's
   1.20608. Such an LP now goes to the cold solve, and the duals come from the fresh factor.
+- **The Rust MILP engine proves models infeasible that miss by a small real margin (#2868).** It
+  answered `unknown` when row tolerances added up to more than the margin, for example a tree
+  ensemble whose input is fixed at a split point.
+- **LPs solved by the Rust simplex are certified despite rounding noise in the dual (#2868).** With
+  column bounds near 1e9 the noise could leave a correct optimum uncertified.
 - **Complex data is refused instead of losing its imaginary part.** `np.array([1+2j, 1]) @ x`
   was solved as `x[0] + x[1]` and certified, with only NumPy's `ComplexWarning`. Coefficients,
   right-hand sides, parameters, `fix`, the bulk `add_linear_*` / `add_quadratic_objective` data,
