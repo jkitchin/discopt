@@ -2567,6 +2567,55 @@ def _native_hook_yield_enabled() -> bool:
     return _env_flag("DISCOPT_NATIVE_HOOK_YIELD", default=True)
 
 
+#: #2894: how close to feasible a node's LP point counts as nearly a solution. For the
+#: kernel (``hook_near_tol``) the largest term gap, for the NLP start the largest row
+#: violation, both relative to ``max(1, |value|)``.
+_NATIVE_HOOK_NEAR_TOL = 1e-2
+#: #2894: barrier parameter for a local solve started that close. From the default 0.1
+#: the interior-point method first walks to the centre of the feasible set: on MINLPLib
+#: ``kall_diffcircles_6`` 0 of 46 near points reached the optimum next to them, and 45 of
+#: 46 did from here. As a setting for every hook call it was neutral.
+_NATIVE_HOOK_NEAR_MU = 1e-4
+
+
+def _native_hook_near_enabled() -> bool:
+    """``DISCOPT_NATIVE_HOOK_NEAR`` (#2894), default ON; ``=0`` restores the schedule
+    of nodes 1, 2, 4, 8, ... alone and the default barrier parameter.
+
+    ON, the in-tree NLP hook is also called where a node's LP point is integral, beats
+    the incumbent and is nearly feasible (``SpatialTreeConfig::hook_near_tol``), with a
+    back-off that doubles after each such call that finds nothing, and a start that is
+    nearly feasible gets a small barrier parameter. SCIP takes these points as LP
+    solutions; ours failed the kernel's 1e-6 term test and were dropped.
+
+    Primal only: every point is verified on the lift and on the source, and no bound
+    rests on it. ``performance-plan.md`` §228.
+    """
+    return _env_flag("DISCOPT_NATIVE_HOOK_NEAR", default=True)
+
+
+def _nearly_feasible_start(model, evaluator, x_flat) -> bool:
+    """``x_flat``, with its integers rounded, breaks some row of ``model`` and none by
+    more than :data:`_NATIVE_HOOK_NEAR_TOL`."""
+    from discopt.validation.feasibility import model_integer_mask
+
+    lb, ub = flat_variable_bounds(model)
+    x0 = np.asarray(x_flat, dtype=np.float64)
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    if not cl or x0.shape != lb.shape:
+        return False
+    x0 = np.clip(x0, lb, ub)
+    int_mask = model_integer_mask(model)
+    if int_mask is not None and int_mask.shape == x0.shape:
+        x0 = np.where(int_mask, np.round(x0), x0)
+    lo, hi = np.asarray(cl, dtype=np.float64), np.asarray(cu, dtype=np.float64)
+    g = np.asarray(evaluator.evaluate_constraints(x0), dtype=np.float64)
+    if not np.all(np.isfinite(g)):
+        return False
+    viol = np.maximum(np.maximum(lo - g, g - hi), 0.0) / np.maximum(1.0, np.abs(g))
+    return 0.0 < float(np.max(viol)) <= _NATIVE_HOOK_NEAR_TOL
+
+
 class _HookYield:
     """The #2827 account of one hook: fruitless wall against tree wall."""
 
@@ -2633,7 +2682,7 @@ def _kernel_heuristic_options(user: Optional[dict]) -> Optional[dict]:
 
 
 def _native_kernel_repair_point(
-    model, x_flat, source, outer_deadline, max_s=None, nlp_options=None
+    model, x_flat, source, outer_deadline, max_s=None, nlp_options=None, near_start=False
 ):
     """One KKT-accurate local re-solve of the lift from ``x_flat`` (#1522).
 
@@ -2649,7 +2698,9 @@ def _native_kernel_repair_point(
     The same step is the kernel's in-tree primal heuristic
     (:func:`_native_kernel_primal_hook`), started from a node's LP point rather than
     from a reported incumbent; ``max_s`` then caps each call below
-    ``_NATIVE_REPAIR_MAX_S``.
+    ``_NATIVE_REPAIR_MAX_S``, and ``near_start`` says that ``x_flat`` is nearly
+    feasible, which gets it a small barrier parameter (#2894,
+    :func:`_native_hook_near_enabled`).
     """
     from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.validation.feasibility import model_integer_mask
@@ -2682,6 +2733,8 @@ def _native_kernel_repair_point(
     base = pounce_option_defaults()
     base.update(pounce_incumbent_options())
     base["print_level"] = 0
+    if near_start:
+        base["mu_init"] = _NATIVE_HOOK_NEAR_MU
     opts = _kernel_nlp_options(nlp_options, base, budget)
     try:
         res = _solve_node_nlp_kkt(evaluator, x0, fix_lb, fix_ub, constraint_bounds, opts)
@@ -2719,22 +2772,36 @@ def _native_kernel_primal_hook(
     Every call is counted in ``counts`` (attached as ``hook.counts``) so the caller
     can report the hook's firings next to the kernel's own counters.
     """
-    counts = {"calls": 0, "verified": 0, "declined": 0}
+    counts = {"calls": 0, "verified": 0, "declined": 0, "near": 0}
     account = _HookYield() if _native_hook_yield_enabled() and not _tuning().deterministic else None
+    # #2894: the nearly feasible starts keep their own account. On kall_diffcircles_6 four
+    # failures from the first nodes' LP points used up the shared one, and every near
+    # call was declined.
+    near_account = None if account is None else _HookYield()
+    near_evaluator = None
+    if _native_hook_near_enabled():
+        from discopt._tape_nlp_evaluator import make_evaluator
+
+        near_evaluator = make_evaluator(model)
 
     def hook(x, incumbent):
         t0 = time.perf_counter()
-        if account is None:
-            return run(x, incumbent)
-        if not account.allows(t0):
+        near = near_evaluator is not None and _nearly_feasible_start(
+            model, near_evaluator, np.asarray(x, dtype=np.float64)[:n_orig]
+        )
+        counts["near"] += int(near)
+        acct = near_account if near else account
+        if acct is None:
+            return run(x, incumbent, near)
+        if not acct.allows(t0):
             counts["calls"] += 1
             counts["declined"] += 1
             return None
-        out = run(x, incumbent)
-        account.charge(time.perf_counter() - t0, out is not None)
+        out = run(x, incumbent, near)
+        acct.charge(time.perf_counter() - t0, out is not None)
         return out
 
-    def run(x, incumbent):
+    def run(x, incumbent, near_start):
         # No ``except``: the kernel binding re-raises whatever this raises once the
         # tree returns, and the kernel call is not wrapped (#1520), so a defect here
         # surfaces as an error rather than as "no improvement" (CLAUDE.md §7).
@@ -2745,7 +2812,13 @@ def _native_kernel_primal_hook(
         _led = _heuristic_ledger.current()
         _t_hook = time.perf_counter()
         out = _native_kernel_repair_point(
-            model, x0, source, outer_deadline, max_s=_NATIVE_HOOK_MAX_S, nlp_options=nlp_options
+            model,
+            x0,
+            source,
+            outer_deadline,
+            max_s=_NATIVE_HOOK_MAX_S,
+            nlp_options=nlp_options,
+            near_start=near_start,
         )
         if _led is not None:
             # #2441: the hook's own work, charged to it; ``improvements`` come from
@@ -6076,6 +6149,8 @@ def _try_native_spatial_kernel(
         )
         _hook_counts = _hook.counts  # type: ignore[attr-defined]
         solve_kwargs["primal_hook"] = _timing.as_interpreted(_hook)
+        if _native_hook_near_enabled():
+            solve_kwargs["hook_near_tol"] = _NATIVE_HOOK_NEAR_TOL
     # #2441 item 7: the in-tree LNS heuristics (DINS, GINS, ALNS), on a
     # node-count schedule through the kernel's LNS hook. Built before the presolve
     # rewraps the callbacks: its sub-trees solve the original ``spec`` with the
@@ -6552,6 +6627,9 @@ def _try_native_spatial_kernel(
     # it returned. Both 0 with ``native_nlp_primal`` off; a panel reads these to tell
     # "never fired" from "fired and found nothing" (CLAUDE.md §6).
     _native_stats["tree/primal_hook_calls"] = float(int(res.get("n_primal_hook_calls") or 0))
+    _native_stats["tree/primal_hook_near_calls"] = float(
+        int(res.get("n_primal_hook_near_calls") or 0)
+    )
     _native_stats["tree/primal_hook_improvements"] = float(
         int(res.get("n_primal_hook_improvements") or 0)
     )

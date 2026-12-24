@@ -612,12 +612,21 @@ pub struct SpatialTreeConfig {
     /// multiple of this, once an incumbent exists. `0` (the default) never calls it,
     /// which is the tree before it, bit for bit.
     pub lns_hook_every: usize,
+    /// #2894: also call the primal hook at a node whose LP point is integral, better
+    /// than the incumbent and nearly feasible: every lifted term within this distance
+    /// of its true value, relative to `max(1, |value|)`. Such a point is one short
+    /// local solve from a solution, and the hook's own schedule (nodes 1, 2, 4, 8, ...)
+    /// misses nearly all of them. After a call that finds nothing the wait to the next
+    /// such call doubles; an improvement resets it. `0` (the default) never calls on
+    /// this ground, which is the tree before it, bit for bit.
+    pub hook_near_tol: f64,
 }
 
 impl Default for SpatialTreeConfig {
     fn default() -> Self {
         Self {
             lns_hook_every: 0,
+            hook_near_tol: 0.0,
             max_nodes: 100_000,
             max_open_nodes: usize::MAX,
             deadline: None,
@@ -786,6 +795,9 @@ pub struct SpatialTreeResult {
     pub n_primal_hook_calls: usize,
     /// #1522: primal-hook calls that replaced the incumbent (see above).
     pub n_primal_hook_improvements: usize,
+    /// #2894: primal-hook calls made only because the LP point was nearly feasible
+    /// ([`SpatialTreeConfig::hook_near_tol`]); counted in `n_primal_hook_calls` too.
+    pub n_primal_hook_near_calls: usize,
     /// #2441 item 7: [`LnsHook`] calls.
     pub n_lns_hook_calls: usize,
     /// #2441 item 7: [`LnsHook`] calls that replaced the incumbent.
@@ -1247,6 +1259,10 @@ pub fn solve_spatial_tree_proved(
     let mut n_lns_hook_improvements = 0usize;
     let mut n_primal_hook_calls = 0usize;
     let mut n_primal_hook_improvements = 0usize;
+    let mut n_primal_hook_near_calls = 0usize;
+    // #2894: the near-feasible calls' back-off, in nodes.
+    let mut near_wait = 1usize;
+    let mut near_next = 0usize;
     // #1990: the hook's integral-point schedule (`hook_integral_points_enabled`).
     let hook_has_int = spec.integrality[..spec.n_orig].iter().any(|&b| b);
     let mut hook_armed = false;
@@ -1462,6 +1478,7 @@ pub fn solve_spatial_tree_proved(
                 root_status,
                 n_primal_hook_calls,
                 n_primal_hook_improvements,
+                n_primal_hook_near_calls,
                 n_lns_hook_calls,
                 n_lns_hook_improvements,
                 n_incumbent_value_calls,
@@ -1527,6 +1544,7 @@ pub fn solve_spatial_tree_proved(
                 root_status,
                 n_primal_hook_calls,
                 n_primal_hook_improvements,
+                n_primal_hook_near_calls,
                 n_lns_hook_calls,
                 n_lns_hook_improvements,
                 n_incumbent_value_calls,
@@ -2233,6 +2251,7 @@ pub fn solve_spatial_tree_proved(
                                     root_status,
                                     n_primal_hook_calls,
                                     n_primal_hook_improvements,
+                                    n_primal_hook_near_calls,
                                     n_lns_hook_calls,
                                     n_lns_hook_improvements,
                                     n_incumbent_value_calls,
@@ -2388,7 +2407,20 @@ pub fn solve_spatial_tree_proved(
             if scheduled {
                 hook_armed = false;
             }
-            if accepted_lp_point || scheduled {
+            // #2894: a nearly feasible point that beats the incumbent.
+            let near = !(accepted_lp_point || scheduled)
+                && config.hook_near_tol > 0.0
+                && node_count >= near_next
+                && int_ok
+                && incumbent
+                    .map(|inc| dot(&spec.c, x) < inc - 1e-4 * inc.abs().max(1.0))
+                    .unwrap_or(true)
+                && max_rel_term_gap(spec, x) <= config.hook_near_tol;
+            if near {
+                n_primal_hook_near_calls += 1;
+            }
+            let improvements_before = n_primal_hook_improvements;
+            if accepted_lp_point || scheduled || near {
                 n_primal_hook_calls += 1;
                 if let Some((v, xp)) = h(x, incumbent) {
                     if v.is_finite() && incumbent.map(|inc| v < inc - 1e-12).unwrap_or(true) {
@@ -2397,6 +2429,13 @@ pub fn solve_spatial_tree_proved(
                         n_primal_hook_improvements += 1;
                     }
                 }
+            }
+            if n_primal_hook_improvements > improvements_before {
+                near_wait = 1;
+                near_next = 0;
+            } else if near {
+                near_next = node_count.saturating_add(near_wait);
+                near_wait = near_wait.saturating_mul(2);
             }
         }
         // #2441 item 7: the caller's LNS heuristics, on SCIP's node-count schedule
@@ -2571,6 +2610,7 @@ pub fn solve_spatial_tree_proved(
                 root_status,
                 n_primal_hook_calls,
                 n_primal_hook_improvements,
+                n_primal_hook_near_calls,
                 n_lns_hook_calls,
                 n_lns_hook_improvements,
                 n_incumbent_value_calls,
@@ -2633,6 +2673,7 @@ pub fn solve_spatial_tree_proved(
             root_status,
             n_primal_hook_calls,
             n_primal_hook_improvements,
+            n_primal_hook_near_calls,
             n_lns_hook_calls,
             n_lns_hook_improvements,
             n_incumbent_value_calls,
@@ -4038,6 +4079,31 @@ fn max_term_gap(spec: &SpatialKernelSpec, x: &[f64]) -> f64 {
     } else {
         worst
     }
+}
+
+/// [`max_term_gap`] with each gap relative to `max(1, |true value|)`.
+fn max_rel_term_gap(spec: &SpatialKernelSpec, x: &[f64]) -> f64 {
+    let rel = |w: f64, v: f64| (w - v).abs() / v.abs().max(1.0);
+    let mut worst = 0.0f64;
+    let mut take = |gap: f64| {
+        worst = if gap.is_nan() {
+            f64::INFINITY
+        } else {
+            worst.max(gap)
+        }
+    };
+    for t in &spec.terms {
+        take(term_true_value(t, x).map_or(f64::INFINITY, |v| rel(x[t.aux_col()], v)));
+    }
+    for t in &spec.blf_terms {
+        let a_val = t.a_const + dot_form(&t.a_cols, &t.a_coeffs, x);
+        let b_val = t.b_const + dot_form(&t.b_cols, &t.b_coeffs, x);
+        take(rel(x[t.w], a_val * b_val));
+    }
+    for t in &spec.uni_terms {
+        take(t.true_value(x).map_or(f64::INFINITY, |v| rel(x[t.w], v)));
+    }
+    worst
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -6365,6 +6431,54 @@ mod gap_criterion_tests {
         keys.dedup();
         assert!(seen.len() - keys.len() <= base.node_count, "{seen:?}");
         assert!(checks >= 1);
+    }
+
+    /// #2894: `hook_near_tol` adds calls at nearly feasible LP points that beat the
+    /// incumbent, and only there; a hook that finds nothing leaves the search as it
+    /// was, and its near calls back off (the gaps between them at least double).
+    #[test]
+    fn primal_hook_is_offered_nearly_feasible_points_with_a_back_off() {
+        let spec = xy_max_spec();
+        let off = SpatialTreeConfig {
+            max_nodes: 5000,
+            gap_tol: 1e-7,
+            ..SpatialTreeConfig::default()
+        };
+        let near = SpatialTreeConfig {
+            hook_near_tol: 1e-2,
+            ..off
+        };
+        let opts = SimplexOptions::default();
+        let run = |cfg: &SpatialTreeConfig| {
+            let mut seen: Vec<(f64, f64, Option<f64>)> = Vec::new();
+            let mut rec = |x: &[f64], inc: Option<f64>| -> Option<(f64, Vec<f64>)> {
+                seen.push((max_rel_term_gap(&spec, x), dot(&spec.c, x), inc));
+                None
+            };
+            let res = solve_spatial_tree_with_hook(&spec, cfg, &opts, Some(&mut rec));
+            (res, seen)
+        };
+        let (a, seen_off) = run(&off);
+        let (b, seen_near) = run(&near);
+        assert_eq!(a.n_primal_hook_near_calls, 0);
+        assert!(b.n_primal_hook_near_calls >= 1, "never fired: {b:?}");
+        assert_eq!(b.n_primal_hook_calls, seen_near.len());
+        assert_eq!(
+            b.n_primal_hook_calls,
+            seen_off.len() + b.n_primal_hook_near_calls
+        );
+        assert_eq!(a.node_count, b.node_count);
+        assert!(a.bound == b.bound && a.incumbent == b.incumbent);
+        // Every call the setting added meets its three conditions.
+        let extra: Vec<_> = seen_near.iter().filter(|c| !seen_off.contains(c)).collect();
+        assert!(!extra.is_empty());
+        for (gap, obj, inc) in extra {
+            assert!(*gap <= 1e-2, "gap {gap}");
+            assert!(inc.map(|v| *obj < v).unwrap_or(true), "{obj} vs {inc:?}");
+        }
+        // Waits 1, 2, 4, ...: k fruitless near calls span at least 2^(k-1) nodes.
+        let k = b.n_primal_hook_near_calls as u32;
+        assert!(2usize.pow(k - 1) <= b.node_count, "{k} in {}", b.node_count);
     }
 
     /// #2651: `min Σ (x_i − t_i)²` over `[-5, 5]^n` with `x_i + x_{i+1} >= −2`, the

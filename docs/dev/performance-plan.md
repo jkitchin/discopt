@@ -30149,14 +30149,33 @@ Tried first on the `foulds` models and rejected:
 - *Proportions restricted to 0/1*, which makes the bilinear terms exact and the restriction a MILP: -3.5, -2 and -1.5
   after 10 s of HiGHS on 3stp, 4stp and 5stp.
 
-**W3, kall_diffcircles_6: a lead, not a fix.** The bound reaches 7.7878 of 7.7879 but the incumbent stays at 7.8228.
-Sampling does not find the optimum: 0 of 233 starts (uniform or moved by constraint consensus), 225 of which end
-locally infeasible. The in-tree NLP hook does better from deep nodes, but it runs at nodes 1, 2, 4, 8, ... and its first four calls fail
-at 0.6 s each: `_solve_node_nlp_pounce` repeats the same two fallback starts after every failure, which
-costs about 4x and trips the #2827 limit. A probe that also calls it every 16 nodes, skips the repeated fallbacks and
-keeps to 10% of the tree's wall certified it in 7.9 s in 1 run of 3; every 4 nodes and every node, 0 of 1 each. On the
-nine other `kall` models it lost no certificate. One success in three is not evidence of a fix, so nothing ships; the
-next step is that schedule on a panel of continuous kernel models with repeats.
+**W3, kall_diffcircles_6: the tree was already at the optimum (fixed, `DISCOPT_NATIVE_HOOK_NEAR`).** SCIP proves it in about 3,000
+nodes; ours had the bound at 7.7878 of 7.7879 and an incumbent of 7.8228 after 45,000. SCIP needs neither its heuristics
+nor plunging for this: with both off it still closes in 2,836 to 10,971 nodes (3 seeds), on LP solutions about 50 deep. Our
+LP points late in the tree are the same kind of point, at the optimal value and 1e-4 to 1e-3 from feasible. Three things lost them:
+- The kernel takes an LP point as a solution only when every term is within 1e-6.
+- The in-tree NLP hook runs at nodes 1, 2, 4, 8, ... only. Of 590 hook calls on 170 models, 17 started from an
+  infeasible point within 1e-2 of feasible.
+- From the default barrier parameter (0.1) the interior-point solve leaves the point: of 46 node points it reached
+  the optimum from 0, and from 45 with `mu_init` 1e-2 down to 1e-6. One start was 0.017 from the optimum and ended at 7.8228.
+
+Now the kernel also calls the hook where the LP point is integral, beats the incumbent and is within 1e-2 (`hook_near_tol`),
+waiting twice as long after each such call that finds nothing. A start that close gets `mu_init` 1e-4, and an allowance
+apart from the #2827 one, which four failures from the first nodes had used up. **Optimal in 8.1 to 9.3 s, 389 nodes, 5 runs
+of 5** (OFF: open at 30 s, 4 of 4).
+
+*Panel.* 460 models screened ON at 10 s; 81 met a nearly feasible point, the others run the same code. Those 81, ON/OFF
+at 30 s, 3 jobs, arm order alternating: certified 72 vs 71, none lost, 0 violations in 257 checks against the reference
+optima, every point verified. On the 71 both certify, nodes 37,406 vs 37,967 and time ratio 1.017 (geometric mean). `sfacloc2_3_90` and
+`wastepaper5` ended at different incumbents; three more repeats overlap in both arms.
+
+Rejected:
+- *A small barrier for every hook call.* On those 590 calls it is neutral (1e-2: 38 better, 44 worse; 1e-4: 51 and 52).
+- *More random starts.* 0 of 233 starts reach the optimum, uniform or moved by constraint consensus.
+- *The hook every 16 nodes, default barrier.* Certified 1 run of 3.
+
+`kan_peaks_h1_n2_g24` finds its optimum in some 60 s runs and not in others, in both arms (-5.195, -5.106 and
+-0.194 ON, -5.106 OFF): 270 to 300 nodes in 60 s, about what SCIP needs in 26 s, so there it is speed.
 
 **W1, hypothesis falsified.** The `p_ball_*_h` models are not nonconvex models admitted as convex: every
 nonlinear row is a sum of perspectives of squares (`sqr`, scale `1e-4 + 0.9999 y`), and 6,250 sampled midpoint

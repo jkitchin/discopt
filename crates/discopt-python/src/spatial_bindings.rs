@@ -75,7 +75,7 @@ use std::time::{Duration, Instant};
     spatial_midpull=0.0, undecided_unpropagated_retry=false, max_open_nodes=None,
     dual_proof_propagation=false, node_lp_slack_retry=false, held_width_share=false, blf_width_share=false, form_row_range=false, term_pexp=None, uni_ptr=None, uni_cols=None, uni_coeffs=None,
     uni_meta=None, norm_spec=None, obj_floor=None, uni_branch_through=false, blf_square=None, monomial_hold_big=true,
-    lns_hook=None, lns_hook_every=0, box_proof=None, minor_cut_rounds_root=0,
+    lns_hook=None, lns_hook_every=0, box_proof=None, minor_cut_rounds_root=0, hook_near_tol=0.0,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -201,6 +201,8 @@ pub fn solve_spatial_tree_py<'py>(
     box_proof: Option<PyObject>,
     // #2896: `SpatialTreeConfig::minor_cut_rounds_root`.
     minor_cut_rounds_root: usize,
+    // #2894: `SpatialTreeConfig::hook_near_tol`; 0 = off.
+    hook_near_tol: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut spec = build_spec(
         n_cols,
@@ -368,6 +370,7 @@ pub fn solve_spatial_tree_py<'py>(
         max_open_nodes: max_open_nodes.unwrap_or(usize::MAX),
         dual_proof_propagation,
         node_lp_slack_retry,
+        hook_near_tol,
         lns_hook_every: if lns_hook.is_some() {
             lns_hook_every
         } else {
@@ -662,6 +665,7 @@ pub fn solve_spatial_tree_py<'py>(
     // #1522: whether the primal hook fired and how often it replaced the incumbent.
     out.set_item("n_primal_hook_calls", res.n_primal_hook_calls)?;
     out.set_item("n_primal_hook_improvements", res.n_primal_hook_improvements)?;
+    out.set_item("n_primal_hook_near_calls", res.n_primal_hook_near_calls)?;
     // #2441 item 7: LNS hook calls and the incumbents it supplied.
     out.set_item("n_lns_hook_calls", res.n_lns_hook_calls)?;
     out.set_item("n_lns_hook_improvements", res.n_lns_hook_improvements)?;
