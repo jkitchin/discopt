@@ -630,6 +630,13 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # #2895: the root LP rounds' share, 15% of what is left and at most 30 s. They stop on
+    # their own when the LP stops rising; under ``deterministic`` they have no deadline.
+    (
+        "solvers/oa.py",
+        "else time.perf_counter() + min(_ROOT_LP_SHARE * root_left, _ROOT_LP_CEILING_S)",
+        "residual",
+    ),
     # #2492: the heuristics-first phase's start worker (``_heur_worker``) receives
     # the phase's deadline for it as ``time.time()`` (perf_counter origins differ
     # between processes) and turns it back into a ``perf_counter`` deadline: the
@@ -1562,7 +1569,7 @@ def test_residual_count_is_visible():
     # entry.
     # 34 -> 35: the #2432 phase as the #2470 phase's fallback (#2881), a share of what
     # is left after it. Off under ``deterministic``; see its KNOWN entry.
-    assert len(residual) == 35, (
+    assert len(residual) == 36, (
         f"the #912 residual inventory changed ({len(residual)} entries, expected 35). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "

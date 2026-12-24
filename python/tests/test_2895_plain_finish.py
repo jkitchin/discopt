@@ -67,7 +67,7 @@ class _Route:
     def run(self, **kw):
         opts = dict(
             incumbent_value=lambda: self.value,
-            mip_start=lambda master: None,
+            cutoff=lambda: None,
             checkin=self.checkin,
             deadline=1e18,
             gap_tolerance=1e-6,
@@ -247,3 +247,23 @@ def test_a_dead_end_resumes_the_lazy_tree(monkeypatch, fire_at_once):
     r, st = _solve(model)
     assert st["resumed_tree"] is True
     assert r.status == "optimal" and r.objective == pytest.approx(best, abs=1e-4)
+
+
+@pytest.mark.smoke
+def test_rounding_size_entry_costs_an_unmarked_row_the_bound_and_a_marked_one_nothing():
+    """``ex4``'s rounds each found the optimum and returned no bound: 1e-9 entries in the
+    tangent rows withdrew it."""
+    kw = dict(
+        c=np.array([-1.0, -1e-3]),
+        A_ub=np.array([[1.0, 1e-11], [0.0, 1.0], [0.0, 1.0]]),
+        b_ub=np.array([1.0, 5e4, 3e4]),
+        bounds=[(0.0, 1.0), (0.0, None)],
+        integrality=np.array([1.0, 0.0]),
+    )
+    plain = milp_simplex.solve_milp(**kw)
+    assert plain.bound is None and plain.x is not None
+    marked = milp_simplex.solve_milp(**kw, relaxable_ub_rows=np.array([True, False, False]))
+    assert marked.status == SolveStatus.OPTIMAL
+    assert marked.bound == pytest.approx(-31.0) and marked.bound <= -31.0 + 1e-9
+    with pytest.raises(ValueError, match="relaxable_ub_rows"):
+        milp_simplex.solve_milp(**kw, relaxable_ub_rows=np.array([True]))

@@ -63,6 +63,7 @@ from discopt.solvers.mip_nlp_options import (
 
 if TYPE_CHECKING:
     from discopt._relax.nlp_evaluator import NLPEvaluator
+    from discopt._relax.separable_epigraph import SeparableEpigraph
     from discopt._relax.soc_outer import SocOuterBlock
     from discopt.solvers import MILPResult, SolveStatus
 
@@ -1001,6 +1002,10 @@ class _MasterMILPData:
     #: (:class:`~discopt._relax.soc_outer.SocOuterBlock`), or ``None``.
     soc_outer_start: Optional[int] = None
     soc_outer: Optional["SocOuterBlock"] = None
+    #: #2895: first column of the per-term epigraph block
+    #: (:class:`~discopt._relax.separable_epigraph.SeparableEpigraph`), or ``None``.
+    separable_start: Optional[int] = None
+    separable: Optional["SeparableEpigraph"] = None
 
 
 @dataclass(frozen=True)
@@ -1488,6 +1493,10 @@ def _extend_master_mip_start(
         # The exact lift of a feasible start; zeros there would violate the block.
         b = master.soc_outer_start
         vals = master.soc_outer.start_values(start[:n_vars])
+        full[b : b + vals.size] = vals
+    if master.separable_start is not None and master.separable is not None:
+        b = master.separable_start
+        vals = master.separable.start_values(start[:n_vars])
         full[b : b + vals.size] = vals
     if (
         master.integer_binary_expansion is not None
@@ -3624,6 +3633,9 @@ class _PerspectiveRowEpigraph:
         self._r: list[float] = []
         self._seen: set[tuple[int, int, float]] = set()
         self._rem_seen: set[tuple[int, bytes]] = set()
+        #: #2895: root-loop rows that ended slack, left out of :meth:`all_rows`.
+        self.rem_dormant: set[int] = set()
+        self.term_dormant: set[int] = set()
         self.rem_emitted: set[int] = set()
         self.term_emitted: set[int] = set()
         self.remainder_rows = 0
@@ -3691,11 +3703,38 @@ class _PerspectiveRowEpigraph:
 
     def all_rows(self, n_master: int, start: int) -> list[tuple[np.ndarray, float]]:
         """Every pooled row in master layout, marking each emitted."""
-        out = [self._rem_row(k, n_master, start) for k in range(len(self.rem))]
-        out += [(self._term_row(k, n_master, start), 0.0) for k in range(len(self._d))]
-        self.rem_emitted.update(range(len(self.rem)))
-        self.term_emitted.update(range(len(self._d)))
+        rem = [k for k in range(len(self.rem)) if k not in self.rem_dormant]
+        term = [k for k in range(len(self._d)) if k not in self.term_dormant]
+        out = [self._rem_row(k, n_master, start) for k in rem]
+        out += [(self._term_row(k, n_master, start), 0.0) for k in term]
+        self.rem_emitted.update(rem)
+        self.term_emitted.update(term)
         return out
+
+    def _term_scores(self, x: np.ndarray, start: int) -> np.ndarray:
+        """``a^T x`` of every pooled per-coordinate row (rhs 0)."""
+        w = x[np.asarray(self._w, dtype=np.intp)]
+        z = x[np.asarray(self._z, dtype=np.intp)]
+        sv = x[start + np.asarray(self._s, dtype=np.intp)]
+        d = np.asarray(self._d)
+        r = np.asarray(self._r)
+        return np.asarray(2.0 * d * r * w - d * r * r * z - sv, dtype=np.float64)
+
+    def rest(self, x: Optional[np.ndarray], start: int, first: tuple[int, int]) -> None:
+        """Make the rows pooled since ``first`` dormant unless active at ``x`` (#2895)."""
+        for k in range(first[0], len(self.rem)):
+            j, coeffs, rhs = self.rem[k]
+            if x is None or float(coeffs @ x[: coeffs.size]) + self._block_sum(
+                j, x, start
+            ) < rhs - 1e-6 * max(1.0, abs(rhs)):
+                self.rem_dormant.add(k)
+        self.rem_emitted -= self.rem_dormant
+        if len(self._d) > first[1]:
+            slack = np.full(len(self._d), -np.inf) if x is None else self._term_scores(x, start)
+            self.term_dormant.update(
+                k for k in np.flatnonzero(slack < -1e-6).tolist() if k >= first[1]
+            )
+        self.term_emitted -= self.term_dormant
 
     def new_violated_rows(
         self, master_x, n_master: int, start: int, tol: float = 1e-9
@@ -3712,18 +3751,15 @@ class _PerspectiveRowEpigraph:
             if value - rhs > tol * max(1.0, abs(rhs)):
                 out.append(self._rem_row(k, n_master, start))
                 self.rem_emitted.add(k)
+                self.rem_dormant.discard(k)
         if self._d:
-            w = x[np.asarray(self._w, dtype=np.intp)]
-            z = x[np.asarray(self._z, dtype=np.intp)]
-            sv = x[start + np.asarray(self._s, dtype=np.intp)]
-            d = np.asarray(self._d)
-            r = np.asarray(self._r)
-            scores = 2.0 * d * r * w - d * r * r * z - sv
+            scores = self._term_scores(x, start)
             for k in np.flatnonzero(scores > tol).tolist():
                 if k in self.term_emitted:
                     continue
                 out.append((self._term_row(k, n_master, start), 0.0))
                 self.term_emitted.add(k)
+                self.term_dormant.discard(k)
         self.offered += len(out)
         return out
 
@@ -3907,6 +3943,9 @@ class _PerspectiveEpigraph:
     #: the first cut of this report a *looser* dual bound than the aggregate
     #: row on squfl025-040 (120.652 vs 142.510).
     _pending: list[int] = field(default_factory=list)
+    #: Pool rows left out of a master build (#2895: root-loop rows that ended slack).
+    #: They stay pooled and are offered again to a point that violates them.
+    dormant: set[int] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         self._x_cols = np.array([t[0] for t in self.terms], dtype=np.intp)
@@ -5037,6 +5076,7 @@ def _build_master_milp_data(
     perspective_epigraph: Optional[_PerspectiveEpigraph] = None,
     perspective_row_epigraph: Optional[_PerspectiveRowEpigraph] = None,
     soc_outer: Optional["SocOuterBlock"] = None,
+    separable: Optional["SeparableEpigraph"] = None,
 ) -> _MasterMILPData:
     """Build matrix data for an OA-style MILP master."""
     # ``use_objective_epigraph`` controls master layout when supplied; the
@@ -5090,6 +5130,14 @@ def _build_master_milp_data(
         soc_outer_start = n_master
         n_master += soc_outer.n_cols
 
+    # #2895: the per-term epigraph goes last, for the same reason.
+    separable_start = None
+    if separable is not None:
+        if separable.has_objective and not use_objective_epigraph:
+            raise ValueError("a separable objective block needs the objective epigraph column")
+        separable_start = n_master
+        n_master += separable.n_cols
+
     # Build A_ub, b_ub from linear <= constraints + OA cuts. Sparse (#2064 review):
     # the rows go into a ``_MasterRows`` and leave as CSR, in the same order and
     # with the same values the dense stack had.
@@ -5138,12 +5186,18 @@ def _build_master_milp_data(
             integer_binary_expansion=integer_binary_expansion,
             integer_binary_start=integer_binary_start,
         )
+        oa_rhs = oa_b_rows[i]
+        if separable is not None:
+            assert separable_start is not None
+            cols, vals, oa_rhs = separable.without_eta(cols, vals, float(oa_rhs), separable_start)
         A_ub_rows.append_entries(cols, vals)
-        b_ub_vals.append(oa_b_rows[i])
+        b_ub_vals.append(oa_rhs)
 
     if perspective_start is not None:
         assert perspective_epigraph is not None
         for row_index in range(len(perspective_epigraph.rows)):
+            if row_index in perspective_epigraph.dormant:
+                continue
             A_ub_rows.append(
                 perspective_epigraph.row_for(
                     row_index, n_master=n_master, perspective_start=perspective_start
@@ -5162,6 +5216,13 @@ def _build_master_milp_data(
                 list(x_terms) + [soc_outer_start + col for col in block_terms],
                 list(x_terms.values()) + list(block_terms.values()),
             )
+            b_ub_vals.append(rhs)
+    if separable_start is not None:
+        assert separable is not None
+        for cols, vals, rhs in separable.link_rows(separable_start) + separable.pool_rows(
+            separable_start
+        ):
+            A_ub_rows.append_entries(cols, vals)
             b_ub_vals.append(rhs)
 
     # Equality constraints from linear
@@ -5201,7 +5262,14 @@ def _build_master_milp_data(
 
     # Bounds
     bounds_list = list(zip(lb.tolist(), ub.tolist()))
-    if use_objective_epigraph:
+    if use_objective_epigraph and separable is not None and separable.has_objective:
+        # #2895: the objective is written out over the block's columns below; the eta
+        # column carries its constant.
+        assert separable_start is not None
+        obj_cols, obj_vals, obj_const = separable.objective(separable_start)
+        c[obj_cols] += obj_vals
+        bounds_list.append((obj_const, obj_const))
+    elif use_objective_epigraph:
         bounds_list.append((-1e20, 1e20))  # eta unbounded
     if slack_index is not None:
         bounds_list.append((0.0, max_slack))
@@ -5220,6 +5288,9 @@ def _build_master_milp_data(
         assert soc_outer is not None
         # Every block column is a norm or a rotated coordinate's magnitude: >= 0.
         bounds_list.extend((0.0, 1e20) for _ in range(soc_outer.n_cols))
+    if separable_start is not None:
+        assert separable is not None
+        bounds_list.extend((float(lo), 1e20) for lo in separable.t_lo)
 
     # Integrality
     int_vec = np.zeros(n_master, dtype=np.int32)
@@ -5257,6 +5328,8 @@ def _build_master_milp_data(
         ),
         soc_outer_start=soc_outer_start,
         soc_outer=(soc_outer if soc_outer_start is not None else None),
+        separable_start=separable_start,
+        separable=separable,
     )
 
 
@@ -7258,8 +7331,35 @@ _PLAIN_FINISH_GAP_SHARE = 0.5
 _PLAIN_FINISH_FIRST_POINT_NODES = 1000
 #: #2895: share of the phase's time held back for the last round's fixed NLPs.
 _PLAIN_FINISH_NLP_RESERVE_SHARE = 0.03
+#: #2895: tangents per univariate term, evenly spaced over its argument's range, that the
+#: first round's master starts with.
+_PLAIN_FINISH_GRID = 16
+#: #2895: terms whose argument has no finite range in the box get one from two LPs each,
+#: when there are at most this many of them.
+_PLAIN_FINISH_RANGED_TERMS = 100
 #: #2895: MILP incumbents a round keeps for the fixed NLP.
 _PLAIN_FINISH_POOL = 8
+
+
+#: #2895: limits of the root LP loop (:mod:`discopt.solvers.oa_root_lp`).
+_ROOT_LP_MAX_ROUNDS = 300
+_ROOT_LP_MAX_STALLS = 5
+#: Share of the route's remaining budget the loop may spend.
+_ROOT_LP_SHARE = 0.15
+#: Its ceiling in seconds: a larger limit buys search, not more root rounds (#1153).
+_ROOT_LP_CEILING_S = 30.0
+#: Relative rise of the LP value below which the loop's rows are dropped.
+_ROOT_LP_MIN_GAIN = 1e-3
+
+
+def _oa_root_lp_rounds_enabled() -> bool:
+    """``DISCOPT_OA_ROOT_LP_ROUNDS`` (#2895, ``=0`` opts out)."""
+    return os.environ.get("DISCOPT_OA_ROOT_LP_ROUNDS", "1").strip() not in ("", "0")
+
+
+def _oa_separable_epigraph_enabled() -> bool:
+    """``DISCOPT_OA_SEPARABLE_EPIGRAPH`` (#2895, ``=0`` opts out)."""
+    return os.environ.get("DISCOPT_OA_SEPARABLE_EPIGRAPH", "1").strip() not in ("", "0")
 
 
 def _lp_nlp_bb_plain_finish_enabled() -> bool:
@@ -7324,17 +7424,24 @@ def _run_plain_finish(
     linearize: Callable[[np.ndarray], bool],
     *,
     incumbent_value: Callable[[], float],
-    mip_start: Callable[["_MasterMILPData"], Optional[np.ndarray]],
+    cutoff: Callable[[], Optional[float]],
     checkin: Callable[[float, int], bool],
     deadline: float,
     gap_tolerance: float,
+    relaxable: Optional[Callable[["_MasterMILPData"], np.ndarray]] = None,
+    first_point_nodes: int = _PLAIN_FINISH_FIRST_POINT_NODES,
 ) -> tuple["MILPResult", dict[str, object]]:
     """Finish the LP/NLP-BB master by plain MILP solves (#2895).
 
     Each round solves ``build_master()`` (the master with every OA row found so far)
-    with the engine's plain search, seeded with ``mip_start``, and hands the point to
-    ``separate``, which returns whether it added a row. ``checkin(bound, nodes)`` sees
-    the best bound so far after every round and returns True to stop. Every round's
+    with the engine's plain search under ``cutoff()``, the incumbent's value in the
+    master's objective (or ``None``), and hands the point to ``separate``, which returns
+    whether it added a row. The value and not the point: a start point turns the
+    engine's presolve, symmetry handling and root restarts off. ``checkin(bound, nodes)`` sees
+    the best bound so far after every round and returns True to stop. ``relaxable(master)``
+    marks the rows whose rounding-size entries may be relaxed (#2223); without it such an
+    entry costs the round its bound. A round without an incumbent stops after
+    ``first_point_nodes``. Every round's
     master is a relaxation of the same problem, so the largest round bound is valid.
     """
     from discopt.solvers import MILPResult, SolveStatus
@@ -7345,7 +7452,7 @@ def _run_plain_finish(
     nodes = 0
     stats: dict[str, object] = {"rounds": 0, "exit": "deadline", "round_log": []}
     status = SolveStatus.ITERATION_LIMIT
-    node_budget = _PLAIN_FINISH_FIRST_POINT_NODES
+    node_budget = first_point_nodes
     first_point = False
     # A round that ends on the clock still has points to offer to the fixed NLP.
     nlp_reserve = _PLAIN_FINISH_NLP_RESERVE_SHARE * max(deadline - time.perf_counter(), 0.0)
@@ -7370,7 +7477,8 @@ def _run_plain_finish(
             integrality=master.integrality,
             time_limit=max(left - nlp_reserve, 0.0),
             gap_tolerance=_PLAIN_FINISH_GAP_SHARE * gap_tolerance,
-            mip_start=mip_start(master),
+            objective_cutoff=(round_cutoff := cutoff()),
+            relaxable_ub_rows=None if relaxable is None else relaxable(master),
         )
         nodes += int(res.node_count or 0)
         cast(list, stats["round_log"]).append(
@@ -7381,7 +7489,7 @@ def _run_plain_finish(
                 round(time.perf_counter() - t0, 2),
             )
         )
-        if res.status == SolveStatus.INFEASIBLE:
+        if res.status == SolveStatus.INFEASIBLE and round_cutoff is None:
             status = SolveStatus.INFEASIBLE
             stats["exit"] = "infeasible"
             break
@@ -8926,6 +9034,44 @@ def solve_lp_nlp_bb(
             )
             evaluator._perspective_row_epigraph = perspective_row_epigraph  # type: ignore[attr-defined]
 
+    # #2895: one epigraph column per convex univariate term of a separable sum, for the
+    # sums no other block already splits. In-house master only, where it was measured.
+    separable: Optional["SeparableEpigraph"] = None
+    if (
+        lazy_backend == "simplex"
+        and not shot_profile
+        and not add_slack
+        and _oa_separable_epigraph_enabled()
+    ):
+        from discopt._relax.separable_epigraph import separable_epigraph_for
+
+        split_rows = set(() if row_state is None else row_state.by_row)
+        separable = separable_epigraph_for(
+            model,
+            evaluator.constraint_row_map(),
+            decomp.lb,
+            decomp.ub,
+            eligible_rows=decomp.oa_cut_mask,
+            objective=(
+                not decomp.obj_is_linear
+                and decomp.oa_objective_is_convex
+                and not (getattr(evaluator, "_perspective_oa_terms", None) or [])
+            ),
+            skip_rows=frozenset(split_rows),
+        )
+        if separable is not None:
+            node_cut_objects += separable.n_cols
+            node_cut_cap = _oa_node_cut_cap(node_cut_objects)
+    # A sum the block carries gets no aggregate tangents: the block's own tangents at the
+    # same point imply them.
+    sum_obj_is_linear = decomp.obj_is_linear or (separable is not None and separable.has_objective)
+    sum_cut_mask = decomp.oa_cut_mask
+    if separable is not None and separable.rows:
+        sum_cut_mask = [
+            (decomp.oa_cut_mask is None or bool(decomp.oa_cut_mask[k])) and k not in separable.rows
+            for k in range(n_cons)
+        ]
+
     #: #1658: the best fixed-NLP point the screen below refused, kept only as an
     #: UNVERIFIED warm start for a caller with no verified incumbent -- never a
     #: bound, never certified. The count is exported (CLAUDE.md §6).
@@ -8966,13 +9112,15 @@ def solve_lp_nlp_bb(
             decomp.constraint_senses,
             oa_A_rows,
             oa_b_rows,
-            decomp.obj_is_linear,
-            decomp.oa_cut_mask,
+            sum_obj_is_linear,
+            sum_cut_mask,
             decomp.oa_objective_is_convex,
             equality_relaxation=equality_relaxation,
             oa_cut_relaxable=oa_cut_relaxable,
             cut_provenance=cut_provenance,
         )
+        if separable is not None:
+            separable.add_point(np.asarray(x_cut, dtype=np.float64))
 
     if init_strategy == "rNLP":
         x_relax, obj_relax = _solve_nlp_relaxation(
@@ -9163,8 +9311,11 @@ def solve_lp_nlp_bb(
             perspective_epigraph=perspective_epigraph,
             perspective_row_epigraph=perspective_row_epigraph,
             soc_outer=soc_outer,
+            separable=separable,
         )
 
+    #: #2895: set once the plain rounds have taken the master over from the tree.
+    finishing = [False]
     master = _master_from_pool()
     #: OA cut rows the master was built with (#2223 mask); the list keeps growing.
     n_oa_rows_in_master = len(oa_A_rows)
@@ -9211,6 +9362,7 @@ def solve_lp_nlp_bb(
                 )
             )
             perspective_rows_emitted.add(row_index)
+            perspective_epigraph.dormant.discard(row_index)
         return rows
 
     def collect_new_lazy_cuts(
@@ -9237,6 +9389,11 @@ def solve_lp_nlp_bb(
                 integer_binary_start=master.integer_binary_start,
             )
             rhs = float(oa_b_rows[idx])
+            if master.separable is not None:
+                assert master.separable_start is not None
+                cols, vals, rhs = master.separable.without_eta(
+                    cols, vals, rhs, master.separable_start
+                )
             cols, vals, rhs = _round_single_integer_entries(cols, vals, rhs, master.integrality)
             # #1658: the violation is judged per unit of the row's largest
             # coefficient when that is below 1 (a row scaled by 1e-5 has its
@@ -9257,6 +9414,18 @@ def solve_lp_nlp_bb(
         # LP-relaxation rounds (``at_incumbent=False``) separate it unconditionally.
         if not at_incumbent or rows:
             rows.extend(collect_split_row_epigraph_rows(master_x))
+        if separable is not None and master.separable_start is not None:
+            # At an incumbent a term column below its term matters only when the sum it
+            # belongs to is violated (or its objective value understated).
+            if not at_incumbent or rows or separable.understates(master_x, master.separable_start):
+                rows.extend(
+                    separable.separate(
+                        master_x,
+                        n_master,
+                        master.separable_start,
+                        fractional=not at_incumbent and not finishing[0],
+                    )
+                )
         return rows
 
     #: #2302: the verified NLP incumbent, lifted to the master's columns, waiting to
@@ -9493,8 +9662,8 @@ def solve_lp_nlp_bb(
             decomp.constraint_senses,
             oa_A_rows,
             oa_b_rows,
-            decomp.obj_is_linear,
-            decomp.oa_cut_mask,
+            sum_obj_is_linear,
+            sum_cut_mask,
             decomp.oa_objective_is_convex,
             equality_relaxation=equality_relaxation,
             oa_cut_relaxable=oa_cut_relaxable,
@@ -9523,6 +9692,104 @@ def solve_lp_nlp_bb(
         from discopt.solvers.milp_simplex import (
             solve_milp_with_lazy_cuts as solve_milp_with_lazy_cuts,
         )
+
+    root_lp_stats: dict[str, object] = {"ran": False}
+    if (
+        lazy_backend == "simplex"
+        and not shot_profile
+        and not add_slack
+        and master_bound_valid
+        and _oa_node_cuts_enabled()
+        and _oa_root_lp_rounds_enabled()
+    ):
+        from discopt.solver_tuning import deterministic_active as _deterministic
+        from discopt.solvers.oa_root_lp import run_root_lp_rounds
+
+        oa_first = len(oa_A_rows)
+        persp_first = 0 if perspective_epigraph is None else len(perspective_epigraph.rows)
+        split_first = (
+            (0, 0)
+            if perspective_row_epigraph is None
+            else (len(perspective_row_epigraph.rem), len(perspective_row_epigraph._d))
+        )
+        sep_first = 0 if separable is None else len(separable.pool_term)
+
+        def _root_separate(x: np.ndarray) -> list[tuple[np.ndarray, np.ndarray, float]]:
+            out = []
+            for row, rhs in node_callback(x):
+                cols = np.flatnonzero(row)
+                out.append((cols, row[cols], float(rhs)))
+            return out
+
+        root_left = max(t_start + float(time_limit) - time.perf_counter(), 0.0)
+        root = run_root_lp_rounds(
+            master,
+            _root_separate,
+            max_rounds=_ROOT_LP_MAX_ROUNDS,
+            max_stalls=_ROOT_LP_MAX_STALLS,
+            deadline=(
+                None
+                if _deterministic()
+                else time.perf_counter() + min(_ROOT_LP_SHARE * root_left, _ROOT_LP_CEILING_S)
+            ),
+        )
+        # Keep the rows active at the last LP optimum. A loop that moved the LP by less
+        # than ``_ROOT_LP_MIN_GAIN`` keeps none and leaves the master as it was built.
+        adopted = root.gain > _ROOT_LP_MIN_GAIN
+        at = root.x if adopted else None
+        root_kept = 0
+        for idx in range(len(oa_A_rows) - 1, oa_first - 1, -1):
+            cols, vals = _master_row_entries(
+                oa_A_rows[idx],
+                n_vars=n_vars,
+                n_master=len(master.c),
+                use_objective_epigraph=master.use_objective_epigraph,
+                slack_index=None,
+                relaxable=False,
+                integer_binary_expansion=master.integer_binary_expansion,
+                integer_binary_start=master.integer_binary_start,
+            )
+            rhs_i = float(oa_b_rows[idx])
+            if separable is not None and master.separable_start is not None:
+                cols, vals, rhs_i = separable.without_eta(cols, vals, rhs_i, master.separable_start)
+            if at is not None and float(vals @ at[cols]) >= rhs_i - 1e-6 * max(1.0, abs(rhs_i)):
+                root_kept += 1
+                continue
+            del oa_A_rows[idx], oa_b_rows[idx], oa_cut_relaxable[idx]
+        fractional_rows.clear()
+        if perspective_epigraph is not None and master.perspective_start is not None:
+            perspective_epigraph.drain_pending()
+            slack = (
+                np.full(len(perspective_epigraph.rows), -np.inf)
+                if at is None
+                else perspective_epigraph.violations(at, perspective_start=master.perspective_start)
+            )
+            perspective_epigraph.dormant.update(
+                k for k in np.flatnonzero(slack < -1e-6).tolist() if k >= persp_first
+            )
+        if perspective_row_epigraph is not None and master.perspective_row_start is not None:
+            perspective_row_epigraph.rest(at, master.perspective_row_start, split_first)
+        if separable is not None and master.separable_start is not None:
+            separable.rest(at, master.separable_start, sep_first)
+        master = _master_from_pool()
+        n_oa_rows_in_master = len(oa_A_rows)
+        if perspective_epigraph is not None:
+            perspective_rows_emitted.clear()
+            perspective_rows_emitted.update(
+                set(range(len(perspective_epigraph.rows))) - perspective_epigraph.dormant
+            )
+        root_lp_stats = {
+            "ran": True,
+            "adopted": adopted,
+            "rounds": root.rounds,
+            "exit": root.exit,
+            "rows": root.rows,
+            "aggregate_kept": root_kept,
+            "first": root.first_value,
+            "last": root.last_value,
+            "wall_s": round(root.wall_s, 3),
+        }
+        logger.info("LP/NLP BB root LP rounds (#2895): %s", root_lp_stats)
 
     if offer_nlp_incumbent:
         lazy_kwargs_offer: dict[str, object] = {"incumbent_callback": incumbent_offer}
@@ -9925,6 +10192,13 @@ def solve_lp_nlp_bb(
         and not deterministic_active()
         and _lp_nlp_bb_plain_finish_enabled()
     )
+    # A master whose nonlinear part is all univariate terms with their own columns starts
+    # the rounds at once: a round's tangents then hold for every combination of points,
+    # so a few rounds close it (slay, batchs), while the lazy tree pays a fixed NLP per
+    # integer point.
+    separable_master = separable is not None and separable.carries(
+        decomp.nonlinear_indices, objective=not decomp.obj_is_linear
+    )
     plain_finish_fired = [False]
     finish_first_bound: list[Optional[float]] = [None]
     resumed_run: Optional["MILPResult"] = None
@@ -9964,7 +10238,14 @@ def solve_lp_nlp_bb(
             return finish_inner_terminate(snapshot)
 
         lazy_kwargs["terminate_callback"] = _terminate_or_finish
-    master_result = solve_milp_with_lazy_cuts(**lazy_kwargs)  # type: ignore[arg-type]
+    if plain_finish_armed and separable_master:
+        # No lazy tree first: its root alone took 11 of 60 s on ``netmod_dol2``.
+        from discopt.solvers import MILPResult, SolveStatus
+
+        plain_finish_fired[0] = True
+        master_result = MILPResult(status=SolveStatus.ITERATION_LIMIT, bound=None)
+    else:
+        master_result = solve_milp_with_lazy_cuts(**lazy_kwargs)  # type: ignore[arg-type]
     if plain_finish_fired[0]:
         plain_finish_stats["trigger_s"] = round(time.perf_counter() - t_start, 3)
         plain_finish_stats["first_tree_nodes"] = int(master_result.node_count or 0)
@@ -9974,18 +10255,25 @@ def solve_lp_nlp_bb(
             else -math.inf
         )
 
+        finishing[0] = True
+
+        def _finish_row_count() -> int:
+            return len(oa_A_rows) + (0 if separable is None else separable.offered)
+
         def _finish_separate(master_x: np.ndarray) -> bool:
-            before = len(oa_A_rows)
+            before = _finish_row_count()
+            if separable is not None:
+                separable.add_midpoints(master_x)
             pending_offer[0] = None
             lazy_callback(master_x)
             node_callback(master_x)
             pending_offer[0] = None
-            return len(oa_A_rows) > before
+            return _finish_row_count() > before
 
         def _finish_linearize(master_x: np.ndarray) -> bool:
-            before = len(oa_A_rows)
+            before = _finish_row_count()
             node_callback(master_x)
-            return len(oa_A_rows) > before
+            return _finish_row_count() > before
 
         def _finish_checkin(best: float, nodes: int) -> bool:
             best = max(best, first_bound)
@@ -10009,15 +10297,56 @@ def solve_lp_nlp_bb(
         # node LP. Measured (60 s, one thread): with them ``fo7_ar25_1`` ends at bound
         # 18.17, without 21.53; ``m7_ar5_1`` certifies in 50.3 s, without in 21.9 s.
         tree_fractional = frozenset(fractional_rows)
+        if separable is not None:
+            separable.rest_fractional()
+            open_terms = separable.open_terms()
+            if 0 < open_terms.size <= _PLAIN_FINISH_RANGED_TERMS:
+                from discopt.solvers.oa_root_lp import argument_ranges
+
+                separable.set_ranges(
+                    open_terms,
+                    *argument_ranges(
+                        master,
+                        separable.A[open_terms],
+                        separable.const[open_terms],
+                        deadline=t_start + float(time_limit),
+                    ),
+                )
+            # The optimum's size, from both sides: an early incumbent alone can be near 0.
+            scale = max(
+                abs(v)
+                for v in (
+                    0.0,
+                    cast(Optional[float], root_lp_stats.get("last")),
+                    incumbent_obj if incumbent is not None else None,
+                )
+                if v is not None and math.isfinite(v)
+            )
+            target = 0.5 * gap_tolerance * scale
+            plain_finish_stats["grid"] = separable.add_grid(_PLAIN_FINISH_GRID, target=target)
+        n_linear_ub = sum(1 for sense in decomp.linear_senses if sense in ("<=", ">="))
+
+        def _derived_rows(built: "_MasterMILPData") -> np.ndarray:
+            """Every row the route wrote itself; its points go through the fixed NLP."""
+            n_ub = 0 if built.A_ub is None else int(built.A_ub.shape[0])
+            return np.arange(n_ub) >= n_linear_ub
+
         finish_run, ran_stats = _run_plain_finish(
             lambda: _master_from_pool(tree_fractional),
             _finish_separate,
             _finish_linearize,
             incumbent_value=lambda: math.inf if incumbent_obj is None else float(incumbent_obj),
-            mip_start=_finish_start,
+            cutoff=lambda: (
+                None
+                if incumbent_obj is None
+                else _master_objective_from_evaluator(float(incumbent_obj))
+            ),
             checkin=_finish_checkin,
             deadline=t_start + float(time_limit),
             gap_tolerance=gap_tolerance,
+            relaxable=_derived_rows if _oa_master_relax_cut_noise_enabled() else None,
+            # A block master is close to the problem from its first round on: finish it.
+            first_point_nodes=1_000_000 if separable_master else _PLAIN_FINISH_FIRST_POINT_NODES,
         )
         plain_finish_stats.update(ran_stats, ran=True)
         finish_bound = max(first_bound, -math.inf if finish_run.bound is None else finish_run.bound)
@@ -10441,6 +10770,15 @@ def solve_lp_nlp_bb(
         route_stats["oa/plain_finish_trigger_s"] = float(
             cast(float, plain_finish_stats["trigger_s"])
         )
+    if separable is not None:
+        # #2895: per-term columns and link rows of the block, and tangents offered.
+        route_stats["oa/separable_cols"] = float(separable.n_cols)
+        route_stats["oa/separable_links"] = float(len(separable.links))
+        route_stats["oa/separable_tangents"] = float(separable.offered)
+    if root_lp_stats["ran"]:
+        route_stats["oa/root_lp_rounds"] = float(cast(int, root_lp_stats["rounds"]))
+        route_stats["oa/root_lp_adopted"] = float(cast(bool, root_lp_stats["adopted"]))
+        route_stats["oa/root_lp_wall"] = float(cast(float, root_lp_stats["wall_s"]))
     route_stats["oa/node_cut_objects"] = float(node_cut_objects)
     route_stats["oa/node_cut_cap"] = float(node_cut_cap)
 
