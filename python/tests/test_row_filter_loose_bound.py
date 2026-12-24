@@ -199,11 +199,14 @@ _HDA_ROOT_CLEANUP_OFF = -7062.847167439391
 # slow + correctness: one hda relaxation build (~30 s); validates against hda's optimum.
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_cleanup_root_is_not_looser_than_the_failed_lp_path():
+def test_cleanup_root_is_not_looser_than_the_failed_lp_path(monkeypatch):
     """Fails before #2236's early-trigger change (-7062.951): the clean-up decided hda's
     root LP ``optimal`` with an unusable NS bound, so the #671 filter did not fire. With
     the row filter at its default, the certified root is no looser than the clean-up-OFF
     path's, and sound."""
+    # The reference is the undistributed LP's; the distributed one (#2896, default ON)
+    # is another LP, whose safe bound is -7062.8513 (7e-7 relative).
+    monkeypatch.setenv("DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS", "0")
     res = _root_bound()
     assert res.status == "optimal" and res.lower_bound is not None
     assert res.lower_bound <= _HDA_OPT, "the certified bound must stay sound"
