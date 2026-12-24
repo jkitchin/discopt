@@ -5048,10 +5048,16 @@ _KERNEL_SUBLEVEL_BOX_FRAC = 0.1
 
 
 #: #2610: the kernel run on the finite box ends when its bound is still the root's after
-#: this share of its tree time; the Python tree gets the rest. tricp is the case: its
-#: bound never leaves the root's, and at a 20 s limit the full run left the tree too
-#: little to certify what it certifies in 8 s alone.
+#: this share of its tree time. A search that has not moved its bound by then is unlikely
+#: to certify, and the Python tree, which bounds differently, gets the rest. Measured
+#: (performance-plan section 227): without the rule such a run can take the time the
+#: Python tree needs to certify the model on its own.
 _KERNEL_SUBLEVEL_STALL_FRAC = 1.0 / 3.0
+
+#: #2610: and never later than this many seconds. A share alone grows with the caller's
+#: limit, so a stalled run would cost minutes at the default 3600 s. The value is what
+#: the share comes to at the 30 s limit the route was measured at.
+_KERNEL_SUBLEVEL_STALL_MAX_S = 5.0
 
 #: #2610: the seed search runs only while this share of the solve's budget is left. Past
 #: that, the heuristics-first phases have already spent the difference looking for a
@@ -5968,7 +5974,9 @@ def _try_native_spatial_kernel(
         and solve_kwargs["time_limit_s"] is not None
         and not _tuning().deterministic
     ):
-        solve_kwargs["stall_time_s"] = float(stall_frac) * float(solve_kwargs["time_limit_s"])
+        solve_kwargs["stall_time_s"] = min(
+            float(stall_frac) * float(solve_kwargs["time_limit_s"]), _KERNEL_SUBLEVEL_STALL_MAX_S
+        )
     if initial_incumbent is not None:
         solve_kwargs["initial_incumbent"] = float(initial_incumbent)
     # #1656: price every McCormick-tight point at the posed problem's objective

@@ -391,26 +391,32 @@ def test_default_on_with_an_opt_out(monkeypatch):
     assert not S._kernel_sublevel_box_enabled()
 
 
-def test_only_the_open_box_route_stops_a_stalled_kernel(monkeypatch):
-    """The route passes the stall share; no other kernel run does."""
+@pytest.mark.parametrize("limit", [6, 600])
+def test_only_the_open_box_route_stops_a_stalled_kernel(monkeypatch, limit):
+    """The route passes the stall time; no other kernel run does. It is a share of the
+    run's limit, capped: a share alone costs minutes at a long limit."""
     from discopt import _rust
 
-    shares: list = []
+    stalls: list = []
     real = _rust.solve_spatial_tree_py
 
     def spy(*a, **k):
         if "stall_time_s" in k:
-            shares.append(k["stall_time_s"] / k["time_limit_s"])
+            stalls.append((k["stall_time_s"], k["time_limit_s"]))
         return real(*a, **k)
 
     monkeypatch.setattr(_rust, "solve_spatial_tree_py", spy)
     monkeypatch.setenv("DISCOPT_KERNEL_SUBLEVEL_BOX", "1")
     m, _ = _coercive()
-    assert m.solve(time_limit=30).gap_certified
-    assert shares and all(s == pytest.approx(S._KERNEL_SUBLEVEL_STALL_FRAC) for s in shares)
-    shares.clear()
+    assert m.solve(time_limit=limit).gap_certified
+    assert stalls
+    for stall, tree_limit in stalls:
+        share = S._KERNEL_SUBLEVEL_STALL_FRAC * tree_limit
+        assert stall == pytest.approx(min(share, S._KERNEL_SUBLEVEL_STALL_MAX_S))
+        assert (stall < share) is (limit == 600)
+    stalls.clear()
     b = dm.Model("boxed")
     x = b.continuous("x", lb=-2, ub=2)
     y = b.continuous("y", lb=-2, ub=2)
     b.minimize(x * y + x**4 - y**2)
-    assert b.solve(time_limit=30).gap_certified and not shares
+    assert b.solve(time_limit=30).gap_certified and not stalls
