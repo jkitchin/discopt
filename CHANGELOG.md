@@ -83,8 +83,8 @@ The release procedure that produces these entries is documented in
   where it was still open at 60 s.
 - **Undercover's local NLP runs on models with redundant equality rows (#2894).** Ipopt's method
   refuses a problem with more equality rows than columns. A refused solve is repeated with each
-  equality as a slab of half-width 5e-7. `pooling_foulds3stp` and `pooling_foulds4stp` now
-  certify in under 10 s. `DISCOPT_NLP_DOF_SLAB=0` turns it off.
+  equality as a slab of half-width 5e-7, with room for 1,000 iterations. `pooling_foulds3stp`,
+  `pooling_foulds4stp` and `pooling_foulds5stp` now certify in under 10 s. `DISCOPT_NLP_DOF_SLAB=0` turns it off.
 - **The big-M hull pass no longer solves a nonlinear relaxation it has no use for (#2894).** The
   point only chooses among the rows the blocks offer, so with none on offer it is skipped. On the
   `crudeoil_lee*` models that solve took 11 to 30 s and added nothing; four of them now reach

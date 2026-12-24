@@ -293,21 +293,30 @@ _DOF_SLAB_TOL = 5e-7
 _DOF_SLAB_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "discopt_dof_slab_scope", default=False
 )
+_DOF_SLAB_MAX_ITER: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar(
+    "discopt_dof_slab_max_iter", default=None
+)
 
 
 @contextlib.contextmanager
-def dof_slab_scope(enabled: bool = True) -> Iterator[None]:
+def dof_slab_scope(enabled: bool = True, max_iter: Optional[int] = None) -> Iterator[None]:
     """Let the NLPs solved inside retry a degrees-of-freedom refusal with slabs (#2894).
 
     Opt-in per caller because the slab problem is stiff. On the 14 MINLPLib pooling
     models it applies to, a solve that starts from a feasible point (undercover's
     polish) can pay; from elsewhere it mostly ran to its cap and found nothing, and
     with every NLP opted in ``pooling_adhya4stp`` went from 2.8 s to 16.5 s.
+
+    ``max_iter`` replaces the iteration limit of the slab re-solve only. A limit set
+    for the caller's ordinary NLPs is too short for it (``undercover``'s
+    ``_SLAB_NLP_MAX_ITER``); ``max_wall_time`` still applies.
     """
     token = _DOF_SLAB_SCOPE.set(enabled)
+    token_iter = _DOF_SLAB_MAX_ITER.set(max_iter)
     try:
         yield
     finally:
+        _DOF_SLAB_MAX_ITER.reset(token_iter)
         _DOF_SLAB_SCOPE.reset(token)
 
 
@@ -839,24 +848,26 @@ def solve_nlp(
         # as a narrow slab (#2894).
         keep = np.arange(m)
         dof_retry = _constant_row_retry(callbacks, lb, ub, cl, cu, x0)
-        attempts = []
+        attempts: list[tuple[np.ndarray, np.ndarray, Optional[int]]] = []
         refused = dof_retry is not None and dof_retry[0] is None
         if dof_retry is not None and dof_retry[0] is not None:
             keep, sub = dof_retry
             if hard_stop is not None:
                 sub = HardStopCallbacks(sub, hard_stop)
             callbacks = sub
-            attempts.append((cl[keep], cu[keep]))
+            attempts.append((cl[keep], cu[keep], None))
         if not refused and _dof_slab_enabled():
-            attempts.append(_slab_row_bounds(cl[keep], cu[keep]))
+            attempts.append((*_slab_row_bounds(cl[keep], cu[keep]), _DOF_SLAB_MAX_ITER.get()))
         blocks_kept = None
         if block_structure is not None:
             blocks_kept = (block_structure[0], [block_structure[1][int(i)] for i in keep])
-        for cl_try, cu_try in attempts:
+        for cl_try, cu_try, iter_try in attempts:
             if status_code != _NOT_ENOUGH_DEGREES_OF_FREEDOM:
                 break
             if hard_stop is not None and time.perf_counter() >= hard_stop:
                 return expired_result(x0)
+            if iter_try is not None:
+                opts = {**opts, "max_iter": iter_try}
             # The KKT-space hints and the warm start describe the original rows;
             # neither is valid for the changed ones, and both are optional.
             x, info, report, retry_wall = _solve_with(

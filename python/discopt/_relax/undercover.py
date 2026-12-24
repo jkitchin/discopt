@@ -1327,6 +1327,13 @@ def solve_sub_mip(
     return SubMipOutcome(x, status, len(U), int(A_ub.shape[0] + A_eq.shape[0]), wall)
 
 
+#: Iteration limit of the polish when it is re-solved with slabs (``dof_slab_scope``,
+#: #2894). The slab problem is stiff: on MINLPLib ``pooling_foulds{3,4,5}stp`` 12 starts of 12
+#: reached the optimum, in 185 to 841 iterations, and ``subnlp``'s 300 stopped
+#: ``foulds5stp`` at -7.51 of -8 and lost the point. The time budget still applies.
+_SLAB_NLP_MAX_ITER = 1000
+
+
 @dataclass
 class UndercoverResult:
     """Undercover's points, best objective first, all unverified, and what it did.
@@ -1511,7 +1518,9 @@ def run_undercover(
     stats["sub_mip_objective"] = float(evaluator.evaluate_objective(best))
     rem = left()
     if post_nlp and (rem is None or rem > 0.0):
-        with dof_slab_scope(dof_slab):
+        # The caller's own ``max_iter`` wins; ``subnlp``'s 300 is a cap for projections.
+        slab_iter = None if "max_iter" in (nlp_options or {}) else _SLAB_NLP_MAX_ITER
+        with dof_slab_scope(dof_slab, max_iter=slab_iter):
             polished = ph.subnlp(
                 model,
                 best,

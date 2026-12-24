@@ -30134,6 +30134,30 @@ Rejected on the way:
 - *Opting in every NLP.* Only undercover's polish, which starts from a feasible point, paid on the `foulds`;
   the others ran to their caps. adhya4stp went from 2.8 to 16.5 s and bental5stp from 10.7 to 30.1 s.
 
+**W3, foulds5stp: the polish stopped at an iteration limit (fixed).** The table above is from before this. On
+`foulds5stp` the slab solve ran 300 iterations, `subnlp`'s cap for quick projections, stopped at -7.514 with 2.3 s of
+its budget unused, and the point was lost. Standalone, 12 starts of 12 on the three `foulds` models reach -8, in 185 to 841
+iterations. Undercover now gives the slab solve 1,000 (`_SLAB_NLP_MAX_ITER`; a caller's own `max_iter` wins, the time budget
+still applies). `foulds5stp`: uncertified at 30 s before, **optimal in 6.4 to 7.3 s, 4 runs of 4**. The 23
+`pooling_*stp` models, 30 s, old/new, one run each, 3 jobs: certified 13 vs 14, none lost, no incumbent
+worse. Same bounds, up to run-to-run differences, on the open ones. `bental5stp` closes at the root instead of after 1,314 nodes (same wall).
+
+Tried first on the `foulds` models and rejected:
+- *Alternating LPs* (fix one side of the bilinear graph at a node's LP point, solve, swap): all 13 starts, one per
+  node point on the three models, stay at 0.
+- *Random proportions, then alternating LPs:* 25 s, about 2,700 starts per model, best -2 (3stp) and -1 (5stp).
+- *Proportions restricted to 0/1*, which makes the bilinear terms exact and the restriction a MILP: -3.5, -2 and -1.5
+  after 10 s of HiGHS on 3stp, 4stp and 5stp.
+
+**W3, kall_diffcircles_6: a lead, not a fix.** The bound reaches 7.7878 of 7.7879 but the incumbent stays at 7.8228.
+Sampling does not find the optimum: 0 of 233 starts (uniform or moved by constraint consensus), 225 of which end
+locally infeasible. The in-tree NLP hook does better from deep nodes, but it runs at nodes 1, 2, 4, 8, ... and its first four calls fail
+at 0.6 s each: `_solve_node_nlp_pounce` repeats the same two fallback starts after every failure, which
+costs about 4x and trips the #2827 limit. A probe that also calls it every 16 nodes, skips the repeated fallbacks and
+keeps to 10% of the tree's wall certified it in 7.9 s in 1 run of 3; every 4 nodes and every node, 0 of 1 each. On the
+nine other `kall` models it lost no certificate. One success in three is not evidence of a fix, so nothing ships; the
+next step is that schedule on a panel of continuous kernel models with repeats.
+
 **W1, hypothesis falsified.** The `p_ball_*_h` models are not nonconvex models admitted as convex: every
 nonlinear row is a sum of perspectives of squares (`sqr`, scale `1e-4 + 0.9999 y`), and 6,250 sampled midpoint
 checks on the marshaled rows found 0 violations. The convexity *classifier* does not prove them

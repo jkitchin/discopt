@@ -192,3 +192,56 @@ def test_slab_bounds_touch_only_equalities():
     np.testing.assert_array_equal(hi[[1, 3]], cu[[1, 3]])
     np.testing.assert_allclose(hi[[0, 2]] - lo[[0, 2]], [2 * _DOF_SLAB_TOL, 400 * _DOF_SLAB_TOL])
     assert np.all(lo <= cl) and np.all(hi >= cu), "a relaxation of the rows"
+
+
+def test_the_scope_sets_the_iteration_limit_of_the_slab_solve_only(monkeypatch):
+    """A limit meant for quick projections stopped the stiff slab problem of
+    ``pooling_foulds5stp`` at -7.51 of -8, and the point was lost."""
+    pytest.importorskip("pounce")
+    from discopt.solvers import SolveStatus
+    from discopt.solvers.nlp_pounce import dof_slab_scope, solve_nlp
+
+    monkeypatch.delenv("DISCOPT_NLP_DOF_SLAB", raising=False)
+
+    def run(m, max_iter):
+        with dof_slab_scope(max_iter=max_iter):
+            return solve_nlp(
+                S._make_evaluator(m),
+                np.array([0.6, 2.5]),
+                options={"print_level": 0, "max_iter": 1},
+            )
+
+    assert run(_redundant(5.0), None).status == SolveStatus.ITERATION_LIMIT
+    assert run(_redundant(5.0), 200).status == SolveStatus.OPTIMAL
+    square = dm.Model("square")
+    x, y = square.continuous("x", lb=0.0, ub=5.0), square.continuous("y", lb=0.0, ub=5.0)
+    square.minimize((x - 1.0) ** 2 + x * y)
+    square.subject_to(x * y == 2.0)
+    assert run(square, 200).status == SolveStatus.ITERATION_LIMIT, "not refused: limit kept"
+
+
+@pytest.mark.parametrize("own, want", [(None, "module"), (7, None)])
+def test_undercover_raises_the_slab_limit_unless_the_caller_set_one(monkeypatch, own, want):
+    from discopt._relax import undercover as U
+    from discopt.solvers import nlp_pounce as NP
+
+    seen = []
+    scope = NP.dof_slab_scope
+
+    def spy(enabled=True, max_iter=None):
+        seen.append(max_iter)
+        return scope(enabled, max_iter)
+
+    monkeypatch.setattr(NP, "dof_slab_scope", spy)
+    m = dm.Model("uc")
+    x, y = m.continuous("x", lb=0.0, ub=4.0), m.continuous("y", lb=0.0, ub=4.0)
+    m.subject_to(x * y >= 1.0)
+    m.minimize(x + y)
+    U.run_undercover(
+        m,
+        S._make_evaluator(m),
+        [("start", np.array([1.0, 3.0]))],
+        time_budget=20.0,
+        nlp_options=None if own is None else {"max_iter": own},
+    )
+    assert seen == [U._SLAB_NLP_MAX_ITER if want == "module" else None]
